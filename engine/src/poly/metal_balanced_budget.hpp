@@ -41,10 +41,6 @@ constexpr size_t kMetalEndReadMinGrowBytes = size_t(32) << 20;
 constexpr size_t kMetalEndReadMinShrunkBytes = size_t(64) << 20;
 constexpr size_t kMetalEndReadSwapReclaimMinFreedBytes = size_t(512) << 20;
 constexpr size_t kMetalEndReadSwapReclaimMinReturnBytes = size_t(256) << 20;
-constexpr int64_t kMetalEndReadReseedMinRows = 4096;
-constexpr int kMetalEndReadReseedDefaultMax = 512;
-constexpr int kMetalEndReadReseedMaxLimit = 16384;
-constexpr float kMetalEndReadReseedMinRatio = 2.0f;
 
 // On 16 GiB Macs with a ~7 GiB Metal working set, XNU routinely reports WARN (2) as normal steady-state
 // immediately after model load; only CRITICAL (4) (or active swapout/wired/compressor growth) is an emergency.
@@ -621,30 +617,6 @@ inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
     return {true, target, net_negative_cap ? "end-read-swap-reclaim" : "end-read-reclaim"};
 }
 
-struct MetalEndReadReseedCand {
-    int il = -1;
-    int e = 0;
-    int trade = -1;
-    float score = 0.f;
-    int64_t prior = 0;
-};
-
-struct MetalEndReadReseedPair {
-    int in_il = -1;
-    int in_e = 0;
-    int out_il = -1;
-    int out_e = 0;
-    int trade = -1;
-    float gain = 0.f;
-};
-
-// STRATA_METAL_END_READ_RESEED is strictly opt-in (default off on all hardware tiers; =1 enables).
-constexpr bool metal_end_read_reseed_enabled_calc(bool metal_balanced, bool all_cached,
-                                                  int env_override) noexcept {
-    if (!metal_balanced || all_cached) return false;
-    return env_override > 0;
-}
-
 // Gate uncaptured DqStore release in end_read() / dq_cache_free() via STRATA_METAL_DQ_STORE_RELEASE:
 // env_override == 0 disables, > 0 enables, unset (< 0) defaults ON strictly on <= 18 GiB unified memory
 // and otherwise preserves the #955 condition so unmeasured tiers stay byte-identical.
@@ -655,60 +627,6 @@ constexpr bool metal_dq_store_release_enabled_calc(uint64_t host_ram_bytes,
     if (env_override > 0) return true;
     if (host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes) return true;
     return legacy_955_enabled;
-}
-
-// Plan bounded in-place hot-for-cold VRAM expert replacements matched strictly within identical L.trade
-// size classes (0 bytes of new VRAM allocated). Only pairs with hot.score > cold.score * min_ratio are selected.
-inline std::vector<MetalEndReadReseedPair> metal_plan_end_read_reseed_calc(
-    std::vector<std::vector<MetalEndReadReseedCand>>& non_res_by_trade,
-    std::vector<std::vector<MetalEndReadReseedCand>>& res_by_trade,
-    int max_swaps,
-    float min_ratio = kMetalEndReadReseedMinRatio) {
-    std::vector<MetalEndReadReseedPair> out;
-    if (max_swaps <= 0) return out;
-    const size_t nt = std::min(non_res_by_trade.size(), res_by_trade.size());
-    if (nt == 0) return out;
-
-    const auto hot_first = [](const MetalEndReadReseedCand& a, const MetalEndReadReseedCand& b) noexcept {
-        if (a.score != b.score) return a.score > b.score;
-        if (a.prior != b.prior) return a.prior > b.prior;
-        return a.il != b.il ? a.il < b.il : a.e < b.e;
-    };
-    const auto cold_first = [](const MetalEndReadReseedCand& a, const MetalEndReadReseedCand& b) noexcept {
-        if (a.score != b.score) return a.score < b.score;
-        if (a.prior != b.prior) return a.prior < b.prior;
-        return a.il != b.il ? a.il < b.il : a.e < b.e;
-    };
-
-    for (size_t c = 0; c < nt; ++c) {
-        std::sort(non_res_by_trade[c].begin(), non_res_by_trade[c].end(), hot_first);
-        std::sort(res_by_trade[c].begin(), res_by_trade[c].end(), cold_first);
-    }
-
-    std::vector<size_t> ni(nt, 0);
-    std::vector<size_t> ri(nt, 0);
-    out.reserve((size_t) max_swaps);
-    for (int step = 0; step < max_swaps; ++step) {
-        size_t best_c = nt;
-        float best_gain = 0.f;
-        for (size_t c = 0; c < nt; ++c) {
-            if (ni[c] >= non_res_by_trade[c].size() || ri[c] >= res_by_trade[c].size()) continue;
-            const MetalEndReadReseedCand& hot = non_res_by_trade[c][ni[c]];
-            const MetalEndReadReseedCand& cold = res_by_trade[c][ri[c]];
-            if (hot.score <= 0.f) continue;
-            if (!(hot.score > cold.score * min_ratio)) continue;
-            const float gain = hot.score - cold.score;
-            if (best_c == nt || gain > best_gain) {
-                best_c = c;
-                best_gain = gain;
-            }
-        }
-        if (best_c == nt) break;
-        const MetalEndReadReseedCand& hot = non_res_by_trade[best_c][ni[best_c]++];
-        const MetalEndReadReseedCand& cold = res_by_trade[best_c][ri[best_c]++];
-        out.push_back({hot.il, hot.e, cold.il, cold.e, (int) best_c, best_gain});
-    }
-    return out;
 }
 
 }  // namespace strata::poly

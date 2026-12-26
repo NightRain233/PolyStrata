@@ -441,6 +441,8 @@ int test_gdn_wy_m3_routing_priority(g::Stream stream) {
                                 const char* mpp_env_val, md::GdnWyBackend want, bool check_bf16) {
         md::MetalHwTopo topo = md::hw_topo();
         topo.is_apple10 = is_apple10;
+        topo.is_apple11 = false;
+        topo.gpu_gen = is_apple10 ? 17 : 16;
         ScopedHwTopo topo_guard(topo);
         ScopedForceM3 fm3_guard(force_m3);
         ScopedGdnWyM3 m3_guard(1);

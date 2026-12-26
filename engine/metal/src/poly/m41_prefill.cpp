@@ -547,7 +547,6 @@ bool try_dispatch_m41_fp8_mul(const void* w, int type, int64_t nr, int64_t nc,
     if (!w || !x_f16 || !y_f32) return false;
     if ((reinterpret_cast<uintptr_t>(x_f16) & 7u) != 0u) return false;
     if (type == 40 || type == 0) return false;  // Strictly exclude unscaled NVFP4 and F32
-    if (type == 8 && poly::metal_planar_q8_registry_active() && poly::metal_planar_q8_is_registered(w)) return false;
     if (poly::metal_planar_pack_registry_active() &&
         poly::metal_planar_pack_query(w) != poly::PlanarPackFormat::None) {
         return false;

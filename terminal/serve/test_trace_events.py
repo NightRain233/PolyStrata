@@ -1064,7 +1064,6 @@ def test_find_unknown_strata_envs_against_real_register(tmp_path: Path) -> None:
         "STRATA_POLY_GR_NORM_Q8_FUSED": "1",
         "STRATA_POLY_GR_MMA": "0",
         "STRATA_POLY_BCO_WARM_RESUME": "1",
-        "STRATA_POLY_BCO_CHUNK": "1",
         "STRATA_METAL_QSA_A10_COW": "1",
         "STRATA_METAL_QSA_A9_COW_FAST": "1",
         "STRATA_API_KEY": "secret-key",

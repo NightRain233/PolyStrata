@@ -73,11 +73,18 @@ void test_streaming_tier_predicate() {
 }
 
 void test_df2_compact_head_policy() {
-    const MetalHwTopo a10_8c_16g = make_topo(true, false, 17, 8, 16 * kGiB);
-    const MetalHwTopo excluded[] = {
+    const MetalHwTopo a10_stream[] = {
+        make_topo(true, false, 17, 8, 16 * kGiB),
         make_topo(true, false, 17, 10, 16 * kGiB),
-        make_topo(true, false, 17, 8, 24 * kGiB),
+        make_topo(true, false, 17, 10, 24 * kGiB),
+        make_topo(true, false, 17, 10, 32 * kGiB),
+        make_topo(true, false, 17, 16, 36 * kGiB),
+    };
+    const MetalHwTopo non_stream[] = {
         make_topo(true, false, 17, 16, 64 * kGiB),
+        make_topo(true, false, 17, 40, 128 * kGiB),
+        make_topo(true, false, 17, 20, 48 * kGiB),
+        make_topo(true, true, 18, 12, 24 * kGiB),
         make_topo(true, true, 17, 8, 16 * kGiB),
         make_topo(false, false, 16, 10, 16 * kGiB),
     };
@@ -86,9 +93,11 @@ void test_df2_compact_head_policy() {
     for (bool dense : {false, true}) {
         for (bool tile : {false, true}) {
             for (bool auto_on : {false, true}) {
-                CHECK(!df2_compact_head_policy(0, dense, tile, auto_on, a10_8c_16g));
-                CHECK(df2_compact_head_policy(1, dense, tile, auto_on, a10_8c_16g));
-                for (const MetalHwTopo& t : excluded) {
+                for (const MetalHwTopo& t : a10_stream) {
+                    CHECK(!df2_compact_head_policy(0, dense, tile, auto_on, t));
+                    CHECK(df2_compact_head_policy(1, dense, tile, auto_on, t));
+                }
+                for (const MetalHwTopo& t : non_stream) {
                     CHECK(!df2_compact_head_policy(0, dense, tile, auto_on, t));
                     CHECK(df2_compact_head_policy(1, dense, tile, auto_on, t));
                 }
@@ -99,22 +108,26 @@ void test_df2_compact_head_policy() {
     // tile_q6k_n8 returns true when compact_env is unset.
     for (bool dense : {false, true}) {
         for (bool auto_on : {false, true}) {
-            CHECK(df2_compact_head_policy(-1, dense, true, auto_on, a10_8c_16g));
-            for (const MetalHwTopo& t : excluded) {
+            for (const MetalHwTopo& t : a10_stream) {
+                CHECK(df2_compact_head_policy(-1, dense, true, auto_on, t));
+            }
+            for (const MetalHwTopo& t : non_stream) {
                 CHECK(df2_compact_head_policy(-1, dense, true, auto_on, t));
             }
         }
     }
 
-    // Apple10 8c 16 GiB with autotune on suppresses compact head even when dense_a10_on is true.
-    CHECK(!df2_compact_head_policy(-1, true, false, true, a10_8c_16g));
-    CHECK(!df2_compact_head_policy(-1, false, false, true, a10_8c_16g));
-    // With autotune off, falls back to dense_a10_on.
-    CHECK(df2_compact_head_policy(-1, true, false, false, a10_8c_16g));
-    CHECK(!df2_compact_head_policy(-1, false, false, false, a10_8c_16g));
+    // All Apple10 streaming SKUs (<= 16c, <= 36 GiB) with autotune on suppress compact head even when dense_a10_on is true.
+    for (const MetalHwTopo& t : a10_stream) {
+        CHECK(!df2_compact_head_policy(-1, true, false, true, t));
+        CHECK(!df2_compact_head_policy(-1, false, false, true, t));
+        // With autotune off, falls back to dense_a10_on.
+        CHECK(df2_compact_head_policy(-1, true, false, false, t));
+        CHECK(!df2_compact_head_policy(-1, false, false, false, t));
+    }
 
-    // Excluded tiers always return dense_a10_on when unset and tile_q6k_n8 is false.
-    for (const MetalHwTopo& t : excluded) {
+    // HighRAM Apple10 and non-streaming / baseline tiers return dense_a10_on when unset and tile_q6k_n8 is false.
+    for (const MetalHwTopo& t : non_stream) {
         for (bool auto_on : {false, true}) {
             CHECK(df2_compact_head_policy(-1, true, false, auto_on, t));
             CHECK(!df2_compact_head_policy(-1, false, false, auto_on, t));
@@ -123,16 +136,25 @@ void test_df2_compact_head_policy() {
 }
 
 void test_scratch_shrink_policy() {
-    const MetalHwTopo a9_gen16_16g = make_topo(false, false, 16, 10, 16 * kGiB);
-    const MetalHwTopo a9_gen15_24g = make_topo(false, false, 15, 10, 24 * kGiB);
-    const MetalHwTopo a10_8c_16g = make_topo(true, false, 17, 8, 16 * kGiB);
-
-    const MetalHwTopo enabled_tiers[] = {a9_gen16_16g, a9_gen15_24g, a10_8c_16g};
+    const MetalHwTopo enabled_tiers[] = {
+        make_topo(false, false, 16, 10, 16 * kGiB),  // apple9-m4-16g
+        make_topo(false, false, 16, 10, 24 * kGiB),  // apple9-stream-base
+        make_topo(false, false, 15, 10, 16 * kGiB),  // apple9-stream-base
+        make_topo(false, false, 15, 14, 18 * kGiB),  // apple9-stream-base
+        make_topo(false, false, 15, 10, 24 * kGiB),  // apple9-m3-24g
+        make_topo(true, false, 17, 8, 16 * kGiB),    // apple10-m5-16g
+        make_topo(true, false, 17, 10, 16 * kGiB),   // apple10-stream-base
+        make_topo(true, false, 17, 10, 24 * kGiB),   // apple10-stream-base
+        make_topo(true, false, 17, 16, 36 * kGiB),   // apple10-stream-base
+    };
     const MetalHwTopo excluded_tiers[] = {
-        make_topo(true, false, 17, 10, 16 * kGiB),
-        make_topo(true, false, 17, 8, 24 * kGiB),
-        make_topo(true, false, 17, 16, 64 * kGiB),
-        make_topo(true, true, 17, 8, 16 * kGiB),
+        make_topo(false, false, 16, 20, 48 * kGiB),  // apple9-base (>16c / >24G)
+        make_topo(false, false, 15, 10, 32 * kGiB),  // apple9-base (>24G)
+        make_topo(false, false, 14, 10, 24 * kGiB),  // Apple8 M2
+        make_topo(true, false, 17, 20, 48 * kGiB),   // 48 GiB Apple10 baseline
+        make_topo(true, false, 17, 16, 64 * kGiB),   // apple10-64g+
+        make_topo(true, true, 17, 8, 16 * kGiB),     // Apple11
+        make_topo(true, false, 18, 12, 24 * kGiB),   // Apple11 gen=18
     };
 
     for (const MetalHwTopo& t : enabled_tiers) {

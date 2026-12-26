@@ -49,16 +49,6 @@ struct ScopedK8Reg {
     }
 };
 
-struct ScopedLegacyPlanarQ8Reg {
-    const void* ptr = nullptr;
-    ScopedLegacyPlanarQ8Reg(const void* p_in, size_t b, int ni, int no) : ptr(p_in) {
-        p::metal_planar_q8_register(ptr, b, ni, no);
-    }
-    ~ScopedLegacyPlanarQ8Reg() {
-        if (ptr) p::metal_planar_q8_unregister(ptr);
-    }
-};
-
 std::vector<uint8_t> make_q8_weights(int ni, int no, std::mt19937& rng) {
     ggml_quantize_init(GGML_TYPE_Q8_0);
     const size_t row_b = q::row_bytes(8, ni);
@@ -319,12 +309,10 @@ int test_hostile_guards(g::Stream s, bool is_ultra_a10) {
     const size_t w_bytes = size_t(no) * q::row_bytes(8, ni);
     Buffer d_w_k8(w_bytes);
     Buffer d_w_raw(w_bytes);
-    Buffer d_w_legacy(w_bytes);
     Buffer d_x(size_t(128) * 1024ULL * sizeof(float) + 16ULL);
     Buffer d_y(size_t(128) * size_t(no) * sizeof(float) + 16ULL);
 
     ScopedK8Reg reg_k8(d_w_k8.ptr, w_bytes, ni, no);
-    ScopedLegacyPlanarQ8Reg reg_legacy(d_w_legacy.ptr, w_bytes, ni, no);
 
     // Valid boundaries
     expect(p::metal_dense_a10_row_i8_fits(8, d_w_k8.ptr, 1024, 2048, 24) == is_ultra_a10, "valid rows=24 sum_no=2048");
@@ -367,7 +355,6 @@ int test_hostile_guards(g::Stream s, bool is_ultra_a10) {
     expect(!p::metal_dense_a10_row_i8_fits(12, d_w_k8.ptr, 1024, 2048, 32), "type=12 rejected");
     expect(!p::metal_dense_a10_row_i8_fits(8, nullptr, 1024, 2048, 32), "w==nullptr rejected");
     expect(!p::metal_dense_a10_row_i8_fits(8, d_w_raw.ptr, 1024, 2048, 32), "un-packed raw w rejected");
-    expect(!p::metal_dense_a10_row_i8_fits(8, d_w_legacy.ptr, 1024, 2048, 32), "legacy planar Q8 w rejected");
     expect(!p::metal_dense_a10_row_i8_fits(8, static_cast<const uint8_t*>(d_w_k8.ptr) + 2, 1024, 2048, 32),
            "unaligned w (+2B) rejected");
 

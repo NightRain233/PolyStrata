@@ -43,7 +43,6 @@ BcoFoldLastPrereqs make_valid_prereqs() {
     p.any_co_non_exact = true;
     p.engine_co_reads = true;
     p.basinkv_paged = false;
-    p.chunk_co = false;
     p.stable = false;
     p.bco_split_active = false;
     p.max_new = 1;
@@ -127,11 +126,6 @@ void test_eligible_happy_and_fail_closed() {
     {
         auto p = base;
         p.basinkv_paged = true;
-        CHECK(!bco_fold_last_eligible(p));
-    }
-    {
-        auto p = base;
-        p.chunk_co = true;
         CHECK(!bco_fold_last_eligible(p));
     }
     {
@@ -323,7 +317,6 @@ void test_chunk_loop_fail_closed_no_double_feed() {
     ok.last = false;
     ok.bco_split_active = false;
     ok.stable = false;
-    ok.chunk_co = false;
     ok.can_bco_read_with_logits = true;
     ok.pos = 128;
     ok.chunk_m = 64;
@@ -356,11 +349,6 @@ void test_chunk_loop_fail_closed_no_double_feed() {
     {
         auto c = ok;
         c.bco_split_active = true;
-        CHECK(bco_fold_last_chunk_action(c) == BcoFoldChunkAction::abort_fold);
-    }
-    {
-        auto c = ok;
-        c.chunk_co = true;
         CHECK(bco_fold_last_chunk_action(c) == BcoFoldChunkAction::abort_fold);
     }
     {
@@ -440,7 +428,7 @@ void test_chunk_loop_fail_closed_no_double_feed() {
                 if (m > max_lead) m = max_lead;
             }
             const auto fold_action = bco_fold_last_chunk_action({
-                bco_fold_this, !co_read.empty(), text, last, bco_split_active, stable, /*chunk_co=*/false,
+                bco_fold_this, !co_read.empty(), text, last, bco_split_active, stable,
                 /*can_bco_read_with_logits=*/true, i, m, lead_n,
             });
             if (fold_action == BcoFoldChunkAction::abort_fold) {

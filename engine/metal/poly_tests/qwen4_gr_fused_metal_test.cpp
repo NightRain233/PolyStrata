@@ -859,6 +859,8 @@ int test_gr_v2_and_guards(std::mt19937& rng, g::Stream s) {
         const bool m5_unset = (p::metal_detail::parse_optional_bool_env("STRATA_METAL_M5_DECODE") < 0);
         p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
         t.is_apple10 = true;
+        t.is_apple11 = false;
+        t.gpu_gen = 17;
         p::metal_detail::set_hw_topo_override_for_test(&t);
         if (m5_unset) {
             p::metal_detail::set_metal_autotune_override_for_test(1);
@@ -1158,6 +1160,8 @@ int test_q8_decode_v2(std::mt19937& rng, g::Stream s) {
         p::metal_detail::set_q8_decode_v2_for_test(-1, -1);
         p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
         t.is_apple10 = true;
+        t.is_apple11 = false;
+        t.gpu_gen = 17;
         p::metal_detail::set_hw_topo_override_for_test(&t);
         p::metal_detail::set_metal_autotune_override_for_test(1);
         if (!p::metal_detail::metal_q8_decode_v2_enabled()) {
@@ -1516,12 +1520,11 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment (Apple10 defaults ON when unset)
-    const char* env = std::getenv("STRATA_METAL_GR_FUSED");
-    g::DeviceProp prop{};
-    const bool is_apple10 =
-        (g::get_device_properties(&prop, 0) == g::kSuccess && std::string_view(prop.gcnArchName) == "apple10");
-    const bool expect_en = (env != nullptr && *env) ? (std::strcmp(env, "1") == 0) : is_apple10;
+    // 0) Verify env helper matches process environment (Apple10 gen17 under autotune defaults ON when unset)
+    const int env_tri = p::metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
+    const bool expect_en = (env_tri >= 0)
+        ? (env_tri != 0)
+        : (p::metal_detail::metal_autotune_enabled() && p::metal_detail::is_apple10_gen17(p::metal_detail::hw_topo()));
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));

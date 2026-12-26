@@ -27,6 +27,7 @@ MetalHwTopo g_topo_override_storage;
 std::atomic<const MetalHwTopo*> g_topo_override{nullptr};
 std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_force_m3_override{-1};  // -1 = env, 0 = off, 1 = on
+std::atomic<int> g_m5_decode_override{-1}; // -1 = env/auto, 0 = off, 1 = on
 
 std::string lower_copy(const char* raw) {
     std::string s(raw);
@@ -271,6 +272,18 @@ bool metal_prefill_fuse_enabled() noexcept {
     return metal_autotune_enabled();
 }
 
+void set_m5_decode_for_test(int mode) noexcept {
+    g_m5_decode_override.store(mode, std::memory_order_release);
+}
+
+bool metal_m5_decode_enabled() noexcept {
+    const int ov = g_m5_decode_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_M5_DECODE");
+    if (env >= 0) return env != 0;
+    return metal_autotune_enabled() && is_apple10_gen17(hw_topo());
+}
+
 const MetalHwTopo& hw_topo() noexcept {
     if (const MetalHwTopo* ov = g_topo_override.load(std::memory_order_acquire)) return *ov;
     static const MetalHwTopo base = probe_hw_topo();
@@ -288,219 +301,219 @@ void set_hw_topo_override_for_test(const MetalHwTopo* topo) {
 }
 
 bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept {
-    return optimize && topo.is_apple10 && metal_autotune_enabled();
+    return optimize && is_apple10_gen17(topo) && metal_autotune_enabled();
 }
+
+namespace {
+
+// ---- Layer 1 composable base helpers (architectural invariants only; zero SKU-fitted thresholds) ----
+
+void apply_common_zero_vram(MetalTierDefaults& d) noexcept {
+    d.skip_unused_mmq = true;
+    d.qsa_topk_part_release = true;
+    d.qsa_topk_decode_par = true;
+    d.radix_tail_mark = true;
+    d.fast_topp = true;
+}
+
+void apply_stream_zero_vram_base(MetalTierDefaults& d, bool is_apple9, uint64_t ram_bytes) noexcept {
+    d.end_read_swap_reclaim = true;
+    d.kv_cold_io_threads = 24;
+    d.qsa_hk_qkv_overlap = true;
+    d.stream_warmup_rounds = 4;
+    d.step_bell = true;
+    if (ram_bytes <= (uint64_t(24) << 30)) {
+        d.df2_q4 = true;
+        d.df2_cb_q4 = true;
+    }
+    if (is_apple9) {
+        d.short_read_no_stage_max = 31;
+        d.scratch_sized_regrow = true;
+    }
+}
+
+void apply_apple10_stream_compute(MetalTierDefaults& d) noexcept {
+    // Zero-VRAM Apple10 Prefill Suite (keep prefill_a10_moe_mode at legacy 2)
+    d.prefill_a10 = true;
+    d.gr_prefill_i8 = true;
+    d.gr_prefill_i8_v2 = true;
+    d.gdn_v2_fp16_out = true;
+    d.gdn_wy_v3 = true;
+    d.qsa_prefill_v3 = true;
+    d.qsa_prefill_v3_fast = true;
+    d.qsa_score_v3 = true;
+    d.qsa_score_v4 = true;
+    d.dense_i8_splitk_small_n = true;
+
+    // Zero-VRAM Apple10 Decode Suite (keep df2_compact_head = false on streaming)
+    d.dense_a10 = true;
+    d.dense_a10_pad_arrive = true;
+    d.dense_a10_tn32_hoist = true;
+    d.dense_a10_no_sk2_mode = 2;
+    d.dense_a10_q6k_v2_mode = 1;
+    d.dense_a10_bf16 = true;
+    d.a10_small_n_mode = 3;
+    d.gdn_a10_mode = 2;
+    d.gdn_commit_v2 = true;
+    d.gdn_a10_pad_head_done = true;
+    d.qsa_a10_fast = true;
+    d.qsa_a10_fexp = true;
+    d.qsa_a10_merge_v2 = true;
+    d.df2_compact_head = false;
+}
+
+void apply_apple10_highram_base(MetalTierDefaults& d) noexcept {
+    apply_apple10_stream_compute(d);
+
+    // Load & Graph
+    d.fast_load_auto = true;
+    d.full_graph = true;
+
+    // Apple10 Decode Core (all-cached architectural invariants; Layer 2 fields stay baseline here)
+    d.dense_a10_fast_math = true;
+    d.dense_a10_bf16_k8_r16 = true;
+    d.dense_a10_bf16_k8_r32 = true;
+    d.dense_a10_tm32_large = true;
+    d.step_parallel_wave = true;
+    d.widem_verify = true;
+    d.gr_a10_v5 = true;
+    d.gr_a10_v5_gz2 = true;
+    d.gr_a10_pad_arrive = true;
+    d.router_a10_v3 = true;
+    d.route_desc_v3 = true;
+    d.planar_q8_k8_mode = 2;          // kPlanarQ8K8Dense
+    d.planar_q6k_mode = 3;            // kPlanarQ6KAll
+    d.planar_q6k_tm32_ft1 = true;
+    d.df2_head_tile_q6k_n8 = true;
+    d.df2_compact_head = true;
+
+    // Apple10 GDN / DF2 / QSA Decode
+    d.gdn_a10_seqs = true;
+    d.gdn_a10_tree_adjoint = true;
+    d.gdn_a10_seqs_adjoint = true;
+    d.df2_a10 = true;
+    d.df2_q8_v2 = true;
+    d.df2_conv_vec = true;
+    d.df2_kv_fp16 = true;
+    d.qsa_decode_shared_pfx = true;
+    d.qsa_decode_u16 = true;
+    d.qsa_seqs_split_boost = 1;
+    d.qsa_a10_cow = true;
+
+    // Apple10 INT8 / MPP Prefill Suite
+    d.prefill_a10_moe_mode = 4;
+    d.df2_ctx_mpp = true;
+    d.align_cache_every = true;
+
+    // Apple10 Concurrent Batch DFlash2 + Mini-Tree Suite (keep batch_mini_tree_m = 5 in Layer 1)
+    d.batch_df2 = true;
+    d.batch_adapt_budget = true;
+    d.batch_df2_adapt_nd = true;
+    d.batch_budget_waterfill = true;
+    d.prefix_zero_copy = true;
+    d.bco_fuse_first_step = true;
+    d.bco_df2_taps = true;
+    d.pack_head_batch = true;
+    d.pack_qsa_par = true;
+    d.copy_seq_batch = true;
+    d.df2_attn_batch = true;
+    d.batch_overlap = true;
+    d.batch_mini_tree = true;
+    d.batch_idx_seqs = true;
+
+    // Apple10 High-RAM Verified Compute & Batch Suite
+    d.gr_a10_widem = true;
+    d.gr_a10_sk_fuse = true;
+    d.gr_a10_b32 = true;
+    d.dense_a10_b32 = true;
+    d.moe_a10_b64 = true;
+    d.gdn_wy_batch = true;
+    d.bf16_gemv_wide = true;
+    d.tree16_overlap = true;
+    d.df2_attn_mpp = true;
+    d.df2_select_fast = true;
+    d.df2_batch_a10_mpp = true;
+    d.qsa_v3_cow = true;
+    d.qsa_a10_solo_cow = true;
+    d.qsa_tree_shared_pfx = true;
+    d.gdn_step_adjoint = true;
+    d.qsa_a10_nvfp4_seqs = true;
+    d.qsa_a10_nvfp4_mpp = true;
+    d.pack_head_nvfp4 = true;
+    d.pack_head_cow_par = true;
+    d.copy_seq_df2_batch = true;
+    d.batch_df2_in_prefill = true;
+    d.batch_df2_single_in_prefill = true;
+}
+
+// ---- Layer 2 exact verified SKU overlays (microarchitecture / RAM-size sensitive only) ----
+
+void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
+    d.bell_card_rows = true;
+    d.partial_auto_window = 3;
+    d.batch_df2_max_rows = 6;
+}
+
+void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
+    d.mmq_sized_alloc = true;
+    d.partial_auto_window = 3;
+    d.batch_df2_max_rows = 6;
+    d.end_read_stage_free = true;
+    d.end_read_unclamp = true;
+    d.bco_warm_resume = true;
+}
+
+void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {
+    d.mmq_sized_alloc = true;
+    d.partial_auto_window = 3;
+}
+
+void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {
+    d.dense_a10_simt_k8 = true;
+    d.gr_a10_down_inj_simt_k8 = true;
+    d.batch_mini_tree_m = 4;
+}
+
+void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
+    d.dense_a10_widem = true;
+    d.tree16_adapt = true;
+    d.step_r64 = true;
+    d.step_r256 = true;
+    d.dense_i8_wcache = true;
+    d.dense_i8_r256_opt = true;
+    d.df2_large_m = true;
+    d.df2_ring_cache = true;
+    d.df2_batch_early_commit = true;
+}
+
+}  // namespace
 
 MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) noexcept {
     MetalTierDefaults d{};
     if (!autotune) return d;
 
-    if (is_apple9_verified_tier(topo)) {
-        d.skip_unused_mmq = true;
-        d.qsa_topk_part_release = true;
-        d.qsa_topk_decode_par = true;
-        if (is_apple9_m4_tier(topo)) {
-            d.end_read_swap_reclaim = true;
-            d.bell_card_rows = true;
-            d.kv_cold_io_threads = 24;
-            d.qsa_hk_qkv_overlap = true;
-            d.short_read_no_stage_max = 31;
-            d.scratch_sized_regrow = true;
-            d.stream_warmup_rounds = 4;
-            d.partial_auto_window = 3;
-            d.step_bell = true;
-            d.batch_df2_max_rows = 6;
-            d.radix_tail_mark = true;
-            d.df2_q4 = true;
-            d.df2_cb_q4 = true;
-        } else if (is_apple9_m3_24g_tier(topo)) {
-            d.end_read_swap_reclaim = true;
-            d.kv_cold_io_threads = 24;
-            d.qsa_hk_qkv_overlap = true;
-            d.short_read_no_stage_max = 31;
-            d.scratch_sized_regrow = true;
-            d.mmq_sized_alloc = true;
-            d.stream_warmup_rounds = 4;
-            d.partial_auto_window = 3;
-            d.step_bell = true;
-            d.batch_df2_max_rows = 6;
-            d.radix_tail_mark = true;
-            d.df2_q4 = true;
-            d.df2_cb_q4 = true;
-            d.end_read_stage_free = true;
-            d.end_read_unclamp = true;
-            d.fast_topp = true;
-            d.bco_warm_resume = true;
-        }
+    if (is_apple10_highram_base_tier(topo)) {
+        apply_common_zero_vram(d);
+        apply_apple10_highram_base(d);
+        if (is_apple10_verified_tier(topo)) apply_exact_apple10_verified_64g(d);
+        if (is_apple10_ultra_96g_tier(topo)) apply_exact_apple10_ultra_96g(d);
         return d;
     }
 
-    if (is_apple10_m5_16g_tier(topo)) {
-        // Streaming / Zero-VRAM (Group A; excludes scratch-shrink-gated bell_card_rows /
-        // short_read_no_stage_max / scratch_sized_regrow because scratch shrink stays off on Apple10)
-        d.skip_unused_mmq = true;
-        d.qsa_topk_part_release = true;
-        d.qsa_topk_decode_par = true;
-        d.end_read_swap_reclaim = true;
-        d.kv_cold_io_threads = 24;
-        d.qsa_hk_qkv_overlap = true;
-        d.mmq_sized_alloc = true;
-        d.stream_warmup_rounds = 4;
-        d.partial_auto_window = 3;
-        d.step_bell = true;
-        d.radix_tail_mark = true;
-        d.df2_q4 = true;
-        d.df2_cb_q4 = true;
-
-        // Zero-VRAM Apple10 Prefill Suite (keep prefill_a10_moe_mode at legacy 2)
-        d.prefill_a10 = true;
-        d.gr_prefill_i8 = true;
-        d.gr_prefill_i8_v2 = true;
-        d.gdn_v2_fp16_out = true;
-        d.gdn_wy_v3 = true;
-        d.qsa_prefill_v3 = true;
-        d.qsa_prefill_v3_fast = true;
-        d.qsa_score_v3 = true;
-        d.qsa_score_v4 = true;
-        d.dense_i8_splitk_small_n = true;
-
-        // Zero-VRAM Apple10 Decode Winners (qsa_a10_fast paired with rows <= 16 guard in qwen4.cpp)
-        d.dense_a10 = true;
-        d.dense_a10_pad_arrive = true;
-        d.dense_a10_tn32_hoist = true;
-        d.dense_a10_no_sk2_mode = 2;
-        d.dense_a10_q6k_v2_mode = 1;
-        d.dense_a10_bf16 = true;
-        d.a10_small_n_mode = 3;
-        d.gdn_a10_mode = 2;
-        d.gdn_commit_v2 = true;
-        d.gdn_a10_pad_head_done = true;
-        d.qsa_a10_fast = true;
-        d.qsa_a10_fexp = true;
-        d.qsa_a10_merge_v2 = true;
+    if (is_apple10_stream_base_tier(topo)) {
+        apply_common_zero_vram(d);
+        apply_stream_zero_vram_base(d, /*is_apple9=*/false, topo.host_ram_bytes);
+        apply_apple10_stream_compute(d);
+        if (is_apple10_m5_16g_tier(topo)) apply_exact_apple10_m5_16g(d);
         return d;
     }
 
-    if (is_apple10_verified_tier(topo)) {
-        // Zero-VRAM & Load
-        d.skip_unused_mmq = true;
-        d.qsa_topk_part_release = true;
-        d.fast_load_auto = true;
-        d.full_graph = true;
-
-        // Apple10 Decode Core (Dense / MoE / GR / Router / Planar)
-        d.dense_a10 = true;
-        d.dense_a10_pad_arrive = true;
-        d.dense_a10_tn32_hoist = true;
-        d.dense_a10_fast_math = true;
-        d.dense_a10_no_sk2_mode = 2;      // m17
-        d.dense_a10_q6k_v2_mode = 1;      // nw4_pipe
-        d.dense_a10_bf16 = true;
-        d.dense_a10_bf16_k8_r16 = true;
-        d.dense_a10_bf16_k8_r32 = true;
-        d.dense_a10_tm32_large = true;
-        d.dense_a10_simt_k8 = true;
-        d.a10_small_n_mode = 3;
-        d.step_parallel_wave = true;
-        d.widem_verify = true;
-        d.gr_a10_v5 = true;
-        d.gr_a10_v5_gz2 = true;
-        d.gr_a10_pad_arrive = true;
-        d.gr_a10_down_inj_simt_k8 = true;
-        d.router_a10_v3 = true;
-        d.route_desc_v3 = true;
-        d.planar_q8_k8_mode = 2;          // kPlanarQ8K8Dense
-        d.planar_q6k_mode = 3;            // kPlanarQ6KAll
-        d.planar_q6k_tm32_ft1 = true;
-        d.df2_head_tile_q6k_n8 = true;
-
-        // Apple10 GDN / DF2 / QSA Decode
-        d.gdn_a10_mode = 2;
-        d.gdn_commit_v2 = true;
-        d.gdn_a10_pad_head_done = true;
-        d.gdn_a10_seqs = true;
-        d.gdn_a10_tree_adjoint = true;
-        d.gdn_a10_seqs_adjoint = true;
-        d.df2_a10 = true;
-        d.df2_q8_v2 = true;
-        d.df2_conv_vec = true;
-        d.df2_kv_fp16 = true;
-        d.qsa_a10_fast = true;
-        d.qsa_a10_fexp = true;
-        d.qsa_a10_merge_v2 = true;
-        d.qsa_topk_decode_par = true;
-        d.qsa_decode_shared_pfx = true;
-        d.qsa_decode_u16 = true;
-        d.qsa_seqs_split_boost = 1;
-        d.qsa_a10_cow = true;
-
-        // Apple10 INT8 / MPP Prefill Suite
-        d.prefill_a10 = true;
-        d.prefill_a10_moe_mode = 4;
-        d.gr_prefill_i8 = true;
-        d.gr_prefill_i8_v2 = true;
-        d.gdn_v2_fp16_out = true;
-        d.gdn_wy_v3 = true;
-        d.qsa_prefill_v3 = true;
-        d.qsa_prefill_v3_fast = true;
-        d.qsa_score_v3 = true;
-        d.qsa_score_v4 = true;
-        d.dense_i8_splitk_small_n = true;
-        d.df2_ctx_mpp = true;
-        d.align_cache_every = true;
-
-        // Apple10 Concurrent Batch DFlash2 + Mini-Tree Suite (Metal-only)
-        d.batch_df2 = true;
-        d.batch_adapt_budget = true;
-        d.batch_df2_adapt_nd = true;
-        d.batch_budget_waterfill = true;
-        d.radix_tail_mark = true;
-        d.prefix_zero_copy = true;
-        d.bco_fuse_first_step = true;
-        d.bco_df2_taps = true;
-        d.pack_head_batch = true;
-        d.pack_qsa_par = true;
-        d.copy_seq_batch = true;
-        d.df2_attn_batch = true;
-        d.batch_overlap = true;
-        d.batch_mini_tree = true;
-        d.batch_mini_tree_m = 4;
-        d.batch_idx_seqs = true;
-
-        // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
-        d.gr_a10_widem = true;
-        d.gr_a10_sk_fuse = true;
-        d.gr_a10_b32 = true;
-        d.dense_a10_b32 = true;
-        d.moe_a10_b64 = true;
-        d.gdn_wy_batch = true;
-        d.bf16_gemv_wide = true;
-        d.tree16_overlap = true;
-        d.df2_attn_mpp = true;
-        d.df2_select_fast = true;
-        d.df2_batch_a10_mpp = true;
-        d.qsa_v3_cow = true;
-        d.qsa_a10_solo_cow = true;
-        d.qsa_tree_shared_pfx = true;
-        d.gdn_step_adjoint = true;
-        d.qsa_a10_nvfp4_seqs = true;
-        d.qsa_a10_nvfp4_mpp = true;
-        d.pack_head_nvfp4 = true;
-        d.pack_head_cow_par = true;
-        d.copy_seq_df2_batch = true;
-        d.batch_df2_in_prefill = true;
-        d.batch_df2_single_in_prefill = true;
-
-        if (is_apple10_ultra_96g_tier(topo)) {
-            d.dense_a10_widem = true;
-            d.tree16_adapt = true;
-            d.step_r64 = true;
-            d.step_r256 = true;
-            d.dense_i8_wcache = true;
-            d.dense_i8_r256_opt = true;
-            d.df2_large_m = true;
-            d.df2_ring_cache = true;
-            d.df2_batch_early_commit = true;
+    if (is_apple9_base_tier(topo)) {
+        apply_common_zero_vram(d);
+        if (is_apple9_stream_base_tier(topo)) {
+            apply_stream_zero_vram_base(d, /*is_apple9=*/true, topo.host_ram_bytes);
+            if (is_apple9_m4_tier(topo)) apply_exact_apple9_m4_16g(d);
+            else if (is_apple9_m3_24g_tier(topo)) apply_exact_apple9_m3_24g(d);
         }
         return d;
     }
@@ -516,9 +529,13 @@ const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noex
     if (!autotune) return "off";
     if (is_apple10_ultra_96g_tier(topo)) return "apple10-ultra-96g+";
     if (is_apple10_pro_64g_tier(topo)) return "apple10-64g+";
+    if (is_apple10_highram_base_tier(topo)) return "apple10-base-64g+";
     if (is_apple10_m5_16g_tier(topo)) return "apple10-m5-16g";
+    if (is_apple10_stream_base_tier(topo)) return "apple10-stream-base";
     if (is_apple9_m4_tier(topo)) return "apple9-m4-16g";
     if (is_apple9_m3_24g_tier(topo)) return "apple9-m3-24g";
+    if (is_apple9_stream_base_tier(topo)) return "apple9-stream-base";
+    if (is_apple9_base_tier(topo)) return "apple9-base";
     return "baseline";
 }
 

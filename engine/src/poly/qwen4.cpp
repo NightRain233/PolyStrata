@@ -504,12 +504,9 @@ bool Qwen4::metal_kv_cold_interleave_enabled() noexcept {
 }
 
 bool Qwen4::metal_gpu_ple_enabled() noexcept {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_METAL_GPU_PLE");
-        if (v && *v) return v[0] == '1' ? 1 : 0;
-        return -1;
-    }();
-    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GPU_PLE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
 bool Qwen4::metal_mtp_chain_enabled() noexcept {
@@ -530,12 +527,9 @@ int Qwen4::metal_mtp_chain_k() noexcept {
 }
 
 bool Qwen4::metal_df2_fuse_next_enabled() noexcept {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_METAL_DF2_FUSE_NEXT");
-        if (v && *v) return v[0] == '1' ? 1 : 0;
-        return -1;
-    }();
-    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_FUSE_NEXT");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
 int Qwen4::metal_kv_cold_io_threads() noexcept {
@@ -2097,7 +2091,7 @@ void Qwen4::load_drafter() {
 bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
     if (!d.p || d.type == kTypeF32 || d.type == kTypeBF16) return false;
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_optimize && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+    if (opt_.metal_optimize && d.scale == 1.0f &&
         ((poly::metal_dense_a10_enabled() && poly::metal_dense_a10_fits((int) d.type, d.n_in, d.n_out, n)) ||
          poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n) ||
          (metal_parallel_depth_ == 0 &&
@@ -2174,8 +2168,7 @@ bool Qwen4::a10_can_fuse_list(const Dev* const* ws, int count, int n) const noex
     int n_outs[8];
     for (int i = 0; i < count; ++i) {
         const Dev* w = ws[i];
-        if (!w || !w->p || w->scale != 1.0f || w->n_in != n_in || (int) w->type != t0 ||
-            poly::metal_planar_q8_is_registered(w->p)) {
+        if (!w || !w->p || w->scale != 1.0f || w->n_in != n_in || (int) w->type != t0) {
             return false;
         }
         if (t0 == kTypeBF16 && (reinterpret_cast<uintptr_t>(w->p) & 7u) != 0u) return false;
@@ -2260,8 +2253,7 @@ static inline bool q4_bf16_a10_try_mul2(bool metal_opt, const Mat& m0, const Mat
 
 template <class Mat>
 static inline bool q4_mat_uses_dense_a10(bool metal_opt, const Mat& d, int n, bool uses_q8_1) noexcept {
-    if (!metal_opt || !d.p || d.scale != 1.0f || n < 1 || n >= kStageRows ||
-        poly::metal_planar_q8_is_registered(d.p)) {
+    if (!metal_opt || !d.p || d.scale != 1.0f || n < 1 || n >= kStageRows) {
         return false;
     }
     if (d.type == kTypeBF16) {
@@ -3234,12 +3226,12 @@ void Qwen4::load_block_drafter() {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
 #if defined(STRATA_GPU_METAL)
-            static const int fs_env_val = [] {
-                const char* fs_env = std::getenv("STRATA_METAL_FULL_SNAPS");
-                if (fs_env != nullptr && *fs_env) return std::strcmp(fs_env, "1") == 0 ? 1 : 0;
-                return -1;
-            }();
-            const bool allow_fs = fs_env_val >= 0 ? (fs_env_val != 0) : metal_detail::hw_topo().is_apple10;
+            static const int fs_env_val = metal_detail::parse_optional_bool_env("STRATA_METAL_FULL_SNAPS");
+            const bool allow_fs =
+                fs_env_val >= 0
+                    ? (fs_env_val != 0)
+                    : (metal_detail::metal_autotune_enabled() &&
+                       metal_detail::is_apple10_highram_base_tier(metal_detail::hw_topo()));
             if (allow_fs && free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
 #else
             if (free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
@@ -5503,7 +5495,6 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
             w.up.type == 8u &&
             w.up.n_in == hc_lr_ &&
             w.up.n_out == hc_dim_ &&
-            !(poly::metal_planar_q8_registry_active() && poly::metal_planar_q8_is_registered(w.up.p)) &&
             hc_lr_ > 0 && (hc_lr_ % 32) == 0 &&
             n_embd_ > 0 && (n_embd_ % 4) == 0 &&
             size_t(n) * 2ULL >= size_t(hc_lr_) &&
@@ -7833,7 +7824,7 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, 
         bool ok = true;
         for (int i = 0; i < count; ++i) {
             if (!ws[i] || !ws[i]->p || ws[i]->scale != 1.0f || ws[i]->n_in != n_in ||
-                (int) ws[i]->type != t0 || poly::metal_planar_q8_is_registered(ws[i]->p)) {
+                (int) ws[i]->type != t0) {
                 ok = false;
                 break;
             }
@@ -7857,7 +7848,7 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, 
         bool ok = true;
         for (int i = 0; i < count; ++i) {
             if (!ws[i] || !ws[i]->p || ws[i]->scale != 1.0f || ws[i]->n_in != n_in ||
-                (int) ws[i]->type != t0 || poly::metal_planar_q8_is_registered(ws[i]->p)) {
+                (int) ws[i]->type != t0) {
                 ok = false;
                 break;
             }
@@ -7887,12 +7878,11 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, 
             }
         }
     }
-    static const int lin_mixed_env = [] {
-        const char* v = std::getenv("STRATA_METAL_LIN_MIXED");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
-        return -1;
-    }();
-    const bool enabled = lin_mixed_env >= 0 ? (lin_mixed_env != 0) : metal_detail::hw_topo().is_apple10;
+    static const int lin_mixed_env = metal_detail::parse_optional_bool_env("STRATA_METAL_LIN_MIXED");
+    const bool enabled =
+        lin_mixed_env >= 0
+            ? (lin_mixed_env != 0)
+            : (metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo()));
     if (!enabled || !opt_.metal_optimize || !xq_ || attn_xq_skipped_ || n < 1 || n > 8 || count < 2 || count > 8)
         return false;
     const int n_in = ws[0]->n_in;
@@ -8191,7 +8181,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     if (gdn_step_adjoint_wo_eligible(
                             opt_.metal_optimize, n < kStageRows, q_wo, opt_.dump, B.wo.p != nullptr, B.wo.scale,
                             B.wo.n_in, B.wo.n_out, d_inner_, n_embd_,
-                            B.wo.p != nullptr && poly::metal_planar_q8_is_registered(B.wo.p),
                             wo_dense_fits,
                             poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_))) {
                         int tree_ids[Q4GdnRoSeqs::kMaxSeqs]{};
@@ -8257,7 +8246,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
                 if (opt_.metal_optimize && !q_wo && !opt_.dump && B.wo.p && B.wo.scale == 1.0f &&
                     B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
-                    !poly::metal_planar_q8_is_registered(B.wo.p) &&
                     ((B.wo.type != kTypeBF16 || (reinterpret_cast<uintptr_t>(B.wo.p) & 7u) == 0u) &&
                      (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
                       poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n))) &&
@@ -8320,7 +8308,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
             if (opt_.metal_optimize && !q_wo && !opt_.dump && B.wo.p && B.wo.scale == 1.0f &&
                 B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
-                !poly::metal_planar_q8_is_registered(B.wo.p) &&
                 poly::metal_gdn_a10_enabled() &&
                 (B.wo.type != kTypeBF16 || (reinterpret_cast<uintptr_t>(B.wo.p) & 7u) == 0u) &&
                 (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
@@ -8359,7 +8346,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #if defined(STRATA_GPU_METAL)
             if (opt_.metal_optimize && !q_wo && !opt_.dump && B.wo.p && B.wo.scale == 1.0f &&
                 B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
-                !poly::metal_planar_q8_is_registered(B.wo.p) &&
                 poly::metal_gdn_a10_enabled() &&
                 (B.wo.type != kTypeBF16 || (reinterpret_cast<uintptr_t>(B.wo.p) & 7u) == 0u) &&
                 (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
@@ -8389,7 +8375,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_optimize && !q_wo && !opt_.dump && !snap_bits_ && B.wo.p && B.wo.scale == 1.0f &&
             B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
-            !poly::metal_planar_q8_is_registered(B.wo.p) &&
             poly::metal_gdn_a10_enabled() &&
             (B.wo.type != kTypeBF16 || (reinterpret_cast<uintptr_t>(B.wo.p) & 7u) == 0u) &&
             (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
@@ -8509,7 +8494,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
                 if (opt_.metal_optimize && !q_wo && !opt_.dump && B.wo.p && B.wo.scale == 1.0f &&
                     B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
-                    !poly::metal_planar_q8_is_registered(B.wo.p) &&
                     ((B.wo.type != kTypeBF16 || (reinterpret_cast<uintptr_t>(B.wo.p) & 7u) == 0u) &&
                      (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
                       poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n))) &&
@@ -11531,7 +11515,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             }
         }
         auto uses_b32 = [&](const Dev& d) {
-            return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+            return d.p && d.scale == 1.0f &&
                    poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n);
         };
         const bool any_attn_b32 =
@@ -11549,7 +11533,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             int n_outs[8]{};
             for (int i = 0; i < cnt; ++i) {
                 if (!ws[i] || !ws[i]->p || ws[i]->scale != 1.0f || ws[i]->n_in != n_in ||
-                    (int) ws[i]->type != t0 || poly::metal_planar_q8_is_registered(ws[i]->p)) {
+                    (int) ws[i]->type != t0) {
                     return false;
                 }
                 wps[i] = ws[i]->p;
@@ -11558,7 +11542,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             return poly::metal_dense_a10_row_i8_many_fits(t0, wps, n_in, n_outs, cnt, n);
         };
         auto uses_row_i8 = [&](const Dev& d) {
-            return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+            return d.p && d.scale == 1.0f &&
                    poly::metal_dense_a10_row_i8_fits((int) d.type, d.p, d.n_in, d.n_out, n);
         };
         const Dev* r_ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
@@ -14654,7 +14638,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                  q4_mat_uses_dense_a10(opt_.metal_optimize, L.sh_gate, n, mat_uses_q8_1(L.sh_gate, n)) ||
                  q4_mat_uses_dense_a10(opt_.metal_optimize, L.sh_up, n, mat_uses_q8_1(L.sh_up, n)));
             auto uses_sh_b32 = [&](const Dev& d) {
-                return d.p && d.n_in == n_embd_ && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+                return d.p && d.n_in == n_embd_ && d.scale == 1.0f &&
                        poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n);
             };
             const bool want_sh_b32 = !use_fused_sh && opt_.metal_optimize && n >= 17 && n <= 64 &&
@@ -17199,7 +17183,7 @@ void Qwen4::on_end_read() {
         }
     }
 #if defined(STRATA_GPU_METAL)
-    if (kv_cold_fd_ >= 0 && !kv_cold_nocache_ && kv_cold_dirty_fsync_) {
+    if (kv_cold_fd_ >= 0 && kv_cold_dirty_fsync_) {
         // Flush dirty UBC pages to clean reclaimable state (regular fsync, NOT F_FULLFSYNC) before
         // Engine::end_read() measures metal_host_available() for post-prefill expert cache refill.
         (void) ::fsync(kv_cold_fd_);
@@ -17457,9 +17441,6 @@ void Qwen4::kv_cold_open(int n_layers) {
     layout.init(n_layers, opt_.max_context, n_planes, rb.data(), interleaved);
     const size_t row_sum = layout.row_stride;
 
-    const char* nc_env = std::getenv("STRATA_METAL_KV_COLD_NOCACHE");
-    const bool nocache = (nc_env && *nc_env) ? parse_metal_bool_env(nc_env, "STRATA_METAL_KV_COLD_NOCACHE") : false;
-
     const char* tmpdir = std::getenv("TMPDIR");
     if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
     std::string tmpl(tmpdir);
@@ -17476,18 +17457,9 @@ void Qwen4::kv_cold_open(int n_layers) {
         ::close(fd);
         throw std::runtime_error(std::string("kv_cold_open: unlink failed: ") + std::strerror(e));
     }
-    bool rdahead_off = false;
-    if (nocache) {
-        if (::fcntl(fd, F_NOCACHE, 1) != 0) {
-            const int e = errno;
-            ::close(fd);
-            throw std::runtime_error(std::string("kv_cold_open: fcntl(F_NOCACHE) failed: ") + std::strerror(e));
-        }
-    } else {
-        // Default: keep macOS UBC page cache enabled so cold-KV reads hit DRAM (~20 GB/s) while staying cleanly
-        // discardable at 0 swap cost under GPU pressure; disable kernel sequential read-ahead on random QSA misses.
-        rdahead_off = (::fcntl(fd, F_RDAHEAD, 0) == 0);
-    }
+    // Keep macOS UBC page cache enabled so cold-KV reads hit DRAM (~20 GB/s) while staying cleanly
+    // discardable at 0 swap cost under GPU pressure; disable kernel sequential read-ahead on random QSA misses.
+    const bool rdahead_off = (::fcntl(fd, F_RDAHEAD, 0) == 0);
     if (::ftruncate(fd, (off_t) layout.file_bytes) != 0) {
         const int e = errno;
         ::close(fd);
@@ -17495,7 +17467,6 @@ void Qwen4::kv_cold_open(int n_layers) {
                                  ") failed: " + std::strerror(e));
     }
     kv_cold_fd_ = fd;
-    kv_cold_nocache_ = nocache;
     kv_cold_layout_ = layout;
     kv_cold_file_bytes_ = layout.file_bytes;
     n_kv_cold_layers_ = n_layers;
@@ -17503,18 +17474,11 @@ void Qwen4::kv_cold_open(int n_layers) {
     const double gpu_kv_mib = double((size_t) n_layers * (size_t) opt_.kv_resident * row_sum) / double(1ull << 20);
     const double cold_mib = double(kv_cold_file_bytes_) / double(1ull << 20);
     const char* layout_str = kv_cold_layout_.interleaved ? "interleaved" : "planar";
-    if (kv_cold_nocache_) {
-        std::fprintf(stderr,
-                     "strata-poly: Metal file-backed KV offload: %d attn layers, ring=%d, cache=%d blocks, bypass=%d | "
-                     "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (layout=%s, F_NOCACHE=on, 0 anonymous RSS)\n",
-                     n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib, layout_str);
-    } else {
-        std::fprintf(stderr,
-                     "strata-poly: Metal file-backed KV offload: %d attn layers, ring=%d, cache=%d blocks, bypass=%d | "
-                     "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (layout=%s, F_NOCACHE=off, F_RDAHEAD=%s, 0 anonymous RSS)\n",
-                     n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib,
-                     layout_str, rdahead_off ? "off" : "default");
-    }
+    std::fprintf(stderr,
+                 "strata-poly: Metal file-backed KV offload: %d attn layers, ring=%d, cache=%d blocks, bypass=%d | "
+                 "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (layout=%s, F_NOCACHE=off, F_RDAHEAD=%s, 0 anonymous RSS)\n",
+                 n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib,
+                 layout_str, rdahead_off ? "off" : "default");
 }
 
 void Qwen4::kv_cold_close() noexcept {
@@ -17522,7 +17486,6 @@ void Qwen4::kv_cold_close() noexcept {
         ::close(kv_cold_fd_);
         kv_cold_fd_ = -1;
     }
-    kv_cold_nocache_ = false;
     kv_cold_dirty_fsync_ = false;
     n_kv_cold_layers_ = 0;
     kv_cold_layout_.reset();
@@ -21471,30 +21434,6 @@ void Qwen4::router_scores_wave(const Layer& L, int n, const void* x_h) {
 #endif
 
 #if defined(STRATA_GPU_METAL)
-bool Qwen4::allow_planar_q8_tensor(const std::string& name) const {
-    // Only dense trunk projection matrices consumed by native_mmvq / native_mmvq_many / Mmq::mul.
-    // Explicitly excludes hc_* (GR fused kernels), output.weight (DFlash2/mmvq_indexed), blk.40 MTP,
-    // and sh_gate/sh_up when PARALLEL_WAVES=1 reuses native_mmvq_ids_gu_swiglu_q8.
-    if (name.find("blk.40.") != std::string::npos) return false;
-    if (name.find("hc_") != std::string::npos) return false;
-    if (name == "output.weight" || name == "token_embd.weight") return false;
-    auto ends_with = [&](const char* suf) {
-        const size_t sl = std::strlen(suf);
-        return name.size() >= sl && name.compare(name.size() - sl, sl, suf) == 0;
-    };
-    if (ends_with("attn_qkv_gate.weight") || ends_with("attn_qkv.weight") || ends_with("attn_gate.weight") ||
-        ends_with("ssm_beta_alpha.weight") || ends_with("ssm_alpha.weight") || ends_with("ssm_beta.weight") ||
-        ends_with("ssm_out.weight") || ends_with("attn_q.weight") || ends_with("attn_k.weight") ||
-        ends_with("attn_v.weight") || ends_with("attn_output.weight") || ends_with("ffn_down_shexp.weight")) {
-        return true;
-    }
-    if (!q4_metal_parallel_waves_enabled() &&
-        (ends_with("ffn_gate_shexp.weight") || ends_with("ffn_up_shexp.weight"))) {
-        return true;
-    }
-    return false;
-}
-
 void Qwen4::maybe_repack_planar_q8_k8() {
     if (poly::metal_planar_q8_k8_explicit_off()) return;
     const int mode = poly::metal_planar_q8_k8_mode();
@@ -21658,10 +21597,6 @@ bool Qwen4::can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const {
     if (gp < base || gp >= end || up <= gp || up >= end) return false;
     if (L.sh_gate.type != 8u && (n_embd_ % 256) != 0) return false;
     if (std::isfinite(clamp_shexp_[(size_t) il]) && clamp_shexp_[(size_t) il] > 0.f) return false;
-    if (metal_planar_q8_registry_active() &&
-        (metal_planar_q8_is_registered(L.sh_gate.p) || metal_planar_q8_is_registered(L.sh_up.p))) {
-        return false;
-    }
     if (metal_planar_pack_registry_active() &&
         (metal_planar_pack_query(L.sh_gate.p) == PlanarPackFormat::Q8_0_K8 ||
          metal_planar_pack_query(L.sh_up.p) == PlanarPackFormat::Q8_0_K8)) {
@@ -21759,7 +21694,6 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
     const bool sh_down_a10 =
         sh_mode == 2 && opt_.metal_optimize && n < kStageRows &&
         L.sh_down.p && L.sh_down.scale == 1.0f &&
-        !poly::metal_planar_q8_is_registered(L.sh_down.p) &&
         ((poly::metal_dense_a10_enabled() &&
           n >= (L.sh_down.type == kTypeBF16 ? 3 : 4) &&
           n <= poly::metal_a10_max_decode_rows() &&
@@ -22151,7 +22085,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
         void* sh_xh = nullptr;
         if (opt_.metal_optimize && n < kStageRows &&
-            L.sh_down.p && L.sh_down.scale == 1.0f && !poly::metal_planar_q8_is_registered(L.sh_down.p) &&
+            L.sh_down.p && L.sh_down.scale == 1.0f &&
             ((poly::metal_dense_a10_enabled() &&
               n >= (L.sh_down.type == kTypeBF16 ? 3 : 4) &&
               n <= poly::metal_a10_max_decode_rows() &&

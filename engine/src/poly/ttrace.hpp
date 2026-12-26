@@ -322,10 +322,6 @@ struct BcoDispatchInputs {
     bool reads_by_layer_ok = true;
     bool warm_resume_req = false;
     bool warm_resume_active = false;
-    bool chunk_req = false;
-    bool chunk_active = false;
-    bool chunk_blocked_by_batch_df2 = false;
-    bool chunk_blocked_by_basinkv_paged = false;
     bool fuse_first_step_req = false;
     bool fuse_first_step_active = false;
 };
@@ -339,12 +335,11 @@ inline DispatchPathState evaluate_bco_dispatch(const BcoDispatchInputs& in) {
     };
     DispatchPathState st{};
     st.name = "bco";
-    const bool any_explicit_req = in.warm_resume_req || in.chunk_req || in.fuse_first_step_req;
+    const bool any_explicit_req = in.warm_resume_req || in.fuse_first_step_req;
     if (!in.has_batch) {
         st.active = false;
         st.reason = "no_batch";
         if (in.warm_resume_req) join_detail(st.detail, "warm_resume");
-        if (in.chunk_req) join_detail(st.detail, "chunk");
         if (in.fuse_first_step_req) join_detail(st.detail, "fuse_first_step");
         st.is_downgrade = any_explicit_req;
         return st;
@@ -362,19 +357,10 @@ inline DispatchPathState evaluate_bco_dispatch(const BcoDispatchInputs& in) {
         st.is_downgrade = any_explicit_req;
         return st;
     }
-    const bool chunk_eligible = !in.chunk_blocked_by_batch_df2 && !in.chunk_blocked_by_basinkv_paged;
-    const bool eff_chunk_active = in.chunk_active && chunk_eligible;
     st.active = true;
     if (in.warm_resume_active || in.warm_resume_req) join_detail(st.detail, "warm_resume");
-    if (eff_chunk_active) join_detail(st.detail, "chunk");
     if (in.fuse_first_step_active) join_detail(st.detail, "fuse_first_step");
-    if (in.chunk_req && !chunk_eligible) {
-        st.reason = in.chunk_blocked_by_batch_df2 ? "chunk_excluded_by_batch_df2"
-                                                  : "chunk_excluded_by_basinkv_paged";
-        st.is_downgrade = true;
-    } else {
-        st.reason = "ok";
-    }
+    st.reason = "ok";
     return st;
 }
 

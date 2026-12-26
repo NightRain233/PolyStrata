@@ -1,4 +1,5 @@
 #pragma once
+#include "hw_topo.hpp"
 #include "strata/gpu/metal.hpp"
 #include <cstdint>
 #include <string>
@@ -45,8 +46,14 @@ const char* quant_name(int);
 bool is_apple10();
 /// Active Apple10 16-row decode tile mode (0=off, 1=large-matrix auto/1, 2=all).
 int metal_mulr16_mode();
-/// GPU expert deduplication table size (256 on >=16 GPU cores or Apple10 under autotune, 64 elsewhere).
+/// GPU expert deduplication table size (256 on >=16 GPU cores on Apple9/Apple10 gen17 under autotune, 64 elsewhere).
 int metal_dedup_max_count() noexcept;
+/// Apple10 lossless MMA + zero-barrier constant-LUT kernels for IQ3_XXS / IQ3_S (STRATA_METAL_IQ3_MMA).
+bool metal_iq3_mma_enabled() noexcept;
+/// Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (STRATA_METAL_Q8_KS4).
+bool metal_q8_ks4_enabled() noexcept;
+/// Metal k1/k1g/k1_gu_swiglu_q8 control for Q8_0, Q5_K, Q6_K MoE experts (STRATA_METAL_Q568_K1).
+int metal_q568_k1_mode() noexcept;
 /// Matrix-unit backend for Mmq::mul / mm_gemm_ex: Metal 4 MPP (mm.metal), pure Metal 3 simdgroup (mm_m3.metal),
 /// or scalar Q8_1 fallback (None).
 enum class MmBackend : int { None = 0, Metal3Simdgroup = 1, Metal4Mpp = 2 };
@@ -87,8 +94,12 @@ void set_mm_tile(const char* tile);
 void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int min_k = -1, int max_k = -1);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() / use_gemm_64() guard.
 void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
+/// Active state of STRATA_METAL_GEMM_AUTO_TILE (Apple10 gen17 under prefill_fuse by default; Apple11 stays off).
+bool metal_gemm_auto_tile_active() noexcept;
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_GEMM_SPLITK.
 void set_gemm_splitk_mode(int mode);
+/// Active state of STRATA_METAL_GEMM_SPLITK (default autotune on Apple9/Apple10 gen17; Apple11 stays off).
+bool metal_gemm_splitk_active() noexcept;
 /// Opt-in Apple10 small-N Split-K dense GEMM occupancy path (STRATA_METAL_GEMM_SMALL_N_SK, default 0).
 /// Active only when gpu::metal::optimize(), hw_topo().is_apple10, and mm_backend() == MmBackend::Metal4Mpp.
 bool metal_gemm_small_n_sk_enabled() noexcept;
@@ -107,12 +118,8 @@ void set_dq_cache_i8_enabled_for_test(int mode);
 void set_q8_decode_v2_for_test(int mode, int fast_mode = -1) noexcept;
 bool metal_q8_decode_v2_enabled() noexcept;
 int metal_q8_fast_mode() noexcept;
-/// M5 decode fast-path toggle (STRATA_METAL_M5_DECODE, unset = is_apple10()) and test override (-1/0/1).
-bool metal_m5_decode_enabled();
-void set_m5_decode_for_test(int mode) noexcept;
-/// Specialized multi-row IQ4_XS decode kernels (STRATA_METAL_IQ4XS_FAST, unset = Apple10 && > 24 GiB,
-/// or verified Apple9 tiers with autotune ON: apple9-m4-16g or apple9-m3-24g)
-/// and test override (-1 = env/auto, 0 = off, 1 = on).
+/// Specialized multi-row IQ4_XS decode kernels (STRATA_METAL_IQ4XS_FAST, unset = Apple10 gen17 && > 24 GiB,
+/// or Apple9 base tier with autotune ON) and test override (-1 = env/auto, 0 = off, 1 = on).
 bool metal_iq4xs_fast_enabled();
 void set_iq4xs_fast_for_test(int mode) noexcept;
 /// Opt-in Apple10 Metal 4 prefill acceleration (STRATA_METAL_PREFILL_A10, default 0).

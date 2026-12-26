@@ -60,11 +60,11 @@ inline constexpr bool gdn_step_adjoint_wo_eligible(bool metal_optimize, bool row
                                                    bool wo_valid, float wo_scale,
                                                    int wo_n_in, int wo_n_out,
                                                    int d_inner, int n_embd,
-                                                   bool planar_q8_registered, bool dense_fits,
+                                                   bool dense_fits,
                                                    bool seqs_adjoint_enabled) noexcept {
     return metal_optimize && rows_lt_stage && !q_wo && !dump && wo_valid && wo_scale == 1.0f &&
            wo_n_in == d_inner && wo_n_out == n_embd &&
-           !planar_q8_registered && dense_fits && seqs_adjoint_enabled;
+           dense_fits && seqs_adjoint_enabled;
 }
 
 }  // namespace strata::poly

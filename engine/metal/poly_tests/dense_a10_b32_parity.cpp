@@ -55,16 +55,6 @@ struct ScopedK8Reg {
     }
 };
 
-struct ScopedLegacyPlanarQ8Reg {
-    const void* ptr = nullptr;
-    ScopedLegacyPlanarQ8Reg(const void* p_in, size_t b, int ni, int no) : ptr(p_in) {
-        p::metal_planar_q8_register(ptr, b, ni, no);
-    }
-    ~ScopedLegacyPlanarQ8Reg() {
-        if (ptr) p::metal_planar_q8_unregister(ptr);
-    }
-};
-
 std::vector<uint8_t> make_q8_weights(int ni, int no, std::mt19937& rng) {
     ggml_quantize_init(GGML_TYPE_Q8_0);
     const size_t row_b = q::row_bytes(8, ni);
@@ -240,13 +230,11 @@ int test_hostile_guards(g::Stream s, bool is_a10) {
     const size_t w_bytes = size_t(no) * q::row_bytes(8, ni);
     Buffer d_w_k8(w_bytes);
     Buffer d_w_raw(w_bytes);
-    Buffer d_w_legacy(w_bytes);
     Buffer d_x(size_t(64) * 8448ULL * sizeof(float));
     Buffer d_xh(size_t(64) * 512ULL * sizeof(uint16_t) + 16ULL);
     Buffer d_y(size_t(64) * size_t(no) * sizeof(float) + 16ULL);
 
     ScopedK8Reg reg_k8(d_w_k8.ptr, w_bytes, ni, no);
-    ScopedLegacyPlanarQ8Reg reg_legacy(d_w_legacy.ptr, w_bytes, ni, no);
 
     // Baseline valid check (true on Apple10, false on non-Apple10).
     expect(p::metal_dense_a10_b32_fits(8, d_w_k8.ptr, 512, 64, 17) == is_a10, "valid rows=17");
@@ -278,10 +266,9 @@ int test_hostile_guards(g::Stream s, bool is_a10) {
     expect(!p::metal_dense_a10_b32_fits(12, d_w_k8.ptr, 512, 64, 24), "type=12 (Q4_K) rejected");
     expect(!p::metal_dense_a10_b32_fits(30, d_w_k8.ptr, 512, 64, 24), "type=30 (BF16) rejected");
 
-    // Invalid weights: null, un-packed raw, legacy planar Q8 registered, unaligned (+2B)
+    // Invalid weights: null, un-packed raw, unaligned (+2B)
     expect(!p::metal_dense_a10_b32_fits(8, nullptr, 512, 64, 24), "w==nullptr rejected");
     expect(!p::metal_dense_a10_b32_fits(8, d_w_raw.ptr, 512, 64, 24), "un-packed raw w rejected");
-    expect(!p::metal_dense_a10_b32_fits(8, d_w_legacy.ptr, 512, 64, 24), "legacy planar Q8 w rejected");
     const void* w_unaligned = static_cast<const uint8_t*>(d_w_k8.ptr) + 2;
     expect(!p::metal_dense_a10_b32_fits(8, w_unaligned, 512, 64, 24), "unaligned w (+2B) rejected");
 

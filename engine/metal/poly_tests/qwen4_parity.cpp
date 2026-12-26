@@ -2560,36 +2560,47 @@ int test_qsa_topk_small_and_attend_gated(g::Stream s) {
             ++bad;
         }
         p::metal_detail::set_m5_decode_for_test(-1);
-        // Unmeasured non-Apple10 tiers must stay OFF (M3 16 GiB, M3 10c 18 GiB, M3 Pro 14c 18/24 GiB,
-        // M3 10c 32 GiB, M3 7c 24 GiB, M2 10c 24 GiB).
-        struct TierCase { int gen; int cores; uint64_t ram_gib; };
-        const TierCase unmeasured_a9[] = {
-            {15, 10, 16}, {15, 10, 18}, {15, 14, 18}, {15, 14, 24},
-            {15, 16, 24}, {15, 10, 32}, {15,  7, 24}, {14, 10, 24},
+        // Non-Apple9-base / hard-boundary tiers must stay OFF (Apple7/8, <8 cores, Apple11).
+        struct TierCase { bool a10; bool a11; int gen; int cores; uint64_t ram_gib; };
+        const TierCase off_tiers[] = {
+            {false, false, 15,  7, 24},
+            {false, false, 16,  7, 16},
+            {false, false, 14, 10, 24},
+            {false, false, 13, 32, 64},
+            {true,  true,  18, 20, 64},
         };
-        t.is_apple10 = false;
-        for (const TierCase& tc : unmeasured_a9) {
+        for (const TierCase& tc : off_tiers) {
+            t.is_apple10 = tc.a10;
+            t.is_apple11 = tc.a11;
             t.gpu_gen = tc.gen;
             t.gpu_cores = tc.cores;
             t.host_ram_bytes = tc.ram_gib << 30;
             p::metal_detail::set_hw_topo_override_for_test(&t);
             if (fn()) {
-                std::printf("FAIL %s gate: expected false on unmeasured non-apple10 (gen=%d c=%d ram=%lluG)\n",
-                            env_name, tc.gen, tc.cores, static_cast<unsigned long long>(tc.ram_gib));
+                std::printf("FAIL %s gate: expected false on excluded tier (a10=%d a11=%d gen=%d c=%d ram=%lluG)\n",
+                            env_name, int(tc.a10), int(tc.a11), tc.gen, tc.cores,
+                            static_cast<unsigned long long>(tc.ram_gib));
                 ++bad;
             }
         }
-        // Verified Apple9 tiers: M4 (gen=16, 10c, 16 GiB) and M3 24 GiB (gen=15, 8c/10c, 24 GiB).
-        const TierCase verified_a9[] = {
-            {16, 10, 16}, {15, 8, 24}, {15, 10, 24},
+        // Apple9 base tiers (gen 15/16, >= 8 cores): M4 16G, M3 16G/24G, M3 Pro 14c, M4 Pro 20c.
+        const TierCase apple9_base[] = {
+            {false, false, 16, 10, 16},
+            {false, false, 15,  8, 24},
+            {false, false, 15, 10, 24},
+            {false, false, 15, 10, 16},
+            {false, false, 15, 14, 18},
+            {false, false, 16, 20, 48},
         };
-        for (const TierCase& tc : verified_a9) {
+        for (const TierCase& tc : apple9_base) {
+            t.is_apple10 = tc.a10;
+            t.is_apple11 = tc.a11;
             t.gpu_gen = tc.gen;
             t.gpu_cores = tc.cores;
             t.host_ram_bytes = tc.ram_gib << 30;
             p::metal_detail::set_hw_topo_override_for_test(&t);
             if (fn() != a9_m4_auto_on) {
-                std::printf("FAIL %s gate: expected %s on verified Apple9 (gen=%d c=%d ram=%lluG)\n",
+                std::printf("FAIL %s gate: expected %s on Apple9 base (gen=%d c=%d ram=%lluG)\n",
                             env_name, a9_m4_auto_on ? "true" : "false", tc.gen, tc.cores,
                             static_cast<unsigned long long>(tc.ram_gib));
                 ++bad;
@@ -4171,6 +4182,8 @@ int test_gr_up_mean_mpp(g::Stream s) {
     g::metal::set_optimize(true);
     p::metal_detail::MetalHwTopo topo = p::metal_detail::hw_topo();
     topo.is_apple10 = true;
+    topo.is_apple11 = false;
+    topo.gpu_gen = 17;
     p::metal_detail::set_hw_topo_override_for_test(&topo);
     setenv("STRATA_METAL_GR_FUSED", "1", 1);
 

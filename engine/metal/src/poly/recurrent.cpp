@@ -84,7 +84,8 @@ const std::string& recurrent_bf16_source() {
 bool gdn_mpp_enabled() {
     const char* v = std::getenv("STRATA_METAL_GDN_MPP");
     const int mode = (v && *v) ? (std::string_view(v) != "0" ? 1 : 0) : -1;
-    return metal_detail::gdn_mpp_enabled_for(metal_detail::hw_topo().is_apple10, mode);
+    return metal_detail::gdn_mpp_enabled_for(
+        metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo()), mode);
 }
 std::atomic<int> g_gdn_wy_m3_override{-1};
 bool gdn_wy_m3_ready() {

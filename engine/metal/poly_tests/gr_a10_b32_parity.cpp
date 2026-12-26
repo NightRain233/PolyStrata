@@ -118,19 +118,6 @@ struct ScopedPlanarPackReg {
     ScopedPlanarPackReg& operator=(const ScopedPlanarPackReg&) = delete;
 };
 
-struct ScopedLegacyPlanarReg {
-    const void* ptr = nullptr;
-    size_t bytes = 0;
-    ScopedLegacyPlanarReg(const void* p_dev, size_t b, int64_t n_in, int64_t n_out) : ptr(p_dev), bytes(b) {
-        if (ptr && bytes) p::metal_planar_q8_register(ptr, bytes, n_in, n_out);
-    }
-    ~ScopedLegacyPlanarReg() {
-        if (ptr && bytes) p::metal_planar_q8_unregister_range(ptr, bytes);
-    }
-    ScopedLegacyPlanarReg(const ScopedLegacyPlanarReg&) = delete;
-    ScopedLegacyPlanarReg& operator=(const ScopedLegacyPlanarReg&) = delete;
-};
-
 inline double sig64(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 struct L2Err {
@@ -372,8 +359,6 @@ int test_invalid_and_hostile_guards(g::Stream s, bool is_a10, bool has_m4) {
     Buffer d_adj_slab(wd_only_b + wi_b);
     // Unregistered raw Q8_0 weights
     Buffer d_wd_raw(wd_merged_b), d_wi_raw(wi_b), d_wu_raw(wu_b);
-    // Legacy Planar Q8_0 registered weights
-    Buffer d_wd_leg(wd_merged_b), d_wi_leg(wi_b), d_wu_leg(wu_b);
     // Activations & outputs
     Buffer d_r(size_t(64) * size_t(hc_dim) * sizeof(float));
     Buffer d_bo(size_t(64) * size_t(n_embd) * sizeof(float));
@@ -389,9 +374,6 @@ int test_invalid_and_hostile_guards(g::Stream s, bool is_a10, bool has_m4) {
                                    p::PlanarPackFormat::Q8_0_K8, hc_dim, hc);
     ScopedPlanarPackReg reg_wi(d_wi_k8.ptr, wi_b, p::PlanarPackFormat::Q8_0_K8, hc_dim, hc);
     ScopedPlanarPackReg reg_wu(d_wu_k8.ptr, wu_b, p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
-    ScopedLegacyPlanarReg reg_leg_wd(d_wd_leg.ptr, wd_merged_b, hc_dim, hc_lr + hc);
-    ScopedLegacyPlanarReg reg_leg_wi(d_wi_leg.ptr, wi_b, hc_dim, hc);
-    ScopedLegacyPlanarReg reg_leg_wu(d_wu_leg.ptr, wu_b, hc_lr, hc_dim);
 
     p::metal_gr_a10_b32_set_override(1);
 
@@ -461,13 +443,6 @@ int test_invalid_and_hostile_guards(g::Stream s, bool is_a10, bool has_m4) {
     reject_call("raw_w_up", 8, d_wd_k8.ptr, 0, nullptr, true, 8, d_wu_raw.ptr,
                 d_r.as(), nullptr, nullptr, d_wn.as(), d_mix.as(), d_inj.as(), n_embd, hc, hc_lr, rows);
     reject_call("raw_w_inj", 8, d_wd_only_k8.ptr, 8, d_wi_raw.ptr, true, 8, d_wu_k8.ptr,
-                d_r.as(), nullptr, nullptr, d_wn.as(), d_mix.as(), d_inj.as(), n_embd, hc, hc_lr, rows);
-    // Legacy Planar Q8_0 weights
-    reject_call("legacy_planar_w_down", 8, d_wd_leg.ptr, 0, nullptr, true, 8, d_wu_k8.ptr,
-                d_r.as(), nullptr, nullptr, d_wn.as(), d_mix.as(), d_inj.as(), n_embd, hc, hc_lr, rows);
-    reject_call("legacy_planar_w_up", 8, d_wd_k8.ptr, 0, nullptr, true, 8, d_wu_leg.ptr,
-                d_r.as(), nullptr, nullptr, d_wn.as(), d_mix.as(), d_inj.as(), n_embd, hc, hc_lr, rows);
-    reject_call("legacy_planar_w_inj", 8, d_wd_only_k8.ptr, 8, d_wi_leg.ptr, true, 8, d_wu_k8.ptr,
                 d_r.as(), nullptr, nullptr, d_wn.as(), d_mix.as(), d_inj.as(), n_embd, hc, hc_lr, rows);
     // Truncated merged w_down (only hc_lr rows registered) with has_inj=true, w_inj=nullptr
     reject_call("truncated_merged_inj", 8, d_wd_only_k8.ptr, 0, nullptr, true, 8, d_wu_k8.ptr,

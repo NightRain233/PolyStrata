@@ -24,7 +24,6 @@ struct BcoFoldLastPrereqs {
     bool any_co_non_exact = false;
     bool engine_co_reads = false;
     bool basinkv_paged = false;
-    bool chunk_co = false;
     bool stable = false;
     bool bco_split_active = false;
     int64_t max_new = 0;
@@ -38,7 +37,7 @@ struct BcoFoldLastPrereqs {
 inline bool bco_fold_last_eligible(const BcoFoldLastPrereqs& p) noexcept {
     if (!p.env_enabled || !p.decision_empty || !p.admit_valid || p.prefill_only || p.ephemeral ||
         !p.pictures_empty || !p.co_set_non_empty || !p.any_co_non_exact || !p.engine_co_reads ||
-        p.basinkv_paged || p.chunk_co || p.stable || p.bco_split_active ||
+        p.basinkv_paged || p.stable || p.bco_split_active ||
         p.max_new != 1 || p.prompt_len < 2 || !p.can_bco_read_with_logits) {
         return false;
     }
@@ -56,7 +55,6 @@ struct BcoFoldChunkCheck {
     bool last = false;
     bool bco_split_active = false;
     bool stable = false;
-    bool chunk_co = false;
     bool can_bco_read_with_logits = false;
     int64_t pos = 0;
     int64_t chunk_m = 0;
@@ -75,7 +73,7 @@ enum class BcoFoldChunkAction {
 inline BcoFoldChunkAction bco_fold_last_chunk_action(const BcoFoldChunkCheck& c) noexcept {
     if (!c.bco_fold_this) return BcoFoldChunkAction::normal;
     const bool aligned_final =
-        c.has_co_read && c.text && !c.last && !c.bco_split_active && !c.stable && !c.chunk_co &&
+        c.has_co_read && c.text && !c.last && !c.bco_split_active && !c.stable &&
         c.can_bco_read_with_logits && c.pos >= 0 && c.prompt_len >= 2 && c.pos < c.prompt_len &&
         c.chunk_m > 0 && c.chunk_m == (c.prompt_len - c.pos);
     return aligned_final ? BcoFoldChunkAction::fold_execute : BcoFoldChunkAction::abort_fold;

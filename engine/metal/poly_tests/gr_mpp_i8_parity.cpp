@@ -2002,7 +2002,7 @@ int test_q8_k8_parity(g::Stream s, bool is_a10) {
     }
 
     // 2) End-to-end metal_gr_mpp_up_gate_mean on GPU-repacked TileQ8_0_K8 weights across FP16, INT8 V1, and INT8 V2,
-    //    plus fail-closed rejection on non-k8 planar format (Q8_0_Legacy) and misaligned Q8_0_K8 pointer.
+    //    plus fail-closed rejection on non-k8 planar format (Q6_K_N8) and misaligned Q8_0_K8 pointer.
     {
         const int rows = 256, n_embd = 2048, hc = 4, hc_dim = hc * n_embd, hc_lr = 256;
         auto r_h = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.2f);
@@ -2023,12 +2023,12 @@ int test_q8_k8_parity(g::Stream s, bool is_a10) {
         p::repack_q8_0_to_k8_inplace_gpu(d_wup.ptr, hc_lr, hc_dim, s);
         ck(g::stream_synchronize(s));
 
-        // Fail-closed guard: Q8_0_Legacy registration must be rejected.
-        p::metal_planar_pack_register(d_wup.ptr, w_up.raw.size(), p::PlanarPackFormat::Q8_0_Legacy, hc_lr, hc_dim);
+        // Fail-closed guard: Q6_K_N8 registration must be rejected for Q8_0 w_up.
+        p::metal_planar_pack_register(d_wup.ptr, w_up.raw.size(), p::PlanarPackFormat::Q6_K_N8, hc_lr, hc_dim);
         if (p::metal_gr_mpp_up_gate_mean(true, d_lo_in.as(), d_lo_sc.ptr, d_inj.as(),
                                          d_wup.ptr, d_gate.ptr, d_mq.ptr, d_mix.as(),
                                          n_embd, hc, hc_lr, rows, s)) {
-            std::printf("FAIL q8_k8: Q8_0_Legacy must fail closed\n");
+            std::printf("FAIL q8_k8: Q6_K_N8 must fail closed\n");
             ++bad;
         }
         p::metal_planar_pack_unregister_range(d_wup.ptr, w_up.raw.size());

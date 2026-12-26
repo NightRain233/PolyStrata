@@ -618,6 +618,7 @@ public:
     const std::vector<int64_t>& test_use() const { return use_; }
     const std::vector<float>& test_recent() const { return recent_; }
     static bool test_metal_gpu_embed_enabled() noexcept { return metal_gpu_embed_enabled(); }
+    static int test_metal_small_n_mmvq_max_no() noexcept { return metal_small_n_mmvq_max_no(); }
     void set_cache_bias(float b) { opt_.cache_bias = b; }
     bool test_picks_like_alone() const { return picks_like_alone(); }
     bool card_cache_bias() const override { return supports_card_cache_bias; }
@@ -3746,8 +3747,31 @@ int main() {
 
                 md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
                 md::set_metal_autotune_override_for_test(1);
-                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
-                        "unmeasured m3_pro_14c_24g must keep step_bell OFF when STRATA_METAL_STEP_BELL is unset");
+                require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "m3_pro_14c_24g (apple9-stream-base) enables step_bell when STRATA_METAL_STEP_BELL is unset");
+
+                // Negative boundaries: apple9-base (>16c/>24G), Apple8 (M2), and Apple11 keep step_bell OFF.
+                md::MetalHwTopo m4_pro_20c_48g{};
+                m4_pro_20c_48g.is_apple10 = false;
+                m4_pro_20c_48g.gpu_gen = 16;
+                m4_pro_20c_48g.gpu_cores = 20;
+                m4_pro_20c_48g.host_ram_bytes = 48 * kGiB;
+                md::MetalHwTopo m2_10c_24g{};
+                m2_10c_24g.is_apple10 = false;
+                m2_10c_24g.gpu_gen = 14;
+                m2_10c_24g.gpu_cores = 10;
+                m2_10c_24g.host_ram_bytes = 24 * kGiB;
+                md::MetalHwTopo m6_12c_24g{};
+                m6_12c_24g.is_apple10 = true;
+                m6_12c_24g.is_apple11 = true;
+                m6_12c_24g.gpu_gen = 18;
+                m6_12c_24g.gpu_cores = 12;
+                m6_12c_24g.host_ram_bytes = 24 * kGiB;
+                for (const md::MetalHwTopo* off_t : {&m4_pro_20c_48g, &m2_10c_24g, &m6_12c_24g}) {
+                    md::set_hw_topo_override_for_test(off_t);
+                    require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                            "non-streaming / Apple8 / Apple11 must keep step_bell OFF when STRATA_METAL_STEP_BELL is unset");
+                }
 
                 md::set_hw_topo_override_for_test(nullptr);
                 md::set_metal_autotune_override_for_test(-1);
@@ -5562,6 +5586,8 @@ int main() {
 
                 MetalHwTopo a10_64{};
                 a10_64.is_apple10 = true;
+                a10_64.is_apple11 = false;
+                a10_64.gpu_gen = 17;
                 a10_64.gpu_cores = 40;
                 a10_64.host_ram_bytes = 64 * kGiB;
                 strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
@@ -5613,15 +5639,50 @@ int main() {
                 require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
                         "resolve_metal_prompt_batch: Apple9 128 GiB must keep 1024");
 
-                // Dynamic hw_topo tracking: Engine::metal_gpu_embed_enabled() must not latch is_apple10.
-                const char* gpu_embed_env = std::getenv("STRATA_METAL_GPU_EMBED");
-                if (!gpu_embed_env || !*gpu_embed_env) {
-                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
-                    require(MemoryEngine::test_metal_gpu_embed_enabled(),
-                            "metal_gpu_embed_enabled: expected true under Apple10 hw_topo override");
-                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a9_128);
-                    require(!MemoryEngine::test_metal_gpu_embed_enabled(),
-                            "metal_gpu_embed_enabled: expected false under Apple9 hw_topo override");
+                // Sealed Apple10 gen17 gates: Engine::metal_small_n_mmvq_max_no(), Engine::metal_gpu_embed_enabled(),
+                // Qwen4::metal_gpu_ple_enabled(), Qwen4::metal_df2_fuse_next_enabled() across Apple10 gen17,
+                // Apple11 (baseline), Apple9, and STRATA_METAL_AUTOTUNE=0 rollback.
+                {
+                    MetalHwTopo a11_24{};
+                    a11_24.is_apple10 = true;
+                    a11_24.is_apple11 = true;
+                    a11_24.gpu_gen = 18;
+                    a11_24.gpu_cores = 12;
+                    a11_24.host_ram_bytes = 24 * kGiB;
+
+                    const bool prev_opt = strata::gpu::metal::optimize();
+                    strata::gpu::metal::set_optimize(true);
+
+                    const auto env_unset = [](const char* name) noexcept {
+                        const char* v = std::getenv(name);
+                        return !v || !*v;
+                    };
+                    auto check_engine_qwen4_gates = [&](const MetalHwTopo& t, int at_mode, bool expect_on,
+                                                        const char* tag) {
+                        strata::poly::metal_detail::set_hw_topo_override_for_test(&t);
+                        strata::poly::metal_detail::set_metal_autotune_override_for_test(at_mode);
+                        if (env_unset("STRATA_METAL_SMALL_N_MMVQ")) {
+                            require(MemoryEngine::test_metal_small_n_mmvq_max_no() == (expect_on ? 4096 : 0), tag);
+                        }
+                        if (env_unset("STRATA_METAL_GPU_EMBED")) {
+                            require(MemoryEngine::test_metal_gpu_embed_enabled() == expect_on, tag);
+                        }
+                        if (env_unset("STRATA_METAL_GPU_PLE")) {
+                            require(strata::poly::Qwen4::metal_gpu_ple_enabled() == expect_on, tag);
+                        }
+                        if (env_unset("STRATA_METAL_DF2_FUSE_NEXT")) {
+                            require(strata::poly::Qwen4::metal_df2_fuse_next_enabled() == expect_on, tag);
+                        }
+                    };
+
+                    check_engine_qwen4_gates(a10_64, 1, true,  "engine/qwen4 gates: Apple10 gen17 autotune=1 -> ON");
+                    check_engine_qwen4_gates(a11_24, 1, false, "engine/qwen4 gates: Apple11 autotune=1 -> OFF");
+                    check_engine_qwen4_gates(a9_128, 1, false, "engine/qwen4 gates: Apple9 autotune=1 -> OFF");
+                    check_engine_qwen4_gates(a10_64, 0, false, "engine/qwen4 gates: Apple10 gen17 autotune=0 -> OFF");
+
+                    strata::gpu::metal::set_optimize(prev_opt);
+                    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
                 }
             }
         }

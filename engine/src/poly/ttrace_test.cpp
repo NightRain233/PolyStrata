@@ -345,10 +345,10 @@ void test_dispatch_path_evaluators() {
               "bco: no_batch without env request");
 
         in.warm_resume_req = true;
-        in.chunk_req = true;
+        in.fuse_first_step_req = true;
         st = evaluate_bco_dispatch(in);
-        check(!st.active && st.reason == "no_batch" && st.detail == "warm_resume,chunk" && st.is_downgrade,
-              "bco: no_batch with explicit warm_resume+chunk flags downgrade");
+        check(!st.active && st.reason == "no_batch" && st.detail == "warm_resume,fuse_first_step" && st.is_downgrade,
+              "bco: no_batch with explicit warm_resume+fuse_first_step flags downgrade");
 
         in = {};
         in.has_batch = true;
@@ -367,7 +367,7 @@ void test_dispatch_path_evaluators() {
         in.has_batch = true;
         in.co_reads_ok = false;
         in.reads_by_layer_ok = false;
-        in.chunk_req = true;
+        in.fuse_first_step_req = true;
         st = evaluate_bco_dispatch(in);
         check(!st.active && st.reason == "unsupported_topology" && st.detail == "no_reads_by_layer" && st.is_downgrade,
               "bco: looped/non-reads_by_layer unsupported_topology downgrade");
@@ -375,34 +375,11 @@ void test_dispatch_path_evaluators() {
         in = {};
         in.has_batch = true;
         in.co_reads_ok = true;
-        in.chunk_active = true;
         in.warm_resume_req = true;
         in.fuse_first_step_active = true;
         st = evaluate_bco_dispatch(in);
-        check(st.active && st.reason == "ok" && st.detail == "warm_resume,chunk,fuse_first_step" && !st.is_downgrade,
-              "bco: batch active with warm_resume,chunk,fuse_first_step");
-
-        // Tier-default chunk excluded by batch_df2: chunk omitted from detail, no downgrade.
-        in.chunk_req = false;
-        in.chunk_blocked_by_batch_df2 = true;
-        st = evaluate_bco_dispatch(in);
         check(st.active && st.reason == "ok" && st.detail == "warm_resume,fuse_first_step" && !st.is_downgrade,
-              "bco: tier-default chunk excluded by batch_df2 cleanly");
-
-        // Explicit STRATA_POLY_BCO_CHUNK=1 excluded by batch_df2 -> downgrade.
-        in.chunk_req = true;
-        st = evaluate_bco_dispatch(in);
-        check(st.active && st.reason == "chunk_excluded_by_batch_df2" && st.detail == "warm_resume,fuse_first_step" &&
-                  st.is_downgrade,
-              "bco: explicit chunk excluded by batch_df2 downgrade");
-
-        // Explicit STRATA_POLY_BCO_CHUNK=1 excluded by basinkv_paged -> downgrade.
-        in.chunk_blocked_by_batch_df2 = false;
-        in.chunk_blocked_by_basinkv_paged = true;
-        st = evaluate_bco_dispatch(in);
-        check(st.active && st.reason == "chunk_excluded_by_basinkv_paged" &&
-                  st.detail == "warm_resume,fuse_first_step" && st.is_downgrade,
-              "bco: explicit chunk excluded by basinkv_paged downgrade");
+              "bco: batch active with warm_resume,fuse_first_step");
 
         in = {};
         in.has_batch = true;
