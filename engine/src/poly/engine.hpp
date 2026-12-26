@@ -3047,14 +3047,18 @@ protected:
         uint64_t reclaimable_bytes,
         uint64_t compressor_bytes = 0,
         uint64_t swap_used_bytes = 0,
-        uint32_t pressure_level = 0);
+        uint32_t pressure_level = 0,
+        bool elastic_uma = false);
     static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes,
                                           bool swap_growing = false,
                                           uint32_t pressure_level = 0,
-                                          bool severe_swap_thrash = false) noexcept;
+                                          bool severe_swap_thrash = false,
+                                          bool elastic_uma = false) noexcept;
     static bool metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
                                       uint64_t low_swap_bytes,
-                                      uint64_t prev_swapout_bytes = UINT64_MAX) noexcept;
+                                      uint64_t prev_swapout_bytes = UINT64_MAX,
+                                      bool elastic_uma = false) noexcept;
+    static bool metal_elastic_uma_enabled() noexcept;
     static bool metal_pool_reseed_allowed(
         bool rekeep_backed_off,
         size_t avail_bytes,
@@ -3065,7 +3069,8 @@ protected:
         uint64_t low_swap_bytes,
         const char** reason_out = nullptr,
         uint64_t prev_swapout_bytes = UINT64_MAX,
-        bool in_place = false) noexcept;
+        bool in_place = false,
+        bool elastic_uma = false) noexcept;
     virtual MetalVmStats metal_vm_stats() const;
     virtual uint64_t metal_now_ms() const;
     virtual uint32_t metal_end_read_settle_sleep_ms() const noexcept { return 50; }
@@ -3079,6 +3084,8 @@ protected:
     size_t metal_host_reserve() const;
     size_t metal_small_ram_cap() const;
     size_t metal_host_footprint_bytes() const;
+    size_t metal_process_phys_footprint_bytes() const noexcept;
+    size_t metal_used_non_cache_bytes(size_t metal_allocated, size_t held_cache) const;
     size_t metal_planned_pool_bytes() const;
     int64_t metal_auto_ram_experts_mib(size_t budget_bytes) const;
     int default_stage_mib(bool lend) const;
