@@ -31895,6 +31895,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_A10_Q8_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10_q8_mpp.cpp",
+     "line": 40,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (graduation-candidate) Apple10 Metal 4 matmul2d FP16 MPP multi-sequence Q8_0 QSA decode attention (R <= 512 via device-side paired same-sequence descriptors, 1-segment and 2-segment CoW; default OFF =0; requires Apple10 Metal4Mpp and --metal-optimize; allocates 0 GPU bytes when disabled or on non-Apple10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_A10_SOLO_COW",
    "backends": [
     "metal"

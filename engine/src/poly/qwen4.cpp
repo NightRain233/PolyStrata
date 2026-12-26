@@ -73,6 +73,7 @@
 #include "../../metal/src/poly/router_a10.hpp"
 #include "../../metal/src/poly/qsa_a10.hpp"
 #include "../../metal/src/poly/qsa_a10_nvfp4_mpp.hpp"
+#include "../../metal/src/poly/qsa_a10_q8_mpp.hpp"
 #include "../../metal/src/poly/qsa_score_r256.hpp"
 #endif
 #ifdef STRATA_POLY_GDN_MMA
@@ -973,6 +974,7 @@ Qwen4::~Qwen4() {
     OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_nvfp4_mpp_release_stream(st_);
+    q4_qsa_a10_q8_mpp_release_stream(st_);
 #endif
 #if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
     if (XdnaLinearEngine* npu = npu_xdna_find_engine(static_cast<const Engine*>(this))) {
@@ -7479,6 +7481,7 @@ void Qwen4::on_loaded() {
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     q4_qsa_a10_nvfp4_mpp_warm_pipelines();
+    q4_qsa_a10_q8_mpp_warm_pipelines();
     q4_qsa_score_r256_warm_pipelines();
     poly::warm_gr_a10_b32_pipelines();
     prewarm_metal_qsa_topk_dp();
@@ -11091,6 +11094,7 @@ void Qwen4::on_before_capture() {
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     q4_qsa_a10_nvfp4_mpp_warm_pipelines();
+    q4_qsa_a10_q8_mpp_warm_pipelines();
     q4_qsa_score_r256_warm_pipelines();
     poly::warm_gr_a10_b32_pipelines();
     prewarm_metal_qsa_topk_dp();
@@ -13254,6 +13258,16 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         metal_detail::QsaA10SeqsDevDesc nvfp4_mpp_descs[metal_detail::QsaA10SeqsDevDesc::kMaxRows];
         bool nvfp4_mpp_any_pfx_kv = false;
         int nvfp4_mpp_max_room = 1;
+        const bool use_q8_mpp_full =
+            q8 && any_sparse && !store_only && !ro_step_verify_tree_ && kv_rs_ == 0 &&
+            n_kv_ > 0 && (n_head_ % n_kv_) == 0 && (n_head_ / n_kv_) <= 8 &&
+            n >= 1 && n <= buf_rows_ && n <= metal_detail::QsaA10Q8SeqsDevDesc::kMaxRows &&
+            metal_qsa_a10_q8_mpp_enabled() &&
+            !gpu::stream_capturing(static_cast<gpu::Stream>(st_));
+        std::vector<metal_detail::QsaA10Q8SeqsDevDesc> q8_mpp_descs;
+        if (use_q8_mpp_full) q8_mpp_descs.resize(size_t(n));
+        bool q8_mpp_any_pfx_kv = false;
+        int q8_mpp_max_room = 1;
         bool r256_kv_stored = false;
         bool r256_score_done = false;
         const bool r256_grouped = metal_qsa_score_r256_grouped_enabled();
@@ -13323,7 +13337,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     : 0;
                 const bool r256_score_ok = (max_score_rows > Q4MetalKvSeqs::kMax) ||
                                            (r256_grouped && max_score_rows >= 2 &&
-                                            (n <= Q4MetalKvSeqs::kMax || use_nvfp4_mpp_full));
+                                            (n <= Q4MetalKvSeqs::kMax || use_nvfp4_mpp_full || use_q8_mpp_full));
                 if (r256_score_ok) {
                     const void* pools_r256[kQsaScoreR256MaxRows]{};
                     const void* pfx_pools_r256[kQsaScoreR256MaxRows]{};
@@ -13474,10 +13488,27 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     dd.pfx_len = kv_seqs.pfx_len[r];
                     dd.pad = 0;
                 }
+                if (use_q8_mpp_full) {
+                    auto& dd = q8_mpp_descs[size_t(g_r)];
+                    dd.k_data = kv_seqs.k_data[r];
+                    dd.k_scales = kv_seqs.k_scales[r];
+                    dd.v_data = kv_seqs.v_data[r];
+                    dd.v_scales = kv_seqs.v_scales[r];
+                    dd.pfx_k_data = kv_seqs.pfx_k_data[r];
+                    dd.pfx_k_scales = kv_seqs.pfx_k_scales[r];
+                    dd.pfx_v_data = kv_seqs.pfx_v_data[r];
+                    dd.pfx_v_scales = kv_seqs.pfx_v_scales[r];
+                    dd.pfx_len = kv_seqs.pfx_len[r];
+                    dd.pad = 0;
+                }
             }
             if (use_nvfp4_mpp_full) {
                 nvfp4_mpp_any_pfx_kv = nvfp4_mpp_any_pfx_kv || any_pfx_kv;
                 if (max_room > nvfp4_mpp_max_room) nvfp4_mpp_max_room = max_room;
+            }
+            if (use_q8_mpp_full) {
+                q8_mpp_any_pfx_kv = q8_mpp_any_pfx_kv || any_pfx_kv;
+                if (max_room > q8_mpp_max_room) q8_mpp_max_room = max_room;
             }
             if (!r256_kv_stored) {
                 q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
@@ -13708,7 +13739,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                                                     max_blocks_row + off);
                         }
                     }
-                    const int sel_off = use_nvfp4_mpp_full ? g_off : off;
+                    const int sel_off = (use_nvfp4_mpp_full || use_q8_mpp_full) ? g_off : off;
                     q4_qsa_topk_seqs_metal(score_, score_stride,
                                            qsa_sel_ids_ + (size_t) sel_off * (size_t) qsa_sel_cap_,
                                            qsa_sel_cap_, qsa_sel_count_ + sel_off, top_blocks, B.idx_block,
@@ -13720,7 +13751,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     off = end;
                 }
                 }
-                if (use_nvfp4_mpp_full) {
+                if (use_nvfp4_mpp_full || use_q8_mpp_full) {
                     blk_off = blk_end;
                     continue;
                 }
@@ -13843,6 +13874,85 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                                 break;
                             }
                             throw std::runtime_error("Qwen4::attn_rows: nvfp4_mpp fallback sparse metal attend failed");
+                        }
+                    }
+                    fb_off = fb_end;
+                }
+            }
+        }
+        if (use_q8_mpp_full) {
+            bool mpp_done = false;
+            if (q_wo) {
+                mpp_done = q4_qsa_a10_attend_seqs_q8_mpp_try(
+                    q_, q8_mpp_descs.data(), n, q8_mpp_any_pfx_kv,
+                    qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                    qg_, nullptr, nullptr, q8_, score_, score_floats_,
+                    head_dim_, n_head_, n_kv_, attn_scale_, st_);
+            } else {
+                mpp_done = q4_qsa_a10_attend_seqs_q8_mpp_try(
+                    q_, q8_mpp_descs.data(), n, q8_mpp_any_pfx_kv,
+                    qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                    nullptr, nullptr, att_, nullptr, score_, score_floats_,
+                    head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                if (mpp_done) {
+                    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+                }
+            }
+            if (!mpp_done) {
+                for (int fb_off = 0; fb_off < n; ) {
+                    const int fb_end = std::min(n, fb_off + Q4MetalKvSeqs::kMax);
+                    const int n_fb = fb_end - fb_off;
+                    Q4MetalKvSeqs fb_seqs{};
+                    fb_seqs.n_rows = n_fb;
+                    fb_seqs.is_q8 = 1;
+                    bool fb_pfx = false;
+                    for (int r = 0; r < n_fb; ++r) {
+                        const auto& dd = q8_mpp_descs[size_t(fb_off + r)];
+                        fb_seqs.k_data[r] = const_cast<void*>(dd.k_data);
+                        fb_seqs.k_scales[r] = const_cast<void*>(dd.k_scales);
+                        fb_seqs.v_data[r] = const_cast<void*>(dd.v_data);
+                        fb_seqs.v_scales[r] = const_cast<void*>(dd.v_scales);
+                        fb_seqs.pfx_k_data[r] = dd.pfx_k_data;
+                        fb_seqs.pfx_k_scales[r] = dd.pfx_k_scales;
+                        fb_seqs.pfx_v_data[r] = dd.pfx_v_data;
+                        fb_seqs.pfx_v_scales[r] = dd.pfx_v_scales;
+                        fb_seqs.pfx_len[r] = dd.pfx_len;
+                        if (dd.pfx_len > 0) fb_pfx = true;
+                    }
+                    float* out_sub = q_wo ? nullptr : (att_ + (size_t) fb_off * hq);
+                    const float* qg_sub = qg_ + (size_t) fb_off * 2 * hq;
+                    void* q8_sub = q_wo ? (static_cast<uint8_t*>(q8_) + (size_t) fb_off * q8_wo_row) : nullptr;
+                    const int32_t* ids_sub = qsa_sel_ids_ + (size_t) fb_off * (size_t) qsa_sel_cap_;
+                    const int32_t* cnt_sub = qsa_sel_count_ + fb_off;
+                    bool a10_done = false;
+                    if (metal_qsa_a10_fast_enabled() && (!fb_pfx || metal_qsa_a10_cow_enabled())) {
+                        if (q_wo) {
+                            a10_done = q4_qsa_a10_attend_seqs(q_ + (size_t) fb_off * hq, fb_seqs,
+                                                              ids_sub, qsa_sel_cap_, cnt_sub,
+                                                              qg_sub, nullptr, nullptr, q8_sub, score_, score_floats_,
+                                                              head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                        } else {
+                            a10_done = q4_qsa_a10_attend_seqs(q_ + (size_t) fb_off * hq, fb_seqs,
+                                                              ids_sub, qsa_sel_cap_, cnt_sub,
+                                                              nullptr, nullptr, out_sub, nullptr, score_, score_floats_,
+                                                              head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                            if (a10_done) {
+                                mul_sigmoid(out_sub, qg_sub + head_dim_, head_dim_, n_fb * n_head_, 2 * head_dim_,
+                                            false, st_);
+                            }
+                        }
+                    }
+                    if (!a10_done) {
+                        const int max_sel = std::min(q8_mpp_max_room, qsa_sel_cap_);
+                        if (!q4_attend_seqs_256_qsa_metal(q_ + (size_t) fb_off * hq, fb_seqs,
+                                                          ids_sub, qsa_sel_cap_, cnt_sub, max_sel,
+                                                          out_sub, qg_sub, q8_sub,
+                                                          n_head_, n_kv_, attn_scale_, st_)) {
+                            if (fb_off == 0 && fb_end == n) {
+                                all_chunks_ok = false;
+                                break;
+                            }
+                            throw std::runtime_error("Qwen4::attn_rows: q8_mpp fallback sparse metal attend failed");
                         }
                     }
                     fb_off = fb_end;
