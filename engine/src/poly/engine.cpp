@@ -2309,13 +2309,6 @@ bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
         env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo());
 }
 
-namespace {
-inline bool metal_router_flush_enabled() noexcept {
-    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_FLUSH");
-    return metal_detail::metal_router_flush_policy(env);
-}
-}  // namespace
-
 int Engine::metal_short_read_no_stage_max() const noexcept {
     if (metal_short_read_no_stage_max_env_ >= 0) return metal_short_read_no_stage_max_env_;
     return metal_detail::metal_tier_defaults_now().short_read_no_stage_max;
@@ -16132,6 +16125,10 @@ void Engine::end_read(bool allow_refill) {
     on_end_read();
     lend_give();
 #if defined(STRATA_GPU_METAL)
+    const int64_t bell_read_rows = std::exchange(metal_bell_read_rows_, 0);
+    if (metal_bell_adapt_active_) {
+        metal_bell_adapt_.on_prompt_prefill(bell_read_rows);
+    }
     const bool not_capturing = !in_read_ && !gpu::stream_capturing(static_cast<gpu::Stream>(st_));
     const bool release_deferred_mmq =
         metal_moe_mmq_base_ != nullptr && !metal_moe_mmq_captured_.load(std::memory_order_acquire) && not_capturing;
@@ -19567,6 +19564,23 @@ void Engine::load(const Options& o) {
     }
 #endif
     prepare_lm_head();
+#if defined(STRATA_GPU_METAL)
+    {
+        const int bell_env_tri = metal_detail::parse_optional_bool_env("STRATA_METAL_BELL");
+        const int adapt_env_tri = metal_detail::parse_optional_bool_env("STRATA_METAL_BELL_ADAPT");
+        const int flush_env_tri = metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_FLUSH");
+        const auto& topo = metal_detail::hw_topo();
+        metal_bell_adapt_active_ =
+            metal_detail::metal_bell_adapt_model_eligible(n_moe_, n_used_) &&
+            metal_detail::metal_bell_adapt_policy(adapt_env_tri, bell_env_tri, metal_auto, topo);
+        metal_router_flush_active_ =
+            metal_detail::metal_router_flush_auto_policy(flush_env_tri, metal_auto, topo);
+        metal_bell_adapt_frozen_ = false;
+        metal_bell_read_rows_ = 0;
+        metal_bell_adapt_.reset_for_workload(
+            metal_detail::metal_bell_adapt_initial_state(opt_.cache_bias, opt_.skip_weight, opt_.defer_rank));
+    }
+#endif
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
     // guess of a window, a window is four tokens: the copies come out of what the experts would have.  A model
@@ -22658,6 +22672,10 @@ void Engine::warmup_serve_graphs() {
         Stats prev_stats;
         std::vector<int64_t> prev_use;
         std::vector<float> prev_recent;
+        bool prev_bell_adapt_active;
+        bool prev_bell_adapt_frozen;
+        int64_t prev_bell_read_rows;
+        metal_detail::MetalBellAdaptState prev_bell_adapt;
         bool done = false;
         ~WarmupGuard() {
             if (!done) {
@@ -22682,10 +22700,16 @@ void Engine::warmup_serve_graphs() {
             e.stats_ = prev_stats;
             e.use_ = std::move(prev_use);
             e.recent_ = std::move(prev_recent);
+            e.metal_bell_adapt_active_ = prev_bell_adapt_active;
+            e.metal_bell_adapt_frozen_ = prev_bell_adapt_frozen;
+            e.metal_bell_read_rows_ = prev_bell_read_rows;
+            e.metal_bell_adapt_ = prev_bell_adapt;
         }
-    } guard{*this, freeze_experts_, recorded_, stats_, use_, recent_};
+    } guard{*this, freeze_experts_, recorded_, stats_, use_, recent_,
+            metal_bell_adapt_active_, metal_bell_adapt_frozen_, metal_bell_read_rows_, metal_bell_adapt_};
     try {
         freeze_experts_ = true;
+        metal_bell_adapt_frozen_ = true;
         const int32_t tok0 = 0;
         eval(&tok0, 1, /*want_logits=*/true);
         reset();
@@ -23462,7 +23486,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 #if defined(STRATA_GPU_SYCL)
             st.reason = "unsupported_backend";
 #elif defined(STRATA_GPU_METAL)
-            const char* bell_env = std::getenv("STRATA_METAL_BELL");
+            const bool bell_env_off = metal_detail::parse_optional_bool_env("STRATA_METAL_BELL") == 0;
             const char* pool_bell = pool_ ? std::getenv("STRATA_POLY_BELL") : nullptr;
             if (ds.all_cached || all_cached()) {
                 st.reason = "all_cached";
@@ -23472,7 +23496,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             } else if (opt_.dump || !opt_.metal_optimize) {
                 st.reason = "disabled_by_option";
                 st.is_downgrade = true;
-            } else if ((bell_env && std::strcmp(bell_env, "0") == 0) ||
+            } else if (bell_env_off ||
                        (pool_bell && std::strcmp(pool_bell, "nopool") == 0)) {
                 st.reason = "disabled_by_env";
                 st.is_downgrade = true;
@@ -23482,6 +23506,9 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             } else if (!metal_bell_cache_ok()) {
                 st.reason = "cache_floor_not_met";
                 st.is_downgrade = true;
+            } else if (!bell1 && metal_bell_adapt_active_ && !metal_bell_adapt_.bell_enabled) {
+                st.reason = "adaptive_cold_streaming";
+                st.is_downgrade = false;
             } else {
                 st.reason = "ineligible";
                 st.is_downgrade = true;
@@ -27965,7 +27992,8 @@ bool Engine::bell_on(int n) const {
     const char* pool_bell = pool_ ? std::getenv("STRATA_POLY_BELL") : nullptr;
     if (pool_bell && std::strcmp(pool_bell, "nopool") == 0) return false;
 #if defined(STRATA_GPU_METAL)
-    if (const char* v = std::getenv("STRATA_METAL_BELL"); v && std::strcmp(v, "0") == 0) return false;
+    if (metal_detail::parse_optional_bool_env("STRATA_METAL_BELL") == 0) return false;
+    if (metal_bell_adapt_active_ && !metal_bell_adapt_.bell_enabled) return false;
     // During multi-row step() on lower-core Macs (e.g. 16 GB M4, 7 workers), synchronous non-deferred CPU experts
     // outlast GPU moe_shared+moe_card and stall MTLSharedEvent::encodeWait (~1.4 ms/layer AGX wakeup penalty,
     // regressing multi-row step() by 13-32% on M4). Gate step() doorbell to opt-in deferral (bell_defer_ avoids
@@ -35662,6 +35690,7 @@ void Engine::run(const int32_t* tokens, int n) {
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
+    MetalBellAdaptScope metal_bell_adapt_scope(*this, n, /*in_run=*/true);
 #endif
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
@@ -35840,7 +35869,7 @@ void Engine::run(const int32_t* tokens, int n) {
 #if defined(STRATA_GPU_METAL)
         // Metal record_event tracks whole-command-buffer completion; flush here so event_synchronize(ev_)
         // wakes when attention/router complete while moe_shared runs concurrently with CPU experts.
-        if (metal_router_flush_enabled() && !will_bell && !all_cached()) {
+        if (metal_router_flush_active_ && !will_bell && !all_cached()) {
             ck(gpu::metal::submit(cs(st_)), "router submit");
         }
 #endif
@@ -37839,6 +37868,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #endif
     const int R = (int) rseq.size();
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
+#if defined(STRATA_GPU_METAL)
+    MetalBellAdaptScope metal_bell_adapt_scope(*this, R);
+#endif
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
     const bool use_topk = topk && n_vocab_ > 0 && R <= d_topk_rows_ && R <= 65535;
@@ -40874,6 +40906,9 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         }
         throw;
     }
+#if defined(STRATA_GPU_METAL)
+    if (!in_read_ && n > 1) metal_bell_read_rows_ += n;
+#endif
     if (next_) {
         hand_on(pos_, n, pass_rows_for(n, /*mtp_window=*/false));
         if (split_elastic_) fold_stage_use_and_rank(want_logits && n == 1 ? 1 : 0);
@@ -41278,6 +41313,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
         else cover(pos_ + n);
     }
+#if defined(STRATA_GPU_METAL)
+    metal_bell_read_rows_ += all;
+#endif
     if (n_co == 0) read_begins(tokens, n);
     if (n > 0) on_seq_write(lead, pos_ + n);
     for (int j = 0; j < n_co; ++j)

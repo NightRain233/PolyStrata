@@ -27,6 +27,7 @@
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/metal_bell_adapt.hpp"
 #include "../../metal/src/poly/online_tune.hpp"
 #endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
@@ -3896,6 +3897,41 @@ protected:
                            const std::function<void(Layer&, int)>& head,
                            const std::function<void(Layer&, int)>& tail, const std::function<void()>& last);
     bool direct_bell_pass_ = false;               ///< metal_bell_direct() is encoding: moe_router() leaves the host copy
+    bool metal_bell_adapt_active_ = false;        ///< cached STRATA_METAL_BELL_ADAPT policy (resolved once in load())
+    bool metal_bell_adapt_frozen_ = false;        ///< temporarily suspends adaptive observe/flip during serve warmup
+    bool metal_router_flush_active_ = false;      ///< cached STRATA_METAL_ROUTER_FLUSH policy (resolved once in load())
+    int64_t metal_bell_read_rows_ = 0;            ///< prompt tokens ingested since last end_read() (for EMA reset)
+    metal_detail::MetalBellAdaptState metal_bell_adapt_{};
+    struct MetalBellAdaptScope {
+        Engine& e;
+        bool active = false;
+        bool check_eval_abort = false;
+        int64_t g0 = 0;
+        int64_t c0 = 0;
+        int uncaught = 0;
+        explicit MetalBellAdaptScope(Engine& eng, int n_rows, bool in_run = false)
+            : e(eng),
+              active(eng.metal_bell_adapt_active_ && !eng.metal_bell_adapt_frozen_ && !eng.in_read_ &&
+                     !eng.recording_ && !eng.all_cached() && eng.n_moe_ > 0 &&
+                     n_rows > 0 && n_rows < eng.moe_stage_min_rows()),
+              check_eval_abort(in_run),
+              g0(active ? eng.stats_.gpu_experts : 0),
+              c0(active ? eng.stats_.cpu_experts : 0),
+              uncaught(std::uncaught_exceptions()) {}
+        ~MetalBellAdaptScope() noexcept {
+            if (!active || std::uncaught_exceptions() != uncaught) return;
+            if ((check_eval_abort && e.eval_aborted_) || e.all_cached()) return;
+            if (e.metal_bell_adapt_.observe_pass(e.stats_.gpu_experts - g0, e.stats_.cpu_experts - c0)) {
+                try {
+                    e.sync_st("metal bell adapt flip");
+                    e.metal_invalidate_graphs();
+                } catch (...) {
+                }
+            }
+        }
+        MetalBellAdaptScope(const MetalBellAdaptScope&) = delete;
+        MetalBellAdaptScope& operator=(const MetalBellAdaptScope&) = delete;
+    };
 #endif
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
