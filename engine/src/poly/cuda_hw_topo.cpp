@@ -10,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_CUDA_HW_TOPO_NO_CUDA)
@@ -27,6 +28,7 @@
 #include <windows.h>
 #elif defined(__linux__)
 #include <sys/sysinfo.h>
+#include <unistd.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -52,6 +54,14 @@ std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
 
 std::array<std::once_flag, kMaxCachedDevices> g_dev_once;
 std::array<CudaHwTopo, kMaxCachedDevices> g_dev_cache;
+
+struct CudaTierOwnerEntry {
+    const void* owner = nullptr;
+    CudaTierDefaults defaults{};
+};
+
+std::mutex g_owner_mu;
+std::vector<CudaTierOwnerEntry> g_tier_owners;
 
 std::string lower_copy(const char* raw) {
     std::string s(raw);
@@ -135,6 +145,9 @@ CudaHwTopo probe_cuda_hw_topo(int device) noexcept {
         topo.is_windows = true;
 #else
         topo.is_windows = false;
+#if defined(__linux__)
+        topo.is_wddm = (::access("/dev/dxg", F_OK) == 0);
+#endif
 #endif
         topo.host_ram_bytes = probe_host_ram_bytes();
         topo.cpu_has_avx512_vnni = probe_cpu_avx512_vnni();
@@ -155,8 +168,6 @@ CudaHwTopo probe_cuda_hw_topo(int device) noexcept {
                 (void) cudaGetLastError();
                 topo.is_wddm = (prop.tccDriver == 0);
             }
-#else
-            topo.is_wddm = false;
 #endif
         } else {
             (void) cudaGetLastError();
@@ -219,6 +230,60 @@ const CudaHwTopo& cuda_hw_topo(int device) noexcept {
     return g_dev_cache[static_cast<size_t>(slot)];
 }
 
+void register_cuda_tier_owner(const void* owner, const CudaTierDefaults& d) noexcept {
+    if (!owner) {
+        set_active_cuda_tier_defaults(d);
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(g_owner_mu);
+        for (auto it = g_tier_owners.begin(); it != g_tier_owners.end(); ++it) {
+            if (it->owner == owner) {
+                g_tier_owners.erase(it);
+                break;
+            }
+        }
+        g_tier_owners.push_back(CudaTierOwnerEntry{owner, d});
+        set_active_cuda_tier_defaults(d);
+    } catch (...) {
+        set_active_cuda_tier_defaults(d);
+    }
+}
+
+void unregister_cuda_tier_owner(const void* owner) noexcept {
+    if (!owner) return;
+    try {
+        std::lock_guard<std::mutex> lk(g_owner_mu);
+        for (auto it = g_tier_owners.begin(); it != g_tier_owners.end(); ++it) {
+            if (it->owner == owner) {
+                g_tier_owners.erase(it);
+                break;
+            }
+        }
+        if (!g_tier_owners.empty()) {
+            set_active_cuda_tier_defaults(g_tier_owners.back().defaults);
+        } else {
+            reset_active_cuda_tier_defaults();
+        }
+    } catch (...) {
+    }
+}
+
+bool find_cuda_tier_owner(const void* owner, CudaTierDefaults& out) noexcept {
+    if (!owner) return false;
+    try {
+        std::lock_guard<std::mutex> lk(g_owner_mu);
+        for (const auto& entry : g_tier_owners) {
+            if (entry.owner == owner) {
+                out = entry.defaults;
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
 void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo) {
     std::lock_guard<std::mutex> lk(g_topo_mu);
     if (!topo) {
@@ -233,11 +298,11 @@ void set_cuda_autotune_override_for_test(int mode) {
     g_autotune_override.store(mode, std::memory_order_release);
 }
 
-void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
+void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc) {
     const CudaHwTopo& t = cuda_hw_topo(device);
     const bool at = cuda_autotune_enabled();
     const char* name = !t.device_name.empty() ? t.device_name.c_str() : "CUDA GPU";
-    const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc") : "linux";
+    const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc") : (t.is_wddm ? "wsl2-dxg" : "linux");
     const char* profile = cuda_tier_profile_name(t, ctx, at);
     std::fprintf(stderr,
                  "strata-poly: CUDA topology: %s (sm_%d%d, %d SMs, VRAM=%.1f GiB, RAM=%.1f GiB, %s, "
@@ -269,6 +334,9 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
             excl += "idx_pool_fp16(kv_cow=1)";
             if (!fp16_excl_tc) ++excl_count;
         }
+        if ((fp16_excl_tc || fp16_excl_cow) && d.idx_pool_fp16_tc) {
+            ++excl_count;
+        }
         const std::string prec = format_cuda_tier_precision_switches(d);
         const char* prec_str = prec.empty() ? "none" : prec.c_str();
         const int eff_active = active_count > excl_count ? (active_count - excl_count) : 0;
@@ -283,6 +351,10 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
                          "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n",
                          profile, eff_active, prec_str);
         }
+    } else if (at && std::strcmp(profile, "baseline") == 0 && latched_fp16_tc) {
+        std::fprintf(stderr,
+                     "strata-poly: CUDA autotune (baseline): early-latched precision=[idx_pool_fp16,idx_pool_fp16_tc] "
+                     "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n");
     }
 }
 

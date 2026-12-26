@@ -473,7 +473,7 @@ inline bool bulk_pin_mirror_enabled() noexcept {
     if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const char* m = std::getenv("STRATA_POLY_MIRROR");
-    if (m != nullptr && m[0] == '0') return false;
+    if (m != nullptr && m[0] != '\0') return false;
     return cuda_detail::active_cuda_tier_defaults().bulk_pin_mirror;
 #else
     return false;

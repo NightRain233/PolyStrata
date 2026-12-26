@@ -87,6 +87,15 @@ void poly_moe_hybrid_tc_set(int mode) noexcept;
 /// No-op when disabled or on non-CUDA / < SM80 devices.
 void poly_moe_hybrid_tc_prepare(int max_rr, int n_ff, void* stream = nullptr) noexcept;
 
+/// Releases per-(device, stream) hybrid TC side stream, events, and cold scratch for `stream`.
+/// Safe no-op when absent or on non-CUDA builds.
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || \
+    defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+inline void poly_moe_hybrid_tc_release(void*) noexcept {}
+#else
+void poly_moe_hybrid_tc_release(void* stream) noexcept;
+#endif
+
 namespace detail {
 
 /// Internal CUDA SM80+ hybrid Hot-TC + Cold-SIMT dispatcher (returns false cleanly when unsupported or unready).

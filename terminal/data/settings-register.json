@@ -49796,7 +49796,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "poly",
-   "note": "VMM reclaim of demoted expert cache slabs back to the pool. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "VMM reclaim of KV demote and post-prefill KV trim pages back to the pool. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53877,7 +53877,7 @@
    "last_date": "2026-12-10",
    "status": "default",
    "owner": "poly",
-   "note": "[reviewed] the host mirror of the experts outside VRAM that the card reads (CUDA, unified addressing), on where it applies unless =0; on Windows off unless =1 or --lock-experts (engine/src/poly/engine.cpp:5100)",
+   "note": "[reviewed] the host mirror of the experts outside VRAM that the card reads (CUDA, unified addressing), on where it applies unless =0; on Windows off unless =1 or --lock-experts; auto-set to 0 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE (engine/src/poly/engine.cpp:5100)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64434,7 +64434,7 @@
    "last_date": "2026-12-23",
    "status": "default",
    "owner": "platform",
-   "note": "[reviewed] READ_AHEAD=0 turns read-ahead off; on by default. [split145/v1/docs/TROUBLESHOOTING.md:65]",
+   "note": "[reviewed] READ_AHEAD=0 turns read-ahead off; on by default (auto-set to 0 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE). [split145/v1/docs/TROUBLESHOOTING.md:65]",
    "retire_after": "",
    "retired_in": ""
   },

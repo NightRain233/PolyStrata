@@ -19,7 +19,7 @@ struct CudaHwTopo {
     uint64_t total_vram_bytes = 0;
     uint64_t host_ram_bytes = 0;
     bool is_windows = false;
-    bool is_wddm = false;              // on Windows: cudaDevAttrTCCDriver == 0; on Linux: false
+    bool is_wddm = false;              // on Windows: cudaDevAttrTCCDriver == 0; on Linux: true under WSL2 (/dev/dxg)
     bool cpu_has_avx512_vnni = false;  // runtime x86 CPUID probe; false on non-x86
     int cuda_runtime_ver = 0;
     int cuda_driver_ver = 0;
@@ -62,10 +62,12 @@ inline bool is_cuda_sm120_96g_linux_tier(const CudaHwTopo& t, const CudaTierCont
            t.total_vram_bytes >= (uint64_t(80) << 30);
 }
 
-/// Verified Linux 24 GiB Ada Lovelace tier hardware predicate (sm_89, 20..28 GiB VRAM, non-Windows/WDDM).
+/// Verified Linux 24 GiB Ada Lovelace tier hardware predicate (sm_89, >= 100 SMs, 20..28 GiB VRAM, non-Windows/WDDM).
+/// Excludes unmeasured 24 GiB Ada workstation/datacenter cards (e.g. L4=58 SMs, RTX 4500 Ada=60 SMs).
 inline bool is_cuda_sm89_24g_linux_hw(const CudaHwTopo& t) noexcept {
     return !t.is_windows && !t.is_wddm &&
            t.sm_major == 8 && t.sm_minor == 9 &&
+           t.sm_count >= 100 &&
            t.total_vram_bytes >= (uint64_t(20) << 30) &&
            t.total_vram_bytes <= (uint64_t(28) << 30);
 }
@@ -315,7 +317,11 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
 /// - On Linux (non-WDDM), `partial_cache_expected == true` is the fail-safe direction (withholding resident-only
 ///   early defaults on 24 GiB SM89), so keep conservative allocator/KV headroom `max(2 GiB, total/6) + reserve`.
 inline bool estimate_partial_cache_expected(const CudaHwTopo& topo, uint64_t gpu_weight_bytes,
-                                            uint64_t free_vram_bytes, uint64_t vram_reserve_bytes) noexcept {
+                                            uint64_t free_vram_bytes, uint64_t vram_reserve_bytes,
+                                            int expert_cap = -1, uint64_t total_moe_experts = 0) noexcept {
+    if (expert_cap >= 0 && total_moe_experts > 0 && static_cast<uint64_t>(expert_cap) < total_moe_experts) {
+        return true;
+    }
     if (gpu_weight_bytes == 0 || topo.total_vram_bytes == 0) return false;
     const uint64_t avail =
         (free_vram_bytes > 0 && free_vram_bytes < topo.total_vram_bytes) ? free_vram_bytes : topo.total_vram_bytes;
@@ -514,24 +520,42 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
     static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
 
+    enum class EnvParserKind {
+        kNonZeroFirst,  // v[0] != '0'
+        kExactOne,      // std::strcmp(v, "1") == 0
+        kOptBool,       // parse_optional_bool_str(v) == 1 ("1"/"true"/"on"/"yes", ASCII CI)
+    };
     struct PrecisionSpec {
         const char* label;
         const char* env;
         bool CudaTierDefaults::*field;
+        EnvParserKind parser;
     };
     static constexpr PrecisionSpec kSpecs[] = {
-        {"qsa_pair_nvfp4", "STRATA_POLY_QSA_PAIR_NVFP4", &CudaTierDefaults::qsa_pair_nvfp4},
-        {"nvfp4_swiglu_fuse", "STRATA_POLY_NVFP4_SWIGLU_FUSE", &CudaTierDefaults::nvfp4_swiglu_fuse},
-        {"nvfp4_down_scatter", "STRATA_POLY_NVFP4_DOWN_SCATTER", &CudaTierDefaults::nvfp4_down_scatter},
-        {"q8_tma_bk64", "STRATA_POLY_Q8_TMA_BK64", &CudaTierDefaults::q8_tma_bk64},
-        {"cuda_gr_planes_mma", "STRATA_POLY_CUDA_GR_PLANES_MMA", &CudaTierDefaults::cuda_gr_planes_mma},
-        {"q8p_wide_tc", "STRATA_POLY_Q8P_WIDE_TC", &CudaTierDefaults::q8p_wide_tc},
-        {"cuda_bf16_tc_decode", "STRATA_POLY_CUDA_BF16_TC_DECODE", &CudaTierDefaults::cuda_bf16_tc_decode},
-        {"dense_q8_requant", "STRATA_POLY_DENSE_Q8_REQUANT", &CudaTierDefaults::dense_q8_requant},
-        {"gr_norm_q8_fused", "STRATA_POLY_GR_NORM_Q8_FUSED", &CudaTierDefaults::gr_norm_q8_fused},
-        {"gr_q8_down_inject_pair", "STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR", &CudaTierDefaults::gr_q8_down_inject_pair},
-        {"hc_fp8_gr_opt", "STRATA_POLY_HC_FP8_GR_OPT", &CudaTierDefaults::hc_fp8_gr_opt},
-        {"hc_fp8_up_tc", "STRATA_POLY_HC_FP8_UP_TC", &CudaTierDefaults::hc_fp8_up_tc},
+        {"qsa_pair_nvfp4", "STRATA_POLY_QSA_PAIR_NVFP4", &CudaTierDefaults::qsa_pair_nvfp4,
+         EnvParserKind::kNonZeroFirst},
+        {"nvfp4_swiglu_fuse", "STRATA_POLY_NVFP4_SWIGLU_FUSE", &CudaTierDefaults::nvfp4_swiglu_fuse,
+         EnvParserKind::kOptBool},
+        {"nvfp4_down_scatter", "STRATA_POLY_NVFP4_DOWN_SCATTER", &CudaTierDefaults::nvfp4_down_scatter,
+         EnvParserKind::kOptBool},
+        {"q8_tma_bk64", "STRATA_POLY_Q8_TMA_BK64", &CudaTierDefaults::q8_tma_bk64,
+         EnvParserKind::kOptBool},
+        {"cuda_gr_planes_mma", "STRATA_POLY_CUDA_GR_PLANES_MMA", &CudaTierDefaults::cuda_gr_planes_mma,
+         EnvParserKind::kNonZeroFirst},
+        {"q8p_wide_tc", "STRATA_POLY_Q8P_WIDE_TC", &CudaTierDefaults::q8p_wide_tc,
+         EnvParserKind::kNonZeroFirst},
+        {"cuda_bf16_tc_decode", "STRATA_POLY_CUDA_BF16_TC_DECODE", &CudaTierDefaults::cuda_bf16_tc_decode,
+         EnvParserKind::kExactOne},
+        {"dense_q8_requant", "STRATA_POLY_DENSE_Q8_REQUANT", &CudaTierDefaults::dense_q8_requant,
+         EnvParserKind::kExactOne},
+        {"gr_norm_q8_fused", "STRATA_POLY_GR_NORM_Q8_FUSED", &CudaTierDefaults::gr_norm_q8_fused,
+         EnvParserKind::kOptBool},
+        {"gr_q8_down_inject_pair", "STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR", &CudaTierDefaults::gr_q8_down_inject_pair,
+         EnvParserKind::kOptBool},
+        {"hc_fp8_gr_opt", "STRATA_POLY_HC_FP8_GR_OPT", &CudaTierDefaults::hc_fp8_gr_opt,
+         EnvParserKind::kOptBool},
+        {"hc_fp8_up_tc", "STRATA_POLY_HC_FP8_UP_TC", &CudaTierDefaults::hc_fp8_up_tc,
+         EnvParserKind::kOptBool},
     };
 
     std::string out;
@@ -555,7 +579,21 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     for (const PrecisionSpec& spec : kSpecs) {
         if (!(d.*(spec.field))) continue;
         const char* v = env_lookup(spec.env);
-        if (v && *v && parse_optional_bool_str(v) == 0) continue;
+        if (v && *v) {
+            bool env_on = false;
+            switch (spec.parser) {
+                case EnvParserKind::kNonZeroFirst:
+                    env_on = (v[0] != '0');
+                    break;
+                case EnvParserKind::kExactOne:
+                    env_on = (v[0] == '1' && v[1] == '\0');
+                    break;
+                case EnvParserKind::kOptBool:
+                    env_on = (parse_optional_bool_str(v) == 1);
+                    break;
+            }
+            if (!env_on) continue;
+        }
         append(spec.label);
     }
     return out;
@@ -833,6 +871,18 @@ inline void reset_active_cuda_tier_defaults() noexcept {
     set_active_cuda_tier_defaults(CudaTierDefaults{});
 }
 
+// ---- Multi-engine owner-stack registration for active_cuda_tier_defaults() ----
+
+/// Register or update `owner` on the mutex-protected owner stack (moving an existing entry to the top)
+/// and publish the stack top to active_cuda_tier_defaults().
+void register_cuda_tier_owner(const void* owner, const CudaTierDefaults& d) noexcept;
+
+/// Remove `owner` from the owner stack and publish the new stack top (or baseline defaults if empty).
+void unregister_cuda_tier_owner(const void* owner) noexcept;
+
+/// Lookup `owner`'s currently registered defaults on the owner stack; returns false if not registered.
+bool find_cuda_tier_owner(const void* owner, CudaTierDefaults& out) noexcept;
+
 // ---- Test overrides & startup diagnostics ----
 
 /// Test-only runtime topology override (copies *topo; pass nullptr to reset to real hardware).
@@ -842,6 +892,6 @@ void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo);
 void set_cuda_autotune_override_for_test(int mode);
 
 /// Print one concise startup CUDA topology summary line to stderr.
-void log_cuda_hw_topo(int device, const CudaTierContext& ctx);
+void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc = false);
 
 }  // namespace strata::poly::cuda_detail

@@ -179,6 +179,11 @@ private:
     bool skips_engine_prefetch() const override { return host_cache_requested(); }
     void init_host_cache();
     size_t host_cache_bytes_ = 0, host_cache_experts_ = 0;
+    struct HostLockedSpan {
+        void* addr = nullptr;
+        size_t len = 0;
+    };
+    std::vector<HostLockedSpan> host_cache_locked_spans_;
 
     Dev hc_head_read_;
     std::vector<Block> blocks_;

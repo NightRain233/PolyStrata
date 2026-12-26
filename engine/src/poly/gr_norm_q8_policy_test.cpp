@@ -223,6 +223,27 @@ int main() {
         check(!gr_norm_q8_fused_eligible(e), "unaligned Q8Planes w.up blocks gr_norm_q8_fused eligibility");
     }
 
+    // 7. Test override isolates cached STRATA_POLY_GR_NORM_Q8_FUSED env across modes 0/1/2/-1.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    {
+        set_gr_norm_q8_fused_override_for_test(0);
+        check(!gr_norm_q8_fused_enabled(), "override=0 forces gr_norm_q8_fused off");
+        set_gr_norm_q8_fused_override_for_test(1);
+        check(gr_norm_q8_fused_enabled(), "override=1 forces gr_norm_q8_fused on");
+        set_gr_norm_q8_fused_override_for_test(2);
+        cuda_detail::reset_active_cuda_tier_defaults();
+        check(!gr_norm_q8_fused_enabled(), "override=2 follows baseline tier default (false)");
+        cuda_detail::CudaTierDefaults d{};
+        d.gr_norm_q8_fused = true;
+        cuda_detail::set_active_cuda_tier_defaults(d);
+        check(gr_norm_q8_fused_enabled(), "override=2 follows active tier default (true)");
+        cuda_detail::reset_active_cuda_tier_defaults();
+        set_gr_norm_q8_fused_override_for_test(-1);
+        check(gr_norm_q8_fused_enabled() == expected, "override=-1 restores cached env behavior");
+    }
+#endif
+
     std::printf("poly_gr_norm_q8_policy_test: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

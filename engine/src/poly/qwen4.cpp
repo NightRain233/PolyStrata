@@ -785,7 +785,8 @@ void Qwen4::collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) c
                     }
                     break;
                 }
-                if (cur->buf_rows_ < kStageRows || !cur->gr_inv_ || !cur->gr_lob_ || !cur->gr_wup_ || !cur->gr_lo_ ||
+                if (cur->gr_up_scratch_latched_ == 0 || cur->buf_rows_ < kStageRows || !cur->gr_inv_ ||
+                    !cur->gr_lob_ || !cur->gr_wup_ || !cur->gr_lo_ ||
                     !a16(cur->gr_inv_) || !a16(cur->gr_lob_) || !a16(cur->gr_wup_)) {
                     in.gr_scratch_ok = false;
                 }
@@ -2460,7 +2461,7 @@ size_t Qwen4::repack_q8_planes() {
         if (ok_gr_di(B.hc_ffn.down_inject) && ok_gr_up(B.hc_ffn.up)) {
             gr_pairs.emplace_back(&B.hc_ffn.down_inject, &B.hc_ffn.up);
         }
-        if (dense_planes_ok && gr_norm_q8_fused_enabled()) {
+        if (dense_planes_ok && gr_norm_q8_fused_enabled() && gr_up_scratch_latched_ != 0) {
             // Only repack unmerged down with separate inject (down_inject.p == nullptr && inject.p != nullptr):
             // those projections never hit q4_gr_down_q8_mma or q4_gr_down_silu_quant in decode and cleanly use
             // prefill_q8::mmvq in decode + q8_planes TMA in prefill. Merged down_inject and inject-less down stay
@@ -4529,8 +4530,12 @@ void Qwen4::assign_scratch() {
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if ((gr_norm_q8_fused_enabled() && buf_rows_ >= kStageRows) ||
-        (hc_fp8_active() && hc_fp8_gr_opt_enabled() && buf_rows_ >= kStageRows)) {   // gr_up_fused()'s, only when it can run
+    if (buf_rows_ >= kStageRows && gr_up_scratch_latched_ < 0) {
+        gr_up_scratch_latched_ =
+            (gr_norm_q8_fused_enabled() || (hc_fp8_active() && hc_fp8_gr_opt_enabled())) ? 1 : 0;
+    }
+    const bool alloc_gr_up = (buf_rows_ >= kStageRows && gr_up_scratch_latched_ == 1);
+    if (alloc_gr_up) {   // gr_up_fused()'s, only when latched at prompt-scratch sizing
         gr_inv_ = fbuf(n * (size_t) hc_);
         gr_lob_ = reinterpret_cast<uint16_t*>(fbuf((n * (size_t) hc_lr_ + 1) / 2));
         gr_wup_ = reinterpret_cast<uint16_t*>(fbuf(((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2));
@@ -7421,7 +7426,7 @@ void Qwen4::on_loaded() {
             std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), /*is_metal=*/false, ple_direct_, /*host_ram_bytes=*/0,
             cuda_detail::active_cuda_tier_defaults().ple_global_prefetch);
     }
-    if (q4_gr_planes_mma_enabled() || gr_norm_q8_fused_enabled()) {
+    if (q4_gr_planes_mma_enabled() || (gr_norm_q8_fused_enabled() && gr_up_scratch_latched_ != 0)) {
         const size_t newly_repacked = repack_q8_planes();
         if (q4_gr_planes_mma_enabled() &&
             (newly_repacked > 0 || repacked_gr_pairs_ > 0) && hc_lr_ > 0 && (hc_lr_ % 32 == 0)) {
@@ -23021,7 +23026,8 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                     const int max_lin_rows = std::min(rows_, buf_rows_);
                     const bool wide_dproj =
                         strata::poly::wide_mmvq::wide_fast_n64_enabled() && cuda_fast && all_cached() &&
-                        !(prompt_lent_ || work_lent_);
+                        !(prompt_lent_ || work_lent_) &&
+                        strata::poly::wide_mmvq::type_supported((int) d_proj_.type) && (d_proj_.n_in % 32 == 0);
                     if ((total_s < kStageRows || (wide_dproj && total_s <= 64)) &&
                         total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
                         lin(d_proj_, gr_xn_, r_, total_s);
@@ -23163,7 +23169,8 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         const int max_lin_rows = std::min(rows_, buf_rows_);
         const bool wide_dproj =
             strata::poly::wide_mmvq::wide_fast_n64_enabled() && cuda_fast && all_cached() &&
-            !(prompt_lent_ || work_lent_);
+            !(prompt_lent_ || work_lent_) &&
+            strata::poly::wide_mmvq::type_supported((int) d_proj_.type) && (d_proj_.n_in % 32 == 0);
         {
             struct DraftRecGuard {
                 bool& flag;

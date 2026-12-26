@@ -616,6 +616,7 @@ void Nemochonk::init_host_cache() {
     std::atomic<size_t> locked_bytes_a{0};
     std::atomic<bool> lock_failed_a{false};
     std::atomic<size_t> next_chunk{0};
+    std::vector<uint8_t> chunk_locked(chunks.size(), 0);
     on_threads(nw, [&](int) {
         for (;;) {
             const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
@@ -628,6 +629,7 @@ void Nemochonk::init_host_cache() {
             }
             if (!prefetch_only && !lock_failed_a.load(std::memory_order_relaxed)) {
                 if (::VirtualLock(reinterpret_cast<void*>(ch.lo), len) != 0) {
+                    chunk_locked[ci] = 1;
                     locked_bytes_a.fetch_add(len, std::memory_order_relaxed);
                 } else {
                     lock_failed_a.store(true, std::memory_order_relaxed);
@@ -635,6 +637,11 @@ void Nemochonk::init_host_cache() {
             }
         }
     });
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        if (chunk_locked[ci]) {
+            host_cache_locked_spans_.push_back({reinterpret_cast<void*>(chunks[ci].lo), chunks[ci].hi - chunks[ci].lo});
+        }
+    }
     const size_t locked_bytes = locked_bytes_a.load();
     const bool lock_failed = lock_failed_a.load();
     host_cache_experts_ = prefetch_only ? 0 : (lock_failed ? (chosen.size() * locked_bytes / std::max<size_t>(1, total_bytes)) : chosen.size());
@@ -685,7 +692,10 @@ void Nemochonk::init_host_cache() {
         if (!p || !n) return true;
         const uintptr_t a = (uintptr_t) p & ~(uintptr_t) (pg - 1);
         const uintptr_t b = ((uintptr_t) p + n + pg - 1) & ~(uintptr_t) (pg - 1);
-        return b <= a || ::mlock((void*) a, b - a) == 0;
+        if (b <= a) return true;
+        if (::mlock((void*) a, b - a) != 0) return false;
+        host_cache_locked_spans_.push_back({reinterpret_cast<void*>(a), b - a});
+        return true;
     };
     size_t locked_bytes = 0, locked = 0;
     bool lock_failed = false;
@@ -1117,6 +1127,16 @@ Nemochonk::~Nemochonk() {
     if (gqa_copy_bounce_) hfree(gqa_copy_bounce_);
     if (gqa_copy_st_) cudaStreamDestroy(cs(gqa_copy_st_));
 #endif
+#if defined(_WIN32)
+    for (const HostLockedSpan& s : host_cache_locked_spans_) {
+        if (s.addr && s.len > 0) (void) ::VirtualUnlock(s.addr, s.len);
+    }
+#elif defined(__linux__)
+    for (const HostLockedSpan& s : host_cache_locked_spans_) {
+        if (s.addr && s.len > 0) (void) ::munlock(s.addr, s.len);
+    }
+#endif
+    host_cache_locked_spans_.clear();
 }
 
 void Nemochonk::prepare_lm_head() {

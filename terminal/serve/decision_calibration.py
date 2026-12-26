@@ -6,10 +6,13 @@ model-quant profiles fail closed by default.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import fnmatch
+import hashlib
 import json
 import math
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +20,11 @@ PROMPT_FORMAT = "num_bracket_en"
 DEFAULT_REGISTRY = Path(__file__).resolve().parents[1] / "data" / "decision_calibration.json"
 
 _CACHE: dict[tuple[str, int], dict] = {}
+_SHA256_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_SHA256_INFLIGHT: dict[tuple[str, int, int], threading.Event] = {}
+_SHA256_CACHE_MAX = 16
+_SHA256_CHUNK_BYTES = 4 << 20
+_SHA256_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -61,16 +69,63 @@ def runtime_variant(engine_args: list[str] | tuple[str, ...] | None) -> str:
     return "cold_q2" if "--cold-q2-lut" in args else "default"
 
 
-def extract_model_filename(engine_args: list[str] | tuple[str, ...] | None) -> str | None:
-    """Extract the GGUF/model basename from engine CLI arguments, if present."""
+def extract_model_path(engine_args: list[str] | tuple[str, ...] | None) -> str | None:
+    """Extract the raw GGUF/model path from engine CLI arguments, if present."""
     args = [str(a) for a in (engine_args or ())]
     for flag in ("--model", "--native"):
         for i, tok in enumerate(args):
             if tok == flag and i + 1 < len(args):
-                return args[i + 1].replace("\\", "/").rsplit("/", 1)[-1]
+                return args[i + 1]
             if tok.startswith(flag + "="):
-                return tok.split("=", 1)[1].replace("\\", "/").rsplit("/", 1)[-1]
+                return tok.split("=", 1)[1]
     return None
+
+
+def extract_model_filename(engine_args: list[str] | tuple[str, ...] | None) -> str | None:
+    """Extract the GGUF/model basename from engine CLI arguments, if present."""
+    raw = extract_model_path(engine_args)
+    return raw.replace("\\", "/").rsplit("/", 1)[-1] if raw is not None else None
+
+
+def _file_sha256(path: Path) -> str:
+    """Compute lowercase hex SHA-256 of `path`, cached by `(realpath, size, mtime_ns)` with single-flight dedup."""
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    cache_key = (real, st.st_size, st.st_mtime_ns)
+    while True:
+        with _SHA256_LOCK:
+            cached = _SHA256_CACHE.get(cache_key)
+            if cached is not None:
+                _SHA256_CACHE.move_to_end(cache_key)
+                return cached
+            wait_evt = _SHA256_INFLIGHT.get(cache_key)
+            if wait_evt is None:
+                my_evt = threading.Event()
+                _SHA256_INFLIGHT[cache_key] = my_evt
+                break
+        wait_evt.wait()
+
+    digest: str | None = None
+    try:
+        h = hashlib.sha256()
+        with open(real, "rb") as fh:
+            while True:
+                chunk = fh.read(_SHA256_CHUNK_BYTES)
+                if not chunk:
+                    break
+                h.update(chunk)
+        digest = h.hexdigest().lower()
+    finally:
+        with _SHA256_LOCK:
+            if digest is not None:
+                _SHA256_CACHE[cache_key] = digest
+                _SHA256_CACHE.move_to_end(cache_key)
+                while len(_SHA256_CACHE) > _SHA256_CACHE_MAX:
+                    _SHA256_CACHE.popitem(last=False)
+            if _SHA256_INFLIGHT.get(cache_key) is my_evt:
+                _SHA256_INFLIGHT.pop(cache_key, None)
+            my_evt.set()
+    return digest
 
 
 def registry_path(override: str | Path | None = None) -> Path:
@@ -144,6 +199,7 @@ def resolve_calibration(
     engine_args: list[str] | tuple[str, ...] | None = None,
     *,
     path: str | Path | None = None,
+    cwd: str | Path | None = None,
 ) -> CalibrationProfile | None:
     """Resolve the active model-quant calibration profile, or None if uncalibrated."""
     p = registry_path(path)
@@ -152,13 +208,44 @@ def resolve_calibration(
     data = load_registry(p)
     prompt_format = str(data.get("prompt_format") or PROMPT_FORMAT)
     variant = runtime_variant(engine_args)
-    gguf_name = extract_model_filename(engine_args)
+    model_path = extract_model_path(engine_args)
+    gguf_name = model_path.replace("\\", "/").rsplit("/", 1)[-1] if model_path is not None else None
+    model_file: Path | None = None
+    if model_path:
+        cand = Path(model_path)
+        probes: list[Path] = []
+        if cwd and not cand.is_absolute():
+            probes.append(Path(cwd) / cand)
+        probes.append(cand)
+        for probe in probes:
+            try:
+                if probe.is_file():
+                    model_file = probe
+                    break
+            except OSError:
+                continue
+    computed_sha: str | None = None
 
     for key, entry in data["entries"].items():
         if not isinstance(entry, dict):
             continue
         if not _matches_entry(key, entry, model_name=model_name, gguf_name=gguf_name):
             continue
+        match = entry.get("match") if isinstance(entry.get("match"), dict) else {}
+        raw_shas = match.get("gguf_sha256", [])
+        expected_shas = (
+            [str(x).strip().lower() for x in raw_shas if isinstance(x, str) and x.strip()]
+            if isinstance(raw_shas, list)
+            else []
+        )
+        if expected_shas and model_file is not None:
+            if computed_sha is None:
+                try:
+                    computed_sha = _file_sha256(model_file)
+                except OSError:
+                    continue
+            if computed_sha not in expected_shas:
+                continue
         variants = entry.get("variants")
         if not isinstance(variants, dict) or variant not in variants:
             return None

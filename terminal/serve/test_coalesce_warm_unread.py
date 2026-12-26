@@ -703,6 +703,256 @@ class CoalesceWarmUnreadUnitTests(unittest.TestCase):
         self.assertEqual(e.slot_claims, {0, 1, 2})
         self.assertFalse(e.slot_busy[3])
 
+    def test_compact_recent_seq_hashes_computed_outside_slot_cv_lock(self):
+        """With compact `_RecentSeqEntry` items, `_coalesce()` must compute `_hash_token_blocks`
+        only while `slot_cv` is NOT held (both for lead and followers), and clear lead's cache."""
+
+        class TrackingCondition:
+            def __init__(self):
+                self._cv = threading.Condition()
+                self.held = 0
+
+            def __enter__(self):
+                self._cv.__enter__()
+                self.held += 1
+                return self
+
+            def __exit__(self, *args):
+                self.held -= 1
+                return self._cv.__exit__(*args)
+
+            def wait(self, timeout=None):
+                self.held -= 1
+                try:
+                    return self._cv.wait(timeout=timeout)
+                finally:
+                    self.held += 1
+
+            def notify_all(self):
+                return self._cv.notify_all()
+
+            def notify(self, n=1):
+                return self._cv.notify(n)
+
+        n = 5
+        e = _make_engine(n=n, co_read=1)
+        tracker_cv = TrackingCondition()
+        e.slot_cv = tracker_cv
+
+        seqs = [_conv_tokens(r, 10000) for r in range(n)]
+        prompts = [seqs[r] + [880000 + r * 100 + j for j in range(40)] for r in range(n)]
+        with mock.patch.object(server, "ADMIT_LONG_PREFIX_EST", True):
+            for r in range(n):
+                entry = e._record_recent_seq(seqs[r], 9500)
+                self.assertIsInstance(entry, server._RecentSeqEntry)
+
+        e.slot_busy[0] = True
+        e.slot_claims.add(0)
+        e.active_decode_slots.add(0)
+        now = time.monotonic()
+        e.arrivals.extend([now] * n)
+        lead_cancel = threading.Event()
+        cancels = [threading.Event() for _ in range(n - 1)]
+        for idx in range(1, n):
+            e.wait_lens.append([len(prompts[idx]), now, True, prompts[idx], cancels[idx - 1]])
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+        hash_lock_states: list[bool] = []
+        orig_hash = StrataEngine._hash_token_blocks
+
+        def spy_hash(tok_mv, block_size, max_blocks=None):
+            hash_lock_states.append(tracker_cv.held > 0)
+            return orig_hash(tok_mv, block_size, max_blocks=max_blocks)
+
+        with mock.patch.object(server, "ADMIT_LONG_PREFIX_EST", True), \
+             mock.patch.object(e, "_hash_token_blocks", side_effect=spy_hash), \
+             mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 512), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked = e._coalesce(lead_cancel, prompts[0], skip_wait=True)
+
+        self.assertEqual(picked, n - 1)
+        self.assertEqual(len(sent), n - 1)
+        self.assertGreaterEqual(len(hash_lock_states), n)
+        self.assertFalse(any(hash_lock_states), f"_hash_token_blocks called under slot_cv: {hash_lock_states}")
+        self.assertIsNone(getattr(lead_cancel, "_strata_warm_hash_cache", None))
+
+        # Releasing preslots / cancelling cleans up follower hash caches too.
+        for c in cancels:
+            self.assertIsNotNone(getattr(c, "_strata_warm_hash_cache", None))
+            e._release_preslot(c)
+            self.assertIsNone(getattr(c, "_strata_warm_hash_cache", None))
+
+    def test_retry_slot_epoch_recompute_writes_back_and_reuses_cache(self):
+        """After an epoch bump, retry_slot recomputes f_unread, writes back _strata_warm_unread_est and
+        _strata_warm_unread_epoch, and a subsequent wave at the same epoch reuses the cache without recomputing."""
+        e = _make_engine(n=4, co_read=1)
+        helds = [_conv_tokens(r, 1565) for r in range(4)]
+        prompts = [helds[r] + [760000 + r * 100 + j for j in range(35)] for r in range(4)]
+        for r in range(4):
+            _seed_warm_slot(e, r, helds[r])
+        e.slot_busy[0] = True
+        e.slot_claims.add(0)
+        e.active_decode_slots.add(0)
+
+        now = time.monotonic()
+        e.arrivals.extend([now] * 4)
+        c0 = threading.Event()
+        c1, c2, c3 = threading.Event(), threading.Event(), threading.Event()
+        e.wait_lens = [
+            [len(prompts[1]), now, True, prompts[1], c1],
+            [len(prompts[2]), now, True, prompts[2], c2],
+            [len(prompts[3]), now, True, prompts[3], c3],
+        ]
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+        # Wave 1 (epoch 0): picks followers 1, 2, 3 into preslots 1, 2, 3 with est=35, epoch=0.
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 512), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            self.assertEqual(e._coalesce(c0, prompts[0], skip_wait=True, lead_unread=35), 3)
+        self.assertEqual(c2._strata_warm_unread_est, 35)
+        self.assertEqual(c2._strata_warm_unread_epoch, 0)
+        self.assertEqual(c3._strata_warm_unread_est, 35)
+        self.assertEqual(c3._strata_warm_unread_epoch, 0)
+
+        # Follower 1 becomes Wave 2 leader; bump epoch via _clear_recent_seqs() (epoch -> 1).
+        # Record fresh _recent_seqs for follower 2 (45 unread) and leave follower 3 cold (1600 unread).
+        with e.slot_cv:
+            e.wait_lens = [item for item in e.wait_lens if item[4] is not c1]
+        e._clear_recent_seqs()
+        e._record_recent_seq(helds[2][:-10], len(helds[2][:-10]))
+        cur_ep = e._slot_hint_epoch
+        self.assertEqual(cur_ep, 1)
+
+        est_calls = 0
+        orig_est = e._estimate_coalesce_warm_unread_locked
+
+        def spy_est(*args, **kwargs):
+            nonlocal est_calls
+            est_calls += 1
+            return orig_est(*args, **kwargs)
+
+        sent.clear()
+        with mock.patch.object(e, "_estimate_coalesce_warm_unread_locked", side_effect=spy_est), \
+             mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 512), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked_w2 = e._coalesce(c1, prompts[1], skip_wait=True, lead_unread=35)
+        self.assertEqual(picked_w2, 1)
+        self.assertEqual([s for s, _ in sent], [2])
+        self.assertEqual(est_calls, 2)
+        self.assertEqual(c2._strata_warm_unread_est, 45)
+        self.assertEqual(c2._strata_warm_unread_epoch, cur_ep)
+        self.assertEqual(c3._strata_warm_unread_est, len(prompts[3]))
+        self.assertEqual(c3._strata_warm_unread_epoch, cur_ep)
+
+        # Wave 3 at the SAME epoch: both c2 (warm) and c3 (cold) reuse cached estimates with 0 recomputation.
+        est_calls = 0
+        sent.clear()
+        with mock.patch.object(e, "_estimate_coalesce_warm_unread_locked", side_effect=spy_est), \
+             mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 512), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked_w3 = e._coalesce(c1, prompts[1], skip_wait=True, lead_unread=35)
+        self.assertEqual(picked_w3, 1)
+        self.assertEqual([s for s, _ in sent], [2])
+        self.assertEqual(est_calls, 0)
+
+    def test_warm_hash_cache_cleared_on_take_control_cancel_and_preslot_without_slot(self):
+        e = _make_engine(n=2, co_read=1)
+        seq = _conv_tokens(1, 10000)
+        prompt = seq + [12345] * 40
+        c_no_slot = threading.Event()
+        got = e._get_prompt_compact_hashes(prompt, len(seq), 40, cache_obj=c_no_slot)
+        self.assertIsNotNone(got)
+        self.assertIsNotNone(c_no_slot._strata_warm_hash_cache)
+        e._release_preslot(c_no_slot)
+        self.assertIsNone(c_no_slot._strata_warm_hash_cache)
+
+        c_cancel = threading.Event()
+        e._get_prompt_compact_hashes(prompt, len(seq), 40, cache_obj=c_cancel)
+        self.assertIsNotNone(c_cancel._strata_warm_hash_cache)
+        c_cancel.set()
+        e.ctl.acquire()
+        try:
+            gen = e._take_control(c_cancel, len(prompt), new=True, prompt=prompt)
+            with self.assertRaises(StopIteration) as stop:
+                while True:
+                    next(gen)
+            self.assertIs(stop.exception.value, False)
+        finally:
+            e.ctl.release()
+        self.assertIsNone(c_cancel._strata_warm_hash_cache)
+
+    def test_warm_hash_cache_atomic_read_survives_concurrent_clear(self):
+        """Clearing `_strata_warm_hash_cache` immediately on read or from a racing thread must never raise."""
+        e = _make_engine(n=2, co_read=1)
+        seq = _conv_tokens(1, 10000)
+        prompt = seq + [54321] * 40
+        expected_pmv, expected_hashes = e._get_prompt_compact_hashes(prompt, len(seq), 40, cache_obj=None)
+
+        # 1) Deterministic TOCTOU probe: clear the attribute on the very first read of `_strata_warm_hash_cache`.
+        class ClearingOnRead:
+            def __init__(self):
+                self._val = None
+                self.reads = 0
+
+            @property
+            def _strata_warm_hash_cache(self):
+                self.reads += 1
+                val = self._val
+                if val is not None:
+                    self._val = None
+                return val
+
+            @_strata_warm_hash_cache.setter
+            def _strata_warm_hash_cache(self, v):
+                self._val = v
+
+        probe = ClearingOnRead()
+        e._get_prompt_compact_hashes(prompt, len(seq), 40, cache_obj=probe)
+        self.assertIsNotNone(probe._val)
+        with mock.patch.object(e, "_hash_token_blocks", side_effect=AssertionError("should hit atomic cache")):
+            got_pmv, got_hashes = e._get_prompt_compact_hashes(prompt, len(seq), 40, cache_obj=probe)
+        self.assertEqual(bytes(got_pmv), bytes(expected_pmv))
+        self.assertEqual(bytes(got_hashes), bytes(expected_hashes))
+        self.assertIsNone(probe._val)
+        self.assertEqual(probe.reads, 2)  # 1 miss on initial populate + 1 atomic hit read
+
+        # 2) Real concurrent stress: one thread repeatedly clears while another reads/repopulates.
+        shared = threading.Event()
+        stop_evt = threading.Event()
+        errors: list[Exception] = []
+
+        def clearer():
+            try:
+                while not stop_evt.is_set():
+                    StrataEngine._clear_warm_hash_cache(shared)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t = threading.Thread(target=clearer)
+        t.start()
+        try:
+            for _ in range(200):
+                res = e._get_prompt_compact_hashes(prompt, len(seq), 40, cache_obj=shared)
+                self.assertIsNotNone(res)
+                self.assertEqual(len(res[0]), len(expected_pmv))
+                self.assertEqual(len(res[1]), len(expected_hashes))
+        finally:
+            stop_evt.set()
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        StrataEngine._clear_warm_hash_cache(shared)
+        self.assertIsNone(shared._strata_warm_hash_cache)
+
 
 class CoalesceWarmUnreadProtocolTests(FakeEngineCase):
     """End-to-end generate_batched() tests verifying lead_held_unread capture and Default-OFF spy compatibility."""
@@ -831,6 +1081,86 @@ class CoalesceWarmUnreadProtocolTests(FakeEngineCase):
         self.assertEqual(picked_counts[0], 0)
         self.assertEqual(self.engine.slot_claims, set())
         self.assertEqual(self.engine.active_decode_slots, set())
+
+    def test_generate_batched_compact_hashes_outside_slot_cv_and_cleared_after_completion(self):
+        self.start(slots=4, more=("--co-read", "--ctx", "32768", "--bintok"))
+
+        seqs = [_conv_tokens(r, 10000) for r in range(4)]
+        prompts = [seqs[r] + [710000 + r * 100 + j for j in range(35)] for r in range(4)]
+        with mock.patch.object(server, "ADMIT_LONG_PREFIX_EST", True):
+            for r in range(4):
+                entry = self.engine._record_recent_seq(seqs[r], 9500)
+                self.assertIsInstance(entry, server._RecentSeqEntry)
+
+        orig_cv = self.engine.slot_cv
+        tls = threading.local()
+
+        class TrackingCV:
+            def __enter__(self):
+                orig_cv.__enter__()
+                tls.held = getattr(tls, "held", 0) + 1
+                return self
+
+            def __exit__(self, *args):
+                tls.held = max(0, getattr(tls, "held", 0) - 1)
+                return orig_cv.__exit__(*args)
+
+            def wait(self, timeout=None):
+                tls.held = max(0, getattr(tls, "held", 0) - 1)
+                try:
+                    return orig_cv.wait(timeout=timeout)
+                finally:
+                    tls.held = getattr(tls, "held", 0) + 1
+
+            def notify_all(self):
+                return orig_cv.notify_all()
+
+            def notify(self, n=1):
+                return orig_cv.notify(n)
+
+        self.engine.slot_cv = TrackingCV()
+        hash_under_lock: list[bool] = []
+        orig_hash = StrataEngine._hash_token_blocks
+
+        def spy_hash(tok_mv, block_size, max_blocks=None):
+            hash_under_lock.append(getattr(tls, "held", 0) > 0)
+            return orig_hash(tok_mv, block_size, max_blocks=max_blocks)
+
+        cancels = [threading.Event() for _ in range(4)]
+        out, errs = {}, []
+        self.engine.ctl.acquire()
+
+        def run_req(idx: int):
+            try:
+                out[idx] = [t for t in self.engine.generate_batched(prompts[idx], 4, {}, cancels[idx]) if t is not None]
+            except Exception as exc:  # noqa: BLE001
+                errs.append((idx, repr(exc)))
+
+        with mock.patch.object(server, "ADMIT_LONG_PREFIX_EST", True), \
+             mock.patch.object(self.engine, "_hash_token_blocks", side_effect=spy_hash), \
+             mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 1024), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            threads = [threading.Thread(target=run_req, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with orig_cv:
+                    if len(self.engine.wait_lens) == 4:
+                        break
+                time.sleep(0.005)
+            self.engine.ctl.release()
+            for t in threads:
+                t.join(30)
+
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+        self.assertTrue(hash_under_lock, "expected compact _hash_token_blocks calls")
+        self.assertFalse(any(hash_under_lock), f"_hash_token_blocks called while holding slot_cv: {hash_under_lock}")
+        for c in cancels:
+            self.assertIsNone(getattr(c, "_strata_warm_hash_cache", None))
 
 
 if __name__ == "__main__":

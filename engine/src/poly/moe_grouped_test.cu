@@ -2223,6 +2223,7 @@ void run_hybrid_tc_cuda_graph_test(std::mt19937& rng) {
     cudaFree(d_grp_g); cudaFree(d_grp_e);
     cudaFree(d_out_g0); cudaFree(d_out_g1); cudaFree(d_out_e0); cudaFree(d_out_e1);
     cudaFree(d_ids0); cudaFree(d_ids1);
+    p::poly_moe_hybrid_tc_release(gst);
     ck(cudaStreamDestroy(gst), "hyb graph stream destroy");
 }
 
@@ -2419,8 +2420,107 @@ void run_hybrid_tc_multi_stream_test(std::mt19937& rng) {
     cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_gs); cudaFree(d_us);
     cudaFree(d_xq1); cudaFree(d_xq2); cudaFree(d_hq1); cudaFree(d_hq2);
     cudaFree(d_grp1); cudaFree(d_grp2); cudaFree(d_out1); cudaFree(d_out2);
+    p::poly_moe_hybrid_tc_release(s1);
+    p::poly_moe_hybrid_tc_release(s2);
     ck(cudaStreamDestroy(s1), "ms destroy s1");
     ck(cudaStreamDestroy(s2), "ms destroy s2");
+}
+
+// Regression: > 8 cycles of stream create -> poly_moe_hybrid_tc_prepare -> run -> release -> destroy
+// must never exhaust the per-device stream table or degrade to fallback.
+void run_hybrid_tc_stream_release_loop_test(std::mt19937& rng) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 128, n_pool = 8;
+    const int R = 48, rr = R * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+
+    const size_t gu_b = k::native_mmvq_weight_bytes(12, n_embd, n_ff);
+    const size_t d_b = k::native_mmvq_weight_bytes(14, n_ff, n_embd);
+    std::vector<void*> blobs(static_cast<size_t>(n_pool), nullptr);
+    for (int b = 0; b < n_pool; ++b) {
+        auto wg = make_random_weights(12, n_embd, n_ff, rng);
+        auto wu = make_random_weights(12, n_embd, n_ff, rng);
+        auto wd = make_random_weights(14, n_ff, n_embd, rng);
+        std::vector<uint8_t> blob(2 * gu_b + d_b);
+        std::memcpy(blob.data(), wg.data(), gu_b);
+        std::memcpy(blob.data() + gu_b, wu.data(), gu_b);
+        std::memcpy(blob.data() + 2 * gu_b, wd.data(), d_b);
+        blobs[static_cast<size_t>(b)] = upload(blob);
+    }
+    std::vector<void*> h_tab(static_cast<size_t>(n_expert));
+    for (int e = 0; e < n_expert; ++e) h_tab[static_cast<size_t>(e)] = blobs[static_cast<size_t>(e % n_pool)];
+    const void* const* d_tab = reinterpret_cast<const void* const*>(upload(h_tab));
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(R) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+    std::vector<int32_t> h_ids(static_cast<size_t>(rr));
+    for (int t = 0; t < R; ++t) {
+        h_ids[static_cast<size_t>(t * n_used + 0)] = 0;  // hot expert (cnt = 48 >= 8)
+        h_ids[static_cast<size_t>(t * n_used + 1)] = 1;  // hot expert (cnt = 48 >= 8)
+        for (int u = 2; u < n_used; ++u) h_ids[static_cast<size_t>(t * n_used + u)] = (t * 7 + u * 13) % n_expert;
+    }
+    int32_t* d_ids = upload(h_ids);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp = nullptr;
+    float* d_out = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(R) * xq_row), "rel xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(rr) * hq_row), "rel hq");
+    ck(cudaMalloc(&d_grp, grp_cap), "rel grp");
+    ck(cudaMalloc(&d_out, static_cast<size_t>(rr) * n_embd * sizeof(float)), "rel out");
+
+    p::PolyMoeFusedArgs fa{};
+    fa.table = d_tab; fa.ids = d_ids; fa.up_off = gu_b; fa.down_off = 2 * gu_b;
+    fa.xq = d_xq; fa.hq = d_hq; fa.out = d_out; fa.grp_buf = d_grp; fa.grp_bytes = grp_cap;
+    fa.clamp_limit = inf; fa.n_tok = R; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+    std::vector<float> ref_simt;
+    {
+        HybridTcGuard hguard(0);
+        p::poly_moe_fused_set_tiled(1);
+        cudaStream_t s_ref = nullptr;
+        ck(cudaStreamCreateWithFlags(&s_ref, cudaStreamNonBlocking), "rel ref stream");
+        quantize_q8_1_rows(d_x, d_xq, n_embd, R, xq_row, s_ref);
+        ck(cudaMemsetAsync(d_out, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), s_ref), "rel zero ref");
+        p::poly_moe_fused_run(12, 14, fa, s_ref);
+        ref_simt = download(d_out, static_cast<size_t>(rr) * n_embd);
+        ck(cudaStreamDestroy(s_ref), "rel ref destroy");
+    }
+
+    HybridTcGuard hguard(1);
+    p::poly_moe_fused_set_tiled(1);
+    constexpr int kCycles = 16;  // strictly > legacy 8-slot static cap
+    bool all_ok = true;
+    for (int i = 0; i < kCycles; ++i) {
+        cudaStream_t s = nullptr;
+        ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "rel loop stream");
+        p::poly_moe_hybrid_tc_prepare(p::kPolyMoeMaxGroupSlots, n_ff, s);
+        ck(cudaMemsetAsync(d_out, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), s), "rel loop zero");
+        const bool ok = p::poly_moe_fused_run(12, 14, fa, s);
+        if (!ok) all_ok = false;
+        if (i == 0 || i == kCycles - 1) {
+            const auto got = download(d_out, static_cast<size_t>(rr) * n_embd);
+            check_compare(i == 0 ? "HYB_TC release-loop cycle 0 vs SIMT" : "HYB_TC release-loop cycle 15 vs SIMT",
+                          ref_simt, got, false);
+        }
+        p::poly_moe_hybrid_tc_release(s);
+        p::poly_moe_hybrid_tc_release(s);  // idempotent no-op second release
+        ck(cudaStreamDestroy(s), "rel loop destroy");
+    }
+    if (!all_ok) {
+        std::fprintf(stderr, "HYB_TC release-loop: poly_moe_fused_run returned false\n");
+        ++g_failures;
+    } else {
+        std::printf("%-58s ok\n", "HYB_TC stream create/prepare/release 16-cycle loop");
+    }
+    p::poly_moe_fused_set_tiled(-1);
+
+    cudaFree(const_cast<void**>(d_tab));
+    for (void* b : blobs) cudaFree(b);
+    cudaFree(d_x); cudaFree(d_ids); cudaFree(d_xq); cudaFree(d_hq); cudaFree(d_grp); cudaFree(d_out);
 }
 #endif
 
@@ -2589,6 +2689,7 @@ int main(int argc, char** argv) {
     run_hybrid_tc_parity_suite(rng, st);
     run_hybrid_tc_cuda_graph_test(rng);
     run_hybrid_tc_multi_stream_test(rng);
+    run_hybrid_tc_stream_release_loop_test(rng);
 #endif
     }  // !bench_only
 

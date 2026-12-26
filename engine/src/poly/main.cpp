@@ -1817,6 +1817,7 @@ struct Session {
                 bco_split_fired = true;
                 kept.before(i, /*last=*/false);
                 (*on_bco_split)(i);
+                kept.split_mark_at(-1);
                 if (!co_read.empty()) {
                     const int64_t lead_unread = std::max<int64_t>(0, n - 1 - i);
                     if (strata::poly::bco_should_suppress_split_marks(
@@ -3536,7 +3537,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!strata::poly::is_valid_ttrace_req_id(v)) return false;
             if (req_id) *req_id = v;
         } else if (key == "commit_end") {
-            if (commit_end) *commit_end = std::atoi(v) != 0;
+            if (std::strcmp(v, "0") == 0) {
+                if (commit_end) *commit_end = false;
+            } else if (std::strcmp(v, "1") == 0) {
+                if (commit_end) *commit_end = true;
+            } else {
+                return false;
+            }
         }
         // other keys belong to the other engine and are skipped
     }
@@ -9449,7 +9456,8 @@ int serve(Session& ss) {
                                 }
                                 if (engine.supports_kv_cow_prefix() &&
                                     (engine.kv_cow_bound_id() == 0 ||
-                                     (engine.supports_kv_cow_promote() && engine.kv_cow_bound_len() < split_at))) {
+                                     (engine.supports_kv_cow_promote() && engine.kv_cow_bound_len() < split_at)) &&
+                                    ss.kept.can_admit_kv_cow_capture(split_at)) {
                                     try {
                                         (void) ss.kept.capture_cur_kv_cow_keep_live(split_at);
                                     } catch (const std::exception& e) {

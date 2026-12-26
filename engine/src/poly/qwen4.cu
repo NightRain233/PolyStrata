@@ -12571,6 +12571,40 @@ q4_kv_store_seg_q4_kernel(const float* __restrict__ k, const float* __restrict__
     }
 }
 
+__device__ __forceinline__ void q4_k8v4_v_scale(const float* xr, float& d_out, float& id_out) {
+    float amax = 0.0f, mval = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float val = xr[j];
+        if (!isfinite(val)) continue;
+        const float a = fabsf(val);
+        if (a > amax || (a == amax && val > mval)) {
+            amax = a;
+            mval = val;
+        }
+    }
+    float d = mval / -8.0f;
+    float id = 0.0f;
+    if (!isfinite(d)) {
+        d = 0.0f;
+    } else {
+        if (fabsf(d) > 65504.0f) d = d > 0.0f ? 65504.0f : -65504.0f;
+        if (d != 0.0f) {
+            const float inv = 1.0f / d;
+            if (isfinite(inv)) id = inv;
+            else d = 0.0f;
+        }
+    }
+    d_out = d;
+    id_out = id;
+}
+
+__device__ __forceinline__ int8_t q4_k8v4_v_code(float val, float id) {
+    if (!isfinite(val)) return 0;
+    const float s = fminf(fmaxf(val * id + 8.5f, 0.0f), 15.0f);
+    return (int8_t) (__float2int_rz(s) - 8);
+}
+
 __global__ void __launch_bounds__(64)
 q4_kv_store_seg_k8v4_kernel(const float* __restrict__ k, const float* __restrict__ v,
                             const QsaSegSlot* __restrict__ d_slots, QsaSegRowMap row_map,
@@ -12580,7 +12614,7 @@ q4_kv_store_seg_k8v4_kernel(const float* __restrict__ k, const float* __restrict
     if (blk >= nb) return;
     const int r = (int) blockIdx.y;
     const bool is_v = blockIdx.z != 0u;
-    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.slot[r];
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at(r);
     const QsaSegSlot* const sl = &d_slots[sid];
     const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
     const long long pos = at[2 * r];
@@ -12601,25 +12635,11 @@ q4_kv_store_seg_k8v4_kernel(const float* __restrict__ k, const float* __restrict
 #pragma unroll
         for (int j = 0; j < 32; ++j) cr[j] = q4_seg_q8_quant_rint(xr[j], id);
     } else {
-        float amax = 0.0f, mval = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            const float val = xr[j];
-            const float a = fabsf(val);
-            if (a > amax || (a == amax && val > mval)) {
-                amax = a;
-                mval = val;
-            }
-        }
-        const float d = mval / -8.0f;
-        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        float d = 0.0f, id = 0.0f;
+        q4_k8v4_v_scale(xr, d, id);
         scales[lpos * (size_t) nb + (size_t) blk] = __half_as_ushort(__float2half(d));
 #pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            const int q = __float2int_rz(xr[j] * id + 8.5f);
-            const int c = q < 0 ? 0 : (q > 15 ? 15 : q);
-            cr[j] = (int8_t) (c - 8);
-        }
+        for (int j = 0; j < 32; ++j) cr[j] = q4_k8v4_v_code(xr[j], id);
     }
 }
 
@@ -12632,26 +12652,12 @@ __global__ void q4_store_q4_to_q8_kernel(const float* __restrict__ x, int8_t* __
     const long long base = at ? (*at + trow) : (pos_host + trow);
     const long long row = ring > 0 ? (base % ring) : base;
     const float* xr = x + (size_t) trow * (size_t) n + (size_t) blk * 32;
-    float amax = 0.0f, mval = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float val = xr[j];
-        const float a = fabsf(val);
-        if (a > amax || (a == amax && val > mval)) {
-            amax = a;
-            mval = val;
-        }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    float d = 0.0f, id = 0.0f;
+    q4_k8v4_v_scale(xr, d, id);
     scales[(size_t) row * (size_t) nb + (size_t) blk] = __half_as_ushort(__float2half(d));
     int8_t* cr = codes + (size_t) row * (size_t) n + (size_t) blk * 32;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const int q = __float2int_rz(xr[j] * id + 8.5f);
-        const int c = q < 0 ? 0 : (q > 15 ? 15 : q);
-        cr[j] = (int8_t) (c - 8);
-    }
+    for (int j = 0; j < 32; ++j) cr[j] = q4_k8v4_v_code(xr[j], id);
 }
 
 __global__ void q4_repack_q8_to_q4_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
