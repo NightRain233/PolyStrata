@@ -1457,7 +1457,7 @@ struct StageNextTestAccess {
         uint8_t* saved_s1 = L.slot[1];
         const auto saved_mirror = e.mirror_of_;
         const auto saved_dropped = e.host_dropped_;
-        const bool saved_pages_dropped = e.host_pages_dropped_;
+        const bool saved_pages_dropped = e.host_pages_dropped_.load(std::memory_order_relaxed);
         const bool saved_soft = e.soft_mmap_;
         const bool saved_bp = e.bounded_pinned_;
         const auto saved_kept = e.kept_;
@@ -1469,7 +1469,7 @@ struct StageNextTestAccess {
         e.bounded_pinned_ = false;
         e.kept_.clear();
         e.host_dropped_.clear();
-        e.host_pages_dropped_ = false;
+        e.host_pages_dropped_.store(false, std::memory_order_relaxed);
         e.mirror_of_.assign(total, nullptr);
         // Expert 1 is in pinned mirror_of_; expert 0 is not.
         e.mirror_of_[(size_t) il * ne + 1] = &dummy_mirror_byte;
@@ -1486,7 +1486,7 @@ struct StageNextTestAccess {
         L.slot[1] = saved_s1;
         e.mirror_of_ = saved_mirror;
         e.host_dropped_ = saved_dropped;
-        e.host_pages_dropped_ = saved_pages_dropped;
+        e.host_pages_dropped_.store(saved_pages_dropped, std::memory_order_relaxed);
         e.soft_mmap_ = saved_soft;
         e.bounded_pinned_ = saved_bp;
         e.kept_ = saved_kept;

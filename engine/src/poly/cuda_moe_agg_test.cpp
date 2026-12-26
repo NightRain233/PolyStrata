@@ -163,6 +163,36 @@ void test_flag_parser() {
     check(parse_cuda_agg_async_return_env("yes"), "async_return 'yes' -> true");
     check(parse_cuda_agg_async_return_env("YES"), "async_return 'YES' -> true");
 
+    // STRATA_POLY_CUDA_AGG_ASYNC_STAGE strict ASCII case-insensitive parser (default OFF)
+    using strata::poly::cuda_agg_ring_can_kick_async;
+    using strata::poly::parse_cuda_agg_async_stage_env;
+    check(!parse_cuda_agg_async_stage_env(nullptr), "async_stage nullptr -> false");
+    check(!parse_cuda_agg_async_stage_env(""), "async_stage empty -> false");
+    check(!parse_cuda_agg_async_stage_env("0"), "async_stage '0' -> false");
+    check(!parse_cuda_agg_async_stage_env("false"), "async_stage 'false' -> false");
+    check(!parse_cuda_agg_async_stage_env("off"), "async_stage 'off' -> false");
+    check(!parse_cuda_agg_async_stage_env("no"), "async_stage 'no' -> false");
+    check(!parse_cuda_agg_async_stage_env("2"), "async_stage '2' -> false");
+    check(!parse_cuda_agg_async_stage_env(" 1"), "async_stage ' 1' -> false");
+    check(parse_cuda_agg_async_stage_env("1"), "async_stage '1' -> true");
+    check(parse_cuda_agg_async_stage_env("true"), "async_stage 'true' -> true");
+    check(parse_cuda_agg_async_stage_env("TRUE"), "async_stage 'TRUE' -> true");
+    check(parse_cuda_agg_async_stage_env("on"), "async_stage 'on' -> true");
+    check(parse_cuda_agg_async_stage_env("Yes"), "async_stage 'Yes' -> true");
+    check(parse_cuda_agg_async_stage_env("yes"), "async_stage 'yes' -> true");
+
+    // RingStagePipe async lookahead gate: all 8 combinations of (eligible, pending, in_flight < cap)
+    check(cuda_agg_ring_can_kick_async(true, false, 0, 2), "can_kick: eligible & idle & 0<2 -> true");
+    check(cuda_agg_ring_can_kick_async(true, false, 1, 2), "can_kick: eligible & idle & 1<2 -> true");
+    check(!cuda_agg_ring_can_kick_async(true, false, 2, 2), "can_kick: eligible & idle & 2==2 -> false");
+    check(!cuda_agg_ring_can_kick_async(true, false, 3, 2), "can_kick: eligible & idle & 3>2 -> false");
+    check(!cuda_agg_ring_can_kick_async(true, true, 0, 2), "can_kick: eligible & pending & 0<2 -> false");
+    check(!cuda_agg_ring_can_kick_async(true, true, 2, 2), "can_kick: eligible & pending & 2==2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, false, 0, 2), "can_kick: ineligible & idle & 0<2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, false, 2, 2), "can_kick: ineligible & idle & 2==2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, true, 0, 2), "can_kick: ineligible & pending & 0<2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, true, 2, 2), "can_kick: ineligible & pending & 2==2 -> false");
+
     // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB parser (0/unset=off, auto=192, [64, 1024] MiB clamped)
     using strata::poly::kCudaAggRingStageCapAutoMib;
     using strata::poly::kCudaAggRingStageCapMaxMib;

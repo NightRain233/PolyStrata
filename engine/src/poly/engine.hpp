@@ -2560,10 +2560,16 @@ protected:
     void* record_step(const std::function<void()>& work);
     void trim_step_graphs(size_t keep, bool all);
     void moe_rows(Layer& L, int il, int n);
-    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
+    struct StageStatsDelta {
+        int64_t htod_bytes = 0;
+        int64_t htod_count = 0;
+        double stage_wait_ms = 0.0;
+    };
+    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0,
+               StageStatsDelta* stats_delta = nullptr);
     void ring_stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, unsigned slot);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
-                    bool alone, size_t at = 0);
+                    bool alone, size_t at = 0, StageStatsDelta* stats_delta = nullptr);
     bool stage_ring_enabled() const noexcept { return opt_.stage_ring || metal_stage_ring_; }
     bool ring_plan(int* half);
     bool ring_plan_for(const Layer& L, int* half);
@@ -3658,14 +3664,14 @@ protected:
     void drop_uma_uploaded_pages(bool include_cached_experts);
 #endif
     bool slots_table_dirty_ = true;   ///< true whenever L.slot changed since last d_slots_ upload in card_moe()
-    bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
+    std::atomic<bool> host_pages_dropped_{false}; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     std::vector<uint8_t> host_dropped_; ///< per (layer, expert): pages dropped by gradual shrink_host_ram()
     void clear_host_dropped(int il, size_t e) {
         if (il < 0 || e >= (size_t) n_expert_ || host_dropped_.empty()) return;
         const size_t x = (size_t) il * (size_t) n_expert_ + e;
         if (x < host_dropped_.size() && host_dropped_[x]) {
             host_dropped_[x] = 0;
-            host_pages_dropped_ = false;
+            host_pages_dropped_.store(false, std::memory_order_relaxed);
         }
     }
     std::vector<const uint8_t*> trim_dropped_slot_; ///< per (layer, expert): L.slot pointer whose mmap pages trim() already dropped
