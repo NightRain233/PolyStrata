@@ -3679,6 +3679,12 @@ void Qwen4::alloc_caches() {
         std::fprintf(stderr, "[poly] QSA idx_pool: FP16 (STRATA_POLY_IDX_POOL_FP16=1)\n");
     }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (qsa_topk_v2_enabled() && n_qsa_slots_ > 0) {
+        std::fprintf(stderr, "[poly] QSA topk v2: %s (STRATA_POLY_QSA_TOPK_V2=1)\n",
+                     q4_qsa_topk_v2_prepare(st_) ? "active" : "skipped");
+    }
+#endif
 
     const size_t past_n = size_t(3) * conv_dim_, s_n = size_t(v_heads_) * s_dim_ * s_dim_;
     const size_t ple_n = size_t(ple_hist_len_) * (size_t) hc_dim_;

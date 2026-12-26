@@ -13297,6 +13297,12 @@ void q4_qsa_topk_seg(const float* score, int score_stride, int32_t* sel_ids, int
     if (rows <= 0) return;
     if (rows > kQsaSegMaxRows || !at)
         throw std::invalid_argument("q4_qsa_topk_seg: invalid rows or null at");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (qsa_topk_v2_enabled() &&
+        q4_qsa_topk_seg_v2(score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, at, rows, stream)) {
+        return;
+    }
+#endif
     q4_qsa_topk_seg_kernel<<<rows, 256, 0, cs(stream)>>>(
         score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, at);
     launched("q4_qsa_topk_seg");
