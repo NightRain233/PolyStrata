@@ -26693,7 +26693,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 }
             }
 #if defined(STRATA_GPU_METAL)
-            if (opt_.metal_optimize && n_host > 0)
+            if (opt_.metal_optimize &&
+                (n_host > 0 ||
+                 (metal_router_flush_active_ && !all_cached() && n_cached > 0 && !recording_ &&
+                  !gpu::stream_capturing(cs(st_)))))
                 ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "submitting cached experts");
 #endif
             // the next layer's guesses, up while the CPU computes this layer's experts.  vram_ahead() takes the
@@ -27192,7 +27195,10 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             }
         }
 #if defined(STRATA_GPU_METAL)
-        if (opt_.metal_optimize && (n_imm > 0 || n_def > 0))
+        if (opt_.metal_optimize &&
+            (n_imm > 0 || n_def > 0 ||
+             (metal_router_flush_active_ && !all_cached() && n_cached > 0 && !recording_ &&
+              !gpu::stream_capturing(cs(st_)))))
             ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "submitting cached experts");
 #endif
         if (ahead_j >= 0) {
@@ -35869,12 +35875,20 @@ void Engine::run(const int32_t* tokens, int n) {
 #if defined(STRATA_GPU_METAL)
         // Metal record_event tracks whole-command-buffer completion; flush here so event_synchronize(ev_)
         // wakes when attention/router complete while moe_shared runs concurrently with CPU experts.
-        if (metal_router_flush_active_ && !will_bell && !all_cached()) {
+        const bool router_flush =
+            metal_router_flush_active_ && !will_bell && !all_cached() && !recording_ &&
+            !gpu::stream_capturing(cs(st_));
+        if (router_flush) {
             ck(gpu::metal::submit(cs(st_)), "router submit");
         }
 #endif
         if (replay && shared_recorded()) replayed(L.shared, rec, [&] { moe_shared(L, il, m); });
         else moe_shared(L, il, m);
+#if defined(STRATA_GPU_METAL)
+        if (router_flush) {
+            ck(gpu::metal::submit(cs(st_)), "router shared submit");
+        }
+#endif
     };
     const auto tail = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
@@ -44535,7 +44549,20 @@ void Engine::draft_step(int32_t token, int i) {
     }
     moe_router(L, 1);
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+    const bool draft_flush =
+        metal_router_flush_active_ && !draft_bell_pending_ && !all_cached() && !recording_ &&
+        !gpu::stream_capturing(cs(st_));
+    if (draft_flush) {
+        ck(gpu::metal::submit(cs(st_)), "draft router submit");
+    }
+#endif
     moe_shared(L, n_layer_, 1);
+#if defined(STRATA_GPU_METAL)
+    if (draft_flush) {
+        ck(gpu::metal::submit(cs(st_)), "draft shared submit");
+    }
+#endif
     tok_ = nullptr;   // a guess's row has no token of the sequence
     if (moe(L, n_layer_, 1)) moe_add(1);
     Dev head = output_;   // the matrix's first rows are the common tokens'

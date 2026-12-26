@@ -23147,7 +23147,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19074,
+     "line": 19570,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -32786,7 +32786,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19075,
+     "line": 19571,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -32807,7 +32807,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Flushes the Metal command buffer right after recording the per-layer router event in Engine::run() when doorbell is off and !all_cached() so CPU experts overlap with moe_shared (engine/metal/src/poly/metal_bell_adapt.hpp, engine/src/poly/engine.cpp). Default ON on verified Apple10 8-core <= 18 GiB (gpu_gen == 17, gpu_cores == 8, <= 18 GiB RAM) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back, =1 to force on.",
+   "note": "Flushes the Metal command buffer on non-doorbell partial-VRAM decode paths right after recording the per-layer router event and moe_shared in Engine::run(), Engine::draft_step(), and Qwen4::draft_step(), and after cached GPU expert launches in Engine::moe() / Engine::moe_defer() so GPU work overlaps with host routing and cold CPU experts (engine/metal/src/poly/metal_bell_adapt.hpp, engine/src/poly/engine.cpp, engine/src/poly/qwen4.cpp). Default ON on verified Apple10 8-core <= 18 GiB (gpu_gen == 17, gpu_cores == 8, <= 18 GiB RAM) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back, =1 to force on.",
    "retire_after": "",
    "retired_in": ""
   },
