@@ -130,9 +130,20 @@ void cpu_ref_topk(const float* scores, int score_stride, int top_blocks, int idx
     }
 }
 
+inline float float_from_bits(uint32_t bits) {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float pos_float_from_key(uint32_t k) {
+    return float_from_bits(k & 0x7fffffffu);
+}
+
 int compare_sel(const std::vector<int32_t>& got_ids, const std::vector<int32_t>& got_cnt,
                 const std::vector<int32_t>& ref_ids, const std::vector<int32_t>& ref_cnt,
-                int rows, int sel_cap, const char* label) {
+                int rows, int sel_cap, const char* label,
+                bool check_sentinel = false, int32_t sentinel = -777) {
     int errs = 0;
     for (int r = 0; r < rows; ++r) {
         if (got_cnt[size_t(r)] != ref_cnt[size_t(r)]) {
@@ -154,6 +165,18 @@ int compare_sel(const std::vector<int32_t>& got_ids, const std::vector<int32_t>&
                 }
                 ++errs;
                 break;
+            }
+        }
+        if (check_sentinel) {
+            for (int i = c; i < sel_cap; ++i) {
+                if (g_row[i] != sentinel) {
+                    if (errs < 3) {
+                        std::printf("FAIL %s row=%d tail_oob idx=%d got=%d want_sentinel=%d (cnt=%d)\n",
+                                    label, r, i, g_row[i], sentinel, c);
+                    }
+                    ++errs;
+                    break;
+                }
             }
         }
     }
@@ -238,6 +261,21 @@ int test_guards(g::Stream s) {
     expect_false("sel_cap_too_small", 32768, 2050, 512, 4, 8, d_at.as<long long>(), true);
     expect_false("per_row_at_null", 32768, 2051, 512, 4, 8, nullptr, true);
     expect_false("preserve_dp_fast_16", 16384, 2051, 512, 4, 16, d_at.as<long long>(), true);
+    if (p::q4_qsa_topk_bs1024_try(nullptr, 32768, d_ids.as<int32_t>(), 2051, d_cnt.as<int32_t>(),
+                                  512, 4, 0, 8, s, d_at.as<long long>(), true)) {
+        std::printf("FAIL guard [null_score]: expected false\n");
+        ++bad;
+    }
+    if (p::q4_qsa_topk_bs1024_try(d_sc.as<float>(), 32768, nullptr, 2051, d_cnt.as<int32_t>(),
+                                  512, 4, 0, 8, s, d_at.as<long long>(), true)) {
+        std::printf("FAIL guard [null_sel_ids]: expected false\n");
+        ++bad;
+    }
+    if (p::q4_qsa_topk_bs1024_try(d_sc.as<float>(), 32768, d_ids.as<int32_t>(), 2051, nullptr,
+                                  512, 4, 0, 8, s, d_at.as<long long>(), true)) {
+        std::printf("FAIL guard [null_sel_count]: expected false\n");
+        ++bad;
+    }
 
     p::set_qsa_topk_decode_par_for_test(-1);
     p::set_qsa_topk_bs1024_for_test(-1);
@@ -254,16 +292,18 @@ int test_parity_and_graph(g::Stream s) {
 
     std::vector<float> h_sc(size_t(max_rows) * size_t(max_stride), 0.0f);
     Buffer d_sc(h_sc.size() * sizeof(float) + 16u);  // +16 B for misaligned pointer test
-    Buffer d_ids_got(size_t(max_rows) * 4099u * sizeof(int32_t));
+    Buffer d_ids_got(size_t(max_rows) * 4103u * sizeof(int32_t) + 64u);
     Buffer d_cnt_got(size_t(max_rows) * sizeof(int32_t));
-    Buffer d_ids_ref(size_t(max_rows) * 4099u * sizeof(int32_t));
+    Buffer d_ids_ref(size_t(max_rows) * 4103u * sizeof(int32_t));
     Buffer d_cnt_ref(size_t(max_rows) * sizeof(int32_t));
     Buffer d_at(size_t(max_rows) * 2u * sizeof(long long));
 
     md::release_qsa_topk_dp_scratch(s);
     p::set_qsa_topk_decode_par_for_test(1);
 
-    // 1. Verify BS1024=1 handles stride=65536 rows=8 without allocating dp scratch (128 KiB).
+    // 1. Verify BS1024=1 allocates 0 B dp scratch by itself at stride=65536 rows=8.
+    //    (Note: q4_metal_qsa_topk_dp_prewarm() is intentionally unchanged so score_stride > 65536
+    //    or sel_cap < min_cap fallbacks remain capture-safe.)
     {
         const int stride = 65536, rows = 8;
         fill_dist(h_sc.data(), size_t(rows) * size_t(stride), 0, 42u);
@@ -298,7 +338,20 @@ int test_parity_and_graph(g::Stream s) {
                            d_cnt_got.read<int32_t>(size_t(rows)),
                            d_ids_ref.read<int32_t>(size_t(rows) * size_t(sel_cap)),
                            d_cnt_ref.read<int32_t>(size_t(rows)),
-                           rows, sel_cap, "bs1024_vs_live_dp(65536,r8)");
+                           rows, sel_cap, "bs1024_vs_live_dp(65536,r8)", /*check_sentinel=*/true, -777);
+
+        // Also check direct BS1024=1 vs live large_2pass (DECODE_PAR=0, BS1024=0).
+        p::set_qsa_topk_decode_par_for_test(0);
+        p::set_qsa_topk_bs1024_for_test(0);
+        p::q4_qsa_topk_seqs_metal(d_sc.as<float>(), stride, d_ids_ref.as<int32_t>(), sel_cap,
+                                  d_cnt_ref.as<int32_t>(), top_blocks, idx_block, d_at.as<long long>(), rows, s);
+        p::set_qsa_topk_decode_par_for_test(1);
+        ck(g::stream_synchronize(s));
+        bad += compare_sel(d_ids_got.read<int32_t>(size_t(rows) * size_t(sel_cap)),
+                           d_cnt_got.read<int32_t>(size_t(rows)),
+                           d_ids_ref.read<int32_t>(size_t(rows) * size_t(sel_cap)),
+                           d_cnt_ref.read<int32_t>(size_t(rows)),
+                           rows, sel_cap, "bs1024_vs_live_l2p(65536,r8)");
     }
 
     // 2. Full distribution x stride x rows matrix via q4_qsa_topk_seqs_metal.
@@ -437,17 +490,31 @@ int test_parity_and_graph(g::Stream s) {
         ck(g::memcpy_sync(dst_b, e_sc.data(), total * sizeof(float), g::kHostToDevice));
         d_at.put(h_at.data(), h_at.size() * sizeof(long long));
 
+        const size_t canary_n = 16u;
+        const size_t total_out = size_t(rows) * size_t(sel_cap);
+        std::vector<int32_t> sent(total_out + canary_n, -777);
+        Buffer d_tight(sent.size() * sizeof(int32_t));
+        d_tight.put(sent.data(), sent.size() * sizeof(int32_t));
+
         cpu_ref_topk(e_sc.data(), stride, top_blocks, idx_block, row_pos, sel_cap, ref_ids, ref_cnt);
         // Set decode_par=0 for stride=16384/16385 rows=8 so bs1024 itself executes every edge case.
         p::set_qsa_topk_decode_par_for_test(0);
         p::q4_qsa_topk_seqs_metal(reinterpret_cast<const float*>(dst_b), stride,
-                                  d_ids_got.as<int32_t>(), sel_cap, d_cnt_got.as<int32_t>(),
+                                  d_tight.as<int32_t>(), sel_cap, d_cnt_got.as<int32_t>(),
                                   top_blocks, idx_block, d_at.as<long long>(), rows, s);
         p::set_qsa_topk_decode_par_for_test(1);
         ck(g::stream_synchronize(s));
-        bad += compare_sel(d_ids_got.read<int32_t>(size_t(rows) * size_t(sel_cap)),
-                           d_cnt_got.read<int32_t>(size_t(rows)),
-                           ref_ids, ref_cnt, rows, sel_cap, label);
+        auto got_all = d_tight.read<int32_t>(sent.size());
+        std::vector<int32_t> got_slice(got_all.begin(), got_all.begin() + ptrdiff_t(total_out));
+        bad += compare_sel(got_slice, d_cnt_got.read<int32_t>(size_t(rows)),
+                           ref_ids, ref_cnt, rows, sel_cap, label, /*check_sentinel=*/true, -777);
+        for (size_t k = 0; k < canary_n; ++k) {
+            if (got_all[total_out + k] != -777) {
+                std::printf("FAIL %s canary[%zu]=%d (expected -777)\n", label, k, got_all[total_out + k]);
+                ++bad;
+                break;
+            }
+        }
     };
 
     run_edge("edge_len0_nv_bounds", 16384, 8, 0, 0);
@@ -460,6 +527,152 @@ int test_parity_and_graph(g::Stream s) {
     run_edge("edge_stride_16385",   16385, 8, 0, 7);
     run_edge("edge_ptr_plus4",      16388, 8, 4, 7);
     run_edge("edge_nv_gt_stride",   16384, 4, 0, 8);
+
+    // 5b. Targeted branch & boundary coverage (Branch 1/2/3, denormals, sNaN/-NaN/-FLT_MAX,
+    //     bucket11 boundaries, unaligned Branch 3, top_blocks=1, idx_block={1,8}, stride={4097,65535},
+    //     misaligned sel_ids +4 B).
+    auto run_custom = [&](const char* label, const std::vector<float>& e_sc, int stride, int rows,
+                          int tb, int ib, int cap, size_t sc_off, size_t out_off,
+                          const std::vector<int64_t>& row_pos) {
+        Buffer d_c_sc(e_sc.size() * sizeof(float) + 16u);
+        uint8_t* sc_p = static_cast<uint8_t*>(d_c_sc.ptr) + sc_off;
+        ck(g::memcpy_sync(sc_p, e_sc.data(), e_sc.size() * sizeof(float), g::kHostToDevice));
+        const size_t total_out = size_t(rows) * size_t(cap);
+        const size_t canary_n = 16u;
+        std::vector<int32_t> sent(total_out + canary_n + 4u, -777);
+        Buffer d_c_out(sent.size() * sizeof(int32_t));
+        d_c_out.put(sent.data(), sent.size() * sizeof(int32_t));
+        uint8_t* out_p = static_cast<uint8_t*>(d_c_out.ptr) + out_off;
+        std::vector<long long> h_at(size_t(rows) * 2u, 0);
+        for (int r = 0; r < rows; ++r) h_at[size_t(r) * 2u] = row_pos[size_t(r)];
+        d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+
+        cpu_ref_topk(e_sc.data(), stride, tb, ib, row_pos, cap, ref_ids, ref_cnt);
+        p::set_qsa_topk_decode_par_for_test(0);
+        p::q4_qsa_topk_seqs_metal(reinterpret_cast<const float*>(sc_p), stride,
+                                  reinterpret_cast<int32_t*>(out_p), cap, d_cnt_got.as<int32_t>(),
+                                  tb, ib, d_at.as<long long>(), rows, s);
+        p::set_qsa_topk_decode_par_for_test(1);
+        ck(g::stream_synchronize(s));
+
+        std::vector<int32_t> got_all(total_out + canary_n);
+        ck(g::memcpy_sync(got_all.data(), out_p, got_all.size() * sizeof(int32_t), g::kDeviceToHost));
+        std::vector<int32_t> got_slice(got_all.begin(), got_all.begin() + ptrdiff_t(total_out));
+        bad += compare_sel(got_slice, d_cnt_got.read<int32_t>(size_t(rows)),
+                           ref_ids, ref_cnt, rows, cap, label, /*check_sentinel=*/true, -777);
+        for (size_t k = 0; k < canary_n; ++k) {
+            if (got_all[total_out + k] != -777) {
+                std::printf("FAIL %s canary[%zu]=%d\n", label, k, got_all[total_out + k]);
+                ++bad;
+                break;
+            }
+        }
+    };
+
+    {
+        const int st = 16384, rows = 4;
+        std::vector<int64_t> rp(rows, int64_t(st) * idx_block - 1);
+
+        // Branch 1: exact bucket cut (bkt_cnt == eq_need_total)
+        {
+            std::vector<float> e(size_t(rows) * size_t(st), 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                float* row = e.data() + size_t(r) * size_t(st);
+                for (int i = 0; i < 500; ++i) row[(i * 17 + r * 3) % st] = 100.0f;
+                for (int i = 0; i < 12; ++i) row[(9000 + i * 29 + r) % st] = 10.0f;
+            }
+            run_custom("br1_exact_bkt", e, st, rows, 512, 4, 2051, 0, 0, rp);
+        }
+
+        // Branch 2: tbin == 2047 && bkt_cnt <= 2048 (exact_cut at shift=24/16/8 & tie-break at shift=0)
+        auto test_b2047 = [&](const char* lbl, uint32_t k_hi, int n_hi, uint32_t k_lo, int n_lo) {
+            std::vector<float> e(size_t(rows) * size_t(st), -1.0f);
+            const float v_hi = pos_float_from_key(k_hi);
+            const float v_lo = pos_float_from_key(k_lo);
+            for (int r = 0; r < rows; ++r) {
+                float* row = e.data() + size_t(r) * size_t(st);
+                for (int i = 0; i < n_hi; ++i) row[100 + i * 11 + r] = v_hi;
+                for (int i = 0; i < n_lo; ++i) row[8000 + i * 7 + r] = v_lo;
+            }
+            run_custom(lbl, e, st, rows, 512, 4, 2051, 0, 0, rp);
+        };
+        test_b2047("br2_2047_shift24", 0xC6000000u, 512, 0xC5800000u, 100);
+        test_b2047("br2_2047_shift16", 0xC5900000u, 512, 0xC5800000u, 100);
+        test_b2047("br2_2047_shift8",  0xC5800200u, 512, 0xC5800100u, 100);
+        test_b2047("br2_2047_shift0_tie", 0xC5800010u, 500, 0xC5800005u, 50);
+
+        // Branch 3: all_sub == 1 (NaN), all_sub == 2 (-inf), all_sub == 3 (NaN + -inf), each with 0 < total_nz < top_blocks
+        for (int sub_mode : {1, 2, 3}) {
+            std::vector<float> e(size_t(rows) * size_t(st), 0.0f);
+            for (size_t i = 0; i < e.size(); ++i) {
+                if (sub_mode == 1) e[i] = std::numeric_limits<float>::quiet_NaN();
+                else if (sub_mode == 2) e[i] = -std::numeric_limits<float>::infinity();
+                else e[i] = (i & 1u) ? std::numeric_limits<float>::quiet_NaN() : -std::numeric_limits<float>::infinity();
+            }
+            for (int r = 0; r < rows; ++r) {
+                float* row = e.data() + size_t(r) * size_t(st);
+                for (int i = 0; i < 10; ++i) row[i * 123 + r] = 10.0f;
+            }
+            const char* lbl = (sub_mode == 1) ? "br3_all_sub1" : (sub_mode == 2 ? "br3_all_sub2" : "br3_all_sub3");
+            run_custom(lbl, e, st, rows, 512, 4, 2051, 0, 0, rp);
+        }
+
+        // Denormals, sNaN, -NaN, -FLT_MAX, exact bucket11 boundaries (0.0625f and 4064.0f)
+        {
+            std::vector<float> e(size_t(rows) * size_t(st), 0.0f);
+            const float f_denorm_pos = std::numeric_limits<float>::denorm_min();
+            const float f_denorm_neg = -f_denorm_pos;
+            const float f_snan = float_from_bits(0x7F800001u);
+            const float f_nnan = float_from_bits(0xFFC00001u);
+            const float f_nmax = -std::numeric_limits<float>::max();
+            const float b1_lo = std::nextafter(0.0625f, 0.0f);
+            const float b1_hi = 0.0625f;
+            const float b2046_hi = std::nextafter(4064.0f, 0.0f);
+            const float b2047_lo = 4064.0f;
+            uint32_t seed = 0xCAFEu;
+            for (size_t i = 0; i < e.size(); ++i) {
+                const uint32_t m = xs32(seed) % 12u;
+                if (m == 0) e[i] = f_denorm_pos;
+                else if (m == 1) e[i] = f_denorm_neg;
+                else if (m == 2) e[i] = f_snan;
+                else if (m == 3) e[i] = f_nnan;
+                else if (m == 4) e[i] = f_nmax;
+                else if (m == 5) e[i] = b1_lo;
+                else if (m == 6) e[i] = b1_hi;
+                else if (m == 7) e[i] = b2046_hi;
+                else if (m == 8) e[i] = b2047_lo;
+                else e[i] = (m == 9) ? std::nextafter(4064.0f, 5000.0f) : b1_hi;
+            }
+            run_custom("edge_denorm_snan_bkt_bounds", e, st, rows, 512, 4, 2051, 0, 0, rp);
+        }
+
+        // Unaligned Branch 3 (bkt_cnt > 2048 with stride=16385 and ptr+4)
+        {
+            uint32_t seed = 0x1357u;
+            std::vector<float> e1(size_t(rows) * 16385u);
+            for (float& v : e1) v = 1.0f + float(xs32(seed) & 0x3FFFu) * 1e-6f;
+            std::vector<int64_t> rp1(rows, int64_t(16385) * idx_block - 1);
+            run_custom("br3_unaligned_stride16385", e1, 16385, rows, 512, 4, 2051, 0, 0, rp1);
+
+            std::vector<float> e2(size_t(rows) * 16388u);
+            for (float& v : e2) v = 1.0f + float(xs32(seed) & 0x3FFFu) * 1e-6f;
+            std::vector<int64_t> rp2(rows, int64_t(16388) * idx_block - 1);
+            run_custom("br3_unaligned_ptr_plus4", e2, 16388, rows, 512, 4, 2051, 4, 0, rp2);
+        }
+
+        // top_blocks=1, idx_block={1,8}, score_stride={4097,65535}, misaligned sel_ids (+4 B)
+        {
+            std::vector<float> e(size_t(rows) * 65535u);
+            fill_dist(e.data(), e.size(), 0, 888u);
+            run_custom("geom_tb1_ib1_st4097", e, 4097, rows, 1, 1, 1, 0, 0,
+                       std::vector<int64_t>(rows, 4096));
+            run_custom("geom_tb512_ib8_st16384", e, 16384, rows, 512, 8, 512 * 8 + 7, 0, 0,
+                       std::vector<int64_t>(rows, int64_t(16384) * 8 - 2));
+            run_custom("geom_tb512_ib4_st65535", e, 65535, rows, 512, 4, 2051, 0, 0,
+                       std::vector<int64_t>(rows, int64_t(65535) * 4 - 1));
+            run_custom("geom_sel_ids_plus4", e, 16384, rows, 512, 4, 2051, 0, 4, rp);
+        }
+    }
 
     // 6. stride > 65536 fallback parity (BS1024 returns false -> live dp/large_2pass handles cleanly).
     {
@@ -484,7 +697,7 @@ int test_parity_and_graph(g::Stream s) {
                            ref_ids, ref_cnt, rows, sel_cap, "fallback_stride_65540");
     }
 
-    // 7. Metal ICB Graph capture + 2x replay (0 B dp scratch, no prewarm needed).
+    // 7. Metal ICB Graph capture + 2x replay (0 B dp scratch allocated by bs1024; no prewarm needed).
     {
         md::release_qsa_topk_dp_scratch(s);
         const int stride = 65536, rows = 8;

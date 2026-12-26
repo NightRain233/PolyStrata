@@ -2242,6 +2242,7 @@ bool q4_qsa_topk_bs1024_try(const float* score, int score_stride, int32_t* sel_i
                             int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
                             void* stream, const long long* at, bool per_row_at) {
     if (!q4_metal_qsa_topk_bs1024_enabled()) return false;
+    if (!score || !sel_ids || !sel_count) return false;
     if (rows < 1 || score_stride <= 4096 || score_stride > 65536 ||
         top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
         return false;
