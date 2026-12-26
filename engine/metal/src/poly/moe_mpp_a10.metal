@@ -202,6 +202,16 @@ kernel void poly_a10_moe_plan_scan_v2(constant MoeA10PlanArgs& a [[buffer(0)]],
         meta[1] = all_rows;
         meta[2] = 0u;
         meta[3] = 0u;
+        if (a.pad != 0u) {
+            meta[4]  = a.pad >> 16u;
+            meta[5]  = all_tiles;
+            meta[6]  = 1u;
+            meta[7]  = 0u;
+            meta[8]  = a.pad & 0xFFFFu;
+            meta[9]  = all_tiles;
+            meta[10] = 1u;
+            meta[11] = 0u;
+        }
     }
 }
 
@@ -1108,6 +1118,239 @@ kernel void poly_a10_moe_gu_f16_dev(constant MoeA10MppArgs& a [[buffer(0)]],
     else                   a10_gu_f16_dev_body<FMT, 128>(a, sG, sU, e, row0, m_rows, f0, tid, sg);
 }
 
+// Coalesced 16-byte uint4 (half8) store of [min(ROWS, m_rows) x 16] from TGSM to device HS (64 threads = 32 rows x 2 uint4s).
+template <int ROWS>
+static inline void a10_store_h_tile_sg2(threadgroup const half* s_out_h, device half* dst,
+                                        int row0, int m_rows, int f0, uint stride_cols, ushort tid) {
+    const uint r_sub = uint(tid) >> 1u;   // 0..31
+    const uint c8    = uint(tid) & 1u;    // 0..1
+    const ulong s_u4 = ulong(stride_cols >> 3u);
+    device uint4* dst4 = reinterpret_cast<device uint4*>(dst) + ulong(f0 >> 3);
+    threadgroup const uint4* src4 = reinterpret_cast<threadgroup const uint4*>(s_out_h);
+    if constexpr (ROWS <= 32) {
+        if (int(r_sub) < m_rows) {
+            dst4[ulong(row0 + int(r_sub)) * s_u4 + ulong(c8)] = src4[r_sub * 2u + c8];
+        }
+    } else {
+#pragma clang loop unroll(full)
+        for (uint rb = 0u; rb < uint(ROWS); rb += 32u) {
+            const uint r = rb + r_sub;
+            if (int(r) < m_rows) {
+                dst4[ulong(row0 + int(r)) * s_u4 + ulong(c8)] = src4[r * 2u + c8];
+            }
+        }
+    }
+}
+
+// Opt-in mode=2 GU (STRATA_METAL_MOE_GU_F16_TN16=1): TN=16, 2 x execution_simdgroup (64 th/TG, 4 th/row, 4 KiB TGSM).
+// For m_rows <= 16: SG 0 computes G and SG 1 computes U (100% SG active, 1 acc/SG), then float SwiGLU via aliased sG/sU.
+template <int FMT>
+static inline void a10_gu_f16_dev_tn16_tm16(constant MoeA10MppArgs& a,
+                                            threadgroup half* sG, threadgroup half* sU,
+                                            int e, int row0, int m_rows, int f0, ushort tid, ushort sg) {
+    const bool is_u = (sg == 1u);
+    const int K = int(a.n_embd);
+    const int n_sb = K >> 8;
+    const uint w_row = uint(tid) >> 2u;   // 0..15
+    const uint sub4  = uint(tid) & 3u;    // 0..3
+
+    device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
+    device const uchar* E = table[e];
+    device const uchar* g_row = E + ulong(f0 + int(w_row)) * ulong(a.gu_row);
+    device const uchar* u_row = E + a.up_off + ulong(f0 + int(w_row)) * ulong(a.gu_row);
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+        static_cast<device half*>(a.p[1]) + ulong(row0) * ulong(K),
+        dextents<int32_t, 2>(K, m_rows));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW(
+        is_u ? sU : sG, dextents<int32_t, 2>(64, 16));
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto mA0 = tX.slice(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(tW)>, float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    threadgroup half* sG_row = sG + w_row * 64u;
+    threadgroup half* sU_row = sU + w_row * 64u;
+
+#define A10_GU_TN16_STEP16(C) \
+    { \
+        sg_st.template decode_k64<C>(sG_row, sub4); \
+        su_st.template decode_k64<C>(sU_row, sub4); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        auto mA = tX.slice(sb * 256 + (C) * 64, 0); \
+        op.run(mA, tW, acc); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    }
+
+    for (int sb = 0; sb < n_sb; ++sb) {
+        SbStateF16<FMT> sg_st, su_st;
+        sg_st.load_sb(g_row, sb, sub4);
+        su_st.load_sb(u_row, sb, sub4);
+        A10_GU_TN16_STEP16(0)
+        A10_GU_TN16_STEP16(1)
+        A10_GU_TN16_STEP16(2)
+        A10_GU_TN16_STEP16(3)
+    }
+#undef A10_GU_TN16_STEP16
+
+    // Epilogue: 16*16*4 B = 1 KiB <= 2 KiB per aliased buffer (zero FP16 truncation before SwiGLU).
+    threadgroup float* fG = reinterpret_cast<threadgroup float*>(sG);
+    threadgroup float* fU = reinterpret_cast<threadgroup float*>(sU);
+    threadgroup float* fDst = is_u ? fU : fG;
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            const auto ix = acc.get_multidimensional_index(i);
+            const int r = int(ix[1]), c = int(ix[0]);
+            if (r < 16 && c < 16) fDst[r * 16 + c] = acc[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool do_clamp = (a.clamp_limit > 0.0f && isfinite(a.clamp_limit));
+    if (uint(tid) < 32u) {
+        const uint r  = uint(tid) >> 1u;  // 0..15
+        const uint c8 = uint(tid) & 1u;   // 0..1
+        if (int(r) < m_rows) {
+            const uint base = r * 16u + c8 * 8u;
+            half4 lo, hi;
+            lo.x = a10_hsat(a10_swiglu(fG[base + 0u], fU[base + 0u], do_clamp, a.clamp_limit));
+            lo.y = a10_hsat(a10_swiglu(fG[base + 1u], fU[base + 1u], do_clamp, a.clamp_limit));
+            lo.z = a10_hsat(a10_swiglu(fG[base + 2u], fU[base + 2u], do_clamp, a.clamp_limit));
+            lo.w = a10_hsat(a10_swiglu(fG[base + 3u], fU[base + 3u], do_clamp, a.clamp_limit));
+            hi.x = a10_hsat(a10_swiglu(fG[base + 4u], fU[base + 4u], do_clamp, a.clamp_limit));
+            hi.y = a10_hsat(a10_swiglu(fG[base + 5u], fU[base + 5u], do_clamp, a.clamp_limit));
+            hi.z = a10_hsat(a10_swiglu(fG[base + 6u], fU[base + 6u], do_clamp, a.clamp_limit));
+            hi.w = a10_hsat(a10_swiglu(fG[base + 7u], fU[base + 7u], do_clamp, a.clamp_limit));
+            const ulong s_u4 = ulong(a.n_ff >> 3u);
+            device uint4* dst4 = reinterpret_cast<device uint4*>(static_cast<device half*>(a.p[2])) + ulong(f0 >> 3);
+            dst4[ulong(row0 + int(r)) * s_u4 + ulong(c8)] = a10_pack_h8(lo, hi);
+        }
+    }
+}
+
+// For m_rows in [17, 128]: 2 SGs split M (TM=32 -> 16, TM=64 -> 32, TM=128 -> 64 rows/SG), each computes G+U.
+template <int FMT, int TM>
+static inline void a10_gu_f16_dev_tn16_hi(constant MoeA10MppArgs& a,
+                                          threadgroup half* sG, threadgroup half* sU,
+                                          int e, int row0, int m_rows, int f0, ushort tid, ushort sg) {
+    constexpr int kSgM = TM / 2;
+    const int rm0 = int(sg) * kSgM;
+    const bool sg_active = (rm0 < m_rows);
+    const int sg_rm0  = sg_active ? rm0 : 0;
+    const int sg_rows = sg_active ? min(kSgM, m_rows - rm0) : 1;
+
+    const int K = int(a.n_embd);
+    const int n_sb = K >> 8;
+    const uint w_row = uint(tid) >> 2u;   // 0..15
+    const uint sub4  = uint(tid) & 3u;    // 0..3
+
+    device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
+    device const uchar* E = table[e];
+    device const uchar* g_row = E + ulong(f0 + int(w_row)) * ulong(a.gu_row);
+    device const uchar* u_row = E + a.up_off + ulong(f0 + int(w_row)) * ulong(a.gu_row);
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+        static_cast<device half*>(a.p[1]) + ulong(row0 + sg_rm0) * ulong(K),
+        dextents<int32_t, 2>(K, sg_rows));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tG(sG, dextents<int32_t, 2>(64, 16));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tU(sU, dextents<int32_t, 2>(64, 16));
+
+    constexpr auto desc = matmul2d_descriptor(kSgM, 16, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto mA0 = tX.slice(0, 0);
+    auto accg = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(tG)>, float>();
+    auto accu = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(tU)>, float>();
+    if (sg_active) {
+        for (uint16_t i = 0; i < accg.get_capacity(); ++i) {
+            if (accg.is_valid_element(i)) { accg[i] = 0.0f; accu[i] = 0.0f; }
+        }
+    }
+
+    threadgroup half* sG_row = sG + w_row * 64u;
+    threadgroup half* sU_row = sU + w_row * 64u;
+
+#define A10_GU_TN16_STEPH(C) \
+    { \
+        sg_st.template decode_k64<C>(sG_row, sub4); \
+        su_st.template decode_k64<C>(sU_row, sub4); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (sg_active) { \
+            auto mA = tX.slice(sb * 256 + (C) * 64, 0); \
+            op.run(mA, tG, accg); \
+            op.run(mA, tU, accu); \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    }
+
+    for (int sb = 0; sb < n_sb; ++sb) {
+        SbStateF16<FMT> sg_st, su_st;
+        sg_st.load_sb(g_row, sb, sub4);
+        su_st.load_sb(u_row, sb, sub4);
+        A10_GU_TN16_STEPH(0)
+        A10_GU_TN16_STEPH(1)
+        A10_GU_TN16_STEPH(2)
+        A10_GU_TN16_STEPH(3)
+    }
+#undef A10_GU_TN16_STEPH
+
+    // Epilogue: in-register SwiGLU -> alias sG (rows 0..63, <= 2 KiB) + sU (rows 64..127, <= 2 KiB) -> coalesced uint4 writes to HS.
+    const bool do_clamp = (a.clamp_limit > 0.0f && isfinite(a.clamp_limit));
+    if (sg_active) {
+        for (uint16_t i = 0; i < accg.get_capacity(); ++i) {
+            if (accg.is_valid_element(i)) {
+                const auto ix = accg.get_multidimensional_index(i);
+                const int r = rm0 + int(ix[1]), c = int(ix[0]);
+                if (r < TM && c < 16) {
+                    const half hv = a10_hsat(a10_swiglu(accg[i], accu[i], do_clamp, a.clamp_limit));
+                    if constexpr (TM <= 64) {
+                        sG[r * 16 + c] = hv;
+                    } else {
+                        if (r < 64) sG[r * 16 + c] = hv;
+                        else        sU[(r - 64) * 16 + c] = hv;
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half* hs = static_cast<device half*>(a.p[2]);
+    if constexpr (TM <= 64) {
+        a10_store_h_tile_sg2<TM>(sG, hs, row0, m_rows, f0, a.n_ff, tid);
+    } else {
+        a10_store_h_tile_sg2<64>(sG, hs, row0, 64, f0, a.n_ff, tid);
+        a10_store_h_tile_sg2<64>(sU, hs, row0 + 64, m_rows - 64, f0, a.n_ff, tid);
+    }
+}
+
+template <int FMT>
+kernel void poly_a10_moe_gu_f16_dev_tn16(constant MoeA10MppArgs& a [[buffer(0)]],
+                                         uint3 tg [[threadgroup_position_in_grid]],
+                                         ushort tid [[thread_index_in_threadgroup]],
+                                         ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (tg.y >= static_cast<device const uint*>(a.p[4])[0]) return;
+    // Strictly 4 KiB TGSM (sG + sU resident together -> max occupancy + 2-SG barrier), 64 threads/TG, M_CAP=128.
+    alignas(16) threadgroup half sG[16 * 64];
+    alignas(16) threadgroup half sU[16 * 64];
+    const int4 tl = static_cast<device const int4*>(a.p[3])[tg.y];
+    const int e = tl.x, row0 = tl.y, m_rows = tl.z, f0 = int(tg.x) * 16;
+    if (m_rows <= 0) return;
+    if (m_rows <= 16)      a10_gu_f16_dev_tn16_tm16<FMT>(a, sG, sU, e, row0, m_rows, f0, tid, sg);
+    else if (m_rows <= 32) a10_gu_f16_dev_tn16_hi<FMT, 32>(a, sG, sU, e, row0, m_rows, f0, tid, sg);
+    else if (m_rows <= 64) a10_gu_f16_dev_tn16_hi<FMT, 64>(a, sG, sU, e, row0, m_rows, f0, tid, sg);
+    else                   a10_gu_f16_dev_tn16_hi<FMT, 128>(a, sG, sU, e, row0, m_rows, f0, tid, sg);
+}
+
 // Shared Down (mode=1 & mode=2): 8 x execution_simdgroup dev x tg (SG=8, 256 th, 4 th/row,
 // 8 KiB TGSM = 4 TGs/core on Apple10!, M_CAP=128 -> 2x weight reuse!).
 template <int FMT, int TM>
@@ -1323,6 +1566,15 @@ A10_MOE_INST(iq4_xs, A10_FMT_IQ4_XS)
 #undef A10_MOE_INST
 
 template [[host_name("poly_a10_moe_down_f16_q6_K_n8")]] kernel decltype(poly_a10_moe_down_f16<A10_FMT_Q6_K_N8>) poly_a10_moe_down_f16<A10_FMT_Q6_K_N8>;
+
+#define A10_MOE_TN16_INST(nm, FMT) \
+    template [[host_name("poly_a10_moe_gu_f16_dev_tn16_" #nm)]] kernel decltype(poly_a10_moe_gu_f16_dev_tn16<FMT>) poly_a10_moe_gu_f16_dev_tn16<FMT>;
+
+A10_MOE_TN16_INST(q4_K, A10_FMT_Q4_K)
+A10_MOE_TN16_INST(q5_K, A10_FMT_Q5_K)
+A10_MOE_TN16_INST(q6_K, A10_FMT_Q6_K)
+A10_MOE_TN16_INST(q8_0, A10_FMT_Q8_0)
+#undef A10_MOE_TN16_INST
 
 // ====================================================================================================================
 // ---- 6. Mode 3 (opt-in): Ping-Pong SLC-Tiled Per-Row INT8 + 128x64 execution_simdgroups<4> NAX ---------------------

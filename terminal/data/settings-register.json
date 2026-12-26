@@ -29311,6 +29311,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MOE_GU_F16_TN16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
+     "line": 76,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 pure-FP16 routed MoE GU 2-SG 4 KiB TN=16 kernel (q4_K/q5_K/q6_K/q8_0) with zero-VRAM indirect gy dispatch for GU and Down whenever eff_mode == 2 (both explicit mode=2 and mode=3/4 small-batch fallback when n < 2560; default 0=off; flag-first short-circuit compiles 0 PSOs when OFF; Metal ICB capture is excluded by execute_mode() with a defensive capture guard in a10_dispatch_maybe_indirect).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MOE_I8",
    "backends": [
     "metal"
@@ -29534,7 +29567,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 623,
+     "line": 657,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -29567,7 +29600,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 619,
+     "line": 653,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -30867,7 +30900,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 34,
+     "line": 39,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -30900,7 +30933,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 52,
+     "line": 57,
      "backend": "metal",
      "fn": "getenv"
     }
