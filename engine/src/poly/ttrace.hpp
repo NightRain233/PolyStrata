@@ -645,6 +645,8 @@ inline std::string format_req_id_fields(const std::string& req_id,
 /// Payload fields for a TTRACE `pin_restore` event.
 /// `dur_ms` preserves pre-trim resume wall time for backward compatibility with TTRACE v1 consumers;
 /// `total_dur_ms` records full restore latency including `kv_trim_ms` and pre-`copy_seq_ms`.
+/// `park_ms` is an additive field recording `park()` wall time inside `resume()`; when `branch()` calls
+/// `park()`, `park_ms` overlaps with `branch_ms` (callers must not sum `park_ms` and `branch_ms`).
 struct PinRestoreTrace {
     double dur_ms = 0.0;
     double total_dur_ms = 0.0;
@@ -657,6 +659,7 @@ struct PinRestoreTrace {
     double gdn_restore_ms = 0.0;
     double copy_seq_ms = 0.0;
     double kv_trim_ms = 0.0;
+    double park_ms = 0.0;
     std::string req_id;
 };
 
@@ -671,25 +674,26 @@ inline std::string format_pin_restore_json(const PinRestoreTrace& ev, int64_t ts
     const double gdn = clean_ms(ev.gdn_restore_ms);
     const double copy_seq = clean_ms(ev.copy_seq_ms);
     const double kv_trim = clean_ms(ev.kv_trim_ms);
+    const double park = clean_ms(ev.park_ms);
     constexpr const char* kFmt =
         "{\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,\"total_dur_ms\":%.2f,"
         "\"reused\":%lld,\"prompt_tokens\":%lld,"
         "\"branch_ms\":%.2f,\"cut_ms\":%.2f,\"kv_cow_hit\":%d,"
         "\"queue_wait_ms\":%.2f,\"gdn_restore_ms\":%.2f,"
-        "\"copy_seq_ms\":%.2f,\"kv_trim_ms\":%.2f";
+        "\"copy_seq_ms\":%.2f,\"kv_trim_ms\":%.2f,\"park_ms\":%.2f";
     constexpr const char* kFallback =
         "{\"kind\":\"pin_restore\",\"ts_ms\":0,\"dur_ms\":0.00,\"total_dur_ms\":0.00,"
         "\"reused\":0,\"prompt_tokens\":0,"
         "\"branch_ms\":0.00,\"cut_ms\":0.00,\"kv_cow_hit\":0,"
         "\"queue_wait_ms\":0.00,\"gdn_restore_ms\":0.00,"
-        "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00";
+        "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00,\"park_ms\":0.00";
     char buf[512];
     const int n = std::snprintf(
         buf, sizeof(buf), kFmt,
         static_cast<long long>(ts_ms), dur, total,
         static_cast<long long>(ev.reused), static_cast<long long>(ev.prompt_tokens),
         branch, cut, ev.kv_cow_hit ? 1 : 0,
-        qwait, gdn, copy_seq, kv_trim);
+        qwait, gdn, copy_seq, kv_trim, park);
     std::string out;
     if (n < 0) {
         out = kFallback;
@@ -702,7 +706,7 @@ inline std::string format_pin_restore_json(const PinRestoreTrace& ev, int64_t ts
             static_cast<long long>(ts_ms), dur, total,
             static_cast<long long>(ev.reused), static_cast<long long>(ev.prompt_tokens),
             branch, cut, ev.kv_cow_hit ? 1 : 0,
-            qwait, gdn, copy_seq, kv_trim);
+            qwait, gdn, copy_seq, kv_trim, park);
         if (n2 > 0 && static_cast<size_t>(n2) < out.size()) {
             out.resize(static_cast<size_t>(n2));
         } else {

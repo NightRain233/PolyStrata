@@ -85,4 +85,45 @@ inline bool should_win_prefill_read_ahead(const WinPrefillReadAheadInput& in) no
     return false;
 }
 
+inline bool win_pvm_ascii_ieq(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+// Opt-in Windows PrefetchVirtualMemory read-ahead bitmask (STRATA_POLY_WIN_PVM_STAGE, default OFF = 0):
+//   0: off (nullptr, "", "0", "off", "false", or invalid)
+//   1: batched PrefetchVirtualMemory in stage_rest() only
+//   2: cross-layer non-blocking PrefetchVirtualMemory on win_cold_expert_spans(next_il) only
+//   3: both ("3", "on", "true", "auto")
+inline int parse_win_pvm_stage_mode(const char* env_val) noexcept {
+    if (!env_val || !env_val[0]) return 0;
+    if (std::strcmp(env_val, "0") == 0 || win_pvm_ascii_ieq(env_val, "off") ||
+        win_pvm_ascii_ieq(env_val, "false")) {
+        return 0;
+    }
+    if (std::strcmp(env_val, "1") == 0) return 1;
+    if (std::strcmp(env_val, "2") == 0) return 2;
+    if (std::strcmp(env_val, "3") == 0 || win_pvm_ascii_ieq(env_val, "on") ||
+        win_pvm_ascii_ieq(env_val, "true") || win_pvm_ascii_ieq(env_val, "auto")) {
+        return 3;
+    }
+    return 0;
+}
+
+inline bool should_win_pvm_cross_layer(int mode, bool all_cached, bool pool_uncached, bool stage_uncached,
+                                       uint64_t avail_phys_bytes, uint64_t keep_floor_bytes) noexcept {
+    if ((mode & 2) == 0 || all_cached || pool_uncached || stage_uncached) return false;
+    if (avail_phys_bytes == 0) return false;
+    constexpr uint64_t kMinFloorBytes = uint64_t(4) << 30;
+    const uint64_t keep_floor = keep_floor_bytes > kMinFloorBytes ? keep_floor_bytes : kMinFloorBytes;
+    return avail_phys_bytes >= keep_floor;
+}
+
 }  // namespace strata::poly

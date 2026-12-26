@@ -66,7 +66,7 @@ public:
     void set_cache_bias_from_rank(int k) { opt_.cache_bias_from_rank = k; }
     void set_stage_ahead(int v) { opt_.stage_ahead = v; }
     void set_shared_ahead(bool v) { shared_ahead_ = v; }
-    void set_host_pages_dropped(bool v) { host_pages_dropped_ = v; }
+    void set_host_pages_dropped(bool v) { host_pages_dropped_.store(v, std::memory_order_relaxed); }
     void set_stage_uncached(bool v) { stage_uncached_ = v; }
     void set_kept(std::vector<uint8_t> v) { kept_ = std::move(v); }
     bool test_stage_expert_uncached(int il, size_t e) const noexcept { return stage_expert_uncached(il, e); }

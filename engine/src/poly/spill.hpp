@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #ifndef _WIN32
@@ -23,6 +24,10 @@ namespace strata::poly {
 class Spill : public std::enable_shared_from_this<Spill> {
 public:
     explicit Spill(size_t bytes);
+    /// Wrap an externally allocated resident host buffer (e.g. CUDA pinned pool slab).
+    /// Always treated as pinned host RAM (never released, spilled to disk, or freed via delete[]);
+    /// destructor invokes `deleter(external_ptr, bytes)` when non-null.
+    Spill(uint8_t* external_ptr, size_t bytes, std::function<void(uint8_t*, size_t)> deleter);
     ~Spill();
     Spill(const Spill&) = delete;
     Spill& operator=(const Spill&) = delete;
@@ -90,6 +95,8 @@ private:
     void drop() const;
 
     const size_t n_;
+    const bool externally_owned_ = false;
+    std::function<void(uint8_t*, size_t)> deleter_;
     mutable std::mutex m_;
     mutable uint8_t* heap_ = nullptr;
     mutable uint8_t* view_ = nullptr;   // the file's mapping, once the heap is freed and data() asked for it

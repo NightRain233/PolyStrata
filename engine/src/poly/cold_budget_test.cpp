@@ -680,6 +680,61 @@ void test_win_prefill_read_ahead_866() {
     CHECK(should_win_prefill_read_ahead(ov));
 }
 
+void test_win_pvm_stage_policy() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    // Env parser: default OFF for unset, empty, "0", "off", "false" (ASCII CI), or invalid values.
+    CHECK(parse_win_pvm_stage_mode(nullptr) == 0);
+    CHECK(parse_win_pvm_stage_mode("") == 0);
+    CHECK(parse_win_pvm_stage_mode("0") == 0);
+    CHECK(parse_win_pvm_stage_mode("off") == 0);
+    CHECK(parse_win_pvm_stage_mode("OFF") == 0);
+    CHECK(parse_win_pvm_stage_mode("Off") == 0);
+    CHECK(parse_win_pvm_stage_mode("false") == 0);
+    CHECK(parse_win_pvm_stage_mode("FALSE") == 0);
+    CHECK(parse_win_pvm_stage_mode("False") == 0);
+    CHECK(parse_win_pvm_stage_mode("abc") == 0);
+    CHECK(parse_win_pvm_stage_mode("4") == 0);
+    CHECK(parse_win_pvm_stage_mode("-1") == 0);
+    CHECK(parse_win_pvm_stage_mode(" 1") == 0);
+    CHECK(parse_win_pvm_stage_mode("1 ") == 0);
+
+    // Valid opt-in modes.
+    CHECK(parse_win_pvm_stage_mode("1") == 1);
+    CHECK(parse_win_pvm_stage_mode("2") == 2);
+    CHECK(parse_win_pvm_stage_mode("3") == 3);
+    CHECK(parse_win_pvm_stage_mode("on") == 3);
+    CHECK(parse_win_pvm_stage_mode("ON") == 3);
+    CHECK(parse_win_pvm_stage_mode("true") == 3);
+    CHECK(parse_win_pvm_stage_mode("TRUE") == 3);
+    CHECK(parse_win_pvm_stage_mode("True") == 3);
+    CHECK(parse_win_pvm_stage_mode("auto") == 3);
+    CHECK(parse_win_pvm_stage_mode("AUTO") == 3);
+    CHECK(parse_win_pvm_stage_mode("Auto") == 3);
+
+    // Cross-layer eligibility: requires bit 2 and none of all_cached / pool_uncached / stage_uncached.
+    CHECK(!should_win_pvm_cross_layer(0, false, false, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(1, false, false, false, 8 * kGiB, 0));
+    CHECK(should_win_pvm_cross_layer(2, false, false, false, 8 * kGiB, 0));
+    CHECK(should_win_pvm_cross_layer(3, false, false, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(2, true, false, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(3, false, true, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(3, false, false, true, 8 * kGiB, 0));
+
+    // Floor is max(4 GiB, keep_floor_bytes) when avail_phys_bytes > 0.
+    CHECK(!should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB - 1, 0));
+    CHECK(should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB - 1, 2 * kGiB));
+    CHECK(should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB, 2 * kGiB));
+    CHECK(!should_win_pvm_cross_layer(3, false, false, false, 6 * kGiB - 1, 6 * kGiB));
+    CHECK(should_win_pvm_cross_layer(3, false, false, false, 6 * kGiB, 6 * kGiB));
+
+    // Unknown physical RAM (0) fails closed.
+    CHECK(!should_win_pvm_cross_layer(2, false, false, false, 0, 6 * kGiB));
+    CHECK(!should_win_pvm_cross_layer(3, false, false, false, 0, 0));
+    CHECK(!should_win_pvm_cross_layer(1, false, false, false, 0, 0));
+    CHECK(!should_win_pvm_cross_layer(2, true, false, false, 0, 0));
+}
+
 }  // namespace
 
 int main() {
@@ -700,6 +755,7 @@ int main() {
     test_plan_unbounded_cold_pool_near_size_max();
     test_plan_unbounded_cold_pool_bound_multi_class();
     test_win_prefill_read_ahead_866();
+    test_win_pvm_stage_policy();
     if (failed) {
         std::fprintf(stderr, "poly_cold_budget_test: %d failed\n", failed);
         return 1;
