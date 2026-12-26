@@ -826,9 +826,22 @@ class _SharedPrefixTokEntry:
         self.index_lock = threading.Lock()
 
 
-def _ensure_entry_byte_index(tok, entry: _SharedPrefixTokEntry) -> tuple[array.array | None, bytes | None, bool]:
+def _ensure_entry_byte_index(
+    tok, entry: _SharedPrefixTokEntry, cancel=None
+) -> tuple[array.array | None, bytes | None, bool]:
     """Lazily build exact cumulative UTF-8 byte offsets once per reused cached entry (never holds `_prompt_cache_lock`)."""
-    with entry.index_lock:
+    lock = entry.index_lock
+    if cancel is not None:
+        if cancel.is_set():
+            raise ClientGone()
+        while not lock.acquire(timeout=0.05):
+            if cancel.is_set():
+                raise ClientGone()
+    else:
+        lock.acquire()
+    try:
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
         if entry.offset_checked:
             return entry.cum_bytes, entry.utf8_bytes, entry.is_ascii
         tb = getattr(tok, "token_bytes", None)
@@ -853,6 +866,8 @@ def _ensure_entry_byte_index(tok, entry: _SharedPrefixTokEntry) -> tuple[array.a
         entry.is_ascii = is_ascii
         entry.offset_checked = True
         return cum_bytes, utf8_bytes, is_ascii
+    finally:
+        lock.release()
 
 
 def _freeze_val(v):
@@ -6519,6 +6534,8 @@ class StrataEngine:
     def _lcp_len_seq(cls, a, b, lim: int, start: int = 0) -> int:
         """Exact LCP of two token sequences up to `lim` without converting beyond the divergence point."""
         lim = min(lim, len(a), len(b))
+        if lim <= 0:
+            return 0
         if start < 0:
             start = 0
         if start >= lim:
@@ -15364,7 +15381,7 @@ class Service:
                 self._shared_prefix_tok_bytes = sum(e.text_bytes for e in cache.values())
 
     def _try_shared_prefix_encode(
-        self, prompt: str, plain, head_hash: int | None = None
+        self, prompt: str, plain, head_hash: int | None = None, cancel=None
     ) -> tuple[list[int] | None, tuple[int, int, bool] | None]:
         """Incrementally tokenize `prompt` from a cached shared-prefix entry with provably bit-exact overlap check.
 
@@ -15458,7 +15475,11 @@ class Service:
             if not cands_wide:
                 return None, None
 
-        cum_bytes, utf8_bytes, is_ascii = _ensure_entry_byte_index(tok, best_entry)
+        cum_bytes, utf8_bytes, is_ascii = (
+            _ensure_entry_byte_index(tok, best_entry, cancel=cancel)
+            if cancel is not None
+            else _ensure_entry_byte_index(tok, best_entry)
+        )
 
         _ANCHOR_MISMATCH = object()
 
@@ -15594,7 +15615,7 @@ class Service:
             return any(
                 getattr(e, "scope", None) == scope
                 and getattr(e, "head_hash", None) == head_hash
-                and getattr(e, "offset_checked", False)
+                and getattr(e, "cum_bytes", None) is not None
                 for e in cache.values()
             )
 
@@ -15605,8 +15626,8 @@ class Service:
 
         Short-circuits lock-free when the shared-prefix cache is empty or `prompt` is shorter than the cache minimum.
         When STRATA_SHARED_PREFIX_LOCKFREE_HIT=1, concurrent hits bypass `_sp_encode_lock` once a matching cached
-        entry has `offset_checked=True` (relying on `entry.index_lock`, `_prompt_cache_lock`, and
-        `self.prompts.lock`). Un-indexed first hits serialize on `_sp_encode_lock`.
+        entry has `cum_bytes is not None` (relying on `entry.index_lock`, `_prompt_cache_lock`, and
+        `self.prompts.lock`). Un-indexed first hits and generic fallback entries serialize on `_sp_encode_lock`.
         Never held across single-flight waits or cold-miss full tokenization.
         """
         cache = getattr(self, "_shared_prefix_tok_cache", None)
@@ -15616,7 +15637,11 @@ class Service:
             raise ClientGone()
         sp_lock = getattr(self, "_sp_encode_lock", None)
         if sp_lock is None:
-            return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+            return (
+                self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash, cancel=cancel)
+                if cancel is not None
+                else self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+            )
         lockfree_hit = _shared_prefix_lockfree_hit_enabled()
         if lockfree_hit:
             scope = self._prompt_cache_scope()
@@ -15624,7 +15649,11 @@ class Service:
             if self._has_indexed_sp_candidate(cache, scope, hh):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                return self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
+                return (
+                    self._try_shared_prefix_encode(prompt, plain, head_hash=hh, cancel=cancel)
+                    if cancel is not None
+                    else self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
+                )
         if cancel is not None or lockfree_hit:
             while not sp_lock.acquire(timeout=0.05):
                 if cancel is not None and cancel.is_set():
@@ -15632,11 +15661,20 @@ class Service:
                 if lockfree_hit and self._has_indexed_sp_candidate(cache, scope, hh):
                     if cancel is not None and cancel.is_set():
                         raise ClientGone()
-                    return self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
+                    return (
+                        self._try_shared_prefix_encode(prompt, plain, head_hash=hh, cancel=cancel)
+                        if cancel is not None
+                        else self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
+                    )
             try:
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                return self._try_shared_prefix_encode(prompt, plain, head_hash=(hh if lockfree_hit else head_hash))
+                eff_hh = hh if lockfree_hit else head_hash
+                return (
+                    self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh, cancel=cancel)
+                    if cancel is not None
+                    else self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh)
+                )
             finally:
                 sp_lock.release()
         with sp_lock:
