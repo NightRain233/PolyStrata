@@ -26787,7 +26787,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/recurrent.cpp",
-     "line": 823,
+     "line": 832,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -26808,7 +26808,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill (dim == 128, chunk == 64, FP32 and BF16 state, leased DqStore scratch with zero persistent decode VRAM); default OFF. Set =1 with --metal-optimize to enable.",
+   "note": "Opt-in pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill (dim == 128, chunk == 64, FP32 and BF16 state, leased DqStore scratch with zero persistent decode VRAM); default OFF. Wired to MetalTierDefaults::gdn_wy_m3 (activated under STRATA_METAL_M3_BROAD_OPT=1 + STRATA_METAL_AUTOTUNE; prioritized below Metal 4 gdn_mpp). Set =1 with --metal-optimize to enable explicitly, or =0 / STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28851,7 +28851,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 108,
+     "line": 115,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -28872,7 +28872,35 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in pure Metal 3 (MSL 3.1) simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (converts BF16 weights to finite-clamped FP16 into TGSM with FP32 accumulation); default OFF (=0 keeps FP32 simdgroup_float8x8 poly_gemm_m3_half_bfloat_*).",
+   "note": "Opt-in pure Metal 3 (MSL 3.1) simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (converts BF16 weights to finite-clamped FP16 into TGSM with FP32 accumulation); default OFF (=0 keeps FP32 simdgroup_float8x8 poly_gemm_m3_half_bfloat_*). Wired to MetalTierDefaults::m3_bf16_f16 (activated under STRATA_METAL_M3_BROAD_OPT=1 + STRATA_METAL_AUTOTUNE; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_M3_BROAD_OPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 269,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in broad Apple Silicon (Apple7-Apple10; excludes Apple11 and unknown arch) pure Metal 3 capability profile (lifecycle: graduation-candidate; default off). Unlocks matmul2d-independent Metal 3 compute (m3_bf16_f16, gdn_wy_m3), system helpers, streaming defaults on <= 24 GiB Apple7/8, and high-RAM batch/graph defaults on >= 14c >= 32 GiB eligible Macs. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

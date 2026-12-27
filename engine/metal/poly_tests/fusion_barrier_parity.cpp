@@ -438,9 +438,8 @@ int test_b6_ten_boundaries() {
             std::printf("PASS %s: deferral disabled -> falls back to materialized r_\n", c.name);
         }
     }
-    // Confirm env flag getters match explicit env overrides or the sealed Apple10 gen17 + autotune default.
-    const bool default_on = p::metal_detail::metal_autotune_enabled() &&
-                            p::metal_detail::is_apple10_gen17(p::metal_detail::hw_topo());
+    // Confirm env flag getters match explicit env overrides or metal_m3_system_opt_enabled().
+    const bool default_on = p::metal_detail::metal_m3_system_opt_enabled();
     const int pw_tri = p::metal_detail::parse_optional_bool_env("STRATA_METAL_PARALLEL_WAVES");
     const int fe_tri = p::metal_detail::parse_optional_bool_env("STRATA_METAL_FUSED_EPILOGUE");
     const bool expect_pw = (pw_tri >= 0) ? (pw_tri != 0) : default_on;

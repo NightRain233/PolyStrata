@@ -34,10 +34,12 @@ inline bool df2_compact_head_policy(int compact_env, bool dense_a10_on, bool wan
 
 /// Tri-state policy resolution for STRATA_METAL_SCRATCH_SHRINK (-1=auto, 0=off, 1=on).
 inline bool metal_scratch_shrink_policy(int env_tri, bool autotune_on,
-                                        const MetalHwTopo& topo) noexcept {
+                                        const MetalHwTopo& topo,
+                                        bool m3_broad_opt = false) noexcept {
     if (env_tri >= 0) return env_tri != 0;
     return autotune_on &&
-           (is_apple9_stream_base_tier(topo) || is_apple10_stream_base_tier(topo));
+           (is_apple9_stream_base_tier(topo) || is_apple10_stream_base_tier(topo) ||
+            (m3_broad_opt && is_apple7_8_stream_base_tier(topo)));
 }
 
 /// Default-off opt-in policy resolution for STRATA_METAL_ROUTER_FLUSH.

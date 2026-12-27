@@ -210,8 +210,11 @@ int test_backend_guards() {
         ++bad;
     }
 
-    // STRATA_METAL_M3_BF16_F16: default OFF unless explicitly enabled via env, and honors test overrides (0/1/-1).
-    const bool env_bf16_f16_on = (md::parse_optional_bool_str(std::getenv("STRATA_METAL_M3_BF16_F16")) == 1);
+    // STRATA_METAL_M3_BF16_F16: explicit env > metal_tier_defaults_now().m3_bf16_f16 (default OFF),
+    // honors test overrides (0/1/-1), STRATA_METAL_M3_BROAD_OPT, and STRATA_METAL_AUTOTUNE=0 rollback.
+    const int env_bf16_f16_tri = md::parse_optional_bool_str(std::getenv("STRATA_METAL_M3_BF16_F16"));
+    const bool env_bf16_f16_on =
+        md::resolve_metal_bool_override(env_bf16_f16_tri, md::metal_tier_defaults_now().m3_bf16_f16);
     if (md::metal_m3_bf16_f16_enabled() != env_bf16_f16_on) {
         std::printf("FAIL: metal_m3_bf16_f16_enabled initial state mismatch (expected %d, got %d)\n",
                     int(env_bf16_f16_on), int(md::metal_m3_bf16_f16_enabled()));
@@ -229,8 +232,54 @@ int test_backend_guards() {
     }
     md::set_metal_m3_bf16_f16_for_test(-1);
     if (md::metal_m3_bf16_f16_enabled() != env_bf16_f16_on) {
-        std::printf("FAIL: set_metal_m3_bf16_f16_for_test(-1) did not restore env default\n");
+        std::printf("FAIL: set_metal_m3_bf16_f16_for_test(-1) did not restore env/tier default\n");
         ++bad;
+    }
+    if (env_bf16_f16_tri < 0) {
+        auto make_topo = [](int cores, uint64_t ram_gib, int gen) {
+            md::MetalHwTopo t{};
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            t.gpu_gen = gen;
+            t.is_apple10 = false;
+            t.is_apple11 = false;
+            return t;
+        };
+        const md::MetalHwTopo m1_max_64g = make_topo(32, 64, 13);
+        const md::MetalHwTopo m3_24g = make_topo(10, 24, 15);
+        for (const md::MetalHwTopo& synth : {m1_max_64g, m3_24g}) {
+            md::set_hw_topo_override_for_test(&synth);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_m3_broad_opt_override_for_test(0);
+            if (md::metal_m3_bf16_f16_enabled()) {
+                std::printf("FAIL: metal_m3_bf16_f16_enabled unexpectedly on with m3_broad_opt=0 (gen=%d)\n",
+                            synth.gpu_gen);
+                ++bad;
+            }
+            md::set_metal_m3_broad_opt_override_for_test(1);
+            if (!md::metal_m3_bf16_f16_enabled()) {
+                std::printf("FAIL: set_metal_m3_broad_opt_override_for_test(1) did not enable metal_m3_bf16_f16 (gen=%d)\n",
+                            synth.gpu_gen);
+                ++bad;
+            }
+            md::set_metal_m3_bf16_f16_for_test(0);
+            if (md::metal_m3_bf16_f16_enabled()) {
+                std::printf("FAIL: set_metal_m3_bf16_f16_for_test(0) did not roll back under m3_broad_opt=1 (gen=%d)\n",
+                            synth.gpu_gen);
+                ++bad;
+            }
+            md::set_metal_m3_bf16_f16_for_test(-1);
+            md::set_metal_autotune_override_for_test(0);
+            if (md::metal_m3_bf16_f16_enabled()) {
+                std::printf("FAIL: autotune=0 did not roll back metal_m3_bf16_f16 under m3_broad_opt=1 (gen=%d)\n",
+                            synth.gpu_gen);
+                ++bad;
+            }
+        }
+        md::set_metal_m3_bf16_f16_for_test(-1);
+        md::set_metal_m3_broad_opt_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
     }
 
     md::set_mm_backend_for_test(-1);

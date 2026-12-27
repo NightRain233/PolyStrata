@@ -1520,11 +1520,11 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment (Apple10 gen17 under autotune defaults ON when unset)
+    // 0) Verify env helper matches process environment (metal_m3_system_opt_enabled() when unset)
     const int env_tri = p::metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
     const bool expect_en = (env_tri >= 0)
         ? (env_tri != 0)
-        : (p::metal_detail::metal_autotune_enabled() && p::metal_detail::is_apple10_gen17(p::metal_detail::hw_topo()));
+        : p::metal_detail::metal_m3_system_opt_enabled();
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));

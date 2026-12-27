@@ -1171,15 +1171,16 @@ int main(){
         // 1b. Routing priority matrix (gdn_mpp Metal 4 first -> gdn_wy_m3 Metal 3 fallback -> legacy).
         bad += test_gdn_wy_m3_routing_priority(stream);
 
-        // 2. Default-OFF, zero-persistent-VRAM (via production dq_cache_free on simulated 32 GiB tier),
-        //    and stream-capture non-pinning checks.
+        // 2. Default-OFF, tier-default/M3-broad-opt precedence, zero-persistent-VRAM
+        //    (via production dq_cache_free on simulated 32 GiB tier), and stream-capture non-pinning checks.
         {
-            const char* m3_env = std::getenv("STRATA_METAL_GDN_WY_M3");
-            if (!m3_env || !*m3_env) {
-                if (md::metal_gdn_wy_m3_enabled()) {
-                    std::printf("FAIL: metal_gdn_wy_m3_enabled() must be false by default\n");
-                    ++bad;
-                }
+            const int m3_env_tri = md::parse_optional_bool_str(std::getenv("STRATA_METAL_GDN_WY_M3"));
+            const bool expect_wy_m3 =
+                md::resolve_metal_bool_override(m3_env_tri, md::metal_tier_defaults_now().gdn_wy_m3);
+            if (md::metal_gdn_wy_m3_enabled() != expect_wy_m3) {
+                std::printf("FAIL: metal_gdn_wy_m3_enabled() initial state mismatch (expected %d, got %d)\n",
+                            int(expect_wy_m3), int(md::metal_gdn_wy_m3_enabled()));
+                ++bad;
             }
             {
                 ScopedGdnWyM3 off_guard(0);
@@ -1187,6 +1188,51 @@ int main(){
                     std::printf("FAIL: set_metal_gdn_wy_m3_for_test(0) did not disable gdn_wy_m3\n");
                     ++bad;
                 }
+            }
+            if (m3_env_tri < 0) {
+                auto make_topo = [](int cores, uint64_t ram_gib, int gen) {
+                    md::MetalHwTopo t{};
+                    t.gpu_cores = cores;
+                    t.host_ram_bytes = ram_gib << 30;
+                    t.gpu_gen = gen;
+                    t.is_apple10 = false;
+                    t.is_apple11 = false;
+                    return t;
+                };
+                const md::MetalHwTopo m1_max_64g = make_topo(32, 64, 13);
+                const md::MetalHwTopo m3_24g = make_topo(10, 24, 15);
+                for (const md::MetalHwTopo& synth : {m1_max_64g, m3_24g}) {
+                    ScopedHwTopo topo_guard(synth);
+                    md::set_metal_autotune_override_for_test(1);
+                    md::set_metal_m3_broad_opt_override_for_test(0);
+                    if (md::metal_gdn_wy_m3_enabled()) {
+                        std::printf("FAIL: metal_gdn_wy_m3_enabled() unexpectedly on with m3_broad_opt=0 (gen=%d)\n",
+                                    synth.gpu_gen);
+                        ++bad;
+                    }
+                    md::set_metal_m3_broad_opt_override_for_test(1);
+                    if (!md::metal_gdn_wy_m3_enabled()) {
+                        std::printf("FAIL: set_metal_m3_broad_opt_override_for_test(1) did not enable gdn_wy_m3 (gen=%d)\n",
+                                    synth.gpu_gen);
+                        ++bad;
+                    }
+                    {
+                        ScopedGdnWyM3 off_guard(0);
+                        if (md::metal_gdn_wy_m3_enabled()) {
+                            std::printf("FAIL: set_metal_gdn_wy_m3_for_test(0) did not roll back under m3_broad_opt=1 (gen=%d)\n",
+                                        synth.gpu_gen);
+                            ++bad;
+                        }
+                    }
+                    md::set_metal_autotune_override_for_test(0);
+                    if (md::metal_gdn_wy_m3_enabled()) {
+                        std::printf("FAIL: autotune=0 did not roll back gdn_wy_m3 under m3_broad_opt=1 (gen=%d)\n",
+                                    synth.gpu_gen);
+                        ++bad;
+                    }
+                }
+                md::set_metal_m3_broad_opt_override_for_test(-1);
+                md::set_metal_autotune_override_for_test(-1);
             }
             md::dq_store_release_uncaptured(stream);
             const size_t mpp_store_before = md::gdn_mpp_store_allocated_bytes();

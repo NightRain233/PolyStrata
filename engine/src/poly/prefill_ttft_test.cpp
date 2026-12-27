@@ -2998,9 +2998,11 @@ void test_metal_end_read_reclaim() {
         {
             namespace md = strata::poly::metal_detail;
             struct TopoAutotuneGuard {
+                TopoAutotuneGuard() { md::set_metal_m3_broad_opt_override_for_test(0); }
                 ~TopoAutotuneGuard() {
                     md::set_hw_topo_override_for_test(nullptr);
                     md::set_metal_autotune_override_for_test(-1);
+                    md::set_metal_m3_broad_opt_override_for_test(-1);
                 }
             } topo_guard;
 
@@ -3732,9 +3734,11 @@ void test_metal_temp_stage_reclaim_and_reseed() {
     {
         namespace md = strata::poly::metal_detail;
         struct TopoGuard {
+            TopoGuard() { md::set_metal_m3_broad_opt_override_for_test(0); }
             ~TopoGuard() {
                 md::set_hw_topo_override_for_test(nullptr);
                 md::set_metal_autotune_override_for_test(-1);
+                md::set_metal_m3_broad_opt_override_for_test(-1);
             }
         } topo_guard;
         auto make_topo = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
@@ -3986,7 +3990,8 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         md::set_hw_topo_override_for_test(&topo);
         const bool legacy_955 = strata::poly::metal_moe_mpp_a10_mode() >= 3 ||
                                 md::dense_i8_splitk_small_n_enabled() ||
-                                strata::poly::metal_gr_prefill_i8_enabled();
+                                strata::poly::metal_gr_prefill_i8_enabled() ||
+                                md::metal_gdn_wy_m3_enabled();
         require(md::dq_store_release_on_end_read_enabled() == legacy_955,
                 "24 GiB unset preserves #955 dq_store_release condition");
 
@@ -4093,7 +4098,12 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         const auto saved_scr = save_env("STRATA_METAL_SCRATCH_SHRINK");
         struct EnvGuard {
             std::pair<bool, std::string> mmq, scr;
+            EnvGuard(std::pair<bool, std::string> m, std::pair<bool, std::string> s)
+                : mmq(std::move(m)), scr(std::move(s)) {
+                md::set_metal_m3_broad_opt_override_for_test(0);
+            }
             ~EnvGuard() {
+                md::set_metal_m3_broad_opt_override_for_test(-1);
                 md::set_metal_autotune_override_for_test(-1);
                 md::set_hw_topo_override_for_test(nullptr);
                 if (mmq.first) setenv("STRATA_METAL_SKIP_UNUSED_MMQ", mmq.second.c_str(), 1);
@@ -4977,9 +4987,11 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         }
         {
             struct TopoGuard {
+                TopoGuard() { md::set_metal_m3_broad_opt_override_for_test(0); }
                 ~TopoGuard() {
                     md::set_hw_topo_override_for_test(nullptr);
                     md::set_metal_autotune_override_for_test(-1);
+                    md::set_metal_m3_broad_opt_override_for_test(-1);
                 }
             } guard;
             md::MetalHwTopo m4_16g{};

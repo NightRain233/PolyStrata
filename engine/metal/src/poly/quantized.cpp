@@ -113,7 +113,7 @@ bool metal_m3_bf16_f16_enabled() noexcept {
     const int ov=g_m3_bf16_f16_override.load(std::memory_order_acquire);
     if(ov>=0) return ov>0;
     static const int env=parse_optional_bool_env("STRATA_METAL_M3_BF16_F16");
-    return env==1;
+    return resolve_metal_bool_override(env, metal_tier_defaults_now().m3_bf16_f16);
 }
 void set_metal_m3_bf16_f16_for_test(int mode) noexcept {
     g_m3_bf16_f16_override.store(mode,std::memory_order_release);

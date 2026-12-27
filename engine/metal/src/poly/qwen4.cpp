@@ -4322,19 +4322,19 @@ bool fused_up_type_info(int w_type, int hc_lr, const char*& name, size_t& row_by
 bool q4_metal_gr_fused_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 bool q4_metal_parallel_waves_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PARALLEL_WAVES");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 bool q4_metal_fused_epilogue_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_FUSED_EPILOGUE");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 namespace {
