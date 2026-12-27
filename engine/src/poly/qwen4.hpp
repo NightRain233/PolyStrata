@@ -861,6 +861,8 @@ private:
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
     void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
     void validate_draft_head_options();
+    bool bind_df2_host_embed(DFlash2Drafter& d, std::string& err) const;
+    void finalize_df2_prepare(bool* mega_df2_bound = nullptr);
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool load_dmtp_drafter(const std::string& dir);
@@ -1263,6 +1265,7 @@ private:
     int64_t df2_fused_pos0_ = 0;
     int df2_fused_n_ = 0;
     int df2_row_off_ = 0;
+    bool df2_prepared_ = false;
     bool df2_early_commit_ = false;
     bool df2_l36_ev_ready_ = false;
     bool df2_in_replay_ = false;

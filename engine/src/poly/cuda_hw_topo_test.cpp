@@ -408,6 +408,7 @@ void test_tier_whitelist_matrix() {
         CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx, true), "sm120-96g-linux") == 0);
 
         const CudaTierDefaults d = cuda_tier_defaults(topo, ctx, true);
+        CHECK(d.vmm_big_pool);
         CHECK(d.pinned_row_ring_mib == 64);
         CHECK(d.cuda_gr_planes_mma);
         CHECK(d.q8p_wide_tc);
@@ -432,23 +433,36 @@ void test_tier_whitelist_matrix() {
         CHECK(d.cuda_fuse_sh_gate_wide);
         CHECK(d.wide_fast_n64);
 
-        // Early defaults on sm120-96g-linux: only mtp_bf16_to_q8 and cuda_kv_cow (before load_moe/alloc).
+        // Early defaults on sm120-96g-linux: vmm_big_pool, mtp_bf16_to_q8, and cuda_kv_cow (before load_moe/alloc).
         CHECK(is_cuda_sm120_96g_linux_early(topo, false, /*partial_cache_expected=*/false));
         CHECK(!is_cuda_sm120_96g_linux_early(topo, false, /*partial_cache_expected=*/true));
         CHECK(!is_cuda_sm120_96g_linux_early(topo, true, /*partial_cache_expected=*/false));
         const CudaTierDefaults de96 = cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, true);
+        CHECK(de96.vmm_big_pool);
         CHECK(de96.mtp_bf16_to_q8);
         CHECK(de96.cuda_kv_cow);
-        CHECK(count_active_cuda_tier_features(de96) == 2);
-        // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping cuda_kv_cow.
+        CHECK(count_active_cuda_tier_features(de96) == 3);
+        // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping vmm_big_pool and cuda_kv_cow.
         const CudaTierDefaults de96_no_mtp =
             cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, true, /*allow_early_mtp_q8=*/false);
+        CHECK(de96_no_mtp.vmm_big_pool);
         CHECK(!de96_no_mtp.mtp_bf16_to_q8);
         CHECK(de96_no_mtp.cuda_kv_cow);
-        CHECK(count_active_cuda_tier_features(de96_no_mtp) == 1);
+        CHECK(count_active_cuda_tier_features(de96_no_mtp) == 2);
+        // partial_cache_expected == true (including --no-expert-cache on a MoE model) MUST suppress all
+        // sm120-96g-linux early defaults so vmm_big_pool/cuda_kv_cow/mtp_bf16_to_q8 never leak into baseline runs.
+        const CudaTierDefaults de96_partial =
+            cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/true, true, /*allow_early_mtp_q8=*/false);
+        CHECK(defaults_equal(de96_partial, baseline));
+        CHECK(!de96_partial.vmm_big_pool);
+        CHECK(!de96_partial.cuda_kv_cow);
+        CHECK(!de96_partial.mtp_bf16_to_q8);
         CHECK(defaults_equal(cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/true, true), baseline));
+        CHECK(!cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/true, true).vmm_big_pool);
         CHECK(defaults_equal(cuda_tier_defaults_early(topo, true, /*partial_cache_expected=*/false, true), baseline));
+        CHECK(!cuda_tier_defaults_early(topo, true, /*partial_cache_expected=*/false, true).vmm_big_pool);
         CHECK(defaults_equal(cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, false), baseline));
+        CHECK(!cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, false).vmm_big_pool);
 
         // Win8G / forbidden fields must remain strictly baseline on 96G Linux.
         CHECK(d.win_mirror_default == -1);
@@ -458,7 +472,6 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.idx_pool_fp16);
         CHECK(!d.idx_pool_fp16_tc);
         CHECK(!d.demote_reclaim);
-        CHECK(!d.vmm_big_pool);
         CHECK(!d.stage_rest_coalesce);
         CHECK(!d.nvfp4_swiglu_fuse);
         CHECK(!d.ple_global_prefetch);
@@ -714,19 +727,25 @@ void test_tier_whitelist_matrix() {
             gb10.sm_minor = 1;
             assert_baseline(gb10, ctx_res);
             assert_baseline(gb10, ctx_part);
+            CHECK(!cuda_tier_defaults(gb10, ctx_res, true).vmm_big_pool);
+            CHECK(!cuda_tier_defaults_early(gb10, false, false, true).vmm_big_pool);
         }
         // SM120 32 GiB Linux (RTX 5090 unmeasured) -> REJECTED
         assert_baseline(make_linux96g_topo(32 * kGiB), ctx_res);
         assert_baseline(make_linux96g_topo(32 * kGiB), ctx_part);
+        CHECK(!cuda_tier_defaults_early(make_linux96g_topo(32 * kGiB), false, false, true).vmm_big_pool);
         // SM120 96G !all_cached & split & Windows -> REJECTED
         assert_baseline(make_linux96g_topo(96 * kGiB), ctx_part);
+        CHECK(!cuda_tier_defaults(make_linux96g_topo(96 * kGiB), ctx_part, true).vmm_big_pool);
         {
             CudaTierContext ctx_split = ctx_res;
             ctx_split.split = true;
             assert_baseline(make_linux96g_topo(96 * kGiB), ctx_split);
+            CHECK(!cuda_tier_defaults(make_linux96g_topo(96 * kGiB), ctx_split, true).vmm_big_pool);
             CudaHwTopo win96 = make_linux96g_topo(96 * kGiB);
             win96.is_windows = true;
             assert_baseline(win96, ctx_res);
+            CHECK(!cuda_tier_defaults_early(win96, false, false, true).vmm_big_pool);
         }
         // SM80 / SM86 / SM90 -> REJECTED
         for (auto [maj, min, vram] : std::vector<std::tuple<int, int, uint64_t>>{
@@ -736,6 +755,8 @@ void test_tier_whitelist_matrix() {
             t.sm_minor = min;
             assert_baseline(t, ctx_res);
             assert_baseline(t, ctx_part);
+            CHECK(!cuda_tier_defaults(t, ctx_res, true).vmm_big_pool);
+            CHECK(!cuda_tier_defaults_early(t, false, false, true).vmm_big_pool);
         }
         // Win8G near-misses: < 28 GiB RAM, TCC, all_cached, split, VRAM outside [7, 10] GiB, sm_121
         assert_baseline(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part);

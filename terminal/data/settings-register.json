@@ -25781,7 +25781,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11395,
+     "line": 13665,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 19613,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25802,7 +25808,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Opt-in parallel Metal expert cache slab loading with per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF). Default auto on verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE (PerSlabMsync on 64 GiB, PerSlabMadvise on >= 96 GiB); OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in parallel Metal expert cache slab loading with per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF). Also controls balanced Metal dense-weight upload batched page-drop rollback (0/off/false reverts to per-tensor drop_file_pages(); msync/strict forces PerSlabMsync; >=96 GiB with autotune ON uses PerSlabMadvise when headroom >=2x+16 GiB). Default auto on verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE (PerSlabMsync on 64 GiB, PerSlabMadvise on >= 96 GiB); OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50876,7 +50882,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2578,
+     "line": 2995,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57341,7 +57347,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly/cuda",
-   "note": "Two-tier CUDA VMM handle pool (2 MiB for KV/index/tail, 16 MiB handles for bulk slabs with batched cuMemSetAccess). Default ON on verified sm120-8g-wddm-32g, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Two-tier CUDA VMM handle pool (2 MiB for KV/index/tail, 16 MiB handles for bulk slabs with batched cuMemSetAccess). Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70978,6 +70984,34 @@
    "status": "research",
    "owner": "program",
    "note": "[reviewed] Stall stack diagnostic, off unless set. [phaseA-tests/gh-sweep-1031/INT-TRIAL2.md:95]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_STARTUP_PROF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.hpp",
+     "line": 92,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "polystrata",
+   "note": "Print startup phase latency breakdown (ms) to stderr for cold-start profiling (0 overhead when off).",
    "retire_after": "",
    "retired_in": ""
   },
