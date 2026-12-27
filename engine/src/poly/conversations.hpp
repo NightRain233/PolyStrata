@@ -400,6 +400,18 @@ inline bool bco_should_suppress_split_marks(bool opt_in, bool has_co_read, int64
     return opt_in && has_co_read && max_rows > 0 && lead_unread >= 0 && lead_unread <= max_rows;
 }
 
+/// Raise default prompt-cache checkpoint count for Radix tail-mark retention when `--prompt-cache`
+/// was not passed explicitly, `--radix-prefix` is enabled, checkpoints > 0, and the tier specifies
+/// a higher minimum (e.g. 8 on Apple10 64 GiB so radix_tail_mark + tight_tail_pair do not evict
+/// the penultimate periodic checkpoint before the tail).
+inline int align_radix_checkpoints(int checkpoints, bool explicit_checkpoints, bool radix_prefix,
+                                   int min_checkpoints) noexcept {
+    if (!explicit_checkpoints && radix_prefix && checkpoints > 0 && min_checkpoints > checkpoints) {
+        return min_checkpoints;
+    }
+    return checkpoints;
+}
+
 template<class E>
 class Conversations {
 public:

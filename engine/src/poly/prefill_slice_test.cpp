@@ -670,6 +670,112 @@ void test_batch_interleave_fair() {
     std::printf("PASS prefill_slice_test (batch_interleave_fair)\n");
 }
 
+void test_auto_burst_writing_chunk() {
+    // 1) Default config keeps auto_burst_writing_chunk == 0 (no behavior change when prefill_burst=true).
+    {
+        PrefillSliceConfig def_cfg;
+        require(def_cfg.auto_burst_writing_chunk == 0, "auto_burst_writing_chunk must default to 0");
+        PrefillSliceController ctl(def_cfg);
+        require(ctl.writing_chunk(4096, true, true) == 512, "default burst=true stays 512");
+        require(ctl.next_chunk(4096, true, true, true) == 512, "default next_chunk burst=true stays 512");
+    }
+
+    // 2) Apple10 64 GiB tier: auto_large_writing_chunk=true + auto_burst_writing_chunk=4096.
+    //    - 1D+1P (prefill_burst=false) stays 2048
+    //    - C>=3 / co_wait (prefill_burst=true) promotes to 4096
+    //    - !all_cached stays strictly 512 even when prefill_burst=true
+    {
+        PrefillSliceConfig cfg;
+        cfg.auto_large_writing_chunk = true;
+        cfg.auto_burst_writing_chunk = 4096;
+        PrefillSliceController ctl(cfg);
+        require(ctl.config().auto_burst_writing_chunk == 4096, "4096 preserved");
+        require(ctl.next_chunk(4096, false, true, true) == 0, "!writing returns 0 even with prefill_burst=true");
+        require(ctl.writing_chunk(4096, true) == 2048, "default prefill_burst=false -> 2048");
+        require(ctl.writing_chunk(4096, true, false) == 2048, "1D+1P prefill_burst=false -> 2048");
+        require(ctl.next_chunk(4096, true, true) == 2048, "next_chunk default prefill_burst=false -> 2048");
+        require(ctl.next_chunk(4096, true, true, false) == 2048, "next_chunk prefill_burst=false -> 2048");
+        require(ctl.writing_chunk(4096, true, true) == 4096, "C>=3 / co_wait prefill_burst=true -> 4096");
+        require(ctl.next_chunk(4096, true, true, true) == 4096, "next_chunk prefill_burst=true -> 4096");
+        // Streaming (!all_cached) guard: strictly 512 even under burst.
+        require(ctl.writing_chunk(4096, false, true) == 512, "!all_cached burst=true stays 512");
+        require(ctl.next_chunk(4096, true, false, true) == 512, "next_chunk !all_cached burst=true stays 512");
+        // Clamping by max_rows (2048, 1024, non-64-multiple >=64, and <64).
+        require(ctl.writing_chunk(2048, true, true) == 2048, "burst clamps to max_rows=2048");
+        require(ctl.next_chunk(2048, true, true, true) == 2048, "next_chunk burst clamps to max_rows=2048");
+        require(ctl.writing_chunk(1024, true, true) == 1024, "burst clamps to max_rows=1024");
+        require(ctl.next_chunk(1024, true, true, true) == 1024, "next_chunk burst clamps to max_rows=1024");
+        require(ctl.writing_chunk(100, true, true) == 64, "burst clamps non-64-multiple max_rows=100 to 64");
+        require(ctl.writing_chunk(32, true, true) == 32, "max_rows < 64 returns legacy max_rows");
+        require(ctl.next_chunk(32, true, true, true) == 32, "next_chunk max_rows < 64 returns legacy max_rows");
+    }
+
+    // 3) Explicit batch_prefill_chunk overrides auto_burst_writing_chunk (0 -> 512, 2048 -> 2048, 1024 -> 1024).
+    {
+        PrefillSliceConfig cfg;
+        cfg.auto_large_writing_chunk = true;
+        cfg.auto_burst_writing_chunk = 4096;
+
+        cfg.batch_prefill_chunk = 0;
+        PrefillSliceController ctl0(cfg);
+        require(ctl0.writing_chunk(4096, true, true) == 512, "explicit batch_prefill_chunk=0 -> 512 under burst");
+        require(ctl0.next_chunk(4096, true, true, true) == 512, "next_chunk explicit 0 -> 512 under burst");
+
+        cfg.batch_prefill_chunk = 2048;
+        PrefillSliceController ctl2k(cfg);
+        require(ctl2k.writing_chunk(4096, true, true) == 2048, "explicit batch_prefill_chunk=2048 overrides burst");
+        require(ctl2k.next_chunk(4096, true, true, true) == 2048, "next_chunk explicit 2048 overrides burst");
+
+        cfg.batch_prefill_chunk = 1024;
+        PrefillSliceController ctl1k(cfg);
+        require(ctl1k.writing_chunk(4096, true, true) == 1024, "explicit batch_prefill_chunk=1024 overrides burst");
+        require(ctl1k.next_chunk(4096, true, true, true) == 1024, "next_chunk explicit 1024 overrides burst");
+    }
+
+    // 4) MIXED_BATCH=1 (enabled=true) and decode_gap_ms > 0 take precedence over auto_burst_writing_chunk.
+    {
+        PrefillSliceConfig cfg_mb;
+        cfg_mb.enabled = true;
+        cfg_mb.auto_large_writing_chunk = true;
+        cfg_mb.auto_burst_writing_chunk = 4096;
+        PrefillSliceController ctl_mb(cfg_mb);
+        require(ctl_mb.next_chunk(4096, true, true, true) == 128,
+                "MIXED_BATCH=1 takes precedence over auto_burst_writing_chunk");
+
+        PrefillSliceConfig cfg_gap;
+        cfg_gap.decode_gap_ms = 400.0;
+        cfg_gap.auto_large_writing_chunk = true;
+        cfg_gap.auto_burst_writing_chunk = 4096;
+        PrefillSliceController ctl_gap(cfg_gap);
+        require(ctl_gap.next_chunk(4096, true, true, true) == 512,
+                "decode_gap_ms > 0 takes precedence over auto_burst_writing_chunk");
+    }
+
+    // 5) Constructor normalization: non-64-multiple rounds down (4100 -> 4096), small positive floors at 64, <=0 -> 0.
+    {
+        PrefillSliceConfig cfg_round;
+        cfg_round.auto_burst_writing_chunk = 4100;
+        PrefillSliceController ctl_round(cfg_round);
+        require(ctl_round.config().auto_burst_writing_chunk == 4096, "4100 normalizes down to 4096");
+        require(ctl_round.writing_chunk(8192, true, true) == 4096, "normalized 4100 -> 4096");
+
+        PrefillSliceConfig cfg_small;
+        cfg_small.auto_burst_writing_chunk = 32;
+        PrefillSliceController ctl_small(cfg_small);
+        require(ctl_small.config().auto_burst_writing_chunk == 64, "positive <64 floors at 64");
+        require(ctl_small.writing_chunk(4096, true, true) == 64, "normalized 32 -> 64");
+
+        PrefillSliceConfig cfg_neg;
+        cfg_neg.auto_large_writing_chunk = true;
+        cfg_neg.auto_burst_writing_chunk = -100;
+        PrefillSliceController ctl_neg(cfg_neg);
+        require(ctl_neg.config().auto_burst_writing_chunk == 0, "negative normalizes to 0");
+        require(ctl_neg.writing_chunk(4096, true, true) == 2048, "negative burst falls back to auto_large 2048");
+    }
+
+    std::printf("PASS prefill_slice_test (auto_burst_writing_chunk)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -684,5 +790,6 @@ int main() {
     test_align_cache_every_for_max_rows();
     test_partial_writing_chunk();
     test_batch_interleave_fair();
+    test_auto_burst_writing_chunk();
     return 0;
 }
