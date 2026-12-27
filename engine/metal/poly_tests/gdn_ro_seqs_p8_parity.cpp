@@ -290,6 +290,48 @@ int test_policy_and_compile() {
     expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
            "disabled metal_a10_serial_wo_xh_buf must allocate 0 bytes");
     p::metal_a10_serial_fuse_set_override(-1);
+
+    // 5b) Range-gated A10_SERIAL_FUSE tier matrix when STRATA_METAL_A10_SERIAL_FUSE env is unset:
+    //     Ultra + autotune=1 sets mask=3, min_rows=64 (rows=63 stays OFF with 0 B scratch);
+    //     Ultra + autotune=0 and all non-Ultra tiers stay OFF with 0 B scratch after warm.
+    const char* sf_env_raw = std::getenv("STRATA_METAL_A10_SERIAL_FUSE");
+    if (!sf_env_raw || !*sf_env_raw) {
+        const md::MetalHwTopo a10_m5_16g = make_topo( 8, 16, 17, true);
+        const md::MetalHwTopo a9_m3_24g  = make_topo(10, 24, 15, false);
+
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::a10_serial_fuse_flag_mask() == 3, "Ultra autotune=1 serial fuse flag_mask == 3");
+        expect(md::a10_serial_fuse_flag_min_rows() == 64, "Ultra autotune=1 serial fuse flag_min_rows == 64");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(63), "Ultra autotune=1 qsa_for_rows(63) == false");
+        expect(!p::metal_a10_serial_fuse_gdn_for_rows(63), "Ultra autotune=1 gdn_for_rows(63) == false");
+        expect(!p::metal_a10_serial_fuse_gr_enabled(), "Ultra autotune=1 gr_enabled == false");
+        expect(p::metal_a10_serial_wo_xh_buf(4096, 63, nullptr) == nullptr,
+               "Ultra autotune=1 serial_wo_xh_buf(rows=63) must stay nullptr");
+        expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
+               "rows=63 rejection must allocate 0 serial_xh scratch bytes");
+
+        md::set_metal_autotune_override_for_test(0);
+        p::warm_gdn_a10_pipelines();
+        expect(!p::metal_a10_serial_fuse_enabled(), "Ultra autotune=0 serial fuse must roll back to OFF");
+        expect(p::metal_a10_serial_wo_xh_buf(4096, 64, nullptr) == nullptr,
+               "Ultra autotune=0 serial_wo_xh_buf(rows=64) must be nullptr");
+        expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
+               "Ultra autotune=0 warm must allocate 0 serial_xh scratch bytes");
+
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {a10_pro_64g, a10_40c_64g, a10_m5_16g, a9_m4_16g, a9_m3_24g, a11_64c_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            p::warm_gdn_a10_pipelines();
+            expect(!p::metal_a10_serial_fuse_enabled(), "non-Ultra tier must keep serial fuse OFF");
+            expect(p::metal_a10_serial_wo_xh_buf(4096, 64, nullptr) == nullptr,
+                   "non-Ultra tier serial_wo_xh_buf(rows=64) must be nullptr");
+            expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
+                   "non-Ultra tier warm must allocate 0 serial_xh scratch bytes");
+        }
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
+    }
     p::metal_gdn_a10_set_override(-1);
 
     // 6) Explicit strict (fast_math=false) pipeline compile checks.

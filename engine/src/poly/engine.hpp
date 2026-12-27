@@ -3950,7 +3950,13 @@ protected:
     int64_t a10_held_cols_ = 0;
     int a10_held_n_ = 0;
     int metal_parallel_depth_ = 0;
+    int ffn_xh_layer_ = -1;      ///< Layer index owning cached FP16 ffn_xh_
+    int ffn_xh_rows_ = 0;        ///< Row count matching cached FP16 ffn_xh_
+    bool ffn_xh_recorded_ = false;  ///< recording_ state when ffn_xh_ was produced (prevents cross-graph mismatch)
 #endif
+    void* ffn_xh_ = nullptr;          ///< cached FP16 xn_ passed from hc_ffn gr_a10 / gr_a10_b32 to FFN projections/MoE
+    bool ffn_xq_skipped_ = false;     ///< true when hc_ffn skipped Q8_1 quantization (Metal or CUDA batched prefill)
+    int ffn_xq_skipped_layer_ = -1;   ///< layer index owning ffn_xq_skipped_ across active_pack_ calls
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...

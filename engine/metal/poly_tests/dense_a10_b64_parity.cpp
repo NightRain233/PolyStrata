@@ -303,11 +303,15 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
         expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "default OFF warm must allocate 0 bytes");
     }
 
-    // Engine decode row-range guard: strictly [17, 64] so R in [65, 256] stays on wider-batch INT8/MPP.
+    // Engine decode row-range guard: strictly [17, 127] so R in [65, 127] avoids the dense dead
+    // zone while R >= 128 stays on wider-batch dense_i8_r256_opt INT8/MPP.
     static_assert(!p::metal_dense_a10_b64_decode_rows_ok(16));
     static_assert(p::metal_dense_a10_b64_decode_rows_ok(17));
     static_assert(p::metal_dense_a10_b64_decode_rows_ok(64));
-    static_assert(!p::metal_dense_a10_b64_decode_rows_ok(65));
+    static_assert(p::metal_dense_a10_b64_decode_rows_ok(65));
+    static_assert(p::metal_dense_a10_b64_decode_rows_ok(96));
+    static_assert(p::metal_dense_a10_b64_decode_rows_ok(127));
+    static_assert(!p::metal_dense_a10_b64_decode_rows_ok(128));
     static_assert(!p::metal_dense_a10_b64_decode_rows_ok(256));
     expect(!p::metal_dense_a10_b64_decode_rows_ok(-1), "decode_rows_ok(-1) must be false");
     expect(!p::metal_dense_a10_b64_decode_rows_ok(0), "decode_rows_ok(0) must be false");
@@ -315,7 +319,9 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
     expect(p::metal_dense_a10_b64_decode_rows_ok(17), "decode_rows_ok(17) must be true");
     expect(p::metal_dense_a10_b64_decode_rows_ok(32), "decode_rows_ok(32) must be true");
     expect(p::metal_dense_a10_b64_decode_rows_ok(64), "decode_rows_ok(64) must be true");
-    expect(!p::metal_dense_a10_b64_decode_rows_ok(65), "decode_rows_ok(65) must be false");
+    expect(p::metal_dense_a10_b64_decode_rows_ok(65), "decode_rows_ok(65) must be true");
+    expect(p::metal_dense_a10_b64_decode_rows_ok(96), "decode_rows_ok(96) must be true");
+    expect(p::metal_dense_a10_b64_decode_rows_ok(127), "decode_rows_ok(127) must be true");
     expect(!p::metal_dense_a10_b64_decode_rows_ok(128), "decode_rows_ok(128) must be false");
     expect(!p::metal_dense_a10_b64_decode_rows_ok(256), "decode_rows_ok(256) must be false");
     expect(!p::metal_dense_a10_b64_decode_rows_ok(257), "decode_rows_ok(257) must be false");

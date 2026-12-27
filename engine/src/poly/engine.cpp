@@ -27282,6 +27282,17 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
 // when experts were computed on the CPU: their sum waits in h_cpu_ for moe_add().  `first` is run once, by the
 // thread that hands the cached experts to the card and ahead of them.
 bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+#if defined(STRATA_GPU_METAL)
+    ffn_xh_ = nullptr;
+    ffn_xh_layer_ = -1;
+    ffn_xh_rows_ = 0;
+    ffn_xh_recorded_ = false;
+    if (ffn_xq_skipped_) {
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+        ffn_xq_skipped_ = false;
+        ffn_xq_skipped_layer_ = -1;
+    }
+#endif
     const size_t e_row = (size_t) n_embd_;
     Clock::time_point t0 = Clock::now();
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
@@ -28443,6 +28454,15 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const int rr = n * n_used_;
     const void* const* table = layer_d_slots(il);
 #if defined(STRATA_GPU_METAL)
+    struct FfnXhClear {
+        Engine& e;
+        ~FfnXhClear() {
+            e.ffn_xh_ = nullptr;
+            e.ffn_xh_layer_ = -1;
+            e.ffn_xh_rows_ = 0;
+            e.ffn_xh_recorded_ = false;
+        }
+    } ffn_xh_clear{*this};
     (void) defer_active, (void) prev_pass, (void) defer_cur, (void) pre_rung;
     const bool rings_metal = bell_ && n >= 1;
     int bell_slot = -1;
@@ -28731,6 +28751,41 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             }
         }
     }
+    if (n >= 17 && n < kStageRows &&
+        !rings_metal && all_cached() && opt_.metal_optimize &&
+        !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+        opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f && !moe_sum_later(n)) {
+        const void* const ffn_xh_in =
+            (ffn_xh_ != nullptr && ffn_xh_layer_ == il && ffn_xh_rows_ == n &&
+             ffn_xh_recorded_ == recording_)
+                ? ffn_xh_
+                : nullptr;
+        if (poly::metal_moe_mpp_a10_enabled() &&
+            poly::metal_moe_gu_f16_k256_enabled() &&
+            metal_moe_mpp_a10_run(table, (int) L.gu_type, (int) L.d_type,
+                                  L.gu_bytes, L.gu2(), n_expert_, n_used_,
+                                  n_embd_, n_ff_exp_, n, clamp_exp_[(size_t) il],
+                                  xn_, mmvq_ids, d_wts_, fo_, st_,
+                                  /*xn_h_pre=*/ffn_xh_in, /*add_to_out=*/true, L.planar_q6_n8)) {
+            moe_left_scale_ = nullptr;
+            ffn_xq_skipped_ = false;
+            ffn_xq_skipped_layer_ = -1;
+            return true;
+        }
+        if (poly::metal_moe_a10_b64_enabled() &&
+            poly::metal_moe_a10_b64_run(table, (int) L.gu_type, (int) L.d_type,
+                                        L.gu_bytes, L.gu2(), n_expert_, n_used_,
+                                        n_embd_, n_ff_exp_, n, clamp_exp_[(size_t) il],
+                                        xn_, mmvq_ids, d_wts_, fo_, st_,
+                                        /*add_to_out=*/true, L.planar_q6_n8,
+                                        /*xn_h_pre=*/ffn_xh_in)) {
+            moe_left_scale_ = nullptr;
+            ffn_xq_skipped_ = false;
+            ffn_xq_skipped_layer_ = -1;
+            return true;
+        }
+    }
     if (!rings_metal && all_cached() && !L.planar_q6_n8 && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
         L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
         opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f &&
@@ -28738,9 +28793,16 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
                                  n_expert_, n_used_, n_embd_, n_ff_exp_, n,
                                  clamp_exp_[(size_t) il], xn_, mmvq_ids, d_, st_)) {
         moe_left_scale_ = nullptr;
+        ffn_xq_skipped_ = false;
+        ffn_xq_skipped_layer_ = -1;
         if (moe_sum_later(n)) moe_left_ = true;
         else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
         return true;
+    }
+    if (ffn_xq_skipped_) {
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+        ffn_xq_skipped_ = false;
+        ffn_xq_skipped_layer_ = -1;
     }
     const int max_grp = metal_detail::metal_dedup_max_count();
     // On Metal with 256-expert MoE, n<=2 has <3% duplicate experts (not worth the extra group pass + barrier).
@@ -32155,6 +32217,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
     int ring_n = 0;
 #if defined(STRATA_GPU_METAL)
+    struct FfnXhClear {
+        Engine& e;
+        ~FfnXhClear() {
+            e.ffn_xh_ = nullptr;
+            e.ffn_xh_layer_ = -1;
+            e.ffn_xh_rows_ = 0;
+            e.ffn_xh_recorded_ = false;
+        }
+    } ffn_xh_clear{*this};
     const bool split_ok = false;
     const bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &ring_n);
     const bool metal_ring = ring_ok && stage_ && gpu::host_view(stage_) != nullptr;
@@ -32268,6 +32339,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             moe_shared(L, il, n);
             moe_same.reset();
             shared_done = true;
+            const void* const ffn_xh_in =
+                (ffn_xh_ != nullptr && ffn_xh_layer_ == il && ffn_xh_rows_ == n &&
+                 ffn_xh_recorded_ == recording_)
+                    ? ffn_xh_
+                    : nullptr;
             ProfNExpertScope prof_moe_scope(n_expert_, n_used_, n);
             // The MPP path routes on the card without a host sync, so it skips the host use_ / prompt_use_ /
             // prompt_rows_ counts the paths below keep.  It needs all_cached(): no eviction decisions this run read
@@ -32278,7 +32354,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                             L.gu_bytes, L.gu2(), n_expert_, n_used_,
                                             n_embd_, n_ff_exp_, n, clamp_exp_[(size_t) il],
                                             xn_, d_ids_, d_wts_, fo_, st_,
-                                            /*add_to_out=*/true, L.planar_q6_n8)) {
+                                            /*add_to_out=*/true, L.planar_q6_n8,
+                                            /*xn_h_pre=*/ffn_xh_in)) {
                 stats_.batch_cached += rr;
                 stats_.gpu_experts += rr;
                 return;
@@ -32286,7 +32363,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             if (metal_moe_mpp_a10_run(layer_d_slots(il), (int) L.gu_type, (int) L.d_type,
                                       L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
                                       clamp_exp_[(size_t) il], xn_, d_ids_, d_wts_, fo_, st_,
-                                      /*xn_h_pre=*/nullptr, /*add_to_out=*/true, L.planar_q6_n8)) {
+                                      /*xn_h_pre=*/ffn_xh_in, /*add_to_out=*/true, L.planar_q6_n8)) {
                 stats_.batch_cached += rr;
                 stats_.gpu_experts += rr;
                 return;

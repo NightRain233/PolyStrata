@@ -16,9 +16,11 @@ namespace strata::poly {
 bool metal_dense_a10_b64_enabled() noexcept;
 
 /// Decode row range where dense_a10_b64 is preferred over wider-batch INT8/MPP dense paths.
-/// Direct kernel callers/tests still support n <= 256 via metal_dense_a10_b64_fits().
+/// Covering R in [17, 127] eliminates the R=65..127 dense dead zone while preserving
+/// dense_i8_r256_opt at R >= 128. Direct kernel callers/tests still support n <= 256 via
+/// metal_dense_a10_b64_fits().
 inline constexpr bool metal_dense_a10_b64_decode_rows_ok(int n) noexcept {
-    return n >= 17 && n <= 64;
+    return n >= 17 && n <= 127;
 }
 
 /// Test-only runtime override for STRATA_METAL_DENSE_A10_B64 (-1 = env default, 0 = off, 1 = on).

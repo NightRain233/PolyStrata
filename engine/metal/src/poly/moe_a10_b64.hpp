@@ -30,15 +30,17 @@ bool metal_moe_a10_b64_fits(int gu_type, int d_type, int n_expert, int n_used,
                             int n_embd, int n_ff_exp, int n_tok,
                             bool planar_q6_n8 = false) noexcept;
 
-/// Execute full zero-sync batched routed MoE for n in [1, 64] (called from moe_rows at n in [32, 64]):
-/// group512 + f32_to_f16 (ParallelScope) -> b64_gu -> b64_dn[_n8] -> combine_f32 into fo.
+/// Execute full zero-sync batched routed MoE for n in [1, 64] (called from moe_rows at n in [32, 64]
+/// and moe_card at n in [17, 31]): group512 (+ optional f32_to_f16 when xn_h_pre is null) ->
+/// b64_gu -> b64_dn[_n8] -> combine_f32 into fo. Optional 8B-aligned clamped FP16 xn_h_pre skips f32_to_f16.
 bool metal_moe_a10_b64_run(const void* const* table, int gu_type, int d_type,
                            uint64_t up_off, uint64_t down_off,
                            int n_expert, int n_used, int n_embd, int n_ff_exp,
                            int n_tok, float clamp_limit,
                            const float* xn, const int32_t* ids, const float* d_wts,
                            float* fo, void* stream,
-                           bool add_to_out = true, bool planar_q6_n8 = false);
+                           bool add_to_out = true, bool planar_q6_n8 = false,
+                           const void* xn_h_pre = nullptr);
 
 namespace metal_detail {
 

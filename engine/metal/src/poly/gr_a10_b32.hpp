@@ -11,17 +11,23 @@ namespace strata::poly {
 
 struct Q4GrMoeCombine;
 
-/// Opt-in Apple10 Metal 4 pure-serial critical-path fusions (STRATA_METAL_A10_SERIAL_FUSE, default OFF = 0).
+/// Tier-aware Apple10 Metal 4 pure-serial critical-path fusions (STRATA_METAL_A10_SERIAL_FUSE;
+/// default qsa,gdn (mask=3) for R >= 64 on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1, OFF = 0
+/// on all other tiers and under STRATA_METAL_AUTOTUNE=0).
 /// Bitmask: bit 0 (1) = QSA merge-gate-half direct FP16 B.wo, bit 1 (2) = GDN RO-seqs out-sigmoid direct
-/// FP16 B.wo, bit 2 (4) = MoE-combine/GR-write fused into gr_a10_b32 norm.
-/// Env values: unset/0/off/false/no -> 0, 1/on/true/yes/all -> 7, qsa -> 1, gdn -> 2, gr -> 4.
+/// FP16 B.wo, bit 2 (4) = MoE-combine/GR-write fused into gr_a10_b32 norm (never auto-enabled).
+/// Explicit env values apply to all rows >= 1: 0/off/false/no -> 0, 1/on/true/yes/all -> 7,
+/// qsa -> 1, gdn -> 2, gr -> 4 (comma/+ combinable).
 /// Returns 0 unless gpu::metal::optimize() && hw_topo().is_apple10 && !metal_force_m3_enabled() &&
 /// mm_backend() == MmBackend::Metal4Mpp. Allocates 0 bytes and compiles 0 pipelines when 0 or non-Apple10.
 int metal_a10_serial_fuse_mask() noexcept;
+int metal_a10_serial_fuse_min_rows() noexcept;
 bool metal_a10_serial_fuse_enabled() noexcept;
 bool metal_a10_serial_fuse_qsa_enabled() noexcept;
 bool metal_a10_serial_fuse_gdn_enabled() noexcept;
 bool metal_a10_serial_fuse_gr_enabled() noexcept;
+bool metal_a10_serial_fuse_qsa_for_rows(int rows) noexcept;
+bool metal_a10_serial_fuse_gdn_for_rows(int rows) noexcept;
 
 /// Test-only runtime override for STRATA_METAL_A10_SERIAL_FUSE (-1 = env default, 0..7 = explicit bitmask).
 void metal_a10_serial_fuse_set_override(int mask) noexcept;
@@ -108,8 +114,12 @@ uint64_t gr_a10_b32_mc_dispatch_count() noexcept;
 /// Pure string parser for STRATA_METAL_A10_SERIAL_FUSE (for policy unit tests on all Macs).
 int parse_a10_serial_fuse_str(const char* raw) noexcept;
 
-/// Pure env/override bitmask for STRATA_METAL_A10_SERIAL_FUSE (for policy unit tests on all Macs).
+/// Pure env/override/tier-default bitmask for STRATA_METAL_A10_SERIAL_FUSE (for policy unit tests on all Macs).
 int a10_serial_fuse_flag_mask() noexcept;
+
+/// Pure env/override/tier-default minimum row threshold for STRATA_METAL_A10_SERIAL_FUSE (0 = disabled,
+/// 1 = explicit env/override, 64 = Ultra auto-ON).
+int a10_serial_fuse_flag_min_rows() noexcept;
 
 }  // namespace metal_detail
 }  // namespace strata::poly

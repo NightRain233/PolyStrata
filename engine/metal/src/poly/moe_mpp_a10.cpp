@@ -86,15 +86,17 @@ bool gu_f16_tn16_flag_on_impl() noexcept {
     return metal_detail::metal_tier_defaults_now().moe_gu_f16_tn16;
 }
 
-bool env_moe_gu_f16_k256() noexcept {
-    static const bool val = (metal_detail::parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256") == 1);
+int env_moe_gu_f16_k256() noexcept {
+    static const int val = metal_detail::parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256");
     return val;
 }
 
 bool gu_f16_k256_flag_on_impl() noexcept {
     const int ov = g_override_gu_f16_k256.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    return env_moe_gu_f16_k256();
+    const int env = env_moe_gu_f16_k256();
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().moe_gu_f16_k256;
 }
 
 bool a10_moe_gu_tn16_type_supported(int t) noexcept {
