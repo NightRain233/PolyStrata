@@ -380,6 +380,7 @@ struct MetalTierDefaults {
     bool moe_gu_f16_tn16 = false;         // STRATA_METAL_MOE_GU_F16_TN16
     bool moe_gu_f16_k256 = false;         // STRATA_METAL_MOE_GU_F16_K256
     bool dense_a10_b64 = false;           // STRATA_METAL_DENSE_A10_B64
+    bool gr_a10_b32_r127 = false;         // STRATA_METAL_GR_A10_B32_R127
     bool qsa_a10_q8_mpp = false;          // STRATA_METAL_QSA_A10_Q8_MPP
     bool df2_large_m_sk = false;          // STRATA_METAL_DF2_LARGE_M_SK
     bool df2_topk_vec4 = false;           // STRATA_METAL_DF2_TOPK_VEC4

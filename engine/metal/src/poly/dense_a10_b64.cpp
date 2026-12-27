@@ -126,18 +126,25 @@ bool dense_a10_b64_ready() noexcept {
                 kLibName, src.c_str(), "poly_a10_b64_2x32_k8", err, /*fast_math=*/true);
             auto* p_sg1 = metal_detail::pipeline(
                 kLibName, src.c_str(), "poly_a10_b64_1x64_k64_sg1", err, /*fast_math=*/true);
+            auto* p_64_32_sg1 = metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_b64_64_or_32_k64_sg1", err, /*fast_math=*/true);
             auto* p_k8 = metal_detail::pipeline(
                 kLibName, src.c_str(), "poly_a10_b64_1x64_k8", err, /*fast_math=*/true);
+            auto* p_1x32_sg4 = metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_b64_1x32_k64_sg4", err, /*fast_math=*/true);
             auto* p_sg4 = metal_detail::pipeline(
                 kLibName, src.c_str(), "poly_a10_b64_1x64_k64_sg4", err, /*fast_math=*/true);
             auto* p_k2 = metal_detail::pipeline(
                 kLibName, src.c_str(), "poly_a10_b64_1x64_k2", err, /*fast_math=*/true);
             return p_conv != nullptr && p_2x32 != nullptr && p_sg1 != nullptr &&
-                   p_k8 != nullptr && p_sg4 != nullptr && p_k2 != nullptr &&
+                   p_64_32_sg1 != nullptr && p_k8 != nullptr && p_1x32_sg4 != nullptr &&
+                   p_sg4 != nullptr && p_k2 != nullptr &&
                    gpu::metal::max_threads(p_conv) >= 256u &&
                    gpu::metal::max_threads(p_2x32) >= 256u &&
                    gpu::metal::max_threads(p_sg1) >= 32u &&
+                   gpu::metal::max_threads(p_64_32_sg1) >= 32u &&
                    gpu::metal::max_threads(p_k8) >= 256u &&
+                   gpu::metal::max_threads(p_1x32_sg4) >= 128u &&
                    gpu::metal::max_threads(p_sg4) >= 128u &&
                    gpu::metal::max_threads(p_k2) >= 64u;
         } catch (...) {
@@ -168,18 +175,35 @@ bool dense_a10_b64_pipelines_probed() noexcept {
     return g_b64_pipelines_probed.load(std::memory_order_acquire);
 }
 
-const char* dense_a10_b64_pick_kernel(int rows, uint64_t sum_no, uint32_t* threads_out) noexcept {
+const char* dense_a10_b64_pick_kernel(int rows, uint64_t sum_no,
+                                      uint32_t* threads_out,
+                                      uint32_t* tile_m_out) noexcept {
     const char* kname = nullptr;
     uint32_t threads = 0u;
+    uint32_t tile_m = 64u;
     if (rows <= 32) {
         kname = "poly_a10_b64_2x32_k8";
         threads = 256u;
+    } else if (rows <= 64) {
+        if (sum_no > 2048ULL) {
+            kname = "poly_a10_b64_1x64_k64_sg1";
+            threads = 32u;
+        } else {
+            kname = "poly_a10_b64_1x64_k8";
+            threads = 256u;
+        }
+    } else if (rows <= 96) {
+        if (sum_no > 2048ULL) {
+            kname = "poly_a10_b64_64_or_32_k64_sg1";
+            threads = 32u;
+        } else {
+            kname = "poly_a10_b64_1x32_k64_sg4";
+            threads = 128u;
+            tile_m = 32u;
+        }
     } else if (sum_no > 2048ULL) {
         kname = "poly_a10_b64_1x64_k64_sg1";
         threads = 32u;
-    } else if (rows <= 64) {
-        kname = "poly_a10_b64_1x64_k8";
-        threads = 256u;
     } else if (rows <= 128) {
         kname = "poly_a10_b64_1x64_k64_sg4";
         threads = 128u;
@@ -188,6 +212,7 @@ const char* dense_a10_b64_pick_kernel(int rows, uint64_t sum_no, uint32_t* threa
         threads = 64u;
     }
     if (threads_out) *threads_out = threads;
+    if (tile_m_out) *tile_m_out = tile_m;
     return kname;
 }
 
@@ -278,7 +303,8 @@ bool metal_dense_a10_b64_mul_many_f16(int type, const void* const* ws, const voi
     }
 
     uint32_t threads = 0u;
-    const char* kname = metal_detail::dense_a10_b64_pick_kernel(rows, sum_no, &threads);
+    uint32_t tile_m = 64u;
+    const char* kname = metal_detail::dense_a10_b64_pick_kernel(rows, sum_no, &threads, &tile_m);
     constexpr uint32_t kTn = 16u;
 
     DenseA10B64Args a{};
@@ -322,7 +348,7 @@ bool metal_dense_a10_b64_mul_many_f16(int type, const void* const* ws, const voi
                                       tot_wb,
                                       2ULL * uint64_t(rows) * sum_no * uint64_t(ni));
     }
-    const uint32_t gz = uint32_t((rows + 63) / 64);
+    const uint32_t gz = (uint32_t(rows) + tile_m - 1u) / tile_m;
     metal_detail::dispatch(kLibName, metal_detail::dense_a10_b64_source(), kname, a, stream,
                            {tiles, 1u, gz}, threads,
                            {ptrs, nres, true, nullptr, modes, sizes},

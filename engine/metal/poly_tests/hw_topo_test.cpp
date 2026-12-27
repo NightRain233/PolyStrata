@@ -827,6 +827,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.moe_gu_f16_tn16);
     CHECK(!d.moe_gu_f16_k256);
     CHECK(!d.dense_a10_b64);
+    CHECK(!d.gr_a10_b32_r127);
     CHECK(!d.qsa_a10_q8_mpp);
     CHECK(!d.df2_large_m_sk);
     CHECK(!d.df2_topk_vec4);
@@ -989,6 +990,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.moe_gu_f16_tn16 == ultra_96g);
     CHECK(d.moe_gu_f16_k256 == ultra_96g);
     CHECK(d.dense_a10_b64 == ultra_96g);
+    CHECK(d.gr_a10_b32_r127 == ultra_96g);
     CHECK(d.qsa_a10_q8_mpp == ultra_96g);
     CHECK(d.df2_large_m_sk == ultra_96g);
     CHECK(d.df2_topk_vec4 == ultra_96g);
@@ -1299,6 +1301,7 @@ void test_gate1_tier_defaults_matrix() {
     if (parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256") < 0) CHECK(moe_gu_f16_k256_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DENSE_A10_B64") < 0) CHECK(dense_a10_b64_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_DEVLO") < 0) CHECK(gr_a10_b32_devlo_flag_on());
+    if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_R127") < 0) CHECK(gr_a10_b32_r127_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_QSA_A10_Q8_MPP") < 0) CHECK(qsa_a10_q8_mpp_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK") < 0) CHECK(df2_large_m_sk_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4") < 0) CHECK(df2_topk_vec4_enabled());
@@ -1366,6 +1369,7 @@ void test_gate1_tier_defaults_matrix() {
     if (parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256") < 0) CHECK(!moe_gu_f16_k256_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DENSE_A10_B64") < 0) CHECK(!dense_a10_b64_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_DEVLO") < 0) CHECK(!gr_a10_b32_devlo_flag_on());
+    if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_R127") < 0) CHECK(!gr_a10_b32_r127_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_QSA_A10_Q8_MPP") < 0) CHECK(!qsa_a10_q8_mpp_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK") < 0) CHECK(!df2_large_m_sk_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4") < 0) CHECK(!df2_topk_vec4_enabled());
@@ -1724,7 +1728,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.dense_i8_wcache && !d.dense_i8_r256_opt && !d.df2_large_m && !d.df2_ring_cache && !d.gdn_ro_seqs_p8 &&
               !d.qsa_score_r256 && !d.qsa_score_r256_grouped && !d.df2_attn_1pass && !d.df2_ring_cow &&
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
-              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.qsa_a10_q8_mpp &&
+              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
               !d.df2_large_m_sk && !d.df2_topk_vec4 &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
@@ -1744,7 +1748,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.dense_i8_wcache && !d.dense_i8_r256_opt && !d.df2_large_m && !d.df2_ring_cache && !d.gdn_ro_seqs_p8 &&
               !d.qsa_score_r256 && !d.qsa_score_r256_grouped && !d.df2_attn_1pass && !d.df2_ring_cow &&
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
-              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.qsa_a10_q8_mpp &&
+              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
               !d.df2_large_m_sk && !d.df2_topk_vec4 &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(metal_tier_defaults(a10_pro_20c_96g, false));
@@ -1792,7 +1796,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(!d.moe_slc4_echunk_auto && d.batch_prefill_chunk_burst == 0 && d.radix_checkpoints_min == 0);
         CHECK(!d.qsa_score_r256 && !d.qsa_score_r256_grouped && !d.df2_attn_1pass && !d.df2_ring_cow &&
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
-              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_devlo && !d.qsa_a10_q8_mpp &&
+              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_devlo && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
               !d.df2_large_m_sk && !d.df2_topk_vec4 &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
     }
@@ -1830,7 +1834,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(!d.df2_large_m && !d.df2_ring_cache && !d.gdn_ro_seqs_p8 &&
               !d.qsa_score_r256 && !d.qsa_score_r256_grouped && !d.df2_attn_1pass && !d.df2_ring_cow &&
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
-              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.qsa_a10_q8_mpp &&
+              !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
               !d.df2_large_m_sk && !d.df2_topk_vec4 &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
     }
@@ -1849,6 +1853,8 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
             CHECK(gr_a10_b32_flag_on() == expect_a10);
         if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_DEVLO") < 0)
             CHECK(gr_a10_b32_devlo_flag_on() == (expect_pro || expect_ultra));
+        if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_R127") < 0)
+            CHECK(gr_a10_b32_r127_flag_on() == expect_ultra);
         if (parse_optional_bool_env("STRATA_METAL_DENSE_A10_B32") < 0)
             CHECK(dense_a10_b32_flag_on() == expect_a10);
         if (parse_optional_bool_env("STRATA_METAL_MOE_A10_B64") < 0)
@@ -1931,6 +1937,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(d_now.moe_gu_f16_tn16 == expect_ultra);
         CHECK(d_now.moe_gu_f16_k256 == expect_ultra);
         CHECK(d_now.dense_a10_b64 == expect_ultra);
+        CHECK(d_now.gr_a10_b32_r127 == expect_ultra);
         CHECK(d_now.qsa_a10_q8_mpp == expect_ultra);
         CHECK(d_now.df2_large_m_sk == expect_ultra);
         CHECK(d_now.df2_topk_vec4 == expect_ultra);
