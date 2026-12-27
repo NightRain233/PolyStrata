@@ -30,6 +30,10 @@ constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;
 constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
 constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
 constexpr uint64_t kMetalSwapThrashBytes = uint64_t(128) << 20;
+constexpr uint64_t kMetalProcFpJumpBytes = uint64_t(64) << 20;
+constexpr uint64_t kMetalProcFpCreepBytes = uint64_t(128) << 20;
+constexpr uint64_t kMetalProcFpCalmJitterBytes = uint64_t(4) << 20;
+constexpr uint64_t kMetalWarnCompressorPausePct = 35;
 constexpr uint64_t kMetalNormalPressureSwapCeilingBytes = uint64_t(12) << 30;
 constexpr uint64_t kMetalNormalCalmSwapMaxTrimBytes = uint64_t(1024) << 20;     // 1 GiB gentle trim in [6.5, 12) GiB under non-critical pressure
 constexpr uint64_t kMetalPressureCriticalMinTrimBytes = uint64_t(1024) << 20;   // 1 GiB min trim under XNU CRITICAL pressure
@@ -67,6 +71,8 @@ struct MetalVmSample {
     bool valid = false;
     uint32_t pressure_level = 0;   // macOS kern.memorystatus_vm_pressure_level: 0=unknown, 1=normal, 2=warn, 4=critical
     uint64_t swapout_bytes = 0;    // cumulative vm_statistics64.swapouts * page_size
+    uint64_t proc_phys_footprint_bytes = 0;  // macOS proc_pid_rusage(RUSAGE_INFO_V4).ri_phys_footprint
+    bool proc_phys_footprint_valid = false;
 };
 
 struct MetalPendingFreeSnapshot {
@@ -305,6 +311,144 @@ inline bool metal_swap_is_growing_calc(const MetalVmSample& vm,
     return jumped || crept || thrashing;
 }
 
+inline bool metal_proc_fp_is_growing_calc(const MetalVmSample& vm,
+                                          uint64_t prev_proc_fp_bytes,
+                                          uint64_t low_proc_fp_bytes) noexcept {
+    if (!vm.proc_phys_footprint_valid || prev_proc_fp_bytes == UINT64_MAX) return true;
+    const bool jumped = vm.proc_phys_footprint_bytes > prev_proc_fp_bytes &&
+                        (vm.proc_phys_footprint_bytes - prev_proc_fp_bytes) > kMetalProcFpJumpBytes;
+    const bool crept = low_proc_fp_bytes != UINT64_MAX &&
+                       vm.proc_phys_footprint_bytes > low_proc_fp_bytes &&
+                       (vm.proc_phys_footprint_bytes - low_proc_fp_bytes) > kMetalProcFpCreepBytes;
+    return jumped || crept;
+}
+
+struct MetalCalmSwapRebaselineState {
+    uint64_t swap_low_bytes = UINT64_MAX;
+    uint64_t swapout_window_base_bytes = UINT64_MAX;
+    int calm_samples = 0;
+    uint64_t calm_last_ms = UINT64_MAX;
+};
+
+// Advance calm-plateau rebaselining for swap and swapout window low-water marks (independent of proc_fp).
+// Requires 2 calm samples spaced >= sample_spacing_ms apart where swap is non-increasing and swapout delta is
+// within kMetalSwapJumpBytes under non-critical pressure. Returns true when rebaselining fired on this sample.
+inline bool metal_step_calm_swap_rebaseline_calc(
+    MetalCalmSwapRebaselineState& st,
+    const MetalVmSample& vm,
+    uint64_t prev_swap,
+    uint64_t prev_swapout,
+    uint64_t now_ms,
+    uint64_t sample_spacing_ms) noexcept {
+    if (!vm.valid) {
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+        return false;
+    }
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    const bool need_calm_rebaseline =
+        (st.swap_low_bytes < vm.swap_used_bytes) ||
+        (st.swapout_window_base_bytes != UINT64_MAX && st.swapout_window_base_bytes < vm.swapout_bytes);
+    const bool swap_calm =
+        need_calm_rebaseline &&
+        prev_swap != UINT64_MAX && vm.swap_used_bytes <= prev_swap;
+    const bool swapout_calm =
+        prev_swapout == UINT64_MAX || vm.swapout_bytes <= prev_swapout ||
+        (vm.swapout_bytes - prev_swapout) <= kMetalSwapJumpBytes;
+    bool rebaselined = false;
+    if (swap_calm && swapout_calm && eff_pressure < kMetalVmPressureCritical) {
+        if (st.calm_samples == 0) {
+            st.calm_samples = 1;
+            st.calm_last_ms = now_ms;
+        } else if (now_ms < st.calm_last_ms || (now_ms - st.calm_last_ms) >= sample_spacing_ms) {
+            ++st.calm_samples;
+            st.calm_last_ms = now_ms;
+        }
+        if (st.calm_samples >= 2) {
+            st.swap_low_bytes = vm.swap_used_bytes;
+            st.swapout_window_base_bytes = vm.swapout_bytes;
+            st.calm_samples = 0;
+            st.calm_last_ms = UINT64_MAX;
+            rebaselined = true;
+        }
+    } else {
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+    }
+    if (st.swapout_window_base_bytes != UINT64_MAX && vm.swapout_bytes < st.swapout_window_base_bytes) {
+        st.swapout_window_base_bytes = vm.swapout_bytes;
+    }
+    return rebaselined;
+}
+
+struct MetalCalmProcFpRebaselineState {
+    uint64_t proc_fp_low_bytes = UINT64_MAX;
+    uint64_t calm_anchor_bytes = UINT64_MAX;
+    int calm_samples = 0;
+    uint64_t calm_last_ms = UINT64_MAX;
+};
+
+// Advance calm-plateau rebaselining for process-local ri_phys_footprint low-water mark (independent of swap).
+// Anchors a window on the first sample above proc_fp_low_bytes and tolerates minor page jitter within
+// kMetalProcFpCalmJitterBytes (4 MiB) above the window anchor across sample_spacing_ms; any rise exceeding
+// anchor + 4 MiB resets the window so sustained slow creep never masks itself.
+inline bool metal_step_calm_proc_fp_rebaseline_calc(
+    MetalCalmProcFpRebaselineState& st,
+    const MetalVmSample& vm,
+    uint64_t now_ms,
+    uint64_t sample_spacing_ms) noexcept {
+    if (!vm.valid || !vm.proc_phys_footprint_valid) {
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+        st.calm_anchor_bytes = UINT64_MAX;
+        return false;
+    }
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    const bool need_rebaseline =
+        st.proc_fp_low_bytes != UINT64_MAX &&
+        st.proc_fp_low_bytes < vm.proc_phys_footprint_bytes;
+    if (!need_rebaseline || eff_pressure >= kMetalVmPressureCritical) {
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+        st.calm_anchor_bytes = UINT64_MAX;
+        return false;
+    }
+    if (st.calm_samples == 0) {
+        st.calm_anchor_bytes = vm.proc_phys_footprint_bytes;
+        st.calm_samples = 1;
+        st.calm_last_ms = now_ms;
+        return false;
+    }
+    const uint64_t anchor_ceil =
+        st.calm_anchor_bytes > UINT64_MAX - kMetalProcFpCalmJitterBytes
+            ? UINT64_MAX
+            : st.calm_anchor_bytes + kMetalProcFpCalmJitterBytes;
+    if (vm.proc_phys_footprint_bytes > anchor_ceil) {
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+        st.calm_anchor_bytes = UINT64_MAX;
+        return false;
+    }
+    if (vm.proc_phys_footprint_bytes < st.calm_anchor_bytes) {
+        if ((st.calm_anchor_bytes - vm.proc_phys_footprint_bytes) > kMetalProcFpCalmJitterBytes) {
+            st.calm_last_ms = now_ms;
+        }
+        st.calm_anchor_bytes = vm.proc_phys_footprint_bytes;
+    }
+    if (now_ms < st.calm_last_ms || (now_ms - st.calm_last_ms) >= sample_spacing_ms) {
+        ++st.calm_samples;
+        st.calm_last_ms = now_ms;
+        if (st.calm_samples >= 2) {
+            st.proc_fp_low_bytes = vm.proc_phys_footprint_bytes;
+            st.calm_samples = 0;
+            st.calm_last_ms = UINT64_MAX;
+            st.calm_anchor_bytes = UINT64_MAX;
+            return true;
+        }
+    }
+    return false;
+}
+
 struct MetalUnreclaimedFree {
     uint64_t wired_bytes = 0;
     uint64_t pageable_bytes = 0;
@@ -407,6 +551,7 @@ struct MetalMindInput {
     bool shrink_cooldown = false;
     bool severe_swap_thrash = false;
     size_t max_cache_bytes = SIZE_MAX;
+    bool proc_fp_growing = true;
 };
 
 struct MetalMindResult {
@@ -425,9 +570,11 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
     MetalMindResult res{};
     const uint32_t pressure = metal_effective_pressure(in.vm.pressure_level, in.vm.valid);
     const uint64_t calm_ceiling = metal_calm_swap_ceiling(pressure);
-    const bool severe_thrash = in.severe_swap_thrash || in.vm.swap_used_bytes >= calm_ceiling;
+    const bool own_swap_growing = in.swap_growing && in.proc_fp_growing;
+    const bool own_severe_thrash =
+        (in.severe_swap_thrash && in.proc_fp_growing) || in.vm.swap_used_bytes >= calm_ceiling;
     const size_t small_cap = metal_small_ram_cap_for_calc(
-        in.total_ram_bytes, in.vm.swap_used_bytes, in.swap_growing, pressure, severe_thrash);
+        in.total_ram_bytes, in.vm.swap_used_bytes, own_swap_growing, pressure, own_severe_thrash);
     res.eff_small_cap = metal_effective_small_cap_calc(small_cap, in.external_reserve_bytes);
     res.host_reserve_bytes = metal_effective_host_reserve_calc(
         in.base_host_reserve_bytes, in.external_reserve_bytes, small_cap, /*for_runtime_mind=*/true);
@@ -509,11 +656,15 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
     const uint64_t growth_pressure_limit =
         (in.total_ram_bytes / 100) * 65 + ((in.total_ram_bytes % 100) * 65) / 100;
     const uint64_t wired_limit = (in.total_ram_bytes / 100) * 55 + ((in.total_ram_bytes % 100) * 55) / 100;
+    const uint64_t warn_comp_limit =
+        (in.total_ram_bytes / 100) * kMetalWarnCompressorPausePct +
+        ((in.total_ram_bytes % 100) * kMetalWarnCompressorPausePct) / 100;
     const bool swap_or_comp_pressure =
         !in.vm.valid || in.swap_growing ||
         in.vm.swap_used_bytes >= calm_ceiling ||
         (in.total_ram_bytes > 0 &&
-         (in.vm.wired_bytes > wired_limit || pinned_or_compressed > growth_pressure_limit));
+         (in.vm.wired_bytes > wired_limit || pinned_or_compressed > growth_pressure_limit ||
+          (pressure >= kMetalVmPressureWarn && in.vm.compressor_bytes > warn_comp_limit)));
     if (swap_or_comp_pressure) {
         res.next_growth_samples = 0;
         res.reason = "vm-pressure";

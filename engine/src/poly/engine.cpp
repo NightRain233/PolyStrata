@@ -181,6 +181,7 @@
 #endif
 #if defined(__APPLE__)
 #include <fcntl.h>
+#include <libproc.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
@@ -4923,6 +4924,11 @@ Engine::MetalVmStats Engine::metal_vm_stats() const {
         lvl_len == sizeof(lvl)) {
         st.pressure_level = lvl;
     }
+    rusage_info_v4 ri{};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&ri)) == 0) {
+        st.proc_phys_footprint_bytes = ri.ri_phys_footprint;
+        st.proc_phys_footprint_valid = true;
+    }
 #endif
     return st;
 }
@@ -6226,8 +6232,16 @@ void Engine::metal_refresh_vm_baseline(const MetalVmStats* fallback) {
         metal_swap_prev_bytes_ = metal_swap_low_bytes_ = vm.swap_used_bytes;
         metal_swapout_prev_bytes_ = metal_swapout_window_base_bytes_ = vm.swapout_bytes;
     }
+    if (vm.proc_phys_footprint_valid) {
+        metal_proc_fp_prev_bytes_ = metal_proc_fp_low_bytes_ = vm.proc_phys_footprint_bytes;
+    } else {
+        metal_proc_fp_prev_bytes_ = metal_proc_fp_low_bytes_ = UINT64_MAX;
+    }
     metal_calm_swap_samples_ = 0;
     metal_calm_swap_last_ms_ = UINT64_MAX;
+    metal_calm_proc_fp_anchor_bytes_ = UINT64_MAX;
+    metal_calm_proc_fp_samples_ = 0;
+    metal_calm_proc_fp_last_ms_ = UINT64_MAX;
     metal_growth_samples_ = 0;
     metal_last_growth_sample_ms_ = UINT64_MAX;
 }
@@ -6252,45 +6266,39 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
     // A new stable plateau should not look like continuous creep from an old low-water mark.
     const uint64_t prev_swap = metal_swap_prev_bytes_;
     const uint64_t prev_swapout = metal_swapout_prev_bytes_;
-    if (!mid_gen && vm.valid) {
-        const bool need_calm_rebaseline =
-            (metal_swap_low_bytes_ < vm.swap_used_bytes) ||
-            (metal_swapout_window_base_bytes_ != UINT64_MAX && metal_swapout_window_base_bytes_ < vm.swapout_bytes);
-        const bool swap_calm =
-            need_calm_rebaseline &&
-            prev_swap != UINT64_MAX && vm.swap_used_bytes <= prev_swap;
-        const bool swapout_calm =
-            prev_swapout == UINT64_MAX || vm.swapout_bytes <= prev_swapout ||
-            (vm.swapout_bytes - prev_swapout) <= kMetalSwapJumpBytes;
-        if (swap_calm && swapout_calm && eff_pressure < kMetalVmPressureCritical) {
-            if (metal_calm_swap_samples_ == 0) {
-                metal_calm_swap_samples_ = 1;
-                metal_calm_swap_last_ms_ = now_ms;
-            } else if (now_ms < metal_calm_swap_last_ms_ ||
-                       (now_ms - metal_calm_swap_last_ms_) >= kMetalGrowthSampleSpacingMs) {
-                ++metal_calm_swap_samples_;
-                metal_calm_swap_last_ms_ = now_ms;
-            }
-            if (metal_calm_swap_samples_ >= 2) {
-                metal_swap_low_bytes_ = vm.swap_used_bytes;
-                metal_swapout_window_base_bytes_ = vm.swapout_bytes;
-                metal_calm_swap_samples_ = 0;
-                metal_calm_swap_last_ms_ = UINT64_MAX;
-                rekeep_backed_off_ = false;
-                rekeep_backoff_reason_ = nullptr;
-            }
-        } else {
-            metal_calm_swap_samples_ = 0;
-            metal_calm_swap_last_ms_ = UINT64_MAX;
+    const uint64_t prev_proc_fp = metal_proc_fp_prev_bytes_;
+    if (!mid_gen) {
+        MetalCalmSwapRebaselineState swap_st{
+            metal_swap_low_bytes_,
+            metal_swapout_window_base_bytes_,
+            metal_calm_swap_samples_,
+            metal_calm_swap_last_ms_,
+        };
+        const bool swap_rebaselined = metal_step_calm_swap_rebaseline_calc(
+            swap_st, vm, prev_swap, prev_swapout, now_ms, kMetalGrowthSampleSpacingMs);
+        metal_swap_low_bytes_ = swap_st.swap_low_bytes;
+        metal_swapout_window_base_bytes_ = swap_st.swapout_window_base_bytes;
+        metal_calm_swap_samples_ = swap_st.calm_samples;
+        metal_calm_swap_last_ms_ = swap_st.calm_last_ms;
+        if (swap_rebaselined) {
+            rekeep_backed_off_ = false;
+            rekeep_backoff_reason_ = nullptr;
         }
-        if (metal_swapout_window_base_bytes_ != UINT64_MAX && vm.swapout_bytes < metal_swapout_window_base_bytes_) {
-            metal_swapout_window_base_bytes_ = vm.swapout_bytes;
-        }
-    } else if (!mid_gen) {
-        metal_calm_swap_samples_ = 0;
-        metal_calm_swap_last_ms_ = UINT64_MAX;
+
+        MetalCalmProcFpRebaselineState fp_st{
+            metal_proc_fp_low_bytes_,
+            metal_calm_proc_fp_anchor_bytes_,
+            metal_calm_proc_fp_samples_,
+            metal_calm_proc_fp_last_ms_,
+        };
+        (void) metal_step_calm_proc_fp_rebaseline_calc(fp_st, vm, now_ms, kMetalGrowthSampleSpacingMs);
+        metal_proc_fp_low_bytes_ = fp_st.proc_fp_low_bytes;
+        metal_calm_proc_fp_anchor_bytes_ = fp_st.calm_anchor_bytes;
+        metal_calm_proc_fp_samples_ = fp_st.calm_samples;
+        metal_calm_proc_fp_last_ms_ = fp_st.calm_last_ms;
     }
     const bool swap_growing = metal_swap_is_growing(vm, prev_swap, metal_swap_low_bytes_, prev_swapout);
+    const bool proc_fp_growing = metal_proc_fp_is_growing_calc(vm, prev_proc_fp, metal_proc_fp_low_bytes_);
     const bool swapout_jump_severe =
         vm.valid && prev_swapout != UINT64_MAX && vm.swapout_bytes > prev_swapout &&
         (vm.swapout_bytes - prev_swapout) > kMetalSwapThrashBytes;
@@ -6307,17 +6315,20 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
         metal_swapout_prev_bytes_ = vm.swapout_bytes;
         if (metal_swapout_window_base_bytes_ == UINT64_MAX)
             metal_swapout_window_base_bytes_ = vm.swapout_bytes;
+        if (vm.proc_phys_footprint_valid) {
+            metal_proc_fp_prev_bytes_ = vm.proc_phys_footprint_bytes;
+            metal_proc_fp_low_bytes_ = std::min(metal_proc_fp_low_bytes_, vm.proc_phys_footprint_bytes);
+        }
     }
-    const size_t small_cap =
-        metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing, eff_pressure, severe_swap_thrash);
+    const bool is_small_ram = total_ram > 0 && total_ram <= kMetalSmallRamThresholdBytes;
     const size_t held = metal_cache_bytes_;
-    const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    const auto host = is_small_ram ? metal_small_ram_host_avail() : metal_host_available();
     if (!host) {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
     }
 
     const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
-    const bool need_metal_alloc = (small_cap != SIZE_MAX) || (max_vram_bytes > 0);
+    const bool need_metal_alloc = is_small_ram || (max_vram_bytes > 0);
     const size_t metal_allocated = need_metal_alloc ? metal_current_allocated_bytes() : 0;
     size_t max_cache_bytes = SIZE_MAX;
     if (max_vram_bytes > 0) {
@@ -6338,8 +6349,8 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
     in.vm = vm;
     in.host_avail_bytes = host;
     in.held_cache_bytes = held;
-    in.metal_allocated_bytes = small_cap != SIZE_MAX ? metal_allocated : 0;
-    in.host_footprint_bytes = small_cap != SIZE_MAX ? metal_host_footprint_bytes() : 0;
+    in.metal_allocated_bytes = is_small_ram ? metal_allocated : 0;
+    in.host_footprint_bytes = is_small_ram ? metal_host_footprint_bytes() : 0;
     in.all_cached = all_cached();
     in.allow_grow = allow_grow;
     in.mid_gen = mid_gen;
@@ -6353,6 +6364,7 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
                          now_ms - metal_last_grow_ms_ < kMetalGrowShrinkCooldownMs;
     in.severe_swap_thrash = severe_swap_thrash;
     in.max_cache_bytes = max_cache_bytes;
+    in.proc_fp_growing = proc_fp_growing;
 
     const MetalMindResult res = metal_evaluate_mind_calc(in);
     if (res.cap_clamped && !metal_small_cap_logged_) {
@@ -6397,12 +6409,12 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
         const char* kind = shrunk_any ? "shrink" : (is_idle_grow ? "idle-grow" : "grow");
         std::fprintf(stderr,
                      "strata-poly: Metal cache %s %d -> %d experts (%zu -> %zu slabs, %.2f GiB) in %.1f ms "
-                     "[reason=%s avail=%llu swap=%llu swap_grow=%d pressure=%u held=%zu target=%zu cap_clamped=%d]\n",
+                     "[reason=%s avail=%llu swap=%llu swap_grow=%d fp_grow=%d pressure=%u held=%zu target=%zu cap_clamped=%d]\n",
                      kind, before_experts, cached_, before_slabs, metal_slabs_.size(), cached_gib(), elapsed_ms,
                      res.reason ? res.reason : "none",
                      (unsigned long long) (host ? (*host >> 20) : 0ULL),
                      (unsigned long long) (vm.swap_used_bytes >> 20),
-                     swap_growing ? 1 : 0, eff_pressure, held >> 20, res.target_bytes >> 20,
+                     swap_growing ? 1 : 0, proc_fp_growing ? 1 : 0, eff_pressure, held >> 20, res.target_bytes >> 20,
                      res.cap_clamped ? 1 : 0);
     }
     return metal_cache_bytes_ != held || cached_ != before_experts;

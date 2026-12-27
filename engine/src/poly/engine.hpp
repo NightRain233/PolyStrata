@@ -3140,8 +3140,13 @@ protected:
     uint64_t metal_swap_low_bytes_ = UINT64_MAX;
     uint64_t metal_swapout_prev_bytes_ = UINT64_MAX;
     uint64_t metal_swapout_window_base_bytes_ = UINT64_MAX;
+    uint64_t metal_proc_fp_prev_bytes_ = UINT64_MAX;
+    uint64_t metal_proc_fp_low_bytes_ = UINT64_MAX;
     int metal_calm_swap_samples_ = 0;
     uint64_t metal_calm_swap_last_ms_ = UINT64_MAX;
+    uint64_t metal_calm_proc_fp_anchor_bytes_ = UINT64_MAX;
+    int metal_calm_proc_fp_samples_ = 0;
+    uint64_t metal_calm_proc_fp_last_ms_ = UINT64_MAX;
     uint64_t metal_last_mid_poll_ms_ = UINT64_MAX;
     uint64_t metal_last_shrink_ms_ = UINT64_MAX;
     uint64_t metal_last_grow_ms_ = UINT64_MAX;
