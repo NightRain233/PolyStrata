@@ -2421,7 +2421,7 @@ void* metal_gdn_a10_decode_mutable(const float* qkv_gate, const float* beta_alph
 }
 
 void* metal_a10_serial_wo_xh_buf(int cols, int rows, void* stream) {
-    if (!(metal_a10_serial_fuse_qsa_enabled() || metal_a10_serial_fuse_gdn_enabled())) {
+    if (!(metal_a10_serial_fuse_qsa_for_rows(rows) || metal_a10_serial_fuse_gdn_for_rows(rows))) {
         return nullptr;
     }
     if (cols <= 0 || (cols & 3) != 0 || rows < 1 || rows > 256) return nullptr;
@@ -2446,7 +2446,7 @@ void* metal_gdn_a10_decode_ro_seqs_to_half(const float* qkv_gate, const float* b
                                            int s_dim, int v_heads, int k_heads, int total_rows,
                                            float eps, void* stream, bool state_bf16) {
     if (state_bf16 || s_dim != 128) return nullptr;
-    if (!metal_a10_serial_fuse_gdn_enabled()) return nullptr;
+    if (!metal_a10_serial_fuse_gdn_for_rows(total_rows)) return nullptr;
     if (!metal_gdn_ro_seqs_p8_enabled()) return nullptr;
     if (v_heads <= 0 || k_heads <= 0 || (v_heads % k_heads) != 0 || total_rows < 1 || total_rows > 256) {
         return nullptr;

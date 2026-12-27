@@ -53,10 +53,31 @@ inline int parse_batch_adapt_budget_env(const char* v) noexcept {
     return -1;
 }
 
-/// Cap effective verification row budget at <= 64 for n_act <= 16 when STRATA_METAL_STEP_R256=1
-/// so <= 16-way concurrent decode stays inside Apple10 n <= 64 fast paths while preserving >= 4 rows/req.
-inline int metal_step_r256_effective_r_cap(bool step_r256_on, int n_act, int r_cap) noexcept {
-    if (step_r256_on && n_act > 0 && n_act <= 16 && r_cap > 64) return 64;
+/// Parse opt-in STRATA_POLY_STEP_R256_LOW_C_CAP: returns default 64 when null/empty/invalid,
+/// or positive integer clamped to [64, 256].
+inline int parse_step_r256_low_c_cap_env(const char* v) noexcept {
+    if (!v) return 64;
+    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
+    if (!*v) return 64;
+    int acc = 0;
+    bool any = false;
+    while (*v && std::isdigit(static_cast<unsigned char>(*v))) {
+        any = true;
+        if (acc < 10000) acc = acc * 10 + (*v - '0');
+        ++v;
+    }
+    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
+    if (!any || *v != '\0' || acc <= 0) return 64;
+    return std::clamp(acc, 64, 256);
+}
+
+/// Cap effective verification row budget at <= low_c_cap (default 64, clamped to [64, 256]) for
+/// n_act <= 16 when STRATA_METAL_STEP_R256=1 so <= 16-way concurrent decode stays inside Apple10
+/// fast paths while preserving >= 4 rows/req.
+inline int metal_step_r256_effective_r_cap(bool step_r256_on, int n_act, int r_cap,
+                                           int low_c_cap = 64) noexcept {
+    const int cap = std::clamp(low_c_cap, 64, 256);
+    if (step_r256_on && n_act > 0 && n_act <= 16 && r_cap > cap) return cap;
     return r_cap;
 }
 

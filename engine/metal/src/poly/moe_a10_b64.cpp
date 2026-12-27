@@ -564,9 +564,12 @@ bool metal_moe_a10_b64_run(const void* const* table, int gu_type, int d_type,
                            int n_tok, float clamp_limit,
                            const float* xn, const int32_t* ids, const float* d_wts,
                            float* fo, void* stream,
-                           bool add_to_out, bool planar_q6_n8) {
+                           bool add_to_out, bool planar_q6_n8,
+                           const void* xn_h_pre) {
     if (!metal_moe_a10_b64_enabled()) return false;
-    if (!table || !xn || !ids || !d_wts || !fo) return false;
+    const bool use_pre_xh =
+        (xn_h_pre != nullptr) && ((reinterpret_cast<uintptr_t>(xn_h_pre) & 7ULL) == 0ULL);
+    if (!table || (!use_pre_xh && !xn) || !ids || !d_wts || !fo) return false;
     if (!b64_type_tag(gu_type) || !b64_type_tag(d_type)) return false;
     if (n_expert < 1 || n_expert > 512 || n_used < 1 || n_tok < 1 || n_tok > 64) return false;
     const int64_t rr = int64_t(n_tok) * int64_t(n_used);
@@ -593,9 +596,15 @@ bool metal_moe_a10_b64_run(const void* const* table, int gu_type, int d_type,
         metal_detail::moe_a10_b64_indirect_enabled() &&
         !gpu::stream_capturing(static_cast<gpu::Stream>(stream));
 
-    // 1. Build Group512 descriptor and convert FP32 xn -> FP16 x_h concurrently inside one
-    // ParallelScope (disjoint outputs; group512 first triggers any pending entry barrier on ids).
-    {
+    // 1. Build Group512 descriptor (and convert FP32 xn -> FP16 x_h concurrently when xn_h_pre
+    // is not supplied; group512 first triggers any pending entry barrier on ids).
+    if (use_pre_xh) {
+        if (use_ind) {
+            metal_detail::moe_a10_b64_group512_ind_raw(ids, int(rr), n_expert, gu_gx, dn_gx, sc.grp512, stream);
+        } else {
+            metal_detail::moe_a10_b64_group512_raw(ids, int(rr), n_expert, sc.grp512, stream);
+        }
+    } else {
         gpu::metal::ParallelScope par(static_cast<gpu::Stream>(stream), true);
         if (use_ind) {
             metal_detail::moe_a10_b64_group512_ind_raw(ids, int(rr), n_expert, gu_gx, dn_gx, sc.grp512, stream);
@@ -606,8 +615,9 @@ bool metal_moe_a10_b64_run(const void* const* table, int gu_type, int d_type,
     }
 
     // 2. Unified single-PSO Gate+Up+SwiGLU -> mid_h.
+    const void* const gu_xh = use_pre_xh ? xn_h_pre : sc.x_h;
     if (!metal_detail::moe_a10_b64_gu_raw(
-            gu_type, table, 0ULL, up_off, sc.grp512, sc.x_h, sc.mid_h,
+            gu_type, table, 0ULL, up_off, sc.grp512, gu_xh, sc.mid_h,
             n_embd, n_ff_exp, n_tok, int(rr), n_used, clean_clamp, n_expert, stream,
             use_ind ? sc.grp512 : nullptr, metal_detail::kMoeA10B64IndArgsOffset, use_ind ? gu_gx : 0u)) {
         return false;

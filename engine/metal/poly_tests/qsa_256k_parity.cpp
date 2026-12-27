@@ -297,16 +297,17 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
     expect(md::q4_qsa_topk_dp_scratch_bytes() == 0, "prewarm when disabled must allocate 0 bytes");
 
     p::set_qsa_topk_decode_par_for_test(1);
-    // Zero-alloc check: <= 4096 and <= 16384 blocks must allocate 0 DP scratch bytes
+    // Zero-alloc check: <= 4096 and <= 16384 blocks (including wide rows=17/32/64) must allocate 0 DP scratch bytes
     for (int stride : {4096, 8192, 16384}) {
-        const int rows = 4, top_blocks = 64, idx_block = 4;
+        const int rows = (stride == 4096) ? 4 : 64;
+        const int top_blocks = 64, idx_block = 4;
         const int sel_cap = top_blocks * idx_block + idx_block;
         std::vector<float> h_s(size_t(rows) * size_t(stride), 0.25f);
         Buffer d_s(h_s);
         Buffer d_ids(size_t(rows) * size_t(sel_cap) * sizeof(int32_t));
         Buffer d_cnt(size_t(rows) * sizeof(int32_t));
         p::q4_qsa_topk(d_s.as<float>(), stride, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                       top_blocks, idx_block, int64_t(stride) * idx_block - 1, rows, s);
+                       top_blocks, idx_block, int64_t(stride) * idx_block - rows - 1, rows, s);
         ck(g::stream_synchronize(s));
         expect(md::q4_qsa_topk_dp_scratch_bytes() == 0, "dp scratch must remain 0 for stride <= 16384");
     }
@@ -357,16 +358,25 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
     const int idx_block = 4;
     struct Case { int stride; int rows; int top_b; bool per_row; int pat; };
     const Case cases[] = {
-        // 1-dispatch bitset (4097..16384)
+        // 1-dispatch bitset (4097..16384, rows up to 256 with 0 B scratch)
         {4097,  1,   64, false, 0},
         {4097,  8,  512, false, 1},  // ties
         {8192,  4, 1024, true,  0},
+        {8192,  17, 512, true,  0},  // rows=17 wide fast path
+        {8192,  32, 512, true,  1},  // rows=32 ties
+        {8192,  64, 512, false, 0},  // rows=64 fast path
         {16384, 16, 512, false, 2},  // NaN / -inf mix
         {16384, 4,  512, true,  3},  // edge: n_blocks == 0 and <= top_blocks
-        // 2-stage hist+select (>16384)
+        {16384, 17, 512, true,  2},  // rows=17 NaN / -inf mix
+        {16384, 32, 512, true,  0},  // rows=32 fast path
+        {16384, 64, 512, true,  1},  // rows=64 ties
+        // 2-stage hist+select (>16384, rows up to 64 with 512 KiB scratch)
         {16385, 1,   64, false, 0},
         {16385, 8,  512, true,  1},  // ties + non-4-aligned
         {32768, 4, 1024, false, 2},  // NaN / -inf mix
+        {32768, 17, 512, true,  0},  // rows=17 2-stage
+        {32768, 32, 512, true,  1},  // rows=32 2-stage ties
+        {32768, 64, 512, true,  2},  // rows=64 2-stage NaN / -inf + mixed short/long
         {66250, 1,  512, false, 0},  // 256K scale non-4-aligned
         {66250, 8,  512, false, 1},  // 256K scale ties
         {66250, 4,  512, true,  3},  // 256K scale mixed short/long per_row_at
@@ -398,7 +408,7 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
 
         std::vector<long long> h_at;
         Buffer d_at(std::max<size_t>(64, size_t(c.rows) * 2u * sizeof(long long)));
-        const int64_t pos_fixed = int64_t(c.stride) * idx_block - 2;
+        const int64_t pos_fixed = int64_t(c.stride) * idx_block - c.rows - 1;
         if (c.per_row) {
             h_at.resize(size_t(c.rows) * 2u, 0);
             for (int r = 0; r < c.rows; ++r) {
@@ -438,6 +448,42 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
                            d_ids_ref.read<int32_t>(size_t(c.rows) * size_t(sel_cap)),
                            d_cnt_ref.read<int32_t>(size_t(c.rows)),
                            c.rows, sel_cap, lbl);
+
+        // Consecutive replay with a distinct score matrix for wide rows (17/32/64) to prove
+        // g_hist stays cleanly zeroed across calls with zero stale bin bleed.
+        if (c.rows >= 17) {
+            for (int r = 0; r < c.rows; ++r) {
+                float* rp = h_s.data() + size_t(r) * size_t(c.stride);
+                for (int b = 0; b < c.stride; ++b) {
+                    rp[b] = dist(rng);
+                }
+            }
+            d_s.put(h_s.data(), h_s.size() * sizeof(float));
+            p::set_qsa_topk_decode_par_for_test(0);
+            if (c.per_row) {
+                p::q4_qsa_topk_seqs_metal(d_s.as<float>(), c.stride, d_ids_ref.as<int32_t>(), sel_cap,
+                                          d_cnt_ref.as<int32_t>(), c.top_b, idx_block, d_at.as<long long>(), c.rows, s);
+            } else {
+                p::q4_qsa_topk(d_s.as<float>(), c.stride, d_ids_ref.as<int32_t>(), sel_cap,
+                               d_cnt_ref.as<int32_t>(), c.top_b, idx_block, pos_fixed, c.rows, s);
+            }
+            p::set_qsa_topk_decode_par_for_test(1);
+            if (c.per_row) {
+                p::q4_qsa_topk_seqs_metal(d_s.as<float>(), c.stride, d_ids_got.as<int32_t>(), sel_cap,
+                                          d_cnt_got.as<int32_t>(), c.top_b, idx_block, d_at.as<long long>(), c.rows, s);
+            } else {
+                p::q4_qsa_topk(d_s.as<float>(), c.stride, d_ids_got.as<int32_t>(), sel_cap,
+                               d_cnt_got.as<int32_t>(), c.top_b, idx_block, pos_fixed, c.rows, s);
+            }
+            ck(g::stream_synchronize(s));
+            std::snprintf(lbl, sizeof lbl, "dp_topk_replay2(stride=%d,M=%d,K=%d,per=%d)",
+                          c.stride, c.rows, c.top_b, int(c.per_row));
+            bad += compare_sel(d_ids_got.read<int32_t>(size_t(c.rows) * size_t(sel_cap)),
+                               d_cnt_got.read<int32_t>(size_t(c.rows)),
+                               d_ids_ref.read<int32_t>(size_t(c.rows) * size_t(sel_cap)),
+                               d_cnt_ref.read<int32_t>(size_t(c.rows)),
+                               c.rows, sel_cap, lbl);
+        }
     }
 
     // Verify eager 2-stage DP scratch frees cleanly to 0 bytes BEFORE any ICB graph captures it
@@ -467,8 +513,8 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
 
         p::set_qsa_topk_decode_par_for_test(1);
         p::q4_metal_qsa_topk_dp_prewarm(s);
-        if (md::q4_qsa_topk_dp_scratch_bytes() != 131072u) {
-            std::printf("FAIL dp_prewarm_256k: expected 131072 scratch bytes, got %zu\n",
+        if (md::q4_qsa_topk_dp_scratch_bytes() != 524288u) {
+            std::printf("FAIL dp_prewarm_256k: expected 524288 scratch bytes, got %zu\n",
                         md::q4_qsa_topk_dp_scratch_bytes());
             ++bad;
         }
@@ -480,7 +526,7 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
         ck(g::end_capture(s, &graph));
         // If capture fell back to large_2pass, captured_in_graph would still be false and release() would free to 0.
         md::release_qsa_topk_dp_scratch(s);
-        if (md::q4_qsa_topk_dp_scratch_bytes() != 131072u) {
+        if (md::q4_qsa_topk_dp_scratch_bytes() != 524288u) {
             std::printf("FAIL dp_prewarm_256k: ICB capture fell back to large_2pass (scratch=%zu)\n",
                         md::q4_qsa_topk_dp_scratch_bytes());
             ++bad;

@@ -500,13 +500,13 @@ QsaTopkPartScratch& qsa_topk_part_scratch() {
 }
 
 // Persistent zero-initialized per-stream histogram scratch for STRATA_METAL_QSA_TOPK_DECODE_PAR=1.
-// Fixed 128 KiB per stream (16 rows x 2048 uint32 bins). Lazily allocated only on the first
-// uncaptured call with rows in 1..16 and score_stride > 16384; Stage 2 resets active bins via
+// Fixed 512 KiB per stream (64 rows x 2048 uint32 bins). Lazily allocated only on the first
+// uncaptured call with rows in 1..64 and score_stride > 16384; Stage 2 resets active bins via
 // atomic_exchange(..., 0u) so the buffer remains zeroed across calls and ICB graph replays.
 struct QsaTopkDpScratch {
     static constexpr size_t kDpBins = 2048ULL;
-    static constexpr size_t kDpMaxRows = 16ULL;
-    static constexpr size_t kDpBytes = kDpMaxRows * kDpBins * sizeof(uint32_t);  // 131072 B (128 KiB)
+    static constexpr size_t kDpMaxRows = 64ULL;
+    static constexpr size_t kDpBytes = kDpMaxRows * kDpBins * sizeof(uint32_t);  // 524288 B (512 KiB)
 
     struct Slot {
         void* base = nullptr;
@@ -2127,9 +2127,11 @@ bool q4_qsa_topk_decode_par_try(const float* score, int score_stride, int32_t* s
                                 int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
                                 void* stream, const long long* at, bool per_row_at) {
     if (!q4_metal_qsa_topk_decode_par_enabled() || !gpu::metal::optimize()) return false;
-    if (rows < 1 || rows > 16 || score_stride <= 4096 || top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
+    if (rows < 1 || score_stride <= 4096 || top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
         return false;
     }
+    const int max_rows = (score_stride <= 16384) ? 256 : int(QsaTopkDpScratch::kDpMaxRows);
+    if (rows > max_rows) return false;
     if (per_row_at && !at) return false;
     const auto& caps = qsa_topk_dp_caps();
     if (!caps.ready) return false;
@@ -2183,7 +2185,10 @@ bool q4_qsa_topk_decode_par_try(const float* score, int score_stride, int32_t* s
     if (!g_hist) return false;
 
     int n_parts = (64 + rows - 1) / rows;
-    if (score_stride >= 32768) n_parts = std::max(n_parts, 16);
+    if (score_stride >= 32768) {
+        const int min_parts = (rows <= 16) ? 16 : ((rows <= 32) ? 8 : 4);
+        n_parts = std::max(n_parts, min_parts);
+    }
     n_parts = std::min({n_parts, 64, std::max(1, (score_stride + 255) / 256)});
     const size_t hist_b = size_t(rows) * QsaTopkDpScratch::kDpBins * sizeof(uint32_t);
 

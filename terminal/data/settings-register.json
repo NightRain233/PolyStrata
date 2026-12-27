@@ -22443,7 +22443,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 101,
+     "line": 99,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22462,9 +22462,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (default OFF = 0) Apple10 Metal 4 pure-serial critical-path fusions (=1/on/true/yes/all enables all 3 bits; qsa=1 enables QSA merge-gate-half direct FP16 B.wo, gdn=2 enables GDN RO-seqs out-sigmoid direct FP16 B.wo, gr=4 enables MoE-combine/GR-write fused into gr_a10_b32 norm). Allocates 0 bytes and compiles 0 pipelines when disabled or on non-Apple10.",
+   "note": "Apple10 Metal 4 pure-serial critical-path fusions (=0 disables all; =1/on/true/yes/all enables all 3 bits at all rows >= 1; qsa=1 enables QSA merge-gate-half direct FP16 B.wo, gdn=2 enables GDN RO-seqs out-sigmoid direct FP16 B.wo, gr=4 enables MoE-combine/GR-write fused into gr_a10_b32 norm). Default ON for qsa,gdn (mask=3, never gr) strictly at R >= 64 on verified Layer 2 Apple10 high-RAM Ultra (apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1; OFF on all other tiers, Apple11, and STRATA_METAL_AUTOTUNE=0 (0 B scratch and 0 pipelines when disabled). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23680,7 +23680,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 Metal 4 pure-lossless FP16 TileQ8_0_K8 dense decode GEMM (register-direct cooperative rw, zero sB TGSM, sk=1, zero atomics; Engine dispatches rows in [17, 64] while direct kernel callers support rows <= 256; fails closed with 0 B scratch and 0 PSOs when disabled or on non-Apple10; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Apple10 Metal 4 pure-lossless FP16 TileQ8_0_K8 dense decode GEMM (register-direct cooperative rw, zero sB TGSM, sk=1, zero atomics; Engine dispatches rows in [17, 127] to eliminate the R=65..127 dead zone while preserving dense_i8_r256_opt at R >= 128, and direct kernel callers support rows <= 256; fails closed with 0 B scratch and 0 PSOs when disabled or on non-Apple10; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29528,13 +29528,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 88,
+     "line": 90,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -29547,9 +29547,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (graduation-candidate) Apple10 pure-FP16 routed MoE optimization: 4-SG 16 KiB K=256 superblock TN=16 GU kernel (q4_K/q5_K/q6_K/q8_0) + fused 1-TG plan (n_expert <= 256, n_ent <= 2048; falls back to 3-dispatch plan outside bounds) with zero-VRAM indirect gy dispatch for GU and Down whenever eff_mode == 2 (both explicit mode=2 and mode=3/4 small-batch fallback when n < 2560). Default-OFF on all tiers (=1 enables; flag-first short-circuit compiles 0 PSOs and allocates 0 scratch bytes when OFF; takes precedence over STRATA_METAL_MOE_GU_F16_TN16 when both are set).",
+   "note": "Apple10 pure-FP16 routed MoE optimization: 4-SG 16 KiB K=256 superblock TN=16 GU kernel (q4_K/q5_K/q6_K/q8_0) + fused 1-TG plan (n_expert <= 256, n_ent <= 2048; falls back to 3-dispatch plan outside bounds) with zero-VRAM indirect gy dispatch for GU and Down whenever eff_mode == 2 (both explicit mode=2 and mode=3/4 small-batch fallback when n < 2560). Default ON on verified Layer 2 Apple10 high-RAM Ultra (apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1; OFF on all other Metal tiers, Apple11, and STRATA_METAL_AUTOTUNE=0 (flag-first short-circuit compiles 0 PSOs and allocates 0 scratch bytes when OFF; takes precedence over STRATA_METAL_MOE_GU_F16_TN16 when both are set). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56934,6 +56934,39 @@
    "status": "default",
    "owner": "poly",
    "note": "[reviewed] a step's rows in two halves so the card's layer and the CPU's experts overlap, on unless =0 (engine/src/poly/engine.cpp:6062)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_STEP_R256_LOW_C_CAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 6954,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "exploratory: opt-in row cap (default 64, clamped [64, 256]) for n_act <= 16 when STRATA_METAL_STEP_R256=1 is active, enabling controlled low-concurrency Gate 0 validation at R=80/96/112/127 without changing the default 64 cap.",
    "retire_after": "",
    "retired_in": ""
   },

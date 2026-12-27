@@ -376,10 +376,13 @@ struct MetalTierDefaults {
     bool q6n8_wide_head_r256 = false;     // STRATA_METAL_Q6N8_WIDE_HEAD_R256
     bool df2_head_q6k_n8_wide = false;    // STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE
     bool moe_gu_f16_tn16 = false;         // STRATA_METAL_MOE_GU_F16_TN16
+    bool moe_gu_f16_k256 = false;         // STRATA_METAL_MOE_GU_F16_K256
     bool dense_a10_b64 = false;           // STRATA_METAL_DENSE_A10_B64
     bool qsa_a10_q8_mpp = false;          // STRATA_METAL_QSA_A10_Q8_MPP
     bool df2_large_m_sk = false;          // STRATA_METAL_DF2_LARGE_M_SK
     bool df2_topk_vec4 = false;           // STRATA_METAL_DF2_TOPK_VEC4
+    int a10_serial_fuse_auto_mask = 0;    // STRATA_METAL_A10_SERIAL_FUSE (bit 0=qsa, bit 1=gdn; never gr)
+    int a10_serial_fuse_auto_min_rows = 0;// row threshold for auto serial fuse (64 on Ultra; 0 = none)
 };
 
 /// Resolve tier defaults for a given hardware topology and autotune state.
