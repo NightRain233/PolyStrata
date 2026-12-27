@@ -87,6 +87,12 @@ constexpr bool parse_cuda_agg_async_stage_env(const char* v) noexcept {
     return detail::cuda_agg_parse_bool_env(v);
 }
 
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_BCO:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_cuda_agg_bco_env(const char* v) noexcept {
+    return detail::cuda_agg_parse_bool_env(v);
+}
+
 /// True iff Engine::end_read() must synchronously drain async loan_ret_ after reclaiming cuda_agg_map_.
 /// Default-OFF (async_return_opt == false), freeze_experts == true, or force_sync_drain == true
 /// (multi-window or already-demoted long prefills): always true when cuda_agg_reclaimed.
@@ -116,6 +122,15 @@ inline bool cuda_agg_embed_bcast_enabled() noexcept {
 #else
     return false;
 #endif
+#else
+    return false;
+#endif
+}
+
+/// Opt-in check for STRATA_POLY_CUDA_AGG_BCO (default OFF on all tiers; CUDA/HIP only).
+inline bool cuda_agg_bco_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    return parse_cuda_agg_bco_env(std::getenv("STRATA_POLY_CUDA_AGG_BCO"));
 #else
     return false;
 #endif

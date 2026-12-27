@@ -5,9 +5,11 @@
 // and evaluate their batched LM-head logits once at the end of the last layer.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -182,5 +184,181 @@ struct BcoLogitsPool {
         bufs.clear();
     }
 };
+
+namespace detail {
+
+constexpr char bco_mw_ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+constexpr bool bco_mw_ieq(const char* a, const char* b) noexcept {
+    if (a == nullptr || b == nullptr) return false;
+    while (*a != '\0' && *b != '\0') {
+        if (bco_mw_ascii_lower(*a) != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+}  // namespace detail
+
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_BCO_MULTI_WAVE:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_bco_multi_wave_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    return detail::bco_mw_ieq(v, "1") || detail::bco_mw_ieq(v, "true") ||
+           detail::bco_mw_ieq(v, "on") || detail::bco_mw_ieq(v, "yes");
+}
+
+struct BcoMultiWaveAdmission {
+    bool env_enabled = false;
+    bool bco_fold_active = false;
+    bool is_split_stage = false;
+    bool cold_prefix_split = false;
+    bool basinkv_paged = false;
+    bool has_pictures = false;
+    bool prefill_only = false;
+    bool ephemeral = false;
+    bool no_preempt = false;
+};
+
+/// Unified admission gate for opt-in multi-wave chunked BCO prefill (STRATA_POLY_BCO_MULTI_WAVE=1).
+constexpr bool bco_multi_wave_admissible(const BcoMultiWaveAdmission& p) noexcept {
+    return p.env_enabled && !p.bco_fold_active && !p.is_split_stage && !p.cold_prefix_split &&
+           !p.basinkv_paged && !p.has_pictures && !p.prefill_only && !p.ephemeral && !p.no_preempt;
+}
+
+/// Admission total-row budget across all streams for opt-in multi-wave chunked BCO prefill.
+/// Overflow-safe: returns 0 on non-positive inputs, saturates to INT64_MAX on overflow.
+constexpr int64_t bco_multi_wave_max_total_rows(int64_t max_read, int max_waves = 4) noexcept {
+    if (max_read <= 0 || max_waves <= 0) return 0;
+    const int64_t w = static_cast<int64_t>(max_waves);
+    if (max_read > std::numeric_limits<int64_t>::max() / w) return std::numeric_limits<int64_t>::max();
+    return max_read * w;
+}
+
+struct BcoWaveSlice {
+    int64_t lead_n = 0;
+    std::vector<int64_t> co_n;
+};
+
+/// Plans one Engine::read() wave slice across the lead stream (`lead_rem`, clamped by `lead_cap`)
+/// and `co_rems` followers subject to `lead_n + sum(co_n) <= max_read`.
+/// - Single-wave fit: takes all of `min(lead_rem, lead_cap)` and all `co_rems[j]`.
+/// - Multi-wave: gives each active stream a balanced share aligned down to `win_align` (when
+///   `share >= win_align`) or `1024` (when `share >= 1024`), tops up unsatisfied streams within
+///   the alignment cap when shorter streams leave unused budget, and always guarantees forward progress.
+inline BcoWaveSlice plan_bco_wave_slice(int64_t lead_rem, const std::vector<int64_t>& co_rems,
+                                        int64_t max_read, int64_t lead_cap, int64_t win_align) {
+    BcoWaveSlice out{};
+    out.co_n.assign(co_rems.size(), 0);
+    if (max_read <= 0) return out;
+
+    const int64_t eff_lead = (lead_rem > 0 && lead_cap > 0) ? std::min(lead_rem, lead_cap) : 0;
+    int64_t active = eff_lead > 0 ? 1 : 0;
+    bool fits_one_wave = (eff_lead <= max_read);
+    int64_t co_sum = 0;
+    for (int64_t r : co_rems) {
+        if (r <= 0) continue;
+        ++active;
+        if (fits_one_wave) {
+            if (r > (max_read - eff_lead) - co_sum) {
+                fits_one_wave = false;
+            } else {
+                co_sum += r;
+            }
+        }
+    }
+    if (active == 0) return out;
+
+    // Case 1: entire remaining batch fits in one wave (identical to single-wave BCO).
+    if (fits_one_wave) {
+        out.lead_n = eff_lead;
+        for (size_t j = 0; j < co_rems.size(); ++j) {
+            out.co_n[j] = co_rems[j] > 0 ? co_rems[j] : 0;
+        }
+        return out;
+    }
+
+    // Case 2: multi-wave slicing.
+    const auto align_share = [&](int64_t s) noexcept -> int64_t {
+        if (win_align > 0 && s >= win_align) return (s / win_align) * win_align;
+        if (s >= 1024) return (s / 1024) * 1024;
+        return s;
+    };
+
+    const int64_t base_share = max_read / active;
+    const int64_t target = align_share(base_share);
+
+    if (target <= 0) {
+        // Degenerate tiny max_read (< active): guarantee forward progress starting with lead.
+        int64_t budget = max_read;
+        if (eff_lead > 0 && budget > 0) {
+            out.lead_n = 1;
+            --budget;
+        }
+        for (size_t j = 0; j < co_rems.size() && budget > 0; ++j) {
+            if (co_rems[j] > 0) {
+                out.co_n[j] = 1;
+                --budget;
+            }
+        }
+        return out;
+    }
+
+    int64_t used = 0;
+    if (eff_lead > 0) {
+        out.lead_n = std::min(eff_lead, target);
+        used += out.lead_n;
+    }
+    for (size_t j = 0; j < co_rems.size(); ++j) {
+        if (co_rems[j] > 0) {
+            out.co_n[j] = std::min(co_rems[j], target);
+            used += out.co_n[j];
+        }
+    }
+
+    // If short streams left unused budget, top up remaining streams up to the per-stream alignment cap
+    // (preserves exact win_align windows like 17,408 on 2x32K while avoiding extra waves on asymmetric mixes).
+    const int64_t stream_cap =
+        (win_align > 0 && max_read >= win_align) ? std::max(target, win_align) : max_read;
+    const int64_t topup_unit = (win_align > 0 && max_read >= 1024) ? 1024 : 1;
+    int64_t budget = max_read - used;
+    while (budget > 0) {
+        int64_t unsat = 0;
+        if (eff_lead > out.lead_n && out.lead_n < stream_cap) ++unsat;
+        for (size_t j = 0; j < co_rems.size(); ++j) {
+            if (co_rems[j] > out.co_n[j] && out.co_n[j] < stream_cap) ++unsat;
+        }
+        if (unsat == 0) break;
+        int64_t extra_each = budget / unsat;
+        if (topup_unit > 1) extra_each = (extra_each / topup_unit) * topup_unit;
+        if (extra_each <= 0) break;
+        int64_t added_any = 0;
+        if (eff_lead > out.lead_n && out.lead_n < stream_cap && budget > 0) {
+            const int64_t want = std::min({eff_lead - out.lead_n, stream_cap - out.lead_n, extra_each, budget});
+            if (want > 0) {
+                out.lead_n += want;
+                budget -= want;
+                added_any += want;
+            }
+        }
+        for (size_t j = 0; j < co_rems.size() && budget > 0; ++j) {
+            if (co_rems[j] > out.co_n[j] && out.co_n[j] < stream_cap) {
+                const int64_t want =
+                    std::min({co_rems[j] - out.co_n[j], stream_cap - out.co_n[j], extra_each, budget});
+                if (want > 0) {
+                    out.co_n[j] += want;
+                    budget -= want;
+                    added_any += want;
+                }
+            }
+        }
+        if (added_any == 0) break;
+    }
+
+    return out;
+}
 
 }  // namespace strata::poly

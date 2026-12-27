@@ -713,6 +713,15 @@ public:
         uint8_t* state;
     };
     int max_read() const { return read_rows_; }
+    /// Preferred per-sequence token alignment for opt-in multi-wave BCO slicing (matches active CUDA
+    /// Window-Outer budget when enabled, else `max_rows()`).
+    int bco_wave_align() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        return cuda_agg_win_outer_cap_ > 0 ? cuda_agg_win_outer_cap_ : rows_;
+#else
+        return rows_;
+#endif
+    }
     /// `turn`, when given, is asked each time the read's tokens are through one more layer (or, where the read
     /// is its calls one by one, through one more call), with how many of how many that is.  False gives the read
     /// up: read() returns false, and what the engine holds from pos() on is spoiled, its recurrent state and a

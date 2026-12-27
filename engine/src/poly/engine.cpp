@@ -42301,12 +42301,25 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     const int n_calls = (int) calls_.size();
     // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
-    // the layer's state is copied after the pack.
+    // the layer's state is copied after the pack.  Under opt-in STRATA_POLY_CUDA_AGG_BCO=1, keep co-read calls as
+    // single-call packs (pk.n == 1) when eligible for cuda_moe_agg so Phase A/C bind each call's sequence cleanly.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const bool cuda_agg_bco_eligible =
+        n_co > 0 && cuda_agg_bco_enabled() &&
+        cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) &&
+        supports_moe_agg() && mmq_ && vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ &&
+        !want_bco_logits && !want_last_logits && all > rows_ && read_rows_ > rows_ && reads_by_layer() &&
+        !prompt_lent_ && !work_lent_ && !gelu_ && situ_beta_ <= 0.f &&
+        n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
+#else
+    constexpr bool cuda_agg_bco_eligible = false;
+#endif
     packs_.clear();
     pack_tok_.clear();
     for (const Call& call : calls_) {
         Pack* p = packs_.empty() ? nullptr : &packs_.back();
-        if (n_co > 0 && p && p->m + call.m <= call_max_rows && calls_[(size_t) (p->first + p->n - 1)].mark < 0) {
+        if (n_co > 0 && !cuda_agg_bco_eligible && p && p->m + call.m <= call_max_rows &&
+            calls_[(size_t) (p->first + p->n - 1)].mark < 0) {
             ++p->n;
             p->m += call.m;
         } else {
@@ -42416,7 +42429,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
     const bool cuda_agg_shape_ok =
         cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) && supports_moe_agg() && mmq_ &&
-        vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ && !groups && n_co == 0 &&
+        vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ && !groups &&
+        (n_co == 0 || cuda_agg_bco_eligible) && !want_last_logits &&
         all_single_pack && no_in_pass_marks && n_packs >= 2 && all > rows_ && read_rows_ > rows_ &&
         reads_by_layer() && eff_prompt_rows >= rows_ && !prompt_lent_ && !work_lent_ && dx_ != nullptr &&
         gu_ != nullptr && hx_ != nullptr && mq2_ != nullptr && iota_ != nullptr && !gelu_ && situ_beta_ <= 0.f &&
@@ -43486,7 +43500,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 on_phase_b_start();
 
                 // Phase B: whole-window token-aggregated MoE (waits on async cold-expert staging after cached experts)
-                tok_ = tokens ? tokens + win_at0 : nullptr;
+                tok_ = (n_co > 0) ? (pack_tok_.empty() ? nullptr : pack_tok_.data() + win_at0)
+                                  : (tokens ? tokens + win_at0 : nullptr);
                 cuda_moe_rows_agg(
                     L, il, win_tokens, all_on_card, pack_on_card, pack_local_at, pack_m_win,
                     ring_hooks ? std::function<bool()>{}
@@ -43589,7 +43604,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ = call.pos;
                 tok_ = call.tok;
                 if (il < n_layer_) {
-                    prefill_more_packs_ = (p < n_packs - 1);
+                    prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
                     layer(il, call.m);
                     prefill_more_packs_ = false;
                 } else {
@@ -43601,7 +43616,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     } else {
                         output_rows(0, call.m, hn_ + n_embd_);
                     }
-                    prefill_more_packs_ = (p < n_packs - 1);
+                    prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
                     draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
                     prefill_more_packs_ = false;
                     ++read_draft_calls_;
@@ -44139,6 +44154,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                 ring_pipe.mark_up_drained();
                             }
                             sync_st("read");
+                            if (n_co > 0) on_co_read_abort();
                             shared_ahead_ = false;
                             rebind.now(false);
                             r_ = r0;
@@ -44265,6 +44281,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         ck(cudaStreamSynchronize(cs(rs_)), "read");
                         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                         sync_st("read");
+                        if (n_co > 0) on_co_read_abort();
                         shared_ahead_ = false;
                         rebind.now(false);
                         r_ = r0;

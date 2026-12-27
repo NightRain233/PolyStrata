@@ -325,6 +325,12 @@ bool bco_fold_last_enabled() {
     return on;
 }
 
+bool bco_multi_wave_enabled() {
+    static const bool on = strata::poly::parse_bco_multi_wave_env(
+        std::getenv("STRATA_POLY_BCO_MULTI_WAVE"));
+    return on;
+}
+
 void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
                        const strata::poly::Stats& prev, const char* extra_fields) {
     const int64_t gpu_exp = std::max<int64_t>(0, cur.gpu_experts - prev.gpu_experts);
@@ -1008,6 +1014,8 @@ struct Session {
     bool co_done = false;                 // and that read took them
     strata::poly::BcoLogitsPool bco_logits_pool;   // warm buffer pool for BCO Slot::first and folded logits
     bool bco_fold_last_armed = false;              // opt-in STRATA_POLY_BCO_FOLD_LAST=1 armed for this generate()
+    bool bco_multi_wave_armed = false;             // opt-in STRATA_POLY_BCO_MULTI_WAVE=1 armed for this generate()
+    int64_t bco_piece_extra_toks = 0;              // follower tokens read in current prefill piece (for observe_chunk)
     std::vector<float> lead_folded_logits;         // lead final-token FP32 logits from folded read()
     std::vector<std::vector<float>> co_folded_logits;   // per-co_read final-token FP32 logits from folded read()
     int64_t bco_split_at = 0;             // two-stage cold/partial-warm shared-prefix BCO split position (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1)
@@ -1555,16 +1563,22 @@ struct Session {
         Result r;
         bco_split_at = 0;
         bco_fold_last_armed = false;
+        bco_multi_wave_armed = false;
+        bco_piece_extra_toks = 0;
         bco_logits_pool.recycle(lead_folded_logits);
         bco_logits_pool.recycle_all(co_folded_logits);
         struct ResetBcoState {
             int64_t& split_at;
             bool& fold_armed;
+            bool& mw_armed;
+            int64_t& extra_toks;
             ~ResetBcoState() {
                 split_at = 0;
                 fold_armed = false;
+                mw_armed = false;
+                extra_toks = 0;
             }
-        } reset_bco_state{bco_split_at, bco_fold_last_armed};
+        } reset_bco_state{bco_split_at, bco_fold_last_armed, bco_multi_wave_armed, bco_piece_extra_toks};
         Conversations<Engine>::ScopedSuppressKvReclaim suppress_kv_reclaim(kept, ephemeral);
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1663,6 +1677,8 @@ struct Session {
                     : INT64_MAX;
         const bool was_bco_fold_armed = bco_fold_last_armed;
         bco_fold_last_armed = false;
+        const bool was_bco_mw_armed = bco_multi_wave_armed;
+        bco_multi_wave_armed = false;
         int64_t bco_co_sum = 0;
         bool bco_all_co_nonempty = !co_read.empty();
         for (const auto& cr : co_read) {
@@ -1754,12 +1770,115 @@ struct Session {
         };
         const bool fuse_last_eligible = fuse_last_token_on && !decision && !prefill_only && !defer_first_token &&
                                         !pictures_any && co_read.empty() && !bco_split_active;
+        const bool bco_multi_wave_gen =
+            was_bco_mw_armed && bco_multi_wave_enabled() && !bco_fold_this && !bco_split_active &&
+            !bco_cold_prefix_split_enabled() && !engine.basinkv_paged() && !pictures_any &&
+            !prefill_only && !ephemeral && !co_read.empty();
+        if (was_bco_mw_armed && !bco_multi_wave_gen && !co_read.empty()) {
+            // Defensive fail-closed: multi-wave followers may exceed engine.max_read(), so never fall back to
+            // single-wave read() if generate() prerequisites disagree with serve() arming.
+            co_read.clear();
+            co_done = false;
+        }
+        const auto compute_multi_wave_most = [&]() -> int64_t {
+            const bool lift =
+                bco_multi_wave_gen && !co_read.empty() && piece_max_tokens == 0 && piece_calls >= kPiece;
+            if (lift) return (int64_t) engine.max_read();
+            return between ? (piece_max_tokens > 0 ? piece_max_tokens
+                                                   : (int64_t) piece_calls * engine.max_rows())
+                           : INT64_MAX;
+        };
+        const auto drain_co_read_waves = [&](const int32_t* lead_tok_ptr, int64_t cur_i) -> bool {
+            std::vector<int64_t> co_rems;
+            std::vector<Engine::CoRead> wave_co;
+            while (!co_read.empty()) {
+                if (stop.load() || g_sig_quit != 0) {
+                    co_read.clear();
+                    co_done = false;
+                    return false;
+                }
+                const int64_t drain_budget =
+                    std::max<int64_t>(1, std::min<int64_t>((int64_t) engine.max_read(), compute_multi_wave_most()));
+                co_rems.resize(co_read.size());
+                for (size_t j = 0; j < co_read.size(); ++j) co_rems[j] = co_read[j].n;
+                const strata::poly::BcoWaveSlice slice = strata::poly::plan_bco_wave_slice(
+                    /*lead_rem=*/0, co_rems, drain_budget, /*lead_cap=*/0, engine.bco_wave_align());
+                wave_co.clear();
+                wave_co.reserve(co_read.size());
+                for (size_t j = 0; j < co_read.size(); ++j) {
+                    if (slice.co_n[j] > 0) {
+                        wave_co.push_back(
+                            {co_read[j].seq, co_read[j].tokens, (int) slice.co_n[j], co_read[j].start_pos});
+                    }
+                }
+                if (wave_co.empty()) {
+                    co_read.clear();
+                    co_done = false;
+                    return false;
+                }
+                const std::function<bool(int, int)> drain_turn = [&](int, int) {
+                    if (stop.load() || g_sig_quit != 0) return false;
+                    if (ms_since(shown) >= 500.0) {
+                        on_progress(cur_i, n, ms_since(t0), false);
+                        shown = Clock::now();
+                    }
+                    return true;
+                };
+                if (!engine.read(lead_tok_ptr, 0, nullptr, 0, &drain_turn, wave_co.data(), (int) wave_co.size())) {
+                    co_read.clear();
+                    co_done = false;
+                    return false;
+                }
+                for (const Engine::CoRead& wc : wave_co) bco_piece_extra_toks += wc.n;
+                for (size_t j = 0; j < co_read.size(); ++j) {
+                    const int64_t take = slice.co_n[j];
+                    if (take <= 0) continue;
+                    co_read[j].tokens += take;
+                    co_read[j].start_pos += take;
+                    co_read[j].n -= (int) take;
+                }
+                co_read.erase(
+                    std::remove_if(co_read.begin(), co_read.end(),
+                                   [](const Engine::CoRead& cr) { return cr.n <= 0; }),
+                    co_read.end());
+                if (ms_since(shown) >= 500.0) {
+                    on_progress(cur_i, n, ms_since(t0), false);
+                    shown = Clock::now();
+                }
+                if (!ephemeral) maybe_shrink_host_ram(false);
+                if (engine.rebalance_memory(/*allow_grow=*/false, /*mid_gen=*/true)) {
+                    sync_policy_all_cached();
+                    if (on_cache_change && *on_cache_change) (*on_cache_change)();
+                }
+                if (!co_read.empty() && (stop.load() || g_sig_quit != 0)) {
+                    co_read.clear();
+                    co_done = false;
+                    return false;
+                }
+                if (between && !co_read.empty()) {
+                    engine.sync_stream("prefill_piece");
+                    if (!(*between)(cur_i)) {
+                        co_read.clear();
+                        co_done = false;
+                        return false;
+                    }
+                }
+            }
+            co_done = true;
+            return true;
+        };
         bool fused_last_done = false;
         bool bco_split_fired = false;
         bool bco_folded_done = false;
         if (r.resume == n && !co_read.empty() && !stop.load()) {
-            co_done = engine.read(ids.data(), 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
-            co_read.clear();
+            if (bco_multi_wave_gen) {
+                if (!drain_co_read_waves(ids.data(), r.resume)) {
+                    r.finish = "cancel";
+                }
+            } else {
+                co_done = engine.read(ids.data(), 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
+                co_read.clear();
+            }
         }
         for (int64_t i = r.resume; i < n;) {
             if (stop.load() || g_sig_quit != 0) {
@@ -1771,9 +1890,10 @@ struct Session {
                 kept.before(i, /*last=*/false);
                 (*on_bco_split)(i);
                 kept.split_mark_at(-1);
-                if (bco_fold_last_armed) {
-                    // Defensive fail-closed: split-stage followers must never arm final-token folding mid-read.
+                if (bco_fold_last_armed || bco_multi_wave_armed) {
+                    // Defensive fail-closed: split-stage followers must never arm folding or multi-wave mid-read.
                     bco_fold_last_armed = false;
+                    bco_multi_wave_armed = false;
                     co_read.clear();
                     co_done = false;
                 }
@@ -1796,9 +1916,7 @@ struct Session {
             const int64_t end_target = read_to_end ? n : (n - 1);
             const int64_t end_for_iter =
                 (bco_split_active && !bco_split_fired && i < bco_split_at) ? bco_split_at : end_target;
-            const int64_t most =
-                between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
-                        : INT64_MAX;
+            const int64_t most = compute_multi_wave_most();
             // How far the text from i runs: to the next picture's first row, or to end_for_iter (`bco_split_at` in
             // Stage 1 of a cold BCO split, else `end_target`).
             int64_t picture_at = n;
@@ -1814,7 +1932,26 @@ struct Session {
             // Make an uncached score perform the same two reads as prepare + resume.
             int64_t m = last ? 1 : stable && i < prefix_at ? std::min(room, prefix_at - i)
                              : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            if (text && !last && !co_read.empty()) {
+            strata::poly::BcoWaveSlice wave_slice{};
+            std::vector<Engine::CoRead> wave_co;
+            const bool multi_wave_step = bco_multi_wave_gen && text && !last && !co_read.empty();
+            if (multi_wave_step) {
+                const int64_t lead_rem_for_iter = std::min<int64_t>(m, end_for_iter - i);
+                const int64_t wave_budget =
+                    std::max<int64_t>(1, std::min<int64_t>((int64_t) engine.max_read(), most));
+                std::vector<int64_t> co_rems(co_read.size());
+                for (size_t j = 0; j < co_read.size(); ++j) co_rems[j] = co_read[j].n;
+                wave_slice = strata::poly::plan_bco_wave_slice(
+                    lead_rem_for_iter, co_rems, wave_budget, m, engine.bco_wave_align());
+                m = wave_slice.lead_n;
+                wave_co.reserve(co_read.size());
+                for (size_t j = 0; j < co_read.size(); ++j) {
+                    if (wave_slice.co_n[j] > 0) {
+                        wave_co.push_back(
+                            {co_read[j].seq, co_read[j].tokens, (int) wave_slice.co_n[j], co_read[j].start_pos});
+                    }
+                }
+            } else if (text && !last && !co_read.empty()) {
                 int64_t co_sum = 0;
                 for (const auto& cr : co_read) co_sum += cr.n;
                 const int64_t max_lead = std::max<int64_t>(0, (int64_t) engine.max_read() - co_sum);
@@ -1861,35 +1998,61 @@ struct Session {
                 // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
                 const bool with_co = !co_read.empty();
                 const bool do_bco_fold = (fold_action == strata::poly::BcoFoldChunkAction::fold_execute);
+                const Engine::CoRead* const read_co_ptr =
+                    multi_wave_step ? (wave_co.empty() ? nullptr : wave_co.data())
+                                    : (with_co ? co_read.data() : nullptr);
+                const int read_co_cnt = multi_wave_step ? (int) wave_co.size() : (int) co_read.size();
                 if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                 with_co ? co_read.data() : nullptr, (int) co_read.size(),
-                                 piece_ends_prompt, do_bco_fold)) {
+                                 read_co_ptr, read_co_cnt, piece_ends_prompt, do_bco_fold)) {
                     co_read.clear();
                     co_done = false;
                     kept.rewind();
                     r.finish = "cancel";
                     break;
                 }
-                if (do_bco_fold) {
-                    const size_t nv = (size_t) engine.n_vocab();
-                    lead_folded_logits = bco_logits_pool.acquire_copy(engine.logits_of(0), nv);
-                    co_folded_logits.resize(co_read.size());
+                if (multi_wave_step) {
+                    for (const Engine::CoRead& wc : wave_co) bco_piece_extra_toks += wc.n;
                     for (size_t j = 0; j < co_read.size(); ++j) {
-                        co_folded_logits[j] = bco_logits_pool.acquire_copy(engine.logits_of(1 + (int) j), nv);
+                        const int64_t take = wave_slice.co_n[j];
+                        if (take <= 0) continue;
+                        co_read[j].tokens += take;
+                        co_read[j].start_pos += take;
+                        co_read[j].n -= (int) take;
                     }
-                    bco_folded_done = true;
-                    r.bco_folded_logits = true;
+                    co_read.erase(
+                        std::remove_if(co_read.begin(), co_read.end(),
+                                       [](const Engine::CoRead& cr) { return cr.n <= 0; }),
+                        co_read.end());
+                    if (co_read.empty()) co_done = true;
+                } else {
+                    if (do_bco_fold) {
+                        const size_t nv = (size_t) engine.n_vocab();
+                        lead_folded_logits = bco_logits_pool.acquire_copy(engine.logits_of(0), nv);
+                        co_folded_logits.resize(co_read.size());
+                        for (size_t j = 0; j < co_read.size(); ++j) {
+                            co_folded_logits[j] = bco_logits_pool.acquire_copy(engine.logits_of(1 + (int) j), nv);
+                        }
+                        bco_folded_done = true;
+                        r.bco_folded_logits = true;
+                    }
+                    if (with_co) co_done = true;
+                    co_read.clear();
                 }
-                if (with_co) co_done = true;
-                co_read.clear();
                 if (piece_ends_prompt) fused_last_done = true;
             } else {
                 // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
                 // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
                 if (last && !co_read.empty()) {
-                    co_done =
-                        engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
-                    co_read.clear();
+                    if (bco_multi_wave_gen) {
+                        if (!drain_co_read_waves(ids.data() + i, i)) {
+                            r.finish = "cancel";
+                            break;
+                        }
+                    } else {
+                        co_done =
+                            engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
+                        co_read.clear();
+                    }
                 }
                 if (last && defer_first_token && co_done && !stop.load() && !pictures_any && !prefill_only &&
                     n > r.resume && max_new == 1) {
@@ -1908,7 +2071,8 @@ struct Session {
             // `(*between)(i)` so PP/TTRACE report true GPU piece latency, active decode bursts see
             // real prefill time (piece_ms) without absorbing queued prefill in their first step(),
             // and batched prefills don't enqueue back-to-back GPU pieces ahead of BYIELD.
-            const bool more_prefill = i < end_target || (bco_split_active && !bco_split_fired);
+            const bool more_prefill =
+                i < end_target || (bco_split_active && !bco_split_fired) || (bco_multi_wave_gen && !co_read.empty());
             if (between && more_prefill) engine.sync_stream("prefill_piece");
             if (ms_since(shown) >= 500.0 || last || piece_ends_prompt || bco_folded_done ||
                 (prefill_commit_end && i == n)) {
@@ -1921,10 +2085,18 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
             if (stop.load() || g_sig_quit != 0) {
+                if (!co_read.empty()) {
+                    co_read.clear();
+                    co_done = false;
+                }
                 r.finish = "cancel";
                 break;
             }
             if (between && more_prefill && !(*between)(i)) {
+                if (!co_read.empty()) {
+                    co_read.clear();
+                    co_done = false;
+                }
                 r.gave_way = i;
                 r.finish = "cancel";
                 break;
@@ -8235,7 +8407,9 @@ int serve(Session& ss) {
         if (piece_was_no_preempt && std::isfinite(piece_ms) && piece_ms > 0.0) {
             req_no_preempt_ms += piece_ms;
         }
-        const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at);
+        const int64_t extra_co = ss.bco_piece_extra_toks;
+        ss.bco_piece_extra_toks = 0;
+        const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at) + extra_co;
         const int64_t done_total = std::max<int64_t>(0, at - resume);
         if (writing() && !piece_was_no_preempt) {
             ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached);
@@ -9216,6 +9390,8 @@ int serve(Session& ss) {
         std::vector<std::vector<float>> fused_co_logits;
         const auto release_unused_bco = [&]() {
             ss.bco_fold_last_armed = false;
+            ss.bco_multi_wave_armed = false;
+            ss.bco_piece_extra_toks = 0;
             ss.bco_logits_pool.recycle(ss.lead_folded_logits);
             ss.bco_logits_pool.recycle_all(ss.co_folded_logits);
             ss.bco_logits_pool.recycle_all(fused_co_logits);
@@ -9322,6 +9498,8 @@ int serve(Session& ss) {
                 ss.co_read.clear();
                 ss.co_done = false;
                 ss.bco_fold_last_armed = false;
+                ss.bco_multi_wave_armed = false;
+                ss.bco_piece_extra_toks = 0;
                 co_used.clear();
                 co_seqs.clear();
                 co_reused_prefix.clear();
@@ -9378,6 +9556,21 @@ int serve(Session& ss) {
                             fold_p.first_most = first_most;
                             fold_p.can_bco_read_with_logits = engine.can_bco_read_with_logits(2);
                             const bool bco_fold_active = strata::poly::bco_fold_last_eligible(fold_p);
+                            strata::poly::BcoMultiWaveAdmission mw_p{};
+                            mw_p.env_enabled = bco_multi_wave_enabled();
+                            mw_p.bco_fold_active = bco_fold_active;
+                            mw_p.is_split_stage = is_split_stage;
+                            mw_p.cold_prefix_split = bco_cold_prefix_split_enabled();
+                            mw_p.basinkv_paged = engine.basinkv_paged();
+                            mw_p.has_pictures = !pictures.at.empty();
+                            mw_p.prefill_only = req_prefill_only;
+                            mw_p.ephemeral = req_ephemeral;
+                            mw_p.no_preempt = req_no_preempt;
+                            const bool bco_multi_wave_active = strata::poly::bco_multi_wave_admissible(mw_p);
+                            const int64_t co_row_budget =
+                                bco_multi_wave_active
+                                    ? strata::poly::bco_multi_wave_max_total_rows(engine.max_read())
+                                    : (int64_t) engine.max_read();
                             const int64_t lead_rem = std::max<int64_t>(0, n - 1 - fork_pos);
                             const int64_t stage2_first_most = std::min<int64_t>(first_most, bco_split_planned_first_most);
                             const int64_t lead_first_m = bco_fold_active
@@ -9386,7 +9579,7 @@ int serve(Session& ss) {
                                        ? strata::poly::bco_stage2_lead_reserve(lead_rem, engine.max_read(),
                                                                                stage2_first_most)
                                        : std::min<int64_t>({lead_rem, (int64_t) engine.max_read(), first_most}));
-                            int64_t co_rows = lead_first_m;
+                            int64_t co_rows = bco_multi_wave_active ? lead_rem : lead_first_m;
                             struct PlannedCo {
                                 const CoReq* req = nullptr;
                                 int dst_seq = -1;
@@ -9448,7 +9641,7 @@ int serve(Session& ss) {
                                     const int64_t suffix_n = strata::poly::bco_follower_read_len(
                                         (int64_t) c.ids.size(), warm.reused, fold_this_co);
                                     const int64_t min_suffix = fold_this_co ? 1 : 0;
-                                    if (suffix_n < min_suffix || co_rows + suffix_n > engine.max_read()) continue;
+                                    if (suffix_n < min_suffix || co_rows + suffix_n > co_row_budget) continue;
                                     if (bco_fold_active && suffix_n > 0 &&
                                         !engine.can_bco_read_with_logits(1 + planned_co_read_n + 1))
                                         continue;
@@ -9461,7 +9654,7 @@ int serve(Session& ss) {
                                     if (acquired.gpu_seq < 0 || acquired.reused <= 0) continue;
                                     const int64_t actual_suffix_n = strata::poly::bco_follower_read_len(
                                         (int64_t) c.ids.size(), acquired.reused, fold_this_co);
-                                    if (actual_suffix_n < min_suffix || co_rows + actual_suffix_n > engine.max_read() ||
+                                    if (actual_suffix_n < min_suffix || co_rows + actual_suffix_n > co_row_budget ||
                                         (bco_fold_active && actual_suffix_n > 0 &&
                                          !engine.can_bco_read_with_logits(1 + planned_co_read_n + 1))) {
                                         reset_slot(slots[(size_t) c.slot]);
@@ -9509,7 +9702,7 @@ int serve(Session& ss) {
                                             bco_fold_active, /*prefix_restore=*/true);
                                         const int64_t suffix_n = strata::poly::bco_follower_read_len(
                                             (int64_t) c.ids.size(), pfx.reused, fold_pfx);
-                                        if (suffix_n >= 0 && co_rows + suffix_n <= engine.max_read() &&
+                                        if (suffix_n >= 0 && co_rows + suffix_n <= co_row_budget &&
                                             (!bco_fold_active || suffix_n == 0 ||
                                              engine.can_bco_read_with_logits(1 + planned_co_read_n + 1))) {
                                             const int dst_seq = alloc_bco_seq(c);
@@ -9559,7 +9752,7 @@ int serve(Session& ss) {
                                                 (int64_t) c.ids.size(), restored, fold_pfx);
                                             if (restored > 0 && (!can_fork || restored > fork_pos) &&
                                                 actual_suffix_n >= 0 &&
-                                                co_rows + actual_suffix_n <= engine.max_read() &&
+                                                co_rows + actual_suffix_n <= co_row_budget &&
                                                 (!bco_fold_active || actual_suffix_n == 0 ||
                                                  engine.can_bco_read_with_logits(1 + planned_co_read_n + 1))) {
                                                 co_rows += actual_suffix_n;
@@ -9578,7 +9771,7 @@ int serve(Session& ss) {
                                     const int64_t suffix_n = strata::poly::bco_follower_read_len(
                                         (int64_t) c.ids.size(), fork_pos, fold_this_co);
                                     if ((fold_this_co && suffix_n < 1) || (!fold_this_co && suffix_n < 0) ||
-                                        co_rows + suffix_n > engine.max_read())
+                                        co_rows + suffix_n > co_row_budget)
                                         return;
                                     if (bco_fold_active && suffix_n > 0 &&
                                         !engine.can_bco_read_with_logits(1 + planned_co_read_n + 1))
@@ -9598,7 +9791,7 @@ int serve(Session& ss) {
                                         bco_fold_active, /*prefix_restore=*/false);
                                     const int64_t full_n = strata::poly::bco_follower_read_len(
                                         (int64_t) c.ids.size(), 0, fold_this_co);
-                                    if (full_n < 1 || co_rows + full_n > engine.max_read()) return;
+                                    if (full_n < 1 || co_rows + full_n > co_row_budget) return;
                                     if (bco_fold_active &&
                                         !engine.can_bco_read_with_logits(1 + planned_co_read_n + 1))
                                         return;
@@ -9675,6 +9868,7 @@ int serve(Session& ss) {
                                 co_folded_read_idx.clear();
                                 ss.bco_fold_last_armed = false;
                             }
+                            ss.bco_multi_wave_armed = bco_multi_wave_active && !ss.co_read.empty();
                             if (!co_used.empty() && ss.co_read.empty()) ss.co_done = true;
                             planned_cleanup.active = false;
                             bind_cur();
@@ -10041,6 +10235,8 @@ int serve(Session& ss) {
                     on_bco_split ? &on_bco_split : nullptr);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
+                ss.bco_multi_wave_armed = false;
+                ss.bco_piece_extra_toks = 0;
                 if (!co_ok) release_unused_bco();
                 if (r.ephemeral_refused) {
                     pictures.release_views();

@@ -181,6 +181,52 @@ void test_flag_parser() {
     check(parse_cuda_agg_async_stage_env("Yes"), "async_stage 'Yes' -> true");
     check(parse_cuda_agg_async_stage_env("yes"), "async_stage 'yes' -> true");
 
+    // STRATA_POLY_CUDA_AGG_BCO strict ASCII case-insensitive parser + runtime env helper (default OFF)
+    using strata::poly::cuda_agg_bco_enabled;
+    using strata::poly::parse_cuda_agg_bco_env;
+    static_assert(!parse_cuda_agg_bco_env(nullptr), "cuda_agg_bco nullptr constexpr false");
+    static_assert(!parse_cuda_agg_bco_env("0"), "cuda_agg_bco '0' constexpr false");
+    static_assert(parse_cuda_agg_bco_env("1"), "cuda_agg_bco '1' constexpr true");
+    check(!parse_cuda_agg_bco_env(nullptr), "cuda_agg_bco nullptr -> false");
+    check(!parse_cuda_agg_bco_env(""), "cuda_agg_bco empty -> false");
+    check(!parse_cuda_agg_bco_env("0"), "cuda_agg_bco '0' -> false");
+    check(!parse_cuda_agg_bco_env("false"), "cuda_agg_bco 'false' -> false");
+    check(!parse_cuda_agg_bco_env("off"), "cuda_agg_bco 'off' -> false");
+    check(!parse_cuda_agg_bco_env("no"), "cuda_agg_bco 'no' -> false");
+    check(!parse_cuda_agg_bco_env("2"), "cuda_agg_bco '2' -> false");
+    check(!parse_cuda_agg_bco_env(" 1"), "cuda_agg_bco ' 1' -> false");
+    check(!parse_cuda_agg_bco_env("1 "), "cuda_agg_bco '1 ' -> false");
+    check(parse_cuda_agg_bco_env("1"), "cuda_agg_bco '1' -> true");
+    check(parse_cuda_agg_bco_env("true"), "cuda_agg_bco 'true' -> true");
+    check(parse_cuda_agg_bco_env("TRUE"), "cuda_agg_bco 'TRUE' -> true");
+    check(parse_cuda_agg_bco_env("on"), "cuda_agg_bco 'on' -> true");
+    check(parse_cuda_agg_bco_env("ON"), "cuda_agg_bco 'ON' -> true");
+    check(parse_cuda_agg_bco_env("yes"), "cuda_agg_bco 'yes' -> true");
+    check(parse_cuda_agg_bco_env("Yes"), "cuda_agg_bco 'Yes' -> true");
+
+    // Construct env key indirectly so tools/settings_register.py attributes only cuda_moe_agg.hpp.
+    const std::string bco_key = std::string("STRATA_POLY_") + "CUDA_AGG_BCO";
+    const auto set_bco_env = [&](const char* v) -> bool {
+#ifdef _WIN32
+        return _putenv_s(bco_key.c_str(), v ? v : "") == 0;
+#else
+        return v ? (setenv(bco_key.c_str(), v, 1) == 0) : (unsetenv(bco_key.c_str()) == 0);
+#endif
+    };
+    const char* orig_bco_raw = std::getenv(bco_key.c_str());
+    const bool had_orig_bco = (orig_bco_raw != nullptr);
+    const std::string orig_bco_val = had_orig_bco ? std::string(orig_bco_raw) : std::string();
+    check(set_bco_env(nullptr) && !cuda_agg_bco_enabled(), "cuda_agg_bco unset -> false (default OFF)");
+    check(set_bco_env("") && !cuda_agg_bco_enabled(), "cuda_agg_bco '' -> false");
+    check(set_bco_env("0") && !cuda_agg_bco_enabled(), "cuda_agg_bco '0' -> false");
+    check(set_bco_env("off") && !cuda_agg_bco_enabled(), "cuda_agg_bco 'off' -> false");
+    check(set_bco_env("1") && (cuda_agg_bco_enabled() == kExpectCudaHipBcast),
+          "cuda_agg_bco '1' -> true on CUDA/HIP, false on Metal/SYCL");
+    check(set_bco_env("TRUE") && (cuda_agg_bco_enabled() == kExpectCudaHipBcast),
+          "cuda_agg_bco 'TRUE' -> true on CUDA/HIP, false on Metal/SYCL");
+    check(set_bco_env("0") && !cuda_agg_bco_enabled(), "cuda_agg_bco reset '0' -> false");
+    (void) set_bco_env(had_orig_bco ? orig_bco_val.c_str() : nullptr);
+
     // RingStagePipe async lookahead gate: all 8 combinations of (eligible, pending, in_flight < cap)
     check(cuda_agg_ring_can_kick_async(true, false, 0, 2), "can_kick: eligible & idle & 0<2 -> true");
     check(cuda_agg_ring_can_kick_async(true, false, 1, 2), "can_kick: eligible & idle & 1<2 -> true");
@@ -676,6 +722,46 @@ void test_balanced_window_partitioning() {
             mx_p = std::max(mx_p, w.p1 - w.p0);
         }
         check(mn_p == 3 && mx_p == 4, "13x512 max_packs=4 balanced 3..4 packs per window");
+    }
+
+    // Multi-sequence BCO locality cases @ max_window=17408:
+    // - 2x8K (8 + 8 = 16 packs of 1024 -> 16384 <= 17408) shares 1 single window across both sequences.
+    // - 2x32K Wave 1 (17 + 17 = 34 packs of 1024 -> 34816) splits cleanly at [0, 17) and [17, 34).
+    // - 2x32K Wave 2 (16x1024+164 + 16x1024+263 = 33195) splits cleanly at [0, 17) and [17, 34).
+    // - 2x10K (10 + 10 = 20 packs of 1024 -> 20480) splits cleanly at [0, 10) and [10, 20).
+    {
+        const int max_p = std::max(kCudaAggMaxPacksPerWin, (17408 + 255) / 256);
+        {
+            std::vector<int> pm(16, 1024);
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x8K @ 17408 -> 1 shared window");
+            check(wins.size() == 1 && wins[0].p0 == 0 && wins[0].p1 == 16 && wins[0].tokens == 16384,
+                  "BCO 2x8K @ 17408 fits in 1 shared window");
+        }
+        {
+            std::vector<int> pm(34, 1024);
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x32K Wave 1 (17+17) @ 17408 -> 2 windows");
+            check(wins.size() == 2 && wins[0].p0 == 0 && wins[0].p1 == 17 && wins[0].tokens == 17408 &&
+                      wins[1].p0 == 17 && wins[1].p1 == 34 && wins[1].tokens == 17408,
+                  "BCO 2x32K Wave 1 splits cleanly on exact seq boundary [0,17) and [17,34)");
+        }
+        {
+            std::vector<int> pm;
+            pm.insert(pm.end(), 16, 1024);
+            pm.push_back(164);  // seq 0: 16548
+            pm.insert(pm.end(), 16, 1024);
+            pm.push_back(263);  // seq 1: 16647
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x32K Wave 2 @ 17408 -> 2 windows");
+            check(wins.size() == 2 && wins[0].p0 == 0 && wins[0].p1 == 17 && wins[0].tokens == 16548 &&
+                      wins[1].p0 == 17 && wins[1].p1 == 34 && wins[1].tokens == 16647,
+                  "BCO 2x32K Wave 2 splits cleanly on exact seq boundary [0,17) and [17,34)");
+        }
+        {
+            std::vector<int> pm(20, 1024);
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x10K (10+10) @ 17408 -> 2 windows");
+            check(wins.size() == 2 && wins[0].p0 == 0 && wins[0].p1 == 10 && wins[0].tokens == 10240 &&
+                      wins[1].p0 == 10 && wins[1].p1 == 20 && wins[1].tokens == 10240,
+                  "BCO 2x10K splits cleanly on exact seq boundary [0,10) and [10,20)");
+        }
     }
 
     // Zero-token packs edge cases

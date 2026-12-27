@@ -14,11 +14,17 @@ using strata::poly::bco_fold_last_eligible;
 using strata::poly::bco_fold_resolve_follower;
 using strata::poly::bco_follower_fold_allowed;
 using strata::poly::bco_follower_read_len;
+using strata::poly::bco_multi_wave_admissible;
+using strata::poly::bco_multi_wave_max_total_rows;
 using strata::poly::BcoFoldChunkAction;
 using strata::poly::BcoFoldChunkCheck;
 using strata::poly::BcoFoldLastPrereqs;
 using strata::poly::BcoFoldResolveKind;
 using strata::poly::BcoLogitsPool;
+using strata::poly::BcoMultiWaveAdmission;
+using strata::poly::BcoWaveSlice;
+using strata::poly::parse_bco_multi_wave_env;
+using strata::poly::plan_bco_wave_slice;
 
 namespace {
 
@@ -688,6 +694,378 @@ void test_prefix_restore_with_fold_last_accounting() {
     }
 }
 
+void test_bco_multi_wave_env_and_budget() {
+    // Compile-time constexpr checks.
+    static_assert(!parse_bco_multi_wave_env(nullptr));
+    static_assert(!parse_bco_multi_wave_env(""));
+    static_assert(!parse_bco_multi_wave_env("0"));
+    static_assert(parse_bco_multi_wave_env("1"));
+    static_assert(bco_multi_wave_max_total_rows(40960) == 163840);
+    static_assert(bco_multi_wave_max_total_rows(0) == 0);
+    static_assert(bco_multi_wave_max_total_rows(INT64_MAX, 4) == INT64_MAX);
+
+    // Strict ASCII case-insensitive bool parser (default OFF).
+    CHECK(!parse_bco_multi_wave_env(nullptr));
+    CHECK(!parse_bco_multi_wave_env(""));
+    CHECK(!parse_bco_multi_wave_env("0"));
+    CHECK(!parse_bco_multi_wave_env("false"));
+    CHECK(!parse_bco_multi_wave_env("FALSE"));
+    CHECK(!parse_bco_multi_wave_env("off"));
+    CHECK(!parse_bco_multi_wave_env("no"));
+    CHECK(!parse_bco_multi_wave_env("2"));
+    CHECK(!parse_bco_multi_wave_env(" 1"));
+    CHECK(!parse_bco_multi_wave_env("1 "));
+    CHECK(!parse_bco_multi_wave_env("true "));
+    CHECK(parse_bco_multi_wave_env("1"));
+    CHECK(parse_bco_multi_wave_env("true"));
+    CHECK(parse_bco_multi_wave_env("TRUE"));
+    CHECK(parse_bco_multi_wave_env("True"));
+    CHECK(parse_bco_multi_wave_env("on"));
+    CHECK(parse_bco_multi_wave_env("ON"));
+    CHECK(parse_bco_multi_wave_env("yes"));
+    CHECK(parse_bco_multi_wave_env("Yes"));
+    CHECK(parse_bco_multi_wave_env("YES"));
+
+    // Admission total-row budget + overflow safety.
+    CHECK(bco_multi_wave_max_total_rows(40960) == 163840);
+    CHECK(bco_multi_wave_max_total_rows(40960, 2) == 81920);
+    CHECK(bco_multi_wave_max_total_rows(8192, 4) == 32768);
+    CHECK(bco_multi_wave_max_total_rows(0, 4) == 0);
+    CHECK(bco_multi_wave_max_total_rows(-1024, 4) == 0);
+    CHECK(bco_multi_wave_max_total_rows(40960, 0) == 0);
+    CHECK(bco_multi_wave_max_total_rows(40960, -2) == 0);
+    CHECK(bco_multi_wave_max_total_rows(INT64_MAX, 4) == INT64_MAX);
+    CHECK(bco_multi_wave_max_total_rows(INT64_MAX / 2 + 1, 2) == INT64_MAX);
+    CHECK(bco_multi_wave_max_total_rows(INT64_MAX / 4, 4) == (INT64_MAX / 4) * 4);
+
+    // Unified multi-wave admission gate: constexpr + every single boolean blocker tested independently.
+    constexpr BcoMultiWaveAdmission kDefaultOff{};
+    static_assert(!bco_multi_wave_admissible(kDefaultOff));
+    constexpr BcoMultiWaveAdmission kValid{
+        /*env_enabled=*/true,
+        /*bco_fold_active=*/false,
+        /*is_split_stage=*/false,
+        /*cold_prefix_split=*/false,
+        /*basinkv_paged=*/false,
+        /*has_pictures=*/false,
+        /*prefill_only=*/false,
+        /*ephemeral=*/false,
+        /*no_preempt=*/false,
+    };
+    static_assert(bco_multi_wave_admissible(kValid));
+    CHECK(bco_multi_wave_admissible(kValid));
+    {
+        auto p = kValid;
+        p.env_enabled = false;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.bco_fold_active = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.is_split_stage = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.cold_prefix_split = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.basinkv_paged = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.has_pictures = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.prefill_only = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.ephemeral = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+    {
+        auto p = kValid;
+        p.no_preempt = true;
+        CHECK(!bco_multi_wave_admissible(p));
+    }
+}
+
+void test_plan_bco_wave_slice() {
+    auto check_invariants = [](const BcoWaveSlice& s, int64_t lead_rem, const std::vector<int64_t>& co_rems,
+                               int64_t max_read, int64_t lead_cap) {
+        CHECK(s.co_n.size() == co_rems.size());
+        const int64_t eff_lead = (lead_rem > 0 && lead_cap > 0) ? std::min(lead_rem, lead_cap) : 0;
+        CHECK(s.lead_n >= 0 && s.lead_n <= eff_lead);
+        int64_t total = s.lead_n;
+        bool any_co_rem = false;
+        for (size_t j = 0; j < co_rems.size(); ++j) {
+            const int64_t r = std::max<int64_t>(0, co_rems[j]);
+            if (r > 0) any_co_rem = true;
+            CHECK(s.co_n[j] >= 0 && s.co_n[j] <= r);
+            CHECK(s.co_n[j] <= max_read - total);
+            total += s.co_n[j];
+        }
+        CHECK(total <= std::max<int64_t>(0, max_read));
+        if (max_read >= 1 && eff_lead > 0) CHECK(s.lead_n >= 1);
+        if (max_read >= 1 && eff_lead == 0 && any_co_rem) CHECK(total >= 1);
+    };
+
+    // 1. Single-wave fit (e.g. 2x8K <= 40,960): identical to single-wave BCO.
+    {
+        const std::vector<int64_t> co = {8192};
+        const BcoWaveSlice s = plan_bco_wave_slice(8192, co, 40960, 8192, 17408);
+        check_invariants(s, 8192, co, 40960, 8192);
+        CHECK(s.lead_n == 8192 && s.co_n[0] == 8192);
+    }
+
+    // 2. 2x32K (33,956 + 34,055) @ max_read=40,960, win_align=17,408: exact aligned 2-wave plan!
+    {
+        int64_t lrem = 33956;
+        std::vector<int64_t> crems = {34055};
+        const BcoWaveSlice w1 = plan_bco_wave_slice(lrem, crems, 40960, lrem, 17408);
+        check_invariants(w1, lrem, crems, 40960, lrem);
+        CHECK(w1.lead_n == 17408 && w1.co_n[0] == 17408);
+        lrem -= w1.lead_n;
+        crems[0] -= w1.co_n[0];
+        CHECK(lrem == 16548 && crems[0] == 16647);
+
+        const BcoWaveSlice w2 = plan_bco_wave_slice(lrem, crems, 40960, lrem, 17408);
+        check_invariants(w2, lrem, crems, 40960, lrem);
+        CHECK(w2.lead_n == 16548 && w2.co_n[0] == 16647);
+        lrem -= w2.lead_n;
+        crems[0] -= w2.co_n[0];
+        CHECK(lrem == 0 && crems[0] == 0);
+    }
+
+    // 3. Asymmetric 8K + 32K (8192 + 32768 == 40960 -> 1 wave; 9000 + 34000 -> 2 clean waves).
+    {
+        const std::vector<int64_t> co = {32768};
+        const BcoWaveSlice s = plan_bco_wave_slice(8192, co, 40960, 8192, 17408);
+        check_invariants(s, 8192, co, 40960, 8192);
+        CHECK(s.lead_n == 8192 && s.co_n[0] == 32768);
+    }
+    {
+        int64_t lrem = 9000;
+        std::vector<int64_t> crems = {34000};
+        const BcoWaveSlice w1 = plan_bco_wave_slice(lrem, crems, 40960, lrem, 17408);
+        check_invariants(w1, lrem, crems, 40960, lrem);
+        CHECK(w1.lead_n == 9000 && w1.co_n[0] == 17408);
+        lrem -= w1.lead_n;
+        crems[0] -= w1.co_n[0];
+        // Drain remaining follower cleanly with lead_rem == 0.
+        const BcoWaveSlice w2 = plan_bco_wave_slice(lrem, crems, 40960, 0, 17408);
+        check_invariants(w2, lrem, crems, 40960, 0);
+        CHECK(w2.lead_n == 0 && w2.co_n[0] == 16592);
+    }
+    // Asymmetric 4K + 34K + 34K finishes in 2 aligned waves via top-up to win_align=17408.
+    {
+        int64_t lrem = 4096;
+        std::vector<int64_t> crems = {34000, 34000};
+        const BcoWaveSlice w1 = plan_bco_wave_slice(lrem, crems, 40960, lrem, 17408);
+        check_invariants(w1, lrem, crems, 40960, lrem);
+        CHECK(w1.lead_n == 4096 && w1.co_n[0] == 17408 && w1.co_n[1] == 17408);
+        lrem -= w1.lead_n;
+        crems[0] -= w1.co_n[0];
+        crems[1] -= w1.co_n[1];
+        const BcoWaveSlice w2 = plan_bco_wave_slice(lrem, crems, 40960, 0, 17408);
+        check_invariants(w2, lrem, crems, 40960, 0);
+        CHECK(w2.lead_n == 0 && w2.co_n[0] == 16592 && w2.co_n[1] == 16592);
+    }
+
+    // 4. 4x32K (33,956 + 34,055 + 33,800 + 34,100) @ max_read=40,960 -> exact 4 waves!
+    {
+        int64_t lrem = 33956;
+        std::vector<int64_t> crems = {34055, 33800, 34100};
+        int waves = 0;
+        while (lrem > 0 || crems[0] > 0 || crems[1] > 0 || crems[2] > 0) {
+            const BcoWaveSlice s = plan_bco_wave_slice(lrem, crems, 40960, lrem, 17408);
+            check_invariants(s, lrem, crems, 40960, lrem);
+            if (waves < 3) {
+                CHECK(s.lead_n == 10240 && s.co_n[0] == 10240 && s.co_n[1] == 10240 && s.co_n[2] == 10240);
+            }
+            lrem -= s.lead_n;
+            for (size_t j = 0; j < crems.size(); ++j) crems[j] -= s.co_n[j];
+            ++waves;
+            CHECK(waves <= 8);
+        }
+        CHECK(waves == 4 && lrem == 0 && crems[0] == 0 && crems[1] == 0 && crems[2] == 0);
+    }
+
+    // 5. lead_rem == 0 multi-wave drain (e.g. r.resume == n with 2x32K followers).
+    {
+        std::vector<int64_t> crems = {34055, 34055};
+        const BcoWaveSlice w1 = plan_bco_wave_slice(0, crems, 40960, 0, 17408);
+        check_invariants(w1, 0, crems, 40960, 0);
+        CHECK(w1.lead_n == 0 && w1.co_n[0] == 17408 && w1.co_n[1] == 17408);
+        crems[0] -= w1.co_n[0];
+        crems[1] -= w1.co_n[1];
+        const BcoWaveSlice w2 = plan_bco_wave_slice(0, crems, 40960, 0, 17408);
+        check_invariants(w2, 0, crems, 40960, 0);
+        CHECK(w2.lead_n == 0 && w2.co_n[0] == 16647 && w2.co_n[1] == 16647);
+    }
+
+    // 6. lead_cap clamping & active-decode ITL wave_budget == min(max_read, most) bounding:
+    //    even when lead_cap + co_rem <= engine.max_read() (e.g. 4096 + 34055 <= 40960), passing
+    //    wave_budget = min(max_read, most) keeps lead_n + sum(co_n) <= most on both lead+co and drain waves.
+    {
+        const std::vector<int64_t> crems = {34055, 34055};
+        const BcoWaveSlice s = plan_bco_wave_slice(33956, crems, 40960, /*lead_cap=*/1024, 17408);
+        check_invariants(s, 33956, crems, 40960, 1024);
+        CHECK(s.lead_n <= 1024 && s.lead_n >= 1);
+        CHECK(s.lead_n + s.co_n[0] + s.co_n[1] <= 40960);
+    }
+    for (int64_t most : {int64_t{4096}, int64_t{512}}) {
+        const int64_t wave_budget = std::max<int64_t>(1, std::min<int64_t>(40960, most));
+        const std::vector<int64_t> crems = {34055};
+        // Note: most + 34055 <= 40960 would have triggered single-wave fit if engine.max_read() were passed!
+        const BcoWaveSlice s = plan_bco_wave_slice(most, crems, wave_budget, most, 17408);
+        check_invariants(s, most, crems, wave_budget, most);
+        CHECK(s.lead_n >= 1 && s.co_n[0] >= 1);
+        CHECK(s.lead_n + s.co_n[0] <= most);
+
+        // Drain wave under the same active-decode budget.
+        const BcoWaveSlice d = plan_bco_wave_slice(0, crems, wave_budget, 0, 17408);
+        check_invariants(d, 0, crems, wave_budget, 0);
+        CHECK(d.lead_n == 0 && d.co_n[0] >= 1 && d.co_n[0] <= most);
+    }
+
+    // 7. Degenerate / boundary cases: tiny max_read < active, zero max_read, zero rems, INT64_MAX rems.
+    {
+        const std::vector<int64_t> crems = {10, 10, 10, 10};
+        const BcoWaveSlice s = plan_bco_wave_slice(10, crems, /*max_read=*/3, 10, 17408);
+        check_invariants(s, 10, crems, 3, 10);
+        CHECK(s.lead_n == 1 && s.co_n[0] == 1 && s.co_n[1] == 1 && s.co_n[2] == 0 && s.co_n[3] == 0);
+    }
+    {
+        const std::vector<int64_t> crems = {100, 200};
+        const BcoWaveSlice s = plan_bco_wave_slice(100, crems, /*max_read=*/0, 100, 17408);
+        CHECK(s.lead_n == 0 && s.co_n.size() == 2 && s.co_n[0] == 0 && s.co_n[1] == 0);
+    }
+    {
+        const std::vector<int64_t> crems = {0, -5};
+        const BcoWaveSlice s = plan_bco_wave_slice(0, crems, 40960, 0, 17408);
+        CHECK(s.lead_n == 0 && s.co_n[0] == 0 && s.co_n[1] == 0);
+    }
+    {
+        const std::vector<int64_t> crems = {INT64_MAX, INT64_MAX};
+        const BcoWaveSlice s = plan_bco_wave_slice(INT64_MAX, crems, 40960, INT64_MAX, 17408);
+        check_invariants(s, INT64_MAX, crems, 40960, INT64_MAX);
+        CHECK(s.lead_n == 13312 && s.co_n[0] == 13312 && s.co_n[1] == 13312);
+    }
+
+    // 8. End-to-end multi-wave loop simulation verifying exact token order, zero double-feed,
+    //    checkpoint mark containment (at < m), and strict co_done==false on mid-wave cancel/BYIELD.
+    auto run_mw_sim = [&](int64_t lead_len, const std::vector<int64_t>& co_lens, int cancel_after_wave) {
+        std::vector<int32_t> lead_ids((size_t) lead_len);
+        for (int64_t i = 0; i < lead_len; ++i) lead_ids[(size_t) i] = (int32_t) (100000 + i);
+        std::vector<std::vector<int32_t>> co_ids(co_lens.size());
+        struct CoState {
+            size_t idx;
+            const int32_t* tok;
+            int64_t n;
+            int64_t start_pos;
+        };
+        std::vector<CoState> co_read;
+        for (size_t j = 0; j < co_lens.size(); ++j) {
+            co_ids[j].resize((size_t) co_lens[j]);
+            for (int64_t k = 0; k < co_lens[j]; ++k) co_ids[j][(size_t) k] = (int32_t) ((j + 2) * 100000 + k);
+            co_read.push_back({j, co_ids[j].data(), co_lens[j] - 1, 0});
+        }
+        std::vector<int32_t> lead_fed;
+        std::vector<std::vector<int32_t>> co_fed(co_lens.size());
+        bool co_done = false;
+        bool cancelled = false;
+        int wave_count = 0;
+        constexpr int64_t kMaxRead = 40960;
+        constexpr int64_t kWinAlign = 17408;
+
+        for (int64_t i = 0; i < lead_len;) {
+            const bool last = (i == lead_len - 1);
+            if (!last) {
+                int64_t m = std::min<int64_t>(lead_len - 1 - i, kMaxRead);
+                BcoWaveSlice sl{};
+                if (!co_read.empty()) {
+                    std::vector<int64_t> rems(co_read.size());
+                    for (size_t j = 0; j < co_read.size(); ++j) rems[j] = co_read[j].n;
+                    sl = plan_bco_wave_slice(m, rems, kMaxRead, m, kWinAlign);
+                    m = sl.lead_n;
+                    // Verify checkpoint mark strictly inside (0, m) when m > 1.
+                    if (m > 1) {
+                        const int64_t mark_at = m / 2;
+                        CHECK(mark_at > 0 && mark_at < m);
+                    }
+                }
+                ++wave_count;
+                for (int64_t k = 0; k < m; ++k) lead_fed.push_back(lead_ids[(size_t) (i + k)]);
+                if (!co_read.empty()) {
+                    for (size_t j = 0; j < co_read.size(); ++j) {
+                        const int64_t take = sl.co_n[j];
+                        CHECK((int64_t) co_fed[co_read[j].idx].size() == co_read[j].start_pos);
+                        for (int64_t k = 0; k < take; ++k) co_fed[co_read[j].idx].push_back(co_read[j].tok[k]);
+                        co_read[j].tok += take;
+                        co_read[j].start_pos += take;
+                        co_read[j].n -= take;
+                    }
+                    co_read.erase(std::remove_if(co_read.begin(), co_read.end(),
+                                                 [](const CoState& c) { return c.n <= 0; }),
+                                  co_read.end());
+                    if (co_read.empty()) co_done = true;
+                }
+                i += m;
+                if (cancel_after_wave > 0 && wave_count == cancel_after_wave) {
+                    cancelled = true;
+                    break;
+                }
+            } else {
+                while (!co_read.empty()) {
+                    std::vector<int64_t> rems(co_read.size());
+                    for (size_t j = 0; j < co_read.size(); ++j) rems[j] = co_read[j].n;
+                    const BcoWaveSlice sl = plan_bco_wave_slice(0, rems, kMaxRead, 0, kWinAlign);
+                    for (size_t j = 0; j < co_read.size(); ++j) {
+                        const int64_t take = sl.co_n[j];
+                        for (int64_t k = 0; k < take; ++k) co_fed[co_read[j].idx].push_back(co_read[j].tok[k]);
+                        co_read[j].tok += take;
+                        co_read[j].start_pos += take;
+                        co_read[j].n -= take;
+                    }
+                    co_read.erase(std::remove_if(co_read.begin(), co_read.end(),
+                                                 [](const CoState& c) { return c.n <= 0; }),
+                                  co_read.end());
+                }
+                co_done = true;
+                lead_fed.push_back(lead_ids[(size_t) i]);
+                ++i;
+            }
+        }
+        if (!cancelled) {
+            CHECK(co_done);
+            CHECK(lead_fed == lead_ids);
+            for (size_t j = 0; j < co_lens.size(); ++j) {
+                CHECK((int64_t) co_fed[j].size() == co_lens[j] - 1);
+                CHECK(std::equal(co_fed[j].begin(), co_fed[j].end(), co_ids[j].begin()));
+            }
+        } else {
+            CHECK(!co_done);  // mid-wave cancel MUST leave co_done == false -> release_unused_bco()
+        }
+    };
+    run_mw_sim(33957, {34056}, /*cancel_after_wave=*/0);
+    run_mw_sim(33957, {34056}, /*cancel_after_wave=*/1);
+    run_mw_sim(9001, {34001}, /*cancel_after_wave=*/0);
+    run_mw_sim(33957, {34056, 33801, 34101}, /*cancel_after_wave=*/0);
+    run_mw_sim(33957, {34056, 33801, 34101}, /*cancel_after_wave=*/2);
+}
+
 }  // namespace
 
 int main() {
@@ -696,6 +1074,8 @@ int main() {
     test_logits_pool();
     test_chunk_loop_fail_closed_no_double_feed();
     test_prefix_restore_with_fold_last_accounting();
+    test_bco_multi_wave_env_and_budget();
+    test_plan_bco_wave_slice();
     if (failures != 0) {
         std::fprintf(stderr, "bco_fold_last_test: %d failure(s)\n", failures);
         return 1;
