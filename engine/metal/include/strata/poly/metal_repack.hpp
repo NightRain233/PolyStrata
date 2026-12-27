@@ -88,6 +88,8 @@ bool metal_planar_moe_n16_eligible(const void* ptr, int ggml_type, int64_t n_in,
 bool metal_planar_moe_n16_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
                                   bool is_split, bool big_ram_ok, bool moe_a10_ok, bool moe_mpp_a10_ok,
                                   bool has_sme_runner, bool warn = true) noexcept;
+bool metal_planar_moe_n16_repack_ready(int gu_type, int d_type) noexcept;
+bool metal_planar_moe_n16_needs_host_view(int ggml_type, int64_t n_in) noexcept;
 [[noreturn]] void metal_planar_moe_n16_abort_unsupported(const char* entry_point, const void* ptr) noexcept;
 void repack_q4_k_to_n16_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
                                     int64_t n_exp = 1, size_t exp_stride_bytes = 0);

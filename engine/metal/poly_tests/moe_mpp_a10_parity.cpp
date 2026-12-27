@@ -1080,9 +1080,10 @@ int test_compile_all_pipelines() {
                 ++bad;
             } else {
                 const uint32_t mt = g::metal::max_threads(pipe);
+                const uint32_t need = (std::string_view(kn) == "poly_a10_moe_plan_scan_v2_m32") ? 1024u : 256u;
                 std::printf("  %-42s: max_threads=%u\n", kn, mt);
-                if (mt < 256u) {
-                    std::printf("FAIL occupancy [%s]: max_threads=%u < 256\n", kn, mt);
+                if (mt < need) {
+                    std::printf("FAIL occupancy [%s]: max_threads=%u < %u\n", kn, mt, need);
                     ++bad;
                 }
             }
@@ -3241,6 +3242,77 @@ int test_planar_moe_n16_parity(g::Stream s) {
         ExpertPool pool_raw, pool_n16;
         pool_raw.init(pr.gu, pr.dn, 256, 2048, 512, /*distinct=*/8, pr.seed, false, false);
         pool_n16.init(pr.gu, pr.dn, 256, 2048, 512, /*distinct=*/8, pr.seed, false, true);
+
+        // 1a0. Short prompt / co-read n in {1, 5, 15}: raw planar_moe_n16=false MUST still reject n<16,
+        //      while planar_moe_n16=true MUST succeed in BOTH mode=2 and mode=4 (auto-fallback eff_mode=2)
+        //      with cos >= 0.99995 vs CPU FP32 ref, 0 NaN/Inf, and 0xFF OOB guard zones untouched.
+        for (int n : {1, 5, 15}) {
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, 256, 8, pr.seed + uint64_t(n) * 13ULL, ids, wts, /*include_invalid=*/(n == 5));
+            auto xn = rand_vec(size_t(n) * 2048ULL, 0.75f, pr.seed + uint64_t(n) * 23ULL);
+            const size_t fo_elems = size_t(n) * 2048ULL;
+            constexpr size_t kGuardFloats = 1024;
+            auto fo_init = rand_vec(fo_elems, 0.50f, pr.seed + uint64_t(n) * 37ULL);
+            std::vector<int> all_toks(static_cast<size_t>(n));
+            for (int t = 0; t < n; ++t) all_toks[size_t(t)] = t;
+            auto ref = pool_n16.cpu_ref_tokens(xn, ids, wts, fo_init, 8, 0.0f, true, all_toks);
+
+            Buffer d_xn(xn);
+            Buffer d_ids(ids.size() * sizeof(int32_t));
+            d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+            Buffer d_wts(wts);
+            Buffer d_fo_guarded((fo_elems + 2 * kGuardFloats) * sizeof(float));
+
+            for (int mode : {2, 4}) {
+                // Verify raw planar_moe_n16=false still rejects n < 16.
+                const bool ok_raw = md::moe_mpp_a10_run_mode(
+                    mode, pool_raw.d_table->as<const void*>(), pool_raw.gu_type, pool_raw.d_type,
+                    pool_raw.up_off, pool_raw.down_off, pool_raw.n_exp, 8, pool_raw.n_embd, pool_raw.n_ff,
+                    n, 0.0f, d_xn.as(), d_ids.as<int32_t>(), d_wts.as(),
+                    d_fo_guarded.as<float>() + kGuardFloats, s, nullptr, true, false, false, false);
+                if (ok_raw) {
+                    std::printf("FAIL planar_n16 %s short n=%d mode=%d: raw non-n16 unexpectedly accepted n<16\n",
+                                pr.name, n, mode);
+                    ++bad;
+                }
+                ck(g::memset_async(d_fo_guarded.ptr, 0xFF, (fo_elems + 2 * kGuardFloats) * sizeof(float), s));
+                float* fo_ptr = d_fo_guarded.as<float>() + kGuardFloats;
+                ck(g::memcpy_async(fo_ptr, fo_init.data(), fo_elems * sizeof(float), g::kHostToDevice, s));
+                ck(g::stream_synchronize(s));
+                const bool ok_n16 = md::moe_mpp_a10_run_mode(
+                    mode, pool_n16.d_table->as<const void*>(), pool_n16.gu_type, pool_n16.d_type,
+                    pool_n16.up_off, pool_n16.down_off, pool_n16.n_exp, 8, pool_n16.n_embd, pool_n16.n_ff,
+                    n, 0.0f, d_xn.as(), d_ids.as<int32_t>(), d_wts.as(),
+                    fo_ptr, s, nullptr, true, false, false, true);
+                if (!ok_n16) {
+                    std::printf("FAIL planar_n16 %s short n=%d mode=%d: run_mode returned false\n",
+                                pr.name, n, mode);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto full_u8 = d_fo_guarded.read<uint8_t>((fo_elems + 2 * kGuardFloats) * sizeof(float));
+                bool guard_ok = true;
+                for (size_t i = 0; i < kGuardFloats * 4; ++i) {
+                    if (full_u8[i] != 0xFF) { guard_ok = false; break; }
+                }
+                const size_t tail_off = (kGuardFloats + fo_elems) * 4;
+                for (size_t i = tail_off; i < full_u8.size() && guard_ok; ++i) {
+                    if (full_u8[i] != 0xFF) { guard_ok = false; break; }
+                }
+                if (!guard_ok) {
+                    std::printf("FAIL planar_n16 %s short n=%d mode=%d: 0xFF guard zone corrupted\n",
+                                pr.name, n, mode);
+                    ++bad;
+                }
+                std::vector<float> got(fo_elems);
+                std::memcpy(got.data(), full_u8.data() + kGuardFloats * 4, fo_elems * sizeof(float));
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "planar_n16 %s short n=%d mode=%d vs cpu_f32", pr.name, n, mode);
+                bad += check_metrics(measure_accuracy(got, ref), lbl, 0.99999, 5e-3);
+            }
+        }
 
         // 1a. Mode=2 decode adaptive sweep: n in {16, 32, 64, 96, 128, 192, 256, 454}
         //     Exercises ks/n32 GU (threshold 128), 2sg/4sg DN (threshold 64), and plan_fused_1tg_m32 (n_ent<=4096).

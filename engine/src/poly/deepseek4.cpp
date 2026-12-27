@@ -455,6 +455,13 @@ bool DeepSeek4::route_card(int il, int n, int32_t* ids, float* w) {
     return true;
 }
 
+bool DeepSeek4::supports_planar_moe_n16_routing() const {
+    for (const Block& B : blocks_) {
+        if (!B.by_token.empty()) return false;
+    }
+    return true;
+}
+
 // The shared expert.  It runs on the GPU while the host routes.
 void DeepSeek4::moe_shared(const Layer& L, int il, int n) {
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);

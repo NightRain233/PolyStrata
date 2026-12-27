@@ -183,6 +183,20 @@ bool metal_planar_moe_n16_allowed(bool metal_optimize, bool all_cached, bool has
                                   bool is_split, bool big_ram_ok, bool moe_a10_ok, bool moe_mpp_a10_ok,
                                   bool has_sme_runner, bool warn = true) noexcept;
 
+/// Pre-compile and validate all pure-MSL Tile*K_N16 repack + Q8_1 fallback pipelines for (gu_type, d_type).
+bool metal_planar_moe_n16_repack_ready(int gu_type, int d_type) noexcept;
+
+/// True when GPU in-place repack for (ggml_type, n_in) exceeds 32 KiB TGSM and requires host_view CPU fallback.
+bool metal_planar_moe_n16_needs_host_view(int ggml_type, int64_t n_in) noexcept;
+
+/// Expected PlanarPackFormat for a ggml_type in {12, 13, 14} (PlanarPackFormat::None otherwise).
+inline PlanarPackFormat planar_moe_n16_expected_format(int ggml_type) noexcept {
+    if (ggml_type == 12) return PlanarPackFormat::Q4_K_N16;
+    if (ggml_type == 13) return PlanarPackFormat::Q5_K_N16;
+    if (ggml_type == 14) return PlanarPackFormat::Q6_K_N16;
+    return PlanarPackFormat::None;
+}
+
 /// Hard abort invoked when any non-planar-aware dispatch entry receives a registered Tile*K_N16 tensor.
 [[noreturn]] void metal_planar_moe_n16_abort_unsupported(const char* entry_point, const void* ptr) noexcept;
 
@@ -200,11 +214,29 @@ void metal_planar_moe_n16_guard_table(const char* entry_point, int ggml_type,
                                       const void* const* table_dev, uint64_t offset,
                                       int n_entries = 1, const int32_t* ids_dev = nullptr) noexcept;
 
+/// Non-aborting inspection helper for Mmq::mul_at / moe_i8: scans `at_dev` (offsets relative to `w_base`, or raw
+/// 64-bit device pointers when `w_base == nullptr` on segmented slabs) and returns the first offending planar pointer.
+const void* metal_planar_moe_n16_find_in_at(const void* w_base, const int64_t* at_dev,
+                                            int n_entries, bool check_q6_n8 = false) noexcept;
+
+/// Hard abort if `at_dev` (with optional `w_base`) references any registered Tile*K_N16 (or Q6_K_N8 for type 14).
+void metal_planar_moe_n16_guard_at(const char* entry_point, int ggml_type,
+                                   const void* w_base, const int64_t* at_dev,
+                                   int n_entries) noexcept;
+
 /// Pure-MSL Tile*K_N16 routed MoE GEMV reading Q8_1 activations (native_mmvq_ids fallback for Q4_K/Q5_K/Q6_K).
 void planar_n16_ids_q8_1(int ggml_type, const void* const* table, const int32_t* ids, uint64_t offset,
                          const void* x_q8_1, size_t x_stride, int x_every,
                          float* y, size_t y_stride, int count, int ni, int no,
                          void* stream, bool fast_math = false);
+
+/// Pure-MSL Tile*K_N16 direct Q8_1 GEMV (native_mmvq fallback for Q4_K/Q5_K/Q6_K, no % 16 == 0).
+void planar_n16_mmvq(int ggml_type, const void* w_n16, const void* x_q8_1, float* y,
+                     int ni, int no, int n_rows, void* stream, bool fast_math = false);
+
+/// Pure-MSL Tile*K_N16 multi-slot Q8_1 GEMV (native_mmvq_slots fallback, count=1..8, no % 16 == 0).
+void planar_n16_mmvq_slots(int ggml_type, const kernels::MmvqSlots& a, int count, int ni, int no,
+                           void* stream, bool fast_math = false);
 
 /// Pre-allocate per-stream FP16 activation scratch for planar_q6_n8_gemm_f32[_indexed] before graph capture.
 /// Returns false (no throw) if the stream is capturing or allocation fails. Never called when head repack is off.

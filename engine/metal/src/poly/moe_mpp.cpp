@@ -700,10 +700,13 @@ bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p) {
     uint64_t active_dn = 0;
     for (int j = 0; j < p.m_sub; ++j) {
         if (p.h_gu_ptrs[j]) {
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(gate)", p.gu_type, p.h_gu_ptrs[j]);
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(up)", p.gu_type, p.h_gu_ptrs[j] + p.up_off);
             uniq_gu.push_back(p.h_gu_ptrs[j]);
             ++active_gu;
         }
         if (p.h_dn_ptrs[j]) {
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(down)", p.d_type, p.h_dn_ptrs[j] + p.down_off);
             uniq_dn.push_back(p.h_dn_ptrs[j] + p.down_off);
             ++active_dn;
         }

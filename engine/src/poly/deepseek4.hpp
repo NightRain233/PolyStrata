@@ -40,6 +40,7 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    bool supports_planar_moe_n16_routing() const override;
     void moe_shared(const Layer& L, int il, int n) override;
     int head_key(int il, int n) const override;
 

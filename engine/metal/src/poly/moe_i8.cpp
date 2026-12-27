@@ -4,6 +4,7 @@
 #include "hw_topo.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
+#include "repack.hpp"
 #include "launch.hpp"
 #include "strata/quant/types.hpp"
 
@@ -440,11 +441,23 @@ bool metal_moe_i8_gu(const MoeI8GuParams& p) {
     if (p.d_at && p.d_ptrs) return false;
     if (p.d_ptrs) {
         if (!p.h_ptrs) return false;
+        const size_t half_gu_b = (p.nr % 2 == 0) ? (size_t(p.nr / 2) * quant::row_bytes(p.type, p.nc)) : 0ULL;
         for (int j = 0; j < p.m_sub; ++j) {
-            if (p.h_slice_len[j] > 0 && p.h_ptrs[j] == nullptr) return false;
+            if (p.h_slice_len[j] > 0) {
+                if (p.h_ptrs[j] == nullptr) return false;
+                strata::poly::metal_planar_moe_n16_guard("metal_moe_i8_gu(gate)", p.type, p.h_ptrs[j]);
+                if (half_gu_b > 0) {
+                    strata::poly::metal_planar_moe_n16_guard("metal_moe_i8_gu(up)", p.type, p.h_ptrs[j] + half_gu_b);
+                }
+            }
         }
     } else if (!p.w_base) {
         return false;
+    } else {
+        strata::poly::metal_planar_moe_n16_guard("metal_moe_i8_gu", p.type, p.w_base);
+        if (p.d_at) {
+            strata::poly::metal_planar_moe_n16_guard_at("metal_moe_i8_gu(at)", p.type, p.w_base, p.d_at, p.m_sub);
+        }
     }
 
     const size_t kDqMax = dq_store_max_bytes();
@@ -536,10 +549,18 @@ bool metal_moe_i8_down(const MoeI8DownParams& p) {
     if (p.d_ptrs) {
         if (!p.h_ptrs) return false;
         for (int j = 0; j < p.m_sub; ++j) {
-            if (p.h_slice_len[j] > 0 && p.h_ptrs[j] == nullptr) return false;
+            if (p.h_slice_len[j] > 0) {
+                if (p.h_ptrs[j] == nullptr) return false;
+                strata::poly::metal_planar_moe_n16_guard("metal_moe_i8_down", p.type, p.h_ptrs[j]);
+            }
         }
     } else if (!p.w_base) {
         return false;
+    } else {
+        strata::poly::metal_planar_moe_n16_guard("metal_moe_i8_down", p.type, p.w_base);
+        if (p.d_at) {
+            strata::poly::metal_planar_moe_n16_guard_at("metal_moe_i8_down(at)", p.type, p.w_base, p.d_at, p.m_sub);
+        }
     }
 
     const size_t kDqMax = dq_store_max_bytes();

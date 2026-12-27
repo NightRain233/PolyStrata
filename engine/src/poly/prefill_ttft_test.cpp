@@ -6302,6 +6302,23 @@ int main() {
                 "require_all_a10 with planar_q6_n8: no A10 MoE layers disable agg -> false");
         require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, false, true, false, true),
                 "require_all_a10 with planar_q6_n8: zero MoE layers disable agg -> false");
+        // Unconditional agg ban when any MoE layer holds Tile*K_N16 weights (even mixed-quant or require_all_a10=false).
+        for (bool want_agg : {false, true}) {
+            for (bool req_all : {false, true}) {
+                for (bool saw : {false, true}) {
+                    for (bool all_a10 : {false, true}) {
+                        for (bool any_a10 : {false, true}) {
+                            for (bool any_q6 : {false, true}) {
+                                require(!Engine::prefer_metal_agg_over_mpp_layers(
+                                            want_agg, req_all, saw, all_a10, any_a10, any_q6,
+                                            /*any_planar_moe_n16=*/true),
+                                        "any_planar_moe_n16=true must disable Metal agg unconditionally");
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 9d. effective_metal_agg_window
         require(Engine::effective_metal_agg_window(8192, true, true, 64 * GiB, true, true) == 8192,
