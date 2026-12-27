@@ -567,6 +567,9 @@ bool metal_moe_a10_b64_run(const void* const* table, int gu_type, int d_type,
                            bool add_to_out, bool planar_q6_n8) {
     if (!metal_moe_a10_b64_enabled()) return false;
     if (!table || !xn || !ids || !d_wts || !fo) return false;
+    metal_planar_moe_n16_guard_table("metal_moe_a10_b64_run", gu_type, table, 0ULL, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_a10_b64_run", gu_type, table, up_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_a10_b64_run", d_type, table, down_off, n_expert, nullptr);
     if (!b64_type_tag(gu_type) || !b64_type_tag(d_type)) return false;
     if (n_expert < 1 || n_expert > 512 || n_used < 1 || n_tok < 1 || n_tok > 64) return false;
     const int64_t rr = int64_t(n_tok) * int64_t(n_used);

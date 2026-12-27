@@ -15,13 +15,22 @@ namespace strata::poly {
 /// Strictly allowlisted to pure linear GEMV kernels; never used for norms, activations, softmax, or GDN.
 bool metal_fast_math_enabled() noexcept;
 
-// ---- 16B-Aligned Planar TileQ8_0_K8 & TileQ6K_N8 Repack Library (0 Extra Bytes) ----
+// ---- 16B-Aligned Planar TileQ8_0_K8, TileQ6K_N8 & TileQ*K_N16 Repack Library (0 Extra Bytes) ----
 
 enum class PlanarPackFormat : uint8_t {
     None = 0,
     Q8_0_K8 = 2,
     Q6_K_N8 = 3,
+    Q4_K_N16 = 4,
+    Q5_K_N16 = 5,
+    Q6_K_N16 = 6,
 };
+
+inline bool is_planar_moe_n16_format(PlanarPackFormat fmt) noexcept {
+    return fmt == PlanarPackFormat::Q4_K_N16 ||
+           fmt == PlanarPackFormat::Q5_K_N16 ||
+           fmt == PlanarPackFormat::Q6_K_N16;
+}
 
 /// Alignment (16B) and shape (n_in >= 256, n_in % 256 == 0, n_out >= 1) eligibility checks.
 bool metal_planar_q8_k8_eligible(const void* ptr, int64_t n_in, int64_t n_out) noexcept;
@@ -154,6 +163,49 @@ void metal_planar_q6_n8_guard_table(const char* entry_point, int ggml_type,
                                     const void* const* table_dev, uint64_t offset,
                                     int n_entries = 1, const int32_t* ids_dev = nullptr) noexcept;
 
+// ---- STRATA_METAL_PLANAR_MOE_N16 (0 B In-Place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 Routed MoE) ----
+
+/// Strictly Default-OFF opt-in switch (STRATA_METAL_PLANAR_MOE_N16=1).
+/// Requires Apple10 + Metal 4 MPP backend + !metal_force_m3_enabled().
+bool metal_planar_moe_n16_enabled() noexcept;
+
+/// Pure env/override check for STRATA_METAL_PLANAR_MOE_N16 (for synthetic-topology policy tests).
+bool metal_planar_moe_n16_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_PLANAR_MOE_N16 (-1 = env default, 0 = off, 1 = on).
+void metal_planar_moe_n16_set_override(int v) noexcept;
+
+/// Alignment (16B), ggml_type in {12, 13, 14}, and shape (n_in >= 256, n_in % 256 == 0, n_out >= 16, n_out % 16 == 0).
+bool metal_planar_moe_n16_eligible(const void* ptr, int ggml_type, int64_t n_in, int64_t n_out) noexcept;
+
+/// Load-time gating & mutual exclusion for STRATA_METAL_PLANAR_MOE_N16.
+bool metal_planar_moe_n16_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
+                                  bool is_split, bool big_ram_ok, bool moe_a10_ok, bool moe_mpp_a10_ok,
+                                  bool has_sme_runner, bool warn = true) noexcept;
+
+/// Hard abort invoked when any non-planar-aware dispatch entry receives a registered Tile*K_N16 tensor.
+[[noreturn]] void metal_planar_moe_n16_abort_unsupported(const char* entry_point, const void* ptr) noexcept;
+
+inline void metal_planar_moe_n16_guard(const char* entry_point, int ggml_type, const void* ptr) noexcept {
+    if (__builtin_expect((ggml_type == 12 || ggml_type == 13 || ggml_type == 14) &&
+                         ptr != nullptr && metal_planar_pack_registry_active(), 0)) {
+        if (is_planar_moe_n16_format(metal_planar_pack_query(ptr))) {
+            metal_planar_moe_n16_abort_unsupported(entry_point, ptr);
+        }
+    }
+}
+
+/// Hard abort if a device slot pointer table points to a registered Tile*K_N16 matrix at `table[i] + offset`.
+void metal_planar_moe_n16_guard_table(const char* entry_point, int ggml_type,
+                                      const void* const* table_dev, uint64_t offset,
+                                      int n_entries = 1, const int32_t* ids_dev = nullptr) noexcept;
+
+/// Pure-MSL Tile*K_N16 routed MoE GEMV reading Q8_1 activations (native_mmvq_ids fallback for Q4_K/Q5_K/Q6_K).
+void planar_n16_ids_q8_1(int ggml_type, const void* const* table, const int32_t* ids, uint64_t offset,
+                         const void* x_q8_1, size_t x_stride, int x_every,
+                         float* y, size_t y_stride, int count, int ni, int no,
+                         void* stream, bool fast_math = false);
+
 /// Pre-allocate per-stream FP16 activation scratch for planar_q6_n8_gemm_f32[_indexed] before graph capture.
 /// Returns false (no throw) if the stream is capturing or allocation fails. Never called when head repack is off.
 bool metal_planar_q6_n8_ensure_f16_scratch(void* stream, size_t elems) noexcept;
@@ -185,14 +237,26 @@ void repack_q8_0_to_k8_cpu(const void* src_gguf, void* dst_k8, int64_t n_in, int
 void repack_q8_0_to_k8_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
 void repack_q6_k_to_n8_cpu(const void* src_gguf, void* dst_n8, int64_t n_in, int64_t n_out);
 void repack_q6_k_to_n8_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
+void repack_q4_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out);
+void repack_q4_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
+void repack_q5_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out);
+void repack_q5_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
+void repack_q6_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out);
+void repack_q6_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
 
 /// GPU in-place repacks (0 B extra VRAM; supports 2D and 3D strided expert tensors).
 /// Requires 16B-aligned `dev_ptr` and (when n_exp > 1 or non-zero) 16B-aligned `exp_stride_bytes`.
-/// For Q6_K_N8 with nb > 16 (n_in > 4096), synchronizes `stream` and falls back to CPU in-place repack.
+/// When stripe TGSM exceeds 32 KiB, synchronizes `stream` and falls back to CPU in-place repack.
 void repack_q8_0_to_k8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
 void repack_q6_k_to_n8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
+void repack_q4_k_to_n16_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
+                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
+void repack_q5_k_to_n16_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
+                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
+void repack_q6_k_to_n16_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
+                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
 
 /// 128-bit coalesced FP16 dequantization of TileQ8_0_K8 and TileQ6K_N8 [nr, nc] -> FP16 [nr, nc].
 void planar_q8_k8_dq_to_f16(const void* w_k8, void* dst_f16, int64_t nr, int64_t nc, void* stream);

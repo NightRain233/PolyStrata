@@ -1472,6 +1472,9 @@ const void* dq_to_half_cached_impl(const void* w, int type, int64_t nr, int64_t 
     if(type==14 && pack_fmt==poly::PlanarPackFormat::Q6_K_N8) {
         poly::metal_planar_q6_n8_abort_unsupported("dq_to_half_cached", w);
     }
+    if(poly::is_planar_moe_n16_format(pack_fmt)) {
+        poly::metal_planar_moe_n16_abort_unsupported("dq_to_half_cached", w);
+    }
     if(!mm_rows(nc) || (nc%16)!=0) return nullptr;
     if(uint64_t(nr) > uint64_t(kDqMax/2) / uint64_t(nc)) return nullptr;
     const size_t half_bytes=size_t(nr)*size_t(nc)*2;
@@ -2377,6 +2380,7 @@ void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int
         poly::planar_q6_n8_mmvq(w,x,y,ni,no,rows,s,poly::metal_fast_math_enabled());
         return;
     }
+    poly::metal_planar_moe_n16_guard("native_mmvq",type,w);
     QArgs a;a.p[0]=w;a.p[1]=x;a.p[2]=y;a.ni=ni;a.no=no;a.rows=rows;a.xstride=native_q8_1_bytes(ni);a.ystride=no;
     if(__builtin_expect(poly::metal_prof_any_active(),0)) {
         const uint64_t b=uint64_t(quant::row_bytes(type,ni))*no+native_q8_1_bytes(ni,rows)+4ULL*uint64_t(no)*rows;
@@ -2405,6 +2409,7 @@ bool native_mmvq_slots(int t,const MmvqSlots& a,int count,int ni,int no,void* s)
     if(!count) return true;
     for(int i=0;i<count;++i) {
         poly::metal_planar_q8_k8_guard("native_mmvq_slots",t,a.w[i]);
+        poly::metal_planar_moe_n16_guard("native_mmvq_slots",t,a.w[i]);
     }
     if(__builtin_expect(t==14 && poly::metal_planar_pack_registry_active(),0)) {
         int n_q6_n8=0;
@@ -2451,6 +2456,7 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s,int 
     if(!native_mmvq_supported(t)) return false;
     if(!count) return true;
     poly::metal_planar_q6_n8_guard_table("native_mmvq_ids",t,a.table,a.offset,count,a.ids);
+    poly::metal_planar_moe_n16_guard_table("native_mmvq_ids",t,a.table,a.offset,count,a.ids);
     native_mmvq_weight_bytes(t,ni,no);
     QArgs q;q.p[0]=a.table;q.p[1]=a.x;q.p[2]=a.y;q.p[3]=a.ids;q.ni=ni;q.no=no;q.rows=count;
     q.xstride=a.x_stride;q.ystride=a.y_stride;q.offset=a.offset;q.every=a.x_every;q.kind=1;
@@ -2590,6 +2596,9 @@ void native_mmvq_many(int t,const NativeMmvqMany& m,int ni,void* s) {
     if(__builtin_expect(t==14 && poly::metal_planar_pack_registry_active(),0)) {
         for(int j=0;j<m.count;++j) poly::metal_planar_q6_n8_guard("native_mmvq_many",t,m.w[j]);
     }
+    if(__builtin_expect((t==12 || t==13 || t==14) && poly::metal_planar_pack_registry_active(),0)) {
+        for(int j=0;j<m.count;++j) poly::metal_planar_moe_n16_guard("native_mmvq_many",t,m.w[j]);
+    }
     QArgs q;q.ni=ni;q.rows=1;q.count=m.count;q.kind=9;
     uint64_t packed[4]={};   // n_out[j], 32 bits each, in the four 64-bit fields kind 9 does not otherwise read
     uint32_t total=0;
@@ -2658,6 +2667,9 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
     }
     if(__builtin_expect(t==14 && poly::metal_planar_pack_registry_active(),0)) {
         for(int j=0;j<m.count;++j) poly::metal_planar_q6_n8_guard("native_mmvq_many_rows",t,m.w[j]);
+    }
+    if(__builtin_expect((t==12 || t==13 || t==14) && poly::metal_planar_pack_registry_active(),0)) {
+        for(int j=0;j<m.count;++j) poly::metal_planar_moe_n16_guard("native_mmvq_many_rows",t,m.w[j]);
     }
     QArgs q;q.ni=ni;q.rows=rows;q.count=m.count;q.kind=9;
     uint64_t packed[4]={};
@@ -2749,6 +2761,8 @@ bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int n
        !a.table || !a.ids || !a.x || !a.q8_out || !gpu::metal::optimize())
         return false;
     if(!count) return true;
+    poly::metal_planar_moe_n16_guard_table("native_mmvq_ids_gu_swiglu_q8",t,a.table,a.gate_offset,count,a.ids);
+    poly::metal_planar_moe_n16_guard_table("native_mmvq_ids_gu_swiglu_q8",t,a.table,a.up_offset,count,a.ids);
     static const auto source=quant_source();
     const bool grouped = a.group_buf && a.group_ready && count>1 && count<=metal_dedup_max_count();
     GuSwigluArgs g;
@@ -2810,6 +2824,8 @@ bool native_mmvq_ids_gu_situ_q8(int t,const MmvqIdsGuSitu& a,int count,int ni,in
        (n_ff%32)!=0 || a.x_every<=0 || !(a.beta>0.0f) || !a.table_g || !a.ids || !a.x || !a.q8_out)
         return false;
     if(!count) return true;
+    poly::metal_planar_moe_n16_guard_table("native_mmvq_ids_gu_situ_q8",t,a.table_g,a.offset_g,count,a.ids);
+    poly::metal_planar_moe_n16_guard_table("native_mmvq_ids_gu_situ_q8",t,a.table_u?a.table_u:a.table_g,a.offset_u,count,a.ids);
     static const auto source=quant_source();
     GuSituArgs g;
     g.p[0]=a.table_g;
@@ -3962,6 +3978,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             return;
         }
     }
+    poly::metal_planar_moe_n16_guard("Mmq::mul",type,w);
     if(metal_m41_fp8_enabled() && mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
        try_dispatch_m41_fp8_mul(w,type,nr,nc,x,total,y,s)) {
         return;
@@ -4014,6 +4031,7 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
     if(w) {
         poly::metal_planar_q8_k8_guard("Mmq::mul_at",type,w);
         poly::metal_planar_q6_n8_guard("Mmq::mul_at",type,w);
+        poly::metal_planar_moe_n16_guard("Mmq::mul_at",type,w);
     }
     const bool m3=(mm_backend()==MmBackend::Metal3Simdgroup);
     if(!fits(type,nr,nc) || !mm_rows(nc) || !bounds || !at)
@@ -4153,6 +4171,7 @@ void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_id
         throw std::invalid_argument("mmvq_rows_indexed: unsupported type or shape");
     metal_planar_q8_k8_guard("mmvq_rows_indexed", ggml_type, weights);
     metal_planar_q6_n8_guard("mmvq_rows_indexed", ggml_type, weights);
+    metal_planar_moe_n16_guard("mmvq_rows_indexed", ggml_type, weights);
     const size_t w_b = kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
     const size_t x_row_b = kernels::native_q8_1_bytes(n_in);
     metal_detail::QArgs a;

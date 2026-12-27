@@ -1804,6 +1804,258 @@ int test_planar_q6_n8_p1_parity(g::Stream stream) {
     return bad;
 }
 
+// =================================================================================================
+// Unit Test 9: TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 Repack, Registry, & planar_n16_ids_q8_1 Parity
+// =================================================================================================
+int test_planar_moe_n16_repack_and_ids(g::Stream stream) {
+    int bad = 0;
+
+    // 9a. Eligibility / alignment rejection checks
+    {
+        alignas(16) uint8_t aligned_buf[64]{};
+        auto expect_elig = [&](const void* ptr, int t, int64_t ni, int64_t no, bool want, const char* lbl) {
+            const bool got = p::metal_planar_moe_n16_eligible(ptr, t, ni, no);
+            if (got != want) {
+                std::printf("FAIL planar_moe_n16_eligible(%s): got=%d want=%d\n", lbl, int(got), int(want));
+                ++bad;
+            }
+        };
+        for (int t : {12, 13, 14}) {
+            expect_elig(aligned_buf, t, 256, 16, true, "valid_min");
+            expect_elig(aligned_buf, t, 2048, 512, true, "valid_qwen");
+            expect_elig(aligned_buf + 8, t, 256, 16, false, "unaligned_8B");
+            expect_elig(aligned_buf + 4, t, 256, 16, false, "unaligned_4B");
+            expect_elig(nullptr, t, 256, 16, false, "null_ptr");
+            expect_elig(aligned_buf, t, 128, 16, false, "ni_lt_256");
+            expect_elig(aligned_buf, t, 384, 16, false, "ni_mod_256");
+            expect_elig(aligned_buf, t, 256, 8, false, "no_lt_16");
+            expect_elig(aligned_buf, t, 256, 24, false, "no_mod_16");
+        }
+        expect_elig(aligned_buf, 8, 256, 16, false, "q8_0_rejected");
+        expect_elig(aligned_buf, 11, 256, 16, false, "q3_k_rejected");
+    }
+
+    // 9b. Interleaved strided PlanarRegistry for [Gate | Up | Down] expert slots + overlap rejection
+    {
+        const int n_exp = 16;
+        const size_t gu_b = 512ULL * 8ULL * 144ULL;
+        const size_t d_b  = 2048ULL * 2ULL * 210ULL;
+        const size_t gap  = 128ULL;
+        const size_t stride = 2ULL * gu_b + d_b + gap;
+        alignas(16) static uint8_t dummy_base[16]{};
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(dummy_base) + 0x10000000ULL;
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(base_addr);
+
+        p::metal_planar_pack_register_strided(base, gu_b, stride, n_exp, p::PlanarPackFormat::Q4_K_N16, 2048, 512);
+        p::metal_planar_pack_register_strided(base + gu_b, gu_b, stride, n_exp, p::PlanarPackFormat::Q4_K_N16, 2048, 512);
+        p::metal_planar_pack_register_strided(base + 2ULL * gu_b, d_b, stride, n_exp, p::PlanarPackFormat::Q6_K_N16, 512, 2048);
+
+        for (int e = 0; e < n_exp; ++e) {
+            const uint8_t* sp = base + size_t(e) * stride;
+            if (p::metal_planar_pack_query(sp) != p::PlanarPackFormat::Q4_K_N16 ||
+                p::metal_planar_pack_query(sp + gu_b) != p::PlanarPackFormat::Q4_K_N16 ||
+                p::metal_planar_pack_query(sp + 2ULL * gu_b) != p::PlanarPackFormat::Q6_K_N16 ||
+                p::metal_planar_pack_query(sp + 2ULL * gu_b + d_b) != p::PlanarPackFormat::None) {
+                std::printf("FAIL interleaved strided registry query e=%d\n", e);
+                ++bad;
+                break;
+            }
+        }
+        bool threw_overlap = false;
+        try {
+            p::metal_planar_pack_register_strided(base + gu_b - 16ULL, gu_b, stride, n_exp,
+                                                  p::PlanarPackFormat::Q5_K_N16, 2048, 512);
+        } catch (const std::invalid_argument&) {
+            threw_overlap = true;
+        }
+        if (!threw_overlap) {
+            std::printf("FAIL interleaved strided registry failed to reject overlap\n");
+            ++bad;
+        }
+        p::metal_planar_pack_unregister_range(base, size_t(n_exp) * stride);
+        if (p::metal_planar_pack_query(base) != p::PlanarPackFormat::None ||
+            p::metal_planar_pack_query(base + 2ULL * gu_b) != p::PlanarPackFormat::None) {
+            std::printf("FAIL interleaved strided registry unregister left stale entries\n");
+            ++bad;
+        }
+    }
+
+    // 9c. Bit-exact CPU out-of-place == CPU in-place == GPU in-place (2D incl. >32KiB CPU fallback + 3D strided + 0B live delta)
+    struct N16Fmt {
+        const char* name;
+        ggml_type gt;
+        size_t blk_bytes;
+        void (*cpu_oop)(const void*, void*, int64_t, int64_t);
+        void (*cpu_inp)(void*, int64_t, int64_t);
+        void (*gpu_inp)(void*, int64_t, int64_t, void*, int64_t, size_t);
+    };
+    const N16Fmt fmts[] = {
+        {"Q4_K_N16", GGML_TYPE_Q4_K, 144ULL, p::repack_q4_k_to_n16_cpu, p::repack_q4_k_to_n16_inplace_cpu, p::repack_q4_k_to_n16_inplace_gpu},
+        {"Q5_K_N16", GGML_TYPE_Q5_K, 176ULL, p::repack_q5_k_to_n16_cpu, p::repack_q5_k_to_n16_inplace_cpu, p::repack_q5_k_to_n16_inplace_gpu},
+        {"Q6_K_N16", GGML_TYPE_Q6_K, 210ULL, p::repack_q6_k_to_n16_cpu, p::repack_q6_k_to_n16_inplace_cpu, p::repack_q6_k_to_n16_inplace_gpu},
+    };
+    const struct Shape { int no; int ni; } shapes_2d[] = {
+        {512, 2048},
+        {2048, 512},
+        {256, 256},
+        {64, 4096},  // nb=16: >32 KiB TGSM -> exercises synchronized host_view CPU fallback!
+    };
+    for (size_t fi = 0; fi < std::size(fmts); ++fi) {
+        const auto& f = fmts[fi];
+        for (const auto& s : shapes_2d) {
+            auto wf = make_matrix_f32(size_t(s.no) * size_t(s.ni), 0.25f, uint32_t(5000 + fi * 100 + s.no + s.ni));
+            auto gguf = quantize_rows(f.gt, wf, s.ni, s.no);
+            const size_t bytes = gguf.size();
+
+            std::vector<uint8_t> cpu_out(bytes, 0xCC);
+            f.cpu_oop(gguf.data(), cpu_out.data(), s.ni, s.no);
+            std::vector<uint8_t> cpu_in = gguf;
+            f.cpu_inp(cpu_in.data(), s.ni, s.no);
+
+            Buffer dev(bytes);
+            dev.put(gguf.data(), bytes);
+            ck(g::stream_synchronize(stream));
+            const size_t live_before = g::metal::current_allocated_bytes();
+            f.gpu_inp(dev.ptr, s.ni, s.no, stream, 1, 0);
+            ck(g::stream_synchronize(stream));
+            const size_t live_after = g::metal::current_allocated_bytes();
+            auto gpu_in = dev.read<uint8_t>(bytes);
+
+            const bool eq_ci = (std::memcmp(cpu_out.data(), cpu_in.data(), bytes) == 0);
+            const bool eq_gi = (std::memcmp(cpu_out.data(), gpu_in.data(), bytes) == 0);
+            const bool zero_delta = (live_after == live_before);
+            if (!eq_ci || !eq_gi || !zero_delta) {
+                std::printf("FAIL repack %s [%d,%d]: cpu_in=%d gpu_in=%d live_delta=%lld\n",
+                            f.name, s.no, s.ni, int(eq_ci), int(eq_gi),
+                            (long long) live_after - (long long) live_before);
+                ++bad;
+            }
+        }
+        // 3D strided with gap canary
+        const int n_exp = 8;
+        const int no = (f.gt == GGML_TYPE_Q6_K) ? 2048 : 512;
+        const int ni = (f.gt == GGML_TYPE_Q6_K) ? 512 : 2048;
+        const size_t exp_bytes = size_t(no) * size_t(ni / 256) * f.blk_bytes;
+        const size_t gap = 4096ULL;
+        const size_t stride = exp_bytes + gap;
+        const uint8_t kCanary = 0xA5;
+        std::vector<uint8_t> raw_3d(size_t(n_exp) * stride, kCanary);
+        std::vector<uint8_t> exp_3d(size_t(n_exp) * stride, kCanary);
+        for (int e = 0; e < n_exp; ++e) {
+            auto wf = make_matrix_f32(size_t(no) * size_t(ni), 0.25f, uint32_t(6000 + fi * 100 + e));
+            auto gguf = quantize_rows(f.gt, wf, ni, no);
+            std::memcpy(raw_3d.data() + size_t(e) * stride, gguf.data(), exp_bytes);
+            f.cpu_oop(gguf.data(), exp_3d.data() + size_t(e) * stride, ni, no);
+        }
+        Buffer dev(raw_3d.size());
+        dev.put(raw_3d.data(), raw_3d.size());
+        f.gpu_inp(dev.ptr, ni, no, stream, n_exp, stride);
+        ck(g::stream_synchronize(stream));
+        auto got = dev.read<uint8_t>(raw_3d.size());
+        if (std::memcmp(got.data(), exp_3d.data(), raw_3d.size()) != 0) {
+            std::printf("FAIL repack %s 3D strided [%d,%d,%d]\n", f.name, n_exp, no, ni);
+            ++bad;
+        }
+    }
+
+    // 9d. Pure-MSL planar_n16_ids_q8_1 parity vs raw native_mmvq_ids across Q4_K / Q5_K / Q6_K
+    //     Tests both Gate+Up interleaved y_stride=2*no (x_every=8) and Down (x_every=1), incl. eid=-1 zero-fill.
+    for (size_t fi = 0; fi < std::size(fmts); ++fi) {
+        const auto& f = fmts[fi];
+        const int n_exp = 6, n_used = 8;
+        const bool is_gu_shape = (f.gt != GGML_TYPE_Q6_K);
+        const int ni = is_gu_shape ? 2048 : 512;
+        const int no = is_gu_shape ? 512 : 2048;
+        const size_t mat_bytes = size_t(no) * size_t(ni / 256) * f.blk_bytes;
+        const size_t up_off = mat_bytes;
+        const size_t slot_bytes = (2ULL * mat_bytes + 15ULL) & ~15ULL;
+
+        std::vector<uint8_t> raw_slots(size_t(n_exp) * slot_bytes, 0x22);
+        std::vector<uint8_t> n16_slots = raw_slots;
+        for (int e = 0; e < n_exp; ++e) {
+            for (int half = 0; half < 2; ++half) {
+                auto wf = make_matrix_f32(size_t(no) * size_t(ni), 0.16f, uint32_t(7000 + fi * 200 + e * 13 + half));
+                auto gguf = quantize_rows(f.gt, wf, ni, no);
+                const size_t off = half ? up_off : 0ULL;
+                std::memcpy(raw_slots.data() + size_t(e) * slot_bytes + off, gguf.data(), mat_bytes);
+                auto n16 = gguf;
+                f.cpu_inp(n16.data(), ni, no);
+                std::memcpy(n16_slots.data() + size_t(e) * slot_bytes + off, n16.data(), mat_bytes);
+            }
+        }
+        Buffer d_raw(raw_slots.size()), d_n16(n16_slots.size());
+        d_raw.put(raw_slots.data(), raw_slots.size());
+        d_n16.put(n16_slots.data(), n16_slots.size());
+        std::vector<const void*> h_raw_tbl(static_cast<size_t>(n_exp)), h_n16_tbl(static_cast<size_t>(n_exp));
+        for (int e = 0; e < n_exp; ++e) {
+            h_raw_tbl[size_t(e)] = static_cast<const uint8_t*>(d_raw.ptr) + size_t(e) * slot_bytes;
+            h_n16_tbl[size_t(e)] = static_cast<const uint8_t*>(d_n16.ptr) + size_t(e) * slot_bytes;
+        }
+        Buffer d_raw_tbl(h_raw_tbl.size() * sizeof(void*)), d_n16_tbl(h_n16_tbl.size() * sizeof(void*));
+        d_raw_tbl.put(h_raw_tbl.data(), h_raw_tbl.size() * sizeof(void*));
+        d_n16_tbl.put(h_n16_tbl.data(), h_n16_tbl.size() * sizeof(void*));
+
+        for (int m_tok : {1, 3}) {
+            const int count = m_tok * n_used;
+            const int x_every = is_gu_shape ? n_used : 1;
+            const int x_rows = is_gu_shape ? m_tok : count;
+            const size_t y_stride = is_gu_shape ? (2ULL * size_t(no)) : size_t(no);
+            std::vector<int32_t> ids(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i) ids[size_t(i)] = (i == 5) ? -1 : ((i * 5 + m_tok) % n_exp);
+            Buffer d_ids(ids.size() * sizeof(int32_t));
+            d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+
+            auto xf = make_matrix_f32(size_t(x_rows) * size_t(ni), 0.35f, uint32_t(8000 + fi * 100 + count));
+            Buffer d_xf(xf.size() * sizeof(float));
+            d_xf.put(xf.data(), xf.size() * sizeof(float));
+            const size_t x_stride = k::native_q8_1_bytes(ni);
+            Buffer d_xq(x_stride * size_t(x_rows));
+            k::native_quantize_q8_1(d_xf.as(), d_xq.ptr, ni * x_rows, 1, stream);
+
+            const size_t y_elems = size_t(count) * y_stride;
+            Buffer d_y_ref(y_elems * sizeof(float));
+            Buffer d_y_n16(y_elems * sizeof(float));
+            std::vector<float> zeros(y_elems, 0.0f);
+            std::vector<float> sent(y_elems, -99.0f);
+            for (bool fm : {false, true}) {
+                d_y_ref.put(zeros.data(), y_elems * sizeof(float));
+                d_y_n16.put(sent.data(), y_elems * sizeof(float));
+                if (is_gu_shape) {
+                    const k::MmvqIds a_gu{
+                        static_cast<const void* const*>(d_raw_tbl.ptr), d_ids.as<int32_t>(), 0ULL,
+                        d_xq.ptr, x_stride, x_every, d_y_ref.as(), y_stride, false, nullptr, false};
+                    k::native_mmvq_ids(int(f.gt), a_gu, count, ni, 2 * no, stream);
+                    p::planar_n16_ids_q8_1(int(f.gt), static_cast<const void* const*>(d_n16_tbl.ptr),
+                                           d_ids.as<int32_t>(), 0ULL, d_xq.ptr, x_stride, x_every,
+                                           d_y_n16.as(), y_stride, count, ni, no, stream, fm);
+                    p::planar_n16_ids_q8_1(int(f.gt), static_cast<const void* const*>(d_n16_tbl.ptr),
+                                           d_ids.as<int32_t>(), up_off, d_xq.ptr, x_stride, x_every,
+                                           d_y_n16.as() + no, y_stride, count, ni, no, stream, fm);
+                } else {
+                    const k::MmvqIds a_dn{
+                        static_cast<const void* const*>(d_raw_tbl.ptr), d_ids.as<int32_t>(), up_off,
+                        d_xq.ptr, x_stride, 1, d_y_ref.as(), y_stride, false, nullptr, false};
+                    k::native_mmvq_ids(int(f.gt), a_dn, count, ni, no, stream);
+                    p::planar_n16_ids_q8_1(int(f.gt), static_cast<const void* const*>(d_n16_tbl.ptr),
+                                           d_ids.as<int32_t>(), up_off, d_xq.ptr, x_stride, 1,
+                                           d_y_n16.as(), y_stride, count, ni, no, stream, fm);
+                }
+                ck(g::stream_synchronize(stream));
+                char lbl[128];
+                std::snprintf(lbl, sizeof lbl, "planar_n16_ids_q8_1 %s [%d,%d] M=%d fm=%d",
+                              f.name, no, ni, m_tok, int(fm));
+                bad += check_err(compute_err(d_y_n16.read<float>(y_elems), d_y_ref.read<float>(y_elems)),
+                                 lbl, 2e-2, 3e-3);
+            }
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS planar_moe_n16 repack (2D+fallback+3D), registry, & planar_n16_ids_q8_1 parity\n");
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1841,6 +2093,7 @@ int main(int argc, char** argv) {
     bad += test_splitk_parallel_scope_and_multistream(stream);
     bad += test_a10_pipeline_compile();
     bad += test_planar_q6_n8_p1_parity(stream);
+    bad += test_planar_moe_n16_repack_and_ids(stream);
 
     ck(g::stream_destroy(stream));
     std::printf("\npoly_planar_repack_bench: %s (%d failures)\n", bad == 0 ? "ALL PASS" : "FAILED", bad);
