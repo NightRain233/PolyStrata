@@ -1109,11 +1109,50 @@ void test_tier_and_env_policy() {
     else set_env_var(env_key, nullptr);
 }
 
+void test_miss_run_split_block_mod() {
+    // Contiguous and gap-coalesced misses straddling 1024-QSA-block (4096-row) direct-mount boundaries.
+    const std::vector<KvColdMissItem> items = {
+        {1020, 0}, {1022, 1}, {1023, 2},
+        {1024, 3}, {1025, 4}, {1027, 5},
+        {2046, 6}, {2047, 7}, {2048, 8},
+    };
+    std::vector<KvColdMissRun> runs;
+
+    // Default split_block_mod=0 coalesces across 1023->1024 and 2047->2048.
+    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*max_span_blocks=*/32, /*max_gap_blocks=*/3, runs, 0);
+    CHECK(runs.size() == 2);
+    CHECK(runs[0].start == 0 && runs[0].len == 6);  // 1020..1027 coalesced across 1024
+    CHECK(runs[1].start == 6 && runs[1].len == 3);  // 2046..2048 coalesced across 2048
+
+    // split_block_mod=1024 splits strictly at every 1024-block boundary while still coalescing inside each bucket.
+    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*max_span_blocks=*/32, /*max_gap_blocks=*/3, runs, 1024);
+    CHECK(runs.size() == 4);
+    CHECK(runs[0].start == 0 && runs[0].len == 3);  // [1020, 1022, 1023] in bucket 0
+    CHECK(runs[1].start == 3 && runs[1].len == 3);  // [1024, 1025, 1027] in bucket 1
+    CHECK(runs[2].start == 6 && runs[2].len == 2);  // [2046, 2047] in bucket 1
+    CHECK(runs[3].start == 8 && runs[3].len == 1);  // [2048] in bucket 2
+
+    // Verify invariant over every emitted run: first and last block always share the same 1024-block bucket.
+    for (const KvColdMissRun& r : runs) {
+        const int32_t b_first = items[(size_t) r.start].blk;
+        const int32_t b_last = items[(size_t) (r.start + r.len - 1)].blk;
+        CHECK(b_first / 1024 == b_last / 1024);
+    }
+
+    // Gap-only straddle across boundary (1022 -> 1025, gap=2 <= max_gap=3) MUST also split!
+    const std::vector<KvColdMissItem> gap_straddle = {{1022, 0}, {1025, 1}};
+    build_kv_cold_miss_runs(gap_straddle.data(), 2, 32, 3, runs, 0);
+    CHECK(runs.size() == 1 && runs[0].len == 2);
+    build_kv_cold_miss_runs(gap_straddle.data(), 2, 32, 3, runs, 1024);
+    CHECK(runs.size() == 2 && runs[0].start == 0 && runs[0].len == 1 && runs[1].start == 1 && runs[1].len == 1);
+}
+
 }  // namespace
 
 int main() {
     test_layout_init_and_zero_growth();
     test_miss_run_planner();
+    test_miss_run_split_block_mod();
     test_real_file_equivalence();
     test_tier_and_env_policy();
     if (g_fail != 0) {

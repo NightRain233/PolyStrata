@@ -1870,6 +1870,14 @@ struct Session {
         bool fused_last_done = false;
         bool bco_split_fired = false;
         bool bco_folded_done = false;
+        // Pause background .bcs park writes across short warm-tail continuations (<= 512 unread tokens after a
+        // warm resume/room switch) so background SSD writes never contend with warm-tail cold-expert reads.
+        // Long cold prefills (unread > 512) let background writes drain freely.
+        const int64_t warm_tail_unread = n - r.resume;
+        auto warm_tail_disk_pause =
+            (r.resume > 0 && warm_tail_unread > 0 && warm_tail_unread <= 512)
+                ? kept.pause_disk_writes_guard()
+                : Conversations<Engine>::ScopedDiskWritePause{};
         if (r.resume == n && !co_read.empty() && !stop.load()) {
             if (bco_multi_wave_gen) {
                 if (!drain_co_read_waves(ids.data(), r.resume)) {
@@ -2104,6 +2112,7 @@ struct Session {
         }
         const bool cancelled = std::strcmp(r.finish, "cancel") == 0;
         finish_read(/*allow_refill=*/!cancelled && !stop.load() && g_sig_quit == 0);
+        warm_tail_disk_pause.release();
         if (fused_last_done && !cancelled && !stop.load() && g_sig_quit == 0) {
             kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
         } else if (bco_folded_done && !cancelled && !stop.load() && g_sig_quit == 0) {

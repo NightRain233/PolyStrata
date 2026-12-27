@@ -25312,6 +25312,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DISK_KV_DIRECT_MOUNT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 509,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Graduation-candidate (default OFF, =1 enables): direct-mount read-only .bcs interleaved cold KV blocks + compact FP16 QSA idx_pool + zero-copy detached kv_cold_fd_ async disk park on Apple Silicon Metal (requires interleaved kv_cold_fd_, FP16 idx_pool, !basinkv, single-GPU, non-split/non-loop).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DQ_CACHE",
    "backends": [
     "metal"

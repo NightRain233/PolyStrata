@@ -506,6 +506,11 @@ bool Qwen4::metal_kv_cold_interleave_enabled() noexcept {
         env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo());
 }
 
+bool Qwen4::metal_disk_kv_direct_mount_enabled() noexcept {
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DISK_KV_DIRECT_MOUNT");
+    return env == 1;
+}
+
 bool Qwen4::metal_gpu_ple_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GPU_PLE");
     if (env >= 0) return env != 0;
@@ -4057,6 +4062,7 @@ void Qwen4::alloc_caches() {
     if (metal_file_hostkv() && cold_layer_idx > 0 && kv_cold_fd_ < 0) {
         kv_cold_open(cold_layer_idx);
     }
+    refresh_disk_kv_direct_mount();
 #elif !defined(STRATA_GPU_SYCL)
     if (batch_hk && hk_mirror_slot_idx > 0 && !hk_mirror_.initialized()) {
         if ((int64_t) opt_.max_context > 4LL * (int64_t) (kHkBlkMask - 1u))
@@ -17880,7 +17886,94 @@ void Qwen4::hk_planes(const CacheSlot& S, Q4HkLayer& L) const {
 }
 
 #if defined(STRATA_GPU_METAL)
-void Qwen4::kv_cold_open(int n_layers) {
+static void pread_fd_all(int fd, void* dst, size_t len, int64_t off, const char* what) {
+    if (len == 0) return;
+    if (fd < 0) throw std::runtime_error(std::string(what) + ": fd is not open");
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t r = ::pread(fd, p + done, len - done, (off_t) (off + (int64_t) done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string(what) + " failed: " + std::strerror(errno));
+        }
+        if (r == 0) throw std::runtime_error(std::string(what) + ": unexpected EOF");
+        done += (size_t) r;
+    }
+}
+
+void Qwen4::refresh_disk_kv_direct_mount() {
+    bool ok = metal_disk_kv_direct_mount_enabled() &&
+              kv_cold_fd_ >= 0 &&
+              kv_cold_layout_.interleaved &&
+              !basinkv_on() &&
+              !split_ && !next_ && !pass_ &&
+              idx_pool_fp16() &&
+              idx_dim_ > 0 &&
+              n_kv_cold_layers_ > 0 &&
+              kv_cold_layout_.row_stride > 0;
+    size_t idx_blk_bytes = 0;
+    if (ok) {
+        bool any_qsa = false;
+        const size_t f16_key_b = (size_t) idx_dim_ * sizeof(uint16_t);
+        for (const CacheSlot& S : slots_) {
+            const Block& B = blocks_[(size_t) S.il];
+            if (!has_idx_pool(S)) continue;
+            if (!S.idx_pool_f16 || B.idx_block <= 0 || (4096 % B.idx_block) != 0) {
+                ok = false;
+                break;
+            }
+            any_qsa = true;
+            idx_blk_bytes += (size_t) (4096 / B.idx_block) * f16_key_b;
+        }
+        if (!any_qsa || idx_blk_bytes == 0) ok = false;
+    }
+    disk_kv_direct_mount_active_ = ok;
+    disk_idx_block_bytes_ = ok ? idx_blk_bytes : 0;
+    if (ok && !disk_kv_direct_mount_logged_) {
+        disk_kv_direct_mount_logged_ = true;
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: STRATA_METAL_DISK_KV_DIRECT_MOUNT=1 active "
+                     "(interleaved cold KV + compact FP16 idx_pool; direct-mount .bcs)\n");
+    }
+}
+
+void Qwen4::truncate_mounted_kv_for_pos(int64_t pos) {
+    if (mounted_kv_rows_ <= 0 || pos >= mounted_kv_rows_) return;
+    const int64_t clamped_pos = std::max<int64_t>(0, pos);
+    const int64_t keep_blocks = clamped_pos / 4096;
+    const int64_t new_mounted_rows = keep_blocks * 4096;
+    if (clamped_pos > new_mounted_rows && kv_cold_fd_ >= 0 && kv_cold_layout_.interleaved &&
+        kv_cold_layout_.row_stride > 0 && (size_t) keep_blocks < mounted_kv_blocks_.size()) {
+        const int64_t partial_rows = clamped_pos - new_mounted_rows;
+        const size_t row_stride = kv_cold_layout_.row_stride;
+        const MountedKvBlock& mb = mounted_kv_blocks_[(size_t) keep_blocks];
+        std::vector<uint8_t> buf((size_t) std::min<int64_t>(partial_rows, KvColdLayout::kChunkRows) * row_stride);
+        for (int cl = 0; cl < n_kv_cold_layers_; ++cl) {
+            for (int64_t done = 0; done < partial_rows; ) {
+                const int64_t m = std::min<int64_t>(partial_rows - done, KvColdLayout::kChunkRows);
+                const int64_t src_off = mb.base_offset + (int64_t) cl * mb.layer_stride +
+                                        done * (int64_t) row_stride;
+                pread_fd_all(mb.fd, buf.data(), (size_t) m * row_stride, src_off,
+                             "truncate_mounted_kv_for_pos");
+                kv_cold_pwrite(buf.data(), (size_t) m * row_stride,
+                               kv_cold_layout_.row_offset(cl, new_mounted_rows + done));
+                done += m;
+            }
+        }
+    }
+    mounted_kv_blocks_.resize((size_t) keep_blocks);
+    mounted_kv_rows_ = new_mounted_rows;
+    for (CacheSlot& S : slots_) {
+        if (S.kv_cold_layer < 0) continue;
+        S.kv_cold_written_hi = std::min(S.kv_cold_written_hi, clamped_pos);
+        if (clamped_pos > new_mounted_rows) S.kv_cold_written_hi = std::max(S.kv_cold_written_hi, clamped_pos);
+        if (S.kv_dirty_lo >= clamped_pos) S.kv_dirty_lo = S.kv_dirty_hi = 0;
+        else if (S.kv_dirty_hi > clamped_pos) S.kv_dirty_hi = clamped_pos;
+    }
+}
+
+void Qwen4::kv_cold_open(int n_layers, bool quiet) {
     if (kv_cold_fd_ >= 0 || n_layers <= 0) return;
     const size_t kv_stride = (size_t) n_kv_ * (size_t) head_dim_;
     int n_planes = 0;
@@ -17936,17 +18029,20 @@ void Qwen4::kv_cold_open(int n_layers) {
     kv_cold_file_bytes_ = layout.file_bytes;
     n_kv_cold_layers_ = n_layers;
     kv_cold_dirty_fsync_ = false;
-    const double gpu_kv_mib = double((size_t) n_layers * (size_t) opt_.kv_resident * row_sum) / double(1ull << 20);
-    const double cold_mib = double(kv_cold_file_bytes_) / double(1ull << 20);
-    const char* layout_str = kv_cold_layout_.interleaved ? "interleaved" : "planar";
-    std::fprintf(stderr,
-                 "strata-poly: Metal file-backed KV offload: %d attn layers, ring=%d, cache=%d blocks, bypass=%d | "
-                 "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (layout=%s, F_NOCACHE=off, F_RDAHEAD=%s, 0 anonymous RSS)\n",
-                 n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib,
-                 layout_str, rdahead_off ? "off" : "default");
+    if (!quiet) {
+        const double gpu_kv_mib = double((size_t) n_layers * (size_t) opt_.kv_resident * row_sum) / double(1ull << 20);
+        const double cold_mib = double(kv_cold_file_bytes_) / double(1ull << 20);
+        const char* layout_str = kv_cold_layout_.interleaved ? "interleaved" : "planar";
+        std::fprintf(stderr,
+                     "strata-poly: Metal file-backed KV offload: %d attn layers, ring=%d, cache=%d blocks, bypass=%d | "
+                     "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (layout=%s, F_NOCACHE=off, F_RDAHEAD=%s, 0 anonymous RSS)\n",
+                     n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib,
+                     layout_str, rdahead_off ? "off" : "default");
+    }
 }
 
 void Qwen4::kv_cold_close() noexcept {
+    unmount_kv_cold_blocks();
     if (kv_cold_fd_ >= 0) {
         ::close(kv_cold_fd_);
         kv_cold_fd_ = -1;
@@ -17955,6 +18051,8 @@ void Qwen4::kv_cold_close() noexcept {
     n_kv_cold_layers_ = 0;
     kv_cold_layout_.reset();
     kv_cold_file_bytes_ = 0;
+    disk_kv_direct_mount_active_ = false;
+    disk_idx_block_bytes_ = 0;
 }
 
 int64_t Qwen4::kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept {
@@ -17964,16 +18062,33 @@ int64_t Qwen4::kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const 
 void Qwen4::kv_cold_pread(void* dst, size_t len, int64_t off) const {
     if (len == 0) return;
     if (kv_cold_fd_ < 0) throw std::runtime_error("kv_cold_pread: cold KV file is not open");
-    auto* p = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < len) {
-        const ssize_t r = ::pread(kv_cold_fd_, p + done, len - done, (off_t) (off + (int64_t) done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error(std::string("kv_cold_pread failed: ") + std::strerror(errno));
+    pread_fd_all(kv_cold_fd_, dst, len, off, "kv_cold_pread");
+}
+
+void Qwen4::kv_cold_pread_interleaved_raw(int cold_layer_idx, int64_t row0, int64_t n_rows, uint8_t* dst) const {
+    if (n_rows <= 0) return;
+    const size_t row_stride = kv_cold_layout_.row_stride;
+    if (row_stride == 0) return;
+    constexpr int64_t kBlk = 4096;
+    int64_t r = row0;
+    const int64_t end = row0 + n_rows;
+    while (r < end) {
+        if (r < mounted_kv_rows_) {
+            const size_t bi = (size_t) (r / kBlk);
+            const int64_t local_row = r % kBlk;
+            const int64_t m = std::min<int64_t>(end - r, kBlk - local_row);
+            const MountedKvBlock& mb = mounted_kv_blocks_[bi];
+            const int64_t off = mb.base_offset + (int64_t) cold_layer_idx * mb.layer_stride +
+                                local_row * (int64_t) row_stride;
+            pread_fd_all(mb.fd, dst, (size_t) m * row_stride, off, "kv_cold_pread_mounted");
+            dst += (size_t) m * row_stride;
+            r += m;
+        } else {
+            const int64_t m = end - r;
+            kv_cold_pread(dst, (size_t) m * row_stride, kv_cold_layout_.row_offset(cold_layer_idx, r));
+            dst += (size_t) m * row_stride;
+            r += m;
         }
-        if (r == 0) throw std::runtime_error("kv_cold_pread: unexpected EOF");
-        done += (size_t) r;
     }
 }
 
@@ -18006,8 +18121,7 @@ void Qwen4::kv_cold_read_interleaved(int cold_layer_idx, int64_t row0, int64_t n
     if (bounce.size() < need_cap) bounce.resize(need_cap);
     for (int64_t done = 0; done < n_rows; ) {
         const size_t m = std::min<size_t>((size_t) (n_rows - done), KvColdLayout::kChunkRows);
-        kv_cold_pread(bounce.data(), m * row_stride,
-                      kv_cold_layout_.row_offset(cold_layer_idx, row0 + done));
+        kv_cold_pread_interleaved_raw(cold_layer_idx, row0 + done, (int64_t) m, bounce.data());
         uint8_t* dst_p[KvColdLayout::kMaxPlanes] = {};
         for (int p = 0; p < n_planes; ++p) {
             dst_p[p] = plane_dst[p]
@@ -18047,8 +18161,12 @@ void Qwen4::kv_cold_flush_slot(CacheSlot& S, bool already_synced) {
     const int ring = kv_ring();
     if (ring <= 0) return;
     if (!already_synced) sync_st("kv_cold_flush");
-    const int64_t lo = S.kv_dirty_lo;
+    const int64_t lo = std::max(S.kv_dirty_lo, mounted_kv_rows_);
     const int64_t hi = S.kv_dirty_hi;
+    if (lo >= hi) {
+        S.kv_dirty_lo = S.kv_dirty_hi = 0;
+        return;
+    }
     if (kv_cold_layout_.interleaved) {
         Q4HkLayer L;
         hk_planes(S, L);
@@ -18171,6 +18289,7 @@ void Qwen4::kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t
 }
 
 void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) const {
+    from = std::max(from, mounted_kv_rows_);
     const int64_t z_to = std::min(to, S.kv_cold_written_hi);
     if (kv_cold_fd_ < 0 || S.kv_cold_layer < 0 || z_to <= from) return;
     static const std::array<uint8_t, 65536> zeros{};
@@ -18613,7 +18732,8 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
         }
         const bool interleaved = kv_cold_layout_.interleaved;
         std::vector<KvColdMissRun> runs;
-        build_kv_cold_miss_runs(items.data(), n_miss, (size_t) 4 * kv_cold_layout_.row_stride, interleaved, runs);
+        build_kv_cold_miss_runs(items.data(), n_miss, (size_t) 4 * kv_cold_layout_.row_stride, interleaved, runs,
+                                mounted_kv_rows_ > 0 ? 1024 : 0);
         auto fill_run = [&](int ri) {
             const KvColdMissRun run = runs[(size_t) ri];
             if (interleaved) {
@@ -18627,7 +18747,7 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                 const size_t need = (size_t) span_rows * row_stride;
                 thread_local std::vector<uint8_t> bounce;
                 if (bounce.size() < need) bounce.resize(need);
-                kv_cold_pread(bounce.data(), need, kv_cold_layout_.row_offset(CS.kv_cold_layer, run_row0));
+                kv_cold_pread_interleaved_raw(CS.kv_cold_layer, run_row0, span_rows, bounce.data());
                 for (int k = 0; k < run.len; ++k) {
                     const KvColdMissItem it = items[(size_t) (run.start + k)];
                     const int64_t b_row0 = (int64_t) it.blk * 4;
@@ -19506,6 +19626,9 @@ void Qwen4::on_reset() {
     for (CacheSlot& S : slots_) {
         S.kv_dirty_lo = S.kv_dirty_hi = 0;
         S.kv_cold_written_hi = 0;
+    }
+    if (!reclaiming) {
+        unmount_kv_cold_blocks();
     }
     if (!reclaiming && kv_cold_fd_ >= 0 && kv_cold_file_bytes_ > 0) {
         // Reclaim APFS sparse blocks on conversation reset while preserving logical file length.
@@ -24778,6 +24901,9 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
         pool->truncate_all((int32_t) pos, st_);
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    truncate_mounted_kv_for_pos(pos);
+#endif
     sync_hot_ring(pos);
 }
 
@@ -25453,9 +25579,11 @@ bool Qwen4::any_compact_idx_slot() const noexcept {
 std::string Qwen4::row_format_tag() const {
     if (!basinkv_on()) {
         const std::string nt = next_ ? next_->row_format_tag() : std::string{};
-        if (any_compact_idx_slot())
-            return (nt.empty() || nt == "cidx1") ? std::string("cidx1") : (std::string("cidx1:") + nt);
-        return nt;
+        std::string tag = any_compact_idx_slot()
+                              ? ((nt.empty() || nt == "cidx1") ? std::string("cidx1") : (std::string("cidx1:") + nt))
+                              : nt;
+        if (supports_disk_kv_direct_mount()) tag += ":dm1_kvi_if16";
+        return tag;
     }
     const BasinKvPool* pool = basinkv_of(0);
     const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
@@ -26659,6 +26787,220 @@ void Qwen4::end_card_load_rows(bool commit_hot_ring) {
     }
 }
 
+bool Qwen4::supports_disk_kv_direct_mount() const {
+#if defined(STRATA_GPU_METAL)
+    return disk_kv_direct_mount_active_;
+#else
+    return false;
+#endif
+}
+
+size_t Qwen4::disk_kv_block_bytes() const {
+#if defined(STRATA_GPU_METAL)
+    if (!disk_kv_direct_mount_active_) return 0;
+    return (size_t) n_kv_cold_layers_ * 4096u * kv_cold_layout_.row_stride;
+#else
+    return 0;
+#endif
+}
+
+size_t Qwen4::disk_idx_block_bytes() const {
+#if defined(STRATA_GPU_METAL)
+    return disk_kv_direct_mount_active_ ? disk_idx_block_bytes_ : 0u;
+#else
+    return 0;
+#endif
+}
+
+int Qwen4::disk_kv_cold_layers() const {
+#if defined(STRATA_GPU_METAL)
+    return disk_kv_direct_mount_active_ ? n_kv_cold_layers_ : 0;
+#else
+    return 0;
+#endif
+}
+
+size_t Qwen4::disk_kv_cold_row_stride() const {
+#if defined(STRATA_GPU_METAL)
+    return disk_kv_direct_mount_active_ ? kv_cold_layout_.row_stride : 0u;
+#else
+    return 0;
+#endif
+}
+
+void Qwen4::save_disk_idx_block(int64_t block_index, uint8_t* dst) {
+#if defined(STRATA_GPU_METAL)
+    if (!disk_kv_direct_mount_active_ || block_index < 0 || !dst)
+        throw std::logic_error("save_disk_idx_block: direct-mount inactive or invalid args");
+    const int64_t first = block_index * 4096;
+    if (first + 4096 > opt_.max_context)
+        throw std::logic_error("save_disk_idx_block: block out of max_context");
+    const size_t f16_key_b = (size_t) idx_dim_ * sizeof(uint16_t);
+    for (const CacheSlot& S : slots_) {
+        const Block& B = blocks_[(size_t) S.il];
+        if (!has_idx_pool(S)) continue;
+        const int64_t r = B.idx_block;
+        const int64_t b0 = first / r;
+        const size_t nb = (size_t) (4096 / r);
+        const size_t bytes = nb * f16_key_b;
+        if (const uint8_t* hv = static_cast<const uint8_t*>(gpu::host_view(S.idx_pool_f16))) {
+            std::memcpy(dst, hv + (size_t) b0 * f16_key_b, bytes);
+        } else {
+            ck(cudaMemcpy(dst, (const uint8_t*) S.idx_pool_f16 + (size_t) b0 * f16_key_b, bytes,
+                          cudaMemcpyDeviceToHost),
+               "save_disk_idx_block");
+        }
+        dst += bytes;
+    }
+#else
+    (void) block_index;
+    (void) dst;
+#endif
+}
+
+void Qwen4::load_disk_idx_block(int64_t block_index, const uint8_t* src) {
+#if defined(STRATA_GPU_METAL)
+    if (!disk_kv_direct_mount_active_ || block_index < 0 || !src)
+        throw std::logic_error("load_disk_idx_block: direct-mount inactive or invalid args");
+    const int64_t first = block_index * 4096;
+    if (first >= opt_.max_context)
+        throw std::logic_error("load_disk_idx_block: block out of max_context");
+    const int64_t valid_rows = std::min<int64_t>(4096, opt_.max_context - first);
+    cover(first + valid_rows);
+    const size_t f16_key_b = (size_t) idx_dim_ * sizeof(uint16_t);
+    bool used_host_view = false;
+    for (const CacheSlot& S : slots_) {
+        const Block& B = blocks_[(size_t) S.il];
+        if (!has_idx_pool(S)) continue;
+        const int64_t r = B.idx_block;
+        const int64_t b0 = first / r;
+        const size_t nb_full = (size_t) (4096 / r);
+        const size_t nb_copy = (size_t) std::min<int64_t>((int64_t) nb_full, (valid_rows + r - 1) / r);
+        const size_t copy_bytes = nb_copy * f16_key_b;
+        if (uint8_t* hv = static_cast<uint8_t*>(gpu::host_view(S.idx_pool_f16))) {
+            std::memcpy(hv + (size_t) b0 * f16_key_b, src, copy_bytes);
+            used_host_view = true;
+        } else {
+            ck(cudaMemcpy((uint8_t*) S.idx_pool_f16 + (size_t) b0 * f16_key_b, src, copy_bytes,
+                          cudaMemcpyHostToDevice),
+               "load_disk_idx_block");
+        }
+        src += nb_full * f16_key_b;
+    }
+    if (used_host_view) std::atomic_thread_fence(std::memory_order_release);
+#else
+    (void) block_index;
+    (void) src;
+#endif
+}
+
+bool Qwen4::read_disk_kv_block(int64_t block_index, uint64_t off, uint8_t* dst, uint64_t len) const {
+#if defined(STRATA_GPU_METAL)
+    if (!disk_kv_direct_mount_active_ || block_index < 0 || !dst) return false;
+    const uint64_t row_stride = kv_cold_layout_.row_stride;
+    const uint64_t layer_blk_bytes = 4096ull * row_stride;
+    const uint64_t total_bytes = (uint64_t) n_kv_cold_layers_ * layer_blk_bytes;
+    if (off > total_bytes || len > total_bytes - off) return false;
+    const int64_t row0 = block_index * 4096;
+    const bool is_mounted = (row0 < mounted_kv_rows_);
+    const MountedKvBlock* mb = is_mounted ? &mounted_kv_blocks_[(size_t) block_index] : nullptr;
+    while (len > 0) {
+        const int layer = (int) (off / layer_blk_bytes);
+        const uint64_t in_layer = off % layer_blk_bytes;
+        const uint64_t chunk = std::min(len, layer_blk_bytes - in_layer);
+        if (mb) {
+            const int64_t foff = mb->base_offset + (int64_t) layer * mb->layer_stride + (int64_t) in_layer;
+            pread_fd_all(mb->fd, dst, (size_t) chunk, foff, "read_disk_kv_block_mounted");
+        } else {
+            const int64_t foff = kv_cold_layout_.row_offset(layer, row0) + (int64_t) in_layer;
+            kv_cold_pread(dst, (size_t) chunk, foff);
+        }
+        off += chunk;
+        dst += chunk;
+        len -= chunk;
+    }
+    return true;
+#else
+    (void) block_index;
+    (void) off;
+    (void) dst;
+    (void) len;
+    return false;
+#endif
+}
+
+void Qwen4::sync_disk_kv_cold() {
+#if defined(STRATA_GPU_METAL)
+    if (!disk_kv_direct_mount_active_ || kv_cold_fd_ < 0) return;
+    sync_st("sync_disk_kv_cold");
+    kv_cold_flush_all(/*already_synced=*/true);
+#endif
+}
+
+DiskKvColdDetach Qwen4::detach_kv_cold_for_disk_park(int64_t end) {
+    DiskKvColdDetach out;
+#if defined(STRATA_GPU_METAL)
+    if (!disk_kv_direct_mount_active_ || kv_cold_fd_ < 0) return out;
+    sync_st("detach_kv_cold_for_disk_park");
+    kv_cold_flush_all(/*already_synced=*/true);
+    auto det = std::make_shared<KvColdDetached>();
+    det->fd = kv_cold_fd_;
+    det->layout = kv_cold_layout_;
+    det->n_layers = n_kv_cold_layers_;
+    const int64_t mutable_rows = std::max<int64_t>(0, end - mounted_kv_rows_);
+    det->approx_bytes =
+        (uint64_t) mutable_rows * (uint64_t) n_kv_cold_layers_ * (uint64_t) kv_cold_layout_.row_stride;
+    const int saved_layers = n_kv_cold_layers_;
+    kv_cold_fd_ = -1;
+    kv_cold_dirty_fsync_ = false;
+    out.prev_mounted = std::move(mounted_kv_blocks_);
+    mounted_kv_blocks_.clear();
+    mounted_kv_rows_ = 0;
+    for (CacheSlot& S : slots_) {
+        if (S.kv_cold_layer < 0) continue;
+        S.kv_dirty_lo = S.kv_dirty_hi = 0;
+        S.kv_cold_written_hi = 0;
+    }
+    try {
+        kv_cold_open(saved_layers, /*quiet=*/true);
+    } catch (...) {
+        kv_cold_fd_ = det->fd;
+        det->fd = -1;
+        mounted_kv_blocks_ = std::move(out.prev_mounted);
+        mounted_kv_rows_ = (int64_t) mounted_kv_blocks_.size() * 4096;
+        throw;
+    }
+    out.detached = std::move(det);
+#else
+    (void) end;
+#endif
+    return out;
+}
+
+void Qwen4::mount_kv_cold_blocks(std::vector<MountedKvBlock> blocks) {
+#if defined(STRATA_GPU_METAL)
+    if (!disk_kv_direct_mount_active_) return;
+    for (const MountedKvBlock& mb : blocks) {
+        if (mb.fd >= 0) (void) ::fcntl(mb.fd, F_RDAHEAD, 0);
+    }
+    mounted_kv_blocks_ = std::move(blocks);
+    mounted_kv_rows_ = (int64_t) mounted_kv_blocks_.size() * 4096;
+    for (CacheSlot& S : slots_) {
+        if (S.kv_cold_layer < 0) continue;
+        S.kv_cold_written_hi = std::max(S.kv_cold_written_hi, mounted_kv_rows_);
+    }
+#else
+    (void) blocks;
+#endif
+}
+
+void Qwen4::unmount_kv_cold_blocks() noexcept {
+#if defined(STRATA_GPU_METAL)
+    mounted_kv_blocks_.clear();
+    mounted_kv_rows_ = 0;
+#endif
+}
+
 void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
@@ -26683,6 +27025,9 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         prefetched_il_ = -1;
     }
     if (n == 0) return;
+#if defined(STRATA_GPU_METAL)
+    if (first < mounted_kv_rows_) truncate_mounted_kv_for_pos(first);
+#endif
 
     const int ring = kv_ring();
     bool kv_done = false;

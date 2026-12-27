@@ -25,6 +25,7 @@
 #include "cuda_step_r64.hpp"
 #include "gpu_topk.hpp"
 #include "host_res_alloc.hpp"
+#include "kv_cold_layout.hpp"
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
@@ -1140,6 +1141,35 @@ public:
     /// Defers redundant per-block GPU sync / host-KV clear / hot-ring rebuilds until end_load_rows().
     void begin_load_rows();
     void end_load_rows(bool commit_hot_ring = true);
+    /// Opt-in Metal Direct-Mount read-only `.bcs` cold KV + compact FP16 idx_pool (STRATA_METAL_DISK_KV_DIRECT_MOUNT=1).
+    /// Default OFF / unsupported on CUDA, HIP, SYCL, planar cold KV, BasinKV, and multi-GPU split.
+    virtual bool supports_disk_kv_direct_mount() const { return false; }
+    virtual size_t disk_kv_block_bytes() const { return 0; }
+    virtual size_t disk_idx_block_bytes() const { return 0; }
+    virtual int disk_kv_cold_layers() const { return 0; }
+    virtual size_t disk_kv_cold_row_stride() const { return 0; }
+    virtual void save_disk_idx_block(int64_t block_index, uint8_t* dst) {
+        (void) block_index;
+        (void) dst;
+    }
+    virtual void load_disk_idx_block(int64_t block_index, const uint8_t* src) {
+        (void) block_index;
+        (void) src;
+    }
+    virtual bool read_disk_kv_block(int64_t block_index, uint64_t off, uint8_t* dst, uint64_t len) const {
+        (void) block_index;
+        (void) off;
+        (void) dst;
+        (void) len;
+        return false;
+    }
+    virtual void sync_disk_kv_cold() {}
+    virtual DiskKvColdDetach detach_kv_cold_for_disk_park(int64_t end) {
+        (void) end;
+        return {};
+    }
+    virtual void mount_kv_cold_blocks(std::vector<MountedKvBlock> blocks) { (void) blocks; }
+    virtual void unmount_kv_cold_blocks() noexcept {}
     /// Parse STRATA_POLY_PINNED_ROW_RING (0/unset/invalid = disabled; 1 = 64 MiB; N >= 16 = clamp(N, 16, 64) MiB).
     static size_t parse_pinned_row_ring_env(const char* raw) noexcept;
     /// Active per-half pinned staging ring size in bytes for CUDA save_rows()/load_rows() (0 when disabled).

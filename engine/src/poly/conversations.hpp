@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "conv_disk_writer.hpp"
+#include "kv_cold_layout.hpp"
 #include "prefix_disk_index.hpp"
 #include "spill.hpp"
 
@@ -284,6 +285,26 @@ template<class T>
 struct HasLoadRowsBatchApi<T, std::void_t<
     decltype(std::declval<T&>().begin_load_rows()),
     decltype(std::declval<T&>().end_load_rows(bool{}))
+>> : std::true_type {};
+
+/// Engines supporting direct-mount read-only `.bcs` cold KV + compact FP16 idx_pool + zero-copy detach on park.
+template<class T, class = void>
+struct HasDiskKvDirectMountApi : std::false_type {};
+
+template<class T>
+struct HasDiskKvDirectMountApi<T, std::void_t<
+    decltype(std::declval<const T&>().supports_disk_kv_direct_mount()),
+    decltype(std::declval<const T&>().disk_kv_block_bytes()),
+    decltype(std::declval<const T&>().disk_idx_block_bytes()),
+    decltype(std::declval<const T&>().disk_kv_cold_layers()),
+    decltype(std::declval<const T&>().disk_kv_cold_row_stride()),
+    decltype(std::declval<T&>().save_disk_idx_block(int64_t{}, static_cast<uint8_t*>(nullptr))),
+    decltype(std::declval<T&>().load_disk_idx_block(int64_t{}, static_cast<const uint8_t*>(nullptr))),
+    decltype(std::declval<const T&>().read_disk_kv_block(int64_t{}, uint64_t{}, static_cast<uint8_t*>(nullptr), uint64_t{})),
+    decltype(std::declval<T&>().sync_disk_kv_cold()),
+    decltype(std::declval<T&>().detach_kv_cold_for_disk_park(int64_t{})),
+    decltype(std::declval<T&>().mount_kv_cold_blocks(std::vector<MountedKvBlock>{})),
+    decltype(std::declval<T&>().unmount_kv_cold_blocks())
 >> : std::true_type {};
 }  // namespace detail
 
@@ -568,7 +589,7 @@ public:
                 cur_ = idx;
                 bind_seq(phys);
             } else if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -1050,7 +1071,7 @@ public:
                             at = 0;
                         } else {
                             if (!tried_park_failed && !cur().seq.empty()) {
-                                if (park(slots_.size(), nullptr, true)) {
+                                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                                     const size_t old = cur_;
                                     detach_gpu_from_slot(old);
                                     cur_ = take(old);
@@ -1587,7 +1608,7 @@ public:
     void leave() {
         std::lock_guard<std::recursive_mutex> lk(m_);
         drain_pending_kv_cow_releases_locked();
-        if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) {
+        if (!cur().seq.empty() && park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
             const size_t old = cur_;
             const int phys = active_seq_;
             detach_gpu_from_slot(old);
@@ -3420,6 +3441,67 @@ public:
     DiskConversationStore* disk_store() { return disk_.get(); }
     PrefaultPool* prefault_pool() { return prefault_.get(); }
 #endif
+
+    class ScopedDiskWritePause {
+    public:
+        ScopedDiskWritePause() noexcept = default;
+#if STRATA_POLY_HAVE_DISK_STORE
+        explicit ScopedDiskWritePause(DiskConversationStore* store) noexcept : store_(store) {
+            if (store_) store_->pause_writes();
+        }
+#endif
+        ScopedDiskWritePause(ScopedDiskWritePause&& other) noexcept
+#if STRATA_POLY_HAVE_DISK_STORE
+            : store_(other.store_) {
+            other.store_ = nullptr;
+        }
+#else
+        { (void) other; }
+#endif
+        ScopedDiskWritePause& operator=(ScopedDiskWritePause&& other) noexcept {
+            if (this != &other) {
+                release();
+#if STRATA_POLY_HAVE_DISK_STORE
+                store_ = other.store_;
+                other.store_ = nullptr;
+#endif
+            }
+            return *this;
+        }
+        ~ScopedDiskWritePause() noexcept { release(); }
+        void release() noexcept {
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (store_) {
+                store_->resume_writes();
+                store_ = nullptr;
+            }
+#endif
+        }
+        bool active() const noexcept {
+#if STRATA_POLY_HAVE_DISK_STORE
+            return store_ != nullptr;
+#else
+            return false;
+#endif
+        }
+        ScopedDiskWritePause(const ScopedDiskWritePause&) = delete;
+        ScopedDiskWritePause& operator=(const ScopedDiskWritePause&) = delete;
+
+    private:
+#if STRATA_POLY_HAVE_DISK_STORE
+        DiskConversationStore* store_ = nullptr;
+#endif
+    };
+
+    /// Pause background `.bcs` disk writes for the lifetime of the returned guard (no-op when disk store disabled).
+    ScopedDiskWritePause pause_disk_writes_guard() {
+#if STRATA_POLY_HAVE_DISK_STORE
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return (disk_ && disk_->enabled()) ? ScopedDiskWritePause(disk_.get()) : ScopedDiskWritePause{};
+#else
+        return ScopedDiskWritePause{};
+#endif
+    }
 
     /// Multi-resident GPU sequence pool APIs (active when `gpu_resident_max > 1`).
     int cur_gpu_seq() const {
@@ -5374,7 +5456,7 @@ private:
                 cur_ = s_idx;
                 bind_seq(phys);
             } else if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -5864,7 +5946,7 @@ private:
                 cur_ = idx;
                 bind_seq(phys);
             } else if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -5906,7 +5988,7 @@ private:
                 cur_ = idx;
                 bind_seq(phys);
             } else if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -5949,7 +6031,7 @@ private:
                 }
             }
             if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/have == 0)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -6863,7 +6945,7 @@ private:
                     cur_ = s_idx;
                     bind_seq(phys);
                 } else if (!cur().seq.empty()) {
-                    if (park(slots_.size(), nullptr, true)) {
+                    if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                         const size_t old = cur_;
                         detach_gpu_from_slot(old);
                         cur_ = take(old);
@@ -7703,7 +7785,7 @@ private:
     // read after that cannot be come back to and is dropped.  False: it cannot be kept in RAM (it may still have
     // overflowed asynchronously to the disk tier when enabled).
     bool park(size_t keep, std::vector<Checkpoint>* pre_trim_marks = nullptr, bool allow_disk_fallback = false,
-              int64_t min_keep = 0) {
+              int64_t min_keep = 0, bool allow_detach_kv_cold = false) {
         drain_pending_kv_cow_releases_locked();
         Slot& s = cur();
         if (s.ephemeral || cur_exact_pinned_locked()) return false;
@@ -7727,7 +7809,11 @@ private:
             ParkTimerGuard& operator=(const ParkTimerGuard&) = delete;
         } park_timer{*this};
 #if STRATA_POLY_HAVE_DISK_STORE
-        if (disk_ && disk_->enabled()) return park_with_disk(keep, pre_trim_marks, allow_disk_fallback, min_keep);
+        if (disk_ && disk_->enabled()) {
+            return park_with_disk(keep, pre_trim_marks, allow_disk_fallback, min_keep, allow_detach_kv_cold);
+        }
+#else
+        (void) allow_detach_kv_cold;
 #endif
         const bool full_live = allow_disk_fallback;
         if (ephemeral_guard_) allow_disk_fallback = false;
@@ -8561,7 +8647,7 @@ private:
             }
         }
         if (!cur().seq.empty()) {
-            if (!park(i, nullptr, true)) {
+            if (!park(i, nullptr, true, 0, /*allow_detach_kv_cold=*/have == 0)) {
                 if (ephemeral_refused_) return false;
                 clear_slot_keep_gpu(cur_);
             }
@@ -9328,12 +9414,20 @@ private:
         return spill_slot_to_disk_sync(s, required_marks, note);
     }
 
+    bool disk_kv_direct_mount_on() const {
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            return e_.supports_disk_kv_direct_mount();
+        }
+        return false;
+    }
+
     // Park cur() when disk tier is enabled:
     //  1) If RAM park is allowed and fits, capture in aligned 4096-cell blocks + tail in RAM (zero-cost spill later).
     //  2) Otherwise (RAM park disabled, budget full, or admit() refused — Basalt ff4268e3), overflow straight to disk
     //     asynchronously via detached 4096-cell blocks (with streamed direct write fallback if queue cap is too tight).
     bool park_with_disk(size_t keep, std::vector<Checkpoint>* pre_trim_marks = nullptr,
-                        bool allow_disk_fallback = false, int64_t min_keep = 0) {
+                        bool allow_disk_fallback = false, int64_t min_keep = 0,
+                        bool allow_detach_kv_cold = false) {
         Slot& s = cur();
         const bool can_stateless_tip = allow_disk_fallback && stateless_kv() && len(s) >= o_.park_min;
         const int64_t disk_end = s.marks.empty() ? 0 : s.marks.back().pos;
@@ -9481,11 +9575,11 @@ private:
                 return false;
             }
         }
-        park_current_to_disk(s, disk_end, t0);
+        park_current_to_disk(s, disk_end, t0, allow_detach_kv_cold);
         return false;  // not held in RAM slots_
     }
 
-    void park_current_to_disk(Slot& s, int64_t end, Clock::time_point t0) {
+    void park_current_to_disk(Slot& s, int64_t end, Clock::time_point t0, bool allow_detach_kv_cold = false) {
         const size_t rb = e_.row_bytes();
         const size_t sb = e_.state_bytes();
         const int64_t nb = end / kDiskBlockCells;
@@ -9496,6 +9590,322 @@ private:
         // Pre-flight size estimate BEFORE any GPU save_rows() DMA (fits-before-evict / zero wasted copies!).
         const auto align4k = [](uint64_t v) -> uint64_t { return (v + kDiskAlign - 1) / kDiskAlign * kDiskAlign; };
         const size_t kept_cp_count = std::min<size_t>(s.marks.size(), (size_t) (1 + kDiskTurnStates));
+
+        // Keep root + last kDiskTurnStates checkpoints (pos <= end).
+        std::vector<size_t> keep_idx;
+        if (!s.marks.empty()) {
+            size_t total_valid = 0;
+            for (const Checkpoint& m : s.marks) {
+                if (m.pos > end) break;
+                ++total_valid;
+            }
+            if (total_valid > 0) {
+                keep_idx.push_back(0);
+                const size_t start_tail = total_valid > (size_t) kDiskTurnStates ? total_valid - kDiskTurnStates : 1;
+                for (size_t i = start_tail; i < total_valid; ++i) {
+                    if (i != 0) keep_idx.push_back(i);
+                }
+            }
+        }
+
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (e_.supports_disk_kv_direct_mount()) {
+                const size_t kv_blk_b = e_.disk_kv_block_bytes();
+                const size_t idx_blk_b = e_.disk_idx_block_bytes();
+                const int cold_layers = e_.disk_kv_cold_layers();
+                const size_t cold_rstride = e_.disk_kv_cold_row_stride();
+                const uint64_t blk_layer_b = (uint64_t) kDiskBlockCells * (uint64_t) cold_rstride;
+                const uint64_t est_disk_dm =
+                    kDiskAlign * 4 + (uint64_t) end * sizeof(int32_t) +
+                    (uint64_t) kept_cp_count * (align4k(sb) + kDiskAlign * 3) +
+                    (uint64_t) nb * (align4k(kv_blk_b) + align4k(idx_blk_b) + kDiskAlign * 3) +
+                    (tail_n > 0 ? align4k((uint64_t) tail_n * rb) : 0);
+                if (!disk_->may_take(est_disk_dm)) {
+                    say("skipped", end, t0, slots_.size(), " (disk budget/space)");
+                    return;
+                }
+
+                DiskKvColdDetach detach_state;
+                bool detached_once = false;
+                std::shared_ptr<DiskHostBuffer> captured_tail;
+
+                auto make_detached_kv_handle = [&](int64_t b) -> MountedKvBlock {
+                    if ((size_t) b < detach_state.prev_mounted.size()) {
+                        return detach_state.prev_mounted[(size_t) b];
+                    }
+                    MountedKvBlock mb;
+                    mb.lease = detach_state.detached;
+                    mb.fd = detach_state.detached ? detach_state.detached->fd : -1;
+                    mb.base_offset = b * (int64_t) blk_layer_b;
+                    mb.layer_stride = detach_state.detached ? detach_state.detached->layout.layer_stride : 0;
+                    return mb;
+                };
+
+                auto build_async_dm = [&](bool allow_existing, DiskConversationSnapshot& snap, bool& oom,
+                                          bool& used_existing) -> bool {
+                    oom = false;
+                    used_existing = false;
+                    snap = DiskConversationSnapshot{};
+                    snap.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+                    snap.prompt_tokens = std::min(s.prompt, end);
+                    snap.row_bytes = rb;
+                    snap.state_bytes = sb;
+                    snap.kv_block_bytes = kv_blk_b;
+                    snap.idx_block_bytes = idx_blk_b;
+                    snap.kv_cold_layers = (int32_t) cold_layers;
+                    snap.kv_cold_row_stride = cold_rstride;
+
+                    uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) tail_n * rb;
+                    std::vector<uint64_t> reuse_skeys(keep_idx.size(), 0);
+                    for (size_t k = 0; k < keep_idx.size(); ++k) {
+                        const int64_t cpos = s.marks[keep_idx[k]].pos;
+                        if (allow_existing) {
+                            const uint64_t cp_pfx =
+                                disk_prefix_key(snap.tokens.data(), (size_t) cpos, disk_->identity());
+                            const uint64_t skey = find_disk_state_key(s, cpos, cp_pfx);
+                            if (skey != 0) {
+                                reuse_skeys[k] = skey;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        ram_need += sb;
+                    }
+                    std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        if (allow_existing && (size_t) b < s.disk_blocks.size()) {
+                            const uint64_t pfx = disk_prefix_key(
+                                snap.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                            if (s.disk_blocks[(size_t) b].first == pfx &&
+                                disk_->has_block(s.disk_blocks[(size_t) b].second)) {
+                                reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        ram_need += idx_blk_b;  // KV stays on detached/mounted FD (0 anonymous RAM)
+                    }
+                    if (!async_disk_ram_ok(ram_need, qcap)) return false;
+
+                    // Capture trailing partial rows BEFORE detaching kv_cold_fd_!
+                    if (tail_n > 0 && !captured_tail) {
+                        captured_tail = acquire_disk_buf((size_t) tail_n * rb);
+                        if (!captured_tail) {
+                            oom = true;
+                            return false;
+                        }
+                        e_.save_rows(tail_from, tail_n, captured_tail->data());
+                    }
+                    if (!detached_once) {
+                        detach_state = e_.detach_kv_cold_for_disk_park(end);
+                        detached_once = static_cast<bool>(detach_state.detached);
+                        if (!detached_once) return false;
+                    }
+                    snap.detached_temp_disk_bytes = detach_state.detached->approx_bytes;
+
+                    snap.checkpoints.reserve(keep_idx.size());
+                    for (size_t k = 0; k < keep_idx.size(); ++k) {
+                        const size_t idx = keep_idx[k];
+                        DiskCheckpointSnapshot cp;
+                        cp.pos = s.marks[idx].pos;
+                        cp.is_root = (idx == 0);
+                        if (reuse_skeys[k] != 0) {
+                            cp.existing_key = reuse_skeys[k];
+                        } else {
+                            cp.state = detach_blob(s.marks[idx].state);
+                            if (!cp.state.read) {
+                                oom = true;
+                                return false;
+                            }
+                        }
+                        snap.checkpoints.push_back(std::move(cp));
+                    }
+
+                    snap.blocks.reserve((size_t) nb);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        DiskBlockSnapshot blk;
+                        blk.block_index = b;
+                        if (reuse_keys[(size_t) b] != 0) {
+                            blk.existing_key = reuse_keys[(size_t) b];
+                            blk.kv_is_ram_resident = false;
+                            snap.blocks.push_back(std::move(blk));
+                            continue;
+                        }
+                        auto ibuf = acquire_disk_buf(idx_blk_b);
+                        if (!ibuf) {
+                            oom = true;
+                            return false;
+                        }
+                        e_.save_disk_idx_block(b, ibuf->data());
+                        MountedKvBlock mb = make_detached_kv_handle(b);
+                        DiskByteSource kv_bs = DiskByteSource::from_mounted_kv(mb, cold_layers, blk_layer_b);
+                        if (!kv_bs.read) {
+                            oom = true;
+                            return false;
+                        }
+                        blk.kv_data = std::move(kv_bs);
+                        blk.idx_data = DiskByteSource::from_buffer(std::move(ibuf));
+                        blk.kv_is_ram_resident = false;
+                        blk.direct_mount_source = std::move(mb);
+                        snap.blocks.push_back(std::move(blk));
+                    }
+                    if (tail_n > 0) {
+                        snap.tail_spans.push_back(
+                            {tail_from, tail_n, tail_n, DiskByteSource::from_buffer(captured_tail)});
+                    }
+                    return true;
+                };
+
+                if (allow_detach_kv_cold) {
+                    for (int pass = 0; pass < 2; ++pass) {
+                        DiskConversationSnapshot snap;
+                        bool oom = false;
+                        bool used_existing = false;
+                        if (!build_async_dm(pass == 0, snap, oom, used_existing)) break;
+                        if (disk_->put(std::move(snap), qcap)) {
+                            say_disk("parked", end, t0, slots_.size(), " (disk, async dm)");
+                            return;
+                        }
+                        if (pass == 0 && !used_existing) break;
+                    }
+                }
+
+                // Fallback: zero-RAM streamed direct-mount split write (also used when allow_detach_kv_cold == false,
+                // e.g. branch(), so live kv_cold_fd_ remains intact for subsequent cut()/load_state()!).
+                if (!disk_->may_take(est_disk_dm)) {
+                    say("skipped", end, t0, slots_.size(), " (disk queue/budget)");
+                    return;
+                }
+                if (!detached_once) e_.sync_disk_kv_cold();
+                std::string err;
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool allow_existing = (pass == 0);
+                    bool used_existing = false;
+                    DiskConversationSnapshot direct;
+                    direct.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+                    direct.prompt_tokens = std::min(s.prompt, end);
+                    direct.row_bytes = rb;
+                    direct.state_bytes = sb;
+                    direct.kv_block_bytes = kv_blk_b;
+                    direct.idx_block_bytes = idx_blk_b;
+                    direct.kv_cold_layers = (int32_t) cold_layers;
+                    direct.kv_cold_row_stride = cold_rstride;
+                    direct.checkpoints.reserve(keep_idx.size());
+                    for (size_t idx : keep_idx) {
+                        const int64_t cpos = s.marks[idx].pos;
+                        const uint64_t cp_pfx =
+                            disk_prefix_key(direct.tokens.data(), (size_t) cpos, disk_->identity());
+                        const uint64_t existing_skey = allow_existing ? find_disk_state_key(s, cpos, cp_pfx) : 0;
+                        if (existing_skey != 0) {
+                            direct.checkpoints.push_back({cpos, idx == 0, {}, existing_skey});
+                            used_existing = true;
+                        } else {
+                            const uint8_t* p = s.marks[idx].state ? s.marks[idx].state->data() : nullptr;
+                            if (!p) return;
+                            direct.checkpoints.push_back({cpos, idx == 0, DiskByteSource::from_raw(p, sb), 0});
+                        }
+                    }
+                    std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+                    bool need_full_block_stage = false;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        if (allow_existing && (size_t) b < s.disk_blocks.size()) {
+                            const uint64_t pfx = disk_prefix_key(
+                                direct.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                            if (s.disk_blocks[(size_t) b].first == pfx &&
+                                disk_->has_block(s.disk_blocks[(size_t) b].second)) {
+                                reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        need_full_block_stage = true;
+                    }
+                    auto idx_stage =
+                        std::make_shared<DiskHostBuffer>(need_full_block_stage ? idx_blk_b : 0, false);
+                    if (!idx_stage->ptr && need_full_block_stage && idx_blk_b > 0) {
+                        say("skipped", end, t0, slots_.size(), " (disk oom)");
+                        return;
+                    }
+                    auto idx_staged_blk = std::make_shared<int64_t>(-1);
+                    auto make_dm_kv_source = [&](int64_t b) -> DiskByteSource {
+                        if (detached_once) {
+                            return DiskByteSource::from_mounted_kv(
+                                make_detached_kv_handle(b), cold_layers, blk_layer_b);
+                        }
+                        DiskByteSource bs;
+                        bs.size = kv_blk_b;
+                        bs.read = [this, b](uint64_t off, uint8_t* dst, uint64_t n) -> bool {
+                            return e_.read_disk_kv_block(b, off, dst, n);
+                        };
+                        return bs;
+                    };
+                    auto make_dm_idx_source = [&](int64_t b) -> DiskByteSource {
+                        DiskByteSource bs;
+                        bs.size = idx_blk_b;
+                        bs.read = [this, idx_stage, idx_staged_blk, b, idx_blk_b](
+                                      uint64_t off, uint8_t* dst, uint64_t n) -> bool {
+                            if (*idx_staged_blk != b) {
+                                e_.save_disk_idx_block(b, idx_stage->data());
+                                *idx_staged_blk = b;
+                            }
+                            if (off > idx_blk_b || n > idx_blk_b - off) return false;
+                            if (n > 0) std::memcpy(dst, idx_stage->data() + off, (size_t) n);
+                            return true;
+                        };
+                        return bs;
+                    };
+                    direct.blocks.reserve((size_t) nb);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        DiskBlockSnapshot blk;
+                        blk.block_index = b;
+                        blk.kv_is_ram_resident = false;
+                        if (reuse_keys[(size_t) b] != 0) {
+                            blk.existing_key = reuse_keys[(size_t) b];
+                        } else {
+                            blk.kv_data = make_dm_kv_source(b);
+                            blk.idx_data = make_dm_idx_source(b);
+                        }
+                        direct.blocks.push_back(std::move(blk));
+                    }
+                    if (tail_n > 0) {
+                        if (captured_tail) {
+                            direct.tail_spans.push_back(
+                                {tail_from, tail_n, tail_n, DiskByteSource::from_buffer(captured_tail)});
+                        } else {
+                            auto tail_stage = std::make_shared<DiskHostBuffer>((size_t) tail_n * rb, false);
+                            if (!tail_stage->ptr) {
+                                say("skipped", end, t0, slots_.size(), " (disk oom)");
+                                return;
+                            }
+                            auto tail_loaded = std::make_shared<bool>(false);
+                            DiskByteSource tbs;
+                            tbs.size = (uint64_t) tail_n * rb;
+                            tbs.read = [this, tail_stage, tail_loaded, tail_from, tail_n, rb](
+                                           uint64_t off, uint8_t* dst, uint64_t n) -> bool {
+                                if (!*tail_loaded) {
+                                    e_.save_rows(tail_from, tail_n, tail_stage->data());
+                                    *tail_loaded = true;
+                                }
+                                const uint64_t total = (uint64_t) tail_n * rb;
+                                if (off > total || n > total - off) return false;
+                                if (n > 0) std::memcpy(dst, tail_stage->data() + off, (size_t) n);
+                                return true;
+                            };
+                            direct.tail_spans.push_back({tail_from, tail_n, tail_n, std::move(tbs)});
+                        }
+                    }
+                    if (disk_->write(direct, err)) {
+                        sync_slot_disk_keys(s, direct.tokens);
+                        say_disk("parked", end, t0, slots_.size(), " (disk, streamed dm)");
+                        return;
+                    }
+                    if (pass == 0 && !used_existing) break;
+                }
+                say("skipped", end, t0, slots_.size(), " (disk write failed)");
+                return;
+            }
+        }
+
         const uint64_t est_disk =
             kDiskAlign * 4 + (uint64_t) end * sizeof(int32_t) +
             (uint64_t) kept_cp_count * (align4k(sb) + kDiskAlign * 3) +
@@ -9516,23 +9926,6 @@ private:
             }
             return nullptr;
         };
-
-        // Keep root + last kDiskTurnStates checkpoints (pos <= end).
-        std::vector<size_t> keep_idx;
-        if (!s.marks.empty()) {
-            size_t total_valid = 0;
-            for (const Checkpoint& m : s.marks) {
-                if (m.pos > end) break;
-                ++total_valid;
-            }
-            if (total_valid > 0) {
-                keep_idx.push_back(0);
-                const size_t start_tail = total_valid > (size_t) kDiskTurnStates ? total_valid - kDiskTurnStates : 1;
-                for (size_t i = start_tail; i < total_valid; ++i) {
-                    if (i != 0) keep_idx.push_back(i);
-                }
-            }
-        }
 
         auto build_async_snapshot = [&](bool allow_existing, DiskConversationSnapshot& snap, bool& oom,
                                         bool& used_existing) -> bool {
@@ -9810,11 +10203,21 @@ private:
         const auto align4k = [](uint64_t v) -> uint64_t { return (v + kDiskAlign - 1) / kDiskAlign * kDiskAlign; };
         const size_t raw_cp_count = (opt_slot ? opt_slot->marks.size() : 0) + (need_live_end_state ? 1 : 0);
         const size_t kept_cp_count = std::min<size_t>(std::max<size_t>(raw_cp_count, 1), (size_t) (1 + kDiskTurnStates));
-        const uint64_t est_disk =
+        const bool use_dm_flush = disk_kv_direct_mount_on();
+        uint64_t est_disk =
             kDiskAlign * 4 + (uint64_t) end * sizeof(int32_t) +
             (uint64_t) kept_cp_count * (align4k(sb) + kDiskAlign * 3) +
-            (uint64_t) nb * (align4k((uint64_t) kDiskBlockCells * rb) + kDiskAlign * 3) +
             (tail_n > 0 ? align4k((uint64_t) tail_n * rb) : 0);
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (use_dm_flush) {
+                est_disk += (uint64_t) nb *
+                            (align4k(e_.disk_kv_block_bytes()) + align4k(e_.disk_idx_block_bytes()) + kDiskAlign * 3);
+            } else {
+                est_disk += (uint64_t) nb * (align4k((uint64_t) kDiskBlockCells * rb) + kDiskAlign * 3);
+            }
+        } else {
+            est_disk += (uint64_t) nb * (align4k((uint64_t) kDiskBlockCells * rb) + kDiskAlign * 3);
+        }
         const Clock::time_point t0 = Clock::now();
         if (!disk_->may_take(est_disk)) {
             say("skipped", end, t0, slots_.size(), " (disk flush budget/space)");
@@ -9877,6 +10280,117 @@ private:
             }
             return !snap.checkpoints.empty() && snap.checkpoints.back().pos == end;
         };
+
+        // Direct-mount read-only split-section flush (zero KV RAM copy, preserves live engine state).
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (use_dm_flush) {
+                const size_t kv_blk_b = e_.disk_kv_block_bytes();
+                const size_t idx_blk_b = e_.disk_idx_block_bytes();
+                const int cold_layers = e_.disk_kv_cold_layers();
+                const size_t cold_rstride = e_.disk_kv_cold_row_stride();
+                e_.sync_disk_kv_cold();
+                std::string err;
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool allow_existing = (pass == 0);
+                    bool used_existing = false;
+                    std::vector<uint64_t> reuse_skeys(flush_keep_idx.size(), 0);
+                    for (size_t i = 0; i < flush_keep_idx.size(); ++i) {
+                        if (allow_existing && opt_slot) {
+                            const int64_t cpos = opt_slot->marks[flush_keep_idx[i]].pos;
+                            const uint64_t cp_pfx =
+                                disk_prefix_key(cut_tokens.data(), (size_t) cpos, disk_->identity());
+                            const uint64_t skey = find_disk_state_key(*opt_slot, cpos, cp_pfx);
+                            if (skey != 0) {
+                                reuse_skeys[i] = skey;
+                                used_existing = true;
+                            }
+                        }
+                    }
+                    std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+                    bool need_full_block_stage = false;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        if (allow_existing && opt_slot && (size_t) b < opt_slot->disk_blocks.size()) {
+                            const uint64_t pfx = disk_prefix_key(
+                                cut_tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                            if (opt_slot->disk_blocks[(size_t) b].first == pfx &&
+                                disk_->has_block(opt_slot->disk_blocks[(size_t) b].second)) {
+                                reuse_keys[(size_t) b] = opt_slot->disk_blocks[(size_t) b].second;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        need_full_block_stage = true;
+                    }
+                    DiskConversationSnapshot direct;
+                    direct.tokens = cut_tokens;
+                    direct.prompt_tokens = std::min(prompt_tokens, end);
+                    direct.row_bytes = rb;
+                    direct.state_bytes = sb;
+                    direct.kv_block_bytes = kv_blk_b;
+                    direct.idx_block_bytes = idx_blk_b;
+                    direct.kv_cold_layers = (int32_t) cold_layers;
+                    direct.kv_cold_row_stride = cold_rstride;
+                    if (!append_checkpoints(direct, /*detach_blobs=*/false, reuse_skeys)) return false;
+
+                    auto idx_stage =
+                        std::make_shared<DiskHostBuffer>(need_full_block_stage ? idx_blk_b : 0, false);
+                    if (!idx_stage->ptr && need_full_block_stage && idx_blk_b > 0) return false;
+                    auto idx_staged_blk = std::make_shared<int64_t>(-1);
+                    direct.blocks.reserve((size_t) nb);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        DiskBlockSnapshot blk;
+                        blk.block_index = b;
+                        blk.kv_is_ram_resident = false;
+                        if (reuse_keys[(size_t) b] != 0) {
+                            blk.existing_key = reuse_keys[(size_t) b];
+                        } else {
+                            blk.kv_data.size = kv_blk_b;
+                            blk.kv_data.read = [this, b](uint64_t off, uint8_t* dst, uint64_t len_b) -> bool {
+                                return e_.read_disk_kv_block(b, off, dst, len_b);
+                            };
+                            blk.idx_data.size = idx_blk_b;
+                            blk.idx_data.read = [this, idx_stage, idx_staged_blk, b, idx_blk_b](
+                                                    uint64_t off, uint8_t* dst, uint64_t len_b) -> bool {
+                                if (*idx_staged_blk != b) {
+                                    e_.save_disk_idx_block(b, idx_stage->data());
+                                    *idx_staged_blk = b;
+                                }
+                                if (off > idx_blk_b || len_b > idx_blk_b - off) return false;
+                                if (len_b > 0) std::memcpy(dst, idx_stage->data() + off, (size_t) len_b);
+                                return true;
+                            };
+                        }
+                        direct.blocks.push_back(std::move(blk));
+                    }
+                    if (tail_n > 0) {
+                        auto tail_stage = std::make_shared<DiskHostBuffer>((size_t) tail_n * rb, false);
+                        if (!tail_stage->ptr) return false;
+                        auto tail_loaded = std::make_shared<bool>(false);
+                        DiskByteSource tbs;
+                        tbs.size = (uint64_t) tail_n * rb;
+                        tbs.read = [this, tail_stage, tail_loaded, tail_from, tail_n, rb](
+                                       uint64_t off, uint8_t* dst, uint64_t len_b) -> bool {
+                            if (!*tail_loaded) {
+                                e_.save_rows(tail_from, tail_n, tail_stage->data());
+                                *tail_loaded = true;
+                            }
+                            const uint64_t total = (uint64_t) tail_n * rb;
+                            if (off > total || len_b > total - off) return false;
+                            if (len_b > 0) std::memcpy(dst, tail_stage->data() + off, (size_t) len_b);
+                            return true;
+                        };
+                        direct.tail_spans.push_back({tail_from, tail_n, tail_n, std::move(tbs)});
+                    }
+                    if (disk_->write(direct, err)) {
+                        if (opt_slot) sync_slot_disk_keys(*opt_slot, cut_tokens);
+                        say_disk("parked", end, t0, slots_.size(), " (disk, flush streamed dm)");
+                        return true;
+                    }
+                    if (pass == 0 && !used_existing) break;
+                }
+                return false;
+            }
+        }
 
         auto find_ram_block = [&](int64_t block_idx) -> const Rows* {
             if (!opt_slot) return nullptr;
@@ -10059,7 +10573,7 @@ private:
             cur_ = s_idx;
             bind_seq(phys);
         } else if (!cur().seq.empty()) {
-            if (park(slots_.size(), nullptr, true)) {
+            if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                 const size_t old = cur_;
                 detach_gpu_from_slot(old);
                 cur_ = take(old);
@@ -10073,6 +10587,17 @@ private:
         const Clock::time_point t_restore = Clock::now();
         clear_slot_keep_gpu(cur_);
         e_.reset();
+
+        DiskLoadOptions load_opts;
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (e_.supports_disk_kv_direct_mount()) {
+                load_opts.skip_root_cp = true;
+                load_opts.direct_mount_kv = true;
+                load_opts.expect_kv_block_bytes = e_.disk_kv_block_bytes();
+                load_opts.expect_idx_block_bytes = e_.disk_idx_block_bytes();
+                load_opts.kv_layer_stride = (int64_t) ((uint64_t) kDiskBlockCells * e_.disk_kv_cold_row_stride());
+            }
+        }
 
         DiskRestoreResult res;
         std::string err;
@@ -10099,20 +10624,46 @@ private:
                         throw;
                     }
                 },
-                err);
+                err, load_opts);
+            if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+                if (ok && res.direct_mounted) {
+                    try {
+                        const Clock::time_point st0 = Clock::now();
+                        e_.mount_kv_cold_blocks(std::move(res.mounted_blocks));
+                        for (size_t b = 0; b < res.idx_blocks.size(); ++b) {
+                            e_.load_disk_idx_block((int64_t) b, res.idx_blocks[b].data());
+                        }
+                        row_sink_ms += std::chrono::duration<double, std::milli>(Clock::now() - st0).count();
+                    } catch (const std::exception& e) {
+                        e_.unmount_kv_cold_blocks();
+                        if (o_.recoverable_load_error && o_.recoverable_load_error(e)) {
+                            load_err = e.what();
+                            ok = false;
+                        } else {
+                            throw;
+                        }
+                    }
+                }
+            }
             load_batch.finish(false);
         }
         const double load_streamed_ms =
             std::chrono::duration<double, std::milli>(Clock::now() - t_stream0).count();
         const double read_ms = std::max(0.0, load_streamed_ms - row_sink_ms);
         if (!ok || res.match_state.size() != e_.state_bytes()) {
+            if constexpr (detail::HasDiskKvDirectMountApi<E>::value) e_.unmount_kv_cold_blocks();
             e_.reset();
             const std::string& msg = !load_err.empty() ? load_err : err;
             if (o_.log && !msg.empty()) std::fprintf(o_.log, "strata-poly: %s\n", msg.c_str());
             return 0;
         }
         const Clock::time_point t_state0 = Clock::now();
-        timed_load_state(res.match_state.data(), dm.tokens);
+        try {
+            timed_load_state(res.match_state.data(), dm.tokens);
+        } catch (...) {
+            if constexpr (detail::HasDiskKvDirectMountApi<E>::value) e_.unmount_kv_cold_blocks();
+            throw;
+        }
         const double state_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_state0).count();
 
         Slot in;
@@ -10153,8 +10704,8 @@ private:
         assign_slot_keep_gpu(cur_, std::move(in));
         cur_fresh_ = true;
         char note_buf[128];
-        std::snprintf(note_buf, sizeof(note_buf), " (disk: read=%.1fms sink=%.1fms state=%.1fms)",
-                      read_ms, row_sink_ms, state_ms);
+        std::snprintf(note_buf, sizeof(note_buf), " (disk%s: read=%.1fms sink=%.1fms state=%.1fms)",
+                      res.direct_mounted ? ", dm" : "", read_ms, row_sink_ms, state_ms);
         say_disk("restored", dm.tokens, t_restore, slots_.size(), note_buf);
         return dm.tokens;
     }

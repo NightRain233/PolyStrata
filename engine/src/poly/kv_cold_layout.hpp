@@ -7,7 +7,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace strata::poly {
 
@@ -97,8 +102,42 @@ struct KvColdMissRun {
     int len;
 };
 
+/// Read-only direct-mounted 4096-row interleaved cold-KV block backed by an open POSIX FD
+/// (either an on-disk `.bcs` block file pinned via DiskMountedLease or a detached sparse temp FD).
+struct MountedKvBlock {
+    std::shared_ptr<const void> lease;  ///< keeps FD + DiskConversationStore reading_ refcount (or KvColdDetached) alive
+    int fd = -1;
+    int64_t base_offset = 0;            ///< byte offset of (cold_layer=0, local_row=0) inside fd
+    int64_t layer_stride = 0;           ///< byte stride between cold_layer and cold_layer+1 inside fd
+};
+
+/// Ownership handle for a detached unlinked sparse cold-KV temp file moved out of Qwen4 on async disk park.
+struct KvColdDetached {
+    int fd = -1;
+    KvColdLayout layout;
+    int n_layers = 0;
+    uint64_t approx_bytes = 0;          ///< approximate resident sparse bytes on disk for free-space floor accounting
+
+    KvColdDetached() = default;
+    ~KvColdDetached() noexcept {
+#if !defined(_WIN32)
+        if (fd >= 0) ::close(fd);
+#endif
+        fd = -1;
+    }
+    KvColdDetached(const KvColdDetached&) = delete;
+    KvColdDetached& operator=(const KvColdDetached&) = delete;
+};
+
+/// Result of detaching live cold KV state on room-switch park (zero-copy FD move + snapshot of prior mounted blocks).
+struct DiskKvColdDetach {
+    std::shared_ptr<KvColdDetached> detached;
+    std::vector<MountedKvBlock> prev_mounted;
+};
+
 inline void build_kv_cold_miss_runs(const KvColdMissItem* sorted_items, int n_miss, size_t block_bytes,
-                                    bool allow_gap_coalesce, std::vector<KvColdMissRun>& runs_out) {
+                                    bool allow_gap_coalesce, std::vector<KvColdMissRun>& runs_out,
+                                    int32_t split_block_mod = 0) {
     runs_out.clear();
     if (!sorted_items || n_miss <= 0) return;
 
@@ -116,6 +155,9 @@ inline void build_kv_cold_miss_runs(const KvColdMissItem* sorted_items, int n_mi
         int len = 1;
         while (i + len < n_miss) {
             const int64_t next_blk = sorted_items[i + len].blk;
+            if (split_block_mod > 0 && (next_blk / split_block_mod) != (first_blk / split_block_mod)) {
+                break;
+            }
             const int64_t step = next_blk - prev_blk;
             if (step == 0) {
                 // Defensive: GPU mark-dedup prevents duplicate blocks, keep inside run without advancing span.
