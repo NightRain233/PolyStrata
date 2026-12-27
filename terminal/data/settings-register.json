@@ -47787,6 +47787,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BCO_MULTI_WAVE",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 323,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1/true/on/yes to admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (up to 4 * max_read total rows) and slice lead + followers across balanced window-aligned waves.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BCO_NO_SPLIT_MARK",
    "backends": [
     "cuda-hip",
@@ -49185,6 +49219,39 @@
    "status": "research",
    "owner": "poly",
    "note": "Opt-in default-OFF async RingStagePipe cold-expert staging on aside_ + stagers_ (alone=true) during CUDA token-aggregated MoE prefill. Scoped strictly to RingStagePipe (no effect when STRATA_POLY_CUDA_AGG_RING_STAGE=0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_BCO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_moe_agg.hpp",
+     "line": 131,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Default OFF (0); set =1/true/on/yes to enable CUDA/HIP token-aggregated MoE prefill (cuda_moe_agg) for multi-sequence BCO co-read passes.",
    "retire_after": "",
    "retired_in": ""
   },
