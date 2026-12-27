@@ -189,12 +189,16 @@ struct CudaTierDefaults {
     bool cuda_agg_async_stage = false;      // STRATA_POLY_CUDA_AGG_ASYNC_STAGE
     bool qsa_gather_epoch_reuse = false;    // STRATA_POLY_QSA_GATHER_EPOCH_REUSE
 
+    // Graduated sm89-24g-linux-resident lossless Bucket A boolean fields (bit 61)
+    bool cuda_pinned_park = false;          // STRATA_POLY_CUDA_PINNED_PARK
+
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
     int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192=auto on sm120-8g-wddm-32g)
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g when batch>=2 && kv_block_cache)
+    int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
 };
 
 // ---- Env parsing & rollback API ----
@@ -339,6 +343,14 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.dense_q8_requant = true;
         d.q8p_wide_tc = true;
         d.cuda_bf16_wide_gemv = true;
+        d.cuda_kv_cow = true;
+        d.cuda_indirect_graph = true;
+        d.cuda_copy_seq_batch = true;
+        d.cuda_moe_iq3s_tc = true;
+        if (topo.host_ram_bytes >= (uint64_t(32) << 30)) {
+            d.cuda_pinned_park = true;
+            d.cuda_pinned_park_mib = 1024;
+        }
         return d;
     }
 
@@ -422,6 +434,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.vmm_big_pool = true;
         if (!partial_cache_expected) {
             d.dense_tc_skip_output_note = true;
+            d.cuda_kv_cow = true;
         }
         return d;
     }
@@ -590,6 +603,21 @@ inline bool cuda_draft_rows_graph_excluded_by_indirect(const char* draft_rows_en
     if (draft_rows_env && *draft_rows_env) return false;
     return indirect_env != nullptr && indirect_env[0] != '\0' &&
            !(indirect_env[0] == '1' && indirect_env[1] == '\0');
+}
+
+/// Pure resolver for the default (non-explicit-MIB) PinnedParkPool host arena cap in MiB:
+/// - `default_budget_mib <= 0` always returns 0 (zero-conversation-cache runs allocate 0 B).
+/// - Legacy default is `min(default_budget_mib, 4096)`.
+/// - When `park_env` is unset/empty (activated via tier autotune) and `tier_mib > 0`, caps to `min(cap, tier_mib)`.
+/// - When `park_env` is explicitly set (e.g. STRATA_POLY_CUDA_PINNED_PARK=1), preserves the legacy cap unchanged.
+inline int64_t resolve_cuda_pinned_park_default_mib(int64_t default_budget_mib, const char* park_env,
+                                                    int tier_mib) noexcept {
+    if (default_budget_mib <= 0) return 0;
+    int64_t cap = default_budget_mib < 4096 ? default_budget_mib : 4096;
+    if ((!park_env || !*park_env) && tier_mib > 0 && tier_mib < cap) {
+        cap = tier_mib;
+    }
+    return cap;
 }
 
 /// Runtime env wrappers for static exclusion telemetry (name table avoids duplicate settings-register reads).
@@ -831,11 +859,13 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cpu_iq3_fast_vbmi != base.cpu_iq3_fast_vbmi) ++n;
     if (d.cuda_agg_async_stage != base.cuda_agg_async_stage) ++n;
     if (d.qsa_gather_epoch_reuse != base.qsa_gather_epoch_reuse) ++n;
+    if (d.cuda_pinned_park != base.cuda_pinned_park) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
     if (d.ple_win_stride != base.ple_win_stride) ++n;
     if (d.partial_writing_chunk != base.partial_writing_chunk) ++n;
+    if (d.cuda_pinned_park_mib != base.cuda_pinned_park_mib) ++n;
     return n;
 }
 
@@ -907,6 +937,7 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     if (d.cpu_iq3_fast_vbmi) f |= (uint64_t(1) << 58);
     if (d.cuda_agg_async_stage) f |= (uint64_t(1) << 59);
     if (d.qsa_gather_epoch_reuse) f |= (uint64_t(1) << 60);
+    if (d.cuda_pinned_park) f |= (uint64_t(1) << 61);
     return f;
 }
 
@@ -971,6 +1002,7 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.cpu_iq3_fast_vbmi = (f & (uint64_t(1) << 58)) != 0;
     d.cuda_agg_async_stage = (f & (uint64_t(1) << 59)) != 0;
     d.qsa_gather_epoch_reuse = (f & (uint64_t(1) << 60)) != 0;
+    d.cuda_pinned_park = (f & (uint64_t(1) << 61)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -997,6 +1029,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> cuda_agg_ring_stage_cap_mib{0};
     std::atomic<int32_t> ple_win_stride{0};
     std::atomic<int32_t> partial_writing_chunk{0};
+    std::atomic<int32_t> cuda_pinned_park_mib{0};
 };
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
@@ -1033,6 +1066,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
                                          std::memory_order_relaxed);
     st.ple_win_stride.store(static_cast<int32_t>(d.ple_win_stride), std::memory_order_relaxed);
     st.partial_writing_chunk.store(static_cast<int32_t>(d.partial_writing_chunk), std::memory_order_relaxed);
+    st.cuda_pinned_park_mib.store(static_cast<int32_t>(d.cuda_pinned_park_mib), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -1052,6 +1086,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t arsc = st.cuda_agg_ring_stage_cap_mib.load(std::memory_order_relaxed);
         const int32_t pws = st.ple_win_stride.load(std::memory_order_relaxed);
         const int32_t pwc = st.partial_writing_chunk.load(std::memory_order_relaxed);
+        const int32_t cppm = st.cuda_pinned_park_mib.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
@@ -1066,6 +1101,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.cuda_agg_ring_stage_cap_mib = static_cast<int>(arsc);
             d.ple_win_stride = static_cast<int>(pws);
             d.partial_writing_chunk = static_cast<int>(pwc);
+            d.cuda_pinned_park_mib = static_cast<int>(cppm);
             return d;
         }
     }
