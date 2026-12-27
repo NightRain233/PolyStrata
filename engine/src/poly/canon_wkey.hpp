@@ -89,26 +89,29 @@ inline bool parse_cuda_draft_rows_graph_env(const char* raw) noexcept {
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
-/// Pure resolver for opt-in STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH (strictly Default-OFF):
-/// requires both explicit STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 and cuda_indirect_graph_enabled() as prerequisite.
+/// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH:
+/// requires `indirect_graph_on` prerequisite; when `draft_rows_env` is non-empty, explicit `"1"` enables
+/// and any other non-empty string disables; when unset/empty, falls back to `tier_default`.
 inline bool resolve_cuda_draft_rows_graph_enabled(const char* draft_rows_env,
-                                                  bool indirect_graph_on) noexcept {
-    return indirect_graph_on && parse_cuda_draft_rows_graph_env(draft_rows_env);
+                                                  bool indirect_graph_on,
+                                                  bool tier_default = false) noexcept {
+    if (!indirect_graph_on) return false;
+    if (draft_rows_env && *draft_rows_env) return parse_cuda_draft_rows_graph_env(draft_rows_env);
+    return tier_default;
 }
 
-/// Opt-in CUDA indirect draft_rows_of() graph cache + fused keep_step() copy kernels.
-/// Strictly Default-OFF on all tiers (including sm120-96g 0-env where cuda_indirect_graph is default-ON);
-/// requires both STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 and cuda_indirect_graph_enabled().
+/// CUDA indirect draft_rows_of() graph cache + fused keep_step() copy kernels.
+/// Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers.
+/// Requires cuda_indirect_graph_enabled() prerequisite; explicit STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=0/1 overrides live.
 inline bool cuda_draft_rows_graph_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    static const bool env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return resolve_cuda_draft_rows_graph_enabled(env ? "1" : "0", cuda_indirect_graph_enabled());
+    const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
+    return resolve_cuda_draft_rows_graph_enabled(
+        (v && *v) ? v : nullptr, cuda_indirect_graph_enabled(),
+        cuda_detail::active_cuda_tier_defaults().cuda_draft_rows_graph);
 #endif
 }
 

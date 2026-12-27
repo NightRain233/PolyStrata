@@ -8,6 +8,9 @@
 #include <cstdlib>
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/hw_topo.hpp"
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+#include "cuda_hw_topo.hpp"
 #endif
 
 namespace strata::poly {
@@ -64,14 +67,21 @@ inline void set_qsa_shared_pfx_for_test(int v) noexcept {
     detail::qsa_shared_pfx_override().store(v, std::memory_order_relaxed);
 }
 
-/// Opt-in toggle for CUDA/HIP grouped shared-prefix QSA indexer scoring in concurrent batch decode
-/// (STRATA_POLY_QSA_SHARED_PFX, default OFF / 0).
+/// Toggle for CUDA/HIP grouped shared-prefix QSA indexer scoring in concurrent batch decode
+/// (STRATA_POLY_QSA_SHARED_PFX: default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE;
+/// opt-in default OFF on other tiers and HIP).
 inline bool qsa_shared_pfx_enabled() noexcept {
     const int ov = detail::qsa_shared_pfx_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    static const bool env = parse_qsa_tree_shared_pfx_env(std::getenv("STRATA_POLY_QSA_SHARED_PFX"));
-    return env;
+    const char* v = std::getenv("STRATA_POLY_QSA_SHARED_PFX");
+    const char* raw = (v && *v) ? v : nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return cuda_detail::resolve_cuda_qsa_shared_pfx_enabled(
+        raw, cuda_detail::active_cuda_tier_defaults().cuda_qsa_shared_pfx);
+#else
+    return parse_qsa_tree_shared_pfx_env(raw);
+#endif
 #else
     return false;
 #endif

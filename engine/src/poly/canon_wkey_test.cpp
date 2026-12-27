@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 using strata::poly::append_canon_step_wkey;
@@ -499,23 +500,80 @@ void test_indirect_draft_rows_env_and_gkey() {
     CHECK(!parse_cuda_draft_rows_graph_env(" 1"));
     CHECK(parse_cuda_draft_rows_graph_env("1"));
 
-    // Decoupled from default-ON cuda_indirect_graph (sm120-96g 0-env):
-    // when STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH is unset/off, MUST remain OFF even when indirect_graph_on == true!
+    // 2-arg backward compatibility (default tier_default = false):
+    // when STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH is unset/off, stays OFF even when indirect_graph_on == true.
     CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/true));
     CHECK(!resolve_cuda_draft_rows_graph_enabled("", /*indirect_graph_on=*/true));
     CHECK(!resolve_cuda_draft_rows_graph_enabled("0", /*indirect_graph_on=*/true));
     // Requires cuda_indirect_graph_enabled() as prerequisite even when env == "1".
     CHECK(!resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/false));
-    // Active ONLY when BOTH STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 AND indirect_graph_on == true.
+    // Active when BOTH STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 AND indirect_graph_on == true.
     CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true));
+
+    // 3-arg tri-state with tier_default == true (verified sm120-96g-linux):
+    CHECK(resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(resolve_cuda_draft_rows_graph_enabled("", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("0", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("false", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("true", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    // Prerequisite indirect_graph_on == false always overrides both tier_default and explicit env.
+    CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/false, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/false, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/true, /*tier_default=*/false));
+    CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true, /*tier_default=*/false));
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
-    CHECK(!cuda_draft_rows_graph_enabled());
+    {
+        strata::poly::cuda_detail::CudaTierDefaults d{};
+        d.cuda_indirect_graph = true;
+        d.cuda_draft_rows_graph = true;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(d);
+        CHECK(!cuda_draft_rows_graph_enabled());
+        strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+    }
 #else
-    // Without STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 in the process env, live getter stays OFF (0-env default-OFF).
+    // Baseline tier stays OFF when STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH is not "1".
     const char* raw_dr = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
     if (!parse_cuda_draft_rows_graph_env(raw_dr)) CHECK(!cuda_draft_rows_graph_enabled());
+
+    // Live tri-state and zero stale static caching across active tier and env changes.
+    if (strata::poly::cuda_indirect_graph_env_state() < 0) {
+        auto set_env_local = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
+        const bool had_prev = (raw_dr != nullptr);
+        const std::string prev = had_prev ? std::string(raw_dr) : std::string();
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+
+        strata::poly::cuda_detail::CudaTierDefaults d{};
+        d.cuda_indirect_graph = true;
+        d.cuda_draft_rows_graph = true;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(d);
+        CHECK(cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "0");
+        CHECK(!cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+        CHECK(cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+        CHECK(cuda_draft_rows_graph_enabled());
+
+        d.cuda_indirect_graph = false;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(d);
+        CHECK(!cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+        CHECK(!cuda_draft_rows_graph_enabled());
+
+        strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+        if (had_prev) set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", prev.c_str());
+        else set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+    }
 #endif
 
     // Store-only mode (out == nullptr): mode=2, 5 ints, completely independent of rows[i].seq,

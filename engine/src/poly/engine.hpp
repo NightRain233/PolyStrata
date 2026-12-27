@@ -1864,6 +1864,9 @@ protected:
     virtual bool supports_moe_agg() const { return false; }
     /// Whether early alloc_caches() latched an auto-promoted FP16 QSA index pool that requires TC.
     virtual bool latched_idx_pool_fp16_tc() const noexcept { return false; }
+    /// Called once after settled CUDA hardware-tier defaults are published (post-fill_expert_cache(),
+    /// outside CUDA Graph capture) so architectures can prepare kernels newly enabled by tier defaults.
+    virtual void on_cuda_tier_defaults_settled() {}
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }
