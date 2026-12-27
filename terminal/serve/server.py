@@ -5350,7 +5350,8 @@ class StrataEngine:
 
     def _tokenizing_should_wait_locked(self, exclude_token, lead_prefix_sig, *,
                                        allow_shared_prefix: bool = True,
-                                       non_shared_budget: int | None = None) -> bool:
+                                       non_shared_budget: int | None = None,
+                                       strict_budget: bool = False) -> bool:
         """True if another in-flight tokenizing request could plausibly coalesce with this leader
         (matching 4 KiB prefix signature when `allow_shared_prefix` is True, or short/unknown length
         fitting the non-shared token budget). Caller holds slot_cv."""
@@ -5361,10 +5362,10 @@ class StrataEngine:
             return int(getattr(self, "_tokenizing_reqs", 0) or 0) > 0
         if non_shared_budget is None:
             est_cap = COALESCE_TOKENS // 2
+        elif strict_budget:
+            est_cap = max(0, non_shared_budget)
         else:
             est_cap = max(non_shared_budget, int(non_shared_budget * 1.25))
-            if allow_shared_prefix:
-                est_cap = max(est_cap, COALESCE_TOKENS // 2)
         if isinstance(tokens, dict):
             for tok, meta in tokens.items():
                 if tok is exclude_token:
@@ -5374,7 +5375,9 @@ class StrataEngine:
                 sig, est_tokens = meta if isinstance(meta, tuple) and len(meta) == 2 else (None, None)
                 if allow_shared_prefix and sig is not None and sig == lead_prefix_sig:
                     return True
-                if est_tokens is None or est_tokens <= est_cap:
+                if est_tokens is None:
+                    return True
+                if (not strict_budget or est_cap >= 32) and est_tokens <= est_cap:
                     return True
             return False
         for tok in tokens:
@@ -5464,6 +5467,8 @@ class StrataEngine:
     CO_OK_PRIORITY_TTL_STABILIZE_S = 1.0    # opt-in STRATA_COALESCE_WAVE_STABILIZE=1 BCOK priority TTL for large waves
     COALESCE_TOK_WAIT_S = 0.150             # default in-flight tokenization coalescing wait cap
     COALESCE_TOK_WAIT_STABILIZE_S = 0.400   # opt-in STRATA_COALESCE_WAVE_STABILIZE=1 tokenization wait cap
+    COALESCE_WARM_SETTLE_IDLE_S = 0.002     # warm_unread burst-settle quiesce window when WAIT_MS=0 and >=2 waiters
+    COALESCE_WARM_SETTLE_MAX_S = 0.008      # warm_unread burst-settle total wait cap when WAIT_MS=0
 
     @staticmethod
     def _coalesce_wave_stabilize_enabled() -> bool:
@@ -6346,12 +6351,44 @@ class StrataEngine:
                 return prev
             return None
 
-        def has_non_shared_room_locked() -> bool:
-            if not any(not b for b in self.slot_busy):
-                return False
+        def avail_room_locked() -> int:
+            free_slots = sum(1 for b in self.slot_busy if not b)
+            if free_slots <= 0:
+                return 0
             cap = self._effective_max_active_decode()
             active_decode = self.__dict__.setdefault("active_decode_slots", set())
-            return (cap - len(active_decode)) > 0
+            return min(free_slots, max(0, cap - len(active_decode)))
+
+        def has_non_shared_room_locked() -> bool:
+            return avail_room_locked() > 0
+
+        def eligible_waiters_locked() -> tuple[int, int]:
+            """Return `(new_eligible, retry_eligible)` waiters in `self.wait_lens` (caller holds slot_cv)."""
+            co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+            new_elig = 0
+            retry_elig = 0
+            for e in self.wait_lens:
+                if len(e) <= 4:
+                    continue
+                prompt, rq = e[3], e[4]
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                    continue
+                if lead_priority == PRIORITY_BACKGROUND and self._request_priority(rq) == PRIORITY_FOREGROUND:
+                    continue
+                if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                    continue
+                rq_cvec = getattr(rq, "_strata_cvec", None)
+                if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                    continue
+                if getattr(rq, "_strata_preslot", None) is not None:
+                    if can_retry_preslot(rq, co_ok_slots) is None:
+                        continue
+                    retry_elig += 1
+                elif getattr(rq, "_strata_co", False):
+                    continue
+                else:
+                    new_elig += 1
+            return new_elig, retry_elig
 
         def has_retry_preslot_locked() -> bool:
             if not (shared_sp or warm_unread):
@@ -6376,31 +6413,70 @@ class StrataEngine:
             with self.slot_cv:
                 if not has_non_shared_room_locked() and not has_retry_preslot_locked():
                     return 0
-        if shared_sp or solo_wait:
+        warm_tok_wait = warm_unread and (lead_eff + 32 <= co_tok_lim)
+        if shared_sp or solo_wait or warm_tok_wait:
             tok_wait_s = (
                 StrataEngine.COALESCE_TOK_WAIT_STABILIZE_S
                 if StrataEngine._coalesce_wave_stabilize_enabled()
                 else StrataEngine.COALESCE_TOK_WAIT_S
             )
             tok_until = time.monotonic() + tok_wait_s
+            lead_warm_prefix = max(0, len(lead_prompt) - lead_eff)
+            allow_sp_tok = shared_sp or (warm_tok_wait and lead_warm_prefix >= COALESCE_SHARED_PREFIX_MIN_LCP)
             non_shared_budget = (
                 max(0, co_tok_lim - (lead_eff if warm_unread else len(lead_prompt)))
-                if solo_wait
+                if (solo_wait or warm_tok_wait)
                 else None
             )
+            strict_tok_budget = warm_tok_wait and not solo_wait
+            settle_idle_s = float(getattr(self, "COALESCE_WARM_SETTLE_IDLE_S", StrataEngine.COALESCE_WARM_SETTLE_IDLE_S))
+            settle_budget_left = float(getattr(self, "COALESCE_WARM_SETTLE_MAX_S", StrataEngine.COALESCE_WARM_SETTLE_MAX_S))
+            can_warm_settle = (
+                warm_tok_wait and not skip_wait and COALESCE_WAIT_MS == 0
+                and settle_idle_s > 0.0 and settle_budget_left > 0.0
+            )
+            settle_seen = -1
+            settle_idle_until = 0.0
             with self.slot_cv:
-                while ((shared_sp or has_non_shared_room_locked())
-                       and self._tokenizing_should_wait_locked(
-                           cancel, lead_prefix_sig,
-                           allow_shared_prefix=shared_sp,
-                           non_shared_budget=non_shared_budget,
-                       )
-                       and len(self.wait_lens) < want_followers
-                       and not cancel.is_set()):
-                    rem_tok = tok_until - time.monotonic()
+                while not cancel.is_set():
+                    if lead_priority == PRIORITY_BACKGROUND and self._foreground_waiting_locked():
+                        return 0
+                    avail_room = avail_room_locked()
+                    if not shared_sp and avail_room <= 0:
+                        break
+                    new_elig, retry_elig = eligible_waiters_locked()
+                    cur_waiters = new_elig + retry_elig
+                    eff_want = want_followers if shared_sp else min(want_followers, avail_room + retry_elig)
+                    if cur_waiters >= eff_want:
+                        break
+                    now_t = time.monotonic()
+                    rem_tok = tok_until - now_t
                     if rem_tok <= 0:
                         break
-                    self.slot_cv.wait(timeout=rem_tok)
+                    if self._tokenizing_should_wait_locked(
+                        cancel, lead_prefix_sig,
+                        allow_shared_prefix=allow_sp_tok,
+                        non_shared_budget=non_shared_budget,
+                        strict_budget=strict_tok_budget,
+                    ):
+                        settle_seen = -1
+                        self.slot_cv.wait(timeout=rem_tok)
+                        continue
+                    if not (can_warm_settle and avail_room > 0
+                            and cur_waiters >= 2 and settle_budget_left > 0.0):
+                        break
+                    if settle_seen < 0 or cur_waiters > settle_seen:
+                        settle_seen = cur_waiters
+                        settle_idle_until = now_t + settle_idle_s
+                    elif cur_waiters < settle_seen:
+                        settle_seen = cur_waiters
+                    rem_settle = min(settle_idle_until - now_t, settle_budget_left, rem_tok)
+                    if rem_settle <= 0.0:
+                        break
+                    self.slot_cv.wait(timeout=rem_settle)
+                    settle_budget_left -= max(0.0, time.monotonic() - now_t)
+                if lead_priority == PRIORITY_BACKGROUND and self._foreground_waiting_locked():
+                    return 0
                 if not shared_sp and not has_non_shared_room_locked() and not has_retry_preslot_locked():
                     return 0
             if cancel.is_set():
@@ -7720,8 +7796,22 @@ class StrataEngine:
                         solo_wait_on = (not out and not embeddings and slot is None
                                         and self._co_n() > 1 and self._coalesce_solo_wait_enabled()
                                         and len(prompt) + 32 <= COALESCE_TOKENS)
+                        warm_unread_on = (not out and not embeddings and slot is None
+                                          and self._co_n() > 1 and self._coalesce_warm_unread_enabled()
+                                          and getattr(getattr(cancel, "_strata_decision", None), "field", None) is None)
                         co_wait_on = shared_sp_on or solo_wait_on
-                        tok_inflight = self._tokenizing_active_locked() if co_wait_on else 0
+                        if co_wait_on:
+                            tok_inflight = self._tokenizing_active_locked()
+                        elif warm_unread_on:
+                            tok_inflight = 1 if self._tokenizing_should_wait_locked(
+                                cancel,
+                                getattr(cancel, "_strata_prefix_sig", None),
+                                allow_shared_prefix=(len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP),
+                                non_shared_budget=(COALESCE_TOKENS if len(prompt) <= COALESCE_TOKENS else 0),
+                                strict_budget=True,
+                            ) else 0
+                        else:
+                            tok_inflight = 0
                         alone = (not any(self.slot_busy) and self.waiting == 0
                                  and not getattr(self, "wait_lens", ())
                                  and getattr(self, "ctl_waiters", 0) == 0
@@ -14683,6 +14773,10 @@ class Service:
         """Pause new --batch admissions and wait for active batch slots to finish before GPU vision work
         (VRAM resize, encoder startup, or image encoding).  No-op when batch slots are off, and re-entrant
         when prepare() already holds the quiesce gate around _vision_up() + encode_all()."""
+        if cancel is not None:
+            end_tok = getattr(getattr(self, "engine", None), "end_tokenizing", None)
+            if end_tok is not None:
+                end_tok(cancel)
         if not getattr(self.engine, "batch", 0):
             yield
             return
@@ -17134,6 +17228,10 @@ class Service:
     def _turn(self, cancel=None):
         """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
         waits for it gives its place up (ClientGone), as a queued generation does (#1619)."""
+        if cancel is not None:
+            end_tok = getattr(getattr(self, "engine", None), "end_tokenizing", None)
+            if end_tok is not None:
+                end_tok(cancel)
         if cancel is None:
             self.fifo.acquire()
         else:
@@ -17642,6 +17740,10 @@ class Service:
             with status_lock:
                 still_deferred = bool(vision_telemetry.get("deferred_release"))
             if still_deferred:
+                if cancel is not None:
+                    end_tok = getattr(getattr(self, "engine", None), "end_tokenizing", None)
+                    if end_tok is not None:
+                        end_tok(cancel)
                 use_quiesce = not getattr(self.vision, "cpu_only", False)
                 try:
                     with self._turn():

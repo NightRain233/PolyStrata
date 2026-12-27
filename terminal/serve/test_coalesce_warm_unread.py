@@ -1484,6 +1484,811 @@ class CoalesceWarmUnreadUnitTests(unittest.TestCase):
         self.assertEqual(len(sent_exact), 1)
         self.assertEqual(fc_exact._strata_warm_unread_est, 45)
 
+    def test_warm_tok_wait_cold_long_prompt_does_not_wait_on_tokenizing_peers(self):
+        """#1335 4-way 32K Turn 1 (32,750 shared + 1,701..2,009 cold suffix):
+        - Cold or mid-branch (`lead_eff == len(lead_prompt) > COALESCE_TOKENS`): `warm_tok_wait` is False,
+          so `_coalesce()` does NOT call `slot_cv.wait` even with matching-prefix peers tokenizing.
+        - Exact-prefix base warm (`lead_eff == 1,701`): followers with 1,815..2,009 suffixes are still
+          rejected by `leader_fork_safe` (`picked == 0`, preserving `reread_512=0`)."""
+        shared_32750 = [100 + (i % 500) for i in range(32750)]
+        lead_prompt = shared_32750 + [200000 + j for j in range(1701)]
+        prev_branch_seq = shared_32750 + [990000 + j for j in range(1850)]
+        shared_sig = hash("32k-turn1-" + ("a" * 4096))
+
+        for mode in ("cold", "mid_branch_slot"):
+            with self.subTest(mode=mode):
+                e = _make_engine(n=4, co_read=1, radix_prefix=1)
+                e.info["coalesce_warm_unread_auto"] = 1
+                if mode == "mid_branch_slot":
+                    _seed_warm_slot(e, 0, prev_branch_seq)
+                    e._record_recent_seq(prev_branch_seq, len(prev_branch_seq))
+                e.slot_busy[0] = True
+                e.slot_claims.add(0)
+                e.active_decode_slots.add(0)
+
+                lead_c = threading.Event()
+                lead_c._strata_prefix_sig = shared_sig
+                sibs = [threading.Event() for _ in range(3)]
+                for sc in sibs:
+                    e.begin_tokenizing(sc, prefix_sig=shared_sig, est_tokens=34500)
+
+                orig_cv = e.slot_cv
+                wait_calls = 0
+
+                class CountingCV:
+                    def __enter__(self):
+                        return orig_cv.__enter__()
+
+                    def __exit__(self, *args):
+                        return orig_cv.__exit__(*args)
+
+                    def wait(self, timeout=None):
+                        nonlocal wait_calls
+                        wait_calls += 1
+                        return orig_cv.wait(timeout=timeout)
+
+                    def notify_all(self):
+                        return orig_cv.notify_all()
+
+                    def notify(self, n=1):
+                        return orig_cv.notify(n)
+
+                e.slot_cv = CountingCV()
+                e._send_bco = lambda slot, prompt, payload_bytes=None: self.fail("cold 32K Turn 1 must not send BCO")
+                try:
+                    with mock.patch.dict(os.environ, {}, clear=False), \
+                         mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                         mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                         mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                        for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                            os.environ.pop(k, None)
+                        t0 = time.monotonic()
+                        picked = e._coalesce(lead_c, lead_prompt, skip_wait=False)
+                        dt = time.monotonic() - t0
+                finally:
+                    e.slot_cv = orig_cv
+                    for sc in sibs:
+                        e.end_tokenizing(sc)
+
+                self.assertEqual(picked, 0)
+                self.assertEqual(wait_calls, 0, f"{mode}: cold long prompt must skip warm_tok_wait without calling slot_cv.wait")
+                self.assertLess(dt, 0.025, f"{mode}: cold long prompt must not stall on tokenizing peers; took {dt * 1000:.1f} ms")
+
+        # Exact-prefix base warm (`lead_eff == 1701 <= 16384`): peers finish tokenizing into wait_lens
+        # with 1815..2009 cold suffixes -> `leader_fork_safe` rejects all of them (`picked == 0`).
+        e_ex = _make_engine(n=4, co_read=1, radix_prefix=1)
+        e_ex.info["coalesce_warm_unread_auto"] = 1
+        e_ex._record_recent_seq(shared_32750, len(shared_32750))
+        e_ex.slot_busy[0] = True
+        e_ex.slot_claims.add(0)
+        e_ex.active_decode_slots.add(0)
+        lead_c_ex = threading.Event()
+        lead_c_ex._strata_prefix_sig = shared_sig
+        f_prompts = [shared_32750 + [210000 + r * 5000 + j for j in range(s)] for r, s in enumerate((1815, 1920, 2009))]
+        f_cancels = [threading.Event() for _ in f_prompts]
+        for fc in f_cancels:
+            e_ex.begin_tokenizing(fc, prefix_sig=shared_sig, est_tokens=34600)
+        e_ex._send_bco = lambda slot, prompt, payload_bytes=None: self.fail("exact_prefix_recent >512 suffix must not BCO")
+
+        def finish_tok():
+            time.sleep(0.005)
+            with e_ex.slot_cv:
+                ts = time.monotonic()
+                for fp, fc in zip(f_prompts, f_cancels):
+                    e_ex._end_tokenizing_locked(fc)
+                    e_ex.wait_lens.append([len(fp), ts, True, fp, fc])
+                    e_ex.arrivals.append(ts)
+                e_ex.slot_cv.notify_all()
+
+        t_fin = threading.Thread(target=finish_tok)
+        t_fin.start()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                picked_ex = e_ex._coalesce(lead_c_ex, lead_prompt, skip_wait=False)
+        finally:
+            t_fin.join(5)
+            for fc in f_cancels:
+                e_ex.end_tokenizing(fc)
+        self.assertEqual(picked_ex, 0)
+
+    def test_warm_tok_wait_skips_non_shared_long_peer_and_honors_explicit_zero_rollback(self):
+        """Non-shared long tokenizing peers (distinct prefix_sig, est_tokens > est_cap) must not cause
+        head-of-line blocking; explicit STRATA_COALESCE_WARM_UNREAD=0 disables warm_tok_wait completely."""
+        e = _make_engine(n=4, co_read=1, radix_prefix=1)
+        e.info["coalesce_warm_unread_auto"] = 1
+        shared = [200 + (i % 600) for i in range(20000)]
+        lead_prompt = shared + [500000 + j for j in range(45)]
+        e._record_recent_seq(shared, len(shared))
+        e.slot_busy[0] = True
+        e.slot_claims.add(0)
+        e.active_decode_slots.add(0)
+
+        lead_sig = hash("lead-warm-" + ("z" * 4096))
+        lead_c = threading.Event()
+        lead_c._strata_prefix_sig = lead_sig
+
+        orig_cv = e.slot_cv
+        wait_calls = 0
+
+        class CountingCV:
+            def __enter__(self):
+                return orig_cv.__enter__()
+
+            def __exit__(self, *args):
+                return orig_cv.__exit__(*args)
+
+            def wait(self, timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                return orig_cv.wait(timeout=timeout)
+
+            def notify_all(self):
+                return orig_cv.notify_all()
+
+            def notify(self, n=1):
+                return orig_cv.notify(n)
+
+        e.slot_cv = CountingCV()
+        e._send_bco = lambda slot, prompt, payload_bytes=None: None
+
+        # 1) Distinct long peers (est_tokens=64000 > est_cap) with 0 or 1 waiter: 0 wait calls, < 20 ms.
+        other_sibs = [threading.Event() for _ in range(3)]
+        for idx, sc in enumerate(other_sibs):
+            e.begin_tokenizing(sc, prefix_sig=hash(f"unrelated-{idx}-" + ("q" * 4096)), est_tokens=64000)
+        try:
+            for n_waiters in (0, 1):
+                wait_calls = 0
+                e.wait_lens = (
+                    [[len(lead_prompt), time.monotonic(), True, lead_prompt, threading.Event()]]
+                    if n_waiters == 1
+                    else []
+                )
+                with mock.patch.dict(os.environ, {}, clear=False), \
+                     mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                     mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                     mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                    for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                        os.environ.pop(k, None)
+                    t0 = time.monotonic()
+                    picked = e._coalesce(lead_c, lead_prompt, skip_wait=False, lead_unread=45)
+                    dt = time.monotonic() - t0
+                self.assertEqual(picked, 0)
+                self.assertEqual(wait_calls, 0, f"unrelated long peers caused slot_cv.wait (n_waiters={n_waiters})")
+                self.assertLess(dt, 0.020, f"unrelated long peers blocked leader for {dt * 1000:.1f} ms")
+        finally:
+            e.wait_lens.clear()
+            for sc in other_sibs:
+                e.end_tokenizing(sc)
+
+        # 2) Matching-prefix peers tokenizing, but explicit STRATA_COALESCE_WARM_UNREAD=0 overrides auto=1:
+        #    _coalesce() must NOT call slot_cv.wait and must return 0 immediately.
+        same_sibs = [threading.Event() for _ in range(3)]
+        for sc in same_sibs:
+            e.begin_tokenizing(sc, prefix_sig=lead_sig, est_tokens=20045)
+        wait_calls = 0
+        try:
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "0"}, clear=False), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                os.environ.pop("STRATA_COALESCE_SHARED_PREFIX", None)
+                os.environ.pop("STRATA_COALESCE_SOLO_WAIT", None)
+                t0 = time.monotonic()
+                picked = e._coalesce(lead_c, lead_prompt, skip_wait=False, lead_unread=45)
+                dt = time.monotonic() - t0
+        finally:
+            e.slot_cv = orig_cv
+            for sc in same_sibs:
+                e.end_tokenizing(sc)
+
+        self.assertEqual(picked, 0)
+        self.assertEqual(wait_calls, 0, "STRATA_COALESCE_WARM_UNREAD=0 must disable warm_tok_wait cleanly")
+        self.assertLess(dt, 0.020, f"rollback STRATA_COALESCE_WARM_UNREAD=0 stalled for {dt * 1000:.1f} ms")
+
+    def test_warm_burst_settle_bridges_tokenizing_gap_wakes_early_and_respects_guards(self):
+        """Bounded adaptive burst-settle bridges brief _tokenizing_tokens==0 gaps on confirmed bursts
+        (len(wait_lens) >= 2), wakes immediately at want_followers or cancel, enforces MAX_S cap,
+        and never runs on skip_wait=True, C=1..2, WAIT_MS>0, or full slots."""
+        shared = [200 + (i % 600) for i in range(4096)]
+
+        # 1) Confirmed burst (2 initial waiters, 5 late followers arriving 1 ms apart after tok momentarily hits 0)
+        #    coalesces all 7 followers in ONE wave and wakes immediately once len(wait_lens) == want_followers.
+        e = _make_engine(n=8, co_read=1, radix_prefix=1)
+        e.info["coalesce_warm_unread_auto"] = 1
+        e._record_recent_seq(shared, len(shared))
+        prompts = [shared + [600000 + r * 100 + j for j in range(45)] for r in range(8)]
+        e.slot_busy[0] = True
+        e.slot_claims.add(0)
+        e.active_decode_slots.add(0)
+        now = time.monotonic()
+        e.arrivals.extend([now] * 3)
+        cancels = [threading.Event() for _ in range(7)]
+        for idx in range(2):
+            e.wait_lens.append([len(prompts[idx + 1]), now, True, prompts[idx + 1], cancels[idx]])
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+        def arrive_rest():
+            # Arrive followers 2..6 in small staggered steps (simulating HTTP accept/JSON parse jitter)
+            # with a large idle cap to prove reaching want_followers wakes immediately.
+            for idx in range(2, 7):
+                time.sleep(0.002)
+                with e.slot_cv:
+                    ts = time.monotonic()
+                    e.wait_lens.append([len(prompts[idx + 1]), ts, True, prompts[idx + 1], cancels[idx]])
+                    e.arrivals.append(ts)
+                    e.slot_cv.notify_all()
+
+        t_arr = threading.Thread(target=arrive_rest)
+        t_arr.start()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(e, "COALESCE_WARM_SETTLE_IDLE_S", 0.080), \
+                 mock.patch.object(e, "COALESCE_WARM_SETTLE_MAX_S", 0.200), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                picked = e._coalesce(threading.Event(), prompts[0], skip_wait=False, lead_unread=45)
+                dt = time.monotonic() - t0
+        finally:
+            t_arr.join(5)
+
+        self.assertEqual(picked, 7, f"settle must gather all 7 followers in 1 wave; got {picked}")
+        self.assertEqual(len(sent), 7)
+        self.assertLess(dt, 0.070, f"settle must wake immediately upon reaching want_followers; took {dt * 1000:.1f} ms")
+
+        # 2) Guards: skip_wait=True, len(wait_lens) < 2, COALESCE_WAIT_MS > 0, and no free slots -> 0 slot_cv.wait calls.
+        for case_name, skip_w, n_wait, wait_ms, fill_slots in (
+            ("skip_wait_true", True, 2, 0, False),
+            ("single_waiter_c2", False, 1, 0, False),
+            ("zero_waiters", False, 0, 0, False),
+            ("explicit_wait_ms", False, 2, 1, False),
+            ("no_free_slots", False, 2, 0, True),
+        ):
+            with self.subTest(guard=case_name):
+                eg = _make_engine(n=8, co_read=1, radix_prefix=1)
+                eg.info["coalesce_warm_unread_auto"] = 1
+                eg._record_recent_seq(shared, len(shared))
+                eg.slot_busy[0] = True
+                eg.slot_claims.add(0)
+                eg.active_decode_slots.add(0)
+                if fill_slots:
+                    for s in range(1, 8):
+                        eg.slot_busy[s] = True
+                        eg.active_decode_slots.add(s)
+                ts = time.monotonic()
+                eg.arrivals.extend([ts] * (n_wait + 1))
+                for idx in range(n_wait):
+                    eg.wait_lens.append([len(prompts[idx + 1]), ts, True, prompts[idx + 1], threading.Event()])
+                eg._send_bco = lambda slot, prompt, payload_bytes=None: None
+                orig_cv = eg.slot_cv
+                waits = 0
+
+                class SpyCV:
+                    def __enter__(self):
+                        return orig_cv.__enter__()
+
+                    def __exit__(self, *args):
+                        return orig_cv.__exit__(*args)
+
+                    def wait(self, timeout=None):
+                        nonlocal waits
+                        waits += 1
+                        return orig_cv.wait(timeout=timeout)
+
+                    def notify_all(self):
+                        return orig_cv.notify_all()
+
+                    def notify(self, n=1):
+                        return orig_cv.notify(n)
+
+                eg.slot_cv = SpyCV()
+                with mock.patch.dict(os.environ, {}, clear=False), \
+                     mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                     mock.patch.object(server, "COALESCE_WAIT_MS", wait_ms), \
+                     mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+                     mock.patch.object(server.time, "sleep", lambda _s: None):
+                    for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                        os.environ.pop(k, None)
+                    eg._coalesce(threading.Event(), prompts[0], skip_wait=skip_w, lead_unread=45)
+                self.assertEqual(waits, 0, f"expected 0 slot_cv.wait calls for {case_name}; got {waits}")
+
+        # 3) Hard MAX_S cap & cancel exit during settle & waiter-drop/spurious-notify does not reset idle window.
+        ec = _make_engine(n=64, co_read=1, radix_prefix=1)
+        ec.info["coalesce_warm_unread_auto"] = 1
+        ec._record_recent_seq(shared, len(shared))
+        ec.slot_busy[0] = True
+        ec.slot_claims.add(0)
+        ec.active_decode_slots.add(0)
+        ts = time.monotonic()
+        ec.arrivals.extend([ts] * 3)
+        ec.wait_lens = [
+            [len(prompts[1]), ts, True, prompts[1], threading.Event()],
+            [len(prompts[2]), ts, True, prompts[2], threading.Event()],
+        ]
+        sent_c = []
+        ec._send_bco = lambda slot, prompt, payload_bytes=None: sent_c.append(slot)
+        lead_cancel = threading.Event()
+
+        def cancel_soon():
+            time.sleep(0.008)
+            lead_cancel.set()
+            with ec.slot_cv:
+                ec.slot_cv.notify_all()
+
+        t_can = threading.Thread(target=cancel_soon)
+        t_can.start()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(ec, "COALESCE_WARM_SETTLE_IDLE_S", 0.200), \
+                 mock.patch.object(ec, "COALESCE_WARM_SETTLE_MAX_S", 0.200), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                picked_c = ec._coalesce(lead_cancel, prompts[0], skip_wait=False, lead_unread=45)
+                dt_c = time.monotonic() - t0
+        finally:
+            t_can.join(5)
+        self.assertEqual(picked_c, 0)
+        self.assertEqual(sent_c, [])
+        self.assertLess(dt_c, 0.060, f"cancelled leader during settle must exit immediately; took {dt_c * 1000:.1f} ms")
+
+        # Continuous trickle is capped at COALESCE_WARM_SETTLE_MAX_S (8 ms default), not stalled indefinitely.
+        em = _make_engine(n=64, co_read=1, radix_prefix=1)
+        em.info["coalesce_warm_unread_auto"] = 1
+        em._record_recent_seq(shared, len(shared))
+        em.slot_busy[0] = True
+        em.slot_claims.add(0)
+        em.active_decode_slots.add(0)
+        ts = time.monotonic()
+        em.arrivals.extend([ts] * 3)
+        em.wait_lens = [
+            [len(prompts[1]), ts, True, prompts[1], threading.Event()],
+            [len(prompts[2]), ts, True, prompts[2], threading.Event()],
+        ]
+        em._send_bco = lambda slot, prompt, payload_bytes=None: None
+        stop_trickle = threading.Event()
+
+        def trickle():
+            idx = 3
+            while not stop_trickle.is_set() and idx < 40:
+                time.sleep(0.001)
+                with em.slot_cv:
+                    p_i = shared + [650000 + idx * 100 + j for j in range(45)]
+                    em.wait_lens.append([len(p_i), time.monotonic(), True, p_i, threading.Event()])
+                    em.arrivals.append(time.monotonic())
+                    em.slot_cv.notify_all()
+                idx += 1
+
+        t_tr = threading.Thread(target=trickle)
+        t_tr.start()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                picked_m = em._coalesce(threading.Event(), prompts[0], skip_wait=False, lead_unread=45)
+                dt_m = time.monotonic() - t0
+        finally:
+            stop_trickle.set()
+            t_tr.join(5)
+        self.assertGreaterEqual(picked_m, 2)
+        self.assertLess(dt_m, 0.060, f"settle must obey MAX_S cap even under trickle; took {dt_m * 1000:.1f} ms")
+
+    def test_warm_tok_wait_tight_budgets_cold_leader_and_strict_est_cap_zero_waits(self):
+        """MAJOR #1:
+        - Tight COALESCE_DECODE_CAP=512 (warm lead_eff=35 -> budget 477) + unrelated 8K tokenizer -> 0 waits.
+        - Cold 16,000-tok leader (budget 384) + unrelated 8K tokenizer -> 0 waits.
+        - Cold 4,096-tok leader (lead_warm_prefix == 0) + same-prefix 64K tokenizer -> 0 waits.
+        - Warm leader (lead_eff=45, budget 16,339) + unrelated 18K cold tokenizer -> 0 waits (no 1.25x inflation)."""
+
+        def run_case(
+            *,
+            lead_prompt: list[int],
+            lead_unread: int,
+            sib_same_sig: bool,
+            sib_est_tokens: int,
+            decode_cap: int = 0,
+            busy_other_slot: bool = False,
+        ):
+            e = _make_engine(n=4, co_read=1, radix_prefix=1)
+            e.info["coalesce_warm_unread_auto"] = 1
+            e.slot_busy[0] = True
+            e.slot_claims.add(0)
+            e.active_decode_slots.add(0)
+            if busy_other_slot:
+                e.slot_busy[1] = True
+                e.slot_claims.add(1)
+                e.active_decode_slots.add(1)
+
+            lead_sig = hash("lead-sig-major1-" + ("a" * 4096))
+            sib_sig = lead_sig if sib_same_sig else hash("other-sig-major1-" + ("b" * 4096))
+            lead_c = threading.Event()
+            lead_c._strata_prefix_sig = lead_sig
+            sib_c = threading.Event()
+            e.begin_tokenizing(sib_c, prefix_sig=sib_sig, est_tokens=sib_est_tokens)
+
+            orig_cv = e.slot_cv
+            wait_calls = 0
+
+            class CountingCV:
+                def __enter__(self):
+                    return orig_cv.__enter__()
+
+                def __exit__(self, *args):
+                    return orig_cv.__exit__(*args)
+
+                def wait(self, timeout=None):
+                    nonlocal wait_calls
+                    wait_calls += 1
+                    return orig_cv.wait(timeout=timeout)
+
+                def notify_all(self):
+                    return orig_cv.notify_all()
+
+                def notify(self, n=1):
+                    return orig_cv.notify(n)
+
+            e.slot_cv = CountingCV()
+            e._send_bco = lambda slot, prompt, payload_bytes=None: None
+            try:
+                with mock.patch.dict(os.environ, {}, clear=False), \
+                     mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                     mock.patch.object(server, "COALESCE_DECODE_CAP", decode_cap), \
+                     mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                     mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                    for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                        os.environ.pop(k, None)
+                    t0 = time.monotonic()
+                    picked = e._coalesce(lead_c, lead_prompt, skip_wait=False, lead_unread=lead_unread)
+                    dt = time.monotonic() - t0
+            finally:
+                e.slot_cv = orig_cv
+                e.end_tokenizing(sib_c)
+            return picked, wait_calls, dt
+
+        warm_20k = [200 + (i % 500) for i in range(20045)]
+        cold_16k = _conv_tokens(10, 16000)
+        cold_4k = _conv_tokens(11, 4096)
+
+        cases = (
+            ("decode_cap_512_vs_8k", warm_20k, 35, False, 8000, 512, True),
+            ("cold_16k_vs_8k", cold_16k, 16000, False, 8000, 0, False),
+            ("cold_4k_vs_same_prefix_64k", cold_4k, 4096, True, 64000, 0, False),
+            ("warm_vs_unrelated_18k", warm_20k, 45, False, 18000, 0, False),
+        )
+        for name, prompt, unread, same_sig, est, dcap, busy_other in cases:
+            with self.subTest(case=name):
+                picked, wait_calls, dt = run_case(
+                    lead_prompt=prompt,
+                    lead_unread=unread,
+                    sib_same_sig=same_sig,
+                    sib_est_tokens=est,
+                    decode_cap=dcap,
+                    busy_other_slot=busy_other,
+                )
+                self.assertEqual(picked, 0)
+                self.assertEqual(wait_calls, 0, f"{name}: expected 0 slot_cv.wait calls, got {wait_calls}")
+                self.assertLess(dt, 0.020, f"{name}: stalled {dt * 1000:.1f} ms")
+
+    def test_quiesce_batch_and_turn_end_tokenizing_to_prevent_circular_wait(self):
+        """MAJOR #2: multimodal _quiesce_batch() and _turn() must call engine.end_tokenizing(cancel)
+        before waiting on live_reqs / fifo, breaking any circular wait with a live text leader."""
+        e = _make_engine(n=4, co_read=1, radix_prefix=1)
+        e.info["coalesce_warm_unread_auto"] = 1
+        shared = [200 + (i % 500) for i in range(4096)]
+        lead_prompt = shared + [500000 + j for j in range(45)]
+        e._record_recent_seq(shared, len(shared))
+        e.slot_busy[0] = True
+        e.slot_claims.add(0)
+        e.active_decode_slots.add(0)
+        e._send_bco = lambda slot, prompt, payload_bytes=None: None
+
+        # Minimal Service shell carrying _quiesce_batch and _turn state.
+        svc = object.__new__(server.Service)
+        svc.engine = e
+        svc.status_lock = threading.Lock()
+        svc._vision_cond = threading.Condition(svc.status_lock)
+        svc._vision_quiesce_depth = 0
+        svc._vision_quiescing = False
+        svc.live_reqs = 1
+        svc.vram_wait_s = 5.0
+        svc.queue_timeout_s = None
+        svc.fifo = threading.Lock()
+
+        mm_cancel = threading.Event()
+        e.begin_tokenizing(mm_cancel)
+        self.assertEqual(e._tokenizing_reqs, 1)
+
+        mm_entered_quiesce = threading.Event()
+        mm_done = threading.Event()
+        mm_err: list[str] = []
+
+        def run_mm():
+            try:
+                mm_entered_quiesce.set()
+                with svc._quiesce_batch(mm_cancel, timeout=2.0):
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                mm_err.append(repr(exc))
+            finally:
+                mm_done.set()
+
+        t_mm = threading.Thread(target=run_mm)
+        t_mm.start()
+        mm_entered_quiesce.wait(2.0)
+
+        # Text leader enters _coalesce() while holding live_reqs=1: because _quiesce_batch() drops
+        # mm_cancel from _tokenizing_tokens immediately before waiting on live_reqs, the leader
+        # wakes promptly (not stalled for 150 ms!) and releases live_reqs so multimodal proceeds.
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                os.environ.pop(k, None)
+            t0 = time.monotonic()
+            picked = e._coalesce(threading.Event(), lead_prompt, skip_wait=False, lead_unread=45)
+            dt_lead = time.monotonic() - t0
+
+        with svc.status_lock:
+            svc.live_reqs = 0
+            svc._vision_cond.notify_all()
+        t_mm.join(5.0)
+        self.assertEqual(picked, 0)
+        self.assertEqual(mm_err, [])
+        self.assertTrue(mm_done.is_set())
+        self.assertEqual(e._tokenizing_reqs, 0)
+        self.assertLess(dt_lead, 0.050, f"text leader stalled on multimodal _quiesce_batch: {dt_lead * 1000:.1f} ms")
+
+        # Also verify _turn(cancel) releases end_tokenizing(cancel) before blocking on self.fifo.
+        mm2_cancel = threading.Event()
+        e.begin_tokenizing(mm2_cancel)
+        self.assertEqual(e._tokenizing_reqs, 1)
+        svc.fifo.acquire()
+        t2_done = threading.Event()
+
+        def run_mm2():
+            with svc._turn(mm2_cancel):
+                pass
+            t2_done.set()
+
+        t2 = threading.Thread(target=run_mm2)
+        t2.start()
+        deadline = time.monotonic() + 2.0
+        while e._tokenizing_reqs != 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(e._tokenizing_reqs, 0, "_turn(cancel) must call end_tokenizing before blocking on fifo")
+        svc.fifo.release()
+        t2.join(5.0)
+        self.assertTrue(t2_done.is_set())
+
+    def test_background_leader_exits_coalesce_immediately_when_foreground_arrives(self):
+        """MAJOR #3: a PRIORITY_BACKGROUND leader waiting in _coalesce() (tok_wait or burst-settle)
+        must return 0 immediately as soon as a PRIORITY_FOREGROUND request arrives."""
+        shared = [200 + (i % 600) for i in range(4096)]
+        prompts = [shared + [610000 + r * 100 + j for j in range(45)] for r in range(5)]
+
+        for phase in ("tok_wait", "burst_settle"):
+            with self.subTest(phase=phase):
+                e = _make_engine(n=8, co_read=1, radix_prefix=1)
+                e.info["coalesce_warm_unread_auto"] = 1
+                e._record_recent_seq(shared, len(shared))
+                e.slot_busy[0] = True
+                e.slot_claims.add(0)
+                e.active_decode_slots.add(0)
+                sent = []
+                e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
+
+                lead_c = threading.Event()
+                lead_c._strata_priority = server.PRIORITY_BACKGROUND
+                lead_c._strata_prefix_sig = hash("bg-lead-" + ("k" * 4096))
+
+                bg_sib = threading.Event()
+                bg_sib._strata_priority = server.PRIORITY_BACKGROUND
+                if phase == "tok_wait":
+                    e.begin_tokenizing(bg_sib, prefix_sig=lead_c._strata_prefix_sig, est_tokens=len(prompts[1]))
+                else:
+                    ts = time.monotonic()
+                    e.arrivals.extend([ts] * 3)
+                    for idx in (1, 2):
+                        c_bg = threading.Event()
+                        c_bg._strata_priority = server.PRIORITY_BACKGROUND
+                        e.wait_lens.append([len(prompts[idx]), ts, True, prompts[idx], c_bg, server.PRIORITY_BACKGROUND])
+
+                fg_c = threading.Event()
+                fg_c._strata_priority = server.PRIORITY_FOREGROUND
+
+                def arrive_fg():
+                    time.sleep(0.010)
+                    with e.slot_cv:
+                        ts_fg = time.monotonic()
+                        e.wait_lens.append([len(prompts[3]), ts_fg, True, prompts[3], fg_c, server.PRIORITY_FOREGROUND])
+                        e.arrivals.append(ts_fg)
+                        e.slot_cv.notify_all()
+
+                t_fg = threading.Thread(target=arrive_fg)
+                t_fg.start()
+                try:
+                    with mock.patch.dict(os.environ, {}, clear=False), \
+                         mock.patch.object(e, "COALESCE_WARM_SETTLE_IDLE_S", 0.200), \
+                         mock.patch.object(e, "COALESCE_WARM_SETTLE_MAX_S", 0.200), \
+                         mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                         mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                         mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                        for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                            os.environ.pop(k, None)
+                        t0 = time.monotonic()
+                        picked = e._coalesce(lead_c, prompts[0], skip_wait=False, lead_unread=45)
+                        dt = time.monotonic() - t0
+                finally:
+                    t_fg.join(5.0)
+                    e.end_tokenizing(bg_sib)
+
+                self.assertEqual(picked, 0, f"{phase}: background leader must abort coalescing for foreground")
+                self.assertEqual(sent, [])
+                self.assertLess(dt, 0.060, f"{phase}: background leader did not preempt promptly ({dt * 1000:.1f} ms)")
+
+    def test_avail_room_and_eligible_waiter_count_stop_wait_once_free_slots_filled(self):
+        """MINOR #5: _coalesce() bounds wait target by live avail_room (min(free_slots, decode_room))
+        and counts only eligible waiters (ignoring cancelled, slot_co_ok, prompt=None, cvec mismatch,
+        and decision.field entries)."""
+        shared = [200 + (i % 600) for i in range(4096)]
+        prompts = [shared + [620000 + r * 100 + j for j in range(45)] for r in range(8)]
+
+        # 1) n=8 (want_followers=7), but 5 slots are already busy decoding -> avail_room=2.
+        #    With 2 eligible waiters already queued and a matching-prefix peer still tokenizing,
+        #    _coalesce() must exit with 0 waits and pick the 2 eligible followers immediately!
+        e = _make_engine(n=8, co_read=1, radix_prefix=1)
+        e.info["coalesce_warm_unread_auto"] = 1
+        e._record_recent_seq(shared, len(shared))
+        for s in range(6):  # slot 0 (leader) + slots 1..5 busy -> only slots 6, 7 free (avail_room=2)
+            e.slot_busy[s] = True
+            e.slot_claims.add(s)
+            e.active_decode_slots.add(s)
+
+        lead_sig = hash("avail-room-" + ("r" * 4096))
+        lead_c = threading.Event()
+        lead_c._strata_prefix_sig = lead_sig
+        lead_c._strata_cvec = 0
+        sib_tok = threading.Event()
+        e.begin_tokenizing(sib_tok, prefix_sig=lead_sig, est_tokens=len(prompts[3]))
+
+        ts = time.monotonic()
+        e.arrivals.extend([ts] * 3)
+        c1, c2 = threading.Event(), threading.Event()
+        c1._strata_cvec = 0
+        c2._strata_cvec = 0
+        e.wait_lens = [
+            [len(prompts[1]), ts, True, prompts[1], c1],
+            [len(prompts[2]), ts, True, prompts[2], c2],
+        ]
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
+        orig_cv = e.slot_cv
+        wait_calls = 0
+
+        class CountingCV:
+            def __enter__(self):
+                return orig_cv.__enter__()
+
+            def __exit__(self, *args):
+                return orig_cv.__exit__(*args)
+
+            def wait(self, timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                return orig_cv.wait(timeout=timeout)
+
+            def notify_all(self):
+                return orig_cv.notify_all()
+
+            def notify(self, n=1):
+                return orig_cv.notify(n)
+
+        e.slot_cv = CountingCV()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                picked = e._coalesce(lead_c, prompts[0], skip_wait=False, lead_unread=45)
+        finally:
+            e.slot_cv = orig_cv
+            e.end_tokenizing(sib_tok)
+
+        self.assertEqual(picked, 2)
+        self.assertEqual(sent, [6, 7])
+        self.assertEqual(wait_calls, 0, "must stop immediately once eligible waiters fill avail_room=2")
+
+        # 2) Ineligible entries in wait_lens (cancelled, prompt=None, cvec mismatch, decision.field, slot_co_ok)
+        #    must NOT trigger the cur_waiters >= 2 burst-settle!
+        e2 = _make_engine(n=8, co_read=1, radix_prefix=1)
+        e2.info["coalesce_warm_unread_auto"] = 1
+        e2._record_recent_seq(shared, len(shared))
+        e2.slot_busy[0] = True
+        e2.slot_claims.add(0)
+        e2.active_decode_slots.add(0)
+        e2.slot_busy[1] = True
+        e2.slot_claims.add(1)
+        e2.slot_co_ok.add(1)
+
+        lead_c2 = threading.Event()
+        lead_c2._strata_cvec = 0
+        c_ok = threading.Event()
+        c_ok._strata_cvec = 0
+        c_can = threading.Event()
+        c_can.set()
+        c_cvec = threading.Event()
+        c_cvec._strata_cvec = 1
+        c_dec = threading.Event()
+        c_dec._strata_decision = type("_Dec", (), {"field": "choice"})()
+        c_co_ok = threading.Event()
+        c_co_ok._strata_preslot = 1
+        c_co_ok._strata_preslot_gen = e2.gen
+
+        ts2 = time.monotonic()
+        e2.arrivals.extend([ts2] * 6)
+        e2.wait_lens = [
+            [len(prompts[1]), ts2, True, prompts[1], c_ok],      # only 1 eligible waiter!
+            [len(prompts[2]), ts2, True, prompts[2], c_can],     # cancelled
+            [len(prompts[3]), ts2, True, None, threading.Event()],  # prompt is None
+            [len(prompts[4]), ts2, True, prompts[4], c_cvec],    # mismatched cvec
+            [len(prompts[5]), ts2, True, prompts[5], c_dec],     # decision field
+            [len(prompts[6]), ts2, True, prompts[6], c_co_ok],   # already confirmed in slot_co_ok
+        ]
+        e2._send_bco = lambda slot, prompt, payload_bytes=None: None
+        orig_cv2 = e2.slot_cv
+        waits2 = 0
+
+        class CountingCV2:
+            def __enter__(self):
+                return orig_cv2.__enter__()
+
+            def __exit__(self, *args):
+                return orig_cv2.__exit__(*args)
+
+            def wait(self, timeout=None):
+                nonlocal waits2
+                waits2 += 1
+                return orig_cv2.wait(timeout=timeout)
+
+            def notify_all(self):
+                return orig_cv2.notify_all()
+
+            def notify(self, n=1):
+                return orig_cv2.notify(n)
+
+        e2.slot_cv = CountingCV2()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                e2._coalesce(lead_c2, prompts[0], skip_wait=False, lead_unread=45)
+        finally:
+            e2.slot_cv = orig_cv2
+
+        self.assertEqual(waits2, 0, "ineligible wait_lens entries must not trigger cur_waiters >= 2 settle wait")
+
 
 class CoalesceWarmUnreadProtocolTests(FakeEngineCase):
     """End-to-end generate_batched() tests verifying lead_held_unread capture and Default-OFF spy compatibility."""
@@ -1896,6 +2701,387 @@ class CoalesceWarmUnreadProtocolTests(FakeEngineCase):
         self.assertFalse(getattr(cancel, "_strata_has_hold", False), "finally must clear _strata_has_hold on exit")
         self.assertFalse(self.engine.slot_busy[1])
         self.assertNotIn(1, self.engine.slot_claims)
+
+    def test_warm_unread_auto_0env_burst_coalesces_in_one_wave_without_solo_escape(self):
+        """Under default 0-env (coalesce_warm_unread_auto=1, SHARED_PREFIX off, SOLO_WAIT off, WAIT_MS=0),
+        a warm-unread leader does NOT escape solo while siblings are in begin_tokenizing() and captures
+        all matching-prefix >16K followers in ONE single BCO wave."""
+        self.start(slots=8, more=("--co-read", "--radix-prefix", "--ctx", "65536", "--bintok"))
+        self.engine.info["coalesce_warm_unread_auto"] = 1
+
+        shared = [65 + (i % 26) for i in range(20000)]
+        prompts = [shared + [65 + ((i + 1 + s * 5) % 26) for i in range(45)] for s in range(4)]
+        self.engine._record_recent_seq(shared, len(shared))
+
+        shared_sig = hash("warm-20k-shared-" + ("w" * 4096))
+        cancels = [threading.Event() for _ in range(4)]
+        for c in cancels:
+            self.engine.begin_tokenizing(c, prefix_sig=shared_sig, est_tokens=len(prompts[0]))
+        self.assertEqual(self.engine._tokenizing_reqs, 4)
+
+        out, errs, bco_batches = {}, [], []
+        orig_coalesce = self.engine._coalesce
+
+        def spy_coalesce(cancel, lead_prompt, skip_wait=False, lead_unread=None):
+            n = orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait, lead_unread=lead_unread)
+            bco_batches.append(n)
+            return n
+
+        def run(idx: int, tok_delay_s: float):
+            try:
+                if tok_delay_s:
+                    time.sleep(tok_delay_s)
+                out[idx] = [t for t in self.engine.generate_batched(prompts[idx], 4, {}, cancels[idx]) if t is not None]
+            except Exception as exc:  # noqa: BLE001
+                errs.append((idx, repr(exc)))
+            finally:
+                self.engine.end_tokenizing(cancels[idx])
+
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(self.engine, "_coalesce", side_effect=spy_coalesce), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                os.environ.pop(k, None)
+            self.assertFalse(self.engine._coalesce_shared_prefix_enabled())
+            self.assertFalse(self.engine._coalesce_solo_wait_enabled())
+            self.assertTrue(self.engine._coalesce_warm_unread_enabled())
+            threads = [
+                threading.Thread(target=run, args=(0, 0.0)),
+                threading.Thread(target=run, args=(1, 0.015)),
+                threading.Thread(target=run, args=(2, 0.030)),
+                threading.Thread(target=run, args=(3, 0.045)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        lines = self.log.read_text().splitlines()
+        self.assertFalse(
+            any(l.startswith("GEN ") for l in lines),
+            f"warm_unread leader must not escape to solo GEN while siblings tokenize; log={lines[:12]}",
+        )
+        self.assertTrue(bco_batches and bco_batches[0] == 3, f"expected 3 followers in 1 wave; got {bco_batches}")
+        first_bgen = next(i for i, l in enumerate(lines) if l.startswith("BGEN "))
+        bcos_before = [l for l in lines[:first_bgen] if l.startswith("BCO ")]
+        self.assertEqual(len(bcos_before), 3, f"expected 3 BCOs before first BGEN; log={lines[:12]}")
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.active_decode_slots, set())
+
+    def test_warm_unread_auto_c1_solo_zero_wait_and_decision_field_bypasses_wait(self):
+        """True C=1 solo request under default 0-env (coalesce_warm_unread_auto=1, COALESCE_WAIT_MS=0)
+        takes solo GEN with 0 ms wait and ZERO slot_cv.wait calls; decision-field requests also bypass wait."""
+        self.start(slots=4, more=("--co-read", "--radix-prefix", "--ctx", "32768", "--bintok"))
+        self.engine.info["coalesce_warm_unread_auto"] = 1
+
+        prompt = [65 + (i % 26) for i in range(1500)]
+        orig_cv = self.engine.slot_cv
+        wait_calls = 0
+
+        class CountingCV:
+            def __enter__(self):
+                return orig_cv.__enter__()
+
+            def __exit__(self, *args):
+                return orig_cv.__exit__(*args)
+
+            def wait(self, timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                return orig_cv.wait(timeout=timeout)
+
+            def notify_all(self):
+                return orig_cv.notify_all()
+
+            def notify(self, n=1):
+                return orig_cv.notify(n)
+
+        self.engine.slot_cv = CountingCV()
+        coalesce_calls = []
+        send_delays = []
+        orig_send_gen = self.engine._send_gen
+
+        def spy_send_gen(*a, **kw):
+            send_delays.append(time.monotonic() - t0)
+            return orig_send_gen(*a, **kw)
+
+        cancel = threading.Event()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (coalesce_calls.append(1), 0)[1]), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                with self.engine.track_tokenizing(cancel):
+                    self.assertEqual(self.engine._tokenizing_reqs, 1)
+                    t0 = time.monotonic()
+                    out = [t for t in self.engine.generate_batched(prompt, 4, {}, cancel) if t is not None]
+        finally:
+            self.engine.slot_cv = orig_cv
+
+        self.assertTrue(out)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        self.assertEqual(wait_calls, 0, "C=1 solo with COALESCE_WAIT_MS=0 must never call slot_cv.wait")
+        self.assertEqual(coalesce_calls, [], "C=1 solo must bypass _coalesce and take solo GEN")
+        self.assertTrue(send_delays and send_delays[0] < 0.05, f"expected 0-wait solo GEN; delayed {send_delays}")
+        lines = self.log.read_text().splitlines()
+        self.assertTrue(any(l.startswith("GEN ") for l in lines), f"expected solo GEN; log={lines}")
+
+        # Decision-field request must NOT be held back from solo GEN by an in-flight tokenizing peer.
+        sib_c = threading.Event()
+        self.engine.begin_tokenizing(sib_c)
+        dec_c = threading.Event()
+        dec_c._strata_decision = type("_Dec", (), {"field": "choice", "wire": lambda self: ""})()
+        dec_coalesce = []
+        sent_before = len(lines)
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (dec_coalesce.append(1), 0)[1]), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                out_dec = [t for t in self.engine.generate_batched(prompt, 4, {}, dec_c) if t is not None]
+        finally:
+            self.engine.end_tokenizing(sib_c)
+        self.assertTrue(out_dec)
+        self.assertEqual(dec_coalesce, [])
+        new_lines = self.log.read_text().splitlines()[sent_before:]
+        self.assertTrue(any(l.startswith("GEN ") for l in new_lines), f"decision field must take solo GEN; log={new_lines}")
+
+        # MAJOR #4: STRATA_COALESCE_WAIT_MS=50 with SHARED_PREFIX=0, SOLO_WAIT=0, warm_unread=1 ->
+        # C=1 solo still does NOT enter solo sleep (0 slot_cv.wait calls, straight to solo GEN).
+        wait_calls = 0
+        coalesce_calls.clear()
+        send_delays.clear()
+        sent_before = len(self.log.read_text().splitlines())
+        self.engine.slot_cv = CountingCV()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (coalesce_calls.append(1), 0)[1]), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 50):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                out_w50 = [t for t in self.engine.generate_batched(prompt, 4, {}, threading.Event()) if t is not None]
+        finally:
+            self.engine.slot_cv = orig_cv
+
+        self.assertTrue(out_w50)
+        self.assertEqual(wait_calls, 0, "WAIT_MS=50 with SOLO_WAIT=0/SHARED_PREFIX=0 must not sleep on C=1 solo")
+        self.assertEqual(coalesce_calls, [])
+        self.assertTrue(send_delays and send_delays[0] < 0.030, f"expected immediate solo GEN with WAIT_MS=50; delayed {send_delays}")
+        new_lines = self.log.read_text().splitlines()[sent_before:]
+        self.assertTrue(any(l.startswith("GEN ") for l in new_lines), f"expected solo GEN with WAIT_MS=50; log={new_lines}")
+
+        # MAJOR #2: unrelated 64K tokenizer must NOT kick a <=16K solo request out of solo GEN under 0-env.
+        other_64k = threading.Event()
+        self.engine.begin_tokenizing(other_64k, prefix_sig=hash("other-64k-solo-" + ("x" * 4096)), est_tokens=64000)
+        solo_c = threading.Event()
+        solo_c._strata_prefix_sig = hash("solo-1500-" + ("y" * 4096))
+        coalesce_calls.clear()
+        send_delays.clear()
+        sent_before = len(self.log.read_text().splitlines())
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (coalesce_calls.append(1), 0)[1]), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                out_solo = [t for t in self.engine.generate_batched(prompt, 4, {}, solo_c) if t is not None]
+        finally:
+            self.engine.end_tokenizing(other_64k)
+
+        self.assertTrue(out_solo)
+        self.assertEqual(coalesce_calls, [], "unrelated 64K tokenizer must not kick solo request out of solo GEN")
+        self.assertTrue(send_delays and send_delays[0] < 0.030)
+        new_lines = self.log.read_text().splitlines()[sent_before:]
+        self.assertTrue(any(l.startswith("GEN ") for l in new_lines), f"expected solo GEN despite unrelated 64K peer; log={new_lines}")
+
+    def test_warm_unread_auto_hol_skip_cancel_and_explicit_zero_rollback_e2e(self):
+        """End-to-end generate_batched() checks under coalesce_warm_unread_auto=1:
+        (1) unrelated 64K tokenizing peers neither kick a >16K solo request out of solo GEN nor HOL-block BGEN;
+        (2) cancelled leader exits wait cleanly without sending BGEN or leaking ctl/slots;
+        (3) sibling error wakes leader immediately;
+        (4) explicit STRATA_COALESCE_WARM_UNREAD=0 restores solo GEN baseline."""
+        self.start(slots=4, more=("--co-read", "--radix-prefix", "--ctx", "65536", "--bintok"))
+        self.engine.info["coalesce_warm_unread_auto"] = 1
+
+        shared = [65 + (i % 26) for i in range(20000)]
+        lead_prompt = shared + [65 + ((i + 3) % 26) for i in range(45)]
+        self.engine._record_recent_seq(shared, len(shared))
+        lead_sig = hash("warm-e2e-lead-" + ("m" * 4096))
+
+        # 1a) Unrelated 64K peers in begin_tokenizing -> >16K solo request stays on solo GEN (< 30 ms, no _coalesce).
+        lead_c1 = threading.Event()
+        lead_c1._strata_prefix_sig = lead_sig
+        other_sibs = [threading.Event() for _ in range(3)]
+        for idx, sc in enumerate(other_sibs):
+            self.engine.begin_tokenizing(sc, prefix_sig=hash(f"other-64k-{idx}-" + ("n" * 4096)), est_tokens=64000)
+        gen_delays_1 = []
+        bgen_delays = []
+        coalesce_calls_1 = []
+        orig_send_gen = self.engine._send_gen
+
+        def spy_gen_or_bgen(cmd, *a, **kw):
+            if cmd == "GEN":
+                gen_delays_1.append(time.monotonic() - t0)
+            elif cmd == "BGEN":
+                bgen_delays.append(time.monotonic() - t0)
+            return orig_send_gen(cmd, *a, **kw)
+
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (coalesce_calls_1.append(1), 0)[1]), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_gen_or_bgen), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                out1 = [t for t in self.engine.generate_batched(lead_prompt, 4, {}, lead_c1) if t is not None]
+        finally:
+            for sc in other_sibs:
+                self.engine.end_tokenizing(sc)
+
+        self.assertTrue(out1)
+        self.assertEqual(coalesce_calls_1, [], "unrelated 64K peers must not kick >16K request out of solo GEN")
+        self.assertTrue(gen_delays_1 and gen_delays_1[0] < 0.030, f"unrelated long peers delayed solo GEN: {gen_delays_1}")
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+
+        # 1b) When another slot IS busy (BGEN path), unrelated 64K peers still cause 0 HOL block in _coalesce().
+        lead_c1b = threading.Event()
+        lead_c1b._strata_prefix_sig = lead_sig
+        other_sibs_b = [threading.Event() for _ in range(3)]
+        for idx, sc in enumerate(other_sibs_b):
+            self.engine.begin_tokenizing(sc, prefix_sig=hash(f"other-64k-b-{idx}-" + ("p" * 4096)), est_tokens=64000)
+        bgen_delays.clear()
+        with self.engine.slot_cv:
+            self.engine.slot_busy[3] = True
+            self.engine.slot_claims.add(3)
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_gen_or_bgen), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                out1b = [t for t in self.engine.generate_batched(lead_prompt, 4, {}, lead_c1b) if t is not None]
+        finally:
+            with self.engine.slot_cv:
+                self.engine.slot_busy[3] = False
+                self.engine.slot_claims.discard(3)
+            for sc in other_sibs_b:
+                self.engine.end_tokenizing(sc)
+
+        self.assertTrue(out1b)
+        self.assertTrue(bgen_delays and bgen_delays[0] < 0.030, f"unrelated long peers blocked BGEN: {bgen_delays}")
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+
+        # 2) Cancelled leader waiting for matching-prefix tokenizing peer exits promptly with 0 commands & 0 leaks.
+        sent_before = len(self.log.read_text().splitlines())
+        slow_sib = threading.Event()
+        self.engine.begin_tokenizing(slow_sib, prefix_sig=lead_sig, est_tokens=len(lead_prompt))
+        lead_c2 = threading.Event()
+        lead_c2._strata_prefix_sig = lead_sig
+
+        def cancel_soon():
+            time.sleep(0.015)
+            lead_c2.set()
+            with self.engine.slot_cv:
+                self.engine.slot_cv.notify_all()
+
+        t_can = threading.Thread(target=cancel_soon)
+        t_can.start()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                out2 = [t for t in self.engine.generate_batched(lead_prompt, 4, {}, lead_c2) if t is not None]
+                dt2 = time.monotonic() - t0
+        finally:
+            t_can.join(5)
+            self.engine.end_tokenizing(slow_sib)
+
+        self.assertEqual(out2, [])
+        self.assertLess(dt2, 0.080, f"cancelled leader did not exit promptly: {dt2 * 1000:.1f} ms")
+        self.assertEqual(len(self.log.read_text().splitlines()), sent_before, "cancelled leader must send nothing")
+        self.assertTrue(self.engine.ctl.acquire(blocking=False), "ctl leaked after warm_tok_wait cancel")
+        self.engine.ctl.release()
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.active_decode_slots, set())
+
+        # 3) Sibling prepare error wakes waiting leader immediately without hitting 150 ms cap.
+        err_sib = threading.Event()
+        lead_c3 = threading.Event()
+        lead_c3._strata_prefix_sig = lead_sig
+        bgen_delays.clear()
+
+        def fail_sib():
+            try:
+                with self.engine.track_tokenizing(err_sib, prefix_sig=lead_sig, est_tokens=len(lead_prompt)):
+                    time.sleep(0.015)
+                    raise ValueError("bad sibling")
+            except ValueError:
+                pass
+
+        t_sib = threading.Thread(target=fail_sib)
+        t_sib.start()
+        deadline = time.monotonic() + 2.0
+        while self.engine._tokenizing_reqs == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(self.engine._tokenizing_reqs, 1)
+
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(self.engine, "_send_gen", side_effect=spy_gen_or_bgen), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            for k in ("STRATA_COALESCE_WARM_UNREAD", "STRATA_COALESCE_SHARED_PREFIX", "STRATA_COALESCE_SOLO_WAIT"):
+                os.environ.pop(k, None)
+            t0 = time.monotonic()
+            out3 = [t for t in self.engine.generate_batched(lead_prompt, 4, {}, lead_c3) if t is not None]
+        t_sib.join(5)
+        self.assertTrue(out3)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        self.assertTrue(bgen_delays and bgen_delays[0] < 0.080, f"sibling error must wake leader early: {bgen_delays}")
+
+        # 4) Explicit STRATA_COALESCE_WARM_UNREAD=0 rollback: leader takes solo GEN immediately despite tokenizing peer.
+        sent_before = len(self.log.read_text().splitlines())
+        rb_sib = threading.Event()
+        self.engine.begin_tokenizing(rb_sib, prefix_sig=lead_sig, est_tokens=len(lead_prompt))
+        rb_coalesce = []
+        gen_delays = []
+
+        def spy_gen(cmd, *a, **kw):
+            if cmd == "GEN":
+                gen_delays.append(time.monotonic() - t0)
+            return orig_send_gen(cmd, *a, **kw)
+
+        try:
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "0"}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (rb_coalesce.append(1), 0)[1]), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_gen), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                os.environ.pop("STRATA_COALESCE_SHARED_PREFIX", None)
+                os.environ.pop("STRATA_COALESCE_SOLO_WAIT", None)
+                t0 = time.monotonic()
+                out4 = [t for t in self.engine.generate_batched(lead_prompt, 4, {}, threading.Event()) if t is not None]
+        finally:
+            self.engine.end_tokenizing(rb_sib)
+
+        self.assertTrue(out4)
+        self.assertEqual(rb_coalesce, [], "STRATA_COALESCE_WARM_UNREAD=0 must restore solo GEN baseline")
+        self.assertTrue(gen_delays and gen_delays[0] < 0.050, f"expected immediate solo GEN on rollback; delayed {gen_delays}")
+        new_lines = self.log.read_text().splitlines()[sent_before:]
+        self.assertTrue(any(l.startswith("GEN ") for l in new_lines), f"expected solo GEN on rollback; log={new_lines}")
 
 
 if __name__ == "__main__":
