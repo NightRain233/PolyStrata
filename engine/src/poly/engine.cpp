@@ -57,6 +57,7 @@
 #include "expert_card.hpp"
 #if !defined(STRATA_GPU_SYCL)
 #include "moe_grouped.hpp"
+#include "moe_nvfp4_sm120.hpp"
 #endif
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -2314,6 +2315,7 @@ Engine::~Engine() {
     if (st_) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         poly_moe_hybrid_tc_release(st_);
+        moe_nvfp4_sm120_release(st_);
 #endif
         cudaStreamDestroy(cs(st_));
     }
@@ -20163,6 +20165,20 @@ void Engine::load(const Options& o) {
         if (poly_moe_fused_enabled() && poly_moe_hybrid_tc_enabled() && n_ff_exp_ > 0) {
             poly_moe_hybrid_tc_prepare(kPolyMoeMaxGroupSlots, n_ff_exp_, st_);
         }
+        if (moe_nvfp4_sm120_enabled() && n_embd_ > 0 && n_ff_exp_ > 0 && card_rows() > 0) {
+            bool has_nvfp4_moe = false;
+            for (const Layer& L : layers_) {
+                if (L.moe && L.gu_type == kTypeNVFP4 && L.d_type == kTypeNVFP4 && !L.mixed()) {
+                    has_nvfp4_moe = true;
+                    break;
+                }
+            }
+            if (has_nvfp4_moe) {
+                moe_nvfp4_sm120_prepare(std::max(1, card_rows() / std::max(1, n_used_)),
+                                        std::min(card_rows(), kMoeNvfp4Sm120MaxSlots),
+                                        n_embd_, n_ff_exp_, st_);
+            }
+        }
         cuda_detail::log_cuda_hw_topo(device_, ctx, latched_idx_pool_fp16_tc());
         if (mtp_bf16_q8_applied_ && !final_d.mtp_bf16_to_q8) {
             const char* mtp_q8_env = std::getenv("STRATA_POLY_MTP_BF16_TO_Q8");
@@ -21518,6 +21534,20 @@ void Engine::alloc() {
         d_grp_ = dmalloc(std::max(kernels::kMmvqIdsGroupBytes, kPolyMoeGroupBytes), "scratch");
         if (poly_moe_fused_enabled() && poly_moe_hybrid_tc_enabled() && n_ff_exp_ > 0) {
             poly_moe_hybrid_tc_prepare(kPolyMoeMaxGroupSlots, n_ff_exp_, st_);
+        }
+        if (moe_nvfp4_sm120_enabled() && n_embd_ > 0 && n_ff_exp_ > 0 && card_rows() > 0) {
+            bool has_nvfp4_moe = false;
+            for (const Layer& L : layers_) {
+                if (L.moe && L.gu_type == kTypeNVFP4 && L.d_type == kTypeNVFP4 && !L.mixed()) {
+                    has_nvfp4_moe = true;
+                    break;
+                }
+            }
+            if (has_nvfp4_moe) {
+                moe_nvfp4_sm120_prepare(std::max(1, card_rows() / std::max(1, n_used_)),
+                                        std::min(card_rows(), kMoeNvfp4Sm120MaxSlots),
+                                        n_embd_, n_ff_exp_, st_);
+            }
         }
 #else
         d_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "scratch");
@@ -28526,6 +28556,33 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         }
     }
 #endif
+    if (!fused_done && moe_nvfp4_sm120_enabled() && !rings && !L.mixed() && !(situ_beta_ > 0.f) && !gelu_ &&
+        !L.mxfp8_slots &&
+        moe_nvfp4_sm120_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, n, n_used_, st_)) {
+        const ExpertScales es = expert_scales(L, d_ids_);
+        MoeNvfp4Sm120Args na;
+        na.table = table;
+        na.ids = d_ids_;
+        na.up_off = L.u_bytes ? L.gu_bytes : (L.gu_bytes / 2);
+        na.down_off = L.gu2();
+        na.x = xn_;
+        na.g_buf = g_;
+        na.h_buf = h_;
+        na.out = d_;
+        na.gate_scale = es.gate;
+        na.up_scale = es.up;
+        na.clamp_limit = clamp_exp_[(size_t) il];
+        na.n_expert = n_expert_;
+        na.n_tok = n;
+        na.n_used = n_used_;
+        na.n_embd = n_embd_;
+        na.n_ff = n_ff_exp_;
+        if (moe_nvfp4_sm120_run(na, st_)) {
+            moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
+            if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
+            fused_done = true;
+        }
+    }
     if (!fused_done && poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
         poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
         const ExpertScales es = expert_scales(L, d_ids_);
