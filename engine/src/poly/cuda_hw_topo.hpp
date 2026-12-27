@@ -178,6 +178,12 @@ struct CudaTierDefaults {
     bool wide_fast_n64 = false;             // STRATA_POLY_WIDE_FAST_N64
     bool cuda_moe_iq3s_tc = false;          // STRATA_POLY_CUDA_MOE_IQ3S_TC
 
+    // Graduated sm120-96g-linux lossless Bucket A boolean fields (bits 54..57)
+    bool cuda_qsa_topk_v2 = false;          // STRATA_POLY_QSA_TOPK_V2
+    bool cuda_qsa_shared_pfx = false;       // STRATA_POLY_QSA_SHARED_PFX
+    bool cuda_draft_rows_graph = false;     // STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH
+    bool bco_cold_prefix_split = false;     // STRATA_POLY_BCO_COLD_PREFIX_SPLIT
+
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -302,6 +308,10 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.coalesce_warm_unread = true;
         d.cuda_fuse_sh_gate_wide = true;
         d.wide_fast_n64 = true;
+        d.cuda_qsa_topk_v2 = true;
+        d.cuda_qsa_shared_pfx = true;
+        d.cuda_draft_rows_graph = true;
+        d.bco_cold_prefix_split = true;
         return d;
     }
 
@@ -512,7 +522,75 @@ inline void reconcile_latched_idx_pool_fp16_tc(CudaTierDefaults& settled, bool l
     if (latched_fp16_tc) settled.idx_pool_fp16_tc = true;
 }
 
+/// Pure tri-state resolver for STRATA_POLY_QSA_TOPK_V2:
+/// - Explicit non-empty env wins ("1"/"true"/"yes"/"on", ASCII case-insensitive -> true, else false).
+/// - When unset/empty, falls back to `tier_default`.
+inline bool resolve_cuda_qsa_topk_v2_enabled(const char* raw_env, bool tier_default) noexcept {
+    const int env = parse_optional_bool_str(raw_env);
+    if (env >= 0) return env != 0;
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_QSA_SHARED_PFX:
+/// - Explicit non-empty env wins ("1"/"true"/"yes"/"on", ASCII case-insensitive -> true, else false).
+/// - When unset/empty, falls back to `tier_default`.
+inline bool resolve_cuda_qsa_shared_pfx_enabled(const char* raw_env, bool tier_default) noexcept {
+    const int env = parse_optional_bool_str(raw_env);
+    if (env >= 0) return env != 0;
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_BCO_COLD_PREFIX_SPLIT:
+/// Trims ASCII whitespace (matching parse_bco_cold_prefix_split_env); explicit ASCII case-insensitive
+/// "1"/"true"/"yes"/"on" -> true, "0"/"false"/"no"/"off" -> false; unset, empty/whitespace-only,
+/// or unrecognized tokens fall back to `defaults.bco_cold_prefix_split`.
+inline bool cuda_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
+                                                       const CudaTierDefaults& defaults) noexcept {
+    if (!env_raw) return defaults.bco_cold_prefix_split;
+    auto is_ws = [](unsigned char ch) noexcept {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+    };
+    const char* p = env_raw;
+    while (*p && is_ws(static_cast<unsigned char>(*p))) ++p;
+    const char* end = p + std::strlen(p);
+    while (end > p && is_ws(static_cast<unsigned char>(end[-1]))) --end;
+    const size_t n = static_cast<size_t>(end - p);
+    if (n == 0 || n > 5) return defaults.bco_cold_prefix_split;
+    char buf[6] = {};
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ch = static_cast<unsigned char>(p[i]);
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<unsigned char>(ch - 'A' + 'a');
+        buf[i] = static_cast<char>(ch);
+    }
+    if (std::strcmp(buf, "1") == 0 || std::strcmp(buf, "true") == 0 || std::strcmp(buf, "yes") == 0 ||
+        std::strcmp(buf, "on") == 0) {
+        return true;
+    }
+    if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "false") == 0 || std::strcmp(buf, "no") == 0 ||
+        std::strcmp(buf, "off") == 0) {
+        return false;
+    }
+    return defaults.bco_cold_prefix_split;
+}
+
+/// True iff auto cuda_draft_rows_graph (unset env, tier default ON) is excluded because
+/// STRATA_POLY_CUDA_INDIRECT_GRAPH was explicitly disabled via env (anything other than exact "1").
+inline bool cuda_draft_rows_graph_excluded_by_indirect(const char* draft_rows_env,
+                                                       const char* indirect_env,
+                                                       bool tier_default) noexcept {
+    if (!tier_default) return false;
+    if (draft_rows_env && *draft_rows_env) return false;
+    return indirect_env != nullptr && indirect_env[0] != '\0' &&
+           !(indirect_env[0] == '1' && indirect_env[1] == '\0');
+}
+
 /// Runtime env wrappers for static exclusion telemetry (name table avoids duplicate settings-register reads).
+inline bool cuda_draft_rows_graph_excluded_by_indirect_env(const CudaTierDefaults& d) noexcept {
+    static constexpr const char* kDraftRows = "STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH";
+    static constexpr const char* kIndirect = "STRATA_POLY_CUDA_INDIRECT_GRAPH";
+    return cuda_draft_rows_graph_excluded_by_indirect(std::getenv(kDraftRows), std::getenv(kIndirect),
+                                                      d.cuda_draft_rows_graph);
+}
 inline bool cuda_step_r64_excluded_by_companions_env(const CudaTierDefaults& d) noexcept {
     static constexpr const char* kStep = "STRATA_POLY_CUDA_STEP_R64";
     static constexpr const char* kGr = "STRATA_POLY_CUDA_GR_PLANES_MMA";
@@ -738,6 +816,10 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_fuse_sh_gate_wide != base.cuda_fuse_sh_gate_wide) ++n;
     if (d.wide_fast_n64 != base.wide_fast_n64) ++n;
     if (d.cuda_moe_iq3s_tc != base.cuda_moe_iq3s_tc) ++n;
+    if (d.cuda_qsa_topk_v2 != base.cuda_qsa_topk_v2) ++n;
+    if (d.cuda_qsa_shared_pfx != base.cuda_qsa_shared_pfx) ++n;
+    if (d.cuda_draft_rows_graph != base.cuda_draft_rows_graph) ++n;
+    if (d.bco_cold_prefix_split != base.bco_cold_prefix_split) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -807,6 +889,10 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     if (d.wide_fast_n64) f |= (uint64_t(1) << 51);
     if (d.qsa_pair_q8) f |= (uint64_t(1) << 52);
     if (d.cuda_moe_iq3s_tc) f |= (uint64_t(1) << 53);
+    if (d.cuda_qsa_topk_v2) f |= (uint64_t(1) << 54);
+    if (d.cuda_qsa_shared_pfx) f |= (uint64_t(1) << 55);
+    if (d.cuda_draft_rows_graph) f |= (uint64_t(1) << 56);
+    if (d.bco_cold_prefix_split) f |= (uint64_t(1) << 57);
     return f;
 }
 
@@ -864,6 +950,10 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.wide_fast_n64 = (f & (uint64_t(1) << 51)) != 0;
     d.qsa_pair_q8 = (f & (uint64_t(1) << 52)) != 0;
     d.cuda_moe_iq3s_tc = (f & (uint64_t(1) << 53)) != 0;
+    d.cuda_qsa_topk_v2 = (f & (uint64_t(1) << 54)) != 0;
+    d.cuda_qsa_shared_pfx = (f & (uint64_t(1) << 55)) != 0;
+    d.cuda_draft_rows_graph = (f & (uint64_t(1) << 56)) != 0;
+    d.bco_cold_prefix_split = (f & (uint64_t(1) << 57)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

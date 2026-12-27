@@ -399,7 +399,22 @@ void test_env_toggle() {
     check(!qsa_shared_pfx_enabled(), "set_qsa_shared_pfx_for_test(0) must disable");
     set_qsa_shared_pfx_for_test(-1);
     check(!qsa_shared_pfx_enabled(), "set_qsa_shared_pfx_for_test(-1) must restore default OFF");
-    std::printf("[0] toggle policy (default OFF, isolated from Metal)   : PASS\n");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (const char* sp_env = std::getenv("STRATA_POLY_QSA_SHARED_PFX"); !sp_env || !*sp_env) {
+        cuda_detail::CudaTierDefaults d{};
+        d.cuda_qsa_shared_pfx = true;
+        cuda_detail::set_active_cuda_tier_defaults(d);
+        check(qsa_shared_pfx_enabled(), "tier default cuda_qsa_shared_pfx=true must enable when env is unset");
+        set_qsa_shared_pfx_for_test(0);
+        check(!qsa_shared_pfx_enabled(), "set_qsa_shared_pfx_for_test(0) must disable even when tier default is ON");
+        set_qsa_shared_pfx_for_test(-1);
+        check(qsa_shared_pfx_enabled(), "set_qsa_shared_pfx_for_test(-1) must restore tier default ON");
+        cuda_detail::reset_active_cuda_tier_defaults();
+        check(!qsa_shared_pfx_enabled(), "reset_active_cuda_tier_defaults() must restore default OFF");
+    }
+#endif
+    std::printf("[0] toggle policy (default/tier, isolated from Metal)   : PASS\n");
 }
 
 // 1) Uniform shared-prefix group, partial tail CTA, all-inactive early exit, and uniform non-CoW suffix.

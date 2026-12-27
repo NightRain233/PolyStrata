@@ -1711,10 +1711,11 @@ void q4_qsa_topk_seg(const float* score, int score_stride, int32_t* sel_ids, int
 /// Strict ASCII case-insensitive boolean env parser for STRATA_POLY_QSA_TOPK_V2 ("1", "true", "on", "yes").
 bool parse_qsa_topk_v2_env(const char* raw) noexcept;
 
-/// True when opt-in single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 is enabled (default OFF).
+/// True when single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 is enabled
+/// (default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers).
 bool qsa_topk_v2_enabled() noexcept;
 
-/// Test override for STRATA_POLY_QSA_TOPK_V2: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+/// Test override for STRATA_POLY_QSA_TOPK_V2: -1 = live env / tier default, 0 = force OFF, 1 = force ON.
 void q4_qsa_topk_v2_override(int mode) noexcept;
 
 /// Pre-check SM70+ kernel attributes outside CUDA stream capture (call once before graph capture when enabled).

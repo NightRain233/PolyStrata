@@ -3736,10 +3736,14 @@ void Qwen4::alloc_caches() {
         std::fprintf(stderr, "[poly] QSA idx_pool: FP16 (STRATA_POLY_IDX_POOL_FP16=1)\n");
     }
 #endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     if (qsa_topk_v2_enabled() && n_qsa_slots_ > 0) {
-        std::fprintf(stderr, "[poly] QSA topk v2: %s (STRATA_POLY_QSA_TOPK_V2=1)\n",
-                     q4_qsa_topk_v2_prepare(st_) ? "active" : "skipped");
+        const bool ok = q4_qsa_topk_v2_prepare(st_);
+        if (!qsa_topk_v2_prepared_) {
+            qsa_topk_v2_prepared_ = true;
+            std::fprintf(stderr, "[poly] QSA topk v2: %s (STRATA_POLY_QSA_TOPK_V2=1)\n", ok ? "active" : "skipped");
+        }
     }
 #endif
 
@@ -7521,6 +7525,19 @@ void Qwen4::ple(Block& B, int n) {
                             snap_bits_, (int) snap_dtype_, d_snap_ovf_);
         }
     }
+}
+
+void Qwen4::on_cuda_tier_defaults_settled() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (qsa_topk_v2_enabled() && n_qsa_slots_ > 0) {
+        const bool ok = q4_qsa_topk_v2_prepare(st_);
+        if (!qsa_topk_v2_prepared_) {
+            qsa_topk_v2_prepared_ = true;
+            std::fprintf(stderr, "[poly] QSA topk v2: %s (CUDA tier default)\n", ok ? "active" : "skipped");
+        }
+    }
+#endif
 }
 
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----

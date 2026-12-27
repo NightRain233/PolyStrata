@@ -1,6 +1,7 @@
-// src/poly/qwen4_qsa_topk_v2.cu - Opt-in single-launch 1024-thread 11-bit radix top-K kernel for q4_qsa_topk_seg.
+// src/poly/qwen4_qsa_topk_v2.cu - Single-launch 1024-thread 11-bit radix top-K kernel for q4_qsa_topk_seg.
 //
-// Activated only when STRATA_POLY_QSA_TOPK_V2 is explicitly enabled ("1"/"true"/"on"/"yes", default OFF).
+// Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers
+// (STRATA_POLY_QSA_TOPK_V2="1"/"true"/"on"/"yes"; set "0" or STRATA_CUDA_AUTOTUNE=0 to roll back).
 // Uses 0 B extra global scratch, 11/11/10-bit radix passes (~8.7 KiB static SMEM), __match_any_sync warp histogram
 // coalescing (CUDA SM70+), guarded float4 loads / int4 stores, pass skipping when excl + cnt == top_blocks,
 // and 1-sync double-buffered prefix emission with exact IEEE float order_key and ascending tie breaking.
@@ -8,6 +9,7 @@
 // HIP, Metal, SYCL, and CUDA < SM70 safely fall back to the legacy q4_qsa_topk_seg_kernel.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
+#include "cuda_hw_topo.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -544,8 +546,14 @@ bool parse_qsa_topk_v2_env(const char* raw) noexcept {
 bool qsa_topk_v2_enabled() noexcept {
     const int ov = g_qsa_topk_v2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = parse_qsa_topk_v2_env(std::getenv("STRATA_POLY_QSA_TOPK_V2"));
-    return env_on;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const bool tier_default = cuda_detail::active_cuda_tier_defaults().cuda_qsa_topk_v2;
+#else
+    const bool tier_default = false;
+#endif
+    const char* v = std::getenv("STRATA_POLY_QSA_TOPK_V2");
+    return cuda_detail::resolve_cuda_qsa_topk_v2_enabled((v && *v) ? v : nullptr, tier_default);
 }
 
 void q4_qsa_topk_v2_override(int mode) noexcept {

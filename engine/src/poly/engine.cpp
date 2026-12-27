@@ -19912,6 +19912,7 @@ void Engine::load(const Options& o) {
         if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, final_d);
+        on_cuda_tier_defaults_settled();
         demote_reclaim_ = resolve_demote_reclaim_enabled();
 #if !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
         const bool prev_stage_lend = stage_lend_decode_;

@@ -308,9 +308,15 @@ bool bco_warm_resume_enabled() {
 }
 
 bool bco_cold_prefix_split_enabled() {
-    static const bool on = strata::poly::parse_bco_cold_prefix_split_env(
-        std::getenv("STRATA_POLY_BCO_COLD_PREFIX_SPLIT"));
-    return on;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const char* raw = std::getenv("STRATA_POLY_BCO_COLD_PREFIX_SPLIT");
+    return strata::poly::cuda_detail::cuda_bco_cold_prefix_split_enabled_for_env(
+        (raw && *raw) ? raw : nullptr, strata::poly::cuda_detail::active_cuda_tier_defaults());
+#else
+    const char* raw = std::getenv("STRATA_POLY_BCO_COLD_PREFIX_SPLIT");
+    return (raw && *raw) && strata::poly::parse_bco_cold_prefix_split_env(raw);
+#endif
 }
 
 bool bco_fold_last_enabled() {

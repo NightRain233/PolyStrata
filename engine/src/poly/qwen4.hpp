@@ -376,6 +376,7 @@ protected:
     bool latched_idx_pool_fp16_tc() const noexcept override {
         return idx_pool_fp16_latched_ == 1 && idx_pool_fp16_tc_latched_ == 1;
     }
+    void on_cuda_tier_defaults_settled() override;
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;
@@ -1014,6 +1015,7 @@ private:
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
     int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
+    bool qsa_topk_v2_prepared_ = false;     ///< true once q4_qsa_topk_v2_prepare() ran and logged on this instance
     int8_t gr_up_scratch_latched_ = -1;     ///< -1 = unlatched; 0 = omitted, 1 = allocated (latched at prompt scratch sizing)
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;

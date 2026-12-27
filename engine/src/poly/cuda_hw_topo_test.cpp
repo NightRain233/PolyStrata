@@ -16,6 +16,7 @@
 #include "kv_compact_helper.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "prefill_slice.hpp"
+#include "qsa_tree_shared_pfx.hpp"
 #include "wide_mmvq.hpp"
 
 #include <atomic>
@@ -144,6 +145,10 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_fuse_sh_gate_wide == b.cuda_fuse_sh_gate_wide &&
            a.wide_fast_n64 == b.wide_fast_n64 &&
            a.cuda_moe_iq3s_tc == b.cuda_moe_iq3s_tc &&
+           a.cuda_qsa_topk_v2 == b.cuda_qsa_topk_v2 &&
+           a.cuda_qsa_shared_pfx == b.cuda_qsa_shared_pfx &&
+           a.cuda_draft_rows_graph == b.cuda_draft_rows_graph &&
+           a.bco_cold_prefix_split == b.bco_cold_prefix_split &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -326,6 +331,10 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.cuda_step_r64);
         CHECK(!d.cuda_gpu_embed);
         CHECK(!d.cuda_bf16_tc_decode);
+        CHECK(!d.cuda_qsa_topk_v2);
+        CHECK(!d.cuda_qsa_shared_pfx);
+        CHECK(!d.cuda_draft_rows_graph);
+        CHECK(!d.bco_cold_prefix_split);
 
         // Dynamic context gates: cpu_has_avx512_vnni, hc_fp8, ple_direct, batch+kv_block_cache.
         const CudaHwTopo topo_no_vnni = make_win8g_topo(8 * kGiB, uint64_t(31.3 * double(kGiB)), /*avx512_vnni=*/false);
@@ -432,6 +441,11 @@ void test_tier_whitelist_matrix() {
         CHECK(d.coalesce_warm_unread);
         CHECK(d.cuda_fuse_sh_gate_wide);
         CHECK(d.wide_fast_n64);
+        CHECK(d.cuda_qsa_topk_v2);
+        CHECK(d.cuda_qsa_shared_pfx);
+        CHECK(d.cuda_draft_rows_graph);
+        CHECK(d.bco_cold_prefix_split);
+        CHECK(count_active_cuda_tier_features(d) == 28);
 
         // Early defaults on sm120-96g-linux: vmm_big_pool, mtp_bf16_to_q8, and cuda_kv_cow (before load_moe/alloc).
         CHECK(is_cuda_sm120_96g_linux_early(topo, false, /*partial_cache_expected=*/false));
@@ -441,6 +455,10 @@ void test_tier_whitelist_matrix() {
         CHECK(de96.vmm_big_pool);
         CHECK(de96.mtp_bf16_to_q8);
         CHECK(de96.cuda_kv_cow);
+        CHECK(!de96.cuda_qsa_topk_v2);
+        CHECK(!de96.cuda_qsa_shared_pfx);
+        CHECK(!de96.cuda_draft_rows_graph);
+        CHECK(!de96.bco_cold_prefix_split);
         CHECK(count_active_cuda_tier_features(de96) == 3);
         // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping vmm_big_pool and cuda_kv_cow.
         const CudaTierDefaults de96_no_mtp =
@@ -565,6 +583,10 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.cuda_moe_iq3s_tc);
         CHECK(!d.cuda_indirect_graph);
         CHECK(!d.cuda_bf16_tc_decode);
+        CHECK(!d.cuda_qsa_topk_v2);
+        CHECK(!d.cuda_qsa_shared_pfx);
+        CHECK(!d.cuda_draft_rows_graph);
+        CHECK(!d.bco_cold_prefix_split);
         CHECK(!d.hc_fp8_gr_opt);
         CHECK(!d.hc_fp8_up_tc);
         CHECK(!d.bulk_pin_mirror);
@@ -623,6 +645,10 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.cuda_gr_planes_mma);
         CHECK(!d.cuda_step_r64);
         CHECK(!d.cuda_indirect_graph);
+        CHECK(!d.cuda_qsa_topk_v2);
+        CHECK(!d.cuda_qsa_shared_pfx);
+        CHECK(!d.cuda_draft_rows_graph);
+        CHECK(!d.bco_cold_prefix_split);
         CHECK(!d.dense_tc_skip_output_note);
         CHECK(!d.gr_norm_q8_fused);
         CHECK(!d.qsa_pair_q8);
@@ -730,10 +756,14 @@ void test_tier_whitelist_matrix() {
             CHECK(!cuda_tier_defaults(gb10, ctx_res, true).vmm_big_pool);
             CHECK(!cuda_tier_defaults_early(gb10, false, false, true).vmm_big_pool);
         }
-        // SM120 32 GiB Linux (RTX 5090 unmeasured) -> REJECTED
+        // SM120 32 GiB / 64 GiB / 79 GiB Linux (unmeasured < 80 GiB) -> REJECTED
         assert_baseline(make_linux96g_topo(32 * kGiB), ctx_res);
         assert_baseline(make_linux96g_topo(32 * kGiB), ctx_part);
         CHECK(!cuda_tier_defaults_early(make_linux96g_topo(32 * kGiB), false, false, true).vmm_big_pool);
+        assert_baseline(make_linux96g_topo(64 * kGiB), ctx_res);
+        assert_baseline(make_linux96g_topo(64 * kGiB), ctx_part);
+        assert_baseline(make_linux96g_topo(79 * kGiB), ctx_res);
+        assert_baseline(make_linux96g_topo(79 * kGiB), ctx_part);
         // SM120 96G !all_cached & split & Windows -> REJECTED
         assert_baseline(make_linux96g_topo(96 * kGiB), ctx_part);
         CHECK(!cuda_tier_defaults(make_linux96g_topo(96 * kGiB), ctx_part, true).vmm_big_pool);
@@ -862,7 +892,7 @@ void test_active_defaults_roundtrip() {
         CHECK(defaults_equal(active_cuda_tier_defaults(), s89p));
     }
 
-    // Exercise EVERY single one of the 53 boolean flags independently (no bit collision or missing pack/unpack).
+    // Exercise EVERY single one of the 57 boolean flags independently (no bit collision or missing pack/unpack).
     bool CudaTierDefaults::*const kBoolFields[] = {
         &CudaTierDefaults::bell_spin_backoff,
         &CudaTierDefaults::idx_pool_fp16,
@@ -917,8 +947,12 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_fuse_sh_gate_wide,
         &CudaTierDefaults::wide_fast_n64,
         &CudaTierDefaults::cuda_moe_iq3s_tc,
+        &CudaTierDefaults::cuda_qsa_topk_v2,
+        &CudaTierDefaults::cuda_qsa_shared_pfx,
+        &CudaTierDefaults::cuda_draft_rows_graph,
+        &CudaTierDefaults::bco_cold_prefix_split,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 53, "all 53 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 57, "all 57 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -1141,6 +1175,115 @@ void test_static_exclusions_and_policy_wiring() {
 
             reset_active_cuda_tier_defaults();
         }
+
+        // Pure tri-state resolvers for sm120-96g-linux lossless QSA topk v2, QSA shared prefix, and draft_rows graph.
+        {
+            // resolve_cuda_qsa_topk_v2_enabled
+            CHECK(resolve_cuda_qsa_topk_v2_enabled(nullptr, true));
+            CHECK(resolve_cuda_qsa_topk_v2_enabled("", true));
+            CHECK(!resolve_cuda_qsa_topk_v2_enabled(nullptr, false));
+            CHECK(!resolve_cuda_qsa_topk_v2_enabled("", false));
+            for (const char* off : {"0", "false", "FALSE", "off", "OFF", "no", "NO", "2", " 1"}) {
+                CHECK(!resolve_cuda_qsa_topk_v2_enabled(off, true));
+                CHECK(!resolve_cuda_qsa_topk_v2_enabled(off, false));
+            }
+            for (const char* on : {"1", "true", "TRUE", "True", "yes", "YES", "on", "ON"}) {
+                CHECK(resolve_cuda_qsa_topk_v2_enabled(on, false));
+                CHECK(resolve_cuda_qsa_topk_v2_enabled(on, true));
+            }
+
+            // resolve_cuda_qsa_shared_pfx_enabled
+            CHECK(resolve_cuda_qsa_shared_pfx_enabled(nullptr, true));
+            CHECK(resolve_cuda_qsa_shared_pfx_enabled("", true));
+            CHECK(!resolve_cuda_qsa_shared_pfx_enabled(nullptr, false));
+            CHECK(!resolve_cuda_qsa_shared_pfx_enabled("", false));
+            for (const char* off : {"0", "false", "FALSE", "off", "OFF", "no", "NO", "2", " 1"}) {
+                CHECK(!resolve_cuda_qsa_shared_pfx_enabled(off, true));
+                CHECK(!resolve_cuda_qsa_shared_pfx_enabled(off, false));
+            }
+            for (const char* on : {"1", "true", "TRUE", "True", "yes", "YES", "on", "ON"}) {
+                CHECK(resolve_cuda_qsa_shared_pfx_enabled(on, false));
+                CHECK(resolve_cuda_qsa_shared_pfx_enabled(on, true));
+            }
+
+            // resolve_cuda_draft_rows_graph_enabled (2-arg default tier_default=false & 3-arg tri-state)
+            CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("", true));
+            CHECK(resolve_cuda_draft_rows_graph_enabled("1", true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("1", false));
+
+            CHECK(resolve_cuda_draft_rows_graph_enabled(nullptr, true, true));
+            CHECK(resolve_cuda_draft_rows_graph_enabled("", true, true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("0", true, true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("false", true, true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("true", true, true));
+            CHECK(resolve_cuda_draft_rows_graph_enabled("1", true, true));
+            CHECK(resolve_cuda_draft_rows_graph_enabled("1", true, false));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, true, false));
+            // Prerequisite indirect_graph_on == false MUST force false even when tier_default == true or env == "1".
+            CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, false, true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("", false, true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("1", false, true));
+            CHECK(!resolve_cuda_draft_rows_graph_enabled("1", false, false));
+
+            // Static exclusion helper when STRATA_POLY_CUDA_INDIRECT_GRAPH is explicitly disabled.
+            CHECK(cuda_draft_rows_graph_excluded_by_indirect(nullptr, "0", true));
+            CHECK(cuda_draft_rows_graph_excluded_by_indirect("", "0", true));
+            CHECK(cuda_draft_rows_graph_excluded_by_indirect(nullptr, "false", true));
+            CHECK(!cuda_draft_rows_graph_excluded_by_indirect(nullptr, "1", true));
+            CHECK(!cuda_draft_rows_graph_excluded_by_indirect(nullptr, nullptr, true));
+            CHECK(!cuda_draft_rows_graph_excluded_by_indirect(nullptr, "", true));
+            CHECK(!cuda_draft_rows_graph_excluded_by_indirect("1", "0", true));
+            CHECK(!cuda_draft_rows_graph_excluded_by_indirect("0", "0", true));
+            CHECK(!cuda_draft_rows_graph_excluded_by_indirect(nullptr, "0", false));
+
+            // Pure tri-state resolver for STRATA_POLY_BCO_COLD_PREFIX_SPLIT across tiers and env inputs.
+            {
+                CudaTierContext ctx96{};
+                ctx96.all_cached = true;
+                ctx96.free_vram_bytes = 20 * kGiB;
+                const CudaTierDefaults d96_on = cuda_tier_defaults(make_linux96g_topo(), ctx96, /*autotune=*/true);
+                const CudaTierDefaults d96_off = cuda_tier_defaults(make_linux96g_topo(), ctx96, /*autotune=*/false);
+                CudaTierContext ctx96_part = ctx96;
+                ctx96_part.all_cached = false;
+                const CudaTierDefaults d96_part = cuda_tier_defaults(make_linux96g_topo(), ctx96_part, true);
+                const CudaTierDefaults d89_res = cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx96, true);
+                const CudaTierDefaults dw8 = cuda_tier_defaults(make_win8g_topo(), ctx96_part, true);
+                CudaHwTopo gb10 = make_linux96g_topo(128 * kGiB, 128 * kGiB);
+                gb10.sm_minor = 1;
+                const CudaTierDefaults d_gb10 = cuda_tier_defaults(gb10, ctx96, true);
+
+                CHECK(d96_on.bco_cold_prefix_split);
+                CHECK(!d96_off.bco_cold_prefix_split);
+                CHECK(!d96_part.bco_cold_prefix_split);
+                CHECK(!d89_res.bco_cold_prefix_split);
+                CHECK(!dw8.bco_cold_prefix_split);
+                CHECK(!d_gb10.bco_cold_prefix_split);
+
+                // sm120-96g-linux (tier default ON): unset/empty/whitespace/unrecognized -> true; falsy -> false; truthy -> true.
+                for (const char* fb : {static_cast<const char*>(nullptr), "", "   ", "\t\r\n", "garbage", "maybe", "2"}) {
+                    CHECK(cuda_bco_cold_prefix_split_enabled_for_env(fb, d96_on));
+                }
+                for (const char* off : {"0", " 0 ", "false", "FALSE", "  false\t", "no", "NO", "off", "OFF"}) {
+                    CHECK(!cuda_bco_cold_prefix_split_enabled_for_env(off, d96_on));
+                }
+                for (const char* on : {"1", " 1 ", "true", "TRUE", "  yes  ", "YES", "on", "ON"}) {
+                    CHECK(cuda_bco_cold_prefix_split_enabled_for_env(on, d96_on));
+                }
+
+                // Non-graduated / autotune=0 / partial / unmeasured tiers (tier default OFF):
+                // unset/empty/whitespace/falsy/unrecognized -> false; truthy (incl. trimmed) -> true.
+                for (const CudaTierDefaults& d_off : {d96_off, d96_part, d89_res, dw8, d_gb10}) {
+                    for (const char* fb : {static_cast<const char*>(nullptr), "", "   ", "0", "false", "no", "off",
+                                           "garbage", "maybe", "2"}) {
+                        CHECK(!cuda_bco_cold_prefix_split_enabled_for_env(fb, d_off));
+                    }
+                    for (const char* on : {"1", " 1 ", "true", "TRUE", "  yes  ", "YES", "on", "ON"}) {
+                        CHECK(cuda_bco_cold_prefix_split_enabled_for_env(on, d_off));
+                    }
+                }
+            }
+        }
     }
 
 #if TEST_CUDA_POLICY_ACTIVE
@@ -1175,6 +1318,8 @@ void test_static_exclusions_and_policy_wiring() {
         test_set_env("STRATA_POLY_CUDA_INDIRECT_GRAPH", "0");
         test_set_env("STRATA_POLY_CUDA_STEP_R64", "0");
         test_set_env("STRATA_POLY_CUDA_GPU_EMBED", "0");
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "0");
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "0");
 
         CudaTierDefaults all_on{};
         all_on.host_ram_guard_opt = true;
@@ -1189,6 +1334,9 @@ void test_static_exclusions_and_policy_wiring() {
         all_on.cuda_indirect_graph = true;
         all_on.cuda_step_r64 = true;
         all_on.cuda_gpu_embed = true;
+        all_on.cuda_qsa_topk_v2 = true;
+        all_on.cuda_qsa_shared_pfx = true;
+        all_on.cuda_draft_rows_graph = true;
         set_active_cuda_tier_defaults(all_on);
 
         return !host_ram_guard_opt_enabled() &&
@@ -1202,7 +1350,9 @@ void test_static_exclusions_and_policy_wiring() {
                !cuda_canon_wkey_enabled() &&
                !cuda_indirect_graph_enabled() &&
                !cuda_step_r64_enabled() &&
-               !cuda_gpu_embed_enabled();
+               !cuda_gpu_embed_enabled() &&
+               !qsa_shared_pfx_enabled() &&
+               !cuda_draft_rows_graph_enabled();
     }));
 
     // Child B: cuda_step_r64 fails closed on STRATA_POLY_CUDA_GR_PLANES_MMA=0 while unset
@@ -1285,6 +1435,20 @@ void test_static_exclusions_and_policy_wiring() {
         set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx, true));
         return cuda_step_r64_enabled() && cuda_step_r64_companions_ready();
     }));
+
+    // Child I: STRATA_POLY_CUDA_INDIRECT_GRAPH=0 disables cuda_draft_rows_graph_enabled()
+    // both on sm120-96g-linux auto default (unset) and with explicit STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1.
+    CHECK(run_child([]() -> bool {
+        test_set_env("STRATA_POLY_CUDA_INDIRECT_GRAPH", "0");
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+        CudaTierContext ctx{};
+        ctx.all_cached = true;
+        ctx.free_vram_bytes = 20 * kGiB;
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx, true));
+        if (cuda_indirect_graph_enabled() || cuda_draft_rows_graph_enabled()) return false;
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+        return !cuda_draft_rows_graph_enabled();
+    }));
 #endif
 
     // 3. Live active_cuda_tier_defaults() integration across all policy headers (unset env)
@@ -1314,6 +1478,8 @@ void test_static_exclusions_and_policy_wiring() {
             "STRATA_POLY_IDX_POOL_FP16",
             "STRATA_POLY_IDX_POOL_FP16_TC",
             "STRATA_POLY_WIDE_FAST_N64",
+            "STRATA_POLY_QSA_SHARED_PFX",
+            "STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH",
         };
         std::vector<ScopedEnv> env_guards;
         env_guards.reserve(sizeof(kCleanEnvs) / sizeof(kCleanEnvs[0]));
@@ -1340,6 +1506,8 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!cuda_step_r64_enabled());
         CHECK(!cuda_gpu_embed_enabled());
         CHECK(!wide_mmvq::wide_fast_n64_enabled());
+        CHECK(!qsa_shared_pfx_enabled());
+        CHECK(!cuda_draft_rows_graph_enabled());
         CHECK(!cuda_step_r64_companions_ready());
         CHECK(!resolve_cuda_idx_pool_fp16_auto_env(active_cuda_tier_defaults().idx_pool_fp16));
 
@@ -1367,6 +1535,8 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!cuda_indirect_graph_enabled());
         CHECK(!cuda_step_r64_enabled());
         CHECK(!cuda_gpu_embed_enabled());
+        CHECK(!qsa_shared_pfx_enabled());
+        CHECK(!cuda_draft_rows_graph_enabled());
 
         // Dynamic STRATA_POLY_CUDA_KV_COW & STRATA_POLY_IDX_POOL_FP16_TC toggles on auto idx_pool_fp16
         // (must never be poisoned by a static cache).
@@ -1443,10 +1613,76 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(cuda_step_r64_companions_ready());
         CHECK(cuda_gpu_embed_enabled());
         CHECK(wide_mmvq::wide_fast_n64_enabled());
+        CHECK(qsa_shared_pfx_enabled());
+        CHECK(cuda_draft_rows_graph_enabled());
         CHECK(!bulk_pin_mirror_enabled());
         CHECK(!nvfp4_down_scatter_enabled());
         CHECK(!cuda_agg_defer_save_enabled());
         CHECK(!hc_fp8_gr_opt_enabled());
+
+        // Live ScopedEnv + tier transitions (zero stale static caching) for qsa_shared_pfx_enabled().
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "0");
+        CHECK(!qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "false");
+        CHECK(!qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "1");
+        CHECK(qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "");
+        CHECK(qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", nullptr);
+        CHECK(qsa_shared_pfx_enabled());
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_96, /*autotune=*/false));
+        CHECK(!qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "true");
+        CHECK(qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "YES");
+        CHECK(qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", "on");
+        CHECK(qsa_shared_pfx_enabled());
+        test_set_env("STRATA_POLY_QSA_SHARED_PFX", nullptr);
+        CHECK(!qsa_shared_pfx_enabled());
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_96, true));
+        CHECK(qsa_shared_pfx_enabled());
+
+        // Live ScopedEnv + tier transitions (zero stale static caching) for cuda_draft_rows_graph_enabled().
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "0");
+        CHECK(!cuda_draft_rows_graph_enabled());
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "false");
+        CHECK(!cuda_draft_rows_graph_enabled());
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "true");
+        CHECK(!cuda_draft_rows_graph_enabled());
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+        CHECK(cuda_draft_rows_graph_enabled());
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "");
+        CHECK(cuda_draft_rows_graph_enabled());
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+        CHECK(cuda_draft_rows_graph_enabled());
+        // Disabling cuda_indirect_graph prerequisite in active tier disables cuda_draft_rows_graph even if env=1.
+        {
+            CudaTierDefaults no_ind = cuda_tier_defaults(make_linux96g_topo(), ctx_96, true);
+            no_ind.cuda_indirect_graph = false;
+            set_active_cuda_tier_defaults(no_ind);
+            CHECK(!cuda_indirect_graph_enabled());
+            CHECK(!cuda_draft_rows_graph_enabled());
+            test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+            CHECK(!cuda_draft_rows_graph_enabled());
+            test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+        }
+        // Baseline / autotune=0 rollback disables cuda_draft_rows_graph; explicit env=1 still requires indirect=on.
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_96, /*autotune=*/false));
+        CHECK(!cuda_draft_rows_graph_enabled());
+        {
+            CudaTierDefaults ind_only{};
+            ind_only.cuda_indirect_graph = true;
+            set_active_cuda_tier_defaults(ind_only);
+            CHECK(!cuda_draft_rows_graph_enabled());
+            test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+            CHECK(cuda_draft_rows_graph_enabled());
+            test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+            CHECK(!cuda_draft_rows_graph_enabled());
+        }
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_96, true));
+        CHECK(cuda_draft_rows_graph_enabled());
 
         // Explicit =0 and autotune=0 rollback for header-only wide_fast_n64_enabled().
         test_set_env("STRATA_POLY_WIDE_FAST_N64", "0");
@@ -1523,6 +1759,9 @@ void test_static_exclusions_and_policy_wiring() {
         all_on.cuda_fuse_sh_gate_wide = true;
         all_on.wide_fast_n64 = true;
         all_on.cuda_moe_iq3s_tc = true;
+        all_on.cuda_qsa_topk_v2 = true;
+        all_on.cuda_qsa_shared_pfx = true;
+        all_on.cuda_draft_rows_graph = true;
         all_on.partial_writing_chunk = 4096;
         set_active_cuda_tier_defaults(all_on);
 
@@ -1537,11 +1776,26 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!lazy_kv_compact_enabled());
         CHECK(!cuda_canon_wkey_enabled());
         CHECK(!cuda_indirect_graph_enabled());
+        CHECK(!cuda_draft_rows_graph_enabled());
         CHECK(!cuda_step_r64_enabled());
         CHECK(!cuda_gpu_embed_enabled());
         CHECK(!wide_mmvq::wide_fast_n64_enabled());
         CHECK(!cuda_step_r64_companions_ready());
         CHECK(!resolve_cuda_idx_pool_fp16_auto_env(true));
+        {
+            ScopedEnv g_spfx("STRATA_POLY_QSA_SHARED_PFX");
+            test_set_env("STRATA_POLY_QSA_SHARED_PFX", nullptr);
+            CHECK(!qsa_shared_pfx_enabled());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            // On HIP, explicit env=1 still works live while unset never inherits CUDA tier defaults.
+            test_set_env("STRATA_POLY_QSA_SHARED_PFX", "1");
+            CHECK(qsa_shared_pfx_enabled());
+            test_set_env("STRATA_POLY_QSA_SHARED_PFX", "0");
+            CHECK(!qsa_shared_pfx_enabled());
+            test_set_env("STRATA_POLY_QSA_SHARED_PFX", nullptr);
+            CHECK(!qsa_shared_pfx_enabled());
+#endif
+        }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         CHECK(!bulk_pin_mirror_enabled());
         CHECK(!bulk_pin_mirror_explicit_env_on());
@@ -2065,6 +2319,33 @@ void test_log_cuda_hw_topo_diagnostics() {
         test_set_env("STRATA_POLY_IDX_POOL_FP16_TC", "0");
         const std::string s_both = capture_stderr([&]() { log_cuda_hw_topo(0, ctx); });
         CHECK(s_both.find(want_minus2) != std::string::npos);
+    }
+
+    // 4. sm120-96g-linux logs exclusion when STRATA_POLY_CUDA_INDIRECT_GRAPH=0 disables auto cuda_draft_rows_graph.
+    {
+        ScopedEnv g_ind("STRATA_POLY_CUDA_INDIRECT_GRAPH");
+        ScopedEnv g_dr("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
+        test_set_env("STRATA_POLY_CUDA_INDIRECT_GRAPH", nullptr);
+        test_set_env("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+
+        const CudaHwTopo l96 = make_linux96g_topo();
+        set_cuda_hw_topo_override_for_test(&l96);
+        set_cuda_autotune_override_for_test(1);
+        CudaTierContext ctx96{};
+        ctx96.all_cached = true;
+        ctx96.free_vram_bytes = 20 * kGiB;
+        const int full_cnt = count_active_cuda_tier_features(cuda_tier_defaults(l96, ctx96, true));
+        const std::string want_full = std::to_string(full_cnt) + " features active";
+        const std::string want_minus1 = std::to_string(full_cnt - 1) + " features active";
+
+        const std::string s_ok = capture_stderr([&]() { log_cuda_hw_topo(0, ctx96); });
+        CHECK(s_ok.find(want_full) != std::string::npos);
+        CHECK(s_ok.find("cuda_draft_rows_graph(indirect_graph=0)") == std::string::npos);
+
+        test_set_env("STRATA_POLY_CUDA_INDIRECT_GRAPH", "0");
+        const std::string s_excl = capture_stderr([&]() { log_cuda_hw_topo(0, ctx96); });
+        CHECK(s_excl.find(want_minus1) != std::string::npos);
+        CHECK(s_excl.find("cuda_draft_rows_graph(indirect_graph=0)") != std::string::npos);
     }
 
     set_cuda_hw_topo_override_for_test(nullptr);

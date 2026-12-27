@@ -1,6 +1,7 @@
 // src/poly/qsa_topk_v2_test.cu - Unit tests, bit-exact parity, CUDA Graph replay, and --bench
 // for opt-in STRATA_POLY_QSA_TOPK_V2 (single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2).
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#include "cuda_hw_topo.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace strata::poly;
@@ -214,7 +216,46 @@ void test_env_and_defaults() {
     if (!std::getenv("STRATA_POLY_QSA_TOPK_V2")) {
         check(!qsa_topk_v2_enabled(), "override(-1) must restore default OFF");
     }
-    std::printf("  PASS env parsing & default-OFF checks\n");
+
+    // Live active_cuda_tier_defaults() promotion and env override rollback (zero stale static caching).
+    {
+        auto set_env_local = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
+        const char* prev_raw = std::getenv("STRATA_POLY_QSA_TOPK_V2");
+        const bool had_prev = (prev_raw != nullptr);
+        const std::string prev = had_prev ? std::string(prev_raw) : std::string();
+
+        set_env_local("STRATA_POLY_QSA_TOPK_V2", nullptr);
+        cuda_detail::CudaTierDefaults d{};
+        d.cuda_qsa_topk_v2 = true;
+        cuda_detail::set_active_cuda_tier_defaults(d);
+        check(qsa_topk_v2_enabled(), "tier default cuda_qsa_topk_v2=true must enable v2 when env is unset");
+        set_env_local("STRATA_POLY_QSA_TOPK_V2", "0");
+        check(!qsa_topk_v2_enabled(), "live STRATA_POLY_QSA_TOPK_V2=0 must override tier default ON");
+        set_env_local("STRATA_POLY_QSA_TOPK_V2", "false");
+        check(!qsa_topk_v2_enabled(), "live STRATA_POLY_QSA_TOPK_V2=false must override tier default ON");
+        set_env_local("STRATA_POLY_QSA_TOPK_V2", nullptr);
+        check(qsa_topk_v2_enabled(), "unsetting STRATA_POLY_QSA_TOPK_V2 must restore tier default ON");
+        {
+            TopkV2Guard g(0);
+            check(!qsa_topk_v2_enabled(), "override(0) must disable v2 even when tier default is ON");
+        }
+        check(qsa_topk_v2_enabled(), "override(-1) must restore tier default ON");
+        cuda_detail::reset_active_cuda_tier_defaults();
+        check(!qsa_topk_v2_enabled(), "reset_active_cuda_tier_defaults() must restore default OFF");
+        set_env_local("STRATA_POLY_QSA_TOPK_V2", "1");
+        check(qsa_topk_v2_enabled(), "live STRATA_POLY_QSA_TOPK_V2=1 must enable v2 on baseline tier");
+
+        if (had_prev) set_env_local("STRATA_POLY_QSA_TOPK_V2", prev.c_str());
+        else set_env_local("STRATA_POLY_QSA_TOPK_V2", nullptr);
+    }
+    std::printf("  PASS env parsing & default/tier checks\n");
 }
 
 void test_invalid_arg_fallbacks(cudaStream_t stream) {

@@ -47632,13 +47632,19 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 287,
+     "line": 313,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 317,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -47646,9 +47652,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1/on/true/yes to split cold or partial-warm shared-prefix BCO prefill into two stages: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive Metal 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes.",
+   "note": "Two-stage aligned shared-prefix BCO prefill split: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes. Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49624,21 +49630,106 @@
    "reads": [
     {
      "file": "engine/src/poly/canon_wkey.hpp",
-     "line": 115,
+     "line": 111,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/canon_wkey_test.cpp",
-     "line": 517,
+     "line": 538,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 553
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 560
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 562
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 564
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 570
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 574
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 575
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1246
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1367
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1373
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1572
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1574
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1576
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1578
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1580
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1582
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1591
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1593
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1603
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1605
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 2253
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -49649,9 +49740,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "cuda/poly",
-   "note": "Default OFF (0) on all tiers (decoupled from sm120-96g default-ON STRATA_POLY_CUDA_INDIRECT_GRAPH). Set =1 (requires cuda_indirect_graph_enabled() prerequisite) to enable device-indirect Qwen4::draft_rows_of() graph caching (d_draft_row_map_) and fused Engine::keep_step() copy kernels (q4_gather_step_h_ptrs, q4_shift_hn_ptrs).",
+   "note": "Device-indirect Qwen4::draft_rows_of() graph caching (d_draft_row_map_) and fused Engine::keep_step() copy kernels (q4_gather_step_h_ptrs, q4_shift_hn_ptrs); requires cuda_indirect_graph_enabled() prerequisite. Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55868,28 +55959,92 @@
   {
    "name": "STRATA_POLY_QSA_SHARED_PFX",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
+     "file": "engine/src/poly/qsa_shared_pfx_test.cu",
+     "line": 404,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/poly/qsa_tree_shared_pfx.hpp",
-     "line": 73,
+     "line": 77,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "0",
-   "code_default": "0",
-   "engine_sets": [],
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1245
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1548
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1550
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1552
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1554
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1556
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1560
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1562
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1564
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1566
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1711
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1715
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1717
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1719
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "cuda/poly",
-   "note": "exploratory: =1/true/on/yes enables opt-in single-launch grouped shared-prefix QSA indexer scoring for concurrent batch decode (AR/Linear/BMTP, mixed multi-room, FP32/FP16 idx_pool, indirect CUDA Graph d_row_map + row_off; default OFF \"0\"; engine/src/poly/qsa_tree_shared_pfx.hpp, engine/src/poly/qwen4_qsa_shared_pfx.cu)",
+   "note": "Single-launch grouped shared-prefix QSA indexer scoring for concurrent batch decode (AR/Linear/BMTP, mixed multi-room, FP32/FP16 idx_pool, indirect CUDA Graph d_row_map + row_off; engine/src/poly/qsa_tree_shared_pfx.hpp, engine/src/poly/qwen4_qsa_shared_pfx.cu). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers and HIP. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55901,27 +56056,62 @@
    "reads": [
     {
      "file": "engine/src/poly/qsa_topk_v2_test.cu",
-     "line": 203,
+     "line": 205,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qsa_topk_v2_test.cu",
-     "line": 214,
+     "line": 216,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 230,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4_qsa_topk_v2.cu",
-     "line": 547,
+     "line": 555,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 234
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 239
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 241
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 243
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 252
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 255
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 256
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -55932,9 +56122,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "exploratory: Default OFF (0); set =1/true/on/yes to enable single-launch 1024-thread 11/11/10-bit radix q4_qsa_topk_seg v2 kernel (0 B extra scratch, 0-ULP bit-exact, ~8.7 KiB static SMEM). Measured 3.0x-6.4x faster than legacy 256T kernel at 32K-128K (10L CUDA Graph microbench, RTX PRO 6000 Blackwell sm_120 CUDA 13.0).",
+   "note": "Single-launch 1024-thread 11/11/10-bit radix q4_qsa_topk_seg v2 kernel (0 B extra scratch, 0-ULP bit-exact, ~8.7 KiB static SMEM; engine/src/poly/qwen4_qsa_topk_v2.cu). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
