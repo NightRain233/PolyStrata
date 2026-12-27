@@ -191,6 +191,9 @@ protected:
 #if defined(STRATA_GPU_METAL)
     size_t metal_end_read_scratch_bytes() const noexcept override;
     void release_metal_end_read_scratch() override;
+    bool try_begin_metal_hk_flat_prefill(int64_t end) override;
+    bool finish_metal_hk_flat_prefill() override;
+    void abort_metal_hk_flat_prefill() override;
 #endif
     void set_prompt_end_hint(int64_t end_pos) override {
         prompt_end_hint_ = end_pos;
@@ -655,7 +658,7 @@ private:
     int kv_cache_rows() const { return opt_.kv_block_cache > 0 ? 4 * (opt_.kv_block_cache + opt_.kv_block_bypass) : 0; }
     /// --kv-block-cache's size also while --kv-block-stage-above keeps the cache whole (opt_.kv_block_cache is 0 then)
     int hk_cache() const { return kv_staged_ ? kv_stage_cache_ : opt_.kv_block_cache; }
-    int kv_ring() const {
+    int kv_ring_base() const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (opt_.batch > 0 && opt_.kv_block_cache > 0) {
             return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0;
@@ -664,9 +667,15 @@ private:
         const int r = opt_.kv_resident - kv_cache_rows();
         return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context && r > 0 ? r : 0;
     }
+    int kv_ring() const {
+#if defined(STRATA_GPU_METAL)
+        if (metal_hk_flat_prefill_active_) return 0;
+#endif
+        return kv_ring_base();
+    }
     /// The ring the attention arrays are laid out for: --kv-block-stage-above allocates them as a ring's (per layer, and the pinned
     /// rows) though kv_ring() is 0, the plain whole-cache path, until demote_kv()
-    int kv_ring_alloc() const { return kv_staged_ ? opt_.max_context : kv_ring(); }
+    int kv_ring_alloc() const { return kv_staged_ ? opt_.max_context : kv_ring_base(); }
     /// --kv-block-cache: QSA decode reads cold cells through a VRAM block cache (qwen4_hostkv.cu / Metal file-backed), not a host gather.
     bool hostkv_planned() const {   // the block cache's arrays exist (also while --kv-block-stage-above keeps the cache whole)
 #if defined(STRATA_GPU_SYCL)
@@ -1153,6 +1162,7 @@ private:
     void kv_cold_flush_all(bool already_synced = false);
     void kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const;
     void kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) const;
+    int shrink_metal_hk_flat_buffers_to_resident(bool dump_cold);
 #endif
     int32_t* h_sel_count_ = nullptr;
     void* h_qsa_k_ = nullptr;

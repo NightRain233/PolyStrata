@@ -53,6 +53,7 @@
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "gdn_step_adjoint.hpp"
+#include "qwen4_metal_flat_prefill.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
@@ -9717,10 +9718,11 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
 
 void Qwen4::store_ring(CacheSlot& B, int64_t pos, int n, const float* ks, const float* vs) {
     const int ring = kv_ring();
+    if (ring <= 0) return;
     const int kv_stride = n_kv_ * head_dim_;
     if (pos < prefetched_m_) prefetched_il_ = -1;
 #if defined(STRATA_GPU_METAL)
-    const bool file_backed = (kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0);
+    const bool file_backed = (ring > 0 && kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0);
     auto cold_before_write = [&](int64_t r0, int step) {
         if (!file_backed) return;
         if (B.kv_dirty_lo < B.kv_dirty_hi) {
@@ -9989,7 +9991,7 @@ void Qwen4::store_ring(CacheSlot& B, int64_t pos, int n, const float* ks, const 
 void Qwen4::start_kv_stage_dma(const CacheSlot& B, int buf, int64_t row0, int m, bool wait_store) {
     if (m <= 0) return;
 #if defined(STRATA_GPU_METAL)
-    if (kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
+    if (kv_ring() > 0 && kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
         if (kv_use_ev_[buf]) ck(cudaEventSynchronize((cudaEvent_t) kv_use_ev_[buf]), "wait kv stage free");
         if (B.kv_dirty_lo < B.kv_dirty_hi && row0 + m > B.kv_dirty_lo) {
             kv_cold_flush_slot(const_cast<CacheSlot&>(B));
@@ -11006,7 +11008,7 @@ void Qwen4::on_keep_truncate(int64_t new_pos, int kept, int win) {
     if (new_pos < qsa_mc_hi_) qsa_mc_clear();
     bool hk_cleared = false;
 #if defined(STRATA_GPU_METAL)
-    if (kv_cold_fd_ >= 0) {
+    if (kv_cold_fd_ >= 0 && kv_ring() > 0) {
         for (CacheSlot& S : slots_) {
             if (S.kv_cold_layer < 0) continue;
             if (S.kv_dirty_lo >= new_pos) S.kv_dirty_lo = S.kv_dirty_hi = 0;
@@ -17928,8 +17930,9 @@ void Qwen4::kv_cold_write_interleaved(int cold_layer_idx, int64_t row0, int64_t 
 
 void Qwen4::kv_cold_flush_slot(CacheSlot& S, bool already_synced) {
     if (kv_cold_fd_ < 0 || S.kv_cold_layer < 0 || S.kv_dirty_lo >= S.kv_dirty_hi) return;
-    if (!already_synced) sync_st("kv_cold_flush");
     const int ring = kv_ring();
+    if (ring <= 0) return;
+    if (!already_synced) sync_st("kv_cold_flush");
     const int64_t lo = S.kv_dirty_lo;
     const int64_t hi = S.kv_dirty_hi;
     if (kv_cold_layout_.interleaved) {
@@ -18079,6 +18082,315 @@ void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) cons
             rem -= chunk;
         }
     }
+}
+
+static bool metal_hk_flat_prefill_enabled() {
+    static const bool on = []() noexcept {
+        const char* raw = std::getenv("STRATA_METAL_HK_FLAT_PREFILL");
+        // Leading raw[0] != '0' enables tools/settings_register.py static flag/default_state="off" inference.
+        return raw != nullptr && raw[0] != '0' && strata::poly::parse_metal_hk_flat_prefill_env(raw);
+    }();
+    return on;
+}
+
+namespace {
+struct MetalAgainGuard {
+    size_t& again;
+    explicit MetalAgainGuard(size_t& a) noexcept : again(a) { again = 0; }
+    ~MetalAgainGuard() noexcept { again = SIZE_MAX; }
+    MetalAgainGuard(const MetalAgainGuard&) = delete;
+    MetalAgainGuard& operator=(const MetalAgainGuard&) = delete;
+};
+}   // namespace
+
+bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
+    if (!metal_hk_flat_prefill_enabled() || metal_hk_flat_prefill_active_) return false;
+    MetalHkFlatPrefillEligibilityInput in{};
+    in.env_enabled = true;
+    in.metal_balanced = opt_.metal_balanced;
+    in.kv_grow_enabled = opt_.kv_grow;
+    in.metal_optimize = opt_.metal_optimize;
+    in.metal_file_hostkv = metal_file_hostkv();
+    in.kv_cold_fd_open = (kv_cold_fd_ >= 0);
+    in.basinkv = basinkv_on();
+    in.kv_staged = kv_staged_;
+    in.has_kv_cow = (kv_cow_pfx_ != nullptr || !kv_cow_slabs_.empty());
+    in.split_or_pipeline = (split_ || next_ != nullptr || Engine::pass_ != nullptr);
+    in.freeze_experts = freeze_experts_;
+    in.batch = opt_.batch;
+    in.n_seqs = sequences();
+    in.kv_ring_base = kv_ring_base();
+    in.kv_resident = opt_.kv_resident;
+    in.pos = pos_;
+    in.draft_pos = draft_pos_;
+    in.end = end;
+    in.max_context = opt_.max_context;
+    in.kv_grow_step = kv_grow();
+    switch (opt_.kv_format) {
+    case KvFmt::kNvfp4: in.kv_fmt = MetalHkFlatKvFmt::kNvfp4; break;
+    case KvFmt::kQ8_0:  in.kv_fmt = MetalHkFlatKvFmt::kQ8_0; break;
+    case KvFmt::kFp16:  in.kv_fmt = MetalHkFlatKvFmt::kFp16; break;
+    default:            in.kv_fmt = MetalHkFlatKvFmt::kOther; break;
+    }
+    size_t total_row_bytes = 0;
+    for (const Buf& b : bufs_) {
+        if (b.per == 1) total_row_bytes += b.bytes;
+    }
+    in.total_kv_row_bytes = total_row_bytes;
+
+    const MetalHkFlatPrefillEligibilityResult res = metal_hk_flat_prefill_eligible(in);
+    if (!res.eligible) return false;
+
+    const int64_t prev_kv_rows = kv_rows_;
+    metal_prompt_active_ = true;
+    metal_hk_flat_prefill_active_ = true;
+    try {
+        cover_pages(end);
+    } catch (const FatalGpuError&) {
+        metal_hk_flat_prefill_active_ = false;
+        throw;
+    } catch (const std::exception& e) {
+        if (st_) (void) cudaStreamSynchronize(cs(st_));
+        metal_invalidate_graphs();
+        try {
+            (void) shrink_metal_hk_flat_buffers_to_resident(/*dump_cold=*/false);
+        } catch (const FatalGpuError&) {
+            throw;
+        } catch (const std::exception& se) {
+            std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill rollback shrink failed: %s\n", se.what());
+        } catch (...) {
+            std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill rollback shrink failed (unknown error)\n");
+        }
+        metal_hk_flat_prefill_active_ = false;
+        kv_rows_ = prev_kv_rows;
+        for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) {
+            layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
+        }
+        {
+            MetalAgainGuard guard(again_);
+            alloc_caches();
+        }
+        metal_invalidate_graphs();
+        hk_clear_all();
+        std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill fallback to ring (%s)\n", e.what());
+        return false;
+    }
+    for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) {
+        layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
+    }
+    metal_invalidate_graphs();
+    std::fprintf(
+        stderr,
+        "strata-poly: Metal host-KV flat prefill armed: %lld rows (%.1f MiB flat KV, cap=%lld); "
+        "will demote layer-by-layer to cold store + ring=%d at end_read\n",
+        (long long) res.target_rows,
+        double(res.projected_bytes) / 1048576.0,
+        (long long) metal_hk_flat_prefill_max_rows(in.kv_fmt),
+        in.kv_ring_base);
+    return true;
+}
+
+int Qwen4::shrink_metal_hk_flat_buffers_to_resident(bool dump_cold) {
+    const int ring = kv_ring_base();
+    const int64_t resident_rows = std::min<int64_t>(opt_.max_context, opt_.kv_resident);
+    if (ring <= 0 || resident_rows <= 0) return 0;
+
+    int n_layers_done = 0;
+    bool any_rebound = false;
+    try {
+        for (CacheSlot& S : slots_) {
+            if (S.kv_cold_layer < 0) continue;
+            Q4HkLayer L;
+            hk_planes(S, L);
+            if (L.n_planes <= 0 || !L.plane[0].dev) continue;
+
+            const bool is_draft = (S.il == n_layer_);
+            const int64_t live_rows = is_draft
+                                          ? std::clamp<int64_t>(draft_pos_, 0, kv_rows_)
+                                          : std::clamp<int64_t>(pos_, 0, kv_rows_);
+            const uint8_t* base_ptrs[KvColdLayout::kMaxPlanes] = {};
+            for (int p = 0; p < L.n_planes; ++p) {
+                base_ptrs[p] = static_cast<const uint8_t*>(gpu::host_view(L.plane[p].dev));
+                if (!base_ptrs[p]) {
+                    throw std::runtime_error("shrink_metal_hk_flat_buffers_to_resident: missing Metal host_view");
+                }
+            }
+
+            // Step A: dump [0, live_rows) into the unlinked sparse cold file before shrinking this layer.
+            if (dump_cold && live_rows > 0) {
+                if (kv_cold_layout_.interleaved) {
+                    kv_cold_write_interleaved(S.kv_cold_layer, 0, live_rows, base_ptrs);
+                } else {
+                    for (int p = 0; p < L.n_planes; ++p) {
+                        const size_t rb = (size_t) L.plane[p].row_bytes;
+                        kv_cold_pwrite(base_ptrs[p], (size_t) live_rows * rb,
+                                       kv_cold_offset(S.kv_cold_layer, p, 0));
+                    }
+                }
+                S.kv_cold_written_hi = std::max(S.kv_cold_written_hi, live_rows);
+                S.kv_dirty_lo = S.kv_dirty_hi = 0;
+            }
+
+            // Step B: plane-by-plane shrink & ring seed + immediate release of each old flat plane.
+            const MetalHkRingCopyPlan plan = metal_hk_plan_ring_seed(live_rows, ring);
+            for (int p = 0; p < L.n_planes; ++p) {
+                Buf* bp = nullptr;
+                for (Buf& b : bufs_) {
+                    if (b.per == 1 && b.p == L.plane[p].dev) {
+                        bp = &b;
+                        break;
+                    }
+                }
+                if (!bp) continue;
+                const size_t rb = (size_t) L.plane[p].row_bytes;
+                const size_t ring_cap = (size_t) resident_rows * rb;
+                if (bp->capacity > ring_cap) {
+                    void* new_p = dmalloc(ring_cap, "shrinking flat prefill KV to host-KV ring");
+                    auto* new_host = static_cast<uint8_t*>(gpu::host_view(new_p));
+                    if (!new_host) {
+                        metal_release_dev_ptr(new_p, /*nothrow=*/true);
+                        throw std::runtime_error(
+                            "shrink_metal_hk_flat_buffers_to_resident: missing Metal host_view for compact plane");
+                    }
+                    if (is_draft) {
+                        std::memset(new_host, 0, ring_cap);
+                    }
+                    if (dump_cold && plan.count > 0) {
+                        for (int si = 0; si < plan.count; ++si) {
+                            const MetalHkRingCopySpan& sp = plan.spans[si];
+                            if (sp.n_rows > 0) {
+                                std::memcpy(new_host + (size_t) sp.dst_row0 * rb,
+                                            base_ptrs[p] + (size_t) sp.src_row0 * rb,
+                                            (size_t) sp.n_rows * rb);
+                            }
+                        }
+                    }
+                    void* const old_p = bp->p;
+                    bp->p = new_p;
+                    bp->capacity = ring_cap;
+                    any_rebound = true;
+                    metal_release_dev_ptr(old_p);
+                } else if (bp->capacity == ring_cap && dump_cold && live_rows > ring) {
+                    // Case B (16K <= end <= kv_resident): flat prefill fit inside existing resident buffer;
+                    // wrap the hot tail [live_rows - ring, live_rows) into ring slots via a small host scratch.
+                    auto* old_host_rw = static_cast<uint8_t*>(gpu::host_view(bp->p));
+                    if (!old_host_rw) {
+                        throw std::runtime_error(
+                            "shrink_metal_hk_flat_buffers_to_resident: missing Metal host_view for in-place ring seed");
+                    }
+                    std::vector<uint8_t> ring_tmp((size_t) ring * rb);
+                    for (int si = 0; si < plan.count; ++si) {
+                        const MetalHkRingCopySpan& sp = plan.spans[si];
+                        if (sp.n_rows > 0) {
+                            std::memcpy(ring_tmp.data() + (size_t) sp.dst_row0 * rb,
+                                        old_host_rw + (size_t) sp.src_row0 * rb,
+                                        (size_t) sp.n_rows * rb);
+                        }
+                    }
+                    std::memcpy(old_host_rw, ring_tmp.data(), (size_t) ring * rb);
+                }
+            }
+            ++n_layers_done;
+        }
+    } catch (...) {
+        if (any_rebound) {
+            try {
+                MetalAgainGuard guard(again_);
+                alloc_caches();
+            } catch (...) {
+                std::terminate();
+            }
+            kv_rows_ = std::min<int64_t>(kv_rows_, resident_rows);
+            metal_invalidate_graphs();
+        }
+        throw;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    return n_layers_done;
+}
+
+bool Qwen4::finish_metal_hk_flat_prefill() {
+    if (!metal_hk_flat_prefill_active_) return false;
+    const Clock::time_point t0 = Clock::now();
+    const size_t bytes_before = metal_current_allocated_bytes();
+    if (st_) sync_st("metal hk flat prefill demote");
+    metal_invalidate_graphs();
+
+    int n_layers = 0;
+    try {
+        n_layers = shrink_metal_hk_flat_buffers_to_resident(/*dump_cold=*/true);
+    } catch (const FatalGpuError&) {
+        throw;
+    } catch (...) {
+        try {
+            abort_metal_hk_flat_prefill();
+        } catch (const FatalGpuError&) {
+            throw;
+        } catch (const std::exception& ae) {
+            std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill demote abort failed: %s\n", ae.what());
+        } catch (...) {
+            std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill demote abort failed (unknown error)\n");
+        }
+        throw;
+    }
+    const int ring = kv_ring_base();
+    const int64_t resident_rows = std::min<int64_t>(opt_.max_context, opt_.kv_resident);
+
+    metal_hk_flat_prefill_active_ = false;
+    for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) {
+        layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
+    }
+    {
+        MetalAgainGuard guard(again_);
+        alloc_caches();
+    }
+    kv_rows_ = resident_rows;
+    kv_reach_ = std::max<int64_t>(kv_reach_, pos_);
+    ahead_pos_ = -1;
+    prefetched_il_ = -1;
+    metal_invalidate_graphs();
+    hk_clear_all();
+    if (kv_cold_fd_ >= 0 && kv_cold_dirty_fsync_) {
+        (void) ::fsync(kv_cold_fd_);
+        kv_cold_dirty_fsync_ = false;
+    }
+    const size_t bytes_after = metal_current_allocated_bytes();
+    const double freed_mib = bytes_before > bytes_after ? double(bytes_before - bytes_after) / 1048576.0 : 0.0;
+    std::fprintf(
+        stderr,
+        "strata-poly: Metal host-KV flat prefill demoted: %lld rows across %d layers -> cold store + ring=%d "
+        "in %.1f ms (freed %.1f MiB)\n",
+        (long long) pos_, n_layers, ring, ms_since(t0), freed_mib);
+    return true;
+}
+
+void Qwen4::abort_metal_hk_flat_prefill() {
+    if (!metal_hk_flat_prefill_active_) return;
+    if (st_) (void) cudaStreamSynchronize(cs(st_));
+    metal_invalidate_graphs();
+    try {
+        (void) shrink_metal_hk_flat_buffers_to_resident(/*dump_cold=*/false);
+    } catch (const FatalGpuError&) {
+        throw;
+    } catch (const std::exception& se) {
+        std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill abort shrink failed: %s\n", se.what());
+    } catch (...) {
+        std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill abort shrink failed (unknown error)\n");
+    }
+    const int64_t resident_rows = std::min<int64_t>(opt_.max_context, opt_.kv_resident);
+    metal_hk_flat_prefill_active_ = false;
+    for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) {
+        layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
+    }
+    {
+        MetalAgainGuard guard(again_);
+        alloc_caches();
+    }
+    kv_rows_ = resident_rows;
+    ahead_pos_ = -1;
+    prefetched_il_ = -1;
+    metal_invalidate_graphs();
+    hk_clear_all();
 }
 #endif
 
@@ -19034,6 +19346,11 @@ void Qwen4::on_eval_abort() {
 }
 
 void Qwen4::on_reset() {
+#if defined(STRATA_GPU_METAL)
+    if (metal_hk_flat_prefill_active_) {
+        abort_metal_hk_flat_prefill();
+    }
+#endif
     const bool reclaiming = in_kv_reclaim_hook();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
     if (!reclaiming) {
@@ -24308,7 +24625,12 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
     if (pos < 0) pos = 0;
     if (pos >= max_rows) return (int) cudaSuccess;
     // kv_alloc() cuts a cache to --kv-resident rows; kv_alloc_lazy() and seq_alloc() pools keep all of max_context.
-    const int64_t cap_rows = strata::core::kv_restore_cap_rows(max_rows, opt_.kv_resident);
+    int64_t cap_rows = strata::core::kv_restore_cap_rows(max_rows, opt_.kv_resident);
+#if defined(STRATA_GPU_METAL)
+    if (metal_hk_flat_prefill_active_) {
+        cap_rows = std::min<int64_t>(max_rows, std::max<int64_t>(cap_rows, kv_rows_));
+    }
+#endif
     const int ring = kv_ring();
     int64_t pfx_len = 0;
     int64_t pfx_blks = 0;
@@ -24403,8 +24725,8 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
             // The restore reloaded the index blocks ending at or before pos; the block holding row pos was
             // not reloaded (or belongs to the retired continuation) and keeps a stale block key.
             int64_t b0 = 0, blocks_alloc = 0;
-            strata::core::kv_restore_idx_block_span(pos, cap_rows, (int64_t) opt_.max_context, ring, B.idx_block,
-                                                    pfx_blks, b0, blocks_alloc);
+            strata::core::kv_restore_idx_block_span(pos, cap_rows, (int64_t) opt_.max_context, kv_ring_alloc(),
+                                                    B.idx_block, pfx_blks, b0, blocks_alloc);
             if (rc == cudaSuccess && b0 < blocks_alloc)
                 rc = (cudaError_t) kv_zero_rows(idx_p, idx_pool_block_bytes(), b0, blocks_alloc,
                                                 idx_pool_fp16() ? "qsa idx_pool_f16" : "qsa idx_pool");

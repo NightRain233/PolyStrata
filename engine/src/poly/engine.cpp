@@ -50,6 +50,7 @@
 #include "inkling2.hpp" // its kernels: inkling2.cu, and metal/src/poly/inkling.cpp on Metal
 #include "qwen4.hpp"
 #include "qwen4_loop.hpp"    // its kernels: qwen4.cu, and metal/src/poly/qwen4.cpp on Metal
+#include "qwen4_metal_flat_prefill.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "laguna.hpp"   // CUDA and HIP: its YaRN turn and softplus gate have no Metal kernels yet
 #include "expert_card.hpp"
@@ -6470,10 +6471,22 @@ bool Engine::metal_pool_reseed_inplace_enabled() const noexcept {
     return ram > 0 && ram <= kMetal16GbTierMaxBytes;
 }
 
+void Engine::metal_release_dev_ptr(void* p, bool nothrow) {
+    if (!p) return;
+    const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
+    if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+    untrack_dev_alloc(p);
+    if (nothrow) (void) cudaFree(p);
+    else ck(cudaFree(p), "retiring a Metal attention cache");
+}
+
 void Engine::metal_cover(int64_t end) {
     if (end < 0 || end > opt_.max_context) throw std::runtime_error("the context is full");
     if (end <= kv_rows_) { kv_reach_ = std::max(kv_reach_, end); return; }
-    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) { kv_reach_ = std::max(kv_reach_, end); return; }
+    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident && !metal_hk_flat_prefill_active_) {
+        kv_reach_ = std::max(kv_reach_, end);
+        return;
+    }
     const int64_t rows = kv_rows_for(end);
     const int64_t pfx_len = kv_cow_pfx_ ? kv_cow_pfx_len_ : 0;
     const int64_t sfx_rows = kv_cow_pfx_
@@ -6629,14 +6642,6 @@ void Engine::metal_cover(int64_t end) {
             throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
         throw KvFull("not enough unified memory to grow the Metal attention cache; existing rows are preserved");
     }
-    const auto release = [&](void* p, bool nothrow = false) {
-        if (!p) return;
-        const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
-        if (it != dev_allocs_.end()) dev_allocs_.erase(it);
-        untrack_dev_alloc(p);
-        if (nothrow) (void) cudaFree(p);
-        else ck(cudaFree(p), "retiring a Metal attention cache");
-    };
     bool graphs_invalidated = false;
     bool any_migrated = false;
     try {
@@ -6658,13 +6663,13 @@ void Engine::metal_cover(int64_t end) {
                 }
             } catch (...) {
                 (void) cudaStreamSynchronize(cs(st_));
-                release(p, /*nothrow=*/true);
+                metal_release_dev_ptr(p, /*nothrow=*/true);
                 throw;
             }
             bufs_[r.index].p = p;
             bufs_[r.index].capacity = r.capacity;
             any_migrated = true;
-            release(old_p);
+            metal_release_dev_ptr(old_p);
         }
         again_ = 0;
         alloc_caches();
@@ -9101,8 +9106,10 @@ void Engine::cover_pages(int64_t end) {
 void Engine::prepare_prompt_kv(int64_t end) {
 #if defined(STRATA_GPU_METAL)
     if (!opt_.metal_balanced || !opt_.kv_grow) return;
-    if (end <= 0 || end <= kv_rows_ || end > opt_.max_context) return;
+    if (end <= 0 || end > opt_.max_context) return;
     OnCard here(device_, split_);
+    if (try_begin_metal_hk_flat_prefill(end)) return;
+    if (end <= kv_rows_) return;
     cover_pages(end);
 #else
     (void) end;
@@ -9201,7 +9208,7 @@ size_t Engine::kv_unmapped_bytes(int64_t rows) {
 
 size_t Engine::kv_bytes_needed_for(int64_t end) const {
     if (kv_.empty() || end <= kv_rows_) return 0;
-    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return 0;
+    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident && !metal_hk_flat_prefill_active_) return 0;
     const int64_t rows = kv_rows_for(end);
 #if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
     const bool has_cow = (kv_cow_pfx_ != nullptr);
@@ -9253,7 +9260,8 @@ void Engine::cover_rows(int64_t end) {
 #endif
     kv_reach_ = std::max(kv_reach_, end);
     cover_lazy(end);
-    if (kv_.empty() || end <= kv_rows_ || (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident)) {
+    if (kv_.empty() || end <= kv_rows_ ||
+        (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident && !metal_hk_flat_prefill_active_)) {
         if (!map_only_) on_cover(end);
         return;
     }
@@ -9325,6 +9333,13 @@ void Engine::cover_rows(int64_t end) {
 }
 
 int64_t Engine::kv_rows_for(int64_t end) const {
+#if defined(STRATA_GPU_METAL)
+    if (metal_hk_flat_prefill_active_) {
+        const int64_t resident = std::min<int64_t>(opt_.max_context, opt_.kv_resident);
+        return std::max<int64_t>(resident,
+                                 metal_hk_flat_prefill_target_rows(end, kv_grow(), opt_.max_context));
+    }
+#endif
     int64_t cap = opt_.max_context;
     if (opt_.kv_resident > 0) cap = std::min<int64_t>(cap, opt_.kv_resident);
     // --kv-block-cache: the cache's rows follow the ring's and any slot may be written at any time, so map them all at once
@@ -10150,14 +10165,6 @@ size_t Engine::trim_card_kv(int64_t end) {
         });
         sync_st("trim kv");
         metal_sync_memory();
-        const auto release = [&](void* p, bool nothrow = false) {
-            if (!p) return;
-            const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
-            if (it != dev_allocs_.end()) dev_allocs_.erase(it);
-            untrack_dev_alloc(p);
-            if (nothrow) (void) cudaFree(p);
-            else ck(cudaFree(p), "retiring a Metal attention cache");
-        };
         size_t freed = 0;
         bool graphs_invalidated = false;
         bool any_migrated = false;
@@ -10204,19 +10211,19 @@ size_t Engine::trim_card_kv(int64_t end) {
                 }
             } catch (const FatalGpuError&) {
                 (void) cudaStreamSynchronize(cs(st_));
-                release(new_p, /*nothrow=*/true);
+                metal_release_dev_ptr(new_p, /*nothrow=*/true);
                 finalize_migrated();
                 throw;
             } catch (...) {
                 (void) cudaStreamSynchronize(cs(st_));
-                release(new_p, /*nothrow=*/true);
+                metal_release_dev_ptr(new_p, /*nothrow=*/true);
                 break;
             }
             b.p = new_p;
             b.capacity = r.capacity;
             any_migrated = true;
             freed += old_cap - r.capacity;
-            release(old_p, /*nothrow=*/true);
+            metal_release_dev_ptr(old_p, /*nothrow=*/true);
         }
         finalize_migrated();
         return freed;
@@ -16182,6 +16189,7 @@ void Engine::end_read(bool allow_refill) {
          shrink_scratch) &&
         (metal_small_ram_cap() != SIZE_MAX || !all_cached());
     const bool want_release_stage = (stage_ != nullptr) && metal_end_read_stage_free_enabled();
+    const bool want_demote_flat_hk = metal_hk_flat_prefill_active_;
     const size_t shrunk_during_prompt = metal_prompt_shrunk_bytes_;
     const bool was_prompt_active = metal_prompt_active_;
     metal_prompt_active_ = false;
@@ -16193,7 +16201,7 @@ void Engine::end_read(bool allow_refill) {
     const bool shrunk_trigger =
         unclamp_reclaim && was_prompt_active && shrunk_during_prompt >= kMetalEndReadMinShrunkBytes;
 
-    if (want_free_prompt || want_release_stage || (can_refill && shrunk_trigger)) {
+    if (want_free_prompt || want_release_stage || want_demote_flat_hk || (can_refill && shrunk_trigger)) {
         std::optional<uint64_t> pre_file_backed;
         MetalVmStats pre_vm{};
         size_t before_alloc = 0;
@@ -16217,6 +16225,9 @@ void Engine::end_read(bool allow_refill) {
         size_t freed_stage = 0;
         if (want_release_stage) {
             freed_stage = release_metal_temp_stage();
+        }
+        if (want_demote_flat_hk) {
+            finish_metal_hk_flat_prefill();
         }
         if (can_refill) {
             const size_t after_alloc = metal_current_allocated_bytes();

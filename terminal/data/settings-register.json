@@ -27902,6 +27902,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HK_FLAT_PREFILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 18089,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "engine",
+   "note": "Opt-in Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read().",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_HK_MERGE_KEYS",
    "backends": [
     "metal"

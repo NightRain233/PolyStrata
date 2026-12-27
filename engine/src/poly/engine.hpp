@@ -1627,6 +1627,12 @@ protected:
     virtual size_t metal_end_read_scratch_bytes() const noexcept { return 0; }
     virtual void release_metal_end_read_scratch() {}
 #endif
+    virtual bool try_begin_metal_hk_flat_prefill(int64_t end) {
+        (void) end;
+        return false;
+    }
+    virtual bool finish_metal_hk_flat_prefill() { return false; }
+    virtual void abort_metal_hk_flat_prefill() {}
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
@@ -3103,6 +3109,7 @@ protected:
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();
+    void metal_release_dev_ptr(void* p, bool nothrow = false);
     void metal_cover(int64_t end);
     struct MetalExpertSlab {
         uint8_t* base = nullptr;   // device ptr from dmalloc
@@ -3521,6 +3528,7 @@ protected:
     std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
     int64_t kv_reach_ = 0;       ///< the furthest row cover() was asked for since the last trim_kv()
+    bool metal_hk_flat_prefill_active_ = false;   ///< opt-in Metal file-backed host-KV ephemeral flat prefill armed
     // The sequences (bind()).  The bound one's are the members above and below (pos_, kv_, state_ ...); the
     // others wait in seqs_, with what alloc_caches() gave them and the launches recorded with their buffers.
     struct Buf {
