@@ -9569,7 +9569,9 @@ int serve(Session& ss) {
                             const bool bco_multi_wave_active = strata::poly::bco_multi_wave_admissible(mw_p);
                             const int64_t co_row_budget =
                                 bco_multi_wave_active
-                                    ? strata::poly::bco_multi_wave_max_total_rows(engine.max_read())
+                                    ? strata::poly::bco_multi_wave_max_total_rows(
+                                          engine.max_read(),
+                                          strata::poly::bco_multi_wave_effective_waves(engine.max_read()))
                                     : (int64_t) engine.max_read();
                             const int64_t lead_rem = std::max<int64_t>(0, n - 1 - fork_pos);
                             const int64_t stage2_first_most = std::min<int64_t>(first_most, bco_split_planned_first_most);

@@ -39678,8 +39678,21 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 if (half_picks[k])
                     copy2(d_ids_ + off, h_ids_ + off, m * n_used_, d_wts_ + off, h_wts_ + off, m * n_used_, st_);
                 ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+                const bool router_flush =
+                    metal_router_flush_active_ && !bell_ && !all_cached() && !recording_ &&
+                    !gpu::stream_capturing(cs(st_));
+                if (router_flush) {
+                    ck(gpu::metal::submit(cs(st_)), "router submit");
+                }
+#endif
                 if (replay && shared_recorded()) replayed(J.shared, rk, [&] { moe_shared(J, j, m); });
                 else moe_shared(J, j, m);
+#if defined(STRATA_GPU_METAL)
+                if (router_flush) {
+                    ck(gpu::metal::submit(cs(st_)), "router shared submit");
+                }
+#endif
                 break;
             }
             if (j == hi_ && !next_) {
@@ -39851,9 +39864,20 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 }
             } else {
                 ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+                const bool router_flush =
+                    metal_router_flush_active_ && !bell_ && !all_cached() && !recording_ &&
+                    !gpu::stream_capturing(cs(st_));
+                if (router_flush) {
+                    ck(gpu::metal::submit(cs(st_)), "router submit");
+                }
+#endif
                 if (replay && shared_recorded()) replayed(L.shared, rec, [&] { moe_shared(L, il, R); });
                 else moe_shared(L, il, R);
 #if defined(STRATA_GPU_METAL)
+                if (router_flush) {
+                    ck(gpu::metal::submit(cs(st_)), "router shared submit");
+                }
                 if (bell_) {
                     on_card = card && moe_card(L, il, R);
                 } else
@@ -40756,8 +40780,21 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
                     on_card = pre_rung && moe_card(L, il, R, false, -1, 0, false, true);
                 } else {
                     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+                    const bool router_flush =
+                        metal_router_flush_active_ && !bell_ && !all_cached() && !recording_ &&
+                        !gpu::stream_capturing(cs(st_));
+                    if (router_flush) {
+                        ck(gpu::metal::submit(cs(st_)), "router submit");
+                    }
+#endif
                     if (replay && shared_recorded()) replayed(L.shared, rec, [&] { moe_shared(L, il, R); });
                     else moe_shared(L, il, R);
+#if defined(STRATA_GPU_METAL)
+                    if (router_flush) {
+                        ck(gpu::metal::submit(cs(st_)), "router shared submit");
+                    }
+#endif
                     on_card = card && moe_card(L, il, R);
                 }
                 if (on_card) {
@@ -40952,7 +40989,19 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     }
     moe_router(L, n);
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+    const bool draft_flush =
+        metal_router_flush_active_ && !all_cached() && !recording_ && !gpu::stream_capturing(cs(st_));
+    if (draft_flush) {
+        ck(gpu::metal::submit(cs(st_)), "draft router submit");
+    }
+#endif
     moe_shared(L, n_layer_, n);
+#if defined(STRATA_GPU_METAL)
+    if (draft_flush) {
+        ck(gpu::metal::submit(cs(st_)), "draft shared submit");
+    }
+#endif
     tok_ = nullptr;   // a guess's row has no token of the sequence
     if (moe(L, n_layer_, n)) moe_add(n);
     Dev head = output_;   // the matrix's first rows are the common tokens'
@@ -42384,8 +42433,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     const int n_calls = (int) calls_.size();
     // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
-    // the layer's state is copied after the pack.  Under opt-in STRATA_POLY_CUDA_AGG_BCO=1, keep co-read calls as
-    // single-call packs (pk.n == 1) when eligible for cuda_moe_agg so Phase A/C bind each call's sequence cleanly.
+    // the layer's state is copied after the pack.  Under opt-in STRATA_POLY_CUDA_AGG_BCO=1 or
+    // STRATA_POLY_METAL_AGG_BCO=1, keep co-read calls as single-call packs (pk.n == 1) when eligible for
+    // token-aggregated MoE prefill so Phase A/C bind each call's sequence cleanly.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const bool cuda_agg_bco_eligible =
         n_co > 0 && cuda_agg_bco_enabled() &&
@@ -42397,11 +42447,31 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     constexpr bool cuda_agg_bco_eligible = false;
 #endif
+#if defined(STRATA_GPU_METAL)
+    bool metal_agg_bco_eligible =
+        n_co > 0 && metal_agg_bco_enabled() && opt_.moe_agg && supports_moe_agg() && mmq_ &&
+        (mq_ != nullptr || metal_moe_mmq_deferred_.load(std::memory_order_acquire)) &&
+        !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ &&
+        !want_bco_logits && !want_last_logits && all >= kStageRows && read_rows_ > rows_ &&
+        reads_by_layer() && !prompt_lent_ && !work_lent_ && !gelu_ && situ_beta_ <= 0.f &&
+        mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+    if (metal_agg_bco_eligible) {
+        const int lim = std::min(hi_, n_layer_);
+        for (int il = lo_; il < lim; ++il) {
+            if (layers_[(size_t) il].moe && layers_[(size_t) il].planar_q6_n8) {
+                metal_agg_bco_eligible = false;
+                break;
+            }
+        }
+    }
+#else
+    constexpr bool metal_agg_bco_eligible = false;
+#endif
     packs_.clear();
     pack_tok_.clear();
     for (const Call& call : calls_) {
         Pack* p = packs_.empty() ? nullptr : &packs_.back();
-        if (n_co > 0 && !cuda_agg_bco_eligible && p && p->m + call.m <= call_max_rows &&
+        if (n_co > 0 && !cuda_agg_bco_eligible && !metal_agg_bco_eligible && p && p->m + call.m <= call_max_rows &&
             calls_[(size_t) (p->first + p->n - 1)].mark < 0) {
             ++p->n;
             p->m += call.m;
@@ -42805,7 +42875,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
     const bool agg_base_ok =
         opt_.moe_agg && supports_moe_agg() && mmq_ && mq_avail && !opt_.dump && !split_ && !block_pass_ &&
-        n_co == 0 && all_single_pack && n_packs >= 2 && all >= kStageRows &&
+        (n_co == 0 || metal_agg_bco_eligible) && all_single_pack && n_packs >= 2 && all >= kStageRows &&
         mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
     std::vector<AggWindow> agg_wins;
     int max_win_rows = all;
@@ -43207,7 +43277,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         ck(gpu::metal::submit(cs(st_)), "moe_agg phase A");
         // Phase B: whole-window token-aggregated streaming MoE (pause dense DqCache so MoE uses dq_store)
         dq_cache_pause(st_);
-        tok_ = tokens ? tokens + win_at0 : nullptr;
+        tok_ = (n_co > 0) ? (pack_tok_.empty() ? nullptr : pack_tok_.data() + win_at0)
+                          : (tokens ? tokens + win_at0 : nullptr);
         const int next_moe_il_for_window = (w_p1 == n_packs) ? layer_next_moe : -1;
         moe_rows_agg(L, il, win_tokens, next_moe_il_for_window, mid_tokens);
         // Phase C: defer residual write into layer il+1's hc_attn gr_read_after_write when allowed & safe;
@@ -44496,6 +44567,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         agg_set_deferred_tail(false, nullptr);
                         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                         sync_st("read");
+                        if (n_co > 0) on_co_read_abort();
                         shared_ahead_ = false;
                         rebind.now(false);
                         r_ = r0;
@@ -44513,7 +44585,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     if (k == 0 && il < n_layer_ && cross_layer_prefetch && !all_cached() && n_wins == 1)
                         prefetch_layer_cold_experts(il);
                     int layer_next_moe = -1;
-                    if (n_co == 0 && il < n_layer_) {
+                    if ((n_co == 0 || metal_agg_bco_eligible) && il < n_layer_) {
                         const int lim = std::min(hi_, n_layer_);
                         for (int j = il + 1; j < lim; ++j) {
                             if (layers_[(size_t) j].moe) {
@@ -44665,7 +44737,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 prefetch_layer_cold_experts(il);
 #if defined(STRATA_GPU_METAL)
             int layer_next_moe = -1;
-            if (n_co == 0 && il < n_layer_) {
+            if ((n_co == 0 || metal_agg_bco_eligible) && il < n_layer_) {
                 const int lim = std::min(hi_, n_layer_);
                 for (int j = il + 1; j < lim; ++j) {
                     if (layers_[(size_t) j].moe) {
