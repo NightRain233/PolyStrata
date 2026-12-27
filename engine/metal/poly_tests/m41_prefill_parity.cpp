@@ -215,7 +215,7 @@ struct TempDirGuard {
         std::filesystem::remove_all(path, ec);
     }
     ~TempDirGuard() {
-        md::set_pipeline_archive_dir_for_test(nullptr);
+        md::set_pipeline_archive_dir_for_test("");
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
     }
@@ -627,7 +627,7 @@ int test_apple11_compile_and_archive(g::Stream s) {
                         (unsigned long long) warm_st.misses);
             ++bad;
         }
-        md::set_pipeline_archive_dir_for_test(nullptr);
+        md::set_pipeline_archive_dir_for_test("");
     }
     (void) s;
     if (bad == 0) {
@@ -1109,6 +1109,7 @@ void run_bench(g::Stream s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    md::set_pipeline_archive_dir_for_test("");
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--bench") do_bench = true;

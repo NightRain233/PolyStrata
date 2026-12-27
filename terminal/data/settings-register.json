@@ -22608,7 +22608,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/pipeline_cache.cpp",
-     "line": 29,
+     "line": 32,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22627,9 +22627,9 @@
    "since": null,
    "last_commit": "ffa4bac66b",
    "last_date": "2026-12-23",
-   "status": "opt-in",
+   "status": "default",
    "owner": "metal/poly",
-   "note": "Metal strata-poly (opt-in, default OFF): directory for persistent MTLBinaryArchive (.mtlarc) compute pipeline cache; bypassed when STRATA_METAL_PROF > 0.",
+   "note": "Metal strata-poly (default ON on macOS under ~/Library/Caches/PolyStrata/metal-archive): directory for persistent MTLBinaryArchive (.mtlarc) compute pipeline cache; set to 0/off/false/no/none or STRATA_METAL_AUTOTUNE=0 (when unset) to roll back, or a custom path (honored even with STRATA_METAL_AUTOTUNE=0); fails closed if HOME is missing/non-absolute and bypassed when STRATA_METAL_PROF > 0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25808,7 +25808,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Opt-in parallel Metal expert cache slab loading with per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF). Also controls balanced Metal dense-weight upload batched page-drop rollback (0/off/false reverts to per-tensor drop_file_pages(); msync/strict forces PerSlabMsync; >=96 GiB with autotune ON uses PerSlabMadvise when headroom >=2x+16 GiB). Default auto on verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE (PerSlabMsync on 64 GiB, PerSlabMadvise on >= 96 GiB); OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in parallel Metal expert cache slab loading with per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF). Also controls balanced Metal dense-weight upload batched page-drop rollback (0/off/false reverts to per-tensor drop_file_pages(); msync/strict forces PerSlabMsync; >=96 GiB with autotune ON uses PerSlabMadvise when headroom >=2x+16 GiB). Default auto on verified Apple9 M4 16 GiB (apple9-m4-16g, PerSlabMsync), Apple10 M5 16 GiB (apple10-m5-16g, PerSlabMsync), and Apple10 >= 64 GiB (apple10-base-64g+, apple10-64g+, apple10-ultra-96g+; PerSlabMsync on 64 GiB, PerSlabMadvise on >= 96 GiB) under STRATA_METAL_AUTOTUNE; OFF on apple9-m3-24g and other unmeasured tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28015,7 +28015,7 @@
     },
     {
      "file": "engine/metal/src/poly/pipeline_cache.cpp",
-     "line": 34,
+     "line": 37,
      "backend": "metal",
      "fn": "getenv"
     }

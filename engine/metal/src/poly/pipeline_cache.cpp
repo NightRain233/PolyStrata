@@ -1,5 +1,8 @@
-// metal/src/poly/pipeline_cache.cpp - Opt-in persistent MTLBinaryArchive disk cache for strata-poly pipelines.
+// metal/src/poly/pipeline_cache.cpp - Persistent MTLBinaryArchive disk cache for strata-poly pipelines.
+// Default ON on macOS under ~/Library/Caches/PolyStrata/metal-archive; disable via
+// STRATA_METAL_ARCHIVE_DIR=0/off/false/no/none or STRATA_METAL_AUTOTUNE=0 (when ARCHIVE_DIR is unset).
 #include "pipeline_cache.hpp"
+#include "hw_topo.hpp"
 #include "strata/gpu/metal.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -76,6 +79,44 @@ std::string normalize_dir(const char* raw) {
     const std::filesystem::path p(raw);
     const std::filesystem::path abs = std::filesystem::absolute(p, ec);
     return ec ? std::string(raw) : abs.string();
+}
+
+std::string trim_ascii(const char* raw) {
+    if (!raw) return {};
+    const char* begin = raw;
+    while (*begin && (*begin == ' ' || *begin == '\t' || *begin == '\r' || *begin == '\n' ||
+                      *begin == '\v' || *begin == '\f')) {
+        ++begin;
+    }
+    const char* end = begin + std::strlen(begin);
+    while (end > begin && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n' ||
+                           end[-1] == '\v' || end[-1] == '\f')) {
+        --end;
+    }
+    return std::string(begin, end);
+}
+
+bool is_disable_token(const std::string& s) {
+    std::string low = s;
+    for (char& c : low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return low == "0" || low == "off" || low == "false" || low == "no" || low == "none";
+}
+
+std::string resolve_archive_dir(const char* raw_env, const char* home_env, bool autotune_on) {
+    const std::string trimmed = trim_ascii(raw_env);
+    if (!trimmed.empty()) {
+        if (is_disable_token(trimmed)) return {};
+        return normalize_dir(trimmed.c_str());
+    }
+    if (!autotune_on) return {};
+    if (home_env && home_env[0] == '/') {
+        const std::filesystem::path def_dir =
+            std::filesystem::path(home_env) / "Library" / "Caches" / "PolyStrata" / "metal-archive";
+        return normalize_dir(def_dir.c_str());
+    }
+    return {};
 }
 
 std::string read_sysctl_string(const char* name) {
@@ -208,7 +249,7 @@ struct CacheState {
     uint64_t tmp_seq = 0;
 
     CacheState() {
-        env_dir = normalize_dir(raw_archive_dir_env());
+        env_dir = resolve_archive_dir(raw_archive_dir_env(), std::getenv("HOME"), metal_autotune_enabled());
         recompute_active_locked();
     }
 
@@ -451,16 +492,20 @@ std::string compute_pipeline_archive_key_for_test(const char* source_name, const
     return compute_archive_key_hex(source_name, source, fast_math, icb_on, dev_name, arch_name, os_ver, os_rel, msl41);
 }
 
+std::string resolve_pipeline_archive_dir_for_test(const char* raw_env, const char* home_env, bool autotune_on) {
+    return resolve_archive_dir(raw_env, home_env, autotune_on);
+}
+
 void set_pipeline_archive_dir_for_test(const char* dir) {
     CacheState& st = cache_state();
     std::lock_guard<std::mutex> lk(st.mu);
     if (dir == nullptr) {
         st.use_override = false;
         st.override_dir.clear();
-        st.env_dir = normalize_dir(raw_archive_dir_env());
+        st.env_dir = resolve_archive_dir(raw_archive_dir_env(), std::getenv("HOME"), metal_autotune_enabled());
     } else {
         st.use_override = true;
-        st.override_dir = normalize_dir(dir);
+        st.override_dir = resolve_archive_dir(dir, nullptr, /*autotune_on=*/false);
     }
 
     st.retired_pipes.reserve(st.retired_pipes.size() + st.pipes.size());
@@ -486,8 +531,9 @@ void set_pipeline_archive_dir_for_test(const char* dir) {
 
 MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function,
                                     std::string& err, bool fast_math) {
-    // Default-OFF and profiling bypass: delegate directly to upstream runtime.cpp for a byte-identical
-    // default path and full profiler kernel names.
+    // Archive-disabled (STRATA_METAL_ARCHIVE_DIR=0/off/false/no/none, STRATA_METAL_AUTOTUNE=0, missing HOME)
+    // and profiling bypass (STRATA_METAL_PROF > 0): delegate directly to upstream runtime.cpp for a
+    // byte-identical legacy path and full profiler kernel names.
     if (!pipeline_archive_enabled()) {
         return gpu::metal::pipeline(source_name, source, function, err, fast_math);
     }
