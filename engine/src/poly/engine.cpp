@@ -5098,6 +5098,37 @@ size_t Engine::metal_host_headroom() {
     return metal_host_headroom_breakdown().room;
 }
 
+size_t Engine::metal_flat_prefill_reclaimable_headroom_bytes() {
+    metal_sync_memory();
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+    const MetalHeadroomBreakdown hb = metal_host_headroom_breakdown();
+    const size_t ext = metal_external_reserve_bytes();
+    const size_t small_cap = metal_small_ram_cap();
+    bool has_planar_q6_n8 = false;
+    for (const Layer& L : layers_) {
+        if (L.planar_q6_n8) {
+            has_planar_q6_n8 = true;
+            break;
+        }
+    }
+    const bool cache_can_shrink =
+        !freeze_experts_ && !has_planar_q6_n8 && (!metal_slabs_.empty() || (exp_ && expert_cap_ < 0));
+    MetalHkFlatPrefillHeadroomInput hin{};
+    hin.vram_free_bytes = free_b;
+    hin.vram_reserve_bytes = size_t(std::max(reserve_mib_, 256)) << 20;
+    hin.has_host_avail = hb.avail.has_value();
+    hin.host_avail_bytes = hb.avail.value_or(0);
+    hin.host_reserve_bytes = hb.host_reserve;
+    hin.eff_small_cap_bytes = metal_effective_small_cap(small_cap, ext);
+    hin.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    hin.metal_used_bytes =
+        (hin.eff_small_cap_bytes != SIZE_MAX || hin.max_vram_bytes > 0) ? metal_current_allocated_bytes() : 0;
+    hin.host_own_bytes = hin.eff_small_cap_bytes != SIZE_MAX ? metal_host_footprint_bytes() : 0;
+    hin.cache_reclaimable_bytes = cache_can_shrink ? metal_cache_bytes_ : 0;
+    return metal_hk_flat_prefill_reclaimable_headroom(hin);
+}
+
 bool Engine::metal_predict_partial_cache() const {
     if (!opt_.gpu_experts) return false;
     size_t total_moe_experts = 0;
@@ -14763,10 +14794,32 @@ void Engine::resize_cache(int mib, bool vision_return) {
 }
 
 void Engine::resize_card_cache(int mib, bool vision_return) {
-    if (!opt_.gpu_experts || n_moe_ == 0) return;
+#if defined(STRATA_GPU_METAL)
+    const auto update_metal_vision_released = [&](size_t old_ext) {
+        const size_t new_ext = metal_external_reserve_bytes();
+        metal_vision_released_ = metal_hk_flat_prefill_next_vision_released(
+            metal_vision_released_, old_ext, new_ext, vision_return);
+    };
+    const auto sync_metal_reserve_state = [&]() {
+        const size_t old_ext = metal_external_reserve_bytes();
+        opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
+        update_metal_vision_released(old_ext);
+    };
+#endif
+    if (!opt_.gpu_experts || n_moe_ == 0) {
+#if defined(STRATA_GPU_METAL)
+        if (opt_.metal_balanced) sync_metal_reserve_state();
+#endif
+        return;
+    }
     // As shrink_cache(): a frozen answer's cache does not change under it (the vram API resizes between
     // requests; unfreeze_experts() ends the freeze before one begins).  STRATA_GPU_EXPERTS holds it for the run.
-    if (freeze_experts_ || expert_cap_ >= 0) return;
+    if (freeze_experts_ || expert_cap_ >= 0) {
+#if defined(STRATA_GPU_METAL)
+        if (opt_.metal_balanced && !freeze_experts_) sync_metal_reserve_state();
+#endif
+        return;
+    }
     const bool was_all_cached = all_cached();
     OnCard here(device_, split_);
     [[maybe_unused]] const auto reset_wddm_state_after_resize = [&]() {
@@ -14785,6 +14838,8 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         const size_t old_ext = metal_external_reserve_bytes();
         opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
         const size_t new_ext = metal_external_reserve_bytes();
+        metal_vision_released_ = metal_hk_flat_prefill_next_vision_released(
+            metal_vision_released_, old_ext, new_ext, vision_return);
         const bool is_small = metal_small_ram_cap() != SIZE_MAX;
         const bool has_pre = (old_ext > new_ext && vision_return) && metal_has_pre_vision_vm_;
         const MetalVmStats saved_pre = has_pre ? metal_pre_vision_vm_ : MetalVmStats{};
@@ -15039,7 +15094,13 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
             vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
             stage_bytes_ = stage_narrow_ = stage_wide_ = stage_full_;
         }
+#if defined(STRATA_GPU_METAL)
+        const size_t old_ext = metal_external_reserve_bytes();
+#endif
         opt_.vram_reserve_mib = new_reserve_opt;
+#if defined(STRATA_GPU_METAL)
+        update_metal_vision_released(old_ext);
+#endif
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
@@ -15184,9 +15245,13 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
     }
     reset_wddm_state_after_resize();
 #if defined(STRATA_GPU_METAL)
+    const size_t old_ext = metal_external_reserve_bytes();
     metal_cache_bytes_ = 0;
 #endif
     opt_.vram_reserve_mib = new_reserve_opt;
+#if defined(STRATA_GPU_METAL)
+    update_metal_vision_released(old_ext);
+#endif
     if (pool_on_ && vmm_ && pool_claimed_) {
         // Under --vram-pool, vmm_unmap(arena_, 0) only returns handles to vpool_ without releasing VRAM to the OS.
         // Physically release excess handles when the requested reserve rises (e.g. elastic strata-vision) and

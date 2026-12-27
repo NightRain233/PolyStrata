@@ -31,6 +31,30 @@ static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kFp16) == 69632);
 static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kOther) == 0);
 static_assert(metal_hk_flat_prefill_target_rows(262041, 4096, 262144) == 262144);
 static_assert(metal_hk_plan_ring_seed(262041, 4096).count == 2);
+static_assert(kMetalHkFlatPrefillHeadroomMarginBytes == (size_t(64) << 20));
+static_assert(!metal_hk_flat_prefill_next_vision_released(false, 0, size_t(1024) << 20, false));
+static_assert(!metal_hk_flat_prefill_next_vision_released(true, 0, size_t(1024) << 20, true));
+static_assert(!metal_hk_flat_prefill_next_vision_released(true, size_t(1024) << 20, size_t(512) << 20, true));
+static_assert(metal_hk_flat_prefill_next_vision_released(false, size_t(1024) << 20, 0, true));
+static_assert(!metal_hk_flat_prefill_next_vision_released(true, size_t(1024) << 20, 0, false));
+static_assert(!metal_hk_flat_prefill_next_vision_released(false, 0, 0, true));
+static_assert(metal_hk_flat_prefill_next_vision_released(true, 0, 0, false));
+static_assert(metal_hk_flat_prefill_required_headroom(0) == 0);
+static_assert(metal_hk_flat_prefill_required_headroom(std::numeric_limits<size_t>::max()) ==
+              std::numeric_limits<size_t>::max());
+static_assert(metal_hk_flat_prefill_required_headroom(std::numeric_limits<size_t>::max() -
+                                                      kMetalHkFlatPrefillHeadroomMarginBytes) ==
+              std::numeric_limits<size_t>::max());
+static_assert(metal_hk_flat_prefill_required_headroom(std::numeric_limits<size_t>::max() -
+                                                      kMetalHkFlatPrefillHeadroomMarginBytes + 1) ==
+              std::numeric_limits<size_t>::max());
+static_assert(metal_hk_flat_prefill_required_headroom(std::numeric_limits<size_t>::max() -
+                                                      kMetalHkFlatPrefillHeadroomMarginBytes - 1) ==
+              std::numeric_limits<size_t>::max() - 1);
+static_assert(metal_hk_flat_prefill_reclaimable_headroom(MetalHkFlatPrefillHeadroomInput{
+                  size_t(100) << 20, size_t(256) << 20, false, 0, 0,
+                  std::numeric_limits<size_t>::max(), 0, 0, 0, size_t(1000) << 20}) ==
+              (size_t(844) << 20));
 
 // Typical Qwen4-35B-A3B layout across 11 attention layers (10 trunk + 1 draft), n_kv=2, head_dim=256:
 //   nvfp4: 2 * 288 = 576 B/row/layer -> 11 * 576 = 6336 B/row (~1584 MiB @ 262144 rows)
@@ -367,6 +391,168 @@ void test_eligibility_fail_closed_guards() {
     }
 }
 
+void test_reclaimable_headroom_calculator() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+
+    // 1. Pre-existing VRAM deficit (vram_free < vram_reserve) is deducted from cache_reclaimable,
+    //    and clamps to 0 when deficit >= cache_reclaimable.
+    {
+        MetalHkFlatPrefillHeadroomInput hin{};
+        hin.vram_free_bytes = 100 * kMiB;
+        hin.vram_reserve_bytes = 256 * kMiB;   // 156 MiB pre-existing deficit
+        hin.cache_reclaimable_bytes = 1000 * kMiB;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 844 * kMiB);
+
+        hin.cache_reclaimable_bytes = 156 * kMiB;   // deficit == cache -> 0
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 0);
+
+        hin.cache_reclaimable_bytes = 100 * kMiB;   // deficit > cache -> 0
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 0);
+    }
+
+    // 2. Pre-existing host-RAM deficit (host_avail < host_reserve) is deducted from cache_reclaimable.
+    {
+        MetalHkFlatPrefillHeadroomInput hin{};
+        hin.vram_free_bytes = 4096 * kMiB;
+        hin.vram_reserve_bytes = 256 * kMiB;
+        hin.has_host_avail = true;
+        hin.host_avail_bytes = 1000ULL * kMiB;
+        hin.host_reserve_bytes = 1500 * kMiB;   // 500 MiB host deficit
+        hin.cache_reclaimable_bytes = 1200 * kMiB;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 700 * kMiB);
+
+        hin.cache_reclaimable_bytes = 400 * kMiB;   // host deficit > cache -> 0
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 0);
+    }
+
+    // 3. Pre-existing small-RAM cap overshoot (metal_used + host_own > eff_small_cap) is deducted from cache_reclaimable.
+    {
+        MetalHkFlatPrefillHeadroomInput hin{};
+        hin.vram_free_bytes = 4096 * kMiB;
+        hin.vram_reserve_bytes = 256 * kMiB;
+        hin.has_host_avail = true;
+        hin.host_avail_bytes = 4096ULL * kMiB;
+        hin.host_reserve_bytes = 1024 * kMiB;
+        hin.eff_small_cap_bytes = 7000 * kMiB;
+        hin.metal_used_bytes = 6500 * kMiB;
+        hin.host_own_bytes = 1000 * kMiB;   // total used = 7500 MiB (500 MiB cap overshoot)
+        hin.cache_reclaimable_bytes = 2000 * kMiB;
+        // non_cache_metal = 4500 MiB, non_cache_total = 5500 MiB -> cap_room = 1500 MiB (vs 2000 naive)
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 1500 * kMiB);
+
+        // Overshoot >= cache_reclaimable -> 0.
+        hin.cache_reclaimable_bytes = 500 * kMiB;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 0);
+        hin.cache_reclaimable_bytes = 400 * kMiB;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 0);
+    }
+
+    // 4. max_vram_bytes cap overshoot is deducted from cache_reclaimable.
+    {
+        MetalHkFlatPrefillHeadroomInput hin{};
+        hin.vram_free_bytes = 8192 * kMiB;
+        hin.vram_reserve_bytes = 256 * kMiB;
+        hin.max_vram_bytes = 8000ULL * kMiB;
+        hin.metal_used_bytes = 8500 * kMiB;   // 500 MiB overshoot above --max-vram-mib
+        hin.cache_reclaimable_bytes = 2000 * kMiB;
+        // non_cache_metal = 6500 MiB -> max_vram_room = 1500 MiB
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 1500 * kMiB);
+
+        hin.cache_reclaimable_bytes = 400 * kMiB;   // non_cache_metal = 8100 > 8000 -> 0
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 0);
+    }
+
+    // 5. cache_reclaimable == 0 (e.g. planar_q6_n8, expert_cap_ >= 0, or frozen cache) leaves only un-reclaimed free room.
+    {
+        MetalHkFlatPrefillHeadroomInput hin{};
+        hin.vram_free_bytes = 1256 * kMiB;
+        hin.vram_reserve_bytes = 256 * kMiB;   // vram_room = 1000 MiB
+        hin.has_host_avail = true;
+        hin.host_avail_bytes = 2024ULL * kMiB;
+        hin.host_reserve_bytes = 1224 * kMiB;   // host_room = 800 MiB
+        hin.eff_small_cap_bytes = 7000 * kMiB;
+        hin.metal_used_bytes = 5500 * kMiB;
+        hin.host_own_bytes = 900 * kMiB;        // cap_room = 600 MiB
+        hin.max_vram_bytes = 6000ULL * kMiB;    // max_vram_room = 500 MiB
+        hin.cache_reclaimable_bytes = 0;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 500 * kMiB);
+
+        // Relax max_vram_bytes -> bottleneck shifts cleanly to cap_room (600), then host_room (800), then vram_room (1000).
+        hin.max_vram_bytes = 0;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 600 * kMiB);
+        hin.eff_small_cap_bytes = kMaxSz;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 800 * kMiB);
+        hin.has_host_avail = false;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 1000 * kMiB);
+    }
+
+    // 6. Overflow safety at SIZE_MAX / UINT64_MAX boundaries.
+    {
+        MetalHkFlatPrefillHeadroomInput hin{};
+        hin.vram_free_bytes = kMaxSz;
+        hin.vram_reserve_bytes = 256 * kMiB;
+        hin.has_host_avail = true;
+        hin.host_avail_bytes = kMaxU64;
+        hin.host_reserve_bytes = 512 * kMiB;
+        hin.cache_reclaimable_bytes = 1024 * kMiB;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == kMaxSz - 512 * kMiB);
+
+        // non_cache_metal + host_own saturates to SIZE_MAX -> cap_room = 0 without wraparound.
+        hin.eff_small_cap_bytes = kMaxSz - 1;
+        hin.metal_used_bytes = kMaxSz;
+        hin.host_own_bytes = 1024 * kMiB;
+        hin.cache_reclaimable_bytes = 1 * kMiB;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == 0);
+
+        // max_vram_bytes == UINT64_MAX clamps cleanly to SIZE_MAX.
+        hin.eff_small_cap_bytes = kMaxSz;
+        hin.max_vram_bytes = kMaxU64;
+        hin.metal_used_bytes = 1024 * kMiB;
+        hin.cache_reclaimable_bytes = 512 * kMiB;
+        CHECK(metal_hk_flat_prefill_reclaimable_headroom(hin) == kMaxSz - 512 * kMiB);
+    }
+
+    // 7. Integration with metal_hk_flat_prefill_eligible: deficit-reduced headroom fails closed
+    //    with "insufficient-vram-headroom" even when raw cache_reclaimable alone exceeded additional + 64 MiB.
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.has_images = true;
+        in.elastic_vision_released = true;
+        in.current_kv_bytes = size_t(22528) * kQwen4Nvfp4RowBytes;
+        const size_t projected = size_t(65536) * kQwen4Nvfp4RowBytes;
+        const size_t additional = projected - in.current_kv_bytes;
+        const size_t required = additional + kMetalHkFlatPrefillHeadroomMarginBytes;
+
+        MetalHkFlatPrefillHeadroomInput hin{};
+        hin.vram_free_bytes = 2048 * kMiB;
+        hin.vram_reserve_bytes = 256 * kMiB;
+        hin.has_host_avail = true;
+        hin.host_avail_bytes = 1000ULL * kMiB;
+        hin.host_reserve_bytes = 1200 * kMiB;   // 200 MiB pre-existing host deficit
+        // Raw cache exceeds required by 100 MiB, so naive clamp(host_room, 0) + cache would wrongly pass;
+        // deducting the 200 MiB host deficit leaves required - 100 MiB -> must fail closed.
+        hin.cache_reclaimable_bytes = required + 100 * kMiB;
+        const size_t exact_headroom = metal_hk_flat_prefill_reclaimable_headroom(hin);
+        CHECK(exact_headroom == required - 100 * kMiB);
+        in.reclaimable_headroom_bytes = exact_headroom;
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(!res.eligible);
+        CHECK(res.target_rows == 65536);
+        CHECK(res.projected_bytes == projected);
+        CHECK_STR(res.reason, "insufficient-vram-headroom");
+
+        // Adding 100 MiB more reclaimable cache clears the deficit exactly -> allowed.
+        hin.cache_reclaimable_bytes = required + 200 * kMiB;
+        in.reclaimable_headroom_bytes = metal_hk_flat_prefill_reclaimable_headroom(hin);
+        CHECK(in.reclaimable_headroom_bytes == required);
+        const auto res_ok = metal_hk_flat_prefill_eligible(in);
+        CHECK(res_ok.eligible);
+        CHECK_STR(res_ok.reason, "ok");
+    }
+}
+
 void test_ring_seed_planner() {
     constexpr int64_t kRing = 4096;
 
@@ -508,6 +694,243 @@ void test_restore_clear_during_flat_prefill() {
     CHECK(v0_case_b == 16384 && v1_case_b == kKvResident);
 }
 
+void test_vision_released_state_transitions() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    const size_t ext_vals[3] = {0, 512 * kMiB, 1024 * kMiB};
+
+    // Exhaustive transition matrix across prev_released x old_ext x new_ext x vision_return.
+    for (int prev_i = 0; prev_i < 2; ++prev_i) {
+        const bool prev = (prev_i != 0);
+        for (size_t old_ext : ext_vals) {
+            for (size_t new_ext : ext_vals) {
+                for (int vr_i = 0; vr_i < 2; ++vr_i) {
+                    const bool vr = (vr_i != 0);
+                    const bool got = metal_hk_flat_prefill_next_vision_released(prev, old_ext, new_ext, vr);
+                    const bool expected = new_ext > 0 ? false : (old_ext > 0 ? vr : prev);
+                    CHECK(got == expected);
+                }
+            }
+        }
+    }
+
+    // Lifecycle sequence:
+    // boot (false) -> elastic vision reserve -> vision-return -> redundant VRAM -1 ->
+    // non-vision POST /v1/vram reserve -> non-vision release -> partial vision-return -> final vision-return.
+    bool released = false;
+    released = metal_hk_flat_prefill_next_vision_released(released, 0, 1024 * kMiB, false);
+    CHECK(!released);
+    released = metal_hk_flat_prefill_next_vision_released(released, 1024 * kMiB, 0, true);
+    CHECK(released);
+    released = metal_hk_flat_prefill_next_vision_released(released, 0, 0, false);
+    CHECK(released);
+    released = metal_hk_flat_prefill_next_vision_released(released, 0, 512 * kMiB, false);
+    CHECK(!released);
+    released = metal_hk_flat_prefill_next_vision_released(released, 512 * kMiB, 0, false);
+    CHECK(!released);
+    released = metal_hk_flat_prefill_next_vision_released(released, 0, 1024 * kMiB, false);
+    CHECK(!released);
+    // Partial drop still has new_ext > 0, so remains false even with vision_return=true.
+    released = metal_hk_flat_prefill_next_vision_released(released, 1024 * kMiB, 256 * kMiB, true);
+    CHECK(!released);
+    released = metal_hk_flat_prefill_next_vision_released(released, 256 * kMiB, 0, true);
+    CHECK(released);
+}
+
+void test_elastic_vision_and_headroom_eligibility() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    auto check_reject = [](MetalHkFlatPrefillEligibilityInput in, const char* expected_reason) {
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(!res.eligible);
+        CHECK_STR(res.reason, expected_reason);
+    };
+
+    // 1. Elastic-released vision ALLOWED across nvfp4 (16K/64K/128K/256K), q8_0 (64K/128K), fp16 (64K), and Case B (20K).
+    {
+        const int64_t nvfp4_ends[] = {16384, 65536, 131072, 262041, 262144};
+        for (int64_t end : nvfp4_ends) {
+            auto in = make_valid_nvfp4(end);
+            in.has_images = true;
+            in.elastic_vision_released = true;
+            in.external_reserve_bytes = 0;
+            const auto res = metal_hk_flat_prefill_eligible(in);
+            CHECK(res.eligible);
+            CHECK_STR(res.reason, "ok");
+        }
+        const int64_t q8_ends[] = {65536, 131072};
+        for (int64_t end : q8_ends) {
+            auto in = make_valid_nvfp4(end);
+            in.kv_fmt = MetalHkFlatKvFmt::kQ8_0;
+            in.total_kv_row_bytes = kQwen4Q8RowBytes;
+            in.has_images = true;
+            in.elastic_vision_released = true;
+            in.external_reserve_bytes = 0;
+            const auto res = metal_hk_flat_prefill_eligible(in);
+            CHECK(res.eligible);
+            CHECK_STR(res.reason, "ok");
+        }
+        {
+            auto in = make_valid_nvfp4(65536);
+            in.kv_fmt = MetalHkFlatKvFmt::kFp16;
+            in.total_kv_row_bytes = kQwen4Fp16RowBytes;
+            in.has_images = true;
+            in.elastic_vision_released = true;
+            in.external_reserve_bytes = 0;
+            const auto res = metal_hk_flat_prefill_eligible(in);
+            CHECK(res.eligible);
+            CHECK_STR(res.reason, "ok");
+        }
+        // Case B (20K <= kv_resident=22528): elastic-released vision with 0 additional bytes and 0 reclaimable headroom.
+        {
+            auto in = make_valid_nvfp4(20480);
+            in.has_images = true;
+            in.elastic_vision_released = true;
+            in.external_reserve_bytes = 0;
+            in.current_kv_bytes = size_t(22528) * kQwen4Nvfp4RowBytes;
+            in.reclaimable_headroom_bytes = 0;
+            const auto res = metal_hk_flat_prefill_eligible(in);
+            CHECK(res.eligible);
+            CHECK(res.target_rows == 22528);
+            CHECK(res.projected_bytes == in.current_kv_bytes);
+            CHECK_STR(res.reason, "ok");
+        }
+    }
+
+    // 2. Resident vision FAIL-CLOSED ("resident-vision").
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.has_images = true;
+        in.elastic_vision_released = false;
+        in.external_reserve_bytes = 0;
+        check_reject(in, "resident-vision");
+    }
+
+    // 3. Elastic-retained / stuck vision FAIL-CLOSED ("external-vram-reserve").
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.has_images = true;
+        in.elastic_vision_released = false;
+        in.external_reserve_bytes = 1024 * kMiB;
+        check_reject(in, "external-vram-reserve");
+
+        in.elastic_vision_released = true;
+        check_reject(in, "external-vram-reserve");
+    }
+
+    // 4. Text prompt with active external VRAM reserve FAIL-CLOSED ("external-vram-reserve").
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.has_images = false;
+        in.elastic_vision_released = false;
+        in.external_reserve_bytes = 512 * kMiB;
+        check_reject(in, "external-vram-reserve");
+
+        in.elastic_vision_released = true;
+        check_reject(in, "external-vram-reserve");
+    }
+
+    // 5. Existing fail-closed invariants STILL reject even when elastic-released vision is active.
+    {
+        auto make_elastic_vision = [](int64_t end) {
+            auto in = make_valid_nvfp4(end);
+            in.has_images = true;
+            in.elastic_vision_released = true;
+            in.external_reserve_bytes = 0;
+            return in;
+        };
+        {
+            auto in = make_elastic_vision(65536);
+            in.batch = 2;
+            check_reject(in, "requires-solo");
+        }
+        {
+            auto in = make_elastic_vision(65536);
+            in.n_seqs = 2;
+            check_reject(in, "requires-solo");
+        }
+        {
+            auto in = make_elastic_vision(65536);
+            in.pos = 4096;
+            check_reject(in, "non-cold-pos");
+        }
+        {
+            auto in = make_elastic_vision(65536);
+            in.draft_pos = 1;
+            check_reject(in, "non-cold-pos");
+        }
+        {
+            auto in = make_elastic_vision(65536);
+            in.basinkv = true;
+            check_reject(in, "incompatible-mode");
+        }
+    }
+
+    // 6. Insufficient VRAM headroom FAIL-CLOSED + exact 64 MiB boundary + overflow-safe boundary + Case B exemption.
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.current_kv_bytes = size_t(22528) * kQwen4Nvfp4RowBytes;
+        const size_t projected = size_t(65536) * kQwen4Nvfp4RowBytes;
+        const size_t additional = projected - in.current_kv_bytes;
+        const size_t required = additional + kMetalHkFlatPrefillHeadroomMarginBytes;
+
+        // 1 byte below required -> fail-closed with target_rows & projected_bytes populated.
+        in.reclaimable_headroom_bytes = required - 1;
+        const auto r_low = metal_hk_flat_prefill_eligible(in);
+        CHECK(!r_low.eligible);
+        CHECK(r_low.target_rows == 65536);
+        CHECK(r_low.projected_bytes == projected);
+        CHECK_STR(r_low.reason, "insufficient-vram-headroom");
+
+        // Exactly at required -> allowed (even though < projected + 64 MiB because current_kv_bytes is deducted).
+        CHECK(required < projected + kMetalHkFlatPrefillHeadroomMarginBytes);
+        in.reclaimable_headroom_bytes = required;
+        const auto r_exact = metal_hk_flat_prefill_eligible(in);
+        CHECK(r_exact.eligible);
+        CHECK(r_exact.target_rows == 65536);
+        CHECK(r_exact.projected_bytes == projected);
+        CHECK_STR(r_exact.reason, "ok");
+
+        // Same boundary with elastic-released vision enabled.
+        in.has_images = true;
+        in.elastic_vision_released = true;
+        in.reclaimable_headroom_bytes = required - 1;
+        check_reject(in, "insufficient-vram-headroom");
+        in.reclaimable_headroom_bytes = required;
+        CHECK(metal_hk_flat_prefill_eligible(in).eligible);
+
+        // Zero current_kv_bytes: additional == projected.
+        auto in_zero = make_valid_nvfp4(65536);
+        in_zero.current_kv_bytes = 0;
+        in_zero.reclaimable_headroom_bytes = projected + kMetalHkFlatPrefillHeadroomMarginBytes - 1;
+        check_reject(in_zero, "insufficient-vram-headroom");
+        in_zero.reclaimable_headroom_bytes = projected + kMetalHkFlatPrefillHeadroomMarginBytes;
+        CHECK(metal_hk_flat_prefill_eligible(in_zero).eligible);
+
+        // Overflow-safe boundary on required headroom helper and extreme current_kv_bytes / headroom values.
+        constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+        CHECK(metal_hk_flat_prefill_required_headroom(0) == 0);
+        CHECK(metal_hk_flat_prefill_required_headroom(1) == 1 + kMetalHkFlatPrefillHeadroomMarginBytes);
+        CHECK(metal_hk_flat_prefill_required_headroom(kMaxSz - kMetalHkFlatPrefillHeadroomMarginBytes - 1) ==
+              kMaxSz - 1);
+        CHECK(metal_hk_flat_prefill_required_headroom(kMaxSz - kMetalHkFlatPrefillHeadroomMarginBytes) == kMaxSz);
+        CHECK(metal_hk_flat_prefill_required_headroom(kMaxSz - kMetalHkFlatPrefillHeadroomMarginBytes + 1) == kMaxSz);
+        CHECK(metal_hk_flat_prefill_required_headroom(kMaxSz) == kMaxSz);
+
+        auto in_max = make_valid_nvfp4(65536);
+        in_max.current_kv_bytes = kMaxSz;   // > projected -> additional == 0 without underflow
+        in_max.reclaimable_headroom_bytes = 0;
+        CHECK(metal_hk_flat_prefill_eligible(in_max).eligible);
+
+        // Case B text prompt (20K, additional_kv_bytes == 0) with reclaimable_headroom_bytes == 0 -> allowed.
+        auto in_case_b = make_valid_nvfp4(20480);
+        in_case_b.current_kv_bytes = size_t(22528) * kQwen4Nvfp4RowBytes;
+        in_case_b.reclaimable_headroom_bytes = 0;
+        const auto r_case_b = metal_hk_flat_prefill_eligible(in_case_b);
+        CHECK(r_case_b.eligible);
+        CHECK(r_case_b.target_rows == 22528);
+        CHECK_STR(r_case_b.reason, "ok");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -516,6 +939,9 @@ int main() {
     test_target_rows();
     test_eligibility_valid_cases();
     test_eligibility_fail_closed_guards();
+    test_vision_released_state_transitions();
+    test_elastic_vision_and_headroom_eligibility();
+    test_reclaimable_headroom_calculator();
     test_ring_seed_planner();
     test_restore_clear_during_flat_prefill();
     if (g_failed != 0) {

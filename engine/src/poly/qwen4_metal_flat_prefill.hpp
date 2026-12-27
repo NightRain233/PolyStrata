@@ -17,6 +17,85 @@ constexpr int64_t kMetalHkFlatPrefillMaxRowsNvfp4 = 270336;   // covers 256K + m
 constexpr int64_t kMetalHkFlatPrefillMaxRowsQ8 = 135168;      // covers 128K + margin
 constexpr int64_t kMetalHkFlatPrefillMaxRowsFp16 = 69632;     // covers 64K + margin
 constexpr size_t kMetalHkFlatPrefillMaxBytes = size_t(1700) << 20;   // 1,700 MiB hard ceiling on projected flat KV
+constexpr size_t kMetalHkFlatPrefillHeadroomMarginBytes = size_t(64) << 20;   // 64 MiB headroom safety margin
+
+// Tracks whether the most recent external VRAM reserve release completed an elastic strata-vision cycle.
+constexpr bool metal_hk_flat_prefill_next_vision_released(bool prev_released,
+                                                          size_t old_ext,
+                                                          size_t new_ext,
+                                                          bool vision_return) noexcept {
+    if (new_ext > 0) return false;
+    if (old_ext > 0) return vision_return;
+    return prev_released;
+}
+
+// Overflow-safe headroom requirement for additional flat-KV bytes: additional_kv_bytes + 64 MiB margin.
+constexpr size_t metal_hk_flat_prefill_required_headroom(size_t additional_kv_bytes) noexcept {
+    if (additional_kv_bytes == 0) return 0;
+    return additional_kv_bytes > std::numeric_limits<size_t>::max() - kMetalHkFlatPrefillHeadroomMarginBytes
+               ? std::numeric_limits<size_t>::max()
+               : additional_kv_bytes + kMetalHkFlatPrefillHeadroomMarginBytes;
+}
+
+struct MetalHkFlatPrefillHeadroomInput {
+    size_t vram_free_bytes = 0;
+    size_t vram_reserve_bytes = 0;
+    bool has_host_avail = false;
+    uint64_t host_avail_bytes = 0;
+    size_t host_reserve_bytes = 0;
+    size_t eff_small_cap_bytes = std::numeric_limits<size_t>::max();
+    size_t metal_used_bytes = 0;
+    size_t host_own_bytes = 0;
+    uint64_t max_vram_bytes = 0;
+    size_t cache_reclaimable_bytes = 0;
+};
+
+// Computes deficit-preserving reclaimable headroom by crediting cache_reclaimable_bytes before subtracting
+// reserves/caps, so pre-existing deficits are deducted instead of erased by premature clamping to 0.
+constexpr size_t metal_hk_flat_prefill_reclaimable_headroom(
+    const MetalHkFlatPrefillHeadroomInput& in) noexcept {
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    const auto sat_add_sz = [](size_t a, size_t b) noexcept -> size_t {
+        return a > kMaxSz - b ? kMaxSz : a + b;
+    };
+    const auto sat_add_u64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return a > kMaxU64 - b ? kMaxU64 : a + b;
+    };
+
+    const size_t vram_after_reclaim = sat_add_sz(in.vram_free_bytes, in.cache_reclaimable_bytes);
+    size_t room = vram_after_reclaim > in.vram_reserve_bytes ? (vram_after_reclaim - in.vram_reserve_bytes) : 0;
+
+    if (in.has_host_avail) {
+        const uint64_t host_after_reclaim =
+            sat_add_u64(in.host_avail_bytes, static_cast<uint64_t>(in.cache_reclaimable_bytes));
+        const uint64_t host_reserve_u64 = static_cast<uint64_t>(in.host_reserve_bytes);
+        const uint64_t host_room_u64 =
+            host_after_reclaim > host_reserve_u64 ? (host_after_reclaim - host_reserve_u64) : 0;
+        const size_t host_room =
+            host_room_u64 > static_cast<uint64_t>(kMaxSz) ? kMaxSz : static_cast<size_t>(host_room_u64);
+        room = std::min(room, host_room);
+    }
+
+    const size_t non_cache_metal =
+        in.metal_used_bytes > in.cache_reclaimable_bytes ? (in.metal_used_bytes - in.cache_reclaimable_bytes) : 0;
+
+    if (in.eff_small_cap_bytes != kMaxSz) {
+        const size_t non_cache_total = sat_add_sz(non_cache_metal, in.host_own_bytes);
+        const size_t cap_room =
+            in.eff_small_cap_bytes > non_cache_total ? (in.eff_small_cap_bytes - non_cache_total) : 0;
+        room = std::min(room, cap_room);
+    }
+
+    if (in.max_vram_bytes > 0) {
+        const size_t vram_cap =
+            in.max_vram_bytes > static_cast<uint64_t>(kMaxSz) ? kMaxSz : static_cast<size_t>(in.max_vram_bytes);
+        const size_t max_vram_room = vram_cap > non_cache_metal ? (vram_cap - non_cache_metal) : 0;
+        room = std::min(room, max_vram_room);
+    }
+
+    return room;
+}
 
 enum class MetalHkFlatKvFmt {
     kOther = 0,
@@ -102,6 +181,11 @@ struct MetalHkFlatPrefillEligibilityInput {
     int64_t kv_grow_step = 4096;
     MetalHkFlatKvFmt kv_fmt = MetalHkFlatKvFmt::kOther;
     size_t total_kv_row_bytes = 0;   // sum of b.bytes across all b.per == 1 KV buffers
+    bool has_images = false;
+    bool elastic_vision_released = false;
+    size_t external_reserve_bytes = 0;
+    size_t current_kv_bytes = 0;
+    size_t reclaimable_headroom_bytes = std::numeric_limits<size_t>::max();
 };
 
 struct MetalHkFlatPrefillEligibilityResult {
@@ -128,6 +212,12 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
     }
     if (in.basinkv || in.kv_staged || in.has_kv_cow || in.split_or_pipeline || in.freeze_experts) {
         return {false, 0, 0, "incompatible-mode"};
+    }
+    if (in.external_reserve_bytes > 0) {
+        return {false, 0, 0, "external-vram-reserve"};
+    }
+    if (in.has_images && !in.elastic_vision_released) {
+        return {false, 0, 0, "resident-vision"};
     }
     if (in.pos != 0 || in.draft_pos != 0) {
         return {false, 0, 0, "non-cold-pos"};
@@ -161,6 +251,14 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
     const size_t projected_bytes = static_cast<size_t>(target_u) * in.total_kv_row_bytes;
     if (projected_bytes > kMetalHkFlatPrefillMaxBytes) {
         return {false, target_rows, projected_bytes, "exceeds-byte-cap"};
+    }
+    const size_t additional_kv_bytes =
+        projected_bytes > in.current_kv_bytes ? (projected_bytes - in.current_kv_bytes) : 0;
+    if (additional_kv_bytes > 0) {
+        const size_t required_headroom = metal_hk_flat_prefill_required_headroom(additional_kv_bytes);
+        if (in.reclaimable_headroom_bytes < required_headroom) {
+            return {false, target_rows, projected_bytes, "insufficient-vram-headroom"};
+        }
     }
     return {true, target_rows, projected_bytes, "ok"};
 }

@@ -1725,6 +1725,58 @@ class ElasticReleaseAfterEncode(unittest.TestCase):
         svc._restore_vision_vram()
         self.assertEqual(seen, [(0, None)])
 
+    def test_cpu_fallback_during_vision_up_omits_vision_return_unlike_clean_release(self):
+        # Elastic GPU encoder falls back to CPU during _vision_up(): CPU encoder is still live in unified memory,
+        # so restoring the reserve must NOT pass vision_return=True even when INFO advertises vram_vision_return=1.
+        v = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True,
+                    "cpu_exe": "cpu-reader", "elastic": True}, lazy=True)
+        v.elastic_release_after_encode = True
+        started = []
+
+        def start_reader():
+            exe = v.spawn[0][0]
+            started.append(exe)
+            if exe.endswith("gpu-reader"):
+                raise RuntimeError("cudaMalloc failed: out of memory")
+            v.proc = mock.Mock()
+            v.proc.poll.return_value = None
+            v.stopped = False
+
+        v._start_reader = start_reader
+        v.close = lambda: None
+
+        tok = ByteTokenizer()
+        eng = VramEngine(tok, elastic=True)
+        eng.loaded = True
+        eng.info = {"vram_elastic": 1, "vram_vision_return": 1}
+        seen = []
+
+        def recording_vram(reserve_mib, timeout=120.0, device=None, **kwargs):
+            seen.append((reserve_mib, kwargs.get("vision_return", False), "vision_return" in kwargs))
+            return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000, "vram_free_mib": 4096}
+
+        eng.vram = recording_vram
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        svc.free_vram_mib = lambda: None
+
+        svc._vision_up()
+        self.assertEqual([x.split("-")[0] for x in started], ["gpu", "cpu"])
+        self.assertTrue(v.on_cpu)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(seen, [(v.elastic_mib, False, False), (0, False, False)])
+
+        # Contrast: a clean post-encode release after the encoder exits DOES pass vision_return=True.
+        seen.clear()
+        svc2, eng2, vis2, _ = self._make_recording(release_after_encode=True)
+        eng2.info = {"vram_elastic": 1, "vram_vision_return": 1}
+        eng2.vram = recording_vram
+        vis2.up = True
+        svc2.vision_held = True
+        svc2._vision_release_after_encode()
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(seen, [(0, True, True)])
+
     def test_start_gpu_reader_retries_once_without_fast_warmup_on_unknown_arg(self):
         v = Vision({"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True,
                     "elastic": True, "fast_warmup": True}, lazy=True)

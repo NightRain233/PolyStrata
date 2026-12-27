@@ -14863,10 +14863,12 @@ class Service:
             on_cpu = getattr(v, "on_cpu", False)
             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
             if on_cpu and self.vision_held:
-                # the CPU reader needs no VRAM: the cache takes back what it made room for
+                # The CPU reader needs no GPU VRAM reserve, so the cache takes back what it made room for.
+                # Omit vision_return=True: the CPU encoder process is still live in unified memory, so the
+                # engine must not treat this reserve drop as a released elastic vision cycle.
                 if hasattr(self.engine, "vram") and self.loaded():
                     try:
-                        self._restore_vision_vram()
+                        self.engine.vram(self._engine_reserve())
                         self.vision_held = False
                     except ValueError as e:
                         print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
