@@ -17803,8 +17803,9 @@ bool Engine::prefer_metal_agg_over_mpp(int all_tokens, uint64_t total_ram_bytes,
 
 bool Engine::prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool require_all_a10,
                                               bool saw_moe, bool all_a10_moe, bool any_a10_moe,
-                                              bool any_planar_q6_n8) noexcept {
-    if (!want_agg_long) return false;
+                                              bool any_planar_q6_n8,
+                                              bool any_planar_moe_n16) noexcept {
+    if (!want_agg_long || any_planar_moe_n16) return false;
     if (!require_all_a10) return !any_a10_moe;
     if (any_planar_q6_n8) return false;
     return !(saw_moe && all_a10_moe);
@@ -20760,6 +20761,11 @@ void Engine::maybe_repack_planar_moe_n16() {
         std::fprintf(stderr, "strata-poly: disabling STRATA_METAL_PLANAR_MOE_N16 (--dump active)\n");
         return;
     }
+    if (!supports_planar_moe_n16_routing()) {
+        std::fprintf(stderr,
+                     "strata-poly: disabling STRATA_METAL_PLANAR_MOE_N16 (architecture uses host-only routing)\n");
+        return;
+    }
     bool has_sme_runner = false;
 #if defined(STRATA_HAS_METAL_SME)
     has_sme_runner = (sme_runner_ != nullptr);
@@ -20803,6 +20809,13 @@ void Engine::maybe_repack_planar_moe_n16() {
         Layer& L = layers_[(size_t) il];
         if (!L.moe || L.planar_moe_n16 || L.planar_q6_n8) continue;
         if ((L.gu_type != 12u && L.gu_type != 13u) || (L.d_type != 13u && L.d_type != 14u)) continue;
+        if (!L.mmq) {
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_METAL_PLANAR_MOE_N16 skipping moe layer %d "
+                         "(L.mmq is false, e.g. small prompt-batch or max-context)\n",
+                         il);
+            continue;
+        }
         if (L.mixed() || L.ungated || L.sqrelu || L.exp_embd != 0 || gelu_ || situ_beta_ > 0.f ||
             !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty()) {
             std::fprintf(stderr,
@@ -20814,6 +20827,13 @@ void Engine::maybe_repack_planar_moe_n16() {
             std::fprintf(stderr,
                          "strata-poly: STRATA_METAL_PLANAR_MOE_N16 skipping moe layer %d (shape [%d, %d] ineligible)\n",
                          il, n_embd_, n_ff_exp_);
+            continue;
+        }
+        if (!metal_planar_moe_n16_repack_ready((int) L.gu_type, (int) L.d_type)) {
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_METAL_PLANAR_MOE_N16 skipping moe layer %d "
+                         "(metal_planar_moe_n16_repack_ready returned false)\n",
+                         il);
             continue;
         }
         if (!metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
@@ -20859,6 +20879,9 @@ void Engine::maybe_repack_planar_moe_n16() {
         }
 
         // Atomic fail-closed pre-validation across all experts before mutating any slot in layer il.
+        const bool need_host_view =
+            metal_planar_moe_n16_needs_host_view((int) L.gu_type, n_embd_) ||
+            metal_planar_moe_n16_needs_host_view((int) L.d_type, n_ff_exp_);
         std::vector<uintptr_t> sorted_slots((size_t) n_expert_);
         std::vector<int> slot_slab((size_t) n_expert_, -1);
         bool layer_ok = true;
@@ -20867,6 +20890,14 @@ void Engine::maybe_repack_planar_moe_n16() {
             if (!slot_p) {
                 std::fprintf(stderr,
                              "strata-poly: STRATA_METAL_PLANAR_MOE_N16 skipping moe layer %d (missing expert slot %d)\n",
+                             il, e);
+                layer_ok = false;
+                break;
+            }
+            if (need_host_view && gpu::host_view(slot_p) == nullptr) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_PLANAR_MOE_N16 skipping moe layer %d "
+                             "(slot %d lacks unified host_view for >32KiB repack fallback)\n",
                              il, e);
                 layer_ok = false;
                 break;
@@ -20930,26 +20961,50 @@ void Engine::maybe_repack_planar_moe_n16() {
         const PlanarPackFormat gu_fmt = fmt_for_type(L.gu_type);
         const PlanarPackFormat d_fmt = fmt_for_type(L.d_type);
         // Repack and register maximal contiguous runs within each Metal slab so every dispatch stays in one buffer.
-        for (int e0 = 0; e0 < n_expert_; ) {
-            int e1 = e0 + 1;
-            while (e1 < n_expert_) {
-                const uintptr_t prev = reinterpret_cast<uintptr_t>(L.slot[(size_t) (e1 - 1)]);
-                const uintptr_t cur = reinterpret_cast<uintptr_t>(L.slot[(size_t) e1]);
-                if (cur <= prev || (cur - prev) != L.slot_bytes) break;
-                if (use_slabs && slot_slab[(size_t) e1] != slot_slab[(size_t) e0]) break;
-                ++e1;
+        // Once in-place mutation starts on layer il, any unexpected failure aborts fail-closed rather than leaving
+        // half-repacked weights with L.planar_moe_n16 == false.
+        bool mutated_layer = false;
+        try {
+            for (int e0 = 0; e0 < n_expert_; ) {
+                int e1 = e0 + 1;
+                while (e1 < n_expert_) {
+                    const uintptr_t prev = reinterpret_cast<uintptr_t>(L.slot[(size_t) (e1 - 1)]);
+                    const uintptr_t cur = reinterpret_cast<uintptr_t>(L.slot[(size_t) e1]);
+                    if (cur <= prev || (cur - prev) != L.slot_bytes) break;
+                    if (use_slabs && slot_slab[(size_t) e1] != slot_slab[(size_t) e0]) break;
+                    ++e1;
+                }
+                uint8_t* const run_g0 = L.slot[(size_t) e0];
+                uint8_t* const run_u0 = run_g0 + L.gu_bytes;
+                uint8_t* const run_d0 = run_g0 + L.gu2();
+                const int64_t run_n = int64_t(e1 - e0);
+                mutated_layer = true;
+                repack_run(run_g0, L.gu_type, n_embd_, n_ff_exp_, run_n, L.slot_bytes);
+                metal_planar_pack_register_strided(run_g0, L.gu_bytes, L.slot_bytes, run_n, gu_fmt, n_embd_, n_ff_exp_);
+                repack_run(run_u0, L.u_type, n_embd_, n_ff_exp_, run_n, L.slot_bytes);
+                metal_planar_pack_register_strided(run_u0, L.u_bytes, L.slot_bytes, run_n, gu_fmt, n_embd_, n_ff_exp_);
+                repack_run(run_d0, L.d_type, n_ff_exp_, n_embd_, run_n, L.slot_bytes);
+                metal_planar_pack_register_strided(run_d0, L.d_bytes, L.slot_bytes, run_n, d_fmt, n_ff_exp_, n_embd_);
+                e0 = e1;
             }
-            uint8_t* const run_g0 = L.slot[(size_t) e0];
-            uint8_t* const run_u0 = run_g0 + L.gu_bytes;
-            uint8_t* const run_d0 = run_g0 + L.gu2();
-            const int64_t run_n = int64_t(e1 - e0);
-            repack_run(run_g0, L.gu_type, n_embd_, n_ff_exp_, run_n, L.slot_bytes);
-            repack_run(run_u0, L.u_type, n_embd_, n_ff_exp_, run_n, L.slot_bytes);
-            repack_run(run_d0, L.d_type, n_ff_exp_, n_embd_, run_n, L.slot_bytes);
-            metal_planar_pack_register_strided(run_g0, L.gu_bytes, L.slot_bytes, run_n, gu_fmt, n_embd_, n_ff_exp_);
-            metal_planar_pack_register_strided(run_u0, L.u_bytes, L.slot_bytes, run_n, gu_fmt, n_embd_, n_ff_exp_);
-            metal_planar_pack_register_strided(run_d0, L.d_bytes, L.slot_bytes, run_n, d_fmt, n_ff_exp_, n_embd_);
-            e0 = e1;
+        } catch (const std::exception& ex) {
+            if (mutated_layer) {
+                std::fprintf(stderr,
+                             "FATAL: STRATA_METAL_PLANAR_MOE_N16 failed mid-repack on layer %d: %s\n",
+                             il, ex.what());
+                std::fflush(stderr);
+                std::abort();
+            }
+            throw;
+        } catch (...) {
+            if (mutated_layer) {
+                std::fprintf(stderr,
+                             "FATAL: STRATA_METAL_PLANAR_MOE_N16 failed mid-repack on layer %d (unknown exception)\n",
+                             il);
+                std::fflush(stderr);
+                std::abort();
+            }
+            throw;
         }
         L.planar_moe_n16 = true;
         repacked_bytes += (size_t) n_expert_ * (L.gu2() + L.d_bytes);
@@ -27829,13 +27884,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
                     down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
                 }
-                // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
-                const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
+                // a mixed layer's (or Tile*K_N16 layer's) gate and up are each a matrix of n_ff rows, up into the second half
+                const bool sep_gu = L.mixed() || L.planar_moe_n16;
+                const int gu_rows = sep_gu ? n_ff_exp_ : 2 * n_ff_exp_;
                 const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
                 for (int j = 0; j < m && !one; ++j)
                     kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1,
                                          st_);
-                if (L.mixed()) {
+                if (sep_gu) {
                     const bool one_u = m > 1 && kernels::native_mmvq_slots((int) L.u_type, up, m, n_embd_, n_ff_exp_, st_);
                     for (int j = 0; j < m && !one_u; ++j)
                         kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_exp_, 1, st_);
@@ -28333,12 +28389,13 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
                 down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
                 down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
             }
-            const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
+            const bool sep_gu = L.mixed() || L.planar_moe_n16;
+            const int gu_rows = sep_gu ? n_ff_exp_ : 2 * n_ff_exp_;
             const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
             for (int j = 0; j < m && !one; ++j)
                 kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1,
                                      st_);
-            if (L.mixed()) {
+            if (sep_gu) {
                 const bool one_u = m > 1 && kernels::native_mmvq_slots((int) L.u_type, up, m, n_embd_, n_ff_exp_, st_);
                 for (int j = 0; j < m && !one_u; ++j)
                     kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_exp_, 1, st_);
@@ -34345,6 +34402,11 @@ void Engine::ensure_agg_cpu_buffer(int win_rows) {
 }
 
 void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_tokens) {
+#if defined(STRATA_GPU_METAL)
+    if (L.planar_moe_n16) {
+        metal_planar_moe_n16_abort_unsupported("moe_rows_agg", L.slot.empty() ? nullptr : L.slot[0]);
+    }
+#endif
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     metal_prompt_active_ = true;
@@ -43051,13 +43113,23 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     bool saw_moe = false;
     bool any_a10_moe = false;
     bool all_a10_moe = true;
-    bool any_planar_moe = false;
+    bool any_planar_q6_n8 = false;
+    bool any_planar_moe_n16 = false;
+    if (all_cached()) {
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe && L.planar_moe_n16) {
+                any_planar_moe_n16 = true;
+                break;
+            }
+        }
+    }
     if (want_agg_long && a10_enabled && can_check_mpp) {
         for (int il = lo_; il < hi_; ++il) {
             const Layer& L = layers_[(size_t) il];
             if (!L.moe) continue;
             saw_moe = true;
-            if (L.planar_q6_n8 || L.planar_moe_n16) any_planar_moe = true;
+            if (L.planar_q6_n8) any_planar_q6_n8 = true;
             const bool layer_a10 =
                 L.mmq && !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
                 metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
@@ -43074,20 +43146,20 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             } else {
                 all_a10_moe = false;
             }
-            if (require_all_a10 && any_planar_moe) break;
+            if (require_all_a10 && (any_planar_q6_n8 || any_planar_moe_n16)) break;
         }
     } else if (require_all_a10 && all_cached() && opt_.moe_agg) {
         for (int il = lo_; il < hi_; ++il) {
             const Layer& L = layers_[(size_t) il];
-            if (L.moe && (L.planar_q6_n8 || L.planar_moe_n16)) {
-                any_planar_moe = true;
+            if (L.moe && L.planar_q6_n8) {
+                any_planar_q6_n8 = true;
                 break;
             }
         }
     }
     const bool prefer_agg_long =
         prefer_metal_agg_over_mpp_layers(want_agg_long, require_all_a10, saw_moe, all_a10_moe, any_a10_moe,
-                                         any_planar_moe);
+                                         any_planar_q6_n8, any_planar_moe_n16);
     if (can_check_mpp && !prefer_agg_long && (metal_detail::moe_mpp_enabled() || a10_enabled)) {
         for (int il = lo_; il < hi_; ++il) {
             const Layer& L = layers_[(size_t) il];
@@ -43099,7 +43171,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 break;
             }
             if (L.planar_q6_n8 || L.planar_moe_n16) continue;
-            if (!(half_sum_guard_ && Mmq::half_sums((int) L.d_type)) &&
+            if (!any_planar_moe_n16 && !(half_sum_guard_ && Mmq::half_sums((int) L.d_type)) &&
                 metal_detail::metal_moe_i8_can_run((int) L.gu_type, (int) L.d_type, 2LL * n_ff_exp_,
                                                    n_embd_, n_ff_exp_, L.mixed())) {
                 moe_mpp_prefill = false;
@@ -43116,7 +43188,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         all_cached() && opt_.moe_agg && !moe_mpp_prefill && supports_moe_agg() && reads_by_layer() && !groups &&
         !opt_.dump && !split_ && !block_pass_ && mmq_ && mq_avail && n_calls >= 2 && all >= kStageRows &&
         read_rows_ > rows_ && mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0) &&
-        (!require_all_a10 || !any_planar_moe);
+        !any_planar_moe_n16 && (!require_all_a10 || !any_planar_q6_n8);
 #elif !defined(STRATA_GPU_SYCL)
     const int eff_prompt_rows = prompt_lends_ ? prompt_cap_rows_ : rows_;
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });

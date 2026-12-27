@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -2050,8 +2051,164 @@ int test_planar_moe_n16_repack_and_ids(g::Stream stream) {
         }
     }
 
+    // 9e. metal_planar_moe_n16_repack_ready() & metal_planar_moe_n16_needs_host_view() checks
+    {
+        auto check_b = [&](bool got, bool want, const char* lbl) {
+            if (got != want) {
+                std::printf("FAIL %s: got=%d want=%d\n", lbl, int(got), int(want));
+                ++bad;
+            }
+        };
+        check_b(p::metal_planar_moe_n16_repack_ready(12, 14), true,  "repack_ready(Q4_K, Q6_K)");
+        check_b(p::metal_planar_moe_n16_repack_ready(13, 13), true,  "repack_ready(Q5_K, Q5_K)");
+        check_b(p::metal_planar_moe_n16_repack_ready(12, 13), true,  "repack_ready(Q4_K, Q5_K)");
+        check_b(p::metal_planar_moe_n16_repack_ready(13, 14), true,  "repack_ready(Q5_K, Q6_K)");
+        check_b(p::metal_planar_moe_n16_repack_ready(14, 14), false, "repack_ready(Q6_K, Q6_K) rejected");
+        check_b(p::metal_planar_moe_n16_repack_ready(12, 12), false, "repack_ready(Q4_K, Q4_K) rejected");
+        check_b(p::metal_planar_moe_n16_repack_ready(8,  14), false, "repack_ready(Q8_0, Q6_K) rejected");
+        check_b(p::metal_planar_moe_n16_needs_host_view(12, 2048), false, "needs_host_view(Q4_K, 2048)");
+        check_b(p::metal_planar_moe_n16_needs_host_view(12, 4096), true,  "needs_host_view(Q4_K, 4096)");
+        check_b(p::metal_planar_moe_n16_needs_host_view(13, 2048), false, "needs_host_view(Q5_K, 2048)");
+        check_b(p::metal_planar_moe_n16_needs_host_view(13, 4096), true,  "needs_host_view(Q5_K, 4096)");
+        check_b(p::metal_planar_moe_n16_needs_host_view(14, 512),  false, "needs_host_view(Q6_K, 512)");
+        check_b(p::metal_planar_moe_n16_needs_host_view(14, 4096), true,  "needs_host_view(Q6_K, 4096)");
+    }
+
+    // 9f. planar_n16_mmvq, planar_n16_mmvq_slots, transparent native_mmvq[_slots], & Mmq::mul_at(at) guard helper
+    for (size_t fi = 0; fi < std::size(fmts); ++fi) {
+        const auto& f = fmts[fi];
+        const int ni = (f.gt == GGML_TYPE_Q6_K) ? 512 : 2048;
+        const int no = (f.gt == GGML_TYPE_Q6_K) ? 2048 : 512;
+        const size_t mat_bytes = size_t(no) * size_t(ni / 256) * f.blk_bytes;
+        const p::PlanarPackFormat pfmt = p::planar_moe_n16_expected_format(int(f.gt));
+
+        // Build 8 distinct experts (raw + registered Tile*K_N16)
+        constexpr int kSlots = 8;
+        std::vector<std::unique_ptr<Buffer>> dw_raw, dw_n16;
+        dw_raw.reserve(kSlots);
+        dw_n16.reserve(kSlots);
+        for (int s = 0; s < kSlots; ++s) {
+            auto wf = make_matrix_f32(size_t(no) * size_t(ni), 0.16f, uint32_t(9100 + fi * 100 + s));
+            auto gguf = quantize_rows(f.gt, wf, ni, no);
+            auto n16 = gguf;
+            f.cpu_inp(n16.data(), ni, no);
+            dw_raw.push_back(std::make_unique<Buffer>(mat_bytes));
+            dw_raw.back()->put(gguf.data(), mat_bytes);
+            dw_n16.push_back(std::make_unique<Buffer>(mat_bytes));
+            dw_n16.back()->put(n16.data(), mat_bytes);
+            p::metal_planar_pack_register(dw_n16.back()->ptr, mat_bytes, pfmt, ni, no);
+        }
+
+        // Direct planar_n16_mmvq + transparent native_mmvq across n_rows in {1, 4, 16}
+        for (int n_rows : {1, 4, 16}) {
+            auto xf = make_matrix_f32(size_t(n_rows) * size_t(ni), 0.35f, uint32_t(9500 + fi * 31 + n_rows));
+            Buffer d_xf(xf.size() * sizeof(float));
+            d_xf.put(xf.data(), xf.size() * sizeof(float));
+            Buffer d_xq(k::native_q8_1_bytes(ni, n_rows));
+            k::native_quantize_q8_1(d_xf.as(), d_xq.ptr, ni * n_rows, 1, stream);
+
+            const size_t y_el = size_t(n_rows) * size_t(no);
+            Buffer d_y_raw(y_el * sizeof(float));
+            Buffer d_y_dir(y_el * sizeof(float));
+            Buffer d_y_trn(y_el * sizeof(float));
+            k::native_mmvq(int(f.gt), dw_raw[0]->ptr, d_xq.ptr, d_y_raw.as(), ni, no, n_rows, stream);
+            p::planar_n16_mmvq(int(f.gt), dw_n16[0]->ptr, d_xq.ptr, d_y_dir.as(), ni, no, n_rows, stream, false);
+            k::native_mmvq(int(f.gt), dw_n16[0]->ptr, d_xq.ptr, d_y_trn.as(), ni, no, n_rows, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_raw = d_y_raw.read<float>(y_el);
+            char lbl[128];
+            std::snprintf(lbl, sizeof lbl, "planar_n16_mmvq direct %s [%d,%d] r=%d", f.name, no, ni, n_rows);
+            bad += check_err(compute_err(d_y_dir.read<float>(y_el), y_raw), lbl, 2e-2, 3e-3);
+            std::snprintf(lbl, sizeof lbl, "native_mmvq transparent %s [%d,%d] r=%d", f.name, no, ni, n_rows);
+            bad += check_err(compute_err(d_y_trn.read<float>(y_el), y_raw), lbl, 2e-2, 3e-3);
+        }
+
+        // Direct planar_n16_mmvq_slots + transparent native_mmvq_slots (all-planar count={1,4,8} + mixed planar/raw)
+        {
+            const size_t x_row = k::native_q8_1_bytes(ni);
+            auto xf = make_matrix_f32(size_t(kSlots) * size_t(ni), 0.35f, uint32_t(9600 + fi * 17));
+            Buffer d_xf(xf.size() * sizeof(float));
+            d_xf.put(xf.data(), xf.size() * sizeof(float));
+            Buffer d_xq(x_row * size_t(kSlots));
+            k::native_quantize_q8_1(d_xf.as(), d_xq.ptr, ni * kSlots, 1, stream);
+
+            Buffer d_y_raw(size_t(kSlots) * size_t(no) * sizeof(float));
+            Buffer d_y_dir(size_t(kSlots) * size_t(no) * sizeof(float));
+            Buffer d_y_trn(size_t(kSlots) * size_t(no) * sizeof(float));
+            Buffer d_y_mix(size_t(kSlots) * size_t(no) * sizeof(float));
+
+            for (int cnt : {1, 4, 8}) {
+                k::MmvqSlots s_raw{}, s_dir{}, s_trn{}, s_mix{};
+                for (int i = 0; i < cnt; ++i) {
+                    const void* xi = static_cast<const uint8_t*>(d_xq.ptr) + size_t(i) * x_row;
+                    s_raw.w[i] = dw_raw[size_t(i)]->ptr; s_raw.x[i] = xi; s_raw.y[i] = d_y_raw.as() + size_t(i) * size_t(no);
+                    s_dir.w[i] = dw_n16[size_t(i)]->ptr; s_dir.x[i] = xi; s_dir.y[i] = d_y_dir.as() + size_t(i) * size_t(no);
+                    s_trn.w[i] = dw_n16[size_t(i)]->ptr; s_trn.x[i] = xi; s_trn.y[i] = d_y_trn.as() + size_t(i) * size_t(no);
+                    s_mix.w[i] = (i & 1) ? dw_n16[size_t(i)]->ptr : dw_raw[size_t(i)]->ptr;
+                    s_mix.x[i] = xi; s_mix.y[i] = d_y_mix.as() + size_t(i) * size_t(no);
+                }
+                if (!k::native_mmvq_slots(int(f.gt), s_raw, cnt, ni, no, stream) ||
+                    !k::native_mmvq_slots(int(f.gt), s_trn, cnt, ni, no, stream) ||
+                    !k::native_mmvq_slots(int(f.gt), s_mix, cnt, ni, no, stream)) {
+                    std::printf("FAIL native_mmvq_slots %s cnt=%d returned false\n", f.name, cnt);
+                    ++bad;
+                    continue;
+                }
+                p::planar_n16_mmvq_slots(int(f.gt), s_dir, cnt, ni, no, stream, false);
+                ck(g::stream_synchronize(stream));
+                const size_t el = size_t(cnt) * size_t(no);
+                auto y_raw = d_y_raw.read<float>(el);
+                char lbl[128];
+                std::snprintf(lbl, sizeof lbl, "planar_n16_mmvq_slots direct %s cnt=%d", f.name, cnt);
+                bad += check_err(compute_err(d_y_dir.read<float>(el), y_raw), lbl, 2e-2, 3e-3);
+                std::snprintf(lbl, sizeof lbl, "native_mmvq_slots transparent %s cnt=%d", f.name, cnt);
+                bad += check_err(compute_err(d_y_trn.read<float>(el), y_raw), lbl, 2e-2, 3e-3);
+                std::snprintf(lbl, sizeof lbl, "native_mmvq_slots mixed %s cnt=%d", f.name, cnt);
+                bad += check_err(compute_err(d_y_mix.read<float>(el), y_raw), lbl, 2e-2, 3e-3);
+            }
+        }
+
+        // Verify Mmq::mul_at(nullptr, at, ...) & Mmq::mul_at(w_base, at, ...) planar detection helper
+        {
+            int64_t h_at_seg[3] = {
+                int64_t(reinterpret_cast<uintptr_t>(dw_raw[0]->ptr)),
+                int64_t(reinterpret_cast<uintptr_t>(dw_n16[1]->ptr)),
+                int64_t(reinterpret_cast<uintptr_t>(dw_raw[2]->ptr)),
+            };
+            Buffer d_at_seg(sizeof(h_at_seg));
+            d_at_seg.put(h_at_seg, sizeof(h_at_seg));
+            const void* hit_seg = p::metal_planar_moe_n16_find_in_at(nullptr, d_at_seg.as<int64_t>(), 3, false);
+            if (hit_seg != dw_n16[1]->ptr) {
+                std::printf("FAIL find_in_at(nullptr) %s: got=%p want=%p\n", f.name, hit_seg, dw_n16[1]->ptr);
+                ++bad;
+            }
+            int64_t h_at_clean[2] = {
+                int64_t(reinterpret_cast<uintptr_t>(dw_raw[0]->ptr)),
+                int64_t(reinterpret_cast<uintptr_t>(dw_raw[2]->ptr)),
+            };
+            Buffer d_at_clean(sizeof(h_at_clean));
+            d_at_clean.put(h_at_clean, sizeof(h_at_clean));
+            if (p::metal_planar_moe_n16_find_in_at(nullptr, d_at_clean.as<int64_t>(), 2, true) != nullptr) {
+                std::printf("FAIL find_in_at(nullptr, raw-only) %s returned non-null\n", f.name);
+                ++bad;
+            }
+            int64_t h_at_off[2] = {0, 64};
+            Buffer d_at_off(sizeof(h_at_off));
+            d_at_off.put(h_at_off, sizeof(h_at_off));
+            const void* hit_off = p::metal_planar_moe_n16_find_in_at(dw_n16[0]->ptr, d_at_off.as<int64_t>(), 2, false);
+            if (hit_off != dw_n16[0]->ptr) {
+                std::printf("FAIL find_in_at(w_base) %s: got=%p want=%p\n", f.name, hit_off, dw_n16[0]->ptr);
+                ++bad;
+            }
+        }
+
+        for (int s = 0; s < kSlots; ++s) {
+            p::metal_planar_pack_unregister_range(dw_n16[size_t(s)]->ptr, mat_bytes);
+        }
+    }
+
     if (bad == 0) {
-        std::printf("PASS planar_moe_n16 repack (2D+fallback+3D), registry, & planar_n16_ids_q8_1 parity\n");
+        std::printf("PASS planar_moe_n16 repack (2D+fallback+3D), registry, ids/mmvq/slots, repack_ready, & mul_at guard\n");
     }
     return bad;
 }

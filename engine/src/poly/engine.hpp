@@ -850,7 +850,8 @@ public:
     /// dropping non-A10 layers onto unaggregated mmq.
     static bool prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool require_all_a10,
                                                  bool saw_moe, bool all_a10_moe, bool any_a10_moe,
-                                                 bool any_planar_q6_n8 = false) noexcept;
+                                                 bool any_planar_q6_n8 = false,
+                                                 bool any_planar_moe_n16 = false) noexcept;
     static int effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
                                           uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept;
     static int default_metal_moe_dq_min_rows(int configured_min_rows, bool explicit_env, bool all_cached,
@@ -2161,6 +2162,9 @@ protected:
         return false;
     }
 #endif
+    /// False when an architecture has host-only routed MoE layers (e.g. DeepSeek4 hash by_token layers where
+    /// route_card() returns false) that must not be repacked into Tile*K_N16 for GPU-routed moe_mpp_a10.
+    virtual bool supports_planar_moe_n16_routing() const { return true; }
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);

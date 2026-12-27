@@ -2380,7 +2380,16 @@ void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int
         poly::planar_q6_n8_mmvq(w,x,y,ni,no,rows,s,poly::metal_fast_math_enabled());
         return;
     }
-    poly::metal_planar_moe_n16_guard("native_mmvq",type,w);
+    if(__builtin_expect((type==12 || type==13 || type==14) && poly::metal_planar_pack_registry_active(),0)) {
+        const poly::PlanarPackFormat pfmt=poly::metal_planar_pack_query(w);
+        if(poly::is_planar_moe_n16_format(pfmt)) {
+            if(pfmt!=poly::planar_moe_n16_expected_format(type)) {
+                poly::metal_planar_moe_n16_abort_unsupported("native_mmvq(type/format mismatch)",w);
+            }
+            poly::planar_n16_mmvq(type,w,x,y,ni,no,rows,s,poly::metal_fast_math_enabled());
+            return;
+        }
+    }
     QArgs a;a.p[0]=w;a.p[1]=x;a.p[2]=y;a.ni=ni;a.no=no;a.rows=rows;a.xstride=native_q8_1_bytes(ni);a.ystride=no;
     if(__builtin_expect(poly::metal_prof_any_active(),0)) {
         const uint64_t b=uint64_t(quant::row_bytes(type,ni))*no+native_q8_1_bytes(ni,rows)+4ULL*uint64_t(no)*rows;
@@ -2409,7 +2418,27 @@ bool native_mmvq_slots(int t,const MmvqSlots& a,int count,int ni,int no,void* s)
     if(!count) return true;
     for(int i=0;i<count;++i) {
         poly::metal_planar_q8_k8_guard("native_mmvq_slots",t,a.w[i]);
-        poly::metal_planar_moe_n16_guard("native_mmvq_slots",t,a.w[i]);
+    }
+    if(__builtin_expect((t==12 || t==13 || t==14) && poly::metal_planar_pack_registry_active(),0)) {
+        int n_n16=0;
+        const poly::PlanarPackFormat want_fmt=poly::planar_moe_n16_expected_format(t);
+        for(int i=0;i<count;++i) {
+            const poly::PlanarPackFormat pfmt=poly::metal_planar_pack_query(a.w[i]);
+            if(poly::is_planar_moe_n16_format(pfmt)) {
+                if(pfmt!=want_fmt) {
+                    poly::metal_planar_moe_n16_abort_unsupported("native_mmvq_slots(type/format mismatch)",a.w[i]);
+                }
+                ++n_n16;
+            }
+        }
+        if(n_n16==count) {
+            poly::planar_n16_mmvq_slots(t,a,count,ni,no,s,poly::metal_fast_math_enabled());
+            return true;
+        }
+        if(n_n16>0) {
+            for(int i=0;i<count;++i) native_mmvq(t,a.w[i],a.x[i],a.y[i],ni,no,1,s);
+            return true;
+        }
     }
     if(__builtin_expect(t==14 && poly::metal_planar_pack_registry_active(),0)) {
         int n_q6_n8=0;
@@ -4032,6 +4061,9 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
         poly::metal_planar_q8_k8_guard("Mmq::mul_at",type,w);
         poly::metal_planar_q6_n8_guard("Mmq::mul_at",type,w);
         poly::metal_planar_moe_n16_guard("Mmq::mul_at",type,w);
+    }
+    if(at) {
+        poly::metal_planar_moe_n16_guard_at("Mmq::mul_at(at)",type,w,at,n);
     }
     const bool m3=(mm_backend()==MmBackend::Metal3Simdgroup);
     if(!fits(type,nr,nc) || !mm_rows(nc) || !bounds || !at)

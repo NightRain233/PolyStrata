@@ -920,6 +920,46 @@ bool metal_planar_moe_n16_allowed(bool metal_optimize, bool all_cached, bool has
     return true;
 }
 
+bool metal_planar_moe_n16_needs_host_view(int ggml_type, int64_t n_in) noexcept {
+    const size_t blk = (ggml_type == 12) ? 144ULL
+                     : (ggml_type == 13) ? 176ULL
+                     : (ggml_type == 14) ? 210ULL
+                                         : 0ULL;
+    if (blk == 0ULL || n_in < 256 || (n_in % 256) != 0) return false;
+    const size_t nb = size_t(n_in / 256);
+    const size_t tg_bytes = nb * 16ULL * blk;
+    return tg_bytes > 32768ULL;
+}
+
+bool metal_planar_moe_n16_repack_ready(int gu_type, int d_type) noexcept {
+    if ((gu_type != 12 && gu_type != 13) || (d_type != 13 && d_type != 14)) return false;
+    try {
+        const auto& src = repack_source();
+        std::string err;
+        auto check_one = [&](int t) -> bool {
+            const char* pfx = (t == 12) ? "q4_k" : ((t == 13) ? "q5_k" : "q6_k");
+            const std::string k_rpk = std::string("poly_repack_") + pfx + "_n16_inplace";
+            auto* pr = strata::poly::metal_detail::pipeline("poly_repack_q8", src.c_str(), k_rpk.c_str(), err, false);
+            if (!pr || gpu::metal::max_threads(pr) < 256u) return false;
+            const std::string k_ids   = std::string("poly_mul_") + pfx + "_n16_ids_q8_1";
+            const std::string k_mmvq  = std::string("poly_mul_") + pfx + "_n16_q8_1";
+            const std::string k_slots = std::string("poly_mul_") + pfx + "_n16_slots_q8_1";
+            for (const std::string& kn : {k_ids, k_mmvq, k_slots}) {
+                for (bool fm : {false, true}) {
+                    auto* p = strata::poly::metal_detail::pipeline("poly_repack_q8", src.c_str(), kn.c_str(), err, fm);
+                    if (!p || gpu::metal::max_threads(p) < 128u) return false;
+                }
+            }
+            return true;
+        };
+        if (!check_one(gu_type)) return false;
+        if (d_type != gu_type && !check_one(d_type)) return false;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 [[noreturn]] void metal_planar_moe_n16_abort_unsupported(const char* entry_point, const void* ptr) noexcept {
     std::fprintf(stderr,
                  "FATAL: Tile*K_N16 tensor %p passed to non-planar Metal dispatch entry '%s'. "
@@ -952,6 +992,47 @@ void metal_planar_moe_n16_guard_table(const char* entry_point, int ggml_type,
             if (p && is_planar_moe_n16_format(metal_planar_pack_query(p + offset))) {
                 metal_planar_moe_n16_abort_unsupported(entry_point, p + offset);
             }
+        }
+    }
+}
+
+const void* metal_planar_moe_n16_find_in_at(const void* w_base, const int64_t* at_dev,
+                                            int n_entries, bool check_q6_n8) noexcept {
+    if (!at_dev || n_entries <= 0 || !metal_planar_pack_registry_active()) return nullptr;
+    const int64_t* hv = static_cast<const int64_t*>(gpu::host_view(at_dev));
+    if (!hv) return nullptr;
+    const int lim = std::min(n_entries, 256);
+    for (int i = 0; i < lim; ++i) {
+        const int64_t off = hv[i];
+        const void* ptr = nullptr;
+        if (w_base != nullptr) {
+            if (off < 0) continue;
+            ptr = static_cast<const uint8_t*>(w_base) + size_t(off);
+        } else {
+            if (off == 0) continue;
+            ptr = reinterpret_cast<const void*>(uintptr_t(uint64_t(off)));
+        }
+        const PlanarPackFormat fmt = metal_planar_pack_query(ptr);
+        if (is_planar_moe_n16_format(fmt) || (check_q6_n8 && fmt == PlanarPackFormat::Q6_K_N8)) {
+            return ptr;
+        }
+    }
+    return nullptr;
+}
+
+void metal_planar_moe_n16_guard_at(const char* entry_point, int ggml_type,
+                                   const void* w_base, const int64_t* at_dev,
+                                   int n_entries) noexcept {
+    if (__builtin_expect((ggml_type == 12 || ggml_type == 13 || ggml_type == 14) &&
+                         at_dev != nullptr && metal_planar_pack_registry_active(), 0)) {
+        const void* bad = metal_planar_moe_n16_find_in_at(w_base, at_dev, n_entries,
+                                                          /*check_q6_n8=*/(ggml_type == 14));
+        if (bad != nullptr) {
+            const PlanarPackFormat fmt = metal_planar_pack_query(bad);
+            if (fmt == PlanarPackFormat::Q6_K_N8) {
+                metal_planar_q6_n8_abort_unsupported(entry_point, bad);
+            }
+            metal_planar_moe_n16_abort_unsupported(entry_point, bad);
         }
     }
 }
@@ -1957,6 +2038,129 @@ void planar_n16_ids_q8_1(int ggml_type, const void* const* table, const int32_t*
     metal_detail::dispatch("poly_repack_q8", repack_source(), kname, a, stream,
                            {uint32_t((no + 63) / 64), uint32_t(count), 1u}, 128u,
                            {a.p, 4u, true, table, modes, sizes, true}, 0, fast_math);
+}
+
+void planar_n16_mmvq(int ggml_type, const void* w_n16, const void* x_q8_1, float* y,
+                     int ni, int no, int n_rows, void* stream, bool fast_math) {
+    const char* kname = nullptr;
+    uint64_t blk_bytes = 0;
+    if (ggml_type == 12)      { kname = "poly_mul_q4_k_n16_q8_1"; blk_bytes = 144ULL; }
+    else if (ggml_type == 13) { kname = "poly_mul_q5_k_n16_q8_1"; blk_bytes = 176ULL; }
+    else if (ggml_type == 14) { kname = "poly_mul_q6_k_n16_q8_1"; blk_bytes = 210ULL; }
+    else {
+        throw std::invalid_argument("planar_n16_mmvq: unsupported ggml_type (expected 12, 13, or 14)");
+    }
+    if (!w_n16 || !x_q8_1 || !y || ni < 256 || (ni % 256) != 0 || no < 16 || (no % 16) != 0 || n_rows <= 0) {
+        throw std::invalid_argument("planar_n16_mmvq: bad arguments");
+    }
+    if ((reinterpret_cast<uintptr_t>(w_n16) & 15ULL) != 0ULL) {
+        throw std::invalid_argument("planar_n16_mmvq: w_n16 must be 16-byte aligned");
+    }
+    if ((reinterpret_cast<uintptr_t>(x_q8_1) & 3ULL) != 0ULL) {
+        throw std::invalid_argument("planar_n16_mmvq: x_q8_1 must be 4-byte aligned");
+    }
+    if (metal_planar_pack_registry_active()) {
+        const PlanarPackFormat reg_fmt = metal_planar_pack_query(w_n16);
+        if (is_planar_moe_n16_format(reg_fmt) && reg_fmt != planar_moe_n16_expected_format(ggml_type)) {
+            metal_planar_moe_n16_abort_unsupported("planar_n16_mmvq(type/format mismatch)", w_n16);
+        }
+    }
+    const size_t x_row = kernels::native_q8_1_bytes(ni);
+    const size_t w_b = size_t(no) * size_t(ni / 256) * blk_bytes;
+    const size_t x_b = kernels::native_q8_1_bytes(ni, n_rows);
+    const size_t y_b = 4ULL * size_t(no) * size_t(n_rows);
+
+    PlanarQ8Args a{};
+    a.p[0] = w_n16;
+    a.p[1] = x_q8_1;
+    a.p[2] = y;
+    a.xstride = x_row;
+    a.ystride = uint64_t(no);
+    a.ni = ni;
+    a.no = no;
+    a.rows = n_rows;
+    a.count = 1;
+    a.kind = 0;
+
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        uint64_t(w_b) + uint64_t(x_b) + uint64_t(y_b),
+                        2ULL * uint64_t(n_rows) * uint64_t(ni) * uint64_t(no));
+    }
+    const gpu::metal::Access modes[3] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[3] = {w_b, x_b, y_b};
+    metal_detail::dispatch("poly_repack_q8", repack_source(), kname, a, stream,
+                           {uint32_t((no + 63) / 64), uint32_t(n_rows), 1u}, 128u,
+                           {a.p, 3u, true, nullptr, modes, sizes, true}, 0, fast_math);
+}
+
+void planar_n16_mmvq_slots(int ggml_type, const kernels::MmvqSlots& a, int count, int ni, int no,
+                           void* stream, bool fast_math) {
+    if (count <= 0) return;
+    const char* kname = nullptr;
+    uint64_t blk_bytes = 0;
+    if (ggml_type == 12)      { kname = "poly_mul_q4_k_n16_slots_q8_1"; blk_bytes = 144ULL; }
+    else if (ggml_type == 13) { kname = "poly_mul_q5_k_n16_slots_q8_1"; blk_bytes = 176ULL; }
+    else if (ggml_type == 14) { kname = "poly_mul_q6_k_n16_slots_q8_1"; blk_bytes = 210ULL; }
+    else {
+        throw std::invalid_argument("planar_n16_mmvq_slots: unsupported ggml_type (expected 12, 13, or 14)");
+    }
+    if (count > 8 || ni < 256 || (ni % 256) != 0 || no < 16 || (no % 16) != 0) {
+        throw std::invalid_argument("planar_n16_mmvq_slots: bad arguments");
+    }
+    const PlanarPackFormat want_fmt = planar_moe_n16_expected_format(ggml_type);
+    const bool reg_active = metal_planar_pack_registry_active();
+    for (int i = 0; i < count; ++i) {
+        if (!a.w[i] || !a.x[i] || !a.y[i]) {
+            throw std::invalid_argument("planar_n16_mmvq_slots: null slot pointer");
+        }
+        if ((reinterpret_cast<uintptr_t>(a.w[i]) & 15ULL) != 0ULL) {
+            throw std::invalid_argument("planar_n16_mmvq_slots: w_n16 must be 16-byte aligned");
+        }
+        if ((reinterpret_cast<uintptr_t>(a.x[i]) & 3ULL) != 0ULL) {
+            throw std::invalid_argument("planar_n16_mmvq_slots: x_q8_1 must be 4-byte aligned");
+        }
+        if (reg_active) {
+            const PlanarPackFormat reg_fmt = metal_planar_pack_query(a.w[i]);
+            if (is_planar_moe_n16_format(reg_fmt) && reg_fmt != want_fmt) {
+                metal_planar_moe_n16_abort_unsupported("planar_n16_mmvq_slots(type/format mismatch)", a.w[i]);
+            }
+        }
+    }
+    const size_t w_b = size_t(no) * size_t(ni / 256) * blk_bytes;
+    const size_t x_b = kernels::native_q8_1_bytes(ni, 1);
+    const size_t y_b = 4ULL * size_t(no);
+
+    PlanarQ8Args q{};
+    q.ni = ni;
+    q.no = no;
+    q.rows = count;
+    q.count = count;
+    q.kind = 8;
+
+    gpu::metal::Access modes[24]{};
+    size_t sizes[24]{};
+    for (int i = 0; i < count; ++i) {
+        q.p[3 * i + 0] = a.w[i];
+        q.p[3 * i + 1] = a.x[i];
+        q.p[3 * i + 2] = a.y[i];
+        modes[3 * i + 0] = gpu::metal::Access::R;
+        modes[3 * i + 1] = gpu::metal::Access::R;
+        modes[3 * i + 2] = gpu::metal::Access::W;
+        sizes[3 * i + 0] = w_b;
+        sizes[3 * i + 1] = x_b;
+        sizes[3 * i + 2] = y_b;
+    }
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        const uint64_t uniq_w = uint64_t(exact_unique_ptrs(a.w, count));
+        const uint64_t b = uniq_w * uint64_t(w_b) + uint64_t(count) * (uint64_t(x_b) + uint64_t(y_b));
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode, b,
+                        2ULL * uint64_t(count) * uint64_t(ni) * uint64_t(no));
+    }
+    metal_detail::dispatch("poly_repack_q8", repack_source(), kname, q, stream,
+                           {uint32_t((no + 63) / 64), uint32_t(count), 1u}, 128u,
+                           {q.p, size_t(3 * count), true, nullptr, modes, sizes, true}, 0, fast_math);
 }
 
 void planar_q6_n8_mmvq(const void* w_n8, const void* x_q8_1, float* y, int ni, int no, int rows,

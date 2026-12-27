@@ -1223,33 +1223,14 @@ static inline void rpk_n16_load_q8_1_chunk(device const uchar* x_row, int sb, ui
 }
 
 template <int TYPE>
-kernel void poly_mul_n16_ids_q8_1_t(constant PlanarIdsQ8_1Args& a [[buffer(0)]],
-                                    uint2 tg [[threadgroup_position_in_grid]],
-                                    ushort sg [[simdgroup_index_in_threadgroup]],
-                                    ushort lane [[thread_index_in_simdgroup]]) {
-    const int c = int(tg.y);
-    if (c >= a.count) return;
-    const int tile_g = int(tg.x) * 4 + int(sg);
-    const int tile_row0 = tile_g * 16;
-    if (tile_row0 >= a.no) return;
-
-    const int eid = static_cast<device const int*>(a.p[1])[c];
-    device float* y_row = static_cast<device float*>(const_cast<device void*>(a.p[3]))
-                        + ulong(c) * a.y_stride + ulong(tile_row0);
-    if (eid < 0) {
-        if (lane < 16u && tile_row0 + int(lane) < a.no) {
-            y_row[lane] = 0.0f;
-        }
-        return;
-    }
-
-    const int nb = a.ni >> 8;
+static inline void rpk_n16_tile_q8_1(device const uchar* w_base,
+                                     device const uchar* x_row,
+                                     device float* y_row,
+                                     int tile_g, int ni, ushort lane) {
+    const int nb = ni >> 8;
     constexpr ulong TILE_U4 = (TYPE == 12) ? 144ul : ((TYPE == 13) ? 176ul : 210ul);
-    device const uchar* w_base = static_cast<device const uchar* device const*>(a.p[0])[eid] + a.offset;
     device const uint4* tile = reinterpret_cast<device const uint4*>(w_base)
                              + ulong(tile_g) * ulong(nb) * TILE_U4;
-    const int x_idx = (a.x_every > 1) ? (c / a.x_every) : c;
-    device const uchar* x_row = static_cast<device const uchar*>(a.p[2]) + ulong(x_idx) * a.x_stride;
 
     const uint slot = uint(lane);
     const uint q = slot >> 3u;
@@ -1367,9 +1348,81 @@ kernel void poly_mul_n16_ids_q8_1_t(constant PlanarIdsQ8_1Args& a [[buffer(0)]],
     }
 }
 
+template <int TYPE>
+kernel void poly_mul_n16_ids_q8_1_t(constant PlanarIdsQ8_1Args& a [[buffer(0)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    const int c = int(tg.y);
+    if (c >= a.count) return;
+    const int tile_g = int(tg.x) * 4 + int(sg);
+    const int tile_row0 = tile_g * 16;
+    if (tile_row0 >= a.no) return;
+
+    const int eid = static_cast<device const int*>(a.p[1])[c];
+    device float* y_row = static_cast<device float*>(const_cast<device void*>(a.p[3]))
+                        + ulong(c) * a.y_stride + ulong(tile_row0);
+    if (eid < 0) {
+        if (lane < 16u && tile_row0 + int(lane) < a.no) {
+            y_row[lane] = 0.0f;
+        }
+        return;
+    }
+
+    device const uchar* w_base = static_cast<device const uchar* device const*>(a.p[0])[eid] + a.offset;
+    const int x_idx = (a.x_every > 1) ? (c / a.x_every) : c;
+    device const uchar* x_row = static_cast<device const uchar*>(a.p[2]) + ulong(x_idx) * a.x_stride;
+    rpk_n16_tile_q8_1<TYPE>(w_base, x_row, y_row, tile_g, a.ni, lane);
+}
+
 template [[host_name("poly_mul_q4_k_n16_ids_q8_1")]] kernel decltype(poly_mul_n16_ids_q8_1_t<12>) poly_mul_n16_ids_q8_1_t<12>;
 template [[host_name("poly_mul_q5_k_n16_ids_q8_1")]] kernel decltype(poly_mul_n16_ids_q8_1_t<13>) poly_mul_n16_ids_q8_1_t<13>;
 template [[host_name("poly_mul_q6_k_n16_ids_q8_1")]] kernel decltype(poly_mul_n16_ids_q8_1_t<14>) poly_mul_n16_ids_q8_1_t<14>;
+
+// ---- 6b2. TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 Direct & Multi-Slot Q8_1 GEMV (native_mmvq / native_mmvq_slots) ----
+// Grid: {ceil(no / 64), rows (or count), 1}, Threads: 128 (4 simdgroups, each owns 1 full 16-row tile).
+template <int TYPE>
+kernel void poly_mul_n16_q8_1_t(constant PlanarQ8Args& a [[buffer(0)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    const int row_m = int(tg.y);
+    if (row_m >= a.rows) return;
+    const int tile_g = int(tg.x) * 4 + int(sg);
+    const int tile_row0 = tile_g * 16;
+    if (tile_row0 >= a.no) return;
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.p[0]);
+    device const uchar* x_row  = static_cast<device const uchar*>(a.p[1]) + ulong(row_m) * a.xstride;
+    device float* y_row        = static_cast<device float*>(const_cast<device void*>(a.p[2]))
+                               + ulong(row_m) * a.ystride + ulong(tile_row0);
+    rpk_n16_tile_q8_1<TYPE>(w_base, x_row, y_row, tile_g, a.ni, lane);
+}
+
+template <int TYPE>
+kernel void poly_mul_n16_slots_q8_1_t(constant PlanarQ8Args& a [[buffer(0)]],
+                                      uint2 tg [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+    const int s = int(tg.y);
+    if (s >= a.count) return;
+    const int tile_g = int(tg.x) * 4 + int(sg);
+    const int tile_row0 = tile_g * 16;
+    if (tile_row0 >= a.no) return;
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.p[3 * s + 0]);
+    device const uchar* x_row  = static_cast<device const uchar*>(a.p[3 * s + 1]);
+    device float* y_row        = static_cast<device float*>(const_cast<device void*>(a.p[3 * s + 2]))
+                               + ulong(tile_row0);
+    rpk_n16_tile_q8_1<TYPE>(w_base, x_row, y_row, tile_g, a.ni, lane);
+}
+
+template [[host_name("poly_mul_q4_k_n16_q8_1")]]       kernel decltype(poly_mul_n16_q8_1_t<12>)       poly_mul_n16_q8_1_t<12>;
+template [[host_name("poly_mul_q5_k_n16_q8_1")]]       kernel decltype(poly_mul_n16_q8_1_t<13>)       poly_mul_n16_q8_1_t<13>;
+template [[host_name("poly_mul_q6_k_n16_q8_1")]]       kernel decltype(poly_mul_n16_q8_1_t<14>)       poly_mul_n16_q8_1_t<14>;
+template [[host_name("poly_mul_q4_k_n16_slots_q8_1")]] kernel decltype(poly_mul_n16_slots_q8_1_t<12>) poly_mul_n16_slots_q8_1_t<12>;
+template [[host_name("poly_mul_q5_k_n16_slots_q8_1")]] kernel decltype(poly_mul_n16_slots_q8_1_t<13>) poly_mul_n16_slots_q8_1_t<13>;
+template [[host_name("poly_mul_q6_k_n16_slots_q8_1")]] kernel decltype(poly_mul_n16_slots_q8_1_t<14>) poly_mul_n16_slots_q8_1_t<14>;
 
 // ---- 6c. TileQ6K_N8 Direct & Multi-Slot Q8_1 GEMV (native_mmvq / native_mmvq_slots, pure MSL) ----
 // Grid: {ceil(no / 32), rows (or count), 1}, Threads: 128 (4 simdgroups, each owns 1 full 8-row stripe).

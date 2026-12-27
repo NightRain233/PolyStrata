@@ -311,7 +311,7 @@ bool moe_mpp_a10_n16_ready() noexcept {
                 return p != nullptr && gpu::metal::max_threads(p) >= min_th;
             };
             return ok_p("poly_a10_moe_plan_fused_1tg_m32", 256u, false) &&
-                   ok_p("poly_a10_moe_plan_scan_v2_m32", 256u, false) &&
+                   ok_p("poly_a10_moe_plan_scan_v2_m32", 1024u, false) &&
                    ok_p("poly_a10_moe_gu_f16_n16_ks_q4_K", 128u, true) &&
                    ok_p("poly_a10_moe_gu_f16_n16_ks_q5_K", 128u, true) &&
                    ok_p("poly_a10_moe_gu_f16_n16_n32_q4_K", 128u, true) &&
@@ -1875,7 +1875,7 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
     if (mode != 1 && mode != 2 && mode != 3 && mode != 4) return false;
     if (planar_q6_n8 && planar_moe_n16) return false;
     if (!table || !ids || !d_wts || !fo || (!xn && !xn_h_pre)) return false;
-    if (n < 16 || n_used <= 0) return false;
+    if (n < (planar_moe_n16 ? 1 : 16) || n_used <= 0) return false;
     if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
     if (!a10_moe_shape_fits(gu_type, d_type, n_expert, n_embd, n_ff, allow_q3)) return false;
     if (!planar_moe_n16) {
