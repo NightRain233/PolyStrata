@@ -4,6 +4,7 @@
 #include "moe_grouped.hpp"
 #include "qwen4_kernels.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -238,6 +239,95 @@ void test_step_r64_active_and_cap() {
     check(compute_cuda_step_r64_cap(512, 512, 8, 512, kPolyMoeMaxGroupSlots, 64, 35) == 35, "capped by d_picks_rows");
 }
 
+void test_step_rmax_env_and_wide_cap() {
+    using namespace strata::poly;
+
+    static_assert(kCudaStepR64MaxRows == 64, "kCudaStepR64MaxRows must remain 64");
+    static_assert(kCudaStepWideMaxRows == 256, "kCudaStepWideMaxRows must be 256");
+
+    check(parse_cuda_step_rmax_env(nullptr) == 64, "rmax nullptr -> 64");
+    check(parse_cuda_step_rmax_env("") == 64, "rmax empty -> 64");
+    check(parse_cuda_step_rmax_env("0") == 64, "rmax 0 -> 64");
+    check(parse_cuda_step_rmax_env("off") == 64, "rmax off -> 64");
+    check(parse_cuda_step_rmax_env("false") == 64, "rmax false -> 64");
+    check(parse_cuda_step_rmax_env("-16") == 64, "rmax negative -> 64");
+    check(parse_cuda_step_rmax_env("32") == 64, "rmax 32 -> 64");
+    check(parse_cuda_step_rmax_env("64") == 64, "rmax 64 -> 64");
+    check(parse_cuda_step_rmax_env("96") == 96, "rmax 96 -> 96");
+    check(parse_cuda_step_rmax_env("128") == 128, "rmax 128 -> 128");
+    check(parse_cuda_step_rmax_env("256") == 256, "rmax 256 -> 256");
+    check(parse_cuda_step_rmax_env("512") == 256, "rmax 512 clamps -> 256");
+    check(parse_cuda_step_rmax_env("128abc") == 64, "rmax trailing junk -> 64");
+
+    if (std::getenv("STRATA_POLY_CUDA_STEP_RMAX") == nullptr) {
+        check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_limit() defaults to 64 when unset");
+    }
+
+    cuda_step_rmax_override(128);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(cuda_step_rmax_limit() == 128, "cuda_step_rmax_override(128) -> 128 on CUDA");
+#else
+    check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_limit() always 64 on HIP/Metal/SYCL");
+#endif
+    cuda_step_rmax_override(256);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(cuda_step_rmax_limit() == 256, "cuda_step_rmax_override(256) -> 256 on CUDA");
+#else
+    check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_limit() always 64 on HIP/Metal/SYCL");
+#endif
+    cuda_step_rmax_override(512);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(cuda_step_rmax_limit() == 256, "cuda_step_rmax_override(512) clamps to 256 on CUDA");
+#else
+    check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_limit() always 64 on HIP/Metal/SYCL");
+#endif
+    cuda_step_rmax_override(0);
+    check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_override(0) forces 64");
+    cuda_step_rmax_override(32);
+    check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_override(32) forces 64");
+    cuda_step_rmax_override(-1);
+
+    // Wide cap equals r64 cap whenever rmax_limit <= 64
+    check(compute_cuda_step_wide_cap(512, 512, 8, 528, kPolyMoeMaxGroupSlots, 66, 66, 64) ==
+              compute_cuda_step_r64_cap(512, 512, 8, 528, kPolyMoeMaxGroupSlots, 66, 66),
+          "wide cap matches r64 cap at rmax=64");
+    check(compute_cuda_step_wide_cap(512, 512, 8, 1024, 1024, 128, 128, 128) == 128,
+          "wide cap == 128 for R=128");
+    check(compute_cuda_step_wide_cap(512, 512, 8, 2048, 2048, 256, 256, 256) == 256,
+          "wide cap == 256 for R=256");
+    check(compute_cuda_step_wide_cap(512, 512, 8, 4096, 4096, 512, 512, 512) == 256,
+          "wide cap clamps rmax > 256 to 256");
+    check(compute_cuda_step_wide_cap(512, 512, 8, 1024, 2048, 256, 256, 256) == 128,
+          "wide cap bounded by card_rows / n_used");
+    check(compute_cuda_step_wide_cap(512, 512, 8, 2048, 2048, 160, 256, 256) == 160,
+          "wide cap bounded by wlogits_rows");
+    check(compute_cuda_step_wide_cap(512, 512, 8, 2048, 2048, 256, 144, 256) == 144,
+          "wide cap bounded by d_picks_rows");
+
+#if !defined(STRATA_GPU_METAL)
+    static_assert(sizeof(QsaSegRowMap) == 64, "QsaSegRowMap must remain 64 bytes");
+    static_assert(Q4StepIndirectMeta::kMaxRows == 256, "Q4StepIndirectMeta::kMaxRows must be 256");
+    static_assert(Q4StepIndirectMeta::kMaxSegs == 256, "Q4StepIndirectMeta::kMaxSegs must be 256");
+    static_assert(Q4StepIndirectMeta::kRowChunks == 4, "Q4StepIndirectMeta::kRowChunks must be 4");
+    static_assert(offsetof(Q4StepIndirectMeta, row_map) == 0, "row_map must stay at offset 0");
+    static_assert(sizeof(Q4StepIndirectMeta::gdn_first[0]) == 2, "gdn_first must be uint16_t");
+
+    Q4StepIndirectMeta meta{};
+    meta.n_gdn_segs = Q4StepIndirectMeta::kMaxSegs;
+    for (int r = 0; r < Q4StepIndirectMeta::kMaxRows; ++r) {
+        const uint8_t sid = static_cast<uint8_t>((r * 7 + 3) & 255);
+        if (r < kQsaSegMaxRows) meta.row_map.slot[r] = sid;
+        meta.row_chunks[r >> 6].slot[r & 63] = sid;
+        meta.gdn_first[r] = static_cast<uint16_t>(r);
+        meta.gdn_rows[r] = 1;
+    }
+    check(meta.gdn_first[255] == 255u, "gdn_first[255] holds 255 without uint8_t wrap");
+    check(meta.row_chunks[0].slot[0] == meta.row_map.slot[0], "row_chunks[0] matches row_map");
+    check(meta.row_chunks[3].slot[63] == static_cast<uint8_t>((255 * 7 + 3) & 255),
+          "row_chunks[3].slot[63] holds row 255 seq");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -245,6 +335,7 @@ int main() {
     test_gdn_and_qsa_segs();
     test_moe_groups_512_slots();
     test_step_r64_active_and_cap();
+    test_step_rmax_env_and_wide_cap();
     if (g_fails != 0) {
         std::fprintf(stderr, "poly_cuda_step_r64_test: %d failure(s)\n", g_fails);
         return 1;

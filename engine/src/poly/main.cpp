@@ -4992,8 +4992,9 @@ int serve(Session& ss) {
 #endif
     const bool bco_warm_resume_en = bco_warm_resume_enabled();
     const bool bco_prefix_restore_en = env_flag_truthy("STRATA_POLY_BCO_PREFIX_RESTORE");
-    const int batch_cost_max_rows =
-        std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
+    const int batch_cost_max_rows = std::min(
+        (engine.metal_step_r256_enabled() || engine.cuda_step_rmax_limit() > 64) ? 256 : 64,
+        std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
         engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64);
     batch_cost_model.set_empirical_mode(empirical_budget_on);
@@ -7522,7 +7523,9 @@ int serve(Session& ss) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
                 // already finishing on feed[i]), rotating fairly across active slots.
                 guess.assign(seqs.size(), -1);
-                const int row_budget = std::max(0, std::min(engine.step_rows_alone(), 32) - (int) seqs.size());
+                const int step_cap = (engine.cuda_step_rmax_limit() > 64) ? engine.step_rows_alone()
+                                                                          : std::min(engine.step_rows_alone(), 32);
+                const int row_budget = std::max(0, step_cap - (int) seqs.size());
                 const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
                 size_t draft_count = 0;
                 if (!chain_mtp_no_drafts && cap > 0 && !seqs.empty()) {
@@ -11548,7 +11551,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         if (guessing) {
             // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
             guess.assign(live.size(), -1);
-            const int row_budget = std::max(0, std::min(engine.step_rows_alone(), 32) - (int) live.size());
+            const int step_cap = (engine.cuda_step_rmax_limit() > 64) ? engine.step_rows_alone()
+                                                                      : std::min(engine.step_rows_alone(), 32);
+            const int row_budget = std::max(0, step_cap - (int) live.size());
             const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
             if (cap > 0 && !live.empty()) {
                 draft_live.clear();

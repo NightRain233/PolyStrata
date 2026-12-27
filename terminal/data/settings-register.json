@@ -50441,6 +50441,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_STEP_RMAX",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_step_r64.hpp",
+     "line": 176,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA wide decode step batch row ceiling (default unset/0/off -> 64 with 0 B extra VRAM and byte-identical baseline execution; set 128 or 256 to unlock 1-pass wide q8_planes GEMM, GR MMA, and device-indirect R=65..256 decode graphs on single-GPU CUDA; always 64 on HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DCUT_FORCE_MAX",
    "backends": [
     "cuda-hip"

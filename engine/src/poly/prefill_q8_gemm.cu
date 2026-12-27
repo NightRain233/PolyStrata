@@ -4,6 +4,7 @@
 // Portions of the 128x128 adjacent-register INT8 MMA tile schedule, vectorized warp quantizer, and
 // SM90+ TMA loader are adapted from Basalt (Apache-2.0).
 #include "cuda_hw_topo.hpp"
+#include "cuda_step_r64.hpp"
 #include "prefill_q8_gemm.hpp"
 
 #include <algorithm>
@@ -2464,9 +2465,11 @@ void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in,
     const Q81Block* xb = static_cast<const Q81Block*>(x_q8_1);
     const int nb = n_in >> 5;
 
-    // Default path keeps max_chunk = 16 on SM80+ (3 on pre-SM80); opt-in STRATA_POLY_Q8P_WIDE_TC=1 lifts to 64.
+    // Default path keeps max_chunk = 16 on SM80+ (3 on pre-SM80); opt-in STRATA_POLY_Q8P_WIDE_TC=1 lifts to 64,
+    // and opt-in STRATA_POLY_CUDA_STEP_RMAX lifts to 128/256 via 1-pass multi-CTA-x 64-col TC tiles.
     const bool wide_tc = sm80 && q8p_wide_tc_enabled();
-    const int max_chunk = wide_tc ? 64 : (sm80 ? 16 : 3);
+    const int rmax = strata::poly::cuda_step_rmax_limit();
+    const int max_chunk = wide_tc ? std::max(64, rmax) : (sm80 ? 16 : 3);
     if (ncols > max_chunk) {
         DecodeMat sub[kMaxDecodeMats];
         for (int c0 = 0; c0 < ncols; c0 += max_chunk) {
@@ -2560,7 +2563,8 @@ void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in,
             chunk_fallback(32);
             return;
         }
-        strata::kernels::launch_pdl(q8p_multi_tc_kernel<2, 4, 2, 1>, dim3(1u, static_cast<unsigned>(total_cta)),
+        const unsigned grid_x = static_cast<unsigned>((ncols + 63) / 64);
+        strata::kernels::launch_pdl(q8p_multi_tc_kernel<2, 4, 2, 1>, dim3(grid_x, static_cast<unsigned>(total_cta)),
                                     dim3(256), kQcSmemBytes<2, 4, 2>, cs(stream), pm, xb, n_in, ncols);
     }
     ck("mmvq_multi");
@@ -2578,7 +2582,8 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
                       int n_in, int n_out, int ncols, float clamp_limit, void* stream) {
     if (!gate_planes || !up_planes || !x_q8_1 || !out_q8_1) return false;
     const bool wide_tc = q8p_wide_tc_enabled();
-    const int max_ncols = wide_tc ? 64 : 16;
+    const int rmax = strata::poly::cuda_step_rmax_limit();
+    const int max_ncols = wide_tc ? std::max(64, rmax) : 16;
     if (ncols <= 0 || ncols > max_ncols || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || (n_out & 31) != 0)
         return false;
     if ((reinterpret_cast<uintptr_t>(x_q8_1) & 15u) != 0u) return false;
@@ -2611,7 +2616,8 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
                                     n_in, n_out, ncols, clamp_limit);
     } else {
         if (ensure_q8p_swiglu_smem(dev, 64)) {
-            strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<2, 4>, dim3(1u, grid_y), dim3(512),
+            const unsigned grid_x = static_cast<unsigned>((ncols + 63) / 64);
+            strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<2, 4>, dim3(grid_x, grid_y), dim3(512),
                                         kSwiSmemBytes<2, 4>, cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob,
                                         n_in, n_out, ncols, clamp_limit);
         } else if (ensure_q8p_swiglu_smem(dev, 32)) {

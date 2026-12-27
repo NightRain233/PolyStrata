@@ -21168,9 +21168,17 @@ void Engine::alloc() {
     const int bw_cap = batch_window_rows_cap();
     const int bdf2_rows = step_ro_verify_supported() ? batch_df2_max_rows() : 0;
     const int widem_rows = widem_verify_logit_rows(metal_widem_verify_on(), rows_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const int cuda_wide_rows =
+        (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows && opt_.batch > 0 && !split_ && !next_)
+            ? std::min({rows_, poly::cuda_step_rmax_limit(), (opt_.batch + 1) * 4})
+            : 0;
+#else
+    constexpr int cuda_wide_rows = 0;
+#endif
     const size_t logit_rows =
         (size_t) std::max({opt_.window, tree16_window_cap(), (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap,
-                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows});
+                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows, cuda_wide_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -21331,7 +21339,7 @@ void Engine::alloc() {
 #else
     const int ro_at = ro_verify_supported() ? std::max(16, custom_burst_cap()) : 1;
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
-                                              ro_at, bdf2_rows});
+                                              ro_at, bdf2_rows, cuda_wide_rows});
 #endif
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
@@ -25087,10 +25095,26 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         poly::try_cuda_bf16_tc_decode((const uint16_t*) w1.p, (const uint16_t*) w2.p, x, y1, y2, w1.n_in, w1.n_out,
                                       w2.n_out, n, st_))
         return;
+    const bool cuda_wide_bf16_pair_ok =
+        w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in &&
+        w1.scale == 1.0f && w2.scale == 1.0f && w1.n_out > 0 && w2.n_out > 0 &&
+        (((recording_ || (poly::cuda_step_rmax_limit() > kBf16WideGemvMaxRows && skip_dense_tc) || !dense_tc_) &&
+          cuda_bf16_wide_gemv_enabled()) ||
+         (cuda_fuse_sh_gate_wide_enabled() && w2.n_out == 1));
+    if (cuda_wide_bf16_pair_ok && poly::cuda_step_rmax_limit() > kBf16WideGemvMaxRows &&
+        n > kBf16WideGemvMaxRows && n <= poly::cuda_step_rmax_limit() &&
+        cuda_bf16_wide_gemv_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, kBf16WideGemvMaxRows)) {
+        for (int c0 = 0; c0 < n; c0 += kBf16WideGemvMaxRows) {
+            const int cm = std::min(kBf16WideGemvMaxRows, n - c0);
+            gemv_pair(1, w1.p, w2.p, x + (size_t) c0 * (size_t) w1.n_in,
+                      y1 + (size_t) c0 * (size_t) w1.n_out,
+                      y2 + (size_t) c0 * (size_t) w2.n_out,
+                      w1.n_in, w1.n_out, w2.n_out, cm, st_);
+        }
+        return;
+    }
     const bool cuda_wide_bf16_pair =
-        w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_out > 0 && w2.n_out > 0 &&
-        (((recording_ || !dense_tc_) && cuda_bf16_wide_gemv_enabled()) ||
-         (cuda_fuse_sh_gate_wide_enabled() && w2.n_out == 1)) &&
+        cuda_wide_bf16_pair_ok &&
         cuda_bf16_wide_gemv_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
 #else
     constexpr bool cuda_wide_bf16_pair = false;
@@ -25520,10 +25544,21 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         poly::try_cuda_bf16_tc_decode((const uint16_t*) w.p, nullptr, x, y, nullptr, w.n_in, w.n_out, 0, n, st_))
         return;
     if (w.type == kTypeBF16 && cuda_bf16_wide_gemv_enabled() &&
-        (rows_per_x == 0 || rows_per_x == w.n_out) &&
-        cuda_bf16_wide_gemv_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n)) {
-        gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, w.n_out, n, st_);
-        return;
+        (rows_per_x == 0 || rows_per_x == w.n_out)) {
+        if (cuda_bf16_wide_gemv_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n)) {
+            gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, w.n_out, n, st_);
+            return;
+        }
+        if (poly::cuda_step_rmax_limit() > kBf16WideGemvMaxRows &&
+            n > kBf16WideGemvMaxRows && n <= poly::cuda_step_rmax_limit() &&
+            cuda_bf16_wide_gemv_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, kBf16WideGemvMaxRows)) {
+            for (int c0 = 0; c0 < n; c0 += kBf16WideGemvMaxRows) {
+                const int cm = std::min(kBf16WideGemvMaxRows, n - c0);
+                gemv_bf16((const uint16_t*) w.p, x + (size_t) c0 * (size_t) w.n_in,
+                          y + (size_t) c0 * (size_t) w.n_out, w.n_in, w.n_out, w.n_out, cm, st_);
+            }
+            return;
+        }
     }
 #if !defined(STRATA_POLY_HIP_F16_WMMA)
     if (w.type == prefill_q8::kTypeQ8Planes) {
@@ -25955,8 +25990,15 @@ void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n,
 
 bool Engine::cuda_step_r64_active() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const int rmax = poly::cuda_step_rmax_limit();
+    if (rmax <= kCudaStepR64MaxRows) {
+        return compute_cuda_step_r64_active(cuda_step_r64_enabled(), all_cached(), split_, next_ != nullptr, opt_.dump,
+                                            opt_.batch, rows_, buf_rows_, n_used_, card_rows(), kPolyMoeMaxGroupSlots,
+                                            wlogits_rows_, d_picks_rows_, cuda_step_r64_companions_ready());
+    }
+    const int max_grp = std::max(kPolyMoeMaxGroupSlots, rmax * std::max(1, n_used_));
     return compute_cuda_step_r64_active(cuda_step_r64_enabled(), all_cached(), split_, next_ != nullptr, opt_.dump,
-                                        opt_.batch, rows_, buf_rows_, n_used_, card_rows(), kPolyMoeMaxGroupSlots,
+                                        opt_.batch, rows_, buf_rows_, n_used_, card_rows(), max_grp,
                                         wlogits_rows_, d_picks_rows_, cuda_step_r64_companions_ready());
 #else
     return false;
@@ -25965,8 +26007,14 @@ bool Engine::cuda_step_r64_active() const noexcept {
 
 int Engine::cuda_step_r64_cap() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    return compute_cuda_step_r64_cap(rows_, buf_rows_, n_used_, card_rows(), kPolyMoeMaxGroupSlots,
-                                     wlogits_rows_, d_picks_rows_);
+    const int rmax = poly::cuda_step_rmax_limit();
+    if (rmax <= kCudaStepR64MaxRows) {
+        return compute_cuda_step_r64_cap(rows_, buf_rows_, n_used_, card_rows(), kPolyMoeMaxGroupSlots,
+                                         wlogits_rows_, d_picks_rows_);
+    }
+    const int max_grp = std::max(kPolyMoeMaxGroupSlots, rmax * std::max(1, n_used_));
+    return compute_cuda_step_wide_cap(rows_, buf_rows_, n_used_, card_rows(), max_grp,
+                                      wlogits_rows_, d_picks_rows_, rmax);
 #else
     return std::min(rows_, kStageRows - 1);
 #endif
@@ -26046,6 +26094,11 @@ int Engine::card_rows() const {
     if (supports_batch_df2() && batch_df2_max_rows() > 0) {
         base = std::max(base, batch_df2_max_rows() * n_used_);
     }
+#if !defined(STRATA_USE_HIP)
+    if (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows && opt_.batch > 0 && !split_ && !next_) {
+        base = std::max(base, std::min({rows_, poly::cuda_step_rmax_limit(), (opt_.batch + 1) * 4}) * n_used_);
+    }
+#endif
 #endif
     return base;
 }
@@ -28586,29 +28639,68 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (!fused_done && poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
         poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
         const ExpertScales es = expert_scales(L, d_ids_);
-        moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
-        if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
-        PolyMoeFusedArgs fa;
-        fa.table = table;
-        fa.ids = d_ids_;
-        fa.up_off = L.u_bytes ? L.gu_bytes : (L.gu_bytes / 2);
-        fa.down_off = L.gu2();
-        fa.xq = xq_;
-        fa.hq = q8_;
-        fa.out = d_;
-        fa.grp_buf = d_grp_;
-        fa.grp_bytes = std::max(kernels::kMmvqIdsGroupBytes, kPolyMoeGroupBytes);
-        fa.grp_ready = (hip_grp_ready_layer_ == il && hip_grp_ready_rows_ == n && d_grp_ != nullptr);
+        const size_t up_off = L.u_bytes ? L.gu_bytes : (L.gu_bytes / 2);
+        const size_t down_off = L.gu2();
+        const size_t grp_bytes = std::max(kernels::kMmvqIdsGroupBytes, kPolyMoeGroupBytes);
+        const bool had_hip_grp = (hip_grp_ready_layer_ == il && hip_grp_ready_rows_ == n && d_grp_ != nullptr);
         hip_grp_ready_layer_ = -1;
         hip_grp_ready_rows_ = 0;
-        fa.gate_scale = es.gate;
-        fa.up_scale = es.up;
-        fa.clamp_limit = clamp_exp_[(size_t) il];
-        fa.n_tok = n;
-        fa.n_used = n_used_;
-        fa.n_embd = n_embd_;
-        fa.n_ff = n_ff_exp_;
-        fused_done = poly_moe_fused_run((int) L.gu_type, (int) L.d_type, fa, st_);
+        if (rr <= kPolyMoeMaxGroupSlots) {
+            PolyMoeFusedArgs fa;
+            fa.table = table;
+            fa.ids = d_ids_;
+            fa.up_off = up_off;
+            fa.down_off = down_off;
+            fa.xq = xq_;
+            fa.hq = q8_;
+            fa.out = d_;
+            fa.grp_buf = d_grp_;
+            fa.grp_bytes = grp_bytes;
+            fa.grp_ready = had_hip_grp;
+            fa.gate_scale = es.gate;
+            fa.up_scale = es.up;
+            fa.clamp_limit = clamp_exp_[(size_t) il];
+            fa.n_tok = n;
+            fa.n_used = n_used_;
+            fa.n_embd = n_embd_;
+            fa.n_ff = n_ff_exp_;
+            fused_done = poly_moe_fused_run((int) L.gu_type, (int) L.d_type, fa, st_);
+        } else if (n_used_ > 0 && poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows) {
+            const int chunk_n = std::max(1, kPolyMoeMaxGroupSlots / n_used_);
+            const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
+            const size_t hq_slot = kernels::native_q8_1_bytes(n_ff_exp_);
+            bool all_ok = true;
+            for (int c0 = 0; c0 < n; c0 += chunk_n) {
+                const int cn = std::min(chunk_n, n - c0);
+                PolyMoeFusedArgs fa;
+                fa.table = table;
+                fa.ids = d_ids_ + (size_t) c0 * (size_t) n_used_;
+                fa.up_off = up_off;
+                fa.down_off = down_off;
+                fa.xq = static_cast<const uint8_t*>(xq_) + (size_t) c0 * xq_row;
+                fa.hq = static_cast<uint8_t*>(q8_) + (size_t) c0 * (size_t) n_used_ * hq_slot;
+                fa.out = d_ + (size_t) c0 * (size_t) n_used_ * (size_t) n_embd_;
+                fa.grp_buf = d_grp_;
+                fa.grp_bytes = grp_bytes;
+                fa.grp_ready = false;
+                fa.gate_scale = es.gate;
+                fa.up_scale = es.up;
+                fa.clamp_limit = clamp_exp_[(size_t) il];
+                fa.n_tok = cn;
+                fa.n_used = n_used_;
+                fa.n_embd = n_embd_;
+                fa.n_ff = n_ff_exp_;
+                if (!poly_moe_fused_run((int) L.gu_type, (int) L.d_type, fa, st_)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            fused_done = all_ok;
+        }
+        if (fused_done) {
+            moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
+            if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
+        }
     }
     if (!fused_done)
 #endif
@@ -38045,6 +38137,12 @@ int Engine::step_windows_max_rows() const {
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
     // At R >= 32, step_windows() takes the non-card moe_rows() path, so card_rows() / n_used_ only bounds R < 32.
     if (!r256 && !r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool cuda_wide = (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows) && cuda_step_r64_active();
+    const int stage_lim = cuda_wide ? cuda_step_r64_cap() : (kStageRows - 1);
+    const int hard_lim = cuda_wide ? cuda_step_r64_cap() : 31;
+    int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
+    if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
 #else
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, kStageRows - 1, 31});
     if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));

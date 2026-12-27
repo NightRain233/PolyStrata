@@ -12,6 +12,18 @@
 namespace strata::poly {
 
 inline constexpr int kCudaStepR64MaxRows = 64;
+inline constexpr int kCudaStepWideMaxRows = 256;
+
+/// Parses STRATA_POLY_CUDA_STEP_RMAX: null/empty/non-numeric/<=64 -> 64, else clamped to [64, 256].
+inline int parse_cuda_step_rmax_env(const char* v) noexcept {
+    if (!v || !*v) return kCudaStepR64MaxRows;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || !end || *end != '\0') return kCudaStepR64MaxRows;
+    if (parsed <= static_cast<long>(kCudaStepR64MaxRows)) return kCudaStepR64MaxRows;
+    if (parsed >= static_cast<long>(kCudaStepWideMaxRows)) return kCudaStepWideMaxRows;
+    return static_cast<int>(parsed);
+}
 
 inline bool parse_cuda_flag_env(const char* v) noexcept {
     return v != nullptr && v[0] == '1';
@@ -73,6 +85,10 @@ inline std::atomic<int>& cuda_gpu_embed_override_ref() noexcept {
     return ov;
 }
 inline std::atomic<int>& cuda_step_r64_companions_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+inline std::atomic<int>& cuda_step_rmax_override_ref() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
 }
@@ -142,6 +158,28 @@ inline void cuda_step_r64_companions_override(int mode) noexcept {
     detail::cuda_step_r64_companions_override_ref().store(mode, std::memory_order_relaxed);
 }
 
+/// Test override for STRATA_POLY_CUDA_STEP_RMAX (-1 = read env, 0 or <=64 = force 64, >64 = clamp [64, 256] on CUDA).
+inline void cuda_step_rmax_override(int limit) noexcept {
+    detail::cuda_step_rmax_override_ref().store(limit, std::memory_order_relaxed);
+}
+
+/// Opt-in wide step row ceiling (STRATA_POLY_CUDA_STEP_RMAX, default 64 / OFF -> 0 B extra VRAM).
+/// Accepts 64..256 on CUDA; always returns 64 on HIP/Metal/SYCL.
+inline int cuda_step_rmax_limit() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int ov = detail::cuda_step_rmax_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov <= kCudaStepR64MaxRows ? kCudaStepR64MaxRows
+                                         : std::clamp(ov, kCudaStepR64MaxRows, kCudaStepWideMaxRows);
+    }
+    static const int env_lim = parse_cuda_step_rmax_env(std::getenv("STRATA_POLY_CUDA_STEP_RMAX"));
+    return env_lim;
+#else
+    return kCudaStepR64MaxRows;
+#endif
+}
+
 /// True when all 3 companion wide-R CUDA switches are enabled (explicit env overrides CudaTierDefaults;
 /// always false on HIP/Metal/SYCL).
 inline bool cuda_step_r64_companions_ready() noexcept {
@@ -172,6 +210,24 @@ inline int compute_cuda_step_r64_cap(int rows, int buf_rows, int n_used, int car
                            ? std::max(1, max_group_slots / n_used)
                            : kCudaStepR64MaxRows;
     int cap = std::min({rows, buf_rows, kCudaStepR64MaxRows, by_card, by_grp});
+    if (wlogits_rows > 0) cap = std::min(cap, wlogits_rows);
+    if (d_picks_rows > 0) cap = std::min(cap, d_picks_rows);
+    return std::max(1, cap);
+}
+
+/// Exact row capacity for CUDA wide step() decode up to rmax_limit (clamped to [64, 256]).
+/// Identical to compute_cuda_step_r64_cap() whenever rmax_limit <= 64.
+inline int compute_cuda_step_wide_cap(int rows, int buf_rows, int n_used, int card_rows,
+                                      int max_group_slots = 512, int wlogits_rows = 0,
+                                      int d_picks_rows = 0,
+                                      int rmax_limit = kCudaStepR64MaxRows) noexcept {
+    if (rows < 1 || buf_rows < 1) return 0;
+    const int rmax = std::clamp(rmax_limit, kCudaStepR64MaxRows, kCudaStepWideMaxRows);
+    const int by_card = n_used > 0 ? std::max(1, card_rows / n_used) : rmax;
+    const int by_grp = (n_used > 0 && max_group_slots > 0)
+                           ? std::max(1, max_group_slots / n_used)
+                           : rmax;
+    int cap = std::min({rows, buf_rows, rmax, by_card, by_grp});
     if (wlogits_rows > 0) cap = std::min(cap, wlogits_rows);
     if (d_picks_rows > 0) cap = std::min(cap, d_picks_rows);
     return std::max(1, cap);
