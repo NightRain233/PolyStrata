@@ -25787,6 +25787,135 @@ void multimodal_radix_active_fork_cases() {
     }
 }
 
+void align_radix_checkpoints_and_retention_cases() {
+    using strata::poly::align_radix_checkpoints;
+
+    // 1. align_radix_checkpoints() precedence rules.
+    // Explicit --prompt-cache always wins regardless of radix_prefix or tier min_checkpoints.
+    check(align_radix_checkpoints(2, /*explicit=*/true, /*radix=*/true, /*min=*/8) == 2,
+          "align_radix_checkpoints: explicit=true preserves 2");
+    check(align_radix_checkpoints(6, /*explicit=*/true, /*radix=*/true, /*min=*/8) == 6,
+          "align_radix_checkpoints: explicit=true preserves 6");
+    check(align_radix_checkpoints(0, /*explicit=*/true, /*radix=*/true, /*min=*/8) == 0,
+          "align_radix_checkpoints: explicit=true preserves 0");
+    check(align_radix_checkpoints(12, /*explicit=*/true, /*radix=*/true, /*min=*/8) == 12,
+          "align_radix_checkpoints: explicit=true preserves 12");
+    // Without --radix-prefix, checkpoint count stays unchanged.
+    check(align_radix_checkpoints(6, /*explicit=*/false, /*radix=*/false, /*min=*/8) == 6,
+          "align_radix_checkpoints: radix_prefix=false preserves 6");
+    // Disabled prompt cache (checkpoints <= 0) stays disabled.
+    check(align_radix_checkpoints(0, /*explicit=*/false, /*radix=*/true, /*min=*/8) == 0,
+          "align_radix_checkpoints: checkpoints=0 preserves 0");
+    // Non-whitelisted tier (min=0) or min <= checkpoints stays unchanged.
+    check(align_radix_checkpoints(6, /*explicit=*/false, /*radix=*/true, /*min=*/0) == 6,
+          "align_radix_checkpoints: min=0 preserves 6");
+    check(align_radix_checkpoints(6, /*explicit=*/false, /*radix=*/true, /*min=*/4) == 6,
+          "align_radix_checkpoints: min < checkpoints preserves 6");
+    check(align_radix_checkpoints(6, /*explicit=*/false, /*radix=*/true, /*min=*/6) == 6,
+          "align_radix_checkpoints: min == checkpoints preserves 6");
+    check(align_radix_checkpoints(10, /*explicit=*/false, /*radix=*/true, /*min=*/8) == 10,
+          "align_radix_checkpoints: never shrinks checkpoints > min");
+    // Implicit + radix_prefix + checkpoints > 0 + min > checkpoints raises to min.
+    check(align_radix_checkpoints(6, /*explicit=*/false, /*radix=*/true, /*min=*/8) == 8,
+          "align_radix_checkpoints: implicit radix checkpoints=6 min=8 -> 8");
+    check(align_radix_checkpoints(4, /*explicit=*/false, /*radix=*/true, /*min=*/8) == 8,
+          "align_radix_checkpoints: implicit radix checkpoints=4 min=8 -> 8");
+
+    // 2. Real Conversations simulation with every=4096, radix_prefix=true, radix_tail_mark=true:
+    //    Verify that checkpoints=6 evicts the penultimate periodic checkpoint 28672 on 33,010-token
+    //    (tight_tail_pair) and 34,000-token (tail_mark + tail_every) prompts so a sibling sharing
+    //    32,035 tokens falls back to 24,576, while checkpoints=8 retains 28,672 so the sibling
+    //    resumes bit-exact at 28,672.
+    struct EnvGuard {
+        const char* k;
+        std::string prev;
+        bool had = false;
+        explicit EnvGuard(const char* key) : k(key) {
+            if (const char* p = std::getenv(key)) {
+                had = true;
+                prev = p;
+            }
+#ifdef _WIN32
+            _putenv_s(k, "");
+#else
+            unsetenv(k);
+#endif
+        }
+        ~EnvGuard() {
+#ifdef _WIN32
+            _putenv_s(k, had ? prev.c_str() : "");
+#else
+            if (had) setenv(k, prev.c_str(), 1);
+            else unsetenv(k);
+#endif
+        }
+    } env_rtm("STRATA_POLY_RADIX_TAIL_MARK");
+
+    const std::vector<int32_t> shared = text(9101, 32035);
+    const auto make_case_prompt = [&](int seed, int64_t total_len) {
+        return shared + text(seed, (int) (total_len - (int64_t) shared.size()));
+    };
+    const auto make_sibling = [&](const std::vector<int32_t>& prime, int seed) {
+        std::vector<int32_t> sib = shared + text(seed, 465);
+        if (sib[shared.size()] == prime[shared.size()]) sib[shared.size()] ^= 1;
+        return sib;
+    };
+
+    struct Case {
+        const char* label;
+        int64_t prompt_len;
+        int64_t turn_pos;
+        int seed;
+    };
+    const Case cases[] = {
+        {"33010_tight_tail", 33010, 33005, 9102},
+        {"34000_no_turn",    34000, -1,    9104},
+        {"34000_tight_tail", 34000, 33995, 9106},
+    };
+
+    for (const int64_t f : {int64_t(0), int64_t(4096)}) {
+        far = f;
+        for (const Case& tc : cases) {
+            const std::vector<int32_t> prime_base = make_case_prompt(tc.seed, tc.prompt_len);
+            const std::vector<int32_t> sib_base = make_sibling(prime_base, tc.seed + 1);
+
+            // Baseline checkpoints=6: 28672 is evicted -> sibling sharing 32,035 tokens resumes at 24576.
+            {
+                CacheOptions o = options(64);
+                o.checkpoints = 6;
+                o.every = 4096;
+                o.radix_prefix = true;
+                o.radix_tail_mark = true;
+                Chat c(o);
+                std::vector<int32_t> p = prime_base;
+                check(c.ask(p, 3, tc.turn_pos) == 0, tc.label);
+                std::vector<int32_t> sib = sib_base;
+                const int64_t got = c.ask(sib, 3);
+                check(got == 24576, "radix checkpoints=6 evicts 28672 so 32035-shared sibling falls back to 24576");
+                check(c.e.holds(sib), "radix checkpoints=6 sibling state bit-exact");
+            }
+
+            // Aligned checkpoints=8: 28672 is retained -> sibling sharing 32,035 tokens resumes at 28672.
+            {
+                CacheOptions o = options(64);
+                o.checkpoints = align_radix_checkpoints(6, /*explicit=*/false, /*radix=*/true, /*min=*/8);
+                o.every = 4096;
+                o.radix_prefix = true;
+                o.radix_tail_mark = true;
+                check(o.checkpoints == 8, "radix checkpoints aligned to 8");
+                Chat c(o);
+                std::vector<int32_t> p = prime_base;
+                check(c.ask(p, 3, tc.turn_pos) == 0, tc.label);
+                std::vector<int32_t> sib = sib_base;
+                const int64_t got = c.ask(sib, 3);
+                check(got == 28672, "radix checkpoints=8 retains 28672 so 32035-shared sibling resumes at 28672");
+                check(c.e.holds(sib), "radix checkpoints=8 sibling state bit-exact");
+            }
+        }
+    }
+    far = 0;
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -26475,6 +26604,7 @@ int main() {
     }
     pinned_turn0_prescreenshot_protection_and_state_arena_test();
     multimodal_radix_active_fork_cases();
+    align_radix_checkpoints_and_retention_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

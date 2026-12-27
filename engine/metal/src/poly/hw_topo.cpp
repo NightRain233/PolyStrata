@@ -483,6 +483,8 @@ void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {
 void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) noexcept {
     if (host_ram_bytes < (uint64_t(96) << 30)) {
         d.moe_slc4_echunk_auto = true;
+        d.batch_prefill_chunk_burst = 4096;
+        d.radix_checkpoints_min = 8;
     }
     d.gr_a10_b32_devlo = true;
     d.grow_fast_load = true;
@@ -633,6 +635,10 @@ bool metal_batch_df2_enabled() noexcept {
     static const int env = parse_optional_bool_env("STRATA_POLY_BATCH_DF2");
     if (env >= 0) return env != 0;
     return metal_tier_defaults_now().batch_df2;
+}
+
+int metal_batch_prefill_chunk_burst() noexcept {
+    return metal_force_m3_enabled() ? 0 : metal_tier_defaults_now().batch_prefill_chunk_burst;
 }
 
 void log_metal_hw_topo(bool metal_optimize) {

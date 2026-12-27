@@ -353,6 +353,8 @@ struct MetalTierDefaults {
 
     // Apple10 Pro >= 64 GiB Verified Suite (apple10-64g+ only: 16..24c, >= 64 GiB)
     bool moe_slc4_echunk_auto = false;    // STRATA_METAL_MOE_SLC4_ECHUNK (< 96 GiB 24 MiB SLC window)
+    int batch_prefill_chunk_burst = 0;    // Auto writing chunk under C>=3 / co_wait prefill bursts (0 = default 2048/512)
+    int radix_checkpoints_min = 0;        // Minimum auto --prompt-cache checkpoints when --radix-prefix is on (0 = unchanged)
     bool gr_a10_b32_devlo = false;        // STRATA_METAL_GR_A10_B32_DEVLO
     bool bco_no_split_mark = false;       // STRATA_POLY_BCO_NO_SPLIT_MARK
     bool gr_a10_down_inj_simt_k8_cap8 = false; // cap gr_a10_down_inj_simt_k8 to rows <= 8 on apple10-64g+
@@ -411,6 +413,9 @@ std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
 
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.
 bool metal_batch_df2_enabled() noexcept;
+
+/// Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = unchanged).
+int metal_batch_prefill_chunk_burst() noexcept;
 
 /// Print one concise startup topology summary line (and active autotune precision flags) to stderr.
 void log_metal_hw_topo(bool metal_optimize = true);

@@ -24,6 +24,7 @@ namespace strata::poly {
 #if defined(STRATA_GPU_METAL)
 namespace metal_detail {
 bool metal_prefill_a10_enabled() noexcept;
+int metal_batch_prefill_chunk_burst() noexcept;
 }  // namespace metal_detail
 #endif
 
@@ -50,6 +51,7 @@ struct PrefillSliceConfig {
     int64_t partial_writing_chunk = 0;      // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; >0 clamped [1024, 8192] mult of 64)
     bool interleave_fair = false;           // STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 (default 0: opt-in)
     bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
+    int64_t auto_burst_writing_chunk = 0;   // Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = off)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 
@@ -131,6 +133,8 @@ struct PrefillSliceConfig {
         c.interleave_fair = env_truthy("STRATA_POLY_BATCH_INTERLEAVE_FAIR", false);
 #if defined(STRATA_GPU_METAL)
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
+        c.auto_burst_writing_chunk =
+            c.auto_large_writing_chunk ? metal_detail::metal_batch_prefill_chunk_burst() : 0;
 #endif
         return c;
     }
@@ -154,6 +158,10 @@ public:
         if (cfg_.batch_prefill_chunk > 0) {
             cfg_.batch_prefill_chunk = std::max<int64_t>(64, PrefillSliceConfig::round_down_64(cfg_.batch_prefill_chunk));
         }
+        cfg_.auto_burst_writing_chunk =
+            (cfg_.auto_burst_writing_chunk > 0)
+                ? std::max<int64_t>(64, PrefillSliceConfig::round_down_64(cfg_.auto_burst_writing_chunk))
+                : 0;
         cfg_.batch_decode_cap_ms = std::clamp(cfg_.batch_decode_cap_ms, 0.0, 10000.0);
         cfg_.decode_gap_ms = (cfg_.decode_gap_ms > 0.0 && std::isfinite(cfg_.decode_gap_ms))
                                  ? std::clamp(cfg_.decode_gap_ms, 20.0, 10000.0)
@@ -206,12 +214,16 @@ public:
 
     // Effective non-adaptive writing chunk when STRATA_POLY_MIXED_BATCH=0.
     // Returns exact legacy min(max_rows, 512) whenever !all_cached, non-Apple10 default, or explicitly 0/512.
-    int64_t writing_chunk(int64_t max_rows, bool all_cached) const {
+    int64_t writing_chunk(int64_t max_rows, bool all_cached, bool prefill_burst = false) const {
         const int64_t legacy = std::min<int64_t>(max_rows, kLegacyWritingChunk);
         if (!all_cached || max_rows < 64) return legacy;
         if (cfg_.batch_prefill_chunk == 0) return legacy;
         if (cfg_.batch_prefill_chunk > 0) {
             return PrefillSliceConfig::clamp_chunk_64(cfg_.batch_prefill_chunk, 64, max_rows);
+        }
+        if (prefill_burst && cfg_.auto_burst_writing_chunk > 0) {
+            return PrefillSliceConfig::clamp_chunk_64(
+                std::min<int64_t>(max_rows, cfg_.auto_burst_writing_chunk), 64, max_rows);
         }
         if (cfg_.auto_large_writing_chunk) {
             return std::min<int64_t>(max_rows, kAutoA10WritingChunk);
@@ -224,8 +236,8 @@ public:
     //   1) !writing: 0 (full kPiece * max_rows solo prefill).
     //   2) MIXED_BATCH=1 && all_cached: adaptive [min_chunk, min(max_rows, max_chunk)] (<= 512).
     //   3) decode_gap_ms > 0 && all_cached: conservative 512 before first sample, then [64, max_rows].
-    //   4) Otherwise: writing_chunk(max_rows, all_cached) (exact min(max_rows, 512) on legacy/!all_cached).
-    int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached) const {
+    //   4) Otherwise: writing_chunk(max_rows, all_cached, prefill_burst) (exact min(max_rows, 512) on legacy/!all_cached).
+    int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached, bool prefill_burst = false) const {
         if (!writing) return 0;
         if (gap_active(all_cached) && max_rows >= 64) {
             if (samples_ == 0) {
@@ -233,7 +245,7 @@ public:
             }
             return PrefillSliceConfig::clamp_chunk_64(cur_gap_chunk_, 64, max_rows);
         }
-        if (!active(all_cached) || max_rows < 64) return writing_chunk(max_rows, all_cached);
+        if (!active(all_cached) || max_rows < 64) return writing_chunk(max_rows, all_cached, prefill_burst);
         const int64_t eff_max = PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.max_chunk), 64, 512);
         const int64_t eff_min = std::min(eff_max, cfg_.min_chunk);
         return PrefillSliceConfig::clamp_chunk_64(cur_chunk_, eff_min, eff_max);
