@@ -12954,6 +12954,7 @@ kernel void q4_hk_claim_only_v2_kernel(constant Q4Args& a [[buffer(0)]],
     const int sets = a.n[1];
     const int bypass = a.n[2];
     const int miss_cap = a.n[3];
+    const int defer_commit = a.n[4];
 
     const int set_id = int(tg.x);
     if (set_id >= sets) return;
@@ -13033,9 +13034,32 @@ kernel void q4_hk_claim_only_v2_kernel(constant Q4Args& a [[buffer(0)]],
         }
     }
 
-    if (dirty) {
+    if (dirty && defer_commit == 0) {
         ent32[2ul * my_slot] = my_tag;
         ent32[2ul * my_slot + 1ul] = my_age;
+    }
+}
+
+kernel void q4_hk_commit_kernel(constant Q4Args& a [[buffer(0)]],
+                                uint gid [[thread_position_in_grid]]) {
+    device uint* ent32 = static_cast<device uint*>(a.p[0]);
+    device const int* miss_blk = static_cast<device const int*>(a.p[1]);
+    device const int* miss_slot = static_cast<device const int*>(a.p[2]);
+    device const int* counters_base = static_cast<device const int*>(a.p[3]);
+
+    const int slots = a.n[0];
+    const int miss_cap = a.n[1];
+    const uint clk = uint(counters_base[13]);
+    device const int* counters = counters_base + 4 * int(clk & 1u);
+    if (counters[2] != 0) return;
+    const int n_miss = min(max(counters[0], 0), miss_cap);
+    const int i = int(gid);
+    if (i >= n_miss) return;
+    const int s = miss_slot[i];
+    const int blk = miss_blk[i];
+    if (s >= 0 && s < slots && blk >= 0) {
+        ent32[2ul * ulong(s)] = uint(blk) + 1u;
+        ent32[2ul * ulong(s) + 1ul] = clk;
     }
 }
 

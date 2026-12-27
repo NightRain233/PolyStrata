@@ -31,6 +31,7 @@
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "poly_memory_defaults.hpp"
+#include "qwen4_hk_prefill.hpp"
 #include "shared_prefix_writer.hpp"
 #include "ttrace.hpp"
 #include "vision_pictures.hpp"
@@ -4572,7 +4573,7 @@ int serve(Session& ss) {
     const int total_experts = engine.total_experts();
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
-                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
+                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=%d ple_direct=%d req_id=1 engine=" STRATA_VERSION,
@@ -8537,19 +8538,48 @@ int serve(Session& ss) {
         int32_t pad = -1;
         int64_t turn_at = -1, prefix_at = -1;
         std::string file;
-        // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
-        // that much VRAM to other programs; alone, back to what the engine started with
+        // VRAM [reserve_mib] [vision-return], the server's POST /v1/vram: the expert cache sized again between
+        // requests, to leave that much VRAM to other programs; alone, back to what the engine started with
         if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
             if (writing()) {
                 std::printf("ERR VRAM: not while batch slots are writing\n");
                 std::fflush(stdout);
                 continue;
             }
-            char* end = nullptr;
-            const bool bare = line.find_first_not_of(' ', 4) == std::string::npos;
-            const long long reserve = bare ? -1 : std::strtoll(line.c_str() + 4, &end, 10);
-            if (!bare && (end == line.c_str() + 4 || reserve < 0 || reserve > (1LL << 24))) {
-                std::printf("ERR expected: VRAM [reserve_mib]\n");
+            const size_t arg_pos = line.find_first_not_of(' ', 4);
+            long long reserve = -1;
+            bool vision_return = false;
+            bool bad_vram_cmd = false;
+            if (arg_pos != std::string::npos) {
+                const char* p = line.c_str() + arg_pos;
+                if (std::strncmp(p, "vision-return", 13) == 0 && (p[13] == '\0' || p[13] == ' ')) {
+                    vision_return = true;
+                    if (line.find_first_not_of(' ', arg_pos + 13) != std::string::npos) bad_vram_cmd = true;
+                } else {
+                    char* end = nullptr;
+                    errno = 0;
+                    reserve = std::strtoll(p, &end, 10);
+                    if (errno != 0 || end == p || (*end != '\0' && *end != ' ') ||
+                        reserve < 0 || reserve > (1LL << 24)) {
+                        bad_vram_cmd = true;
+                    } else {
+                        const size_t tail_pos = line.find_first_not_of(' ', (size_t) (end - line.c_str()));
+                        if (tail_pos != std::string::npos) {
+                            const char* tail = line.c_str() + tail_pos;
+                            if (std::strncmp(tail, "vision-return", 13) == 0 &&
+                                (tail[13] == '\0' || tail[13] == ' ')) {
+                                vision_return = true;
+                                if (line.find_first_not_of(' ', tail_pos + 13) != std::string::npos)
+                                    bad_vram_cmd = true;
+                            } else {
+                                bad_vram_cmd = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (bad_vram_cmd) {
+                std::printf("ERR expected: VRAM [reserve_mib] [vision-return]\n");
                 std::fflush(stdout);
                 continue;
             }
@@ -8559,7 +8589,7 @@ int serve(Session& ss) {
                 // The operator's resize is the one thing a freeze gives way to (STRATA_FREEZE_EXPERTS):
                 // the cache it leaves is what every request after reads, and stays frozen again.
                 engine.unfreeze_experts();
-                engine.resize_cache((int) reserve);
+                engine.resize_cache((int) reserve, vision_return);
                 engine.refreeze_experts();
                 ss.sync_policy_all_cached();
                 const long long free_mib = (long long) engine.vram_free_mib();
@@ -12656,6 +12686,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
                 return 2;
             }
+#endif
+#if defined(STRATA_GPU_METAL)
+            o.kv_block_bypass = strata::poly::parse_qwen4_hk_bypass_env(
+                std::getenv("STRATA_QWEN4_HK_BYPASS"), o.kv_block_bypass);
 #endif
             if (o.batch > 0) {
                 // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);

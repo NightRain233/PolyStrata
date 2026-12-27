@@ -1097,6 +1097,161 @@ void test_dq_store_release_tier_gate() {
     }
 }
 
+void test_elastic_vision_return_and_refill_cushion() {
+    // 1. metal_elastic_vision_skip_cushion_calc and metal_elastic_vision_return_bytes_calc guards:
+    //    strictly scoped to vision_return=true, <= 24 GiB (is_small_ram_tier=true), old_ext > new_ext,
+    //    vm_valid=true, non-critical pressure (NORMAL/WARN only), swap < calm ceiling, and post-shrink
+    //    wired baseline delta capped at (old_ext - new_ext).
+    const size_t ext_1g = size_t(1024) * MiB;
+    const uint64_t pre_wired = uint64_t(5176) * MiB;
+    const uint64_t calm_swap = uint64_t(2000) * MiB;
+    const uint64_t warn_ceil = metal_calm_swap_ceiling(kMetalVmPressureWarn);
+    const uint64_t norm_ceil = metal_calm_swap_ceiling(kMetalVmPressureNormal);
+
+    // Non-vision POST /v1/vram (vision_return=false) -> 0 credit, skip_cushion=false (byte-identical).
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, false, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, false, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // > 24 GiB (is_small_ram_tier=false) -> 0 credit, skip_cushion=false (byte-identical).
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, false, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, false, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Unknown pressure (0), CRITICAL (4), and invalid VM counters -> 0 credit, skip_cushion=false.
+    for (uint32_t bad_p : {0u, kMetalVmPressureCritical}) {
+        CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, bad_p, calm_swap));
+        CHECK(metal_elastic_vision_return_bytes_calc(
+                  ext_1g, 0, true, true, true, bad_p, calm_swap,
+                  true, pre_wired, pre_wired + ext_1g) == 0);
+    }
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, false, kMetalVmPressureNormal, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, false, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Swap >= pressure-aware calm ceiling -> 0 credit, skip_cushion=false.
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, kMetalVmPressureWarn, warn_ceil));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, warn_ceil,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, kMetalVmPressureNormal, norm_ceil));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, norm_ceil,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Idempotent repeat / vision start (old_ext <= new_ext) -> 0 credit, skip_cushion=false.
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, ext_1g, true, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(!metal_elastic_vision_skip_cushion_calc(0, 0, true, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(!metal_elastic_vision_skip_cushion_calc(0, ext_1g, true, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(!metal_elastic_vision_skip_cushion_calc(
+        size_t(512) * MiB, ext_1g, true, true, true, kMetalVmPressureNormal, calm_swap));
+
+    // Missing pre-vision baseline (has_pre_vision_vm=false) -> 0 credit, while skip_cushion stays true.
+    CHECK(metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, kMetalVmPressureWarn, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, calm_swap,
+              false, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Clean exit (post_exit_wired_bytes <= pre_vision_wired_bytes) -> 0 credit (no double-count), skip_cushion=true.
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired) == 0);
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired - size_t(128) * MiB) == 0);
+
+    // Partial lag (+782 MiB wired delta vs 1024 MiB ask) -> returns exact 782 MiB (never over-credits 1024 MiB).
+    const size_t lag_782 = size_t(782) * MiB;
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, calm_swap,
+              true, pre_wired, pre_wired + lag_782) == lag_782);
+
+    // Full lag (+1400 MiB wired delta vs 1024 MiB ask) -> capped strictly at old_ext - new_ext (1024 MiB).
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + size_t(1400) * MiB) == ext_1g);
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, warn_ceil - 1,
+              true, pre_wired, pre_wired + ext_1g) == ext_1g);
+
+    // 2. metal_apply_refill_cushion_calc: legacy (-256 MiB), skip (0 loss), and cache_limit clamp.
+    const size_t held = size_t(1024) * MiB;
+    const size_t target = size_t(3072) * MiB;
+    CHECK(metal_apply_refill_cushion_calc(target, held, SIZE_MAX, false, false) ==
+          target - kMetalRefillCushionBytes);
+    CHECK(metal_apply_refill_cushion_calc(target, held, SIZE_MAX, false, true) == target);
+    CHECK(metal_apply_refill_cushion_calc(target, held, SIZE_MAX, true, true) == target);
+    CHECK(metal_apply_refill_cushion_calc(target, held, size_t(2500) * MiB, false, false) ==
+          size_t(2500) * MiB);
+    CHECK(metal_apply_refill_cushion_calc(target, held, size_t(2500) * MiB, false, true) ==
+          size_t(2500) * MiB);
+    CHECK(metal_apply_refill_cushion_calc(size_t(400) * MiB, 0, SIZE_MAX, false, false) ==
+          size_t(400) * MiB);
+    CHECK(metal_apply_refill_cushion_calc(size_t(400) * MiB, 0, SIZE_MAX, true, false) ==
+          size_t(400) * MiB - kMetalRefillCushionBytes);
+    CHECK(metal_apply_refill_cushion_calc(size_t(400) * MiB, 0, SIZE_MAX, true, true) ==
+          size_t(400) * MiB);
+
+    // 3. Full 16 GiB elastic-vision return replay with stale XNU wired + compressor > 65%:
+    //    returned_ext pending-free snapshot + skip_refill_cushion=true restores full pre-vision capacity.
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr size_t base_host_res = size_t(1536) * MiB;
+    constexpr size_t non_cache = size_t(3200) * MiB;
+    constexpr size_t old_ext = size_t(1024) * MiB;
+    constexpr size_t new_ext = 0;
+    const size_t cap16 = metal_small_ram_cap_for_calc(total_16g, 0, false, kMetalVmPressureWarn);
+    const size_t pre_vision_target = cap16 - non_cache;
+    const size_t held_with_vision = metal_effective_small_cap_calc(cap16, old_ext) - non_cache;
+    CHECK(pre_vision_target - held_with_vision == old_ext);
+
+    // Stale XNU VM right after vision child exits: wired (6200) + comp (4800) = 11000 MiB (> 65% of 16 GiB = 10649 MiB),
+    // file_backed = 1200 MiB (< host_reserve 1536 MiB), reclaimable = 2600 MiB.
+    // Legacy falls back strictly to file_backed (1200 MiB) because wired + comp > 65%, losing cache capacity.
+    const MetalVmSample stale_vm{6200 * MiB, 4800 * MiB, 2600 * MiB, calm_swap, true, kMetalVmPressureWarn, 0};
+    const size_t legacy_avail = *metal_small_ram_avail_from_vm_calc(
+        1200 * MiB, total_16g, stale_vm.wired_bytes, stale_vm.reclaimable_bytes,
+        stale_vm.compressor_bytes, stale_vm.swap_used_bytes, stale_vm.pressure_level);
+    CHECK(legacy_avail == 1200 * MiB);
+    const size_t legacy_host_room =
+        legacy_avail + held_with_vision > base_host_res ? (legacy_avail + held_with_vision) - base_host_res : 0;
+    const size_t legacy_target = metal_apply_refill_cushion_calc(
+        std::min(pre_vision_target, legacy_host_room), held_with_vision, SIZE_MAX, false, false);
+    CHECK(legacy_target < held_with_vision);
+    CHECK(legacy_target < pre_vision_target);
+
+    // With pre-vision baseline wired = 5176 MiB (1024 MiB lower than stale post-exit 6200 MiB):
+    // returned_ext = 1024 MiB drops effective wired+comp to 9976 MiB (<= 65%) and raises reclaimable to 3624 MiB,
+    // so host_room exceeds pre_vision_target; skip_refill_cushion=false still loses 256 MiB,
+    // while skip_refill_cushion=true restores exact pre_vision_target (0 MiB loss).
+    const bool skip_cushion = metal_elastic_vision_skip_cushion_calc(
+        old_ext, new_ext, /*is_small_ram_tier=*/true, /*vision_return=*/true,
+        stale_vm.valid, stale_vm.pressure_level, stale_vm.swap_used_bytes);
+    CHECK(skip_cushion);
+    const size_t returned_ext = metal_elastic_vision_return_bytes_calc(
+        old_ext, new_ext, /*is_small_ram_tier=*/true, /*vision_return=*/true,
+        stale_vm.valid, stale_vm.pressure_level, stale_vm.swap_used_bytes,
+        /*has_pre_vision_vm=*/true, pre_wired, stale_vm.wired_bytes);
+    CHECK(returned_ext == old_ext);
+    const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+        MetalPendingFreeSnapshot{}, returned_ext, /*pageable_freed_bytes=*/0, 1200 * MiB, stale_vm);
+    const auto avail_credited = metal_avail_with_pending_free_calc(
+        1200 * MiB, total_16g, total_16g, stale_vm, /*use_small_ram_vm=*/true, snap);
+    CHECK(avail_credited.has_value());
+    const size_t credited_host_total = size_t(*avail_credited) + held_with_vision;
+    const size_t credited_host_room =
+        credited_host_total > base_host_res ? credited_host_total - base_host_res : 0;
+    CHECK(credited_host_room >= pre_vision_target);
+    const size_t credited_with_cushion = metal_apply_refill_cushion_calc(
+        std::min(pre_vision_target, credited_host_room), held_with_vision, SIZE_MAX, false, /*skip=*/false);
+    CHECK(credited_with_cushion == pre_vision_target - kMetalRefillCushionBytes);
+    const size_t restored_target = metal_apply_refill_cushion_calc(
+        std::min(pre_vision_target, credited_host_room), held_with_vision, SIZE_MAX, false, skip_cushion);
+    CHECK(restored_target == pre_vision_target);
+}
+
 }  // namespace
 
 int main() {
@@ -1114,6 +1269,7 @@ int main() {
     test_end_read_reclaim_policy();
     test_end_read_swap_reclaim_policy();
     test_dq_store_release_tier_gate();
+    test_elastic_vision_return_and_refill_cushion();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

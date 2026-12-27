@@ -571,7 +571,8 @@ private:
                    const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr,
                    const float* qg_sub = nullptr, void* q8_sub = nullptr, bool* gated_done = nullptr,
                    bool* overflow_out = nullptr,
-                   const std::function<void(bool do_submit)>* after_claim = nullptr);
+                   const std::function<void(bool do_submit)>* after_claim = nullptr,
+                   int* used_bypass_out = nullptr);
     /// A recorded step's K/V rows into the ring and the pinned mirror, from the device's position
     void store_hk(CacheSlot& S, int n);
     void hk_init_state();

@@ -689,6 +689,7 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
                     untouched = S.apply_vision_defaults({**mac_cfg, "vision": dict(mac_cfg["vision"])})
                     self.assertNotIn("elastic", untouched["vision"])
                     self.assertNotIn("elastic_release_after_encode", untouched["vision"])
+                    self.assertNotIn("fast_warmup", untouched["vision"])
 
             # <= 24 GiB Macs (16 GiB, 24 GiB) auto-enable elastic + immediate post-encode release,
             # including with --batch 2 and --kv-grow, without injecting vram_elastic or --vram-reserve-mib.
@@ -704,6 +705,7 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
                     applied = S.apply_vision_defaults({**mac_cfg, "args": list(mac_cfg["args"]), "vision": dict(mac_cfg["vision"])})
                     self.assertIs(applied["vision"]["elastic"], True)
                     self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+                    self.assertIs(applied["vision"]["fast_warmup"], True)
                     self.assertNotIn("vram_elastic", applied)
                     self.assertEqual(applied["args"], mac_cfg["args"])
 
@@ -713,18 +715,33 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
                     })
                     self.assertIs(opt_out_elastic["vision"]["elastic"], False)
                     self.assertNotIn("elastic_release_after_encode", opt_out_elastic["vision"])
+                    self.assertNotIn("fast_warmup", opt_out_elastic["vision"])
 
                     explicit_elastic = S.apply_vision_defaults({
                         **mac_cfg, "vision": {**mac_cfg["vision"], "elastic": True},
                     })
                     self.assertIs(explicit_elastic["vision"]["elastic"], True)
                     self.assertNotIn("elastic_release_after_encode", explicit_elastic["vision"])
+                    self.assertNotIn("fast_warmup", explicit_elastic["vision"])
 
                     opt_out_release = S.apply_vision_defaults({
                         **mac_cfg, "vision": {**mac_cfg["vision"], "elastic_release_after_encode": False},
                     })
                     self.assertIs(opt_out_release["vision"]["elastic"], True)
                     self.assertIs(opt_out_release["vision"]["elastic_release_after_encode"], False)
+                    self.assertIs(opt_out_release["vision"]["fast_warmup"], True)
+
+                    opt_out_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": False},
+                    })
+                    self.assertIs(opt_out_fw["vision"]["elastic"], True)
+                    self.assertIs(opt_out_fw["vision"]["fast_warmup"], False)
+
+                    opt_none_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": None},
+                    })
+                    self.assertIs(opt_none_fw["vision"]["elastic"], True)
+                    self.assertIsNone(opt_none_fw["vision"]["fast_warmup"])
 
                     # Non-metal backends, cuda_device, CPU reader, and non-strata-vision exe stay False.
                     self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "backend": "cuda"}))
@@ -1569,6 +1586,187 @@ class ElasticReleaseAfterEncode(unittest.TestCase):
         self.assertEqual(msgs2[1]["content"][0]["type"], "image")
         self.assertEqual(msgs2[1]["content"][1], {"type": "text", "text": "[image omitted: corrupt tool image]"})
         self.assertEqual(msgs2[1]["content"][2]["type"], "image")
+
+    def test_release_after_encode_waits_for_old_proc_exit(self):
+        import subprocess
+
+        # Case A: old_proc.poll() is None after unload(), wait(timeout=2.0) reaps it -> vram(0) called.
+        class _ReapingProc:
+            def __init__(self):
+                self.rc = None
+                self.waits = []
+
+            def poll(self):
+                return self.rc
+
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                self.rc = 0
+                return 0
+
+        for was_alive in (True, False):
+            with self.subTest(case="reaped", was_alive=was_alive):
+                svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+                proc = _ReapingProc()
+                vis.up = was_alive
+                vis.proc = proc
+                svc.vision_held = True
+                orig_unload = vis.unload
+
+                def clear_proc_unload():
+                    vis.proc = None
+                    orig_unload()
+
+                vis.unload = clear_proc_unload
+                svc._vision_release_after_encode()
+                self.assertEqual(proc.waits, [2.0])
+                self.assertEqual(eng.calls, [0])
+                self.assertFalse(svc.vision_held)
+                self.assertIsNone(svc._vision_stuck_proc)
+
+        # Case B: wait(timeout=2.0) raises TimeoutExpired (or poll() stays None) -> vram NOT called,
+        # vision_held stays True, _vision_idle_down() returns "busy" until stuck proc exits.
+        class _StuckProc:
+            def __init__(self, raise_timeout):
+                self.raise_timeout = raise_timeout
+                self.rc = None
+                self.waits = []
+
+            def poll(self):
+                return self.rc
+
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                if self.raise_timeout:
+                    raise subprocess.TimeoutExpired(cmd="strata-vision", timeout=timeout)
+                return None
+
+        for raise_timeout in (True, False):
+            with self.subTest(case="stuck", raise_timeout=raise_timeout):
+                svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+                proc = _StuckProc(raise_timeout)
+                vis.up = True
+                vis.proc = proc
+                svc.vision_held = True
+                orig_unload = vis.unload
+
+                def clear_proc_unload():
+                    vis.proc = None
+                    orig_unload()
+
+                vis.unload = clear_proc_unload
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    svc._vision_release_after_encode()
+                self.assertEqual(proc.waits, [2.0])
+                self.assertEqual(eng.calls, [])
+                self.assertTrue(svc.vision_held)
+                self.assertIs(svc._vision_stuck_proc, proc)
+                self.assertIn("deferring VRAM restore", out.getvalue())
+                self.assertNotIn("released the image encoder after encoding", out.getvalue())
+
+                # Subsequent _vision_idle_down() must NOT bypass deferral while stuck proc is still alive.
+                self.assertEqual(svc._vision_idle_down(), "busy")
+                self.assertEqual(eng.calls, [])
+                self.assertTrue(svc.vision_held)
+                self.assertIs(svc._vision_stuck_proc, proc)
+
+                # Once the stuck proc exits, _vision_idle_down() clears it and restores VRAM.
+                proc.rc = 0
+                self.assertEqual(svc._vision_idle_down(), "down")
+                self.assertEqual(eng.calls, [0])
+                self.assertFalse(svc.vision_held)
+                self.assertIsNone(svc._vision_stuck_proc)
+
+        # Case C: old_proc is None or fake without poll() -> existing immediate restore preserved.
+        class _NoPollProc:
+            pass
+
+        for proc_val in (None, _NoPollProc()):
+            with self.subTest(case="compat", proc=type(proc_val).__name__):
+                svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+                vis.up = True
+                vis.proc = proc_val
+                svc.vision_held = True
+                svc._vision_release_after_encode()
+                self.assertEqual(eng.calls, [0])
+                self.assertFalse(svc.vision_held)
+
+    def test_restore_vision_vram_gates_protocol_token_on_info_capability(self):
+        # Without INFO vram_vision_return, calls engine.vram(reserve) with no vision_return kwarg.
+        svc, eng, _, _ = self._make_recording(release_after_encode=True)
+        seen = []
+
+        def legacy_vram(reserve_mib, timeout=120.0, device=None):
+            seen.append((reserve_mib, None))
+            return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000}
+
+        eng.vram = legacy_vram
+        eng.info = {"vram_elastic": 1}
+        svc._restore_vision_vram()
+        self.assertEqual(seen, [(0, None)])
+
+        # With INFO vram_vision_return=1, passes vision_return=True.
+        seen.clear()
+
+        def modern_vram(reserve_mib, timeout=120.0, device=None, vision_return=False):
+            seen.append((reserve_mib, vision_return))
+            return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000}
+
+        eng.vram = modern_vram
+        eng.info = {"vram_elastic": 1, "vram_vision_return": 1}
+        svc._restore_vision_vram()
+        self.assertEqual(seen, [(0, True)])
+
+        # With INFO vram_vision_return=0, omits vision_return kwarg.
+        seen.clear()
+        eng.vram = legacy_vram
+        eng.info = {"vram_elastic": 1, "vram_vision_return": 0}
+        svc._restore_vision_vram()
+        self.assertEqual(seen, [(0, None)])
+
+    def test_start_gpu_reader_retries_once_without_fast_warmup_on_unknown_arg(self):
+        v = Vision({"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True,
+                    "elastic": True, "fast_warmup": True}, lazy=True)
+        v.spawn = (["/e/strata-vision", "--fast-warmup", "--mmproj", "m"], None, None)
+        v.gpu_spawn = v.spawn
+        attempts = []
+
+        def fake_start_reader():
+            attempts.append(list(v.spawn[0]))
+            if "--fast-warmup" in v.spawn[0]:
+                raise RuntimeError("unknown argument --fast-warmup")
+            return "ready"
+
+        v._start_reader = fake_start_reader
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = v._start_gpu_reader()
+        self.assertEqual(res, "ready")
+        self.assertEqual(attempts, [
+            ["/e/strata-vision", "--fast-warmup", "--mmproj", "m"],
+            ["/e/strata-vision", "--mmproj", "m"],
+        ])
+        self.assertNotIn("--fast-warmup", v.spawn[0])
+        self.assertNotIn("--fast-warmup", v.gpu_spawn[0])
+        self.assertFalse(v.on_cpu)
+        self.assertIn("retrying GPU start without it", out.getvalue())
+
+        # Second unknown error (without --fast-warmup) is not retried endlessly.
+        v2 = Vision({"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True,
+                     "elastic": True, "fast_warmup": True}, lazy=True)
+        v2.spawn = (["/e/strata-vision", "--fast-warmup", "--mmproj", "m"], None, None)
+        v2.gpu_spawn = v2.spawn
+        v2_attempts = []
+
+        def always_fail():
+            v2_attempts.append(list(v2.spawn[0]))
+            raise RuntimeError("unknown argument --fast-warmup")
+
+        v2._start_reader = always_fail
+        with self.assertRaisesRegex(RuntimeError, "unknown argument --fast-warmup"):
+            v2._start_gpu_reader()
+        self.assertEqual(len(v2_attempts), 2)
 
     def test_idle_down_logs_deferred_post_encode_release_on_retry(self):
         svc, eng, vis, _ = self._make_recording(release_after_encode=True)
