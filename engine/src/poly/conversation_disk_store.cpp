@@ -1528,23 +1528,35 @@ void DiskConversationStore::run_read_workers(int n_threads,
         return;
     }
 
+    int active = 0;
     {
         std::lock_guard<std::mutex> lk(read_pool_.mu);
         if (!read_pool_.started && !read_pool_.stop) {
-            read_pool_.started = true;
             read_pool_.workers.reserve((size_t) (kReaders - 1));
-            for (int tid = 1; tid < kReaders; ++tid) {
-                read_pool_.workers.emplace_back([this, tid] { reader_worker(tid); });
+            for (int tid = (int) read_pool_.workers.size() + 1; tid < kReaders; ++tid) {
+                try {
+                    read_pool_.workers.emplace_back([this, tid] { reader_worker(tid); });
+                } catch (...) {
+                    break;
+                }
+            }
+            if ((int) read_pool_.workers.size() == kReaders - 1) {
+                read_pool_.started = true;
             }
         }
+        active = std::min<int>(n_threads - 1, (int) read_pool_.workers.size());
+    }
+    if (active <= 0) {
+        work(0, *read_pool_.bufs[0]);
+        return;
     }
 
     std::function<void(int)> thunk = [&](int tid) { work(tid, *read_pool_.bufs[(size_t) tid]); };
     {
         std::lock_guard<std::mutex> lk(read_pool_.mu);
         read_pool_.task = &thunk;
-        read_pool_.active_workers = n_threads - 1;
-        read_pool_.remaining_workers = n_threads - 1;
+        read_pool_.active_workers = active;
+        read_pool_.remaining_workers = active;
         ++read_pool_.generation;
     }
     read_pool_.cv_work.notify_all();
@@ -1628,6 +1640,24 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
             p.bytes = f.bytes;
             p.mtime = f.mtime;
             p.is_block = (nk == NameKind::kBlock);
+            p.is_split_kv_idx = false;
+            if (p.is_block && f.bytes >= kDiskAlign) {
+                ReadFileGuard brf(path);
+                Header bh{};
+                std::vector<Section> btab;
+                std::vector<uint64_t> bhashes;
+                std::string bwhy;
+                if (brf.ok() && read_index(brf.fd, f.bytes, bh, btab, bhashes, bwhy) &&
+                    bh.identity == opts_.identity && bh.file_kind == kBlockFile) {
+                    bool has_kv = false, has_idx = false, has_rows = false;
+                    for (const Section& s : btab) {
+                        if (s.kind == kSecBlockKvInterleaved) has_kv = true;
+                        else if (s.kind == kSecBlockIdxF16) has_idx = true;
+                        else if (s.kind == kSecBlockRows) has_rows = true;
+                    }
+                    p.is_split_kv_idx = (has_kv && has_idx && !has_rows);
+                }
+            }
             continue;
         }
         auto e = std::make_unique<Entry>();
@@ -1729,13 +1759,15 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
 
     stop_ = false;
     stop_requested_.store(false, std::memory_order_release);
+    std::vector<std::shared_ptr<Job>> deferred_drop;
     {
         std::lock_guard<std::mutex> lk(mu_);
         lease_ctrl_ = std::make_shared<LeaseControl>();
         lease_ctrl_->store = this;
         gc_locked(opts_.orphan_age_s);
-        evict_locked();
+        evict_locked(&deferred_drop);
     }
+    deferred_drop.clear();
     open_.store(true, std::memory_order_release);
     thread_ = std::thread([this] { writer_loop(); });
     return true;
@@ -1801,6 +1833,15 @@ bool DiskConversationStore::has_block(uint64_t content_key) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = parts_.find(name);
     return it != parts_.end() && it->second.bytes > 0;
+}
+
+bool DiskConversationStore::has_block_format(uint64_t content_key, bool want_split) const {
+    if (!open_.load(std::memory_order_acquire) || content_key == 0) return false;
+    const std::string name = part_name(opts_.identity, 'b', content_key);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = parts_.find(name);
+    return it != parts_.end() && it->second.bytes > 0 && it->second.is_block &&
+           it->second.is_split_kv_idx == want_split;
 }
 
 bool DiskConversationStore::has_state(uint64_t content_key) const {
@@ -2008,16 +2049,23 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
             }
             out.tokens.assign(src.tokens.begin(), src.tokens.begin() + (std::ptrdiff_t) P);
             out.prompt_tokens = std::min(src.prompt_tokens, P);
-            if (cut.root_cp >= 0 && !load_opts.skip_root_cp) {
+            if (cut.root_cp >= 0) {
                 const auto& rcp = src.checkpoints[kept_idx[(size_t) cut.root_cp]];
-                DiskRestoredCheckpoint rc;
-                rc.pos = rcp.pos;
-                rc.is_root = true;
-                if (!read_queued_cp(rcp, rc.state, rc.prefix_key, rc.content_key)) {
-                    if (error.empty()) error = "conversation disk store: failed reading queued root state";
-                    return false;
+                if (load_opts.skip_root_cp) {
+                    if (rcp.existing_key != 0 && rcp.pos > 0 && (size_t) rcp.pos <= src.tokens.size()) {
+                        const uint64_t rpfx = disk_prefix_key(src.tokens.data(), (size_t) rcp.pos, opts_.identity);
+                        out.skipped_root = DiskRootStateRef{rcp.pos, rpfx, rcp.existing_key};
+                    }
+                } else {
+                    DiskRestoredCheckpoint rc;
+                    rc.pos = rcp.pos;
+                    rc.is_root = true;
+                    if (!read_queued_cp(rcp, rc.state, rc.prefix_key, rc.content_key)) {
+                        if (error.empty()) error = "conversation disk store: failed reading queued root state";
+                        return false;
+                    }
+                    out.checkpoints.push_back(std::move(rc));
                 }
-                out.checkpoints.push_back(std::move(rc));
             }
             if (cut.live_cp >= 0) {
                 DiskRestoredCheckpoint mc;
@@ -2111,14 +2159,17 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
                             existing_split_ok = false;
                             break;
                         }
-                        qe.layer_stride = load_opts.kv_layer_stride > 0
-                                              ? load_opts.kv_layer_stride
-                                              : (int64_t) (kDiskBlockCells * qe.kv_sec->meta[1]);
-                        if (qe.layer_stride <= 0 ||
-                            (uint64_t) qe.kv_sec->meta[0] * (uint64_t) qe.layer_stride != qe.kv_sec->bytes) {
+                        uint64_t file_lstride = 0, expect_total = 0;
+                        if (!mul_u64((uint64_t) kDiskBlockCells, (uint64_t) qe.kv_sec->meta[1], file_lstride) ||
+                            !mul_u64((uint64_t) qe.kv_sec->meta[0], file_lstride, expect_total) ||
+                            file_lstride == 0 ||
+                            file_lstride > (uint64_t) std::numeric_limits<int64_t>::max() ||
+                            (load_opts.kv_layer_stride > 0 && file_lstride != (uint64_t) load_opts.kv_layer_stride) ||
+                            expect_total != qe.kv_sec->bytes) {
                             existing_split_ok = false;
                             break;
                         }
+                        qe.layer_stride = (int64_t) file_lstride;
                         qex.push_back(std::move(qe));
                     }
                     if (existing_split_ok) {
@@ -2134,7 +2185,7 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
                                 qlease->reading_names.reserve(qex.size());
                                 for (auto& qe : qex) {
                                     ++reading_[qe.name];
-                                    qlease->reading_names.push_back(qe.name);
+                                    qlease->reading_names.push_back(std::move(qe.name));
                                     qlease->fds.push_back(std::move(qe.rf));
                                 }
                             }
@@ -2479,20 +2530,23 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
             if (!can_direct_mount || !kv_s || !idx_s ||
                 (load_opts.expect_kv_block_bytes > 0 && kv_s->bytes != load_opts.expect_kv_block_bytes) ||
                 (load_opts.expect_idx_block_bytes > 0 && idx_s->bytes != load_opts.expect_idx_block_bytes) ||
-                kv_s->meta[0] <= 0 || kv_s->meta[1] <= 0) {
+                head.block_cells <= 0 || kv_s->meta[0] <= 0 || kv_s->meta[1] <= 0) {
                 can_direct_mount = false;
                 break;
             }
-            const int64_t lstride = load_opts.kv_layer_stride > 0
-                                        ? load_opts.kv_layer_stride
-                                        : (int64_t) (head.block_cells * kv_s->meta[1]);
-            if (lstride <= 0 || (uint64_t) kv_s->meta[0] * (uint64_t) lstride != kv_s->bytes) {
+            uint64_t file_lstride = 0, expect_total = 0;
+            if (!mul_u64((uint64_t) head.block_cells, (uint64_t) kv_s->meta[1], file_lstride) ||
+                !mul_u64((uint64_t) kv_s->meta[0], file_lstride, expect_total) ||
+                file_lstride == 0 ||
+                file_lstride > (uint64_t) std::numeric_limits<int64_t>::max() ||
+                (load_opts.kv_layer_stride > 0 && file_lstride != (uint64_t) load_opts.kv_layer_stride) ||
+                expect_total != kv_s->bytes) {
                 can_direct_mount = false;
                 break;
             }
             kv_secs[(size_t) b] = kv_s;
             idx_secs[(size_t) b] = idx_s;
-            kv_layer_strides[(size_t) b] = lstride;
+            kv_layer_strides[(size_t) b] = (int64_t) file_lstride;
         }
 
         if (can_direct_mount) {
@@ -2677,7 +2731,17 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
 
     out.tokens.assign(all_ids.begin(), all_ids.begin() + (std::ptrdiff_t) P);
     out.prompt_tokens = std::min(prompt_tokens, P);
-    if (load_root_cp) out.checkpoints.push_back(std::move(root_cp));
+    if (load_root_cp) {
+        out.checkpoints.push_back(std::move(root_cp));
+    } else if (cut.root_cp >= 0 && load_opts.skip_root_cp && (size_t) cut.root_cp < checks.size() &&
+               (size_t) cut.root_cp < check_keys.size()) {
+        const int64_t rpos = checks[(size_t) cut.root_cp];
+        const uint64_t rkey = check_keys[(size_t) cut.root_cp];
+        if (rpos > 0 && (size_t) rpos <= all_ids.size() && rkey != 0) {
+            const uint64_t rpfx = disk_prefix_key(all_ids.data(), (size_t) rpos, opts_.identity);
+            out.skipped_root = DiskRootStateRef{rpos, rpfx, rkey};
+        }
+    }
     if (cut.live_cp >= 0) {
         DiskRestoredCheckpoint mc;
         mc.pos = P;
@@ -2750,14 +2814,15 @@ DiskConversationStore::Entry& DiskConversationStore::place_locked(std::unique_pt
     return *entries_.back();
 }
 
-void DiskConversationStore::supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file) {
+void DiskConversationStore::supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file,
+                                             std::vector<std::shared_ptr<Job>>* deferred_drop) {
     std::partition(superseded.begin(), superseded.end(), [&](const Entry* old) { return old->key == e.key; });
     for (const Entry* old : superseded) {
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].get() == old) {
                 const bool same = old->key == e.key;
                 if (!same) ++stats_.dropped;
-                drop_locked(i, same && own_file);
+                drop_locked(i, same && own_file, deferred_drop);
                 break;
             }
         }
@@ -2771,7 +2836,8 @@ void DiskConversationStore::release_locked(const std::vector<std::string>& refs)
     }
 }
 
-void DiskConversationStore::drop_locked(size_t index, bool keep_file) {
+void DiskConversationStore::drop_locked(size_t index, bool keep_file,
+                                        std::vector<std::shared_ptr<Job>>* deferred_drop) {
     ++revision_;
     Entry& e = *entries_[index];
     if (e.job) {
@@ -2782,8 +2848,10 @@ void DiskConversationStore::drop_locked(size_t index, bool keep_file) {
             queue_detached_disk_bytes_ -= (*it)->detached_temp_disk_bytes;
             release_locked((*it)->pre_held);
             (*it)->pre_held.clear();
+            if (deferred_drop) deferred_drop->push_back(std::move(*it));
             queue_.erase(it);
         }
+        if (deferred_drop && e.job) deferred_drop->push_back(std::move(e.job));
     } else {
         if (!keep_file) {
             if (reading_.count(e.name)) unlinked_.push_back(e.name);
@@ -2797,27 +2865,30 @@ void DiskConversationStore::drop_locked(size_t index, bool keep_file) {
 void DiskConversationStore::drop_read(const std::string& name, uint64_t entry_id, const std::string& bad_part,
                                       std::string& error) {
     if (!bad_part.empty()) error += " (" + bad_part + ")";
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!bad_part.empty()) {
-        if (!reading_.count(bad_part)) remove_file_native(opts_.dir + "/" + bad_part);
-        parts_.erase(bad_part);
-    }
-    bool dropped_self = false;
-    for (size_t i = 0; i < entries_.size();) {
-        const Entry& e = *entries_[i];
-        const bool is_self = e.name == name && e.id == entry_id && !e.job;
-        const bool uses_bad =
-            !bad_part.empty() && !e.job && std::find(e.refs.begin(), e.refs.end(), bad_part) != e.refs.end();
-        if (is_self || uses_bad) {
-            dropped_self = dropped_self || is_self;
-            drop_locked(i);
-            ++stats_.dropped;
-            continue;
+    std::vector<std::shared_ptr<Job>> deferred_drop;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!bad_part.empty()) {
+            if (!reading_.count(bad_part)) remove_file_native(opts_.dir + "/" + bad_part);
+            parts_.erase(bad_part);
         }
-        ++i;
+        bool dropped_self = false;
+        for (size_t i = 0; i < entries_.size();) {
+            const Entry& e = *entries_[i];
+            const bool is_self = e.name == name && e.id == entry_id && !e.job;
+            const bool uses_bad =
+                !bad_part.empty() && !e.job && std::find(e.refs.begin(), e.refs.end(), bad_part) != e.refs.end();
+            if (is_self || uses_bad) {
+                dropped_self = dropped_self || is_self;
+                drop_locked(i, false, &deferred_drop);
+                ++stats_.dropped;
+                continue;
+            }
+            ++i;
+        }
+        if (!dropped_self) ++stats_.dropped;
+        gc_locked(0);
     }
-    if (!dropped_self) ++stats_.dropped;
-    gc_locked(0);
 }
 
 void DiskConversationStore::unlink_unread_locked() {
@@ -2851,7 +2922,7 @@ void DiskConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
-void DiskConversationStore::evict_locked() {
+void DiskConversationStore::evict_locked(std::vector<std::shared_ptr<Job>>* deferred_drop) {
     auto total = [&]() -> uint64_t {
         uint64_t t = 0;
         for (const auto& e : entries_) {
@@ -2875,7 +2946,7 @@ void DiskConversationStore::evict_locked() {
             }
         }
         if (victim == SIZE_MAX) break;
-        drop_locked(victim);
+        drop_locked(victim, false, deferred_drop);
         gc_locked(0);
         ++stats_.evicted;
         have = total();
@@ -2960,6 +3031,8 @@ bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_
     job->ram_bytes = ram_bytes;
     job->detached_temp_disk_bytes = detached_bytes;
 
+    // Destroy any superseded queued Job (which may hold a DiskMountedLease!) strictly AFTER unlocking mu_.
+    std::vector<std::shared_ptr<Job>> deferred_drop;
     std::unique_lock<std::mutex> lk(mu_);
     const uint64_t queued = queue_bytes_ + writing_bytes_;
     if (!disk_queue_takes(queued, ram_bytes, queue_cap)) {
@@ -2970,15 +3043,18 @@ bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_
         return false;
     }
 
-    // Verify & pin any existing_key blocks and checkpoint states before queueing so GC/eviction cannot remove them while queued.
+    // Verify & pin any existing_key blocks (with exact legacy vs split format match!) and checkpoint states
+    // before queueing so GC/eviction cannot remove them while queued and formats can never be mixed.
+    const bool want_split = snap.kv_block_bytes > 0 && snap.idx_block_bytes > 0;
     std::vector<std::string> pinned;
     for (const auto& blk : snap.blocks) {
         if (blk.existing_key == 0) continue;
         const std::string bname = part_name(opts_.identity, 'b', blk.existing_key);
         auto it = parts_.find(bname);
-        if (it == parts_.end() || it->second.bytes == 0) {
+        if (it == parts_.end() || it->second.bytes == 0 || !it->second.is_block ||
+            it->second.is_split_kv_idx != want_split) {
             release_locked(pinned);
-            return false;  // caller will re-capture missing block
+            return false;  // caller will re-capture missing or format-mismatched block
         }
         ++it->second.refs;
         pinned.push_back(bname);
@@ -3002,11 +3078,12 @@ bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_
 
     auto fresh = make_entry(job->snap, key, name, est_bytes);
     entries_.reserve(entries_.size() + 1);
+    deferred_drop.reserve(queue_.size() * 2 + 2);
     // While queued, only drop a duplicate still-queued job of the exact same key; on-disk entries stay
     // intact until writer_loop() atomically renames and publishes the new manifest (Basalt 166e4f38 / 17009310).
     for (size_t i = 0; i < entries_.size();) {
         if (entries_[i]->mine && entries_[i]->job && entries_[i]->key == key) {
-            drop_locked(i, true);
+            drop_locked(i, true, &deferred_drop);
         } else {
             ++i;
         }
@@ -3050,7 +3127,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     }
 
     // Helper: write a content-addressed part file (block or state), deduplicating if already present.
-    auto write_part = [&](char kind, Srcs& srcs, Header h, uint64_t& out_key) -> bool {
+    auto write_part = [&](char kind, Srcs& srcs, Header h, uint64_t& out_key, bool is_split_block) -> bool {
         if (pause_check) pause_check();
         number_hashes(srcs);
         std::vector<uint64_t> hashes;
@@ -3075,6 +3152,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
             p.refs = 1;
             p.mtime = unix_time_now();
             p.is_block = (kind == 'b');
+            p.is_split_kv_idx = (kind == 'b' && is_split_block);
         }
         h.identity = opts_.identity;
         h.key = out_key;
@@ -3112,7 +3190,10 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
         whole += file_bytes;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            parts_[name].bytes = file_bytes;
+            PartFile& p = parts_[name];
+            p.bytes = file_bytes;
+            p.is_block = (kind == 'b');
+            p.is_split_kv_idx = (kind == 'b' && is_split_block);
             if (kind == 'b') ++stats_.blocks_written;
             else ++stats_.states_written;
         }
@@ -3120,6 +3201,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     };
 
     // 1. Write (or deduplicate) 4096-cell KV block files.
+    const bool want_split = snap.kv_block_bytes > 0 && snap.idx_block_bytes > 0;
     job.block_keys.clear();
     job.block_keys.reserve(snap.blocks.size());
     for (const auto& blk : snap.blocks) {
@@ -3127,8 +3209,9 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
             const std::string bname = part_name(opts_.identity, 'b', blk.existing_key);
             std::lock_guard<std::mutex> lk(mu_);
             auto it = parts_.find(bname);
-            if (it == parts_.end() || it->second.bytes == 0) {
-                error = "referenced existing block missing";
+            if (it == parts_.end() || it->second.bytes == 0 || !it->second.is_block ||
+                it->second.is_split_kv_idx != want_split) {
+                error = "referenced existing block missing or format mismatch";
                 return false;
             }
             ++it->second.refs;
@@ -3139,7 +3222,8 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
             continue;
         }
         Srcs srcs;
-        if (blk.is_split_kv_idx()) {
+        const bool blk_split = blk.is_split_kv_idx();
+        if (blk_split) {
             Section& kv_sec = add_sec(srcs, kSecBlockKvInterleaved, 0, blk.kv_data.size, blk.kv_data, 0);
             kv_sec.meta[0] = (int64_t) snap.kv_cold_layers;
             kv_sec.meta[1] = (int64_t) snap.kv_cold_row_stride;
@@ -3154,7 +3238,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
         h.block_cells = kDiskBlockCells;
         h.position = blk.block_index;
         uint64_t bkey = 0;
-        if (!write_part('b', srcs, h, bkey)) return false;
+        if (!write_part('b', srcs, h, bkey, blk_split)) return false;
         job.block_keys.push_back(bkey);
     }
 
@@ -3186,7 +3270,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
         h.prefix_key = disk_prefix_key(snap.tokens.data(), (size_t) cp.pos, opts_.identity);
         h.position = cp.pos;
         uint64_t skey = 0;
-        if (!write_part('s', srcs, h, skey)) return false;
+        if (!write_part('s', srcs, h, skey, false)) return false;
         job.check_keys.push_back(skey);
     }
 
@@ -3306,6 +3390,9 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
         }
     };
 
+    // Destroy any superseded queued Job (which may hold a DiskMountedLease!) strictly AFTER releasing all locks.
+    std::vector<std::shared_ptr<Job>> deferred_drop;
+
     uint64_t rev0 = 0;
     std::unique_lock<std::timed_mutex> wl(write_mu_, std::defer_lock);
     {
@@ -3379,6 +3466,7 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
     if (ok) {
         superseded = superseded_locked(*fresh);
         entries_.reserve(entries_.size() + 1);
+        deferred_drop.reserve((superseded.size() + entries_.size()) * 2 + 2);
 
         // Strict fits()-before-evict (Basalt 17009310): verify exact on-disk size fits budget BEFORE rename/eviction!
         std::vector<std::string> uniq = job.held;
@@ -3417,8 +3505,8 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
         queue_said_.store(false, std::memory_order_relaxed);
         stats_.whole_bytes += whole;
         try {
-            supersede_locked(superseded, e, true);
-            evict_locked();
+            supersede_locked(superseded, e, true, &deferred_drop);
+            evict_locked(&deferred_drop);
         } catch (const std::bad_alloc&) {
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
@@ -3428,6 +3516,9 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
     return ok;
 } catch (const std::bad_alloc&) {
     error = "conversation disk store: allocation failed";
+    return false;
+} catch (const std::exception& ex) {
+    error = std::string("conversation disk store: ") + ex.what();
     return false;
 }
 
@@ -3488,6 +3579,7 @@ void DiskConversationStore::writer_loop() {
             if (!ok) why = why2.empty() ? "cannot verify staged async manifest" : why2;
         }
 
+        std::vector<std::shared_ptr<Job>> deferred_drop;
         {
             std::unique_lock<std::shared_mutex> pub_lk(publish_mu_);
             std::unique_lock<std::mutex> lk(mu_);
@@ -3545,6 +3637,7 @@ void DiskConversationStore::writer_loop() {
                             ok = false;
                             why = "on-disk files exceed disk budget";
                         }
+                        deferred_drop.reserve((superseded.size() + entries_.size()) * 2 + 2);
                     } catch (const std::bad_alloc&) {
                         ok = false;
                         why = "allocation failed preparing async publish";
@@ -3575,7 +3668,7 @@ void DiskConversationStore::writer_loop() {
                     queue_said_.store(false, std::memory_order_relaxed);
                     stats_.whole_bytes += whole;
                     try {
-                        supersede_locked(superseded, *mine, true);
+                        supersede_locked(superseded, *mine, true, &deferred_drop);
                     } catch (const std::bad_alloc&) {
                     }
                 } else {
@@ -3587,11 +3680,12 @@ void DiskConversationStore::writer_loop() {
                 }
             }
             if (queue_.empty()) gc_locked(0);
-            evict_locked();
+            evict_locked(&deferred_drop);
             unlink_unread_locked();
         }
 
-        // Release detached snapshot RAM and detached temp FDs BEFORE waking flush() callers!
+        // Release detached snapshot RAM, detached temp FDs, and any superseded Jobs/leases BEFORE waking flush()!
+        deferred_drop.clear();
         job.reset();
 
         {

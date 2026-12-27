@@ -17907,7 +17907,7 @@ void Qwen4::refresh_disk_kv_direct_mount() {
               kv_cold_fd_ >= 0 &&
               kv_cold_layout_.interleaved &&
               !basinkv_on() &&
-              !split_ && !next_ && !pass_ &&
+              !split_ && !next_ && !Engine::pass_ && !loop_on() && opt_.batch == 0 && !kv_staged_ &&
               idx_pool_fp16() &&
               idx_dim_ > 0 &&
               n_kv_cold_layers_ > 0 &&
@@ -17966,7 +17966,8 @@ void Qwen4::truncate_mounted_kv_for_pos(int64_t pos) {
     mounted_kv_rows_ = new_mounted_rows;
     for (CacheSlot& S : slots_) {
         if (S.kv_cold_layer < 0) continue;
-        S.kv_cold_written_hi = std::min(S.kv_cold_written_hi, clamped_pos);
+        // Never lower kv_cold_written_hi: kv_cold_fd_ is not truncated here, so kv_cold_zero_rows() still needs
+        // the true high-water mark of materialized rows in kv_cold_fd_. Only bump when partial rows were copied in.
         if (clamped_pos > new_mounted_rows) S.kv_cold_written_hi = std::max(S.kv_cold_written_hi, clamped_pos);
         if (S.kv_dirty_lo >= clamped_pos) S.kv_dirty_lo = S.kv_dirty_hi = 0;
         else if (S.kv_dirty_hi > clamped_pos) S.kv_dirty_hi = clamped_pos;
@@ -18337,7 +18338,7 @@ struct MetalAgainGuard {
 }   // namespace
 
 bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
-    if (!metal_hk_flat_prefill_enabled() || metal_hk_flat_prefill_active_) return false;
+    if (!metal_hk_flat_prefill_enabled() || metal_hk_flat_prefill_active_ || mounted_kv_rows_ > 0) return false;
     MetalHkFlatPrefillEligibilityInput in{};
     in.env_enabled = true;
     in.metal_balanced = opt_.metal_balanced;
@@ -25538,11 +25539,9 @@ bool Qwen4::any_compact_idx_slot() const noexcept {
 std::string Qwen4::row_format_tag() const {
     if (!basinkv_on()) {
         const std::string nt = next_ ? next_->row_format_tag() : std::string{};
-        std::string tag = any_compact_idx_slot()
-                              ? ((nt.empty() || nt == "cidx1") ? std::string("cidx1") : (std::string("cidx1:") + nt))
-                              : nt;
-        if (supports_disk_kv_direct_mount()) tag += ":dm1_kvi_if16";
-        return tag;
+        if (any_compact_idx_slot())
+            return (nt.empty() || nt == "cidx1") ? std::string("cidx1") : (std::string("cidx1:") + nt);
+        return nt;
     }
     const BasinKvPool* pool = basinkv_of(0);
     const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
@@ -26855,28 +26854,36 @@ void Qwen4::load_disk_idx_block(int64_t block_index, const uint8_t* src) {
 
 bool Qwen4::read_disk_kv_block(int64_t block_index, uint64_t off, uint8_t* dst, uint64_t len) const {
 #if defined(STRATA_GPU_METAL)
-    if (!disk_kv_direct_mount_active_ || block_index < 0 || !dst) return false;
+    if (!disk_kv_direct_mount_active_ || metal_hk_flat_prefill_active_ || block_index < 0 || !dst ||
+        opt_.max_context < 4096 || block_index > (opt_.max_context - 4096) / 4096) {
+        return false;
+    }
     const uint64_t row_stride = kv_cold_layout_.row_stride;
     const uint64_t layer_blk_bytes = 4096ull * row_stride;
     const uint64_t total_bytes = (uint64_t) n_kv_cold_layers_ * layer_blk_bytes;
     if (off > total_bytes || len > total_bytes - off) return false;
     const int64_t row0 = block_index * 4096;
+    if (row0 + 4096 > opt_.max_context) return false;
     const bool is_mounted = (row0 < mounted_kv_rows_);
     const MountedKvBlock* mb = is_mounted ? &mounted_kv_blocks_[(size_t) block_index] : nullptr;
-    while (len > 0) {
-        const int layer = (int) (off / layer_blk_bytes);
-        const uint64_t in_layer = off % layer_blk_bytes;
-        const uint64_t chunk = std::min(len, layer_blk_bytes - in_layer);
-        if (mb) {
-            const int64_t foff = mb->base_offset + (int64_t) layer * mb->layer_stride + (int64_t) in_layer;
-            pread_fd_all(mb->fd, dst, (size_t) chunk, foff, "read_disk_kv_block_mounted");
-        } else {
-            const int64_t foff = kv_cold_layout_.row_offset(layer, row0) + (int64_t) in_layer;
-            kv_cold_pread(dst, (size_t) chunk, foff);
+    try {
+        while (len > 0) {
+            const int layer = (int) (off / layer_blk_bytes);
+            const uint64_t in_layer = off % layer_blk_bytes;
+            const uint64_t chunk = std::min(len, layer_blk_bytes - in_layer);
+            if (mb) {
+                const int64_t foff = mb->base_offset + (int64_t) layer * mb->layer_stride + (int64_t) in_layer;
+                pread_fd_all(mb->fd, dst, (size_t) chunk, foff, "read_disk_kv_block_mounted");
+            } else {
+                const int64_t foff = kv_cold_layout_.row_offset(layer, row0) + (int64_t) in_layer;
+                kv_cold_pread(dst, (size_t) chunk, foff);
+            }
+            off += chunk;
+            dst += chunk;
+            len -= chunk;
         }
-        off += chunk;
-        dst += chunk;
-        len -= chunk;
+    } catch (const std::exception&) {
+        return false;
     }
     return true;
 #else
@@ -26899,7 +26906,7 @@ void Qwen4::sync_disk_kv_cold() {
 DiskKvColdDetach Qwen4::detach_kv_cold_for_disk_park(int64_t end) {
     DiskKvColdDetach out;
 #if defined(STRATA_GPU_METAL)
-    if (!disk_kv_direct_mount_active_ || kv_cold_fd_ < 0) return out;
+    if (!disk_kv_direct_mount_active_ || metal_hk_flat_prefill_active_ || kv_cold_fd_ < 0) return out;
     sync_st("detach_kv_cold_for_disk_park");
     kv_cold_flush_all(/*already_synced=*/true);
     auto det = std::make_shared<KvColdDetached>();
@@ -26910,24 +26917,26 @@ DiskKvColdDetach Qwen4::detach_kv_cold_for_disk_park(int64_t end) {
     det->approx_bytes =
         (uint64_t) mutable_rows * (uint64_t) n_kv_cold_layers_ * (uint64_t) kv_cold_layout_.row_stride;
     const int saved_layers = n_kv_cold_layers_;
+    const bool saved_dirty_fsync = kv_cold_dirty_fsync_;
     kv_cold_fd_ = -1;
     kv_cold_dirty_fsync_ = false;
     out.prev_mounted = std::move(mounted_kv_blocks_);
     mounted_kv_blocks_.clear();
     mounted_kv_rows_ = 0;
-    for (CacheSlot& S : slots_) {
-        if (S.kv_cold_layer < 0) continue;
-        S.kv_dirty_lo = S.kv_dirty_hi = 0;
-        S.kv_cold_written_hi = 0;
-    }
     try {
         kv_cold_open(saved_layers, /*quiet=*/true);
     } catch (...) {
         kv_cold_fd_ = det->fd;
         det->fd = -1;
+        kv_cold_dirty_fsync_ = saved_dirty_fsync;
         mounted_kv_blocks_ = std::move(out.prev_mounted);
         mounted_kv_rows_ = (int64_t) mounted_kv_blocks_.size() * 4096;
         throw;
+    }
+    for (CacheSlot& S : slots_) {
+        if (S.kv_cold_layer < 0) continue;
+        S.kv_dirty_lo = S.kv_dirty_hi = 0;
+        S.kv_cold_written_hi = 0;
     }
     out.detached = std::move(det);
 #else
@@ -26944,10 +26953,6 @@ void Qwen4::mount_kv_cold_blocks(std::vector<MountedKvBlock> blocks) {
     }
     mounted_kv_blocks_ = std::move(blocks);
     mounted_kv_rows_ = (int64_t) mounted_kv_blocks_.size() * 4096;
-    for (CacheSlot& S : slots_) {
-        if (S.kv_cold_layer < 0) continue;
-        S.kv_cold_written_hi = std::max(S.kv_cold_written_hi, mounted_kv_rows_);
-    }
 #else
     (void) blocks;
 #endif

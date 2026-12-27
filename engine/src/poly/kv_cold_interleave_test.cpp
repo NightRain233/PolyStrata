@@ -1118,14 +1118,14 @@ void test_miss_run_split_block_mod() {
     };
     std::vector<KvColdMissRun> runs;
 
-    // Default split_block_mod=0 coalesces across 1023->1024 and 2047->2048.
-    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*max_span_blocks=*/32, /*max_gap_blocks=*/3, runs, 0);
+    // Default split_block_mod=0 coalesces across 1023->1024 and 2047->2048 (8 * 2048 = 16 KiB VM page).
+    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 0);
     CHECK(runs.size() == 2);
     CHECK(runs[0].start == 0 && runs[0].len == 6);  // 1020..1027 coalesced across 1024
     CHECK(runs[1].start == 6 && runs[1].len == 3);  // 2046..2048 coalesced across 2048
 
     // split_block_mod=1024 splits strictly at every 1024-block boundary while still coalescing inside each bucket.
-    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*max_span_blocks=*/32, /*max_gap_blocks=*/3, runs, 1024);
+    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 1024);
     CHECK(runs.size() == 4);
     CHECK(runs[0].start == 0 && runs[0].len == 3);  // [1020, 1022, 1023] in bucket 0
     CHECK(runs[1].start == 3 && runs[1].len == 3);  // [1024, 1025, 1027] in bucket 1
@@ -1139,11 +1139,11 @@ void test_miss_run_split_block_mod() {
         CHECK(b_first / 1024 == b_last / 1024);
     }
 
-    // Gap-only straddle across boundary (1022 -> 1025, gap=2 <= max_gap=3) MUST also split!
+    // Gap-only straddle across boundary (1022 -> 1025, gap=2 blocks within VM page) MUST also split!
     const std::vector<KvColdMissItem> gap_straddle = {{1022, 0}, {1025, 1}};
-    build_kv_cold_miss_runs(gap_straddle.data(), 2, 32, 3, runs, 0);
+    build_kv_cold_miss_runs(gap_straddle.data(), 2, /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 0);
     CHECK(runs.size() == 1 && runs[0].len == 2);
-    build_kv_cold_miss_runs(gap_straddle.data(), 2, 32, 3, runs, 1024);
+    build_kv_cold_miss_runs(gap_straddle.data(), 2, /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 1024);
     CHECK(runs.size() == 2 && runs[0].start == 0 && runs[0].len == 1 && runs[1].start == 1 && runs[1].len == 1);
 }
 

@@ -1378,6 +1378,333 @@ void test_split_section_direct_mount_and_lease() {
     st.close();
     remove_dir(dir);
 }
+
+// 15. Mixed-format block guard: split vs legacy existing_key blocks are strictly rejected without deleting valid files.
+void test_mixed_format_block_rejection() {
+    const std::string dir = make_temp_dir("mixed_fmt");
+    constexpr int kLayers = 2;
+    constexpr size_t kRowStride = 16;
+    constexpr size_t kKvBlkBytes = (size_t) kLayers * (size_t) kDiskBlockCells * kRowStride;
+    constexpr size_t kIdxBlkBytes = 1024 * 8;
+    constexpr size_t kRowBytes = 64;
+    constexpr size_t kStateBytes = 4096;
+
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0x51A7B10C00001234ull;
+    opts.budget_bytes = 64ull << 20;
+    opts.space_floor_bytes = 0;
+
+    auto make_split_snap = [&](const std::vector<int32_t>& ids, const std::vector<int64_t>& cps) {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t nb = n / kDiskBlockCells;
+        DiskConversationSnapshot snap;
+        snap.tokens = ids;
+        snap.prompt_tokens = n;
+        snap.row_bytes = kRowBytes;
+        snap.state_bytes = kStateBytes;
+        snap.kv_block_bytes = kKvBlkBytes;
+        snap.idx_block_bytes = kIdxBlkBytes;
+        snap.kv_cold_layers = kLayers;
+        snap.kv_cold_row_stride = kRowStride;
+        for (size_t i = 0; i < cps.size(); ++i) {
+            snap.checkpoints.push_back(
+                {cps[i], i == 0, DiskByteSource::from_vector(synth_state(ids, cps[i], kStateBytes)), 0});
+        }
+        for (int64_t b = 0; b < nb; ++b) {
+            auto kv_v = std::make_shared<std::vector<uint8_t>>(kKvBlkBytes, (uint8_t) (0x30 + b));
+            auto idx_v = std::make_shared<std::vector<uint8_t>>(kIdxBlkBytes, (uint8_t) (0x70 + b));
+            DiskBlockSnapshot bsnap;
+            bsnap.block_index = b;
+            bsnap.kv_data = DiskByteSource::from_vector(kv_v);
+            bsnap.idx_data = DiskByteSource::from_vector(idx_v);
+            snap.blocks.push_back(std::move(bsnap));
+        }
+        return snap;
+    };
+
+    const auto ids_leg = make_tokens(301, 2 * (size_t) kDiskBlockCells);
+    const auto ids_spl = make_tokens(302, 2 * (size_t) kDiskBlockCells);
+    std::string err;
+    uint64_t leg_key0 = 0, spl_key0 = 0;
+
+    {
+        DiskConversationStore st;
+        check(st.open(opts, err), "mixed_fmt: open store");
+        check(st.write(build_snapshot(ids_leg, {4096, 8192}, kRowBytes, kStateBytes), err),
+              "mixed_fmt: write legacy conv");
+        check(st.write(make_split_snap(ids_spl, {4096, 8192}), err), "mixed_fmt: write split conv");
+
+        std::vector<DiskRestoredBlockMeta> leg_blks, spl_blks;
+        std::vector<DiskPublishedStateMeta> st_meta;
+        check(st.published_keys(ids_leg, leg_blks, st_meta) && leg_blks.size() == 2, "mixed_fmt: legacy keys");
+        check(st.published_keys(ids_spl, spl_blks, st_meta) && spl_blks.size() == 2, "mixed_fmt: split keys");
+        leg_key0 = leg_blks[0].content_key;
+        spl_key0 = spl_blks[0].content_key;
+
+        check(st.has_block_format(leg_key0, false) && !st.has_block_format(leg_key0, true),
+              "mixed_fmt: legacy block classified as non-split");
+        check(st.has_block_format(spl_key0, true) && !st.has_block_format(spl_key0, false),
+              "mixed_fmt: split block classified as split");
+        st.close();
+    }
+
+    // Reopen to verify open() classifies block formats from on-disk section tables!
+    DiskConversationStore st;
+    check(st.open(opts, err), "mixed_fmt: reopen store");
+    check(st.has_block_format(leg_key0, false) && !st.has_block_format(leg_key0, true),
+          "mixed_fmt: reopen preserved legacy block classification");
+    check(st.has_block_format(spl_key0, true) && !st.has_block_format(spl_key0, false),
+          "mixed_fmt: reopen preserved split block classification");
+
+    // 1) Split snapshot referencing legacy existing_key MUST be rejected by both put() and write()!
+    const auto ids_mix1 = concat(ids_leg, make_tokens(303, (size_t) kDiskBlockCells));
+    auto mix_split_put = make_split_snap(ids_mix1, {4096, 12288});
+    mix_split_put.blocks[0].existing_key = leg_key0;
+    mix_split_put.blocks[0].kv_data = {};
+    mix_split_put.blocks[0].idx_data = {};
+    check(!st.put(std::move(mix_split_put), 16ull << 20),
+          "mixed_fmt: put() rejects split snapshot referencing legacy block key");
+
+    auto mix_split_wr = make_split_snap(ids_mix1, {4096, 12288});
+    mix_split_wr.blocks[0].existing_key = leg_key0;
+    mix_split_wr.blocks[0].kv_data = {};
+    mix_split_wr.blocks[0].idx_data = {};
+    check(!st.write(mix_split_wr, err), "mixed_fmt: write() rejects split snapshot referencing legacy block key");
+
+    // 2) Legacy snapshot referencing split existing_key MUST be rejected by both put() and write()!
+    const auto ids_mix2 = concat(ids_spl, make_tokens(304, (size_t) kDiskBlockCells));
+    auto mix_leg_put = build_snapshot(ids_mix2, {4096, 12288}, kRowBytes, kStateBytes);
+    mix_leg_put.blocks[0].existing_key = spl_key0;
+    mix_leg_put.blocks[0].data = {};
+    check(!st.put(std::move(mix_leg_put), 16ull << 20),
+          "mixed_fmt: put() rejects legacy snapshot referencing split block key");
+
+    auto mix_leg_wr = build_snapshot(ids_mix2, {4096, 12288}, kRowBytes, kStateBytes);
+    mix_leg_wr.blocks[0].existing_key = spl_key0;
+    mix_leg_wr.blocks[0].data = {};
+    check(!st.write(mix_leg_wr, err), "mixed_fmt: write() rejects legacy snapshot referencing split block key");
+
+    // 3) Neither valid conversation nor its blocks were deleted!
+    check(st.holds_durable(ids_leg) && st.holds_durable(ids_spl) && st.has_block_format(leg_key0, false) &&
+              st.has_block_format(spl_key0, true),
+          "mixed_fmt: rejected mixed attempts left both valid legacy and split entries intact");
+
+    st.close();
+    remove_dir(dir);
+}
+
+// 16. drop_locked() lease self-deadlock regression: duplicate-key put() AND superseding write()
+//     dropping a queued Job holding the sole DiskMountedLease must never self-deadlock on mu_.
+void test_drop_locked_lease_no_deadlock() {
+    const std::string dir = make_temp_dir("lease_deadlock");
+    constexpr int kLayers = 2;
+    constexpr size_t kRowStride = 16;
+    constexpr size_t kKvBlkBytes = (size_t) kLayers * (size_t) kDiskBlockCells * kRowStride;
+    constexpr size_t kIdxBlkBytes = 1024 * 8;
+    constexpr size_t kRowBytes = 64;
+    constexpr size_t kStateBytes = 4096;
+
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0xD00D10CC55667788ull;
+    opts.budget_bytes = 600ull << 10;  // holds 1 split conv (~300 KiB); 2nd conv evicts 1st
+    opts.space_floor_bytes = 0;
+
+    auto make_split_snap_from_vec = [&](const std::vector<int32_t>& ids, const std::vector<int64_t>& cps) {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t nb = n / kDiskBlockCells;
+        DiskConversationSnapshot snap;
+        snap.tokens = ids;
+        snap.prompt_tokens = n;
+        snap.row_bytes = kRowBytes;
+        snap.state_bytes = kStateBytes;
+        snap.kv_block_bytes = kKvBlkBytes;
+        snap.idx_block_bytes = kIdxBlkBytes;
+        snap.kv_cold_layers = kLayers;
+        snap.kv_cold_row_stride = kRowStride;
+        for (size_t i = 0; i < cps.size(); ++i) {
+            snap.checkpoints.push_back(
+                {cps[i], i == 0, DiskByteSource::from_vector(synth_state(ids, cps[i], kStateBytes)), 0});
+        }
+        for (int64_t b = 0; b < nb; ++b) {
+            auto kv_v = std::make_shared<std::vector<uint8_t>>(kKvBlkBytes, (uint8_t) (0x11 + b));
+            auto idx_v = std::make_shared<std::vector<uint8_t>>(kIdxBlkBytes, (uint8_t) (0x22 + b));
+            DiskBlockSnapshot bsnap;
+            bsnap.block_index = b;
+            bsnap.kv_data = DiskByteSource::from_vector(kv_v);
+            bsnap.idx_data = DiskByteSource::from_vector(idx_v);
+            snap.blocks.push_back(std::move(bsnap));
+        }
+        return snap;
+    };
+
+    DiskConversationStore st;
+    std::string err;
+    check(st.open(opts, err), "lease_deadlock: open store");
+
+    DiskLoadOptions dm_opts;
+    dm_opts.skip_root_cp = true;
+    dm_opts.direct_mount_kv = true;
+    dm_opts.expect_kv_block_bytes = kKvBlkBytes;
+    dm_opts.expect_idx_block_bytes = kIdxBlkBytes;
+    dm_opts.kv_layer_stride = (int64_t) ((uint64_t) kDiskBlockCells * kRowStride);
+
+    // Helper: create a DiskMountedLease on an evicted split conversation so dropping the lease triggers GC!
+    auto mount_and_evict = [&](uint32_t seed_victim, uint32_t seed_evictor) -> std::vector<MountedKvBlock> {
+        const auto v_ids = make_tokens(seed_victim, 2 * (size_t) kDiskBlockCells);
+        check(st.write(make_split_snap_from_vec(v_ids, {4096, 8192}), err), "lease_deadlock: write victim");
+        const auto qv = concat(v_ids, make_tokens(seed_victim + 100, 4));
+        const DiskMatch mv = st.best(qv.data(), qv.size());
+        DiskRestoreResult rv;
+        check(st.load_streamed(
+                  mv, rv, [](int64_t, int64_t, int64_t, int64_t, const uint8_t*) { return true; }, err, dm_opts),
+              "lease_deadlock: direct-mount victim");
+        const auto ev_ids = make_tokens(seed_evictor, 2 * (size_t) kDiskBlockCells);
+        check(st.write(make_split_snap_from_vec(ev_ids, {4096, 8192}), err), "lease_deadlock: write evictor");
+        check(!st.holds(v_ids) && st.stats().block_files == 4,
+              "lease_deadlock: victim evicted while mounted lease pins its 2 orphaned block files");
+        return std::move(rv.mounted_blocks);
+    };
+
+    // Case (a): Duplicate-key put() dropping a queued Job holding the SOLE DiskMountedLease!
+    {
+        std::vector<MountedKvBlock> lease_blocks = mount_and_evict(401, 402);
+        const auto k_ids = make_tokens(403, 2 * (size_t) kDiskBlockCells);
+        auto snap1 = make_split_snap_from_vec(k_ids, {4096, 8192});
+        snap1.blocks[0].kv_data.owner = lease_blocks[0].lease;
+        snap1.blocks[0].direct_mount_source = lease_blocks[0];
+        lease_blocks.clear();  // snap1 now holds the SOLE reference to the DiskMountedLease!
+
+        DiskConversationStore::ScopedWritePause pause(&st);
+        check(st.put(std::move(snap1), 16ull << 20), "lease_deadlock (a): enqueue job1 holding sole lease");
+        // Duplicate-key put() drops job1 inside drop_locked() -> MUST NOT self-deadlock on mu_!
+        auto snap2 = make_split_snap_from_vec(k_ids, {4096, 8192});
+        check(st.put(std::move(snap2), 16ull << 20),
+              "lease_deadlock (a): duplicate-key put() dropped job1 without self-deadlock");
+    }
+    st.flush();
+    check(st.stats().block_files == 2,
+          "lease_deadlock (a): orphaned mounted block files cleanly GC'd after deferred lease drop");
+
+    // Case (b): Synchronous write() superseding a queued Job holding the SOLE DiskMountedLease!
+    {
+        std::vector<MountedKvBlock> lease_blocks = mount_and_evict(404, 405);
+        const auto x_ids = make_tokens(406, 2 * (size_t) kDiskBlockCells);
+        auto snap_q = make_split_snap_from_vec(x_ids, {4096, 8192});
+        snap_q.blocks[0].kv_data.owner = lease_blocks[0].lease;
+        snap_q.blocks[0].direct_mount_source = lease_blocks[0];
+        lease_blocks.clear();  // snap_q now holds the SOLE reference to the DiskMountedLease!
+
+        DiskConversationStore::ScopedWritePause pause(&st);
+        check(st.put(std::move(snap_q), 16ull << 20), "lease_deadlock (b): enqueue job holding sole lease");
+        // Synchronous write() of same key x_ids supersedes the queued job inside supersede_locked -> drop_locked()!
+        auto snap_sync = make_split_snap_from_vec(x_ids, {4096, 8192});
+        check(st.write(snap_sync, err),
+              "lease_deadlock (b): synchronous write() superseded queued job without self-deadlock");
+    }
+    st.flush();
+    check(st.stats().block_files == 2,
+          "lease_deadlock (b): orphaned mounted block files cleanly GC'd after sync supersede deferred drop");
+
+    st.close();
+    remove_dir(dir);
+}
+
+// 17. Split-section corrupt meta[1] / overflow validation rejected cleanly fail-closed without crash.
+void test_split_corrupt_meta_rejected() {
+    const std::string dir = make_temp_dir("corrupt_meta");
+    constexpr int kLayers = 2;
+    constexpr size_t kRowStride = 16;
+    constexpr size_t kKvBlkBytes = (size_t) kLayers * (size_t) kDiskBlockCells * kRowStride;
+    constexpr size_t kIdxBlkBytes = 1024 * 8;
+    constexpr size_t kRowBytes = 64;
+    constexpr size_t kStateBytes = 4096;
+
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0xBAD04E7A11223344ull;
+    opts.budget_bytes = 64ull << 20;
+    opts.space_floor_bytes = 0;
+
+    const auto ids = make_tokens(501, (size_t) kDiskBlockCells);
+    DiskConversationSnapshot snap;
+    snap.tokens = ids;
+    snap.prompt_tokens = (int64_t) ids.size();
+    snap.row_bytes = kRowBytes;
+    snap.state_bytes = kStateBytes;
+    snap.kv_block_bytes = kKvBlkBytes;
+    snap.idx_block_bytes = kIdxBlkBytes;
+    snap.kv_cold_layers = kLayers;
+    snap.kv_cold_row_stride = kRowStride;
+    snap.checkpoints.push_back({4096, true, DiskByteSource::from_vector(synth_state(ids, 4096, kStateBytes)), 0});
+    {
+        DiskBlockSnapshot bsnap;
+        bsnap.block_index = 0;
+        bsnap.kv_data = DiskByteSource::from_vector(std::make_shared<std::vector<uint8_t>>(kKvBlkBytes, 0x42));
+        bsnap.idx_data = DiskByteSource::from_vector(std::make_shared<std::vector<uint8_t>>(kIdxBlkBytes, 0x24));
+        snap.blocks.push_back(std::move(bsnap));
+    }
+
+    std::string err;
+    {
+        DiskConversationStore st;
+        check(st.open(opts, err), "corrupt_meta: open store");
+        check(st.write(snap, err), "corrupt_meta: write split conv");
+        st.close();
+    }
+
+    // Corrupt meta[1] (row_stride) in the block file's first Section record (at offset kDiskAlign + 40)
+    // to an overflowing huge int64_t, then recompute table_hash (Header offset 160) & header_hash (Header offset 176)
+    // so read_index() and compute_content_key() succeed and specifically exercise meta[1]/mul_u64 validation!
+    bool patched = false;
+    for (const auto& ent : fs::directory_iterator(fs::path(dir))) {
+        const std::string nm = ent.path().filename().string();
+        if (nm.find("-b") == std::string::npos || !nm.ends_with(".bcs")) continue;
+        std::vector<uint8_t> raw;
+        {
+            std::ifstream in(ent.path(), std::ios::binary);
+            raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        check(raw.size() >= kDiskAlign * 2, "corrupt_meta: block file has header + table");
+        // Section[0] starts at kDiskAlign; meta[0..3] starts at +32, so meta[1] is at +40.
+        const int64_t huge_stride = std::numeric_limits<int64_t>::max() / 2;
+        std::memcpy(raw.data() + kDiskAlign + 40, &huge_stride, sizeof huge_stride);
+        // Header layout: table_bytes at offset 136, table_hash at 160, header_hash at 176 (total sizeof(Header) = 184).
+        uint64_t table_bytes = 0;
+        std::memcpy(&table_bytes, raw.data() + 136, 8);
+        const uint64_t new_table_hash = disk_store_hash(raw.data() + kDiskAlign, (size_t) table_bytes, 11);
+        std::memcpy(raw.data() + 160, &new_table_hash, 8);
+        const uint64_t zero = 0;
+        std::memcpy(raw.data() + 176, &zero, 8);
+        const uint64_t new_header_hash = disk_store_hash(raw.data(), 184, 7);
+        std::memcpy(raw.data() + 176, &new_header_hash, 8);
+        std::ofstream out(ent.path(), std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize) raw.size());
+        patched = true;
+        break;
+    }
+    check(patched, "corrupt_meta: patched block file meta[1]");
+
+    DiskConversationStore st;
+    check(st.open(opts, err), "corrupt_meta: reopen store with patched block");
+    const auto q = concat(ids, make_tokens(502, 4));
+    const DiskMatch m = st.best(q.data(), q.size());
+    check(m.tokens == 4096, "corrupt_meta: matched conv before load");
+    DiskLoadOptions dm_opts;
+    dm_opts.direct_mount_kv = true;
+    dm_opts.expect_kv_block_bytes = kKvBlkBytes;
+    dm_opts.expect_idx_block_bytes = kIdxBlkBytes;
+    dm_opts.kv_layer_stride = (int64_t) ((uint64_t) kDiskBlockCells * kRowStride);
+    DiskRestoreResult res;
+    check(!st.load_streamed(
+              m, res, [](int64_t, int64_t, int64_t, int64_t, const uint8_t*) { return true; }, err, dm_opts),
+          "corrupt_meta: load_streamed rejected overflowing meta[1] cleanly without crash");
+    check(!st.holds(ids), "corrupt_meta: corrupt conversation dropped fail-closed");
+
+    st.close();
+    remove_dir(dir);
+}
 #endif
 
 }  // namespace
@@ -1396,6 +1723,9 @@ int main() {
     test_checkpoint_existing_key_dedup();
 #if !defined(_WIN32)
     test_split_section_direct_mount_and_lease();
+    test_mixed_format_block_rejection();
+    test_drop_locked_lease_no_deadlock();
+    test_split_corrupt_meta_rejected();
 #endif
     std::printf("conversation_disk_store_test: %d checks passed\n", g_checks);
     return 0;

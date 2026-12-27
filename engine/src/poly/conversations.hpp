@@ -1752,6 +1752,9 @@ public:
                 for (const DiskStateRef& ds : p.disk_states) {
                     if (ds.pos <= best_end) next.disk_states.push_back(ds);
                 }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (p.disk_root_ref && p.disk_root_ref->pos <= best_end) next.disk_root_ref = p.disk_root_ref;
+#endif
             }
         }
         // A promoted follower slot keeps origin_lineage == 0 so it never inherits parked marks/rows,
@@ -4574,6 +4577,9 @@ private:
         int64_t kv_cow_len = 0;         // immutable prefix rows held in kv_cow_id
         std::vector<std::pair<uint64_t, uint64_t>> disk_blocks;  // (prefix_key, content_key) of whole 4096-cell blocks on disk
         std::vector<DiskStateRef> disk_states;                   // (pos, prefix_key, content_key) of checkpoint states on disk
+#if STRATA_POLY_HAVE_DISK_STORE
+        std::optional<DiskRootStateRef> disk_root_ref;           // skipped root checkpoint on disk preserved across DM re-park
+#endif
         uint64_t stamp = 0;
         bool ephemeral = false;         // true for prefill_only resident="cache" warmups: never parked on switch
         int gpu_seq = -1;               // -1: RAM-parked or empty; 0..max_gpu_seqs_-1: live in engine on gpu_seq
@@ -6332,6 +6338,9 @@ private:
             std::remove_if(s.disk_states.begin(), s.disk_states.end(),
                            [at](const DiskStateRef& ds) { return ds.pos > at; }),
             s.disk_states.end());
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (s.disk_root_ref && s.disk_root_ref->pos > at) s.disk_root_ref.reset();
+#endif
     }
 
     bool is_shared_prefix_blob(const Blob* b) const {
@@ -8942,6 +8951,9 @@ private:
         for (const DiskStateRef& ds : a.disk_states) {
             if (ds.pos <= at) b.disk_states.push_back(ds);
         }
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (a.disk_root_ref && a.disk_root_ref->pos <= at) b.disk_root_ref = a.disk_root_ref;
+#endif
         move_slot_into(slots_[to], std::move(b));
         attach_gpu_to_slot(to, phys);
         cur_ = to;
@@ -9109,6 +9121,10 @@ private:
             h = disk_store_hash(&tlen, sizeof tlen, h);
             if (!tag.empty()) h = disk_store_hash(tag.data(), tag.size(), h);
         }
+        if (disk_kv_direct_mount_on()) {
+            static constexpr char kDmTag[] = ":dm1_kvi_if16";
+            h = disk_store_hash(kDmTag, sizeof(kDmTag) - 1, h);
+        }
         if constexpr (requires(const E& x) { x.checkpoint_dtype(); }) {
             const uint8_t dt = static_cast<uint8_t>(e_.checkpoint_dtype());
             h = disk_store_hash(&dt, sizeof dt, h);
@@ -9173,6 +9189,22 @@ private:
             }
         }
         return 0;
+    }
+
+    std::optional<DiskRootStateRef> usable_disk_root_ref(const Slot& s, const std::vector<int32_t>& cut_tokens,
+                                                         int64_t end, int64_t first_kept_mark_pos,
+                                                         bool allow_existing) const {
+        if (!allow_existing || !disk_ || !disk_->enabled() || !s.disk_root_ref) return std::nullopt;
+        const DiskRootStateRef& r = *s.disk_root_ref;
+        if (r.pos <= 0 || r.pos >= end || r.content_key == 0 || (size_t) r.pos > cut_tokens.size()) {
+            return std::nullopt;
+        }
+        if (first_kept_mark_pos > 0 && r.pos >= first_kept_mark_pos) return std::nullopt;
+        if (disk_prefix_key(cut_tokens.data(), (size_t) r.pos, disk_->identity()) != r.prefix_key) {
+            return std::nullopt;
+        }
+        if (!disk_->has_state(r.content_key)) return std::nullopt;
+        return r;
     }
 
     void sync_slot_disk_keys(Slot& s, const std::vector<int32_t>& cut_seq) {
@@ -9245,14 +9277,20 @@ private:
                 }
             }
         }
-        out.checkpoints.reserve(total_valid);
+        out.checkpoints.reserve(total_valid + 1);
+        const auto skipped_root =
+            usable_disk_root_ref(s, out.tokens, end, s.marks.front().pos, allow_existing && !has_required_early);
+        if (skipped_root) {
+            out.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+            used_existing = true;
+        }
         for (size_t i = 0; i < total_valid; ++i) {
             const bool is_root =
                 has_required_early
                     ? (i < tail_start &&
                        std::find(required_marks->begin(), required_marks->end(), s.marks[i].pos) !=
                            required_marks->end())
-                    : (i == 0);
+                    : (!skipped_root && i == 0);
             if (!is_root && i < tail_start) continue;
             const uint64_t cp_pfx = disk_prefix_key(out.tokens.data(), (size_t) s.marks[i].pos, disk_->identity());
             const uint64_t existing_skey = allow_existing ? find_disk_state_key(s, s.marks[i].pos, cp_pfx) : 0;
@@ -9278,15 +9316,21 @@ private:
                 const uint64_t pfx =
                     disk_prefix_key(out.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                 if (allow_existing && (size_t) b < s.disk_blocks.size() && s.disk_blocks[(size_t) b].first == pfx &&
-                    disk_->has_block(s.disk_blocks[(size_t) b].second)) {
-                    out.blocks.push_back({b, s.disk_blocks[(size_t) b].second, {}});
+                    disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/false)) {
+                    DiskBlockSnapshot bsnap;
+                    bsnap.block_index = b;
+                    bsnap.existing_key = s.disk_blocks[(size_t) b].second;
+                    out.blocks.push_back(std::move(bsnap));
                     used_existing = true;
                 } else {
                     const uint64_t expect_bytes = (uint64_t) kDiskBlockCells * rb;
                     if (r.flat_pinned) return false;
                     const uint8_t* p = r.blob ? r.blob->data() : nullptr;
                     if (!p || r.blob->bytes() != expect_bytes) return false;
-                    out.blocks.push_back({b, 0, DiskByteSource::from_raw(p, expect_bytes)});
+                    DiskBlockSnapshot bsnap;
+                    bsnap.block_index = b;
+                    bsnap.data = DiskByteSource::from_raw(p, expect_bytes);
+                    out.blocks.push_back(std::move(bsnap));
                 }
                 next_block_row += kDiskBlockCells;
             } else {
@@ -9589,7 +9633,8 @@ private:
 
         // Pre-flight size estimate BEFORE any GPU save_rows() DMA (fits-before-evict / zero wasted copies!).
         const auto align4k = [](uint64_t v) -> uint64_t { return (v + kDiskAlign - 1) / kDiskAlign * kDiskAlign; };
-        const size_t kept_cp_count = std::min<size_t>(s.marks.size(), (size_t) (1 + kDiskTurnStates));
+        const size_t raw_cp_count = s.marks.size() + (s.disk_root_ref ? 1u : 0u);
+        const size_t kept_cp_count = std::min<size_t>(raw_cp_count, (size_t) (1 + kDiskTurnStates));
 
         // Keep root + last kDiskTurnStates checkpoints (pos <= end).
         std::vector<size_t> keep_idx;
@@ -9656,8 +9701,14 @@ private:
                     snap.kv_cold_row_stride = cold_rstride;
 
                     uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) tail_n * rb;
+                    const int64_t first_kept_pos = keep_idx.empty() ? 0 : s.marks[keep_idx.front()].pos;
+                    const auto skipped_root =
+                        usable_disk_root_ref(s, snap.tokens, end, first_kept_pos, allow_existing);
+                    const size_t k_start =
+                        (skipped_root && keep_idx.size() > (size_t) kDiskTurnStates) ? 1u : 0u;
+                    if (skipped_root) used_existing = true;
                     std::vector<uint64_t> reuse_skeys(keep_idx.size(), 0);
-                    for (size_t k = 0; k < keep_idx.size(); ++k) {
+                    for (size_t k = k_start; k < keep_idx.size(); ++k) {
                         const int64_t cpos = s.marks[keep_idx[k]].pos;
                         if (allow_existing) {
                             const uint64_t cp_pfx =
@@ -9677,7 +9728,7 @@ private:
                             const uint64_t pfx = disk_prefix_key(
                                 snap.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                             if (s.disk_blocks[(size_t) b].first == pfx &&
-                                disk_->has_block(s.disk_blocks[(size_t) b].second)) {
+                                disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/true)) {
                                 reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
                                 used_existing = true;
                                 continue;
@@ -9703,12 +9754,15 @@ private:
                     }
                     snap.detached_temp_disk_bytes = detach_state.detached->approx_bytes;
 
-                    snap.checkpoints.reserve(keep_idx.size());
-                    for (size_t k = 0; k < keep_idx.size(); ++k) {
+                    snap.checkpoints.reserve(keep_idx.size() + (skipped_root ? 1u : 0u));
+                    if (skipped_root) {
+                        snap.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+                    }
+                    for (size_t k = k_start; k < keep_idx.size(); ++k) {
                         const size_t idx = keep_idx[k];
                         DiskCheckpointSnapshot cp;
                         cp.pos = s.marks[idx].pos;
-                        cp.is_root = (idx == 0);
+                        cp.is_root = (!skipped_root && idx == 0);
                         if (reuse_skeys[k] != 0) {
                             cp.existing_key = reuse_skeys[k];
                         } else {
@@ -9790,19 +9844,30 @@ private:
                     direct.idx_block_bytes = idx_blk_b;
                     direct.kv_cold_layers = (int32_t) cold_layers;
                     direct.kv_cold_row_stride = cold_rstride;
-                    direct.checkpoints.reserve(keep_idx.size());
-                    for (size_t idx : keep_idx) {
+                    direct.checkpoints.reserve(keep_idx.size() + 1);
+                    const int64_t first_kept_pos = keep_idx.empty() ? 0 : s.marks[keep_idx.front()].pos;
+                    const auto skipped_root =
+                        usable_disk_root_ref(s, direct.tokens, end, first_kept_pos, allow_existing);
+                    const size_t k_start =
+                        (skipped_root && keep_idx.size() > (size_t) kDiskTurnStates) ? 1u : 0u;
+                    if (skipped_root) {
+                        direct.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+                        used_existing = true;
+                    }
+                    for (size_t k = k_start; k < keep_idx.size(); ++k) {
+                        const size_t idx = keep_idx[k];
                         const int64_t cpos = s.marks[idx].pos;
                         const uint64_t cp_pfx =
                             disk_prefix_key(direct.tokens.data(), (size_t) cpos, disk_->identity());
                         const uint64_t existing_skey = allow_existing ? find_disk_state_key(s, cpos, cp_pfx) : 0;
+                        const bool is_root = (!skipped_root && idx == 0);
                         if (existing_skey != 0) {
-                            direct.checkpoints.push_back({cpos, idx == 0, {}, existing_skey});
+                            direct.checkpoints.push_back({cpos, is_root, {}, existing_skey});
                             used_existing = true;
                         } else {
                             const uint8_t* p = s.marks[idx].state ? s.marks[idx].state->data() : nullptr;
                             if (!p) return;
-                            direct.checkpoints.push_back({cpos, idx == 0, DiskByteSource::from_raw(p, sb), 0});
+                            direct.checkpoints.push_back({cpos, is_root, DiskByteSource::from_raw(p, sb), 0});
                         }
                     }
                     std::vector<uint64_t> reuse_keys((size_t) nb, 0);
@@ -9812,7 +9877,7 @@ private:
                             const uint64_t pfx = disk_prefix_key(
                                 direct.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                             if (s.disk_blocks[(size_t) b].first == pfx &&
-                                disk_->has_block(s.disk_blocks[(size_t) b].second)) {
+                                disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/true)) {
                                 reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
                                 used_existing = true;
                                 continue;
@@ -9959,7 +10024,8 @@ private:
                 if (allow_existing && (size_t) b < s.disk_blocks.size()) {
                     const uint64_t pfx =
                         disk_prefix_key(snap.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
-                    if (s.disk_blocks[(size_t) b].first == pfx && disk_->has_block(s.disk_blocks[(size_t) b].second)) {
+                    if (s.disk_blocks[(size_t) b].first == pfx &&
+                        disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/false)) {
                         reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
                         used_existing = true;
                         continue;
@@ -10069,7 +10135,8 @@ private:
                 if (allow_existing && (size_t) b < s.disk_blocks.size()) {
                     const uint64_t pfx =
                         disk_prefix_key(direct.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
-                    if (s.disk_blocks[(size_t) b].first == pfx && disk_->has_block(s.disk_blocks[(size_t) b].second)) {
+                    if (s.disk_blocks[(size_t) b].first == pfx &&
+                        disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/false)) {
                         reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
                         used_existing = true;
                         continue;
@@ -10178,8 +10245,14 @@ private:
             if (tokens[(size_t) i] < 0) return false;
 
         // If every row [0..end) and checkpoint at `end` are already in RAM, flush purely from RAM
-        // without touching `e_` (safe even when `e_.pos() < end`).
-        if (opt_slot != nullptr && !need_live_end_state && rows_cover_from_zero(*opt_slot, end)) {
+        // without touching `e_` (safe even when `e_.pos() < end`). When Direct-Mount is active and the
+        // live engine holds [0..end), prefer the split-section DM flush below so flushed blocks match
+        // direct-mount format instead of legacy kSecBlockRows.
+        bool can_use_live_dm = disk_kv_direct_mount_on();
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() < end) can_use_live_dm = false;
+        }
+        if (opt_slot != nullptr && !need_live_end_state && rows_cover_from_zero(*opt_slot, end) && !can_use_live_dm) {
             return flush_ram_slot_to_disk_store_locked(*opt_slot, (opt_slot_idx != SIZE_MAX) ? opt_slot_idx : cur_);
         }
 
@@ -10201,7 +10274,9 @@ private:
         const uint64_t qcap = disk_queue_cap();
 
         const auto align4k = [](uint64_t v) -> uint64_t { return (v + kDiskAlign - 1) / kDiskAlign * kDiskAlign; };
-        const size_t raw_cp_count = (opt_slot ? opt_slot->marks.size() : 0) + (need_live_end_state ? 1 : 0);
+        const size_t raw_cp_count =
+            (opt_slot ? (opt_slot->marks.size() + (opt_slot->disk_root_ref ? 1u : 0u)) : 0u) +
+            (need_live_end_state ? 1u : 0u);
         const size_t kept_cp_count = std::min<size_t>(std::max<size_t>(raw_cp_count, 1), (size_t) (1 + kDiskTurnStates));
         const bool use_dm_flush = disk_kv_direct_mount_on();
         uint64_t est_disk =
@@ -10256,12 +10331,22 @@ private:
             need_live_end_state && (flush_keep_idx.empty() || opt_slot->marks[flush_keep_idx.back()].pos < end);
 
         auto append_checkpoints = [&](DiskConversationSnapshot& snap, bool detach_blobs,
-                                      const std::vector<uint64_t>& reuse_skeys) -> bool {
+                                      const std::vector<uint64_t>& reuse_skeys,
+                                      const std::optional<DiskRootStateRef>& skipped_root = std::nullopt) -> bool {
+            const size_t i_start =
+                (skipped_root && opt_slot != nullptr &&
+                 flush_keep_idx.size() + (append_live_end_cp ? 1u : 0u) > (size_t) kDiskTurnStates)
+                    ? 1u
+                    : 0u;
+            if (skipped_root) {
+                snap.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+            }
             if (opt_slot != nullptr) {
-                for (size_t i = 0; i < flush_keep_idx.size(); ++i) {
+                for (size_t i = i_start; i < flush_keep_idx.size(); ++i) {
                     const Checkpoint& m = opt_slot->marks[flush_keep_idx[i]];
+                    const bool is_root = (!skipped_root && i == 0);
                     if (i < reuse_skeys.size() && reuse_skeys[i] != 0) {
-                        snap.checkpoints.push_back({m.pos, i == 0, {}, reuse_skeys[i]});
+                        snap.checkpoints.push_back({m.pos, is_root, {}, reuse_skeys[i]});
                         continue;
                     }
                     DiskByteSource bs;
@@ -10271,7 +10356,7 @@ private:
                         bs = DiskByteSource::from_raw(m.state->data(), sb);
                     }
                     if (!bs.read) return false;
-                    snap.checkpoints.push_back({m.pos, i == 0, std::move(bs), 0});
+                    snap.checkpoints.push_back({m.pos, is_root, std::move(bs), 0});
                 }
             }
             if (append_live_end_cp) {
@@ -10293,6 +10378,12 @@ private:
                 for (int pass = 0; pass < 2; ++pass) {
                     const bool allow_existing = (pass == 0);
                     bool used_existing = false;
+                    const int64_t first_kept_pos =
+                        (opt_slot && !flush_keep_idx.empty()) ? opt_slot->marks[flush_keep_idx.front()].pos : end;
+                    const auto skipped_root =
+                        opt_slot ? usable_disk_root_ref(*opt_slot, cut_tokens, end, first_kept_pos, allow_existing)
+                                 : std::nullopt;
+                    if (skipped_root) used_existing = true;
                     std::vector<uint64_t> reuse_skeys(flush_keep_idx.size(), 0);
                     for (size_t i = 0; i < flush_keep_idx.size(); ++i) {
                         if (allow_existing && opt_slot) {
@@ -10313,7 +10404,7 @@ private:
                             const uint64_t pfx = disk_prefix_key(
                                 cut_tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                             if (opt_slot->disk_blocks[(size_t) b].first == pfx &&
-                                disk_->has_block(opt_slot->disk_blocks[(size_t) b].second)) {
+                                disk_->has_block_format(opt_slot->disk_blocks[(size_t) b].second, /*want_split=*/true)) {
                                 reuse_keys[(size_t) b] = opt_slot->disk_blocks[(size_t) b].second;
                                 used_existing = true;
                                 continue;
@@ -10330,7 +10421,7 @@ private:
                     direct.idx_block_bytes = idx_blk_b;
                     direct.kv_cold_layers = (int32_t) cold_layers;
                     direct.kv_cold_row_stride = cold_rstride;
-                    if (!append_checkpoints(direct, /*detach_blobs=*/false, reuse_skeys)) return false;
+                    if (!append_checkpoints(direct, /*detach_blobs=*/false, reuse_skeys, skipped_root)) return false;
 
                     auto idx_stage =
                         std::make_shared<DiskHostBuffer>(need_full_block_stage ? idx_blk_b : 0, false);
@@ -10429,7 +10520,7 @@ private:
                     const uint64_t pfx =
                         disk_prefix_key(cut_tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                     if (opt_slot->disk_blocks[(size_t) b].first == pfx &&
-                        disk_->has_block(opt_slot->disk_blocks[(size_t) b].second)) {
+                        disk_->has_block_format(opt_slot->disk_blocks[(size_t) b].second, /*want_split=*/false)) {
                         reuse_keys[(size_t) b] = opt_slot->disk_blocks[(size_t) b].second;
                         used_existing = true;
                         continue;
@@ -10509,7 +10600,7 @@ private:
                     const uint64_t pfx =
                         disk_prefix_key(cut_tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                     if (opt_slot->disk_blocks[(size_t) b].first == pfx &&
-                        disk_->has_block(opt_slot->disk_blocks[(size_t) b].second)) {
+                        disk_->has_block_format(opt_slot->disk_blocks[(size_t) b].second, /*want_split=*/false)) {
                         reuse_keys[(size_t) b] = opt_slot->disk_blocks[(size_t) b].second;
                         used_existing = true;
                         continue;
@@ -10694,6 +10785,11 @@ private:
                 if (cp.content_key != 0 && has_mark(in, cp.pos)) {
                     in.disk_states.push_back({cp.pos, cp.prefix_key, cp.content_key});
                 }
+            }
+            if (res.skipped_root && res.skipped_root->content_key != 0) {
+                in.disk_root_ref = res.skipped_root;
+                in.disk_states.push_back(
+                    {res.skipped_root->pos, res.skipped_root->prefix_key, res.skipped_root->content_key});
             }
         }
         for (const auto& blk : res.blocks) {
