@@ -1624,13 +1624,18 @@ struct QsaSegRowMap {
 
 /// Compact device-indirect per-step metadata uploaded once via cudaMemcpyAsync before whole-step CUDA Graph
 /// capture/replay (STRATA_POLY_CUDA_INDIRECT_GRAPH=1), removing rseq[]/rsnap_slot[]/counts[] from wkey.
+/// Always passed by device pointer (never by value) so wide R=65..256 batches stay within kernel arg budgets.
 struct Q4StepIndirectMeta {
-    QsaSegRowMap row_map;                        ///< 64 B: row r -> seq slot id (at offset 0 for direct QsaSegRowMap*)
-    int32_t n_gdn_segs = 0;                      ///< 4 B: contiguous seq segments (1..kQsaSegMaxRows)
-    uint8_t gdn_first[kQsaSegMaxRows] = {};      ///< 64 B: starting row index of segment sg
-    uint8_t gdn_rows[kQsaSegMaxRows] = {};       ///< 64 B: row count m of segment sg
-    float*  gdn_state_base[kQsaSegMaxRows] = {}; ///< 512 B: seq_state(s, state_)
-    float*  gdn_snap_base[kQsaSegMaxRows] = {};  ///< 512 B: rows_of_[first].snap (or nullptr)
+    static constexpr int kMaxRows = 256;
+    static constexpr int kMaxSegs = 256;
+    static constexpr int kRowChunks = 4;
+    QsaSegRowMap row_map;                     ///< 64 B: rows 0..63 (offset 0 preserved for direct QsaSegRowMap*)
+    int32_t  n_gdn_segs = 0;                  ///< contiguous seq segments (1..kMaxSegs)
+    uint16_t gdn_first[kMaxSegs] = {};        ///< starting row index (0..255, uint16_t avoids uint8_t wrap)
+    uint8_t  gdn_rows[kMaxSegs] = {};         ///< row count m of segment sg
+    float*   gdn_state_base[kMaxSegs] = {};   ///< seq_state(s, state_)
+    float*   gdn_snap_base[kMaxSegs] = {};    ///< rows_of_[first].snap (or nullptr)
+    QsaSegRowMap row_chunks[kRowChunks] = {}; ///< 4 x 64 B: row_chunks[c].slot[r] = seq for row (64*c + r)
 };
 
 /// Multi-sequence descriptor for fused GDN decode across concurrent batch slots (1 or 2 rows per seq + optional snap).
@@ -1817,7 +1822,7 @@ void q4_gather_batch_df2_taps(const float* step_taps, float* dst_taps, const Q4T
 
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// Device-indirect fused multi-sequence GDN decode (reads segment layout, state bases, and snap bases from `d_meta`).
-/// Launches with static `grid.y = total_rows` (CUDA Graph capturable for up to kQsaSegMaxRows segments).
+/// Launches with static `grid.y = total_rows` (CUDA Graph capturable for up to Q4StepIndirectMeta::kMaxSegs segments).
 void q4_gdn_decode_fused_seqs_indirect(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                        const Q4StepIndirectMeta* d_meta, ptrdiff_t past_off, ptrdiff_t state_off,
                                        float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
@@ -1833,8 +1838,8 @@ void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* be
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                                           float eps, void* stream, bool state_bf16 = false);
 
-/// Device-indirect multi-sequence PLE dilated causal conv1d + SiLU + residual add (supports up to kQsaSegMaxRows
-/// segments and optional FP32 snapshots via `d_meta`).
+/// Device-indirect multi-sequence PLE dilated causal conv1d + SiLU + residual add (supports up to
+/// Q4StepIndirectMeta::kMaxSegs segments and optional FP32 snapshots via `d_meta`).
 void q4_ple_conv_res_seqs_indirect(const float* conv_in, const float* gated, const float* w_conv,
                                    const Q4StepIndirectMeta* d_meta, ptrdiff_t hist_off,
                                    float* hidden, int channels, int conv_k, int dil, int total_rows, void* stream);

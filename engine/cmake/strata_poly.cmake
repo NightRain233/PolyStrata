@@ -1481,6 +1481,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME qwen4_gr_planes_mma_test COMMAND qwen4_gr_planes_mma_test)
     set_tests_properties(qwen4_gr_planes_mma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    # Opt-in CUDA R=128/256 batch width & 1-pass wide Q8/GR/indirect-meta GPU parity + CUDA Graph test
+    add_executable(poly_cuda_step_rmax_test src/poly/cuda_step_rmax_test.cu)
+    target_include_directories(poly_cuda_step_rmax_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                ${_strata_gpu_include_directories})
+    target_link_libraries(poly_cuda_step_rmax_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                           ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_cuda_step_rmax_test COMMAND poly_cuda_step_rmax_test)
+    set_tests_properties(poly_cuda_step_rmax_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     add_executable(dense_q8_requant_test src/poly/dense_q8_requant_test.cu)
     target_include_directories(dense_q8_requant_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly

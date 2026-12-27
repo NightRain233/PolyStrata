@@ -14504,8 +14504,8 @@ void q4_gdn_decode_fused_seqs_indirect(const float* qkv_gate, const float* beta_
                                        float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                                        float eps, void* stream, bool state_bf16) {
     if (total_rows <= 0) return;
-    if (s_dim != 128 || total_rows > kQsaSegMaxRows || !d_meta)
-        throw std::invalid_argument("q4_gdn_decode_fused_seqs_indirect: requires s_dim == 128, rows <= 64, non-null d_meta");
+    if (s_dim != 128 || total_rows > Q4StepIndirectMeta::kMaxRows || !d_meta)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs_indirect: requires s_dim == 128, rows <= 256, non-null d_meta");
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -14542,8 +14542,8 @@ void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* be
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                                           float eps, void* stream, bool state_bf16) {
     if (total_rows <= 0) return;
-    if (s_dim != 128 || total_rows > kQsaSegMaxRows || !d_meta)
-        throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro_indirect: requires s_dim == 128, rows <= 64, non-null d_meta");
+    if (s_dim != 128 || total_rows > Q4StepIndirectMeta::kMaxRows || !d_meta)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro_indirect: requires s_dim == 128, rows <= 256, non-null d_meta");
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -14577,7 +14577,7 @@ void q4_ple_conv_res_seqs_indirect(const float* conv_in, const float* gated, con
                                    const Q4StepIndirectMeta* d_meta, ptrdiff_t hist_off,
                                    float* hidden, int channels, int conv_k, int dil, int total_rows, void* stream) {
     if (total_rows <= 0 || channels <= 0) return;
-    if (total_rows > kQsaSegMaxRows || !d_meta)
+    if (total_rows > Q4StepIndirectMeta::kMaxRows || !d_meta)
         throw std::invalid_argument("q4_ple_conv_res_seqs_indirect: invalid total_rows or null d_meta");
     const int hlen = (conv_k - 1) * dil;
     if (hlen <= 0 || hlen > 16)
@@ -14592,7 +14592,7 @@ void q4_ple_conv_res_segs_ro_indirect(const float* conv_in, const float* gated, 
                                       float* ro_in, float* hidden, int channels, int conv_k, int dil,
                                       int total_rows, void* stream) {
     if (total_rows <= 0 || channels <= 0) return;
-    if (total_rows > kQsaSegMaxRows || !d_meta)
+    if (total_rows > Q4StepIndirectMeta::kMaxRows || !d_meta)
         throw std::invalid_argument("q4_ple_conv_res_segs_ro_indirect: invalid total_rows or null d_meta");
     const int hlen = (conv_k - 1) * dil;
     if (hlen <= 0 || hlen > 16)
@@ -14605,7 +14605,7 @@ void q4_ple_conv_res_segs_ro_indirect(const float* conv_in, const float* gated, 
 void q4_scatter_draft_h_indirect(const float* src, const Q4StepIndirectMeta* d_meta, ptrdiff_t hn_off,
                                  size_t dh, int total_rows, void* stream) {
     if (total_rows <= 0 || dh == 0) return;
-    if (total_rows > kQsaSegMaxRows || !src || !d_meta)
+    if (total_rows > Q4StepIndirectMeta::kMaxRows || !src || !d_meta)
         throw std::invalid_argument("q4_scatter_draft_h_indirect: invalid args");
     q4_scatter_draft_h_indirect_kernel<<<dim3(grid_div(dh, 256), (unsigned) total_rows), 256, 0, cs(stream)>>>(
         src, d_meta, hn_off, dh);

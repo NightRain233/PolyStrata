@@ -1445,6 +1445,8 @@ public:
     static bool metal_step_r64_enabled() noexcept;
     /// Whether Metal concurrent batch step_windows() R=65..256 unlock is active (STRATA_METAL_STEP_R256=1, >= 96 GiB RAM).
     static bool metal_step_r256_enabled() noexcept;
+    /// Opt-in CUDA wide step() row ceiling (STRATA_POLY_CUDA_STEP_RMAX, default 64 / OFF -> 0 B extra VRAM).
+    int cuda_step_rmax_limit() const noexcept { return poly::cuda_step_rmax_limit(); }
     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
     PolyEngineAbiLayout core_abi_layout() const noexcept;
     /// True on CUDA GPUs with compute capability < 8.0 (e.g. Turing sm_75, which lack SM80+ Tensor-Core
