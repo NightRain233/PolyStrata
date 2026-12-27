@@ -1,5 +1,5 @@
 #pragma once
-// Host-facing Metal TileQ8_0_K8 / TileQ6K_N8 load-time repack & registry helpers (Metal builds only).
+// Host-facing Metal TileQ8_0_K8 / TileQ6K_N8 / TileQ*K_N16 load-time repack & registry helpers (Metal builds only).
 #include <cstddef>
 #include <cstdint>
 
@@ -11,7 +11,16 @@ enum class PlanarPackFormat : uint8_t {
     None = 0,
     Q8_0_K8 = 2,
     Q6_K_N8 = 3,
+    Q4_K_N16 = 4,
+    Q5_K_N16 = 5,
+    Q6_K_N16 = 6,
 };
+
+inline bool is_planar_moe_n16_format(PlanarPackFormat fmt) noexcept {
+    return fmt == PlanarPackFormat::Q4_K_N16 ||
+           fmt == PlanarPackFormat::Q5_K_N16 ||
+           fmt == PlanarPackFormat::Q6_K_N16;
+}
 
 enum PlanarQ6KMode : int {
     kPlanarQ6KOff = 0,
@@ -69,5 +78,26 @@ void planar_q6_n8_gemm_f32(const void* w_n8, const float* x_f32, float* y_f32,
 void planar_q6_n8_gemm_f32_indexed(const void* w_n8, const int32_t* row_ids, int n_sel, int no_full,
                                    const float* x_f32, float* y_f32,
                                    int ni, int rows, void* stream, bool fast_math = false);
+
+// ---- Opt-in Apple10 Planar MoE N16 (0 B in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16) ----
+
+bool metal_planar_moe_n16_enabled() noexcept;
+bool metal_planar_moe_n16_flag_on() noexcept;
+void metal_planar_moe_n16_set_override(int v) noexcept;
+bool metal_planar_moe_n16_eligible(const void* ptr, int ggml_type, int64_t n_in, int64_t n_out) noexcept;
+bool metal_planar_moe_n16_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
+                                  bool is_split, bool big_ram_ok, bool moe_a10_ok, bool moe_mpp_a10_ok,
+                                  bool has_sme_runner, bool warn = true) noexcept;
+[[noreturn]] void metal_planar_moe_n16_abort_unsupported(const char* entry_point, const void* ptr) noexcept;
+void repack_q4_k_to_n16_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
+                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
+void repack_q5_k_to_n16_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
+                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
+void repack_q6_k_to_n16_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,
+                                    int64_t n_exp = 1, size_t exp_stride_bytes = 0);
+void planar_n16_ids_q8_1(int ggml_type, const void* const* table, const int32_t* ids, uint64_t offset,
+                         const void* x_q8_1, size_t x_stride, int x_every,
+                         float* y, size_t y_stride, int count, int ni, int no,
+                         void* stream, bool fast_math = false);
 
 }  // namespace strata::poly

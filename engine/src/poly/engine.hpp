@@ -484,6 +484,7 @@ struct Layer {
     size_t mxfp8_gu_bytes = 0;         ///< MXFP8 byte size of one expert's gate (or up) matrix
     size_t mxfp8_d_bytes = 0;          ///< MXFP8 byte size of one expert's down matrix
     bool planar_q6_n8 = false;         ///< opt-in STRATA_METAL_PLANAR_Q6K: cached Q6_K down slots hold TileQ6K_N8
+    bool planar_moe_n16 = false;       ///< opt-in STRATA_METAL_PLANAR_MOE_N16=1: cached routed MoE slots hold Tile*K_N16
     /// Opt-in STRATA_POLY_MTP_BF16_TO_Q8=1: exp_gate/exp_up/exp_down point into heap-owned exp_owned instead of the
     /// mapped GGUF (layers_ is sized before pass 1 and never reallocates after load_moe()). Page-drop / madvise /
     /// mlock / pool paths must skip exp_owned_mem layers (MADV_DONTNEED on anonymous heap memory zeros it on Linux).
@@ -1905,7 +1906,11 @@ protected:
     virtual void on_graph_launch() {}
     virtual void on_whole_window_graph_launch() { on_graph_launch(); }
     /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
-    virtual void on_loaded() {}
+    virtual void on_loaded() {
+#if defined(STRATA_GPU_METAL)
+        maybe_repack_planar_moe_n16();
+#endif
+    }
     /// An architecture with its own host expert cache fills it at on_loaded(); the engine's background touch of the
     /// mapped cold experts would only put the same bytes in the page cache twice.
     virtual bool skips_cold_mapper() const { return false; }
@@ -2146,6 +2151,7 @@ protected:
     bool output_planar_q6_n8_ = false;
     int saved_expert_swaps_ = -1;
     virtual bool head_slices_aligned_8() const { return true; }
+    void maybe_repack_planar_moe_n16();
     void maybe_repack_planar_q6k(bool allow_head = true);
     virtual void maybe_repack_planar_q8_k8() {}
     /// Opt-in per architecture: run moe_shared() + moe_card() as concurrent ParallelScope waves inside whole_rec_.

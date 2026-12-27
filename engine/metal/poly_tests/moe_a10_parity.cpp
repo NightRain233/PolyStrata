@@ -14,9 +14,11 @@
 //    replay, and optional --bench / --bench-q3 SLC-cold A/B tables.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/moe_a10.hpp"
 #include "../src/poly/moe_mpp.hpp"
 #include "../src/poly/quantized.hpp"
+#include "../src/poly/repack.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -86,9 +88,24 @@ int check_compile_all_pipelines() {
             ++bad;
         }
     }
+    const auto& n16_src = md::moe_a10_n16_source();
+    constexpr const char* kN16Pipelines[] = {
+        "poly_a10_moe_gu_direct_n16_q4_K",
+        "poly_a10_moe_gu_direct_n16_q5_K",
+        "poly_a10_moe_dn_n16_q5_K",
+        "poly_a10_moe_dn_n16_q6_K",
+    };
+    for (const char* fn : kN16Pipelines) {
+        std::string err;
+        if (!g::metal::pipeline("poly_moe_a10_n16", n16_src.c_str(), fn, err)) {
+            std::printf("FAIL compile n16 %s: %s\n", fn, err.c_str());
+            ++bad;
+        }
+    }
     if (bad == 0) {
-        std::printf("PASS compile-check: %zu/%zu moe_a10.metal pipelines compiled\n",
-                    std::size(kAllPipelines), std::size(kAllPipelines));
+        std::printf("PASS compile-check: %zu/%zu moe_a10 + %zu/%zu moe_a10_n16 pipelines compiled\n",
+                    std::size(kAllPipelines), std::size(kAllPipelines),
+                    std::size(kN16Pipelines), std::size(kN16Pipelines));
     }
     return bad;
 }
@@ -296,7 +313,8 @@ struct ExpertBank {
     std::unique_ptr<Buffer> d_slots_blob;
     std::unique_ptr<Buffer> d_table;
 
-    static ExpertBank build(int gu_t, int d_t, int ni, int nf, int n_exp_, int n_tpl_, uint32_t seed) {
+    static ExpertBank build(int gu_t, int d_t, int ni, int nf, int n_exp_, int n_tpl_, uint32_t seed,
+                            bool planar_moe_n16 = false) {
         ExpertBank b;
         b.gu_type = gu_t;
         b.d_type = d_t;
@@ -305,13 +323,21 @@ struct ExpertBank {
         b.n_exp = n_exp_;
         b.n_tpl = n_tpl_;
         b.gu_bytes = q::row_bytes(gu_t, ni) * size_t(nf);
-        b.down_off = 2ULL * b.gu_bytes;
+        const size_t up_off = planar_moe_n16 ? ((b.gu_bytes + 15ULL) & ~15ULL) : b.gu_bytes;
+        b.down_off = planar_moe_n16 ? ((up_off + b.gu_bytes + 15ULL) & ~15ULL) : (2ULL * b.gu_bytes);
         b.d_bytes = q::row_bytes(d_t, nf) * size_t(ni);
         b.slot_stride = (b.down_off + b.d_bytes + 63ULL) & ~63ULL;
+
+        auto repack_n16 = [](int t, const void* src, void* dst, int r_ni, int r_no) {
+            if (t == 12)      p::repack_q4_k_to_n16_cpu(src, dst, r_ni, r_no);
+            else if (t == 13) p::repack_q5_k_to_n16_cpu(src, dst, r_ni, r_no);
+            else              p::repack_q6_k_to_n16_cpu(src, dst, r_ni, r_no);
+        };
 
         std::mt19937 rng(seed);
         b.host_slots.resize(size_t(n_tpl_));
         b.d_slots_blob = std::make_unique<Buffer>(b.slot_stride * size_t(n_tpl_));
+        std::vector<uint8_t> dev_slot(b.down_off + b.d_bytes, 0);
         for (int t = 0; t < n_tpl_; ++t) {
             auto wg = make_quant_weights(gu_t, ni, nf, rng);
             auto wu = make_quant_weights(gu_t, ni, nf, rng);
@@ -320,8 +346,17 @@ struct ExpertBank {
             std::memcpy(b.host_slots[size_t(t)].data(), wg.data(), b.gu_bytes);
             std::memcpy(b.host_slots[size_t(t)].data() + b.gu_bytes, wu.data(), b.gu_bytes);
             std::memcpy(b.host_slots[size_t(t)].data() + b.down_off, wd.data(), b.d_bytes);
-            ck(g::memcpy_sync(static_cast<uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(t),
-                              b.host_slots[size_t(t)].data(), b.down_off + b.d_bytes, g::kHostToDevice));
+            if (planar_moe_n16) {
+                std::fill(dev_slot.begin(), dev_slot.end(), uint8_t(0));
+                repack_n16(gu_t, wg.data(), dev_slot.data(), ni, nf);
+                repack_n16(gu_t, wu.data(), dev_slot.data() + up_off, ni, nf);
+                repack_n16(d_t,  wd.data(), dev_slot.data() + b.down_off, nf, ni);
+                ck(g::memcpy_sync(static_cast<uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(t),
+                                  dev_slot.data(), dev_slot.size(), g::kHostToDevice));
+            } else {
+                ck(g::memcpy_sync(static_cast<uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(t),
+                                  b.host_slots[size_t(t)].data(), b.down_off + b.d_bytes, g::kHostToDevice));
+            }
         }
 
         std::vector<const void*> h_tab(static_cast<size_t>(n_exp_));
@@ -2144,6 +2179,162 @@ void run_apple10_q3_bench(g::Stream s) {
     p::metal_moe_a10_set_q3_override(-1);
 }
 
+int test_apple10_planar_n16_parity_and_icb(g::Stream s) {
+    int bad = 0;
+    struct Guard {
+        Guard() {
+            p::metal_a10_small_n_set_override(3);
+            p::metal_planar_moe_n16_set_override(1);
+        }
+        ~Guard() {
+            p::metal_planar_moe_n16_set_override(-1);
+            p::metal_a10_small_n_set_override(-1);
+        }
+    } guard;
+
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL moe_a10_n16: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // Fail-closed fits & mutual-exclusion guards
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 1, 8, /*planar_moe_n16=*/true), "Q4_K+Q6_K M=1 must fit");
+    expect(p::metal_moe_a10_fits(13, 13, 2048, 512, 15, 8, /*planar_moe_n16=*/true), "Q5_K+Q5_K M=15 must fit");
+    expect(!p::metal_moe_a10_fits(14, 14, 2048, 512, 8, 8, /*planar_moe_n16=*/true), "Q6_K GU must be rejected");
+    expect(!p::metal_moe_a10_fits(12, 12, 2048, 512, 8, 8, /*planar_moe_n16=*/true), "Q4_K Down must be rejected");
+    {
+        const auto* dummy_tab = reinterpret_cast<const void* const*>(uintptr_t(0x1000));
+        const auto* dummy_grp = reinterpret_cast<const void*>(uintptr_t(0x2000));
+        const auto* dummy_x   = reinterpret_cast<const void*>(uintptr_t(0x3000));
+        auto* dummy_out       = reinterpret_cast<float*>(uintptr_t(0x5000));
+        expect(!p::metal_moe_a10_down(14, dummy_tab, 0ULL, dummy_grp, dummy_out, 512, 2048, 4, 8, s,
+                                      /*planar_q6_n8=*/true, /*planar_moe_n16=*/true),
+               "planar_q6_n8 && planar_moe_n16 must fail closed");
+        expect(!p::metal_moe_a10_gu(12, dummy_tab, 8ULL, dummy_grp, dummy_x, 2048, 512, 4, 8, s, true),
+               "non-16B up_off must fail closed");
+        expect(!p::metal_moe_a10_down(14, dummy_tab, 8ULL, dummy_grp, dummy_out, 512, 2048, 4, 8, s, false, true),
+               "non-16B down_off must fail closed");
+    }
+
+    constexpr int kNi = 2048, kNFf = 512, kNUsed = 8;
+    constexpr float kRelTol = 3e-3f;
+    Buffer d_grp(k::kMmvqIdsGroupBytes);
+    int total_checks = 0;
+    float worst_rel = 0.0f;
+
+    const struct { const char* name; int gu; int dn; uint32_t seed; } fmts[] = {
+        {"Q4_K/Q6_K", 12, 14, 71001u},
+        {"Q5_K/Q5_K", 13, 13, 72001u},
+    };
+    for (const auto& fc : fmts) {
+        auto bank = ExpertBank::build(fc.gu, fc.dn, kNi, kNFf, 128, 8, fc.seed, /*planar_moe_n16=*/true);
+        const size_t up_off = (bank.gu_bytes + 15ULL) & ~15ULL;
+
+        struct RunSpec { const char* tag; int M; std::vector<int32_t> ids; };
+        std::vector<RunSpec> runs;
+        // Solo M=1 (all m==1) + small batches M in {2, 3, 4, 8, 12, 15}
+        {
+            std::vector<int32_t> solo_ids(8);
+            for (int i = 0; i < 8; ++i) solo_ids[size_t(i)] = i * 5 + 1;
+            runs.push_back({"solo_m1", 1, std::move(solo_ids)});
+        }
+        // Forced explicit group sizes m in {1, 2, 3, 4, 8, 12, 16} (sum=46 -> M=6, n_used=8, rr=48, +2 singletons)
+        {
+            const int sizes[] = {16, 12, 8, 4, 3, 2, 1, 1, 1};
+            std::vector<int32_t> fids;
+            int eid = 0;
+            for (int sz : sizes) {
+                for (int k = 0; k < sz; ++k) fids.push_back(eid);
+                ++eid;
+            }
+            runs.push_back({"forced_m_1_2_3_4_8_12_16", 6, std::move(fids)});
+        }
+        for (int M : {2, 3, 4, 8, 12, 15}) {
+            runs.push_back({"zipf", M, gen_routing(64, kNUsed, M, 1.2, fc.seed + uint32_t(M * 31))});
+        }
+
+        for (const auto& rs : runs) {
+            const int rr = rs.M * kNUsed;
+            auto x_host = make_unit_rms_x(rs.M, kNi, fc.seed + uint32_t(total_checks * 17 + 3));
+            auto ref = ref_moe_f32(bank, x_host, rs.ids, kNUsed);
+
+            Buffer d_x(x_host);
+            Buffer d_ids(size_t(rr) * sizeof(int32_t));
+            d_ids.put(rs.ids.data(), size_t(rr) * sizeof(int32_t));
+            Buffer d_out(size_t(rr) * size_t(kNi) * sizeof(float));
+
+            auto run_once = [&]() -> bool {
+                void* xh = p::metal_dense_a10_to_half(d_x.as(), kNi, rs.M, s, false);
+                if (!xh) return false;
+                p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
+                if (!p::metal_moe_a10_gu(fc.gu, bank.table_ptr(), up_off, d_grp.ptr, xh,
+                                         kNi, kNFf, rs.M, kNUsed, s, /*planar_moe_n16=*/true)) {
+                    return false;
+                }
+                return p::metal_moe_a10_down(fc.dn, bank.table_ptr(), bank.down_off, d_grp.ptr,
+                                             d_out.as(), kNFf, kNi, rs.M, kNUsed, s,
+                                             /*planar_q6_n8=*/false, /*planar_moe_n16=*/true);
+            };
+
+            ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNi) * sizeof(float), s));
+            if (!run_once()) {
+                std::printf("FAIL moe_a10_n16 %s %s M=%d: dispatch returned false\n", fc.name, rs.tag, rs.M);
+                ++bad;
+                ++total_checks;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto eager = d_out.read(size_t(rr) * size_t(kNi));
+            auto st = eval_l2_err(eager, ref);
+            worst_rel = std::max(worst_rel, st.rel_err);
+            ++total_checks;
+            if (!st.finite || st.rel_err >= kRelTol) {
+                std::printf("FAIL moe_a10_n16 %s %s M=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                            fc.name, rs.tag, rs.M, int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                ++bad;
+                continue;
+            }
+
+            // ICB Graph capture & 3x bitwise-identical replay on solo M=1 and batched M=12
+            if (rs.M == 1 || rs.M == 12) {
+                ck(g::begin_capture(s));
+                const bool cap_ok = run_once();
+                g::Graph gr{};
+                ck(g::end_capture(s, &gr));
+                if (!cap_ok) {
+                    g::graph_destroy(gr);
+                    std::printf("FAIL moe_a10_n16 ICB capture %s M=%d\n", fc.name, rs.M);
+                    ++bad;
+                    continue;
+                }
+                g::GraphExec ex{};
+                ck(g::graph_instantiate(&ex, gr));
+                for (int rep = 0; rep < 3; ++rep) {
+                    ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNi) * sizeof(float), s));
+                    ck(g::graph_launch(ex, s));
+                    ck(g::stream_synchronize(s));
+                    auto got = d_out.read(size_t(rr) * size_t(kNi));
+                    if (std::memcmp(got.data(), eager.data(), eager.size() * sizeof(float)) != 0) {
+                        std::printf("FAIL moe_a10_n16 ICB replay %s M=%d rep=%d: mismatch vs eager\n",
+                                    fc.name, rs.M, rep);
+                        ++bad;
+                    }
+                }
+                g::graph_exec_destroy(ex);
+                g::graph_destroy(gr);
+            }
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 moe_a10 planar_n16 parity & ICB replay: %d/%d cases (M=1..15 + m=1,2,3,4,8,12,16), worst rel_err=%.3e\n",
+                    total_checks, total_checks, worst_rel);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2224,6 +2415,12 @@ int main(int argc, char** argv) {
         // Verify warm scratch allocates ONLY mid_h (512 KiB).
         p::warm_dense_a10_pipelines();
         p::warm_moe_a10_pipelines();
+        if (md::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16") <= 0 &&
+            md::moe_a10_warmed_n16_pipelines_for_test() != 0) {
+            std::printf("FAIL Apple10 warm: STRATA_METAL_PLANAR_MOE_N16 OFF warmed %zu N16 pipelines (expected 0)\n",
+                        md::moe_a10_warmed_n16_pipelines_for_test());
+            ++bad;
+        }
         const size_t warmed_bytes = md::moe_a10_scratch_allocated_bytes();
         if (warmed_bytes != kExpectedMidBytes) {
             std::printf("FAIL Apple10 warm scratch: got %zu bytes (expected %zu = 512 KiB)\n",
@@ -2248,6 +2445,7 @@ int main(int argc, char** argv) {
             bad += test_apple10_q3_moe_parity(s);
             bad += test_apple10_graph_replay(s);
             bad += test_apple10_q3_graph_replay(s);
+            bad += test_apple10_planar_n16_parity_and_icb(s);
 
             const size_t post_bytes = md::moe_a10_scratch_allocated_bytes();
             if (post_bytes != kExpectedMidBytes) {

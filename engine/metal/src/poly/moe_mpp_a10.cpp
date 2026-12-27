@@ -30,6 +30,7 @@ namespace strata::poly {
 namespace {
 
 constexpr const char* kLibName = "poly_moe_mpp_a10";
+constexpr const char* kN16LibName = "poly_moe_mpp_a10_n16";
 
 std::atomic<int> g_override_mode{-1};
 std::atomic<int> g_override_q3{-1};
@@ -288,6 +289,58 @@ bool moe_mpp_a10_i8_v4_q6_n8_ready() noexcept {
             const auto& src = metal_detail::moe_mpp_a10_source();
             auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_dq_i8_row_dn_q6_K_n8_v4", err, false);
             return p != nullptr && gpu::metal::max_threads(p) >= 256u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool a10_moe_n16_types_supported(int gu_type, int d_type) noexcept {
+    return (gu_type == 12 || gu_type == 13) && (d_type == 13 || d_type == 14);
+}
+
+bool moe_mpp_a10_n16_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            if (!moe_mpp_a10_ready()) return false;
+            std::string err;
+            const auto& src = metal_detail::moe_mpp_a10_n16_source();
+            auto ok_p = [&](const char* name, uint32_t min_th, bool fast_math) -> bool {
+                auto* p = strata::poly::metal_detail::pipeline(kN16LibName, src.c_str(), name, err, fast_math);
+                return p != nullptr && gpu::metal::max_threads(p) >= min_th;
+            };
+            return ok_p("poly_a10_moe_plan_fused_1tg_m32", 256u, false) &&
+                   ok_p("poly_a10_moe_plan_scan_v2_m32", 256u, false) &&
+                   ok_p("poly_a10_moe_gu_f16_n16_ks_q4_K", 128u, true) &&
+                   ok_p("poly_a10_moe_gu_f16_n16_ks_q5_K", 128u, true) &&
+                   ok_p("poly_a10_moe_gu_f16_n16_n32_q4_K", 128u, true) &&
+                   ok_p("poly_a10_moe_gu_f16_n16_n32_q5_K", 128u, true) &&
+                   ok_p("poly_a10_moe_dn_f16_n16_2sg_q5_K", 64u, true) &&
+                   ok_p("poly_a10_moe_dn_f16_n16_2sg_q6_K", 64u, true) &&
+                   ok_p("poly_a10_moe_dn_f16_n16_4sg_q5_K", 128u, true) &&
+                   ok_p("poly_a10_moe_dn_f16_n16_4sg_q6_K", 128u, true);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool moe_mpp_a10_i8_n16_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            if (!moe_mpp_a10_n16_ready()) return false;
+            std::string err;
+            const auto& src = metal_detail::moe_mpp_a10_n16_source();
+            auto ok_p = [&](const char* name) -> bool {
+                auto* p = strata::poly::metal_detail::pipeline(kN16LibName, src.c_str(), name, err, false);
+                return p != nullptr && gpu::metal::max_threads(p) >= 256u;
+            };
+            return ok_p("poly_a10_moe_dq_i8_row_gu_q4_K_n16") &&
+                   ok_p("poly_a10_moe_dq_i8_row_gu_q5_K_n16_v4") &&
+                   ok_p("poly_a10_moe_dq_i8_row_dn_q5_K_n16_v4") &&
+                   ok_p("poly_a10_moe_dq_i8_row_dn_q6_K_n16_v4");
         } catch (...) {
             return false;
         }
@@ -774,7 +827,7 @@ SlcChunkCfg compute_slc4_plan(int n_expert, int n_used, int n_embd, int n_ff, in
 }
 
 ChunkLayout compute_layout(int mode, int n_expert, int n_used, int n_embd, int n_ff, int n,
-                           bool has_xn_h_pre) noexcept {
+                           bool has_xn_h_pre, bool planar_moe_n16 = false) noexcept {
     ChunkLayout l{};
     l.n_ent = uint32_t(int64_t(n) * int64_t(n_used));
     l.block_th = 256u;
@@ -796,6 +849,8 @@ ChunkLayout compute_layout(int mode, int n_expert, int n_used, int n_embd, int n
         l.block_th = (l.n_ent >= 512u) ? 512u : 256u;
         l.n_blocks = (l.n_ent + l.block_th - 1u) / l.block_th;
         l.max_tiles = act_exp_max + l.n_ent / 64u + 1u;
+    } else if (planar_moe_n16 && l.eff_mode == 2) {
+        l.max_tiles = std::min<uint32_t>(l.n_ent, act_exp_max + l.n_ent / 32u) + 1u;
     }
 
     l.bcnt_b  = align256(size_t(l.n_blocks) * size_t(n_expert) * sizeof(uint32_t));
@@ -832,7 +887,7 @@ ChunkLayout compute_layout(int mode, int n_expert, int n_used, int n_embd, int n
 }
 
 template<class Args>
-void a10_dispatch_maybe_indirect(const char* name, const std::string& src, const Args& ma,
+void a10_dispatch_maybe_indirect(const char* lib_name, const char* name, const std::string& src, const Args& ma,
                                  void* stream, const void* ind_buf, size_t ind_off,
                                  uint32_t gx, uint32_t gy, uint32_t threads,
                                  const gpu::metal::Resources& res, bool want_ind,
@@ -841,14 +896,14 @@ void a10_dispatch_maybe_indirect(const char* name, const std::string& src, const
         !gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
         if (prof) metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, prof_bytes, prof_flops);
         const gpu::Error ind_rc = metal_detail::try_dispatch_indirect(
-            kLibName, src, name, ma, stream, ind_buf, ind_off, threads, res, 0, true);
+            lib_name, src, name, ma, stream, ind_buf, ind_off, threads, res, 0, true);
         if (ind_rc == gpu::kSuccess) return;
         if (ind_rc != gpu::kErrorUnsupported && gpu::peek_last_error() == ind_rc) {
             (void) gpu::get_last_error();
         }
     }
     if (prof) metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, prof_bytes, prof_flops);
-    metal_detail::dispatch(kLibName, src, name, ma, stream, {gx, gy, 1u}, threads, res, 0, true);
+    metal_detail::dispatch(lib_name, src, name, ma, stream, {gx, gy, 1u}, threads, res, 0, true);
 }
 
 void run_chunk(uint8_t* base, const ChunkLayout& l,
@@ -857,7 +912,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                int n_embd, int n_ff, int n, float clamp_limit,
                const float* xn, const void* xn_h_pre,
                const int32_t* ids, const float* d_wts, float* fo,
-               bool add_to_out, bool planar_q6_n8, bool allow_q3, void* stream) {
+               bool add_to_out, bool planar_q6_n8, bool planar_moe_n16, bool allow_q3, void* stream) {
     const int mode = l.eff_mode;
     size_t off = 0;
     auto take = [&](size_t sz) -> void* {
@@ -887,26 +942,38 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     const size_t xnh_b = size_t(n) * size_t(n_embd) * sizeof(uint16_t);
     const bool prof = __builtin_expect(metal_prof_any_active(), 0);
 
+    const bool use_n16_mode2 = planar_moe_n16 && (mode == 2);
+    const bool n16_gu_ks = (n <= 128);
+    const bool n16_dn_2sg = (n <= 64);
+
     const bool use_gu_k256 =
+        !use_n16_mode2 &&
         (mode == 2) &&
         gu_f16_k256_flag_on_impl() &&
         (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) &&
         a10_moe_gu_tn16_type_supported(gu_type) &&
         moe_mpp_a10_gu_tn16_k256_ready();
     const bool use_gu_tn16 =
+        !use_n16_mode2 &&
         !use_gu_k256 &&
         (mode == 2) &&
         gu_f16_tn16_flag_on_impl() &&
         (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) &&
         a10_moe_gu_tn16_type_supported(gu_type) &&
         moe_mpp_a10_gu_tn16_ready();
-    const uint32_t gu_tn16_gx = uint32_t(n_ff / 16);
-    const uint32_t dn_gx = uint32_t(n_embd / 64);
-    const bool want_ind = (use_gu_k256 || use_gu_tn16) &&
-                          gu_tn16_gx > 0u && gu_tn16_gx <= 65535u &&
+    const uint32_t gu_ind_gx = use_n16_mode2
+        ? (n16_gu_ks ? uint32_t(n_ff / 16) : uint32_t(n_ff / 32))
+        : uint32_t(n_ff / 16);
+    const uint32_t dn_gx = use_n16_mode2
+        ? (n16_dn_2sg ? uint32_t(n_embd / 32) : uint32_t(n_embd / 64))
+        : uint32_t(n_embd / 64);
+    const bool want_ind = (use_n16_mode2 || use_gu_k256 || use_gu_tn16) &&
+                          gu_ind_gx > 0u && gu_ind_gx <= 65535u &&
                           dn_gx > 0u && dn_gx <= 65535u;
+    const bool use_plan_fused_1tg_m32 =
+        use_n16_mode2 && (n_expert <= 256) && (l.n_ent <= 4096u);
     const bool use_plan_fused_1tg =
-        (mode == 2) && use_gu_k256 && (n_expert <= 256) && (l.n_ent <= 2048u);
+        !use_n16_mode2 && (mode == 2) && use_gu_k256 && (n_expert <= 256) && (l.n_ent <= 2048u);
 
     MoeA10PlanArgs pa{};
     pa.p[0] = ids;
@@ -922,9 +989,18 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     pa.n_expert = uint32_t(n_expert);
     pa.n_blocks = l.n_blocks;
     pa.block_th = l.block_th;
-    pa.pad = want_ind ? ((gu_tn16_gx << 16u) | dn_gx) : 0u;
+    pa.pad = want_ind ? ((gu_ind_gx << 16u) | dn_gx) : 0u;
 
-    if (use_plan_fused_1tg) {
+    if (use_plan_fused_1tg_m32) {
+        const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
+        const void* r[5] = {ids, tiles, meta, srt_tok, pos};
+        const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::W,
+                                         gpu::metal::Access::W, gpu::metal::Access::W,
+                                         gpu::metal::Access::W};
+        const size_t sz[5] = {ids_b, l.tiles_b, l.meta_b, l.stok_b, l.pos_b};
+        metal_detail::dispatch(kN16LibName, n16_src, "poly_a10_moe_plan_fused_1tg_m32", pa, stream,
+                               {1u, 1u, 1u}, 256u, {r, 5, true, nullptr, m, sz}, 0, false);
+    } else if (use_plan_fused_1tg) {
         // 1-3. Opt-in fused single-TG histogram + 5-bucket scan + placement (n_expert <= 256, n_ent <= 2048).
         const void* r[5] = {ids, tiles, meta, srt_tok, pos};
         const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::W,
@@ -942,7 +1018,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             metal_detail::dispatch(kLibName, src, "poly_a10_moe_plan_hist_v2", pa, stream,
                                    {l.n_blocks, 1u, 1u}, l.block_th, {r, 2, true, nullptr, m, sz}, 0, false);
         }
-        // 2. Scan (mode=1,2: 5-bucket M_CAP=128; mode=3: expert-grouped SLC chunks M_CAP=128; mode=4: parallel M_CAP=64)
+        // 2. Scan (mode=1,2: 5-bucket M_CAP=128 or N16 2-bucket M_CAP=32; mode=3/4: SLC chunks)
         if (mode == 3) {
             MoeA10PlanSlcArgs psa{};
             psa.p[0] = ids;
@@ -995,6 +1071,16 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             const size_t sz[7] = {l.bcnt_b, l.boff_b, l.eoff_b, l.tiles_b, l.meta_b, l.ecnt_b, l.cmeta_b};
             metal_detail::dispatch(kLibName, src, "poly_a10_moe_plan_scan_slc4", psa, stream,
                                    {1u, 1u, 1u}, scan_th, {r, 7, true, nullptr, m, sz}, 0, false);
+        } else if (use_n16_mode2) {
+            const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
+            const uint32_t scan_th = std::min<uint32_t>(
+                1024u, std::max<uint32_t>(32u, ((uint32_t(n_expert) + 31u) / 32u) * 32u));
+            const void* r[5] = {bcnt, boff, eoff, tiles, meta};
+            const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W,
+                                             gpu::metal::Access::W, gpu::metal::Access::W};
+            const size_t sz[5] = {l.bcnt_b, l.boff_b, l.eoff_b, l.tiles_b, l.meta_b};
+            metal_detail::dispatch(kN16LibName, n16_src, "poly_a10_moe_plan_scan_v2_m32", pa, stream,
+                                   {1u, 1u, 1u}, scan_th, {r, 5, true, nullptr, m, sz}, 0, false);
         } else {
             const uint32_t scan_th = std::min<uint32_t>(
                 1024u, std::max<uint32_t>(32u, ((uint32_t(n_expert) + 31u) / 32u) * 32u));
@@ -1067,10 +1153,18 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         uint8_t* gu_h_ptr = static_cast<uint8_t*>(ye_h);
         uint8_t* w_gu_base = gu_h_ptr + l.gu_h_b;
         uint8_t* w_dn_base = static_cast<uint8_t*>(x_buf);
-        const std::string dq_gu_kname = std::string("poly_a10_moe_dq_i8_row_gu_") + a10_moe_type_tag(gu_type, allow_q3);
-        const std::string dq_dn_kname = planar_q6_n8
-            ? std::string("poly_a10_moe_dq_i8_row_dn_q6_K_n8")
-            : (std::string("poly_a10_moe_dq_i8_row_dn_") + a10_moe_type_tag(d_type, allow_q3));
+        const char* dq_lib = planar_moe_n16 ? kN16LibName : kLibName;
+        const std::string& dq_src = planar_moe_n16 ? metal_detail::moe_mpp_a10_n16_source() : src;
+        const std::string dq_gu_kname = planar_moe_n16
+            ? std::string(gu_type == 12 ? "poly_a10_moe_dq_i8_row_gu_q4_K_n16"
+                                        : "poly_a10_moe_dq_i8_row_gu_q5_K_n16_v4")
+            : (std::string("poly_a10_moe_dq_i8_row_gu_") + a10_moe_type_tag(gu_type, allow_q3));
+        const std::string dq_dn_kname = planar_moe_n16
+            ? std::string(d_type == 13 ? "poly_a10_moe_dq_i8_row_dn_q5_K_n16_v4"
+                                       : "poly_a10_moe_dq_i8_row_dn_q6_K_n16_v4")
+            : (planar_q6_n8
+                ? std::string("poly_a10_moe_dq_i8_row_dn_q6_K_n8")
+                : (std::string("poly_a10_moe_dq_i8_row_dn_") + a10_moe_type_tag(d_type, allow_q3)));
 
         const uint64_t tot_gu_dq_b = scale_euniq(2ULL * uint64_t(gu_row) * uint64_t(n_ff) +
                                                  uint64_t(gu_nr) * uint64_t(n_embd) +
@@ -1112,7 +1206,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                 gpu::metal::Access::W, gpu::metal::Access::W};
             const size_t sz[4] = {size_t(n_expert) * sizeof(void*), l.ecnt_b, w_i8_b, w_s_b};
             const uint32_t gx = (gu_nr + 7u) / 8u;
-            metal_detail::dispatch(kLibName, src, dq_gu_kname.c_str(), da, stream,
+            metal_detail::dispatch(dq_lib, dq_src, dq_gu_kname.c_str(), da, stream,
                                    {gx, uint32_t(e_count), 1u}, 256u,
                                    {da.p, 4u, true, table, m, sz, true}, 0, false);
         };
@@ -1227,7 +1321,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                 gpu::metal::Access::R, gpu::metal::Access::R,
                 gpu::metal::Access::W, gpu::metal::Access::W};
             const size_t sz[4] = {size_t(n_expert) * sizeof(void*), l.ecnt_b, w_i8_b, w_s_b};
-            metal_detail::dispatch(kLibName, src, dq_dn_kname.c_str(), da, stream,
+            metal_detail::dispatch(dq_lib, dq_src, dq_dn_kname.c_str(), da, stream,
                                    {dn_dq_gx, uint32_t(e_count), 1u}, 256u,
                                    {da.p, 4u, true, table, m, sz, true}, 0, false);
         };
@@ -1325,14 +1419,22 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         uint8_t* gu_h_ptr = static_cast<uint8_t*>(ye_h) + (l.ye_h_b - l.gu_h_b);
         uint8_t* w_gu_base = static_cast<uint8_t*>(hs);
         uint8_t* w_dn_base = static_cast<uint8_t*>(x_buf);
-        const std::string dq_gu_kname = (gu_type == 13)
-            ? std::string("poly_a10_moe_dq_i8_row_gu_q5_K_v4")
-            : (std::string("poly_a10_moe_dq_i8_row_gu_") + a10_moe_type_tag(gu_type, allow_q3));
-        const std::string dq_dn_kname = planar_q6_n8
-            ? std::string("poly_a10_moe_dq_i8_row_dn_q6_K_n8_v4")
-            : ((d_type == 13)
-                ? std::string("poly_a10_moe_dq_i8_row_dn_q5_K_v4")
-                : (std::string("poly_a10_moe_dq_i8_row_dn_") + a10_moe_type_tag(d_type, allow_q3)));
+        const char* dq_lib = planar_moe_n16 ? kN16LibName : kLibName;
+        const std::string& dq_src = planar_moe_n16 ? metal_detail::moe_mpp_a10_n16_source() : src;
+        const std::string dq_gu_kname = planar_moe_n16
+            ? std::string(gu_type == 12 ? "poly_a10_moe_dq_i8_row_gu_q4_K_n16"
+                                        : "poly_a10_moe_dq_i8_row_gu_q5_K_n16_v4")
+            : ((gu_type == 13)
+                ? std::string("poly_a10_moe_dq_i8_row_gu_q5_K_v4")
+                : (std::string("poly_a10_moe_dq_i8_row_gu_") + a10_moe_type_tag(gu_type, allow_q3)));
+        const std::string dq_dn_kname = planar_moe_n16
+            ? std::string(d_type == 13 ? "poly_a10_moe_dq_i8_row_dn_q5_K_n16_v4"
+                                       : "poly_a10_moe_dq_i8_row_dn_q6_K_n16_v4")
+            : (planar_q6_n8
+                ? std::string("poly_a10_moe_dq_i8_row_dn_q6_K_n8_v4")
+                : ((d_type == 13)
+                    ? std::string("poly_a10_moe_dq_i8_row_dn_q5_K_v4")
+                    : (std::string("poly_a10_moe_dq_i8_row_dn_") + a10_moe_type_tag(d_type, allow_q3))));
         const char* gemm_gu_kname = (n_embd == 2048) ? "poly_a10_moe_gemm_i8_slc4_k2048"
                                   : (n_embd == 512)  ? "poly_a10_moe_gemm_i8_slc4_k512"
                                                      : "poly_a10_moe_gemm_i8_slc4_dyn";
@@ -1386,7 +1488,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                 gpu::metal::Access::W, gpu::metal::Access::W};
             const size_t sz[4] = {size_t(n_expert) * sizeof(void*), l.ecnt_b, w_i8_b, w_s_b};
             const uint32_t gx = (gu_nr + 7u) / 8u;
-            metal_detail::dispatch(kLibName, src, dq_gu_kname.c_str(), da, stream,
+            metal_detail::dispatch(dq_lib, dq_src, dq_gu_kname.c_str(), da, stream,
                                    {gx, uint32_t(e_count), 1u}, 256u,
                                    {da.p, 4u, true, table, m, sz, true}, 0, false);
         };
@@ -1504,7 +1606,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                 gpu::metal::Access::R, gpu::metal::Access::R,
                 gpu::metal::Access::W, gpu::metal::Access::W};
             const size_t sz[4] = {size_t(n_expert) * sizeof(void*), l.ecnt_b, w_i8_b, w_s_b};
-            metal_detail::dispatch(kLibName, src, dq_dn_kname.c_str(), da, stream,
+            metal_detail::dispatch(dq_lib, dq_src, dq_dn_kname.c_str(), da, stream,
                                    {dn_dq_gx, uint32_t(e_count), 1u}, 256u,
                                    {da.p, 4u, true, table, m, sz, true}, 0, false);
         };
@@ -1647,17 +1749,25 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             size_t(n_expert) * sizeof(void*), gu_x_bytes, l.hs_b,
             l.tiles_b, l.meta_b, l.stok_b};
         const gpu::metal::Resources res{ma.p, mode == 1 ? 6u : 5u, true, table, m, sz, true};
-        if (use_gu_k256) {
+        if (use_n16_mode2) {
+            const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
+            const char* kname = n16_gu_ks
+                ? ((gu_type == 12) ? "poly_a10_moe_gu_f16_n16_ks_q4_K" : "poly_a10_moe_gu_f16_n16_ks_q5_K")
+                : ((gu_type == 12) ? "poly_a10_moe_gu_f16_n16_n32_q4_K" : "poly_a10_moe_gu_f16_n16_n32_q5_K");
+            a10_dispatch_maybe_indirect(kN16LibName, kname, n16_src, ma, stream, meta, 16ULL,
+                                        gu_ind_gx, l.max_tiles, 128u, res, want_ind,
+                                        prof, prof_b, prof_f);
+        } else if (use_gu_k256) {
             const std::string kname = std::string("poly_a10_moe_gu_f16_dev_tn16_k256_") +
                                       a10_moe_type_tag(gu_type, false);
-            a10_dispatch_maybe_indirect(kname.c_str(), src, ma, stream, meta, 16ULL,
-                                        gu_tn16_gx, l.max_tiles, 128u, res, want_ind,
+            a10_dispatch_maybe_indirect(kLibName, kname.c_str(), src, ma, stream, meta, 16ULL,
+                                        gu_ind_gx, l.max_tiles, 128u, res, want_ind,
                                         prof, prof_b, prof_f);
         } else if (use_gu_tn16) {
             const std::string kname = std::string("poly_a10_moe_gu_f16_dev_tn16_") +
                                       a10_moe_type_tag(gu_type, false);
-            a10_dispatch_maybe_indirect(kname.c_str(), src, ma, stream, meta, 16ULL,
-                                        gu_tn16_gx, l.max_tiles, 64u, res, want_ind,
+            a10_dispatch_maybe_indirect(kLibName, kname.c_str(), src, ma, stream, meta, 16ULL,
+                                        gu_ind_gx, l.max_tiles, 64u, res, want_ind,
                                         prof, prof_b, prof_f);
         } else {
             if (prof) metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, prof_b, prof_f);
@@ -1698,17 +1808,28 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             size_t(n_expert) * sizeof(void*), l.hs_b, l.ye_h_b,
             l.tiles_b, l.meta_b};
         const gpu::metal::Resources res{ma.p, 5u, true, table, m, sz, true};
-        const std::string kname = planar_q6_n8
-            ? std::string("poly_a10_moe_down_f16_q6_K_n8")
-            : (std::string("poly_a10_moe_down_f16_") + a10_moe_type_tag(d_type, allow_q3));
-        if (want_ind) {
-            a10_dispatch_maybe_indirect(kname.c_str(), src, ma, stream, meta, 32ULL,
-                                        dn_gx, l.max_tiles, 256u, res, true,
+        if (use_n16_mode2) {
+            const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
+            const char* kname = n16_dn_2sg
+                ? ((d_type == 13) ? "poly_a10_moe_dn_f16_n16_2sg_q5_K" : "poly_a10_moe_dn_f16_n16_2sg_q6_K")
+                : ((d_type == 13) ? "poly_a10_moe_dn_f16_n16_4sg_q5_K" : "poly_a10_moe_dn_f16_n16_4sg_q6_K");
+            const uint32_t dn_th = n16_dn_2sg ? 64u : 128u;
+            a10_dispatch_maybe_indirect(kN16LibName, kname, n16_src, ma, stream, meta, 32ULL,
+                                        dn_gx, l.max_tiles, dn_th, res, want_ind,
                                         prof, prof_b, prof_f);
         } else {
-            if (prof) metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, prof_b, prof_f);
-            metal_detail::dispatch(kLibName, src, kname.c_str(), ma, stream,
-                                   {dn_gx, l.max_tiles, 1u}, 256u, res, 0, true);
+            const std::string kname = planar_q6_n8
+                ? std::string("poly_a10_moe_down_f16_q6_K_n8")
+                : (std::string("poly_a10_moe_down_f16_") + a10_moe_type_tag(d_type, allow_q3));
+            if (want_ind) {
+                a10_dispatch_maybe_indirect(kLibName, kname.c_str(), src, ma, stream, meta, 32ULL,
+                                            dn_gx, l.max_tiles, 256u, res, true,
+                                            prof, prof_b, prof_f);
+            } else {
+                if (prof) metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, prof_b, prof_f);
+                metal_detail::dispatch(kLibName, src, kname.c_str(), ma, stream,
+                                       {dn_gx, l.max_tiles, 1u}, 256u, res, 0, true);
+            }
         }
     }
     }
@@ -1750,21 +1871,38 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
                   const float* xn, const int32_t* ids,
                   const float* d_wts, float* fo, void* stream,
                   const void* xn_h_pre, bool add_to_out, bool unchunked, bool planar_q6_n8,
-                  bool allow_q3) {
+                  bool planar_moe_n16, bool allow_q3) {
     if (mode != 1 && mode != 2 && mode != 3 && mode != 4) return false;
+    if (planar_q6_n8 && planar_moe_n16) return false;
     if (!table || !ids || !d_wts || !fo || (!xn && !xn_h_pre)) return false;
     if (n < 16 || n_used <= 0) return false;
     if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
     if (!a10_moe_shape_fits(gu_type, d_type, n_expert, n_embd, n_ff, allow_q3)) return false;
-    if (!a10_moe_off_aligned(gu_type, up_off)) return false;
-    if (planar_q6_n8) {
-        if (d_type != 14 || (down_off & 15ULL) != 0ULL) return false;
-        if (mode == 4 ? !moe_mpp_a10_i8_v4_q6_n8_ready()
-                      : (mode == 3 ? !moe_mpp_a10_i8_q6_n8_ready() : !moe_mpp_a10_q6_n8_ready())) {
+    if (!planar_moe_n16) {
+        metal_planar_moe_n16_guard_table("metal_moe_mpp_a10_run", gu_type, table, 0ULL, n_expert, nullptr);
+        metal_planar_moe_n16_guard_table("metal_moe_mpp_a10_run", gu_type, table, up_off, n_expert, nullptr);
+        metal_planar_moe_n16_guard_table("metal_moe_mpp_a10_run", d_type, table, down_off, n_expert, nullptr);
+    }
+    if (planar_moe_n16) {
+        if (mode == 1) return false;
+        if (!a10_moe_n16_types_supported(gu_type, d_type)) return false;
+        if ((up_off & 15ULL) != 0ULL || (down_off & 15ULL) != 0ULL) return false;
+        if (mode == 3 || mode == 4) {
+            if (!moe_mpp_a10_i8_n16_ready()) return false;
+        } else {
+            if (!moe_mpp_a10_n16_ready()) return false;
+        }
+    } else {
+        if (!a10_moe_off_aligned(gu_type, up_off)) return false;
+        if (planar_q6_n8) {
+            if (d_type != 14 || (down_off & 15ULL) != 0ULL) return false;
+            if (mode == 4 ? !moe_mpp_a10_i8_v4_q6_n8_ready()
+                          : (mode == 3 ? !moe_mpp_a10_i8_q6_n8_ready() : !moe_mpp_a10_q6_n8_ready())) {
+                return false;
+            }
+        } else if (!a10_moe_off_aligned(d_type, down_off)) {
             return false;
         }
-    } else if (!a10_moe_off_aligned(d_type, down_off)) {
-        return false;
     }
     if (mode == 4 ? !moe_mpp_a10_i8_v4_ready()
                   : (mode == 3 ? !moe_mpp_a10_i8_ready() : !moe_mpp_a10_ready())) {
@@ -1774,11 +1912,13 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
     const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
     const int max_n = (!unchunked && is_small_mem_mac()) ? std::min(256, max_by_ent) : max_by_ent;
     const int peak_m = std::min(n, max_n);
-    const ChunkLayout peak_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, peak_m, xn_h_pre != nullptr);
+    const ChunkLayout peak_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, peak_m,
+                                              xn_h_pre != nullptr, planar_moe_n16);
     size_t peak_need = peak_l.total_b;
     const int tail_m = (n > max_n) ? (n % max_n) : 0;
     if (tail_m > 0) {
-        const ChunkLayout tail_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, tail_m, xn_h_pre != nullptr);
+        const ChunkLayout tail_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, tail_m,
+                                                  xn_h_pre != nullptr, planar_moe_n16);
         peak_need = std::max(peak_need, tail_l.total_b);
     }
     auto scratch_lease = moe_mpp_a10_scratch().ensure_leased(peak_need, stream);
@@ -1789,7 +1929,8 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
         const int m = std::min(max_n, n - off);
         const ChunkLayout cl = (m == peak_m)
             ? peak_l
-            : compute_layout(mode, n_expert, n_used, n_embd, n_ff, m, xn_h_pre != nullptr);
+            : compute_layout(mode, n_expert, n_used, n_embd, n_ff, m,
+                             xn_h_pre != nullptr, planar_moe_n16);
         run_chunk(base, cl, table, gu_type, d_type, up_off, down_off, n_expert, n_used,
                   n_embd, n_ff, m, clamp_limit,
                   xn ? (xn + size_t(off) * size_t(n_embd)) : nullptr,
@@ -1797,7 +1938,7 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
                   ids + size_t(off) * size_t(n_used),
                   d_wts + size_t(off) * size_t(n_used),
                   fo + size_t(off) * size_t(n_embd),
-                  add_to_out, planar_q6_n8, allow_q3, stream);
+                  add_to_out, planar_q6_n8, planar_moe_n16, allow_q3, stream);
     }
     return true;
 }
@@ -1805,6 +1946,30 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
 std::atomic<size_t> g_warmed_q3_pipelines{0};
 std::atomic<size_t> g_warmed_tn16_pipelines{0};
 std::atomic<size_t> g_warmed_k256_pipelines{0};
+std::atomic<size_t> g_warmed_n16_pipelines{0};
+
+void warm_n16_pipelines(int mode, std::string& err) {
+    const auto& src = metal_detail::moe_mpp_a10_n16_source();
+    size_t ok_n = 0;
+    for (const char* k : {"poly_a10_moe_plan_fused_1tg_m32", "poly_a10_moe_plan_scan_v2_m32"}) {
+        if (strata::poly::metal_detail::pipeline(kN16LibName, src.c_str(), k, err, false) != nullptr) ++ok_n;
+    }
+    for (const char* k : {"poly_a10_moe_gu_f16_n16_ks_q4_K", "poly_a10_moe_gu_f16_n16_ks_q5_K",
+                          "poly_a10_moe_gu_f16_n16_n32_q4_K", "poly_a10_moe_gu_f16_n16_n32_q5_K",
+                          "poly_a10_moe_dn_f16_n16_2sg_q5_K", "poly_a10_moe_dn_f16_n16_2sg_q6_K",
+                          "poly_a10_moe_dn_f16_n16_4sg_q5_K", "poly_a10_moe_dn_f16_n16_4sg_q6_K"}) {
+        if (strata::poly::metal_detail::pipeline(kN16LibName, src.c_str(), k, err, true) != nullptr) ++ok_n;
+    }
+    if (mode == 3 || mode == 4) {
+        for (const char* k : {"poly_a10_moe_dq_i8_row_gu_q4_K_n16",
+                              "poly_a10_moe_dq_i8_row_gu_q5_K_n16_v4",
+                              "poly_a10_moe_dq_i8_row_dn_q5_K_n16_v4",
+                              "poly_a10_moe_dq_i8_row_dn_q6_K_n16_v4"}) {
+            if (strata::poly::metal_detail::pipeline(kN16LibName, src.c_str(), k, err, false) != nullptr) ++ok_n;
+        }
+    }
+    g_warmed_n16_pipelines.fetch_add(ok_n, std::memory_order_relaxed);
+}
 
 void warm_gu_f16_tn16_pipelines(const std::string& src, std::string& err) {
     for (const char* t : {"q4_K", "q5_K", "q6_K", "q8_0"}) {
@@ -1883,6 +2048,15 @@ const std::string& moe_mpp_a10_source() {
     return src;
 }
 
+const std::string& moe_mpp_a10_n16_source() {
+    static const std::string src = read_source(STRATA_POLY_MOE_MPP_A10_N16_SOURCE);
+    return src;
+}
+
+size_t moe_mpp_a10_warmed_n16_pipelines_for_test() noexcept {
+    return g_warmed_n16_pipelines.load(std::memory_order_relaxed);
+}
+
 size_t moe_mpp_a10_scratch_allocated_bytes() noexcept {
     return moe_mpp_a10_scratch().alloc_bytes.load(std::memory_order_relaxed);
 }
@@ -1929,10 +2103,12 @@ bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d
                           int n_embd, int n_ff, int n, float clamp_limit,
                           const float* xn, const int32_t* ids,
                           const float* d_wts, float* fo, void* stream,
-                          const void* xn_h_pre, bool add_to_out, bool unchunked, bool planar_q6_n8) {
+                          const void* xn_h_pre, bool add_to_out, bool unchunked, bool planar_q6_n8,
+                          bool planar_moe_n16) {
     return execute_mode(mode, table, gu_type, d_type, up_off, down_off, n_expert, n_used,
                         n_embd, n_ff, n, clamp_limit, xn, ids, d_wts, fo, stream,
-                        xn_h_pre, add_to_out, unchunked, planar_q6_n8, q3_flag_enabled());
+                        xn_h_pre, add_to_out, unchunked, planar_q6_n8, planar_moe_n16,
+                        q3_flag_enabled());
 }
 
 }  // namespace metal_detail
@@ -1983,9 +2159,20 @@ bool metal_moe_gu_f16_k256_enabled() noexcept {
 }
 
 bool metal_moe_mpp_a10_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff,
-                                 bool planar_q6_n8) noexcept {
+                                 bool planar_q6_n8, bool planar_moe_n16) noexcept {
+    if (planar_q6_n8 && planar_moe_n16) return false;
     const int mode = metal_moe_mpp_a10_mode();
     if (mode == 0) return false;
+    if (planar_moe_n16) {
+        if (mode == 1) return false;
+        if (!a10_moe_n16_types_supported(gu_type, d_type)) return false;
+        if (mode == 3 || mode == 4) {
+            if (!moe_mpp_a10_i8_n16_ready()) return false;
+        } else {
+            if (!moe_mpp_a10_n16_ready()) return false;
+        }
+        return a10_moe_shape_fits(gu_type, d_type, n_expert, n_embd, n_ff, false);
+    }
     if (planar_q6_n8) {
         if (d_type != 14) return false;
         if (mode == 4 ? !moe_mpp_a10_i8_v4_q6_n8_ready()
@@ -2043,6 +2230,7 @@ void warm_moe_mpp_a10_pipelines() {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_dq_i8_row_dn_q6_K_n8_v4", err, false);
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_down_f16_q6_K_n8", err, true);
         }
+        if (metal_planar_moe_n16_enabled()) warm_n16_pipelines(mode, err);
         return;
     }
     if (mode == 3) {
@@ -2078,6 +2266,7 @@ void warm_moe_mpp_a10_pipelines() {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_dq_i8_row_dn_q6_K_n8", err, false);
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_down_f16_q6_K_n8", err, true);
         }
+        if (metal_planar_moe_n16_enabled()) warm_n16_pipelines(mode, err);
         return;
     }
     for (const char* k : {"poly_a10_moe_plan_hist_v2", "poly_a10_moe_plan_scan_v2",
@@ -2117,6 +2306,7 @@ void warm_moe_mpp_a10_pipelines() {
     if ((metal_planar_q6k_mode() & kPlanarQ6KMoe) != 0) {
         strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_down_f16_q6_K_n8", err, true);
     }
+    if (mode == 2 && metal_planar_moe_n16_enabled()) warm_n16_pipelines(mode, err);
 }
 
 void metal_moe_mpp_a10_release_scratch(void* stream) noexcept {
@@ -2134,13 +2324,14 @@ bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
                            int n_embd, int n_ff, int n, float clamp_limit,
                            const float* xn, const int32_t* ids,
                            const float* d_wts, float* fo, void* stream,
-                           const void* xn_h_pre, bool add_to_out, bool planar_q6_n8) {
+                           const void* xn_h_pre, bool add_to_out, bool planar_q6_n8,
+                           bool planar_moe_n16) {
     const int mode = metal_moe_mpp_a10_mode();
     if (mode == 0) return false;
     return execute_mode(mode, table, gu_type, d_type, up_off, down_off, n_expert, n_used,
                         n_embd, n_ff, n, clamp_limit, xn, ids, d_wts, fo, stream,
                         xn_h_pre, add_to_out, /*unchunked=*/false, planar_q6_n8,
-                        metal_moe_mpp_a10_q3_enabled());
+                        planar_moe_n16, metal_moe_mpp_a10_q3_enabled());
 }
 
 }  // namespace strata::poly

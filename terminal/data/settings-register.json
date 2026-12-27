@@ -30737,6 +30737,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PLANAR_MOE_N16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 870,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Graduation-candidate opt-in (=1, strictly OFF by default on all tiers): load-time 0-VRAM in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 routed MoE repack plus Apple10 Metal 4 M_CAP=32 adaptive zero-weight-TGSM register-direct NAX routed MoE kernels, prefill dq_i8_row decoders, solo ICB moe_a10 N16 kernels, and pure-MSL planar_n16_ids_q8_1 fallback. Requires Apple10 Metal4Mpp, all-cached experts, and no dense-requant/split/SME. Set =0 or leave unset for byte-identical default path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PLANAR_Q6K",
    "backends": [
     "metal"

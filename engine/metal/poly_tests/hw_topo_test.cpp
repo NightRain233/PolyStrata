@@ -2954,6 +2954,92 @@ void test_fast_load_auto_tier_matrix() {
     }
 }
 
+void test_planar_moe_n16_policy_matrix() {
+    using strata::poly::metal_planar_moe_n16_allowed;
+    using strata::poly::metal_planar_moe_n16_enabled;
+    using strata::poly::metal_planar_moe_n16_flag_on;
+    using strata::poly::metal_planar_moe_n16_set_override;
+
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * GiB;
+        return t;
+    };
+
+    const MetalHwTopo tiers[] = {
+        make_topo(false, false, 15, 10,  24),  // Apple8 M3 24 GiB
+        make_topo(false, false, 16, 10,  16),  // Apple9 M4 16 GiB
+        make_topo(false, false, 16, 20,  48),  // Apple9 M4 Pro 48 GiB
+        make_topo(true,  false, 17, 10,  16),  // Apple10 M5 16 GiB
+        make_topo(true,  false, 17, 20,  64),  // Apple10 M5 Pro 64 GiB
+        make_topo(true,  false, 17, 40, 128),  // Apple10 M5 Max 128 GiB
+        make_topo(true,  false, 17, 80, 256),  // Apple10 M5 Ultra 256 GiB
+        make_topo(true,  true,  18, 64, 256),  // Apple11 256 GiB
+    };
+
+    // 1. Strictly Default-OFF on ALL tiers (both autotune=1 and autotune=0) when env is unset.
+    metal_planar_moe_n16_set_override(-1);
+    const int env_raw = parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16");
+    if (env_raw <= 0) {
+        for (const MetalHwTopo& t : tiers) {
+            set_hw_topo_override_for_test(&t);
+            for (int at : {0, 1}) {
+                set_metal_autotune_override_for_test(at);
+                CHECK(!metal_planar_moe_n16_flag_on());
+                CHECK(!metal_planar_moe_n16_enabled());
+                CHECK(!metal_planar_moe_n16_allowed(true, true, false, false, true, true, true, false, false));
+            }
+        }
+    }
+
+    // 2. Explicit override=0 stays OFF everywhere even on Apple10 Ultra 256 GiB + autotune=1.
+    metal_planar_moe_n16_set_override(0);
+    set_metal_autotune_override_for_test(1);
+    for (const MetalHwTopo& t : tiers) {
+        set_hw_topo_override_for_test(&t);
+        CHECK(!metal_planar_moe_n16_flag_on());
+        CHECK(!metal_planar_moe_n16_enabled());
+        CHECK(!metal_planar_moe_n16_allowed(true, true, false, false, true, true, true, false, false));
+    }
+
+    // 3. Explicit override=1: requires is_apple10 && mm_backend() == Metal4Mpp && !force_m3.
+    metal_planar_moe_n16_set_override(1);
+    CHECK(metal_planar_moe_n16_flag_on());
+    const bool has_m4 = (mm_backend() == MmBackend::Metal4Mpp);
+    for (const MetalHwTopo& t : tiers) {
+        set_hw_topo_override_for_test(&t);
+        const bool want = t.is_apple10 && has_m4 && !metal_force_m3_enabled();
+        CHECK(metal_planar_moe_n16_enabled() == want);
+        CHECK(metal_planar_moe_n16_allowed(true, true, false, false, true, true, true, false, false) == want);
+    }
+
+    // 4. Individual safety guard rejections on Apple10 + force_m3 rollback.
+    const MetalHwTopo a10_64 = make_topo(true, false, 17, 20, 64);
+    set_hw_topo_override_for_test(&a10_64);
+    CHECK(!metal_planar_moe_n16_allowed(false, true, false, false, true, true, true, false, false));  // !metal_optimize
+    CHECK(!metal_planar_moe_n16_allowed(true, false, false, false, true, true, true, false, false));  // !all_cached
+    CHECK(!metal_planar_moe_n16_allowed(true, true, true,  false, true, true, true, false, false));   // dense_requant
+    CHECK(!metal_planar_moe_n16_allowed(true, true, false, true,  true, true, true, false, false));   // is_split
+    CHECK(!metal_planar_moe_n16_allowed(true, true, false, false, false, true, true, false, false));  // !big_ram_ok
+    CHECK(!metal_planar_moe_n16_allowed(true, true, false, false, true, false, true, false, false));  // !moe_a10_ok
+    CHECK(!metal_planar_moe_n16_allowed(true, true, false, false, true, true, false, false, false));  // !moe_mpp_a10_ok
+    CHECK(!metal_planar_moe_n16_allowed(true, true, false, false, true, true, true,  true,  false));  // has_sme_runner
+
+    set_metal_force_m3_override_for_test(1);
+    CHECK(!metal_planar_moe_n16_enabled());
+    CHECK(!metal_planar_moe_n16_allowed(true, true, false, false, true, true, true, false, false));
+
+    set_metal_force_m3_override_for_test(-1);
+    set_hw_topo_override_for_test(nullptr);
+    set_metal_autotune_override_for_test(-1);
+    metal_planar_moe_n16_set_override(-1);
+}
+
 }  // namespace
 
 int main() {
@@ -2975,6 +3061,7 @@ int main() {
     test_metal_tier_precision_flags_and_log();
     test_two_layer_option_a_and_leak_seals();
     test_fast_load_auto_tier_matrix();
+    test_planar_moe_n16_policy_matrix();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

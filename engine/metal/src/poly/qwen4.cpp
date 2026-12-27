@@ -4072,8 +4072,7 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                               const float* gr_xn, float* out, void* out_xq, unsigned* /*q8_cnt*/,
                               int n_embd, int hc, int hc_lr, int rows, void* stream) {
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
-        const auto fmt = metal_planar_pack_query(w_up);
-        if (fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8) return false;
+        if (metal_planar_pack_query(w_up) != PlanarPackFormat::None) return false;
     }
     if (rows <= 0 || rows > 64 || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0) return false;
     if (!w_up || (!lo_f32 && !lo_xq) || !gr_xn || !out) return false;
@@ -4155,8 +4154,7 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
                            float* lo, void* lo_xq, float* inject, unsigned* /*q8_cnt*/,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
-        const auto fmt = metal_planar_pack_query(w);
-        if (fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8) return false;
+        if (metal_planar_pack_query(w) != PlanarPackFormat::None) return false;
     }
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || hc_lr <= 0 || (hc_lr % 32) != 0 || hc_dim <= 0)
         return false;
@@ -4461,8 +4459,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
         auto is_packed_tile = [](const void* ptr) noexcept {
             if (!ptr) return false;
-            const auto fmt = metal_planar_pack_query(ptr);
-            return fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8;
+            return metal_planar_pack_query(ptr) != PlanarPackFormat::None;
         };
         if (is_packed_tile(w_down) || is_packed_tile(w_inj) || is_packed_tile(w_up)) return false;
     }

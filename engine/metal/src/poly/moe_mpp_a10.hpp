@@ -52,8 +52,10 @@ bool metal_moe_gu_f16_k256_enabled() noexcept;
 
 /// Eligibility check for (gu_type, d_type, n_expert, n_embd, n_ff) under current gate state.
 /// When `planar_q6_n8` is true, also requires d_type == 14 and the active mode's q6_K_n8 Down kernel ready.
+/// When `planar_moe_n16` is true, requires mode in {2, 3, 4}, gu_type in {12, 13}, d_type in {13, 14},
+/// and the planar N=16 kernel library ready (mutually exclusive with planar_q6_n8).
 bool metal_moe_mpp_a10_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff,
-                                 bool planar_q6_n8 = false) noexcept;
+                                 bool planar_q6_n8 = false, bool planar_moe_n16 = false) noexcept;
 
 /// Required byte alignment for a superblock-quantized weight offset in moe_mpp_a10 kernels.
 bool metal_moe_mpp_a10_off_aligned(int type, size_t off) noexcept;
@@ -76,7 +78,7 @@ bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
                            const float* xn, const int32_t* ids,
                            const float* d_wts, float* fo, void* stream,
                            const void* xn_h_pre = nullptr, bool add_to_out = true,
-                           bool planar_q6_n8 = false);
+                           bool planar_q6_n8 = false, bool planar_moe_n16 = false);
 
 namespace metal_detail {
 
@@ -100,6 +102,12 @@ Slc4ChunkLimits resolve_slc4_chunk_limits(const MetalHwTopo& topo, bool autotune
 
 /// Embedded/read MSL source for moe_mpp_a10.metal (for compile-checks and parity tests).
 const std::string& moe_mpp_a10_source();
+
+/// Embedded/read MSL source for moe_mpp_a10_n16.metal (lazy opt-in planar N=16 library).
+const std::string& moe_mpp_a10_n16_source();
+
+/// Count of planar N=16 pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while gate is OFF).
+size_t moe_mpp_a10_warmed_n16_pipelines_for_test() noexcept;
 
 /// Total bytes currently allocated in MoeMppA10Scratch (strictly 0 when disabled or non-Apple10).
 size_t moe_mpp_a10_scratch_allocated_bytes() noexcept;
@@ -138,7 +146,8 @@ bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d
                           const float* xn, const int32_t* ids,
                           const float* d_wts, float* fo, void* stream,
                           const void* xn_h_pre = nullptr, bool add_to_out = true,
-                          bool unchunked = false, bool planar_q6_n8 = false);
+                          bool unchunked = false, bool planar_q6_n8 = false,
+                          bool planar_moe_n16 = false);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

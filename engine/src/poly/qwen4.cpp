@@ -7858,6 +7858,7 @@ void Qwen4::on_loaded() {
     const bool had_head_q6_n8 = output_planar_q6_n8_;
     {
         const auto t_repack = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        maybe_repack_planar_moe_n16();
         maybe_repack_planar_q6k();
         maybe_repack_planar_q8_k8();
         if (sprof) sprof_repack_ms += sprof_ms(t_repack, std::chrono::steady_clock::now());
@@ -22982,7 +22983,8 @@ bool Qwen4::can_moe_a10(const Layer& L, int il, int n) const {
     if (L.mixed() || situ_beta_ > 0.f || gelu_ || !d_grp_) return false;
     if (std::isfinite(clamp_exp_[(size_t) il]) && clamp_exp_[(size_t) il] > 0.f) return false;
     if (!L.h_s_gate.empty() || !L.h_s_up.empty()) return false;
-    return poly::metal_moe_a10_fits((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, n, n_used_);
+    return poly::metal_moe_a10_fits((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, n, n_used_,
+                                    L.planar_moe_n16);
 }
 
 bool Qwen4::a10_ffn_skips_xq(const Layer& L, int il, int n) const {
@@ -23011,6 +23013,7 @@ bool Qwen4::a10_ffn_skips_xq(const Layer& L, int il, int n) const {
         const bool capturing =
             recording_ || (st_ != nullptr && gpu::stream_capturing(static_cast<gpu::Stream>(st_)));
         const bool b64_moe_ok =
+            !L.planar_moe_n16 &&
             poly::metal_moe_a10_b64_enabled() &&
             poly::metal_moe_a10_b64_fits((int) L.gu_type, (int) L.d_type, n_expert_, n_used_,
                                          n_embd_, n_ff_exp_, 32, L.planar_q6_n8) &&
@@ -23020,12 +23023,13 @@ bool Qwen4::a10_ffn_skips_xq(const Layer& L, int il, int n) const {
                                                       : ((L.gu2() & 7ULL) == 0ULL))) &&
             (!(opt_.graphs || capturing) || metal_detail::moe_a10_b64_scratch_allocated_bytes() > 0);
         const bool mpp_a10_ok =
+            !L.planar_moe_n16 &&
             !capturing &&
             (!opt_.graphs || ro_step_verify_ || !L.fixed || b64_moe_ok) &&
             poly::metal_moe_mpp_a10_enabled() &&
             poly::metal_moe_gu_f16_k256_enabled() &&
             poly::metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
-                                              L.planar_q6_n8) &&
+                                              L.planar_q6_n8, L.planar_moe_n16) &&
             poly::metal_moe_mpp_a10_off_aligned((int) L.gu_type, L.gu_bytes) &&
             (L.planar_q6_n8 ? ((L.gu2() & 15ULL) == 0ULL)
                             : poly::metal_moe_mpp_a10_off_aligned((int) L.d_type, L.gu2()));
@@ -23151,7 +23155,7 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
                 }
             }
             if (poly::metal_moe_a10_gu((int) L.gu_type, table, L.gu_bytes, d_grp_, ffn_xh,
-                                       n_embd_, n_ff_exp_, n, n_used_, st_)) {
+                                       n_embd_, n_ff_exp_, n, n_used_, st_, L.planar_moe_n16)) {
                 if (!sh_down_done) {
                     run_sh_down();
                 }
@@ -23159,7 +23163,8 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
                 {
                     MetalParallelScope par(*this, !sh_gate_done);
                     dn_ok = poly::metal_moe_a10_down((int) L.d_type, table, L.gu2(), d_grp_, d_,
-                                                     n_ff_exp_, n_embd_, n, n_used_, st_, L.planar_q6_n8);
+                                                     n_ff_exp_, n_embd_, n, n_used_, st_,
+                                                     L.planar_q6_n8, L.planar_moe_n16);
                     if (!sh_gate_done) {
                         q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
                         sh_gate_done = true;
@@ -23195,7 +23200,7 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
 
     // Wave 3: routed gate+up(+SwiGLU+Q8_1), overlapping sh_down (mode 2) or q4_shexp_gate_mul (mode 1, FE=0).
     bool fused_q8 = false;
-    const bool can_routed_gu_q8 = opt_.metal_optimize && !L.mixed() && !(situ_beta_ > 0.f) && !gelu_ &&
+    const bool can_routed_gu_q8 = !L.planar_moe_n16 && opt_.metal_optimize && !L.mixed() && !(situ_beta_ > 0.f) && !gelu_ &&
                                   (!std::isfinite(clamp_exp_[(size_t) il]) || clamp_exp_[(size_t) il] <= 0.f) &&
                                   L.h_s_gate.empty() && L.h_s_up.empty() && (n_ff_exp_ % 32 == 0) &&
                                   native_mmvq_ids_gu_swiglu_q8_supported((int) L.gu_type);
@@ -23216,13 +23221,22 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         {
             const bool par_w3 = !sh_down_done || !sh_gate_done;
             MetalParallelScope par(*this, par_w3);
-            const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp,
-                                           grp != nullptr};
-            kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
-            if (L.mixed()) {
-                const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff,
-                                          lane_slots_, grp, grp != nullptr};
-                kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
+            if (L.planar_moe_n16) {
+                poly::planar_n16_ids_q8_1((int) L.gu_type, table, d_ids_, 0, xq_, xq_row, n_used_,
+                                          g_, 2 * ff, rr, n_embd_, n_ff_exp_, st_,
+                                          poly::metal_fast_math_enabled());
+                poly::planar_n16_ids_q8_1((int) L.u_type, table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_,
+                                          g_ + ff, 2 * ff, rr, n_embd_, n_ff_exp_, st_,
+                                          poly::metal_fast_math_enabled());
+            } else {
+                const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp,
+                                               grp != nullptr};
+                kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
+                if (L.mixed()) {
+                    const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff,
+                                              lane_slots_, grp, grp != nullptr};
+                    kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
+                }
             }
             if (!sh_down_done) {
                 run_sh_down();
@@ -23252,7 +23266,12 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
     if (!fused_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);
     {
         MetalParallelScope par(*this, !sh_gate_done);
-        if (L.planar_q6_n8 && L.d_type == 14u) {
+        if (L.planar_moe_n16) {
+            poly::planar_n16_ids_q8_1((int) L.d_type, table, d_ids_, L.gu2(), q8_,
+                                      kernels::native_q8_1_bytes(n_ff_exp_), 1,
+                                      d_, (size_t) n_embd_, rr, n_ff_exp_, n_embd_,
+                                      st_, poly::metal_fast_math_enabled());
+        } else if (L.planar_q6_n8 && L.d_type == 14u) {
             poly::planar_q6_n8_ids_q8_1(table, d_ids_, L.gu2(), q8_,
                                          kernels::native_q8_1_bytes(n_ff_exp_), 1,
                                          d_, (size_t) n_embd_, rr, n_ff_exp_, n_embd_,
