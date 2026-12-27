@@ -66,6 +66,18 @@ public:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     void begin_card_load_rows() override;
     void end_card_load_rows(bool commit_hot_ring) override;
+    bool supports_disk_kv_direct_mount() const override;
+    size_t disk_kv_block_bytes() const override;
+    size_t disk_idx_block_bytes() const override;
+    int disk_kv_cold_layers() const override;
+    size_t disk_kv_cold_row_stride() const override;
+    void save_disk_idx_block(int64_t block_index, uint8_t* dst) override;
+    void load_disk_idx_block(int64_t block_index, const uint8_t* src) override;
+    bool read_disk_kv_block(int64_t block_index, uint64_t off, uint8_t* dst, uint64_t len) const override;
+    void sync_disk_kv_cold() override;
+    DiskKvColdDetach detach_kv_cold_for_disk_park(int64_t end) override;
+    void mount_kv_cold_blocks(std::vector<MountedKvBlock> blocks) override;
+    void unmount_kv_cold_blocks() noexcept override;
     bool supports_pinned_park() const noexcept override;
     size_t pinned_park_flat_bytes(int64_t first, int64_t n) const override;
     PinnedParkAlloc alloc_pinned_park_buffer(size_t bytes) override;
@@ -921,6 +933,7 @@ private:
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_kv_cold_interleave_enabled() noexcept;
+    static bool metal_disk_kv_direct_mount_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static int metal_kv_cold_io_threads() noexcept;
@@ -1157,10 +1170,18 @@ private:
     int64_t kv_cold_file_bytes_ = 0;
     std::unique_ptr<KvColdIoPool> hk_io_pool_;
     int hk_io_pool_threads_ = 0;
-    void kv_cold_open(int n_layers);
+    bool disk_kv_direct_mount_active_ = false;
+    bool disk_kv_direct_mount_logged_ = false;
+    size_t disk_idx_block_bytes_ = 0;
+    std::vector<MountedKvBlock> mounted_kv_blocks_;
+    int64_t mounted_kv_rows_ = 0;
+    void refresh_disk_kv_direct_mount();
+    void truncate_mounted_kv_for_pos(int64_t pos);
+    void kv_cold_open(int n_layers, bool quiet = false);
     void kv_cold_close() noexcept;
     int64_t kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept;
     void kv_cold_pread(void* dst, size_t len, int64_t off) const;
+    void kv_cold_pread_interleaved_raw(int cold_layer_idx, int64_t row0, int64_t n_rows, uint8_t* dst) const;
     void kv_cold_pwrite(const void* src, size_t len, int64_t off) const;
     void kv_cold_read_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
                                   uint8_t* const* plane_dst) const;

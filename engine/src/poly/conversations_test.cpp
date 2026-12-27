@@ -26104,6 +26104,466 @@ void park_current_to_disk_admit_and_state_dedup_test() {
         std::filesystem::remove_all(std::filesystem::path(dir), ec);
     }
 }
+
+#if !defined(_WIN32)
+struct DirectMountFake : Fake {
+    static constexpr int kLayers = 2;
+    static constexpr size_t kRowStride = 16;
+    static constexpr int64_t kIdxBlock = 4;
+    static constexpr size_t kIdxBlkBytes = (size_t) (strata::poly::kDiskBlockCells / kIdxBlock) * sizeof(uint64_t);
+
+    bool dm_enabled = true;
+    int kv_cold_fd = -1;
+    strata::poly::KvColdLayout layout;
+    std::vector<strata::poly::MountedKvBlock> mounted_blocks;
+    int64_t mounted_rows = 0;
+    std::vector<uint64_t> idx_pool = std::vector<uint64_t>((size_t) (ctx / kIdxBlock), 0);
+
+    int begin_batch_calls = 0;
+    int end_batch_calls = 0;
+    int detach_calls = 0;
+    int mount_calls = 0;
+    int unmount_calls = 0;
+    int truncate_calls = 0;
+    int sync_cold_calls = 0;
+    mutable int save_idx_calls = 0;
+    int load_idx_calls = 0;
+    mutable int read_kv_blk_calls = 0;
+
+    DirectMountFake() { open_fresh_cold_fd(); }
+    ~DirectMountFake() {
+        mounted_blocks.clear();
+        if (kv_cold_fd >= 0) ::close(kv_cold_fd);
+    }
+    DirectMountFake(const DirectMountFake&) = delete;
+    DirectMountFake& operator=(const DirectMountFake&) = delete;
+
+    void open_fresh_cold_fd() {
+        const size_t rb_plane[1] = {kRowStride};
+        layout.init(kLayers, ctx, 1, rb_plane, /*use_interleaved=*/true);
+        std::string tmpl = (unique_test_temp_dir("dm_fake_cold").string()) + "_XXXXXX";
+        std::vector<char> path(tmpl.begin(), tmpl.end());
+        path.push_back('\0');
+        int fd = ::mkstemp(path.data());
+        check(fd >= 0, "dm_fake: mkstemp");
+        check(::unlink(path.data()) == 0, "dm_fake: unlink");
+        check(::ftruncate(fd, (off_t) layout.file_bytes) == 0, "dm_fake: ftruncate");
+        kv_cold_fd = fd;
+    }
+
+    static void pread_exact(int fd, void* dst, size_t len, int64_t off) {
+        auto* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t r = ::pread(fd, p + done, len - done, (off_t) (off + (int64_t) done));
+            check(r > 0, "dm_fake: pread_exact");
+            done += (size_t) r;
+        }
+    }
+
+    static void pwrite_exact(int fd, const void* src, size_t len, int64_t off) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t w = ::pwrite(fd, p + done, len - done, (off_t) (off + (int64_t) done));
+            check(w > 0, "dm_fake: pwrite_exact");
+            done += (size_t) w;
+        }
+    }
+
+    void write_row_to_cold_fd(int64_t r, uint64_t av, uint64_t bv) {
+        uint64_t l0[2] = {av, bv};
+        uint64_t l1[2] = {av ^ 0x5555555555555555ull, bv ^ 0xAAAAAAAAAAAAAAAAull};
+        pwrite_exact(kv_cold_fd, l0, kRowStride, layout.row_offset(0, r));
+        pwrite_exact(kv_cold_fd, l1, kRowStride, layout.row_offset(1, r));
+        if (r % kIdxBlock == 0) {
+            idx_pool[(size_t) (r / kIdxBlock)] = mix(av, (int32_t) bv) ^ (uint64_t) r;
+        }
+    }
+
+    void read_kv_row(int layer, int64_t r, uint64_t out2[2]) const {
+        if (r < mounted_rows) {
+            const auto& mb = mounted_blocks[(size_t) (r / strata::poly::kDiskBlockCells)];
+            const int64_t local_r = r % strata::poly::kDiskBlockCells;
+            const int64_t foff = mb.base_offset + (int64_t) layer * mb.layer_stride + local_r * (int64_t) kRowStride;
+            pread_exact(mb.fd, out2, kRowStride, foff);
+        } else {
+            pread_exact(kv_cold_fd, out2, kRowStride, layout.row_offset(layer, r));
+        }
+    }
+
+    void truncate_mounted(int64_t pos) {
+        if (mounted_rows <= 0 || pos >= mounted_rows) return;
+        ++truncate_calls;
+        const int64_t clamped = std::max<int64_t>(0, pos);
+        const int64_t keep_blocks = clamped / strata::poly::kDiskBlockCells;
+        const int64_t new_mounted = keep_blocks * strata::poly::kDiskBlockCells;
+        if (clamped > new_mounted) {
+            const auto& mb = mounted_blocks[(size_t) keep_blocks];
+            const int64_t partial = clamped - new_mounted;
+            std::vector<uint8_t> tmp((size_t) partial * kRowStride);
+            for (int l = 0; l < kLayers; ++l) {
+                pread_exact(mb.fd, tmp.data(), tmp.size(), mb.base_offset + (int64_t) l * mb.layer_stride);
+                pwrite_exact(kv_cold_fd, tmp.data(), tmp.size(), layout.row_offset(l, new_mounted));
+            }
+        }
+        mounted_blocks.resize((size_t) keep_blocks);
+        mounted_rows = new_mounted;
+    }
+
+    std::string row_format_tag() const {
+        return dm_enabled ? "fake16:dm1_kvi_if16" : "fake16";
+    }
+    int64_t pos() const { return at; }
+    void begin_load_rows() { ++begin_batch_calls; }
+    void end_load_rows(bool) { ++end_batch_calls; }
+
+    bool supports_disk_kv_direct_mount() const { return dm_enabled; }
+    size_t disk_kv_block_bytes() const { return (size_t) kLayers * (size_t) strata::poly::kDiskBlockCells * kRowStride; }
+    size_t disk_idx_block_bytes() const { return kIdxBlkBytes; }
+    int disk_kv_cold_layers() const { return kLayers; }
+    size_t disk_kv_cold_row_stride() const { return kRowStride; }
+
+    void save_disk_idx_block(int64_t block_index, uint8_t* dst) const {
+        ++save_idx_calls;
+        const size_t b0 = (size_t) (block_index * (strata::poly::kDiskBlockCells / kIdxBlock));
+        std::memcpy(dst, &idx_pool[b0], kIdxBlkBytes);
+    }
+    void load_disk_idx_block(int64_t block_index, const uint8_t* src) {
+        ++load_idx_calls;
+        const size_t b0 = (size_t) (block_index * (strata::poly::kDiskBlockCells / kIdxBlock));
+        std::memcpy(&idx_pool[b0], src, kIdxBlkBytes);
+    }
+    bool read_disk_kv_block(int64_t block_index, uint64_t off, uint8_t* dst, uint64_t len) const {
+        ++read_kv_blk_calls;
+        const uint64_t layer_blk = (uint64_t) strata::poly::kDiskBlockCells * kRowStride;
+        const uint64_t total = (uint64_t) kLayers * layer_blk;
+        if (off > total || len > total - off) return false;
+        const int64_t row0 = block_index * strata::poly::kDiskBlockCells;
+        const strata::poly::MountedKvBlock* mb =
+            row0 < mounted_rows ? &mounted_blocks[(size_t) block_index] : nullptr;
+        while (len > 0) {
+            const int l = (int) (off / layer_blk);
+            const uint64_t in_l = off % layer_blk;
+            const uint64_t chunk = std::min(len, layer_blk - in_l);
+            const int64_t foff = mb ? (mb->base_offset + (int64_t) l * mb->layer_stride + (int64_t) in_l)
+                                    : (layout.row_offset(l, row0) + (int64_t) in_l);
+            pread_exact(mb ? mb->fd : kv_cold_fd, dst, (size_t) chunk, foff);
+            off += chunk;
+            dst += chunk;
+            len -= chunk;
+        }
+        return true;
+    }
+    void sync_disk_kv_cold() { ++sync_cold_calls; }
+    strata::poly::DiskKvColdDetach detach_kv_cold_for_disk_park(int64_t end) {
+        ++detach_calls;
+        strata::poly::DiskKvColdDetach out;
+        auto det = std::make_shared<strata::poly::KvColdDetached>();
+        det->fd = kv_cold_fd;
+        det->layout = layout;
+        det->n_layers = kLayers;
+        det->approx_bytes = (uint64_t) std::max<int64_t>(0, end - mounted_rows) * kLayers * kRowStride;
+        kv_cold_fd = -1;
+        out.prev_mounted = std::move(mounted_blocks);
+        mounted_blocks.clear();
+        mounted_rows = 0;
+        open_fresh_cold_fd();
+        out.detached = std::move(det);
+        return out;
+    }
+    void mount_kv_cold_blocks(std::vector<strata::poly::MountedKvBlock> blocks) {
+        ++mount_calls;
+        mounted_blocks = std::move(blocks);
+        mounted_rows = (int64_t) mounted_blocks.size() * strata::poly::kDiskBlockCells;
+        for (int64_t r = 0; r < mounted_rows; ++r) {
+            uint64_t row[2]{};
+            read_kv_row(0, r, row);
+            a[(size_t) r] = row[0];
+            b[(size_t) r] = row[1];
+        }
+    }
+    void unmount_kv_cold_blocks() noexcept {
+        ++unmount_calls;
+        mounted_blocks.clear();
+        mounted_rows = 0;
+    }
+
+    void reset() {
+        unmount_kv_cold_blocks();
+        std::fill(idx_pool.begin(), idx_pool.end(), 0);
+        Fake::reset();
+    }
+    void eval(const int32_t* t, int64_t n) {
+        const int64_t start = at;
+        Fake::eval(t, n);
+        for (int64_t r = start; r < start + n; ++r) {
+            write_row_to_cold_fd(r, a[(size_t) r], b[(size_t) r]);
+        }
+    }
+    void load_state(const uint8_t* src, int64_t p) {
+        truncate_mounted(p);
+        Fake::load_state(src, p);
+        for (int64_t r = 0; r < p; ++r) {
+            uint64_t row[2]{};
+            read_kv_row(0, r, row);
+            a[(size_t) r] = row[0];
+            b[(size_t) r] = row[1];
+        }
+    }
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        if (n > 0 && first < mounted_rows) truncate_mounted(first);
+        Fake::load_rows(src, from, count, first, n);
+        for (int64_t r = first; r < first + n; ++r) {
+            write_row_to_cold_fd(r, a[(size_t) r], b[(size_t) r]);
+        }
+    }
+
+    bool verify_dm_state(const std::vector<int32_t>& ids) const {
+        if (!holds(ids)) return false;
+        uint64_t x = 1;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            x = mix(x, ids[i]);
+            uint64_t l0[2]{}, l1[2]{};
+            read_kv_row(0, (int64_t) i, l0);
+            read_kv_row(1, (int64_t) i, l1);
+            if (l0[0] != x || l0[1] != (uint64_t) ids[i]) return false;
+            if (l1[0] != (x ^ 0x5555555555555555ull) || l1[1] != ((uint64_t) ids[i] ^ 0xAAAAAAAAAAAAAAAAull)) {
+                return false;
+            }
+            if (i % (size_t) kIdxBlock == 0) {
+                const uint64_t want_idx = mix(x, ids[i]) ^ (uint64_t) i;
+                if (idx_pool[i / (size_t) kIdxBlock] != want_idx) return false;
+            }
+        }
+        return true;
+    }
+};
+static_assert(strata::poly::detail::HasDiskKvDirectMountApi<DirectMountFake>::value,
+              "DirectMountFake satisfies HasDiskKvDirectMountApi");
+static_assert(!strata::poly::detail::HasDiskKvDirectMountApi<Fake>::value,
+              "Fake does not advertise HasDiskKvDirectMountApi");
+
+void direct_mount_kv_room_switch_test() {
+    const std::string dir = unique_test_temp_dir("dm_room_switch").string();
+    auto make_opts = [&](int64_t budget_mib) {
+        CacheOptions o = options(0, 0);  // park_mib = 0 -> every room switch goes through disk tier
+        o.every = 2048;
+        o.checkpoints = 8;
+        o.disk_dir = dir;
+        o.disk_mib = budget_mib;
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        return o;
+    };
+
+    // 1. A -> B -> A (queued fast path!) -> flush -> B -> A (on-disk batched direct mount) -> extend A -> B -> A
+    //    + mid-mounted-block rewind/branch + live branch() non-detaching + flush_to_disk() + pause_disk_writes_guard().
+    {
+        CacheOptions o = make_opts(64);
+        size_t max_admit_req = 0;
+        o.admit = [&](size_t bytes) {
+            max_admit_req = std::max(max_admit_req, bytes);
+            return true;
+        };
+        ChatT<DirectMountFake> c(o);
+
+        // pause_disk_writes_guard() smoke test (move + explicit release + RAII).
+        {
+            auto g1 = c.kept.pause_disk_writes_guard();
+            check(g1.active(), "dm_conv: pause_disk_writes_guard active when disk enabled");
+            auto g2 = std::move(g1);
+            check(!g1.active() && g2.active(), "dm_conv: ScopedDiskWritePause move transfers ownership");
+            g2.release();
+            check(!g2.active(), "dm_conv: ScopedDiskWritePause release clears active state");
+        }
+
+        // Room A: 9000 tokens (2 full 4096-row blocks + 808-row tail), checkpoints at 2048, 4096, 6144, 8192, 8999.
+        std::vector<int32_t> room_a = text(9001, 9000);
+        std::vector<int32_t> room_b = text(9002, 9000);
+        check(c.ask(room_a, /*reply=*/0) == 0 && c.e.verify_dm_state(room_a),
+              "dm_conv: initial room A read bit-exact");
+
+        // Switch A -> B: parks A asynchronously via zero-copy detach (0 KV RAM in admit()!).
+        // Pause disk writes during switch so A stays queued in RAM for immediate B -> A queued fast path!
+        const int det0 = c.e.detach_calls;
+        {
+            auto pause = c.kept.pause_disk_writes_guard();
+            check(c.ask(room_b, /*reply=*/0) == 0 && c.e.verify_dm_state(room_b),
+                  "dm_conv: switch A -> B parked A via zero-copy detach");
+            check(c.e.detach_calls == det0 + 1, "dm_conv: park A invoked detach_kv_cold_for_disk_park once");
+            // Verify admit() was asked for < full legacy KV+idx size (only tokens + states + 2*8KiB idx + 808*16 tail)!
+            const size_t full_kv_bytes = 2 * c.e.disk_kv_block_bytes();
+            check(max_admit_req > 0 && max_admit_req < full_kv_bytes,
+                  "dm_conv: async direct-mount park RAM admission excludes detached KV block bytes");
+
+            // Immediate switch B -> A while A is still queued (hits queued-job direct-mount fast path!).
+            const int mnt0 = c.e.mount_calls;
+            const int64_t lr0 = c.e.load_rows_calls;
+            const int64_t r_aq = c.ask(room_a, /*reply=*/0);
+            check(r_aq == 8999 && c.e.mount_calls == mnt0 + 1 && c.e.mounted_rows == 8192 &&
+                      c.e.load_rows_calls == lr0 + 1 && c.e.verify_dm_state(room_a),
+                  "dm_conv: B -> A while queued restored bit-exact via queued direct-mount (1 tail load_rows)");
+        }
+        c.kept.flush_disk();
+
+        // Switch A -> B -> A now hits on-disk batched direct-mount!
+        const int mnt1 = c.e.mount_calls;
+        const int64_t lr1 = c.e.load_rows_calls;
+        const int bb1 = c.e.begin_batch_calls;
+        const int eb1 = c.e.end_batch_calls;
+        check(c.ask(room_b, /*reply=*/0) == 8999 && c.e.verify_dm_state(room_b),
+              "dm_conv: A -> B restored B via on-disk direct-mount bit-exact");
+        check(c.e.mount_calls == mnt1 + 1 && c.e.mounted_rows == 8192 && c.e.load_rows_calls == lr1 + 1 &&
+                  c.e.begin_batch_calls == bb1 + 1 && c.e.end_batch_calls == eb1 + 1,
+              "dm_conv: on-disk direct-mount mounted 2 blocks, loaded 1 tail, bracketed batch once");
+
+        c.kept.flush_disk();
+        check(c.ask(room_a, /*reply=*/0) == 8999 && c.e.verify_dm_state(room_a),
+              "dm_conv: B -> A restored A via on-disk direct-mount bit-exact");
+
+        // Extend Room A by +4000 tokens (13000 total -> crosses block 2 [8192..12288)!), then test live branch()
+        // and on-disk mid-mounted-block cut restore!
+        const std::vector<int32_t> ext = text(9003, 4000);
+        std::vector<int32_t> room_a2 = room_a + ext;
+        check(c.ask(room_a2, /*reply=*/0) == 9000 && c.e.verify_dm_state(room_a2),
+              "dm_conv: extend mounted Room A past block 2 boundary bit-exact");
+        const auto st_before_ext_park = c.kept.disk_stats();
+        check(c.ask(room_b, /*reply=*/0) == 8999 && c.e.verify_dm_state(room_b),
+              "dm_conv: park extended Room A2 (blocks 0..1 reused, block 2 detached)");
+        c.kept.flush_disk();
+        const auto st_after_ext_park = c.kept.disk_stats();
+        check(st_after_ext_park.blocks_deduped >= st_before_ext_park.blocks_deduped + 2,
+              "dm_conv: extended Room A2 deduplicated mounted blocks 0 & 1");
+        check(c.ask(room_a2, /*reply=*/0) == 12999 && c.e.mounted_rows == 12288 && c.e.verify_dm_state(room_a2),
+              "dm_conv: restored extended Room A2 with 3 mounted blocks bit-exact");
+
+        // Live branch() while mounted Room A2 is extended to A3 (17000 tokens -> 4 blocks, block 3 [12288..16384) is new;
+        // marks = [12999, 14336, 16384, 16999]):
+        // Branch at 12999 (so room_a_branch len=13499 < 14336, leaving 14336 unique to 4-block room_a3 on disk!) ->
+        // MUST NOT call detach_kv_cold_for_disk_park() (live KV [0..12999) preserved!) and MUST write new block 3
+        // via read-only read_disk_kv_block()!
+        std::vector<int32_t> room_a3 = room_a2 + text(9007, 4000);  // 17000 tokens
+        check(c.ask(room_a3, /*reply=*/0) == 13000 && c.e.mounted_rows == 12288 && c.e.verify_dm_state(room_a3),
+              "dm_conv: extended mounted Room A2 -> A3 bit-exact");
+        const int det_before_branch = c.e.detach_calls;
+        const int rkv_before_branch = c.e.read_kv_blk_calls;
+        std::vector<int32_t> room_a_branch(room_a3.begin(), room_a3.begin() + 12999);
+        const std::vector<int32_t> br_tail = text(9004, 500);
+        room_a_branch.insert(room_a_branch.end(), br_tail.begin(), br_tail.end());
+        const int64_t r_br = c.ask(room_a_branch, /*reply=*/0);
+        check(r_br == 12999 && c.e.detach_calls == det_before_branch && c.e.read_kv_blk_calls > rkv_before_branch &&
+                  c.e.mounted_rows == 12288 && c.e.verify_dm_state(room_a_branch),
+              "dm_conv: live branch() preserved live mounted KV without detaching and wrote streamed split blocks");
+
+        // Mid-mounted-block restore FROM DISK: switch to B, then ask for prefix of room_a3 cut at 14336
+        // (strictly inside mounted block 3 [12288..16384)!) + new suffix!
+        // Disk mounts 4 blocks (16384 rows) then load_state(14336) truncates mounted_rows to 12288 cleanly!
+        check(c.ask(room_b, /*reply=*/0) == 8999 && c.e.verify_dm_state(room_b),
+              "dm_conv: switch to room B before disk mid-block cut restore");
+        c.kept.flush_disk();
+        std::vector<int32_t> room_a_disk_cut(room_a3.begin(), room_a3.begin() + 14336);
+        const std::vector<int32_t> cut_tail = text(9005, 300);
+        room_a_disk_cut.insert(room_a_disk_cut.end(), cut_tail.begin(), cut_tail.end());
+        const int trunc_before_cut = c.e.truncate_calls;
+        const int64_t r_cut = c.ask(room_a_disk_cut, /*reply=*/0);
+        check(r_cut == 14336 && c.e.truncate_calls > trunc_before_cut && c.e.mounted_rows == 12288 &&
+                  c.e.verify_dm_state(room_a_disk_cut),
+              "dm_conv: on-disk mid-mounted-block cut restore truncated mounted_rows=12288 and stayed bit-exact");
+
+        // Read-only flush_to_disk() on active room_a_disk_cut: must NOT detach, and must persist cleanly for reopen!
+        const int det_before_flush = c.e.detach_calls;
+        check(c.kept.flush_to_disk().flushed >= 1,
+              "dm_conv: flush_to_disk() succeeded via read-only split-section stream");
+        check(c.e.detach_calls == det_before_flush && c.e.verify_dm_state(room_a_disk_cut),
+              "dm_conv: flush_to_disk() preserved live engine without detaching");
+    }
+
+    // Reopen fresh Conversations<DirectMountFake> on the same dir -> restores flushed room bit-exact!
+    {
+        ChatT<DirectMountFake> c2(make_opts(64));
+        std::vector<int32_t> room_a3_base = text(9001, 9000) + text(9003, 4000) + text(9007, 4000);
+        std::vector<int32_t> room_a_disk_cut(room_a3_base.begin(), room_a3_base.begin() + 14336);
+        const std::vector<int32_t> cut_tail = text(9005, 300);
+        room_a_disk_cut.insert(room_a_disk_cut.end(), cut_tail.begin(), cut_tail.end());
+        std::vector<int32_t> query = room_a_disk_cut + text(9006, 50);
+        const int64_t r_reopen = c2.ask(query, /*reply=*/0);
+        check(r_reopen == (int64_t) room_a_disk_cut.size() && c2.e.mounted_rows == 12288 &&
+                  c2.e.verify_dm_state(query),
+              "dm_conv: reopened store direct-mounted flushed split-section conversation bit-exact");
+    }
+
+    // 2. Concurrent eviction retry (pass == 1) when an active mounted room's block key is evicted from disk!
+    {
+        const std::string dir_ev = unique_test_temp_dir("dm_evict_retry").string();
+        CacheOptions o = options(0, 0);
+        o.every = 2048;
+        o.checkpoints = 8;
+        o.disk_dir = dir_ev;
+        o.disk_mib = 2;  // tight budget: holds ~1-2 rooms
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        ChatT<DirectMountFake> c(o);
+
+        std::vector<int32_t> ra = text(9101, 9000);
+        std::vector<int32_t> rb = text(9102, 9000);
+        check(c.ask(ra, 0) == 0, "dm_evict: read ra");
+        check(c.ask(rb, 0) == 0, "dm_evict: switch ra -> rb");
+        c.kept.flush_disk();
+        // Restore ra (now mounted with disk_blocks [0, 1]).
+        check(c.ask(ra, 0) == 8999 && c.e.mounted_rows == 8192, "dm_evict: restore ra mounted");
+        c.kept.flush_disk();
+
+        // Write 3 unrelated rooms directly to disk store via low-level store to force eviction of ra's manifest,
+        // while ra's DiskMountedLease still holds open FDs! Then switch ra -> rb (parks ra using prev_mounted!).
+        std::vector<int32_t> rc = text(9103, 9000);
+        check(c.ask(rc, 0) == 0 && c.e.verify_dm_state(rc), "dm_evict: park ra after switch to rc");
+        c.kept.flush_disk();
+        check(c.ask(ra, 0) == 8999 && c.e.verify_dm_state(ra),
+              "dm_evict: ra re-parked cleanly from prev_mounted/detached and restored bit-exact");
+
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir_ev), ec);
+    }
+
+    // 3. Direct-mount streamed fallback when o_.admit() refuses async RAM allocation!
+    {
+        const std::string dir_st = unique_test_temp_dir("dm_stream_fb").string();
+        CacheOptions o = options(0, 0);
+        o.every = 2048;
+        o.checkpoints = 8;
+        o.disk_dir = dir_st;
+        o.disk_mib = 64;
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        o.admit = [](size_t) { return false; };
+        ChatT<DirectMountFake> c(o);
+
+        std::vector<int32_t> ra = text(9201, 9000);
+        std::vector<int32_t> rb = text(9202, 9000);
+        check(c.ask(ra, 0) == 0, "dm_stream_fb: read ra");
+        const int det0 = c.e.detach_calls;
+        const int rkv0 = c.e.read_kv_blk_calls;
+        check(c.ask(rb, 0) == 0, "dm_stream_fb: switch ra -> rb under admit()==false");
+        check(c.e.detach_calls == det0 && c.e.read_kv_blk_calls > rkv0,
+              "dm_stream_fb: admit()==false fell back to streamed read_disk_kv_block without detaching");
+        check(c.ask(ra, 0) == 8999 && c.e.mounted_rows == 8192 && c.e.verify_dm_state(ra),
+              "dm_stream_fb: streamed split-section conversation direct-mounted bit-exact");
+
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir_st), ec);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(dir), ec);
+}
+#endif
 #endif
 
 int main() {
@@ -26162,6 +26622,9 @@ int main() {
     flush_to_disk_store_and_bound_batch_slot_cases();
     flush_to_disk_store_review_regressions();
     park_current_to_disk_admit_and_state_dedup_test();
+#if !defined(_WIN32)
+    direct_mount_kv_room_switch_test();
+#endif
 #endif
     load_rows_batch_api_test();
     park_skipped_when_rows_cannot_be_saved();

@@ -41,6 +41,8 @@
 #include <utility>
 #include <vector>
 
+#include "kv_cold_layout.hpp"
+
 namespace strata::poly {
 
 inline constexpr uint32_t kDiskStoreFormat = 1;
@@ -146,6 +148,8 @@ struct DiskByteSource {
     static DiskByteSource from_buffer(std::shared_ptr<const DiskHostBuffer> buf);
     static DiskByteSource from_raw(const void* data, uint64_t bytes, std::shared_ptr<const void> owner = {});
     static DiskByteSource from_vector(std::shared_ptr<const std::vector<uint8_t>> vec);
+    /// Zero-RAM lazy POSIX FD reader for layer-major interleaved cold KV blocks (n_layers * block_layer_bytes).
+    static DiskByteSource from_mounted_kv(const MountedKvBlock& mb, int n_layers, uint64_t block_layer_bytes);
 };
 
 struct DiskCheckpointSnapshot {
@@ -158,7 +162,15 @@ struct DiskCheckpointSnapshot {
 struct DiskBlockSnapshot {
     int64_t block_index = 0;      ///< cell range [block_index * 4096, (block_index + 1) * 4096)
     uint64_t existing_key = 0;    ///< non-zero: reuse already-stored block file without re-copying bytes
-    DiskByteSource data;          ///< 4096 * row_bytes bytes when existing_key == 0
+    DiskByteSource data;          ///< legacy: 4096 * row_bytes bytes when existing_key == 0 and !split
+    DiskByteSource kv_data;       ///< direct-mount split: interleaved cold KV bytes (n_layers * 4096 * row_stride)
+    DiskByteSource idx_data;      ///< direct-mount split: compact FP16 QSA idx_pool bytes
+    bool kv_is_ram_resident = true; ///< false when kv_data is lazily backed by an on-disk FD (0 anonymous RAM)
+    std::optional<MountedKvBlock> direct_mount_source; ///< optional direct-mount FD handle for queued-job fast restore
+
+    bool is_split_kv_idx() const noexcept {
+        return existing_key == 0 && static_cast<bool>(kv_data.read) && static_cast<bool>(idx_data.read);
+    }
 };
 
 struct DiskTailSpan {
@@ -177,6 +189,11 @@ struct DiskConversationSnapshot {
     DiskByteSource live_state;
     std::vector<DiskBlockSnapshot> blocks;
     std::vector<DiskTailSpan> tail_spans;
+    uint64_t kv_block_bytes = 0;           ///< > 0 when blocks use split kSecBlockKvInterleaved + kSecBlockIdxF16
+    uint64_t idx_block_bytes = 0;          ///< > 0 when blocks use split kSecBlockKvInterleaved + kSecBlockIdxF16
+    int32_t kv_cold_layers = 0;            ///< cold KV layer count stored in kSecBlockKvInterleaved meta[0]
+    uint64_t kv_cold_row_stride = 0;       ///< interleaved row stride stored in kSecBlockKvInterleaved meta[1]
+    uint64_t detached_temp_disk_bytes = 0; ///< approximate disk bytes held by detached sparse temp FDs while queued
 
     uint64_t estimated_bytes() const;
     uint64_t resident_ram_bytes() const;
@@ -218,12 +235,23 @@ struct DiskRestoredBlockMeta {
     uint64_t content_key = 0;
 };
 
+struct DiskLoadOptions {
+    bool skip_root_cp = false;        ///< do not read root checkpoint state (root stays indexed in store for future branch)
+    bool direct_mount_kv = false;     ///< mount split-section kSecBlockKvInterleaved via FDs + batched idx/state/tail read
+    uint64_t expect_kv_block_bytes = 0;
+    uint64_t expect_idx_block_bytes = 0;
+    int64_t kv_layer_stride = 0;      ///< byte stride per cold layer inside a block file (4096 * row_stride)
+};
+
 struct DiskRestoreResult {
     std::vector<int32_t> tokens;
     int64_t prompt_tokens = 0;
     std::vector<DiskRestoredCheckpoint> checkpoints;
     std::vector<uint8_t> match_state;
     std::vector<DiskRestoredBlockMeta> blocks;
+    bool direct_mounted = false;
+    std::vector<MountedKvBlock> mounted_blocks;
+    std::vector<std::vector<uint8_t>> idx_blocks;
 };
 
 /// Streaming KV sink called for each restored block or tail span:
@@ -317,7 +345,8 @@ public:
 
     /// Streamed restore of `m`: reads & verifies metadata/states and streams KV blocks & tail spans into `row_sink`.
     /// Works identically whether `m` is already on disk or still in the async write queue!
-    bool load_streamed(const DiskMatch& m, DiskRestoreResult& out, const DiskRowSink& row_sink, std::string& error);
+    bool load_streamed(const DiskMatch& m, DiskRestoreResult& out, const DiskRowSink& row_sink, std::string& error,
+                       const DiskLoadOptions& load_opts = {});
 
     /// Non-blocking async enqueue of detached `snap`. Returns false without evicting anything if it fails fits()/takes().
     /// If `snap` references `existing_key` blocks that were concurrently evicted, returns false so caller can re-capture.
@@ -328,10 +357,11 @@ public:
     bool write(const DiskConversationSnapshot& snap, std::string& error, const std::function<void()>& progress = {});
 
     /// Pre-flight checks: never copy off GPU if disk cannot accept the conversation.
-    bool fits(uint64_t bytes, uint64_t queue_cap) const { return fits(bytes, bytes, queue_cap); }
-    bool fits(uint64_t disk_bytes, uint64_t ram_bytes, uint64_t queue_cap) const;
+    bool fits(uint64_t bytes, uint64_t queue_cap) const { return fits(bytes, bytes, queue_cap, 0); }
+    bool fits(uint64_t disk_bytes, uint64_t ram_bytes, uint64_t queue_cap,
+              uint64_t extra_temp_disk_bytes = 0) const;
     bool takes(uint64_t bytes, uint64_t queue_cap) const;
-    bool may_take(uint64_t bytes) const;
+    bool may_take(uint64_t bytes, uint64_t extra_temp_disk_bytes = 0) const;
 
     /// Wait until all queued async writes complete and release their snapshot RAM.
     void flush(const std::function<void()>& waiting = {});
@@ -350,12 +380,17 @@ public:
 private:
     struct Entry;
     struct Job;
+    struct LeaseControl;
+    struct DiskMountedLease;
     struct PartFile {
         uint64_t bytes = 0;
         int refs = 0;
         int64_t mtime = 0;
         bool is_block = false;
     };
+
+    void release_reading_names(const std::vector<std::string>& names);
+    uint64_t pending_disk_bytes() const;
 
     void writer_loop();
     void wait_if_writes_paused();
@@ -405,6 +440,11 @@ private:
     std::deque<std::shared_ptr<Job>> queue_;
     uint64_t queue_bytes_ = 0;
     uint64_t writing_bytes_ = 0;
+    uint64_t queue_est_disk_bytes_ = 0;
+    uint64_t writing_est_disk_bytes_ = 0;
+    uint64_t queue_detached_disk_bytes_ = 0;
+    uint64_t writing_detached_disk_bytes_ = 0;
+    std::shared_ptr<LeaseControl> lease_ctrl_;
     uint64_t clock_ = 0;
     uint64_t next_id_ = 0;
     uint64_t revision_ = 0;

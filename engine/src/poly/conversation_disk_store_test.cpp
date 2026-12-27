@@ -25,6 +25,11 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 using namespace strata::poly;
 
@@ -122,7 +127,10 @@ DiskConversationSnapshot build_snapshot(const std::vector<int32_t>& ids, const s
     const int64_t nb = n / kDiskBlockCells;
     for (int64_t b = 0; b < nb; ++b) {
         auto blk = synth_rows(ids, b * kDiskBlockCells, kDiskBlockCells, row_bytes);
-        snap.blocks.push_back({b, 0, DiskByteSource::from_vector(blk)});
+        DiskBlockSnapshot bsnap;
+        bsnap.block_index = b;
+        bsnap.data = DiskByteSource::from_vector(blk);
+        snap.blocks.push_back(std::move(bsnap));
     }
     const int64_t tail_from = nb * kDiskBlockCells;
     if (tail_from < n) {
@@ -1082,6 +1090,296 @@ void test_checkpoint_existing_key_dedup() {
     remove_dir(dir);
 }
 
+#if !defined(_WIN32)
+// 14. Split-section direct-mount .bcs roundtrip, skip_root_cp, queued-job fast path,
+//     DiskMountedLease GC protection, safe store-destroyed-before-lease teardown, and detached temp space accounting.
+void test_split_section_direct_mount_and_lease() {
+    const std::string dir = make_temp_dir("dm_split");
+    constexpr int kLayers = 3;
+    constexpr size_t kRowStride = 16;   // 3 * 4096 * 16 = 192 KiB per block
+    constexpr size_t kKvBlkBytes = (size_t) kLayers * (size_t) kDiskBlockCells * kRowStride;
+    constexpr size_t kIdxBlkBytes = 1024 * 8;  // 8 KiB compact FP16 idx per block
+    constexpr size_t kRowBytes = 64;
+    constexpr size_t kStateBytes = 4096;
+
+    auto make_detached_kv = [&](const std::vector<int32_t>& ids, int64_t nb) {
+        std::string tmpl = dir + "/detached_kv_XXXXXX";
+        std::vector<char> path(tmpl.begin(), tmpl.end());
+        path.push_back('\0');
+        int fd = ::mkstemp(path.data());
+        check(fd >= 0, "dm_split: mkstemp detached kv");
+        check(::unlink(path.data()) == 0, "dm_split: unlink detached kv");
+        auto det = std::make_shared<KvColdDetached>();
+        det->fd = fd;
+        det->n_layers = kLayers;
+        const size_t rb_plane[1] = {kRowStride};
+        det->layout.init(kLayers, nb * kDiskBlockCells + 4096, 1, rb_plane, /*use_interleaved=*/true);
+        det->approx_bytes = (uint64_t) nb * kKvBlkBytes;
+        check(::ftruncate(fd, (off_t) det->layout.file_bytes) == 0, "dm_split: ftruncate detached kv");
+        std::vector<uint8_t> layer_buf((size_t) (nb * kDiskBlockCells) * kRowStride);
+        for (int l = 0; l < kLayers; ++l) {
+            for (int64_t r = 0; r < nb * kDiskBlockCells; ++r) {
+                uint64_t h = disk_store_hash(&ids[(size_t) r], sizeof(int32_t), (uint64_t) l * 1009 + (uint64_t) r);
+                uint8_t* p = layer_buf.data() + (size_t) r * kRowStride;
+                for (size_t i = 0; i < kRowStride; i += 8) {
+                    h = h * 6364136223846793005ull + 1442695040888963407ull;
+                    std::memcpy(p + i, &h, std::min<size_t>(8, kRowStride - i));
+                }
+            }
+            const off_t off = (off_t) det->layout.row_offset(l, 0);
+            check(::pwrite(fd, layer_buf.data(), layer_buf.size(), off) == (ssize_t) layer_buf.size(),
+                  "dm_split: pwrite detached kv layer");
+        }
+        return det;
+    };
+
+    auto want_kv_byte = [](const std::vector<int32_t>& ids, int l, int64_t r, size_t col) -> uint8_t {
+        uint64_t h = disk_store_hash(&ids[(size_t) r], sizeof(int32_t), (uint64_t) l * 1009 + (uint64_t) r);
+        for (size_t i = 0; i <= col; i += 8) {
+            h = h * 6364136223846793005ull + 1442695040888963407ull;
+            if (col < i + 8) return (uint8_t) ((h >> ((col - i) * 8)) & 0xFFu);
+        }
+        return 0;
+    };
+
+    auto synth_idx_blk = [&](const std::vector<int32_t>& ids, int64_t b) {
+        auto v = std::make_shared<std::vector<uint8_t>>(kIdxBlkBytes);
+        uint64_t h = disk_prefix_key(ids.data(), (size_t) ((b + 1) * kDiskBlockCells), 0xBEEF0001ull + (uint64_t) b);
+        for (size_t i = 0; i < kIdxBlkBytes; i += 8) {
+            h = disk_store_hash(&h, sizeof h, (uint64_t) i + 3);
+            std::memcpy(v->data() + i, &h, std::min<size_t>(8, kIdxBlkBytes - i));
+        }
+        return v;
+    };
+
+    auto verify_mounted_kv = [&](const std::vector<int32_t>& ids, const std::vector<MountedKvBlock>& mbs) {
+        for (size_t b = 0; b < mbs.size(); ++b) {
+            check(mbs[b].fd >= 0 && mbs[b].lease != nullptr, "dm_split: mounted block fd and lease valid");
+            for (int l = 0; l < kLayers; ++l) {
+                for (int64_t local_r : {int64_t(0), int64_t(17), int64_t(4095)}) {
+                    uint8_t row[kRowStride]{};
+                    const off_t off = (off_t) (mbs[b].base_offset + (int64_t) l * mbs[b].layer_stride +
+                                               local_r * (int64_t) kRowStride);
+                    check(::pread(mbs[b].fd, row, kRowStride, off) == (ssize_t) kRowStride,
+                          "dm_split: pread mounted kv row");
+                    const int64_t global_r = (int64_t) b * kDiskBlockCells + local_r;
+                    for (size_t c = 0; c < kRowStride; ++c) {
+                        if (row[c] != want_kv_byte(ids, l, global_r, c)) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    auto build_split_snap = [&](const std::vector<int32_t>& ids, const std::vector<int64_t>& cps,
+                                const std::shared_ptr<KvColdDetached>& det) {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t nb = n / kDiskBlockCells;
+        DiskConversationSnapshot snap;
+        snap.tokens = ids;
+        snap.prompt_tokens = n;
+        snap.row_bytes = kRowBytes;
+        snap.state_bytes = kStateBytes;
+        snap.kv_block_bytes = kKvBlkBytes;
+        snap.idx_block_bytes = kIdxBlkBytes;
+        snap.kv_cold_layers = kLayers;
+        snap.kv_cold_row_stride = kRowStride;
+        snap.detached_temp_disk_bytes = det->approx_bytes;
+        for (size_t i = 0; i < cps.size(); ++i) {
+            snap.checkpoints.push_back(
+                {cps[i], i == 0, DiskByteSource::from_vector(synth_state(ids, cps[i], kStateBytes)), 0});
+        }
+        const uint64_t blk_layer_b = (uint64_t) kDiskBlockCells * kRowStride;
+        for (int64_t b = 0; b < nb; ++b) {
+            MountedKvBlock mb;
+            mb.lease = det;
+            mb.fd = det->fd;
+            mb.base_offset = b * (int64_t) blk_layer_b;
+            mb.layer_stride = det->layout.layer_stride;
+            DiskBlockSnapshot bsnap;
+            bsnap.block_index = b;
+            bsnap.kv_data = DiskByteSource::from_mounted_kv(mb, kLayers, blk_layer_b);
+            bsnap.idx_data = DiskByteSource::from_vector(synth_idx_blk(ids, b));
+            bsnap.kv_is_ram_resident = false;
+            bsnap.direct_mount_source = mb;
+            snap.blocks.push_back(std::move(bsnap));
+        }
+        const int64_t tail_from = nb * kDiskBlockCells;
+        if (tail_from < n) {
+            const int64_t tn = n - tail_from;
+            snap.tail_spans.push_back(
+                {tail_from, tn, tn, DiskByteSource::from_vector(synth_rows(ids, tail_from, tn, kRowBytes))});
+        }
+        return snap;
+    };
+
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0xD1EC700011223344ull;
+    opts.budget_bytes = 900ull << 10;  // ~900 KiB: holds 1 split conv (~460 KiB), evicts it when a 2nd arrives!
+    opts.space_floor_bytes = 0;
+
+    DiskConversationStore st;
+    std::string err;
+    check(st.open(opts, err), "dm_split: open store");
+
+    const auto ids_a = make_tokens(201, 2 * (size_t) kDiskBlockCells + 300);  // 8492 tokens
+    auto det_a = make_detached_kv(ids_a, 2);
+    auto snap_a = build_split_snap(ids_a, {2048, (int64_t) ids_a.size()}, det_a);
+    const uint64_t expected_ram_a =
+        ids_a.size() * sizeof(int32_t) + 2 * kStateBytes + 2 * kIdxBlkBytes + 300 * kRowBytes;
+    check(snap_a.resident_ram_bytes() == expected_ram_a,
+          "dm_split: resident_ram_bytes excludes zero-RAM detached KV blocks");
+
+    DiskLoadOptions dm_opts;
+    dm_opts.skip_root_cp = true;
+    dm_opts.direct_mount_kv = true;
+    dm_opts.expect_kv_block_bytes = kKvBlkBytes;
+    dm_opts.expect_idx_block_bytes = kIdxBlkBytes;
+    dm_opts.kv_layer_stride = (int64_t) ((uint64_t) kDiskBlockCells * kRowStride);
+
+    // 1) Queued-job direct-mount fast path (while background writer is paused) + skip_root_cp!
+    {
+        DiskConversationStore::ScopedWritePause pause(&st);
+        check(st.put(std::move(snap_a), 4ull << 20), "dm_split: put queued split conv A");
+        const auto qa = concat(ids_a, make_tokens(202, 8));
+        const DiskMatch mq = st.best(qa.data(), qa.size());
+        check(mq.tokens == (int64_t) ids_a.size(), "dm_split: match queued conv A");
+        DiskRestoreResult res_q;
+        std::vector<uint8_t> tail_q(300 * kRowBytes, 0);
+        int tail_calls = 0;
+        check(st.load_streamed(
+                  mq, res_q,
+                  [&](int64_t from, int64_t count, int64_t first, int64_t n, const uint8_t* data) {
+                      (void) count;
+                      ++tail_calls;
+                      check(first == 2 * kDiskBlockCells && n == 300, "dm_split: queued sink receives tail only");
+                      std::memcpy(tail_q.data(), data + (size_t) (first - from) * kRowBytes, (size_t) n * kRowBytes);
+                      return true;
+                  },
+                  err, dm_opts),
+              "dm_split: queued direct-mount load_streamed succeeds");
+        check(res_q.direct_mounted && res_q.mounted_blocks.size() == 2 && res_q.idx_blocks.size() == 2 &&
+                  tail_calls == 1,
+              "dm_split: queued direct-mount returned 2 mounted blocks, 2 idx blocks, and 1 tail");
+        check(res_q.checkpoints.size() == 1 && res_q.checkpoints[0].pos == (int64_t) ids_a.size(),
+              "dm_split: skip_root_cp skipped reading root checkpoint on queued restore");
+        check(verify_mounted_kv(ids_a, res_q.mounted_blocks), "dm_split: queued mounted KV bytes bit-exact");
+        check(res_q.idx_blocks[0] == *synth_idx_blk(ids_a, 0) && res_q.idx_blocks[1] == *synth_idx_blk(ids_a, 1),
+              "dm_split: queued idx_blocks bit-exact");
+        check(tail_q == *synth_rows(ids_a, 2 * kDiskBlockCells, 300, kRowBytes), "dm_split: queued tail bit-exact");
+    }
+    det_a.reset();
+    st.flush();
+    check(st.holds_durable(ids_a) && st.stats().block_files == 2,
+          "dm_split: conv A durably written with 2 split blocks");
+
+    // 2) On-disk direct-mount restore + skip_root_cp preserving root in disk index!
+    const auto qa = concat(ids_a, make_tokens(203, 8));
+    const DiskMatch ma = st.best(qa.data(), qa.size());
+    DiskRestoreResult res_disk;
+    std::vector<uint8_t> tail_d(300 * kRowBytes, 0);
+    int disk_tail_calls = 0;
+    check(st.load_streamed(
+              ma, res_disk,
+              [&](int64_t from, int64_t /*count*/, int64_t first, int64_t n, const uint8_t* data) {
+                  ++disk_tail_calls;
+                  check(first == 2 * kDiskBlockCells && n == 300, "dm_split: on-disk sink receives tail only");
+                  std::memcpy(tail_d.data(), data + (size_t) (first - from) * kRowBytes, (size_t) n * kRowBytes);
+                  return true;
+              },
+              err, dm_opts),
+          "dm_split: on-disk direct-mount load_streamed succeeds");
+    check(res_disk.direct_mounted && res_disk.mounted_blocks.size() == 2 && res_disk.idx_blocks.size() == 2 &&
+              res_disk.blocks.size() == 2 && disk_tail_calls == 1,
+          "dm_split: on-disk direct-mount populated mounted_blocks, idx_blocks, and full block keys");
+    check(res_disk.checkpoints.size() == 1 && res_disk.checkpoints[0].pos == (int64_t) ids_a.size(),
+          "dm_split: skip_root_cp skipped reading root checkpoint on disk restore");
+    check(verify_mounted_kv(ids_a, res_disk.mounted_blocks), "dm_split: on-disk mounted .bcs KV bytes bit-exact");
+    check(res_disk.idx_blocks[0] == *synth_idx_blk(ids_a, 0) && res_disk.idx_blocks[1] == *synth_idx_blk(ids_a, 1),
+          "dm_split: on-disk idx_blocks bit-exact");
+    check(tail_d == *synth_rows(ids_a, 2 * kDiskBlockCells, 300, kRowBytes), "dm_split: on-disk tail bit-exact");
+
+    // Root checkpoint (2048) MUST still be indexed in store for subsequent branch!
+    auto q_root = std::vector<int32_t>(ids_a.begin(), ids_a.begin() + 2048);
+    q_root.push_back(777777);
+    const DiskMatch mr = st.best(q_root.data(), q_root.size());
+    check(mr.tokens == 2048, "dm_split: skip_root_cp preserved root checkpoint in disk index for future branch");
+
+    // 3) Lease GC protection: evict conv A by writing conv B (> half budget) while res_disk.mounted_blocks is alive!
+    const auto ids_b = make_tokens(204, 2 * (size_t) kDiskBlockCells + 300);
+    auto det_b = make_detached_kv(ids_b, 2);
+    check(st.put(build_split_snap(ids_b, {2048, (int64_t) ids_b.size()}, det_b), 4ull << 20),
+          "dm_split: put conv B forcing eviction of conv A");
+    det_b.reset();
+    st.flush();
+    check(st.holds_durable(ids_b) && !st.holds(ids_a) && st.stats().evicted >= 1,
+          "dm_split: conv B evicted conv A under 900 KiB budget");
+    // Conv A's 2 block files MUST NOT be unlinked while res_disk.mounted_blocks holds the lease!
+    check(st.stats().block_files == 4, "dm_split: GC preserved both mounted conv A block files while lease alive");
+    check(verify_mounted_kv(ids_a, res_disk.mounted_blocks),
+          "dm_split: mounted conv A block FDs remain readable bit-exact after eviction");
+
+    // Drop the lease -> GC MUST immediately unlink conv A's orphaned block files!
+    res_disk.mounted_blocks.clear();
+    check(st.stats().block_files == 2, "dm_split: dropping DiskMountedLease immediately GC'd orphaned block files");
+
+    // 4) Safe teardown order: DiskConversationStore destroyed BEFORE DiskMountedLease!
+    std::vector<MountedKvBlock> surviving_lease;
+    {
+        DiskConversationStore st2;
+        check(st2.open(opts, err), "dm_split: open st2 on persisted conv B");
+        const auto qb = concat(ids_b, make_tokens(205, 8));
+        const DiskMatch mb = st2.best(qb.data(), qb.size());
+        check(mb.tokens == (int64_t) ids_b.size(), "dm_split: st2 matched persisted conv B");
+        DiskRestoreResult res_b;
+        check(st2.load_streamed(
+                  mb, res_b, [](int64_t, int64_t, int64_t, int64_t, const uint8_t*) { return true; }, err, dm_opts),
+              "dm_split: st2 direct-mounted conv B");
+        surviving_lease = std::move(res_b.mounted_blocks);
+    }
+    check(verify_mounted_kv(ids_b, surviving_lease),
+          "dm_split: mounted blocks remain readable and safe after DiskConversationStore destruction");
+    surviving_lease.clear();
+
+    // 5) detached_temp_disk_bytes free-space floor accounting!
+    st.close();
+    DiskStoreOptions opts_sp = opts;
+    opts_sp.budget_bytes = 64ull << 20;
+    opts_sp.space_floor_bytes = 90ull << 20;
+    check(st.open(opts_sp, err), "dm_split: reopen for space-floor test");
+    st.set_test_space_override([]() -> std::optional<uint64_t> { return 100ull << 20; });  // 10 MiB headroom
+
+    const auto ids_c1 = make_tokens(206, 2 * (size_t) kDiskBlockCells + 100);
+    const auto ids_c2 = make_tokens(207, 2 * (size_t) kDiskBlockCells + 100);
+    auto det_c1 = make_detached_kv(ids_c1, 2);
+    auto det_c2 = make_detached_kv(ids_c2, 2);
+    auto snap_c1 = build_split_snap(ids_c1, {2048, (int64_t) ids_c1.size()}, det_c1);
+    auto snap_c2 = build_split_snap(ids_c2, {2048, (int64_t) ids_c2.size()}, det_c2);
+    snap_c1.detached_temp_disk_bytes = 6ull << 20;
+    snap_c2.detached_temp_disk_bytes = 5ull << 20;
+    {
+        DiskConversationStore::ScopedWritePause pause(&st);
+        check(st.put(std::move(snap_c1), 16ull << 20), "dm_split: 1st detached job (6 MiB temp) fits 10 MiB headroom");
+        check(!st.fits(snap_c2.estimated_bytes(), snap_c2.resident_ram_bytes(), 16ull << 20,
+                       snap_c2.detached_temp_disk_bytes),
+              "dm_split: fits() accounts for queued detached_temp_disk_bytes + new detached_temp_disk_bytes");
+        check(!st.put(std::move(snap_c2), 16ull << 20),
+              "dm_split: 2nd detached job refused while 1st holds 6 MiB temp + est_disk");
+    }
+    st.flush();
+    auto snap_c2_retry = build_split_snap(ids_c2, {2048, (int64_t) ids_c2.size()}, det_c2);
+    snap_c2_retry.detached_temp_disk_bytes = 5ull << 20;
+    check(st.put(std::move(snap_c2_retry), 16ull << 20),
+          "dm_split: 2nd detached job admitted once 1st job drains");
+    st.flush();
+
+    st.close();
+    remove_dir(dir);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1096,6 +1394,9 @@ int main() {
     test_persistent_reader_pool();
     test_scoped_write_pause();
     test_checkpoint_existing_key_dedup();
+#if !defined(_WIN32)
+    test_split_section_direct_mount_and_lease();
+#endif
     std::printf("conversation_disk_store_test: %d checks passed\n", g_checks);
     return 0;
 }
