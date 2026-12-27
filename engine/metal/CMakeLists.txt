@@ -1378,4 +1378,13 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)
   set_tests_properties(poly_save_extra_only_test PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK metal_gpu TIMEOUT 120
     LABELS "metal;gpu;poly")
+
+  # Keep CTest runs isolated from the user's real ~/Library/Caches/PolyStrata/metal-archive
+  # (poly_pipeline_cache_test controls STRATA_METAL_ARCHIVE_DIR and HOME explicitly).
+  get_directory_property(_strata_poly_metal_tests TESTS)
+  foreach(_t IN LISTS _strata_poly_metal_tests)
+    if(_t MATCHES "^poly_" AND NOT _t STREQUAL "poly_pipeline_cache_test")
+      set_property(TEST "${_t}" APPEND PROPERTY ENVIRONMENT "STRATA_METAL_ARCHIVE_DIR=0")
+    endif()
+  endforeach()
 endif()

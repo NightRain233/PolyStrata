@@ -1,4 +1,5 @@
-// metal/poly_tests/pipeline_cache_test.cpp - Unit tests for opt-in MTLBinaryArchive pipeline caching.
+// metal/poly_tests/pipeline_cache_test.cpp - Unit tests for persistent MTLBinaryArchive pipeline caching.
+#include "hw_topo.hpp"
 #include "pipeline_cache.hpp"
 #include "strata/gpu/metal.hpp"
 #include "test_utils.hpp"
@@ -100,7 +101,7 @@ struct TempDirGuard {
         std::filesystem::remove_all(path, ec);
     }
     ~TempDirGuard() {
-        set_pipeline_archive_dir_for_test(nullptr);
+        set_pipeline_archive_dir_for_test("");
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
     }
@@ -231,7 +232,6 @@ void test_msl41_fail_closed_and_archive(g::Stream s, const std::vector<float>& i
         auto* p = pipeline_msl41("poly_msl41_unit", kTestMslSource, "test_scale_add", err, false);
         CHECK(p == nullptr);
         CHECK(!err.empty());
-        set_pipeline_archive_dir_for_test(nullptr);
         return;
     }
 
@@ -280,30 +280,166 @@ void test_msl41_fail_closed_and_archive(g::Stream s, const std::vector<float>& i
         CHECK(st.hits == 2);
         CHECK(st.misses == 0);
     }
-    set_pipeline_archive_dir_for_test(nullptr);
+    set_pipeline_archive_dir_for_test("");
 }
 
 void test_default_off_behavior(g::Stream s, const std::vector<float>& input) {
-    const char* env = std::getenv("STRATA_METAL_ARCHIVE_DIR");
-    if (!env || env[0] == '\0') {
+    // 1. Pure path-resolver precedence matrix (zero filesystem writes / zero host $HOME dependence).
+    const std::string expected_default = "/Users/test/Library/Caches/PolyStrata/metal-archive";
+    CHECK(resolve_pipeline_archive_dir_for_test(nullptr, "/Users/test", true) == expected_default);
+    CHECK(resolve_pipeline_archive_dir_for_test("", "/Users/test", true) == expected_default);
+    CHECK(resolve_pipeline_archive_dir_for_test("   ", "/Users/test", true) == expected_default);
+    CHECK(resolve_pipeline_archive_dir_for_test(" \t\r\n ", "/Users/test", true) == expected_default);
+    // Trailing slash in HOME normalizes cleanly without double slashes.
+    CHECK(resolve_pipeline_archive_dir_for_test(nullptr, "/Users/test/", true) == expected_default);
+
+    // STRATA_METAL_AUTOTUNE=0 rolls back default archive dir cleanly to "".
+    CHECK(resolve_pipeline_archive_dir_for_test(nullptr, "/Users/test", false).empty());
+    CHECK(resolve_pipeline_archive_dir_for_test("", "/Users/test", false).empty());
+    CHECK(resolve_pipeline_archive_dir_for_test("   ", "/Users/test", false).empty());
+
+    // Explicit disable tokens (case-insensitive, trimmed) opt out even when autotune_on == true.
+    for (const char* tok : {"0", "off", "OFF", "Off", "false", "FALSE", "no", "NO", "none", "NONE", "  off\t", " 0 "}) {
+        CHECK(resolve_pipeline_archive_dir_for_test(tok, "/Users/test", true).empty());
+        CHECK(resolve_pipeline_archive_dir_for_test(tok, "/Users/test", false).empty());
+    }
+
+    // Explicit custom directory is always honored even when STRATA_METAL_AUTOTUNE=0.
+    CHECK(resolve_pipeline_archive_dir_for_test("/custom/dir", "/Users/test", false) == "/custom/dir");
+    CHECK(resolve_pipeline_archive_dir_for_test("  /custom/dir  ", "/Users/test", false) == "/custom/dir");
+    CHECK(resolve_pipeline_archive_dir_for_test("/custom/dir", nullptr, false) == "/custom/dir");
+    CHECK(resolve_pipeline_archive_dir_for_test("/custom/dir", "/Users/test", true) == "/custom/dir");
+
+    // Missing or non-absolute HOME fails closed to "" (never writes to /tmp or cwd).
+    CHECK(resolve_pipeline_archive_dir_for_test(nullptr, nullptr, true).empty());
+    CHECK(resolve_pipeline_archive_dir_for_test(nullptr, "", true).empty());
+    CHECK(resolve_pipeline_archive_dir_for_test(nullptr, "relative", true).empty());
+    CHECK(resolve_pipeline_archive_dir_for_test(nullptr, " /Users/test", true).empty());
+
+    // 2. Runtime env-mode resolution using an isolated temp HOME (never touches real host $HOME).
+    {
+        struct EnvGuard {
+            bool had_home = false;
+            std::string saved_home;
+            bool had_arc = false;
+            std::string saved_arc;
+            EnvGuard() {
+                if (const char* v = std::getenv("HOME")) {
+                    had_home = true;
+                    saved_home = v;
+                }
+                if (const char* v = std::getenv("STRATA_METAL_ARCHIVE_DIR")) {
+                    had_arc = true;
+                    saved_arc = v;
+                }
+            }
+            ~EnvGuard() {
+                set_metal_autotune_override_for_test(-1);
+                if (had_home) setenv("HOME", saved_home.c_str(), 1);
+                else unsetenv("HOME");
+                if (had_arc) setenv("STRATA_METAL_ARCHIVE_DIR", saved_arc.c_str(), 1);
+                else unsetenv("STRATA_METAL_ARCHIVE_DIR");
+                set_pipeline_archive_dir_for_test("");
+            }
+        } env_guard;
+
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() /
+            ("polystrata_mtl_env_home_test_" + std::to_string(static_cast<unsigned long long>(::getpid())));
+        TempDirGuard guard(root);
+        const std::filesystem::path fake_home = root / "home";
+        const std::filesystem::path custom_dir = root / "custom";
+        const bool prof_off = (g::metal::prof_level() == 0);
+
+        setenv("HOME", fake_home.c_str(), 1);
+        unsetenv("STRATA_METAL_ARCHIVE_DIR");
+
+        // Default ON under autotune=1 with valid absolute HOME (respecting prof_level() == 0).
+        set_metal_autotune_override_for_test(1);
+        set_pipeline_archive_dir_for_test(nullptr);
+        CHECK(pipeline_archive_enabled() == prof_off);
+        if (prof_off) {
+            const std::filesystem::path default_arc_dir =
+                fake_home / "Library" / "Caches" / "PolyStrata" / "metal-archive";
+            std::string err;
+            auto* p_cold = pipeline("poly_archive_default_home_test", kTestMslSource, "test_scale_add", err, false);
+            CHECK(p_cold != nullptr);
+            CHECK(run_scale_add_and_check(s, p_cold, input, 1.25f, -0.5f));
+            flush_pipeline_archives();
+
+            const PipelineArchiveStats cold_st = pipeline_archive_stats();
+            CHECK(cold_st.misses >= 1);
+            CHECK(cold_st.archives_saved >= 1);
+            CHECK(cold_st.save_errors == 0);
+
+            std::error_code ec;
+            CHECK(std::filesystem::is_directory(default_arc_dir, ec) && !ec);
+            const DirScan home_scan = scan_dir(default_arc_dir);
+            CHECK(home_scan.archives.size() >= 1);
+            CHECK(home_scan.temps.empty());
+
+            // Warm reload under the same default-$HOME env mode (reset cache via nullptr).
+            set_pipeline_archive_dir_for_test(nullptr);
+            CHECK(pipeline_archive_enabled());
+            auto* p_warm = pipeline("poly_archive_default_home_test", kTestMslSource, "test_scale_add", err, false);
+            CHECK(p_warm != nullptr);
+            CHECK(run_scale_add_and_check(s, p_warm, input, 1.25f, -0.5f));
+            const PipelineArchiveStats warm_st = pipeline_archive_stats();
+            CHECK(warm_st.archives_loaded >= 1);
+            CHECK(warm_st.hits > 0);
+            CHECK(warm_st.misses == 0);
+
+            set_pipeline_archive_dir_for_test("");
+        }
+
+        // STRATA_METAL_AUTOTUNE=0 disables default archive cleanly.
+        set_metal_autotune_override_for_test(0);
+        set_pipeline_archive_dir_for_test(nullptr);
+        CHECK(!pipeline_archive_enabled());
+
+        // Explicit custom dir overrides STRATA_METAL_AUTOTUNE=0.
+        setenv("STRATA_METAL_ARCHIVE_DIR", custom_dir.c_str(), 1);
+        set_pipeline_archive_dir_for_test(nullptr);
+        CHECK(pipeline_archive_enabled() == prof_off);
+
+        // Explicit disable tokens disable even under autotune=1.
+        set_metal_autotune_override_for_test(1);
+        for (const char* tok : {"0", "off", "OFF", "false", "no", "none"}) {
+            setenv("STRATA_METAL_ARCHIVE_DIR", tok, 1);
+            set_pipeline_archive_dir_for_test(nullptr);
+            CHECK(!pipeline_archive_enabled());
+        }
+
+        // Unset or relative HOME fails closed under autotune=1.
+        unsetenv("STRATA_METAL_ARCHIVE_DIR");
+        unsetenv("HOME");
+        set_pipeline_archive_dir_for_test(nullptr);
+        CHECK(!pipeline_archive_enabled());
+        setenv("HOME", "relative/home", 1);
+        set_pipeline_archive_dir_for_test(nullptr);
         CHECK(!pipeline_archive_enabled());
     }
-    set_pipeline_archive_dir_for_test("");
-    CHECK(!pipeline_archive_enabled());
 
-    std::string err;
-    auto* pipe = pipeline("poly_archive_unit_off", kTestMslSource, "test_scale_add", err, false);
-    CHECK(pipe != nullptr);
-    CHECK(run_scale_add_and_check(s, pipe, input, 2.0f, 3.0f));
-    flush_pipeline_archives();
+    // 3. Runtime disable via set_pipeline_archive_dir_for_test("", "0", "off", ...):
+    //    pipeline_archive_enabled() == false, zero archive stats touched, pipeline runs cleanly.
+    for (const char* off_arg : {"", "0", "off", "OFF", "false", "no", "none"}) {
+        set_pipeline_archive_dir_for_test(off_arg);
+        CHECK(!pipeline_archive_enabled());
 
-    const PipelineArchiveStats st = pipeline_archive_stats();
-    CHECK(st.hits == 0);
-    CHECK(st.misses == 0);
-    CHECK(st.archives_loaded == 0);
-    CHECK(st.archives_saved == 0);
-    CHECK(st.corrupt_recovered == 0);
-    CHECK(st.save_errors == 0);
+        std::string err;
+        auto* pipe = pipeline("poly_archive_unit_off", kTestMslSource, "test_scale_add", err, false);
+        CHECK(pipe != nullptr);
+        CHECK(run_scale_add_and_check(s, pipe, input, 2.0f, 3.0f));
+        flush_pipeline_archives();
+
+        const PipelineArchiveStats st = pipeline_archive_stats();
+        CHECK(st.hits == 0);
+        CHECK(st.misses == 0);
+        CHECK(st.archives_loaded == 0);
+        CHECK(st.archives_saved == 0);
+        CHECK(st.corrupt_recovered == 0);
+        CHECK(st.save_errors == 0);
+    }
 }
 
 void test_cold_warm_corrupt_unwritable_and_icb(g::Stream s, const std::vector<float>& input) {
@@ -651,7 +787,7 @@ void test_cold_warm_corrupt_unwritable_and_icb(g::Stream s, const std::vector<fl
         }
     }
 
-    set_pipeline_archive_dir_for_test(nullptr);
+    set_pipeline_archive_dir_for_test("");
 }
 
 }  // namespace

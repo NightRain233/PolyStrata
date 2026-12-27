@@ -449,6 +449,9 @@ void apply_apple10_highram_base(MetalTierDefaults& d) noexcept {
 // ---- Layer 2 exact verified SKU overlays (microarchitecture / RAM-size sensitive only) ----
 
 void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
+    // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; Gate 0 verified -3.95 s 4K / -2.9 s 64K,
+    // 128/128 exact, swap_delta <= 0.5 MiB on 16 GiB M4.
+    d.fast_load_auto = true;
     d.bell_card_rows = true;
     d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
@@ -467,6 +470,9 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
 }
 
 void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {
+    // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; Gate 0 verified -2.45 s 4K / -2.4 s 64K,
+    // swap_delta <= 0 MiB on 16 GiB M5 Air.
+    d.fast_load_auto = true;
     d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
     d.bell_card_rows = true;
