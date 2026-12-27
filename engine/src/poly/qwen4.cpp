@@ -2955,6 +2955,67 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     return true;
 }
 
+bool Qwen4::bind_df2_host_embed(DFlash2Drafter& d, std::string& err) const {
+    const uint8_t* te = tok_embd_;
+    const uint32_t tt = tok_type_;
+    const size_t trow = tok_row_;
+    const int ne = n_embd_;
+    const int nv = n_vocab_;
+    return d.bind_host_embed(
+        [te, tt, trow, ne, nv](int32_t tok, float* out) {
+            if (tok < 0 || tok >= nv) {
+                std::memset(out, 0, (size_t) ne * sizeof(float));
+                return;
+            }
+            const uint8_t* src = te + (size_t) tok * trow;
+            if (tt == kTypeF32) std::memcpy(out, src, (size_t) ne * sizeof(float));
+            else type_to_floats(tt, src, out, ne);
+        },
+        err);
+}
+
+void Qwen4::finalize_df2_prepare(bool* mega_df2_bound) {
+    if (!df2_ || df2_prepared_) return;
+    std::string err;
+    if (!df2_->prepare(df2_->landing(), err)) {
+        if (mega_df2_bound && *mega_df2_bound) {
+            std::fprintf(stderr, "strata-poly: qwen4: MEGA_GRAPH DFlash2 bind failed (%s); falling back\n",
+                         err.c_str());
+            *mega_df2_bound = false;
+            std::string herr;
+            if (!bind_df2_host_embed(*df2_, herr))
+                throw std::runtime_error("failed to restore DFlash2 host embeddings: " + herr);
+            if (!df2_->prepare(df2_->landing(), err))
+                throw std::runtime_error("failed to prepare DFlash2 graphs: " + err);
+        } else {
+            throw std::runtime_error("failed to prepare DFlash2 graphs: " + err);
+        }
+    }
+    df2_early_commit_ = false;
+    {
+        const char* ec = std::getenv("STRATA_POLY_DF2_EARLY_COMMIT");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const bool want_ec = !(ec && ec[0] == '0');
+#else
+        const bool want_ec = ec && ec[0] == '1';
+#endif
+        if (want_ec) {
+            std::string werr;
+            if (df2_->warm_commit(werr)) {
+                df2_early_commit_ = true;
+            } else {
+                // Warm failed: leave early commit OFF so first window never wedges under lazy CUDA loading (#1734).
+                std::fprintf(stderr,
+                             "strata-poly: DFlash2 early commit warm failed (%s); falling back to post-window commit\n",
+                             werr.c_str());
+            }
+        }
+    }
+    df2_prepared_ = true;
+    std::fprintf(stderr, "strata-poly: DFlash2 drafter prepared (capture=%.1f ms%s)\n",
+                 df2_->ms_capture, df2_early_commit_ ? ", early_commit=1" : "");
+}
+
 void Qwen4::load_block_drafter() {
     if (!opt_.draft || opt_.window <= 1) return;
     std::string dmtp_dir = opt_.dmtp_dir;
@@ -3042,22 +3103,7 @@ void Qwen4::load_block_drafter() {
         return;
     }
 
-    const uint8_t* te = tok_embd_;
-    const uint32_t tt = tok_type_;
-    const size_t trow = tok_row_;
-    const int ne = n_embd_;
-    const int nv = n_vocab_;
-    if (!d->bind_host_embed(
-            [te, tt, trow, ne, nv](int32_t tok, float* out) {
-                if (tok < 0 || tok >= nv) {
-                    std::memset(out, 0, (size_t) ne * sizeof(float));
-                    return;
-                }
-                const uint8_t* src = te + (size_t) tok * trow;
-                if (tt == kTypeF32) std::memcpy(out, src, (size_t) ne * sizeof(float));
-                else type_to_floats(tt, src, out, ne);
-            },
-            err))
+    if (!bind_df2_host_embed(*d, err))
         throw std::runtime_error("failed to bind DFlash2 embeddings: " + err);
 
     int64_t bind_rows = n_vocab_;
@@ -3110,29 +3156,10 @@ void Qwen4::load_block_drafter() {
         d->set_tree_mode(true, tree_temp_, tree_decay_, tree_width_);
     }
 #endif
-    if (!d->prepare(d->landing(), err))
-        throw std::runtime_error("failed to prepare DFlash2 graphs: " + err);
-
+    // Defer graph capture + warm_commit() to on_loaded() (finalize_df2_prepare()) so final device
+    // token_embd bindings, planar head repacks, and tree_mode checks settle before a single prepare().
+    df2_prepared_ = false;
     df2_early_commit_ = false;
-    {
-        const char* ec = std::getenv("STRATA_POLY_DF2_EARLY_COMMIT");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        const bool want_ec = !(ec && ec[0] == '0');
-#else
-        const bool want_ec = ec && ec[0] == '1';
-#endif
-        if (want_ec) {
-            std::string werr;
-            if (d->warm_commit(werr)) {
-                df2_early_commit_ = true;
-            } else {
-                // Warm failed: leave early commit OFF so first window never wedges under lazy CUDA loading (#1734).
-                std::fprintf(stderr,
-                             "strata-poly: DFlash2 early commit warm failed (%s); falling back to post-window commit\n",
-                             werr.c_str());
-            }
-        }
-    }
 
     df2_tap_slot_.assign((size_t) n_layer_, -1);
     df2_max_tap_il_ = -1;
@@ -3208,19 +3235,18 @@ void Qwen4::load_block_drafter() {
 
     std::fprintf(stderr,
                  "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d/%s, head=%s, "
-                 "head_vocab=%lld/%d%s, causal=%d%s%s%s, %.1f MiB VRAM, capture=%.1f ms)\n",
+                 "head_vocab=%lld/%d%s, causal=%d%s%s, %.1f MiB VRAM)\n",
                  d->weight_quant_name(), d->config().num_layers, d->block_size(), d->n_taps(),
                  df2_tap_block_input_ ? "block-input" : "output",
                  d->head_screen() ? "screen2" : (draft_head_q4_ ? "q4_0" : "native"), (long long) active_rows, n_vocab_,
                  !draft_vocab_ids_.empty() ? " (file)" : "", d->is_causal() ? 1 : 0,
-                 df2_early_commit_ ? ", early_commit=1" : "",
                  (opt_.batch > 0 && hybrid_df2_enabled()) ? ", hybrid_batch=1" : "",
 #if defined(STRATA_GPU_METAL)
                  want_win_batch_df2 ? ", batch_df2=1" : (df2_multi_on_ ? ", multi_slot=1" : ""),
 #else
                  "",
 #endif
-                 (double) d->vram_bytes() / 1048576.0, d->ms_capture);
+                 (double) d->vram_bytes() / 1048576.0);
     df2_ = std::move(d);
 #if defined(STRATA_GPU_METAL)
     const bool ro_suppresses_full_snaps = ro_verify_supported();
@@ -7500,6 +7526,16 @@ void Qwen4::ple(Block& B, int n) {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::on_loaded() {
+    const bool sprof = startup_prof_enabled();
+    const auto sprof_t0 = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto sprof_ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) noexcept {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    double sprof_warm_ms = 0.0;
+    double sprof_repack_ms = 0.0;
+    double sprof_embed_ms = 0.0;
+    double sprof_df2_prepare_ms = 0.0;
+
     all_card_routed_ = true;
     for (int il = lo_; il < hi_; ++il) {
         const Layer& L = layers_[(size_t) il];
@@ -7510,25 +7546,32 @@ void Qwen4::on_loaded() {
             break;
         }
     }
-    fdec_xor_warmup(device_);
+    {
+        const auto t_warm = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        fdec_xor_warmup(device_);
 #if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
-    if (XdnaLinearEngine* npu = npu_xdna_find_engine(static_cast<const Engine*>(this))) {
-        npu->warmup();
-    }
+        if (XdnaLinearEngine* npu = npu_xdna_find_engine(static_cast<const Engine*>(this))) {
+            npu->warmup();
+        }
 #endif
 #if defined(STRATA_GPU_METAL)
-    q4_qsa_a10_warm_pipelines();
-    q4_qsa_a10_nvfp4_mpp_warm_pipelines();
-    q4_qsa_a10_q8_mpp_warm_pipelines();
-    q4_qsa_score_r256_warm_pipelines();
-    poly::warm_gr_a10_b32_pipelines();
-    prewarm_metal_qsa_topk_dp();
+        q4_qsa_a10_warm_pipelines();
+        q4_qsa_a10_nvfp4_mpp_warm_pipelines();
+        q4_qsa_a10_q8_mpp_warm_pipelines();
+        q4_qsa_score_r256_warm_pipelines();
+        poly::warm_gr_a10_b32_pipelines();
+        prewarm_metal_qsa_topk_dp();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    q4_seg_attn_warmup(device_);
+        q4_seg_attn_warmup(device_);
 #if !defined(STRATA_USE_HIP)
-    q4_qsa_v3_warmup(device_);
-#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        q4_qsa_v3_warmup(device_);
+#endif
+#endif
+        if (sprof) sprof_warm_ms += sprof_ms(t_warm, std::chrono::steady_clock::now());
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     // Refresh post-cache CUDA tier defaults that depend on settled all_cached() state:
     // - sm120-8g-wddm: refresh PLE global prefetch and draft_graph once all_cached() is known.
     // - sm120-96g-linux & sm89-24g-linux-resident: repack Q8_0 GR pairs / unmerged hc_*.down in-place (+0 MiB)
@@ -7540,6 +7583,7 @@ void Qwen4::on_loaded() {
             cuda_detail::active_cuda_tier_defaults().ple_global_prefetch);
     }
     if (q4_gr_planes_mma_enabled() || (gr_norm_q8_fused_enabled() && gr_up_scratch_latched_ != 0)) {
+        const auto t_repack = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const size_t newly_repacked = repack_q8_planes();
         if (q4_gr_planes_mma_enabled() &&
             (newly_repacked > 0 || repacked_gr_pairs_ > 0) && hc_lr_ > 0 && (hc_lr_ % 32 == 0)) {
@@ -7570,9 +7614,13 @@ void Qwen4::on_loaded() {
                 }
             }
         }
+        if (sprof) sprof_repack_ms += sprof_ms(t_repack, std::chrono::steady_clock::now());
     }
-    if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
-#endif
+    if (prefill_q8::q8p_wide_tc_enabled()) {
+        const auto t_warm2 = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        prefill_q8::warmup_wide_tc(device_);
+        if (sprof) sprof_warm_ms += sprof_ms(t_warm2, std::chrono::steady_clock::now());
+    }
 #endif
     if (!basinkv_on() && kv_ring() == 0 && n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255) {
         const int n_seq = sequences();
@@ -7583,102 +7631,100 @@ void Qwen4::on_loaded() {
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
-    if (mega_graph_ && all_cached() && !split_ && (opt_.batch == 0 || batch_df2_on_) && (df2_ || dmtp_) && tok_embd_ && tok_row_ > 0) {
-        const size_t emb_bytes = (size_t) n_vocab_ * tok_row_;
-        bool type_ok = false;
-        switch (tok_type_) {
-        case 0u: case 1u: case 2u: case 6u: case 8u:
-        case 12u: case 13u: case 14u: case 20u: case 23u: case 30u:
-            type_ok = true;
-            break;
-        default:
-            break;
-        }
-        size_t free_b = 0, total_b = 0;
-        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(512) << 20)) {
-            void* dev_emb = dmalloc(emb_bytes, "MEGA_GRAPH device token_embd");
-            h2d(dev_emb, tok_embd_, emb_bytes);
-            sync_st("mega tok_embd upload");
-            d_tok_embd_ = dev_emb;
-            std::string err;
-            if (df2_) {
-                if (df2_->bind_device_embed(d_tok_embd_, tok_type_, n_vocab_, err) &&
-                    df2_->prepare(df2_->landing(), err)) {
-                    cudaEvent_t ev = nullptr;
-                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_mega_verify");
-                    ev_mega_verify_ = ev;
-                    std::fprintf(stderr,
-                                 "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 active for DFlash2 "
-                                 "(device token_embd=%.1f MiB, verify->draft event chaining)\n",
-                                 (double) emb_bytes / 1048576.0);
-                } else {
-                    std::fprintf(stderr, "strata-poly: qwen4: MEGA_GRAPH DFlash2 bind failed (%s); falling back\n",
-                                 err.c_str());
-                }
+    bool mega_df2_bound = false;
+    size_t mega_emb_bytes = 0;
+    {
+        const auto t_emb = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (mega_graph_ && all_cached() && !split_ && (opt_.batch == 0 || batch_df2_on_) && (df2_ || dmtp_) && tok_embd_ && tok_row_ > 0) {
+            const size_t emb_bytes = (size_t) n_vocab_ * tok_row_;
+            bool type_ok = false;
+            switch (tok_type_) {
+            case 0u: case 1u: case 2u: case 6u: case 8u:
+            case 12u: case 13u: case 14u: case 20u: case 23u: case 30u:
+                type_ok = true;
+                break;
+            default:
+                break;
             }
-            if (dmtp_) {
-                if (dmtp_->bind_device_embed(d_tok_embd_, tok_type_, n_vocab_, err) && dmtp_->prepare(err)) {
-                    h_tok_one_ = (int32_t*) hmalloc(sizeof(int32_t), "mega tok_one host");
-                    d_tok_one_ = (int32_t*) dmalloc(sizeof(int32_t), "mega tok_one dev");
-                    std::fprintf(stderr,
-                                 "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 active for DMTP "
-                                 "(device token_embd=%.1f MiB, zero host sync MTP->DMTP chaining)\n",
-                                 (double) emb_bytes / 1048576.0);
-                } else {
-                    std::fprintf(stderr, "strata-poly: qwen4: MEGA_GRAPH DMTP bind failed (%s); falling back\n",
-                                 err.c_str());
-                }
-            }
-        } else {
-            (void) cudaGetLastError();
-            std::fprintf(stderr,
-                         "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 skipped (need %.1f MiB + 512 MiB free for "
-                         "device token_embd, %.1f MiB free)\n",
-                         (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
-        }
-    }
-#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (cuda_gpu_embed_enabled() && all_cached() && !split_ && !next_ && tok_embd_ && tok_row_ > 0 &&
-        q4_embed_gather_supported(tok_type_, n_embd_)) {
-        const size_t emb_bytes = (size_t) n_vocab_ * tok_row_;
-        if (!d_tok_embd_) {
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                if (vram_physical_) free_b = sizing_free_bytes(free_b);
-                if (free_b > emb_bytes + (size_t(512) << 20)) {
-                    void* dev_emb = dmalloc(emb_bytes, "CUDA GPU embed token_embd");
-                    h2d(dev_emb, tok_embd_, emb_bytes);
-                    sync_st("cuda tok_embd upload");
-                    d_tok_embd_ = dev_emb;
-                    std::fprintf(stderr,
-                                 "strata-poly: qwen4: STRATA_POLY_CUDA_GPU_EMBED=1 active "
-                                 "(device token_embd=%.1f MiB, type=%u)\n",
-                                 (double) emb_bytes / 1048576.0, tok_type_);
-                } else {
-                    std::fprintf(stderr,
-                                 "strata-poly: qwen4: STRATA_POLY_CUDA_GPU_EMBED=1 skipped "
-                                 "(need %.1f MiB + 512 MiB free for device token_embd, %.1f MiB free)\n",
-                                 (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
+            if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(512) << 20)) {
+                void* dev_emb = dmalloc(emb_bytes, "MEGA_GRAPH device token_embd");
+                h2d(dev_emb, tok_embd_, emb_bytes);
+                sync_st("mega tok_embd upload");
+                d_tok_embd_ = dev_emb;
+                mega_emb_bytes = emb_bytes;
+                std::string err;
+                if (df2_) {
+                    if (df2_->bind_device_embed(d_tok_embd_, tok_type_, n_vocab_, err)) {
+                        mega_df2_bound = true;
+                    } else {
+                        std::fprintf(stderr, "strata-poly: qwen4: MEGA_GRAPH DFlash2 bind failed (%s); falling back\n",
+                                     err.c_str());
+                    }
+                }
+                if (dmtp_) {
+                    if (dmtp_->bind_device_embed(d_tok_embd_, tok_type_, n_vocab_, err) && dmtp_->prepare(err)) {
+                        h_tok_one_ = (int32_t*) hmalloc(sizeof(int32_t), "mega tok_one host");
+                        d_tok_one_ = (int32_t*) dmalloc(sizeof(int32_t), "mega tok_one dev");
+                        std::fprintf(stderr,
+                                     "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 active for DMTP "
+                                     "(device token_embd=%.1f MiB, zero host sync MTP->DMTP chaining)\n",
+                                     (double) emb_bytes / 1048576.0);
+                    } else {
+                        std::fprintf(stderr, "strata-poly: qwen4: MEGA_GRAPH DMTP bind failed (%s); falling back\n",
+                                     err.c_str());
+                    }
                 }
             } else {
                 (void) cudaGetLastError();
+                std::fprintf(stderr,
+                             "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 skipped (need %.1f MiB + 512 MiB free for "
+                             "device token_embd, %.1f MiB free)\n",
+                             (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
             }
-        } else {
-            std::fprintf(stderr,
-                         "strata-poly: qwen4: STRATA_POLY_CUDA_GPU_EMBED=1 active "
-                         "(reusing device token_embd=%.1f MiB, type=%u)\n",
-                         (double) emb_bytes / 1048576.0, tok_type_);
         }
-        if (d_tok_embd_ && (!d_tok_ids_ || !h_tok_ids_)) {
-            const int cap = std::max(rows_, 64);
-            d_tok_ids_ = (int32_t*) dmalloc((size_t) cap * sizeof(int32_t), "token ids");
-            h_tok_ids_ = (int32_t*) hmalloc((size_t) cap * sizeof(int32_t), "token ids");
-            tok_ids_cap_ = cap;
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (cuda_gpu_embed_enabled() && all_cached() && !split_ && !next_ && tok_embd_ && tok_row_ > 0 &&
+            q4_embed_gather_supported(tok_type_, n_embd_)) {
+            const size_t emb_bytes = (size_t) n_vocab_ * tok_row_;
+            if (!d_tok_embd_) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    if (vram_physical_) free_b = sizing_free_bytes(free_b);
+                    if (free_b > emb_bytes + (size_t(512) << 20)) {
+                        void* dev_emb = dmalloc(emb_bytes, "CUDA GPU embed token_embd");
+                        h2d(dev_emb, tok_embd_, emb_bytes);
+                        sync_st("cuda tok_embd upload");
+                        d_tok_embd_ = dev_emb;
+                        std::fprintf(stderr,
+                                     "strata-poly: qwen4: STRATA_POLY_CUDA_GPU_EMBED=1 active "
+                                     "(device token_embd=%.1f MiB, type=%u)\n",
+                                     (double) emb_bytes / 1048576.0, tok_type_);
+                    } else {
+                        std::fprintf(stderr,
+                                     "strata-poly: qwen4: STRATA_POLY_CUDA_GPU_EMBED=1 skipped "
+                                     "(need %.1f MiB + 512 MiB free for device token_embd, %.1f MiB free)\n",
+                                     (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: qwen4: STRATA_POLY_CUDA_GPU_EMBED=1 active "
+                             "(reusing device token_embd=%.1f MiB, type=%u)\n",
+                             (double) emb_bytes / 1048576.0, tok_type_);
+            }
+            if (d_tok_embd_ && (!d_tok_ids_ || !h_tok_ids_)) {
+                const int cap = std::max(rows_, 64);
+                d_tok_ids_ = (int32_t*) dmalloc((size_t) cap * sizeof(int32_t), "token ids");
+                h_tok_ids_ = (int32_t*) hmalloc((size_t) cap * sizeof(int32_t), "token ids");
+                tok_ids_cap_ = cap;
+            }
         }
+#endif
+        if (sprof) sprof_embed_ms += sprof_ms(t_emb, std::chrono::steady_clock::now());
     }
-#endif
-#endif
-#if !defined(STRATA_GPU_METAL)
     // Post-cache admission for non-Metal --batch > 0 multi-seq GDN RO verify + tree verify:
     // runs after fill_expert_cache() and before optional bit-plane LM head so it never evicts routed experts.
     if (opt_.batch > 0) {
@@ -7691,6 +7737,7 @@ void Qwen4::on_loaded() {
     // free VRAM remains (never steals expert cache slots on partial-VRAM cards; STRATA_POLY_LM_HEAD_SM120=0 disables).
     if (!lm_head_sm120_ && all_cached() && output_.p && output_.scale == 1.0f &&
         output_.n_in > 0 && output_.n_out > 0 && (output_.n_in & 255) == 0 && q4_lm_head_sm120_supported()) {
+        const auto t_repack = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const char* lv = std::getenv("STRATA_POLY_LM_HEAD_SM120");
         const int t = (int) output_.type;
 #if defined(STRATA_USE_HIP)
@@ -7716,22 +7763,32 @@ void Qwen4::on_loaded() {
                 (void) cudaGetLastError();
             }
         }
+        if (sprof) sprof_repack_ms += sprof_ms(t_repack, std::chrono::steady_clock::now());
     }
 #endif
 #if defined(STRATA_GPU_METAL)
+    bool metal_df2_bound = false;
     // Register zero-copy GPU PLE FIRST (in case coalescing with token_embd updates d_tok_embd_),
     // then rebind DFlash2 with the final stable d_tok_embd_ GPU pointer.
-    if (metal_gpu_ple_enabled() && has_ple_ && runs(ple_layer_) && !ple_reader_ && ple_table_ && d_ple_ctx_ &&
-        q4_metal_gather_type_supported(ple_type_)) {
-        const size_t ple_bytes = (size_t) ple_table_rows_ * ple_row_bytes_;
-        metal_register_nocopy(&d_ple_table_, ple_table_, ple_bytes, size_t(4) << 30, "PLE table");
+    {
+        const auto t_emb = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (metal_gpu_ple_enabled() && has_ple_ && runs(ple_layer_) && !ple_reader_ && ple_table_ && d_ple_ctx_ &&
+            q4_metal_gather_type_supported(ple_type_)) {
+            const size_t ple_bytes = (size_t) ple_table_rows_ * ple_row_bytes_;
+            metal_register_nocopy(&d_ple_table_, ple_table_, ple_bytes, size_t(4) << 30, "PLE table");
+        }
+        if (sprof) sprof_embed_ms += sprof_ms(t_emb, std::chrono::steady_clock::now());
     }
     const bool had_head_q6_n8 = output_planar_q6_n8_;
-    maybe_repack_planar_q6k();
-    maybe_repack_planar_q8_k8();
+    {
+        const auto t_repack = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        maybe_repack_planar_q6k();
+        maybe_repack_planar_q8_k8();
+        if (sprof) sprof_repack_ms += sprof_ms(t_repack, std::chrono::steady_clock::now());
+    }
     const bool head_q6_n8_changed = !had_head_q6_n8 && output_planar_q6_n8_;
-    bool df2_prepared = false;
     if (df2_ && d_tok_embd_) {
+        const auto t_emb = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::string err;
         bool bound_ok = false;
         switch (tok_type_) {
@@ -7754,37 +7811,11 @@ void Qwen4::on_loaded() {
             }
             break;
         }
-        if (bound_ok) {
-            if (!df2_->prepare(df2_->landing(), err)) {
-                throw std::runtime_error("failed to re-prepare DFlash2 graphs after GPU embed bind: " + err);
-            }
-            df2_prepared = true;
-            if (df2_early_commit_) {
-                std::string werr;
-                if (!df2_->warm_commit(werr)) {
-                    df2_early_commit_ = false;
-                    std::fprintf(stderr, "strata-poly: DFlash2 early commit re-warm failed (%s); disabled\n",
-                                 werr.c_str());
-                }
-            }
-            std::fprintf(stderr, "strata-poly: DFlash2 bound zero-copy GPU token_embd (type=%u)\n", tok_type_);
-        }
+        metal_df2_bound = bound_ok;
+        if (sprof) sprof_embed_ms += sprof_ms(t_emb, std::chrono::steady_clock::now());
     }
     if (head_q6_n8_changed) {
         std::string err;
-        if (df2_ && !df2_prepared) {
-            if (!df2_->prepare(df2_->landing(), err)) {
-                throw std::runtime_error("failed to re-prepare DFlash2 graphs after STRATA_METAL_PLANAR_Q6K head repack: " + err);
-            }
-            if (df2_early_commit_) {
-                std::string werr;
-                if (!df2_->warm_commit(werr)) {
-                    df2_early_commit_ = false;
-                    std::fprintf(stderr, "strata-poly: DFlash2 early commit re-warm failed (%s); disabled\n",
-                                 werr.c_str());
-                }
-            }
-        }
         if (dmtp_ && !dmtp_->prepare(err)) {
             throw std::runtime_error("failed to re-prepare DMTP graphs after STRATA_METAL_PLANAR_Q6K head repack: " + err);
         }
@@ -7796,7 +7827,6 @@ void Qwen4::on_loaded() {
             std::string err;
             if (df2_ && df2_->tree_mode()) {
                 df2_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
-                (void) df2_->prepare(df2_->landing(), err);
             }
             if (dmtp_ && dmtp_->tree_mode()) {
                 dmtp_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
@@ -7805,7 +7835,40 @@ void Qwen4::on_loaded() {
         }
     }
 #endif
+    if (df2_ && !df2_prepared_) {
+        const auto t_df2 = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        finalize_df2_prepare(
+#if !defined(STRATA_GPU_METAL)
+            &mega_df2_bound
+#else
+            nullptr
+#endif
+        );
+        if (sprof) sprof_df2_prepare_ms += sprof_ms(t_df2, std::chrono::steady_clock::now());
+#if !defined(STRATA_GPU_METAL)
+        if (mega_df2_bound) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_mega_verify");
+            ev_mega_verify_ = ev;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 active for DFlash2 "
+                         "(device token_embd=%.1f MiB, verify->draft event chaining)\n",
+                         (double) mega_emb_bytes / 1048576.0);
+        }
+#else
+        if (metal_df2_bound) {
+            std::fprintf(stderr, "strata-poly: DFlash2 bound zero-copy GPU token_embd (type=%u)\n", tok_type_);
+        }
+#endif
+    }
     if (has_ple_ && runs(ple_layer_) && !ple_reader_) start_ple_warmer();
+    if (sprof) {
+        const double total_ms = sprof_ms(sprof_t0, std::chrono::steady_clock::now());
+        std::fprintf(stderr,
+                     "strata-poly: startup-prof-qwen4: warm_ms=%.1f repack_ms=%.1f embed_ms=%.1f "
+                     "df2_prepare_ms=%.1f total_ms=%.1f\n",
+                     sprof_warm_ms, sprof_repack_ms, sprof_embed_ms, sprof_df2_prepare_ms, total_ms);
+    }
 }
 
 void Qwen4::start_ple_warmer() {

@@ -122,6 +122,57 @@ constexpr bool metal_fast_load_madvise_safe(
     return metal_cap_bytes >= required;
 }
 
+constexpr size_t kMetalDenseDropBatchBytes = size_t(64) << 20;
+
+// Resolve batched dense-weight mmap drop mode on balanced Metal:
+// <= 64 GiB unified-memory Macs (as well as small_ram / !autotune_on / force_msync / tight headroom)
+// MUST use PerSlabMsync (msync(MS_INVALIDATE)), NEVER PerSlabMadvise, to prevent inactive mmap
+// double-residency and swap growth. Only >= 96 GiB unified-memory Macs with autotune ON, !force_msync,
+// and verified 2x + 16 GiB headroom may use PerSlabMadvise.
+constexpr MetalFastLoadDropMode resolve_metal_dense_drop_mode(
+    size_t host_ram_bytes,
+    size_t metal_cap_bytes,
+    size_t dense_bytes,
+    bool small_ram,
+    bool autotune_on,
+    bool force_msync) noexcept {
+    if (autotune_on && !small_ram && !force_msync &&
+        metal_fast_load_madvise_safe(host_ram_bytes, metal_cap_bytes, dense_bytes)) {
+        return MetalFastLoadDropMode::PerSlabMadvise;
+    }
+    return MetalFastLoadDropMode::PerSlabMsync;
+}
+
+// Resolve batched dense-weight mmap drop mode from STRATA_METAL_FAST_LOAD:
+//   - unset / empty / whitespace-only: bounded batched drop using normal RAM-tier rules.
+//   - explicit off / invalid (parse_metal_fast_load_env(env, 1u).threads == 0, e.g. "0"/"off"/"false"):
+//     returns Off to cleanly roll back to per-tensor drop_file_pages().
+//   - "msync"/"strict": bounded batched drop with forced PerSlabMsync.
+//   - "1"/"on"/"auto"/"true"/"2".."16": bounded batched drop using normal RAM-tier rules.
+inline MetalFastLoadDropMode resolve_metal_dense_drop_mode_from_env(
+    const char* env,
+    uint64_t total_ram_bytes,
+    size_t headroom_bytes,
+    size_t dense_bytes,
+    bool metal_auto,
+    bool is_small_ram) noexcept {
+    const size_t host_ram =
+        total_ram_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+            ? std::numeric_limits<size_t>::max()
+            : static_cast<size_t>(total_ram_bytes);
+    if (env) {
+        while (*env == ' ' || *env == '\t' || *env == '\r' || *env == '\n') ++env;
+        if (*env != '\0') {
+            const MetalFastLoadConfig cfg = parse_metal_fast_load_env(env, 1u);
+            if (cfg.threads <= 0) return MetalFastLoadDropMode::Off;
+            return resolve_metal_dense_drop_mode(
+                host_ram, headroom_bytes, dense_bytes, is_small_ram, metal_auto, cfg.force_msync);
+        }
+    }
+    return resolve_metal_dense_drop_mode(
+        host_ram, headroom_bytes, dense_bytes, is_small_ram, metal_auto, /*force_msync=*/false);
+}
+
 constexpr MetalFastLoadDropMode resolve_metal_fast_load_drop_mode(
     const MetalFastLoadConfig& cfg, bool is_small_ram, bool madvise_safe) noexcept {
     if (cfg.threads <= 0) return MetalFastLoadDropMode::Off;

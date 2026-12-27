@@ -88,8 +88,8 @@ inline bool is_cuda_sm89_24g_linux_early(const CudaHwTopo& t, bool split) noexce
 }
 
 /// Early pre-allocation predicate for verified Linux 96 GiB Blackwell hardware (non-split, partial_cache_expected == false).
-/// Only early-load fields needed before `fill_expert_cache()` / `alloc()` finalize (`mtp_bf16_to_q8` and `cuda_kv_cow`)
-/// are enabled here so partial-cache models never receive 96G resident-only defaults.
+/// Only early-load fields needed before `fill_expert_cache()` / `alloc()` finalize (`vmm_big_pool`, `mtp_bf16_to_q8`,
+/// and `cuda_kv_cow`) are enabled here so partial-cache models never receive 96G resident-only defaults.
 inline bool is_cuda_sm120_96g_linux_early(const CudaHwTopo& t, bool split, bool partial_cache_expected) noexcept {
     return !t.is_windows && !t.is_wddm && !split && !partial_cache_expected &&
            t.sm_major == 12 && t.sm_minor == 0 &&
@@ -278,6 +278,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
     }
 
     if (is_cuda_sm120_96g_linux_tier(topo, ctx)) {
+        d.vmm_big_pool = true;
         d.pinned_row_ring_mib = 64;
         d.cuda_gr_planes_mma = true;
         d.q8p_wide_tc = true;
@@ -393,6 +394,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
     }
 
     if (is_cuda_sm120_96g_linux_early(topo, split, partial_cache_expected)) {
+        d.vmm_big_pool = true;
         d.mtp_bf16_to_q8 = allow_early_mtp_q8;
         d.cuda_kv_cow = true;
         return d;

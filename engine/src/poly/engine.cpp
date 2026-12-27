@@ -11571,6 +11571,50 @@ bool Engine::exact_bf16(const TensorInfo* t) const {
     return true;
 }
 
+#if defined(STRATA_GPU_METAL)
+void Engine::flush_metal_dense_drops() noexcept {
+    if (metal_dense_drop_ranges_.empty()) {
+        metal_dense_drop_bytes_ = 0;
+        return;
+    }
+    std::vector<std::pair<const void*, size_t>> pending;
+    pending.swap(metal_dense_drop_ranges_);
+    metal_dense_drop_bytes_ = 0;
+    try {
+        const std::vector<PageRange> ranges = coalesce_page_ranges(pending);
+        for (const PageRange& r : ranges) {
+            const void* addr = reinterpret_cast<const void*>(r.start);
+            const size_t len = static_cast<size_t>(r.end - r.start);
+            if (metal_dense_drop_mode_ == MetalFastLoadDropMode::PerSlabMadvise) {
+                madvise_dontneed_pages(addr, len);
+            } else {
+                drop_file_pages(addr, len);
+            }
+        }
+    } catch (...) {
+        for (const auto& [ptr, len] : pending) {
+            if (metal_dense_drop_mode_ == MetalFastLoadDropMode::PerSlabMadvise) {
+                madvise_dontneed_pages(ptr, len);
+            } else {
+                drop_file_pages(ptr, len);
+            }
+        }
+    }
+}
+
+void Engine::metal_dense_record_drop(const void* p, size_t n) {
+    if (!p || n == 0) return;
+    if (!metal_dense_drop_ranges_.empty() && n >= kMetalDenseDropBatchBytes) {
+        flush_metal_dense_drops();
+    }
+    metal_dense_drop_ranges_.emplace_back(p, n);
+    metal_dense_drop_bytes_ += n;
+    if (metal_dense_drop_bytes_ >= kMetalDenseDropBatchBytes) {
+        flush_metal_dense_drops();
+    }
+}
+#endif
+
 Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                       float (*fix)(float)) {
     if (!t) throw std::runtime_error("the GGUF has no tensor " + name);
@@ -11624,7 +11668,14 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
             }
             h2d(d.p, q.data(), out);
 #if defined(STRATA_GPU_METAL)
-            if (opt_.metal_balanced) drop_file_pages(src, bytes);
+            if (opt_.metal_balanced) {
+                if (metal_dense_batch_drop_) {
+                    metal_dense_record_drop(src, bytes);
+                    drop.p = nullptr;
+                } else {
+                    drop_file_pages(src, bytes);
+                }
+            }
 #endif
             return d;
         }
@@ -11688,7 +11739,14 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     if (as_is) {
         h2d(d.p, home(*t).data(*t), bytes);
 #if defined(STRATA_GPU_METAL)
-        if (opt_.metal_balanced) drop_file_pages(home(*t).data(*t), bytes);
+        if (opt_.metal_balanced) {
+            if (metal_dense_batch_drop_) {
+                metal_dense_record_drop(home(*t).data(*t), bytes);
+                drop.p = nullptr;
+            } else {
+                drop_file_pages(home(*t).data(*t), bytes);
+            }
+        }
 #elif defined(__linux__) && defined(STRATA_USE_HIP)
         if (is_hip_igpu(device_) && hip_uma_drop_mode() != 0)
             uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
@@ -11701,7 +11759,14 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     else if (type_converts(t->type)) type_to_floats(t->type, home(*t).data(*t), f.data(), (int64_t) count);
     else throw std::runtime_error(t->name + " is " + shape_of(*t) + ", a type this engine cannot read");
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_balanced) drop_file_pages(home(*t).data(*t), bytes);
+    if (opt_.metal_balanced) {
+        if (metal_dense_batch_drop_) {
+            metal_dense_record_drop(home(*t).data(*t), bytes);
+            drop.p = nullptr;
+        } else {
+            drop_file_pages(home(*t).data(*t), bytes);
+        }
+    }
 #endif
     if (fix)
         for (float& v : f) v = fix(v);
@@ -18660,6 +18725,20 @@ void Engine::follow(int written) {
 }
 
 void Engine::load(const Options& o) {
+    const bool sprof = startup_prof_enabled();
+    const auto sprof_t0 = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto sprof_ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) noexcept {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    double sprof_gguf_ms = 0.0;
+    double sprof_dense_ms = 0.0;
+    double sprof_df2_load_ms = 0.0;
+    double sprof_alloc_ms = 0.0;
+    double sprof_expert_cache_ms = 0.0;
+    double sprof_kv_premap_ms = 0.0;
+    double sprof_mirror_ms = 0.0;
+    double sprof_on_loaded_ms = 0.0;
+    double sprof_archive_flush_ms = 0.0;
 #if defined(STRATA_GPU_METAL)
     gpu::metal::set_optimize(o.metal_optimize);
     gpu::metal::set_scoped_residency(o.metal_balanced);
@@ -18826,9 +18905,13 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
-    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
-        dg_ = std::make_unique<Shards>(opt_.draft_model);
+    {
+        const auto t_gguf = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
+        if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
+            dg_ = std::make_unique<Shards>(opt_.draft_model);
+        if (sprof) sprof_gguf_ms = sprof_ms(t_gguf, std::chrono::steady_clock::now());
+    }
     if (const char* v = std::getenv("STRATA_GPU_EXPERTS"); v && *v) {
         char* end = nullptr;
         const long n = std::strtol(v, &end, 10);
@@ -18851,10 +18934,14 @@ void Engine::load(const Options& o) {
         const bool autotune = cuda_detail::cuda_autotune_enabled();
         bool partial_cache_expected = false;
         bool has_expert_count = false;
-        if (opt_.gpu_experts && topo.total_vram_bytes > 0) {
-            const MetaValue* exp_cnt = meta_in(*gg_, "expert_count");
-            if (exp_cnt && exp_cnt->u > 0) {
-                has_expert_count = true;
+        const MetaValue* exp_cnt = meta_in(*gg_, "expert_count");
+        if (exp_cnt && exp_cnt->u > 0) {
+            has_expert_count = true;
+            if (!opt_.gpu_experts) {
+                // --no-expert-cache on a MoE model never caches experts in VRAM (all_cached() == false),
+                // so never leak resident-only early tier defaults (e.g. sm120-96g-linux vmm_big_pool).
+                partial_cache_expected = true;
+            } else if (topo.total_vram_bytes > 0) {
                 uint64_t gpu_weight_bytes = 0;
                 uint64_t moe_layers = 0;
                 const auto has_suffix = [](const std::string& s, const char* suf) -> bool {
@@ -19524,6 +19611,7 @@ void Engine::load(const Options& o) {
     }
 #endif
     // twice: the first pass adds up the arena, the second fills it
+    const auto t_dense = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     for (int pass = 0; pass < 2; ++pass) {
         const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
         layers_.assign((size_t) n_all, Layer{});
@@ -19535,6 +19623,39 @@ void Engine::load(const Options& o) {
             hc_fp8_orig_bytes_ = 0;
             hc_fp8_packed_bytes_ = 0;
         }
+#if defined(STRATA_GPU_METAL)
+        struct MetalDenseDropGuard {
+            Engine* self = nullptr;
+            ~MetalDenseDropGuard() {
+                if (!self) return;
+                self->flush_metal_dense_drops();
+                self->metal_dense_batch_drop_ = false;
+                self->metal_dense_drop_mode_ = MetalFastLoadDropMode::PerSlabMsync;
+            }
+        } metal_dense_drop_guard;
+        if (pass == 1 && opt_.metal_balanced) {
+            const char* fast_env = std::getenv("STRATA_METAL_FAST_LOAD");
+            const bool small_ram = (metal_small_ram_cap() != SIZE_MAX);
+            const uint64_t host_ram = metal_host_total_bytes();
+            bool need_headroom =
+                !small_ram && host_ram >= kMetalFastLoadMadviseMinRamBytes && metal_auto && dense_bytes_ > 0;
+            if (need_headroom && fast_env) {
+                const char* p = fast_env;
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+                if (*p != '\0') {
+                    const MetalFastLoadConfig cfg = parse_metal_fast_load_env(p, 1u);
+                    if (cfg.threads <= 0 || cfg.force_msync) need_headroom = false;
+                }
+            }
+            const size_t metal_cap = need_headroom ? metal_host_headroom() : size_t(0);
+            metal_dense_drop_mode_ = resolve_metal_dense_drop_mode_from_env(
+                fast_env, host_ram, metal_cap, dense_bytes_, metal_auto, small_ram);
+            metal_dense_drop_ranges_.clear();
+            metal_dense_drop_bytes_ = 0;
+            metal_dense_batch_drop_ = (metal_dense_drop_mode_ != MetalFastLoadDropMode::Off);
+            metal_dense_drop_guard.self = this;
+        }
+#endif
         begin_pass();
         for (int il = 0; il < n_all; ++il)
             if (runs(il)) load_layer(il);
@@ -19576,6 +19697,7 @@ void Engine::load(const Options& o) {
                      opt_.dense_requant.c_str(), requant_tensors_, (double) requant_saved_bytes_ / 1048576.0);
     }
     prepare_lm_head();
+    if (sprof) sprof_dense_ms = sprof_ms(t_dense, std::chrono::steady_clock::now());
 #if defined(STRATA_GPU_METAL)
     {
         const int bell_env_tri = metal_detail::parse_optional_bool_env("STRATA_METAL_BELL");
@@ -19671,7 +19793,11 @@ void Engine::load(const Options& o) {
     }
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     partial_window_on_ = partial_window_on_ && opt_.window > 2;
-    load_block_drafter();
+    {
+        const auto t_df2 = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        load_block_drafter();
+        if (sprof) sprof_df2_load_ms = sprof_ms(t_df2, std::chrono::steady_clock::now());
+    }
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
@@ -19683,7 +19809,11 @@ void Engine::load(const Options& o) {
     block_guess_ = ((bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && block_mask() >= 0 && !split_) || own_blocks()) &&
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
-    alloc();
+    {
+        const auto t_alloc = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        alloc();
+        if (sprof) sprof_alloc_ms = sprof_ms(t_alloc, std::chrono::steady_clock::now());
+    }
     if (partial_window_on_ && snap_alloc_bytes_ > 0) {
         // what the wider window's snapshots take from the expert cache, against the one --window 2 holds
         const size_t slot = snap_stride_ * snap_elem_bytes();
@@ -19751,7 +19881,11 @@ void Engine::load(const Options& o) {
         }
     }
 #endif
-    fill_expert_cache();
+    {
+        const auto t_ec = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        fill_expert_cache();
+        if (sprof) sprof_expert_cache_ms = sprof_ms(t_ec, std::chrono::steady_clock::now());
+    }
     refresh_wddm_prefill_kick_env();
     started_all_cached_ = all_cached();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
@@ -19869,6 +20003,7 @@ void Engine::load(const Options& o) {
     // the expert cache (cover()), which does not get it back when that program ends.  A piece of the expert cache
     // (kArenaPiece) is the margin, so that cover() cuts nothing.
     if ((!kv_.empty() || !kv_lazy_.empty()) && all_cached()) {
+        const auto t_kv = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         size_t more = 0;
         for (const Kv& k : kv_) more += k.reserved - k.mapped;
         for (const Kv& k : kv_lazy_) more += k.reserved - k.mapped;
@@ -19890,6 +20025,7 @@ void Engine::load(const Options& o) {
                 cover(opt_.max_context);
             }
         }
+        if (sprof) sprof_kv_premap_ms = sprof_ms(t_kv, std::chrono::steady_clock::now());
     }
     const int threads = opt_.threads > 0 ? opt_.threads : default_threads(opt_.stay_near);
     mind_memory();
@@ -20216,7 +20352,11 @@ void Engine::load(const Options& o) {
     start_swaps();
     reset();
     if (opt_.lock_experts) pin_cold_buffers();
-    build_mirror();
+    {
+        const auto t_mir = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        build_mirror();
+        if (sprof) sprof_mirror_ms = sprof_ms(t_mir, std::chrono::steady_clock::now());
+    }
 #if defined(__linux__) && defined(STRATA_USE_HIP)
     // Release duplicate OS page cache for all VRAM-cached experts & dense weights on AMD iGPU UMA
     // (leaves PLE table, tok_embd_, and cold uncached CPU experts intact).
@@ -20340,7 +20480,11 @@ void Engine::load(const Options& o) {
         metal_register_nocopy(&d_tok_embd_, tok_embd_, (size_t) n_vocab_ * tok_row_, size_t(1) << 30, "token_embd");
     }
 #endif
-    if (!split_) on_loaded();
+    if (!split_) {
+        const auto t_ol = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        on_loaded();
+        if (sprof) sprof_on_loaded_ms = sprof_ms(t_ol, std::chrono::steady_clock::now());
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     if (cuda_tier_is_root) {
@@ -20349,8 +20493,21 @@ void Engine::load(const Options& o) {
     }
 #endif
 #if defined(STRATA_GPU_METAL)
-    if (!split_) metal_detail::flush_pipeline_archives();
+    if (!split_) {
+        const auto t_af = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        metal_detail::flush_pipeline_archives();
+        if (sprof) sprof_archive_flush_ms = sprof_ms(t_af, std::chrono::steady_clock::now());
+    }
 #endif
+    if (sprof) {
+        const double total_open_ms = sprof_ms(sprof_t0, std::chrono::steady_clock::now());
+        std::fprintf(stderr,
+                     "strata-poly: startup-prof-load: gguf_ms=%.1f dense_ms=%.1f df2_load_ms=%.1f "
+                     "alloc_ms=%.1f expert_cache_ms=%.1f kv_premap_ms=%.1f mirror_ms=%.1f "
+                     "on_loaded_ms=%.1f archive_flush_ms=%.1f total_open_ms=%.1f\n",
+                     sprof_gguf_ms, sprof_dense_ms, sprof_df2_load_ms, sprof_alloc_ms, sprof_expert_cache_ms,
+                     sprof_kv_premap_ms, sprof_mirror_ms, sprof_on_loaded_ms, sprof_archive_flush_ms, total_open_ms);
+    }
 }
 
 #if defined(STRATA_GPU_METAL)

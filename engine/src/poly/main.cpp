@@ -1014,6 +1014,8 @@ struct Session {
     bool lookup_aimd = false;             // STRATA_POLY_LOOKUP_AIMD=1: opt-in adaptive AIMD burst lookup window (up to 64)
     int batch_mtp_cap = 0;                // --batch-mtp-cap / STRATA_POLY_BATCH_MTP_CAP (0 = auto row budget cap)
     uint64_t draw_round_ctr = 0;          // monotonic counter for DFlash2/DMTP/MTP Philox stream
+    Clock::time_point start_t0{};         // main() startup t0 for STRATA_STARTUP_PROF=1 ready_total_ms
+    bool has_start_t0 = false;
 
     // Declared strictly AFTER `kept` so ~Session() drains and joins the async disk writers BEFORE `kept` is destroyed.
     struct ConvDiskStopper {
@@ -4553,6 +4555,10 @@ int serve(Session& ss) {
         ss.bco_logits_pool.recycle(sl.first);
         sl = Slot{};
     };
+    const bool sprof = strata::poly::startup_prof_enabled();
+    const Clock::time_point serve_t0 = sprof ? Clock::now() : Clock::time_point{};
+    double sprof_disk_idx_ms = 0.0;
+    double sprof_warmup_ms = 0.0;
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
         // prompt reads it then.
@@ -4564,9 +4570,14 @@ int serve(Session& ss) {
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
     if (!ss.conv_cache_dir.empty()) load_conv_cache_dir(ss);
     if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
+    if (sprof) sprof_disk_idx_ms = ms_since(serve_t0);
     engine.trim();
 #if defined(STRATA_GPU_METAL)
-    engine.warmup_serve_graphs();
+    {
+        const Clock::time_point t_warm = sprof ? Clock::now() : Clock::time_point{};
+        engine.warmup_serve_graphs();
+        if (sprof) sprof_warmup_ms = ms_since(t_warm);
+    }
 #endif
     const bool extra_conv_info =
         engine.checkpoint_packed() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
@@ -4612,6 +4623,11 @@ int serve(Session& ss) {
     // where the log of one that hangs before READY does (#195)
     std::fprintf(stderr, "strata-poly: ready for requests (context %d); an engine that waits for one uses no CPU\n",
                  engine.max_context());
+    if (sprof) {
+        const double ready_total_ms = ms_since(ss.has_start_t0 ? ss.start_t0 : serve_t0);
+        std::fprintf(stderr, "strata-poly: startup-prof-serve: disk_idx_ms=%.1f warmup_ms=%.1f ready_total_ms=%.1f\n",
+                     sprof_disk_idx_ms, sprof_warmup_ms, ready_total_ms);
+    }
 
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
@@ -12939,6 +12955,8 @@ int main(int argc, char** argv) {
         }
 #endif
         Session ss(engine, eos, cache, lookup);
+        ss.start_t0 = t0;
+        ss.has_start_t0 = true;
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);
         ss.init_grammar(o.model, want_grammar);

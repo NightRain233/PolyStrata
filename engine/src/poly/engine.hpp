@@ -28,6 +28,7 @@
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
+#include "metal_fast_load.hpp"
 #include "../../metal/src/poly/metal_bell_adapt.hpp"
 #include "../../metal/src/poly/online_tune.hpp"
 #endif
@@ -55,6 +56,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -84,6 +86,25 @@ struct ColdLutMapping;
 struct ColdLutLayer;
 struct PoolClassPlan;
 enum class LinuxNumaReason : int;
+
+/// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
+inline bool startup_prof_enabled() noexcept {
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("STRATA_STARTUP_PROF");
+        if (!v || !*v) return false;
+        auto eq = [v](const char* lit) noexcept {
+            for (size_t i = 0;; ++i) {
+                unsigned char a = static_cast<unsigned char>(v[i]);
+                unsigned char b = static_cast<unsigned char>(lit[i]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                if (a != b) return false;
+                if (b == 0) return true;
+            }
+        };
+        return eq("1") || eq("true") || eq("on");
+    }();
+    return on;
+}
 #if defined(STRATA_GPU_METAL)
 void clear_dense_i8_prequant() noexcept;
 #endif
@@ -3204,6 +3225,12 @@ protected:
     bool metal_register_nocopy(const void** out_ptr, const uint8_t* ptr, size_t payload_bytes, size_t min_free_bytes,
                                const char* what);
     void metal_unregister_all_nocopy();
+    bool metal_dense_batch_drop_ = false;
+    MetalFastLoadDropMode metal_dense_drop_mode_ = MetalFastLoadDropMode::PerSlabMsync;
+    std::vector<std::pair<const void*, size_t>> metal_dense_drop_ranges_;
+    size_t metal_dense_drop_bytes_ = 0;
+    void metal_dense_record_drop(const void* p, size_t n);
+    void flush_metal_dense_drops() noexcept;
 #endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     struct SmePrefillEnv {

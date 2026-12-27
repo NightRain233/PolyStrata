@@ -229,6 +229,185 @@ void test_resolve_drop_mode() {
     CHECK(std::strcmp(metal_fast_load_drop_mode_name(MetalFastLoadDropMode::PerSlabMadvise), "madvise") == 0);
 }
 
+void test_resolve_dense_drop_mode() {
+    constexpr size_t GiB = size_t(1) << 30;
+    constexpr size_t MiB = size_t(1) << 20;
+    static_assert(kMetalDenseDropBatchBytes == size_t(64) << 20);
+
+    // 16 GiB M4/M5 (small_ram=true): ALWAYS PerSlabMsync regardless of autotune or cap.
+    for (bool auto_on : {false, true}) {
+        for (bool force : {false, true}) {
+            CHECK(resolve_metal_dense_drop_mode(16 * GiB, 12 * GiB, 2 * GiB, /*small_ram=*/true, auto_on, force) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+            CHECK(resolve_metal_dense_drop_mode(16 * GiB, 100 * GiB, 2 * GiB, /*small_ram=*/true, auto_on, force) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+        }
+    }
+
+    // 24 GiB M3 (small_ram=true): ALWAYS PerSlabMsync.
+    for (bool auto_on : {false, true}) {
+        CHECK(resolve_metal_dense_drop_mode(24 * GiB, 18 * GiB, 2 * GiB, /*small_ram=*/true, auto_on, false) ==
+              MetalFastLoadDropMode::PerSlabMsync);
+        CHECK(resolve_metal_dense_drop_mode(24 * GiB, 18 * GiB, 2 * GiB, /*small_ram=*/false, auto_on, false) ==
+              MetalFastLoadDropMode::PerSlabMsync);
+    }
+
+    // <= 64 GiB unified-memory invariant: 64 GiB Macs MUST ALWAYS use PerSlabMsync (NEVER PerSlabMadvise)
+    // to prevent inactive mmap double-residency and swap growth, even with autotune ON and ample headroom.
+    for (bool auto_on : {false, true}) {
+        for (bool force : {false, true}) {
+            CHECK(resolve_metal_dense_drop_mode(64 * GiB, 56 * GiB, 2 * GiB, /*small_ram=*/false, auto_on, force) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+            CHECK(resolve_metal_dense_drop_mode(64 * GiB, 60 * GiB, 512 * MiB, /*small_ram=*/false, auto_on, force) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+        }
+    }
+    // 95 GiB (just under 96 GiB floor) -> still PerSlabMsync.
+    CHECK(resolve_metal_dense_drop_mode(95 * GiB, 80 * GiB, 2 * GiB, /*small_ram=*/false, true, false) ==
+          MetalFastLoadDropMode::PerSlabMsync);
+
+    // 96 GiB / 128 GiB / 256 GiB Ultra:
+    // - autotune=true, !small_ram, !force_msync, ample headroom (metal_cap >= 2*dense + 16 GiB) -> PerSlabMadvise
+    // - autotune=false or force_msync=true or small_ram=true or tight headroom or dense_bytes==0 -> PerSlabMsync
+    CHECK(resolve_metal_dense_drop_mode(96 * GiB, 20 * GiB, 2 * GiB, /*small_ram=*/false, true, false) ==
+          MetalFastLoadDropMode::PerSlabMadvise);
+    CHECK(resolve_metal_dense_drop_mode(96 * GiB, 20 * GiB - 1, 2 * GiB, /*small_ram=*/false, true, false) ==
+          MetalFastLoadDropMode::PerSlabMsync);
+    CHECK(resolve_metal_dense_drop_mode(256 * GiB, 192 * GiB, 3 * GiB, /*small_ram=*/false, true, false) ==
+          MetalFastLoadDropMode::PerSlabMadvise);
+    CHECK(resolve_metal_dense_drop_mode(256 * GiB, 192 * GiB, 3 * GiB, /*small_ram=*/false, /*autotune_on=*/false,
+                                        false) == MetalFastLoadDropMode::PerSlabMsync);
+    CHECK(resolve_metal_dense_drop_mode(256 * GiB, 192 * GiB, 3 * GiB, /*small_ram=*/false, true,
+                                        /*force_msync=*/true) == MetalFastLoadDropMode::PerSlabMsync);
+    CHECK(resolve_metal_dense_drop_mode(256 * GiB, 192 * GiB, 3 * GiB, /*small_ram=*/true, true, false) ==
+          MetalFastLoadDropMode::PerSlabMsync);
+    CHECK(resolve_metal_dense_drop_mode(256 * GiB, 192 * GiB, 0, /*small_ram=*/false, true, false) ==
+          MetalFastLoadDropMode::PerSlabMsync);
+}
+
+void test_resolve_dense_drop_mode_from_env() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    constexpr size_t sGiB = size_t(1) << 30;
+
+    const char* unset_vals[] = {nullptr, "", "   ", "\t\r\n"};
+    const char* off_vals[] = {"0", " 0 ", "00", "off", "OFF", "Off", "false", "FALSE", " false ", "garbage"};
+    const char* msync_vals[] = {"msync", "MSYNC", "strict", " STRICT "};
+    const char* on_vals[] = {"1", "on", "auto", " AUTO ", "true", "4"};
+
+    // <= 64 GiB tiers (16 GiB small_ram=true, 64 GiB small_ram=false):
+    // - unset/empty -> PerSlabMsync
+    // - 0/off/false/invalid -> Off (clean rollback to per-tensor drop)
+    // - msync/strict -> PerSlabMsync
+    // - 1/on/auto/true/4 -> PerSlabMsync (NEVER PerSlabMadvise on <= 64 GiB)
+    struct LowTier {
+        uint64_t ram;
+        size_t cap;
+        bool small_ram;
+    };
+    const LowTier low_tiers[] = {
+        {16 * GiB, 12 * sGiB, true},
+        {24 * GiB, 18 * sGiB, true},
+        {64 * GiB, 56 * sGiB, false},
+    };
+    for (const LowTier& t : low_tiers) {
+        for (bool metal_auto : {false, true}) {
+            for (const char* v : unset_vals) {
+                CHECK(resolve_metal_dense_drop_mode_from_env(v, t.ram, t.cap, 2 * sGiB, metal_auto, t.small_ram) ==
+                      MetalFastLoadDropMode::PerSlabMsync);
+            }
+            for (const char* v : off_vals) {
+                CHECK(resolve_metal_dense_drop_mode_from_env(v, t.ram, t.cap, 2 * sGiB, metal_auto, t.small_ram) ==
+                      MetalFastLoadDropMode::Off);
+            }
+            for (const char* v : msync_vals) {
+                CHECK(resolve_metal_dense_drop_mode_from_env(v, t.ram, t.cap, 2 * sGiB, metal_auto, t.small_ram) ==
+                      MetalFastLoadDropMode::PerSlabMsync);
+            }
+            for (const char* v : on_vals) {
+                CHECK(resolve_metal_dense_drop_mode_from_env(v, t.ram, t.cap, 2 * sGiB, metal_auto, t.small_ram) ==
+                      MetalFastLoadDropMode::PerSlabMsync);
+            }
+        }
+    }
+
+    // >= 96 GiB tiers (96 GiB & 256 GiB with ample headroom):
+    // - unset/empty or 1/on/auto/true/4 -> PerSlabMadvise when metal_auto=true, PerSlabMsync when metal_auto=false
+    // - 0/off/false/invalid -> Off (disables BOTH batching AND PerSlabMadvise)
+    // - msync/strict -> PerSlabMsync (keeps bounded batching, forces msync)
+    const std::pair<uint64_t, size_t> high_tiers[] = {
+        {96 * GiB, 56 * sGiB},
+        {256 * GiB, 192 * sGiB},
+    };
+    for (const auto& [ram, cap] : high_tiers) {
+        for (const char* v : unset_vals) {
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/true, false) ==
+                  MetalFastLoadDropMode::PerSlabMadvise);
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/false, false) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+        }
+        for (const char* v : off_vals) {
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/true, false) ==
+                  MetalFastLoadDropMode::Off);
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/false, false) ==
+                  MetalFastLoadDropMode::Off);
+        }
+        for (const char* v : msync_vals) {
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/true, false) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/false, false) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+        }
+        for (const char* v : on_vals) {
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/true, false) ==
+                  MetalFastLoadDropMode::PerSlabMadvise);
+            CHECK(resolve_metal_dense_drop_mode_from_env(v, ram, cap, 3 * sGiB, /*metal_auto=*/false, false) ==
+                  MetalFastLoadDropMode::PerSlabMsync);
+        }
+        // Tight headroom on >= 96 GiB falls back to PerSlabMsync even for unset / "1" / "auto".
+        CHECK(resolve_metal_dense_drop_mode_from_env(nullptr, ram, 18 * sGiB, 3 * sGiB, true, false) ==
+              MetalFastLoadDropMode::PerSlabMsync);
+        CHECK(resolve_metal_dense_drop_mode_from_env("auto", ram, 18 * sGiB, 3 * sGiB, true, false) ==
+              MetalFastLoadDropMode::PerSlabMsync);
+    }
+}
+
+void test_dense_batch_drop_bounded_coalescing() {
+    constexpr size_t kPg = 16384;
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr uintptr_t kBase = 0x10000000;
+
+    // Simulate 40 layers of dense tensors (each 4 MiB contiguous within a batch, 64 tensors = 256 MiB total)
+    // flushed whenever accumulated bytes >= kMetalDenseDropBatchBytes (64 MiB).
+    std::vector<std::pair<const void*, size_t>> pending;
+    size_t pending_bytes = 0;
+    size_t flush_count = 0;
+    size_t total_dropped_bytes = 0;
+    size_t max_pending_before_tensor = 0;
+
+    auto flush = [&]() {
+        if (pending.empty()) return;
+        const std::vector<PageRange> coalesced = coalesce_page_ranges(std::move(pending), kPg);
+        pending.clear();
+        pending_bytes = 0;
+        ++flush_count;
+        CHECK(coalesced.size() == 1);
+        for (const PageRange& r : coalesced) total_dropped_bytes += static_cast<size_t>(r.end - r.start);
+    };
+
+    constexpr size_t kTensorBytes = 4 * MiB;
+    for (size_t i = 0; i < 64; ++i) {
+        if (pending_bytes > max_pending_before_tensor) max_pending_before_tensor = pending_bytes;
+        pending.emplace_back(ptr_at(kBase + i * kTensorBytes), kTensorBytes);
+        pending_bytes += kTensorBytes;
+        if (pending_bytes >= kMetalDenseDropBatchBytes) flush();
+    }
+    flush();
+
+    CHECK(max_pending_before_tensor < kMetalDenseDropBatchBytes);
+    CHECK(flush_count == 4);  // 256 MiB / 64 MiB = 4 coalesced flushes instead of 64 individual syscalls
+    CHECK(total_dropped_bytes == 256 * MiB);
+}
+
 void test_coalesce_basic_and_subpage() {
     constexpr size_t kPg = 16384;
 
@@ -496,6 +675,9 @@ int main() {
     test_resolve_grow_fast_load_config();
     test_madvise_safe();
     test_resolve_drop_mode();
+    test_resolve_dense_drop_mode();
+    test_resolve_dense_drop_mode_from_env();
+    test_dense_batch_drop_bounded_coalescing();
     test_coalesce_basic_and_subpage();
     test_coalesce_contiguous_shared_boundary();
     test_coalesce_disjoint_gaps_never_bridged();
