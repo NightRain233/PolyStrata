@@ -1252,6 +1252,1237 @@ void test_elastic_vision_return_and_refill_cushion() {
     CHECK(restored_target == pre_vision_target);
 }
 
+void test_elastic_uma_default_off_byte_identical() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr uint64_t total_64g = 64 * GiB;
+
+    // 12 GiB static swap still clamps availability to file_backed when elastic_uma == false.
+    const auto clamped_64 = metal_small_ram_avail_from_vm_calc(
+        2 * GiB, total_64g, uint64_t(26552) * MiB, uint64_t(16896) * MiB,
+        uint64_t(4997) * MiB, uint64_t(37263) * MiB, kMetalVmPressureNormal, /*elastic_uma=*/false);
+    CHECK(clamped_64.has_value() && *clamped_64 == 2 * GiB);
+    const auto clamped_64_default = metal_small_ram_avail_from_vm_calc(
+        2 * GiB, total_64g, uint64_t(26552) * MiB, uint64_t(16896) * MiB,
+        uint64_t(4997) * MiB, uint64_t(37263) * MiB, kMetalVmPressureNormal);
+    CHECK(clamped_64_default == clamped_64);
+
+    // 16 GiB keeps exact 48% cap (7,864 MiB) when elastic_uma == false.
+    const size_t cap16_off = metal_small_ram_cap_for_calc(total_16g, 0, false, kMetalVmPressureNormal, false, false);
+    const size_t cap16_def = metal_small_ram_cap_for_calc(total_16g, 0, false, kMetalVmPressureNormal);
+    CHECK(cap16_off == cap16_def && (cap16_off >> 20) == 7864);
+    const size_t cap16_sw6_off =
+        metal_small_ram_cap_for_calc(total_16g, 6 * GiB, false, kMetalVmPressureNormal, false, false);
+    CHECK(cap16_sw6_off < cap16_off);
+
+    // +489 MiB swap_used fluctuation with swapout_delta = 0 still flags swap_growing when elastic_uma == false.
+    const MetalVmSample jitter_vm{6000 * MiB, 3000 * MiB, 4000 * MiB, 6489 * MiB, true, kMetalVmPressureNormal, 100 * MiB};
+    CHECK(metal_swap_is_growing_calc(jitter_vm, 6000 * MiB, 6000 * MiB, 100 * MiB, /*elastic_uma=*/false));
+    CHECK(metal_swap_is_growing_calc(jitter_vm, 6000 * MiB, 6000 * MiB, 100 * MiB));
+
+    // metal_used_non_cache_calc ignores process_phys_footprint when elastic_uma == false.
+    CHECK(metal_used_non_cache_calc(size_t(5053) * MiB, size_t(4000) * MiB, size_t(128) * MiB,
+                                    size_t(6095) * MiB, /*elastic_uma=*/false) == size_t(1181) * MiB);
+}
+
+void test_elastic_uma_64gib_replay() {
+    constexpr uint64_t total_64g = 64 * GiB;
+    constexpr uint64_t wired = uint64_t(26552) * MiB;       // ~25.93 GiB (40.5%)
+    constexpr uint64_t compressor = uint64_t(4997) * MiB;   // ~4.88 GiB (7.6%)
+    constexpr uint64_t swap_used = uint64_t(37263) * MiB;   // idle background swap >= 12 GiB
+    constexpr uint64_t file_backed = 2 * GiB;               // < 4 GiB reserve -> deadlock without elastic UMA
+    constexpr uint64_t reclaimable = uint64_t(16896) * MiB; // 16.5 GiB
+
+    // Off: clamped to file_backed (2 GiB < 4 GiB reserve -> 0 MiB host room deadlock).
+    const auto off_avail = metal_small_ram_avail_from_vm_calc(
+        file_backed, total_64g, wired, reclaimable, compressor, swap_used, kMetalVmPressureNormal, false);
+    CHECK(off_avail.has_value() && *off_avail == file_backed);
+    CHECK(*off_avail < kMetalHostReserveBytes);
+
+    // On: decouples static swap -> returns 16.5 GiB (> 12 GiB headroom).
+    const auto on_avail = metal_elastic_host_avail_from_vm_calc(
+        file_backed, total_64g, wired, reclaimable, compressor, swap_used, kMetalVmPressureNormal);
+    CHECK(on_avail.has_value() && *on_avail == reclaimable);
+    CHECK(*on_avail - kMetalHostReserveBytes > 12 * GiB);
+
+    // Pending-free helper forwards elastic_uma seamlessly on 64 GiB.
+    const MetalVmSample vm_64g{wired, compressor, reclaimable, swap_used, true, kMetalVmPressureNormal, 50 * MiB};
+    const MetalPendingFreeSnapshot pfree{size_t(512) * MiB, file_backed, vm_64g};
+    const auto pf_off = metal_avail_with_pending_free_calc(
+        file_backed, total_64g, total_64g, vm_64g, /*use_small_ram_vm=*/true, pfree, /*elastic_uma=*/false);
+    const auto pf_on = metal_avail_with_pending_free_calc(
+        file_backed, total_64g, total_64g, vm_64g, /*use_small_ram_vm=*/true, pfree, /*elastic_uma=*/true);
+    CHECK(pf_off.has_value() && *pf_off == file_backed + size_t(512) * MiB);
+    CHECK(pf_on.has_value() && *pf_on == reclaimable + size_t(512) * MiB);
+
+    // Hard OOM fallbacks STILL clamp strictly to file_backed even when elastic_uma == true:
+    //   1) pressure == CRITICAL (4)
+    CHECK(*metal_elastic_host_avail_from_vm_calc(
+              file_backed, total_64g, wired, reclaimable, compressor, swap_used, kMetalVmPressureCritical) ==
+          file_backed);
+    //   2) wired > 55% (35.2 GiB)
+    CHECK(*metal_elastic_host_avail_from_vm_calc(
+              file_backed, total_64g, 36 * GiB, reclaimable, 2 * GiB, swap_used, kMetalVmPressureNormal) ==
+          file_backed);
+    //   3) wired + compressor > 65% (41.6 GiB)
+    CHECK(*metal_elastic_host_avail_from_vm_calc(
+              file_backed, total_64g, 30 * GiB, reclaimable, 12 * GiB, swap_used, kMetalVmPressureNormal) ==
+          file_backed);
+
+    // Small-RAM cap remains SIZE_MAX on 64 GiB.
+    CHECK(metal_small_ram_cap_for_calc(total_64g, swap_used, false, kMetalVmPressureNormal, false, true) == SIZE_MAX);
+
+    // Growth evaluation on 64 GiB with 37 GiB static swap: off blocks with vm-pressure; on grows cleanly (<= 1 GiB step).
+    MetalMindInput in{};
+    in.held_cache_bytes = 20 * GiB;
+    in.free_vram_bytes = 24 * GiB;
+    in.reserve_bytes = size_t(512) * MiB;
+    in.base_host_reserve_bytes = kMetalHostReserveBytes;
+    in.total_ram_bytes = total_64g;
+    in.vm = vm_64g;
+    in.host_avail_bytes = on_avail;
+    in.allow_grow = true;
+    in.growth_samples = 0;
+    in.elastic_uma = false;
+    const MetalMindResult r_off = metal_evaluate_mind_calc(in);
+    CHECK(r_off.action == MetalMindAction::None && std::strcmp(r_off.reason, "vm-pressure") == 0);
+    in.elastic_uma = true;
+    const MetalMindResult r_on = metal_evaluate_mind_calc(in);
+    CHECK(r_on.action == MetalMindAction::Grow);
+    CHECK(r_on.target_bytes == in.held_cache_bytes + kMetalMaxGrowStepBytes);
+}
+
+void test_elastic_uma_16gib_and_18_to_24gib_tier() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr uint64_t total_18g = 18 * GiB;
+    constexpr uint64_t total_24g = 24 * GiB;
+
+    // 16 GiB calibrated cap with static 6 GiB swap: 55% = 9,011 MiB (<= 9,216 MiB / 9.00 GiB).
+    for (uint32_t lvl : {kMetalVmPressureNormal, kMetalVmPressureWarn}) {
+        const size_t cap = metal_small_ram_cap_for_calc(total_16g, 6 * GiB, /*swap_growing=*/false, lvl, false, true);
+        CHECK((cap >> 20) == 9011);
+        CHECK(cap <= kMetalElastic16GbMaxFootprintBytes);
+        CHECK(cap < size_t(9216) * MiB);
+    }
+
+    // Untracked footprint guard: metal_non_cache=1,053 MiB, host_own=128 MiB, phys_footprint=2,095 MiB + held.
+    constexpr size_t held = size_t(6700) * MiB;
+    constexpr size_t metal_alloc = held + size_t(1053) * MiB;
+    constexpr size_t host_own = size_t(128) * MiB;
+    constexpr size_t phys_fp = held + size_t(2095) * MiB;
+    CHECK(metal_used_non_cache_calc(metal_alloc, held, host_own, phys_fp, true) == size_t(2095) * MiB);
+    // When phys_fp is 0 or below tracked, falls back to tracked (1,181 MiB).
+    CHECK(metal_used_non_cache_calc(metal_alloc, held, host_own, 0, true) == size_t(1181) * MiB);
+    CHECK(metal_used_non_cache_calc(metal_alloc, held, host_own, held + size_t(1000) * MiB, true) ==
+          size_t(1181) * MiB);
+    // Overflow saturation check.
+    CHECK(metal_used_non_cache_calc(SIZE_MAX, 0, size_t(128) * MiB, 0, true) == SIZE_MAX);
+
+    // Exact cap_target matches 9,011 - 2,095 = 6,916 MiB.
+    MetalMindInput in{};
+    in.held_cache_bytes = held;
+    in.metal_allocated_bytes = metal_alloc;
+    in.host_footprint_bytes = host_own;
+    in.process_phys_footprint_bytes = phys_fp;
+    in.free_vram_bytes = 10 * GiB;
+    in.reserve_bytes = size_t(256) * MiB;
+    in.base_host_reserve_bytes = metal_host_reserve_for_ram_calc(total_16g);
+    in.total_ram_bytes = total_16g;
+    in.vm = {5000 * MiB, 3000 * MiB, 8000 * MiB, 6 * GiB, true, kMetalVmPressureNormal, 100 * MiB};
+    in.host_avail_bytes = 8000 * MiB;
+    in.allow_grow = false;
+    in.elastic_uma = true;
+    const MetalMindResult res = metal_evaluate_mind_calc(in);
+    CHECK((res.cap_target >> 20) == 6916);
+    CHECK(res.action == MetalMindAction::None);
+
+    // Static +489 MiB swap_used jump with swapout_delta = 0: zero swap_growing, zero expert cliff!
+    const MetalVmSample jump_vm{5000 * MiB, 3000 * MiB, 8000 * MiB, 6489 * MiB, true, kMetalVmPressureNormal, 100 * MiB};
+    CHECK(!metal_swap_is_growing_calc(jump_vm, 6000 * MiB, 6000 * MiB, 100 * MiB, /*elastic_uma=*/true));
+    const size_t cap_after_jump =
+        metal_small_ram_cap_for_calc(total_16g, jump_vm.swap_used_bytes, false, kMetalVmPressureNormal, false, true);
+    CHECK((cap_after_jump >> 20) == 9011);
+
+    // CRITICAL under static 12 GiB swap (no active swapout/thrash): trims 1 GiB, not 2 GiB.
+    const size_t cap_crit_calm =
+        metal_small_ram_cap_for_calc(total_16g, 12 * GiB, false, kMetalVmPressureCritical, false, true);
+    const size_t cap_crit_thrash =
+        metal_small_ram_cap_for_calc(total_16g, 12 * GiB, true, kMetalVmPressureCritical, true, true);
+    CHECK((cap_crit_calm >> 20) == 9011 - 1024);
+    CHECK((cap_crit_thrash >> 20) == 9011 - 2048);
+
+    // 18..24 GiB stays conservative 48% while decoupling static swap.
+    for (uint64_t ram : {total_18g, total_24g}) {
+        const size_t expected_48 = size_t((ram / 100) * 48 + ((ram % 100) * 48) / 100);
+        const size_t cap = metal_small_ram_cap_for_calc(ram, 12 * GiB, false, kMetalVmPressureNormal, false, true);
+        CHECK(cap == expected_48);
+    }
+}
+
+void test_elastic_uma_perturbation_and_anti_sawtooth_replay() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    const size_t base_cap =
+        metal_small_ram_cap_for_calc(total_16g, 6 * GiB, false, kMetalVmPressureNormal, false, true);
+    constexpr size_t non_cache_metal = size_t(1053) * MiB;
+    constexpr size_t host_own = size_t(128) * MiB;
+    constexpr size_t non_cache_phys = size_t(2095) * MiB;
+    const size_t steady_held = base_cap - non_cache_phys; // ~6,916 MiB -> ~8.80 GiB footprint
+
+    auto make_in = [&](size_t held, uint64_t swapout_b, uint32_t pressure, bool severe) {
+        MetalMindInput in{};
+        in.held_cache_bytes = held;
+        in.metal_allocated_bytes = held + non_cache_metal;
+        in.host_footprint_bytes = host_own;
+        in.process_phys_footprint_bytes = held + non_cache_phys;
+        in.free_vram_bytes = 12 * GiB;
+        in.reserve_bytes = size_t(256) * MiB;
+        in.base_host_reserve_bytes = metal_host_reserve_for_ram_calc(total_16g);
+        in.total_ram_bytes = total_16g;
+        in.vm = {5000 * MiB, 3000 * MiB, 8000 * MiB, 6 * GiB, true, pressure, swapout_b};
+        in.host_avail_bytes = 8000 * MiB;
+        in.allow_grow = true;
+        in.swap_growing = metal_swap_is_growing_calc(in.vm, 6 * GiB, 6 * GiB, 100 * MiB, /*elastic_uma=*/true);
+        in.severe_swap_thrash = severe;
+        in.elastic_uma = true;
+        return in;
+    };
+
+    // Step 1: mid_gen = true, swapout_delta = 64 MiB, pressure = 2 -> defer-midgen!
+    MetalMindInput s1 = make_in(steady_held, 164 * MiB, kMetalVmPressureWarn, false);
+    CHECK(s1.swap_growing);
+    s1.mid_gen = true;
+    const MetalMindResult r1 = metal_evaluate_mind_calc(s1);
+    CHECK(r1.action == MetalMindAction::None && std::strcmp(r1.reason, "defer-midgen") == 0);
+
+    // Step 2a: mid_gen = true, pressure = 4 (CRITICAL) -> shrinks immediately!
+    MetalMindInput s2a = make_in(steady_held, 164 * MiB, kMetalVmPressureCritical, false);
+    s2a.mid_gen = true;
+    const MetalMindResult r2a = metal_evaluate_mind_calc(s2a);
+    CHECK(r2a.action == MetalMindAction::Shrink && std::strcmp(r2a.reason, "critical") == 0);
+    CHECK(r2a.target_bytes == steady_held - size_t(2) * GiB);
+
+    // Step 2b: mid_gen = true, target == 0 -> shrinks immediately!
+    MetalMindInput s2b = make_in(size_t(400) * MiB, 164 * MiB, kMetalVmPressureWarn, false);
+    s2b.mid_gen = true;
+    s2b.host_avail_bytes = 0;
+    const MetalMindResult r2b = metal_evaluate_mind_calc(s2b);
+    CHECK(r2b.action == MetalMindAction::Shrink && std::strcmp(r2b.reason, "hard-deficit") == 0 &&
+          r2b.target_bytes == 0);
+
+    // Step 3: mid_gen = false, swapout_delta = 64 MiB, pressure = 2 -> smooth 768 MiB cap trim.
+    MetalMindInput s3 = make_in(steady_held, 164 * MiB, kMetalVmPressureWarn, false);
+    s3.mid_gen = false;
+    const MetalMindResult r3 = metal_evaluate_mind_calc(s3);
+    CHECK(r3.action == MetalMindAction::Shrink && std::strcmp(r3.reason, "shrink-cap") == 0);
+    CHECK(r3.target_bytes == steady_held - size_t(kMetalElasticMildSwapTrimBytes));
+
+    // Step 4: mid_gen = false, swapout_delta = 256 MiB severe -> full 2 GiB cap trim.
+    MetalMindInput s4 = make_in(steady_held, 356 * MiB, kMetalVmPressureWarn, true);
+    s4.mid_gen = false;
+    const MetalMindResult r4 = metal_evaluate_mind_calc(s4);
+    CHECK(r4.action == MetalMindAction::Shrink && std::strcmp(r4.reason, "shrink-cap") == 0);
+    CHECK(r4.target_bytes == steady_held - size_t(2) * GiB);
+
+    // Step 5: post-grow jitter with shrink_cooldown = true (45s) -> blocks non-emergency shrink.
+    MetalMindInput s5 = make_in(steady_held, 164 * MiB, kMetalVmPressureWarn, false);
+    s5.shrink_cooldown = true;
+    const MetalMindResult r5 = metal_evaluate_mind_calc(s5);
+    CHECK(r5.action == MetalMindAction::None && std::strcmp(r5.reason, "grow-shrink-cooldown") == 0);
+
+    // Step 6: external exits (held = r4.target_bytes): 30s growth cooldown -> 2x calm samples -> <= 1 GiB grow with >= 512 MiB cliff margin.
+    MetalMindInput s6 = make_in(r4.target_bytes, 100 * MiB, kMetalVmPressureNormal, false);
+    CHECK(!s6.swap_growing);
+    s6.growth_cooldown = true;
+    const MetalMindResult r6_cd = metal_evaluate_mind_calc(s6);
+    CHECK(r6_cd.action == MetalMindAction::None && std::strcmp(r6_cd.reason, "cooldown") == 0);
+
+    s6.growth_cooldown = false;
+    s6.growth_samples = 0;
+    const MetalMindResult r6_c1 = metal_evaluate_mind_calc(s6);
+    CHECK(r6_c1.action == MetalMindAction::None && std::strcmp(r6_c1.reason, "confirm-sample") == 0 &&
+          r6_c1.next_growth_samples == 1);
+
+    s6.growth_samples = 1;
+    s6.growth_sample_due = false;
+    const MetalMindResult r6_wait = metal_evaluate_mind_calc(s6);
+    CHECK(r6_wait.action == MetalMindAction::None && std::strcmp(r6_wait.reason, "confirm-sample") == 0);
+
+    s6.growth_sample_due = true;
+    const MetalMindResult r6_grow = metal_evaluate_mind_calc(s6);
+    CHECK(r6_grow.action == MetalMindAction::Grow);
+    CHECK(r6_grow.target_bytes == s6.held_cache_bytes + kMetalMaxGrowStepBytes);
+    CHECK(r6_grow.cap_target - r6_grow.target_bytes >= kMetalGrowHeadroomBytes);
+}
+
+void test_elastic_uma_end_read_reclaim_high_static_swap() {
+    constexpr size_t kHeld = size_t(2000) * MiB;
+    MetalEndReadReclaimInput in{};
+    in.allow_refill = true;
+    in.held_cache_bytes = kHeld;
+    in.target_cache_bytes = kHeld + size_t(2000) * MiB;
+    in.freed_prompt_bytes = size_t(1024) * MiB;
+    in.peak_cache_bytes = kHeld;
+    in.eff_pressure = kMetalVmPressureNormal;
+    in.swap_growing = false;
+    in.all_cached = false;
+    in.unclamp = true;
+    in.allow_swap_reclaim = true;
+    in.vm_valid = true;
+    in.swap_used_bytes = uint64_t(37263) * MiB;
+    in.settled_from_critical = false;
+    in.elastic_uma = true;
+
+    // Healthy non-growing static high swap: allowed.
+    const MetalEndReadReclaimResult r_calm = metal_evaluate_end_read_reclaim_calc(in);
+    CHECK(r_calm.should_grow && r_calm.target_bytes == kHeld + size_t(2000) * MiB &&
+          std::strcmp(r_calm.reason, "end-read-reclaim") == 0);
+
+    // Active swap_growing with high static swap at NORMAL pressure: elastic_uma skips swap-ceiling, keeps net-negative cap.
+    MetalEndReadReclaimInput sg = in;
+    sg.swap_growing = true;
+    sg.eff_pressure = kMetalVmPressureNormal;
+    const MetalEndReadReclaimResult r_sg_on = metal_evaluate_end_read_reclaim_calc(sg);
+    CHECK(r_sg_on.should_grow && r_sg_on.target_bytes == kHeld + size_t(768) * MiB &&
+          std::strcmp(r_sg_on.reason, "end-read-swap-reclaim") == 0);
+    sg.elastic_uma = false;
+    const MetalEndReadReclaimResult r_sg_off = metal_evaluate_end_read_reclaim_calc(sg);
+    CHECK(!r_sg_off.should_grow && std::strcmp(r_sg_off.reason, "swap-ceiling") == 0);
+
+    // Still blocks CRITICAL, !vm_valid, and freed_prompt < 512 MiB under elastic_uma.
+    MetalEndReadReclaimInput crit = in;
+    crit.eff_pressure = kMetalVmPressureCritical;
+    CHECK(!metal_evaluate_end_read_reclaim_calc(crit).should_grow);
+
+    MetalEndReadReclaimInput novm = in;
+    novm.swap_growing = true;
+    novm.vm_valid = false;
+    const MetalEndReadReclaimResult r_novm = metal_evaluate_end_read_reclaim_calc(novm);
+    CHECK(!r_novm.should_grow && std::strcmp(r_novm.reason, "vm-unavailable") == 0);
+
+    MetalEndReadReclaimInput small = in;
+    small.swap_growing = true;
+    small.freed_prompt_bytes = size_t(511) * MiB;
+    CHECK(!metal_evaluate_end_read_reclaim_calc(small).should_grow);
+
+    // settled_from_critical with high static swap at NORMAL pressure still enforces net-negative cap.
+    MetalEndReadReclaimInput settled = in;
+    settled.settled_from_critical = true;
+    settled.eff_pressure = kMetalVmPressureNormal;
+    const MetalEndReadReclaimResult r_settled = metal_evaluate_end_read_reclaim_calc(settled);
+    CHECK(r_settled.should_grow && r_settled.target_bytes == kHeld + size_t(768) * MiB &&
+          std::strcmp(r_settled.reason, "end-read-swap-reclaim") == 0);
+}
+
+void test_elastic_uma_review_fixes() {
+    // 1. metal_swapout_calm_for_rebaseline_calc:
+    //    - elastic_uma = true blocks re-baseline on continuous <= 32 MiB/poll swapout (+30 MiB).
+    CHECK(!metal_swapout_calm_for_rebaseline_calc(
+        /*elastic_uma=*/true, 130 * MiB, 100 * MiB, 6 * GiB, 6 * GiB));
+    //    - elastic_uma = true allows re-baseline when swapout is flat even with +16 MiB static swap_used jitter.
+    CHECK(metal_swapout_calm_for_rebaseline_calc(
+        /*elastic_uma=*/true, 100 * MiB, 100 * MiB, 6 * GiB + 16 * MiB, 6 * GiB));
+    //    - elastic_uma = true allows first sample (prev_swapout == UINT64_MAX) and falling swapout.
+    CHECK(metal_swapout_calm_for_rebaseline_calc(
+        /*elastic_uma=*/true, 100 * MiB, UINT64_MAX, 6 * GiB + 16 * MiB, UINT64_MAX));
+    CHECK(metal_swapout_calm_for_rebaseline_calc(
+        /*elastic_uma=*/true, 90 * MiB, 100 * MiB, 6 * GiB + 16 * MiB, 6 * GiB));
+    //    - elastic_uma = false preserves legacy behavior (+30 MiB swapout with flat swap_used -> true; jitter -> false).
+    CHECK(metal_swapout_calm_for_rebaseline_calc(
+        /*elastic_uma=*/false, 130 * MiB, 100 * MiB, 6 * GiB, 6 * GiB));
+    CHECK(!metal_swapout_calm_for_rebaseline_calc(
+        /*elastic_uma=*/false, 100 * MiB, 100 * MiB, 6 * GiB + 16 * MiB, 6 * GiB));
+    CHECK(!metal_swapout_calm_for_rebaseline_calc(
+        /*elastic_uma=*/false, 133 * MiB, 100 * MiB, 6 * GiB, 6 * GiB));
+
+    // 2. end_read() swap-trimmed cap clamp simulation (elastic_uma = true, 16 GiB, swap_growing = true, non_cache = 2,095 MiB):
+    //    raw_target starts at calm 6,916 MiB and MUST be clamped to 6,148 MiB (768 MiB mild trim).
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr size_t held = size_t(6000) * MiB;
+    constexpr size_t metal_alloc = held + size_t(1053) * MiB;
+    constexpr size_t host_own = size_t(128) * MiB;
+    constexpr size_t phys_fp = held + size_t(2095) * MiB;
+    const size_t calm_cap =
+        metal_small_ram_cap_for_calc(total_16g, 6 * GiB, /*swap_growing=*/false, kMetalVmPressureWarn, false, true);
+    const size_t used_non_cache = metal_used_non_cache_calc(metal_alloc, held, host_own, phys_fp, true);
+    const size_t calm_raw_target = calm_cap > used_non_cache ? calm_cap - used_non_cache : 0;
+    CHECK((calm_raw_target >> 20) == 6916);
+    const size_t trimmed_cap =
+        metal_small_ram_cap_for_calc(total_16g, 6 * GiB, /*swap_growing=*/true, kMetalVmPressureWarn, false, true);
+    const size_t trimmed_cap_target = trimmed_cap > used_non_cache ? trimmed_cap - used_non_cache : 0;
+    const size_t clamped_raw_target = std::min(calm_raw_target, trimmed_cap_target);
+    CHECK((clamped_raw_target >> 20) == 6148);
+
+    // 3. Lower phys_footprint inputs never drop used_non_cache below tracked (metal_non_cache + host_own = 1,181 MiB).
+    const size_t tracked = size_t(1181) * MiB;
+    const uint64_t unreturned_large = 3000 * MiB;
+    const size_t adj_phys_partial =
+        uint64_t(phys_fp) > size_t(500) * MiB ? phys_fp - size_t(500) * MiB : 0;
+    CHECK(metal_used_non_cache_calc(metal_alloc, held, host_own, adj_phys_partial, true) ==
+          size_t(1595) * MiB);
+    const size_t adj_phys_floor =
+        uint64_t(phys_fp) > unreturned_large ? phys_fp - size_t(unreturned_large) : 0;
+    CHECK(metal_used_non_cache_calc(metal_alloc, held, host_own, adj_phys_floor, true) == tracked);
+    CHECK(metal_used_non_cache_calc(metal_alloc, held, host_own, 0, true) == tracked);
+}
+
+void test_elastic_uma_warn_and_compressor_grow_pause() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    const uint64_t comp_limit_16g =
+        (total_16g / 100) * kMetalElasticGrowMaxCompPct +
+        ((total_16g % 100) * kMetalElasticGrowMaxCompPct) / 100;
+    const uint64_t comp_36pct = (total_16g / 100) * 36 + ((total_16g % 100) * 36) / 100;
+    const uint64_t comp_40pct = (total_16g / 100) * 40 + ((total_16g % 100) * 40) / 100;
+
+    auto make_mind = [&](bool elastic_uma, size_t held, uint32_t pressure, uint64_t comp_b, uint64_t wired_b) {
+        MetalMindInput in{};
+        in.held_cache_bytes = held;
+        in.metal_allocated_bytes = held + size_t(1000) * MiB;
+        in.host_footprint_bytes = size_t(128) * MiB;
+        in.process_phys_footprint_bytes = held + size_t(1128) * MiB;
+        in.free_vram_bytes = 10 * GiB;
+        in.reserve_bytes = size_t(256) * MiB;
+        in.base_host_reserve_bytes = metal_host_reserve_for_ram_calc(total_16g);
+        in.total_ram_bytes = total_16g;
+        in.vm = {wired_b, comp_b, 8000 * MiB, 0, true, pressure, 100 * MiB};
+        in.host_avail_bytes = 8000 * MiB;
+        in.allow_grow = true;
+        in.growth_samples = 1;
+        in.growth_sample_due = true;
+        in.elastic_uma = elastic_uma;
+        return in;
+    };
+
+    // 1. elastic_uma == true does NOT shrink at WARN (2) or compressor == 40% (wired + comp <= 65%, !swap_growing).
+    const MetalMindResult no_shrink =
+        metal_evaluate_mind_calc(make_mind(true, size_t(7500) * MiB, kMetalVmPressureWarn, comp_40pct, 3000 * MiB));
+    CHECK(no_shrink.action == MetalMindAction::None);
+
+    // 2. elastic_uma == true blocks grow-headroom ("vm-pressure", next_growth_samples == 0) at WARN even with comp == 0.
+    const MetalMindResult block_warn =
+        metal_evaluate_mind_calc(make_mind(true, size_t(3000) * MiB, kMetalVmPressureWarn, 0, 3000 * MiB));
+    CHECK(block_warn.action == MetalMindAction::None && block_warn.next_growth_samples == 0 &&
+          std::strcmp(block_warn.reason, "vm-pressure") == 0);
+
+    // 3. elastic_uma == true blocks growth at NORMAL with compressor == 36% and resumes at exact 35% boundary.
+    const MetalMindResult block_comp =
+        metal_evaluate_mind_calc(make_mind(true, size_t(3000) * MiB, kMetalVmPressureNormal, comp_36pct, 3000 * MiB));
+    CHECK(block_comp.action == MetalMindAction::None && block_comp.next_growth_samples == 0 &&
+          std::strcmp(block_comp.reason, "vm-pressure") == 0);
+    const MetalMindResult block_comp_plus1 = metal_evaluate_mind_calc(
+        make_mind(true, size_t(3000) * MiB, kMetalVmPressureNormal, comp_limit_16g + 1, 3000 * MiB));
+    CHECK(block_comp_plus1.action == MetalMindAction::None && block_comp_plus1.next_growth_samples == 0 &&
+          std::strcmp(block_comp_plus1.reason, "vm-pressure") == 0);
+    const MetalMindResult allow_comp_exact = metal_evaluate_mind_calc(
+        make_mind(true, size_t(3000) * MiB, kMetalVmPressureNormal, comp_limit_16g, 3000 * MiB));
+    CHECK(allow_comp_exact.action == MetalMindAction::Grow &&
+          std::strcmp(allow_comp_exact.reason, "grow-headroom") == 0);
+
+    // 4. elastic_uma == false stays unchanged (still allows grow at WARN and comp == 40% when wired + comp <= 65%).
+    const MetalMindResult legacy_grow =
+        metal_evaluate_mind_calc(make_mind(false, size_t(3000) * MiB, kMetalVmPressureWarn, comp_40pct, 3000 * MiB));
+    CHECK(legacy_grow.action == MetalMindAction::Grow && std::strcmp(legacy_grow.reason, "grow-headroom") == 0);
+
+    // 5. metal_evaluate_end_read_reclaim_calc() under elastic_uma:
+    //    blocks at WARN or compressor == 36%, allows at NORMAL + exact 35%, skips pct check when total_ram_bytes == 0.
+    constexpr size_t kHeld = size_t(2000) * MiB;
+    MetalEndReadReclaimInput rin{};
+    rin.allow_refill = true;
+    rin.held_cache_bytes = kHeld;
+    rin.target_cache_bytes = kHeld + size_t(2000) * MiB;
+    rin.freed_prompt_bytes = size_t(1024) * MiB;
+    rin.peak_cache_bytes = kHeld;
+    rin.eff_pressure = kMetalVmPressureWarn;
+    rin.swap_growing = false;
+    rin.all_cached = false;
+    rin.unclamp = true;
+    rin.allow_swap_reclaim = true;
+    rin.vm_valid = true;
+    rin.swap_used_bytes = 6 * GiB;
+    rin.settled_from_critical = false;
+    rin.elastic_uma = true;
+    rin.compressor_bytes = 0;
+    rin.total_ram_bytes = total_16g;
+
+    const MetalEndReadReclaimResult er_warn = metal_evaluate_end_read_reclaim_calc(rin);
+    CHECK(!er_warn.should_grow && std::strcmp(er_warn.reason, "vm-pressure") == 0);
+
+    rin.eff_pressure = kMetalVmPressureNormal;
+    rin.compressor_bytes = comp_36pct;
+    const MetalEndReadReclaimResult er_comp36 = metal_evaluate_end_read_reclaim_calc(rin);
+    CHECK(!er_comp36.should_grow && std::strcmp(er_comp36.reason, "vm-pressure") == 0);
+
+    rin.compressor_bytes = comp_limit_16g;
+    const MetalEndReadReclaimResult er_comp35 = metal_evaluate_end_read_reclaim_calc(rin);
+    CHECK(er_comp35.should_grow && std::strcmp(er_comp35.reason, "end-read-reclaim") == 0);
+
+    rin.compressor_bytes = comp_40pct;
+    rin.total_ram_bytes = 0;
+    const MetalEndReadReclaimResult er_zero_ram = metal_evaluate_end_read_reclaim_calc(rin);
+    CHECK(er_zero_ram.should_grow && std::strcmp(er_zero_ram.reason, "end-read-reclaim") == 0);
+
+    // elastic_uma == false ignores WARN / comp_40pct.
+    rin.elastic_uma = false;
+    rin.eff_pressure = kMetalVmPressureWarn;
+    rin.total_ram_bytes = total_16g;
+    const MetalEndReadReclaimResult er_legacy = metal_evaluate_end_read_reclaim_calc(rin);
+    CHECK(er_legacy.should_grow && std::strcmp(er_legacy.reason, "end-read-reclaim") == 0);
+}
+
+// Seam #1: 16 GiB 64K elastic-vision return replay under STRATA_METAL_ELASTIC_UMA=1.
+// Verifies that vision_return enforces the exact WARN / compressor > 35% grow-pause guard,
+// never skips kMetalRefillCushionBytes (0-cushion refill), respects kMetalElastic16GbMaxFootprintBytes
+// (9.00 GiB) + live phys_footprint non-cache accounting, and never reverse-grows on ext increase.
+void test_elastic_uma_seam1_vision_return_warn_comp_and_footprint_cap() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr size_t old_ext = size_t(1024) * MiB;
+    constexpr size_t new_ext = 0;
+    constexpr size_t held = size_t(5250) * MiB;             // ~4,727 experts resident during vision
+    constexpr size_t used_non_cache = size_t(3194) * MiB;   // 2,996 MiB Metal non-cache + 197 MiB host
+    constexpr uint64_t pre_wired = uint64_t(5176) * MiB;
+    constexpr uint64_t post_wired = uint64_t(6200) * MiB;   // +1,024 MiB lagging post-vision wired
+    constexpr uint64_t comp_ok = uint64_t(4800) * MiB;      // 29.3% <= 35%
+    const uint64_t comp_limit =
+        (total_16g / 100) * kMetalElasticGrowMaxCompPct +
+        ((total_16g % 100) * kMetalElasticGrowMaxCompPct) / 100;
+    const uint64_t comp_36pct = (total_16g / 100) * 36 + ((total_16g % 100) * 36) / 100;
+    const size_t cap16 = metal_small_ram_cap_for_calc(total_16g, 6232 * MiB, false, kMetalVmPressureNormal, false, true);
+    CHECK((cap16 >> 20) == 9011);
+    CHECK(cap16 <= kMetalElastic16GbMaxFootprintBytes);
+    const size_t cap_target = cap16 - used_non_cache;       // 5,817 MiB (un-cushioned 55% cap)
+
+    auto make_resize_in = [&](uint32_t pressure, uint64_t comp_b, uint64_t wired_b, size_t ret_ext) {
+        MetalResizeCacheActionInput in{};
+        in.old_ext_bytes = old_ext;
+        in.new_ext_bytes = new_ext;
+        in.vision_return = true;
+        in.elastic_uma = true;
+        in.total_ram_bytes = total_16g;
+        in.vm = {wired_b, comp_b, 2600 * MiB, 6232 * MiB, true, pressure, 100 * MiB};
+        in.swap_growing = false;
+        in.severe_swap_thrash = false;
+        in.returned_ext_bytes = ret_ext;
+        in.held_cache_bytes = held;
+        in.raw_target_bytes = cap_target; // even if caller passes untrimmed/un-cushioned 55% cap target
+        in.elastic_cap_target_bytes = cap_target;
+        in.cache_limit_bytes = SIZE_MAX;
+        return in;
+    };
+
+    // 1. Live 16 GiB 64K vision-return repro at pressure == WARN (2), swap == 6,232 MiB:
+    //    - skip_cushion MUST be FALSE (never 0-cushion under elastic_uma).
+    //    - returned_ext IS decoupled from Grow pause (still credits lagging post-vision wired bytes so
+    //      stale wired+comp > 65% does not trigger spurious Shrink!).
+    //    - Grow itself MUST pause at held ("vm-pressure").
+    CHECK(!metal_elastic_vision_skip_cushion_calc(
+        old_ext, new_ext, /*is_small=*/true, /*vision_return=*/true, /*vm_valid=*/true,
+        kMetalVmPressureWarn, 6232 * MiB, /*elastic_uma=*/true, /*swap_growing=*/false, comp_ok, total_16g));
+    const size_t ret_warn = metal_elastic_vision_return_bytes_calc(
+        old_ext, new_ext, /*is_small=*/true, /*vision_return=*/true, /*vm_valid=*/true,
+        kMetalVmPressureWarn, 6232 * MiB, /*has_pre=*/true, pre_wired, post_wired,
+        /*elastic_uma=*/true, /*swap_growing=*/false, comp_ok, total_16g);
+    CHECK(ret_warn == old_ext);
+    const MetalResizeCacheActionResult r_warn =
+        metal_evaluate_resize_cache_action_calc(make_resize_in(kMetalVmPressureWarn, comp_ok, post_wired, ret_warn));
+    CHECK(r_warn.action == MetalMindAction::None);
+    CHECK(r_warn.target_bytes == held);
+    CHECK(std::strcmp(r_warn.reason, "vm-pressure") == 0);
+
+    // 2. CRITICAL (4), unknown (0), and !vm.valid block BOTH wired credit and regrowth strictly.
+    for (uint32_t bad_p : {0u, kMetalVmPressureCritical}) {
+        CHECK(metal_elastic_vision_return_bytes_calc(
+                  old_ext, new_ext, true, true, true, bad_p, 6232 * MiB,
+                  true, pre_wired, post_wired, true, false, comp_ok, total_16g) == 0);
+        const MetalResizeCacheActionResult rb =
+            metal_evaluate_resize_cache_action_calc(make_resize_in(bad_p, comp_ok, pre_wired, 0));
+        CHECK(rb.action == MetalMindAction::None && rb.target_bytes == held &&
+              std::strcmp(rb.reason, "vm-pressure") == 0);
+    }
+    MetalResizeCacheActionInput inv_vm = make_resize_in(kMetalVmPressureNormal, comp_ok, pre_wired, 0);
+    inv_vm.vm.valid = false;
+    const MetalResizeCacheActionResult r_inv = metal_evaluate_resize_cache_action_calc(inv_vm);
+    CHECK(r_inv.action == MetalMindAction::None && r_inv.target_bytes == held &&
+          std::strcmp(r_inv.reason, "vm-unavailable") == 0);
+
+    // 3. NORMAL pressure with compressor > 35% (36% and comp_limit + 1):
+    //    returned_ext still credits lagging wired bytes (prevents spurious Shrink), while Grow stays paused!
+    for (uint64_t bad_comp : {comp_36pct, comp_limit + 1}) {
+        const size_t ret_comp = metal_elastic_vision_return_bytes_calc(
+            old_ext, new_ext, true, true, true, kMetalVmPressureNormal, 6232 * MiB,
+            true, pre_wired, post_wired, true, false, bad_comp, total_16g);
+        CHECK(ret_comp == old_ext);
+        const MetalResizeCacheActionResult r_comp =
+            metal_evaluate_resize_cache_action_calc(make_resize_in(kMetalVmPressureNormal, bad_comp, post_wired, ret_comp));
+        CHECK(r_comp.action == MetalMindAction::None && r_comp.target_bytes == held &&
+              std::strcmp(r_comp.reason, "vm-pressure") == 0);
+    }
+
+    // 4. NORMAL pressure + exact 35% compressor boundary + !swap_growing:
+    //    - skip_cushion stays FALSE (NEVER regrow with 0 cushion under elastic_uma!).
+    //    - returned_ext credits lagging post-vision wired bytes (1,024 MiB), bringing eff_wired + comp <= 65%.
+    //    - Growth is strictly capped at cap_target - kMetalRefillCushionBytes (256 MiB cushion),
+    //      keeping projected footprint (used_non_cache + target) strictly <= 8,755 MiB < 9.00 GiB!
+    CHECK(!metal_elastic_vision_skip_cushion_calc(
+        old_ext, new_ext, true, true, true, kMetalVmPressureNormal, 6232 * MiB,
+        /*elastic_uma=*/true, /*swap_growing=*/false, comp_limit, total_16g));
+    const size_t ret_ok = metal_elastic_vision_return_bytes_calc(
+        old_ext, new_ext, true, true, true, kMetalVmPressureNormal, 6232 * MiB,
+        true, pre_wired, post_wired, /*elastic_uma=*/true, /*swap_growing=*/false, comp_limit, total_16g);
+    CHECK(ret_ok == old_ext);
+    // Note: pre_wired (5,176 MiB) + comp_limit (5,734 MiB) = 10,910 MiB > 65% (10,649 MiB) so test both:
+    //   4a) eff_wired + comp > 65% still pauses growth!
+    const MetalResizeCacheActionResult r_wc_over =
+        metal_evaluate_resize_cache_action_calc(make_resize_in(kMetalVmPressureNormal, comp_limit, post_wired, ret_ok));
+    CHECK(r_wc_over.action == MetalMindAction::None && std::strcmp(r_wc_over.reason, "vm-pressure") == 0);
+    //   4b) eff_wired (4,800 MiB) + comp_limit (5,734 MiB) = 10,534 MiB <= 65% -> grows with 256 MiB cushion!
+    const MetalResizeCacheActionResult r_norm =
+        metal_evaluate_resize_cache_action_calc(
+            make_resize_in(kMetalVmPressureNormal, comp_limit, 4800 * MiB + old_ext, ret_ok));
+    CHECK(r_norm.action == MetalMindAction::Grow);
+    CHECK(r_norm.cap_clamped);
+    CHECK(r_norm.target_bytes == cap_target - kMetalRefillCushionBytes);
+    CHECK(used_non_cache + r_norm.target_bytes <= cap16 - kMetalRefillCushionBytes);
+    CHECK(used_non_cache + r_norm.target_bytes < kMetalElastic16GbMaxFootprintBytes);
+    CHECK(std::strcmp(r_norm.reason, "vram-resize-vision-return") == 0);
+    //   4c) Without returned_ext credit, stale post_wired (6,200) + comp_ok (4,800) = 11,000 > 65% pauses,
+    //       whereas with returned_ext = 1,024 MiB, eff_wired (5,176) + comp_ok (4,800) = 9,976 <= 65% succeeds!
+    const MetalResizeCacheActionResult r_no_credit =
+        metal_evaluate_resize_cache_action_calc(make_resize_in(kMetalVmPressureNormal, comp_ok, post_wired, 0));
+    CHECK(r_no_credit.action == MetalMindAction::None && std::strcmp(r_no_credit.reason, "vm-pressure") == 0);
+    const MetalResizeCacheActionResult r_with_credit =
+        metal_evaluate_resize_cache_action_calc(make_resize_in(kMetalVmPressureNormal, comp_ok, post_wired, ret_ok));
+    CHECK(r_with_credit.action == MetalMindAction::Grow &&
+          r_with_credit.target_bytes == cap_target - kMetalRefillCushionBytes);
+
+    // 5. High live phys_footprint bound:
+    //    5a) phys_footprint = 8,800 MiB (held = 4,600, used_non_cache = 4,200 -> cap_target = 4,811):
+    //        cap_with_cushion = max(4,600, 4,811 - 256) = 4,600 == held -> no-op (zero overshoot past 9.00 GiB!).
+    {
+        MetalResizeCacheActionInput fp_hi = make_resize_in(kMetalVmPressureNormal, comp_ok, pre_wired, 0);
+        const size_t fp_non_cache =
+            metal_used_non_cache_calc(size_t(4600 + 3000) * MiB, size_t(4600) * MiB, size_t(197) * MiB,
+                                      size_t(8800) * MiB, /*elastic_uma=*/true);
+        CHECK(fp_non_cache == size_t(4200) * MiB);
+        fp_hi.held_cache_bytes = size_t(4600) * MiB;
+        fp_hi.elastic_cap_target_bytes = cap16 - fp_non_cache; // 4,811 MiB
+        fp_hi.raw_target_bytes = size_t(4811) * MiB;
+        const MetalResizeCacheActionResult r_hi = metal_evaluate_resize_cache_action_calc(fp_hi);
+        CHECK(r_hi.action == MetalMindAction::None && r_hi.target_bytes == fp_hi.held_cache_bytes);
+        CHECK(fp_non_cache + r_hi.target_bytes < kMetalElastic16GbMaxFootprintBytes);
+    }
+    //    5b) phys_footprint already > 9.00 GiB (9,400 MiB, held = 4,600, used_non_cache = 4,800 -> cap_target = 4,211):
+    //        MUST shrink back under the elastic 55% / 9.00 GiB ceiling!
+    {
+        MetalResizeCacheActionInput fp_over = make_resize_in(kMetalVmPressureNormal, comp_ok, pre_wired, 0);
+        fp_over.held_cache_bytes = size_t(4600) * MiB;
+        fp_over.elastic_cap_target_bytes = cap16 - size_t(4800) * MiB; // 4,211 MiB
+        fp_over.raw_target_bytes = size_t(5000) * MiB;
+        const MetalResizeCacheActionResult r_over = metal_evaluate_resize_cache_action_calc(fp_over);
+        CHECK(r_over.action == MetalMindAction::Shrink && r_over.cap_clamped &&
+              r_over.target_bytes == cap16 - size_t(4800) * MiB);
+        CHECK(size_t(4800) * MiB + r_over.target_bytes <= kMetalElastic16GbMaxFootprintBytes);
+    }
+
+    // 6. Vision enter (new_ext > old_ext) under elastic_uma MUST NEVER reverse-grow when target > held,
+    //    while still shrinking normally when target < held.
+    {
+        MetalResizeCacheActionInput enter = make_resize_in(kMetalVmPressureNormal, comp_ok, pre_wired, 0);
+        enter.old_ext_bytes = 0;
+        enter.new_ext_bytes = old_ext;
+        enter.vision_return = false;
+        enter.held_cache_bytes = size_t(4200) * MiB;
+        enter.elastic_cap_target_bytes = (cap16 - old_ext) - used_non_cache; // 4,793 MiB > held
+        enter.raw_target_bytes = enter.elastic_cap_target_bytes - kMetalRefillCushionBytes;
+        const MetalResizeCacheActionResult r_enter_hold = metal_evaluate_resize_cache_action_calc(enter);
+        CHECK(r_enter_hold.action == MetalMindAction::None &&
+              r_enter_hold.target_bytes == enter.held_cache_bytes &&
+              std::strcmp(r_enter_hold.reason, "vram-resize-ext-increase") == 0);
+
+        enter.held_cache_bytes = size_t(5200) * MiB; // exceeds reduced cap_target (4,793 MiB) -> must shrink!
+        enter.raw_target_bytes = enter.elastic_cap_target_bytes;
+        const MetalResizeCacheActionResult r_enter_shrink = metal_evaluate_resize_cache_action_calc(enter);
+        CHECK(r_enter_shrink.action == MetalMindAction::Shrink &&
+              r_enter_shrink.target_bytes == enter.elastic_cap_target_bytes);
+    }
+
+    // 7. elastic_uma == false preserves legacy behavior identically (skip_cushion == true at WARN + calm swap).
+    CHECK(metal_elastic_vision_skip_cushion_calc(
+        old_ext, new_ext, true, true, true, kMetalVmPressureWarn, 6232 * MiB, /*elastic_uma=*/false));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              old_ext, new_ext, true, true, true, kMetalVmPressureWarn, 6232 * MiB,
+              true, pre_wired, post_wired, /*elastic_uma=*/false) == old_ext);
+}
+
+// Seam #2: high static historical swap during vision_return on both 64 GiB (36 GiB static swap)
+// and 16 GiB (5.5 GiB and 13 GiB static swap). Under elastic_uma == true, vision_return decouples
+// static swap_used_bytes and gates on live NORMAL pressure, comp <= 35%, !swap_growing, and wired budget;
+// under elastic_uma == false, the legacy static swap ceiling gate stays byte-identical.
+void test_elastic_uma_seam2_vision_return_high_static_swap_decoupled() {
+    constexpr size_t ext_1g = size_t(1024) * MiB;
+
+    // 1. 64 GiB tier with 36 GiB static swap, file_backed = 2 GiB (< 4 GiB reserve), reclaimable = 16.5 GiB,
+    //    pressure = NORMAL, comp = 8 GiB (12.5% <= 35%), !swap_growing, lagging post-exit wired = 34 GiB
+    //    (wired + comp = 42 GiB > 65% = 41.6 GiB; pre-vision wired = 33 GiB -> returned_ext = 1 GiB -> 41 GiB <= 65%).
+    {
+        constexpr uint64_t total_64g = 64 * GiB;
+        constexpr uint64_t static_swap_36g = 36 * GiB;
+        constexpr uint64_t pre_wired_64g = 33 * GiB;
+        constexpr uint64_t post_wired_64g = 34 * GiB;
+        constexpr uint64_t comp_64g = 8 * GiB;
+        constexpr uint64_t file_backed = 2 * GiB;
+        constexpr uint64_t reclaimable = uint64_t(16896) * MiB;
+        const MetalVmSample vm_64g{
+            post_wired_64g, comp_64g, reclaimable, static_swap_36g, true, kMetalVmPressureNormal, 50 * MiB};
+
+        // Legacy (elastic_uma == false): is_small == false and swap >= 12 GiB -> 0 credit, file-backed clamped.
+        CHECK(!metal_elastic_vision_skip_cushion_calc(
+            ext_1g, 0, /*is_small=*/false, true, true, kMetalVmPressureNormal, static_swap_36g, false));
+        CHECK(metal_elastic_vision_return_bytes_calc(
+                  ext_1g, 0, /*is_small=*/false, true, true, kMetalVmPressureNormal, static_swap_36g,
+                  true, pre_wired_64g, post_wired_64g, false) == 0);
+        const auto legacy_avail = metal_small_ram_avail_from_vm_calc(
+            file_backed, total_64g, post_wired_64g, reclaimable, comp_64g, static_swap_36g,
+            kMetalVmPressureNormal, /*elastic_uma=*/false);
+        CHECK(legacy_avail.has_value() && *legacy_avail == file_backed);
+
+        // Elastic UMA (elastic_uma == true): decouples 36 GiB static swap across all tiers (including 64 GiB),
+        // credits 1 GiB lagging wired pages, recovers 17.5 GiB host avail, and allows vision_return growth cleanly!
+        CHECK(!metal_elastic_vision_skip_cushion_calc(
+            ext_1g, 0, /*is_small=*/false, true, true, kMetalVmPressureNormal, static_swap_36g,
+            /*elastic_uma=*/true, /*swap_growing=*/false, comp_64g, total_64g));
+        const size_t ret_64g = metal_elastic_vision_return_bytes_calc(
+            ext_1g, 0, /*is_small=*/false, true, true, kMetalVmPressureNormal, static_swap_36g,
+            true, pre_wired_64g, post_wired_64g, /*elastic_uma=*/true, /*swap_growing=*/false, comp_64g, total_64g);
+        CHECK(ret_64g == ext_1g);
+        const MetalPendingFreeSnapshot snap_64g = metal_compose_pending_free_snapshot(
+            MetalPendingFreeSnapshot{}, ret_64g, /*pageable_freed_bytes=*/0, file_backed, vm_64g);
+        const auto avail_64g = metal_avail_with_pending_free_calc(
+            file_backed, total_64g, total_64g, vm_64g, /*use_small_ram_vm=*/true, snap_64g, /*elastic_uma=*/true);
+        CHECK(avail_64g.has_value() && *avail_64g == reclaimable + ext_1g);
+
+        MetalResizeCacheActionInput in_64g{};
+        in_64g.old_ext_bytes = ext_1g;
+        in_64g.new_ext_bytes = 0;
+        in_64g.vision_return = true;
+        in_64g.elastic_uma = true;
+        in_64g.total_ram_bytes = total_64g;
+        in_64g.vm = vm_64g;
+        in_64g.swap_growing = false;
+        in_64g.severe_swap_thrash = false;
+        in_64g.returned_ext_bytes = ret_64g;
+        in_64g.held_cache_bytes = 20 * GiB;
+        in_64g.raw_target_bytes = 21 * GiB - kMetalRefillCushionBytes;
+        in_64g.elastic_cap_target_bytes = SIZE_MAX;
+        const MetalResizeCacheActionResult r_64g = metal_evaluate_resize_cache_action_calc(in_64g);
+        CHECK(r_64g.action == MetalMindAction::Grow);
+        CHECK(r_64g.target_bytes == in_64g.raw_target_bytes);
+        CHECK(std::strcmp(r_64g.reason, "vram-resize-vision-return") == 0);
+    }
+
+    // 2. 16 GiB tier with static swap = 5.5 GiB and 13 GiB (>= legacy 12 GiB calm ceiling),
+    //    pressure = NORMAL, comp = 4,600 MiB (28.1% <= 35%), !swap_growing.
+    {
+        constexpr uint64_t total_16g = 16 * GiB;
+        constexpr uint64_t pre_wired_16g = 5000 * MiB;
+        constexpr uint64_t post_wired_16g = 6024 * MiB; // +1,024 MiB lag -> wired+comp = 10,624 <= 65%
+        constexpr uint64_t comp_16g = 4600 * MiB;
+        constexpr size_t used_non_cache = size_t(3200) * MiB;
+        constexpr size_t held_16g = size_t(5000) * MiB;
+        const size_t cap16 = metal_small_ram_cap_for_calc(total_16g, 13 * GiB, false, kMetalVmPressureNormal, false, true);
+        const size_t cap_target = cap16 - used_non_cache; // 5,811 MiB
+
+        // Legacy (elastic_uma == false) at 13 GiB static swap rejects vision_return strictly via static swap gate!
+        CHECK(!metal_elastic_vision_skip_cushion_calc(
+            ext_1g, 0, /*is_small=*/true, true, true, kMetalVmPressureNormal, 13 * GiB, /*elastic_uma=*/false));
+        CHECK(metal_elastic_vision_return_bytes_calc(
+                  ext_1g, 0, /*is_small=*/true, true, true, kMetalVmPressureNormal, 13 * GiB,
+                  true, pre_wired_16g, post_wired_16g, /*elastic_uma=*/false) == 0);
+
+        // Elastic UMA (elastic_uma == true) succeeds cleanly at BOTH 5.5 GiB and 13 GiB static swap!
+        for (uint64_t static_swap : {uint64_t(5632) * MiB, 13 * GiB}) {
+            const size_t ret_16g = metal_elastic_vision_return_bytes_calc(
+                ext_1g, 0, /*is_small=*/true, true, true, kMetalVmPressureNormal, static_swap,
+                true, pre_wired_16g, post_wired_16g, /*elastic_uma=*/true, /*swap_growing=*/false,
+                comp_16g, total_16g);
+            CHECK(ret_16g == ext_1g);
+            const MetalVmSample vm_16g{
+                post_wired_16g, comp_16g, 3500 * MiB, static_swap, true, kMetalVmPressureNormal, 80 * MiB};
+            const MetalPendingFreeSnapshot snap_16g = metal_compose_pending_free_snapshot(
+                MetalPendingFreeSnapshot{}, ret_16g, 0, 1200 * MiB, vm_16g);
+            const auto avail_16g = metal_avail_with_pending_free_calc(
+                1200 * MiB, total_16g, total_16g, vm_16g, /*use_small_ram_vm=*/true, snap_16g, /*elastic_uma=*/true);
+            CHECK(avail_16g.has_value() && *avail_16g >= 4500 * MiB);
+
+            MetalResizeCacheActionInput in_16g{};
+            in_16g.old_ext_bytes = ext_1g;
+            in_16g.new_ext_bytes = 0;
+            in_16g.vision_return = true;
+            in_16g.elastic_uma = true;
+            in_16g.total_ram_bytes = total_16g;
+            in_16g.vm = vm_16g;
+            in_16g.swap_growing = false;
+            in_16g.severe_swap_thrash = false;
+            in_16g.returned_ext_bytes = ret_16g;
+            in_16g.held_cache_bytes = held_16g;
+            in_16g.raw_target_bytes = cap_target - kMetalRefillCushionBytes;
+            in_16g.elastic_cap_target_bytes = cap_target;
+            const MetalResizeCacheActionResult r_16g = metal_evaluate_resize_cache_action_calc(in_16g);
+            CHECK(r_16g.action == MetalMindAction::Grow);
+            CHECK(r_16g.target_bytes == cap_target - kMetalRefillCushionBytes);
+            CHECK(used_non_cache + r_16g.target_bytes < kMetalElastic16GbMaxFootprintBytes);
+
+            // Live swap_growing = true immediately blocks both wired credit and regrowth.
+            CHECK(metal_elastic_vision_return_bytes_calc(
+                      ext_1g, 0, true, true, true, kMetalVmPressureNormal, static_swap,
+                      true, pre_wired_16g, post_wired_16g, /*elastic_uma=*/true, /*swap_growing=*/true,
+                      comp_16g, total_16g) == 0);
+            in_16g.swap_growing = true;
+            in_16g.returned_ext_bytes = 0;
+            const MetalResizeCacheActionResult r_sg = metal_evaluate_resize_cache_action_calc(in_16g);
+            CHECK(r_sg.action == MetalMindAction::None && r_sg.target_bytes == held_16g &&
+                  std::strcmp(r_sg.reason, "swap-growing") == 0);
+        }
+    }
+}
+
+// Seam #3: active swap_growing / severe_swap_thrash trim during resize_card_cache under elastic_uma
+// and strict cooldown invariant (kMetalGrowShrinkCooldownMs armed ONLY on actual cap transition).
+void test_elastic_uma_seam3_swap_thrash_trim_and_cooldown_invariant() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr size_t used_non_cache = size_t(3194) * MiB;
+    const size_t base_cap =
+        metal_small_ram_cap_for_calc(total_16g, 6 * GiB, false, kMetalVmPressureNormal, false, true);
+    CHECK((base_cap >> 20) == 9011);
+
+    // 1. metal_swap_activity_calc detects mild swapout jump (+64 MiB), window creep (+160 MiB),
+    //    severe jump (+200 MiB), and severe window (+300 MiB) consistently under elastic_uma.
+    const MetalVmSample vm_mild_jump{5000 * MiB, 3000 * MiB, 6000 * MiB, 6 * GiB, true, kMetalVmPressureNormal, 164 * MiB};
+    const MetalSwapActivity act_mild =
+        metal_swap_activity_calc(vm_mild_jump, 6 * GiB, 6 * GiB, 100 * MiB, 100 * MiB, /*elastic_uma=*/true);
+    CHECK(act_mild.swap_growing && !act_mild.severe_swap_thrash);
+
+    const MetalVmSample vm_creep{5000 * MiB, 3000 * MiB, 6000 * MiB, 6 * GiB, true, kMetalVmPressureNormal, 260 * MiB};
+    const MetalSwapActivity act_creep =
+        metal_swap_activity_calc(vm_creep, 6 * GiB, 6 * GiB, 250 * MiB, 100 * MiB, /*elastic_uma=*/true);
+    CHECK(act_creep.swap_growing && !act_creep.severe_swap_thrash);
+
+    const MetalVmSample vm_sev_jump{5000 * MiB, 3000 * MiB, 6000 * MiB, 6 * GiB, true, kMetalVmPressureNormal, 300 * MiB};
+    const MetalSwapActivity act_sev_jump =
+        metal_swap_activity_calc(vm_sev_jump, 6 * GiB, 6 * GiB, 100 * MiB, 100 * MiB, /*elastic_uma=*/true);
+    CHECK(act_sev_jump.swap_growing && act_sev_jump.severe_swap_thrash);
+
+    const MetalVmSample vm_sev_win{5000 * MiB, 3000 * MiB, 6000 * MiB, 6 * GiB, true, kMetalVmPressureNormal, 400 * MiB};
+    const MetalSwapActivity act_sev_win =
+        metal_swap_activity_calc(vm_sev_win, 6 * GiB, 6 * GiB, 390 * MiB, 100 * MiB, /*elastic_uma=*/true);
+    CHECK(act_sev_win.swap_growing && act_sev_win.severe_swap_thrash);
+
+    // Calm static 13 GiB swap with 0 swapout delta -> NOT swap_growing and NOT severe_swap_thrash under elastic_uma
+    // (whereas elastic_uma == false marks severe_swap_thrash = true at >= 12 GiB calm ceiling).
+    const MetalVmSample vm_calm_13g{5000 * MiB, 3000 * MiB, 6000 * MiB, 13 * GiB, true, kMetalVmPressureNormal, 100 * MiB};
+    const MetalSwapActivity act_calm_on =
+        metal_swap_activity_calc(vm_calm_13g, 13 * GiB, 13 * GiB, 100 * MiB, 100 * MiB, /*elastic_uma=*/true);
+    CHECK(!act_calm_on.swap_growing && !act_calm_on.severe_swap_thrash);
+    const MetalSwapActivity act_calm_off =
+        metal_swap_activity_calc(vm_calm_13g, 13 * GiB, 13 * GiB, 100 * MiB, 100 * MiB, /*elastic_uma=*/false);
+    CHECK(!act_calm_off.swap_growing && act_calm_off.severe_swap_thrash);
+
+    // 2. Active swap_growing trims small_cap by 768 MiB (9,011 -> 8,243 MiB) and severe_swap_thrash by 2 GiB
+    //    (9,011 -> 6,963 MiB, even if severe_swap_thrash is passed with swap_growing == false).
+    const size_t cap_mild = metal_small_ram_cap_for_calc(
+        total_16g, 6 * GiB, act_mild.swap_growing, kMetalVmPressureNormal, act_mild.severe_swap_thrash, true);
+    CHECK(cap_mild == base_cap - size_t(kMetalElasticMildSwapTrimBytes));
+    const size_t cap_sev = metal_small_ram_cap_for_calc(
+        total_16g, 6 * GiB, act_sev_jump.swap_growing, kMetalVmPressureNormal, act_sev_jump.severe_swap_thrash, true);
+    CHECK(cap_sev == base_cap - size_t(2) * GiB);
+    const size_t cap_sev_only = metal_small_ram_cap_for_calc(
+        total_16g, 6 * GiB, /*swap_growing=*/false, kMetalVmPressureNormal, /*severe_swap_thrash=*/true, true);
+    CHECK(cap_sev_only == base_cap - size_t(2) * GiB);
+
+    // 3. During resize_card_cache under active mild swap_growing:
+    //    3a) held (4,500 MiB) < trimmed_cap_target (5,049 MiB): MUST NOT expand! Cooldown MUST stay None.
+    const size_t mild_cap_target = cap_mild - used_non_cache; // 5,049 MiB
+    {
+        MetalResizeCacheActionInput in{};
+        in.old_ext_bytes = size_t(1024) * MiB;
+        in.new_ext_bytes = 0;
+        in.vision_return = true;
+        in.elastic_uma = true;
+        in.total_ram_bytes = total_16g;
+        in.vm = vm_mild_jump;
+        in.swap_growing = act_mild.swap_growing;
+        in.severe_swap_thrash = act_mild.severe_swap_thrash;
+        in.held_cache_bytes = size_t(4500) * MiB;
+        in.raw_target_bytes = base_cap - used_non_cache; // simulate untrimmed raw target
+        in.elastic_cap_target_bytes = mild_cap_target;
+        const MetalResizeCacheActionResult r = metal_evaluate_resize_cache_action_calc(in);
+        CHECK(r.action == MetalMindAction::None && r.target_bytes == in.held_cache_bytes &&
+              std::strcmp(r.reason, "swap-growing") == 0);
+        CHECK(metal_cache_cooldown_update_calc(
+                  r.action, in.held_cache_bytes, in.held_cache_bytes, 4500, 4500) ==
+              MetalCacheCooldownUpdate::None);
+    }
+    //    3b) held (6,200 MiB) > trimmed_cap_target (5,049 MiB): MUST shrink to trimmed cap (5,049 MiB),
+    //        arming ArmShrinkCooldown (NOT ArmGrowCooldown).
+    {
+        MetalResizeCacheActionInput in{};
+        in.old_ext_bytes = size_t(1024) * MiB;
+        in.new_ext_bytes = 0;
+        in.vision_return = true;
+        in.elastic_uma = true;
+        in.total_ram_bytes = total_16g;
+        in.vm = vm_mild_jump;
+        in.swap_growing = act_mild.swap_growing;
+        in.severe_swap_thrash = act_mild.severe_swap_thrash;
+        in.held_cache_bytes = size_t(6200) * MiB;
+        in.raw_target_bytes = base_cap - used_non_cache;
+        in.elastic_cap_target_bytes = mild_cap_target;
+        const MetalResizeCacheActionResult r = metal_evaluate_resize_cache_action_calc(in);
+        CHECK(r.action == MetalMindAction::Shrink && r.cap_clamped && r.target_bytes == mild_cap_target &&
+              std::strcmp(r.reason, "vram-resize-cap-trim") == 0);
+        CHECK(metal_cache_cooldown_update_calc(
+                  r.action, in.held_cache_bytes, r.target_bytes, 5500, 5200) ==
+              MetalCacheCooldownUpdate::ArmShrinkCooldown);
+    }
+
+    // 4. Severe swap thrash during resize_card_cache: trimmed cap = 6,963 - 3,194 = 3,769 MiB.
+    const size_t sev_cap_target = cap_sev - used_non_cache; // 3,769 MiB
+    {
+        MetalResizeCacheActionInput in{};
+        in.old_ext_bytes = size_t(1024) * MiB;
+        in.new_ext_bytes = 0;
+        in.vision_return = true;
+        in.elastic_uma = true;
+        in.total_ram_bytes = total_16g;
+        in.vm = vm_sev_jump;
+        in.swap_growing = act_sev_jump.swap_growing;
+        in.severe_swap_thrash = act_sev_jump.severe_swap_thrash;
+        in.held_cache_bytes = size_t(5356) * MiB;
+        in.raw_target_bytes = base_cap - used_non_cache;
+        in.elastic_cap_target_bytes = sev_cap_target;
+        const MetalResizeCacheActionResult r_sh = metal_evaluate_resize_cache_action_calc(in);
+        CHECK(r_sh.action == MetalMindAction::Shrink && r_sh.cap_clamped && r_sh.target_bytes == sev_cap_target);
+
+        // When held is already below trimmed cap (3,200 MiB < 3,769 MiB), MUST pause growth (zero expansion).
+        in.held_cache_bytes = size_t(3200) * MiB;
+        const MetalResizeCacheActionResult r_no = metal_evaluate_resize_cache_action_calc(in);
+        CHECK(r_no.action == MetalMindAction::None && r_no.target_bytes == in.held_cache_bytes &&
+              std::strcmp(r_no.reason, "swap-growing") == 0);
+        CHECK(metal_cache_cooldown_update_calc(
+                  r_no.action, in.held_cache_bytes, in.held_cache_bytes, 3600, 3600) ==
+              MetalCacheCooldownUpdate::None);
+    }
+
+    // 5. Complete cooldown transition matrix (metal_cache_cooldown_update_calc):
+    //    - Paused / no-op -> None (never arms 45s kMetalGrowShrinkCooldownMs!)
+    CHECK(metal_cache_cooldown_update_calc(MetalMindAction::None, 5000 * MiB, 5000 * MiB, 4500, 4500) ==
+          MetalCacheCooldownUpdate::None);
+    CHECK(metal_cache_cooldown_update_calc(MetalMindAction::None, 5000 * MiB, 5000 * MiB, 4500, 4510) ==
+          MetalCacheCooldownUpdate::None);
+    //    - Planned Grow with 0 byte & 0 expert change (e.g. all_cached()) -> None
+    CHECK(metal_cache_cooldown_update_calc(MetalMindAction::Grow, 5000 * MiB, 5000 * MiB, 4500, 4500) ==
+          MetalCacheCooldownUpdate::None);
+    //    - Planned Shrink with 0 byte change (slab granularity / planar skip) -> None
+    CHECK(metal_cache_cooldown_update_calc(MetalMindAction::Shrink, 5000 * MiB, 5000 * MiB, 4500, 4500) ==
+          MetalCacheCooldownUpdate::None);
+    //    - Planned Grow with actual byte increase -> ArmGrowCooldown
+    CHECK(metal_cache_cooldown_update_calc(MetalMindAction::Grow, 5000 * MiB, 5500 * MiB, 4500, 4900) ==
+          MetalCacheCooldownUpdate::ArmGrowCooldown);
+    //    - Planned Grow with recycled-slot expert increase (same slab bytes, more experts) -> ArmGrowCooldown
+    CHECK(metal_cache_cooldown_update_calc(MetalMindAction::Grow, 5000 * MiB, 5000 * MiB, 4500, 4600) ==
+          MetalCacheCooldownUpdate::ArmGrowCooldown);
+    //    - Planned Shrink with actual byte decrease -> ArmShrinkCooldown
+    CHECK(metal_cache_cooldown_update_calc(MetalMindAction::Shrink, 5000 * MiB, 4200 * MiB, 4500, 3800) ==
+          MetalCacheCooldownUpdate::ArmShrinkCooldown);
+
+    // 6. Legacy (elastic_uma == false) resize action stays 100% pass-through byte-identical.
+    {
+        MetalResizeCacheActionInput leg{};
+        leg.elastic_uma = false;
+        leg.held_cache_bytes = size_t(5000) * MiB;
+        leg.raw_target_bytes = size_t(6000) * MiB;
+        const MetalResizeCacheActionResult rg = metal_evaluate_resize_cache_action_calc(leg);
+        CHECK(rg.action == MetalMindAction::Grow && rg.target_bytes == size_t(6000) * MiB && !rg.cap_clamped);
+        leg.raw_target_bytes = size_t(4000) * MiB;
+        const MetalResizeCacheActionResult rs = metal_evaluate_resize_cache_action_calc(leg);
+        CHECK(rs.action == MetalMindAction::Shrink && rs.target_bytes == size_t(4000) * MiB && !rs.cap_clamped);
+        leg.raw_target_bytes = size_t(5000) * MiB;
+        const MetalResizeCacheActionResult rn = metal_evaluate_resize_cache_action_calc(leg);
+        CHECK(rn.action == MetalMindAction::None && rn.target_bytes == size_t(5000) * MiB);
+    }
+
+    // 7. P2 #4: When metal_compute_target_cache_bytes() already pre-clamped raw_target_bytes to
+    //    elastic_cap_target_bytes (equal, not strictly greater), cap_clamped MUST still report true
+    //    and shrinking MUST report reason "vram-resize-cap-trim".
+    {
+        MetalResizeCacheActionInput pre_clamped{};
+        pre_clamped.old_ext_bytes = size_t(1024) * MiB;
+        pre_clamped.new_ext_bytes = 0;
+        pre_clamped.vision_return = true;
+        pre_clamped.elastic_uma = true;
+        pre_clamped.total_ram_bytes = total_16g;
+        pre_clamped.vm = vm_mild_jump;
+        pre_clamped.swap_growing = true;
+        pre_clamped.held_cache_bytes = size_t(6200) * MiB;
+        pre_clamped.raw_target_bytes = mild_cap_target;          // already pre-clamped by compute_target
+        pre_clamped.elastic_cap_target_bytes = mild_cap_target;
+        const MetalResizeCacheActionResult r_pc = metal_evaluate_resize_cache_action_calc(pre_clamped);
+        CHECK(r_pc.action == MetalMindAction::Shrink && r_pc.cap_clamped &&
+              r_pc.target_bytes == mild_cap_target &&
+              std::strcmp(r_pc.reason, "vram-resize-cap-trim") == 0);
+
+        // Calm pre-clamped grow also reports cap_clamped == true.
+        const size_t calm_cap_target = base_cap - used_non_cache;
+        const size_t calm_cushioned = calm_cap_target - kMetalRefillCushionBytes;
+        MetalResizeCacheActionInput calm_pc{};
+        calm_pc.old_ext_bytes = size_t(1024) * MiB;
+        calm_pc.new_ext_bytes = 0;
+        calm_pc.vision_return = true;
+        calm_pc.elastic_uma = true;
+        calm_pc.total_ram_bytes = total_16g;
+        calm_pc.vm = {4800 * MiB, 3000 * MiB, 6000 * MiB, 6 * GiB, true, kMetalVmPressureNormal, 100 * MiB};
+        calm_pc.held_cache_bytes = size_t(5000) * MiB;
+        calm_pc.raw_target_bytes = calm_cushioned;               // already pre-clamped + cushioned
+        calm_pc.elastic_cap_target_bytes = calm_cap_target;
+        const MetalResizeCacheActionResult r_cg = metal_evaluate_resize_cache_action_calc(calm_pc);
+        CHECK(r_cg.action == MetalMindAction::Grow && r_cg.cap_clamped &&
+              r_cg.target_bytes == calm_cushioned &&
+              std::strcmp(r_cg.reason, "vram-resize-vision-return") == 0);
+    }
+
+    // 8. P2 #3: Shared metal_elastic_grow_allowed_calc() used by metal_cover() transient refill.
+    {
+        const MetalVmSample ok_vm{4800 * MiB, 3000 * MiB, 6000 * MiB, 6 * GiB, true, kMetalVmPressureNormal, 100 * MiB};
+        CHECK(metal_elastic_grow_allowed_calc(ok_vm, total_16g, false, false, 0));
+        // WARN blocks transient refill.
+        MetalVmSample warn_vm = ok_vm;
+        warn_vm.pressure_level = kMetalVmPressureWarn;
+        CHECK(!metal_elastic_grow_allowed_calc(warn_vm, total_16g, false, false, 0));
+        // Compressor > 35% blocks transient refill.
+        MetalVmSample comp_vm = ok_vm;
+        comp_vm.compressor_bytes = (total_16g / 100) * 36;
+        CHECK(!metal_elastic_grow_allowed_calc(comp_vm, total_16g, false, false, 0));
+        // Active swap_growing / severe_swap_thrash blocks transient refill.
+        CHECK(!metal_elastic_grow_allowed_calc(ok_vm, total_16g, true, false, 0));
+        CHECK(!metal_elastic_grow_allowed_calc(ok_vm, total_16g, false, true, 0));
+        // Credited net_wired_freed brings lagging wired+comp <= 65% to allow calm transient refill.
+        MetalVmSample lag_vm = ok_vm;
+        lag_vm.wired_bytes = 7800 * MiB; // 7800 + 3000 = 10800 > 65% (10649 MiB)
+        CHECK(!metal_elastic_grow_allowed_calc(lag_vm, total_16g, false, false, 0));
+        CHECK(metal_elastic_grow_allowed_calc(lag_vm, total_16g, false, false, size_t(512) * MiB));
+    }
+}
+
+// P1 #1: End-to-end verification that decoupling returned_ext lagging-wired credit from the Grow-pause
+// guard prevents spurious Shrink when vision exits under WARN (or compressor > 35%) on BOTH 16 GiB and 64 GiB,
+// while still keeping Grow paused at held with zero cooldown mutation.
+void test_elastic_uma_p1_decoupled_returned_ext_prevents_spurious_shrink_under_warn() {
+    constexpr size_t ext_1g = size_t(1024) * MiB;
+
+    // 1. 16 GiB under WARN (2) and lagging post-vision wired + comp > 65%:
+    //    wired = 6,200 MiB (pre-vision 5,176 MiB, +1,024 MiB lag), comp = 4,800 MiB (29.3%),
+    //    file_backed = 800 MiB (< host_reserve 1,536 MiB), reclaimable = 3,200 MiB, held = 5,250 MiB.
+    {
+        constexpr uint64_t total_16g = 16 * GiB;
+        constexpr size_t hres16 = size_t(1536) * MiB;
+        constexpr size_t held = size_t(5250) * MiB;
+        constexpr size_t used_non_cache = size_t(3194) * MiB;
+        constexpr uint64_t file_backed = 800 * MiB;
+        constexpr uint64_t pre_wired = 5176 * MiB;
+        const MetalVmSample warn_vm{6200 * MiB, 4800 * MiB, 3200 * MiB, 6232 * MiB, true, kMetalVmPressureWarn, 100 * MiB};
+        const size_t cap16 = metal_small_ram_cap_for_calc(total_16g, warn_vm.swap_used_bytes, false, kMetalVmPressureWarn, false, true);
+        const size_t cap_target = cap16 - used_non_cache; // 5,817 MiB
+
+        // Baseline (old coupled bug: returned_ext = 0): avail collapses to file_backed (800 MiB) ->
+        // host_target = 800 + 5,250 - 1,536 = 4,514 MiB < held (5,250 MiB) -> spurious 736 MiB Shrink!
+        const auto avail_bug = metal_small_ram_avail_from_vm_calc(
+            file_backed, total_16g, warn_vm.wired_bytes, warn_vm.reclaimable_bytes,
+            warn_vm.compressor_bytes, warn_vm.swap_used_bytes, warn_vm.pressure_level, /*elastic_uma=*/true);
+        CHECK(avail_bug.has_value() && *avail_bug == file_backed);
+        const size_t host_target_bug = size_t(*avail_bug) + held - hres16; // 4,514 MiB
+        CHECK(host_target_bug == held - size_t(736) * MiB);
+        MetalResizeCacheActionInput bug_in{};
+        bug_in.old_ext_bytes = ext_1g;
+        bug_in.new_ext_bytes = 0;
+        bug_in.vision_return = true;
+        bug_in.elastic_uma = true;
+        bug_in.total_ram_bytes = total_16g;
+        bug_in.vm = warn_vm;
+        bug_in.held_cache_bytes = held;
+        bug_in.raw_target_bytes = std::min(host_target_bug, cap_target);
+        bug_in.elastic_cap_target_bytes = cap_target;
+        const MetalResizeCacheActionResult r_bug = metal_evaluate_resize_cache_action_calc(bug_in);
+        CHECK(r_bug.action == MetalMindAction::Shrink && r_bug.target_bytes == host_target_bug);
+
+        // Fixed (decoupled returned_ext = 1,024 MiB under WARN): pending-free drops eff_wired to 5,176 MiB
+        // (eff_wired + comp = 9,976 <= 65%) -> avail recovers to 4,224 MiB -> host_target = 7,938 MiB ->
+        // raw_target = cap_target - 256 = 5,561 MiB > held -> Grow paused under WARN -> Action::None at held!
+        const size_t ret_16g = metal_elastic_vision_return_bytes_calc(
+            ext_1g, 0, /*is_small=*/true, /*vision_return=*/true, warn_vm.valid,
+            warn_vm.pressure_level, warn_vm.swap_used_bytes, /*has_pre=*/true, pre_wired, warn_vm.wired_bytes,
+            /*elastic_uma=*/true, /*swap_growing=*/false, warn_vm.compressor_bytes, total_16g);
+        CHECK(ret_16g == ext_1g);
+        const MetalPendingFreeSnapshot snap_16g = metal_compose_pending_free_snapshot(
+            MetalPendingFreeSnapshot{}, ret_16g, /*pageable_freed_bytes=*/0, file_backed, warn_vm);
+        const auto avail_fix = metal_avail_with_pending_free_calc(
+            file_backed, total_16g, total_16g, warn_vm, /*use_small_ram_vm=*/true, snap_16g, /*elastic_uma=*/true);
+        CHECK(avail_fix.has_value() && *avail_fix == 4224 * MiB);
+        const size_t host_target_fix = size_t(*avail_fix) + held - hres16; // 7,938 MiB
+        const size_t raw_target_fix = metal_apply_refill_cushion_calc(
+            std::min(host_target_fix, cap_target), held, SIZE_MAX, /*force_refill_cushion=*/true,
+            /*skip_refill_cushion=*/false);
+        CHECK(raw_target_fix == cap_target - kMetalRefillCushionBytes && raw_target_fix > held);
+
+        MetalResizeCacheActionInput fix_in = bug_in;
+        fix_in.returned_ext_bytes = ret_16g;
+        fix_in.raw_target_bytes = raw_target_fix;
+        const MetalResizeCacheActionResult r_fix = metal_evaluate_resize_cache_action_calc(fix_in);
+        CHECK(r_fix.action == MetalMindAction::None && r_fix.target_bytes == held &&
+              std::strcmp(r_fix.reason, "vm-pressure") == 0);
+        CHECK(metal_cache_cooldown_update_calc(r_fix.action, held, held, 4727, 4727) ==
+              MetalCacheCooldownUpdate::None);
+
+        // Same 16 GiB end-to-end check under NORMAL pressure + compressor == 36% (> 35%):
+        // wired = 5,200 (pre 4,176, +1,024 lag), comp = 5,898 (36%) -> 11,098 > 65%, after credit 10,074 <= 65%.
+        const uint64_t comp_36 = (total_16g / 100) * 36 + ((total_16g % 100) * 36) / 100;
+        const MetalVmSample comp_vm{5200 * MiB, comp_36, 3200 * MiB, 6232 * MiB, true, kMetalVmPressureNormal, 100 * MiB};
+        const size_t ret_comp = metal_elastic_vision_return_bytes_calc(
+            ext_1g, 0, true, true, comp_vm.valid, comp_vm.pressure_level, comp_vm.swap_used_bytes,
+            true, 4176 * MiB, comp_vm.wired_bytes, /*elastic_uma=*/true, /*swap_growing=*/false,
+            comp_vm.compressor_bytes, total_16g);
+        CHECK(ret_comp == ext_1g);
+        const MetalPendingFreeSnapshot snap_comp = metal_compose_pending_free_snapshot(
+            MetalPendingFreeSnapshot{}, ret_comp, 0, file_backed, comp_vm);
+        const auto avail_comp = metal_avail_with_pending_free_calc(
+            file_backed, total_16g, total_16g, comp_vm, /*use_small_ram_vm=*/true, snap_comp, /*elastic_uma=*/true);
+        CHECK(avail_comp.has_value() && *avail_comp == 4224 * MiB);
+        const size_t raw_comp = metal_apply_refill_cushion_calc(
+            std::min(size_t(*avail_comp) + held - hres16, cap_target), held, SIZE_MAX, true, false);
+        MetalResizeCacheActionInput comp_in = fix_in;
+        comp_in.vm = comp_vm;
+        comp_in.returned_ext_bytes = ret_comp;
+        comp_in.raw_target_bytes = raw_comp;
+        const MetalResizeCacheActionResult r_comp = metal_evaluate_resize_cache_action_calc(comp_in);
+        CHECK(r_comp.action == MetalMindAction::None && r_comp.target_bytes == held &&
+              std::strcmp(r_comp.reason, "vm-pressure") == 0);
+    }
+
+    // 2. 64 GiB under WARN (2) with 36 GiB static swap and lagging post-vision wired + comp > 65%:
+    //    wired = 34 GiB (pre 33 GiB, +1 GiB lag), comp = 8 GiB -> 42 GiB > 65% (41.6 GiB),
+    //    file_backed = 2 GiB (< 4 GiB reserve), reclaimable = 16.5 GiB, held = 20 GiB.
+    {
+        constexpr uint64_t total_64g = 64 * GiB;
+        constexpr size_t hres64 = kMetalHostReserveBytes; // 4 GiB
+        constexpr size_t held_64g = 20 * GiB;
+        constexpr uint64_t file_backed = 2 * GiB;
+        constexpr uint64_t reclaimable = uint64_t(16896) * MiB;
+        const MetalVmSample warn_64g{34 * GiB, 8 * GiB, reclaimable, 36 * GiB, true, kMetalVmPressureWarn, 50 * MiB};
+
+        // Without returned_ext: avail collapses to 2 GiB -> host_target = 18 GiB < 20 GiB -> spurious 2 GiB Shrink!
+        const auto avail_bug_64 = metal_small_ram_avail_from_vm_calc(
+            file_backed, total_64g, warn_64g.wired_bytes, warn_64g.reclaimable_bytes,
+            warn_64g.compressor_bytes, warn_64g.swap_used_bytes, warn_64g.pressure_level, /*elastic_uma=*/true);
+        CHECK(avail_bug_64.has_value() && *avail_bug_64 == file_backed);
+        CHECK(size_t(*avail_bug_64) + held_64g - hres64 == held_64g - 2 * GiB);
+
+        // With decoupled returned_ext = 1 GiB under WARN: avail recovers to 17.5 GiB -> host_target = 33.5 GiB ->
+        // Grow paused under WARN -> Action::None at held_64g (ZERO spurious 2 GiB Shrink, ZERO unsafe Grow!).
+        const size_t ret_64g = metal_elastic_vision_return_bytes_calc(
+            ext_1g, 0, /*is_small=*/false, /*vision_return=*/true, warn_64g.valid,
+            warn_64g.pressure_level, warn_64g.swap_used_bytes, /*has_pre=*/true, 33 * GiB, warn_64g.wired_bytes,
+            /*elastic_uma=*/true, /*swap_growing=*/false, warn_64g.compressor_bytes, total_64g);
+        CHECK(ret_64g == ext_1g);
+        const MetalPendingFreeSnapshot snap_64g = metal_compose_pending_free_snapshot(
+            MetalPendingFreeSnapshot{}, ret_64g, 0, file_backed, warn_64g);
+        const auto avail_fix_64 = metal_avail_with_pending_free_calc(
+            file_backed, total_64g, total_64g, warn_64g, /*use_small_ram_vm=*/true, snap_64g, /*elastic_uma=*/true);
+        CHECK(avail_fix_64.has_value() && *avail_fix_64 == reclaimable + ext_1g);
+        const size_t host_target_64 = size_t(*avail_fix_64) + held_64g - hres64;
+        const size_t raw_64 = metal_apply_refill_cushion_calc(
+            std::min(host_target_64, size_t(21 * GiB)), held_64g, SIZE_MAX, true, false);
+        CHECK(raw_64 > held_64g);
+
+        MetalResizeCacheActionInput in_64g{};
+        in_64g.old_ext_bytes = ext_1g;
+        in_64g.new_ext_bytes = 0;
+        in_64g.vision_return = true;
+        in_64g.elastic_uma = true;
+        in_64g.total_ram_bytes = total_64g;
+        in_64g.vm = warn_64g;
+        in_64g.returned_ext_bytes = ret_64g;
+        in_64g.held_cache_bytes = held_64g;
+        in_64g.raw_target_bytes = raw_64;
+        in_64g.elastic_cap_target_bytes = SIZE_MAX;
+        const MetalResizeCacheActionResult r_64g = metal_evaluate_resize_cache_action_calc(in_64g);
+        CHECK(r_64g.action == MetalMindAction::None && r_64g.target_bytes == held_64g &&
+              std::strcmp(r_64g.reason, "vm-pressure") == 0);
+        CHECK(metal_cache_cooldown_update_calc(r_64g.action, held_64g, held_64g, 9000, 9000) ==
+              MetalCacheCooldownUpdate::None);
+    }
+}
+
+// P1 #2: Under STRATA_METAL_ELASTIC_UMA=1, ri_phys_footprint counts in-process Conversations C++ heap
+// snapshots against cap_room; metal_kv_growth_reclaim_plan() must include min(cap_need, phys_untracked_excess)
+// in host_cache_target so Conversations eviction runs instead of shrinking experts to 0 and throwing KvFull,
+// while keeping elastic_uma == false byte-identical (host_cache_target == 0 when avail_need == 0).
+void test_elastic_uma_p1_kv_growth_reclaim_plan_conversations_phys_excess() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    const size_t hres16 = metal_host_reserve_for_ram_calc(total_16g);
+
+    // 1. Exact 16 GiB Conversations 2,800 MiB untracked excess scenario:
+    //    metal_allocated = 6,500 MiB, host_own = 500 MiB (tracked = 7,000 MiB), ri_phys_footprint = 9,800 MiB
+    //    -> phys_untracked_excess = 2,800 MiB; peak = 400 MiB, cap_room = 30 MiB (cap_need = 370 MiB), avail_need = 0.
+    constexpr size_t metal_alloc = size_t(6500) * MiB;
+    constexpr size_t host_own = size_t(500) * MiB;
+    constexpr size_t phys_fp = size_t(9800) * MiB;
+    const size_t excess_on = metal_phys_untracked_excess_calc(metal_alloc, host_own, phys_fp, /*elastic_uma=*/true);
+    const size_t excess_off = metal_phys_untracked_excess_calc(metal_alloc, host_own, phys_fp, /*elastic_uma=*/false);
+    CHECK(excess_on == size_t(2800) * MiB);
+    CHECK(excess_off == 0);
+    // Phys <= tracked or phys == 0 -> 0 excess.
+    CHECK(metal_phys_untracked_excess_calc(metal_alloc, host_own, size_t(7000) * MiB, true) == 0);
+    CHECK(metal_phys_untracked_excess_calc(metal_alloc, host_own, size_t(6000) * MiB, true) == 0);
+    CHECK(metal_phys_untracked_excess_calc(metal_alloc, host_own, 0, true) == 0);
+
+    constexpr size_t peak = size_t(400) * MiB;
+    constexpr size_t vram_room = size_t(5000) * MiB;
+    constexpr uint64_t avail = 6000 * MiB; // avail_need == 0
+    constexpr size_t cap_room = size_t(30) * MiB; // cap_need == 370 MiB
+
+    // elastic_uma == true: host_cache_target == 370 MiB (Conversations evicted cleanly!).
+    const MetalKvGrowthReclaimPlan plan_on =
+        metal_kv_growth_reclaim_plan(peak, vram_room, avail, hres16, cap_room, excess_on);
+    CHECK(plan_on.host_cache_target == size_t(370) * MiB);
+    CHECK(plan_on.engine_scratch_target == size_t(370) * MiB);
+    CHECK(plan_on.scratch_target_after_host_cache(0) == size_t(370) * MiB);
+    CHECK(plan_on.scratch_target_after_host_cache(size_t(150) * MiB) == size_t(220) * MiB);
+    CHECK(plan_on.scratch_target_after_host_cache(size_t(370) * MiB) == 0);
+    CHECK(plan_on.scratch_target_after_host_cache(size_t(400) * MiB) == 0);
+
+    // elastic_uma == false (excess == 0 / default 5-arg call): host_cache_target == 0 (byte-identical!).
+    const MetalKvGrowthReclaimPlan plan_off =
+        metal_kv_growth_reclaim_plan(peak, vram_room, avail, hres16, cap_room, excess_off);
+    const MetalKvGrowthReclaimPlan plan_def =
+        metal_kv_growth_reclaim_plan(peak, vram_room, avail, hres16, cap_room);
+    CHECK(plan_off.host_cache_target == 0 && plan_def.host_cache_target == 0);
+    CHECK(plan_off.engine_scratch_target == size_t(370) * MiB);
+    CHECK(plan_off.scratch_target_after_host_cache(0) == size_t(370) * MiB);
+
+    // 2. Partial excess (200 MiB < cap_need 370 MiB): Conversations can cover at most 200 MiB of cap_need;
+    //    the remaining 170 MiB still goes to engine scratch even if Conversations frees > 200 MiB.
+    const MetalKvGrowthReclaimPlan plan_partial =
+        metal_kv_growth_reclaim_plan(peak, vram_room, avail, hres16, cap_room, size_t(200) * MiB);
+    CHECK(plan_partial.host_cache_target == size_t(200) * MiB);
+    CHECK(plan_partial.engine_scratch_target == size_t(370) * MiB);
+    CHECK(plan_partial.scratch_target_after_host_cache(0) == size_t(370) * MiB);
+    CHECK(plan_partial.scratch_target_after_host_cache(size_t(100) * MiB) == size_t(270) * MiB);
+    CHECK(plan_partial.scratch_target_after_host_cache(size_t(250) * MiB) == size_t(170) * MiB);
+
+    // 3. Combined vram_need (250 MiB) + cap_need (370 MiB) + excess (500 MiB):
+    //    evicting 400 MiB of Conversations clears cap_need, yet vram_need (250 MiB) stays untouched!
+    const MetalKvGrowthReclaimPlan plan_vram =
+        metal_kv_growth_reclaim_plan(peak, /*vram_room=*/size_t(150) * MiB, avail, hres16, cap_room, size_t(500) * MiB);
+    CHECK(plan_vram.host_cache_target == size_t(370) * MiB);
+    CHECK(plan_vram.scratch_target_after_host_cache(size_t(400) * MiB) == size_t(250) * MiB);
+}
+
 }  // namespace
 
 int main() {
@@ -1270,6 +2501,18 @@ int main() {
     test_end_read_swap_reclaim_policy();
     test_dq_store_release_tier_gate();
     test_elastic_vision_return_and_refill_cushion();
+    test_elastic_uma_default_off_byte_identical();
+    test_elastic_uma_64gib_replay();
+    test_elastic_uma_16gib_and_18_to_24gib_tier();
+    test_elastic_uma_perturbation_and_anti_sawtooth_replay();
+    test_elastic_uma_end_read_reclaim_high_static_swap();
+    test_elastic_uma_review_fixes();
+    test_elastic_uma_warn_and_compressor_grow_pause();
+    test_elastic_uma_seam1_vision_return_warn_comp_and_footprint_cap();
+    test_elastic_uma_seam2_vision_return_high_static_swap_decoupled();
+    test_elastic_uma_seam3_swap_thrash_trim_and_cooldown_invariant();
+    test_elastic_uma_p1_decoupled_returned_ext_prevents_spurious_shrink_under_warn();
+    test_elastic_uma_p1_kv_growth_reclaim_plan_conversations_phys_excess();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

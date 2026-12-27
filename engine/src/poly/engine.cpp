@@ -181,6 +181,7 @@
 #endif
 #if defined(__APPLE__)
 #include <fcntl.h>
+#include <libproc.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
@@ -2465,8 +2466,7 @@ void Engine::metal_proactive_prompt_headroom(size_t need_bytes) {
     const size_t small_cap = metal_small_ram_cap();
     if (small_cap != SIZE_MAX) {
         const size_t eff_small = metal_effective_small_cap(small_cap, metal_external_reserve_bytes());
-        const size_t host_own = metal_host_footprint_bytes();
-        const size_t used = saturating_add_sz(cur, host_own);
+        const size_t used = metal_used_total_bytes(cur);
         const size_t projected = saturating_add_sz(used, need_bytes);
         if (projected > eff_small) {
             deficit = std::max(deficit, projected - eff_small);
@@ -3821,13 +3821,18 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                 update_wired_pending();
                 hb = query_headroom();
             }
-            metal_refresh_vm_baseline();
-            metal_last_shrink_ms_ = metal_now_ms();
+            const bool elastic_uma = metal_elastic_uma_enabled();
+            if (!elastic_uma || metal_cache_bytes_ < before_cache) {
+                metal_refresh_vm_baseline();
+                metal_last_shrink_ms_ = metal_now_ms();
+                if (elastic_uma) metal_last_grow_ms_ = UINT64_MAX;
+            }
             if (hb.room >= more) return finish(true);
         }
         if (hb.room < more) {
-            const MetalKvGrowthReclaimPlan plan =
-                metal_kv_growth_reclaim_plan(more, hb.vram_room, hb.avail, hb.host_reserve, hb.cap_room);
+            const bool elastic_uma = metal_elastic_uma_enabled();
+            const MetalKvGrowthReclaimPlan plan = metal_kv_growth_reclaim_plan(
+                more, hb.vram_room, hb.avail, hb.host_reserve, hb.cap_room, hb.phys_untracked_excess);
             const std::optional<uint64_t> pre_file_backed = metal_host_available();
             const MetalVmStats pre_vm = metal_vm_stats();
             size_t host_cache_freed = 0;
@@ -3848,6 +3853,10 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                         metal_pending_free_, /*wired_freed_bytes=*/0, host_cache_freed, pre_file_backed, pre_vm));
                 }
                 hb = query_headroom();
+                if (elastic_uma && host_cache_freed > 0 && scratch_freed == 0 && !in_read_ && hb.room < more) {
+                    const size_t rem_freed = shrink_host_ram(more - hb.room);
+                    if (rem_freed > 0) hb = query_headroom();
+                }
             }
         }
         return finish(hb.room >= more);
@@ -4841,19 +4850,27 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     uint64_t reclaimable_bytes,
     uint64_t compressor_bytes,
     uint64_t swap_used_bytes,
-    uint32_t pressure_level) {
+    uint32_t pressure_level,
+    bool elastic_uma) {
     return metal_small_ram_avail_from_vm_calc(file_backed_avail, total_ram, wired_bytes, reclaimable_bytes,
-                                               compressor_bytes, swap_used_bytes, pressure_level);
+                                               compressor_bytes, swap_used_bytes, pressure_level, elastic_uma);
 }
 
 size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing,
-                                       uint32_t pressure_level, bool severe_swap_thrash) noexcept {
-    return metal_small_ram_cap_for_calc(total_ram, swap_used_bytes, swap_growing, pressure_level, severe_swap_thrash);
+                                       uint32_t pressure_level, bool severe_swap_thrash,
+                                       bool elastic_uma) noexcept {
+    return metal_small_ram_cap_for_calc(total_ram, swap_used_bytes, swap_growing, pressure_level,
+                                        severe_swap_thrash, elastic_uma);
 }
 
 bool Engine::metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
-                                   uint64_t low_swap_bytes, uint64_t prev_swapout_bytes) noexcept {
-    return metal_swap_is_growing_calc(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes);
+                                   uint64_t low_swap_bytes, uint64_t prev_swapout_bytes,
+                                   bool elastic_uma) noexcept {
+    return metal_swap_is_growing_calc(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes, elastic_uma);
+}
+
+bool Engine::metal_elastic_uma_enabled() noexcept {
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_ELASTIC_UMA") == 1;
 }
 
 bool Engine::metal_pool_reseed_allowed(
@@ -4866,7 +4883,8 @@ bool Engine::metal_pool_reseed_allowed(
     uint64_t low_swap_bytes,
     const char** reason_out,
     uint64_t prev_swapout_bytes,
-    bool in_place) noexcept {
+    bool in_place,
+    bool elastic_uma) noexcept {
     const auto deny = [&](const char* why) noexcept {
         if (reason_out) *reason_out = why;
         return false;
@@ -4876,15 +4894,17 @@ bool Engine::metal_pool_reseed_allowed(
         return deny("low-ram");
     const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
     if (eff_pressure >= kMetalVmPressureCritical) return deny("vm-pressure");
-    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes)) {
+    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes, elastic_uma)) {
         const bool severe_swapout =
             vm.valid && prev_swapout_bytes != UINT64_MAX && vm.swapout_bytes > prev_swapout_bytes &&
             (vm.swapout_bytes - prev_swapout_bytes) > kMetalSwapThrashBytes;
         if (!in_place || severe_swapout) return deny("swap-growing");
     }
-    const uint64_t swap_ceil = metal_calm_swap_ceiling(eff_pressure);
-    if (vm.swap_used_bytes >= swap_ceil)
-        return deny(metal_pressure_is_non_critical(eff_pressure) ? "swap>=12GiB" : "swap>=6.5GiB");
+    if (!elastic_uma) {
+        const uint64_t swap_ceil = metal_calm_swap_ceiling(eff_pressure);
+        if (vm.swap_used_bytes >= swap_ceil)
+            return deny(metal_pressure_is_non_critical(eff_pressure) ? "swap>=12GiB" : "swap>=6.5GiB");
+    }
     if (!vm.valid) return deny("vm-unavailable");
     if (total_ram > 0) {
         const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
@@ -4944,7 +4964,8 @@ std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
     if (!vm.valid) return file_backed;
     return metal_small_ram_avail_from_vm(
         file_backed, total_ram, vm.wired_bytes, vm.reclaimable_bytes,
-        vm.compressor_bytes, vm.swap_used_bytes, metal_effective_pressure(vm.pressure_level, vm.valid));
+        vm.compressor_bytes, vm.swap_used_bytes, metal_effective_pressure(vm.pressure_level, vm.valid),
+        metal_elastic_uma_enabled());
 }
 
 uint64_t Engine::metal_host_total_bytes() const {
@@ -4969,8 +4990,22 @@ size_t Engine::metal_host_reserve() const {
 
 size_t Engine::metal_small_ram_cap() const {
     const MetalVmStats vm = metal_vm_stats();
-    return metal_small_ram_cap_for(metal_host_total_bytes(), vm.swap_used_bytes, /*swap_growing=*/false,
-                                   metal_effective_pressure(vm.pressure_level, vm.valid));
+    const bool elastic_uma = metal_elastic_uma_enabled();
+    bool swap_growing = false;
+    bool severe_swap_thrash = false;
+    if (elastic_uma) {
+        // Under STRATA_METAL_ELASTIC_UMA=1, all cap callers (resize_card_cache,
+        // metal_compute_target_cache_bytes, metal_proactive_prompt_headroom, ensure_stage) must
+        // observe the same active swapout jump/creep/thrash trim as metal_mind_memory().
+        const MetalSwapActivity act = metal_swap_activity_calc(
+            vm, metal_swap_prev_bytes_, metal_swap_low_bytes_,
+            metal_swapout_prev_bytes_, metal_swapout_window_base_bytes_, /*elastic_uma=*/true);
+        swap_growing = act.swap_growing;
+        severe_swap_thrash = act.severe_swap_thrash;
+    }
+    return metal_small_ram_cap_for(metal_host_total_bytes(), vm.swap_used_bytes, swap_growing,
+                                   metal_effective_pressure(vm.pressure_level, vm.valid),
+                                   severe_swap_thrash, elastic_uma);
 }
 
 size_t Engine::metal_host_footprint_bytes() const {
@@ -4979,6 +5014,31 @@ size_t Engine::metal_host_footprint_bytes() const {
     size_t owned = 0;
     for (const Layer& L : layers_) owned = saturating_add_sz(owned, L.exp_owned.size());
     return saturating_add_sz(saturating_add_sz(saturating_add_sz(pool_bytes_, lut), host_extra_bytes()), owned);
+}
+
+size_t Engine::metal_process_phys_footprint_bytes() const noexcept {
+#if defined(__APPLE__)
+    rusage_info_v4 ri{};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&ri)) == 0) {
+        return static_cast<size_t>(ri.ri_phys_footprint);
+    }
+#endif
+    return 0;
+}
+
+size_t Engine::metal_used_non_cache_bytes(size_t metal_allocated, size_t held_cache) const {
+    const bool elastic_uma = metal_elastic_uma_enabled();
+    const size_t host_own = metal_host_footprint_bytes();
+    const size_t phys = elastic_uma ? metal_process_phys_footprint_bytes() : 0;
+    return metal_used_non_cache_calc(metal_allocated, held_cache, host_own, phys, elastic_uma);
+}
+
+size_t Engine::metal_used_total_bytes(size_t metal_allocated) const {
+    if (metal_elastic_uma_enabled()) {
+        return saturating_add_sz(metal_used_non_cache_bytes(metal_allocated, metal_cache_bytes_),
+                                 metal_cache_bytes_);
+    }
+    return saturating_add_sz(metal_allocated, metal_host_footprint_bytes());
 }
 
 int64_t Engine::metal_auto_ram_experts_mib(size_t budget_bytes) const {
@@ -5026,19 +5086,22 @@ int Engine::default_stage_mib(bool lend) const {
 }
 
 std::optional<uint64_t> Engine::metal_host_avail_for_budget(size_t small_cap) const {
+    const bool elastic_uma = metal_elastic_uma_enabled();
     if (metal_pending_free_.has_pending()) {
         const uint64_t total_ram = metal_host_total_bytes();
         const uint64_t mem_lim = strata::core::memory_limit_bytes();
         const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
         const MetalVmStats post_vm = metal_vm_stats();
+        const bool use_vm = (small_cap != SIZE_MAX || elastic_uma) && mem_lim == 0;
         return metal_avail_with_pending_free_calc(
             metal_host_available(), total_ram, cap_ram, post_vm,
-            small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
+            use_vm, metal_pending_free_, elastic_uma);
     }
-    return small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    return (small_cap != SIZE_MAX || elastic_uma) ? metal_small_ram_host_avail() : metal_host_available();
 }
 
 Engine::MetalHeadroomBreakdown Engine::metal_host_headroom_breakdown() {
+    const bool elastic_uma = metal_elastic_uma_enabled();
     const size_t ext = metal_external_reserve_bytes();
     const size_t small_cap = metal_small_ram_cap();
     const size_t host_reserve =
@@ -5056,16 +5119,43 @@ Engine::MetalHeadroomBreakdown Engine::metal_host_headroom_breakdown() {
     if (eff_small_cap != SIZE_MAX) {
         const size_t metal_used = metal_current_allocated_bytes();
         const size_t host_own = metal_host_footprint_bytes();
-        const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
+        const size_t phys = elastic_uma ? metal_process_phys_footprint_bytes() : 0;
+        const size_t used_non_cache =
+            elastic_uma
+                ? metal_used_non_cache_calc(metal_used, metal_cache_bytes_, host_own, phys, /*elastic_uma=*/true)
+                : 0;
+        const size_t used =
+            elastic_uma
+                ? saturating_add_sz(used_non_cache, metal_cache_bytes_)
+                : (metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own);
+        out.phys_untracked_excess = metal_phys_untracked_excess_calc(
+            std::max(metal_used, metal_cache_bytes_), host_own, phys, elastic_uma);
         out.cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
         if (out.cap_room < out.room) {
             if (!metal_small_cap_logged_) {
-                std::fprintf(stderr,
-                             "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
-                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal + %zu MiB host used, %zu MiB headroom, "
-                             "%zu MiB host reserve)\n",
-                             eff_small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_used >> 20,
-                             host_own >> 20, out.cap_room >> 20, host_reserve >> 20);
+                const uint64_t total_ram = metal_host_total_bytes();
+                const unsigned cap_pct =
+                    (elastic_uma && total_ram > 0 && total_ram <= kMetal16GbThresholdBytes)
+                        ? unsigned(kMetalElastic16GbCapPct)
+                        : 48u;
+                if (elastic_uma) {
+                    const size_t metal_non_cache =
+                        metal_used > metal_cache_bytes_ ? metal_used - metal_cache_bytes_ : 0;
+                    std::fprintf(stderr,
+                                 "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
+                                 "%zu MiB (%u%% of %zu MiB RAM, elastic-uma; %zu MiB Metal + %zu MiB host, "
+                                 "eff_non_cache=%zu MiB, cache=%zu MiB, %zu MiB headroom, %zu MiB host reserve)\n",
+                                 eff_small_cap >> 20, cap_pct, size_t(total_ram >> 20),
+                                 metal_non_cache >> 20, host_own >> 20, used_non_cache >> 20,
+                                 metal_cache_bytes_ >> 20, out.cap_room >> 20, host_reserve >> 20);
+                } else {
+                    std::fprintf(stderr,
+                                 "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
+                                 "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal + %zu MiB host used, %zu MiB headroom, "
+                                 "%zu MiB host reserve)\n",
+                                 eff_small_cap >> 20, size_t(total_ram >> 20),
+                                 metal_used >> 20, host_own >> 20, out.cap_room >> 20, host_reserve >> 20);
+                }
                 metal_small_cap_logged_ = true;
             }
             out.room = out.cap_room;
@@ -5123,20 +5213,22 @@ bool Engine::metal_predict_partial_cache() const {
     const size_t reserve = (size_t) res_mib << 20;
     size_t avail_for_exp = free_b > reserve ? free_b - reserve : 0;
     if (opt_.metal_balanced) {
+        const bool elastic_uma = metal_elastic_uma_enabled();
         const size_t ext = metal_external_reserve_bytes();
         const size_t small_cap = metal_small_ram_cap();
         const size_t host_reserve =
             metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, /*for_runtime_mind=*/false);
         const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
-        const auto host_mem = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+        const auto host_mem = elastic_uma
+                                  ? metal_host_avail_for_budget(small_cap)
+                                  : (small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available());
         if (host_mem) {
             const size_t host_room = *host_mem > host_reserve ? size_t(*host_mem - host_reserve) : size_t(0);
             avail_for_exp = std::min(avail_for_exp, host_room);
         }
         if (eff_small_cap != SIZE_MAX) {
             const size_t metal_used = metal_current_allocated_bytes();
-            const size_t host_own = metal_host_footprint_bytes();
-            const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
+            const size_t used = metal_used_total_bytes(metal_used);
             const size_t cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
             avail_for_exp = std::min(avail_for_exp, cap_room);
         }
@@ -5497,9 +5589,7 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind,
     }
     if (eff_small_cap != SIZE_MAX) {
         const size_t metal_used = metal_current_allocated_bytes();
-        const size_t metal_non_cache = metal_used > held ? metal_used - held : 0;
-        const size_t host_own = metal_host_footprint_bytes();
-        const size_t used_non_cache = metal_non_cache > SIZE_MAX - host_own ? SIZE_MAX : metal_non_cache + host_own;
+        const size_t used_non_cache = metal_used_non_cache_bytes(metal_used, held);
         const size_t cap_target = eff_small_cap > used_non_cache ? eff_small_cap - used_non_cache : 0;
         target = std::min(target, cap_target);
     }
@@ -6250,19 +6340,18 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
     const MetalVmStats vm = metal_vm_stats();
     const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
     // A new stable plateau should not look like continuous creep from an old low-water mark.
+    const bool elastic_uma = metal_elastic_uma_enabled();
     const uint64_t prev_swap = metal_swap_prev_bytes_;
     const uint64_t prev_swapout = metal_swapout_prev_bytes_;
     if (!mid_gen && vm.valid) {
         const bool need_calm_rebaseline =
             (metal_swap_low_bytes_ < vm.swap_used_bytes) ||
             (metal_swapout_window_base_bytes_ != UINT64_MAX && metal_swapout_window_base_bytes_ < vm.swapout_bytes);
-        const bool swap_calm =
+        const bool calm_for_rebaseline =
             need_calm_rebaseline &&
-            prev_swap != UINT64_MAX && vm.swap_used_bytes <= prev_swap;
-        const bool swapout_calm =
-            prev_swapout == UINT64_MAX || vm.swapout_bytes <= prev_swapout ||
-            (vm.swapout_bytes - prev_swapout) <= kMetalSwapJumpBytes;
-        if (swap_calm && swapout_calm && eff_pressure < kMetalVmPressureCritical) {
+            metal_swapout_calm_for_rebaseline_calc(elastic_uma, vm.swapout_bytes, prev_swapout,
+                                                   vm.swap_used_bytes, prev_swap);
+        if (calm_for_rebaseline && eff_pressure < kMetalVmPressureCritical) {
             if (metal_calm_swap_samples_ == 0) {
                 metal_calm_swap_samples_ = 1;
                 metal_calm_swap_last_ms_ = now_ms;
@@ -6290,17 +6379,10 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
         metal_calm_swap_samples_ = 0;
         metal_calm_swap_last_ms_ = UINT64_MAX;
     }
-    const bool swap_growing = metal_swap_is_growing(vm, prev_swap, metal_swap_low_bytes_, prev_swapout);
-    const bool swapout_jump_severe =
-        vm.valid && prev_swapout != UINT64_MAX && vm.swapout_bytes > prev_swapout &&
-        (vm.swapout_bytes - prev_swapout) > kMetalSwapThrashBytes;
-    const bool swapout_window_severe =
-        vm.valid && metal_swapout_window_base_bytes_ != UINT64_MAX &&
-        vm.swapout_bytes > metal_swapout_window_base_bytes_ &&
-        (vm.swapout_bytes - metal_swapout_window_base_bytes_) > 2 * kMetalSwapThrashBytes;
-    const bool swapout_severe = swapout_jump_severe || swapout_window_severe;
-    const bool severe_swap_thrash =
-        swapout_severe || vm.swap_used_bytes >= metal_calm_swap_ceiling(eff_pressure);
+    const MetalSwapActivity swap_act = metal_swap_activity_calc(
+        vm, prev_swap, metal_swap_low_bytes_, prev_swapout, metal_swapout_window_base_bytes_, elastic_uma);
+    const bool swap_growing = swap_act.swap_growing;
+    const bool severe_swap_thrash = swap_act.severe_swap_thrash;
     if (!mid_gen && vm.valid) {
         metal_swap_prev_bytes_ = vm.swap_used_bytes;
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
@@ -6309,9 +6391,13 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
             metal_swapout_window_base_bytes_ = vm.swapout_bytes;
     }
     const size_t small_cap =
-        metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing, eff_pressure, severe_swap_thrash);
+        metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing, eff_pressure, severe_swap_thrash,
+                                elastic_uma);
     const size_t held = metal_cache_bytes_;
-    const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    const auto host =
+        elastic_uma
+            ? metal_host_avail_for_budget(small_cap)
+            : (small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available());
     if (!host) {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
     }
@@ -6340,6 +6426,8 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
     in.held_cache_bytes = held;
     in.metal_allocated_bytes = small_cap != SIZE_MAX ? metal_allocated : 0;
     in.host_footprint_bytes = small_cap != SIZE_MAX ? metal_host_footprint_bytes() : 0;
+    in.process_phys_footprint_bytes =
+        (elastic_uma && small_cap != SIZE_MAX) ? metal_process_phys_footprint_bytes() : 0;
     in.all_cached = all_cached();
     in.allow_grow = allow_grow;
     in.mid_gen = mid_gen;
@@ -6353,17 +6441,36 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
                          now_ms - metal_last_grow_ms_ < kMetalGrowShrinkCooldownMs;
     in.severe_swap_thrash = severe_swap_thrash;
     in.max_cache_bytes = max_cache_bytes;
+    in.elastic_uma = elastic_uma;
 
     const MetalMindResult res = metal_evaluate_mind_calc(in);
     if (res.cap_clamped && !metal_small_cap_logged_) {
-        std::fprintf(stderr,
-                     "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
-                     "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
-                     "%zu MiB max cache, %zu MiB host reserve)\n",
-                     res.eff_small_cap >> 20, size_t(total_ram >> 20),
-                     vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
-                     res.metal_non_cache_bytes >> 20, in.host_footprint_bytes >> 20, res.cap_target >> 20,
-                     res.host_reserve_bytes >> 20);
+        const unsigned cap_pct =
+            (elastic_uma && total_ram > 0 && total_ram <= kMetal16GbThresholdBytes)
+                ? unsigned(kMetalElastic16GbCapPct)
+                : 48u;
+        if (elastic_uma) {
+            const size_t eff_non_cache = metal_used_non_cache_calc(
+                in.metal_allocated_bytes, held, in.host_footprint_bytes,
+                in.process_phys_footprint_bytes, /*elastic_uma=*/true);
+            std::fprintf(stderr,
+                         "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
+                         "%zu MiB (%u%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
+                         "eff_non_cache=%zu MiB, %zu MiB max cache, %zu MiB host reserve)\n",
+                         res.eff_small_cap >> 20, cap_pct, size_t(total_ram >> 20),
+                         swap_growing ? ", elastic-uma, swap-trimmed" : ", elastic-uma",
+                         res.metal_non_cache_bytes >> 20, in.host_footprint_bytes >> 20,
+                         eff_non_cache >> 20, res.cap_target >> 20, res.host_reserve_bytes >> 20);
+        } else {
+            std::fprintf(stderr,
+                         "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
+                         "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
+                         "%zu MiB max cache, %zu MiB host reserve)\n",
+                         res.eff_small_cap >> 20, size_t(total_ram >> 20),
+                         vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
+                         res.metal_non_cache_bytes >> 20, in.host_footprint_bytes >> 20,
+                         res.cap_target >> 20, res.host_reserve_bytes >> 20);
+        }
         metal_small_cap_logged_ = true;
     }
     if (!res.next_growth_samples) metal_last_growth_sample_ms_ = UINT64_MAX;
@@ -6382,15 +6489,21 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
         metal_resize_cache(res.target_bytes);
     }
     const double elapsed_ms = ms_since(t0);
-    metal_refresh_vm_baseline(&vm);
+    // Cooldown invariant: arm shrink/grow cooldowns (and under elastic_uma, refresh VM swapout
+    // baselines) strictly when an actual cache mutation occurred; clearing stale metal_last_grow_ms_
+    // on shrink keeps metal_mind_memory() and resize_card_cache() consistent.
+    const MetalCacheCooldownUpdate cd =
+        metal_cache_cooldown_update_calc(res.action, held, metal_cache_bytes_, before_experts, cached_);
+    const bool shrunk_any = (cd == MetalCacheCooldownUpdate::ArmShrinkCooldown);
+    if (!elastic_uma || cd != MetalCacheCooldownUpdate::None) {
+        metal_refresh_vm_baseline(&vm);
+    }
     const uint64_t post_ms = metal_now_ms();
-    const bool shrunk_any = metal_cache_bytes_ < held;
-    const bool grew_any =
-        metal_cache_bytes_ > held || (res.action == MetalMindAction::Grow && cached_ > before_experts);
-    if (shrunk_any) {
+    if (cd == MetalCacheCooldownUpdate::ArmShrinkCooldown) {
         metal_last_shrink_ms_ = post_ms;
         if (mid_gen) metal_last_mid_poll_ms_ = post_ms;
-    } else if (grew_any) {
+        if (elastic_uma) metal_last_grow_ms_ = UINT64_MAX;
+    } else if (cd == MetalCacheCooldownUpdate::ArmGrowCooldown) {
         metal_last_grow_ms_ = post_ms;
     }
     if (metal_cache_bytes_ != held || cached_ != before_experts || metal_slabs_.size() != before_slabs) {
@@ -6570,13 +6683,18 @@ void Engine::metal_cover(int64_t end) {
             update_wired_pending();
             hb = query_headroom();
         }
-        metal_refresh_vm_baseline();
-        metal_last_shrink_ms_ = metal_now_ms();
+        const bool elastic_uma = metal_elastic_uma_enabled();
+        if (!elastic_uma || metal_cache_bytes_ < before_cache) {
+            metal_refresh_vm_baseline();
+            metal_last_shrink_ms_ = metal_now_ms();
+            if (elastic_uma) metal_last_grow_ms_ = UINT64_MAX;
+        }
     }
     if (hb.room < peak) {
+        const bool elastic_uma = metal_elastic_uma_enabled();
         const size_t room_before = hb.room;
-        const MetalKvGrowthReclaimPlan plan =
-            metal_kv_growth_reclaim_plan(peak, hb.vram_room, hb.avail, hb.host_reserve, hb.cap_room);
+        const MetalKvGrowthReclaimPlan plan = metal_kv_growth_reclaim_plan(
+            peak, hb.vram_room, hb.avail, hb.host_reserve, hb.cap_room, hb.phys_untracked_excess);
         const std::optional<uint64_t> pre_file_backed = metal_host_available();
         const MetalVmStats pre_vm = metal_vm_stats();
         size_t host_cache_freed = 0;
@@ -6601,6 +6719,13 @@ void Engine::metal_cover(int64_t end) {
                 pageable_free_guard.emplace(metal_pending_free_, snap);
             }
             hb = query_headroom();
+            if (elastic_uma && host_cache_freed > 0 && scratch_freed == 0 && !in_read_ && hb.room < peak) {
+                const size_t rem_freed = shrink_host_ram(peak - hb.room);
+                if (rem_freed > 0) {
+                    scratch_freed = rem_freed;
+                    hb = query_headroom();
+                }
+            }
             if (host_cache_freed > 0 && scratch_freed > 0) {
                 std::fprintf(stderr,
                              "strata-poly: balanced Metal KV growth: reclaimed %zu MiB host cache + %zu MiB engine scratch"
@@ -6695,21 +6820,39 @@ void Engine::metal_cover(int64_t end) {
         }
     }
     if (reduced && !freeze_experts_) {
-        metal_refresh_vm_baseline();
-        metal_last_shrink_ms_ = metal_now_ms();
-        if (transient_freed >= kMetalGrowthMarginBytes && cache_freed > 0) {
+        const bool elastic_uma = metal_elastic_uma_enabled();
+        const bool want_transient_refill = (transient_freed >= kMetalGrowthMarginBytes && cache_freed > 0);
+        const size_t net_wired_freed = cache_freed > net_delta ? cache_freed - net_delta : 0;
+        bool allow_transient_refill = want_transient_refill;
+        if (elastic_uma && want_transient_refill) {
+            // Sample active swapout activity BEFORE any baseline refresh so transient refill
+            // observes ongoing swapout thrash and enforces the exact NORMAL + comp <= 35% + !swap_growing guard.
+            const MetalVmStats refill_vm = metal_vm_stats();
+            const MetalSwapActivity refill_act = metal_swap_activity_calc(
+                refill_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_,
+                metal_swapout_prev_bytes_, metal_swapout_window_base_bytes_, /*elastic_uma=*/true);
+            allow_transient_refill = metal_elastic_grow_allowed_calc(
+                refill_vm, metal_host_total_bytes(), refill_act.swap_growing,
+                refill_act.severe_swap_thrash, net_wired_freed);
+        }
+        if (!elastic_uma || cache_freed > 0) {
+            metal_refresh_vm_baseline();
+            metal_last_shrink_ms_ = metal_now_ms();
+            if (elastic_uma) metal_last_grow_ms_ = UINT64_MAX;
+        }
+        if (allow_transient_refill) {
             // Refill only when a large single-buffer transient peak forced a substantial temporary
             // over-eviction; smaller sequential growths are left to request-boundary metal_mind_memory(true)
             // to avoid an immediate double SSD cache reload. Credit only net freed bytes since pre-eviction
             // so XNU counters are never over-credited.
-            const size_t net_wired_freed = cache_freed > net_delta ? cache_freed - net_delta : 0;
             const MetalPendingFreeSnapshot kv_free_snap = metal_compose_pending_free_snapshot(
                 metal_pending_free_, net_wired_freed, /*pageable_freed_bytes=*/0, cover_pre_file_backed, cover_pre_vm);
             const size_t before_refill_bytes = metal_cache_bytes_;
             const int before_refill_exp = cached_;
             try {
                 MetalPendingFreeGuard kv_free_guard(metal_pending_free_, kv_free_snap);
-                const size_t refill_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
+                const size_t refill_target = metal_compute_target_cache_bytes(
+                    /*for_runtime_mind=*/false, /*force_refill_cushion=*/elastic_uma);
                 if (refill_target > metal_cache_bytes_) {
                     metal_resize_cache(refill_target);
                 }
@@ -6718,6 +6861,7 @@ void Engine::metal_cover(int64_t end) {
             }
             if (metal_cache_bytes_ > before_refill_bytes || cached_ > before_refill_exp) {
                 metal_refresh_vm_baseline();
+                if (elastic_uma) metal_last_grow_ms_ = metal_now_ms();
             }
         }
     }
@@ -8017,8 +8161,12 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
                     update_wired_pending();
                     hb = query_headroom();
                 }
-                metal_refresh_vm_baseline();
-                metal_last_shrink_ms_ = metal_now_ms();
+                const bool elastic_uma = metal_elastic_uma_enabled();
+                if (!elastic_uma || metal_cache_bytes_ < before_cache) {
+                    metal_refresh_vm_baseline();
+                    metal_last_shrink_ms_ = metal_now_ms();
+                    if (elastic_uma) metal_last_grow_ms_ = UINT64_MAX;
+                }
             }
             wired_free_guard.reset();
             kv_free_guard.reset();
@@ -11854,7 +12002,11 @@ void Engine::drop_uma_uploaded_pages(bool include_cached_experts) {
 
 std::optional<uint64_t> Engine::effective_host_avail_bytes() const {
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_balanced && metal_small_ram_cap() != SIZE_MAX) return metal_small_ram_host_avail();
+    const bool elastic_uma = metal_elastic_uma_enabled();
+    if (opt_.metal_balanced &&
+        ((elastic_uma && strata::core::memory_limit_bytes() == 0) || metal_small_ram_cap() != SIZE_MAX)) {
+        return metal_small_ram_host_avail();
+    }
     return metal_host_available();
 #else
     return strata::core::available_host_bytes();
@@ -13327,8 +13479,7 @@ void Engine::fill_expert_cache() {
                 const size_t planned_pool = metal_planned_pool_bytes();
                 if (planned_pool > 0) {
                     const size_t metal_used = metal_current_allocated_bytes();
-                    const size_t host_own = metal_host_footprint_bytes();
-                    const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
+                    const size_t used = metal_used_total_bytes(metal_used);
                     const size_t total_used = used > SIZE_MAX - planned_pool ? SIZE_MAX : used + planned_pool;
                     const size_t cap_after_pool = eff_small_cap > total_used ? eff_small_cap - total_used : 0;
                     metal_cap = std::min(metal_cap, cap_after_pool);
@@ -14216,8 +14367,7 @@ void Engine::ensure_stage() {
                 if (small_cap != SIZE_MAX) {
                     const size_t ext_res = metal_external_reserve_bytes();
                     const size_t eff_small = metal_effective_small_cap(small_cap, ext_res);
-                    const size_t host_own = metal_host_footprint_bytes();
-                    const size_t used = cur > SIZE_MAX - host_own ? SIZE_MAX : cur + host_own;
+                    const size_t used = metal_used_total_bytes(cur);
                     const size_t projected = used > SIZE_MAX - need ? SIZE_MAX : used + need;
                     if (projected > eff_small) {
                         excess = std::max(excess, projected - eff_small);
@@ -14684,6 +14834,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
     };
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && (!metal_slabs_.empty() || !exp_)) {
+        const bool elastic_uma = metal_elastic_uma_enabled();
         const size_t old_ext = metal_external_reserve_bytes();
         opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
         const size_t new_ext = metal_external_reserve_bytes();
@@ -14700,11 +14851,42 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         size_t new_target = 0;
         int before_exp = cached_;
         size_t before_slabs = metal_slabs_.size();
+        MetalMindAction planned_action = MetalMindAction::None;
+        const char* resize_reason = "vram-resize";
+        bool resize_swap_growing = false;
+        bool resize_cap_clamped = false;
         Clock::time_point t0{};
         {
             std::optional<MetalPendingFreeGuard> ext_free_guard;
-            if (old_ext > new_ext && vision_return && is_small) {
-                const MetalVmStats pre_vm = metal_vm_stats();
+            MetalVmStats pre_vm{};
+            MetalSwapActivity swap_act{};
+            const uint64_t total_ram = elastic_uma ? metal_host_total_bytes() : 0;
+            if (elastic_uma) {
+                pre_vm = metal_vm_stats();
+                swap_act = metal_swap_activity_calc(
+                    pre_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_,
+                    metal_swapout_prev_bytes_, metal_swapout_window_base_bytes_, /*elastic_uma=*/true);
+                resize_swap_growing = swap_act.swap_growing;
+                if (old_ext > new_ext && vision_return) {
+                    const uint32_t eff_p = metal_effective_pressure(pre_vm.pressure_level, pre_vm.valid);
+                    skip_cushion = metal_elastic_vision_skip_cushion_calc(
+                        old_ext, new_ext, is_small, vision_return, pre_vm.valid,
+                        eff_p, pre_vm.swap_used_bytes, /*elastic_uma=*/true,
+                        swap_act.swap_growing, pre_vm.compressor_bytes, total_ram);
+                    returned_ext = metal_elastic_vision_return_bytes_calc(
+                        old_ext, new_ext, is_small, vision_return, pre_vm.valid,
+                        eff_p, pre_vm.swap_used_bytes,
+                        has_pre && saved_pre.valid, saved_pre.wired_bytes, pre_vm.wired_bytes,
+                        /*elastic_uma=*/true, swap_act.swap_growing, pre_vm.compressor_bytes, total_ram);
+                    if (returned_ext > 0) {
+                        const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+                            metal_pending_free_, returned_ext, /*pageable_freed_bytes=*/0,
+                            metal_host_available(), pre_vm);
+                        if (snap.has_pending()) ext_free_guard.emplace(metal_pending_free_, snap);
+                    }
+                }
+            } else if (old_ext > new_ext && vision_return && is_small) {
+                pre_vm = metal_vm_stats();
                 skip_cushion = metal_elastic_vision_skip_cushion_calc(
                     old_ext, new_ext, is_small, vision_return, pre_vm.valid,
                     pre_vm.pressure_level, pre_vm.swap_used_bytes);
@@ -14719,16 +14901,49 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
                     if (snap.has_pending()) ext_free_guard.emplace(metal_pending_free_, snap);
                 }
             }
-            new_target = metal_compute_target_cache_bytes(
-                /*for_runtime_mind=*/false, /*force_refill_cushion=*/false,
+            const size_t raw_target = metal_compute_target_cache_bytes(
+                /*for_runtime_mind=*/false, /*force_refill_cushion=*/elastic_uma,
                 /*skip_refill_cushion=*/skip_cushion);
+            size_t elastic_cap_target = SIZE_MAX;
+            if (elastic_uma) {
+                const uint32_t eff_p = metal_effective_pressure(pre_vm.pressure_level, pre_vm.valid);
+                const size_t trimmed_small_cap = metal_small_ram_cap_for(
+                    total_ram, pre_vm.swap_used_bytes, swap_act.swap_growing, eff_p,
+                    swap_act.severe_swap_thrash, /*elastic_uma=*/true);
+                if (trimmed_small_cap != SIZE_MAX) {
+                    const size_t eff_trimmed_cap = metal_effective_small_cap(trimmed_small_cap, new_ext);
+                    const size_t used_non_cache =
+                        metal_used_non_cache_bytes(metal_current_allocated_bytes(), held);
+                    elastic_cap_target =
+                        eff_trimmed_cap > used_non_cache ? eff_trimmed_cap - used_non_cache : 0;
+                }
+            }
+            MetalResizeCacheActionInput ract_in{};
+            ract_in.old_ext_bytes = old_ext;
+            ract_in.new_ext_bytes = new_ext;
+            ract_in.vision_return = vision_return;
+            ract_in.elastic_uma = elastic_uma;
+            ract_in.total_ram_bytes = total_ram;
+            ract_in.vm = pre_vm;
+            ract_in.swap_growing = swap_act.swap_growing;
+            ract_in.severe_swap_thrash = swap_act.severe_swap_thrash;
+            ract_in.returned_ext_bytes = returned_ext;
+            ract_in.held_cache_bytes = held;
+            ract_in.raw_target_bytes = raw_target;
+            ract_in.elastic_cap_target_bytes = elastic_cap_target;
+            ract_in.cache_limit_bytes = metal_cache_limit_;
+            const MetalResizeCacheActionResult ract = metal_evaluate_resize_cache_action_calc(ract_in);
+            planned_action = ract.action;
+            new_target = ract.target_bytes;
+            resize_reason = ract.reason;
+            resize_cap_clamped = ract.cap_clamped;
             t0 = Clock::now();
             before_exp = cached_;
             before_slabs = metal_slabs_.size();
-            if (new_target < held) metal_shrink_cache(new_target);
-            else if (new_target > held) metal_grow_cache(new_target);
+            if (planned_action == MetalMindAction::Shrink) metal_shrink_cache(new_target);
+            else if (planned_action == MetalMindAction::Grow) metal_grow_cache(new_target);
         }
-        if (new_ext > old_ext && is_small) {
+        if (new_ext > old_ext && (is_small || elastic_uma)) {
             const MetalVmStats post_shrink = metal_vm_stats();
             if (post_shrink.valid) {
                 metal_pre_vision_vm_ = post_shrink;
@@ -14736,22 +14951,46 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
             }
         }
         const double elapsed_ms = ms_since(t0);
-        metal_refresh_vm_baseline();
-        const uint64_t post_ms = metal_now_ms();
-        if (metal_cache_bytes_ < held) metal_last_shrink_ms_ = post_ms;
-        else if (metal_cache_bytes_ > held) metal_last_grow_ms_ = post_ms;
+        if (!elastic_uma) {
+            metal_refresh_vm_baseline();
+            const uint64_t post_ms = metal_now_ms();
+            if (metal_cache_bytes_ < held) metal_last_shrink_ms_ = post_ms;
+            else if (metal_cache_bytes_ > held) metal_last_grow_ms_ = post_ms;
+        } else {
+            // Cooldown invariant: under STRATA_METAL_ELASTIC_UMA=1, arm shrink/grow cooldowns and
+            // refresh VM swapout baselines ONLY when an actual cache mutation occurred (never on a
+            // no-op or a pressure/compressor/swap-thrash regrowth pause, so active swapout tracking
+            // stays intact and the 45s kMetalGrowShrinkCooldownMs shrink suppression is not armed).
+            const MetalCacheCooldownUpdate cd = metal_cache_cooldown_update_calc(
+                planned_action, held, metal_cache_bytes_, before_exp, cached_);
+            if (cd != MetalCacheCooldownUpdate::None) {
+                metal_refresh_vm_baseline();
+                const uint64_t post_ms = metal_now_ms();
+                if (cd == MetalCacheCooldownUpdate::ArmShrinkCooldown) {
+                    metal_last_shrink_ms_ = post_ms;
+                    metal_last_grow_ms_ = UINT64_MAX;
+                } else if (cd == MetalCacheCooldownUpdate::ArmGrowCooldown) {
+                    metal_last_grow_ms_ = post_ms;
+                }
+            }
+        }
         if (metal_cache_bytes_ != held || cached_ != before_exp || metal_slabs_.size() != before_slabs) {
             const MetalVmStats vm = metal_vm_stats();
             const uint32_t eff_p = metal_effective_pressure(vm.pressure_level, vm.valid);
-            const auto host = metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+            const auto host =
+                elastic_uma
+                    ? metal_host_avail_for_budget(metal_small_ram_cap())
+                    : (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available());
             const char* kind = metal_cache_bytes_ < held ? "shrink" : "grow";
             std::fprintf(stderr,
                          "strata-poly: Metal cache %s %d -> %d experts (%zu -> %zu slabs, %.2f GiB) in %.1f ms "
-                         "[reason=vram-resize avail=%llu swap=%llu swap_grow=0 pressure=%u held=%zu target=%zu cap_clamped=0]\n",
+                         "[reason=%s avail=%llu swap=%llu swap_grow=%d pressure=%u held=%zu target=%zu cap_clamped=%d]\n",
                          kind, before_exp, cached_, before_slabs, metal_slabs_.size(), cached_gib(), elapsed_ms,
+                         resize_reason,
                          (unsigned long long) (host ? (*host >> 20) : 0ULL),
                          (unsigned long long) (vm.swap_used_bytes >> 20),
-                         eff_p, held >> 20, new_target >> 20);
+                         resize_swap_growing ? 1 : 0, eff_p, held >> 20, new_target >> 20,
+                         resize_cap_clamped ? 1 : 0);
         }
         fit_metal_stage();
         if (!metal_stage_temp_released_) ensure_stage();
@@ -16222,10 +16461,12 @@ void Engine::end_read(bool allow_refill) {
             const size_t after_alloc = metal_current_allocated_bytes();
             const size_t freed_prompt = before_alloc > after_alloc ? before_alloc - after_alloc : 0;
             if (freed_prompt >= kMetalEndReadMinFreedBytes || shrunk_trigger) {
+                const bool elastic_uma = metal_elastic_uma_enabled();
                 MetalVmStats post_vm = metal_vm_stats();
                 uint32_t post_pressure = metal_effective_pressure(post_vm.pressure_level, post_vm.valid);
                 bool swap_growing = metal_swap_is_growing_calc(
-                    post_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_window_base_bytes_);
+                    post_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_window_base_bytes_,
+                    elastic_uma);
                 const bool swap_reclaim = metal_end_read_swap_reclaim_enabled();
                 bool settled_from_critical = false;
                 if (swap_reclaim && freed_prompt >= kMetalEndReadSwapReclaimMinFreedBytes &&
@@ -16239,25 +16480,31 @@ void Engine::end_read(bool allow_refill) {
                         const MetalVmStats poll_vm = metal_vm_stats();
                         const uint32_t poll_pressure =
                             metal_effective_pressure(poll_vm.pressure_level, poll_vm.valid);
-                        if (poll_vm.valid && metal_pressure_is_non_critical(poll_pressure)) {
+                        const bool settled_ok = elastic_uma
+                                                    ? (poll_pressure == kMetalVmPressureNormal)
+                                                    : metal_pressure_is_non_critical(poll_pressure);
+                        if (poll_vm.valid && settled_ok) {
                             post_vm = poll_vm;
                             post_pressure = poll_pressure;
                             settled_from_critical = true;
                             swap_growing = metal_swap_is_growing_calc(
                                 post_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_,
-                                metal_swapout_window_base_bytes_);
+                                metal_swapout_window_base_bytes_, elastic_uma);
                             break;
                         }
                     }
                 }
                 const bool needs_swap_reclaim = swap_growing || settled_from_critical;
+                const bool settled_pressure_ok = elastic_uma
+                                                     ? (post_pressure == kMetalVmPressureNormal)
+                                                     : metal_pressure_is_non_critical(post_pressure);
                 const bool can_attempt_reclaim =
                     post_pressure < kMetalVmPressureCritical &&
                     (!needs_swap_reclaim ||
                      (swap_reclaim && post_vm.valid &&
-                      (!settled_from_critical || metal_pressure_is_non_critical(post_pressure)) &&
+                      (!settled_from_critical || settled_pressure_ok) &&
                       freed_prompt >= kMetalEndReadSwapReclaimMinFreedBytes &&
-                      post_vm.swap_used_bytes < metal_calm_swap_ceiling(post_pressure)));
+                      (elastic_uma || post_vm.swap_used_bytes < metal_calm_swap_ceiling(post_pressure))));
                 if (can_attempt_reclaim) {
                     const MetalPendingFreeSnapshot end_free_snap = metal_compose_pending_free_snapshot(
                         metal_pending_free_, freed_prompt, /*pageable_freed_bytes=*/0, pre_file_backed, pre_vm);
@@ -16281,9 +16528,31 @@ void Engine::end_read(bool allow_refill) {
                             pre_file_backed &&
                             (*pre_file_backed < host_reserve) &&
                             (held < host_reserve - *pre_file_backed);
-                        const bool force_cushion = (held == 0 || pre_below_reserve);
-                        const size_t raw_target =
+                        const bool force_cushion = elastic_uma || held == 0 || pre_below_reserve;
+                        size_t raw_target =
                             metal_compute_target_cache_bytes(/*for_runtime_mind=*/false, force_cushion);
+                        if (elastic_uma && swap_growing) {
+                            const bool end_swap_severe =
+                                post_vm.valid && metal_swapout_window_base_bytes_ != UINT64_MAX &&
+                                post_vm.swapout_bytes > metal_swapout_window_base_bytes_ &&
+                                (post_vm.swapout_bytes - metal_swapout_window_base_bytes_) >
+                                    2 * kMetalSwapThrashBytes;
+                            const size_t trimmed_small_cap = metal_small_ram_cap_for(
+                                metal_host_total_bytes(), post_vm.swap_used_bytes, /*swap_growing=*/true,
+                                post_pressure, end_swap_severe, /*elastic_uma=*/true);
+                            if (trimmed_small_cap != SIZE_MAX) {
+                                const size_t eff_trimmed_cap = metal_effective_small_cap(
+                                    trimmed_small_cap, metal_external_reserve_bytes());
+                                const size_t used_non_cache =
+                                    metal_used_non_cache_bytes(metal_current_allocated_bytes(), held);
+                                const size_t trimmed_cap_target =
+                                    eff_trimmed_cap > used_non_cache ? eff_trimmed_cap - used_non_cache : 0;
+                                const size_t cushioned_trimmed_target = metal_apply_refill_cushion_calc(
+                                    trimmed_cap_target, held, metal_cache_limit_,
+                                    /*force_refill_cushion=*/true, /*skip_refill_cushion=*/false);
+                                raw_target = std::min(raw_target, cushioned_trimmed_target);
+                            }
+                        }
                         MetalEndReadReclaimInput rin{};
                         rin.allow_refill = allow_refill;
                         rin.held_cache_bytes = held;
@@ -16299,6 +16568,9 @@ void Engine::end_read(bool allow_refill) {
                         rin.vm_valid = post_vm.valid;
                         rin.swap_used_bytes = post_vm.swap_used_bytes;
                         rin.settled_from_critical = settled_from_critical;
+                        rin.elastic_uma = elastic_uma;
+                        rin.compressor_bytes = post_vm.compressor_bytes;
+                        rin.total_ram_bytes = metal_host_total_bytes();
                         const MetalEndReadReclaimResult rres = metal_evaluate_end_read_reclaim_calc(rin);
                         if (rres.should_grow) {
                             target_used = rres.target_bytes;
@@ -18981,6 +19253,11 @@ void Engine::load(const Options& o) {
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s flash=%s mm=%s\n",
                  opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
                  kv_fmt_name(opt_.kv_format), flash_be, mm_be);
+    if (opt_.metal_balanced && metal_elastic_uma_enabled()) {
+        std::fprintf(stderr,
+                     "strata-poly: balanced Metal elastic UMA enabled (STRATA_METAL_ELASTIC_UMA=1): "
+                     "decoupling static swap, active swapout/wired/compressor/critical gated\n");
+    }
     metal_whole_chunk_ = 0;
     if (const char* v = std::getenv("STRATA_METAL_WHOLE_CHUNK"); v && *v) {
         errno = 0;
@@ -25831,16 +26108,18 @@ void Engine::rekeep() {
     // Thread affinity: rekeep()/pool_reseed() run on the single engine thread (same thread as main.cpp's
     // mind_vram() in Session::run() and serve()), so reading metal_swap_{prev,low}_bytes_ and
     // metal_swapout_prev_bytes_ is race-free; never mutate them here so metal_mind_memory()'s baseline stays untouched.
+    const bool elastic_uma = metal_elastic_uma_enabled();
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
     const size_t avail =
-        (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
+        (size_t) ((elastic_uma || metal_small_ram_cap() != SIZE_MAX) ? metal_small_ram_host_avail()
+                                                                     : metal_host_available())
             .value_or(0);
     const char* deny_reason = nullptr;
     const bool in_place_only = pool_uncached_ && metal_pool_reseed_inplace_enabled();
     if (!metal_pool_reseed_allowed(/*rekeep_backed_off=*/false, avail, host_min_free_bytes_, total_ram, vm,
                                    metal_swap_prev_bytes_, metal_swap_low_bytes_, &deny_reason,
-                                   metal_swapout_prev_bytes_, in_place_only)) {
+                                   metal_swapout_prev_bytes_, in_place_only, elastic_uma)) {
         rekeep_backed_off_ = true;
         rekeep_backoff_reason_ = deny_reason;
         shrink_host_ram();
@@ -26224,10 +26503,12 @@ void Engine::pool_reseed() {
     rekeep_backed_off_ = false;
     rekeep_backoff_reason_ = nullptr;
 #if defined(STRATA_GPU_METAL)
+    const bool elastic_uma = metal_elastic_uma_enabled();
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
     const size_t avail =
-        (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
+        (size_t) ((elastic_uma || metal_small_ram_cap() != SIZE_MAX) ? metal_small_ram_host_avail()
+                                                                     : metal_host_available())
             .value_or(0);
     const char* skip_reason = nullptr;
     const bool in_place = metal_pool_reseed_inplace_enabled();
@@ -26239,7 +26520,7 @@ void Engine::pool_reseed() {
         backed_off && !(in_place && backed_off_reason && std::strcmp(backed_off_reason, "swap-growing") == 0);
     const bool allowed = metal_pool_reseed_allowed(eff_backed_off, avail, host_min_free_bytes_, total_ram, vm,
                                                    metal_swap_prev_bytes_, metal_swap_low_bytes_, &skip_reason,
-                                                   metal_swapout_prev_bytes_, in_place);
+                                                   metal_swapout_prev_bytes_, in_place, elastic_uma);
     if (!allowed) {
         ++pool_reseed_skips_;
         std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
