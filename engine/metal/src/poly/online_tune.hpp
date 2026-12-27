@@ -27,6 +27,8 @@ public:
 
     bool warmed_up() const noexcept;
     int winner() const noexcept;
+    /// Capture-safe, zero-mutation arm query (safe inside gpu::stream_capturing(s)).
+    int steady_arm() const noexcept { return warmed_up() ? winner() : 0; }
     int samples(int arm) const noexcept;
     double ema(int arm) const noexcept;
     int backoff() const noexcept;

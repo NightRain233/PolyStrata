@@ -28805,6 +28805,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_M3_OPS_OPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 290,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Exploratory opt-in pure Metal 3 (MSL 3.1) cross-generation ops optimization (TK=64 vectorized deq32 fused quantized GEMM, Metal 3 Split-K dense GEMM, non-Apple10 decode/verify MMA256_32/mulr16/dedup256/q568_k1/QSA/DF2 MMA generalization; excludes Apple11 and IQ3_MMA); values: 0/off (default), 1/direct, 2/bandit/auto. Requires --metal-optimize; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back completely.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_M41_FP8",
    "backends": [
     "metal"

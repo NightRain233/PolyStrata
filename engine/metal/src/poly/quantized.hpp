@@ -69,6 +69,36 @@ void set_mm_backend_for_test(int mode) noexcept;
 bool metal_m3_bf16_f16_enabled() noexcept;
 /// Test override: -1 = env, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
 void set_metal_m3_bf16_f16_for_test(int mode) noexcept;
+/// Opt-in pure Metal 3 (MSL 3.1) cross-generation ops optimization switch (STRATA_METAL_M3_OPS_OPT, default OFF):
+/// Off = 0 (byte-identical baseline), Direct = 1 (direct dispatch), Bandit = 2 (online two-way bandit on heavy ops).
+/// Always returns Off when !gpu::metal::optimize(), !metal_autotune_enabled(), or hw_topo().is_apple11.
+enum class MetalM3OpsMode : int { Off = 0, Direct = 1, Bandit = 2 };
+MetalM3OpsMode parse_m3_ops_opt_str(const char* raw) noexcept;
+MetalM3OpsMode metal_m3_ops_opt_mode() noexcept;
+bool metal_m3_ops_opt_enabled() noexcept;
+/// Test override: -1 = env, 0 = Off, 1 = Direct, 2 = Bandit.
+void set_metal_m3_ops_opt_for_test(int mode) noexcept;
+/// Reset in-memory Metal 3 online bandit tables (for repeatable unit tests).
+void reset_m3_ops_bandits_for_test() noexcept;
+/// Focused test hooks for Metal 3 TK=64 fused quantized GEMM and Metal 3 Split-K dense GEMM:
+/// -1 = follow STRATA_METAL_M3_OPS_OPT, 0 = force off (baseline), 1/2 = force on.
+void set_m3_mm_tk64_for_test(int mode) noexcept;
+/// mode: -1 = follow STRATA_METAL_M3_OPS_OPT, 0 = force baseline (ks=1), 1 = force Metal 3 Split-K (auto/forced).
+/// Optional force_ks in {2,4,8} and force_tile in {1=64x32, 2=32x64, 3=64x64} allow exact test/sweep control.
+void set_m3_gemm_sk_for_test(int mode, int force_ks = 0, int force_tile = 0) noexcept;
+/// Choose Metal 3 Split-K factor in {0, 2, 4, 8} and tile (sk_tm, sk_tn) for poly_gemm_m3_*_sk_*.
+int metal_m3_gemm_choose_sk(int m, int n, int k, int gpu_cores, int& sk_tm, int& sk_tn) noexcept;
+/// Read-only diagnostic for SplitKStore device allocation capacity.
+size_t splitk_store_cap_bytes() noexcept;
+/// Self-test verifying SplitKStore OOM/null-lease accounting and cross-stream contention/sync invariants.
+bool splitk_store_lease_safety_selftest(void* s1, void* s2) noexcept;
+/// Pure policy inspection hooks for synthetic-topology & bandit unit tests (mirror live dispatch predicates).
+int metal_mma256_nt_for_test(int type, int rows, uint32_t total_no, int ni);
+const char* metal_mulr_q8_kernel_for_test(int rows, uint32_t no, int ni);
+bool metal_m3_q8_k4_fast1_allowed_for_test() noexcept;
+uint64_t m3_mm_bandit_key_u64_for_test(int type, int64_t rows, int64_t nr, int64_t nc,
+                                       bool has_bounds, bool has_from, int n) noexcept;
+size_t m3_mm_bandit_slot_count_for_test() noexcept;
 /// Concatenated MSL 3.1 source for poly_mm_m3 (block_source() + mm_m3.metal), for runtime dispatch and compile gates.
 const std::string& mm_m3_source();
 /// Mmq::quantize() keeps rows of `cols` values in fp16 and Mmq::mul() multiplies them on the matrix units (mm.metal

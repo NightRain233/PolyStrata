@@ -4607,7 +4607,8 @@ struct DFlash2Drafter::Impl {
             const auto& topo = metal_detail::hw_topo();
             kname = metal_detail::df2_gemm_q8_kernel_name(
                 topo, topo.host_ram_bytes, df2_mma_env, metal_detail::metal_autotune_enabled(),
-                gpu::metal::optimize(), ncols, n_in, total_rows, all_mult8, &rows_per_tg, &threads);
+                gpu::metal::optimize(), ncols, n_in, total_rows, all_mult8, &rows_per_tg, &threads,
+                metal_detail::metal_m3_ops_opt_enabled());
         } else if (fmt == WeightQuant::kQ4_0 && df2_q4_fast && gpu::metal::optimize() && (n_in & 31) == 0) {
             if (ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0) {
                 bool all_mult8 = true;
@@ -11192,7 +11193,8 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
 
 const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune,
                                     bool optimize, int ncols, int n_in, int total_rows, bool all_mult8,
-                                    uint32_t* rows_per_tg_out, uint32_t* threads_out) noexcept {
+                                    uint32_t* rows_per_tg_out, uint32_t* threads_out,
+                                    bool m3_ops_opt) noexcept {
     auto emit = [&](const char* name, uint32_t rows_per_tg, uint32_t threads) noexcept {
         if (rows_per_tg_out) *rows_per_tg_out = rows_per_tg;
         if (threads_out) *threads_out = threads;
@@ -11202,11 +11204,17 @@ const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes,
     if (!optimize || (n_in & 31) != 0) return emit("df2_gemm_q8", 4u, 128u);
     const bool a10_g17 = is_apple10_gen17(topo);
     const bool a9_base = is_apple9_base_tier(topo);
-    const bool df2_mma = (env >= 0) ? (env != 0) : (autotune && (a10_g17 || a9_base));
+    const bool m3_non_a10 = m3_ops_opt && autotune && !topo.is_apple10 && !topo.is_apple11 &&
+                            topo.gpu_gen >= 13 && topo.gpu_cores >= 7;
+    const bool df2_mma = (env >= 0) ? (env != 0) : (autotune && (a10_g17 || a9_base || m3_non_a10));
     if (df2_mma && ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0 && all_mult8) {
         if (topo.is_apple10) {
             // Apple10 keeps mma64 >= 8192 only, avoiding mma32's 32B/row strided cache-line bottleneck.
             if (total_rows >= 8192) return emit("df2_gemm_q8_mma64", 64u, 128u);
+        } else if (m3_non_a10) {
+            const int mma64_min = std::max(2048, topo.gpu_cores * 64);
+            if (total_rows >= mma64_min) return emit("df2_gemm_q8_mma64", 64u, 128u);
+            if (total_rows >= 512) return emit("df2_gemm_q8_mma32", 32u, 128u);
         } else {
             // Apple9 base tier (gen 15/16, >= 8 cores): mma64 >= 4096, mma32 for 512..4095 vs scalar _2.
             if (total_rows >= 4096) return emit("df2_gemm_q8_mma64", 64u, 128u);

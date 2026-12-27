@@ -87,11 +87,13 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
                           float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
                           const char* kname, void* stream);
 
-/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (verified Apple9 + Apple10 tiers).
+/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (verified Apple9 + Apple10 tiers,
+/// plus optional pure MSL 3.1 Apple7/8/9 generalization when m3_ops_opt == true).
 const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune,
                                     bool optimize, int ncols, int n_in, int total_rows, bool all_mult8,
                                     uint32_t* rows_per_tg_out = nullptr,
-                                    uint32_t* threads_out = nullptr) noexcept;
+                                    uint32_t* threads_out = nullptr,
+                                    bool m3_ops_opt = false) noexcept;
 
 /// Opt-in Apple10 solo attention MPP and fast Tree16 selector toggles & test overrides (ALL default OFF = 0).
 const std::string& df2_attn_mpp_source();
