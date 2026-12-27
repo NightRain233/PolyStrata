@@ -35,6 +35,7 @@
 #include "win_read_ahead.hpp"
 #include "vmm_big_pool.hpp"
 #include "vram_kv_fallback.hpp"
+#include "vram_midgen_poll.hpp"
 #include "vram_physical.hpp"
 #include "wddm_runtime_floor.hpp"
 
@@ -3584,6 +3585,11 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
     snap.pending_dxgi_reclaim_bytes = dxgi_reclaim_.observe(snap.dxgi_valid, snap.dxgi_usage_bytes);
     snap.engine_used_bytes = engine_vram_used_bytes(&snap);
     vram_limiter_.record_poll(now_ms, cur_kv_step, snap);
+    vram_last_actual_poll_ms_ = now_ms;
+    vram_last_poll_free_bytes_ = snap.cuda_free_bytes;
+    vram_last_poll_kv_mapped_bytes_ = total_kv_mapped_bytes();
+    vram_last_poll_kv_step_bytes_ = cur_kv_step;
+    vram_last_poll_ledger_bytes_ = engine_ledger_vram_bytes();
     return snap;
 }
 
@@ -9745,7 +9751,7 @@ void Engine::demote_kv(bool force) {
     // would give the VRAM back to nobody.  The cut changes the card's free VRAM by gigabytes: poll now.
     const bool should_refill = freed > 0 || experts_shrunk_in_fallback || has_pending_unlent_cuts;
     if (should_refill)
-        for (Engine* e = this; e; e = e->next_.get()) e->vram_limiter_.reset();
+        for (Engine* e = this; e; e = e->next_.get()) e->reset_vram_poll_state();
     if (should_refill) mind_vram();
     if (should_refill && cached_experts() == had)
         for (Engine* e = this; e; e = e->next_.get()) e->grow_from_pool();
@@ -9882,7 +9888,7 @@ size_t Engine::trim_kv(int64_t end) {
     for (Engine* e = this; e; e = e->next_.get()) {
         const size_t f = e->trim_card_kv(end);
         freed += f;
-        if (f > 0) e->vram_limiter_.reset();
+        if (f > 0) e->reset_vram_poll_state();
         if (f > 0 && e->split_ && e->split_elastic_ && e->exp_ && !e->freeze_experts_ && !e->swaps_in_flight()) {
             OnCard here(e->device_, e->split_);
             e->grow_cache(f, /*later=*/false);
@@ -14918,7 +14924,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
                                     wddm_claim_budget_b_ = 0;
                                     wddm_claim_budget_ms_ = 0;
                                 }
-                                vram_limiter_.reset();
+                                reset_vram_poll_state();
                             }
                             refresh_pool_budget();
                             return;
@@ -14947,7 +14953,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
                         reserve_mib_ = new_reserve_mib;
                         if (changed) {
                             reset_wddm_state_after_resize();
-                            vram_limiter_.reset();
+                            reset_vram_poll_state();
                         }
                         refresh_pool_budget();
                         return;
@@ -14964,7 +14970,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
                         opt_.vram_reserve_mib = asked_mib;
                         reserve_mib_ = new_reserve_mib;
                         reset_wddm_state_after_resize();
-                        vram_limiter_.reset();
+                        reset_vram_poll_state();
                         if (vmm_ || slab_experts_enabled()) {
                             size_t extra_room = avail - effective_reserve;
                             if (max_vram_bytes > 0) {
@@ -15101,6 +15107,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         refresh_stage_uncached();
         start_swaps();
         if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
+        invalidate_midgen_vram_poll_cache();
         return;
     }
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
@@ -15196,7 +15203,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
             size_t rel = 0;
             vpool_release((size_t) std::min<uint64_t>(plan.release_bytes, (uint64_t) SIZE_MAX), &rel);
             dxgi_reclaim_.note_reclaim(pre_unmap_snap.dxgi_valid, pre_unmap_snap.dxgi_usage_bytes, rel);
-            if (rel > 0) vram_limiter_.reset();
+            if (rel > 0) reset_vram_poll_state();
             if (wddm_cliff_cap_ == 0) {
                 wddm_claim_budget_b_ = 0;
                 wddm_claim_budget_ms_ = 0;
@@ -15216,7 +15223,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
                 claimed = vpool_bytes() - before_bytes;
             }
             dxgi_reclaim_.note_alloc(claimed);
-            if (claimed > 0) vram_limiter_.reset();
+            if (claimed > 0) reset_vram_poll_state();
         }
     }
     if (stage_decode_lent_) restore_stage_from_decode();
@@ -15300,6 +15307,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
 #else
     fill_expert_cache();
 #endif
+    invalidate_midgen_vram_poll_cache();
     trim_stage();
 #if defined(STRATA_GPU_METAL)
     fit_metal_stage();
@@ -15405,24 +15413,83 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
     // Fast path for mid-generation checks (Engine::run / Engine::step): skip while transient prompt
     // buffers are mapped (take_prompt() manages its own quarter-reserve margin and lend_prompt() gives
     // them back after prefill), and rate-limit before touching OnCard, kv_step_bytes, or cudaMemGetInfo.
+    int64_t mid_now_ms = -1;
     if (mid_gen || !allow_grow) {
         if (prompt_lends_ && !all_cached() && (!prompt_lent_ || (work_map_.base && !work_lent_))) return false;
         constexpr int64_t kMidGenVramPollIntervalMs = 500;
-        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        mid_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (vram_last_mid_poll_ms_ >= 0 && now_ms >= vram_last_mid_poll_ms_ &&
-            (now_ms - vram_last_mid_poll_ms_) < kMidGenVramPollIntervalMs) {
+        if (vram_last_mid_poll_ms_ >= 0 && mid_now_ms >= vram_last_mid_poll_ms_ &&
+            (mid_now_ms - vram_last_mid_poll_ms_) < kMidGenVramPollIntervalMs) {
             return false;
         }
-        vram_last_mid_poll_ms_ = now_ms;
+        vram_last_mid_poll_ms_ = mid_now_ms;
     }
-    OnCard here(device_, split_);
+#if !defined(STRATA_GPU_METAL)
+#ifdef _WIN32
+    constexpr bool kIsWindows = true;
+#else
+    constexpr bool kIsWindows = false;
+#endif
+    const bool is_wddm_env = [&]() noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__)
+        if (cuda_detail::cuda_hw_topo(device_).is_wddm) return true;
+#elif defined(__linux__)
+        static const bool kWsl2Dxg = (::access("/dev/dxg", F_OK) == 0);
+        if (kWsl2Dxg) return true;
+#endif
+        return kIsWindows;
+    }();
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    const bool is_uma = is_hip_igpu(device_);
+#else
+    constexpr bool is_uma = false;
+#endif
+#endif
     if (!vmm_ && !slab_experts_enabled()) {   // monolithic cache refills; slab mode shares unified shrink+grow below
+        const int64_t now_ms = mid_now_ms >= 0
+                                   ? mid_now_ms
+                                   : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count();
+        const size_t cur_kv_mapped = total_kv_mapped_bytes();
+        const uint64_t cur_ledger = engine_ledger_vram_bytes();
+#if !defined(STRATA_GPU_METAL)
+        {
+            MidGenVramPollInput skip_in{};
+            skip_in.mid_gen = mid_gen;
+            skip_in.allow_grow = allow_grow;
+            skip_in.is_windows = kIsWindows;
+            skip_in.is_wddm = is_wddm_env || vram_budget_config().wddm_active;
+            skip_in.is_uma = is_uma;
+            skip_in.all_cached = all_cached();
+            skip_in.has_prior_snapshot = (vram_last_actual_poll_ms_ >= 0);
+            skip_in.last_cuda_free_bytes = vram_last_poll_free_bytes_;
+            skip_in.reserve_bytes = static_cast<uint64_t>(std::max(reserve_mib_, 0)) << 20;
+            skip_in.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+            skip_in.cur_kv_mapped_bytes = cur_kv_mapped;
+            skip_in.last_poll_kv_mapped_bytes = vram_last_poll_kv_mapped_bytes_;
+            skip_in.cur_kv_step_bytes = 0;
+            skip_in.last_poll_kv_step_bytes = vram_last_poll_kv_step_bytes_;
+            skip_in.cur_ledger_bytes = cur_ledger;
+            skip_in.last_poll_ledger_bytes = vram_last_poll_ledger_bytes_;
+            skip_in.now_ms = now_ms;
+            skip_in.last_poll_ms = vram_last_actual_poll_ms_;
+            if (should_skip_midgen_vram_poll(skip_in)) return false;
+        }
+#endif
+        OnCard here(device_, split_);
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
         free_b = wddm_clamp_free_bytes(free_b);
         free_b = linux_hip_uma_clamp_free(free_b, false);
+        vram_last_actual_poll_ms_ = now_ms;
+        vram_last_poll_free_bytes_ = free_b;
+        vram_last_poll_kv_mapped_bytes_ = cur_kv_mapped;
+        vram_last_poll_kv_step_bytes_ = 0;
+        vram_last_poll_ledger_bytes_ = cur_ledger;
         const int64_t free = (int64_t) (free_b >> 20);   // this card's
         bool pressure = free < reserve_mib_ / 4;
 #ifdef _WIN32
@@ -15442,14 +15509,44 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
 #endif
         if (!pressure) return false;
         resize_card_cache(opt_.vram_reserve_mib);
+        invalidate_midgen_vram_poll_cache();
         return true;
     }
     const bool first_call = allow_grow && (minds_++ == 0);
     VramBudgetConfig cfg = vram_budget_config();
-    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t now_ms = mid_now_ms >= 0
+                               ? mid_now_ms
+                               : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
     const size_t cur_kv_step = kv_step_bytes();
     if (!vram_limiter_.should_poll(now_ms, cur_kv_step, first_call)) return false;
+#if !defined(STRATA_GPU_METAL)
+    {
+        const size_t cur_kv_mapped = total_kv_mapped_bytes();
+        MidGenVramPollInput skip_in{};
+        skip_in.mid_gen = mid_gen;
+        skip_in.allow_grow = allow_grow;
+        skip_in.is_windows = kIsWindows;
+        skip_in.is_wddm = is_wddm_env || cfg.wddm_active;
+        skip_in.is_uma = is_uma;
+        skip_in.all_cached = all_cached();
+        skip_in.has_prior_snapshot = (vram_last_actual_poll_ms_ >= 0);
+        skip_in.last_cuda_free_bytes = vram_last_poll_free_bytes_;
+        skip_in.reserve_bytes = cfg.reserve_bytes;
+        skip_in.max_vram_bytes = cfg.max_vram_bytes;
+        skip_in.cur_kv_mapped_bytes = cur_kv_mapped;
+        skip_in.last_poll_kv_mapped_bytes = vram_last_poll_kv_mapped_bytes_;
+        skip_in.cur_kv_step_bytes = cur_kv_step;
+        skip_in.last_poll_kv_step_bytes = vram_last_poll_kv_step_bytes_;
+        skip_in.cur_ledger_bytes = engine_ledger_vram_bytes();
+        skip_in.last_poll_ledger_bytes = vram_last_poll_ledger_bytes_;
+        skip_in.now_ms = now_ms;
+        skip_in.last_poll_ms = vram_last_actual_poll_ms_;
+        if (should_skip_midgen_vram_poll(skip_in)) return false;
+    }
+#endif
+    OnCard here(device_, split_);
     vram_last_mid_poll_ms_ = now_ms;
 
     VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
@@ -15681,6 +15778,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
                 size_t claimed = 0;
                 vpool_claim_to_budget((size_t) dec.grow_margin_bytes, cur_vpool + vstep.claim_add_bytes, claimed);
                 dxgi_reclaim_.note_alloc(claimed);
+                if (claimed > 0) invalidate_midgen_vram_poll_cache();
             }
             const size_t have = vpool_bytes(), slack = 2 * cur_kv_step;
             if (have >= slack + (16u << 20)) {
@@ -15712,6 +15810,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
             dxgi_reclaim_.note_alloc(gained);
             credit_loans(gained);
             held_is_budget();
+            invalidate_midgen_vram_poll_cache();
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (!vram_physical_ && wddm_hyst_.shrink_seq() == shrink_seq_before) {
                 wddm_hyst_.note_grow(now_ms, gained);
@@ -15937,10 +16036,13 @@ void Engine::lend_prompt() {
             const size_t before_grow = expert_cache_bytes();
             grow_cache(grow, true);
             const size_t after_grow = expert_cache_bytes();
-            if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+            if (after_grow > before_grow) {
+                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                invalidate_midgen_vram_poll_cache();
+            }
         } else held_is_budget();
         prompt_cut_ = want_grow > grow ? want_grow - grow : 0;
-        if (prompt_cut_ > 0) vram_limiter_.reset();
+        if (prompt_cut_ > 0) reset_vram_poll_state();
     } else {
         prompt_cut_ = 0;
         held_is_budget();
@@ -15996,6 +16098,7 @@ void Engine::widen_stage(bool two_layers, size_t max_wide_bytes) {
         if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
         vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
         dxgi_reclaim_.note_alloc(claimed);
+        if (claimed > 0) invalidate_midgen_vram_poll_cache();
     }
     const size_t prev_stage = stage_map_.mapped;
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
@@ -16034,8 +16137,10 @@ void Engine::widen_stage(bool two_layers, size_t max_wide_bytes) {
                         const size_t before_grow = expert_cache_bytes();
                         grow_cache(give_back, true);
                         const size_t after_grow = expert_cache_bytes();
-                        if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow)
-                            dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                        if (after_grow > before_grow) {
+                            if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                            invalidate_midgen_vram_poll_cache();
+                        }
                     } else {
                         held_is_budget();
                     }
@@ -16089,10 +16194,13 @@ void Engine::narrow_stage() {
             const size_t before_grow = expert_cache_bytes();
             grow_cache(grow, true);
             const size_t after_grow = expert_cache_bytes();
-            if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+            if (after_grow > before_grow) {
+                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                invalidate_midgen_vram_poll_cache();
+            }
         } else held_is_budget();
         stage_cut_ -= grow;
-        if (stage_cut_ > 0) vram_limiter_.reset();
+        if (stage_cut_ > 0) reset_vram_poll_state();
     } else {
         stage_cut_ = 0;
     }
@@ -16155,7 +16263,10 @@ void Engine::lend_stage_for_decode() {
         grow_cache(grow, true);
         const size_t after_grow = expert_cache_bytes();
         const size_t actual_grown = after_grow > before_grow ? after_grow - before_grow : 0;
-        if ((!pool_on_ || !pool_claimed_) && actual_grown > 0) dxgi_reclaim_.note_alloc(actual_grown);
+        if (actual_grown > 0) {
+            if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(actual_grown);
+            invalidate_midgen_vram_poll_cache();
+        }
         if (stage_cut_ > 0 && actual_grown > 0) stage_cut_ -= std::min(stage_cut_, actual_grown);
     } else {
         held_is_budget();
@@ -16205,6 +16316,7 @@ void Engine::restore_stage_from_decode() {
             if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
             vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
             dxgi_reclaim_.note_alloc(claimed);
+            if (claimed > 0) invalidate_midgen_vram_poll_cache();
         }
     }
     const size_t prev_stage = stage_map_.mapped;
@@ -16599,7 +16711,10 @@ void Engine::end_read(bool allow_refill) {
                 const size_t before_grow = expert_cache_bytes();
                 grow_cache(grow, true);
                 const size_t after_grow = expert_cache_bytes();
-                if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                if (after_grow > before_grow) {
+                    if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                    invalidate_midgen_vram_poll_cache();
+                }
 #if !defined(STRATA_GPU_SYCL)
                 // Default-safe sync after cuda_agg loan return; opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1
                 // lets loan_ret_ stream 64-expert batches on up_ during Decode while Engine::run() settles
@@ -16612,7 +16727,7 @@ void Engine::end_read(bool allow_refill) {
             const size_t residual = residual_stage_cut_after_merged_reclaim(reclaim, grow);
             if (residual > 0) {
                 stage_cut_ += residual;
-                vram_limiter_.reset();
+                reset_vram_poll_state();
             }
         } else if (exp_ && unmapped_any) {
             held_is_budget();
@@ -35269,13 +35384,15 @@ void Engine::cuda_agg_give() {
             const size_t before_grow = expert_cache_bytes();
             grow_cache(grow, true);
             const size_t after_grow = expert_cache_bytes();
-            if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow)
-                dxgi_reclaim_.note_alloc(after_grow - before_grow);
+            if (after_grow > before_grow) {
+                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                invalidate_midgen_vram_poll_cache();
+            }
         } else {
             held_is_budget();
         }
         cuda_agg_cut_ -= grow;
-        if (cuda_agg_cut_ > 0) vram_limiter_.reset();
+        if (cuda_agg_cut_ > 0) reset_vram_poll_state();
     } else {
         cuda_agg_cut_ = 0;
     }
@@ -44899,13 +45016,15 @@ void Engine::lend_give() {
             const size_t before_grow = expert_cache_bytes();
             grow_cache(grow, true);
             const size_t after_grow = expert_cache_bytes();
-            if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow)
-                dxgi_reclaim_.note_alloc(after_grow - before_grow);
+            if (after_grow > before_grow) {
+                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                invalidate_midgen_vram_poll_cache();
+            }
         } else {
             held_is_budget();
         }
         lend_cut_ -= grow;
-        if (lend_cut_ > 0) vram_limiter_.reset();
+        if (lend_cut_ > 0) reset_vram_poll_state();
     } else {
         lend_cut_ = 0;
     }
@@ -44929,10 +45048,13 @@ void Engine::carry_give() {
             const size_t before_grow = expert_cache_bytes();
             grow_cache(grow, true);
             const size_t after_grow = expert_cache_bytes();
-            if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+            if (after_grow > before_grow) {
+                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                invalidate_midgen_vram_poll_cache();
+            }
         } else held_is_budget();
         carry_cut_ -= grow;
-        if (carry_cut_ > 0) vram_limiter_.reset();
+        if (carry_cut_ > 0) reset_vram_poll_state();
     } else {
         carry_cut_ = 0;
     }

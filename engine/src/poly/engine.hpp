@@ -2944,6 +2944,17 @@ protected:
                    const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
+    void invalidate_midgen_vram_poll_cache() noexcept {
+        vram_last_actual_poll_ms_ = -1;
+        vram_last_poll_free_bytes_ = 0;
+        vram_last_poll_kv_mapped_bytes_ = 0;
+        vram_last_poll_kv_step_bytes_ = 0;
+        vram_last_poll_ledger_bytes_ = 0;
+    }
+    void reset_vram_poll_state() noexcept {
+        vram_limiter_.reset();
+        invalidate_midgen_vram_poll_cache();
+    }
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq = -2
 #if defined(STRATA_GPU_METAL)
                             , MetalPendingFreeSnapshot* persist_pending = nullptr
@@ -3552,6 +3563,11 @@ protected:
     uint8_t luid_[8] = {};
     VramBudgetRateLimiter vram_limiter_;
     int64_t vram_last_mid_poll_ms_ = -1;
+    int64_t vram_last_actual_poll_ms_ = -1;
+    uint64_t vram_last_poll_free_bytes_ = 0;
+    uint64_t vram_last_poll_kv_mapped_bytes_ = 0;
+    uint64_t vram_last_poll_kv_step_bytes_ = 0;
+    uint64_t vram_last_poll_ledger_bytes_ = 0;
     DxgiReclaimTracker dxgi_reclaim_;
     uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
     WddmCacheHysteresis wddm_hyst_; ///< WDDM post-shrink grow damping and stale cliff-cap recovery

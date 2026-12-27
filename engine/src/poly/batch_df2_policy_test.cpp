@@ -3,6 +3,7 @@
 
 #include "batch_budget.hpp"
 #include "batch_df2_policy.hpp"
+#include "batch_step_policy.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -426,6 +427,72 @@ void test_empirical_mode_policy_and_transitions() {
     }
 }
 
+void test_batch_step_needs_keep_policy() {
+    using strata::poly::batch_mtp_draft_attempted;
+    using strata::poly::batch_step_needs_keep;
+
+    // Compile-time full truth table for batch_step_needs_keep(batch_df2, guessing, draft_attempted).
+    static_assert(!batch_step_needs_keep(false, false, false));
+    static_assert(!batch_step_needs_keep(false, false, true));
+    static_assert(!batch_step_needs_keep(false, true, false));
+    static_assert(batch_step_needs_keep(false, true, true));
+    static_assert(batch_step_needs_keep(true, false, false));
+    static_assert(batch_step_needs_keep(true, false, true));
+    static_assert(batch_step_needs_keep(true, true, false));
+    static_assert(batch_step_needs_keep(true, true, true));
+
+    // C >= 32 (e.g. 64x4K --batch-mtp): row_budget == 0 -> cap == 0 -> no draft attempted -> skip keep_step().
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/0, /*draft_seqs_count=*/0u));
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/0, /*draft_seqs_count=*/8u));
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/-1, /*draft_seqs_count=*/8u));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true,
+                                 batch_mtp_draft_attempted(false, 0, 0u)));
+
+    // C < 32 (cap > 0), but every active slot is stopping / at max_new / at max_context / think_budget-blocked.
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/8, /*draft_seqs_count=*/0u));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true,
+                                 batch_mtp_draft_attempted(false, 8, 0u)));
+
+    // C < 32 (cap > 0) with >= 1 eligible slot: draft_many() ran -> keep_step() MUST run even if all guesses
+    // become -1 (e.g. grammar prunes every draft to -1, BatchMtpMode::kAuto skips, or 1-step draft_pos_ heal
+    // after draining from C >= 32 to C < 32).
+    const bool attempted_c24 = batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/8, /*draft_seqs_count=*/8u);
+    CHECK(attempted_c24);
+    CHECK(batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true, attempted_c24));
+
+    // Metal batch-mtp-chain fallback (chain_mtp_no_drafts == true at C <= 16): draft_many_chain() already ran
+    // on this step and produced 0 drafts -> keep_step() stays active so draft_pos_ heals without deadlocking.
+    CHECK(batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/true, /*cap=*/0, /*draft_seqs_count=*/0u));
+    CHECK(batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/true, /*cap=*/8, /*draft_seqs_count=*/0u));
+    CHECK(batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true,
+                                batch_mtp_draft_attempted(true, 8, 0u)));
+
+    // batch_df2 == true always settles via keep_step(); guessing == false never does.
+    CHECK(batch_step_needs_keep(/*batch_df2=*/true, /*guessing=*/false, /*draft_attempted=*/false));
+    CHECK(batch_step_needs_keep(/*batch_df2=*/true, /*guessing=*/true, /*draft_attempted=*/false));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/false, /*draft_attempted=*/true));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/false, /*draft_attempted=*/false));
+
+    // Concurrency drain sequence: C=64 -> C=32 -> C=24 (1-step heal) -> C=24 (grammar prunes all) -> C=24 (final tok).
+    struct StepCase {
+        int cap;
+        size_t draft_seqs_count;
+        bool chain_no_drafts;
+        bool expect_keep;
+    };
+    const StepCase seq[] = {
+        {0, 0u, false, false},   // C=64: skip deadweight keep_step()
+        {0, 0u, false, false},   // C=32: skip deadweight keep_step()
+        {8, 8u, false, true},    // C=24 first step: draft_many() runs (all -1 from draft_pos_ gap), keep_step() heals
+        {8, 8u, false, true},    // C=24 grammar prunes all drafts to -1: keep_step() preserves ahead_pos_/draft_pos_
+        {8, 0u, false, false},   // C=24 all slots ending on this token: skip keep_step()
+    };
+    for (const auto& sc : seq) {
+        const bool da = batch_mtp_draft_attempted(sc.chain_no_drafts, sc.cap, sc.draft_seqs_count);
+        CHECK(batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true, da) == sc.expect_keep);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -435,6 +502,7 @@ int main() {
     test_single_lane_allocator_and_models();
     test_n_act_transitions_and_nd_tracker();
     test_empirical_mode_policy_and_transitions();
+    test_batch_step_needs_keep_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_df2_policy_test: FAILED (%d failures, %d passed)\n", g_fail, g_pass);
         return 1;
