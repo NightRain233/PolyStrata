@@ -17,6 +17,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
 #include "bulk_pin_mirror.hpp"
 #endif
+#include "batch_df2_policy.hpp"
 #include "bco_fold_last.hpp"
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
@@ -985,6 +986,17 @@ public:
     /// Native multi-concurrency batched DFlash2 speculative decoding (Metal step_multi or CUDA step_batch).
     virtual bool batch_df2_active() const { return !next_ && !split_ && supports_batch_df2(); }
     virtual bool supports_batch_df2() const { return false; }
+    virtual int batch_df2_max_slots() const {
+#if defined(STRATA_GPU_METAL)
+        return 65;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        const int wide = poly::cuda_batch_df2_wide_slots();
+        return wide > 0 ? std::min(64, wide) : 8;
+#else
+        return 8;
+#endif
+    }
     virtual int batch_df2_max_rows() const { return 0; }
     virtual int batch_df2_block_size() const { return 0; }
     virtual bool batch_df2_slot_ready(int seq) const {

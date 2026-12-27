@@ -426,6 +426,78 @@ void test_empirical_mode_policy_and_transitions() {
     }
 }
 
+void test_cuda_batch_df2_wide_policy() {
+    using strata::poly::cuda_batch_df2_wide_enabled;
+    using strata::poly::cuda_batch_df2_wide_override;
+    using strata::poly::cuda_batch_df2_wide_ro_rows;
+    using strata::poly::cuda_batch_df2_wide_slots;
+    using strata::poly::parse_cuda_batch_df2_wide_env;
+
+    CHECK(parse_cuda_batch_df2_wide_env(nullptr) == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("0") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("00") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("off") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("OFF") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("false") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("FALSE") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("no") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("NO") == 0);
+
+    CHECK(parse_cuda_batch_df2_wide_env("1") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("true") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("TRUE") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("on") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("ON") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("yes") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("YES") == 16);
+
+    CHECK(parse_cuda_batch_df2_wide_env("2") == 8);
+    CHECK(parse_cuda_batch_df2_wide_env("8") == 8);
+    CHECK(parse_cuda_batch_df2_wide_env("12") == 12);
+    CHECK(parse_cuda_batch_df2_wide_env("16") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("32") == 32);
+    CHECK(parse_cuda_batch_df2_wide_env("64") == 64);
+    CHECK(parse_cuda_batch_df2_wide_env("65") == 64);
+    CHECK(parse_cuda_batch_df2_wide_env("128") == 64);
+
+    CHECK(parse_cuda_batch_df2_wide_env("-1") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("+16") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env(" 16") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("16 ") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("16x") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("abc") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("999999999999999999") == 0);
+
+    CHECK(cuda_batch_df2_wide_ro_rows(0) == 31);
+    CHECK(cuda_batch_df2_wide_ro_rows(8) == 64);
+    CHECK(cuda_batch_df2_wide_ro_rows(16) == 64);
+    CHECK(cuda_batch_df2_wide_ro_rows(24) == 96);
+    CHECK(cuda_batch_df2_wide_ro_rows(32) == 128);
+    CHECK(cuda_batch_df2_wide_ro_rows(64) == 256);
+
+    cuda_batch_df2_wide_override(0);
+    CHECK(cuda_batch_df2_wide_slots() == 0);
+    CHECK(!cuda_batch_df2_wide_enabled());
+
+    cuda_batch_df2_wide_override(16);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    CHECK(cuda_batch_df2_wide_slots() == 16);
+    CHECK(cuda_batch_df2_wide_enabled());
+    cuda_batch_df2_wide_override(64);
+    CHECK(cuda_batch_df2_wide_slots() == 64);
+    cuda_batch_df2_wide_override(100);
+    CHECK(cuda_batch_df2_wide_slots() == 64);
+    cuda_batch_df2_wide_override(4);
+    CHECK(cuda_batch_df2_wide_slots() == 8);
+#else
+    CHECK(cuda_batch_df2_wide_slots() == 0);
+    CHECK(!cuda_batch_df2_wide_enabled());
+#endif
+    cuda_batch_df2_wide_override(-1);
+}
+
 }  // namespace
 
 int main() {
@@ -435,6 +507,7 @@ int main() {
     test_single_lane_allocator_and_models();
     test_n_act_transitions_and_nd_tracker();
     test_empirical_mode_policy_and_transitions();
+    test_cuda_batch_df2_wide_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_df2_policy_test: FAILED (%d failures, %d passed)\n", g_fail, g_pass);
         return 1;

@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "decision.hpp"
 #include "batch_df2_buckets.hpp"
+#include "batch_df2_policy.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
 #include "bf16_tc_decode.hpp"
@@ -20880,10 +20881,10 @@ void Engine::alloc() {
 #ifdef STRATA_VMM_NO_PROMPT_LEND
     const bool lends = false;
 #else
-    const bool lends = vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
+    const bool lends = vmm_ && !split_ && std::max({opt_.window, most_step, bdf2_rows}) < kStageRows;
 #endif
     two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
-                   std::max(opt_.window, most_step) < kStageRows && lends;
+                   std::max({opt_.window, most_step, bdf2_rows}) < kStageRows && lends;
     if (two_scratch_) {
         buf_rows_ = kStageRows - 1;
         scratch_at_ = 0;
@@ -20995,13 +20996,14 @@ void Engine::alloc() {
             }
             take(L.d_type, n_embd_, n_ff_exp_, (int64_t) rr, true, n_embd_);
         }
+        const int max_step_rows = std::max({opt_.window, most_step, bdf2_rows});
         const bool wide_steps =
-            std::max(opt_.window, most_step) >= kStageRows || (opt_.all_logits && min_logit_rows >= kStageRows);
+            max_step_rows >= kStageRows || (opt_.all_logits && min_logit_rows >= kStageRows);
         for (const Dev& d : mats_)
             if (d.n_in <= q_max && (d.p != output_.p || wide_steps)) {
                 const int output_work_rows =
-                    d.p == output_.p && opt_.all_logits && std::max(opt_.window, most_step) < kStageRows
-                        ? min_logit_rows
+                    d.p == output_.p && std::max(opt_.window, most_step) < kStageRows
+                        ? std::max(opt_.all_logits ? min_logit_rows : 0, bdf2_rows)
                         : rows_;
                 take(d.type, d.n_out, d.n_in, output_work_rows, false, d.n_out);
             }
@@ -37584,6 +37586,17 @@ int Engine::step_windows_max_rows() const {
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
     // At R >= 32, step_windows() takes the non-card moe_rows() path, so card_rows() / n_used_ only bounds R < 32.
     if (!r256 && !r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // CUDA native batched DFlash2 executes via Engine::step_batch() (capped by batch_df2_max_rows()); keep
+    // step_windows_max_rows() aligned with step_rows_alone() when wide batch DF2 is active on SM80+.
+    int lim = 0;
+    if (poly::cuda_batch_df2_wide_enabled() && batch_df2_max_rows() > 31) {
+        lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, batch_df2_max_rows()});
+        if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+    } else {
+        lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, kStageRows - 1, 31});
+        if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+    }
 #else
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, kStageRows - 1, 31});
     if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
@@ -37931,7 +37944,12 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
 
     const bool replay = opt_.graphs && can_record(R) && !opt_.dump && !prompt_scratch_;
     finish_async_loan_return(false);
-    const bool card = R < moe_stage_min_rows() && card_moe(R);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool card_step = cuda_step_r64_active() && R <= cuda_step_r64_cap();
+#else
+    constexpr bool card_step = false;
+#endif
+    const bool card = (R < moe_stage_min_rows() || card_step) && card_moe(R);
     if (full_graph_enabled() && card && card_route_supported()) {
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];
@@ -40057,11 +40075,12 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         OnCard ec(e->device_, e->split_);
         if (e->stage_lent_ || e->stage_cut_ > 0) e->narrow_stage();
         if (e->carry_lent_ || e->carry_cut_ > 0) e->carry_give();
-        if (e->two_scratch_ && e->prompt_scratch_) e->use_scratch(false);
     }
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
 
-    const int max_r = std::min(rows_, batch_df2_max_rows());
+    int max_r = std::min({rows_, two_scratch_ ? rows_ : buf_rows_, batch_df2_max_rows()});
+    if (wlogits_rows_ > 0) max_r = std::min(max_r, wlogits_rows_);
+    if (picks && d_picks_rows_ > 0) max_r = std::min(max_r, d_picks_rows_);
     int R = 0;
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
@@ -40084,7 +40103,17 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     }
 #if defined(STRATA_GPU_METAL)
     if (R >= kStageRows) take_prompt(R);
+#else
+    if (R >= kStageRows && (prompt_lent_ || work_lent_)) take_prompt(R);
 #endif
+    for (Engine* e = this; e; e = e->next_.get()) {
+        OnCard ec(e->device_, e->split_);
+        if (e->two_scratch_) {
+            const bool want_prompt = (R >= kStageRows);
+            if (e->prompt_scratch_ != want_prompt) e->use_scratch(want_prompt);
+        }
+    }
+    if (R > buf_rows_) throw std::logic_error("step_batch: total rows exceed buf_rows_");
 
     const int home = bound_;
     const auto use = [&](int s) { hold(s); };
@@ -40193,7 +40222,12 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         }
     } bell_off{*this};
 
-    const bool card = R < moe_stage_min_rows() && card_moe(R);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool card_step = cuda_step_r64_active() && R <= cuda_step_r64_cap();
+#else
+    constexpr bool card_step = false;
+#endif
+    const bool card = (R < moe_stage_min_rows() || card_step) && card_moe(R);
     std::vector<Row> rows;
     rows.reserve((size_t) R);
     for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], nullptr});

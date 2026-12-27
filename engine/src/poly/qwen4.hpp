@@ -149,6 +149,7 @@ protected:
     bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
                                 int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                                 PolyTreeSpec* trees_out, int max_drafts_cap = 0) override;
+    int batch_df2_max_slots() const override;
     int batch_df2_max_rows() const override;
     int batch_df2_block_size() const override;
     bool batch_df2_slot_ready(int seq) const override;
@@ -1570,6 +1571,20 @@ private:
 #else
     static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
 #endif
+    int batch_ro_max_rows() const noexcept {
+#if defined(STRATA_USE_HIP)
+        return kBatchRoMaxRows;
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const int wide_slots = poly::cuda_batch_df2_wide_slots();
+        if (wide_slots <= 0) return kBatchRoMaxRows;
+        if (df2_ && !df2_->wide_batch_supported()) return kBatchRoMaxRows;
+        const int want = poly::cuda_batch_df2_wide_ro_rows(wide_slots);
+        return (rows_ > 0) ? std::min(rows_, want) : want;
+#else
+        return kBatchRoMaxRows;
+#endif
+    }
+    int batch_ro_alloc_rows_ = 0;
     bool batch_df2_on_ = false;
     float* batch_gdn_ro_buf_ = nullptr;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
