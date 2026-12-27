@@ -196,6 +196,71 @@ void test_invalid_samples_and_reset() {
     CHECK(near(b.ema(0), 0.0) && near(b.ema(1), 0.0));
 }
 
+void test_steady_arm_capture_safe() {
+    OnlineTwoWayBandit b;
+    // Before warmup (0..3 samples): steady_arm() returns 0 and never mutates state.
+    CHECK(b.steady_arm() == 0);
+    for (int step = 0; step < 3; ++step) {
+        const OnlineBanditPick p = b.pick();
+        b.record(p.arm, p.arm == 0 ? 1.00 : 0.70);
+        const int s0 = b.samples(0), s1 = b.samples(1);
+        const int bo = b.backoff(), iv = b.reprobe_interval();
+        for (int k = 0; k < 32; ++k) {
+            CHECK(b.steady_arm() == 0);
+        }
+        CHECK(b.samples(0) == s0 && b.samples(1) == s1);
+        CHECK(b.backoff() == bo && b.reprobe_interval() == iv);
+    }
+
+    // Complete warmup -> arm 1 wins.
+    {
+        const OnlineBanditPick p = b.pick();
+        CHECK(p.arm == 1 && p.measure);
+        b.record(p.arm, 0.70);
+    }
+    CHECK(b.warmed_up() && b.winner() == 1);
+    CHECK(b.steady_arm() == 1);
+
+    // Repeated steady_arm() queries (>> reprobe_interval) must never trigger reprobes or mutate state.
+    const int s0_w = b.samples(0), s1_w = b.samples(1);
+    const int bo_w = b.backoff(), iv_w = b.reprobe_interval();
+    for (int k = 0; k < 200; ++k) {
+        CHECK(b.steady_arm() == 1);
+    }
+    CHECK(b.samples(0) == s0_w && b.samples(1) == s1_w);
+    CHECK(b.backoff() == bo_w && b.reprobe_interval() == iv_w);
+    // Next pick() is still an unmeasured steady-state exploit (proves calls_since_probe_ was untouched).
+    {
+        const OnlineBanditPick p = b.pick();
+        CHECK(p.arm == 1 && !p.measure);
+    }
+
+    // Drive regime reversal back to arm 0 and confirm steady_arm() follows winner() without mutation.
+    for (int c = 0; c < 14; ++c) {
+        const OnlineBanditPick p = b.pick();
+        CHECK(p.arm == 1 && !p.measure);
+    }
+    const OnlineBanditPick p_non = b.pick();
+    CHECK(p_non.arm == 0 && p_non.measure);
+    b.record(0, 1.00);
+    const OnlineBanditPick p_win = b.pick();
+    CHECK(p_win.arm == 1 && p_win.measure);
+    b.record(1, 2.50);
+    CHECK(b.winner() == 0);
+    const int s0_r = b.samples(0), s1_r = b.samples(1);
+    const int bo_r = b.backoff(), iv_r = b.reprobe_interval();
+    for (int k = 0; k < 64; ++k) {
+        CHECK(b.steady_arm() == 0);
+    }
+    CHECK(b.samples(0) == s0_r && b.samples(1) == s1_r);
+    CHECK(b.backoff() == bo_r && b.reprobe_interval() == iv_r);
+
+    // After reset(), steady_arm() returns 0.
+    b.reset();
+    CHECK(!b.warmed_up());
+    CHECK(b.steady_arm() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -203,6 +268,7 @@ int main() {
     test_exponential_backoff_and_pair_reprobe();
     test_regime_reversal_resets_backoff();
     test_invalid_samples_and_reset();
+    test_steady_arm_capture_safe();
     if (g_fail != 0) {
         std::fprintf(stderr, "online_tune_test: %d checks failed\n", g_fail);
         return 1;

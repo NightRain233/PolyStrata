@@ -2370,13 +2370,17 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 }
 
 static bool qsa_a10_fast_allowed_for_rows(int rows) noexcept {
-    // On Apple10 streaming SKUs <= 12 GPU cores (e.g. 8c/10c base Apple10), rows=17..32 prefill
-    // slices hit n_splits=1 in the decode-oriented qsa_a10_attend kernel; keep <= 16 for decode
-    // unless STRATA_METAL_AUTOTUNE=0 or STRATA_METAL_QSA_A10_FAST is set explicitly.
+    // On streaming SKUs <= 12 GPU cores (e.g. 8c/10c base Apple10 or non-Apple10 under M3_OPS_OPT),
+    // rows=17..32 prefill slices hit n_splits=1 in the decode-oriented qsa_a10_attend kernel;
+    // keep <= 16 for decode unless STRATA_METAL_AUTOTUNE=0 or STRATA_METAL_QSA_A10_FAST is set explicitly.
     if (rows <= 16) return true;
     if (!metal_detail::metal_autotune_enabled()) return true;
     const auto& topo = metal_detail::hw_topo();
-    if (!(metal_detail::is_apple10_stream_base_tier(topo) && topo.gpu_cores <= 12)) return true;
+    const bool low_core_cap =
+        topo.gpu_cores <= 12 &&
+        (metal_detail::is_apple10_stream_base_tier(topo) ||
+         (!topo.is_apple10 && metal_detail::metal_m3_ops_opt_enabled()));
+    if (!low_core_cap) return true;
     return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST") >= 0;
 }
 
