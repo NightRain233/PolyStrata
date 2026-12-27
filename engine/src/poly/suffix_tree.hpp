@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -16,6 +17,7 @@ class ContextSuffixAutomaton {
 public:
     static constexpr int kMaxStates = 524288;      ///< supports 200K+ token contexts without mid-prompt rebuild
     static constexpr size_t kKeepTail = 131072u;   ///< tail retained if state cap is ever reached
+    static constexpr size_t kFreshFeedMax = static_cast<size_t>(kMaxStates - 4) / 2u;  ///< 262,142 tokens: zero mid-build slide
 
     ContextSuffixAutomaton() { reset(); }
 
@@ -32,15 +34,20 @@ public:
         edge_table_.assign(1024u, HashSlot{kEmptyKey, -1});
         edge_mask_ = 1023u;
         edge_count_ = 0;
+        base_offset_ = 0;
         cur_ = 0;
         last_match_len_ = 0;
         last_match_pos_ = -1;
         last_match_prev_pos_ = -1;
         last_match_state_ = 0;
-        truncated_ = false;
     }
 
+    void clear_stats() noexcept { rebuild_count_ = 0; }
+
     int64_t size() const noexcept { return static_cast<int64_t>(tokens_.size()); }
+    int64_t logical_size() const noexcept { return static_cast<int64_t>(base_offset_ + tokens_.size()); }
+    uint64_t rebuild_count() const noexcept { return rebuild_count_; }
+    bool truncated() const noexcept { return base_offset_ > 0u; }
 
     /// Append a batch of tokens (prompt prefill or accepted decode tokens).
     void feed(const int32_t* toks, int n) {
@@ -56,10 +63,16 @@ public:
     void push(int32_t c) {
         if (static_cast<int>(states_.size()) >= kMaxStates - 4) {
             // Keep the most recent kKeepTail tokens when context exceeds kMaxStates/2
-            const size_t keep = std::min<size_t>(tokens_.size(), kKeepTail);
-            std::vector<int32_t> tail(tokens_.end() - static_cast<ptrdiff_t>(keep), tokens_.end());
+            const size_t old_base = base_offset_;
+            const size_t old_size = tokens_.size();
+            const size_t keep = std::min<size_t>(old_size, kKeepTail);
+            const size_t dropped = old_size - keep;
+            std::vector<int32_t> tail(tokens_.end() - static_cast<std::ptrdiff_t>(keep), tokens_.end());
             reset();
-            truncated_ = true;
+            base_offset_ = old_base + dropped;
+            ++rebuild_count_;
+            tokens_.reserve(keep + 1u);
+            states_.reserve(std::min<size_t>((keep + 1u) * 2u, static_cast<size_t>(kMaxStates)));
             for (int32_t tk : tail) push(tk);
         }
 
@@ -229,21 +242,65 @@ public:
             reset();
             return;
         }
-        const int cur_n = static_cast<int>(tokens_.size());
-        if (!truncated_ && n >= cur_n) {
-            // Exact O(cur_n) memcmp prefix check (~10 us at 64K tokens) -> O(delta) incremental multi-turn update
-            const bool prefix_ok =
-                (cur_n == 0) ||
-                (std::memcmp(tokens_.data(), seq, static_cast<size_t>(cur_n) * sizeof(int32_t)) == 0);
-            if (prefix_ok) {
-                feed(seq + cur_n, n - cur_n);
+        const size_t un = static_cast<size_t>(n);
+        const size_t cur_n = tokens_.size();
+        const size_t logical_n = base_offset_ + cur_n;
+        if (cur_n > 0u && un >= logical_n) {
+            const size_t delta = un - logical_n;
+            if (delta < kKeepTail || (cur_n <= kFreshFeedMax && delta <= kFreshFeedMax - cur_n)) {
+                // Exact O(cur_n) memcmp prefix check (~10 us at 64K tokens) -> O(delta) incremental multi-turn update
+                if (std::memcmp(tokens_.data(), seq + base_offset_, cur_n * sizeof(int32_t)) == 0) {
+                    if (delta > 0u) feed(seq + logical_n, static_cast<int>(delta));
+                    return;
+                }
+            }
+        }
+        const bool was_nonempty = !tokens_.empty();
+        reset();
+        if (was_nonempty) ++rebuild_count_;
+        const size_t start = un > kFreshFeedMax ? (un - kKeepTail) : 0u;
+        if (start > 0u) base_offset_ = start;
+        feed(seq + start, static_cast<int>(un - start));
+    }
+
+    /// Synchronize automaton to the logical sequence `seq[0..n-1]` followed by `next_tok`.
+    /// Handles repeated idempotent calls and incremental forward advances in O(delta) with zero rebuilds,
+    /// including when the retained suffix window is truncated past `kFreshFeedMax`.
+    void sync_to_with_next(const int32_t* seq, int n, int32_t next_tok) {
+        const size_t un = (seq && n > 0) ? static_cast<size_t>(n) : 0u;
+        const size_t total_n = un + 1u;
+        const size_t cur_n = tokens_.size();
+        const size_t logical_n = base_offset_ + cur_n;
+
+        // Case 1: idempotent re-sync (same logical length and identical retained window + trailing next_tok).
+        if (cur_n > 0u && logical_n == total_n) {
+            const size_t pfx_n = cur_n - 1u;
+            if (tokens_.back() == next_tok &&
+                (pfx_n == 0u || std::memcmp(tokens_.data(), seq + base_offset_, pfx_n * sizeof(int32_t)) == 0)) {
                 return;
             }
         }
+
+        // Case 2: incremental forward advance where existing retained window is a prefix of `seq`.
+        if (cur_n > 0u && un >= logical_n) {
+            const size_t delta = total_n - logical_n;
+            if (delta < kKeepTail || (cur_n <= kFreshFeedMax && delta <= kFreshFeedMax - cur_n)) {
+                if (std::memcmp(tokens_.data(), seq + base_offset_, cur_n * sizeof(int32_t)) == 0) {
+                    if (un > logical_n) feed(seq + logical_n, static_cast<int>(un - logical_n));
+                    push(next_tok);
+                    return;
+                }
+            }
+        }
+
+        // Case 3: fresh build, rollback, mismatch, or large forward jump past incremental window.
+        const bool was_nonempty = !tokens_.empty();
         reset();
-        const int start = n > static_cast<int>(kKeepTail) ? (n - static_cast<int>(kKeepTail)) : 0;
-        if (start > 0) truncated_ = true;
-        feed(seq + start, n - start);
+        if (was_nonempty) ++rebuild_count_;
+        const size_t start = total_n > kFreshFeedMax ? (total_n - kKeepTail) : 0u;
+        if (start > 0u) base_offset_ = start;
+        if (start < un) feed(seq + start, static_cast<int>(un - start));
+        push(next_tok);
     }
 
 private:
@@ -362,12 +419,13 @@ private:
     std::vector<HashSlot> edge_table_;
     size_t edge_mask_ = 0;
     size_t edge_count_ = 0;
+    size_t base_offset_ = 0;
+    uint64_t rebuild_count_ = 0;
     int cur_ = 0;
     int last_match_len_ = 0;
     int last_match_pos_ = -1;
     int last_match_prev_pos_ = -1;
     int last_match_state_ = 0;
-    bool truncated_ = false;
 };
 
 }  // namespace strata::poly
