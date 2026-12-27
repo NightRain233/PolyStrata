@@ -28469,6 +28469,21 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             }
         }
     }
+    if (L.planar_moe_n16 && n >= 16 && n < kStageRows &&
+        !rings_metal && all_cached() && opt_.metal_optimize &&
+        !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+        opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f && !moe_sum_later(n) &&
+        poly::metal_moe_mpp_a10_enabled() &&
+        metal_moe_mpp_a10_run(table, (int) L.gu_type, (int) L.d_type,
+                              L.gu_bytes, L.gu2(), n_expert_, n_used_,
+                              n_embd_, n_ff_exp_, n, clamp_exp_[(size_t) il],
+                              xn_, mmvq_ids, d_wts_, fo_, st_,
+                              /*xn_h_pre=*/nullptr, /*add_to_out=*/true,
+                              L.planar_q6_n8, L.planar_moe_n16)) {
+        moe_left_scale_ = nullptr;
+        return true;
+    }
     if (!rings_metal && all_cached() && !L.planar_q6_n8 && !L.planar_moe_n16 && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
         L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
         opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f &&
