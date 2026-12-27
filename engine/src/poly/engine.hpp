@@ -1136,6 +1136,10 @@ public:
     void save_rows(int64_t first, int64_t n, uint8_t* dst);
     /// Rows [first, first + n) out of what save_rows wrote for [from, from + count).
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+    /// Optional batching brackets around multi-block load_rows() restores (default no-op).
+    /// Defers redundant per-block GPU sync / host-KV clear / hot-ring rebuilds until end_load_rows().
+    void begin_load_rows();
+    void end_load_rows(bool commit_hot_ring = true);
     /// Parse STRATA_POLY_PINNED_ROW_RING (0/unset/invalid = disabled; 1 = 64 MiB; N >= 16 = clamp(N, 16, 64) MiB).
     static size_t parse_pinned_row_ring_env(const char* raw) noexcept;
     /// Active per-half pinned staging ring size in bytes for CUDA save_rows()/load_rows() (0 when disabled).
@@ -1787,6 +1791,8 @@ protected:
     virtual size_t card_row_bytes() const = 0;
     virtual void save_card_rows(int64_t first, int64_t n, uint8_t* dst) = 0;
     virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
+    virtual void begin_card_load_rows() {}
+    virtual void end_card_load_rows(bool commit_hot_ring) { (void) commit_hot_ring; }
     /// The scratch of the architecture's own kernels, a fbuf() each, for buf_rows_ tokens.  Called twice: the first
     /// time only counts.  With two layouts (scratch_layouts()) it is called again at each change of layout, and must
     /// do nothing but give the buffers their places.

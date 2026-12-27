@@ -25787,6 +25787,325 @@ void multimodal_radix_active_fork_cases() {
     }
 }
 
+struct BatchLoadFake : Fake {
+    bool in_batch = false;
+    int begin_calls = 0;
+    int end_calls = 0;
+    int end_commit_true = 0;
+    int end_commit_false = 0;
+    int load_rows_in_batch = 0;
+    int load_rows_outside_batch = 0;
+    int load_state_calls = 0;
+    bool saw_load_state_while_in_batch = false;
+    bool saw_reset_while_in_batch = false;
+    int throw_on_load_rows_index = -1;
+
+    void clear_batch_counters() {
+        begin_calls = 0;
+        end_calls = 0;
+        end_commit_true = 0;
+        end_commit_false = 0;
+        load_rows_in_batch = 0;
+        load_rows_outside_batch = 0;
+        load_state_calls = 0;
+        load_rows_calls = 0;
+        saw_load_state_while_in_batch = false;
+        saw_reset_while_in_batch = false;
+        throw_on_load_rows_index = -1;
+    }
+
+    void reset() {
+        if (in_batch) saw_reset_while_in_batch = true;
+        Fake::reset();
+    }
+
+    void begin_load_rows() {
+        check(!in_batch, "BatchLoadFake: begin_load_rows not re-entered");
+        in_batch = true;
+        ++begin_calls;
+    }
+
+    void end_load_rows(bool commit_hot_ring) {
+        check(in_batch, "BatchLoadFake: end_load_rows paired with begin_load_rows");
+        in_batch = false;
+        ++end_calls;
+        if (commit_hot_ring) ++end_commit_true;
+        else ++end_commit_false;
+    }
+
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        const int64_t idx = load_rows_calls;
+        if (in_batch) ++load_rows_in_batch;
+        else ++load_rows_outside_batch;
+        if (throw_on_load_rows_index >= 0 && idx == throw_on_load_rows_index) {
+            throw std::runtime_error("simulated mid-stream load_rows fault");
+        }
+        Fake::load_rows(src, from, count, first, n);
+    }
+
+    void load_state(const uint8_t* src, int64_t pos) {
+        if (in_batch) saw_load_state_while_in_batch = true;
+        ++load_state_calls;
+        Fake::load_state(src, pos);
+    }
+};
+
+static_assert(strata::poly::detail::HasLoadRowsBatchApi<BatchLoadFake>::value,
+              "BatchLoadFake satisfies HasLoadRowsBatchApi");
+static_assert(!strata::poly::detail::HasLoadRowsBatchApi<Fake>::value,
+              "Fake does not advertise HasLoadRowsBatchApi");
+
+void load_rows_batch_api_test() {
+    // 1. RAM-parked multi-block enter() brackets load_rows with begin_load_rows() / end_load_rows(false) before load_state().
+    {
+        CacheOptions o = options(64, 4);
+        o.every = 2048;
+        o.park_min = 1024;
+        ChatT<BatchLoadFake> c(o);
+        std::vector<int32_t> a = text(9101, 9000);
+        check(c.ask(a) == 0, "batch_load enter: conv A turn 1");
+        // Extend A so it parks with >= 2 row segments on switch.
+        std::vector<int32_t> b = text(9102, 5000);
+        check(c.ask(b) == 0, "batch_load enter: conv B parks conv A in RAM");
+
+        c.e.clear_batch_counters();
+        a = a + text(9103, 50);
+        const int64_t resumed = c.ask(a);
+        check(resumed == 8999, "batch_load enter: conv A resumed at 8999");
+        check(c.e.begin_calls == 1 && c.e.end_calls == 1 && c.e.end_commit_false == 1 && c.e.end_commit_true == 0 &&
+                  c.e.load_rows_in_batch >= 1 && c.e.load_rows_outside_batch == 0 && c.e.load_state_calls == 1 &&
+                  !c.e.saw_load_state_while_in_batch && !c.e.in_batch && c.e.holds(a),
+              "batch_load enter: begin once, load_rows in batch, end(false) before load_state");
+    }
+
+    // 2. Serialized restore() brackets multi-chunk load_rows AND closes batch cleanly on mid-stream cut.
+    {
+        ChatT<BatchLoadFake> src(options(0));
+        std::vector<int32_t> ids = text(9111, 5000);
+        src.ask(ids);
+        const size_t piece_bytes = 1000 * src.e.row_bytes();  // 1000 rows per chunk -> ceil(5003 / 1000) = 6 chunks
+        std::vector<uint8_t> bytes;
+        check(src.kept.save(piece_bytes, [&](const void* p, size_t n) {
+                  bytes.insert(bytes.end(), (const uint8_t*) p, (const uint8_t*) p + n);
+                  return true;
+              }),
+              "batch_load restore: save serialized conversation");
+
+        ChatT<BatchLoadFake> dst(options(0));
+        dst.e.clear_batch_counters();
+        size_t at = 0;
+        const auto r_ok = dst.kept.restore(bytes.size(), Fake::ctx, piece_bytes, [&](void* p, size_t n) {
+            if (n > bytes.size() - at) return false;
+            std::memcpy(p, bytes.data() + at, n);
+            at += n;
+            return true;
+        });
+        const int expect_chunks = (int) ((ids.size() + 999) / 1000);
+        check(r_ok == Conversations<BatchLoadFake>::Restored::ok && dst.e.holds(ids),
+              "batch_load restore: multi-chunk restore succeeded bit-exact");
+        check(dst.e.begin_calls == 1 && dst.e.end_calls == 1 && dst.e.end_commit_false == 1 &&
+                  dst.e.end_commit_true == 0 && dst.e.load_rows_in_batch == expect_chunks &&
+                  dst.e.load_rows_outside_batch == 0 && dst.e.load_state_calls == 1 &&
+                  !dst.e.saw_load_state_while_in_batch && !dst.e.in_batch,
+              "batch_load restore: 6 chunks bracketed with 1 begin / 1 end(false) before load_state");
+
+        // Mid-stream truncation must call end_load_rows(false) BEFORE e_.reset()!
+        ChatT<BatchLoadFake> dst_cut(options(0));
+        dst_cut.e.clear_batch_counters();
+        const size_t half = bytes.size() * 2 / 3;
+        size_t at2 = 0;
+        const auto r_cut = dst_cut.kept.restore(bytes.size(), Fake::ctx, piece_bytes, [&](void* p, size_t n) {
+            if (n > half - at2) return false;
+            std::memcpy(p, bytes.data() + at2, n);
+            at2 += n;
+            return true;
+        });
+        check(r_cut == Conversations<BatchLoadFake>::Restored::cut && dst_cut.e.begin_calls == 1 &&
+                  dst_cut.e.end_calls == 1 && dst_cut.e.end_commit_false == 1 && !dst_cut.e.in_batch &&
+                  !dst_cut.e.saw_reset_while_in_batch,
+              "batch_load restore: mid-stream cut calls end_load_rows(false) before reset()");
+    }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+    // 3. restore_from_disk(): multi-block restore + recoverable error rollback + unrecoverable exception unwind.
+    {
+        const std::string dir = disk_test_dir("batch_load_disk");
+        CacheOptions o = options(64, 4);
+        o.admit = [](size_t) { return false; };
+        o.disk_dir = dir;
+        o.disk_mib = 128;
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        ChatT<BatchLoadFake> c(o);
+        std::vector<int32_t> a = text(9121, 13000);  // 3 x 4096-cell blocks + 712-cell tail => 4 load_rows calls
+        check(c.ask(a) == 0, "batch_load disk: conv A turn 1");
+        std::vector<int32_t> b = text(9122, 5000);
+        check(c.ask(b) == 0, "batch_load disk: conv B parks conv A to disk");
+        c.kept.flush_disk();
+
+        // 3a. Normal multi-block disk restore
+        c.e.clear_batch_counters();
+        std::vector<int32_t> a2 = a + text(9123, 50);
+        check(c.ask(a2) == 12999, "batch_load disk: conv A restored from disk at 12999");
+        check(c.e.begin_calls == 1 && c.e.end_calls == 1 && c.e.end_commit_false == 1 && c.e.end_commit_true == 0 &&
+                  c.e.load_rows_in_batch == 4 && c.e.load_rows_outside_batch == 0 && c.e.load_state_calls == 1 &&
+                  !c.e.saw_load_state_while_in_batch && !c.e.in_batch && c.e.holds(a2),
+              "batch_load disk: 4 streamed blocks bracketed by 1 begin / 1 end(false) before load_state");
+
+        // 3b. Recoverable load_rows error mid-stream: end_load_rows(false) runs before e_.reset() and falls back cleanly.
+        {
+            CacheOptions o_rec = o;
+            o_rec.recoverable_load_error = [](const std::exception&) { return true; };
+            ChatT<BatchLoadFake> c_rec(o_rec);
+            c_rec.e.clear_batch_counters();
+            c_rec.e.throw_on_load_rows_index = 2;  // fail on 3rd block
+            const int64_t got = c_rec.kept.resume(a2);
+            check(got == 0 && c_rec.e.begin_calls == 1 && c_rec.e.end_calls == 1 &&
+                      c_rec.e.end_commit_false == 1 && c_rec.e.end_commit_true == 0 && !c_rec.e.in_batch &&
+                      !c_rec.e.saw_reset_while_in_batch && c_rec.e.load_state_calls == 0,
+                  "batch_load disk: recoverable mid-stream fault calls end_load_rows(false) before reset()");
+        }
+
+        // 3c. Unrecoverable exception mid-stream: RAII guard still calls end_load_rows(false) on unwind.
+        {
+            ChatT<BatchLoadFake> c_throw(o);
+            c_throw.e.clear_batch_counters();
+            c_throw.e.throw_on_load_rows_index = 1;
+            bool caught = false;
+            try {
+                (void) c_throw.kept.resume(a2);
+            } catch (const std::runtime_error&) {
+                caught = true;
+            }
+            check(caught && c_throw.e.begin_calls == 1 && c_throw.e.end_calls == 1 &&
+                      c_throw.e.end_commit_false == 1 && c_throw.e.end_commit_true == 0 && !c_throw.e.in_batch,
+                  "batch_load disk: unrecoverable mid-stream exception unwinds via end_load_rows(false)");
+        }
+
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+#endif
+}
+
+#if STRATA_POLY_HAVE_DISK_STORE
+void park_current_to_disk_admit_and_state_dedup_test() {
+    auto read_all_file = [](FILE* f) -> std::string {
+        std::fflush(f);
+        std::rewind(f);
+        std::string out;
+        char buf[1024];
+        while (const size_t got = std::fread(buf, 1, sizeof buf, f)) out.append(buf, got);
+        return out;
+    };
+
+    // 1. o_.admit() returning false forces park_current_to_disk() onto single-stage streamed write (no async spike),
+    //    records restore sub-timings, and reuses both disk_blocks AND disk_states on Turn 2!
+    {
+        const std::string dir = disk_test_dir("p02a_admit");
+        FILE* logf = std::tmpfile();
+        check(logf != nullptr, "p02a: opened temp log file");
+
+        std::atomic<int> admit_calls{0};
+        std::atomic<size_t> admit_max_bytes{0};
+        CacheOptions o = options(64, 4);
+        o.log = logf;
+        o.admit = [&](size_t bytes) {
+            admit_calls.fetch_add(1, std::memory_order_relaxed);
+            size_t cur = admit_max_bytes.load(std::memory_order_relaxed);
+            while (bytes > cur && !admit_max_bytes.compare_exchange_weak(cur, bytes)) {}
+            return false;
+        };
+        o.disk_dir = dir;
+        o.disk_mib = 128;
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat c(o);
+        const std::vector<int32_t> sys = text(9201, 5000);
+        std::vector<int32_t> a = sys + text(9202, 4000);  // 9000 tokens -> 2 blocks + 808 tail
+        check(c.ask(a) == 0, "p02a: conv A turn 1");
+
+        std::vector<int32_t> b = text(9203, 5000);
+        check(c.ask(b) == 0, "p02a: conv B triggers park_current_to_disk on conv A");
+        const auto st1 = c.kept.disk_stats();
+        check(admit_calls.load() > 0 && admit_max_bytes.load() >= (size_t) (2 * 4096 * 16),
+              "p02a: park_current_to_disk consulted o_.admit() with full async ram_need");
+        check(st1.queued_bytes == 0 && st1.files == 1 && st1.blocks_written == 2 && st1.states_written >= 2,
+              "p02a: streamed fallback persisted conv A synchronously with 0 queued async RAM");
+        const std::string log1 = read_all_file(logf);
+        check(log1.find("(disk, streamed)") != std::string::npos && log1.find("(disk, async)") == std::string::npos,
+              "p02a: log confirms streamed fallback and zero async multi-block enqueue when admit() refuses");
+
+        // Restore Conv A from disk -> populates disk_blocks & disk_states + logs sub-timings!
+        a = a + text(9204, 500);
+        check(c.ask(a) == 8999 && c.e.holds(a), "p02a: conv A turn 2 restored bit-exact from disk at 8999");
+        const std::string log2 = read_all_file(logf);
+        check(log2.find("restored 8999 tokens (disk: read=") != std::string::npos &&
+                  log2.find(" sink=") != std::string::npos && log2.find(" state=") != std::string::npos,
+              "p02a: restore_from_disk emitted sub-timing breakdown (read/sink/state)");
+
+        // Switch back to Conv B -> parks Conv A turn 2 (9503 tokens, still 2 full blocks + 1308 tail):
+        // blocks 0..1 AND restored checkpoints MUST be reused via existing_key without calling save_rows on blocks 0..1!
+        const int64_t saves_before = c.e.save_rows_calls;
+        b = b + text(9205, 100);
+        check(c.ask(b) == 4999 && c.e.holds(b), "p02a: conv B turn 2 restored bit-exact at 4999");
+        const auto st2 = c.kept.disk_stats();
+        check(c.e.save_rows_calls - saves_before == 1,
+              "p02a: turn 2 streamed park saved ONLY the 1 tail span (skipped save_rows on both reused 4096-cell blocks)");
+        check(st2.blocks_deduped >= 2 && st2.states_deduped >= 2,
+              "p02a: turn 2 deduplicated both full blocks AND restored checkpoint states via disk_states");
+
+        // Final bit-exact verification of Conv A Turn 2 restored back from disk!
+        a = a + text(9206, 40);
+        check(c.ask(a) == 9502 && c.e.holds(a), "p02a: conv A turn 3 restored bit-exact after state/block dedup park");
+
+        std::fclose(logf);
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // 2. o_.available() smaller than ram_need ALSO forces park_current_to_disk() onto streamed write!
+    {
+        const std::string dir = disk_test_dir("p02a_avail");
+        FILE* logf = std::tmpfile();
+        check(logf != nullptr, "p02a avail: opened temp log file");
+
+        CacheOptions o = options(0, 0);  // park_mib = 0 -> straight to park_current_to_disk()
+        o.log = logf;
+        o.admit = [](size_t) { return true; };
+        o.available = []() -> std::optional<size_t> { return size_t{4096}; };  // < ram_need
+        o.disk_dir = dir;
+        o.disk_mib = 128;
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat c(o);
+        std::vector<int32_t> a = text(9211, 9000);
+        check(c.ask(a) == 0, "p02a avail: conv A turn 1");
+        std::vector<int32_t> b = text(9212, 5000);
+        check(c.ask(b) == 0, "p02a avail: conv B forces conv A park");
+        const std::string log = read_all_file(logf);
+        check(log.find("(disk, streamed)") != std::string::npos && log.find("(disk, async)") == std::string::npos,
+              "p02a avail: tight o_.available() forces streamed write instead of async multi-block allocation");
+
+        a = a + text(9213, 50);
+        check(c.ask(a) == 8999 && c.e.holds(a), "p02a avail: restored bit-exact from streamed write");
+
+        std::fclose(logf);
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+}
+#endif
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -25842,7 +26161,9 @@ int main() {
     disk_shutdown_active_flush_guards();
     flush_to_disk_store_and_bound_batch_slot_cases();
     flush_to_disk_store_review_regressions();
+    park_current_to_disk_admit_and_state_dedup_test();
 #endif
+    load_rows_batch_api_test();
     park_skipped_when_rows_cannot_be_saved();
     auto_prefix_skipped_when_rows_cannot_be_saved();
     flush_to_disk_and_bound_batch_slot_cases();

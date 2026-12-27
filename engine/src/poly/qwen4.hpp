@@ -64,6 +64,8 @@ public:
     std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    void begin_card_load_rows() override;
+    void end_card_load_rows(bool commit_hot_ring) override;
     bool supports_pinned_park() const noexcept override;
     size_t pinned_park_flat_bytes(int64_t first, int64_t n) const override;
     PinnedParkAlloc alloc_pinned_park_buffer(size_t bytes) override;
@@ -1614,6 +1616,8 @@ private:
     std::vector<uint8_t> df2_ring_save_tmp_;
 #endif
 #endif
+    bool in_load_rows_batch_ = false;
+    int64_t load_rows_batch_hi_ = 0;
 };
 
 }  // namespace strata::poly

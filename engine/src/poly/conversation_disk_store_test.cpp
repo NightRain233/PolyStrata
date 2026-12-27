@@ -788,6 +788,300 @@ void test_fits_and_put_existing_block_reuse_vs_queue_cap() {
     remove_dir(dir2);
 }
 
+// 11. Persistent reader pool: multi-chunk sequential & concurrent load_streamed() + clean close/reopen
+void test_persistent_reader_pool() {
+    const std::string dir = make_temp_dir("readpool");
+    constexpr size_t kRow = 2048;     // 4096 * 2048 = 8 MiB per block (2 x 4 MiB read chunks -> multi-worker)
+    constexpr size_t kState = 64 << 10;
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0x9988776655443322ull;
+    opts.budget_bytes = 256ull << 20;
+    opts.space_floor_bytes = 0;
+
+    DiskConversationStore st;
+    std::string err;
+    check(st.open(opts, err), "readpool: open store");
+
+    // Store two 3-block (12288-token, 24 MiB) conversations so each block fans out across persistent readers.
+    const auto conv_a = make_tokens(111, 3 * (size_t) kDiskBlockCells);
+    const auto conv_b = make_tokens(112, 3 * (size_t) kDiskBlockCells);
+    check(st.write(build_snapshot(conv_a, {4096, 12288}, kRow, kState), err), "readpool: write conv A");
+    check(st.write(build_snapshot(conv_b, {4096, 12288}, kRow, kState), err), "readpool: write conv B");
+
+    const auto qa = concat(conv_a, make_tokens(113, 8));
+    const auto qb = concat(conv_b, make_tokens(114, 8));
+    const DiskMatch ma = st.best(qa.data(), qa.size());
+    const DiskMatch mb = st.best(qb.data(), qb.size());
+    check(ma.tokens == 12288 && mb.tokens == 12288, "readpool: match both conversations");
+
+    auto verify_load = [&](DiskConversationStore& store, const DiskMatch& m, const std::vector<int32_t>& want_ids) {
+        DiskRestoreResult res;
+        std::vector<uint8_t> rows((size_t) m.tokens * kRow, 0);
+        std::string lerr;
+        const bool ok = store.load_streamed(
+            m, res,
+            [&](int64_t from, int64_t /*count*/, int64_t first, int64_t n, const uint8_t* data) {
+                std::memcpy(rows.data() + (size_t) first * kRow, data + (size_t) (first - from) * kRow,
+                            (size_t) n * kRow);
+                return true;
+            },
+            lerr);
+        return ok && verify_restored_rows(want_ids, m.tokens, kRow, rows) &&
+               res.match_state == *synth_state(want_ids, m.tokens, kState);
+    };
+
+    // 6 back-to-back sequential restores reusing the persistent reader pool
+    for (int round = 0; round < 6; ++round) {
+        const bool a_turn = (round % 2 == 0);
+        check(verify_load(st, a_turn ? ma : mb, a_turn ? conv_a : conv_b),
+              "readpool: back-to-back sequential restore bit-exact");
+    }
+
+    // Concurrent load_streamed() from 2 threads: 2nd safely falls back to inline single-thread execution
+    std::atomic<bool> ok1{false}, ok2{false};
+    std::thread t1([&] {
+        bool all = true;
+        for (int i = 0; i < 3; ++i) all = all && verify_load(st, ma, conv_a);
+        ok1.store(all, std::memory_order_release);
+    });
+    std::thread t2([&] {
+        bool all = true;
+        for (int i = 0; i < 3; ++i) all = all && verify_load(st, mb, conv_b);
+        ok2.store(all, std::memory_order_release);
+    });
+    t1.join();
+    t2.join();
+    check(ok1.load() && ok2.load(), "readpool: concurrent load_streamed() restores bit-exact without deadlock");
+
+    // Clean close + reopen on the SAME store object, then restore again
+    st.close();
+    check(st.open(opts, err), "readpool: reopen same store instance after close");
+    const DiskMatch ma2 = st.best(qa.data(), qa.size());
+    check(ma2.tokens == 12288 && verify_load(st, ma2, conv_a),
+          "readpool: reopened store restores bit-exact via fresh reader pool");
+    st.close();
+    remove_dir(dir);
+}
+
+// 12. ScopedWritePause: pauses delayed background writer during load_streamed(), no deadlock with write()/close()
+void test_scoped_write_pause() {
+    const std::string dir = make_temp_dir("writepause");
+    constexpr size_t kRow = 256;      // 1 MiB per block
+    constexpr size_t kState = 32 << 10;
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0xA1B2C3D4E5F60718ull;
+    opts.budget_bytes = 256ull << 20;
+    opts.space_floor_bytes = 0;
+
+    DiskConversationStore st;
+    std::string err;
+    check(st.open(opts, err), "writepause: open store");
+
+    // Persist Room A first.
+    const auto room_a = make_tokens(121, 16384);
+    check(st.write(build_snapshot(room_a, {4096, 16384}, kRow, kState), err), "writepause: write room A");
+    check(st.stats().written == 1, "writepause: room A persisted");
+
+    // Slow down background chunks so Room B stays in flight across pause/restore.
+    st.set_test_write_chunk_delay_ms(30);
+    const auto room_b = make_tokens(122, 32768);
+    check(st.put(build_snapshot(room_b, {4096, 32768}, kRow, kState), 64ull << 20), "writepause: queue room B");
+
+    // Pause background writes while loading Room A (including nested refcounted ScopedWritePause).
+    {
+        DiskConversationStore::ScopedWritePause outer(&st);
+        {
+            DiskConversationStore::ScopedWritePause inner(&st);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        // Still paused after inner release; load_streamed on Room A must succeed cleanly without deadlock.
+        const auto qa = concat(room_a, make_tokens(123, 8));
+        const DiskMatch ma = st.best(qa.data(), qa.size());
+        check(ma.tokens == 16384, "writepause: match room A while writes paused");
+        DiskRestoreResult res_a;
+        std::vector<uint8_t> rows_a((size_t) 16384 * kRow, 0);
+        check(st.load_streamed(
+                  ma, res_a,
+                  [&](int64_t from, int64_t /*count*/, int64_t first, int64_t n, const uint8_t* data) {
+                      std::memcpy(rows_a.data() + (size_t) first * kRow, data + (size_t) (first - from) * kRow,
+                                  (size_t) n * kRow);
+                      return true;
+                  },
+                  err),
+              "writepause: load_streamed succeeds while background writes are paused");
+        check(verify_restored_rows(room_a, 16384, kRow, rows_a), "writepause: room A rows bit-exact");
+        check(!st.holds_durable(room_b), "writepause: delayed room B stays paused during foreground restore");
+
+        // Synchronous write() while ScopedWritePause is held must NOT deadlock on write_mu_!
+        st.set_test_write_chunk_delay_ms(0);
+        const auto room_c = make_tokens(124, 4096);
+        check(st.write(build_snapshot(room_c, {4096}, kRow, kState), err),
+              "writepause: synchronous write() completes without deadlock even if invoked while paused");
+    }
+
+    // Outer pause released -> background Room B resumes and completes cleanly!
+    check(st.flush_for(std::chrono::seconds(5)), "writepause: resumed background write drains cleanly");
+    check(st.holds_durable(room_b), "writepause: room B durably persisted after resume");
+    const auto qb = concat(room_b, make_tokens(125, 8));
+    const DiskMatch mb = st.best(qb.data(), qb.size());
+    check(mb.tokens == 32768, "writepause: match room B after resume");
+    DiskRestoreResult res_b;
+    std::vector<uint8_t> rows_b((size_t) 32768 * kRow, 0);
+    check(st.load_streamed(
+              mb, res_b,
+              [&](int64_t from, int64_t /*count*/, int64_t first, int64_t n, const uint8_t* data) {
+                  std::memcpy(rows_b.data() + (size_t) first * kRow, data + (size_t) (first - from) * kRow,
+                              (size_t) n * kRow);
+                  return true;
+              },
+              err),
+          "writepause: load_streamed restores room B");
+    check(verify_restored_rows(room_b, 32768, kRow, rows_b), "writepause: room B rows bit-exact");
+
+    // close() while paused must NEVER hang (stop_ wakes wait_if_writes_paused()).
+    st.set_test_write_chunk_delay_ms(10);
+    st.pause_writes();
+    const auto room_d = make_tokens(126, 8192);
+    check(st.put(build_snapshot(room_d, {4096, 8192}, kRow, kState), 64ull << 20), "writepause: queue room D");
+    st.set_test_write_chunk_delay_ms(0);
+    st.close();
+    st.resume_writes();
+    check(st.stats().written >= 3, "writepause: close() completed without hanging under active pause");
+    remove_dir(dir);
+}
+
+// 13. Checkpoint state existing_key deduplication (put/write/load_streamed queued & on-disk + eviction retry)
+void test_checkpoint_existing_key_dedup() {
+    const std::string dir = make_temp_dir("cpdedup");
+    constexpr size_t kRow = 64;
+    constexpr size_t kState = 8192;
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0x135724689ABCDEF0ull;
+    opts.budget_bytes = 128ull << 20;
+    opts.space_floor_bytes = 0;
+
+    DiskConversationStore st;
+    std::string err;
+    check(st.open(opts, err), "cpdedup: open store");
+
+    // Turn 1: 9000 tokens, 3 checkpoints [2048, 5000, 9000].
+    const auto t1 = make_tokens(131, 9000);
+    check(st.put(build_snapshot(t1, {2048, 5000, 9000}, kRow, kState), 64ull << 20), "cpdedup: put turn 1");
+    st.flush();
+    const DiskStoreStats s1 = st.stats();
+    check(s1.states_written == 3 && s1.states_deduped == 0 && s1.blocks_written == 2,
+          "cpdedup: turn 1 wrote 3 state files and 2 block files");
+
+    // load_streamed() populates prefix_key & content_key on restored checkpoints; published_keys() returns all 3!
+    const auto q1 = concat(t1, make_tokens(132, 8));
+    const DiskMatch m1 = st.best(q1.data(), q1.size());
+    DiskRestoreResult res1;
+    check(st.load_streamed(
+              m1, res1, [](int64_t, int64_t, int64_t, int64_t, const uint8_t*) { return true; }, err),
+          "cpdedup: load_streamed turn 1");
+    check(res1.checkpoints.size() == 2 && res1.checkpoints[0].pos == 2048 && res1.checkpoints[1].pos == 9000 &&
+              res1.checkpoints[0].content_key != 0 && res1.checkpoints[1].content_key != 0 &&
+              st.has_state(res1.checkpoints[0].content_key) && st.has_state(res1.checkpoints[1].content_key),
+          "cpdedup: load_streamed populated content_key and has_state() sees stored checkpoint files");
+
+    std::vector<DiskRestoredBlockMeta> pub_blocks;
+    std::vector<DiskPublishedStateMeta> pub_states;
+    check(st.published_keys(t1, pub_blocks, pub_states) && pub_blocks.size() == 2 && pub_states.size() == 3,
+          "cpdedup: published_keys returned all 2 blocks and 3 checkpoints");
+
+    // Turn 2: 13000 tokens reusing blocks 0..1 AND all 3 earlier checkpoints [2048, 5000, 9000] via existing_key!
+    const auto t2 = concat(t1, make_tokens(133, 4000));
+    DiskConversationSnapshot snap2 = build_snapshot(t2, {2048, 5000, 9000, 13000}, kRow, kState);
+    const uint64_t full_ram = snap2.resident_ram_bytes();
+    const uint64_t full_est = snap2.estimated_bytes();
+    for (size_t b = 0; b < 2; ++b) {
+        snap2.blocks[b].existing_key = pub_blocks[b].content_key;
+        snap2.blocks[b].data = {};
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        snap2.checkpoints[i].existing_key = pub_states[i].content_key;
+        snap2.checkpoints[i].state = {};
+    }
+    check(snap2.resident_ram_bytes() == full_ram - 2 * kDiskBlockCells * kRow - 3 * kState,
+          "cpdedup: resident_ram_bytes excludes reused blocks and checkpoint states");
+    check(snap2.estimated_bytes() == full_est,
+          "cpdedup: estimated_bytes preserves full on-disk size for existing_key checkpoints");
+
+    // Enqueue Turn 2 while paused so we can ALSO verify load_streamed() on a STILL-QUEUED snapshot with existing_key states!
+    {
+        DiskConversationStore::ScopedWritePause pause(&st);
+        check(st.put(std::move(snap2), 64ull << 20), "cpdedup: put turn 2 with existing_key states & blocks");
+
+        // Restore queued Turn 2 at 5000 (an existing_key checkpoint!) AND at 13000 (root is existing_key!).
+        auto q_cut5k = std::vector<int32_t>(t2.begin(), t2.begin() + 5000);
+        q_cut5k.push_back(999999);
+        const DiskMatch mq5k = st.best(q_cut5k.data(), q_cut5k.size());
+        check(mq5k.tokens == 5000, "cpdedup: queued turn 2 matches at 5000");
+        DiskRestoreResult res_q5k;
+        std::vector<uint8_t> rows_q5k((size_t) 5000 * kRow, 0);
+        check(st.load_streamed(
+                  mq5k, res_q5k,
+                  [&](int64_t from, int64_t /*count*/, int64_t first, int64_t n, const uint8_t* data) {
+                      std::memcpy(rows_q5k.data() + (size_t) first * kRow, data + (size_t) (first - from) * kRow,
+                                  (size_t) n * kRow);
+                      return true;
+                  },
+                  err),
+              "cpdedup: queued load_streamed reads existing_key checkpoint at 5000");
+        check(verify_restored_rows(t2, 5000, kRow, rows_q5k) &&
+                  res_q5k.match_state == *synth_state(t2, 5000, kState) && res_q5k.checkpoints.size() == 2 &&
+                  res_q5k.checkpoints[0].state == *synth_state(t2, 2048, kState) &&
+                  res_q5k.checkpoints[0].content_key == pub_states[0].content_key &&
+                  res_q5k.checkpoints[1].content_key == pub_states[1].content_key,
+              "cpdedup: queued existing_key checkpoints restored bit-exact with keys");
+    }
+    st.flush();
+
+    const DiskStoreStats s2 = st.stats();
+    check(s2.states_written == 4 && s2.states_deduped == 3 && s2.blocks_written == 3 && s2.blocks_deduped == 2,
+          "cpdedup: turn 2 reused all 3 earlier state files with 0 rewrite and wrote ONLY state 13000");
+
+    // Verify on-disk restore of Turn 2 at 13000 is bit-exact!
+    const auto q2 = concat(t2, make_tokens(134, 8));
+    const DiskMatch m2 = st.best(q2.data(), q2.size());
+    check(m2.tokens == 13000, "cpdedup: on-disk turn 2 matches at 13000");
+    DiskRestoreResult res2;
+    std::vector<uint8_t> rows2((size_t) 13000 * kRow, 0);
+    check(st.load_streamed(
+              m2, res2,
+              [&](int64_t from, int64_t /*count*/, int64_t first, int64_t n, const uint8_t* data) {
+                  std::memcpy(rows2.data() + (size_t) first * kRow, data + (size_t) (first - from) * kRow,
+                              (size_t) n * kRow);
+                  return true;
+              },
+              err),
+          "cpdedup: on-disk load_streamed turn 2");
+    check(verify_restored_rows(t2, 13000, kRow, rows2) && res2.match_state == *synth_state(t2, 13000, kState) &&
+              res2.checkpoints.size() == 2 && res2.checkpoints[0].state == *synth_state(t2, 2048, kState),
+          "cpdedup: on-disk turn 2 KV and checkpoint states restored bit-exact");
+
+    // Evicted / missing existing_key state MUST cause put() and write() to fail cleanly so caller retries!
+    const auto t3 = concat(t2, make_tokens(135, 1000));
+    DiskConversationSnapshot bad_state_snap = build_snapshot(t3, {2048, 13000, 14000}, kRow, kState);
+    bad_state_snap.checkpoints[0].existing_key = 0xDEADBEEF12345678ull;
+    bad_state_snap.checkpoints[0].state = {};
+    check(!st.put(std::move(bad_state_snap), 64ull << 20),
+          "cpdedup: put() refuses missing existing_key state cleanly");
+    DiskConversationSnapshot bad_state_snap2 = build_snapshot(t3, {2048, 13000, 14000}, kRow, kState);
+    bad_state_snap2.checkpoints[0].existing_key = 0xDEADBEEF12345678ull;
+    bad_state_snap2.checkpoints[0].state = {};
+    check(!st.write(bad_state_snap2, err), "cpdedup: write() refuses missing existing_key state cleanly");
+    // Retry without existing_key succeeds bit-exact!
+    check(st.write(build_snapshot(t3, {2048, 13000, 14000}, kRow, kState), err) && st.holds_durable(t3),
+          "cpdedup: retry without missing existing_key succeeds cleanly");
+
+    st.close();
+    remove_dir(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -799,6 +1093,9 @@ int main() {
     test_async_backpressure_and_zero_stall();
     test_prefault_pool();
     test_fits_and_put_existing_block_reuse_vs_queue_cap();
+    test_persistent_reader_pool();
+    test_scoped_write_pause();
+    test_checkpoint_existing_key_dedup();
     std::printf("conversation_disk_store_test: %d checks passed\n", g_checks);
     return 0;
 }

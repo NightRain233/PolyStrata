@@ -152,6 +152,7 @@ struct DiskCheckpointSnapshot {
     int64_t pos = 0;
     bool is_root = false;
     DiskByteSource state;
+    uint64_t existing_key = 0;    ///< non-zero: reuse already-stored state file without re-copying bytes
 };
 
 struct DiskBlockSnapshot {
@@ -201,6 +202,14 @@ struct DiskRestoredCheckpoint {
     int64_t pos = 0;
     bool is_root = false;
     std::vector<uint8_t> state;
+    uint64_t prefix_key = 0;
+    uint64_t content_key = 0;
+};
+
+struct DiskPublishedStateMeta {
+    int64_t pos = 0;
+    uint64_t prefix_key = 0;
+    uint64_t content_key = 0;
 };
 
 struct DiskRestoredBlockMeta {
@@ -273,6 +282,36 @@ public:
     /// Whether a content-addressed 4096-cell block file with `content_key` currently exists in the store index.
     bool has_block(uint64_t content_key) const;
 
+    /// Whether a content-addressed checkpoint state file with `content_key` currently exists in the store index.
+    bool has_state(uint64_t content_key) const;
+
+    /// Populate durably published block & checkpoint state keys for exact token sequence `ids`.
+    bool published_keys(const std::vector<int32_t>& ids, std::vector<DiskRestoredBlockMeta>& blocks_out,
+                        std::vector<DiskPublishedStateMeta>& states_out) const;
+
+    /// Pause / resume background async disk writes (refcounted) so foreground restores get uncontended SSD read bandwidth.
+    void pause_writes();
+    void resume_writes();
+
+    class ScopedWritePause {
+    public:
+        explicit ScopedWritePause(DiskConversationStore* store) noexcept : store_(store) {
+            if (store_) store_->pause_writes();
+        }
+        ~ScopedWritePause() noexcept { release(); }
+        void release() noexcept {
+            if (store_) {
+                store_->resume_writes();
+                store_ = nullptr;
+            }
+        }
+        ScopedWritePause(const ScopedWritePause&) = delete;
+        ScopedWritePause& operator=(const ScopedWritePause&) = delete;
+
+    private:
+        DiskConversationStore* store_ = nullptr;
+    };
+
     /// Mark entry MRU so LRU eviction spares it.
     void touch(const DiskMatch& m);
 
@@ -319,10 +358,16 @@ private:
     };
 
     void writer_loop();
+    void wait_if_writes_paused();
+    void reader_worker(int tid);
+    void stop_read_pool();
+    void run_read_workers(int n_threads, const std::function<void(int, DiskAlignedBuf&)>& work);
     bool write_job(Job& job, const DiskConversationSnapshot& snap, uint64_t& wrote, uint64_t& whole,
-                   std::string& error, std::string* staged, const std::function<void()>& progress);
+                   std::string& error, std::string* staged, const std::function<void()>& progress,
+                   const std::function<void()>& pause_check);
     bool write_now(Job& job, const DiskConversationSnapshot& snap, uint64_t& wrote, uint64_t& whole,
-                   std::string& error, std::string* staged, const std::function<void()>& progress);
+                   std::string& error, std::string* staged, const std::function<void()>& progress,
+                   const std::function<void()>& pause_check);
     std::unique_ptr<Entry> make_entry(const DiskConversationSnapshot& snap, uint64_t key,
                                       const std::string& name, uint64_t bytes) const;
     std::vector<const Entry*> superseded_locked(const Entry& e) const;
@@ -366,7 +411,27 @@ private:
     bool stop_ = false;
     bool busy_ = false;
     DiskStoreStats stats_;
-    std::vector<std::unique_ptr<DiskAlignedBuf>> read_bufs_;
+    struct ReadPool {
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::vector<std::thread> workers;
+        std::vector<std::unique_ptr<DiskAlignedBuf>> bufs;
+        bool started = false;
+        bool stop = false;
+        bool busy = false;
+        uint64_t generation = 0;
+        int active_workers = 0;
+        int remaining_workers = 0;
+        const std::function<void(int)>* task = nullptr;
+    };
+
+    ReadPool read_pool_;
+    std::atomic<int> write_pause_count_{0};
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<int> direct_waiting_atomic_{0};
+    mutable std::mutex pause_mu_;
+    std::condition_variable pause_cv_;
     std::thread thread_;
 
     // Test-only fault/timing hooks (null / 0 in production)
