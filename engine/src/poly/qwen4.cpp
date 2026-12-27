@@ -5214,8 +5214,11 @@ void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
 }
 
 void Qwen4::on_bind(int prev, int next) {
-    (void) prev;
     if (in_kv_reclaim_hook()) return;
+    if (prev != next) {
+        in_load_rows_batch_ = false;
+        load_rows_batch_hi_ = 0;
+    }
     prefetched_il_ = -1;
     if (qsa_gather_cache_seq_ != next) invalidate_qsa_gather_epoch();
     if (qsa_mc_hi_ > 0 && qsa_mc_seq_ != next) qsa_mc_clear();
@@ -17642,7 +17645,13 @@ void Qwen4::on_end_read() {
     if (kv_cold_fd_ >= 0 && kv_cold_dirty_fsync_) {
         // Flush dirty UBC pages to clean reclaimable state (regular fsync, NOT F_FULLFSYNC) before
         // Engine::end_read() measures metal_host_available() for post-prefill expert cache refill.
+        const auto fsync_t0 = std::chrono::steady_clock::now();
         (void) ::fsync(kv_cold_fd_);
+        const double fsync_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fsync_t0).count();
+        if (fsync_ms >= 20.0) {
+            std::fprintf(stderr, "strata-poly: kv_cold fsync %.1f ms\n", fsync_ms);
+        }
         kv_cold_dirty_fsync_ = false;
     }
 #endif
@@ -19484,6 +19493,8 @@ void Qwen4::on_reset() {
     const bool reclaiming = in_kv_reclaim_hook();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
     if (!reclaiming) {
+        in_load_rows_batch_ = false;
+        load_rows_batch_hi_ = 0;
         prefetched_il_ = -1;
         prompt_end_hint_ = -1;
 #if defined(STRATA_GPU_METAL)
@@ -26622,27 +26633,55 @@ bool Qwen4::export_kv_cow_row_spans(uint64_t id, int64_t at, size_t piece_rows,
 }
 #endif
 
+void Qwen4::begin_card_load_rows() {
+    qsa_mc_clear();
+    if (batch_hostkv_on()) {
+        bump_hk_epoch(bound_);
+    } else if (hostkv_on()) {
+        hk_clear_all();
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "begin_load_rows");
+    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "begin_load_rows kv_stream");
+#if defined(STRATA_GPU_METAL)
+    kv_cold_flush_all(/*already_synced=*/true);
+#endif
+    prefetched_il_ = -1;
+    in_load_rows_batch_ = true;
+    load_rows_batch_hi_ = 0;
+}
+
+void Qwen4::end_card_load_rows(bool commit_hot_ring) {
+    in_load_rows_batch_ = false;
+    const int64_t hi = load_rows_batch_hi_;
+    load_rows_batch_hi_ = 0;
+    if (commit_hot_ring && hi > 0 && kv_ring() > 0 && !basinkv_on()) {
+        sync_hot_ring(hi);
+    }
+}
+
 void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
-    qsa_mc_clear();
+    if (!in_load_rows_batch_) qsa_mc_clear();
 #if defined(STRATA_POLY_HAS_KV_COW)
     // Never mutate an immutable shared PfxSlab: materialize private contiguous buffers if loading below pfx_len.
     if (n > 0 && seq_kv_cow_pfx_len(bound_) > 0 && first < seq_kv_cow_pfx_len(bound_))
         materialize_bound_kv_cow_prefix(seq_kv_cow_pfx_len(bound_));
 #endif
     cover(first + n);
-    if (batch_hostkv_on()) {
-        bump_hk_epoch(bound_);
-    } else if (hostkv_on()) {
-        hk_clear_all();
-    }   // rows older than the ring change under the cache
-    ck(cudaStreamSynchronize(cs(st_)), "load rows");
-    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "load rows kv_stream");
+    if (!in_load_rows_batch_) {
+        if (batch_hostkv_on()) {
+            bump_hk_epoch(bound_);
+        } else if (hostkv_on()) {
+            hk_clear_all();
+        }   // rows older than the ring change under the cache
+        ck(cudaStreamSynchronize(cs(st_)), "load rows");
+        if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "load rows kv_stream");
 #if defined(STRATA_GPU_METAL)
-    kv_cold_flush_all(/*already_synced=*/true);
+        kv_cold_flush_all(/*already_synced=*/true);
 #endif
-    prefetched_il_ = -1;
+        prefetched_il_ = -1;
+    }
     if (n == 0) return;
 
     const int ring = kv_ring();
@@ -27268,7 +27307,13 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         }
         src += (size_t) count * key_b;
     }
-    if (ring > 0 && !basinkv_on()) sync_hot_ring(first + n);
+    if (ring > 0 && !basinkv_on()) {
+        if (in_load_rows_batch_) {
+            load_rows_batch_hi_ = std::max(load_rows_batch_hi_, first + n);
+        } else {
+            sync_hot_ring(first + n);
+        }
+    }
 }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \

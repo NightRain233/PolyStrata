@@ -22164,6 +22164,18 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
 }
 
+void Engine::begin_load_rows() {
+    OnCard here(device_, split_);
+    begin_card_load_rows();
+    if (next_) next_->begin_load_rows();
+}
+
+void Engine::end_load_rows(bool commit_hot_ring) {
+    OnCard here(device_, split_);
+    end_card_load_rows(commit_hot_ring);
+    if (next_) next_->end_load_rows(commit_hot_ring);
+}
+
 bool Engine::parse_cuda_opt_in_bool_env(const char* raw) noexcept {
     if (!raw) return false;
     const auto is_ws = [](char c) noexcept {
