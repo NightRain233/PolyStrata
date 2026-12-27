@@ -50024,6 +50024,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_MOE_NVFP4",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_nvfp4_sm120.cu",
+     "line": 1334,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1/true/on/yes: Opt-in Blackwell sm_120a grouped MoE-NVFP4 decode and batch operators inside moe_card() (R=1 256T fused FP32-activation GEMV, R=2..5 grouped FP32-activation GEMV, R=6..32 64x16 and R=33..256 64x32 single-stream m16n8k64 W4A4x2 Tensor Core with rr <= 2048; default OFF with 0 B extra VRAM; always inactive on HIP/Metal/SYCL/<sm_120; engine/src/poly/moe_nvfp4_sm120.cu).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_MOE_Q3_OPT",
    "backends": [
     "cuda"
