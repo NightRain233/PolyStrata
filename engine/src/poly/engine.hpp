@@ -3109,6 +3109,7 @@ protected:
     };
     MetalHeadroomBreakdown metal_host_headroom_breakdown();
     size_t metal_host_headroom();
+    size_t metal_flat_prefill_reclaimable_headroom_bytes();
     void metal_invalidate_graphs();
     void metal_sync_memory();
     void metal_release_dev_ptr(void* p, bool nothrow = false);
@@ -3166,6 +3167,7 @@ protected:
     bool metal_has_pre_vision_vm_ = false;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
+    bool metal_vision_released_ = false;
     int metal_whole_chunk_ = 0;
     int metal_end_read_stage_free_env_ = -1;
     bool metal_stage_temp_released_ = false;

@@ -18132,14 +18132,35 @@ bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
     case KvFmt::kFp16:  in.kv_fmt = MetalHkFlatKvFmt::kFp16; break;
     default:            in.kv_fmt = MetalHkFlatKvFmt::kOther; break;
     }
+    in.has_images = !images_.empty();
+    in.elastic_vision_released = metal_vision_released_;
+    in.external_reserve_bytes = metal_external_reserve_bytes();
     size_t total_row_bytes = 0;
+    size_t current_kv_bytes = 0;
     for (const Buf& b : bufs_) {
-        if (b.per == 1) total_row_bytes += b.bytes;
+        if (b.per == 1) {
+            total_row_bytes += b.bytes;
+            current_kv_bytes = saturating_add_sz(current_kv_bytes, b.capacity);
+        }
     }
     in.total_kv_row_bytes = total_row_bytes;
+    in.current_kv_bytes = current_kv_bytes;
+    in.reclaimable_headroom_bytes = std::numeric_limits<size_t>::max();
 
-    const MetalHkFlatPrefillEligibilityResult res = metal_hk_flat_prefill_eligible(in);
-    if (!res.eligible) return false;
+    MetalHkFlatPrefillEligibilityResult res = metal_hk_flat_prefill_eligible(in);
+    if (res.eligible && res.projected_bytes > in.current_kv_bytes) {
+        in.reclaimable_headroom_bytes = metal_flat_prefill_reclaimable_headroom_bytes();
+        res = metal_hk_flat_prefill_eligible(in);
+    }
+    if (!res.eligible) {
+        if (in.end >= kMetalHkFlatPrefillMinRows) {
+            std::fprintf(stderr,
+                         "strata-poly: Metal host-KV flat prefill skipped (%s; end=%lld, images=%zu, ext_res=%.1f MiB)\n",
+                         res.reason, (long long) in.end, images_.size(),
+                         double(in.external_reserve_bytes) / 1048576.0);
+        }
+        return false;
+    }
 
     const int64_t prev_kv_rows = kv_rows_;
     metal_prompt_active_ = true;
@@ -18181,11 +18202,12 @@ bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
     metal_invalidate_graphs();
     std::fprintf(
         stderr,
-        "strata-poly: Metal host-KV flat prefill armed: %lld rows (%.1f MiB flat KV, cap=%lld); "
+        "strata-poly: Metal host-KV flat prefill armed: %lld rows (%.1f MiB flat KV, cap=%lld, vision=%s); "
         "will demote layer-by-layer to cold store + ring=%d at end_read\n",
         (long long) res.target_rows,
         double(res.projected_bytes) / 1048576.0,
         (long long) metal_hk_flat_prefill_max_rows(in.kv_fmt),
+        in.has_images ? "elastic-released" : "none",
         in.kv_ring_base);
     return true;
 }
