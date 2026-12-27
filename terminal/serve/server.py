@@ -2936,6 +2936,18 @@ def clean_stop_drain_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def server_parallel_startup_enabled() -> bool:
+    """Overlap tokenizer load with engine startup and launch non-elastic Vision asynchronously after READY (default on)."""
+    raw = os.environ.get("STRATA_SERVER_PARALLEL_STARTUP", "").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def startup_prof_enabled() -> bool:
+    """Opt-in startup timing breakdown printed to stderr (STRATA_STARTUP_PROF=1)."""
+    raw = os.environ.get("STRATA_STARTUP_PROF", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def _kmp_lps(pat: tuple[int, ...]) -> list[int]:
     lps = [0] * len(pat)
     length = 0
@@ -10314,6 +10326,14 @@ class Vision:
         self.proc = None
         self.stopped = True
         self.lock = threading.Lock()
+        self._start_lock = threading.Lock()
+        self._ready_event = threading.Event()
+        self._ready_event.set()
+        self._start_error: BaseException | None = None
+        self._start_aborted = False
+        self._start_thread: threading.Thread | None = None
+        self._stop_event: threading.Event | None = None
+        self._closed = False
         self.frame_store = vision_preencode.FrameStore()
         self.cache: dict[str, tuple[Path, int]] = {}
         self.meta_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
@@ -10470,24 +10490,201 @@ class Vision:
             return True
         return False
 
-    def _start(self):
+    def _ensure_async_state(self) -> None:
+        """Lazily populate async startup attributes so Vision.__new__(Vision) test instances stay safe."""
+        d = self.__dict__
+        if "_start_lock" not in d:
+            d["_start_lock"] = threading.Lock()
+        if "_ready_event" not in d:
+            ev = threading.Event()
+            ev.set()
+            d["_ready_event"] = ev
+        if "_start_error" not in d:
+            d["_start_error"] = None
+        if "_start_aborted" not in d:
+            d["_start_aborted"] = False
+        if "_start_thread" not in d:
+            d["_start_thread"] = None
+        if "_stop_event" not in d:
+            d["_stop_event"] = None
+        if "_closed" not in d:
+            d["_closed"] = False
+
+    @staticmethod
+    def _aborted(stop_ev: threading.Event | None) -> bool:
+        return stop_ev is not None and stop_ev.is_set()
+
+    @staticmethod
+    def _invoke_with_stop_ev(fn, stop_ev: threading.Event | None):
+        """Pass stop_ev when the target accepts it; keep 0-arg test stubs working cleanly."""
+        if stop_ev is None:
+            return fn()
+        code = getattr(fn, "__code__", None)
+        if code is not None and ("stop_ev" in code.co_varnames or (code.co_flags & 0x08)):
+            return fn(stop_ev=stop_ev)
+        return fn()
+
+    @staticmethod
+    def _kill_proc(proc, timeout: float = 5.0) -> None:
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _stop_async_start(self, *, mark_closed: bool) -> None:
+        """Cancel any in-flight async start via its per-attempt stop_ev and join its thread."""
+        lock = getattr(self, "_start_lock", None)
+        th = None
+        in_flight = False
+        proc_kill = None
+        old_ready = None
+        if lock is not None:
+            with lock:
+                if mark_closed:
+                    self._closed = True
+                stop_ev = getattr(self, "_stop_event", None)
+                if stop_ev is not None:
+                    stop_ev.set()
+                th = getattr(self, "_start_thread", None)
+                old_ready = getattr(self, "_ready_event", None)
+                in_flight = th is not None and th.is_alive() and th is not threading.current_thread()
+                was_starting = old_ready is not None and not old_ready.is_set()
+                if in_flight and was_starting:
+                    self._start_aborted = True
+                    proc_kill = self.proc
+                elif in_flight:
+                    proc_kill = self.proc
+        else:
+            if mark_closed:
+                self._closed = True
+            stop_ev = getattr(self, "_stop_event", None)
+            if stop_ev is not None:
+                stop_ev.set()
+        if proc_kill is not None:
+            try:
+                proc_kill.kill()
+            except OSError:
+                pass
+        if in_flight and th is not None:
+            th.join(timeout=5.0)
+            if old_ready is not None:
+                old_ready.set()
+
+    def is_starting(self) -> bool:
+        """True iff a background Vision startup thread is currently in flight."""
+        ev = getattr(self, "_ready_event", None)
+        th = getattr(self, "_start_thread", None)
+        return ev is not None and not ev.is_set() and th is not None and th.is_alive()
+
+    def start_async(self) -> None:
+        """Launch a non-elastic reader on a background daemon thread (idempotent)."""
+        self._ensure_async_state()
+        with self._start_lock:
+            if self._closed or self.alive() or self.is_starting():
+                return
+            stop_ev = threading.Event()
+            ready_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._ready_event = ready_ev
+            self._start_error = None
+            self._start_aborted = False
+            t = threading.Thread(
+                target=self._run_async_start,
+                args=(stop_ev, ready_ev),
+                daemon=True,
+                name="strata-vision-start",
+            )
+            self._start_thread = t
+            t.start()
+
+    def _run_async_start(self, stop_ev: threading.Event, ready_ev: threading.Event) -> None:
+        prof = startup_prof_enabled()
+        t0 = time.perf_counter() if prof else 0.0
+        aborted = False
+        err: BaseException | None = None
+        try:
+            if stop_ev.is_set():
+                aborted = True
+                return
+            self._invoke_with_stop_ev(self._start, stop_ev)
+            if stop_ev.is_set():
+                aborted = True
+        except BaseException as e:  # noqa: BLE001 - capture any startup error for waiting image requests
+            if stop_ev.is_set():
+                aborted = True
+            else:
+                err = e
+                print(f"[strata] the vision encoder failed to start in the background: {e}", flush=True)
+        finally:
+            try:
+                with self._start_lock:
+                    if self._stop_event is stop_ev:
+                        if aborted:
+                            self._start_aborted = True
+                        elif err is not None:
+                            self._start_error = err
+                if prof:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    ok = (not aborted) and (err is None) and self.alive()
+                    print(
+                        f"[strata-startup-prof] vision_async_ready_ms={elapsed_ms:.1f} "
+                        f"on_cpu={int(bool(getattr(self, 'on_cpu', False)))} ok={int(ok)}",
+                        file=sys.stderr, flush=True,
+                    )
+            finally:
+                ready_ev.set()
+
+    def wait_ready(self, cancel=None) -> None:
+        """Wait for any in-flight background startup; raises ClientGone on cancel, RuntimeError on start failure,
+        or EngineDied if startup was aborted by close()/unload()."""
+        ev = getattr(self, "_ready_event", None)
+        if ev is not None:
+            while not ev.is_set():
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                ev.wait(timeout=0.05)
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        err = getattr(self, "_start_error", None)
+        if err is not None and not self.alive():
+            raise RuntimeError(f"the image encoder failed to start: {err}") from err
+        if getattr(self, "_start_aborted", False) and not self.alive():
+            raise EngineDied("picture reader closed while starting")
+
+    def _start(self, stop_ev: threading.Event | None = None):
         """Start the reader.  When a GPU reader that has a CPU reader to fall back on does not start (the GPU runtime does not
         load, the card is not in its build, the card is busy), the CPU reader is started instead, for good, with one log line
         and no question."""
         try:
-            self._start_gpu_reader()
+            self._invoke_with_stop_ev(self._start_gpu_reader, stop_ev)
         except (RuntimeError, OSError) as e:
+            if self._aborted(stop_ev):
+                raise
             fallback = getattr(self, "fallback", None)
             if fallback is None:
                 raise
             why = " ".join(str(e).split())[:240]
             again = " until it is idle" if getattr(self, "elastic", False) else ""
-            self.cpu_note = self.no_room_note(e.room) if isinstance(e, VisionNoRoom) else self.not_started_note()
+            note = self.no_room_note(e.room) if isinstance(e, VisionNoRoom) else self.not_started_note()
+            lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+            with lock:
+                if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                    raise
+                fallback = getattr(self, "fallback", None)
+                if fallback is None:
+                    raise
+                self.cpu_note = note
+                self.spawn, self.fallback, self.on_cpu = fallback, None, True
             print(f"[strata] the GPU picture reader did not start ({why}); pictures are read on the CPU{again}", flush=True)
-            self.spawn, self.fallback, self.on_cpu = fallback, None, True
-            self._start_reader()
+            self._invoke_with_stop_ev(self._start_reader, stop_ev)
 
-    def _start_gpu_reader(self):
+    def _start_gpu_reader(self, stop_ev: threading.Event | None = None):
         """`_start_reader`, tried again when the start failed in the GPU context itself on a Linux Arm machine with shared memory (DGX Spark; see
         vision_reader.retry_gpu_start): a new spawn may start while less than CONTEXT_RETRY_BUDGET_S have passed since the first one started, at most CONTEXT_RETRIES
         times, CONTEXT_RETRY_WAIT_S apart.  Every other start, and the last failure, are `_start_reader`'s as before (the CPU reader follows in `_start`).
@@ -10498,22 +10695,30 @@ class Vision:
         first = time.monotonic()                      # the first spawn's start: a new spawn may start only within vision_reader.CONTEXT_RETRY_BUDGET_S of it
         prof = bool(os.environ.get("STRATA_VIT_PROF"))
         while True:
+            if self._aborted(stop_ev):
+                raise RuntimeError("the vision encoder is closing")
             args, log, env = self.spawn
             since = vision_log_size(log)
             try:
-                res = self._start_reader()
+                res = self._invoke_with_stop_ev(self._start_reader, stop_ev)
                 if prof and retries:
                     print(f"vit-prof: GPU reader started after {retries} retries, {time.monotonic() - first:.2f} s", flush=True)
                 return res
             except (RuntimeError, OSError) as e:
+                if self._aborted(stop_ev):
+                    raise
                 text = str(e) + chr(10) + vision_log_tail(log, since=since)
                 if (not tried_no_fast_warmup and "--fast-warmup" in args
                         and "unknown argument --fast-warmup" in text):
                     tried_no_fast_warmup = True
                     new_spawn = ([a for a in args if a != "--fast-warmup"], log, env)
-                    if getattr(self, "gpu_spawn", None) == self.spawn:
-                        self.gpu_spawn = new_spawn
-                    self.spawn = new_spawn
+                    lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+                    with lock:
+                        if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                            raise RuntimeError("the vision encoder is closing")
+                        if getattr(self, "gpu_spawn", None) == self.spawn:
+                            self.gpu_spawn = new_spawn
+                        self.spawn = new_spawn
                     print("[strata] images: reader does not support --fast-warmup; retrying GPU start without it",
                           flush=True)
                     continue
@@ -10524,7 +10729,11 @@ class Vision:
                         print(f"vit-prof: GPU reader did not start after {retries} retries, {time.monotonic() - first:.2f} s", flush=True)
                     raise
                 retries += 1
-                time.sleep(vision_reader.CONTEXT_RETRY_WAIT_S)
+                if stop_ev is not None:
+                    if stop_ev.wait(vision_reader.CONTEXT_RETRY_WAIT_S):
+                        raise RuntimeError("the vision encoder is closing")
+                else:
+                    time.sleep(vision_reader.CONTEXT_RETRY_WAIT_S)
 
     def no_room_note(self, room) -> str:
         """The sentence for the person when the card had no room for the reader and the processor reads instead: which card (as nvidia-smi numbers it), what
@@ -10554,44 +10763,76 @@ class Vision:
         self.spawn, self.fallback, self.on_cpu = self.fallback, None, True
         return True
 
-    def _start_reader(self):
+    def _start_reader(self, stop_ev: threading.Event | None = None):
+        if self._aborted(stop_ev):
+            raise RuntimeError("the vision encoder is closing")
         args, log, env = self.spawn
         self._ensure_dir()
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
-        self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                          env=env, cwd=self.dir)
+        proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                     env=env, cwd=self.dir)
+        lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+        with lock:
+            if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                stale = True
+            else:
+                self.proc = proc
+                stale = False
+        if stale:
+            self._kill_proc(proc, timeout=5.0)
+            raise RuntimeError("the vision encoder is closing")
         strays: list[str] = []
         try:
-            line = self._await_ready(VISION_READY_S, strays)
+            line = self._await_ready(VISION_READY_S, strays, proc=proc, stop_ev=stop_ev)
         except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started
-            self.proc, self.stopped = None, True
+            with lock:
+                if self.proc is proc:
+                    self.proc = None
+                    self.stopped = True
+            if self._aborted(stop_ev):
+                self._kill_proc(proc, timeout=5.0)
+                raise RuntimeError("the vision encoder is closing") from None
             if VISION_READY_S:
                 raise RuntimeError(vision_start_error("", log, waited=VISION_READY_S, strays=strays, since=since)) from None
             raise RuntimeError(str(e)) from None
         if not line.startswith("READY"):
-            proc, self.proc = self.proc, None
-            self.stopped = True
+            with lock:
+                if self.proc is proc:
+                    self.proc = None
+                    self.stopped = True
             code = proc.poll() if hasattr(proc, "poll") else None   # an encoder that died by itself has its status already
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            self._kill_proc(proc, timeout=5.0)
+            if self._aborted(stop_ev):
+                raise RuntimeError("the vision encoder is closing")
             if code is None:
                 code = getattr(proc, "returncode", None)
             message = vision_start_error(line, log, code, strays=strays, since=since)
             room = reader_room.find((line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)).splitlines())
             raise (VisionNoRoom(message, room) if room else RuntimeError(message))
-        self.stopped = False
         # "READY <n_embd> <reader>": the reader that runs (own: PolyStrata's; an older strata-vision says only "READY <n_embd>", or "mtmd" for llama.cpp's).
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
-        self.reader = words[2] if len(words) > 2 else None
-        self.caps = set(words[3:])
-        self.supports_shm = ("shm=1" in self.caps) and shm_enabled() and shm_available()
-        if self.supports_shm:
+        reader = words[2] if len(words) > 2 else None
+        caps = set(words[3:])
+        supports_shm = ("shm=1" in caps) and shm_enabled() and shm_available()
+        with lock:
+            if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                if self.proc is proc:
+                    self.proc = None
+                    self.stopped = True
+                aborted_now = True
+            else:
+                self.stopped = False
+                self.reader = reader
+                self.caps = caps
+                self.supports_shm = supports_shm
+                aborted_now = False
+        if aborted_now:
+            self._kill_proc(proc, timeout=5.0)
+            raise RuntimeError("the vision encoder is closing")
+        if supports_shm:
             sweep_orphan_linux_shm()
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
@@ -10600,14 +10841,16 @@ class Vision:
     #: lines kept from a reader's output before its answer (and written to the log): enough to see what it said, not a flood
     STRAY_KEEP = 20
 
-    def _await_ready(self, timeout: float | None, strays: list) -> str:
+    def _await_ready(self, timeout: float | None, strays: list, *, proc=None,
+                     stop_ev: threading.Event | None = None) -> str:
         """The reader's answer to its start: "READY ..." or "ERR ..." (what strata-vision prints on stdout; everything else it says goes to stderr),
         or "" when it has ended.  Any other line on stdout is a stray line - a debugger a crashing reader started, a library's banner - and is not an
         answer: it is kept in `strays` (the last STRAY_KEEP), written to the log, and the wait goes on.  A reader that is only printing is never killed.
         The wait has ONE deadline of `timeout` s (None: for ever); on it the reader is killed and the read raises RuntimeError, as `_readline` does.  A
         reader whose process has ended while a debugger or a child still holds its pipe open counts as ended after READY_GRACE_S.  The thread that
         reads stops at the answer, so the encode answers that follow are never taken by it."""
-        proc = self.proc
+        if proc is None:
+            proc = self.proc
         got: queue.Queue = queue.Queue()
 
         def read():
@@ -10626,6 +10869,12 @@ class Vision:
         said = 0
         while True:
             now = time.monotonic()
+            if self._aborted(stop_ev):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return ""
             if deadline is not None and now >= deadline:
                 try:
                     proc.kill()
@@ -10633,8 +10882,14 @@ class Vision:
                     pass
                 raise RuntimeError(f"the vision encoder did not start: it said nothing for {timeout:.0f} s")
             try:
-                line = got.get(timeout=0.25 if deadline is None else max(0.01, min(0.25, deadline - now)))
+                line = got.get(timeout=0.05 if deadline is None else max(0.01, min(0.05, deadline - now)))
             except queue.Empty:
+                if self._aborted(stop_ev):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return ""
                 code = proc.poll() if hasattr(proc, "poll") else None
                 if code is not None:
                     ended_at = now if ended_at is None else ended_at
@@ -10674,11 +10929,20 @@ class Vision:
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
 
     def alive(self) -> bool:
-        return self.proc is not None and not self.stopped and self.proc.poll() is None
+        proc = self.proc
+        return proc is not None and not self.stopped and proc.poll() is None
 
     def unload(self):
         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
+        was_closed = getattr(self, "_closed", False)
+        self._stop_async_start(mark_closed=False)
         self.close()
+        lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+        with lock:
+            if not was_closed and hasattr(self, "_closed"):
+                self._closed = False
+            if hasattr(self, "_start_error"):
+                self._start_error = None
         self.stopped = True
         if self.elastic and self.on_cpu:                # the next start tries the card again
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
@@ -10796,6 +11060,19 @@ class Vision:
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
+        self._ensure_async_state()
+        self._stop_async_start(mark_closed=False)
+        stop_ev = threading.Event()
+        ready_ev = threading.Event()
+        ready_ev.set()
+        with self._start_lock:
+            self._stop_event = stop_ev
+            self._ready_event = ready_ev
+            self._closed = False
+            self._start_error = None
+            self._start_aborted = False
+            old_proc, self.proc = self.proc, None
+            self.stopped = True
         in_shm = getattr(self, "_in_shm", None)
         self._in_shm = None
         if in_shm is not None:
@@ -10803,14 +11080,12 @@ class Vision:
                 in_shm.close()
             except OSError:
                 pass
-        if self.proc is not None:
+        if old_proc is not None:
             try:
-                self.proc.kill()
+                old_proc.kill()
             except OSError:
                 pass
-        self.proc = None
-        self.stopped = True
-        self._start()
+        self._invoke_with_stop_ev(self._start, stop_ev)
 
     @staticmethod
     def load(source: str) -> bytes:
@@ -11151,6 +11426,8 @@ class Vision:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
         had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
+        if sources:
+            self.wait_ready(cancel=cancel)
         out: list[tuple[Path, int]] = []
         for src in sources:
             if cancel is not None and cancel.is_set():
@@ -11159,13 +11436,15 @@ class Vision:
         return out
 
     def encode_prepared(self, data: bytes, key: str, keep=(), held_shm: list | None = None,
-                        held_temps: list | None = None) -> tuple[Path | VisionShmEntry, int]:
+                        held_temps: list | None = None, cancel=None) -> tuple[Path | VisionShmEntry, int]:
         """Encode already-normalized bytes with precomputed 32-hex key."""
+        self.wait_ready(cancel=cancel)
         return self._encode_normalized(data, key, keep=keep, held_shm=held_shm, held_temps=held_temps)
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path | VisionShmEntry, int]:
         """-> (embeddings file or VisionShmEntry, number of image tokens).  `source`: what load() reads, or the
         image's bytes.  `keep`: objects/files the caller still needs (never evicted by this call)."""
+        self.wait_ready()
         raw = source if isinstance(source, bytes) else self.load(source)
         box = getattr(self, "max_size", None)
         data = self.normalize(raw, box) if box else self.normalize(raw)
@@ -11333,6 +11612,7 @@ class Vision:
                   "tokens' from the reader's log with the report", flush=True)
 
     def close(self):
+        self._stop_async_start(mark_closed=True)
         in_shm = getattr(self, "_in_shm", None)
         self._in_shm = None
         if in_shm is not None:
@@ -11340,9 +11620,11 @@ class Vision:
                 in_shm.close()
             except OSError:
                 pass
-        proc, self.proc = self.proc, None
-        if proc is None:
+        lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+        with lock:
+            proc, self.proc = self.proc, None
             self.stopped = True
+        if proc is None:
             return
         try:
             proc.stdin.write("QUIT\n")
@@ -11357,7 +11639,6 @@ class Vision:
                 proc.wait(timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        self.stopped = True
 
     def shutdown(self):
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
@@ -11440,6 +11721,27 @@ def effective_shared_prefix_mib(cfg: dict, args: list[str] | None = None) -> int
     return 0
 
 
+class _DeferredTokenizer:
+    """Lazy proxy passed to start_model() while load_tokenizer() runs on a background thread.
+    Real start_model() skips inspecting it when tok is not needed before spawn so engine startup and
+    tokenizer load overlap fully; any caller that invokes a tokenizer method (such as test doubles
+    constructing MockEngine(tok)) transparently joins the background load on first attribute access."""
+
+    def __init__(self, resolve_fn):
+        object.__setattr__(self, "_resolve_fn", resolve_fn)
+        object.__setattr__(self, "_resolved", None)
+
+    def _get(self):
+        tok = object.__getattribute__(self, "_resolved")
+        if tok is None:
+            tok = object.__getattribute__(self, "_resolve_fn")()
+            object.__setattr__(self, "_resolved", tok)
+        return tok
+
+    def __getattr__(self, name: str):
+        return getattr(self._get(), name)
+
+
 def _is_poly_binary(cfg: dict, exe: str) -> bool:
     return poly_engine(cfg) or Path(str(exe or "")).stem.lower() in ("strata-poly", "strata-glm")
 
@@ -11447,7 +11749,7 @@ def _is_poly_binary(cfg: dict, exe: str) -> bool:
 def _is_qwen4_effort_config(cfg: dict, exe: str | None = None, tok=None) -> bool:
     """True when cfg/exe/tok identifies Qwen4-35B-A3B rather than Qwen3.8-Flash-Next (which shares GGUF
     arch 'qwen4exp' on the upstream `strata` engine with tok.pre == 'qwen35')."""
-    if getattr(tok, "pre", "") == "qwen4":
+    if tok is not None and not isinstance(tok, _DeferredTokenizer) and getattr(tok, "pre", "") == "qwen4":
         return True
     eff_exe = exe if exe is not None else str(cfg.get("exe") or "")
     if not _is_poly_binary(cfg, eff_exe):
@@ -11502,6 +11804,8 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     if pos == "start":
         return None
     if _is_poly_binary(cfg, exe) or _is_qwen4_effort_config(cfg, exe, tok):
+        return None
+    if tok is None:
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -14287,7 +14591,7 @@ class Service:
         if vision is None or not hasattr(vision, "alive") or not hasattr(vision, "unload") or self.loaded():
             return False
         try:
-            if not vision.alive():
+            if not vision.alive() and not self._vision_is_starting():
                 return False
             print("[strata] the engine is not running but its picture encoder is: stopping the encoder to give its memory back", flush=True)
             vision.unload()
@@ -14297,11 +14601,35 @@ class Service:
             print(f"[strata] the picture encoder could not be stopped: {e}", flush=True)
             return False
 
+    def _vision_is_starting(self) -> bool:
+        v = self.vision
+        return bool(v is not None and hasattr(v, "is_starting") and v.is_starting())
+
+    def _wait_vision_ready(self, cancel=None) -> None:
+        """Wait for any in-flight async Vision startup; surface startup failure as EngineDied (HTTP 503)."""
+        v = self.vision
+        if v is None or not hasattr(v, "wait_ready"):
+            return
+        try:
+            v.wait_ready(cancel=cancel)
+        except EngineDied:
+            raise
+        except RuntimeError as e:
+            raise EngineDied(str(e)) from e
+
     def _vision_down(self) -> bool:
         """The encoder should run and does not (the engine's load starts it again).  An elastic encoder is down
-        between pictures by design: it starts in the image turn (_vision_up), not with the engine."""
-        return (self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
-                and not getattr(self.vision, "elastic", False))
+        between pictures by design: it starts in the image turn (_vision_up), not with the engine.  An encoder
+        that is starting asynchronously in the background (or whose background start failed, surfaced on image
+        requests via wait_ready()) does not block or spin-loop text-only turns."""
+        v = self.vision
+        if v is None or not hasattr(v, "alive") or getattr(v, "elastic", False):
+            return False
+        if self._vision_is_starting():
+            return False
+        if getattr(v, "_start_error", None) is not None and not v.alive():
+            return False
+        return not v.alive()
 
     def _is_poly_engine(self) -> bool:
         if poly_engine({"exe": getattr(self.engine, "exe", "")}):
@@ -14807,6 +15135,14 @@ class Service:
             vision_started = True
         if self.loaded():
             return
+        restart_vision_after_engine = False
+        if self._vision_is_starting():
+            # Never race an in-flight async Vision startup against engine.restart()'s fill_expert_cache().
+            print("[strata] pausing background vision encoder startup while the engine restarts ...", flush=True)
+            if hasattr(self.vision, "unload"):
+                self.vision.unload()
+            self.vision_held = False
+            restart_vision_after_engine = True
         if getattr(self.engine, "unloaded", False):
             print("[strata] loading the model again (it was unloaded) ...", flush=True)
         else:
@@ -14836,6 +15172,18 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
+        if restart_vision_after_engine and self.vision is not None:
+            if (server_parallel_startup_enabled()
+                    and not getattr(self.vision, "elastic", False)
+                    and hasattr(self.vision, "start_async")):
+                print("[strata] starting the vision encoder in the background ...", flush=True)
+                self.vision.start_async()
+            elif hasattr(self.vision, "restart"):
+                print("[strata] starting the vision encoder ...", flush=True)
+                try:
+                    self.vision.restart()
+                except Exception as e:
+                    raise EngineDied(f"the vision encoder failed to start: {e}") from e
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
@@ -16945,6 +17293,7 @@ class Service:
         """Encode only `indices` of `norm_items`, respecting quiesce / concurrent-encode rules."""
         if not indices:
             return {}
+        self._wait_vision_ready(cancel=cancel)
         concurrent = self._concurrent_vision_encode_enabled()
         use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
         # Honor monkeypatched/overridden encode_all in tests; use encode_prepared for default Vision to avoid re-hashing.
@@ -17106,7 +17455,16 @@ class Service:
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
         if uncached:
             t0 = time.perf_counter()
-
+            try:
+                self._wait_vision_ready(cancel=cancel)
+            except RuntimeError as e:
+                for content, n, _ in uncached:
+                    print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
+                    content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
+                if telemetry is not None:
+                    telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
+                uncached = []
+        if uncached:
             def _record_tool_encoded(src_item) -> None:
                 if telemetry is not None:
                     telemetry["vision_miss"] = telemetry.get("vision_miss", 0) + 1
@@ -17638,6 +17996,8 @@ class Service:
                                 already_tool = 0
                         vision_telemetry["vision_hit"] += max(0, len(encoded) - already_tool)
                     else:
+                        # Wait for any in-flight async Vision startup before checking alive() or quiescing.
+                        self._wait_vision_ready(cancel=cancel)
                         # Encode only while the engine is idle unless opt-in concurrent vision encoding is active.
                         concurrent = self._concurrent_vision_encode_enabled()
                         use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
@@ -23933,7 +24293,38 @@ def engine_exe(cfg: dict) -> str:
     return cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
 
 
-_start_options = {"offline": False, "batch_telemetry": None}   # the command line's: the same for every model this process starts
+_start_options = {"offline": False, "batch_telemetry": None, "_prof": None}   # the command line's: the same for every model this process starts
+
+
+def _resolve_cfg_exe_safe(cfg: dict) -> str:
+    """Resolve cfg['exe'] with the same component/relative-path logic as start_model() without failing."""
+    raw = cfg.get("exe")
+    if not raw:
+        return ""
+    if engine_component.is_reference(raw):
+        try:
+            return _component_exe(raw, cfg)
+        except BaseException:
+            return str(raw)
+    return raw if os.path.isabs(raw) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", raw))
+
+
+def _startup_needs_tok_before_spawn(cfg: dict) -> bool:
+    """True when start_model() needs the real tokenizer before spawning the engine
+    (legacy non-poly strata binaries with effort_position == 'end')."""
+    if cfg.get("effort_position") != "end":
+        return False
+    exe = _resolve_cfg_exe_safe(cfg)
+    if not _is_poly_binary(cfg, exe):
+        return True
+    fb = cfg.get("split_fallback")
+    if isinstance(fb, dict) and fb.get("exe"):
+        cfg2 = {k: v for k, v in cfg.items() if k not in SPLIT_KEYS + ("exe", "args", "env", "layer_split", "replicas", "user_args", "drafting")}
+        cfg2.update(fb)
+        exe2 = _resolve_cfg_exe_safe(cfg2)
+        if not _is_poly_binary(cfg2, exe2):
+            return True
+    return False
 
 
 def start_model(cfg: dict, tok, lazy: bool = False):
@@ -23942,7 +24333,11 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     card groups).  SystemExit for
     a config that cannot be used, RuntimeError for an engine that does not start."""
     offline, batch_telemetry = _start_options["offline"], _start_options["batch_telemetry"]
+    prof_box = _start_options.get("_prof")
     vision = None
+    vision_init_ms = 0.0
+    vision_mode = "none"
+    vision_async = False
     # The engine's own environment. It carries the offline policy too: an engine that fetched a
     # missing shard or a plugin would break the promise the flag makes.
     env = child_env(cfg, offline=offline)
@@ -23954,10 +24349,6 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
         print(line, flush=True)
     if cfg.get("vision"):
-        elastic = cfg["vision"].get("elastic") is True
-        print("the vision encoder starts with the first picture (elastic) ..." if elastic else
-              "loading the vision encoder ..." if not lazy else
-              "vision encoder unloaded; it starts with the model ...", flush=True)
         # relative paths are the config's cwd's, as for the engine below
         vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
@@ -23967,6 +24358,17 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         pw_cap = _configured_pool_workers(cfg)
         if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
             vcfg["threads"] = pw_cap
+        elastic = (
+            Vision.elastic_of(vcfg)
+            if hasattr(Vision, "elastic_of")
+            else (vcfg.get("elastic") is True or ("elastic" not in vcfg and not vcfg.get("gpu")))
+        )
+        vision_async = (not lazy) and (not elastic) and server_parallel_startup_enabled()
+        vision_mode = "elastic" if elastic else ("lazy" if lazy else ("async" if vision_async else "sync"))
+        if not vision_async:
+            print("the vision encoder starts with the first picture (elastic) ..." if elastic else
+                  "loading the vision encoder ..." if not lazy else
+                  "vision encoder unloaded; it starts with the model ...", flush=True)
         # strata-poly: an elastic GPU encoder works as with the Strata project's engine.  Its image turns ask the
         # VRAM command for the startup reserve plus elastic_mib and give it back with a bare VRAM (Service._vision_up,
         # _engine_reserve, _poly_startup_reserve), so the reserve of 0 that once kept it off is not asked any more.
@@ -23978,9 +24380,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                   "encoder's GPU, or the first picture may not get it", flush=True)
         if shm_enabled() and shm_available():
             sweep_orphan_linux_shm()
+        t_vi0 = time.perf_counter() if isinstance(prof_box, dict) else 0.0
         vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                        env=vision_env(cfg, env), lazy=lazy,
+                        env=vision_env(cfg, env), lazy=lazy or vision_async,
                         allow_win8g_default=_win8g_vision_default_allowed(cfg, vcfg))
+        if isinstance(prof_box, dict):
+            vision_init_ms = (time.perf_counter() - t_vi0) * 1000.0
     print("model unloaded; the first request loads it ..." if lazy else
           "loading the model (the first start takes a minute or two) ...", flush=True)
     warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080
@@ -24031,12 +24436,22 @@ def start_model(cfg: dict, tok, lazy: bool = False):
             split_mod.check_cfg(cfg, split)
     except split_mod.SplitConfigError as e:
         raise SystemExit(f"[strata] config {e}")
+    t_eng0 = time.perf_counter() if isinstance(prof_box, dict) else 0.0
     if groups:
         engine = start_replicas(cfg, groups, exe, effort_cli or [], lazy, offline=offline)
     elif split:
         engine = start_split(cfg, split, exe, effort_cli or [], lazy, offline=offline)
     else:
         engine = start_engine_or_fallback(cfg, exe, effort_cli, env, lazy, tok, offline=offline, batch_telemetry=batch_telemetry)
+    engine_start_ms = (time.perf_counter() - t_eng0) * 1000.0 if isinstance(prof_box, dict) else 0.0
+    # Start non-elastic Vision AFTER engine READY so strata-poly's fill_expert_cache() never races Vision VRAM.
+    if vision_async and vision is not None and not getattr(vision, "elastic", False) and hasattr(vision, "start_async"):
+        print("starting the vision encoder in the background ...", flush=True)
+        vision.start_async()
+    if isinstance(prof_box, dict):
+        prof_box["vision_init_ms"] = vision_init_ms
+        prof_box["vision_mode"] = vision_mode
+        prof_box["engine_start_ms"] = engine_start_ms
     effort_end = effort_cli if effort_cli is not None else (True if effort_end_on else None)
     engine.silence_s = silence                      # an attribute of its own: restart() keeps it
     for target in (getattr(engine, "engines", None) or ([engine.decode] if hasattr(engine, "decode") else [engine])):
@@ -24187,6 +24602,13 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
 
 
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
+    startup_prof = startup_prof_enabled()
+    t_main_start = time.perf_counter() if startup_prof else 0.0
+    prof_tok_ms = 0.0
+    prof_tok_wait_ms = 0.0
+    prof_vision_init_ms = 0.0
+    prof_vision_mode = "none"
+    prof_engine_start_ms = 0.0
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()
@@ -24566,16 +24988,33 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         _ensure_shape_tokenizer(cfg, tpath)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
-        import strata_tokenizer as ST
+
+    def _load_tok_sync(path: Path):
+        tcfg_local = {}
         try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+            tcfg_local = json.loads((path / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+        tok_local = load_tokenizer(path)                # as a switch reads it: Tokenizer.from_dir, which takes merges.json too
+        return tok_local, tcfg_local
+
+    has_vocab = (tpath / "vocab.json").exists()
+    defer_tok = (
+        server_parallel_startup_enabled()
+        and a.engine == "strata"
+        and bool(cfg)
+        and has_vocab
+        and not (a.lazy or cfg.get("lazy_load") is True)
+    )
+    if has_vocab and not defer_tok:
+        import strata_tokenizer as ST
+        t_tok0 = time.perf_counter() if startup_prof else 0.0
         try:
-            tok = load_tokenizer(tpath)                 # as a switch reads it: Tokenizer.from_dir, which takes merges.json too
+            tok, tcfg = _load_tok_sync(tpath)
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
+        if startup_prof:
+            prof_tok_ms = (time.perf_counter() - t_tok0) * 1000.0
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -24632,8 +25071,92 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         _start_options.update(offline=a.offline, batch_telemetry=a.batch_telemetry)
         lazy = a.lazy or cfg.get("lazy_load") is True
         env = child_env(cfg, offline=a.offline)        # for the monitor's lines below; start_model() makes the engine's own
-        # one start for the first model and for a switch to another: start_model()
-        engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, tok, lazy)
+        tok_thread = None
+        tok_box: dict = {"tok": tok, "tcfg": tcfg, "err": None, "ms": 0.0}
+        if defer_tok:
+            if lazy or _startup_needs_tok_before_spawn(cfg):
+                import strata_tokenizer as ST
+                t_tok0 = time.perf_counter() if startup_prof else 0.0
+                try:
+                    tok, tcfg = _load_tok_sync(tpath)
+                except ST.UnknownPreTokenizer as e:
+                    ap.error(f"the model's tokenizer ({tpath}): {e}")
+                if startup_prof:
+                    prof_tok_ms = (time.perf_counter() - t_tok0) * 1000.0
+            else:
+                def _bg_load_tok():
+                    t_bg0 = time.perf_counter() if startup_prof else 0.0
+                    try:
+                        tok_box["tok"], tok_box["tcfg"] = _load_tok_sync(tpath)
+                    except BaseException as exc:  # noqa: BLE001
+                        tok_box["err"] = exc
+                    finally:
+                        if startup_prof:
+                            tok_box["ms"] = (time.perf_counter() - t_bg0) * 1000.0
+
+                tok_thread = threading.Thread(target=_bg_load_tok, daemon=True, name="strata-tok-load")
+                tok_thread.start()
+        prof_box = {} if startup_prof else None
+        _start_options["_prof"] = prof_box
+        t_sm0 = time.perf_counter() if startup_prof else 0.0
+        if tok_thread is not None:
+            def _resolve_bg_tok():
+                tok_thread.join()
+                if tok_box["err"] is not None:
+                    raise tok_box["err"]
+                return tok_box["tok"]
+
+            start_tok = _DeferredTokenizer(_resolve_bg_tok)
+        else:
+            start_tok = tok
+        try:
+            # one start for the first model and for a switch to another: start_model()
+            engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, start_tok, lazy)
+        except BaseException as exc:
+            if tok_thread is not None:
+                tok_thread.join()
+                if tok_box["err"] is not None and exc is tok_box["err"] and isinstance(exc, Exception):
+                    ap.error(f"the model's tokenizer ({tpath}): {exc}")
+            raise
+        finally:
+            _start_options["_prof"] = None
+        if startup_prof and isinstance(prof_box, dict):
+            prof_vision_init_ms = float(prof_box.get("vision_init_ms", 0.0))
+            prof_vision_mode = str(prof_box.get("vision_mode", "none"))
+            prof_engine_start_ms = float(prof_box.get("engine_start_ms", (time.perf_counter() - t_sm0) * 1000.0))
+        if tok_thread is not None:
+            def _close_started() -> None:
+                for closer in (
+                    getattr(engine, "close", None),
+                    (vision.shutdown if hasattr(vision, "shutdown") else getattr(vision, "close", None))
+                    if vision is not None else None,
+                ):
+                    if closer is not None:
+                        try:
+                            closer()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            try:
+                t_tw0 = time.perf_counter() if startup_prof else 0.0
+                tok_thread.join()
+                if startup_prof:
+                    prof_tok_wait_ms = (time.perf_counter() - t_tw0) * 1000.0
+                    prof_tok_ms = float(tok_box["ms"])
+                if tok_box["err"] is not None:
+                    err = tok_box["err"]
+                    if isinstance(err, Exception):
+                        ap.error(f"the model's tokenizer ({tpath}): {err}")
+                    raise err
+                tok, tcfg = tok_box["tok"], tok_box["tcfg"]
+                if cfg.get("effort_position") == "end":
+                    eff_exe = _resolve_cfg_exe_safe(cfg)
+                    if _is_qwen4_effort_config(cfg, eff_exe, tok) != _is_qwen4_effort_config(cfg, eff_exe, None):
+                        effort_end_on, effort_cli = resolve_effort_end(cfg, eff_exe, tok, announce=False)
+                        effort_end = effort_cli if effort_cli is not None else (True if effort_end_on else None)
+            except BaseException:
+                _close_started()
+                raise
         from serve import split as split_mod
         split = None if groups else split_mod.split_spec(cfg)     # (start_model() has checked it)
     else:
@@ -24853,6 +25376,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.apply_settings(settings)                        # #37: the model's own settings last, as a switch to it applies them
     svc.start_warm()                                    # before serve(): a first request finds its stop event
     httpd = serve(svc, host=a.host, port=a.port)
+    if startup_prof:
+        total_ready_ms = (time.perf_counter() - t_main_start) * 1000.0
+        print(
+            f"[strata-startup-prof] server: tok_ms={prof_tok_ms:.1f} "
+            f"vision_init_ms={prof_vision_init_ms:.1f} vision_mode={prof_vision_mode} "
+            f"engine_start_ms={prof_engine_start_ms:.1f} tok_wait_ms={prof_tok_wait_ms:.1f} "
+            f"total_ready_ms={total_ready_ms:.1f}",
+            file=sys.stderr, flush=True,
+        )
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
