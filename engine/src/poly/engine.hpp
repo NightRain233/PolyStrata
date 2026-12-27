@@ -1425,7 +1425,8 @@ public:
     /// Maximum total rows accepted by step_multi() (clamped to multi-seq RO verify and logits/picks buffers).
     virtual int step_multi_max_rows() const { return step_rows_alone(); }
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
-    void copy_seq(int from, int to);
+    /// When `max_rows >= 0` and `max_rows < from`'s position, copies only the prefix `[0, max_rows)` rows.
+    void copy_seq(int from, int to, int64_t max_rows = -1);
     /// Batched variant of copy_seq(): pre-reserves KV for every destination in `dsts` and enqueues all D2D copies
     /// asynchronously on st_ with a single final synchronization (STRATA_METAL_COPY_SEQ_BATCH=1 on Metal,
     /// STRATA_POLY_CUDA_COPY_SEQ_BATCH=1 on CUDA; default OFF).

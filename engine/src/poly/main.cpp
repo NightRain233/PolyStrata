@@ -9886,9 +9886,12 @@ int serve(Session& ss) {
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
-                if ((!decision.stable || decision.cache) && !req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                const bool has_pictures = !pictures.at.empty();
+                const bool allow_mm_radix_auto = ss.flags.o.radix_prefix && !decision.cache && !decision.stable;
+                if ((!decision.stable || decision.cache) && !req_ephemeral && ss.flags.o.auto_prefix_mib > 0 &&
+                    (!has_pictures || allow_mm_radix_auto) &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
-                    auto run_capture_prefix = [&](bool only_prefix_at) {
+                    auto run_capture_prefix = [&, has_pictures](bool only_prefix_at) {
                       try {
                         if (decision.cache) {
                             // Preserve the static base and most recent open transcript. A later resume()
@@ -9912,7 +9915,7 @@ int serve(Session& ss) {
                                 return false;
                             }
                             if (captured_new && !explicit_pin_hit) new_auto_prefix_ats.push_back(at);
-                            if (!explicit_pin_hit && !ss.shared_prefix_dir.empty()) {
+                            if (!explicit_pin_hit && !ss.shared_prefix_dir.empty() && !has_pictures) {
                                 if (captured_new || existing_disk.empty()) {
                                     save_shared_prefix_file(ss, at, ids);
                                 } else {
@@ -9955,7 +9958,7 @@ int serve(Session& ss) {
                       }
                     };
                     capture_prefix = [run_capture_prefix]() { run_capture_prefix(false); };
-                    retry_prefix_at = [run_capture_prefix]() { run_capture_prefix(true); };
+                    if (!has_pictures) retry_prefix_at = [run_capture_prefix]() { run_capture_prefix(true); };
                 }
                 // the answer's tokens: generate() flushes after each one it shows on its own and once after the
                 // tokens a verify step accepts, before the answer can end

@@ -8706,7 +8706,7 @@ struct MapOnly {
 };
 }  // namespace
 
-void Engine::copy_seq(int from, int to) {
+void Engine::copy_seq(int from, int to, int64_t max_rows) {
     if (from < 0 || from >= sequences() || to < 0 || to >= sequences()) throw std::logic_error("copy_seq: no such sequence");
     if (win_ > 0) throw std::logic_error("copy_seq: a window's tokens are not kept yet");
     PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_ && from != to);
@@ -8730,7 +8730,8 @@ void Engine::copy_seq(int from, int to) {
             }
         } restore_bound{*this, home};
         hold(from);
-        const int64_t pos = pos_;
+        const int64_t src_pos = pos_;
+        const int64_t pos = (max_rows >= 0 && max_rows < src_pos) ? max_rows : src_pos;
         if (!pass_ && next_ && split_elastic_ && pos > 0) {
             for (Engine* e = this; e; e = e->next_.get()) {
                 OnCard c(e->device_, e->split_);
@@ -8751,7 +8752,7 @@ void Engine::copy_seq(int from, int to) {
             }
             hold(from);
         }
-        const int64_t draft_pos = draft_pos_;
+        const int64_t draft_pos = std::min(draft_pos_, pos);
         const std::vector<Image> images = images_;
 #if defined(STRATA_POLY_HAS_KV_COW)
         const std::shared_ptr<PfxSlab> src_pfx = kv_cow_pfx_;
@@ -8813,7 +8814,7 @@ void Engine::copy_seq(int from, int to) {
         }
         hold(home);
     }
-    if (next_) next_->copy_seq(from, to);
+    if (next_) next_->copy_seq(from, to, max_rows);
 }
 
 bool Engine::metal_copy_seq_batch_enabled() noexcept {

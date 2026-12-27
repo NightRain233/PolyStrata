@@ -24762,6 +24762,1031 @@ void pinned_turn0_prescreenshot_protection_and_state_arena_test() {
     }
 }
 
+void multimodal_radix_active_fork_cases() {
+    using Restored = Conversations<MultiSeqKvCowFakeEngine>::Restored;
+
+    static_assert(!strata::poly::detail::HasCopySeqApi<Fake>::value, "Fake has no copy_seq");
+    static_assert(!strata::poly::detail::HasCopySeqApi<MultiSeqFakeEngine>::value, "MultiSeqFakeEngine has no copy_seq");
+    static_assert(strata::poly::detail::HasCopySeqApi<MultiSeqKvCowFakeEngine>::value,
+                  "MultiSeqKvCowFakeEngine exposes copy_seq");
+    static_assert(!strata::poly::detail::HasCopySeqPrefixApi<MultiSeqKvCowFakeEngine>::value,
+                  "MultiSeqKvCowFakeEngine exposes 2-arg copy_seq only");
+
+    struct SimKvFull : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
+    struct MmRadixCopyCowFake : MultiSeqKvCowFakeEngine {
+        bool cow2_on = true;
+        bool promote_on = true;
+        bool fail_retain = false;
+        bool skip_shrink_on_load_state = false;
+        bool throw_on_copy_seq = false;
+        bool throw_kvfull_on_copy_seq = false;
+        bool throw_kvfull_on_load_state = false;
+        bool short_pos_on_copy_seq = false;
+        bool bad_pos_on_load_state = false;
+        bool copy_seq_clobber_bound = false;
+        int64_t copy_seq_calls = 0;
+        int last_copy_from = -1;
+        int last_copy_to = -1;
+        int64_t last_copy_max_rows = -2;
+        int64_t keep_live_calls = 0;
+        int64_t last_keep_live_len = 0;
+        int64_t last_branch_cow_len = 0;
+
+        explicit MmRadixCopyCowFake(int n = 6) : MultiSeqKvCowFakeEngine(n) {}
+
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        bool supports_kv_cow_promote() const { return promote_on; }
+        bool has_kv_cow_prefix(uint64_t id) const { return cow2_on && MultiSeqKvCowFakeEngine::has_kv_cow_prefix(id); }
+        bool retain_kv_cow_prefix(uint64_t id) {
+            if (fail_retain) return false;
+            return MultiSeqKvCowFakeEngine::retain_kv_cow_prefix(id);
+        }
+        size_t kv_cow_capture_bytes(int64_t at) const { return at > 0 ? (size_t) at * kv_bytes_per_tok : 0; }
+
+        void copy_seq(int from, int to, int64_t max_rows = -1) {
+            ++copy_seq_calls;
+            last_copy_from = from;
+            last_copy_to = to;
+            last_copy_max_rows = max_rows;
+            if (copy_seq_clobber_bound) cur_seq = from;
+            if (throw_kvfull_on_copy_seq) throw SimKvFull("injected recoverable KvFull in copy_seq");
+            if (throw_on_copy_seq) throw std::runtime_error("injected copy_seq error");
+            MultiSeqKvCowFakeEngine::copy_seq(from, to);
+            if (from != to) {
+                SeqState& dst = seqs[(size_t) to];
+                if (max_rows >= 0 && max_rows < dst.at) {
+                    dst.at = max_rows;
+                    dst.a.resize((size_t) max_rows);
+                    dst.b.resize((size_t) max_rows);
+                }
+                if (short_pos_on_copy_seq && dst.at > 0) --dst.at;
+            }
+            if (copy_seq_clobber_bound) cur_seq = from;
+        }
+
+        void load_state(const uint8_t* src, int64_t pos) {
+            if (throw_kvfull_on_load_state) throw SimKvFull("injected recoverable KvFull in load_state");
+            MultiSeqFakeEngine::load_state(src, pos);
+            if (bad_pos_on_load_state && seqs[(size_t) cur_seq].at > 0) --seqs[(size_t) cur_seq].at;
+            if (skip_shrink_on_load_state) return;
+            const uint64_t bid = seq_cow_id[(size_t) cur_seq];
+            if (bid != 0 && pos < seq_cow_len[(size_t) cur_seq]) {
+                const int64_t blk = kv_cow_idx_block();
+                if (pos > kv_cow_min_len() && (pos % blk) == 0) {
+                    seq_cow_len[(size_t) cur_seq] = pos;
+                } else {
+                    detach_seq_cow(cur_seq);
+                }
+            }
+        }
+
+        uint64_t capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst) {
+            if (!cow2_on) return 0;
+            last_branch_cow_len = at;
+            return MultiSeqKvCowFakeEngine::capture_kv_cow_prefix(at, tail_end, tail_dst);
+        }
+
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!cow2_on || cur_seq < 0 || cur_seq >= n_seqs) return 0;
+            if (len <= kv_cow_min_len() || (len % kv_cow_idx_block()) != 0) return 0;
+            SeqState& q = seqs[(size_t) cur_seq];
+            if (len > q.at) return 0;
+            const uint64_t prev_id = seq_cow_id[(size_t) cur_seq];
+            if (prev_id != 0) {
+                if (!promote_on || len <= seq_cow_len[(size_t) cur_seq]) return 0;
+            }
+            ++keep_live_calls;
+            last_keep_live_len = len;
+            const uint64_t id = next_slab_id++;
+            Slab sl;
+            sl.pfx_len = len;
+            sl.bytes = (size_t) len * kv_bytes_per_tok;
+            sl.cache_refs = 1;
+            sl.seq_refs = 1;
+            sl.a.assign(q.a.begin(), q.a.begin() + (std::ptrdiff_t) len);
+            sl.b.assign(q.b.begin(), q.b.begin() + (std::ptrdiff_t) len);
+            live_slab_bytes += sl.bytes;
+            slabs.emplace(id, std::move(sl));
+            detach_seq_cow(cur_seq);
+            seq_cow_id[(size_t) cur_seq] = id;
+            seq_cow_len[(size_t) cur_seq] = len;
+            return id;
+        }
+    };
+
+    static_assert(strata::poly::detail::HasCopySeqApi<MmRadixCopyCowFake>::value, "MmRadixCopyCowFake exposes copy_seq");
+    static_assert(strata::poly::detail::HasCopySeqPrefixApi<MmRadixCopyCowFake>::value,
+                  "MmRadixCopyCowFake exposes prefix-capped copy_seq(from, to, max_rows)");
+    static_assert(strata::poly::detail::HasKvCowKeepLiveApi<MmRadixCopyCowFake>::value,
+                  "MmRadixCopyCowFake exposes keep_live");
+    static_assert(strata::poly::detail::HasKvCowPromoteApi<MmRadixCopyCowFake>::value,
+                  "MmRadixCopyCowFake exposes promote");
+    static_assert(strata::poly::detail::HasKvCowBoundLenApi<MmRadixCopyCowFake>::value,
+                  "MmRadixCopyCowFake exposes bound_len");
+
+    auto make_image = [](int32_t base_neg, int len) {
+        std::vector<int32_t> img((size_t) len);
+        for (int i = 0; i < len; ++i) img[(size_t) i] = base_neg - i;
+        return img;
+    };
+
+    auto run_prompt = [](MmRadixCopyCowFake& eng, Conversations<MmRadixCopyCowFake>& kept,
+                         std::vector<int32_t>& ids, int reply = 0, int64_t turn = -1, int64_t prefix = -1,
+                         const std::vector<int64_t>& extra = {}, bool allow_exact = false,
+                         bool ephemeral = false) -> int64_t {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t from = kept.resume(ids, allow_exact, ephemeral);
+        if (from < 0) return from;
+        if (turn > 0) kept.turn_at(turn);
+        if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+        if (!extra.empty()) kept.extra_marks(extra);
+        check(eng.bound() == kept.cur_gpu_seq() && eng.pos() == from,
+              "mm-radix: bound and pos match after resume");
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - i, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+            kept.before(i, last);
+            eng.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        for (int k = 0; k < reply; ++k) {
+            const int32_t tok = 900000 + k;
+            eng.eval(&tok, 1);
+            kept.read(&tok, 1);
+            ids.push_back(tok);
+        }
+        check(eng.holds(ids) && kept.seq() == ids, "mm-radix: engine holds prompt + reply bit-exact");
+        return from;
+    };
+
+    // 1. Default-OFF (radix_prefix = false): batch_locked GPU slot is invisible to max_reach()/resume(),
+    //    and pin_auto_prefix() / capture_cur_kv_cow_keep_live() still reject negative vision tokens.
+    {
+        MmRadixCopyCowFake eng(5);
+        CacheOptions o = options(64, 4);
+        o.radix_prefix = false;
+        o.every = 256;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 5;
+        Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+        std::vector<int32_t> mm = text(8101, 100) + make_image(-1000, 100) + text(8102, 200);
+        check(run_prompt(eng, kept, mm, 0, -1, 256) == 0, "mm-radix-1: default-off initial prefill");
+        check(kept.pin_auto_prefix(256) == Restored::other && kept.auto_prefix_count() == 0,
+              "mm-radix-1: default-off pin_auto_prefix rejects negative vision tokens");
+        check(kept.capture_cur_kv_cow_keep_live(256) == 0,
+              "mm-radix-1: default-off capture_cur_kv_cow_keep_live rejects negative vision tokens");
+
+        const int locked_seq = kept.lock_cur_for_batch();
+        const std::vector<int32_t> sib =
+            std::vector<int32_t>(mm.begin(), mm.begin() + 300) + text(8103, 80);
+        check(kept.max_reach(sib) == 0, "mm-radix-1: default-off max_reach ignores batch_locked GPU slot");
+        std::vector<int32_t> sib_run = sib;
+        check(run_prompt(eng, kept, sib_run) == 0 && eng.copy_seq_calls == 0,
+              "mm-radix-1: default-off resume does not fork batch_locked GPU slot");
+        kept.unlock_from_batch(locked_seq, mm, false);
+    }
+
+    // 2. Multimodal C=4 wave (radix_prefix = true, multi_gpu_enabled(), copy_seq + kv_cow):
+    //    T1..T4 with 4 image spans -> R0 resumes T4 tip and locks gpu_seq -> R1 forks R0 via copy_seq + load_state
+    //    without mutating R0, arms fork_ via best_lcp_locked seeing R0, promotes multimodal prefix to auto_prefixes_
+    //    (with kv_cow) -> R2 & R3 hit auto_prefixes_ while BOTH R0 & R1 are batch_locked!
+    {
+        MmRadixCopyCowFake eng(6);
+        CacheOptions o = options(64, 6);
+        o.radix_prefix = true;
+        o.radix_fork_min = 64;
+        o.checkpoints = 8;
+        o.every = 2048;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 6;
+        Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+        // Build 4 historical turns T1..T4 with 4 distinct negative-ID image spans.
+        std::vector<int32_t> hist = text(8201, 80) + make_image(-1000, 96) + text(8202, 60);
+        check(run_prompt(eng, kept, hist, /*reply=*/8) == 0, "mm-radix-2: T1 prefill");
+        hist = hist + text(8203, 50) + make_image(-2000, 96) + text(8204, 60);
+        check(run_prompt(eng, kept, hist, /*reply=*/8) > 0, "mm-radix-2: T2 prefill");
+        hist = hist + text(8205, 50) + make_image(-3000, 96) + text(8206, 60);
+        check(run_prompt(eng, kept, hist, /*reply=*/8) > 0, "mm-radix-2: T3 prefill");
+        hist = hist + text(8207, 50) + make_image(-4000, 96) + text(8208, 60);
+        check(run_prompt(eng, kept, hist, /*reply=*/12) > 0, "mm-radix-2: T4 prefill");
+
+        const std::vector<int32_t> t4_held = hist;
+        const int64_t t4_end = (int64_t) t4_held.size();
+        const int t4_seq = kept.cur_gpu_seq();
+
+        // Shared wave prompt prefix beyond T4 (200 positive tokens) so R0 & R1 share a deeper fork point.
+        const std::vector<int32_t> wave_shared = text(8210, 200);
+        std::vector<int32_t> r0 = t4_held + wave_shared + text(8211, 90);
+        std::vector<int32_t> r1 = t4_held + wave_shared + text(8212, 90);
+        std::vector<int32_t> r2 = t4_held + wave_shared + text(8213, 90);
+        std::vector<int32_t> r3 = t4_held + wave_shared + text(8214, 90);
+
+        // R0 resumes T4 in-place on t4_seq with turn_at = t4_end, then locks for batch decode.
+        check(run_prompt(eng, kept, r0, /*reply=*/0, /*turn=*/t4_end) == t4_end,
+              "mm-radix-2: R0 resumes T4 tip in-place");
+        check(kept.cur_gpu_seq() == t4_seq && eng.copy_seq_calls == 0,
+              "mm-radix-2: R0 stays on t4_seq with 0 copy_seq");
+        const int seq0 = kept.lock_cur_for_batch();
+        check(seq0 == t4_seq, "mm-radix-2: seq0 locked for R0 batch decode");
+        const uint64_t gen0 = kept.gpu_seq_lock_gen(seq0);
+
+        // Simulate active batch decode on seq0 (+16 tokens).
+        eng.bind(seq0);
+        std::vector<int32_t> r0_decoded = r0;
+        for (int k = 0; k < 16; ++k) {
+            const int32_t tok = 910000 + k;
+            eng.eval(&tok, 1);
+            r0_decoded.push_back(tok);
+        }
+        eng.bind(kept.cur_gpu_seq());
+
+        // R1 arrives while R0 is batch_locked on seq0.
+        check(kept.max_reach(r1) == t4_end,
+              "mm-radix-2: max_reach(R1) sees T4 checkpoint covering all 4 images on batch_locked R0");
+        const int64_t r1_from = kept.resume(r1);
+        check(r1_from == t4_end, "mm-radix-2: R1 forks batch_locked R0 at T4 checkpoint");
+        const int seq1 = kept.cur_gpu_seq();
+        check(seq1 != seq0 && eng.copy_seq_calls == 1 && eng.last_copy_from == seq0 && eng.last_copy_to == seq1 &&
+                  eng.last_copy_max_rows == t4_end && eng.last_copy_max_rows < (int64_t) r0_decoded.size(),
+              "mm-radix-2: R1 forked via prefix-capped copy_seq(seq0, seq1, t4_end)");
+        check(eng.holds_seq(seq0, r0_decoded) && kept.is_bco_token_valid(seq0, gen0),
+              "mm-radix-2: R0 seq0 KV/state/lock_gen completely untouched by R1 fork");
+        check(eng.holds_seq(seq1, t4_held), "mm-radix-2: R1 seq1 KV/state bit-exact up to T4 checkpoint");
+        check(kept.reused_branch_pos() == t4_end, "mm-radix-2: R1 recorded reused_branch_pos == t4_end");
+        const int64_t armed_fork = kept.armed_fork_pos();
+        check(armed_fork > t4_end && armed_fork <= t4_end + 200 && (armed_fork % eng.kv_cow_idx_block()) == 0,
+              "mm-radix-2: R1 armed Radix fork_ via best_lcp_locked seeing batch_locked R0");
+
+        // Finish R1 prefill so checkpoint at armed_fork is captured, then promote into auto_prefixes_ (kv_cow).
+        const int64_t r1_n = (int64_t) r1.size();
+        for (int64_t i = r1_from; i < r1_n;) {
+            const bool last = (i == r1_n - 1);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, std::min<int64_t>(r1_n - 1 - i, 256));
+            kept.before(i, last);
+            eng.eval(r1.data() + i, m);
+            kept.read(r1.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(r1_n);
+        check(eng.holds(r1) && kept.active_fork_pos() == armed_fork,
+              "mm-radix-2: R1 captured active_fork_pos checkpoint");
+        check(kept.pin_auto_prefix(armed_fork) == Restored::ok && kept.auto_prefix_count() == 1 &&
+                  eng.keep_live_calls == 1 && eng.live_slabs() == 1,
+              "mm-radix-2: R1 promoted multimodal prefix into auto_prefixes_ with kv_cow slab");
+
+        // Lock R1 on seq1 and simulate batch decode so BOTH R0 and R1 are batch_locked!
+        const int locked1 = kept.lock_cur_for_batch();
+        check(locked1 == seq1, "mm-radix-2: seq1 locked for R1 batch decode");
+        const uint64_t gen1 = kept.gpu_seq_lock_gen(seq1);
+        eng.bind(seq1);
+        std::vector<int32_t> r1_decoded = r1;
+        for (int k = 0; k < 12; ++k) {
+            const int32_t tok = 920000 + k;
+            eng.eval(&tok, 1);
+            r1_decoded.push_back(tok);
+        }
+        eng.bind(kept.cur_gpu_seq());
+
+        // R2 and R3 arrive while BOTH R0 and R1 are batch_locked: must hit auto_prefixes_ (kv_cow mount, 0 copy_seq)!
+        const int64_t copies_before_r2 = eng.copy_seq_calls;
+        const int64_t mounts_before_r2 = eng.mount_calls;
+        check(kept.max_reach(r2) == armed_fork, "mm-radix-2: max_reach(R2) reaches promoted fork_pos");
+        check(run_prompt(eng, kept, r2) == armed_fork, "mm-radix-2: R2 resumed at promoted fork_pos");
+        check(eng.copy_seq_calls == copies_before_r2 && eng.mount_calls == mounts_before_r2 + 1,
+              "mm-radix-2: R2 hit auto_prefixes_ kv_cow mount with 0 copy_seq");
+        const int seq2 = kept.lock_cur_for_batch();
+
+        check(run_prompt(eng, kept, r3) == armed_fork, "mm-radix-2: R3 resumed at promoted fork_pos");
+        check(eng.copy_seq_calls == copies_before_r2 && eng.mount_calls == mounts_before_r2 + 2,
+              "mm-radix-2: R3 hit auto_prefixes_ kv_cow mount with 0 copy_seq");
+        check(eng.holds_seq(seq0, r0_decoded) && kept.is_bco_token_valid(seq0, gen0) &&
+                  eng.holds_seq(seq1, r1_decoded) && kept.is_bco_token_valid(seq1, gen1),
+              "mm-radix-2: R0 and R1 stayed completely intact across R2 & R3");
+        kept.unlock_from_batch(seq2, r2, false);
+        kept.unlock_from_batch(seq1, r1_decoded, false);
+        kept.unlock_from_batch(seq0, r0_decoded, false);
+
+        // 2b. Exact-tie case: R0/R1/R2 diverge right at T4 (no deeper fork_). R1 promotes reused_branch_pos() == t4_end
+        //     into auto_prefixes_ -> R2 hits auto_prefixes_ (kv_cow mount, 0 copy_seq) even though R0 & R1 are locked
+        //     at the exact same position t4_end!
+        kept.drop_all();
+        kept.clear_auto_prefixes();
+        for (int s = 0; s < eng.sequences(); ++s) {
+            eng.bind(s);
+            eng.reset();
+        }
+        eng.bind(kept.cur_gpu_seq());
+        eng.copy_seq_calls = 0;
+        eng.mount_calls = 0;
+
+        std::vector<int32_t> base_t4 = t4_held;
+        check(run_prompt(eng, kept, base_t4, /*reply=*/0) == 0, "mm-radix-2b: prime T4");
+        std::vector<int32_t> d0 = base_t4 + text(8220, 80);
+        std::vector<int32_t> d1 = base_t4 + text(8221, 80);
+        std::vector<int32_t> d2 = base_t4 + text(8222, 80);
+        check(run_prompt(eng, kept, d0, 0, /*turn=*/t4_end) == t4_end, "mm-radix-2b: d0 resumes T4");
+        const int ds0 = kept.lock_cur_for_batch();
+        check(run_prompt(eng, kept, d1, 0) == t4_end && eng.copy_seq_calls == 1,
+              "mm-radix-2b: d1 forks locked d0 at T4");
+        check(kept.reused_branch_pos() == t4_end && kept.pin_auto_prefix(t4_end) == Restored::ok,
+              "mm-radix-2b: d1 promotes reused_branch_pos to auto_prefixes_");
+        const int ds1 = kept.lock_cur_for_batch();
+        const int64_t m0 = eng.mount_calls;
+        check(run_prompt(eng, kept, d2, 0) == t4_end && eng.copy_seq_calls == 1 && eng.mount_calls == m0 + 1,
+              "mm-radix-2b: d2 prefers RAM/kv_cow auto_prefixes_ tie over batch_locked copy_seq");
+        kept.unlock_from_batch(ds1, d1, false);
+        kept.unlock_from_batch(ds0, d0, false);
+    }
+
+    // 3. Mid-image span alignment safety across pin_auto_prefix, pin_auto_prefix_cow2,
+    //    capture_cur_kv_cow_keep_live, branch_kv_cow, arm_radix_fork, and stateless reach_locked_gpu.
+    {
+        // Image span sits at [180, 340), crossing blk=64 boundaries 192, 256, 320!
+        // Valid blk-aligned cut before the image is 128; valid cut after the image is 360/384.
+        const std::vector<int32_t> img_base = text(8301, 180) + make_image(-5000, 160) + text(8302, 160);
+
+        // 3a & 3b: pin_auto_prefix rejects mid-image `at=256`; pin_auto_prefix_cow2 aligns `at=360` down to 128.
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.auto_prefix_mib = 32;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 128;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            std::vector<int32_t> p = img_base;
+            check(run_prompt(eng, kept, p, 0, -1, -1, /*extra=*/{256, 360}) == 0, "mm-radix-3a: prime prompt");
+            check(kept.pin_auto_prefix(256) == Restored::other && kept.auto_prefix_count() == 0,
+                  "mm-radix-3a: pin_auto_prefix rejects mid-image cut at 256");
+
+            check(kept.pin_auto_prefix(360) == Restored::ok && kept.auto_prefix_count() == 1,
+                  "mm-radix-3b: pin_auto_prefix accepts cut outside image span at 360");
+            check(eng.keep_live_calls == 1 && eng.last_keep_live_len == 128,
+                  "mm-radix-3b: pin_auto_prefix_cow2 aligned cow_len down past [180,340) to 128");
+
+            // A fresh sibling restores bit-exact at 360 from kv_cow(128) + host tail [128, 360).
+            const int locked = kept.lock_cur_for_batch();
+            std::vector<int32_t> sib =
+                std::vector<int32_t>(img_base.begin(), img_base.begin() + 360) + text(8303, 40);
+            const int64_t m0 = eng.mount_calls;
+            check(run_prompt(eng, kept, sib) == 360 && eng.mount_calls == m0 + 1,
+                  "mm-radix-3b: sibling restores bit-exact at 360 from aligned kv_cow + tail");
+            kept.unlock_from_batch(locked, p, false);
+        }
+
+        // 3c: capture_cur_kv_cow_keep_live rejects mid-image 256 and accepts outside-image 384.
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            std::vector<int32_t> p = img_base;
+            check(run_prompt(eng, kept, p) == 0, "mm-radix-3c: prime prompt");
+            check(kept.capture_cur_kv_cow_keep_live(256) == 0 && eng.keep_live_calls == 0,
+                  "mm-radix-3c: capture_cur_kv_cow_keep_live rejects mid-image cut at 256");
+            const uint64_t sid = kept.capture_cur_kv_cow_keep_live(384);
+            check(sid != 0 && eng.keep_live_calls == 1 && eng.last_keep_live_len == 384,
+                  "mm-radix-3c: capture_cur_kv_cow_keep_live accepts outside-image cut at 384");
+        }
+
+        // 3d: branch_kv_cow aligns down outside [180, 340) to 128 (never 320/256/192).
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.park_min = 64;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            std::vector<int32_t> p = img_base;
+            check(run_prompt(eng, kept, p, 0, -1, -1, /*extra=*/{360}) == 0, "mm-radix-3d: prime prompt");
+            std::vector<int32_t> sib =
+                std::vector<int32_t>(img_base.begin(), img_base.begin() + 360) + text(8304, 50);
+            check(run_prompt(eng, kept, sib) == 360 && kept.last_resume_trace().kv_cow_hit,
+                  "mm-radix-3d: divergent sibling hit branch_kv_cow at 360");
+            check(eng.last_branch_cow_len == 128,
+                  "mm-radix-3d: branch_kv_cow aligned cow_len down outside image span to 128");
+        }
+
+        // 3e: arm_radix_fork never arms inside [180, 340) (both for aligned cand and mid-image best_lcp),
+        //     and stateless reach_locked_gpu never cuts inside [180, 340).
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.radix_fork_min = 64;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            // Peer A holds img_base (len 500, no checkpoints before 499).
+            std::vector<int32_t> peer_a = img_base;
+            check(run_prompt(eng, kept, peer_a) == 0, "mm-radix-3e: prime peer_a");
+            const int lock_a = kept.lock_cur_for_batch();
+
+            // Peer B shares [0, 350) -> best_lcp = 350 -> cow2 align steps 320->256->192->128!
+            std::vector<int32_t> peer_b =
+                std::vector<int32_t>(img_base.begin(), img_base.begin() + 350) + text(8305, 60);
+            check(kept.resume(peer_b) == 0 && kept.armed_fork_pos() == 128,
+                  "mm-radix-3e: arm_radix_fork aligned 350 down outside image span to 128");
+            kept.drop();
+
+            // Peer C shares [0, 280) (directly inside [180, 340)) -> steps back to 180 then aligns to 128!
+            std::vector<int32_t> peer_c =
+                std::vector<int32_t>(img_base.begin(), img_base.begin() + 280) + text(8306, 60);
+            check(kept.resume(peer_c) == 0 && kept.armed_fork_pos() == 128,
+                  "mm-radix-3e: arm_radix_fork stepped mid-image best_lcp=280 back outside image span to 128");
+            kept.unlock_from_batch(lock_a, peer_a, false);
+
+            // Stateless KV (state_sz = 0) on batch_locked slot: mid-image common=280 steps back to 180.
+            MmRadixCopyCowFake st_eng(4);
+            st_eng.state_sz = 0;
+            st_eng.cow2_on = false;
+            Conversations<MmRadixCopyCowFake> st_kept(st_eng, o);
+            std::vector<int32_t> sp = img_base;
+            check(run_prompt(st_eng, st_kept, sp) == 0, "mm-radix-3e: stateless prime");
+            const int st_lock = st_kept.lock_cur_for_batch();
+            check(st_kept.max_reach(peer_c) == 180,
+                  "mm-radix-3e: stateless reach_locked_gpu stepped mid-image common=280 back to 180");
+            std::vector<int32_t> pc_run = peer_c;
+            check(run_prompt(st_eng, st_kept, pc_run) == 180,
+                  "mm-radix-3e: stateless fork_batch_locked_gpu resumed bit-exact at 180");
+            st_kept.unlock_from_batch(st_lock, sp, false);
+        }
+    }
+
+    // 4. Disk & BCO isolation: multimodal auto_prefixes_ are invisible to BCO prefix restore,
+    //    and capture_prefix_snapshot / save_prefix / prefix_save_bytes still strictly reject negative tokens.
+    {
+        MmRadixCopyCowFake eng(4);
+        CacheOptions o = options(64, 4);
+        o.radix_prefix = true;
+        o.checkpoints = 8;
+        o.every = 0;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+        const std::vector<int32_t> text_head = text(8401, 200);
+        std::vector<int32_t> mm = text_head + make_image(-6000, 60) + text(8402, 120);
+        check(run_prompt(eng, kept, mm, 0, -1, -1, /*extra=*/{160, 320}) == 0, "mm-radix-4: prime mm prompt");
+        check(kept.pin_auto_prefix(320) == Restored::ok && kept.auto_prefix_count() == 1,
+              "mm-radix-4: multimodal auto_prefix captured in RAM/VRAM");
+
+        // Text-only BCO query sharing text_head [0, 200) must NOT see the multimodal auto_prefix entry!
+        const std::vector<int32_t> bco_text = text_head + text(8403, 40);
+        check(kept.peek_prefix_for_bco(bco_text).reused == 0,
+              "mm-radix-4: peek_prefix_for_bco ignores multimodal auto_prefixes_");
+        const int bco_dst = kept.acquire_seq_for_bco({kept.cur_gpu_seq()});
+        check(bco_dst >= 0 && kept.restore_prefix_for_bco(bco_dst, bco_text) == 0,
+              "mm-radix-4: restore_prefix_for_bco ignores multimodal auto_prefixes_");
+        kept.drop_gpu_seq(bco_dst);
+
+        // Disk serialization paths must still reject negative tokens.
+        check(kept.prefix_save_bytes(320) == 0, "mm-radix-4: prefix_save_bytes rejects negative tokens");
+        bool wrote_any = false;
+        check(!kept.save_prefix(320, 64,
+                                [&](const void*, size_t) {
+                                    wrote_any = true;
+                                    return true;
+                                }) &&
+                  !wrote_any,
+              "mm-radix-4: save_prefix rejects negative tokens");
+        Conversations<MmRadixCopyCowFake>::PrefixDiskSnapshot snap;
+        check(!kept.capture_prefix_snapshot(320, 64, snap),
+              "mm-radix-4: capture_prefix_snapshot rejects negative tokens");
+    }
+
+    // 5. Tie-breaking & safety:
+    //    5a: unlocked slot beats batch_locked slot on tie (0 copy_seq), regardless of slot order/stamp.
+    //    5b: bco_pending slot is never forked.
+    //    5c: exceptions inside copy_seq / load_state cleanly reset dst_seq and leave src_seq untouched.
+    //    5d: ephemeral_guard_ respects eviction refusal when no unlocked slot can be freed.
+    //    5e: allow_exact_logits works through fork_batch_locked_gpu.
+    {
+        // 5a: unlocked vs batch_locked tie (test BOTH unlocked GPU-resident and unlocked RAM-parked vs newer locked!).
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            const std::vector<int32_t> pfx = text(8501, 200) + make_image(-7000, 80) + text(8502, 120);   // len 400
+            std::vector<int32_t> a = pfx + text(8503, 50);
+            std::vector<int32_t> b = pfx + text(8504, 50);
+            // Slot 0 (batch_locked, newer stamp) vs Slot 1 (unlocked GPU-resident, older stamp).
+            check(run_prompt(eng, kept, a, 0, /*turn=*/400) == 0, "mm-radix-5a: prime slot A");
+            const int locked_a = kept.lock_cur_for_batch();
+            // Create unlocked slot B at 400 by forking A once, then bump A's stamp higher via lock/unlock/re-lock.
+            check(run_prompt(eng, kept, b, 0, /*turn=*/400) == 400 && eng.copy_seq_calls == 1,
+                  "mm-radix-5a: prime slot B via initial fork");
+            const int seq_b = kept.cur_gpu_seq();
+            // Make locked_a strictly newer than seq_b by unlocking + re-resuming + re-locking A.
+            kept.unlock_from_batch(locked_a, a, false);
+            std::vector<int32_t> a2 = a + text(8505, 10);
+            check(run_prompt(eng, kept, a2, 0) == (int64_t) a.size() && kept.cur_gpu_seq() == locked_a,
+                  "mm-radix-5a: bump locked_a stamp past unlocked seq_b");
+            const int relocked_a = kept.lock_cur_for_batch();
+            check(relocked_a == locked_a, "mm-radix-5a: re-locked slot A (strictly newer stamp)");
+
+            // Query tying at 400 MUST pick unlocked seq_b with 0 new copy_seq calls!
+            const int64_t copies_before = eng.copy_seq_calls;
+            std::vector<int32_t> q = pfx + text(8506, 50);
+            check(run_prompt(eng, kept, q) == 400 && eng.copy_seq_calls == copies_before &&
+                      kept.cur_gpu_seq() == seq_b,
+                  "mm-radix-5a: unlocked slot wins tie over newer batch_locked slot with 0 copy_seq");
+            kept.unlock_from_batch(relocked_a, a2, false);
+        }
+
+        // 5b: bco_pending slot is never forked.
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 128;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            const std::vector<int32_t> p = text(8510, 300);
+            const int bco_seq = kept.acquire_seq_for_bco({kept.cur_gpu_seq()});
+            check(bco_seq >= 0, "mm-radix-5b: acquired bco_seq");
+            eng.bind(bco_seq);
+            eng.eval(p.data(), (int64_t) p.size());
+            eng.bind(kept.cur_gpu_seq());
+            kept.mark_bco_pending(bco_seq, p);
+
+            // Even with stateless KV (no marks needed), bco_pending MUST NOT be forked!
+            eng.state_sz = 0;
+            const std::vector<int32_t> q = p + text(8511, 40);
+            check(kept.max_reach(q) == 0, "mm-radix-5b: max_reach skips bco_pending slot");
+            std::vector<int32_t> q_run = q;
+            check(run_prompt(eng, kept, q_run) == 0 && eng.copy_seq_calls == 0,
+                  "mm-radix-5b: resume never forks bco_pending slot");
+            kept.drop_gpu_seq(bco_seq);
+        }
+
+        // 5c: Exceptions inside copy_seq and load_state cleanly reset dst_seq and leave src_seq untouched.
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            const std::vector<int32_t> base = text(8520, 140) + make_image(-8000, 60) + text(8521, 120);   // 320
+            std::vector<int32_t> src_p = base + text(8522, 60);
+            check(run_prompt(eng, kept, src_p, 0, /*turn=*/320) == 0, "mm-radix-5c: prime src");
+            const uint64_t slab_id = kept.capture_cur_kv_cow_keep_live(320);
+            check(slab_id != 0, "mm-radix-5c: bound kv_cow slab on src");
+            const int src_seq = kept.lock_cur_for_batch();
+            const uint64_t src_gen = kept.gpu_seq_lock_gen(src_seq);
+            const std::vector<int32_t> sib = base + text(8523, 60);
+
+            // Throw inside copy_seq (even clobbering bound seq to src_seq before throwing!).
+            eng.throw_on_copy_seq = true;
+            eng.copy_seq_clobber_bound = true;
+            bool threw_copy = false;
+            try {
+                (void) kept.resume(sib);
+            } catch (const std::runtime_error&) {
+                threw_copy = true;
+            }
+            eng.throw_on_copy_seq = false;
+            eng.copy_seq_clobber_bound = false;
+            const int dst_after_copy = kept.cur_gpu_seq();
+            check(threw_copy && dst_after_copy != src_seq && eng.bound() == dst_after_copy &&
+                      eng.seqs[(size_t) dst_after_copy].at == 0 && kept.seq().empty(),
+                  "mm-radix-5c: copy_seq throw cleanly resets dst_seq and restores binding");
+            check(eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen) &&
+                      eng.seq_cow_id[(size_t) src_seq] == slab_id && eng.slabs.at(slab_id).cache_refs == 1 &&
+                      eng.slabs.at(slab_id).seq_refs == 1,
+                  "mm-radix-5c: src_seq and slab refcounts untouched after copy_seq throw");
+
+            // Throw inside load_state after copy_seq succeeded (and copied slab seq_ref onto dst_seq).
+            eng.throw_on_load_state = true;
+            bool threw_load = false;
+            try {
+                (void) kept.resume(sib);
+            } catch (const std::runtime_error&) {
+                threw_load = true;
+            }
+            eng.throw_on_load_state = false;
+            const int dst_after_load = kept.cur_gpu_seq();
+            check(threw_load && dst_after_load != src_seq && eng.bound() == dst_after_load &&
+                      eng.seqs[(size_t) dst_after_load].at == 0 && kept.seq().empty() &&
+                      eng.seq_cow_id[(size_t) dst_after_load] == 0,
+                  "mm-radix-5c: load_state throw cleanly resets dst_seq and detaches copied slab");
+            check(eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen) &&
+                      eng.slabs.at(slab_id).cache_refs == 1 && eng.slabs.at(slab_id).seq_refs == 1,
+                  "mm-radix-5c: src_seq and slab refcounts untouched after load_state throw");
+            kept.unlock_from_batch(src_seq, src_p, false);
+        }
+
+        // 5d: ephemeral_guard_ refuses evicting a protected long conversation when forking batch_locked slot.
+        {
+            MmRadixCopyCowFake eng(2);
+            CacheOptions o = options(0, 0);   // 0 park budget so Tier 3 long conv cannot be parked
+            o.radix_prefix = true;
+            o.checkpoints = 4;
+            o.every = 0;
+            o.gpu_resident_max = 2;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            const std::vector<int32_t> mm_base = text(8530, 150) + make_image(-9000, 60) + text(8531, 150);   // 360
+            std::vector<int32_t> locked_p = mm_base + text(8532, 60);
+            check(run_prompt(eng, kept, locked_p, 0, /*turn=*/360) == 0, "mm-radix-5d: prime locked conv");
+            const int seq_locked = kept.lock_cur_for_batch();
+
+            // Fill the only other GPU slot with a protected long conversation (>= 8192 tokens).
+            std::vector<int32_t> long_p = text(8533, 8250);
+            check(run_prompt(eng, kept, long_p) == 0, "mm-radix-5d: prime protected long conv on seq 1");
+            const int seq_long = kept.cur_gpu_seq();
+            check(seq_long != seq_locked, "mm-radix-5d: long conv occupies the only unlocked GPU slot");
+
+            const int64_t copies_before = eng.copy_seq_calls;
+            const std::vector<int32_t> eph_q = mm_base + text(8534, 40);
+            check(kept.resume(eph_q, /*allow_exact=*/false, /*ephemeral=*/true) == -1,
+                  "mm-radix-5d: ephemeral resume refuses evicting protected long conv during locked fork");
+            check(eng.copy_seq_calls == copies_before && kept.cur_gpu_seq() == seq_long &&
+                      eng.bound() == seq_long && eng.holds_seq(seq_long, long_p) &&
+                      eng.holds_seq(seq_locked, locked_p),
+                  "mm-radix-5d: all state untouched after ephemeral refusal");
+            kept.unlock_from_batch(seq_locked, locked_p, false);
+        }
+
+        // 5e: allow_exact_logits works through fork_batch_locked_gpu.
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            std::vector<int32_t> p = text(8540, 120) + make_image(-9500, 60) + text(8541, 120);   // 300
+            check(run_prompt(eng, kept, p) == 0, "mm-radix-5e: prime exact-logits prompt");
+            const float expected_logits[4] = {1.25f, -3.5f, 0.75f, 42.0f};
+            kept.after_prompt((int64_t) p.size(), expected_logits, 4);
+            const int src_seq = kept.lock_cur_for_batch();
+
+            const int64_t got = kept.resume(p, /*allow_exact=*/false, /*ephemeral=*/false, /*allow_exact_logits=*/true);
+            check(got == (int64_t) p.size() && kept.cur_gpu_seq() != src_seq && kept.resumed_logits() != nullptr,
+                  "mm-radix-5e: fork_batch_locked_gpu honors allow_exact_logits at prompt end");
+            check(std::memcmp(kept.resumed_logits(), expected_logits, sizeof(expected_logits)) == 0,
+                  "mm-radix-5e: resumed_logits match saved checkpoint logits bit-exact");
+            kept.unlock_from_batch(src_seq, p, false);
+        }
+
+        // 5f: Explicit RAM pinned_ beating `at` wins tie over auto_prefixes_ even when best_is_locked is true.
+        {
+            MmRadixCopyCowFake eng(5);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.auto_prefix_mib = 32;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 128;
+            o.gpu_resident_max = 5;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            const std::vector<int32_t> p400 = text(8550, 400);
+            std::vector<int32_t> p400_ext = p400 + text(8551, 32);
+
+            // Capture kv_cow auto_prefix at 400 (uses mount_kv_cow_prefix if selected).
+            check(run_prompt(eng, kept, p400_ext, 0, -1, 400) == 0, "mm-radix-5f: prime auto_prefix");
+            check(kept.pin_auto_prefix(400) == Restored::ok && kept.auto_prefix_count() == 1 && eng.live_slabs() == 1,
+                  "mm-radix-5f: captured kv_cow auto_prefix at 400");
+
+            // Drop live slot and create an explicit host-RAM pinned_ entry at 400 (uses load_rows, 0 mounts).
+            kept.drop();
+            eng.reset();
+            eng.cow2_on = false;
+            std::vector<int32_t> pin_p = p400;
+            check(run_prompt(eng, kept, pin_p) == 0, "mm-radix-5f: prime explicit host-RAM pin");
+            check(kept.pin_current("exp_400", /*resident=*/true) == Restored::ok && kept.pinned_count() == 1,
+                  "mm-radix-5f: pinned explicit host-RAM entry at 400");
+            kept.drop();
+            eng.reset();
+            eng.cow2_on = true;
+
+            // Create a batch_locked GPU slot that matches only up to at=256 (< 400) -> best_is_locked == true!
+            std::vector<int32_t> short_locked =
+                std::vector<int32_t>(p400.begin(), p400.begin() + 256) + text(8552, 80);
+            check(run_prompt(eng, kept, short_locked, 0, /*turn=*/256) == 0, "mm-radix-5f: prime locked slot at 256");
+            const int locked_seq = kept.lock_cur_for_batch();
+            check(kept.pinned_count() == 1 && kept.auto_prefix_count() == 1,
+                  "mm-radix-5f: both explicit RAM pinned_ and kv_cow auto_prefix active at 400");
+
+            // Query matching all 400: best_is_locked=true (at=256), explicit RAM pinned_=400, auto_prefixes_=400.
+            // Explicit RAM pinned_ MUST win the tie over auto_prefixes_ (load_rows increments, mount_calls unchanged)!
+            const int64_t mounts_before = eng.mount_calls;
+            const int64_t loads_before = eng.load_rows_calls;
+            const int64_t copies_before = eng.copy_seq_calls;
+            std::vector<int32_t> q = p400 + text(8553, 40);
+            check(run_prompt(eng, kept, q) == 400, "mm-radix-5f: resumed at 400");
+            check(eng.mount_calls == mounts_before && eng.load_rows_calls > loads_before &&
+                      eng.copy_seq_calls == copies_before,
+                  "mm-radix-5f: explicit RAM pinned_ won 400 tie over auto_prefixes_ while best_is_locked=true");
+            kept.unlock_from_batch(locked_seq, short_locked, false);
+        }
+
+        // 5g: Periodic o_.every checkpoint landing mid-image inside a batch_locked GPU slot (and Radix auto_prefixes_)
+        //     is skipped by max_reach() and resume(), landing cleanly on the prior safe checkpoint.
+        {
+            MmRadixCopyCowFake eng(5);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 256;
+            o.auto_prefix_mib = 32;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 128;
+            o.gpu_resident_max = 5;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            // Image spans [180, 340), so periodic every=256 checkpoint lands strictly mid-image!
+            // Safe checkpoint sits before the image at 128; another safe mark sits after at 360.
+            const std::vector<int32_t> p = text(8560, 180) + make_image(-9600, 160) + text(8561, 160);
+            std::vector<int32_t> p_run = p;
+            check(run_prompt(eng, kept, p_run, 0, -1, -1, /*extra=*/{128, 256, 360}) == 0,
+                  "mm-radix-5g: prime prompt with periodic mid-image mark at 256 and safe mark at 128");
+            check(kept.pin_auto_prefix(360) == Restored::ok && kept.auto_prefix_count() == 1,
+                  "mm-radix-5g: captured auto_prefix at 360 carrying explicit marks 128 and mid-image 256");
+            const int locked_seq = kept.lock_cur_for_batch();
+
+            // Sibling shares [0, 300) (past mid-image 256, before 360): BOTH locked slot and auto_prefixes_
+            // MUST skip mid-image mark 256 and land cleanly on prior safe mark 128!
+            const std::vector<int32_t> sib =
+                std::vector<int32_t>(p.begin(), p.begin() + 300) + text(8562, 50);
+            check(kept.max_reach(sib) == 128,
+                  "mm-radix-5g: max_reach skips mid-image checkpoint 256 and returns safe mark 128");
+            std::vector<int32_t> sib_run = sib;
+            check(run_prompt(eng, kept, sib_run) == 128,
+                  "mm-radix-5g: resume skips mid-image checkpoint 256 and resumes bit-exact at 128");
+
+            // Drop sib_run, then unlock the GPU slot (without dropping p_run!): unlocked reach() under
+            // radix_prefix=true MUST ALSO skip the mid-image periodic mark 256 and land cleanly on safe mark 128!
+            kept.drop();
+            eng.reset();
+            kept.unlock_from_batch(locked_seq, p_run, false);
+            check(kept.max_reach(sib) == 128,
+                  "mm-radix-5g: unlocked GPU slot reach() under radix_prefix=true skips mid-image mark 256 -> 128");
+            std::vector<int32_t> sib_unlocked = sib;
+            check(run_prompt(eng, kept, sib_unlocked) == 128,
+                  "mm-radix-5g: unlocked GPU slot resume() skips mid-image mark 256 and resumes bit-exact at 128");
+
+            // Drop all live slots: auto_prefixes_ still skips mid-image 256 via pinned_reach()!
+            kept.drop_all();
+            for (int s = 0; s < eng.sequences(); ++s) {
+                eng.bind(s);
+                eng.reset();
+            }
+            eng.bind(kept.cur_gpu_seq());
+            check(kept.max_reach(sib) == 128,
+                  "mm-radix-5g: Radix auto_prefixes_ max_reach skips mid-image mark 256 -> 128");
+            std::vector<int32_t> sib_run2 = sib;
+            check(run_prompt(eng, kept, sib_run2) == 128,
+                  "mm-radix-5g: Radix auto_prefixes_ resume skips mid-image mark 256 -> 128");
+
+            // Stateless KV (state_sz = 0) on unlocked GPU slot after unlock_from_batch under radix_prefix=true:
+            // mid-image common=300 inside [180, 340) steps back to 180 (matching reach_locked_gpu()).
+            MmRadixCopyCowFake st_eng(4);
+            st_eng.state_sz = 0;
+            st_eng.cow2_on = false;
+            CacheOptions so = options(64, 4);
+            so.radix_prefix = true;
+            so.checkpoints = 8;
+            so.every = 0;
+            so.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> st_kept(st_eng, so);
+            std::vector<int32_t> sp = p;
+            check(run_prompt(st_eng, st_kept, sp) == 0, "mm-radix-5g (stateless): prime");
+            const int st_lock = st_kept.lock_cur_for_batch();
+            check(st_kept.max_reach(sib) == 180, "mm-radix-5g (stateless): locked reach == 180");
+            st_kept.unlock_from_batch(st_lock, sp, false);
+            check(st_kept.max_reach(sib) == 180,
+                  "mm-radix-5g (stateless): unlocked reach() steps mid-image lim=300 back to 180");
+            std::vector<int32_t> sib_st = sib;
+            check(run_prompt(st_eng, st_kept, sib_st) == 180,
+                  "mm-radix-5g (stateless): unlocked resume() lands bit-exact at 180");
+        }
+
+        // 5h: fork_batch_locked_gpu() fails closed (retry + dst_seq reset) when cow2_bound_id() != 0
+        //     has blen > at or fails cow2_retain().
+        {
+            MmRadixCopyCowFake eng(4);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.gpu_resident_max = 4;
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            const std::vector<int32_t> p = text(8570, 140) + make_image(-9700, 40) + text(8571, 200);   // 380
+            std::vector<int32_t> src_p = p;
+            check(run_prompt(eng, kept, src_p, 0, -1, -1, /*extra=*/{192, 320}) == 0, "mm-radix-5h: prime src");
+            const uint64_t slab_id = kept.capture_cur_kv_cow_keep_live(320);
+            check(slab_id != 0, "mm-radix-5h: captured kv_cow slab at 320 on src");
+            const int src_seq = kept.lock_cur_for_batch();
+            const uint64_t src_gen = kept.gpu_seq_lock_gen(src_seq);
+
+            // (1) blen (320) > at (192) after load_state -> fail closed, retry falls back to 0 with dst_seq reset!
+            eng.skip_shrink_on_load_state = true;
+            const std::vector<int32_t> sib192 =
+                std::vector<int32_t>(p.begin(), p.begin() + 220) + text(8572, 40);
+            const int64_t copies0 = eng.copy_seq_calls;
+            check(kept.resume(sib192) == 0 && eng.copy_seq_calls == copies0 + 1,
+                  "mm-radix-5h (blen > at): fork_batch_locked_gpu failed closed and fell back to 0");
+            const int dst1 = kept.cur_gpu_seq();
+            check(dst1 != src_seq && eng.bound() == dst1 && eng.seqs[(size_t) dst1].at == 0 &&
+                      eng.seq_cow_id[(size_t) dst1] == 0 && kept.seq().empty(),
+                  "mm-radix-5h (blen > at): dst_seq cleanly reset and detached from slab");
+            check(eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen) &&
+                      eng.slabs.at(slab_id).cache_refs == 1 && eng.slabs.at(slab_id).seq_refs == 1,
+                  "mm-radix-5h (blen > at): src_seq and slab refcounts untouched");
+            eng.skip_shrink_on_load_state = false;
+
+            // (2) cow2_retain(bid) returns false at at=320 -> fail closed, retry falls back to 0 with dst_seq reset!
+            eng.fail_retain = true;
+            const std::vector<int32_t> sib320 =
+                std::vector<int32_t>(p.begin(), p.begin() + 340) + text(8573, 40);
+            const int64_t copies1 = eng.copy_seq_calls;
+            check(kept.resume(sib320) == 0 && eng.copy_seq_calls == copies1 + 1,
+                  "mm-radix-5h (retain fail): fork_batch_locked_gpu failed closed and fell back to 0");
+            const int dst2 = kept.cur_gpu_seq();
+            check(dst2 != src_seq && eng.bound() == dst2 && eng.seqs[(size_t) dst2].at == 0 &&
+                      eng.seq_cow_id[(size_t) dst2] == 0 && kept.seq().empty(),
+                  "mm-radix-5h (retain fail): dst_seq cleanly reset and detached from slab");
+            check(eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen) &&
+                      eng.slabs.at(slab_id).cache_refs == 1 && eng.slabs.at(slab_id).seq_refs == 1,
+                  "mm-radix-5h (retain fail): src_seq and slab refcounts untouched");
+            eng.fail_retain = false;
+            kept.unlock_from_batch(src_seq, src_p, false);
+        }
+
+        // 5i: Prefix-capped copy_seq(src, dst, at) (plus 2-arg HasCopySeqApi fallback),
+        //     recoverable KvFull degradation via o.recoverable_load_error, and e_.pos() invariant checks.
+        {
+            // (a) Recoverable SimKvFull from copy_seq and load_state degrades cleanly to shallower fallback / 0,
+            //     while non-recoverable std::runtime_error still propagates.
+            MmRadixCopyCowFake eng(5);
+            CacheOptions o = options(64, 4);
+            o.radix_prefix = true;
+            o.checkpoints = 8;
+            o.every = 0;
+            o.auto_prefix_mib = 32;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 128;
+            o.gpu_resident_max = 5;
+            o.recoverable_load_error = [](const std::exception& ex) {
+                return dynamic_cast<const SimKvFull*>(&ex) != nullptr;
+            };
+            Conversations<MmRadixCopyCowFake> kept(eng, o);
+
+            const std::vector<int32_t> base = text(8580, 120) + make_image(-9800, 60) + text(8581, 220);   // 400
+            std::vector<int32_t> src_p = base + text(8582, 80);   // len 480
+            check(run_prompt(eng, kept, src_p, 0, -1, -1, /*extra=*/{256, 360}) == 0, "mm-radix-5i: prime src");
+            // Capture shallower auto_prefix at 256 (with kv_cow at 256), while src also has deeper mark at 360.
+            check(kept.pin_auto_prefix(256) == Restored::ok && kept.auto_prefix_count() == 1,
+                  "mm-radix-5i: captured shallower auto_prefix fallback at 256");
+            const uint64_t slab_id = eng.kv_cow_bound_id();
+            check(slab_id != 0, "mm-radix-5i: src holds bound slab at 256");
+            const int src_seq = kept.lock_cur_for_batch();
+            const uint64_t src_gen = kept.gpu_seq_lock_gen(src_seq);
+
+            const std::vector<int32_t> sib = base + text(8583, 60);   // matches 360 on locked src, 256 on auto_prefix
+
+            // (b1) Recoverable SimKvFull in copy_seq -> retry degrades cleanly to auto_prefixes_ at 256!
+            eng.throw_kvfull_on_copy_seq = true;
+            const int64_t copies0 = eng.copy_seq_calls;
+            const int64_t mounts0 = eng.mount_calls;
+            std::vector<int32_t> sib_b1 = sib;
+            check(run_prompt(eng, kept, sib_b1) == 256 && eng.copy_seq_calls == copies0 + 1 &&
+                      eng.last_copy_max_rows == 360 && eng.mount_calls == mounts0 + 1,
+                  "mm-radix-5i: recoverable KvFull in copy_seq degraded cleanly to auto_prefix fallback at 256");
+            check(eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen),
+                  "mm-radix-5i: src_seq untouched after recoverable copy_seq KvFull");
+            eng.throw_kvfull_on_copy_seq = false;
+            kept.drop();
+            eng.reset();
+
+            // (b2) Recoverable SimKvFull in load_state -> retry degrades cleanly to auto_prefixes_ at 256!
+            //      (Only fail the FIRST load_state inside fork_batch_locked_gpu, not the fallback auto_prefix restore.)
+            eng.throw_kvfull_on_load_state = true;
+            kept.clear_auto_prefixes();   // test cold fallback to 0 as well!
+            const int64_t copies1 = eng.copy_seq_calls;
+            check(kept.resume(sib) == 0 && eng.copy_seq_calls == copies1 + 1 && eng.last_copy_max_rows == 360,
+                  "mm-radix-5i: recoverable KvFull in load_state degraded cleanly to cold 0");
+            const int dst_b2 = kept.cur_gpu_seq();
+            check(dst_b2 != src_seq && eng.bound() == dst_b2 && eng.seqs[(size_t) dst_b2].at == 0 &&
+                      eng.seq_cow_id[(size_t) dst_b2] == 0 && kept.seq().empty(),
+                  "mm-radix-5i: dst_seq cleanly reset and detached after recoverable load_state KvFull");
+            check(eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen) &&
+                      eng.slabs.at(slab_id).cache_refs == 1 && eng.slabs.at(slab_id).seq_refs == 1,
+                  "mm-radix-5i: src_seq and slab refcounts untouched after recoverable load_state KvFull");
+            eng.throw_kvfull_on_load_state = false;
+
+            // (b3) Non-recoverable std::runtime_error still propagates even when recoverable_load_error is set!
+            eng.throw_on_copy_seq = true;
+            bool propagated = false;
+            try {
+                (void) kept.resume(sib);
+            } catch (const std::runtime_error&) {
+                propagated = true;
+            }
+            eng.throw_on_copy_seq = false;
+            check(propagated && eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen),
+                  "mm-radix-5i: non-recoverable error still propagates from fork_batch_locked_gpu");
+
+            // (c1) e_.pos() < at right after copy_seq -> fails closed to retry (0) with dst_seq reset!
+            eng.short_pos_on_copy_seq = true;
+            const int64_t copies2 = eng.copy_seq_calls;
+            check(kept.resume(sib) == 0 && eng.copy_seq_calls == copies2 + 1 && eng.last_copy_max_rows == 360,
+                  "mm-radix-5i: e_.pos() < at after copy_seq failed closed to 0");
+            const int dst_c1 = kept.cur_gpu_seq();
+            check(dst_c1 != src_seq && eng.bound() == dst_c1 && eng.seqs[(size_t) dst_c1].at == 0 &&
+                      eng.seq_cow_id[(size_t) dst_c1] == 0 && kept.seq().empty(),
+                  "mm-radix-5i: dst_seq cleanly reset after short copy_seq pos");
+            eng.short_pos_on_copy_seq = false;
+
+            // (c2) e_.pos() != at right after load_state -> fails closed to retry (0) with dst_seq reset!
+            eng.bad_pos_on_load_state = true;
+            const int64_t copies3 = eng.copy_seq_calls;
+            check(kept.resume(sib) == 0 && eng.copy_seq_calls == copies3 + 1 && eng.last_copy_max_rows == 360,
+                  "mm-radix-5i: e_.pos() != at after load_state failed closed to 0");
+            const int dst_c2 = kept.cur_gpu_seq();
+            check(dst_c2 != src_seq && eng.bound() == dst_c2 && eng.seqs[(size_t) dst_c2].at == 0 &&
+                      eng.seq_cow_id[(size_t) dst_c2] == 0 && kept.seq().empty(),
+                  "mm-radix-5i: dst_seq cleanly reset after mismatched load_state pos");
+            eng.bad_pos_on_load_state = false;
+
+            // Sanity: after clearing faults, prefix-capped fork succeeds at 360 with last_copy_max_rows == 360 < 480!
+            std::vector<int32_t> sib_ok = sib;
+            check(run_prompt(eng, kept, sib_ok) == 360 && eng.last_copy_max_rows == 360 &&
+                      eng.holds_seq(src_seq, src_p) && kept.is_bco_token_valid(src_seq, src_gen),
+                  "mm-radix-5i: healthy prefix-capped copy_seq(src, dst, 360) succeeds bit-exact");
+            kept.unlock_from_batch(src_seq, src_p, false);
+
+            // (d) 2-arg copy_seq(from, to) engine (!HasCopySeqPrefixApi) still compiles and forks cleanly!
+            MultiSeqKvCowFakeEngine eng2(4);
+            CacheOptions o2 = options(64, 4);
+            o2.radix_prefix = true;
+            o2.checkpoints = 8;
+            o2.every = 0;
+            o2.gpu_resident_max = 4;
+            Conversations<MultiSeqKvCowFakeEngine> kept2(eng2, o2);
+            const std::vector<int32_t> p2 = base + text(8584, 60);
+            check(kept2.resume(p2) == 0, "mm-radix-5i (2-arg): prime");
+            kept2.turn_at(360);
+            for (int64_t i = 0; i < (int64_t) p2.size();) {
+                const bool last = (i == (int64_t) p2.size() - 1);
+                const int64_t m = last ? 1 : kept2.until_checkpoint(i, (int64_t) p2.size() - 1 - i);
+                kept2.before(i, last);
+                eng2.eval(p2.data() + i, m);
+                kept2.read(p2.data() + i, m);
+                i += m;
+            }
+            kept2.prompt_was((int64_t) p2.size());
+            const int s2_lock = kept2.lock_cur_for_batch();
+            check(kept2.resume(sib) == 360 && kept2.cur_gpu_seq() != s2_lock &&
+                      eng2.holds_seq(kept2.cur_gpu_seq(), std::vector<int32_t>(base.begin(), base.begin() + 360)),
+                  "mm-radix-5i (2-arg): 2-arg copy_seq engine forks locked GPU slot bit-exact");
+            kept2.unlock_from_batch(s2_lock, p2, false);
+        }
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -25449,6 +26474,7 @@ int main() {
         }
     }
     pinned_turn0_prescreenshot_protection_and_state_arena_test();
+    multimodal_radix_active_fork_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
