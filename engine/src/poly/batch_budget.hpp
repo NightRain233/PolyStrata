@@ -73,6 +73,11 @@ class ConcaveStepCostModel {
 public:
     static constexpr int kMaxRows = 256;
     static constexpr double kPriorConcaveRatio = 0.15;
+    static constexpr size_t kNumEmpiricalBuckets = 11;
+    static constexpr std::array<int, kNumEmpiricalBuckets> kEmpiricalBuckets = {
+        16, 24, 31, 48, 64, 96, 128, 192, 256, 320, 384};
+    static constexpr int kEmpiricalMaxRows = 384;
+    static constexpr double kEmpiricalAlpha = 0.25;
 
     struct Params {
         double c0 = 1.0;
@@ -100,11 +105,59 @@ public:
         max_rows_ = std::clamp(max_rows, 1, kMaxRows);
     }
 
+    void set_empirical_mode(bool on) noexcept {
+        empirical_mode_ = on;
+        reset();
+    }
+
+    bool empirical_mode() const noexcept { return empirical_mode_; }
+
+    /// Smallest empirical bucket index b in [0, kNumEmpiricalBuckets - 1] with
+    /// kEmpiricalBuckets[b] >= R (clamped to 0 for R <= 16 and last bucket for R >= 384).
+    /// Bucket 2 (31) and bucket 3 (48) keep R=31 and R=32 disjoint across the 32-row boundary.
+    static int empirical_bucket_index(int R) noexcept {
+        for (size_t b = 0; b < kNumEmpiricalBuckets; ++b) {
+            if (kEmpiricalBuckets[b] >= R) return static_cast<int>(b);
+        }
+        return static_cast<int>(kNumEmpiricalBuckets - 1);
+    }
+
+    static int empirical_bucket_rows(int b) noexcept {
+        const int bc = std::clamp(b, 0, static_cast<int>(kNumEmpiricalBuckets) - 1);
+        return kEmpiricalBuckets[static_cast<size_t>(bc)];
+    }
+
+    bool bucket_observed_fresh(int b) const noexcept {
+        if (b < 0 || b >= static_cast<int>(kNumEmpiricalBuckets)) return false;
+        const size_t sb = static_cast<size_t>(b);
+        return is_fresh_round_(bucket_last_round_[sb]) && bucket_count_[sb] > 0u &&
+               std::isfinite(bucket_ms_[sb]) && bucket_ms_[sb] > 0.0;
+    }
+
+    double bucket_ema_ms(int b) const noexcept {
+        if (!bucket_observed_fresh(b)) return 0.0;
+        return bucket_ms_[static_cast<size_t>(b)];
+    }
+
+    int min_observed_bucket_index() const noexcept {
+        for (int b = 0; b < static_cast<int>(kNumEmpiricalBuckets); ++b) {
+            if (bucket_observed_fresh(b)) return b;
+        }
+        return -1;
+    }
+
     void reset() noexcept {
         round_ = 0;
         ema_ms_.fill(0.0);
         count_.fill(0);
         last_round_.fill(0);
+        bucket_ms_.fill(0.0);
+        bucket_count_.fill(0);
+        bucket_last_round_.fill(0);
+        emp_obs_idx_.fill(0);
+        emp_obs_r_.fill(0);
+        emp_obs_y_.fill(0.0);
+        emp_obs_m_ = 0;
         draft_ema_ms_ = 0.0;
         draft_count_ = 0;
         draft_last_round_ = 0;
@@ -134,6 +187,10 @@ public:
     /// mutating state or advancing observation round counters.
     void observe_step(int R, double verify_ms, double draft_ms = -1.0,
                       bool exclude = false) noexcept {
+        if (empirical_mode_) {
+            observe_step_empirical_(R, verify_ms, draft_ms, exclude);
+            return;
+        }
         if (exclude) return;
         if (R < 1 || R > max_rows_) return;
         if (!std::isfinite(verify_ms) || verify_ms <= 0.0) return;
@@ -154,23 +211,7 @@ public:
         }
         last_round_[idx] = round_;
 
-        if (std::isfinite(draft_ms) && draft_ms >= 0.0) {
-            if (is_fresh_round_(draft_last_round_)) {
-                double sample = draft_ms;
-                if (draft_ema_ms_ > 0.0 && sample > 0.0) {
-                    sample = std::min(sample, 2.0 * draft_ema_ms_);
-                }
-                const double alpha = (draft_count_ < 4u)
-                                         ? (1.0 / static_cast<double>(draft_count_ + 1u))
-                                         : 0.15;
-                draft_ema_ms_ = (1.0 - alpha) * draft_ema_ms_ + alpha * sample;
-                if (draft_count_ < std::numeric_limits<uint32_t>::max()) ++draft_count_;
-            } else {
-                draft_ema_ms_ = draft_ms;
-                draft_count_ = 1u;
-            }
-            draft_last_round_ = round_;
-        }
+        update_draft_ema_(draft_ms);
 
         refit_();
     }
@@ -178,6 +219,10 @@ public:
     /// Predicted verification step latency in milliseconds for R >= 1 rows.
     /// Guaranteed finite, strictly positive, monotonically non-decreasing, and concave in R.
     double predict_ms(int R) const noexcept {
+        if (empirical_mode_) {
+            if (!has_observations_) return prior_curve_(R);
+            return predict_empirical_verify_ms_(R);
+        }
         const int rc = (R < 1) ? 1 : R;
         const double ell = static_cast<double>(rc - 1);
         const double psi = basis_phi(rc) - 1.0;
@@ -194,7 +239,19 @@ public:
     /// Total step latency T(R) + T_draft (using draft_override_ms when finite and >= 0).
     /// In Stage 0 (!has_observations_), predict_ms(R) is a dimensionless relative prior (~1.0..3.5),
     /// so real-ms draft latency is omitted until Stage 1+ establishes real millisecond units.
+    /// In empirical mode, per-bucket EMA tracks verify_ms only and adds shared draft_ms (clamping
+    /// transient draft_override_ms spikes to 1.5x fresh draft_ms() so cold draft spikes never
+    /// distort bucket comparisons).
     double total_ms(int R, double draft_override_ms = -1.0) const noexcept {
+        if (empirical_mode_) {
+            if (!has_observations_) return prior_curve_(R);
+            const double ema_d = draft_ms();
+            double d = ema_d;
+            if (std::isfinite(draft_override_ms) && draft_override_ms >= 0.0) {
+                d = (ema_d > 0.0) ? std::min(draft_override_ms, 1.5 * ema_d) : draft_override_ms;
+            }
+            return predict_empirical_verify_ms_(R) + d;
+        }
         if (!has_observations_) return predict_ms(R);
         const double d = (std::isfinite(draft_override_ms) && draft_override_ms >= 0.0)
                              ? draft_override_ms
@@ -423,15 +480,216 @@ private:
         has_fitted_ = true;
     }
 
+    void update_draft_ema_(double draft_ms) noexcept {
+        if (std::isfinite(draft_ms) && draft_ms >= 0.0) {
+            if (is_fresh_round_(draft_last_round_)) {
+                double sample = draft_ms;
+                if (draft_ema_ms_ > 0.0 && sample > 0.0) {
+                    sample = std::min(sample, 2.0 * draft_ema_ms_);
+                }
+                const double alpha = (draft_count_ < 4u)
+                                         ? (1.0 / static_cast<double>(draft_count_ + 1u))
+                                         : 0.15;
+                draft_ema_ms_ = (1.0 - alpha) * draft_ema_ms_ + alpha * sample;
+                if (draft_count_ < std::numeric_limits<uint32_t>::max()) ++draft_count_;
+            } else {
+                draft_ema_ms_ = draft_ms;
+                draft_count_ = 1u;
+            }
+            draft_last_round_ = round_;
+        }
+    }
+
+    void observe_step_empirical_(int R, double verify_ms, double draft_ms,
+                                 bool exclude) noexcept {
+        if (exclude) return;
+        const int emp_max_r = std::max(max_rows_, kEmpiricalMaxRows);
+        if (R < 1 || R > emp_max_r) return;
+        if (!std::isfinite(verify_ms) || verify_ms <= 0.0) return;
+
+        ++round_;
+
+        const size_t sb = static_cast<size_t>(empirical_bucket_index(R));
+        if (is_fresh_round_(bucket_last_round_[sb]) && bucket_count_[sb] > 0u) {
+            const double sample = std::min(verify_ms, 2.0 * bucket_ms_[sb]);
+            bucket_ms_[sb] =
+                (1.0 - kEmpiricalAlpha) * bucket_ms_[sb] + kEmpiricalAlpha * sample;
+            if (bucket_count_[sb] < std::numeric_limits<uint32_t>::max()) ++bucket_count_[sb];
+        } else {
+            bucket_ms_[sb] = verify_ms;
+            bucket_count_[sb] = 1u;
+        }
+        bucket_last_round_[sb] = round_;
+
+        update_draft_ema_(draft_ms);
+        refit_empirical_();
+    }
+
+    void refit_empirical_() noexcept {
+        int obs_b[kNumEmpiricalBuckets];
+        double obs_y[kNumEmpiricalBuckets];
+        double obs_w[kNumEmpiricalBuckets];
+        int m = 0;
+
+        for (int b = 0; b < static_cast<int>(kNumEmpiricalBuckets); ++b) {
+            const size_t sb = static_cast<size_t>(b);
+            if (!is_fresh_round_(bucket_last_round_[sb]) || bucket_count_[sb] == 0u) continue;
+            const double y = bucket_ms_[sb];
+            if (!std::isfinite(y) || y <= 0.0) continue;
+
+            const uint64_t age = round_ - bucket_last_round_[sb];
+            const double recency =
+                0.5 + 0.5 * (1.0 - static_cast<double>(age) / static_cast<double>(fresh_rounds_));
+            const double w = static_cast<double>(std::min<uint32_t>(bucket_count_[sb], 8u)) * recency;
+            obs_b[m] = b;
+            obs_y[m] = y;
+            obs_w[m] = (std::isfinite(w) && w > 0.0) ? w : 1.0;
+            ++m;
+        }
+
+        if (m == 0) {
+            emp_obs_m_ = 0;
+            fresh_distinct_ = 0;
+            has_observations_ = false;
+            has_fitted_ = false;
+            return;
+        }
+
+        // Weighted Pool Adjacent Violators Algorithm (PAVA) for monotone non-decreasing enforcement.
+        int blk_start[kNumEmpiricalBuckets];
+        int blk_end[kNumEmpiricalBuckets];
+        double blk_w[kNumEmpiricalBuckets];
+        double blk_wy[kNumEmpiricalBuckets];
+        double blk_val[kNumEmpiricalBuckets];
+        int nb = 0;
+
+        for (int i = 0; i < m; ++i) {
+            blk_start[nb] = i;
+            blk_end[nb] = i;
+            blk_w[nb] = obs_w[i];
+            blk_wy[nb] = obs_w[i] * obs_y[i];
+            blk_val[nb] = obs_y[i];
+            ++nb;
+            while (nb >= 2 && blk_val[nb - 2] > blk_val[nb - 1]) {
+                blk_end[nb - 2] = blk_end[nb - 1];
+                blk_w[nb - 2] += blk_w[nb - 1];
+                blk_wy[nb - 2] += blk_wy[nb - 1];
+                blk_val[nb - 2] = blk_wy[nb - 2] / blk_w[nb - 2];
+                --nb;
+            }
+        }
+
+        emp_obs_m_ = m;
+        for (int k = 0; k < nb; ++k) {
+            const double iso = std::max(1e-9, blk_val[k]);
+            for (int i = blk_start[k]; i <= blk_end[k]; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                emp_obs_idx_[si] = obs_b[i];
+                emp_obs_r_[si] = kEmpiricalBuckets[static_cast<size_t>(obs_b[i])];
+                emp_obs_y_[si] = iso;
+            }
+        }
+        fresh_distinct_ = m;
+        has_observations_ = (m >= 1);
+        has_fitted_ = (m >= 2);
+    }
+
+    double predict_empirical_verify_ms_(int R) const noexcept {
+        const int rc = (R < 1) ? 1 : R;
+        if (emp_obs_m_ == 0) {
+            return prior_curve_(rc);
+        }
+        if (emp_obs_m_ == 1) {
+            const double val = emp_obs_y_[0] * (prior_curve_(rc) / prior_curve_(emp_obs_r_[0]));
+            return (std::isfinite(val) && val > 1e-9) ? val : 1e-9;
+        }
+
+        const int b = empirical_bucket_index(rc);
+        if (rc >= 16) {
+            for (int k = 0; k < emp_obs_m_; ++k) {
+                if (emp_obs_idx_[static_cast<size_t>(k)] == b) {
+                    return emp_obs_y_[static_cast<size_t>(k)];
+                }
+            }
+        }
+
+        const double r = (rc < 16) ? static_cast<double>(rc)
+                                   : static_cast<double>(kEmpiricalBuckets[static_cast<size_t>(b)]);
+        const int m = emp_obs_m_;
+        const double r_0 = static_cast<double>(emp_obs_r_[0]);
+        const double y_0 = emp_obs_y_[0];
+
+        // Below smallest observed bucket.
+        if (r < r_0) {
+            const double r_1 = static_cast<double>(emp_obs_r_[1]);
+            const double y_1 = emp_obs_y_[1];
+            const double slope_01 = (y_1 - y_0) / (r_1 - r_0);
+            const double tan_below = y_0 - slope_01 * (r_0 - r);
+            const double prior_below = y_0 * (prior_curve_(rc) / prior_curve_(emp_obs_r_[0]));
+            const double raw = std::max(tan_below, prior_below);
+            const double val = std::clamp(raw, 1e-4 * y_0, y_0);
+            return (std::isfinite(val) && val > 1e-9) ? val : 1e-9;
+        }
+
+        // Above largest observed bucket.
+        const double r_last = static_cast<double>(emp_obs_r_[static_cast<size_t>(m - 1)]);
+        const double y_last = emp_obs_y_[static_cast<size_t>(m - 1)];
+        if (r > r_last) {
+            const double r_prev = static_cast<double>(emp_obs_r_[static_cast<size_t>(m - 2)]);
+            const double y_prev = emp_obs_y_[static_cast<size_t>(m - 2)];
+            const double slope_last = (y_last - y_prev) / (r_last - r_prev);
+            const double val = std::max(y_last, y_last + slope_last * (r - r_last));
+            return (std::isfinite(val) && val > 1e-9) ? val : 1e-9;
+        }
+
+        // Strictly between adjacent observed buckets (r_L < r < r_H, H = L + 1):
+        // upper-hull concave envelope avoids optimistic linear chord under-estimation.
+        int L = 0;
+        while (L + 1 < m && static_cast<double>(emp_obs_r_[static_cast<size_t>(L + 1)]) < r) {
+            ++L;
+        }
+        const int H = L + 1;
+        const double r_L = static_cast<double>(emp_obs_r_[static_cast<size_t>(L)]);
+        const double y_L = emp_obs_y_[static_cast<size_t>(L)];
+        const double r_H = static_cast<double>(emp_obs_r_[static_cast<size_t>(H)]);
+        const double y_H = emp_obs_y_[static_cast<size_t>(H)];
+
+        const double chord = y_L + (y_H - y_L) * (r - r_L) / (r_H - r_L);
+        const double slope_L =
+            (L > 0)
+                ? ((y_L - emp_obs_y_[static_cast<size_t>(L - 1)]) /
+                   (r_L - static_cast<double>(emp_obs_r_[static_cast<size_t>(L - 1)])))
+                : (y_L / r_L);
+        const double u_left = y_L + slope_L * (r - r_L);
+        const double slope_R =
+            (H + 1 < m)
+                ? ((emp_obs_y_[static_cast<size_t>(H + 1)] - y_H) /
+                   (static_cast<double>(emp_obs_r_[static_cast<size_t>(H + 1)]) - r_H))
+                : 0.0;
+        const double u_right = y_H - slope_R * (r_H - r);
+        const double lo = std::min(chord, y_H);
+        const double val = std::clamp(std::min(u_left, u_right), lo, y_H);
+        return (std::isfinite(val) && val > 1e-9) ? val : 1e-9;
+    }
+
     int n_experts_ = 0;
     int n_used_ = 0;
     int max_rows_ = 32;
     int fresh_rounds_ = 64;
     uint64_t round_ = 0;
+    bool empirical_mode_ = false;
 
     std::array<double, kMaxRows + 1> ema_ms_{};
     std::array<uint32_t, kMaxRows + 1> count_{};
     std::array<uint64_t, kMaxRows + 1> last_round_{};
+
+    std::array<double, kNumEmpiricalBuckets> bucket_ms_{};
+    std::array<uint32_t, kNumEmpiricalBuckets> bucket_count_{};
+    std::array<uint64_t, kNumEmpiricalBuckets> bucket_last_round_{};
+    std::array<int, kNumEmpiricalBuckets> emp_obs_idx_{};
+    std::array<int, kNumEmpiricalBuckets> emp_obs_r_{};
+    std::array<double, kNumEmpiricalBuckets> emp_obs_y_{};
+    int emp_obs_m_ = 0;
 
     double draft_ema_ms_ = 0.0;
     uint32_t draft_count_ = 0;
@@ -444,6 +702,49 @@ private:
     bool has_fitted_ = false;
     int fresh_distinct_ = 0;
 };
+
+/// Select the single adjacent empirical bucket row target to probe, or 0 when no probe is needed.
+/// - Stage 1 (1 fresh observed bucket): probe adjacent higher bucket if <= r_cap and strictly
+///   above the observed bucket & last_chosen_r; otherwise probe adjacent lower bucket > n_act.
+/// - Stage 2+ (>= 2 fresh observed buckets): return 0 (strictly bounded 1-probe budget per
+///   active-lane regime so no extra cold graph captures are triggered mid-wave).
+/// Any bucket whose bit is set in attempted_mask is skipped (preventing repeated retries on
+/// buckets that already completed or exhausted probe attempts in the current epoch).
+inline int empirical_next_adjacent_probe_r(const ConcaveStepCostModel& model,
+                                           int last_chosen_r, int n_act, int r_cap,
+                                           uint32_t attempted_mask = 0u) noexcept {
+    if (!model.empirical_mode() || !model.has_observations() || n_act <= 0 || r_cap <= n_act) {
+        return 0;
+    }
+    if (model.fresh_distinct_count() != 1) {
+        return 0;
+    }
+
+    const auto is_blacklisted = [attempted_mask](int b) noexcept -> bool {
+        return b >= 0 && b < 32 && ((attempted_mask & (1u << static_cast<unsigned>(b))) != 0u);
+    };
+
+    const int b_obs = model.min_observed_bucket_index();
+    if (b_obs < 0) return 0;
+    if (b_obs + 1 < static_cast<int>(ConcaveStepCostModel::kNumEmpiricalBuckets)) {
+        const int cand_hi = std::min(
+            r_cap, ConcaveStepCostModel::kEmpiricalBuckets[static_cast<size_t>(b_obs + 1)]);
+        const int b_hi = ConcaveStepCostModel::empirical_bucket_index(cand_hi);
+        if (cand_hi > ConcaveStepCostModel::kEmpiricalBuckets[static_cast<size_t>(b_obs)] &&
+            cand_hi > last_chosen_r &&
+            b_hi != b_obs && !is_blacklisted(b_hi)) {
+            return cand_hi;
+        }
+    }
+    const int b_lo = b_obs - 1;
+    if (b_lo >= 0 && !is_blacklisted(b_lo)) {
+        const int cand_lo = ConcaveStepCostModel::kEmpiricalBuckets[static_cast<size_t>(b_lo)];
+        if (cand_lo > n_act && cand_lo <= r_cap) {
+            return cand_lo;
+        }
+    }
+    return 0;
+}
 
 /// Online Bayesian per-depth draft probability calibrator shared across concurrent lanes.
 /// Correctly handles right-censoring after first mismatch and early-stop truncation (evaluated_cap).
@@ -555,7 +856,8 @@ public:
                         bool force_max = false,
                         double draft_ms_override = -1.0,
                         bool snap_shapes = false,
-                        bool waterfill_buckets = false) const noexcept {
+                        bool waterfill_buckets = false,
+                        bool probe_force_max = false) const noexcept {
         BudgetPlan plan{};
         if (!lanes || n_lanes <= 0) return plan;
 
@@ -660,11 +962,23 @@ public:
                     const int actual_extra =
                         greedy_marginal_sweep(B, max_extra, base_E, cap, gain, chosen_lane, cum_E);
                     const int r_max = B + actual_extra;
-                    static constexpr int kBuckets[] = {16, 24, 31, 48, 64, 96, 128, 192, 256};
-                    const int bucket_cap = std::min(r_cap, std::max(64, cost_model.max_rows()));
-                    int cand_rs[10] = {};
+                    static constexpr int kLegacyBuckets[] = {16, 24, 31, 48, 64, 96, 128, 192, 256};
+                    const bool use_emp_buckets = cost_model.empirical_mode();
+                    const int* bucket_ptr = use_emp_buckets
+                                                ? ConcaveStepCostModel::kEmpiricalBuckets.data()
+                                                : kLegacyBuckets;
+                    const size_t n_buckets = use_emp_buckets
+                                                 ? ConcaveStepCostModel::kNumEmpiricalBuckets
+                                                 : (sizeof(kLegacyBuckets) / sizeof(kLegacyBuckets[0]));
+                    const int model_cap =
+                        use_emp_buckets
+                            ? std::max(cost_model.max_rows(), ConcaveStepCostModel::kEmpiricalMaxRows)
+                            : std::max(64, cost_model.max_rows());
+                    const int bucket_cap = std::min(r_cap, model_cap);
+                    int cand_rs[ConcaveStepCostModel::kNumEmpiricalBuckets + 1] = {};
                     int n_cands = 0;
-                    for (int b_r : kBuckets) {
+                    for (size_t bi = 0; bi < n_buckets; ++bi) {
+                        const int b_r = bucket_ptr[bi];
                         if (b_r > bucket_cap) break;
                         const int cr = std::clamp(b_r, B, r_max);
                         if (cr <= B) continue;
@@ -728,7 +1042,11 @@ public:
                         const double E = eval_cand(cand, R);
                         const double ms = safe_total_ms(R);
                         const double rate = E / ms;
-                        if (rate > best_rate * (1.0 + 1e-6)) {
+                        const bool better =
+                            probe_force_max
+                                ? (R > best_R || (R == best_R && rate > best_rate * (1.0 + 1e-6)))
+                                : (rate > best_rate * (1.0 + 1e-6));
+                        if (better) {
                             best_win = cand;
                             best_R = R;
                             best_E = E;
@@ -768,7 +1086,11 @@ public:
                     const double E = eval_cand(cand, R);
                     const double ms = safe_total_ms(R);
                     const double rate = E / ms;
-                    if (rate > best_rate * (1.0 + 1e-6)) {
+                    const bool better =
+                        probe_force_max
+                            ? (R > best_R || (R == best_R && rate > best_rate * (1.0 + 1e-6)))
+                            : (rate > best_rate * (1.0 + 1e-6));
+                    if (better) {
                         best_win = cand;
                         best_R = R;
                         best_E = E;
@@ -815,7 +1137,11 @@ public:
                     if (!found) continue;
                     const double ms = safe_total_ms(target_r);
                     const double rate = r_best_E / ms;
-                    if (rate > best_rate * (1.0 + 1e-6)) {
+                    const bool better =
+                        probe_force_max
+                            ? (target_r > best_R || (target_r == best_R && rate > best_rate * (1.0 + 1e-6)))
+                            : (rate > best_rate * (1.0 + 1e-6));
+                    if (better) {
                         best_win = r_best_win;
                         best_R = target_r;
                         best_E = r_best_E;
@@ -853,7 +1179,7 @@ public:
             const double E = cum_E[static_cast<size_t>(step)];
             const double ms = safe_total_ms(R);
             const double rate = E / ms;
-            if (force_max || rate > best_rate * (1.0 + 1e-6)) {
+            if (force_max || probe_force_max || rate > best_rate * (1.0 + 1e-6)) {
                 best_step = step;
                 best_E = E;
                 best_ms = ms;

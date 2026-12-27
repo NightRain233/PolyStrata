@@ -665,6 +665,7 @@ bool qsa_score_r256_base_ready() noexcept {
 }
 
 bool qsa_score_r256_mpp_ready() noexcept {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
         try {
             const auto& src = qsa_score_r256_mpp_source();
@@ -1261,6 +1262,22 @@ bool qsa_idx_store_pool_seqs_r256_raw(const float* idx_kraw, const float* w_k_no
     return true;
 }
 
+bool qsa_score_r256_flag_on() noexcept {
+    const int ov = g_override_qsa_score_r256.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().qsa_score_r256;
+}
+
+bool qsa_score_r256_grouped_flag_on() noexcept {
+    const int ov = g_override_qsa_score_r256_grouped.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256_GROUPED");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().qsa_score_r256_grouped;
+}
+
 }  // namespace metal_detail
 
 void metal_qsa_score_r256_set_override(int v) noexcept {
@@ -1270,15 +1287,8 @@ void metal_qsa_score_r256_set_override(int v) noexcept {
 bool metal_qsa_score_r256_enabled() noexcept {
     if (!gpu::metal::optimize()) return false;
     if (!metal_detail::hw_topo().is_apple10) return false;
-    const int ov = g_override_qsa_score_r256.load(std::memory_order_relaxed);
-    bool on = false;
-    if (ov >= 0) {
-        on = (ov != 0);
-    } else {
-        static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256") == 1);
-        on = env_on;
-    }
-    if (!on) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!metal_detail::qsa_score_r256_flag_on()) return false;
     return metal_detail::qsa_score_r256_ready();
 }
 
@@ -1288,10 +1298,7 @@ void metal_qsa_score_r256_grouped_set_override(int v) noexcept {
 
 bool metal_qsa_score_r256_grouped_enabled() noexcept {
     if (!metal_qsa_score_r256_enabled()) return false;
-    const int ov = g_override_qsa_score_r256_grouped.load(std::memory_order_relaxed);
-    if (ov >= 0) return (ov != 0);
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256_GROUPED") == 1);
-    return env_on;
+    return metal_detail::qsa_score_r256_grouped_flag_on();
 }
 
 void q4_qsa_score_r256_warm_pipelines() {

@@ -158,15 +158,59 @@ int test_default_off_and_policy_gates(g::Stream s) {
         }
     };
 
+    const bool prev_opt = g::metal::optimize();
+    struct PolicyGuard {
+        bool prev_opt;
+        ~PolicyGuard() {
+            p::metal_qsa_score_r256_set_override(-1);
+            p::metal_qsa_score_r256_grouped_set_override(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            g::metal::set_optimize(prev_opt);
+        }
+    } guard{prev_opt};
+
+    auto make_topo = [](int cores, uint64_t ram_gib, int gen, bool a10) {
+        md::MetalHwTopo t{};
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        t.gpu_gen = gen;
+        t.is_apple10 = a10;
+        return t;
+    };
+    const md::MetalHwTopo a10_ultra_256g = make_topo(64, 256, 17, true);
+    const md::MetalHwTopo a10_pro_64g    = make_topo(20,  64, 17, true);
+    const md::MetalHwTopo a9_m4_16g      = make_topo(10,  16, 16, false);
+
     const bool is_a10 = md::hw_topo().is_apple10;
     const bool env_unset = (md::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256") < 0);
+    const bool expect_ultra_default =
+        g::metal::optimize() && is_a10 && !md::metal_force_m3_enabled() &&
+        md::metal_tier_defaults_now().qsa_score_r256;
 
-    // 1. Default-OFF check BEFORE touching any raw launcher (0 B ring allocation).
+    // 1. Tier-default check BEFORE touching any raw launcher (0 B ring allocation).
     p::metal_qsa_score_r256_set_override(-1);
     if (env_unset) {
-        expect(!p::metal_qsa_score_r256_enabled(), "Default-OFF must be false when env is unset");
+        expect(md::qsa_score_r256_flag_on() == md::metal_tier_defaults_now().qsa_score_r256,
+               "flag default must match metal_tier_defaults_now().qsa_score_r256 when env is unset");
+        expect(p::metal_qsa_score_r256_enabled() == expect_ultra_default,
+               "enabled() default must match tier default when env is unset");
         p::q4_qsa_score_r256_warm_pipelines();
-        expect(md::qsa_score_r256_ring_bytes() == 0u, "Default-OFF must allocate 0 ring bytes");
+        expect(md::qsa_score_r256_ring_bytes() == 0u, "warm_pipelines must allocate 0 ring bytes");
+
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::qsa_score_r256_flag_on(), "apple10-ultra-96g+ + autotune=1 must set qsa_score_r256_flag_on()");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::qsa_score_r256_flag_on(), "apple10-ultra-96g+ + autotune=0 must clear qsa_score_r256_flag_on()");
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&a10_pro_64g);
+        expect(!md::qsa_score_r256_flag_on(), "apple10-64g+ must keep qsa_score_r256_flag_on() false");
+        md::set_hw_topo_override_for_test(&a9_m4_16g);
+        expect(!md::qsa_score_r256_flag_on(), "apple9-m4-16g must keep qsa_score_r256_flag_on() false");
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     // 2. Non-Apple10 fail-closed check (real non-Apple10 AND simulated Apple9 override).
@@ -176,6 +220,7 @@ int test_default_off_and_policy_gates(g::Stream s) {
         expect(md::qsa_score_r256_ring_bytes() == 0u, "non-Apple10 must keep 0 ring bytes");
         p::metal_qsa_score_r256_set_override(-1);
     } else {
+        g::metal::set_optimize(true);
         md::MetalHwTopo fake_a9 = md::hw_topo();
         fake_a9.is_apple10 = false;
         fake_a9.gpu_gen = 16;
@@ -184,14 +229,49 @@ int test_default_off_and_policy_gates(g::Stream s) {
         expect(!p::metal_qsa_score_r256_enabled(), "simulated non-Apple10 must stay OFF with override=1");
         md::set_hw_topo_override_for_test(nullptr);
 
+        g::metal::set_optimize(false);
+        p::metal_qsa_score_r256_set_override(1);
+        expect(!p::metal_qsa_score_r256_enabled(), "Apple10 optimize=false must disable even with override=1");
+
+        g::metal::set_optimize(true);
         p::metal_qsa_score_r256_set_override(0);
         expect(!p::metal_qsa_score_r256_enabled(), "Apple10 override=0 must disable");
         p::metal_qsa_score_r256_set_override(1);
-        expect(p::metal_qsa_score_r256_enabled() == g::metal::optimize(),
-               "Apple10 override=1 must track gpu::metal::optimize()");
+        expect(p::metal_qsa_score_r256_enabled() == !md::metal_force_m3_enabled(),
+               "Apple10 override=1 + optimize=true must match !metal_force_m3_enabled()");
+
+        // STRATA_METAL_FORCE_M3=1 must fail closed even on Apple10 override=1 and Ultra default.
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!md::qsa_score_r256_mpp_ready(), "Apple10 force_m3=1 must suppress qsa_score_r256_mpp_ready()");
+        expect(!p::metal_qsa_score_r256_enabled(), "Apple10 force_m3=1 must fail closed even with override=1");
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        p::metal_qsa_score_r256_set_override(-1);
+        expect(!p::metal_qsa_score_r256_enabled(), "Apple10 Ultra + force_m3=1 must fail closed on default path");
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+
         p::metal_qsa_score_r256_set_override(-1);
         if (env_unset) {
-            expect(!p::metal_qsa_score_r256_enabled(), "Apple10 reset override=-1 must restore Default-OFF");
+            expect(p::metal_qsa_score_r256_enabled() ==
+                       (!md::metal_force_m3_enabled() && md::metal_tier_defaults_now().qsa_score_r256),
+                   "Apple10 optimize=true reset override=-1 must match tier default");
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::metal_qsa_score_r256_enabled(), "Apple10 autotune=0 must roll back to OFF");
+            md::set_metal_autotune_override_for_test(1);
+            md::set_hw_topo_override_for_test(&a10_ultra_256g);
+            expect(p::metal_qsa_score_r256_enabled() == !md::metal_force_m3_enabled(),
+                   "Apple10 simulated ultra + autotune=1 must enable unless force_m3");
+            md::set_hw_topo_override_for_test(&a10_pro_64g);
+            expect(!p::metal_qsa_score_r256_enabled(), "Apple10 simulated pro + autotune=1 must stay OFF");
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+        }
+        g::metal::set_optimize(prev_opt);
+        if (env_unset) {
+            expect(p::metal_qsa_score_r256_enabled() == expect_ultra_default,
+                   "Apple10 reset override=-1 must restore expect_ultra_default");
         }
     }
 
@@ -1123,22 +1203,73 @@ int test_grouped_policy_and_parity(g::Stream s, bool is_a10) {
         }
     };
 
+    const bool prev_opt = g::metal::optimize();
+    struct GroupedPolicyGuard {
+        bool prev_opt;
+        ~GroupedPolicyGuard() {
+            p::metal_qsa_score_r256_grouped_set_override(-1);
+            p::metal_qsa_score_r256_set_override(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            g::metal::set_optimize(prev_opt);
+        }
+    } guard{prev_opt};
+
+    auto make_topo = [](int cores, uint64_t ram_gib, int gen, bool a10) {
+        md::MetalHwTopo t{};
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        t.gpu_gen = gen;
+        t.is_apple10 = a10;
+        return t;
+    };
+    const md::MetalHwTopo a10_ultra_256g = make_topo(64, 256, 17, true);
+    const md::MetalHwTopo a10_pro_64g    = make_topo(20,  64, 17, true);
+    const md::MetalHwTopo a9_m4_16g      = make_topo(10,  16, 16, false);
+
     const bool env_r256_unset = (md::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256") < 0);
     const bool env_grp_unset = (md::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256_GROUPED") < 0);
+    const bool expect_ultra_default =
+        g::metal::optimize() && is_a10 && !md::metal_force_m3_enabled() &&
+        md::metal_tier_defaults_now().qsa_score_r256 &&
+        md::metal_tier_defaults_now().qsa_score_r256_grouped;
 
-    // 1. Default-OFF & isolation checks for STRATA_METAL_QSA_SCORE_R256_GROUPED.
+    // 1. Tier-default & isolation checks for STRATA_METAL_QSA_SCORE_R256_GROUPED.
     p::metal_qsa_score_r256_set_override(-1);
     p::metal_qsa_score_r256_grouped_set_override(-1);
     if (env_grp_unset) {
-        expect(!p::metal_qsa_score_r256_grouped_enabled(), "grouped Default-OFF must be false when env is unset");
+        expect(md::qsa_score_r256_grouped_flag_on() == md::metal_tier_defaults_now().qsa_score_r256_grouped,
+               "grouped flag default must match metal_tier_defaults_now().qsa_score_r256_grouped");
+        expect(p::metal_qsa_score_r256_grouped_enabled() ==
+                   (p::metal_qsa_score_r256_enabled() && md::metal_tier_defaults_now().qsa_score_r256_grouped),
+               "grouped enabled() default must match base && tier default when env is unset");
+
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::qsa_score_r256_grouped_flag_on(),
+               "apple10-ultra-96g+ + autotune=1 must set qsa_score_r256_grouped_flag_on()");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::qsa_score_r256_grouped_flag_on(),
+               "apple10-ultra-96g+ + autotune=0 must clear qsa_score_r256_grouped_flag_on()");
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&a10_pro_64g);
+        expect(!md::qsa_score_r256_grouped_flag_on(), "apple10-64g+ must keep grouped flag false");
+        md::set_hw_topo_override_for_test(&a9_m4_16g);
+        expect(!md::qsa_score_r256_grouped_flag_on(), "apple9-m4-16g must keep grouped flag false");
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
     }
     p::metal_qsa_score_r256_set_override(0);
+    p::metal_qsa_score_r256_grouped_set_override(-1);
+    expect(!p::metal_qsa_score_r256_grouped_enabled(), "base override=0 must disable grouped default");
     p::metal_qsa_score_r256_grouped_set_override(1);
     expect(!p::metal_qsa_score_r256_grouped_enabled(), "grouped override=1 must stay false when base R256=0");
     if (!is_a10) {
         p::metal_qsa_score_r256_set_override(1);
         expect(!p::metal_qsa_score_r256_grouped_enabled(), "non-Apple10 must keep grouped OFF even with overrides=1");
     } else {
+        g::metal::set_optimize(true);
         md::MetalHwTopo fake_a9 = md::hw_topo();
         fake_a9.is_apple10 = false;
         fake_a9.gpu_gen = 16;
@@ -1147,17 +1278,48 @@ int test_grouped_policy_and_parity(g::Stream s, bool is_a10) {
         expect(!p::metal_qsa_score_r256_grouped_enabled(), "simulated non-Apple10 must keep grouped OFF");
         md::set_hw_topo_override_for_test(nullptr);
 
+        // Even on simulated Ultra with grouped unset, base override=0 must cascade-disable grouped.
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        p::metal_qsa_score_r256_set_override(0);
+        p::metal_qsa_score_r256_grouped_set_override(-1);
+        expect(!p::metal_qsa_score_r256_grouped_enabled(),
+               "Apple10 Ultra: base override=0 must cascade-disable grouped");
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+
         p::metal_qsa_score_r256_set_override(1);
         p::metal_qsa_score_r256_grouped_set_override(0);
         expect(!p::metal_qsa_score_r256_grouped_enabled(), "grouped override=0 must disable");
         p::metal_qsa_score_r256_grouped_set_override(1);
-        expect(p::metal_qsa_score_r256_grouped_enabled() == g::metal::optimize(),
-               "Apple10 grouped override=1 must track gpu::metal::optimize()");
+        expect(p::metal_qsa_score_r256_grouped_enabled() == !md::metal_force_m3_enabled(),
+               "Apple10 grouped override=1 + optimize=true must match !metal_force_m3_enabled()");
+
+        // STRATA_METAL_FORCE_M3=1 must fail closed for grouped under both override=1 and Ultra default.
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_qsa_score_r256_grouped_enabled(),
+               "Apple10 force_m3=1 must fail closed on grouped even with overrides=1");
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        p::metal_qsa_score_r256_set_override(-1);
+        p::metal_qsa_score_r256_grouped_set_override(-1);
+        expect(!p::metal_qsa_score_r256_grouped_enabled(),
+               "Apple10 Ultra + force_m3=1 must fail closed on grouped default path");
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+
+        p::metal_qsa_score_r256_set_override(1);
+        p::metal_qsa_score_r256_grouped_set_override(1);
+        g::metal::set_optimize(false);
+        expect(!p::metal_qsa_score_r256_grouped_enabled(), "Apple10 optimize=false must disable grouped");
+        g::metal::set_optimize(prev_opt);
     }
     p::metal_qsa_score_r256_grouped_set_override(-1);
     p::metal_qsa_score_r256_set_override(-1);
     if (env_r256_unset && env_grp_unset) {
-        expect(!p::metal_qsa_score_r256_grouped_enabled(), "reset overrides must restore grouped Default-OFF");
+        expect(p::metal_qsa_score_r256_grouped_enabled() == expect_ultra_default,
+               "reset overrides must restore grouped expect_ultra_default");
     }
 
     auto run_simt_ref = [&](const Buffer& d_q, const std::vector<const void*>& pools,

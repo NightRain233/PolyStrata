@@ -767,7 +767,8 @@ private:
 #if defined(STRATA_GPU_METAL)
     bool try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                     float* out_mixed, void* out_xq, float* out_inj, int n, void** out_xh = nullptr,
-                    bool use_cached_part_ss = false);
+                    bool use_cached_part_ss = false, const Q4GrMoeCombine* moe_combine = nullptr);
+    bool wo_accepts_a10_half(const Dev& wo, int n) const noexcept;
     bool can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const;
     bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
     bool step_parallel_wave_active(int n) const;

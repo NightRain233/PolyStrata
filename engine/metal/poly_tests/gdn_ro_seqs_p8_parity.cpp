@@ -3,7 +3,9 @@
 // (fast_math=false) multi-sequence read-only GDN state kernel (STRATA_METAL_GDN_RO_SEQS_P8).
 #include "test_utils.hpp"
 #include "../src/poly/gdn_a10.hpp"
+#include "../src/poly/gr_a10_b32.hpp"
 #include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
@@ -37,7 +39,10 @@ struct PolicyStateGuard {
     ~PolicyStateGuard() {
         p::metal_gdn_ro_seqs_p8_set_override(-1);
         p::metal_gdn_a10_set_override(-1);
+        p::metal_a10_serial_fuse_set_override(-1);
         md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_mm_backend_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         g::metal::set_optimize(prev_opt);
     }
@@ -274,12 +279,20 @@ int test_policy_and_compile() {
     const size_t scratch_before = md::gdn_a10_scratch_allocated_bytes();
     expect(p::metal_gdn_ro_seqs_p8_enabled(), "Apple10 + optimize + override(1) must enable metal_gdn_ro_seqs_p8");
     p::metal_gdn_a10_set_override(0);
+    p::metal_a10_serial_fuse_set_override(0);
     p::warm_gdn_a10_pipelines();
     expect(md::gdn_a10_scratch_allocated_bytes() == scratch_before,
            "warm_gdn_a10_pipelines with only ro_seqs_p8 enabled must allocate 0 extra scratch bytes");
+    expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
+           "gdn_serial_xh_scratch_allocated_bytes() must be 0 when STRATA_METAL_A10_SERIAL_FUSE is disabled");
+    expect(p::metal_a10_serial_wo_xh_buf(4096, 64, nullptr) == nullptr,
+           "metal_a10_serial_wo_xh_buf must return nullptr when disabled");
+    expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
+           "disabled metal_a10_serial_wo_xh_buf must allocate 0 bytes");
+    p::metal_a10_serial_fuse_set_override(-1);
     p::metal_gdn_a10_set_override(-1);
 
-    // 6) Explicit strict (fast_math=false) pipeline compile check.
+    // 6) Explicit strict (fast_math=false) pipeline compile checks.
     std::string err;
     auto* pso = g::metal::pipeline("poly_gdn_ro_seqs_p8", md::gdn_ro_seqs_p8_source().c_str(),
                                    "q4_gdn_state_reg_ro_128_seqs_p8_f4", err, /*fast_math=*/false);
@@ -289,6 +302,18 @@ int test_policy_and_compile() {
     } else if (g::metal::max_threads(pso) < 128u) {
         std::printf("FAIL max_threads poly_gdn_ro_seqs_p8: %u < 128\n", g::metal::max_threads(pso));
         ++bad;
+    }
+    for (const char* kn : {"q4_gdn_conv_l2_gates_ro_seqs_s1", "q4_gdn_out_sigmoid_half_s3"}) {
+        std::string herr;
+        auto* hpso = g::metal::pipeline("poly_gdn_ro_seqs_half", md::gdn_ro_seqs_half_source().c_str(),
+                                        kn, herr, /*fast_math=*/false);
+        if (!hpso) {
+            std::printf("FAIL compile poly_gdn_ro_seqs_half::%s (fast_math=false): %s\n", kn, herr.c_str());
+            ++bad;
+        } else if (g::metal::max_threads(hpso) < 128u) {
+            std::printf("FAIL max_threads poly_gdn_ro_seqs_half::%s: %u < 128\n", kn, g::metal::max_threads(hpso));
+            ++bad;
+        }
     }
 
     if (bad == 0) {
@@ -808,6 +833,250 @@ int test_fallbacks_and_icb(g::Stream s) {
     return bad;
 }
 
+int check_f16_vs_f32_ref(const std::vector<uint16_t>& got_u16, const std::vector<float>& ref_f32,
+                         const char* label, float& out_max_abs) {
+    if (got_u16.size() != ref_f32.size()) {
+        std::printf("FAIL %s: f16 size mismatch %zu vs %zu\n", label, got_u16.size(), ref_f32.size());
+        return 1;
+    }
+    auto half_ord = [](uint16_t h) -> int32_t {
+        return (h & 0x8000u) ? -int32_t(h & 0x7FFFu) : int32_t(h & 0x7FFFu);
+    };
+    float max_abs = 0.0f;
+    size_t bad_count = 0;
+    size_t first_bad = 0;
+    uint16_t first_got = 0, first_exp = 0;
+    for (size_t i = 0; i < ref_f32.size(); ++i) {
+        const uint16_t g_u16 = got_u16[i];
+        const float clamped = std::clamp(ref_f32[i], -65504.0f, 65504.0f);
+        const uint16_t e_u16 = ggml_fp32_to_fp16(clamped);
+        const bool g_inf_nan = (g_u16 & 0x7C00u) == 0x7C00u;
+        const float g_f = ggml_fp16_to_fp32(g_u16);
+        const float e_f = ggml_fp16_to_fp32(e_u16);
+        const float diff = std::fabs(g_f - e_f);
+        const int32_t ulp = std::abs(half_ord(g_u16) - half_ord(e_u16));
+        if (g_inf_nan || !std::isfinite(g_f) || !std::isfinite(e_f) || ulp > 1 || diff >= 2e-3f) {
+            if (bad_count == 0) {
+                first_bad = i;
+                first_got = g_u16;
+                first_exp = e_u16;
+            }
+            ++bad_count;
+        }
+        if (std::isfinite(diff)) max_abs = std::max(max_abs, diff);
+    }
+    out_max_abs = std::max(out_max_abs, max_abs);
+    if (bad_count != 0) {
+        std::printf("FAIL %s: f16 bad=%zu first=%zu got=0x%04x(%g) exp=0x%04x(%g) max_abs=%g\n",
+                    label, bad_count, first_bad, first_got, ggml_fp16_to_fp32(first_got),
+                    first_exp, ggml_fp16_to_fp32(first_exp), max_abs);
+        return 1;
+    }
+    return 0;
+}
+
+int test_ro_seqs_to_half_parity(g::Stream s) {
+    PolicyStateGuard policy_guard;
+    int bad = 0;
+    const bool real_a10 = md::hw_topo().is_apple10;
+    const bool real_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
+    g::metal::set_optimize(true);
+
+    // 1) Guard rejection tests on gdn_ro_seqs_to_half_raw (zero dispatches on invalid inputs).
+    {
+        BatchFixture fx(4, 32, 16, {8, 8, 8, 8}, false, 8801u);
+        const size_t qkv_n = size_t(fx.total_rows) * size_t(fx.conv_dim);
+        const size_t ab_n = size_t(fx.total_rows) * size_t(fx.v_heads);
+        const size_t out_n = size_t(fx.total_rows) * size_t(fx.d_inner);
+        Buffer d_qg(fx.h_qg), d_ba(fx.h_ba), d_cw(fx.h_cw), d_dt(fx.h_dt), d_a(fx.h_a), d_on(fx.h_on);
+        Buffer d_past(fx.h_past_all), d_state(fx.h_state_all);
+        Buffer d_raw(qkv_n * 4ULL), d_qkv(qkv_n * 4ULL + 16ULL), d_al(ab_n * 4ULL), d_be(ab_n * 4ULL);
+        Buffer d_gated(out_n * 4ULL), d_xh(out_n * 2ULL + 16ULL);
+
+        p::Q4GdnRoSeqs segs{};
+        segs.n = fx.n_seqs;
+        for (int si = 0; si < fx.n_seqs; ++si) {
+            segs.first[si] = fx.first[size_t(si)];
+            segs.rows[si] = fx.rows[size_t(si)];
+            segs.past[si] = d_past.as() + size_t(si) * fx.past_elems;
+            segs.state[si] = d_state.as() + size_t(si) * fx.state_elems;
+        }
+
+        const uint64_t c0 = md::gdn_ro_seqs_to_half_dispatch_count_for_test();
+        auto check_rej = [&](const char* lbl, const p::Q4GdnRoSeqs& sg, float* rq, float* gs, void* xh, int sd) {
+            if (md::gdn_ro_seqs_to_half_raw(d_qg.as(), d_ba.as(), d_cw.as(), sg,
+                                            d_raw.as(), rq, d_al.as(), d_be.as(),
+                                            d_dt.as(), d_a.as(), d_on.as(), gs, xh,
+                                            sd, fx.v_heads, fx.k_heads, fx.total_rows, kEps, s)) {
+                std::printf("FAIL to_half guard(%s): expected false\n", lbl);
+                ++bad;
+            }
+        };
+        check_rej("bad_s_dim", segs, d_qkv.as(), d_gated.as(), d_xh.ptr, 64);
+        check_rej("null_out_xh", segs, d_qkv.as(), d_gated.as(), nullptr, kDim);
+        check_rej("alias_gated_xh", segs, d_qkv.as(), d_gated.as(), d_gated.ptr, kDim);
+        check_rej("misaligned_xh", segs, d_qkv.as(), d_gated.as(), static_cast<uint8_t*>(d_xh.ptr) + 2, kDim);
+        check_rej("misaligned_ro_qkv", segs, d_qkv.as() + 1, d_gated.as(), d_xh.ptr, kDim);
+        {
+            p::Q4GdnRoSeqs bad_ov = segs;
+            bad_ov.first[1] = bad_ov.first[0] + 2;  // overlap with seq 0
+            check_rej("overlap_segs", bad_ov, d_qkv.as(), d_gated.as(), d_xh.ptr, kDim);
+        }
+        {
+            p::Q4GdnRoSeqs bad_st = segs;
+            bad_st.state[0] = d_state.as() + 1;  // +4B misaligned state
+            check_rej("misaligned_state", bad_st, d_qkv.as(), d_gated.as(), d_xh.ptr, kDim);
+        }
+        if (md::gdn_ro_seqs_to_half_dispatch_count_for_test() != c0) {
+            std::printf("FAIL to_half guards: rejected calls incremented dispatch counter\n");
+            ++bad;
+        }
+
+        // Disabled wrapper must return nullptr and allocate 0 bytes in GdnSerialXhScratch.
+        p::metal_a10_serial_fuse_set_override(0);
+        p::metal_gdn_ro_seqs_p8_set_override(1);
+        void* p_off = p::metal_gdn_a10_decode_ro_seqs_to_half(
+            d_qg.as(), d_ba.as(), d_cw.as(), segs,
+            d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
+            d_dt.as(), d_a.as(), d_on.as(), d_gated.as(),
+            kDim, fx.v_heads, fx.k_heads, fx.total_rows, kEps, s, false);
+        if (p_off != nullptr || md::gdn_serial_xh_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL to_half disabled: ptr=%p scratch=%zu\n",
+                        p_off, md::gdn_serial_xh_scratch_allocated_bytes());
+            ++bad;
+        }
+    }
+
+    // 2) Raw GPU parity across R=32 (4x8), R=64 (16x4), R=256 (64x4), plus reversed spans.
+    struct HalfCase { int n_seqs; int m_each; int vh; int kh; bool rev; const char* tag; };
+    const HalfCase cases[] = {
+        {4,  8, 32, 16, false, "R32_4x8"},
+        {16, 4, 32, 16, false, "R64_16x4"},
+        {64, 4, 32, 16, false, "R256_64x4"},
+        {16, 4, 32, 16, true,  "R64_16x4_rev"},
+    };
+    float worst_raw_f16 = 0.0f;
+    float worst_wrap_f16 = 0.0f;
+    int raw_checks = 0;
+    int wrap_checks = 0;
+
+    if (real_a10 && real_m4) {
+        p::metal_a10_serial_fuse_set_override(2);
+        p::metal_gdn_ro_seqs_p8_set_override(1);
+        p::warm_gdn_a10_pipelines();
+        if (md::gdn_serial_xh_scratch_allocated_bytes() != 2097152ULL) {
+            std::printf("FAIL GdnSerialXhScratch warmed bytes: got %zu expected 2097152\n",
+                        md::gdn_serial_xh_scratch_allocated_bytes());
+            ++bad;
+        }
+    }
+
+    uint32_t seed = 9101u;
+    for (const auto& tc : cases) {
+        std::vector<int> m_vec(size_t(tc.n_seqs), tc.m_each);
+        BatchFixture fx(tc.n_seqs, tc.vh, tc.kh, m_vec, tc.rev, seed++);
+        const size_t qkv_n = size_t(fx.total_rows) * size_t(fx.conv_dim);
+        const size_t ab_n = size_t(fx.total_rows) * size_t(fx.v_heads);
+        const size_t out_n = size_t(fx.total_rows) * size_t(fx.d_inner);
+
+        Buffer d_qg(fx.h_qg), d_ba(fx.h_ba), d_cw(fx.h_cw), d_dt(fx.h_dt), d_a(fx.h_a), d_on(fx.h_on);
+        Buffer d_past(fx.h_past_all), d_state(fx.h_state_all);
+        Buffer d_raw_ref(qkv_n * 4ULL), d_qkv_ref(qkv_n * 4ULL), d_al_ref(ab_n * 4ULL), d_be_ref(ab_n * 4ULL);
+        Buffer d_raw_got(qkv_n * 4ULL), d_qkv_got(qkv_n * 4ULL), d_al_got(ab_n * 4ULL), d_be_got(ab_n * 4ULL);
+        const std::vector<float> nan_out(out_n, std::numeric_limits<float>::quiet_NaN());
+        Buffer d_out_ref(nan_out), d_gated_got(nan_out);
+        Buffer d_xh_got(out_n * 2ULL);
+        ck(g::memset_device(d_xh_got.ptr, 0xFF, out_n * 2ULL));
+
+        p::Q4GdnRoSeqs segs{};
+        segs.n = fx.n_seqs;
+        for (int si = 0; si < fx.n_seqs; ++si) {
+            segs.first[si] = fx.first[size_t(si)];
+            segs.rows[si] = fx.rows[size_t(si)];
+            segs.past[si] = d_past.as() + size_t(si) * fx.past_elems;
+            segs.state[si] = d_state.as() + size_t(si) * fx.state_elems;
+        }
+
+        // Reference via q4_gdn_decode_fused_ro_seqs (with P=8 strict scan)
+        {
+            FakeApple10Guard a10_ref;
+            p::metal_gdn_ro_seqs_p8_set_override(1);
+            p::q4_gdn_decode_fused_ro_seqs(d_qg.as(), d_ba.as(), d_cw.as(), segs,
+                                           d_raw_ref.as(), d_qkv_ref.as(), d_al_ref.as(), d_be_ref.as(),
+                                           d_dt.as(), d_a.as(), d_on.as(), d_out_ref.as(), nullptr,
+                                           kDim, tc.vh, tc.kh, fx.total_rows, kEps, s, false);
+            ck(g::stream_synchronize(s));
+        }
+        const auto ref_out = d_out_ref.read(out_n);
+        const auto ref_raw = d_raw_ref.read<uint8_t>(qkv_n * 4ULL);
+        const auto ref_qkv = d_qkv_ref.read<uint8_t>(qkv_n * 4ULL);
+        const auto ref_al = d_al_ref.read<uint8_t>(ab_n * 4ULL);
+        const auto ref_be = d_be_ref.read<uint8_t>(ab_n * 4ULL);
+
+        // Raw fused-to-half launcher
+        const uint64_t h0 = md::gdn_ro_seqs_to_half_dispatch_count_for_test();
+        const bool ok_raw = md::gdn_ro_seqs_to_half_raw(
+            d_qg.as(), d_ba.as(), d_cw.as(), segs,
+            d_raw_got.as(), d_qkv_got.as(), d_al_got.as(), d_be_got.as(),
+            d_dt.as(), d_a.as(), d_on.as(), d_gated_got.as(), d_xh_got.ptr,
+            kDim, tc.vh, tc.kh, fx.total_rows, kEps, s);
+        ck(g::stream_synchronize(s));
+        const uint64_t h1 = md::gdn_ro_seqs_to_half_dispatch_count_for_test();
+        if (!ok_raw || h1 != h0 + 1ULL) {
+            std::printf("FAIL to_half_raw(%s): ok=%d cnt %llu->%llu\n",
+                        tc.tag, int(ok_raw), (unsigned long long) h0, (unsigned long long) h1);
+            ++bad;
+            continue;
+        }
+        bad += check_exact_bytes(d_raw_got.read<uint8_t>(qkv_n * 4ULL), ref_raw, "to_half_raw.ro_raw_qkv");
+        bad += check_exact_bytes(d_qkv_got.read<uint8_t>(qkv_n * 4ULL), ref_qkv, "to_half_raw.ro_qkv");
+        bad += check_exact_bytes(d_al_got.read<uint8_t>(ab_n * 4ULL), ref_al, "to_half_raw.ro_alpha");
+        bad += check_exact_bytes(d_be_got.read<uint8_t>(ab_n * 4ULL), ref_be, "to_half_raw.ro_beta");
+        bad += check_f16_vs_f32_ref(d_xh_got.read<uint16_t>(out_n), ref_out, tc.tag, worst_raw_f16);
+        ++raw_checks;
+
+        // Public wrapper on real Apple10 + Metal4Mpp (uses GdnSerialXhScratch / DenseA10Scratch)
+        if (real_a10 && real_m4 && !tc.rev) {
+            p::metal_a10_serial_fuse_set_override(2);
+            p::metal_gdn_ro_seqs_p8_set_override(1);
+            const uint64_t w0 = md::gdn_ro_seqs_to_half_dispatch_count_for_test();
+            void* xh_w = p::metal_gdn_a10_decode_ro_seqs_to_half(
+                d_qg.as(), d_ba.as(), d_cw.as(), segs,
+                d_raw_got.as(), d_qkv_got.as(), d_al_got.as(), d_be_got.as(),
+                d_dt.as(), d_a.as(), d_on.as(), d_gated_got.as(),
+                kDim, tc.vh, tc.kh, fx.total_rows, kEps, s, false);
+            ck(g::stream_synchronize(s));
+            const uint64_t w1 = md::gdn_ro_seqs_to_half_dispatch_count_for_test();
+            if (!xh_w || w1 != w0 + 1ULL) {
+                std::printf("FAIL to_half_wrap(%s): ptr=%p cnt %llu->%llu\n",
+                            tc.tag, xh_w, (unsigned long long) w0, (unsigned long long) w1);
+                ++bad;
+            } else {
+                std::vector<uint16_t> got_w(out_n);
+                ck(g::memcpy_sync(got_w.data(), xh_w, out_n * sizeof(uint16_t), g::kDeviceToHost));
+                bad += check_f16_vs_f32_ref(got_w, ref_out, tc.tag, worst_wrap_f16);
+                ++wrap_checks;
+            }
+        }
+
+        // Verify RO invariant on past & state
+        const auto past_after = d_past.read<uint8_t>(fx.h_past_all.size() * 4ULL);
+        const auto state_after = d_state.read<uint8_t>(fx.h_state_all.size() * 4ULL);
+        if (std::memcmp(past_after.data(), fx.h_past_all.data(), past_after.size()) != 0 ||
+            std::memcmp(state_after.data(), fx.h_state_all.data(), state_after.size()) != 0) {
+            std::printf("FAIL to_half(%s): past or state mutated\n", tc.tag);
+            ++bad;
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS ro_seqs_to_half parity: raw(%d cases, R=32/64/256, 0-ULP stage1, <=1hULP max_abs=%g) "
+                    "wrapper(%d cases, max_abs=%g) + guards + 0B-when-disabled\n",
+                    raw_checks, worst_raw_f16, wrap_checks, worst_wrap_f16);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -818,6 +1087,7 @@ int main() {
     bad += test_policy_and_compile();
     bad += test_wrappers_parity(s);
     bad += test_fallbacks_and_icb(s);
+    bad += test_ro_seqs_to_half_parity(s);
 
     ck(g::stream_destroy(s));
     if (bad == 0) {

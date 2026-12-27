@@ -78,7 +78,7 @@ inline void gdn_state_store4(device float* state_base, ulong row_off, uint lane,
     reinterpret_cast<device float4*>(state_base + row_off)[lane] = v;
 }
 
-#ifndef STRATA_GDN_COMMIT_V2
+#if !defined(STRATA_GDN_COMMIT_V2) && !defined(STRATA_GDN_RO_SEQS_HALF)
 
 struct alignas(16) GdnA10PolyTreeSpec {
     char   n;
@@ -1951,7 +1951,156 @@ kernel decltype(poly_a10_gdn_adjoint_seqs_s2<8, false>) poly_a10_gdn_adjoint_seq
 
 #endif  // STRATA_GDN_ADJOINT_SEQS
 
-#endif  // !STRATA_GDN_COMMIT_V2
+#endif  // !STRATA_GDN_COMMIT_V2 && !STRATA_GDN_RO_SEQS_HALF
+
+#ifdef STRATA_GDN_RO_SEQS_HALF
+
+// Strict (fast_math=false) multi-sequence RO GDN Stage 1 (conv+SiLU+L2+gates) and Stage 3
+// (RMSNorm + o_norm * sigmoid(z) -> clamped FP16 out_xh, skipping FP32 gated_ write-back and f32_to_half).
+// Compiled lazily into dedicated library poly_gdn_ro_seqs_half ONLY when STRATA_METAL_A10_SERIAL_FUSE GDN bit is set.
+struct GdnRoSeqsS1Args {
+    device const float* qkv_gate;             // 0:   [total_rows, conv_dim + d_inner]
+    device const float* beta_alpha;           // 8:   [total_rows, 2 * v_heads]
+    device const float* conv_w;               // 16:  [conv_dim, 4]
+    device float* ro_raw_qkv;                 // 24:  [total_rows, conv_dim]
+    device float* ro_qkv;                     // 32:  [total_rows, conv_dim]
+    device float* ro_alpha;                   // 40:  [total_rows, v_heads]
+    device float* ro_beta;                    // 48:  [total_rows, v_heads]
+    device const float* dt;                   // 56:  [v_heads]
+    device const float* a_vec;                // 64:  [v_heads]
+    device const float* past[64];             // 72:  [conv_dim, 3] per seq (read-only)
+    int first[64];                            // 584
+    int rows[64];                             // 840
+    int s_dim;                                // 1096
+    int v_heads;                              // 1100
+    int k_heads;                              // 1104
+    int total_rows;                           // 1108
+    int n_seqs;                               // 1112
+    int conv_dim;                             // 1116
+    float eps;                                // 1120
+    int pad;                                  // 1124
+};
+static_assert(sizeof(GdnRoSeqsS1Args) == 1128, "GdnRoSeqsS1Args size mismatch");
+static_assert(sizeof(GdnRoSeqsS1Args) < 4096, "GdnRoSeqsS1Args exceeds Metal setBytes limit");
+
+struct GdnRoSeqsS3Args {
+    device const float* qkv_gate;             // 0:  [total_rows, conv_dim + d_inner]
+    device const float* o_norm;               // 8:  [s_dim]
+    device const float* gated_in;             // 16: [total_rows, d_inner]
+    device half* out_xh;                      // 24: [total_rows, d_inner]
+    int s_dim;                                // 32
+    int v_heads;                              // 36
+    int conv_dim;                             // 40
+    float eps;                                // 44
+};
+static_assert(sizeof(GdnRoSeqsS3Args) == 48, "GdnRoSeqsS3Args size mismatch");
+
+inline float gdn_ro_half_sig(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+inline float gdn_ro_half_block_sum_128(float v, threadgroup float* part, uint tid) {
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    v = simd_sum(v);
+    if (lane == 0u) part[warp] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = part[0] + part[1] + part[2] + part[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+// Stage 1: Exact IEEE match to q4_gdn_conv_l2_gates_ro_seqs_kernel (s_dim == 128, n_seqs <= 64, fast_math=false).
+// Grid: {conv_heads + 1, n_seqs, 1}, Threads: 128.
+kernel void q4_gdn_conv_l2_gates_ro_seqs_s1(constant GdnRoSeqsS1Args& a [[buffer(0)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint d [[thread_index_in_threadgroup]]) {
+    const int s_dim = a.s_dim;
+    const int v_heads = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int total_rows = a.total_rows;
+    const float eps = a.eps;
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int b = int(group.x);
+    const int si = int(group.y);
+
+    if (b == conv_heads) {
+        if (si != 0) return;
+        const int total = total_rows * v_heads;
+        for (int at = int(d); at < total; at += s_dim) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            device const float* ba = a.beta_alpha + ulong(t) * ulong(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + a.dt[h];
+            a.ro_alpha[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * a.a_vec[h]);
+            a.ro_beta[at] = gdn_ro_half_sig(raw_b);
+        }
+        return;
+    }
+
+    if (si >= a.n_seqs) return;
+    threadgroup float part[4];
+    const int conv_dim = a.conv_dim;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+    const int c = b * s_dim + int(d);
+    const bool is_q = (b < k_heads);
+    const bool is_qk = (b < 2 * k_heads);
+    const float q_scale = rsqrt(float(s_dim));
+
+    const int first = a.first[si];
+    const int m = a.rows[si];
+    device const float* wc = a.conv_w + ulong(c) * 4ul;
+    device const float* st = a.past[si] + ulong(c) * 3ul;
+
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+
+    for (int t = 0; t < m; ++t) {
+        const int row = first + t;
+        const float v = a.qkv_gate[ulong(row) * qg_stride + ulong(c)];
+        a.ro_raw_qkv[ulong(row) * ulong(conv_dim) + ulong(c)] = v;
+        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        float y = sum * gdn_ro_half_sig(sum);
+        if (is_qk) {
+            const float ss = gdn_ro_half_block_sum_128(y * y, part, d);
+            y *= rsqrt(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        a.ro_qkv[ulong(row) * ulong(conv_dim) + ulong(c)] = y;
+    }
+}
+
+// Stage 3: Exact IEEE match to q4_gdn_out_sigmoid_quant_kernel (fast_math=false), emitting clamped FP16
+// directly into out_xh without writing FP32 gated_in back to DRAM.
+// Grid: {total_rows * v_heads, 1, 1}, Threads: 128.
+kernel void q4_gdn_out_sigmoid_half_s3(constant GdnRoSeqsS3Args& a [[buffer(0)]],
+                                       uint bh [[threadgroup_position_in_grid]],
+                                       uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float part[4];
+    const int s_dim = a.s_dim;
+    const int v_heads = a.v_heads;
+    const int conv_dim = a.conv_dim;
+    const float eps = a.eps;
+    const int t = int(bh) / v_heads;
+    const int h = int(bh) - t * v_heads;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+
+    const ulong at = ulong(bh) * ulong(s_dim) + ulong(d);
+    const float o = a.gated_in[at];
+    const float os = gdn_ro_half_block_sum_128(o * o, part, d);
+    const float z = a.qkv_gate[ulong(t) * qg_stride + ulong(conv_dim) + ulong(h * s_dim) + ulong(d)];
+    const float y = o * rsqrt(os / float(s_dim) + eps) * a.o_norm[d] * gdn_ro_half_sig(z);
+    a.out_xh[at] = half(clamp(y, -65504.0f, 65504.0f));
+}
+
+#endif  // STRATA_GDN_RO_SEQS_HALF
 
 #ifdef STRATA_GDN_COMMIT_V2
 

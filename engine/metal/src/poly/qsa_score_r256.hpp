@@ -1,7 +1,8 @@
-// metal/src/poly/qsa_score_r256.hpp - Opt-in Apple10 R <= 256 single-dispatch QSA non-attend
+// metal/src/poly/qsa_score_r256.hpp - Apple10 R <= 256 single-dispatch QSA non-attend
 // batch pipeline (shared-prefix + suffix MPP score, general score, radix top-K, KV store,
 // and indexer pool store) using a per-slot gpu::Event device descriptor ring.
-// Default OFF (0); allocates 0 GPU bytes and compiles 0 pipelines on non-Apple10 or when disabled.
+// Default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; OFF (0) on all other tiers.
+// Allocates 0 GPU bytes and compiles 0 pipelines on non-Apple10 or when disabled.
 #pragma once
 
 #include <cstddef>
@@ -12,13 +13,16 @@ namespace strata::poly {
 
 inline constexpr int kQsaScoreR256MaxRows = 256;
 
-/// Opt-in Apple10 R <= 256 single-dispatch QSA non-attend batch pipeline toggle
-/// (STRATA_METAL_QSA_SCORE_R256, default OFF / 0; fail-closed on non-Apple10).
+/// Apple10 R <= 256 single-dispatch QSA non-attend batch pipeline toggle
+/// (STRATA_METAL_QSA_SCORE_R256): default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1;
+/// OFF on all other tiers and under STRATA_METAL_AUTOTUNE=0; explicit =0/1 always wins; fail-closed on non-Apple10.
 bool metal_qsa_score_r256_enabled() noexcept;
 void metal_qsa_score_r256_set_override(int v) noexcept;
 
-/// Opt-in Apple10 non-contiguous multi-room grouping for R <= 256 QSA indexer block scoring
-/// (STRATA_METAL_QSA_SCORE_R256_GROUPED, default OFF / 0; requires metal_qsa_score_r256_enabled()).
+/// Apple10 non-contiguous multi-room grouping for R <= 256 QSA indexer block scoring
+/// (STRATA_METAL_QSA_SCORE_R256_GROUPED): default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1;
+/// OFF on all other tiers and under STRATA_METAL_AUTOTUNE=0; explicit =0/1 always wins;
+/// requires metal_qsa_score_r256_enabled().
 bool metal_qsa_score_r256_grouped_enabled() noexcept;
 void metal_qsa_score_r256_grouped_set_override(int v) noexcept;
 
@@ -76,6 +80,17 @@ bool q4_idx_store_pool_seqs_r256(const float* idx_kraw, const float* w_k_norm,
                                  int rows, float eps, void* stream);
 
 namespace metal_detail {
+
+/// Flag helper for STRATA_METAL_QSA_SCORE_R256 (override > explicit env > metal_tier_defaults_now().qsa_score_r256):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_QSA_SCORE_R256=0/1 always wins.
+bool qsa_score_r256_flag_on() noexcept;
+
+/// Flag helper for STRATA_METAL_QSA_SCORE_R256_GROUPED
+/// (override > explicit env > metal_tier_defaults_now().qsa_score_r256_grouped):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_QSA_SCORE_R256_GROUPED=0/1 always wins.
+bool qsa_score_r256_grouped_flag_on() noexcept;
 
 const std::string& qsa_score_r256_source();
 const std::string& qsa_score_r256_mpp_source();

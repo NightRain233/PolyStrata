@@ -280,7 +280,7 @@ if(STRATA_METAL_POLY)
     add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
   endif()
   target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_a10.cpp src/poly/qsa_score_r256.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/basinkv.cpp src/poly/nemochonk_metal.cpp src/poly/unported.cpp)
-  target_sources(strata_poly_metal_kernels PRIVATE src/poly/moe_mpp.cpp src/poly/moe_i8.cpp src/poly/moe_mpp_a10.cpp src/poly/gr_mpp_i8.cpp src/poly/gdn_mpp_v2.cpp src/poly/dense_a10.cpp src/poly/dense_a10_b32.cpp src/poly/dense_a10_b64.cpp src/poly/dense_a10_row_i8.cpp src/poly/gdn_a10.cpp src/poly/moe_a10.cpp src/poly/moe_a10_b64.cpp src/poly/gr_a10.cpp src/poly/gr_a10_b32.cpp src/poly/router_a10.cpp src/poly/df2_batch_a10.cpp src/poly/qsa_a10_nvfp4_mpp.cpp src/poly/gemm_swizzle.cpp src/poly/m41_prefill.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/moe_mpp.cpp src/poly/moe_i8.cpp src/poly/moe_mpp_a10.cpp src/poly/gr_mpp_i8.cpp src/poly/gdn_mpp_v2.cpp src/poly/dense_a10.cpp src/poly/dense_a10_b32.cpp src/poly/dense_a10_b64.cpp src/poly/dense_a10_row_i8.cpp src/poly/gdn_a10.cpp src/poly/moe_a10.cpp src/poly/moe_a10_b64.cpp src/poly/gr_a10.cpp src/poly/gr_a10_b32.cpp src/poly/router_a10.cpp src/poly/df2_batch_a10.cpp src/poly/qsa_a10_nvfp4_mpp.cpp src/poly/qsa_a10_q8_mpp.cpp src/poly/gemm_swizzle.cpp src/poly/m41_prefill.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
   endif()
@@ -314,6 +314,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_INKLING_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_flash.metal"
     STRATA_POLY_QWEN4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal"
     STRATA_POLY_QSA_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_a10.metal"
+    STRATA_POLY_QSA_A10_Q8_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_a10_q8_mpp.metal"
     STRATA_POLY_QSA_SCORE_R256_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_score_r256.metal"
     STRATA_POLY_QWEN4_PLE_MTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4_ple_mtp.metal"
     STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal"
@@ -759,6 +760,9 @@ if(STRATA_METAL_POLY)
   add_executable(poly_qsa_a10_parity poly_tests/qsa_a10_parity.cpp)
   target_include_directories(poly_qsa_a10_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_qsa_a10_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_qsa_a10_q8_mpp_g0_bench poly_tests/qsa_a10_q8_mpp_g0_bench.cpp)
+  target_include_directories(poly_qsa_a10_q8_mpp_g0_bench PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_qsa_a10_q8_mpp_g0_bench PRIVATE strata_poly_metal_kernels ggml-base)
   add_executable(poly_qsa_256k_parity poly_tests/qsa_256k_parity.cpp)
   target_include_directories(poly_qsa_256k_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_qsa_256k_parity PRIVATE strata_poly_metal_kernels ggml-base)
@@ -851,6 +855,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_qwen4_hostkv_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_qsa_a10_parity COMMAND poly_qsa_a10_parity)
     set_tests_properties(poly_qsa_a10_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME poly_qsa_a10_q8_mpp_parity COMMAND poly_qsa_a10_q8_mpp_g0_bench --parity-only)
+    set_tests_properties(poly_qsa_a10_q8_mpp_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_qsa_256k_parity COMMAND poly_qsa_256k_parity)
     set_tests_properties(poly_qsa_256k_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
     add_test(NAME poly_qsa_gate_half_parity COMMAND poly_qsa_gate_half_parity)

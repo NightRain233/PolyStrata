@@ -8,6 +8,7 @@ constant int kHd = 128;
 constant int kAttnChunk = 64;
 constant int kMaxAttnChunks = 33;
 constant int kTopBlocks = 64;
+constant int kTopBlocksVec4 = 64;
 constant int kTopK = 16;
 
 constant char kIq4NlValues[16] = {
@@ -2485,6 +2486,280 @@ kernel void df2_topk_merge(constant Df2Args& a [[buffer(0)]], uint row [[threadg
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+inline float4 df2_ld_f4_clipped(device const float* r, int b, int c0, int c1) {
+    float4 v = float4(-INFINITY);
+    if (b >= c0 && b + 3 < c1) {
+        v = *reinterpret_cast<device const float4*>(r + b);
+    } else {
+        if (b >= c0 && b < c1)         v.x = r[b];
+        if (b + 1 >= c0 && b + 1 < c1) v.y = r[b + 1];
+        if (b + 2 >= c0 && b + 2 < c1) v.z = r[b + 2];
+        if (b + 3 >= c0 && b + 3 < c1) v.w = r[b + 3];
+    }
+    return select(float4(-INFINITY), v, v > float4(-INFINITY));
+}
+
+// Opt-in register-resident float4 Top-16 partition kernel (kTopBlocksVec4 == 64; 0-spill for <= 4096 elems/block).
+// Handles arbitrary non-multiple-of-4 n / stride / c0 via 4-float boundary alignment + scalar head/tail clipping.
+// Bit-exact against df2_topk_part on ties, NaN, and -INFINITY.
+kernel void df2_topk_part_vec4(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float wv[8];
+    alignas(16) threadgroup int wi[8], wt[8];
+
+    const int n = a.n[0];
+    const int stride = (a.n[1] > 0) ? a.n[1] : n;
+    const int base_phase = a.n[2] & 3;
+    const int row = int(tg.x);
+    const int blk = int(tg.y);
+    const int cs = ((n + kTopBlocksVec4 - 1) / kTopBlocksVec4 + 3) & ~3;
+    const int c0 = blk * cs;
+    const int c1 = min(c0 + cs, n);
+
+    const ulong row_el = ulong(row) * ulong(stride);
+    device const float* lrow = static_cast<device const float*>(a.p[0]) + row_el;
+    device float* cval = static_cast<device float*>(a.p[1]);
+    device int* cidx = static_cast<device int*>(a.p[2]);
+
+    // Shift window start down by 0..3 floats so (a.p[0] + row_el + i_base) is 16-byte aligned.
+    const int pad = (int((row_el + ulong(c0)) & 3ul) + base_phase) & 3;
+    const int i_base = c0 - pad;
+
+    if (c1 - i_base <= 4096) {
+        const int i0 = i_base + int(tid) * 4;
+        const int i1 = i0 + 1024;
+        const int i2 = i0 + 2048;
+        const int i3 = i0 + 3072;
+        const float4 v0 = df2_ld_f4_clipped(lrow, i0, c0, c1);
+        const float4 v1 = df2_ld_f4_clipped(lrow, i1, c0, c1);
+        const float4 v2 = df2_ld_f4_clipped(lrow, i2, c0, c1);
+        const float4 v3 = df2_ld_f4_clipped(lrow, i3, c0, c1);
+
+        uint16_t used = 0u;
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        uint bslot = 0u;
+
+#define DF2_TK_CHK(S, V, I)                                                             \
+    do {                                                                                \
+        if ((used & uint16_t(1u << (S))) == 0u) {                                       \
+            const float _v = (V);                                                       \
+            const int _i = (I);                                                         \
+            if (_v > -INFINITY && df2_better(_v, _i, bv, bi)) {                         \
+                bv = _v;                                                                \
+                bi = _i;                                                                \
+                bslot = (S);                                                            \
+            }                                                                           \
+        }                                                                               \
+    } while (0)
+#define DF2_TK_PICK_P()                                                                 \
+    do {                                                                                \
+        bv = -INFINITY;                                                                 \
+        bi = 0x7fffffff;                                                                \
+        bslot = 0u;                                                                     \
+        DF2_TK_CHK(0, v0.x, i0);     DF2_TK_CHK(1, v0.y, i0 + 1);                       \
+        DF2_TK_CHK(2, v0.z, i0 + 2); DF2_TK_CHK(3, v0.w, i0 + 3);                       \
+        DF2_TK_CHK(4, v1.x, i1);     DF2_TK_CHK(5, v1.y, i1 + 1);                       \
+        DF2_TK_CHK(6, v1.z, i1 + 2); DF2_TK_CHK(7, v1.w, i1 + 3);                       \
+        DF2_TK_CHK(8, v2.x, i2);     DF2_TK_CHK(9, v2.y, i2 + 1);                       \
+        DF2_TK_CHK(10, v2.z, i2 + 2); DF2_TK_CHK(11, v2.w, i2 + 3);                     \
+        DF2_TK_CHK(12, v3.x, i3);    DF2_TK_CHK(13, v3.y, i3 + 1);                      \
+        DF2_TK_CHK(14, v3.z, i3 + 2); DF2_TK_CHK(15, v3.w, i3 + 3);                     \
+    } while (0)
+
+        DF2_TK_PICK_P();
+        for (int k = 0; k < kTopK; ++k) {
+            const float wm = simd_max(bv);
+            const int wi_m = simd_min((bv == wm) ? bi : 0x7fffffff);
+            const int wt_m = simd_min((bv == wm && bi == wi_m) ? int(tid) : 0x7fffffff);
+            const float wv_exact = simd_shuffle(bv, ushort(wt_m & 31));
+            if (lane == 0u) {
+                wv[sg] = wv_exact;
+                wi[sg] = wi_m;
+                wt[sg] = wt_m;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float gv = wv[0];
+            int gi = wi[0], gw = wt[0];
+            for (int w = 1; w < 8; ++w) {
+                if (df2_better(wv[w], wi[w], gv, gi)) {
+                    gv = wv[w];
+                    gi = wi[w];
+                    gw = wt[w];
+                }
+            }
+            if (tid == 0u) {
+                const ulong o = (ulong(row) * ulong(kTopBlocksVec4) + ulong(blk)) * ulong(kTopK) + ulong(k);
+                cval[o] = gv;
+                cidx[o] = (gv == -INFINITY) ? -1 : gi;
+            }
+            if (int(tid) == gw && gv > -INFINITY) {
+                used |= uint16_t(1u << bslot);
+                DF2_TK_PICK_P();
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+#undef DF2_TK_PICK_P
+#undef DF2_TK_CHK
+        return;
+    }
+
+    // Streaming aligned float4 fallback for large vocabularies (cs > 4096).
+    float lv[kTopK];
+    int li[kTopK];
+    for (int j = 0; j < kTopK; ++j) {
+        lv[j] = -INFINITY;
+        li[j] = 0x7fffffff;
+    }
+    for (int base = i_base + int(tid) * 4; base < c1; base += 1024) {
+        const float4 v4 = df2_ld_f4_clipped(lrow, base, c0, c1);
+        const float vs[4] = {v4.x, v4.y, v4.z, v4.w};
+        for (int s = 0; s < 4; ++s) {
+            float v = vs[s];
+            int id = base + s;
+            if (!(v > -INFINITY) || !df2_better(v, id, lv[kTopK - 1], li[kTopK - 1])) continue;
+            for (int j = 0; j < kTopK; ++j) {
+                if (df2_better(v, id, lv[j], li[j])) {
+                    const float tv = lv[j];
+                    const int ti = li[j];
+                    lv[j] = v;
+                    li[j] = id;
+                    v = tv;
+                    id = ti;
+                }
+            }
+        }
+    }
+    for (int k = 0; k < kTopK; ++k) {
+        float v = lv[0];
+        int id = li[0], who = int(tid);
+        df2_topk_step3(v, id, who, 16);
+        df2_topk_step3(v, id, who, 8);
+        df2_topk_step3(v, id, who, 4);
+        df2_topk_step3(v, id, who, 2);
+        df2_topk_step3(v, id, who, 1);
+        if (lane == 0u) {
+            wv[sg] = v;
+            wi[sg] = id;
+            wt[sg] = who;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bv = wv[0];
+        int bi = wi[0], bw = wt[0];
+        for (int w = 1; w < 8; ++w) {
+            if (df2_better(wv[w], wi[w], bv, bi)) {
+                bv = wv[w];
+                bi = wi[w];
+                bw = wt[w];
+            }
+        }
+        if (tid == 0u) {
+            const ulong o = (ulong(row) * ulong(kTopBlocksVec4) + ulong(blk)) * ulong(kTopK) + ulong(k);
+            cval[o] = bv;
+            cidx[o] = (bv == -INFINITY) ? -1 : bi;
+        }
+        if (int(tid) == bw) {
+            for (int j = 0; j < kTopK - 1; ++j) {
+                lv[j] = lv[j + 1];
+                li[j] = li[j + 1];
+            }
+            lv[kTopK - 1] = -INFINITY;
+            li[kTopK - 1] = 0x7fffffff;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Opt-in register-only float4/int4 Top-16 merge for kTopBlocksVec4 == 64 (NC = 1024, 96 B TGSM <= 10 KiB).
+// Supports optional idx_map (remapped draft vocab) and bit-exact tie-break against df2_topk_merge.
+kernel void df2_topk_merge_b64(constant Df2Args& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float wv[8];
+    alignas(16) threadgroup int wi[8], wt[8];
+    constexpr int NC = kTopBlocksVec4 * kTopK;
+
+    device const float4* cv4 = reinterpret_cast<device const float4*>(
+        static_cast<device const float*>(a.p[0]) + ulong(row) * ulong(NC));
+    device const int4* ci4 = reinterpret_cast<device const int4*>(
+        static_cast<device const int*>(a.p[1]) + ulong(row) * ulong(NC));
+    device const int* idx_map = static_cast<device const int*>(a.p[2]);
+    device float* val = static_cast<device float*>(a.p[3]);
+    device int* tok = static_cast<device int*>(a.p[4]);
+
+    const int4 i0 = ci4[tid];
+    const float4 raw_v0 = cv4[tid];
+    const int4 idx0 = select(int4(-1), select(int4(-1), i0, i0 >= int4(0)), !isnan(raw_v0));
+    const float4 v0 = select(float4(-INFINITY), raw_v0, idx0 >= int4(0));
+
+    uint8_t used = 0u;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    uint bslot = 0u;
+
+#define DF2_TK_CHK_M(S, V, I)                                                           \
+    do {                                                                                \
+        if ((used & uint8_t(1u << (S))) == 0u) {                                        \
+            const int _i = (I);                                                         \
+            if (_i >= 0) {                                                              \
+                const float _v = (V);                                                   \
+                if (df2_better(_v, _i, bv, bi)) {                                       \
+                    bv = _v;                                                            \
+                    bi = _i;                                                            \
+                    bslot = (S);                                                        \
+                }                                                                       \
+            }                                                                           \
+        }                                                                               \
+    } while (0)
+#define DF2_TK_PICK_M()                                                                 \
+    do {                                                                                \
+        bv = -INFINITY;                                                                 \
+        bi = 0x7fffffff;                                                                \
+        bslot = 0u;                                                                     \
+        DF2_TK_CHK_M(0, v0.x, idx0.x);                                                  \
+        DF2_TK_CHK_M(1, v0.y, idx0.y);                                                  \
+        DF2_TK_CHK_M(2, v0.z, idx0.z);                                                  \
+        DF2_TK_CHK_M(3, v0.w, idx0.w);                                                  \
+    } while (0)
+
+    DF2_TK_PICK_M();
+    for (int k = 0; k < kTopK; ++k) {
+        const float wm = simd_max(bv);
+        const int wi_m = simd_min((bv == wm) ? bi : 0x7fffffff);
+        const int wt_m = simd_min((bv == wm && bi == wi_m) ? int(tid) : 0x7fffffff);
+        const float wv_exact = simd_shuffle(bv, ushort(wt_m & 31));
+        if (lane == 0u) {
+            wv[sg] = wv_exact;
+            wi[sg] = wi_m;
+            wt[sg] = wt_m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gv = wv[0];
+        int gi = wi[0], gw = wt[0];
+        for (int w = 1; w < 8; ++w) {
+            if (df2_better(wv[w], wi[w], gv, gi)) {
+                gv = wv[w];
+                gi = wi[w];
+                gw = wt[w];
+            }
+        }
+        if (tid == 0u) {
+            val[row * uint(kTopK) + uint(k)] = gv;
+            tok[row * uint(kTopK) + uint(k)] = (gi < 0x7fffffff) ? (idx_map ? idx_map[gi] : gi) : 0;
+        }
+        if (int(tid) == gw && gi < 0x7fffffff) {
+            used |= uint8_t(1u << bslot);
+            DF2_TK_PICK_M();
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#undef DF2_TK_PICK_M
+#undef DF2_TK_CHK_M
 }
 
 inline float df2_q4row_at(device const uchar* row, int i) {

@@ -32,6 +32,7 @@
 #include "../src/poly/repack.hpp"
 #include "../src/poly/qsa_a10.hpp"
 #include "../src/poly/qsa_a10_nvfp4_mpp.hpp"
+#include "../src/poly/qsa_score_r256.hpp"
 #include "../src/poly/nemochonk_metal.hpp"
 #include "../src/poly/dflash2_a10_test.hpp"
 #include "../src/poly/dflash2_ctx_mpp_test.hpp"
@@ -258,15 +259,20 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     p::metal_prefill_a10_gr_set_override(1);
     p::metal_prefill_a10_gdn_set_override(1);
     p::metal_moe_a10_b64_set_override(1);
+    p::metal_moe_a10_b64_indirect_set_override(1);
     p::metal_moe_mpp_a10_set_override(4);
     p::metal_router_a10_set_override(1);
     p::metal_qsa_decode_shared_pfx_set_override(1);
     p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+    p::metal_qsa_score_r256_set_override(1);
+    p::metal_qsa_score_r256_grouped_set_override(1);
     p::set_qsa_decode_u16_for_test(1);
     md::df2_a10_set_override(1);
     md::df2_attn_mpp_set_override(1);
     md::df2_ctx_mpp_set_override(1);
     p::metal_df2_batch_a10_mpp_set_override(1);
+    p::metal_df2_attn_1pass_set_override(1);
+    p::metal_df2_ring_cow_set_override(1);
     p::metal_df2_large_m_set_override(1);
     md::metal_gemm_swizzle_set_override(1, false);
 
@@ -321,9 +327,15 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
         expect_false(p::metal_dense_a10_b32_enabled(), "metal_dense_a10_b32_enabled");
         expect_false(p::metal_gr_a10_b32_enabled(), "metal_gr_a10_b32_enabled");
         expect_false(p::metal_moe_a10_b64_enabled(), "metal_moe_a10_b64_enabled");
+        expect_false(md::moe_a10_b64_indirect_enabled(), "moe_a10_b64_indirect_enabled");
         expect_false(p::metal_df2_batch_a10_mpp_enabled(), "metal_df2_batch_a10_mpp_enabled");
+        expect_false(p::metal_df2_attn_1pass_enabled(), "metal_df2_attn_1pass_enabled");
+        expect_false(p::metal_df2_ring_cow_enabled(), "metal_df2_ring_cow_enabled");
         expect_false(p::metal_df2_large_m_enabled(), "metal_df2_large_m_enabled");
         expect_false(p::metal_qsa_a10_nvfp4_mpp_enabled(), "metal_qsa_a10_nvfp4_mpp_enabled");
+        expect_false(p::metal_qsa_score_r256_enabled(), "metal_qsa_score_r256_enabled");
+        expect_false(p::metal_qsa_score_r256_grouped_enabled(), "metal_qsa_score_r256_grouped_enabled");
+        expect_false(md::qsa_score_r256_mpp_ready(), "qsa_score_r256_mpp_ready");
         expect_false(md::metal_gemm_swizzle_enabled(), "metal_gemm_swizzle_enabled");
     };
 
@@ -343,20 +355,30 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     md::set_hw_topo_override_for_test(&sim_a10);
     check_all_gates("sim_a10_96g");
 
+    sim_a10.gpu_cores = 64;
+    sim_a10.host_ram_bytes = uint64_t(256) << 30;
+    md::set_hw_topo_override_for_test(&sim_a10);
+    check_all_gates("sim_a10_ultra_256g");
+
     md::set_hw_topo_override_for_test(nullptr);
 
-    // Restore all opt-in overrides before reversibility check.
+    // Restore all opt-in overrides before default-Ultra force_m3 and reversibility checks.
     md::metal_gemm_swizzle_set_override(-1, false);
     p::metal_df2_large_m_set_override(-1);
+    p::metal_df2_ring_cow_set_override(-1);
+    p::metal_df2_attn_1pass_set_override(-1);
     p::metal_df2_batch_a10_mpp_set_override(-1);
     md::df2_ctx_mpp_set_override(-1);
     md::df2_attn_mpp_set_override(-1);
     md::df2_a10_set_override(-1);
     p::set_qsa_decode_u16_for_test(-1);
+    p::metal_qsa_score_r256_grouped_set_override(-1);
+    p::metal_qsa_score_r256_set_override(-1);
     p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
     p::metal_router_a10_set_override(-1);
     p::metal_moe_mpp_a10_set_override(-1);
+    p::metal_moe_a10_b64_indirect_set_override(-1);
     p::metal_moe_a10_b64_set_override(-1);
     p::metal_prefill_a10_gdn_set_override(-1);
     p::metal_prefill_a10_gr_set_override(-1);
@@ -368,6 +390,13 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     md::set_mpp_overrides_for_test(-1, -1, -1, -1, -1);
     md::set_moe_i8_override_for_test(-1, false);
     md::set_dense_i8_mode(-1);
+
+    // 2b. Verify apple10-ultra-96g+ graduated defaults stay fail-closed under force_m3=1 with overrides reset (-1).
+    md::set_hw_topo_override_for_test(&sim_a10);
+    md::set_metal_autotune_override_for_test(1);
+    check_all_gates("sim_a10_ultra_256g_defaults");
+    md::set_metal_autotune_override_for_test(-1);
+    md::set_hw_topo_override_for_test(nullptr);
 
     // 3. Dynamic reversibility check (catches static-cache poisoning when force_m3 is toggled off)
     md::set_metal_force_m3_override_for_test(0);
@@ -381,6 +410,10 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
             std::string(md::metal_flash_backend_name()) != "metal4") {
             std::printf("FAIL [reversibility]: expected metal4 flash backend after force_m3=0, got %s\n",
                         md::metal_flash_backend_name());
+            ++bad;
+        }
+        if (md::hw_topo().is_apple10 && !md::qsa_score_r256_mpp_ready()) {
+            std::printf("FAIL [reversibility]: expected qsa_score_r256_mpp_ready() true on Apple10 after force_m3=0\n");
             ++bad;
         }
     }

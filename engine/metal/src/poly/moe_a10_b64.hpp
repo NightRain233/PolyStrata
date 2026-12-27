@@ -17,7 +17,7 @@ bool metal_moe_a10_b64_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_MOE_A10_B64 (-1 = env default, 0 = off, 1 = on).
 void metal_moe_a10_b64_set_override(int mode) noexcept;
 
-/// Test-only runtime override for STRATA_METAL_MOE_A10_B64_INDIRECT (-1 = env default, 0 = off, 1 = on).
+/// Test-only runtime override for STRATA_METAL_MOE_A10_B64_INDIRECT (-1 = env/tier default, 0 = off, 1 = on).
 void metal_moe_a10_b64_indirect_set_override(int mode) noexcept;
 
 /// Compile active moe_a10_b64 Metal 4 pipelines and pre-allocate fixed scratch so Metal ICB Graph
@@ -54,7 +54,10 @@ const std::string& moe_a10_b64_source();
 /// Pure env/override flag value before Apple10 hardware gating (for policy tests on all Macs).
 bool moe_a10_b64_flag_enabled() noexcept;
 
-/// Pure env/override flag value for STRATA_METAL_MOE_A10_B64_INDIRECT (default OFF).
+/// Flag helper for STRATA_METAL_MOE_A10_B64_INDIRECT
+/// (override > explicit env > metal_tier_defaults_now().moe_a10_b64_indirect):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_MOE_A10_B64_INDIRECT=0/1 always wins.
 bool moe_a10_b64_indirect_flag_enabled() noexcept;
 
 /// True when indirect gy dispatch is active (flag ON, b64 enabled, and group512_ind pipeline ready).

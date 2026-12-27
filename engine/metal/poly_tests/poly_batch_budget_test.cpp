@@ -1218,6 +1218,619 @@ void test_metal_step_r256_effective_r_cap() {
     }
 }
 
+// ============================================================================
+// 10. Opt-in Empirical Bucket Cost Model, PAVA, Upper-Hull & Adjacent Probing
+// ============================================================================
+void test_empirical_step9_trap_and_adjacent_probe() {
+    using strata::poly::empirical_next_adjacent_probe_r;
+
+    // Default-OFF byte-identity checks.
+    ConcaveStepCostModel def_model;
+    CHECK(!def_model.empirical_mode());
+    ConcaveStepCostModel legacy(256, 8, 256, 64);
+    CHECK(!legacy.empirical_mode());
+    CHECK(empirical_next_adjacent_probe_r(legacy, 256, 64, 256) == 0);
+
+    // 64-lane workload (E=256, k=8, n_act=64, r_cap=256), uniform p = 0.65.
+    const float p65[7] = {0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f};
+    std::array<LaneDraftInput, 64> lanes64{};
+    for (auto& L : lanes64) {
+        L = LaneDraftInput{p65, 7, 128, 4096, 8, false};
+    }
+    MultiLaneDepthCalibrator cal;
+    BatchBudgetAllocator alloc;
+
+    // 10A. Reproduce legacy NNLS premature throttle trap with observations at R=256 (74ms) & R=128 (53ms):
+    // Because E=256, k=8 saturates phi(R) by R=128, NNLS interpolates near-linearly at R=192 (~63.5ms)
+    // vs true ~68-69ms, causing waterfill allocator to throttle R=256 -> R=192!
+    legacy.observe_step(256, 74.0, 0.0);
+    legacy.observe_step(128, 53.0, 0.0);
+    CHECK(legacy.has_fitted());
+    CHECK(legacy.total_ms(192, 0.0) < 65.0);
+    const BudgetPlan legacy_plan = alloc.allocate(
+        lanes64.data(), 64, 256, legacy, cal, false, 0.0, /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+    CHECK(legacy_plan.total_rows == 192);
+
+    // 10B. Empirical mode with the EXACT SAME two observations (128, 53ms) & (256, 74ms):
+    // Upper-hull concave envelope predicts T(192) >= 74ms (conservative) and stays at R=256!
+    ConcaveStepCostModel emp_same(256, 8, 256, 64);
+    emp_same.set_empirical_mode(true);
+    CHECK(emp_same.empirical_mode());
+    emp_same.observe_step(256, 74.0, 0.0);
+    emp_same.observe_step(128, 53.0, 0.0);
+    CHECK(emp_same.has_fitted());
+    CHECK(emp_same.total_ms(192, 0.0) >= 74.0 - 1e-9);
+    const BudgetPlan emp_same_plan = alloc.allocate(
+        lanes64.data(), 64, 256, emp_same, cal, false, 0.0, /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+    CHECK(emp_same_plan.total_rows == 256);
+
+    // 10C. Empirical adjacent probing from first_obs_r=256:
+    // Probes 192 (NOT 128), observes true T(192)=68ms vs T(256)=74ms, picks R=256, and stops probing!
+    ConcaveStepCostModel emp_probe(256, 8, 256, 64);
+    emp_probe.set_empirical_mode(true);
+    emp_probe.observe_step(256, 60.0, 14.0);  // total = 74.0ms
+    CHECK(emp_probe.fresh_distinct_count() == 1);
+    CHECK(emp_probe.min_observed_bucket_index() == 8);
+    const int probe1 = empirical_next_adjacent_probe_r(emp_probe, 256, 64, 256);
+    CHECK(probe1 == 192);
+
+    emp_probe.observe_step(192, 54.0, 14.0);  // total = 68.0ms
+    CHECK(emp_probe.fresh_distinct_count() == 2);
+    CHECK(emp_probe.min_observed_bucket_index() == 7);
+    const BudgetPlan emp_probe_plan = alloc.allocate(
+        lanes64.data(), 64, 256, emp_probe, cal, false, 14.0, /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+    CHECK(emp_probe_plan.total_rows == 256);
+    CHECK(empirical_next_adjacent_probe_r(emp_probe, emp_probe_plan.total_rows, 64, 256) == 0);
+}
+
+void test_empirical_pava_ema_and_isolation() {
+    // 10D. PAVA isotonic monotonicity on noisy single and multi-bucket inversions.
+    {
+        ConcaveStepCostModel inv(256, 8, 256, 64);
+        inv.set_empirical_mode(true);
+        inv.observe_step(192, 73.0, 0.0);
+        inv.observe_step(256, 71.0, 0.0);
+        CHECK(inv.has_fitted());
+        // Raw bucket EMAs preserve measured values; PAVA-pooled predictions are equalized monotonically.
+        CHECK(near(inv.bucket_ema_ms(7), 73.0, 1e-12));
+        CHECK(near(inv.bucket_ema_ms(8), 71.0, 1e-12));
+        CHECK(inv.total_ms(192) <= inv.total_ms(256) + 1e-12);
+        CHECK(inv.total_ms(192) > 71.0 && inv.total_ms(192) < 73.0);
+        CHECK(near(inv.total_ms(192), inv.total_ms(256), 1e-9));
+        for (int r = 1; r <= 384; ++r) {
+            const double t = inv.total_ms(r);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= inv.total_ms(r - 1) - 1e-12);
+        }
+    }
+
+    // Multi-bucket inversion: (64, 50), (96, 80), (128, 70), (192, 60), (256, 90).
+    {
+        ConcaveStepCostModel multi(256, 8, 256, 64);
+        multi.set_empirical_mode(true);
+        multi.observe_step(64, 50.0, 0.0);
+        multi.observe_step(96, 80.0, 0.0);
+        multi.observe_step(128, 70.0, 0.0);
+        multi.observe_step(192, 60.0, 0.0);
+        multi.observe_step(256, 90.0, 0.0);
+        CHECK(multi.fresh_distinct_count() == 5);
+        CHECK(near(multi.total_ms(64), 50.0, 1e-9));
+        CHECK(near(multi.total_ms(256), 90.0, 1e-9));
+        // Middle three buckets pooled monotonically into a single plateau near ~70ms.
+        CHECK(near(multi.total_ms(96), multi.total_ms(128), 1e-9));
+        CHECK(near(multi.total_ms(128), multi.total_ms(192), 1e-9));
+        CHECK(multi.total_ms(96) > 65.0 && multi.total_ms(96) < 75.0);
+        for (int r = 1; r <= 384; ++r) {
+            const double t = multi.total_ms(r);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= multi.total_ms(r - 1) - 1e-12);
+        }
+    }
+
+    // Monotonicity sweep across sparse gaps, R < 16 with & without bucket 0 observed, and R up to 384.
+    {
+        ConcaveStepCostModel sparse(256, 8, 256, 64);
+        sparse.set_empirical_mode(true);
+        // Stage 0
+        for (int r = 1; r <= 384; ++r) {
+            const double t = sparse.total_ms(r);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= sparse.total_ms(r - 1) - 1e-12);
+        }
+        // Stage 1 (single point at R=128)
+        sparse.observe_step(128, 45.0, 5.0);
+        for (int r = 1; r <= 384; ++r) {
+            const double t = sparse.total_ms(r);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= sparse.total_ms(r - 1) - 1e-12);
+        }
+        // Stage 2 with gap between 48 and 256, and bucket 0 unobserved.
+        sparse.observe_step(48, 30.0, 5.0);
+        sparse.observe_step(256, 75.0, 5.0);
+        for (int r = 1; r <= 384; ++r) {
+            const double t = sparse.total_ms(r);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= sparse.total_ms(r - 1) - 1e-12);
+        }
+        // Now observe bucket 0 (16) and bucket 10 (384) as well.
+        sparse.observe_step(16, 18.0, 5.0);
+        sparse.observe_step(384, 95.0, 5.0);
+        CHECK(sparse.bucket_observed_fresh(0));
+        CHECK(sparse.bucket_observed_fresh(10));
+        for (int r = 1; r <= 384; ++r) {
+            const double t = sparse.total_ms(r);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= sparse.total_ms(r - 1) - 1e-12);
+        }
+    }
+
+    // Flat GPU curve with bucket 0 (16) observed: rc < 16 uses max(tan_below, prior_below)
+    // rather than bypassing tan_below with an optimistic prior scale.
+    {
+        ConcaveStepCostModel flat_lo(256, 8, 256, 64);
+        flat_lo.set_empirical_mode(true);
+        flat_lo.observe_step(16, 15.0, 0.0);
+        flat_lo.observe_step(31, 16.5, 0.0);
+        CHECK(flat_lo.total_ms(4) >= 13.0);
+        CHECK(near(flat_lo.total_ms(4), 13.8, 1e-9));
+        CHECK(near(flat_lo.total_ms(16), 15.0, 1e-12));
+        for (int r = 1; r <= 384; ++r) {
+            const double t = flat_lo.total_ms(r);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= flat_lo.total_ms(r - 1) - 1e-12);
+        }
+    }
+
+    // 10E. Empirical per-bucket verify_ms EMA (alpha=0.25) + shared draft_ms + 1.5x draft_override clamp
+    // + 2.0x verify_ms outlier clamp + exclude + invalid inputs + stale expiration + reset() preserving mode.
+    {
+        ConcaveStepCostModel ema(256, 8, 256, /*fresh_rounds=*/10);
+        ema.set_empirical_mode(true);
+
+        // First observation: verify_ms=60.0 stored in bucket 8; draft_ms=14.0 stored in shared draft EMA.
+        ema.observe_step(256, 60.0, 14.0);
+        CHECK(ema.bucket_observed_fresh(8));
+        CHECK(near(ema.bucket_ema_ms(8), 60.0, 1e-12));
+        CHECK(near(ema.draft_ms(), 14.0, 1e-12));
+        CHECK(near(ema.predict_ms(256), 60.0, 1e-12));
+        CHECK(near(ema.total_ms(256), 74.0, 1e-12));
+        CHECK(near(ema.total_ms(256, 14.0), 74.0, 1e-12));
+        // Transient draft_override_ms spike (99.0) clamped to 1.5 * 14.0 = 21.0 -> 60.0 + 21.0 = 81.0.
+        CHECK(near(ema.total_ms(256, 99.0), 81.0, 1e-12));
+
+        // Second observation: verify_ms=70.0 -> 0.75 * 60.0 + 0.25 * 70.0 = 62.5ms.
+        ema.observe_step(256, 70.0, 14.0);
+        CHECK(near(ema.bucket_ema_ms(8), 62.5, 1e-12));
+        CHECK(near(ema.predict_ms(256), 62.5, 1e-12));
+        CHECK(near(ema.total_ms(256, 14.0), 76.5, 1e-12));
+
+        // Spike clamp (> 2x verify_ms clamped to 2x): 500.0 clamped to 2 * 62.5 = 125.0 -> 78.125ms.
+        ema.observe_step(256, 500.0, 14.0);
+        CHECK(near(ema.bucket_ema_ms(8), 78.125, 1e-12));
+
+        // exclude=true and invalid inputs leave state bit-identical.
+        const uint64_t r_before = ema.round();
+        const double b_before = ema.bucket_ema_ms(8);
+        const double d_before = ema.draft_ms();
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        ema.observe_step(256, 999.0, 99.0, /*exclude=*/true);
+        ema.observe_step(0, 50.0, 10.0);
+        ema.observe_step(385, 50.0, 10.0);
+        ema.observe_step(256, 0.0, 10.0);
+        ema.observe_step(256, -5.0, 10.0);
+        ema.observe_step(256, nan, 10.0);
+        ema.observe_step(256, inf, 10.0);
+        CHECK(ema.round() == r_before);
+        CHECK(ema.bucket_ema_ms(8) == b_before);
+        CHECK(ema.draft_ms() == d_before);
+
+        // Stale expiration after fresh_rounds=10: observe bucket 6 (128) for 11 rounds -> bucket 8 expires.
+        for (int i = 0; i < 11; ++i) {
+            ema.observe_step(128, 40.0, -1.0);
+        }
+        CHECK(!ema.bucket_observed_fresh(8));
+        CHECK(near(ema.bucket_ema_ms(8), 0.0, 1e-15));
+        CHECK(ema.bucket_observed_fresh(6));
+        CHECK(ema.fresh_distinct_count() == 1);
+        CHECK(!ema.has_fitted());
+        CHECK(near(ema.draft_ms(), 0.0, 1e-15));
+
+        // reset() clears observations while preserving empirical_mode_ == true.
+        ema.reset();
+        CHECK(ema.empirical_mode());
+        CHECK(!ema.has_observations());
+        CHECK(!ema.has_fitted());
+        CHECK(ema.fresh_distinct_count() == 0);
+        CHECK(ema.min_observed_bucket_index() == -1);
+    }
+
+    // 10F. R=31 vs R=32 isolation across the 32-row boundary.
+    {
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(1) == 0);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(16) == 0);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(24) == 1);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(31) == 2);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(32) == 3);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(48) == 3);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(64) == 4);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(96) == 5);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(128) == 6);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(192) == 7);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(256) == 8);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(320) == 9);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(384) == 10);
+        CHECK(ConcaveStepCostModel::empirical_bucket_index(512) == 10);
+        CHECK(ConcaveStepCostModel::empirical_bucket_rows(2) == 31);
+        CHECK(ConcaveStepCostModel::empirical_bucket_rows(3) == 48);
+
+        ConcaveStepCostModel iso32(256, 8, 64, 64);
+        iso32.set_empirical_mode(true);
+        iso32.observe_step(31, 20.0, 2.0);  // verify=20.0 in bucket 2 (31), draft=2.0 -> total=22.0
+        iso32.observe_step(32, 33.0, 2.0);  // verify=33.0 in bucket 3 (48), draft=2.0 -> total=35.0
+        CHECK(iso32.fresh_distinct_count() == 2);
+        CHECK(iso32.bucket_observed_fresh(2));
+        CHECK(iso32.bucket_observed_fresh(3));
+        CHECK(near(iso32.bucket_ema_ms(2), 20.0, 1e-12));
+        CHECK(near(iso32.bucket_ema_ms(3), 33.0, 1e-12));
+        CHECK(near(iso32.predict_ms(31), 20.0, 1e-12));
+        CHECK(near(iso32.predict_ms(32), 33.0, 1e-12));
+        CHECK(near(iso32.total_ms(31), 22.0, 1e-12));
+        CHECK(near(iso32.total_ms(32), 35.0, 1e-12));
+    }
+}
+
+void test_empirical_16lane_single_probe_budget() {
+    using strata::poly::empirical_next_adjacent_probe_r;
+
+    const float p72[7] = {0.72f, 0.72f, 0.72f, 0.72f, 0.72f, 0.72f, 0.72f};
+    std::array<LaneDraftInput, 16> lanes16{};
+    for (auto& L : lanes16) {
+        L = LaneDraftInput{p72, 7, 128, 32768, 8, false};
+    }
+    MultiLaneDepthCalibrator cal;
+    BatchBudgetAllocator alloc;
+
+    const int r_cap_wide = 256;
+    const int achievable_cap = std::min(r_cap_wide, 16 * 8);  // 128 rows max for 16 lanes * max_win=8
+    CHECK(achievable_cap == 128);
+
+    // 10G. No cliff above 64: R=128 (42ms) is faster per token than R=96 (40.5ms) -> stays at R=128 (D=7)
+    // and stops probing after the single adjacent probe.
+    {
+        ConcaveStepCostModel m_fast(256, 8, 256, 64);
+        m_fast.set_empirical_mode(true);
+        m_fast.observe_step(128, 36.0, 6.0);  // total = 42.0ms
+        const int probe_r = empirical_next_adjacent_probe_r(m_fast, 128, 16, achievable_cap);
+        CHECK(probe_r == 96);
+
+        m_fast.observe_step(96, 34.5, 6.0);   // total = 40.5ms
+        const BudgetPlan plan = alloc.allocate(
+            lanes16.data(), 16, r_cap_wide, m_fast, cal, false, 6.0,
+            /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+        CHECK(plan.total_rows == 128);
+        for (int i = 0; i < 16; ++i) {
+            CHECK(plan.win_counts[static_cast<size_t>(i)] == 8);  // D=7 drafts per lane
+        }
+        CHECK(empirical_next_adjacent_probe_r(m_fast, plan.total_rows, 16, achievable_cap) == 0);
+    }
+
+    // 10H. Strictly bounded 1-probe budget: even when the lower neighbor wins (96 beats 128),
+    // once fresh_distinct_count() >= 2 empirical_next_adjacent_probe_r returns 0 (no forced
+    // multi-bucket descent / extra cold graph captures mid-wave), while allocate() still tracks
+    // the best observed bucket cleanly.
+    {
+        ConcaveStepCostModel m_cliff(256, 8, 256, 64);
+        m_cliff.set_empirical_mode(true);
+
+        // Stage 1: initial observation at R=128 -> probes adjacent bucket 96.
+        m_cliff.observe_step(128, 54.0, 6.0);  // total = 60.0ms
+        CHECK(empirical_next_adjacent_probe_r(m_cliff, 128, 16, achievable_cap) == 96);
+
+        // Stage 2: observe R=96 -> 96 beats 128, and probing stops immediately (returns 0).
+        m_cliff.observe_step(96, 44.0, 6.0);   // total = 50.0ms
+        CHECK(m_cliff.fresh_distinct_count() == 2);
+        const BudgetPlan p1 = alloc.allocate(
+            lanes16.data(), 16, r_cap_wide, m_cliff, cal, false, 6.0, true, true);
+        CHECK(p1.total_rows == 96);
+        CHECK(empirical_next_adjacent_probe_r(m_cliff, p1.total_rows, 16, achievable_cap) == 0);
+
+        // If lower buckets are observed organically later, allocate() still selects the optimal R=64
+        // and next_probe stays 0.
+        m_cliff.observe_step(64, 26.0, 6.0);   // total = 32.0ms
+        m_cliff.observe_step(48, 24.0, 6.0);   // total = 30.0ms
+        const BudgetPlan p2 = alloc.allocate(
+            lanes16.data(), 16, r_cap_wide, m_cliff, cal, false, 6.0, true, true);
+        CHECK(p2.total_rows == 64);
+        CHECK(empirical_next_adjacent_probe_r(m_cliff, p2.total_rows, 16, achievable_cap) == 0);
+    }
+
+    // 10I. Waterfill buckets extend up to 384 in empirical mode (while legacy stays <= 256).
+    {
+        const float p90[7] = {0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f};
+        std::array<LaneDraftInput, 64> lanes64{};
+        for (auto& L : lanes64) L = LaneDraftInput{p90, 7, 128, 4096, 8, false};
+
+        ConcaveStepCostModel m384(256, 8, 256, 64);
+        m384.set_empirical_mode(true);
+        m384.observe_step(256, 70.0, 10.0);  // 80ms
+        m384.observe_step(320, 72.0, 10.0);  // 82ms
+        m384.observe_step(384, 74.0, 10.0);  // 84ms
+        const BudgetPlan p384 = alloc.allocate(
+            lanes64.data(), 64, 384, m384, cal, false, 10.0, /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+        CHECK(p384.total_rows == 384);
+    }
+}
+
+void test_empirical_probe_fixes_and_predict_monotonicity() {
+    using strata::poly::empirical_next_adjacent_probe_r;
+
+    MultiLaneDepthCalibrator cal;
+    BatchBudgetAllocator alloc;
+
+    // 11A. Upward adjacent probe (probe_force_max=true) breaks Stage-1 prior lock-in while
+    // preserving canonical snapped shapes across waterfill, uniform, B=2 grid, and unsnapped paths.
+    {
+        const float p65[7] = {0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f};
+        std::array<LaneDraftInput, 4> lanes4{};
+        for (auto& L : lanes4) L = LaneDraftInput{p65, 7, 128, 4096, 8, false};
+
+        ConcaveStepCostModel m(256, 8, 256, 64);
+        m.set_empirical_mode(true);
+
+        // Step 1 (Stage 0): picks R=16.
+        const BudgetPlan p1 = alloc.allocate(
+            lanes4.data(), 4, 31, m, cal, false, 0.0, /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+        CHECK(p1.total_rows == 16);
+        m.observe_step(16, 20.0, 0.0);
+        CHECK(m.fresh_distinct_count() == 1);
+        CHECK(!m.has_fitted());
+
+        // Step 2: adjacent upward probe targets R=24.
+        const int probe_r = empirical_next_adjacent_probe_r(m, p1.total_rows, 4, 31);
+        CHECK(probe_r == 24);
+        // Without probe_force_max, Stage 1 scaled prior would stay stuck at R=16.
+        const BudgetPlan stuck = alloc.allocate(
+            lanes4.data(), 4, probe_r, m, cal, false, 0.0, true, true, /*probe_force_max=*/false);
+        CHECK(stuck.total_rows == 16);
+        // With probe_force_max=true, picks canonical R=24 (6,6,6,6) and transitions to fitted!
+        const BudgetPlan p2 = alloc.allocate(
+            lanes4.data(), 4, probe_r, m, cal, false, 0.0, true, true, /*probe_force_max=*/true);
+        CHECK(p2.total_rows == 24);
+        for (int i = 0; i < 4; ++i) CHECK(p2.win_counts[static_cast<size_t>(i)] == 6);
+
+        m.observe_step(24, 20.5, 0.0);
+        CHECK(m.has_fitted());
+        CHECK(m.fresh_distinct_count() == 2);
+
+        // Step 3 (unprobed): evaluates 2-point model (16->20.0ms, 24->20.5ms):
+        // under r_cap=24 picks R=24 (beating R=16); under r_cap=31 advances further to R=31!
+        const BudgetPlan p3_24 = alloc.allocate(
+            lanes4.data(), 4, 24, m, cal, false, 0.0, true, true, /*probe_force_max=*/false);
+        CHECK(p3_24.total_rows == 24);
+        const BudgetPlan p3_31 = alloc.allocate(
+            lanes4.data(), 4, 31, m, cal, false, 0.0, true, true, /*probe_force_max=*/false);
+        CHECK(p3_31.total_rows == 31);
+
+        // Also verify probe_force_max=true on uniform snap, B=2 grid snap, and unsnapped sweep.
+        const BudgetPlan p_uni = alloc.allocate(
+            lanes4.data(), 4, 24, m, cal, false, 0.0, /*snap_shapes=*/true, /*waterfill=*/false, true);
+        CHECK(p_uni.total_rows == 24);
+        for (int i = 0; i < 4; ++i) CHECK(p_uni.win_counts[static_cast<size_t>(i)] == 6);
+
+        const BudgetPlan p_b2 = alloc.allocate(
+            lanes4.data(), 2, 12, m, cal, false, 0.0, /*snap_shapes=*/true, /*waterfill=*/false, true);
+        CHECK(p_b2.total_rows == 12);
+        CHECK(p_b2.win_counts[0] + p_b2.win_counts[1] == 12);
+
+        const BudgetPlan p_unsnap = alloc.allocate(
+            lanes4.data(), 4, 22, m, cal, false, 0.0, /*snap_shapes=*/false, /*waterfill=*/false, true);
+        CHECK(p_unsnap.total_rows == 22);
+    }
+
+    // 11B. Blacklisting after failed/exhausted probe attempts (attempted_mask):
+    // Stage 1 cand_hi blacklisted -> falls back to cand_lo; both blacklisted -> returns 0;
+    // Stage 2 b_lo blacklisted -> returns 0; never re-proposes a blacklisted bucket.
+    {
+        ConcaveStepCostModel m(256, 8, 256, 64);
+        m.set_empirical_mode(true);
+        m.observe_step(128, 40.0, 4.0);  // bucket 6 (128)
+        CHECK(m.fresh_distinct_count() == 1);
+
+        uint32_t attempted_mask = 0u;
+        // Initially proposes cand_hi = 192 (bucket 7).
+        CHECK(empirical_next_adjacent_probe_r(m, 128, 16, 256, attempted_mask) == 192);
+
+        // Simulate 3 failed attempts on bucket 7 -> blacklist bucket 7.
+        int attempts = 0;
+        int cur_r = 0;
+        int buckets_done = 0;
+        for (int step = 0; step < 3; ++step) {
+            const int pr = empirical_next_adjacent_probe_r(m, 128, 16, 256, attempted_mask);
+            CHECK(pr == 192);
+            if (pr != cur_r) {
+                cur_r = pr;
+                attempts = 0;
+            }
+            ++attempts;
+            if (attempts >= 3) {
+                attempted_mask |= (1u << static_cast<unsigned>(ConcaveStepCostModel::empirical_bucket_index(cur_r)));
+                ++buckets_done;
+                cur_r = 0;
+                attempts = 0;
+            }
+        }
+        CHECK(buckets_done == 1);
+        CHECK((attempted_mask & (1u << 7u)) != 0u);
+
+        // Next call falls back cleanly to cand_lo = 96 (bucket 5), NEVER re-proposing 192.
+        CHECK(empirical_next_adjacent_probe_r(m, 128, 16, 256, attempted_mask) == 96);
+
+        // Blacklisting bucket 5 too returns 0 (stops probing).
+        attempted_mask |= (1u << 5u);
+        CHECK(empirical_next_adjacent_probe_r(m, 128, 16, 256, attempted_mask) == 0);
+
+        // Stage 2+: once 2 distinct buckets {96, 128} are observed, strictly returns 0 regardless of mask.
+        m.observe_step(96, 30.0, 4.0);
+        CHECK(m.fresh_distinct_count() == 2);
+        CHECK(empirical_next_adjacent_probe_r(m, 96, 16, 256, 0u) == 0);
+        CHECK(empirical_next_adjacent_probe_r(m, 128, 16, 256, 0u) == 0);
+    }
+
+    // 11C. predict_ms(R) and total_ms(R) strict monotonicity across R = 1..384 in Stage 1 and Stage 2,
+    // without any tot - draft_ms subtraction discontinuity when verify_ms < draft_ms.
+    {
+        // Stage 1: observe_step(256, 20.0, 14.0) -> verify(256)=20.0, draft=14.0, total(256)=34.0.
+        ConcaveStepCostModel s1(256, 8, 256, 64);
+        s1.set_empirical_mode(true);
+        s1.observe_step(256, 20.0, 14.0);
+        CHECK(s1.predict_ms(1) > 0.0 && s1.predict_ms(1) < s1.draft_ms());
+        CHECK(s1.predict_ms(256) > s1.draft_ms());
+        for (int r = 1; r <= 384; ++r) {
+            const double p = s1.predict_ms(r);
+            const double t = s1.total_ms(r);
+            CHECK(std::isfinite(p) && p >= 1e-9);
+            CHECK(std::isfinite(t) && near(t, p + 14.0, 1e-12));
+            if (r > 1) {
+                CHECK(p >= s1.predict_ms(r - 1) - 1e-12);
+                CHECK(t >= s1.total_ms(r - 1) - 1e-12);
+            }
+        }
+        CHECK(near(s1.predict_ms(256), 20.0, 1e-9));
+        CHECK(near(s1.total_ms(256), 34.0, 1e-9));
+
+        // Stage 2: observe_step(31, 6.0, 14.0) + observe_step(64, 50.0, 14.0).
+        ConcaveStepCostModel s2(256, 8, 256, 64);
+        s2.set_empirical_mode(true);
+        s2.observe_step(31, 6.0, 14.0);   // verify=6.0 (< draft=14.0), total=20.0
+        s2.observe_step(64, 50.0, 14.0);  // verify=50.0, total=64.0
+        CHECK(s2.has_fitted());
+        CHECK(s2.predict_ms(31) < s2.draft_ms());
+        CHECK(s2.predict_ms(64) > s2.draft_ms());
+        for (int r = 1; r <= 384; ++r) {
+            const double p = s2.predict_ms(r);
+            const double t = s2.total_ms(r);
+            CHECK(std::isfinite(p) && p >= 1e-9);
+            CHECK(std::isfinite(t) && near(t, p + 14.0, 1e-12));
+            if (r > 1) {
+                CHECK(p >= s2.predict_ms(r - 1) - 1e-12);
+                CHECK(t >= s2.total_ms(r - 1) - 1e-12);
+            }
+        }
+        CHECK(near(s2.predict_ms(31), 6.0, 1e-9));
+        CHECK(near(s2.predict_ms(64), 50.0, 1e-9));
+        CHECK(near(s2.total_ms(31), 20.0, 1e-9));
+        CHECK(near(s2.total_ms(64), 64.0, 1e-9));
+    }
+
+    // 11D. Post-probe eval step prevents spurious R=128 probe after R=192 -> cand_hi=256 on n_act=64.
+    {
+        const float p65[7] = {0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f};
+        std::array<LaneDraftInput, 64> lanes64{};
+        for (auto& L : lanes64) L = LaneDraftInput{p65, 7, 128, 4096, 8, false};
+
+        ConcaveStepCostModel m(256, 8, 256, 64);
+        m.set_empirical_mode(true);
+
+        int last_chosen_r = 192;
+        uint32_t probed_mask = 0u;
+        bool need_eval_after_probe = false;
+        int buckets_done = 0;
+
+        // Step 1: initial observation at R=192 (68ms total).
+        m.observe_step(192, 54.0, 14.0);
+        CHECK(m.fresh_distinct_count() == 1);
+
+        // Step 2: Stage 1 upward probe selects cand_hi=256, forces R=256, observes 74ms total.
+        CHECK(!need_eval_after_probe);
+        const int probe_r = empirical_next_adjacent_probe_r(m, last_chosen_r, 64, 256, probed_mask);
+        CHECK(probe_r == 256);
+        const bool probe_is_upward = (probe_r > last_chosen_r);
+        CHECK(probe_is_upward);
+        const BudgetPlan probe_plan = alloc.allocate(
+            lanes64.data(), 64, probe_r, m, cal, false, 14.0, true, true, probe_is_upward);
+        CHECK(probe_plan.total_rows == 256);
+        m.observe_step(256, 60.0, 14.0);
+        // Probe completes -> blacklist bucket 8 (256), set need_eval_after_probe (last_chosen_r still 192!).
+        probed_mask |= (1u << static_cast<unsigned>(ConcaveStepCostModel::empirical_bucket_index(probe_r)));
+        ++buckets_done;
+        need_eval_after_probe = true;
+        CHECK(last_chosen_r == 192);
+        // With fresh_distinct_count() == 2, next_probe is strictly 0 (never triggers extra R=128 probe).
+        CHECK(empirical_next_adjacent_probe_r(m, last_chosen_r, 64, 256, probed_mask) == 0);
+        CHECK(empirical_next_adjacent_probe_r(m, last_chosen_r, 64, 256, 0u) == 0);
+
+        // Step 3: need_eval_after_probe suppresses probing -> allocate() evaluates {192, 256} unprobed,
+        // picks R=256, updates last_chosen_r=256, and clears need_eval_after_probe.
+        CHECK(need_eval_after_probe);
+        const BudgetPlan eval_plan = alloc.allocate(
+            lanes64.data(), 64, 256, m, cal, false, 14.0, true, true, /*probe_force_max=*/false);
+        CHECK(eval_plan.total_rows == 256);
+        last_chosen_r = eval_plan.total_rows;
+        need_eval_after_probe = false;
+
+        // Step 4: fresh last_chosen_r=256 -> next probe stays 0 (1-probe budget exhausted).
+        CHECK(buckets_done == 1);
+        CHECK(empirical_next_adjacent_probe_r(m, last_chosen_r, 64, 256, probed_mask) == 0);
+    }
+
+    // 11E. Cold Step-0 draft-graph warmup exclusion + decoupled verify_ms/draft_ms + 1.5x draft_override clamp
+    // + 2.0x verify_ms outlier clamp on 64-lane decode.
+    {
+        const float p80[7] = {0.80f, 0.80f, 0.80f, 0.80f, 0.80f, 0.80f, 0.80f};
+        std::array<LaneDraftInput, 64> lanes64{};
+        for (auto& L : lanes64) L = LaneDraftInput{p80, 7, 128, 4096, 8, false};
+
+        ConcaveStepCostModel m(256, 8, 256, 64);
+        m.set_empirical_mode(true);
+
+        // Cold st00 (R=256, verify=71.3ms, cold draft=37.6ms) excluded by warmup guard -> zero pollution.
+        m.observe_step(256, 71.3, 37.6, /*exclude=*/true);
+        CHECK(m.round() == 0);
+        CHECK(!m.has_observations());
+        CHECK(!m.bucket_observed_fresh(8));
+        CHECK(near(m.bucket_ema_ms(8), 0.0, 1e-15));
+        CHECK(near(m.draft_ms(), 0.0, 1e-15));
+
+        // Warm st01 (R=256, verify=70.0ms, draft=12.1ms) + st02 (R=192, verify=59.5ms, draft=12.1ms).
+        m.observe_step(256, 70.0, 12.1, /*exclude=*/false);
+        m.observe_step(192, 59.5, 12.1, /*exclude=*/false);
+        CHECK(m.has_fitted());
+        CHECK(near(m.bucket_ema_ms(8), 70.0, 1e-12));
+        CHECK(near(m.bucket_ema_ms(7), 59.5, 1e-12));
+        CHECK(near(m.draft_ms(), 12.1, 1e-12));
+        CHECK(near(m.total_ms(256), 82.1, 1e-12));
+        CHECK(near(m.total_ms(192), 71.6, 1e-12));
+
+        // High-acceptance B=64 lanes cleanly select R=256 over R=192.
+        const BudgetPlan p_warm = alloc.allocate(
+            lanes64.data(), 64, 256, m, cal, false, 12.1, /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+        CHECK(p_warm.total_rows == 256);
+
+        // Transient draft_override_ms=37.6ms spike is clamped to 1.5 * 12.1 = 18.15ms and remains monotone.
+        CHECK(near(m.total_ms(256, 37.6), 70.0 + 1.5 * 12.1, 1e-12));
+        CHECK(near(m.total_ms(192, 37.6), 59.5 + 1.5 * 12.1, 1e-12));
+        for (int r = 1; r <= 384; ++r) {
+            const double t = m.total_ms(r, 37.6);
+            CHECK(std::isfinite(t) && t > 0.0);
+            if (r > 1) CHECK(t >= m.total_ms(r - 1, 37.6) - 1e-12);
+        }
+        const BudgetPlan p_spike = alloc.allocate(
+            lanes64.data(), 64, 256, m, cal, false, 37.6, /*snap_shapes=*/true, /*waterfill_buckets=*/true);
+        CHECK(p_spike.total_rows == 256);
+
+        // Subsequent verify_ms outlier (> 2x) is clamped to 2.0 * bucket_ema_ms:
+        // 400.0 clamped to 140.0 -> 0.75 * 70.0 + 0.25 * 140.0 = 87.5ms.
+        m.observe_step(256, 400.0, 12.1, /*exclude=*/false);
+        CHECK(near(m.bucket_ema_ms(8), 87.5, 1e-12));
+        // Even if a noisy draft_ms=37.6 accompanies a non-excluded step, verify_ms buckets stay isolated
+        // from draft_ms: total_ms(256) - total_ms(192) depends solely on verify_ms buckets.
+        m.observe_step(192, 59.5, 37.6, /*exclude=*/false);
+        CHECK(near(m.bucket_ema_ms(7), 59.5, 1e-12));
+        CHECK(near(m.total_ms(256) - m.total_ms(192), m.predict_ms(256) - m.predict_ms(192), 1e-12));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1231,6 +1844,10 @@ int main() {
     test_discrete_snapped_shapes();
     test_waterfill_bucket_snapping();
     test_metal_step_r256_effective_r_cap();
+    test_empirical_step9_trap_and_adjacent_probe();
+    test_empirical_pava_ema_and_isolation();
+    test_empirical_16lane_single_probe_budget();
+    test_empirical_probe_fixes_and_predict_monotonicity();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_batch_budget_test FAILED (%d failures, %d passed checks)\n",

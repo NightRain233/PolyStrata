@@ -34,6 +34,22 @@ struct GrB32NormArgs {
 };
 static_assert(sizeof(GrB32NormArgs) == 56, "GrB32NormArgs size mismatch");
 
+struct GrB32NormMcArgs {
+    device float* r_io;
+    device const float* sh_fo;
+    device const float* sg;
+    device const float* moe_d;
+    device const float* moe_w;
+    device const float* prev_inj;
+    device const float* w_norm;
+    device half* xn_h;
+    int n_embd;
+    int n_used;
+    int rows;
+    float eps;
+};
+static_assert(sizeof(GrB32NormMcArgs) == 80, "GrB32NormMcArgs size mismatch");
+
 struct GrB32DownSk8Args {
     device const uchar* w_down;
     device const uchar* w_inj;
@@ -185,6 +201,156 @@ template [[host_name("poly_a10_gr_b32_norm_write_h_a0")]]
 kernel decltype(poly_a10_gr_b32_norm_write_h<false>) poly_a10_gr_b32_norm_write_h<false>;
 template [[host_name("poly_a10_gr_b32_norm_write_h_a1")]]
 kernel decltype(poly_a10_gr_b32_norm_write_h<true>) poly_a10_gr_b32_norm_write_h<true>;
+
+// ---- Kernel 1b: Fused MoE Combine + In-Place Residual Write + RMSNorm -> FP16 xn_h (c4 grid) ----
+// Grid: {rows, 4, 1}, Threads: 256 (8 warps). Compiled strictly with fast_math=false.
+// Used for rows < 64 (or n_embd > 2048); matches q4_moe_combine_gr_write + norm_write_h_a0 within <=1 ULP on r_io (strict fast_math=false vs fast_math=true epilogue).
+kernel void poly_a10_gr_b32_norm_write_h_mc_c4(constant GrB32NormMcArgs& a [[buffer(0)]],
+                                               uint2 tg [[threadgroup_position_in_grid]],
+                                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_part[8];
+    const int n_embd = a.n_embd;
+    const int n_used = a.n_used;
+    const uint n4 = uint(n_embd) >> 2u;
+    const uint t = tg.x;
+    const uint c = tg.y;
+    const ulong hc_dim = ulong(n_embd) * 4ul;
+    const ulong first = ulong(t) * ulong(n_used);
+
+    device float* r_row = a.r_io + ulong(t) * hc_dim + ulong(c) * ulong(n_embd);
+    device const float* sh_row = a.sh_fo + ulong(t) * ulong(n_embd);
+    device const float* wn_c = a.w_norm + ulong(c) * ulong(n_embd);
+    device half4* dst4 = reinterpret_cast<device half4*>(
+        a.xn_h + (ulong(t) * 4ul + ulong(c)) * ulong(n_embd));
+    const float sh_sig = 1.0f / (1.0f + exp(-a.sg[t]));
+    const float gwt = 2.0f * (1.0f / (1.0f + exp(-a.prev_inj[ulong(t) * 4ul + ulong(c)] * 0.25f)));
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+
+    float ss = 0.0f;
+    if (n4 <= 1024u) {
+        float4 cached[4];
+        uint k = 0u;
+        for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            const float4 sh4 = float4(*reinterpret_cast<device const packed_float4*>(sh_row + i4 * 4u));
+            float4 s4 = float4(0.0f);
+            for (int e = 0; e < n_used; ++e) {
+                const float we = a.moe_w[first + ulong(e)];
+                const float4 de = float4(*reinterpret_cast<device const packed_float4*>(
+                    a.moe_d + (first + ulong(e)) * ulong(n_embd) + i4 * 4u));
+                s4 = fma(float4(we), de, s4);
+            }
+            const float4 fo4 = sh4 * sh_sig + s4;
+            float4 v = float4(*reinterpret_cast<device const packed_float4*>(r_row + i4 * 4u));
+            v = fma(fo4, float4(gwt), v);
+            *reinterpret_cast<device packed_float4*>(r_row + i4 * 4u) = packed_float4(v);
+            cached[k] = v;
+            ss += dot(v, v);
+        }
+        const float wsum = simd_sum(ss);
+        if (lane == 0u) s_part[warp] = wsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total_ss = ((s_part[0] + s_part[1]) + (s_part[2] + s_part[3])) +
+                               ((s_part[4] + s_part[5]) + (s_part[6] + s_part[7]));
+        const float rs = rsqrt(total_ss / float(n_embd) + a.eps);
+        k = 0u;
+        for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            const float4 wn = float4(*reinterpret_cast<device const packed_float4*>(wn_c + i4 * 4u));
+            dst4[i4] = half4(clamp((cached[k] * rs) * wn, float4(-65504.0f), float4(65504.0f)));
+        }
+        return;
+    }
+
+    for (uint i4 = tid; i4 < n4; i4 += 256u) {
+        const float4 sh4 = float4(*reinterpret_cast<device const packed_float4*>(sh_row + i4 * 4u));
+        float4 s4 = float4(0.0f);
+        for (int e = 0; e < n_used; ++e) {
+            const float we = a.moe_w[first + ulong(e)];
+            const float4 de = float4(*reinterpret_cast<device const packed_float4*>(
+                a.moe_d + (first + ulong(e)) * ulong(n_embd) + i4 * 4u));
+            s4 = fma(float4(we), de, s4);
+        }
+        const float4 fo4 = sh4 * sh_sig + s4;
+        float4 v = float4(*reinterpret_cast<device const packed_float4*>(r_row + i4 * 4u));
+        v = fma(fo4, float4(gwt), v);
+        *reinterpret_cast<device packed_float4*>(r_row + i4 * 4u) = packed_float4(v);
+        ss += dot(v, v);
+    }
+    const float wsum = simd_sum(ss);
+    if (lane == 0u) s_part[warp] = wsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total_ss = ((s_part[0] + s_part[1]) + (s_part[2] + s_part[3])) +
+                           ((s_part[4] + s_part[5]) + (s_part[6] + s_part[7]));
+    const float rs = rsqrt(total_ss / float(n_embd) + a.eps);
+    for (uint i4 = tid; i4 < n4; i4 += 256u) {
+        const float4 v = float4(*reinterpret_cast<device const packed_float4*>(r_row + i4 * 4u));
+        const float4 wn = float4(*reinterpret_cast<device const packed_float4*>(wn_c + i4 * 4u));
+        dst4[i4] = half4(clamp((v * rs) * wn, float4(-65504.0f), float4(65504.0f)));
+    }
+}
+
+// ---- Kernel 1c: Fused MoE Combine + In-Place Residual Write + RMSNorm -> FP16 xn_h (c1 grid) ----
+// Grid: {rows, 1, 1}, Threads: 256 (8 warps). Compiled strictly with fast_math=false.
+// Used for rows >= 64 when n_embd <= 2048 (n4 <= 512): reads sh_fo[t] and moe_d[t, 0..n_used-1]
+// strictly once into registers across all 4 streams (4x less MoE read bandwidth).
+kernel void poly_a10_gr_b32_norm_write_h_mc_c1(constant GrB32NormMcArgs& a [[buffer(0)]],
+                                               uint tg [[threadgroup_position_in_grid]],
+                                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_part[4][8];
+    const int n_embd = a.n_embd;
+    const int n_used = a.n_used;
+    const uint n4 = uint(n_embd) >> 2u;
+    if (n4 > 512u) return;
+
+    const uint t = tg;
+    const ulong hc_dim = ulong(n_embd) * 4ul;
+    const ulong first = ulong(t) * ulong(n_used);
+    device const float* sh_row = a.sh_fo + ulong(t) * ulong(n_embd);
+    const float sh_sig = 1.0f / (1.0f + exp(-a.sg[t]));
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+
+    float4 fo_c[2];
+    for (uint i4 = tid, k = 0u; i4 < n4; i4 += 256u, ++k) {
+        const float4 sh4 = float4(*reinterpret_cast<device const packed_float4*>(sh_row + i4 * 4u));
+        float4 s4 = float4(0.0f);
+        for (int e = 0; e < n_used; ++e) {
+            const float we = a.moe_w[first + ulong(e)];
+            const float4 de = float4(*reinterpret_cast<device const packed_float4*>(
+                a.moe_d + (first + ulong(e)) * ulong(n_embd) + i4 * 4u));
+            s4 = fma(float4(we), de, s4);
+        }
+        fo_c[k] = sh4 * sh_sig + s4;
+    }
+
+    for (uint c = 0u; c < 4u; ++c) {
+        device float* r_row = a.r_io + ulong(t) * hc_dim + ulong(c) * ulong(n_embd);
+        device const float* wn_c = a.w_norm + ulong(c) * ulong(n_embd);
+        device half4* dst4 = reinterpret_cast<device half4*>(
+            a.xn_h + (ulong(t) * 4ul + ulong(c)) * ulong(n_embd));
+        const float gwt = 2.0f * (1.0f / (1.0f + exp(-a.prev_inj[ulong(t) * 4ul + ulong(c)] * 0.25f)));
+
+        float ss = 0.0f;
+        float4 cached[2];
+        for (uint i4 = tid, k = 0u; i4 < n4; i4 += 256u, ++k) {
+            float4 v = float4(*reinterpret_cast<device const packed_float4*>(r_row + i4 * 4u));
+            v = fma(fo_c[k], float4(gwt), v);
+            *reinterpret_cast<device packed_float4*>(r_row + i4 * 4u) = packed_float4(v);
+            cached[k] = v;
+            ss += dot(v, v);
+        }
+        const float wsum = simd_sum(ss);
+        if (lane == 0u) s_part[c][warp] = wsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total_ss = ((s_part[c][0] + s_part[c][1]) + (s_part[c][2] + s_part[c][3])) +
+                               ((s_part[c][4] + s_part[c][5]) + (s_part[c][6] + s_part[c][7]));
+        const float rs = rsqrt(total_ss / float(n_embd) + a.eps);
+        for (uint i4 = tid, k = 0u; i4 < n4; i4 += 256u, ++k) {
+            const float4 wn = float4(*reinterpret_cast<device const packed_float4*>(wn_c + i4 * 4u));
+            dst4[i4] = half4(clamp((cached[k] * rs) * wn, float4(-65504.0f), float4(65504.0f)));
+        }
+    }
+}
 
 // ---- Kernel 2: Atomic-Free Split-K (SK=8) TM=32 TileQ8_0_K8 GR Down + Inject ----
 // acc0 + acc1 share one rw decode per K-step; requires hc_dim % 2048 == 0.

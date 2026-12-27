@@ -4765,6 +4765,8 @@ int serve(Session& ss) {
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_BUDGET_WATERFILL"));
     const int adapt_nd_env =
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_DF2_ADAPT_ND"));
+    const bool empirical_budget_on =
+        strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BUDGET_EMPIRICAL")) == 1;
 #if defined(STRATA_GPU_METAL)
     const auto batch_tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
     const bool adapt_budget_on = (adapt_env >= 0) ? (adapt_env != 0) : batch_tier_d.batch_adapt_budget;
@@ -4789,12 +4791,20 @@ int serve(Session& ss) {
         std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
         engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64);
+    batch_cost_model.set_empirical_mode(empirical_budget_on);
     strata::poly::MultiLaneDepthCalibrator batch_depth_cal;
     strata::poly::BatchBudgetAllocator batch_budget_alloc;
     strata::poly::BatchDraftCapTracker batch_nd_tracker;
     int batch_first_obs_r = 0;
     bool batch_probed_alt_r = false;
     int batch_probe_attempts = 0;
+    int batch_last_chosen_r = 0;
+    int empirical_probe_buckets_done = 0;
+    int empirical_probe_cur_r = 0;
+    int empirical_probe_cur_attempts = 0;
+    uint32_t empirical_probed_mask = 0u;
+    bool empirical_need_eval_after_probe = false;
+    bool empirical_warmup_pending = true;
     size_t batch_cost_last_n_act = 0;
     std::vector<strata::poly::LaneDraftInput> lane_inputs;
     std::vector<uint8_t> batch_ended_early;
@@ -6926,6 +6936,13 @@ int serve(Session& ss) {
                     batch_first_obs_r = 0;
                     batch_probed_alt_r = false;
                     batch_probe_attempts = 0;
+                    batch_last_chosen_r = 0;
+                    empirical_probe_buckets_done = 0;
+                    empirical_probe_cur_r = 0;
+                    empirical_probe_cur_attempts = 0;
+                    empirical_probed_mask = 0u;
+                    empirical_need_eval_after_probe = false;
+                    empirical_warmup_pending = true;
                     batch_cost_last_n_act = n_act;
                 }
                 const int blk_cap = std::clamp(engine.draft_block_cap(), 2, strata::poly::DFlash2Drafter::kMaxRows);
@@ -7033,9 +7050,18 @@ int serve(Session& ss) {
                             // Zero draft slots fit inside r_cap: skip wasted DF2 pass.
                         } else {
                             if (adapt_nd_on && adapt_budget_on && Guesses::dcut_enabled()) {
+                                const int probe_r_cap_est = std::min(r_cap, (int) n_act + (int) n_elig * max_d);
                                 const bool alt_probe_pending =
-                                    !Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
-                                    !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4;
+                                    empirical_budget_on
+                                        ? (!Guesses::dcut_force_max() && !empirical_need_eval_after_probe &&
+                                           empirical_probe_buckets_done < 1 &&
+                                           batch_cost_model.has_observations() &&
+                                           strata::poly::empirical_next_adjacent_probe_r(
+                                               batch_cost_model,
+                                               batch_last_chosen_r > 0 ? batch_last_chosen_r : batch_first_obs_r,
+                                               (int) n_act, probe_r_cap_est, empirical_probed_mask) > (int) n_act)
+                                        : (!Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
+                                           !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4);
                                 batch_nd_cap = batch_nd_tracker.next_cap(
                                     (int) n_act, (int) n_elig, max_d,
                                     batch_cost_model.has_fitted(), Guesses::dcut_force_max(), alt_probe_pending);
@@ -7149,10 +7175,36 @@ int serve(Session& ss) {
                         batch_first_obs_r = 0;
                         batch_probed_alt_r = false;
                         batch_probe_attempts = 0;
+                        batch_last_chosen_r = 0;
+                        empirical_probe_buckets_done = 0;
+                        empirical_probe_cur_r = 0;
+                        empirical_probe_cur_attempts = 0;
+                        empirical_probed_mask = 0u;
+                        empirical_need_eval_after_probe = false;
                     }
-                    if (!Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
-                        !batch_probed_alt_r && batch_first_obs_r > 0 && sum_avail >= 4 &&
-                        r_cap >= (int) n_act + 4) {
+                    if (empirical_budget_on) {
+                        const int probe_r_cap = std::min(r_cap, (int) n_act + sum_avail);
+                        if (!Guesses::dcut_force_max() && !empirical_need_eval_after_probe &&
+                            sum_avail >= 4 && probe_r_cap > (int) n_act &&
+                            empirical_probe_buckets_done < 1 && batch_cost_model.has_observations()) {
+                            const int probe_r = strata::poly::empirical_next_adjacent_probe_r(
+                                batch_cost_model,
+                                batch_last_chosen_r > 0 ? batch_last_chosen_r : batch_first_obs_r,
+                                (int) n_act, probe_r_cap, empirical_probed_mask);
+                            if (probe_r > (int) n_act && probe_r <= probe_r_cap) {
+                                if (probe_r != empirical_probe_cur_r) {
+                                    empirical_probe_cur_r = probe_r;
+                                    empirical_probe_cur_attempts = 0;
+                                }
+                                if (empirical_probe_cur_attempts < 3) {
+                                    eff_r_cap = probe_r;
+                                    step_is_alt_probe = true;
+                                }
+                            }
+                        }
+                    } else if (!Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
+                               !batch_probed_alt_r && batch_first_obs_r > 0 && sum_avail >= 4 &&
+                               r_cap >= (int) n_act + 4) {
                         int low_probe = std::clamp(
                             (int) n_act + std::max(4, (r_cap - (int) n_act) / 3),
                             (int) n_act + 1, r_cap);
@@ -7169,12 +7221,20 @@ int serve(Session& ss) {
                         }
                     }
 
+                    const bool probe_is_upward =
+                        empirical_budget_on && step_is_alt_probe &&
+                        (eff_r_cap > (batch_last_chosen_r > 0 ? batch_last_chosen_r : batch_first_obs_r));
                     const strata::poly::BudgetPlan plan = batch_budget_alloc.allocate(
                         lane_inputs.data(), (int) n_act, eff_r_cap,
                         batch_cost_model, batch_depth_cal,
                         Guesses::dcut_force_max(), batch_draft_ms,
                         /*snap_shapes=*/(n_act >= 2 && !Guesses::dcut_force_max()),
-                        /*waterfill_buckets=*/waterfill_budget_on);
+                        /*waterfill_buckets=*/waterfill_budget_on,
+                        /*probe_force_max=*/probe_is_upward);
+                    if (!step_is_alt_probe) {
+                        batch_last_chosen_r = plan.total_rows;
+                        empirical_need_eval_after_probe = false;
+                    }
                     win_counts.resize(n_act);
                     for (size_t i = 0; i < n_act; ++i) {
                         win_counts[i] = std::clamp(plan.win_counts[i], 1, blk_cap);
@@ -7767,13 +7827,34 @@ int serve(Session& ss) {
                 const int total_rows = (int) win_toks.size();
                 const double verify_ms = bstep_ms + bkeep_ms;
                 const double rec_ms = engine.last_step_record_ms();
-                const bool exclude_step = engine.last_step_recorded() || (rec_ms > 0.0);
+                const bool emp_warmup = empirical_budget_on && empirical_warmup_pending;
+                if (emp_warmup) empirical_warmup_pending = false;
+                const bool exclude_step = engine.last_step_recorded() || (rec_ms > 0.0) || emp_warmup;
                 const double clean_verify_ms = exclude_step ? verify_ms : std::max(0.1, verify_ms - rec_ms);
                 batch_cost_model.observe_step(total_rows, clean_verify_ms, batch_draft_ms, exclude_step);
                 if (!exclude_step && batch_first_obs_r == 0 && batch_cost_model.fresh_distinct_count() == 1) {
                     batch_first_obs_r = total_rows;
                 }
-                if (step_is_alt_probe) {
+                if (empirical_budget_on) {
+                    if (step_is_alt_probe) {
+                        ++empirical_probe_cur_attempts;
+                        const int cur_probe_bucket =
+                            (empirical_probe_cur_r > 0)
+                                ? strata::poly::ConcaveStepCostModel::empirical_bucket_index(empirical_probe_cur_r)
+                                : -1;
+                        if ((!exclude_step && cur_probe_bucket >= 0 &&
+                             batch_cost_model.bucket_observed_fresh(cur_probe_bucket)) ||
+                            empirical_probe_cur_attempts >= 3) {
+                            if (cur_probe_bucket >= 0) {
+                                empirical_probed_mask |= (1u << static_cast<unsigned>(cur_probe_bucket));
+                            }
+                            ++empirical_probe_buckets_done;
+                            empirical_probe_cur_r = 0;
+                            empirical_probe_cur_attempts = 0;
+                            empirical_need_eval_after_probe = true;
+                        }
+                    }
+                } else if (step_is_alt_probe) {
                     ++batch_probe_attempts;
                     if ((!exclude_step && batch_cost_model.fresh_distinct_count() >= 2) || batch_probe_attempts >= 3) {
                         batch_probed_alt_r = true;
