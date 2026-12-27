@@ -263,6 +263,67 @@ void test_uncredited_refill_growth() {
     CHECK(compute_uncredited_refill_growth(3000 * kMiB, 2900 * kMiB, 200 * kMiB, 200 * kMiB) == 0);
 }
 
+void test_mid_prefill_proactive_demote_then_end_read() {
+    constexpr size_t kMiB = size_t(1) << 20;
+
+    // 1. Mid-prefill proactive demote_kv(): stage, prompt/work, carry, and lend buffers are all
+    //    still mapped while mind_card_vram() grows the expert cache into freed KV VRAM.
+    //    credit_loans() using deduct_unlent_cuts() must leave EVERY mapped cut untouched so
+    //    end_read() later reclaims the full transient loan budget with zero permanent slot leak.
+    PendingLoanCuts c{};
+    c.stage_cut = 220 * kMiB;
+    c.prompt_cut = 160 * kMiB;
+    c.carry_cut = 90 * kMiB;
+    c.lend_cut = 60 * kMiB;
+    c.stage_mapped = true;
+    c.prompt_mapped = true;
+    c.carry_mapped = true;
+    c.lend_mapped = true;
+
+    CHECK(sum_unlent_cuts(c) == 0);
+    CHECK(sum_all_cuts(c) == 530 * kMiB);
+    const size_t credited_mid = deduct_unlent_cuts(c, 400 * kMiB);
+    CHECK(credited_mid == 0);
+    CHECK(c.stage_cut == 220 * kMiB);
+    CHECK(c.prompt_cut == 160 * kMiB);
+    CHECK(c.carry_cut == 90 * kMiB);
+    CHECK(c.lend_cut == 60 * kMiB);
+
+    // 2. Partial unmap mid-prefill (e.g., carry unmapped while stage/prompt/lend remain mapped):
+    //    credit_loans() only deducts from un-lent carry_cut and preserves mapped cuts.
+    c.carry_mapped = false;
+    const size_t before_all_mid = sum_all_cuts(c);
+    const size_t credited_partial = deduct_unlent_cuts(c, 200 * kMiB);
+    CHECK(credited_partial == 90 * kMiB);
+    CHECK(c.stage_cut == 220 * kMiB);
+    CHECK(c.prompt_cut == 160 * kMiB);
+    CHECK(c.carry_cut == 0);
+    CHECK(c.lend_cut == 60 * kMiB);
+    // Remaining uncredited growth (200 - 90 = 110 MiB) sees sum_unlent_cuts == 0, so no mapped cuts are touched.
+    CHECK(compute_uncredited_refill_growth(3000 * kMiB, 3200 * kMiB, before_all_mid, sum_all_cuts(c)) == 110 * kMiB);
+    CHECK(deduct_unlent_cuts(c, 110 * kMiB) == 0);
+    CHECK(c.stage_cut == 220 * kMiB && c.prompt_cut == 160 * kMiB && c.lend_cut == 60 * kMiB);
+
+    // 3. Post-end_read() unmap: all transient buffers are now unmapped, so subsequent mind_card_vram()
+    //    / demote_kv() deducts the full preserved residual cuts cleanly without double-deduction.
+    c.stage_mapped = false;
+    c.prompt_mapped = false;
+    c.lend_mapped = false;
+    CHECK(sum_unlent_cuts(c) == 440 * kMiB);
+    const size_t before_all_post = sum_all_cuts(c);
+    const size_t credited_post = deduct_unlent_cuts(c, 300 * kMiB);
+    CHECK(credited_post == 300 * kMiB);
+    CHECK(c.stage_cut == 0);
+    CHECK(c.prompt_cut == 80 * kMiB);
+    CHECK(c.lend_cut == 60 * kMiB);
+    CHECK(compute_uncredited_refill_growth(3200 * kMiB, 3500 * kMiB, before_all_post, sum_all_cuts(c)) == 0);
+
+    const size_t credited_final = deduct_unlent_cuts(c, 140 * kMiB);
+    CHECK(credited_final == 140 * kMiB);
+    CHECK(sum_all_cuts(c) == 0);
+    CHECK(sum_unlent_cuts(c) == 0);
+}
+
 void test_demote_kv_live_rows() {
     // Flag off: always returns pos (Default-OFF parity).
     CHECK(demote_kv_live_rows(false, 6000, 0) == 6000);
@@ -311,6 +372,7 @@ int main() {
     test_proactive_demote_on_resident_overflow();
     test_unlent_cuts_sum_and_deduction();
     test_uncredited_refill_growth();
+    test_mid_prefill_proactive_demote_then_end_read();
     test_demote_kv_live_rows();
     test_post_demote_cut_grow();
 

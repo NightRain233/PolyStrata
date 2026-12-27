@@ -3495,6 +3495,7 @@ protected:
     /// (lend_give()).  False where it cannot be mapped (no VMM, split cards, a full card).
     bool lend_map(Mapped& m, size_t bytes, size_t most, const char* what);
     void lend_give();
+    virtual void on_lend_give() noexcept {}
     std::vector<Mapped*> lent_maps_;
     size_t lend_cut_ = 0;
     HostResBuffer h_res_buf_; ///< read()'s host residual rows: pinned first, pageable fallback when pinning fails
@@ -4142,6 +4143,7 @@ protected:
     Mapped cuda_agg_map_{};                       ///< temporary VMM loan buffer, unmapped by cuda_agg_give() / end_read()
     bool cuda_agg_lent_ = false;
     size_t cuda_agg_cut_ = 0;
+    int cuda_agg_last_wins_ = 0;
     CudaAggVramLayout cuda_agg_layout_{};
     float* cuda_agg_r_ = nullptr;
     uint8_t* cuda_agg_xq_ = nullptr;

@@ -114,8 +114,8 @@ constexpr size_t deduct_unlent_cuts(PendingLoanCuts& c, size_t actual_grown) noe
 }
 
 /// Computes cache growth achieved by `mind_vram()` / `grow_from_pool()` that has NOT already been
-/// credited against any pending cuts (mapped or un-lent), preventing double-deduction when
-/// `mind_card_vram()` already ran `credit_loans()` on mapped or un-lent cut fields.
+/// credited against any pending cuts, preventing double-deduction when `mind_card_vram()` already
+/// credited un-lent cut fields via `deduct_unlent_cuts()`.
 constexpr size_t compute_uncredited_refill_growth(size_t before_bytes, size_t after_bytes,
                                                   size_t before_all_cuts, size_t after_all_cuts) noexcept {
     const size_t grew = after_bytes > before_bytes ? (after_bytes - before_bytes) : 0;

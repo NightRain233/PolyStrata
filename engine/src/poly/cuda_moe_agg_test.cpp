@@ -1218,12 +1218,27 @@ void test_ring_stage_cap_and_async_return_policy() {
     //      skips synchronous drain so loan_ret_ streams on up_ while settle_swaps(false) only drains swap_st_.
     check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/false, false, false),
           "end_read drain: not reclaimed -> false");
+    check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/false, /*opt=*/true, /*freeze=*/false,
+                                             /*force_sync_drain=*/true),
+          "end_read drain: not reclaimed with force_sync_drain -> false");
     check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/false, /*freeze=*/false),
           "end_read drain: default OFF -> true");
     check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/true),
           "end_read drain: freeze_experts overrides opt-in -> true");
     check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/false),
-          "end_read drain: opt-in & !freeze -> false");
+          "end_read drain: opt-in & !freeze (default force_sync_drain=false) -> false");
+    check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/false,
+                                             /*force_sync_drain=*/false),
+          "end_read drain: single-window non-demoted opt-in keeps async return -> false");
+    check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/false,
+                                            /*force_sync_drain=*/true),
+          "end_read drain: multi-window or already-demoted opt-in forces sync drain -> true");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(false, true, false, true),
+                  "constexpr: unreclaimed never drains even with force_sync_drain");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(true, true, false, false),
+                  "constexpr: single-window opt-in stays async");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, false, true),
+                  "constexpr: force_sync_drain forces synchronous drain");
 
     constexpr int kMinStageRows = 64;
     for (int n : {1, 2, 4, 8, 16, 63, 64, 128, 1024}) {

@@ -394,6 +394,56 @@ void test_aimd_state() {
     }
 }
 
+static_assert(qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 1u, 1u, 65536, 65536));
+static_assert(qsa_gather_can_reuse_epoch(true, 0, 3, 3, 2, 2, 7u, 7u, 65536, 66560));
+static_assert(!qsa_gather_can_reuse_epoch(false, 0, 0, 0, 0, 0, 1u, 1u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 18, 0, 0, 0, 0, 1u, 1u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 0u, 0u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 1u, 2u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 0, -1, -1, 0, 0, 1u, 1u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 0, 0, 1, 0, 0, 1u, 1u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, -1, -1, 1u, 1u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 1, 1u, 1u, 65536, 65536));
+static_assert(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 1u, 1u, 65536, 65535));
+
+void test_qsa_gather_can_reuse_epoch() {
+    // Happy paths: consecutive Window-Outer packs on same (seq, layer, epoch) with q4_row == 0 (q8_0 / nvfp4 / f16).
+    CHECK(qsa_gather_can_reuse_epoch(/*enabled=*/true, /*q4_row=*/0, /*cache_layer=*/0, /*slot_idx=*/0,
+                                     /*cache_seq=*/0, /*bound_seq=*/0, /*cache_epoch=*/1u, /*cur_epoch=*/1u,
+                                     /*cache_hi=*/66560, /*pos=*/66560));
+    CHECK(qsa_gather_can_reuse_epoch(true, 0, 9, 9, 4, 4, 42u, 42u, 66560, 67584));
+    // Max uint32 epoch before wrap.
+    CHECK(qsa_gather_can_reuse_epoch(true, 0, 1, 1, 0, 0, 0xffffffffu, 0xffffffffu, 131072, 131072));
+
+    // Feature disabled -> always false.
+    CHECK(!qsa_gather_can_reuse_epoch(false, 0, 0, 0, 0, 0, 1u, 1u, 66560, 66560));
+
+    // q4_0 / k8v4 (q4_row != 0) -> always false (preserves 0-ULP parity where ring Q8_0 != host Q4_0 dequant).
+    CHECK(!qsa_gather_can_reuse_epoch(true, 1, 0, 0, 0, 0, 1u, 1u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 576, 0, 0, 0, 0, 1u, 1u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, -1, 0, 0, 0, 0, 1u, 1u, 66560, 66560));
+
+    // Uninitialized / invalidated / wrapped / mismatched epoch -> false.
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 0u, 0u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 0u, 1u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 1u, 0u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 1u, 2u, 66560, 66560));
+
+    // Layer invalidation or layer change -> false.
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, -1, 0, 0, 0, 1u, 1u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, -1, -1, 0, 0, 1u, 1u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 1, 0, 0, 1u, 1u, 66560, 66560));
+
+    // Sequence invalidation or sequence switch -> false.
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, -1, 0, 1u, 1u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, -1, -1, 1u, 1u, 66560, 66560));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 1, 1u, 1u, 66560, 66560));
+
+    // Position rewind or overlap (pos < cache_hi) -> false.
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 1u, 1u, 66560, 66559));
+    CHECK(!qsa_gather_can_reuse_epoch(true, 0, 0, 0, 0, 0, 1u, 1u, 66560, 0));
+}
+
 }  // namespace
 
 int main() {
@@ -404,6 +454,7 @@ int main() {
     test_miss_cap();
     test_parse_bypass_env();
     test_aimd_state();
+    test_qsa_gather_can_reuse_epoch();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "qwen4_hk_prefill_test: %d/%d checks failed\n", g_failed, g_checks);

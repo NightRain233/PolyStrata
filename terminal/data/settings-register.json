@@ -48852,9 +48852,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF opt-in (exploratory, Gate-0-measured): enable AVX-512 VNNI+VBMI fast 2-plane/4-plane register-resident LUT and parallel sign parity kernels for IQ3_XXS (m>=1) and IQ3_S (m>=2) in engine/src/poly/cpu_iq3_fast_avx512.cpp (0-ULP parity vs cpu_iq8_dot_rows_avx2; also disabled by STRATA_POLY_CPU_IQ8=0).",
+   "note": "AVX-512 VNNI+VBMI fast 2-plane/4-plane register-resident LUT and parallel sign parity kernels for IQ3_XXS (m>=1) and IQ3_S (m>=2) in engine/src/poly/cpu_iq3_fast_avx512.cpp (0-ULP parity vs cpu_iq8_dot_rows_avx2; also disabled by STRATA_POLY_CPU_IQ8=0). Default ON on verified sm120-8g-wddm-32g (when CPU has AVX-512 VNNI+VBMI) under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49175,7 +49175,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 980,
+     "line": 982,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49194,9 +49194,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "research",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in default-OFF async RingStagePipe cold-expert staging on aside_ + stagers_ (alone=true) during CUDA token-aggregated MoE prefill. Scoped strictly to RingStagePipe (no effect when STRATA_POLY_CUDA_AGG_RING_STAGE=0).",
+   "note": "Async RingStagePipe cold-expert staging on aside_ + stagers_ (alone=true) during CUDA token-aggregated MoE prefill (scoped strictly to RingStagePipe). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55880,6 +55880,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "Blackwell sm_120 TMA BK=64 q8_planes INT8 Tensor Core GEMM. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QSA_GATHER_EPOCH_REUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_hk_prefill.hpp",
+     "line": 187,
+     "backend": "cuda-hip",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0-ULP cross-pack QSA gather staging epoch reuse across consecutive packs of the same (seq, layer) during Window-Outer prefill (gated on q4_row == 0 for q8_0/nvfp4/f16 KV). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

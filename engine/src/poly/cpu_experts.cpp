@@ -431,11 +431,18 @@ bool cpu_iq3_fast_vbmi_enabled() noexcept {
     if (!cpu_iq8_enabled()) return false;
     const int ov = g_cpu_iq3_fast_vbmi_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = []() noexcept {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CPU_IQ3_FAST_VBMI");
-        return parse_cpu_iq3_fast_vbmi_env(v);
+        if (!v || !*v) return -1;
+        return parse_cpu_iq3_fast_vbmi_env(v) ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cpu_iq3_fast_vbmi;
+#else
+    return false;
+#endif
 }
 
 void cpu_iq3_fast_vbmi_override(int mode) noexcept {
