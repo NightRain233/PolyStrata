@@ -716,14 +716,16 @@ bool q6n8_wide_head_flag_on() noexcept {
     const int ov = g_override_q6n8_wide_head.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().q6n8_wide_head;
 }
 
 bool q6n8_wide_head_r256_flag_on() noexcept {
     const int ov = g_override_q6n8_wide_head_r256.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD_R256");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().q6n8_wide_head_r256;
 }
 }  // namespace metal_detail
 

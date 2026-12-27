@@ -388,12 +388,88 @@ ParityReport run_parity_suite(g::Stream s, std::mt19937& rng, bool is_a10) {
     std::printf("Part 1: Apple10 Q8_0 Metal 4 MPP QSA Parity & Guard Suite\n");
     std::printf("====================================================================\n");
 
-    // 1. Default-OFF & 0-byte allocation checks
+    // 1. Tier-aware default, autotune=0 rollback, synthetic topo matrix & 0-byte allocation checks
     p::metal_qsa_a10_q8_mpp_set_override(-1);
     const size_t init_alloc_b = g::metal::current_allocated_bytes();
-    if (!std::getenv("STRATA_METAL_QSA_A10_Q8_MPP")) {
+    const bool has_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
+    const int env_q8 = md::parse_optional_bool_env("STRATA_METAL_QSA_A10_Q8_MPP");
+    const bool want_flag =
+        (env_q8 >= 0) ? (env_q8 != 0) : md::metal_tier_defaults_now().qsa_a10_q8_mpp;
+    expect(md::qsa_a10_q8_mpp_flag_on() == want_flag,
+           "STRATA_METAL_QSA_A10_Q8_MPP flag must match explicit env or metal_tier_defaults_now().qsa_a10_q8_mpp");
+
+    // Disabled via override(0) must always fail closed and allocate 0 GPU bytes.
+    {
+        p::metal_qsa_a10_q8_mpp_set_override(0);
+        expect(!md::qsa_a10_q8_mpp_flag_on(), "override=0 must clear flag");
+        expect(!p::metal_qsa_a10_q8_mpp_enabled(), "override=0 must disable enabled()");
+        p::q4_qsa_a10_q8_mpp_warm_pipelines();
+        md::QsaA10Q8SeqsDevDesc dummy_desc{};
+        expect(!p::q4_qsa_a10_attend_seqs_q8_mpp_try(
+                   nullptr, &dummy_desc, 1, false, nullptr, 16, nullptr,
+                   nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                   kDim, 16, 2, 1.0f / std::sqrt(float(kDim)), s),
+               "override=0: host try must fail closed");
+        expect(g::metal::current_allocated_bytes() == init_alloc_b,
+               "override=0: must allocate 0 GPU bytes");
+        p::metal_qsa_a10_q8_mpp_set_override(-1);
+    }
+
+    if (env_q8 < 0) {
+        struct ScopedTopoOverride {
+            ~ScopedTopoOverride() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+            }
+        } topo_guard;
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        // autotune=0 on active host must roll back to OFF with 0 GPU bytes allocated.
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::qsa_a10_q8_mpp_flag_on(), "autotune=0 must roll flag back to OFF");
+        expect(!p::metal_qsa_a10_q8_mpp_enabled(), "autotune=0 must disable enabled()");
+        p::q4_qsa_a10_q8_mpp_warm_pipelines();
+        md::QsaA10Q8SeqsDevDesc dummy_desc{};
+        expect(!p::q4_qsa_a10_attend_seqs_q8_mpp_try(
+                   nullptr, &dummy_desc, 1, false, nullptr, 16, nullptr,
+                   nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                   kDim, 16, 2, 1.0f / std::sqrt(float(kDim)), s),
+               "autotune=0: host try must fail closed");
+        expect(g::metal::current_allocated_bytes() == init_alloc_b,
+               "autotune=0: must allocate 0 GPU bytes");
+
+        // Synthetic tier matrix: Ultra+autotune=1 ON; Ultra+autotune=0 and all non-Ultra tiers OFF.
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::qsa_a10_q8_mpp_flag_on(), "apple10-ultra-96g+ autotune=1 must enable flag");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::qsa_a10_q8_mpp_flag_on(), "apple10-ultra-96g+ autotune=0 must roll flag back to OFF");
+        expect(!p::metal_qsa_a10_q8_mpp_enabled(), "apple10-ultra-96g+ autotune=0 must disable enabled()");
+
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::qsa_a10_q8_mpp_flag_on(), "non-Ultra tier must keep qsa_a10_q8_mpp flag OFF");
+            expect(!p::metal_qsa_a10_q8_mpp_enabled(), "non-Ultra tier must keep qsa_a10_q8_mpp disabled");
+        }
+    }
+
+    if (!want_flag) {
         expect(!p::metal_qsa_a10_q8_mpp_enabled(),
-               "STRATA_METAL_QSA_A10_Q8_MPP must default strictly OFF (0)");
+               "STRATA_METAL_QSA_A10_Q8_MPP must be OFF when flag is OFF");
         p::q4_qsa_a10_q8_mpp_warm_pipelines();
         md::QsaA10Q8SeqsDevDesc dummy_desc{};
         expect(!p::q4_qsa_a10_attend_seqs_q8_mpp_try(
@@ -403,6 +479,11 @@ ParityReport run_parity_suite(g::Stream s, std::mt19937& rng, bool is_a10) {
                "Default-OFF: host try must fail closed");
         expect(g::metal::current_allocated_bytes() == init_alloc_b,
                "Default-OFF: must allocate 0 GPU bytes");
+    } else if (is_a10 && has_m4 && g::metal::optimize()) {
+        expect(p::metal_qsa_a10_q8_mpp_enabled(),
+               "Apple10 Metal4Mpp with active flag must enable qsa_a10_q8_mpp");
+        expect(g::metal::current_allocated_bytes() == init_alloc_b,
+               "Pipeline probe must allocate 0 GPU buffer bytes");
     }
 
     if (!is_a10 || md::mm_backend() != md::MmBackend::Metal4Mpp) {

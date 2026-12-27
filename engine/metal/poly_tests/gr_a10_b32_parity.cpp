@@ -920,6 +920,7 @@ int test_devlo_policy_gates(bool is_a10, bool has_m4) {
         const md::MetalHwTopo max_40c_64g = make_topo(true, 17, 40, 64);
         const md::MetalHwTopo ultra_256g = make_topo(true, 17, 64, 256);
         const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo a11_256g = make_topo(true, 18, 64, 256);
 
         // Keep stock B32 override(0) during synthetic warm checks so stock un-warmed capture test stays intact.
         p::metal_gr_a10_b32_set_override(0);
@@ -935,14 +936,24 @@ int test_devlo_policy_gates(bool is_a10, bool has_m4) {
                "apple10-64g+ autotune=0 warm must allocate 0 devlo bytes");
 
         md::set_metal_autotune_override_for_test(1);
-        md::set_hw_topo_override_for_test(&max_40c_64g);
-        expect(!md::gr_a10_b32_devlo_flag_on(), "apple10-base-64g+ must keep DEVLO OFF by default");
-
         md::set_hw_topo_override_for_test(&ultra_256g);
-        expect(!md::gr_a10_b32_devlo_flag_on(), "apple10-ultra-96g+ must keep DEVLO OFF by default");
+        expect(md::gr_a10_b32_devlo_flag_on(), "apple10-ultra-96g+ with autotune=1 must enable DEVLO by default");
+
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gr_a10_b32_devlo_flag_on(), "apple10-ultra-96g+ with autotune=0 must roll DEVLO back to OFF");
+        p::warm_gr_a10_b32_pipelines();
+        expect(p::metal_gr_a10_b32_devlo_scratch_allocated_bytes() == 0,
+               "apple10-ultra-96g+ autotune=0 warm must allocate 0 devlo bytes");
+
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&max_40c_64g);
+        expect(!md::gr_a10_b32_devlo_flag_on(), "apple10-base-64g+ (40c 64G) must keep DEVLO OFF by default");
 
         md::set_hw_topo_override_for_test(&m4_16g);
         expect(!md::gr_a10_b32_devlo_flag_on(), "apple9-m4-16g must keep DEVLO OFF by default");
+
+        md::set_hw_topo_override_for_test(&a11_256g);
+        expect(!md::gr_a10_b32_devlo_flag_on(), "Apple11 must keep DEVLO OFF by default");
 
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);

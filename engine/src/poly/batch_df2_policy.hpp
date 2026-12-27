@@ -32,4 +32,19 @@ inline size_t batch_df2_min_decode_seqs(int prefill_seq, bool allow_in_prefill,
     return (prefill_seq >= 0 && allow_in_prefill && allow_single_in_prefill) ? 1u : 2u;
 }
 
+/// Maximum combined rows supported by batch mini-tree verification.
+inline constexpr int kBatchMiniTreeMaxRows = 24;
+
+/// Whether batch mini-tree speculation can fit a full tree_m-node tree per active sequence
+/// inside the mini-tree row budget (min(r_cap, 24)) without truncating trees into short linear
+/// chains or starving high-concurrency linear batching (e.g. C=8/16 when r_cap > 24).
+inline bool batch_mini_tree_can_try(bool tree_mode, int tree_m, size_t n_draft_seqs,
+                                    size_t n_act, int r_cap) noexcept {
+    if (!tree_mode || tree_m < 4 || tree_m > 6 || n_draft_seqs == 0 || n_act < 2 || n_act > 16) {
+        return false;
+    }
+    const int tree_r_cap = (r_cap < kBatchMiniTreeMaxRows) ? r_cap : kBatchMiniTreeMaxRows;
+    return tree_r_cap >= static_cast<int>(n_act) * tree_m;
+}
+
 }  // namespace strata::poly

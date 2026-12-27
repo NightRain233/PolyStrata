@@ -240,15 +240,85 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
     };
 
     const int env_b64 = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_B64");
-    const bool expect_on = (env_b64 == 1);
+    const bool expect_on =
+        (env_b64 >= 0) ? (env_b64 != 0) : md::metal_tier_defaults_now().dense_a10_b64;
     expect(md::dense_a10_b64_flag_on() == expect_on,
-           "default flag must be OFF unless STRATA_METAL_DENSE_A10_B64=1");
+           "default flag must match explicit env or metal_tier_defaults_now().dense_a10_b64");
+    if (env_b64 < 0) {
+        struct ScopedTopoOverride {
+            ~ScopedTopoOverride() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+            }
+        } topo_guard;
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        // autotune=0 on active host must roll back to OFF with 0 pipelines and 0 bytes.
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::dense_a10_b64_flag_on(), "autotune=0 must roll flag back to OFF");
+        expect(!p::metal_dense_a10_b64_enabled(), "autotune=0 must disable enabled()");
+        p::warm_dense_a10_b64_pipelines();
+        expect(!md::dense_a10_b64_pipelines_probed(), "autotune=0 warm must compile 0 pipelines");
+        expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "autotune=0 warm must allocate 0 bytes");
+
+        // Synthetic tier matrix: Ultra+autotune=1 ON (flag_on only, keeping pipelines/scratch cold);
+        // Ultra+autotune=0 and all non-Ultra tiers strictly OFF with 0 pipelines and 0 bytes.
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::dense_a10_b64_flag_on(), "apple10-ultra-96g+ autotune=1 must enable flag");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::dense_a10_b64_flag_on(), "apple10-ultra-96g+ autotune=0 must roll flag back to OFF");
+        expect(!p::metal_dense_a10_b64_enabled(), "apple10-ultra-96g+ autotune=0 must disable enabled()");
+        p::warm_dense_a10_b64_pipelines();
+        expect(!md::dense_a10_b64_pipelines_probed(), "Ultra autotune=0 warm must compile 0 pipelines");
+        expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "Ultra autotune=0 warm must allocate 0 bytes");
+
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::dense_a10_b64_flag_on(), "non-Ultra tier must keep dense_a10_b64 flag OFF");
+            expect(!p::metal_dense_a10_b64_enabled(), "non-Ultra tier must keep dense_a10_b64 disabled");
+            p::warm_dense_a10_b64_pipelines();
+            expect(!md::dense_a10_b64_pipelines_probed(), "non-Ultra warm must compile 0 pipelines");
+            expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "non-Ultra warm must allocate 0 bytes");
+        }
+    }
     if (!expect_on) {
         expect(!p::metal_dense_a10_b64_enabled(), "enabled() must be false when default OFF");
         p::warm_dense_a10_b64_pipelines();
         expect(!md::dense_a10_b64_pipelines_probed(), "default OFF warm must compile 0 pipelines");
         expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "default OFF warm must allocate 0 bytes");
     }
+
+    // Engine decode row-range guard: strictly [17, 64] so R in [65, 256] stays on wider-batch INT8/MPP.
+    static_assert(!p::metal_dense_a10_b64_decode_rows_ok(16));
+    static_assert(p::metal_dense_a10_b64_decode_rows_ok(17));
+    static_assert(p::metal_dense_a10_b64_decode_rows_ok(64));
+    static_assert(!p::metal_dense_a10_b64_decode_rows_ok(65));
+    static_assert(!p::metal_dense_a10_b64_decode_rows_ok(256));
+    expect(!p::metal_dense_a10_b64_decode_rows_ok(-1), "decode_rows_ok(-1) must be false");
+    expect(!p::metal_dense_a10_b64_decode_rows_ok(0), "decode_rows_ok(0) must be false");
+    expect(!p::metal_dense_a10_b64_decode_rows_ok(16), "decode_rows_ok(16) must be false");
+    expect(p::metal_dense_a10_b64_decode_rows_ok(17), "decode_rows_ok(17) must be true");
+    expect(p::metal_dense_a10_b64_decode_rows_ok(32), "decode_rows_ok(32) must be true");
+    expect(p::metal_dense_a10_b64_decode_rows_ok(64), "decode_rows_ok(64) must be true");
+    expect(!p::metal_dense_a10_b64_decode_rows_ok(65), "decode_rows_ok(65) must be false");
+    expect(!p::metal_dense_a10_b64_decode_rows_ok(128), "decode_rows_ok(128) must be false");
+    expect(!p::metal_dense_a10_b64_decode_rows_ok(256), "decode_rows_ok(256) must be false");
+    expect(!p::metal_dense_a10_b64_decode_rows_ok(257), "decode_rows_ok(257) must be false");
 
     // Explicit override(0) always OFF with 0 allocations / 0 probes.
     {

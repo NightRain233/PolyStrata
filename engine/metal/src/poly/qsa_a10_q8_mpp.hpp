@@ -16,8 +16,9 @@ namespace metal_detail {
 struct QsaA10Q8SeqsDevDesc;
 }  // namespace metal_detail
 
-/// Opt-in Apple10 Metal 4 matmul2d FP16 MPP Q8_0 multi-seq QSA attend toggle
-/// (STRATA_METAL_QSA_A10_Q8_MPP, default OFF / 0; requires Apple10 Metal4Mpp && optimize()).
+/// Tier-aware Apple10 Metal 4 matmul2d FP16 MPP Q8_0 multi-seq QSA attend toggle
+/// (STRATA_METAL_QSA_A10_Q8_MPP; default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1,
+/// OFF on all other tiers; requires Apple10 Metal4Mpp && optimize()).
 bool metal_qsa_a10_q8_mpp_enabled() noexcept;
 void metal_qsa_a10_q8_mpp_set_override(int v) noexcept;
 
@@ -78,6 +79,9 @@ static_assert(sizeof(QsaA10Q8SeqsGroupDesc) == 80, "QsaA10Q8SeqsGroupDesc size m
 
 /// Read MSL source for qsa_a10_q8_mpp.metal (for runtime dispatch and compile-checks).
 const std::string& qsa_a10_q8_mpp_source();
+
+/// Pure env/override/tier-default check for STRATA_METAL_QSA_A10_Q8_MPP (for policy tests on all Macs).
+bool qsa_a10_q8_mpp_flag_on() noexcept;
 
 /// Lazily compiles the device-half-Q TM=16 NK=32 SG=8 Metal 4 MPP Q8_0 library (0 B GPU alloc).
 bool qsa_a10_q8_mpp_qdev_ready() noexcept;

@@ -105,7 +105,10 @@ struct ResetOverrides {
         md::df2_kv_fp16_set_override(-1);
         md::df2_attn_mpp_set_override(-1);
         md::df2_select_fast_set_override(-1);
+        md::df2_head_q6k_n8_wide_set_override(-1);
         p::metal_df2_batch_m32_nosk_set_override(-1);
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
     }
 };
 
@@ -138,6 +141,10 @@ int test_policy_and_zero_vram(bool is_a10) {
     if (!std::getenv("STRATA_POLY_DF2_KV_FP16")) {
         expect(md::df2_kv_fp16_enabled() == td.df2_kv_fp16, "DF2_KV_FP16 default must match tier default");
     }
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") < 0) {
+        expect(md::df2_head_q6k_n8_wide_flag_on() == td.df2_head_q6k_n8_wide,
+               "DF2_HEAD_Q6K_N8_WIDE default must match tier default");
+    }
     md::set_metal_autotune_override_for_test(0);
     if (!std::getenv("STRATA_METAL_DF2_A10")) {
         expect(!md::df2_a10_enabled(), "DF2_A10 autotune=0 must roll back to OFF");
@@ -146,7 +153,61 @@ int test_policy_and_zero_vram(bool is_a10) {
     if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) expect(md::df2_q8_v2_mode() == 0, "DF2_Q8_V2 autotune=0 OFF");
     if (!std::getenv("STRATA_METAL_DF2_CONV_VEC")) expect(!md::df2_conv_vec_enabled(), "DF2_CONV_VEC autotune=0 OFF");
     if (!std::getenv("STRATA_POLY_DF2_KV_FP16")) expect(!md::df2_kv_fp16_enabled(), "DF2_KV_FP16 autotune=0 OFF");
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") < 0) {
+        expect(!md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE autotune=0 OFF");
+    }
     md::set_metal_autotune_override_for_test(-1);
+
+    // Synthetic hw_topo tier policy checks for DF2_HEAD_Q6K_N8_WIDE when env is unset.
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::df2_head_q6k_n8_wide_flag_on(), "apple10-ultra-96g+ autotune=1 must enable DF2_HEAD_Q6K_N8_WIDE");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_head_q6k_n8_wide_flag_on(), "apple10-ultra-96g+ autotune=0 must disable DF2_HEAD_Q6K_N8_WIDE");
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::df2_head_q6k_n8_wide_flag_on(), "non-Ultra tier must keep DF2_HEAD_Q6K_N8_WIDE OFF");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+    }
+
+    md::df2_head_q6k_n8_wide_set_override(1);
+    expect(md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE override=1 must enable flag");
+    expect(md::df2_head_q6k_n8_wide_enabled(), "DF2_HEAD_Q6K_N8_WIDE override=1 + optimize=true must enable");
+    {
+        const bool prev_opt = g::metal::optimize();
+        g::metal::set_optimize(false);
+        expect(md::df2_head_q6k_n8_wide_flag_on(),
+               "DF2_HEAD_Q6K_N8_WIDE flag_on() must stay pure under optimize=false");
+        expect(!md::df2_head_q6k_n8_wide_enabled(),
+               "optimize=false must disable DF2_HEAD_Q6K_N8_WIDE runtime gate");
+        g::metal::set_optimize(prev_opt);
+    }
+    md::df2_head_q6k_n8_wide_set_override(2);
+    expect(!md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE invalid override=2 must disable");
+    expect(!md::df2_head_q6k_n8_wide_enabled(), "DF2_HEAD_Q6K_N8_WIDE invalid override=2 must disable runtime gate");
+    md::df2_head_q6k_n8_wide_set_override(0);
+    expect(!md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE override=0 must disable");
+    expect(!md::df2_head_q6k_n8_wide_enabled(), "DF2_HEAD_Q6K_N8_WIDE override=0 must disable runtime gate");
+    md::df2_head_q6k_n8_wide_set_override(-1);
 
     // Cross-chip toggle checks
     md::df2_conv_vec_set_override(1);

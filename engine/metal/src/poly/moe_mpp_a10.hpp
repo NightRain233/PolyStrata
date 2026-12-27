@@ -38,9 +38,10 @@ bool metal_moe_mpp_a10_q3_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_PREFILL_A10_MOE_Q3 (-1 = env/default, 0 = off, 1 = on).
 void metal_moe_mpp_a10_set_q3_override(int v) noexcept;
 
-/// Opt-in Apple10 mode=2 FP16 GU 2-SG 4 KiB TN=16 + zero-VRAM indirect dispatch under STRATA_METAL_MOE_GU_F16_TN16=1.
-/// Strictly Default-OFF; flag-first short-circuits with 0 PSO compiles when OFF, and fails closed on
-/// non-Metal4Mpp, non-Apple10, mode=0/1, or pipeline unavailability.
+/// Tier-aware Apple10 mode=2 FP16 GU 2-SG 4 KiB TN=16 + zero-VRAM indirect dispatch under
+/// STRATA_METAL_MOE_GU_F16_TN16 (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1;
+/// OFF on all other tiers). Flag-first short-circuits with 0 PSO compiles when OFF, and fails closed
+/// on non-Metal4Mpp, non-Apple10, mode=0/1, or pipeline unavailability.
 bool metal_moe_gu_f16_tn16_enabled() noexcept;
 
 /// Eligibility check for (gu_type, d_type, n_expert, n_embd, n_ff) under current gate state.

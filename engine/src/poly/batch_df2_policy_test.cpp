@@ -85,6 +85,58 @@ void test_min_decode_seqs_truth_table() {
     CHECK(batch_df2_min_decode_seqs(7, false, true) == 2u);
 }
 
+void test_batch_mini_tree_can_try() {
+    using strata::poly::batch_mini_tree_can_try;
+    using strata::poly::kBatchMiniTreeMaxRows;
+
+    static_assert(kBatchMiniTreeMaxRows == 24);
+
+    // Disabled tree_mode or empty draft_seqs -> always false.
+    CHECK(!batch_mini_tree_can_try(false, 4, 4, 4, 24));
+    CHECK(!batch_mini_tree_can_try(false, 4, 4, 4, 256));
+    CHECK(!batch_mini_tree_can_try(true, 4, 0, 4, 24));
+    CHECK(!batch_mini_tree_can_try(true, 4, 0, 2, 64));
+
+    // tree_m outside [4, 6] -> always false.
+    CHECK(!batch_mini_tree_can_try(true, 0, 2, 2, 24));
+    CHECK(!batch_mini_tree_can_try(true, 3, 2, 2, 24));
+    CHECK(!batch_mini_tree_can_try(true, 7, 2, 2, 256));
+
+    // n_act boundaries with tree_m = 4:
+    // n_act = 1 -> false; n_act = 2..6 -> true (preserves C=2..6); n_act = 7..16 -> false (stops C=8/16 starvation).
+    for (int r_cap : {24, 64, 256}) {
+        CHECK(!batch_mini_tree_can_try(true, 4, 1, 1, r_cap));
+        for (size_t n_act = 2; n_act <= 6; ++n_act) {
+            CHECK(batch_mini_tree_can_try(true, 4, n_act, n_act, r_cap));
+            CHECK(batch_mini_tree_can_try(true, 4, 1, n_act, r_cap));
+        }
+        for (size_t n_act = 7; n_act <= 16; ++n_act) {
+            CHECK(!batch_mini_tree_can_try(true, 4, n_act, n_act, r_cap));
+        }
+        CHECK(!batch_mini_tree_can_try(true, 4, 17, 17, r_cap));
+    }
+
+    // tree_m = 5: n_act <= 4 fits (20 <= 24), n_act >= 5 overflows (25 > 24).
+    CHECK(batch_mini_tree_can_try(true, 5, 4, 4, 24));
+    CHECK(batch_mini_tree_can_try(true, 5, 4, 4, 64));
+    CHECK(!batch_mini_tree_can_try(true, 5, 5, 5, 24));
+    CHECK(!batch_mini_tree_can_try(true, 5, 5, 5, 256));
+
+    // tree_m = 6: n_act <= 4 fits (24 <= 24), n_act >= 5 overflows (30 > 24).
+    CHECK(batch_mini_tree_can_try(true, 6, 4, 4, 24));
+    CHECK(batch_mini_tree_can_try(true, 6, 4, 4, 256));
+    CHECK(!batch_mini_tree_can_try(true, 6, 5, 5, 24));
+    CHECK(!batch_mini_tree_can_try(true, 6, 5, 5, 64));
+
+    // Tight r_cap below kBatchMiniTreeMaxRows (24) and non-positive caps.
+    CHECK(batch_mini_tree_can_try(true, 4, 4, 4, 16));
+    CHECK(!batch_mini_tree_can_try(true, 4, 4, 4, 15));
+    CHECK(batch_mini_tree_can_try(true, 4, 2, 2, 8));
+    CHECK(!batch_mini_tree_can_try(true, 4, 2, 2, 7));
+    CHECK(!batch_mini_tree_can_try(true, 4, 2, 2, 0));
+    CHECK(!batch_mini_tree_can_try(true, 4, 2, 2, -1));
+}
+
 void test_single_lane_allocator_and_models() {
     using strata::poly::BatchBudgetAllocator;
     using strata::poly::BatchDraftCapTracker;
@@ -379,6 +431,7 @@ void test_empirical_mode_policy_and_transitions() {
 int main() {
     test_env_truthy();
     test_min_decode_seqs_truth_table();
+    test_batch_mini_tree_can_try();
     test_single_lane_allocator_and_models();
     test_n_act_transitions_and_nd_tracker();
     test_empirical_mode_policy_and_transitions();

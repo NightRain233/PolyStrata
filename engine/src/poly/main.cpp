@@ -6987,8 +6987,8 @@ int serve(Session& ss) {
                         ts.branch_slot[u] = (int8_t) -1;
                     }
                 };
-                bool can_try_trees = tree_mode && tree_m >= 4 && tree_m <= 6 && !draft_seqs.empty() &&
-                                     n_act >= 2 && n_act <= 16 && std::min(r_cap, 24) >= (int) n_act;
+                bool can_try_trees = strata::poly::batch_mini_tree_can_try(
+                    tree_mode, tree_m, draft_seqs.size(), n_act, r_cap);
                 if (can_try_trees) {
                     for (size_t i = 0; i < n_act; ++i) {
                         const Slot& sl = slots[which[i]];
@@ -7102,7 +7102,7 @@ int serve(Session& ss) {
                 bool have_adapt_plan = false;
                 int adapt_plan_total_rows = 0;
                 if (use_trees) {
-                    const int tree_r_cap = std::min(r_cap, 24);
+                    const int tree_r_cap = std::min(r_cap, strata::poly::kBatchMiniTreeMaxRows);
                     win_counts.assign(n_act, 1);
                     int total_w = 0;
                     for (size_t i = 0; i < n_act; ++i) {

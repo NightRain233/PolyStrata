@@ -81,6 +81,14 @@ bool df2_ring_cow_flag_on() noexcept {
     return metal_tier_defaults_now().df2_ring_cow;
 }
 
+bool df2_large_m_sk_flag_on() noexcept {
+    const int ov = g_override_df2_large_m_sk.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    static const int env = parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().df2_large_m_sk;
+}
+
 }  // namespace metal_detail
 
 namespace {
@@ -97,13 +105,6 @@ bool df2_large_m_flag_on() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().df2_large_m;
-}
-
-bool df2_large_m_sk_flag_on() noexcept {
-    const int ov = g_override_df2_large_m_sk.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov == 1;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK") == 1);
-    return env_on;
 }
 
 bool df2_large_m_hw_capable() noexcept {
@@ -1974,7 +1975,7 @@ bool metal_df2_large_m_enabled() noexcept {
 }
 
 bool metal_df2_large_m_sk_enabled() noexcept {
-    if (!df2_large_m_sk_flag_on()) return false;
+    if (!metal_detail::df2_large_m_sk_flag_on()) return false;
     if (!metal_df2_large_m_enabled()) return false;
     return metal_df2_large_m_sk_ready();
 }

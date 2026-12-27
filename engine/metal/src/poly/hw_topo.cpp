@@ -505,6 +505,15 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_attn_1pass = true;
     d.df2_ring_cow = true;
     d.moe_a10_b64_indirect = true;
+    d.q6n8_wide_head = true;
+    d.q6n8_wide_head_r256 = true;
+    d.df2_head_q6k_n8_wide = true;
+    d.moe_gu_f16_tn16 = true;
+    d.dense_a10_b64 = true;
+    d.gr_a10_b32_devlo = true;
+    d.qsa_a10_q8_mpp = true;
+    d.df2_large_m_sk = true;
+    d.df2_topk_vec4 = true;
 }
 
 }  // namespace

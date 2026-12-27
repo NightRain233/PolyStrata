@@ -39,7 +39,7 @@ bool q8_mpp_flag_on() noexcept {
     if (ov >= 0) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_Q8_MPP");
     if (env >= 0) return env != 0;
-    return false;
+    return metal_detail::metal_tier_defaults_now().qsa_a10_q8_mpp;
 }
 
 bool q8_mpp_hw_capable() noexcept {
@@ -525,6 +525,10 @@ bool qsa_a10_attend_seqs_dev_q8_mpp_qdev_raw(const float* q, void* q_h_buf, size
                             /*kv_refs_unique=*/false, rows, use_cow, sel_ids, sel_cap, sel_count,
                             qg, out_xh, out_f32, q8_out, part_buf, part_floats,
                             dim, n_head, n_kv, scale, stream, force_splits, merge_v2);
+}
+
+bool qsa_a10_q8_mpp_flag_on() noexcept {
+    return q8_mpp_flag_on();
 }
 
 }  // namespace metal_detail

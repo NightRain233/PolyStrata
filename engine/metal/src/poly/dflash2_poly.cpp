@@ -539,9 +539,20 @@ bool df2_head_tile_q6k_n8_enabled() noexcept {
     return metal_detail::metal_tier_defaults_now().df2_head_tile_q6k_n8;
 }
 
-// Opt-in wide-row planar Q6_K_N8 dispatch for registered full-vocab draft heads (default OFF).
-bool df2_head_q6k_n8_wide_enabled() noexcept {
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") == 1;
+std::atomic<int> g_override_df2_head_q6k_n8_wide{-1};
+
+// Tier-aware wide-row planar Q6_K_N8 dispatch for registered full-vocab draft heads
+// (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1; OFF on all other tiers).
+bool df2_head_q6k_n8_wide_flag_on_impl() noexcept {
+    const int ov = g_override_df2_head_q6k_n8_wide.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_head_q6k_n8_wide;
+}
+
+bool df2_head_q6k_n8_wide_enabled_impl() noexcept {
+    return gpu::metal::optimize() && df2_head_q6k_n8_wide_flag_on_impl();
 }
 
 bool df2_a10_solo_head_enabled() noexcept {
@@ -623,8 +634,9 @@ bool df2_select_fast_enabled_impl() noexcept {
 bool df2_topk_vec4_enabled_impl() noexcept {
     const int ov = g_override_df2_topk_vec4.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4") == 1);
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_topk_vec4;
 }
 
 void launch_df2_topk_impl(const float* logits, int64_t n_dvocab, int64_t lcols, int stride_arg,
@@ -3703,7 +3715,7 @@ struct DFlash2Drafter::Impl {
         }
         const int64_t need_logits_cols = (this->logits_cols > 0) ? this->logits_cols : std::max<int64_t>(n_dvocab, 1);
         const bool want_xh = df2_a10_enabled_impl() || poly::metal_dense_a10_enabled() || head_tile_q6k_n8 ||
-                             (df2_head_q6k_n8_wide_enabled() && poly::metal_planar_pack_a10_available());
+                             (df2_head_q6k_n8_wide_enabled_impl() && poly::metal_planar_pack_a10_available());
         const size_t N = size_t(cfg.hidden_size);
         const size_t I = size_t(cfg.intermediate_size);
         const size_t HQ = size_t(cfg.num_heads) * size_t(kHd);
@@ -9739,7 +9751,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             };
             bool use_planar_n8_wide_head = false;
             if (!head_tile_q6k_n8 && !head_indexed && head_type == 14u &&
-                df2_head_q6k_n8_wide_enabled() &&
+                df2_head_q6k_n8_wide_enabled_impl() &&
                 poly::metal_planar_pack_a10_available() &&
                 poly::metal_planar_pack_registry_active() &&
                 head_w != nullptr && (reinterpret_cast<uintptr_t>(head_w) & 15ULL) == 0ULL &&
@@ -10009,7 +10021,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.head_pad_rows = head_pad_rows;
             key.planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
             key.head_q6k_n8_reg = head_is_planar_q6k_live();
-            key.df2_head_n8_wide = df2_head_q6k_n8_wide_enabled();
+            key.df2_head_n8_wide = df2_head_q6k_n8_wide_enabled_impl();
             key.n_dvocab = n_dvocab;
             key.embed_kind = static_cast<int>(embed_kind);
             key.kv_fp16 = kv_fp16;
@@ -11236,6 +11248,18 @@ const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int 
     a.n[6] = n6;
     a.n[7] = n7;
     return df2_select_tree16_kernel_name_impl(codebook_q4, a);
+}
+
+bool df2_head_q6k_n8_wide_flag_on() noexcept {
+    return df2_head_q6k_n8_wide_flag_on_impl();
+}
+
+bool df2_head_q6k_n8_wide_enabled() noexcept {
+    return df2_head_q6k_n8_wide_enabled_impl();
+}
+
+void df2_head_q6k_n8_wide_set_override(int v) noexcept {
+    g_override_df2_head_q6k_n8_wide.store(v, std::memory_order_relaxed);
 }
 
 bool df2_topk_vec4_enabled() noexcept {

@@ -194,6 +194,11 @@ bool df2_attn_1pass_flag_on() noexcept;
 /// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_DF2_RING_COW=0/1 always wins.
 bool df2_ring_cow_flag_on() noexcept;
 
+/// Flag helper for STRATA_METAL_DF2_LARGE_M_SK (override > explicit env > metal_tier_defaults_now().df2_large_m_sk):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_DF2_LARGE_M_SK=0/1 always wins.
+bool df2_large_m_sk_flag_on() noexcept;
+
 }  // namespace metal_detail
 
 }  // namespace strata::poly

@@ -763,8 +763,12 @@ int test_q6_n8_tm64_parity(g::Stream stream) {
         OverrideGuard() {
             p::metal_step_r64_set_override(1);
             p::metal_step_r256_set_override(0);
+            p::metal_q6n8_wide_head_set_override(0);
+            p::metal_q6n8_wide_head_r256_set_override(0);
         }
         ~OverrideGuard() {
+            p::metal_q6n8_wide_head_r256_set_override(-1);
+            p::metal_q6n8_wide_head_set_override(-1);
             p::metal_step_r256_set_override(-1);
             p::metal_step_r64_set_override(-1);
         }
@@ -915,8 +919,12 @@ int test_q6_n8_tm64_gy_parity(g::Stream stream) {
         OverrideGuard() {
             p::metal_step_r64_set_override(0);
             p::metal_step_r256_set_override(1);
+            p::metal_q6n8_wide_head_set_override(0);
+            p::metal_q6n8_wide_head_r256_set_override(0);
         }
         ~OverrideGuard() {
+            p::metal_q6n8_wide_head_r256_set_override(-1);
+            p::metal_q6n8_wide_head_set_override(-1);
             p::metal_step_r256_set_override(-1);
             p::metal_step_r64_set_override(-1);
         }
@@ -1136,13 +1144,14 @@ int test_q6_n8_tm64_gy_parity(g::Stream stream) {
 
 int test_q6_n8_wide_head_parity(g::Stream stream) {
     int bad = 0;
-    // Unconditional default-OFF policy check (runs on all Macs including non-Apple10).
-    if (p::metal_detail::q6n8_wide_head_flag_on()) {
-        const char* env = std::getenv("STRATA_METAL_Q6N8_WIDE_HEAD");
-        if (!env || std::strcmp(env, "1") != 0) {
-            std::printf("FAIL q6_n8_wide_head default flag must be OFF when unset/non-1\n");
-            ++bad;
-        }
+    // Unconditional tier-aware policy check (runs on all Macs including non-Apple10).
+    p::metal_q6n8_wide_head_set_override(-1);
+    const int env_wh = p::metal_detail::parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD");
+    const bool expect_wh =
+        (env_wh >= 0) ? (env_wh != 0) : p::metal_detail::metal_tier_defaults_now().q6n8_wide_head;
+    if (p::metal_detail::q6n8_wide_head_flag_on() != expect_wh) {
+        std::printf("FAIL q6_n8_wide_head default flag must match env or metal_tier_defaults_now().q6n8_wide_head\n");
+        ++bad;
     }
     if (!p::metal_planar_pack_a10_available() ||
         p::metal_detail::hw_topo().host_ram_bytes < (uint64_t(96) << 30)) {
@@ -1359,16 +1368,67 @@ int test_q6_n8_wide_head_r256_parity(g::Stream stream) {
         }
     };
 
-    // Unconditional policy checks (run on all Macs, including non-Apple10 M1-M4).
-    const bool expect_wh = (p::metal_detail::parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD") == 1);
-    const bool expect_r256 = (p::metal_detail::parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD_R256") == 1);
+    // Unconditional tier-aware policy checks (run on all Macs, including non-Apple10 M1-M4).
+    const int env_wh = p::metal_detail::parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD");
+    const int env_r256 = p::metal_detail::parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD_R256");
+    const auto td = p::metal_detail::metal_tier_defaults_now();
+    const bool expect_wh = (env_wh >= 0) ? (env_wh != 0) : td.q6n8_wide_head;
+    const bool expect_r256 = (env_r256 >= 0) ? (env_r256 != 0) : td.q6n8_wide_head_r256;
     p::metal_q6n8_wide_head_set_override(-1);
     p::metal_q6n8_wide_head_r256_set_override(-1);
+    expect(p::metal_detail::q6n8_wide_head_flag_on() == expect_wh,
+           "default wide_head flag must match env or metal_tier_defaults_now().q6n8_wide_head");
     expect(p::metal_detail::q6n8_wide_head_r256_flag_on() == expect_r256,
-           "default R256 flag must be OFF unless STRATA_METAL_Q6N8_WIDE_HEAD_R256=1");
+           "default R256 flag must match env or metal_tier_defaults_now().q6n8_wide_head_r256");
     if (!expect_r256) {
         expect(!p::metal_q6n8_wide_head_r256_enabled(),
-               "metal_q6n8_wide_head_r256_enabled() must be OFF by default");
+               "metal_q6n8_wide_head_r256_enabled() must be OFF when flag is OFF");
+    }
+
+    // Synthetic hw_topo tier matrix checks when env vars are unset.
+    if (env_wh < 0 && env_r256 < 0) {
+        struct ScopedTopoOverride {
+            ~ScopedTopoOverride() {
+                p::metal_detail::set_hw_topo_override_for_test(nullptr);
+                p::metal_detail::set_metal_autotune_override_for_test(-1);
+            }
+        } topo_guard;
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            p::metal_detail::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        p::metal_detail::set_hw_topo_override_for_test(&ultra_256g);
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        expect(p::metal_detail::q6n8_wide_head_flag_on(),
+               "apple10-ultra-96g+ autotune=1 must enable wide_head flag");
+        expect(p::metal_detail::q6n8_wide_head_r256_flag_on(),
+               "apple10-ultra-96g+ autotune=1 must enable wide_head_r256 flag");
+
+        p::metal_detail::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_detail::q6n8_wide_head_flag_on(),
+               "apple10-ultra-96g+ autotune=0 must roll wide_head flag back to OFF");
+        expect(!p::metal_detail::q6n8_wide_head_r256_flag_on(),
+               "apple10-ultra-96g+ autotune=0 must roll wide_head_r256 flag back to OFF");
+
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            p::metal_detail::set_hw_topo_override_for_test(&t);
+            expect(!p::metal_detail::q6n8_wide_head_flag_on(),
+                   "non-Ultra tier must keep wide_head flag OFF");
+            expect(!p::metal_detail::q6n8_wide_head_r256_flag_on(),
+                   "non-Ultra tier must keep wide_head_r256 flag OFF");
+        }
     }
 
     // Override toggle 0/1/-1 and strict dependency on metal_q6n8_wide_head_enabled().

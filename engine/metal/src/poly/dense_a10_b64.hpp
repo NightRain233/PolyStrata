@@ -9,10 +9,17 @@
 
 namespace strata::poly {
 
-/// Opt-in gate (STRATA_METAL_DENSE_A10_B64, default 0). Returns true only when enabled AND
+/// Tier-aware opt-in gate (STRATA_METAL_DENSE_A10_B64; default ON on apple10-ultra-96g+
+/// under STRATA_METAL_AUTOTUNE=1, OFF on all other tiers). Returns true only when enabled AND
 /// running on Apple10 with Metal4Mpp, optimize(), !force_m3, and all 6 pipelines ready.
 /// When disabled or ineligible: allocates 0 bytes of scratch and compiles 0 pipelines.
 bool metal_dense_a10_b64_enabled() noexcept;
+
+/// Decode row range where dense_a10_b64 is preferred over wider-batch INT8/MPP dense paths.
+/// Direct kernel callers/tests still support n <= 256 via metal_dense_a10_b64_fits().
+inline constexpr bool metal_dense_a10_b64_decode_rows_ok(int n) noexcept {
+    return n >= 17 && n <= 64;
+}
 
 /// Test-only runtime override for STRATA_METAL_DENSE_A10_B64 (-1 = env default, 0 = off, 1 = on).
 void metal_dense_a10_b64_set_override(int v) noexcept;

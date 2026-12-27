@@ -165,11 +165,56 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(!p::metal_df2_ring_cow_enabled(), "DF2_RING_COW autotune=0 must roll back to OFF");
         md::set_metal_autotune_override_for_test(-1);
     }
-    if (!std::getenv("STRATA_METAL_DF2_LARGE_M_SK")) {
-        expect(!p::metal_df2_large_m_sk_enabled(), "DF2_LARGE_M_SK must default OFF");
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK") < 0) {
+        const bool expect_sk = p::metal_df2_large_m_enabled() && td.df2_large_m_sk;
+        expect(md::df2_large_m_sk_flag_on() == td.df2_large_m_sk,
+               "DF2_LARGE_M_SK flag default must match tier default");
+        expect(p::metal_df2_large_m_sk_enabled() == expect_sk,
+               "DF2_LARGE_M_SK default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_large_m_sk_flag_on(), "DF2_LARGE_M_SK flag autotune=0 must roll back to OFF");
+        expect(!p::metal_df2_large_m_sk_enabled(), "DF2_LARGE_M_SK autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
-    if (!std::getenv("STRATA_METAL_DF2_TOPK_VEC4")) {
-        expect(!md::df2_topk_vec4_enabled(), "DF2_TOPK_VEC4 must default OFF");
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4") < 0) {
+        expect(md::df2_topk_vec4_enabled() == td.df2_topk_vec4,
+               "DF2_TOPK_VEC4 default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_topk_vec4_enabled(), "DF2_TOPK_VEC4 autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK") < 0 &&
+        md::parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4") < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::df2_large_m_sk_flag_on(), "apple10-ultra-96g+ autotune=1 must enable DF2_LARGE_M_SK flag");
+        expect(md::df2_topk_vec4_enabled(), "apple10-ultra-96g+ autotune=1 must enable DF2_TOPK_VEC4");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_large_m_sk_flag_on(), "apple10-ultra-96g+ autotune=0 must disable DF2_LARGE_M_SK flag");
+        expect(!md::df2_topk_vec4_enabled(), "apple10-ultra-96g+ autotune=0 must disable DF2_TOPK_VEC4");
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::df2_large_m_sk_flag_on(), "non-Ultra tier must keep DF2_LARGE_M_SK flag OFF");
+            expect(!md::df2_topk_vec4_enabled(), "non-Ultra tier must keep DF2_TOPK_VEC4 OFF");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
     }
     md::df2_topk_vec4_set_override(1);
     expect(md::df2_topk_vec4_enabled(), "DF2_TOPK_VEC4 override=1 must enable");
@@ -2043,6 +2088,11 @@ int test_icb_graph_replay(g::Stream s, std::mt19937& rng) {
         Buffer d_xs(size_t(ncols) * sizeof(float));
 
         // Pre-convert weights BEFORE capture (identical to ensure_df2_large_m_cache!)
+        // Pin SK OFF so Subtest C preserves non-SK (df2_large_m_gemm_i8_128_64_4) ICB coverage on Ultra 0ENV.
+        struct ScopedSkOff {
+            ScopedSkOff() { p::metal_df2_large_m_sk_set_override(0); }
+            ~ScopedSkOff() { p::metal_df2_large_m_sk_set_override(-1); }
+        } sk_off_guard;
         p::metal_df2_large_m_set_override(1);
         for (int j = 0; j < n_mats; ++j) {
             if (!p::metal_df2_q8_to_i8_row(wq_p[j], wd_p[j], d_wi8[size_t(j)]->ptr, d_ws[size_t(j)]->as<float>(),
@@ -2446,6 +2496,11 @@ int test_large_m_gemm_parity(g::Stream s, std::mt19937& rng) {
             const std::vector<int> tiles = (ncols == 128 || ncols == 512)
                                                ? std::vector<int>{0, 1, 2, 3}
                                                : std::vector<int>{0};
+            // Pin SK OFF so tile_ov==0 preserves non-SK (e.g. df2_large_m_gemm_i8_128_64_4) coverage on Ultra 0ENV.
+            struct ScopedSkOff {
+                ScopedSkOff() { p::metal_df2_large_m_sk_set_override(0); }
+                ~ScopedSkOff() { p::metal_df2_large_m_sk_set_override(-1); }
+            } sk_off_guard;
             p::metal_df2_large_m_set_override(1);
             for (int tid_ov : tiles) {
                 p::metal_df2_large_m_tile_set_override(tid_ov);

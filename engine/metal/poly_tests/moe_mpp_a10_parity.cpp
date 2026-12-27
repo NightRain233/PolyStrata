@@ -531,11 +531,51 @@ int test_policy_and_zero_vram(g::Stream s) {
     }
     // Pin Q3 & TN16 OFF for Sections 5 & 6 so default-OFF assertions are deterministic even if env is set.
     md::set_metal_moe_gu_f16_tn16_for_test(-1);
-    if (!std::getenv("STRATA_METAL_MOE_GU_F16_TN16")) {
-        expect(!md::moe_gu_f16_tn16_flag_on(), "STRATA_METAL_MOE_GU_F16_TN16 flag must default OFF when unset");
-        expect(!p::metal_moe_gu_f16_tn16_enabled(), "STRATA_METAL_MOE_GU_F16_TN16 must default OFF when unset");
+    const int env_tn16 = md::parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_TN16");
+    if (env_tn16 < 0) {
+        // Under active non_a10 override, tier default stays OFF.
+        expect(md::moe_gu_f16_tn16_flag_on() == md::metal_tier_defaults_now().moe_gu_f16_tn16,
+               "STRATA_METAL_MOE_GU_F16_TN16 flag must match metal_tier_defaults_now() when unset");
+        expect(!md::moe_gu_f16_tn16_flag_on(), "non-Apple10 TN16 flag must default OFF when unset");
+        expect(!p::metal_moe_gu_f16_tn16_enabled(), "non-Apple10 TN16 must default OFF when unset");
+
+        // Real host tier default + synthetic hw_topo matrix (flag_on only on Ultra+autotune=1 to keep
+        // TN16 pipelines cold until Section 8).
+        md::set_hw_topo_override_for_test(nullptr);
+        expect(md::moe_gu_f16_tn16_flag_on() == md::metal_tier_defaults_now().moe_gu_f16_tn16,
+               "host STRATA_METAL_MOE_GU_F16_TN16 flag must match metal_tier_defaults_now() when unset");
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::moe_gu_f16_tn16_flag_on(), "apple10-ultra-96g+ autotune=1 must enable TN16 flag");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::moe_gu_f16_tn16_flag_on(), "apple10-ultra-96g+ autotune=0 must roll TN16 flag back to OFF");
+        expect(!p::metal_moe_gu_f16_tn16_enabled(), "apple10-ultra-96g+ autotune=0 must disable TN16");
+
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::moe_gu_f16_tn16_flag_on(), "non-Ultra tier must keep TN16 flag OFF");
+            expect(!p::metal_moe_gu_f16_tn16_enabled(), "non-Ultra tier must keep TN16 disabled");
+        }
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(&non_a10);
     } else {
-        const bool want_tn16 = (md::parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_TN16") == 1);
+        const bool want_tn16 = (env_tn16 != 0);
         expect(md::moe_gu_f16_tn16_flag_on() == want_tn16,
                "STRATA_METAL_MOE_GU_F16_TN16 flag must match parse_optional_bool_env");
         expect(p::metal_moe_gu_f16_tn16_enabled() == (has_m4 && want_tn16),

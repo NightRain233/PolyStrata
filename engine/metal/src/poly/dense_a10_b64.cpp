@@ -30,7 +30,8 @@ bool dense_a10_b64_flag_on_impl() noexcept {
     const int ov = g_override_dense_a10_b64.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_B64");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_b64;
 }
 
 struct DenseA10B64ConvArgs {

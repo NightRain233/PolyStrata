@@ -27,6 +27,7 @@
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "../../metal/src/poly/metal_bell_adapt.hpp"
 #include "../../metal/src/poly/online_tune.hpp"
 #endif
@@ -2533,7 +2534,7 @@ protected:
     const void* prepare_a10_b32_half_x(const float* x, int ni, int n);
     const void* prepare_a10_b64_half_x(const float* x, int ni, int n);
     bool dense_a10_b64_rows_ok(int n) const noexcept {
-        return (n >= 17 && n <= 64) || (!in_read_ && n >= 65 && n <= 256);
+        return strata::poly::metal_dense_a10_b64_decode_rows_ok(n);
     }
     bool in_metal_parallel_scope() const noexcept { return metal_parallel_depth_ > 0; }
     /// Tracks active gpu::metal::ParallelScope depth on st_ so lazy xh_main writes are forbidden inside concurrent waves.

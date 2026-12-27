@@ -112,7 +112,8 @@ bool metal_planar_q6k_tm32_ft1_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_PLANAR_Q6K_TM32_FT1 (-1 = env default, 0 = off, 1 = on).
 void metal_planar_q6k_tm32_ft1_set_override(int v) noexcept;
 
-/// Opt-in gate (STRATA_METAL_Q6N8_WIDE_HEAD, default false):
+/// Tier-aware opt-in gate (STRATA_METAL_Q6N8_WIDE_HEAD; default ON on apple10-ultra-96g+ under
+/// STRATA_METAL_AUTOTUNE=1, OFF on all other tiers):
 /// Dispatches wide-N (TN=32) cooperative row-major [rows, no] TileQ6K_N8 kernels for non-indexed
 /// planar Q6_K rows 33..64 (when r64/r256 enabled) and rows 65..128 (when r256 enabled).
 bool metal_q6n8_wide_head_enabled() noexcept;
@@ -120,9 +121,10 @@ bool metal_q6n8_wide_head_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_Q6N8_WIDE_HEAD (-1 = env default, 0 = off, 1 = on).
 void metal_q6n8_wide_head_set_override(int v) noexcept;
 
-/// Opt-in gate (STRATA_METAL_Q6N8_WIDE_HEAD_R256, default false; requires
-/// metal_q6n8_wide_head_enabled()): splits non-indexed planar Q6_K rows in [129, 256] (when r256
-/// enabled) into [0, 128) + [128, rows) so both chunks use wide-N sm128/wt64 kernels.
+/// Tier-aware opt-in gate (STRATA_METAL_Q6N8_WIDE_HEAD_R256; default ON on apple10-ultra-96g+ under
+/// STRATA_METAL_AUTOTUNE=1, OFF on all other tiers; requires metal_q6n8_wide_head_enabled()):
+/// splits non-indexed planar Q6_K rows in [129, 256] (when r256 enabled) into [0, 128) + [128, rows)
+/// so both chunks use wide-N sm128/wt64 kernels.
 bool metal_q6n8_wide_head_r256_enabled() noexcept;
 
 /// Test-only runtime override for STRATA_METAL_Q6N8_WIDE_HEAD_R256 (-1 = env default, 0 = off, 1 = on).

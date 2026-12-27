@@ -23670,7 +23670,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -23678,9 +23678,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 pure-lossless FP16 TileQ8_0_K8 dense decode GEMM for rows in [17, 256] (register-direct cooperative rw, zero sB TGSM, sk=1, zero atomics; dispatches 2x32_k8 for rows<=32, 1x64_k64_sg1 for rows>=33 & sum_no>2048, and 1x64_k8/1x64_k64_sg4/1x64_k2 for sum_no<=2048 across rows 33..64/65..128/129..256). Active for rows in [17, 64] and decode (!in_read_) rows in [65, 256]; leaves prefill (>64) untouched and fails closed (0 B scratch, 0 PSOs) when disabled or on non-Apple10.",
+   "note": "Apple10 Metal 4 pure-lossless FP16 TileQ8_0_K8 dense decode GEMM (register-direct cooperative rw, zero sB TGSM, sk=1, zero atomics; Engine dispatches rows in [17, 64] while direct kernel callers support rows <= 256; fails closed with 0 B scratch and 0 PSOs when disabled or on non-Apple10; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24890,12 +24890,12 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 543,
+     "line": 549,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -24909,9 +24909,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "research",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Exploratory opt-in wide-row planar Q6_K_N8 dispatch (tm64_k2 / tm64_gy_k2 via planar_q6_n8_gemm_f16) for registered full-vocab DFlash2 draft heads on Apple10 (default OFF; =1 enables; requires n_dvocab == n_out_reg).",
+   "note": "Wide-row planar Q6_K_N8 dispatch (tm64_k2 / tm64_gy_k2 via planar_q6_n8_gemm_f16) for registered full-vocab DFlash2 draft heads on Apple10 (requires n_dvocab == n_out_reg; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24989,12 +24989,12 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/df2_batch_a10.cpp",
-     "line": 95,
+     "line": 87,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -25003,9 +25003,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default OFF (0); set =1 on Apple10 Metal 4 with STRATA_METAL_DF2_LARGE_M enabled to use in-threadgroup Split-K INT8 MPP GEMM tiles (ksg4_32_32 and ksg2_64_32) for M >= 64 (keeping M < 64 on native FP16 df2_a10; 0 extra VRAM/pipelines when OFF; fail-closed on non-Apple10 / non-Metal4).",
+   "note": "In-threadgroup Split-K INT8 MPP GEMM tiles (ksg4_32_32 and ksg2_64_32) for M >= 64 on Apple10 Metal 4 with STRATA_METAL_DF2_LARGE_M enabled (keeping M < 64 on native FP16 df2_a10; 0 extra VRAM/pipelines when OFF; fail-closed on non-Apple10 / non-Metal4; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": null,
@@ -25253,12 +25253,12 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 626,
+     "line": 637,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -25267,9 +25267,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default OFF (0); set =1 on Metal to dispatch register-first float4 Top-16 draft-head partition (df2_topk_part_vec4, 64 blocks) and merge (df2_topk_merge_b64) kernels with bit-exact tie/NaN/-INF parity (0 extra VRAM/pipelines when OFF).",
+   "note": "Register-first float4 Top-16 draft-head partition (df2_topk_part_vec4, 64 blocks) and merge (df2_topk_merge_b64) kernels on Metal with bit-exact tie/NaN/-INF parity (0 extra VRAM/pipelines when OFF; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": null,
@@ -27270,7 +27270,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 57,
+     "line": 123,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27291,7 +27291,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 Metal 4 fast path for gr_a10_b32 (requires STRATA_METAL_GR_A10_B32=1). Uses a self-resetting last-TG lo_h reduction in down_sk8_devlo_k8 to eliminate redundant down_part reads in the gr_a10_b32 up projection. Single-stream serial scratch contract (cross-stream callers must synchronize). Allocates strictly 0 bytes when disabled or on non-Apple10. Default ON on verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on Layer 1 apple10-base-64g+, apple10-ultra-96g+, other Metal tiers, Apple11, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Apple10 Metal 4 fast path for gr_a10_b32 (requires STRATA_METAL_GR_A10_B32=1). Uses a self-resetting last-TG lo_h reduction in down_sk8_devlo_k8 to eliminate redundant down_part reads in the gr_a10_b32 up projection. Single-stream serial scratch contract (cross-stream callers must synchronize). Allocates strictly 0 bytes when disabled or on non-Apple10. Default ON on verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+) and Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1; OFF on Layer 1 apple10-base-64g+, other Metal tiers, future Apple11, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29506,7 +29506,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -29519,9 +29519,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 pure-FP16 routed MoE GU 2-SG 4 KiB TN=16 kernel (q4_K/q5_K/q6_K/q8_0) with zero-VRAM indirect gy dispatch for GU and Down whenever eff_mode == 2 (both explicit mode=2 and mode=3/4 small-batch fallback when n < 2560; default 0=off; flag-first short-circuit compiles 0 PSOs when OFF; Metal ICB capture is excluded by execute_mode() with a defensive capture guard in a10_dispatch_maybe_indirect).",
+   "note": "Apple10 pure-FP16 routed MoE GU 2-SG 4 KiB TN=16 kernel (q4_K/q5_K/q6_K/q8_0) with zero-VRAM indirect gy dispatch for GU and Down whenever eff_mode == 2 (both explicit mode=2 and mode=3/4 small-batch fallback when n < 2560; flag-first short-circuit compiles 0 PSOs when OFF; Metal ICB capture is excluded by execute_mode() with a defensive capture guard in a10_dispatch_maybe_indirect; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31688,9 +31688,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "2026-12-26",
-   "status": "research",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) wide-N (TN=32) cooperative row-major [rows, no] TileQ6K_N8 kernels for non-indexed planar Q6_K rows 33..64 (r64/r256) and rows 65..128 (r256) on Apple10.",
+   "note": "Wide-N (TN=32) cooperative row-major [rows, no] TileQ6K_N8 kernels for non-indexed planar Q6_K rows 33..64 (r64/r256) and rows 65..128 (r256) on Apple10 (default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31702,7 +31702,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 725,
+     "line": 726,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -31721,9 +31721,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF; requires STRATA_METAL_Q6N8_WIDE_HEAD=1) Apple10 chunked wide-head dispatch for non-indexed planar Q6_K rows in [129, 256] (under STRATA_METAL_STEP_R256). Splits into disjoint [0, 128) + [128, rows) calls so both chunks use sm128/wt64 wide-N kernels.",
+   "note": "Apple10 chunked wide-head dispatch for non-indexed planar Q6_K rows in [129, 256] (under STRATA_METAL_STEP_R256; requires STRATA_METAL_Q6N8_WIDE_HEAD=1). Splits into disjoint [0, 128) + [128, rows) calls so both chunks use sm128/wt64 wide-N kernels (default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32035,7 +32035,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -32048,9 +32048,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (graduation-candidate) Apple10 Metal 4 matmul2d FP16 MPP multi-sequence Q8_0 QSA decode attention (R <= 512 via device-side paired same-sequence descriptors, 1-segment and 2-segment CoW; default OFF =0; requires Apple10 Metal4Mpp and --metal-optimize; allocates 0 GPU bytes when disabled or on non-Apple10).",
+   "note": "Apple10 Metal 4 matmul2d FP16 MPP multi-sequence Q8_0 QSA decode attention (R <= 512 via device-side paired same-sequence descriptors, 1-segment and 2-segment CoW; requires Apple10 Metal4Mpp and --metal-optimize; allocates 0 GPU bytes when disabled or on non-Apple10; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -103,7 +103,14 @@ bool df2_select_fast_enabled() noexcept;
 void df2_select_fast_set_override(int v) noexcept;
 const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept;
 
-/// Opt-in vectorized float4 Top-16 partition/merge toggle & test hook (STRATA_METAL_DF2_TOPK_VEC4, default OFF = 0).
+/// Tier-aware wide-row planar Q6_K_N8 draft-head dispatch toggle & test hook
+/// (STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE; default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1).
+bool df2_head_q6k_n8_wide_flag_on() noexcept;
+bool df2_head_q6k_n8_wide_enabled() noexcept;
+void df2_head_q6k_n8_wide_set_override(int v) noexcept;
+
+/// Tier-aware vectorized float4 Top-16 partition/merge toggle & test hook
+/// (STRATA_METAL_DF2_TOPK_VEC4; default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1).
 bool df2_topk_vec4_enabled() noexcept;
 void df2_topk_vec4_set_override(int v) noexcept;
 void df2_test_topk_raw(const float* logits, int n, int stride, int rows, const int32_t* idx_map,
