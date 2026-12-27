@@ -2211,5 +2211,506 @@ class CudaVisionElasticOptions(unittest.TestCase):
             self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "2"])
 
 
+class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
+    """Strictly hardware-tier-whitelisted Windows 8 GiB sm_120 WDDM elastic GPU vision defaults:
+    positive tier match, non-matching GPU/OS/backend/multi-GPU byte-identical baseline, and
+    explicit override / STRATA_CUDA_AUTOTUNE rollback precedence."""
+
+    BASE_CFG = {
+        "exe": "C:/e/strata-poly.exe",
+        "backend": "cuda",
+        "gpu": 0,
+        "args": ["--max-context", "32768", "--vision", "--batch", "2"],
+        "vision": {
+            "exe": "C:/e/strata-vision.exe",
+            "mmproj": "C:/m/mmproj-Q8_0.gguf",
+            "model": "C:/m/model.gguf",
+            "gpu": True,
+            "max_tokens": 1024,
+        },
+    }
+    _STRIP_ENV_KEYS = (
+        "STRATA_VISION_CUDA_ELASTIC_BUDGET",
+        "STRATA_VISION_CUDA_FAST_HANDOFF",
+        "STRATA_VIT_CUDA_FAST",
+        "STRATA_VIT_Q8_EXPAND",
+        "STRATA_CUDA_AUTOTUNE",
+        "CUDA_VISIBLE_DEVICES",
+    )
+
+    def _cfg(self, **over):
+        import copy
+        c = copy.deepcopy(self.BASE_CFG)
+        for k, v in over.items():
+            if k == "vision":
+                c["vision"].update(v)
+            else:
+                c[k] = v
+        return c
+
+    def _clean_env(self, extra: dict | None = None) -> dict:
+        import os
+        env = {k: v for k, v in os.environ.items() if k not in self._STRIP_ENV_KEYS}
+        if extra:
+            env.update(extra)
+        return env
+
+    @contextlib.contextmanager
+    def _mock_topology(
+        self,
+        *,
+        platform_name: str = "win32",
+        machine: str = "AMD64",
+        smi_stdout: str = "8151, 12.0, WDDM\n",
+        smi_rc: int = 0,
+        host_ram_gib: float = 31.3,
+        mmproj_bytes: int = 586 * (1 << 20),
+        env_extra: dict | None = None,
+        shared_nv: bool = False,
+    ):
+        import os
+        import serve.server as S
+
+        smi_res = mock.Mock(returncode=smi_rc, stdout=smi_stdout)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self._clean_env(env_extra), clear=True))
+            stack.enter_context(mock.patch.object(sys, "platform", platform_name))
+            stack.enter_context(mock.patch("platform.machine", return_value=machine))
+            stack.enter_context(mock.patch.object(S, "_qwen4_host_ram_gib", return_value=host_ram_gib))
+            stack.enter_context(mock.patch("serve.server.vision_reader.shared_memory_nvidia_host", return_value=shared_nv))
+            m_run = stack.enter_context(mock.patch("serve.server.subprocess.run", return_value=smi_res))
+            stack.enter_context(mock.patch("serve.server.os.path.getsize", return_value=mmproj_bytes))
+            yield m_run
+
+    def _make_handoff_service(self, vram_return: dict, *, vision_obj=None, elastic_mib: int = 1536):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        orig_vram = eng.vram
+
+        def fake_vram(reserve_mib, timeout=120.0, device=None):
+            res = orig_vram(reserve_mib, timeout=timeout, device=device)
+            res.pop("vram_free_mib", None)
+            res.update(vram_return)
+            return res
+
+        eng.vram = fake_vram
+        if vision_obj is None:
+            vis = ElasticVision(d)
+            vis.elastic_mib = elastic_mib
+        else:
+            vis = vision_obj
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: None
+        return svc, eng, vis
+
+    def _make_real_vision(self, vcfg: dict, *, env: dict | None = None, allow_win8g_default: bool = True) -> Vision:
+        v = Vision(vcfg, env=env, lazy=True, allow_win8g_default=allow_win8g_default)
+        v.started = []
+
+        def fake_start():
+            v.started.append(v.spawn[0][0])
+            v.proc = mock.Mock()
+            v.proc.poll.return_value = None
+            v.stopped = False
+
+        v._start_reader = fake_start
+        v.close = lambda: None
+        return v
+
+    def test_win8g_sm120_positive_tier_match_zero_env(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # Q8_0 (586 MiB): 1,536 MiB @ 1024 tok, 2,688 MiB @ 16384 tok (fast_vit auto-ON)
+        with self._mock_topology(mmproj_bytes=586 * (1 << 20)):
+            self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+            self.assertTrue(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertTrue(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertTrue(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 0), 2688)
+
+            # on-demand default ON for --batch 2 and --kv-grow
+            self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+            self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--max-context", "32768", "--vision", "--kv-grow"])))
+
+            # apply_vision_defaults turns on elastic, elastic_release_after_encode, and vram_elastic
+            applied = S.apply_vision_defaults(self._cfg())
+            self.assertIs(applied["vision"]["elastic"], True)
+            self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+            self.assertIs(applied["vram_elastic"], True)
+
+            # Service._vision_up skips 0.2 s sleep iff vram_free_mib >= 1536 (both Vision and ElasticVision)
+            for make_vis in (
+                lambda: None,
+                lambda: self._make_real_vision({**vis, "elastic": True}),
+            ):
+                svc, _, _ = self._make_handoff_service({"vram_free_mib": 1536}, vision_obj=make_vis())
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc._vision_up()
+                m_sleep.assert_not_called()
+
+                svc_low, _, _ = self._make_handoff_service({"vram_free_mib": 1024}, vision_obj=make_vis())
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_low._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+
+                svc_miss, _, _ = self._make_handoff_service({}, vision_obj=make_vis())
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_miss._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+
+        # BF16 (861 MiB): 1,792 MiB @ 1024 tok, 2,944 MiB @ 16384 tok
+        with self._mock_topology(mmproj_bytes=861 * (1 << 20)):
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1792)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2944)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 0), 2944)
+
+        # Inclusive VRAM boundary checks (7 GiB = 7168 MiB and 10 GiB = 10240 MiB, 28.0 GiB host RAM)
+        for vram_mib in (7 * 1024, 10 * 1024):
+            with self.subTest(vram_mib=vram_mib), self._mock_topology(
+                smi_stdout=f"{vram_mib}, 12.0, WDDM\n", host_ram_gib=28.0
+            ):
+                self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+
+    def test_cuda_gpu_info_windows_csv_and_selector_precedence(self):
+        import serve.server as S
+
+        with self._mock_topology(smi_stdout="8151, 12.0, WDDM\n") as m_run:
+            info = S._cuda_gpu_info(self._cfg(gpu=0))
+            self.assertEqual(info, {"total_mib": 8151, "compute_cap": (12, 0), "driver_model": "WDDM"})
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "0"])
+            self.assertIn("--query-gpu=memory.total,compute_cap,driver_model.current", cmd)
+
+        # Selector precedence: cuda_device > gpu > cfg.env.CUDA_VISIBLE_DEVICES > env > os.environ > "0"
+        with self._mock_topology(env_extra={"CUDA_VISIBLE_DEVICES": "9"}) as m_run:
+            # 1. cuda_device (including 0) wins over gpu, cfg.env, env, os.environ
+            S._cuda_gpu_info({"cuda_device": 0, "gpu": 2, "env": {"CUDA_VISIBLE_DEVICES": "5"}}, env={"CUDA_VISIBLE_DEVICES": "4"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "0"])
+
+            # 2. gpu wins over cfg.env, env, os.environ
+            S._cuda_gpu_info({"gpu": 2, "env": {"CUDA_VISIBLE_DEVICES": "5"}}, env={"CUDA_VISIBLE_DEVICES": "4"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "2"])
+
+            # 3. cfg.env.CUDA_VISIBLE_DEVICES wins over env and os.environ
+            S._cuda_gpu_info({"gpu": True, "env": {"CUDA_VISIBLE_DEVICES": "5,1"}}, env={"CUDA_VISIBLE_DEVICES": "4"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "5"])
+
+            # 4. explicit env["CUDA_VISIBLE_DEVICES"] wins over os.environ
+            S._cuda_gpu_info({"gpu": True}, env={"CUDA_VISIBLE_DEVICES": "4,2"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "4"])
+
+            # 5. os.environ["CUDA_VISIBLE_DEVICES"] when unset in cfg.env and env
+            S._cuda_gpu_info({"gpu": True}, env={})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "9"])
+
+            # Disabled CUDA_VISIBLE_DEVICES returns None without spawning nvidia-smi
+            for disabled in ("", "-1", "none", "None"):
+                m_run.reset_mock()
+                self.assertIsNone(S._cuda_gpu_info({"gpu": True}, env={"CUDA_VISIBLE_DEVICES": disabled}))
+                m_run.assert_not_called()
+
+        # Non-Windows uses baseline single-column query
+        with self._mock_topology(platform_name="linux", machine="x86_64", smi_stdout="24564\n") as m_run:
+            info = S._cuda_gpu_info(self._cfg(gpu=0))
+            self.assertEqual(info, {"total_mib": 24564, "compute_cap": None, "driver_model": None})
+            self.assertIn("--query-gpu=memory.total", m_run.call_args[0][0])
+
+    def test_non_matching_tiers_backends_and_multi_gpu_stay_byte_identical(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # Hardware / OS mismatches (all stay 2048/3674, on_demand=False with --batch 2, sleep(0.2) called)
+        hw_cases = [
+            ("linux_sm120_8g", dict(platform_name="linux", machine="x86_64", smi_stdout="8151, 12.0, WDDM\n")),
+            ("linux_sm120_96g", dict(platform_name="linux", machine="x86_64", smi_stdout="97887, 12.0, N/A\n")),
+            ("linux_sm89_24g", dict(platform_name="linux", machine="x86_64", smi_stdout="24564, 8.9, N/A\n")),
+            ("win_sm89_8g", dict(platform_name="win32", smi_stdout="8151, 8.9, WDDM\n")),
+            ("win_sm86_8g", dict(platform_name="win32", smi_stdout="8151, 8.6, WDDM\n")),
+            ("win_sm121_8g", dict(platform_name="win32", smi_stdout="8151, 12.1, WDDM\n")),
+            ("win_sm120_6g", dict(platform_name="win32", smi_stdout="6144, 12.0, WDDM\n")),
+            ("win_sm120_12g", dict(platform_name="win32", smi_stdout="12288, 12.0, WDDM\n")),
+            ("win_sm120_16g", dict(platform_name="win32", smi_stdout="16384, 12.0, WDDM\n")),
+            ("win_sm120_8g_tcc", dict(platform_name="win32", smi_stdout="8151, 12.0, TCC\n")),
+            ("win_sm120_8g_low_ram", dict(platform_name="win32", smi_stdout="8151, 12.0, WDDM\n", host_ram_gib=16.0)),
+            ("win_smi_fail", dict(platform_name="win32", smi_stdout="", smi_rc=1)),
+            ("win_smi_1col", dict(platform_name="win32", smi_stdout="8151\n")),
+        ]
+        for label, kw in hw_cases:
+            with self.subTest(case=label), self._mock_topology(**kw) as m_run:
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                # Non-batch plain NVIDIA config must NOT receive elastic_release_after_encode
+                plain = S.apply_vision_defaults(self._cfg(args=["--max-context", "32768", "--vision"]))
+                self.assertNotIn("elastic_release_after_encode", plain["vision"])
+                svc, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, elastic_mib=2048)
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+                if kw.get("platform_name") == "linux":
+                    m_run.assert_not_called()
+
+        # HIP / SYCL on Windows 8G sm_120 host stay untouched
+        with self._mock_topology():
+            for backend, exe in (("hip", "C:/e/strata-vision-hip.exe"), ("sycl", "C:/e/strata-vision-sycl.exe")):
+                with self.subTest(backend=backend):
+                    cfg_b = self._cfg(backend=backend, vision={"exe": exe})
+                    self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_b))
+                    self.assertEqual(Vision.elastic_ask_mib(cfg_b["vision"], 1024), 2048)
+                    self.assertEqual(Vision.elastic_ask_mib(cfg_b["vision"], 16384), 3674)
+                    self.assertFalse(S.vision_on_demand_by_default(cfg_b))
+                    v_b = self._make_real_vision({**cfg_b["vision"], "elastic": True})
+                    self.assertFalse(v_b._cuda_fast_handoff_default)
+                    svc_b, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_b)
+                    with mock.patch("serve.server.time.sleep") as m_sleep:
+                        svc_b._vision_up()
+                    m_sleep.assert_called_once_with(0.2)
+
+        # macOS (darwin) never runs nvidia-smi and keeps macOS sizing
+        with self._mock_topology(platform_name="darwin", machine="arm64") as m_run:
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg(backend="metal")))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1024)
+            m_run.assert_not_called()
+
+        # Multi-GPU and non-poly configs on Windows 8G sm_120 stay OFF
+        with self._mock_topology():
+            no_gpu_multi_cvd = self._cfg(env={"CUDA_VISIBLE_DEVICES": "0,1"})
+            no_gpu_multi_cvd.pop("gpu", None)
+            multi_and_nonpoly = [
+                ("gpu_list_2", self._cfg(gpu=[0, 1])),
+                ("layer_split", self._cfg(args=["--vision", "--batch", "2", "--layer-split", "0.5"])),
+                ("layer_split_eq", self._cfg(args=["--vision", "--batch", "2", "--layer-split=0.5"])),
+                ("peer_device", self._cfg(args=["--vision", "--batch", "2", "--peer-device", "1"])),
+                ("peer_device_eq", self._cfg(args=["--vision", "--batch", "2", "--peer-device=1"])),
+                ("replicas_2", self._cfg(replicas=2)),
+                ("split_serve", self._cfg(split_serve={"prefill_gpu": 0, "decode_gpu": 1})),
+                ("cvd_multi", no_gpu_multi_cvd),
+                ("non_poly_strata", self._cfg(exe="C:/e/strata.exe")),
+            ]
+            for label, cfg_m in multi_and_nonpoly:
+                with self.subTest(case=label):
+                    self.assertFalse(S.vision_on_demand_by_default(cfg_m))
+                    if label != "non_poly_strata":
+                        self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_m))
+            # Non-poly plain NVIDIA config does NOT get elastic_release_after_encode
+            non_poly_plain = S.apply_vision_defaults(self._cfg(exe="C:/e/strata.exe", args=["--vision"]))
+            self.assertIs(non_poly_plain["vision"]["elastic"], True)
+            self.assertNotIn("elastic_release_after_encode", non_poly_plain["vision"])
+
+    def test_explicit_overrides_rollback_and_allow_win8g_default(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        with self._mock_topology():
+            # 1. Explicit vision.elastic_mib always wins
+            for explicit_mib in (2048, 2500, 1024):
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": explicit_mib}, 1024), explicit_mib)
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": explicit_mib}, 16384), explicit_mib)
+
+            # 2. Explicit vision.elastic=False and vision.elastic_release_after_encode=False always win
+            opt_out_el = S.apply_vision_defaults(self._cfg(vision={"elastic": False}))
+            self.assertIs(opt_out_el["vision"]["elastic"], False)
+            self.assertNotIn("elastic_release_after_encode", opt_out_el["vision"])
+
+            opt_out_rel = S.apply_vision_defaults(self._cfg(vision={"elastic_release_after_encode": False}))
+            self.assertIs(opt_out_rel["vision"]["elastic"], True)
+            self.assertIs(opt_out_rel["vision"]["elastic_release_after_encode"], False)
+
+            # 3. Vision(..., allow_win8g_default=False) keeps 2048 and sleep(0.2) unless explicit env =1
+            v_dis = self._make_real_vision({**vis, "elastic": True}, allow_win8g_default=False)
+            self.assertEqual(v_dis.elastic_mib, 2048)
+            self.assertFalse(v_dis._cuda_fast_handoff_default)
+            svc_dis, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_dis)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_dis._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+        # Explicit env =1 still activates budget and fast handoff even when allow_win8g_default=False
+        with self._mock_topology(env_extra={
+            "STRATA_VISION_CUDA_ELASTIC_BUDGET": "1",
+            "STRATA_VISION_CUDA_FAST_HANDOFF": "1",
+            "STRATA_VIT_CUDA_FAST": "1",
+        }):
+            v_ov = self._make_real_vision({**vis, "elastic": True}, allow_win8g_default=False)
+            self.assertEqual(v_ov.elastic_mib, 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384, allow_win8g_default=False), 2688)
+            svc_ov, _, _ = self._make_handoff_service({"vram_free_mib": 2048}, vision_obj=v_ov)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_ov._vision_up()
+            m_sleep.assert_not_called()
+
+        # 4. Individual rollback env vars on Win8G sm_120
+        for off_val in ("0", "off", "false", "no"):
+            with self.subTest(budget_off=off_val), self._mock_topology(
+                env_extra={"STRATA_VISION_CUDA_ELASTIC_BUDGET": off_val}
+            ):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                plain = S.apply_vision_defaults(self._cfg(args=["--vision"]))
+                self.assertNotIn("elastic_release_after_encode", plain["vision"])
+
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_FAST_HANDOFF": "0"}):
+            v_fh0 = self._make_real_vision({**vis, "elastic": True})
+            svc_fh0, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_fh0)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_fh0._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+        with self._mock_topology(env_extra={"STRATA_VIT_CUDA_FAST": "0"}):
+            self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+        # 5. Global STRATA_CUDA_AUTOTUNE rollback turns all three features + release_after_encode OFF
+        for off_val in ("0", "off", "false", "no"):
+            with self.subTest(autotune_off=off_val), self._mock_topology(
+                env_extra={"STRATA_CUDA_AUTOTUNE": off_val}
+            ):
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertFalse(S._cuda_elastic_budget_enabled(self._cfg()))
+                self.assertFalse(S._cuda_fast_handoff_enabled(self._cfg()))
+                self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                plain = S.apply_vision_defaults(self._cfg(args=["--vision"]))
+                self.assertNotIn("elastic_release_after_encode", plain["vision"])
+                v_at0 = self._make_real_vision({**vis, "elastic": True})
+                svc_at0, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_at0)
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_at0._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+
+        # 6. Explicit feature env =1 STILL overrides STRATA_CUDA_AUTOTUNE=0
+        with self._mock_topology(env_extra={
+            "STRATA_CUDA_AUTOTUNE": "0",
+            "STRATA_VISION_CUDA_ELASTIC_BUDGET": "1",
+            "STRATA_VISION_CUDA_FAST_HANDOFF": "1",
+            "STRATA_VIT_CUDA_FAST": "1",
+        }):
+            self.assertTrue(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertTrue(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertTrue(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+            self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+            v_over = self._make_real_vision({**vis, "elastic": True})
+            svc_over, _, _ = self._make_handoff_service({"vram_free_mib": 1536}, vision_obj=v_over)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_over._vision_up()
+            m_sleep.assert_not_called()
+
+    def test_win8g_vision_default_allowed_and_expert_gpu_guards(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+        # Positive single-GPU strata-poly CUDA match (explicit backend or None)
+        self.assertTrue(S._win8g_vision_default_allowed(self._cfg(), vis))
+        self.assertTrue(S._win8g_vision_default_allowed(self._cfg(backend=None), vis))
+        self.assertTrue(S._win8g_vision_default_allowed(self._cfg()))
+
+        # All disallowed configs: --expert-gpu, pinned cuda_device, multi-GPU, split, replicas, non-poly, non-CUDA
+        disallowed = [
+            ("expert_gpu_space", self._cfg(args=["--vision", "--batch", "2", "--expert-gpu", "1"]), vis),
+            ("expert_gpu_eq", self._cfg(args=["--vision", "--batch", "2", "--expert-gpu=1"]), vis),
+            ("vcfg_cuda_device_0", self._cfg(), {**vis, "cuda_device": 0}),
+            ("cfg_vision_cuda_device", self._cfg(vision={"cuda_device": 1}), None),
+            ("gpu_list_2", self._cfg(gpu=[0, 1]), vis),
+            ("layer_split", self._cfg(args=["--vision", "--layer-split", "0.5"]), vis),
+            ("layer_split_eq", self._cfg(args=["--vision", "--layer-split=0.5"]), vis),
+            ("peer_device", self._cfg(args=["--vision", "--peer-device", "1"]), vis),
+            ("replicas_2", self._cfg(replicas=2), vis),
+            ("split_serve", self._cfg(split_serve={"prefill_gpu": 0, "decode_gpu": 1}), vis),
+            ("non_poly_strata", self._cfg(exe="C:/e/strata.exe"), vis),
+            ("hip_backend", self._cfg(backend="hip"), vis),
+            ("sycl_backend", self._cfg(backend="sycl"), vis),
+        ]
+        for label, cfg_case, vcfg_case in disallowed:
+            with self.subTest(case=label):
+                self.assertFalse(S._win8g_vision_default_allowed(cfg_case, vcfg_case))
+
+        # --expert-gpu and vision.cuda_device also fail closed in _is_win_sm120_8g_wddm_gpu / vision_on_demand_by_default
+        with self._mock_topology() as m_run:
+            for args in (
+                ["--vision", "--batch", "2", "--expert-gpu", "1"],
+                ["--vision", "--batch", "2", "--expert-gpu=1"],
+            ):
+                cfg_eg = self._cfg(args=args)
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_eg))
+                self.assertFalse(S.vision_on_demand_by_default(cfg_eg))
+            cfg_pinned = self._cfg(vision={"cuda_device": 0})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_pinned))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_pinned))
+            m_run.assert_not_called()
+
+    def test_cfg_env_overrides_and_single_nvidia_smi_spawn_bounds(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # 1. cfg["env"] carrying STRATA_CUDA_AUTOTUNE="0" rolls back even when os.environ has STRATA_CUDA_AUTOTUNE="1"
+        with self._mock_topology(env_extra={"STRATA_CUDA_AUTOTUNE": "1"}) as m_run:
+            cfg_at0 = self._cfg(env={"STRATA_CUDA_AUTOTUNE": "0"})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_at0))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_at0))
+            plain_at0 = S.apply_vision_defaults(self._cfg(args=["--vision"], env={"STRATA_CUDA_AUTOTUNE": "0"}))
+            self.assertNotIn("elastic_release_after_encode", plain_at0["vision"])
+            m_run.assert_not_called()
+
+        # 2. cfg["env"] carrying STRATA_VISION_CUDA_ELASTIC_BUDGET="0" overrides os.environ="1"
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"}) as m_run:
+            cfg_b0 = self._cfg(env={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"})
+            self.assertFalse(S._cuda_elastic_budget_enabled(cfg_b0))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_b0))
+            plain_b0 = S.apply_vision_defaults(
+                self._cfg(args=["--vision"], env={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"})
+            )
+            self.assertNotIn("elastic_release_after_encode", plain_b0["vision"])
+            self.assertEqual(Vision.elastic_ask_mib({**vis, "env": {"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"}}, 1024), 2048)
+            m_run.assert_not_called()
+
+        # 3. cfg["env"] carrying STRATA_VISION_CUDA_ELASTIC_BUDGET="1" overrides os.environ="0"
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"}):
+            cfg_b1 = self._cfg(env={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"})
+            self.assertTrue(S._cuda_elastic_budget_enabled(cfg_b1))
+            self.assertTrue(S.vision_on_demand_by_default(cfg_b1))
+            applied_b1 = S.apply_vision_defaults(cfg_b1)
+            self.assertIs(applied_b1["vision"]["elastic"], True)
+            self.assertIs(applied_b1["vision"]["elastic_release_after_encode"], True)
+            self.assertEqual(Vision.elastic_ask_mib({**vis, "env": {"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"}}, 1024), 1536)
+
+        # 4. Single nvidia-smi spawn bound: apply_vision_defaults(cfg) <= 1 spawn on Win8G 0-env
+        with self._mock_topology() as m_run:
+            applied = S.apply_vision_defaults(self._cfg())
+            self.assertIs(applied["vision"]["elastic"], True)
+            self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+            self.assertIs(applied["vram_elastic"], True)
+            self.assertLessEqual(m_run.call_count, 1)
+
+        # 5. Single nvidia-smi spawn bound: Vision(vis, lazy=True) <= 1 spawn on Win8G 0-env
+        with self._mock_topology() as m_run:
+            v = self._make_real_vision({**vis, "elastic": True})
+            self.assertEqual(v.elastic_mib, 1536)
+            self.assertTrue(v._cuda_fast_handoff_default)
+            self.assertLessEqual(m_run.call_count, 1)
+
+        # 6. Explicit STRATA_VISION_CUDA_FAST_HANDOFF skips extra probe in Vision.__init__
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_FAST_HANDOFF": "0"}) as m_run:
+            v_explicit_mib = self._make_real_vision({**vis, "elastic": True, "elastic_mib": 2048})
+            self.assertEqual(v_explicit_mib.elastic_mib, 2048)
+            self.assertFalse(v_explicit_mib._cuda_fast_handoff_default)
+            self.assertEqual(m_run.call_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

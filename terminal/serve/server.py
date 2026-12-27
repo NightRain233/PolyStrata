@@ -2839,6 +2839,25 @@ def _env_lookup(key: str, env: dict | None = None) -> str | None:
     return os.environ.get(key)
 
 
+def _parse_tri_bool_env(key: str, env: dict | None = None) -> bool | None:
+    """Tri-state env parser: unset/empty -> None; 1/true/yes/on -> True; any other non-empty -> False."""
+    raw = _env_lookup(key, env)
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if not s:
+        return None
+    return s in ("1", "true", "yes", "on")
+
+
+def _cuda_autotune_off(env: dict | None = None) -> bool:
+    """True when STRATA_CUDA_AUTOTUNE explicitly disables CUDA hardware-tier auto-promotion."""
+    raw = _env_lookup("STRATA_CUDA_AUTOTUNE", env)
+    if raw is None:
+        return False
+    return raw.strip().lower() in ("0", "false", "no", "off")
+
+
 def parse_exact_top_k(raw) -> bool | None:
     """Validate optional boolean `exact_top_k` run-config setting (None = unset)."""
     if raw is None:
@@ -10269,7 +10288,7 @@ class Vision:
         in 1 to 2 s."""
         return cfg.get("elastic") is True or ("elastic" not in cfg and not cfg.get("gpu"))
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False, *, allow_win8g_default: bool = True):
         args = self.reader_args(cfg)
         self.max_size = self.max_size_of(cfg.get("max_size"))   # opt-in: pictures larger than this box are scaled down
         self.dir = self.work_dir()
@@ -10297,10 +10316,28 @@ class Vision:
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
+        self._vision_cfg = dict(cfg)
+        self._vision_env = env
         self.max_tokens = self.token_limit(cfg)
         self.on_cpu = not cfg.get("gpu")
         self.elastic = self.elastic_of(cfg)
-        self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
+        self.elastic_mib, probed_win8g = self._elastic_ask_mib_with_tier(
+            cfg, self.max_tokens, env=env, allow_win8g_default=allow_win8g_default
+        )
+        exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
+        fh_env = _parse_tri_bool_env("STRATA_VISION_CUDA_FAST_HANDOFF", _effective_env(cfg, env))
+        if (
+            fh_env is None
+            and allow_win8g_default
+            and self.elastic
+            and cfg.get("gpu") is True
+            and exe_name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+        ):
+            self._cuda_fast_handoff_default = bool(
+                probed_win8g if probed_win8g is not None else _is_win_sm120_8g_wddm_gpu(cfg, env)
+            )
+        else:
+            self._cuda_fast_handoff_default = False
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         self.elastic_release_after_encode = cfg.get("elastic_release_after_encode") is True
         if not lazy and not self.elastic:
@@ -10312,14 +10349,12 @@ class Vision:
     DEFAULT_MAX_TOKENS = {"gpu": 1024, "cpu": 300}
 
     @staticmethod
-    def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
-        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
-        a mmproj-size-aware budget on macOS (floor 1,024 MiB so <=700 MiB Q8_0 projectors stay at 1,024 MiB while
-        larger BF16 projectors such as Qwen4's 902.8 MB mmproj get 1,216 MiB at 1,024 tokens / 1,344 MiB at 2,048
-        tokens, rounded up to 64 MiB), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no
-        limit counts as 16,384), never below 2,048."""
+    def _elastic_ask_mib_with_tier(
+        cfg: dict, max_tokens: int, *, env: dict | None = None, allow_win8g_default: bool = True
+    ) -> tuple[int, bool | None]:
+        """Compute `(elastic_mib, probed_win8g)` with at most one nvidia-smi probe."""
         if cfg.get("elastic_mib"):
-            return int(cfg["elastic_mib"])
+            return int(cfg["elastic_mib"]), None
         if sys.platform == "darwin":
             mmproj = cfg.get("mmproj")
             try:
@@ -10327,16 +10362,18 @@ class Vision:
             except (OSError, TypeError):
                 mm_bytes = 0
             if mm_bytes <= 0:
-                return 1024
+                return 1024, None
             mm_mib = math.ceil(mm_bytes / (1 << 20))
             eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
             extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * 128
             need = mm_mib + 320 + extra_mib
             rounded = ((need + 63) // 64) * 64
-            return max(1024, rounded)
-        if _cuda_elastic_budget_enabled() and cfg.get("gpu") is True:
+            return max(1024, rounded), None
+        win8g: bool | None = None
+        if cfg.get("gpu") is True:
+            eff_env = _effective_env(cfg, env)
             exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
-            q8_expand = os.environ.get("STRATA_VIT_Q8_EXPAND") not in (None, "", "0")
+            q8_expand = _env_lookup("STRATA_VIT_Q8_EXPAND", eff_env) not in (None, "", "0")
             if not q8_expand and exe_name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe"):
                 mmproj = cfg.get("mmproj")
                 try:
@@ -10345,20 +10382,48 @@ class Vision:
                     mm_bytes = 0
                 mm_mib = math.ceil(mm_bytes / (1 << 20)) if mm_bytes > 0 else 0
                 if mm_mib >= 512:
-                    eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
-                    # Measured on CUDA (BF16 861 MiB -> 1,702 MiB @ 1024 tok; Q8_0 586 MiB -> 1,498 MiB @ 1024 tok):
-                    # weights + ~680 MiB CUDA ctx/cuBLAS + ~200 MiB base work buffers + 80 MiB per extra 1K tokens
-                    # (without the dead 1 GiB score buffer when STRATA_VIT_CUDA_FAST=1; otherwise keep legacy cap).
-                    fast_vit = os.environ.get("STRATA_VIT_CUDA_FAST") == "1"
-                    extra_per_1k = 80 if fast_vit else 96
-                    extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * extra_per_1k
-                    if not fast_vit and eff_tokens > 4096:
-                        extra_mib += 1024
-                    need = mm_mib + 680 + 200 + extra_mib
-                    rounded = ((need + 63) // 64) * 64
-                    cap = max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
-                    return min(cap, max(1536, rounded))
-        return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+                    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", eff_env)
+                    if ov is True:
+                        budget_on = True
+                    elif ov is None and allow_win8g_default:
+                        win8g = _is_win_sm120_8g_wddm_gpu(cfg, env)
+                        budget_on = win8g
+                    else:
+                        budget_on = False
+                    if budget_on:
+                        eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
+                        # Measured on CUDA (BF16 861 MiB -> 1,702 MiB @ 1024 tok; Q8_0 586 MiB -> 1,498 MiB @ 1024 tok):
+                        # weights + ~680 MiB CUDA ctx/cuBLAS + ~200 MiB base work buffers + 80 MiB per extra 1K tokens
+                        # (without the dead 1 GiB score buffer when STRATA_VIT_CUDA_FAST is active; otherwise keep legacy cap).
+                        fov = _parse_tri_bool_env("STRATA_VIT_CUDA_FAST", eff_env)
+                        if fov is not None:
+                            fast_vit = fov
+                        elif allow_win8g_default:
+                            if win8g is None:
+                                win8g = _cuda_vit_fast_enabled(cfg, env)
+                            fast_vit = win8g
+                        else:
+                            fast_vit = False
+                        extra_per_1k = 80 if fast_vit else 96
+                        extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * extra_per_1k
+                        if not fast_vit and eff_tokens > 4096:
+                            extra_mib += 1024
+                        need = mm_mib + 680 + 200 + extra_mib
+                        rounded = ((need + 63) // 64) * 64
+                        cap = max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+                        return min(cap, max(1536, rounded)), win8g
+        return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens))), win8g
+
+    @staticmethod
+    def elastic_ask_mib(cfg: dict, max_tokens: int, *, env: dict | None = None, allow_win8g_default: bool = True) -> int:
+        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
+        a mmproj-size-aware budget on macOS (floor 1,024 MiB so <=700 MiB Q8_0 projectors stay at 1,024 MiB while
+        larger BF16 projectors such as Qwen4's 902.8 MB mmproj get 1,216 MiB at 1,024 tokens / 1,344 MiB at 2,048
+        tokens, rounded up to 64 MiB), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no
+        limit counts as 16,384), never below 2,048."""
+        return Vision._elastic_ask_mib_with_tier(
+            cfg, max_tokens, env=env, allow_win8g_default=allow_win8g_default
+        )[0]
 
     @staticmethod
     def token_limit(cfg: dict) -> int:
@@ -14341,7 +14406,7 @@ class Service:
             elif self.vision_no_shrink:
                 self._vision_room_check(v, "")
             skip_sleep = (
-                os.environ.get("STRATA_VISION_CUDA_FAST_HANDOFF") == "1"
+                _service_vision_fast_handoff(v)
                 and isinstance(vram_out, dict)
                 and isinstance(vram_out.get("vram_free_mib"), (int, float))
                 and not isinstance(vram_out.get("vram_free_mib"), bool)
@@ -23299,16 +23364,42 @@ def _darwin_total_ram_bytes() -> int | None:
     return None
 
 
-def _cuda_elastic_budget_enabled() -> bool:
-    """Opt-in flag enabling tighter CUDA elastic vision sizing and 24 GiB strata-poly on-demand coexistence."""
-    return os.environ.get("STRATA_VISION_CUDA_ELASTIC_BUDGET") == "1"
+WIN_SM120_8G_VRAM_MIN_MIB = 7 * 1024
+WIN_SM120_8G_VRAM_MAX_MIB = 10 * 1024
+WIN_SM120_8G_MIN_HOST_RAM_GIB = 28.0
+_CUDA_MULTI_GPU_ARGS = (
+    "--layer-split",
+    "--peer-device",
+    "--expert-gpu",
+    "--expert-cache-device1",
+    "--expert-cache-device2",
+    "--expert-cache-device3",
+)
 
 
-def _cuda_visible_devices(cfg: dict) -> tuple[bool, list[str]]:
-    """Effective CUDA_VISIBLE_DEVICES matching child_env precedence (cfg['env'] over os.environ)."""
-    cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+def _effective_env(cfg: dict | None, env: dict | None) -> dict | None:
+    if env is not None:
+        return env
+    if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict):
+        return cfg["env"]
+    return None
+
+
+def _cfg_gpu_list(cfg: dict | None) -> list[int]:
+    """GPU index list for a run config; ignores vision sub-config boolean `gpu=True/False`."""
+    if not isinstance(cfg, dict) or isinstance(cfg.get("gpu"), bool):
+        return []
+    return gpu_list(cfg)
+
+
+def _cuda_visible_devices(cfg: dict, env: dict | None = None) -> tuple[bool, list[str]]:
+    """Effective CUDA_VISIBLE_DEVICES matching child_env precedence (cfg['env'] > env > os.environ)."""
+    cfg_env = cfg.get("env") if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict) else {}
     if "CUDA_VISIBLE_DEVICES" in cfg_env:
         raw = str(cfg_env["CUDA_VISIBLE_DEVICES"] or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    if isinstance(env, dict) and "CUDA_VISIBLE_DEVICES" in env:
+        raw = str(env["CUDA_VISIBLE_DEVICES"] or "").strip()
         return True, [t.strip() for t in raw.split(",") if t.strip()]
     if "CUDA_VISIBLE_DEVICES" in os.environ:
         raw = str(os.environ.get("CUDA_VISIBLE_DEVICES") or "").strip()
@@ -23316,36 +23407,231 @@ def _cuda_visible_devices(cfg: dict) -> tuple[bool, list[str]]:
     return False, []
 
 
-def _cuda_gpu_total_mib(cfg: dict) -> int | None:
-    """Total VRAM in MiB of the configured NVIDIA GPU via nvidia-smi, or None when unavailable."""
+def _cuda_gpu_info(cfg: dict, env: dict | None = None) -> dict | None:
+    """Probe the configured NVIDIA GPU via nvidia-smi: total_mib, and on Windows compute_cap + driver_model."""
     if sys.platform == "darwin":
         return None
     try:
-        gpus = gpu_list(cfg)
-        if gpus:
-            selector = str(gpus[0])
-        else:
-            cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
-            if cvd_set:
-                if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "none"):
-                    return None
-                selector = cvd_tokens[0]
+        selector: str | None = None
+        if isinstance(cfg, dict) and cfg.get("cuda_device") is not None:
+            raw_cd = str(cfg["cuda_device"]).strip()
+            if raw_cd:
+                selector = raw_cd
+        if selector is None:
+            gpus = _cfg_gpu_list(cfg)
+            if gpus:
+                selector = str(gpus[0])
             else:
-                selector = "0"
+                cvd_set, cvd_tokens = _cuda_visible_devices(cfg, env=env)
+                if cvd_set:
+                    if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "none"):
+                        return None
+                    selector = cvd_tokens[0]
+                else:
+                    selector = "0"
+        query = "memory.total,compute_cap,driver_model.current" if sys.platform == "win32" else "memory.total"
         r = subprocess.run(
-            ["nvidia-smi", "-i", selector, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "-i", selector, f"--query-gpu={query}", "--format=csv,noheader,nounits"],
             capture_output=True, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=5,
             **windows_no_window_kwargs(),
         )
         if r.returncode != 0:
             return None
-        lines = (r.stdout or "").strip().splitlines()
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
         if not lines:
             return None
-        val = int(round(float(lines[0].strip())))
-        return val if val > 0 else None
+        parts = [p.strip() for p in lines[0].split(",")]
+        total_mib = int(round(float(parts[0])))
+        if total_mib <= 0:
+            return None
+        compute_cap: tuple[int, int] | None = None
+        if len(parts) >= 2 and "." in parts[1]:
+            maj_s, min_s = parts[1].split(".", 1)
+            try:
+                compute_cap = (int(maj_s.strip()), int(min_s.strip()))
+            except ValueError:
+                compute_cap = None
+        driver_model = parts[2].upper() if len(parts) >= 3 and parts[2] else None
+        return {"total_mib": total_mib, "compute_cap": compute_cap, "driver_model": driver_model}
     except Exception:
         return None
+
+
+def _cuda_gpu_total_mib(cfg: dict) -> int | None:
+    """Total VRAM in MiB of the configured NVIDIA GPU via nvidia-smi, or None when unavailable."""
+    info = _cuda_gpu_info(cfg)
+    return info["total_mib"] if info else None
+
+
+def _win8g_vision_default_allowed(cfg: dict, vcfg: dict | None = None) -> bool:
+    """True when a top-level run config (and optional vision sub-config) is eligible for
+    Windows 8 GiB sm_120 WDDM vision defaults (single-GPU strata-poly CUDA, no split/replicas/pinned cuda_device)."""
+    if not isinstance(cfg, dict):
+        return False
+    if not poly_engine(cfg):
+        return False
+    if cfg.get("backend") not in (None, "cuda"):
+        return False
+    if cfg.get("replicas") or cfg.get("split_serve"):
+        return False
+    try:
+        gpus = _cfg_gpu_list(cfg)
+    except (TypeError, ValueError):
+        return False
+    if len(gpus) > 1:
+        return False
+    if "args" in cfg and layer_split_of(cfg):
+        return False
+    vis = vcfg if isinstance(vcfg, dict) else (cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None)
+    if vis and vis.get("cuda_device") is not None:
+        return False
+    if any(str(a).split("=", 1)[0] in _CUDA_MULTI_GPU_ARGS for a in (cfg.get("args") or ())):
+        return False
+    return True
+
+
+def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """Strict hardware-tier whitelist matching engine/src/poly/cuda_hw_topo.hpp:is_cuda_sm120_8g_wddm_tier.
+    Fail-closed on any missing or unknown field; zero subprocess calls off Windows."""
+    if sys.platform != "win32":
+        return False
+    if _cuda_autotune_off(_effective_env(cfg, env)):
+        return False
+    if vision_reader.shared_memory_nvidia_host():
+        return False
+    if isinstance(cfg, dict):
+        if cfg.get("backend") not in (None, "cuda"):
+            return False
+        if cfg.get("replicas") or cfg.get("split_serve"):
+            return False
+        if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("cuda_device") is not None:
+            return False
+        try:
+            gpus = _cfg_gpu_list(cfg)
+        except (TypeError, ValueError):
+            return False
+        if len(gpus) > 1:
+            return False
+        if cfg.get("cuda_device") is None and not gpus:
+            cvd_set, cvd_tokens = _cuda_visible_devices(cfg, env=env)
+            if cvd_set and len(cvd_tokens) != 1:
+                return False
+        if any(str(a).split("=", 1)[0] in _CUDA_MULTI_GPU_ARGS for a in (cfg.get("args") or ())):
+            return False
+    if _qwen4_host_ram_gib() < WIN_SM120_8G_MIN_HOST_RAM_GIB:
+        return False
+    info = _cuda_gpu_info(cfg or {}, env=env)
+    if not info:
+        return False
+    return (
+        info.get("compute_cap") == (12, 0)
+        and info.get("driver_model") == "WDDM"
+        and WIN_SM120_8G_VRAM_MIN_MIB <= int(info.get("total_mib") or 0) <= WIN_SM120_8G_VRAM_MAX_MIB
+    )
+
+
+def _cuda_elastic_budget_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """Tighter CUDA elastic vision sizing and on-demand coexistence: explicit env var wins
+    (even over STRATA_CUDA_AUTOTUNE=0), else default ON strictly on Windows 8 GiB sm_120 WDDM."""
+    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _effective_env(cfg, env))
+    if ov is not None:
+        return ov
+    return _is_win_sm120_8g_wddm_gpu(cfg, env)
+
+
+def _cuda_fast_handoff_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """Skip the 0.2 s post-shrink sleep when engine reports enough free VRAM: explicit env var wins
+    (even over STRATA_CUDA_AUTOTUNE=0), else default ON strictly on Windows 8 GiB sm_120 WDDM."""
+    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_FAST_HANDOFF", _effective_env(cfg, env))
+    if ov is not None:
+        return ov
+    return _is_win_sm120_8g_wddm_gpu(cfg, env)
+
+
+def _cuda_vit_fast_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """CUDA vision fast path (no dead 1 GiB score buffer): explicit env var wins
+    (even over STRATA_CUDA_AUTOTUNE=0), else default ON strictly on Windows 8 GiB sm_120 WDDM."""
+    ov = _parse_tri_bool_env("STRATA_VIT_CUDA_FAST", _effective_env(cfg, env))
+    if ov is not None:
+        return ov
+    return _is_win_sm120_8g_wddm_gpu(cfg, env)
+
+
+def _service_vision_fast_handoff(v) -> bool:
+    """Resolve fast VRAM handoff for Service._vision_up using explicit env > STRATA_CUDA_AUTOTUNE=0 >
+    cached Vision._cuda_fast_handoff_default > tier probe for test doubles."""
+    v_cfg = getattr(v, "_vision_cfg", None)
+    v_env = getattr(v, "_vision_env", None)
+    eff_env = _effective_env(v_cfg, v_env)
+    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_FAST_HANDOFF", eff_env)
+    if ov is not None:
+        return ov
+    if _cuda_autotune_off(eff_env):
+        return False
+    cached = getattr(v, "_cuda_fast_handoff_default", None)
+    if isinstance(cached, bool):
+        return cached
+    return bool(
+        getattr(v, "elastic", False)
+        and not getattr(v, "on_cpu", False)
+        and _cuda_fast_handoff_enabled(v_cfg, v_env)
+    )
+
+
+def _vision_on_demand_decision(cfg: dict) -> tuple[bool, bool]:
+    """Return `(on_demand, is_win8g_poly)` with at most one nvidia-smi probe."""
+    vis = cfg.get("vision")
+    if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
+        return False, False
+    if vis.get("cuda_device") is not None:
+        return False, False
+    backend = cfg.get("backend")
+    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
+    if sys.platform == "darwin":
+        if backend not in (None, "metal"):
+            return False, False
+        if name != vision_reader.CPU_READER:
+            return False, False
+        ram = _darwin_total_ram_bytes()
+        return (ram is not None and ram <= DARWIN_SMALL_RAM_VISION_MAX_BYTES), False
+    if backend not in (None, "cuda", "hip"):
+        return False, False
+    args = [str(a) for a in (cfg.get("args") or [])]
+    gpus = gpu_list(cfg)
+    if (
+        backend in (None, "cuda")
+        and len(gpus) <= 1
+        and not vision_reader.shared_memory_nvidia_host()
+        and name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    ):
+        ov = _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _effective_env(cfg, None))
+        if ov is True:
+            if cfg.get("replicas") or cfg.get("split_serve"):
+                return False, False
+            if not gpus:
+                cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
+                if cvd_set and len(cvd_tokens) > 1:
+                    return False, False
+            if any(a.split("=", 1)[0] in _CUDA_MULTI_GPU_ARGS for a in args):
+                return False, False
+            if poly_engine(cfg):
+                total_mib = _cuda_gpu_total_mib(cfg)
+                if total_mib is not None and total_mib <= 25 * 1024:
+                    return True, False
+        elif ov is None and sys.platform == "win32" and poly_engine(cfg):
+            if _cuda_elastic_budget_enabled(cfg):
+                return True, True
+    if len(gpus) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
+        return False, False
+    if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
+        return (
+            VISION_ON_DEMAND_AMD_BY_DEFAULT
+            and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe")
+            and bool(vis.get("cpu_exe"))
+        ), False
+    if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
+        return False, False
+    return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe"), False
 
 
 def vision_on_demand_by_default(cfg: dict) -> bool:
@@ -23353,49 +23639,7 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise;
     or on <= 24 GiB macOS Metal (strata-vision, where the encoder unloads immediately after encoding before prompt prefill).  Not Intel, not > 24 GiB Macs,
     not a reader pinned to another card (vision.cuda_device)."""
-    vis = cfg.get("vision")
-    if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
-        return False
-    if vis.get("cuda_device") is not None:
-        return False
-    backend = cfg.get("backend")
-    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
-    if sys.platform == "darwin":
-        if backend not in (None, "metal"):
-            return False
-        if name != vision_reader.CPU_READER:
-            return False
-        ram = _darwin_total_ram_bytes()
-        return ram is not None and ram <= DARWIN_SMALL_RAM_VISION_MAX_BYTES
-    if backend not in (None, "cuda", "hip"):
-        return False
-    args = [str(a) for a in (cfg.get("args") or [])]
-    if (
-        _cuda_elastic_budget_enabled()
-        and backend in (None, "cuda")
-        and len(gpu_list(cfg)) <= 1
-        and not vision_reader.shared_memory_nvidia_host()
-        and name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
-    ):
-        if cfg.get("replicas") or cfg.get("split_serve"):
-            return False
-        if not gpu_list(cfg):
-            cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
-            if cvd_set and len(cvd_tokens) > 1:
-                return False
-        if any(a.split("=", 1)[0] in ("--peer-device", "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3", "--layer-split") for a in args):
-            return False
-        if poly_engine(cfg):
-            total_mib = _cuda_gpu_total_mib(cfg)
-            if total_mib is not None and total_mib <= 25 * 1024:
-                return True
-    if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
-        return False
-    if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
-        return VISION_ON_DEMAND_AMD_BY_DEFAULT and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
-    if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
-        return False
-    return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    return _vision_on_demand_decision(cfg)[0]
 
 
 def apply_vision_defaults(cfg: dict) -> dict:
@@ -23409,7 +23653,8 @@ def apply_vision_defaults(cfg: dict) -> dict:
     A config that says "vram_elastic" itself, and AMD (no shrinking expert cache on HIP), keep the room in the reserve as before: the reserve
     setup writes for a GPU reader that stays on the card (700 MiB, or none) becomes VISION_RESERVE_MIB; a reserve the person or the app chose
     (any other number) is kept."""
-    if not vision_on_demand_by_default(cfg):
+    on_demand, is_win8g_poly = _vision_on_demand_decision(cfg)
+    if not on_demand:
         return cfg
     if sys.platform == "darwin":
         vis = {**cfg["vision"], "elastic": True}
@@ -23418,6 +23663,19 @@ def apply_vision_defaults(cfg: dict) -> dict:
         cfg["vision"] = vis
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}
+    if (
+        sys.platform == "win32"
+        and poly_engine(cfg)
+        and "elastic_release_after_encode" not in cfg["vision"]
+        and (
+            is_win8g_poly
+            or (
+                _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _effective_env(cfg, None)) is True
+                and _is_win_sm120_8g_wddm_gpu(cfg)
+            )
+        )
+    ):
+        cfg["vision"]["elastic_release_after_encode"] = True
     if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
         cfg["vram_elastic"] = True                     # the cache gives the reader its room when a picture comes; nothing is held back before
         return cfg
@@ -23664,7 +23922,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         if shm_enabled() and shm_available():
             sweep_orphan_linux_shm()
         vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                        env=vision_env(cfg, env), lazy=lazy)
+                        env=vision_env(cfg, env), lazy=lazy,
+                        allow_win8g_default=_win8g_vision_default_allowed(cfg, vcfg))
     print("model unloaded; the first request loads it ..." if lazy else
           "loading the model (the first start takes a minute or two) ...", flush=True)
     warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080

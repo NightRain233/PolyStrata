@@ -62,6 +62,18 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifdef pascal
+#undef pascal
+#endif
+#endif
 #define VIT_COMPUTE_32F CUBLAS_COMPUTE_32F
 #define VIT_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT
 #define VIT_SHFL_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
@@ -2593,6 +2605,42 @@ static cudaError_t set_device_retrying(int device) {
     }
 }
 
+#if !defined(STRATA_VIT_HIP)
+static std::string vit_ascii_trim_lower(const char* raw) {
+    if (!raw) return {};
+    const char* b = raw;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') ++b;
+    const char* e = b + std::strlen(b);
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    std::string out;
+    out.reserve(static_cast<size_t>(e - b));
+    for (const char* p = b; p < e; ++p) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+bool vit_gpu_cuda_fast_enabled(bool is_windows, bool is_wddm, bool is_single_discrete_gpu,
+                               int major, int minor, uint64_t total_vram_bytes,
+                               uint64_t host_ram_bytes, const char* fast_env,
+                               const char* autotune_env) {
+    const std::string fast = vit_ascii_trim_lower(fast_env);
+    if (!fast.empty()) {
+        if (fast == "1" || fast == "true" || fast == "on" || fast == "yes") return true;
+        if (fast == "0" || fast == "false" || fast == "off" || fast == "no") return false;
+        return std::atoi(fast.c_str()) != 0;
+    }
+    const std::string auto_s = vit_ascii_trim_lower(autotune_env);
+    if (auto_s == "0" || auto_s == "false" || auto_s == "off" || auto_s == "no") return false;
+    return is_windows && is_wddm && is_single_discrete_gpu && major == 12 && minor == 0 &&
+           total_vram_bytes >= (uint64_t(7) << 30) &&
+           total_vram_bytes <= (uint64_t(10) << 30) &&
+           host_ram_bytes >= (uint64_t(28) << 30);
+}
+#endif
+
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
@@ -2630,12 +2678,11 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     bool fa_default = false;      // the fused attention is the default on gfx1151 (below); STRATA_VIT_FA overrides it either way
 #endif
 #if !defined(STRATA_VIT_HIP)
-    bool pascal = false;
-    {   // Pascal (compute capability 6.x): the larger score chunk below; BF16 matrices take K_HF as on every other CUDA card (see bf16_mode)
-        cudaDeviceProp p;
-        if (cudaGetDeviceProperties(&p, device) == cudaSuccess && p.major == 6) pascal = true;
-        (void) cudaGetLastError();
-    }
+    bool is_pascal = false;
+    cudaDeviceProp dev_prop{};
+    const bool got_prop = (cudaGetDeviceProperties(&dev_prop, device) == cudaSuccess);
+    if (got_prop && dev_prop.major == 6) is_pascal = true;   // Pascal (compute capability 6.x): larger score chunk below
+    (void) cudaGetLastError();
 #else
     {   // gfx1151 (Strix Halo): every product with a 16-bit result and float32 accumulation, BF16 matrices held as F16, so all of them run rocBLAS's tuned
         // HH_HPA kernels (F16 results, 10-bit mantissa).  Strix, 18 pictures at 1,024 tokens: Qwen3.8 0.54-0.83 of mtmd-HIP's time (median 0.66), Qwen3.6
@@ -2658,7 +2705,35 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), m.bf16_mode);
     if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
 #if !defined(STRATA_VIT_HIP)
-    if (const char* e = std::getenv("STRATA_VIT_CUDA_FAST")) m.cuda_fast = std::atoi(e) != 0;
+    {
+        uint64_t host_ram_bytes = 0;
+#if defined(_WIN32)
+        constexpr bool is_win = true;
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) host_ram_bytes = static_cast<uint64_t>(ms.ullTotalPhys);
+#else
+        constexpr bool is_win = false;
+#endif
+        int dev_count = 0;
+        const bool got_count = (cudaGetDeviceCount(&dev_count) == cudaSuccess);
+        (void) cudaGetLastError();
+        int tcc_attr = 0;
+        const bool got_tcc = (cudaDeviceGetAttribute(&tcc_attr, cudaDevAttrTccDriver, device) == cudaSuccess);
+        (void) cudaGetLastError();
+        const bool is_wddm = got_tcc ? (tcc_attr == 0) : (got_prop && dev_prop.tccDriver == 0);
+        const bool is_single_discrete = got_count && dev_count == 1 && got_prop && dev_prop.integrated == 0;
+        m.cuda_fast = vit_gpu_cuda_fast_enabled(
+            is_win,
+            is_wddm,
+            is_single_discrete,
+            got_prop ? dev_prop.major : 0,
+            got_prop ? dev_prop.minor : 0,
+            got_prop ? static_cast<uint64_t>(dev_prop.totalGlobalMem) : 0ULL,
+            host_ram_bytes,
+            std::getenv("STRATA_VIT_CUDA_FAST"),
+            std::getenv("STRATA_CUDA_AUTOTUNE"));
+    }
 #endif
     m.trace = std::getenv("STRATA_TRACE") != nullptr;
     {
@@ -2740,7 +2815,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     // size of 72, and more queries per product made a 1,024-token picture 1,242 -> 1,064 ms on a P100 (BF16 file: at 1,362 MiB against mtmd-GPU's 1,364;
     // RESULTS-OWN-3V.md 16.1).  F16 file (Qwen3.6) on a P100: 1,243 -> 1,064 ms, 270 -> 263 ms at 350 tokens, rule 1 unchanged (min / mean 0.999865 / 0.999969 on 18 pictures)
     // (RESULTS-OWN-3V.md PART G), 48 MB more than the 16 MB chunk.
-    if (pascal && !m.layers.empty() && (m.layers[0].qkv.kind == K_BH || m.layers[0].qkv.kind == K_HF || m.layers[0].qkv.kind == K_F16)) m.kScoreElems = (size_t) 32 << 20;
+    if (is_pascal && !m.layers.empty() && (m.layers[0].qkv.kind == K_BH || m.layers[0].qkv.kind == K_HF || m.layers[0].qkv.kind == K_F16)) m.kScoreElems = (size_t) 32 << 20;
 #endif
     if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
     if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }

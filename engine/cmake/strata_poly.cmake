@@ -1110,6 +1110,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                            ${_strata_gpu_runtime_target})
     add_test(NAME poly_qsa_pair_nvfp4_test COMMAND poly_qsa_pair_nvfp4_test)
     set_tests_properties(poly_qsa_pair_nvfp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_executable(poly_qsa_pair_q8_test src/poly/qsa_pair_q8_test.cu)
+    target_include_directories(poly_qsa_pair_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                             ${_strata_gpu_include_directories})
+    target_link_libraries(poly_qsa_pair_q8_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                        ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                        ${_strata_gpu_runtime_target})
+    add_test(NAME poly_qsa_pair_q8_test COMMAND poly_qsa_pair_q8_test)
+    set_tests_properties(poly_qsa_pair_q8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     # Opt-in single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 (STRATA_POLY_QSA_TOPK_V2=1): parity, graph, --bench
     add_executable(poly_qsa_topk_v2_test src/poly/qsa_topk_v2_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
     target_include_directories(poly_qsa_topk_v2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
