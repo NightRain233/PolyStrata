@@ -4912,8 +4912,7 @@ int serve(Session& ss) {
     } batch_df2_adapt;
     auto sync_slot_sam = [](Slot& sl) {
         if (!sl.sam) sl.sam = std::make_unique<strata::poly::ContextSuffixAutomaton>();
-        sl.sam->sync_to(sl.held.data(), (int) sl.held.size());
-        sl.sam->push(sl.next);
+        sl.sam->sync_to_with_next(sl.held.data(), (int) sl.held.size(), sl.next);
     };
     // --basinkv-pool-mib: the shared cold pool fails a slot's sequence, not the engine.  end_slot(): its answer
     // ends (BDONE ... length) and its sequence starts again empty.  lost(): the sequences whose blocks the pool
