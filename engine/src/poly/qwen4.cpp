@@ -23023,16 +23023,15 @@ bool Qwen4::a10_ffn_skips_xq(const Layer& L, int il, int n) const {
                                                       : ((L.gu2() & 7ULL) == 0ULL))) &&
             (!(opt_.graphs || capturing) || metal_detail::moe_a10_b64_scratch_allocated_bytes() > 0);
         const bool mpp_a10_ok =
-            !L.planar_moe_n16 &&
             !capturing &&
             (!opt_.graphs || ro_step_verify_ || !L.fixed || b64_moe_ok) &&
             poly::metal_moe_mpp_a10_enabled() &&
-            poly::metal_moe_gu_f16_k256_enabled() &&
+            (L.planar_moe_n16 || poly::metal_moe_gu_f16_k256_enabled()) &&
             poly::metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
                                               L.planar_q6_n8, L.planar_moe_n16) &&
             poly::metal_moe_mpp_a10_off_aligned((int) L.gu_type, L.gu_bytes) &&
-            (L.planar_q6_n8 ? ((L.gu2() & 15ULL) == 0ULL)
-                            : poly::metal_moe_mpp_a10_off_aligned((int) L.d_type, L.gu2()));
+            ((L.planar_q6_n8 || L.planar_moe_n16) ? ((L.gu2() & 15ULL) == 0ULL)
+                                                  : poly::metal_moe_mpp_a10_off_aligned((int) L.d_type, L.gu2()));
         return mpp_a10_ok || b64_moe_ok;
     }
     if (!can_moe_parallel_wave(L, il, n) || !can_moe_a10(L, il, n)) return false;
