@@ -468,7 +468,7 @@ kernel void poly_a10_b64_2x32_k8(constant DenseA10B64Args& a [[buffer(0)]],
 }
 
 // 2) TM=64, M_ACC=1, TN=16, TK=64, K_SG=1 (32 threads/TG, 0 B TGSM, 0 barriers, direct store).
-//    Selected for rows >= 33 && sum_no > 2048.
+//    Selected for rows in [33, 64] and [97, 256] when sum_no > 2048.
 kernel void poly_a10_b64_1x64_k64_sg1(constant DenseA10B64Args& a [[buffer(0)]],
                                       uint3 tg [[threadgroup_position_in_grid]],
                                       ushort sg [[simdgroup_index_in_threadgroup]],
@@ -591,7 +591,7 @@ kernel void poly_a10_b64_1x64_k8(constant DenseA10B64Args& a [[buffer(0)]],
 }
 
 // 4) TM=64, M_ACC=1, TN=16, TK=64, K_SG=4 (128 threads/TG, 16 KiB red).
-//    Selected for rows in [65, 128] && sum_no <= 2048.
+//    Selected for rows in [97, 128] && sum_no <= 2048.
 kernel void poly_a10_b64_1x64_k64_sg4(constant DenseA10B64Args& a [[buffer(0)]],
                                       uint3 tg [[threadgroup_position_in_grid]],
                                       ushort sg [[simdgroup_index_in_threadgroup]],
@@ -721,6 +721,161 @@ kernel void poly_a10_b64_1x64_k2(constant DenseA10B64Args& a [[buffer(0)]],
         const int f = idx & 15;
         if (n0 + f < cur_no) {
             y_base[ulong(r0 + r) * ulong(cur_no) + ulong(n0 + f)] = red[0][idx] + red[1][idx];
+        }
+    }
+}
+
+// 6) Single-dispatch hybrid 64-or-32 (TILE_M=64, gz = ceil(rows/64), TN=16, TK=64, K_SG=1,
+//    32 threads/TG, 0 B TGSM, 0 barriers, direct store): executes TM=32 when rows_rem <= 32
+//    (tg.z == 1 for rows in [65, 96]), else TM=64.
+//    Selected for rows in [65, 96] && sum_no > 2048.
+kernel void poly_a10_b64_64_or_32_k64_sg1(constant DenseA10B64Args& a [[buffer(0)]],
+                                          uint3 tg [[threadgroup_position_in_grid]],
+                                          ushort sg [[simdgroup_index_in_threadgroup]],
+                                          ushort lane [[thread_index_in_simdgroup]]) {
+    (void) sg;
+    (void) lane;
+    constexpr int TN = 16;
+    constexpr int TK = 64;
+    constexpr int TILE_M = 64;
+
+    B64_MAT_SELECT(TN, TILE_M)
+    const int k_start = 0;
+    const int k_end = a.ni;
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.w[j]);
+    device half* x_h = a.x_h;
+    device float* y_base = a.y[j];
+    const bool full_n = (n0 + TN <= cur_no);
+    const bool k64_aligned = (((k_start | k_end) & 63) == 0);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+        x_h, dextents<int32_t, 2>(a.ni, a.rows));
+
+    if (rows_rem <= 32) {
+        constexpr int TM = 32;
+        const int r_cnt0 = rows_rem;
+        constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroup> op;
+        auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+        auto mA_ref = tX.slice(0, r0);
+        auto acc0 = B64_MK_ACC(op, mA_ref, rw);
+
+        const uint16_t acc_cap = acc0.get_capacity();
+        for (uint16_t i = 0; i < acc_cap; ++i) {
+            if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+        }
+
+        const uint16_t rw_cap = rw.get_capacity();
+        const bool full_m = (rows_rem >= TM);
+        bool handled_fast = false;
+
+#define B64_RUN_H32(KK, FULL_M) \
+    { auto _mA = tX.slice((KK), r0); op.run(_mA, rw, acc0); }
+
+        B64_TK64_MAIN(B64_RUN_H32)
+#undef B64_RUN_H32
+
+        tensor<device float, dextents<int32_t, 2>, tensor_inline> tY0(
+            y_base + ulong(r0) * ulong(cur_no), dextents<int32_t, 2>(cur_no, r_cnt0));
+        auto mY0 = tY0.slice(n0, 0);
+        acc0.store(mY0);
+    } else {
+        constexpr int TM = 64;
+        const int r_cnt0 = min(TM, rows_rem);
+        constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroup> op;
+        auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+        auto mA_ref = tX.slice(0, r0);
+        auto acc0 = B64_MK_ACC(op, mA_ref, rw);
+
+        const uint16_t acc_cap = acc0.get_capacity();
+        for (uint16_t i = 0; i < acc_cap; ++i) {
+            if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+        }
+
+        const uint16_t rw_cap = rw.get_capacity();
+        const bool full_m = (rows_rem >= TM);
+        bool handled_fast = false;
+
+#define B64_RUN_H64(KK, FULL_M) \
+    { auto _mA = tX.slice((KK), r0); op.run(_mA, rw, acc0); }
+
+        B64_TK64_MAIN(B64_RUN_H64)
+#undef B64_RUN_H64
+
+        tensor<device float, dextents<int32_t, 2>, tensor_inline> tY0(
+            y_base + ulong(r0) * ulong(cur_no), dextents<int32_t, 2>(cur_no, r_cnt0));
+        auto mY0 = tY0.slice(n0, 0);
+        acc0.store(mY0);
+    }
+}
+
+// 7) TM=32, M_ACC=1, TN=16, TK=64, K_SG=4 (128 threads/TG, 8 KiB red, TILE_M=32, gz = ceil(rows/32)).
+//    Selected for rows in [65, 96] && sum_no <= 2048.
+kernel void poly_a10_b64_1x32_k64_sg4(constant DenseA10B64Args& a [[buffer(0)]],
+                                      uint3 tg [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int TM = 32;
+    constexpr int TN = 16;
+    constexpr int TK = 64;
+    constexpr int K_SG = 4;
+    constexpr int TILE_M = 32;
+
+    B64_MAT_SELECT(TN, TILE_M)
+    const int r_cnt0 = min(TM, rows_rem);
+
+    alignas(16) threadgroup float red[K_SG][TM * TN];
+    const int n_blks = a.ni >> 5;
+    const int k_start = ((int(sg) * n_blks) / K_SG) << 5;
+    const int k_end = (((int(sg) + 1) * n_blks) / K_SG) << 5;
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.w[j]);
+    device half* x_h = a.x_h;
+
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+        x_h, dextents<int32_t, 2>(a.ni, a.rows));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA_ref = tX.slice(0, r0);
+    auto acc0 = B64_MK_ACC(op, mA_ref, rw);
+
+    const uint16_t acc_cap = acc0.get_capacity();
+    for (uint16_t i = 0; i < acc_cap; ++i) {
+        if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+    }
+
+    const uint16_t rw_cap = rw.get_capacity();
+    const bool full_n = (n0 + TN <= cur_no);
+    const bool full_m = (rows_rem >= TILE_M);
+    const bool k64_aligned = (((k_start | k_end) & 63) == 0);
+    bool handled_fast = false;
+
+#define B64_RUN_1ACC(KK, FULL_M) \
+    { auto _mA = tX.slice((KK), r0); op.run(_mA, rw, acc0); }
+
+    B64_TK64_MAIN(B64_RUN_1ACC)
+#undef B64_RUN_1ACC
+
+    device float* y_base = a.y[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tRed(
+        red[sg], dextents<int32_t, 2>(TN, TM));
+    acc0.store(tRed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int tid = int(sg) * 32 + int(lane);
+    const int tot = r_cnt0 * TN;
+    for (int idx = tid; idx < tot; idx += K_SG * 32) {
+        const int r = idx >> 4;
+        const int f = idx & 15;
+        if (n0 + f < cur_no) {
+            const float s = (red[0][idx] + red[1][idx]) + (red[2][idx] + red[3][idx]);
+            y_base[ulong(r0 + r) * ulong(cur_no) + ulong(n0 + f)] = s;
         }
     }
 }

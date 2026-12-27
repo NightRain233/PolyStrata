@@ -27296,6 +27296,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GR_A10_B32_R127",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10_b32.cpp",
+     "line": 119,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Apple10 Metal 4 row-ceiling unlock raising gr_a10_b32 from rows <= 64 to rows <= 127 (requires STRATA_METAL_GR_A10_B32=1; overridden by STRATA_METAL_GR_A10_B32_R256=1). Keeps rows >= 128 on gr_mpp_i8. Uses a separate lazy process-lifetime 128-row-aligned scratch (~3.52 MiB main + ~72.5 KiB devlo) and allocates strictly 0 bytes when disabled or on non-Apple10. Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1; OFF on apple10-64g+, apple10-base-64g+, other Metal tiers, future Apple11, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GR_A10_B32_R256",
    "backends": [
     "metal"

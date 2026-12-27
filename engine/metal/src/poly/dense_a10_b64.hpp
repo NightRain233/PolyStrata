@@ -11,7 +11,7 @@ namespace strata::poly {
 
 /// Tier-aware opt-in gate (STRATA_METAL_DENSE_A10_B64; default ON on apple10-ultra-96g+
 /// under STRATA_METAL_AUTOTUNE=1, OFF on all other tiers). Returns true only when enabled AND
-/// running on Apple10 with Metal4Mpp, optimize(), !force_m3, and all 6 pipelines ready.
+/// running on Apple10 with Metal4Mpp, optimize(), !force_m3, and all 8 pipelines ready.
 /// When disabled or ineligible: allocates 0 bytes of scratch and compiles 0 pipelines.
 bool metal_dense_a10_b64_enabled() noexcept;
 
@@ -24,7 +24,7 @@ inline constexpr bool metal_dense_a10_b64_decode_rows_ok(int n) noexcept {
 /// Test-only runtime override for STRATA_METAL_DENSE_A10_B64 (-1 = env default, 0 = off, 1 = on).
 void metal_dense_a10_b64_set_override(int v) noexcept;
 
-/// Compile all 6 dense_a10_b64 Metal 4 pipelines and pre-allocate the 2.0 MiB FP16 activation
+/// Compile all 8 dense_a10_b64 Metal 4 pipelines and pre-allocate the 2.0 MiB FP16 activation
 /// scratch once on Apple10 when enabled so Metal ICB graph capture is lazy-free.
 /// Immediate no-op when disabled or ineligible.
 void warm_dense_a10_b64_pipelines();
@@ -65,8 +65,11 @@ bool dense_a10_b64_flag_on() noexcept;
 /// True iff dense_a10_b64 pipeline compilation has been triggered (false when OFF or ineligible).
 bool dense_a10_b64_pipelines_probed() noexcept;
 
-/// Deterministic kernel dispatch selector for (rows, sum_no); optionally outputs threadgroup width.
-const char* dense_a10_b64_pick_kernel(int rows, uint64_t sum_no, uint32_t* threads_out = nullptr) noexcept;
+/// Deterministic kernel dispatch selector for (rows, sum_no); optionally outputs threadgroup width
+/// and M tile height (`tile_m_out`: 32 for 1x32_k64_sg4, 64 for all other kernels).
+const char* dense_a10_b64_pick_kernel(int rows, uint64_t sum_no,
+                                      uint32_t* threads_out = nullptr,
+                                      uint32_t* tile_m_out = nullptr) noexcept;
 
 }  // namespace metal_detail
 }  // namespace strata::poly

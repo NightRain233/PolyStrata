@@ -170,6 +170,7 @@ std::vector<float> ref_gemm_sampled(const uint8_t* w_raw, int ni, const std::vec
 
 struct ParityStat {
     double cos_sim = 1.0;
+    double rel_l2 = 0.0;
     double max_abs = 0.0;
     double max_rel = 0.0;
     size_t nan_inf = 0;
@@ -178,28 +179,33 @@ struct ParityStat {
 
 ParityStat check_sampled(const std::vector<float>& got, int rows, int no,
                          const std::vector<int>& cols, const std::vector<float>& ref,
-                         double min_cos = 0.999999, double max_abs_lim = 1e-3) {
+                         double min_cos = 0.999999, double max_abs_lim = 1e-3,
+                         double max_rel_l2 = 1e-4) {
     ParityStat st;
     for (float v : got) {
         if (!std::isfinite(v)) ++st.nan_inf;
     }
-    double drg = 0.0, nr = 0.0, ng = 0.0;
+    double drg = 0.0, nr = 0.0, ng = 0.0, diff2 = 0.0;
     for (int r = 0; r < rows; ++r) {
         for (size_t ci = 0; ci < cols.size(); ++ci) {
             const float gv = got[size_t(r) * size_t(no) + size_t(cols[ci])];
             const float rv = ref[size_t(r) * cols.size() + ci];
             if (!std::isfinite(gv) || !std::isfinite(rv)) continue;
-            const double d = std::fabs(double(gv) - double(rv));
-            st.max_abs = std::max(st.max_abs, d);
-            st.max_rel = std::max(st.max_rel, d / std::max(std::fabs(double(rv)), 1e-3));
+            const double d = double(gv) - double(rv);
+            const double ad = std::fabs(d);
+            st.max_abs = std::max(st.max_abs, ad);
+            st.max_rel = std::max(st.max_rel, ad / std::max(std::fabs(double(rv)), 1e-3));
             drg += double(rv) * double(gv);
             nr += double(rv) * double(rv);
             ng += double(gv) * double(gv);
+            diff2 += d * d;
         }
     }
     const double den = std::sqrt(nr) * std::sqrt(ng);
     st.cos_sim = (den > 0.0) ? (drg / den) : (st.max_abs == 0.0 ? 1.0 : 0.0);
+    st.rel_l2 = (nr > 0.0) ? std::sqrt(diff2 / nr) : std::sqrt(diff2);
     st.ok = (st.nan_inf == 0 && std::isfinite(st.cos_sim) && st.cos_sim >= min_cos &&
+             std::isfinite(st.rel_l2) && (max_rel_l2 <= 0.0 || st.rel_l2 <= max_rel_l2) &&
              (max_abs_lim <= 0.0 || st.max_abs <= max_abs_lim));
     return st;
 }
@@ -387,42 +393,53 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
         }
     }
 
-    // Kernel selector boundaries (all 5 dispatch buckets).
+    // Kernel selector boundaries (all 7 dispatch buckets, including threads & tile_m).
     struct PickCase {
         int rows;
         uint64_t sum_no;
         const char* want_name;
         uint32_t want_threads;
+        uint32_t want_tile_m;
     };
     constexpr PickCase kPickCases[] = {
-        {17,  512,   "poly_a10_b64_2x32_k8",      256u},
-        {32,  12352, "poly_a10_b64_2x32_k8",      256u},
-        {33,  2048,  "poly_a10_b64_1x64_k8",      256u},
-        {64,  2048,  "poly_a10_b64_1x64_k8",      256u},
-        {33,  2049,  "poly_a10_b64_1x64_k64_sg1", 32u},
-        {64,  12352, "poly_a10_b64_1x64_k64_sg1", 32u},
-        {65,  2048,  "poly_a10_b64_1x64_k64_sg4", 128u},
-        {96,  1024,  "poly_a10_b64_1x64_k64_sg4", 128u},
-        {128, 2048,  "poly_a10_b64_1x64_k64_sg4", 128u},
-        {128, 9216,  "poly_a10_b64_1x64_k64_sg1", 32u},
-        {129, 2048,  "poly_a10_b64_1x64_k2",      64u},
-        {251, 512,   "poly_a10_b64_1x64_k2",      64u},
-        {256, 2048,  "poly_a10_b64_1x64_k2",      64u},
-        {256, 12352, "poly_a10_b64_1x64_k64_sg1", 32u},
+        {17,  512,   "poly_a10_b64_2x32_k8",          256u, 64u},
+        {32,  12352, "poly_a10_b64_2x32_k8",          256u, 64u},
+        {33,  2048,  "poly_a10_b64_1x64_k8",          256u, 64u},
+        {64,  2048,  "poly_a10_b64_1x64_k8",          256u, 64u},
+        {33,  2049,  "poly_a10_b64_1x64_k64_sg1",     32u,  64u},
+        {64,  12352, "poly_a10_b64_1x64_k64_sg1",     32u,  64u},
+        {65,  512,   "poly_a10_b64_1x32_k64_sg4",     128u, 32u},
+        {68,  1024,  "poly_a10_b64_1x32_k64_sg4",     128u, 32u},
+        {80,  2048,  "poly_a10_b64_1x32_k64_sg4",     128u, 32u},
+        {96,  2048,  "poly_a10_b64_1x32_k64_sg4",     128u, 32u},
+        {65,  2049,  "poly_a10_b64_64_or_32_k64_sg1", 32u,  64u},
+        {68,  4096,  "poly_a10_b64_64_or_32_k64_sg1", 32u,  64u},
+        {80,  6144,  "poly_a10_b64_64_or_32_k64_sg1", 32u,  64u},
+        {96,  8192,  "poly_a10_b64_64_or_32_k64_sg1", 32u,  64u},
+        {97,  2048,  "poly_a10_b64_1x64_k64_sg4",     128u, 64u},
+        {128, 2048,  "poly_a10_b64_1x64_k64_sg4",     128u, 64u},
+        {97,  2049,  "poly_a10_b64_1x64_k64_sg1",     32u,  64u},
+        {128, 9216,  "poly_a10_b64_1x64_k64_sg1",     32u,  64u},
+        {129, 2048,  "poly_a10_b64_1x64_k2",          64u,  64u},
+        {251, 512,   "poly_a10_b64_1x64_k2",          64u,  64u},
+        {256, 2048,  "poly_a10_b64_1x64_k2",          64u,  64u},
+        {256, 12352, "poly_a10_b64_1x64_k64_sg1",     32u,  64u},
     };
     for (const auto& pc : kPickCases) {
         uint32_t th = 0u;
-        const char* got = md::dense_a10_b64_pick_kernel(pc.rows, pc.sum_no, &th);
-        if (!got || std::strcmp(got, pc.want_name) != 0 || th != pc.want_threads) {
-            std::printf("FAIL pick_kernel(rows=%d, sum_no=%llu): got %s (%u), want %s (%u)\n",
+        uint32_t tm = 0u;
+        const char* got = md::dense_a10_b64_pick_kernel(pc.rows, pc.sum_no, &th, &tm);
+        if (!got || std::strcmp(got, pc.want_name) != 0 ||
+            th != pc.want_threads || tm != pc.want_tile_m) {
+            std::printf("FAIL pick_kernel(rows=%d, sum_no=%llu): got %s (th=%u tm=%u), want %s (th=%u tm=%u)\n",
                         pc.rows, static_cast<unsigned long long>(pc.sum_no),
-                        got ? got : "null", th, pc.want_name, pc.want_threads);
+                        got ? got : "null", th, tm, pc.want_name, pc.want_threads, pc.want_tile_m);
             ++bad;
         }
     }
 
     if (bad == 0) {
-        std::printf("PASS default-OFF / non-Apple10 / force_m3 / non-Metal4Mpp / optimize=false / 5-bucket selector (0 B, 0 pipelines)\n");
+        std::printf("PASS default-OFF / non-Apple10 / force_m3 / non-Metal4Mpp / optimize=false / 7-bucket selector (0 B, 0 pipelines)\n");
     }
     return bad;
 }
@@ -544,12 +561,14 @@ int test_compile_all_pipelines() {
         uint32_t min_threads;
     };
     constexpr Spec kSpecs[] = {
-        {"poly_a10_b64_f32_to_half",   false, 256u},
-        {"poly_a10_b64_2x32_k8",       true,  256u},
-        {"poly_a10_b64_1x64_k64_sg1",  true,  32u},
-        {"poly_a10_b64_1x64_k8",       true,  256u},
-        {"poly_a10_b64_1x64_k64_sg4",  true,  128u},
-        {"poly_a10_b64_1x64_k2",       true,  64u},
+        {"poly_a10_b64_f32_to_half",      false, 256u},
+        {"poly_a10_b64_2x32_k8",          true,  256u},
+        {"poly_a10_b64_1x64_k64_sg1",     true,  32u},
+        {"poly_a10_b64_64_or_32_k64_sg1", true,  32u},
+        {"poly_a10_b64_1x64_k8",          true,  256u},
+        {"poly_a10_b64_1x32_k64_sg4",     true,  128u},
+        {"poly_a10_b64_1x64_k64_sg4",     true,  128u},
+        {"poly_a10_b64_1x64_k2",          true,  64u},
     };
     const auto& src = md::dense_a10_b64_source();
     int bad = 0;
@@ -568,7 +587,7 @@ int test_compile_all_pipelines() {
         }
     }
     if (bad == 0) {
-        std::printf("PASS compile-check: 6/6 poly_dense_a10_b64 pipelines compiled (max_threads OK)\n");
+        std::printf("PASS compile-check: 8/8 poly_dense_a10_b64 pipelines compiled (max_threads OK)\n");
     }
     return bad;
 }
@@ -661,7 +680,7 @@ int test_apple10_qwen4_and_fallback_parity(g::Stream s, std::mt19937& rng) {
     ScopedB32Override ov_b32(1);
     p::warm_dense_a10_b32_pipelines();
 
-    const std::vector<int> all_rows = {17, 32, 33, 64, 65, 96, 128, 129, 251, 256};
+    const std::vector<int> all_rows = {17, 32, 33, 64, 65, 68, 80, 96, 97, 128, 129, 251, 256};
 
     struct ShapeGroup {
         const char* name;
@@ -672,17 +691,23 @@ int test_apple10_qwen4_and_fallback_parity(g::Stream s, std::mt19937& rng) {
         {"qkv_ba",    2048, {12288, 64}},
         {"qkv_qsa",   2048, {8192, 512, 512}},
         {"qsa_5way",  2048, {4096, 512, 512, 128, 128}},                  // count=5 (QSA 5-way fusion)
-        {"wo",        4096, {2048}},
-        {"sh_gu",     2048, {512, 512}},
+        {"wide_4096", 2048, {4096}},                                      // Wide count=1 (64_or_32_k64_sg1 for R=65..96)
+        {"wide_6144", 2048, {4096, 2048}},                                // Wide count=2 (64_or_32_k64_sg1 for R=65..96)
+        {"wide_8192", 2048, {8192}},                                      // Wide count=1 (64_or_32_k64_sg1 for R=65..96)
+        {"wo",        4096, {2048}},                                      // Narrow count=1 sum_no=2048 (1x32_k64_sg4 for R=65..96)
+        {"nar_512",   2048, {512}},                                       // Narrow count=1 sum_no=512
+        {"nar_1024",  2048, {1024}},                                      // Narrow count=1 sum_no=1024
+        {"sh_gu",     2048, {512, 512}},                                  // Narrow count=2 sum_no=1024
+        {"nar_2048p", 2048, {1024, 1024}},                                // Narrow count=2 sum_no=2048
         {"sh_d",      512,  {2048}},
         {"fb_ni256",  256,  {512, 64}},
-        {"fb_ni768",  768,  {1536, 513}},                                 // sum_no = 2049 (> 2048 -> sg1 at R>=33)
-        {"fb_ni768s", 768,  {513, 257}},                                  // sum_no = 770  (<= 2048 -> k8/sg4/k2)
+        {"fb_ni768",  768,  {1536, 513}},                                 // sum_no = 2049 (> 2048 -> sg1/64_or_32 at R>=33)
+        {"fb_ni768s", 768,  {513, 257}},                                  // sum_no = 770  (<= 2048 -> k8/1x32_sg4/sg4/k2)
         {"m8_small",  512,  {32, 47, 63, 65, 97, 129, 257, 513}},         // count=8 max ABI, sum_no=1203 (<= 2048)
         {"m8_large",  512,  {256, 257, 271, 273, 287, 289, 303, 305}},    // count=8 max ABI, sum_no=2241 (> 2048)
     };
 
-    double worst_cos = 1.0, worst_abs = 0.0, worst_b32_abs = 0.0;
+    double worst_cos = 1.0, worst_rel_l2 = 0.0, worst_abs = 0.0, worst_b32_abs = 0.0;
     for (const auto& grp : groups) {
         const int cnt = int(grp.n_outs.size());
         std::vector<std::vector<uint8_t>> w_raws(static_cast<size_t>(cnt));
@@ -756,12 +781,13 @@ int test_apple10_qwen4_and_fallback_parity(g::Stream s, std::mt19937& rng) {
                 const size_t el = size_t(rows) * size_t(grp.n_outs[size_t(j)]);
                 auto got = dy_b64[size_t(j)]->read(el);
                 auto ref = ref_gemm_sampled(w_raws[size_t(j)].data(), grp.ni, cols[size_t(j)], x_f16.data(), rows);
-                auto st = check_sampled(got, rows, grp.n_outs[size_t(j)], cols[size_t(j)], ref, 0.999999, 1e-3);
+                auto st = check_sampled(got, rows, grp.n_outs[size_t(j)], cols[size_t(j)], ref, 0.999999, 1e-3, 1e-4);
                 worst_cos = std::min(worst_cos, st.cos_sim);
+                worst_rel_l2 = std::max(worst_rel_l2, st.rel_l2);
                 worst_abs = std::max(worst_abs, st.max_abs);
                 if (!st.ok) {
-                    std::printf("FAIL %s[%d](R=%d): vs CPU ref cos=%.7f max_abs=%g nan_inf=%zu\n",
-                                grp.name, j, rows, st.cos_sim, st.max_abs, st.nan_inf);
+                    std::printf("FAIL %s[%d](R=%d): vs CPU ref cos=%.7f rel_l2=%.2e max_abs=%g nan_inf=%zu\n",
+                                grp.name, j, rows, st.cos_sim, st.rel_l2, st.max_abs, st.nan_inf);
                     ++bad;
                 }
                 if (cmp_b32) {
@@ -779,9 +805,9 @@ int test_apple10_qwen4_and_fallback_parity(g::Stream s, std::mt19937& rng) {
     }
 
     if (bad == 0) {
-        std::printf("PASS Apple10 all 5 Qwen4 shapes + ni={256,768} fallback across R={17..256}: "
-                    "worst_cos=%.7f worst_abs=%g worst_vs_b32=%g\n",
-                    worst_cos, worst_abs, worst_b32_abs);
+        std::printf("PASS Apple10 all Qwen4 + R=65..96 Wide/Narrow + ni={256,768} fallback across R={17..256}: "
+                    "worst_cos=%.7f worst_rel_l2=%.2e worst_abs=%g worst_vs_b32=%g\n",
+                    worst_cos, worst_rel_l2, worst_abs, worst_b32_abs);
     }
     return bad;
 }
@@ -802,21 +828,30 @@ int test_apple10_tail_oob_canary_all_kernels(g::Stream s, std::mt19937& rng) {
         const char* want_kernel;
     };
     const TailCase cases[] = {
-        {"tail_2x32_k8_no50_r17",    512, {50},       17,  "poly_a10_b64_2x32_k8"},
-        {"tail_2x32_k8_no50_r31",    512, {50},       31,  "poly_a10_b64_2x32_k8"},
-        {"tail_2x32_k8_no50_r32",    512, {50},       32,  "poly_a10_b64_2x32_k8"},
-        {"tail_1x64_k8_no50_r33",    512, {50},       33,  "poly_a10_b64_1x64_k8"},
-        {"tail_1x64_k8_no50_r63",    512, {50},       63,  "poly_a10_b64_1x64_k8"},
-        {"tail_1x64_k8_no50_r64",    512, {50},       64,  "poly_a10_b64_1x64_k8"},
-        {"tail_1x64_sg4_no50_r96",   512, {50},       96,  "poly_a10_b64_1x64_k64_sg4"},
-        {"tail_1x64_sg1_no50_r65",   512, {2048, 50}, 65,  "poly_a10_b64_1x64_k64_sg1"},
-        {"tail_1x64_sg1_no2065_r65", 512, {2065},     65,  "poly_a10_b64_1x64_k64_sg1"},
-        {"tail_1x64_sg1_no50_r96",   512, {2048, 50}, 96,  "poly_a10_b64_1x64_k64_sg1"},
-        {"tail_1x64_sg1_no2065_r96", 512, {2065},     96,  "poly_a10_b64_1x64_k64_sg1"},
-        {"tail_1x64_k2_no50_r129",   512, {50},       129, "poly_a10_b64_1x64_k2"},
-        {"tail_1x64_k2_no50_r150",   512, {50},       150, "poly_a10_b64_1x64_k2"},
-        {"tail_1x64_sg4_no1_r96",    256, {1},        96,  "poly_a10_b64_1x64_k64_sg4"},
-        {"tail_1x64_sg1_no7_r96",    512, {2048, 7},  96,  "poly_a10_b64_1x64_k64_sg1"},
+        {"tail_2x32_k8_no50_r17",         512, {50},       17,  "poly_a10_b64_2x32_k8"},
+        {"tail_2x32_k8_no50_r31",         512, {50},       31,  "poly_a10_b64_2x32_k8"},
+        {"tail_2x32_k8_no50_r32",         512, {50},       32,  "poly_a10_b64_2x32_k8"},
+        {"tail_1x64_k8_no50_r33",         512, {50},       33,  "poly_a10_b64_1x64_k8"},
+        {"tail_1x64_k8_no50_r63",         512, {50},       63,  "poly_a10_b64_1x64_k8"},
+        {"tail_1x64_k8_no50_r64",         512, {50},       64,  "poly_a10_b64_1x64_k8"},
+        {"tail_1x32_sg4_no50_r65",        512, {50},       65,  "poly_a10_b64_1x32_k64_sg4"},
+        {"tail_1x32_sg4_no50_r68",        512, {50},       68,  "poly_a10_b64_1x32_k64_sg4"},
+        {"tail_1x32_sg4_no50_r80",        512, {50},       80,  "poly_a10_b64_1x32_k64_sg4"},
+        {"tail_1x32_sg4_no50_r96",        512, {50},       96,  "poly_a10_b64_1x32_k64_sg4"},
+        {"tail_1x32_sg4_no1_r96",         256, {1},        96,  "poly_a10_b64_1x32_k64_sg4"},
+        {"tail_64_32_sg1_no50_r65",       512, {2048, 50}, 65,  "poly_a10_b64_64_or_32_k64_sg1"},
+        {"tail_64_32_sg1_no2065_r65",     512, {2065},     65,  "poly_a10_b64_64_or_32_k64_sg1"},
+        {"tail_64_32_sg1_no50_r68",       512, {2048, 50}, 68,  "poly_a10_b64_64_or_32_k64_sg1"},
+        {"tail_64_32_sg1_no50_r80",       512, {2048, 50}, 80,  "poly_a10_b64_64_or_32_k64_sg1"},
+        {"tail_64_32_sg1_no50_r96",       512, {2048, 50}, 96,  "poly_a10_b64_64_or_32_k64_sg1"},
+        {"tail_64_32_sg1_no2065_r96",     512, {2065},     96,  "poly_a10_b64_64_or_32_k64_sg1"},
+        {"tail_64_32_sg1_no7_r96",        512, {2048, 7},  96,  "poly_a10_b64_64_or_32_k64_sg1"},
+        {"tail_1x64_sg4_no50_r97",        512, {50},       97,  "poly_a10_b64_1x64_k64_sg4"},
+        {"tail_1x64_sg4_no1_r112",        256, {1},        112, "poly_a10_b64_1x64_k64_sg4"},
+        {"tail_1x64_sg1_no2065_r97",      512, {2065},     97,  "poly_a10_b64_1x64_k64_sg1"},
+        {"tail_1x64_sg1_no7_r112",        512, {2048, 7},  112, "poly_a10_b64_1x64_k64_sg1"},
+        {"tail_1x64_k2_no50_r129",        512, {50},       129, "poly_a10_b64_1x64_k2"},
+        {"tail_1x64_k2_no50_r150",        512, {50},       150, "poly_a10_b64_1x64_k2"},
     };
 
     for (const auto& tc : cases) {
@@ -900,8 +935,8 @@ int test_apple10_tail_oob_canary_all_kernels(g::Stream s, std::mt19937& rng) {
     }
 
     if (bad == 0) {
-        std::printf("PASS Apple10 non-multiple cur_no={1,7,50,2065} x rows={17,31,32,33,63,64,65,96,129,150} NaN canary guard "
-                    "(all 5 GEMM kernels incl. sg1 direct store, 0 OOB writes)\n");
+        std::printf("PASS Apple10 non-multiple cur_no={1,7,50,2065} x rows={17..150} NaN canary guard "
+                    "(all 7 GEMM kernels incl. 64_or_32_sg1 & 1x32_sg4, 0 OOB writes)\n");
     }
     return bad;
 }
@@ -1010,11 +1045,15 @@ int test_apple10_outlier_stress(g::Stream s, std::mt19937& rng) {
         int no;
     };
     const OutlierCase cases[] = {
-        {"out_2x32_k8",  32,  512},
-        {"out_1x64_k8",  64,  512},
-        {"out_1x64_sg4", 96,  512},
-        {"out_1x64_k2",  160, 512},
-        {"out_1x64_sg1", 128, 2560},
+        {"out_2x32_k8",       32,  512},
+        {"out_1x64_k8",       64,  512},
+        {"out_1x32_sg4_r68",  68,  512},
+        {"out_1x32_sg4_r96",  96,  1024},
+        {"out_64_32_sg1_r68", 68,  4096},
+        {"out_64_32_sg1_r96", 96,  6144},
+        {"out_1x64_sg4",      112, 512},
+        {"out_1x64_k2",       160, 512},
+        {"out_1x64_sg1",      128, 2560},
     };
 
     for (const auto& oc : cases) {
@@ -1051,7 +1090,7 @@ int test_apple10_outlier_stress(g::Stream s, std::mt19937& rng) {
     }
 
     if (bad == 0) {
-        std::printf("PASS Apple10 |x|=1000.0f outlier stress (mixed 1e-3 / +/-1000 rows across all 5 GEMM kernels, 0 NaN/Inf)\n");
+        std::printf("PASS Apple10 |x|=1000.0f outlier stress (mixed 1e-3 / +/-1000 rows across all 7 GEMM kernels, 0 NaN/Inf)\n");
     }
     return bad;
 }
@@ -1067,11 +1106,15 @@ int test_apple10_icb_mutated_replay(g::Stream s, std::mt19937& rng) {
         int rows;
     };
     const IcbCase cases[] = {
-        {"icb_2x32_k8_r28",       2048, {512, 512},  28},
-        {"icb_1x64_k8_r48",       512,  {513, 1027}, 48},
-        {"icb_1x64_sg4_r96",      512,  {513, 513},  96},
-        {"icb_1x64_sg1_r96",      512,  {2048, 50},  96},
-        {"icb_1x64_k2_r150",      512,  {513, 513},  150},
+        {"icb_2x32_k8_r28",      2048, {512, 512},  28},
+        {"icb_1x64_k8_r48",      512,  {513, 1027}, 48},
+        {"icb_1x32_sg4_r68",     512,  {513, 513},  68},
+        {"icb_1x32_sg4_r96",     512,  {513, 513},  96},
+        {"icb_64_32_sg1_r68",    512,  {2048, 50},  68},
+        {"icb_64_32_sg1_r96",    512,  {2048, 50},  96},
+        {"icb_1x64_sg4_r112",    512,  {513, 513},  112},
+        {"icb_1x64_sg1_r112",    512,  {2048, 50},  112},
+        {"icb_1x64_k2_r150",     512,  {513, 513},  150},
     };
 
     for (const auto& ic : cases) {
@@ -1175,7 +1218,7 @@ int test_apple10_icb_mutated_replay(g::Stream s, std::mt19937& rng) {
     }
 
     if (bad == 0) {
-        std::printf("PASS Apple10 Metal ICB capture + 3x mutated replay (all 5 GEMM kernels, bitwise exact)\n");
+        std::printf("PASS Apple10 Metal ICB capture + 3x mutated replay (all 7 GEMM kernels, bitwise exact)\n");
     }
     return bad;
 }
