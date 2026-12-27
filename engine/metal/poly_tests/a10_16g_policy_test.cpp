@@ -24,6 +24,8 @@ static_assert(noexcept(df2_compact_head_policy(-1, false, false, true, MetalHwTo
               "df2_compact_head_policy() must be noexcept");
 static_assert(noexcept(metal_scratch_shrink_policy(-1, true, MetalHwTopo{})),
               "metal_scratch_shrink_policy() must be noexcept");
+static_assert(noexcept(metal_scratch_shrink_policy(-1, true, MetalHwTopo{}, true)),
+              "metal_scratch_shrink_policy(env, at, topo, broad) must be noexcept");
 static_assert(noexcept(metal_router_flush_policy(-1)),
               "metal_router_flush_policy() must be noexcept");
 static_assert(noexcept(parse_optional_bool_str(nullptr)),
@@ -173,6 +175,36 @@ void test_scratch_shrink_policy() {
         CHECK(metal_scratch_shrink_policy(1, false, t));
         CHECK(!metal_scratch_shrink_policy(-1, true, t));
         CHECK(!metal_scratch_shrink_policy(-1, false, t));
+    }
+
+    // Broad Metal 3 opt-in (4th arg m3_broad_opt): unlocks Apple7/8 streaming (<= 24 GiB, 7..16c) only;
+    // Apple7/8 >= 32 GiB, Apple11, low-core/wide-core, and autotune=0 remain OFF.
+    const MetalHwTopo a78_stream[] = {
+        make_topo(false, false, 13,  7,  8 * kGiB),  // M1 Air 7c 8G
+        make_topo(false, false, 13,  8, 16 * kGiB),  // M1 8c 16G
+        make_topo(false, false, 14, 10, 24 * kGiB),  // M2 10c 24G
+        make_topo(false, false, 14, 16, 24 * kGiB),  // M2 Pro 16c 24G
+    };
+    const MetalHwTopo a78_or_a11_excluded[] = {
+        make_topo(false, false, 13, 14, 32 * kGiB),  // M1 Pro 14c 32G (High-RAM)
+        make_topo(false, false, 13, 32, 64 * kGiB),  // M1 Max 32c 64G (High-RAM)
+        make_topo(false, false, 14, 10, 32 * kGiB),  // M2 10c 32G (> 24 GiB)
+        make_topo(false, false, 13,  6, 16 * kGiB),  // < 7 cores
+        make_topo(false, false, 14, 18, 24 * kGiB),  // > 16 cores
+        make_topo(true,  true,  17,  8, 16 * kGiB),  // Apple11 flag
+        make_topo(true,  false, 18, 12, 24 * kGiB),  // Apple11 gen=18
+    };
+    for (const MetalHwTopo& t : a78_stream) {
+        CHECK(!metal_scratch_shrink_policy(-1, true,  t, false));
+        CHECK(metal_scratch_shrink_policy(-1,  true,  t, true));
+        CHECK(!metal_scratch_shrink_policy(-1, false, t, true));
+        CHECK(!metal_scratch_shrink_policy(0,  true,  t, true));
+        CHECK(metal_scratch_shrink_policy(1,   false, t, false));
+    }
+    for (const MetalHwTopo& t : a78_or_a11_excluded) {
+        CHECK(!metal_scratch_shrink_policy(-1, true,  t, false));
+        CHECK(!metal_scratch_shrink_policy(-1, true,  t, true));
+        CHECK(!metal_scratch_shrink_policy(-1, false, t, true));
     }
 }
 

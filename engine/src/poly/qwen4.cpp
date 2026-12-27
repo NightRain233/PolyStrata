@@ -503,13 +503,14 @@ bool Qwen4::metal_idx_pool_fp16_enabled() noexcept {
 bool Qwen4::metal_kv_cold_interleave_enabled() noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_KV_COLD_INTERLEAVE");
     return metal_detail::metal_kv_cold_interleave_policy(
-        env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo());
+        env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo(),
+        metal_detail::metal_m3_broad_opt_enabled());
 }
 
 bool Qwen4::metal_gpu_ple_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GPU_PLE");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 bool Qwen4::metal_mtp_chain_enabled() noexcept {
@@ -532,7 +533,7 @@ int Qwen4::metal_mtp_chain_k() noexcept {
 bool Qwen4::metal_df2_fuse_next_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_FUSE_NEXT");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 int Qwen4::metal_kv_cold_io_threads() noexcept {
@@ -7951,7 +7952,7 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, 
     const bool enabled =
         lin_mixed_env >= 0
             ? (lin_mixed_env != 0)
-            : (metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo()));
+            : metal_detail::metal_m3_system_opt_enabled();
     if (!enabled || !opt_.metal_optimize || !xq_ || attn_xq_skipped_ || n < 1 || n > 8 || count < 2 || count > 8)
         return false;
     const int n_in = ws[0]->n_in;

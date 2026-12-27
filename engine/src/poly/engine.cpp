@@ -2361,7 +2361,8 @@ bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_SCRATCH_SHRINK");
     if (explicit_on) *explicit_on = (env == 1);
     return metal_detail::metal_scratch_shrink_policy(
-        env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo());
+        env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo(),
+        metal_detail::metal_m3_broad_opt_enabled());
 }
 
 int Engine::metal_short_read_no_stage_max() const noexcept {
@@ -41002,7 +41003,7 @@ bool Engine::hybrid_df2_enabled() noexcept {
 bool Engine::metal_gpu_embed_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GPU_EMBED");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 bool Engine::metal_batch_overlap_enabled() noexcept {

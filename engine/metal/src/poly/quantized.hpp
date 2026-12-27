@@ -65,9 +65,10 @@ bool mm_backend_is_m4() noexcept;
 const char* mm_backend_name();
 /// Test override: -1 = env/auto, 0 = None (scalar), 1 = Metal3Simdgroup, 2 = Metal4Mpp.
 void set_mm_backend_for_test(int mode) noexcept;
-/// Opt-in Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16=1, default OFF).
+/// Opt-in Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16;
+/// explicit env > metal_tier_defaults_now().m3_bf16_f16, default OFF; STRATA_METAL_AUTOTUNE=0 rolls back).
 bool metal_m3_bf16_f16_enabled() noexcept;
-/// Test override: -1 = env, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
+/// Test override: -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
 void set_metal_m3_bf16_f16_for_test(int mode) noexcept;
 /// Concatenated MSL 3.1 source for poly_mm_m3 (block_source() + mm_m3.metal), for runtime dispatch and compile gates.
 const std::string& mm_m3_source();
@@ -336,9 +337,11 @@ void prewarm_gdn_mpp();
 void prewarm_gdn_wy_m3();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();
-/// Opt-in pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3=1, default OFF).
+/// Opt-in pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3; explicit env >
+/// metal_tier_defaults_now().gdn_wy_m3, default OFF; prioritized below Metal 4 gdn_mpp,
+/// STRATA_METAL_AUTOTUNE=0 rolls back).
 bool metal_gdn_wy_m3_enabled() noexcept;
-/// Test hook: mode -1 = env/default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
+/// Test hook: mode -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
 void set_metal_gdn_wy_m3_for_test(int mode) noexcept;
 /// Selected chunkwise WY GDN prefill backend (Metal 4 matmul2d > pure Metal 3 simdgroup > legacy 4-kernel).
 enum class GdnWyBackend : int { Legacy = 0, Metal4Mpp = 1, Metal3Wy = 2 };

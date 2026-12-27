@@ -1089,6 +1089,35 @@ void test_tier_and_env_policy() {
     CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_32g));
     CHECK(metal_kv_cold_interleave_policy(1, true,  m4_10c_32g));
 
+    // Broad Metal 3 opt-in (4th arg m3_broad_opt): unlocks Apple7/8 streaming (<= 24 GiB, 7..16c) only;
+    // Apple7/8 >= 32 GiB, Apple11, low-core/wide-core, and autotune=0 remain OFF.
+    {
+        const MetalHwTopo m1_air_7c_8g   = make_topo(false, 13,  7, uint64_t(8) << 30);
+        const MetalHwTopo m1_8c_16g      = make_topo(false, 13,  8, uint64_t(16) << 30);
+        const MetalHwTopo m2_16c_24g     = make_topo(false, 14, 16, uint64_t(24) << 30);
+        const MetalHwTopo m1_pro_14c_32g = make_topo(false, 13, 14, uint64_t(32) << 30);
+        const MetalHwTopo m1_max_32c_64g = make_topo(false, 13, 32, uint64_t(64) << 30);
+        const MetalHwTopo m2_10c_32g     = make_topo(false, 14, 10, uint64_t(32) << 30);
+        const MetalHwTopo m1_6c_16g      = make_topo(false, 13,  6, uint64_t(16) << 30);
+        const MetalHwTopo m2_18c_24g     = make_topo(false, 14, 18, uint64_t(24) << 30);
+        MetalHwTopo a11_flag_8c_16g      = make_topo(true,  17,  8, uint64_t(16) << 30);
+        a11_flag_8c_16g.is_apple11 = true;
+
+        for (const MetalHwTopo& t : {m1_air_7c_8g, m1_8c_16g, m2_10c_24g, m2_16c_24g}) {
+            CHECK(!metal_kv_cold_interleave_policy(-1, true,  t, false));
+            CHECK(metal_kv_cold_interleave_policy(-1,  true,  t, true));
+            CHECK(!metal_kv_cold_interleave_policy(-1, false, t, true));
+            CHECK(!metal_kv_cold_interleave_policy(0,  true,  t, true));
+            CHECK(metal_kv_cold_interleave_policy(1,   false, t, false));
+        }
+        for (const MetalHwTopo& t : {m1_pro_14c_32g, m1_max_32c_64g, m2_10c_32g,
+                                     m1_6c_16g, m2_18c_24g, m6_12c_24g, a11_flag_8c_16g}) {
+            CHECK(!metal_kv_cold_interleave_policy(-1, true, t, false));
+            CHECK(!metal_kv_cold_interleave_policy(-1, true, t, true));
+            CHECK(!metal_kv_cold_interleave_policy(-1, false, t, true));
+        }
+    }
+
     // Live env round-trip (save/restore caller env cleanly).
     const char* env_key = "STRATA_METAL_KV_COLD_INTERLEAVE";
     const char* prev = std::getenv(env_key);
