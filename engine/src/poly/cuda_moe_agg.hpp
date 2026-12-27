@@ -88,10 +88,12 @@ constexpr bool parse_cuda_agg_async_stage_env(const char* v) noexcept {
 }
 
 /// True iff Engine::end_read() must synchronously drain async loan_ret_ after reclaiming cuda_agg_map_.
-/// Default-OFF (async_return_opt == false) or freeze_experts == true: always true when cuda_agg_reclaimed.
+/// Default-OFF (async_return_opt == false), freeze_experts == true, or force_sync_drain == true
+/// (multi-window or already-demoted long prefills): always true when cuda_agg_reclaimed.
 constexpr bool cuda_agg_end_read_drains_loan_ret(bool cuda_agg_reclaimed, bool async_return_opt,
-                                                 bool freeze_experts) noexcept {
-    return cuda_agg_reclaimed && (!async_return_opt || freeze_experts);
+                                                 bool freeze_experts,
+                                                 bool force_sync_drain = false) noexcept {
+    return cuda_agg_reclaimed && (!async_return_opt || freeze_experts || force_sync_drain);
 }
 
 /// True iff Engine::run() must synchronously drain async loan_ret_ inside settle_swaps().

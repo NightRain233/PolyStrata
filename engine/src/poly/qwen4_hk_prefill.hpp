@@ -1,6 +1,9 @@
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 namespace strata::poly {
@@ -165,5 +168,32 @@ struct Qwen4HkAimdState {
         }
     }
 };
+
+/// Pure 0-ULP decision helper for cross-pack QSA gather epoch reuse during Window-Outer prefill.
+/// Gating `q4_row == 0` guarantees bit-exact parity across all KV formats (`q8_0`, `nvfp4`, `f16`
+/// store identical bytes in VRAM and pinned host RAM; `q4_0` and `k8v4` remain unchanged).
+constexpr bool qsa_gather_can_reuse_epoch(bool enabled, int q4_row, int cache_layer, int slot_idx,
+                                          int cache_seq, int bound_seq, uint32_t cache_epoch,
+                                          uint32_t cur_epoch, int64_t cache_hi, int64_t pos) noexcept {
+    return enabled && q4_row == 0 && cur_epoch != 0 && cache_epoch == cur_epoch &&
+           cache_layer >= 0 && cache_layer == slot_idx && cache_seq >= 0 && cache_seq == bound_seq &&
+           pos >= cache_hi;
+}
+
+/// Opt-in check for STRATA_POLY_QSA_GATHER_EPOCH_REUSE (explicit env overrides CudaTierDefaults;
+/// default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE, opt-in elsewhere; CUDA/HIP only).
+inline bool qsa_gather_epoch_reuse_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const int env = cuda_detail::parse_optional_bool_env("STRATA_POLY_QSA_GATHER_EPOCH_REUSE");
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().qsa_gather_epoch_reuse;
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
 
 }  // namespace strata::poly

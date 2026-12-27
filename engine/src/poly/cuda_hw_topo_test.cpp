@@ -16,6 +16,7 @@
 #include "kv_compact_helper.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "prefill_slice.hpp"
+#include "qwen4_hk_prefill.hpp"
 #include "wide_mmvq.hpp"
 
 #include <atomic>
@@ -144,6 +145,9 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_fuse_sh_gate_wide == b.cuda_fuse_sh_gate_wide &&
            a.wide_fast_n64 == b.wide_fast_n64 &&
            a.cuda_moe_iq3s_tc == b.cuda_moe_iq3s_tc &&
+           a.cpu_iq3_fast_vbmi == b.cpu_iq3_fast_vbmi &&
+           a.cuda_agg_async_stage == b.cuda_agg_async_stage &&
+           a.qsa_gather_epoch_reuse == b.qsa_gather_epoch_reuse &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -300,6 +304,9 @@ void test_tier_whitelist_matrix() {
         CHECK(d.dense_q8_requant);
         CHECK(d.cuda_gr_prefill_opt);
         CHECK(d.cpu_nvfp4_avx512);
+        CHECK(d.cpu_iq3_fast_vbmi);
+        CHECK(d.cuda_agg_async_stage);
+        CHECK(d.qsa_gather_epoch_reuse);
         CHECK(d.host_ram_guard_opt);
         CHECK(d.dense_tc_skip_output_note);
         CHECK(d.gr_q8_down_inject_pair);
@@ -329,7 +336,13 @@ void test_tier_whitelist_matrix() {
 
         // Dynamic context gates: cpu_has_avx512_vnni, hc_fp8, ple_direct, batch+kv_block_cache.
         const CudaHwTopo topo_no_vnni = make_win8g_topo(8 * kGiB, uint64_t(31.3 * double(kGiB)), /*avx512_vnni=*/false);
-        CHECK(!cuda_tier_defaults(topo_no_vnni, ctx, true).cpu_nvfp4_avx512);
+        const CudaTierDefaults d_no_vnni = cuda_tier_defaults(topo_no_vnni, ctx, true);
+        CHECK(!d_no_vnni.cpu_nvfp4_avx512);
+        CHECK(!d_no_vnni.cpu_iq3_fast_vbmi);
+        CHECK(d_no_vnni.cuda_agg_async_stage);
+        CHECK(d_no_vnni.qsa_gather_epoch_reuse);
+        CHECK(count_active_cuda_tier_features(d) == 39);
+        CHECK(count_active_cuda_tier_features(d_no_vnni) == 37);
 
         CudaTierContext ctx_full = ctx;
         ctx_full.ple_direct = true;
@@ -374,6 +387,9 @@ void test_tier_whitelist_matrix() {
         CHECK(!de.host_ram_guard_opt);
         CHECK(!de.qsa_pair_q8);
         CHECK(!de.cuda_moe_iq3s_tc);
+        CHECK(!de.cpu_iq3_fast_vbmi);
+        CHECK(!de.cuda_agg_async_stage);
+        CHECK(!de.qsa_gather_epoch_reuse);
         CHECK(!de.draft_graph);
         CHECK(!de.bell_prearm);
         CHECK(!de.cuda_moe_agg);
@@ -465,6 +481,9 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.qsa_pair_nvfp4);
         CHECK(!d.qsa_pair_q8);
         CHECK(!d.cuda_moe_iq3s_tc);
+        CHECK(!d.cpu_iq3_fast_vbmi);
+        CHECK(!d.cuda_agg_async_stage);
+        CHECK(!d.qsa_gather_epoch_reuse);
         CHECK(!d.stage_lend_decode);
         CHECK(!d.q8_tma_bk64);
         CHECK(!d.gr_norm_q8_fused);  // Zero-extrapolation hold on unmeasured sm120-96g-linux.
@@ -550,6 +569,9 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.qsa_pair_nvfp4);
         CHECK(!d.qsa_pair_q8);
         CHECK(!d.cuda_moe_iq3s_tc);
+        CHECK(!d.cpu_iq3_fast_vbmi);
+        CHECK(!d.cuda_agg_async_stage);
+        CHECK(!d.qsa_gather_epoch_reuse);
         CHECK(!d.cuda_indirect_graph);
         CHECK(!d.cuda_bf16_tc_decode);
         CHECK(!d.hc_fp8_gr_opt);
@@ -614,6 +636,9 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.gr_norm_q8_fused);
         CHECK(!d.qsa_pair_q8);
         CHECK(!d.cuda_moe_iq3s_tc);
+        CHECK(!d.cpu_iq3_fast_vbmi);
+        CHECK(!d.cuda_agg_async_stage);
+        CHECK(!d.qsa_gather_epoch_reuse);
         CHECK(!d.bulk_pin_mirror);
 
         // Early defaults on sm89-24g-linux partial: ONLY vmm_big_pool (NO dense_tc_skip_output_note or gr_norm_q8_fused!).
@@ -841,7 +866,7 @@ void test_active_defaults_roundtrip() {
         CHECK(defaults_equal(active_cuda_tier_defaults(), s89p));
     }
 
-    // Exercise EVERY single one of the 53 boolean flags independently (no bit collision or missing pack/unpack).
+    // Exercise EVERY single one of the 56 boolean flags independently (no bit collision or missing pack/unpack).
     bool CudaTierDefaults::*const kBoolFields[] = {
         &CudaTierDefaults::bell_spin_backoff,
         &CudaTierDefaults::idx_pool_fp16,
@@ -896,8 +921,11 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_fuse_sh_gate_wide,
         &CudaTierDefaults::wide_fast_n64,
         &CudaTierDefaults::cuda_moe_iq3s_tc,
+        &CudaTierDefaults::cpu_iq3_fast_vbmi,
+        &CudaTierDefaults::cuda_agg_async_stage,
+        &CudaTierDefaults::qsa_gather_epoch_reuse,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 53, "all 53 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 56, "all 56 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -1293,6 +1321,7 @@ void test_static_exclusions_and_policy_wiring() {
             "STRATA_POLY_IDX_POOL_FP16",
             "STRATA_POLY_IDX_POOL_FP16_TC",
             "STRATA_POLY_WIDE_FAST_N64",
+            "STRATA_POLY_QSA_GATHER_EPOCH_REUSE",
         };
         std::vector<ScopedEnv> env_guards;
         env_guards.reserve(sizeof(kCleanEnvs) / sizeof(kCleanEnvs[0]));
@@ -1341,6 +1370,7 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(hc_fp8_gr_opt_enabled());
         CHECK(nvfp4_down_scatter_enabled());
         CHECK(cuda_agg_defer_save_enabled());
+        CHECK(qsa_gather_epoch_reuse_enabled());
         CHECK(lazy_kv_compact_enabled());
         CHECK(cuda_canon_wkey_enabled());
         CHECK(!cuda_indirect_graph_enabled());
@@ -1409,6 +1439,18 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!cuda_agg_embed_bcast_enabled());
         test_set_env("STRATA_POLY_CUDA_AGG_EMBED_BCAST", nullptr);
 
+        test_set_env("STRATA_POLY_QSA_GATHER_EPOCH_REUSE", "0");
+        CHECK(!qsa_gather_epoch_reuse_enabled());
+        test_set_env("STRATA_POLY_QSA_GATHER_EPOCH_REUSE", nullptr);
+        CHECK(qsa_gather_epoch_reuse_enabled());
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_win8g_topo(), ctx_w8, /*autotune=*/false));
+        CHECK(!qsa_gather_epoch_reuse_enabled());
+        test_set_env("STRATA_POLY_QSA_GATHER_EPOCH_REUSE", "1");
+        CHECK(qsa_gather_epoch_reuse_enabled());
+        test_set_env("STRATA_POLY_QSA_GATHER_EPOCH_REUSE", nullptr);
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_win8g_topo(), ctx_w8, true));
+        CHECK(qsa_gather_epoch_reuse_enabled());
+
         // Switch live to sm120-96g-linux:
         CudaTierContext ctx_96{};
         ctx_96.all_cached = true;
@@ -1425,6 +1467,7 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!bulk_pin_mirror_enabled());
         CHECK(!nvfp4_down_scatter_enabled());
         CHECK(!cuda_agg_defer_save_enabled());
+        CHECK(!qsa_gather_epoch_reuse_enabled());
         CHECK(!hc_fp8_gr_opt_enabled());
 
         // Explicit =0 and autotune=0 rollback for header-only wide_fast_n64_enabled().
@@ -1502,6 +1545,9 @@ void test_static_exclusions_and_policy_wiring() {
         all_on.cuda_fuse_sh_gate_wide = true;
         all_on.wide_fast_n64 = true;
         all_on.cuda_moe_iq3s_tc = true;
+        all_on.cpu_iq3_fast_vbmi = true;
+        all_on.cuda_agg_async_stage = true;
+        all_on.qsa_gather_epoch_reuse = true;
         all_on.partial_writing_chunk = 4096;
         set_active_cuda_tier_defaults(all_on);
 
@@ -1513,6 +1559,7 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!nvfp4_down_scatter_enabled());
         CHECK(!cuda_agg_embed_bcast_enabled());
         CHECK(!cuda_agg_defer_save_enabled());
+        CHECK(!qsa_gather_epoch_reuse_enabled());
         CHECK(!lazy_kv_compact_enabled());
         CHECK(!cuda_canon_wkey_enabled());
         CHECK(!cuda_indirect_graph_enabled());

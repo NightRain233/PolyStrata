@@ -177,6 +177,9 @@ struct CudaTierDefaults {
     bool cuda_fuse_sh_gate_wide = false;    // STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE
     bool wide_fast_n64 = false;             // STRATA_POLY_WIDE_FAST_N64
     bool cuda_moe_iq3s_tc = false;          // STRATA_POLY_CUDA_MOE_IQ3S_TC
+    bool cpu_iq3_fast_vbmi = false;         // STRATA_POLY_CPU_IQ3_FAST_VBMI
+    bool cuda_agg_async_stage = false;      // STRATA_POLY_CUDA_AGG_ASYNC_STAGE
+    bool qsa_gather_epoch_reuse = false;    // STRATA_POLY_QSA_GATHER_EPOCH_REUSE
 
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
@@ -263,6 +266,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.dense_q8_requant = true;
         d.cuda_gr_prefill_opt = true;
         d.cpu_nvfp4_avx512 = topo.cpu_has_avx512_vnni;
+        d.cpu_iq3_fast_vbmi = topo.cpu_has_avx512_vnni;
+        d.cuda_agg_async_stage = true;
+        d.qsa_gather_epoch_reuse = true;
         d.host_ram_guard_opt = true;
         d.dense_tc_skip_output_note = true;
         d.gr_q8_down_inject_pair = true;
@@ -736,6 +742,9 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_fuse_sh_gate_wide != base.cuda_fuse_sh_gate_wide) ++n;
     if (d.wide_fast_n64 != base.wide_fast_n64) ++n;
     if (d.cuda_moe_iq3s_tc != base.cuda_moe_iq3s_tc) ++n;
+    if (d.cpu_iq3_fast_vbmi != base.cpu_iq3_fast_vbmi) ++n;
+    if (d.cuda_agg_async_stage != base.cuda_agg_async_stage) ++n;
+    if (d.qsa_gather_epoch_reuse != base.qsa_gather_epoch_reuse) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -805,6 +814,9 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     if (d.wide_fast_n64) f |= (uint64_t(1) << 51);
     if (d.qsa_pair_q8) f |= (uint64_t(1) << 52);
     if (d.cuda_moe_iq3s_tc) f |= (uint64_t(1) << 53);
+    if (d.cpu_iq3_fast_vbmi) f |= (uint64_t(1) << 54);
+    if (d.cuda_agg_async_stage) f |= (uint64_t(1) << 55);
+    if (d.qsa_gather_epoch_reuse) f |= (uint64_t(1) << 56);
     return f;
 }
 
@@ -862,6 +874,9 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.wide_fast_n64 = (f & (uint64_t(1) << 51)) != 0;
     d.qsa_pair_q8 = (f & (uint64_t(1) << 52)) != 0;
     d.cuda_moe_iq3s_tc = (f & (uint64_t(1) << 53)) != 0;
+    d.cpu_iq3_fast_vbmi = (f & (uint64_t(1) << 54)) != 0;
+    d.cuda_agg_async_stage = (f & (uint64_t(1) << 55)) != 0;
+    d.qsa_gather_epoch_reuse = (f & (uint64_t(1) << 56)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

@@ -978,10 +978,17 @@ bool resolve_cuda_agg_async_return() noexcept {
 #endif
 }
 
-// Opt-in default-OFF async RingStagePipe staging on Aside + stagers_ (scoped to RingStagePipe only).
+// Async RingStagePipe staging on Aside + stagers_ (scoped to RingStagePipe only;
+// default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE, opt-in elsewhere).
 bool resolve_cuda_agg_async_stage() noexcept {
     const char* v = std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_STAGE");
-    return v && *v ? parse_cuda_agg_async_stage_env(v) : false;
+    if (v && *v) return parse_cuda_agg_async_stage_env(v);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_agg_async_stage;
+#else
+    return false;
+#endif
 }
 
 bool resolve_bell_prearm_enabled() noexcept {
@@ -15511,11 +15518,21 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
 #endif
         held_is_budget();
         const auto credit_loans = [&](size_t gained) {
-            for (size_t* cut : {&stage_cut_, &carry_cut_, &prompt_cut_}) {
-                const size_t take = std::min(*cut, gained);
-                *cut -= take;
-                gained -= take;
-            }
+            PendingLoanCuts c{};
+            c.stage_cut = stage_cut_;
+            c.prompt_cut = prompt_cut_;
+            c.carry_cut = carry_cut_;
+            c.lend_cut = lend_cut_;
+            c.stage_mapped = stage_lent_;
+            c.prompt_mapped =
+                (prompt_lends_ && !prompt_lent_) || (work_map_.base != 0 && !work_lent_);
+            c.carry_mapped = carry_lent_;
+            c.lend_mapped = !lent_maps_.empty();
+            deduct_unlent_cuts(c, gained);
+            stage_cut_ = c.stage_cut;
+            prompt_cut_ = c.prompt_cut;
+            carry_cut_ = c.carry_cut;
+            lend_cut_ = c.lend_cut;
         };
         if (released > 0 || kv_freed_direct > 0 || need_arena > 0) {
             std::fprintf(stderr,
@@ -15601,11 +15618,21 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         }
 #endif
         const auto credit_loans = [&](size_t gained) {
-            for (size_t* cut : {&stage_cut_, &carry_cut_, &prompt_cut_}) {
-                const size_t take = std::min(*cut, gained);
-                *cut -= take;
-                gained -= take;
-            }
+            PendingLoanCuts c{};
+            c.stage_cut = stage_cut_;
+            c.prompt_cut = prompt_cut_;
+            c.carry_cut = carry_cut_;
+            c.lend_cut = lend_cut_;
+            c.stage_mapped = stage_lent_;
+            c.prompt_mapped =
+                (prompt_lends_ && !prompt_lent_) || (work_map_.base != 0 && !work_lent_);
+            c.carry_mapped = carry_lent_;
+            c.lend_mapped = !lent_maps_.empty();
+            deduct_unlent_cuts(c, gained);
+            stage_cut_ = c.stage_cut;
+            prompt_cut_ = c.prompt_cut;
+            carry_cut_ = c.carry_cut;
+            lend_cut_ = c.lend_cut;
         };
         if (pool_on_) {
             const size_t cur_vpool = vpool_bytes();
@@ -16174,6 +16201,9 @@ void Engine::restore_stage_from_decode() {
 void Engine::end_read(bool allow_refill) {
     full_graph_synced_ = false;
     async_rank_last_written_ = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const int last_agg_wins = std::exchange(cuda_agg_last_wins_, 0);
+#endif
     OnCard here(device_, split_);
     on_end_read();
     lend_give();
@@ -16537,9 +16567,12 @@ void Engine::end_read(bool allow_refill) {
                 if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
 #if !defined(STRATA_GPU_SYCL)
                 // Default-safe sync after cuda_agg loan return; opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1
-                // lets loan_ret_ stream 64-expert batches on up_ during Decode while Engine::run() settles
-                // only swap_st_ and polls finish_async_loan_return(false) (freeze_experts_ always drains sync).
-                if (cuda_agg_end_read_drains_loan_ret(cuda_agg_reclaimed, cuda_agg_async_return_, freeze_experts_)) {
+                // lets loan_ret_ stream 64-expert batches on up_ during Decode for single-window prefills while
+                // Engine::run() settles only swap_st_ and polls finish_async_loan_return(false) (freeze_experts_,
+                // multi-window prefills, and already-demoted long prefills always drain synchronously).
+                const bool force_sync_drain = (last_agg_wins >= 2 || kv_demoted_);
+                if (cuda_agg_end_read_drains_loan_ret(cuda_agg_reclaimed, cuda_agg_async_return_, freeze_experts_,
+                                                      force_sync_drain)) {
                     finish_async_loan_return(true);
                 }
 #endif
@@ -35092,6 +35125,7 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most) {
 
 void Engine::cuda_agg_give() {
     finish_async_loan_return(true);
+    cuda_agg_last_wins_ = 0;
     if (!cuda_agg_lent_ && cuda_agg_cut_ == 0) return;
     if (cuda_agg_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "cuda_moe_agg");
@@ -42441,6 +42475,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
     }
 #elif !defined(STRATA_GPU_SYCL)
+    if (!cuda_agg_lent_) cuda_agg_last_wins_ = 0;
     bool cuda_agg_ok = cuda_agg_plan_ok;
     const int cuda_agg_tail_floats = cuda_agg_ok ? agg_tail_state_floats() : 0;
     const int cuda_agg_rr_cap = rows_ * n_used_;
@@ -42483,6 +42518,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 }
             }
         }
+    }
+    if (cuda_agg_ok) {
+        cuda_agg_last_wins_ += (int) cuda_agg_wins.size();
     }
     const bool cuda_agg_win_outer = cuda_agg_ok && (cuda_agg_wins.size() == 1 || want_win_outer);
     const bool cuda_agg_host_res = cuda_agg_ok && !cuda_agg_win_outer;
@@ -44725,6 +44763,7 @@ bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
 
 void Engine::lend_give() {
 #if !defined(STRATA_GPU_METAL)
+    on_lend_give();
     if (lent_maps_.empty() && lend_cut_ == 0) return;
     if (!lent_maps_.empty()) {
         finish_async_loan_return(true);

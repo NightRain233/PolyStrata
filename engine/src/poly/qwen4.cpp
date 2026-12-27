@@ -4872,6 +4872,7 @@ void Qwen4::reset_call() {
 }
 
 void Qwen4::on_copy_seq(int from, int to) {
+    invalidate_qsa_gather_epoch();
 #if defined(STRATA_GPU_METAL)
     if (to == mtp_chain_bound_) {
         mtp_chain_n_ = 0;
@@ -5083,6 +5084,7 @@ void Qwen4::on_copy_seq(int from, int to) {
 
 void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
     if (dsts.empty()) return;
+    invalidate_qsa_gather_epoch();
 #if defined(STRATA_GPU_METAL)
     if (df2_ && metal_win_batch_df2_active() && !co_df2_deferred_upload_) {
         for (int to : dsts) {
@@ -5185,6 +5187,7 @@ void Qwen4::on_bind(int prev, int next) {
     (void) prev;
     if (in_kv_reclaim_hook()) return;
     prefetched_il_ = -1;
+    if (qsa_gather_cache_seq_ != next) invalidate_qsa_gather_epoch();
     if (qsa_mc_hi_ > 0 && qsa_mc_seq_ != next) qsa_mc_clear();
     if (hostkv_on() && !batch_hostkv_on() && !hk_ready_cur()) hk_clear_all();
 }
@@ -6957,6 +6960,7 @@ size_t Qwen4::qsa_plane_bytes(int plane) const {
 // The staging arrays mapped for `cells` cells (a step of 16K at a time), and the stamps once.  False where the
 // card cannot lend them: the read keeps the per-token gather.
 bool Qwen4::qsa_gather_rows(int64_t cells) {
+    invalidate_qsa_gather_epoch();
     const int64_t most = opt_.max_context;
     const int64_t rows = std::min<int64_t>(most, (cells + 16383) / 16384 * 16384);
     for (int i = 0; i < 4; ++i) {
@@ -6977,6 +6981,7 @@ bool Qwen4::qsa_gather_rows(int64_t cells) {
 }
 
 void Qwen4::qsa_mc_clear() {
+    invalidate_qsa_gather_epoch();
     if (qsa_mc_hi_ == 0) {
         qsa_mc_seq_ = -1;
         return;
@@ -7184,6 +7189,7 @@ void Qwen4::prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) 
 }
 
 void Qwen4::read_begins(const int32_t* tokens, int n) {
+    invalidate_qsa_gather_epoch();
     if (pos_ < qsa_mc_hi_) qsa_mc_clear();   // the read rewrites cells the cache holds
     if (qsa_gather_on() && pos_ + n > kv_ring()) qsa_gather_rows(pos_ + n);
     if (ple_global_prefetch_enabled_) {
@@ -10411,12 +10417,19 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
                       q8 ? Kvq8{(const int8_t*) d.p[2], (const uint16_t*) d.p[3]} : Kvq8{}, ids, qsa_sel_cap_, cnt, o,
                       score_, score_floats_, head_dim_, n_head_, n_kv_, rows, attn_scale_, 0, st_);
     };
+    const bool gather_epoch_reuse_opt = gather && qsa_gather_epoch_reuse_enabled();
     if (gather) {
         g_dst = {{(const uint8_t*) qsa_gm_[0].base, (const uint8_t*) qsa_gm_[1].base, (const uint8_t*) qsa_gm_[2].base,
                   (const uint8_t*) qsa_gm_[3].base}};
-        if (++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
-            ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)), "QSA stamps");
-            qsa_epoch_ = 1;
+        const bool reuse = qsa_gather_can_reuse_epoch(
+            gather_epoch_reuse_opt, g_sz.q4, qsa_gather_cache_layer_, slot_idx, qsa_gather_cache_seq_,
+            bound_, qsa_gather_cache_epoch_, qsa_epoch_, qsa_gather_cache_hi_, pos);
+        invalidate_qsa_gather_epoch();
+        if (!reuse) {
+            if (++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
+                ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)), "QSA stamps");
+                qsa_epoch_ = 1;
+            }
         }
     }
 #else
@@ -10570,10 +10583,13 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
             for (int t0 = 0; t0 < m; t0 += qsa_slot_) {
                 const int g = std::min(qsa_slot_, m - t0);
                 const int32_t* ids = qsa_sel_ids_ + (size_t) t0 * qsa_sel_cap_;
-                if (mc.rows > 0 && ++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
-                    ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)),
-                       "QSA stamps");
-                    qsa_epoch_ = 1;
+                if (mc.rows > 0) {
+                    invalidate_qsa_gather_epoch();
+                    if (++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
+                        ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)),
+                           "QSA stamps");
+                        qsa_epoch_ = 1;
+                    }
                 }
                 q4_qsa_gather_slots(ids, qsa_sel_cap_, qsa_sel_count_ + t0, g, ring_lo, ring, g_dev, g_host, d,
                                     qsa_slot_ids_, g_sz, st_, &mc, qsa_stamp_, qsa_epoch_);
@@ -10659,6 +10675,14 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
             ck(cudaStreamSynchronize(cs(st_)), "qsa token sync");
         }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (gather && gather_epoch_reuse_opt && g_sz.q4 == 0 && slot_idx >= 0 && bound_ >= 0 && qsa_epoch_ != 0) {
+        qsa_gather_cache_layer_ = slot_idx;
+        qsa_gather_cache_seq_ = bound_;
+        qsa_gather_cache_epoch_ = qsa_epoch_;
+        qsa_gather_cache_hi_ = pos + n;
+    }
+#endif
 #if defined(STRATA_GPU_METAL)
     if (gated_done) *gated_done = all_metal_gated;
 #endif
@@ -11005,6 +11029,7 @@ void Qwen4::hk_clear_all() {
 }
 
 void Qwen4::on_keep_truncate(int64_t new_pos, int kept, int win) {
+    invalidate_qsa_gather_epoch();
     if (new_pos < qsa_mc_hi_) qsa_mc_clear();
     bool hk_cleared = false;
 #if defined(STRATA_GPU_METAL)
@@ -19214,6 +19239,7 @@ void Qwen4::hk_init_state() {
 }
 
 void Qwen4::kv_layout_changed() {
+    invalidate_qsa_gather_epoch();
     // The attention layers are recorded with the others while the cache is whole in VRAM, and run one layer at a time
     // (streamed) while it is cut to a ring: the plan and the recordings follow.
     for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il)
@@ -19336,6 +19362,7 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 }
 
 void Qwen4::on_eval_abort() {
+    invalidate_qsa_gather_epoch();
     if (hip_sh_side_pending_) side_join_nothrow();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
     prefetched_il_ = -1;
@@ -19346,6 +19373,7 @@ void Qwen4::on_eval_abort() {
 }
 
 void Qwen4::on_reset() {
+    invalidate_qsa_gather_epoch();
 #if defined(STRATA_GPU_METAL)
     if (metal_hk_flat_prefill_active_) {
         abort_metal_hk_flat_prefill();
@@ -19493,6 +19521,7 @@ void Qwen4::on_reset() {
 }
 
 void Qwen4::on_burst_rollback() {
+    invalidate_qsa_gather_epoch();
 #if defined(STRATA_GPU_METAL)
     df2_tap_ev_pre_recorded_ = false;
 #endif
@@ -24493,6 +24522,7 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
 }
 
 void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
+    invalidate_qsa_gather_epoch();
     if (src && has_ple_ && runs(ple_layer_)) {
         const int n_prev = ple_ngram_ - 1;
         int32_t prev[8];

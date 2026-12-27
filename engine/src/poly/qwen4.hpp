@@ -346,6 +346,7 @@ protected:
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
+    void on_lend_give() noexcept override { invalidate_qsa_gather_epoch(); }
     void on_copy_seq(int from, int to) override;
     void on_copy_seq_many(int from, const std::vector<int>& dsts) override;
     void on_bind(int prev, int next) override;
@@ -1178,6 +1179,16 @@ private:
     Mapped qsa_gm_[4];
     uint32_t* qsa_stamp_ = nullptr;
     uint32_t qsa_epoch_ = 0;
+    int qsa_gather_cache_layer_ = -1;
+    int qsa_gather_cache_seq_ = -1;
+    int64_t qsa_gather_cache_hi_ = 0;
+    uint32_t qsa_gather_cache_epoch_ = 0;
+    void invalidate_qsa_gather_epoch() noexcept {
+        qsa_gather_cache_layer_ = -1;
+        qsa_gather_cache_seq_ = -1;
+        qsa_gather_cache_hi_ = 0;
+        qsa_gather_cache_epoch_ = 0;
+    }
     bool qsa_gather_on() const;
     mutable int qsa_warp_ = 0;   ///< HIP: the card's warp size (0 = not asked yet, -1 = unknown)
     size_t qsa_plane_bytes(int plane) const;
