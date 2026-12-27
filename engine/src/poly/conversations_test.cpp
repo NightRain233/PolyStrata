@@ -26212,7 +26212,7 @@ struct DirectMountFake : Fake {
     }
 
     std::string row_format_tag() const {
-        return dm_enabled ? "fake16:dm1_kvi_if16" : "fake16";
+        return "fake16";
     }
     int64_t pos() const { return at; }
     void begin_load_rows() { ++begin_batch_calls; }
@@ -26558,6 +26558,141 @@ void direct_mount_kv_room_switch_test() {
 
         std::error_code ec;
         std::filesystem::remove_all(std::filesystem::path(dir_st), ec);
+    }
+
+    // 4. RAM + disk coexistence with Direct-Mount (options(64, 2)):
+    //    (i) Split-DM park -> DM restore -> grow -> RAM park -> RAM spill to disk (pure legacy) -> restore
+    //    (ii) Legacy RAM-spilled restore -> grow -> split-DM park -> DM restore + live flush_to_disk() as split DM
+    //    Verifies zero mixed manifests, zero block deletion, and bit-exact KV/idx throughout!
+    {
+        const std::string dir_co = unique_test_temp_dir("dm_ram_coexist").string();
+        bool allow_ram_admit = false;
+        CacheOptions o = options(64, 2);  // RAM park enabled (2 slots); 3rd park evicts LRU RAM slot to disk
+        o.every = 2048;
+        o.checkpoints = 8;
+        o.disk_dir = dir_co;
+        o.disk_mib = 64;
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        o.admit = [&](size_t) { return allow_ram_admit; };
+        ChatT<DirectMountFake> c(o);
+
+        // (i) Split-DM park (admit=false refuses RAM park) -> DM restore -> grow -> RAM park -> RAM spill -> restore!
+        std::vector<int32_t> ra = text(9301, 9000);
+        std::vector<int32_t> rb = text(9302, 9000);
+        std::vector<int32_t> rc = text(9304, 9000);
+        std::vector<int32_t> rd = text(9305, 9000);
+        std::vector<int32_t> re = text(9306, 9000);
+        check(c.ask(ra, 0) == 0, "dm_coexist: read ra");
+        check(c.ask(rb, 0) == 0, "dm_coexist: admit=false parks ra to disk as split DM");
+        c.kept.flush_disk();
+
+        // Re-enable RAM admission; switch back to ra (direct-mount restore!), grow to ra2, then push ra2 through
+        // RAM park -> LRU eviction -> RAM spill to disk (must write pure legacy blocks, zero mixing!).
+        allow_ram_admit = true;
+        check(c.ask(ra, 0) == 8999 && c.e.mounted_rows == 8192 && c.e.verify_dm_state(ra),
+              "dm_coexist: ra restored via direct-mount while rb RAM-parked");
+        std::vector<int32_t> ra2 = ra + text(9303, 4000);  // 13000 tokens
+        check(c.ask(ra2, 0) == 9000 && c.e.verify_dm_state(ra2), "dm_coexist: grow ra -> ra2");
+        check(c.ask(rc, 0) == 0 && c.kept.parked() == 2, "dm_coexist: ra2 RAM-parked into slot 2");
+        check(c.ask(rd, 0) == 0 && c.kept.parked() == 2, "dm_coexist: rc RAM-parked, evicting rb to disk");
+        check(c.ask(re, 0) == 0 && c.kept.parked() == 2,
+              "dm_coexist: rd RAM-parked, spilling ra2 from RAM to disk as pure legacy blocks");
+        c.kept.flush_disk();
+
+        // Restore ra2 from the legacy RAM-spilled manifest (falls back cleanly to legacy streaming, bit-exact!).
+        check(c.ask(ra2, 0) == 12999 && c.e.mounted_rows == 0 && c.e.verify_dm_state(ra2),
+              "dm_coexist: RAM-spilled ra2 restored cleanly via legacy fallback bit-exact");
+
+        // (ii) Reverse direction: grow legacy-restored ra2 -> ra3, overflow to split-DM park (must NOT mix legacy
+        //      block keys!), then direct-mount restore ra3!
+        std::vector<int32_t> ra3 = ra2 + text(9307, 4000);  // 17000 tokens
+        check(c.ask(ra3, 0) == 13000 && c.e.verify_dm_state(ra3), "dm_coexist: grow legacy-restored ra2 -> ra3");
+        allow_ram_admit = false;
+        std::vector<int32_t> rf = text(9308, 9000);
+        check(c.ask(rf, 0) == 0, "dm_coexist: admit=false parks ra3 to disk as pure split DM");
+        c.kept.flush_disk();
+        check(c.ask(ra3, 0) == 16999 && c.e.mounted_rows == 16384 && c.e.verify_dm_state(ra3),
+              "dm_coexist: ra3 direct-mounted cleanly with 4 split blocks after legacy->DM transition");
+
+        // Verify live flush_to_disk() on a slot that also has RAM rows flushes as split DM (not legacy)!
+        allow_ram_admit = true;
+        std::vector<int32_t> rg = text(9309, 9000);
+        check(c.ask(rg, 0) == 0, "dm_coexist: RAM-park ra3 so slot has RAM rows");
+        check(c.ask(ra3, 0) == 16999 && c.e.verify_dm_state(ra3), "dm_coexist: restore ra3 from RAM");
+        check(c.kept.flush_to_disk().flushed >= 1, "dm_coexist: flush_to_disk on live RAM-backed DM slot succeeded");
+        c.kept.flush_disk();
+        // Verify reopened store direct-mounts ra3 (proving flush_to_disk wrote split DM, not legacy!).
+        {
+            CacheOptions o2 = options(0, 0);
+            o2.every = 2048;
+            o2.checkpoints = 8;
+            o2.disk_dir = dir_co;
+            o2.disk_mib = 64;
+            o2.disk_queue_mib = 64;
+            o2.disk_min_tokens = 1024;
+            o2.disk_space_floor_bytes = 0;
+            o2.read_disk_env = false;
+            ChatT<DirectMountFake> c2(o2);
+            std::vector<int32_t> q_ra3 = ra3 + text(9310, 20);
+            check(c2.ask(q_ra3, 0) == 17000 && c2.e.mounted_rows == 16384 && c2.e.verify_dm_state(q_ra3),
+                  "dm_coexist: reopened store direct-mounted flushed split DM blocks bit-exact");
+        }
+
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir_co), ec);
+    }
+
+    // 5. Root checkpoint preservation across direct-mount restore (skip_root_cp=true) -> append -> re-park -> supersede/GC!
+    {
+        const std::string dir_rt = unique_test_temp_dir("dm_root_preserve").string();
+        CacheOptions o = options(0, 0);
+        o.every = 4096;
+        o.checkpoints = 8;
+        o.disk_dir = dir_rt;
+        o.disk_mib = 64;
+        o.disk_queue_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        ChatT<DirectMountFake> c(o);
+
+        // Room A: 12289 tokens -> checkpoints at root=4096, 8192, tip=12288.
+        std::vector<int32_t> ra = text(9401, 12289);
+        std::vector<int32_t> rb = text(9402, 9000);
+        check(c.ask(ra, 0) == 0 && c.e.verify_dm_state(ra), "dm_root: read room A (root=4096, tip=12288)");
+        check(c.ask(rb, 0) == 0 && c.e.verify_dm_state(rb), "dm_root: park room A to disk");
+        c.kept.flush_disk();
+
+        // Direct-mount restore Room A (skip_root_cp=true -> root=4096 not read, preserved via disk_root_ref!).
+        check(c.ask(ra, 0) == 12288 && c.e.mounted_rows == 12288 && c.e.verify_dm_state(ra),
+              "dm_root: DM restore room A with skip_root_cp=true");
+
+        // Append turn to 16385 tokens (tip=16384; marks=[12288, 16384] + disk_root_ref=4096), then switch to B!
+        // Re-parking room A_ext (with checks [4096 (root), 12288, 16384]) MUST supersede & GC old 12288 manifest
+        // while keeping root checkpoint 4096 alive via existing_key!
+        std::vector<int32_t> ra_ext = ra + text(9403, 4096);  // 16385 tokens
+        check(c.ask(ra_ext, 0) == 12289 && c.e.verify_dm_state(ra_ext), "dm_root: append turn to 16385");
+        const auto st_before_repark = c.kept.disk_stats();
+        check(c.ask(rb, 0) == 8999 && c.e.verify_dm_state(rb), "dm_root: re-park extended room A to disk");
+        c.kept.flush_disk();
+        const auto st_after_repark = c.kept.disk_stats();
+        const std::vector<int32_t> old_ra_12288(ra.begin(), ra.begin() + 12288);
+        check(st_after_repark.files == 2 && !c.kept.disk_store_for_test()->holds(old_ra_12288) &&
+                  st_after_repark.states_deduped >= st_before_repark.states_deduped + 2,
+              "dm_root: re-park superseded old 12288 manifest and reused both root=4096 and 12288 state files");
+
+        // Room C shares ONLY the first 4096 tokens of Room A -> MUST hit preserved root checkpoint pos=4096!
+        std::vector<int32_t> rc(ra.begin(), ra.begin() + 4096);
+        const std::vector<int32_t> rc_tail = text(9409, 500);
+        rc.insert(rc.end(), rc_tail.begin(), rc_tail.end());
+        check(c.ask(rc, 0) == 4096 && c.e.mounted_rows == 4096 && c.e.verify_dm_state(rc),
+              "dm_root: Room C sharing 4096 prefix hit preserved disk root checkpoint pos=4096 bit-exact");
+
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir_rt), ec);
     }
 
     std::error_code ec;

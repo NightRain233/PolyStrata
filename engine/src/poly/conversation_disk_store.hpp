@@ -235,6 +235,12 @@ struct DiskRestoredBlockMeta {
     uint64_t content_key = 0;
 };
 
+struct DiskRootStateRef {
+    int64_t pos = 0;
+    uint64_t prefix_key = 0;
+    uint64_t content_key = 0;
+};
+
 struct DiskLoadOptions {
     bool skip_root_cp = false;        ///< do not read root checkpoint state (root stays indexed in store for future branch)
     bool direct_mount_kv = false;     ///< mount split-section kSecBlockKvInterleaved via FDs + batched idx/state/tail read
@@ -249,6 +255,7 @@ struct DiskRestoreResult {
     std::vector<DiskRestoredCheckpoint> checkpoints;
     std::vector<uint8_t> match_state;
     std::vector<DiskRestoredBlockMeta> blocks;
+    std::optional<DiskRootStateRef> skipped_root;
     bool direct_mounted = false;
     std::vector<MountedKvBlock> mounted_blocks;
     std::vector<std::vector<uint8_t>> idx_blocks;
@@ -309,6 +316,10 @@ public:
 
     /// Whether a content-addressed 4096-cell block file with `content_key` currently exists in the store index.
     bool has_block(uint64_t content_key) const;
+
+    /// Whether a content-addressed 4096-cell block file exists with exact format (`want_split=true` for split
+    /// kSecBlockKvInterleaved+kSecBlockIdxF16, `false` for legacy kSecBlockRows).
+    bool has_block_format(uint64_t content_key, bool want_split) const;
 
     /// Whether a content-addressed checkpoint state file with `content_key` currently exists in the store index.
     bool has_state(uint64_t content_key) const;
@@ -387,6 +398,7 @@ private:
         int refs = 0;
         int64_t mtime = 0;
         bool is_block = false;
+        bool is_split_kv_idx = false;
     };
 
     void release_reading_names(const std::vector<std::string>& names);
@@ -407,14 +419,16 @@ private:
                                       const std::string& name, uint64_t bytes) const;
     std::vector<const Entry*> superseded_locked(const Entry& e) const;
     Entry& place_locked(std::unique_ptr<Entry> e);
-    void supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file);
+    void supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file,
+                          std::vector<std::shared_ptr<Job>>* deferred_drop = nullptr);
     Entry* find_entry_locked(const DiskMatch& m) const;
-    void drop_locked(size_t index, bool keep_file = false);
+    void drop_locked(size_t index, bool keep_file = false,
+                     std::vector<std::shared_ptr<Job>>* deferred_drop = nullptr);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& bad_part, std::string& error);
     void release_locked(const std::vector<std::string>& refs);
     void unlink_unread_locked();
     void gc_locked(int64_t min_age);
-    void evict_locked();
+    void evict_locked(std::vector<std::shared_ptr<Job>>* deferred_drop = nullptr);
     uint64_t free_space_bytes() const;
     bool within_budget(uint64_t bytes) const;
     bool within_queue(uint64_t bytes, uint64_t queue_cap) const;
