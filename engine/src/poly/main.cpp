@@ -5048,7 +5048,7 @@ int serve(Session& ss) {
         double verify_base_ms = 17.5;
         double verify_per_row_ms = 0.80;
 #endif
-        std::array<int, 17> last_w{};
+        std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots + 1> last_w{};
         BatchDf2Adaptive() {
             constexpr std::array<double, kBins> kPrior{0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65,
                                                        0.75, 0.85, 0.92, 0.96, 0.98, 0.99, 0.997};
@@ -6460,8 +6460,9 @@ int serve(Session& ss) {
         }
 #elif !defined(STRATA_GPU_SYCL)
         // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing (CUDA/HIP).
+        const int max_batch_slots = engine.batch_df2_max_slots();
         if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
-            (int) which.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
+            (int) which.size() <= max_batch_slots) {
             static const bool kDf2BucketsExplicit = [] {
                 const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
                 return env && *env;
@@ -6490,7 +6491,7 @@ int serve(Session& ss) {
                     ? strata::poly::poly_df2_prefix_bucket(n_act - 1, (int) slots.size(), n_act, /*min_active=*/2, 1)
                     : 0;
             const int P = (target_p > n_act && (target_p - n_act) <= (int) idle_pad_seqs.size() &&
-                           target_p <= strata::poly::DFlash2Drafter::kMaxBatchSlots)
+                           target_p <= max_batch_slots)
                               ? target_p
                               : n_act;
             const int block_cap = std::max(0, engine.batch_df2_block_size() - 1);
@@ -6553,9 +6554,10 @@ int serve(Session& ss) {
                     }
                 }
             } else if (neural_w_cap > 0) {
-                const int cur_lw = (n_act <= 16 && batch_df2_adapt.last_w[(size_t) n_act] > 0)
-                                       ? batch_df2_adapt.last_w[(size_t) n_act]
-                                       : 2;
+                const int cur_lw =
+                    (n_act <= strata::poly::DFlash2Drafter::kMaxBatchSlots && batch_df2_adapt.last_w[(size_t) n_act] > 0)
+                        ? batch_df2_adapt.last_w[(size_t) n_act]
+                        : 2;
                 const int max_nd = max_neural_draft_for(P);
                 const int draft_w = kDf2BucketsExplicit
                                         ? std::min(room_min, strata::poly::poly_df2_bucket_extra(
@@ -6657,7 +6659,8 @@ int serve(Session& ss) {
                             }
                         }
                         W = best_w;
-                        if (n_act >= 1 && n_act <= 16) batch_df2_adapt.last_w[(size_t) n_act] = W;
+                        if (n_act >= 1 && n_act <= strata::poly::DFlash2Drafter::kMaxBatchSlots)
+                            batch_df2_adapt.last_w[(size_t) n_act] = W;
                     }
                 }
             }
@@ -7033,10 +7036,11 @@ int serve(Session& ss) {
                         use_fixed_graph
                             ? strata::poly::poly_df2_prefix_bucket(n_post - 1, (int) slots.size(), n_post, 2, 1)
                             : 0;
-                    const int next_p = (next_tp > n_post) ? next_tp : n_post;
+                    const int next_p = (next_tp > n_post && next_tp <= max_batch_slots) ? next_tp : n_post;
                     int next_w = 0;
                     if (n_post >= 2) {
-                        const int lw = (n_post <= 16 && batch_df2_adapt.last_w[(size_t) n_post] > 0)
+                        const int lw = (n_post <= strata::poly::DFlash2Drafter::kMaxBatchSlots &&
+                                        batch_df2_adapt.last_w[(size_t) n_post] > 0)
                                            ? batch_df2_adapt.last_w[(size_t) n_post]
                                            : 2;
                         const int max_nd_next = max_neural_draft_for(next_p);
@@ -11264,10 +11268,12 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     // Native batched DFlash2: multi-slot draft_slots() + fixed-graph {2,4,6,8} bucketing + RO verify.
     const bool guessing = engine.steps_guesses();
     const bool use_batch_df2 = !guessing && engine.batch_df2_active();
-    const strata::poly::PolyDf2BucketConfig df2_cfg = [] {
+    const strata::poly::PolyDf2BucketConfig df2_cfg = [&] {
         const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
 #if defined(STRATA_USE_HIP)
         if (!env || !*env) env = "7,7,5,4,3,3,2,2";
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if ((!env || !*env) && engine.batch_df2_max_rows() > 31) env = "5,5,4,4,3,3,3,3";
 #endif
         return strata::poly::parse_poly_df2_buckets(env, /*default_on=*/true);
     }();
@@ -11293,8 +11299,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                 feed.push_back(next[(size_t) j]);
             }
         if (live.empty()) break;
+        const int max_batch_slots = engine.batch_df2_max_slots();
         if (use_batch_df2 && (int) live.size() >= 2 &&
-            (int) live.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
+            (int) live.size() <= max_batch_slots) {
             const int n_live = (int) live.size();
             const int total_slots = std::max(k, engine.sequences() - 1);
             std::vector<int> pad_seqs;
@@ -11309,7 +11316,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                     ? strata::poly::poly_df2_prefix_bucket(n_live - 1, total_slots, n_live, /*min_active=*/2, 1)
                     : 0;
             const int P = (target_p > n_live && (target_p - n_live) <= (int) pad_seqs.size() &&
-                           target_p <= strata::poly::DFlash2Drafter::kMaxBatchSlots)
+                           target_p <= max_batch_slots)
                               ? target_p
                               : n_live;
             const int block_cap = std::max(0, engine.batch_df2_block_size() - 1);
@@ -11433,7 +11440,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                     const int next_tp =
                         use_fixed_graph ? strata::poly::poly_df2_prefix_bucket(n_post - 1, total_slots, n_post, 2, 1)
                                         : 0;
-                    const int next_p = (next_tp > n_post) ? next_tp : n_post;
+                    const int next_p = (next_tp > n_post && next_tp <= max_batch_slots) ? next_tp : n_post;
                     const int next_w =
                         (n_post >= 2)
                             ? strata::poly::poly_df2_bucket_extra(df2_cfg, next_p, block_cap, block_cap, block_cap,

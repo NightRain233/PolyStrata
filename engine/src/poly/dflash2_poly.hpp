@@ -18,6 +18,7 @@
 // without duplicating the LM head unless an explicit draft vocabulary shortlist is supplied.
 #pragma once
 
+#include "batch_df2_policy.hpp"
 #include "poly_tree.hpp"
 
 #include <algorithm>
@@ -42,6 +43,11 @@ public:
     static constexpr int kMaxBatchSlots = 65;    ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
     static constexpr int kMaxBatchReqs = 64;     ///< max simultaneous sequences per draft_batch() call (R256 opt-in; 16 for R64; 8 when off)
     static constexpr int kBatchLandingRows = 256; ///< device tap landing rows for batch verify (R256 opt-in; 64 for R64; 32 when off)
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static constexpr int kMaxBatchSlots = 65;    ///< compile-time max slots on CUDA (runtime cap 8 when OFF, up to 64 when wide opt-in ON)
+    static constexpr int kMaxBatchReqs = 64;     ///< max simultaneous sequences per draft_slots() call when wide opt-in ON
+    static constexpr int kBatchLandingRows = 256; ///< max device landing/RO rows when wide opt-in ON (31 when OFF)
 #else
     static constexpr int kMaxBatchSlots = 8;
     static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call
@@ -49,6 +55,25 @@ public:
 #endif
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
+
+    /// Runtime limit on simultaneous active batch slots (8 on CUDA when STRATA_POLY_CUDA_BATCH_DF2_WIDE is OFF;
+    /// 8..64 when ON; compile-time kMaxBatchSlots on Metal/HIP/SYCL).
+    static int effective_max_batch_slots() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        const int wide = cuda_batch_df2_wide_slots();
+        return wide > 0 ? std::min(kMaxBatchReqs, wide) : 8;
+#else
+        return kMaxBatchSlots;
+#endif
+    }
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    int max_batch_slots() const noexcept { return kMaxBatchSlots; }
+    bool wide_batch_supported() const noexcept { return false; }
+#else
+    int max_batch_slots() const noexcept;
+    bool wide_batch_supported() const noexcept;
+#endif
 
     /// One sequence's request in a multi-sequence `draft_batch()` call.
     struct BatchSlotReq {
@@ -300,6 +325,8 @@ public:
         err = "dflash2_poly: BatchSlotItem draft_slots not implemented on Metal";
         return false;
     }
+    int batch_work_cap_slots() const { return 0; }
+    size_t batch_work_vram_bytes() const { return 0; }
 #elif !defined(STRATA_GPU_SYCL)
     bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
     int n_slot_rings() const { return num_slot_rings(); }
@@ -363,6 +390,8 @@ public:
     float* batch_taps(std::string& err);
     bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
     bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
+    int batch_work_cap_slots() const;
+    size_t batch_work_vram_bytes() const;
 #else
     bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings not implemented on SYCL"; return false; }
     int n_slot_rings() const { return 1; }
@@ -446,6 +475,8 @@ public:
         err = "dflash2_poly: draft_slots not implemented on this backend";
         return false;
     }
+    int batch_work_cap_slots() const { return 0; }
+    size_t batch_work_vram_bytes() const { return 0; }
 #endif
 
 #if !defined(STRATA_GPU_SYCL)
@@ -558,6 +589,8 @@ public:
     double ms_batch_slots = 0.0;
     int64_t rounds = 0;
     int64_t batch_slot_rounds = 0;
+    int64_t batch_slot_graph_captures = 0;
+    int64_t batch_slot_graph_hits = 0;
 
 private:
     struct Impl;
@@ -693,6 +726,36 @@ void dispatch_df2_select_tree_test(
     float tree_temp, float depth_decay, void* stream,
     const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
 }  // namespace metal_detail
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+namespace cuda_df2_test {
+
+/// Direct CUDA unit-test dispatcher comparing `attn_part_tc_batch_kernel<KV_BF16>` + `attn_merge_batch_kernel`
+/// against the per-item `attn_part_tc_kernel<KV_BF16>` + `attn_merge_kernel` loop.
+bool dispatch_attn_tc_single(bool kv_bf16, const float* q, const void* kring, const void* vring,
+                             const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                             const int64_t* tag, const int32_t* epoch_ptr, int ring_slots, int window,
+                             int n_heads, int n_kv, int n_blk, int is_causal, float* part,
+                             float* ao_out, void* stream, std::string& err);
+
+bool dispatch_attn_tc_batch(bool kv_bf16, const float* q_all, const void* const* kring_host,
+                            const void* const* vring_host, const int64_t* const* tag_host,
+                            const float* kblk_all, const float* vblk_all, const int32_t* anchor_pos_all,
+                            const int32_t* epoch_all, int n_items, int ring_slots, int window,
+                            int n_heads, int n_kv, int n_blk, int is_causal, int sm_count,
+                            float* part_all, size_t part_floats, float* ao_all, void* stream, std::string& err);
+
+/// Direct CUDA unit-test dispatcher comparing `kv_ring_slots_indirect_kernel<KV_BF16>` against
+/// `kv_ring_slots_kernel<KV_BF16>` (legacy by-value descriptor).
+bool dispatch_kv_ring_slots(bool kv_bf16, bool indirect, const float* kin, const float* vin, const float* gk,
+                            const int32_t* pos, const float* table, void* const* kring_host,
+                            void* const* vring_host, int64_t* const* tag_host, const uint8_t* row_slot,
+                            const int32_t* epochs, int n_items, int total_ctx, int ring_slots, int heads,
+                            float eps, void* stream, std::string& err);
+
+}  // namespace cuda_df2_test
 #endif
 
 }  // namespace strata::poly

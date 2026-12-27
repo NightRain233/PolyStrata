@@ -49484,6 +49484,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_BATCH_DF2_WIDE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/batch_df2_policy.hpp",
+     "line": 99,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Default OFF (0); opt-in CUDA SM80+ graphed wide batched DFlash2 (single-launch batched BF16 TC attention, device-indirect fused ctx+block CUDA Graph keyed by (n_items, nd, total_ctx), single-launch Q8_1 head quantization, dynamic BatchSlotsWork sizing). Set =1/true/on/yes for 16 slots / 64 RO rows, or integer 8..64 for up to 64 slots and min(256, max(64, slots*4)) RO rows. Always OFF on HIP/Metal/SYCL.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_BF16_TC_DECODE",
    "backends": [
     "cuda"
