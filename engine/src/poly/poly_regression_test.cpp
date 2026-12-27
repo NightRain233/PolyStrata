@@ -314,6 +314,10 @@ struct PinnedRowRingTestAccess {
     static size_t ring_bytes(const Engine& e) noexcept {
         return e.row_ring_bytes_;
     }
+    static bool has_pinned_park_pool(Engine& e) noexcept {
+        std::lock_guard<std::mutex> lk(e.pinned_park_pool_mu_);
+        return e.pinned_park_pool_ != nullptr;
+    }
     static size_t qwen4_kv_rs(const Engine& e) noexcept {
         const auto* q4 = dynamic_cast<const Qwen4*>(&e);
         return q4 ? q4->kv_rs_ : 0u;
@@ -2468,29 +2472,67 @@ void test_cuda_pinned_row_ring_parity(const fs::path& qwen4_s128_path) {
 namespace {
 
 void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
-    // Env parser unit checks (no GPU work).
+    // Env parser & tier tri-state unit checks (no GPU work).
     bool mib_parse_ok = true;
-    for (const char* bad : {static_cast<const char*>(nullptr), "", "   ", "0", "-1", "abc", "16m",
-                            "999999999999999999999999"}) {
-        mib_parse_ok = mib_parse_ok && Engine::parse_cuda_pinned_park_mib_env(bad) == 0;
-    }
-    mib_parse_ok = mib_parse_ok &&
-                   Engine::parse_cuda_pinned_park_mib_env("1") == 1 &&
-                   Engine::parse_cuda_pinned_park_mib_env(" 256 ") == 256 &&
-                   Engine::parse_cuda_pinned_park_mib_env("200000") == 131072;
     {
-        ScopedEnv off("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
-        mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
+        struct ScopedTierRestore {
+            cuda_detail::CudaTierDefaults saved = cuda_detail::active_cuda_tier_defaults();
+            ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(cuda_detail::CudaTierDefaults{}); }
+            ~ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(saved); }
+        } tier_restore;
+
+        for (const char* bad : {static_cast<const char*>(nullptr), "", "   ", "0", "-1", "abc", "16m",
+                                "999999999999999999999999"}) {
+            mib_parse_ok = mib_parse_ok && Engine::parse_cuda_pinned_park_mib_env(bad) == 0;
+        }
+        mib_parse_ok = mib_parse_ok &&
+                       Engine::parse_cuda_pinned_park_mib_env("1") == 1 &&
+                       Engine::parse_cuda_pinned_park_mib_env(" 256 ") == 256 &&
+                       Engine::parse_cuda_pinned_park_mib_env("2048") == 2048 &&
+                       Engine::parse_cuda_pinned_park_mib_env("200000") == 131072;
+        {
+            ScopedEnv off("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+            mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
+        }
+        for (const char* on : {"1", "true", "ON", " yes "}) {
+            ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", on);
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        for (const char* bad : {"0", "false", "off", "no", "2", "1abc"}) {
+            ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", bad);
+            mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
+        }
+
+        // Active tier auto-promotion tri-state & default budget cap checks.
+        cuda_detail::CudaTierDefaults d_tier{};
+        d_tier.cuda_pinned_park = true;
+        d_tier.cuda_pinned_park_mib = 1024;
+        cuda_detail::set_active_cuda_tier_defaults(d_tier);
+        {
+            ScopedEnv unset("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        {
+            ScopedEnv empty("STRATA_POLY_CUDA_PINNED_PARK", "");
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        for (const char* off : {"0", "false", "off", "no"}) {
+            ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", off);
+            mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
+        }
+        {
+            ScopedEnv on("STRATA_POLY_CUDA_PINNED_PARK", "1");
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        mib_parse_ok = mib_parse_ok &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(4096, nullptr, 1024) == 1024 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(4096, "", 1024) == 1024 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(512, nullptr, 1024) == 512 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(0, nullptr, 1024) == 0 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(4096, "1", 1024) == 4096;
     }
-    for (const char* on : {"1", "true", "ON", " yes "}) {
-        ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", on);
-        mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
-    }
-    for (const char* bad : {"0", "false", "off", "no", "2", "1abc"}) {
-        ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", bad);
-        mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
-    }
-    expect(mib_parse_ok, "CUDA pinned park: env parsers handle default-OFF, bool tokens, and MiB clamping");
+    expect(mib_parse_ok,
+           "CUDA pinned park: env parsers & tier tri-state handle default-OFF, rollback, and 1024 MiB cap");
 
     const fs::path model_path = tmp_dir / "qwen4_cuda_fast_park_4qsa.gguf";
     write_synthetic_qwen4_nvfp4(model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64,
@@ -2620,6 +2662,11 @@ void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
     for (const int cidx_mode : {0, 1}) {
         bool pinned_park_ok = false;
         try {
+            // Pin autotune OFF around default-OFF checks so this test is deterministic on sm89-24g-linux-resident.
+            struct ScopedAutotuneOff {
+                ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+            } at_off;
             ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
             ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", cidx_mode ? "1" : "0");
             ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
@@ -2665,8 +2712,9 @@ void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
                 return kv_bytes + 4u * static_cast<size_t>(nb) * (64u * sizeof(float));
             };
 
-            // Default-OFF check.
+            // Default-OFF check (eligible Q8_0 Qwen4 reports supports_pinned_park() == true, disabled by default).
             const bool default_off_ok =
+                eng->supports_pinned_park() &&
                 eng->pinned_park_flat_bytes(0, kTotal) == 0 &&
                 eng->alloc_pinned_park_buffer(4096u).ptr == nullptr;
 
@@ -2842,6 +2890,62 @@ void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
                     auto z2 = eng->alloc_pinned_park_buffer(k600K);
                     pool_ok = pool_ok && z2.ptr == nullptr;
                     if (z2.ptr && z2.deleter) z2.deleter(z2.ptr, z2.bytes);
+                }
+                // Live tier-autotune tri-state & bounded budget cap checks (1 MiB tier cap vs 2 MiB explicit override).
+                {
+                    struct ScopedTierRestore {
+                        cuda_detail::CudaTierDefaults saved = cuda_detail::active_cuda_tier_defaults();
+                        ~ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(saved); }
+                    } tier_restore;
+                    cuda_detail::CudaTierDefaults d_tier{};
+                    d_tier.cuda_pinned_park = true;
+                    d_tier.cuda_pinned_park_mib = 1;
+                    cuda_detail::set_active_cuda_tier_defaults(d_tier);
+
+                    ScopedEnv park_unset("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+                    ScopedEnv mib_unset("STRATA_POLY_CUDA_PINNED_PARK_MIB", nullptr);
+                    pool_ok = pool_ok && Engine::cuda_pinned_park_enabled();
+                    eng->set_pinned_park_budget_mib(2);
+                    auto t1 = eng->alloc_pinned_park_buffer(k600K);
+                    auto t2 = eng->alloc_pinned_park_buffer(k600K);
+                    pool_ok = pool_ok && t1.ptr != nullptr && t2.ptr == nullptr;
+                    if (t1.ptr && t1.deleter) t1.deleter(t1.ptr, t1.bytes);
+                    if (t2.ptr && t2.deleter) t2.deleter(t2.ptr, t2.bytes);
+
+                    // Explicit STRATA_POLY_CUDA_PINNED_PARK_MIB=2 overrides the 1 MiB tier cap.
+                    {
+                        ScopedEnv mib_ovr("STRATA_POLY_CUDA_PINNED_PARK_MIB", "2");
+                        eng->set_pinned_park_budget_mib(2);
+                        auto m1 = eng->alloc_pinned_park_buffer(k600K);
+                        auto m2 = eng->alloc_pinned_park_buffer(k600K);
+                        pool_ok = pool_ok && m1.ptr != nullptr && m2.ptr != nullptr;
+                        if (m1.ptr && m1.deleter) m1.deleter(m1.ptr, m1.bytes);
+                        if (m2.ptr && m2.deleter) m2.deleter(m2.ptr, m2.bytes);
+                    }
+                    // Explicit STRATA_POLY_CUDA_PINNED_PARK=1 (MIB unset) preserves legacy min(def, 4096) = 2 MiB.
+                    {
+                        ScopedEnv park_exp("STRATA_POLY_CUDA_PINNED_PARK", "1");
+                        eng->set_pinned_park_budget_mib(2);
+                        auto e1 = eng->alloc_pinned_park_buffer(k600K);
+                        auto e2 = eng->alloc_pinned_park_buffer(k600K);
+                        pool_ok = pool_ok && e1.ptr != nullptr && e2.ptr != nullptr;
+                        if (e1.ptr && e1.deleter) e1.deleter(e1.ptr, e1.bytes);
+                        if (e2.ptr && e2.deleter) e2.deleter(e2.ptr, e2.bytes);
+                    }
+                    // Zero default budget allocates 0 B even when tier auto-promotes pinned park.
+                    eng->set_pinned_park_budget_mib(0);
+                    auto z0 = eng->alloc_pinned_park_buffer(4096u);
+                    pool_ok = pool_ok && z0.ptr == nullptr;
+                    if (z0.ptr && z0.deleter) z0.deleter(z0.ptr, z0.bytes);
+
+                    // Explicit STRATA_POLY_CUDA_PINNED_PARK=0 rolls back cleanly under active tier autotune.
+                    {
+                        ScopedEnv park_zero("STRATA_POLY_CUDA_PINNED_PARK", "0");
+                        eng->set_pinned_park_budget_mib(2);
+                        pool_ok = pool_ok && !Engine::cuda_pinned_park_enabled() &&
+                                  eng->pinned_park_flat_bytes(0, kTotal) == 0 &&
+                                  eng->alloc_pinned_park_buffer(4096u).ptr == nullptr;
+                    }
                 }
             }
 
@@ -3042,6 +3146,110 @@ void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
             "): sfx_only/full/partial load_rows_flat_pinned grows warm VMM suffix 0-bit exact";
         expect(warm_cow_grow_ok, label.c_str());
     }
+
+    // 4. Ineligible engine (FP16 KV) under active sm89-24g-linux-resident tier defaults:
+    //    (i)  PinnedParkPool must NOT eagerly pin a dead 1 GiB arena when supports_pinned_park() == false.
+    //    (ii) TTRACE v2 collect_dispatch_summary() must NOT report a false kv_cow downgrade for tier-only
+    //         cuda_kv_cow or STRATA_PARK_VRAM_MIB=0, while still reporting is_downgrade=true for explicit =1.
+    bool ineligible_park_ok = false;
+    bool kv_cow_ttrace_ok = false;
+    try {
+        struct ScopedAutotuneOff {
+            ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+            ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+        } at_off;
+        ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+        ScopedEnv park_unset("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+        ScopedEnv mib_unset("STRATA_POLY_CUDA_PINNED_PARK_MIB", nullptr);
+        ScopedEnv cow_unset("STRATA_POLY_CUDA_KV_COW", nullptr);
+        ScopedEnv vram_park_unset("STRATA_PARK_VRAM_MIB", nullptr);
+
+        Options o;
+        o.model = model_path.string();
+        o.max_context = 128;
+        o.prompt_batch = 32;
+        o.threads = 2;
+        o.draft = false;
+        o.graphs = false;
+        o.kv_grow = true;
+        o.batch = 1;
+        o.kv_format = KvFmt::kFp16;
+        o.gpu_experts = true;
+        o.freeze_experts = true;
+        o.cpu_share = 0.0f;
+        auto eng = Engine::open(o);
+        PinnedRowRingTestAccess::set_pinned_park_min_bytes_override(*eng, 1u);
+
+        struct ScopedTierRestore {
+            cuda_detail::CudaTierDefaults saved = cuda_detail::active_cuda_tier_defaults();
+            ~ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(saved); }
+        } tier_restore;
+        cuda_detail::CudaHwTopo sm89_topo{};
+        sm89_topo.sm_major = 8;
+        sm89_topo.sm_minor = 9;
+        sm89_topo.sm_count = 128;
+        sm89_topo.total_vram_bytes = uint64_t(24) << 30;
+        sm89_topo.host_ram_bytes = uint64_t(64) << 30;
+        cuda_detail::CudaTierContext sm89_ctx{};
+        sm89_ctx.all_cached = true;
+        const cuda_detail::CudaTierDefaults sm89_d =
+            cuda_detail::cuda_tier_defaults(sm89_topo, sm89_ctx, /*autotune=*/true);
+        cuda_detail::set_active_cuda_tier_defaults(sm89_d);
+
+        // (i) Pinned park zero-allocation guard on ineligible FP16 KV engine.
+        eng->set_pinned_park_budget_mib(64);
+        ineligible_park_ok =
+            sm89_d.cuda_pinned_park && sm89_d.cuda_pinned_park_mib == 1024 &&
+            Engine::cuda_pinned_park_enabled() &&
+            !eng->supports_pinned_park() &&
+            eng->pinned_park_flat_bytes(0, 38) == 0 &&
+            !PinnedRowRingTestAccess::has_pinned_park_pool(*eng) &&
+            eng->alloc_pinned_park_buffer(4096u).ptr == nullptr;
+
+        // (ii) TTRACE v2 kv_cow downgrade semantics on ineligible FP16 KV engine.
+        auto find_kv_cow = [&](DispatchPathState& out) -> bool {
+            const DispatchSummary ds = eng->collect_dispatch_summary(/*batch_slots=*/1);
+            for (const DispatchPathState& st : ds.paths) {
+                if (st.name == "kv_cow") {
+                    out = st;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        DispatchPathState st_tier{}, st_park0{}, st_park0_env1{}, st_env1{}, st_env0{};
+        const bool got_tier = find_kv_cow(st_tier);
+        bool got_park0 = false, got_park0_env1 = false, got_env1 = false, got_env0 = false;
+        {
+            ScopedEnv park0("STRATA_PARK_VRAM_MIB", "0");
+            got_park0 = find_kv_cow(st_park0);
+            ScopedEnv cow1("STRATA_POLY_CUDA_KV_COW", "1");
+            got_park0_env1 = find_kv_cow(st_park0_env1);
+        }
+        {
+            ScopedEnv cow1("STRATA_POLY_CUDA_KV_COW", "1");
+            got_env1 = find_kv_cow(st_env1);
+        }
+        {
+            ScopedEnv cow0("STRATA_POLY_CUDA_KV_COW", "0");
+            got_env0 = find_kv_cow(st_env0);
+        }
+        kv_cow_ttrace_ok =
+            sm89_d.cuda_kv_cow && !eng->supports_kv_cow_prefix() &&
+            got_tier && !st_tier.active && st_tier.reason == "ineligible" && !st_tier.is_downgrade &&
+            got_park0 && !st_park0.active && st_park0.reason == "disabled_by_env" && !st_park0.is_downgrade &&
+            got_park0_env1 && !st_park0_env1.active && st_park0_env1.reason == "disabled_by_env" &&
+                !st_park0_env1.is_downgrade &&
+            got_env1 && !st_env1.active && st_env1.reason == "ineligible" && st_env1.is_downgrade &&
+            got_env0 && !st_env0.active && st_env0.reason == "disabled_by_env" && !st_env0.is_downgrade;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "  CUDA ineligible pinned park / kv_cow TTRACE test threw: %s\n", e.what());
+    }
+    expect(ineligible_park_ok,
+           "CUDA pinned park: ineligible FP16 engine under active tier allocates 0 B (no dead PinnedParkPool)");
+    expect(kv_cow_ttrace_ok,
+           "CUDA kv_cow TTRACE v2: tier-only ineligible & STRATA_PARK_VRAM_MIB=0 avoid false downgrade; explicit =1 downgrades");
 }
 
 }  // namespace
@@ -3470,7 +3678,7 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
                 std::unique_ptr<Engine> f32_eng;
                 {
                     ScopedEnv f32_env("STRATA_POLY_IDX_POOL_FP16", nullptr);
-                    ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", nullptr);
+                    ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", "0");
                     ScopedIdxF16Override f32_ovr(0, 1);
                     Options o_f32 = o;
                     o_f32.batch = 0;

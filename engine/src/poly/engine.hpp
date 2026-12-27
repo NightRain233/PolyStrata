@@ -1125,6 +1125,7 @@ public:
     /// Configure the per-engine PinnedParkPool default budget cap (MiB; <= 0 disables unless env overrides).
     void set_pinned_park_budget_mib(int64_t park_mib) noexcept;
     /// Opt-in single-card CUDA flat pinned park API (default: unsupported).
+    virtual bool supports_pinned_park() const noexcept { return false; }
     virtual size_t pinned_park_flat_bytes(int64_t first, int64_t n) const {
         (void) first;
         (void) n;

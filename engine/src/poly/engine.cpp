@@ -21819,7 +21819,14 @@ bool Engine::parse_cuda_opt_in_bool_env(const char* raw) noexcept {
 bool Engine::cuda_pinned_park_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_PINNED_PARK"));
+    if (const char* v = std::getenv("STRATA_POLY_CUDA_PINNED_PARK"); v && *v) {
+        return parse_cuda_opt_in_bool_env(v);
+    }
+#if !defined(STRATA_HIP_GFX906)
+    return cuda_detail::active_cuda_tier_defaults().cuda_pinned_park;
+#else
+    return false;
+#endif
 #else
     return false;
 #endif
@@ -21880,7 +21887,13 @@ struct Engine::PinnedParkPool {
         };
         const auto use_default = [&]() noexcept -> int64_t {
             const int64_t def = default_budget_mib.load(std::memory_order_relaxed);
+#if !defined(STRATA_HIP_GFX906)
+            static constexpr const char* kParkEnv = "STRATA_POLY_CUDA_PINNED_PARK";
+            return cuda_detail::resolve_cuda_pinned_park_default_mib(
+                def, std::getenv(kParkEnv), cuda_detail::active_cuda_tier_defaults().cuda_pinned_park_mib);
+#else
             return def > 0 ? std::min<int64_t>(def, 4096) : 0;
+#endif
         };
         if (!raw) {
             cap_mib = use_default();
@@ -22052,14 +22065,14 @@ void Engine::set_pinned_park_budget_mib(int64_t park_mib) noexcept {
     pinned_park_budget_mib_.store(clamped, std::memory_order_relaxed);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    const bool park_on = cuda_pinned_park_enabled();
+    const bool eligible = !next_ && cuda_pinned_park_enabled() && supports_pinned_park();
     std::shared_ptr<PinnedParkPool> pool;
     {
         std::lock_guard<std::mutex> lk(pinned_park_pool_mu_);
         if (pinned_park_pool_) {
             pinned_park_pool_->default_budget_mib.store(clamped, std::memory_order_relaxed);
             pool = pinned_park_pool_;
-        } else if (!next_ && park_on) {
+        } else if (eligible) {
             try {
                 pinned_park_pool_ = std::make_shared<PinnedParkPool>();
                 pinned_park_pool_->default_budget_mib.store(clamped, std::memory_order_relaxed);
@@ -22071,7 +22084,7 @@ void Engine::set_pinned_park_budget_mib(int64_t park_mib) noexcept {
     }
     if (!next_ && pool) {
         OnCard here(device_, split_);
-        pool->ensure_arena(park_on ? pool->budget_bytes() : 0u, host_min_free_bytes_);
+        pool->ensure_arena(eligible ? pool->budget_bytes() : 0u, host_min_free_bytes_);
     }
     if (!next_ && parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_COW_PINNED_RING"))) {
         const size_t ring_bytes = pinned_row_ring_bytes();
@@ -22086,7 +22099,7 @@ void Engine::set_pinned_park_budget_mib(int64_t park_mib) noexcept {
 Engine::PinnedParkAlloc Engine::alloc_cuda_pinned_park_buffer(size_t bytes) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    if (next_ || bytes == 0 || !cuda_pinned_park_enabled()) return {};
+    if (next_ || bytes == 0 || !cuda_pinned_park_enabled() || !supports_pinned_park()) return {};
     std::shared_ptr<PinnedParkPool> pool;
     {
         std::lock_guard<std::mutex> lk(pinned_park_pool_mu_);
@@ -24041,17 +24054,22 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 #elif defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
             st.reason = "unsupported_backend";
 #else
+            const char* park = std::getenv("STRATA_PARK_VRAM_MIB");
+            const bool park_zero = (park != nullptr && park[0] == '0' && park[1] == '\0');
             const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
             const bool env_set = (v && *v);
-            const bool env_on = env_set && std::strcmp(v, "1") == 0;
+            const bool env_on = !park_zero && env_set && std::strcmp(v, "1") == 0;
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-            const bool tier_on = !env_set && cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
+            const bool tier_on = !park_zero && !env_set && cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
 #else
             const bool tier_on = false;
 #endif
-            if (env_on || tier_on) {
+            if (env_on) {
                 st.reason = "ineligible";
                 st.is_downgrade = true;
+            } else if (tier_on) {
+                st.reason = "ineligible";
+                st.is_downgrade = false;
             } else {
                 st.reason = "disabled_by_env";
             }

@@ -27166,14 +27166,21 @@ bool flat_idx_slot_bytes(bool compact, int64_t from, int64_t count,
 }  // namespace
 #endif
 
+bool Qwen4::supports_pinned_park() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return !next_ && !kv_staged_ && !kv_demoted_ && kv_ring() == 0 && !basinkv_on() &&
+           opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ != 0 &&
+           (kv_rs_ % 32u) == 0 && (head_dim_ % 32) == 0 && !idx_pool_fp16();
+#else
+    return false;
+#endif
+}
+
 size_t Qwen4::pinned_park_flat_bytes(int64_t first, int64_t n) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    if (next_ || !cuda_pinned_park_enabled()) return 0;
-    if (kv_staged_ || kv_demoted_ || kv_ring() != 0 || basinkv_on() ||
-        opt_.kv_format != KvFmt::kQ8_0 || kv_rs_ == 0 ||
-        (kv_rs_ % 32u) != 0 || (head_dim_ % 32) != 0 || idx_pool_fp16())
-        return 0;
+    if (!supports_pinned_park() || !cuda_pinned_park_enabled()) return 0;
     if (n <= 0 || first < 0 || first > opt_.max_context || n > opt_.max_context - first) return 0;
 
     const size_t crow = (size_t) n_kv_ * head_dim_;
