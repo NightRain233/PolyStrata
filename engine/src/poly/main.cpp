@@ -10,6 +10,7 @@
 #include "batch_budget.hpp"
 #include "batch_df2_buckets.hpp"
 #include "batch_df2_policy.hpp"
+#include "batch_step_policy.hpp"
 #include "bco_cold_split.hpp"
 #include "bco_fold_last.hpp"
 #include "bell_obs.hpp"
@@ -6921,6 +6922,7 @@ int serve(Session& ss) {
         int batch_max_d = 0;
         bool step_is_alt_probe = false;
         bool use_trees = false;
+        bool step_needs_keep = false;
     retry_step:
         batch_draft_ms = -1.0;
         bstep_ms = 0.0;
@@ -6928,8 +6930,11 @@ int serve(Session& ss) {
         batch_max_d = 0;
         step_is_alt_probe = false;
         use_trees = false;
+        step_needs_keep = false;
         try {
             if (batch_df2) {
+                step_needs_keep = strata::poly::batch_step_needs_keep(/*batch_df2=*/true, guessing,
+                                                                      /*draft_attempted=*/false);
                 const size_t n_act = seqs.size();
                 if (n_act != batch_cost_last_n_act) {
                     batch_cost_model.reset();
@@ -7317,6 +7322,7 @@ int serve(Session& ss) {
                 guess.assign(seqs.size(), -1);
                 const int row_budget = std::max(0, std::min(engine.step_rows_alone(), 32) - (int) seqs.size());
                 const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
+                size_t draft_count = 0;
                 if (!chain_mtp_no_drafts && cap > 0 && !seqs.empty()) {
                     draft_seqs.clear();
                     draft_feed.clear();
@@ -7336,10 +7342,11 @@ int serve(Session& ss) {
                         draft_feed.push_back(feed[idx]);
                         draft_idx.push_back(idx);
                     }
-                    if (!draft_seqs.empty()) {
-                        draft_out.resize(draft_seqs.size());
+                    draft_count = draft_seqs.size();
+                    if (draft_count > 0) {
+                        draft_out.resize(draft_count);
                         const Clock::time_point dt0 = trace_step ? Clock::now() : Clock::time_point{};
-                        engine.draft_many(draft_seqs.data(), draft_feed.data(), (int) draft_seqs.size(), draft_out.data());
+                        engine.draft_many(draft_seqs.data(), draft_feed.data(), (int) draft_count, draft_out.data());
                         if (trace_step) batch_draft_ms = ms_since(dt0);
                         for (size_t j = 0; j < draft_idx.size(); ++j) guess[draft_idx[j]] = draft_out[j];
                         if (!keep_rr_fixed) batch_mtp_rr = (start + 1) % n_act;
@@ -7352,10 +7359,18 @@ int serve(Session& ss) {
                         guess[i] = -1;
                     }
                 }
+                const bool draft_attempted =
+                    strata::poly::batch_mtp_draft_attempted(chain_mtp_no_drafts, cap, draft_count);
+                step_needs_keep = strata::poly::batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true,
+                                                                      draft_attempted);
                 const Clock::time_point vt0 = trace_step ? Clock::now() : Clock::time_point{};
                 if (on_card) engine.step_picks(any_grammar);
                 else if (strata::poly::gpu_topk_enabled()) engine.step_topk();
-                engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+                if (step_needs_keep) {
+                    engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+                } else {
+                    engine.step(seqs.data(), feed.data(), (int) seqs.size());
+                }
                 if (trace_step) bstep_ms = ms_since(vt0);
             } else {
                 const Clock::time_point vt0 = trace_step ? Clock::now() : Clock::time_point{};
@@ -7800,7 +7815,7 @@ int serve(Session& ss) {
             }
         }
         }
-        if (batch_df2 || guessing) {
+        if (step_needs_keep) {
             try {
                 const auto kt0 = Clock::now();
                 engine.keep_step(kept.data(), use_trees ? batch_paths.data() : nullptr);

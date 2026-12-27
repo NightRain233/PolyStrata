@@ -1,6 +1,7 @@
 #include "strata/poly/vram_budget.hpp"
 #include "stage_lend_decode.hpp"
 #include "vram_kv_fallback.hpp"
+#include "vram_midgen_poll.hpp"
 #include "vram_physical.hpp"
 #include "wddm_runtime_floor.hpp"
 
@@ -1954,6 +1955,203 @@ void test_vpool_wddm_cliff_cap_record_and_clear() {
     CHECK(should_clear_wddm_claim_budget(1000, 1000, 0));
 }
 
+void test_midgen_vram_poll_skip_policy() {
+    auto make_eligible = []() {
+        MidGenVramPollInput in{};
+        in.mid_gen = true;
+        in.allow_grow = false;
+        in.is_windows = false;
+        in.is_wddm = false;
+        in.is_uma = false;
+        in.all_cached = true;
+        in.has_prior_snapshot = true;
+        in.last_cuda_free_bytes = 8 * GiB;
+        in.reserve_bytes = 512 * MiB;
+        in.max_vram_bytes = 0;
+        in.cur_kv_mapped_bytes = 2 * GiB;
+        in.last_poll_kv_mapped_bytes = 2 * GiB;
+        in.cur_kv_step_bytes = 32 * MiB;
+        in.last_poll_kv_step_bytes = 32 * MiB;
+        in.cur_ledger_bytes = 32 * GiB;
+        in.last_poll_ledger_bytes = 32 * GiB;
+        in.now_ms = 1500;
+        in.last_poll_ms = 1000;
+        return in;
+    };
+
+    // 1. All conditions satisfied -> skips redundant mid-gen cudaMemGetInfo().
+    CHECK(should_skip_midgen_vram_poll(make_eligible()));
+
+    // 2. Refresh cap (5,000 ms) & clock safety.
+    {
+        auto in = make_eligible();
+        in.now_ms = 1000;   // dt == 0
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.now_ms = 5999;   // dt == 4999 < 5000
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.now_ms = 6000;   // dt == 5000 >= 5000 -> polls
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.now_ms = 9000;   // dt == 8000 -> polls
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.now_ms = 999;    // clock rollback -> fail-closed poll
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.now_ms = 1500;
+        in.last_poll_ms = -1;
+        CHECK(!should_skip_midgen_vram_poll(in));
+    }
+
+    // 3. KV mapped growth guard (< 64 MiB skips; >= 64 MiB polls immediately; shrink skips).
+    {
+        auto in = make_eligible();
+        in.cur_kv_mapped_bytes = in.last_poll_kv_mapped_bytes + (64 * MiB - 1);
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.cur_kv_mapped_bytes = in.last_poll_kv_mapped_bytes + 64 * MiB;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.cur_kv_mapped_bytes = in.last_poll_kv_mapped_bytes + 128 * MiB;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.cur_kv_mapped_bytes = in.last_poll_kv_mapped_bytes - 128 * MiB;   // freed KV
+        CHECK(should_skip_midgen_vram_poll(in));
+    }
+
+    // 4. KV step growth guard (< 64 MiB skips; >= 64 MiB polls immediately; shrink skips).
+    {
+        auto in = make_eligible();
+        in.cur_kv_step_bytes = in.last_poll_kv_step_bytes + (64 * MiB - 1);
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.cur_kv_step_bytes = in.last_poll_kv_step_bytes + 64 * MiB;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.cur_kv_step_bytes = in.last_poll_kv_step_bytes - 16 * MiB;
+        CHECK(should_skip_midgen_vram_poll(in));
+    }
+
+    // 5. Free VRAM floor: reserve_bytes + 4 GiB excess safety cushion, overflow-safe.
+    {
+        auto in = make_eligible();
+        in.reserve_bytes = 0;   // floor == 4 GiB
+        in.last_cuda_free_bytes = 4 * GiB;
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.last_cuda_free_bytes = 4 * GiB - 1;
+        CHECK(!should_skip_midgen_vram_poll(in));
+
+        in.reserve_bytes = 512 * MiB;   // floor == 4.5 GiB (4608 MiB)
+        in.last_cuda_free_bytes = 4 * GiB + 512 * MiB;
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.last_cuda_free_bytes = 4 * GiB + 512 * MiB - 1;
+        CHECK(!should_skip_midgen_vram_poll(in));
+
+        // Large shared-GPU bystander reserve (14 GiB): requires 18 GiB free (>= 4 GiB above reserve),
+        // not 28 GiB (2 * reserve).
+        in.reserve_bytes = 14 * GiB;
+        in.last_cuda_free_bytes = 20 * GiB;   // +6 GiB above reserve -> skips
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.last_cuda_free_bytes = 18 * GiB;   // exact reserve + 4 GiB -> skips
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.last_cuda_free_bytes = 18 * GiB - 1;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.last_cuda_free_bytes = 17 * GiB;   // +3 GiB above reserve -> polls
+        CHECK(!should_skip_midgen_vram_poll(in));
+
+        // Overflow safety on saturating add.
+        in.reserve_bytes = std::numeric_limits<uint64_t>::max();
+        in.last_cuda_free_bytes = 96 * GiB;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.reserve_bytes = std::numeric_limits<uint64_t>::max() - (1 * GiB);
+        in.last_cuda_free_bytes = 96 * GiB;
+        CHECK(!should_skip_midgen_vram_poll(in));
+    }
+
+    // 6. Never skips on Windows, WDDM, or Linux AMD HIP UMA integrated GPU.
+    {
+        auto in = make_eligible();
+        in.is_windows = true;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in = make_eligible();
+        in.is_wddm = true;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.is_windows = true;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in = make_eligible();
+        in.is_uma = true;
+        CHECK(!should_skip_midgen_vram_poll(in));
+    }
+
+    // 7. Engine ledger growth guard (< 64 MiB skips; >= 64 MiB polls immediately; shrink skips).
+    {
+        auto in = make_eligible();
+        in.cur_ledger_bytes = in.last_poll_ledger_bytes + (64 * MiB - 1);
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.cur_ledger_bytes = in.last_poll_ledger_bytes + 64 * MiB;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.cur_ledger_bytes = in.last_poll_ledger_bytes + 128 * MiB;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.cur_ledger_bytes = in.last_poll_ledger_bytes - 256 * MiB;   // freed VRAM
+        CHECK(should_skip_midgen_vram_poll(in));
+    }
+
+    // 8. --max-vram-mib ceiling guard (0 disables; > 0 requires >= 4 GiB headroom below cap).
+    {
+        auto in = make_eligible();
+        in.cur_ledger_bytes = 32 * GiB;
+        in.last_poll_ledger_bytes = 32 * GiB;
+        in.max_vram_bytes = 36 * GiB;       // exact 4 GiB headroom below cap -> skips
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.max_vram_bytes = 40 * GiB;       // 8 GiB headroom below cap -> skips
+        CHECK(should_skip_midgen_vram_poll(in));
+        in.max_vram_bytes = 36 * GiB - 1;   // 1 byte short of 4 GiB headroom -> polls
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.max_vram_bytes = 32 * GiB;       // at cap -> polls
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.max_vram_bytes = 30 * GiB;       // over cap -> polls
+        CHECK(!should_skip_midgen_vram_poll(in));
+    }
+
+    // 9. Never skips when !all_cached (partial-cache streaming / elastic eviction).
+    {
+        auto in = make_eligible();
+        in.all_cached = false;
+        CHECK(!should_skip_midgen_vram_poll(in));
+    }
+
+    // 10. Never skips when allow_grow == true or mid_gen == false.
+    {
+        auto in = make_eligible();
+        in.allow_grow = true;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in = make_eligible();
+        in.mid_gen = false;
+        CHECK(!should_skip_midgen_vram_poll(in));
+        in.allow_grow = true;
+        CHECK(!should_skip_midgen_vram_poll(in));
+    }
+
+    // 11. Never skips without a prior real snapshot.
+    {
+        auto in = make_eligible();
+        in.has_prior_snapshot = false;
+        CHECK(!should_skip_midgen_vram_poll(in));
+    }
+
+    // 12. Timeline check: skipped 500 ms checks do not advance last_poll_ms, so t = 5,000 ms refreshes.
+    {
+        int64_t last_actual_poll_ms = 0;
+        int polls = 0;
+        int skips = 0;
+        for (int64_t t = 500; t <= 10000; t += 500) {
+            auto in = make_eligible();
+            in.now_ms = t;
+            in.last_poll_ms = last_actual_poll_ms;
+            if (should_skip_midgen_vram_poll(in)) {
+                ++skips;
+            } else {
+                ++polls;
+                last_actual_poll_ms = t;
+            }
+        }
+        CHECK(polls == 2);   // refreshed at t = 5,000 ms and t = 10,000 ms
+        CHECK(skips == 18);  // skipped all 9 intermediate 500 ms ticks in each 5 s window
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1992,6 +2190,7 @@ int main() {
     test_effective_dxgi_usage_with_claimed();
     test_effective_cuda_free_with_claimed();
     test_vpool_wddm_cliff_cap_record_and_clear();
+    test_midgen_vram_poll_skip_policy();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;
