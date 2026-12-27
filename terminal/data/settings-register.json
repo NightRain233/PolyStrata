@@ -47816,7 +47816,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1/true/on/yes to admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (up to 4 * max_read total rows) and slice lead + followers across balanced window-aligned waves.",
+   "note": "Default OFF (0); set =1/true/on/yes to admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54481,6 +54481,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: opt-in verify->draft GPU event chaining without host round-trip bubble when STRATA_POLY_FULL_GRAPH=1 on full-VRAM cards (DFlash2 & DMTP; default OFF; engine/src/poly/qwen4.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_METAL_AGG_BCO",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bco_fold_last.hpp",
+     "line": 226,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Default OFF (0); set =1/true/on/yes to enable Metal token-aggregated MoE prefill (moe_rows_agg) for multi-sequence BCO co-read passes.",
    "retire_after": "",
    "retired_in": ""
   },

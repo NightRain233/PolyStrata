@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -211,6 +212,23 @@ constexpr bool parse_bco_multi_wave_env(const char* v) noexcept {
            detail::bco_mw_ieq(v, "on") || detail::bco_mw_ieq(v, "yes");
 }
 
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_METAL_AGG_BCO:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_metal_agg_bco_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    return detail::bco_mw_ieq(v, "1") || detail::bco_mw_ieq(v, "true") ||
+           detail::bco_mw_ieq(v, "on") || detail::bco_mw_ieq(v, "yes");
+}
+
+/// Opt-in check for STRATA_POLY_METAL_AGG_BCO (default OFF on all tiers; Metal only).
+inline bool metal_agg_bco_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    return parse_metal_agg_bco_env(std::getenv("STRATA_POLY_METAL_AGG_BCO"));
+#else
+    return false;
+#endif
+}
+
 struct BcoMultiWaveAdmission {
     bool env_enabled = false;
     bool bco_fold_active = false;
@@ -227,6 +245,21 @@ struct BcoMultiWaveAdmission {
 constexpr bool bco_multi_wave_admissible(const BcoMultiWaveAdmission& p) noexcept {
     return p.env_enabled && !p.bco_fold_active && !p.is_split_stage && !p.cold_prefix_split &&
            !p.basinkv_paged && !p.has_pictures && !p.prefill_only && !p.ephemeral && !p.no_preempt;
+}
+
+/// Effective wave count for opt-in multi-wave chunked BCO prefill: keeps `base_waves` (4) on large
+/// `max_read` tiers (e.g. 40,960 -> 4) while scaling up to `max_waves_cap` (16) on smaller `max_read`
+/// tiers (e.g. Metal 8,192 -> 16) so at least `min_total_rows` (131,072) fit across waves.
+constexpr int bco_multi_wave_effective_waves(int64_t max_read, int base_waves = 4,
+                                             int64_t min_total_rows = 131072,
+                                             int max_waves_cap = 16) noexcept {
+    if (max_read <= 0 || base_waves <= 0 || max_waves_cap <= 0) return 0;
+    const int clamped_base = std::min(base_waves, max_waves_cap);
+    if (min_total_rows <= 0) return clamped_base;
+    const int64_t need = (min_total_rows / max_read) + ((min_total_rows % max_read) != 0 ? 1 : 0);
+    if (need <= clamped_base) return clamped_base;
+    if (need >= max_waves_cap) return max_waves_cap;
+    return static_cast<int>(need);
 }
 
 /// Admission total-row budget across all streams for opt-in multi-wave chunked BCO prefill.

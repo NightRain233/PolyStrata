@@ -15,6 +15,7 @@ using strata::poly::bco_fold_resolve_follower;
 using strata::poly::bco_follower_fold_allowed;
 using strata::poly::bco_follower_read_len;
 using strata::poly::bco_multi_wave_admissible;
+using strata::poly::bco_multi_wave_effective_waves;
 using strata::poly::bco_multi_wave_max_total_rows;
 using strata::poly::BcoFoldChunkAction;
 using strata::poly::BcoFoldChunkCheck;
@@ -23,7 +24,9 @@ using strata::poly::BcoFoldResolveKind;
 using strata::poly::BcoLogitsPool;
 using strata::poly::BcoMultiWaveAdmission;
 using strata::poly::BcoWaveSlice;
+using strata::poly::metal_agg_bco_enabled;
 using strata::poly::parse_bco_multi_wave_env;
+using strata::poly::parse_metal_agg_bco_env;
 using strata::poly::plan_bco_wave_slice;
 
 namespace {
@@ -700,9 +703,32 @@ void test_bco_multi_wave_env_and_budget() {
     static_assert(!parse_bco_multi_wave_env(""));
     static_assert(!parse_bco_multi_wave_env("0"));
     static_assert(parse_bco_multi_wave_env("1"));
+    static_assert(!parse_metal_agg_bco_env(nullptr));
+    static_assert(!parse_metal_agg_bco_env(""));
+    static_assert(!parse_metal_agg_bco_env("0"));
+    static_assert(parse_metal_agg_bco_env("1"));
+    static_assert(parse_metal_agg_bco_env("TRUE"));
+    static_assert(parse_metal_agg_bco_env("on"));
+    static_assert(parse_metal_agg_bco_env("Yes"));
+    static_assert(!parse_metal_agg_bco_env("off"));
     static_assert(bco_multi_wave_max_total_rows(40960) == 163840);
     static_assert(bco_multi_wave_max_total_rows(0) == 0);
     static_assert(bco_multi_wave_max_total_rows(INT64_MAX, 4) == INT64_MAX);
+    static_assert(bco_multi_wave_effective_waves(40960) == 4);
+    static_assert(bco_multi_wave_effective_waves(16384) == 8);
+    static_assert(bco_multi_wave_effective_waves(8192) == 16);
+    static_assert(bco_multi_wave_effective_waves(1024) == 16);
+    static_assert(bco_multi_wave_effective_waves(0) == 0);
+    static_assert(bco_multi_wave_effective_waves(-8192) == 0);
+    static_assert(bco_multi_wave_effective_waves(8192, 0) == 0);
+    static_assert(bco_multi_wave_effective_waves(8192, 4, 131072, 0) == 0);
+    static_assert(bco_multi_wave_effective_waves(INT64_MAX) == 4);
+    static_assert(bco_multi_wave_effective_waves(1, 4, INT64_MAX, 16) == 16);
+    static_assert(bco_multi_wave_effective_waves(40960, 20, 131072, 16) == 16);
+    static_assert(bco_multi_wave_effective_waves(8192, 4, 0, 16) == 4);
+    static_assert(bco_multi_wave_max_total_rows(40960, bco_multi_wave_effective_waves(40960)) == 163840);
+    static_assert(bco_multi_wave_max_total_rows(16384, bco_multi_wave_effective_waves(16384)) == 131072);
+    static_assert(bco_multi_wave_max_total_rows(8192, bco_multi_wave_effective_waves(8192)) == 131072);
 
     // Strict ASCII case-insensitive bool parser (default OFF).
     CHECK(!parse_bco_multi_wave_env(nullptr));
@@ -726,7 +752,56 @@ void test_bco_multi_wave_env_and_budget() {
     CHECK(parse_bco_multi_wave_env("Yes"));
     CHECK(parse_bco_multi_wave_env("YES"));
 
-    // Admission total-row budget + overflow safety.
+    // Strict ASCII case-insensitive bool parser for STRATA_POLY_METAL_AGG_BCO (default OFF).
+    CHECK(!parse_metal_agg_bco_env(nullptr));
+    CHECK(!parse_metal_agg_bco_env(""));
+    CHECK(!parse_metal_agg_bco_env("0"));
+    CHECK(!parse_metal_agg_bco_env("false"));
+    CHECK(!parse_metal_agg_bco_env("FALSE"));
+    CHECK(!parse_metal_agg_bco_env("off"));
+    CHECK(!parse_metal_agg_bco_env("no"));
+    CHECK(!parse_metal_agg_bco_env("2"));
+    CHECK(!parse_metal_agg_bco_env(" 1"));
+    CHECK(!parse_metal_agg_bco_env("1 "));
+    CHECK(!parse_metal_agg_bco_env("true "));
+    CHECK(parse_metal_agg_bco_env("1"));
+    CHECK(parse_metal_agg_bco_env("true"));
+    CHECK(parse_metal_agg_bco_env("TRUE"));
+    CHECK(parse_metal_agg_bco_env("True"));
+    CHECK(parse_metal_agg_bco_env("on"));
+    CHECK(parse_metal_agg_bco_env("ON"));
+    CHECK(parse_metal_agg_bco_env("yes"));
+    CHECK(parse_metal_agg_bco_env("Yes"));
+    CHECK(parse_metal_agg_bco_env("YES"));
+#if !defined(STRATA_GPU_METAL)
+    CHECK(!metal_agg_bco_enabled());
+#endif
+
+    // Effective wave scaling + admission total-row budget + overflow safety.
+    CHECK(bco_multi_wave_effective_waves(40960) == 4);
+    CHECK(bco_multi_wave_effective_waves(32768) == 4);
+    CHECK(bco_multi_wave_effective_waves(24576) == 6);
+    CHECK(bco_multi_wave_effective_waves(16384) == 8);
+    CHECK(bco_multi_wave_effective_waves(8192) == 16);
+    CHECK(bco_multi_wave_effective_waves(4096) == 16);
+    CHECK(bco_multi_wave_effective_waves(1024) == 16);
+    CHECK(bco_multi_wave_effective_waves(0) == 0);
+    CHECK(bco_multi_wave_effective_waves(-512) == 0);
+    CHECK(bco_multi_wave_effective_waves(8192, 0) == 0);
+    CHECK(bco_multi_wave_effective_waves(8192, -4) == 0);
+    CHECK(bco_multi_wave_effective_waves(8192, 4, 131072, 0) == 0);
+    CHECK(bco_multi_wave_effective_waves(8192, 4, 131072, -1) == 0);
+    CHECK(bco_multi_wave_effective_waves(8192, 4, 0, 16) == 4);
+    CHECK(bco_multi_wave_effective_waves(8192, 4, -1024, 16) == 4);
+    CHECK(bco_multi_wave_effective_waves(40960, 20, 131072, 16) == 16);
+    CHECK(bco_multi_wave_effective_waves(40960, 20, 0, 16) == 16);
+    CHECK(bco_multi_wave_effective_waves(INT64_MAX, 4, INT64_MAX, 16) == 4);
+    CHECK(bco_multi_wave_effective_waves(INT64_MAX - 1, 4, INT64_MAX, 16) == 4);
+    CHECK(bco_multi_wave_effective_waves(1, 4, INT64_MAX, 16) == 16);
+    CHECK(bco_multi_wave_max_total_rows(40960, bco_multi_wave_effective_waves(40960)) == 163840);
+    CHECK(bco_multi_wave_max_total_rows(16384, bco_multi_wave_effective_waves(16384)) == 131072);
+    CHECK(bco_multi_wave_max_total_rows(8192, bco_multi_wave_effective_waves(8192)) == 131072);
+    CHECK(bco_multi_wave_max_total_rows(1024, bco_multi_wave_effective_waves(1024)) == 16384);
     CHECK(bco_multi_wave_max_total_rows(40960) == 163840);
     CHECK(bco_multi_wave_max_total_rows(40960, 2) == 81920);
     CHECK(bco_multi_wave_max_total_rows(8192, 4) == 32768);
@@ -1064,6 +1139,114 @@ void test_plan_bco_wave_slice() {
     run_mw_sim(9001, {34001}, /*cancel_after_wave=*/0);
     run_mw_sim(33957, {34056, 33801, 34101}, /*cancel_after_wave=*/0);
     run_mw_sim(33957, {34056, 33801, 34101}, /*cancel_after_wave=*/2);
+
+    // 9. Metal small max_read (8,192, win_align=1,024) 8-9 wave simulation for conc_2x32k:
+    //    verifies admission budget coverage, exact token order, zero double-feed, co_done==true
+    //    on completion, and co_done==false on mid-wave cancel.
+    auto run_metal_mw_sim = [&](int64_t lead_len, const std::vector<int64_t>& co_lens,
+                                int cancel_after_wave, int expected_waves) {
+        constexpr int64_t kMaxRead = 8192;
+        constexpr int64_t kWinAlign = 1024;
+        const int eff_waves = bco_multi_wave_effective_waves(kMaxRead);
+        const int64_t budget = bco_multi_wave_max_total_rows(kMaxRead, eff_waves);
+        CHECK(eff_waves == 16 && budget == 131072);
+        int64_t total_prefill = lead_len - 1;
+        for (int64_t cl : co_lens) total_prefill += cl - 1;
+        CHECK(total_prefill <= budget);
+
+        std::vector<int32_t> lead_ids((size_t) lead_len);
+        for (int64_t i = 0; i < lead_len; ++i) lead_ids[(size_t) i] = (int32_t) (200000 + i);
+        std::vector<std::vector<int32_t>> co_ids(co_lens.size());
+        struct CoState {
+            size_t idx;
+            const int32_t* tok;
+            int64_t n;
+            int64_t start_pos;
+        };
+        std::vector<CoState> co_read;
+        for (size_t j = 0; j < co_lens.size(); ++j) {
+            co_ids[j].resize((size_t) co_lens[j]);
+            for (int64_t k = 0; k < co_lens[j]; ++k) co_ids[j][(size_t) k] = (int32_t) ((j + 4) * 200000 + k);
+            co_read.push_back({j, co_ids[j].data(), co_lens[j] - 1, 0});
+        }
+        std::vector<int32_t> lead_fed;
+        std::vector<std::vector<int32_t>> co_fed(co_lens.size());
+        bool co_done = false;
+        bool cancelled = false;
+        int wave_count = 0;
+
+        for (int64_t i = 0; i < lead_len;) {
+            const bool last = (i == lead_len - 1);
+            if (!last) {
+                int64_t m = std::min<int64_t>(lead_len - 1 - i, kMaxRead);
+                BcoWaveSlice sl{};
+                if (!co_read.empty()) {
+                    std::vector<int64_t> rems(co_read.size());
+                    for (size_t j = 0; j < co_read.size(); ++j) rems[j] = co_read[j].n;
+                    sl = plan_bco_wave_slice(m, rems, kMaxRead, m, kWinAlign);
+                    check_invariants(sl, m, rems, kMaxRead, m);
+                    m = sl.lead_n;
+                }
+                ++wave_count;
+                for (int64_t k = 0; k < m; ++k) lead_fed.push_back(lead_ids[(size_t) (i + k)]);
+                if (!co_read.empty()) {
+                    for (size_t j = 0; j < co_read.size(); ++j) {
+                        const int64_t take = sl.co_n[j];
+                        CHECK((int64_t) co_fed[co_read[j].idx].size() == co_read[j].start_pos);
+                        for (int64_t k = 0; k < take; ++k) co_fed[co_read[j].idx].push_back(co_read[j].tok[k]);
+                        co_read[j].tok += take;
+                        co_read[j].start_pos += take;
+                        co_read[j].n -= take;
+                    }
+                    co_read.erase(std::remove_if(co_read.begin(), co_read.end(),
+                                                 [](const CoState& c) { return c.n <= 0; }),
+                                  co_read.end());
+                    if (co_read.empty()) co_done = true;
+                }
+                i += m;
+                if (cancel_after_wave > 0 && wave_count == cancel_after_wave) {
+                    cancelled = true;
+                    break;
+                }
+            } else {
+                while (!co_read.empty()) {
+                    std::vector<int64_t> rems(co_read.size());
+                    for (size_t j = 0; j < co_read.size(); ++j) rems[j] = co_read[j].n;
+                    const BcoWaveSlice sl = plan_bco_wave_slice(0, rems, kMaxRead, 0, kWinAlign);
+                    check_invariants(sl, 0, rems, kMaxRead, 0);
+                    ++wave_count;
+                    for (size_t j = 0; j < co_read.size(); ++j) {
+                        const int64_t take = sl.co_n[j];
+                        for (int64_t k = 0; k < take; ++k) co_fed[co_read[j].idx].push_back(co_read[j].tok[k]);
+                        co_read[j].tok += take;
+                        co_read[j].start_pos += take;
+                        co_read[j].n -= take;
+                    }
+                    co_read.erase(std::remove_if(co_read.begin(), co_read.end(),
+                                                 [](const CoState& c) { return c.n <= 0; }),
+                                  co_read.end());
+                }
+                co_done = true;
+                lead_fed.push_back(lead_ids[(size_t) i]);
+                ++i;
+            }
+        }
+        if (!cancelled) {
+            CHECK(co_done);
+            CHECK(wave_count == expected_waves);
+            CHECK(lead_fed == lead_ids);
+            for (size_t j = 0; j < co_lens.size(); ++j) {
+                CHECK((int64_t) co_fed[j].size() == co_lens[j] - 1);
+                CHECK(std::equal(co_fed[j].begin(), co_fed[j].end(), co_ids[j].begin()));
+            }
+        } else {
+            CHECK(!co_done);
+        }
+    };
+    run_metal_mw_sim(32770, {32749}, /*cancel_after_wave=*/0, /*expected_waves=*/8);
+    run_metal_mw_sim(32770, {32749}, /*cancel_after_wave=*/4, /*expected_waves=*/0);
+    run_metal_mw_sim(33957, {34056}, /*cancel_after_wave=*/0, /*expected_waves=*/9);
+    run_metal_mw_sim(33957, {34056}, /*cancel_after_wave=*/5, /*expected_waves=*/0);
 }
 
 }  // namespace

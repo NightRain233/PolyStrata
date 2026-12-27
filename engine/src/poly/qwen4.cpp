@@ -24194,16 +24194,35 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
 #else
         const bool draft_card = false;
 #endif
+#if defined(STRATA_GPU_METAL)
+        const bool draft_flush =
+            metal_router_flush_active_ && !all_cached() && !recording_ && !gpu::stream_capturing(cs(st_));
+#endif
         if (!draft_card) {
             if (!router_rows_to_host(m)) copy2(rl_, h_rl_, m * n_expert_, xn_, h_x_, m * n_embd_, st_);
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+            if (draft_flush) {
+                ck(gpu::metal::submit(cs(st_)), "draft router submit");
+            }
+#endif
         }
         moe_shared(L, n_layer_, m);
+#if defined(STRATA_GPU_METAL)
+        if (!draft_card && draft_flush) {
+            ck(gpu::metal::submit(cs(st_)), "draft shared submit");
+        }
+#endif
         tok_ = nullptr;
         if (!(draft_card && moe_card(L, n_layer_, m))) {
             if (draft_card) {
                 if (!router_rows_to_host(m)) copy2(rl_, h_rl_, m * n_expert_, xn_, h_x_, m * n_embd_, st_);
                 ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+                if (draft_flush) {
+                    ck(gpu::metal::submit(cs(st_)), "draft router submit");
+                }
+#endif
             }
             if (moe(L, n_layer_, m)) moe_add(m);
         }
