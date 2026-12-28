@@ -420,6 +420,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_indirect_graph = true;
         d.cuda_copy_seq_batch = true;
         d.cuda_moe_iq3s_tc = true;
+        d.coalesce_warm_unread = true;
+        d.bco_cold_prefix_split = true;
         if (topo.host_ram_bytes >= (uint64_t(32) << 30)) {
             d.cuda_pinned_park = true;
             d.cuda_pinned_park_mib = 1024;

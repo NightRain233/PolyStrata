@@ -47950,7 +47950,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Two-stage aligned shared-prefix BCO prefill split: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes. Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Two-stage aligned shared-prefix BCO prefill split: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
