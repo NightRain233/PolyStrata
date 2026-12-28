@@ -354,6 +354,7 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     p::metal_router_a10_set_override(1);
     p::metal_qsa_decode_shared_pfx_set_override(1);
     p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+    p::metal_qsa_a10_nvfp4_pfx_f16_set_override(1);
     p::metal_qsa_score_r256_set_override(1);
     p::metal_qsa_score_r256_grouped_set_override(1);
     p::set_qsa_decode_u16_for_test(1);
@@ -423,6 +424,7 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
         expect_false(p::metal_df2_ring_cow_enabled(), "metal_df2_ring_cow_enabled");
         expect_false(p::metal_df2_large_m_enabled(), "metal_df2_large_m_enabled");
         expect_false(p::metal_qsa_a10_nvfp4_mpp_enabled(), "metal_qsa_a10_nvfp4_mpp_enabled");
+        expect_false(p::metal_qsa_a10_nvfp4_pfx_f16_enabled(), "metal_qsa_a10_nvfp4_pfx_f16_enabled");
         expect_false(p::metal_qsa_score_r256_enabled(), "metal_qsa_score_r256_enabled");
         expect_false(p::metal_qsa_score_r256_grouped_enabled(), "metal_qsa_score_r256_grouped_enabled");
         expect_false(md::qsa_score_r256_mpp_ready(), "qsa_score_r256_mpp_ready");
@@ -464,6 +466,7 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     p::set_qsa_decode_u16_for_test(-1);
     p::metal_qsa_score_r256_grouped_set_override(-1);
     p::metal_qsa_score_r256_set_override(-1);
+    p::metal_qsa_a10_nvfp4_pfx_f16_set_override(-1);
     p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
     p::metal_router_a10_set_override(-1);

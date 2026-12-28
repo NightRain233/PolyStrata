@@ -139,6 +139,46 @@ void test_env_parser_length_boundary() {
     CHECK(!parse_metal_hk_flat_prefill_env(s32));
 }
 
+void test_env_resolver_tri_state() {
+    // Compile-time constexpr checks.
+    static_assert(!resolve_metal_hk_flat_prefill_env(nullptr, false));
+    static_assert(resolve_metal_hk_flat_prefill_env(nullptr, true));
+    static_assert(!resolve_metal_hk_flat_prefill_env("", false));
+    static_assert(resolve_metal_hk_flat_prefill_env("", true));
+    static_assert(!resolve_metal_hk_flat_prefill_env("0", true));
+    static_assert(!resolve_metal_hk_flat_prefill_env("false", true));
+    static_assert(!resolve_metal_hk_flat_prefill_env("off", true));
+    static_assert(!resolve_metal_hk_flat_prefill_env("no", true));
+    static_assert(resolve_metal_hk_flat_prefill_env("1", false));
+    static_assert(resolve_metal_hk_flat_prefill_env("true", false));
+    static_assert(resolve_metal_hk_flat_prefill_env("on", false));
+    static_assert(resolve_metal_hk_flat_prefill_env("auto", false));
+
+    // Unset / empty inherits tier_default.
+    CHECK(!resolve_metal_hk_flat_prefill_env(nullptr, false));
+    CHECK(resolve_metal_hk_flat_prefill_env(nullptr, true));
+    CHECK(!resolve_metal_hk_flat_prefill_env("", false));
+    CHECK(resolve_metal_hk_flat_prefill_env("", true));
+
+    // Explicit falsy values override tier_default=true to false.
+    for (const char* f : {"0", "false", "FALSE", "off", "OFF", "no", "NO", " 0 ", "\tfalse\n"}) {
+        CHECK(!resolve_metal_hk_flat_prefill_env(f, true));
+        CHECK(!resolve_metal_hk_flat_prefill_env(f, false));
+    }
+
+    // Explicit truthy values override tier_default=false to true.
+    for (const char* t : {"1", "true", "TRUE", "on", "ON", "auto", "AUTO", " 1 ", " \t auto \r\n "}) {
+        CHECK(resolve_metal_hk_flat_prefill_env(t, false));
+        CHECK(resolve_metal_hk_flat_prefill_env(t, true));
+    }
+
+    // Unknown / invalid / whitespace-only values fail closed to false regardless of tier_default.
+    for (const char* bad : {"   ", "2", "-1", "yes", "garbage"}) {
+        CHECK(!resolve_metal_hk_flat_prefill_env(bad, true));
+        CHECK(!resolve_metal_hk_flat_prefill_env(bad, false));
+    }
+}
+
 void test_target_rows() {
     CHECK(metal_hk_flat_prefill_target_rows(0, 4096, 262144) == 0);
     CHECK(metal_hk_flat_prefill_target_rows(-10, 4096, 262144) == 0);
@@ -936,6 +976,7 @@ void test_elastic_vision_and_headroom_eligibility() {
 int main() {
     test_env_parser();
     test_env_parser_length_boundary();
+    test_env_resolver_tri_state();
     test_target_rows();
     test_eligibility_valid_cases();
     test_eligibility_fail_closed_guards();

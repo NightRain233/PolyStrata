@@ -1579,7 +1579,59 @@ public:
         metal_swapout_window_base_bytes_ = swapout_win_base;
     }
     uint64_t swap_prev_bytes() const { return metal_swap_prev_bytes_; }
+    uint64_t swapout_prev_bytes() const { return metal_swapout_prev_bytes_; }
     uint64_t swapout_window_base_bytes() const { return metal_swapout_window_base_bytes_; }
+    uint64_t swap_used_win_base_bytes() const { return metal_swap_used_win_base_bytes_; }
+    uint64_t comp_ops_prev_bytes() const { return metal_comp_ops_prev_bytes_; }
+    uint64_t test_aimd_rate_anchor_ms() const { return metal_aimd_rate_anchor_ms_; }
+    uint64_t test_aimd_swapout_win_start_ms() const { return metal_swapout_win_start_ms_; }
+    bool test_aimd_uma_enabled() const { return metal_aimd_uma_enabled(); }
+    void test_aimd_ensure_init() { metal_aimd_ensure_init(); }
+    size_t test_aimd_cap_bytes() const { return metal_aimd_.cap_bytes; }
+    size_t test_aimd_ssthresh_bytes() const { return metal_aimd_.ssthresh_bytes; }
+    size_t test_aimd_calm_cap_bytes() const { return metal_aimd_env_.calm_cap_bytes; }
+    size_t test_aimd_safe_floor_bytes() const { return metal_aimd_env_.safe_floor_bytes; }
+    void set_aimd_cap_for_test(size_t cap) { metal_aimd_.cap_bytes = cap; }
+    void set_aimd_baselines(uint64_t anchor_ms, uint64_t swapout, uint64_t swapout_win_base,
+                            uint64_t comp_ops, uint64_t decomp_ops, uint64_t comp_pool,
+                            uint64_t proc_fp, uint64_t swap_used = UINT64_MAX,
+                            uint64_t swap_used_win_base = UINT64_MAX) {
+        metal_aimd_rate_anchor_ms_ = anchor_ms;
+        metal_swapout_win_start_ms_ = anchor_ms;
+        metal_swapout_prev_bytes_ = swapout;
+        metal_swapout_window_base_bytes_ = swapout_win_base;
+        if (swap_used != UINT64_MAX) {
+            metal_swap_prev_bytes_ = swap_used;
+            metal_swap_low_bytes_ = swap_used;
+            metal_swap_used_win_base_bytes_ =
+                (swap_used_win_base != UINT64_MAX) ? swap_used_win_base : swap_used;
+        }
+        metal_comp_ops_prev_bytes_ = comp_ops;
+        metal_decomp_ops_prev_bytes_ = decomp_ops;
+        metal_comp_pool_prev_bytes_ = comp_pool;
+        metal_proc_fp_prev_bytes_ = proc_fp;
+        metal_proc_fp_low_bytes_ = proc_fp;
+        metal_aimd_was_unwired_idle_ = false;
+    }
+    size_t test_evictable_cache_bytes() const { return metal_evictable_cache_bytes(); }
+    bool test_mind_memory(bool allow_grow, bool mid_gen) { return metal_mind_memory(allow_grow, mid_gen); }
+    MetalHeadroomBreakdown test_headroom_breakdown(bool for_kv_admission) {
+        return metal_host_headroom_breakdown(for_kv_admission);
+    }
+    void set_planar_q6_n8_for_test(bool on) {
+        if (layers_.empty()) layers_.resize(1);
+        layers_[0].planar_q6_n8 = on;
+    }
+    void set_reseed_test_cfg(bool uncached, int inplace_env, uint64_t min_free_bytes) {
+        pool_uncached_ = uncached;
+        metal_pool_reseed_inplace_env_ = inplace_env;
+        host_min_free_bytes_ = min_free_bytes;
+    }
+    void test_rekeep() { rekeep(); }
+    void test_pool_reseed() { pool_reseed(); }
+    bool test_rekeep_backed_off() const { return rekeep_backed_off_; }
+    const char* test_rekeep_backoff_reason() const { return rekeep_backoff_reason_; }
+    uint64_t test_pool_reseed_skips() const { return pool_reseed_skips_; }
     void set_end_read_unclamp_env(int v) { metal_end_read_unclamp_env_ = v; }
     void add_mock_cache_bytes(size_t delta) { metal_cache_bytes_ += delta; }
     bool mock_resize_noop = false;
@@ -3129,6 +3181,443 @@ void test_metal_end_read_reclaim() {
     }
 #endif
     std::printf("  [PASS] test_metal_end_read_reclaim\n");
+}
+
+void test_metal_aimd_uma_engine() {
+#if defined(STRATA_GPU_METAL)
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    constexpr const char* kAimdEnv = "STRATA_METAL_AIMD_UMA";
+
+    const char* orig_env = std::getenv(kAimdEnv);
+    struct AimdEnvAutotuneGuard {
+        const char* key;
+        bool had;
+        std::string val;
+        ~AimdEnvAutotuneGuard() {
+            if (had) setenv(key, val.c_str(), 1);
+            else unsetenv(key);
+            strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+        }
+    } guard{kAimdEnv, orig_env != nullptr, orig_env ? std::string(orig_env) : std::string()};
+
+    auto make_aimd_vm = [](uint64_t wired, uint64_t comp_pool, uint64_t reclaim, uint64_t swap_used,
+                           uint32_t pressure, uint64_t swapout, uint64_t fp, uint64_t comp_ops,
+                           uint64_t decomp_ops) {
+        strata::poly::MetalVmSample vm{};
+        vm.wired_bytes = wired;
+        vm.compressor_bytes = comp_pool;
+        vm.reclaimable_bytes = reclaim;
+        vm.swap_used_bytes = swap_used;
+        vm.valid = true;
+        vm.pressure_level = pressure;
+        vm.swapout_bytes = swapout;
+        vm.proc_phys_footprint_bytes = fp;
+        vm.proc_phys_footprint_valid = true;
+        vm.compressions_bytes = comp_ops;
+        vm.decompressions_bytes = decomp_ops;
+        return vm;
+    };
+
+    // 1. Default-OFF opt-in gate + atomic STRATA_METAL_AUTOTUNE=0 rollback.
+    {
+        MetalCoverBudgetTestEngine eng;
+        strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+        unsetenv(kAimdEnv);
+        require(!eng.test_aimd_uma_enabled(), "AIMD-1: unset STRATA_METAL_AIMD_UMA must default OFF");
+        setenv(kAimdEnv, "0", 1);
+        require(!eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=0 must be OFF");
+        setenv(kAimdEnv, "1", 1);
+        require(eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=1 with autotune=1 must enable AIMD");
+        strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+        require(!eng.test_aimd_uma_enabled(),
+                "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD even when STRATA_METAL_AIMD_UMA=1");
+    }
+
+    setenv(kAimdEnv, "1", 1);
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+    // 2. 1s idle polling comp_ops accumulation (no false Calm AI) + 500ms mid_gen heavy swapout burst shrink.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 100000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                   strata::poly::kMetalVmPressureWarn, 100 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(600) * MiB ? cap0 - held - size_t(600) * MiB : size_t(512) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB; // active (!unwired_idle)
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(100000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, fp0, 2 * GiB, 2 * GiB);
+
+        // 1s idle polls at t+1s..t+4s adding +150 MiB/s comp_ops: rate anchor must stay pinned at 100000
+        // so accumulated comp_ops reaches Hold (>=256M) instead of resetting to Calm every second!
+        for (int sec = 1; sec <= 4; ++sec) {
+            eng.mock_now_ms = 100000 + uint64_t(sec) * 1000;
+            eng.mock_vm.compressions_bytes = 500 * MiB + uint64_t(sec) * 150 * MiB;
+            const bool did_resize = eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false);
+            require(!did_resize && eng.resizes == 0 && eng.test_aimd_cap_bytes() == cap0,
+                    "AIMD-2: 1s idle comp_ops +150 MiB/s must not trigger false Calm AI grow");
+            require(eng.test_aimd_rate_anchor_ms() == 100000,
+                    "AIMD-2: intermediate <5s poll must keep rate anchor pinned");
+        }
+        // At t+5s (dt == 5000ms): rate window rolls forward cleanly.
+        eng.mock_now_ms = 105000;
+        eng.mock_vm.compressions_bytes = 1250 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-2: t+5s window boundary under Hold must not resize");
+        require(eng.test_aimd_rate_anchor_ms() == 105000 && eng.comp_ops_prev_bytes() == 1250 * MiB,
+                "AIMD-2: dt>=5000ms must advance rate anchor and per-step baselines");
+
+        // 500ms mid_gen swapout burst: +150M/+120M at 105500 (Severe non-heavy -> deferred),
+        // then +300M/+240M at 106000 (heavy_severe -> immediate mid_gen shrink!).
+        eng.mock_now_ms = 105500;
+        eng.mock_vm.swapout_bytes = 250 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 120 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true) && eng.resizes == 0,
+                "AIMD-2: non-heavy mid_gen swapout at 500ms must defer while preserving rate anchor");
+        require(eng.test_aimd_rate_anchor_ms() == 105000 && eng.test_aimd_cap_bytes() == cap0,
+                "AIMD-2: deferred mid_gen poll must keep rate anchor pinned");
+
+        eng.mock_now_ms = 106000;
+        eng.mock_vm.swapout_bytes = 400 * MiB; // +300 MiB > 256M
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 240 * MiB; // +240 MiB > 192M -> heavy_severe!
+        require(eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true),
+                "AIMD-2: accumulated heavy_severe mid_gen swapout burst at 1000ms must trigger immediate shrink");
+        require(eng.resizes == 1 && eng.cache_bytes() < held && eng.test_aimd_cap_bytes() < cap0,
+                "AIMD-2: mid_gen heavy_severe burst must shrink cache and cut AIMD cap");
+        require(eng.swapout_window_base_bytes() == 400 * MiB &&
+                    eng.swap_used_win_base_bytes() == 2 * GiB + 240 * MiB &&
+                    eng.test_aimd_rate_anchor_ms() == 106000,
+                "AIMD-2: mid_gen shrink must refresh swapout/swap_used window base and rate anchor");
+    }
+
+    // 3. No-op MD (mock_resize_noop) on Severe swap-win (>192M/>96M) must reset rolling window once,
+    //    preserve ssthresh on 1st external MD (proc_fp_growing==false), and NEVER cascade to safe_floor.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 200000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB + 120 * MiB,
+                                   strata::poly::kMetalVmPressureWarn, 320 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(400) * MiB ? cap0 - held - size_t(400) * MiB : size_t(512) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        eng.mock_resize_noop = true;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB; // active (!unwired_idle)
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(200000, 320 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, fp0,
+                               2 * GiB + 120 * MiB, 2 * GiB);
+
+        // First poll sees win_so = 220M > 192M && win_sw_u = 120M > 96M -> Severe ("swap-win") MD cut.
+        eng.mock_now_ms = 201000;
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-3: no-op shrink returns false when cache bytes did not change");
+        const size_t cap1 = eng.test_aimd_cap_bytes();
+        const size_t ssthresh1 = eng.test_aimd_ssthresh_bytes();
+        require(cap1 < cap0 && ssthresh1 == cap0,
+                "AIMD-3: 1st external Severe must cut cap_bytes once while preserving ssthresh at prev_cap");
+        require(eng.swapout_window_base_bytes() == 320 * MiB &&
+                    eng.swap_used_win_base_bytes() == 2 * GiB + 120 * MiB &&
+                    eng.test_aimd_rate_anchor_ms() == 201000,
+                "AIMD-3: no-op MD must still reset rolling swap window and rate anchor");
+
+        // 5 consecutive quiet 1s polls with 0 new swapout must NOT cascade cap_bytes or ssthresh further!
+        for (int sec = 1; sec <= 5; ++sec) {
+            eng.mock_now_ms = 201000 + uint64_t(sec) * 1000;
+            (void) eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false);
+            require(eng.test_aimd_cap_bytes() == cap1 && eng.test_aimd_ssthresh_bytes() == ssthresh1,
+                    "AIMD-3: quiet polls after no-op MD must keep cap_bytes and ssthresh flat (no floor cascade)");
+        }
+    }
+
+    // 4. end_read() under AIMD: (a) transient CRITICAL -> unknown -> WARN settles to Mild net-negative reclaim;
+    //    (b) persistent CRITICAL pauses refill and advances per-step baselines while preserving swapout_window_base.
+    {
+        constexpr size_t kHeld = size_t(2000) * MiB;
+        constexpr size_t kFreed = size_t(1000) * MiB;
+        constexpr size_t kNonCache = size_t(1000) * MiB;
+        constexpr size_t kNetGrow = kFreed - size_t(256) * MiB; // 744 MiB
+
+        // 4a. Transient CRITICAL -> unknown(0) -> WARN settles cleanly.
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = 16 * GiB;
+            eng.mock_now_ms = 300000;
+            eng.mock_host = 4000 * MiB;
+            const auto base_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                              strata::poly::kMetalVmPressureWarn, 100 * MiB,
+                                              uint64_t(kNonCache + kHeld + kFreed), 500 * MiB, 200 * MiB);
+            eng.mock_vm = base_vm;
+            eng.test_aimd_ensure_init();
+            eng.attach_mock_exp(kHeld);
+            eng.mock_non_cache_metal = kNonCache;
+            eng.attach_mock_prompt_h_res(kFreed);
+            eng.set_aimd_baselines(300000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB,
+                                   uint64_t(kNonCache + kHeld + kFreed), 2 * GiB, 2 * GiB);
+
+            auto crit_vm = base_vm;
+            crit_vm.pressure_level = strata::poly::kMetalVmPressureCritical;
+            auto unk_vm = base_vm;
+            unk_vm.pressure_level = 0u;
+            // [0] pre_vm, [1] post_vm (CRITICAL), [2] poll 0 (CRITICAL), [3] poll 1 (unknown=0), [4] poll 2 (WARN).
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, unk_vm, base_vm};
+            eng.mock_vm_seq_idx = 0;
+            eng.vm_stats_calls = 0;
+
+            eng.end_read();
+            require(!eng.has_h_res(), "AIMD-4a: end_read must free prompt buffers");
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kNetGrow &&
+                        eng.cache_bytes() == kHeld + kNetGrow,
+                    "AIMD-4a: settled CRITICAL -> WARN must promote to Mild net-negative reclaim (+744 MiB)");
+        }
+
+        // 4b. Persistent CRITICAL pauses refill, updates per-step snapshots, preserves swapout_window_base.
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = 16 * GiB;
+            eng.mock_now_ms = 310000;
+            eng.mock_host = 4000 * MiB;
+            const auto init_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                              strata::poly::kMetalVmPressureWarn, 100 * MiB,
+                                              uint64_t(kNonCache + kHeld + kFreed), 500 * MiB, 200 * MiB);
+            eng.mock_vm = init_vm;
+            eng.test_aimd_ensure_init();
+            eng.attach_mock_exp(kHeld);
+            eng.mock_non_cache_metal = kNonCache;
+            eng.attach_mock_prompt_h_res(kFreed);
+            eng.set_aimd_baselines(300000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB,
+                                   uint64_t(kNonCache + kHeld + kFreed), 2 * GiB, 2 * GiB);
+
+            auto crit_post = init_vm;
+            crit_post.pressure_level = strata::poly::kMetalVmPressureCritical;
+            crit_post.compressions_bytes = 2000 * MiB;
+            crit_post.swapout_bytes = 150 * MiB;
+            crit_post.swap_used_bytes = 2 * GiB + 80 * MiB;
+            eng.mock_vm = crit_post;
+            eng.vm_stats_calls = 0;
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "AIMD-4b: persistent CRITICAL must pause end_read refill");
+            require(eng.vm_stats_calls == 5,
+                    "AIMD-4b: persistent CRITICAL must poll pre_vm + post_vm + 3 settle attempts");
+            require(eng.comp_ops_prev_bytes() == 2000 * MiB && eng.swapout_prev_bytes() == 150 * MiB &&
+                        eng.swap_prev_bytes() == 2 * GiB + 80 * MiB && eng.test_aimd_rate_anchor_ms() == 310000,
+                    "AIMD-4b: paused end_read must refresh per-step baselines and rate anchor");
+            require(eng.swapout_window_base_bytes() == 100 * MiB && eng.swap_used_win_base_bytes() == 2 * GiB,
+                    "AIMD-4b: paused end_read must preserve swapout/swap_used window bases");
+        }
+    }
+
+    // 5. rekeep() and pool_reseed() under AIMD: allow above legacy 55%/65% cliff when Calm, deny on Severe.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 400000;
+        eng.mock_host = 500 * MiB;
+        // wired=58% (9502 MiB > 55% cliff), comp=10% (1638 MiB -> w+c=68% > 65% cliff), reclaimable=4500 MiB.
+        eng.mock_vm = make_aimd_vm(9502 * MiB, 1638 * MiB, 4500 * MiB, 4 * GiB,
+                                   strata::poly::kMetalVmPressureWarn, 100 * MiB, 7000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        eng.attach_mock_exp(2000 * MiB);
+        eng.set_aimd_baselines(400000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1638 * MiB, 7000 * MiB,
+                               4 * GiB, 4 * GiB);
+        eng.set_reseed_test_cfg(/*uncached=*/true, /*inplace_env=*/0, uint64_t(2560) << 20);
+
+        eng.test_rekeep();
+        require(!eng.test_rekeep_backed_off(),
+                "AIMD-5: rekeep() at wired=58%/w+c=68% Calm with 4500 MiB reclaimable must succeed");
+        eng.test_pool_reseed();
+        require(eng.test_pool_reseed_skips() == 0,
+                "AIMD-5: pool_reseed() at wired=58%/w+c=68% Calm must succeed");
+
+        // Active Severe swap-step (+100M swapout && +80M swap_used under WARN) denies rekeep & pool_reseed.
+        eng.set_reseed_test_cfg(/*uncached=*/true, /*inplace_env=*/1, uint64_t(2560) << 20);
+        eng.mock_vm.swapout_bytes = 200 * MiB;
+        eng.mock_vm.swap_used_bytes = 4 * GiB + 80 * MiB;
+        eng.test_rekeep();
+        require(eng.test_rekeep_backed_off() && eng.test_rekeep_backoff_reason() &&
+                    std::strcmp(eng.test_rekeep_backoff_reason(), "aimd-pressure") == 0,
+                "AIMD-5: rekeep() under Severe must back off with aimd-pressure");
+        eng.test_pool_reseed();
+        require(eng.test_pool_reseed_skips() == 1,
+                "AIMD-5: pool_reseed() under Severe must skip even with in_place=1");
+    }
+
+    // 6. Non-evictable planar_q6_n8 cache: evictable_cache==0 relaxes Layer-2 KV admission to calm_cap
+    //    and suppresses metal_resize_cache() shrink spam in metal_mind_memory().
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 32 * GiB;
+        eng.mock_now_ms = 500000;
+        eng.mock_host = 16 * GiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 16 * GiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 100 * MiB, 5000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t calm_cap = eng.test_aimd_calm_cap_bytes();
+        const size_t safe_floor = eng.test_aimd_safe_floor_bytes();
+        const size_t soft_cap = std::max(safe_floor, calm_cap - size_t(2048) * MiB);
+        const size_t eff_fp = soft_cap + (calm_cap - soft_cap) / 2;
+        const size_t held = std::min<size_t>(size_t(2048) * MiB, eff_fp / 2);
+        const size_t non_cache = eff_fp - held;
+
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        eng.mock_vm.wired_bytes = uint64_t(eff_fp); // active (!unwired_idle)
+        eng.mock_vm.proc_phys_footprint_bytes = uint64_t(eff_fp);
+        eng.set_aimd_cap_for_test(soft_cap);
+        eng.set_aimd_baselines(500000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, uint64_t(eff_fp), 0, 0);
+
+        // Evictable cache (planar_q6_n8 == false): enforces soft_cap -> cap_room == 0.
+        eng.set_planar_q6_n8_for_test(false);
+        require(eng.test_evictable_cache_bytes() == held, "AIMD-6: normal cache must be evictable");
+        const auto hb_evict = eng.test_headroom_breakdown(/*for_kv_admission=*/true);
+        require(hb_evict.cap_room == 0,
+                "AIMD-6: evictable cache above soft cap must report cap_room==0 so experts evict first");
+
+        // Non-evictable planar_q6_n8 == true: relaxes KV admission to calm_cap -> cap_room == calm_cap - eff_fp > 0!
+        eng.set_planar_q6_n8_for_test(true);
+        require(eng.test_evictable_cache_bytes() == 0, "AIMD-6: planar_q6_n8 cache must report 0 evictable bytes");
+        const auto hb_planar = eng.test_headroom_breakdown(/*for_kv_admission=*/true);
+        require(hb_planar.cap_room == (calm_cap - eff_fp) && hb_planar.cap_room > 0,
+                "AIMD-6: non-evictable planar_q6_n8 must relax KV admission to calm_cap");
+
+        // Active Severe swap-step (+150M swapout && +120M swap_used) updates cap_bytes cleanly without resize spam.
+        eng.mock_now_ms = 501000;
+        eng.mock_vm.swapout_bytes = 250 * MiB;
+        eng.mock_vm.swap_used_bytes = 120 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-6: non-evictable planar_q6_n8 shrink must return false");
+        require(eng.resizes == 0,
+                "AIMD-6: non-evictable planar_q6_n8 must skip metal_resize_cache() to avoid shrink spam");
+        require(eng.test_aimd_cap_bytes() < soft_cap && eng.swapout_window_base_bytes() == 250 * MiB,
+                "AIMD-6: non-evictable shrink must still cut cap and reset swapout_window_base");
+    }
+
+    // 7. XNU unwired-idle swap compaction (-1223M) + wakeup_rewire transition:
+    //    0 false MD cuts while idle, and wakeup transition advances per-step baselines cleanly.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 600000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 3000 * MiB, 5000 * MiB, 4 * GiB,
+                                   strata::poly::kMetalVmPressureNormal, 100 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(600) * MiB ? cap0 - held - size_t(600) * MiB : size_t(1024) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(600000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 3000 * MiB, fp0, 4 * GiB, 4 * GiB);
+
+        // Poll 1 (t+1s): XNU unwires idle Metal buffers (wired 2600M < m_alloc), raises compressor +1000M,
+        // and compacts swap (-1223M).
+        eng.mock_now_ms = 601000;
+        eng.mock_vm.wired_bytes = 2600 * MiB;
+        eng.mock_vm.compressor_bytes = 4000 * MiB; // +1000M while idle
+        eng.mock_vm.swapout_bytes = 340 * MiB; // +240M compaction swapout
+        eng.mock_vm.swap_used_bytes = 4 * GiB - 1223 * MiB;
+        eng.mock_vm.compressions_bytes = 2500 * MiB; // +2000M
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-7: unwired_idle swap compaction must NOT shrink");
+        require(eng.resizes == 0 && eng.test_aimd_cap_bytes() == cap0,
+                "AIMD-7: unwired_idle swap compaction must keep cap_bytes untouched");
+
+        // Poll 2 (t+2s): Request wakes up GPU buffers (unwired_idle true -> false) returning compressor back
+        // to baseline 3000M (comp_pool_drop == 0 vs prev_comp_pool == 3000M!) with dco=+2000M && ddc=+2000M:
+        // was_unwired_idle transition MUST shield churn/swap-steady AND advance rate anchor!
+        eng.mock_now_ms = 602000;
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB;
+        eng.mock_vm.compressor_bytes = 3000 * MiB; // returned to 3000M -> comp_pool_drop == 0!
+        eng.mock_vm.decompressions_bytes = 2200 * MiB; // +2000M decomp
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/false),
+                "AIMD-7: wakeup_rewire transition with comp_pool_drop==0 must NOT shrink");
+        require(eng.resizes == 0 && eng.test_aimd_cap_bytes() == cap0,
+                "AIMD-7: wakeup_rewire transition with comp_pool_drop==0 must keep cap_bytes untouched");
+        require(eng.test_aimd_rate_anchor_ms() == 602000 && eng.comp_ops_prev_bytes() == 2500 * MiB,
+                "AIMD-7: unwired_idle -> active transition must advance rate anchor and per-step baselines");
+    }
+
+    // 8. Quiet periods advance rolling swapout_win_start_ms_ so a swap ramp starting at t=27s
+    //    after 27s of silence is NOT dropped at t=30.1s (zero late-window expiry blind spot).
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 700000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                   strata::poly::kMetalVmPressureWarn, 100 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(400) * MiB ? cap0 - held - size_t(400) * MiB : size_t(512) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB;
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(700000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, fp0, 2 * GiB, 2 * GiB);
+
+        // 27s of quiet polls keep advancing swapout_win_start_ms_ to 727000.
+        for (uint64_t t : {705000ULL, 710000ULL, 715000ULL, 720000ULL, 725000ULL, 727000ULL}) {
+            eng.mock_now_ms = t;
+            require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/false),
+                    "AIMD-8: quiet poll must not resize");
+        }
+        require(eng.test_aimd_swapout_win_start_ms() == 727000,
+                "AIMD-8: quiet polls must advance swapout_win_start_ms_ to latest quiet timestamp");
+
+        // Swap ramp begins at t=728s..730s (+55M/+30M per second, mid_gen=true so per-step rolls at 730s).
+        eng.mock_now_ms = 728000;
+        eng.mock_vm.swapout_bytes = 155 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 30 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true), "AIMD-8: t=728s ramp step 1");
+
+        eng.mock_now_ms = 729000;
+        eng.mock_vm.swapout_bytes = 210 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 60 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true), "AIMD-8: t=729s ramp step 2");
+
+        eng.mock_now_ms = 730000;
+        eng.mock_vm.swapout_bytes = 265 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 90 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true), "AIMD-8: t=730s ramp step 3");
+        require(eng.test_aimd_swapout_win_start_ms() == 727000 && eng.swapout_window_base_bytes() == 100 * MiB,
+                "AIMD-8: 30s window must NOT expire at t=730s since ramp started at t=727s");
+
+        // At t=730.1s (request boundary): step is only +55M/+30M (Mild), but rolling window is +220M/+120M
+        // over 3.1s (<= 30s) -> fires Severe ("swap-win") and cuts cap by >= 512 MiB!
+        eng.mock_now_ms = 730100;
+        eng.mock_vm.swapout_bytes = 320 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 120 * MiB;
+        require(eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-8: ramp crossing 192M/96M at t=730.1s must still trigger Severe swap-win shrink");
+        require(eng.resizes == 1 && eng.test_aimd_cap_bytes() <= cap0 - size_t(512) * MiB,
+                "AIMD-8: Severe swap-win must cut cap by >= 512 MiB (not expired to Mild)");
+    }
+#endif
+    std::printf("  [PASS] test_metal_aimd_uma_engine\n");
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -6140,6 +6629,7 @@ int main() {
     test_metal_cover_budget_shrink();
     test_metal_prepare_prompt_kv();
     test_metal_end_read_reclaim();
+    test_metal_aimd_uma_engine();
 
     // 9. Engine::parse_metal_basinkv_qsa_prefill_env (default OFF / opt-in on Metal)
     {
@@ -6357,6 +6847,30 @@ int main() {
                 "non-Apple10 (M4) stays 8192");
         require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, false) == 8192,
                 "autotune=0 disables auto window upgrade");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 12288) == 12288,
+                "tier_agg_window=12288 activates on 24 GiB when !all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, true, 24 * GiB, false, true, 12288) == 12288,
+                "tier_agg_window=12288 activates on 24 GiB when all_cached");
+        require(Engine::effective_metal_agg_window(8192, true, false, 24 * GiB, false, true, 12288) == 8192,
+                "explicit env 8192 overrides tier_agg_window=12288");
+        require(Engine::effective_metal_agg_window(8192, true, true, 24 * GiB, false, true, 12288) == 8192,
+                "explicit env 8192 overrides tier_agg_window=12288 when all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, false, 12288) == 8192,
+                "autotune=0 rolls back tier_agg_window=12288 to 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, true, 12288) == 32768,
+                "64 GiB Apple10 all_cached keeps 32768 precedence over tier_agg_window");
+        require(Engine::effective_metal_agg_window(8192, false, true, 32 * GiB, true, true, 12288) == 16384,
+                "32 GiB Apple10 all_cached keeps 16384 precedence over tier_agg_window");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 0) == 8192,
+                "tier_agg_window=0 keeps configured_window 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 24 * GiB, false, true, 0) == 8192,
+                "tier_agg_window=0 keeps configured_window 8192 when all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 2048) == 8192,
+                "tier_agg_window < 4096 is ignored");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 40960) == 8192,
+                "tier_agg_window > 32768 is ignored");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 10000) == 8192,
+                "unaligned tier_agg_window is ignored");
 
         // 9e. default_metal_moe_dq_min_rows
         require(Engine::default_metal_moe_dq_min_rows(0, true, true, 64 * GiB, true, true, 16384) == 0,

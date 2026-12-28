@@ -3083,6 +3083,418 @@ class CoalesceWarmUnreadProtocolTests(FakeEngineCase):
         new_lines = self.log.read_text().splitlines()[sent_before:]
         self.assertTrue(any(l.startswith("GEN ") for l in new_lines), f"expected solo GEN on rollback; log={new_lines}")
 
+    def test_bco_multi_wave_auto_two_32k_prompts_coalesce_e2e_zero_env(self):
+        """Under bco_multi_wave_auto=1 + bco_max_rows=131072 with all coalesce envs unset,
+        two concurrent cold 32K prompts coalesce end-to-end (BCO + BGEN, no solo GEN)."""
+        self.start(slots=4, more=("--co-read", "--ctx", "65536", "--bintok"))
+        self.engine.info["bco_multi_wave_auto"] = 1
+        self.engine.info["bco_max_rows"] = 131072
+
+        p0 = [65 + ((i * 3) % 26) for i in range(32768)]
+        p1 = [65 + ((i * 5 + 7) % 26) for i in range(32768)]
+        results: list[list[int]] = [[], []]
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def worker(idx: int, prompt: list[int]):
+            try:
+                barrier.wait(timeout=5.0)
+                if idx == 1:
+                    time.sleep(0.005)
+                results[idx] = [t for t in self.engine.generate_batched(prompt, 4, {}, threading.Event()) if t is not None]
+            except BaseException as exc:
+                errors.append(exc)
+
+        env_keys = (
+            "STRATA_COALESCE_TOKENS",
+            "STRATA_COALESCE_MIN_REQS",
+            "STRATA_COALESCE_WAIT_MS",
+            "STRATA_COALESCE_SOLO_WAIT",
+            "STRATA_COALESCE_WARM_UNREAD",
+            "STRATA_COALESCE_SHARED_PREFIX",
+        )
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            for k in env_keys:
+                os.environ.pop(k, None)
+            t0 = threading.Thread(target=worker, args=(0, p0))
+            t1 = threading.Thread(target=worker, args=(1, p1))
+            t0.start()
+            t1.start()
+            t0.join(30)
+            t1.join(30)
+
+        self.assertEqual(errors, [])
+        self.assertTrue(results[0], "first 32K prompt produced no output")
+        self.assertTrue(results[1], "second 32K prompt produced no output")
+        lines = self.log.read_text().splitlines()
+        self.assertTrue(any(l.startswith("BCO ") for l in lines), f"expected BCO coalescing for 2x32K; log={lines}")
+        self.assertTrue(any(l.startswith("BGEN ") for l in lines), f"expected BGEN leader for 2x32K; log={lines}")
+        self.assertFalse(any(l.startswith("GEN ") for l in lines), f"expected no solo GEN fallback for 2x32K burst; log={lines}")
+
+    def test_bco_multi_wave_auto_decision_field_bypasses_solo_wait_and_tok_holdback(self):
+        """Under bco_multi_wave_auto=1 (auto solo_wait=True, wait_ms=50), a calibrated decision-field
+        request bypasses solo-wait and in-flight tokenizing holdback, going straight to solo GEN (< 30 ms)."""
+        self.start(slots=4, more=("--co-read", "--ctx", "32768", "--bintok"))
+        self.engine.info["bco_multi_wave_auto"] = 1
+        self.engine.info["bco_max_rows"] = 131072
+
+        prompt = [65 + (i % 26) for i in range(1500)]
+        orig_cv = self.engine.slot_cv
+        wait_calls = 0
+
+        class CountingCV:
+            def __enter__(self):
+                return orig_cv.__enter__()
+
+            def __exit__(self, *args):
+                return orig_cv.__exit__(*args)
+
+            def wait(self, timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                return orig_cv.wait(timeout=timeout)
+
+            def notify_all(self):
+                return orig_cv.notify_all()
+
+            def notify(self, n=1):
+                return orig_cv.notify(n)
+
+        env_keys = (
+            "STRATA_COALESCE_TOKENS",
+            "STRATA_COALESCE_MIN_REQS",
+            "STRATA_COALESCE_WAIT_MS",
+            "STRATA_COALESCE_SOLO_WAIT",
+            "STRATA_COALESCE_WARM_UNREAD",
+            "STRATA_COALESCE_SHARED_PREFIX",
+        )
+
+        # (1) Alone under bco_multi_wave_auto=1 (50 ms auto solo_wait): decision request takes solo GEN with 0 waits.
+        coalesce_calls = []
+        send_delays = []
+        orig_send_gen = self.engine._send_gen
+
+        def spy_send_gen(cmd, *a, **kw):
+            send_delays.append((cmd, time.monotonic() - t0))
+            return orig_send_gen(cmd, *a, **kw)
+
+        dec_c1 = threading.Event()
+        dec_c1._strata_decision = type("_Dec", (), {"field": "choice", "wire": lambda self: ""})()
+        self.engine.slot_cv = CountingCV()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (coalesce_calls.append(1), 0)[1]), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in env_keys:
+                    os.environ.pop(k, None)
+                t0 = time.monotonic()
+                out1 = [t for t in self.engine.generate_batched(prompt, 4, {}, dec_c1) if t is not None]
+        finally:
+            self.engine.slot_cv = orig_cv
+
+        self.assertTrue(out1)
+        self.assertEqual(wait_calls, 0, "decision request must not enter 50 ms solo-wait under bco_multi_wave_auto=1")
+        self.assertEqual(coalesce_calls, [])
+        self.assertTrue(send_delays and send_delays[0][0] == "GEN" and send_delays[0][1] < 0.030,
+                        f"expected immediate solo GEN; got {send_delays}")
+
+        # (2) With an in-flight tokenizing peer (and even SHARED_PREFIX=1): decision request STILL takes solo GEN immediately.
+        sib_c = threading.Event()
+        self.engine.begin_tokenizing(sib_c)
+        dec_c2 = threading.Event()
+        dec_c2._strata_decision = type("_Dec", (), {"field": "choice", "wire": lambda self: ""})()
+        wait_calls = 0
+        coalesce_calls.clear()
+        send_delays.clear()
+        sent_before = len(self.log.read_text().splitlines())
+        self.engine.slot_cv = CountingCV()
+        try:
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}, clear=False), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (coalesce_calls.append(1), 0)[1]), \
+                 mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in env_keys:
+                    if k != "STRATA_COALESCE_SHARED_PREFIX":
+                        os.environ.pop(k, None)
+                t0 = time.monotonic()
+                out2 = [t for t in self.engine.generate_batched(prompt, 4, {}, dec_c2) if t is not None]
+        finally:
+            self.engine.slot_cv = orig_cv
+            self.engine.end_tokenizing(sib_c)
+
+        self.assertTrue(out2)
+        self.assertEqual(wait_calls, 0)
+        self.assertEqual(coalesce_calls, [])
+        self.assertTrue(send_delays and send_delays[0][0] == "GEN" and send_delays[0][1] < 0.030,
+                        f"expected immediate solo GEN despite tokenizing peer; got {send_delays}")
+        new_lines = self.log.read_text().splitlines()[sent_before:]
+        self.assertTrue(any(l.startswith("GEN ") for l in new_lines), f"expected solo GEN; log={new_lines}")
+        self.assertFalse(any(l.startswith("BGEN ") for l in new_lines), f"decision request must not enter BGEN; log={new_lines}")
+
+
+class BcoMultiWaveAutoCoalesceUnitTests(unittest.TestCase):
+    """Unit tests for 0-env bco_multi_wave_auto + bco_max_rows coalescing handshake in StrataEngine."""
+
+    _ENV_KEYS = (
+        "STRATA_COALESCE_TOKENS",
+        "STRATA_COALESCE_MIN_REQS",
+        "STRATA_COALESCE_WAIT_MS",
+        "STRATA_COALESCE_SOLO_WAIT",
+    )
+
+    def _clean_env(self):
+        return mock.patch.dict(os.environ, {}, clear=False)
+
+    def test_auto_defaults_when_engine_advertises_bco_multi_wave_auto(self):
+        e = _make_engine(n=4, co_read=1)
+        e.info["bco_multi_wave_auto"] = 1
+        e.info["bco_max_rows"] = 131072
+        with self._clean_env(), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            for k in self._ENV_KEYS:
+                os.environ.pop(k, None)
+            self.assertTrue(e._bco_multi_wave_auto_enabled())
+            self.assertEqual(e._coalesce_tokens_limit(), 131072)
+            self.assertTrue(e._coalesce_solo_wait_enabled())
+            self.assertEqual(e._coalesce_min_reqs(), 2)
+            self.assertEqual(e._coalesce_wait_ms(), 50)
+
+        # Malformed or smaller bco_max_rows falls back safely to max(COALESCE_TOKENS, bco_max_rows).
+        for bad_rows in (None, "", "invalid", 0, -5, 4096):
+            e.info["bco_max_rows"] = bad_rows
+            with self._clean_env(), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384):
+                os.environ.pop("STRATA_COALESCE_TOKENS", None)
+                self.assertEqual(e._coalesce_tokens_limit(), 16384)
+
+        # String "1" / bool True also accepted for bco_multi_wave_auto; batch<=1 or co_read!=1 disables.
+        for auto_val in ("1", True):
+            e.info["bco_multi_wave_auto"] = auto_val
+            e.info["bco_max_rows"] = "131072"
+            with self._clean_env(), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in self._ENV_KEYS:
+                    os.environ.pop(k, None)
+                self.assertTrue(e._bco_multi_wave_auto_enabled())
+                self.assertEqual(e._coalesce_tokens_limit(), 131072)
+                self.assertTrue(e._coalesce_solo_wait_enabled())
+                self.assertEqual(e._coalesce_min_reqs(), 2)
+                self.assertEqual(e._coalesce_wait_ms(), 50)
+
+        e_single = _make_engine(n=1, co_read=1)
+        e_single.info["bco_multi_wave_auto"] = 1
+        e_single.info["bco_max_rows"] = 131072
+        e_noco = _make_engine(n=4, co_read=0)
+        e_noco.info["bco_multi_wave_auto"] = 1
+        e_noco.info["bco_max_rows"] = 131072
+        with self._clean_env(), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            for k in self._ENV_KEYS:
+                os.environ.pop(k, None)
+            for eng in (e_single, e_noco):
+                self.assertFalse(eng._bco_multi_wave_auto_enabled())
+                self.assertEqual(eng._coalesce_tokens_limit(), 16384)
+                self.assertFalse(eng._coalesce_solo_wait_enabled())
+                self.assertEqual(eng._coalesce_min_reqs(), 3)
+                self.assertEqual(eng._coalesce_wait_ms(), 0)
+
+    def test_explicit_env_overrides_bco_multi_wave_auto(self):
+        e = _make_engine(n=4, co_read=1)
+        e.info["bco_multi_wave_auto"] = 1
+        e.info["bco_max_rows"] = 131072
+
+        # Explicit rollback env matching module globals.
+        with mock.patch.dict(os.environ, {
+            "STRATA_COALESCE_SOLO_WAIT": "0",
+            "STRATA_COALESCE_TOKENS": "16384",
+            "STRATA_COALESCE_MIN_REQS": "3",
+            "STRATA_COALESCE_WAIT_MS": "0",
+        }, clear=False), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            self.assertFalse(e._coalesce_solo_wait_enabled())
+            self.assertEqual(e._coalesce_tokens_limit(), 16384)
+            self.assertEqual(e._coalesce_min_reqs(), 3)
+            self.assertEqual(e._coalesce_wait_ms(), 0)
+
+        # Dynamic post-import os.environ overrides with values distinct from module globals (16384/3/0).
+        with mock.patch.dict(os.environ, {
+            "STRATA_COALESCE_TOKENS": " 32768 ",
+            "STRATA_COALESCE_MIN_REQS": " 4 ",
+            "STRATA_COALESCE_WAIT_MS": " 15 ",
+        }, clear=False), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            self.assertEqual(e._coalesce_tokens_limit(), 32768)
+            self.assertEqual(e._coalesce_min_reqs(), 4)
+            self.assertEqual(e._coalesce_wait_ms(), 15)
+
+        # Clamps match server_parts/base.py: tokens>=256, min_reqs>=2, wait_ms>=0.
+        with mock.patch.dict(os.environ, {
+            "STRATA_COALESCE_TOKENS": "0",
+            "STRATA_COALESCE_MIN_REQS": "0",
+            "STRATA_COALESCE_WAIT_MS": "-5",
+        }, clear=False), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            self.assertEqual(e._coalesce_tokens_limit(), 256)
+            self.assertEqual(e._coalesce_min_reqs(), 2)
+            self.assertEqual(e._coalesce_wait_ms(), 0)
+
+        # Invalid non-integer env values fall back to module globals (not auto defaults).
+        with mock.patch.dict(os.environ, {
+            "STRATA_COALESCE_TOKENS": "not-an-int",
+            "STRATA_COALESCE_MIN_REQS": "abc",
+            "STRATA_COALESCE_WAIT_MS": "12.5",
+        }, clear=False), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 7):
+            self.assertEqual(e._coalesce_tokens_limit(), 16384)
+            self.assertEqual(e._coalesce_min_reqs(), 3)
+            self.assertEqual(e._coalesce_wait_ms(), 7)
+
+        # When envs are unset and bco_multi_wave_auto is absent, mock.patch.object(server, "COALESCE_*") applies.
+        e_base = _make_engine(n=4, co_read=1)
+        with self._clean_env(), \
+             mock.patch.object(server, "COALESCE_TOKENS", 8192), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 5), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 25):
+            for k in self._ENV_KEYS:
+                os.environ.pop(k, None)
+            self.assertEqual(e_base._coalesce_tokens_limit(), 8192)
+            self.assertEqual(e_base._coalesce_min_reqs(), 5)
+            self.assertEqual(e_base._coalesce_wait_ms(), 25)
+
+        for falsy in ("0", "false", "FALSE", "off", "OFF", "no", "NO"):
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_SOLO_WAIT": falsy}, clear=False):
+                self.assertFalse(e._coalesce_solo_wait_enabled(), f"expected False for {falsy!r}")
+
+    def test_absence_of_bco_multi_wave_auto_preserves_baseline_defaults(self):
+        e = _make_engine(n=4, co_read=1)
+        for val in (None, 0, "0", False):
+            if val is None:
+                e.info.pop("bco_multi_wave_auto", None)
+            else:
+                e.info["bco_multi_wave_auto"] = val
+            e.info["bco_max_rows"] = 131072
+            with self._clean_env(), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in self._ENV_KEYS:
+                    os.environ.pop(k, None)
+                self.assertFalse(e._bco_multi_wave_auto_enabled())
+                self.assertEqual(e._coalesce_tokens_limit(), 16384)
+                self.assertFalse(e._coalesce_solo_wait_enabled())
+                self.assertEqual(e._coalesce_min_reqs(), 3)
+                self.assertEqual(e._coalesce_wait_ms(), 0)
+
+            # Explicit STRATA_COALESCE_SOLO_WAIT=1 still enables solo-wait even without bco_multi_wave_auto.
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_SOLO_WAIT": "1"}, clear=False):
+                self.assertTrue(e._coalesce_solo_wait_enabled())
+
+    def test_two_32k_prompts_coalesce_with_zero_envs_under_bco_multi_wave_auto(self):
+        """With bco_multi_wave_auto=1 + bco_max_rows=131072 and all coalesce envs unset,
+        two cold 32K prompts coalesce (min_reqs=2, co_tok_lim=131072); without the flag, 0 picked."""
+        p0 = _conv_tokens(1, 32768)
+        p1 = _conv_tokens(2, 32768)
+
+        def run_case(auto_on: bool, extra_env: dict[str, str] | None = None):
+            e = _make_engine(n=4, co_read=1)
+            if auto_on:
+                e.info["bco_multi_wave_auto"] = 1
+                e.info["bco_max_rows"] = 131072
+            e.slot_busy[0] = True
+            e.slot_claims.add(0)
+            e.active_decode_slots.add(0)
+            now = time.monotonic()
+            e.arrivals.extend([now, now])
+            c1 = threading.Event()
+            e.wait_lens.append([len(p1), now, True, p1, c1])
+            sent = []
+            e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+            with self._clean_env(), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                for k in self._ENV_KEYS:
+                    os.environ.pop(k, None)
+                if extra_env:
+                    os.environ.update(extra_env)
+                picked = e._coalesce(threading.Event(), p0, skip_wait=True)
+            return picked, sent
+
+        # Baseline (no bco_multi_wave_auto): 2 requests < min_reqs=3 and 65536 > 16384 -> 0 picked.
+        picked_base, sent_base = run_case(auto_on=False)
+        self.assertEqual(picked_base, 0)
+        self.assertEqual(sent_base, [])
+
+        # Auto ON (0 envs): min_reqs=2 and co_tok_lim=131072 -> follower coalesced!
+        picked_auto, sent_auto = run_case(auto_on=True)
+        self.assertEqual(picked_auto, 1)
+        self.assertEqual(len(sent_auto), 1)
+
+        # Auto ON + explicit STRATA_COALESCE_TOKENS=16384 -> 65536 > 16384 -> 0 picked.
+        picked_cap, sent_cap = run_case(auto_on=True, extra_env={"STRATA_COALESCE_TOKENS": "16384"})
+        self.assertEqual(picked_cap, 0)
+        self.assertEqual(sent_cap, [])
+
+        # Auto ON + explicit STRATA_COALESCE_MIN_REQS=3 -> 2 < 3 -> 0 picked.
+        picked_min, sent_min = run_case(auto_on=True, extra_env={"STRATA_COALESCE_MIN_REQS": "3"})
+        self.assertEqual(picked_min, 0)
+        self.assertEqual(sent_min, [])
+
+    def test_restart_strips_stale_bco_multi_wave_auto_and_bco_max_rows(self):
+        self.assertIn("bco_multi_wave_auto", StrataEngine._RESTART_FRESH_INFO_KEYS)
+        self.assertIn("bco_max_rows", StrataEngine._RESTART_FRESH_INFO_KEYS)
+
+        e = _make_engine(n=4, co_read=1)
+        e._info_lock = threading.Lock()
+        e.spawn = ("missing-executable", [])
+        e.close = lambda: None
+        e._clear_recent_seqs = lambda **kw: None
+        e.info["context"] = 8192
+        e.info["bco_multi_wave_auto"] = 1
+        e.info["bco_max_rows"] = 131072
+
+        def fake_init_omitting_bco(self_obj, *_args, **_kwargs):
+            self_obj.info = {"batch_slots": 4, "co_read": 1}
+
+        with mock.patch.object(StrataEngine, "__init__", fake_init_omitting_bco), \
+             self._clean_env(), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            for k in self._ENV_KEYS:
+                os.environ.pop(k, None)
+            e.restart(tries=1)
+            self.assertNotIn("bco_multi_wave_auto", e.info)
+            self.assertNotIn("bco_max_rows", e.info)
+            self.assertEqual(e.info["context"], 8192)
+            self.assertFalse(e._bco_multi_wave_auto_enabled())
+            self.assertEqual(e._coalesce_tokens_limit(), 16384)
+            self.assertFalse(e._coalesce_solo_wait_enabled())
+            self.assertEqual(e._coalesce_min_reqs(), 3)
+            self.assertEqual(e._coalesce_wait_ms(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,7 @@
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dense_a10_b32.hpp"
 #include "../../metal/src/poly/dense_a10_b64.hpp"
+#include "../../metal/src/poly/dense_a10_1pass.hpp"
 #include "../../metal/src/poly/dense_a10_row_i8.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
@@ -1713,7 +1714,7 @@ void Qwen4::load_geometry() {
             parse_metal_batch_mtp_k_env(std::getenv("STRATA_METAL_BATCH_MTP_K")) >= 2;
         ro_verify_en_ = ro_verify_explicit_ ||
                         (!(rv && rv[0] == '0') &&
-                         (metal_small_ram_cap() != SIZE_MAX || !opt_.draft_model.empty() || want_batch_mtp_chain));
+                         (metal_is_small_ram_tier(metal_host_total_bytes()) || !opt_.draft_model.empty() || want_batch_mtp_chain));
 #else
         ro_verify_en_ = !(rv && rv[0] == '0');
 #endif
@@ -12090,8 +12091,12 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                                        idx_kraw_, n_embd_, n, st_);
             if (!bf16_idx_done) {
                 if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr, false, attn_xh);
-                else if (attn_xh && q4_mat_uses_dense_a10(opt_.metal_optimize, B.idx_k_proj, n,
-                                                          mat_uses_q8_1(B.idx_k_proj, n)))
+                else if (attn_xh &&
+                         (q4_mat_uses_dense_a10(opt_.metal_optimize, B.idx_k_proj, n,
+                                                mat_uses_q8_1(B.idx_k_proj, n)) ||
+                          (opt_.metal_optimize && B.idx_k_proj.type == kTypeBF16 &&
+                           B.idx_k_proj.scale == 1.0f &&
+                           poly::metal_a10_1pass_bf16_fits(B.idx_k_proj.n_in, B.idx_k_proj.n_out, n))))
                     lin_half(B.idx_k_proj, xn_, idx_kraw_, n, attn_xh);
                 else lin(B.idx_k_proj, xn_, idx_kraw_, n);
             }
@@ -13460,9 +13465,18 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
 #if defined(STRATA_GPU_METAL)
             const bool bf16_k_done = q4_bf16_a10_try_mul1(
                 opt_.metal_optimize, B.idx_k_proj, attn_xh, idx_kraw_, n_embd_, n, st_);
-            if (!bf16_k_done)
-#endif
+            if (!bf16_k_done) {
+                if (attn_xh && opt_.metal_optimize && B.idx_k_proj.type == kTypeBF16 &&
+                    B.idx_k_proj.scale == 1.0f &&
+                    poly::metal_a10_1pass_bf16_fits(B.idx_k_proj.n_in, B.idx_k_proj.n_out, n)) {
+                    lin_half(B.idx_k_proj, xn_, idx_kraw_, n, attn_xh);
+                } else {
+                    lin(B.idx_k_proj, xn_, idx_kraw_, n, attn_xq);
+                }
+            }
+#else
             lin(B.idx_k_proj, xn_, idx_kraw_, n, attn_xq);
+#endif
         } else if (!idx_proj_done) {
 #if defined(STRATA_GPU_METAL)
             const bool bf16_idx_done = !idx_bf16_tried && q4_bf16_a10_try_mul2(
@@ -16450,6 +16464,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
 }
 
 void Qwen4::layer_tail(Layer&, int il, int n) {
+    sh_gu_mode_ = 0;
     ffn_xh_ = nullptr;
 #if defined(STRATA_GPU_METAL)
     ffn_xh_layer_ = -1;
@@ -18696,12 +18711,9 @@ void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) cons
 }
 
 static bool metal_hk_flat_prefill_enabled() {
-    static const bool on = []() noexcept {
-        const char* raw = std::getenv("STRATA_METAL_HK_FLAT_PREFILL");
-        // Leading raw[0] != '0' enables tools/settings_register.py static flag/default_state="off" inference.
-        return raw != nullptr && raw[0] != '0' && strata::poly::parse_metal_hk_flat_prefill_env(raw);
-    }();
-    return on;
+    const char* raw = std::getenv("STRATA_METAL_HK_FLAT_PREFILL");
+    const bool tier_def = strata::poly::metal_detail::metal_tier_defaults_now().hk_flat_prefill;
+    return strata::poly::resolve_metal_hk_flat_prefill_env((raw && *raw) ? raw : nullptr, tier_def);
 }
 
 namespace {
@@ -22871,6 +22883,114 @@ void Qwen4::router_scores(const Layer& L, int n) {
         lin(L.gate_inp, xn_, rl_, n, nullptr);
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    // Component 2: ParallelScope(router || sh_gu) at R >= 32 (batched MoE).
+    // Strictly gated off layer_major_read_/agg_layer_head_/in_co_read_/recording/capturing, and ONLY enters
+    // ParallelScope when BOTH router (1-pass ksg8, 0 B DqStore) AND sh_gu (dense_a10_b64 0 B DqStore OR
+    // PersistentWCache + pre-quantized x_i8 + 1-pass i8_ksg4 0 B DqStore) are pre-prepared before the scope
+    // and write to strictly disjoint outputs (rl_ vs g_/u_). Any miss fails closed to serial execution.
+    if (opt_.metal_optimize && batched(L, n) && n >= kStageRows && n <= 512 &&
+        !layer_major_read_ && !agg_layer_head_ && !in_co_read_ && !recording_ &&
+        metal_parallel_depth_ == 0 && !opt_.dump && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+        !prompt_lent_ && !work_lent_ && !moe_sum_later(n) &&
+        L.gate_inp.p != nullptr && L.gate_inp.scale == 1.0f && L.gate_inp.n_in == n_embd_ &&
+        L.sh_gate.p != nullptr && L.sh_up.p != nullptr &&
+        L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f &&
+        L.sh_gate.type == L.sh_up.type && L.sh_gate.n_in == n_embd_ && L.sh_up.n_in == n_embd_ &&
+        L.sh_gate.n_out == L.sh_up.n_out &&
+        !gpu::stream_capturing(static_cast<gpu::Stream>(st_)) &&
+        poly::metal_a10_1pass_fuse_enabled()) {
+        const bool router_1pass_bf16 =
+            L.gate_inp.type == kTypeBF16 &&
+            poly::metal_a10_1pass_bf16_fits(L.gate_inp.n_in, L.gate_inp.n_out, n);
+        const bool router_1pass_f32 =
+            L.gate_inp.type == kTypeF32 &&
+            poly::metal_a10_1pass_f32rw_fits(L.gate_inp.p, L.gate_inp.n_in, L.gate_inp.n_out, n);
+        if (router_1pass_bf16 || router_1pass_f32) {
+            const void* rtr_xh =
+                (ffn_xh_ != nullptr && ffn_xh_layer_ == il && ffn_xh_rows_ == n &&
+                 ffn_xh_recorded_ == recording_)
+                    ? ffn_xh_
+                    : nullptr;
+            if (!rtr_xh && quantize_once() && same_x_ > 0 && held_x_ == xn_ && held_xq_ != nullptr &&
+                held_cols_ == n_embd_ && held_n_ == n && mm_rows_active(n_embd_)) {
+                rtr_xh = held_xq_;
+            }
+            if (!rtr_xh && (n_embd_ % 4) == 0) {
+                drop_held_x();
+                ensure_metal_mqx_buffer(n);
+                if (mqx_ && (size_t) n * (size_t) n_embd_ * 2 <= mqx_bytes_) {
+                    to_half(xn_, mqx_, n_embd_, n_embd_, n, st_);
+                    rtr_xh = mqx_;
+                    if (quantize_once() && same_x_ > 0 && mm_rows_active(n_embd_)) {
+                        hold_x(xn_, n_embd_, n, -1, mqx_);
+                    }
+                }
+            }
+            if (rtr_xh != nullptr) {
+                const void* sh_ws[2] = {L.sh_gate.p, L.sh_up.p};
+                const int sh_nos[2] = {L.sh_gate.n_out, L.sh_up.n_out};
+                const bool sh_b64_ready =
+                    dense_a10_b64_rows_ok(n) && poly::metal_dense_a10_b64_enabled() &&
+                    poly::metal_dense_a10_b64_many_fits((int) L.sh_gate.type, sh_ws, n_embd_, sh_nos, 2, n);
+                metal_detail::PreparedDenseI8Pair sh_i8_prep{};
+                metal_detail::DqStoreLease sh_i8_lease;
+                bool sh_i8_ready = false;
+                if (!sh_b64_ready && mmq_ && !(half_sum_guard_ && Mmq::half_sums((int) L.sh_gate.type)) &&
+                    g_ != nullptr && u_ != nullptr &&
+                    (((reinterpret_cast<uintptr_t>(g_) | reinterpret_cast<uintptr_t>(u_)) & 15ULL) == 0ULL)) {
+                    const bool held = quantize_once() && same_x_ > 0 && held_x_ == xn_ &&
+                                      held_xq_ == rtr_xh && held_cols_ == n_embd_ && held_n_ == n;
+                    poly::DenseI8EpochScope i8_ep(held ? held_x_epoch() : 0);
+                    sh_i8_ready = metal_detail::metal_dense_i8_prepare_pair_for_parallel(
+                        L.sh_gate.p, L.sh_up.p, (int) L.sh_gate.type,
+                        L.sh_gate.n_out, L.sh_up.n_out, n_embd_,
+                        rtr_xh, /*x_is_f32=*/false, n, st_, sh_i8_prep, sh_i8_lease);
+                }
+                if (sh_b64_ready || (sh_i8_ready && sh_i8_prep.ok())) {
+                    bool rtr_ok = false;
+                    bool sh_ok = false;
+                    {
+                        MetalParallelScope par(*this, true);
+                        rtr_ok = router_1pass_bf16
+                            ? poly::metal_a10_1pass_bf16_mul_f16(
+                                  L.gate_inp.p, rtr_xh, rl_, L.gate_inp.n_in, L.gate_inp.n_out, n, st_)
+                            : poly::metal_a10_1pass_f32rw_mul_f16(
+                                  L.gate_inp.p, rtr_xh, rl_, L.gate_inp.n_in, L.gate_inp.n_out, n, st_);
+                        if (sh_b64_ready) {
+                            float* sh_ys[2] = {g_, u_};
+                            sh_ok = poly::metal_dense_a10_b64_mul_many_f16(
+                                (int) L.sh_gate.type, sh_ws, rtr_xh, sh_ys, sh_nos, 2, n_embd_, n, st_);
+                        } else {
+                            sh_ok = poly::metal_a10_1pass_i8_mul_pair(
+                                sh_i8_prep.x_i8, sh_i8_prep.xs,
+                                sh_i8_prep.w1_i8, sh_i8_prep.ws1,
+                                sh_i8_prep.w2_i8, sh_i8_prep.ws2,
+                                g_, u_, n, L.sh_gate.n_out, L.sh_up.n_out, n_embd_, st_);
+                        }
+                    }
+                    if (sh_ok) sh_gu_mode_ = 2;
+                    if (rtr_ok) return;
+                }
+            }
+        }
+    }
+    if (opt_.metal_optimize && ffn_xh_ != nullptr && ffn_xh_layer_ == il && ffn_xh_rows_ == n &&
+        ffn_xh_recorded_ == recording_ && L.gate_inp.p != nullptr && L.gate_inp.scale == 1.0f &&
+        L.gate_inp.n_in == n_embd_ && poly::metal_a10_1pass_fuse_enabled()) {
+        if (L.gate_inp.type == kTypeBF16 &&
+            poly::metal_a10_1pass_bf16_mul_f16(L.gate_inp.p, ffn_xh_, rl_,
+                                               L.gate_inp.n_in, L.gate_inp.n_out, n, st_)) {
+            return;
+        }
+        if (L.gate_inp.type == kTypeF32 &&
+            poly::metal_a10_1pass_f32rw_mul_f16(L.gate_inp.p, ffn_xh_, rl_,
+                                                L.gate_inp.n_in, L.gate_inp.n_out, n, st_)) {
+            return;
+        }
+    }
+#endif
     Engine::router_scores(L, n);
 }
 
@@ -23612,16 +23732,19 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
 #else
     const bool defer_sum = moe_sum_later(n);
     float* const sh_dst = defer_sum ? sh_fo_ : fo_;
-    if (can_sh_gu_swiglu_q8(L, il, n) && launch_sh_gu_swiglu_q8(L, il, n)) {
+    const int precomputed_sh_mode = std::exchange(sh_gu_mode_, 0);
+    if (precomputed_sh_mode != 2 && can_sh_gu_swiglu_q8(L, il, n) && launch_sh_gu_swiglu_q8(L, il, n)) {
         lin(L.sh_down, h_, sh_dst, n, sh_q8_);
     } else {
-        const void* const sh_xq = ffn_xq_skipped_ ? nullptr : xq_;
-        const void* const sh_gu_xh =
-            (ffn_xh_ != nullptr && ffn_xh_layer_ == il && ffn_xh_rows_ == n &&
-             ffn_xh_recorded_ == recording_)
-                ? ffn_xh_
-                : nullptr;
-        lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, sh_xq, false, sh_gu_xh);
+        if (precomputed_sh_mode != 2) {
+            const void* const sh_xq = ffn_xq_skipped_ ? nullptr : xq_;
+            const void* const sh_gu_xh =
+                (ffn_xh_ != nullptr && ffn_xh_layer_ == il && ffn_xh_rows_ == n &&
+                 ffn_xh_recorded_ == recording_)
+                    ? ffn_xh_
+                    : nullptr;
+            lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, sh_xq, false, sh_gu_xh);
+        }
         void* sh_xh = nullptr;
         if (opt_.metal_optimize && n < kStageRows &&
             L.sh_down.p && L.sh_down.scale == 1.0f &&

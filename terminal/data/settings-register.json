@@ -22539,6 +22539,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_A10_1PASS_FUSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10_1pass.cpp",
+     "line": 30,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": false,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 1-pass TGSM-reduction fusion suite (default OFF on all tiers; strictly disabled when STRATA_METAL_AUTOTUNE=0, STRATA_METAL_FORCE_M3=1, or non-Apple10; 0 B persistent scratch VRAM and 0 pipelines when OFF): lossless pure-FP16 TileQ8_0_K8 narrow-N 16x16_ksg8, lossless small-N BF16/F32 direct-rw ksg8 router/indexer, 1-pass INT8 ksg4/ksg2 (nr<=2048 single + paired inside existing R>=128 INT8 path, 0 B split-K partials), and ParallelScope(router || sh_gu) at R>=32 with strict 0 B DqStore guard.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_A10_BATCH_R32",
    "backends": [
     "metal"
@@ -22700,6 +22733,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Use fused exact-row Metal 4 MPP gate/up+SwiGLU+down kernels inside Engine::moe_rows_agg() on Apple Silicon with Metal 4 MPP; 0 disables and rolls back to unfused poly_mm + elementwise SwiGLU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_AIMD_UMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5035,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in closed-loop AIMD unified-memory controller for balanced Metal (1/on/true/yes; default OFF on all tiers, graduation candidate). Replaces the static 48% RAM cap and 55%/65% VM cliff with a continuous RAM/working-set envelope, 4-signal XNU pressure classifier (swapout/compressor velocity + wired ratio), pending-free footprint reconciliation, and two-layer KV admission. Atomically disabled whenever STRATA_METAL_AUTOTUNE=0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23095,6 +23161,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Default OFF (0); set =1 to enable Metal multi-sequence QSA indexer pool store (q4_idx_store_pool_seqs) for batch rows. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_BATCH_KV_GROW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7714,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal --batch KV growth step override ([256, 4096], rounded up to a multiple of 256) with kv_ahead clamped to min(1024, step / 4); default OFF (0 = keeps 4096/1024). Applies only when --batch > 0 on Metal; solo (--batch 0), STRATA_METAL_AUTOTUNE=0 with unset env, and non-Metal backends stay untouched.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24518,6 +24612,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 R=128..256 dense INT8 dynamic Split-K (dyn_sk4/8 + reduce_v4), direct FP32->INT8 quantizer, zero-copy 2-pointer paired GEMM, and GR w_up PersistentWCache; default OFF. Default ON on Metal verified Apple10 high-RAM Ultra (>= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on <= 64 GiB / <= 40-core Apple10, other Metal tiers, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8_ROW_CHUNK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 1600,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal dense INT8 row-chunked fallback when X_i8 + W_i8 exceeds the 64 MiB dq_store cap (dequantizes W once and chunks FP16 X in 128-row aligned slices, or >=1 row if <128 fit, keeping dq_store <= 64 MiB); default OFF (0/unset = falls back to FP16). Disabled during graph capture and for FP32 X.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27323,7 +27445,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5764,
+     "line": 6131,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -27339,7 +27461,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Parallel Metal expert cache slab and recycled-slot growth in metal_grow_cache() with per-batch/per-slab coalesced page release (0/off/false=sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count). Default ON (auto threads) on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+; PerSlabMsync on < 96 GiB, PerSlabMadvise on >= 96 GiB with headroom) under STRATA_METAL_AUTOTUNE; OFF on Layer 1 base tiers, apple9-m3-24g, apple10-m5-16g, apple10-ultra-96g+, Apple11, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/auto/msync/2..16 to opt in on other tiers.",
+   "note": "Parallel Metal expert cache slab and recycled-slot growth in metal_grow_cache() with per-batch/per-slab coalesced page release (0/off/false=sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count). Default ON (auto threads) on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g), Apple9 M3 24 GiB (apple9-m3-24g), Apple10 M5 <= 18 GiB (apple10-m5-16g), and Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+; PerSlabMsync on < 96 GiB, PerSlabMadvise on >= 96 GiB with headroom) under STRATA_METAL_AUTOTUNE; OFF on Layer 1 base tiers, apple10-ultra-96g+, Apple11, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/auto/msync/2..16 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28117,13 +28239,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 18089,
+     "line": 18714,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -28131,9 +28253,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "engine",
-   "note": "Opt-in Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read().",
+   "note": "Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read(). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/on/true/auto to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29726,7 +29848,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16427,
+     "line": 20346,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -29749,7 +29871,7 @@
    "last_date": "2026-12-19",
    "status": "default",
    "owner": "metal/poly",
-   "note": "Maximum grouped tokens. Auto selects 16384 at 64 GiB and above, otherwise 8192.",
+   "note": "Maximum grouped tokens. Auto selects 16384 at 64 GiB and above, otherwise 8192; under STRATA_METAL_AUTOTUNE, all-cached Apple10 uses 32768 (>= 64 GiB) or 16384 (>= 32 GiB), and verified Layer 2 Apple9 M3 24 GiB (apple9-m3-24g) defaults to 12288 (set explicitly or STRATA_METAL_AUTOTUNE=0 to roll back).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32331,7 +32453,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10_nvfp4_mpp.cpp",
-     "line": 38,
+     "line": 46,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -32706,6 +32828,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend (default ON on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_NVFP4_PFX_F16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10_nvfp4_mpp.cpp",
+     "line": 54,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1; strictly Default-OFF on all tiers until hardware-verified, =0 disables, unset follows MetalTierDefaults::qsa_nvfp4_pfx_f16) Apple10 Metal 4 NVFP4 QSA homogeneous <=4K shared-prefix SLC-hot FP16 pre-dequant (pipelined FP16 prefix gather, bit-exact, <=16 MiB lazy per-stream transient scratch, triggered only for n_groups >= 16 with identical prefix across all groups) plus calibrated Split-K heuristic (target_tgs = max(64, gpu_cores * 4), lo=1 when base_tgs >= gpu_cores * 2). Requires STRATA_METAL_QSA_A10_NVFP4_MPP enabled, Apple10 Metal4Mpp, and --metal-optimize; allocates 0 B and compiles 0 pipelines when disabled or on non-Apple10; rolls back under STRATA_METAL_AUTOTUNE=0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48103,14 +48258,20 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 323,
+     "line": 331,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 337,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -48122,9 +48283,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1/true/on/yes to admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves.",
+   "note": "Admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55192,14 +55353,14 @@
    "reads": [
     {
      "file": "engine/src/poly/bco_fold_last.hpp",
-     "line": 226,
+     "line": 238,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -55211,9 +55372,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF (0); set =1/true/on/yes to enable Metal token-aggregated MoE prefill (moe_rows_agg) for multi-sequence BCO co-read passes.",
+   "note": "Metal token-aggregated MoE prefill (moe_rows_agg) for multi-sequence BCO co-read passes. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },

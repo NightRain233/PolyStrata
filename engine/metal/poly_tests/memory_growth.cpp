@@ -59,13 +59,15 @@ public:
 
     explicit MemoryEngine(bool balanced = true, bool whole = false,
                           size_t key_row_bytes = 8, size_t val_row_bytes = 4,
-                          bool with_draft = false, bool with_kv_cow = false)
+                          bool with_draft = false, bool with_kv_cow = false,
+                          int batch = 0)
         : key_row_bytes_(key_row_bytes), val_row_bytes_(val_row_bytes),
           with_draft_(with_draft), with_kv_cow_(with_kv_cow) {
         opt_.metal_balanced = balanced;
         opt_.kv_grow = !whole;
         opt_.max_context = 12288;
         opt_.gpu_experts = false;
+        opt_.batch = batch;
         draft_ = with_draft;
         g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
         state_n_ = 4;
@@ -74,6 +76,10 @@ public:
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
     }
+    void set_batch_for_test(int b) { opt_.batch = b; }
+    int64_t test_kv_grow() const { return kv_grow(); }
+    int64_t test_kv_ahead() const { return kv_ahead(); }
+    int64_t test_kv_rows_for(int64_t end) const { return kv_rows_for(end); }
     void grow(int64_t rows) { cover(rows); }
     size_t test_trim_card_kv(int64_t end) { return trim_card_kv(end); }
     size_t test_release_card_kv() { return release_card_kv(); }
@@ -7003,6 +7009,94 @@ int main() {
                                         cow_prom.kv_cow_bound_id() == 0 &&
                                         cow_prom.kv_cow_total_prefix_bytes() == 0,
                                     "11e: releasing sid1 and sid2 must bring kv_cow_live_bytes back to 0");
+                        }
+                    }
+
+                    // 11f. STRATA_METAL_BATCH_KV_GROW parser edge cases, Default-OFF, solo/batch gating,
+                    //      kv_grow()/kv_ahead()/kv_rows_for(), and real buffer allocation shrinking.
+                    {
+                        using strata::poly::Engine;
+                        require(Engine::parse_metal_batch_kv_grow_env(nullptr) == 0, "11f: null -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("") == 0, "11f: empty -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("0") == 0, "11f: 0 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("255") == 0, "11f: 255 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("256") == 256, "11f: 256 -> 256");
+                        require(Engine::parse_metal_batch_kv_grow_env("257") == 512, "11f: 257 -> 512");
+                        require(Engine::parse_metal_batch_kv_grow_env("512") == 512, "11f: 512 -> 512");
+                        require(Engine::parse_metal_batch_kv_grow_env("1000") == 1024, "11f: 1000 -> 1024");
+                        require(Engine::parse_metal_batch_kv_grow_env("1024") == 1024, "11f: 1024 -> 1024");
+                        require(Engine::parse_metal_batch_kv_grow_env("4096") == 4096, "11f: 4096 -> 4096");
+                        require(Engine::parse_metal_batch_kv_grow_env("4097") == 0, "11f: 4097 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("-256") == 0, "11f: -256 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("+1024") == 0, "11f: +1024 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env(" 1024") == 0, "11f: leading space -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("1024 ") == 0, "11f: trailing space -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("1024x") == 0, "11f: trailing junk -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("99999999999999999999999999") == 0,
+                                "11f: overflow -> 0");
+
+                        struct BatchKvGrowGuard {
+                            ~BatchKvGrowGuard() {
+                                Engine::set_metal_batch_kv_grow_for_test(-1);
+                                strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                            }
+                        } batch_kv_grow_guard;
+
+                        if (!std::getenv("STRATA_METAL_BATCH_KV_GROW")) {
+                            Engine::set_metal_batch_kv_grow_for_test(-1);
+                            require(Engine::metal_batch_kv_grow_step() == 0,
+                                    "11f: default 0-env must stay OFF (0)");
+                            strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+                            require(Engine::metal_batch_kv_grow_step() == 0,
+                                    "11f: AUTOTUNE=0 with unset env must stay OFF (0)");
+                            strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                        }
+
+                        Engine::set_metal_batch_kv_grow_for_test(1);
+                        require(Engine::metal_batch_kv_grow_step() == 256, "11f: override 1 clamps to 256");
+                        Engine::set_metal_batch_kv_grow_for_test(257);
+                        require(Engine::metal_batch_kv_grow_step() == 512, "11f: override 257 rounds to 512");
+                        Engine::set_metal_batch_kv_grow_for_test(8192);
+                        require(Engine::metal_batch_kv_grow_step() == 4096, "11f: override 8192 clamps to 4096");
+
+                        MemoryEngine e_kv(/*balanced=*/true, /*whole=*/false);
+                        // Solo (opt_.batch == 0): stays 4096/1024 even when override=1024.
+                        Engine::set_metal_batch_kv_grow_for_test(1024);
+                        e_kv.set_batch_for_test(0);
+                        require(e_kv.test_kv_grow() == 4096 && e_kv.test_kv_ahead() == 1024 &&
+                                    e_kv.test_kv_rows_for(200) == 4096,
+                                "11f: solo (batch==0) must stay 4096/1024 even with override=1024");
+
+                        // Batch (opt_.batch == 4): override=0 -> 4096/1024; 1024 -> 1024/256; 512 -> 512/128.
+                        e_kv.set_batch_for_test(4);
+                        Engine::set_metal_batch_kv_grow_for_test(0);
+                        require(e_kv.test_kv_grow() == 4096 && e_kv.test_kv_ahead() == 1024 &&
+                                    e_kv.test_kv_rows_for(200) == 4096,
+                                "11f: batch==4 override=0 must stay 4096/1024 (kv_rows_for(200)==4096)");
+
+                        Engine::set_metal_batch_kv_grow_for_test(1024);
+                        require(e_kv.test_kv_grow() == 1024 && e_kv.test_kv_ahead() == 256 &&
+                                    e_kv.test_kv_rows_for(200) == 1024,
+                                "11f: batch==4 override=1024 must yield 1024/256 (kv_rows_for(200)==1024, 4x shrink)");
+
+                        Engine::set_metal_batch_kv_grow_for_test(512);
+                        require(e_kv.test_kv_grow() == 512 && e_kv.test_kv_ahead() == 128 &&
+                                    e_kv.test_kv_rows_for(200) == 512,
+                                "11f: batch==4 override=512 must yield 512/128 (kv_rows_for(200)==512, 8x shrink)");
+
+                        // Real Metal buffer allocation check with batch==4 and override=512 vs 0.
+                        {
+                            Engine::set_metal_batch_kv_grow_for_test(512);
+                            MemoryEngine e_small(/*balanced=*/true, /*whole=*/false,
+                                                 /*key_row_bytes=*/16, /*val_row_bytes=*/8,
+                                                 /*with_draft=*/false, /*with_kv_cow=*/false,
+                                                 /*batch=*/4);
+                            e_small.grow(200);
+                            require(e_small.covered() == 512 && e_small.capacity() == 512 * 16,
+                                    "11f: batch==4 override=512 real cover(200) must allocate 512 rows");
+                            e_small.grow(513);
+                            require(e_small.covered() == 1024 && e_small.capacity() == 1024 * 16,
+                                    "11f: batch==4 override=512 real cover(513) must grow to 1024 rows");
                         }
                     }
                 }

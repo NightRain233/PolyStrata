@@ -104,7 +104,20 @@ enum class MetalHkFlatKvFmt {
     kFp16 = 3,
 };
 
-inline bool parse_metal_hk_flat_prefill_env(const char* raw) noexcept {
+namespace detail {
+
+constexpr bool hk_flat_str_eq(const char* a, const char* b) noexcept {
+    size_t i = 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) return false;
+        ++i;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+}   // namespace detail
+
+constexpr bool parse_metal_hk_flat_prefill_env(const char* raw) noexcept {
     if (!raw) return false;
     size_t raw_len = 0;
     while (raw[raw_len] != '\0') {
@@ -126,14 +139,20 @@ inline bool parse_metal_hk_flat_prefill_env(const char* raw) noexcept {
         norm[i] = c;
     }
     norm[n] = '\0';
-    if (std::strcmp(norm, "0") == 0 || std::strcmp(norm, "off") == 0 || std::strcmp(norm, "false") == 0) {
+    if (detail::hk_flat_str_eq(norm, "0") || detail::hk_flat_str_eq(norm, "off") ||
+        detail::hk_flat_str_eq(norm, "false")) {
         return false;
     }
-    if (std::strcmp(norm, "1") == 0 || std::strcmp(norm, "on") == 0 || std::strcmp(norm, "true") == 0 ||
-        std::strcmp(norm, "auto") == 0) {
+    if (detail::hk_flat_str_eq(norm, "1") || detail::hk_flat_str_eq(norm, "on") ||
+        detail::hk_flat_str_eq(norm, "true") || detail::hk_flat_str_eq(norm, "auto")) {
         return true;
     }
     return false;
+}
+
+constexpr bool resolve_metal_hk_flat_prefill_env(const char* raw, bool tier_default) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return tier_default;
+    return parse_metal_hk_flat_prefill_env(raw);
 }
 
 constexpr int64_t metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt fmt) noexcept {
