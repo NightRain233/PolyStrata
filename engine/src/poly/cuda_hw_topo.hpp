@@ -217,8 +217,9 @@ struct CudaTierDefaults {
     // Opt-in sm120-8g-wddm-16g low-RAM Bucket A boolean fields (bit 62)
     bool win_low_ram_policy = false;        // Active sm120-8g-wddm-16g low-RAM reclaim/budget policy
 
-    // Graduated sm120-96g-linux prefill Bucket A boolean fields (bit 63)
+    // Graduated sm120-96g-linux prefill Bucket A boolean fields (bit 63, flags_hi bit 0 / logical bit 64)
     bool align_cache_every = false;         // STRATA_POLY_ALIGN_CACHE_EVERY (bit 63)
+    bool nvfp4_gpu_group = false;           // STRATA_POLY_NVFP4_GPU_GROUP (flags_hi bit 0 / logical bit 64)
 
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
@@ -393,6 +394,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.q8_tma_bk64 = true;
         d.align_cache_every = true;
         d.default_prompt_batch = 4096;
+        d.nvfp4_swiglu_fuse = true;
+        d.nvfp4_down_scatter = true;
+        d.nvfp4_gpu_group = true;
         return d;
     }
 
@@ -756,6 +760,8 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
          EnvParserKind::kOptBool},
         {"nvfp4_down_scatter", "STRATA_POLY_NVFP4_DOWN_SCATTER", &CudaTierDefaults::nvfp4_down_scatter,
          EnvParserKind::kOptBool},
+        {"nvfp4_gpu_group", "STRATA_POLY_NVFP4_GPU_GROUP", &CudaTierDefaults::nvfp4_gpu_group,
+         EnvParserKind::kOptBool},
         {"q8_tma_bk64", "STRATA_POLY_Q8_TMA_BK64", &CudaTierDefaults::q8_tma_bk64,
          EnvParserKind::kOptBool},
         {"cuda_gr_planes_mma", "STRATA_POLY_CUDA_GR_PLANES_MMA", &CudaTierDefaults::cuda_gr_planes_mma,
@@ -938,6 +944,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_pinned_park != base.cuda_pinned_park) ++n;
     if (d.win_low_ram_policy != base.win_low_ram_policy) ++n;
     if (d.align_cache_every != base.align_cache_every) ++n;
+    if (d.nvfp4_gpu_group != base.nvfp4_gpu_group) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1023,6 +1030,12 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     return f;
 }
 
+inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
+    uint64_t f = 0;
+    if (d.nvfp4_gpu_group) f |= (uint64_t(1) << 0);
+    return f;
+}
+
 inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.bell_spin_backoff = (f & (uint64_t(1) << 0)) != 0;
     d.idx_pool_fp16 = (f & (uint64_t(1) << 1)) != 0;
@@ -1089,6 +1102,10 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.align_cache_every = (f & (uint64_t(1) << 63)) != 0;
 }
 
+inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept {
+    d.nvfp4_gpu_group = (f & (uint64_t(1) << 0)) != 0;
+}
+
 inline uint32_t float_to_u32(float v) noexcept {
     uint32_t bits = 0;
     std::memcpy(&bits, &v, sizeof(bits));
@@ -1104,6 +1121,7 @@ inline float u32_to_float(uint32_t bits) noexcept {
 struct ActiveCudaTierStore {
     std::atomic<uint64_t> seq{0};
     std::atomic<uint64_t> flags{uint64_t(1) << 11};  // nvfp4_fast = true (origin/main baseline)
+    std::atomic<uint64_t> flags_hi{0};               // logical bits 64..127
     std::atomic<int32_t> win_mirror{-1};
     std::atomic<int32_t> win_read_ahead{-1};
     std::atomic<int32_t> pinned_row_ring_mib{0};
@@ -1142,6 +1160,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     // weakly-ordered architectures (ARM64 / C++17 abstract machine), pairing with the reader's acquire fence.
     std::atomic_thread_fence(std::memory_order_release);
     st.flags.store(detail::pack_cuda_tier_flags(d), std::memory_order_relaxed);
+    st.flags_hi.store(detail::pack_cuda_tier_flags_hi(d), std::memory_order_relaxed);
     st.win_mirror.store(static_cast<int32_t>(d.win_mirror_default), std::memory_order_relaxed);
     st.win_read_ahead.store(static_cast<int32_t>(d.win_read_ahead_default), std::memory_order_relaxed);
     st.pinned_row_ring_mib.store(static_cast<int32_t>(d.pinned_row_ring_mib), std::memory_order_relaxed);
@@ -1165,6 +1184,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const uint64_t s1 = st.seq.load(std::memory_order_acquire);
         if ((s1 & 1u) != 0u) continue;
         const uint64_t flags = st.flags.load(std::memory_order_relaxed);
+        const uint64_t flags_hi = st.flags_hi.load(std::memory_order_relaxed);
         const int32_t wm = st.win_mirror.load(std::memory_order_relaxed);
         const int32_t wra = st.win_read_ahead.load(std::memory_order_relaxed);
         const int32_t prr = st.pinned_row_ring_mib.load(std::memory_order_relaxed);
@@ -1182,6 +1202,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         if (s1 == s2) {
             CudaTierDefaults d{};
             detail::unpack_cuda_tier_flags(flags, d);
+            detail::unpack_cuda_tier_flags_hi(flags_hi, d);
             d.win_mirror_default = static_cast<int>(wm);
             d.win_read_ahead_default = static_cast<int>(wra);
             d.pinned_row_ring_mib = static_cast<int>(prr);

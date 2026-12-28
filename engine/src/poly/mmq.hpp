@@ -91,6 +91,58 @@ public:
                         int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
                         const int32_t* from = nullptr) const;
 
+    /// GPU MoE routing grouper + flattened tile-plan builder for all-cached NVFP4 prefill (Blackwell sm_120).
+    /// Returns false when unsupported on this backend or with invalid arguments.
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    static bool nvfp4_group_route(const int32_t*, const float*, const float*, int, int, int, int32_t*, int32_t*,
+                                  int32_t*, float*, int32_t*, uint32_t*, int32_t*, int, void*) {
+        return false;
+    }
+    bool mul_at_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                     const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
+                     const int32_t* = nullptr) const {
+        return false;
+    }
+    bool mul_at_flat_swiglu(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                            const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
+                            const float*, const float*, void*, const int32_t* = nullptr) const {
+        return false;
+    }
+    bool mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                             const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                             int64_t, void*, const int32_t* = nullptr) const {
+        return false;
+    }
+#else
+    static bool nvfp4_group_route(const int32_t* d_ids, const float* d_wts, const float* d_s_down, int n_expert,
+                                  int n_used, int n_tok, int32_t* d_bounds, int32_t* d_offsets, int32_t* d_tok,
+                                  float* d_row_w, int32_t* d_ex, uint32_t* d_tiles, int32_t* d_num_tiles, int max_tiles,
+                                  void* stream);
+
+    /// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` indexed by expert ID `e` in `tiles`.
+    /// Returns false when unsupported on this backend, tensor type, shape, or arguments.
+    bool mul_at_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq,
+                     const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                     const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
+                     const int32_t* from = nullptr) const;
+
+    /// Single-launch flattened-tile NVFP4 paired Gate+Up product with fused FP32 SwiGLU + clamp epilogue
+    /// (`n_ff % 64 == 0`), writing FP32 SwiGLU directly into `dst`. Returns false when unsupported.
+    bool mul_at_flat_swiglu(const void* w, const int64_t* at, int ggml_type, int64_t n_ff, int64_t w_cols,
+                            const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                            int max_tiles, int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale,
+                            float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                            const int32_t* from = nullptr) const;
+
+    /// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` + fused weighted atomic scatter-add
+    /// into row row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend, tensor type,
+    /// shape, or arguments.
+    bool mul_at_scatter_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
+                             const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                             int max_tiles, const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
+                             int64_t ld_dst, void* stream, const int32_t* from = nullptr) const;
+#endif
+
 #if defined(STRATA_GPU_SYCL)
     /// mul_swiglu() takes a gate_up matrix of ggml_type [w_rows, w_cols] (gate rows, then as many up rows).
     static bool swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
