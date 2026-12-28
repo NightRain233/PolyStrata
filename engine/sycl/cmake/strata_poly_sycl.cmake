@@ -81,7 +81,10 @@ find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt'
 target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 
 # the engine: engine/cmake/strata_poly.cmake's strata-poly without its .cu files; Qwen4's PLE reader (--ple-direct) with it
-add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/expert_card.cpp
+add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
+            ${_poly_src}/poly/engine_kv_cow.cpp ${_poly_src}/poly/engine_state_io.cpp
+            ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
+            ${_poly_src}/poly/expert_card.cpp
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
             ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
