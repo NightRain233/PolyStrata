@@ -533,6 +533,137 @@ int main(int argc, char** argv) {
         cudaFree(dy);
         cudaFree(dx);
     }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Pre-uploaded unit_bounds (kUnitBoundsCap = 256): verify bounds==nullptr Mmq::mul is CUDA Graph capture-safe
+    // (0 pageable H2D copies during capture) and bit-exact vs eager across r in {1, 16, 256}, plus r = 257 fallback.
+    if (Mmq::int8(8, 2048)) {
+        constexpr int64_t kIn = 2048;
+        constexpr int64_t kMaxR = 257;
+        const auto ty = (ggml_type) 8;  // Q8_0
+        ggml_quantize_init(ty);
+        std::normal_distribution<float> normal(0.f, 1.f);
+        std::vector<float> x((size_t) (kMaxR * kIn)), wf((size_t) (kOut * kIn));
+        for (auto& v : x) v = normal(rng);
+        for (auto& v : wf) v = normal(rng) * 0.02f;
+        std::vector<uint8_t> wq(ggml_row_size(ty, kIn) * kOut);
+        ggml_quantize_chunk(ty, wf.data(), wq.data(), 0, kOut, kIn, nullptr);
+        float* dx = upload(x);
+        uint8_t* dw = upload(wq);
+        void *xq = nullptr, *xq_other = nullptr;
+        float *dy_eager = nullptr, *dy_graph = nullptr, *dy_clobber = nullptr;
+        cudaStream_t st = nullptr;
+        if (!dx || !dw || !ok(cudaMalloc(&xq, Mmq::q8_bytes(kMaxR, kIn)), "cudaMalloc xq") ||
+            !ok(cudaMalloc(&xq_other, Mmq::q8_bytes(kMaxR, kIn)), "cudaMalloc xq_other") ||
+            !ok(cudaMalloc(&dy_eager, (size_t) (kMaxR * kOut) * sizeof(float)), "cudaMalloc dy_eager") ||
+            !ok(cudaMalloc(&dy_graph, (size_t) (kMaxR * kOut) * sizeof(float)), "cudaMalloc dy_graph") ||
+            !ok(cudaMalloc(&dy_clobber, (size_t) (kMaxR * kOut) * sizeof(float)), "cudaMalloc dy_clobber") ||
+            !ok(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate"))
+            return 1;
+        Mmq::quantize(dx, nullptr, xq_other, 8, kIn, kIn, kMaxR, st);
+        Mmq mmq;
+        bool ub_ok = true;
+        for (const int64_t r : {(int64_t) 1, (int64_t) 16, (int64_t) 256}) {
+            const size_t nfloats = (size_t) (r * kOut);
+            Mmq::quantize(dx, nullptr, xq, 8, kIn, kIn, r, st);
+            mmq.mul(dw, 8, kOut, kIn, 0, 1, xq, nullptr, nullptr, r, r, dy_eager, kOut, st);
+            if (!ok(cudaStreamSynchronize(st), "unit_bounds eager sync")) return 1;
+
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            if (!ok(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "unit_bounds begin capture"))
+                return 1;
+            mmq.mul(dw, 8, kOut, kIn, 0, 1, xq, nullptr, nullptr, r, r, dy_graph, kOut, st);
+            const cudaError_t ce = cudaStreamEndCapture(st, &g);
+            if (ce != cudaSuccess || !g) {
+                std::fprintf(stderr, "FAIL unit_bounds CUDA Graph end capture r=%lld: %s\n", (long long) r,
+                             cudaGetErrorString(ce));
+                ub_ok = false;
+            } else {
+                // Verify 0 memcpy nodes were captured (proves unit_bounds eliminated the H2D bounds copy).
+                size_t num_nodes = 0;
+                const cudaError_t gn0 = cudaGraphGetNodes(g, nullptr, &num_nodes);
+                std::vector<cudaGraphNode_t> nodes(num_nodes);
+                const cudaError_t gn1 =
+                    (gn0 == cudaSuccess && num_nodes > 0) ? cudaGraphGetNodes(g, nodes.data(), &num_nodes) : gn0;
+                bool has_memcpy_node = false;
+                if (gn1 == cudaSuccess) {
+                    for (cudaGraphNode_t node : nodes) {
+                        cudaGraphNodeType ntype{};
+                        if (cudaGraphNodeGetType(node, &ntype) != cudaSuccess || ntype == cudaGraphNodeTypeMemcpy) {
+                            has_memcpy_node = true;
+                        }
+                    }
+                }
+                if (gn1 != cudaSuccess || num_nodes == 0 || has_memcpy_node) {
+                    std::fprintf(stderr,
+                                 "FAIL unit_bounds CUDA Graph nodes r=%lld: err=%s nodes=%zu has_memcpy=%d\n",
+                                 (long long) r, cudaGetErrorString(gn1), num_nodes, has_memcpy_node ? 1 : 0);
+                    ub_ok = false;
+                } else {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+                    const cudaError_t ie = cudaGraphInstantiate(&exec, g, 0);
+#else
+                    const cudaError_t ie = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+#endif
+                    if (ie != cudaSuccess || !exec) {
+                        std::fprintf(stderr, "FAIL unit_bounds CUDA Graph instantiate r=%lld: %s\n", (long long) r,
+                                     cudaGetErrorString(ie));
+                        ub_ok = false;
+                    } else {
+                        // Deliberately clobber c.bounds_host and c.bounds with r_other = 257 before replaying exec.
+                        mmq.mul(dw, 8, kOut, kIn, 0, 1, xq_other, nullptr, nullptr, kMaxR, kMaxR, dy_clobber, kOut, st);
+                        if (!ok(cudaStreamSynchronize(st), "unit_bounds clobber sync") ||
+                            !ok(cudaMemsetAsync(dy_graph, 0, nfloats * sizeof(float), st), "clear dy_graph") ||
+                            !ok(cudaGraphLaunch(exec, st), "unit_bounds graph launch") ||
+                            !ok(cudaStreamSynchronize(st), "unit_bounds graph sync"))
+                            return 1;
+                        std::vector<float> ye(nfloats), yg(nfloats);
+                        if (!ok(cudaMemcpy(ye.data(), dy_eager, nfloats * sizeof(float), cudaMemcpyDeviceToHost),
+                                "D2H eager") ||
+                            !ok(cudaMemcpy(yg.data(), dy_graph, nfloats * sizeof(float), cudaMemcpyDeviceToHost),
+                                "D2H graph"))
+                            return 1;
+                        if (std::memcmp(ye.data(), yg.data(), nfloats * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "FAIL unit_bounds graph vs eager mismatch at r=%lld\n", (long long) r);
+                            ub_ok = false;
+                        }
+                    }
+                }
+            }
+            if (exec) cudaGraphExecDestroy(exec);
+            if (g) cudaGraphDestroy(g);
+        }
+        // Fallback path above kUnitBoundsCap (r = 257): matches explicit device bounds {0, 257} bit-for-bit.
+        {
+            const int32_t b257_h[2] = {0, (int32_t) kMaxR};
+            int32_t* d_b257 = upload(std::vector<int32_t>(b257_h, b257_h + 2));
+            if (!d_b257) return 1;
+            mmq.mul(dw, 8, kOut, kIn, 0, 1, xq_other, nullptr, nullptr, kMaxR, kMaxR, dy_eager, kOut, st);
+            mmq.mul(dw, 8, kOut, kIn, 0, 1, xq_other, d_b257, nullptr, kMaxR, kMaxR, dy_graph, kOut, st);
+            if (!ok(cudaStreamSynchronize(st), "unit_bounds 257 sync")) return 1;
+            const size_t nfloats = (size_t) (kMaxR * kOut);
+            std::vector<float> ya(nfloats), yb(nfloats);
+            if (!ok(cudaMemcpy(ya.data(), dy_eager, nfloats * sizeof(float), cudaMemcpyDeviceToHost), "D2H 257a") ||
+                !ok(cudaMemcpy(yb.data(), dy_graph, nfloats * sizeof(float), cudaMemcpyDeviceToHost), "D2H 257b"))
+                return 1;
+            if (std::memcmp(ya.data(), yb.data(), nfloats * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL unit_bounds r=257 fallback mismatch\n");
+                ub_ok = false;
+            }
+            cudaFree(d_b257);
+        }
+        std::printf("Q8_0     unit_bounds (r=1,16,256 graph 0-memcpy + r=257 fallback): %s\n", ub_ok ? "ok" : "WRONG");
+        bad += !ub_ok;
+        cudaStreamDestroy(st);
+        cudaFree(dy_clobber);
+        cudaFree(dy_graph);
+        cudaFree(dy_eager);
+        cudaFree(xq_other);
+        cudaFree(xq);
+        cudaFree(dw);
+        cudaFree(dx);
+    }
+#endif
     ggml_quantize_free();
     if (ref_dir()) std::printf("reference %s: %d products the same, %d not\n", ref_dir(), ref_same, ref_bad);
     if (ref_bad && !bad) bad = 1;

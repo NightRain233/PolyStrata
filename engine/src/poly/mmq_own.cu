@@ -323,7 +323,9 @@ size_t halves_bytes(int64_t rows, int64_t cols) { return ((size_t) rows * (size_
 // rows go elsewhere, and the BLAS path's handle and a matrix's halves.  The last three are the caller's when it
 // gave them (give()), and this path's own when it had to make them.
 struct Ctx {
+    static constexpr int kUnitBoundsCap = 256;
     int32_t* bounds = nullptr;
+    int32_t* unit_bounds = nullptr;
     int32_t bounds_host[2] = {0, 0};
     float* y = nullptr;
     size_t y_floats = 0;
@@ -354,11 +356,24 @@ Mmq::Mmq() {
         delete c;
         throw std::runtime_error("strata-poly prompt product: no memory on the card for two numbers");
     }
+    int32_t ub[(Ctx::kUnitBoundsCap + 1) * 2];
+    for (int r = 0; r <= Ctx::kUnitBoundsCap; ++r) {
+        ub[2 * r] = 0;
+        ub[2 * r + 1] = r;
+    }
+    if (cudaMalloc(&c->unit_bounds, sizeof(ub)) != cudaSuccess ||
+        cudaMemcpy(c->unit_bounds, ub, sizeof(ub), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(c->unit_bounds);
+        cudaFree(c->bounds);
+        delete c;
+        throw std::runtime_error("strata-poly prompt product: no memory on the card for unit bounds");
+    }
     ctx_ = c;
 }
 
 Mmq::~Mmq() {
     Ctx* c = (Ctx*) ctx_;
+    cudaFree(c->unit_bounds);
     cudaFree(c->bounds);
     if (c->own_y) cudaFree(c->y);
     if (c->own_dq) cudaFree(c->dq);
@@ -595,8 +610,12 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         if (n != 1) throw std::runtime_error("strata-poly prompt product: several matrices need their bounds");
         c.bounds_host[0] = 0;
         c.bounds_host[1] = (int32_t) total_rows;
-        ck(cudaMemcpyAsync(c.bounds, c.bounds_host, sizeof c.bounds_host, cudaMemcpyHostToDevice, s), "a matrix's bounds");
-        bounds = c.bounds;
+        if (c.unit_bounds && total_rows > 0 && total_rows <= Ctx::kUnitBoundsCap) {
+            bounds = c.unit_bounds + 2 * total_rows;
+        } else {
+            ck(cudaMemcpyAsync(c.bounds, c.bounds_host, sizeof c.bounds_host, cudaMemcpyHostToDevice, s), "a matrix's bounds");
+            bounds = c.bounds;
+        }
     } else {
         const char* d = (const char*) bounds;
         const char* lo = (const char*) mirror_dev_;
