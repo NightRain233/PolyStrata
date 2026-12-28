@@ -826,6 +826,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.gdn_step_adjoint);
     CHECK(!d.qsa_a10_nvfp4_seqs);
     CHECK(!d.qsa_a10_nvfp4_mpp);
+    CHECK(!d.qsa_nvfp4_pfx_f16);
     CHECK(!d.pack_head_nvfp4);
     CHECK(!d.pack_head_cow_par);
     CHECK(!d.copy_seq_df2_batch);
@@ -989,6 +990,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.gdn_step_adjoint);
     CHECK(d.qsa_a10_nvfp4_seqs);
     CHECK(d.qsa_a10_nvfp4_mpp);
+    CHECK(!d.qsa_nvfp4_pfx_f16);
     CHECK(d.pack_head_nvfp4);
     CHECK(d.pack_head_cow_par);
     CHECK(d.copy_seq_df2_batch);
@@ -3502,6 +3504,149 @@ void test_metal3_broad_capability_decoupling() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_qsa_nvfp4_pfx_f16_policy_matrix() {
+    using strata::poly::metal_qsa_a10_nvfp4_mpp_set_override;
+    using strata::poly::metal_qsa_a10_nvfp4_pfx_f16_enabled;
+    using strata::poly::metal_qsa_a10_nvfp4_pfx_f16_set_override;
+
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * GiB;
+        return t;
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    const MetalHwTopo tiers[] = {
+        make_topo(false, false, 13,  8,  16),  // Apple7 M1 16 GiB
+        make_topo(false, false, 15, 10,  24),  // Apple9 M3 24 GiB
+        make_topo(false, false, 16, 10,  16),  // Apple9 M4 16 GiB
+        make_topo(false, false, 16, 20,  48),  // Apple9 M4 Pro 48 GiB
+        make_topo(true,  false, 17,  8,  16),  // Apple10 M5 16 GiB
+        make_topo(true,  false, 17, 10,  24),  // Apple10 stream-base 24 GiB
+        make_topo(true,  false, 17, 20,  64),  // Apple10 Pro 64 GiB
+        make_topo(true,  false, 17, 40, 128),  // Apple10 Max 128 GiB
+        make_topo(true,  false, 17, 64, 256),  // Apple10 Ultra 256 GiB
+        make_topo(true,  true,  18, 64, 256),  // Apple11 256 GiB
+    };
+
+    const bool prev_opt = strata::gpu::metal::optimize();
+    strata::gpu::metal::set_optimize(true);
+
+    // 1. Strictly Default-OFF on ALL tiers (both autotune=1 and autotune=0).
+    metal_qsa_a10_nvfp4_mpp_set_override(-1);
+    metal_qsa_a10_nvfp4_pfx_f16_set_override(-1);
+    const int env_raw = parse_optional_bool_env("STRATA_METAL_QSA_NVFP4_PFX_F16");
+    for (const MetalHwTopo& t : tiers) {
+        CHECK(!metal_tier_defaults(t, true).qsa_nvfp4_pfx_f16);
+        CHECK(!metal_tier_defaults(t, false).qsa_nvfp4_pfx_f16);
+        if (env_raw <= 0) {
+            set_hw_topo_override_for_test(&t);
+            for (int at : {0, 1}) {
+                set_metal_autotune_override_for_test(at);
+                CHECK(!qsa_a10_nvfp4_pfx_f16_flag_on());
+                CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());
+            }
+        }
+    }
+
+    // 2. Explicit override=0 stays OFF everywhere even on Apple10 Ultra 256 GiB + autotune=1.
+    metal_qsa_a10_nvfp4_mpp_set_override(1);
+    metal_qsa_a10_nvfp4_pfx_f16_set_override(0);
+    set_metal_autotune_override_for_test(1);
+    for (const MetalHwTopo& t : tiers) {
+        set_hw_topo_override_for_test(&t);
+        CHECK(!qsa_a10_nvfp4_pfx_f16_flag_on());
+        CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());
+    }
+
+    // 3. Explicit override=1 requires nvfp4_mpp_flag_on() && is_apple10 && Metal4Mpp && optimize().
+    //    Never invoke Apple10 Metal 4 shader compilation on non-Apple10 hosts (poly_hw_topo_test is a cpu-labeled test).
+    metal_qsa_a10_nvfp4_pfx_f16_set_override(1);
+    metal_qsa_a10_nvfp4_mpp_set_override(0);
+    for (const MetalHwTopo& t : tiers) {
+        set_hw_topo_override_for_test(&t);
+        CHECK(qsa_a10_nvfp4_pfx_f16_flag_on());
+        CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());  // short-circuits before shader compile
+    }
+    // With nvfp4_mpp unset (-1) and autotune=0 (and env unset), nvfp4_mpp tier default is OFF -> short-circuits OFF.
+    metal_qsa_a10_nvfp4_mpp_set_override(-1);
+    if (parse_optional_bool_env("STRATA_METAL_QSA_A10_NVFP4_MPP") <= 0) {
+        set_metal_autotune_override_for_test(0);
+        for (const MetalHwTopo& t : tiers) {
+            set_hw_topo_override_for_test(&t);
+            CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());
+        }
+        set_metal_autotune_override_for_test(1);
+    }
+
+    metal_qsa_a10_nvfp4_mpp_set_override(1);
+    const bool has_m4 = orig.is_apple10 && (mm_backend() == MmBackend::Metal4Mpp);
+    for (const MetalHwTopo& t : tiers) {
+        set_hw_topo_override_for_test(&t);
+        CHECK(qsa_a10_nvfp4_pfx_f16_flag_on());
+        if (!t.is_apple10) {
+            CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());
+        } else if (orig.is_apple10) {
+            const bool want = has_m4 && !metal_force_m3_enabled();
+            CHECK(metal_qsa_a10_nvfp4_pfx_f16_enabled() == want);
+        }
+    }
+
+    // 4. Safety gates on Apple10: optimize()=false, force_m3=1, and autotune=0 rollback (override=-1).
+    const MetalHwTopo a10_ultra = make_topo(true, false, 17, 64, 256);
+    set_hw_topo_override_for_test(&a10_ultra);
+    strata::gpu::metal::set_optimize(false);
+    CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());
+    strata::gpu::metal::set_optimize(true);
+
+    set_metal_force_m3_override_for_test(1);
+    CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());
+    set_metal_force_m3_override_for_test(-1);
+
+    metal_qsa_a10_nvfp4_mpp_set_override(-1);
+    metal_qsa_a10_nvfp4_pfx_f16_set_override(-1);
+    set_metal_autotune_override_for_test(0);
+    if (env_raw < 0) {
+        CHECK(!qsa_a10_nvfp4_pfx_f16_flag_on());
+        CHECK(!metal_qsa_a10_nvfp4_pfx_f16_enabled());
+    }
+
+    // 5. Calibrated vs baseline split-K heuristics (64c Ultra & 20c Pro).
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test(128, 2, 2048, 64, false) == 2);
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test(128, 2, 2048, 64, true)  == 1);  // 64x4k R=256 -> s=1
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test(192, 2, 2048, 64, false) == 2);
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test(192, 2, 2048, 64, true)  == 1);  // 64x4k R=384 -> s=1
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test( 32, 2, 2048, 64, false) == 8);
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test( 32, 2, 2048, 64, true)  == 4);  // 16x4k/16x32k -> s=4
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test( 32, 2, 2048, 20, false) == 3);
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test( 32, 2, 2048, 20, true)  == 2);  // 20c 16x4k -> s=2
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test(128, 2, 2048, 20, true)  == 1);  // 20c 64x4k -> s=1
+    CHECK(qsa_a10_nvfp4_mpp_pick_splits_for_test(  4, 2,   32, 64, true)  == 1);  // sel_cap<=64 -> hi=1
+
+    // 6. Transient FP16 prefix scratch sizing & 16 MiB cap checks.
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(   0, 2) == 0ULL);
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(  -1, 2) == 0ULL);
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(   1, 2) == 2ULL * 2ULL * 32ULL * 256ULL * 2ULL);
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(4077, 2) == 2ULL * 2ULL * 4096ULL * 256ULL * 2ULL);
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(4080, 2) == 8ULL * 1024ULL * 1024ULL);
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(4096, 2) == 8ULL * 1024ULL * 1024ULL);
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(4096, 4) == 16ULL * 1024ULL * 1024ULL);
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(4096, 8) == 0ULL);  // exceeds 16 MiB cap
+    CHECK(qsa_a10_nvfp4_mpp_pfx_f16_bytes(4097, 2) == 0ULL);  // exceeds 4096 token cap
+
+    set_metal_force_m3_override_for_test(-1);
+    set_hw_topo_override_for_test(nullptr);
+    set_metal_autotune_override_for_test(-1);
+    metal_qsa_a10_nvfp4_mpp_set_override(-1);
+    metal_qsa_a10_nvfp4_pfx_f16_set_override(-1);
+    strata::gpu::metal::set_optimize(prev_opt);
+}
+
 }  // namespace
 
 int main() {
@@ -3525,6 +3670,7 @@ int main() {
     test_fast_load_auto_tier_matrix();
     test_planar_moe_n16_policy_matrix();
     test_metal3_broad_capability_decoupling();
+    test_qsa_nvfp4_pfx_f16_policy_matrix();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

@@ -32275,7 +32275,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10_nvfp4_mpp.cpp",
-     "line": 38,
+     "line": 46,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -32650,6 +32650,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend (default ON on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_NVFP4_PFX_F16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10_nvfp4_mpp.cpp",
+     "line": 54,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1; strictly Default-OFF on all tiers until hardware-verified, =0 disables, unset follows MetalTierDefaults::qsa_nvfp4_pfx_f16) Apple10 Metal 4 NVFP4 QSA homogeneous <=4K shared-prefix SLC-hot FP16 pre-dequant (pipelined FP16 prefix gather, bit-exact, <=16 MiB lazy per-stream transient scratch, triggered only for n_groups >= 16 with identical prefix across all groups) plus calibrated Split-K heuristic (target_tgs = max(64, gpu_cores * 4), lo=1 when base_tgs >= gpu_cores * 2). Requires STRATA_METAL_QSA_A10_NVFP4_MPP enabled, Apple10 Metal4Mpp, and --metal-optimize; allocates 0 B and compiles 0 pipelines when disabled or on non-Apple10; rolls back under STRATA_METAL_AUTOTUNE=0.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -452,6 +452,9 @@ struct MetalTierDefaults {
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
     bool gdn_wy_m3 = false;               // STRATA_METAL_GDN_WY_M3 (pure MSL 3.1 simdgroup_half8x8 chunkwise WY GDN prefill)
+
+    // Opt-in Apple10 candidates (strictly false on all tiers until hardware-verified)
+    bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
 };
 
 /// Resolve tier defaults for a given hardware topology, autotune state, and broad Metal 3 opt-in.
