@@ -2260,8 +2260,9 @@ void test_aimd_state_machine_and_dirty_desktop_lifecycle() {
     }
 
     // 4. External 2.5 GiB hog (Severe, proc_fp_growing == false!):
-    //    - 1st external MD preserves ssthresh = min(ssthresh, prev_cap) so recovery after hog exits is fast!
-    //    - 2nd consecutive MD (prev_md_streak >= 1) latches ssthresh = cap_bytes; reprobe waits backoff + 60s (80-100s total!).
+    //    - 1st and 2nd external MDs preserve ssthresh = min(ssthresh, prev_cap) so recovery after hog exits is fast!
+    //    - 3rd consecutive external MD (prev_md_streak >= 2) engages the circuit breaker and latches ssthresh = cap_bytes;
+    //      reprobe waits backoff + 60s + 4 spaced Calm samples.
     {
         const MetalAimdEnvelope env16 = metal_aimd_envelope_calc(16 * GiB, 0);
         MetalAimdState st{true, size_t(9600) * MiB, env16.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
@@ -2281,6 +2282,7 @@ void test_aimd_state_machine_and_dirty_desktop_lifecycle() {
         CHECK(rs.cap_decreased && rs.bypass_cooldown && rs.allow_midgen_shrink);
         const size_t cap_after_1 = st.cap_bytes;
         CHECK(st.ssthresh_bytes == size_t(9600) * MiB); // external-hog preservation!
+        CHECK(st.md_streak == 1 && !st.streak_self_caused);
         CHECK(st.backoff_until_ms == 120000 && st.last_md_ms == 100000);
 
         // Refractory check: heavy_severe uses 5s window -> blocked at +4s (104000), allowed at +5s (105000)!
@@ -2294,22 +2296,62 @@ void test_aimd_state_machine_and_dirty_desktop_lifecycle() {
         sev_mod.now_ms = 106000;
         CHECK(!metal_aimd_step_calc(st, sev_mod).cap_changed);
 
-        // 2nd consecutive MD at +5s (heavy_severe, prev_md_streak == 1 >= 1): latches ssthresh = cap, 40s backoff!
+        // 2nd consecutive external MD at +5s (heavy_severe, prev_md_streak == 1): cuts cap_bytes further,
+        // sets md_streak == 2 and 40s backoff, and STILL preserves pre-hog ssthresh (9600M)!
         sev.now_ms = 105000;
         const MetalAimdStepResult rs2 = metal_aimd_step_calc(st, sev);
-        CHECK(rs2.cap_decreased && st.md_streak == 2 && st.ssthresh_bytes == st.cap_bytes);
+        CHECK(rs2.cap_decreased && st.cap_bytes < cap_after_1);
+        CHECK(st.md_streak == 2 && !st.streak_self_caused);
+        CHECK(st.ssthresh_bytes == size_t(9600) * MiB);
         CHECK(st.backoff_until_ms == 145000); // 105000 + 40000
-        const size_t latched = st.cap_bytes;
+        const size_t cap_after_2 = st.cap_bytes;
+
+        // Post-2nd-MD fast recovery on a copy: hog exits -> after 40s backoff (145000) + 2 spaced Calm samples,
+        // immediately fires "aimd-ai" (+384 MiB, NO +60s reprobe penalty), resetting md_streak & streak_self_caused!
+        {
+            MetalAimdState st_fast = st;
+            MetalAimdStepInput fast_calm{};
+            fast_calm.env = env16;
+            fast_calm.signal = MetalAimdSignal::Calm;
+            fast_calm.eff_proc_fp = cap_after_2 - size_t(256) * MiB;
+            fast_calm.avail_aimd_bytes = 6 * GiB;
+            fast_calm.sample_spacing_ms = 5000;
+
+            fast_calm.now_ms = 144000; // < 145000 backoff
+            const MetalAimdStepResult r_bo = metal_aimd_step_calc(st_fast, fast_calm);
+            CHECK(!r_bo.cap_changed && std::strcmp(r_bo.reason, "aimd-backoff") == 0);
+
+            fast_calm.now_ms = 145000; // 1st Calm sample right at backoff expiry
+            const MetalAimdStepResult r_c1 = metal_aimd_step_calc(st_fast, fast_calm);
+            CHECK(!r_c1.cap_changed && st_fast.calm_streak == 1);
+
+            fast_calm.now_ms = 150000; // 2nd spaced Calm sample -> immediate fast AI!
+            const MetalAimdStepResult r_ai = metal_aimd_step_calc(st_fast, fast_calm);
+            CHECK(r_ai.cap_increased && st_fast.cap_bytes == cap_after_2 + size_t(384) * MiB);
+            CHECK(st_fast.md_streak == 0 && !st_fast.streak_self_caused);
+            CHECK(std::strcmp(r_ai.reason, "aimd-ai") == 0);
+        }
 
         // Emergency ALWAYS bypasses refractory even 1s after MD!
         MetalAimdState st_emg = st;
         MetalAimdStepInput emg = sev;
         emg.signal = MetalAimdSignal::Emergency;
+        emg.eff_proc_fp = cap_after_2;
         emg.now_ms = 106000; // only 1s after last_md_ms=105000
         const MetalAimdStepResult remg = metal_aimd_step_calc(st_emg, emg);
         CHECK(remg.bypass_cooldown && remg.allow_midgen_shrink && st_emg.last_md_ms == 106000);
 
-        // Hog exits! Re-probing above latched ssthresh waits backoff_until_ms + 60s = 205000 ms (100s after 2nd MD!).
+        // 3rd consecutive external Severe MD at +5s (prev_md_streak == 2): circuit breaker latches ssthresh = cap_bytes!
+        sev.eff_proc_fp = cap_after_2;
+        sev.now_ms = 110000;
+        const MetalAimdStepResult rs3 = metal_aimd_step_calc(st, sev);
+        CHECK(rs3.cap_decreased && st.cap_bytes < cap_after_2);
+        CHECK(st.md_streak == 3 && !st.streak_self_caused);
+        CHECK(st.ssthresh_bytes == st.cap_bytes);
+        CHECK(st.backoff_until_ms == 150000); // 110000 + 40000
+        const size_t latched = st.cap_bytes;
+
+        // Hog exits! Re-probing above latched ssthresh waits backoff_until_ms + 60s = 210000 ms!
         MetalAimdStepInput calm{};
         calm.env = env16;
         calm.signal = MetalAimdSignal::Calm;
@@ -2317,20 +2359,20 @@ void test_aimd_state_machine_and_dirty_desktop_lifecycle() {
         calm.avail_aimd_bytes = 6 * GiB;
         calm.sample_spacing_ms = 5000;
 
-        calm.now_ms = 200000; // < 205000 -> still in reprobe backoff
+        calm.now_ms = 205000; // < 210000 -> still in reprobe backoff
         CHECK(!metal_aimd_step_calc(st, calm).cap_changed);
         CHECK(st.calm_streak == 0);
 
-        // At 205000 ms: needs 4 spaced Calm samples to reprobe +256 MiB!
+        // At 210000 ms: needs 4 spaced Calm samples to reprobe +256 MiB!
         for (int s = 0; s < 3; ++s) {
-            calm.now_ms = 205000 + uint64_t(s) * 5000;
+            calm.now_ms = 210000 + uint64_t(s) * 5000;
             const MetalAimdStepResult rc = metal_aimd_step_calc(st, calm);
             CHECK(!rc.cap_changed && st.calm_streak == uint32_t(s + 1));
         }
-        calm.now_ms = 220000; // 4th spaced Calm sample
+        calm.now_ms = 225000; // 4th spaced Calm sample
         const MetalAimdStepResult rp = metal_aimd_step_calc(st, calm);
         CHECK(rp.cap_increased && st.cap_bytes == latched + size_t(256) * MiB);
-        CHECK(st.ssthresh_bytes == st.cap_bytes && st.md_streak == 0);
+        CHECK(st.ssthresh_bytes == st.cap_bytes && st.md_streak == 0 && !st.streak_self_caused);
         CHECK(std::strcmp(rp.reason, "aimd-reprobe") == 0);
 
         // Slack > 512 MiB anchors down to eff_proc_fp (so MD cuts from actual footprint when huge slack exists).
@@ -3522,6 +3564,389 @@ void test_aimd_pool_reseed_memory_limit_and_evictable_cache() {
           env32.calm_cap_bytes - size_t(1) * GiB);
 }
 
+void test_aimd_double_external_hog_md_recovery_and_circuit_breaker() {
+    const MetalAimdEnvelope env16 = metal_aimd_envelope_calc(16 * GiB, 0);
+
+    // 1. Mixed-signal double external MD sequences (proc_fp_growing == false):
+    //    (a) Mild(mild_dynamic) + Severe -> preserves pre-hog ssthresh & fast 2-sample AI; 3rd Mild latches cap.
+    {
+        const size_t start_cap = size_t(10200) * MiB;
+        MetalAimdState st{true, start_cap, env16.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+
+        MetalAimdStepInput mild{};
+        mild.env = env16;
+        mild.signal = MetalAimdSignal::Mild;
+        mild.mild_dynamic = true;
+        mild.proc_fp_growing = false;
+        mild.eff_proc_fp = start_cap - size_t(256) * MiB;
+        mild.avail_aimd_bytes = 3 * GiB;
+        mild.now_ms = 10000;
+        const auto r1 = metal_aimd_step_calc(st, mild);
+        CHECK(r1.cap_decreased && std::strcmp(r1.reason, "aimd-mild-md") == 0);
+        CHECK(st.md_streak == 1 && !st.streak_self_caused && st.ssthresh_bytes == start_cap);
+        const size_t cap1 = st.cap_bytes;
+
+        MetalAimdStepInput sev{};
+        sev.env = env16;
+        sev.signal = MetalAimdSignal::Severe;
+        sev.heavy_severe = false;
+        sev.proc_fp_growing = false;
+        sev.eff_proc_fp = cap1;
+        sev.avail_aimd_bytes = 2 * GiB;
+        sev.now_ms = 20000; // +10s clears Severe refractory
+        const auto r2 = metal_aimd_step_calc(st, sev);
+        CHECK(r2.cap_decreased && std::strcmp(r2.reason, "aimd-severe") == 0);
+        CHECK(st.md_streak == 2 && !st.streak_self_caused && st.ssthresh_bytes == start_cap);
+        CHECK(st.backoff_until_ms == 60000); // 20000 + 40000
+        const size_t cap2 = st.cap_bytes;
+
+        // Copy recovers via fast 2-sample AI immediately after 40s backoff (no +60s reprobe penalty).
+        {
+            MetalAimdState st_fast = st;
+            MetalAimdStepInput calm{};
+            calm.env = env16;
+            calm.signal = MetalAimdSignal::Calm;
+            calm.eff_proc_fp = cap2 - size_t(256) * MiB;
+            calm.avail_aimd_bytes = 6 * GiB;
+            calm.sample_spacing_ms = 5000;
+            calm.now_ms = 60000;
+            CHECK(!metal_aimd_step_calc(st_fast, calm).cap_changed && st_fast.calm_streak == 1);
+            calm.now_ms = 65000;
+            const auto rai = metal_aimd_step_calc(st_fast, calm);
+            CHECK(rai.cap_increased && std::strcmp(rai.reason, "aimd-ai") == 0);
+            CHECK(st_fast.cap_bytes == cap2 + env16.ai_step_bytes && st_fast.md_streak == 0 &&
+                  !st_fast.streak_self_caused);
+        }
+
+        // 3rd external MD (Mild) latches ssthresh == cap_bytes.
+        mild.eff_proc_fp = cap2;
+        mild.now_ms = 30000; // +10s clears Mild refractory
+        const auto r3 = metal_aimd_step_calc(st, mild);
+        CHECK(r3.cap_decreased && st.md_streak == 3 && !st.streak_self_caused);
+        CHECK(st.ssthresh_bytes == st.cap_bytes && st.cap_bytes < cap2);
+    }
+
+    //    (b) Severe + Emergency -> preserves pre-hog ssthresh & fast 2-sample AI;
+    //        3rd Emergency latches cap + 256 MiB, while 3rd Severe latches cap.
+    {
+        const size_t start_cap = size_t(10500) * MiB;
+        MetalAimdState st{true, start_cap, env16.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+
+        MetalAimdStepInput sev{};
+        sev.env = env16;
+        sev.signal = MetalAimdSignal::Severe;
+        sev.heavy_severe = false;
+        sev.proc_fp_growing = false;
+        sev.eff_proc_fp = start_cap - size_t(256) * MiB;
+        sev.avail_aimd_bytes = 2 * GiB;
+        sev.now_ms = 10000;
+        const auto r1 = metal_aimd_step_calc(st, sev);
+        CHECK(r1.cap_decreased && st.md_streak == 1 && !st.streak_self_caused && st.ssthresh_bytes == start_cap);
+        const size_t cap1 = st.cap_bytes;
+
+        MetalAimdStepInput emg{};
+        emg.env = env16;
+        emg.signal = MetalAimdSignal::Emergency;
+        emg.proc_fp_growing = false;
+        emg.eff_proc_fp = cap1;
+        emg.avail_aimd_bytes = 512 * MiB;
+        emg.now_ms = 11000; // Emergency bypasses refractory
+        const auto r2 = metal_aimd_step_calc(st, emg);
+        CHECK(r2.cap_decreased && std::strcmp(r2.reason, "aimd-emergency") == 0);
+        CHECK(st.md_streak == 2 && !st.streak_self_caused && st.ssthresh_bytes == start_cap);
+        CHECK(st.backoff_until_ms == 71000); // 11000 + 60000
+        const size_t cap2 = st.cap_bytes;
+
+        // Fast 2-sample AI recovery on copy right after 60s backoff.
+        {
+            MetalAimdState st_fast = st;
+            MetalAimdStepInput calm{};
+            calm.env = env16;
+            calm.signal = MetalAimdSignal::Calm;
+            calm.eff_proc_fp = cap2 - size_t(256) * MiB;
+            calm.avail_aimd_bytes = 6 * GiB;
+            calm.sample_spacing_ms = 5000;
+            calm.now_ms = 71000;
+            CHECK(!metal_aimd_step_calc(st_fast, calm).cap_changed);
+            calm.now_ms = 76000;
+            const auto rai = metal_aimd_step_calc(st_fast, calm);
+            CHECK(rai.cap_increased && std::strcmp(rai.reason, "aimd-ai") == 0);
+            CHECK(st_fast.cap_bytes == cap2 + env16.ai_step_bytes && st_fast.md_streak == 0 &&
+                  !st_fast.streak_self_caused);
+        }
+
+        // Branch 1: 3rd external MD is Emergency -> circuit breaker latches ssthresh = cap + 256 MiB.
+        {
+            MetalAimdState st_e3 = st;
+            emg.eff_proc_fp = cap2;
+            emg.now_ms = 12000;
+            const auto r3 = metal_aimd_step_calc(st_e3, emg);
+            CHECK(r3.cap_decreased && st_e3.md_streak == 3 && !st_e3.streak_self_caused);
+            CHECK(st_e3.ssthresh_bytes == st_e3.cap_bytes + size_t(256) * MiB);
+        }
+
+        // Branch 2: 3rd external MD is Severe -> circuit breaker latches ssthresh = cap.
+        {
+            MetalAimdState st_s3 = st;
+            sev.eff_proc_fp = cap2;
+            sev.now_ms = 21000; // +10s clears Severe refractory
+            const auto r3 = metal_aimd_step_calc(st_s3, sev);
+            CHECK(r3.cap_decreased && st_s3.md_streak == 3 && !st_s3.streak_self_caused);
+            CHECK(st_s3.ssthresh_bytes == st_s3.cap_bytes);
+        }
+    }
+
+    // 2. Self-caused streak propagation & clean reset on AI/reprobe:
+    //    - 1st MD with proc_fp_growing == true latches ssthresh and sets streak_self_caused = true.
+    //    - 2nd MD with proc_fp_growing == false STILL latches ssthresh down to new cap_bytes (streak_self_caused stays true).
+    //    - Subsequent successful reprobe resets streak_self_caused = false so a future external MD starts fresh!
+    {
+        const size_t start_cap = size_t(10000) * MiB;
+        MetalAimdState st{true, start_cap, env16.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+
+        MetalAimdStepInput sev{};
+        sev.env = env16;
+        sev.signal = MetalAimdSignal::Severe;
+        sev.heavy_severe = false;
+        sev.proc_fp_growing = true;
+        sev.eff_proc_fp = start_cap;
+        sev.avail_aimd_bytes = 2 * GiB;
+        sev.now_ms = 10000;
+        const auto r1 = metal_aimd_step_calc(st, sev);
+        CHECK(r1.cap_decreased && st.md_streak == 1 && st.streak_self_caused);
+        CHECK(st.ssthresh_bytes == st.cap_bytes);
+        const size_t cap1 = st.cap_bytes;
+
+        // 2nd MD has proc_fp_growing == false, yet inherits streak_self_caused == true -> MUST latch down to cap2!
+        sev.proc_fp_growing = false;
+        sev.eff_proc_fp = cap1;
+        sev.now_ms = 20000;
+        const auto r2 = metal_aimd_step_calc(st, sev);
+        CHECK(r2.cap_decreased && st.md_streak == 2 && st.streak_self_caused);
+        CHECK(st.ssthresh_bytes == st.cap_bytes && st.cap_bytes < cap1);
+        CHECK(st.backoff_until_ms == 60000);
+        const size_t cap2 = st.cap_bytes;
+
+        // Successful reprobe (at backoff + 60s = 120000, 4 spaced Calm samples) resets md_streak & streak_self_caused.
+        MetalAimdStepInput calm{};
+        calm.env = env16;
+        calm.signal = MetalAimdSignal::Calm;
+        calm.eff_proc_fp = cap2 - size_t(256) * MiB;
+        calm.avail_aimd_bytes = 6 * GiB;
+        calm.sample_spacing_ms = 5000;
+        for (int s = 0; s < 3; ++s) {
+            calm.now_ms = 120000 + uint64_t(s) * 5000;
+            CHECK(!metal_aimd_step_calc(st, calm).cap_changed);
+        }
+        calm.now_ms = 135000;
+        const auto rp = metal_aimd_step_calc(st, calm);
+        CHECK(rp.cap_increased && std::strcmp(rp.reason, "aimd-reprobe") == 0);
+        CHECK(st.md_streak == 0 && !st.streak_self_caused);
+
+        // Fresh external MD after reset preserves pre-MD cap in ssthresh (does NOT latch down to new cap).
+        st.cap_bytes = size_t(9600) * MiB;
+        st.ssthresh_bytes = env16.calm_cap_bytes;
+        sev.proc_fp_growing = false;
+        sev.eff_proc_fp = size_t(9600) * MiB;
+        sev.now_ms = 200000;
+        const auto r_fresh = metal_aimd_step_calc(st, sev);
+        CHECK(r_fresh.cap_decreased && st.md_streak == 1 && !st.streak_self_caused);
+        CHECK(st.ssthresh_bytes == size_t(9600) * MiB && st.cap_bytes < st.ssthresh_bytes);
+
+        // Reverse order: external MD #1 (proc_fp_growing == false) preserves pre-hog ssthresh,
+        // then non-refractory self-caused MD #2 (proc_fp_growing == true) immediately latches ssthresh
+        // (cap_bytes for Severe, cap_bytes + 256 MiB for Emergency) and sets streak_self_caused = true.
+        const size_t rev_start = size_t(10000) * MiB;
+        MetalAimdState st_rev{true, rev_start, env16.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        sev.proc_fp_growing = false;
+        sev.eff_proc_fp = rev_start;
+        sev.now_ms = 300000;
+        const auto rr1 = metal_aimd_step_calc(st_rev, sev);
+        CHECK(rr1.cap_decreased && st_rev.md_streak == 1 && !st_rev.streak_self_caused);
+        CHECK(st_rev.ssthresh_bytes == rev_start && st_rev.cap_bytes < rev_start);
+        const size_t rev_cap1 = st_rev.cap_bytes;
+
+        // Branch A: non-refractory self-caused Severe MD #2 latches ssthresh = cap_bytes.
+        {
+            MetalAimdState st_rev_sev = st_rev;
+            sev.proc_fp_growing = true;
+            sev.eff_proc_fp = rev_cap1;
+            sev.now_ms = 310000; // +10s clears Severe refractory
+            const auto rr2s = metal_aimd_step_calc(st_rev_sev, sev);
+            CHECK(rr2s.cap_decreased && st_rev_sev.md_streak == 2 && st_rev_sev.streak_self_caused);
+            CHECK(st_rev_sev.ssthresh_bytes == st_rev_sev.cap_bytes && st_rev_sev.cap_bytes < rev_cap1);
+        }
+
+        // Branch B: self-caused Emergency MD #2 latches ssthresh = cap_bytes + 256 MiB.
+        {
+            MetalAimdState st_rev_emg = st_rev;
+            MetalAimdStepInput emg{};
+            emg.env = env16;
+            emg.signal = MetalAimdSignal::Emergency;
+            emg.proc_fp_growing = true;
+            emg.eff_proc_fp = rev_cap1;
+            emg.avail_aimd_bytes = 512 * MiB;
+            emg.now_ms = 301000; // Emergency bypasses refractory
+            const auto rr2e = metal_aimd_step_calc(st_rev_emg, emg);
+            CHECK(rr2e.cap_decreased && st_rev_emg.md_streak == 2 && st_rev_emg.streak_self_caused);
+            CHECK(st_rev_emg.ssthresh_bytes == st_rev_emg.cap_bytes + size_t(256) * MiB);
+            CHECK(st_rev_emg.ssthresh_bytes < rev_start);
+        }
+    }
+
+    // 3. Refractory immunity: after a 1st external MD (streak_self_caused == false), refractory-suppressed
+    //    Severe and Mild events with proc_fp_growing == true MUST NOT mutate ssthresh or streak_self_caused!
+    {
+        const size_t start_cap = size_t(9600) * MiB;
+        MetalAimdState st{true, start_cap, env16.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+
+        MetalAimdStepInput sev{};
+        sev.env = env16;
+        sev.signal = MetalAimdSignal::Severe;
+        sev.heavy_severe = true;
+        sev.proc_fp_growing = false;
+        sev.eff_proc_fp = start_cap;
+        sev.avail_aimd_bytes = 512 * MiB;
+        sev.now_ms = 100000;
+        const auto r1 = metal_aimd_step_calc(st, sev);
+        CHECK(r1.cap_decreased && st.md_streak == 1 && !st.streak_self_caused && st.ssthresh_bytes == start_cap);
+        const size_t cap1 = st.cap_bytes;
+
+        // Refractory-suppressed heavy Severe with proc_fp_growing == true at +2s (< 5s).
+        MetalAimdStepInput ref_sev = sev;
+        ref_sev.proc_fp_growing = true;
+        ref_sev.eff_proc_fp = cap1;
+        ref_sev.now_ms = 102000;
+        const auto rr1 = metal_aimd_step_calc(st, ref_sev);
+        CHECK(!rr1.cap_changed && std::strcmp(rr1.reason, "aimd-md-refractory") == 0);
+        CHECK(st.md_streak == 1 && !st.streak_self_caused && st.ssthresh_bytes == start_cap && st.cap_bytes == cap1);
+
+        // Refractory-suppressed dynamic Mild with proc_fp_growing == true at +4s (< 10s).
+        MetalAimdStepInput ref_mild{};
+        ref_mild.env = env16;
+        ref_mild.signal = MetalAimdSignal::Mild;
+        ref_mild.mild_dynamic = true;
+        ref_mild.proc_fp_growing = true;
+        ref_mild.eff_proc_fp = cap1;
+        ref_mild.avail_aimd_bytes = 2 * GiB;
+        ref_mild.now_ms = 104000;
+        const auto rr2 = metal_aimd_step_calc(st, ref_mild);
+        CHECK(!rr2.cap_changed && std::strcmp(rr2.reason, "aimd-md-refractory") == 0);
+        CHECK(st.md_streak == 1 && !st.streak_self_caused && st.ssthresh_bytes == start_cap && st.cap_bytes == cap1);
+
+        // After 5s heavy refractory expires, 2nd external MD STILL preserves start_cap in ssthresh!
+        sev.eff_proc_fp = cap1;
+        sev.now_ms = 105000;
+        const auto r2 = metal_aimd_step_calc(st, sev);
+        CHECK(r2.cap_decreased && st.md_streak == 2 && !st.streak_self_caused && st.ssthresh_bytes == start_cap);
+    }
+
+    // 4. 8G..64G envelope continuity (strict monotonicity, no step cliff) + 24G busy-desktop boot_wc_bound clamp.
+    {
+        const uint64_t ram_tiers_gib[] = {8, 16, 18, 24, 32, 36, 48, 64};
+        size_t prev_calm = 0;
+        size_t prev_start = 0;
+        size_t prev_floor = 0;
+        for (uint64_t gib : ram_tiers_gib) {
+            const MetalAimdEnvelope env = metal_aimd_envelope_calc(gib * GiB, 0);
+            CHECK(env.safe_floor_bytes > prev_floor);
+            CHECK(env.start_cap_bytes > prev_start);
+            CHECK(env.calm_cap_bytes > prev_calm);
+            CHECK(env.safe_floor_bytes < env.start_cap_bytes && env.start_cap_bytes < env.calm_cap_bytes);
+            if (prev_calm > 0) {
+                // Verify smooth scaling without a downward or >2.5x discontinuous cliff across adjacent tiers.
+                CHECK(env.calm_cap_bytes <= prev_calm * 25 / 10);
+                CHECK(env.start_cap_bytes <= prev_start * 30 / 10);
+            }
+            prev_calm = env.calm_cap_bytes;
+            prev_start = env.start_cap_bytes;
+            prev_floor = env.safe_floor_bytes;
+        }
+
+        // 24 GiB busy-desktop boot_wc_bound = 78%(24G) - boot_os_wc clamps init_cap below clean start_cap (>= floor).
+        const uint64_t ram24 = 24 * GiB;
+        const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(ram24, 0);
+        const uint64_t busy_os_wc = 9000 * MiB; // 78%(24G) = 19169 MiB -> bound = 10169 MiB < start (~14093 MiB)
+        const size_t init24_busy =
+            metal_aimd_initial_cap_calc(env24, size_t(3072) * MiB, 14 * GiB, ram24, busy_os_wc);
+        const size_t expected_24_bound = size_t(metal_pct_u64(ram24, 78) - busy_os_wc);
+        CHECK(init24_busy == expected_24_bound);
+        CHECK(init24_busy < env24.start_cap_bytes && init24_busy >= env24.safe_floor_bytes);
+
+        // Extreme busy 24G desktop never drops below safe_floor.
+        const size_t init24_extreme =
+            metal_aimd_initial_cap_calc(env24, size_t(3072) * MiB, 14 * GiB, ram24, 15000 * MiB);
+        CHECK(init24_extreme == env24.safe_floor_bytes);
+    }
+
+    // 5. High static historical swap (6 GiB and 8 GiB, dso == 0, dsw_u == 0, wc < 70%) classifies Calm
+    //    with zero false MD/shrink and allows normal 2-sample AI recovery.
+    {
+        constexpr uint64_t total_16g = 16 * GiB;
+        constexpr uint64_t wrec_16g = 12124 * MiB;
+        const MetalAimdEnvelope env = metal_aimd_envelope_calc(total_16g, wrec_16g);
+        const size_t non_cache = size_t(3000) * MiB;
+
+        for (uint64_t static_swap : {6 * GiB, 8 * GiB}) {
+            for (uint32_t pressure : {kMetalVmPressureNormal, kMetalVmPressureWarn}) {
+                const size_t start_cap = size_t(8000) * MiB;
+                const size_t held = start_cap - non_cache - size_t(256) * MiB;
+                MetalAimdState st{true, start_cap, env.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+
+                MetalVmSample vm{};
+                vm.valid = true;
+                vm.wired_bytes = 8000 * MiB;
+                vm.compressor_bytes = 2000 * MiB; // wc = 10000 / 16384 = 61.0% < 70%
+                vm.reclaimable_bytes = 5500 * MiB;
+                vm.swap_used_bytes = static_swap;
+                vm.pressure_level = pressure;
+                vm.swapout_bytes = 500 * MiB;
+                vm.proc_phys_footprint_bytes = uint64_t(non_cache + held);
+                vm.proc_phys_footprint_valid = true;
+                vm.compressions_bytes = 1000 * MiB;
+                vm.decompressions_bytes = 500 * MiB;
+
+                MetalAimdMindInput mind{};
+                mind.env = env;
+                mind.free_vram_bytes = size_t(wrec_16g) - (non_cache + held);
+                mind.reserve_bytes = size_t(256) * MiB;
+                mind.total_ram_bytes = total_16g;
+                mind.rec_wset_bytes = wrec_16g;
+                mind.vm = vm;
+                mind.file_backed_avail_bytes = 3500 * MiB;
+                mind.prev_swapout_bytes = vm.swapout_bytes;
+                mind.swapout_window_base_bytes = vm.swapout_bytes;
+                mind.prev_swap_used_bytes = static_swap;
+                mind.swap_used_window_base_bytes = static_swap;
+                mind.swapout_win_start_ms = 5000;
+                mind.prev_comp_ops_bytes = vm.compressions_bytes;
+                mind.prev_decomp_ops_bytes = vm.decompressions_bytes;
+                mind.prev_comp_pool_bytes = vm.compressor_bytes;
+                mind.held_cache_bytes = held;
+                mind.metal_allocated_bytes = non_cache + held;
+                mind.allow_grow = true;
+                mind.mid_gen = false;
+                mind.sample_spacing_ms = 5000;
+
+                // Sample 1 -> Calm confirm, zero MD/shrink.
+                mind.now_ms = 10000;
+                mind.rate_anchor_ms = 5000;
+                const auto r1 = metal_evaluate_aimd_mind_calc(st, mind);
+                CHECK(r1.signal == MetalAimdSignal::Calm && r1.action == MetalMindAction::None);
+                CHECK(!r1.step.cap_decreased && st.cap_bytes == start_cap);
+
+                // Sample 2 (+5s) -> normal AI recovery (+384 MiB) and Grow!
+                mind.now_ms = 15000;
+                mind.rate_anchor_ms = 10000;
+                const auto r2 = metal_evaluate_aimd_mind_calc(st, mind);
+                CHECK(r2.signal == MetalAimdSignal::Calm && r2.step.cap_increased &&
+                      std::strcmp(r2.step.reason, "aimd-ai") == 0);
+                CHECK(st.cap_bytes == start_cap + env.ai_step_bytes && r2.action == MetalMindAction::Grow);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3558,6 +3983,7 @@ int main() {
     test_aimd_v5_churn_pressure_gate();
     test_aimd_external_wired_vs_self_fp_reconciliation();
     test_aimd_pool_reseed_memory_limit_and_evictable_cache();
+    test_aimd_double_external_hog_md_recovery_and_circuit_breaker();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

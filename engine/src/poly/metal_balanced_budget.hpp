@@ -1504,6 +1504,7 @@ struct MetalAimdState {
     uint32_t md_streak = 0;             // Consecutive MD events for backoff & ssthresh latching
     uint64_t last_md_ms = UINT64_MAX;   // Timestamp of most recent MD (inter-MD refractory settling)
     bool idle_ai_pending = false;       // At most 1 unverified AI step while unwired_idle
+    bool streak_self_caused = false;    // True if any MD in the current md_streak had proc_fp_growing
 };
 
 struct MetalAimdStepInput {
@@ -1572,18 +1573,22 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
         return st.last_md_ms != UINT64_MAX && in.now_ms >= st.last_md_ms &&
                (in.now_ms - st.last_md_ms) < window_ms;
     };
+    const bool self_caused = in.proc_fp_growing || st.streak_self_caused;
+    const auto update_ssthresh = [&](size_t latch_cap) noexcept {
+        if (self_caused || prev_md_streak >= 2u) {
+            st.ssthresh_bytes = std::min(st.ssthresh_bytes, latch_cap);
+        } else if (prev_md_streak == 0u) {
+            st.ssthresh_bytes = std::min(st.ssthresh_bytes, prev_cap);
+        }
+        st.streak_self_caused = self_caused;
+    };
 
     switch (in.signal) {
     case MetalAimdSignal::Emergency: {
         // Emergency ALWAYS bypasses the inter-MD refractory window.
         const size_t cut = std::max<size_t>(size_t(1024) << 20, span / 2);
         st.cap_bytes = std::max(in.env.safe_floor_bytes, metal_sat_sub_sz(anchor, cut));
-        if (in.proc_fp_growing || prev_md_streak >= 1u) {
-            st.ssthresh_bytes = std::min(
-                st.ssthresh_bytes, metal_sat_add_sz(st.cap_bytes, size_t(256) << 20));
-        } else {
-            st.ssthresh_bytes = std::min(st.ssthresh_bytes, prev_cap);
-        }
+        update_ssthresh(metal_sat_add_sz(st.cap_bytes, size_t(256) << 20));
         st.calm_streak = 0;
         st.last_calm_ms = UINT64_MAX;
         st.md_streak = std::min<uint32_t>(prev_md_streak + 1u, 3u);
@@ -1609,11 +1614,7 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
                                ? std::max<size_t>(size_t(768) << 20, span_35)
                                : std::max<size_t>(size_t(512) << 20, span / 4);
         st.cap_bytes = std::max(in.env.safe_floor_bytes, metal_sat_sub_sz(anchor, cut));
-        if (in.proc_fp_growing || prev_md_streak >= 1u) {
-            st.ssthresh_bytes = std::min(st.ssthresh_bytes, st.cap_bytes);
-        } else {
-            st.ssthresh_bytes = std::min(st.ssthresh_bytes, prev_cap);
-        }
+        update_ssthresh(st.cap_bytes);
         st.md_streak = std::min<uint32_t>(prev_md_streak + 1u, 3u);
         st.last_md_ms = in.now_ms;
         st.idle_ai_pending = false;
@@ -1642,11 +1643,7 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
             }
             const size_t cut = std::max<size_t>(size_t(384) << 20, span / 4);
             st.cap_bytes = std::max(in.env.safe_floor_bytes, metal_sat_sub_sz(anchor, cut));
-            if (in.proc_fp_growing || prev_md_streak >= 1u) {
-                st.ssthresh_bytes = std::min(st.ssthresh_bytes, st.cap_bytes);
-            } else {
-                st.ssthresh_bytes = std::min(st.ssthresh_bytes, prev_cap);
-            }
+            update_ssthresh(st.cap_bytes);
             st.md_streak = std::min<uint32_t>(prev_md_streak + 1u, 3u);
             st.last_md_ms = in.now_ms;
             st.idle_ai_pending = false;
@@ -1720,6 +1717,7 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
             st.calm_streak = 0;
             st.last_calm_ms = UINT64_MAX;
             st.md_streak = 0;
+            st.streak_self_caused = false;
             if (in.unwired_idle) st.idle_ai_pending = true;
             res.reason = below_ssthresh ? "aimd-ai" : "aimd-reprobe";
         } else {

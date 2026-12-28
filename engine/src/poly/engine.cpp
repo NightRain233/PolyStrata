@@ -5170,6 +5170,7 @@ void Engine::metal_aimd_ensure_init() {
     metal_aimd_.md_streak = 0;
     metal_aimd_.last_md_ms = UINT64_MAX;
     metal_aimd_.idle_ai_pending = false;
+    metal_aimd_.streak_self_caused = false;
     const uint64_t init_ms = metal_now_ms();
     if (metal_aimd_rate_anchor_ms_ == UINT64_MAX) metal_aimd_rate_anchor_ms_ = init_ms;
     if (metal_swapout_win_start_ms_ == UINT64_MAX) metal_swapout_win_start_ms_ = init_ms;
