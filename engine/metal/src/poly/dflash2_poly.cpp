@@ -6,6 +6,7 @@
 //   - Zero-copy reuse of target output.weight LM head via strata::kernels::native_mmvq.
 //   - Full single-stream Metal ICB graph capture for n_new = 0..8.
 #include "dflash2_poly.hpp"
+#include "batch_leviathan_ctx.hpp"
 #include "dflash2_ctx_mpp_test.hpp"
 #include "dense_a10.hpp"
 #include "df2_batch_a10.hpp"
@@ -2960,6 +2961,7 @@ struct DFlash2Drafter::Impl {
         bool df2_ctx_mpp = false;
         bool par_sel_head = false;
         bool df2_mini_tree = false;
+        bool batch_leviathan = false;
         bool step_r64 = false;
         bool step_r256 = false;
         int tree_m = 0;
@@ -2982,7 +2984,8 @@ struct DFlash2Drafter::Impl {
                 df2_conv_vec != o.df2_conv_vec ||
                 df2_topk_vec4 != o.df2_topk_vec4 ||
                 df2_ctx_mpp != o.df2_ctx_mpp || par_sel_head != o.par_sel_head ||
-                df2_mini_tree != o.df2_mini_tree || step_r64 != o.step_r64 ||
+                df2_mini_tree != o.df2_mini_tree || batch_leviathan != o.batch_leviathan ||
+                step_r64 != o.step_r64 ||
                 step_r256 != o.step_r256 || tree_m != o.tree_m)
                 return false;
             for (int i = 0; i < n_reqs; ++i) {
@@ -3079,6 +3082,12 @@ struct DFlash2Drafter::Impl {
         PolyTreeSpec* d_mini_trees = nullptr;
         MiniTreeParams* h_tree_params = nullptr; // lazy [1] mapped host/device (0 B when unused)
         MiniTreeParams* d_tree_params = nullptr;
+        int32_t* h_draw_meta = nullptr;   // lazy [cap_reqs * 8] mapped host/device (0 B when unused)
+        int32_t* d_draw_meta = nullptr;
+        int32_t* h_q_ids = nullptr;       // lazy [cap_reqs * kMaxDrafts * kTopK] mapped host/device (0 B when unused)
+        int32_t* d_q_ids = nullptr;
+        float* h_q_p = nullptr;           // lazy [cap_reqs * kMaxDrafts * kTopK] mapped host/device (0 B when unused)
+        float* d_q_p = nullptr;
         float* h_anchors = nullptr;       // [cap_reqs * N] (allocated only for kHostFn)
         float* m_anchors = nullptr;
         // Device scratch
@@ -3550,6 +3559,9 @@ struct DFlash2Drafter::Impl {
         frh(bw->h_out);
         frh(bw->h_mini_trees);
         frh(bw->h_tree_params);
+        frh(bw->h_draw_meta);
+        frh(bw->h_q_ids);
+        frh(bw->h_q_p);
         frh(bw->h_anchors);
         fr(bw->ctx_taps); fr(bw->rt_ctx); fr(bw->xqc); fr(bw->xdc);
         fr(bw->fcy); fr(bw->hctx); fr(bw->kc); fr(bw->vc);
@@ -3669,6 +3681,39 @@ struct DFlash2Drafter::Impl {
             }
             bw->h_tree_params = static_cast<BatchWork::MiniTreeParams*>(hd);
             bw->d_tree_params = static_cast<BatchWork::MiniTreeParams*>(dd);
+        }
+        return true;
+    }
+
+    bool ensure_batch_leviathan(BatchWork* bw, std::string& err) {
+        if (!bw) return false;
+        if (!bw->h_draw_meta) {
+            void *hd = nullptr, *dd = nullptr;
+            if (!alloc_mapped(size_t(bw->cap_reqs) * 8u * sizeof(int32_t), &hd, &dd)) {
+                err = "dflash2_poly: batch leviathan draw_meta alloc failed";
+                return false;
+            }
+            bw->h_draw_meta = static_cast<int32_t*>(hd);
+            bw->d_draw_meta = static_cast<int32_t*>(dd);
+        }
+        const size_t q_elems = size_t(bw->cap_reqs) * size_t(kMaxDrafts) * size_t(kTopK);
+        if (!bw->h_q_ids) {
+            void *hd = nullptr, *dd = nullptr;
+            if (!alloc_mapped(q_elems * sizeof(int32_t), &hd, &dd)) {
+                err = "dflash2_poly: batch leviathan q_ids alloc failed";
+                return false;
+            }
+            bw->h_q_ids = static_cast<int32_t*>(hd);
+            bw->d_q_ids = static_cast<int32_t*>(dd);
+        }
+        if (!bw->h_q_p) {
+            void *hd = nullptr, *dd = nullptr;
+            if (!alloc_mapped(q_elems * sizeof(float), &hd, &dd)) {
+                err = "dflash2_poly: batch leviathan q_p alloc failed";
+                return false;
+            }
+            bw->h_q_p = static_cast<float*>(hd);
+            bw->d_q_p = static_cast<float*>(dd);
         }
         return true;
     }
@@ -9373,6 +9418,12 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
     }
     if (!ensure_batch_work(n_reqs, err)) return false;
     if (mini_tree && !ensure_batch_mini_tree(batch_work, err)) return false;
+    auto& bctx = batch_dflash2_draw_context();
+    const bool use_batch_lev = !mini_tree && bctx.active && bctx.n_reqs > 0 && bctx.chunk_off >= 0 &&
+                               (bctx.chunk_off + n_reqs) <= bctx.n_reqs &&
+                               (bctx.chunk_off + n_reqs) <= BatchDFlash2DrawContext::kMaxReqs &&
+                               stride_drafts <= BatchDFlash2DrawContext::kMaxDrafts;
+    if (use_batch_lev && !ensure_batch_leviathan(batch_work, err)) return false;
     const bool wait_early = (total_ctx == 0 && early_inflight && ev_commit_done != nullptr);
 
     const Clock::time_point t0 = Clock::now();
@@ -9414,6 +9465,29 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         bw->h_tree_params->depth_decay = depth_decay;
         bw->h_tree_params->tree_m = clamped_tree_m;
         bw->h_tree_params->max_width = clamped_max_width;
+    } else if (use_batch_lev) {
+        for (int i = 0; i < n_reqs; ++i) {
+            const int src_req = bctx.chunk_off + i;
+            const float raw_dt = bctx.draw_temp[src_req];
+            const float dt = (std::isfinite(raw_dt) && raw_dt > 0.0f) ? raw_dt : 0.0f;
+            int32_t* dm = bw->h_draw_meta + size_t(i) * 8u;
+            if (dt > 0.0f) {
+                int32_t dt_bits = 0;
+                std::memcpy(&dt_bits, &dt, sizeof(dt_bits));
+                const uint64_t seed = bctx.seed[src_req];
+                const uint64_t ctr = bctx.counter[src_req];
+                dm[0] = dt_bits;
+                dm[1] = static_cast<int32_t>(static_cast<uint32_t>(seed & 0xffffffffull));
+                dm[2] = static_cast<int32_t>(static_cast<uint32_t>(seed >> 32));
+                dm[3] = static_cast<int32_t>(static_cast<uint32_t>(ctr & 0xffffffffull));
+                dm[4] = static_cast<int32_t>(static_cast<uint32_t>(ctr >> 32));
+                dm[5] = 0;
+                dm[6] = 0;
+                dm[7] = 0;
+            } else {
+                std::memset(dm, 0, 8u * sizeof(int32_t));
+            }
+        }
     }
 
     int ctx_off[kMaxBatchReqs]{};
@@ -9980,6 +10054,39 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         sizeof(BatchWork::MiniTreeParams)};
                     run_df2(cb_q4 ? "df2_select_mini_tree_batch_q4" : "df2_select_mini_tree_batch_bf16",
                             a, st, {uint32_t(n_reqs), 1, 1}, 256, {a.p, 9, true, nullptr, modes, sizes});
+                } else if (use_batch_lev) {
+                    Df2Args a;
+                    a.p[0] = bw->hsel;
+                    a.p[1] = bw->topval;
+                    a.p[2] = bw->toptok;
+                    a.p[3] = pred_cb;
+                    a.p[4] = succ_cb;
+                    a.p[5] = bw->d_slot_meta;
+                    a.p[6] = bw->d_out;
+                    a.p[7] = bw->d_draw_meta;
+                    a.p[8] = bw->d_q_ids;
+                    a.p[9] = bw->d_q_p;
+                    a.i64[0] = C.vocab_size;
+                    a.n[0] = R;
+                    a.n[1] = nd;
+                    a.n[2] = 1;
+                    a.f[0] = C.output_multiplier;
+                    a.f[1] = C.logit_softcap;
+                    const gpu::metal::Access modes[10] = {
+                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                        gpu::metal::Access::W, gpu::metal::Access::R, gpu::metal::Access::W,
+                        gpu::metal::Access::W};
+                    const size_t sizes[10] = {
+                        size_t(D) * size_t(R) * 4u,
+                        size_t(D) * size_t(kTopK) * 4u,
+                        size_t(D) * size_t(kTopK) * 4u,
+                        cb_b, cb_b, size_t(n_reqs) * 16u, size_t(n_reqs) * 128u,
+                        size_t(n_reqs) * 32u,
+                        size_t(D) * size_t(kTopK) * 4u,
+                        size_t(D) * size_t(kTopK) * 4u};
+                    run_df2(cb_q4 ? "df2_select_batch_q4" : "df2_select_batch_bf16", a, st,
+                            {uint32_t(n_reqs), 1, 1}, 256, {a.p, 10, true, nullptr, modes, sizes});
                 } else {
                     Df2Args a;
                     a.p[0] = bw->hsel;
@@ -10042,6 +10149,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.df2_ctx_mpp = (wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
             key.par_sel_head = allow_par_sel_head;
             key.df2_mini_tree = mini_tree;
+            key.batch_leviathan = use_batch_lev;
             key.step_r256 = poly::metal_step_r256_enabled();
             key.step_r64 = !key.step_r256 && poly::metal_step_r64_enabled();
             key.tree_m = clamped_tree_m;
@@ -10164,6 +10272,29 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 }
             }
         }
+    }
+    if (use_batch_lev) {
+        const size_t src_req_stride = size_t(nd) * size_t(kTopK);
+        const size_t dst_req_stride = size_t(stride_drafts) * size_t(kTopK);
+        for (int i = 0; i < n_reqs; ++i) {
+            const int dst_req = bctx.chunk_off + i;
+            if (std::isfinite(bctx.draw_temp[dst_req]) && bctx.draw_temp[dst_req] > 0.0f) {
+                const int32_t* sq_ids = bw->h_q_ids + size_t(i) * src_req_stride;
+                const float* sq_p = bw->h_q_p + size_t(i) * src_req_stride;
+                int32_t* dq_ids = bctx.q_ids + size_t(dst_req) * dst_req_stride;
+                float* dq_p = bctx.q_p + size_t(dst_req) * dst_req_stride;
+                std::memcpy(dq_ids, sq_ids, src_req_stride * sizeof(int32_t));
+                std::memcpy(dq_p, sq_p, src_req_stride * sizeof(float));
+                if (nd < stride_drafts) {
+                    const size_t tail = (size_t(stride_drafts) - size_t(nd)) * size_t(kTopK);
+                    std::memset(dq_ids + src_req_stride, 0, tail * sizeof(int32_t));
+                    std::memset(dq_p + src_req_stride, 0, tail * sizeof(float));
+                }
+            }
+        }
+        bctx.stride_d = stride_drafts;
+        bctx.top_k = kTopK;
+        bctx.valid = true;
     }
     self.ms_draft += ms_since(t0);
     self.rounds += n_reqs;
@@ -10361,6 +10492,80 @@ bool DFlash2Drafter::draft_slots(const SlotDraftItem* items, int n_items, int nd
 }
 
 namespace metal_detail {
+
+void dispatch_df2_select_batch_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_meta,
+    int32_t* out_buf, int n_reqs, int64_t vocab_size, int rank, int nd,
+    float out_mult, float softcap, void* stream,
+    const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p) {
+    if (rank != 256)
+        throw std::invalid_argument("dispatch_df2_select_batch_test: requires rank == 256");
+    if (n_reqs < 1 || n_reqs > DFlash2Drafter::kMaxBatchReqs)
+        throw std::invalid_argument("dispatch_df2_select_batch_test: n_reqs must be 1.." +
+                                    std::to_string(DFlash2Drafter::kMaxBatchReqs));
+    if (nd < 1 || nd > DFlash2Drafter::kMaxDrafts)
+        throw std::invalid_argument("dispatch_df2_select_batch_test: nd must be 1..7");
+
+    const int D = n_reqs * nd;
+    const size_t cb_b = codebook_q4 ? size_t(vocab_size) * size_t(rank >> 5) * 18u
+                                    : size_t(vocab_size) * size_t(rank) * 2u;
+    const bool has_draw = (draw_meta != nullptr);
+    Df2Args a;
+    a.p[0] = hsel;
+    a.p[1] = topval;
+    a.p[2] = toptok;
+    a.p[3] = pred_cb;
+    a.p[4] = succ_cb;
+    a.p[5] = anchor_meta;
+    a.p[6] = out_buf;
+    a.i64[0] = vocab_size;
+    a.n[0] = rank;
+    a.n[1] = nd;
+    a.n[2] = has_draw ? 1 : 0;
+    a.f[0] = out_mult;
+    a.f[1] = softcap;
+
+    if (has_draw) {
+        a.p[7] = draw_meta;
+        a.p[8] = out_q_ids;
+        a.p[9] = out_q_p;
+        const size_t q_bytes = size_t(D) * size_t(DFlash2Drafter::kTopK) * 4u;
+        const gpu::metal::Access modes[10] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::W, gpu::metal::Access::R, gpu::metal::Access::W,
+            gpu::metal::Access::W};
+        const size_t sizes[10] = {
+            size_t(D) * size_t(rank) * 4u,
+            size_t(D) * size_t(DFlash2Drafter::kTopK) * 4u,
+            size_t(D) * size_t(DFlash2Drafter::kTopK) * 4u,
+            cb_b, cb_b,
+            size_t(n_reqs) * 16u,
+            size_t(n_reqs) * 128u,
+            size_t(n_reqs) * 32u,
+            out_q_ids ? q_bytes : 0u,
+            out_q_p ? q_bytes : 0u};
+        run_df2(codebook_q4 ? "df2_select_batch_q4" : "df2_select_batch_bf16",
+                a, stream, {uint32_t(n_reqs), 1u, 1u}, 256u,
+                {a.p, 10u, true, nullptr, modes, sizes});
+    } else {
+        const gpu::metal::Access modes[7] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::W};
+        const size_t sizes[7] = {
+            size_t(D) * size_t(rank) * 4u,
+            size_t(D) * size_t(DFlash2Drafter::kTopK) * 4u,
+            size_t(D) * size_t(DFlash2Drafter::kTopK) * 4u,
+            cb_b, cb_b,
+            size_t(n_reqs) * 16u,
+            size_t(n_reqs) * 128u};
+        run_df2(codebook_q4 ? "df2_select_batch_q4" : "df2_select_batch_bf16",
+                a, stream, {uint32_t(n_reqs), 1u, 1u}, 256u,
+                {a.p, 7u, true, nullptr, modes, sizes});
+    }
+}
 
 void dispatch_df2_select_mini_tree_batch_test(
     bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,

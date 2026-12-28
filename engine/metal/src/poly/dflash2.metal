@@ -4099,6 +4099,7 @@ kernel void df2_select_batch_kernel(constant Df2Args& a [[buffer(0)]],
 
     const long vocab_size = a.i64[0];
     const int rank = a.n[0], rows = a.n[1];
+    const int has_draw_meta = a.n[2];
     const float out_mult = a.f[0], softcap = a.f[1];
     const ulong r_idx = ulong(req);
 
@@ -4111,6 +4112,15 @@ kernel void df2_select_batch_kernel(constant Df2Args& a [[buffer(0)]],
     device int* out_base = static_cast<device int*>(a.p[6]) + r_idx * 32ul;
     device int* out_tok = out_base;
     device float* out_prob = reinterpret_cast<device float*>(out_base) + 16ul;
+    device const int* req_draw_meta = (has_draw_meta != 0 && a.p[7])
+        ? (static_cast<device const int*>(a.p[7]) + r_idx * 8ul)
+        : nullptr;
+    device int* req_q_ids = (has_draw_meta != 0 && a.p[8])
+        ? (static_cast<device int*>(a.p[8]) + r_idx * ulong(rows) * ulong(kTopK))
+        : nullptr;
+    device float* req_q_p = (has_draw_meta != 0 && a.p[9])
+        ? (static_cast<device float*>(a.p[9]) + r_idx * ulong(rows) * ulong(kTopK))
+        : nullptr;
 
     const uint w = tid >> 5u, lane = tid & 31u;
     if (tid == 0u) {
@@ -4167,7 +4177,12 @@ kernel void df2_select_batch_kernel(constant Df2Args& a [[buffer(0)]],
             }
             float z = 0.0f;
             for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : exp(sc[j] - bv);
-            out_tok[i] = tok[i * kTopK + bj];
+            const float draw_temp = (has_draw_meta != 0 && req_draw_meta) ? as_type<float>(req_draw_meta[0]) : 0.0f;
+            int pick = bj;
+            if (draw_temp > 0.0f) {
+                pick = df2_stochastic_pick(i, bj, bv, draw_temp, sc, tok, req_draw_meta, req_q_ids, req_q_p);
+            }
+            out_tok[i] = tok[i * kTopK + pick];
             out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
             prev = (out_tok[i] >= 0 && long(out_tok[i]) < vocab_size) ? out_tok[i] : 0;
         }

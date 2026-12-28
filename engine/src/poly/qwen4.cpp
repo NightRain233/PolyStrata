@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 #include "basinkv_paged.hpp"
+#include "batch_leviathan_ctx.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
 #include "decision.hpp"
@@ -21554,6 +21555,18 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
         ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 batch wait tap");
     }
 
+    auto& bctx = batch_dflash2_draw_context();
+    if (bctx.active && (n > BatchDFlash2DrawContext::kMaxReqs || bctx.n_reqs != n)) {
+        bctx.active = false;
+        bctx.valid = false;
+    }
+    struct ChunkOffGuard {
+        BatchDFlash2DrawContext& ctx;
+        ~ChunkOffGuard() noexcept {
+            if (ctx.chunk_off != 0) ctx.chunk_off = 0;
+        }
+    } chunk_off_guard{bctx};
+
     const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
     for (int off = 0; off < n; off += max_chunk) {
         const int chunk = std::min(max_chunk, n - off);
@@ -21577,10 +21590,12 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
                 reqs[i].pos0 = cur_pos;
             }
         }
+        if (bctx.active) bctx.chunk_off = off;
         const int nd_override = (max_drafts_cap > 0 || nd != df2_->max_drafts()) ? nd : 0;
         if (!df2_->draft_batch(df2_batch_landing_, reqs, chunk,
                                drafts_out ? (drafts_out + off * stride) : nullptr,
                                probs_out ? (probs_out + off * stride) : nullptr, stride, err, nd_override)) {
+            if (bctx.active) bctx.valid = false;
             throw std::runtime_error("DFlash2 draft_batch failed: " + err);
         }
         if (counts_out) {

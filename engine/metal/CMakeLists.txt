@@ -609,6 +609,14 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_df2_draw_context_parity PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
   endif()
+  add_executable(poly_batch_leviathan_test poly_tests/batch_leviathan_test.cpp)
+  target_include_directories(poly_batch_leviathan_test PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_batch_leviathan_test PRIVATE strata_poly_metal_kernels)
+  if(BUILD_TESTING)
+    add_test(NAME poly_batch_leviathan_test COMMAND poly_batch_leviathan_test)
+    set_tests_properties(poly_batch_leviathan_test PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
+  endif()
   add_executable(poly_gdn_l24_parta_parity poly_tests/gdn_l24_parta_parity.cpp)
   target_include_directories(poly_gdn_l24_parta_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
   target_compile_definitions(poly_gdn_l24_parta_parity PRIVATE

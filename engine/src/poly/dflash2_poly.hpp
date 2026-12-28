@@ -689,6 +689,16 @@ bool metal_df2_ring_cache_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_DF2_RING_CACHE (-1 = env default, 0 = off, 1 = on).
 void set_metal_df2_ring_cache_for_test(int mode) noexcept;
 
+/// Direct Metal dispatcher for `df2_select_batch_{bf16,q4}` with optional per-request Leviathan
+/// `draw_meta` (`[n_reqs * 8]` int32) / `out_q_ids` (`[n_reqs * nd * 16]` int32) / `out_q_p` (`[n_reqs * nd * 16]` float).
+/// When `draw_meta == nullptr`, dispatches the exact 7-resource greedy path (`has_draw_meta = 0`).
+void dispatch_df2_select_batch_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_meta,
+    int32_t* out_buf, int n_reqs, int64_t vocab_size, int rank, int nd,
+    float out_mult, float softcap, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
 /// Direct Metal dispatcher for `df2_select_mini_tree_batch_{bf16,q4}` (M in [4, 6], max_branch_nodes <= 2).
 void dispatch_df2_select_mini_tree_batch_test(
     bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,

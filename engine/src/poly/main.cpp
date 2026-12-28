@@ -10,6 +10,7 @@
 #include "batch_budget.hpp"
 #include "batch_df2_buckets.hpp"
 #include "batch_df2_policy.hpp"
+#include "batch_leviathan_ctx.hpp"
 #include "batch_step_policy.hpp"
 #include "bco_cold_split.hpp"
 #include "bco_fold_last.hpp"
@@ -7253,7 +7254,13 @@ int serve(Session& ss) {
         bool step_is_alt_probe = false;
         bool use_trees = false;
         bool step_needs_keep = false;
+        bool batch_lev_causal_budget = false;
+        strata::poly::BatchDFlash2DrawGuard batch_lev_guard;
+        std::vector<int> elig_of_lane;
     retry_step:
+        strata::poly::batch_dflash2_draw_context().clear();
+        elig_of_lane.clear();
+        batch_lev_causal_budget = false;
         batch_draft_ms = -1.0;
         bstep_ms = 0.0;
         bkeep_ms = 0.0;
@@ -7420,6 +7427,54 @@ int serve(Session& ss) {
                             elig_drafts.assign(n_elig * (size_t) max_d, -1);
                             elig_probs.assign(n_elig * (size_t) max_d, 0.f);
                             elig_cnt.assign(n_elig, 0);
+                            elig_of_lane.assign(n_act, -1);
+                            for (size_t k = 0; k < n_elig; ++k) elig_of_lane[draft_idx[k]] = (int) k;
+                            auto& bctx = strata::poly::batch_dflash2_draw_context();
+                            bctx.clear();
+                            if (ss.leviathan && !on_card && ss.draw_temp_scale > 0.f &&
+                                n_elig <= (size_t) strata::poly::BatchDFlash2DrawContext::kMaxReqs) {
+                                const auto is_slot_stoch = [&](const Slot& sl, float& dt_out) noexcept -> bool {
+                                    if (!(sl.s.temperature > 0.f) || (sl.grammar && sl.grammar->active()) ||
+                                        (sl.think_budget && sl.think_budget->needs_host_sampling())) {
+                                        dt_out = 0.0f;
+                                        return false;
+                                    }
+                                    const float dt = sl.s.temperature * ss.draw_temp_scale;
+                                    if (!std::isfinite(dt) || !(dt > 0.f)) {
+                                        dt_out = 0.0f;
+                                        return false;
+                                    }
+                                    dt_out = dt;
+                                    return true;
+                                };
+                                bool any_stoch = false;
+                                for (size_t k = 0; k < n_elig; ++k) {
+                                    float dt = 0.0f;
+                                    if (is_slot_stoch(slots[which[draft_idx[k]]], dt)) {
+                                        any_stoch = true;
+                                        break;
+                                    }
+                                }
+                                if (any_stoch) {
+                                    bctx.active = true;
+                                    bctx.n_reqs = (int) n_elig;
+                                    bctx.chunk_off = 0;
+                                    bctx.valid = false;
+                                    for (size_t k = 0; k < n_elig; ++k) {
+                                        Slot& sl = slots[which[draft_idx[k]]];
+                                        float dt = 0.0f;
+                                        if (is_slot_stoch(sl, dt)) {
+                                            bctx.draw_temp[k] = dt;
+                                            bctx.seed[k] = static_cast<uint64_t>(sl.rng());
+                                            bctx.counter[k] = static_cast<uint64_t>(sl.drafts_off);
+                                        } else {
+                                            bctx.draw_temp[k] = 0.0f;
+                                            bctx.seed[k] = 0;
+                                            bctx.counter[k] = 0;
+                                        }
+                                    }
+                                }
+                            }
                             const auto dt0 = Clock::now();
                             if (engine.draft_batch_blocks(draft_seqs.data(), draft_feed.data(), (int) n_elig,
                                                           elig_drafts.data(), elig_probs.data(), max_d, elig_cnt.data(),
@@ -7441,6 +7496,10 @@ int serve(Session& ss) {
                     }
                 }
 
+                const auto& bctx_post = strata::poly::batch_dflash2_draw_context();
+                const bool batch_lev_stoch_active = !use_trees && bctx_post.active && bctx_post.valid;
+                batch_lev_causal_budget = batch_lev_stoch_active && !strata::poly::leviathan_dcut_enabled();
+
                 bool have_adapt_plan = false;
                 int adapt_plan_total_rows = 0;
                 static const bool batch_df2_conf_cut_on = [] {
@@ -7449,7 +7508,7 @@ int serve(Session& ss) {
                 }();
                 const float batch_win_conf_cut = [&]() noexcept {
                     const bool force_max = Guesses::dcut_force_max();
-                    if (!batch_df2_conf_cut_on || force_max || use_trees) return 0.f;
+                    if (!batch_df2_conf_cut_on || force_max || use_trees || batch_lev_causal_budget) return 0.f;
                     const float engine_conf_cut = engine.effective_dflash2_conf_cut();
                     const float auto_conf_cut = !(engine_conf_cut > 0.f) ? engine.auto_dflash2_conf_cut() : 0.f;
                     return strata::poly::resolve_step_windows_df2_conf_cut(
@@ -7519,7 +7578,8 @@ int serve(Session& ss) {
                                 batch_probs.data() + i * (size_t) max_d, avail, batch_win_conf_cut);
                         }
                         lane_inputs[i] = strata::poly::LaneDraftInput{
-                            batch_probs.data() + i * (size_t) max_d,
+                            batch_lev_causal_budget ? strata::poly::kBatchLeviathanCausalProbs
+                                                    : (batch_probs.data() + i * (size_t) max_d),
                             avail,
                             rem_new,
                             rem_ctx,
@@ -7601,7 +7661,8 @@ int serve(Session& ss) {
                     have_adapt_plan = true;
                     adapt_plan_total_rows = plan.total_rows;
                 } else {
-                    const bool use_prob_cut = Guesses::dcut_enabled() && !Guesses::dcut_force_max();
+                    const bool use_prob_cut =
+                        !batch_lev_causal_budget && Guesses::dcut_enabled() && !Guesses::dcut_force_max();
                     slot_max_win.assign(n_act, 1);
                     for (size_t i = 0; i < n_act; ++i) {
                         Slot& sl = slots[which[i]];
@@ -7827,6 +7888,8 @@ int serve(Session& ss) {
             batch_acc_match.assign(which.size(), 0);
             batch_ended_early.assign(which.size(), 0u);
             if (use_trees) batch_paths.assign(which.size(), strata::poly::PolyCommitPath{});
+            // Capture the main thread's populated batch draw context pointer BEFORE dispatching worker threads.
+            const auto* bctx_ptr = &strata::poly::batch_dflash2_draw_context();
             std::exception_ptr pick_err;
             std::mutex pick_err_mu;
             engine.on_threads((int) which.size(), [&](int i) {
@@ -7904,6 +7967,7 @@ int serve(Session& ss) {
                         kept[si] = std::max(1, kept_n);
                         batch_paths[si] = path;
                     } else {
+                        const int ek = (si < elig_of_lane.size()) ? elig_of_lane[si] : -1;
                         for (int j = 0; j < cnt; ++j) {
                             sl.held.push_back(win_toks[(size_t) (off + j)]);
                             const bool has_draft = (j + 1 < cnt);
@@ -7913,8 +7977,20 @@ int serve(Session& ss) {
                             bool accepted = false;
                             if (lev) {
                                 const int32_t* mask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                const bool have_q = bctx_ptr && bctx_ptr->valid && ek >= 0 &&
+                                                    ek < bctx_ptr->n_reqs &&
+                                                    std::isfinite(bctx_ptr->draw_temp[ek]) &&
+                                                    bctx_ptr->draw_temp[ek] > 0.f &&
+                                                    j < bctx_ptr->stride_d;
+                                const size_t q_off =
+                                    have_q ? ((size_t(ek) * size_t(bctx_ptr->stride_d) + size_t(j)) *
+                                              size_t(bctx_ptr->top_k))
+                                           : 0u;
+                                const int32_t* q_ids = have_q ? (bctx_ptr->q_ids + q_off) : nullptr;
+                                const float* q_p = have_q ? (bctx_ptr->q_p + q_off) : nullptr;
+                                const int q_n = have_q ? bctx_ptr->top_k : 0;
                                 accepted = verify_leviathan_row(sp, engine, off + j, sl.s, sl.held, sl.rng, dtok,
-                                                                nullptr, nullptr, 0, t, mask);
+                                                                q_ids, q_p, q_n, t, mask);
                                 if (sl.grammar) sl.grammar->accept(t);
                                 if (sl.think_budget) sl.think_budget->observe(t);
                             } else {
@@ -8239,8 +8315,10 @@ int serve(Session& ss) {
                     const int sent = win_counts[i] - 1;
                     if (sent > 0 && batch_max_d > 0) {
                         const int eval_cap = batch_ended_early[i] ? batch_acc_match[i] : sent;
-                        batch_depth_cal.observe_lane(batch_probs.data() + i * (size_t) batch_max_d, sent,
-                                                     batch_acc_match[i], eval_cap);
+                        const float* obs_probs =
+                            batch_lev_causal_budget ? strata::poly::kBatchLeviathanCausalProbs
+                                                    : (batch_probs.data() + i * (size_t) batch_max_d);
+                        batch_depth_cal.observe_lane(obs_probs, sent, batch_acc_match[i], eval_cap);
                     }
                 }
             }
