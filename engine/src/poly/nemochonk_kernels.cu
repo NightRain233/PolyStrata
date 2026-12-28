@@ -1,5 +1,6 @@
 // src/poly/nemochonk_kernels.cu - strata-poly kernels for Mistral 5 Nano (NemoChonk 95B-A7B).
 #include "nemochonk_kernels.hpp"
+#include "poly_env.hpp"
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -2616,10 +2617,7 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
     const int cols_per_head = (v_dim + nw * 2 - 1) / (nw * 2);
     const unsigned blocks = (unsigned) (heads * cols_per_head);
 #if !defined(__HIPCC__)
-    static const bool gdp_f4_on = [] {
-        const char* v = std::getenv("STRATA_NEMO_GDP_F4");
-        return !(v && v[0] == '0');
-    }();
+    static const bool gdp_f4_on = env::env_flag_default("STRATA_NEMO_GDP_F4", true);
     const bool write_out = (out != nullptr && q_norm != nullptr);
     if (gdp_f4_on && rows >= 1 && !snap && dim == 128 && r == 3 &&
         (((uintptr_t) state | (uintptr_t) k_norm | (write_out ? (uintptr_t) q_norm : 0u)) & 15u) == 0u) {
@@ -2687,7 +2685,7 @@ void idx_score4(const float* q, const float* w, const uint16_t* keys, float* sco
     if (n_pool <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     static const bool idx_wmma = [] {
-        const char* v = std::getenv("STRATA_NEMO_IDX_WMMA");
+        const char* v = env::env_nonempty_str("STRATA_NEMO_IDX_WMMA");
         return v && v[0] == '1';
     }();
 #if defined(__HIPCC__)
@@ -2769,8 +2767,8 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
     const long long at = (long long) pos;
 #if !defined(__HIPCC__)
     static const int tc_mode = [] {
-        const char* v = std::getenv("STRATA_NEMO_ATTN_WMMA");
-        if (!v || !*v) return 1;
+        const char* v = env::env_nonempty_str("STRATA_NEMO_ATTN_WMMA");
+        if (!v) return 1;
         if (v[0] == '0') return 0;
         const int m = std::atoi(v);
         return m > 0 ? m : 1;
@@ -2816,7 +2814,7 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
 #if defined(__HIPCC__)
     // Opt-in RDNA4 WMMA prompt attention (one block a query row, 16 heads x 256 values, one KV head per tile).
     // The default remains the scalar path so existing answers stay bit-identical until this path is measured.
-    const char* wmma_env = std::getenv("STRATA_NEMO_ATTN_WMMA");
+    const char* wmma_env = env::env_nonempty_str("STRATA_NEMO_ATTN_WMMA");
     const bool wmma_on = wmma_env != nullptr && wmma_env[0] == '1';
     if (wmma_on && rows >= 64 && n_head == kAG && head_dim == kADim && nemo_wmma12_card() &&
         (k_codes == nullptr || (k_scales != nullptr && v_codes != nullptr && v_scales != nullptr))) {
@@ -2835,10 +2833,7 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
         return;
     }
 #endif
-    static const bool split_on = [] {
-        const char* v = std::getenv("STRATA_NEMO_ATTN_SPLIT");
-        return !(v && v[0] == '0');
-    }();
+    static const bool split_on = env::env_flag_default("STRATA_NEMO_ATTN_SPLIT", true);
     if (rows == 1 && head_dim == 256 && partial != nullptr && split_on) {
         const bool dense = dense_rows > 0;
         const int n_keys = dense ? (int) (pos + 1) : top_k;

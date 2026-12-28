@@ -13,6 +13,7 @@
 #include "dev.hpp"
 #include "xe.hpp"
 
+#include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -54,10 +55,7 @@ constexpr int kVAhead = 8;
 int g_vahead_force = -1;
 bool attn_v_ahead_host() {
     if (g_vahead_force >= 0) return g_vahead_force == 1;
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_ATTN_VAHEAD");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_SYCL_Q4_ATTN_VAHEAD", true);
     return on;
 }
 
@@ -498,7 +496,7 @@ void attend_batch(void* stream, const float* q, const uint16_t* keys, const uint
 int g_pattn_force = -1;   // q4_sycl_pattn_force(): the tests' choice over the environment
 bool pattn_on(void* stream) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_PATTN");
+        const char* v = env::env_nonempty_str("STRATA_SYCL_Q4_PATTN");
         return v && v[0] == '1';
     }();
     if (!(g_pattn_force >= 0 ? g_pattn_force != 0 : on)) return false;
@@ -798,7 +796,7 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
 int g_dec_tile_force = -1;
 bool dec_tile_on(void* stream) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_DEC_TILE");
+        const char* v = env::env_nonempty_str("STRATA_SYCL_Q4_DEC_TILE");
         return v && v[0] == '1';
     }();
     if (!(g_dec_tile_force >= 0 ? g_dec_tile_force != 0 : on)) return false;
@@ -936,7 +934,7 @@ int g_idx_batch_force = -1;
 bool idx_batch_on(int rows) {
     if (g_idx_batch_force >= 0) return g_idx_batch_force != 0;
     if (rows < 8) return false;
-    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_Q4_IDX_BATCH"); return !(e && e[0] == '0'); }();
+    static const bool on = env::env_flag_default("STRATA_SYCL_Q4_IDX_BATCH", true);
     return on;
 }
 }  // namespace
@@ -951,7 +949,7 @@ namespace {
 // without a card position.
 bool idx_xmx_on(int rows, const long long* at, void* stream) {
     static const bool env_on = [] {
-        const char* e = std::getenv("STRATA_SYCL_Q4_IDX_XMX");
+        const char* e = env::env_nonempty_str("STRATA_SYCL_Q4_IDX_XMX");
         return e && e[0] == '1';
     }();
     if (!env_on || rows < 64 || at) return false;

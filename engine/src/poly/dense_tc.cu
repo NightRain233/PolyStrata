@@ -4,6 +4,7 @@
 #include "cuda_hw_topo.hpp"
 #include "dense_tc.hpp"
 #include "dense_q8_requant.hpp"
+#include "poly_env.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -195,20 +196,14 @@ bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, f
                    int m, int n, int k, int ldc, float alpha, void* stream) {
     const float beta = 0.0f;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-    static const bool use_bf16_wmma = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_BF16_WMMA");
-        return !(v && v[0] == '0');
-    }();
+    static const bool use_bf16_wmma = env::env_flag_default("STRATA_POLY_HIP_BF16_WMMA", true);
     if (use_bf16_wmma &&
         hip_bf16_wmma_dense(w_bf16, x_bf16, y_f32, m, n, k, ldc, alpha, stream)) {
         return true;
     }
 #endif
 #if defined(STRATA_USE_HIP)
-    static const bool use_wmma = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_DENSE_WMMA");
-        return !(v && v[0] == '0');
-    }();
+    static const bool use_wmma = env::env_flag_default("STRATA_POLY_HIP_DENSE_WMMA", true);
     if (use_wmma && alpha == 1.0f && ldc == m &&
         strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_bf16(
             x_bf16, k, w_bf16, k, y_f32, n, m, k, ldc, 0.0f, stream)) {
@@ -281,22 +276,19 @@ DenseTc::~DenseTc() {
 }
 
 bool DenseTc::enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_DENSE_TC");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_POLY_DENSE_TC", true);
     return on;
 }
 
 bool DenseTc::q8_requant_enabled() noexcept {
     const int ov = g_q8_requant_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_DENSE_Q8_REQUANT");
-        if (!v || !*v) return -1;
+    static const int env_v = []() noexcept {
+        const char* v = env::env_nonempty_str("STRATA_POLY_DENSE_Q8_REQUANT");
+        if (!v) return -1;
         return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
-    if (env >= 0) return env != 0;
+    if (env_v >= 0) return env_v != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().dense_q8_requant;
@@ -312,8 +304,8 @@ void DenseTc::q8_requant_override(int mode) noexcept {
 int DenseTc::q8_requant_min_rows() noexcept {
     static const int v = [] {
         const int def = std::max(32, min_rows());
-        const char* s = std::getenv("STRATA_POLY_DENSE_Q8_REQUANT_MIN_N");
-        if (!s || !*s) return def;
+        const char* s = env::env_nonempty_str("STRATA_POLY_DENSE_Q8_REQUANT_MIN_N");
+        if (!s) return def;
         const int n = std::atoi(s);
         return n >= 32 ? n : def;
     }();
@@ -336,8 +328,8 @@ int DenseTc::effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept {
 
 int DenseTc::min_rows() noexcept {
     static const int v = [] {
-        const char* s = std::getenv("STRATA_POLY_DENSE_TC_MIN_N");
-        if (!s || !*s) return 128;
+        const char* s = env::env_nonempty_str("STRATA_POLY_DENSE_TC_MIN_N");
+        if (!s) return 128;
         const int n = std::atoi(s);
         return n >= 16 ? n : 128;
     }();

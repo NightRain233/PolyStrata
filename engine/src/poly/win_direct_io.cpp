@@ -1,5 +1,6 @@
 // src/poly/win_direct_io.cpp - see win_direct_io.hpp.
 #include "win_direct_io.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -121,8 +122,8 @@ void DirectIoReader::free_aligned(void* p) {
 }
 
 int win_direct_env_mode() noexcept {
-    const char* v = std::getenv("STRATA_POLY_WIN_DIRECT");
-    if (!v || !v[0]) return -1;
+    const char* v = env::env_nonempty_str("STRATA_POLY_WIN_DIRECT");
+    if (!v) return -1;
     if (v[0] == '0' || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
         std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) {
         return 0;

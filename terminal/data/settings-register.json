@@ -48176,40 +48176,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_BCO_FOLD_LAST",
-   "backends": [
-    "cuda-hip",
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/main.cpp",
-     "line": 320,
-     "backend": "cuda-hip",
-     "fn": "env_flag_truthy"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly-engine",
-   "note": "Default OFF (0); set =1 to fold the final token of the BCO lead and non-exact follower prompts into the layer-major Engine::read() pass and evaluate their batched LM-head logits once at the end of the last layer.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_BCO_FUSE_FIRST_STEP",
    "backends": [
     "cuda-hip",
@@ -49048,39 +49014,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "strata-poly: confidence threshold for 2-block DFlash2 chaining (default auto)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_COLD_EXPERT_PREFETCH",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 16401,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "761a2ab868",
-   "first_date": "2026-12-23",
-   "since": null,
-   "last_commit": "761a2ab868",
-   "last_date": "2026-12-23",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "1: opt-in whole-expert mmap prefetch (MADV_WILLNEED / F_RDADVISE) before CPU expert calls when no cold RAM pool is active (--cold-expert-prefetch; #717)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51525,86 +51458,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_DF2_BF16_F32",
-   "backends": [
-    "cuda-hip",
-    "sycl"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 5821,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/poly/dflash2.cpp",
-     "line": 2096,
-     "backend": "sycl",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d9eeb35111",
-   "first_date": "2026-12-03",
-   "since": null,
-   "last_commit": "30a9cd0fca",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "",
-   "note": "DFlash2 drafter BF16 F32 accumulation fallback toggle (internal research/tuning)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_DF2_BF16_TC",
-   "backends": [
-    "cuda-hip",
-    "sycl"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 5820,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/poly/dflash2.cpp",
-     "line": 2095,
-     "backend": "sycl",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d9eeb35111",
-   "first_date": "2026-12-03",
-   "since": null,
-   "last_commit": "30a9cd0fca",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "",
-   "note": "DFlash2 drafter BF16 Tensor Core GEMM toggle (internal research/tuning)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_DF2_CB_Q4",
    "backends": [
     "cuda-hip",
@@ -51889,46 +51742,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_DF2_GEMM4",
-   "backends": [
-    "cuda-hip",
-    "sycl"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 5832,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/poly/dflash2.cpp",
-     "line": 2107,
-     "backend": "sycl",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d9eeb35111",
-   "first_date": "2026-12-03",
-   "since": null,
-   "last_commit": "30a9cd0fca",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "",
-   "note": "DFlash2 drafter 4-row GEMM kernel path toggle (internal research/tuning)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_DF2_GEMM_TC",
    "backends": [
     "cuda-hip",
@@ -51965,46 +51778,6 @@
    "status": "research",
    "owner": "",
    "note": "DFlash2 drafter INT8 Tensor Core GEMM toggle (internal research/tuning)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_DF2_HEAD_IL",
-   "backends": [
-    "cuda-hip",
-    "sycl"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 5255,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/poly/dflash2.cpp",
-     "line": 1558,
-     "backend": "sycl",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d9eeb35111",
-   "first_date": "2026-12-03",
-   "since": null,
-   "last_commit": "30a9cd0fca",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "",
-   "note": "DFlash2 drafter LM head interleaving tuning knob (internal research/tuning)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52270,59 +52043,6 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back Programmatic Dependent Launch (PDL) for DFlash2 CUDA Graph kernels on CUDA sm_90+ (default ON on CUDA sm_90+, safe no-op on sm_89 and HIP; engine/src/poly/dflash2_poly.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_DF2_PRIO",
-   "backends": [
-    "cuda-hip",
-    "hip",
-    "sycl"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 6014,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 6023,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/poly/dflash2.cpp",
-     "line": 2289,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/poly/dflash2.cpp",
-     "line": 2298,
-     "backend": "sycl",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d9eeb35111",
-   "first_date": "2026-12-03",
-   "since": null,
-   "last_commit": "30a9cd0fca",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "",
-   "note": "DFlash2 drafter stream priority tuning knob (internal research/tuning)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54013,41 +53733,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_HIP_F16_MASK",
-   "backends": [
-    "hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
-     "line": 3046,
-     "backend": "hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "7",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:523"
-   ],
-   "first_commit": "6f7b0fde69",
-   "first_date": "2026-12-21",
-   "since": null,
-   "last_commit": "cb81d582df",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "hip/poly",
-   "note": "Bitmask selecting active RDNA3/3.5 HIP F16 WMMA paths (default 7 = dense Q8_0 + GR + MoE; bit 8 opts into F32/BF16 downcast).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_HIP_F16_WMMA",
    "backends": [
     "hip"
@@ -55051,39 +54736,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Set to 1 for independent Inkling 2 decode rows only. NVIDIA validation pending. Metal keeps deferred experts on the host.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_INSTANT_SAM15",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/main.cpp",
-     "line": 1981,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d95f6a037c",
-   "first_date": "2026-12-23",
-   "since": null,
-   "last_commit": "d95f6a037c",
-   "last_date": "2026-12-23",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Opt-in instant SAM M=15 burst during sampled decode (0=greedy only [default], 1=also allow when all routed experts are cached on non-pre-SM80 GPUs, 2=allow unconditionally for benchmarking).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58298,41 +57950,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1/0: toggle stochastic top-16 MTP drafting under --leviathan (same as --stochastic-mtp / --no-stochastic-mtp; default ON when --leviathan is active, 0 rolls back to one-hot MTP; engine/src/poly/main.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_STREAM_STAGE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 16228,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "1",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/DETAILS.md:2134"
-   ],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "[reviewed] =1: SSE2 streaming stores when experts are packed into the upload buffers during a prompt read; unset or 0 keeps the stock copies (engine/src/poly/engine.cpp:2886, docs/DETAILS.md:1971)",
    "retire_after": "",
    "retired_in": ""
   },

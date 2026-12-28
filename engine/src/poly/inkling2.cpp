@@ -2,6 +2,7 @@
 // inkling2 graph (src/models/inkling2.cpp and inkling2-loop.cpp).
 #include "inkling2.hpp"
 #include "dspark_q8.hpp"
+#include "poly_env.hpp"
 
 #include "runtime.hpp"
 #include "swa_ring_watermark.hpp"
@@ -236,21 +237,18 @@ void Inkling2::load_geometry() {
     lane_slots_ = true;
     independent_rows_ = true;
 #if defined(STRATA_GPU_METAL)
-    const char* multi = std::getenv("STRATA_POLY_INKLING_BELL_MULTI");
-    inkling_bell_multi_ = multi && multi[0] == '1' && multi[1] == '\0';
-    const char* generic = std::getenv("STRATA_POLY_BELL_MULTI");
-    if (generic && generic[0] == '0') inkling_bell_multi_ = false;
+    inkling_bell_multi_ = env::env_flag_default("STRATA_POLY_INKLING_BELL_MULTI", false, env::BoolParse::ExactOne);
+    if (!env::env_flag_default("STRATA_POLY_BELL_MULTI", true)) inkling_bell_multi_ = false;
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    const char* multi = std::getenv("STRATA_POLY_INKLING_BELL_MULTI");
-    inkling_bell_multi_ = multi && multi[0] == '1' && multi[1] == '\0';
+    inkling_bell_multi_ = env::env_flag_default("STRATA_POLY_INKLING_BELL_MULTI", false, env::BoolParse::ExactOne);
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies (kernel_tables_).  The same tables reach the same buffers, so the results are the same.  Measured on
     // CUDA only; STRATA_INK_KERNEL_TABLES=0 turns it off.
     {
-        const char* v = std::getenv("STRATA_INK_KERNEL_TABLES");
-        kernel_tables_ = !(v && std::string(v) == "0");
+        const char* v = env::env_str("STRATA_INK_KERNEL_TABLES");
+        kernel_tables_ = !(v && std::strcmp(v, "0") == 0);
     }
 #endif
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
@@ -266,9 +264,9 @@ void Inkling2::load_geometry() {
                                  : 0;
     if (attn_type_) guess_type_ = attn_type_;
     ctrl_bf16_ = opt_.loop_bf16;
-    if (const char* v = std::getenv("STRATA_INK_LOOP_BF16"); v && *v) ctrl_bf16_ = std::atoi(v) != 0;
+    if (const char* v = env::env_nonempty_str("STRATA_INK_LOOP_BF16")) ctrl_bf16_ = std::atoi(v) != 0;
     loopcd_hidden_ = opt_.loopcd_hidden;
-    if (const char* v = std::getenv("STRATA_INK_LOOPCD_HIDDEN"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_INK_LOOPCD_HIDDEN")) {
         char* end = nullptr;
         const float x = std::strtof(v, &end);
         if (end == v || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f)
@@ -282,7 +280,7 @@ void Inkling2::load_geometry() {
         std::fprintf(stderr, "strata-poly: LoopCD-Hidden active (omega=%.4f, passes=%d)\n", loopcd_hidden_, n_pass_);
     }
     if (opt_.defer_rank >= 0) {
-        if (const char* v = std::getenv("STRATA_DEFER_SCOPE"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_DEFER_SCOPE")) {
             const std::string s(v);
             if (s == "same_pass" || s == "auto") defer_scope_ = DeferScope::kSamePass;
             else if (s == "block") defer_scope_ = DeferScope::kBlock;
@@ -291,7 +289,7 @@ void Inkling2::load_geometry() {
             else if (s == "all") defer_scope_ = DeferScope::kAll;
             else throw std::runtime_error("invalid STRATA_DEFER_SCOPE (expected same_pass, block, post, no_loop, or all): " + s);
         }
-        if (const char* v = std::getenv("STRATA_DEFER_INJECT"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_DEFER_INJECT")) {
             const std::string s(v);
             if (s == "exact" || s == "auto") defer_inject_fo_ = false;
             else if (s == "fo" || s == "naive") defer_inject_fo_ = true;
@@ -306,15 +304,15 @@ void Inkling2::load_geometry() {
     // it cost more KL a matrix than those types do.  Unset or =fp16: the FP16 kernel, as before.  Other models never
     // ask, so their IQ1_S products stay on the FP16 kernel.
     {
-        const char* v = std::getenv("STRATA_PREFILL_IQ1S");
-        kernels::gemm_iq_i8_allow(19, v && std::string(v) == "int8");
+        const char* v = env::env_str("STRATA_PREFILL_IQ1S");
+        kernels::gemm_iq_i8_allow(19, v && std::strcmp(v, "int8") == 0);
     }
     // MXFP4 (UD-Q2_K_XL's down in one layer) on the int8 prompt kernel, as the file's other types already are on
     // Ampere and newer (i8_mma.cuh: activations int8 a 32 values); STRATA_PREFILL_MXFP4=fp16 keeps it on the FP16
     // kernel.  Other models never ask, so their MXFP4 products stay on the FP16 kernel.
     {
-        const char* v = std::getenv("STRATA_PREFILL_MXFP4");
-        kernels::gemm_iq_i8_allow(39, !(v && std::string(v) == "fp16"));
+        const char* v = env::env_str("STRATA_PREFILL_MXFP4");
+        kernels::gemm_iq_i8_allow(39, !(v && std::strcmp(v, "fp16") == 0));
     }
     // Q2_0 matrices whose rows are whole 64-value blocks but not whole stages of 256 (UD-Q2_K_XL's down in 12 layers,
     // rows of 1,152) on the int8 prompt kernel, as the type already is in rows of whole 256s and as the file's other
@@ -350,7 +348,7 @@ void Inkling2::load_geometry() {
     // STRATA_KV_INT8=1 (the name of Kolibri's opt-in and of our first engine's), with --kv q8_0: a decoded token (a
     // call of one row, or a window's guesses; never a prompt's rows) of a full layer that reads 32,768 keys or more
     // takes its scores by __dp4a, its queries quantized to Q8_0 codes too (InkAttn::int8_dot).  Opt-in: other bits.
-    if (const char* e = std::getenv("STRATA_KV_INT8"); e && std::atoi(e) != 0) {
+    if (const char* e = env::env_nonempty_str("STRATA_KV_INT8"); e && std::atoi(e) != 0) {
         int8_dot_ = kvq8_;
         std::fprintf(stderr, "strata-poly: STRATA_KV_INT8: %s\n",
                      int8_dot_ ? "scores of tokens past 32K keys by __dp4a on the q8_0 cache"
@@ -683,8 +681,8 @@ std::vector<uint8_t> repack_sf4_to_nvfp4(const uint8_t* q, const uint8_t* s, uin
 }
 
 bool ds2_quant_bf16_to_q8() {
-    const char* v = std::getenv("STRATA_DS2_QUANT");
-    if (!v || !*v) return true;
+    const char* v = env::env_nonempty_str("STRATA_DS2_QUANT");
+    if (!v) return true;
     return std::strcmp(v, "bf16") != 0 && std::strcmp(v, "BF16") != 0 && std::strcmp(v, "0") != 0 &&
            std::strcmp(v, "none") != 0;
 }
@@ -1042,7 +1040,7 @@ void Inkling2::ds_load2() {
     h_ds_row_ = (float*) hmalloc(E * 4, "pinned memory");
     h_ds_at_ = (long long*) hmalloc((2 * kDsRows + 1) * sizeof(long long), "pinned memory");
     // Optional 32K (or custom) vocabulary shortlist (binary array of uint32_t token IDs) for fast screened top-k.
-    if (const char* sl_path = std::getenv("STRATA_DS2_SHORTLIST"); sl_path && *sl_path) {
+    if (const char* sl_path = env::env_nonempty_str("STRATA_DS2_SHORTLIST")) {
         std::ifstream sf(sl_path, std::ios::binary | std::ios::ate);
         if (!sf) throw std::runtime_error(std::string(sl_path) + ": cannot open DFlash2 shortlist");
         const size_t sz = (size_t) sf.tellg();
@@ -1059,14 +1057,12 @@ void Inkling2::ds_load2() {
     {   // The screened head: 2-bit copies of the output matrix (Q8_0, Q4_K, or Q5_K [vocabulary][2304]) score every
         // token (or shortlist) once for all the block's rows, then the best rows are scored exactly
         // (ds2_screen_topk()).  STRATA_DS2_SCREEN=0 turns it off, =1 forces it on.
-        const char* env = std::getenv("STRATA_DS2_SCREEN");
-        const bool env_set = env && *env;
 #if defined(STRATA_GPU_METAL)
         const bool def_on = !is_metal_small_ram() || ds2_short_n_ > 0;
 #else
         const bool def_on = every_expert_fits() || ds2_short_n_ > 0;
 #endif
-        const bool want = env_set ? env[0] != '0' : def_on;
+        const bool want = env::env_flag_default("STRATA_DS2_SCREEN", def_on);
         const bool head_ok = output_.type == 8u || output_.type == 12u || output_.type == 13u;
         ds2_screen_ = want && head_ok && n_embd_ == 2304;
         if (ds2_screen_) {
@@ -1081,10 +1077,10 @@ void Inkling2::ds_load2() {
 
 void Inkling2::ds_load_single_sync() {
     if (!ds2_) return;   // single-sync GPU accept+propose targets DFlash2's stateless selector
-    const char* env = std::getenv("STRATA_SINGLE_SYNC");
-    if (env && env[0] == '0') return;
+    const char* env_v = env::env_nonempty_str("STRATA_SINGLE_SYNC");
+    if (env_v && env_v[0] == '0') return;
 #if defined(STRATA_GPU_METAL)
-    if ((!env || !*env) && is_metal_small_ram()) return;
+    if (!env_v && is_metal_small_ram()) return;
 #endif
     if (next_ || !tok_embd_ || tok_row_ == 0) return;
     const bool type_ok = tok_type_ == kTypeF32 || tok_type_ == 1u || tok_type_ == kTypeBF16 ||
@@ -1107,7 +1103,7 @@ int Inkling2::draft_block_cap() const {
 #else
     int cap = ds_block_;
 #endif
-    if (const char* ev = std::getenv("STRATA_DS_CAP"); ev && *ev) {
+    if (const char* ev = env::env_nonempty_str("STRATA_DS_CAP")) {
         const int v = std::atoi(ev);
         if (v >= 2 && v <= ds_block_) cap = v;
     }
@@ -1766,7 +1762,7 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
         lin(ds_wf_, ds_frc_, ds_ctxf_, 1);
     }
 #else
-    static const bool ds_fuse = !std::getenv("STRATA_DS_FUSE") || std::getenv("STRATA_DS_FUSE")[0] != '0';
+    static const bool ds_fuse = env::env_flag_default("STRATA_DS_FUSE", true);
     const bool ds_fuse_ok = ds_fuse && !ds_.empty() && sum_threads(n_embd_) == 1024 && n_embd_ % 32 == 0;
     if (ds_fuse_ok) {
         kernels::native_add_rms_norm_q8_1(ds_x_, nullptr, ds_[0].attn_norm, ds_h_, ds_yq_, n_embd_, nb, ds_eps_,
@@ -2468,10 +2464,7 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // one launch of several types: 1..8 tokens on CUDA (HIP keeps its launches)
-    static const bool mixed_on = [] {
-        const char* v = std::getenv("STRATA_INK_PROJECT_MIXED");
-        return v == nullptr || v[0] != '0';
-    }();
+    static const bool mixed_on = env::env_flag_default("STRATA_INK_PROJECT_MIXED", true);
     const bool mixed = (n >= 1 && n <= 8) && mixed_on;
 #else
     constexpr bool mixed = false;
@@ -3764,8 +3757,8 @@ void Inkling2::tail_rows(int il, int n) {
 
 int Inkling2::swap_half() const {
     static const int half = [] {
-        const char* v = std::getenv("STRATA_SWAP_HALF");
-        if (!v || !v[0]) return 32;
+        const char* v = env::env_nonempty_str("STRATA_SWAP_HALF");
+        if (!v) return 32;
         const int n = std::atoi(v);
         if (n < 1 || n > 65536) {
             std::fprintf(stderr, "strata-poly: STRATA_SWAP_HALF=%s is not 1 to 65536 tokens: the default, 32\n", v);
@@ -3934,7 +3927,7 @@ void Inkling2::output_rows(int first, int rows, float* h) {
 const void* Inkling2::output_rows_q8(int first, int rows, float* h, void* xq_out) {
 #if defined(STRATA_GPU_METAL)
     static const bool fused_out = [] {
-        const char* v = std::getenv("STRATA_METAL_FUSED_OUT_HEAD");
+        const char* v = env::env_str("STRATA_METAL_FUSED_OUT_HEAD");
         return !(v && std::strcmp(v, "0") == 0);
     }();
     if (fused_out && opt_.metal_optimize && rows == 1 && xq_out && (n_embd_ % 32) == 0 && n_embd_ <= 4096 &&

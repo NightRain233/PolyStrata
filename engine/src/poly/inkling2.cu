@@ -7,6 +7,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
 #include "inkling2_kernels.hpp"
+#include "poly_env.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -801,8 +802,7 @@ bool fast_ctrl_on() {
     return false;   // CUDA only: not measured on AMD cards yet
 #else
     if (g_fast_ctrl < 0) {
-        const char* v = std::getenv("STRATA_INK_FAST_CTRL");
-        g_fast_ctrl = v != nullptr && v[0] == '1';
+        g_fast_ctrl = env::env_flag_default("STRATA_INK_FAST_CTRL", false, env::BoolParse::OneFirst) ? 1 : 0;
     }
     return g_fast_ctrl == 1;
 #endif
@@ -3981,10 +3981,7 @@ bool ink_ctrl_down(const float* const* cur, const float* const* msg, const void*
         default: launch_pdl(ink_ctrl_down_rows_kernel<W, 8>, g, b, 0, cs(stream), d, n_embd, rank); return;
         }
     };
-    static const bool down_rows_on = [] {
-        const char* v = std::getenv("STRATA_INK_DOWN_ROWS");
-        return v == nullptr || v[0] != '0';
-    }();
+    static const bool down_rows_on = env::env_flag_default("STRATA_INK_DOWN_ROWS", true);
     if (rows >= 2 && rows <= 8 && down_rows_on) {
         if (bf16) launch_down_rows(uint16_t{});
         else launch_down_rows(float{});
@@ -4574,8 +4571,7 @@ static auto score_kernel(const InkAttn& a) { return a.dim == 128 ? score_kernel_
 constexpr int kScoreFill = 2;
 static int score_steps(int rows, int nk_max) {
     static const int forced = [] {
-        const char* v = std::getenv("STRATA_INK_SCORE_STEPS");
-        const int n = v ? std::atoi(v) : 0;
+        const int n = env::env_int_atoi_clamped("STRATA_INK_SCORE_STEPS", 0, INT_MIN, INT_MAX);
         return n == 1 || n == 2 || n == 4 || n == 8 ? n : 0;
     }();
     if (forced) return forced;
@@ -4625,10 +4621,7 @@ static void attend(const InkAttn& a, const InkAttnRows* rows, void* stream) {
     for (int t0 = 0; t0 < a.rows; t0 += chunk) {
         const int m = std::min(chunk, a.rows - t0);
 #if !defined(__HIPCC__)
-        static const bool attn_win_on = [] {
-            const char* v = std::getenv("STRATA_INK_ATTN_WIN");
-            return v == nullptr || v[0] != '0';
-        }();
+        static const bool attn_win_on = env::env_flag_default("STRATA_INK_ATTN_WIN", true);
         const bool win_full = !rows && a.hot_cap == 0 && m >= 2 && m <= 8 && a.window == 0 && a.ring == 0 && attn_win_on;
         const bool score_win = win_full && !(a.kvq8 && a.int8_dot && nk_max >= kInt8From);
 #else
@@ -4702,10 +4695,7 @@ static void attend(const InkAttn& a, const InkAttnRows* rows, void* stream) {
 // upstream's accuracy check (3 prompts of 302 to 8,192 tokens, 64 tokens, 3 files) ink_mma75_kernel's most likely
 // token is ink_flash75_kernel's greedy answer at 98.3% of the steps and attend_batch()'s at 98.4%.
 static bool flash75(const InkAttn& a, int per, void* stream) {
-    static const bool mma = [] {
-        const char* v = std::getenv("STRATA_INK_MMA75");
-        return !(v && v[0] == '0');
-    }();
+    static const bool mma = env::env_flag_default("STRATA_INK_MMA75", true);
     if (mma) {
         const auto launch = [&](auto kernel, int g) {
             kernel<<<dim3(grid((size_t) a.rows, mma75_tokens(g)), a.n_kv), kMma75Warps * 32, 0, cs(stream)>>>(a);
@@ -4773,10 +4763,7 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
     // RDNA4's matrix cores (ink_wmma_kernel): fp16 caches, Inkling 2 Mini's heads (128 values, 3 on a key head, 16
     // relative values), positions on the host, no q8 output and no Q8_0 cache (PR 214's rows go to attend_batch()).  Elsewhere, or with STRATA_INK_FLASH=0, attend_batch()'s path.
     if (a.rows <= 0) return true;
-    static const bool off = [] {
-        const char* v = std::getenv("STRATA_INK_FLASH");
-        return v && v[0] == '0';
-    }();
+    static const bool off = !env::env_flag_default("STRATA_INK_FLASH", true);
     if (off || a.kv8 || a.kvq8 || a.kvq4 || a.dim != kWmDim || a.n_rel != kWmRel || a.n_kv < 1 || a.n_head != kWmPer * a.n_kv || a.at || a.q8 ||
         !ink_wmma_card())
         return false;
@@ -4830,8 +4817,7 @@ bool flash_lean() {   // ink_flash_kernel's LEAN on sm_80 (A100 class) only: the
 
 bool flash_fast() {   // STRATA_FAST_ATTN=1: ink_fast_kernel for full layers (opt-in, other bits)
     static const bool fast = [] {
-        const char* v = std::getenv("STRATA_FAST_ATTN");
-        const bool on = v && v[0] == '1';
+        const bool on = env::env_flag_default("STRATA_FAST_ATTN", false, env::BoolParse::OneFirst);
         if (on) std::fprintf(stderr, "strata: STRATA_FAST_ATTN=1: Inkling 2's full layers read prompts on ink_fast_kernel (other bits)\n");
         return on;
     }();
@@ -4840,10 +4826,7 @@ bool flash_fast() {   // STRATA_FAST_ATTN=1: ink_fast_kernel for full layers (op
 
 // the query heads on a key head when ink_attend_batch() takes the call at all, else 0
 int flash_per(const InkAttn& a) {
-    static const bool off = [] {   // STRATA_INK_FLASH=0: attend_batch()'s path
-        const char* v = std::getenv("STRATA_INK_FLASH");
-        return v && v[0] == '0';
-    }();
+    static const bool off = !env::env_flag_default("STRATA_INK_FLASH", true);
     const int per = a.n_kv > 0 && a.n_head % a.n_kv == 0 ? a.n_head / a.n_kv : 0;
     if (off || a.dim != 128 || a.n_rel != kFlashRel || per < 1 || per > kMaxPer || a.at || a.q8) return 0;
     return per;
@@ -4900,8 +4883,7 @@ int flash_sms() {
 // multiprocessors (a third wave of 64 nearly empty), 88 to 127 and 176 to 199, and keep 64 elsewhere.
 int flash_pick(const InkAttn& a, int per) {
     static const int fixed = [] {
-        const char* v = std::getenv("STRATA_INK_FLASH_TOKENS");
-        const int t = v ? std::atoi(v) : 0;
+        const int t = env::env_int_atoi_clamped("STRATA_INK_FLASH_TOKENS", 0, INT_MIN, INT_MAX);
         return t == 64 || t == 48 || t == 32 ? t : 0;
     }();
     if (fixed) return fixed;
@@ -5060,9 +5042,9 @@ bool ink_kv8_ok() {
     return false;
 #else
     static const bool ok = [] {
-        const char* v = std::getenv("STRATA_INK_FLASH");
         cudaFuncAttributes f{};
-        return !(v && v[0] == '0') && cudaFuncGetAttributes(&f, ink_flash_kernel<1, false>) == cudaSuccess && f.ptxVersion >= 80;
+        return env::env_flag_default("STRATA_INK_FLASH", true) &&
+               cudaFuncGetAttributes(&f, ink_flash_kernel<1, false>) == cudaSuccess && f.ptxVersion >= 80;
     }();
     return ok;
 #endif

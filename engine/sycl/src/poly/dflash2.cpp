@@ -21,6 +21,7 @@
 #include "dflash2_kernels.hpp"
 #include "draft_head_q4.hpp"
 #include "draft_head_screen.hpp"
+#include "poly_env.hpp"
 #include "poly_pdl.hpp"
 #include "wide_mmvq.hpp"
 
@@ -882,7 +883,6 @@ struct DFlash2Drafter::Impl {
     bool gemm_tc = false;
     bool xmx_i8 = false;     // SYCL: int8 dpas for gemm_tc / gemm_batch_tc (the CUDA build: sm80)
     bool batch_tc = true;    // SYCL: STRATA_POLY_DF2_BATCH_TC=0 keeps gemm_batch_tc off
-    bool bf16_f32 = false;
     bool fork_default = true;
     bool pdl_on = false;       ///< opt-in STRATA_POLY_DF2_PDL=1: programmatic dependent launch inside DF2 graphs (sm_90+)
     bool fused_topk = false;   ///< opt-in STRATA_POLY_DF2_FUSED_TOPK=1: fused Q4_0 draft head GEMV + per-CTA top-16
@@ -1156,14 +1156,6 @@ struct DFlash2Drafter::Impl {
                 }
                 return;
             }
-#if !defined(__HIPCC__) && !defined(STRATA_GPU_SYCL)
-            if (sm80 && !bf16_f32 && (n_in % 64 == 0) && (total_rows % 16 == 0)) {
-                poly_launch_pdl(gemm_bf16_tc_kernel, dim3((unsigned) (total_rows / 16)), dim3(128), 0, st, segs, f32_in,
-                                n_in, ncols);
-                check_kernel("gemm_bf16_tc");
-                return;
-            }
-#endif
             if (total_rows <= 1024) {
                 constexpr int W = 4, R = 1;
                 const int blocks = ((total_rows + R - 1) / R + W - 1) / W;
@@ -1554,25 +1546,15 @@ struct DFlash2Drafter::Impl {
                                   (int) n_dvocab, ndraft, st);
                     } else {
                         kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                        static const int il_env = [] {
-                            const char* e = std::getenv("STRATA_POLY_DF2_HEAD_IL");
-                            if (!e || !*e) return -1;
-                            return e[0] == '0' ? 0 : 1;
-                        }();
-                        // Measured on RTX 4090 D: direct native_mmvq is ~30-34 us faster than native_mmvq_il on Q6_K (type 14).
-                        const bool il_on = (il_env >= 0) ? (il_env != 0) : (head_type != 14u);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-                        static const bool head_mma_on = [] {
-                            const char* e = std::getenv("STRATA_POLY_DF2_HEAD_MMA");
-                            return !(e && e[0] == '0');
-                        }();
+                        static const bool head_mma_on = env::env_flag_default("STRATA_POLY_DF2_HEAD_MMA", true);
                         if (head_mma_on && wide_mmvq::enabled() &&
                             wide_mmvq::run((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st)) {
                             // Fast INT8 TC MMA Q6_K/Q5_K/Q4_K/Q8_0 draft head (~2.1x faster than native_mmvq at ndraft=7)
                         } else
 #endif
 #if !defined(STRATA_GPU_SYCL)
-                        if (il_on && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
+                        if (head_type != 14u && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
                             kernels::native_q8_1_interleave(xq_head, xil_head, N, ndraft, st);
                             kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N, (int) n_dvocab,
                                                     ndraft, st);
@@ -1961,7 +1943,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 #else
         wq = WeightQuant::kQ8_0;
 #endif
-        if (const char* e = std::getenv("STRATA_POLY_DF2_QUANT"); e && *e) {
+        if (const char* e = env::env_nonempty_str("STRATA_POLY_DF2_QUANT")) {
             if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "BF16") == 0) wq = WeightQuant::kBF16;
             else if (std::strcmp(e, "q8_0") == 0 || std::strcmp(e, "Q8_0") == 0 || std::strcmp(e, "q8") == 0)
                 wq = WeightQuant::kQ8_0;
@@ -1975,7 +1957,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 #else
     impl_->cb_q4 = opts.codebook_q4;
 #endif
-    if (const char* e = std::getenv("STRATA_POLY_DF2_CB_Q4"); e && *e) impl_->cb_q4 = (e[0] == '1');
+    impl_->cb_q4 = env::env_flag_default("STRATA_POLY_DF2_CB_Q4", impl_->cb_q4, env::BoolParse::OneFirst);
     impl_->head_q4 = opts.head_q4;
     impl_->head_screen = !impl_->head_q4 && (opts.head_screen || draft_head_screen_enabled());
 
@@ -2071,7 +2053,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     impl_->sm80 = cuda_sm80_or_newer(device);
 #if defined(__HIP_PLATFORM_AMD__)
     impl_->hip_wmma = hip_is_gfx11_wmma(device);
-    if (const char* e = std::getenv("STRATA_DFLASH_WMMA"); e && e[0] == '0') impl_->hip_wmma = false;
+    if (!env::env_flag_default("STRATA_DFLASH_WMMA", true)) impl_->hip_wmma = false;
     impl_->hip_rdna34 = hip_is_rdna34(device);
     impl_->fork_default = false;
 #else
@@ -2080,46 +2062,39 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 #else
     impl_->attn_tc = impl_->sm80;
 #endif
-    if (const char* e = std::getenv("STRATA_POLY_DF2_ATTN_TC"); e && e[0] == '0') impl_->attn_tc = false;
+    if (!env::env_flag_default("STRATA_POLY_DF2_ATTN_TC", true)) impl_->attn_tc = false;
     impl_->kv_bf16 = impl_->attn_tc;
-    if (const char* e = std::getenv("STRATA_POLY_DF2_KV_BF16"); e && e[0] == '0') impl_->kv_bf16 = false;
+    if (!env::env_flag_default("STRATA_POLY_DF2_KV_BF16", true)) impl_->kv_bf16 = false;
 #if defined(STRATA_GPU_SYCL)
     impl_->xmx_i8 = df2k::xmx_s8(nullptr);
-    if (const char* e = std::getenv("STRATA_POLY_DF2_BATCH_TC"); e && e[0] == '0') impl_->batch_tc = false;
+    if (!env::env_flag_default("STRATA_POLY_DF2_BATCH_TC", true)) impl_->batch_tc = false;
     impl_->gemm_tc = impl_->xmx_i8;
 #else
     impl_->gemm_tc = impl_->sm80;
 #endif
-    if (const char* e = std::getenv("STRATA_POLY_DF2_GEMM_TC"); e && *e) impl_->gemm_tc = (e[0] != '0');
-    impl_->bf16_f32 = true;   // measured 20% faster than BF16 TC on ncols<=8 AND exact FP32 inputs (cos=1.000000)
-    if (const char* e = std::getenv("STRATA_POLY_DF2_BF16_TC"); e && e[0] == '1') impl_->bf16_f32 = false;
-    if (const char* e = std::getenv("STRATA_POLY_DF2_BF16_F32"); e && *e) impl_->bf16_f32 = (e[0] != '0');
+    impl_->gemm_tc = env::env_flag_default("STRATA_POLY_DF2_GEMM_TC", impl_->gemm_tc);
     impl_->fork_default = true;
 #endif
-    if (const char* e = std::getenv("STRATA_POLY_DF2_FORK"); e && *e) impl_->fork_default = (e[0] == '1');
-    if (const char* e = std::getenv("STRATA_DF2_GEMM"); e && *e) {
+    impl_->fork_default = env::env_flag_default("STRATA_POLY_DF2_FORK", impl_->fork_default, env::BoolParse::OneFirst);
+    if (const char* e = env::env_nonempty_str("STRATA_DF2_GEMM")) {
         const int v = std::atoi(e);
         if (v > 0) {
             impl_->q4_variant = v;
             impl_->q8_tune = v;
         }
     }
-    if (const char* e = std::getenv("STRATA_POLY_DF2_GEMM4"); e && *e) impl_->q4_variant = std::atoi(e);
     {
-        const char* e = std::getenv("STRATA_POLY_DF2_PDL");
 #if !defined(__HIP_PLATFORM_AMD__)
-        impl_->pdl_on = !(e && e[0] == '0');
+        impl_->pdl_on = env::env_flag_default("STRATA_POLY_DF2_PDL", true);
 #else
         impl_->pdl_on = false;
-        (void) e;
 #endif
     }
     {
-        const char* e = std::getenv("STRATA_POLY_DF2_FUSED_TOPK");
 #if !defined(__HIP_PLATFORM_AMD__)
-        impl_->fused_topk = !(e && e[0] == '0');
+        impl_->fused_topk = env::env_flag_default("STRATA_POLY_DF2_FUSED_TOPK", true);
 #else
-        impl_->fused_topk = (e && e[0] == '1');
+        impl_->fused_topk = env::env_flag_default("STRATA_POLY_DF2_FUSED_TOPK", false, env::BoolParse::OneFirst);
 #endif
     }
     impl_->sm_count = 0;
@@ -2283,25 +2258,16 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     }
 
     // 5. Create streams & events
-    int prio_lo = 0, prio_hi = 0;
 #if defined(STRATA_USE_HIP)
-    const bool hi_prio = [] {
-        const char* e = std::getenv("STRATA_POLY_DF2_PRIO");
-        return e && e[0] == '1';
-    }();
-    if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (hipStreamCreateWithPriority(&impl_->cs, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        hipStreamCreateWithPriority(&impl_->cs2, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        hipStreamCreateWithPriority(&impl_->early, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+    if (hipStreamCreateWithPriority(&impl_->cs, hipStreamNonBlocking, 0) != cudaSuccess ||
+        hipStreamCreateWithPriority(&impl_->cs2, hipStreamNonBlocking, 0) != cudaSuccess ||
+        hipStreamCreateWithPriority(&impl_->early, hipStreamNonBlocking, 0) != cudaSuccess) {
 #else
-    const bool hi_prio = [] {
-        const char* e = std::getenv("STRATA_POLY_DF2_PRIO");
-        return !(e && e[0] == '0');
-    }();
+    int prio_lo = 0, prio_hi = 0;
     cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (cudaStreamCreateWithPriority(&impl_->cs, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&impl_->cs2, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&impl_->early, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&impl_->cs, cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&impl_->cs2, cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&impl_->early, cudaStreamNonBlocking, prio_hi) != cudaSuccess) {
 #endif
         err = "dflash2_poly: failed creating streams";
         impl_->release_all();
@@ -2319,12 +2285,12 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         impl_->release_all();
         return false;
     }
-    if (const char* e = std::getenv("STRATA_POLY_DF2_TIMING"); e && e[0] == '1') {
+    if (env::env_flag_default("STRATA_POLY_DF2_TIMING", false, env::BoolParse::OneFirst)) {
         impl_->timing = true;
         cudaEventCreate(&impl_->ev_a);
         cudaEventCreate(&impl_->ev_b);
     }
-    if (const char* e = std::getenv("STRATA_POLY_DF2_HEAD_TIMING"); e && e[0] == '1') {
+    if (env::env_flag_default("STRATA_POLY_DF2_HEAD_TIMING", false, env::BoolParse::OneFirst)) {
         impl_->head_timing = true;
         impl_->graphs_on = false;   // stream-level events measure exact LM head stage duration
         cudaEventCreate(&impl_->ev_head_a);

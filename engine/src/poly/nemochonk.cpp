@@ -3,6 +3,7 @@
 
 #include "basinkv_paged.hpp"
 #include "cpu_experts.hpp"
+#include "poly_env.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "vram_physical.hpp"
@@ -70,10 +71,8 @@ struct NemoProfile {
     double acc[32] = {};
     int frames = 0;
     NemoProfile() {
-        const char* v = std::getenv("STRATA_NEMO_PROFILE");
-        if (v && *v) mode = std::atoi(v);
-        const char* e = std::getenv("STRATA_NEMO_PROFILE_EVERY");
-        if (e && *e) every = std::max(16, std::atoi(e));
+        mode = env::env_int_atoi_clamped("STRATA_NEMO_PROFILE", 0, INT_MIN, INT_MAX);
+        every = env::env_int_atoi_clamped("STRATA_NEMO_PROFILE_EVERY", 16, 16, INT_MAX);
     }
 };
 NemoProfile& nprof() {
@@ -124,10 +123,7 @@ constexpr int kHc = 3;
 
 /// Optional WDDM / GPU command buffer flush (opt-in STRATA_NEMO_FLUSH=1; default OFF after RTX 5060 ablation).
 inline void flush_gpu_queue(void* stream) noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_NEMO_FLUSH");
-        return v && v[0] == '1';
-    }();
+    static const bool on = env::env_flag_default("STRATA_NEMO_FLUSH", false, env::BoolParse::OneFirst);
     if (on) (void) cudaStreamQuery((cudaStream_t) stream);
 }
 
@@ -143,10 +139,7 @@ struct DecodeMat {
     float* y;
 };
 bool decode_q8_many(int n_in, int ncols, const DecodeMat* mats, int count, const void* xq, void* stream) {
-    static const bool mixed_on = [] {
-        const char* v = std::getenv("STRATA_NEMO_MIXED");
-        return !(v && v[0] == '0');
-    }();
+    static const bool mixed_on = env::env_flag_default("STRATA_NEMO_MIXED", true);
     if (count < 1 || count > 8 || ncols < 1 || ncols > 8 || !xq) return false;
     kernels::NativeMmvqMany m{};
     int types[8];
@@ -290,8 +283,7 @@ void Nemochonk::load_geometry() {
     need(n_gdp_ > 0, "no GDP layers");
     need(n_layer_ == (int) mixer_of_.size(), "bad layer count");
     if (draft_ && n_layer_ >= 20 && n_expert_ >= 64) {
-        const char* mf = std::getenv("STRATA_NEMO_MTP_FORCE");
-        const bool force_mtp = mf && mf[0] == '1';
+        const bool force_mtp = env::env_flag_default("STRATA_NEMO_MTP_FORCE", false, env::BoolParse::OneFirst);
         if (!force_mtp) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b <= (size_t(10) << 30)) {
@@ -338,21 +330,17 @@ void Nemochonk::load_geometry() {
         }
     }
     kv_q8_ = !basinkv_on() && (opt_.kv_format == KvFmt::kQ8_0 || auto_kv_q8);
-    route_gpu_ = [] {
-        const char* v = std::getenv("STRATA_NEMO_ROUTE_GPU");
-        return !(v && v[0] == '0');
-    }();
+    route_gpu_ = env::env_flag_default("STRATA_NEMO_ROUTE_GPU", true);
     if (host_cache_requested()) {
         // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead from putting
         // those same weights through the page cache (and the disk) again.  On Linux, VRAM experts' source pages are
         // dropped via madvise(DONTNEED) unless STRATA_NEMO_HOST_CACHE_SWAPS=1, so swaps stay off by default there.
         // On Windows, source pages remain mapped in RAM, so dynamic expert swaps stay ON unless set to 0.
         opt_.prefill_prefetch = false;
-        const char* hs = std::getenv("STRATA_NEMO_HOST_CACHE_SWAPS");
 #if defined(_WIN32)
-        if (hs && hs[0] == '0') opt_.expert_swaps = 0;
+        if (!env::env_flag_default("STRATA_NEMO_HOST_CACHE_SWAPS", true)) opt_.expert_swaps = 0;
 #else
-        if (!hs || hs[0] != '1') opt_.expert_swaps = 0;
+        if (!env::env_flag_default("STRATA_NEMO_HOST_CACHE_SWAPS", false, env::BoolParse::OneFirst)) opt_.expert_swaps = 0;
 #endif
     }
 #endif
@@ -480,15 +468,15 @@ void Nemochonk::on_loaded() {
 // use counts, and prefetch the rest into the page cache.  Locked pages are pinned page cache: no second copy of the
 // weights is made and the mapping's pointers stay valid.
 bool Nemochonk::host_cache_requested() const {
-    const char* v = std::getenv("STRATA_NEMO_HOST_CACHE_MB");
-    if (!v || !*v) v = std::getenv("NC_HOST_CACHE_MIB");   // PR #909's name, as an alias
-    return v && *v && std::strcmp(v, "0") != 0;
+    const char* v = env::env_nonempty_str("STRATA_NEMO_HOST_CACHE_MB");
+    if (!v) v = env::env_nonempty_str("NC_HOST_CACHE_MIB");   // PR #909's name, as an alias
+    return v && std::strcmp(v, "0") != 0;
 }
 
 void Nemochonk::init_host_cache() {
     if (!host_cache_requested()) return;
-    const char* v = std::getenv("STRATA_NEMO_HOST_CACHE_MB");
-    if (!v || !*v) v = std::getenv("NC_HOST_CACHE_MIB");
+    const char* v = env::env_nonempty_str("STRATA_NEMO_HOST_CACHE_MB");
+    if (!v) v = env::env_nonempty_str("NC_HOST_CACHE_MIB");
     const bool auto_mode = !v || !*v || std::strcmp(v, "auto") == 0 || std::strcmp(v, "prefetch") == 0 || std::atoll(v) < 0;
     const uint64_t asked = auto_mode ? SIZE_MAX : (uint64_t) std::atoll(v) << 20;
     const size_t ne = (size_t) n_expert_;
@@ -722,8 +710,7 @@ void Nemochonk::init_host_cache() {
     if (locked == 0) return;
     host_cache_experts_ = locked;
     host_cache_bytes_ = locked_bytes;
-    const char* swap_env = std::getenv("STRATA_NEMO_HOST_CACHE_SWAPS");
-    const bool keep_swaps = swap_env && swap_env[0] == '1';
+    const bool keep_swaps = env::env_flag_default("STRATA_NEMO_HOST_CACHE_SWAPS", false, env::BoolParse::OneFirst);
     std::vector<uint8_t> locked_mask(n_layers * ne, 0);
     for (size_t i = 0; i < locked; ++i) locked_mask[(size_t) chosen[i].il * ne + (size_t) chosen[i].e] = 1;
     // Drop mapped pages the prompt does not read: the dense weights and, unless swaps keep their source in RAM,
@@ -973,11 +960,10 @@ void Nemochonk::alloc_caches() {
             kernels::gemm_iq_i8_allow((int) L.d_type, true);
             if (gqa_layer_ok(L)) any_gqa = true;
         }
-        const char* pgpu = std::getenv("STRATA_NEMO_PROMPT_GPU");
-        gqa_on_ = any_gqa && !(pgpu && pgpu[0] == '0');
+        gqa_on_ = any_gqa && env::env_flag_default("STRATA_NEMO_PROMPT_GPU", true);
         if (gqa_on_ && latent_ > 0 && n_ff_expert_ > 0) {
             int route_chunk = 512;
-            if (const char* v = std::getenv("STRATA_NEMO_ROUTE_CHUNK")) {
+            if (const char* v = env::env_nonempty_str("STRATA_NEMO_ROUTE_CHUNK")) {
                 const int x = std::atoi(v);
                 if (x >= 64 && x <= 4096) route_chunk = x;
             }
@@ -1013,11 +999,9 @@ void Nemochonk::alloc_caches() {
             gqa_desc_bytes_ = gqa_desc_chunk_bytes_ * gqa_max_chunks_;
             gqa_desc_ = (uint8_t*) dmalloc(gqa_desc_bytes_, "nemochonk prompt gpu descriptors");
             gqa_desc_h_ = (uint8_t*) hmalloc(gqa_desc_bytes_, "nemochonk prompt gpu descriptor staging");
-            const char* sten = std::getenv("STRATA_NEMO_STREAM");
-            if (sten && sten[0] == '0') stream_on_ = false;
-            const char* smu = std::getenv("STRATA_NEMO_STREAM_MIN_USES");
-            if (smu && *smu) stream_min_uses_ = std::atoi(smu);
-            const char* smb = std::getenv("STRATA_NEMO_STAGE_MB");
+            if (!env::env_flag_default("STRATA_NEMO_STREAM", true)) stream_on_ = false;
+            stream_min_uses_ = env::env_int_atoi_clamped("STRATA_NEMO_STREAM_MIN_USES", stream_min_uses_, INT_MIN, INT_MAX);
+            const char* smb = env::env_str("STRATA_NEMO_STAGE_MB");
             int static_stage_mb = 512;
             int lent_stage_mb = 512;
             {
@@ -1191,10 +1175,7 @@ bool Nemochonk::ro_verify_supported() const {
 #if defined(STRATA_GPU_SYCL)
     return false;
 #else
-    static const bool ro_en = [] {
-        const char* v = std::getenv("STRATA_NEMO_RO_VERIFY");
-        return !(v && v[0] == '0');
-    }();
+    static const bool ro_en = env::env_flag_default("STRATA_NEMO_RO_VERIFY", true);
     if (!ro_en || n_gdp_ <= 0 || opt_.window <= 1) return false;
     if (split_ || next_ || pass_) return false;
     return true;
@@ -1273,8 +1254,8 @@ void Nemochonk::commit_ro_verify(int n) {
 #endif
 
 int Nemochonk::max_draft_vram_experts() const {
-    if (const char* v = std::getenv("STRATA_NEMO_DRAFT_EXPERTS")) {
-        if (*v) return std::max(0, std::atoi(v));
+    if (const char* v = env::env_nonempty_str("STRATA_NEMO_DRAFT_EXPERTS")) {
+        return std::max(0, std::atoi(v));
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (!draft_ || (int) layers_.size() <= n_layer_) return -1;
@@ -1344,7 +1325,7 @@ void Nemochonk::assign_scratch() {
             idx_w_ = fb(n * (size_t) idx_heads_);
             sel_ = (int32_t*) fb(n * (size_t) idx_top_k_);
             int want_score_rows = buf_rows_ < kStageRows ? 16 : 64;
-            if (const char* v = std::getenv("STRATA_NEMO_SCORE_ROWS")) {
+            if (const char* v = env::env_nonempty_str("STRATA_NEMO_SCORE_ROWS")) {
                 const int x = std::atoi(v);
                 if (x >= 1 && x <= 256) want_score_rows = x;
             }
@@ -1647,10 +1628,8 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     };
     Block& B = blocks_[(size_t) il];
     decode_shared_done_ = false;
-    static const bool dec_graphs_on = [] {
-        const char* v = std::getenv("STRATA_NEMO_DEC_GRAPHS");
-        return v && v[0] == '1';
-    }();
+    static const bool dec_graphs_on =
+        env::env_flag_default("STRATA_NEMO_DEC_GRAPHS", false, env::BoolParse::OneFirst);
     const bool use_dec_graph =
         dec_graphs_on && opt_.graphs && !opt_.dump && !split_ && n == 1 && !snap_bits_ && !ro_verify_ &&
         bound_ == 0 && !prof && !basinkv_on() && B.mixer == Mixer::kGdp && !dec_g_failed_;
@@ -2196,10 +2175,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     if (dense < n) {
         for (int r0 = dense; r0 < n;) {
             const int c = std::min(score_rows_, n - r0);
-            static const bool idx4_on = [] {
-                const char* v = std::getenv("STRATA_NEMO_IDX4");
-                return !(v && v[0] == '0');
-            }();
+            static const bool idx4_on = env::env_flag_default("STRATA_NEMO_IDX4", true);
             if (idx_heads_ == 4 && idx_dim_ == 128 && idx4_on) {
                 nemochonk::idx_score4(idx_q_ + (size_t) r0 * (size_t) idx_heads_ * (size_t) idx_dim_,
                                       idx_w_ + (size_t) r0 * (size_t) idx_heads_, B.idx_keys, score_,
@@ -2322,20 +2298,14 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 ++stats_.cpu_experts;
             }
         }
-        static const bool dec_stats = [] {
-            const char* v = std::getenv("STRATA_NEMO_DECODE_STATS");
-            return v != nullptr && v[0] != '0';
-        }();
+        static const bool dec_stats = env::env_flag_default("STRATA_NEMO_DECODE_STATS", false);
         if (dec_stats)
             std::fprintf(stderr, "nemo decode il=%d gpu=%d cpu=%d\n", il, nc, (int) dec_cpu_.size());
         const double g0 = pmode ? nemo_now_ms() : 0.0;
         if (nc > 0) {
             kernels::MmvqSlots up{}, down{};
 #if !defined(STRATA_USE_HIP)
-            static const bool lanes_on = [] {
-                const char* v = std::getenv("STRATA_NEMO_LANES");
-                return v && v[0] == '1';
-            }();
+            static const bool lanes_on = env::env_flag_default("STRATA_NEMO_LANES", false, env::BoolParse::OneFirst);
             up.lanes = lanes_on;
             down.lanes = lanes_on;
 #endif
@@ -2449,7 +2419,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             ids_p = ids.data();
             ws_p = ws.data();
         }
-        static const bool route_check = std::getenv("STRATA_NEMO_ROUTE_CHECK") != nullptr;
+        static const bool route_check = env::env_str("STRATA_NEMO_ROUTE_CHECK") != nullptr;
         if (route_check) {
             std::vector<float> hl((size_t) n * ne);
             ck(cudaMemcpyAsync(hl.data(), rl_, hl.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "check");
@@ -2543,10 +2513,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 if (nc > 0) {
                     kernels::MmvqSlots up{}, down{};
 #if !defined(STRATA_USE_HIP)
-                    static const bool lanes_on = [] {
-                        const char* v = std::getenv("STRATA_NEMO_LANES");
-                        return v && v[0] == '1';
-                    }();
+                    static const bool lanes_on = env::env_flag_default("STRATA_NEMO_LANES", false, env::BoolParse::OneFirst);
                     up.lanes = lanes_on;
                     down.lanes = lanes_on;
 #endif
@@ -2920,10 +2887,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             for (int ci = 0; ci < n_res_chunks; ++ci) launch_chunk(ci);
             flush_gpu_queue(st_);
         }
-        static const bool route_stats = [] {
-            const char* v = std::getenv("STRATA_NEMO_ROUTES");
-            return v != nullptr && v[0] != '0';
-        }();
+        static const bool route_stats = env::env_flag_default("STRATA_NEMO_ROUTES", false);
         std::thread copy_thr;
         cudaError_t copy_err = cudaSuccess;
         std::atomic<double> copy_elapsed{0.0};

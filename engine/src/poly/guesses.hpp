@@ -17,6 +17,7 @@
 #pragma once
 
 #include "metal_batch_df2_policy.hpp"
+#include "poly_env.hpp"
 #include "poly_tree.hpp"
 #include "strata/spec/draft_policy.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -558,8 +559,8 @@ public:
 
     /// STRATA_POLY_MTP_CUM override: -1 unset (auto: on when mtp_window > 4), 0 forced off, 1 forced on.
     static int mtp_cum_env() {
-        const char* v = std::getenv("STRATA_POLY_MTP_CUM");
-        if (!v || !*v) return -1;
+        const char* v = env::env_nonempty_str("STRATA_POLY_MTP_CUM");
+        if (!v) return -1;
         return v[0] == '0' ? 0 : 1;
     }
 
@@ -570,10 +571,7 @@ public:
     }
 
     static bool dcut_enabled() {
-        static const bool on = [] {
-            const char* v = std::getenv("STRATA_DCUT");
-            return !v || v[0] != '0';
-        }();
+        static const bool on = env::env_flag_default("STRATA_DCUT", true);
         return on;
     }
 
@@ -584,7 +582,7 @@ public:
         const int ov = dcut_force_max_override_();
         if (ov >= 0) return ov != 0;
         static const bool force_max = [] {
-            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+            const char* v = env::env_nonempty_str("STRATA_POLY_DCUT_FORCE_MAX");
             return v && v[0] == '1';
         }();
         return force_max;
@@ -788,8 +786,8 @@ private:
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
             static const double env_min_slope = [] {
-                const char* v = std::getenv("STRATA_POLY_DCUT_MIN_SLOPE");
-                if (v && *v) {
+                const char* v = env::env_nonempty_str("STRATA_POLY_DCUT_MIN_SLOPE");
+                if (v) {
                     const double x = std::atof(v);
                     if (x > 0.0 && x < 0.9) return x;
                 }

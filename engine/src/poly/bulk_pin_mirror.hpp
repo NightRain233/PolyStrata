@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -464,16 +465,13 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
 inline bool bulk_pin_mirror_explicit_env_on() noexcept {
-    const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return env::env_flag_default("STRATA_POLY_BULK_PIN_MIRROR", false, env::BoolParse::ExactOne);
 }
 
 inline bool bulk_pin_mirror_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
-    if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_BULK_PIN_MIRROR")) return v[0] == '1' && v[1] == '\0';
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    const char* m = std::getenv("STRATA_POLY_MIRROR");
-    if (m != nullptr && m[0] != '\0') return false;
+    if (env::env_nonempty_str("STRATA_POLY_MIRROR") != nullptr) return false;
     return cuda_detail::active_cuda_tier_defaults().bulk_pin_mirror;
 #else
     return false;
@@ -481,7 +479,7 @@ inline bool bulk_pin_mirror_enabled() noexcept {
 }
 
 inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
-    const char* v = std::getenv("STRATA_POLY_BULK_PIN_CAP_MIB");
+    const char* v = env::env_str("STRATA_POLY_BULK_PIN_CAP_MIB");
     if (!v || v[0] < '0' || v[0] > '9') return 0;
     errno = 0;
     char* end = nullptr;

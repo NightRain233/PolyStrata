@@ -9,6 +9,7 @@
 // on NVFP4-G16 with zero FWHT-256 overhead and full fused output sigmoid gating + optional Q8_1 quantization.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -72,10 +73,10 @@ int qsa_union_mode() {
     const int ov = g_qsa_union_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0 ? 2 : 0;   // override 1 = all 3 KV formats, 0 = off
     static const int env_mode = []() {
-        const char* s = std::getenv("STRATA_POLY_QSA_UNION");
+        const char* s = env::env_nonempty_str("STRATA_POLY_QSA_UNION");
         // Default auto (1) on SM80+: enabled for FP16 KV (validated +0.10..+2.00% on RTX 4090 D with KLD <= 2.1e-5);
         // STRATA_POLY_QSA_UNION=1 forces all 3 KV formats (FP16/Q8_0/NVFP4); =0 disables completely.
-        if (!s || !s[0]) return 1;
+        if (!s) return 1;
         return s[0] != '0' ? 2 : 0;
     }();
     return env_mode;
@@ -84,12 +85,7 @@ int qsa_union_mode() {
 int qsa_union_cap_limit() {
     const int ov = g_qsa_union_cap_override.load(std::memory_order_relaxed);
     if (ov > 0) return std::min(ov, ULIMIT_MAX);
-    static const int env_cap = []() {
-        const char* s = std::getenv("STRATA_POLY_QSA_UNION_CAP");
-        if (!s || !s[0]) return ULIMIT_MAX;
-        const int v = std::atoi(s);
-        return v < 1 ? 1 : (v > ULIMIT_MAX ? ULIMIT_MAX : v);
-    }();
+    static const int env_cap = env::env_int_atoi_clamped("STRATA_POLY_QSA_UNION_CAP", ULIMIT_MAX, 1, ULIMIT_MAX);
     return env_cap;
 }
 
@@ -97,8 +93,8 @@ int qsa_v3_mode() {
     const int ov = g_qsa_v3_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
     static const int env_mode = []() {
-        const char* s = std::getenv("STRATA_QSA_V3");
-        if (!s || !s[0]) return 1;
+        const char* s = env::env_nonempty_str("STRATA_QSA_V3");
+        if (!s) return 1;
         if (s[0] == '0') return 0;
         const int v = std::atoi(s);
         return v > 0 ? v : 1;
@@ -109,12 +105,12 @@ int qsa_v3_mode() {
 bool qsa_pair_nvfp4_enabled() noexcept {
     const int ov = g_qsa_pair_nvfp4_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const int env = []() noexcept {
-        const char* s = std::getenv("STRATA_POLY_QSA_PAIR_NVFP4");
-        if (!s || !*s) return -1;
+    static const int env_v = []() noexcept {
+        const char* s = env::env_nonempty_str("STRATA_POLY_QSA_PAIR_NVFP4");
+        if (!s) return -1;
         return s[0] != '0' ? 1 : 0;
     }();
-    if (env >= 0) return env != 0;
+    if (env_v >= 0) return env_v != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().qsa_pair_nvfp4;
@@ -126,8 +122,7 @@ bool qsa_pair_nvfp4_enabled() noexcept {
 bool qsa_pair_q8_enabled() noexcept {
     const int ov = g_qsa_pair_q8_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    const char* s = std::getenv("STRATA_POLY_QSA_PAIR_Q8");
-    if (s && *s) return s[0] != '0';
+    if (const char* s = env::env_nonempty_str("STRATA_POLY_QSA_PAIR_Q8")) return s[0] != '0';
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().qsa_pair_q8;
@@ -4796,11 +4791,7 @@ void warmup_seg_kernels(int dev) {
 bool q4_multi_seg_attn_enabled() {
     const int ov = g_multi_seg_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool env_on = []() {
-        const char* s = std::getenv("STRATA_POLY_MULTI_SEG_ATTN");
-        if (!s || !s[0]) return true;   // default ON on CUDA SM80+
-        return s[0] != '0';
-    }();
+    static const bool env_on = env::env_flag_default("STRATA_POLY_MULTI_SEG_ATTN", true);
     if (!env_on) return false;
     int dev = 0;
     return device_is_sm80(dev);

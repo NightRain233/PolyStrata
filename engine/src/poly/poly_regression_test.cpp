@@ -1073,73 +1073,6 @@ struct StageNextTestAccess {
         return true;
     }
 
-    static bool check_instant_sam15_policy() {
-        using E = Engine;
-        // parse_instant_sam15_env: strict {1, 2} with optional ASCII whitespace; all else fails closed to 0.
-        if (E::parse_instant_sam15_env(nullptr) != 0) return false;
-        if (E::parse_instant_sam15_env("") != 0) return false;
-        if (E::parse_instant_sam15_env("   \t\r\n") != 0) return false;
-        if (E::parse_instant_sam15_env("0") != 0) return false;
-        if (E::parse_instant_sam15_env("1") != 1) return false;
-        if (E::parse_instant_sam15_env("2") != 2) return false;
-        if (E::parse_instant_sam15_env(" 1 ") != 1) return false;
-        if (E::parse_instant_sam15_env("\t2\n") != 2) return false;
-        if (E::parse_instant_sam15_env("\r 1\t\n") != 1) return false;
-        if (E::parse_instant_sam15_env("-1") != 0) return false;
-        if (E::parse_instant_sam15_env("3") != 0) return false;
-        if (E::parse_instant_sam15_env("10") != 0) return false;
-        if (E::parse_instant_sam15_env("1a") != 0) return false;
-        if (E::parse_instant_sam15_env("1abc") != 0) return false;
-        if (E::parse_instant_sam15_env("true") != 0) return false;
-        if (E::parse_instant_sam15_env("abc") != 0) return false;
-
-        // Greedy (temperature <= 0): always permitted regardless of mode or cache/arch state.
-        for (float temp : {0.0f, -0.1f}) {
-            for (int mode : {0, 1, 2, -1}) {
-                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                    return false;
-                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/true))
-                    return false;
-                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
-                    return false;
-            }
-        }
-
-        // Sampled decode (temperature > 0 or NaN):
-        const float qnan = std::numeric_limits<float>::quiet_NaN();
-        for (float temp : {0.6f, qnan}) {
-            // Mode 0 (default): always false even when all-cached and non-pre-SM80.
-            if (E::should_allow_instant_sam15(/*mode=*/0, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            // Mode 1 (opt-in all-cached non-pre-SM80): true iff cached >= total > 0 && !pre_sm80.
-            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10500, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
-                return false;
-            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/false))
-                return false;
-            // Mode 2 (opt-in unconditional): always true even on partial VRAM, pre-SM80, or total == 0.
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
-                return false;
-            // Invalid modes fail closed to false.
-            for (int bad_mode : {-1, 3}) {
-                if (E::should_allow_instant_sam15(bad_mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                    return false;
-            }
-        }
-        return true;
-    }
-
     static bool check_wddm_prefill_kick_policy(Engine& e) {
         const bool saved_small = e.wddm_small_gpu_;
         const int saved_cached = e.cached_;
@@ -9881,62 +9814,6 @@ int main(int argc, char** argv) {
             }
             expect(pool_resize_ok, "PR #611: --vram-pool resize_cache() physically releases and reclaims pool handles");
             expect(phys_no_leak_ok, "#614/#579: vram_physical_reader() does not leak across Engine lifecycles");
-
-            // Issue #717: opt-in cold CPU expert mmap prefetch parity.
-            expect(!Options{}.cold_expert_prefetch, "#717: cold_expert_prefetch defaults to off (byte-identical)");
-
-            bool cold_prefetch_ok = false;
-            bool cold_prefetch_env_ok = false;
-            try {
-                ScopedEnv gpu_exps("STRATA_GPU_EXPERTS", "0"), cold_pool("STRATA_COLD_POOL", nullptr),
-                    pin("STRATA_POLY_WARM_PIN_MIB", "0"),
-                    prefetch_clear("STRATA_POLY_COLD_EXPERT_PREFETCH", nullptr);
-                auto run_once = [&](bool prefetch, bool& getter_val) -> std::vector<float> {
-                    Options o;
-                    o.model = ink_iq3s_path.string();
-                    o.max_context = 128;
-                    o.prompt_batch = 128;
-                    o.graphs = false;
-                    o.draft = false;
-                    o.threads = 2;
-                    o.kv_format = default_kv;
-                    o.cold_expert_prefetch = prefetch;
-                    auto eng = Engine::open(o);
-                    getter_val = eng->cold_expert_prefetch();
-                    const int32_t tok = 3;
-                    eng->eval(&tok, 1, true);
-                    const float* lg = eng->logits();
-                    return std::vector<float>(lg, lg + eng->n_vocab());
-                };
-                bool off_val = true, on_val = false;
-                const std::vector<float> lg_off = run_once(false, off_val);
-                const std::vector<float> lg_on = run_once(true, on_val);
-                cold_prefetch_ok = !off_val && on_val && lg_off.size() == lg_on.size() && !lg_off.empty() &&
-                                   std::memcmp(lg_off.data(), lg_on.data(), lg_off.size() * sizeof(float)) == 0 &&
-                                   cudaGetLastError() == cudaSuccess;
-
-                // Env var must be re-evaluated on each Engine::load() (no process-wide one-shot cache).
-                bool env_on_val = false, env_off_val = true, opt_wins_val = false;
-                std::vector<float> lg_env_on;
-                {
-                    ScopedEnv prefetch_on("STRATA_POLY_COLD_EXPERT_PREFETCH", "1");
-                    lg_env_on = run_once(false, env_on_val);
-                }
-                {
-                    ScopedEnv prefetch_off("STRATA_POLY_COLD_EXPERT_PREFETCH", "0");
-                    (void) run_once(false, env_off_val);
-                    (void) run_once(true, opt_wins_val);
-                }
-                cold_prefetch_env_ok = env_on_val && !env_off_val && opt_wins_val &&
-                                       lg_env_on.size() == lg_off.size() &&
-                                       std::memcmp(lg_off.data(), lg_env_on.data(), lg_off.size() * sizeof(float)) == 0 &&
-                                       cudaGetLastError() == cudaSuccess;
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "  cold_expert_prefetch test threw: %s\n", e.what());
-            }
-            expect(cold_prefetch_ok, "#717: opt-in cold_expert_prefetch keeps bit-identical cold CPU expert logits");
-            expect(cold_prefetch_env_ok,
-                   "#717: STRATA_POLY_COLD_EXPERT_PREFETCH toggles cleanly across Engine loads and keeps option precedence");
         }
     }
 
@@ -10110,8 +9987,6 @@ int main(int argc, char** argv) {
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
         expect(StageNextTestAccess::check_pre_sm80_spec_policy(),
                "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
-        expect(StageNextTestAccess::check_instant_sam15_policy(),
-               "poly: STRATA_POLY_INSTANT_SAM15 parses mode and gates sampled instant SAM M=15 burst");
     }
 
     // 21. Runtime regressions for all_cached() expert cache lifecycle and PCI bus ID reporting:

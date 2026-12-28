@@ -5,6 +5,7 @@
 #include "cpu_nemo_avx2.hpp"
 #include "cpu_nvfp4_avx512.hpp"
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -134,19 +135,12 @@ constexpr int kSpinCheckBatch = 256;       // check steady_clock every 256 pause
 // Bridges GPU layer/draft gaps (0.5-2.0 ms) so Windows 11 workers avoid OS WaitOnAddress wake jitter across 40 layers/step.
 // Set STRATA_POLY_CPU_SPIN_US=0 to revert to legacy fixed kSpinsBeforeSleep.
 int64_t cpu_spin_us() noexcept {
-    static const int64_t us = []() -> int64_t {
-        const char* v = std::getenv("STRATA_POLY_CPU_SPIN_US");
-        if (v && *v) {
-            const long long n = std::atoll(v);
-            if (n <= 0) return 0;
-            return n > 20000 ? 20000 : static_cast<int64_t>(n);
-        }
 #if defined(_WIN32)
-        return 2500;
+    constexpr int64_t kDefaultSpinUs = 2500;
 #else
-        return 0;
+    constexpr int64_t kDefaultSpinUs = 0;
 #endif
-    }();
+    static const int64_t us = env::env_i64_atoll_clamped("STRATA_POLY_CPU_SPIN_US", kDefaultSpinUs, 0, 20000);
     return us;
 }
 
@@ -250,18 +244,12 @@ thread_local bool in_task = false;   // this thread is running a task of a batch
 constexpr int kUses = 16;   // an expert's uses taken together by the gate and up products (covers M<=15 verify windows)
 
 bool cpu_x2_enabled() noexcept {
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_CPU_X2");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on = env::env_flag_default("STRATA_POLY_CPU_X2", true);
     return env_on;
 }
 
 bool cpu_prof_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_CPU_PROFILE");
-        return v != nullptr && v[0] != '0';
-    }();
+    static const bool on = env::env_flag_default("STRATA_CPU_PROFILE", false);
     return on;
 }
 
@@ -275,8 +263,8 @@ std::atomic<int> g_cpu_nvfp4_avx512_override{-1};
 // value is the bits of t.dot's for that pair, whichever way it is taken.
 int cpu_iq8_min_m(int type, bool has_dots) noexcept {
     static const int env_min_m = [] {
-        const char* v = std::getenv("STRATA_POLY_CPU_IQ8_MIN_M");
-        if (v && *v) {
+        const char* v = env::env_nonempty_str("STRATA_POLY_CPU_IQ8_MIN_M");
+        if (v) {
             const int n = std::atoi(v);
             if (n >= 1 && n <= kUses) return n;
         }
@@ -384,12 +372,12 @@ void nvfp4_down_run(int n_ff, int n, int r0, int r1, int i0, int i1, const uint8
 bool cpu_nvfp4_avx512_enabled() noexcept {
     const int ov = g_cpu_nvfp4_avx512_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CPU_NVFP4_AVX512");
-        if (!v || !*v) return -1;
+    static const int env_v = []() noexcept {
+        const char* v = env::env_nonempty_str("STRATA_POLY_CPU_NVFP4_AVX512");
+        if (!v) return -1;
         return parse_cpu_nvfp4_avx512_env(v) ? 1 : 0;
     }();
-    if (env >= 0) return env != 0;
+    if (env_v >= 0) return env_v != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cpu_nvfp4_avx512;
@@ -431,12 +419,12 @@ bool cpu_iq3_fast_vbmi_enabled() noexcept {
     if (!cpu_iq8_enabled()) return false;
     const int ov = g_cpu_iq3_fast_vbmi_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CPU_IQ3_FAST_VBMI");
-        if (!v || !*v) return -1;
+    static const int env_v = []() noexcept {
+        const char* v = env::env_nonempty_str("STRATA_POLY_CPU_IQ3_FAST_VBMI");
+        if (!v) return -1;
         return parse_cpu_iq3_fast_vbmi_env(v) ? 1 : 0;
     }();
-    if (env >= 0) return env != 0;
+    if (env_v >= 0) return env_v != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cpu_iq3_fast_vbmi;
@@ -478,10 +466,7 @@ void cpu_iq3_fast_vbmi_rows(int type, int n, int nr, int m, float* out, int out_
 bool cpu_iq8_enabled() noexcept {
     const int ov = g_cpu_iq8_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_CPU_IQ8");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on = env::env_flag_default("STRATA_POLY_CPU_IQ8", true);
     return env_on;
 }
 
@@ -492,10 +477,7 @@ void cpu_iq8_override(int mode) noexcept {
 bool cpu_iq8_nr_enabled() noexcept {
     const int ov = g_cpu_iq8_nr_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CPU_IQ8_NR");
-        return parse_cpu_nvfp4_avx512_env(v);
-    }();
+    static const bool env_on = parse_cpu_nvfp4_avx512_env(env::env_str("STRATA_POLY_CPU_IQ8_NR"));
     return env_on;
 }
 
@@ -635,10 +617,7 @@ void build_act_sparse_mask_q8_0(const void* q8_0_row, int n, ActSparseMask& out)
 
 bool cpu_nemo_x4_supported(int type) noexcept {
 #ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_CPU_NEMO_X4");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on = env::env_flag_default("STRATA_POLY_CPU_NEMO_X4", true);
     if (!env_on) return false;
     if (!Q::isa_ok(Q::Isa::Avx2)) return false;
     switch (type) {
@@ -659,10 +638,7 @@ bool cpu_nemo_x4_supported(int type) noexcept {
 }
 
 bool cpu_nemo_sparse_down_enabled() noexcept {
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_CPU_SPARSE_DOWN");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on = env::env_flag_default("STRATA_POLY_CPU_SPARSE_DOWN", true);
     return env_on;
 }
 

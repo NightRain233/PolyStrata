@@ -48,9 +48,11 @@ NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
-FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
-INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env"}
-FLOAT_FNS = {"env_num", "env_f"}
+POLY_INT_FNS = {"env_int_clamped", "env_i64_clamped", "env_int_atoi_clamped", "env_i64_atoll_clamped"}
+POLY_FLOAT_FNS = {"env_float_clamped", "env_float_atof_clamped"}
+FLAG_FNS = {"env_on", "env_flag", "env_flag_truthy", "il_env_on", "kva_env_flag", "env_tri", "env_flag_default"}
+INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env"} | POLY_INT_FNS
+FLOAT_FNS = {"env_num", "env_f"} | POLY_FLOAT_FNS
 
 HIP_MACROS = {"STRATA_USE_HIP", "__HIPCC__", "STRATA_HIP_GFX906", "FNX_HIP", "__HIP_PLATFORM_AMD__", "STRATA_HIPBLASLT_AVAILABLE",
               "STRATA_ROCBLAS_AVAILABLE", "__HIP_DEVICE_COMPILE__", "STRATA_PREFILL_MMQ_HIP"}
@@ -226,6 +228,7 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
 _INT_RE = re.compile(r"\b(atoi|stoi|strtol|strtoll|strtoul|strtoull|atol|atoll|stoll|stoul|stoull)\b")
 _FLOAT_RE = re.compile(r"\b(atof|strtod|strtof|stof|stod)\b")
 _NUM = r"-?(?:0x[0-9a-fA-F]+|\d[\d.']*(?:e[+-]?\d+)?)[fFuUlL]*"
+_NUM_LIT_RE = re.compile(r"^[+-]?(?:0x[0-9a-fA-F]+|\d[\d.']*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)[fFuUlL]*$")
 
 
 def _num_clean(s: str) -> str:
@@ -237,32 +240,39 @@ def _analyze(lines, i, name, fn, col):
     fn0 = fn.strip().rstrip("(").strip()
     short = fn0.split("::")[-1]
     first = lines[i][col:]
-    # arguments of a helper that takes a default: env_int("X", 5)
-    argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)\)', first)
+    # arguments of a helper that takes a default: env_int("X", 5) or env_int_clamped("X", 5, 0, 100)
+    argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)[,)]', first)
     if short in FLAG_FNS or short in INT_FNS or short in FLOAT_FNS or short == "pipe_dbg_env":
         arg = argm.group(1).strip() if argm else None
         if short == "il_env_on":
             return "flag", "on", "set to 0 turns it off"
         if short in ("env_on", "env_flag"):
             return "flag", "off", "unset is off"
-        if short == "kva_env_flag":
+        if short == "env_flag_truthy":
+            return "flag", None, None
+        if short in ("kva_env_flag", "env_flag_default"):
             d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
-            return "flag", d, arg
+            cdef = arg if arg in ("true", "false", "0", "1") else None
+            return "flag", d, cdef
         if short == "env_tri":
             return "flag", None, "unset / 0 / non-zero"
         if short in INT_FNS:
+            if short in POLY_INT_FNS:
+                return "int", None, (_num_clean(arg) if (arg and _NUM_LIT_RE.match(arg)) else None)
             return "int", None, (_num_clean(arg) if arg else None)
         if short in FLOAT_FNS:
+            if short in POLY_FLOAT_FNS:
+                return "float", None, (_num_clean(arg) if (arg and _NUM_LIT_RE.match(arg)) else None)
             return "float", None, (_num_clean(arg) if arg else None)
         if short == "pipe_dbg_env":
             return "debug-gated", None, "read only when STRATA_PIPELINE_DEBUG=1"
-    # std::getenv: look at the rest of the statement and the next two lines
+    # std::getenv / env_str / env_nonempty_str: look at the rest of the statement and the next three lines
     win = [first]
     for k in range(1, 4):
         if i + k < len(lines):
             win.append(lines[i + k])
     text = "\n".join(win)
-    cut = re.search(r'getenv\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
+    cut = re.search(r'(?:getenv|env_str|env_nonempty_str)\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
     if cut:
         text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
     prev = lines[i - 1] if i > 0 else ""
@@ -271,7 +281,7 @@ def _analyze(lines, i, name, fn, col):
         kind = "float"
     elif _INT_RE.search(text):
         kind = "int"
-    elif re.search(r"'0'|\"0\"|!=\s*nullptr|==\s*nullptr|!=\s*NULL|==\s*NULL|\[0\]|\*\w+\s*(?:!=|==)|&&|\|\||\bif\s*\(|!\w", text):
+    elif short == "env_nonempty_str" or re.search(r"'0'|\"0\"|!=\s*nullptr|==\s*nullptr|!=\s*NULL|==\s*NULL|\[0\]|\*\w+\s*(?:!=|==)|&&|\|\||\bif\s*\(|!\w", text):
         kind = "flag"
     else:
         kind = "string"
@@ -295,7 +305,7 @@ def _analyze(lines, i, name, fn, col):
             default_state = "off"
         elif not on and not off:
             # presence only: getenv("X") != nullptr (set = on) / == nullptr (set = off)
-            pres = re.match(r'getenv\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
+            pres = re.match(r'(?:getenv|env_str)\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
             if pres:
                 default_state = "off" if pres.group(1) == "!=" else "on"
     elif kind in ("int", "float"):
