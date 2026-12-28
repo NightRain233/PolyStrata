@@ -24562,6 +24562,250 @@ void kv_cow_review_fixes_test() {
     }
 }
 
+void kv_cow_live_rewind_pos_guard_test() {
+    struct SwaKvCowFakeEngine : SwaRingFakeEngine {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        mutable std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        uint64_t bound_id = 0;
+        int capture_calls = 0;
+
+        void reset() {
+            SwaRingFakeEngine::reset();
+            bound_id = 0;
+        }
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 64; }
+        int64_t kv_cow_min_len() const { return 512; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            ++capture_calls;
+            if (len <= 0 || tail_end < len || tail_end > pos_) return 0;
+            if (bound_id != 0) {
+                const auto it = slabs.find(bound_id);
+                if (it == slabs.end() || len != it->second.len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                ++it->second.refs;
+                // Mirror Engine::capture_kv_cow_prefix(): sets pos_ = len.
+                pos_ = len;
+                return bound_id;
+            }
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = next_id++;
+            Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(full_a.begin(), full_a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(full_b.begin(), full_b.begin() + static_cast<std::ptrdiff_t>(len));
+            slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            // Mirror Engine::capture_kv_cow_prefix(): sets pos_ = len.
+            pos_ = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || len > it->second.len) return false;
+            bound_id = id;
+            std::copy(it->second.sa.begin(), it->second.sa.begin() + static_cast<std::ptrdiff_t>(len), full_a.begin());
+            std::copy(it->second.sb.begin(), it->second.sb.begin() + static_cast<std::ptrdiff_t>(len), full_b.begin());
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end()) return;
+            if (--it->second.refs <= 0) {
+                if (bound_id == id) bound_id = 0;
+                slabs.erase(it);
+            }
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept {
+            const auto it = slabs.find(bound_id);
+            return it != slabs.end() ? it->second.len : 0;
+        }
+    };
+    static_assert(strata::poly::detail::HasKvCowPrefixApi<SwaKvCowFakeEngine>::value,
+                  "SwaKvCowFakeEngine must satisfy HasKvCowPrefixApi");
+    static_assert(strata::poly::detail::HasLiveTrimFloor<SwaKvCowFakeEngine>::value,
+                  "SwaKvCowFakeEngine must satisfy HasLiveTrimFloor");
+
+    auto make_opts = []() {
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 16;
+        o.park_slots = 4;
+        o.park_min = 64;
+        o.read_disk_env = false;
+        return o;
+    };
+
+    auto feed = [](Conversations<SwaKvCowFakeEngine>& kept, SwaKvCowFakeEngine& eng,
+                   const std::vector<int32_t>& seq, int64_t from, bool mark_prompt = true) {
+        const int64_t n = (int64_t) seq.size();
+        for (int64_t i = from; i < n; ++i) {
+            kept.before(i, i + 1 == n);
+            eng.eval(&seq[(size_t) i], 1);
+            kept.read(&seq[(size_t) i], 1);
+        }
+        if (mark_prompt) kept.prompt_was(n);
+    };
+
+    // Case A1: !reusing, state_bytes() > 0, unaligned at=700 (700 % 64 != 0), live_trim path.
+    {
+        SwaKvCowFakeEngine eng;
+        {
+            Conversations<SwaKvCowFakeEngine> kept(eng, make_opts());
+            const std::vector<int32_t> shared = text(9800, 700);
+            const std::vector<int32_t> p1 = shared + text(9801, 100);
+            const std::vector<int32_t> p2 = shared + text(9802, 100);
+
+            check(kept.resume(p1) == 0, "kv_cow live_rewind A1: prime p1");
+            feed(kept, eng, p1, 0);
+
+            const int64_t rewinds0 = eng.live_rewind_calls;
+            const int64_t r = kept.resume(p2);
+            check(r == 700, "kv_cow live_rewind A1: resumed at unaligned 700");
+            check(eng.capture_calls == 0, "kv_cow live_rewind A1: must skip capture_kv_cow_prefix when at > cow_len");
+            check(eng.live_rewind_calls == rewinds0 + 1, "kv_cow live_rewind A1: live rewind succeeded");
+            check(eng.pos() == 700 && eng.verify_bit_exact(shared), "kv_cow live_rewind A1: pos & state exact");
+            check(kept.parked() == 1 && kept.max_reach(p1 + text(9803, 5)) == 799,
+                  "kv_cow live_rewind A1: parked p1 intact");
+        }
+        check(eng.slabs.empty(), "kv_cow live_rewind A1: zero leaked CoW slabs");
+    }
+
+    // Case A2: !reusing, state_bytes() > 0, unaligned at=700, ephemeral extension past live cur().
+    {
+        SwaKvCowFakeEngine eng;
+        {
+            Conversations<SwaKvCowFakeEngine> kept(eng, make_opts());
+            const std::vector<int32_t> p_base = text(9810, 700);
+            const std::vector<int32_t> p_ext = p_base + text(9811, 64);
+
+            check(kept.resume(p_base) == 0, "kv_cow live_rewind A2: prime p_base");
+            // Leave 700 unmarked (marks only at every=512 and last=699) so ephemeral live-branch triggers.
+            feed(kept, eng, p_base, 0, /*mark_prompt=*/false);
+
+            const int64_t rewinds0 = eng.live_rewind_calls;
+            const int64_t r = kept.resume(p_ext, /*allow_exact=*/true, /*ephemeral=*/true);
+            check(r == 700, "kv_cow live_rewind A2: ephemeral resumed at unaligned 700");
+            check(eng.capture_calls == 0, "kv_cow live_rewind A2: must skip capture_kv_cow_prefix when at > cow_len");
+            check(eng.live_rewind_calls == rewinds0 + 1, "kv_cow live_rewind A2: live rewind succeeded");
+            check(eng.pos() == 700 && eng.verify_bit_exact(p_base), "kv_cow live_rewind A2: pos & state exact");
+        }
+        check(eng.slabs.empty(), "kv_cow live_rewind A2: zero leaked CoW slabs");
+    }
+
+    // Case B: reusing, state_bytes() > 0, aligned at=704 = kv_cow_len(640) + 64 > kv_cow_len.
+    {
+        SwaKvCowFakeEngine eng;
+        {
+            Conversations<SwaKvCowFakeEngine> kept(eng, make_opts());
+            const std::vector<int32_t> p_pfx = text(9820, 640);
+            const std::vector<int32_t> mid = text(9821, 64);
+            const std::vector<int32_t> p0 = p_pfx + text(9822, 100);
+            const std::vector<int32_t> p1 = p_pfx + mid + text(9823, 100);
+            const std::vector<int32_t> p2 = p_pfx + mid + text(9824, 100);
+
+            check(kept.resume(p0) == 0, "kv_cow live_rewind B: prime p0");
+            feed(kept, eng, p0, 0);
+
+            const int64_t r1 = kept.resume(p1);
+            check(r1 == 640 && kept.last_resume_trace().kv_cow_hit && eng.capture_calls == 1,
+                  "kv_cow live_rewind B: establish CoW slab at 640");
+            check(eng.slabs.size() == 1 && eng.slabs.begin()->second.refs == 2,
+                  "kv_cow live_rewind B: slab refcount == 2 after branch");
+            feed(kept, eng, p1, 640);
+
+            const int cap_before = eng.capture_calls;
+            const int64_t rewinds0 = eng.live_rewind_calls;
+            const int64_t r2 = kept.resume(p2);
+            check(r2 == 704, "kv_cow live_rewind B: resumed at aligned 704 > kv_cow_len(640)");
+            check(eng.capture_calls == cap_before,
+                  "kv_cow live_rewind B: reusing must skip capture_kv_cow_prefix when at > kv_cow_len");
+            check(eng.live_rewind_calls == rewinds0 + 1, "kv_cow live_rewind B: live rewind succeeded");
+            check(eng.pos() == 704 && eng.verify_bit_exact(p_pfx + mid),
+                  "kv_cow live_rewind B: pos & state exact");
+        }
+        check(eng.slabs.empty(), "kv_cow live_rewind B: zero leaked CoW slabs");
+    }
+
+    // Case C: !reusing, state_bytes() > 0, aligned at=640 == cow_len.
+    {
+        SwaKvCowFakeEngine eng;
+        {
+            Conversations<SwaKvCowFakeEngine> kept(eng, make_opts());
+            const std::vector<int32_t> p_pfx = text(9830, 640);
+            const std::vector<int32_t> p1 = p_pfx + text(9831, 100);
+            const std::vector<int32_t> p2 = p_pfx + text(9832, 100);
+
+            check(kept.resume(p1) == 0, "kv_cow live_rewind C: prime p1");
+            feed(kept, eng, p1, 0);
+
+            const int64_t rewinds0 = eng.live_rewind_calls;
+            const int64_t r = kept.resume(p2);
+            check(r == 640, "kv_cow live_rewind C: resumed at aligned 640");
+            check(kept.last_resume_trace().kv_cow_hit && eng.capture_calls == 1,
+                  "kv_cow live_rewind C: branch_kv_cow succeeded when at == cow_len");
+            check(eng.live_rewind_calls == rewinds0 + 1, "kv_cow live_rewind C: live rewind succeeded");
+            check(eng.pos() == 640 && eng.verify_bit_exact(p_pfx), "kv_cow live_rewind C: pos & state exact");
+            check(kept.parked() == 1 && kept.max_reach(p1 + text(9833, 5)) == 739,
+                  "kv_cow live_rewind C: parked p1 intact");
+        }
+        check(eng.slabs.empty(), "kv_cow live_rewind C: zero leaked CoW slabs");
+    }
+
+    // Case D: ephemeral non-live-branched fallback when at < live_trim_floor() takes branch(branch_at, true,
+    // branch_needs_full_pos) with a saved checkpoint at branch_at=699 and restores via snapshot load_state.
+    {
+        SwaKvCowFakeEngine eng;
+        {
+            Conversations<SwaKvCowFakeEngine> kept(eng, make_opts());
+            const std::vector<int32_t> p_base = text(9840, 700);
+            const std::vector<int32_t> p_ext = p_base + text(9841, 64);
+            const std::vector<int32_t> burst_pad = text(9842, 1100);
+
+            check(kept.resume(p_base) == 0, "kv_cow live_rewind D: prime p_base");
+            feed(kept, eng, p_base, 0, /*mark_prompt=*/false);
+            eng.burst_window_and_keep(burst_pad.data(), (int64_t) burst_pad.size(), 0);
+            check(eng.pos() == 700 && eng.live_trim_floor() > 700,
+                  "kv_cow live_rewind D: watermark moved live_trim_floor past 700");
+
+            const int64_t rewinds0 = eng.live_rewind_calls;
+            const int64_t snaps0 = eng.snapshot_load_calls;
+            const int64_t r = kept.resume(p_ext, /*allow_exact=*/true, /*ephemeral=*/true);
+            check(r == 699, "kv_cow live_rewind D: ephemeral fell back to checkpointed branch_at 699");
+            check(eng.capture_calls == 0, "kv_cow live_rewind D: skipped capture_kv_cow_prefix");
+            check(eng.live_rewind_calls == rewinds0 && eng.snapshot_load_calls == snaps0 + 1,
+                  "kv_cow live_rewind D: restored via snapshot load_state instead of live rewind");
+            const std::vector<int32_t> p_699(p_base.begin(), p_base.begin() + 699);
+            check(eng.pos() == 699 && eng.verify_bit_exact(p_699), "kv_cow live_rewind D: pos & state exact");
+            check(kept.parked() == 1, "kv_cow live_rewind D: parked p_base intact");
+        }
+        check(eng.slabs.empty(), "kv_cow live_rewind D: zero leaked CoW slabs");
+    }
+}
+
 void pinned_turn0_prescreenshot_protection_and_state_arena_test() {
     // 1. Pinned Turn-0 pre-screenshot checkpoint survives rolling multimodal turns & restores at Turn-0 boundary.
     {
@@ -27033,6 +27277,7 @@ int main() {
     split_mark_and_capture_cur_kv_cow_keep_live_test();
     kv_cow_radix_align_and_promotion_test();
     kv_cow_review_fixes_test();
+    kv_cow_live_rewind_pos_guard_test();
     // Spill custom deleter: never released/dropped/unpinned or delete[]-freed; invokes deleter exactly once.
     {
         uint8_t buf[128]{};

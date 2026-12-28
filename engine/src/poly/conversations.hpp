@@ -997,7 +997,7 @@ public:
                     const Clock::time_point ct0 = Clock::now();
                     cut(cur(), at);
                     last_trace_.cut_ms += std::chrono::duration<double, std::milli>(Clock::now() - ct0).count();
-                } else if (!branch(at, full_live)) {
+                } else if (!branch(at, full_live, live_trim)) {
                     if (ephemeral_refused_) return abort_ephemeral();
                     const Clock::time_point ct0 = Clock::now();
                     cut(cur(), at);
@@ -1060,7 +1060,7 @@ public:
                     }
                     if (pos_ok && at >= live_trim_floor()) {
                         if (BlobPtr live_mark_buf = blob(e_.state_bytes())) {
-                            if (branch(at, /*full_live=*/true)) {
+                            if (branch(at, /*full_live=*/true, /*require_full_pos=*/true)) {
                                 cur_fresh_ = true;
                                 cur().adopted_tail = false;
                                 cur().turn_prompt_end = -1;
@@ -1112,7 +1112,8 @@ public:
                             at = 0;
                         }
                     } else {
-                        if (!tried_park_failed && !branch(branch_at, /*full_live=*/true)) {
+                        const bool branch_needs_full_pos = (e_.state_bytes() > 0 && !state_at(cur(), branch_at));
+                        if (!tried_park_failed && !branch(branch_at, /*full_live=*/true, branch_needs_full_pos)) {
                             if (ephemeral_refused_) return abort_ephemeral();
                             cut(cur(), branch_at);
                         } else if (tried_park_failed) {
@@ -3809,6 +3810,7 @@ public:
                     }
                 } branch_scope{*this, orig_cur, orig_cur_fresh, orig_trace};
                 cur_ = best_idx;
+                // State lookup above guarantees state_ptr != nullptr whenever need_rewind is true.
                 if (branch(r, /*full_live=*/true)) {
                     target_idx = cur_;
                     branched = true;
@@ -8728,9 +8730,10 @@ private:
         return true;
     }
 
-    bool branch_kv_cow(int64_t at) {
+    bool branch_kv_cow(int64_t at, bool require_full_pos = false) {
         if constexpr (!detail::HasKvCowPrefixApi<E>::value) {
             (void) at;
+            (void) require_full_pos;
             return false;
         } else {
             if (o_.park_mib < 1 || o_.park_slots < 1) return false;
@@ -8759,11 +8762,13 @@ private:
                     if (est > vram_budget || cur_vram > vram_budget - est) return false;
                 }
                 cow_len = aligned_at;
+                if (require_full_pos && at > cow_len) return false;
                 existing_cov = cow_len;
             } else {
                 if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id) return false;
                 if (at < s.kv_cow_len || (at - s.kv_cow_len) > effective_kv_cow_max_tail_) return false;
                 cow_len = s.kv_cow_len;
+                if (require_full_pos && at > cow_len) return false;
                 if (cow_len <= cow2_min_len() || (cow_len % blk) != 0) return false;
                 existing_cov = cow_len;
                 for (const Rows& r : s.rows) {
@@ -8914,9 +8919,9 @@ private:
     // saved.  False: it cannot be parked.  `full_live` is true only when `e_` still holds the complete
     // outgoing conversation (`best == cur_`), so disk fallback / tail compaction are allowed only then and
     // never after a partial `enter(best, at)` restore.
-    bool branch(int64_t at, bool full_live) {
+    bool branch(int64_t at, bool full_live, bool require_full_pos = false) {
         const Clock::time_point bt0 = Clock::now();
-        if (full_live && cow2_supported() && branch_kv_cow(at)) {
+        if (full_live && cow2_supported() && branch_kv_cow(at, require_full_pos)) {
             last_trace_.branch_ms += std::chrono::duration<double, std::milli>(Clock::now() - bt0).count();
             last_trace_.kv_cow_hit = true;
             try { say("parked", at, bt0, cur_, " [kv_cow]"); } catch (...) {}
