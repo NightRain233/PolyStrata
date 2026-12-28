@@ -54661,6 +54661,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_LEVIATHAN_DCUT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/solo_df2_leviathan.hpp",
+     "line": 39,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF): set =1/on/true/yes to enable AngelSpec D-cut under --leviathan for 1-shot DFlash2 solo and serve_batch solo_df2; default stays byte-identical to serial Guesses::takes() without D-cut (engine/src/poly/solo_df2_leviathan.hpp, engine/src/poly/main.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_LM_HEAD_SM120",
    "backends": [
     "cuda",
