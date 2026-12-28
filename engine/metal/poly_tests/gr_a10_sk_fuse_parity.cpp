@@ -1,6 +1,6 @@
 // metal/poly_tests/gr_a10_sk_fuse_parity.cpp - Standalone unit parity, fall-through,
-// extreme-value, 3x Metal ICB Graph capture/replay, policy checks, and DRAM-cold (>= 420 MiB)
-// micro-benchmark for opt-in Apple10 atomic-free Split-K (sk=8) GR (STRATA_METAL_GR_A10_SK_FUSE=1).
+// extreme-value, 3x Metal ICB Graph capture/replay, and policy checks
+// for opt-in Apple10 atomic-free Split-K (sk=8) GR (STRATA_METAL_GR_A10_SK_FUSE=1).
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/gr_a10.hpp"
@@ -13,17 +13,14 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -58,20 +55,6 @@ struct ScopedPlanarPackReg {
     ScopedPlanarPackReg(const ScopedPlanarPackReg&) = delete;
     ScopedPlanarPackReg& operator=(const ScopedPlanarPackReg&) = delete;
 };
-
-struct UpV5RawArgs {
-    const void* w_up = nullptr;
-    void* lo_h = nullptr;
-    const void* xn_h = nullptr;
-    float* out_mixed = nullptr;
-    void* out_xh = nullptr;
-    uint64_t row_bytes = 0;
-    int32_t n_embd = 0;
-    int32_t hc_lr = 0;
-    int32_t rows = 0;
-    int32_t pad = 0;
-};
-static_assert(sizeof(UpV5RawArgs) == 64);
 
 inline double sig64(double x) {
     const double cx = std::clamp(-x, -80.0, 80.0);
@@ -252,44 +235,6 @@ void run_fp64_down_up_ref(const std::vector<float>& xn_q,
             mix_ref[size_t(t) * size_t(n_embd) + size_t(d)] = float(acc / double(hc));
         }
     }
-}
-
-void dispatch_up_v5_k8_raw(const void* w_up, void* lo_h, const void* xn_h,
-                           float* out_mixed, void* out_xh,
-                           int n_embd, int hc_lr, int rows, g::Stream s) {
-    const uint64_t up_rb = q::row_bytes(8, hc_lr);
-    const int hc_dim = 4 * n_embd;
-    const size_t up_b = size_t(up_rb) * size_t(hc_dim);
-    const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-    const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-    const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
-    const size_t xh_b = out_xh ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
-
-    UpV5RawArgs au{};
-    au.w_up = w_up;
-    au.lo_h = lo_h;
-    au.xn_h = xn_h;
-    au.out_mixed = out_mixed;
-    au.out_xh = out_xh;
-    au.row_bytes = up_rb;
-    au.n_embd = n_embd;
-    au.hc_lr = hc_lr;
-    au.rows = rows;
-
-    const void* ptrs[5]{};
-    g::metal::Access modes[5]{};
-    size_t sizes[5]{};
-    size_t nres = 0;
-    ptrs[nres] = w_up;      modes[nres] = g::metal::Access::R; sizes[nres++] = up_b;
-    ptrs[nres] = lo_h;      modes[nres] = g::metal::Access::R; sizes[nres++] = lo_b;
-    ptrs[nres] = xn_h;      modes[nres] = g::metal::Access::R; sizes[nres++] = xn_b;
-    ptrs[nres] = out_mixed; modes[nres] = g::metal::Access::W; sizes[nres++] = out_b;
-    if (out_xh) {
-        ptrs[nres] = out_xh; modes[nres] = g::metal::Access::W; sizes[nres++] = xh_b;
-    }
-    md::dispatch("poly_gr_a10", md::gr_a10_source(), "poly_a10_gr_up_v5_q8_k8", au, s,
-                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
-                 {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
 }
 
 int check_compile_simt_source() {
@@ -1288,214 +1233,9 @@ int test_sk_fuse_icb_replay(g::Stream s, bool with_moe_ss, int rows) {
     return bad;
 }
 
-// DRAM-cold (>= 420 MiB: 200 distinct layers of [260, 8192] + [8192, 256] TileQ8_0_K8 weights = 856.6 MiB)
-// A-B-A benchmark timing 81x combined (down_inj + up_gate_mean) for M in {9, 10, 12, 16}.
-int run_bench_gr_sk_fuse(g::Stream s, bool is_a10) {
-    if (!is_a10) {
-        std::printf("SKIP --bench-gr-sk-fuse: requires Apple10 Metal 4 GPU\n");
-        return 0;
-    }
-
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;      // 8192
-    constexpr int n_out = hc_lr + hc;        // 260
-    constexpr int kLayers = 200;             // 200 * 4.283 MiB = 856.6 MiB >= 420 MiB DRAM-cold
-    constexpr int kSeedVariants = 4;
-    constexpr int kMaxBenchRows = 16;
-    constexpr double kCallsPerRd = 81.0;
-
-    p::metal_dense_a10_set_override(1);
-    p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_set_down_inj_simt_k8_override(1);
-    p::metal_gr_a10_set_sk_fuse_override(1);
-    p::warm_gr_a10_pipelines();
-
-    std::mt19937 rng(424242u);
-    std::vector<std::unique_ptr<Buffer>> wd_layers;
-    std::vector<std::unique_ptr<Buffer>> wu_layers;
-    wd_layers.reserve(kLayers);
-    wu_layers.reserve(kLayers);
-
-    size_t wd_bytes = 0;
-    size_t wu_bytes = 0;
-    for (int sv = 0; sv < kSeedVariants; ++sv) {
-        auto wd_src = make_q8_weight(hc_dim, n_out, rng, 0.08f);
-        auto wu_src = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
-        wd_bytes = wd_src.raw.size();
-        wu_bytes = wu_src.raw.size();
-        auto bd = std::make_unique<Buffer>(wd_bytes);
-        auto bu = std::make_unique<Buffer>(wu_bytes);
-        bd->put(wd_src.raw.data(), wd_bytes);
-        bu->put(wu_src.raw.data(), wu_bytes);
-        p::repack_q8_0_to_k8_inplace_gpu(bd->ptr, hc_dim, n_out, s);
-        p::repack_q8_0_to_k8_inplace_gpu(bu->ptr, hc_lr, hc_dim, s);
-        wd_layers.push_back(std::move(bd));
-        wu_layers.push_back(std::move(bu));
-    }
-    for (int l = kSeedVariants; l < kLayers; ++l) {
-        auto bd = std::make_unique<Buffer>(wd_bytes);
-        auto bu = std::make_unique<Buffer>(wu_bytes);
-        const int src_i = l % kSeedVariants;
-        ck(g::memcpy_async(bd->ptr, wd_layers[size_t(src_i)]->ptr, wd_bytes, g::kDeviceToDevice, s));
-        ck(g::memcpy_async(bu->ptr, wu_layers[size_t(src_i)]->ptr, wu_bytes, g::kDeviceToDevice, s));
-        wd_layers.push_back(std::move(bd));
-        wu_layers.push_back(std::move(bu));
-    }
-    ck(g::stream_synchronize(s));
-
-    const double layer_w_bytes = double(wd_bytes + wu_bytes);
-    const double total_mib = (layer_w_bytes * double(kLayers)) / (1024.0 * 1024.0);
-
-    auto xn_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 1.0f);
-    std::vector<uint16_t> xn_u16(xn_f.size());
-    for (size_t i = 0; i < xn_f.size(); ++i) xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
-    Buffer d_xnh(xn_u16.size() * sizeof(uint16_t));
-    d_xnh.put(xn_u16.data(), xn_u16.size() * sizeof(uint16_t));
-
-    Buffer d_loh(size_t(kMaxBenchRows) * size_t(hc_lr) * sizeof(uint16_t));
-    Buffer d_part(8ULL * size_t(kMaxBenchRows) * size_t(n_out) * sizeof(float));
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * sizeof(float));
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * sizeof(float));
-    Buffer d_xh(size_t(kMaxBenchRows) * size_t(n_embd) * sizeof(uint16_t));
-
-    // Explicit UMA pre-fault sweep over all 200 layers before timing baseline (eliminates first-touch page faults).
-    {
-        volatile uint64_t sink = 0;
-        for (int l = 0; l < kLayers; ++l) {
-            if (const auto* p_d = static_cast<const uint8_t*>(g::host_view(wd_layers[size_t(l)]->ptr))) {
-                for (size_t off = 0; off < wd_bytes; off += 4096) sink += p_d[off];
-            }
-            if (const auto* p_u = static_cast<const uint8_t*>(g::host_view(wu_layers[size_t(l)]->ptr))) {
-                for (size_t off = 0; off < wu_bytes; off += 4096) sink += p_u[off];
-            }
-        }
-        (void) sink;
-        for (int l = 0; l < kLayers; ++l) {
-            md::gr_a10_down_inj_simt_k8_raw(wd_layers[size_t(l)]->ptr, nullptr, true,
-                                            d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                                            hc_dim, hc, hc_lr, kMaxBenchRows, s);
-            dispatch_up_v5_k8_raw(wu_layers[size_t(l)]->ptr, d_loh.ptr, d_xnh.ptr,
-                                  d_mix.as(), d_xh.ptr, n_embd, hc_lr, kMaxBenchRows, s);
-        }
-        for (int l = 0; l < kLayers; ++l) {
-            md::gr_a10_sk8_fuse_raw(wd_layers[size_t(l)]->ptr, nullptr, true, wu_layers[size_t(l)]->ptr,
-                                    d_xnh.ptr, d_part.ptr, d_mix.as(), d_inj.as(), d_xh.ptr,
-                                    n_embd, hc, hc_lr, kMaxBenchRows, s);
-        }
-        ck(g::stream_synchronize(s));
-    }
-
-    // Quick correctness sanity check on layer 0 at M=12 before timing
-    {
-        constexpr int sanity_m = 12;
-        const size_t mix_n = size_t(sanity_m) * size_t(n_embd);
-        const size_t inj_n = size_t(sanity_m) * size_t(hc);
-        md::gr_a10_down_inj_simt_k8_raw(wd_layers[0]->ptr, nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                                        hc_dim, hc, hc_lr, sanity_m, s);
-        dispatch_up_v5_k8_raw(wu_layers[0]->ptr, d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
-                              n_embd, hc_lr, sanity_m, s);
-        ck(g::stream_synchronize(s));
-        auto ref_mix = d_mix.read(mix_n);
-        auto ref_inj = d_inj.read(inj_n);
-
-        md::gr_a10_sk8_fuse_raw(wd_layers[0]->ptr, nullptr, true, wu_layers[0]->ptr,
-                                d_xnh.ptr, d_part.ptr, d_mix.as(), d_inj.as(), d_xh.ptr,
-                                n_embd, hc, hc_lr, sanity_m, s);
-        ck(g::stream_synchronize(s));
-        auto em = eval_l2_err(d_mix.read(mix_n), ref_mix);
-        auto ei = eval_l2_err(d_inj.read(inj_n), ref_inj);
-        if (!em.finite || em.rel_err >= 3e-3f || !ei.finite || ei.rel_err >= 3e-3f) {
-            std::printf("FAIL --bench-gr-sk-fuse sanity check: mix_rel=%.3e inj_rel=%.3e\n",
-                        em.rel_err, ei.rel_err);
-            return 1;
-        }
-    }
-
-    auto bench_median_us = [&](auto&& fn) -> double {
-        for (int l = 0; l < kLayers; ++l) fn(l);
-        ck(g::stream_synchronize(s));
-
-        constexpr int kRounds = 5;
-        std::vector<double> round_us;
-        round_us.reserve(kRounds);
-        for (int rd = 0; rd < kRounds; ++rd) {
-            const int base = (rd * 81) % kLayers;
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < kLayers; ++i) {
-                fn((base + i) % kLayers);
-            }
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / double(kLayers);
-            round_us.push_back(us);
-        }
-        std::sort(round_us.begin(), round_us.end());
-        return round_us[kRounds / 2];
-    };
-
-    std::printf("\n=== DRAM-Cold GR Combined (down_inj + up_gate_mean) A-B-A Benchmark ===\n");
-    std::printf("Layers=%d (%.1f MiB TileQ8_0_K8 weights), n_embd=%d, hc=%d, hc_lr=%d, 81 calls/rd\n",
-                kLayers, total_mib, n_embd, hc, hc_lr);
-    std::printf("%-4s | %-15s | %9s | %8s | %10s | %11s | %s\n",
-                "M", "variant", "us/call", "GB/s", "81x ms/rd", "delta ms/rd", "base_drift_%");
-
-    for (int rows : {9, 10, 12, 16}) {
-        const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-        const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
-        const size_t xh_b = 2ULL * size_t(rows) * size_t(n_embd);
-        const size_t inj_b = 4ULL * size_t(rows) * size_t(hc);
-        const double io_bytes = layer_w_bytes + double(xn_b + out_b + xh_b + inj_b);
-
-        auto run_prod = [&](int l) {
-            md::gr_a10_down_inj_simt_k8_raw(wd_layers[size_t(l)]->ptr, nullptr, true,
-                                            d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                                            hc_dim, hc, hc_lr, rows, s);
-            dispatch_up_v5_k8_raw(wu_layers[size_t(l)]->ptr, d_loh.ptr, d_xnh.ptr,
-                                  d_mix.as(), d_xh.ptr, n_embd, hc_lr, rows, s);
-        };
-        auto run_sk8 = [&](int l) {
-            md::gr_a10_sk8_fuse_raw(wd_layers[size_t(l)]->ptr, nullptr, true, wu_layers[size_t(l)]->ptr,
-                                    d_xnh.ptr, d_part.ptr, d_mix.as(), d_inj.as(), d_xh.ptr,
-                                    n_embd, hc, hc_lr, rows, s);
-        };
-
-        const double base_start_us = bench_median_us(run_prod);
-        const double sk8_us = bench_median_us(run_sk8);
-        const double base_end_us = bench_median_us(run_prod);
-
-        const double base_start_ms = base_start_us * kCallsPerRd / 1000.0;
-        const double sk8_ms = sk8_us * kCallsPerRd / 1000.0;
-        const double base_end_ms = base_end_us * kCallsPerRd / 1000.0;
-        const double drift_pct = (base_end_us - base_start_us) / base_start_us * 100.0;
-
-        std::printf("%-4d | %-15s | %7.2fus | %6.1fGB | %8.3fms | %11s | %s\n",
-                    rows, "prod_simt+upv5", base_start_us, io_bytes / (base_start_us * 1e3),
-                    base_start_ms, "baseline", "-");
-        std::printf("%-4d | %-15s | %7.2fus | %6.1fGB | %8.3fms | %+9.3fms | %s\n",
-                    rows, "sk8_fuse", sk8_us, io_bytes / (sk8_us * 1e3),
-                    sk8_ms, sk8_ms - base_start_ms, "-");
-        std::printf("%-4d | %-15s | %7.2fus | %6.1fGB | %8.3fms | %+9.3fms | %+6.2f%%\n",
-                    rows, "base_end", base_end_us, io_bytes / (base_end_us * 1e3),
-                    base_end_ms, base_end_ms - base_start_ms, drift_pct);
-    }
-
-    p::metal_gr_a10_set_sk_fuse_override(-1);
-    p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
-    p::metal_gr_a10_set_override(-1);
-    p::metal_dense_a10_set_override(-1);
-    return 0;
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench-gr-sk-fuse") do_bench = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -1506,14 +1246,6 @@ int main(int argc, char** argv) {
                 int(md::gr_a10_sk_fuse_flag_on()));
 
     int bad = 0;
-    if (do_bench) {
-        bad += check_compile_simt_source();
-        if (is_a10) bad += check_compile_sk_fuse_pipelines();
-        if (bad == 0) bad += run_bench_gr_sk_fuse(s, is_a10);
-        ck(g::stream_destroy(s));
-        std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);
-        return bad == 0 ? 0 : 1;
-    }
 
     // Run policy & zero-compile checks FIRST before compiling any SK_FUSE pipelines.
     bad += check_policy_and_guards(is_a10, s);

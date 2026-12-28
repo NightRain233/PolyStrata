@@ -17,7 +17,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1335,7 +1334,7 @@ int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
-int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
+int test_nvfp4_256k_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
     const int n_head = 16, n_kv = 2, sel_cap = 2051, n_cells = 262144;
     const int d_inner = n_head * kDim;
     const float scale = 1.0f / std::sqrt(float(kDim));
@@ -1359,10 +1358,8 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
     d_v.put(h_v.data(), pool_bytes);
     Buffer d_part(part_floats * sizeof(float));
 
-    const int bench_rows[] = {1, 2, 4};
+    const int row_cases[] = {1, 2, 4};
     int bad = 0;
-    const int kWarm = 5;
-    const int kReps = 30;
 
     struct Cfg {
         const char* name;
@@ -1381,8 +1378,7 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
     };
 
     p::set_qsa_merge_gate_q8_for_test(1);
-    for (int rows : bench_rows) {
-        const double kv_bytes = 2.0 * double(rows) * double(sel_cap) * double(n_kv) * 144.0;
+    for (int rows : row_cases) {
         std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
         std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
         std::vector<int32_t> h_cnt(static_cast<size_t>(rows), sel_cap);
@@ -1403,8 +1399,6 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
         d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
         Buffer d_q8(q8_b);
 
-        double legacy_split_ms = 0.0;
-        double qsa_nvfp4_fast_ms = 0.0;
         std::vector<float> base_q8;
         bool skipped = false;
         for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
@@ -1416,59 +1410,32 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
             p::metal_qsa_a10_fexp_set_override(cfg.fexp);
             ck(g::memset_device(d_q8.ptr, 0xFF, q8_b));
 
-            bool ok = true;
-            for (int w = 0; w < kWarm; ++w) {
-                ok = ok && p::q4_qsa_attend_nvfp4_gated_try(
-                               d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
-                               d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                               nullptr, d_qg.as<float>(), d_q8.ptr, d_part.as<float>(), part_floats,
-                               kDim, n_head, n_kv, rows, scale, 0, s);
-            }
+            const bool ok = p::q4_qsa_attend_nvfp4_gated_try(
+                d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                nullptr, d_qg.as<float>(), d_q8.ptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, rows, scale, 0, s);
             ck(g::stream_synchronize(s));
             if (!ok) {
                 if (ci == 0) {
-                    std::printf("nvfp4_micro_bench(M=%d): SKIP (gated_try disabled)\n", rows);
+                    std::printf("nvfp4_256k_parity(M=%d): SKIP (gated_try disabled)\n", rows);
                     skipped = true;
                     break;
                 }
-                std::printf("FAIL nvfp4_micro_bench %s M=%d returned false\n", cfg.name, rows);
+                std::printf("FAIL nvfp4_256k_parity %s M=%d returned false\n", cfg.name, rows);
                 ++bad;
                 continue;
             }
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int rep = 0; rep < kReps; ++rep) {
-                (void) p::q4_qsa_attend_nvfp4_gated_try(
-                    d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
-                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                    nullptr, d_qg.as<float>(), d_q8.ptr, d_part.as<float>(), part_floats,
-                    kDim, n_head, n_kv, rows, scale, 0, s);
-            }
-            ck(g::stream_synchronize(s));
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0)
-                                  .count() /
-                              double(kReps);
-            const double gbps = (kv_bytes / (ms * 1e-3)) / 1e9;
             if (ci == 0) {
-                legacy_split_ms = ms;
                 base_q8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
-                std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) %-18s: %.4f ms (%.1f GB/s)\n",
-                            rows, sel_cap, cfg.name, ms, gbps);
             } else {
-                if (ci == 1) qsa_nvfp4_fast_ms = ms;
                 auto cand_q8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
                 char lbl[96];
-                std::snprintf(lbl, sizeof lbl, "nvfp4_bench_vs_base(M=%d,%s)", rows, cfg.name);
+                std::snprintf(lbl, sizeof lbl, "nvfp4_256k_vs_base(M=%d,%s)", rows, cfg.name);
                 bad += check_rel(cand_q8, base_q8, 2.5e-2f, lbl);
-                std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) %-18s: %.4f ms (%.1f GB/s, %.2fx)\n",
-                            rows, sel_cap, cfg.name, ms, gbps, legacy_split_ms / ms);
             }
         }
         if (skipped) break;
-        if (legacy_split_ms > 0.0 && qsa_nvfp4_fast_ms > 0.0) {
-            std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) summary: legacy_split_ms=%.4f qsa_nvfp4_fast_ms=%.4f (%.2fx)\n",
-                        rows, sel_cap, legacy_split_ms, qsa_nvfp4_fast_ms, legacy_split_ms / qsa_nvfp4_fast_ms);
-        }
     }
 
     p::metal_qsa_a10_fast_set_override(-1);
@@ -4144,253 +4111,6 @@ int test_nvfp4_mpp_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
     return bad;
 }
 
-int bench_nvfp4_mpp(g::Stream s, std::mt19937& rng, bool is_a10) {
-    if (!is_a10 || !md::qsa_a10_nvfp4_mpp_qdev_ready()) {
-        std::printf("bench_nvfp4_mpp: SKIP (requires Apple10 Metal 4 MPP)\n");
-        return 0;
-    }
-    int bad = 0;
-    constexpr int kLayers = 10;
-    constexpr int kSeqs = 64;
-    constexpr int kRowsPerSeq = 4;
-    constexpr int kRows = kSeqs * kRowsPerSeq;  // 256
-    constexpr int kHead = 16;
-    constexpr int kKv = 2;
-    constexpr int kDInner = kHead * kDim;       // 4096
-    constexpr int kPfxLen = 4096;
-    constexpr int kSfxLen = 64;
-    constexpr int kSelCap = 2048;
-    const float scale = 1.0f / std::sqrt(float(kDim));
-    const size_t nv4_rb = p::kv_nvfp4_bytes_per_row(kKv, kDim);  // 288 B/tok
-
-    HostKvPool h_pfx_tmpl = make_nvfp4_pool(kPfxLen, kKv, rng, 0.7f);
-    HostKvPool h_sfx_tmpl = make_nvfp4_pool(kSfxLen, kKv, rng, 0.7f);
-    std::vector<float> h_q = rand_vec(size_t(kRows) * size_t(kDInner), rng, -0.5f, 0.5f);
-    std::vector<int32_t> h_cnt(size_t(kRows), kSelCap);
-
-    // 1. Uncorrelated (worst-case ~50% overlap) 4-token block selection per row
-    std::vector<int32_t> h_ids_uncorr(size_t(kRows) * size_t(kSelCap), 0);
-    for (int r = 0; r < kRows; ++r) {
-        int32_t* rids = h_ids_uncorr.data() + size_t(r) * size_t(kSelCap);
-        std::vector<int> perm(static_cast<size_t>(kPfxLen / 4));
-        for (int b = 0; b < kPfxLen / 4; ++b) perm[size_t(b)] = b;
-        std::shuffle(perm.begin(), perm.end(), rng);
-        perm.resize(504);
-        std::sort(perm.begin(), perm.end());
-        int pos = 0;
-        for (int b : perm) for (int t = 0; t < 4; ++t) rids[pos++] = b * 4 + t;
-        for (int t = 0; t < 32; ++t) rids[pos++] = kPfxLen + t;
-    }
-
-    // 2. Realistic correlated speculative selection (~90% shared blocks across 4 consecutive rows of same seq)
-    std::vector<int32_t> h_ids_corr(size_t(kRows) * size_t(kSelCap), 0);
-    for (int si = 0; si < kSeqs; ++si) {
-        std::vector<int> base(static_cast<size_t>(kPfxLen / 4));
-        for (int b = 0; b < kPfxLen / 4; ++b) base[size_t(b)] = b;
-        std::shuffle(base.begin(), base.end(), rng);
-        for (int rr = 0; rr < kRowsPerSeq; ++rr) {
-            std::vector<int> pick(base.begin(), base.begin() + 454);
-            std::vector<int> pool(base.begin() + 454, base.end());
-            std::shuffle(pool.begin(), pool.end(), rng);
-            pick.insert(pick.end(), pool.begin(), pool.begin() + 50);
-            std::sort(pick.begin(), pick.end());
-            int32_t* rids = h_ids_corr.data() + size_t(si * kRowsPerSeq + rr) * size_t(kSelCap);
-            int pos = 0;
-            for (int b : pick) for (int t = 0; t < 4; ++t) rids[pos++] = b * 4 + t;
-            for (int t = 0; t < 32; ++t) rids[pos++] = kPfxLen + t;
-        }
-    }
-
-    Buffer d_q(h_q);
-    Buffer d_ids(size_t(kRows) * size_t(kSelCap) * sizeof(int32_t));
-    Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
-    d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
-
-    const size_t out_n = size_t(kRows) * size_t(kDInner);
-    Buffer d_out(out_n * sizeof(float));
-    Buffer d_out_ref(out_n * sizeof(float));
-    const size_t part_floats = size_t(kRows) * size_t(kHead) * 16u * size_t(kDim + 2);
-    Buffer d_part(part_floats * sizeof(float));
-    const size_t qh_bytes = md::qsa_a10_nvfp4_mpp_qh_bytes(kRows, kKv);
-    Buffer d_qh(qh_bytes);
-
-    struct BenchCfg {
-        const char* name;
-        int kind;  // 0=base chunk32, 1=qdev raw, 2=host try auto
-        int splits;
-    };
-    const BenchCfg cfgs[] = {
-        {"baseline_chunk32_s16_A1", 0, 16},
-        {"nvfp4_mpp_qdev_s2",       1,  2},
-        {"nvfp4_mpp_qdev_s4",       1,  4},
-        {"nvfp4_mpp_host_try_auto", 2,  0},
-        {"baseline_chunk32_s16_A2", 0, 16},
-    };
-
-    auto run_pole = [&](const char* pole_name, bool cold_indep, const std::vector<int32_t>& ids_vec) {
-        d_ids.put(ids_vec.data(), ids_vec.size() * sizeof(int32_t));
-        const size_t pfx_one_b = size_t(kPfxLen) * nv4_rb;
-        const size_t sfx_one_b = size_t(kSfxLen) * nv4_rb;
-        const int n_pfx_per_layer = cold_indep ? kSeqs : 1;
-        const double total_kv_mb = double(kLayers) * double(2 * (size_t(n_pfx_per_layer) * pfx_one_b + size_t(kSeqs) * sfx_one_b)) / (1024.0 * 1024.0);
-
-        struct LayerKv {
-            Buffer pfx_k, pfx_v, sfx_k, sfx_v, d_descs, d_groups;
-            std::vector<md::QsaA10SeqsDevDesc> h_descs;
-            int n_groups = 0;
-            std::vector<const void*> kv_refs;
-            LayerKv(size_t pk_b, size_t sk_b)
-                : pfx_k(pk_b), pfx_v(pk_b), sfx_k(sk_b), sfx_v(sk_b),
-                  d_descs(size_t(kRows) * sizeof(md::QsaA10SeqsDevDesc)),
-                  d_groups(size_t(kRows) * sizeof(md::QsaA10SeqsGroupDesc)),
-                  h_descs(size_t(kRows)) {}
-        };
-
-        std::vector<std::unique_ptr<LayerKv>> layers;
-        layers.reserve(kLayers);
-        for (int L = 0; L < kLayers; ++L) {
-            auto lk = std::make_unique<LayerKv>(size_t(n_pfx_per_layer) * pfx_one_b, size_t(kSeqs) * sfx_one_b);
-            for (int pi = 0; pi < n_pfx_per_layer; ++pi) {
-                ck(g::memcpy_async(static_cast<uint8_t*>(lk->pfx_k.ptr) + size_t(pi) * pfx_one_b,
-                                   h_pfx_tmpl.k_nvfp4.data(), pfx_one_b, g::kHostToDevice, s));
-                ck(g::memcpy_async(static_cast<uint8_t*>(lk->pfx_v.ptr) + size_t(pi) * pfx_one_b,
-                                   h_pfx_tmpl.v_nvfp4.data(), pfx_one_b, g::kHostToDevice, s));
-            }
-            for (int si = 0; si < kSeqs; ++si) {
-                ck(g::memcpy_async(static_cast<uint8_t*>(lk->sfx_k.ptr) + size_t(si) * sfx_one_b,
-                                   h_sfx_tmpl.k_nvfp4.data(), sfx_one_b, g::kHostToDevice, s));
-                ck(g::memcpy_async(static_cast<uint8_t*>(lk->sfx_v.ptr) + size_t(si) * sfx_one_b,
-                                   h_sfx_tmpl.v_nvfp4.data(), sfx_one_b, g::kHostToDevice, s));
-            }
-            lk->kv_refs = {lk->pfx_k.ptr, lk->pfx_v.ptr, lk->sfx_k.ptr, lk->sfx_v.ptr};
-            for (int r = 0; r < kRows; ++r) {
-                const int si = r / kRowsPerSeq;
-                const int pi = cold_indep ? si : 0;
-                lk->h_descs[size_t(r)].k_data = static_cast<uint8_t*>(lk->sfx_k.ptr) + size_t(si) * sfx_one_b;
-                lk->h_descs[size_t(r)].v_data = static_cast<uint8_t*>(lk->sfx_v.ptr) + size_t(si) * sfx_one_b;
-                lk->h_descs[size_t(r)].pfx_k_data = static_cast<uint8_t*>(lk->pfx_k.ptr) + size_t(pi) * pfx_one_b;
-                lk->h_descs[size_t(r)].pfx_v_data = static_cast<uint8_t*>(lk->pfx_v.ptr) + size_t(pi) * pfx_one_b;
-                lk->h_descs[size_t(r)].pfx_len = kPfxLen;
-            }
-            lk->d_descs.put(lk->h_descs.data(), lk->h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
-            std::vector<md::QsaA10SeqsGroupDesc> hg;
-            for (int r = 0; r < kRows; r += 2) {
-                md::QsaA10SeqsGroupDesc g{};
-                const auto& d0 = lk->h_descs[size_t(r)];
-                g.k_data = d0.k_data; g.v_data = d0.v_data;
-                g.pfx_k_data = d0.pfx_k_data; g.pfx_v_data = d0.pfx_v_data;
-                g.pfx_len = d0.pfx_len; g.row0 = r; g.qt = 2;
-                hg.push_back(g);
-            }
-            lk->n_groups = int(hg.size());
-            lk->d_groups.put(hg.data(), hg.size() * sizeof(md::QsaA10SeqsGroupDesc));
-            layers.push_back(std::move(lk));
-        }
-        ck(g::stream_synchronize(s));
-
-        auto run_one_step = [&](const BenchCfg& cfg, float* out_ptr) {
-            for (int L = 0; L < kLayers; ++L) {
-                const auto& lk = *layers[size_t(L)];
-                if (cfg.kind == 0) {
-                    for (int off = 0; off < kRows; off += p::Q4MetalKvSeqs::kMax) {
-                        const int m = std::min(p::Q4MetalKvSeqs::kMax, kRows - off);
-                        p::Q4MetalKvSeqs sq{};
-                        sq.n_rows = m;
-                        sq.is_nvfp4 = 1;
-                        for (int r = 0; r < m; ++r) {
-                            const auto& dd = lk.h_descs[size_t(off + r)];
-                            sq.k_data[r] = const_cast<void*>(dd.k_data);
-                            sq.v_data[r] = const_cast<void*>(dd.v_data);
-                            sq.pfx_k_data[r] = dd.pfx_k_data;
-                            sq.pfx_v_data[r] = dd.pfx_v_data;
-                            sq.pfx_len[r] = dd.pfx_len;
-                        }
-                        if (!md::qsa_a10_attend_seqs_nvfp4_raw(
-                                d_q.as<float>() + size_t(off) * size_t(kDInner), sq,
-                                d_ids.as<int32_t>() + size_t(off) * size_t(kSelCap), kSelCap,
-                                d_cnt.as<int32_t>() + off,
-                                nullptr, nullptr, out_ptr + size_t(off) * size_t(kDInner), nullptr,
-                                d_part.as<float>(), part_floats, kDim, kHead, kKv, scale, s,
-                                true, 1, cfg.splits)) {
-                            std::printf("FAIL bench baseline launch\n");
-                            ++bad;
-                            return;
-                        }
-                    }
-                } else if (cfg.kind == 1) {
-                    if (!md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
-                            d_q.as<float>(), d_qh.ptr, qh_bytes,
-                            lk.d_groups.as<md::QsaA10SeqsGroupDesc>(), lk.n_groups,
-                            lk.kv_refs.data(), lk.kv_refs.size(), kRows, true,
-                            d_ids.as<int32_t>(), kSelCap, d_cnt.as<int32_t>(),
-                            nullptr, nullptr, out_ptr, nullptr,
-                            d_part.as<float>(), part_floats, kDim, kHead, kKv, scale, s,
-                            cfg.splits, true)) {
-                        std::printf("FAIL bench %s launch\n", cfg.name);
-                        ++bad;
-                        return;
-                    }
-                } else {
-                    if (!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
-                            d_q.as<float>(), lk.h_descs.data(), kRows, true,
-                            d_ids.as<int32_t>(), kSelCap, d_cnt.as<int32_t>(),
-                            nullptr, nullptr, out_ptr, nullptr,
-                            d_part.as<float>(), 2179584u, kDim, kHead, kKv, scale, s)) {
-                        std::printf("FAIL bench %s launch\n", cfg.name);
-                        ++bad;
-                        return;
-                    }
-                }
-            }
-        };
-
-        // Pre-fault entire UMA pool via 2 throwaway GPU sweeps before timing baseline.
-        for (int pf = 0; pf < 2; ++pf) run_one_step(cfgs[0], d_out_ref.as<float>());
-        ck(g::stream_synchronize(s));
-        const auto ref_out = d_out_ref.read<float>(out_n);
-
-        std::printf("\n=== 10L NVFP4 QSA Bench: %s (R=%d, G=%d, n_kv=%d, D=%d, sel=%d, KV=%.1f MiB) ===\n",
-                    pole_name, kRows, kHead / kKv, kKv, kDim, kSelCap, total_kv_mb);
-        const double logical_kv_gb = double(kLayers) * double(kRows) * double(kSelCap) * double(2 * nv4_rb) / 1e9;
-        const double logical_gflops = double(kLayers) * 4.0 * double(kRows) * double(kHead) * double(kSelCap) * double(kDim) / 1e9;
-
-        constexpr int kWarm = 3;
-        constexpr int kReps = 12;
-        double base_a1_ms = 0.0;
-        for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
-            const auto& cfg = cfgs[ci];
-            if (cfg.kind == 2) p::metal_qsa_a10_nvfp4_mpp_set_override(1);
-            for (int w = 0; w < kWarm; ++w) run_one_step(cfg, d_out.as<float>());
-            ck(g::stream_synchronize(s));
-
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < kReps; ++r) run_one_step(cfg, d_out.as<float>());
-            ck(g::stream_synchronize(s));
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0).count() / double(kReps);
-            if (cfg.kind == 2) p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
-            if (ci == 0) base_a1_ms = ms;
-            const auto got = d_out.read<float>(out_n);
-            const ErrStats es = compute_err(got, ref_out);
-            if (es.nonfin > 0 || es.max_abs > 2e-3f) {
-                std::printf("  FAIL parity on bench %s: nonfin=%d max_abs=%.3e\n", cfg.name, es.nonfin, es.max_abs);
-                ++bad;
-            }
-            const double gbps = logical_kv_gb / (ms * 1e-3);
-            const double tflops = (logical_gflops * 1e-3) / (ms * 1e-3);
-            std::printf("  %-26s : %7.3f ms/step | %6.1f GB/s | %5.2f TF/s | %5.2fx | max_abs=%.2e\n",
-                        cfg.name, ms, gbps, tflops, base_a1_ms / ms, es.max_abs);
-        }
-    };
-
-    run_pole("SHARED-4K CORR-90% (SLC-hot, 64x4K_nvfp4)", false, h_ids_corr);
-    run_pole("SHARED-4K UNCORR-50% (SLC-hot worst-case)", false, h_ids_uncorr);
-    run_pole("INDEP-4K CORR-90% (DRAM-cold 1.46 GiB)",   true,  h_ids_corr);
-    run_pole("INDEP-4K UNCORR-50% (DRAM-cold worst)",    true,  h_ids_uncorr);
-    p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
-    return bad;
-}
-
 int test_a9_cow_fast_solo_and_seqs(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     const int n_head = 16;
@@ -4841,184 +4561,19 @@ int test_a9_cow_fast_solo_and_seqs(g::Stream s, std::mt19937& rng) {
         }
     }
 
-    // 3. Gate 0 Part A timing printout (A9_COW_BENCH): median us over 40 iters after 8 warmup iters
-    {
-        const int sel_cap = 2048;
-        const int pfx_len = 2048;
-        const int sfx_cells = 512;
-        const int tile_rows = 256;
-
-        HostKvPool nv4_tile = make_nvfp4_pool(tile_rows, n_kv, rng, 0.7f);
-        const size_t nv4_rb = nv4_tile.nvfp4_rb;
-        const size_t nv4_tile_b = size_t(tile_rows) * nv4_rb;
-        auto tile_bytes = [&](const std::vector<uint8_t>& src, int n_rows) {
-            std::vector<uint8_t> dst(size_t(n_rows) * nv4_rb);
-            for (size_t off = 0; off < dst.size(); off += nv4_tile_b) {
-                const size_t chunk = std::min(nv4_tile_b, dst.size() - off);
-                std::memcpy(dst.data() + off, src.data(), chunk);
-            }
-            return dst;
-        };
-        auto h_nv4_pfx_k = tile_bytes(nv4_tile.k_nvfp4, pfx_len);
-        auto h_nv4_pfx_v = tile_bytes(nv4_tile.v_nvfp4, pfx_len);
-        auto h_nv4_sfx_k = tile_bytes(nv4_tile.k_nvfp4, sfx_cells);
-        auto h_nv4_sfx_v = tile_bytes(nv4_tile.v_nvfp4, sfx_cells);
-        Buffer d_nv4_pfx_k(h_nv4_pfx_k.size()); d_nv4_pfx_k.put(h_nv4_pfx_k.data(), h_nv4_pfx_k.size());
-        Buffer d_nv4_pfx_v(h_nv4_pfx_v.size()); d_nv4_pfx_v.put(h_nv4_pfx_v.data(), h_nv4_pfx_v.size());
-        Buffer d_nv4_sfx_k(h_nv4_sfx_k.size()); d_nv4_sfx_k.put(h_nv4_sfx_k.data(), h_nv4_sfx_k.size());
-        Buffer d_nv4_sfx_v(h_nv4_sfx_v.size()); d_nv4_sfx_v.put(h_nv4_sfx_v.data(), h_nv4_sfx_v.size());
-
-        HostKvPool q8_pfx = make_kv_pool(pfx_len, n_kv, /*is_q8=*/true, rng, 0, 0, 0.7f);
-        HostKvPool q8_sfx = make_kv_pool(sfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.5f);
-        DevKvPool dq8_pfx(q8_pfx), dq8_sfx(q8_sfx);
-
-        p::QsaKv2Seg nv4_pfx{};
-        nv4_pfx.k_nvfp4 = d_nv4_pfx_k.as<uint8_t>();
-        nv4_pfx.v_nvfp4 = d_nv4_pfx_v.as<uint8_t>();
-        nv4_pfx.pfx_len = pfx_len;
-
-        auto bench_median_us = [&](auto&& fn) -> double {
-            for (int w = 0; w < 8; ++w) {
-                if (!fn()) ++bad;
-                ck(g::stream_synchronize(s));
-            }
-            std::vector<double> samples;
-            samples.reserve(40);
-            for (int it = 0; it < 40; ++it) {
-                const auto t0 = std::chrono::steady_clock::now();
-                if (!fn()) ++bad;
-                ck(g::stream_synchronize(s));
-                const auto t1 = std::chrono::steady_clock::now();
-                samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
-            }
-            std::sort(samples.begin(), samples.end());
-            return 0.5 * (samples[19] + samples[20]);
-        };
-
-        p::set_qsa_merge_gate_q8_for_test(1);
-        p::metal_qsa_a10_fast_set_override(0);
-        p::metal_qsa_a10_merge_v2_set_override(0);
-        p::metal_qsa_a10_fexp_set_override(0);
-        p::metal_qsa_nvfp4_fast_set_override(1);
-
-        const int bench_rows[] = {1, 2, 4, 8};
-        for (int rows : bench_rows) {
-            const size_t q_n = size_t(rows) * size_t(d_inner);
-            const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
-            std::vector<float> h_q = rand_vec(q_n, rng, -0.5f, 0.5f);
-            std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
-            std::vector<int32_t> h_cnt(static_cast<size_t>(rows), sel_cap);
-            std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), 0);
-            const int total_cells = pfx_len + sfx_cells;
-            for (int r = 0; r < rows; ++r) {
-                int32_t* rp = h_ids.data() + size_t(r) * size_t(sel_cap);
-                for (int j = 0; j < sel_cap; ++j) {
-                    rp[j] = (j * total_cells) / sel_cap;
-                }
-            }
-            Buffer d_q(h_q), d_qg(h_qg);
-            Buffer d_ids(h_ids.size() * sizeof(int32_t));
-            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
-            Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
-            d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
-            Buffer d_q8(q8_b);
-
-            p::Q4MetalKvSeqs seqs_nv4{};
-            seqs_nv4.n_rows = rows;
-            seqs_nv4.is_nvfp4 = 1;
-            p::Q4MetalKvSeqs seqs_q8{};
-            seqs_q8.n_rows = rows;
-            seqs_q8.is_q8 = 1;
-            for (int r = 0; r < rows; ++r) {
-                seqs_nv4.k_data[r] = d_nv4_sfx_k.ptr;
-                seqs_nv4.v_data[r] = d_nv4_sfx_v.ptr;
-                seqs_nv4.pfx_k_data[r] = d_nv4_pfx_k.ptr;
-                seqs_nv4.pfx_v_data[r] = d_nv4_pfx_v.ptr;
-                seqs_nv4.pfx_len[r] = pfx_len;
-
-                seqs_q8.k_data[r] = dq8_sfx.k_buf.ptr;
-                seqs_q8.k_scales[r] = dq8_sfx.k_sc.ptr;
-                seqs_q8.v_data[r] = dq8_sfx.v_buf.ptr;
-                seqs_q8.v_scales[r] = dq8_sfx.v_sc.ptr;
-                seqs_q8.pfx_k_data[r] = dq8_pfx.k_buf.ptr;
-                seqs_q8.pfx_k_scales[r] = dq8_pfx.k_sc.ptr;
-                seqs_q8.pfx_v_data[r] = dq8_pfx.v_buf.ptr;
-                seqs_q8.pfx_v_scales[r] = dq8_pfx.v_sc.ptr;
-                seqs_q8.pfx_len[r] = pfx_len;
-            }
-
-            p::metal_qsa_a9_cow_fast_set_override(0);
-            const double solo_base_us = bench_median_us([&]() {
-                return p::q4_qsa_attend_nvfp4_gated_try(
-                    d_q.as<float>(), d_nv4_sfx_k.as<uint8_t>(), d_nv4_sfx_v.as<uint8_t>(),
-                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                    nullptr, d_qg.as<float>(), d_q8.ptr, d_part.as<float>(), part_floats,
-                    kDim, n_head, n_kv, rows, scale, 0, s, &nv4_pfx);
-            });
-            p::metal_qsa_a9_cow_fast_set_override(1);
-            const double solo_fast_us = bench_median_us([&]() {
-                return p::q4_qsa_attend_nvfp4_gated_try(
-                    d_q.as<float>(), d_nv4_sfx_k.as<uint8_t>(), d_nv4_sfx_v.as<uint8_t>(),
-                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                    nullptr, d_qg.as<float>(), d_q8.ptr, d_part.as<float>(), part_floats,
-                    kDim, n_head, n_kv, rows, scale, 0, s, &nv4_pfx);
-            });
-
-            const double seqs_nv4_base_us = bench_median_us([&]() {
-                return p::q4_attend_seqs_256_qsa_metal(
-                    d_q.as<float>(), seqs_nv4, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                    sel_cap, nullptr, d_qg.as<float>(), d_q8.ptr, n_head, n_kv, scale, s);
-            });
-            const double seqs_nv4_fast_us = bench_median_us([&]() {
-                return p::q4_qsa_a10_attend_seqs(
-                    d_q.as<float>(), seqs_nv4, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                    d_qg.as<float>(), nullptr, nullptr, d_q8.ptr, d_part.as<float>(), part_floats,
-                    kDim, n_head, n_kv, scale, s);
-            });
-
-            const double seqs_q8_base_us = bench_median_us([&]() {
-                return p::q4_attend_seqs_256_qsa_metal(
-                    d_q.as<float>(), seqs_q8, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                    sel_cap, nullptr, d_qg.as<float>(), d_q8.ptr, n_head, n_kv, scale, s);
-            });
-            const double seqs_q8_fast_us = bench_median_us([&]() {
-                return p::q4_qsa_a10_attend_seqs(
-                    d_q.as<float>(), seqs_q8, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                    d_qg.as<float>(), nullptr, nullptr, d_q8.ptr, d_part.as<float>(), part_floats,
-                    kDim, n_head, n_kv, scale, s);
-            });
-
-            std::printf("A9_COW_BENCH R=%d solo_nvfp4_cow: base=%.1f us fast=%.1f us (%.2fx)\n",
-                        rows, solo_base_us, solo_fast_us, solo_base_us / std::max(solo_fast_us, 1e-6));
-            std::printf("A9_COW_BENCH R=%d seqs_nvfp4_cow: base=%.1f us fast=%.1f us (%.2fx)\n",
-                        rows, seqs_nv4_base_us, seqs_nv4_fast_us,
-                        seqs_nv4_base_us / std::max(seqs_nv4_fast_us, 1e-6));
-            std::printf("A9_COW_BENCH R=%d seqs_q8_cow:    base=%.1f us fast=%.1f us (%.2fx)\n",
-                        rows, seqs_q8_base_us, seqs_q8_fast_us,
-                        seqs_q8_base_us / std::max(seqs_q8_fast_us, 1e-6));
-        }
-    }
-
     p::metal_qsa_a10_fast_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
     p::metal_qsa_a10_fexp_set_override(-1);
     p::metal_qsa_nvfp4_fast_set_override(-1);
     p::metal_qsa_a9_cow_fast_set_override(-1);
     p::set_qsa_merge_gate_q8_for_test(-1);
-    std::printf("a9_cow_fast_solo_and_seqs (0-ULP solo + multi-seq NVFP4/Q8 + bench): %s\n", bad ? "FAIL" : "OK");
+    std::printf("a9_cow_fast_solo_and_seqs (0-ULP solo + multi-seq NVFP4/Q8): %s\n", bad ? "FAIL" : "OK");
     return bad;
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool bench_mpp = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench-nvfp4-mpp") == 0) {
-            bench_mpp = true;
-        }
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -5026,20 +4581,12 @@ int main(int argc, char** argv) {
     std::mt19937 rng(0x51A10u);
 
     int bad = 0;
-    if (bench_mpp) {
-        bad += test_nvfp4_mpp_parity(s, rng, is_a10);
-        bad += bench_nvfp4_mpp(s, rng, is_a10);
-        ck(g::stream_destroy(s));
-        std::printf("poly_qsa_a10_parity (--bench-nvfp4-mpp): %s\n", bad ? "FAIL" : "PASS");
-        return bad ? 1 : 0;
-    }
-
     bad += test_policy_and_guards(s, is_a10);
     bad += test_pipeline_compile();
     bad += test_single_seq_parity(s, rng);
     bad += test_nvfp4_parity_and_guards(s, rng);
     bad += test_nvfp4_cow_fail_closed(s, rng);
-    bad += test_nvfp4_micro_bench(s, rng, is_a10);
+    bad += test_nvfp4_256k_parity(s, rng, is_a10);
     bad += test_multi_seq_parity(s, rng);
     bad += test_multi_seq_cow_parity(s, rng, is_a10);
     bad += test_qsa_a10_solo_cow_parity(s, rng, is_a10);

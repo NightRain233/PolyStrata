@@ -11,11 +11,9 @@
 
 #include "ggml.h"
 
-#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -281,40 +279,8 @@ Caches make_caches(int dim, int n_head, int kv_heads, int n_rows) {
     return c;
 }
 
-// attend() and attend_int8() over the same numbers: the fp16 caches and the int8 ones hold the same K and V, so a
-// token's output must agree to within the quantization's own error.  This is what says the dp4a path - the
-// query's codes against the key's, scaled by the two blocks' deltas - is the attention it replaced.
 // dequant_int8_to_f16 against the same thing done on the host, half by half: the kernel that puts a Q8_0 cache back
 // onto the fp16 path (llama.cpp converts a quantized cache to f16 the same way, for the same reason).
-// What the pass costs: it is O(rows), against an attention that is O(rows^2), so the question is only whether it
-// is small next to the GEMM it buys back.
-void bench_dequant(int dim, int kv_heads, int n_rows) {
-    const int pd = dim / kQ8_0Values;
-    const int64_t n_blocks = (int64_t) n_rows * kv_heads * pd;
-    const size_t nh = (size_t) n_blocks * kQ8_0Values;
-    int8_t* dc = (int8_t*) dev_alloc(nh);
-    uint16_t* dd = (uint16_t*) dev_alloc((size_t) n_blocks * sizeof(uint16_t));
-    uint16_t* dh = (uint16_t*) dev_alloc(nh * sizeof(uint16_t));
-    cudaMemset(dc, 1, nh);
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
-    for (int i = 0; i < 3; ++i) dequant_int8_to_f16(dc, dd, dh, n_blocks, nullptr);
-    cudaEventRecord(a, nullptr);
-    for (int i = 0; i < 20; ++i) dequant_int8_to_f16(dc, dd, dh, n_blocks, nullptr);
-    cudaEventRecord(b, nullptr);
-    cudaEventSynchronize(b);
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, a, b);
-    ms /= 20.0f;
-    std::printf("  dequant one layer of %d tokens: %.3f ms (%.1f MiB of halves)\n", n_rows, ms,
-                (double) nh * 2.0 / 1048576.0);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-    for (void* p : {(void*) dc, (void*) dd, (void*) dh})
-        cudaFree(p);
-}
-
 void case_dequant_kernel(int dim, int n_head, int kv_heads, int n_rows) {
     const Caches c = make_caches(dim, n_head, kv_heads, n_rows);
     const int pd = dim / kQ8_0Values;
@@ -593,181 +559,6 @@ void case_attend_rows_batch(const char* name, int dim, int n_head, int kv_heads,
                     (void*) dout_b})
         cudaFree(p);
 }
-void bench_attend(int dim, int n_head, int kv_heads, int n_keys, int reps, int rows = 1) {
-    const Caches c = make_caches(dim, n_head, kv_heads, n_keys);
-    const int pd = dim / kQ8_0Values;
-
-    float* dq = (float*) dev_alloc(c.qf.size() * sizeof(float));
-    uint16_t* dkh = (uint16_t*) dev_alloc(c.kh.size() * sizeof(uint16_t));
-    uint16_t* dvh = (uint16_t*) dev_alloc(c.vh.size() * sizeof(uint16_t));
-    int8_t* dkc = (int8_t*) dev_alloc(c.kc.size());
-    uint16_t* dkd = (uint16_t*) dev_alloc(c.kd.size() * sizeof(uint16_t));
-    int8_t* dvc = (int8_t*) dev_alloc(c.vc.size());
-    uint16_t* dvd = (uint16_t*) dev_alloc(c.vd.size() * sizeof(uint16_t));
-    int8_t* dqc = (int8_t*) dev_alloc((size_t) n_head * dim);
-    uint16_t* dqd = (uint16_t*) dev_alloc((size_t) n_head * pd * sizeof(uint16_t));
-    float* dscore = (float*) dev_alloc((size_t) rows * n_head * n_keys * sizeof(float));
-    float* dout = (float*) dev_alloc((size_t) rows * n_head * dim * sizeof(float));
-    cudaMemcpy(dq, c.qf.data(), c.qf.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dkh, c.kh.data(), c.kh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(dvh, c.vh.data(), c.vh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(dkc, c.kc.data(), c.kc.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dkd, c.kd.data(), c.kd.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(dvc, c.vc.data(), c.vc.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dvd, c.vd.data(), c.vd.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-
-    // a decode: one token at the end of n_keys rows (the span the score kernels walk comes from pos and rows)
-    const int64_t pos = n_keys - rows;
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
-    const auto once = [&](bool q8) {
-        if (q8)
-            attend_int8(dq, KvInt8{dqc, dqd}, KvInt8{dkc, dkd}, KvInt8{dvc, dvd}, pos, rows, dscore, rows, dout, dim,
-                      n_head, kv_heads, c.scale, nullptr, 0, 0, false, nullptr, 0);
-        else
-            attend(dq, dkh, dvh, pos, rows, dscore, rows, dout, dim, n_head, kv_heads, c.scale, nullptr, 0, 0, false,
-                   nullptr, 0);
-    };
-    const auto time_it = [&](bool q8) {
-        cudaEventRecord(a);
-        for (int i = 0; i < reps; ++i) once(q8);
-        cudaEventRecord(b);
-        cudaEventSynchronize(b);
-        float ms = 0.0f;
-        cudaEventElapsedTime(&ms, a, b);
-        return ms / (float) reps;
-    };
-    for (int i = 0; i < 20; ++i) once(false), once(true);   // warm up, and let the clock settle
-    // A round is a few hundred launches of tens of microseconds, so the card's clock and whatever else is on it
-    // move a mean by more than the difference being measured.  Alternate which side goes first and compare the two
-    // of a round - they then saw the same clock - reporting the middle pair and, for reference, the best of each.
-    constexpr int ROUNDS = 7;
-    float fp16[ROUNDS], q8ms[ROUNDS];
-    for (int r = 0; r < ROUNDS; ++r) {
-        if (r % 2 == 0) {
-            fp16[r] = time_it(false);
-            q8ms[r] = time_it(true);
-        } else {
-            q8ms[r] = time_it(true);
-            fp16[r] = time_it(false);
-        }
-    }
-    float ratio[ROUNDS];
-    for (int r = 0; r < ROUNDS; ++r) ratio[r] = q8ms[r] / fp16[r];
-    std::sort(ratio, ratio + ROUNDS);
-    const float h = *std::min_element(fp16, fp16 + ROUNDS), q = *std::min_element(q8ms, q8ms + ROUNDS);
-    std::printf("  %d keys x %d q: fp16 %.3f ms, q8 %.3f ms -> q8 is %.2fx  (median of %d; best %.2fx)\n",
-                n_keys, rows, h, q, ratio[ROUNDS / 2], ROUNDS, q / h);
-
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-    for (void* p : {(void*) dq, (void*) dkh, (void*) dvh, (void*) dkc, (void*) dkd, (void*) dvc, (void*) dvd,
-                    (void*) dqc, (void*) dqd, (void*) dscore, (void*) dout})
-        cudaFree(p);
-}
-
-// The prompt path's two ways, head to head.  A batch of `rows` queries at the end of `n_keys` rows: cuBLAS over the
-// fp16 cache (attend_batch -- what --kv fp16 does, and what the int8 cache is converted onto, so it is the number
-// the quantized path has to beat once its conversion pass is counted) against the q8 kernels over the quantized
-// cache (attend_int8, queries quantized first as the engine does).  Both get the engine's own scores scratch,
-// chunk * n_head * max_context floats (Qwen35's chunk_ at the context the run uses).
-// Which resource each one is up against is what makes the difference readable: bytes moved over the card's
-// bandwidth says whether a cache half the size is worth anything at all.
-void bench_attend_batch(int dim, int n_head, int kv_heads, int n_keys, int rows, int chunk, int reps) {
-    const Caches c = make_caches(dim, n_head, kv_heads, n_keys);
-    const int pd = dim / kQ8_0Values;
-    const size_t qn = (size_t) rows * n_head * dim;
-    const size_t score_floats = (size_t) chunk * n_head * n_keys;
-    const size_t work_floats = (size_t) rows * n_head * (dim + dim / 2 + 3) + 1;
-
-    // a batch's queries: make_caches() has one token's worth
-    std::vector<float> qf(qn);
-    {
-        std::mt19937 rng(909u);
-        std::normal_distribution<float> g(0.0f, 1.0f);
-        for (float& x : qf) x = g(rng);
-    }
-
-    float* dq = (float*) dev_alloc(qn * sizeof(float));
-    uint16_t* dkh = (uint16_t*) dev_alloc(c.kh.size() * sizeof(uint16_t));
-    uint16_t* dvh = (uint16_t*) dev_alloc(c.vh.size() * sizeof(uint16_t));
-    int8_t* dkc = (int8_t*) dev_alloc(c.kc.size());
-    uint16_t* dkd = (uint16_t*) dev_alloc(c.kd.size() * sizeof(uint16_t));
-    int8_t* dvc = (int8_t*) dev_alloc(c.vc.size());
-    uint16_t* dvd = (uint16_t*) dev_alloc(c.vd.size() * sizeof(uint16_t));
-    int8_t* dqc = (int8_t*) dev_alloc(qn);
-    uint16_t* dqd = (uint16_t*) dev_alloc((size_t) rows * n_head * pd * sizeof(uint16_t));
-    float* dscore = (float*) dev_alloc(score_floats * sizeof(float));
-    float* dwork = (float*) dev_alloc(work_floats * sizeof(float));
-    float* dout = (float*) dev_alloc(qn * sizeof(float));
-
-    cudaMemcpy(dq, qf.data(), qn * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dkh, c.kh.data(), c.kh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(dvh, c.vh.data(), c.vh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(dkc, c.kc.data(), c.kc.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dkd, c.kd.data(), c.kd.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(dvc, c.vc.data(), c.vc.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dvd, c.vd.data(), c.vd.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-
-    void* blas = nullptr;
-    if (cublasCreate((cublasHandle_t*) &blas) != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "cublasCreate failed\n");
-        std::exit(2);
-    }
-
-    const int64_t pos = n_keys - rows;
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
-    const auto once_batch = [&] {
-        attend_batch(blas, dq, dkh, dvh, pos, rows, dscore, score_floats, dwork, dout, dim, n_head, kv_heads, c.scale,
-                     nullptr, 0, 0, false);
-    };
-    const auto once_q8 = [&] {
-        store_int8(dq, dqc, dqd, n_head, dim, 0, rows, nullptr);   // the batch's queries in the cache's own form
-        attend_int8(dq, KvInt8{dqc, dqd}, KvInt8{dkc, dkd}, KvInt8{dvc, dvd}, pos, rows, dscore, chunk, dout, dim,
-                  n_head, kv_heads, c.scale, nullptr, 0, 0, false, nullptr, 0);
-    };
-    const auto time_it = [&](bool q8) {
-        cudaEventRecord(a);
-        for (int i = 0; i < reps; ++i) {
-            if (q8) once_q8();
-            else once_batch();
-        }
-        cudaEventRecord(b);
-        cudaEventSynchronize(b);
-        float ms = 0.0f;
-        cudaEventElapsedTime(&ms, a, b);
-        return ms / (float) reps;
-    };
-    for (int i = 0; i < 3; ++i) once_batch(), once_q8();   // warm up, and let the clock settle
-    constexpr int ROUNDS = 5;
-    float fp16[ROUNDS], q8ms[ROUNDS];
-    for (int r = 0; r < ROUNDS; ++r) {
-        if (r % 2 == 0) {
-            fp16[r] = time_it(false);
-            q8ms[r] = time_it(true);
-        } else {
-            q8ms[r] = time_it(true);
-            fp16[r] = time_it(false);
-        }
-    }
-    float ratio[ROUNDS];
-    for (int r = 0; r < ROUNDS; ++r) ratio[r] = q8ms[r] / fp16[r];
-    std::sort(ratio, ratio + ROUNDS);
-    const float h = *std::min_element(fp16, fp16 + ROUNDS), q = *std::min_element(q8ms, q8ms + ROUNDS);
-    std::printf("  prompt %d keys x %d q (chunk %d): cuBLAS %8.3f ms, q8 %8.3f ms -> q8 is %.2fx"
-                "  (median of %d; best %.2fx)\n",
-                n_keys, rows, chunk, h, q, ratio[ROUNDS / 2], ROUNDS, q / h);
-
-    cublasDestroy((cublasHandle_t) blas);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-    for (void* p : {(void*) dq, (void*) dkh, (void*) dvh, (void*) dkc, (void*) dkd, (void*) dvc, (void*) dvd,
-                    (void*) dqc, (void*) dqd, (void*) dscore, (void*) dwork, (void*) dout})
-        cudaFree(p);
-}
 
 }  // namespace
 
@@ -798,14 +589,6 @@ int main() {
     case_attend_rows_batch("rows  8, window 512 of a 1024 ring", 256, 16, 8, 1024, 8, 512, 1024);
     case_attend_rows_batch("rows  1, window 256 of a 1024 ring", 256, 16, 8, 1024, 1, 256, 1024);
     case_attend_rows_batch("rows  8, window 256 of a 1024 ring", 256, 16, 8, 1024, 8, 256, 1024);
-#ifndef STRATA_USE_HIP
-    if (int8_tensor_cores()) {
-        double tm = 0.0, td = 0.0;
-        probe_mma_speed(&tm, &td);
-        std::printf("  one 16x8x256 product x20000 x384 warps: mma %.1f ms, dp4a %.1f ms -> mma is %.1fx\n",
-                    tm, td, td / tm);
-    }
-#endif
     for (int kind = 0; kind < 4; ++kind) {
         char name[96];
         std::snprintf(name, sizeof name, "store_int8 rows=5 kind=%d", kind);
@@ -818,9 +601,6 @@ int main() {
     case_error("the half-step bound", n_kv, head_dim, 4);
     case_dequant_kernel(256, 16, 2, 64);
     case_dequant_kernel(256, 16, 2, 3000);
-    std::printf("=== what the dequantizing pass costs ===\n");
-    bench_dequant(256, 2, 8192);
-    bench_dequant(256, 2, 32768);
     case_dequant("dequant round trip, 8 keys", head_dim, 16, n_kv, 8);
     case_dequant("dequant round trip, 512 keys", head_dim, 16, n_kv, 512);
     case_attend("attend vs attend_int8, 8 keys", head_dim, 16, n_kv, 8);
@@ -855,37 +635,6 @@ int main() {
     case_attend("attend vs attend_int8, 64-value heads, 64 keys", 64, 32, 8, 64);
     case_attend("attend vs attend_int8, 64-value heads, 512 keys", 64, 32, 8, 512);
     case_attend("attend vs attend_int8, 64-value heads, 3000 keys", 64, 32, 8, 3000);
-    std::printf("=== the score path, fp16 vs %d-value blocks (16 heads over 2, dim 256) ===\n", kQ8_0Values);
-    bench_attend(head_dim, 16, n_kv, 512, 300);
-    bench_attend(head_dim, 16, n_kv, 2048, 200);
-    bench_attend(head_dim, 16, n_kv, 4096, 80);
-    bench_attend(head_dim, 16, n_kv, 16384, 30);
-    bench_attend(head_dim, 16, n_kv, 8192, 50);
-    bench_attend(head_dim, 16, n_kv, 32768, 20);
-    std::printf("=== 24B-A2B's shape: 32 heads of 64 values, 8 of them holding keys ===\n");
-    bench_attend(64, 32, 8, 2048, 100);
-    bench_attend(64, 32, 8, 8192, 50);
-    bench_attend(64, 32, 8, 32768, 20);
-    bench_attend(64, 32, 8, 8192, 40, 8);
-    std::printf("=== a prompt batch: 8 queries at a time ===\n");
-    bench_attend(head_dim, 16, n_kv, 2048, 60, 8);
-    bench_attend(head_dim, 16, n_kv, 4096, 60, 8);
-    bench_attend(head_dim, 16, n_kv, 16384, 25, 8);
-    bench_attend(head_dim, 16, n_kv, 8192, 40, 8);
-    bench_attend(head_dim, 16, n_kv, 32768, 12, 8);
-    std::printf("=== how far does a bigger chunk go? (8192 keys) ===\n");
-    bench_attend(head_dim, 16, n_kv, 8192, 30, 1);
-    bench_attend(head_dim, 16, n_kv, 8192, 20, 16);
-    bench_attend(head_dim, 16, n_kv, 8192, 15, 32);
-    bench_attend(head_dim, 16, n_kv, 8192, 10, 64);
-
-    // The prompt path's two ways.  `rows` 512 is the engine's token block: kAttendResults caps cuBLAS's chunk of
-    // queries there, and `chunk` 32 is Qwen35's chunk_ at a 32k context, the scratch both sides have to fit in.
-    std::printf("=== the prompt path: cuBLAS over the halves against the q8 kernels over the codes ===\n");
-    bench_attend_batch(head_dim, 16, n_kv, 8192, 512, 32, 10);
-    bench_attend_batch(head_dim, 16, n_kv, 16384, 512, 32, 8);
-    bench_attend_batch(head_dim, 16, n_kv, 32768, 512, 32, 5);
-    bench_attend_batch(head_dim, 16, n_kv, 32768, 512, 64, 5);
 
     std::printf("ok: %d checks\n", checks);
     return 0;

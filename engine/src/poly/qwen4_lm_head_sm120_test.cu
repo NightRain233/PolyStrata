@@ -1,9 +1,8 @@
-// src/poly/qwen4_lm_head_sm120_test.cu - 0-ULP exact argmax parity + benchmark for opt-in
+// src/poly/qwen4_lm_head_sm120_test.cu - 0-ULP exact argmax parity for opt-in
 // STRATA_POLY_LM_HEAD_SM120=1 4-bit bit-plane LM head (Q8_0, Q4_K, Q5_K, Q6_K) against native_mmvq + likeliest_rows.
 //
 // Usage:
 //   poly_qwen4_lm_head_sm120_test          (parity + CUDA Graph replay; exit 0 pass, 77 skip on <sm_80 / no GPU)
-//   poly_qwen4_lm_head_sm120_test --bench  (also runs 248,320 x 2,048 A/B microbenchmark for T=1,4,8,16)
 #include "qwen4_lm_head_sm120.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -18,7 +17,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
-#include <string>
 #include <vector>
 
 namespace {
@@ -259,177 +257,9 @@ void run_parity_case(int ggml_type, int n_in, int n_out, cudaStream_t st, std::m
                 type_name(ggml_type), n_out, n_in, test_graph ? " + CUDA Graph" : "");
 }
 
-void run_bench(int ggml_type, int n_in, int n_out, cudaStream_t st, std::mt19937& rng) {
-    std::vector<uint8_t> h_w;
-    fill_random_weights(ggml_type, n_in, n_out, h_w, rng);
-    void* d_w = nullptr;
-    ck(cudaMalloc(&d_w, h_w.size()), "bench d_w");
-    ck(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "bench h2d w");
-
-    Q4BitplaneHead* head = q4_lm_head_sm120_create(ggml_type, d_w, n_in, n_out);
-    if (!head) {
-        std::fprintf(stderr, "bench skip: could not create bitplane head for %s %dx%d\n",
-                     type_name(ggml_type), n_out, n_in);
-        cudaFree(d_w);
-        return;
-    }
-
-#if defined(STRATA_USE_HIP)
-    constexpr int kMaxT = 64;
-#else
-    constexpr int kMaxT = 16;
-#endif
-    float* d_x = nullptr;
-    void* d_xq = nullptr;
-    float* d_logits = nullptr;
-    Likeliest* d_picks = nullptr;
-    ck(cudaMalloc(&d_x, (size_t) kMaxT * (size_t) n_in * sizeof(float)), "bench d_x");
-    ck(cudaMalloc(&d_xq, (size_t) kMaxT * strata::kernels::native_q8_1_bytes(n_in)), "bench d_xq");
-    ck(cudaMalloc(&d_logits, (size_t) kMaxT * (size_t) n_out * sizeof(float)), "bench d_logits");
-    ck(cudaMalloc(&d_picks, kMaxT * sizeof(Likeliest)), "bench d_picks");
-
-    std::normal_distribution<float> xdist(0.0f, 1.0f);
-    std::vector<float> h_x((size_t) kMaxT * (size_t) n_in);
-    for (float& v : h_x) v = xdist(rng);
-    // Correlate each token's hidden state with a distinct winning row (realistic LLM top-1 margin ~15-20 sigma
-    // above bulk vocab so Stage 1 pruning reflects real LM-head workloads instead of isotropic white noise).
-    const size_t rb = row_bytes_for_type(ggml_type, n_in);
-    for (int t = 0; t < kMaxT; ++t) {
-        const int win = (int) (((uint32_t) (t * 15137 + 4219)) % (uint32_t) n_out);
-        const uint8_t* rptr = h_w.data() + (size_t) win * rb;
-        float* xt = h_x.data() + (size_t) t * (size_t) n_in;
-        if (ggml_type == 8) {
-            const int nb32 = n_in / 32;
-            for (int b = 0; b < nb32; ++b) {
-                const uint8_t* blk = rptr + (size_t) b * 34u;
-                for (int j = 0; j < 32; ++j) {
-                    const float w = (float) (int8_t) blk[2 + j] / 127.0f;
-                    xt[b * 32 + j] = 0.5f * xt[b * 32 + j] + 1.2f * w;
-                }
-            }
-        } else if (ggml_type == 14) {
-            const int nsb = n_in / 256;
-            for (int sb = 0; sb < nsb; ++sb) {
-                const uint8_t* blk = rptr + (size_t) sb * 210u;
-                const uint8_t* ql = blk;
-                const uint8_t* qh = blk + 128;
-                const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
-                for (int half = 0; half < 2; ++half) {
-                    const uint8_t* qlh = ql + 64 * half;
-                    const uint8_t* qhh = qh + 32 * half;
-                    const int8_t* sch = sc + 8 * half;
-                    for (int l = 0; l < 32; ++l) {
-                        const int is = l / 16;
-                        const int q1 = (int) ((qlh[l] & 0xF) | (((qhh[l] >> 0) & 3) << 4)) - 32;
-                        const int q2 = (int) ((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) - 32;
-                        const int q3 = (int) ((qlh[l] >> 4) | (((qhh[l] >> 4) & 3) << 4)) - 32;
-                        const int q4 = (int) ((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4)) - 32;
-                        const int base = sb * 256 + half * 128;
-                        xt[base + l +  0] = 0.5f * xt[base + l +  0] + 1.2f * ((float) (sch[is + 0] * q1) / 1024.0f);
-                        xt[base + l + 32] = 0.5f * xt[base + l + 32] + 1.2f * ((float) (sch[is + 2] * q2) / 1024.0f);
-                        xt[base + l + 64] = 0.5f * xt[base + l + 64] + 1.2f * ((float) (sch[is + 4] * q3) / 1024.0f);
-                        xt[base + l + 96] = 0.5f * xt[base + l + 96] + 1.2f * ((float) (sch[is + 6] * q4) / 1024.0f);
-                    }
-                }
-            }
-        } else if (ggml_type == 12 || ggml_type == 13) {
-            const int nsb = n_in / 256;
-            const size_t bbytes = (ggml_type == 13) ? 176u : 144u;
-            const size_t qoff = (ggml_type == 13) ? 48u : 16u;
-            for (int sb = 0; sb < nsb; ++sb) {
-                const uint8_t* blk = rptr + (size_t) sb * bbytes;
-                const uint8_t* qs = blk + qoff;
-                for (int pair = 0; pair < 4; ++pair) {
-                    for (int j = 0; j < 32; ++j) {
-                        const uint8_t b = qs[pair * 32 + j];
-                        const float w0 = ((float) (b & 0xF) - 7.5f) / 7.5f;
-                        const float w1 = ((float) (b >> 4) - 7.5f) / 7.5f;
-                        const int base = sb * 256 + pair * 64;
-                        xt[base + j]      = 0.5f * xt[base + j]      + 1.2f * w0;
-                        xt[base + 32 + j] = 0.5f * xt[base + 32 + j] + 1.2f * w1;
-                    }
-                }
-            }
-        }
-    }
-    ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d x");
-
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    ck(cudaEventCreate(&ev0), "ev0");
-    ck(cudaEventCreate(&ev1), "ev1");
-
-    std::printf("\nBENCH %s [%d x %d] (raw=%.1f MiB, bitplane=%.1f MiB):\n",
-                type_name(ggml_type), n_out, n_in,
-                h_w.size() / 1048576.0, q4_lm_head_sm120_bytes(head) / 1048576.0);
-#if defined(STRATA_USE_HIP)
-    const int Ts[] = {1, 4, 8, 16, 24, 32, 48, 64};
-#else
-    const int Ts[] = {1, 4, 8, 16};
-#endif
-    for (int T : Ts) {
-        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * T, 1, st);
-        // Warmup + verify parity on the full 248K shape too!
-        ref_mmvq_chunked(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
-        likeliest_rows(d_logits, n_out, T, d_picks, st);
-        std::vector<Likeliest> h_ref(T), h_bp(T);
-        ck(cudaMemcpyAsync(h_ref.data(), d_picks, (size_t) T * sizeof(Likeliest), cudaMemcpyDeviceToHost, st), "bench ref");
-        q4_lm_head_sm120_pick_likeliest(head, d_xq, T, d_picks, st);
-        ck(cudaMemcpyAsync(h_bp.data(), d_picks, (size_t) T * sizeof(Likeliest), cudaMemcpyDeviceToHost, st), "bench bp");
-        ck(cudaStreamSynchronize(st), "bench parity sync");
-        for (int t = 0; t < T; ++t) {
-            if (h_ref[t].token != h_bp[t].token) {
-                std::fprintf(stderr, "FAIL bench parity %s %dx%d T=%d t=%d ref=%d bp=%d\n",
-                             type_name(ggml_type), n_out, n_in, T, t, h_ref[t].token, h_bp[t].token);
-                std::exit(1);
-            }
-        }
-
-        constexpr int kWarm = 5, kIters = 25;
-        for (int i = 0; i < kWarm; ++i) {
-            ref_mmvq_chunked(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
-            likeliest_rows(d_logits, n_out, T, d_picks, st);
-        }
-        ck(cudaEventRecord(ev0, st), "rec ref0");
-        for (int i = 0; i < kIters; ++i) {
-            ref_mmvq_chunked(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
-            likeliest_rows(d_logits, n_out, T, d_picks, st);
-        }
-        ck(cudaEventRecord(ev1, st), "rec ref1");
-        ck(cudaEventSynchronize(ev1), "sync ref");
-        float ms_ref = 0.0f;
-        ck(cudaEventElapsedTime(&ms_ref, ev0, ev1), "elapsed ref");
-
-        for (int i = 0; i < kWarm; ++i) {
-            q4_lm_head_sm120_pick_likeliest(head, d_xq, T, d_picks, st);
-        }
-        ck(cudaEventRecord(ev0, st), "rec bp0");
-        for (int i = 0; i < kIters; ++i) {
-            q4_lm_head_sm120_pick_likeliest(head, d_xq, T, d_picks, st);
-        }
-        ck(cudaEventRecord(ev1, st), "rec bp1");
-        ck(cudaEventSynchronize(ev1), "sync bp");
-        float ms_bp = 0.0f;
-        ck(cudaEventElapsedTime(&ms_bp, ev0, ev1), "elapsed bp");
-
-        const float avg_ref = ms_ref / kIters;
-        const float avg_bp = ms_bp / kIters;
-        std::printf("  T=%2d: native_mmvq+likeliest = %.3f ms, bitplane = %.3f ms, speedup = %.2fx (0-ULP exact)\n",
-                    T, avg_ref, avg_bp, avg_ref / avg_bp);
-    }
-
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    q4_lm_head_sm120_destroy(head);
-    cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_logits); cudaFree(d_picks);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
-    }
-
+int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return 77;
     if (!q4_lm_head_sm120_supported()) {
@@ -449,12 +279,6 @@ int main(int argc, char** argv) {
     for (int t : types) {
         run_parity_case(t, 2048, 4096, st, rng, /*test_graph=*/(t == 14 || t == 8));
         run_parity_case(t, 2048, 1003, st, rng, /*test_graph=*/false);   // non-multiple of 64 (n_tiles % 4 != 0)
-    }
-
-    if (do_bench) {
-        run_bench(14, 2048, 248320, st, rng);   // Q6_K Qwen4-35B vocab
-        run_bench(8,  2048, 248320, st, rng);   // Q8_0 Qwen4-35B vocab
-        run_bench(12, 2048, 248320, st, rng);   // Q4_K Qwen4-35B vocab
     }
 
     ck(cudaStreamDestroy(st), "destroy stream");

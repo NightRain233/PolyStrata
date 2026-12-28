@@ -1,5 +1,5 @@
-// metal/poly_tests/router_a10_parity.cpp - Unit parity, Split-K coherence stress, Metal ICB Graph
-// capture/replay, and A/B micro-benchmark for Apple10 Metal 4 Router + Shared-Gate and Fused Route+Group
+// metal/poly_tests/router_a10_parity.cpp - Unit parity, Split-K coherence stress, and Metal ICB Graph
+// capture/replay for Apple10 Metal 4 Router + Shared-Gate and Fused Route+Group
 // (router_a10: poly_a10_router_shgate_{bf16,f32} + poly_a10_route_group_desc_v2 / v3_{r16,r32}).
 //
 // Runs on all Macs:
@@ -11,7 +11,7 @@
 //    poly_a10_router_shgate_{bf16,f32} vs exact FP32 CPU reference and q4_router_plus_shgate across
 //    rows={4,8,12,15,16}, n_expert={64,70,256}, n_embd={384,768,2048,4096}, SK={1,2,4}, 0xFF NaN
 //    poisoning, 1000-iteration back-to-back Split-K coherence stress test + tile_arrive==0 check,
-//    ICB Graph capture & 3x bitwise-identical replay, and optional --bench A/B.
+//    and ICB Graph capture & 3x bitwise-identical replay.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/hw_topo.hpp"
@@ -24,7 +24,6 @@
 #include "strata/poly/kernels.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -35,7 +34,6 @@
 #include <numeric>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -1653,139 +1651,9 @@ int test_apple10_graph_replay(g::Stream s) {
     return bad;
 }
 
-void run_apple10_bench(g::Stream s) {
-    constexpr int kNi = 2048, kNExp = 256, kNUsed = 8;
-    constexpr int kCopies = 64;  // 64 * 1 MiB = 64 MiB rotation to stay cold in L2/SLC
-
-    std::mt19937 rng(2026u);
-    std::normal_distribution<float> wdist(0.0f, 0.25f);
-    std::vector<uint16_t> w_bf16(size_t(kNExp) * size_t(kNi));
-    for (uint16_t& b : w_bf16) b = f32_to_bf16_rne(wdist(rng));
-    std::vector<float> w_sh(static_cast<size_t>(kNi));
-    for (float& v : w_sh) v = wdist(rng);
-
-    const size_t w_bytes = w_bf16.size() * sizeof(uint16_t);
-    const size_t wsh_bytes = w_sh.size() * sizeof(float);
-    std::vector<std::unique_ptr<Buffer>> w_rot, wsh_rot;
-    for (int i = 0; i < kCopies; ++i) {
-        auto bw = std::make_unique<Buffer>(w_bytes);
-        bw->put(w_bf16.data(), w_bytes);
-        w_rot.push_back(std::move(bw));
-        auto bs = std::make_unique<Buffer>(wsh_bytes);
-        bs->put(w_sh.data(), wsh_bytes);
-        wsh_rot.push_back(std::move(bs));
-    }
-
-    auto x_host = make_unit_rms_x(32, kNi, 9001u);
-    Buffer d_x(x_host);
-    Buffer d_xh(32ULL * size_t(kNi) * sizeof(uint16_t));
-    md::dense_a10_f32_to_half_raw(d_x.as(), d_xh.ptr, 32 * kNi, s);
-    ck(g::stream_synchronize(s));
-
-    Buffer d_rl(32ULL * size_t(kNExp) * sizeof(float));
-    Buffer d_sg(32ULL * sizeof(float));
-    Buffer d_ids(256ULL * sizeof(int32_t));
-    Buffer d_wts(256ULL * sizeof(float));
-    Buffer d_grp(k::kMmvqIdsGroupBytes);
-
-    auto measure_us = [&](auto&& fn) {
-        for (int w = 0; w < 8; ++w) fn(w);
-        ck(g::stream_synchronize(s));
-        double best = 1e30;
-        constexpr int kReps = 128;
-        for (int rd = 0; rd < 5; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < kReps; ++i) fn(i);
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / kReps;
-            best = std::min(best, us);
-        }
-        return best;
-    };
-
-    std::printf("\n=== Apple10 router_a10 isolated shgate_us A/B (n_embd=%d, n_expert=%d, BF16) ===\n",
-                kNi, kNExp);
-    std::printf("%4s | %9s | %9s | %10s | %10s | %10s | %8s | %10s\n",
-                "rows", "q4_us", "v1_sk4", "v3_r4tile", "v3_r8tile", "v3_r16tile", "v3/q4", "40L_v3_ms");
-
-    for (int rows : {4, 8, 12, 16, 24, 32}) {
-        if (rows > p::metal_a10_max_decode_rows()) continue;
-        const double q4_us = measure_us([&](int it) {
-            const size_t c = size_t(it % kCopies);
-            p::q4_router_plus_shgate(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_x.as(),
-                                     d_rl.as(), d_sg.as(), kNi, kNExp, rows, s);
-        });
-        p::metal_router_a10_v3_set_override(0);
-        const double v1_us = measure_us([&](int it) {
-            const size_t c = size_t(it % kCopies);
-            p::metal_router_a10_shgate(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_xh.ptr, d_x.as(),
-                                       d_rl.as(), d_sg.as(), kNi, kNExp, rows, s);
-        });
-        p::metal_router_a10_v3_set_override(-1);
-
-        const double v3_r4 = measure_us([&](int it) {
-            const size_t c = size_t(it % kCopies);
-            md::router_a10_shgate_v3_raw(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_xh.ptr, d_x.as(),
-                                         d_rl.as(), d_sg.as(), kNi, kNExp, rows, s, 0);
-        });
-        const double v3_r8 = measure_us([&](int it) {
-            const size_t c = size_t(it % kCopies);
-            md::router_a10_shgate_v3_raw(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_xh.ptr, d_x.as(),
-                                         d_rl.as(), d_sg.as(), kNi, kNExp, rows, s, 3);
-        });
-        const double v3_r16 = measure_us([&](int it) {
-            const size_t c = size_t(it % kCopies);
-            md::router_a10_shgate_v3_raw(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_xh.ptr, d_x.as(),
-                                         d_rl.as(), d_sg.as(), kNi, kNExp, rows, s, 4);
-        });
-        std::printf("%4d | %9.2f | %9.2f | %10.2f | %10.2f | %10.2f | %7.2fx | %10.3f\n",
-                    rows, q4_us, v1_us, v3_r4, v3_r8, v3_r16, q4_us / v3_r4, v3_r4 * 40.0 / 1000.0);
-    }
-
-    std::printf("\n=== Apple10 router_a10 full route+group vs baseline A/B (n_embd=%d, n_expert=%d, n_used=%d, BF16) ===\n",
-                kNi, kNExp, kNUsed);
-    std::printf("%4s | %10s | %10s | %10s | %8s | %11s | %11s\n",
-                "rows", "base_us", "v1_us", "v3_us", "v3_spdup", "40L_base_ms", "40L_v3_ms");
-
-    for (int rows : {4, 8, 12, 16, 24, 32}) {
-        if (rows > p::metal_a10_max_decode_rows()) continue;
-        const int rr = rows * kNUsed;
-        auto run_base = [&](int it) {
-            const size_t c = size_t(it % kCopies);
-            p::q4_router_plus_shgate(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_x.as(),
-                                     d_rl.as(), d_sg.as(), kNi, kNExp, rows, s);
-            p::route_rows(d_rl.as(), kNExp, kNUsed, rows, 0, 1.0f, nullptr, nullptr, true, 0.0f,
-                          d_ids.as<int32_t>(), d_wts.as(), s);
-            md::moe_a10_group_sort_desc_raw(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
-        };
-        auto run_a10 = [&](int it) {
-            const size_t c = size_t(it % kCopies);
-            p::metal_router_a10_shgate(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_xh.ptr, d_x.as(),
-                                       d_rl.as(), d_sg.as(), kNi, kNExp, rows, s);
-            p::metal_router_a10_route_group_desc(d_rl.as(), kNExp, kNUsed, rows, 1.0f, 0.0f,
-                                                 d_ids.as<int32_t>(), d_wts.as(), d_grp.ptr, s);
-        };
-
-        const double base_us = measure_us(run_base);
-        p::metal_router_a10_v3_set_override(0);
-        const double v1_full_us = measure_us(run_a10);
-        p::metal_router_a10_v3_set_override(1);
-        const double v3_us = measure_us(run_a10);
-        p::metal_router_a10_v3_set_override(-1);
-        std::printf("%4d | %10.2f | %10.2f | %10.2f | %7.2fx | %11.3f | %11.3f\n",
-                    rows, base_us, v1_full_us, v3_us, base_us / v3_us, base_us * 40.0 / 1000.0, v3_us * 40.0 / 1000.0);
-    }
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -1906,7 +1774,6 @@ int main(int argc, char** argv) {
             bad += test_apple10_small_n_router_parity(s);
             bad += test_apple10_splitk_stress_1000(s);
             bad += test_apple10_graph_replay(s);
-            if (do_bench) run_apple10_bench(s);
         } else {
             bad += test_route_group_desc_v3_parity(s);
             std::printf("FAIL Apple10: metal_router_a10_enabled() remained false\n");

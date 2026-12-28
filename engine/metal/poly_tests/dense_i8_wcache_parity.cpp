@@ -1,5 +1,5 @@
 // metal/poly_tests/dense_i8_wcache_parity.cpp - Policy, 0-ULP parity, cross-layer persistence,
-// invalidation, cross-stream safety, arena-full fallback, and 30L microbenchmark for the opt-in
+// invalidation, cross-stream safety, and arena-full fallback for the opt-in
 // STRATA_METAL_DENSE_I8_WCACHE=1 persistent dense INT8 W_i8 dequant cache.
 #include "test_utils.hpp"
 #include "../src/poly/gr_mpp_i8.hpp"
@@ -13,7 +13,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,7 +21,6 @@
 #include <limits>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -731,74 +729,6 @@ int test_arena_full_fallback(p::Mmq& mmq, g::Stream stream) {
     return bad;
 }
 
-void run_microbench(p::Mmq& mmq, g::Stream stream, bool force_bench) {
-    const md::DqCacheStats st0 = md::metal_dense_i8_wcache_stats();
-    if (!force_bench && st0.arena_bytes < (300ULL << 20)) {
-        std::printf("SKIP microbench 30L x nr2048_nc4096 R=192 (arena_bytes=%zu < 300 MiB; pass --bench to force)\n",
-                    st0.arena_bytes);
-        return;
-    }
-    constexpr int kLayers = 30;
-    constexpr int nr = 2048, nc = 4096, rows = 192;
-    constexpr int kIters = 5;
-    const auto wf = rand_values(size_t(nr) * size_t(nc), 0.5f, 0xa100ULL);
-    const auto packed = quantize_q8_0(nr, nc, wf);
-    const auto x = rand_values(size_t(rows) * size_t(nc), 0.7f, 0xa200ULL);
-
-    std::vector<std::unique_ptr<Buffer>> weights;
-    weights.reserve(kLayers);
-    for (int l = 0; l < kLayers; ++l) {
-        auto b = std::make_unique<Buffer>(packed.size());
-        b->put(packed.data(), packed.size());
-        weights.push_back(std::move(b));
-    }
-    Buffer dx(x);
-    Buffer qx(p::Mmq::q8_bytes(rows, nc));
-    Buffer out(size_t(rows) * size_t(nr) * sizeof(float));
-    p::Mmq::quantize(dx.as(), nullptr, qx.ptr, GGML_TYPE_Q8_0, nc, nc, rows, stream);
-    ck(g::stream_synchronize(stream));
-
-    md::set_dense_i8_mode(2, /*force_non_a10=*/true, 1, 512, 0);
-
-    auto run_step = [&]() {
-        for (int l = 0; l < kLayers; ++l) {
-            mmq.mul(weights[l]->ptr, GGML_TYPE_Q8_0, nr, nc, 0, 1, qx.ptr, nullptr, nullptr, rows, rows, out.as(), nr, stream);
-        }
-        ck(g::stream_synchronize(stream));
-    };
-
-    // wcache=0 baseline
-    md::metal_dense_i8_wcache_clear();
-    md::metal_dense_i8_wcache_set_override(0);
-    run_step();  // warmup
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int it = 0; it < kIters; ++it) run_step();
-    const double off_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kIters;
-
-    // wcache=1 cold
-    md::metal_dense_i8_wcache_clear();
-    md::metal_dense_i8_wcache_reset_stats();
-    md::metal_dense_i8_wcache_set_override(1);
-    const auto t1 = std::chrono::steady_clock::now();
-    run_step();
-    const double cold_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    const md::DqCacheStats st_cold = md::metal_dense_i8_wcache_stats();
-
-    // wcache=1 warm
-    const auto t2 = std::chrono::steady_clock::now();
-    for (int it = 0; it < kIters; ++it) run_step();
-    const double warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count() / kIters;
-    const md::DqCacheStats st_warm = md::metal_dense_i8_wcache_stats();
-
-    std::printf("BENCH 30L x nr=%d nc=%d R=%d Q8_0: wcache=0 %.3f ms/step | cold %.3f ms (misses=%llu hits=%llu) | "
-                "warm %.3f ms/step (misses=%llu hits=%llu, used=%.1f/%.1f MiB)\n",
-                nr, nc, rows, off_ms, cold_ms,
-                (unsigned long long) st_cold.misses, (unsigned long long) st_cold.hits,
-                warm_ms, (unsigned long long) st_warm.misses, (unsigned long long) st_warm.hits,
-                double(st_warm.used_bytes) / double(1ULL << 20),
-                double(st_warm.arena_bytes) / double(1ULL << 20));
-}
-
 struct HalfToI8ArgsHost {
     const void* p[3]{};
     int32_t rows = 0;
@@ -822,26 +752,6 @@ void dispatch_f32_to_i8_row(const float* src, int8_t* dst, float* scales, int ro
     const uint32_t tg = (cols <= 512) ? 32u : ((cols <= 1024) ? 64u : ((cols <= 2048) ? 128u : 256u));
     const g::metal::Access modes[3] = {g::metal::Access::R, g::metal::Access::W, g::metal::Access::W};
     const size_t sizes[3] = {4ULL * size_t(rows) * size_t(cols), size_t(rows) * size_t(cols), 4ULL * size_t(rows)};
-    ck(g::metal::dispatch(s, pipe, &a, sizeof(a), {uint32_t(rows), 1u, 1u}, {tg, 1u, 1u}, 0u,
-                          {a.p, 3u, true, nullptr, modes, sizes}));
-}
-
-void dispatch_half_to_i8_row(const void* src, int8_t* dst, float* scales, int rows, int cols, g::Stream s) {
-    std::string err;
-    auto* pipe = g::metal::pipeline("poly_mm", md::mm_source().c_str(), "poly_half_to_i8_row", err, /*fast_math=*/false);
-    if (!pipe) {
-        std::fprintf(stderr, "FATAL: poly_half_to_i8_row compile failed: %s\n", err.c_str());
-        std::exit(1);
-    }
-    HalfToI8ArgsHost a{};
-    a.p[0] = src;
-    a.p[1] = dst;
-    a.p[2] = scales;
-    a.rows = rows;
-    a.cols = cols;
-    const uint32_t tg = (cols <= 2048) ? 128u : 256u;
-    const g::metal::Access modes[3] = {g::metal::Access::R, g::metal::Access::W, g::metal::Access::W};
-    const size_t sizes[3] = {2ULL * size_t(rows) * size_t(cols), size_t(rows) * size_t(cols), 4ULL * size_t(rows)};
     ck(g::metal::dispatch(s, pipe, &a, sizeof(a), {uint32_t(rows), 1u, 1u}, {tg, 1u, 1u}, 0u,
                           {a.p, 3u, true, nullptr, modes, sizes}));
 }
@@ -1565,306 +1475,10 @@ int test_mul_pair_parity(p::Mmq& mmq, g::Stream s1, const md::MetalHwTopo* resto
     return bad;
 }
 
-void run_bench_r256(p::Mmq& mmq, g::Stream stream) {
-    std::printf("\n==================== R=192/256 DRAM-COLD MICROBENCH ====================\n");
-    md::set_dense_i8_mode(2, /*force_non_a10=*/true, 1, 256, 0);
-    md::set_dense_i8_r256_opt_for_test(0);
-    md::metal_dense_i8_wcache_set_override(1);
-
-    struct BenchShape {
-        const char* label;
-        int nr;
-        int nc;
-        int layers;      // sized so W_i8 pool >= 440 MiB (DRAM-cold vs 96 MiB SLC)
-        int step_calls;  // Qwen4 calls/step
-    };
-    const BenchShape shapes[] = {
-        {"S1_gr_down_260x8192",     260,  8192, 210,  81},
-        {"S2_wo_2048x4096",         2048, 4096,  56,  40},
-        {"S34_unfused_512x2048",    512,  2048, 420, 100},  // 80 sh_gate/sh_up + 20 wk/wv
-        {"S34_fused_1024x2048",     1024, 2048, 210,  50},  // 40 sh_gu + 10 wkv
-    };
-
-    for (int rows : {192, 256}) {
-        std::printf("\n--- R = %d (pre-faulted >= 440 MiB DRAM-cold pools, warm PersistentWCache + DenseI8XCache) ---\n", rows);
-        double base_total_unfused_ms = 0.0;
-        double opt_total_unfused_ms = 0.0;
-        double opt_s1_ms = 0.0, opt_s2_ms = 0.0, opt_s34_unfused_ms = 0.0, opt_s34_fused_ms = 0.0;
-        std::string best_names[4];
-
-        for (int si = 0; si < 4; ++si) {
-            const auto& sh = shapes[si];
-            md::metal_dense_i8_wcache_clear();
-            md::metal_dense_i8_wcache_reset_stats();
-
-            const auto wf = rand_values(size_t(sh.nr) * size_t(sh.nc), 0.5f, 0xe100ULL + uint64_t(si) * 97ULL);
-            const auto packed = quantize_q8_0(sh.nr, sh.nc, wf);
-            const auto x = rand_values(size_t(rows) * size_t(sh.nc), 0.7f, 0xe200ULL + uint64_t(rows) + uint64_t(si));
-
-            std::vector<std::unique_ptr<Buffer>> ws;
-            ws.reserve(size_t(sh.layers));
-            for (int l = 0; l < sh.layers; ++l) {
-                auto b = std::make_unique<Buffer>(packed.size());
-                b->put(packed.data(), packed.size());
-                ws.push_back(std::move(b));
-            }
-            Buffer dx(x);
-            Buffer qx(p::Mmq::q8_bytes(rows, sh.nc));
-            Buffer out(size_t(rows) * size_t(sh.nr) * sizeof(float));
-            p::Mmq::quantize(dx.as(), nullptr, qx.ptr, GGML_TYPE_Q8_0, sh.nc, sh.nc, rows, stream);
-            ck(g::stream_synchronize(stream));
-
-            // Pre-size DqStore for max split-K (sk=16 if nc>=4096 else sk=8) so base never reallocates and DenseI8XCache stays 100% hit.
-            md::set_dense_i8_row_tile_for_test(
-                sh.nc >= 4096 ? md::DenseI8RowTile::SplitKDyn16_64x64 : md::DenseI8RowTile::SplitKDyn8_64x64);
-            mmq.mul(ws[0]->ptr, GGML_TYPE_Q8_0, sh.nr, sh.nc, 0, 1, qx.ptr, nullptr, nullptr, rows, rows, out.as(), sh.nr, stream);
-            ck(g::stream_synchronize(stream));
-
-            // Populate PersistentWCache & pre-fault all L layers on GPU BEFORE timing.
-            md::set_dense_i8_row_tile_for_test(md::DenseI8RowTile::SplitK2_64x64);
-            for (int pre = 0; pre < 3; ++pre) {
-                p::DenseI8EpochScope ep(uint64_t(1000 + si * 10 + pre));
-                for (int l = 0; l < sh.layers; ++l) {
-                    mmq.mul(ws[l]->ptr, GGML_TYPE_Q8_0, sh.nr, sh.nc, 0, 1, qx.ptr, nullptr, nullptr, rows, rows, out.as(), sh.nr, stream);
-                }
-                ck(g::stream_synchronize(stream));
-            }
-            const md::DqCacheStats st_pop = md::metal_dense_i8_wcache_stats();
-            const double pool_mib = double(st_pop.used_bytes) / double(1ULL << 20);
-            std::printf("\n[%s] R=%d L=%d (W_i8=%.1f MiB, step_calls=%d, misses=%llu):\n",
-                        sh.label, rows, sh.layers, pool_mib, sh.step_calls, (unsigned long long) st_pop.misses);
-
-            auto time_variant = [&](md::DenseI8RowTile tile, int iters, uint64_t ep_id, uint64_t& xhits_out) -> double {
-                md::set_dense_i8_row_tile_for_test(tile);
-                p::DenseI8EpochScope ep(ep_id);
-                // 1 warmup pass to populate DenseI8XCache for this epoch + prewarm pipeline
-                for (int l = 0; l < sh.layers; ++l) {
-                    mmq.mul(ws[l]->ptr, GGML_TYPE_Q8_0, sh.nr, sh.nc, 0, 1, qx.ptr, nullptr, nullptr, rows, rows, out.as(), sh.nr, stream);
-                }
-                ck(g::stream_synchronize(stream));
-                const uint64_t xh0 = md::dense_i8_x_cache_hits();
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < iters; ++it) {
-                    for (int l = 0; l < sh.layers; ++l) {
-                        mmq.mul(ws[l]->ptr, GGML_TYPE_Q8_0, sh.nr, sh.nc, 0, 1, qx.ptr, nullptr, nullptr, rows, rows, out.as(), sh.nr, stream);
-                    }
-                    ck(g::stream_synchronize(stream));
-                }
-                const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                xhits_out = md::dense_i8_x_cache_hits() - xh0;
-                return (total_ms * 1000.0) / double(iters * sh.layers);  // us per call
-            };
-
-            const int kIters = (sh.layers < 100) ? 6 : 3;
-            uint64_t xh = 0;
-            const double base_a_us = time_variant(md::DenseI8RowTile::SplitK2_64x64, kIters, 2001ULL + si * 100ULL, xh);
-            double best_us = 1e18;
-            const char* best_name = "";
-            const double bytes_per_call = double(sh.nr) * double(sh.nc) + double(rows) * double(sh.nc) + 4.0 * double(rows) * double(sh.nr);
-            const double flops_per_call = 2.0 * double(rows) * double(sh.nr) * double(sh.nc);
-
-            std::printf("  %-20s : %7.2f us/call | %6.3f ms/step | %6.1f GB/s | %6.2f TF | xhit=%llu/%d\n",
-                        "base_A(sk2_tk256)", base_a_us, base_a_us * sh.step_calls / 1000.0,
-                        (bytes_per_call / 1e9) / (base_a_us / 1e6),
-                        (flops_per_call / 1e12) / (base_a_us / 1e6),
-                        (unsigned long long) xh, kIters * sh.layers);
-
-            for (size_t vi = 0; vi < sizeof(kR256Variants) / sizeof(kR256Variants[0]); ++vi) {
-                const auto& v = kR256Variants[vi];
-                if (v.tile == md::DenseI8RowTile::SplitK2_64x64) continue;
-                if ((sh.nc % v.min_k_div) != 0) continue;
-                const double us = time_variant(v.tile, kIters, 2100ULL + si * 100ULL + vi, xh);
-                if (us < best_us) {
-                    best_us = us;
-                    best_name = v.name;
-                }
-                std::printf("  %-20s : %7.2f us/call | %6.3f ms/step | %6.1f GB/s | %6.2f TF | %5.2fx | xhit=%llu/%d\n",
-                            v.name, us, us * sh.step_calls / 1000.0,
-                            (bytes_per_call / 1e9) / (us / 1e6),
-                            (flops_per_call / 1e12) / (us / 1e6),
-                            base_a_us / us, (unsigned long long) xh, kIters * sh.layers);
-            }
-
-            const double base_b_us = time_variant(md::DenseI8RowTile::SplitK2_64x64, kIters, 2900ULL + si * 100ULL, xh);
-            const double base_mid_us = 0.5 * (base_a_us + base_b_us);
-            const double drift_pct = 100.0 * (base_b_us - base_a_us) / base_a_us;
-            std::printf("  %-20s : %7.2f us/call | base_mid=%7.2f us | base_drift=%+.2f%% | BEST=%s (%.2f us, %.3f ms/step, %.2fx)\n",
-                        "base_B(sk2_tk256)", base_b_us, base_mid_us, drift_pct,
-                        best_name, best_us, best_us * sh.step_calls / 1000.0, base_mid_us / best_us);
-
-            best_names[si] = best_name;
-            if (si == 0) {
-                base_total_unfused_ms += base_mid_us * sh.step_calls / 1000.0;
-                opt_s1_ms = best_us * sh.step_calls / 1000.0;
-                opt_total_unfused_ms += opt_s1_ms;
-            } else if (si == 1) {
-                base_total_unfused_ms += base_mid_us * sh.step_calls / 1000.0;
-                opt_s2_ms = best_us * sh.step_calls / 1000.0;
-                opt_total_unfused_ms += opt_s2_ms;
-            } else if (si == 2) {
-                base_total_unfused_ms += base_mid_us * sh.step_calls / 1000.0;
-                opt_s34_unfused_ms = best_us * sh.step_calls / 1000.0;
-                opt_total_unfused_ms += opt_s34_unfused_ms;
-            } else if (si == 3) {
-                opt_s34_fused_ms = best_us * sh.step_calls / 1000.0;
-            }
-        }
-
-        // (g) GR w_up PersistentWCache DRAM-cold microbench (210 layers = 426 MiB W_i8, scaled to 81 calls/step)
-        double gr_wup_off_ms = 0.0, gr_wup_on_ms = 0.0;
-        {
-            md::set_prefill_a10_for_test(1, 1, false);
-            p::metal_prefill_a10_gr_set_override(1);
-            p::metal_gr_prefill_i8_set_override(1);
-            p::metal_gr_prefill_i8_v2_set_override(1);
-            md::metal_dense_i8_wcache_clear();
-            md::metal_dense_i8_wcache_reset_stats();
-
-            constexpr int n_embd = 2048, hc = 4, hc_lr = 256, w_no = 8192, kGrLayers = 210, kGrIters = 3;
-            const auto wf = rand_values(size_t(w_no) * size_t(hc_lr), 0.35f, 0xf100ULL + uint64_t(rows));
-            const auto packed = quantize_q8_0(w_no, hc_lr, wf);
-            const auto lo_in = rand_values(size_t(rows) * size_t(hc_lr + hc), 0.8f, 0xf200ULL);
-            const auto xn_f32 = rand_values(size_t(rows) * size_t(hc) * size_t(n_embd), 0.6f, 0xf300ULL);
-
-            std::vector<std::unique_ptr<Buffer>> gws;
-            gws.reserve(kGrLayers);
-            for (int l = 0; l < kGrLayers; ++l) {
-                auto b = std::make_unique<Buffer>(packed.size());
-                b->put(packed.data(), packed.size());
-                p::repack_q8_0_to_k8_inplace_gpu(b->ptr, hc_lr, w_no, stream);
-                p::metal_planar_pack_register(b->ptr, packed.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, w_no);
-                gws.push_back(std::move(b));
-            }
-            ck(g::stream_synchronize(stream));
-
-            Buffer d_lo_in(lo_in);
-            Buffer d_lo_scratch(size_t(rows) * size_t(hc_lr) * 2ULL);
-            Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
-            Buffer d_w_scratch(2ULL * size_t(w_no) * size_t(hc_lr));
-            Buffer d_xn_f32(xn_f32);
-            Buffer d_xn_h(2ULL * size_t(rows) * size_t(hc) * size_t(n_embd));
-            md::to_half(d_xn_f32.as(), d_xn_h.ptr, int64_t(hc) * int64_t(n_embd), int64_t(hc) * int64_t(n_embd), rows, stream);
-            Buffer d_out(size_t(rows) * size_t(n_embd) * sizeof(float));
-            ck(g::stream_synchronize(stream));
-
-            auto run_gr_sweep = [&](bool opt_on) {
-                md::set_dense_i8_r256_opt_for_test(opt_on ? 1 : 0);
-                for (int l = 0; l < kGrLayers; ++l) {
-                    p::metal_gr_mpp_up_gate_mean(true, d_lo_in.as(), d_lo_scratch.ptr, d_inj.as(),
-                                                 gws[l]->ptr, d_w_scratch.ptr, d_xn_h.ptr, d_out.as(),
-                                                 n_embd, hc, hc_lr, rows, stream);
-                }
-                ck(g::stream_synchronize(stream));
-            };
-
-            // Pre-fault both source K8 weights and PersistentWCache entries
-            run_gr_sweep(false);
-            run_gr_sweep(true);
-            run_gr_sweep(false);
-
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < kGrIters; ++it) run_gr_sweep(false);
-            const double off_a_us = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() * 1000.0 / (kGrIters * kGrLayers);
-
-            const auto t1 = std::chrono::steady_clock::now();
-            for (int it = 0; it < kGrIters; ++it) run_gr_sweep(true);
-            const double on_us = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() * 1000.0 / (kGrIters * kGrLayers);
-
-            const auto t2 = std::chrono::steady_clock::now();
-            for (int it = 0; it < kGrIters; ++it) run_gr_sweep(false);
-            const double off_b_us = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count() * 1000.0 / (kGrIters * kGrLayers);
-
-            const double off_mid_us = 0.5 * (off_a_us + off_b_us);
-            const double gr_drift = 100.0 * (off_b_us - off_a_us) / off_a_us;
-            gr_wup_off_ms = off_mid_us * 81.0 / 1000.0;
-            gr_wup_on_ms = on_us * 81.0 / 1000.0;
-            const md::DqCacheStats st_gr = md::metal_dense_i8_wcache_stats();
-            std::printf("\n[GR w_up K8 8192x256] R=%d L=%d (W_i8=%.1f MiB): off_A=%.2f off_B=%.2f (drift=%+.2f%%) -> on=%.2f us/call | "
-                        "81x/step: %.3f -> %.3f ms (save %.3f ms/step, %.2fx)\n",
-                        rows, kGrLayers, double(st_gr.used_bytes) / double(1ULL << 20),
-                        off_a_us, off_b_us, gr_drift, on_us,
-                        gr_wup_off_ms, gr_wup_on_ms, gr_wup_off_ms - gr_wup_on_ms, off_mid_us / on_us);
-
-            for (auto& b : gws) p::metal_planar_pack_unregister_range(b->ptr, packed.size());
-            md::metal_dense_i8_wcache_clear();
-            md::set_dense_i8_r256_opt_for_test(0);
-            md::set_prefill_a10_for_test(-1, -1, false);
-            p::metal_prefill_a10_gr_set_override(-1);
-            p::metal_gr_prefill_i8_set_override(-1);
-            p::metal_gr_prefill_i8_v2_set_override(-1);
-        }
-
-        // (f) Quantizer benchmark: poly_f32_to_i8_row vs poly_tohalf + poly_half_to_i8_row
-        std::printf("\n[Quantizer (f)] R=%d (L2-warm post-norm buffer, 200 calls/iter x 3 iters):\n", rows);
-        for (int cols : {2048, 4096, 8192}) {
-            const auto x = rand_values(size_t(rows) * size_t(cols), 1.0f, 0xf800ULL + uint64_t(cols));
-            Buffer dx(x);
-            Buffer dh(2ULL * size_t(rows) * size_t(cols));
-            Buffer di8(size_t(rows) * size_t(cols));
-            Buffer ds(size_t(rows) * sizeof(float));
-            constexpr int kReps = 200, kQIter = 3;
-
-            auto run_2pass = [&]() {
-                for (int i = 0; i < kReps; ++i) {
-                    md::to_half(dx.as(), dh.ptr, cols, cols, rows, stream);
-                    dispatch_half_to_i8_row(dh.ptr, static_cast<int8_t*>(di8.ptr), ds.as(), rows, cols, stream);
-                }
-                ck(g::stream_synchronize(stream));
-            };
-            auto run_1pass = [&]() {
-                for (int i = 0; i < kReps; ++i) {
-                    dispatch_f32_to_i8_row(dx.as(), static_cast<int8_t*>(di8.ptr), ds.as(), rows, cols, stream);
-                }
-                ck(g::stream_synchronize(stream));
-            };
-            run_2pass();
-            run_1pass();
-
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < kQIter; ++it) run_2pass();
-            const double two_a = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() * 1000.0 / (kQIter * kReps);
-            const auto t1 = std::chrono::steady_clock::now();
-            for (int it = 0; it < kQIter; ++it) run_1pass();
-            const double one = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() * 1000.0 / (kQIter * kReps);
-            const auto t2 = std::chrono::steady_clock::now();
-            for (int it = 0; it < kQIter; ++it) run_2pass();
-            const double two_b = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count() * 1000.0 / (kQIter * kReps);
-            const double two_mid = 0.5 * (two_a + two_b);
-            std::printf("  K=%4d: 2-pass(tohalf+h2i8)=%.2f us (drift=%+.1f%%) vs 1-pass(f32_to_i8)=%.2f us (%.2fx, save %.2f us/call)\n",
-                        cols, two_mid, 100.0 * (two_b - two_a) / two_a, one, two_mid / one, two_mid - one);
-        }
-
-        const double dense_save = base_total_unfused_ms - opt_total_unfused_ms;
-        const double gr_save = gr_wup_off_ms - gr_wup_on_ms;
-        const double fuse_upside = opt_s34_unfused_ms - opt_s34_fused_ms;
-        std::printf("\n=== SUMMARY R=%d ===\n", rows);
-        std::printf("  Dense 221 calls (unfused): base=%.3f ms/step -> opt=%.3f ms/step (save=%.3f ms/step)\n",
-                    base_total_unfused_ms, opt_total_unfused_ms, dense_save);
-        std::printf("    S1 81x [260,8192]  best=%-18s %.3f ms/step\n", best_names[0].c_str(), opt_s1_ms);
-        std::printf("    S2 40x [2048,4096] best=%-18s %.3f ms/step\n", best_names[1].c_str(), opt_s2_ms);
-        std::printf("    S34 100x [512,2048] best=%-17s %.3f ms/step\n", best_names[2].c_str(), opt_s34_unfused_ms);
-        std::printf("    S34 50x [1024,2048] best=%-17s %.3f ms/step (horizontal pairing upside=%.3f ms/step)\n",
-                    best_names[3].c_str(), opt_s34_fused_ms, fuse_upside);
-        std::printf("  GR w_up 81x WCache:        off=%.3f ms/step -> on=%.3f ms/step (save=%.3f ms/step)\n",
-                    gr_wup_off_ms, gr_wup_on_ms, gr_save);
-        std::printf("  TOTAL (221 dense + 81 GR): save=%.3f ms/step (+ %.3f ms/step if 100->50 paired = %.3f ms/step)\n",
-                    dense_save + gr_save, fuse_upside, dense_save + gr_save + fuse_upside);
-    }
-    md::set_dense_i8_row_tile_for_test(md::DenseI8RowTile::Auto);
-    md::set_dense_i8_r256_opt_for_test(-1);
-    md::metal_dense_i8_wcache_clear();
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     TestStateGuard guard;
-    bool force_bench = false;
-    bool bench_r256 = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") force_bench = true;
-        if (std::string_view(argv[i]) == "--bench-r256") bench_r256 = true;
-    }
 
     int bad = 0;
     bad += test_policy();
@@ -1904,10 +1518,6 @@ int main(int argc, char** argv) {
     } sg{s1, s2};
 
     p::Mmq mmq;
-    if (bench_r256) {
-        run_bench_r256(mmq, s1);
-        return 0;
-    }
     for (int nr : {256, 512, 2048}) {
         char tag[96];
         std::snprintf(tag, sizeof(tag), "Q8_0 nr=%d nc=2048 R=192", nr);
@@ -1926,7 +1536,6 @@ int main(int argc, char** argv) {
     bad += test_f32_to_i8_row_parity(s1);
     bad += test_mul_f32_direct_parity(mmq, s1);
     bad += test_mul_pair_parity(mmq, s1, real_a10_96g ? nullptr : &fake_a10_128g);
-    run_microbench(mmq, s1, force_bench);
     bad += test_gr_wup_wcache_parity(mmq, s1, s2, real_a10_96g ? nullptr : &fake_a10_128g);
     bad += test_release_stream(mmq, s1);
 

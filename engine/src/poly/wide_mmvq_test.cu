@@ -1,4 +1,4 @@
-// src/poly/wide_mmvq_test.cu - Parity & microbench suite for zero-spill 8-block Q8_0 MMA (4a0b1317) and wide
+// src/poly/wide_mmvq_test.cu - Parity suite for zero-spill 8-block Q8_0 MMA (4a0b1317) and wide
 // masked-MMA MMVQ (48ccd3a5) across Q8_0, Q6_K, Q5_K, and Q4_K for ncols = 4, 8, 9, 12, 16, 24, 32.
 //
 // Verifies:
@@ -6,7 +6,6 @@
 //  2. Edge cases: non-multiple-of-16 n_out (e.g. 260, 2051), non-8-block-aligned Q8_0 n_in (e.g. 96, 160),
 //     unaligned ncols (9, 12, 15, 17, 24, 31, 32).
 //  3. CUDA Graph capture + replay parity (verifying pre-warmed dynamic SMEM > 32 KiB on Blackwell sm_120).
-//  4. Microbench speedup vs chunked 8-col native_mmvq on Qwen4 dense shapes (2048 -> 6144, 2048 -> 8192).
 #include "wide_mmvq.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -268,106 +267,6 @@ void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, 
     cudaFree(d_y_got);
 }
 
-void run_microbench(int type, int n_in, int n_out, int ncols, cudaStream_t st) {
-    const size_t w_bytes = strata::quant::row_bytes(type, n_in) * static_cast<size_t>(n_out);
-    const size_t xq_row = strata::kernels::native_q8_1_bytes(n_in);
-    const size_t xq_bytes = static_cast<size_t>(ncols) * xq_row;
-    const size_t y_bytes = static_cast<size_t>(ncols) * static_cast<size_t>(n_out) * sizeof(float);
-
-    void *d_w = nullptr, *d_xq = nullptr;
-    float* d_y = nullptr;
-    ck(cudaMalloc(&d_w, w_bytes), "bm d_w");
-    ck(cudaMalloc(&d_xq, xq_bytes), "bm d_xq");
-    ck(cudaMalloc(&d_y, y_bytes), "bm d_y");
-    ck(cudaMemset(d_w, 0x11, w_bytes), "bm zero w");
-    ck(cudaMemset(d_xq, 0x01, xq_bytes), "bm zero xq");
-
-    auto run_stock = [&]() {
-        for (int at = 0; at < ncols; at += 8) {
-            strata::kernels::native_mmvq(type, d_w, static_cast<const uint8_t*>(d_xq) + static_cast<size_t>(at) * xq_row,
-                                         d_y + static_cast<size_t>(at) * n_out, n_in, n_out, std::min(8, ncols - at), st);
-        }
-    };
-    auto run_wide = [&]() {
-        (void) strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y, n_in, n_out, ncols, st, true);
-    };
-
-    cudaEvent_t e0, e1;
-    ck(cudaEventCreate(&e0), "e0");
-    ck(cudaEventCreate(&e1), "e1");
-    auto time_us = [&](auto&& fn) {
-        for (int i = 0; i < 10; ++i) fn();
-        ck(cudaStreamSynchronize(st), "warm");
-        const int iters = 100;
-        ck(cudaEventRecord(e0, st), "rec0");
-        for (int i = 0; i < iters; ++i) fn();
-        ck(cudaEventRecord(e1, st), "rec1");
-        ck(cudaEventSynchronize(e1), "sync");
-        float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-        return (ms * 1000.0) / iters;
-    };
-
-    const double stock_us = time_us(run_stock);
-    const double wide_us = time_us(run_wide);
-    std::printf("[wide_mmvq] BENCH %-4s %4dx%-4d ncols=%2d: stock=%.2f us  wide=%.2f us  speedup=%.2fx\n",
-                type_name(type), n_out, n_in, ncols, stock_us, wide_us, stock_us / wide_us);
-
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaFree(d_w);
-    cudaFree(d_xq);
-    cudaFree(d_y);
-}
-
-void run_fast_n32_bench(int type, int n_in, int n_out, int ncols, cudaStream_t st) {
-    const size_t w_bytes = strata::quant::row_bytes(type, n_in) * static_cast<size_t>(n_out);
-    const size_t xq_row = strata::kernels::native_q8_1_bytes(n_in);
-    const size_t xq_bytes = static_cast<size_t>(ncols) * xq_row;
-    const size_t y_bytes = static_cast<size_t>(ncols) * static_cast<size_t>(n_out) * sizeof(float);
-
-    void *d_w = nullptr, *d_xq = nullptr;
-    float* d_y = nullptr;
-    ck(cudaMalloc(&d_w, w_bytes), "lm d_w");
-    ck(cudaMalloc(&d_xq, xq_bytes), "lm d_xq");
-    ck(cudaMalloc(&d_y, y_bytes), "lm d_y");
-    ck(cudaMemset(d_w, 0x11, w_bytes), "lm fill w");
-    ck(cudaMemset(d_xq, 0x01, xq_bytes), "lm fill xq");
-
-    cudaEvent_t e0, e1;
-    ck(cudaEventCreate(&e0), "lm e0");
-    ck(cudaEventCreate(&e1), "lm e1");
-    auto time_mode = [&](int mode) {
-        strata::poly::wide_mmvq::set_fast_wide_override(mode);
-        for (int i = 0; i < 5; ++i) {
-            (void) strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y, n_in, n_out, ncols, st, true);
-        }
-        ck(cudaStreamSynchronize(st), "lm warm");
-        const int iters = 30;
-        ck(cudaEventRecord(e0, st), "lm rec0");
-        for (int i = 0; i < iters; ++i) {
-            (void) strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y, n_in, n_out, ncols, st, true);
-        }
-        ck(cudaEventRecord(e1, st), "lm rec1");
-        ck(cudaEventSynchronize(e1), "lm sync");
-        float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, e0, e1), "lm elapsed");
-        return (ms * 1000.0) / iters;
-    };
-
-    const double off_us = time_mode(0);
-    const double on_us = time_mode(1);
-    strata::poly::wide_mmvq::set_fast_wide_override(-1);
-    std::printf("[wide_mmvq] BENCH_FAST_N32 %-4s %6dx%-4d ncols=%2d: off=%.2f us  on=%.2f us  speedup=%.2fx\n",
-                type_name(type), n_out, n_in, ncols, off_us, on_us, off_us / on_us);
-
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaFree(d_w);
-    cudaFree(d_xq);
-    cudaFree(d_y);
-}
-
 void run_fast_n64_vs_off(int type, int n_in, int n_out, int ncols, cudaStream_t st, bool check_graph,
                          size_t w_align_off = 0, float x_mean = 0.0f, float x_std = 0.4f) {
     std::mt19937 rng(7000 + type * 23 + ncols * 37 + n_in + n_out + int(w_align_off) * 19);
@@ -469,68 +368,9 @@ void run_fast_n64_vs_off(int type, int n_in, int n_out, int ncols, cudaStream_t 
     cudaFree(d_y_on);
 }
 
-void run_fast_n64_bench(int type, int n_in, int n_out, int ncols, cudaStream_t st) {
-    const size_t w_bytes = strata::quant::row_bytes(type, n_in) * static_cast<size_t>(n_out);
-    const size_t xq_row = strata::kernels::native_q8_1_bytes(n_in);
-    const size_t xq_bytes = static_cast<size_t>(ncols) * xq_row;
-    const size_t y_bytes = static_cast<size_t>(ncols) * static_cast<size_t>(n_out) * sizeof(float);
-
-    void *d_w = nullptr, *d_xq = nullptr;
-    float* d_y = nullptr;
-    ck(cudaMalloc(&d_w, w_bytes), "lm64 d_w");
-    ck(cudaMalloc(&d_xq, xq_bytes), "lm64 d_xq");
-    ck(cudaMalloc(&d_y, y_bytes), "lm64 d_y");
-    ck(cudaMemset(d_w, 0x11, w_bytes), "lm64 fill w");
-    ck(cudaMemset(d_xq, 0x01, xq_bytes), "lm64 fill xq");
-
-    cudaEvent_t e0, e1;
-    ck(cudaEventCreate(&e0), "lm64 e0");
-    ck(cudaEventCreate(&e1), "lm64 e1");
-    FastWideGuard n32_on(1);
-    auto time_mode = [&](int mode) {
-        WideFastN64Guard n64_guard(mode);
-        for (int i = 0; i < 5; ++i) {
-            (void) strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y, n_in, n_out, ncols, st, true);
-        }
-        ck(cudaStreamSynchronize(st), "lm64 warm");
-        const int iters = 30;
-        ck(cudaEventRecord(e0, st), "lm64 rec0");
-        for (int i = 0; i < iters; ++i) {
-            (void) strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y, n_in, n_out, ncols, st, true);
-        }
-        ck(cudaEventRecord(e1, st), "lm64 rec1");
-        ck(cudaEventSynchronize(e1), "lm64 sync");
-        float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, e0, e1), "lm64 elapsed");
-        return (ms * 1000.0) / iters;
-    };
-
-    const double off_us = time_mode(0);
-    const double on_us = time_mode(1);
-    std::printf("[wide_mmvq] BENCH_FAST_N64 %-4s %6dx%-4d ncols=%2d: n32_off=%.2f us  n64_on=%.2f us  speedup=%.2fx\n",
-                type_name(type), n_out, n_in, ncols, off_us, on_us, off_us / on_us);
-
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaFree(d_w);
-    cudaFree(d_xq);
-    cudaFree(d_y);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool run_bench = true;
-    bool run_lm_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--no-bench") == 0) {
-            run_bench = false;
-            run_lm_bench = false;
-        } else if (std::strcmp(argv[i], "--bench") == 0) {
-            run_bench = true;
-            run_lm_bench = true;
-        }
-    }
+int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
         std::printf("wide_mmvq_test: no CUDA device; skipping\n");
@@ -719,21 +559,6 @@ int main(int argc, char** argv) {
         for (int nc : {4, 8, 12, 24}) {
             run_parity_case(tp, 2816, 2048, nc, st, false, 0u, 2.5f, 3.5f);
         }
-    }
-
-    // 5. Microbench on Qwen4 dense shapes (2048 -> 6144) and LM head (2048 -> 248320 Q6_K under --bench)
-    if (run_bench) {
-        for (int tp : types) {
-            for (int nc : {4, 8, 12, 16}) {
-                run_microbench(tp, 2048, 6144, nc, st);
-            }
-        }
-    }
-    if (run_lm_bench) {
-        for (int nc : {8, 16, 32}) {
-            run_fast_n32_bench(14, 2048, 248320, nc, st);
-        }
-        run_fast_n64_bench(14, 2048, 248320, 64, st);
     }
 
     cudaStreamDestroy(st);

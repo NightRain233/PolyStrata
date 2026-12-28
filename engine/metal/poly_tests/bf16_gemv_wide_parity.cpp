@@ -1,4 +1,4 @@
-// metal/poly_tests/bf16_gemv_wide_parity.cpp - Parity & 60-layer pre-faulted bench for
+// metal/poly_tests/bf16_gemv_wide_parity.cpp - Parity tests for
 // opt-in STRATA_METAL_BF16_GEMV_WIDE (poly_gemv_v4_mr4 / poly_gemv_v4_mr8 vs default poly_gemv_v4).
 #include "test_utils.hpp"
 #include "strata/gpu/metal.hpp"
@@ -6,14 +6,11 @@
 #include "strata/poly/kernels.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -270,133 +267,15 @@ int run_parity(g::Stream s) {
     return bad;
 }
 
-double median_ms(std::vector<double>& v) {
-    std::sort(v.begin(), v.end());
-    const size_t n = v.size();
-    return (n & 1u) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
-}
-
-void run_bench(g::Stream s) {
-    struct BenchCase {
-        int ni;
-        int no;
-        bool bf16;
-    };
-    const BenchCase cases[] = {
-        {2048, 64, true},
-        {2048, 256, true},
-        {2048, 512, true},
-        {2048, 64, false},
-    };
-    const int row_cases[] = {64, 192};
-    constexpr int kLayers = 60;
-    constexpr int kWarmup = 5;
-    constexpr int kTrials = 5;
-    constexpr int kIters = 4;
-
-    std::printf("\nbf16_gemv_wide bench (%d distinct layers, pre-faulted, %d warmup, %d trials x %d iters):\n",
-                kLayers, kWarmup, kTrials, kIters);
-    for (const auto& c : cases) {
-        const size_t elem_bytes = c.bf16 ? 2u : 4u;
-        const size_t w_elems = size_t(c.ni) * size_t(c.no);
-        const size_t w_bytes = w_elems * elem_bytes;
-        std::vector<std::unique_ptr<Buffer>> weights;
-        weights.reserve(kLayers);
-        for (int l = 0; l < kLayers; ++l) {
-            const auto h_wf = make_w(w_elems, l + 1);
-            auto buf = std::make_unique<Buffer>(w_bytes);
-            if (c.bf16) {
-                const auto h_wb = to_bf16_bits(h_wf);
-                buf->put(h_wb.data(), w_bytes);
-            } else {
-                buf->put(h_wf.data(), w_bytes);
-            }
-            weights.push_back(std::move(buf));
-        }
-
-        for (int rows : row_cases) {
-            const auto h_x = make_x(size_t(rows) * size_t(c.ni), rows + c.no);
-            Buffer d_x(h_x);
-            Buffer d_y(size_t(rows) * size_t(c.no) * sizeof(float));
-
-            auto run_mode = [&](int mode, int iters) {
-                md::metal_bf16_gemv_wide_set_override(mode);
-                for (int it = 0; it < iters; ++it) {
-                    for (int l = 0; l < kLayers; ++l) {
-                        if (c.bf16) {
-                            p::gemv_bf16(weights[size_t(l)]->as<uint16_t>(), d_x.as(), d_y.as(),
-                                         c.ni, c.no, c.no, rows, s);
-                        } else {
-                            p::gemv_f32(weights[size_t(l)]->as(), d_x.as(), d_y.as(),
-                                        c.ni, c.no, c.no, rows, s);
-                        }
-                    }
-                }
-                ck(g::stream_synchronize(s));
-            };
-
-            // Pre-fault all three paths before timing.
-            run_mode(0, kWarmup);
-            run_mode(4, kWarmup);
-            run_mode(8, kWarmup);
-
-            std::vector<double> t0, t4, t8;
-            t0.reserve(kTrials);
-            t4.reserve(kTrials);
-            t8.reserve(kTrials);
-            for (int tr = 0; tr < kTrials; ++tr) {
-                auto a0 = std::chrono::steady_clock::now();
-                run_mode(0, kIters);
-                auto a1 = std::chrono::steady_clock::now();
-                t0.push_back(std::chrono::duration<double, std::milli>(a1 - a0).count() / double(kIters));
-
-                auto b0 = std::chrono::steady_clock::now();
-                run_mode(4, kIters);
-                auto b1 = std::chrono::steady_clock::now();
-                t4.push_back(std::chrono::duration<double, std::milli>(b1 - b0).count() / double(kIters));
-
-                auto c0 = std::chrono::steady_clock::now();
-                run_mode(8, kIters);
-                auto c1 = std::chrono::steady_clock::now();
-                t8.push_back(std::chrono::duration<double, std::milli>(c1 - c0).count() / double(kIters));
-            }
-            const double ms0 = median_ms(t0);
-            const double ms4 = median_ms(t4);
-            const double ms8 = median_ms(t8);
-            const double total_w = double(kLayers) * double(w_bytes);
-            const double gbs0_w = total_w / (ms0 * 1e6);
-            const double gbs4_w = total_w / (ms4 * 1e6);
-            const double gbs8_w = total_w / (ms8 * 1e6);
-            const uint64_t tgs_mr8 = uint64_t((c.no + 3) / 4) * uint64_t((rows + 7) / 8);
-            const char* auto_pick = c.no < 128 ? "mr1" : (tgs_mr8 >= 256ULL ? "mr8" : "mr4");
-            std::printf("  %-4s [%4d,%3d] rows=%3d | mr1: %6.3f ms (%5.1f GB/s W) | "
-                        "mr4: %6.3f ms (%5.1f GB/s W, %.2fx) | "
-                        "mr8: %6.3f ms (%5.1f GB/s W, %.2fx) | auto=%s (tgs8=%llu)\n",
-                        c.bf16 ? "BF16" : "F32", c.ni, c.no, rows,
-                        ms0, gbs0_w,
-                        ms4, gbs4_w, ms0 / ms4,
-                        ms8, gbs8_w, ms0 / ms8,
-                        auto_pick, (unsigned long long)tgs_mr8);
-        }
-    }
-    md::metal_bf16_gemv_wide_set_override(-1);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     int bad = 0;
     {
         WideOverrideGuard guard(0);
         bad = run_parity(s);
-        if (!bad && do_bench) run_bench(s);
     }
     ck(g::stream_destroy(s));
     return bad ? 1 : 0;

@@ -1,4 +1,4 @@
-// src/poly/qsa_idx_f16_test.cu - Unit tests, Gate 0 Recall@512 check, and --bench for native FP16 QSA indexer
+// src/poly/qsa_idx_f16_test.cu - Unit tests and Gate 0 Recall@512 check for native FP16 QSA indexer
 // idx_pool storage & scoring on CUDA/HIP (qwen4_qsa_idx_f16.cu).
 #include "qwen4_kernels.hpp"
 #include "strata/quant/fp16.hpp"
@@ -639,132 +639,7 @@ void test_gate0_recall512(std::mt19937& rng, cudaStream_t st) {
     }
 }
 
-// 5) Optional --bench mode comparing q4_qsa_score (fp32), q4_qsa_score_f16 SIMT, and q4_qsa_score_f16 TC.
-void run_bench(std::mt19937& rng, cudaStream_t st) {
-    constexpr int idx_dim = 128;
-    constexpr int idx_heads = 4;
-    constexpr int idx_block = 4;
-    constexpr int kWarm = 5;
-    constexpr int kIter = 20;
-
-    cudaEvent_t ev0, ev1;
-    ck(cudaEventCreate(&ev0), "ev0");
-    ck(cudaEventCreate(&ev1), "ev1");
-
-    auto bench_pair = [&](const float* d_iq, const float* d_pool_f32, const uint16_t* d_pool_f16, float* d_sc,
-                          int max_blocks, int64_t pos, int rows,
-                          float& ms_f32, float& ms_f16_simt, float& ms_f16_tc) {
-        for (int w = 0; w < kWarm; ++w)
-            q4_qsa_score(d_iq, d_pool_f32, d_sc, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
-        ck(cudaEventRecord(ev0, st), "rec0");
-        for (int it = 0; it < kIter; ++it)
-            q4_qsa_score(d_iq, d_pool_f32, d_sc, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
-        ck(cudaEventRecord(ev1, st), "rec1");
-        ck(cudaEventSynchronize(ev1), "sync");
-        ck(cudaEventElapsedTime(&ms_f32, ev0, ev1), "elapsed");
-        ms_f32 /= (float) kIter;
-
-        {
-            TcGuard g(0);
-            for (int w = 0; w < kWarm; ++w)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev0, st), "rec0");
-            for (int it = 0; it < kIter; ++it)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev1, st), "rec1");
-            ck(cudaEventSynchronize(ev1), "sync");
-            ck(cudaEventElapsedTime(&ms_f16_simt, ev0, ev1), "elapsed");
-            ms_f16_simt /= (float) kIter;
-        }
-        {
-            TcGuard g(1);
-            for (int w = 0; w < kWarm; ++w)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev0, st), "rec0");
-            for (int it = 0; it < kIter; ++it)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev1, st), "rec1");
-            ck(cudaEventSynchronize(ev1), "sync");
-            ck(cudaEventElapsedTime(&ms_f16_tc, ev0, ev1), "elapsed");
-            ms_f16_tc /= (float) kIter;
-        }
-    };
-
-    std::printf("QSA score microbenchmark (idx_dim=%d, idx_heads=%d, idx_block=%d):\n",
-                idx_dim, idx_heads, idx_block);
-    std::printf("%-8s %-6s %10s %11s %10s %9s %9s %10s %10s\n",
-                "ctx", "rows", "fp32_ms", "f16_simt_ms", "f16_tc_ms", "simt/tc", "fp32/tc", "f32_GB/s", "f16_GB/s");
-
-    for (int ctx_k : {16, 64, 256}) {
-        const int max_blocks = (ctx_k * 1024) / idx_block;
-        auto pool_f32 = rand_rms_norm_rows(max_blocks, idx_dim, rng);
-        std::vector<uint16_t> pool_f16(pool_f32.size());
-        for (size_t i = 0; i < pool_f32.size(); ++i) pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
-
-        DevBuf<float> d_pool_f32(pool_f32.size());
-        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
-        d_pool_f32.upload(pool_f32);
-        d_pool_f16.upload(pool_f16);
-
-        for (int rows : {1, 4, 64}) {
-            const int64_t pos = (int64_t) max_blocks * idx_block - rows;
-            auto iq = rand_rms_norm_rows(rows * idx_heads, idx_dim, rng);
-            DevBuf<float> d_iq(iq.size());
-            DevBuf<float> d_sc((size_t) rows * max_blocks);
-            d_iq.upload(iq);
-
-            float ms_f32 = 0.0f, ms_f16_simt = 0.0f, ms_f16_tc = 0.0f;
-            bench_pair(d_iq.ptr, d_pool_f32.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, pos, rows,
-                       ms_f32, ms_f16_simt, ms_f16_tc);
-
-            const double bytes_f32 = (double) max_blocks * idx_dim * 4.0 + (double) rows * max_blocks * 4.0;
-            const double bytes_f16 = (double) max_blocks * idx_dim * 2.0 + (double) rows * max_blocks * 4.0;
-            const double gbs_f32 = (bytes_f32 * 1e-6) / std::max((double) ms_f32, 1e-6);
-            const double gbs_f16 = (bytes_f16 * 1e-6) / std::max((double) ms_f16_tc, 1e-6);
-            std::printf("%3dK     %-6d %10.4f %11.4f %10.4f %8.2fx %8.2fx %10.1f %10.1f\n",
-                        ctx_k, rows, ms_f32, ms_f16_simt, ms_f16_tc,
-                        ms_f16_simt / std::max(ms_f16_tc, 1e-6f),
-                        ms_f32 / std::max(ms_f16_tc, 1e-6f),
-                        gbs_f32, gbs_f16);
-        }
-    }
-
-    std::printf("\nQSA prefill prompt benchmark (rows=1024, f16_simt vs f16_tc vs fp32):\n");
-    std::printf("%-8s %-10s %-6s %10s %11s %10s %9s %9s\n",
-                "ctx", "max_blocks", "rows", "fp32_ms", "f16_simt_ms", "f16_tc_ms", "simt/tc", "fp32/tc");
-    for (int max_blocks : {8192, 16384}) {
-        constexpr int rows = 1024;
-        const int ctx_k = (max_blocks * idx_block) / 1024;
-        const int64_t pos = (int64_t) max_blocks * idx_block - rows;
-        auto pool_f32 = rand_rms_norm_rows(max_blocks, idx_dim, rng);
-        std::vector<uint16_t> pool_f16(pool_f32.size());
-        for (size_t i = 0; i < pool_f32.size(); ++i) pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
-        auto iq = rand_rms_norm_rows(rows * idx_heads, idx_dim, rng);
-
-        DevBuf<float> d_pool_f32(pool_f32.size()), d_iq(iq.size()), d_sc((size_t) rows * max_blocks);
-        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
-        d_pool_f32.upload(pool_f32);
-        d_pool_f16.upload(pool_f16);
-        d_iq.upload(iq);
-
-        float ms_f32 = 0.0f, ms_f16_simt = 0.0f, ms_f16_tc = 0.0f;
-        bench_pair(d_iq.ptr, d_pool_f32.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, pos, rows,
-                   ms_f32, ms_f16_simt, ms_f16_tc);
-        std::printf("%3dK     %-10d %-6d %10.4f %11.4f %10.4f %8.2fx %8.2fx\n",
-                    ctx_k, max_blocks, rows, ms_f32, ms_f16_simt, ms_f16_tc,
-                    ms_f16_simt / std::max(ms_f16_tc, 1e-6f),
-                    ms_f32 / std::max(ms_f16_tc, 1e-6f));
-    }
-
-    ck(cudaEventDestroy(ev0), "destroy0");
-    ck(cudaEventDestroy(ev1), "destroy1");
-}
-
-// 6) Opt-in SM80+ Tensor Core FP16 QSA scorer (STRATA_POLY_IDX_POOL_FP16_TC=1):
+// 5) Opt-in SM80+ Tensor Core FP16 QSA scorer (STRATA_POLY_IDX_POOL_FP16_TC=1):
 //    covers rows = 16, 17, 32, 37, 64, 129, 512, non-multiple max_blocks, score_stride > max_blocks padding,
 //    exact causal -INFINITY (incl. all-masked & pos=0 boundary), device at != nullptr, misaligned fallback to SIMT,
 //    extreme/large idx_q clamping (zero NaN/Inf), accuracy vs dequantized FP32 reference, and Recall@512 >= 99.5%.
@@ -2129,7 +2004,7 @@ void test_seg_idx_f16_cow(std::mt19937& rng, cudaStream_t st) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
         std::printf("poly_qsa_idx_f16_test: no GPU available, skipping\n");
@@ -2140,11 +2015,6 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&st), "streamCreate");
 
     std::mt19937 rng(0x51A7F16u);
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
-        run_bench(rng, st);
-        ck(cudaStreamDestroy(st), "streamDestroy");
-        return 0;
-    }
 
     test_idx_store_pool_f16(rng, st);
     test_idx_store_pool_seqs_f16(rng, st);

@@ -1,5 +1,5 @@
-// metal/poly_tests/gdn_wy_batch_parity.cpp - Parity, policy/zero-VRAM gates, fail-closed checks,
-// and A-B-A benchmark for opt-in Apple10 batched multi-sequence GDN WY prefill (STRATA_METAL_GDN_WY_BATCH).
+// metal/poly_tests/gdn_wy_batch_parity.cpp - Parity, policy/zero-VRAM gates, and fail-closed checks
+// for opt-in Apple10 batched multi-sequence GDN WY prefill (STRATA_METAL_GDN_WY_BATCH).
 //
 // Runs live GPU parity on BOTH Apple9 (Metal 4 MPP) and Apple10 via metal_detail::gdn_wy_batch_prefill_raw
 // while keeping GdnWyBatchStore at 0 bytes when disabled or on non-Apple10.
@@ -11,7 +11,6 @@
 #include "strata/gpu/metal.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,9 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -518,123 +515,9 @@ int run_batch_parity_case(g::Stream s, const BatchCaseSpec& tc) {
     return bad;
 }
 
-int run_bench(g::Stream s, int v3_mode) {
-    constexpr int kDim = 128;
-    constexpr int kKh = 16;
-    constexpr int kVh = 32;
-    constexpr int kRows = 28;
-    constexpr int kMaxSeqs = 64;
-    constexpr int kConvDim = (2 * kKh + kVh) * kDim;
-    constexpr int kInner = kVh * kDim;
-    constexpr int kQkvStride = kConvDim + kInner;
-    constexpr int kAbStride = 2 * kVh;
-    constexpr float eps = 1e-6f;
-    constexpr int kWarmup = 3;
-    constexpr int kIters = 12;
-
-    const size_t past_n = size_t(kConvDim) * 3ULL;
-    const size_t state_n = size_t(kVh) * 128ULL * 128ULL;
-    const size_t total_rows = size_t(kMaxSeqs) * size_t(kRows);
-
-    std::mt19937 rng(0xB4C410u + uint32_t(v3_mode));
-    Buffer d_qg(rand_vec(total_rows * size_t(kQkvStride), rng, -1.0f, 1.0f));
-    Buffer d_ba(rand_vec(total_rows * size_t(kAbStride), rng, -1.5f, 1.5f));
-    Buffer d_conv_w(rand_vec(size_t(kConvDim) * 4ULL, rng, -0.4f, 0.4f));
-    Buffer d_dt(rand_vec(kVh, rng, -0.5f, 0.5f));
-    Buffer d_a_vec(rand_vec(kVh, rng, -0.6f, -0.05f));
-    Buffer d_o_norm(rand_vec(128ULL, rng, 0.6f, 1.4f));
-    Buffer d_out(total_rows * size_t(kInner) * sizeof(float));
-    Buffer d_past(size_t(kMaxSeqs) * past_n * sizeof(float));
-    Buffer d_state(size_t(kMaxSeqs) * state_n * sizeof(float));
-    ck(g::memset_device(d_past.ptr, 0, size_t(kMaxSeqs) * past_n * sizeof(float)));
-    ck(g::memset_device(d_state.ptr, 0, size_t(kMaxSeqs) * state_n * sizeof(float)));
-
-    std::vector<p::GdnWyBatchItem> items(kMaxSeqs);
-    for (int i = 0; i < kMaxSeqs; ++i) {
-        const size_t r_off = size_t(i) * size_t(kRows);
-        const float* qkv = d_qg.as() + r_off * size_t(kQkvStride);
-        const float* ba = d_ba.as() + r_off * size_t(kAbStride);
-        items[size_t(i)] = {
-            qkv, kQkvStride, qkv + kConvDim, kQkvStride, ba + kVh, ba, kAbStride,
-            d_past.as() + size_t(i) * past_n,
-            d_state.as() + size_t(i) * state_n,
-            d_out.as() + r_off * size_t(kInner),
-            kRows,
-        };
-    }
-
-    const size_t single_ws_b = md::gdn_mpp_v2_work_bytes(64, kVh, kKh);
-    const size_t batch_ws_b = md::gdn_wy_batch_work_bytes(p::kGdnWyBatchMaxItems, kVh, kKh);
-    Buffer d_single_ws(single_ws_b);
-    Buffer d_batch_ws(batch_ws_b);
-
-    PolicyOverrideGuard guard;
-    p::metal_gdn_wy_v3_set_override(v3_mode);
-
-    auto run_serial = [&](int count) {
-        for (int i = 0; i < count; ++i) {
-            const auto& it = items[size_t(i)];
-            if (!md::gdn_mpp_v2_prefill_raw(it.qkv_src, it.qkv_stride, it.z_src, it.z_stride,
-                                            it.a_src, it.b_src, it.ab_stride, d_conv_w.as(), it.past,
-                                            d_dt.as(), d_a_vec.as(), it.state, d_o_norm.as(), it.out,
-                                            d_single_ws.ptr, single_ws_b, kDim, kVh, kKh, it.rows,
-                                            eps, true, s, false)) {
-                throw std::runtime_error("bench serial failed");
-            }
-        }
-    };
-    auto run_batched = [&](int count) {
-        for (int base = 0; base < count; base += p::kGdnWyBatchMaxItems) {
-            const int n = std::min(p::kGdnWyBatchMaxItems, count - base);
-            if (!md::gdn_wy_batch_prefill_raw(items.data() + base, n, d_conv_w.as(), d_dt.as(), d_a_vec.as(),
-                                              d_o_norm.as(), d_batch_ws.ptr, batch_ws_b, kDim, kVh, kKh,
-                                              eps, true, s, false)) {
-                throw std::runtime_error("bench batch failed");
-            }
-        }
-    };
-
-    auto time_fn = [&](auto&& fn) -> double {
-        for (int i = 0; i < kWarmup; ++i) fn();
-        ck(g::stream_synchronize(s));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < kIters; ++i) fn();
-        ck(g::stream_synchronize(s));
-        const auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::milli>(t1 - t0).count() / double(kIters);
-    };
-
-    // Pre-fault both paths once before timing.
-    run_serial(kMaxSeqs);
-    run_batched(kMaxSeqs);
-    ck(g::stream_synchronize(s));
-
-    for (int count : {16, 64}) {
-        const double ser_a = time_fn([&]() { run_serial(count); });
-        const double bat = time_fn([&]() { run_batched(count); });
-        const double ser_b = time_fn([&]() { run_serial(count); });
-        const double ser_avg = 0.5 * (ser_a + ser_b);
-        const double speedup = ser_avg / bat;
-        const int batches = (count + p::kGdnWyBatchMaxItems - 1) / p::kGdnWyBatchMaxItems;
-        std::printf("BENCH v%d %dx (m=%d, %dx%d): serial_A=%.3f ms batch=%.3f ms serial_B=%.3f ms -> "
-                    "serial=%.3f ms batch=%.3f ms speedup=%.2fx\n",
-                    v3_mode ? 3 : 2, count, kRows, batches, count / batches,
-                    ser_a, bat, ser_b, ser_avg, bat, speedup);
-        std::printf("JSON_SUMMARY: {\"mode\":\"v%d\",\"seqs\":%d,\"rows\":%d,\"batches\":%d,"
-                    "\"serial_a_ms\":%.4f,\"serial_b_ms\":%.4f,\"serial_ms\":%.4f,\"batch_ms\":%.4f,\"speedup\":%.4f}\n",
-                    v3_mode ? 3 : 2, count, kRows, batches, ser_a, ser_b, ser_avg, bat, speedup);
-    }
-    return 0;
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-    }
-
+int main() {
     g::metal::set_optimize(true);
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
@@ -691,11 +574,6 @@ int main(int argc, char** argv) {
                         md::gdn_wy_batch_store_allocated_bytes());
             ++bad;
         }
-    }
-
-    if (bad == 0 && do_bench) {
-        bad += run_bench(s, 1);
-        bad += run_bench(s, 0);
     }
 
     ck(g::stream_destroy(s));
