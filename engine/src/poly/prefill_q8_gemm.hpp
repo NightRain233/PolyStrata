@@ -142,6 +142,22 @@ bool q8_tc_device_supported() noexcept;
 
 enum class TileHint { Auto = 0, Tile64 = 1, Tile128 = 2 };
 
+/// Pure policy selector for 128x128 vs 64x64 prefill GEMM tiling.
+/// Default 128x128 kernels run 1 CTA/SM (512 threads) and engage when the grid fills >= 4 waves.
+/// When the 2-CTA/SM BK=64 TMA kernel is ready and ntok >= 4096, lower the threshold to >= 2 waves
+/// while keeping tiles_128 >= 16 so narrow projections stay on fast 64x64.
+inline constexpr bool pick_use_128_policy(int64_t ntok, int tiles_128, int sm_count,
+                                          int max_smem_optin, int need_smem_128,
+                                          TileHint hint, bool bk64_tma_ready = false) noexcept {
+    if (max_smem_optin < need_smem_128) return false;
+    if (hint == TileHint::Tile64) return false;
+    if (hint == TileHint::Tile128) return true;
+    const int64_t tok_128 = (ntok + 127) / 128;
+    const int64_t min_waves = (bk64_tma_ready && ntok >= 4096) ? 2 : 4;
+    return (ntok >= 256 && tiles_128 >= 16 &&
+            tok_128 * static_cast<int64_t>(tiles_128) >= min_waves * static_cast<int64_t>(sm_count));
+}
+
 /// Optional test override to force 64x64 or 128x128 tile selection (Auto = heuristic).
 void set_tile_hint(TileHint hint) noexcept;
 TileHint tile_hint() noexcept;

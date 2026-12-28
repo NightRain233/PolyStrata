@@ -48,6 +48,66 @@ int main() {
         check(!q8::parse_q8_tma_bk64_env(s), s ? s : "<null>");
     }
 
+    // 3. pick_use_128_policy matrix (sm_count=188, ntok=1024/2048/4096, tiles_128=8/16/96, bk64_tma_ready=false/true)
+    constexpr int kSm = 188;
+    constexpr int kMaxSmem = 101376;
+    constexpr int kNeedSmem = 35888;
+    using TH = q8::TileHint;
+
+    // SMEM insufficiency always forces 64x64 even with Tile128 or bk64_tma_ready.
+    check(!q8::pick_use_128_policy(4096, 96, kSm, kNeedSmem - 1, kNeedSmem, TH::Auto, true),
+          "smem < need must return false (Auto)");
+    check(!q8::pick_use_128_policy(4096, 96, kSm, kNeedSmem - 1, kNeedSmem, TH::Tile128, true),
+          "smem < need must return false (Tile128)");
+
+    // Explicit TileHint::Tile64 / TileHint::Tile128 overrides when SMEM fits.
+    check(!q8::pick_use_128_policy(4096, 96, kSm, kMaxSmem, kNeedSmem, TH::Tile64, false),
+          "Tile64 must force false (bk64=false)");
+    check(!q8::pick_use_128_policy(4096, 96, kSm, kMaxSmem, kNeedSmem, TH::Tile64, true),
+          "Tile64 must force false (bk64=true)");
+    check(q8::pick_use_128_policy(128, 4, kSm, kMaxSmem, kNeedSmem, TH::Tile128, false),
+          "Tile128 must force true when SMEM fits (bk64=false)");
+    check(q8::pick_use_128_policy(128, 4, kSm, kMaxSmem, kNeedSmem, TH::Tile128, true),
+          "Tile128 must force true when SMEM fits (bk64=true)");
+
+    // Narrow projections (tiles_128 < 16, e.g. 1024-row sh_gate+up = 8, 260-row hc_down_inject = 3) stay on 64x64.
+    const int64_t kNtoks[] = {1024, 2048, 4096};
+    const int kNarrowTiles[] = {3, 8, 15};
+    for (int64_t ntok : kNtoks) {
+        for (int tiles : kNarrowTiles) {
+            check(!q8::pick_use_128_policy(ntok, tiles, kSm, kMaxSmem, kNeedSmem, TH::Auto, false),
+                  "tiles_128 < 16 must stay 64x64 (bk64=false)");
+            check(!q8::pick_use_128_policy(ntok, tiles, kSm, kMaxSmem, kNeedSmem, TH::Auto, true),
+                  "tiles_128 < 16 must stay 64x64 (bk64=true)");
+        }
+    }
+
+    // 2048-row projections (tiles_128 = 16: ssm_out, attn_output, sh_down) on 188 SMs:
+    // - ntok=1024 (128 CTAs) & ntok=2048 (256 CTAs) & ntok=4095 (< 4096): stay 64x64 for both bk64=false/true.
+    check(!q8::pick_use_128_policy(1024, 16, kSm, kMaxSmem, kNeedSmem, TH::Auto, false),
+          "ntok=1024 tiles=16 bk64=false -> 64x64");
+    check(!q8::pick_use_128_policy(1024, 16, kSm, kMaxSmem, kNeedSmem, TH::Auto, true),
+          "ntok=1024 tiles=16 bk64=true -> 64x64");
+    check(!q8::pick_use_128_policy(2048, 16, kSm, kMaxSmem, kNeedSmem, TH::Auto, false),
+          "ntok=2048 tiles=16 bk64=false -> 64x64");
+    check(!q8::pick_use_128_policy(2048, 16, kSm, kMaxSmem, kNeedSmem, TH::Auto, true),
+          "ntok=2048 tiles=16 bk64=true -> 64x64");
+    check(!q8::pick_use_128_policy(4095, 16, kSm, kMaxSmem, kNeedSmem, TH::Auto, true),
+          "ntok=4095 tiles=16 bk64=true -> 64x64 (< 4096 threshold)");
+    // - ntok=4096 (32 * 16 = 512 CTAs): < 4*188 (752) so bk64=false stays 64x64; >= 2*188 (376) so bk64=true -> 128x128!
+    check(!q8::pick_use_128_policy(4096, 16, kSm, kMaxSmem, kNeedSmem, TH::Auto, false),
+          "ntok=4096 tiles=16 bk64=false -> 64x64 (512 < 752)");
+    check(q8::pick_use_128_policy(4096, 16, kSm, kMaxSmem, kNeedSmem, TH::Auto, true),
+          "ntok=4096 tiles=16 bk64=true -> 128x128 (512 >= 376)");
+
+    // Wide projections (tiles_128 = 96): >= 4*188 at ntok=1024/2048/4096 -> 128x128 regardless of bk64_tma_ready.
+    for (int64_t ntok : kNtoks) {
+        check(q8::pick_use_128_policy(ntok, 96, kSm, kMaxSmem, kNeedSmem, TH::Auto, false),
+              "tiles=96 bk64=false -> 128x128");
+        check(q8::pick_use_128_policy(ntok, 96, kSm, kMaxSmem, kNeedSmem, TH::Auto, true),
+              "tiles=96 bk64=true -> 128x128");
+    }
+
 #if defined(STRATA_POLY_TEST_NON_CUDA_STUB)
     q8::q8_tma_bk64_override(-1);
     check(!q8::q8_tma_bk64_enabled(), "non-CUDA stub must be false when unset");

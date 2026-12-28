@@ -13127,6 +13127,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         const bool align_cache_every_default =
             strata::poly::metal_detail::metal_tier_defaults_now().align_cache_every;
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        const bool align_cache_every_default =
+            strata::poly::cuda_detail::active_cuda_tier_defaults().align_cache_every;
 #else
         const bool align_cache_every_default = false;
 #endif
