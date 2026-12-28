@@ -8,7 +8,12 @@
 #include "draft_head_q4.hpp"
 #include "draft_head_screen.hpp"
 #include "poly_pdl.hpp"
+#include "vram_physical.hpp"
 #include "wide_mmvq.hpp"
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+#define STRATA_DF2_HAS_CUBLAS 1
+#include "cuda_hw_topo.hpp"
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
 #include "mmq_hip_wmma.hpp"
 #endif
@@ -19,13 +24,17 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/poly/kernels.hpp"
 
-#if !defined(__HIPCC__)
+#if defined(STRATA_DF2_HAS_CUBLAS)
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#elif !defined(__HIPCC__)
 #include <cuda_bf16.h>
 #endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cfloat>
 #include <chrono>
@@ -265,6 +274,155 @@ __device__ __forceinline__ uint16_t df2_f2bf16(float a) {
     uint16_t u;
     memcpy(&u, &h, 2);
     return u;
+}
+#endif
+
+#if defined(STRATA_DF2_HAS_CUBLAS)
+std::atomic<int> g_df2_ctx_cublas_override{-1};
+
+inline bool df2_ctx_cublas_enabled_impl() noexcept {
+    const int ov = g_df2_ctx_cublas_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const int env = cuda_detail::parse_optional_bool_env("STRATA_POLY_DF2_CTX_CUBLAS");
+    return env > 0;
+}
+
+// ============================================================================
+// CUDA cuBLAS BF16 Tensor Core prefill context kernels (zero local arrays -> STACK:0 LOCAL:0)
+// ============================================================================
+
+__global__ void __launch_bounds__(256)
+f32_to_bf16_vec_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n_elems) {
+#if POLY_DF2_TC_SM80
+    const size_t i4 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t base = i4 * 4u;
+    if (base + 3u < n_elems) {
+        const float4 v = *reinterpret_cast<const float4*>(src + base);
+        uint2 out;
+        out.x = df2_f2bf16x2(v.x, v.y);
+        out.y = df2_f2bf16x2(v.z, v.w);
+        *reinterpret_cast<uint2*>(dst + base) = out;
+    } else if (base < n_elems) {
+        for (size_t k = base; k < n_elems; ++k) {
+            dst[k] = df2_f2bf16(src[k]);
+        }
+    }
+#else
+    (void) src; (void) dst; (void) n_elems;
+#endif
+}
+
+// Dequantizes rows [r0, r0 + slice_rows) of tiled Q4_0 MatSlot (matching bf16_to_q4_tile_kernel) to row-major BF16.
+// 8 threads per 32-element block (4 contiguous elements/thread, 100% coalesced uint2 stores).
+__global__ void __launch_bounds__(256)
+dequant_q4_0_to_bf16_kernel(const uint8_t* __restrict__ qs, const __half* __restrict__ dpl,
+                            uint16_t* __restrict__ dst, int r0, int slice_rows, int n_in) {
+#if POLY_DF2_TC_SM80
+    const size_t nb = static_cast<size_t>(n_in >> 5);
+    const size_t total_blocks = static_cast<size_t>(slice_rows) * nb;
+    const size_t blk_idx = static_cast<size_t>(blockIdx.x) * 32u + static_cast<size_t>(threadIdx.x >> 3);
+    if (blk_idx >= total_blocks) return;
+    const int t = static_cast<int>(threadIdx.x & 7);
+    const size_t local_row = blk_idx / nb;
+    const size_t blk = blk_idx - local_row * nb;
+    const size_t row = static_cast<size_t>(r0) + local_row;
+    const size_t g = row >> 3;
+    const size_t r = row & 7u;
+    const size_t st = blk >> 4;
+    const size_t bi = blk & 15u;
+
+    const float d = __half2float(df2_ldg(dpl + g * 8u * nb + st * 128u + r * 16u + bi));
+    const uint8_t* q_blk = qs + g * 8u * static_cast<size_t>(n_in >> 1) + st * 2048u + r * 256u + bi * 16u;
+    const uint32_t word = df2_ldg(reinterpret_cast<const uint32_t*>(q_blk) + (t >> 1));
+    const int sh = (t & 1) ? 4 : 0;
+    const int q0 = static_cast<int>((word >> (sh + 0)) & 0xFu) - 8;
+    const int q1 = static_cast<int>((word >> (sh + 8)) & 0xFu) - 8;
+    const int q2 = static_cast<int>((word >> (sh + 16)) & 0xFu) - 8;
+    const int q3 = static_cast<int>((word >> (sh + 24)) & 0xFu) - 8;
+
+    uint2 out;
+    out.x = df2_f2bf16x2(static_cast<float>(q0) * d, static_cast<float>(q1) * d);
+    out.y = df2_f2bf16x2(static_cast<float>(q2) * d, static_cast<float>(q3) * d);
+    *reinterpret_cast<uint2*>(dst + local_row * static_cast<size_t>(n_in) + blk * 32u +
+                              static_cast<size_t>(t) * 4u) = out;
+#else
+    (void) qs; (void) dpl; (void) dst; (void) r0; (void) slice_rows; (void) n_in;
+#endif
+}
+
+// Dequantizes rows [r0, r0 + slice_rows) of tiled Q8_0 MatSlot (matching bf16_to_q8_tile_kernel) to row-major BF16.
+// 8 threads per 32-element block (4 contiguous elements/thread, 100% coalesced uint2 stores).
+__global__ void __launch_bounds__(256)
+dequant_q8_0_to_bf16_kernel(const int8_t* __restrict__ qs, const __half* __restrict__ dpl,
+                            uint16_t* __restrict__ dst, int r0, int slice_rows, int n_in) {
+#if POLY_DF2_TC_SM80
+    const size_t nb = static_cast<size_t>(n_in >> 5);
+    const size_t total_blocks = static_cast<size_t>(slice_rows) * nb;
+    const size_t blk_idx = static_cast<size_t>(blockIdx.x) * 32u + static_cast<size_t>(threadIdx.x >> 3);
+    if (blk_idx >= total_blocks) return;
+    const int t = static_cast<int>(threadIdx.x & 7);
+    const size_t local_row = blk_idx / nb;
+    const size_t blk = blk_idx - local_row * nb;
+    const size_t row = static_cast<size_t>(r0) + local_row;
+    const size_t g = row >> 3;
+    const size_t r = row & 7u;
+    const size_t st = blk >> 4;
+    const size_t bi = blk & 15u;
+
+    const float d = __half2float(df2_ldg(dpl + g * 8u * nb + st * 128u + r * 16u + bi));
+    const int8_t* q_blk = qs + g * 8u * static_cast<size_t>(n_in) + st * 4096u + r * 512u + bi * 32u;
+    const uint32_t w4 = df2_ldg(reinterpret_cast<const uint32_t*>(q_blk) + t);
+    const int q0 = static_cast<int>(static_cast<int8_t>(w4 & 0xFFu));
+    const int q1 = static_cast<int>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
+    const int q2 = static_cast<int>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
+    const int q3 = static_cast<int>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+
+    uint2 out;
+    out.x = df2_f2bf16x2(static_cast<float>(q0) * d, static_cast<float>(q1) * d);
+    out.y = df2_f2bf16x2(static_cast<float>(q2) * d, static_cast<float>(q3) * d);
+    *reinterpret_cast<uint2*>(dst + local_row * static_cast<size_t>(n_in) + blk * 32u +
+                              static_cast<size_t>(t) * 4u) = out;
+#else
+    (void) qs; (void) dpl; (void) dst; (void) r0; (void) slice_rows; (void) n_in;
+#endif
+}
+
+// RMSNorm on FP32 h[m, N] with gamma[N] -> BF16 out_bf16[m, N] (exact FP32 reduction + rsqrtf matching rms_quant_kernel).
+__global__ void __launch_bounds__(256)
+rms_norm_to_bf16_kernel(const float* __restrict__ h, const float* __restrict__ gamma,
+                        uint16_t* __restrict__ out_bf16, int N, float eps) {
+#if POLY_DF2_TC_SM80
+    const int col = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float red[8];
+    const float* row = h + static_cast<size_t>(col) * static_cast<size_t>(N);
+    uint16_t* dst = out_bf16 + static_cast<size_t>(col) * static_cast<size_t>(N);
+    const int n4 = N >> 2;
+    float ss = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        const float4 v = *reinterpret_cast<const float4*>(row + i4 * 4);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = df2_wave_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    const float scale = rsqrtf(tot / static_cast<float>(N) + eps);
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        const float4 v = *reinterpret_cast<const float4*>(row + i4 * 4);
+        const float4 g = *reinterpret_cast<const float4*>(gamma + i4 * 4);
+        uint2 out;
+        out.x = df2_f2bf16x2(v.x * scale * g.x, v.y * scale * g.y);
+        out.y = df2_f2bf16x2(v.z * scale * g.z, v.w * scale * g.w);
+        *reinterpret_cast<uint2*>(dst + i4 * 4) = out;
+    }
+#else
+    (void) h; (void) gamma; (void) out_bf16; (void) N; (void) eps;
+#endif
 }
 #endif
 
@@ -4333,6 +4491,24 @@ struct DFlash2Drafter::Impl {
         float* vc = nullptr;
     };
 
+#if defined(STRATA_DF2_HAS_CUBLAS)
+    struct CtxCublasScratch {
+        static constexpr int kMaxM = 1024;
+        static constexpr int kTileRows = 2048;
+        void* base = nullptr;
+        size_t bytes = 0;
+        int max_m = 0;
+        int tile_rows = 0;
+        uint16_t* x_bf16 = nullptr;
+        uint16_t* w_bf16 = nullptr;
+        float* fcy = nullptr;
+        float* kc = nullptr;
+        float* vc = nullptr;
+        int32_t* pos = nullptr;
+        float* rt = nullptr;
+    };
+#endif
+
     struct SlotRing {
         float* kring[8] = {};
         float* vring[8] = {};
@@ -4340,7 +4516,8 @@ struct DFlash2Drafter::Impl {
         uint16_t* vring_b[8] = {};
         int64_t* tag = nullptr;
         int32_t epoch = 0;
-        bool owned = false;   // slot 0 aliases primary ring; slots >= 1 own their GPU allocations
+        bool owned = false;      // slot 0 aliases primary ring; slots >= 1 own their GPU allocations
+        bool allocated = false;  // lazy slots 1..kMaxSlotRings-1 start false until ensure_slot_ring()
     };
 
     struct BatchSlotsWork {
@@ -4579,6 +4756,10 @@ struct DFlash2Drafter::Impl {
     uint32_t* topscratch = nullptr;
 
     CtxBatch* ctx_batch = nullptr;
+#if defined(STRATA_DF2_HAS_CUBLAS)
+    cublasHandle_t ctx_cublas = nullptr;
+    CtxCublasScratch ctx_cublas_scratch{};
+#endif
     std::vector<SlotRing> slot_rings;
     int active_slot = 0;
     int graph_slot = 0;
@@ -4700,7 +4881,7 @@ struct DFlash2Drafter::Impl {
             if (p) cudaFree(p);
         };
         for (auto& sr : slot_rings) {
-            if (!sr.owned) continue;
+            if (!sr.owned || !sr.allocated) continue;
             for (int l = 0; l < 8; ++l) {
                 fr(sr.kring[l]);
                 fr(sr.vring[l]);
@@ -4725,7 +4906,91 @@ struct DFlash2Drafter::Impl {
         sr.tag = tag;
         sr.epoch = epoch;
         sr.owned = false;
+        sr.allocated = true;
         return sr;
+    }
+
+    bool has_slot_ring(int slot) const noexcept {
+        if (!loaded || slot < 0 || slot >= DFlash2Drafter::kMaxSlotRings) return false;
+        if (slot == 0) return true;
+        return slot < (int) slot_rings.size() && slot_rings[(size_t) slot].allocated;
+    }
+
+    bool ensure_slot_ring(int slot, std::string& err) {
+        if (!loaded) {
+            err = "dflash2_poly: not loaded";
+            return false;
+        }
+        if (slot < 0 || slot >= DFlash2Drafter::kMaxSlotRings) {
+            err = "dflash2_poly: slot index out of range";
+            return false;
+        }
+        if (slot_rings.empty()) {
+            slot_rings.push_back(make_primary_ring());
+        } else {
+            slot_rings[0].epoch = epoch;
+        }
+        if (slot == 0) return true;
+        if (slot < (int) slot_rings.size() && slot_rings[(size_t) slot].allocated) return true;
+        const OnDevice on_dev(device);
+        const size_t ring_elems = (size_t) kRing * (size_t) cfg.num_kv_heads * (size_t) kHd;
+        SlotRing sr{};
+        sr.owned = true;
+        sr.allocated = true;
+        sr.epoch = 1;
+        bool ok = (cudaMalloc((void**) &sr.tag, (size_t) kRing * sizeof(int64_t)) == cudaSuccess);
+        for (int l = 0; ok && l < cfg.num_layers; ++l) {
+            if (kv_bf16) {
+                ok = (cudaMalloc((void**) &sr.kring_b[l], ring_elems * sizeof(uint16_t)) == cudaSuccess) &&
+                     (cudaMalloc((void**) &sr.vring_b[l], ring_elems * sizeof(uint16_t)) == cudaSuccess);
+            } else {
+                ok = (cudaMalloc((void**) &sr.kring[l], ring_elems * sizeof(float)) == cudaSuccess) &&
+                     (cudaMalloc((void**) &sr.vring[l], ring_elems * sizeof(float)) == cudaSuccess);
+            }
+        }
+        if (!ok) {
+            (void) cudaGetLastError();
+            if (sr.tag) cudaFree(sr.tag);
+            for (int l = 0; l < 8; ++l) {
+                if (sr.kring_b[l]) cudaFree(sr.kring_b[l]);
+                if (sr.vring_b[l]) cudaFree(sr.vring_b[l]);
+                if (sr.kring[l]) cudaFree(sr.kring[l]);
+                if (sr.vring[l]) cudaFree(sr.vring[l]);
+            }
+            err = "dflash2_poly: failed allocating per-slot KV ring";
+            return false;
+        }
+        size_t ring_bytes = (size_t) kRing * sizeof(int64_t);
+        cudaMemsetAsync(sr.tag, 0xff, (size_t) kRing * sizeof(int64_t), cs);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            if (kv_bf16) {
+                cudaMemsetAsync(sr.kring_b[l], 0, ring_elems * sizeof(uint16_t), cs);
+                cudaMemsetAsync(sr.vring_b[l], 0, ring_elems * sizeof(uint16_t), cs);
+                ring_bytes += 2u * ring_elems * sizeof(uint16_t);
+            } else {
+                cudaMemsetAsync(sr.kring[l], 0, ring_elems * sizeof(float), cs);
+                cudaMemsetAsync(sr.vring[l], 0, ring_elems * sizeof(float), cs);
+                ring_bytes += 2u * ring_elems * sizeof(float);
+            }
+        }
+        const cudaError_t se = cudaStreamSynchronize(cs);
+        if (se != cudaSuccess) {
+            err = std::string("dflash2_poly: slot ring init sync: ") + cudaGetErrorString(se);
+            if (sr.tag) cudaFree(sr.tag);
+            for (int l = 0; l < 8; ++l) {
+                if (sr.kring_b[l]) cudaFree(sr.kring_b[l]);
+                if (sr.vring_b[l]) cudaFree(sr.vring_b[l]);
+                if (sr.kring[l]) cudaFree(sr.kring[l]);
+                if (sr.vring[l]) cudaFree(sr.vring[l]);
+            }
+            return false;
+        }
+        if (slot >= (int) slot_rings.size()) {
+            slot_rings.resize((size_t) (slot + 1));
+        }
+        slot_rings[(size_t) slot] = sr;
+        vram += ring_bytes;
+        return true;
     }
 
     SlotRing& ring_of(int slot) {
@@ -4926,6 +5191,317 @@ struct DFlash2Drafter::Impl {
         delete cb;
     }
 
+#if defined(STRATA_DF2_HAS_CUBLAS)
+    bool ensure_ctx_cublas_handle() noexcept {
+        if (ctx_cublas != nullptr) return true;
+        if (!sm80 || cs == nullptr) return false;
+        if (cublasCreate(&ctx_cublas) != CUBLAS_STATUS_SUCCESS) {
+            ctx_cublas = nullptr;
+            return false;
+        }
+        if (cublasSetStream(ctx_cublas, cs) != CUBLAS_STATUS_SUCCESS) {
+            (void) cublasDestroy(ctx_cublas);
+            ctx_cublas = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool try_alloc_ctx_cublas_scratch(int req_m, uint64_t headroom_bytes, CtxCublasScratch& out) const noexcept {
+        out = CtxCublasScratch{};
+        const int N = cfg.hidden_size;
+        const int tap_n = static_cast<int>(cfg.tap_layers.size()) * N;
+        const int kv_dim = cfg.num_kv_heads * kHd;
+        if (req_m <= 0 || N <= 0 || tap_n <= 0 || kv_dim <= 0) return false;
+        const int tile_rows = std::min(N, CtxCublasScratch::kTileRows);
+        const bool need_w_buf = (wquant != WeightQuant::kBF16);
+
+        const size_t x_elems = std::max(static_cast<size_t>(req_m) * static_cast<size_t>(tap_n),
+                                        static_cast<size_t>(req_m) * static_cast<size_t>(N));
+        const size_t w_elems = need_w_buf
+                                   ? std::max(static_cast<size_t>(tile_rows) * static_cast<size_t>(tap_n),
+                                              static_cast<size_t>(kv_dim) * static_cast<size_t>(N))
+                                   : 0u;
+        size_t off = 0;
+        const size_t off_x   = off; off = align256(off + x_elems * sizeof(uint16_t));
+        const size_t off_w   = off; off = align256(off + w_elems * sizeof(uint16_t));
+        const size_t off_fcy = off; off = align256(off + static_cast<size_t>(req_m) * static_cast<size_t>(N) * sizeof(float));
+        const size_t off_kc  = off; off = align256(off + static_cast<size_t>(req_m) * static_cast<size_t>(kv_dim) * sizeof(float));
+        const size_t off_vc  = off; off = align256(off + static_cast<size_t>(req_m) * static_cast<size_t>(kv_dim) * sizeof(float));
+        const size_t off_pos = off; off = align256(off + static_cast<size_t>(req_m) * sizeof(int32_t));
+        const size_t off_rt  = off; off = align256(off + static_cast<size_t>(req_m) * static_cast<size_t>(kHd) * sizeof(float));
+        const size_t total = off;
+
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const uint64_t free_avail = static_cast<uint64_t>(sizing_free_bytes(free_b));
+        if (free_avail < headroom_bytes || static_cast<uint64_t>(total) > free_avail - headroom_bytes) {
+            return false;
+        }
+        void* mem = nullptr;
+        if (cudaMalloc(&mem, total) != cudaSuccess || mem == nullptr) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        uint8_t* p = static_cast<uint8_t*>(mem);
+        out.base = mem;
+        out.bytes = total;
+        out.max_m = req_m;
+        out.tile_rows = tile_rows;
+        out.x_bf16 = reinterpret_cast<uint16_t*>(p + off_x);
+        out.w_bf16 = need_w_buf ? reinterpret_cast<uint16_t*>(p + off_w) : nullptr;
+        out.fcy    = reinterpret_cast<float*>(p + off_fcy);
+        out.kc     = reinterpret_cast<float*>(p + off_kc);
+        out.vc     = reinterpret_cast<float*>(p + off_vc);
+        out.pos    = reinterpret_cast<int32_t*>(p + off_pos);
+        out.rt     = reinterpret_cast<float*>(p + off_rt);
+        return true;
+    }
+
+    const uint16_t* dequant_mat_slice_to_bf16(const MatSlot& m, int r0, int tr, uint16_t* w_bf16_buf,
+                                              cudaStream_t st) const {
+        const uint8_t* base = blob + m.off;
+        if (m.fmt == WeightQuant::kBF16) {
+            return reinterpret_cast<const uint16_t*>(base) + static_cast<size_t>(r0) * static_cast<size_t>(m.n_in);
+        }
+        const int nb = m.n_in / 32;
+        const size_t total_blocks = static_cast<size_t>(tr) * static_cast<size_t>(nb);
+        const unsigned grid = static_cast<unsigned>((total_blocks + 31u) / 32u);
+        if (m.fmt == WeightQuant::kQ4_0) {
+            const __half* dpl = reinterpret_cast<const __half*>(base + static_cast<size_t>(m.n_out) * (m.n_in / 2));
+            dequant_q4_0_to_bf16_kernel<<<grid, 256, 0, st>>>(base, dpl, w_bf16_buf, r0, tr, m.n_in);
+            check_kernel("dequant_q4_0_to_bf16");
+            return w_bf16_buf;
+        }
+        const __half* dpl = reinterpret_cast<const __half*>(base + static_cast<size_t>(m.n_out) * m.n_in);
+        dequant_q8_0_to_bf16_kernel<<<grid, 256, 0, st>>>(
+            reinterpret_cast<const int8_t*>(base), dpl, w_bf16_buf, r0, tr, m.n_in);
+        check_kernel("dequant_q8_0_to_bf16");
+        return w_bf16_buf;
+    }
+
+    void warm_ctx_cublas() noexcept {
+        if (!sm80 || !df2_ctx_cublas_enabled_impl()) return;
+        if (ctx_cublas_scratch.base != nullptr && ctx_cublas != nullptr) return;
+        const int N = cfg.hidden_size;
+        const int tap_n = static_cast<int>(cfg.tap_layers.size()) * N;
+        const int kv_dim = cfg.num_kv_heads * kHd;
+        if (tap_n <= 0 || N <= 0 || kv_dim <= 0 || layers.empty() ||
+            (tap_n & 31) != 0 || (N & 31) != 0 ||
+            (wquant != WeightQuant::kQ4_0 && wquant != WeightQuant::kQ8_0 && wquant != WeightQuant::kBF16)) {
+            return;
+        }
+        bool newly_allocated = false;
+        if (ctx_cublas_scratch.base == nullptr) {
+            if (!try_alloc_ctx_cublas_scratch(CtxCublasScratch::kMaxM, uint64_t(8) << 30, ctx_cublas_scratch)) {
+                return;
+            }
+            newly_allocated = true;
+        }
+        if (!ensure_ctx_cublas_handle()) {
+            if (newly_allocated && ctx_cublas_scratch.base != nullptr) {
+                (void) cudaFree(ctx_cublas_scratch.base);
+                ctx_cublas_scratch = CtxCublasScratch{};
+            }
+            return;
+        }
+        if (newly_allocated) {
+            vram += ctx_cublas_scratch.bytes;
+        }
+        const int warm_n = ctx_cublas_scratch.tile_rows;
+        const int warm_m = std::min(256, ctx_cublas_scratch.max_m);
+        if (warm_n <= 0 || warm_m <= 0) return;
+
+        const size_t x_bytes = std::max(static_cast<size_t>(warm_m) * static_cast<size_t>(tap_n),
+                                        static_cast<size_t>(warm_m) * static_cast<size_t>(N)) *
+                               sizeof(uint16_t);
+        if (cudaMemsetAsync(ctx_cublas_scratch.x_bf16, 0, x_bytes, cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        const void* fc_w_ptr = nullptr;
+        const void* kv_w_ptr = nullptr;
+        if (ctx_cublas_scratch.w_bf16 != nullptr) {
+            const size_t w_bytes = std::max(static_cast<size_t>(warm_n) * static_cast<size_t>(tap_n),
+                                            static_cast<size_t>(kv_dim) * static_cast<size_t>(N)) *
+                                   sizeof(uint16_t);
+            if (cudaMemsetAsync(ctx_cublas_scratch.w_bf16, 0, w_bytes, cs) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            fc_w_ptr = ctx_cublas_scratch.w_bf16;
+            kv_w_ptr = ctx_cublas_scratch.w_bf16;
+        } else if (blob != nullptr) {
+            fc_w_ptr = blob + fc_w.off;
+            kv_w_ptr = blob + layers[0].k_proj.off;
+        } else {
+            return;
+        }
+
+        const float alpha = 1.0f, beta = 0.0f;
+        (void) cublasGemmEx(ctx_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            warm_n, warm_m, tap_n, &alpha,
+                            fc_w_ptr, CUDA_R_16BF, tap_n,
+                            ctx_cublas_scratch.x_bf16, CUDA_R_16BF, tap_n,
+                            &beta, ctx_cublas_scratch.fcy, CUDA_R_32F, N,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        (void) cublasGemmEx(ctx_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            kv_dim, warm_m, N, &alpha,
+                            kv_w_ptr, CUDA_R_16BF, N,
+                            ctx_cublas_scratch.x_bf16, CUDA_R_16BF, N,
+                            &beta, ctx_cublas_scratch.kc, CUDA_R_32F, kv_dim,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        (void) cudaStreamSynchronize(cs);
+        (void) cudaGetLastError();
+    }
+
+    void free_ctx_cublas() noexcept {
+        if (ctx_cublas_scratch.base) {
+            (void) cudaFree(ctx_cublas_scratch.base);
+            ctx_cublas_scratch = CtxCublasScratch{};
+        }
+        if (ctx_cublas) {
+            (void) cublasDestroy(ctx_cublas);
+            ctx_cublas = nullptr;
+        }
+    }
+
+    enum class CtxCublasStatus { kSkipped, kOk, kError };
+
+    CtxCublasStatus run_context_cublas(const SlotRing& sr, const float* taps_dev, int64_t n, int64_t pos0,
+                                       bool record_fork_ev, const char* caller_tag, std::string& err) {
+        const int N = cfg.hidden_size;
+        const int tap_n = static_cast<int>(cfg.tap_layers.size()) * N;
+        // Skip small (<=64-row) host-ring slices when scratch is unwarmed to avoid per-call transient alloc/sync.
+        const int min_cublas_n = (ctx_cublas_scratch.base != nullptr) ? 64 : 128;
+        if (!df2_ctx_cublas_enabled_impl() || !sm80 || n < min_cublas_n ||
+            (reinterpret_cast<uintptr_t>(taps_dev) & 15u) != 0u ||
+            (tap_n & 31) != 0 || (N & 31) != 0 ||
+            (wquant != WeightQuant::kQ4_0 && wquant != WeightQuant::kQ8_0 && wquant != WeightQuant::kBF16)) {
+            return CtxCublasStatus::kSkipped;
+        }
+        struct TransientGuard {
+            cudaStream_t st = nullptr;
+            void* ptr = nullptr;
+            ~TransientGuard() {
+                if (ptr) {
+                    if (st) (void) cudaStreamSynchronize(st);
+                    (void) cudaFree(ptr);
+                }
+            }
+        } tmp_guard{cs, nullptr};
+
+        const int chunk_m = static_cast<int>(std::min<int64_t>(CtxCublasScratch::kMaxM, n));
+        CtxCublasScratch transient{};
+        CtxCublasScratch* scr = nullptr;
+        if (ctx_cublas_scratch.base != nullptr && ctx_cublas_scratch.max_m >= chunk_m) {
+            scr = &ctx_cublas_scratch;
+        } else if (try_alloc_ctx_cublas_scratch(chunk_m, uint64_t(1) << 30, transient)) {
+            tmp_guard.ptr = transient.base;
+            scr = &transient;
+        }
+        if (scr == nullptr || !ensure_ctx_cublas_handle()) {
+            return CtxCublasStatus::kSkipped;
+        }
+        const int kv_dim = cfg.num_kv_heads * kHd;
+        const int32_t* ep = d_meta + 18;
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        auto fail = [&](const std::string& msg) -> CtxCublasStatus {
+            (void) cudaStreamSynchronize(cs);
+            tmp_guard.st = nullptr;
+            err = msg;
+            return CtxCublasStatus::kError;
+        };
+        try {
+            int64_t off = 0;
+            while (off < n) {
+                const int m = static_cast<int>(std::min<int64_t>(scr->max_m, n - off));
+                const float* src = taps_dev + off * static_cast<int64_t>(tap_n);
+                iota_pos_kernel<<<(m + 255) / 256, 256, 0, cs>>>(scr->pos, static_cast<int32_t>(pos0 + off), m);
+                check_kernel("iota_pos_cublas");
+                rope_table_inv_kernel<<<m, 64, 0, cs>>>(scr->pos, m, rope_inv, scr->rt);
+                check_kernel("rope_table_cublas");
+
+                const size_t x_elems = static_cast<size_t>(m) * static_cast<size_t>(tap_n);
+                const unsigned x_grid = static_cast<unsigned>((((x_elems + 3u) / 4u) + 255u) / 256u);
+                f32_to_bf16_vec_kernel<<<x_grid, 256, 0, cs>>>(src, scr->x_bf16, x_elems);
+                check_kernel("f32_to_bf16_vec");
+
+                for (int r0 = 0; r0 < N; r0 += scr->tile_rows) {
+                    const int tr = std::min(scr->tile_rows, N - r0);
+                    const uint16_t* w_ptr = dequant_mat_slice_to_bf16(fc_w, r0, tr, scr->w_bf16, cs);
+                    if (cublasGemmEx(ctx_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                     tr, m, tap_n, &alpha,
+                                     w_ptr, CUDA_R_16BF, tap_n,
+                                     scr->x_bf16, CUDA_R_16BF, tap_n,
+                                     &beta, scr->fcy + r0, CUDA_R_32F, N,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        return fail(std::string("dflash2_poly: ") + caller_tag + " cublasGemmEx(fc) failed");
+                    }
+                }
+
+                rms_norm_to_bf16_kernel<<<static_cast<unsigned>(m), 256, 0, cs>>>(
+                    scr->fcy, hidden_norm, scr->x_bf16, N, cfg.rms_norm_eps);
+                check_kernel("rms_norm_to_bf16");
+
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    const auto& L = layers[static_cast<size_t>(l)];
+                    const uint16_t* wk_ptr = dequant_mat_slice_to_bf16(L.k_proj, 0, kv_dim, scr->w_bf16, cs);
+                    if (cublasGemmEx(ctx_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                     kv_dim, m, N, &alpha,
+                                     wk_ptr, CUDA_R_16BF, N,
+                                     scr->x_bf16, CUDA_R_16BF, N,
+                                     &beta, scr->kc, CUDA_R_32F, kv_dim,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        return fail(std::string("dflash2_poly: ") + caller_tag + " cublasGemmEx(k_proj) failed");
+                    }
+                    const uint16_t* wv_ptr = dequant_mat_slice_to_bf16(L.v_proj, 0, kv_dim, scr->w_bf16, cs);
+                    if (cublasGemmEx(ctx_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                     kv_dim, m, N, &alpha,
+                                     wv_ptr, CUDA_R_16BF, N,
+                                     scr->x_bf16, CUDA_R_16BF, N,
+                                     &beta, scr->vc, CUDA_R_32F, kv_dim,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        return fail(std::string("dflash2_poly: ") + caller_tag + " cublasGemmEx(v_proj) failed");
+                    }
+                    if (kv_bf16) {
+                        poly_launch_pdl(kv_ring_bf16_kernel,
+                                        dim3(static_cast<unsigned>(m), static_cast<unsigned>(cfg.num_kv_heads)),
+                                        dim3(kHd), 0, cs, scr->kc, scr->vc, L.k_norm, scr->pos, scr->rt,
+                                        sr.kring_b[l], sr.vring_b[l], kRing, cfg.num_kv_heads,
+                                        cfg.rms_norm_eps, l == 0 ? sr.tag : static_cast<int64_t*>(nullptr), ep);
+                    } else {
+                        poly_launch_pdl(kv_ring_kernel,
+                                        dim3(static_cast<unsigned>(m), static_cast<unsigned>(cfg.num_kv_heads)),
+                                        dim3(kHd), 0, cs, scr->kc, scr->vc, L.k_norm, scr->pos, scr->rt,
+                                        sr.kring[l], sr.vring[l], kRing, cfg.num_kv_heads,
+                                        cfg.rms_norm_eps, l == 0 ? sr.tag : static_cast<int64_t*>(nullptr), ep);
+                    }
+                    check_kernel("kv_ring");
+                    if (record_fork_ev && fork_active) cudaEventRecord(ev_ctx[l], cs);
+                }
+                off += m;
+            }
+        } catch (const std::exception& e) {
+            return fail(e.what());
+        }
+        if (tmp_guard.ptr != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(cs);
+            if (se != cudaSuccess) {
+                tmp_guard.st = nullptr;
+                err = std::string("dflash2_poly: ") + caller_tag + " sync: " + cudaGetErrorString(se);
+                return CtxCublasStatus::kError;
+            }
+            tmp_guard.st = nullptr;
+        }
+        return CtxCublasStatus::kOk;
+    }
+#endif
+
     void release_all() {
         if (device < 0) return;
         const OnDevice on_dev(device);
@@ -4938,6 +5514,9 @@ struct DFlash2Drafter::Impl {
         free_batch_work();
         free_slot_rings();
         free_ctx_batch();
+#if defined(STRATA_DF2_HAS_CUBLAS)
+        free_ctx_cublas();
+#endif
         auto fr = [](void* p) {
             if (p) cudaFree(p);
         };
@@ -7249,6 +7828,14 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
     impl_->h_meta[18] = impl_->ring_of(impl_->active_slot).epoch;
     copy_i32_kernel<<<1, 32, 0, impl_->cs>>>(impl_->d_meta, impl_->m_meta, 32);
 
+#if defined(STRATA_DF2_HAS_CUBLAS)
+    const auto cublas_st = impl_->run_context_cublas(
+        impl_->ring_of(impl_->active_slot), taps_dev, n, pos0, /*record_fork_ev=*/true, "context", err);
+    if (cublas_st == Impl::CtxCublasStatus::kError) return false;
+    if (cublas_st == Impl::CtxCublasStatus::kOk) {
+        // Completed via cuBLAS BF16 Tensor Core path; proceed to final stream sync.
+    } else
+#endif
     if (n > kMaxRows && impl_->ensure_ctx_batch()) {
         auto* cb = impl_->ctx_batch;
         constexpr int kB = Impl::CtxBatch::kB;
@@ -7297,6 +7884,15 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
     ms_ctx += ms_since(t0);
     return true;
 }
+
+#if defined(STRATA_DF2_HAS_CUBLAS)
+void DFlash2Drafter::warm_ctx_cublas() noexcept {
+    if (!impl_ || !impl_->loaded) return;
+    if (!impl_->sm80 || !df2_ctx_cublas_enabled_impl()) return;
+    const OnDevice on_dev(impl_->device);
+    impl_->warm_ctx_cublas();
+}
+#endif
 
 bool DFlash2Drafter::prepare(const float* taps_dev, std::string& err) {
     if (!loaded() || !bound()) {
@@ -7732,56 +8328,16 @@ bool DFlash2Drafter::ensure_slot_rings(int n_slots, std::string& err) {
         return false;
     }
     if (n_slots < 1) n_slots = 1;
+    if (n_slots > kMaxSlotRings) {
+        err = "dflash2_poly: requested slot rings exceed kMaxSlotRings";
+        return false;
+    }
     if (impl_->slot_rings.empty()) {
         impl_->slot_rings.push_back(impl_->make_primary_ring());
     }
-    if ((int) impl_->slot_rings.size() >= n_slots) return true;
-    const OnDevice on_dev(impl_->device);
-    const size_t ring_elems = (size_t) kRing * (size_t) impl_->cfg.num_kv_heads * (size_t) kHd;
-    while ((int) impl_->slot_rings.size() < n_slots) {
-        Impl::SlotRing sr{};
-        sr.owned = true;
-        sr.epoch = 1;
-        bool ok = (cudaMalloc((void**) &sr.tag, (size_t) kRing * sizeof(int64_t)) == cudaSuccess);
-        for (int l = 0; ok && l < impl_->cfg.num_layers; ++l) {
-            if (impl_->kv_bf16) {
-                ok = (cudaMalloc((void**) &sr.kring_b[l], ring_elems * sizeof(uint16_t)) == cudaSuccess) &&
-                     (cudaMalloc((void**) &sr.vring_b[l], ring_elems * sizeof(uint16_t)) == cudaSuccess);
-            } else {
-                ok = (cudaMalloc((void**) &sr.kring[l], ring_elems * sizeof(float)) == cudaSuccess) &&
-                     (cudaMalloc((void**) &sr.vring[l], ring_elems * sizeof(float)) == cudaSuccess);
-            }
-        }
-        if (!ok) {
-            (void) cudaGetLastError();
-            if (sr.tag) cudaFree(sr.tag);
-            for (int l = 0; l < 8; ++l) {
-                if (sr.kring_b[l]) cudaFree(sr.kring_b[l]);
-                if (sr.vring_b[l]) cudaFree(sr.vring_b[l]);
-                if (sr.kring[l]) cudaFree(sr.kring[l]);
-                if (sr.vring[l]) cudaFree(sr.vring[l]);
-            }
-            err = "dflash2_poly: failed allocating per-slot KV ring";
-            return false;
-        }
-        cudaMemsetAsync(sr.tag, 0xff, (size_t) kRing * sizeof(int64_t), impl_->cs);
-        for (int l = 0; l < impl_->cfg.num_layers; ++l) {
-            if (impl_->kv_bf16) {
-                cudaMemsetAsync(sr.kring_b[l], 0, ring_elems * sizeof(uint16_t), impl_->cs);
-                cudaMemsetAsync(sr.vring_b[l], 0, ring_elems * sizeof(uint16_t), impl_->cs);
-                impl_->vram += 2u * ring_elems * sizeof(uint16_t);
-            } else {
-                cudaMemsetAsync(sr.kring[l], 0, ring_elems * sizeof(float), impl_->cs);
-                cudaMemsetAsync(sr.vring[l], 0, ring_elems * sizeof(float), impl_->cs);
-                impl_->vram += 2u * ring_elems * sizeof(float);
-            }
-        }
-        impl_->vram += (size_t) kRing * sizeof(int64_t);
-        impl_->slot_rings.push_back(sr);
-    }
-    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
-        err = std::string("dflash2_poly: slot ring init sync: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+    // Lazy per-slot allocation: reserve logical slot entries with allocated=false (0 B VRAM until first use).
+    if ((int) impl_->slot_rings.size() < n_slots) {
+        impl_->slot_rings.resize((size_t) n_slots);
     }
     return true;
 }
@@ -7790,9 +8346,19 @@ int DFlash2Drafter::num_slot_rings() const {
     return impl_->slot_rings.empty() ? (impl_->loaded ? 1 : 0) : (int) impl_->slot_rings.size();
 }
 
+bool DFlash2Drafter::has_slot_ring(int slot) const {
+    return impl_ && impl_->has_slot_ring(slot);
+}
+
 void DFlash2Drafter::set_active_slot(int slot) {
     if (!impl_->loaded) return;
     if (slot < 0 || slot >= num_slot_rings()) return;
+    if (slot > 0 && !impl_->has_slot_ring(slot)) {
+        std::string err;
+        if (!impl_->ensure_slot_ring(slot, err)) {
+            throw std::runtime_error("dflash2_poly: set_active_slot(" + std::to_string(slot) + "): " + err);
+        }
+    }
     if (impl_->active_slot == slot) return;
     const OnDevice on_dev(impl_->device);
     if (impl_->launched) {
@@ -7838,7 +8404,7 @@ int DFlash2Drafter::active_slot() const { return impl_->active_slot; }
 
 void DFlash2Drafter::reset_slot(int slot) {
     if (!impl_->loaded) return;
-    if (slot < 0 || slot >= num_slot_rings()) return;
+    if (!impl_->has_slot_ring(slot)) return;  // unallocated lazy slot -> no-op, 0 allocation
     const OnDevice on_dev(impl_->device);
     if (impl_->launched) {
         (void) cudaStreamSynchronize(impl_->cs);
@@ -7877,8 +8443,17 @@ bool DFlash2Drafter::copy_slot_ring(int from_slot, int to_slot, std::string& err
         return false;
     }
     if (from_slot == to_slot) return true;
+    if (!impl_->has_slot_ring(from_slot)) {
+        reset_slot(to_slot);
+        return true;
+    }
     if (!context_wait(err) || !early_commit_sync(err)) return false;
+    if (!impl_->ensure_slot_ring(to_slot, err)) return false;
     const OnDevice on_dev(impl_->device);
+    if (impl_->launched) {
+        (void) cudaStreamSynchronize(impl_->cs);
+        impl_->launched = false;
+    }
     const auto& src = impl_->ring_of(from_slot);
     auto& dst = impl_->ring_of(to_slot);
     const size_t ring_elems = (size_t) kRing * (size_t) impl_->cfg.num_kv_heads * (size_t) kHd;
@@ -7920,8 +8495,8 @@ bool DFlash2Drafter::save_slot_ring_host(int slot, void* host_dst, int32_t& epoc
         err = "dflash2_poly: not loaded";
         return false;
     }
-    if (slot < 0 || slot >= num_slot_rings() || !host_dst) {
-        err = "dflash2_poly: save_slot_ring_host invalid args";
+    if (slot < 0 || slot >= num_slot_rings() || !impl_->has_slot_ring(slot) || !host_dst) {
+        err = "dflash2_poly: save_slot_ring_host invalid args or unallocated slot";
         return false;
     }
     if (!context_wait(err) || !early_commit_sync(err)) return false;
@@ -7968,6 +8543,7 @@ bool DFlash2Drafter::load_slot_ring_host(int slot, const void* host_src, int32_t
         return false;
     }
     if (!context_wait(err) || !early_commit_sync(err)) return false;
+    if (!impl_->ensure_slot_ring(slot, err)) return false;
     const OnDevice on_dev(impl_->device);
     if (impl_->launched) {
         (void) cudaStreamSynchronize(impl_->cs);
@@ -8020,6 +8596,12 @@ bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, in
         err = "dflash2_poly: context length exceeds ring capacity";
         return false;
     }
+    if (!impl_->ensure_slot_ring(slot, err)) return false;
+    if (impl_->launched) {
+        const OnDevice sync_dev(impl_->device);
+        (void) cudaStreamSynchronize(impl_->cs);
+        impl_->launched = false;
+    }
     if (!context_wait(err) || !early_commit_sync(err)) return false;
     const Clock::time_point t0 = Clock::now();
     const OnDevice on_dev(impl_->device);
@@ -8036,6 +8618,14 @@ bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, in
     impl_->h_meta[18] = sr.epoch;
     copy_i32_kernel<<<1, 32, 0, impl_->cs>>>(impl_->d_meta, impl_->m_meta, 32);
 
+#if defined(STRATA_DF2_HAS_CUBLAS)
+    const auto cublas_st = impl_->run_context_cublas(
+        sr, taps_dev, n, pos0, /*record_fork_ev=*/false, "context_slot", err);
+    if (cublas_st == Impl::CtxCublasStatus::kError) return false;
+    if (cublas_st == Impl::CtxCublasStatus::kOk) {
+        // Completed via cuBLAS BF16 Tensor Core path; proceed to final stream sync.
+    } else
+#endif
     if (impl_->ensure_ctx_batch()) {
         auto* cb = impl_->ctx_batch;
         constexpr int kB = Impl::CtxBatch::kB;
@@ -8124,6 +8714,14 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
     }
     if (!impl_->ensure_batch_work(err, n_items)) return false;
     if (!context_wait(err) || !early_commit_sync(err)) return false;
+    if (impl_->launched) {
+        const OnDevice sync_dev(impl_->device);
+        (void) cudaStreamSynchronize(impl_->cs);
+        impl_->launched = false;
+    }
+    for (int i = 0; i < n_items; ++i) {
+        if (!impl_->ensure_slot_ring(items[i].slot, err)) return false;
+    }
 
     const OnDevice on_dev(impl_->device);
     const Clock::time_point t0 = Clock::now();
@@ -8964,6 +9562,16 @@ bool dispatch_kv_ring_slots(bool kv_bf16, bool indirect, const float* kin, const
 }
 
 }  // namespace cuda_df2_test
+#endif
+
+#if defined(STRATA_DF2_HAS_CUBLAS)
+bool df2_ctx_cublas_enabled() noexcept {
+    return df2_ctx_cublas_enabled_impl();
+}
+
+void set_df2_ctx_cublas_for_test(int mode) noexcept {
+    g_df2_ctx_cublas_override.store(mode, std::memory_order_relaxed);
+}
 #endif
 
 }  // namespace strata::poly

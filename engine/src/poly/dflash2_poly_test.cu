@@ -2016,6 +2016,251 @@ bool run_synthetic_suite() {
                              "(max_pdiff=%.6f), graph replay + copy_slot_ring OK\n",
                              is_causal ? 1 : 0, max_pdiff);
             }
+
+            // Lazy per-slot ring allocation check (0 extra VRAM on ensure_slot_rings; on-demand alloc per slot).
+            if (is_causal) {
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = DFlash2Drafter::WeightQuant::kQ4_0;
+                DFlash2Drafter df_lz;
+                std::string lerr;
+                if (!df_lz.load(tmpdir.string(), 0, lerr, opt) ||
+                    !df_lz.bind_device_embed(d_emb, 0u, ref.V, lerr) ||
+                    !df_lz.bind_head(d_head, 0u, ref.V, {}, lerr)) {
+                    std::fprintf(stderr, "FAIL lazy_rings load/bind: %s\n", lerr.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                const uint64_t vram0 = df_lz.vram_bytes();
+                const size_t rbytes = df_lz.slot_ring_bytes();
+                static_assert(DFlash2Drafter::kMaxSlotRings >= 9, "kMaxSlotRings must cover slot 0 + --batch 8");
+                if (df_lz.ensure_slot_rings(DFlash2Drafter::kMaxSlotRings + 1, lerr)) {
+                    std::fprintf(stderr, "FAIL lazy_rings accepted n_slots > kMaxSlotRings (%d)\n",
+                                 DFlash2Drafter::kMaxSlotRings + 1);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                if (!df_lz.ensure_slot_rings(9, lerr) || df_lz.num_slot_rings() != 9 ||
+                    !df_lz.has_slot_ring(0) || df_lz.vram_bytes() != vram0) {
+                    std::fprintf(stderr, "FAIL lazy_rings ensure_slot_rings(9): n=%d vram=%llu vs %llu (%s)\n",
+                                 df_lz.num_slot_rings(), (unsigned long long) df_lz.vram_bytes(),
+                                 (unsigned long long) vram0, lerr.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                for (int s = 1; s < 9; ++s) {
+                    if (df_lz.has_slot_ring(s)) {
+                        std::fprintf(stderr, "FAIL lazy_rings slot %d eagerly allocated\n", s);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                }
+                // reset_slot & copy_slot_ring from unallocated slot must remain 0-allocation no-ops.
+                df_lz.reset_slot(3);
+                if (!df_lz.copy_slot_ring(3, 4, lerr) || df_lz.has_slot_ring(3) || df_lz.has_slot_ring(4) ||
+                    df_lz.vram_bytes() != vram0) {
+                    std::fprintf(stderr, "FAIL lazy_rings unallocated reset/copy allocated VRAM\n");
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                // save_slot_ring_host on unallocated slot fails cleanly.
+                std::vector<uint8_t> hbuf(rbytes, 0);
+                int32_t ep = 0;
+                if (df_lz.save_slot_ring_host(6, hbuf.data(), ep, lerr)) {
+                    std::fprintf(stderr, "FAIL lazy_rings save_slot_ring_host succeeded on unallocated slot\n");
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                // context_slot(2) allocates ONLY slot 2; copy_slot_ring(2->5) allocates slot 5; load(6) allocates slot 6.
+                if (!df_lz.context_slot(2, d_taps, n_pre, 0, lerr) || !df_lz.has_slot_ring(2) ||
+                    df_lz.has_slot_ring(1) || df_lz.vram_bytes() != vram0 + rbytes) {
+                    std::fprintf(stderr, "FAIL lazy_rings context_slot(2): %s\n", lerr.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                if (!df_lz.copy_slot_ring(2, 5, lerr) || !df_lz.has_slot_ring(5) ||
+                    df_lz.vram_bytes() != vram0 + 2u * rbytes) {
+                    std::fprintf(stderr, "FAIL lazy_rings copy_slot_ring(2->5): %s\n", lerr.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                if (!df_lz.save_slot_ring_host(5, hbuf.data(), ep, lerr) ||
+                    !df_lz.load_slot_ring_host(6, hbuf.data(), ep, lerr) || !df_lz.has_slot_ring(6) ||
+                    df_lz.vram_bytes() != vram0 + 3u * rbytes) {
+                    std::fprintf(stderr, "FAIL lazy_rings save/load(5->6): %s\n", lerr.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr, "[PASS] lazy_slot_rings: 0 B on ensure_slot_rings(9), exact +1/+2/+3*slot_ring_bytes on touch\n");
+            }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            // Opt-in CUDA cuBLAS BF16 TC context projection (STRATA_POLY_DF2_CTX_CUBLAS=1) KV-ring parity test.
+            if (is_causal) for (DFlash2Drafter::WeightQuant q : {DFlash2Drafter::WeightQuant::kBF16,
+                                                                 DFlash2Drafter::WeightQuant::kQ8_0,
+                                                                 DFlash2Drafter::WeightQuant::kQ4_0}) {
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = q;
+                constexpr int kMaxCtxRows = 1100;
+                std::vector<float> big_taps((size_t) kMaxCtxRows * TAP_N);
+                {
+                    Rng brng(0x20261228ull ^ (uint64_t) q);
+                    for (float& x : big_taps) x = brng.uniform(-0.35f, 0.35f);
+                }
+                float* d_big = nullptr;
+                cudaMalloc((void**) &d_big, big_taps.size() * sizeof(float));
+                cudaMemcpy(d_big, big_taps.data(), big_taps.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                DFlash2Drafter df_ref, df_got;
+                std::string cerr;
+                strata::poly::set_df2_ctx_cublas_for_test(0);
+                bool ok_cb = df_ref.load(tmpdir.string(), 0, cerr, opt);
+                strata::poly::set_df2_ctx_cublas_for_test(1);
+                ok_cb = ok_cb && df_got.load(tmpdir.string(), 0, cerr, opt);
+                if (!ok_cb) {
+                    strata::poly::set_df2_ctx_cublas_for_test(-1);
+                    std::fprintf(stderr, "FAIL df2_ctx_cublas load: %s\n", cerr.c_str());
+                    cudaFree(d_big);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                df_got.warm_ctx_cublas();
+                const size_t rbytes = df_ref.slot_ring_bytes();
+                const size_t ring_elems = (size_t) DFlash2Drafter::kRing * (size_t) ref.NKV * 128u;
+                const size_t kv_bytes = (rbytes - (size_t) DFlash2Drafter::kRing * sizeof(int64_t)) /
+                                        ((size_t) df_ref.config().num_layers * 2u);
+                const bool ring_is_bf16 = (kv_bytes == ring_elems * sizeof(uint16_t));
+                auto decode_el = [&](const uint8_t* base, size_t idx) -> float {
+                    if (ring_is_bf16) {
+                        uint16_t h16 = 0;
+                        std::memcpy(&h16, base + idx * sizeof(uint16_t), sizeof(uint16_t));
+                        uint32_t u32 = (uint32_t) h16 << 16;
+                        float f = 0.0f;
+                        std::memcpy(&f, &u32, sizeof(float));
+                        return f;
+                    }
+                    float f = 0.0f;
+                    std::memcpy(&f, base + idx * sizeof(float), sizeof(float));
+                    return f;
+                };
+                double min_cos = 1.0;
+                auto check_ctx = [&](DFlash2Drafter& a, DFlash2Drafter& b, int slot, int n_rows, int64_t pos0,
+                                     bool expect_exact = false) -> bool {
+                    a.reset_slot(slot);
+                    b.reset_slot(slot);
+                    strata::poly::set_df2_ctx_cublas_for_test(0);
+                    const bool ok_a = (slot == 0) ? a.context(d_big, n_rows, pos0, cerr)
+                                                  : a.context_slot(slot, d_big, n_rows, pos0, cerr);
+                    strata::poly::set_df2_ctx_cublas_for_test(1);
+                    const bool ok_b = (slot == 0) ? b.context(d_big, n_rows, pos0, cerr)
+                                                  : b.context_slot(slot, d_big, n_rows, pos0, cerr);
+                    if (!ok_a || !ok_b) {
+                        std::fprintf(stderr, "FAIL df2_ctx_cublas context(slot=%d, n=%d): %s\n", slot, n_rows,
+                                     cerr.c_str());
+                        return false;
+                    }
+                    std::vector<uint8_t> ba(rbytes), bb(rbytes);
+                    int32_t epa = 0, epb = 0;
+                    if (!a.save_slot_ring_host(slot, ba.data(), epa, cerr) ||
+                        !b.save_slot_ring_host(slot, bb.data(), epb, cerr) || epa != epb) {
+                        std::fprintf(stderr, "FAIL df2_ctx_cublas save/epoch mismatch\n");
+                        return false;
+                    }
+                    const size_t tag_off = rbytes - (size_t) DFlash2Drafter::kRing * sizeof(int64_t);
+                    if (std::memcmp(ba.data() + tag_off, bb.data() + tag_off,
+                                    (size_t) DFlash2Drafter::kRing * sizeof(int64_t)) != 0) {
+                        std::fprintf(stderr, "FAIL df2_ctx_cublas ring tags diverged\n");
+                        return false;
+                    }
+                    if (expect_exact || n_rows < 64) {
+                        if (ba != bb) {
+                            std::fprintf(stderr, "FAIL df2_ctx_cublas n=%d expected bit-exact fallback\n", n_rows);
+                            return false;
+                        }
+                        return true;
+                    }
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    for (int l = 0; l < df_ref.config().num_layers; ++l) {
+                        for (int iv = 0; iv < 2; ++iv) {
+                            const size_t poff = ((size_t) l * 2u + (size_t) iv) * kv_bytes;
+                            for (int h = 0; h < ref.NKV; ++h) {
+                                for (int r = 0; r < n_rows; ++r) {
+                                    const size_t sl =
+                                        (size_t) ((pos0 + (int64_t) r) % (int64_t) DFlash2Drafter::kRing);
+                                    const size_t rbase = ((size_t) h * (size_t) DFlash2Drafter::kRing + sl) * 128u;
+                                    for (int d = 0; d < 128; ++d) {
+                                        const float va = decode_el(ba.data() + poff, rbase + (size_t) d);
+                                        const float vb = decode_el(bb.data() + poff, rbase + (size_t) d);
+                                        if (!std::isfinite(va) || !std::isfinite(vb)) return false;
+                                        dot += (double) va * (double) vb;
+                                        na += (double) va * (double) va;
+                                        nb += (double) vb * (double) vb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const double cs = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+                    min_cos = std::min(min_cos, cs);
+                    if (cs < 0.9995) {
+                        std::fprintf(stderr, "FAIL df2_ctx_cublas(q=%s n=%d pos0=%lld): cos=%.6f < 0.9995\n",
+                                     df_ref.weight_quant_name(), n_rows, (long long) pos0, cs);
+                        return false;
+                    }
+                    return true;
+                };
+                bool cb_pass = df_ref.ensure_slot_rings(3, cerr) && df_got.ensure_slot_rings(3, cerr);
+                for (int nr : {32, 64, 128, 300}) {
+                    cb_pass = cb_pass && check_ctx(df_ref, df_got, 0, nr, 0);
+                }
+                cb_pass = cb_pass && check_ctx(df_ref, df_got, 2, 128, 0);
+                if (q == DFlash2Drafter::WeightQuant::kQ4_0) {
+                    // Multi-chunk (1024+76) wraparound + unwarmed scratch gate (n=64 skips exact; n=128 uses transient cuBLAS).
+                    cb_pass = cb_pass && check_ctx(df_ref, df_got, 0, 1100, 118946);
+                    DFlash2Drafter df_tr_ref, df_tr_got;
+                    strata::poly::set_df2_ctx_cublas_for_test(0);
+                    cb_pass = cb_pass && df_tr_ref.load(tmpdir.string(), 0, cerr, opt);
+                    strata::poly::set_df2_ctx_cublas_for_test(1);
+                    cb_pass = cb_pass && df_tr_got.load(tmpdir.string(), 0, cerr, opt);
+                    cb_pass = cb_pass && check_ctx(df_tr_ref, df_tr_got, 0, 64, 0, /*expect_exact=*/true);
+                    cb_pass = cb_pass && check_ctx(df_tr_ref, df_tr_got, 0, 128, 0);
+                }
+                strata::poly::set_df2_ctx_cublas_for_test(-1);
+                cudaFree(d_big);
+                if (!cb_pass) {
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr,
+                             "[PASS] df2_ctx_cublas(%s): n=32(exact),64,128,300+slot2%s min_cos=%.6f\n",
+                             df_ref.weight_quant_name(),
+                             (q == DFlash2Drafter::WeightQuant::kQ4_0)
+                                 ? "+1100(wrap)+unwarmed64(exact)+transient128"
+                                 : "",
+                             min_cos);
+            }
 #endif
         }
 
