@@ -43051,7 +43051,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
 #if defined(STRATA_GPU_METAL)
     bool metal_agg_bco_eligible =
-        n_co > 0 && metal_agg_bco_enabled() && opt_.moe_agg && supports_moe_agg() && mmq_ &&
+        n_co > 0 && metal_agg_bco_enabled(metal_detail::metal_tier_defaults_now().metal_agg_bco) &&
+        opt_.moe_agg && supports_moe_agg() && mmq_ &&
         (mq_ != nullptr || metal_moe_mmq_deferred_.load(std::memory_order_acquire)) &&
         !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ &&
         !want_bco_logits && !want_last_logits && all >= kStageRows && read_rows_ > rows_ &&

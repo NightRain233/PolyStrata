@@ -212,6 +212,12 @@ constexpr bool parse_bco_multi_wave_env(const char* v) noexcept {
            detail::bco_mw_ieq(v, "on") || detail::bco_mw_ieq(v, "yes");
 }
 
+/// Tri-state resolver for STRATA_POLY_BCO_MULTI_WAVE: explicit env > tier_default.
+constexpr bool resolve_bco_multi_wave_env(const char* raw, bool tier_default) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return tier_default;
+    return parse_bco_multi_wave_env(raw);
+}
+
 /// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_METAL_AGG_BCO:
 /// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
 constexpr bool parse_metal_agg_bco_env(const char* v) noexcept {
@@ -220,11 +226,19 @@ constexpr bool parse_metal_agg_bco_env(const char* v) noexcept {
            detail::bco_mw_ieq(v, "on") || detail::bco_mw_ieq(v, "yes");
 }
 
-/// Opt-in check for STRATA_POLY_METAL_AGG_BCO (default OFF on all tiers; Metal only).
-inline bool metal_agg_bco_enabled() noexcept {
+/// Tri-state resolver for STRATA_POLY_METAL_AGG_BCO: explicit env > tier_default.
+constexpr bool resolve_metal_agg_bco_env(const char* raw, bool tier_default) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return tier_default;
+    return parse_metal_agg_bco_env(raw);
+}
+
+/// Tri-state check for STRATA_POLY_METAL_AGG_BCO (explicit env > tier_default; Metal only).
+inline bool metal_agg_bco_enabled(bool tier_default = false) noexcept {
 #if defined(STRATA_GPU_METAL)
-    return parse_metal_agg_bco_env(std::getenv("STRATA_POLY_METAL_AGG_BCO"));
+    const char* raw = std::getenv("STRATA_POLY_METAL_AGG_BCO");
+    return resolve_metal_agg_bco_env((raw && *raw) ? raw : nullptr, tier_default);
 #else
+    (void) tier_default;
     return false;
 #endif
 }

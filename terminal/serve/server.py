@@ -3876,6 +3876,7 @@ class StrataEngine:
     _RESTART_FRESH_INFO_KEYS = frozenset((
         "ephemeral_prefill", "ephemeral_transactional", "prefill_commit_end",
         "all_cached", "think_budget", "probe_prefix", "coalesce_warm_unread_auto",
+        "bco_multi_wave_auto", "bco_max_rows",
     ))
 
     @staticmethod
@@ -5361,7 +5362,7 @@ class StrataEngine:
         if not tokens:
             return int(getattr(self, "_tokenizing_reqs", 0) or 0) > 0
         if non_shared_budget is None:
-            est_cap = COALESCE_TOKENS // 2
+            est_cap = self._coalesce_tokens_limit() // 2
         elif strict_budget:
             est_cap = max(0, non_shared_budget)
         else:
@@ -5946,15 +5947,64 @@ class StrataEngine:
             return False
         return int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1
 
+    def _bco_multi_wave_auto_enabled(self) -> bool:
+        """True when the engine advertises bco_multi_wave_auto=1 with multi-slot co_read=1."""
+        info = self.info or {}
+        return (
+            self.batch > 1
+            and info.get("co_read") == 1
+            and info.get("bco_multi_wave_auto") in (1, "1", True)
+        )
+
+    def _coalesce_tokens_limit(self) -> int:
+        """Effective coalescing token cap: explicit STRATA_COALESCE_TOKENS > engine bco_max_rows (when auto) > COALESCE_TOKENS."""
+        raw = os.environ.get("STRATA_COALESCE_TOKENS")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(256, int(raw.strip()))
+            except ValueError:
+                return COALESCE_TOKENS
+        if self._bco_multi_wave_auto_enabled():
+            try:
+                bco_max_rows = int((self.info or {}).get("bco_max_rows") or 0)
+            except (ValueError, TypeError):
+                bco_max_rows = 0
+            return max(COALESCE_TOKENS, bco_max_rows)
+        return COALESCE_TOKENS
+
+    def _coalesce_min_reqs(self) -> int:
+        """Effective coalescing minimum burst size: explicit STRATA_COALESCE_MIN_REQS > 2 (when auto) > COALESCE_MIN_REQS."""
+        raw = os.environ.get("STRATA_COALESCE_MIN_REQS")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(2, int(raw.strip()))
+            except ValueError:
+                return COALESCE_MIN_REQS
+        if self._bco_multi_wave_auto_enabled():
+            return 2
+        return COALESCE_MIN_REQS
+
+    def _coalesce_wait_ms(self) -> int:
+        """Effective coalescing wait window (ms): explicit STRATA_COALESCE_WAIT_MS > 50 (when auto) > COALESCE_WAIT_MS."""
+        raw = os.environ.get("STRATA_COALESCE_WAIT_MS")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(0, int(raw.strip()))
+            except ValueError:
+                return COALESCE_WAIT_MS
+        if self._bco_multi_wave_auto_enabled():
+            return 50
+        return COALESCE_WAIT_MS
+
     def _coalesce_solo_wait_enabled(self) -> bool:
-        """Opt-in STRATA_COALESCE_SOLO_WAIT toggle (default off; 1/true/on/yes enables solo-wait
-        before solo GEN and in-flight tokenization coalescing whenever batch>1 and _co_n()>1,
-        regardless of STRATA_COALESCE_SHARED_PREFIX)."""
+        """STRATA_COALESCE_SOLO_WAIT toggle (default off unless the engine advertises
+        bco_multi_wave_auto=1 with batch>1 and co_read=1; explicit 1/true/on/yes enables and
+        0/false/off/no disables solo-wait before solo GEN and in-flight tokenization coalescing)."""
         if self.batch <= 1 or self._co_n() <= 1:
             return False
         raw = os.environ.get("STRATA_COALESCE_SOLO_WAIT")
         if raw is None or raw.strip() == "":
-            return False
+            return self._bco_multi_wave_auto_enabled()
         return raw.strip().lower() in ("1", "true", "on", "yes")
 
     def _coalesce_warm_unread_enabled(self) -> bool:
@@ -6323,12 +6373,14 @@ class StrataEngine:
                         )
                 finally:
                     StrataEngine._clear_warm_hash_cache(cancel)
-        co_tok_lim = COALESCE_TOKENS
+        co_tok_lim = self._coalesce_tokens_limit()
+        co_wait_ms = self._coalesce_wait_ms()
+        co_min_reqs = self._coalesce_min_reqs()
         if COALESCE_DECODE_CAP > 0:
             with self.slot_cv:
                 has_active_decode = any(self.slot_busy)
             if has_active_decode:
-                co_tok_lim = min(COALESCE_TOKENS, COALESCE_DECODE_CAP)
+                co_tok_lim = min(co_tok_lim, COALESCE_DECODE_CAP)
                 if (lead_eff if warm_unread else len(lead_prompt)) >= COALESCE_DECODE_CAP // 2:
                     return 0
         shared_sp = self._coalesce_shared_prefix_enabled()
@@ -6432,7 +6484,7 @@ class StrataEngine:
             settle_idle_s = float(getattr(self, "COALESCE_WARM_SETTLE_IDLE_S", StrataEngine.COALESCE_WARM_SETTLE_IDLE_S))
             settle_budget_left = float(getattr(self, "COALESCE_WARM_SETTLE_MAX_S", StrataEngine.COALESCE_WARM_SETTLE_MAX_S))
             can_warm_settle = (
-                warm_tok_wait and not skip_wait and COALESCE_WAIT_MS == 0
+                warm_tok_wait and not skip_wait and co_wait_ms == 0
                 and settle_idle_s > 0.0 and settle_budget_left > 0.0
             )
             settle_seen = -1
@@ -6530,16 +6582,16 @@ class StrataEngine:
             return False
 
         recent = seen()
-        if not skip_wait and recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        if not skip_wait and recent < co_min_reqs and co_wait_ms > 0:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
         shared_only = False
-        if recent < COALESCE_MIN_REQS:
+        if recent < co_min_reqs:
             if not has_shared_waiter():
                 return 0                             # one or two requests on this engine: a plain read, at most 10 ms lost
             shared_only = True
-        elif not skip_wait and COALESCE_WAIT_MS > 0 and len(self.wait_lens) < want_followers:
-            time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+        elif not skip_wait and co_wait_ms > 0 and len(self.wait_lens) < want_followers:
+            time.sleep(co_wait_ms / 1000.0)          # the requests of a burst reach the server a few ms apart
         shared_min_lcp: int | None = None
         shared_followers_suffix = 0
         non_shared_followers = 0
@@ -7791,14 +7843,19 @@ class StrataEngine:
                         lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                         active_decode, paused_slots, waiters = self._decode_permit_state()
                     with self.slot_cv:
+                        co_tok_lim = self._coalesce_tokens_limit()
+                        co_wait_ms = self._coalesce_wait_ms()
+                        no_decision_field = getattr(getattr(cancel, "_strata_decision", None), "field", None) is None
                         shared_sp_on = (not out and not embeddings and slot is None
-                                        and self._co_n() > 1 and self._coalesce_shared_prefix_enabled())
+                                        and self._co_n() > 1 and self._coalesce_shared_prefix_enabled()
+                                        and no_decision_field)
                         solo_wait_on = (not out and not embeddings and slot is None
                                         and self._co_n() > 1 and self._coalesce_solo_wait_enabled()
-                                        and len(prompt) + 32 <= COALESCE_TOKENS)
+                                        and no_decision_field
+                                        and len(prompt) + 32 <= co_tok_lim)
                         warm_unread_on = (not out and not embeddings and slot is None
                                           and self._co_n() > 1 and self._coalesce_warm_unread_enabled()
-                                          and getattr(getattr(cancel, "_strata_decision", None), "field", None) is None)
+                                          and no_decision_field)
                         co_wait_on = shared_sp_on or solo_wait_on
                         if co_wait_on:
                             tok_inflight = self._tokenizing_active_locked()
@@ -7807,7 +7864,7 @@ class StrataEngine:
                                 cancel,
                                 getattr(cancel, "_strata_prefix_sig", None),
                                 allow_shared_prefix=(len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP),
-                                non_shared_budget=(COALESCE_TOKENS if len(prompt) <= COALESCE_TOKENS else 0),
+                                non_shared_budget=(co_tok_lim if len(prompt) <= co_tok_lim else 0),
                                 strict_budget=True,
                             ) else 0
                         else:
@@ -7817,8 +7874,8 @@ class StrataEngine:
                                  and getattr(self, "ctl_waiters", 0) == 0
                                  and getattr(self, "_fg_admitting", 0) == 0
                                  and tok_inflight == 0)
-                        if alone and co_wait_on and COALESCE_WAIT_MS > 0:
-                            co_until = time.monotonic() + COALESCE_WAIT_MS / 1000.0
+                        if alone and co_wait_on and co_wait_ms > 0:
+                            co_until = time.monotonic() + co_wait_ms / 1000.0
                             while (not any(self.slot_busy) and self.waiting == 0
                                    and not getattr(self, "wait_lens", ())
                                    and getattr(self, "ctl_waiters", 0) == 0

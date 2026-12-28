@@ -28,6 +28,8 @@ using strata::poly::metal_agg_bco_enabled;
 using strata::poly::parse_bco_multi_wave_env;
 using strata::poly::parse_metal_agg_bco_env;
 using strata::poly::plan_bco_wave_slice;
+using strata::poly::resolve_bco_multi_wave_env;
+using strata::poly::resolve_metal_agg_bco_env;
 
 namespace {
 
@@ -711,6 +713,30 @@ void test_bco_multi_wave_env_and_budget() {
     static_assert(parse_metal_agg_bco_env("on"));
     static_assert(parse_metal_agg_bco_env("Yes"));
     static_assert(!parse_metal_agg_bco_env("off"));
+    static_assert(!resolve_bco_multi_wave_env(nullptr, false));
+    static_assert(resolve_bco_multi_wave_env(nullptr, true));
+    static_assert(!resolve_bco_multi_wave_env("", false));
+    static_assert(resolve_bco_multi_wave_env("", true));
+    static_assert(!resolve_bco_multi_wave_env("0", true));
+    static_assert(!resolve_bco_multi_wave_env("false", true));
+    static_assert(!resolve_bco_multi_wave_env("off", true));
+    static_assert(!resolve_bco_multi_wave_env("no", true));
+    static_assert(resolve_bco_multi_wave_env("1", false));
+    static_assert(resolve_bco_multi_wave_env("true", false));
+    static_assert(resolve_bco_multi_wave_env("on", false));
+    static_assert(resolve_bco_multi_wave_env("yes", false));
+    static_assert(!resolve_metal_agg_bco_env(nullptr, false));
+    static_assert(resolve_metal_agg_bco_env(nullptr, true));
+    static_assert(!resolve_metal_agg_bco_env("", false));
+    static_assert(resolve_metal_agg_bco_env("", true));
+    static_assert(!resolve_metal_agg_bco_env("0", true));
+    static_assert(!resolve_metal_agg_bco_env("false", true));
+    static_assert(!resolve_metal_agg_bco_env("off", true));
+    static_assert(!resolve_metal_agg_bco_env("no", true));
+    static_assert(resolve_metal_agg_bco_env("1", false));
+    static_assert(resolve_metal_agg_bco_env("true", false));
+    static_assert(resolve_metal_agg_bco_env("on", false));
+    static_assert(resolve_metal_agg_bco_env("yes", false));
     static_assert(bco_multi_wave_max_total_rows(40960) == 163840);
     static_assert(bco_multi_wave_max_total_rows(0) == 0);
     static_assert(bco_multi_wave_max_total_rows(INT64_MAX, 4) == INT64_MAX);
@@ -775,7 +801,31 @@ void test_bco_multi_wave_env_and_budget() {
     CHECK(parse_metal_agg_bco_env("YES"));
 #if !defined(STRATA_GPU_METAL)
     CHECK(!metal_agg_bco_enabled());
+    CHECK(!metal_agg_bco_enabled(true));
 #endif
+
+    // Tri-state resolvers: nullptr/empty inherit tier_default; explicit falsy overrides true -> false;
+    // explicit truthy overrides false -> true.
+    CHECK(!resolve_bco_multi_wave_env(nullptr, false));
+    CHECK(resolve_bco_multi_wave_env(nullptr, true));
+    CHECK(!resolve_bco_multi_wave_env("", false));
+    CHECK(resolve_bco_multi_wave_env("", true));
+    CHECK(!resolve_metal_agg_bco_env(nullptr, false));
+    CHECK(resolve_metal_agg_bco_env(nullptr, true));
+    CHECK(!resolve_metal_agg_bco_env("", false));
+    CHECK(resolve_metal_agg_bco_env("", true));
+    for (const char* f : {"0", "false", "FALSE", "off", "OFF", "no", "NO", "2", " 1"}) {
+        CHECK(!resolve_bco_multi_wave_env(f, true));
+        CHECK(!resolve_bco_multi_wave_env(f, false));
+        CHECK(!resolve_metal_agg_bco_env(f, true));
+        CHECK(!resolve_metal_agg_bco_env(f, false));
+    }
+    for (const char* t : {"1", "true", "TRUE", "True", "on", "ON", "yes", "Yes", "YES"}) {
+        CHECK(resolve_bco_multi_wave_env(t, false));
+        CHECK(resolve_bco_multi_wave_env(t, true));
+        CHECK(resolve_metal_agg_bco_env(t, false));
+        CHECK(resolve_metal_agg_bco_env(t, true));
+    }
 
     // Effective wave scaling + admission total-row budget + overflow safety.
     CHECK(bco_multi_wave_effective_waves(40960) == 4);

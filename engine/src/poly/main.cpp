@@ -326,9 +326,16 @@ bool bco_fold_last_enabled() {
 }
 
 bool bco_multi_wave_enabled() {
+#if defined(STRATA_GPU_METAL)
+    const char* raw = std::getenv("STRATA_POLY_BCO_MULTI_WAVE");
+    return strata::poly::resolve_bco_multi_wave_env(
+        (raw && *raw) ? raw : nullptr,
+        strata::poly::metal_detail::metal_tier_defaults_now().bco_multi_wave);
+#else
     static const bool on = strata::poly::parse_bco_multi_wave_env(
         std::getenv("STRATA_POLY_BCO_MULTI_WAVE"));
     return on;
+#endif
 }
 
 void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
@@ -4801,6 +4808,18 @@ int serve(Session& ss) {
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (strata::poly::cuda_detail::active_cuda_tier_defaults().coalesce_warm_unread) {
         std::printf(" coalesce_warm_unread_auto=1");
+    }
+#endif
+#if defined(STRATA_GPU_METAL)
+    if (slots.size() > 1 && engine.co_reads() &&
+        !engine.basinkv_paged() && !bco_cold_prefix_split_enabled() &&
+        strata::poly::metal_detail::metal_tier_defaults_now().bco_multi_wave &&
+        bco_multi_wave_enabled() && engine.max_read() > 0) {
+        const int64_t mw_rows = strata::poly::bco_multi_wave_max_total_rows(
+            engine.max_read(), strata::poly::bco_multi_wave_effective_waves(engine.max_read()));
+        if (mw_rows > 0) {
+            std::printf(" bco_multi_wave_auto=1 bco_max_rows=%lld", (long long) mw_rows);
+        }
     }
 #endif
     std::printf("\n");

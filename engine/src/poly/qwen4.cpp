@@ -18652,12 +18652,9 @@ void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) cons
 }
 
 static bool metal_hk_flat_prefill_enabled() {
-    static const bool on = []() noexcept {
-        const char* raw = std::getenv("STRATA_METAL_HK_FLAT_PREFILL");
-        // Leading raw[0] != '0' enables tools/settings_register.py static flag/default_state="off" inference.
-        return raw != nullptr && raw[0] != '0' && strata::poly::parse_metal_hk_flat_prefill_env(raw);
-    }();
-    return on;
+    const char* raw = std::getenv("STRATA_METAL_HK_FLAT_PREFILL");
+    const bool tier_def = strata::poly::metal_detail::metal_tier_defaults_now().hk_flat_prefill;
+    return strata::poly::resolve_metal_hk_flat_prefill_env((raw && *raw) ? raw : nullptr, tier_def);
 }
 
 namespace {
