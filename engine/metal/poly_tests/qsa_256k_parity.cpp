@@ -15,7 +15,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1058,7 +1057,7 @@ int compare_f32_zero_ulp(const std::vector<float>& got, const std::vector<float>
     return 1;
 }
 
-int test_score_simt_r_parity_and_bench(g::Stream s, std::mt19937& rng) {
+int test_score_simt_r_parity(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     const int idx_heads = 4, idx_dim = 128, idx_block = 4;
     const int kMaxRows = 4;
@@ -1275,61 +1274,8 @@ int test_score_simt_r_parity_and_bench(g::Stream s, std::mt19937& rng) {
         ck(g::graph_exec_destroy(exec));
     }
 
-    // 4) Microbenchmark: q4_qsa_score_batch_mma_f16 vs q4_qsa_score_f16_r2 at max_blocks=65536, rows=2
-    {
-        const int max_blocks = kMaxBlocks;
-        const int rows = 2;
-        const int64_t pos = int64_t(max_blocks - 4) * int64_t(idx_block) + 2;
-        const int kWarm = 5;
-        const int kReps = 30;
-        const double k_bytes = 2.0 * double(max_blocks) * double(idx_dim);
-        const double score_bytes = 4.0 * double(rows) * double(max_blocks);
-        const double total_bytes = k_bytes + score_bytes;
-
-        g::metal::set_optimize(true);
-        p::q4_metal_qsa_score_simt_r_set_override(0);
-        for (int w = 0; w < kWarm; ++w) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int rep = 0; rep < kReps; ++rep) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const double mma_ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0)
-                                  .count() /
-                              double(kReps);
-
-        p::q4_metal_qsa_score_simt_r_set_override(1);
-        for (int w = 0; w < kWarm; ++w) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_got.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t1 = std::chrono::steady_clock::now();
-        for (int rep = 0; rep < kReps; ++rep) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_got.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const double simt_r_ms = std::chrono::duration<double, std::milli>(
-                                     std::chrono::steady_clock::now() - t1)
-                                     .count() /
-                                 double(kReps);
-
-        std::printf("qsa_score_256k_bench(M=%d,B=%d): mma_ms=%.4f (%.1f GB/s) simt_r2_ms=%.4f (%.1f GB/s, %.2fx)\n",
-                    rows, max_blocks,
-                    mma_ms, (total_bytes / (mma_ms * 1e-3)) / 1e9,
-                    simt_r_ms, (total_bytes / (simt_r_ms * 1e-3)) / 1e9,
-                    mma_ms / simt_r_ms);
-    }
-
     restore_env();
-    std::printf("score_simt_r_parity_and_bench (0-ULP r2 + rows=4 MMA + CoW + ICB + 256K bench): %s\n",
+    std::printf("score_simt_r_parity (0-ULP r2 + rows=4 MMA + CoW + ICB): %s\n",
                 bad ? "FAIL" : "OK");
     return bad;
 }
@@ -1348,7 +1294,7 @@ int main() {
     bad += test_topk_decode_par_parity(s, rng);
     bad += test_u16_topk_parity(s, rng);
     bad += test_nvfp4_stacking_and_u16_score(s, rng, is_a10);
-    bad += test_score_simt_r_parity_and_bench(s, rng);
+    bad += test_score_simt_r_parity(s, rng);
 
     ck(g::stream_destroy(s));
     std::printf("poly_qsa_256k_parity: %s\n", bad ? "FAIL" : "PASS");

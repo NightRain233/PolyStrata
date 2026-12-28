@@ -1,4 +1,4 @@
-// src/poly/qsa_pair_nvfp4_test.cu - Standalone CUDA SM80+ parity & microbenchmark suite for opt-in
+// src/poly/qsa_pair_nvfp4_test.cu - Standalone CUDA SM80+ parity suite for opt-in
 // 2-query paired NVFP4 QSA prompt attention (STRATA_POLY_QSA_PAIR_NVFP4=1, prompt_attn_pair_nvfp4_kernel).
 //
 // Validates exact parity vs stock 1-query prompt_attn_warp_kernel<KV3_NVFP4, 8> across:
@@ -8,7 +8,6 @@
 //   - edge cases: n0 = 0, n1 = 0, both 0, (n0=1, n1=2051), (n0=2051, n1=1), ring = 1024 modular wrap,
 //     GATE = false and GATE = true (both out + q8_out and out=nullptr + q8_out), and large/small Q magnitude
 //     mismatch between q0 and q1 (independent per-query FP16 prescale exponents).
-//   - optional --bench mode comparing 1-query vs 2-query at rows=1024, kv_len=32768, sel_cap=2051, overlap=83%.
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -26,7 +25,6 @@
 #include <cstring>
 #include <numeric>
 #include <random>
-#include <string>
 #include <vector>
 
 using namespace strata::poly;
@@ -570,95 +568,9 @@ void test_matrix_and_edges(std::mt19937& rng, cudaStream_t st) {
     free_nvfp4_pool(pool);
 }
 
-void run_bench(std::mt19937& rng, cudaStream_t st) {
-    constexpr int dim = 256;
-    constexpr int n_kv = 2;
-    constexpr int n_head = n_kv * 8;
-    constexpr int rows = 1024;
-    constexpr int kv_len = 32768;
-    constexpr int sel_cap = 2051;
-    constexpr double overlap = 0.83;
-    const float scale = 1.0f / std::sqrt((float) dim);
-
-    Nvfp4Pool pool = make_nvfp4_pool(kv_len, n_kv, dim, rng, st);
-    const auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.8f);
-    const auto h_qg = make_randn((size_t) rows * n_head * 2 * dim, rng, 0.9f);
-    std::vector<int32_t> h_ids, h_cnt;
-    build_pair_sel(rows, sel_cap, kv_len, overlap, rng, h_ids, h_cnt);
-
-    float* d_q = d_upload(h_q);
-    float* d_qg = d_upload(h_qg);
-    int32_t* d_ids = d_upload(h_ids);
-    int32_t* d_cnt = d_upload(h_cnt);
-    const size_t n_out = (size_t) rows * n_head * dim;
-    const size_t q8_b = (size_t) rows * strata::kernels::native_q8_1_bytes(n_head * dim);
-    float* d_out = d_alloc<float>(n_out);
-    uint8_t* d_q8 = d_alloc<uint8_t>(q8_b);
-
-    cudaEvent_t e0 = nullptr, e1 = nullptr;
-    ck(cudaEventCreate(&e0), "event e0");
-    ck(cudaEventCreate(&e1), "event e1");
-
-    q4_qsa_v3_override(1);
-    q4_qsa_union_override(0);
-
-    auto measure = [&](int pair_mode, bool gated_q8) -> float {
-        q4_qsa_pair_nvfp4_override(pair_mode);
-        const float* qg_p = gated_q8 ? d_qg : nullptr;
-        void* q8_p = gated_q8 ? d_q8 : nullptr;
-        float* out_p = gated_q8 ? nullptr : d_out;
-        constexpr int kWarmup = 5;
-        constexpr int kIters = 20;
-        for (int i = 0; i < kWarmup; ++i) {
-            if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
-                                  d_ids, sel_cap, d_cnt, out_p, nullptr, 0,
-                                  dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_p))
-                fail("bench launch failed");
-        }
-        ck(cudaStreamSynchronize(st), "bench warmup sync");
-        ck(cudaEventRecord(e0, st), "record e0");
-        for (int i = 0; i < kIters; ++i) {
-            (void) q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
-                                    d_ids, sel_cap, d_cnt, out_p, nullptr, 0,
-                                    dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_p);
-        }
-        ck(cudaEventRecord(e1, st), "record e1");
-        ck(cudaEventSynchronize(e1), "sync e1");
-        float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-        return ms / kIters;
-    };
-
-    const float ms_1q_ung = measure(0, false);
-    const float ms_2q_ung = measure(1, false);
-    const float ms_1q_gq8 = measure(0, true);
-    const float ms_2q_gq8 = measure(1, true);
-
-    std::printf("BENCH (rows=%d, kv_len=%d, sel_cap=%d, overlap=%.0f%%, n_kv=%d, G=8):\n",
-                rows, kv_len, sel_cap, overlap * 100.0, n_kv);
-    std::printf("  ungated:   1-query = %.3f ms | 2-query pair = %.3f ms | speedup = %.2fx\n",
-                ms_1q_ung, ms_2q_ung, ms_1q_ung / ms_2q_ung);
-    std::printf("  gate+q8_1: 1-query = %.3f ms | 2-query pair = %.3f ms | speedup = %.2fx\n",
-                ms_1q_gq8, ms_2q_gq8, ms_1q_gq8 / ms_2q_gq8);
-
-    q4_qsa_pair_nvfp4_override(-1);
-    q4_qsa_union_override(-1);
-    q4_qsa_v3_override(-1);
-
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaFree(d_q);
-    cudaFree(d_qg);
-    cudaFree(d_ids);
-    cudaFree(d_cnt);
-    cudaFree(d_out);
-    cudaFree(d_q8);
-    free_nvfp4_pool(pool);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
         std::printf("SKIP: no CUDA GPU available\n");
@@ -675,18 +587,12 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--bench") do_bench = true;
-    }
-
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
     std::mt19937 rng(20261224u);
 
     test_default_off_and_override();
     test_matrix_and_edges(rng, st);
-    if (do_bench) run_bench(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("poly_qsa_pair_nvfp4_test: ALL PASS\n");

@@ -1,4 +1,4 @@
-// src/poly/hc_fp8_test.cu - Unit tests and microbenchmarks for opt-in FP8 E4M3 Hyper-Connection rows (--hc-fp8).
+// src/poly/hc_fp8_test.cu - Unit tests for opt-in FP8 E4M3 Hyper-Connection rows (--hc-fp8).
 //
 // Validates:
 //  1. Host float_to_e4m3_rn vs CUDA hardware cvt.rn.satfinite.e4m3x2.f32 bit-exact parity + BF16/F16 -> FP8 accuracy.
@@ -6,7 +6,6 @@
 //  3. Full fused HC decode chain (norm_encode -> down_silu_encode_pdl -> up_gate_mean_pdl) vs FP32 reference,
 //     both WRITE_PREV=false/true, HAS_INJECT=true/false, and Q8_1 output parity.
 //  4. CUDA Graph capture + multi-replay bit-exact parity vs non-graph eager execution (including split-K reset).
-//  5. Microbenchmark timing (us/call and GB/s) on Ada sm_89 and Blackwell sm_120a.
 #include "hc_fp8.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -471,36 +470,6 @@ void test_fused_decode_chain_and_graph() {
         std::printf("[hc_fp8] CUDA Graph vs eager parity (5 replays, n=8, PDL scope): %s\n",
                     all_exact ? "BIT-EXACT" : "DIFF");
         expect(all_exact, "CUDA Graph replay matches eager bit-for-bit across 5 replays");
-
-        // Microbenchmark (n=1, n=8 fused decode chain)
-        for (int bm_rows : {1, 8}) {
-            cudaEvent_t ev0, ev1;
-            ck(cudaEventCreate(&ev0), "ev0");
-            ck(cudaEventCreate(&ev1), "ev1");
-            for (int w = 0; w < 10; ++w) {
-                H::norm_encode(d_r, d_bo, d_pinj, d_w_norm, d_xn, d_act, n_embd, hc, bm_rows, eps, st);
-                H::down_silu_encode_pdl(d_w_down, d_act, d_lo, nullptr, d_inj, d_part, d_cnt, hc_dim, hc_lr, hc, true, bm_rows, st);
-                H::up_gate_mean_pdl(d_w_up, d_lo, d_xn, d_mixed, d_out_xq, n_embd, hc, hc_lr, bm_rows, st);
-            }
-            ck(cudaStreamSynchronize(st), "warm bm");
-            const int iters = 100;
-            ck(cudaEventRecord(ev0, st), "rec0");
-            for (int it = 0; it < iters; ++it) {
-                H::norm_encode(d_r, d_bo, d_pinj, d_w_norm, d_xn, d_act, n_embd, hc, bm_rows, eps, st);
-                H::down_silu_encode_pdl(d_w_down, d_act, d_lo, nullptr, d_inj, d_part, d_cnt, hc_dim, hc_lr, hc, true, bm_rows, st);
-                H::up_gate_mean_pdl(d_w_up, d_lo, d_xn, d_mixed, d_out_xq, n_embd, hc, hc_lr, bm_rows, st);
-            }
-            ck(cudaEventRecord(ev1, st), "rec1");
-            ck(cudaEventSynchronize(ev1), "sync ev1");
-            float ms = 0.0f;
-            ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
-            const double us = (ms * 1000.0) / iters;
-            const double bytes = static_cast<double>(wb_down + wb_up);
-            std::printf("[hc_fp8] microbench fused chain n=%d: %.2f us/layer (%.1f GB/s eff weight BW)\n",
-                        bm_rows, us, (bytes / (us * 1e-6)) / 1e9);
-            cudaEventDestroy(ev0);
-            cudaEventDestroy(ev1);
-        }
 
         cudaGraphExecDestroy(exec);
         cudaGraphDestroy(graph);
@@ -1250,149 +1219,10 @@ void test_gr_up_mean_tc() {
     cudaFree(d_ref_xq);
 }
 
-void bench_gr_up_mean_tc() {
-    namespace H = strata::poly::hc_fp8;
-    constexpr int kHc = 4;
-    constexpr int kEmbd = 2048;
-    constexpr int kHcDim = kHc * kEmbd;
-    constexpr int kN = 1024;
-    constexpr int kK = 256;
-
-    std::mt19937 rng(202612);
-    std::normal_distribution<float> dist_lo(0.0f, 0.25f);
-    std::normal_distribution<float> dist_w(0.0f, 0.05f);
-    std::normal_distribution<float> dist_r(0.0f, 0.65f);
-    std::uniform_real_distribution<float> dist_rs(0.6f, 1.6f);
-
-    std::vector<float> hlo(static_cast<size_t>(kN) * kK);
-    std::vector<uint16_t> hlob(static_cast<size_t>(kN) * kK);
-    std::vector<float> hw(static_cast<size_t>(kHcDim) * kK);
-    std::vector<float> hr(static_cast<size_t>(kN) * kHcDim);
-    std::vector<float> hrs(static_cast<size_t>(kN) * kHc);
-    std::vector<float> hwn(static_cast<size_t>(kHcDim));
-    for (size_t i = 0; i < hlo.size(); ++i) {
-        hlo[i] = dist_lo(rng);
-        hlob[i] = f32_to_bf16_rn_host(hlo[i]);
-    }
-    for (float& v : hw) v = dist_w(rng);
-    for (float& v : hr) v = dist_r(rng);
-    for (float& v : hrs) v = dist_rs(rng);
-    for (float& v : hwn) v = 1.0f + 0.2f * dist_r(rng);
-
-    const size_t wb = H::packed_bytes(kHcDim, kK);
-    std::vector<uint8_t> hwp(wb, 0);
-    H::quantize_rows_host(hw.data(), kHcDim, kK, hwp.data(), H::weight_scales_mut(hwp.data(), kHcDim, kK));
-
-    const size_t wup_bf16_bytes = static_cast<size_t>(kHcDim) * kK * sizeof(uint16_t);
-    const size_t mix_bytes = static_cast<size_t>(kN) * kEmbd * sizeof(float);
-    const size_t xq_bytes = static_cast<size_t>(kN) * strata::kernels::native_q8_1_bytes(kEmbd);
-
-    float *d_lo = nullptr, *d_r = nullptr, *d_rs = nullptr, *d_wn = nullptr, *d_mix_bf16 = nullptr, *d_mix_fp8 = nullptr;
-    uint16_t *d_lob = nullptr, *d_wup_bf16 = nullptr;
-    void *d_wup = nullptr, *d_xq = nullptr;
-
-    ck(cudaMalloc(&d_lo, hlo.size() * sizeof(float)), "bench lo");
-    ck(cudaMalloc(&d_lob, hlob.size() * sizeof(uint16_t)), "bench lob");
-    ck(cudaMalloc(&d_wup, wb), "bench wup");
-    ck(cudaMalloc(&d_wup_bf16, wup_bf16_bytes), "bench wup_bf16");
-    ck(cudaMalloc(&d_r, hr.size() * sizeof(float)), "bench r");
-    ck(cudaMalloc(&d_rs, hrs.size() * sizeof(float)), "bench rs");
-    ck(cudaMalloc(&d_wn, hwn.size() * sizeof(float)), "bench wn");
-    ck(cudaMalloc(&d_mix_bf16, mix_bytes), "bench mix_bf16");
-    ck(cudaMalloc(&d_mix_fp8, mix_bytes), "bench mix_fp8");
-    ck(cudaMalloc(&d_xq, xq_bytes), "bench xq");
-
-    ck(cudaMemcpy(d_lo, hlo.data(), hlo.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d lo");
-    ck(cudaMemcpy(d_lob, hlob.data(), hlob.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "bench h2d lob");
-    ck(cudaMemcpy(d_wup, hwp.data(), wb, cudaMemcpyHostToDevice), "bench h2d wup");
-    ck(cudaMemcpy(d_r, hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d r");
-    ck(cudaMemcpy(d_rs, hrs.data(), hrs.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d rs");
-    ck(cudaMemcpy(d_wn, hwn.data(), hwn.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d wn");
-
-    cudaStream_t st = nullptr;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    ck(cudaStreamCreate(&st), "bench stream");
-    ck(cudaEventCreate(&ev0), "bench ev0");
-    ck(cudaEventCreate(&ev1), "bench ev1");
-
-    const uint8_t* d_wc = static_cast<const uint8_t*>(d_wup);
-    const float* d_ws = H::weight_scales(d_wup, kHcDim, kK);
-    H::up_tc_override(1);
-
-    for (int qmode = 0; qmode < 2; ++qmode) {
-        void* xq = qmode ? d_xq : nullptr;
-        constexpr int kWarm = 20;
-        constexpr int kIters = 200;
-
-        for (int i = 0; i < kWarm; ++i) {
-            H::dequant_bf16(d_wup, kHcDim, kK, d_wup_bf16, st);
-            strata::poly::q4_gr_up_mean_tc(d_lob, d_wup_bf16, d_r, d_rs, d_wn, d_mix_bf16, xq, kN, kEmbd, kHc, kK, st);
-        }
-        ck(cudaStreamSynchronize(st), "bench warm bf16");
-        ck(cudaEventRecord(ev0, st), "bench rec0 bf16");
-        for (int i = 0; i < kIters; ++i) {
-            H::dequant_bf16(d_wup, kHcDim, kK, d_wup_bf16, st);
-            strata::poly::q4_gr_up_mean_tc(d_lob, d_wup_bf16, d_r, d_rs, d_wn, d_mix_bf16, xq, kN, kEmbd, kHc, kK, st);
-        }
-        ck(cudaEventRecord(ev1, st), "bench rec1 bf16");
-        ck(cudaEventSynchronize(ev1), "bench sync bf16");
-        float bf16_total_ms = 0.0f;
-        ck(cudaEventElapsedTime(&bf16_total_ms, ev0, ev1), "bench elapsed bf16");
-
-        for (int i = 0; i < kWarm; ++i) {
-            H::gr_up_mean_tc(d_lo, d_wc, d_ws, d_r, d_rs, d_wn, d_mix_fp8, xq, d_wup_bf16, wup_bf16_bytes,
-                             kN, kEmbd, kK, kHc, st);
-        }
-        ck(cudaStreamSynchronize(st), "bench warm fp8");
-        ck(cudaEventRecord(ev0, st), "bench rec0 fp8");
-        for (int i = 0; i < kIters; ++i) {
-            H::gr_up_mean_tc(d_lo, d_wc, d_ws, d_r, d_rs, d_wn, d_mix_fp8, xq, d_wup_bf16, wup_bf16_bytes,
-                             kN, kEmbd, kK, kHc, st);
-        }
-        ck(cudaEventRecord(ev1, st), "bench rec1 fp8");
-        ck(cudaEventSynchronize(ev1), "bench sync fp8");
-        float fp8_total_ms = 0.0f;
-        ck(cudaEventElapsedTime(&fp8_total_ms, ev0, ev1), "bench elapsed fp8");
-
-        std::vector<float> got_bf16(static_cast<size_t>(kN) * kEmbd), got_fp8(static_cast<size_t>(kN) * kEmbd);
-        ck(cudaMemcpy(got_bf16.data(), d_mix_bf16, mix_bytes, cudaMemcpyDeviceToHost), "bench d2h bf16");
-        ck(cudaMemcpy(got_fp8.data(), d_mix_fp8, mix_bytes, cudaMemcpyDeviceToHost), "bench d2h fp8");
-        const Metrics m = compare_f32(got_fp8.data(), got_bf16.data(), got_fp8.size());
-
-        const double bf16_ms = bf16_total_ms / static_cast<double>(kIters);
-        const double fp8_ms = fp8_total_ms / static_cast<double>(kIters);
-        const double flops = 2.0 * static_cast<double>(kN) * static_cast<double>(kHcDim) * static_cast<double>(kK);
-        std::printf("[hc_fp8] --bench gr_up_mean_tc (n=%d embd=%d K=%d QUANT=%d): "
-                    "dequant+BF16=%.4f ms (%.1f TF/s) vs FP8=%.4f ms (%.1f TF/s) | speedup=%.3fx | rel_l2=%.2e\n",
-                    kN, kEmbd, kK, qmode, bf16_ms, (flops / (bf16_ms * 1e-3)) / 1e12,
-                    fp8_ms, (flops / (fp8_ms * 1e-3)) / 1e12, bf16_ms / fp8_ms, m.rel_l2);
-    }
-
-    H::up_tc_override(-1);
-
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    cudaStreamDestroy(st);
-    cudaFree(d_lo);
-    cudaFree(d_lob);
-    cudaFree(d_wup);
-    cudaFree(d_wup_bf16);
-    cudaFree(d_r);
-    cudaFree(d_rs);
-    cudaFree(d_wn);
-    cudaFree(d_mix_bf16);
-    cudaFree(d_mix_fp8);
-    cudaFree(d_xq);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     try {
-        bool run_bench = false;
-        for (int i = 1; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
-        }
         int n_dev = 0;
         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
             std::printf("hc_fp8_test: no CUDA device; skipping\n");
@@ -1414,7 +1244,6 @@ int main(int argc, char** argv) {
         test_gemm_shapes();
         test_fused_decode_chain_and_graph();
         test_gr_up_mean_tc();
-        if (run_bench) bench_gr_up_mean_tc();
         std::printf("hc_fp8_test: %d checks, %d failed\n", g_checks, g_failed);
         return g_failed ? 1 : 0;
     } catch (const std::exception& e) {

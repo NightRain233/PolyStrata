@@ -1,4 +1,4 @@
-// src/poly/dense_q8_requant_test.cu - GPU unit, accuracy, edge-case & microbench suite for DenseTc q8_requant:
+// src/poly/dense_q8_requant_test.cu - GPU unit, accuracy & edge-case suite for DenseTc q8_requant:
 //   On-the-fly quantized dense weight -> q8_planes INT8 Tensor Core prefill GEMM
 //   (STRATA_POLY_DENSE_Q8_REQUANT=1, Q4_K(12), Q5_K(13), Q6_K(14), IQ4_XS(23)).
 #include "dense_q8_requant.hpp"
@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
-#include <string>
 #include <vector>
 
 using namespace strata::poly;
@@ -967,133 +966,9 @@ void test_block_grouped_g128_g256(cublasHandle_t blas, std::mt19937& rng, cudaSt
     std::printf("[PASS] (6) Block-grouped G128/G256 dequant_to_q8_planes_grp, DenseTc mul/mul_pair & dynamic-cap 50 MiB pair\n");
 }
 
-// ============================================================================
-// Optional --bench: DenseTc q8_requant vs i8m_kernel (gemm_iq_i8_grouped)
-// ============================================================================
-void run_bench(std::mt19937& rng, cudaStream_t st) {
-    struct BenchShape {
-        const char* name;
-        int m, n, k;
-    };
-    const BenchShape shapes[] = {
-        {"[1024x2048x8192] wo/down", 1024, 2048, 8192},
-        {"[1024x8192x2048] qkv_gate", 1024, 8192, 2048},
-        {"[1024x 260x8192] hc_down ", 1024, 260, 8192},
-    };
-
-    cudaEvent_t e0, e1;
-    ck(cudaEventCreate(&e0), "e0");
-    ck(cudaEventCreate(&e1), "e1");
-    constexpr int WARM = 10, ITERS = 40;
-
-    auto time_us = [&](auto fn) -> float {
-        for (int i = 0; i < WARM; ++i) fn();
-        ck(cudaEventRecord(e0, st), "rec0");
-        for (int i = 0; i < ITERS; ++i) fn();
-        ck(cudaEventRecord(e1, st), "rec1");
-        ck(cudaEventSynchronize(e1), "sync");
-        float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-        return (ms * 1000.0f) / ITERS;
-    };
-
-    DenseTc::q8_requant_override(1);
-    DenseTc dtc;
-    std::printf("\n--- DenseTc q8_requant Microbench vs i8m_kernel (us/call, incl. quantize) ---\n");
-    for (const auto& s : shapes) {
-        float* d_x = d_upload(make_randn(static_cast<size_t>(s.m) * s.k, rng, 0.7f));
-        float* d_y = d_alloc<float>(static_cast<size_t>(s.m) * s.n);
-        void* d_i8x = d_alloc<uint8_t>((static_cast<size_t>(s.m) * s.k * 5u) / 4u + 4096u);
-        int8_t* d_wc = d_alloc<int8_t>(static_cast<size_t>(s.n) * s.k);
-        uint16_t* d_ws = d_alloc<uint16_t>(q8::scale_plane_bytes(s.n, s.k) / sizeof(uint16_t));
-        int32_t h_b[2] = {0, s.m};
-        int32_t* d_b = d_alloc<int32_t>(2);
-        ck(cudaMemcpy(d_b, h_b, sizeof(h_b), cudaMemcpyHostToDevice), "bounds");
-
-        for (int ty : kReqTypes) {
-            const auto hw = make_synth_blocks(ty, s.n, s.k, rng);
-            uint8_t* d_w = d_upload(hw);
-            const size_t w_bytes = hw.size();
-
-            float us_i8m = 0.0f;
-            if (strata::kernels::gemm_iq_i8_takes(ty, s.k)) {
-                us_i8m = time_us([&]() {
-                    strata::kernels::gemm_iq_i8_quantize(d_x, nullptr, s.k, s.m, s.k, d_i8x, st);
-                    strata::kernels::gemm_iq_i8_grouped(ty, d_w, w_bytes, s.n, s.k, d_i8x, s.m, d_b, 1, s.m,
-                                                        nullptr, d_y, s.n, st, nullptr, nullptr);
-                });
-            }
-            const float us_dq = time_us([&]() {
-                req::dequant_to_q8_planes(ty, d_w, 0, s.n, s.k, d_wc, d_ws, st);
-            });
-            const float us_req = time_us([&]() {
-                if (!dtc.mul(nullptr, ty, d_w, s.k, s.n, d_x, d_y, s.m, st)) fail("bench mul failed");
-            });
-
-            const double ops = 2.0 * static_cast<double>(s.m) * s.n * s.k;
-            const double tops_i8m = us_i8m > 0.0f ? (ops / (us_i8m * 1e6)) : 0.0;
-            const double tops_req = ops / (us_req * 1e6);
-            std::printf("  %s %-6s: i8m=%7.1f us (%5.1f TOP/s) | dq=%5.1f us | q8_req=%7.1f us (%5.1f TOP/s) | %.2fx\n",
-                        s.name, type_name(ty), us_i8m, tops_i8m, us_dq, us_req, tops_req,
-                        us_i8m > 0.0f ? (us_i8m / us_req) : 0.0f);
-            cudaFree(d_w);
-        }
-        cudaFree(d_x);
-        cudaFree(d_y);
-        cudaFree(d_i8x);
-        cudaFree(d_wc);
-        cudaFree(d_ws);
-        cudaFree(d_b);
-    }
-
-    // Fused 2-segment sh_gate + sh_up pair bench.
-    {
-        const int m = 1024, n1 = 512, n2 = 512, k = 2048;
-        float* d_x = d_upload(make_randn(static_cast<size_t>(m) * k, rng, 0.7f));
-        float* d_y1 = d_alloc<float>(static_cast<size_t>(m) * n1);
-        float* d_y2 = d_alloc<float>(static_cast<size_t>(m) * n2);
-        void* d_i8x = d_alloc<uint8_t>((static_cast<size_t>(m) * k * 5u) / 4u + 4096u);
-        int32_t h_b[2] = {0, m};
-        int32_t* d_b = d_alloc<int32_t>(2);
-        ck(cudaMemcpy(d_b, h_b, sizeof(h_b), cudaMemcpyHostToDevice), "pbounds");
-        for (int ty : kReqTypes) {
-            const auto hw1 = make_synth_blocks(ty, n1, k, rng);
-            const auto hw2 = make_synth_blocks(ty, n2, k, rng);
-            uint8_t* d_w1 = d_upload(hw1);
-            uint8_t* d_w2 = d_upload(hw2);
-            const float us_i8m2 = time_us([&]() {
-                strata::kernels::gemm_iq_i8_quantize(d_x, nullptr, k, m, k, d_i8x, st);
-                strata::kernels::gemm_iq_i8_grouped(ty, d_w1, hw1.size(), n1, k, d_i8x, m, d_b, 1, m,
-                                                    nullptr, d_y1, n1, st, nullptr, nullptr);
-                strata::kernels::gemm_iq_i8_quantize(d_x, nullptr, k, m, k, d_i8x, st);
-                strata::kernels::gemm_iq_i8_grouped(ty, d_w2, hw2.size(), n2, k, d_i8x, m, d_b, 1, m,
-                                                    nullptr, d_y2, n2, st, nullptr, nullptr);
-            });
-            const float us_pair = time_us([&]() {
-                if (!dtc.mul_pair(nullptr, ty, d_w1, 1.0f, n1, ty, d_w2, 1.0f, n2, k, d_x, d_y1, d_y2, m, st))
-                    fail("bench mul_pair failed");
-            });
-            std::printf("  [1024x(512+512)x2048] sh_pair %-6s: 2x_i8m=%7.1f us | fused_q8_req=%7.1f us | %.2fx\n",
-                        type_name(ty), us_i8m2, us_pair, us_i8m2 / us_pair);
-            cudaFree(d_w1);
-            cudaFree(d_w2);
-        }
-        cudaFree(d_x);
-        cudaFree(d_y1);
-        cudaFree(d_y2);
-        cudaFree(d_i8x);
-        cudaFree(d_b);
-    }
-
-    dtc.release();
-    DenseTc::q8_requant_override(-1);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
         std::printf("dense_q8_requant_test: no CUDA GPU (SKIP)\n");
@@ -1102,11 +977,6 @@ int main(int argc, char** argv) {
     if (!q8::q8_tc_device_supported()) {
         std::printf("dense_q8_requant_test: GPU < SM80 (SKIP)\n");
         return 77;
-    }
-
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--bench") do_bench = true;
     }
 
     cudaStream_t st = nullptr;
@@ -1122,7 +992,6 @@ int main(int argc, char** argv) {
     test_mul_pair_cases(blas, rng, st);
     test_default_off_and_zero_decode_vram(blas, rng, st);
     test_block_grouped_g128_g256(blas, rng, st);
-    if (do_bench) run_bench(rng, st);
 
     cublasDestroy(blas);
     ck(cudaStreamDestroy(st), "destroy stream");

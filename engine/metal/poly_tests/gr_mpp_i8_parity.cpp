@@ -1,5 +1,5 @@
-// metal/poly_tests/gr_mpp_i8_parity.cpp - Unit parity, policy/zero-VRAM checks,
-// and A/B microbenchmarks for Apple10 Metal 4 prefill Gated Residual acceleration
+// metal/poly_tests/gr_mpp_i8_parity.cpp - Unit parity and policy/zero-VRAM checks
+// for Apple10 Metal 4 prefill Gated Residual acceleration
 // (STRATA_METAL_PREFILL_A10_GR, STRATA_METAL_GR_PREFILL_I8, STRATA_METAL_GR_PREFILL_I8_V2):
 //  1) Policy & zero-VRAM gates (PREFILL_A10=0, PREFILL_A10_GR=0/1, GR_PREFILL_I8=0/1, V2=0/1, non-Apple10, optimize=false).
 //  2) Compile-check & occupancy check all 18 gr_mpp_i8.metal pipelines (works on Apple9 & Apple10).
@@ -22,7 +22,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -31,7 +30,6 @@
 #include <limits>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -1842,121 +1840,6 @@ int test_up_gate_mean_i8_v2_parity(g::Stream s, bool is_a10) {
     return bad;
 }
 
-// 5) Optional --bench A/B comparing legacy vs GR MPP FP16 / INT8 V1 / V2 at rows=4096, n_embd=2048, hc_lr=256.
-void run_bench(g::Stream s, bool is_a10) {
-    const int rows = 4096, n_embd = 2048, hc = 4, hc_dim = hc * n_embd, hc_lr = 256;
-    const float eps = 1e-6f;
-    const int warmup = 3;
-    const int iters = 10;
-    const double calls_16k = 80.0 * 4.0;
-
-    std::mt19937 rng(20261217u);
-    auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.0f);
-    auto bo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.5f);
-    auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.0f);
-    auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
-    for (float& v : wn) v += 1.0f;
-    auto lo_inj = rand_vec(size_t(rows) * size_t(hc_lr + hc), rng, 1.5f);
-    auto w_up = make_q8_weight(hc_lr, hc_dim, rng, 0.10f);
-
-    Buffer d_r(r0), d_bo(bo), d_pinj(pinj), d_wn(wn);
-    Buffer d_mq(size_t(rows) * size_t(hc_dim) * 2u);
-    Buffer d_inv(size_t(rows) * size_t(hc) * 4u);
-    Buffer d_lo_inj(lo_inj);
-    Buffer d_lo(size_t(rows) * size_t(hc_lr) * 4u);
-    Buffer d_lo_q(p::Mmq::q8_bytes(rows, hc_lr));
-    Buffer d_wup(w_up.raw.size());
-    d_wup.put(w_up.raw.data(), w_up.raw.size());
-    Buffer d_gate(size_t(rows) * size_t(hc_dim) * 4u);
-    Buffer d_mix(size_t(rows) * size_t(n_embd) * 4u);
-    Buffer d_inj(size_t(rows) * size_t(hc) * 4u);
-
-    auto measure_ms = [&](auto&& fn) -> double {
-        for (int i = 0; i < warmup; ++i) fn();
-        ck(g::stream_synchronize(s));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < iters; ++i) fn();
-        ck(g::stream_synchronize(s));
-        const auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::milli>(t1 - t0).count() / double(iters);
-    };
-
-    std::printf("\n=== GR Prefill A/B Bench (rows=%d, n_embd=%d, hc_lr=%d, 16K=%.0f calls) ===\n",
-                rows, n_embd, hc_lr, calls_16k);
-
-    md::set_prefill_a10_for_test(0, 0, false);
-    p::metal_prefill_a10_gr_set_override(0);
-    p::metal_gr_prefill_i8_set_override(0);
-    const double ms_wn_leg = measure_ms([&] {
-        p::q4_gr_write_norm_half(d_r.as(), d_bo.as(), d_pinj.as(), d_wn.as(), nullptr, d_mq.ptr,
-                                 n_embd, hc, rows, eps, s, d_inv.as());
-    });
-    md::set_prefill_a10_for_test(1, 0, !is_a10);
-    p::metal_prefill_a10_gr_set_override(1);
-    p::metal_gr_prefill_i8_set_override(0);
-    const double ms_wn_4s = measure_ms([&] {
-        p::q4_gr_write_norm_half(d_r.as(), d_bo.as(), d_pinj.as(), d_wn.as(), nullptr, d_mq.ptr,
-                                 n_embd, hc, rows, eps, s, d_inv.as());
-    });
-    std::printf("  write_norm_half legacy : %.3f ms/call (16K est: %6.1f ms)\n", ms_wn_leg, ms_wn_leg * calls_16k);
-    std::printf("  write_norm_half 4s     : %.3f ms/call (16K est: %6.1f ms) | speedup %.2fx\n",
-                ms_wn_4s, ms_wn_4s * calls_16k, ms_wn_leg / ms_wn_4s);
-
-    d_r.put(r0.data(), r0.size() * sizeof(float));
-    p::q4_gr_norm_half(d_r.as(), d_wn.as(), nullptr, d_mq.ptr, n_embd, hc, rows, eps, s, d_inv.as());
-    ck(g::stream_synchronize(s));
-
-    p::Mmq mmq;
-    md::set_prefill_a10_for_test(0, 0, false);
-    p::metal_prefill_a10_gr_set_override(0);
-    p::metal_gr_prefill_i8_set_override(0);
-    const double ms_up_leg_full = measure_ms([&] {
-        p::q4_gr_split_silu_quant(d_lo_inj.as(), d_lo.as(), nullptr, d_inj.as(), hc_lr, hc, rows, s);
-        p::Mmq::quantize(d_lo.as(), nullptr, d_lo_q.ptr, 8, hc_lr, hc_lr, rows, s);
-        mmq.mul(d_wup.ptr, 8, hc_dim, hc_lr, 0, 1, d_lo_q.ptr, nullptr, nullptr, rows, rows,
-                d_gate.as(), hc_dim, s);
-        p::q4_gr_gate_mean_r(d_r.as(), d_inv.as(), d_wn.as(), d_gate.as(), d_mix.as(), nullptr,
-                             n_embd, hc, rows, s);
-    });
-
-    md::set_prefill_a10_for_test(1, 0, !is_a10);
-    p::metal_prefill_a10_gr_set_override(1);
-    p::metal_gr_prefill_i8_set_override(0);
-    const double ms_up_mpp_full = measure_ms([&] {
-        p::metal_gr_mpp_up_gate_mean(true, d_lo_inj.as(), d_lo.ptr, d_inj.as(),
-                                     d_wup.ptr, d_gate.ptr, d_mq.ptr, d_mix.as(),
-                                     n_embd, hc, hc_lr, rows, s);
-    });
-
-    p::metal_gr_prefill_i8_set_override(1);
-    p::metal_gr_prefill_i8_v2_set_override(0);
-    const double ms_up_i8_full = measure_ms([&] {
-        p::metal_gr_mpp_up_gate_mean(true, d_lo_inj.as(), d_lo.ptr, d_inj.as(),
-                                     d_wup.ptr, d_gate.ptr, d_mq.ptr, d_mix.as(),
-                                     n_embd, hc, hc_lr, rows, s);
-    });
-
-    p::metal_gr_prefill_i8_v2_set_override(1);
-    const double ms_up_i8_v2 = measure_ms([&] {
-        p::metal_gr_mpp_up_gate_mean(true, d_lo_inj.as(), d_lo.ptr, d_inj.as(),
-                                     d_wup.ptr, d_gate.ptr, d_mq.ptr, d_mix.as(),
-                                     n_embd, hc, hc_lr, rows, s);
-    });
-
-    std::printf("  full legacy (silu+up)  : %.3f ms/call (16K est: %6.1f ms)\n", ms_up_leg_full, ms_up_leg_full * calls_16k);
-    std::printf("  full GR-FP16           : %.3f ms/call (16K est: %6.1f ms) | speedup %.2fx\n",
-                ms_up_mpp_full, ms_up_mpp_full * calls_16k, ms_up_leg_full / ms_up_mpp_full);
-    std::printf("  full GR-I8 V1          : %.3f ms/call (16K est: %6.1f ms) | vs FP16 %.2fx\n",
-                ms_up_i8_full, ms_up_i8_full * calls_16k, ms_up_mpp_full / ms_up_i8_full);
-    std::printf("  full GR-I8 V2          : %.3f ms/call (16K est: %6.1f ms) | vs V1 %.2fx\n",
-                ms_up_i8_v2, ms_up_i8_v2 * calls_16k, ms_up_i8_full / ms_up_i8_v2);
-
-    p::metal_gr_prefill_i8_v2_set_override(-1);
-    p::metal_gr_prefill_i8_set_override(-1);
-    p::metal_prefill_a10_gr_set_override(-1);
-    md::set_prefill_a10_for_test(-1);
-}
-
 // 4d) TileQ8_0_K8 parity for gr_mpp_dequant_q8_0_to_i8_k256_raw(is_k8=true), planar_q8_k8_dq_to_f16,
 //     format/alignment rejection guards, and end-to-end metal_gr_mpp_up_gate_mean across FP16, INT8 V1, and INT8 V2.
 int test_q8_k8_parity(g::Stream s, bool is_a10) {
@@ -2120,12 +2003,7 @@ int test_q8_k8_parity(g::Stream s, bool is_a10) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") bench = true;
-    }
-
+int main() {
     g::metal::set_optimize(true);
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
@@ -2149,10 +2027,6 @@ int main(int argc, char** argv) {
     bad += test_up_gate_mean_i8_parity(s, is_a10);
     bad += test_up_gate_mean_i8_v2_parity(s, is_a10);
     bad += test_q8_k8_parity(s, is_a10);
-
-    if (bench && bad == 0) {
-        run_bench(s, is_a10);
-    }
 
     ck(g::stream_destroy(s));
     std::printf("\npoly_gr_mpp_i8_parity: %s (%d failures)\n", bad == 0 ? "PASS" : "FAIL", bad);

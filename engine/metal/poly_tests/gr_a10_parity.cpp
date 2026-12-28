@@ -1,5 +1,5 @@
-// metal/poly_tests/gr_a10_parity.cpp - Unit parity, Split-K coherence stress, Metal ICB Graph
-// capture/replay, and A/B micro-benchmark for Apple10 Metal 4 Gated Residual (gr_a10 v1 & v3, Q8_0).
+// metal/poly_tests/gr_a10_parity.cpp - Unit parity, Split-K coherence stress, and Metal ICB Graph
+// capture/replay for Apple10 Metal 4 Gated Residual (gr_a10 v1 & v3, Q8_0).
 //
 // Runs on all Macs:
 //  - On non-Apple10 (e.g. M4): verifies metal_gr_a10_enabled()/v3/v3_norm == false, 0 GPU bytes allocated,
@@ -10,7 +10,7 @@
 //    moe_combine_ss+apply_norm parity, full v1 parity/stress/ICB replay, full v3 parity
 //    (down_v3_fast + up_v3a + V3_NORM=1 across rows=1..32, SK=1/4/8, fused+sep w_inj, apply=0/1,
 //    out_xh, use_cached_part_ss=0/1, 0xFF poison), v3 Split-K stress (m16 & m32),
-//    v3 & moe_combine_ss->gr_v3 ICB Graph capture & 3x bitwise-identical replay, and --bench A/B.
+//    v3 & moe_combine_ss->gr_v3 ICB Graph capture & 3x bitwise-identical replay.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/gr_a10.hpp"
@@ -26,17 +26,14 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -1677,185 +1674,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
     return bad;
 }
 
-void run_apple10_bench(g::Stream s) {
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;
-    constexpr int n_out = hc_lr + hc;
-    constexpr int n_used = 8;
-    constexpr int kCopies = 16;  // ~70 MiB total weights to keep DRAM cold across iterations
-    constexpr int kMaxBenchRows = 32;
-    constexpr float eps = 1e-6f;
-
-    std::mt19937 rng(4242u);
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng);
-    auto wn_one = rand_vec(size_t(hc_dim), rng, 0.25f);
-    for (float& v : wn_one) v += 1.0f;
-
-    std::vector<std::unique_ptr<Buffer>> d_wds, d_wus, d_wns;
-    for (int i = 0; i < kCopies; ++i) {
-        auto bd = std::make_unique<Buffer>(wd_one.raw.size());
-        bd->put(wd_one.raw.data(), wd_one.raw.size());
-        d_wds.push_back(std::move(bd));
-        auto bu = std::make_unique<Buffer>(wu_one.raw.size());
-        bu->put(wu_one.raw.data(), wu_one.raw.size());
-        d_wus.push_back(std::move(bu));
-        d_wns.push_back(std::make_unique<Buffer>(wn_one));
-    }
-
-    auto r0 = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 0.8f);
-    auto bo = rand_vec(size_t(kMaxBenchRows) * size_t(n_embd), rng, 0.5f);
-    auto pinj = rand_vec(size_t(kMaxBenchRows) * size_t(hc), rng, 1.2f);
-    auto sh_fo = rand_vec(size_t(kMaxBenchRows) * size_t(n_embd), rng, 0.5f);
-    auto sg = rand_vec(size_t(kMaxBenchRows), rng, 1.2f);
-    auto moe_d = rand_vec(size_t(kMaxBenchRows) * size_t(n_used) * size_t(n_embd), rng, 0.4f);
-    auto moe_w = rand_vec(size_t(kMaxBenchRows) * size_t(n_used), rng, 0.4f);
-
-    Buffer d_r(r0), d_bo(bo), d_pinj(pinj), d_sh(sh_fo), d_sg(sg), d_md(moe_d), d_mw(moe_w);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * sizeof(float));
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * sizeof(float));
-    Buffer d_xnh(size_t(kMaxBenchRows) * size_t(hc_dim) * sizeof(uint16_t));
-    Buffer d_pss(size_t(kMaxBenchRows) * size_t(hc) * size_t(n_embd / 128) * sizeof(float));
-
-    const double w_bytes = double(wd_one.raw.size() + wu_one.raw.size());
-    auto measure_us = [&](auto&& fn) {
-        for (int w = 0; w < 8; ++w) fn(w);
-        ck(g::stream_synchronize(s));
-        double best = 1e30;
-        constexpr int reps = 64;
-        for (int rd = 0; rd < 3; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < reps; ++i) fn(i);
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / reps;
-            best = std::min(best, us);
-        }
-        return best;
-    };
-
-    std::printf("\n=== Apple10 GR v1 vs v3 (down_v3_fast + up_v3a) standalone A/B (n_embd=%d, hc=%d, hc_lr=%d, weights=%.2f MiB) ===\n",
-                n_embd, hc, hc_lr, w_bytes / (1024.0 * 1024.0));
-    std::printf("%4s | %5s | %8s | %8s | %7s | %9s | %9s\n",
-                "rows", "apply", "v1_us", "v3_us", "v1/v3", "v1_GB/s", "v3_GB/s");
-
-    for (bool apply : {false, true}) {
-        for (int rows : {4, 8, 12, 15, 16, 24, 32}) {
-            auto run_gr = [&](int iter) {
-                const int idx = iter % kCopies;
-                void* xh = nullptr;
-                p::metal_gr_a10_read(
-                    8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                    d_r.as(),
-                    apply ? d_bo.as() : nullptr,
-                    apply ? d_pinj.as() : nullptr,
-                    d_wns[size_t(idx)]->as(),
-                    d_mix.as(), d_inj.as(), &xh,
-                    n_embd, hc, hc_lr, rows, eps, s, false);
-            };
-
-            double v1_us = 0.0;
-            if (rows <= 16) {
-                p::metal_gr_a10_v3_set_override(0);
-                v1_us = measure_us(run_gr);
-            }
-            p::metal_gr_a10_v3_set_override(1);
-            const double v3_us = measure_us(run_gr);
-
-            if (rows <= 16) {
-                std::printf("%4d | %5d | %8.1f | %8.1f | %6.2fx | %9.1f | %9.1f\n",
-                            rows, int(apply), v1_us, v3_us, v1_us / v3_us,
-                            w_bytes / v1_us / 1e3, w_bytes / v3_us / 1e3);
-            } else {
-                std::printf("%4d | %5d | %8s | %8.1f | %7s | %9s | %9.1f\n",
-                            rows, int(apply), "n/a", v3_us, "n/a", "n/a", w_bytes / v3_us / 1e3);
-            }
-        }
-    }
-
-    std::printf("\n=== Apple10 Norm+Combine Stage A/B (q4_moe_combine+norm_write_h_a0 vs moe_combine_ss+apply_norm_h) ===\n");
-    std::printf("%4s | %11s | %11s | %7s\n", "rows", "leg_norm_us", "v3_norm_us", "speedup");
-    for (int rows : {4, 8, 12, 15, 16, 24, 32}) {
-        const double leg_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            p::q4_moe_combine_gr_write(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(),
-                nullptr, nullptr, d_pinj.as(), nullptr, 0, n_embd, n_used, hc, rows, s);
-            md::gr_a10_norm_write_h_raw(
-                d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(), d_xnh.ptr, n_embd, rows, eps, s);
-        });
-        const double v3n_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            md::gr_a10_moe_combine_gr_write_ss_raw(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(), d_pinj.as(),
-                nullptr, 0, d_pss.as(), n_embd, n_used, rows, s);
-            md::gr_a10_apply_norm_h_raw(
-                d_r.as(), d_wns[size_t(idx)]->as(), d_pss.as(), d_xnh.ptr, n_embd, rows, eps, s);
-        });
-        std::printf("%4d | %11.1f | %11.1f | %6.2fx\n", rows, leg_us, v3n_us, leg_us / v3n_us);
-    }
-
-    std::printf("\n=== Apple10 End-to-End (moe_combine_gr_write + next-layer gr_read): legacy+v1 vs v3+norm ===\n");
-    std::printf("%4s | %11s | %11s | %11s | %7s | %10s\n",
-                "rows", "leg_v1_us", "v3_leg_us", "v3_norm_us", "speedup", "norm_GB/s");
-    for (int rows : {4, 8, 12, 15, 16, 24, 32}) {
-        const double io_bytes =
-            w_bytes + double(rows) * double(n_embd) * 4.0 * double(n_used + 1 + 4 * 3);
-        double leg_v1_us = 0.0;
-        if (rows <= 16) {
-            p::metal_gr_a10_v3_set_override(0);
-            leg_v1_us = measure_us([&](int iter) {
-                const int idx = iter % kCopies;
-                void* xh = nullptr;
-                p::q4_moe_combine_gr_write(
-                    d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(),
-                    nullptr, nullptr, d_pinj.as(), nullptr, 0, n_embd, n_used, hc, rows, s);
-                p::metal_gr_a10_read(
-                    8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                    d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(),
-                    d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-            });
-        }
-        p::metal_gr_a10_v3_set_override(1);
-        p::metal_gr_a10_v3_norm_set_override(1);
-        const double v3_leg_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            void* xh = nullptr;
-            p::q4_moe_combine_gr_write(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(),
-                nullptr, nullptr, d_pinj.as(), nullptr, 0, n_embd, n_used, hc, rows, s);
-            p::metal_gr_a10_read(
-                8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(),
-                d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-        });
-        const double v3_norm_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            void* xh = nullptr;
-            p::metal_gr_a10_moe_combine_gr_write_ss(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(), d_pinj.as(),
-                nullptr, 0, n_embd, n_used, hc, rows, s);
-            p::metal_gr_a10_read(
-                8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(),
-                d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, true);
-        });
-        if (rows <= 16) {
-            std::printf("%4d | %11.1f | %11.1f | %11.1f | %6.2fx | %10.1f\n",
-                        rows, leg_v1_us, v3_leg_us, v3_norm_us,
-                        leg_v1_us / v3_norm_us, io_bytes / v3_norm_us / 1e3);
-        } else {
-            std::printf("%4d | %11s | %11.1f | %11.1f | %6.2fx | %10.1f\n",
-                        rows, "n/a", v3_leg_us, v3_norm_us,
-                        v3_leg_us / v3_norm_us, io_bytes / v3_norm_us / 1e3);
-        }
-    }
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
-}
-
 // Apple10 comprehensive parity for gr_a10 v5 (raw Q8_0 & in-place repacked TileQ8_0_K8) vs v3 & FP64 ref.
 // Covers rows={1,4,5,8,12,16,24,31,32}, sk={4,8}, need_inj={false,true}, merged & separate w_inj,
 // has_prev_ss={false,true}, apply={false,true}, out_xh nonnull/null, hc_dim=8192/1024/512,
@@ -2492,164 +2310,6 @@ int test_apple10_v5_graph_replay(g::Stream s, bool use_k8, bool with_moe_ss, int
     return bad;
 }
 
-// SLC-cold (>= 160 MiB rotating GR weights) A/B bench: v3 raw vs v5 raw vs v5 Q8_0_K8.
-int run_apple10_v5_cold_bench(g::Stream s) {
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;
-    constexpr int n_out = hc_lr + hc;
-    constexpr int kCopies = 40;  // 40 * 4.283 MiB = 171.3 MiB >= 160 MiB SLC-cold rotation
-    constexpr int kMaxBenchRows = 32;
-    constexpr float eps = 1e-6f;
-
-    std::mt19937 rng(51515u);
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng);
-    auto wn_one = rand_vec(size_t(hc_dim), rng, 0.25f);
-    for (float& v : wn_one) v += 1.0f;
-
-    std::vector<std::unique_ptr<Buffer>> d_wds, d_wus, d_wns;
-    d_wds.reserve(kCopies);
-    d_wus.reserve(kCopies);
-    d_wns.reserve(kCopies);
-    for (int i = 0; i < kCopies; ++i) {
-        auto bd = std::make_unique<Buffer>(wd_one.raw.size());
-        bd->put(wd_one.raw.data(), wd_one.raw.size());
-        d_wds.push_back(std::move(bd));
-        auto bu = std::make_unique<Buffer>(wu_one.raw.size());
-        bu->put(wu_one.raw.data(), wu_one.raw.size());
-        d_wus.push_back(std::move(bu));
-        d_wns.push_back(std::make_unique<Buffer>(wn_one));
-    }
-
-    auto r0 = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 0.8f);
-    auto bo = rand_vec(size_t(kMaxBenchRows) * size_t(n_embd), rng, 0.5f);
-    auto pinj = rand_vec(size_t(kMaxBenchRows) * size_t(hc), rng, 1.2f);
-    Buffer d_r(r0), d_bo(bo), d_pinj(pinj);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * sizeof(float));
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * sizeof(float));
-
-    const double w_bytes = double(wd_one.raw.size() + wu_one.raw.size());
-    const double total_mib = (w_bytes * double(kCopies)) / (1024.0 * 1024.0);
-    int bad = 0;
-    auto measure_us = [&](const char* lbl, int rows, auto&& fn) {
-        for (int w = 0; w < kCopies; ++w) {
-            if (!fn(w)) {
-                std::printf("FAIL v5_cold_bench (%s M=%d): metal_gr_a10_read returned false during warmup iter=%d\n",
-                            lbl, rows, w);
-                ++bad;
-                return 0.0;
-            }
-        }
-        ck(g::stream_synchronize(s));
-        double best = 1e30;
-        constexpr int reps = kCopies * 2;
-        for (int rd = 0; rd < 3; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < reps; ++i) {
-                if (!fn(i)) {
-                    std::printf("FAIL v5_cold_bench (%s M=%d): metal_gr_a10_read returned false during timed rd=%d iter=%d\n",
-                                lbl, rows, rd, i);
-                    ++bad;
-                    return 0.0;
-                }
-            }
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / reps;
-            best = std::min(best, us);
-        }
-        return best;
-    };
-
-    const int bench_rows[] = {4, 8, 12, 16, 28, 32};
-    constexpr size_t kN = std::size(bench_rows);
-    double v3_us[kN]{};
-    double v5r_p0[kN]{}, v5r_p1[kN]{};
-    double v5k_p0[kN]{}, v5k_p1[kN]{};
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
-    p::metal_gr_a10_set_v5_gz2_override(0);
-    p::metal_gr_a10_set_down_inj_simt_k8_override(0);
-
-    for (size_t ri = 0; ri < kN && bad == 0; ++ri) {
-        const int rows = bench_rows[ri];
-        auto run_gr = [&](int iter) -> bool {
-            const int idx = iter % kCopies;
-            void* xh = nullptr;
-            return p::metal_gr_a10_read(
-                8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                d_r.as(), d_bo.as(), d_pinj.as(), d_wns[size_t(idx)]->as(),
-                d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-        };
-        p::metal_gr_a10_set_v5_override(0);
-        p::metal_gr_a10_set_pad_arrive_override_for_test(0);
-        v3_us[ri] = measure_us("v3_raw", rows, run_gr);
-        if (bad) break;
-        p::metal_gr_a10_set_v5_override(1);
-        p::metal_gr_a10_set_pad_arrive_override_for_test(0);
-        v5r_p0[ri] = measure_us("v5_raw_p0", rows, run_gr);
-        if (bad) break;
-        p::metal_gr_a10_set_pad_arrive_override_for_test(1);
-        v5r_p1[ri] = measure_us("v5_raw_p1", rows, run_gr);
-    }
-
-    // Repack all 40 weight copies in-place on GPU to TileQ8_0_K8 (0 extra VRAM) and register.
-    std::vector<std::unique_ptr<ScopedPlanarPackReg>> regs;
-    if (bad == 0) {
-        regs.reserve(kCopies * 2);
-        for (int i = 0; i < kCopies; ++i) {
-            p::repack_q8_0_to_k8_inplace_gpu(d_wds[size_t(i)]->ptr, hc_dim, n_out, s);
-            p::repack_q8_0_to_k8_inplace_gpu(d_wus[size_t(i)]->ptr, hc_lr, hc_dim, s);
-            regs.push_back(std::make_unique<ScopedPlanarPackReg>(
-                d_wds[size_t(i)]->ptr, wd_one.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, n_out));
-            regs.push_back(std::make_unique<ScopedPlanarPackReg>(
-                d_wus[size_t(i)]->ptr, wu_one.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim));
-        }
-        ck(g::stream_synchronize(s));
-
-        p::metal_gr_a10_set_v5_override(1);
-        for (size_t ri = 0; ri < kN && bad == 0; ++ri) {
-            const int rows = bench_rows[ri];
-            auto run_gr = [&](int iter) -> bool {
-                const int idx = iter % kCopies;
-                void* xh = nullptr;
-                return p::metal_gr_a10_read(
-                    8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                    d_r.as(), d_bo.as(), d_pinj.as(), d_wns[size_t(idx)]->as(),
-                    d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-            };
-            p::metal_gr_a10_set_pad_arrive_override_for_test(0);
-            v5k_p0[ri] = measure_us("v5_k8_p0", rows, run_gr);
-            if (bad) break;
-            p::metal_gr_a10_set_pad_arrive_override_for_test(1);
-            v5k_p1[ri] = measure_us("v5_k8_p1", rows, run_gr);
-        }
-    }
-
-    if (bad == 0) {
-        std::printf("\n=== Apple10 SLC-Cold GR v5 PAD_ARRIVE=0 vs 1 A/B (%.1f MiB rotating, n_embd=%d, hc=%d, hc_lr=%d, apply=1) ===\n",
-                    total_mib, n_embd, hc, hc_lr);
-        std::printf("%4s | %8s | %9s | %9s | %9s | %9s\n",
-                    "M", "v3_raw", "r_sk8_p0", "r_sk8_p1", "k8_sk8p0", "k8_sk8p1");
-        for (size_t ri = 0; ri < kN; ++ri) {
-            std::printf("%4d | %7.1fus | %8.1fus | %8.1fus | %8.1fus | %8.1fus\n",
-                        bench_rows[ri], v3_us[ri],
-                        v5r_p0[ri], v5r_p1[ri], v5k_p0[ri], v5k_p1[ri]);
-        }
-    }
-
-    p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
-    p::metal_gr_a10_set_v5_gz2_override(-1);
-    p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
-    p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
-    return bad;
-}
-
 int test_apple10_v5_gz2_parity(g::Stream s, int pad_arrive) {
     p::metal_gr_a10_v3_set_override(1);
     p::metal_gr_a10_v3_norm_set_override(1);
@@ -2987,40 +2647,8 @@ int test_apple10_v5_gz2_parity(g::Stream s, int pad_arrive) {
 }
 
 // =================================================================================================
-// Line 32B: Pure-SIMT TileQ8_0_K8 GR Down+Inject & 0-TGSM GR Up parity + --bench-l32 microbench
+// Line 32B: Pure-SIMT TileQ8_0_K8 GR Down+Inject & 0-TGSM GR Up parity
 // =================================================================================================
-
-struct L32DownRawArgs {
-    const void* w_down = nullptr;
-    const void* w_inj = nullptr;
-    void* xn_h = nullptr;
-    void* lo_h = nullptr;
-    float* out_inj = nullptr;
-    void* down_part = nullptr;
-    void* down_arrive = nullptr;
-    uint64_t row_bytes = 0;
-    int32_t hc_dim = 0;
-    int32_t hc_lr = 0;
-    int32_t n_out = 0;
-    int32_t rows = 0;
-    int32_t sk = 1;
-    uint32_t arrive_stride = 1u;
-};
-static_assert(sizeof(L32DownRawArgs) == 88);
-
-struct L32UpRawArgs {
-    const void* w_up = nullptr;
-    void* lo_h = nullptr;
-    const void* xn_h = nullptr;
-    float* out_mixed = nullptr;
-    void* out_xh = nullptr;
-    uint64_t row_bytes = 0;
-    int32_t n_embd = 0;
-    int32_t hc_lr = 0;
-    int32_t rows = 0;
-    int32_t pad = 0;
-};
-static_assert(sizeof(L32UpRawArgs) == 64);
 
 int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
     int bad = 0;
@@ -3572,210 +3200,6 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
     return bad;
 }
 
-int run_l32_bench(g::Stream s, bool is_a10) {
-    constexpr int kLayers = 10;
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;  // 8192
-    constexpr int n_out = hc_lr + hc;    // 260
-    constexpr int kMaxBenchRows = 32;
-    constexpr int kWarm = 5;
-    constexpr int kIters = 40;
-    std::mt19937 rng(320032u);
-
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng, 0.08f);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
-    const uint64_t down_rb = q::row_bytes(8, hc_dim);
-    const uint64_t up_rb = q::row_bytes(8, hc_lr);
-    const size_t merged_inj_off = size_t(hc_lr) * size_t(down_rb);
-
-    std::vector<std::unique_ptr<Buffer>> wd_raw(kLayers), wd_k8(kLayers), wu_raw(kLayers), wu_k8(kLayers);
-    for (int l = 0; l < kLayers; ++l) {
-        wd_raw[size_t(l)] = std::make_unique<Buffer>(wd_one.raw.size());
-        wd_raw[size_t(l)]->put(wd_one.raw.data(), wd_one.raw.size());
-        wd_k8[size_t(l)] = std::make_unique<Buffer>(wd_one.raw.size());
-        wd_k8[size_t(l)]->put(wd_one.raw.data(), wd_one.raw.size());
-        p::repack_q8_0_to_k8_inplace_gpu(wd_k8[size_t(l)]->ptr, hc_dim, n_out, s);
-
-        wu_raw[size_t(l)] = std::make_unique<Buffer>(wu_one.raw.size());
-        wu_raw[size_t(l)]->put(wu_one.raw.data(), wu_one.raw.size());
-        wu_k8[size_t(l)] = std::make_unique<Buffer>(wu_one.raw.size());
-        wu_k8[size_t(l)]->put(wu_one.raw.data(), wu_one.raw.size());
-        p::repack_q8_0_to_k8_inplace_gpu(wu_k8[size_t(l)]->ptr, hc_lr, hc_dim, s);
-    }
-    ck(g::stream_synchronize(s));
-
-    auto xn_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 1.0f);
-    auto lo_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_lr), rng, 1.0f);
-    std::vector<uint16_t> xn_u16(xn_f.size()), lo_u16(lo_f.size());
-    for (size_t i = 0; i < xn_f.size(); ++i) xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
-    for (size_t i = 0; i < lo_f.size(); ++i) lo_u16[i] = ggml_fp32_to_fp16(lo_f[i]);
-    Buffer d_xnh(xn_u16.size() * 2ULL), d_loh(lo_u16.size() * 2ULL);
-    d_xnh.put(xn_u16.data(), xn_u16.size() * 2ULL);
-    d_loh.put(lo_u16.data(), lo_u16.size() * 2ULL);
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * 4ULL);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * 4ULL);
-    Buffer d_xh(size_t(kMaxBenchRows) * size_t(n_embd) * 2ULL);
-    Buffer d_part(size_t(32) * 8ULL * 512ULL * 4ULL);
-    Buffer d_arrive(32ULL * 32ULL * 4ULL);
-    ck(g::memset_async(d_arrive.ptr, 0, 32ULL * 32ULL * 4ULL, s));
-    ck(g::stream_synchronize(s));
-
-    auto bench_us = [&](auto&& fn) {
-        for (int w = 0; w < kWarm; ++w) {
-            for (int l = 0; l < kLayers; ++l) fn(l);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < kIters; ++it) {
-            for (int l = 0; l < kLayers; ++l) fn(l);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::micro>(t1 - t0).count() / double(kIters * kLayers);
-    };
-
-    const double down_bytes = double(wd_one.raw.size());
-    const double up_bytes = double(wu_one.raw.size());
-
-    std::printf("\n=== Line 32B SLC-Cold GR Down+Inject (10 layers, n_embd=%d, hc_dim=%d, n_out=%d, is_a10=%d) ===\n",
-                n_embd, hc_dim, n_out, int(is_a10));
-    std::printf("%-4s | %-18s | %9s | %8s | %8s\n", "M", "variant", "us/call", "GB/s", "vs_ref");
-
-    for (int rows : {6, 8, 16, 20, 32}) {
-        double ref_us = 0.0;
-        const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-        const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-        const size_t w0_b = size_t(down_rb) * size_t(hc_lr);
-        const size_t part_b = 16ULL * 8ULL * (rows > 16 ? 512ULL : 256ULL) * 4ULL;
-        const size_t arr_b = 16ULL * 4ULL;
-
-        // Pre-M rotating cold-cache warmup (10x10 layers) to stabilize GPU clocks & SLC before first variant.
-        for (int w = 0; w < 10; ++w) {
-            for (int l = 0; l < kLayers; ++l) {
-                md::gr_a10_down_inj_simt_k8_raw(
-                    wd_k8[size_t(l)]->ptr, nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                    hc_dim, hc, hc_lr, rows, s);
-            }
-        }
-        ck(g::stream_synchronize(s));
-
-        if (is_a10) {
-            for (bool is_k8 : {false, true}) {
-                const char* dk = is_k8
-                    ? (rows > 16 ? "poly_a10_gr_down_v5_q8_k8_m32" : "poly_a10_gr_down_v5_q8_k8_m16")
-                    : (rows > 16 ? "poly_a10_gr_down_v5_q8_0_m32" : "poly_a10_gr_down_v5_q8_0_m16");
-                auto run_v5 = [&](int l) {
-                    const void* wd_p = is_k8 ? wd_k8[size_t(l)]->ptr : wd_raw[size_t(l)]->ptr;
-                    const void* wi_p = static_cast<const uint8_t*>(wd_p) + merged_inj_off;
-                    g::metal::ParallelScope par(s, true);
-                    md::gr_a10_inj_v5_raw(is_k8, wi_p, d_xnh.ptr, d_inj.as(), hc_dim, hc, rows, s, false);
-                    L32DownRawArgs ad{};
-                    ad.w_down = wd_p;
-                    ad.xn_h = d_xnh.ptr;
-                    ad.lo_h = d_loh.ptr;
-                    ad.down_part = d_part.ptr;
-                    ad.down_arrive = d_arrive.ptr;
-                    ad.row_bytes = down_rb;
-                    ad.hc_dim = hc_dim;
-                    ad.hc_lr = hc_lr;
-                    ad.n_out = hc_lr;
-                    ad.rows = rows;
-                    ad.sk = 8;
-                    ad.arrive_stride = 1u;
-                    const void* ptrs[5] = {wd_p, d_xnh.ptr, d_loh.ptr, d_part.ptr, d_arrive.ptr};
-                    const g::metal::Access modes[5] = {
-                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::W,
-                        g::metal::Access::RW, g::metal::Access::RW};
-                    const size_t sizes[5] = {w0_b, xn_b, lo_b, part_b, arr_b};
-                    md::dispatch("poly_gr_a10", md::gr_a10_source(), dk, ad, s,
-                                 {uint32_t(hc_lr / 16), 8u, 1u}, 128u,
-                                 {ptrs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
-                };
-                const double us = bench_us(run_v5);
-                if (!is_k8) ref_us = us;
-                const double gbps = (down_bytes + double(xn_b + lo_b)) / (us * 1e3);
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                            rows, is_k8 ? "v5_k8_sk8" : "v5_raw_sk8", us, gbps, ref_us / us);
-            }
-        }
-
-        const double prod_us = bench_us([&](int l) {
-            md::gr_a10_down_inj_simt_k8_raw(
-                wd_k8[size_t(l)]->ptr, nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                hc_dim, hc, hc_lr, rows, s);
-        });
-        if (ref_us <= 0.0) ref_us = prod_us;
-        const double prod_gbps = (down_bytes + double(xn_b + lo_b)) / (prod_us * 1e3);
-        std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                    rows, "simt_k8(prod)", prod_us, prod_gbps, ref_us / prod_us);
-    }
-
-    std::printf("\n=== Line 32B SLC-Cold GR Up + Gate-Mean (10 layers, n_embd=%d, hc_lr=%d, is_a10=%d) ===\n",
-                n_embd, hc_lr, int(is_a10));
-    std::printf("%-4s | %-18s | %9s | %8s | %8s\n", "M", "variant", "us/call", "GB/s", "vs_ref");
-
-    for (int rows : {6, 8, 16, 20, 32}) {
-        double ref_us = 0.0;
-        const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-        const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-        const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
-        const size_t xh_b = 2ULL * size_t(rows) * size_t(n_embd);
-        const double io_b = up_bytes + double(lo_b + xn_b + out_b + xh_b);
-
-        if (rows <= 8) {
-            for (int w = 0; w < 10; ++w) {
-                for (int l = 0; l < kLayers; ++l) {
-                    md::gr_a10_up_simt_k8_raw(wu_k8[size_t(l)]->ptr, d_loh.ptr, d_xnh.ptr,
-                                              d_mix.as(), d_xh.ptr, n_embd, hc_lr, rows, s);
-                }
-            }
-            ck(g::stream_synchronize(s));
-        }
-
-        if (is_a10) {
-            for (bool is_k8 : {false, true}) {
-                const char* uk = is_k8 ? "poly_a10_gr_up_v5_q8_k8" : "poly_a10_gr_up_v5_q8_0";
-                const double us = bench_us([&](int l) {
-                    const void* wu_p = is_k8 ? wu_k8[size_t(l)]->ptr : wu_raw[size_t(l)]->ptr;
-                    L32UpRawArgs au{};
-                    au.w_up = wu_p;
-                    au.lo_h = d_loh.ptr;
-                    au.xn_h = d_xnh.ptr;
-                    au.out_mixed = d_mix.as();
-                    au.out_xh = d_xh.ptr;
-                    au.row_bytes = up_rb;
-                    au.n_embd = n_embd;
-                    au.hc_lr = hc_lr;
-                    au.rows = rows;
-                    const void* ptrs[5] = {wu_p, d_loh.ptr, d_xnh.ptr, d_mix.ptr, d_xh.ptr};
-                    const g::metal::Access modes[5] = {
-                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
-                        g::metal::Access::W, g::metal::Access::W};
-                    const size_t sizes[5] = {wu_one.raw.size(), lo_b, xn_b, out_b, xh_b};
-                    md::dispatch("poly_gr_a10", md::gr_a10_source(), uk, au, s,
-                                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
-                                 {ptrs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
-                });
-                if (!is_k8) ref_us = us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                            rows, is_k8 ? "up_v5_k8" : "up_v5_raw", us, io_b / (us * 1e3), ref_us / us);
-            }
-        }
-        if (rows <= 8) {
-            const double us = bench_us([&](int l) {
-                md::gr_a10_up_simt_k8_raw(wu_k8[size_t(l)]->ptr, d_loh.ptr, d_xnh.ptr,
-                                          d_mix.as(), d_xh.ptr, n_embd, hc_lr, rows, s);
-            });
-            if (ref_us <= 0.0) ref_us = us;
-            std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                        rows, "up_simt_k8", us, io_b / (us * 1e3), ref_us / us);
-        }
-    }
-    return 0;
-}
-
 int test_apple9_gr_simt_k8_standalone(g::Stream s) {
     int bad = 0;
     if (p::metal_gr_simt_k8_standalone_enabled() || md::gr_simt_k8_scratch_allocated_bytes() != 0) {
@@ -3973,7 +3397,7 @@ int test_apple9_gr_simt_k8_standalone(g::Stream s) {
 }
 
 // =================================================================================================
-// Apple10 Wide-M (M=9..16) TileQ8_0_K8 GR Down+Inject (exact 12-row) & Pipelined Up Parity + Bench
+// Apple10 Wide-M (M=9..16) TileQ8_0_K8 GR Down+Inject (exact 12-row) & Pipelined Up Parity
 // =================================================================================================
 
 int test_widem_parity(g::Stream s, bool is_a10) {
@@ -4876,253 +4300,9 @@ int test_apple10_allow_xq_out_xh_null_parity(g::Stream s) {
     return bad;
 }
 
-// DRAM-cold (>= 420 MiB rotating pools, 200 layers) benchmark for Apple10 wide-M GR kernels (simt_1pass_r12 + up_v5_pipe).
-int run_widem_bench(g::Stream s, bool is_a10) {
-    constexpr int kLayers = 200;  // down: 200 * 2.158 MiB = 431.6 MiB; up: 200 * 2.125 MiB = 425.0 MiB (>= 420 MiB)
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;  // 8192
-    constexpr int n_out = hc_lr + hc;    // 260
-    constexpr int kMaxBenchRows = 16;
-    constexpr int kRounds = 5;
-    constexpr double kCallsPerRd = 81.0;
-
-    static constexpr int kSweepM[] = {6, 8, 10, 12, 16};
-    constexpr size_t kNM = std::size(kSweepM);
-
-    std::mt19937 rng(340299u);
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng, 0.08f);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
-    const size_t wd_bytes = wd_one.raw.size();
-    const size_t wu_bytes = wu_one.raw.size();
-    const uint64_t up_rb = q::row_bytes(8, hc_lr);
-
-    auto xn_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 1.0f);
-    auto lo_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_lr), rng, 1.0f);
-    std::vector<uint16_t> xn_u16(xn_f.size()), lo_u16(lo_f.size());
-    for (size_t i = 0; i < xn_f.size(); ++i) xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
-    for (size_t i = 0; i < lo_f.size(); ++i) lo_u16[i] = ggml_fp32_to_fp16(lo_f[i]);
-    Buffer d_xnh(xn_u16.size() * 2ULL), d_loh(lo_u16.size() * 2ULL);
-    d_xnh.put(xn_u16.data(), xn_u16.size() * 2ULL);
-    d_loh.put(lo_u16.data(), lo_u16.size() * 2ULL);
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * 4ULL);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * 4ULL);
-    Buffer d_xh(size_t(kMaxBenchRows) * size_t(n_embd) * 2ULL);
-
-    auto bench_median_us = [&](auto&& fn) {
-        for (int l = 0; l < kLayers; ++l) fn(l);
-        ck(g::stream_synchronize(s));
-
-        double rds[kRounds]{};
-        for (int rd = 0; rd < kRounds; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int l = 0; l < kLayers; ++l) fn(l);
-            ck(g::stream_synchronize(s));
-            const auto t1 = std::chrono::steady_clock::now();
-            rds[rd] = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(kLayers);
-        }
-        std::sort(rds, rds + kRounds);
-        return rds[kRounds / 2];
-    };
-
-    double dn_prod[kNM]{}, dn_widem[kNM]{};
-    double up_prod[kNM]{}, up_widem[kNM]{};
-
-    // ---- Stage 1: DRAM-cold gr_down_inj [260, 8192] pool (>= 420 MiB) ----
-    {
-        const size_t pool_bytes = size_t(kLayers) * wd_bytes;
-        Buffer wd_pool(pool_bytes);
-        if (void* hv = g::host_view(wd_pool.ptr)) {
-            auto* dst = static_cast<uint8_t*>(hv);
-            for (int l = 0; l < kLayers; ++l) {
-                std::memcpy(dst + size_t(l) * wd_bytes, wd_one.raw.data(), wd_bytes);
-            }
-        } else {
-            for (int l = 0; l < kLayers; ++l) {
-                ck(g::memcpy_sync(static_cast<uint8_t*>(wd_pool.ptr) + size_t(l) * wd_bytes,
-                                  wd_one.raw.data(), wd_bytes, g::kHostToDevice));
-            }
-        }
-        p::repack_q8_0_to_k8_inplace_gpu(wd_pool.ptr, hc_dim, n_out, s, kLayers, wd_bytes);
-        ck(g::stream_synchronize(s));
-
-        auto layer_ptr = [&](int l) -> const void* {
-            return static_cast<const uint8_t*>(wd_pool.ptr) + size_t(l) * wd_bytes;
-        };
-
-        // Full pool warmup pass before M=6 so first-touch page faults and GPU clock ramp do not distort M=6.
-        for (int l = 0; l < kLayers; ++l) {
-            md::gr_a10_down_inj_simt_k8_raw(
-                layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                hc_dim, hc, hc_lr, 6, s);
-        }
-        ck(g::stream_synchronize(s));
-
-        std::printf("\n=== Apple10 GR Wide-M DRAM-Cold Down+Inject [260, 8192] "
-                    "(%d layers = %.1f MiB, is_a10=%d) ===\n",
-                    kLayers, double(pool_bytes) / (1024.0 * 1024.0), int(is_a10));
-        std::printf("%-4s | %-18s | %9s | %8s | %10s | %8s\n",
-                    "M", "variant", "us/call", "GB/s", "81x ms/rd", "vs_prod");
-
-        for (size_t mi = 0; mi < kNM; ++mi) {
-            const int rows = kSweepM[mi];
-            const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-            const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-            const size_t inj_b = 4ULL * size_t(rows) * size_t(hc);
-            const double io_b = double(wd_bytes + xn_b + lo_b + inj_b);
-
-            const double p_us = bench_median_us([&](int l) {
-                md::gr_a10_down_inj_simt_k8_raw(
-                    layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                    hc_dim, hc, hc_lr, rows, s);
-            });
-            dn_prod[mi] = p_us;
-            dn_widem[mi] = p_us;
-            std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                        rows, "prod_simt_k8", p_us, io_b / (p_us * 1e3), p_us * kCallsPerRd / 1e3, 1.0);
-
-            if (rows == 12) {
-                const double r12_us = bench_median_us([&](int l) {
-                    md::gr_a10_down_inj_simt_k8_r12_raw(
-                        layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                        hc_dim, hc, hc_lr, rows, s);
-                });
-                dn_widem[mi] = r12_us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "simt_1pass_r12",
-                            r12_us, io_b / (r12_us * 1e3), r12_us * kCallsPerRd / 1e3, p_us / r12_us);
-            }
-        }
-    }
-
-    // ---- Stage 2: DRAM-cold gr_up [8192, 256] pool (>= 420 MiB) ----
-    {
-        const size_t pool_bytes = size_t(kLayers) * wu_bytes;
-        Buffer wu_pool(pool_bytes);
-        if (void* hv = g::host_view(wu_pool.ptr)) {
-            auto* dst = static_cast<uint8_t*>(hv);
-            for (int l = 0; l < kLayers; ++l) {
-                std::memcpy(dst + size_t(l) * wu_bytes, wu_one.raw.data(), wu_bytes);
-            }
-        } else {
-            for (int l = 0; l < kLayers; ++l) {
-                ck(g::memcpy_sync(static_cast<uint8_t*>(wu_pool.ptr) + size_t(l) * wu_bytes,
-                                  wu_one.raw.data(), wu_bytes, g::kHostToDevice));
-            }
-        }
-        p::repack_q8_0_to_k8_inplace_gpu(wu_pool.ptr, hc_lr, hc_dim, s, kLayers, wu_bytes);
-        ck(g::stream_synchronize(s));
-
-        auto layer_ptr = [&](int l) -> const void* {
-            return static_cast<const uint8_t*>(wu_pool.ptr) + size_t(l) * wu_bytes;
-        };
-
-        // Full pool warmup pass before M=6 so first-touch page faults and GPU clock ramp do not distort M=6.
-        for (int l = 0; l < kLayers; ++l) {
-            md::gr_a10_up_simt_k8_raw(
-                layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
-                n_embd, hc_lr, 6, s);
-        }
-        ck(g::stream_synchronize(s));
-
-        std::printf("\n=== Apple10 GR Wide-M DRAM-Cold Up + Gate-Mean [8192, 256] "
-                    "(%d layers = %.1f MiB, is_a10=%d) ===\n",
-                    kLayers, double(pool_bytes) / (1024.0 * 1024.0), int(is_a10));
-        std::printf("%-4s | %-18s | %9s | %8s | %10s | %8s\n",
-                    "M", "variant", "us/call", "GB/s", "81x ms/rd", "vs_prod");
-
-        for (size_t mi = 0; mi < kNM; ++mi) {
-            const int rows = kSweepM[mi];
-            const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-            const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-            const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
-            const size_t xh_b = 2ULL * size_t(rows) * size_t(n_embd);
-            const double io_b = double(wu_bytes + lo_b + xn_b + out_b + xh_b);
-
-            double ref_us = 0.0;
-            if (rows <= 8) {
-                const double ps_us = bench_median_us([&](int l) {
-                    md::gr_a10_up_simt_k8_raw(
-                        layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
-                        n_embd, hc_lr, rows, s);
-                });
-                ref_us = ps_us;
-                up_prod[mi] = ps_us;
-                up_widem[mi] = ps_us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "prod_up_simt_k8", ps_us, io_b / (ps_us * 1e3), ps_us * kCallsPerRd / 1e3, 1.0);
-            }
-
-            if (is_a10) {
-                const double pv_us = bench_median_us([&](int l) {
-                    const void* wu_p = layer_ptr(l);
-                    L32UpRawArgs au{};
-                    au.w_up = wu_p;
-                    au.lo_h = d_loh.ptr;
-                    au.xn_h = d_xnh.ptr;
-                    au.out_mixed = d_mix.as();
-                    au.out_xh = d_xh.ptr;
-                    au.row_bytes = up_rb;
-                    au.n_embd = n_embd;
-                    au.hc_lr = hc_lr;
-                    au.rows = rows;
-                    const void* ptrs[5] = {wu_p, d_loh.ptr, d_xnh.ptr, d_mix.ptr, d_xh.ptr};
-                    const g::metal::Access modes[5] = {
-                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
-                        g::metal::Access::W, g::metal::Access::W};
-                    const size_t sizes[5] = {wu_bytes, lo_b, xn_b, out_b, xh_b};
-                    md::dispatch("poly_gr_a10", md::gr_a10_source(), "poly_a10_gr_up_v5_q8_k8", au, s,
-                                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
-                                 {ptrs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
-                });
-                if (ref_us <= 0.0) {
-                    ref_us = pv_us;
-                    up_prod[mi] = pv_us;
-                }
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "prod_up_v5_k8", pv_us, io_b / (pv_us * 1e3), pv_us * kCallsPerRd / 1e3, ref_us / pv_us);
-
-                const double pipe_us = bench_median_us([&](int l) {
-                    md::gr_a10_up_v5_k8_pipe_raw(
-                        layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
-                        n_embd, hc_lr, rows, s);
-                });
-                if (rows >= 9) up_widem[mi] = pipe_us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "up_v5_pipe", pipe_us, io_b / (pipe_us * 1e3), pipe_us * kCallsPerRd / 1e3, ref_us / pipe_us);
-            }
-        }
-    }
-
-    // ---- Stage 3: Combined 81x (down + up) ms/rd summary ----
-    std::printf("\n=== Apple10 GR Wide-M Combined 81x (down + up) ms/rd Summary (simt_1pass_r12@12 + up_v5_pipe@9..16) ===\n");
-    std::printf("%-4s | %9s | %9s | %10s\n", "M", "prod_ms", "widem_ms", "delta");
-    for (size_t mi = 0; mi < kNM; ++mi) {
-        if (!is_a10 && kSweepM[mi] > 8) {
-            std::printf("%-4d | %9s | %9s | %10s\n", kSweepM[mi], "n/a", "n/a", "(A10 MPP)");
-            continue;
-        }
-        const double prod_ms = (dn_prod[mi] + up_prod[mi]) * kCallsPerRd / 1e3;
-        const double widem_ms = (dn_widem[mi] + up_widem[mi]) * kCallsPerRd / 1e3;
-        std::printf("%-4d | %7.3fms | %7.3fms | %+8.3fms\n",
-                    kSweepM[mi], prod_ms, widem_ms, widem_ms - prod_ms);
-    }
-    return 0;
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    bool do_bench_l32 = false;
-    bool do_bench_widem = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-        if (std::string_view(argv[i]) == "--bench-l32") do_bench_l32 = true;
-        if (std::string_view(argv[i]) == "--bench-widem") do_bench_widem = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -5135,21 +4315,6 @@ int main(int argc, char** argv) {
                 int(p::metal_gr_a10_v3_norm_enabled()), int(p::gr_a10_v5_enabled()),
                 int(p::metal_gr_a10_down_inj_simt_k8_enabled()),
                 int(p::metal_gr_a10_widem_enabled()));
-
-    if (do_bench_l32) {
-        bad += check_compile_all_pipelines();
-        if (bad == 0) bad += run_l32_bench(s, is_a10);
-        ck(g::stream_destroy(s));
-        std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);
-        return bad == 0 ? 0 : 1;
-    }
-    if (do_bench_widem) {
-        bad += check_compile_all_pipelines();
-        if (bad == 0) bad += run_widem_bench(s, is_a10);
-        ck(g::stream_destroy(s));
-        std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);
-        return bad == 0 ? 0 : 1;
-    }
 
     if (!is_a10) {
         if (p::metal_gr_a10_enabled() || p::metal_gr_a10_v3_enabled() ||
@@ -5281,9 +4446,6 @@ int main(int argc, char** argv) {
         bad += test_widem_parity(s, /*is_a10=*/false);
         bad += test_q4_gr_q8_k8_safe_reject(s);
         bad += check_compile_all_pipelines();
-        if (do_bench) {
-            bad += run_l32_bench(s, /*is_a10=*/false);
-        }
     } else {
         bad += test_apple10_policy(s);
         // Check initial warm_gr_a10_pipelines() exact scratch bytes/stride/tiles while scratch is still 0 bytes
@@ -5367,11 +4529,6 @@ int main(int argc, char** argv) {
         // Apple10 STRATA_METAL_GR_A10_ALLOW_XQ out_xh == nullptr + Q8_1 roundtrip + ICB replay (rows=4,8,16)
         bad += test_apple10_allow_xq_out_xh_null_parity(s);
 
-        if (do_bench) {
-            run_apple10_bench(s);
-            bad += run_apple10_v5_cold_bench(s);
-            bad += run_l32_bench(s, /*is_a10=*/true);
-        }
         p::metal_gr_a10_set_allow_xq_override(-1);
         p::metal_gr_a10_widem_set_override(-1);
         p::metal_gr_a10_set_pad_arrive_override_for_test(-1);

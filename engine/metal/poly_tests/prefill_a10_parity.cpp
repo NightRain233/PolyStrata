@@ -1,4 +1,4 @@
-// metal/poly_tests/prefill_a10_parity.cpp - Unit parity, gate/ablation checks, and A/B microbenchmarks
+// metal/poly_tests/prefill_a10_parity.cpp - Unit parity and gate/ablation checks
 // for opt-in Apple10 Metal 4 prefill acceleration (STRATA_METAL_PREFILL_A10, STRATA_METAL_PREFILL_A10_DENSE,
 // STRATA_METAL_DENSE_I8_SPLITK_SMALL_N, DqStore RAII lease/uncaptured release, and Chunk-0 FlashAttention split).
 #include "test_utils.hpp"
@@ -14,7 +14,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -778,111 +777,9 @@ int test_chunk0_flash_split_parity(g::Stream s) {
     return bad;
 }
 
-// Optional --bench A/B suite: Dense m=2048 n=260/2048/12544.
-void run_bench(g::Stream s, bool is_a10) {
-    std::printf("\n=== Prefill A10 Dense A/B Microbenchmark (is_apple10=%d) ===\n", is_a10 ? 1 : 0);
-    p::Mmq mmq;
-    {
-        const int m = 2048, n = 260, kk = 8192;
-        auto qm = make_quant_matrix(8, n, kk, 0xB201ULL, false);
-        auto x = rand_values(size_t(m) * size_t(kk), 0.65f, 0xB202ULL);
-        Buffer dw(qm.packed.size());
-        dw.put(qm.packed.data(), qm.packed.size());
-        Buffer dx(x), qx(p::Mmq::q8_bytes(m, kk)), dy(size_t(m) * size_t(n) * 4);
-        p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 8, kk, kk, m, s);
-        ck(g::stream_synchronize(s));
-        const double flops = 2.0 * double(m) * double(n) * double(kk);
-        const int iters = 10;
-
-        auto time_mmq = [&](const char* tag) {
-            for (int it = 0; it < 2; ++it) {
-                mmq.mul(dw.ptr, 8, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, dy.as(), n, s);
-            }
-            ck(g::stream_synchronize(s));
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < iters; ++it) {
-                mmq.mul(dw.ptr, 8, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, dy.as(), n, s);
-            }
-            ck(g::stream_synchronize(s));
-            const auto t1 = std::chrono::steady_clock::now();
-            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-            std::printf("  Dense down_inject 2048x260x8192 (%-16s): %7.3f ms (%6.2f TFLOP/s)\n",
-                        tag, ms, (flops / (ms * 1e-3)) / 1e12);
-        };
-
-        md::set_prefill_a10_for_test(0, 0, false);
-        md::set_dense_i8_mode(0);
-        time_mmq("half_legacy");
-
-        md::set_prefill_a10_for_test(1, 1, !is_a10);
-        md::set_dense_i8_mode(0);
-        time_mmq("half_a10_64_64");
-
-        md::set_dense_i8_mode(-1);
-        const std::pair<md::DenseI8RowTile, const char*> i8_tiles[] = {
-            {md::DenseI8RowTile::T64x32,        "i8_64_32"},
-            {md::DenseI8RowTile::T64x64,        "i8_64_64"},
-            {md::DenseI8RowTile::T128x64,       "i8_128_64"},
-            {md::DenseI8RowTile::SplitK2_64x64, "i8_sk2_64_64"},
-            {md::DenseI8RowTile::SplitK2_128x64,"i8_sk2_128_64"},
-        };
-        for (const auto& [tile, label] : i8_tiles) {
-            md::set_dense_i8_row_tile_for_test(tile);
-            time_mmq(label);
-        }
-        md::set_dense_i8_row_tile_for_test(md::DenseI8RowTile::Auto);
-    }
-
-    struct BenchShape { int m, n, k; const char* name; };
-    const BenchShape bshapes[] = {
-        {2048, 2048,  4096, "wo_2048x2048x4096"},
-        {2048, 12544, 2048, "wqkv_2048x12544x2048"},
-    };
-    for (const auto& bs : bshapes) {
-        auto qm = make_quant_matrix(8, bs.n, bs.k, 0xB300ULL + uint64_t(bs.n), false);
-        auto x = rand_values(size_t(bs.m) * size_t(bs.k), 0.65f, 0xB301ULL + uint64_t(bs.n));
-        Buffer dw(qm.packed.size());
-        dw.put(qm.packed.data(), qm.packed.size());
-        Buffer dx(x), qx(p::Mmq::q8_bytes(bs.m, bs.k)), dy(size_t(bs.m) * size_t(bs.n) * 4);
-        p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 8, bs.k, bs.k, bs.m, s);
-        ck(g::stream_synchronize(s));
-        const double flops = 2.0 * double(bs.m) * double(bs.n) * double(bs.k);
-        double ms_mode[2] = {0.0, 0.0};
-        for (int mode : {0, 1}) {
-            md::set_prefill_a10_for_test(mode, mode, !is_a10);
-            md::set_dense_i8_mode(mode ? -1 : 0);
-            for (int it = 0; it < 2; ++it) {
-                mmq.mul(dw.ptr, 8, bs.n, bs.k, 0, 1, qx.ptr, nullptr, nullptr, bs.m, bs.m, dy.as(), bs.n, s);
-            }
-            ck(g::stream_synchronize(s));
-            const int iters = 6;
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < iters; ++it) {
-                mmq.mul(dw.ptr, 8, bs.n, bs.k, 0, 1, qx.ptr, nullptr, nullptr, bs.m, bs.m, dy.as(), bs.n, s);
-            }
-            ck(g::stream_synchronize(s));
-            const auto t1 = std::chrono::steady_clock::now();
-            ms_mode[mode] = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-            std::printf("  Dense %-22s (%-8s): %7.3f ms (%6.2f TFLOP/s)\n",
-                        bs.name, mode ? "i8_a10" : "fp16",
-                        ms_mode[mode], (flops / (ms_mode[mode] * 1e-3)) / 1e12);
-        }
-        std::printf("  -> Dense %s speedup: %.2fx\n", bs.name, ms_mode[0] / ms_mode[1]);
-    }
-
-    md::set_dense_i8_row_tile_for_test(md::DenseI8RowTile::Auto);
-    md::set_prefill_a10_for_test(-1);
-    md::set_dense_i8_mode(-1);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -908,10 +805,6 @@ int main(int argc, char** argv) {
     bad += test_dense_prefill_a10_parity(s, is_a10);
     bad += test_dense_i8_splitk_small_n_and_quant128(s);
     bad += test_chunk0_flash_split_parity(s);
-
-    if (do_bench && bad == 0) {
-        run_bench(s, is_a10);
-    }
 
     ck(g::stream_destroy(s));
     std::printf("\npoly_prefill_a10_parity: %s (%d failures)\n", bad == 0 ? "PASS" : "FAIL", bad);

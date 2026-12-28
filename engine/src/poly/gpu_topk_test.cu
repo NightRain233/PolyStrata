@@ -1,4 +1,4 @@
-// src/poly/gpu_topk_test.cu - Verification & micro-benchmark suite for opt-in CUDA GPU exact top-64
+// src/poly/gpu_topk_test.cu - Verification suite for opt-in CUDA GPU exact top-64
 // logits selection (STRATA_POLY_GPU_TOPK=1):
 //   1. Bit-exact top-64 equality vs CPU full sort across n_vocab={16, 64, 1000, 106496, 248320}
 //      and rows={1, 4, 8, 16, 32}, plus invalid-arg & override checks.
@@ -9,7 +9,6 @@
 //   5. CUDA Graph capture & replay parity across mutating device logits buffers.
 //   6. Sampler::try_pick_from_topk() & try_verify_leviathan_from_topk() bit-identical token AND
 //      mt19937_64 post-state vs Sampler::pick() / verify_leviathan(), plus strict fallback triggers.
-//   7. --bench mode timing rows={1, 4, 8, 16, 32} x 248,320 on GPU (kernel + compact D2H vs full D2H).
 #define STRATA_POLY_SAMPLER_STANDALONE 1
 
 #include "gpu_topk.hpp"
@@ -20,7 +19,6 @@
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +27,6 @@
 #include <limits>
 #include <numeric>
 #include <random>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -676,156 +673,12 @@ void test_gpu_cuda_graph_parity() {
     std::printf("[PASS] test_gpu_cuda_graph_parity (3 replays x %d rows x %d vocab)\n", rows, n_vocab);
 }
 
-void run_bench() {
-    const int n_vocab = 248320;
-    const int row_counts[] = {1, 4, 8, 16, 32};
-    const int max_rows = 32;
-    const size_t max_bytes = (size_t) max_rows * (size_t) n_vocab * sizeof(float);
-
-    float* d_logits = nullptr;
-    float* h_full = nullptr;
-    void* d_part = nullptr;
-    TopKRow* d_out = nullptr;
-    TopKRow* h_out = nullptr;
-    cudaStream_t st = nullptr;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-
-    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "bench stream");
-    ck(cudaEventCreate(&ev0), "bench ev0");
-    ck(cudaEventCreate(&ev1), "bench ev1");
-    ck(cudaMalloc(&d_logits, max_bytes), "bench d_logits");
-    ck(cudaMallocHost(&h_full, max_bytes), "bench h_full");
-    ck(cudaMalloc(&d_part, gpu_topk_part_bytes(max_rows)), "bench d_part");
-    ck(cudaMalloc(&d_out, (size_t) max_rows * sizeof(TopKRow)), "bench d_out");
-    ck(cudaMallocHost(&h_out, (size_t) max_rows * sizeof(TopKRow)), "bench h_out");
-
-    std::mt19937_64 gen(42ull);
-    std::normal_distribution<float> nd(0.0f, 3.0f);
-    for (size_t i = 0; i < (size_t) max_rows * (size_t) n_vocab; ++i) h_full[i] = nd(gen);
-    ck(cudaMemcpy(d_logits, h_full, max_bytes, cudaMemcpyHostToDevice), "bench h2d");
-
-    std::printf("\n=== GPU Top-64 Benchmark (n_vocab=%d, 200 iters after 20 warmup) ===\n", n_vocab);
-    std::printf("%6s | %12s | %15s | %15s | %10s\n",
-                "rows", "kernel (us)", "kern+topkD2H", "full FP32 D2H", "speedup");
-    std::printf("-------+--------------+-----------------+-----------------+-----------\n");
-
-    constexpr int kWarmup = 20;
-    constexpr int kIters = 200;
-
-    for (int rows : row_counts) {
-        const size_t full_bytes = (size_t) rows * (size_t) n_vocab * sizeof(float);
-        const size_t topk_bytes = (size_t) rows * sizeof(TopKRow);
-
-        // 1. Kernel only (CUDA Graph)
-        cudaGraph_t g_k = nullptr, g_kd = nullptr, g_full = nullptr;
-        cudaGraphExec_t e_k = nullptr, e_kd = nullptr, e_full = nullptr;
-
-        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "cap k");
-        gpu_topk_rows(d_logits, n_vocab, rows, d_part, d_out, st);
-        ck(cudaStreamEndCapture(st, &g_k), "end k");
-        ck(cudaGraphInstantiate(&e_k, g_k, nullptr, nullptr, 0), "inst k");
-
-        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "cap kd");
-        gpu_topk_rows(d_logits, n_vocab, rows, d_part, d_out, st);
-        ck(cudaMemcpyAsync(h_out, d_out, topk_bytes, cudaMemcpyDeviceToHost, st), "d2h topk");
-        ck(cudaStreamEndCapture(st, &g_kd), "end kd");
-        ck(cudaGraphInstantiate(&e_kd, g_kd, nullptr, nullptr, 0), "inst kd");
-
-        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "cap full");
-        ck(cudaMemcpyAsync(h_full, d_logits, full_bytes, cudaMemcpyDeviceToHost, st), "d2h full");
-        ck(cudaStreamEndCapture(st, &g_full), "end full");
-        ck(cudaGraphInstantiate(&e_full, g_full, nullptr, nullptr, 0), "inst full");
-
-        auto time_exec = [&](cudaGraphExec_t e) -> float {
-            for (int i = 0; i < kWarmup; ++i) ck(cudaGraphLaunch(e, st), "warm");
-            ck(cudaStreamSynchronize(st), "warm sync");
-            ck(cudaEventRecord(ev0, st), "ev0");
-            for (int i = 0; i < kIters; ++i) ck(cudaGraphLaunch(e, st), "iter");
-            ck(cudaEventRecord(ev1, st), "ev1");
-            ck(cudaEventSynchronize(ev1), "ev1 sync");
-            float ms = 0.0f;
-            ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
-            return (ms * 1000.0f) / (float) kIters;
-        };
-
-        const float us_k = time_exec(e_k);
-        const float us_kd = time_exec(e_kd);
-        const float us_full = time_exec(e_full);
-        std::printf("%6d | %9.2f us | %12.2f us | %12.2f us | %8.2fx\n",
-                    rows, us_k, us_kd, us_full, us_full / std::max(0.01f, us_kd));
-
-        ck(cudaGraphExecDestroy(e_k), "de k");
-        ck(cudaGraphDestroy(g_k), "dg k");
-        ck(cudaGraphExecDestroy(e_kd), "de kd");
-        ck(cudaGraphDestroy(g_kd), "dg kd");
-        ck(cudaGraphExecDestroy(e_full), "de full");
-        ck(cudaGraphDestroy(g_full), "dg full");
-    }
-
-    // CPU sampling timing comparison (single-thread 1 row x 248,320, T=0.6, top_k=20, top_p=0.95, presence_penalty=0.2)
-    {
-        Sampler sp_fast, sp_ref;
-        Sampling s{};
-        s.temperature = 0.6f;
-        s.top_k = 20;
-        s.top_p = 0.95f;
-        s.penalty_last_n = 2048;
-        s.penalty_present = 0.2f;
-        std::vector<int32_t> hist(2048);
-        for (int i = 0; i < 2048; ++i) hist[(size_t) i] = (i * 131) % n_vocab;
-
-        // Populate h_out[0] for row 0
-        gpu_topk_rows(d_logits, n_vocab, 1, d_part, d_out, st);
-        ck(cudaMemcpyAsync(h_out, d_out, sizeof(TopKRow), cudaMemcpyDeviceToHost, st), "bench topk0");
-        ck(cudaStreamSynchronize(st), "bench sync0");
-        const TopKRow tk0 = h_out[0];
-
-        std::mt19937_64 rng1(12345ull), rng2(12345ull);
-        int32_t sink = 0;
-        for (int i = 0; i < 10; ++i) {
-            sp_fast.try_pick_from_topk(tk0, n_vocab, s, hist, rng1, sink);
-            sink ^= sp_ref.pick(h_full, n_vocab, s, hist, rng2);
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 200; ++i) {
-            int32_t tok = 0;
-            sp_fast.try_pick_from_topk(tk0, n_vocab, s, hist, rng1, tok);
-            sink ^= tok;
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 200; ++i) {
-            sink ^= sp_ref.pick(h_full, n_vocab, s, hist, rng2);
-        }
-        const auto t2 = std::chrono::steady_clock::now();
-        const double fast_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / 200.0;
-        const double ref_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / 200.0;
-        std::printf("\nCPU Sampler (1 row, n_vocab=%d, hist=2048, presence_penalty=0.2): "
-                    "try_pick_from_topk=%.2f us vs full pick=%.2f us (%.1fx faster; sink=%d)\n",
-                    n_vocab, fast_us, ref_us, ref_us / std::max(0.01, fast_us), sink);
-    }
-
-    ck(cudaEventDestroy(ev0), "ev0");
-    ck(cudaEventDestroy(ev1), "ev1");
-    ck(cudaFreeHost(h_out), "h_out");
-    ck(cudaFree(d_out), "d_out");
-    ck(cudaFree(d_part), "d_part");
-    ck(cudaFreeHost(h_full), "h_full");
-    ck(cudaFree(d_logits), "d_logits");
-    ck(cudaStreamDestroy(st), "st");
-}
-
 #endif  // !__HIP_PLATFORM_AMD__ && !STRATA_USE_HIP
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
-    }
-
+int main() {
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
-    (void) bench;
     check(!gpu_topk_enabled(), "HIP stub gpu_topk_enabled() returns false");
     check(gpu_topk_part_bytes(8) == 0, "HIP stub gpu_topk_part_bytes() returns 0");
     check(!gpu_topk_rows(nullptr, 64, 1, nullptr, nullptr, nullptr), "HIP stub gpu_topk_rows() returns false");
@@ -855,7 +708,6 @@ int main(int argc, char** argv) {
     test_gpu_neg_inf_and_nonfinite();
     test_gpu_overflow_detection();
     test_gpu_cuda_graph_parity();
-    if (bench && g_fail == 0) run_bench();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_gpu_topk_test: %d FAILURE(S)\n", g_fail);

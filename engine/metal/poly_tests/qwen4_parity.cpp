@@ -13,7 +13,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -259,27 +258,6 @@ int test_gr(g::Stream s) {
             }
         }
         bad += compare(dmix.read(ref_mix.size()), ref_mix, "q4_gr_gate_mean scalar fallback ne=66");
-    }
-    // Prefill microbenchmark for vectorized q4_gr_gate_mean_quant (512 x 2048 x hc=4 + Q8_1)
-    {
-        const int ne = 2048, hcv = 4, rcnt = 512;
-        auto xn = values(size_t(rcnt) * hcv * ne, 0.8f);
-        auto gate = values(size_t(rcnt) * hcv * ne, 1.2f);
-        const size_t qb = k::native_q8_1_bytes(ne, rcnt);
-        Buffer dxn(xn), dgate(gate), dmix(size_t(rcnt) * ne * 4), dq(qb);
-        for (int it = 0; it < 3; ++it)
-            p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix.as(), dq.ptr, ne, hcv, rcnt, s);
-        ck(g::stream_synchronize(s));
-        const int iters = 20;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < iters; ++it)
-            p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix.as(), dq.ptr, ne, hcv, rcnt, s);
-        ck(g::stream_synchronize(s));
-        const auto t1 = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-        const double bytes = double(size_t(rcnt) * (2 * hcv + 1) * ne * 4 + qb);
-        std::printf("  bench q4_gr_gate_mean_vec4 r=512 ne=2048 hc=4 q8: %.3f ms/call (%.1f GB/s)\n",
-                    ms, bytes / (ms * 1e6));
     }
 
     // 5) q4_shexp_gate_mul (rows=1, 4, 8)
@@ -760,210 +738,6 @@ int test_gr(g::Stream s) {
     return bad;
 }
 
-void bench_gr_decode(g::Stream s) {
-    const int ne = 2048, hc = 4, hc_dim = ne * hc, lr = 256, n_out = lr + hc;
-    const int n_calls = 80; // exact Qwen4 calls/token (40 layers x 2 sub-layers)
-    const int rounds = 5;
-    const int reps_per_round = 16; // >= 25 ms/round so M4 GPU stays at peak clock
-
-    auto bench_graph = [&](const char* label, double bytes_per_call, auto&& emit_one) {
-        // Warmup once outside capture so pipeline is compiled
-        emit_one(0);
-        ck(g::stream_synchronize(s));
-
-        g::Graph gr = nullptr;
-        g::GraphExec gx = nullptr;
-        ck(g::begin_capture(s));
-        for (int i = 0; i < n_calls; ++i) emit_one(i);
-        ck(g::end_capture(s, &gr));
-        ck(g::graph_instantiate(&gx, gr));
-
-        // Warmup graph
-        ck(g::graph_launch(gx, s));
-        ck(g::stream_synchronize(s));
-
-        double best_us = 1e30;
-        for (int rd = 0; rd < rounds; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < reps_per_round; ++r) ck(g::graph_launch(gx, s));
-            ck(g::stream_synchronize(s));
-            const auto t1 = std::chrono::steady_clock::now();
-            const double us_per_call =
-                std::chrono::duration<double, std::micro>(t1 - t0).count() / double(reps_per_round * n_calls);
-            best_us = std::min(best_us, us_per_call);
-        }
-        ck(g::graph_exec_destroy(gx));
-        ck(g::graph_destroy(gr));
-        const double ms_per_tok = (best_us * double(n_calls)) / 1000.0;
-        const double gbps = bytes_per_call / (best_us * 1e3);
-        std::printf("  bench %-40s: %6.2f us/call | %5.2f ms/80 | %6.2f GB/s\n",
-                    label, best_us, ms_per_tok, gbps);
-    };
-
-    // 1) q4_gr_norm_quant (WRITE_PREV=0) & q4_gr_write_norm_quant (WRITE_PREV=1), QUANT=1
-    for (int rcnt : {1, 2}) {
-        const int w_copies = 80; // 80 * 32 KiB = 2.56 MiB (exact 40-layer x 2 footprint)
-        auto r = values(size_t(rcnt) * hc_dim, 0.8f);
-        auto bo = values(size_t(rcnt) * ne, 0.5f);
-        auto inj = values(size_t(rcnt) * hc, 0.4f);
-        auto wn1 = values(size_t(hc_dim), 0.2f);
-        for (auto& v : wn1) v += 1.0f;
-        Buffer dr(r), dbo(bo), dinj(inj), dxn(size_t(rcnt) * hc_dim * 4);
-        const size_t xq_b = k::native_q8_1_bytes(ne, rcnt * hc);
-        Buffer dxq(xq_b);
-        Buffer dwn(size_t(w_copies) * hc_dim * 4);
-        for (int c = 0; c < w_copies; ++c)
-            ck(g::memcpy_sync(static_cast<uint8_t*>(dwn.ptr) + size_t(c) * hc_dim * 4,
-                              wn1.data(), size_t(hc_dim) * 4, g::kHostToDevice));
-        char lbl[96];
-        const double bytes0 = double(2ULL * size_t(rcnt) * hc_dim * 4 + size_t(hc_dim) * 4 + xq_b);
-        std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_0_1 r=%d", rcnt);
-        bench_graph(lbl, bytes0, [&](int i) {
-            const float* wnp = dwn.as() + size_t(i % w_copies) * hc_dim;
-            p::q4_gr_norm_quant(dr.as(), wnp, dxn.as(), dxq.ptr, ne, hc, rcnt, 1e-6f, s);
-        });
-        const double bytes1 = double(3ULL * size_t(rcnt) * hc_dim * 4 + size_t(rcnt) * ne * 4 + size_t(hc_dim) * 4 + xq_b);
-        std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_1_1 r=%d", rcnt);
-        bench_graph(lbl, bytes1, [&](int i) {
-            const float* wnp = dwn.as() + size_t(i % w_copies) * hc_dim;
-            p::q4_gr_write_norm_quant(dr.as(), dbo.as(), dinj.as(), wnp, dxn.as(), dxq.ptr, ne, hc, rcnt, 1e-6f, s);
-        });
-    }
-
-    // 2) q4_gr_down_silu_quant (Q8_0, Q6_K, Q4_K; rows=1, 2; with and without lo_xq)
-    for (int wt : {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q6_K), int(GGML_TYPE_Q4_K)}) {
-        const auto gt = ggml_type(wt);
-        ggml_quantize_init(gt);
-        const size_t wb = k::native_mmvq_weight_bytes(wt, hc_dim, n_out);
-        const int copies = std::max(1, int((15ULL << 20) / wb)); // ~15 MiB total (< 20 MiB VRAM, busts 8 MiB SLC)
-        auto wf = values(size_t(n_out) * hc_dim, 0.5f);
-        std::vector<float> imp(hc_dim, 1.0f);
-        std::vector<uint8_t> packed(wb);
-        ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, n_out, hc_dim, imp.data());
-        Buffer dw(wb * size_t(copies));
-        for (int c = 0; c < copies; ++c)
-            ck(g::memcpy_sync(static_cast<uint8_t*>(dw.ptr) + size_t(c) * wb, packed.data(), wb, g::kHostToDevice));
-        Buffer dcnt(16 * sizeof(uint32_t));
-        ck(g::memset_async(dcnt.ptr, 0, 16 * sizeof(uint32_t), s));
-
-        for (int rcnt : {1, 2}) {
-            auto xn = values(size_t(rcnt) * hc_dim, 0.6f);
-            const size_t xn_qb = k::native_q8_1_bytes(hc_dim, rcnt);
-            const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
-            Buffer dxn(xn), dxnq(xn_qb), dlo(size_t(rcnt) * lr * 4), dinj(size_t(rcnt) * hc * 4), dloq(lo_qb);
-            k::native_quantize_q8_1(dxn.as(), dxnq.ptr, hc_dim, rcnt, s);
-            ck(g::stream_synchronize(s));
-
-            for (bool do_q : {false, true}) {
-                char lbl[96];
-                std::snprintf(lbl, sizeof(lbl), "q4_gr_down %s r=%d q=%d", ggml_type_name(gt), rcnt, int(do_q));
-                const double bytes = double(wb + xn_qb + size_t(rcnt) * (lr + hc) * 4 + (do_q ? lo_qb : 0));
-                bench_graph(lbl, bytes, [&](int i) {
-                    const void* wp = static_cast<const uint8_t*>(dw.ptr) + size_t(i % copies) * wb;
-                    p::q4_gr_down_silu_quant(wt, wp, dxnq.ptr, nullptr, dlo.as(),
-                                             do_q ? dloq.ptr : nullptr, dinj.as(),
-                                             do_q ? dcnt.as<unsigned>() : nullptr,
-                                             hc_dim, lr, hc, true, rcnt, s);
-                });
-            }
-        }
-    }
-
-    // 3) q4_gr_up_gate_mean_quant (Q6_K, Q4_K, Q8_0; rows=1, 2; QUANT=1)
-    for (int wt : {int(GGML_TYPE_Q6_K), int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q8_0)}) {
-        const auto gt = ggml_type(wt);
-        ggml_quantize_init(gt);
-        const size_t wb = k::native_mmvq_weight_bytes(wt, lr, hc_dim);
-        const int copies = std::max(1, int((15ULL << 20) / wb)); // ~15 MiB total (< 20 MiB VRAM)
-        auto wf = values(size_t(hc_dim) * lr, 0.6f);
-        std::vector<float> imp(lr, 1.0f);
-        std::vector<uint8_t> packed(wb);
-        ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, hc_dim, lr, imp.data());
-        Buffer dw(wb * size_t(copies));
-        for (int c = 0; c < copies; ++c)
-            ck(g::memcpy_sync(static_cast<uint8_t*>(dw.ptr) + size_t(c) * wb, packed.data(), wb, g::kHostToDevice));
-
-        for (int rcnt : {1, 2}) {
-            auto lo = values(size_t(rcnt) * lr, 0.8f);
-            auto xn = values(size_t(rcnt) * hc_dim, 0.7f);
-            const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
-            const size_t out_qb = k::native_q8_1_bytes(ne, rcnt);
-            Buffer dlo(lo), dloq(lo_qb), dxn(xn), dout(size_t(rcnt) * ne * 4), doutq(out_qb);
-            k::native_quantize_q8_1(dlo.as(), dloq.ptr, lr, rcnt, s);
-            ck(g::stream_synchronize(s));
-
-            char lbl[96];
-            std::snprintf(lbl, sizeof(lbl), "q4_gr_up %s r=%d f32_lo", ggml_type_name(gt), rcnt);
-            const double bytes_f32 = double(wb + size_t(rcnt) * lr * 4 + size_t(rcnt) * (hc_dim + ne) * 4 + out_qb);
-            bench_graph(lbl, bytes_f32, [&](int i) {
-                const void* wp = static_cast<const uint8_t*>(dw.ptr) + size_t(i % copies) * wb;
-                p::q4_gr_up_gate_mean_quant(wt, wp, nullptr, dlo.as(), dxn.as(), dout.as(), doutq.ptr, nullptr,
-                                            ne, hc, lr, rcnt, s);
-            });
-            std::snprintf(lbl, sizeof(lbl), "q4_gr_up %s r=%d q8_lo", ggml_type_name(gt), rcnt);
-            const double bytes = double(wb + lo_qb + size_t(rcnt) * (hc_dim + ne) * 4 + out_qb);
-            bench_graph(lbl, bytes, [&](int i) {
-                const void* wp = static_cast<const uint8_t*>(dw.ptr) + size_t(i % copies) * wb;
-                p::q4_gr_up_gate_mean_quant(wp, wt, dloq.ptr, dxn.as(), dout.as(), doutq.ptr,
-                                            ne, hc, lr, rcnt, s);
-            });
-        }
-    }
-
-    // 4) Full 3-stage Qwen4 GR chain (write_norm -> down Q8_0 f32-lo -> up Q6_K f32-lo), 80 calls/tok (< 18 MiB VRAM)
-    {
-        const int wt_d = int(GGML_TYPE_Q8_0), wt_u = int(GGML_TYPE_Q6_K);
-        ggml_quantize_init(ggml_type(wt_d));
-        ggml_quantize_init(ggml_type(wt_u));
-        const size_t wdb = k::native_mmvq_weight_bytes(wt_d, hc_dim, n_out);
-        const size_t wub = k::native_mmvq_weight_bytes(wt_u, lr, hc_dim);
-        const int copies = 4; // 4 * (2.16 + 1.64) = 15.2 MiB (< 20 MiB VRAM, busts 8 MiB SLC)
-        auto wdf = values(size_t(n_out) * hc_dim, 0.4f);
-        auto wuf = values(size_t(hc_dim) * lr, 0.5f);
-        std::vector<float> imp_d(hc_dim, 1.0f), imp_u(lr, 1.0f);
-        std::vector<uint8_t> pkd(wdb), pku(wub);
-        ggml_quantize_chunk(ggml_type(wt_d), wdf.data(), pkd.data(), 0, n_out, hc_dim, imp_d.data());
-        ggml_quantize_chunk(ggml_type(wt_u), wuf.data(), pku.data(), 0, hc_dim, lr, imp_u.data());
-        Buffer dwd(wdb * copies), dwu(wub * copies);
-        for (int c = 0; c < copies; ++c) {
-            ck(g::memcpy_sync(static_cast<uint8_t*>(dwd.ptr) + size_t(c) * wdb, pkd.data(), wdb, g::kHostToDevice));
-            ck(g::memcpy_sync(static_cast<uint8_t*>(dwu.ptr) + size_t(c) * wub, pku.data(), wub, g::kHostToDevice));
-        }
-        auto wn1 = values(hc_dim, 0.2f);
-        for (auto& v : wn1) v += 1.0f;
-        Buffer dwn(size_t(copies) * hc_dim * 4);
-        for (int c = 0; c < copies; ++c)
-            ck(g::memcpy_sync(static_cast<uint8_t*>(dwn.ptr) + size_t(c) * hc_dim * 4,
-                              wn1.data(), size_t(hc_dim) * 4, g::kHostToDevice));
-
-        for (int rcnt : {1, 2}) {
-            auto r = values(size_t(rcnt) * hc_dim, 0.7f);
-            auto bo = values(size_t(rcnt) * ne, 0.5f);
-            auto pinj = values(size_t(rcnt) * hc, 0.4f);
-            const size_t xn_qb = k::native_q8_1_bytes(hc_dim, rcnt);
-            const size_t out_qb = k::native_q8_1_bytes(ne, rcnt);
-            Buffer dr(r), dbo(bo), dpinj(pinj), dxn(size_t(rcnt) * hc_dim * 4), dxnq(xn_qb);
-            Buffer dlo(size_t(rcnt) * lr * 4), dinj(size_t(rcnt) * hc * 4);
-            Buffer dout(size_t(rcnt) * ne * 4), doutq(out_qb);
-            char lbl[96];
-            std::snprintf(lbl, sizeof(lbl), "q4_gr FULL chain Q8+Q6 r=%d", rcnt);
-            const double bytes = double(wdb + wub + size_t(hc_dim) * 4 +
-                                        size_t(rcnt) * (4 * hc_dim + 2 * ne + lr + hc) * 4 + xn_qb + out_qb);
-            bench_graph(lbl, bytes, [&](int i) {
-                const int idx = i % copies;
-                const float* wnp = dwn.as() + size_t(idx) * hc_dim;
-                const void* wdp = static_cast<const uint8_t*>(dwd.ptr) + size_t(idx) * wdb;
-                const void* wup = static_cast<const uint8_t*>(dwu.ptr) + size_t(idx) * wub;
-                p::q4_gr_write_norm_quant(dr.as(), dbo.as(), dpinj.as(), wnp, dxn.as(), dxnq.ptr, ne, hc, rcnt, 1e-6f, s);
-                p::q4_gr_down_silu_quant(wt_d, wdp, dxnq.ptr, nullptr, dlo.as(), nullptr, dinj.as(), nullptr,
-                                         hc_dim, lr, hc, true, rcnt, s);
-                p::q4_gr_up_gate_mean_quant(wt_u, wup, nullptr, dlo.as(), dxn.as(), dout.as(), doutq.ptr, nullptr,
-                                            ne, hc, lr, rcnt, s);
-            });
-        }
-    }
-}
-
 int test_ple(g::Stream s) {
     int bad = 0;
     const int n_embd = 128, hc = 4, channels = n_embd * hc, conv_k = 4, dil = 3, hlen = (conv_k - 1) * dil;
@@ -1167,7 +941,7 @@ int test_qsa(g::Stream s) {
     }
 
     // 2b) q4_qsa_score_batch_mma vs CPU reference across n={1,4,17,64}, max_blocks={16,100,1027}, pos={0,512,4096}
-    //     + NaN-poisoned future pool slots, non-packed score_stride, top-K match, scalar fallback, and timing bench
+    //     + NaN-poisoned future pool slots, non-packed score_stride, top-K match, and scalar fallback
     {
         const bool prev_opt = g::metal::optimize();
         struct ScoreCase {
@@ -1317,33 +1091,6 @@ int test_qsa(g::Stream s) {
             std::printf("q4_qsa_score_batch_mma top-K exact match: %d mismatches\n", topk_mma_bad);
             bad += topk_mma_bad;
         }
-
-        // Microbenchmark: 4K prefill tile (rows=512, max_blocks=1024, pos=3584, idx_heads=4, idx_dim=128)
-        {
-            const int rows = 512, max_blocks = 1024;
-            const int64_t pos = 3584;
-            auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.5f);
-            auto pool = values(size_t(max_blocks) * idx_dim, 0.5f);
-            Buffer diq(iq), dpool(pool), dscore(size_t(rows) * max_blocks * 4);
-            for (bool opt_mode : {false, true}) {
-                g::metal::set_optimize(opt_mode);
-                for (int it = 0; it < 3; ++it)
-                    p::q4_qsa_score(diq.as(), dpool.as(), dscore.as(), max_blocks, max_blocks,
-                                    idx_heads, idx_dim, idx_block, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const int iters = 10;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < iters; ++it)
-                    p::q4_qsa_score(diq.as(), dpool.as(), dscore.as(), max_blocks, max_blocks,
-                                    idx_heads, idx_dim, idx_block, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const auto t1 = std::chrono::steady_clock::now();
-                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-                const double flops = 2.0 * double(rows) * double(max_blocks) * double(idx_heads) * double(idx_dim);
-                std::printf("  bench q4_qsa_score %s r=512 b=1024: %.3f ms/call (%.3f TFLOP/s)\n",
-                            opt_mode ? "mma   " : "scalar", ms, (flops / (ms * 1e-3)) / 1e12);
-            }
-        }
         g::metal::set_optimize(prev_opt);
     }
 
@@ -1454,17 +1201,16 @@ int test_qsa(g::Stream s) {
             int n_ids;      // fixed n_ids, or -1 for mixed {0, 17, 64, 512}
             int ring;       // 0 or > 0
             bool strided;   // test non-default Q8 row stride
-            bool bench;     // run timing microbenchmark
         };
         const BatchCase cases[] = {
-            {"r1_G8_n0",        1,   8, 2, 256, 128,  64,    0,   0, false, false},
-            {"r1_G4_n17",       1,   4, 2, 256, 128,  64,   17,   0, false, false},
-            {"r1_G8_n64",       1,   8, 2, 256, 128,  64,   64,   0, false, false},
-            {"r64_G4_n512_rng", 64,  4, 2, 256, 257, 512,   -1, 257, false, false},
-            {"r64_G8_n2048",    64,  8, 2, 256, 2200, 2048, 2048, 0, false, false},
-            {"r512_G8_n2048",   512, 8, 2, 256, 2200, 2048, 2048, 0, false, true},
-            {"r20_G8_d128_fb",  20,  8, 2, 128, 160, 128,   80,   0, false, false},
-            {"r20_G8_strided",  20,  8, 2, 256, 160, 128,   97,   0, true,  false},
+            {"r1_G8_n0",        1,   8, 2, 256, 128,  64,    0,   0, false},
+            {"r1_G4_n17",       1,   4, 2, 256, 128,  64,   17,   0, false},
+            {"r1_G8_n64",       1,   8, 2, 256, 128,  64,   64,   0, false},
+            {"r64_G4_n512_rng", 64,  4, 2, 256, 257, 512,   -1, 257, false},
+            {"r64_G8_n2048",    64,  8, 2, 256, 2200, 2048, 2048, 0, false},
+            {"r512_G8_n2048",   512, 8, 2, 256, 2200, 2048, 2048, 0, false},
+            {"r20_G8_d128_fb",  20,  8, 2, 128, 160, 128,   80,   0, false},
+            {"r20_G8_strided",  20,  8, 2, 256, 160, 128,   97,   0, true},
         };
         for (const auto& tc : cases) {
             for (int use_q8 : {0, 1}) {
@@ -1631,28 +1377,6 @@ int test_qsa(g::Stream s) {
                 std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_batch %s %s", use_q8 ? "q8" : "f16", tc.name);
                 const float tol = (dim == 256 && tc.G <= 8) ? 2e-4f : 1e-4f;
                 bad += compare(got_sub, ref_sub, lbl, tol);
-
-                if (tc.bench) {
-                    const int warmup = 3, iters = 10;
-                    for (int it = 0; it < warmup; ++it) {
-                        p::q4_qsa_attend(dq.as(), use_q8 ? nullptr : dk16.as<uint16_t>(), use_q8 ? nullptr : dv16.as<uint16_t>(),
-                                         kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(), dout.as(),
-                                         nullptr, 0, dim, n_head, n_kv, rows, scale, tc.ring, s);
-                    }
-                    ck(g::stream_synchronize(s));
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int it = 0; it < iters; ++it) {
-                        p::q4_qsa_attend(dq.as(), use_q8 ? nullptr : dk16.as<uint16_t>(), use_q8 ? nullptr : dv16.as<uint16_t>(),
-                                         kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(), dout.as(),
-                                         nullptr, 0, dim, n_head, n_kv, rows, scale, tc.ring, s);
-                    }
-                    ck(g::stream_synchronize(s));
-                    const auto t1 = std::chrono::steady_clock::now();
-                    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-                    const double flops = 4.0 * double(rows) * double(n_head) * double(tc.n_ids) * double(dim);
-                    const double tflops = (flops / (ms * 1e-3)) / 1e12;
-                    std::printf("  bench %s: %.3f ms/call (%.2f TFLOP/s)\n", lbl, ms, tflops);
-                }
             }
         }
     }
@@ -1693,7 +1417,7 @@ int test_mtp_split_and_gdn(g::Stream s) {
         bad += compare(dout.read(ref.size()), ref, "q4_mtp_eh_concat");
     }
 
-    // 2) q4_split_2d (scalar non-multiple-of-4 fallback + vec4 bit-exact parity + prefill microbench)
+    // 2) q4_split_2d (scalar non-multiple-of-4 fallback + vec4 bit-exact parity)
     {
         struct SplitCase {
             const char* name;
@@ -1727,23 +1451,6 @@ int test_mtp_split_and_gdn(g::Stream s) {
             const int eq_b = (std::memcmp(gb.data(), rb.data(), rb.size() * 4) == 0) ? 0 : 1;
             std::printf("q4_split_2d %s: bit-exact A=%s B=%s\n", tc.name, eq_a ? "FAIL" : "OK", eq_b ? "FAIL" : "OK");
             bad += eq_a + eq_b;
-        }
-        // Microbenchmark: 512 x (8192 + 4096) GDN qkv_gate split
-        {
-            const int na = 8192, nb = 4096, rows = 512;
-            auto in = values(size_t(rows) * (na + nb), 1.0f);
-            Buffer din(in), da(size_t(rows) * na * 4), db(size_t(rows) * nb * 4);
-            for (int it = 0; it < 3; ++it) p::q4_split_2d(din.as(), da.as(), db.as(), na, nb, rows, s);
-            ck(g::stream_synchronize(s));
-            const int iters = 20;
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < iters; ++it) p::q4_split_2d(din.as(), da.as(), db.as(), na, nb, rows, s);
-            ck(g::stream_synchronize(s));
-            const auto t1 = std::chrono::steady_clock::now();
-            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-            const double bytes = 2.0 * 4.0 * double(rows) * double(na + nb);
-            std::printf("  bench q4_split_2d_vec4 r=512 na=8192 nb=4096: %.3f ms/call (%.1f GB/s)\n",
-                        ms, bytes / (ms * 1e6));
         }
     }
 
@@ -2244,48 +1951,6 @@ int test_gdn_wy_mpp_parity(g::Stream s) {
         bad += compare(dst1.read(state_n), dst0.read(state_n), lbl, 1e-3f);
     }
 
-    // Microbenchmark: rows=4096, dim=128, keys=16, heads=32 (1 Qwen4 GDN prefill layer).
-    {
-        const int rows = 4096;
-        const size_t qkv_n = size_t(rows) * size_t(2 * keys + heads) * size_t(dim);
-        const size_t gate_n = size_t(rows) * size_t(heads);
-        const size_t state_n = size_t(heads) * size_t(dim) * size_t(dim);
-        const size_t out_n = size_t(rows) * size_t(heads) * size_t(dim);
-        auto qkv = values(qkv_n, 0.8f);
-        auto alpha = values(gate_n, 1.0f);
-        auto beta = values(gate_n, 1.0f);
-        auto dt = values(heads, 0.5f);
-        auto a = values(heads, 0.3f);
-        for (float& v : a) v = -0.05f - std::fabs(v);
-        auto state0 = values(state_n, 0.2f);
-        auto z = values(out_n, 0.7f);
-        auto norm = values(dim, 0.2f);
-        for (float& v : norm) v += 1.0f;
-
-        Buffer dqkv(qkv), da(alpha), db(beta), ddt(dt), da_w(a), dst(state0), dz(z), dnorm(norm), dout(out_n * 4);
-        const double gflop = 6.0 * double(rows) * double(heads) * double(dim) * double(dim) * 1e-9;
-
-        for (int mode = 0; mode < 2; ++mode) {
-            setenv("STRATA_METAL_GDN_MPP", mode ? "1" : "0", 1);
-            for (int it = 0; it < 2; ++it) {
-                p::gdn_step_sigmoid(dqkv.as(), da.as(), db.as(), ddt.as(), da_w.as(), dst.as(),
-                                    dz.as(), dnorm.as(), dout.as(), dim, heads, keys, rows, eps, s);
-            }
-            ck(g::stream_synchronize(s));
-            const int iters = 10;
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < iters; ++it) {
-                p::gdn_step_sigmoid(dqkv.as(), da.as(), db.as(), ddt.as(), da_w.as(), dst.as(),
-                                    dz.as(), dnorm.as(), dout.as(), dim, heads, keys, rows, eps, s);
-            }
-            ck(g::stream_synchronize(s));
-            const auto t1 = std::chrono::steady_clock::now();
-            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-            std::printf("  bench gdn_step_sigmoid rows=4096 (%s): %.3f ms/layer (%.2f TFLOP/s)\n",
-                        mode ? "WY-MPP" : "scan_tb8", ms, gflop / ms);
-        }
-    }
-
     unsetenv("STRATA_METAL_GDN_MPP");
     g::metal::set_optimize(prev_opt);
     return bad;
@@ -2324,33 +1989,9 @@ int test_qsa_union_mpp_parity(g::Stream s) {
             std::snprintf(lbl, sizeof(lbl), "q4_qsa_score_mpp(at!=null) r=%d", rows);
             bad += compare(g1, g0, lbl, 2e-2f);
         }
-        // Microbench rows=15 (DF2 RO verify at 64K, at!=null) & rows=512 (prefill at 64K)
-        for (int rows : {15, 512}) {
-            auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.5f);
-            Buffer diq(iq), dsc(size_t(rows) * max_blocks * 4);
-            const long long* at_p = (rows <= 16) ? dat.as<long long>() : nullptr;
-            for (int mode : {0, 1}) {
-                setenv("STRATA_METAL_QSA_MPP", mode ? "1" : "0", 1);
-                for (int it = 0; it < 3; ++it)
-                    p::q4_qsa_score(diq.as(), dpool.as(), dsc.as(), max_blocks, max_blocks,
-                                    idx_heads, idx_dim, idx_block, pos, rows, s, at_p);
-                ck(g::stream_synchronize(s));
-                const int iters = 20;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < iters; ++it)
-                    p::q4_qsa_score(diq.as(), dpool.as(), dsc.as(), max_blocks, max_blocks,
-                                    idx_heads, idx_dim, idx_block, pos, rows, s, at_p);
-                ck(g::stream_synchronize(s));
-                const auto t1 = std::chrono::steady_clock::now();
-                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-                const double flops = 2.0 * double(rows) * double(max_blocks) * double(idx_heads) * double(idx_dim);
-                std::printf("  bench q4_qsa_score r=%d b=%d (%s): %.3f ms (%.2f TFLOP/s)\n",
-                            rows, max_blocks, mode ? "MPP   " : "legacy", ms, (flops / (ms * 1e-3)) / 1e12);
-            }
-        }
     }
 
-    // 2) q4_qsa_attend Union-Block MPP parity & bench with realistic 64-token sorted blocks + boundary-crossing tails!
+    // 2) q4_qsa_attend Union-Block MPP parity with realistic 64-token sorted blocks + boundary-crossing tails!
     {
         const int dim = 256, n_head = 16, n_kv = 2, idx_block = 64, top_blocks = 32;
         const int n_cache = 4096;  // 64 blocks
@@ -2454,48 +2095,6 @@ int test_qsa_union_mpp_parity(g::Stream s) {
             }
         }
 
-        // Microbench realistic Q8_0 union-block attention: r=15 (DF2 B=8->15) & r=512 (Prefill)
-        for (int rows : {15, 512}) {
-            std::vector<int32_t> h_ids(size_t(rows) * sel_cap, 0), h_cnt(rows, 0);
-            for (int r = 0; r < rows; ++r) {
-                std::vector<int> blks;
-                for (int b = 0; b < 29; ++b) blks.push_back(b * 2);
-                for (int k0 = 0; k0 < 3; ++k0) blks.push_back(1 + (((r >> 2) + k0 * 3 + (r & 3)) % 28) * 2);
-                std::sort(blks.begin(), blks.end());
-                blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
-                while ((int) blks.size() < top_blocks) blks.push_back(blks.back() + 1);
-                int w = 0;
-                for (int b : blks) for (int c = 0; c < 64; ++c) h_ids[size_t(r) * sel_cap + w++] = b * 64 + c;
-                h_cnt[r] = w;
-            }
-            auto q = values(size_t(rows) * n_head * dim, 0.4f);
-            Buffer dq(q), dids(h_ids.size() * 4), dcnt(rows * 4), dout(size_t(rows) * n_head * dim * 4);
-            dids.put(h_ids.data(), h_ids.size() * 4);
-            dcnt.put(h_cnt.data(), h_cnt.size() * 4);
-            const size_t part_floats = size_t(16) * n_head * ((sel_cap + 63) / 64) * (dim + 2);
-            Buffer dpart(part_floats * 4);
-            p::Kvq8 kq{dkc.as<int8_t>(), dks.as<uint16_t>()}, vq{dvc.as<int8_t>(), dvs.as<uint16_t>()};
-            for (int mode : {0, 1}) {
-                setenv("STRATA_METAL_QSA_MPP", mode ? "1" : "0", 1);
-                for (int it = 0; it < 2; ++it)
-                    p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap,
-                                     dcnt.as<int32_t>(), dout.as(), dpart.as(), part_floats,
-                                     dim, n_head, n_kv, rows, scale, 0, s);
-                ck(g::stream_synchronize(s));
-                const int iters = (rows <= 16) ? 20 : 10;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < iters; ++it)
-                    p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap,
-                                     dcnt.as<int32_t>(), dout.as(), dpart.as(), part_floats,
-                                     dim, n_head, n_kv, rows, scale, 0, s);
-                ck(g::stream_synchronize(s));
-                const auto t1 = std::chrono::steady_clock::now();
-                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-                const double flops = 4.0 * double(rows) * double(n_head) * double(top_blocks * 64) * double(dim);
-                std::printf("  bench q4_qsa_attend_q8 r=%d n=2048 (%s): %.3f ms (%.2f TFLOP/s)\n",
-                            rows, mode ? "Union-MPP" : "legacy   ", ms, (flops / (ms * 1e-3)) / 1e12);
-            }
-        }
         // 3) Verify coalesced float4 + s_cand + single-pass q4_qsa_topk at 64K (nv=16384 & non-mul4 nv=16387, with ties!)
         {
             const int top_b = 512, blk = 4, sc_cap = top_b * blk + blk;
@@ -3877,7 +3476,7 @@ int test_qsa_prefill_mpp_and_topk2pass(g::Stream s) {
     std::mt19937 rng(202612);
 
     // 1) q4_qsa_score_mpp_64x64_f16k: parity vs legacy across rows={32,64,512}, max_blocks={64,1027,16384},
-    //    at==nullptr and at!=nullptr (including NaN-poisoned future blocks & non-packed score_stride) + 64K bench.
+    //    at==nullptr and at!=nullptr (including NaN-poisoned future blocks & non-packed score_stride).
     {
         const int idx_dim = 128, idx_heads = 16, idx_block = 4;
         struct ScorePrefillCase {
@@ -3949,38 +3548,11 @@ int test_qsa_prefill_mpp_and_topk2pass(g::Stream s) {
             std::printf("q4_qsa_score_mpp_64x64_f16k %s: %d mismatches, max_abs_err=%g\n", tc.name, mm, max_err);
             bad += mm;
         }
-
-        // 64K bench: rows=512, max_blocks=16384, idx_heads=16, idx_dim=128
-        {
-            const int rows = 512, max_blocks = 16384;
-            const int64_t pos = 65024;
-            auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.5f);
-            auto pool = values(size_t(max_blocks) * idx_dim, 0.5f);
-            Buffer diq(iq), dpool(pool), dsc(size_t(rows) * max_blocks * 4);
-            for (int mode : {0, 1}) {
-                setenv("STRATA_METAL_QSA_MPP", mode ? "1" : "0", 1);
-                for (int it = 0; it < 2; ++it)
-                    p::q4_qsa_score(diq.as(), dpool.as(), dsc.as(), max_blocks, max_blocks,
-                                    idx_heads, idx_dim, idx_block, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const int iters = 10;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < iters; ++it)
-                    p::q4_qsa_score(diq.as(), dpool.as(), dsc.as(), max_blocks, max_blocks,
-                                    idx_heads, idx_dim, idx_block, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const auto t1 = std::chrono::steady_clock::now();
-                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-                const double flops = 2.0 * double(rows) * double(max_blocks) * double(idx_heads) * double(idx_dim);
-                std::printf("  bench q4_qsa_score_64k r=%d b=%d (%s): %.3f ms (%.2f TFLOP/s)\n",
-                            rows, max_blocks, mode ? "MPP-64x64-f16k" : "legacy        ", ms, (flops / (ms * 1e-3)) / 1e12);
-            }
-        }
     }
 
     // 2) q4_qsa_topk_large_2pass: bit-exact (0 mismatches) parity vs q4_qsa_topk_kernel across nv={4097,8192,16384,16387},
     //    mul4 & non-mul4 score_stride, heavy ties at 512th threshold, pathological all-equal fallback (bkt_cnt > 2048),
-    //    NaN/-INF/+0/-0, at!=nullptr, Metal Graph capture + 2 replays, and 64K prefill bench (rows=512, nv=16384).
+    //    NaN/-INF/+0/-0, at!=nullptr, and Metal Graph capture + 2 replays.
     {
         struct Topk2PassCase {
             const char* name;
@@ -4155,33 +3727,6 @@ int test_qsa_prefill_mpp_and_topk2pass(g::Stream s) {
             std::printf("q4_qsa_topk_large_2pass graph stride=%d (2 replays): %d mismatches\n", stride, gmm);
             bad += gmm;
         }
-
-        // 64K prefill bench: rows=512, nv=16384 (legacy q4_qsa_topk_kernel vs q4_qsa_topk_large_2pass)
-        {
-            const int rows = 512, nv = 16384, top_b = 512, blk = 4, sel_cap = top_b * blk + blk;
-            const int64_t pos = int64_t(nv) * blk - rows;
-            std::vector<float> h_sc(size_t(rows) * nv);
-            for (float& v : h_sc) v = dist(rng);
-            Buffer dsc(h_sc), dids(size_t(rows) * sel_cap * 4), dcnt(size_t(rows) * 4);
-            for (bool opt_mode : {false, true}) {
-                g::metal::set_optimize(opt_mode);
-                for (int it = 0; it < 2; ++it)
-                    p::q4_qsa_topk(dsc.as(), nv, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
-                                   top_b, blk, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const int iters = 10;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < iters; ++it)
-                    p::q4_qsa_topk(dsc.as(), nv, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
-                                   top_b, blk, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const auto t1 = std::chrono::steady_clock::now();
-                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-                const double gb_s = double(size_t(rows) * nv * 4) / (ms * 1e6);
-                std::printf("  bench q4_qsa_topk_64k r=%d nv=%d (%s): %.3f ms (%.1f GB/s eff)\n",
-                            rows, nv, opt_mode ? "large_2pass" : "legacy_4p  ", ms, gb_s);
-            }
-        }
     }
 
     unsetenv("STRATA_METAL_QSA_MPP");
@@ -4313,7 +3858,7 @@ int test_gr_up_mean_mpp(g::Stream s) {
     }
 
     if (p::metal_detail::mm_backend() != p::metal_detail::MmBackend::Metal4Mpp) {
-        std::printf("SKIP gr_up_mean_mpp parity/bench (requires Metal 4 MPP backend, current=%s)\n",
+        std::printf("SKIP gr_up_mean_mpp parity (requires Metal 4 MPP backend, current=%s)\n",
                     p::metal_detail::mm_backend_name());
         p::metal_detail::set_hw_topo_override_for_test(nullptr);
         restore_env();
@@ -4462,61 +4007,6 @@ int test_gr_up_mean_mpp(g::Stream s) {
                     std::printf("gr_up_mean_mpp layer_dq_cache: active=%d misses=%llu hits=%llu OK\n",
                                 int(st.active), (unsigned long long) st.misses, (unsigned long long) st.hits);
                 }
-            }
-        }
-
-        // 4) Prefill microbenchmark: rows=512 & 1024, n_embd=2048, BF16 & Q8_0 (unfused vs fused 64x64_sg8)
-        {
-            PackedW pw_bf16 = pack_weights(int(GGML_TYPE_BF16), w_base);
-            PackedW pw_q8 = pack_weights(int(GGML_TYPE_Q8_0), w_base);
-            Buffer d_wbf(pw_bf16.bytes.size()), d_wq8(pw_q8.bytes.size());
-            d_wbf.put(pw_bf16.bytes.data(), pw_bf16.bytes.size());
-            d_wq8.put(pw_q8.bytes.data(), pw_q8.bytes.size());
-
-            const int warmup = 3, iters = 20;
-            for (int wt : {int(GGML_TYPE_BF16), int(GGML_TYPE_Q8_0)}) {
-                const bool is_bf16 = (wt == int(GGML_TYPE_BF16));
-                const void* dw = is_bf16 ? d_wbf.ptr : d_wq8.ptr;
-                const char* tname = is_bf16 ? "BF16" : "Q8_0";
-                p::dq_cache_begin_layer(s);
-                for (int rows : {512, 1024}) {
-                    auto run_unfused = [&]() {
-                        if (is_bf16) {
-                            p::metal_detail::to_half(d_lo.as(), d_lo_h.ptr, hc_lr, hc_lr, rows, s);
-                            p::metal_detail::mm_gemm_ex(d_lo_h.ptr, dw, d_gate_ref.as(), rows, n_out, hc_lr,
-                                                        p::metal_detail::GemmPrec::F16_BF16, s);
-                        } else {
-                            p::Mmq::quantize(d_lo.as(), nullptr, d_lo_q.ptr, wt, hc_lr, hc_lr, rows, s);
-                            mmq.mul(dw, wt, n_out, hc_lr, 0, 1, d_lo_q.ptr, nullptr, nullptr, rows, rows,
-                                    d_gate_ref.as(), n_out, s);
-                        }
-                        p::q4_gr_gate_mean_r(d_r.as(), d_inv.as(), d_wn.as(), d_gate_ref.as(), d_out_ref.as(),
-                                             nullptr, n_embd, hc, rows, s);
-                    };
-                    auto run_fused = [&]() {
-                        p::q4_gr_up_mean_mpp_try(wt, dw, d_lo.as(), d_r.as(), d_inv.as(), d_wn.as(),
-                                                 d_out_got.as(), n_embd, hc, hc_lr, rows, s);
-                    };
-                    for (int i = 0; i < warmup; ++i) run_unfused();
-                    ck(g::stream_synchronize(s));
-                    const auto u0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < iters; ++i) run_unfused();
-                    ck(g::stream_synchronize(s));
-                    const auto u1 = std::chrono::steady_clock::now();
-                    const double ms_unfused = std::chrono::duration<double, std::milli>(u1 - u0).count() / iters;
-
-                    for (int i = 0; i < warmup; ++i) run_fused();
-                    ck(g::stream_synchronize(s));
-                    const auto f0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < iters; ++i) run_fused();
-                    ck(g::stream_synchronize(s));
-                    const auto f1 = std::chrono::steady_clock::now();
-                    const double ms_fused = std::chrono::duration<double, std::milli>(f1 - f0).count() / iters;
-
-                    std::printf("  bench gr_up_mean_mpp %s rows=%d n_embd=%d: unfused=%.3f ms  fused=%.3f ms  speedup=%.2fx\n",
-                                tname, rows, n_embd, ms_unfused, ms_fused, ms_unfused / std::max(ms_fused, 1e-6));
-                }
-                p::dq_cache_end_read(s);
             }
         }
     }
@@ -5069,34 +4559,6 @@ int test_qsa_256k_decode_and_score_sizing(g::Stream s) {
             ck(g::graph_destroy(gr));
             std::printf("q4_qsa_topk_large_2pass graph 256k (nv 65535->65537): %d mismatches\n", gmm);
             bad += gmm;
-        }
-
-        // 256K decode bench: rows=4, nv=65536 with realistic Gaussian tail (bkt_cnt <= 2048 -> 2-pass fast path)
-        {
-            const int rows = 4, nv = 65536, top_b = 512, blk = 4, sel_cap = top_b * blk + blk;
-            const int64_t pos = int64_t(nv) * blk - rows;
-            std::normal_distribution<float> nd(2.0f, 1.5f);
-            std::vector<float> h_sc(size_t(rows) * nv);
-            for (float& v : h_sc) v = std::max(0.0f, nd(rng));
-            Buffer dsc(h_sc), dids(size_t(rows) * sel_cap * 4), dcnt(size_t(rows) * 4);
-            for (bool opt_mode : {false, true}) {
-                g::metal::set_optimize(opt_mode);
-                for (int it = 0; it < 3; ++it)
-                    p::q4_qsa_topk(dsc.as(), nv, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
-                                   top_b, blk, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const int iters = 20;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < iters; ++it)
-                    p::q4_qsa_topk(dsc.as(), nv, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
-                                   top_b, blk, pos, rows, s, nullptr);
-                ck(g::stream_synchronize(s));
-                const auto t1 = std::chrono::steady_clock::now();
-                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-                const double gb_s = double(size_t(rows) * nv * 4) / (ms * 1e6);
-                std::printf("  bench q4_qsa_topk_256k r=%d nv=%d (%s): %.3f ms (%.1f GB/s eff)\n",
-                            rows, nv, opt_mode ? "large_2pass" : "legacy_4p  ", ms, gb_s);
-            }
         }
     }
 
@@ -5829,7 +5291,6 @@ int main() {
     ck(g::stream_create(&s));
     int bad = 0;
     bad += test_gr(s);
-    bench_gr_decode(s);
     bad += test_ple(s);
     bad += test_qsa(s);
     bad += test_mtp_split_and_gdn(s);
