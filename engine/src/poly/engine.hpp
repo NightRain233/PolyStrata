@@ -1454,8 +1454,12 @@ public:
     bool steps_multi_mtp() const;
     /// Active native batch MTP chain depth (1 = default legacy k=1; 2..3 = opt-in Metal/CUDA chained multi-way MTP).
     int batch_mtp_chain_k() const;
+    /// Maximum concurrent slots accepted by chained batch MTP (16 default; 64 on CUDA when STRATA_CUDA_BATCH_MTP_WIDE=1).
+    int batch_mtp_chain_max_slots() const noexcept;
     /// Per-concurrency chained MTP draft depth (2..3) under `row_budget`, or 0 to stay on legacy K=1 step().
     int batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept;
+    /// True iff CUDA grouped SM120 MoE-NVFP4 is active for routed experts on this model and device.
+    virtual bool moe_nvfp4_active() const noexcept;
     /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; Metal default 0.35, CUDA default 0.0).
     float batch_mtp_chain_min_prob() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
@@ -3580,6 +3584,8 @@ protected:
 #endif
     /// step()'s layers and logits recorded as one: by its rows, each row's sequence, guess and head_key()s
     std::map<std::vector<int>, void*> step_passes_;
+    /// Per-wkey sight counts for opt-in 2-hit indirect CUDA Graph capture gating (STRATA_CUDA_BATCH_MTP_WIDE=1)
+    std::map<std::vector<int>, uint32_t> step_wkey_hits_;
     /// step_replay()'s recordings: the step that last launched each one (step_no_)
     std::map<void*, uint64_t> step_used_;
     uint64_t step_no_ = 0;          ///< step()s so far
@@ -3921,6 +3927,8 @@ protected:
     int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
     float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
     poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)
+    int cuda_batch_mtp_max_rows() const noexcept;
+    bool cuda_batch_mtp_wide_auto() const noexcept;
     float cuda_batch_mtp_min_prob_ = 0.0f;                     ///< STRATA_CUDA_BATCH_MTP_MIN_PROB (0.0 = uniform fixed K)
     std::vector<int32_t> step_tok_;            ///< step() tokens/guesses, step_multi() native MTP tokens, or step_windows() flat verified tokens
     std::vector<int> step_win_tok_off_;        ///< step_windows() prefix offsets into step_tok_ per sequence

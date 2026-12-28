@@ -582,8 +582,9 @@ void cuda_bf16_tc_r128_warm() noexcept {
 bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2, const float* x,
                                   float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                   int rows, void* stream,
-                                  float* splitk_scratch, size_t splitk_scratch_floats) {
-    if (!cuda_bf16_tc_r128_fit(w1, w2, x, n_in, n_out1, n_out2, rows)) return false;
+                                  float* splitk_scratch, size_t splitk_scratch_floats,
+                                  int max_rows, int narrow_min_rows) {
+    if (!cuda_bf16_tc_r128_fit(w1, w2, x, n_in, n_out1, n_out2, rows, max_rows, narrow_min_rows)) return false;
     if ((n_out1 > 0 && y1 == nullptr) || (n_out2 > 0 && y2 == nullptr)) return false;
     if (!device_is_sm80_r128()) return false;
 
@@ -618,7 +619,8 @@ bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2, const 
     const size_t plane = static_cast<size_t>(rows) * total_out;
 
     int split_k = 1;
-    if (splitk_scratch != nullptr && base_ctas < 64) {
+    const int splitk_cta_thresh = (max_rows > kBf16TcR128MaxRows) ? 96 : 64;
+    if (splitk_scratch != nullptr && base_ctas < splitk_cta_thresh) {
         if (n_in >= 8 * 2 * kBK && (n_in % (8 * 2 * kBK)) == 0 &&
             size_t(8) * plane <= splitk_scratch_floats) {
             split_k = 8;

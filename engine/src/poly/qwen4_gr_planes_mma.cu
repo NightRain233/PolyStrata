@@ -3,6 +3,7 @@
 //
 // Zero register spills, PDL-compatible, and CUDA-Graph capturable.
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "cuda_batch_mtp_policy.hpp"
 #include "cuda_hw_topo.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 
@@ -103,7 +104,7 @@ constexpr int kDownSmemBytes() {
     return NS * SB + (4 * COLS + 64) * static_cast<int>(sizeof(float));
 }
 
-template <int CT, int CG, int NS>
+template <int CT, int CG, int NS, bool COL_X_MAJOR = false>
 __global__ void __launch_bounds__(32 * CG, 2)
 q4_gr_down_q8p_splitk_kernel(const int8_t* __restrict__ w_codes, const __half* __restrict__ w_scales,
                              const Q81B* x_, float* part_,
@@ -124,14 +125,14 @@ q4_gr_down_q8p_splitk_kernel(const int8_t* __restrict__ w_codes, const __half* _
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int row0 = int(blockIdx.x) * 16;
-    const int sk = int(blockIdx.y);
+    const int row0 = (COL_X_MAJOR ? int(blockIdx.y) : int(blockIdx.x)) * 16;
+    const int sk = COL_X_MAJOR ? int(blockIdx.z) : int(blockIdx.y);
     const int nb = hc_dim >> 5;
     const int steps_total = nb >> 2;
     const int steps_per_sk = steps_total / split_k;
     const int st0 = sk * steps_per_sk;
     const int st1 = st0 + steps_per_sk;
-    const int c0 = int(blockIdx.z) * COLS;
+    const int c0 = (COL_X_MAJOR ? int(blockIdx.x) : int(blockIdx.z)) * COLS;
     const int nc = min(COLS, rows - c0);
     if (nc <= 0) {
         pdl_trigger();
@@ -484,6 +485,7 @@ std::atomic<int8_t> g_dn8_ready[64] = {};
 std::atomic<int8_t> g_dn16_ready[64] = {};
 std::atomic<int8_t> g_dn32_ready[64] = {};
 std::atomic<int8_t> g_dn64_ready[64] = {};
+std::atomic<int8_t> g_dn64_xmajor_ready[64] = {};
 std::atomic<int8_t> g_up8_ready[64] = {};
 std::atomic<int8_t> g_up16_ready[64] = {};
 std::atomic<int8_t> g_up32_ready[64] = {};
@@ -509,6 +511,9 @@ bool ensure_down_smem(int dev, int tier) noexcept {
     case 0: return opt_in_smem_once(dev, g_dn8_ready, q4_gr_down_q8p_splitk_kernel<1, 1, 3>, kDownSmemBytes<1, 1, 3>());
     case 1: return opt_in_smem_once(dev, g_dn16_ready, q4_gr_down_q8p_splitk_kernel<1, 2, 3>, kDownSmemBytes<1, 2, 3>());
     case 2: return opt_in_smem_once(dev, g_dn32_ready, q4_gr_down_q8p_splitk_kernel<2, 2, 3>, kDownSmemBytes<2, 2, 3>());
+    case 4:
+        return opt_in_smem_once(dev, g_dn64_xmajor_ready, q4_gr_down_q8p_splitk_kernel<2, 4, 3, true>,
+                                kDownSmemBytes<2, 4, 3>());
     default: return opt_in_smem_once(dev, g_dn64_ready, q4_gr_down_q8p_splitk_kernel<2, 4, 3>, kDownSmemBytes<2, 4, 3>());
     }
 }
@@ -625,6 +630,7 @@ bool q4_gr_planes_mma_warmup(int dev) {
     ok = ensure_down_smem(dev, 1) && ok;
     ok = ensure_down_smem(dev, 2) && ok;
     ok = ensure_down_smem(dev, 3) && ok;
+    ok = ensure_down_smem(dev, 4) && ok;
     ok = ensure_up_smem(dev, 0) && ok;
     ok = ensure_up_smem(dev, 1) && ok;
     ok = ensure_up_smem(dev, 2) && ok;
@@ -676,6 +682,39 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
     Q81B* lo_xq_base = static_cast<Q81B*>(lo_xq);
     const int n_tiles16 = (n_out + 15) >> 4;
     const int n_red_blks = (hc_lr >> 5) + ((has_inject && inject != nullptr) ? 1 : 0);
+
+    // Opt-in wide Batch-MTP single-pass path (rows in 65..256): col-chunk x-major grid launches all
+    // n_col_chunks CTAs of each (tile, sk) concurrently so w_codes/w_scales stay 1x-read in L2.
+    if (rows > 64 && rows <= 256 && cuda_batch_mtp_wide_enabled() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(n_out) <= scratch_floats &&
+        ensure_down_smem(dev, 4)) {
+        int split_k = 16;
+        while (split_k > 1 &&
+               ((steps_total % split_k) != 0 ||
+                static_cast<size_t>(rows) * static_cast<size_t>(split_k) * static_cast<size_t>(n_out) >
+                    scratch_floats)) {
+            split_k >>= 1;
+        }
+        const int n_col_chunks = (rows + 63) >> 6;
+        const dim3 grid_dn(static_cast<unsigned>(n_col_chunks), static_cast<unsigned>(n_tiles16),
+                           static_cast<unsigned>(split_k));
+        launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 4, 3, true>, grid_dn, dim3(128),
+                   static_cast<size_t>(kDownSmemBytes<2, 4, 3>()), cs(stream),
+                   w_codes, w_scales, x_base, scratch, n_out, hc_dim, rows, split_k);
+        launched("q4_gr_down_q8p_splitk_wide");
+
+        float* inj_base = (has_inject && inject != nullptr) ? inject : nullptr;
+        const dim3 grid_red(static_cast<unsigned>(n_red_blks), static_cast<unsigned>(rows));
+        if (lo_xq_base != nullptr) {
+            launch_pdl(q4_gr_down_q8p_reduce_silu_q8_kernel<true>, grid_red, dim3(32), 0, cs(stream),
+                       scratch, lo, lo_xq_base, inj_base, n_out, hc_lr, hc, split_k);
+        } else {
+            launch_pdl(q4_gr_down_q8p_reduce_silu_q8_kernel<false>, grid_red, dim3(32), 0, cs(stream),
+                       scratch, lo, static_cast<Q81B*>(nullptr), inj_base, n_out, hc_lr, hc, split_k);
+        }
+        launched("q4_gr_down_q8p_reduce_silu_q8_wide");
+        return true;
+    }
 
     for (int c0 = 0; c0 < rows; c0 += 64) {
         const int chunk = std::min(64, rows - c0);

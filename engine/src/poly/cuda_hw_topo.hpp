@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace strata::poly::cuda_detail {
@@ -248,10 +249,27 @@ inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prom
 
 // ---- Env parsing & rollback API ----
 
+namespace detail {
+inline std::atomic<int>& cuda_autotune_override_ref() noexcept {
+    static std::atomic<int> ov{-1};  // -1 = env, 0 = off, 1 = on
+    return ov;
+}
+}  // namespace detail
+
 /// Parse STRATA_CUDA_AUTOTUNE: nullptr/empty -> default_on (true in Phase 4c);
 /// 1/on/true/yes/auto (ASCII case-insensitive) -> true; 0/off/false/no -> false;
 /// throws std::runtime_error on invalid input.
-bool parse_cuda_autotune_env(const char* raw, bool default_on = true);
+inline bool parse_cuda_autotune_env(const char* raw, bool default_on = true) {
+    if (!raw || !*raw) return default_on;
+    std::string s(raw);
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+    throw std::runtime_error(
+        std::string("invalid STRATA_CUDA_AUTOTUNE (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
+}
 
 /// Parse STRATA_CUDA_WIN8G_LOW_RAM: trims ASCII whitespace; nullptr/empty -> false;
 /// 1/on/true/yes (ASCII case-insensitive) -> true; 0/off/false/no -> false;
@@ -259,7 +277,18 @@ bool parse_cuda_autotune_env(const char* raw, bool default_on = true);
 bool parse_cuda_win8g_low_ram_env(const char* raw);
 
 /// Global CUDA tier auto-promotion switch (Phase 4c default ON on verified tiers; STRATA_CUDA_AUTOTUNE=0 rolls back).
-bool cuda_autotune_enabled() noexcept;
+inline bool cuda_autotune_enabled() noexcept {
+    const int ov = detail::cuda_autotune_override_ref().load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() noexcept {
+        try {
+            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return env_on;
+}
 
 /// Opt-in Windows 8 GiB VRAM + 16 GiB RAM tier switch (default OFF until physical 16 GiB hardware sign-off).
 bool cuda_win8g_low_ram_enabled() noexcept;
@@ -1308,7 +1337,9 @@ bool find_cuda_tier_owner(const void* owner, CudaTierDefaults& out) noexcept;
 void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo);
 
 /// Test-only runtime override for cuda_autotune_enabled(): -1 = env, 0 = off, 1 = on.
-void set_cuda_autotune_override_for_test(int mode);
+inline void set_cuda_autotune_override_for_test(int mode) noexcept {
+    detail::cuda_autotune_override_ref().store(mode, std::memory_order_release);
+}
 
 /// Test-only runtime override for cuda_win8g_low_ram_enabled(): -1 = env, 0 = off, 1 = on.
 void set_cuda_win8g_low_ram_override_for_test(int mode);

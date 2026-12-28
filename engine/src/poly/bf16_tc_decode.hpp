@@ -58,17 +58,24 @@ inline bool cuda_bf16_tc_decode_fit(const void* w1, const void* w2, const float*
     return (bits & 15u) == 0u;
 }
 
-/// Shape, nullability, and 16-byte alignment check for opt-in R<=128 + deterministic Split-K BF16 TC decode
-/// (covers both wide n_out1+n_out2 >= 1024 at rows=8..128 and narrow n_out1+n_out2 >= 16 at rows=16..128).
+/// Shape, nullability, and 16-byte alignment check for opt-in R<=128/256 + deterministic Split-K BF16 TC decode
+/// (covers both wide n_out1+n_out2 >= 1024 at rows=8..max_rows and narrow n_out1+n_out2 >= 16 at
+/// rows=narrow_min_rows..max_rows; `max_rows` is clamped to [kBf16TcR128MinRows, 256]).
 inline bool cuda_bf16_tc_r128_fit(const void* w1, const void* w2, const float* x,
-                                  int n_in, int n_out1, int n_out2, int rows) noexcept {
-    if (rows < kBf16TcR128MinRows || rows > kBf16TcR128MaxRows) return false;
+                                  int n_in, int n_out1, int n_out2, int rows,
+                                  int max_rows = kBf16TcR128MaxRows,
+                                  int narrow_min_rows = kBf16TcR128NarrowMinRows) noexcept {
+    const int eff_max_rows =
+        max_rows < kBf16TcR128MinRows ? kBf16TcR128MinRows : (max_rows > 256 ? 256 : max_rows);
+    const int eff_narrow_min =
+        narrow_min_rows < kBf16TcR128MinRows ? kBf16TcR128MinRows : narrow_min_rows;
+    if (rows < kBf16TcR128MinRows || rows > eff_max_rows) return false;
     if (n_in < kBf16TcR128MinK || (n_in & 63) != 0) return false;
     if (n_out1 < 0 || n_out2 < 0) return false;
     if (n_out1 > INT_MAX - 15 || n_out2 > INT_MAX - 15) return false;
     const int64_t out_sum = static_cast<int64_t>(n_out1) + static_cast<int64_t>(n_out2);
     if (out_sum < kBf16TcDecodeMinOutSum &&
-        !(rows >= kBf16TcR128NarrowMinRows && out_sum >= kBf16TcR128NarrowMinOutSum)) {
+        !(rows >= eff_narrow_min && out_sum >= kBf16TcR128NarrowMinOutSum)) {
         return false;
     }
     const int64_t b1 = (static_cast<int64_t>(n_out1) + 15) >> 4;
@@ -117,7 +124,9 @@ inline bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2,
                                          float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                          int rows, void* stream,
                                          float* splitk_scratch = nullptr,
-                                         size_t splitk_scratch_floats = 0) noexcept {
+                                         size_t splitk_scratch_floats = 0,
+                                         int max_rows = kBf16TcR128MaxRows,
+                                         int narrow_min_rows = kBf16TcR128NarrowMinRows) noexcept {
     (void) w1;
     (void) w2;
     (void) x;
@@ -130,6 +139,8 @@ inline bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2,
     (void) stream;
     (void) splitk_scratch;
     (void) splitk_scratch_floats;
+    (void) max_rows;
+    (void) narrow_min_rows;
     return false;
 }
 
@@ -169,7 +180,9 @@ bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2, const 
                                   float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                   int rows, void* stream,
                                   float* splitk_scratch = nullptr,
-                                  size_t splitk_scratch_floats = 0);
+                                  size_t splitk_scratch_floats = 0,
+                                  int max_rows = kBf16TcR128MaxRows,
+                                  int narrow_min_rows = kBf16TcR128NarrowMinRows);
 
 #endif
 

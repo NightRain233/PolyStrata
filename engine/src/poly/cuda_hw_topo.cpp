@@ -50,7 +50,6 @@ constexpr int kMaxCachedDevices = 64;
 std::mutex g_topo_mu;
 CudaHwTopo g_topo_override_storage;
 std::atomic<const CudaHwTopo*> g_topo_override{nullptr};
-std::atomic<int> g_autotune_override{-1};       // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_win8g_low_ram_override{-1};  // -1 = env, 0 = off, 1 = on
 
 std::array<std::once_flag, kMaxCachedDevices> g_dev_once;
@@ -63,12 +62,6 @@ struct CudaTierOwnerEntry {
 
 std::mutex g_owner_mu;
 std::vector<CudaTierOwnerEntry> g_tier_owners;
-
-std::string lower_copy(const char* raw) {
-    std::string s(raw);
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
 
 uint64_t probe_host_ram_bytes() noexcept {
 #if defined(_WIN32)
@@ -196,15 +189,6 @@ CudaHwTopo probe_cuda_hw_topo(int device) noexcept {
 
 }  // namespace
 
-bool parse_cuda_autotune_env(const char* raw, bool default_on) {
-    if (!raw || !*raw) return default_on;
-    const std::string s = lower_copy(raw);
-    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
-    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
-    throw std::runtime_error(
-        std::string("invalid STRATA_CUDA_AUTOTUNE (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
-}
-
 bool parse_cuda_win8g_low_ram_env(const char* raw) {
     if (!raw) return false;
     const char* b = raw;
@@ -218,19 +202,6 @@ bool parse_cuda_win8g_low_ram_env(const char* raw) {
     if (s == "0" || s == "off" || s == "false" || s == "no") return false;
     throw std::runtime_error(
         std::string("invalid STRATA_CUDA_WIN8G_LOW_RAM (expected 0/1/off/on/true/false/yes/no): ") + raw);
-}
-
-bool cuda_autotune_enabled() noexcept {
-    const int ov = g_autotune_override.load(std::memory_order_acquire);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = []() noexcept {
-        try {
-            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
-        } catch (...) {
-            return false;
-        }
-    }();
-    return env_on;
 }
 
 bool cuda_win8g_low_ram_enabled() noexcept {
@@ -326,10 +297,6 @@ void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo) {
         g_topo_override_storage = *topo;
         g_topo_override.store(&g_topo_override_storage, std::memory_order_release);
     }
-}
-
-void set_cuda_autotune_override_for_test(int mode) {
-    g_autotune_override.store(mode, std::memory_order_release);
 }
 
 void set_cuda_win8g_low_ram_override_for_test(int mode) {

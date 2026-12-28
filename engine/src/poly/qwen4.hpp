@@ -1486,6 +1486,7 @@ private:
     const QsaSegRowMap* d_active_row_map_ = nullptr;
     bool step_indirect_meta_active_ = false;
     int step_indirect_meta_rows_ = 0;
+    int step_indirect_meta_segs_bucket_ = 0;
     int64_t draft_rows_graph_hits_ = 0;
     int64_t draft_rows_graph_captures_ = 0;
     int64_t draft_rows_graph_evictions_ = 0;
@@ -1598,6 +1599,7 @@ private:
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
     // Graph-captured draft_rows_of() cache (Metal STRATA_METAL_MTP_CHAIN=1, CUDA STRATA_POLY_CUDA_DRAFT_GRAPH=1)
     std::map<std::vector<int>, void*> draft_rows_graphs_;
+    std::map<std::vector<int>, uint32_t> draft_rows_graph_seen_;
     std::map<void*, uint64_t> draft_rows_graph_used_;
     uint64_t draft_rows_graph_clock_ = 0;
 #endif
@@ -1650,9 +1652,11 @@ private:
         return kBatchRoMaxRows;
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (cuda_chain_mtp_ro_needed() && !supports_batch_df2()) {
-            const int eff_rows = (rows_ > 0) ? rows_ : 64;
-            const int want =
-                poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, eff_rows);
+            const int max_rows = cuda_batch_mtp_max_rows();
+            const int eff_rows = (rows_ > 0) ? rows_ : max_rows;
+            const int want = poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, eff_rows,
+                                                             batch_mtp_chain_max_slots(), max_rows,
+                                                             cuda_batch_mtp_wide_auto());
             return std::max(1, std::min(eff_rows, want));
         }
         const int wide_slots = poly::cuda_batch_df2_wide_slots();

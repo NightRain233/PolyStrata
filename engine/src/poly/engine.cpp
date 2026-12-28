@@ -73,6 +73,7 @@
 #include "moe_mxfp8.hpp"
 #include "pinned_upload.hpp"
 #include "prefill_q8_gemm.hpp"
+#include "q80_lm_head_tc.hpp"
 #include "wide_mmvq.hpp"
 #endif
 #include "mmq.hpp"
@@ -5519,6 +5520,7 @@ void Engine::metal_invalidate_graphs() {
     full_graph_synced_ = false;
     st_host_srcs_idle_ = false;
     step_passes_.clear();
+    step_wkey_hits_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
     metal_bell_chunk_slots_.clear();
@@ -10036,6 +10038,7 @@ void Engine::drop_all_recordings() {
     full_eval_passes_.clear();
     full_window_passes_.clear();
     step_passes_.clear();
+    step_wkey_hits_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
     tail_ = tail_picks_ = tail_picks_logits_ = tail_topk_ = nullptr;
@@ -10151,6 +10154,13 @@ void Engine::drop_non_indirect_recordings_impl(bool state_baking_only) {
             ++it;
         } else {
             it = step_passes_.erase(it);
+        }
+    }
+    for (auto it = step_wkey_hits_.begin(); it != step_wkey_hits_.end();) {
+        if (poly::is_indirect_step_wkey(it->first)) {
+            ++it;
+        } else {
+            it = step_wkey_hits_.erase(it);
         }
     }
     for (auto it = step_used_.begin(); it != step_used_.end();) {
@@ -20810,6 +20820,7 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP)
     poly::cuda_bf16_tc_decode_warm();
+    poly::cuda_q80_wide_tc_warm();
 #endif
     if (wide_mmvq::enabled()) {
         wide_mmvq::warm();
@@ -21180,6 +21191,7 @@ void Engine::load(const Options& o) {
             h_slot_at_ = host;
         }
         poly::cuda_bf16_tc_decode_warm();
+        poly::cuda_q80_wide_tc_warm();
         if (poly_moe_fused_enabled() && poly_moe_hybrid_tc_enabled() && n_ff_exp_ > 0) {
             poly_moe_hybrid_tc_prepare(kPolyMoeMaxGroupSlots, n_ff_exp_, st_);
         }
@@ -22542,7 +22554,9 @@ void Engine::alloc() {
         (cuda_batch_mtp_cfg_.enabled() && step_ro_verify_supported() && use_batch_mtp && !block_guess_ &&
          opt_.draft_model.empty() && !opt_.basinkv &&
          !(opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context) && !next_ && !split_ && !pass_)
-            ? poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_)
+            ? poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_,
+                                              batch_mtp_chain_max_slots(), cuda_batch_mtp_max_rows(),
+                                              cuda_batch_mtp_wide_auto())
             : 0;
 #else
     constexpr int cuda_chain_mtp_rows = 0;
@@ -26485,11 +26499,16 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         (dense_q8_requant::supported_type((int) w1.type) || dense_q8_requant::supported_type((int) w2.type));
     const int min_n = any_q8p ? 32 : (any_q8_req ? std::min(DenseTc::min_rows(), DenseTc::q8_requant_min_rows())
                                                  : DenseTc::min_rows());
+    const bool bf16_wide_mtp = poly::cuda_batch_mtp_wide_enabled();
+    const int bf16_r128_max_rows =
+        bf16_wide_mtp ? std::max(poly::kBf16TcR128MaxRows, poly::cuda_step_rmax_limit()) : poly::kBf16TcR128MaxRows;
+    const int bf16_r128_narrow_min = bf16_wide_mtp ? 32 : poly::kBf16TcR128NarrowMinRows;
     const bool bf16_r128_step =
         w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
-        in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        in_step_ && n >= poly::kBf16TcR128MinRows && n <= bf16_r128_max_rows &&
         poly::cuda_bf16_tc_r128_enabled() &&
-        poly::cuda_bf16_tc_r128_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
+        poly::cuda_bf16_tc_r128_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n,
+                                     bf16_r128_max_rows, bf16_r128_narrow_min);
     if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && w1.n_in == w2.n_in && n >= min_n &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
@@ -26526,11 +26545,12 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
 #else
 #if !defined(STRATA_GPU_SYCL)
     if (w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
-        n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        n >= poly::kBf16TcR128MinRows && n <= bf16_r128_max_rows &&
         poly::cuda_bf16_tc_r128_enabled() && (skip_dense_tc || !dense_tc_ || n < kStageRows || bf16_r128_step) &&
         poly::try_cuda_bf16_tc_decode_r128((const uint16_t*) w1.p, (const uint16_t*) w2.p, x, y1, y2, w1.n_in, w1.n_out,
                                            w2.n_out, n, st_, bf16_tc_r128_scratch_,
-                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u))
+                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u,
+                                           bf16_r128_max_rows, bf16_r128_narrow_min))
         return;
     if (w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
         n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
@@ -27002,20 +27022,26 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #else
     const bool skip_dense_tc = recording_;
 #endif
+    const bool bf16_wide_mtp = poly::cuda_batch_mtp_wide_enabled();
+    const int bf16_r128_max_rows =
+        bf16_wide_mtp ? std::max(poly::kBf16TcR128MaxRows, poly::cuda_step_rmax_limit()) : poly::kBf16TcR128MaxRows;
+    const int bf16_r128_narrow_min = bf16_wide_mtp ? 32 : poly::kBf16TcR128NarrowMinRows;
     const bool bf16_r128_step =
         w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
-        in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        in_step_ && n >= poly::kBf16TcR128MinRows && n <= bf16_r128_max_rows &&
         poly::cuda_bf16_tc_r128_enabled() &&
-        poly::cuda_bf16_tc_r128_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n);
+        poly::cuda_bf16_tc_r128_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n,
+                                     bf16_r128_max_rows, bf16_r128_narrow_min);
     if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
         return;
     if (w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
-        n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        n >= poly::kBf16TcR128MinRows && n <= bf16_r128_max_rows &&
         poly::cuda_bf16_tc_r128_enabled() &&
         poly::try_cuda_bf16_tc_decode_r128((const uint16_t*) w.p, nullptr, x, y, nullptr, w.n_in, w.n_out, 0, n, st_,
                                            bf16_tc_r128_scratch_,
-                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u))
+                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u,
+                                           bf16_r128_max_rows, bf16_r128_narrow_min))
         return;
     if (w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
@@ -27482,6 +27508,11 @@ hip_q8p_mmvq_fallback:
         xq = q8_;
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_USE_HIP)
+    if ((int) w.type == 8 && w.scale == 1.0f && n >= 16 && poly::cuda_q80_wide_tc_enabled() &&
+        poly::try_cuda_q80_wide_tc(w.p, xq, y, w.n_in, w.n_out, n, st_))
+        return;
+#endif
     if (wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
         return;
 #endif
@@ -27629,8 +27660,9 @@ int Engine::card_rows() const {
     if (cuda_batch_mtp_cfg_.enabled() && step_ro_verify_supported() && opt_.batch > 0 && batch_mtp_enabled() &&
         draft_ && !block_guess_ && opt_.draft_model.empty() && !opt_.basinkv &&
         !(opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context) && !next_ && !split_ && !pass_) {
-        const int chain_rows =
-            poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_);
+        const int chain_rows = poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_,
+                                                               batch_mtp_chain_max_slots(), cuda_batch_mtp_max_rows(),
+                                                               cuda_batch_mtp_wide_auto());
         if (chain_rows > 0) base = std::max(base, chain_rows * n_used_);
     }
 #endif
@@ -38605,6 +38637,7 @@ size_t Engine::drop_recordings() {
     st_host_srcs_idle_ = false;
 #endif
     drop_map(step_passes_);
+    step_wkey_hits_.clear();
     drop(tail_);
     drop(tail_picks_);
     drop(tail_picks_logits_);
@@ -38821,7 +38854,14 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
         drop(L.rows_heads);
         drop(L.rows_tails);
     }
-    drop(step_passes_);
+    for (auto it = step_passes_.begin(); it != step_passes_.end();) {
+        if (gone.count(it->second)) {
+            step_wkey_hits_.erase(it->first);
+            it = step_passes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     graphs_.erase(std::remove_if(graphs_.begin(), graphs_.end(), [&](void* g) { return gone.count(g) > 0; }),
                   graphs_.end());
     for (void* g : gone) {
@@ -38953,6 +38993,8 @@ void Engine::run(const int32_t* tokens, int n) {
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (gpu_embed_eligible) {
         if (skip_run_sync && ev_hr_) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        if (skip_run_sync && ev_hr_alt_ && n > tok_ids_cap_ / 2)
+            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
         std::memcpy(h_tok_ids_, tokens, (size_t) n * sizeof(int32_t));
         ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
            "token ids");
@@ -39866,6 +39908,50 @@ int Engine::batch_mtp_chain_k() const {
 #endif
 }
 
+bool Engine::moe_nvfp4_active() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!moe_nvfp4_sm120_enabled() || n_embd_ < 128 || (n_embd_ % 128) != 0 ||
+        n_ff_exp_ < 128 || (n_ff_exp_ % 128) != 0 || situ_beta_ > 0.f || gelu_) {
+        return false;
+    }
+    bool has_nvfp4_moe = false;
+    for (const Layer& L : layers_) {
+        if (L.moe && L.gu_type == kTypeNVFP4 && L.d_type == kTypeNVFP4 && !L.mixed() && !L.mxfp8_slots) {
+            has_nvfp4_moe = true;
+            break;
+        }
+    }
+    if (!has_nvfp4_moe) return false;
+    return moe_nvfp4_sm120_built(st_);
+#else
+    return false;
+#endif
+}
+
+int Engine::batch_mtp_chain_max_slots() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return poly::cuda_batch_mtp_wide_enabled() ? 64 : 16;
+#else
+    return 16;
+#endif
+}
+
+int Engine::cuda_batch_mtp_max_rows() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return poly::cuda_batch_mtp_wide_enabled() ? std::max(64, poly::cuda_step_rmax_limit()) : 64;
+#else
+    return 64;
+#endif
+}
+
+bool Engine::cuda_batch_mtp_wide_auto() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return poly::cuda_batch_mtp_wide_enabled() && moe_nvfp4_active();
+#else
+    return false;
+#endif
+}
+
 int Engine::batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept {
 #if defined(STRATA_GPU_METAL)
     if (!steps_multi_mtp() || active_slots < 1 || active_slots > 16 || row_budget < active_slots) return 0;
@@ -39873,7 +39959,8 @@ int Engine::batch_mtp_chain_k_for(int active_slots, int row_budget) const noexce
     return k >= 2 ? k : 0;
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     return steps_multi_mtp()
-               ? poly::compute_cuda_batch_mtp_k(cuda_batch_mtp_cfg_, active_slots, row_budget)
+               ? poly::compute_cuda_batch_mtp_k(cuda_batch_mtp_cfg_, active_slots, row_budget,
+                                                batch_mtp_chain_max_slots(), cuda_batch_mtp_wide_auto())
                : 0;
 #else
     (void) active_slots;
@@ -40676,6 +40763,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             }
             if (victim_it != step_passes_.end()) {
                 void* g = victim_it->second;
+                step_wkey_hits_.erase(victim_it->first);
                 step_passes_.erase(victim_it);
                 if (g) {
                     graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
@@ -40867,7 +40955,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     int total_rows_check = 0;
     int max_m = 1;
     int n_spec_seqs = 0;
-    if (is_multi && n > 16) throw std::logic_error("step_multi: at most 16 sequences supported");
+    const int multi_max_slots = is_multi_mtp ? batch_mtp_chain_max_slots() : 16;
+    if (is_multi && n > multi_max_slots)
+        throw std::logic_error("step_multi: at most " + std::to_string(multi_max_slots) + " sequences supported");
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
             throw std::logic_error("step: no such sequence, or one twice");
@@ -41757,41 +41847,64 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 }
                 if (!next_) logits_rows(0, R);
             };
-        const size_t max_whole_step_graphs = cuda_step_r64_active() ? 64u : 16u;
-        if (!step_passes_.count(wkey) && step_passes_.size() >= max_whole_step_graphs) {
-            auto victim_it = step_passes_.end();
-            uint64_t oldest = UINT64_MAX;
-            for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
-                const auto u = step_used_.find(it->second);
-                const uint64_t seen = u != step_used_.end() ? u->second : 0;
-                if (seen < oldest) {
-                    oldest = seen;
-                    victim_it = it;
+        const auto sit = step_passes_.find(wkey);
+        const bool has_cached_pass = (sit != step_passes_.end() && sit->second != nullptr);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        bool defer_capture = false;
+        if (poly::cuda_batch_mtp_wide_enabled() && use_indirect_wkey && !has_cached_pass) {
+            if (step_wkey_hits_.size() >= 1024u && !step_wkey_hits_.count(wkey)) {
+                for (auto it = step_wkey_hits_.begin(); it != step_wkey_hits_.end();) {
+                    it = (it->second < 2u) ? step_wkey_hits_.erase(it) : std::next(it);
                 }
+                if (step_wkey_hits_.size() >= 1024u) step_wkey_hits_.clear();
             }
-            if (victim_it != step_passes_.end()) {
-                void* g = victim_it->second;
-                step_passes_.erase(victim_it);
-                if (g) {
-                    graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
-                    step_used_.erase(g);
-                    rec_made_.erase(g);
-                    phase_prof_unregister_graph_work(g);
-                    ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step's recording");
-                }
-                ++step_dropped_;
-            }
+            defer_capture =
+                poly::cuda_batch_mtp_wide_defer_graph_capture(true, true, false, ++step_wkey_hits_[wkey]);
         }
-        if (tail_by_rows()) {
-            if (step_replay(step_passes_, wkey, whole_work) && bell_) bell_pending_ = true;
+#else
+        constexpr bool defer_capture = false;
+#endif
+        if (defer_capture) {
+            whole_work();
+            ++step_unrecorded_;
         } else {
-            void*& pass = step_passes_[wkey];
-            if (!pass) pass = record(whole_work);
-            if (pass) {
-                step_used_[pass] = step_no_;
-                on_graph_launch();
-                launch_graph(pass, "layer graph");
-                if (bell_) bell_pending_ = true;
+            const size_t max_whole_step_graphs = cuda_step_r64_active() ? 64u : 16u;
+            if (!has_cached_pass && step_passes_.size() >= max_whole_step_graphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it != step_passes_.end()) {
+                    void* g = victim_it->second;
+                    step_wkey_hits_.erase(victim_it->first);
+                    step_passes_.erase(victim_it);
+                    if (g) {
+                        graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                        step_used_.erase(g);
+                        rec_made_.erase(g);
+                        phase_prof_unregister_graph_work(g);
+                        ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step's recording");
+                    }
+                    ++step_dropped_;
+                }
+            }
+            if (tail_by_rows()) {
+                if (step_replay(step_passes_, wkey, whole_work) && bell_) bell_pending_ = true;
+            } else {
+                void*& pass = step_passes_[wkey];
+                if (!pass) pass = record(whole_work);
+                if (pass) {
+                    step_used_[pass] = step_no_;
+                    on_graph_launch();
+                    launch_graph(pass, "layer graph");
+                    if (bell_) bell_pending_ = true;
+                }
             }
         }
         for (int il = lo_; il < hi_; il = next_layer(il))
@@ -42614,10 +42727,11 @@ void Engine::keep_step_multi(const int* kept) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             const int n_rows = (int) gather_srcs.size();
             if (poly::cuda_draft_rows_graph_enabled()) {
+                const int max_bucket = poly::cuda_batch_mtp_wide_enabled() ? 64 : 32;
                 const int max_chunk = std::min({kQsaSegMaxRows, cap, std::max(1, buf_rows_ / 2)});
                 for (int off = 0; off < n_rows;) {
-                    int chunk_n = poly::next_keep_multi_draft_chunk(n_rows - off);
-                    if (chunk_n > max_chunk) chunk_n = poly::next_keep_multi_draft_chunk(max_chunk);
+                    int chunk_n = poly::next_keep_multi_draft_chunk(n_rows - off, max_bucket);
+                    if (chunk_n > max_chunk) chunk_n = poly::next_keep_multi_draft_chunk(max_chunk, max_bucket);
                     if (chunk_n <= 0) chunk_n = std::min(max_chunk, n_rows - off);
                     Q4PtrTable tbl{};
                     for (int r = 0; r < chunk_n; ++r) tbl.ptr[r] = gather_srcs[(size_t) (off + r)];
@@ -43059,6 +43173,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             }
             if (victim_it != step_passes_.end()) {
                 void* g = victim_it->second;
+                step_wkey_hits_.erase(victim_it->first);
                 step_passes_.erase(victim_it);
                 graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
                 step_used_.erase(g);

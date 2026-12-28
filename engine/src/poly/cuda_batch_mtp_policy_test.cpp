@@ -5,11 +5,16 @@
 
 using strata::poly::compute_cuda_batch_mtp_k;
 using strata::poly::cuda_batch_mtp_alloc_rows;
+using strata::poly::cuda_batch_mtp_wide_defer_graph_capture;
+using strata::poly::cuda_batch_mtp_wide_enabled;
+using strata::poly::cuda_batch_mtp_wide_override;
 using strata::poly::CudaBatchMtpConfig;
 using strata::poly::CudaBatchMtpMode;
 using strata::poly::next_keep_multi_draft_chunk;
 using strata::poly::parse_cuda_batch_mtp_k_env;
+using strata::poly::parse_cuda_batch_mtp_wide_env;
 using strata::poly::resolve_cuda_batch_mtp_config;
+using strata::poly::resolve_cuda_batch_mtp_wide_enabled;
 
 namespace {
 
@@ -37,6 +42,14 @@ constexpr CudaBatchMtpConfig kAutoCfg{CudaBatchMtpMode::kAuto, 3};
 
 constexpr bool is_allowed_bucket(int b) noexcept {
     constexpr int kBuckets[] = {32, 24, 16, 12, 8, 6, 4, 3, 2, 1};
+    for (int x : kBuckets) {
+        if (x == b) return true;
+    }
+    return false;
+}
+
+constexpr bool is_allowed_wide_bucket(int b) noexcept {
+    constexpr int kBuckets[] = {64, 48, 32, 24, 16, 12, 8, 6, 4, 3, 2, 1};
     for (int x : kBuckets) {
         if (x == b) return true;
     }
@@ -129,6 +142,47 @@ static_assert(next_keep_multi_draft_chunk(31) == 24);
 static_assert(next_keep_multi_draft_chunk(32) == 32);
 static_assert(next_keep_multi_draft_chunk(48) == 32);
 static_assert(next_keep_multi_draft_chunk(64) == 32);
+
+// Wide Batch-MTP (STRATA_CUDA_BATCH_MTP_WIDE=1) env parser, autotune rollback, and wide C=16..64 policy.
+static_assert(!parse_cuda_batch_mtp_wide_env(nullptr));
+static_assert(!parse_cuda_batch_mtp_wide_env(""));
+static_assert(!parse_cuda_batch_mtp_wide_env("0"));
+static_assert(parse_cuda_batch_mtp_wide_env("1"));
+static_assert(!parse_cuda_batch_mtp_wide_env("2"));
+static_assert(!parse_cuda_batch_mtp_wide_env("10"));
+static_assert(!parse_cuda_batch_mtp_wide_env("true"));
+static_assert(!resolve_cuda_batch_mtp_wide_enabled("1", false));
+static_assert(resolve_cuda_batch_mtp_wide_enabled("1", true));
+static_assert(!resolve_cuda_batch_mtp_wide_enabled("0", true));
+
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 16, 64, 64, true) == 3);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 16, 48, 64, true) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 17, 256, 64, true) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 192, 64, true) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 256, 64, true) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 128, 64, true) == 0);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 65, 256, 64, true) == 0);
+// Non-NVFP4 (wide_auto_nvfp4=false) NEVER pushes auto beyond C<=8 even with max_slots=64!
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 8, 256, 64, false) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 9, 256, 64, false) == 0);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 16, 256, 64, false) == 0);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 256, 64, false) == 0);
+// Fixed K=2|3 with wide max_slots=64.
+static_assert(compute_cuda_batch_mtp_k(kFixed2Cfg, 64, 192, 64, false) == 2);
+static_assert(compute_cuda_batch_mtp_k(kFixed3Cfg, 64, 256, 64, false) == 3);
+static_assert(compute_cuda_batch_mtp_k(kFixed3Cfg, 64, 192, 64, false) == 2);
+
+static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 16, 2048, 64, 256, true) == 64);
+static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 64, 2048, 64, 256, true) == 192);
+static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 64, 2048, 64, 256, false) == 24);
+static_assert(cuda_batch_mtp_alloc_rows(kFixed2Cfg, 64, 2048, 64, 256, false) == 192);
+static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 64, 2048, 64, 256, false) == 256);
+static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 64, 2048, 64, 128, false) == 128);
+
+static_assert(next_keep_multi_draft_chunk(48, 64) == 48);
+static_assert(next_keep_multi_draft_chunk(64, 64) == 64);
+static_assert(next_keep_multi_draft_chunk(100, 64) == 64);
+static_assert(next_keep_multi_draft_chunk(47, 64) == 32);
 
 int main() {
     // 1. parse_cuda_batch_mtp_k_env
@@ -281,10 +335,104 @@ int main() {
         }
     }
 
+    // 6. Wide Batch-MTP (STRATA_CUDA_BATCH_MTP_WIDE) runtime toggle, autotune rollback, and wide invariants.
+    if (std::getenv("STRATA_CUDA_BATCH_MTP_WIDE") == nullptr) {
+        check_eq("wide default off", cuda_batch_mtp_wide_enabled() ? 1 : 0, 0);
+    }
+    strata::poly::cuda_detail::set_cuda_autotune_override_for_test(0);
+    cuda_batch_mtp_wide_override(-1);
+    check_eq("wide autotune=0 off", cuda_batch_mtp_wide_enabled() ? 1 : 0, 0);
+    strata::poly::cuda_detail::set_cuda_autotune_override_for_test(-1);
+
+    cuda_batch_mtp_wide_override(1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    check_eq("wide override(1) on CUDA", cuda_batch_mtp_wide_enabled() ? 1 : 0, 1);
+#else
+    check_eq("wide always off non-CUDA", cuda_batch_mtp_wide_enabled() ? 1 : 0, 0);
+#endif
+    cuda_batch_mtp_wide_override(0);
+    check_eq("wide override(0) off", cuda_batch_mtp_wide_enabled() ? 1 : 0, 0);
+    cuda_batch_mtp_wide_override(-1);
+
+    for (int opt_batch : {1, 4, 8, 16, 32, 48, 64, 96}) {
+        for (int max_rows : {64, 128, 256}) {
+            for (bool nvfp4 : {false, true}) {
+                for (CudaBatchMtpConfig cfg : {kFixed2Cfg, kFixed3Cfg, kAutoCfg}) {
+                    const int alloc_r = cuda_batch_mtp_alloc_rows(cfg, opt_batch, 2048, 64, max_rows, nvfp4);
+                    for (int c = 1; c <= opt_batch && c <= 64; ++c) {
+                        const int k = compute_cuda_batch_mtp_k(cfg, c, alloc_r, 64, nvfp4);
+                        if (k >= 2 && c * (1 + k) > alloc_r) {
+                            std::fprintf(stderr, "FAIL wide alloc invariant: batch=%d max_r=%d nv=%d c=%d k=%d > %d\n",
+                                         opt_batch, max_rows, (int) nvfp4, c, k, alloc_r);
+                            ++g_failures;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (int n = 1; n <= 256; ++n) {
+        int rem = n;
+        int sum = 0;
+        while (rem > 0) {
+            const int c = next_keep_multi_draft_chunk(rem, 64);
+            if (c <= 0 || c > rem || !is_allowed_wide_bucket(c)) {
+                std::fprintf(stderr, "FAIL wide chunk invalid: n=%d rem=%d got=%d\n", n, rem, c);
+                ++g_failures;
+                break;
+            }
+            sum += c;
+            rem -= c;
+        }
+        if (sum != n) {
+            std::fprintf(stderr, "FAIL wide chunk sum: n=%d sum=%d\n", n, sum);
+            ++g_failures;
+        }
+    }
+
+    // 7. 2-hit CUDA Graph capture gate for wide indirect steps & draft rows.
+    static_assert(!cuda_batch_mtp_wide_defer_graph_capture(false, true, false, 1u),
+                  "0-env default OFF must never defer capture");
+    static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, false, false, 1u),
+                  "non-indirect key must never defer capture");
+    static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, true, true, 1u),
+                  "already cached graph must never defer");
+    static_assert(cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 1u),
+                  "1st sight of uncached indirect key defers capture under wide mode");
+    static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 2u),
+                  "2nd sight of uncached indirect key permits capture");
+    static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 3u),
+                  "3rd+ sight permits capture");
+
+    // Simulate ramp-up / steady-state / drain key stream: one-shot keys never capture, repeated keys capture on hit 2.
+    {
+        int captures = 0;
+        int defers = 0;
+        int replays = 0;
+        uint32_t hits[4] = {};
+        bool cached[4] = {};
+        const int stream[] = {0, 1, 2, 2, 2, 3, 2, 1, 1};
+        for (int k : stream) {
+            if (cached[k]) {
+                ++replays;
+            } else if (cuda_batch_mtp_wide_defer_graph_capture(true, true, false, ++hits[k])) {
+                ++defers;
+            } else {
+                cached[k] = true;
+                ++captures;
+            }
+        }
+        check_eq("2-hit gate defers 4 first-sight keys", defers, 4);
+        check_eq("2-hit gate captures only keys seen >=2 times (keys 1 and 2)", captures, 2);
+        check_eq("2-hit gate replays hot keys after capture", replays, 3);
+    }
+
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL cuda_batch_mtp_policy_test: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::puts("PASS cuda_batch_mtp_policy_test: env parser, autotune rollback, auto/fixed k ladder, alloc rows, and keep chunks");
+    std::puts("PASS cuda_batch_mtp_policy_test: env parser, autotune rollback, auto/fixed k ladder, alloc rows, keep chunks, and 2-hit capture gate");
     return EXIT_SUCCESS;
 }

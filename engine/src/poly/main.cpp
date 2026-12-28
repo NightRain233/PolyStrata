@@ -6483,7 +6483,8 @@ int serve(Session& ss) {
         // draft up to k chained tokens per active slot via draft_many_chain(), verify all slots in one
         // step_multi() pass (RO-GDN + grouped MoE + batched sparse QSA), and commit via keep_step_multi().
         if (guessing && !engine.batch_df2_active() && !engine.supports_batch_df2() && !engine.steps_windows() &&
-            engine.batch_mtp_chain_k() >= 2 && engine.steps_multi_mtp() && !which.empty() && which.size() <= 16) {
+            engine.batch_mtp_chain_k() >= 2 && engine.steps_multi_mtp() && !which.empty() &&
+            (int) which.size() <= engine.batch_mtp_chain_max_slots()) {
             const int c = (int) which.size();
 #if defined(STRATA_GPU_METAL)
             const int row_budget = std::min(engine.step_rows_alone(), 32);

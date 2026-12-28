@@ -1832,12 +1832,13 @@ void q4_gdn_decode_fused_seqs_indirect(const float* qkv_gate, const float* beta_
                                        float eps, void* stream, bool state_bf16 = false);
 
 /// Device-indirect read-only multi-sequence fused GDN verify (0-ULP identical math; never mutates past/state).
+/// Optional `max_segs > 0` caps `grid.y` to `min(max_segs, total_rows)` for bucketed wide indirect graphs.
 void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                           const Q4StepIndirectMeta* d_meta, ptrdiff_t past_off, ptrdiff_t state_off,
                                           float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                           const float* dt, const float* a, const float* o_norm,
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream, bool state_bf16 = false);
+                                          float eps, void* stream, bool state_bf16 = false, int max_segs = 0);
 
 /// Device-indirect multi-sequence PLE dilated causal conv1d + SiLU + residual add (supports up to
 /// Q4StepIndirectMeta::kMaxSegs segments and optional FP32 snapshots via `d_meta`).
@@ -1846,15 +1847,17 @@ void q4_ple_conv_res_seqs_indirect(const float* conv_in, const float* gated, con
                                    float* hidden, int channels, int conv_k, int dil, int total_rows, void* stream);
 
 /// Device-indirect read-only multi-sequence PLE dilated causal conv1d + SiLU + residual add (stashes `conv_in` -> `ro_in`).
+/// Optional `max_segs > 0` caps `grid.y` to `min(max_segs, total_rows)` for bucketed wide indirect graphs.
 void q4_ple_conv_res_segs_ro_indirect(const float* conv_in, const float* gated, const float* w_conv,
                                       const Q4StepIndirectMeta* d_meta, ptrdiff_t hist_off,
                                       float* ro_in, float* hidden, int channels, int conv_k, int dil,
-                                      int total_rows, void* stream);
+                                      int total_rows, void* stream, int max_segs = 0);
 
 /// Device-indirect scatter of trunk hidden states `src[(first+j)*dh]` -> `gdn_state_base[sg] + hn_off + (1+j)*dh`
 /// for `--batch-mtp` / multi-draft step graphs (replaces per-row `cudaMemcpyAsync` with baked sequence pointers).
+/// Optional `max_segs > 0` caps `grid.y` to `min(max_segs, total_rows)` for bucketed wide indirect graphs.
 void q4_scatter_draft_h_indirect(const float* src, const Q4StepIndirectMeta* d_meta, ptrdiff_t hn_off,
-                                 size_t dh, int total_rows, void* stream);
+                                 size_t dh, int total_rows, void* stream, int max_segs = 0);
 
 /// By-value source pointer table for single-launch `keep_step()` `step_h_` gather (up to kQsaSegMaxRows rows).
 struct Q4PtrTable {

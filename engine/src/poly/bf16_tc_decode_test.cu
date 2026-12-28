@@ -211,7 +211,9 @@ void run_parity_case(int n_in, int n_out1, int n_out2, int rows, cudaStream_t st
 }
 
 void run_r128_parity_case(int n_in, int n_out1, int n_out2, int rows, cudaStream_t st,
-                          float* d_scratch, size_t scratch_floats, bool check_graph = false) {
+                          float* d_scratch, size_t scratch_floats, bool check_graph = false,
+                          int max_rows = strata::poly::kBf16TcR128MaxRows,
+                          int narrow_min_rows = strata::poly::kBf16TcR128NarrowMinRows) {
     constexpr size_t kCanary = 64;
     constexpr float kCanaryVal = -98765.25f;
 
@@ -250,7 +252,8 @@ void run_r128_parity_case(int n_in, int n_out1, int n_out2, int rows, cudaStream
     ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "r128 h2d x");
 
     const bool ok1 = strata::poly::try_cuda_bf16_tc_decode_r128(
-        d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats);
+        d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats,
+        max_rows, narrow_min_rows);
     ck(cudaStreamSynchronize(st), "r128 sync 1");
     expect(ok1, "try_cuda_bf16_tc_decode_r128 launched (run 1)");
 
@@ -288,7 +291,8 @@ void run_r128_parity_case(int n_in, int n_out1, int n_out2, int rows, cudaStream
     if (n_out1 > 0) ck(cudaMemsetAsync(d_y1, 0, y1_n * sizeof(float), st), "r128 zero y1");
     if (n_out2 > 0) ck(cudaMemsetAsync(d_y2, 0, y2_n * sizeof(float), st), "r128 zero y2");
     const bool ok2 = strata::poly::try_cuda_bf16_tc_decode_r128(
-        d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats);
+        d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats,
+        max_rows, narrow_min_rows);
     ck(cudaStreamSynchronize(st), "r128 sync 2");
     expect(ok2, "try_cuda_bf16_tc_decode_r128 launched (run 2)");
     bool det_exact = true;
@@ -311,7 +315,8 @@ void run_r128_parity_case(int n_in, int n_out1, int n_out2, int rows, cudaStream
         cudaGraphExec_t exec = nullptr;
         ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "r128 begin capture");
         const bool g_ok = strata::poly::try_cuda_bf16_tc_decode_r128(
-            d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats);
+            d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats,
+            max_rows, narrow_min_rows);
         ck(cudaStreamEndCapture(st, &graph), "r128 end capture");
         expect(g_ok, "try_cuda_bf16_tc_decode_r128 captured in CUDA Graph");
         ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "r128 instantiate graph");
@@ -639,6 +644,22 @@ int main(int argc, char** argv) {
         // Nullptr / undersized scratch fallback -> SPLIT_K=1 deterministic path (zero shared global scratch).
         run_r128_parity_case(2048, 32, 32, 104, st, nullptr, 0, true);
         run_r128_parity_case(2048, 256, 0, 128, st, d_r128_scratch, 1024, true);
+
+        // Wide Batch-MTP R<=256 extension (0 B extra scratch) + narrow_min_rows=32 guard.
+        expect(!strata::poly::cuda_bf16_tc_r128_fit(d_r128_scratch, nullptr, d_r128_scratch, 2048, 256, 0, 24, 256, 32),
+               "narrow_min_rows=32 rejects narrow R=24");
+        expect(strata::poly::cuda_bf16_tc_r128_fit(d_r128_scratch, nullptr, d_r128_scratch, 2048, 2048, 0, 24, 256, 32),
+               "narrow_min_rows=32 allows wide R=24");
+        expect(!strata::poly::cuda_bf16_tc_r128_fit(d_r128_scratch, nullptr, d_r128_scratch, 2048, 2048, 0, 257, 512, 32),
+               "max_rows clamps at 256");
+        for (int r : {192, 256}) {
+            run_r128_parity_case(2048, 256, 1, r, st, d_r128_scratch, r128_scratch_floats, true, 256, 32);
+            run_r128_parity_case(2048, 32, 32, r, st, d_r128_scratch, r128_scratch_floats, r == 256, 256, 32);
+            run_r128_parity_case(2048, 2048, 2048, r, st, d_r128_scratch, r128_scratch_floats, r == 256, 256, 32);
+        }
+        // R=256 Split-K=8 narrow projections (total_b=16 -> base_ctas=64 < 96; total_b=22 -> base_ctas=88 < 96).
+        run_r128_parity_case(2048, 256, 0, 256, st, d_r128_scratch, r128_scratch_floats, true, 256, 32);
+        run_r128_parity_case(2048, 352, 0, 256, st, d_r128_scratch, r128_scratch_floats, true, 256, 32);
 
         cudaFree(d_r128_scratch);
 

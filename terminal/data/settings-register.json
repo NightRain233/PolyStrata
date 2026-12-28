@@ -5106,6 +5106,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CUDA_BATCH_MTP_WIDE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_batch_mtp_policy.hpp",
+     "line": 115,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "1: opt-in wide chained batch MTP (C=16..64, R<=256), NVFP4-only auto depth promotion, wide BF16 TC verify (R<=256, narrow_min_rows=32), lifted deferred MoE-combine cap, and single-pass col-chunk x-major q8_planes GR down-proj on CUDA (default OFF; forced OFF when STRATA_CUDA_AUTOTUNE=0; inactive on HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CUDA_WIN8G_LOW_RAM",
    "backends": [
     "cuda-hip"
@@ -50430,6 +50458,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_GDN_RO_WIDE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/gdn_ro_wide_cuda.cuh",
+     "line": 65,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in 256-thread float4 streaming GDN RO indirect & multi-layer Commit kernels plus bucketed indirect max_segs grid and CUDA Graph mode-key isolation on CUDA (default OFF; forced OFF when STRATA_CUDA_AUTOTUNE=0; inactive on HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_GDN_STATE_BF16",
    "backends": [
     "cuda"
@@ -50950,6 +51006,34 @@
    "status": "rollback",
    "owner": "cuda/poly",
    "note": "Optional per-engine PinnedParkPool pinned host arena budget override in MiB for STRATA_POLY_CUDA_PINNED_PARK (0/unset=use engine default budget min(park_mib, 4096), capped to 1024 MiB when auto-promoted on verified sm89-24g-linux-resident >= 32 GiB host RAM under STRATA_CUDA_AUTOTUNE; positive values clamped to [1, 131072] MiB; invalid/negative values fail closed; engine/src/poly/engine.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_Q80_WIDE_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/q80_lm_head_tc.cu",
+     "line": 232,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in CUDA SM80+ raw Q8_0 x Q8_1 1x-read unmasked INT8 Tensor Core GEMM for wide rows (n >= 16) plus in-place q8_planes repacking of Qwen4 draft block and single-launch wide d_proj (default OFF; forced OFF when STRATA_CUDA_AUTOTUNE=0; inactive on SM75/HIP/Metal/SYCL).",
    "retire_after": "",
    "retired_in": ""
   },

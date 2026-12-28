@@ -1,6 +1,7 @@
 // src/poly/qwen4_gr_planes_mma_test.cu - Parity, default-OFF, CUDA-graph, and vec4 gr_norm tests
 // for qwen4_gr_planes_mma.cu (STRATA_POLY_CUDA_GR_PLANES_MMA=1).
 #include "prefill_q8_gemm.hpp"
+#include "cuda_batch_mtp_policy.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -255,7 +256,7 @@ void test_gr_planes_down_up(std::mt19937& rng, cudaStream_t st) {
     constexpr int hc = 4;
     constexpr int hc_lr = 256;
     constexpr int hc_dim = hc * n_embd;  // 8192
-    constexpr int max_rows = 129;
+    constexpr int max_rows = 256;
 
     auto w_dn_260 = make_q8_0(hc_dim, hc_lr + hc, rng, 0.0005f);
     auto w_dn_256 = make_q8_0(hc_dim, hc_lr, rng, 0.0005f);
@@ -395,6 +396,126 @@ void test_gr_planes_down_up(std::mt19937& rng, cudaStream_t st) {
             std::exit(1);
         }
     }
+
+    // Wide Batch-MTP single-pass col-chunk x-major path (rows in 65..256, STRATA_CUDA_BATCH_MTP_WIDE=1)
+    strata::poly::cuda_batch_mtp_wide_override(1);
+    for (int R : {96, 129, 192, 256}) {
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool has_inject = (mode == 0);
+            const void* d_wd = has_inject ? d_w_dn_260 : d_w_dn_256;
+            const auto& h_wd = has_inject ? w_dn_260 : w_dn_256;
+            ck(cudaMemsetAsync(d_lo, 0, static_cast<size_t>(R) * hc_lr * sizeof(float), st), "z lo wide");
+            ck(cudaMemsetAsync(d_inj, 0, static_cast<size_t>(R) * hc * sizeof(float), st), "z inj wide");
+            ck(cudaMemsetAsync(d_mix, 0, static_cast<size_t>(R) * n_embd * sizeof(float), st), "z mix wide");
+            if (!q4_gr_planes_down_silu_q8(d_wd, d_xn_xq, d_lo, d_lo_xq,
+                                           has_inject ? d_inj : nullptr,
+                                           d_scratch, scratch_floats,
+                                           hc_dim, hc_lr, hc, has_inject, R, st) ||
+                !q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix, d_mix_xq,
+                                              n_embd, hc, hc_lr, R, st)) {
+                std::fprintf(stderr, "FAIL: wide GR MMA returned false (R=%d inj=%d)\n", R, (int) has_inject);
+                std::exit(1);
+            }
+            std::vector<float> h_lo(static_cast<size_t>(R) * hc_lr);
+            std::vector<float> h_inj(has_inject ? static_cast<size_t>(R) * hc : 0u);
+            std::vector<float> h_mix(static_cast<size_t>(R) * n_embd);
+            std::vector<Q81Host> h_lo_xq(static_cast<size_t>(R) * static_cast<size_t>(hc_lr / 32));
+            ck(cudaMemcpyAsync(h_lo.data(), d_lo, h_lo.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h lo wide");
+            if (has_inject)
+                ck(cudaMemcpyAsync(h_inj.data(), d_inj, h_inj.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h inj wide");
+            ck(cudaMemcpyAsync(h_mix.data(), d_mix, h_mix.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h mix wide");
+            ck(cudaMemcpyAsync(h_lo_xq.data(), d_lo_xq, static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(hc_lr),
+                               cudaMemcpyDeviceToHost, st), "d2h lo_xq wide");
+            ck(cudaStreamSynchronize(st), "sync wide");
+
+            std::vector<float> lo_ref, inj_ref, mix_ref;
+            ref_down_silu(h_wd, h_xn_xq, hc_dim, hc_lr, hc, has_inject, R, lo_ref, inj_ref);
+            ref_up_gate_mean(w_up, h_lo_xq, h_xn, n_embd, hc, hc_lr, R, mix_ref);
+            const float err_lo = max_abs_diff(h_lo, lo_ref);
+            const float err_inj = has_inject ? max_abs_diff(h_inj, inj_ref) : 0.0f;
+            const float err_mix = max_abs_diff(h_mix, mix_ref);
+            if (err_lo >= 1e-4f || err_inj >= 1e-4f || err_mix >= 1e-4f) {
+                std::fprintf(stderr, "FAIL wide parity R=%d inj=%d: lo=%.2e inj=%.2e mix=%.2e\n",
+                             R, (int) has_inject, err_lo, err_inj, err_mix);
+                std::exit(1);
+            }
+        }
+    }
+    // Tight scratch fallback (< rows * n_out) falls back cleanly to chunked 64-row loop.
+    {
+        constexpr int R = 192;
+        const size_t tiny_scratch = static_cast<size_t>(64) * static_cast<size_t>(hc_lr + hc);
+        ck(cudaMemsetAsync(d_lo, 0, static_cast<size_t>(R) * hc_lr * sizeof(float), st), "z lo fb");
+        if (!q4_gr_planes_down_silu_q8(d_w_dn_260, d_xn_xq, d_lo, nullptr, d_inj,
+                                       d_scratch, tiny_scratch, hc_dim, hc_lr, hc, true, R, st)) {
+            std::fprintf(stderr, "FAIL: wide GR tiny-scratch fallback returned false\n");
+            std::exit(1);
+        }
+        std::vector<float> h_lo(static_cast<size_t>(R) * hc_lr);
+        ck(cudaMemcpyAsync(h_lo.data(), d_lo, h_lo.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h fb");
+        ck(cudaStreamSynchronize(st), "sync fb");
+        std::vector<float> lo_ref, inj_ref;
+        ref_down_silu(w_dn_260, h_xn_xq, hc_dim, hc_lr, hc, true, R, lo_ref, inj_ref);
+        if (max_abs_diff(h_lo, lo_ref) >= 1e-4f) {
+            std::fprintf(stderr, "FAIL: wide GR tiny-scratch fallback parity\n");
+            std::exit(1);
+        }
+    }
+    // Wide single-pass COL_X_MAJOR CUDA Graph capture & replay bit-identity check at R=192 and R=256.
+    for (int R : {192, 256}) {
+        const size_t lo_b = static_cast<size_t>(R) * hc_lr * sizeof(float);
+        const size_t inj_b = static_cast<size_t>(R) * hc * sizeof(float);
+        const size_t mix_b = static_cast<size_t>(R) * n_embd * sizeof(float);
+        const size_t q_b = static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(n_embd);
+        if (!q4_gr_planes_down_silu_q8(d_w_dn_260, d_xn_xq, d_lo, d_lo_xq, d_inj,
+                                       d_scratch, scratch_floats, hc_dim, hc_lr, hc, true, R, st) ||
+            !q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix, d_mix_xq, n_embd, hc, hc_lr, R, st)) {
+            std::fprintf(stderr, "FAIL: wide eager run before graph capture (R=%d)\n", R);
+            std::exit(1);
+        }
+        std::vector<float> e_lo(static_cast<size_t>(R) * hc_lr);
+        std::vector<float> e_inj(static_cast<size_t>(R) * hc);
+        std::vector<float> e_mix(static_cast<size_t>(R) * n_embd);
+        std::vector<uint8_t> e_q(q_b);
+        ck(cudaMemcpyAsync(e_lo.data(), d_lo, lo_b, cudaMemcpyDeviceToHost, st), "d2h wide e_lo");
+        ck(cudaMemcpyAsync(e_inj.data(), d_inj, inj_b, cudaMemcpyDeviceToHost, st), "d2h wide e_inj");
+        ck(cudaMemcpyAsync(e_mix.data(), d_mix, mix_b, cudaMemcpyDeviceToHost, st), "d2h wide e_mix");
+        ck(cudaMemcpyAsync(e_q.data(), d_mix_xq, q_b, cudaMemcpyDeviceToHost, st), "d2h wide e_q");
+        ck(cudaStreamSynchronize(st), "sync wide eager");
+
+        ck(cudaMemsetAsync(d_lo, 0, lo_b, st), "z wide lo");
+        ck(cudaMemsetAsync(d_inj, 0, inj_b, st), "z wide inj");
+        ck(cudaMemsetAsync(d_mix, 0, mix_b, st), "z wide mix");
+        ck(cudaMemsetAsync(d_mix_xq, 0, q_b, st), "z wide q");
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "wide begin cap");
+        if (!q4_gr_planes_down_silu_q8(d_w_dn_260, d_xn_xq, d_lo, d_lo_xq, d_inj,
+                                       d_scratch, scratch_floats, hc_dim, hc_lr, hc, true, R, st) ||
+            !q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix, d_mix_xq, n_embd, hc, hc_lr, R, st)) {
+            std::fprintf(stderr, "FAIL: wide graph capture launch (R=%d)\n", R);
+            std::exit(1);
+        }
+        ck(cudaStreamEndCapture(st, &g), "wide end cap");
+        ck(cudaGraphInstantiateWithFlags(&ge, g, 0), "wide inst");
+        ck(cudaGraphDestroy(g), "wide destroy g");
+        ck(cudaGraphLaunch(ge, st), "wide launch g");
+        std::vector<float> g_lo(static_cast<size_t>(R) * hc_lr);
+        std::vector<float> g_inj(static_cast<size_t>(R) * hc);
+        std::vector<float> g_mix(static_cast<size_t>(R) * n_embd);
+        std::vector<uint8_t> g_q(q_b);
+        ck(cudaMemcpyAsync(g_lo.data(), d_lo, lo_b, cudaMemcpyDeviceToHost, st), "d2h wide g_lo");
+        ck(cudaMemcpyAsync(g_inj.data(), d_inj, inj_b, cudaMemcpyDeviceToHost, st), "d2h wide g_inj");
+        ck(cudaMemcpyAsync(g_mix.data(), d_mix, mix_b, cudaMemcpyDeviceToHost, st), "d2h wide g_mix");
+        ck(cudaMemcpyAsync(g_q.data(), d_mix_xq, q_b, cudaMemcpyDeviceToHost, st), "d2h wide g_q");
+        ck(cudaStreamSynchronize(st), "sync wide graph");
+        ck(cudaGraphExecDestroy(ge), "wide destroy ge");
+        if (g_lo != e_lo || g_inj != e_inj || g_mix != e_mix || g_q != e_q) {
+            std::fprintf(stderr, "FAIL: wide COL_X_MAJOR CUDA Graph replay mismatch (R=%d)\n", R);
+            std::exit(1);
+        }
+    }
+    strata::poly::cuda_batch_mtp_wide_override(-1);
 
     // CUDA Graph capture & replay bit-identity check at R=16 and R=32
     for (int R : {16, 32}) {
