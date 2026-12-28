@@ -37,7 +37,6 @@
 #include "../src/poly/dflash2_a10_test.hpp"
 #include "../src/poly/dflash2_ctx_mpp_test.hpp"
 #include "../src/poly/df2_batch_a10.hpp"
-#include "../src/poly/gemm_swizzle.hpp"
 #include "ggml.h"
 
 #include <algorithm>
@@ -365,7 +364,6 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     p::metal_df2_attn_1pass_set_override(1);
     p::metal_df2_ring_cow_set_override(1);
     p::metal_df2_large_m_set_override(1);
-    md::metal_gemm_swizzle_set_override(1, false);
 
     auto lower_env = [](const char* name) -> std::string {
         const char* raw = std::getenv(name);
@@ -428,7 +426,6 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
         expect_false(p::metal_qsa_score_r256_enabled(), "metal_qsa_score_r256_enabled");
         expect_false(p::metal_qsa_score_r256_grouped_enabled(), "metal_qsa_score_r256_grouped_enabled");
         expect_false(md::qsa_score_r256_mpp_ready(), "qsa_score_r256_mpp_ready");
-        expect_false(md::metal_gemm_swizzle_enabled(), "metal_gemm_swizzle_enabled");
     };
 
     // 1. Live host topology
@@ -455,7 +452,6 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     md::set_hw_topo_override_for_test(nullptr);
 
     // Restore all opt-in overrides before default-Ultra force_m3 and reversibility checks.
-    md::metal_gemm_swizzle_set_override(-1, false);
     p::metal_df2_large_m_set_override(-1);
     p::metal_df2_ring_cow_set_override(-1);
     p::metal_df2_attn_1pass_set_override(-1);

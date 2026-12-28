@@ -343,36 +343,15 @@ void test_empirical_mode_policy_and_transitions() {
     constexpr int kMaxD = kBlkCap - 1;
     const float probs_hi[kMaxD] = {0.92f, 0.88f, 0.85f, 0.80f, 0.75f, 0.70f, 0.65f};
 
-    // Default-OFF invariant and preserved n_act <= 16 -> 64 cap under step_r256,
-    // plus opt-in STRATA_POLY_STEP_R256_LOW_C_CAP custom low_c_cap & [64, 256] clamping.
+    // Default-OFF invariant and preserved n_act <= 16 -> 64 cap under step_r256.
     ConcaveStepCostModel cost(256, 8, 256, 64);
     CHECK(!cost.empirical_mode());
     CHECK(metal_step_r256_effective_r_cap(true, 16, 256) == 64);
     CHECK(metal_step_r256_effective_r_cap(true, 1, 256) == 64);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 48) == 48);
+    CHECK(metal_step_r256_effective_r_cap(true, 17, 256) == 256);
     CHECK(metal_step_r256_effective_r_cap(true, 64, 256) == 256);
-    CHECK(metal_step_r256_effective_r_cap(false, 16, 256, 127) == 256);
-    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 80) == 80);
-    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 96) == 96);
-    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 112) == 112);
-    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 127) == 127);
-    CHECK(metal_step_r256_effective_r_cap(true, 16, 90, 127) == 90);
-    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 32) == 64);
-    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 512) == 256);
-    CHECK(metal_step_r256_effective_r_cap(true, 17, 256, 80) == 256);
-    using strata::poly::parse_step_r256_low_c_cap_env;
-    CHECK(parse_step_r256_low_c_cap_env(nullptr) == 64);
-    CHECK(parse_step_r256_low_c_cap_env("") == 64);
-    CHECK(parse_step_r256_low_c_cap_env("   ") == 64);
-    CHECK(parse_step_r256_low_c_cap_env("0") == 64);
-    CHECK(parse_step_r256_low_c_cap_env("-80") == 64);
-    CHECK(parse_step_r256_low_c_cap_env("abc") == 64);
-    CHECK(parse_step_r256_low_c_cap_env("80x") == 64);
-    CHECK(parse_step_r256_low_c_cap_env("32") == 64);
-    CHECK(parse_step_r256_low_c_cap_env("64") == 64);
-    CHECK(parse_step_r256_low_c_cap_env(" 96 ") == 96);
-    CHECK(parse_step_r256_low_c_cap_env("127") == 127);
-    CHECK(parse_step_r256_low_c_cap_env("256") == 256);
-    CHECK(parse_step_r256_low_c_cap_env("512") == 256);
+    CHECK(metal_step_r256_effective_r_cap(false, 16, 256) == 256);
 
     cost.set_empirical_mode(true);
     CHECK(cost.empirical_mode());

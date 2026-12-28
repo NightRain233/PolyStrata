@@ -3092,15 +3092,10 @@ void Qwen4::load_block_drafter() {
     const bool want_win_batch_df2 =
         opt_.batch > 0 && batch_df2_enabled() && !partial_cache_pred && !split_ && !next_ && !pass_ && !basinkv_on() &&
         kv_ring() == 0 && !loop_on() && (opt_.batch + 1) <= DFlash2Drafter::kMaxBatchSlots;
-    const int env_batch_df2_k = [] {
-        const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
-        return (v && *v) ? std::atoi(v) : -1;
-    }();
     const bool want_multi_df2 =
         !want_win_batch_df2 && opt_.batch > 0 && !split_ && !next_ && !basinkv_on() && (opt_.batch + 1) <= 16 &&
-        (env_batch_df2_k > 0 ||
-         (env_batch_df2_k < 0 && (!draft_ || effective_batch_mtp_mode() == BatchMtpMode::kOff)));
-    const bool explicit_multi_df2 = want_multi_df2 && (batch_df2_enabled() || env_batch_df2_k > 0);
+        (!draft_ || effective_batch_mtp_mode() == BatchMtpMode::kOff);
+    const bool explicit_multi_df2 = want_multi_df2 && batch_df2_enabled();
     const bool want_batch_df2 = false;
     if (split_ || (opt_.batch > 0 && !hybrid_df2_enabled() && !want_win_batch_df2 && !explicit_multi_df2)) {
         std::fprintf(stderr, "strata-poly: DFlash2 drafter disabled (%s)\n",
@@ -3245,12 +3240,7 @@ void Qwen4::load_block_drafter() {
     {
         h_df2_ring_ = (float*) hmalloc((size_t) kDf2Ring * tap_floats * sizeof(float), "DFlash2 prompt tap ring");
 #if defined(STRATA_GPU_METAL)
-        const bool df2_zero_blit = [] {
-            const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT");
-            if (zb && *zb) return zb[0] == '1';
-            return metal_detail::metal_autotune_enabled();
-        }();
-        if (df2_zero_blit) {
+        if (metal_detail::metal_autotune_enabled()) {
             void* dev_ring = nullptr;
             if (cudaHostGetDevicePointer(&dev_ring, h_df2_ring_, 0) == cudaSuccess && dev_ring) {
                 d_df2_ring_ = static_cast<float*>(dev_ring);
@@ -6122,12 +6112,7 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
 
     const bool simt_k8_on = simt_standalone || poly::metal_gr_a10_down_inj_simt_k8_enabled();
     const int min_n = (simt_k8_on || (bf16_up_mixed && down_is_k8)) ? 1 : 4;
-    const int max_n = simt_standalone
-                          ? 8
-                          : ((poly::metal_gr_a10_v3_enabled() || simt_k8_on ||
-                              poly::gr_a10_v5_enabled() || (bf16_up_mixed && down_is_k8))
-                                 ? 32
-                                 : 16);
+    const int max_n = simt_standalone ? 8 : 32;
     if (n < min_n || n > max_n) return false;
     if (simt_standalone && use_cached_part_ss) return false;
     const bool allow_xq_a10 = a10_on && poly::metal_gr_a10_allow_xq_enabled();
@@ -16552,7 +16537,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             return;
         }
         const bool try_a10_ss =
-            opt_.metal_optimize && poly::metal_gr_a10_v3_norm_enabled() && !layer_major_read_ && !loop_on() &&
+            opt_.metal_optimize && poly::metal_gr_a10_enabled() && !layer_major_read_ && !loop_on() &&
             !whole_chunk_end_ && !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
             moe_left_scale_ == nullptr && hc_ == 4 && (n_embd_ % 128) == 0 && n_embd_ <= 4096 &&
             n >= poly::metal_a10_small_n_moe_min_rows() && n <= 32;
@@ -17340,14 +17325,6 @@ int64_t Qwen4::bco_df2_tail_len() noexcept {
         return (int64_t) std::clamp<long>(parsed, 32L, 2048L);
     }();
     return tail;
-}
-
-bool Qwen4::metal_solo_df2_chain_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_SOLO_DF2_CHAIN");
-        return v && v[0] == '1';
-    }();
-    return on;
 }
 
 bool Qwen4::pack_qsa_par_enabled() noexcept {
@@ -22706,23 +22683,8 @@ void Qwen4::guess_block(int32_t token) {
 
 bool Qwen4::can_draft_extend() const {
     if (next_) return next_->can_draft_extend();
-    const bool slot_ok =
-#if defined(STRATA_GPU_METAL)
-        (opt_.batch == 0) || (metal_solo_df2_chain_enabled() && bound_ == 0 && metal_win_batch_df2_active());
-#else
-        (opt_.batch == 0);
-#endif
-    return df2_ != nullptr && !dmtp_ && df2_->chain_supported() && !next_ && !split_ && slot_ok &&
+    return df2_ != nullptr && !dmtp_ && df2_->chain_supported() && !next_ && !split_ && (opt_.batch == 0) &&
            ro_verify_supported() && can_burst_window() && dflash2_draw_context().temperature <= 0.0f;
-}
-
-bool Qwen4::solo_df2_chain_tuned() const {
-    if (next_) return next_->solo_df2_chain_tuned();
-#if defined(STRATA_GPU_METAL)
-    return metal_solo_df2_chain_enabled();
-#else
-    return false;
-#endif
 }
 
 int Qwen4::draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) {

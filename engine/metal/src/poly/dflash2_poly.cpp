@@ -531,7 +531,7 @@ bool df2_attn_batch_enabled() noexcept {
     return metal_detail::metal_tier_defaults_now().df2_attn_batch;
 }
 
-// Opt-in / rollback switches for compact draft LM head (TileQ6K_N8, solo A10 head).
+// Opt-in / rollback switch for compact draft LM head (TileQ6K_N8).
 // (STRATA_METAL_DF2_COMPACT_HEAD is resolved inside bind_head() so non-Apple10 keeps 0 extra VRAM by default.)
 bool df2_head_tile_q6k_n8_enabled() noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8");
@@ -555,19 +555,11 @@ bool df2_head_q6k_n8_wide_enabled_impl() noexcept {
     return gpu::metal::optimize() && df2_head_q6k_n8_wide_flag_on_impl();
 }
 
-bool df2_a10_solo_head_enabled() noexcept {
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_A10_SOLO_HEAD") != 0;
-}
-
 // ============================================================================
 // DFlash2 Turbo Suite opt-in flags & overrides (tier-resolved via hw_topo)
 // ============================================================================
-// STRATA_METAL_DF2_SPLITK is a rollback switch inside STRATA_METAL_DF2_A10:
-// defaults to 1 when DF2_A10=1, 0 disables Split-K (forces sk=1), and is
-// completely inactive when DF2_A10=0.
 
 std::atomic<int> g_override_df2_a10{-1};
-std::atomic<int> g_override_df2_splitk{-1};
 std::atomic<int> g_override_df2_q8_v2{-1};
 std::atomic<int> g_override_df2_conv_vec{-1};
 std::atomic<int> g_override_df2_kv_fp16{-1};
@@ -583,12 +575,6 @@ bool df2_a10_flag_on() noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_A10");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().df2_a10;
-}
-
-bool df2_splitk_flag_on() noexcept {
-    const int ov = g_override_df2_splitk.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_SPLITK") != 0;
 }
 
 int df2_q8_v2_flag_val_impl() noexcept {
@@ -1152,7 +1138,7 @@ struct Df2A10Cfg {
 Df2A10Cfg select_df2_a10_cfg(int n_in, int total_rows, uint32_t total_tiles_16) noexcept {
     if (total_rows >= 10240 && (n_in % (32 * 4)) == 0) return {32, 4, 1};
     if (total_rows >= 4096 && (n_in % (32 * 4)) == 0) return {16, 4, 1};
-    if (df2_splitk_flag_on() && total_tiles_16 <= kDf2MaxSkTiles) {
+    if (total_tiles_16 <= kDf2MaxSkTiles) {
         if (total_rows <= 2048 && n_in >= 8192 && 4u <= kDf2MaxSk && (n_in % (32 * 4 * 4)) == 0) {
             return {16, 4, 4};
         }
@@ -1851,11 +1837,11 @@ int df2_a10_q8_v2_max_tile(int mode, int n_in, int total_rows, uint32_t total_ti
         total_rows >= 2048 && (n_in % 256) == 0) {
         return 32;
     }
-    if (total_rows >= 1024 && df2_splitk_flag_on() &&
+    if (total_rows >= 1024 &&
         total_tiles_16 <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
         return 32;
     }
-    if (total_rows < 1024 && df2_splitk_flag_on() &&
+    if (total_rows < 1024 &&
         total_tiles_16 * 2u <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
         return 32;
     }
@@ -1883,12 +1869,12 @@ Df2A10V2Plan df2_a10_q8_v2_select(int mode, int n_in, int total_rows, uint32_t t
         return {Df2A10V2Plan::kCoopPadM32, 16, 8, 1};
     }
     if (total_rows >= 1024) {
-        if (df2_splitk_flag_on() && total_tiles_16 <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
+        if (total_tiles_16 <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
             return {Df2A10V2Plan::kCoopPadM32, 16, 8, 2};
         }
         return p;
     }
-    if (df2_splitk_flag_on() && total_tiles_16 * 2u <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
+    if (total_tiles_16 * 2u <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
         return {Df2A10V2Plan::kCoopPad, 16, 8, 2};
     }
     return p;
@@ -2700,7 +2686,6 @@ struct DFlash2Drafter::Impl {
 
     struct RuntimeModeKey {
         bool df2_a10 = false;
-        bool df2_splitk = false;
         int df2_q8_v2 = 0;
         bool df2_large_m = false;
         bool df2_large_m_sk = false;
@@ -2716,7 +2701,7 @@ struct DFlash2Drafter::Impl {
         int tree16_width_d2 = 0;
         int tree16_off_spine_permille = 0;
         bool operator==(const RuntimeModeKey& o) const noexcept {
-            return df2_a10 == o.df2_a10 && df2_splitk == o.df2_splitk &&
+            return df2_a10 == o.df2_a10 &&
                    df2_q8_v2 == o.df2_q8_v2 && df2_large_m == o.df2_large_m &&
                    df2_large_m_sk == o.df2_large_m_sk &&
                    df2_conv_vec == o.df2_conv_vec &&
@@ -4001,7 +3986,6 @@ struct DFlash2Drafter::Impl {
     RuntimeModeKey current_runtime_mode() const noexcept {
         RuntimeModeKey k{};
         k.df2_a10 = (wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
-        k.df2_splitk = k.df2_a10 && df2_splitk_flag_on();
         k.df2_q8_v2 = k.df2_a10 ? df2_q8_v2_mode_impl() : 0;
         k.df2_large_m = k.df2_a10 && metal_df2_large_m_enabled() && large_m_cached;
         k.df2_large_m_sk = k.df2_large_m && metal_df2_large_m_sk_enabled();
@@ -5288,7 +5272,7 @@ struct DFlash2Drafter::Impl {
                           ndraft, st);
             } else {
                 bool head_done = false;
-                if (poly::metal_dense_a10_enabled() && df2_a10_solo_head_enabled() && !head_indexed &&
+                if (poly::metal_dense_a10_enabled() && !head_indexed &&
                     xh_head != nullptr && size_t(ndraft) * size_t(N) <= xh_head_elems &&
                     n_dvocab >= 4096 &&
                     poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, ndraft)) {
@@ -10844,14 +10828,6 @@ bool df2_a10_enabled() noexcept {
 
 void df2_a10_set_override(int v) noexcept {
     g_override_df2_a10.store(v, std::memory_order_relaxed);
-}
-
-bool df2_splitk_enabled() noexcept {
-    return df2_a10_enabled_impl() && df2_splitk_flag_on();
-}
-
-void df2_splitk_set_override(int v) noexcept {
-    g_override_df2_splitk.store(v, std::memory_order_relaxed);
 }
 
 int df2_q8_v2_mode() noexcept {

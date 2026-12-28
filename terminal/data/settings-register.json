@@ -22572,39 +22572,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_A10_BATCH_R32",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/dense_a10.cpp",
-     "line": 76,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "05d8e1f8c6",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "fae576cbd7",
-   "last_date": "2026-12-23",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Widens Apple10 decode row cap from 16 to 32 when STRATA_METAL_DENSE_A10=1 (=0 reverts to 16).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_A10_SERIAL_FUSE",
    "backends": [
     "metal"
@@ -23060,45 +23027,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_BATCH_DF2_K",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/main.cpp",
-     "line": 5322,
-     "backend": "metal",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 2671,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "-1",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "94a34d1044",
-   "first_date": "2026-12-17",
-   "since": null,
-   "last_commit": "b218933cf2",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Overrides Metal multi-slot batched DFlash2 draft count per active slot (0 disables; unset prefers native --batch-mtp when active and falls back to R<=16 multi-slot DFlash2 when native MTP is absent or off).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_BATCH_DF2_MAX_ROWS",
    "backends": [
     "metal"
@@ -23127,7 +23055,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Total row budget cap (1..64; 0 = uncapped) for Metal multi-slot batched DFlash2 step_multi() verification. Dynamically clamps per-slot draft depth k_batch = min(k_want, floor(min(step_multi_max_rows(), max_rows)/active_slots) - 1, block_cap, kMaxDrafts). Default 6 on verified Apple9 tiers (apple9-m4-16g and apple9-m3-24g) under STRATA_METAL_AUTOTUNE (bypassed when STRATA_METAL_BATCH_DF2_K is set explicitly and this var is unset); 0 (uncapped) on other Metal tiers (including apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Total row budget cap (1..64; 0 = uncapped) for Metal multi-slot batched DFlash2 step_multi() verification. Dynamically clamps per-slot draft depth k_batch = min(k_want, floor(min(step_multi_max_rows(), max_rows)/active_slots) - 1, block_cap, kMaxDrafts). Default 6 on verified Apple9 tiers (apple9-m4-16g and apple9-m3-24g) under STRATA_METAL_AUTOTUNE; 0 (uncapped) on other Metal tiers (including apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24811,39 +24739,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_DF2_A10_SOLO_HEAD",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 535,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "05d8e1f8c6",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "05d8e1f8c6",
-   "last_date": "2026-12-22",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Apple10 dense_a10 solo LM head dispatch in DFlash2 under STRATA_METAL_DENSE_A10=1 (=0 disables).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_DF2_ATTN_1PASS",
    "backends": [
     "metal"
@@ -25471,39 +25366,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_DF2_SPLITK",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 564,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "2fe9d2fd83",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "2fe9d2fd83",
-   "last_date": "2026-12-22",
-   "status": "rollback",
-   "owner": "metal/poly",
-   "note": "Rollback switch for cross-TG Split-K inside STRATA_METAL_DF2_A10=1 (default ON =1 when DF2_A10 is enabled, =0 forces sk=1; inactive when DF2_A10=0).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_DF2_TOPK_VEC4",
    "backends": [
     "metal"
@@ -25535,39 +25397,6 @@
    "since": null,
    "last_commit": null,
    "last_date": null
-  },
-  {
-   "name": "STRATA_METAL_DF2_ZERO_BLIT",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 2628,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "395fed10ef",
-   "first_date": "2026-12-11",
-   "since": null,
-   "last_commit": "cf15a7c276",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Metal UMA zero-blit DFlash2 draft/verify handoff skipping explicit host-device copies (default ON on Apple Silicon when STRATA_METAL_AUTOTUNE is enabled; =0 disables, =1 forces).",
-   "retire_after": "",
-   "retired_in": ""
   },
   {
    "name": "STRATA_METAL_DISK_KV_DIRECT_MOUNT",
@@ -27273,39 +27102,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_GEMM_SWIZZLE",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/gemm_swizzle.cpp",
-     "line": 43,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Opt-in Apple10 Metal 4 MPP 2D Swizzle-M (GROUP_M=8) dense GEMM with 64x64_sg2 and 128x64_sg4 tiles for FP16/BF16 and per-row INT8 prefill (0=off [default], 1=on; fails closed on non-Apple10 with 0 extra pipelines and 0 extra bytes).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_GEMM_TILES",
    "backends": [
     "metal"
@@ -27621,40 +27417,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 Metal 4 row-ceiling unlock raising gr_a10_b32 from rows <= 64 to rows <= 127 (requires STRATA_METAL_GR_A10_B32=1; overridden by STRATA_METAL_GR_A10_B32_R256=1). Keeps rows >= 128 on gr_mpp_i8. Uses a separate lazy process-lifetime 128-row-aligned scratch (~3.52 MiB main + ~72.5 KiB devlo) and allocates strictly 0 bytes when disabled or on non-Apple10. Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1; OFF on apple10-64g+, apple10-base-64g+, other Metal tiers, future Apple11, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_GR_A10_B32_R256",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 50,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 row-ceiling unlock raising gr_a10_b32 from rows <= 64 to rows <= 256 (requires STRATA_METAL_GR_A10_B32=1). Uses a separate lazy process-lifetime R256 scratch (~7.03 MiB main + ~145 KiB devlo) and allocates strictly 0 bytes when disabled or on non-Apple10.",
+   "note": "Apple10 Metal 4 row-ceiling unlock raising gr_a10_b32 from rows <= 64 to rows <= 127 (requires STRATA_METAL_GR_A10_B32=1). Keeps rows >= 128 on gr_mpp_i8. Uses a separate lazy process-lifetime 128-row-aligned scratch (~3.52 MiB main + ~72.5 KiB devlo) and allocates strictly 0 bytes when disabled or on non-Apple10. Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1; OFF on apple10-64g+, apple10-base-64g+, other Metal tiers, future Apple11, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27787,72 +27550,6 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in (=1, default 0 OFF) Apple10 atomic-free Split-K (sk=8) MPP TileQ8_0_K8 GR down+inject with prologue-fused reduction and inline out_inj write in GR up for rows 9..16 (hc=4, hc_lr=256); automatically enables TileQ8_0_K8 repack of HC weights (when --metal-optimize is set without --dense-requant); rows <= 8 remain byte-identical on default path; fails closed on non-Apple10 or ineligible shapes. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+ and apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_GR_A10_V3",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 72,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "05d8e1f8c6",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "05d8e1f8c6",
-   "last_date": "2026-12-22",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Apple10 gr_a10 v3 wide-row (up to 32 rows) kernel under STRATA_METAL_GR_A10=1 (=0 reverts to v1).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_GR_A10_V3_NORM",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 82,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "05d8e1f8c6",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "05d8e1f8c6",
-   "last_date": "2026-12-22",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Fused MoE-combine + GR-write partial sum-of-squares cache for next-layer gr_a10 norm under STRATA_METAL_GR_A10=1 (=0 disables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31581,39 +31278,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_PREFILL_AGG_REQUIRE_ALL_A10",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 40632,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": "2026-12-25",
-   "since": null,
-   "last_commit": null,
-   "last_date": "2026-12-25",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Default OFF (0). Graduation-candidate opt-in: when =1/true/on/yes, disable long-context Metal MoE aggregation (prefer_agg_long) if any MoE layer uses TileQ6K_N8 repacking (planar_q6_n8, unsupported by moe_rows_agg()), and otherwise keep aggregation enabled unless at least one MoE layer exists and ALL MoE layers in [lo_, hi_) are A10-ready (alignment checked via shared metal_moe_mpp_a10_off_aligned(), covering Q4_K/Q5_K/Q6_K/Q8_0 and opt-in Q3_K/IQ3_XXS/IQ3_S/IQ4_XS under STRATA_METAL_PREFILL_A10_MOE_Q3=1). Prevents packs mixing A10-ready non-planar_q6_n8 layers with non-A10 layers (e.g. IQ3_S + IQ2_S) from dropping non-A10 layers onto unaggregated mmq. Unset/empty/0/false preserves legacy !any_a10_moe && want_agg_long behavior.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_PREFILL_FUSE",
    "backends": [
     "metal"
@@ -33966,39 +33630,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_SOLO_DF2_CHAIN",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13791,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "b218933cf2",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "b218933cf2",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Default OFF (0); set =1 to enable chained single-stream DFlash2 speculation under Metal --batch mode.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_SPIN",
    "backends": [
     "metal"
@@ -34034,39 +33665,6 @@
    "status": "research",
    "owner": "metal/mtl_rt",
    "note": "[auto] not documented for users; code default not readable from the call",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_SPLITK_A10",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/dense_a10.cpp",
-     "line": 67,
-     "backend": "metal",
-     "fn": "parse_optional_bool_env"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "05d8e1f8c6",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "05d8e1f8c6",
-   "last_date": "2026-12-22",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Split-K dispatch ablation toggle for dense_a10 under STRATA_METAL_DENSE_A10=1 (=0 disables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -34933,39 +34531,6 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Zero-blit direct host read of UMA d_picks_ after stream sync on Metal (=0 uses async copy).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_UMA_SWAP",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 18622,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly/metal",
-   "note": "Opt-in zero-blit direct UMA host writes for Metal expert swaps in Engine::follow_loop() with batch-deduplicated st_ freed fence in Engine::follow() (0/off/false=default legacy swap_st_ blit path, 1/on/true=direct UMA host writes; strictly default OFF on all hardware tiers).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58197,39 +57762,6 @@
    "status": "default",
    "owner": "poly",
    "note": "[reviewed] a step's rows in two halves so the card's layer and the CPU's experts overlap, on unless =0 (engine/src/poly/engine.cpp:6062)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_STEP_R256_LOW_C_CAP",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/main.cpp",
-     "line": 6954,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "64",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "exploratory: opt-in row cap (default 64, clamped [64, 256]) for n_act <= 16 when STRATA_METAL_STEP_R256=1 is active, enabling controlled low-concurrency Gate 0 validation at R=80/96/112/127 without changing the default 64 cap.",
    "retire_after": "",
    "retired_in": ""
   },

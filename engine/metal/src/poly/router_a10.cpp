@@ -356,9 +356,8 @@ struct RouterA10RouteGroupArgs {
 };
 static_assert(sizeof(RouterA10RouteGroupArgs) == 56);
 
-// Lazy, process-lifetime device scratch (128 KiB + 4 KiB for 1x16-row tile under A10_BATCH_R32=0,
-// 256 KiB + 8 KiB for 2x16-row tiles under A10_BATCH_R32=1, with 128 B cache-line stride per tile_arrive
-// counter; 0 bytes on non-Apple10 or when disabled).
+// Lazy, process-lifetime device scratch (256 KiB + 8 KiB for 2x16-row tiles, with 128 B cache-line
+// stride per tile_arrive counter; 0 bytes on non-Apple10 or when disabled).
 // Never calls free_device() during execution or Metal ICB graph capture; any superseded 1-tile pointers
 // stay alive in `retired` until process exit.
 struct RouterScratchSnap {
@@ -387,8 +386,8 @@ struct RouterA10Scratch {
     }
 
     bool ensure(uint32_t need_m_tiles = 0u, void* stream = nullptr, RouterScratchSnap* out = nullptr) {
-        const uint32_t pref = metal_a10_batch_r32_enabled() ? uint32_t(kMaxRouterMTiles) : 1u;
-        const uint32_t target = std::min(uint32_t(kMaxRouterMTiles), std::max(need_m_tiles, pref));
+        (void) need_m_tiles;
+        const uint32_t target = uint32_t(kMaxRouterMTiles);
         if (!out && ready_m_tiles.load(std::memory_order_acquire) >= target) return true;
         std::lock_guard<std::mutex> lk(mu);
         if (ready_m_tiles.load(std::memory_order_relaxed) >= target) {

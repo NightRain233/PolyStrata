@@ -59,7 +59,6 @@ struct ResetOverrides {
         md::df2_topk_vec4_set_override(-1);
         md::set_hw_topo_override_for_test(nullptr);
         md::df2_a10_set_override(-1);
-        md::df2_splitk_set_override(-1);
         md::df2_q8_v2_set_override(-1);
         md::df2_kv_fp16_set_override(-1);
         g::metal::set_optimize(true);
@@ -491,32 +490,24 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(p::metal_df2_batch_m32_nosk_enabled(), "m32_nosk=1 must enable m32_nosk independently");
 
         // Selector checks for M=17..32 zero-atomic sk=1 policy
-        md::df2_splitk_set_override(0);
         p::metal_df2_batch_m32_nosk_set_override(0);
-        expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "none") == 0,
-               "m32_nosk=0 splitk=0 2048x2048 -> none");
-        md::df2_splitk_set_override(1);
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8_s2") == 0,
-               "m32_nosk=0 splitk=1 2048x2048 -> pad_m32_16_k8_s2");
-        md::df2_splitk_set_override(0);
+               "m32_nosk=0 2048x2048 -> pad_m32_16_k8_s2");
         p::metal_df2_batch_m32_nosk_set_override(1);
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8") == 0,
-               "m32_nosk=1 splitk=0 2048x2048 -> pad_m32_16_k8");
+               "m32_nosk=1 2048x2048 -> pad_m32_16_k8");
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 256, 2048, 24), "pad_m32_16_k8") == 0,
                "m32_nosk=1 n_in=256 total_rows=2048 -> pad_m32_16_k8");
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 128, 2048, 24), "none") == 0,
                "m32_nosk=1 n_in=128 (n_in%256!=0) total_rows=2048 -> none");
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 384, 2048, 24), "none") == 0,
                "m32_nosk=1 n_in=384 (n_in%256!=0) total_rows=2048 -> none");
-        expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2047, 24), "none") == 0,
-               "m32_nosk=1 splitk=0 total_rows=2047 (<2048) -> none");
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 5120, 24), "pad_m32_16_k8") == 0,
                "m32_nosk=1 total_rows=5120 (>kDf2MaxSkTilesPad) -> pad_m32_16_k8");
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 12288, 24), "pad_m32_32_k4") == 0,
                "m32_nosk=1 total_rows>=10000 -> pad_m32_32_k4");
-        md::df2_splitk_set_override(1);
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2047, 24), "pad_m32_16_k8_s2") == 0,
-               "m32_nosk=1 splitk=1 total_rows=2047 stays pad_m32_16_k8_s2");
+               "m32_nosk=1 total_rows=2047 stays pad_m32_16_k8_s2");
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 1536, 24), "pad_m32_16_k8_s2") == 0,
                "m32_nosk=1 total_rows<2048 stays pad_m32_16_k8_s2");
 
@@ -1556,8 +1547,7 @@ int test_m32_nosk_gemm_parity(g::Stream s, std::mt19937& rng) {
                 }
             }
 
-            // Force auto-select via df2_a10_v2_gemm_q8 with splitk=0 + m32_nosk=1 so ONLY sk=1 can run
-            md::df2_splitk_set_override(0);
+            // Auto-select via df2_a10_v2_gemm_q8 with m32_nosk=1 (all shapes have total_rows>=2048 -> sk=1)
             p::metal_df2_batch_m32_nosk_set_override(1);
             if (!md::df2_a10_v2_gemm_q8(wq_p, wd_p, d_xh.ptr, ygot_p, n_outs, n_mats, n_in, ncols, 1, s)) {
                 std::printf("FAIL m32_nosk %s(M=%d): auto-select sk=1 dispatch returned false\n", sh.tag, ncols);
@@ -1572,7 +1562,6 @@ int test_m32_nosk_gemm_parity(g::Stream s, std::mt19937& rng) {
 
             if (sk2_eligible) {
                 any_sk2_ran = true;
-                md::df2_splitk_set_override(1);
                 if (!md::df2_a10_v2_gemm_q8_explicit(wq_p, wd_p, d_xh.ptr, yref_p, n_outs, n_mats, n_in, ncols,
                                                      /*kind=*/1, /*tn=*/16, /*k_sg=*/8, /*sk=*/2, s)) {
                     std::printf("FAIL m32_nosk %s(M=%d): sk=2 reference dispatch returned false\n", sh.tag, ncols);
@@ -1831,7 +1820,6 @@ int test_icb_graph_replay(g::Stream s, std::mt19937& rng) {
 
         md::df2_a10_set_override(1);
         md::df2_q8_v2_set_override(1);
-        md::df2_splitk_set_override(0);
         p::metal_df2_batch_m32_nosk_set_override(1);
 
         g::Graph graph = nullptr;
@@ -1861,7 +1849,6 @@ int test_icb_graph_replay(g::Stream s, std::mt19937& rng) {
             }
 
             ck(g::graph_launch(exec, s));
-            md::df2_splitk_set_override(1);
             if (!md::df2_a10_v2_gemm_q8_explicit(wq_p, wd_p, d_xh.ptr, yref_p, n_outs, n_mats, n_in, ncols,
                                                  /*kind=*/1, /*tn=*/16, /*k_sg=*/8, /*sk=*/2, s)) {
                 std::printf("FAIL icb_m32_nosk replay %d: sk=2 ref returned false\n", it);
@@ -2362,7 +2349,6 @@ int test_large_m_gemm_parity(g::Stream s, std::mt19937& rng) {
     ResetOverrides guard;
     md::df2_a10_set_override(1);
     md::df2_q8_v2_set_override(1);
-    md::df2_splitk_set_override(1);
     p::metal_df2_batch_m32_nosk_set_override(1);
 
     struct Shape {
@@ -3224,7 +3210,6 @@ int test_drafter_graph_invalidation(std::mt19937& rng) {
     md::df2_kv_fp16_set_override(1);
     md::df2_a10_set_override(1);
     md::df2_q8_v2_set_override(1);
-    md::df2_splitk_set_override(1);
     p::metal_df2_batch_a10_mpp_set_override(0);
     p::metal_df2_batch_m32_nosk_set_override(0);
     p::metal_df2_large_m_set_override(0);
@@ -4113,7 +4098,6 @@ int test_cow_slot_lifecycle(std::mt19937& rng) {
     md::df2_kv_fp16_set_override(1);
     md::df2_a10_set_override(1);
     md::df2_q8_v2_set_override(1);
-    md::df2_splitk_set_override(1);
     p::metal_df2_batch_a10_mpp_set_override(1);
     p::metal_df2_batch_m32_nosk_set_override(1);
     p::metal_df2_large_m_set_override(0);
@@ -4561,7 +4545,6 @@ int run_bench_c4d(g::Stream s) {
 
     md::df2_a10_set_override(1);
     md::df2_q8_v2_set_override(1);
-    md::df2_splitk_set_override(1);
     p::metal_df2_batch_m32_nosk_set_override(1);
     p::metal_df2_batch_a10_mpp_set_override(1);
     if (!md::df2_a10_v2_compile_all_pipelines() || !p::metal_df2_large_m_ready()) {

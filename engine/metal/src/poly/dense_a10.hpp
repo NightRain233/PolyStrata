@@ -17,23 +17,6 @@ bool metal_dense_a10_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_DENSE_A10 (-1 = env default, 0 = off, 1 = on).
 void metal_dense_a10_set_override(int v) noexcept;
 
-/// Independent ablation gate (STRATA_METAL_SPLITK_A10, default ON when metal_dense_a10_enabled()).
-/// Setting STRATA_METAL_SPLITK_A10=0 disables only single-dispatch Cross-TG Split-K in dense_a10
-/// (falling back to sk=1) while keeping dense_a10 active.
-bool metal_splitk_a10_enabled() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_SPLITK_A10 (-1 = env default, 0 = off, 1 = on).
-void metal_splitk_a10_set_override(int v) noexcept;
-
-/// Independent ablation gate (STRATA_METAL_A10_BATCH_R32, default ON when metal_dense_a10_enabled()).
-/// Unlocks Apple10 batched decode fast paths (`rows_of_ && in_step_`) and widens dense/moe/router/gr
-/// decode row cap from 16 to 32. Setting STRATA_METAL_A10_BATCH_R32=0 reverts to Checkpoint #4
-/// (`rows <= 16` and single-sequence-only gates).
-bool metal_a10_batch_r32_enabled() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_A10_BATCH_R32 (-1 = env default, 0 = off, 1 = on).
-void metal_a10_batch_r32_set_override(int v) noexcept;
-
 /// Opt-in gate (STRATA_METAL_DENSE_A10_TM32_LARGE, default OFF):
 /// Enables register-level weight reuse (TM=32, grid.z=1) strictly for Q8_0 (type=8) {32, 4, 1}
 /// with rows in [17, 32], total_no >= 8192, ni >= 1024, and ni % 128 == 0.
@@ -127,7 +110,7 @@ void metal_dense_a10_bf16_k8_r32_set_override(int v) noexcept;
 bool metal_dense_a10_bf16_fits(int type, int ni, int no, int rows) noexcept;
 bool metal_dense_a10_bf16_many_fits(int type, int ni, const int* n_outs, int count, int rows) noexcept;
 
-/// Active maximum decode rows for Apple10 dense/moe/router kernels: 32 when metal_a10_batch_r32_enabled(),
+/// Active maximum decode rows for Apple10 dense/moe/router kernels: 32 when metal_dense_a10_enabled(),
 /// else 16.
 int metal_a10_max_decode_rows() noexcept;
 
@@ -236,9 +219,6 @@ bool dense_a10_mul_many_f16_cfg(int type, const void* const* ws, const void* x_h
                                 int tn, int k_sg, int sk, void* stream);
 bool dense_a10_mul_f16_q6k_v2_cfg(const void* w, const void* x_h, float* y,
                                   int ni, int no, int rows, int mode, void* stream);
-
-/// Pure env/override check for STRATA_METAL_SPLITK_A10 (default true unless explicitly set to 0).
-bool splitk_a10_flag_on() noexcept;
 
 /// Pure env/override check for STRATA_METAL_DENSE_A10_TM32_LARGE (default false unless explicitly set to 1).
 bool dense_a10_tm32_large_flag_on() noexcept;

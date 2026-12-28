@@ -341,62 +341,30 @@ ErrStat check_err(const std::vector<float>& got, const std::vector<float>& ref, 
     return st;
 }
 
-int test_splitk_a10_policy(bool is_a10) {
+int test_dense_a10_policy_flags(bool is_a10) {
     int bad = 0;
     auto expect = [&](bool cond, const char* msg) {
         if (!cond) {
-            std::printf("FAIL splitk_policy: %s\n", msg);
+            std::printf("FAIL dense_a10_policy: %s\n", msg);
             ++bad;
         }
     };
 
-    // With STRATA_METAL_SPLITK_A10 forced ON (default when dense_a10 active): narrow-N Q8_0 with ni >= 2048 selects Split-K
-    // (preserving K_SG == 8 for net >= 16 K-splits); ni < 2048 stays on 16_k8. Pin NO_SK2=0 for baseline checks.
+    // Narrow-N Q8_0 with ni >= 2048 selects Split-K (preserving K_SG == 8 for net >= 16 K-splits);
+    // ni < 2048 stays on 16_k8. Pin NO_SK2=0 for baseline checks.
     p::metal_dense_a10_no_sk2_set_override(0);
-    p::metal_splitk_a10_set_override(1);
-    expect(md::splitk_a10_flag_on(), "splitk override(1) must set flag ON");
     expect(std::string_view(md::dense_a10_pick_label(8, 4096, 2048)) == "16_k8_s2",
-           "wo 4096->2048 must select 16_k8_s2 when SPLITK_A10=1");
+           "wo 4096->2048 must select 16_k8_s2");
     expect(std::string_view(md::dense_a10_pick_label(8, 2048, 1024)) == "16_k8_s2",
-           "sh_gu 2048->1024 must select 16_k8_s2 when SPLITK_A10=1");
+           "sh_gu 2048->1024 must select 16_k8_s2");
     expect(std::string_view(md::dense_a10_pick_label(8, 512, 2048)) == "16_k8",
-           "sh_down 512->2048 (ni < 2048) must stay 16_k8 when SPLITK_A10=1");
+           "sh_down 512->2048 (ni < 2048) must stay 16_k8");
     expect(std::string_view(md::dense_a10_pick_label(8, 8192, 256)) == "16_k8_s4",
-           "gr_down 8192->256 must select 16_k8_s4 when SPLITK_A10=1");
+           "gr_down 8192->256 must select 16_k8_s4");
     expect(std::string_view(md::dense_a10_pick_label(8, 2048, 12352)) == "32_k4",
            "qkvz_ba 2048->12352 must stay 32_k4");
     expect(std::string_view(md::dense_a10_pick_label(8, 2048, 8192)) == "16_k4",
            "wq 2048->8192 must stay 16_k4");
-
-    // With STRATA_METAL_SPLITK_A10 forced OFF: only Cross-TG Split-K disables -> falls back to sk=1 (16_k8),
-    // while dense_a10 itself remains active on Apple10.
-    p::metal_splitk_a10_set_override(0);
-    expect(!md::splitk_a10_flag_on(), "splitk override(0) must set flag OFF");
-    expect(!p::metal_splitk_a10_enabled(), "metal_splitk_a10_enabled() must be false when override(0)");
-    expect(std::string_view(md::dense_a10_pick_label(8, 4096, 2048)) == "16_k8",
-           "wo 4096->2048 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 2048, 1024)) == "16_k8",
-           "sh_gu 2048->1024 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 512, 2048)) == "16_k8",
-           "sh_down 512->2048 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 8192, 256)) == "16_k8",
-           "gr_down 8192->256 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 2048, 12352)) == "32_k4",
-           "qkvz_ba must remain 32_k4 when SPLITK_A10=0");
-
-    if (is_a10) {
-        p::metal_dense_a10_set_override(1);
-        expect(p::metal_dense_a10_enabled(), "dense_a10 must stay active when SPLITK_A10=0");
-        expect(!p::metal_splitk_a10_enabled(), "splitk_a10 must stay disabled when SPLITK_A10=0");
-        p::metal_splitk_a10_set_override(1);
-        expect(p::metal_splitk_a10_enabled(), "splitk_a10 must enable when SPLITK_A10=1 on Apple10");
-        p::metal_dense_a10_set_override(-1);
-    } else {
-        p::metal_splitk_a10_set_override(1);
-        expect(!p::metal_splitk_a10_enabled(), "splitk_a10 must stay false on non-Apple10");
-    }
-
-    p::metal_splitk_a10_set_override(-1);
 
     // STRATA_METAL_DENSE_A10_Q6K_V2 gate policy check (0=off, 1=nw4_pipe, 2=nw4_lopipe, invalid->0)
     p::metal_dense_a10_q6k_v2_set_override(0);
@@ -423,18 +391,15 @@ int test_splitk_a10_policy(bool is_a10) {
 
     if (!is_a10) {
         p::metal_dense_a10_set_override(1);
-        p::metal_a10_batch_r32_set_override(1);
         p::metal_dense_a10_q6k_v2_set_override(1);
-        expect(!p::metal_a10_batch_r32_enabled(), "non-Apple10 must disable A10_BATCH_R32");
         expect(p::metal_dense_a10_q6k_v2_mode() == 0, "non-Apple10 must disable DENSE_A10_Q6K_V2=1");
         expect(!p::metal_dense_a10_fits(14, 2048, 248320, 4), "non-Apple10 Q6K_V2=1 fits must be false");
         p::warm_dense_a10_pipelines();
         p::metal_dense_a10_q6k_v2_set_override(2);
         expect(p::metal_dense_a10_q6k_v2_mode() == 0, "non-Apple10 must disable DENSE_A10_Q6K_V2=2");
         expect(p::metal_a10_max_decode_rows() == 16, "non-Apple10 max_decode_rows must stay 16");
-        expect(md::dense_a10_scratch_allocated_bytes() == 0, "non-Apple10 A10_BATCH_R32/Q6K_V2 check must allocate 0 bytes");
+        expect(md::dense_a10_scratch_allocated_bytes() == 0, "non-Apple10 Q6K_V2 check must allocate 0 bytes");
         p::metal_dense_a10_q6k_v2_set_override(-1);
-        p::metal_a10_batch_r32_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     } else {
         p::metal_dense_a10_set_override(1);
@@ -449,7 +414,6 @@ int test_splitk_a10_policy(bool is_a10) {
 
     // TM32_LARGE gate policy (opt-in, default OFF; Q8_0 {32,4,1} only for rows 17..32, total_no >= 8192)
     p::metal_dense_a10_no_sk2_set_override(0);
-    p::metal_splitk_a10_set_override(1);
     p::metal_dense_a10_q6k_v2_set_override(0);
     p::metal_dense_a10_tm32_large_set_override(-1);
     {
@@ -497,7 +461,6 @@ int test_splitk_a10_policy(bool is_a10) {
     p::metal_dense_a10_q6k_v2_set_override(-1);
 
     // Phase 1 Track B policy checks: NO_SK2 (0=off, 1=always 16_k8_d, 2=row-adaptive rows>=17), TN32_HOIST, FAST_MATH, PAD_ARRIVE
-    p::metal_splitk_a10_set_override(1);
     p::metal_dense_a10_no_sk2_set_override(0);
     expect(md::dense_a10_no_sk2_flag_val() == 0, "no_sk2 override(0) must return 0");
     expect(std::string_view(md::dense_a10_pick_label(8, 4096, 2048, 8)) == "16_k8_s2", "NO_SK2=0 wo r=8 must be 16_k8_s2");
@@ -543,8 +506,7 @@ int test_splitk_a10_policy(bool is_a10) {
         p::metal_dense_a10_set_override(-1);
     }
     p::metal_dense_a10_no_sk2_set_override(-1);
-    p::metal_splitk_a10_set_override(-1);
-    if (bad == 0) std::printf("PASS STRATA_METAL_SPLITK_A10 & A10_BATCH_R32 & TM32_LARGE & Q6K_V2 & P1B policy check (is_apple10=%d)\n", int(is_a10));
+    if (bad == 0) std::printf("PASS dense_a10 Split-K & TM32_LARGE & Q6K_V2 & P1B policy check (is_apple10=%d)\n", int(is_a10));
     return bad;
 }
 
@@ -553,7 +515,6 @@ int test_kquant_min_rows_policy(bool is_a10) {
         ~Guard() {
             p::metal_dense_a10_set_kquant_min_rows_override(-1);
             p::metal_dense_a10_q6k_v2_set_override(-1);
-            p::metal_a10_batch_r32_set_override(-1);
             p::metal_dense_a10_set_override(-1);
         }
     } guard;
@@ -618,7 +579,6 @@ int test_kquant_min_rows_policy(bool is_a10) {
                "non-Apple10 kquant_min_rows check must allocate 0 bytes");
     } else {
         p::metal_dense_a10_set_override(1);
-        p::metal_a10_batch_r32_set_override(1);
         p::metal_dense_a10_q6k_v2_set_override(0);
 
         p::metal_dense_a10_set_kquant_min_rows_override(0);
@@ -701,7 +661,7 @@ int test_apple10_policy() {
     p::metal_dense_a10_q6k_v2_set_override(0);  // pin Q6K_V2=0 for legacy v1 policy checks
     p::metal_dense_a10_set_override(0);
     expect(!p::metal_dense_a10_enabled(), "override(0) must disable dense_a10");
-    expect(!p::metal_a10_batch_r32_enabled(), "dense_a10=0 must disable a10_batch_r32");
+    expect(p::metal_a10_max_decode_rows() == 16, "dense_a10=0 must cap max_decode_rows at 16");
     expect(p::metal_dense_a10_q6k_v2_mode() == 0, "dense_a10=0 must disable q6k_v2");
     expect(!p::metal_dense_a10_fits(8, 2048, 8192, 8), "fits must be false when disabled");
     p::metal_dense_a10_set_override(1);
@@ -711,24 +671,14 @@ int test_apple10_policy() {
     g::metal::set_optimize(true);
     expect(p::metal_dense_a10_enabled(), "optimize=true must re-enable dense_a10");
 
-    // Gate #2 rollback: A10_BATCH_R32=0 keeps Checkpoint #4 rows<=16 limit
-    p::metal_a10_batch_r32_set_override(0);
-    expect(!p::metal_a10_batch_r32_enabled(), "override(0) must disable a10_batch_r32");
-    expect(p::metal_a10_max_decode_rows() == 16, "A10_BATCH_R32=0 must cap max_decode_rows at 16");
-    expect(!p::metal_dense_a10_fits(8, 2048, 8192, 17), "A10_BATCH_R32=0: rows=17 must be rejected");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 16), "A10_BATCH_R32=0: rows=16 must fit");
-
-    // Default / override(1): A10_BATCH_R32=1 widens rows to 4..32
-    p::metal_a10_batch_r32_set_override(1);
-    expect(p::metal_a10_batch_r32_enabled(), "override(1) must enable a10_batch_r32 on Apple10");
-    expect(p::metal_a10_max_decode_rows() == 32, "A10_BATCH_R32=1 must widen max_decode_rows to 32");
+    expect(p::metal_a10_max_decode_rows() == 32, "dense_a10=1 must widen max_decode_rows to 32");
 
     // gr_up 256->8192 stays on cur_mmvq
     expect(!p::metal_dense_a10_fits(8, 256, 8192, 8), "gr_up (ni=256) must be rejected");
     expect(!p::metal_dense_a10_fits(8, 2048, 8192, 3), "rows=3 must be rejected");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 20), "rows=20 must fit with A10_BATCH_R32=1");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 24), "rows=24 must fit with A10_BATCH_R32=1");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 32), "rows=32 must fit with A10_BATCH_R32=1");
+    expect(p::metal_dense_a10_fits(8, 2048, 8192, 20), "rows=20 must fit when dense_a10=1");
+    expect(p::metal_dense_a10_fits(8, 2048, 8192, 24), "rows=24 must fit when dense_a10=1");
+    expect(p::metal_dense_a10_fits(8, 2048, 8192, 32), "rows=32 must fit when dense_a10=1");
     expect(!p::metal_dense_a10_fits(8, 2048, 8192, 33), "rows=33 must be rejected");
     // Q6_K lm_head (Q6K_V2=0): rows 4..8 rejected, rows 9..32 accepted
     expect(!p::metal_dense_a10_fits(14, 2048, 248320, 8), "lm_head Q6_K rows=8 must be rejected when Q6K_V2=0");
@@ -763,9 +713,8 @@ int test_apple10_policy() {
     expect(!p::metal_dense_a10_many_fits(8, 2048, tiny_pair, 2, 8), "sum_no=256 < 512 must be rejected for count>1");
 
     p::metal_dense_a10_q6k_v2_set_override(-1);
-    p::metal_a10_batch_r32_set_override(-1);
     p::metal_dense_a10_set_override(-1);
-    if (bad == 0) std::printf("PASS Apple10 policy & eligibility checks (R<=32 + rollback + Q6K_V2)\n");
+    if (bad == 0) std::printf("PASS Apple10 policy & eligibility checks (R<=32 + Q6K_V2)\n");
     return bad;
 }
 
@@ -999,7 +948,7 @@ int test_apple10_splitk_stress(g::Stream s, std::mt19937& rng) {
     constexpr int kIters = 1000;
     constexpr int kVariants = 8;
     constexpr int kNi = 2048;
-    const int kRows = p::metal_a10_batch_r32_enabled() ? 28 : 12;  // 28 exercises TM32 partial 2nd tile (16+12) Split-K!
+    constexpr int kRows = 28;  // exercises TM32 partial 2nd tile (16+12) Split-K!
     constexpr int kNoEven0 = 512;
     constexpr int kNoEven1 = 512;
     constexpr int kNoOdd = 1292;  // non-multiple-of-16 tail (81 tiles)
@@ -1136,8 +1085,7 @@ int test_apple10_graph_replay(g::Stream s, std::mt19937& rng) {
     d_wr.put(w_r_host.data(), w_r_host.size());
     d_wq6.put(w_q6_host.data(), w_q6_host.size());
 
-    std::vector<int> row_cases = {12};
-    if (p::metal_a10_batch_r32_enabled()) row_cases.push_back(28);  // exercises TM32 + SINGLE_SK + Q6_K in ICB capture!
+    std::vector<int> row_cases = {12, 28};  // 28 exercises TM32 + SINGLE_SK + Q6_K in ICB capture!
     int bad = 0;
     for (int rows : row_cases) {
         auto x_host = values(size_t(rows) * size_t(ni), 0.75f);
@@ -4853,7 +4801,6 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
             p::metal_dense_a10_simt_k8_set_override(-1);
             p::metal_dense_a10_fast_math_set_override(-1);
             p::metal_dense_a10_no_sk2_set_override(-1);
-            p::metal_splitk_a10_set_override(-1);
             p::metal_dense_a10_tm32_large_set_override(-1);
         }
     } guard;
@@ -5237,7 +5184,6 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
     {
         p::metal_dense_a10_fast_math_set_override(0);
         p::metal_dense_a10_no_sk2_set_override(0);
-        p::metal_splitk_a10_set_override(1);
         p::metal_dense_a10_tm32_large_set_override(0);
         p::metal_dense_a10_simt_k8_set_override(1);
 
@@ -5926,7 +5872,7 @@ int main(int argc, char** argv) {
             ++bad;
         }
         // Utility kernel live parity + compile-check all MSL pipelines on non-Apple10 too.
-        bad += test_splitk_a10_policy(false);
+        bad += test_dense_a10_policy_flags(false);
         bad += test_kquant_min_rows_policy(false);
         bad += test_bf16_policy(false);
         bad += test_bf16_all_policy(false);
@@ -5959,7 +5905,7 @@ int main(int argc, char** argv) {
         }
     } else {
         bad += test_apple10_policy();
-        bad += test_splitk_a10_policy(true);
+        bad += test_dense_a10_policy_flags(true);
         bad += test_kquant_min_rows_policy(true);
         if (!p::metal_dense_a10_enabled()) {
             std::printf("NOTE: STRATA_METAL_DENSE_A10 not enabled in env; forcing override=1 for Apple10 parity\n");
@@ -5974,12 +5920,12 @@ int main(int argc, char** argv) {
             ++bad;
         }
         const size_t arrive_tile_b = size_t(want_stride) * 256ULL * sizeof(uint32_t);
-        const size_t want_scratch = (p::metal_a10_batch_r32_enabled() ? 2ULL : 1ULL) *
+        const size_t want_scratch = 2ULL *
             (256ULL * 1024ULL + 128ULL * 1024ULL + 1024ULL * 1024ULL + arrive_tile_b);
         if (md::dense_a10_scratch_allocated_bytes() != want_scratch) {
-            std::printf("FAIL Apple10 scratch size: got %zu B, expected %zu B (batch_r32=%d, pad_arrive=%d)\n",
+            std::printf("FAIL Apple10 scratch size: got %zu B, expected %zu B (pad_arrive=%d)\n",
                         md::dense_a10_scratch_allocated_bytes(), want_scratch,
-                        int(p::metal_a10_batch_r32_enabled()), int(p::metal_dense_a10_pad_arrive_enabled()));
+                        int(p::metal_dense_a10_pad_arrive_enabled()));
             ++bad;
         }
         bad += check_compile_all_pipelines();

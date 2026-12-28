@@ -763,8 +763,6 @@ int test_sk_fuse_e2e_parity(g::Stream s) {
 
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(1);
 
@@ -969,8 +967,6 @@ int test_sk_fuse_e2e_parity(g::Stream s) {
     p::metal_gr_a10_set_sk_fuse_override(-1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     p::metal_gr_a10_set_override(-1);
     p::metal_dense_a10_set_override(-1);
 
@@ -1105,8 +1101,6 @@ int test_sk_fuse_icb_replay(g::Stream s, bool with_moe_ss, int rows) {
 
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(1);
     p::metal_gr_a10_set_sk_fuse_override(1);
     p::warm_gr_a10_pipelines();
@@ -1277,8 +1271,6 @@ int test_sk_fuse_icb_replay(g::Stream s, bool with_moe_ss, int rows) {
 
     p::metal_gr_a10_set_sk_fuse_override(-1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     p::metal_gr_a10_set_override(-1);
     p::metal_dense_a10_set_override(-1);
     if (bad == 0) {

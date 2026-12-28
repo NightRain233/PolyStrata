@@ -21,12 +21,8 @@ const std::string& df2_a10_source();
 const std::string& df2_a10_v2_source();
 
 /// Opt-in toggles & test overrides (-1 = env, 0 = force off, 1 = force on).
-/// All feature flags default OFF (0); STRATA_METAL_DF2_SPLITK is a rollback switch inside DF2_A10 (default 1 when DF2_A10=1).
 bool df2_a10_enabled() noexcept;
 void df2_a10_set_override(int v) noexcept;
-
-bool df2_splitk_enabled() noexcept;
-void df2_splitk_set_override(int v) noexcept;
 
 int df2_q8_v2_mode() noexcept;
 int df2_q8_v2_flag_val() noexcept;

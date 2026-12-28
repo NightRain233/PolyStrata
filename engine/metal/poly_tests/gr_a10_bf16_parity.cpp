@@ -264,8 +264,6 @@ void reset_overrides() {
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     p::metal_gr_a10_set_override(-1);
     p::metal_dense_a10_set_override(-1);
 }
@@ -542,8 +540,6 @@ int test_bf16_up_full_parity(g::Stream s) {
                     for (bool use_k8 : {false, true}) {
                         p::metal_dense_a10_set_override(1);
                         p::metal_gr_a10_set_override(1);
-                        p::metal_gr_a10_v3_set_override(1);
-                        p::metal_gr_a10_v3_norm_set_override(1);
                         p::metal_gr_a10_set_v5_override(1);
                         p::metal_gr_a10_set_v5_gz2_override(1);
                         p::metal_gr_a10_set_down_inj_simt_k8_override(1);
@@ -669,8 +665,6 @@ int test_bf16_up_full_parity(g::Stream s) {
     {
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
-        p::metal_gr_a10_v3_set_override(1);
-        p::metal_gr_a10_v3_norm_set_override(1);
         p::metal_gr_a10_set_v5_override(1);
         p::metal_gr_a10_set_v5_gz2_override(1);
         p::metal_gr_a10_set_bf16_up_override(1);
@@ -847,7 +841,6 @@ int test_bf16_up_extreme_values(g::Stream s) {
 
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(1);
     p::metal_gr_a10_set_bf16_up_override(1);
@@ -905,8 +898,6 @@ int test_bf16_up_icb_replay(g::Stream s, bool with_moe_ss, int rows) {
 
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_v5_gz2_override(1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(1);
