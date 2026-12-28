@@ -2,6 +2,7 @@
 // (df2_attn_part_batch_f16_mpp, up to 64 reqs), M=17..32 zero-atomic policy (STRATA_METAL_DF2_BATCH_A10_MPP),
 // and Large-M (>=64) cached INT8 MPP GEMM (STRATA_METAL_DF2_LARGE_M, default OFF).
 #include "df2_batch_a10.hpp"
+#include "df2_attn_cow_pack2.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "poly_prof.hpp"
@@ -601,7 +602,7 @@ inline int df2_adapt_chunk_keys(int nkeys, int n_chunks) {
     return max(32, sub_per_chunk * 32);
 }
 
-// Adaptive 32-Q shared-KV MPP batched DFlash2 FlashAttention (n_blk == 8, 4 Q heads/tile -> 32 queries/TG).
+// Adaptive 32-Q shared-KV MPP batched DFlash2 FlashAttention (n_blk in [2, 8], 4 Q heads/tile -> up to 32 queries/TG).
 // DirectOut=true:  n_chunks == 1, writes normalized o_acc / l_run directly to ao_out/xh_out/xq_out+xd_out (0 part, 0 merge).
 // DirectOut=false: writes chunk partials to part[req][n_chunks][n_tiles][32][130] for df2_attn_merge_nchunk_f16.
 // UseCow=true:     2-segment Shared-Prefix CoW ring (p < pfx_s -> pfx_kring/vring/tag; p >= pfx_s -> private kring/vring/tag).
@@ -685,17 +686,20 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
         }
     }
 
-    // Load 32 queries (8 block rows x 4 Q heads) pre-scaled by 1/sqrt(128) and clamped to FP16 range.
+    // Load up to 32 queries (n_blk in [2, 8] block rows x 4 Q heads) pre-scaled by 1/sqrt(128) and clamped to FP16 range.
     const float scale = rsqrt(float(kHd));
     const int qh0 = kvh * gqa + qt * 4;
 #pragma clang loop unroll(full)
     for (int it = 0; it < 8; ++it) {
         const int qi_load = it * 4 + int(sg);
         const int r_load = qi_load >> 2;
-        const int g_load = qi_load & 3;
-        const ulong q_off = (ulong(r_load) * ulong(n_heads) + ulong(qh0 + g_load)) * ulong(kHd) + ulong(lane) * 4ul;
-        const float4 qv = (*reinterpret_cast<device const float4*>(q_req + q_off)) * scale;
-        const half4 qh4 = half4(clamp(qv, float4(-kHalfMax), float4(kHalfMax)));
+        half4 qh4 = half4(0.0h);
+        if (r_load < n_blk) {
+            const int g_load = qi_load & 3;
+            const ulong q_off = (ulong(r_load) * ulong(n_heads) + ulong(qh0 + g_load)) * ulong(kHd) + ulong(lane) * 4ul;
+            const float4 qv = (*reinterpret_cast<device const float4*>(q_req + q_off)) * scale;
+            qh4 = half4(clamp(qv, float4(-kHalfMax), float4(kHalfMax)));
+        }
         *reinterpret_cast<threadgroup half4*>(sQ + qi_load * kHd + int(lane) * 4) = qh4;
     }
 
@@ -848,7 +852,8 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
             const int c_k = (((c_idx + qi) & 7) << 2) + j;
             const int k = k_sub + c_k;
             float v = -INFINITY;
-            if (s_valid[c_k] != 0 && df2_adapt_key_allowed(k, nprev, lo, window, win_min_p, is_causal, q_row)) {
+            if (q_row < n_blk && s_valid[c_k] != 0 &&
+                df2_adapt_key_allowed(k, nprev, lo, window, win_min_p, is_causal, q_row)) {
                 v = sS[qi * 32 + c_k] * kLog2E;
             }
             sc_loc[c_idx] = v;
@@ -931,6 +936,7 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
         for (int it = 0; it < 8; ++it) {
             const int qi_o = it * 4 + int(sg);
             const int r_o = qi_o >> 2;
+            if (r_o >= n_blk) continue;
             const int g_o = qi_o & 3;
             const int qh = qh0 + g_o;
             const int grow = req * n_blk + r_o;
@@ -959,7 +965,7 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
         device float* part_req = static_cast<device float*>(a.part) + ulong(req) * part_per_req;
         const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul;
 
-        if (j == 0) {
+        if (j == 0 && qi < n_blk * 4) {
             device float* pbase = part_req + (chunk_tile_base + ulong(qi)) * 130ul;
             pbase[0] = (m_run == -INFINITY) ? -INFINITY : (m_run * kLn2);
             pbase[1] = l_run;
@@ -967,7 +973,9 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
         for (uint16_t i = 0; i < tot.get_capacity(); ++i) {
             if (tot.is_valid_element(i)) {
                 const auto ix = tot.get_multidimensional_index(i);
-                part_req[(chunk_tile_base + ulong(ix[1])) * 130ul + 2ul + ulong(ix[0])] = tot[i];
+                if (int(ix[1]) < n_blk * 4) {
+                    part_req[(chunk_tile_base + ulong(ix[1])) * 130ul + 2ul + ulong(ix[0])] = tot[i];
+                }
             }
         }
     }
@@ -1682,6 +1690,10 @@ bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t me
     if (use_cow && !cow_on) return false;
     if (!use_cow && !one_pass_on) return false;
 
+    if (use_cow && args.n_blk >= 2 && args.n_blk <= 4 && metal_df2_causal_trim_blk_enabled()) {
+        if (metal_df2_attn_cow_pack2_try(args, meta_bytes, stream)) return true;
+    }
+
     if (args.n_reqs < 1 || args.n_reqs > 64) return false;
     int eff_chunks = args.n_chunks;
     if (eff_chunks == 0) {
@@ -1690,7 +1702,7 @@ bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t me
     if (eff_chunks < 1 || eff_chunks > int(kMaxAttnChunks)) return false;
     if (eff_chunks != int(kMaxAttnChunks) && !one_pass_on) return false;
 
-    if (args.n_blk != 8) return false;
+    if (args.n_blk < 2 || args.n_blk > 8) return false;
     if (args.n_kv < 1 || args.n_heads < args.n_kv || (args.n_heads % args.n_kv) != 0) return false;
     const int gqa = args.n_heads / args.n_kv;
     if (gqa < 4 || (gqa % 4) != 0) return false;

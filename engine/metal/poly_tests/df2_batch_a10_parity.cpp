@@ -412,11 +412,14 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     auto check_adapt_reject = [&](auto mutator, bool use_cow, const char* msg) {
         p::Df2BatchAttnAdaptArgs a = abase;
         mutator(a);
+        const uint64_t d0 = g::metal::stats().dispatches;
         expect(!p::metal_df2_batch_attn_adapt_try(a, 256, use_cow, s), msg);
+        expect(g::metal::stats().dispatches == d0, "rejected adapt_try must emit 0 dispatches");
     };
     check_adapt_reject([](auto& a) { a.n_reqs = 0; }, false, "adapt n_reqs=0 must fail");
     check_adapt_reject([](auto& a) { a.n_reqs = 65; }, false, "adapt n_reqs=65 must fail");
-    check_adapt_reject([](auto& a) { a.n_blk = 4; }, false, "adapt n_blk!=8 must fail");
+    check_adapt_reject([](auto& a) { a.n_blk = 1; }, false, "adapt n_blk<2 must fail");
+    check_adapt_reject([](auto& a) { a.n_blk = 9; }, false, "adapt n_blk>8 must fail");
     check_adapt_reject([](auto& a) { a.ao_out = nullptr; }, false, "adapt no outputs must fail");
     check_adapt_reject([](auto& a) { a.ao_out = nullptr; a.xq_out = a.part; a.xd_out = nullptr; }, false,
                        "adapt xq_out without xd_out must fail");

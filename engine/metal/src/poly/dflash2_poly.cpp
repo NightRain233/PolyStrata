@@ -9,6 +9,7 @@
 #include "dflash2_ctx_mpp_test.hpp"
 #include "dense_a10.hpp"
 #include "df2_batch_a10.hpp"
+#include "df2_attn_cow_pack2.hpp"
 #include "dflash2_a10_test.hpp"
 #include "draft_head_q4.hpp"
 #include "qwen4_ple_mtp.hpp"
@@ -2814,6 +2815,8 @@ struct DFlash2Drafter::Impl {
     bool graph_batch_m32_nosk = false;
     bool graph_attn_1pass = false;
     bool graph_ring_cow = false;
+    bool graph_causal_trim_blk = false;
+    int graph_cow_pack2_chunks = 0;
     bool graphs_head_planar_q6k = false;
     bool graphs_head_tile_q6k_n8 = false;
     int64_t graphs_head_pad_rows = 0;
@@ -2935,6 +2938,7 @@ struct DFlash2Drafter::Impl {
     struct BatchGraphKey {
         int n_reqs = 0;
         int nd = 0;
+        int blk_rows = 0;
         uint32_t head_type = 0;
         bool head_indexed = false;
         bool head_tile_q6k_n8 = false;
@@ -2950,6 +2954,8 @@ struct DFlash2Drafter::Impl {
         bool df2_batch_m32_nosk = false;
         bool df2_attn_1pass = false;
         bool df2_ring_cow = false;
+        bool df2_causal_trim_blk = false;
+        int df2_cow_pack2_chunks = 0;
         bool df2_a10 = false;
         bool dense_a10 = false;
         int df2_q8_v2 = 0;
@@ -2967,7 +2973,7 @@ struct DFlash2Drafter::Impl {
         uint64_t cow_ids[kMaxBatchReqs] = {};
         uint8_t cow_has_priv[kMaxBatchReqs] = {};
         bool operator==(const BatchGraphKey& o) const noexcept {
-            if (n_reqs != o.n_reqs || nd != o.nd || head_type != o.head_type ||
+            if (n_reqs != o.n_reqs || nd != o.nd || blk_rows != o.blk_rows || head_type != o.head_type ||
                 head_indexed != o.head_indexed ||
                 head_tile_q6k_n8 != o.head_tile_q6k_n8 || head_pad_rows != o.head_pad_rows ||
                 planar_q6k_tm32_ft1 != o.planar_q6k_tm32_ft1 || head_q6k_n8_reg != o.head_q6k_n8_reg ||
@@ -2976,6 +2982,8 @@ struct DFlash2Drafter::Impl {
                 kv_fp16 != o.kv_fp16 || df2_attn_batch != o.df2_attn_batch ||
                 df2_batch_a10_mpp != o.df2_batch_a10_mpp || df2_batch_m32_nosk != o.df2_batch_m32_nosk ||
                 df2_attn_1pass != o.df2_attn_1pass || df2_ring_cow != o.df2_ring_cow ||
+                df2_causal_trim_blk != o.df2_causal_trim_blk ||
+                df2_cow_pack2_chunks != o.df2_cow_pack2_chunks ||
                 df2_a10 != o.df2_a10 || dense_a10 != o.dense_a10 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_large_m != o.df2_large_m ||
                 df2_large_m_sk != o.df2_large_m_sk ||
@@ -3965,6 +3973,8 @@ struct DFlash2Drafter::Impl {
         graph_batch_m32_nosk = false;
         graph_attn_1pass = false;
         graph_ring_cow = false;
+        graph_causal_trim_blk = false;
+        graph_cow_pack2_chunks = 0;
         n_rings = 1;
         max_epoch = 1;
         for (int i = 0; i < kMsMaxRings; ++i) ms_slot_epoch[i] = 1;
@@ -4225,11 +4235,15 @@ struct DFlash2Drafter::Impl {
         const bool cur_batch_m32_nosk = (cur.df2_q8_v2 > 0) && metal_df2_batch_m32_nosk_enabled();
         const bool cur_attn_1pass = can_attn_batch_f16() && metal_df2_attn_1pass_enabled();
         const bool cur_ring_cow = can_attn_batch_f16() && metal_df2_ring_cow_enabled();
+        const bool cur_causal_trim_blk = metal_df2_causal_trim_blk_enabled();
+        const int cur_cow_pack2_chunks = metal_df2_attn_cow_pack2_chunks_override_value();
         if (!graph_mode_valid || graph_mode != cur ||
             graph_batch_a10_mpp != cur_batch_a10_mpp ||
             graph_batch_m32_nosk != cur_batch_m32_nosk ||
             graph_attn_1pass != cur_attn_1pass ||
-            graph_ring_cow != cur_ring_cow) {
+            graph_ring_cow != cur_ring_cow ||
+            graph_causal_trim_blk != cur_causal_trim_blk ||
+            graph_cow_pack2_chunks != cur_cow_pack2_chunks) {
             if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
             early_inflight = false;
             if (cs) (void) cudaStreamSynchronize(cs);
@@ -4243,6 +4257,8 @@ struct DFlash2Drafter::Impl {
             graph_batch_m32_nosk = cur_batch_m32_nosk;
             graph_attn_1pass = cur_attn_1pass;
             graph_ring_cow = cur_ring_cow;
+            graph_causal_trim_blk = cur_causal_trim_blk;
+            graph_cow_pack2_chunks = cur_cow_pack2_chunks;
             graph_mode_valid = true;
         }
         if (cur.df2_a10) {
@@ -4664,17 +4680,17 @@ struct DFlash2Drafter::Impl {
 
     void launch_attn_part_slot(int layer_idx, int slot, const float* qn_in, const float* kblk_in, const float* v_in,
                                const int32_t* s_dev, const int32_t* epoch_dev, float* part_out, cudaStream_t st,
-                               int n_spec = 0, bool allow_mpp = false) {
+                               int n_spec = 0, bool allow_mpp = false, int blk_rows = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
         const int q_tiles = gqa / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
-        const int B = cfg.block_size;
+        const int B = (blk_rows > 0) ? blk_rows : cfg.block_size;
         const int use_spec = (slot == 0) ? n_spec : 0;
 
         const size_t kv_ring_b = kv_ring_bytes();
-        const size_t spec_b = size_t(std::max(1, B - 1)) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u;
+        const size_t spec_b = size_t(std::max(1, cfg.block_size - 1)) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u;
         const size_t part_b = size_t(kMaxAttnChunks) * size_t(n_tiles) * 32u * 130u * 4u;
 
         Df2Args a;
@@ -4709,7 +4725,7 @@ struct DFlash2Drafter::Impl {
             size_t(B) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u,
             4u, part_b, size_t(kRing) * 8u, 4u,
             use_spec > 0 ? spec_b : 0u, use_spec > 0 ? spec_b : 0u};
-        if (allow_mpp && q_tiles == gqa / 4 && can_attn_mpp_f16()) {
+        if (allow_mpp && B == 8 && q_tiles == gqa / 4 && can_attn_mpp_f16()) {
             run_df2_attn_mpp(a, st, {uint32_t(n_tiles), uint32_t(kMaxAttnChunks), 1u},
                              {a.p, use_spec > 0 ? 11u : 9u, true, nullptr, modes, sizes});
             return;
@@ -4720,12 +4736,13 @@ struct DFlash2Drafter::Impl {
     }
 
     void launch_attn_merge_slot(const float* part_in, const int32_t* s_dev, float* ao_out,
-                                uint8_t* xq_out, float* xd_out, cudaStream_t st, uint16_t* xh_out = nullptr) {
+                                uint8_t* xq_out, float* xd_out, cudaStream_t st, uint16_t* xh_out = nullptr,
+                                int blk_rows = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
         const int q_tiles = (gqa + 3) / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
-        const int B = cfg.block_size;
+        const int B = (blk_rows > 0) ? blk_rows : cfg.block_size;
         const int hq = cfg.num_heads * kHd;
         const size_t part_b = size_t(kMaxAttnChunks) * size_t(n_tiles) * 32u * 130u * 4u;
         const bool bf16 = (wquant == WeightQuant::kBF16);
@@ -4757,17 +4774,18 @@ struct DFlash2Drafter::Impl {
     void launch_attn_part_batch_f16(int layer_idx, const int* slots, int n_reqs,
                                     const float* qn_in, const float* kblk_in, const float* v_in,
                                     const int32_t* meta_dev, int meta_stride, int s_off, int ep_off,
-                                    size_t meta_bytes, float* part_out, cudaStream_t st, int n_spec = 0) {
+                                    size_t meta_bytes, float* part_out, cudaStream_t st, int n_spec = 0,
+                                    int blk_rows = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
         const int q_tiles = gqa / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
-        const int B = cfg.block_size;
+        const int B = (blk_rows > 0) ? blk_rows : cfg.block_size;
         const int use_spec = (n_reqs == 1 && slots[0] == 0) ? n_spec : 0;
 
         const size_t kv_ring_b = kv_ring_bytes();
-        const size_t spec_b = size_t(std::max(1, B - 1)) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u;
+        const size_t spec_b = size_t(std::max(1, cfg.block_size - 1)) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u;
         const size_t part_per_req = size_t(kMaxAttnChunks) * size_t(n_tiles) * 32u * 130u;
 
         Df2AttnBatchArgs a{};
@@ -4846,12 +4864,12 @@ struct DFlash2Drafter::Impl {
     void launch_attn_merge_batch(int n_reqs, const float* part_in, const int32_t* meta_dev,
                                  int meta_stride, int s_off, size_t meta_bytes,
                                  float* ao_out, uint8_t* xq_out, float* xd_out, cudaStream_t st,
-                                 uint16_t* xh_out = nullptr) {
+                                 uint16_t* xh_out = nullptr, int blk_rows = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
         const int q_tiles = gqa / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
-        const int B = cfg.block_size;
+        const int B = (blk_rows > 0) ? blk_rows : cfg.block_size;
         const int hq = cfg.num_heads * kHd;
         const size_t part_per_req = size_t(kMaxAttnChunks) * size_t(n_tiles) * 32u * 130u;
         const bool bf16 = (wquant == WeightQuant::kBF16);
@@ -4906,12 +4924,12 @@ struct DFlash2Drafter::Impl {
                                      const int32_t* meta_dev, int meta_stride,
                                      int s_off, int ep_off, int pfx_s_off, size_t meta_bytes,
                                      float* part_scratch, float* ao_out, uint8_t* xq_out, float* xd_out,
-                                     uint16_t* xh_out, cudaStream_t st, int n_spec = 0) {
+                                     uint16_t* xh_out, cudaStream_t st, int n_spec = 0, int blk_rows = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
         const int q_tiles = gqa / 4;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
-        const int B = cfg.block_size;
+        const int B = (blk_rows > 0) ? blk_rows : cfg.block_size;
         const int use_spec = (n_reqs == 1 && slots[0] == 0) ? n_spec : 0;
         const bool bf16 = (wquant == WeightQuant::kBF16);
         const bool write_q8 = !bf16 && (xh_out == nullptr);
@@ -4921,7 +4939,7 @@ struct DFlash2Drafter::Impl {
         a.kblk = kblk_in;
         a.vblk = v_in;
         a.meta = meta_dev;
-        a.part = (n_chunks == 1) ? nullptr : part_scratch;
+        a.part = part_scratch;
         a.spec_k = use_spec > 0 ? spec_k[layer_idx] : nullptr;
         a.spec_v = use_spec > 0 ? spec_v[layer_idx] : nullptr;
         a.ao_out = bf16 ? ao_out : nullptr;
@@ -9378,7 +9396,11 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
     const Clock::time_point t0 = Clock::now();
     auto* bw = batch_work;
     const Config& C = cfg;
-    const int B = C.block_size;
+    const int full_B = C.block_size;
+    const bool trim_blk = !mini_tree && (C.is_causal != 0) &&
+                          metal_df2_causal_trim_blk_enabled() &&
+                          (nd > 0) && ((nd + 1) < full_B);
+    const int B = trim_blk ? (nd + 1) : full_B;
     const int N = C.hidden_size;
     const int I = C.intermediate_size;
     const int HQ = C.num_heads * kHd;
@@ -9630,20 +9652,19 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                     const bool want_1pass = metal_df2_attn_1pass_enabled() && (n_reqs >= 12);
                     bool ran_adapt = false;
                     if ((want_1pass || any_cow) && can_attn_batch_adapt_f16(n_reqs)) {
-                        const int n_chunks = want_1pass ? metal_df2_attn_adapt_chunks(n_reqs) : kMaxAttnChunks;
                         ran_adapt = launch_attn_batch_adapt_f16(
-                            l, slots_arr, n_reqs, n_chunks, any_cow,
+                            l, slots_arr, n_reqs, /*n_chunks=*/0, any_cow,
                             bw->qn, bw->kblk, bw->v,
                             bw->d_slot_meta, 4, 1, 2, 3, size_t(n_reqs) * 16u,
-                            bw->part, bw->ao, bw->xqp, bw->xdp, a10_blk ? bw->xh : nullptr, st, 0);
+                            bw->part, bw->ao, bw->xqp, bw->xdp, a10_blk ? bw->xh : nullptr, st, 0, B);
                     }
                     if (!ran_adapt) {
                         launch_attn_part_batch_f16(
                             l, slots_arr, n_reqs, bw->qn, bw->kblk, bw->v,
-                            bw->d_slot_meta, 4, 1, 2, size_t(n_reqs) * 16u, bw->part, st, 0);
+                            bw->d_slot_meta, 4, 1, 2, size_t(n_reqs) * 16u, bw->part, st, 0, B);
                         launch_attn_merge_batch(
                             n_reqs, bw->part, bw->d_slot_meta, 4, 1, size_t(n_reqs) * 16u,
-                            bw->ao, bw->xqp, bw->xdp, st, a10_blk ? bw->xh : nullptr);
+                            bw->ao, bw->xqp, bw->xdp, st, a10_blk ? bw->xh : nullptr, B);
                     }
                 } else {
                     {
@@ -9657,7 +9678,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                                 bw->d_slot_meta + i * 4 + 1,
                                 bw->d_slot_meta + i * 4 + 2,
                                 bw->part + size_t(i) * part_per_req,
-                                st);
+                                st, 0, false, B);
                         }
                     }
                     {
@@ -9669,7 +9690,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                                 bw->ao + size_t(i) * size_t(B) * size_t(HQ),
                                 bw->xqp + size_t(i) * size_t(B) * size_t(HQ),
                                 bw->xdp + size_t(i) * size_t(B) * size_t(HQ >> 5),
-                                st, a10_blk ? (bw->xh + size_t(i) * size_t(B) * size_t(HQ)) : nullptr);
+                                st, a10_blk ? (bw->xh + size_t(i) * size_t(B) * size_t(HQ)) : nullptr, B);
                         }
                     }
                 }
@@ -10016,6 +10037,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             BatchGraphKey key{};
             key.n_reqs = n_reqs;
             key.nd = nd;
+            key.blk_rows = B;
             key.head_type = head_type;
             key.head_indexed = head_indexed;
             key.head_tile_q6k_n8 = head_tile_q6k_n8;
@@ -10032,6 +10054,8 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.df2_attn_1pass = key.df2_attn_batch && metal_df2_attn_1pass_enabled() &&
                                  (n_reqs >= 12) && can_attn_batch_adapt_f16(n_reqs);
             key.df2_ring_cow = any_cow && can_attn_batch_adapt_f16(n_reqs);
+            key.df2_causal_trim_blk = metal_df2_causal_trim_blk_enabled();
+            key.df2_cow_pack2_chunks = metal_df2_attn_cow_pack2_chunks_override_value();
             key.df2_a10 = (wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
             key.dense_a10 = poly::metal_dense_a10_enabled();
             key.df2_q8_v2 = q8_v2_mode;
