@@ -8937,11 +8937,14 @@ float Engine::auto_dflash2_conf_cut() const noexcept {
     const int tot = total_experts();
     const bool all_resident = (tot == 0) || (cached_experts() >= tot);
 #if defined(STRATA_GPU_METAL)
-    const int gpu_cores = metal_detail::hw_topo().gpu_cores;
+    const auto& topo = metal_detail::hw_topo();
+    const int gpu_cores = topo.gpu_cores;
+    const bool is_apple10 = topo.is_apple10;
 #else
     const int gpu_cores = 0;
+    const bool is_apple10 = false;
 #endif
-    return resolve_df2_conf_cut_auto(gpu_cores, all_resident);
+    return resolve_df2_conf_cut_auto(gpu_cores, all_resident, is_apple10);
 }
 
 float Engine::effective_dflash2_conf_cut() const noexcept {

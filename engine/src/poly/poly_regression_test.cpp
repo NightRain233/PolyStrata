@@ -4482,8 +4482,22 @@ int main(int argc, char** argv) {
                    std::fabs(resolve_df2_conf_cut_auto(20, true) - 0.50f) < 1e-6f &&
                    std::fabs(resolve_df2_conf_cut_auto(32, true) - 0.35f) < 1e-6f &&
                    resolve_df2_conf_cut_auto(64, true) == 0.f &&
-                   resolve_df2_conf_cut_auto(0, true) == 0.f,
-                   "resolve_df2_conf_cut_auto maps partial-cache and GPU core tiers cleanly");
+                   resolve_df2_conf_cut_auto(0, true) == 0.f &&
+                   std::fabs(resolve_df2_conf_cut_auto(16, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(40, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(10, true, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(8, true, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true, false) - 0.50f) < 1e-6f &&
+                   resolve_df2_conf_cut_auto(64, true, true) == 0.f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, false, true) - 0.55f) < 1e-6f,
+                   "resolve_df2_conf_cut_auto maps partial-cache, Apple10 16..40c, and GPU core tiers cleanly");
+            expect(resolve_step_windows_df2_conf_cut(false, false, false, 0.35f, 0.50f) == 0.f &&
+                   std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.35f, 0.50f) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.f, 0.35f) - 0.35f) < 1e-6f &&
+                   resolve_step_windows_df2_conf_cut(true, true, false, 0.35f, 0.50f) == 0.f &&
+                   resolve_step_windows_df2_conf_cut(true, false, true, 0.35f, 0.50f) == 0.f,
+                   "resolve_step_windows_df2_conf_cut enforces opt-in, force_max, and use_trees gating");
             Qwen4 eng;
             {
                 ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", nullptr);

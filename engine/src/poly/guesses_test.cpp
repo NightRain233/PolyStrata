@@ -18,6 +18,7 @@ using strata::poly::kStreamWarmupMaxRounds;
 using strata::poly::parse_df2_conf_cut_env;
 using strata::poly::parse_stream_warmup_rounds_env;
 using strata::poly::resolve_df2_conf_cut_auto;
+using strata::poly::resolve_step_windows_df2_conf_cut;
 using strata::spec::DraftPolicy;
 
 namespace {
@@ -305,6 +306,61 @@ int main() {
         check(resolve_df2_conf_cut_auto(0, true) == 0.0f,
               "resolve_df2_conf_cut_auto: 0 cores all_cached -> 0.0",
               resolve_df2_conf_cut_auto(0, true));
+
+        // Apple10 16..40 core tier (hardware-validated on 20-core M5 Pro) -> 0.35f; unmeasured tiers unchanged.
+        check(std::fabs(resolve_df2_conf_cut_auto(16, true, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 16 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(16, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, true, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 20 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(20, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(40, true, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 40 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(40, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(10, true, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 10 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(10, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(8, true, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 8 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(8, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(15, true, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 15 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(15, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, true, false) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: non-Apple10 20 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(20, true, false));
+        check(resolve_df2_conf_cut_auto(64, true, true) == 0.0f,
+              "resolve_df2_conf_cut_auto: Apple10 64 cores Ultra stays 0.0",
+              resolve_df2_conf_cut_auto(64, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, false, true) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 20 cores streaming stays 0.55",
+              resolve_df2_conf_cut_auto(20, false, true));
+
+        // step_windows() opt-in STRATA_POLY_BATCH_DF2_CONF_CUT gating helper.
+        check(resolve_step_windows_df2_conf_cut(false, false, false, 0.35f, 0.50f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: opt-in off stays 0.0 even with engine_conf_cut",
+              resolve_step_windows_df2_conf_cut(false, false, false, 0.35f, 0.50f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.35f, 0.50f) - 0.35f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: opt-in on uses explicit engine_conf_cut",
+              resolve_step_windows_df2_conf_cut(true, false, false, 0.35f, 0.50f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.35f) - 0.35f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: opt-in on with engine=0 falls back to auto",
+              resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.35f));
+        check(resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.0f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: opt-in on with engine=0 and auto=0 -> 0.0",
+              resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.0f));
+        check(resolve_step_windows_df2_conf_cut(true, true, false, 0.35f, 0.50f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: force_max suppresses conf_cut",
+              resolve_step_windows_df2_conf_cut(true, true, false, 0.35f, 0.50f));
+        check(resolve_step_windows_df2_conf_cut(true, false, true, 0.35f, 0.50f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: use_trees suppresses conf_cut",
+              resolve_step_windows_df2_conf_cut(true, false, true, 0.35f, 0.50f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, qnan, 0.35f) - 0.35f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: NaN engine_conf_cut falls back to auto",
+              resolve_step_windows_df2_conf_cut(true, false, false, qnan, 0.35f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 1.5f, 0.35f) - 1.0f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: >1 engine_conf_cut clamps to 1.0",
+              resolve_step_windows_df2_conf_cut(true, false, false, 1.5f, 0.35f));
 
         // Env parsing helper
         bool ok = false;

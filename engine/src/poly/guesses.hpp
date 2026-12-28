@@ -16,6 +16,7 @@
 // Nothing here knows the model or the engine.
 #pragma once
 
+#include "metal_batch_df2_policy.hpp"
 #include "poly_tree.hpp"
 #include "strata/spec/draft_policy.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -79,11 +80,24 @@ inline int df2_conf_cap(const float* p, int n, float conf_cut) noexcept {
 /// Hardware-tier auto threshold for DFlash2 cumulative confidence cutoff (`--dflash2-conf-cut auto`).
 /// Applies steeper cutoffs on partial-cache streaming and lower-core Apple Silicon GPUs while staying
 /// off (0.0f) on high-core flat-verify GPUs (>40 cores) and all-cached non-Metal backends.
-inline float resolve_df2_conf_cut_auto(int gpu_cores, bool all_cached) noexcept {
+/// Apple10 16..40 core GPUs (hardware-validated on 20-core M5 Pro) use 0.35f; unmeasured <=15-core
+/// Apple10 SKUs stay at 0.50f.
+inline float resolve_df2_conf_cut_auto(int gpu_cores, bool all_cached, bool is_apple10 = false) noexcept {
     if (!all_cached) return 0.55f;
+    if (is_apple10 && gpu_cores >= 16 && gpu_cores <= 40) return 0.35f;
     if (gpu_cores > 0 && gpu_cores <= 24) return 0.50f;
     if (gpu_cores > 24 && gpu_cores <= 40) return 0.35f;
     return 0.0f;
+}
+
+/// Resolve effective DFlash2 cumulative confidence cutoff for batched `step_windows()` verification.
+/// - Default-OFF when `batch_df2_conf_cut_on` is false (protects C >= 2 even when solo conf-cut is active).
+/// - Suppressed (`0.0f`) when `force_max` (`Guesses::dcut_force_max()`) or `use_trees` is true.
+/// - Otherwise delegates to `resolve_batch_df2_conf_cut()` (explicit `engine_conf_cut` wins over `auto_conf_cut`).
+inline float resolve_step_windows_df2_conf_cut(bool batch_df2_conf_cut_on, bool force_max, bool use_trees,
+                                               float engine_conf_cut, float auto_conf_cut) noexcept {
+    if (!batch_df2_conf_cut_on || force_max || use_trees) return 0.0f;
+    return resolve_batch_df2_conf_cut(true, engine_conf_cut, auto_conf_cut);
 }
 
 /// Parse STRATA_POLY_DF2_CONF_CUT value:

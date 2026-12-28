@@ -7320,6 +7320,18 @@ int serve(Session& ss) {
 
                 bool have_adapt_plan = false;
                 int adapt_plan_total_rows = 0;
+                static const bool batch_df2_conf_cut_on = [] {
+                    const char* v = std::getenv("STRATA_POLY_BATCH_DF2_CONF_CUT");
+                    return v && std::strcmp(v, "1") == 0;
+                }();
+                const float batch_win_conf_cut = [&]() noexcept {
+                    const bool force_max = Guesses::dcut_force_max();
+                    if (!batch_df2_conf_cut_on || force_max || use_trees) return 0.f;
+                    const float engine_conf_cut = engine.effective_dflash2_conf_cut();
+                    const float auto_conf_cut = !(engine_conf_cut > 0.f) ? engine.auto_dflash2_conf_cut() : 0.f;
+                    return strata::poly::resolve_step_windows_df2_conf_cut(
+                        batch_df2_conf_cut_on, force_max, use_trees, engine_conf_cut, auto_conf_cut);
+                }();
                 if (use_trees) {
                     const int tree_r_cap = std::min(r_cap, strata::poly::kBatchMiniTreeMaxRows);
                     win_counts.assign(n_act, 1);
@@ -7378,6 +7390,10 @@ int serve(Session& ss) {
                         int32_t* drow = batch_drafts.data() + i * (size_t) max_d;
                         if (sl.grammar && sl.grammar->active() && avail > 0) {
                             avail = sl.grammar->prune_drafts(drow, avail);
+                        }
+                        if (batch_win_conf_cut > 0.f && avail > 0) {
+                            avail = strata::poly::df2_conf_cap(
+                                batch_probs.data() + i * (size_t) max_d, avail, batch_win_conf_cut);
                         }
                         lane_inputs[i] = strata::poly::LaneDraftInput{
                             batch_probs.data() + i * (size_t) max_d,
@@ -7479,7 +7495,10 @@ int serve(Session& ss) {
                         if (sl.grammar && sl.grammar->active() && avail > 0) {
                             avail = sl.grammar->prune_drafts(drow, avail);
                         }
-                        if (use_prob_cut && avail > 0) {
+                        if (batch_win_conf_cut > 0.f && avail > 0) {
+                            avail = strata::poly::df2_conf_cap(
+                                batch_probs.data() + i * (size_t) max_d, avail, batch_win_conf_cut);
+                        } else if (use_prob_cut && avail > 0) {
                             const float* prow = batch_probs.data() + i * (size_t) max_d;
                             float cum_p = 1.0f;
                             int keep_d = 0;

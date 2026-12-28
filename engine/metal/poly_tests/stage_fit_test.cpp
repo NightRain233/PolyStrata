@@ -2,10 +2,12 @@
 #include "poly_memory_defaults.hpp"
 #include "runtime.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "qwen4.hpp"
 #include "../src/poly/hw_topo.hpp"
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -426,6 +428,70 @@ void test_agg_win_outer_gating() {
     if (had_prev) setenv("STRATA_METAL_AGG_DEFER_GR", saved.c_str(), 1);
     else unsetenv("STRATA_METAL_AGG_DEFER_GR");
 }
+
+void test_df2_conf_cut_auto_hw_topo() {
+    struct TopoReset {
+        ~TopoReset() { strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr); }
+    } topo_reset;
+    struct EnvGuard {
+        const char* name;
+        bool had_prev = false;
+        std::string saved;
+        explicit EnvGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(name)) {
+                had_prev = true;
+                saved = v;
+            }
+        }
+        ~EnvGuard() {
+            if (had_prev) setenv(name, saved.c_str(), 1);
+            else unsetenv(name);
+        }
+    } env_guard("STRATA_POLY_DF2_CONF_CUT");
+
+    strata::poly::Qwen4 eng;
+    strata::poly::metal_detail::MetalHwTopo topo{};
+
+    // Default-OFF when STRATA_POLY_DF2_CONF_CUT is unset, even on calibrated Apple10 20c.
+    unsetenv("STRATA_POLY_DF2_CONF_CUT");
+    topo.is_apple10 = true;
+    topo.gpu_cores = 20;
+    strata::poly::metal_detail::set_hw_topo_override_for_test(&topo);
+    CHECK(eng.effective_dflash2_conf_cut() == 0.0f);
+
+    // Apple10 16c / 20c / 40c -> 0.35f (auto_dflash2_conf_cut & effective_dflash2_conf_cut("auto")).
+    setenv("STRATA_POLY_DF2_CONF_CUT", "auto", 1);
+    for (int cores : {16, 20, 40}) {
+        topo.is_apple10 = true;
+        topo.gpu_cores = cores;
+        strata::poly::metal_detail::set_hw_topo_override_for_test(&topo);
+        CHECK(std::fabs(eng.auto_dflash2_conf_cut() - 0.35f) < 1e-6f);
+        CHECK(std::fabs(eng.effective_dflash2_conf_cut() - 0.35f) < 1e-6f);
+    }
+
+    // Unmeasured Apple10 <= 15c (8c / 10c / 15c) -> unchanged 0.50f.
+    for (int cores : {8, 10, 15}) {
+        topo.is_apple10 = true;
+        topo.gpu_cores = cores;
+        strata::poly::metal_detail::set_hw_topo_override_for_test(&topo);
+        CHECK(std::fabs(eng.auto_dflash2_conf_cut() - 0.50f) < 1e-6f);
+        CHECK(std::fabs(eng.effective_dflash2_conf_cut() - 0.50f) < 1e-6f);
+    }
+
+    // Non-Apple10 20c -> unchanged 0.50f.
+    topo.is_apple10 = false;
+    topo.gpu_cores = 20;
+    strata::poly::metal_detail::set_hw_topo_override_for_test(&topo);
+    CHECK(std::fabs(eng.auto_dflash2_conf_cut() - 0.50f) < 1e-6f);
+    CHECK(std::fabs(eng.effective_dflash2_conf_cut() - 0.50f) < 1e-6f);
+
+    // Apple10 64c Ultra -> unchanged 0.0f.
+    topo.is_apple10 = true;
+    topo.gpu_cores = 64;
+    strata::poly::metal_detail::set_hw_topo_override_for_test(&topo);
+    CHECK(eng.auto_dflash2_conf_cut() == 0.0f);
+    CHECK(eng.effective_dflash2_conf_cut() == 0.0f);
+}
 #endif
 
 void test_poly_default_conversation_min_free_mib() {
@@ -460,6 +526,7 @@ int main() {
     test_parse_metal_bool_env();
     test_parse_metal_moe_agg_window_env();
     test_agg_win_outer_gating();
+    test_df2_conf_cut_auto_hw_topo();
 #endif
     if (g_fail != 0) {
         std::fprintf(stderr, "stage_fit_test: %d checks failed\n", g_fail);
