@@ -789,3 +789,23 @@ def engine_frozen(base: tuple[float, ...], now: tuple[float, ...]) -> bool:
     if len(base) >= 3 and len(now) >= 3 and (now[2] - base[2]) > STALL_FAULTS_EPS:
         return False
     return True
+
+
+_SERVER_PY = (Path(__file__).resolve().parents[1] / "server.py").resolve()
+
+
+def _srv():
+    """Return the active `serve.server` module (including `__main__` when `server.py` is run directly)."""
+    mod = sys.modules.get("serve.server")
+    if mod is not None:
+        return mod
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None) if main_mod is not None else None
+    if main_file:
+        try:
+            if Path(main_file).resolve() == _SERVER_PY:
+                return main_mod
+        except (OSError, TypeError, ValueError):
+            pass
+    from serve import server as mod
+    return mod

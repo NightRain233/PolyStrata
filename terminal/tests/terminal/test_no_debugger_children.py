@@ -130,8 +130,8 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
     """Programs started without an environment of their own inherit this process's: the entry points set it there."""
 
     def test_each_entry_point_calls_the_helper(self):
-        for rel, anchor in (("strata_cli/cli.py", "def main("), ("serve/server.py", "def main("), ("strata_control/runtime.py", "def main("),
-                            ("setup.py", "def main(")):
+        for rel, anchor in (("strata_cli/cli.py", "def main("), ("serve/server_parts/launcher.py", "def main("),
+                            ("strata_control/runtime.py", "def main("), ("setup.py", "def main(")):
             text = (ROOT / rel).read_text(encoding="utf-8")
             body = text[text.index("\n" + anchor):]
             self.assertIn("quiet_crash_env()", body[:6000], rel)
@@ -146,8 +146,10 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
-    "serve/server.py": 8,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, --export-tokenizer (quiet_crash_env), _dir_maybe_remote's macOS/BSD mount(8) probe, and _cuda_gpu_total_mib's nvidia-smi VRAM probe
+    "serve/server.py": 5,              # the engine, the strata-device probe, before_load commands, _dir_maybe_remote's macOS/BSD mount(8) probe
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
+    "serve/server_parts/launcher.py": 2,  # (moved out of serve/server.py, file split: _cuda_gpu_info nvidia-smi probe and _ensure_shape_tokenizer --export-tokenizer)
+    "serve/server_parts/vision_engine.py": 1,  # (moved out of serve/server.py, file split: the picture reader, env from vision_env)
     "serve/images.py": 1,              # sd-cli (image_env)
     "serve/lifeline.py": 4,            # the wrapper every child goes through (ps, a watcher); no program of ours of its own
     "serve/winjob.py": 2,              # lifeline.popen's Windows start inside the job (suspended, then resumed) + the plain Popen off Windows: the caller's env as given
@@ -190,14 +192,27 @@ OTHER_PROGRAMS = {
 
 _SUBPROCESS = {"Popen", "run", "call", "check_output", "check_call"}
 _OS = {"execv", "execve", "execvp", "execvpe", "execl", "execle", "execlp", "execlpe", "spawnv", "spawnve", "spawnvp", "spawnl", "spawnle", "system", "startfile"}
+_BARE_SPAWNS = {"popen", "Popen", "_popen", "execv", "execve"}
+
+
+def _is_srv_call(node) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_srv"
+            and not node.args and not node.keywords)
 
 
 def _is_spawn(node) -> bool:
     f = node.func
     if isinstance(f, ast.Attribute):
-        name = f.value.id if isinstance(f.value, ast.Name) else ""
+        if _is_srv_call(f.value):
+            return f.attr in _BARE_SPAWNS
+        if isinstance(f.value, ast.Name):
+            name = f.value.id
+        elif isinstance(f.value, ast.Attribute) and _is_srv_call(f.value.value):
+            name = f.value.attr
+        else:
+            name = ""
         return (name == "subprocess" and f.attr in _SUBPROCESS) or (name == "os" and f.attr in _OS) or (f.attr == "popen" and name in ("lifeline", "_lifeline"))
-    return isinstance(f, ast.Name) and f.id in ("popen", "Popen", "_popen", "execv", "execve")
+    return isinstance(f, ast.Name) and f.id in _BARE_SPAWNS
 
 
 def spawn_sites() -> dict:
@@ -227,6 +242,36 @@ class EverySpawnSiteIsListed(unittest.TestCase):
 
     def test_the_two_lists_do_not_overlap(self):
         self.assertEqual(set(STRATA_PROGRAMS) & set(OTHER_PROGRAMS), set())
+
+    def test_srv_prefixed_spawns_are_detected(self):
+        should_match = (
+            "_srv().popen('vision', ['cmd'])",
+            "_srv().Popen(['cmd'])",
+            "_srv()._popen(['cmd'])",
+            "_srv().execv('/bin/sh', ['sh'])",
+            "_srv().execve('/bin/sh', ['sh'], {})",
+            "_srv().subprocess.run(['cmd'])",
+            "_srv().subprocess.Popen(['cmd'])",
+            "_srv().lifeline.popen('vision', ['cmd'])",
+            "_srv()._lifeline.popen('vision', ['cmd'])",
+            "_srv().os.system('echo hi')",
+            "_srv().os.execve('/bin/sh', ['sh'], {})",
+        )
+        for src in should_match:
+            with self.subTest(src=src):
+                call = ast.parse(src, mode="eval").body
+                self.assertTrue(_is_spawn(call), f"_is_spawn missed {src}")
+        should_not_match = (
+            "_srv().time.time()",
+            "_srv().os.environ.get('PATH')",
+            "_srv().vision_reader.cpu_fallback({})",
+            "other().popen('x')",
+        )
+        for src in should_not_match:
+            with self.subTest(src=src):
+                call = ast.parse(src, mode="eval").body
+                self.assertFalse(_is_spawn(call), f"_is_spawn falsely matched {src}")
+        self.assertEqual(spawn_sites().get("serve/server_parts/vision_engine.py"), 1)
 
 
 if __name__ == "__main__":

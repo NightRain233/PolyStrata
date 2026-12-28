@@ -57,7 +57,8 @@ class SharedLog(unittest.TestCase):
 
 class ServerUsesIt(unittest.TestCase):
     def test_the_server_opens_the_logs_its_children_write_to_with_it(self):
-        text = (Path(__file__).with_name("server.py")).read_text(encoding="utf-8")
+        text = ((Path(__file__).with_name("server.py")).read_text(encoding="utf-8") + "\n"
+                + (Path(__file__).parent / "server_parts" / "launcher.py").read_text(encoding="utf-8"))
         self.assertNotIn('self.log = open(log, "a"', text)
         self.assertNotIn('log=open(cfg["log"], "a"', text)
         self.assertGreaterEqual(text.count("appendlog.open_append("), 3)

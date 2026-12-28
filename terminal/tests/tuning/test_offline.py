@@ -161,8 +161,9 @@ class TestTheServerUsesThePolicy(unittest.TestCase):
     """A guard that is not wired in is decoration, so the wiring itself is asserted."""
 
     def setUp(self):
-        self.source = (Path(__file__).resolve().parents[2] / "serve" / "server.py").read_text(
-            encoding="utf-8")
+        serve_dir = Path(__file__).resolve().parents[2] / "serve"
+        self.source = ((serve_dir / "server.py").read_text(encoding="utf-8") + "\n"
+                       + (serve_dir / "server_parts" / "launcher.py").read_text(encoding="utf-8"))
 
     def test_the_image_path_consults_the_policy_or_the_flag(self):
         # The reviewed server already refuses a remote image URL when offline; what matters here is
