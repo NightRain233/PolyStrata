@@ -93,6 +93,11 @@ public:
 
     void start(const std::function<void()>& fn);
     void finish();
+    /// Non-blocking completion check synchronized via acquire-release with Aside::loop()'s
+    /// done_.store(..., std::memory_order_release).
+    bool done() const noexcept {
+        return done_.load(std::memory_order_acquire) == posted_.load(std::memory_order_relaxed);
+    }
 
 private:
     void loop();

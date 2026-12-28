@@ -9,6 +9,7 @@
 #include "bf16_tc_decode.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cold_lut_cache.hpp"
+#include "cuda_cold_r1_policy.hpp"
 #include "cuda_hw_topo.hpp"
 #include "basinkv.hpp"
 #include "demote_reclaim.hpp"
@@ -793,12 +794,31 @@ LinuxNumaDecision stay_near(const std::vector<std::pair<const uint8_t*, size_t>>
 #ifdef _WIN32
 size_t ram_available_phys();
 
+// Windows read_cached() standby-list retention (default ON strictly on verified sm120-8g-wddm-32g
+// under STRATA_CUDA_AUTOTUNE; opt-in elsewhere; explicit env overrides).
+bool resolve_win_read_cached_normal_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool tier_default = cuda_detail::active_cuda_tier_defaults().win_read_cached_normal;
+#else
+    const bool tier_default = false;
+#endif
+    return resolve_win_read_cached_normal(std::getenv("STRATA_POLY_WIN_READ_CACHED_NORMAL"), tier_default);
+}
+
 // The spans' bytes read through the file cache, 16 MiB a request, into a buffer that is thrown away.  A span that
 // is not in the model's files (a draft's own file) or a read that fails is left to map_pages()'s faults.
 void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
                  const std::atomic<bool>& quit, const std::atomic<bool>* local_stop = nullptr,
-                 uint64_t stop_below_phys_bytes = 0) {
+                 uint64_t stop_below_phys_bytes = 0, bool use_normal_flag = false) {
     constexpr size_t kPiece = size_t(1) << 24;
+    // FILE_FLAG_SEQUENTIAL_SCAN places file-cache pages on Windows Priority-1 Standby, where memory
+    // pressure can cannibalize warmed cold experts before they are read (same mechanism as
+    // read_ahead_cancellable()). When STRATA_POLY_WIN_READ_CACHED_NORMAL is active, use
+    // FILE_ATTRIBUTE_NORMAL so pages stay at normal standby priority.
+    const DWORD create_flags = static_cast<DWORD>(win_read_cached_create_flags(
+        use_normal_flag, static_cast<uint32_t>(FILE_ATTRIBUTE_NORMAL),
+        static_cast<uint32_t>(FILE_FLAG_SEQUENTIAL_SCAN)));
     const auto stopped = [&]() noexcept {
         return quit.load(std::memory_order_relaxed) ||
                (local_stop && local_stop->load(std::memory_order_relaxed));
@@ -813,7 +833,7 @@ void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
         HANDLE& h = files[(size_t) file];
         if (h == INVALID_HANDLE_VALUE)
             h = CreateFileA(model.paths()[(size_t) file].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                            OPEN_EXISTING, create_flags, nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
         for (size_t at = 0; at < s.second && !stopped(); at += kPiece) {
             if (stop_below_phys_bytes > 0) {
@@ -999,6 +1019,18 @@ bool resolve_cuda_agg_async_stage() noexcept {
 #endif
 }
 
+// Non-blocking RingStagePipe chunk acquisition when Aside is staging another ring slot
+// (default ON strictly on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in elsewhere).
+bool resolve_cuda_agg_async_overlap_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool tier_default = cuda_detail::active_cuda_tier_defaults().cuda_agg_async_overlap;
+#else
+    const bool tier_default = false;
+#endif
+    return resolve_cuda_agg_async_overlap(std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_OVERLAP"), tier_default);
+}
+
 bool resolve_bell_prearm_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_BELL_PREARM");
     if (v && *v) return draft_graph_flag_on(v);
@@ -1095,7 +1127,8 @@ void touch_pages(const uint8_t* p, size_t n) {
 // empty cache it runs ahead and the touches find the pages in memory.  When the cache holds them it only copies
 // what it reads, beside the touches.  PrefetchVirtualMemory() returns at once and brings nothing in.
 void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
-               const std::atomic<bool>& quit, uint64_t stop_below_phys_bytes = 0) {
+               const std::atomic<bool>& quit, uint64_t stop_below_phys_bytes = 0,
+               bool use_normal_flag = false) {
 #ifdef _WIN32
     std::atomic<bool> local_stop{false};
     struct StopGuard {
@@ -1103,11 +1136,12 @@ void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, cons
         ~StopGuard() { flag.store(true, std::memory_order_relaxed); }
     };
     std::jthread reader(read_cached, std::cref(spans), std::cref(model), std::cref(quit), &local_stop,
-                        stop_below_phys_bytes);
+                        stop_below_phys_bytes, use_normal_flag);
     StopGuard stop_reader{local_stop};
 #else
     (void) model;
     (void) stop_below_phys_bytes;
+    (void) use_normal_flag;
 #endif
     constexpr size_t kLook = size_t(1) << 24;   // `quit` is looked at every 16 MiB
     for (const auto& s : spans)
@@ -21733,8 +21767,10 @@ void Engine::load(const Options& o) {
         {
 #ifdef _WIN32
             const uint64_t map_stop_phys = win_map_pages_stop_phys_floor(host_min_free_bytes_);
-            start_mapper([this, cpu = std::move(cpu), outside = std::move(outside), map_stop_phys] {
-                map_pages(cpu, *gg_, map_quit_, map_stop_phys);
+            const bool win_read_cached_normal = resolve_win_read_cached_normal_enabled();
+            start_mapper([this, cpu = std::move(cpu), outside = std::move(outside), map_stop_phys,
+                          win_read_cached_normal] {
+                map_pages(cpu, *gg_, map_quit_, map_stop_phys, win_read_cached_normal);
                 if (!outside.empty()) lock_outside(outside);
             });
 #else
@@ -46280,6 +46316,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     const bool win_ring_on = win_is_agg && cuda_agg_ring_stage_ >= 2 && !all_cached() &&
                                              stage_ != nullptr && up_ != nullptr && cuda_agg_ring_nonblocking_stage();
                     const bool win_ring_async_opt = win_ring_on && resolve_cuda_agg_async_stage();
+                    const bool win_ring_async_overlap_opt =
+                        win_ring_async_opt && resolve_cuda_agg_async_overlap_enabled();
                     const size_t ring_slot_stride =
                         win_ring_on ? cuda_agg_ring_slot_stride(stage_bytes_, cuda_agg_ring_stage_) : 0;
 
@@ -46289,6 +46327,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         size_t slot_stride = 0;
                         int n_layers = 0;
                         bool async_opt = false;
+                        bool async_overlap = false;
                         std::function<void()> async_task{};   // kept alive until aside_->finish() (Aside::start stores &fn)
                         StageStatsDelta async_stats{};        // kept alive until aside_->finish()
                         bool async_pending = false;
@@ -46305,12 +46344,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         std::vector<int> layer_enqueued;
                         std::vector<std::vector<CudaAggRingSlotChunk>> queued;
 
-                        RingStagePipe(Engine& eng, int k_slots, size_t stride, int n_lay, bool use_async = false)
+                        RingStagePipe(Engine& eng, int k_slots, size_t stride, int n_lay, bool use_async = false,
+                                      bool use_async_overlap = false)
                             : e(eng),
                               K(k_slots),
                               slot_stride(stride),
                               n_layers(n_lay),
                               async_opt(use_async),
+                              async_overlap(use_async_overlap),
                               planned((size_t) std::max(0, n_lay), 0u),
                               layer_chunks((size_t) std::max(0, n_lay)),
                               layer_enqueued((size_t) std::max(0, n_lay), 0),
@@ -46361,6 +46402,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                 e.aside_->finish();
                             } catch (...) {}
                             fold_async_stats();
+                        }
+
+                        void try_finish_async() {
+                            if (async_pending && e.aside_ && e.aside_->done()) finish_async();
                         }
 
                         int per_slot_for(int il) const noexcept {
@@ -46532,6 +46577,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             const auto& ch = layer_chunks[(size_t) il];
                             const int want_init = std::min((int) ch.size(), K - 1);
                             if (async_eligible()) {
+                                if (async_overlap) try_finish_async();
                                 if (async_pending) return;
                                 while (layer_enqueued[(size_t) il] < want_init && can_enqueue()) {
                                     const int idx = layer_enqueued[(size_t) il];
@@ -46554,6 +46600,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         void fill_lookahead(int cur_il, int next_il, int max_in_flight) {
                             const int cap = std::min(K, max_in_flight);
                             if (async_eligible()) {
+                                if (async_overlap) try_finish_async();
                                 if (async_pending) return;
                                 while (in_flight < cap && can_enqueue()) {
                                     int target_il = -1;
@@ -46594,7 +46641,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
                         CudaAggRingSlotChunk acquire_chunk(int il, int ci, int next_il, bool has_overflow) {
                             const int la_il = has_overflow ? -1 : next_il;
-                            if (async_pending) finish_async();
+                            if (async_overlap) try_finish_async();
+                            const int q_slot = (ci >= 0 && ci < (int) queued[(size_t) il].size())
+                                                   ? queued[(size_t) il][(size_t) ci].slot
+                                                   : -1;
+                            if (cuda_agg_ring_acquire_needs_wait(async_overlap, async_pending,
+                                                                 layer_enqueued[(size_t) il], ci, q_slot,
+                                                                 async_slot)) {
+                                finish_async();
+                            }
                             while (layer_enqueued[(size_t) il] <= ci) {
                                 if (!enqueue_next_for(il, /*allow_async=*/false)) {
                                     throw std::logic_error("cuda_agg ring stage: failed to enqueue current chunk");
@@ -46671,7 +46726,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             need_ev_free_on_fresh = true;
                         }
                     } ring_pipe{*this, win_ring_on ? cuda_agg_ring_stage_ : 0, ring_slot_stride,
-                                win_ring_on ? n_layer_ : 0, win_ring_async_opt};
+                                win_ring_on ? n_layer_ : 0, win_ring_async_opt, win_ring_async_overlap_opt};
 
                     bool prev_deferred = false;
                     for (int k = 0; k < turns; ++k) {

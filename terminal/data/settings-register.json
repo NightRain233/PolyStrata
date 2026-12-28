@@ -49684,6 +49684,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_ASYNC_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 1031,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Non-blocking RingStagePipe chunk acquisition when Aside is staging a different ring slot during CUDA token-aggregated MoE prefill (no effect when STRATA_POLY_CUDA_AGG_ASYNC_STAGE=0 or STRATA_POLY_CUDA_AGG_RING_STAGE=0; engine/src/poly/cuda_cold_r1_policy.hpp, engine/src/poly/engine.cpp). Default ON strictly on sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in default OFF on all other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_AGG_ASYNC_RETURN",
    "backends": [
     "cuda-hip"
@@ -59071,6 +59104,39 @@
    "status": "research",
    "owner": "poly",
    "note": "Opt-in Windows PrefetchVirtualMemory read-ahead for unpinned cold experts (default 0/off; 1: coalesced batched hints in stage_rest() and Engine::stage() + ascending plan_ahead() chunk sort; 2: cross-layer non-blocking hint in Engine::read(); 3/on/true/auto: both; engine/src/poly/win_read_ahead.hpp, engine/src/poly/engine.cpp). Default 1 on opt-in sm120-8g-wddm-16g (STRATA_CUDA_WIN8G_LOW_RAM=1); set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WIN_READ_CACHED_NORMAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 806,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Use FILE_ATTRIBUTE_NORMAL instead of FILE_FLAG_SEQUENTIAL_SCAN in Windows read_cached() so warmed cold-expert pages stay at normal standby priority instead of Priority-1 Standby (engine/src/poly/cuda_cold_r1_policy.hpp, engine/src/poly/engine.cpp). Default ON strictly on sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in default OFF on all other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
