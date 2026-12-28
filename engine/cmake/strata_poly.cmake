@@ -782,8 +782,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(_strata_host_libstdcxx)
     target_link_libraries(strata_poly_mmq PUBLIC "${_strata_host_libstdcxx}")
   endif()
+  set(STRATA_POLY_ENGINE_SPLIT_SRCS
+      src/poly/engine_kv_cow.cpp
+      src/poly/engine_state_io.cpp
+      src/poly/engine_dispatch_summary.cpp
+      src/poly/engine_mirror_stage.cpp)
   if(MSVC)
-    set_source_files_properties(src/poly/engine.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
+    set_source_files_properties(src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} PROPERTIES COMPILE_OPTIONS "/bigobj")
   endif()
 
   if(STRATA_ENABLE_CUDA AND TARGET strata_gdn_mma)
@@ -805,7 +810,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_gdn_head_map_test COMMAND poly_gdn_head_map_test)
     set_tests_properties(poly_gdn_head_map_test PROPERTIES SKIP_RETURN_CODE 77)
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
-    add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
+    add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                    src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                    src/core/conversation_memory.cpp)
@@ -815,7 +820,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     _strata_poly_attach_stack(poly_gdn_mma_state_test)
   endif()
 
-  add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp src/poly/qwen35.cpp src/poly/qwen3next.cpp
+  add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp src/poly/qwen35.cpp src/poly/qwen3next.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                             src/poly/spill.cpp src/core/conversation_memory.cpp)
@@ -841,7 +846,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                   Threads::Threads)
   # a read with the draft block repeats bit for bit; needs the model file, so it is run by hand:
   # poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]
-  add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
+  add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                       src/poly/cpu_experts.cpp
@@ -854,7 +859,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   _strata_poly_attach_stack(poly_draft_race_test)
   # a layer split's greedy tokens, picked on the card and from the logits, against one card's; needs the model file,
   # so it is run by hand: poly_layer_split_picks_test MODEL.gguf [LAYER_SPLIT] [TOKENS]
-  add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
+  add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                              src/poly/cpu_experts.cpp
@@ -867,7 +872,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   _strata_poly_attach_stack(poly_layer_split_picks_test)
   # the engine's logits for a list of tokens as raw floats, to compare two builds or settings; needs the model file,
   # so it is run by hand: poly_logits_dump MODEL.gguf --tokens ID,ID,... (its usage says the rest)
-  add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
+  add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                   src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                   src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                   src/poly/cpu_experts.cpp
@@ -1334,7 +1339,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
     # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
     # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).
-    add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
+    add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                         src/poly/expert_card.cpp src/poly/glm5next.cpp
                                         src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                         src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
@@ -1351,7 +1356,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_regression_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # Unit tests for save_extra_only() and burst_needs_extra() across poly architectures.
-    add_executable(poly_save_extra_only_test src/poly/save_extra_only_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
+    add_executable(poly_save_extra_only_test src/poly/save_extra_only_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                              src/poly/expert_card.cpp src/poly/glm5next.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp
@@ -1370,7 +1375,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
     # End-to-end deterministic NemoChonk test: forward parity (all-GPU/all-CPU/mixed), L.moe_cache lifecycle,
     # batched MTP verify + rollback + draft_step, --kv q8_0 snapshot, BasinKV + batch>1, and idx_select SMEM.
-    add_executable(poly_nemochonk_test src/poly/nemochonk_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+    add_executable(poly_nemochonk_test src/poly/nemochonk_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp
                                        src/poly/nemochonk.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
                                        src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp
                                        src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
@@ -1388,7 +1393,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_nemochonk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # GPU likeliest()/likeliest_rows() + Engine::picked() non-finite logits guardrail test.
-    add_executable(poly_likeliest_guard_test src/poly/likeliest_guard_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
+    add_executable(poly_likeliest_guard_test src/poly/likeliest_guard_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                              src/poly/expert_card.cpp src/poly/glm5next.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp
@@ -1406,7 +1411,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_likeliest_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 
     # CUDA VMM hierarchical KV CoW prefix promotion, rollback, and revalidation unit test.
-    add_executable(poly_cuda_kv_cow_promote_test src/poly/cuda_kv_cow_promote_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
+    add_executable(poly_cuda_kv_cow_promote_test src/poly/cuda_kv_cow_promote_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                                  src/poly/expert_card.cpp src/poly/glm5next.cpp
                                                  src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                                  src/poly/lfm2moe.cpp src/poly/flint.cpp
@@ -1577,7 +1582,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_dflash2_batch_wide_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     # W2-C Deliverable 2: Layer-split elastic KV, startup per-card ceilings, split adaptive swaps, & pinned MTP bounce
-    add_executable(split_elastic_test src/poly/split_elastic_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
+    add_executable(split_elastic_test src/poly/split_elastic_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                       src/poly/expert_card.cpp src/poly/glm5next.cpp
                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
