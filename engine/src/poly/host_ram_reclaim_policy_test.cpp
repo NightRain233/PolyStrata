@@ -158,6 +158,215 @@ void test_win_map_pages_and_release_floors() {
            "release keep floor saturates at UINT64_MAX");
 }
 
+void test_win_auto_ram_budget_held_bytes() {
+    constexpr size_t kCached = size_t(5) << 30;
+    for (int wd = 0; wd <= 1; ++wd) {
+        for (int bp = 0; bp <= 1; ++bp) {
+            for (int lrp = 0; lrp <= 1; ++lrp) {
+                for (int tmo = 0; tmo <= 1; ++tmo) {
+                    for (int meo = 0; meo <= 1; ++meo) {
+                        const size_t expected =
+                            (wd || bp || (lrp && tmo && !meo)) ? size_t(0) : kCached;
+                        expect(win_auto_ram_budget_held_bytes(wd != 0, bp != 0, lrp != 0, tmo != 0, meo != 0, kCached) ==
+                                   expected,
+                               "win_auto_ram_budget_held_bytes 5D truth table");
+                    }
+                }
+            }
+        }
+    }
+    // 32G byte-identity even if STRATA_POLY_BULK_PIN_MIRROR=0 (win_low_ram_policy == false).
+    expect(win_auto_ram_budget_held_bytes(false, false, false, true, false, kCached) == kCached,
+           "32G with BULK_PIN_MIRROR=0 preserves baseline cached_file_bytes held");
+    // Explicit STRATA_POLY_MIRROR=1 on 16G keeps cached_file_bytes held.
+    expect(win_auto_ram_budget_held_bytes(false, false, true, true, true, kCached) == kCached,
+           "16G with explicit STRATA_POLY_MIRROR=1 preserves cached_file_bytes held");
+    expect(win_auto_ram_budget_held_bytes(false, false, false, false, false, 0) == 0,
+           "zero cached_file_bytes returns 0");
+}
+
+void test_should_cuda_agg_win_release_cold_layer() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+
+    // Invalid / disabled inputs always return false.
+    expect(!should_cuda_agg_win_release_cold_layer(0, 4, false, 3, 1 * kGiB, 2560 * kMiB, true),
+           "win_layer_release=false always skips");
+    expect(!should_cuda_agg_win_release_cold_layer(0, 0, true, 3, 1 * kGiB, 2560 * kMiB, true),
+           "n_wins=0 returns false");
+    expect(!should_cuda_agg_win_release_cold_layer(0, -1, true, 3, 1 * kGiB, 2560 * kMiB, true),
+           "n_wins<0 returns false");
+    expect(!should_cuda_agg_win_release_cold_layer(-1, 4, true, 3, 1 * kGiB, 2560 * kMiB, true),
+           "wi<0 returns false");
+    expect(!should_cuda_agg_win_release_cold_layer(4, 4, true, 3, 1 * kGiB, 2560 * kMiB, true),
+           "wi>=n_wins returns false");
+
+    // Off win_low_ram_policy (32G / baseline / AUTOTUNE=0): strictly last-window-only check,
+    // even when avail_phys_bytes < tight_floor (100% byte-identical to origin/main).
+    const uint64_t floor_32g = 7 * kGiB;
+    for (int wi = 0; wi < 3; ++wi) {
+        expect(!should_cuda_agg_win_release_cold_layer(wi, 4, true, 3, 16 * kGiB, floor_32g, false),
+               "32G abundant: non-last window skips");
+        expect(!should_cuda_agg_win_release_cold_layer(wi, 4, true, 3, 10 * kGiB, floor_32g, false),
+               "32G mid-headroom: non-last window skips");
+        expect(!should_cuda_agg_win_release_cold_layer(wi, 4, true, 3, 2 * kGiB, floor_32g, false),
+               "off win_low_ram_policy: non-last window ALWAYS skips even under low avail");
+        expect(!should_cuda_agg_win_release_cold_layer(wi, 4, true, 0, 16 * kGiB, floor_32g, false),
+               "32G abundant ring=0: non-last window skips");
+    }
+    expect(!should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 16 * kGiB, floor_32g, false),
+           "32G abundant ring>0: last window skips when avail >= 2*floor");
+    expect(!should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 14 * kGiB, floor_32g, false),
+           "32G abundant ring>0: exact keep_floor boundary skips");
+    expect(should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 14 * kGiB - 1, floor_32g, false),
+           "32G below keep_floor: last window releases");
+    expect(should_cuda_agg_win_release_cold_layer(3, 4, true, 0, 16 * kGiB, floor_32g, false),
+           "32G ring=0: last window releases");
+
+    // 16 GiB tight RAM with win_low_ram_policy=true (host_min_free = 2560 MiB -> tight_floor = 3584 MiB):
+    // triggers release on EVERY window when avail < tight_floor.
+    const uint64_t floor_16g = 2560 * kMiB;
+    for (int wi = 0; wi < 4; ++wi) {
+        expect(should_cuda_agg_win_release_cold_layer(wi, 4, true, 3, 3000 * kMiB, floor_16g, true),
+               "16G tight RAM (avail < tight_floor): releases on every window");
+        expect(should_cuda_agg_win_release_cold_layer(wi, 4, true, 3, 3584 * kMiB - 1, floor_16g, true),
+               "16G just below tight_floor: releases on every window");
+    }
+    // At exact tight_floor (3584 MiB), non-last windows skip, last window releases (< 5120 MiB).
+    expect(!should_cuda_agg_win_release_cold_layer(0, 4, true, 3, 3584 * kMiB, floor_16g, true),
+           "16G exact tight_floor: non-last window skips");
+    expect(should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 3584 * kMiB, floor_16g, true),
+           "16G exact tight_floor: last window releases");
+    expect(!should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 5120 * kMiB, floor_16g, true),
+           "16G ample >= 2*floor: last window skips with ring>0");
+
+    // floor == 0 fallback under win_low_ram_policy=true: tight_floor = 4 GiB, keep_floor = 4 GiB.
+    expect(should_cuda_agg_win_release_cold_layer(0, 4, true, 3, 3 * kGiB, 0, true),
+           "floor=0 low_ram avail=3 GiB < 4 GiB releases on non-last window");
+    expect(!should_cuda_agg_win_release_cold_layer(0, 4, true, 3, 3 * kGiB, 0, false),
+           "floor=0 !low_ram avail=3 GiB skips non-last window");
+    expect(!should_cuda_agg_win_release_cold_layer(0, 4, true, 3, 4 * kGiB, 0, true),
+           "floor=0 avail=4 GiB skips non-last window");
+    expect(!should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 4 * kGiB, 0, true),
+           "floor=0 avail=4 GiB ring>0 skips last window");
+    expect(should_cuda_agg_win_release_cold_layer(3, 4, true, 0, 4 * kGiB, 0, true),
+           "floor=0 avail=4 GiB ring=0 releases last window");
+
+    // avail == 0 (unknown): preserves legacy behavior (non-last skips, last releases).
+    expect(!should_cuda_agg_win_release_cold_layer(0, 4, true, 3, 0, floor_16g, true),
+           "avail=0: non-last window skips");
+    expect(should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 0, floor_16g, true),
+           "avail=0: last window releases");
+
+    // Saturating floor overflow does not wrap.
+    expect(should_cuda_agg_win_release_cold_layer(0, 4, true, 3, 16 * kGiB, UINT64_MAX, true),
+           "UINT64_MAX floor saturates tight_floor -> releases");
+    expect(should_cuda_agg_win_release_cold_layer(3, 4, true, 3, 16 * kGiB, (UINT64_MAX / 2u) + 1u, true),
+           "overflowing 2*floor saturates keep_floor -> releases");
+}
+
+void test_win_soft_budget_emergency_hot_goal() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+
+    // Off win_low_ram_policy: ALWAYS UINT64_MAX (100% byte-identical unconditional hot trim).
+    expect(win_soft_budget_emergency_hot_goal(2560 * kMiB, 3500 * kMiB, false) == UINT64_MAX,
+           "off win_low_ram_policy returns UINT64_MAX");
+    expect(win_soft_budget_emergency_hot_goal(7168 * kMiB, 4000 * kMiB, false) == UINT64_MAX,
+           "32G off win_low_ram_policy returns UINT64_MAX");
+
+    // On win_low_ram_policy:
+    expect(win_soft_budget_emergency_hot_goal(0, 4 * kGiB, true) == UINT64_MAX,
+           "floor=0 returns UINT64_MAX (unconditional trim)");
+    expect(win_soft_budget_emergency_hot_goal(UINT64_MAX, 4 * kGiB, true) == UINT64_MAX,
+           "floor=UINT64_MAX returns UINT64_MAX (preserves regression test)");
+    expect(win_soft_budget_emergency_hot_goal(2560 * kMiB, 0, true) == UINT64_MAX,
+           "unknown post_cold_avail=0 returns UINT64_MAX");
+    expect(win_soft_budget_emergency_hot_goal(2560 * kMiB, 3500 * kMiB, true) == 3072 * kMiB,
+           "2560 MiB floor -> 3072 MiB (+512 MiB) hot goal");
+    expect(win_soft_budget_emergency_hot_goal(7168 * kMiB, 4000 * kMiB, true) == 7680 * kMiB,
+           "7168 MiB floor -> 7680 MiB (+512 MiB) hot goal");
+    expect(win_soft_budget_emergency_hot_goal(UINT64_MAX - 100, 4 * kGiB, true) == UINT64_MAX,
+           "near-max floor saturates to UINT64_MAX");
+}
+
+void test_win_release_cold_needs_stream_sync() {
+    static_assert(!win_release_cold_needs_stream_sync(true, true, true, true));
+    static_assert(win_release_cold_needs_stream_sync(true, true, true, false));
+    static_assert(win_release_cold_needs_stream_sync(false, true, true, true));
+    static_assert(win_release_cold_needs_stream_sync(true, false, true, true));
+    static_assert(win_release_cold_needs_stream_sync(true, true, false, true));
+    for (int lmr = 0; lmr <= 1; ++lmr) {
+        for (int me = 0; me <= 1; ++me) {
+            for (int bpe = 0; bpe <= 1; ++bpe) {
+                for (int lrp = 0; lrp <= 1; ++lrp) {
+                    const bool expected = !((lrp != 0) && (lmr != 0) && (me != 0) && (bpe != 0));
+                    expect(win_release_cold_needs_stream_sync(lmr != 0, me != 0, bpe != 0, lrp != 0) == expected,
+                           "win_release_cold_needs_stream_sync 4D truth table");
+                }
+            }
+        }
+    }
+}
+
+void test_win_auto_ram_budget_low_ram_helpers() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+
+    // 1. win_auto_ram_budget_use_phys_avail: exhaustive 128-state 7D truth table.
+    static_assert(win_auto_ram_budget_use_phys_avail(true, false, false, false, false, false, false));
+    static_assert(!win_auto_ram_budget_use_phys_avail(false, false, false, false, false, false, false));
+    static_assert(!win_auto_ram_budget_use_phys_avail(true, true, false, false, false, false, false));
+    static_assert(!win_auto_ram_budget_use_phys_avail(true, false, true, false, false, false, false));
+    for (int lrp = 0; lrp <= 1; ++lrp) {
+        for (int wd = 0; wd <= 1; ++wd) {
+            for (int meo = 0; meo <= 1; ++meo) {
+                for (int bp = 0; bp <= 1; ++bp) {
+                    for (int lk = 0; lk <= 1; ++lk) {
+                        for (int pu = 0; pu <= 1; ++pu) {
+                            for (int cp = 0; cp <= 1; ++cp) {
+                                const bool expected = (lrp != 0) && !wd && !meo && !bp && !lk && !pu && !cp;
+                                expect(win_auto_ram_budget_use_phys_avail(lrp != 0, wd != 0, meo != 0, bp != 0,
+                                                                          lk != 0, pu != 0, cp != 0) == expected,
+                                       "win_auto_ram_budget_use_phys_avail 7D truth table");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. win_auto_ram_budget_headroom: 2 GiB base on low-RAM soft_mmap_, 4 GiB default elsewhere, floored by host_min_free_bytes.
+    expect(win_auto_ram_budget_headroom(false, 0) == 4 * kGiB, "default headroom with floor=0 -> 4 GiB");
+    expect(win_auto_ram_budget_headroom(false, 2048 * kMiB) == 4 * kGiB, "default headroom with floor=2 GiB -> 4 GiB");
+    expect(win_auto_ram_budget_headroom(false, 7 * kGiB) == 7 * kGiB, "default headroom with floor=7 GiB -> 7 GiB");
+    expect(win_auto_ram_budget_headroom(true, 0) == 2 * kGiB, "low-RAM headroom with floor=0 -> 2 GiB");
+    expect(win_auto_ram_budget_headroom(true, 2048 * kMiB) == 2 * kGiB, "low-RAM headroom with floor=2048 MiB -> 2 GiB");
+    expect(win_auto_ram_budget_headroom(true, 2560 * kMiB) == 2560 * kMiB, "low-RAM headroom with floor=2560 MiB -> 2560 MiB");
+    expect(win_auto_ram_budget_headroom(true, 5 * kGiB) == 5 * kGiB, "low-RAM headroom with floor=5 GiB -> 5 GiB");
+    expect(win_auto_ram_budget_headroom(true, UINT64_MAX) == std::numeric_limits<size_t>::max(),
+           "low-RAM headroom saturates to SIZE_MAX");
+
+    // 3. cuda_win8g_low_ram_default_min_free_mib: 2048 iff autotune && low_ram_opt_in && host_ram_bytes >= 12 GiB.
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(true, true, 16 * kGiB) == 2048);
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(true, true, 12 * kGiB) == 2048);
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(true, true, 12 * kGiB - 1) == 2560);
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(true, true, 8 * kGiB) == 2560);
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(true, true, 0) == 2560);
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(true, false, 16 * kGiB) == 2560);
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(false, true, 16 * kGiB) == 2560);
+    static_assert(cuda_win8g_low_ram_default_min_free_mib(false, false, 16 * kGiB) == 2560);
+    expect(cuda_win8g_low_ram_default_min_free_mib(true, true, 16 * kGiB, 1024) == 2048,
+           "low-RAM default min_free_mib returns 2048 when autotune && low_ram && >=12 GiB");
+    expect(cuda_win8g_low_ram_default_min_free_mib(true, true, 8 * kGiB, 1024) == 1024,
+           "low-RAM default min_free_mib preserves baseline when host_ram < 12 GiB");
+    expect(cuda_win8g_low_ram_default_min_free_mib(true, false, 16 * kGiB, 1024) == 1024,
+           "low-RAM default min_free_mib preserves custom baseline when low_ram=false");
+    expect(cuda_win8g_low_ram_default_min_free_mib(false, true, 16 * kGiB, 1024) == 1024,
+           "low-RAM default min_free_mib preserves custom baseline when autotune=false");
+}
+
 }   // namespace
 
 int main() {
@@ -165,6 +374,11 @@ int main() {
     test_bypass_mild_cooldown_matrix();
     test_win_mapped_reclaim_goal_and_desired_phys_free();
     test_win_map_pages_and_release_floors();
+    test_win_auto_ram_budget_held_bytes();
+    test_should_cuda_agg_win_release_cold_layer();
+    test_win_soft_budget_emergency_hot_goal();
+    test_win_release_cold_needs_stream_sync();
+    test_win_auto_ram_budget_low_ram_helpers();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_host_ram_reclaim_policy_test: %d failure(s)\n", g_fail);
         return 1;

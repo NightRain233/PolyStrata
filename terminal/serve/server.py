@@ -12256,6 +12256,7 @@ QWEN4_GGUF_VRAM_RESERVE_MIB = 512
 QWEN4_RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"
 QWEN4_RAM_KEEP_MIN_GIB = 5
 QWEN4_RAM_KEEP_MAX_GIB = 8
+QWEN4_RAM_KEEP_LOW_RAM_GIB = 2
 QWEN4_RAM_KEEP_FLOOR_FLAG = "--conversation-cache-min-free-mib"
 QWEN4_RAM_OWN_FLAGS = (
     "--ram-keep-gib", "--resident-budget-gib", "--ram-experts-gb", "--ram-experts-mib",
@@ -12453,15 +12454,49 @@ def qwen4_with_windows_vram_rule(cfg: dict, args: list[str], *, windows: bool | 
     return out
 
 
+def _qwen4_effective_env(cfg: dict | None, env: dict | None) -> dict | None:
+    """Effective environment for Qwen4 RAM headroom lookup: explicit `env` overlays `cfg['env']`,
+    which overlays `os.environ` via `_env_lookup`."""
+    base = _effective_env(cfg, None)
+    if env is None:
+        return base
+    if base is None:
+        return env
+    return {**base, **env}
+
+
+def _qwen4_low_ram_opt_in(cfg: dict, eff_env: dict | None, *, ram_gib: float,
+                          windows: bool | None = None) -> bool:
+    """True when STRATA_CUDA_WIN8G_LOW_RAM=1 low-RAM Qwen4 headroom applies:
+    Windows, CUDA backend (or unspecified), host RAM >= 12 GiB, opt-in truthy, and autotune not off."""
+    if not (_qwen4_is_windows() if windows is None else windows):
+        return False
+    backend = str((cfg or {}).get("backend") or "").strip().lower()
+    if backend and backend != "cuda":
+        return False
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if ram < WIN_SM120_8G_LOW_RAM_MIN_HOST_RAM_GIB:
+        return False
+    return (
+        _parse_tri_bool_env("STRATA_CUDA_WIN8G_LOW_RAM", eff_env) is True
+        and not _cuda_autotune_off(eff_env)
+    )
+
+
 def qwen4_ram_keep_for(cfg: dict, args: list[str], *, ram_gib: float | None = None,
-                       windows: bool | None = None, discrete: bool | None = None) -> int:
+                       windows: bool | None = None, discrete: bool | None = None,
+                       env: dict | None = None) -> int:
     """GiB of host RAM to keep free for a Qwen4 start (#8413), or 0 when off / overridden by explicit RAM flags."""
     if not qwen4_memory_guard_on(cfg, windows=windows, discrete=discrete):
         return 0
     arg_strs = [str(a) for a in (args or [])]
     if any(f in arg_strs or any(a.startswith(f + "=") for a in arg_strs) for f in QWEN4_RAM_OWN_FLAGS):
         return 0
-    own = (cfg.get("env") or {}).get(QWEN4_RAM_KEEP_ENV, os.environ.get(QWEN4_RAM_KEEP_ENV))
+    eff_env = _qwen4_effective_env(cfg, env)
+    own = _env_lookup(QWEN4_RAM_KEEP_ENV, eff_env)
     if own is not None and str(own).strip() != "":
         try:
             return max(0, int(float(own)))
@@ -12469,7 +12504,10 @@ def qwen4_ram_keep_for(cfg: dict, args: list[str], *, ram_gib: float | None = No
             return 0
     if ram_gib is None:
         ram_gib = _qwen4_host_ram_gib()
-    return qwen4_ram_keep_gib(ram_gib)
+    keep = qwen4_ram_keep_gib(ram_gib)
+    if keep > 0 and _qwen4_low_ram_opt_in(cfg, eff_env, ram_gib=ram_gib, windows=windows):
+        keep = min(keep, QWEN4_RAM_KEEP_LOW_RAM_GIB)
+    return keep
 
 
 def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: float | None = None,
@@ -12478,7 +12516,7 @@ def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: f
     """Populate STRATA_RAM_KEEP_GIB in `env` for guarded Qwen4 starts when not already set."""
     if QWEN4_RAM_KEEP_ENV in env:
         return env
-    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete, env=env)
     if keep <= 0:
         return env
     if announce:
@@ -12488,14 +12526,21 @@ def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: f
 
 
 def qwen4_ram_floor_args(cfg: dict, args: list[str], *, takes_flag=None, ram_gib: float | None = None,
-                         windows: bool | None = None, discrete: bool | None = None) -> list[str]:
+                         windows: bool | None = None, discrete: bool | None = None,
+                         env: dict | None = None) -> list[str]:
     """Append `--conversation-cache-min-free-mib N` matching the RAM headroom floor when unset."""
     flag = QWEN4_RAM_KEEP_FLOOR_FLAG
     arg_strs = [str(a) for a in (args or [])]
     if flag in arg_strs or any(a.startswith(flag + "=") for a in arg_strs):
         return args
-    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
-    if keep <= 0 or keep * 1024 <= 2560:
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete, env=env)
+    if keep <= 0:
+        return args
+    eff_env = _qwen4_effective_env(cfg, env)
+    resolved_ram = _qwen4_host_ram_gib() if ram_gib is None else ram_gib
+    low_ram_on = _qwen4_low_ram_opt_in(cfg, eff_env, ram_gib=resolved_ram, windows=windows)
+    min_emit_mib = QWEN4_RAM_KEEP_LOW_RAM_GIB * 1024 if low_ram_on else 2561
+    if keep * 1024 < min_emit_mib:
         return args
     if takes_flag is not None and takes_flag(flag) is False:
         return args
@@ -23887,6 +23932,7 @@ def _darwin_total_ram_bytes() -> int | None:
 WIN_SM120_8G_VRAM_MIN_MIB = 7 * 1024
 WIN_SM120_8G_VRAM_MAX_MIB = 10 * 1024
 WIN_SM120_8G_MIN_HOST_RAM_GIB = 28.0
+WIN_SM120_8G_LOW_RAM_MIN_HOST_RAM_GIB = 12.0
 _CUDA_MULTI_GPU_ARGS = (
     "--layer-split",
     "--peer-device",
@@ -24011,11 +24057,13 @@ def _win8g_vision_default_allowed(cfg: dict, vcfg: dict | None = None) -> bool:
 
 
 def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None) -> bool:
-    """Strict hardware-tier whitelist matching engine/src/poly/cuda_hw_topo.hpp:is_cuda_sm120_8g_wddm_tier.
+    """Strict hardware-tier whitelist matching engine/src/poly/cuda_hw_topo.hpp:is_cuda_sm120_8g_wddm_tier
+    (and opt-in is_cuda_sm120_8g_wddm_16g_tier under STRATA_CUDA_WIN8G_LOW_RAM=1).
     Fail-closed on any missing or unknown field; zero subprocess calls off Windows."""
     if sys.platform != "win32":
         return False
-    if _cuda_autotune_off(_effective_env(cfg, env)):
+    eff_env = _effective_env(cfg, env)
+    if _cuda_autotune_off(eff_env):
         return False
     if vision_reader.shared_memory_nvidia_host():
         return False
@@ -24038,8 +24086,13 @@ def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None) 
                 return False
         if any(str(a).split("=", 1)[0] in _CUDA_MULTI_GPU_ARGS for a in (cfg.get("args") or ())):
             return False
-    if _qwen4_host_ram_gib() < WIN_SM120_8G_MIN_HOST_RAM_GIB:
-        return False
+    host_ram_gib = _qwen4_host_ram_gib()
+    if host_ram_gib < WIN_SM120_8G_MIN_HOST_RAM_GIB:
+        if not (
+            host_ram_gib >= WIN_SM120_8G_LOW_RAM_MIN_HOST_RAM_GIB
+            and _parse_tri_bool_env("STRATA_CUDA_WIN8G_LOW_RAM", eff_env) is True
+        ):
+            return False
     info = _cuda_gpu_info(cfg or {}, env=env)
     if not info:
         return False

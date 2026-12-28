@@ -86,11 +86,13 @@ private:
 };
 
 #ifdef STRATA_VIT_CUDA
-// Pure tier-whitelist resolver for STRATA_VIT_CUDA_FAST (default ON strictly on verified Windows 8 GiB sm_120 WDDM).
+// Pure tier-whitelist resolver for STRATA_VIT_CUDA_FAST (default ON strictly on verified Windows 8 GiB sm_120 WDDM,
+// and on 12..28 GiB host RAM when STRATA_CUDA_WIN8G_LOW_RAM is explicitly enabled).
 bool vit_gpu_cuda_fast_enabled(bool is_windows, bool is_wddm, bool is_single_discrete_gpu,
                                int major, int minor, uint64_t total_vram_bytes,
                                uint64_t host_ram_bytes, const char* fast_env,
-                               const char* autotune_env);
+                               const char* autotune_env,
+                               const char* low_ram_env = nullptr);
 
 // Standalone unit-test entry points for CUDA vision fast-path kernels (test_vit_cuda_fast.cu).
 bool vit_cuda_test_prep_patches(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, std::vector<float>& patches_out, int& pw, int& ph,

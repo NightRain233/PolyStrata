@@ -151,6 +151,8 @@ class RamKept(unittest.TestCase):
             os.environ.pop("STRATA_RAM_KEEP_GIB", None)
             os.environ.pop("STRATA_NO_QWEN4_MEMORY_GUARD", None)
             os.environ.pop("STRATA_QWEN4_MEMORY_GUARD", None)
+            os.environ.pop("STRATA_CUDA_WIN8G_LOW_RAM", None)
+            os.environ.pop("STRATA_CUDA_AUTOTUNE", None)
             return S.qwen4_ram_keep_for(cfg or qwen4_cfg(), list(args), ram_gib=ram, **kw)
 
     def test_a_31_gb_pc_keeps_7_gib(self):
@@ -201,6 +203,216 @@ class RamKept(unittest.TestCase):
         self.assertEqual(S.qwen4_ram_floor_args(qwen4_cfg(), list(mine), ram_gib=31.1, windows=True, discrete=True), mine)
         self.assertEqual(S.qwen4_ram_floor_args(qwen4_cfg(), list(ISSUE_ARGS), takes_flag=lambda f: False, ram_gib=31.1, windows=True, discrete=True), ISSUE_ARGS)
 
+    def test_low_ram_opt_in_caps_auto_keep_to_2_gib_and_emits_2048_floor(self):
+        # Default unset STRATA_CUDA_WIN8G_LOW_RAM remains unchanged (5 GiB on 16 GiB, 7 GiB on 31.1 GiB;
+        # explicit STRATA_RAM_KEEP_GIB=2 without low-RAM opt-in omits --conversation-cache-min-free-mib).
+        with mock.patch.dict("os.environ", {}, clear=False):
+            for k in ("STRATA_RAM_KEEP_GIB", "STRATA_NO_QWEN4_MEMORY_GUARD",
+                      "STRATA_QWEN4_MEMORY_GUARD", "STRATA_CUDA_WIN8G_LOW_RAM", "STRATA_CUDA_AUTOTUNE"):
+                os.environ.pop(k, None)
+            self.assertEqual(S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True), 5)
+            self.assertEqual(
+                value(S.qwen4_ram_floor_args(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                      S.QWEN4_RAM_KEEP_FLOOR_FLAG),
+                str(5 * 1024),
+            )
+            self.assertEqual(
+                S.qwen4_ram_floor_args(qwen4_cfg(env={"STRATA_RAM_KEEP_GIB": "2"}), list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                ISSUE_ARGS,
+            )
+
+        # Opt-in via os.environ: caps auto keep to 2 GiB and emits --conversation-cache-min-free-mib 2048.
+        for ram in (16.0, 31.1, 64.0):
+            with self.subTest(ram=ram), mock.patch.dict("os.environ", {"STRATA_CUDA_WIN8G_LOW_RAM": "1"}, clear=False):
+                os.environ.pop("STRATA_RAM_KEEP_GIB", None)
+                os.environ.pop("STRATA_CUDA_AUTOTUNE", None)
+                self.assertEqual(
+                    S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=ram, windows=True, discrete=True),
+                    S.QWEN4_RAM_KEEP_LOW_RAM_GIB,
+                )
+                floor_args = S.qwen4_ram_floor_args(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=ram, windows=True, discrete=True)
+                self.assertEqual(value(floor_args, S.QWEN4_RAM_KEEP_FLOOR_FLAG), "2048")
+                env = {"PATH": "x"}
+                S.qwen4_with_ram_keep_env(qwen4_cfg(), list(ISSUE_ARGS), env, ram_gib=ram, windows=True, discrete=True, announce=False)
+                self.assertEqual(env["STRATA_RAM_KEEP_GIB"], "2")
+
+        # Opt-in via cfg["env"] emits 2048; explicit user flag / takes_flag=False / STRATA_RAM_KEEP_GIB always win.
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("STRATA_RAM_KEEP_GIB", None)
+            os.environ.pop("STRATA_CUDA_WIN8G_LOW_RAM", None)
+            os.environ.pop("STRATA_CUDA_AUTOTUNE", None)
+            cfg_lr = qwen4_cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "1"})
+            self.assertEqual(S.qwen4_ram_keep_for(cfg_lr, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True), 2)
+            self.assertEqual(
+                value(S.qwen4_ram_floor_args(cfg_lr, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                      S.QWEN4_RAM_KEEP_FLOOR_FLAG),
+                "2048",
+            )
+            mine_sp = [*ISSUE_ARGS, S.QWEN4_RAM_KEEP_FLOOR_FLAG, "3072"]
+            self.assertEqual(S.qwen4_ram_floor_args(cfg_lr, list(mine_sp), ram_gib=16.0, windows=True, discrete=True), mine_sp)
+            mine_eq = [*ISSUE_ARGS, f"{S.QWEN4_RAM_KEEP_FLOOR_FLAG}=3072"]
+            self.assertEqual(S.qwen4_ram_floor_args(cfg_lr, list(mine_eq), ram_gib=16.0, windows=True, discrete=True), mine_eq)
+            self.assertEqual(
+                S.qwen4_ram_floor_args(cfg_lr, list(ISSUE_ARGS), takes_flag=lambda f: False, ram_gib=16.0, windows=True, discrete=True),
+                ISSUE_ARGS,
+            )
+            cfg_explicit = qwen4_cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_RAM_KEEP_GIB": "6"})
+            self.assertEqual(S.qwen4_ram_keep_for(cfg_explicit, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True), 6)
+            self.assertEqual(
+                value(S.qwen4_ram_floor_args(cfg_explicit, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                      S.QWEN4_RAM_KEEP_FLOOR_FLAG),
+                str(6 * 1024),
+            )
+            cfg_zero = qwen4_cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_RAM_KEEP_GIB": "0"})
+            self.assertEqual(S.qwen4_ram_floor_args(cfg_zero, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True), ISSUE_ARGS)
+
+        with mock.patch.dict("os.environ", {"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_RAM_KEEP_GIB": "6"}, clear=False):
+            os.environ.pop("STRATA_CUDA_AUTOTUNE", None)
+            self.assertEqual(S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True), 6)
+
+        # STRATA_CUDA_AUTOTUNE=0 restores normal [5, 8] GiB keep and omits 2048 floor when STRATA_RAM_KEEP_GIB=2.
+        with mock.patch.dict("os.environ", {"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_CUDA_AUTOTUNE": "0"}, clear=False):
+            os.environ.pop("STRATA_RAM_KEEP_GIB", None)
+            self.assertEqual(S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True), 5)
+            self.assertEqual(S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=31.1, windows=True, discrete=True), 7)
+            floor16 = S.qwen4_ram_floor_args(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True)
+            self.assertEqual(value(floor16, S.QWEN4_RAM_KEEP_FLOOR_FLAG), str(5 * 1024))
+            self.assertEqual(
+                S.qwen4_ram_floor_args(qwen4_cfg(env={"STRATA_RAM_KEEP_GIB": "2"}), list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                ISSUE_ARGS,
+            )
+
+        # cfg["env"]={"STRATA_CUDA_WIN8G_LOW_RAM": "0"} overrides os.environ="1".
+        with mock.patch.dict("os.environ", {"STRATA_CUDA_WIN8G_LOW_RAM": "1"}, clear=False):
+            os.environ.pop("STRATA_RAM_KEEP_GIB", None)
+            os.environ.pop("STRATA_CUDA_AUTOTUNE", None)
+            cfg_off = qwen4_cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "0"})
+            self.assertEqual(S.qwen4_ram_keep_for(cfg_off, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True), 5)
+
+        # Unknown RAM still returns 0 even with STRATA_CUDA_WIN8G_LOW_RAM=1.
+        with mock.patch.dict("os.environ", {"STRATA_CUDA_WIN8G_LOW_RAM": "1"}, clear=False):
+            os.environ.pop("STRATA_RAM_KEEP_GIB", None)
+            os.environ.pop("STRATA_CUDA_AUTOTUNE", None)
+            self.assertEqual(S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=0.0, windows=True, discrete=True), 0)
+            self.assertEqual(S.qwen4_ram_floor_args(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=0.0, windows=True, discrete=True), ISSUE_ARGS)
+
+    def test_explicit_env_dict_honors_low_ram_and_autotune_rollback(self):
+        with mock.patch.dict("os.environ", {}, clear=False):
+            for k in ("STRATA_RAM_KEEP_GIB", "STRATA_NO_QWEN4_MEMORY_GUARD",
+                      "STRATA_QWEN4_MEMORY_GUARD", "STRATA_CUDA_WIN8G_LOW_RAM", "STRATA_CUDA_AUTOTUNE"):
+                os.environ.pop(k, None)
+            cfg = qwen4_cfg()
+
+            # Explicit env dict activates STRATA_CUDA_WIN8G_LOW_RAM=1 even when neither cfg["env"] nor os.environ sets it.
+            env_low = {"PATH": "x", "STRATA_CUDA_WIN8G_LOW_RAM": "1"}
+            S.qwen4_with_ram_keep_env(cfg, [], env_low, ram_gib=16.0, windows=True, discrete=True, announce=False)
+            self.assertEqual(env_low["STRATA_RAM_KEEP_GIB"], "2")
+            floor_low = S.qwen4_ram_floor_args(
+                cfg, [], ram_gib=16.0, windows=True, discrete=True,
+                env={"STRATA_CUDA_WIN8G_LOW_RAM": "1"},
+            )
+            self.assertEqual(value(floor_low, S.QWEN4_RAM_KEEP_FLOOR_FLAG), "2048")
+
+            # Explicit env dict STRATA_CUDA_AUTOTUNE=0 rolls back STRATA_CUDA_WIN8G_LOW_RAM=1.
+            env_off = {"PATH": "x", "STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_CUDA_AUTOTUNE": "0"}
+            S.qwen4_with_ram_keep_env(cfg, [], env_off, ram_gib=16.0, windows=True, discrete=True, announce=False)
+            self.assertEqual(env_off["STRATA_RAM_KEEP_GIB"], "5")
+            floor_off = S.qwen4_ram_floor_args(
+                cfg, [], ram_gib=16.0, windows=True, discrete=True,
+                env={"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_CUDA_AUTOTUNE": "0"},
+            )
+            self.assertEqual(value(floor_off, S.QWEN4_RAM_KEEP_FLOOR_FLAG), str(5 * 1024))
+
+            # Explicit env dict STRATA_RAM_KEEP_GIB wins over auto low-RAM cap.
+            self.assertEqual(
+                S.qwen4_ram_keep_for(
+                    cfg, [], ram_gib=16.0, windows=True, discrete=True,
+                    env={"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_RAM_KEEP_GIB": "6"},
+                ),
+                6,
+            )
+
+            # Partial env dict still preserves cfg["env"] keys not overridden by env.
+            env_partial = {"PATH": "x"}
+            S.qwen4_with_ram_keep_env(
+                qwen4_cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "1"}), [], env_partial,
+                ram_gib=16.0, windows=True, discrete=True, announce=False,
+            )
+            self.assertEqual(env_partial["STRATA_RAM_KEEP_GIB"], "2")
+
+    def test_low_ram_opt_in_guards_ram_floor_backend_os_and_min_emit_mib(self):
+        with mock.patch.dict("os.environ", {"STRATA_CUDA_WIN8G_LOW_RAM": "1"}, clear=False):
+            for k in ("STRATA_RAM_KEEP_GIB", "STRATA_NO_QWEN4_MEMORY_GUARD",
+                      "STRATA_QWEN4_MEMORY_GUARD", "STRATA_CUDA_AUTOTUNE"):
+                os.environ.pop(k, None)
+
+            # 1. Host RAM < 12 GiB stays on baseline [5, 8] (never caps to 2 GiB / 2048 MiB).
+            for low_ram in (8.0, 11.9):
+                with self.subTest(ram_gib=low_ram):
+                    self.assertEqual(
+                        S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=low_ram, windows=True, discrete=True),
+                        5,
+                    )
+                    self.assertEqual(
+                        value(S.qwen4_ram_floor_args(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=low_ram, windows=True, discrete=True),
+                              S.QWEN4_RAM_KEEP_FLOOR_FLAG),
+                        str(5 * 1024),
+                    )
+            # Inclusive 12.0 GiB boundary activates low-RAM cap.
+            self.assertEqual(
+                S.qwen4_ram_keep_for(qwen4_cfg(), list(ISSUE_ARGS), ram_gib=12.0, windows=True, discrete=True),
+                2,
+            )
+
+            # 2. Non-CUDA backend (HIP) does NOT receive CUDA low-RAM 2 GiB cap or 2048 MiB floor.
+            cfg_hip = qwen4_cfg(backend="hip")
+            self.assertEqual(
+                S.qwen4_ram_keep_for(cfg_hip, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                5,
+            )
+            self.assertEqual(
+                value(S.qwen4_ram_floor_args(cfg_hip, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                      S.QWEN4_RAM_KEEP_FLOOR_FLAG),
+                str(5 * 1024),
+            )
+            self.assertEqual(
+                S.qwen4_ram_floor_args(qwen4_cfg(backend="hip", env={"STRATA_RAM_KEEP_GIB": "2"}),
+                                       list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                ISSUE_ARGS,
+            )
+
+            # 3. Non-Windows (Linux with memory_guard=True) stays on baseline [5, 8].
+            cfg_lin = qwen4_cfg(memory_guard=True)
+            self.assertEqual(
+                S.qwen4_ram_keep_for(cfg_lin, list(ISSUE_ARGS), ram_gib=16.0, windows=False, discrete=True),
+                5,
+            )
+            self.assertEqual(
+                value(S.qwen4_ram_floor_args(cfg_lin, list(ISSUE_ARGS), ram_gib=16.0, windows=False, discrete=True),
+                      S.QWEN4_RAM_KEEP_FLOOR_FLAG),
+                str(5 * 1024),
+            )
+
+            # 4. Omitted backend (None) on Windows >= 12 GiB still activates low-RAM cap.
+            cfg_no_backend = qwen4_cfg()
+            cfg_no_backend.pop("backend", None)
+            self.assertEqual(
+                S.qwen4_ram_keep_for(cfg_no_backend, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                2,
+            )
+
+            # 5. Explicit STRATA_RAM_KEEP_GIB=1 under low_ram_on=True keeps 1 in env, but NEVER emits
+            #    --conversation-cache-min-free-mib 1024 (below 2048 MiB safety floor).
+            cfg_keep1 = qwen4_cfg(env={"STRATA_RAM_KEEP_GIB": "1"})
+            self.assertEqual(
+                S.qwen4_ram_keep_for(cfg_keep1, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                1,
+            )
+            self.assertEqual(
+                S.qwen4_ram_floor_args(cfg_keep1, list(ISSUE_ARGS), ram_gib=16.0, windows=True, discrete=True),
+                ISSUE_ARGS,
+            )
+
 
 class ServerStart(unittest.TestCase):
     def test_child_env_carries_the_number_on_windows_only(self):
@@ -237,6 +449,24 @@ class ServerStart(unittest.TestCase):
                 args = S.engine_args(cfg, "C:/e/strata-poly.exe", announce=False)
             self.assertEqual(value(args, "--vram-reserve-mib"), want_mib)
             self.assertEqual(value(args, S.QWEN4_RAM_KEEP_FLOOR_FLAG), str(7 * 1024))
+
+    def test_child_env_and_engine_args_with_low_ram_opt_in(self):
+        cfg = qwen4_cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "1"})
+        with mock.patch.object(S, "_qwen4_is_windows", lambda: True), \
+                mock.patch.object(S, "qwen4_windows_discrete_card", lambda c: True), \
+                mock.patch.object(S, "qwen4_windows_card_gib", lambda c: 8.0), \
+                mock.patch.object(S, "_qwen4_host_ram_gib", lambda: 16.0), \
+                mock.patch.object(S, "engine_has_text", lambda exe, needle: True), \
+                mock.patch.dict("os.environ", {}, clear=False):
+            for k in ("STRATA_RAM_KEEP_GIB", "STRATA_NO_QWEN4_MEMORY_GUARD",
+                      "STRATA_QWEN4_MEMORY_GUARD", "STRATA_CUDA_WIN8G_LOW_RAM", "STRATA_CUDA_AUTOTUNE"):
+                os.environ.pop(k, None)
+            c_env = S.child_env(cfg)
+            self.assertEqual(c_env.get("STRATA_CUDA_WIN8G_LOW_RAM"), "1")
+            self.assertEqual(c_env.get("STRATA_RAM_KEEP_GIB"), "2")
+            args = S.engine_args(cfg, "C:/e/strata-poly.exe", announce=False)
+        self.assertEqual(value(args, "--vram-reserve-mib"), "640")
+        self.assertEqual(value(args, S.QWEN4_RAM_KEEP_FLOOR_FLAG), "2048")
 
 
 if __name__ == "__main__":

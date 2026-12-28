@@ -1487,6 +1487,48 @@ void test_residency_policy() {
     }
 }
 
+void test_ring_stage_unpinned_eligibility() {
+    using strata::poly::cuda_agg_ring_cap_multi_window_eligible;
+    using strata::poly::cuda_agg_ring_stage_eligible;
+
+    // 1. Exhaustive 8-state 3D truth table for cuda_agg_ring_stage_eligible.
+    static_assert(cuda_agg_ring_stage_eligible(true, false, false));
+    static_assert(cuda_agg_ring_stage_eligible(false, true, true));
+    static_assert(!cuda_agg_ring_stage_eligible(false, true, false));
+    static_assert(!cuda_agg_ring_stage_eligible(false, false, true));
+    for (int pin = 0; pin <= 1; ++pin) {
+        for (int async_opt = 0; async_opt <= 1; ++async_opt) {
+            for (int aside = 0; aside <= 1; ++aside) {
+                const bool expected = (pin != 0) || ((async_opt != 0) && (aside != 0));
+                check(cuda_agg_ring_stage_eligible(pin != 0, async_opt != 0, aside != 0) == expected,
+                      "cuda_agg_ring_stage_eligible 3D truth table");
+            }
+        }
+    }
+
+    // 2. Exhaustive truth table for cuda_agg_ring_cap_multi_window_eligible across n_wins in {0, 1, 2, 4, 8}
+    //    and want_win_outer in {false, true} (Case B !want_win_outer must never cap multi-window stage_bytes_).
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, true, 0, true));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(true, false, 1, false));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(true, false, 1, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, false, 4, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, true, 4, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, false, 4, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, true, 4, false));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(false, true, 4, true));
+    for (int pin = 0; pin <= 1; ++pin) {
+        for (int async_opt = 0; async_opt <= 1; ++async_opt) {
+            for (int wo = 0; wo <= 1; ++wo) {
+                for (size_t n_wins : {size_t(0), size_t(1), size_t(2), size_t(4), size_t(8)}) {
+                    const bool expected = (n_wins == 1) || (n_wins > 1 && wo != 0 && pin == 0 && async_opt != 0);
+                    check(cuda_agg_ring_cap_multi_window_eligible(pin != 0, async_opt != 0, n_wins, wo != 0) == expected,
+                          "cuda_agg_ring_cap_multi_window_eligible 4D truth table");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1500,6 +1542,7 @@ int main() {
     test_vram_layout_alignment();
     test_ring_stage_cap_and_async_return_policy();
     test_residency_policy();
+    test_ring_stage_unpinned_eligibility();
     std::printf("poly_cuda_moe_agg_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

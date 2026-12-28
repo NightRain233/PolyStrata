@@ -147,6 +147,36 @@ void test_cuda_fast_tier_whitelist() {
         CHECK(vit_gpu_cuda_fast_enabled(true, true, false, 12, 0, vram_8g, ram_32g, on, nullptr));
         CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, on, "0"));
     }
+
+    // Opt-in STRATA_CUDA_WIN8G_LOW_RAM for 12..28 GiB host RAM on Windows 8 GiB sm_120 WDDM.
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, ""));
+    for (const char* off : {"0", "off", "false", "no", "auto", "2"}) {
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, off));
+    }
+    for (const char* on : {"1", "true", "TRUE", "on", "ON", "yes", " Yes "}) {
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, on));
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 12ULL * kGiB, nullptr, nullptr, on));
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 28ULL * kGiB - 1, nullptr, nullptr, on));
+    }
+    // Global STRATA_CUDA_AUTOTUNE=0 and explicit STRATA_VIT_CUDA_FAST=0 still override STRATA_CUDA_WIN8G_LOW_RAM=1.
+    for (const char* off : {"0", "off", "false", "no"}) {
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, off, "1"));
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, off, nullptr, "1"));
+    }
+    // < 12 GiB host RAM stays OFF even with STRATA_CUDA_WIN8G_LOW_RAM=1 (unless explicit STRATA_VIT_CUDA_FAST=1).
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 11ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 12ULL * kGiB - 1, nullptr, nullptr, "1"));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 11ULL * kGiB, "1", nullptr, "1"));
+    // Non-matching GPU/OS/TCC/multi-GPU stay OFF even with STRATA_CUDA_WIN8G_LOW_RAM=1.
+    CHECK(!vit_gpu_cuda_fast_enabled(false, false, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, false, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, false, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 8, 9, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 12ULL * kGiB, 16ULL * kGiB, nullptr, nullptr, "1"));
+    // >= 28 GiB host RAM remains default ON regardless of STRATA_CUDA_WIN8G_LOW_RAM.
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr, "0"));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr, "1"));
     std::printf("cuda_fast tier whitelist: ok\n");
 }
 

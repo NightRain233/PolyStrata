@@ -5045,7 +5045,87 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "Master CUDA hardware-tier autotune toggle for verified Bucket A defaults (engine/src/poly/cuda_hw_topo.cpp:201). Default ON in Phase 4c on strictly whitelisted verified tiers (sm120-96g-linux, sm89-24g-linux-resident, sm89-24g-linux-partial, sm120-8g-wddm-32g); unmeasured hardware remains byte-identical baseline. Set =0/off/false/no for instant pre-Phase-4 baseline rollback; explicit per-feature env vars always override.",
+   "note": "Master CUDA hardware-tier autotune toggle for verified Bucket A defaults (engine/src/poly/cuda_hw_topo.cpp:221). Default ON in Phase 4c on strictly whitelisted verified tiers (sm120-96g-linux, sm89-24g-linux-resident, sm89-24g-linux-partial, sm120-8g-wddm-32g, plus opt-in sm120-8g-wddm-16g under STRATA_CUDA_WIN8G_LOW_RAM=1); unmeasured hardware remains byte-identical baseline. Set =0/off/false/no for instant pre-Phase-4 baseline rollback (also disables STRATA_CUDA_WIN8G_LOW_RAM tier promotion); explicit per-feature env vars always override.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CUDA_WIN8G_LOW_RAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo.cpp",
+     "line": 241,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo.cpp",
+     "line": 251,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1780,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1846
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1855
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1857
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1859
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1861
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1864
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1872
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/server.py"
+   ],
+   "launch_sets": [],
+   "launch_reads": [
+    {
+     "file": "terminal/serve/server.py",
+     "line": 12090
+    },
+    {
+     "file": "terminal/serve/server.py",
+     "line": 23629
+    }
+   ],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Default OFF opt-in toggle (ASCII-whitespace-trimmed 0/1/off/on/true/false/yes/no; throws on invalid value) enabling the Windows 8 GiB VRAM + >= 12 GiB RAM sm_120 WDDM low-RAM tier profile (sm120-8g-wddm-16g: zero bulk_pin_mirror, async ring staging, batched coalesced PVM in stage_rest/Engine::stage + ascending plan_ahead sort, fast VBMI IQ3, low-RAM reclaim/budget policy, vision elastic defaults, and 2 GiB / 2048 MiB auto Qwen4 RAM keep floor). Disabled whenever STRATA_CUDA_AUTOTUNE=0 (engine/src/poly/cuda_hw_topo.cpp:241).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49048,7 +49128,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "AVX-512 VNNI+VBMI fast 2-plane/4-plane register-resident LUT and parallel sign parity kernels for IQ3_XXS (m>=1) and IQ3_S (m>=2) in engine/src/poly/cpu_iq3_fast_avx512.cpp (0-ULP parity vs cpu_iq8_dot_rows_avx2; also disabled by STRATA_POLY_CPU_IQ8=0). Default ON on verified sm120-8g-wddm-32g (when CPU has AVX-512 VNNI+VBMI) under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "AVX-512 VNNI+VBMI fast 2-plane/4-plane register-resident LUT and parallel sign parity kernels for IQ3_XXS (m>=1) and IQ3_S (m>=2) in engine/src/poly/cpu_iq3_fast_avx512.cpp (0-ULP parity vs cpu_iq8_dot_rows_avx2; also disabled by STRATA_POLY_CPU_IQ8=0). Default ON on verified sm120-8g-wddm-32g and opt-in sm120-8g-wddm-16g (STRATA_CUDA_WIN8G_LOW_RAM=1) when CPU has AVX-512 VNNI+VBMI under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49390,7 +49470,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "Async RingStagePipe cold-expert staging on aside_ + stagers_ (alone=true) during CUDA token-aggregated MoE prefill (scoped strictly to RingStagePipe). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Async RingStagePipe cold-expert staging on aside_ + stagers_ (alone=true) during CUDA token-aggregated MoE prefill (scoped strictly to RingStagePipe; no effect when STRATA_POLY_CUDA_AGG_RING_STAGE=0). Default ON on verified sm120-8g-wddm-32g and opt-in sm120-8g-wddm-16g (STRATA_CUDA_WIN8G_LOW_RAM=1) under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58351,7 +58431,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 862,
+     "line": 867,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -58367,7 +58447,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "poly",
-   "note": "Opt-in Windows PrefetchVirtualMemory read-ahead for unpinned cold experts (default 0/off; 1: batched hint in stage_rest(); 2: cross-layer non-blocking hint in Engine::read(); 3/on/true/auto: both; engine/src/poly/win_read_ahead.hpp, engine/src/poly/engine.cpp).",
+   "note": "Opt-in Windows PrefetchVirtualMemory read-ahead for unpinned cold experts (default 0/off; 1: coalesced batched hints in stage_rest() and Engine::stage() + ascending plan_ahead() chunk sort; 2: cross-layer non-blocking hint in Engine::read(); 3/on/true/auto: both; engine/src/poly/win_read_ahead.hpp, engine/src/poly/engine.cpp). Default 1 on opt-in sm120-8g-wddm-16g (STRATA_CUDA_WIN8G_LOW_RAM=1); set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

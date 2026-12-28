@@ -46,6 +46,17 @@ inline bool is_cuda_multi_gpu(bool split, int expert_gpu) noexcept {
 
 // ---- Strict verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
 
+/// Opt-in Windows 11 8 GiB WDDM Blackwell low-RAM tier (sm_120, 7..10 GiB VRAM, >= 12 GiB host RAM, partial cache).
+/// Activated only when `low_ram_opt_in` (STRATA_CUDA_WIN8G_LOW_RAM=1) is explicitly set.
+inline bool is_cuda_sm120_8g_wddm_16g_tier(const CudaHwTopo& t, const CudaTierContext& ctx,
+                                           bool low_ram_opt_in) noexcept {
+    return low_ram_opt_in && t.is_windows && t.is_wddm && !ctx.all_cached && !ctx.split &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(7) << 30) &&
+           t.total_vram_bytes <= (uint64_t(10) << 30) &&
+           t.host_ram_bytes >= (uint64_t(12) << 30);
+}
+
 /// Verified Windows 11 8 GiB WDDM Blackwell tier (sm_120, 7..10 GiB VRAM, >= 28 GiB host RAM, partial cache).
 inline bool is_cuda_sm120_8g_wddm_tier(const CudaHwTopo& t, const CudaTierContext& ctx) noexcept {
     return t.is_windows && t.is_wddm && !ctx.all_cached && !ctx.split &&
@@ -94,6 +105,16 @@ inline bool is_cuda_sm120_96g_linux_early(const CudaHwTopo& t, bool split, bool 
     return !t.is_windows && !t.is_wddm && !split && !partial_cache_expected &&
            t.sm_major == 12 && t.sm_minor == 0 &&
            t.total_vram_bytes >= (uint64_t(80) << 30);
+}
+
+/// Early pre-allocation predicate for opt-in Windows 11 8 GiB WDDM Blackwell low-RAM tier.
+inline bool is_cuda_sm120_8g_wddm_16g_early(const CudaHwTopo& t, bool split, bool partial_cache_expected,
+                                            bool low_ram_opt_in) noexcept {
+    return low_ram_opt_in && t.is_windows && t.is_wddm && !split && partial_cache_expected &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(7) << 30) &&
+           t.total_vram_bytes <= (uint64_t(10) << 30) &&
+           t.host_ram_bytes >= (uint64_t(12) << 30);
 }
 
 /// Early pre-allocation predicate for flags needed before all_cached() is finalized
@@ -192,6 +213,9 @@ struct CudaTierDefaults {
     // Graduated sm89-24g-linux-resident lossless Bucket A boolean fields (bit 61)
     bool cuda_pinned_park = false;          // STRATA_POLY_CUDA_PINNED_PARK
 
+    // Opt-in sm120-8g-wddm-16g low-RAM Bucket A boolean fields (bit 62)
+    bool win_low_ram_policy = false;        // Active sm120-8g-wddm-16g low-RAM reclaim/budget policy
+
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -199,6 +223,7 @@ struct CudaTierDefaults {
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
+    int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
 };
 
 // ---- Env parsing & rollback API ----
@@ -208,11 +233,23 @@ struct CudaTierDefaults {
 /// throws std::runtime_error on invalid input.
 bool parse_cuda_autotune_env(const char* raw, bool default_on = true);
 
+/// Parse STRATA_CUDA_WIN8G_LOW_RAM: trims ASCII whitespace; nullptr/empty -> false;
+/// 1/on/true/yes (ASCII case-insensitive) -> true; 0/off/false/no -> false;
+/// throws std::runtime_error on invalid input.
+bool parse_cuda_win8g_low_ram_env(const char* raw);
+
 /// Global CUDA tier auto-promotion switch (Phase 4c default ON on verified tiers; STRATA_CUDA_AUTOTUNE=0 rolls back).
 bool cuda_autotune_enabled() noexcept;
 
-/// Eager startup validation for STRATA_CUDA_AUTOTUNE (throws std::runtime_error on invalid value).
+/// Opt-in Windows 8 GiB VRAM + 16 GiB RAM tier switch (default OFF until physical 16 GiB hardware sign-off).
+bool cuda_win8g_low_ram_enabled() noexcept;
+
+/// Eager startup validation for STRATA_CUDA_AUTOTUNE and STRATA_CUDA_WIN8G_LOW_RAM
+/// (throws std::runtime_error on invalid value).
 void cuda_autotune_validate_env();
+
+/// Query total physical host RAM in bytes directly from the OS without initializing CUDA runtime.
+uint64_t cuda_host_total_ram_bytes() noexcept;
 
 /// Pure tri-state boolean parser for a raw string: nullptr/empty -> -1,
 /// 1/on/true/yes (case-insensitive) -> 1, any other non-empty string -> 0.
@@ -242,11 +279,12 @@ const CudaHwTopo& cuda_hw_topo(int device = 0) noexcept;
 
 /// Resolve full tier defaults for a given hardware topology, settled context, and autotune state.
 inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTierContext& ctx,
-                                           bool autotune) noexcept {
+                                           bool autotune, bool low_ram_opt_in = false) noexcept {
     CudaTierDefaults d{};
     if (!autotune) return d;
 
-    if (is_cuda_sm120_8g_wddm_tier(topo, ctx)) {
+    const bool is_win8g_16g = is_cuda_sm120_8g_wddm_16g_tier(topo, ctx, low_ram_opt_in);
+    if (is_win8g_16g || is_cuda_sm120_8g_wddm_tier(topo, ctx)) {
         d.win_mirror_default = 0;
         d.win_read_ahead_default = 0;
         d.draft_cache_boost = 2.0f;
@@ -272,7 +310,6 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_agg_async_return = true;
         d.cuda_agg_defer_save = true;
         d.nvfp4_down_scatter = true;
-        d.bulk_pin_mirror = true;
         d.bell_prearm = true;
         d.draft_graph = true;
         d.dense_q8_requant = true;
@@ -292,6 +329,13 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.partial_writing_chunk = (ctx.batch >= 2 && ctx.kv_block_cache) ? 4096 : 0;
         d.lazy_kv_compact = true;
         d.cuda_canon_wkey = true;
+        if (is_win8g_16g) {
+            d.bulk_pin_mirror = false;  // Strictly OFF on 16 GiB low-RAM tier (zero pinned RAM mirror).
+            d.win_pvm_stage = 1;        // Batched PVM (stage_rest + Engine::stage + plan_ahead ascending sort).
+            d.win_low_ram_policy = true;
+        } else {
+            d.bulk_pin_mirror = true;
+        }
         return d;
     }
 
@@ -402,11 +446,13 @@ inline bool estimate_partial_cache_expected(const CudaHwTopo& topo, uint64_t gpu
 /// `allow_early_mtp_q8` gates irreversible load-time MTP BF16->Q8_0 conversion on verified preconditions
 /// (e.g. `gpu_experts && !dump && no STRATA_GPU_EXPERTS cap && expert_count present`).
 inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool split, bool partial_cache_expected,
-                                                 bool autotune, bool allow_early_mtp_q8 = true) noexcept {
+                                                 bool autotune, bool allow_early_mtp_q8 = true,
+                                                 bool low_ram_opt_in = false) noexcept {
     CudaTierDefaults d{};
     if (!autotune) return d;
 
-    if (is_cuda_sm120_8g_wddm_early(topo, split, partial_cache_expected)) {
+    const bool is_win8g_16g_early = is_cuda_sm120_8g_wddm_16g_early(topo, split, partial_cache_expected, low_ram_opt_in);
+    if (is_win8g_16g_early || is_cuda_sm120_8g_wddm_early(topo, split, partial_cache_expected)) {
         d.win_mirror_default = 0;
         d.win_read_ahead_default = 0;
         d.draft_cache_boost = 2.0f;
@@ -420,6 +466,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.dense_tc_skip_output_note = true;
         d.gr_norm_q8_fused = true;
         d.hc_fp8_gr_opt = true;        // Call site still gates on hc_fp8_active().
+        d.win_low_ram_policy = is_win8g_16g_early;
         return d;
     }
 
@@ -442,11 +489,12 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
     return d;
 }
 
-/// Human-readable tier profile label: "off", "sm120-8g-wddm-32g", "sm120-96g-linux",
+/// Human-readable tier profile label: "off", "sm120-8g-wddm-16g", "sm120-8g-wddm-32g", "sm120-96g-linux",
 /// "sm89-24g-linux-resident", "sm89-24g-linux-partial", or "baseline".
 inline const char* cuda_tier_profile_name(const CudaHwTopo& topo, const CudaTierContext& ctx,
-                                          bool autotune) noexcept {
+                                          bool autotune, bool low_ram_opt_in = false) noexcept {
     if (!autotune) return "off";
+    if (is_cuda_sm120_8g_wddm_16g_tier(topo, ctx, low_ram_opt_in)) return "sm120-8g-wddm-16g";
     if (is_cuda_sm120_8g_wddm_tier(topo, ctx)) return "sm120-8g-wddm-32g";
     if (is_cuda_sm120_96g_linux_tier(topo, ctx)) return "sm120-96g-linux";
     if (is_cuda_sm89_24g_linux_resident_tier(topo, ctx)) return "sm89-24g-linux-resident";
@@ -860,12 +908,14 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_agg_async_stage != base.cuda_agg_async_stage) ++n;
     if (d.qsa_gather_epoch_reuse != base.qsa_gather_epoch_reuse) ++n;
     if (d.cuda_pinned_park != base.cuda_pinned_park) ++n;
+    if (d.win_low_ram_policy != base.win_low_ram_policy) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
     if (d.ple_win_stride != base.ple_win_stride) ++n;
     if (d.partial_writing_chunk != base.partial_writing_chunk) ++n;
     if (d.cuda_pinned_park_mib != base.cuda_pinned_park_mib) ++n;
+    if (d.win_pvm_stage != base.win_pvm_stage) ++n;
     return n;
 }
 
@@ -938,6 +988,7 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     if (d.cuda_agg_async_stage) f |= (uint64_t(1) << 59);
     if (d.qsa_gather_epoch_reuse) f |= (uint64_t(1) << 60);
     if (d.cuda_pinned_park) f |= (uint64_t(1) << 61);
+    if (d.win_low_ram_policy) f |= (uint64_t(1) << 62);
     return f;
 }
 
@@ -1003,6 +1054,7 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.cuda_agg_async_stage = (f & (uint64_t(1) << 59)) != 0;
     d.qsa_gather_epoch_reuse = (f & (uint64_t(1) << 60)) != 0;
     d.cuda_pinned_park = (f & (uint64_t(1) << 61)) != 0;
+    d.win_low_ram_policy = (f & (uint64_t(1) << 62)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -1030,6 +1082,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> ple_win_stride{0};
     std::atomic<int32_t> partial_writing_chunk{0};
     std::atomic<int32_t> cuda_pinned_park_mib{0};
+    std::atomic<int32_t> win_pvm_stage{0};
 };
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
@@ -1067,6 +1120,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.ple_win_stride.store(static_cast<int32_t>(d.ple_win_stride), std::memory_order_relaxed);
     st.partial_writing_chunk.store(static_cast<int32_t>(d.partial_writing_chunk), std::memory_order_relaxed);
     st.cuda_pinned_park_mib.store(static_cast<int32_t>(d.cuda_pinned_park_mib), std::memory_order_relaxed);
+    st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -1087,6 +1141,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t pws = st.ple_win_stride.load(std::memory_order_relaxed);
         const int32_t pwc = st.partial_writing_chunk.load(std::memory_order_relaxed);
         const int32_t cppm = st.cuda_pinned_park_mib.load(std::memory_order_relaxed);
+        const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
@@ -1102,6 +1157,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.ple_win_stride = static_cast<int>(pws);
             d.partial_writing_chunk = static_cast<int>(pwc);
             d.cuda_pinned_park_mib = static_cast<int>(cppm);
+            d.win_pvm_stage = static_cast<int>(wps);
             return d;
         }
     }
@@ -1131,6 +1187,9 @@ void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo);
 
 /// Test-only runtime override for cuda_autotune_enabled(): -1 = env, 0 = off, 1 = on.
 void set_cuda_autotune_override_for_test(int mode);
+
+/// Test-only runtime override for cuda_win8g_low_ram_enabled(): -1 = env, 0 = off, 1 = on.
+void set_cuda_win8g_low_ram_override_for_test(int mode);
 
 /// Print one concise startup CUDA topology summary line to stderr.
 void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc = false);

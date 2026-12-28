@@ -2485,6 +2485,7 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
         "STRATA_VIT_CUDA_FAST",
         "STRATA_VIT_Q8_EXPAND",
         "STRATA_CUDA_AUTOTUNE",
+        "STRATA_CUDA_WIN8G_LOW_RAM",
         "CUDA_VISIBLE_DEVICES",
     )
 
@@ -2960,6 +2961,99 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
             self.assertEqual(v_explicit_mib.elastic_mib, 2048)
             self.assertFalse(v_explicit_mib._cuda_fast_handoff_default)
             self.assertEqual(m_run.call_count, 0)
+
+    def test_win8g_sm120_low_ram_16g_opt_in_and_guards(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # 1. 16 GiB RAM with default unset STRATA_CUDA_WIN8G_LOW_RAM stays OFF (byte-identical baseline).
+        with self._mock_topology(host_ram_gib=16.0):
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+            self.assertFalse(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertFalse(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+            self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+
+        # 2. 16 GiB RAM + STRATA_CUDA_WIN8G_LOW_RAM truthy activates all Win8G vision features.
+        for truthy in ("1", "true", "on", "yes", "TRUE"):
+            with self.subTest(low_ram=truthy), self._mock_topology(
+                host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": truthy}
+            ):
+                self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertTrue(S._cuda_elastic_budget_enabled(self._cfg()))
+                self.assertTrue(S._cuda_fast_handoff_enabled(self._cfg()))
+                self.assertTrue(S._cuda_vit_fast_enabled(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+                applied = S.apply_vision_defaults(self._cfg())
+                self.assertIs(applied["vision"]["elastic"], True)
+                self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+                self.assertIs(applied["vram_elastic"], True)
+                v_16g = self._make_real_vision({**vis, "elastic": True})
+                self.assertEqual(v_16g.elastic_mib, 1536)
+                self.assertTrue(v_16g._cuda_fast_handoff_default)
+                svc_16g, _, _ = self._make_handoff_service({"vram_free_mib": 1536}, vision_obj=v_16g)
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_16g._vision_up()
+                m_sleep.assert_not_called()
+
+        # 3. 12.0 GiB inclusive floor accepted; < 12.0 GiB (11.9 GiB, 8.0 GiB) rejected even with opt-in.
+        with self._mock_topology(host_ram_gib=12.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1"}):
+            self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+        for too_low in (11.9, 8.0, 0.0):
+            with self.subTest(ram_gib=too_low), self._mock_topology(
+                host_ram_gib=too_low, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1"}
+            ) as m_run:
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                m_run.assert_not_called()
+
+        # 4. STRATA_CUDA_AUTOTUNE=0 overrides STRATA_CUDA_WIN8G_LOW_RAM=1.
+        with self._mock_topology(
+            host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_CUDA_AUTOTUNE": "0"}
+        ) as m_run:
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+            self.assertFalse(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertFalse(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+            self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+            m_run.assert_not_called()
+
+        # 5. cfg["env"] precedence over os.environ and propagation through child_env/vision_env.
+        with self._mock_topology(host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "0"}):
+            cfg_on = self._cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "1"})
+            self.assertTrue(S._is_win_sm120_8g_wddm_gpu(cfg_on))
+            self.assertTrue(S.vision_on_demand_by_default(cfg_on))
+            applied_on = S.apply_vision_defaults(cfg_on)
+            self.assertIs(applied_on["vision"]["elastic"], True)
+            self.assertIs(applied_on["vision"]["elastic_release_after_encode"], True)
+            self.assertEqual(
+                Vision.elastic_ask_mib({**vis, "env": {"STRATA_CUDA_WIN8G_LOW_RAM": "1"}}, 1024), 1536
+            )
+            c_env = S.child_env(cfg_on)
+            v_env = S.vision_env(cfg_on, c_env)
+            self.assertEqual(c_env.get("STRATA_CUDA_WIN8G_LOW_RAM"), "1")
+            self.assertEqual(v_env.get("STRATA_CUDA_WIN8G_LOW_RAM"), "1")
+            v_child = self._make_real_vision({**vis, "elastic": True}, env=v_env)
+            self.assertEqual(v_child.elastic_mib, 1536)
+            self.assertTrue(v_child._cuda_fast_handoff_default)
+
+        with self._mock_topology(host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1"}):
+            cfg_off = self._cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "0"})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_off))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_off))
+            self.assertEqual(
+                Vision.elastic_ask_mib({**vis, "env": {"STRATA_CUDA_WIN8G_LOW_RAM": "0"}}, 1024), 2048
+            )
+            cfg_at0 = self._cfg(env={"STRATA_CUDA_AUTOTUNE": "0"})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_at0))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_at0))
 
 
 if __name__ == "__main__":

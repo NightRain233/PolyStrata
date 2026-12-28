@@ -282,6 +282,23 @@ constexpr bool cuda_agg_ring_can_kick_async(bool async_eligible, bool async_pend
     return async_eligible && !async_pending && in_flight < max_in_flight;
 }
 
+/// True iff RingStagePipe can stage chunks without stalling the main compute thread:
+/// either pinned host mirror/bulk-pin is active, or opt-in async staging on Aside is enabled
+/// and available.
+constexpr bool cuda_agg_ring_stage_eligible(bool has_pinned_mirror, bool async_stage_opt,
+                                            bool has_aside) noexcept {
+    return has_pinned_mirror || (async_stage_opt && has_aside);
+}
+
+/// True iff cuda_agg_ring_stage_cap_mib should cap wide stage_bytes_ for `n_wins` windows:
+/// single-window preserves existing behavior for all paths; multi-window (n_wins > 1) activates
+/// strictly for Window-Outer (`want_win_outer`) on the unpinned async-stage path so Case B
+/// (`!want_win_outer`) and 32G pinned-mirror multi-window remain unchanged.
+constexpr bool cuda_agg_ring_cap_multi_window_eligible(bool has_pinned_mirror, bool async_stage_opt,
+                                                       size_t n_wins, bool want_win_outer = true) noexcept {
+    return n_wins == 1 || (n_wins > 1 && want_win_outer && !has_pinned_mirror && async_stage_opt);
+}
+
 struct CudaAggWindow {
     int p0 = 0;      ///< inclusive first pack index
     int p1 = 0;      ///< exclusive end pack index

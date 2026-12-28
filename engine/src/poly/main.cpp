@@ -12168,6 +12168,14 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL) && defined(__APPLE__) && defined(__aarch64__)
     // Set the default before option parsing so an explicit floor, including zero, always wins.
     cache.min_free_mib = strata::poly::poly_default_conversation_min_free_mib(Engine::metal_system_ram_bytes(), true);
+#elif defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Set the low-RAM default before option parsing so an explicit floor, including zero, always wins.
+    cache.min_free_mib = strata::poly::cuda_win8g_low_ram_default_min_free_mib(
+        strata::poly::cuda_detail::cuda_autotune_enabled(),
+        strata::poly::cuda_detail::cuda_win8g_low_ram_enabled(),
+        strata::poly::cuda_detail::cuda_host_total_ram_bytes(),
+        cache.min_free_mib);
 #endif
     Sampling s;
     bool want_serve = false;

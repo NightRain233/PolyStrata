@@ -2625,7 +2625,8 @@ static std::string vit_ascii_trim_lower(const char* raw) {
 bool vit_gpu_cuda_fast_enabled(bool is_windows, bool is_wddm, bool is_single_discrete_gpu,
                                int major, int minor, uint64_t total_vram_bytes,
                                uint64_t host_ram_bytes, const char* fast_env,
-                               const char* autotune_env) {
+                               const char* autotune_env,
+                               const char* low_ram_env) {
     const std::string fast = vit_ascii_trim_lower(fast_env);
     if (!fast.empty()) {
         if (fast == "1" || fast == "true" || fast == "on" || fast == "yes") return true;
@@ -2634,10 +2635,17 @@ bool vit_gpu_cuda_fast_enabled(bool is_windows, bool is_wddm, bool is_single_dis
     }
     const std::string auto_s = vit_ascii_trim_lower(autotune_env);
     if (auto_s == "0" || auto_s == "false" || auto_s == "off" || auto_s == "no") return false;
-    return is_windows && is_wddm && is_single_discrete_gpu && major == 12 && minor == 0 &&
-           total_vram_bytes >= (uint64_t(7) << 30) &&
-           total_vram_bytes <= (uint64_t(10) << 30) &&
-           host_ram_bytes >= (uint64_t(28) << 30);
+    if (!(is_windows && is_wddm && is_single_discrete_gpu && major == 12 && minor == 0 &&
+          total_vram_bytes >= (uint64_t(7) << 30) &&
+          total_vram_bytes <= (uint64_t(10) << 30))) {
+        return false;
+    }
+    if (host_ram_bytes >= (uint64_t(28) << 30)) return true;
+    if (host_ram_bytes >= (uint64_t(12) << 30)) {
+        const std::string low_s = vit_ascii_trim_lower(low_ram_env);
+        return low_s == "1" || low_s == "true" || low_s == "on" || low_s == "yes";
+    }
+    return false;
 }
 #endif
 
@@ -2732,7 +2740,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             got_prop ? static_cast<uint64_t>(dev_prop.totalGlobalMem) : 0ULL,
             host_ram_bytes,
             std::getenv("STRATA_VIT_CUDA_FAST"),
-            std::getenv("STRATA_CUDA_AUTOTUNE"));
+            std::getenv("STRATA_CUDA_AUTOTUNE"),
+            std::getenv("STRATA_CUDA_WIN8G_LOW_RAM"));
     }
 #endif
     m.trace = std::getenv("STRATA_TRACE") != nullptr;

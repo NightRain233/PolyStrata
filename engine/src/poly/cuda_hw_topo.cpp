@@ -50,7 +50,8 @@ constexpr int kMaxCachedDevices = 64;
 std::mutex g_topo_mu;
 CudaHwTopo g_topo_override_storage;
 std::atomic<const CudaHwTopo*> g_topo_override{nullptr};
-std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
+std::atomic<int> g_autotune_override{-1};       // -1 = env, 0 = off, 1 = on
+std::atomic<int> g_win8g_low_ram_override{-1};  // -1 = env, 0 = off, 1 = on
 
 std::array<std::once_flag, kMaxCachedDevices> g_dev_once;
 std::array<CudaHwTopo, kMaxCachedDevices> g_dev_cache;
@@ -204,6 +205,21 @@ bool parse_cuda_autotune_env(const char* raw, bool default_on) {
         std::string("invalid STRATA_CUDA_AUTOTUNE (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
 }
 
+bool parse_cuda_win8g_low_ram_env(const char* raw) {
+    if (!raw) return false;
+    const char* b = raw;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') ++b;
+    const char* e = b + std::strlen(b);
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    if (b == e) return false;
+    std::string s(b, static_cast<size_t>(e - b));
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+    throw std::runtime_error(
+        std::string("invalid STRATA_CUDA_WIN8G_LOW_RAM (expected 0/1/off/on/true/false/yes/no): ") + raw);
+}
+
 bool cuda_autotune_enabled() noexcept {
     const int ov = g_autotune_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
@@ -217,8 +233,26 @@ bool cuda_autotune_enabled() noexcept {
     return env_on;
 }
 
+bool cuda_win8g_low_ram_enabled() noexcept {
+    const int ov = g_win8g_low_ram_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() noexcept {
+        try {
+            return parse_cuda_win8g_low_ram_env(std::getenv("STRATA_CUDA_WIN8G_LOW_RAM"));
+        } catch (...) {
+            return false;
+        }
+    }();
+    return env_on;
+}
+
 void cuda_autotune_validate_env() {
     (void) parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
+    (void) parse_cuda_win8g_low_ram_env(std::getenv("STRATA_CUDA_WIN8G_LOW_RAM"));
+}
+
+uint64_t cuda_host_total_ram_bytes() noexcept {
+    return probe_host_ram_bytes();
 }
 
 const CudaHwTopo& cuda_hw_topo(int device) noexcept {
@@ -298,12 +332,17 @@ void set_cuda_autotune_override_for_test(int mode) {
     g_autotune_override.store(mode, std::memory_order_release);
 }
 
+void set_cuda_win8g_low_ram_override_for_test(int mode) {
+    g_win8g_low_ram_override.store(mode, std::memory_order_release);
+}
+
 void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc) {
     const CudaHwTopo& t = cuda_hw_topo(device);
     const bool at = cuda_autotune_enabled();
+    const bool low_ram = cuda_win8g_low_ram_enabled();
     const char* name = !t.device_name.empty() ? t.device_name.c_str() : "CUDA GPU";
     const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc") : (t.is_wddm ? "wsl2-dxg" : "linux");
-    const char* profile = cuda_tier_profile_name(t, ctx, at);
+    const char* profile = cuda_tier_profile_name(t, ctx, at, low_ram);
     std::fprintf(stderr,
                  "strata-poly: CUDA topology: %s (sm_%d%d, %d SMs, VRAM=%.1f GiB, RAM=%.1f GiB, %s, "
                  "cuda=%d/%d, all_cached=%s, autotune=%s, profile=%s)\n",
@@ -315,7 +354,7 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
                  at ? "on" : "off",
                  profile);
     if (at && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
-        const CudaTierDefaults d = cuda_tier_defaults(t, ctx, at);
+        const CudaTierDefaults d = cuda_tier_defaults(t, ctx, at, low_ram);
         const int active_count = count_active_cuda_tier_features(d);
         int excl_count = 0;
         std::string excl;

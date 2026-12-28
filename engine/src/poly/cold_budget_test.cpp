@@ -735,6 +735,83 @@ void test_win_pvm_stage_policy() {
     CHECK(!should_win_pvm_cross_layer(2, true, false, false, 0, 0));
 }
 
+void test_coalesce_virtual_ranges() {
+    using Range = std::pair<const uint8_t*, size_t>;
+    alignas(64) uint8_t buf[1024] = {};
+    const uint8_t* base = buf;
+
+    // 1. Empty input stays empty.
+    {
+        std::vector<Range> r;
+        coalesce_virtual_ranges(r);
+        CHECK(r.empty());
+    }
+
+    // 2. Only nulls and zero-length ranges -> filtered to empty.
+    {
+        std::vector<Range> r = {{nullptr, 64}, {base, 0}, {nullptr, 0}, {base + 128, 0}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.empty());
+    }
+
+    // 3. Single valid span among nulls/zeros preserved intact.
+    {
+        std::vector<Range> r = {{nullptr, 32}, {base + 16, 48}, {base + 64, 0}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 1 && r[0].first == base + 16 && r[0].second == 48);
+    }
+
+    // 4. Unsorted non-contiguous spans sorted ascending with gaps preserved.
+    {
+        std::vector<Range> r = {{base + 500, 64}, {base + 100, 32}, {base + 250, 40}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 3);
+        CHECK(r[0] == Range(base + 100, 32));
+        CHECK(r[1] == Range(base + 250, 40));
+        CHECK(r[2] == Range(base + 500, 64));
+    }
+
+    // 5. Contiguous spans (out of order) coalesce into one span.
+    {
+        std::vector<Range> r = {{base + 128, 64}, {base + 0, 64}, {base + 64, 64}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 1 && r[0] == Range(base + 0, 192));
+    }
+
+    // 6. Overlapping, nested, and duplicate spans coalesce cleanly without shrinking end.
+    {
+        std::vector<Range> r = {
+            {base + 200, 50},   // overlaps [100, 260) -> extends to 250 (inside)
+            {base + 100, 160},  // [100, 260)
+            {base + 100, 160},  // exact duplicate
+            {base + 120, 20},   // strictly nested
+            {base + 240, 80},   // overlaps tail -> extends to 320
+        };
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 1 && r[0] == Range(base + 100, 220));
+    }
+
+    // 7. Mixed unsorted + contiguous + overlapping + gaps + nulls/zeros.
+    {
+        std::vector<Range> r = {
+            {nullptr, 100},
+            {base + 600, 100},  // [600, 700)
+            {base + 200, 50},   // [200, 250)
+            {base + 650, 0},    // dropped
+            {base + 50, 50},    // [50, 100)
+            {base + 680, 70},   // overlaps -> [600, 750)
+            {base + 0, 50},     // contiguous with [50, 100) -> [0, 100)
+            {base + 750, 50},   // contiguous with [600, 750) -> [600, 800)
+            {base + 250, 10},   // contiguous with [200, 250) -> [200, 260)
+        };
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 3);
+        CHECK(r[0] == Range(base + 0, 100));
+        CHECK(r[1] == Range(base + 200, 60));
+        CHECK(r[2] == Range(base + 600, 200));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -756,6 +833,7 @@ int main() {
     test_plan_unbounded_cold_pool_bound_multi_class();
     test_win_prefill_read_ahead_866();
     test_win_pvm_stage_policy();
+    test_coalesce_virtual_ranges();
     if (failed) {
         std::fprintf(stderr, "poly_cold_budget_test: %d failed\n", failed);
         return 1;
