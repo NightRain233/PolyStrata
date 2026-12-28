@@ -466,6 +466,9 @@ struct Layer {
     /// mlock / pool paths must skip exp_owned_mem layers (MADV_DONTNEED on anonymous heap memory zeros it on Linux).
     bool exp_owned_mem = false;
     std::vector<uint8_t> exp_owned;
+    const uint8_t* all_slot0 = nullptr;       ///< base pointer for d_all_slot_at (GPU MoE grouper NVFP4 prefill)
+    int64_t* d_all_slot_at = nullptr;         ///< device 64-bit offsets from all_slot0 indexed by expert_id [0..n_expert_)
+    std::vector<uint8_t*> h_all_slot_snap;    ///< exact L.slot snapshot mirrored by d_all_slot_at
 #if defined(STRATA_GPU_METAL)
     void** metal_d_slots = nullptr;    ///< per-layer expert pointer table (n_expert_ entries) for narrow Metal indirect residency
 #endif
@@ -2305,6 +2308,7 @@ protected:
     void load_moe(int il, bool shared = true);
     void alloc();
     void ensure_gpu_topk_buffers();
+    void ensure_nvfp4_grp_buffers();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     virtual void draft_rows(const int32_t* tokens, int first, int n);
@@ -2634,6 +2638,7 @@ protected:
     bool step_replay(std::map<std::vector<int>, void*>& in, const std::vector<int>& key, const std::function<void()>& work);
     void* record_step(const std::function<void()>& work);
     void trim_step_graphs(size_t keep, bool all);
+    void invalidate_all_slot_at() noexcept;
     void moe_rows(Layer& L, int il, int n);
     struct StageStatsDelta {
         int64_t htod_bytes = 0;
@@ -2780,6 +2785,8 @@ protected:
     int room(int n) const;
     int room_key(int n) const;
     void* dmalloc(size_t bytes, const char* what);
+    /// Non-throwing VRAM allocation tracked in dev_allocs_; clears CUDA error and returns nullptr on OOM.
+    void* try_dmalloc(size_t bytes);
     /// `live`: memory that the card and the host read and write while a kernel runs (the doorbell): on HIP
     /// coherent (hipHostMallocCoherent), so the card never reads it from a cache; on CUDA all pinned memory is.
     void* hmalloc(size_t bytes, const char* what, bool live = false);
@@ -4256,6 +4263,13 @@ protected:
     void pool_drain();
 #endif
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
+    int64_t* d_all_slot_at_pool_ = nullptr;  ///< contiguous [layers_.size() * n_expert_] pool for Layer::d_all_slot_at
+    size_t all_slot_at_pool_layers_ = 0;     ///< layer capacity of d_all_slot_at_pool_
+    bool all_slot_at_pool_dirty_ = true;     ///< true until d_all_slot_at_pool_ is batch-uploaded (reset in invalidate)
+    int32_t* d_moe_grp_offsets_ = nullptr;   ///< GPU MoE grouper scratch: n_expert_ atomic scatter cursors
+    uint32_t* d_moe_grp_tiles_ = nullptr;    ///< GPU MoE grouper scratch: flattened (e << 16) | ty tile plan
+    int32_t* d_moe_grp_ntiles_ = nullptr;    ///< GPU MoE grouper scratch: 1 int32 tile count
+    size_t moe_grp_tiles_cap_ = 0;           ///< allocated element capacity of d_moe_grp_tiles_
     uint32_t *d_f16_tiles_ = nullptr, *h_f16_tiles_ = nullptr;   ///< HIP F16 WMMA MoE tile descriptors (g | (tb << 16))
     int f16_tiles_cap_ = 0;
     int hip_xn_f16_rows_ = 0;            ///< >0 iff mqx_[0..rows*hip_xn_f16_stride_) holds valid F16 copy of xn_

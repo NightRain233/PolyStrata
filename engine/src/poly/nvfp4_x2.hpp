@@ -173,6 +173,36 @@ void nvfp4_x2_mul_scatter(const void* w, int64_t w_rows, int64_t w_cols, size_t 
 void nvfp4_x2_mul_at_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                              const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
                              int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from);
+/// GPU MoE routing grouper + flattened tile-plan builder for all-cached NVFP4 prefill (n_expert in [1, 512]).
+/// Computes exclusive prefix sums `d_bounds[0..n_expert]`, scatters per-row token index `d_tok`, down-scaled weight
+/// `d_row_w` (multiplying by `d_s_down[e]` when non-null), optional expert ID `d_ex` (when non-null), and flattened
+/// `(e << 16) | ty` tile descriptors `d_tiles[0..*d_num_tiles-1]` (clamped to `max_tiles`) covering all non-empty
+/// experts in x2::kN (64)-row tiles with zero host synchronization.
+void nvfp4_x2_group_route(const int32_t* d_ids, const float* d_wts, const float* d_s_down,
+                          int n_expert, int n_used, int n_tok,
+                          int32_t* d_bounds, int32_t* d_offsets, int32_t* d_tok,
+                          float* d_row_w, int32_t* d_ex, uint32_t* d_tiles,
+                          int32_t* d_num_tiles, int max_tiles, void* stream);
+/// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` indexed by expert ID `e` in `tiles`:
+/// launches a single grid over `max_tiles` without host readback of `*num_tiles` (0-ULP identical to nvfp4_x2_mul_at).
+void nvfp4_x2_mul_at_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
+                          const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                          const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
+                          const int32_t* from);
+/// Single-launch flattened-tile NVFP4 Gate+Up product with fused FP32 SwiGLU + clamp epilogue (`n_ff % 64 == 0`):
+/// each CTA computes 64 gate rows `[r0..r0+63]` paired with 64 up rows `[n_ff+r0..n_ff+r0+63]` and writes FP32
+/// SwiGLU directly into `dst[r * ld_dst + r0 .. +63]` (0-ULP bit-exact vs nvfp4_x2_mul_at_flat + swiglu_elem).
+void nvfp4_x2_mul_at_flat_swiglu(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols, const void* xq,
+                                 const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                                 int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale,
+                                 float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                                 const int32_t* from);
+/// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` + fused weighted atomic scatter-add into
+/// row `row_tok[r]` of `dst` without host readback of `*num_tiles`.
+void nvfp4_x2_mul_at_scatter_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
+                                  const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                                  const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
+                                  int64_t ld_dst, void* stream, const int32_t* from);
 /// Opt-in STRATA_POLY_NVFP4_FAST=1 (default OFF): 32-byte sector-coalesced activation cp.async producer and
 /// Mmq::mul_at() pointer-table dispatch on Blackwell sm_120.
 bool nvfp4_x2_fast_enabled();
