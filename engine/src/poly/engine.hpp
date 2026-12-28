@@ -2592,6 +2592,11 @@ protected:
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq,
                   bool xq_is_half = false, const void* xh_in = nullptr);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    /// True when `dense_tc_->q8_act_` already holds the exact prefill_q8 quantized activation plane for `(x, n, n_in)`.
+    virtual bool has_prepared_q8_act(const float* x, int n, int n_in) const noexcept {
+        (void) x; (void) n; (void) n_in;
+        return false;
+    }
     /// Fused residual add (optional) + RMS norm + projection input quantization (FP16 into mqx_ on Metal prefill,
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
     const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
@@ -3036,6 +3041,7 @@ protected:
     size_t wddm_clamp_free_bytes(size_t free_b) const;
     size_t wddm_shared_guard_tax_bytes() const;
     size_t linux_hip_uma_clamp_free(size_t free_b, bool log = false) const;
+    size_t cuda_uma_clamp_free(size_t free_b, size_t total_b) const;
     size_t hip_uma_guard_free_bytes(size_t free_b, bool log = false) const;
     size_t vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece, size_t margin_bytes, const char* what,
                                 bool zero_pieces, size_t cliff_margin_bytes = 0);
@@ -3957,8 +3963,8 @@ protected:
     int in_pass_mark_row_ = 0;        ///< > 0 while eval() captures an in-pass recurrent-state checkpoint at this row
     uint8_t* in_pass_mark_dst_ = nullptr; ///< staging/destination buffer for in-pass save_layer() + save_last()
     const Pack* active_pack_ = nullptr; ///< active Pack while Engine::layer_pack() runs (for co-read output taps)
-#if defined(__linux__) && defined(STRATA_USE_HIP)
-    std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to iGPU VRAM
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to UMA VRAM
     void drop_uma_uploaded_pages(bool include_cached_experts);
 #endif
     bool slots_table_dirty_ = true;   ///< true whenever L.slot changed since last d_slots_ upload in card_moe()

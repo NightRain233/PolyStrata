@@ -14,7 +14,9 @@ using strata::poly::nvfp4_gpu_group_eligible;
 using strata::poly::nvfp4_gpu_group_enabled;
 using strata::poly::nvfp4_gpu_group_set_override;
 using strata::poly::nvfp4_moe_rows_scatter_eligible;
+using strata::poly::nvfp4_scatter_strip_enabled;
 using strata::poly::parse_nvfp4_down_scatter_env;
+using strata::poly::parse_nvfp4_scatter_strip_env;
 
 // Compile-time checks for strict ASCII case-insensitive env parser.
 static_assert(!parse_nvfp4_down_scatter_env(nullptr));
@@ -52,6 +54,24 @@ static_assert(parse_nvfp4_down_scatter_env("yes"));
 static_assert(parse_nvfp4_down_scatter_env("YES"));
 static_assert(parse_nvfp4_down_scatter_env("Yes"));
 static_assert(parse_nvfp4_down_scatter_env("yEs"));
+
+// Compile-time checks for STRATA_POLY_NVFP4_SCATTER_STRIP parser.
+static_assert(!parse_nvfp4_scatter_strip_env(nullptr));
+static_assert(!parse_nvfp4_scatter_strip_env(""));
+static_assert(!parse_nvfp4_scatter_strip_env("0"));
+static_assert(!parse_nvfp4_scatter_strip_env("false"));
+static_assert(!parse_nvfp4_scatter_strip_env("off"));
+static_assert(!parse_nvfp4_scatter_strip_env("no"));
+static_assert(!parse_nvfp4_scatter_strip_env("2"));
+static_assert(!parse_nvfp4_scatter_strip_env(" 1"));
+static_assert(!parse_nvfp4_scatter_strip_env("1 "));
+static_assert(parse_nvfp4_scatter_strip_env("1"));
+static_assert(parse_nvfp4_scatter_strip_env("true"));
+static_assert(parse_nvfp4_scatter_strip_env("TRUE"));
+static_assert(parse_nvfp4_scatter_strip_env("on"));
+static_assert(parse_nvfp4_scatter_strip_env("ON"));
+static_assert(parse_nvfp4_scatter_strip_env("yes"));
+static_assert(parse_nvfp4_scatter_strip_env("YES"));
 
 // Compile-time checks for eligibility predicate.
 static_assert(nvfp4_down_scatter_eligible(true, true, 2048, 512, 1));
@@ -221,11 +241,17 @@ int main(int argc, char** argv) {
 
     // Runtime checks for env parser.
     const char* truthy[] = {"1", "true", "TRUE", "True", "tRuE", "on", "ON", "On", "yes", "YES", "Yes"};
-    for (const char* s : truthy) check(parse_nvfp4_down_scatter_env(s), "truthy env value accepted");
+    for (const char* s : truthy) {
+        check(parse_nvfp4_down_scatter_env(s), "truthy env value accepted");
+        check(parse_nvfp4_scatter_strip_env(s), "truthy scatter strip env value accepted");
+    }
     const char* falsy[] = {nullptr, "",    "0",    "false", "FALSE", "off",   "OFF", "no",    "NO",
                            "2",     "-1",  "01",   "10",    " 1",    "1 ",    "true ",
                            " true", "y",   "t",    "yes1",  "on1",   "enable"};
-    for (const char* s : falsy) check(!parse_nvfp4_down_scatter_env(s), "falsy env value rejected");
+    for (const char* s : falsy) {
+        check(!parse_nvfp4_down_scatter_env(s), "falsy env value rejected");
+        check(!parse_nvfp4_scatter_strip_env(s), "falsy scatter strip env value rejected");
+    }
 
     // Runtime checks for eligibility edge cases.
     check(nvfp4_down_scatter_eligible(true, true, 2048, 512, 1), "eligible 2048x512 sub_rows=1");
@@ -283,6 +309,20 @@ int main(int argc, char** argv) {
         strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
         const bool expected_base = kIsCudaPolicyBuild && (grp_parsed >= 0 ? (grp_parsed != 0) : false);
         check(nvfp4_gpu_group_enabled() == expected_base, "nvfp4_gpu_group_enabled resets to baseline");
+    }
+
+    // Runtime check for default-OFF process-cached nvfp4_scatter_strip_enabled().
+    {
+        const std::string strip_key = std::string("STRATA_POLY_") + "NVFP4_SCATTER_STRIP";
+        const char* strip_raw = std::getenv(strip_key.c_str());
+        const bool expected_strip = kIsCudaPolicyBuild && parse_nvfp4_scatter_strip_env(strip_raw);
+        const bool strip_first = nvfp4_scatter_strip_enabled();
+        check(strip_first == expected_strip, "nvfp4_scatter_strip_enabled matches backend + env (default OFF)");
+        if (!kIsCudaPolicyBuild) {
+            check(!strip_first, "non-CUDA backend compiles nvfp4_scatter_strip_enabled() to false");
+        }
+        check(set_env(strip_key, expected_strip ? "0" : "1"), "flip scatter strip env after first read");
+        check(nvfp4_scatter_strip_enabled() == strip_first, "scatter strip cached value persists after flipping env");
     }
 
     std::printf("poly_nvfp4_down_scatter_policy_test (%s): %d/%d checks passed\n",

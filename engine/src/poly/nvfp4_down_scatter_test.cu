@@ -1424,6 +1424,160 @@ bool test_mul_at_flat_swiglu_parity(int64_t n_ff, int64_t w_cols, bool per_exper
     return ok;
 }
 
+// Test 8: L2 column-strip swizzled + vectorized v4.f32 global atomic flat scatter
+// (STRATA_POLY_NVFP4_SCATTER_STRIP=1) vs FP64 reference (rel_l2 < 1e-5, max_abs < 1e-4) across
+// aligned (2048), non-multiple-of-4-blocks (384, 640), tail (300), misaligned dst, fast={0,1}, n_tok={1,37,512}.
+bool test_scatter_strip_parity(int64_t w_rows, int64_t w_cols, int n_tok, bool misalign_dst, std::mt19937& rng) {
+    constexpr int kExperts = 16;
+    constexpr int kUsed = 8;
+    const int rr = n_tok * kUsed;
+    const int64_t ld_dst = misalign_dst ? (w_rows + 1) : w_rows;
+    const size_t dst_pad = misalign_dst ? 1u : 0u;  // +4B misalignment forces scalar atomicAdd fallback
+
+    std::vector<int32_t> ids_h(static_cast<size_t>(rr));
+    std::vector<float> wts_h(static_cast<size_t>(rr));
+    std::uniform_real_distribution<float> w_dist(-0.35f, 0.45f);
+    for (int t = 0; t < n_tok; ++t) {
+        for (int k = 0; k < kUsed; ++k) {
+            ids_h[static_cast<size_t>(t * kUsed + k)] = static_cast<int32_t>((t * 5 + k * 2) % kExperts);
+            wts_h[static_cast<size_t>(t * kUsed + k)] = w_dist(rng);
+        }
+    }
+
+    const int max_tiles = std::min(rr, kExperts + (rr + x2::kN - 1) / x2::kN);
+    const size_t w_row = static_cast<size_t>(w_cols / x2::kBlock) * x2::kBlockBytes;
+    const size_t mat_bytes = static_cast<size_t>(w_rows) * w_row;
+    const size_t stride = (mat_bytes + 15u) / 16u * 16u;
+
+    std::vector<int64_t> at_h(kExperts, 0);
+    size_t cursor = 0;
+    for (int e = 0; e < kExperts; ++e) {
+        at_h[static_cast<size_t>(e)] = static_cast<int64_t>(cursor);
+        cursor += stride + static_cast<size_t>((e % 3) * 128);
+    }
+    std::vector<uint8_t> w_scat(cursor, 0);
+    for (int e = 0; e < kExperts; ++e) {
+        std::vector<uint8_t> one(mat_bytes, 0);
+        fill_nvfp4_weights(one, rng);
+        std::memcpy(&w_scat[static_cast<size_t>(at_h[static_cast<size_t>(e)])], one.data(), mat_bytes);
+    }
+
+    std::normal_distribution<float> normal(0.f, 0.015f);
+    std::vector<float> x_rr(static_cast<size_t>(rr * w_cols));
+    for (float& v : x_rr) v = normal(rng);
+
+    const size_t fo_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(ld_dst);
+    std::vector<float> init_fo(fo_elems + dst_pad, 0.f);
+    for (size_t i = 0; i < init_fo.size(); ++i) init_fo[i] = normal(rng) * 2.0f;
+
+    uint8_t* dw_s = upload(w_scat);
+    int64_t* dat = upload(at_h);
+    int32_t* d_ids = upload(ids_h);
+    float* d_wts = upload(wts_h);
+    float* dx_rr = upload(x_rr);
+    int32_t* d_bounds = nullptr;
+    int32_t* d_offsets = nullptr;
+    int32_t* d_tok = nullptr;
+    float* d_row_w = nullptr;
+    uint32_t* d_tiles = nullptr;
+    int32_t* d_ntiles = nullptr;
+    void* xq_rr = nullptr;
+    float* dy_ref = nullptr;
+    float* dfo_raw = nullptr;
+
+    bool ok = dw_s && dat && d_ids && d_wts && dx_rr &&
+              ck(cudaMalloc(&d_bounds, (kExperts + 1) * sizeof(int32_t)), "T8 malloc d_bounds") &&
+              ck(cudaMalloc(&d_offsets, kExperts * sizeof(int32_t)), "T8 malloc d_offsets") &&
+              ck(cudaMalloc(&d_tok, static_cast<size_t>(rr) * sizeof(int32_t)), "T8 malloc d_tok") &&
+              ck(cudaMalloc(&d_row_w, static_cast<size_t>(rr) * sizeof(float)), "T8 malloc d_row_w") &&
+              ck(cudaMalloc(&d_tiles, static_cast<size_t>(max_tiles) * sizeof(uint32_t)), "T8 malloc d_tiles") &&
+              ck(cudaMalloc(&d_ntiles, sizeof(int32_t)), "T8 malloc d_ntiles") &&
+              ck(cudaMalloc(&xq_rr, x2::rows_bytes(rr, w_cols)), "T8 malloc xq_rr") &&
+              ck(cudaMalloc(&dy_ref, static_cast<size_t>(rr * w_rows) * sizeof(float)), "T8 malloc dy_ref") &&
+              ck(cudaMalloc(&dfo_raw, (fo_elems + dst_pad) * sizeof(float)), "T8 malloc dfo_raw");
+
+    std::vector<int32_t> tok_h(static_cast<size_t>(rr));
+    std::vector<float> row_w_h(static_cast<size_t>(rr));
+    std::vector<float> y_down(static_cast<size_t>(rr * w_rows), 0.f);
+    std::vector<double> fo_ref(fo_elems, 0.0);
+
+    if (ok) {
+        nvfp4_x2_quantize(dx_rr, nullptr, xq_rr, w_cols, w_cols, rr, nullptr);
+        nvfp4_x2_group_route(d_ids, d_wts, nullptr, kExperts, kUsed, n_tok, d_bounds, d_offsets, d_tok, d_row_w,
+                             nullptr, d_tiles, d_ntiles, max_tiles, nullptr);
+        nvfp4_x2_set_fast_override(0);
+        nvfp4_x2_set_stages2_override(1);
+        nvfp4_x2_mul_at_flat(dw_s, dat, w_rows, w_cols, xq_rr, d_bounds, d_tiles, d_ntiles, max_tiles, nullptr, rr,
+                             dy_ref, w_rows, nullptr, nullptr);
+        ok = ck(cudaDeviceSynchronize(), "T8 ref sync") &&
+             ck(cudaMemcpy(tok_h.data(), d_tok, tok_h.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "T8 D2H tok") &&
+             ck(cudaMemcpy(row_w_h.data(), d_row_w, row_w_h.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                "T8 D2H row_w") &&
+             ck(cudaMemcpy(y_down.data(), dy_ref, y_down.size() * sizeof(float), cudaMemcpyDeviceToHost), "T8 D2H y");
+    }
+
+    if (ok) {
+        for (size_t i = 0; i < fo_elems; ++i) fo_ref[i] = static_cast<double>(init_fo[dst_pad + i]);
+        for (int r = 0; r < rr; ++r) {
+            const int tok = tok_h[static_cast<size_t>(r)];
+            const double rw = static_cast<double>(row_w_h[static_cast<size_t>(r)]);
+            for (int64_t c = 0; c < w_rows; ++c) {
+                fo_ref[static_cast<size_t>(tok) * static_cast<size_t>(ld_dst) + static_cast<size_t>(c)] +=
+                    static_cast<double>(y_down[static_cast<size_t>(r) * static_cast<size_t>(w_rows) +
+                                               static_cast<size_t>(c)]) *
+                    rw;
+            }
+        }
+
+        std::vector<float> got_raw(fo_elems + dst_pad, 0.f);
+        for (int fast : {0, 1}) {
+            nvfp4_x2_set_fast_override(fast);
+            nvfp4_x2_set_scatter_strip_override(1);
+            ok = ok && ck(cudaMemcpy(dfo_raw, init_fo.data(), init_fo.size() * sizeof(float), cudaMemcpyHostToDevice),
+                          "T8 H2D init_fo");
+            nvfp4_x2_mul_at_scatter_flat(dw_s, dat, w_rows, w_cols, xq_rr, d_bounds, d_tiles, d_ntiles, max_tiles,
+                                         d_tok, d_row_w, rr, dfo_raw + dst_pad, ld_dst, nullptr, nullptr);
+            ok = ok && ck(cudaDeviceSynchronize(), "T8 strip sync") &&
+                 ck(cudaMemcpy(got_raw.data(), dfo_raw, got_raw.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                    "T8 D2H got");
+
+            double max_abs = 0.0, err2 = 0.0, ref2 = 0.0;
+            bool finite = true;
+            for (size_t i = 0; i < fo_elems; ++i) {
+                const float g = got_raw[dst_pad + i];
+                if (!std::isfinite(g)) finite = false;
+                const double diff = static_cast<double>(g) - fo_ref[i];
+                max_abs = std::max(max_abs, std::fabs(diff));
+                err2 += diff * diff;
+                ref2 += fo_ref[i] * fo_ref[i];
+            }
+            const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+            const bool canary_ok = !misalign_dst || (std::memcmp(&got_raw[0], &init_fo[0], sizeof(float)) == 0);
+            const bool pass = finite && canary_ok && ref2 > 1e-4 && rel_l2 < 1e-5 && max_abs < 1e-4;
+            if (!pass) {
+                std::printf(
+                    "FAIL Test 8 scatter_strip [%lld x %lld] n_tok=%d misalign=%d fast=%d: rel_l2=%.3e max_abs=%.3e "
+                    "finite=%d canary=%d ref2=%.3e\n",
+                    (long long) w_rows, (long long) w_cols, n_tok, (int) misalign_dst, fast, rel_l2, max_abs,
+                    (int) finite, (int) canary_ok, ref2);
+                ok = false;
+            }
+        }
+    }
+
+    nvfp4_x2_set_scatter_strip_override(-1);
+    nvfp4_x2_set_fast_override(-1);
+    nvfp4_x2_set_stages2_override(-1);
+    std::printf("Test 8 scatter_strip [%lld x %lld] n_tok=%d misalign=%d: %s\n", (long long) w_rows,
+                (long long) w_cols, n_tok, (int) misalign_dst, ok ? "PASS" : "FAIL");
+    for (void* p : {(void*) dw_s, (void*) dat, (void*) d_ids, (void*) d_wts, (void*) dx_rr, (void*) d_bounds,
+                    (void*) d_offsets, (void*) d_tok, (void*) d_row_w, (void*) d_tiles, (void*) d_ntiles, xq_rr,
+                    (void*) dy_ref, (void*) dfo_raw}) {
+        if (p) cudaFree(p);
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1468,6 +1622,15 @@ int main() {
     all_ok = test_mul_at_flat_swiglu_parity(512, 2048, /*per_expert_scales=*/true, INFINITY, rng) && all_ok;
     all_ok = test_mul_at_flat_swiglu_parity(1024, 512, /*per_expert_scales=*/true, 7.0f, rng) && all_ok;
     all_ok = test_mul_at_flat_swiglu_parity(192, 512, /*per_expert_scales=*/false, 7.0f, rng) && all_ok;
+
+    // Test 8: L2 column-strip swizzled + v4.f32 global atomic flat scatter (STRATA_POLY_NVFP4_SCATTER_STRIP=1)
+    for (int n_tok : {1, 37, 512}) {
+        all_ok = test_scatter_strip_parity(2048, 512, n_tok, /*misalign_dst=*/false, rng) && all_ok;
+        all_ok = test_scatter_strip_parity(384, 512, n_tok, /*misalign_dst=*/false, rng) && all_ok;
+        all_ok = test_scatter_strip_parity(640, 512, n_tok, /*misalign_dst=*/false, rng) && all_ok;
+        all_ok = test_scatter_strip_parity(300, 512, n_tok, /*misalign_dst=*/false, rng) && all_ok;
+        all_ok = test_scatter_strip_parity(300, 512, n_tok, /*misalign_dst=*/true, rng) && all_ok;
+    }
 
     std::puts(all_ok ? "PASS" : "FAIL");
     return all_ok ? 0 : 1;

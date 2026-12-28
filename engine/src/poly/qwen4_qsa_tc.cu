@@ -9,6 +9,7 @@
 // on NVFP4-G16 with zero FWHT-256 overhead and full fused output sigmoid gating + optional Q8_1 quantization.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_hw_topo.hpp"
+#include "prefill_q8_fuse_cuda.cuh"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -445,6 +446,10 @@ struct PromptV3Args {
     const float* qg;
     QB* q8_out;
     const UnionTile* union_tiles;
+    int8_t* q8p_codes = nullptr;
+    float* q8p_scales = nullptr;
+    int64_t q8p_sc_ld = 0;
+    int q8p_row_off = 0;
 };
 
 template <int KIND, int G_MAX, bool GATE, bool DENSE, bool TWO_SEG = false>
@@ -1567,6 +1572,28 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
                     qb->qs[4 * sub + 2] = strata::kernels::q8_1_quant(out_v.z, d_q, amax);
                     qb->qs[4 * sub + 3] = strata::kernels::q8_1_quant(out_v.w, d_q, amax);
                     if (sub == 0) qb->ds = strata::kernels::q8_1_ds(d_q, sum);
+                } else if (a.q8p_codes) {
+                    // 8 consecutive lanes hold 8 * float4 = 32 consecutive dims = 1 prefill_q8 block.
+                    const int q_global = a.q8p_row_off + (is_q1 ? q1 : q0);
+                    const int col = (kvh * G + h) * HD + d;
+                    const unsigned mask = 0xffu << (((t & 31) >> 3) * 8);
+                    float amax = fmaxf(fmaxf(fabsf(out_v.x), fabsf(out_v.y)),
+                                       fmaxf(fabsf(out_v.z), fabsf(out_v.w)));
+#pragma unroll
+                    for (int o_s = 4; o_s > 0; o_s >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o_s));
+                    }
+                    const float d_q = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                    const float id_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const char4 q4{q8p_fuse::q8p_quant_clamp(out_v.x, id_q),
+                                   q8p_fuse::q8p_quant_clamp(out_v.y, id_q),
+                                   q8p_fuse::q8p_quant_clamp(out_v.z, id_q),
+                                   q8p_fuse::q8p_quant_clamp(out_v.w, id_q)};
+                    *reinterpret_cast<char4*>(a.q8p_codes + (size_t) q_global * (size_t) (n_head * HD) +
+                                              (size_t) col) = q4;
+                    if ((d & 31) == 0) {
+                        a.q8p_scales[(size_t) (col >> 5) * (size_t) a.q8p_sc_ld + (size_t) q_global] = d_q;
+                    }
                 }
             }
         }
@@ -2008,6 +2035,28 @@ prompt_attn_pair_q8_kernel(PromptV3Args a) {
                     qb->qs[4 * sub + 2] = strata::kernels::q8_1_quant(out_v.z, d_q, amax);
                     qb->qs[4 * sub + 3] = strata::kernels::q8_1_quant(out_v.w, d_q, amax);
                     if (sub == 0) qb->ds = strata::kernels::q8_1_ds(d_q, sum);
+                } else if (a.q8p_codes) {
+                    // 8 consecutive lanes hold 8 * float4 = 32 consecutive dims = 1 prefill_q8 block.
+                    const int q_global = a.q8p_row_off + (is_q1 ? q1 : q0);
+                    const int col = (kvh * G + h) * HD + d;
+                    const unsigned mask = 0xffu << (((t & 31) >> 3) * 8);
+                    float amax = fmaxf(fmaxf(fabsf(out_v.x), fabsf(out_v.y)),
+                                       fmaxf(fabsf(out_v.z), fabsf(out_v.w)));
+#pragma unroll
+                    for (int o_s = 4; o_s > 0; o_s >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o_s));
+                    }
+                    const float d_q = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                    const float id_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const char4 q4{q8p_fuse::q8p_quant_clamp(out_v.x, id_q),
+                                   q8p_fuse::q8p_quant_clamp(out_v.y, id_q),
+                                   q8p_fuse::q8p_quant_clamp(out_v.z, id_q),
+                                   q8p_fuse::q8p_quant_clamp(out_v.w, id_q)};
+                    *reinterpret_cast<char4*>(a.q8p_codes + (size_t) q_global * (size_t) (n_head * HD) +
+                                              (size_t) col) = q4;
+                    if ((d & 31) == 0) {
+                        a.q8p_scales[(size_t) (col >> 5) * (size_t) a.q8p_sc_ld + (size_t) q_global] = d_q;
+                    }
                 }
             }
         }
@@ -3511,6 +3560,7 @@ bool launch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st
         sub.sel_ids = a.sel_ids + (size_t) q0 * a.sel_cap;
         sub.sel_count = a.sel_count + q0;
         sub.rows = nb;
+        sub.q8p_row_off = a.q8p_row_off + q0;
         prompt_attn_pair_nvfp4_kernel<GATE>
             <<<dim3((unsigned) pairs, (unsigned) a.n_kv), THREADS, bytes, st>>>(sub);
     }
@@ -3542,6 +3592,7 @@ bool launch_prompt_pair_q8(PromptV3Args a, int rows, int dev, cudaStream_t st) {
         sub.sel_ids = a.sel_ids + (size_t) q0 * a.sel_cap;
         sub.sel_count = a.sel_count + q0;
         sub.rows = nb;
+        sub.q8p_row_off = a.q8p_row_off + q0;
         prompt_attn_pair_q8_kernel<GATE>
             <<<dim3((unsigned) pairs, (unsigned) a.n_kv), THREADS, bytes, st>>>(sub);
     }
@@ -3679,7 +3730,8 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
 #if defined(STRATA_POLY_HAS_KV_COW)
                       , const QsaKv2Seg* pfx
 #endif
-                      , bool sel_sorted) {
+                      , bool sel_sorted,
+                      void* q8p_act, int64_t q8p_total_rows, int q8p_row_off) {
     const int mode = qsa_v3_mode();
     if (mode <= 0 || rows <= 0) return false;
     int dev = 0;
@@ -3728,10 +3780,20 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
 
     const cudaStream_t st = cs(stream);
 
+    if (q8p_act != nullptr) {
+        if (!qg || q8_out != nullptr || has_pfx || !sel_sorted || G != 8 || rows < 2) return false;
+        if (!a16(q8p_act) || q8p_total_rows <= 0 || q8p_row_off < 0 || q8p_row_off > q8p_total_rows - rows)
+            return false;
+        const bool pair_ok =
+            (kv_mode == KV3_NVFP4 && qsa_pair_nvfp4_enabled()) ||
+            (kv_mode == KV3_Q8 && qsa_pair_q8_enabled());
+        if (!pair_ok) return false;
+    }
+
     // Small batch / decode / speculative verify (rows <= 16): split-K TC verify_attn (G==8) or attn_chunk_v2.
     // Neither single-segment decode kernel supports 2-seg CoW prefix routing; fail closed so the caller
     // uses the split-K 2-seg decode kernel (high SM occupancy) instead of 2-CTA prompt_attn_warp_kernel.
-    if (rows <= 16 && part_buf != nullptr) {
+    if (q8p_act == nullptr && rows <= 16 && part_buf != nullptr) {
         if (has_pfx) return false;
         DecV3Args da{};
         da.q = q;
@@ -3825,6 +3887,13 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     pa.qg = qg;
     pa.q8_out = reinterpret_cast<QB*>(q8_out);
     pa.union_tiles = nullptr;
+    if (q8p_act != nullptr) {
+        const int64_t cols = static_cast<int64_t>(n_head) * HD;
+        pa.q8p_codes = static_cast<int8_t*>(q8p_act);
+        pa.q8p_scales = q8p_fuse::act_scales(q8p_act, q8p_total_rows, cols);
+        pa.q8p_sc_ld = q8p_fuse::act_scale_ld(q8p_total_rows);
+        pa.q8p_row_off = q8p_row_off;
+    }
 
     // QSA Prompt Block-Union Attention (STRATA_POLY_QSA_UNION, G == 8, ULIMIT=2048, PR #1964):
     // reuses dead `part_buf` (score_) for UnionTile scratch (0 extra VRAM), falling back per tile to
@@ -3838,6 +3907,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     const int u_mode = qsa_union_mode();
     const bool auto_union_ok = (kv_mode == KV3_FP16) && (rows >= 128) && (kv_len_hint == 0 || kv_len_hint <= 16384);
     const bool use_union = !has_pfx && ((u_mode >= 2) || (u_mode == 1 && auto_union_ok));
+    if (q8p_act != nullptr && use_union) return false;
     if (G == UHEADS && use_union && part_buf != nullptr &&
         part_floats * sizeof(float) >= sizeof(UnionTile) + 256u) {
         const size_t scratch_b = part_floats * sizeof(float);
@@ -3862,6 +3932,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     if (!use_union && sel_sorted && kv_mode == KV3_Q8 && G == 8 && rows >= 2 && qsa_pair_q8_enabled()) {
         if (dispatch_prompt_pair_q8(pa, rows, dev, st)) return true;
     }
+    if (q8p_act != nullptr) return false;
 
     if (kv_mode == KV3_FP16) return dispatch_prompt_warp<KV3_FP16, false, false>(pa, rows, dev, st);
     if (kv_mode == KV3_Q8) return dispatch_prompt_warp<KV3_Q8, false, false>(pa, rows, dev, st);

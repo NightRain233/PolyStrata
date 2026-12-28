@@ -3,11 +3,13 @@
 // escape hatch. Pure C++17 header with zero CUDA or platform headers.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 
 namespace strata::poly::cuda_detail {
@@ -43,6 +45,53 @@ struct CudaTierContext {
 inline bool is_cuda_multi_gpu(bool split, int expert_gpu) noexcept {
     return split || expert_gpu >= 0;
 }
+
+/// Linux CUDA UMA free-memory floor: on unified memory systems, `cudaMemGetInfo()` reports Linux
+/// `MemFree` (excluding reclaimable page cache), which can dip artificially low and trigger spurious
+/// multi-resident GPU pool evictions. When `uma_guard_on` is true and `host_avail_b` (`MemAvailable`)
+/// is positive, floors `cuda_free_b` at `min(*host_avail_b, cuda_total_b)`.
+/// Returns `cuda_free_b` unchanged when `!uma_guard_on` (discrete GPUs, Windows, opt-in OFF).
+inline size_t cuda_uma_effective_free_bytes(size_t cuda_free_b, size_t cuda_total_b,
+                                            std::optional<uint64_t> host_avail_b,
+                                            bool uma_guard_on) noexcept {
+    if (!uma_guard_on || !host_avail_b || *host_avail_b == 0) return cuda_free_b;
+    const uint64_t capped = std::min<uint64_t>(*host_avail_b, static_cast<uint64_t>(cuda_total_b));
+    return std::max<size_t>(cuda_free_b, static_cast<size_t>(capped));
+}
+
+/// Pure tri-state env parser for STRATA_POLY_CUDA_UMA_DROP:
+///   0 = OFF (default: nullptr, empty, "0", "off", "false", "no", or unrecognized/out-of-range)
+///   1 = ON  ("1", "on", "true", "yes", ASCII case-insensitive): clamp integrated Linux CUDA UMA free memory
+///           to MemAvailable, skip eager full-context KV pre-map under --kv-grow, and drop dense page cache
+///           (forcing posix_fadvise when MemAvailable < 16 GiB)
+///   2 = FORCE ("2"): same as 1 plus always force posix_fadvise eviction for uploaded tensors / cached experts
+inline int parse_cuda_uma_drop_mode(const char* v) noexcept {
+    if (!v || !*v) return 0;
+    auto eq = [&](const char* lit) noexcept {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(v[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    if (eq("2")) return 2;
+    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
+    return 0;
+}
+
+/// Process-cached STRATA_POLY_CUDA_UMA_DROP mode (0 = off default, 1 = on, 2 = force drop).
+/// Always returns 0 on non-Linux or non-CUDA builds.
+int cuda_uma_drop_mode() noexcept;
+
+/// Per-device cached check for integrated unified-memory CUDA GPUs (cudaDevAttrIntegrated != 0).
+/// Always returns false on non-Linux or non-CUDA builds, and on discrete NVIDIA GPUs.
+bool is_cuda_uma(int dev) noexcept;
+
+/// Clamps `free_b` using Linux `MemAvailable` for the active CUDA device when STRATA_POLY_CUDA_UMA_DROP != 0,
+/// `is_cuda_uma(cur_dev)` is true, and `--vram-physical` is inactive. Strict no-op otherwise.
+size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b) noexcept;
 
 // ---- Strict verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
 

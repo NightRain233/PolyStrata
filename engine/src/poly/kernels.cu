@@ -7,6 +7,7 @@
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
+#include "prefill_q8_fuse_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -4881,9 +4882,10 @@ void* blas_create(void* stream) {
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 11000
     // Warm up cuBLAS BF16 Tensor Core kernels during load strictly on verified sm120-96g-linux autotune tiers
     // (active_cuda_tier_defaults().default_prompt_batch >= 4096 is 0 on all other tiers and when STRATA_CUDA_AUTOTUNE=0,
-    // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp).
+    // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp),
+    // or when opt-in STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1 is enabled.
     if (const char* v = std::getenv("STRATA_POLY_WARMUP"); !(v && v[0] == '0') &&
-        cuda_detail::active_cuda_tier_defaults().default_prompt_batch >= 4096) {
+        (cuda_detail::active_cuda_tier_defaults().default_prompt_batch >= 4096 || prefill_q8_fuse_enabled())) {
         int dev = 0, maj = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) {

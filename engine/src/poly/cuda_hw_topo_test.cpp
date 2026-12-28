@@ -3124,6 +3124,56 @@ void test_wide_mmvq_type_supported() {
     CHECK(!wide_mmvq::type_supported(30));  // BF16
 }
 
+void test_cuda_uma_effective_free_bytes() {
+    const size_t total = static_cast<size_t>(120 * kGiB);
+    const size_t low_free = static_cast<size_t>(3 * kGiB);
+    const size_t high_free = static_cast<size_t>(90 * kGiB);
+    const uint64_t avail_mid = 72 * kGiB;
+    const uint64_t avail_over = 140 * kGiB;
+
+    // 1) uma_guard_on == false: strictly byte-identical to cuda_free_b (discrete GPUs, Windows, opt-in OFF).
+    CHECK(cuda_uma_effective_free_bytes(low_free, total, avail_mid, false) == low_free);
+    CHECK(cuda_uma_effective_free_bytes(low_free, total, avail_over, false) == low_free);
+    CHECK(cuda_uma_effective_free_bytes(high_free, total, avail_mid, false) == high_free);
+    CHECK(cuda_uma_effective_free_bytes(low_free, total, std::nullopt, false) == low_free);
+
+    // 2) uma_guard_on == true with MemFree < MemAvailable: floors at MemAvailable.
+    CHECK(cuda_uma_effective_free_bytes(low_free, total, avail_mid, true) == static_cast<size_t>(avail_mid));
+
+    // 3) uma_guard_on == true with MemFree > MemAvailable: preserves larger cuda_free_b.
+    CHECK(cuda_uma_effective_free_bytes(high_free, total, avail_mid, true) == high_free);
+
+    // 4) uma_guard_on == true with MemAvailable > cuda_total_b: clamps at cuda_total_b.
+    CHECK(cuda_uma_effective_free_bytes(low_free, total, avail_over, true) == total);
+
+    // 5) uma_guard_on == true with nullopt or 0 host_avail_b: returns cuda_free_b unchanged.
+    CHECK(cuda_uma_effective_free_bytes(low_free, total, std::nullopt, true) == low_free);
+    CHECK(cuda_uma_effective_free_bytes(low_free, total, uint64_t(0), true) == low_free);
+
+    // 6) parse_cuda_uma_drop_mode tri-state + fail-closed out-of-range behavior.
+    CHECK(parse_cuda_uma_drop_mode(nullptr) == 0);
+    CHECK(parse_cuda_uma_drop_mode("") == 0);
+    CHECK(parse_cuda_uma_drop_mode("0") == 0);
+    CHECK(parse_cuda_uma_drop_mode("off") == 0);
+    CHECK(parse_cuda_uma_drop_mode("OFF") == 0);
+    CHECK(parse_cuda_uma_drop_mode("false") == 0);
+    CHECK(parse_cuda_uma_drop_mode("FALSE") == 0);
+    CHECK(parse_cuda_uma_drop_mode("no") == 0);
+    CHECK(parse_cuda_uma_drop_mode("1") == 1);
+    CHECK(parse_cuda_uma_drop_mode("on") == 1);
+    CHECK(parse_cuda_uma_drop_mode("ON") == 1);
+    CHECK(parse_cuda_uma_drop_mode("true") == 1);
+    CHECK(parse_cuda_uma_drop_mode("TRUE") == 1);
+    CHECK(parse_cuda_uma_drop_mode("yes") == 1);
+    CHECK(parse_cuda_uma_drop_mode("Yes") == 1);
+    CHECK(parse_cuda_uma_drop_mode("2") == 2);
+    // Out-of-range / unrecognized tokens fail closed to 0 (default OFF).
+    CHECK(parse_cuda_uma_drop_mode("3") == 0);
+    CHECK(parse_cuda_uma_drop_mode("-1") == 0);
+    CHECK(parse_cuda_uma_drop_mode("auto") == 0);
+    CHECK(parse_cuda_uma_drop_mode("1 ") == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -3139,6 +3189,7 @@ int main() {
     test_log_cuda_hw_topo_diagnostics();
     test_resolve_cuda_prompt_batch();
     test_wide_mmvq_type_supported();
+    test_cuda_uma_effective_free_bytes();
     test_overrides_and_probe_safety();
     test_active_defaults_seqlock_stress();
 

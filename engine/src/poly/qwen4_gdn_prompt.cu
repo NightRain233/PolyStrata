@@ -8,6 +8,7 @@
 // state[head][v_col][key] layout.
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
+#include "prefill_q8_fuse_cuda.cuh"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_bf16.h>
@@ -647,6 +648,54 @@ gdn_out_norm_kernel(const float* __restrict__ z, int z_stride, const float* __re
     }
 }
 
+template <int HV, bool SIGMOID_GATE>
+__global__ void __launch_bounds__(kNormWarps * 32)
+gdn_out_norm_q8p_kernel(const float* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
+                        const __nv_bfloat16* __restrict__ y, int8_t* __restrict__ codes,
+                        float* __restrict__ scales, int rows, int64_t sc_ld) {
+    constexpr int kNormHeads = (HV + kNormWarps - 1) / kNormWarps;
+    const int64_t t = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int i = 0; i < kNormHeads; ++i) {
+        const int head = warp + i * kNormWarps;
+        if (head >= HV) break;
+        const size_t y_base = (size_t) t * HV * S + (size_t) head * S;
+        const size_t z_base = (size_t) t * z_stride + (size_t) head * S;
+        float oc[4], w[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            oc[k] = __bfloat162float(y[y_base + lane + 32 * k]);
+            float sp = oc[k] * oc[k];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+            w[k] = sp;
+        }
+        const float ss = w[0] + w[1] + w[2] + w[3];
+        const float inv = rsqrtf(ss / (float) S + eps);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int col = lane + 32 * k;
+            const float zv = z[z_base + col];
+            const float g = SIGMOID_GATE ? sigm_fast(zv) : (zv * sigm_fast(zv));
+            const float val = oc[k] * inv * gamma[col] * g;
+            float amax = fabsf(val);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+            const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            codes[y_base + col] = q8p_fuse::q8p_quant_clamp(val, id);
+            if (lane == 0) {
+                const size_t blk_off = (size_t) (head * 4 + k) * (size_t) sc_ld;
+                scales[blk_off + (size_t) t] = d;
+                for (int64_t rr = (int64_t) rows + t; rr < sc_ld; rr += rows) {
+                    scales[blk_off + (size_t) rr] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
 struct StripeCost {
     int width, resident;
     double one_ns, full_ns;
@@ -706,7 +755,7 @@ template <int HV>
 bool run_gdn_prompt(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
                     const float* alpha_in, const float* beta_in, int ab_stride,
                     const float* conv_w, float* hist, const float* dt, const float* ssm_a,
-                    float* state, const float* o_norm, float* out,
+                    float* state, const float* o_norm, float* out, void* q8p_out,
                     float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                     int rows, float eps, bool sigmoid_gate, int dev, cudaStream_t s) {
     const int chunks = (rows + CK - 1) / CK;
@@ -754,12 +803,27 @@ bool run_gdn_prompt(const float* qkv_in, int qkv_stride, const float* z_in, int 
     constexpr int C = conv_channels<HV>();
     gdn_conv_hist_kernel<HV><<<C / 128, 128, 0, s>>>(hist, qkv_in, qkv_stride, rows);
 
-    if (sigmoid_gate) {
-        gdn_out_norm_kernel<HV, true><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+    if (q8p_out != nullptr) {
+        const int64_t cols = static_cast<int64_t>(HV) * S;
+        const int64_t sc_ld = q8p_fuse::act_scale_ld(rows);
+        int8_t* codes = static_cast<int8_t*>(q8p_out);
+        float* scales = q8p_fuse::act_scales(q8p_out, rows, cols);
+        if (sigmoid_gate) {
+            gdn_out_norm_q8p_kernel<HV, true><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+        } else {
+            gdn_out_norm_q8p_kernel<HV, false><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+        }
+        checked_launch("q4_gdn_prompt_fused_q8p");
     } else {
-        gdn_out_norm_kernel<HV, false><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+        if (sigmoid_gate) {
+            gdn_out_norm_kernel<HV, true><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+        } else {
+            gdn_out_norm_kernel<HV, false><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+        }
+        checked_launch("q4_gdn_prompt_fused");
     }
-    checked_launch("q4_gdn_prompt_fused");
     return true;
 }
 
@@ -798,11 +862,41 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
     const cudaStream_t s = cs(stream);
     if (v_heads == 32) {
         return run_gdn_prompt<32>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
-                                  conv_w, hist, dt, ssm_a, state, o_norm, out, gate_tmp, beta_tmp,
+                                  conv_w, hist, dt, ssm_a, state, o_norm, out, nullptr, gate_tmp, beta_tmp,
                                   work, work_bytes, rows, eps, sigmoid_gate, dev, s);
     }
     return run_gdn_prompt<48>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
-                              conv_w, hist, dt, ssm_a, state, o_norm, out, gate_tmp, beta_tmp,
+                              conv_w, hist, dt, ssm_a, state, o_norm, out, nullptr, gate_tmp, beta_tmp,
+                              work, work_bytes, rows, eps, sigmoid_gate, dev, s);
+}
+
+bool q4_gdn_prompt_fused_q8p(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                             const float* alpha_in, const float* beta_in, int ab_stride,
+                             const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                             float* state, const float* o_norm, void* q8p_out,
+                             float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                             int s_dim, int v_heads, int k_heads, int rows, float eps,
+                             bool sigmoid_gate, void* stream) {
+    if (!gdn_prompt_is_on() || rows <= 0) return false;
+    int dev = 0;
+    if (!device_is_sm80(dev)) return false;
+    if (s_dim != S || k_heads != HK || (v_heads != 32 && v_heads != 48)) return false;
+    if (!qkv_in || !z_in || !alpha_in || !beta_in || !conv_w || !hist || !dt || !ssm_a || !state || !o_norm ||
+        !q8p_out || !gate_tmp || !beta_tmp || !work)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(qkv_in) & 15u) != 0 || (qkv_stride & 3) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(q8p_out) & 15u) != 0) return false;
+    if (work_bytes < q4_gdn_prompt_work_bytes(rows, v_heads)) return false;
+
+    const cudaStream_t s = cs(stream);
+    if (v_heads == 32) {
+        return run_gdn_prompt<32>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+                                  conv_w, hist, dt, ssm_a, state, o_norm, nullptr, q8p_out, gate_tmp, beta_tmp,
+                                  work, work_bytes, rows, eps, sigmoid_gate, dev, s);
+    }
+    return run_gdn_prompt<48>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+                              conv_w, hist, dt, ssm_a, state, o_norm, nullptr, q8p_out, gate_tmp, beta_tmp,
                               work, work_bytes, rows, eps, sigmoid_gate, dev, s);
 }
 

@@ -52,6 +52,7 @@ std::atomic<int> g_q8_tc_override{-1};
 std::atomic<int> g_q8_planes_override{-1};
 std::atomic<int> g_q8p_wide_tc_override{-1};
 std::atomic<int> g_q8_tma_bk64_override{-1};
+std::atomic<int> g_q8_tma_bk64_narrow_override{-1};
 std::atomic<int> g_q8_prefill_grp_override{-1};
 std::atomic<int> g_tile_hint{0};
 
@@ -230,6 +231,26 @@ bool q8_tma_bk64_enabled() noexcept {
 
 void q8_tma_bk64_override(int mode) noexcept { g_q8_tma_bk64_override.store(mode, std::memory_order_relaxed); }
 
+bool q8_tma_bk64_narrow_enabled() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
+    if (!q8_tc_device_supported()) return false;
+    const int ov = g_q8_tma_bk64_narrow_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0;
+    static const bool env_on = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_Q8_TMA_BK64_NARROW");
+        return parse_q8_tma_bk64_narrow_env(v);
+    }();
+    return env_on;
+#else
+    return false;
+#endif
+}
+
+void q8_tma_bk64_narrow_override(int mode) noexcept {
+    g_q8_tma_bk64_narrow_override.store(mode, std::memory_order_relaxed);
+}
+
 void set_tile_hint(TileHint hint) noexcept { g_tile_hint.store(static_cast<int>(hint), std::memory_order_relaxed); }
 
 TileHint tile_hint() noexcept { return static_cast<TileHint>(g_tile_hint.load(std::memory_order_relaxed)); }
@@ -321,6 +342,8 @@ bool dequant_planes_to_bf16(const void*, int, int, void*, void*) { return false;
 bool q8_tc_device_supported() noexcept { return false; }
 bool gemm_grp_supported(int) noexcept { return false; }
 void quantize_f32(const float*, int64_t, int64_t, int64_t, void*, void*) {}
+void quantize_f32_slice(const float*, int64_t, int64_t, int64_t, int64_t, int64_t, void*, void*) {}
+void zero_act_scale_tail(void*, int64_t, int64_t, void*) {}
 void quantize_f32_grp(const float*, int64_t, int64_t, int64_t, int, void*, void*) {}
 void quantize_h16(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) {}
 void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
@@ -328,11 +351,12 @@ void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) {}
 bool gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { return false; }
 bool gemm_grp_segmented(const Segment*, int, int64_t, const void*, int64_t, int, Epilogue, void*) { return false; }
 bool gemm(const int8_t*, const uint16_t*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*,
-          float) {
+          float, const float*) {
     return false;
 }
 bool gemm_q8_0_segmented(const Q80Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { return false; }
-bool gemm_q8_0(const void*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*, float) {
+bool gemm_q8_0(const void*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*, float,
+               const float*) {
     return false;
 }
 void warm_mmvq() noexcept {}
@@ -484,6 +508,7 @@ struct CpSeg {
     int w_sc_ld;
     int tile0;
     int align_mode;            // 2 = 16B aligned & k_blocks % 8 == 0 (272 B/row = 17 x 16B); 1 = 8B aligned & k_blocks % 4 == 0; 0 = edge
+    const float* row_gate;     // optional per-token sigmoid multiplier
 };
 
 struct CpArgs {
@@ -889,12 +914,17 @@ gemm_cpasync_kernel(const STRATA_GRID_CONST CpArgs p) {
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + t_off + mt * 16 + h * 8;
             if (tk >= p.ntok) continue;
+            const float rg_mul = seg.row_gate ? (1.0f / (1.0f + expf(-seg.row_gate[tk]))) : 1.0f;
 #pragma unroll
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + r_off + mr * 8;
                 if (r < seg.rows) {
-                    const float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
-                    const float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
+                    float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    if (seg.row_gate) {
+                        v0 *= rg_mul;
+                        v1 *= rg_mul;
+                    }
                     store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
                 }
             }
@@ -1104,12 +1134,17 @@ q8_grp_128x128_bk128_kernel(const STRATA_GRID_CONST CpArgs p) {
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + t_off + mt * 16 + h * 8;
             if (tk >= p.ntok) continue;
+            const float rg_mul = seg.row_gate ? (1.0f / (1.0f + expf(-seg.row_gate[tk]))) : 1.0f;
 #pragma unroll
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + r_off + mr * 8;
                 if (r < seg.rows) {
-                    const float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
-                    const float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
+                    float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    if (seg.row_gate) {
+                        v0 *= rg_mul;
+                        v1 *= rg_mul;
+                    }
                     store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
                 }
             }
@@ -1136,6 +1171,7 @@ struct TmaSeg {
     int rows;
     int w_sc_ld;
     int tile0;
+    const float* row_gate;
 };
 
 struct TmaArgs {
@@ -1334,12 +1370,17 @@ gemm_128x128_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + t_off + mt * 16 + h * 8;
             if (tk >= p.ntok) continue;
+            const float rg_mul = seg.row_gate ? (1.0f / (1.0f + expf(-seg.row_gate[tk]))) : 1.0f;
 #pragma unroll
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + r_off + mr * 8;
                 if (r < seg.rows) {
-                    const float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
-                    const float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
+                    float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    if (seg.row_gate) {
+                        v0 *= rg_mul;
+                        v1 *= rg_mul;
+                    }
                     store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
                 }
             }
@@ -1350,6 +1391,8 @@ gemm_128x128_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
 
 // Opt-in BK=64 (35,888 B SMEM -> 2 CTAs/SM in 100 KiB SMEM) SM90+/SM120 TMA 2D kernel for pre-unpacked q8_planes.
 // Preloads all a[MT][4] + b[MR][2] per ks step before the MMA loop to keep register spill minimal while running 2 CTAs/SM.
+// Templated on HAS_ROW_GATE so the default ungated path keeps exact baseline register/stack usage.
+template <bool HAS_ROW_GATE = false>
 __global__ void __launch_bounds__(256, 2)
 gemm_128x128_bk64_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -1484,12 +1527,22 @@ gemm_128x128_bk64_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + t_off + mt * 16 + h * 8;
             if (tk >= p.ntok) continue;
+            float rg_mul = 1.0f;
+            if constexpr (HAS_ROW_GATE) {
+                if (seg.row_gate) rg_mul = 1.0f / (1.0f + expf(-seg.row_gate[tk]));
+            }
 #pragma unroll
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + r_off + mr * 8;
                 if (r < seg.rows) {
-                    const float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
-                    const float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
+                    float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    if constexpr (HAS_ROW_GATE) {
+                        if (seg.row_gate) {
+                            v0 *= rg_mul;
+                            v1 *= rg_mul;
+                        }
+                    }
                     store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
                 }
             }
@@ -1589,6 +1642,48 @@ __global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, in
     const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
     codes[r * cols + (k << 5) + lane] = quant_clamp(v, id);
     if (lane == 0) scales[k * sc_ld + r] = d;
+}
+
+__global__ void quantize_q8_planes_slice_vec4_kernel(const float* __restrict__ x, int64_t slice_rows,
+                                                     int64_t row_offset, int64_t cols, int64_t ld, int64_t sc_ld,
+                                                     int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b0 = ((static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5) * 4;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int sub = lane >> 3, idx = (lane & 7) * 4;
+    const int64_t b = b0 + sub;
+    if (b >= slice_rows * nb) return;
+    const int64_t r = b / nb, k = b - r * nb;
+    const int64_t dst_r = row_offset + r;
+    const float4 v = *reinterpret_cast<const float4*>(x + r * ld + (k << 5) + idx);
+    const unsigned mask = 0xffu << (sub * 8);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+    const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+    const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    const char4 q{quant_clamp(v.x, id), quant_clamp(v.y, id), quant_clamp(v.z, id), quant_clamp(v.w, id)};
+    *reinterpret_cast<char4*>(codes + dst_r * cols + (k << 5) + idx) = q;
+    if ((lane & 7) == 0) scales[k * sc_ld + dst_r] = d;
+}
+
+__global__ void quantize_q8_planes_slice_scalar_kernel(const float* __restrict__ x, int64_t slice_rows,
+                                                       int64_t row_offset, int64_t cols, int64_t ld, int64_t sc_ld,
+                                                       int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    if (b >= slice_rows * nb) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    const int64_t dst_r = row_offset + r;
+    const float v = x[r * ld + (k << 5) + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+    const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    codes[dst_r * cols + (k << 5) + lane] = quant_clamp(v, id);
+    if (lane == 0) scales[k * sc_ld + dst_r] = d;
 }
 
 __global__ void quantize_q8_planes_h4_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
@@ -1825,7 +1920,9 @@ bool opt_in_smem_once(int dev, std::atomic<int8_t> (&state)[64], Fn kernel, int 
 
 bool pick_use_128(int64_t ntok, int tiles_128, int sm_count, int max_smem_optin, int need_smem_128,
                   bool bk64_tma_ready = false) noexcept {
-    return pick_use_128_policy(ntok, tiles_128, sm_count, max_smem_optin, need_smem_128, tile_hint(), bk64_tma_ready);
+    const bool allow_narrow_small_sm = bk64_tma_ready && q8_tma_bk64_narrow_enabled();
+    return pick_use_128_policy(ntok, tiles_128, sm_count, max_smem_optin, need_smem_128, tile_hint(),
+                               bk64_tma_ready, allow_narrow_small_sm);
 }
 
 }  // namespace
@@ -1867,6 +1964,42 @@ void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* 
             rows, nb, sc_ld, sc);
     }
     ck("quantize_f32");
+}
+
+void quantize_f32_slice(const float* x, int64_t slice_rows, int64_t row_offset, int64_t total_rows,
+                        int64_t cols, int64_t ld, void* act, void* stream) {
+    if (slice_rows <= 0 || cols <= 0) return;
+    if ((cols & 31) != 0 || !x || !act || ld < cols || row_offset < 0 || total_rows <= 0 ||
+        row_offset > total_rows || slice_rows > total_rows - row_offset) {
+        throw std::invalid_argument("prefill_q8 quantize_f32_slice: invalid shape, range, or pointer");
+    }
+    const int64_t nb = cols >> 5;
+    const int64_t nblocks = slice_rows * nb;
+    const int64_t sc_ld = act_scale_ld(total_rows);
+    float* sc = act_scales(act, total_rows, cols);
+    if (((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && ((ld & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(act) & 3u) == 0u)) {
+        const unsigned grid = static_cast<unsigned>(((nblocks + 3) / 4 + 7) / 8);
+        quantize_q8_planes_slice_vec4_kernel<<<grid, 256, 0, cs(stream)>>>(
+            x, slice_rows, row_offset, cols, ld, sc_ld, static_cast<int8_t*>(act), sc);
+    } else {
+        const unsigned grid = static_cast<unsigned>((nblocks + 7) / 8);
+        quantize_q8_planes_slice_scalar_kernel<<<grid, 256, 0, cs(stream)>>>(
+            x, slice_rows, row_offset, cols, ld, sc_ld, static_cast<int8_t*>(act), sc);
+    }
+    ck("quantize_f32_slice");
+}
+
+void zero_act_scale_tail(void* act, int64_t rows, int64_t cols, void* stream) {
+    if (!act || rows <= 0 || cols <= 0 || (cols & 31) != 0) return;
+    const int64_t nb = cols >> 5;
+    const int64_t sc_ld = act_scale_ld(rows);
+    if (sc_ld <= rows) return;
+    float* sc = act_scales(act, rows, cols);
+    const int64_t n = nb * (sc_ld - rows);
+    zero_scale_tail_kernel<float><<<static_cast<unsigned>((n + 255) / 256), 256, 0, cs(stream)>>>(
+        rows, nb, sc_ld, sc);
+    ck("zero_act_scale_tail");
 }
 
 void quantize_f32_grp(const float* x, int64_t rows, int64_t cols, int64_t ld, int gsize, void* act_out, void* stream) {
@@ -2059,24 +2192,35 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         bk64_tma_ready &&
         pick_use_128(rows, tiles_128, caps.sm_count, caps.max_smem_optin, tma_bk64_smem_bytes<128, 128>(), true);
     if (use_128_bk64) {
+        bool any_row_gate = false;
+        for (int i = 0; i < nseg; ++i) {
+            if (seg[i].row_gate != nullptr) any_row_gate = true;
+        }
         static std::atomic<int8_t> tma_bk64_done[64];
-        int8_t ready = tma_bk64_done[dev].load(std::memory_order_acquire);
+        static std::atomic<int8_t> tma_bk64_rg_done[64];
+        auto& done_arr = any_row_gate ? tma_bk64_rg_done : tma_bk64_done;
+        int8_t ready = done_arr[dev].load(std::memory_order_acquire);
         if (ready == 0) {
             cudaFuncAttributes fa{};
             bool compiled_sm90 = false;
-            if (cudaFuncGetAttributes(&fa, gemm_128x128_bk64_tma_kernel) == cudaSuccess) {
+            const cudaError_t attr_err = any_row_gate
+                ? cudaFuncGetAttributes(&fa, gemm_128x128_bk64_tma_kernel<true>)
+                : cudaFuncGetAttributes(&fa, gemm_128x128_bk64_tma_kernel<false>);
+            if (attr_err == cudaSuccess) {
                 compiled_sm90 = (fa.ptxVersion >= 90 && fa.binaryVersion >= 90);
             } else {
                 (void) cudaGetLastError();
             }
             if (!compiled_sm90) {
-                tma_bk64_done[dev].store(-1, std::memory_order_release);
+                done_arr[dev].store(-1, std::memory_order_release);
                 ready = -1;
             } else {
-                ready = opt_in_smem_once(dev, tma_bk64_done, gemm_128x128_bk64_tma_kernel,
-                                         tma_bk64_smem_bytes<128, 128>())
-                            ? 1
-                            : -1;
+                const bool ok_smem = any_row_gate
+                    ? opt_in_smem_once(dev, done_arr, gemm_128x128_bk64_tma_kernel<true>,
+                                       tma_bk64_smem_bytes<128, 128>())
+                    : opt_in_smem_once(dev, done_arr, gemm_128x128_bk64_tma_kernel<false>,
+                                       tma_bk64_smem_bytes<128, 128>());
+                ready = ok_smem ? 1 : -1;
             }
         }
         if (ready > 0) {
@@ -2087,7 +2231,7 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                 const Segment& s = seg[i];
                 tma_ok = make_tmap(&tp.tm[1 + i], s.w, s.rows, w_cols, 128, BK64, CU_TENSOR_MAP_SWIZZLE_64B);
                 tp.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, s.out_scale,
-                             static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles};
+                             static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, s.row_gate};
                 tiles += static_cast<int>((s.rows + 127) / 128);
             }
             if (tma_ok) {
@@ -2101,7 +2245,11 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                 tp.a_sc_ld = static_cast<int>(act_scale_ld(rows));
                 tp.epi = static_cast<int>(epi);
                 const unsigned grid = static_cast<unsigned>(tp.tok_tiles * tp.total_tiles);
-                gemm_128x128_bk64_tma_kernel<<<grid, 256, tma_bk64_smem_bytes<128, 128>(), cs(stream)>>>(tp);
+                if (any_row_gate) {
+                    gemm_128x128_bk64_tma_kernel<true><<<grid, 256, tma_bk64_smem_bytes<128, 128>(), cs(stream)>>>(tp);
+                } else {
+                    gemm_128x128_bk64_tma_kernel<false><<<grid, 256, tma_bk64_smem_bytes<128, 128>(), cs(stream)>>>(tp);
+                }
                 ck("gemm_128x128_bk64_tma");
                 return true;
             }
@@ -2116,7 +2264,7 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
             const Segment& s = seg[i];
             tma_ok = make_tmap(&tp.tm[1 + i], s.w, s.rows, w_cols, 128);
             tp.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, s.out_scale,
-                         static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles};
+                         static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, s.row_gate};
             tiles += static_cast<int>((s.rows + 127) / 128);
         }
         if (tma_ok && opt_in_smem_once(dev, tma_done, gemm_128x128_tma_kernel, tma_smem_bytes<128, 128>())) {
@@ -2144,7 +2292,7 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         p.seg[i] = {s.w, s.w_scales_t, nullptr, s.dst, s.ld_dst, s.out_scale,
-                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0};
+                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0, s.row_gate};
         tiles += static_cast<int>((s.rows + br - 1) / br);
     }
     p.act_codes = static_cast<const int8_t*>(act);
@@ -2177,8 +2325,8 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 
 bool gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols,
           const void* act, int64_t rows, float* dst, int64_t ld_dst,
-          Epilogue epi, void* stream, float out_scale) {
-    const Segment s{w, w_rows, w_scales_t, dst, ld_dst, out_scale};
+          Epilogue epi, void* stream, float out_scale, const float* row_gate) {
+    const Segment s{w, w_rows, w_scales_t, dst, ld_dst, out_scale, row_gate};
     return gemm_segmented(&s, 1, w_cols, act, rows, epi, stream);
 }
 
@@ -2204,7 +2352,7 @@ bool gemm_grp_segmented(const Segment* segs, int nseg, int64_t k_cols, const voi
         if ((reinterpret_cast<uintptr_t>(s.w) & 15u) != 0u) return false;
         if ((reinterpret_cast<uintptr_t>(s.w_scales_t) & 15u) != 0u) return false;
         p.seg[i] = {s.w, s.w_scales_t, nullptr, s.dst, s.ld_dst, s.out_scale,
-                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0};
+                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0, s.row_gate};
         tiles += static_cast<int>((s.rows + 127) / 128);
     }
     p.act_codes = static_cast<const int8_t*>(act);
@@ -2264,7 +2412,7 @@ bool gemm_q8_0_segmented(const Q80Segment* seg, int nseg, int64_t w_cols, const 
         const uintptr_t addr = reinterpret_cast<uintptr_t>(s.blocks);
         const int al = all_aligned16 ? 2 : ((((addr & 7u) == 0u) && ((k_blocks & 3) == 0)) ? 1 : 0);
         p.seg[i] = {nullptr, nullptr, static_cast<const uint8_t*>(s.blocks), s.dst, s.ld_dst, s.out_scale,
-                    static_cast<int>(s.rows), 0, tiles, al};
+                    static_cast<int>(s.rows), 0, tiles, al, s.row_gate};
         tiles += static_cast<int>((s.rows + br - 1) / br);
     }
     p.act_codes = static_cast<const int8_t*>(act);
@@ -2303,8 +2451,8 @@ bool gemm_q8_0_segmented(const Q80Segment* seg, int nseg, int64_t w_cols, const 
 }
 
 bool gemm_q8_0(const void* blocks, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,
-               float* dst, int64_t ld_dst, Epilogue epi, void* stream, float out_scale) {
-    const Q80Segment s{blocks, w_rows, dst, ld_dst, out_scale};
+               float* dst, int64_t ld_dst, Epilogue epi, void* stream, float out_scale, const float* row_gate) {
+    const Q80Segment s{blocks, w_rows, dst, ld_dst, out_scale, row_gate};
     return gemm_q8_0_segmented(&s, 1, w_cols, act, rows, epi, stream);
 }
 

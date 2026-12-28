@@ -778,15 +778,18 @@ private:
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
-                 void** out_xh = nullptr, bool use_cached_part_ss = false);
+                 void** out_xh = nullptr, bool use_cached_part_ss = false,
+                 bool emit_xn_q8p = false, bool skip_mixed = false);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
-                             const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr);
+                             const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr,
+                             bool emit_xn_q8p = false, bool skip_mixed = false);
     /// A prompt batch's HC up projection and gate mean as one kernel (q4_gr_up_mean_tc): the FP32 gate is never
     /// written.  The norm before it wrote gr_inv_; false, nothing done, where it does not apply.
     /// rs / w_norm: optional overrides for gr_inv_ and w.norm.
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
-                     const float* rs = nullptr, const float* w_norm = nullptr);
+                     const float* rs = nullptr, const float* w_norm = nullptr,
+                     bool emit_xn_q8p = false, bool skip_mixed = false);
     bool gr_up_tc_ready(const GrWeights& w, int n) const;
     bool gr_up_fusable(const GrWeights& w, int n) const;
     bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
@@ -795,7 +798,23 @@ private:
     /// Opt-in CUDA fused HC/GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared +
     /// gr_up_fused (STRATA_POLY_GR_NORM_Q8_FUSED=1), skipping dead FP32 gr_xn_ write.
     bool try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                              bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
+                              bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
+                              bool emit_xn_q8p = false, bool skip_mixed = false);
+    bool can_skip_attn_mixed_xn(const Block& B, int il, int n) const noexcept;
+    bool cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept;
+    bool has_prepared_q8_act(const float* x, int n, int n_in) const noexcept override {
+        return cuda_xn_q8p_matches(x, n, n_in);
+    }
+    void reset_cuda_xn_q8p() noexcept {
+        cuda_xn_q8p_epoch_ = 0;
+        cuda_xn_q8p_rows_ = 0;
+        cuda_xn_q8p_ptr_ = nullptr;
+    }
+    void reset_cuda_sh_gate_fused() noexcept {
+        cuda_sh_gate_fused_layer_ = -1;
+        cuda_sh_gate_fused_rows_ = 0;
+        cuda_sh_gate_fused_xn_ = nullptr;
+    }
 #endif
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
@@ -1489,6 +1508,13 @@ private:
     int64_t draft_rows_graph_hits_ = 0;
     int64_t draft_rows_graph_captures_ = 0;
     int64_t draft_rows_graph_evictions_ = 0;
+    int cuda_sh_gate_fused_layer_ = -1;
+    int cuda_sh_gate_fused_rows_ = 0;
+    const float* cuda_sh_gate_fused_xn_ = nullptr;
+    uint64_t cuda_xn_q8p_epoch_ = 0;
+    int cuda_xn_q8p_rows_ = 0;
+    const float* cuda_xn_q8p_ptr_ = nullptr;
+    std::vector<void*> q8_pretransposed_scale_bufs_;
 #elif !defined(STRATA_GPU_SYCL)
     bool step_multi_seg_max_room_ok(int R) const noexcept;
 #endif

@@ -1,12 +1,14 @@
 // src/poly/cuda_hw_topo.cpp - CUDA physical topology probe, x86 AVX-512 VNNI CPUID detection,
 // and STRATA_CUDA_AUTOTUNE escape hatch. Compiles cleanly as a safe stub on non-CUDA builds.
 #include "cuda_hw_topo.hpp"
+#include "vram_physical.hpp"
 
 #include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -395,6 +397,71 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
                      "strata-poly: CUDA autotune (baseline): early-latched precision=[idx_pool_fp16,idx_pool_fp16_tc] "
                      "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n");
     }
+}
+
+int cuda_uma_drop_mode() noexcept {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+    static const int mode = []() noexcept {
+        return parse_cuda_uma_drop_mode(std::getenv("STRATA_POLY_CUDA_UMA_DROP"));
+    }();
+    return mode;
+#else
+    return 0;
+#endif
+}
+
+bool is_cuda_uma(int dev) noexcept {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+    static std::atomic<int> cache[kMaxCachedDevices];  // 0 = unknown, 1 = discrete, 2 = integrated UMA
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        const int c = cache[dev].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    int integrated = 0;
+    bool uma = false;
+    if (dev >= 0 && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess) {
+        uma = (integrated != 0);
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        cache[dev].store(uma ? 2 : 1, std::memory_order_relaxed);
+    }
+    return uma;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b) noexcept {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+    if (cuda_uma_drop_mode() == 0 || strata::poly::vram_physical_on()) return free_b;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return free_b;
+    }
+    if (!is_cuda_uma(dev)) return free_b;
+    std::optional<uint64_t> avail_b;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line + 13, "%llu", &kb) == 1 && kb > 0) {
+                    avail_b = static_cast<uint64_t>(kb) * 1024ULL;
+                }
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    return cuda_uma_effective_free_bytes(free_b, total_b, avail_b, true);
+#else
+    (void) total_b;
+    return free_b;
+#endif
 }
 
 }  // namespace strata::poly::cuda_detail

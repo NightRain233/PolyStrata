@@ -158,6 +158,12 @@ void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev
 /// lo: silu's rows in BF16 (the lo_bf16 of the silu calls above).  False, nothing launched, where it does not apply.
 bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
                       float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream);
+/// Opt-in fused HC up projection + gated stream mean + direct prefill_q8 activation plane emission
+/// (STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1, sm_80+ CUDA, hc 4). When `mixed == nullptr`, skips writing FP32 mixed.
+/// Bitwise identical to q4_gr_up_mean_tc(..., mixed_xq=nullptr) followed by prefill_q8::quantize_f32().
+bool q4_gr_up_mean_tc_q8p(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs,
+                          const float* w_norm, float* mixed, void* q8p_out,
+                          int n, int n_embd, int hc, int k, void* stream);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// True when STRATA_POLY_CUDA_GR_PREFILL_OPT=1 is set (default OFF).
@@ -756,6 +762,13 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
 /// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
 /// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// Fused SwiGLU clamp + prefill_q8 activation plane quantization (separate gate [rows, cols] and up [rows, cols];
+/// cols % 32 == 0). Bitwise identical to swiglu_clamp() followed by prefill_q8::quantize_f32(), including zeroed
+/// padded tail scale rows [rows, act_scale_ld(rows)).
+void q4_swiglu_clamp_q8_planes(const float* gate, const float* up, void* q8_act,
+                               int cols, int rows, float limit, void* stream);
+#endif
 #endif
 
 /// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
@@ -1428,7 +1441,8 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
 #if defined(STRATA_POLY_HAS_KV_COW)
                       , const QsaKv2Seg* pfx = nullptr
 #endif
-                      , bool sel_sorted = true);
+                      , bool sel_sorted = true,
+                      void* q8p_act = nullptr, int64_t q8p_total_rows = 0, int q8p_row_off = 0);
 #if defined(STRATA_POLY_HAS_KV_COW)
 inline bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
@@ -1474,6 +1488,17 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
                          float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
                          bool sigmoid_gate, void* stream);
+
+/// Direct prefill_q8 activation-plane output variant of q4_gdn_prompt_fused(): fuses output RMSNorm +
+/// sigmoid/SiLU gating + bit-exact prefill_q8 quantization (including zero-padded tail scale rows)
+/// directly into `q8p_out`, eliminating the gated_ FP32 HBM round-trip before B.wo.
+bool q4_gdn_prompt_fused_q8p(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                             const float* alpha_in, const float* beta_in, int ab_stride,
+                             const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                             float* state, const float* o_norm, void* q8p_out,
+                             float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                             int s_dim, int v_heads, int k_heads, int rows, float eps,
+                             bool sigmoid_gate, void* stream);
 
 // ---- 11. Opt-in CUDA SM80+ QSA Select V2 (TC Scoring, Partitioned Prompt Top-K, Cluster/Reg Decode Top-K) ----
 

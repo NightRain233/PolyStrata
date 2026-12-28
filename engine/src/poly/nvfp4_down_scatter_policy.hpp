@@ -63,6 +63,32 @@ inline bool nvfp4_down_scatter_enabled() noexcept {
 #endif
 }
 
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_NVFP4_SCATTER_STRIP:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/other -> false.
+constexpr bool parse_nvfp4_scatter_strip_env(const char* val) noexcept {
+    if (val == nullptr || val[0] == '\0') return false;
+    return detail::nvfp4_down_scatter_ieq(val, "1") ||
+           detail::nvfp4_down_scatter_ieq(val, "true") ||
+           detail::nvfp4_down_scatter_ieq(val, "on") ||
+           detail::nvfp4_down_scatter_ieq(val, "yes");
+}
+
+/// Process-level opt-in check for STRATA_POLY_NVFP4_SCATTER_STRIP (L2 column-strip swizzle +
+/// vectorized v4.f32 global atomic reduction on Blackwell sm_12x flat scatter; default OFF).
+/// Compiles to false on Metal, SYCL, and HIP builds.
+inline bool nvfp4_scatter_strip_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    static const bool env_on = []() noexcept {
+        const char* val = std::getenv("STRATA_POLY_NVFP4_SCATTER_STRIP");
+        return parse_nvfp4_scatter_strip_env(val);
+    }();
+    return env_on;
+#else
+    return false;
+#endif
+}
+
 /// Eligibility predicate for fused NVFP4 Down-projection scatter-add.
 constexpr bool nvfp4_down_scatter_eligible(bool enabled, bool nvfp4_down, int64_t n_embd, int64_t n_ff,
                                            int sub_rows) noexcept {

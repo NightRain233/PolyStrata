@@ -3178,6 +3178,7 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
         if (vram_physical_) {
             cuda_free_b = sizing_free_bytes(cuda_free_b);   // --vram-physical: the card's own free VRAM (NVML)
         } else {
+            cuda_free_b = cuda_uma_clamp_free(cuda_free_b, cuda_total_b);
             if (claimed == 0) base_cuda_free = (uint64_t) cuda_free_b;
             cuda_free_b = (size_t) effective_cuda_free_with_claimed((uint64_t) cuda_free_b, base_cuda_free,
                                                                     (uint64_t) claimed);
@@ -3602,6 +3603,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = hip_uma_guard_free_bytes(free_b, false);
     snap.cuda_free_bytes = free_b;
     snap.vpool_bytes = vpool_bytes();
@@ -4047,7 +4049,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         size_t held = expert_cache_bytes() + other_rows();
         for (const Kv& k : kv_) held += k.mapped;
         for (const Kv& k : kv_lazy_) held += k.mapped;
-        const bool over_budget = held + more > budget_;
+        const bool over_budget = budget_ > 0 && held + more > budget_;
         if (carry_lent_ && (over_budget || dec.action == VramPressureAction::ShrinkAndFree)) {
             finish_async_loan_return(true);
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
@@ -4065,7 +4067,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             snap = query_vram_snapshot(more, /*force=*/true);
             dec = evaluate_vram_budget(cfg, snap);
         }
-        size_t cut = held + more > budget_ ? held + more - budget_ : 0;
+        size_t cut = (budget_ > 0 && held + more > budget_) ? held + more - budget_ : 0;
         if (stage_pool_bytes_ > 0 && held + more > stage_pool_bytes_) {
             cut = std::max(cut, held + more - stage_pool_bytes_);
         }
@@ -4082,7 +4084,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             for (const Kv& k : kv_lazy_) held += k.mapped;
             snap = query_vram_snapshot(more, /*force=*/true);
             dec = evaluate_vram_budget(cfg, snap);
-            cut = held + more > budget_ ? held + more - budget_ : 0;
+            cut = (budget_ > 0 && held + more > budget_) ? held + more - budget_ : 0;
             if (stage_pool_bytes_ > 0 && held + more > stage_pool_bytes_) {
                 cut = std::max(cut, held + more - stage_pool_bytes_);
             }
@@ -4499,6 +4501,18 @@ size_t Engine::linux_hip_uma_clamp_free(size_t free_b, bool log) const {
     }
 #else
     (void) log;
+#endif
+    return free_b;
+}
+
+size_t Engine::cuda_uma_clamp_free(size_t free_b, size_t total_b) const {
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!vram_physical_ && cuda_detail::cuda_uma_drop_mode() != 0 && cuda_detail::is_cuda_uma(device_)) {
+        return cuda_detail::cuda_uma_effective_free_bytes(
+            free_b, total_b, strata::core::available_host_bytes(), true);
+    }
+#else
+    (void) total_b;
 #endif
     return free_b;
 }
@@ -10697,6 +10711,7 @@ StageKvCeiling Engine::kv_ceiling_card(int stage_idx, int64_t cap_tokens) const 
             free_b = 0;
         }
         if (vram_physical_) free_b = sizing_free_bytes(free_b);
+        free_b = cuda_uma_clamp_free(free_b, total_b);
         free_b = hip_uma_guard_free_bytes(free_b, false);
         const size_t res = (size_t) std::max(reserve_mib_, 0) << 20;
         spare = (free_b > res ? free_b - res : 0) + evictable;
@@ -12406,6 +12421,9 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
 #elif defined(__linux__) && defined(STRATA_USE_HIP)
         if (is_hip_igpu(device_) && hip_uma_drop_mode() != 0)
             uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
+#elif defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0)
+            uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
 #endif
         return d;
     }
@@ -12431,6 +12449,9 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
 #if defined(__linux__) && defined(STRATA_USE_HIP)
         if (is_hip_igpu(device_) && hip_uma_drop_mode() != 0)
             uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
+#elif defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0)
+            uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
 #endif
         return d;
     }
@@ -12439,6 +12460,9 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     h2d(d.p, h.data(), out);
 #if defined(__linux__) && defined(STRATA_USE_HIP)
     if (is_hip_igpu(device_) && hip_uma_drop_mode() != 0)
+        uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
+#elif defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0)
         uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
 #endif
     return d;
@@ -12522,12 +12546,20 @@ Dev Engine::upload_hc_fp8_pair(const TensorInfo* t1, const std::string& name1, i
 }
 #endif
 
-#if defined(__linux__) && defined(STRATA_USE_HIP)
-// On Linux AMD iGPUs (UMA), release OS page-cache duplicates of tensors already uploaded into HIP VRAM/GTT.
-// Only touches exact uploaded byte ranges (never touches tok_embd_, PLE tables, or cold uncached CPU experts).
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// On Linux UMA GPUs (AMD iGPU or Linux CUDA UMA), release OS page-cache duplicates of tensors already uploaded
+// into VRAM/GTT. Only touches exact uploaded byte ranges (never touches tok_embd_, PLE tables, or cold uncached CPU experts).
 void Engine::drop_uma_uploaded_pages(bool include_cached_experts) {
+#if defined(STRATA_USE_HIP)
     const int mode = hip_uma_drop_mode();
-    if (!is_hip_igpu(device_) || mode == 0 || opt_.lock_experts) {
+    const bool active = is_hip_igpu(device_) && mode != 0 && !opt_.lock_experts;
+    const char* const label = "AMD iGPU UMA";
+#else
+    const int mode = cuda_detail::cuda_uma_drop_mode();
+    const bool active = cuda_detail::is_cuda_uma(device_) && mode != 0 && !opt_.lock_experts;
+    const char* const label = "CUDA UMA";
+#endif
+    if (!active) {
         uma_uploaded_.clear();
         return;
     }
@@ -12587,8 +12619,8 @@ void Engine::drop_uma_uploaded_pages(bool include_cached_experts) {
         }
     }
     if (evict_cache && dropped_bytes >= (size_t(64) << 20)) {
-        std::fprintf(stderr, "strata-poly: AMD iGPU UMA: evicted %.2f GiB of duplicate GGUF page cache\n",
-                     (double) dropped_bytes / double(1ull << 30));
+        std::fprintf(stderr, "strata-poly: %s: evicted %.2f GiB of duplicate GGUF page cache\n",
+                     label, (double) dropped_bytes / double(1ull << 30));
     }
 }
 #endif
@@ -12610,6 +12642,7 @@ int64_t Engine::vram_free_mib() const {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = hip_uma_guard_free_bytes(free_b, false);
     const int64_t mib = (int64_t) (free_b >> 20);
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
@@ -13646,7 +13679,7 @@ bool Engine::should_win_direct_mirror() const {
 
 void Engine::fill_expert_cache() {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
-#if defined(__linux__) && defined(STRATA_USE_HIP)
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Release dense weights' duplicate GGUF page cache first so MemAvailable reflects true UMA headroom.
     drop_uma_uploaded_pages(false);
 #endif
@@ -13672,6 +13705,7 @@ void Engine::fill_expert_cache() {
     }
 #endif
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     const size_t shared_tax = wddm_shared_guard_tax_bytes();
     free_b = free_b > shared_tax ? free_b - shared_tax : 0;
     // (not what the architecture reads from its file with no page cache, direct_file_bytes(): it takes no RAM)
@@ -15900,6 +15934,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        free_b = cuda_uma_clamp_free(free_b, total_b);
         free_b = wddm_clamp_free_bytes(free_b);
         free_b = linux_hip_uma_clamp_free(free_b, true);
         reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) :
@@ -16363,6 +16398,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        free_b = cuda_uma_clamp_free(free_b, total_b);
         free_b = wddm_clamp_free_bytes(free_b);
         free_b = linux_hip_uma_clamp_free(free_b, false);
         vram_last_actual_poll_ms_ = now_ms;
@@ -16881,6 +16917,7 @@ void Engine::take_prompt(int need_rows) {
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -16992,6 +17029,7 @@ void Engine::widen_stage(bool two_layers, size_t max_wide_bytes) {
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -17208,6 +17246,7 @@ void Engine::restore_stage_from_decode() {
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         free_b = wddm_clamp_free_bytes(free_b);
         if (vram_physical_) free_b = sizing_free_bytes(free_b);
+        free_b = cuda_uma_clamp_free(free_b, total_b);
         free_b = linux_hip_uma_clamp_free(free_b, false);
         if (pool_on_) free_b = vpool_bytes();
         const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -21239,6 +21278,7 @@ void Engine::load(const Options& o) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        free_b = cuda_uma_clamp_free(free_b, total_b);
         const int need = default_reserve_mib(total_b, ram_tight_);
         if (free_b <= (size_t(need) << 20))
             throw std::runtime_error("layers " + std::to_string(lo_) + " to " + std::to_string(hi_ - 1) + " leave " +
@@ -21250,7 +21290,15 @@ void Engine::load(const Options& o) {
     // there now when they fit: VRAM left free is what another program takes, and the caches would then grow out of
     // the expert cache (cover()), which does not get it back when that program ends.  A piece of the expert cache
     // (kArenaPiece) is the margin, so that cover() cuts nothing.
-    if ((!kv_.empty() || !kv_lazy_.empty()) && all_cached()) {
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // On Linux CUDA UMA integrated GPUs, skip eager full-context KV pre-mapping for all batch slots under lazy
+    // --kv-grow so startup does not pre-commit tens of GiB of unified RAM and evict OS page cache / trigger swap.
+    const bool skip_uma_eager_kv =
+        (!vram_physical_ && cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0 && opt_.kv_grow);
+#else
+    constexpr bool skip_uma_eager_kv = false;
+#endif
+    if (!skip_uma_eager_kv && (!kv_.empty() || !kv_lazy_.empty()) && all_cached()) {
         const auto t_kv = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         size_t more = 0;
         for (const Kv& k : kv_) more += k.reserved - k.mapped;
@@ -21627,8 +21675,8 @@ void Engine::load(const Options& o) {
         build_mirror();
         if (sprof) sprof_mirror_ms = sprof_ms(t_mir, std::chrono::steady_clock::now());
     }
-#if defined(__linux__) && defined(STRATA_USE_HIP)
-    // Release duplicate OS page cache for all VRAM-cached experts & dense weights on AMD iGPU UMA
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Release duplicate OS page cache for all VRAM-cached experts & dense weights on Linux UMA
     // (leaves PLE table, tok_embd_, and cold uncached CPU experts intact).
     drop_uma_uploaded_pages(true);
 #endif
@@ -26490,6 +26538,17 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
         poly::cuda_bf16_tc_r128_enabled() &&
         poly::cuda_bf16_tc_r128_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
+#if !defined(STRATA_USE_HIP)
+    if (dense_tc_ && !skip_dense_tc && w1.n_in == w2.n_in && n >= 32 &&
+        w1.type == prefill_q8::kTypeQ8Planes && w2.type == prefill_q8::kTypeQ8Planes &&
+        has_prepared_q8_act(x, n, w1.n_in)) {
+        const void* wp[2] = {w1.p, w2.p};
+        const float sc[2] = {w1.scale, w2.scale};
+        const int no[2] = {w1.n_out, w2.n_out};
+        float* ys[2] = {y1, y2};
+        if (dense_tc_->mul_q8_planes_multi_prepared(wp, sc, no, ys, 2, w1.n_in, n, st_)) return;
+    }
+#endif
     if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && w1.n_in == w2.n_in && n >= min_n &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
@@ -27007,6 +27066,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
         poly::cuda_bf16_tc_r128_enabled() &&
         poly::cuda_bf16_tc_r128_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n);
+#if !defined(STRATA_USE_HIP)
+    if (dense_tc_ && !skip_dense_tc && (rows_per_x == 0 || rows_per_x == w.n_out) && n >= 32 &&
+        w.type == prefill_q8::kTypeQ8Planes && has_prepared_q8_act(x, n, w.n_in) &&
+        dense_tc_->mul_q8_prepared((int) w.type, w.p, 1.0f, w.n_in, w.n_out, y, n, st_))
+        return;
+#endif
     if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
         return;
@@ -37564,6 +37629,7 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most) {
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
     if (vram_physical_) free_b = sizing_free_bytes(free_b);
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -47419,6 +47485,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = hip_uma_guard_free_bytes(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -47534,6 +47601,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -47573,6 +47641,7 @@ bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
+    free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;

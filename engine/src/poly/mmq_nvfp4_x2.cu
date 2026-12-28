@@ -249,6 +249,16 @@ __device__ __forceinline__ void mma(float* d, const uint32_t* a, uint32_t b0, ui
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// PTX ISA 8.1+ (sm_90+): red.relaxed.gpu.global.add.v4.f32 (.noftz is illegal on .f32 in PTX).
+__device__ __forceinline__ void red_relaxed_gpu_add_v4_f32(float4* dst, float4 v) {
+    const unsigned long long addr = (unsigned long long) (uintptr_t) dst;
+    asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1, %2, %3, %4};\n" ::
+                     "l"(addr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+}
+#endif
 #endif
 
 struct MulArgs {
@@ -288,6 +298,8 @@ struct ScatterArgs {
     const int32_t* from;   // row i reads row from[i] of xq, or row i without it
     const uint32_t* tiles;     // flattened (e << 16) | ty tile plan (mul_scatter_flat_kernel only)
     const int32_t* num_tiles;  // device count of valid entries in tiles (mul_scatter_flat_kernel only)
+    int grid_tiles = 0;        // launched tile count for 1D column-strip mapping
+    int n_blocks = 0;          // ceil(w_rows / kM) for 1D column-strip mapping
     int total_rows;
     float* dst;
     int64_t ld;
@@ -463,6 +475,28 @@ __device__ __forceinline__ void nvfp4_x2_epilogue_scatter(const ScatterArgs& a, 
     }
 }
 
+__device__ __forceinline__ void nvfp4_x2_epilogue_scatter_v4(const ScatterArgs& a, const float* out, int r0, int t0,
+                                                             int b1) {
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int cols = min(kM, a.w_rows - r0);
+    for (int tok = warp; tok < kN && t0 + tok < b1; tok += kThreads / 32) {
+        const int r = t0 + tok;
+        const float gw = a.gs[a.from ? a.from[r] : r] * a.row_w[r];
+        const int dst_tok = a.row_tok[r];
+        float* d = a.dst + (int64_t) dst_tok * a.ld + r0;
+        const float* o = out + tok * kOutStride;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (cols == kM && ((uintptr_t) d & 15u) == 0u) {
+            const float4 v = ((const float4*) o)[lane];
+            red_relaxed_gpu_add_v4_f32((float4*) d + lane, make_float4(v.x * gw, v.y * gw, v.z * gw, v.w * gw));
+        } else
+#endif
+        {
+            for (int c = lane; c < cols; c += 32) atomicAdd(d + c, o[c] * gw);
+        }
+    }
+}
+
 __device__ __forceinline__ void nvfp4_x2_epilogue_swiglu(const SwigluFlatArgs& a, const float* out, int e, int r0,
                                                          int t0, int b1) {
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -582,6 +616,33 @@ __global__ __launch_bounds__(kThreads, STAGES == 2 ? 2 : 1) void mul_scatter_fla
     const uint8_t* w = a.w + a.at[e];
     nvfp4_x2_gemm_tile_to_smem<FAST, STAGES>(sm, w, a.w_row, a.w_rows, a.steps, a.xq, a.x_row, a.from, r0, t0, b1);
     nvfp4_x2_epilogue_scatter(a, (const float*) sm, r0, t0, b1);
+#endif
+}
+
+// Opt-in L2 column-strip swizzled (kStripW = 4 N-blocks) flattened-tile scatter kernel with vectorized
+// red.relaxed.gpu.global.add.v4.f32 global atomic reduction (STRATA_POLY_NVFP4_SCATTER_STRIP=1).
+template <bool FAST, int STAGES>
+__global__ __launch_bounds__(kThreads, STAGES == 2 ? 2 : 1) void mul_scatter_flat_strip_kernel(const ScatterArgs a) {
+#ifdef STRATA_X2_FP4
+    constexpr int kStripW = 4;
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int lin = (int) blockIdx.x;
+    const int strip_ctas = kStripW * a.grid_tiles;
+    const int strip = lin / strip_ctas;
+    const int rem = lin - strip * strip_ctas;
+    const int tile_idx = rem / kStripW;
+    const int nb = strip * kStripW + (rem - tile_idx * kStripW);
+    if (nb >= a.n_blocks || tile_idx >= *a.num_tiles) return;
+    const uint32_t td = a.tiles[tile_idx];
+    const int e = (int) (td >> 16);
+    const int ty = (int) (td & 0xFFFFu);
+    const int b0 = a.bounds[e], b1 = a.bounds[e + 1];
+    const int t0 = b0 + ty * kN;
+    if (t0 >= b1) return;
+    const int r0 = nb * kM;
+    const uint8_t* w = a.w + a.at[e];
+    nvfp4_x2_gemm_tile_to_smem<FAST, STAGES>(sm, w, a.w_row, a.w_rows, a.steps, a.xq, a.x_row, a.from, r0, t0, b1);
+    nvfp4_x2_epilogue_scatter_v4(a, (const float*) sm, r0, t0, b1);
 #endif
 }
 
@@ -709,6 +770,7 @@ __global__ __launch_bounds__(256, 4) void group_scatter_kernel(
 
 std::atomic<int> g_fast_override{-1};
 std::atomic<int> g_stages2_override{-1};
+std::atomic<int> g_scatter_strip_override{-1};
 
 void launch_mul(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
@@ -906,14 +968,29 @@ void launch_mul_scatter_flat(const void* w, const int64_t* at, int64_t w_rows, i
     a.from = from;
     a.tiles = tiles;
     a.num_tiles = num_tiles;
+    const int n_blocks = (int) ((w_rows + kM - 1) / kM);
+    a.grid_tiles = max_tiles;
+    a.n_blocks = n_blocks;
     a.total_rows = (int) total_rows;
     a.dst = dst;
     a.ld = ld_dst;
-    const dim3 grid((unsigned) ((w_rows + kM - 1) / kM), (unsigned) max_tiles, 1);
-    if (nvfp4_x2_fast_enabled())
-        mul_scatter_flat_kernel<true, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
-    else
-        mul_scatter_flat_kernel<false, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+    constexpr int kStripW = 4;
+    const int64_t strips = (static_cast<int64_t>(n_blocks) + kStripW - 1) / kStripW;
+    const int64_t grid_x = strips * static_cast<int64_t>(kStripW) * static_cast<int64_t>(max_tiles);
+    if (nvfp4_x2_scatter_strip_enabled() && n_blocks > 0 && grid_x > 0 && grid_x <= 0x7fffffffLL) {
+        if (nvfp4_x2_fast_enabled())
+            mul_scatter_flat_strip_kernel<true, kStages2>
+                <<<(unsigned) grid_x, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+        else
+            mul_scatter_flat_strip_kernel<false, kStages2>
+                <<<(unsigned) grid_x, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+    } else {
+        const dim3 grid((unsigned) n_blocks, (unsigned) max_tiles, 1);
+        if (nvfp4_x2_fast_enabled())
+            mul_scatter_flat_kernel<true, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+        else
+            mul_scatter_flat_kernel<false, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+    }
     ck(cudaGetLastError(), "flat scatter product at offsets");
 }
 
@@ -945,6 +1022,16 @@ bool nvfp4_x2_stages2_enabled() {
 }
 
 void nvfp4_x2_set_stages2_override(int mode) { g_stages2_override.store(mode, std::memory_order_relaxed); }
+
+bool nvfp4_x2_scatter_strip_enabled() {
+    const int ov = g_scatter_strip_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nvfp4_scatter_strip_enabled();
+}
+
+void nvfp4_x2_set_scatter_strip_override(int mode) {
+    g_scatter_strip_override.store(mode, std::memory_order_relaxed);
+}
 
 // Asked once a device, and only for a matrix mmq_own.cu's x2_rows() lets through (an NVFP4 matrix, and the variable
 // asks for the products).  Without the 12xa image the probe itself fails or reports 0; that error is cleared, and an
@@ -978,7 +1065,9 @@ bool nvfp4_x2_built() {
             cudaFuncGetAttributes(&fa, (const void*) mul_flat_swiglu_kernel<false, kStages2>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa, (const void*) mul_flat_swiglu_kernel<true, kStages2>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_kernel<false, kStages2>) == cudaSuccess &&
-            cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_kernel<true, kStages2>) == cudaSuccess) {
+            cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_kernel<true, kStages2>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_strip_kernel<false, kStages2>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_strip_kernel<true, kStages2>) == cudaSuccess) {
             int* d = nullptr;
             int h = 0;
             if (cudaMalloc(&d, sizeof(int)) == cudaSuccess) {
@@ -1018,6 +1107,10 @@ bool nvfp4_x2_built() {
                   cudaFuncSetAttribute((const void*) mul_scatter_flat_kernel<false, kStages2>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess &&
                   cudaFuncSetAttribute((const void*) mul_scatter_flat_kernel<true, kStages2>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_scatter_flat_strip_kernel<false, kStages2>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_scatter_flat_strip_kernel<true, kStages2>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess;
         }
         if (!pending) cudaGetLastError();

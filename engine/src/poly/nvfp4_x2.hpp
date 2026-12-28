@@ -213,5 +213,10 @@ void nvfp4_x2_set_fast_override(int mode);
 bool nvfp4_x2_stages2_enabled();
 /// For tests: override pipeline stage count (-1 = follow nvfp4_down_scatter_enabled(), 0 = STAGES=3, 1 = STAGES=2).
 void nvfp4_x2_set_stages2_override(int mode);
+/// Opt-in L2 column-strip swizzle + vectorized v4.f32 global atomic reduction on flat scatter
+/// (STRATA_POLY_NVFP4_SCATTER_STRIP=1, default OFF).
+bool nvfp4_x2_scatter_strip_enabled();
+/// For tests: override flat scatter strip path (-1 = follow env, 0 = stock 2D, 1 = col-strip + v4 atomic).
+void nvfp4_x2_set_scatter_strip_override(int mode);
 
 }  // namespace strata::poly

@@ -119,6 +119,23 @@ bool q8_tma_bk64_enabled() noexcept;
 /// Test override for STRATA_POLY_Q8_TMA_BK64: -1 = read env, 0 = force OFF, 1 = force ON.
 void q8_tma_bk64_override(int mode) noexcept;
 
+/// Strict ASCII case-insensitive opt-in env parser for STRATA_POLY_Q8_TMA_BK64_NARROW:
+/// accepts only "1", "true", "on", "yes" (default false).
+inline constexpr bool parse_q8_tma_bk64_narrow_env(const char* val) noexcept {
+    if (!val || !*val) return false;
+    return detail::q8_tma_bk64_ascii_ieq(val, "1") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "true") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "on") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "yes");
+}
+
+/// True when STRATA_POLY_Q8_TMA_BK64_NARROW opt-in small-SM (sm_count <= 64) narrow-M BK=64 TMA
+/// promotion is enabled (default OFF; always false on HIP/Metal/SYCL).
+bool q8_tma_bk64_narrow_enabled() noexcept;
+
+/// Test override for STRATA_POLY_Q8_TMA_BK64_NARROW: -1 = read env, 0 = force OFF, 1 = force ON.
+void q8_tma_bk64_narrow_override(int mode) noexcept;
+
 /// Pointer to the row-major FP16 scales plane inside a packed q8_planes buffer [rows x cols].
 inline const uint16_t* q8_planes_scales(const void* planes, int64_t rows, int64_t cols) noexcept {
     return reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(planes) +
@@ -166,12 +183,18 @@ enum class TileHint { Auto = 0, Tile64 = 1, Tile128 = 2 };
 /// Default 128x128 kernels run 1 CTA/SM (512 threads) and engage when the grid fills >= 4 waves.
 /// When the 2-CTA/SM BK=64 TMA kernel is ready and ntok >= 4096, lower the threshold to >= 2 waves
 /// while keeping tiles_128 >= 16 so narrow projections stay on fast 64x64.
+/// When opt-in `allow_narrow_small_sm` is set on small-SM GPUs (sm_count <= 64) with BK=64 TMA ready,
+/// promote narrow projections (tiles_128 >= 3) at ntok >= 2048 to 128x128 BK=64 TMA.
 inline constexpr bool pick_use_128_policy(int64_t ntok, int tiles_128, int sm_count,
                                           int max_smem_optin, int need_smem_128,
-                                          TileHint hint, bool bk64_tma_ready = false) noexcept {
+                                          TileHint hint, bool bk64_tma_ready = false,
+                                          bool allow_narrow_small_sm = false) noexcept {
     if (max_smem_optin < need_smem_128) return false;
     if (hint == TileHint::Tile64) return false;
     if (hint == TileHint::Tile128) return true;
+    if (allow_narrow_small_sm && bk64_tma_ready && sm_count > 0 && sm_count <= 64 && ntok >= 2048 && tiles_128 >= 3) {
+        return true;
+    }
     const int64_t tok_128 = (ntok + 127) / 128;
     const int64_t min_waves = (bk64_tma_ready && ntok >= 4096) ? 2 : 4;
     return (ntok >= 256 && tiles_128 >= 16 &&
@@ -188,6 +211,15 @@ enum class Epilogue { Store = 0, Add = 1, StoreBF16 = 2 };
 /// Quantizes FP32 activation rows (`ld` floats apart, `cols` a multiple of 32) into per-32 INT8 planes +
 /// zero-padded coalesced FP32 scales [cols / 32][act_scale_ld(rows)].
 void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+
+/// Quantizes `slice_rows` FP32 rows of `x` (`ld` floats apart) into rows [row_offset, row_offset + slice_rows)
+/// of a `total_rows`-row prefill_q8 activation plane `act` (bit-exact with quantize_f32; caller invokes
+/// zero_act_scale_tail() once all slices are populated).
+void quantize_f32_slice(const float* x, int64_t slice_rows, int64_t row_offset, int64_t total_rows,
+                        int64_t cols, int64_t ld, void* act, void* stream);
+
+/// Zeroes padded tail rows [rows, act_scale_ld(rows)) of the FP32 scale plane inside `act`.
+void zero_act_scale_tail(void* act, int64_t rows, int64_t cols, void* stream);
 
 /// Group-aware FP32 activation quantizer (`gsize` in {32, 128, 256}; `cols` a multiple of `gsize`).
 /// For `gsize == 32` delegates to quantize_f32(); for `128`/`256` uses 1 warp per group with zero tail-row scale padding.
@@ -231,6 +263,7 @@ struct Segment {
     float* dst = nullptr;
     int64_t ld_dst = 0;
     float out_scale = 1.0f;
+    const float* row_gate = nullptr;  ///< optional per-token sigmoid multiplier: dst[tk, :] *= 1/(1+expf(-row_gate[tk]))
 };
 
 /// Direct raw Q8_0 weight segment (34-byte ggml block_q8_0 rows, 0 extra VRAM / 0 weight scratch).
@@ -240,6 +273,7 @@ struct Q80Segment {
     float* dst = nullptr;
     int64_t ld_dst = 0;
     float out_scale = 1.0f;
+    const float* row_gate = nullptr;  ///< optional per-token sigmoid multiplier: dst[tk, :] *= 1/(1+expf(-row_gate[tk]))
 };
 
 /// Runs 1..3 pre-unpacked q8_planes weight segments against one quantized activation plane in a single launch.
@@ -256,7 +290,7 @@ bool gemm_grp_segmented(const Segment* segs, int nseg, int64_t k_cols, const voi
 /// Convenience wrapper for a single pre-unpacked q8_planes matrix.
 bool gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols,
           const void* act, int64_t rows, float* dst, int64_t ld_dst,
-          Epilogue epi, void* stream, float out_scale = 1.0f);
+          Epilogue epi, void* stream, float out_scale = 1.0f, const float* row_gate = nullptr);
 
 /// Runs 1..3 raw Q8_0 weight segments directly on INT8 Tensor Cores (unpacking Q8_0 blocks on the fly into SMEM
 /// INT8 planes with 0 weight scratch and 0 DRAM repack overhead).
@@ -265,7 +299,8 @@ bool gemm_q8_0_segmented(const Q80Segment* seg, int nseg, int64_t w_cols, const 
 
 /// Convenience wrapper for a single raw Q8_0 matrix.
 bool gemm_q8_0(const void* blocks, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,
-               float* dst, int64_t ld_dst, Epilogue epi, void* stream, float out_scale = 1.0f);
+               float* dst, int64_t ld_dst, Epilogue epi, void* stream, float out_scale = 1.0f,
+               const float* row_gate = nullptr);
 
 }  // namespace strata::poly::prefill_q8
 
