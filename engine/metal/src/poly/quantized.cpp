@@ -258,7 +258,14 @@ bool metal_m3_bf16_f16_enabled() noexcept {
     const int ov=g_m3_bf16_f16_override.load(std::memory_order_acquire);
     if(ov>=0) return ov>0;
     static const int env=parse_optional_bool_env("STRATA_METAL_M3_BF16_F16");
-    return resolve_metal_bool_override(env, metal_tier_defaults_now().m3_bf16_f16);
+    if(env>=0) return env!=0;
+    if(!metal_tier_defaults_now().m3_bf16_f16) return false;
+    if(metal_m3_broad_opt_enabled()) return true;
+    try {
+        return mm_backend()==MmBackend::Metal3Simdgroup;
+    } catch (...) {
+        return false;
+    }
 }
 void set_metal_m3_bf16_f16_for_test(int mode) noexcept {
     g_m3_bf16_f16_override.store(mode,std::memory_order_release);

@@ -434,9 +434,12 @@ int test_q8_k8_policy() {
     };
     unsetenv("STRATA_METAL_PLANAR_Q8_K8");
     const int unset_k8 = p::metal_planar_q8_k8_mode();
-    if (unset_k8 != p::metal_detail::metal_tier_defaults_now().planar_q8_k8_mode) {
-        std::printf("FAIL q8_k8_mode unset: got=%d want=%d\n",
-                    unset_k8, p::metal_detail::metal_tier_defaults_now().planar_q8_k8_mode);
+    const int want_unset_k8 =
+        (p::metal_detail::mm_backend() == p::metal_detail::MmBackend::Metal4Mpp)
+            ? p::metal_detail::metal_tier_defaults_now().planar_q8_k8_mode
+            : p::kPlanarQ8K8Off;
+    if (unset_k8 != want_unset_k8) {
+        std::printf("FAIL q8_k8_mode unset: got=%d want=%d\n", unset_k8, want_unset_k8);
         ++bad;
     }
     p::metal_detail::set_metal_autotune_override_for_test(0);

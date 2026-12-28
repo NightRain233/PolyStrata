@@ -541,7 +541,17 @@ PlanarPackFormat metal_planar_pack_query(const void* dev_ptr) noexcept {
 
 int metal_planar_q8_k8_mode() noexcept {
     const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    if (!raw || !*raw) return metal_detail::metal_tier_defaults_now().planar_q8_k8_mode;
+    if (!raw || !*raw) {
+        const int mode = metal_detail::metal_tier_defaults_now().planar_q8_k8_mode;
+        if (mode == kPlanarQ8K8Off) return kPlanarQ8K8Off;
+        try {
+            return (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp)
+                       ? mode
+                       : kPlanarQ8K8Off;
+        } catch (...) {
+            return kPlanarQ8K8Off;
+        }
+    }
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (s == "0" || s == "off" || s == "false" || s == "no") return kPlanarQ8K8Off;
@@ -710,7 +720,17 @@ void planar_q8_k8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, 
 
 int metal_planar_q6k_mode() noexcept {
     const char* raw = std::getenv("STRATA_METAL_PLANAR_Q6K");
-    if (!raw || !*raw) return metal_detail::metal_tier_defaults_now().planar_q6k_mode;
+    if (!raw || !*raw) {
+        const int mode = metal_detail::metal_tier_defaults_now().planar_q6k_mode;
+        if (mode == kPlanarQ6KOff) return kPlanarQ6KOff;
+        try {
+            return (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp)
+                       ? mode
+                       : kPlanarQ6KOff;
+        } catch (...) {
+            return kPlanarQ6KOff;
+        }
+    }
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (s == "0" || s == "off" || s == "false" || s == "no") return kPlanarQ6KOff;

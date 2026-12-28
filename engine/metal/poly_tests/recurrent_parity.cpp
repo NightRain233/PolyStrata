@@ -1175,8 +1175,10 @@ int main(){
         //    (via production dq_cache_free on simulated 32 GiB tier), and stream-capture non-pinning checks.
         {
             const int m3_env_tri = md::parse_optional_bool_str(std::getenv("STRATA_METAL_GDN_WY_M3"));
-            const bool expect_wy_m3 =
-                md::resolve_metal_bool_override(m3_env_tri, md::metal_tier_defaults_now().gdn_wy_m3);
+            const bool tier_wy_m3 =
+                md::metal_tier_defaults_now().gdn_wy_m3 &&
+                (md::metal_m3_broad_opt_enabled() || md::mm_backend() == md::MmBackend::Metal3Simdgroup);
+            const bool expect_wy_m3 = md::resolve_metal_bool_override(m3_env_tri, tier_wy_m3);
             if (md::metal_gdn_wy_m3_enabled() != expect_wy_m3) {
                 std::printf("FAIL: metal_gdn_wy_m3_enabled() initial state mismatch (expected %d, got %d)\n",
                             int(expect_wy_m3), int(md::metal_gdn_wy_m3_enabled()));

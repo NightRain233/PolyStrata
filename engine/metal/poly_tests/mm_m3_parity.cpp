@@ -251,11 +251,13 @@ int test_backend_guards() {
         ++bad;
     }
 
-    // STRATA_METAL_M3_BF16_F16: explicit env > metal_tier_defaults_now().m3_bf16_f16 (default OFF),
-    // honors test overrides (0/1/-1), STRATA_METAL_M3_BROAD_OPT, and STRATA_METAL_AUTOTUNE=0 rollback.
+    // STRATA_METAL_M3_BF16_F16: explicit env > metal_tier_defaults_now().m3_bf16_f16 (runtime-gated to
+    // Metal3Simdgroup unless STRATA_METAL_M3_BROAD_OPT=1), honors test overrides (0/1/-1), and autotune=0 rollback.
     const int env_bf16_f16_tri = md::parse_optional_bool_str(std::getenv("STRATA_METAL_M3_BF16_F16"));
-    const bool env_bf16_f16_on =
-        md::resolve_metal_bool_override(env_bf16_f16_tri, md::metal_tier_defaults_now().m3_bf16_f16);
+    const bool tier_bf16_f16 =
+        md::metal_tier_defaults_now().m3_bf16_f16 &&
+        (md::metal_m3_broad_opt_enabled() || md::mm_backend() == md::MmBackend::Metal3Simdgroup);
+    const bool env_bf16_f16_on = md::resolve_metal_bool_override(env_bf16_f16_tri, tier_bf16_f16);
     if (md::metal_m3_bf16_f16_enabled() != env_bf16_f16_on) {
         std::printf("FAIL: metal_m3_bf16_f16_enabled initial state mismatch (expected %d, got %d)\n",
                     int(env_bf16_f16_on), int(md::metal_m3_bf16_f16_enabled()));

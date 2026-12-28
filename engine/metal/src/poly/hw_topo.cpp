@@ -497,6 +497,7 @@ void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
     d.hk_flat_prefill = true;
     d.bco_multi_wave = true;
     d.metal_agg_bco = true;
+    apply_metal3_compute_opt(d);
 }
 
 void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
@@ -537,6 +538,7 @@ void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) 
     d.grow_fast_load = true;
     d.bco_no_split_mark = true;
     d.gr_a10_down_inj_simt_k8_cap8 = true;
+    apply_metal3_compute_opt(d);
 }
 
 void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {

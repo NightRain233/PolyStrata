@@ -830,7 +830,14 @@ bool metal_gdn_wy_m3_enabled() noexcept {
     const int ov = g_gdn_wy_m3_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     static const int env = parse_optional_bool_env("STRATA_METAL_GDN_WY_M3");
-    return resolve_metal_bool_override(env, metal_tier_defaults_now().gdn_wy_m3);
+    if (env >= 0) return env != 0;
+    if (!metal_tier_defaults_now().gdn_wy_m3) return false;
+    if (metal_m3_broad_opt_enabled()) return true;
+    try {
+        return mm_backend() == MmBackend::Metal3Simdgroup;
+    } catch (...) {
+        return false;
+    }
 }
 void set_metal_gdn_wy_m3_for_test(int mode) noexcept {
     g_gdn_wy_m3_override.store(mode, std::memory_order_release);
