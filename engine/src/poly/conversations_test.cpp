@@ -26026,6 +26026,7 @@ void park_current_to_disk_admit_and_state_dedup_test() {
         o.disk_space_floor_bytes = 0;
         o.read_disk_env = false;
 
+        {
         Chat c(o);
         const std::vector<int32_t> sys = text(9201, 5000);
         std::vector<int32_t> a = sys + text(9202, 4000);  // 9000 tokens -> 2 blocks + 808 tail
@@ -26064,6 +26065,7 @@ void park_current_to_disk_admit_and_state_dedup_test() {
         // Final bit-exact verification of Conv A Turn 2 restored back from disk!
         a = a + text(9206, 40);
         check(c.ask(a) == 9502 && c.e.holds(a), "p02a: conv A turn 3 restored bit-exact after state/block dedup park");
+        }
 
         std::fclose(logf);
         std::error_code ec;
@@ -26087,6 +26089,7 @@ void park_current_to_disk_admit_and_state_dedup_test() {
         o.disk_space_floor_bytes = 0;
         o.read_disk_env = false;
 
+        {
         Chat c(o);
         std::vector<int32_t> a = text(9211, 9000);
         check(c.ask(a) == 0, "p02a avail: conv A turn 1");
@@ -26098,6 +26101,7 @@ void park_current_to_disk_admit_and_state_dedup_test() {
 
         a = a + text(9213, 50);
         check(c.ask(a) == 8999 && c.e.holds(a), "p02a avail: restored bit-exact from streamed write");
+        }
 
         std::fclose(logf);
         std::error_code ec;
@@ -26507,6 +26511,7 @@ void direct_mount_kv_room_switch_test() {
         o.disk_min_tokens = 1024;
         o.disk_space_floor_bytes = 0;
         o.read_disk_env = false;
+        {
         ChatT<DirectMountFake> c(o);
 
         std::vector<int32_t> ra = text(9101, 9000);
@@ -26525,6 +26530,7 @@ void direct_mount_kv_room_switch_test() {
         c.kept.flush_disk();
         check(c.ask(ra, 0) == 8999 && c.e.verify_dm_state(ra),
               "dm_evict: ra re-parked cleanly from prev_mounted/detached and restored bit-exact");
+        }
 
         std::error_code ec;
         std::filesystem::remove_all(std::filesystem::path(dir_ev), ec);
@@ -26543,6 +26549,7 @@ void direct_mount_kv_room_switch_test() {
         o.disk_space_floor_bytes = 0;
         o.read_disk_env = false;
         o.admit = [](size_t) { return false; };
+        {
         ChatT<DirectMountFake> c(o);
 
         std::vector<int32_t> ra = text(9201, 9000);
@@ -26555,6 +26562,7 @@ void direct_mount_kv_room_switch_test() {
               "dm_stream_fb: admit()==false fell back to streamed read_disk_kv_block without detaching");
         check(c.ask(ra, 0) == 8999 && c.e.mounted_rows == 8192 && c.e.verify_dm_state(ra),
               "dm_stream_fb: streamed split-section conversation direct-mounted bit-exact");
+        }
 
         std::error_code ec;
         std::filesystem::remove_all(std::filesystem::path(dir_st), ec);
@@ -26577,6 +26585,7 @@ void direct_mount_kv_room_switch_test() {
         o.disk_space_floor_bytes = 0;
         o.read_disk_env = false;
         o.admit = [&](size_t) { return allow_ram_admit; };
+        {
         ChatT<DirectMountFake> c(o);
 
         // (i) Split-DM park (admit=false refuses RAM park) -> DM restore -> grow -> RAM park -> RAM spill -> restore!
@@ -26640,6 +26649,7 @@ void direct_mount_kv_room_switch_test() {
             check(c2.ask(q_ra3, 0) == 17000 && c2.e.mounted_rows == 16384 && c2.e.verify_dm_state(q_ra3),
                   "dm_coexist: reopened store direct-mounted flushed split DM blocks bit-exact");
         }
+        }
 
         std::error_code ec;
         std::filesystem::remove_all(std::filesystem::path(dir_co), ec);
@@ -26657,6 +26667,7 @@ void direct_mount_kv_room_switch_test() {
         o.disk_min_tokens = 1024;
         o.disk_space_floor_bytes = 0;
         o.read_disk_env = false;
+        {
         ChatT<DirectMountFake> c(o);
 
         // Room A: 12289 tokens -> checkpoints at root=4096, 8192, tip=12288.
@@ -26690,6 +26701,7 @@ void direct_mount_kv_room_switch_test() {
         rc.insert(rc.end(), rc_tail.begin(), rc_tail.end());
         check(c.ask(rc, 0) == 4096 && c.e.mounted_rows == 4096 && c.e.verify_dm_state(rc),
               "dm_root: Room C sharing 4096 prefix hit preserved disk root checkpoint pos=4096 bit-exact");
+        }
 
         std::error_code ec;
         std::filesystem::remove_all(std::filesystem::path(dir_rt), ec);
