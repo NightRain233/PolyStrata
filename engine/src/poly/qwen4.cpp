@@ -4577,8 +4577,10 @@ void Qwen4::alloc_caches() {
     if (hc_lr_ % 32 == 0) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
         const int rmax_gr = std::max(64, poly::cuda_step_rmax_limit());
-        gr_lo_q8_cap_ = q4_gr_planes_mma_enabled() ? std::max(rmax_gr, batch_ro_max_rows())
-                                                   : std::max(16, batch_ro_max_rows());
+        gr_lo_q8_cap_ = q4_gr_planes_mma_enabled()
+                            ? std::max(rmax_gr, batch_ro_max_rows())
+                            : (cuda_chain_mtp_ro_needed() ? std::max(64, batch_ro_max_rows())
+                                                          : std::max(16, batch_ro_max_rows()));
 #else
         gr_lo_q8_cap_ = std::max(16, batch_ro_max_rows());
 #endif
@@ -20636,6 +20638,24 @@ void Qwen4::commit_ro_verify_seqs(const int* seqs, const int* first, const int* 
         }
     }
 }
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+bool Qwen4::ro_verify_seqs_active(int total_rows) const {
+    return d_batch_gdn_ro_ != nullptr && (!has_ple_ || !runs(ple_layer_) || batch_ple_ro_in_ != nullptr) &&
+           total_rows >= 1 && total_rows <= batch_ro_alloc_rows_ && !in_read_ && !in_keep_replay_;
+}
+
+void Qwen4::commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) {
+    commit_step_ro_verify(seqs, first, keep, step_tok_.empty() ? nullptr : step_tok_.data(),
+                          step_pos0_.empty() ? nullptr : step_pos0_.data(), n_seqs);
+}
+
+int Qwen4::step_multi_max_rows() const {
+    if (!ro_verify_seqs_active(1)) return 0;
+    int lim = std::min({step_rows_alone(), rows_, wlogits_rows_, batch_ro_alloc_rows_});
+    if (d_picks_rows_ > 0) lim = std::min(lim, d_picks_rows_);
+    if (d_topk_rows_ > 0) lim = std::min(lim, d_topk_rows_);
+    return std::max(0, lim);
+}
 #endif
 
 int Qwen4::batch_window_rows_cap() const {
@@ -21428,7 +21448,11 @@ bool Qwen4::batch_df2_slot_ready(int seq) const {
 
 bool Qwen4::step_ro_verify_supported() const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_USE_HIP)
     if (!supports_batch_df2()) return false;
+#else
+    if (!supports_batch_df2() && !cuda_chain_mtp_ro_needed()) return false;
+#endif
     for (const CacheSlot& S : slots_) {
         if (!runs(S.il)) continue;
         const Block& B = blocks_[(size_t) S.il];
@@ -21443,14 +21467,22 @@ bool Qwen4::step_ro_verify_supported() const {
 void Qwen4::alloc_step_ro_verify() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (!step_ro_verify_supported() || d_batch_gdn_ro_ != nullptr) return;
-    std::string err;
-    if (!df2_->ensure_slot_rings(sequences(), err)) {
-        std::fprintf(stderr, "strata-poly: qwen4: batch DFlash2 disabled (%s)\n", err.c_str());
-        batch_df2_on_ = false;
-        return;
+    const bool for_df2 = supports_batch_df2();
+#if defined(STRATA_USE_HIP)
+    if (!for_df2) return;
+#else
+    if (!for_df2 && !cuda_chain_mtp_ro_needed()) return;
+#endif
+    if (for_df2) {
+        std::string err;
+        if (!df2_->ensure_slot_rings(sequences(), err)) {
+            std::fprintf(stderr, "strata-poly: qwen4: batch DFlash2 disabled (%s)\n", err.c_str());
+            batch_df2_on_ = false;
+            return;
+        }
+        df2_slot_synced_pos_.assign((size_t) sequences(), 0);
+        df2_slot_warm_tokens_.assign((size_t) sequences(), 0);
     }
-    df2_slot_synced_pos_.assign((size_t) sequences(), 0);
-    df2_slot_warm_tokens_.assign((size_t) sequences(), 0);
 
     const int ro_max = batch_ro_max_rows();
     auto up64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
@@ -21495,14 +21527,26 @@ void Qwen4::alloc_step_ro_verify() {
         batch_ple_ro_in_ = (float*) dmalloc(ple_bytes, "batch PLE RO verify stash");
         extra_bytes += ple_bytes;
     }
-    const size_t tap_bytes = (size_t) ro_max * (size_t) df2_->n_taps() * (size_t) n_embd_ * sizeof(float);
-    d_batch_df2_step_taps_ = (float*) dmalloc(tap_bytes, "batch DFlash2 step taps");
-    extra_bytes += tap_bytes;
+    if (for_df2) {
+        const size_t tap_bytes = (size_t) ro_max * (size_t) df2_->n_taps() * (size_t) n_embd_ * sizeof(float);
+        d_batch_df2_step_taps_ = (float*) dmalloc(tap_bytes, "batch DFlash2 step taps");
+        extra_bytes += tap_bytes;
+    }
     batch_ro_alloc_rows_ = ro_max;
 
-    std::fprintf(stderr,
-                 "strata-poly: qwen4: native batch DFlash2 active (%d slot rings, max_rows=%d, %.1f MiB RO stash)\n",
-                 df2_->num_slot_rings(), ro_max, (double) (total_bytes + extra_bytes) / 1048576.0);
+    if (for_df2) {
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: native batch DFlash2 active (%d slot rings, max_rows=%d, %.1f MiB RO stash)\n",
+                     df2_->num_slot_rings(), ro_max, (double) (total_bytes + extra_bytes) / 1048576.0);
+    } else {
+        const char* mode_str =
+            (cuda_batch_mtp_cfg_.mode == poly::CudaBatchMtpMode::kAuto)
+                ? "auto"
+                : (cuda_batch_mtp_cfg_.fixed_k == 3 ? "k=3" : "k=2");
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: CUDA chained batch MTP RO-GDN/PLE verify active (mode=%s, max_rows=%d, %.1f MiB RO stash)\n",
+                     mode_str, ro_max, (double) (total_bytes + extra_bytes) / 1048576.0);
+    }
 #endif
 }
 
@@ -21531,7 +21575,7 @@ void Qwen4::commit_step_ro_verify(const int* seqs, const int* first, const int* 
             q4_ple_hist_commit_segs(batch_ple_ro_in_, ple_off, segs, hc_dim_, ple_conv_k_, ple_dil_, st_);
         }
     }
-    if (has_ple_ && runs(ple_layer_) && batch_ple_ro_in_) {
+    if (has_ple_ && runs(ple_layer_) && batch_ple_ro_in_ && tokens != nullptr && pos0 != nullptr) {
         for (int i = 0; i < n; ++i) {
             const int s = seqs[i];
             const int k = kept[i];
@@ -24277,7 +24321,10 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
     const size_t dh = (size_t) hc_dim_;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     const bool cuda_fast = cuda_draft_graph_enabled();
-    const int draft_cuda_limit = (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows) ? kQsaSegMaxRows : 32;
+    const int draft_cuda_limit =
+        (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows || (out == nullptr && cuda_batch_mtp_cfg_.enabled()))
+            ? kQsaSegMaxRows
+            : 32;
     const int max_cuda_cap = std::min({(prompt_lent_ || work_lent_) ? (kStageRows - 1) : draft_cuda_limit,
                                        kQsaSegMaxRows,
                                        buf_rows_ / 2,

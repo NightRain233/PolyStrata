@@ -19460,6 +19460,14 @@ void Engine::load(const Options& o) {
     (void) read_sme_prefill_env();
 #endif
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    cuda_batch_mtp_cfg_ =
+        poly::resolve_cuda_batch_mtp_config(std::getenv("STRATA_CUDA_BATCH_MTP_K"), cuda_detail::cuda_autotune_enabled());
+    cuda_batch_mtp_min_prob_ =
+        cuda_batch_mtp_cfg_.enabled()
+            ? parse_batch_mtp_min_prob_env(std::getenv("STRATA_CUDA_BATCH_MTP_MIN_PROB"), 0.0f)
+            : 0.0f;
+#endif
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
@@ -21476,10 +21484,20 @@ void Engine::alloc() {
 #else
     constexpr int metal_chain_mtp_rows = 0;
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const int cuda_chain_mtp_rows =
+        (cuda_batch_mtp_cfg_.enabled() && step_ro_verify_supported() && use_batch_mtp && !block_guess_ &&
+         opt_.draft_model.empty() && !opt_.basinkv &&
+         !(opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context) && !next_ && !split_ && !pass_)
+            ? poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_)
+            : 0;
+#else
+    constexpr int cuda_chain_mtp_rows = 0;
+#endif
     if (use_batch_mtp) {
-        step_h_rows_ = std::max(2 * (opt_.batch + 1), metal_chain_mtp_rows);
+        step_h_rows_ = std::max({2 * (opt_.batch + 1), metal_chain_mtp_rows, cuda_chain_mtp_rows});
         step_h_ = (float*) dmalloc((size_t) step_h_rows_ * dh * sizeof(float), "scratch");
-        if (metal_chain_mtp_rows > 0) {
+        if (metal_chain_mtp_rows > 0 || cuda_chain_mtp_rows > 0) {
             step_chain_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
         }
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
@@ -21509,7 +21527,8 @@ void Engine::alloc() {
 #endif
     const size_t logit_rows =
         (size_t) std::max({opt_.window, tree16_window_cap(), (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap,
-                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows, cuda_wide_rows});
+                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows, cuda_wide_rows,
+                           cuda_chain_mtp_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -21606,10 +21625,10 @@ void Engine::alloc() {
 #ifdef STRATA_VMM_NO_PROMPT_LEND
     const bool lends = false;
 #else
-    const bool lends = vmm_ && !split_ && std::max({opt_.window, most_step, bdf2_rows}) < kStageRows;
+    const bool lends = vmm_ && !split_ && std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows}) < kStageRows;
 #endif
     two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
-                   std::max({opt_.window, most_step, bdf2_rows}) < kStageRows && lends;
+                   std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows}) < kStageRows && lends;
     if (two_scratch_) {
         buf_rows_ = kStageRows - 1;
         scratch_at_ = 0;
@@ -21670,7 +21689,7 @@ void Engine::alloc() {
 #else
     const int ro_at = ro_verify_supported() ? std::max(16, custom_burst_cap()) : 1;
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
-                                              ro_at, bdf2_rows, cuda_wide_rows});
+                                              ro_at, bdf2_rows, cuda_wide_rows, cuda_chain_mtp_rows});
 #endif
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
@@ -21721,14 +21740,14 @@ void Engine::alloc() {
             }
             take(L.d_type, n_embd_, n_ff_exp_, (int64_t) rr, true, n_embd_);
         }
-        const int max_step_rows = std::max({opt_.window, most_step, bdf2_rows});
+        const int max_step_rows = std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows});
         const bool wide_steps =
             max_step_rows >= kStageRows || (opt_.all_logits && min_logit_rows >= kStageRows);
         for (const Dev& d : mats_)
             if (d.n_in <= q_max && (d.p != output_.p || wide_steps)) {
                 const int output_work_rows =
                     d.p == output_.p && std::max(opt_.window, most_step) < kStageRows
-                        ? std::max(opt_.all_logits ? min_logit_rows : 0, bdf2_rows)
+                        ? std::max({opt_.all_logits ? min_logit_rows : 0, bdf2_rows, cuda_chain_mtp_rows})
                         : rows_;
                 take(d.type, d.n_out, d.n_in, output_work_rows, false, d.n_out);
             }
@@ -26444,6 +26463,13 @@ int Engine::card_rows() const {
 #if !defined(STRATA_USE_HIP)
     if (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows && opt_.batch > 0 && !split_ && !next_) {
         base = std::max(base, std::min({rows_, poly::cuda_step_rmax_limit(), (opt_.batch + 1) * 4}) * n_used_);
+    }
+    if (cuda_batch_mtp_cfg_.enabled() && step_ro_verify_supported() && opt_.batch > 0 && batch_mtp_enabled() &&
+        draft_ && !block_guess_ && opt_.draft_model.empty() && !opt_.basinkv &&
+        !(opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context) && !next_ && !split_ && !pass_) {
+        const int chain_rows =
+            poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_);
+        if (chain_rows > 0) base = std::max(base, chain_rows * n_used_);
     }
 #endif
 #endif
@@ -38364,12 +38390,33 @@ bool Engine::steps_multi_mtp() const {
 int Engine::batch_mtp_chain_k() const {
 #if defined(STRATA_GPU_METAL)
     return steps_multi_mtp() ? std::clamp(metal_batch_mtp_k_, 1, 3) : 1;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!steps_multi_mtp() || !cuda_batch_mtp_cfg_.enabled()) return 1;
+    return cuda_batch_mtp_cfg_.mode == poly::CudaBatchMtpMode::kAuto
+               ? 3
+               : std::clamp(cuda_batch_mtp_cfg_.fixed_k, 1, 3);
 #else
     return 1;
 #endif
 }
 
-int Engine::parse_metal_batch_mtp_k_env(const char* raw) noexcept {
+int Engine::batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept {
+#if defined(STRATA_GPU_METAL)
+    if (!steps_multi_mtp() || active_slots < 1 || active_slots > 16 || row_budget < active_slots) return 0;
+    const int k = std::min(batch_mtp_chain_k(), std::max(0, (row_budget / active_slots) - 1));
+    return k >= 2 ? k : 0;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return steps_multi_mtp()
+               ? poly::compute_cuda_batch_mtp_k(cuda_batch_mtp_cfg_, active_slots, row_budget)
+               : 0;
+#else
+    (void) active_slots;
+    (void) row_budget;
+    return 0;
+#endif
+}
+
+int Engine::parse_batch_mtp_chain_k_env(const char* raw) noexcept {
     if (!raw) return 1;
     while (*raw && std::isspace((unsigned char) *raw)) ++raw;
     if (!*raw) return 1;
@@ -38384,18 +38431,26 @@ int Engine::parse_metal_batch_mtp_k_env(const char* raw) noexcept {
     return (int) std::clamp<long>(v, 1L, 3L);
 }
 
-float Engine::parse_metal_batch_mtp_min_prob_env(const char* raw) noexcept {
-    constexpr float kDefault = 0.35f;
-    if (!raw) return kDefault;
+float Engine::parse_batch_mtp_min_prob_env(const char* raw, float default_val) noexcept {
+    const float def = std::isfinite(default_val) ? std::clamp(default_val, 0.0f, 1.0f) : 0.0f;
+    if (!raw) return def;
     while (*raw && std::isspace((unsigned char) *raw)) ++raw;
-    if (!*raw) return kDefault;
+    if (!*raw) return def;
     char* end = nullptr;
     errno = 0;
     const float v = std::strtof(raw, &end);
-    if (end == raw) return kDefault;
+    if (end == raw) return def;
     while (*end && std::isspace((unsigned char) *end)) ++end;
-    if (*end != '\0' || !std::isfinite(v)) return kDefault;
+    if (*end != '\0' || !std::isfinite(v)) return def;
     return std::clamp(v, 0.0f, 1.0f);
+}
+
+int Engine::parse_metal_batch_mtp_k_env(const char* raw) noexcept {
+    return parse_batch_mtp_chain_k_env(raw);
+}
+
+float Engine::parse_metal_batch_mtp_min_prob_env(const char* raw) noexcept {
+    return parse_batch_mtp_min_prob_env(raw, 0.35f);
 }
 
 int Engine::prune_batch_mtp_chain_probs(const float* probs, int max_depth, float min_cum_prob) noexcept {
@@ -39303,7 +39358,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     struct RoVerifyOff {
         bool& on;
         ~RoVerifyOff() { on = false; }
-    } ro_off{ro_verify_};
+    } ro_off{ro_verify_}, step_ro_off{step_ro_verify_};
     struct StepLaunchGuard {
         const int*& s;
         int& n;
@@ -39387,7 +39442,11 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             throw std::logic_error("step_multi: rows exceed multi-seq RO verify capacity");
         }
         on_before_step_multi();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        step_ro_verify_ = true;
+#else
         ro_verify_ = true;
+#endif
     }
     on_before_step(seqs, n, is_multi || any_guess);
     struct StepTapAbortGuard {
@@ -39837,7 +39896,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             }
         } indirect_guard{*this, false};
         bool use_indirect_wkey = false;
-        if (step_indirect_meta_eligible(R, is_multi || ro_verify_) &&
+        if (step_indirect_meta_eligible(R, ro_verify_ || (is_multi && !step_ro_verify_)) &&
             prepare_step_indirect_meta(rows.data(), R)) {
             indirect_guard.active = true;
             use_indirect_wkey = true;
@@ -40290,7 +40349,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
     // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence;
     //  nor when --consensus-bias is active on real decode rows, so all R rows share one C_forced set as on GPU)
-    const bool can_halve = !whole && !direct_bell && !defer_call && !ro_verify_ && !step_captures_taps() && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
+    const bool can_halve = !whole && !direct_bell && !defer_call && !ro_verify_ && !step_ro_verify_ && !step_captures_taps() && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
                            !all_cached() && !(opt_.consensus_bias > 0.f && !in_step_guesses_) && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
     const bool timed_step_way = can_halve && halves_mode < 0 && R >= 2 && R < 4 && !next_;
     const bool prev_recorded = std::exchange(recorded_, false);
@@ -40665,13 +40724,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         step_first_ = std::move(multi_first);
         step_pos0_ = std::move(multi_pos0);
         step_snap_idx_.clear();
-        if (is_multi_mtp) {
-            step_tok_ = std::move(rtok);
-            step_multi_has_mtp_ = true;
-        } else {
-            step_tok_.clear();
-            step_multi_has_mtp_ = false;
-        }
+        step_tok_ = std::move(rtok);
+        step_multi_has_mtp_ = is_multi_mtp;
         step_multi_ro_verify_ = true;
         use(home);
         step_tap_abort.settled = true;
@@ -41038,8 +41092,44 @@ void Engine::keep_step_multi(const int* kept) {
         std::vector<int32_t> toks;
         rows.reserve((size_t) cap);
         toks.reserve((size_t) cap);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        std::vector<const float*> gather_srcs;
+        gather_srcs.reserve((size_t) cap);
+#endif
         const auto flush_draft_rows = [&] {
             if (rows.empty()) return;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            const int n_rows = (int) gather_srcs.size();
+            if (poly::cuda_draft_rows_graph_enabled()) {
+                const int max_chunk = std::min({kQsaSegMaxRows, cap, std::max(1, buf_rows_ / 2)});
+                for (int off = 0; off < n_rows;) {
+                    int chunk_n = poly::next_keep_multi_draft_chunk(n_rows - off);
+                    if (chunk_n > max_chunk) chunk_n = poly::next_keep_multi_draft_chunk(max_chunk);
+                    if (chunk_n <= 0) chunk_n = std::min(max_chunk, n_rows - off);
+                    Q4PtrTable tbl{};
+                    for (int r = 0; r < chunk_n; ++r) tbl.ptr[r] = gather_srcs[(size_t) (off + r)];
+                    q4_gather_step_h_ptrs(tbl, step_h_, dh, chunk_n, st_);
+                    draft_rows_of(rows.data() + off, toks.data() + off, chunk_n, nullptr);
+                    off += chunk_n;
+                }
+                gather_srcs.clear();
+                rows.clear();
+                toks.clear();
+                return;
+            }
+            if (n_rows <= kQsaSegMaxRows) {
+                Q4PtrTable tbl{};
+                for (int r = 0; r < n_rows; ++r) tbl.ptr[r] = gather_srcs[(size_t) r];
+                q4_gather_step_h_ptrs(tbl, step_h_, dh, n_rows, st_);
+            } else {
+                for (int r = 0; r < n_rows; ++r) {
+                    ck(cudaMemcpyAsync(step_h_ + (size_t) r * dh, gather_srcs[(size_t) r], dh * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, cs(st_)),
+                       "keep_step_multi");
+                }
+            }
+            gather_srcs.clear();
+#endif
             draft_rows_of(rows.data(), toks.data(), (int) rows.size(), nullptr);
             rows.clear();
             toks.clear();
@@ -41055,9 +41145,13 @@ void Engine::keep_step_multi(const int* kept) {
             const int32_t* t = step_tok_.data() + first;
             const int j0 = (ahead_pos_ == pos_ && t[0] == ahead_tok_) ? 1 : 0;
             for (int j = j0; j < k; ++j) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                gather_srcs.push_back(hn_ + (size_t) j * dh);
+#else
                 ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_ + (size_t) j * dh, dh * sizeof(float),
                                    cudaMemcpyDeviceToDevice, cs(st_)),
                    "keep_step_multi");
+#endif
                 rows.push_back({step_seqs_[(size_t) i], pos_ + j});
                 toks.push_back(t[j]);
                 if ((int) rows.size() == cap) flush_draft_rows();
@@ -41066,6 +41160,10 @@ void Engine::keep_step_multi(const int* kept) {
         flush_draft_rows();
     }
     int gate_offered = 0, gate_accepted = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    Q4ShiftHnTable shift_tbl{};
+    int shift_n = 0;
+#endif
     for (int i = 0; i < n_seqs; ++i) {
         const int k = kept[i], m = step_rows_[(size_t) i];
         if (has_mtp && m > 1) {
@@ -41075,12 +41173,26 @@ void Engine::keep_step_multi(const int* kept) {
         hold(step_seqs_[(size_t) i]);
         if (k < m) on_keep_truncate(pos_ + k, k, m);
         on_after_keep(pos_ + k);
-        if (has_mtp) copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+        if (has_mtp) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (shift_n < kQsaSegMaxRows) {
+                shift_tbl.src[shift_n] = hn_ + (size_t) k * dh;
+                shift_tbl.dst[shift_n] = hn_;
+                ++shift_n;
+            } else
+#endif
+            {
+                copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+            }
+        }
         pos_ += k;
         draft_pos_ = pos_;
         ahead_pos_ = -1;
         stats_.tokens += k;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (shift_n > 0) q4_shift_hn_ptrs(shift_tbl, dh, shift_n, st_);
+#endif
     step_seqs_.clear();
     step_rows_.clear();
     step_first_.clear();
@@ -41908,6 +42020,43 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
             for (size_t r = 0; r < rows.size(); ++r) d_seqs[r] = rows[r].seq;
             reserve_cold_all_with_reclaim(d_seqs.data(), ones.data(), (int) d_seqs.size(), /*protect_seq=*/-1);
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        const bool gather_j0 = (j == 0) && rows.size() <= (size_t) kQsaSegMaxRows;
+        bool contig_chain = (j >= 1);
+        if (contig_chain) {
+            for (size_t r = 0; r < rows.size(); ++r) {
+                if (cur[r].prev_slot != (int) r) {
+                    contig_chain = false;
+                    break;
+                }
+            }
+        }
+        Q4PtrTable gather_tbl{};
+        for (size_t r = 0; r < rows.size(); ++r) {
+            hold(rows[r].seq);
+            try {
+                cover_pages(rows[r].pos + 1);
+            } catch (const KvFull&) {
+                end_read(/*allow_refill=*/false);
+                hold(rows[r].seq);
+                cover_pages(rows[r].pos + 1);
+            }
+            if (gather_j0) {
+                gather_tbl.ptr[r] = hn_;
+            } else if (!contig_chain) {
+                const float* src_h = (j == 0) ? hn_ : (step_chain_h_ + (size_t) cur[r].prev_slot * dh);
+                ck(cudaMemcpyAsync(step_h_ + r * dh, src_h, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+                   "draft_chain");
+            }
+        }
+        if (gather_j0) {
+            q4_gather_step_h_ptrs(gather_tbl, step_h_, dh, (int) rows.size(), st_);
+        } else if (contig_chain) {
+            ck(cudaMemcpyAsync(step_h_, step_chain_h_, rows.size() * dh * sizeof(float), cudaMemcpyDeviceToDevice,
+                               cs(st_)),
+               "draft_chain");
+        }
+#else
         for (size_t r = 0; r < rows.size(); ++r) {
             hold(rows[r].seq);
             try {
@@ -41921,6 +42070,7 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
             ck(cudaMemcpyAsync(step_h_ + r * dh, src_h, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "draft_chain");
         }
+#endif
         float* const out_h = (j + 1 < max_depth) ? step_chain_h_ : nullptr;
         draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_, out_h);
         sync_st("draft_chain");

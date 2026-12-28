@@ -94,9 +94,11 @@ public:
         if (mode > 0) return true;
         return !is_windows || all_experts_cached;
     }
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+    int step_multi_max_rows() const override;
+#endif
 #if defined(STRATA_GPU_METAL)
     bool batch_df2_active() const override;
-    int step_multi_max_rows() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                            int32_t* out_toks, float* out_probs) override;
     static bool metal_gpu_ple_enabled() noexcept;
@@ -1498,6 +1500,8 @@ private:
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
 #if defined(STRATA_GPU_METAL)
     std::vector<Q4GdnRoSeqLayer> h_gdn_ro_seq_;
+#endif
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
     bool ro_verify_seqs_active(int total_rows) const override;
     void commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) override;
 #endif
@@ -1608,10 +1612,25 @@ private:
 #else
     static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
 #endif
+    bool cuda_chain_mtp_ro_needed() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        return cuda_batch_mtp_cfg_.enabled() && opt_.batch > 0 && batch_mtp_enabled() && draft_ && block_layer_ &&
+               !block_guess_ && !own_blocks() && opt_.draft_model.empty() && !next_ && !split_ && !Engine::pass_ &&
+               !loop_on() && !opt_.basinkv && kv_ring() == 0 && s_dim_ == 128;
+#else
+        return false;
+#endif
+    }
     int batch_ro_max_rows() const noexcept {
 #if defined(STRATA_USE_HIP)
         return kBatchRoMaxRows;
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (cuda_chain_mtp_ro_needed() && !supports_batch_df2()) {
+            const int eff_rows = (rows_ > 0) ? rows_ : 64;
+            const int want =
+                poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, eff_rows);
+            return std::max(1, std::min(eff_rows, want));
+        }
         const int wide_slots = poly::cuda_batch_df2_wide_slots();
         if (wide_slots <= 0) return kBatchRoMaxRows;
         if (df2_ && !df2_->wide_batch_supported()) return kBatchRoMaxRows;
