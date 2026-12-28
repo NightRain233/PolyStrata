@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "decision.hpp"
+#include "attn_flash_dec128_q8.hpp"
 #include "batch_df2_buckets.hpp"
 #include "batch_df2_policy.hpp"
 #include "bell_limits.hpp"
@@ -20810,6 +20811,7 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP)
     poly::cuda_bf16_tc_decode_warm();
+    if (attn_flash_dec128_q8::enabled()) (void) attn_flash_dec128_q8::device_supported();
 #endif
     if (wide_mmvq::enabled()) {
         wide_mmvq::warm();
@@ -21180,6 +21182,7 @@ void Engine::load(const Options& o) {
             h_slot_at_ = host;
         }
         poly::cuda_bf16_tc_decode_warm();
+        if (attn_flash_dec128_q8::enabled()) (void) attn_flash_dec128_q8::device_supported();
         if (poly_moe_fused_enabled() && poly_moe_hybrid_tc_enabled() && n_ff_exp_ > 0) {
             poly_moe_hybrid_tc_prepare(kPolyMoeMaxGroupSlots, n_ff_exp_, st_);
         }

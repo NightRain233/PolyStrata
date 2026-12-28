@@ -50390,6 +50390,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_FLASH_DEC128_Q8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/attn_flash_dec128_q8.cuh",
+     "line": 593,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1/true/on/yes: enable CUDA SM80+ 2-stage cp.async raw int8+scale Q8_0 Flash-Decode v2 in strata::poly::attend() for head_dim==128 (G in {4, 8, 12, 16}, supports SWA/ring, sinks, strided Kvq8, and CUDA Graph capture; 34.0 KiB static SMEM; default OFF; inactive on HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE",
    "backends": [
     "cuda",

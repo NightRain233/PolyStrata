@@ -2,6 +2,7 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "attn_flash_dec128_q8.hpp"
 #include "qwen4_kernels.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
@@ -22,6 +23,10 @@
 #include <cuda_bf16.h>
 #endif
 #include <cuda_runtime.h>
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__)
+#include "attn_flash_dec128_q8.cuh"
+#endif
 #if defined(STRATA_USE_HIP)
 #include "hip_prefill_gemm.cuh"
 #include "hip_split_attend.cuh"
@@ -6079,6 +6084,12 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                                                                                   first, c, blocks, at, sinks, ml_out);
             }
         }
+        return;
+    }
+    if (dim == 128 && kq && vq &&
+        attn_flash_dec128_q8::try_launch(q, score, score_floats, out, rows, dim, n_head, kv_heads, pos, scale,
+                                         window, ring, whole, at, room, sinks, ml_out, kq8.codes, kq8.scales,
+                                         kq8.rs, kq8.ss, vq8.codes, vq8.scales, vq8.rs, vq8.ss, stream)) {
         return;
     }
     for (int first = 0; first < rows; first += chunk) {
