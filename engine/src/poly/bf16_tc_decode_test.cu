@@ -210,6 +210,138 @@ void run_parity_case(int n_in, int n_out1, int n_out2, int rows, cudaStream_t st
     cudaFree(d_x);
 }
 
+void run_r128_parity_case(int n_in, int n_out1, int n_out2, int rows, cudaStream_t st,
+                          float* d_scratch, size_t scratch_floats, bool check_graph = false) {
+    constexpr size_t kCanary = 64;
+    constexpr float kCanaryVal = -98765.25f;
+
+    std::mt19937 rng(8888u + static_cast<unsigned>(n_in) * 11u + static_cast<unsigned>(n_out1) * 17u +
+                     static_cast<unsigned>(n_out2) * 31u + static_cast<unsigned>(rows) * 101u);
+    std::normal_distribution<float> w_dist(0.0f, 0.25f);
+    std::normal_distribution<float> x_dist(0.0f, 1.0f / std::sqrt(static_cast<float>(n_in)));
+
+    std::vector<uint16_t> hw1(static_cast<size_t>(n_out1) * static_cast<size_t>(n_in));
+    std::vector<uint16_t> hw2(static_cast<size_t>(n_out2) * static_cast<size_t>(n_in));
+    std::vector<float> hx(static_cast<size_t>(rows) * static_cast<size_t>(n_in));
+    for (uint16_t& v : hw1) v = f32_to_bf16_rne(w_dist(rng));
+    for (uint16_t& v : hw2) v = f32_to_bf16_rne(w_dist(rng));
+    for (float& v : hx) v = x_dist(rng);
+
+    const size_t y1_n = static_cast<size_t>(rows) * static_cast<size_t>(n_out1);
+    const size_t y2_n = static_cast<size_t>(rows) * static_cast<size_t>(n_out2);
+
+    uint16_t *d_w1 = nullptr, *d_w2 = nullptr;
+    float *d_x = nullptr, *d_y1 = nullptr, *d_y2 = nullptr;
+    if (n_out1 > 0) {
+        ck(cudaMalloc(&d_w1, hw1.size() * sizeof(uint16_t)), "r128 d_w1");
+        ck(cudaMemcpy(d_w1, hw1.data(), hw1.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "r128 h2d w1");
+        ck(cudaMalloc(&d_y1, (y1_n + kCanary) * sizeof(float)), "r128 d_y1");
+        std::vector<float> init1(y1_n + kCanary, kCanaryVal);
+        ck(cudaMemcpy(d_y1, init1.data(), init1.size() * sizeof(float), cudaMemcpyHostToDevice), "r128 init y1");
+    }
+    if (n_out2 > 0) {
+        ck(cudaMalloc(&d_w2, hw2.size() * sizeof(uint16_t)), "r128 d_w2");
+        ck(cudaMemcpy(d_w2, hw2.data(), hw2.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "r128 h2d w2");
+        ck(cudaMalloc(&d_y2, (y2_n + kCanary) * sizeof(float)), "r128 d_y2");
+        std::vector<float> init2(y2_n + kCanary, kCanaryVal);
+        ck(cudaMemcpy(d_y2, init2.data(), init2.size() * sizeof(float), cudaMemcpyHostToDevice), "r128 init y2");
+    }
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "r128 d_x");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "r128 h2d x");
+
+    const bool ok1 = strata::poly::try_cuda_bf16_tc_decode_r128(
+        d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats);
+    ck(cudaStreamSynchronize(st), "r128 sync 1");
+    expect(ok1, "try_cuda_bf16_tc_decode_r128 launched (run 1)");
+
+    std::vector<float> hy1, hy2;
+    if (n_out1 > 0) {
+        hy1.resize(y1_n + kCanary);
+        ck(cudaMemcpy(hy1.data(), d_y1, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost), "r128 d2h y1");
+        bool canary_ok = true;
+        for (size_t i = 0; i < kCanary; ++i) {
+            if (hy1[y1_n + i] != kCanaryVal) canary_ok = false;
+        }
+        expect(canary_ok, "r128 y1 trailing canary untouched (zero OOB writes)");
+        const ParityStats p = compute_ref_and_compare(hw1.data(), hx.data(), hy1.data(), n_in, n_out1, rows);
+        std::printf("[bf16_tc_r128] %4dx%-5d (+%5d) rows=%3d [y1]: bf16_max=%.3e f32_max=%.3e f32_rel=%.3e\n",
+                    n_in, n_out1, n_out2, rows, p.max_abs_bf16, p.max_abs_f32, p.rel_l2_f32);
+        expect(p.max_abs_bf16 < 1e-4 && p.rel_l2_bf16 < 1e-5, "r128 y1 matches BF16-input FP32-accum ref");
+        expect(p.max_abs_f32 <= 5e-3 && p.rel_l2_f32 < 5e-3, "r128 y1 within <= 5e-3 of FP32 reference");
+    }
+    if (n_out2 > 0) {
+        hy2.resize(y2_n + kCanary);
+        ck(cudaMemcpy(hy2.data(), d_y2, hy2.size() * sizeof(float), cudaMemcpyDeviceToHost), "r128 d2h y2");
+        bool canary_ok = true;
+        for (size_t i = 0; i < kCanary; ++i) {
+            if (hy2[y2_n + i] != kCanaryVal) canary_ok = false;
+        }
+        expect(canary_ok, "r128 y2 trailing canary untouched (zero OOB writes)");
+        const ParityStats p = compute_ref_and_compare(hw2.data(), hx.data(), hy2.data(), n_in, n_out2, rows);
+        std::printf("[bf16_tc_r128] %4dx%-5d (+%5d) rows=%3d [y2]: bf16_max=%.3e f32_max=%.3e f32_rel=%.3e\n",
+                    n_in, n_out1, n_out2, rows, p.max_abs_bf16, p.max_abs_f32, p.rel_l2_f32);
+        expect(p.max_abs_bf16 < 1e-4 && p.rel_l2_bf16 < 1e-5, "r128 y2 matches BF16-input FP32-accum ref");
+        expect(p.max_abs_f32 <= 5e-3 && p.rel_l2_f32 < 5e-3, "r128 y2 within <= 5e-3 of FP32 reference");
+    }
+
+    // Deterministic repeatability: second launch must be bitwise identical (zero atomicAdd).
+    if (n_out1 > 0) ck(cudaMemsetAsync(d_y1, 0, y1_n * sizeof(float), st), "r128 zero y1");
+    if (n_out2 > 0) ck(cudaMemsetAsync(d_y2, 0, y2_n * sizeof(float), st), "r128 zero y2");
+    const bool ok2 = strata::poly::try_cuda_bf16_tc_decode_r128(
+        d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats);
+    ck(cudaStreamSynchronize(st), "r128 sync 2");
+    expect(ok2, "try_cuda_bf16_tc_decode_r128 launched (run 2)");
+    bool det_exact = true;
+    if (n_out1 > 0) {
+        std::vector<float> r2(y1_n);
+        ck(cudaMemcpy(r2.data(), d_y1, y1_n * sizeof(float), cudaMemcpyDeviceToHost), "r128 d2h r2 y1");
+        if (std::memcmp(r2.data(), hy1.data(), y1_n * sizeof(float)) != 0) det_exact = false;
+    }
+    if (n_out2 > 0) {
+        std::vector<float> r2(y2_n);
+        ck(cudaMemcpy(r2.data(), d_y2, y2_n * sizeof(float), cudaMemcpyDeviceToHost), "r128 d2h r2 y2");
+        if (std::memcmp(r2.data(), hy2.data(), y2_n * sizeof(float)) != 0) det_exact = false;
+    }
+    expect(det_exact, "r128 repeated calls are bitwise identical (100% deterministic)");
+
+    if (check_graph) {
+        if (n_out1 > 0) ck(cudaMemsetAsync(d_y1, 0, y1_n * sizeof(float), st), "r128 graph zero y1");
+        if (n_out2 > 0) ck(cudaMemsetAsync(d_y2, 0, y2_n * sizeof(float), st), "r128 graph zero y2");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "r128 begin capture");
+        const bool g_ok = strata::poly::try_cuda_bf16_tc_decode_r128(
+            d_w1, d_w2, d_x, d_y1, d_y2, n_in, n_out1, n_out2, rows, st, d_scratch, scratch_floats);
+        ck(cudaStreamEndCapture(st, &graph), "r128 end capture");
+        expect(g_ok, "try_cuda_bf16_tc_decode_r128 captured in CUDA Graph");
+        ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "r128 instantiate graph");
+        ck(cudaGraphLaunch(exec, st), "r128 launch graph");
+        ck(cudaStreamSynchronize(st), "r128 sync graph");
+        bool exact = true;
+        if (n_out1 > 0) {
+            std::vector<float> gy1(y1_n);
+            ck(cudaMemcpy(gy1.data(), d_y1, y1_n * sizeof(float), cudaMemcpyDeviceToHost), "r128 d2h gy1");
+            if (std::memcmp(gy1.data(), hy1.data(), y1_n * sizeof(float)) != 0) exact = false;
+        }
+        if (n_out2 > 0) {
+            std::vector<float> gy2(y2_n);
+            ck(cudaMemcpy(gy2.data(), d_y2, y2_n * sizeof(float), cudaMemcpyDeviceToHost), "r128 d2h gy2");
+            if (std::memcmp(gy2.data(), hy2.data(), y2_n * sizeof(float)) != 0) exact = false;
+        }
+        std::printf("[bf16_tc_r128] %4dx%-5d (+%5d) rows=%3d CUDA Graph replay: %s\n",
+                    n_in, n_out1, n_out2, rows, exact ? "BIT-EXACT" : "DIFF");
+        expect(exact, "r128 CUDA Graph replay matches eager bit-for-bit");
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+    }
+
+    if (d_w1) cudaFree(d_w1);
+    if (d_w2) cudaFree(d_w2);
+    if (d_y1) cudaFree(d_y1);
+    if (d_y2) cudaFree(d_y2);
+    cudaFree(d_x);
+}
+
 void run_cold_capture_test(cudaStream_t st) {
     // Capture a specialization (<64, 2>, rows=64) strictly BEFORE any eager launch of it, under
     // cudaStreamCaptureModeThreadLocal, verifying cuda_bf16_tc_decode_warm() pre-warmed all 4 kernels.
@@ -468,6 +600,52 @@ int main(int argc, char** argv) {
         run_parity_case(2048, 1025, 2051, r, st, r == 33);
     }
     run_parity_case(2048, 0, 1024, 16, st, true);
+
+    // Part 1: Deterministic Split-K & R<=128 BF16 TC Decode (STRATA_POLY_CUDA_BF16_TC_R128=1)
+    {
+        constexpr const char* kR128Env = "STRATA_POLY_CUDA_BF16_TC_R128";
+        const char* r128_raw = std::getenv(kR128Env);
+        const bool r128_expected = strata::poly::parse_cuda_bf16_tc_r128_env(r128_raw);
+        strata::poly::cuda_bf16_tc_r128_override(-1);
+        expect(strata::poly::cuda_bf16_tc_r128_enabled() == r128_expected, "r128 default enabled matches env");
+        strata::poly::cuda_bf16_tc_r128_override(1);
+        expect(strata::poly::cuda_bf16_tc_r128_enabled(), "r128 override(1) enables on SM80+");
+        strata::poly::cuda_bf16_tc_r128_warm();
+
+        float* d_r128_scratch = nullptr;
+        const size_t r128_scratch_floats = strata::poly::kBf16TcR128ScratchFloats;
+        ck(cudaMalloc(&d_r128_scratch, r128_scratch_floats * sizeof(float)), "r128 caller scratch");
+
+        // Narrow single shapes (qsa_idx=16, gdn_alpha/beta=32, moe_router=256, 512) at rows = 16, 64, 94, 104, 128.
+        for (int r : {16, 64, 94, 104, 128}) {
+            run_r128_parity_case(2048, 16, 0, r, st, d_r128_scratch, r128_scratch_floats, r == 16 || r == 104);
+            run_r128_parity_case(2048, 32, 0, r, st, d_r128_scratch, r128_scratch_floats, r == 128);
+            run_r128_parity_case(2048, 256, 0, r, st, d_r128_scratch, r128_scratch_floats, r == 104);
+            run_r128_parity_case(2048, 512, 0, r, st, d_r128_scratch, r128_scratch_floats, r == 64 || r == 128);
+        }
+        // Narrow & wide paired shapes (32+32, 256+1, 256+256, 2048+2048) + wide single (2048).
+        for (int r : {16, 64, 94, 104, 128}) {
+            run_r128_parity_case(2048, 32, 32, r, st, d_r128_scratch, r128_scratch_floats, r == 104 || r == 128);
+            run_r128_parity_case(2048, 256, 1, r, st, d_r128_scratch, r128_scratch_floats, r == 104);
+            run_r128_parity_case(2048, 256, 256, r, st, d_r128_scratch, r128_scratch_floats, r == 64 || r == 128);
+            run_r128_parity_case(2048, 2048, 0, r, st, d_r128_scratch, r128_scratch_floats, r == 94 || r == 128);
+            run_r128_parity_case(2048, 2048, 2048, r, st, d_r128_scratch, r128_scratch_floats, r == 104 || r == 128);
+        }
+        // SPLIT_K=4 path (n_in=512, divisible by 512 but not 1024) + SPLIT_K=1 short-K path (n_in=128, 576) + tails.
+        run_r128_parity_case(512, 32, 32, 104, st, d_r128_scratch, r128_scratch_floats, true);
+        run_r128_parity_case(512, 256, 0, 128, st, d_r128_scratch, r128_scratch_floats, true);
+        run_r128_parity_case(128, 32, 0, 64, st, d_r128_scratch, r128_scratch_floats, false);
+        run_r128_parity_case(576, 33, 17, 94, st, d_r128_scratch, r128_scratch_floats, true);
+        // Nullptr / undersized scratch fallback -> SPLIT_K=1 deterministic path (zero shared global scratch).
+        run_r128_parity_case(2048, 32, 32, 104, st, nullptr, 0, true);
+        run_r128_parity_case(2048, 256, 0, 128, st, d_r128_scratch, 1024, true);
+
+        cudaFree(d_r128_scratch);
+
+        strata::poly::cuda_bf16_tc_r128_override(0);
+        expect(!strata::poly::cuda_bf16_tc_r128_enabled(), "r128 override(0) disables");
+        strata::poly::cuda_bf16_tc_r128_override(-1);
+    }
 
     if (do_bench) {
         std::printf("\n--- Cold-L2 Microbenchmark ---\n");

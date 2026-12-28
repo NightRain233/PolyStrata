@@ -643,6 +643,87 @@ void test_indirect_draft_rows_env_and_gkey() {
     }
 }
 
+void test_gdn_zero_copy_snap_env_and_ro_refresh() {
+    using strata::poly::cuda_gdn_zero_copy_snap_enabled;
+    using strata::poly::cuda_gdn_zero_copy_snap_override;
+    using strata::poly::gdn_ro_refresh_needed;
+    using strata::poly::parse_cuda_gdn_zero_copy_snap_env;
+    using strata::poly::rebuild_gdn_ro_table;
+
+    // Exact "1" parser checks
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env(nullptr));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env(""));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("0"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("1 "));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env(" 1"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("10"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("true"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("yes"));
+    CHECK(parse_cuda_gdn_zero_copy_snap_env("1"));
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
+    defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    CHECK(!cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(1);
+    CHECK(!cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(-1);
+#else
+    constexpr const char* kZcEnv = "STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP";
+    const char* raw_zc = std::getenv(kZcEnv);
+    CHECK(cuda_gdn_zero_copy_snap_enabled() == parse_cuda_gdn_zero_copy_snap_env(raw_zc));
+    cuda_gdn_zero_copy_snap_override(1);
+    CHECK(cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(0);
+    CHECK(!cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(-1);
+#endif
+
+    // Dirty-refresh guard checks (never refreshes when clean, missing table, or capturing/recording)
+    CHECK(!gdn_ro_refresh_needed(/*dirty=*/false, true, 30, false, false));
+    CHECK(!gdn_ro_refresh_needed(true, /*has_table=*/false, 30, false, false));
+    CHECK(!gdn_ro_refresh_needed(true, true, /*layer_count=*/0, false, false));
+    CHECK(!gdn_ro_refresh_needed(true, true, 30, /*recording=*/true, false));
+    CHECK(!gdn_ro_refresh_needed(true, true, 30, false, /*capturing=*/true));
+    CHECK(gdn_ro_refresh_needed(true, true, 30, false, false));
+
+    // Table pointer rebuild after a zero-copy sequence state swap
+    struct FakeRoLayer {
+        float* past;
+        float* state;
+        float* raw_qkv;
+        float* qkv;
+    };
+    struct FakeOff {
+        size_t past_off;
+        size_t state_off;
+    };
+    float buf_s0[64]{}, buf_s1[64]{}, buf_s2[64]{}, buf_snap[64]{};
+    float stash0[4]{}, stash1[4]{};
+    const FakeRoLayer base[2] = {
+        {buf_s0 + 2, buf_s0 + 10, stash0 + 0, stash0 + 2},
+        {buf_s0 + 20, buf_s0 + 30, stash1 + 0, stash1 + 2},
+    };
+    const FakeOff offs[2] = {{2u, 10u}, {20u, 30u}};
+    float* seq_bases[3] = {buf_s0, buf_s1, buf_s2};
+    FakeRoLayer out[6]{};
+
+    rebuild_gdn_ro_table(out, base, offs, 2, seq_bases, 3);
+    CHECK(out[2].past == buf_s1 + 2 && out[2].state == buf_s1 + 10);
+    CHECK(out[3].past == buf_s1 + 20 && out[3].state == buf_s1 + 30);
+
+    // Swap seq 1 to buf_snap and rebuild: seq 1 updates, seq 0/2 and stash pointers stay exact.
+    seq_bases[1] = buf_snap;
+    rebuild_gdn_ro_table(out, base, offs, 2, seq_bases, 3);
+    CHECK(out[0].past == buf_s0 + 2 && out[0].state == buf_s0 + 10);
+    CHECK(out[1].past == buf_s0 + 20 && out[1].state == buf_s0 + 30);
+    CHECK(out[2].past == buf_snap + 2 && out[2].state == buf_snap + 10);
+    CHECK(out[3].past == buf_snap + 20 && out[3].state == buf_snap + 30);
+    CHECK(out[4].past == buf_s2 + 2 && out[4].state == buf_s2 + 10);
+    CHECK(out[5].past == buf_s2 + 20 && out[5].state == buf_s2 + 30);
+    CHECK(out[2].raw_qkv == stash0 + 0 && out[2].qkv == stash0 + 2);
+    CHECK(out[3].raw_qkv == stash1 + 0 && out[3].qkv == stash1 + 2);
+}
+
 }  // namespace
 
 int main() {
@@ -654,6 +735,7 @@ int main() {
     test_disjointness_from_legacy_and_between_modes();
     test_indirect_env_and_wkey();
     test_indirect_draft_rows_env_and_gkey();
+    test_gdn_zero_copy_snap_env_and_ro_refresh();
     if (failures > 0) {
         std::fprintf(stderr, "canon_wkey_test: %d failure(s)\n", failures);
         return 1;

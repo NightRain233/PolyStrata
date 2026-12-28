@@ -1744,6 +1744,9 @@ protected:
     /// Drops all recordings except device-indirect step graphs (`kIndirectWkeySentinel`), which read KV slab
     /// pointers through the in-place `d_seg_slots_` table and stay valid across KV CoW transitions.
     void drop_non_indirect_recordings();
+    /// Drops only recordings that may bake per-sequence `Seq::state` / `hn_` pointers (preserves both
+    /// indirect `step_passes_` graphs and non-state-baking architecture graphs such as `draft_rows_graphs_`).
+    void drop_state_baking_recordings();
     virtual void on_before_step(const int* seqs, int n) {
         (void) seqs;
         (void) n;
@@ -1780,6 +1783,8 @@ protected:
     /// Number of architecture-private graphs (outside graphs_/rec_made_) currently held and reclaimable by
     /// on_drop_recordings().
     virtual size_t arch_graph_count() const noexcept { return 0; }
+    /// Number of architecture-private graphs that may bake per-sequence `Seq::state` / `hn_` pointers.
+    virtual size_t arch_state_graph_count() const noexcept { return arch_graph_count(); }
     /// Append architecture-specific startup dispatch path states for TTRACE dispatch_summary.
     virtual void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const;
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
@@ -2273,6 +2278,10 @@ protected:
     /// Opt-in CUDA device-indirect whole-step graph metadata (STRATA_POLY_CUDA_INDIRECT_GRAPH=1).
     /// When eligible, `prepare_step_indirect_meta()` uploads per-step row->seq & segment state/snap tables to device
     /// memory before whole-step capture/replay so `wkey` omits `rseq[]`/`rsnap_slot[]`/`counts[]`.
+    /// Architecture-level precondition check (independent of post-cache tier defaults).
+    virtual bool supports_step_indirect_meta() const noexcept { return false; }
+    /// Notification fired right after `seqs_[seq].state` is swapped with a zero-copy rollback buffer in `keep_step()`.
+    virtual void on_seq_state_swapped(int seq) noexcept { (void) seq; }
     virtual bool step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept {
         (void) R;
         (void) is_multi_or_ro_tree;
@@ -2338,6 +2347,15 @@ protected:
     size_t snap_elem_bytes() const { return snap_dtype_ == SnapDtype::kF32 ? sizeof(float) : sizeof(uint16_t); }
     void* snap_ptr(void* base, size_t elem_off) const {
         return base ? static_cast<uint8_t*>(base) + elem_off * snap_elem_bytes() : nullptr;
+    }
+    float* step_snap_slot_ptr(int slot) const noexcept {
+        if (slot < 0) return nullptr;
+        if (step_snap_zero_copy_) {
+            return static_cast<size_t>(slot) < step_snap_ptrs_.size() ? step_snap_ptrs_[static_cast<size_t>(slot)]
+                                                                      : nullptr;
+        }
+        return step_snap_ ? static_cast<float*>(snap_ptr(step_snap_, static_cast<size_t>(slot) * snap_stride_))
+                          : nullptr;
     }
     void save_snap(void* dst, const float* src, size_t n);
     void restore_snap(float* dst, const void* src, size_t n);
@@ -3161,7 +3179,10 @@ protected:
     void settle_swaps(bool drain_loan = true);
     bool st_is_capturing() const;
     void quiesce_swaps_for_capture();
+    void drop_non_indirect_recordings_impl(bool state_baking_only);
     virtual void clear_arch_graphs() {}
+    /// Clears only architecture-private graphs that may bake per-sequence `Seq::state` / `hn_` pointers.
+    virtual void clear_arch_state_graphs() { clear_arch_graphs(); }
     /// Additional external reserve requested above the startup reserve via VRAM <mib>.
     /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
     /// without double-deducting an already-resident external process on system-wide host availability.
@@ -3803,8 +3824,12 @@ protected:
     bool tree16_request_allowed_ = true; ///< per-request gate: false for T>0, active grammar, Leviathan, or OOM fallback
     PolyTreeSpec cur_tree_{};    ///< host copy of active B<=8 tree topology during window()
     PolyTreeSpec16 cur_tree16_{}; ///< host copy of active B<=16 tree topology during window()
-    // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
+    // step() with guesses: shared rollback buffer (aliased with snap_ when both are present),
+    // or per-slot state-sized buffers owned by dev_ when step_snap_zero_copy_ is enabled.
     float* step_snap_ = nullptr;
+    bool step_snap_zero_copy_ = false;
+    std::vector<float*> step_snap_ptrs_;
+    float* bf16_tc_r128_scratch_ = nullptr;   ///< per-Engine Split-K FP32 scratch when STRATA_POLY_CUDA_BF16_TC_R128=1
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     int step_h_rows_ = 0;               ///< allocated rows in step_h_
     float* step_chain_h_ = nullptr;     ///< draft_many_chain(): per-hop post-block hidden states for continuing seqs

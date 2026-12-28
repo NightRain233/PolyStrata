@@ -21,8 +21,21 @@ inline constexpr int kBf16TcDecodeMaxRows = 64;
 inline constexpr int kBf16TcDecodeMinRows = 8;
 inline constexpr int kBf16TcDecodeMinOutSum = 1024;
 
+inline constexpr int kBf16TcR128MaxRows = 128;
+inline constexpr int kBf16TcR128MinRows = 8;
+inline constexpr int kBf16TcR128MinK = 128;
+inline constexpr int kBf16TcR128NarrowMinRows = 16;
+inline constexpr int kBf16TcR128NarrowMinOutSum = 16;
+/// Caller-owned per-stream FP32 Split-K scratch size (4 MiB: SPLIT_K <= 8, rows <= 128, n_out1 + n_out2 <= 1024).
+inline constexpr size_t kBf16TcR128ScratchFloats = size_t(8) * 128u * 1024u;
+
 /// Parses STRATA_POLY_CUDA_BF16_TC_DECODE: active iff the string is exact "1".
 constexpr bool parse_cuda_bf16_tc_decode_env(const char* raw) noexcept {
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+/// Parses STRATA_POLY_CUDA_BF16_TC_R128: active iff the string is exact "1".
+constexpr bool parse_cuda_bf16_tc_r128_env(const char* raw) noexcept {
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
@@ -34,6 +47,30 @@ inline bool cuda_bf16_tc_decode_fit(const void* w1, const void* w2, const float*
     if (n_out1 < 0 || n_out2 < 0) return false;
     if (n_out1 > INT_MAX - 15 || n_out2 > INT_MAX - 15) return false;
     if (static_cast<int64_t>(n_out1) + static_cast<int64_t>(n_out2) < kBf16TcDecodeMinOutSum) return false;
+    const int64_t b1 = (static_cast<int64_t>(n_out1) + 15) >> 4;
+    const int64_t b2 = (static_cast<int64_t>(n_out2) + 15) >> 4;
+    if (b1 + b2 > INT_MAX) return false;
+    if ((n_out1 > 0 && b1 * 16 > INT_MAX) || (n_out2 > 0 && b2 * 16 > INT_MAX)) return false;
+    if ((n_out1 > 0 && w1 == nullptr) || (n_out2 > 0 && w2 == nullptr) || x == nullptr) return false;
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(w1) |
+                           reinterpret_cast<uintptr_t>(w2) |
+                           reinterpret_cast<uintptr_t>(x);
+    return (bits & 15u) == 0u;
+}
+
+/// Shape, nullability, and 16-byte alignment check for opt-in R<=128 + deterministic Split-K BF16 TC decode
+/// (covers both wide n_out1+n_out2 >= 1024 at rows=8..128 and narrow n_out1+n_out2 >= 16 at rows=16..128).
+inline bool cuda_bf16_tc_r128_fit(const void* w1, const void* w2, const float* x,
+                                  int n_in, int n_out1, int n_out2, int rows) noexcept {
+    if (rows < kBf16TcR128MinRows || rows > kBf16TcR128MaxRows) return false;
+    if (n_in < kBf16TcR128MinK || (n_in & 63) != 0) return false;
+    if (n_out1 < 0 || n_out2 < 0) return false;
+    if (n_out1 > INT_MAX - 15 || n_out2 > INT_MAX - 15) return false;
+    const int64_t out_sum = static_cast<int64_t>(n_out1) + static_cast<int64_t>(n_out2);
+    if (out_sum < kBf16TcDecodeMinOutSum &&
+        !(rows >= kBf16TcR128NarrowMinRows && out_sum >= kBf16TcR128NarrowMinOutSum)) {
+        return false;
+    }
     const int64_t b1 = (static_cast<int64_t>(n_out1) + 15) >> 4;
     const int64_t b2 = (static_cast<int64_t>(n_out2) + 15) >> 4;
     if (b1 + b2 > INT_MAX) return false;
@@ -70,6 +107,32 @@ inline bool try_cuda_bf16_tc_decode(const uint16_t* w1, const uint16_t* w2, cons
     return false;
 }
 
+inline bool cuda_bf16_tc_r128_enabled() noexcept { return false; }
+
+inline void cuda_bf16_tc_r128_override(int mode) noexcept { (void) mode; }
+
+inline void cuda_bf16_tc_r128_warm() noexcept {}
+
+inline bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                         float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                                         int rows, void* stream,
+                                         float* splitk_scratch = nullptr,
+                                         size_t splitk_scratch_floats = 0) noexcept {
+    (void) w1;
+    (void) w2;
+    (void) x;
+    (void) y1;
+    (void) y2;
+    (void) n_in;
+    (void) n_out1;
+    (void) n_out2;
+    (void) rows;
+    (void) stream;
+    (void) splitk_scratch;
+    (void) splitk_scratch_floats;
+    return false;
+}
+
 #else
 
 /// True on CUDA SM80+ when STRATA_POLY_CUDA_BF16_TC_DECODE=1 (or overridden via cuda_bf16_tc_decode_override).
@@ -78,7 +141,7 @@ bool cuda_bf16_tc_decode_enabled() noexcept;
 /// Test override: -1 = read env, 0 = force OFF, 1 = force ON.
 void cuda_bf16_tc_decode_override(int mode) noexcept;
 
-/// Pre-warms SM80+ capability and cudaFuncGetAttributes caches for all 4 kernel specializations before graph capture.
+/// Pre-warms SM80+ capability and cudaFuncGetAttributes caches for all kernel specializations before graph capture.
 void cuda_bf16_tc_decode_warm() noexcept;
 
 /// Launches single (n_out2 == 0) or paired (n_out1 > 0 && n_out2 > 0) wide BF16 Tensor Core decode:
@@ -88,6 +151,25 @@ void cuda_bf16_tc_decode_warm() noexcept;
 bool try_cuda_bf16_tc_decode(const uint16_t* w1, const uint16_t* w2, const float* x,
                              float* y1, float* y2, int n_in, int n_out1, int n_out2,
                              int rows, void* stream);
+
+/// True on CUDA SM80+ when STRATA_POLY_CUDA_BF16_TC_R128=1 (or overridden via cuda_bf16_tc_r128_override).
+/// Strictly opt-in (default OFF when unset).
+bool cuda_bf16_tc_r128_enabled() noexcept;
+
+/// Test override for STRATA_POLY_CUDA_BF16_TC_R128: -1 = read env, 0 = force OFF, 1 = force ON.
+void cuda_bf16_tc_r128_override(int mode) noexcept;
+
+/// Pre-warms SM80+ capability and cudaFuncGetAttributes caches for all R<=128 kernel specializations before capture.
+void cuda_bf16_tc_r128_warm() noexcept;
+
+/// Launches single or paired R<=128 BF16 Tensor Core decode (with deterministic Split-K reduction on narrow outputs
+/// when caller provides per-stream `splitk_scratch` with sufficient `splitk_scratch_floats`, falling back cleanly to
+/// SPLIT_K=1 when `splitk_scratch == nullptr`). Zero atomicAdd, zero shared global scratch, 100% graph-capture safe.
+bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                  float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                                  int rows, void* stream,
+                                  float* splitk_scratch = nullptr,
+                                  size_t splitk_scratch_floats = 0);
 
 #endif
 

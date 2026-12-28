@@ -7147,6 +7147,16 @@ int64_t Engine::metal_kv_cow_sfx_grow_step() noexcept {
 #endif
 }
 
+namespace {
+struct AgainGuard {
+    size_t& again;
+    explicit AgainGuard(size_t& a) noexcept : again(a) { again = 0; }
+    ~AgainGuard() noexcept { again = SIZE_MAX; }
+    AgainGuard(const AgainGuard&) = delete;
+    AgainGuard& operator=(const AgainGuard&) = delete;
+};
+}  // namespace
+
 #if defined(STRATA_POLY_HAS_KV_COW)
 int64_t Engine::seq_kv_cow_pfx_len(int s) const noexcept {
     if (s < 0 || s >= (int) seqs_.size()) return 0;
@@ -7350,16 +7360,6 @@ bool Engine::attach_bound_kv_cow_pfx(const std::shared_ptr<PfxSlab>& slab,
     }
     return true;
 }
-
-namespace {
-struct AgainGuard {
-    size_t& again;
-    explicit AgainGuard(size_t& a) noexcept : again(a) { again = 0; }
-    ~AgainGuard() noexcept { again = SIZE_MAX; }
-    AgainGuard(const AgainGuard&) = delete;
-    AgainGuard& operator=(const AgainGuard&) = delete;
-};
-}  // namespace
 
 void Engine::materialize_kv_cow_slab(const std::shared_ptr<PfxSlab>& slab_in, int64_t keep_pos) {
     if (!slab_in) return;
@@ -9467,7 +9467,16 @@ void Engine::drop_all_recordings() {
 }
 
 void Engine::drop_non_indirect_recordings() {
+    drop_non_indirect_recordings_impl(/*state_baking_only=*/false);
+}
+
+void Engine::drop_state_baking_recordings() {
+    drop_non_indirect_recordings_impl(/*state_baking_only=*/true);
+}
+
+void Engine::drop_non_indirect_recordings_impl(bool state_baking_only) {
 #if defined(STRATA_GPU_SYCL)
+    (void) state_baking_only;
     drop_all_recordings();
 #elif !defined(STRATA_GPU_METAL)
     std::vector<void*> preserved;
@@ -9495,7 +9504,8 @@ void Engine::drop_non_indirect_recordings() {
         }
     }
 
-    bool has_non_indirect = !graphs_all_preserved || (arch_graph_count() > 0) ||
+    const size_t arch_cnt = state_baking_only ? arch_state_graph_count() : arch_graph_count();
+    bool has_non_indirect = !graphs_all_preserved || (arch_cnt > 0) ||
                             !passes_.empty() || !pass_used_.empty() ||
                             !full_eval_passes_.empty() || !full_window_passes_.empty() ||
                             tail_ != nullptr || tail_picks_ != nullptr ||
@@ -9527,7 +9537,7 @@ void Engine::drop_non_indirect_recordings() {
     }
 
     finish_async_loan_return(true);
-    ck(cudaDeviceSynchronize(), "dropping non-indirect recordings");
+    ck(cudaDeviceSynchronize(), state_baking_only ? "dropping state-baking recordings" : "dropping non-indirect recordings");
     std::vector<void*> kept_graphs;
     kept_graphs.reserve(preserved.size());
     for (void* g : graphs_) {
@@ -9539,7 +9549,8 @@ void Engine::drop_non_indirect_recordings() {
         }
     }
     graphs_ = std::move(kept_graphs);
-    clear_arch_graphs();
+    if (state_baking_only) clear_arch_state_graphs();
+    else clear_arch_graphs();
     for (Layer& l : layers_) {
         l.heads.clear();
         l.shared.clear();
@@ -9585,6 +9596,8 @@ void Engine::drop_non_indirect_recordings() {
     }
     if (preserved.empty()) recorded_ = false;
     full_graph_synced_ = false;
+#else
+    (void) state_baking_only;
 #endif
 }
 
@@ -21455,7 +21468,45 @@ void Engine::alloc() {
     const size_t step_slots = (size_t) step_snap_slots_;
     const size_t total_snap_slots = std::max(win_slots, step_slots);
     snap_alloc_bytes_ = 0;
-    if (total_snap_slots > 0 && (rec_dev_n_ > 0 || win_slots > 0)) {
+    bf16_tc_r128_scratch_ = nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (poly::cuda_bf16_tc_r128_enabled()) {
+        bf16_tc_r128_scratch_ = (float*) dmalloc(
+            poly::kBf16TcR128ScratchFloats * sizeof(float), "bf16 tc r128 scratch");
+    }
+#endif
+    step_snap_zero_copy_ = false;
+    step_snap_ptrs_.clear();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Note: cuda_indirect_graph_enabled() settles after fill_expert_cache() (post-alloc), so allocate the
+    // per-slot state-sized rollback pool here only for indirect-capable architectures/modes and gate live
+    // pointer swaps on supports_step_indirect_meta() && cuda_indirect_graph_enabled() at step_with()/keep_step().
+    if (poly::cuda_gdn_zero_copy_snap_enabled() && snap_dtype_ == SnapDtype::kF32 && !split_ && !next_ && !opt_.dump &&
+        step_snap_slots_ > 0 && rec_dev_n_ > 0 && supports_step_indirect_meta()) {
+        step_snap_zero_copy_ = true;
+    }
+#endif
+    if (step_snap_zero_copy_) {
+        if (win_slots > 0) {
+            const size_t win_bytes = win_slots * snap_stride_ * snap_eb;
+            snap_ = (float*) dmalloc(win_bytes, "the recurrent state");
+            snap_alloc_bytes_ += win_bytes;
+        }
+        step_snap_ptrs_.resize(step_slots, nullptr);
+        const size_t slot_bytes = state_floats * sizeof(float);
+        for (size_t sl = 0; sl < step_slots; ++sl) {
+            float* p = (float*) dmalloc(slot_bytes, "the recurrent state");
+            ck(cudaMemset(p, 0, state_dev_n_ * sizeof(float)), "the recurrent state");
+            step_snap_ptrs_[sl] = p;
+        }
+        step_snap_ = step_snap_ptrs_[0];
+        snap_alloc_bytes_ += step_slots * slot_bytes;
+        std::fprintf(stderr,
+                     "strata-poly: STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP=1: %zu zero-copy state-swap slots (%.1f MiB)\n",
+                     step_slots, (double) (step_slots * slot_bytes) / 1048576.0);
+    } else if (total_snap_slots > 0 && (rec_dev_n_ > 0 || win_slots > 0)) {
         const size_t bytes = total_snap_slots * snap_stride_ * snap_eb;
         float* shared_snap = (float*) dmalloc(bytes, "the recurrent state");
         snap_alloc_bytes_ = bytes;
@@ -25420,7 +25471,12 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         (dense_q8_requant::supported_type((int) w1.type) || dense_q8_requant::supported_type((int) w2.type));
     const int min_n = any_q8p ? 32 : (any_q8_req ? std::min(DenseTc::min_rows(), DenseTc::q8_requant_min_rows())
                                                  : DenseTc::min_rows());
-    if (dense_tc_ && !skip_dense_tc && w1.n_in == w2.n_in && n >= min_n &&
+    const bool bf16_r128_step =
+        w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
+        in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() &&
+        poly::cuda_bf16_tc_r128_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
+    if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && w1.n_in == w2.n_in && n >= min_n &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
                             w1.n_in, x, y1, y2, n, st_))
@@ -25455,6 +25511,13 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #else
 #if !defined(STRATA_GPU_SYCL)
+    if (w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
+        n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() && (skip_dense_tc || !dense_tc_ || n < kStageRows || bf16_r128_step) &&
+        poly::try_cuda_bf16_tc_decode_r128((const uint16_t*) w1.p, (const uint16_t*) w2.p, x, y1, y2, w1.n_in, w1.n_out,
+                                           w2.n_out, n, st_, bf16_tc_r128_scratch_,
+                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u))
+        return;
     if (w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
         n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
         poly::cuda_bf16_tc_decode_enabled() && (recording_ || !dense_tc_ || n < kStageRows) &&
@@ -25901,8 +25964,20 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #else
     const bool skip_dense_tc = recording_;
 #endif
-    if (dense_tc_ && !skip_dense_tc && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+    const bool bf16_r128_step =
+        w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() &&
+        poly::cuda_bf16_tc_r128_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n);
+    if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
+        return;
+    if (w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() &&
+        poly::try_cuda_bf16_tc_decode_r128((const uint16_t*) w.p, nullptr, x, y, nullptr, w.n_in, w.n_out, 0, n, st_,
+                                           bf16_tc_r128_scratch_,
+                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u))
         return;
     if (w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
@@ -39620,8 +39695,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             }
             at.push_back(pos_ + j);
             const bool take_snap = (j == 0 && slot >= 0);
-            rsnap.push_back(take_snap ? static_cast<float*>(snap_ptr(step_snap_, (size_t) slot * snap_stride_))
-                                      : nullptr);
+            rsnap.push_back(take_snap ? step_snap_slot_ptr(slot) : nullptr);
             rsnap_slot.push_back(take_snap ? slot : -1);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             if (use_canon_wkey) rcow.push_back(seq_cow);
@@ -39872,6 +39946,13 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #else
     const bool allow_split_whole = split_whole_step_enabled();
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool zero_copy_swap_active =
+        step_snap_zero_copy_ && supports_step_indirect_meta() && poly::cuda_indirect_graph_enabled();
+#else
+    constexpr bool zero_copy_swap_active = false;
+#endif
     bool whole = split_stage_whole_step_eligible(replay, card, batch_heads(), next_ != nullptr, allow_split_whole);
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
@@ -39901,7 +39982,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             indirect_guard.active = true;
             use_indirect_wkey = true;
         }
-        if (use_indirect_wkey) {
+        if (zero_copy_swap_active && !use_indirect_wkey) {
+            whole = false;
+        }
+        if (!whole) {
+            // Zero-copy state swaps require indirect graph metadata so step_passes_ never bakes Seq::state pointers.
+        } else if (use_indirect_wkey) {
             int max_rk = 0;
             for (int i = 0; i < R; ++i) {
                 pos_ = at[(size_t) i];
@@ -40245,6 +40331,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             out_done[0] = out_done[1] = true;
         }
 #else
+        if (whole) {
         const auto whole_work = [&] {
                 struct Whole {
                     bool& on;
@@ -40316,6 +40403,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
         if (!next_) out_done[0] = out_done[1] = true;
         if (bell_) bell_serve();
+        }
 #endif
     }
     bool direct_bell = false;
@@ -40382,7 +40470,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             pos_ = keep;
             rows_of_ = rows.data() + r0;
             n_rows_of_ = m;
-            if (replay && L.fixed) {
+            if (replay && L.fixed && !zero_copy_swap_active) {
                 void*& made = L.rows_heads[hkey];
                 if (!made) made = record([&] { layer_head(L, il, m); });
                 if (made) {
@@ -40521,7 +40609,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #if defined(STRATA_GPU_METAL)
             const bool rec_layer_head = replay && L.fixed && !is_multi;
 #else
-            const bool rec_layer_head = replay && L.fixed;
+            const bool rec_layer_head = replay && L.fixed && !zero_copy_swap_active;
 #endif
             if (rec_layer_head && tail_by_rows()) {
                 step_replay(L.rows_heads, key, [&] { layer_head(L, il, R); });
@@ -41006,6 +41094,14 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     Q4ShiftHnTable shift_tbl{};
     int shift_n = 0;
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool zero_copy_swap_active =
+        step_snap_zero_copy_ && supports_step_indirect_meta() && poly::cuda_indirect_graph_enabled();
+#else
+    constexpr bool zero_copy_swap_active = false;
+#endif
+    bool any_zero_copy_swapped = false;
     for (size_t i = 0; i < step_seqs_.size(); ++i) {
         const int k = kept[i], m = step_rows_[i];
         if (m == 2) {
@@ -41013,25 +41109,46 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
             if (k == 2) ++gate_accepted;
         }
         hold(step_seqs_[i]);
+        float* const old_state = state_;
         // a guess that was wrong: the state after the sequence's first row, which that row left
         if (k < m && rec_dev_n_ > 0) {
             const int slot = i < step_snap_idx_.size() ? step_snap_idx_[i] : -1;
             if (slot < 0) throw std::logic_error("keep_step: missing rollback snapshot slot");
-            restore_snap(state_, snap_ptr(step_snap_, (size_t) slot * snap_stride_), rec_dev_n_);
+            if (zero_copy_swap_active) {
+                if ((size_t) slot >= step_snap_ptrs_.size() || !step_snap_ptrs_[(size_t) slot])
+                    throw std::logic_error("keep_step: invalid zero-copy rollback snapshot slot");
+                float* const new_state = step_snap_ptrs_[(size_t) slot];
+                step_snap_ptrs_[(size_t) slot] = old_state;
+                if (slot == 0) step_snap_ = step_snap_ptrs_[0];
+                state_ = new_state;
+                seqs_[(size_t) bound_].state = new_state;
+                on_seq_state_swapped(bound_);
+                if (draft_) hn_ = new_state + rec_dev_n_;
+                {
+                    AgainGuard again_guard(again_);
+                    TakeBoundGuard g(in_take_bound_);
+                    alloc_caches();
+                }
+                any_zero_copy_swapped = true;
+            } else {
+                restore_snap(state_, step_snap_slot_ptr(slot), rec_dev_n_);
+            }
         }
         if (k < m) on_keep_truncate(pos_ + k, k, m);
         on_after_keep(pos_ + k);
         // the output the next token pairs with
         if (draft_) {
+            float* const hn_src = (old_state + rec_dev_n_) + (size_t) k * dh;
+            float* const hn_dst = hn_;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (fuse_hn_shift) {
-                shift_tbl.src[shift_n] = hn_ + (size_t) k * dh;
-                shift_tbl.dst[shift_n] = hn_;
+                shift_tbl.src[shift_n] = hn_src;
+                shift_tbl.dst[shift_n] = hn_dst;
                 ++shift_n;
             } else
 #endif
             {
-                copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+                copy2(hn_src, hn_dst, (int) dh, nullptr, nullptr, 0, st_);
             }
         }
         pos_ += k;
@@ -41042,6 +41159,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (shift_n > 0) q4_shift_hn_ptrs(shift_tbl, dh, shift_n, st_);
 #endif
+    if (any_zero_copy_swapped) drop_state_baking_recordings();
     step_seqs_.clear();
     step_snap_idx_.clear();
     if (!next_ && !split_ && effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {
