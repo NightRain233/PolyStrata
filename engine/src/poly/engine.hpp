@@ -1250,6 +1250,8 @@ public:
     /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
     static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
 #endif
+    /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch, and STRATA_CUDA_AUTOTUNE.
+    static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on) noexcept;
     static constexpr int kBatchBlockRing = 1024;            ///< per-seq ring rows when --batch > 0 combines with --kv-block-cache
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
@@ -4075,6 +4077,8 @@ protected:
     bool bell_pending() const noexcept { return bell_pending_; }
     /// Drain any pending doorbell rings on st_ before synchronizing the compute stream (#419).
     void sync_st(const char* what);
+    /// Record ev_hr_ on st_ after queuing a host->device copy from h_r_/h_at_/h_tok_ids_ slot 0.
+    void mark_hr_copy();
     // Where a token alone routes on the card (the doorbell), rows the host takes are routed there too (route_card(),
     // step_ids_): the host's route() need not round the gates like the card's.  The first: whether a token alone is
     // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).

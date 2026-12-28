@@ -414,12 +414,22 @@ void test_align_cache_every_for_max_rows() {
     unsetenv("STRATA_POLY_ALIGN_CACHE_EVERY");
     require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
             "unset STRATA_POLY_ALIGN_CACHE_EVERY defaults to false");
+    require(PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true),
+            "unset STRATA_POLY_ALIGN_CACHE_EVERY follows true tier default");
+    require(align_cache_every_for_max_rows(
+                2048, 4096, false, PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true)) == 4096,
+            "unset STRATA_POLY_ALIGN_CACHE_EVERY with true tier default aligns 2048 -> 4096");
     setenv("STRATA_POLY_ALIGN_CACHE_EVERY", "1", 1);
     require(PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
             "STRATA_POLY_ALIGN_CACHE_EVERY=1 parses true");
     setenv("STRATA_POLY_ALIGN_CACHE_EVERY", "0", 1);
     require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
             "STRATA_POLY_ALIGN_CACHE_EVERY=0 parses false");
+    require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true),
+            "STRATA_POLY_ALIGN_CACHE_EVERY=0 overrides true tier default");
+    require(align_cache_every_for_max_rows(
+                2048, 4096, false, PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true)) == 2048,
+            "STRATA_POLY_ALIGN_CACHE_EVERY=0 keeps 2048 even when tier default is true");
     unsetenv("STRATA_POLY_ALIGN_CACHE_EVERY");
 #endif
     std::printf("PASS prefill_slice_test (align_cache_every_for_max_rows)\n");

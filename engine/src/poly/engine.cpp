@@ -19015,6 +19015,7 @@ void Engine::load(const Options& o) {
     // Only the root (non-split-child) engine owns an entry on the active CUDA tier owner stack.
     // RAII guard rolls back this owner's registration if Engine::load() throws before completing.
     const bool cuda_tier_is_root = !(split_ && (workers_ != nullptr || lo_ > 0));
+    bool early_pb_promoted = false;
     struct CudaTierRollbackGuard {
         const void* owner = nullptr;
         bool armed = false;
@@ -19242,10 +19243,14 @@ void Engine::load(const Options& o) {
         const bool has_expert_cap = (expert_cap_ >= 0);
         const bool allow_early_mtp_q8 = opt_.gpu_experts && !opt_.dump && !has_expert_cap && has_expert_count;
         const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
+        const auto early_d = cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected,
+                                                                   autotune, allow_early_mtp_q8,
+                                                                   cuda_detail::cuda_win8g_low_ram_enabled());
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
-        cuda_detail::register_cuda_tier_owner(
-            this, cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected, autotune,
-                                                        allow_early_mtp_q8, cuda_detail::cuda_win8g_low_ram_enabled()));
+        cuda_detail::register_cuda_tier_owner(this, early_d);
+        const int prev_pb = opt_.prompt_batch;
+        opt_.prompt_batch = resolve_cuda_prompt_batch(opt_, early_d.default_prompt_batch, autotune);
+        early_pb_promoted = (opt_.prompt_batch != prev_pb);
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
 #endif
@@ -20186,6 +20191,11 @@ void Engine::load(const Options& o) {
         if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, final_d);
+        if (cuda_tier_is_root && early_pb_promoted && final_d.default_prompt_batch == 0) {
+            std::fprintf(stderr,
+                         "strata-poly: CUDA autotune note: early-latched prompt_batch=%d retained after falling back to baseline\n",
+                         opt_.prompt_batch);
+        }
         on_cuda_tier_defaults_settled();
         demote_reclaim_ = resolve_demote_reclaim_enabled();
 #if !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
@@ -23960,6 +23970,11 @@ int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap)
     return (auto_pb > opt.prompt_batch && opt.max_context >= auto_pb) ? auto_pb : opt.prompt_batch;
 }
 #endif
+
+int Engine::resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on) noexcept {
+    return cuda_detail::resolve_cuda_prompt_batch_value(
+        opt.prompt_batch, opt.prompt_batch_explicit, opt.dump, opt.max_context, auto_pb, autotune_on);
+}
 
 bool Engine::has_reclaimable_mapped_cold_experts() const {
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
@@ -30080,6 +30095,16 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
 void Engine::sync_st(const char* what) {
     if (bell_pending_) bell_serve();
     if (st_) ck(cudaStreamSynchronize(cs(st_)), what);
+}
+
+void Engine::mark_hr_copy() {
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    }
+    ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    hr_slot_ = 0;
 }
 
 void Engine::sync_stream(const char* what) {
@@ -37493,8 +37518,33 @@ void Engine::run(const int32_t* tokens, int n) {
     cover(pos_ + n);
     graph_room();
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    bool gpu_embed_eligible = !pass_ && d_tok_embd_ && d_tok_ids_ && h_tok_ids_ && n <= tok_ids_cap_ &&
+                              q4_embed_gather_supported(tok_type_, n_embd_);
+    if (gpu_embed_eligible) {
+        for (int t = 0; t < n; ++t) {
+            if (image_at(pos_ + t)) {
+                gpu_embed_eligible = false;
+                break;
+            }
+            if (tokens[t] < 0 || tokens[t] >= n_vocab_)
+                throw std::runtime_error("a token id is outside the vocabulary");
+        }
+    }
+    // During all-cached CUDA Engine::read() chunks with GPU embed gather, run() never touches h_r_, h_cpu_,
+    // or h_at_ (replay == false && !tree_verify_), and begin_step()/prepare_ple() synchronizes h_ple_emb_ via
+    // ev_ple_/ev_ple_used_. Waiting only on ev_hr_ before overwriting h_tok_ids_ overlaps CPU setup with the
+    // previous chunk's tail GPU layers with zero numerical change.
+    const bool skip_run_sync =
+        in_read_ && all_cached() && !pass_ && !next_ && !split_ && !opt_.dump && n_swap_ == 0 &&
+        !block_pass_ && n >= kStageRows && !windowed_ && !ro_verify_ && !tree_verify_ && !tree16_verify_ &&
+        in_pass_mark_row_ == 0 && gpu_embed_eligible;
+    if (!skip_run_sync) sync_st("eval");
+#else
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
     sync_st("eval");
+#endif
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call_state();
@@ -37533,15 +37583,6 @@ void Engine::run(const int32_t* tokens, int n) {
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
-    const auto mark_hr_copy = [&] {
-        if (!ev_hr_) {
-            cudaEvent_t ev = nullptr;
-            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-            ev_hr_ = ev;
-        }
-        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
-        hr_slot_ = 0;
-    };
 #if defined(STRATA_GPU_METAL)
     bool used_gpu_embed = false;
     if (!pass_ && d_tok_embd_ && d_tok_ids_) {
@@ -37570,6 +37611,17 @@ void Engine::run(const int32_t* tokens, int n) {
         }
     }
     if (!used_gpu_embed) {
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (gpu_embed_eligible) {
+        if (skip_run_sync && ev_hr_) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        std::memcpy(h_tok_ids_, tokens, (size_t) n * sizeof(int32_t));
+        ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+           "token ids");
+        mark_hr_copy();
+        q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_,
+                        streams(), n, embed_scale(), st_);
+    } else {
 #endif
     if (pass_)   // a later card: the card before it left the rows
         std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
@@ -37580,7 +37632,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // Callers like keep(), burst_keep(), and eval(..., want_logits=false) invoke draft_rows() -> draft_input()
     // immediately after run() without sync_st(); record ev_hr_ so the next host write to h_r_ waits for this copy.
     mark_hr_copy();
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+                                  !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
     }
 #endif
     carry_in(pos_ - pass_at_, n);
@@ -39082,6 +39135,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
             ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
                "token ids");
+            mark_hr_copy();
 #if defined(STRATA_GPU_METAL)
         }
 #endif
@@ -39769,6 +39823,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
             ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
                "token ids");
+            mark_hr_copy();
 #if defined(STRATA_GPU_METAL)
         }
 #endif

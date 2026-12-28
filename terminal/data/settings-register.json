@@ -47120,7 +47120,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in alignment of prompt-cache checkpoint interval to engine max_rows (when --prompt-cache-every is not explicit) plus Chunk-0 dense/QSA FlashAttention split for non-NVFP4 KV; default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in alignment of prompt-cache checkpoint interval to engine max_rows (when --prompt-cache-every is not explicit) plus Chunk-0 dense/QSA FlashAttention split for non-NVFP4 KV; default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE and CUDA verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; OFF on other tiers and backends. Set =0 (or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0) to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50394,7 +50394,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "CUDA GR prefill fast paths (skip unused Q8_1 quantization and vec4 gr_norm for n_embd==2048). Default ON on verified sm120-8g-wddm-32g and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA GR prefill fast paths (skip unused Q8_1 quantization and vec4 gr_norm for n_embd==2048). Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53543,7 +53543,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "CUDA fused HC/GR RMSNorm -> direct q8_planes activation quantization and unmerged hc_*.down repack. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA fused HC/GR RMSNorm -> direct q8_planes activation quantization and unmerged hc_*.down repack. Default ON on verified sm120-8g-wddm-32g and sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56491,7 +56491,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly",
-   "note": "Blackwell sm_120 TMA BK=64 q8_planes INT8 Tensor Core GEMM. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Blackwell sm_120 TMA BK=64 q8_planes INT8 Tensor Core GEMM. Default ON on verified sm120-8g-wddm-32g and sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56564,7 +56564,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "poly",
-   "note": "Fused 2-pass NVFP4 QSA attention kernel on CUDA. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Fused 2-pass NVFP4 QSA attention kernel on CUDA. Default ON on verified sm120-8g-wddm-32g and sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56597,7 +56597,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "1: 2-query paired Q8_0 QSA prompt attention kernel on CUDA SM80+ (G==8, unbounded 4-warp streaming merge over sorted sel_ids; engine/src/poly/qwen4_qsa_tc.cu). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "1: 2-query paired Q8_0 QSA prompt attention kernel on CUDA SM80+ (G==8, unbounded 4-warp streaming merge over sorted sel_ids; engine/src/poly/qwen4_qsa_tc.cu). Default ON on verified sm120-8g-wddm-32g and sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58250,7 +58250,7 @@
    "last_date": "2026-11-23",
    "status": "rollback",
    "owner": "poly",
-   "note": "[reviewed] HIP builds: at load, one small product of halves into floats and one of floats, so hipBLASLt loads those kernels before the first prompt (4 s on Windows, RX 9070 XT); on unless =0 (engine/src/poly/kernels.cu:3432, docs/AMD_HIP.md:524)",
+   "note": "[reviewed] HIP builds: at load, one small product of halves into floats and one of floats, so hipBLASLt loads those kernels before the first prompt (4 s on Windows, RX 9070 XT); on unless =0 (engine/src/poly/kernels.cu:3432, docs/AMD_HIP.md:524). CUDA sm120-96g-linux autotune tiers: also controls the startup cuBLAS BF16 Tensor Core warmup in blas_create() (on unless =0).",
    "retire_after": "",
    "retired_in": ""
   },

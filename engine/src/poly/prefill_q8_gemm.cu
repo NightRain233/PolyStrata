@@ -1484,14 +1484,9 @@ bool opt_in_smem_once(int dev, std::atomic<int8_t> (&state)[64], Fn kernel, int 
     return true;
 }
 
-bool pick_use_128(int64_t ntok, int tiles_128, int sm_count, int max_smem_optin, int need_smem_128) noexcept {
-    if (max_smem_optin < need_smem_128) return false;
-    const TileHint hint = tile_hint();
-    if (hint == TileHint::Tile64) return false;
-    if (hint == TileHint::Tile128) return true;
-    const int tok_128 = static_cast<int>((ntok + 127) / 128);
-    // 128x128 runs 1 CTA/SM (512 threads, 2x activation reuse); engage when grid fills >= 4 waves on this GPU.
-    return (ntok >= 256 && tiles_128 >= 16 && tok_128 * tiles_128 >= 4 * sm_count);
+bool pick_use_128(int64_t ntok, int tiles_128, int sm_count, int max_smem_optin, int need_smem_128,
+                  bool bk64_tma_ready = false) noexcept {
+    return pick_use_128_policy(ntok, tiles_128, sm_count, max_smem_optin, need_smem_128, tile_hint(), bk64_tma_ready);
 }
 
 }  // namespace
@@ -1669,10 +1664,16 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         tiles_128 += static_cast<int>((s.rows + 127) / 128);
     }
 
-    const bool use_128 = pick_use_128(rows, tiles_128, caps.sm_count, caps.max_smem_optin, cp_smem_bytes<128, 128, 0>());
+    const bool use_128 =
+        pick_use_128(rows, tiles_128, caps.sm_count, caps.max_smem_optin, cp_smem_bytes<128, 128, 0>(), false);
 
 #if defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
-    if (q8_tma_bk64_enabled() && use_128 && all_tma_ok && caps.max_smem_optin >= tma_bk64_smem_bytes<128, 128>()) {
+    const bool bk64_tma_ready =
+        q8_tma_bk64_enabled() && all_tma_ok && caps.max_smem_optin >= tma_bk64_smem_bytes<128, 128>();
+    const bool use_128_bk64 =
+        bk64_tma_ready &&
+        pick_use_128(rows, tiles_128, caps.sm_count, caps.max_smem_optin, tma_bk64_smem_bytes<128, 128>(), true);
+    if (use_128_bk64) {
         static std::atomic<int8_t> tma_bk64_done[64];
         int8_t ready = tma_bk64_done[dev].load(std::memory_order_acquire);
         if (ready == 0) {

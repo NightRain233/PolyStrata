@@ -100,7 +100,8 @@ inline bool is_cuda_sm89_24g_linux_early(const CudaHwTopo& t, bool split) noexce
 
 /// Early pre-allocation predicate for verified Linux 96 GiB Blackwell hardware (non-split, partial_cache_expected == false).
 /// Only early-load fields needed before `fill_expert_cache()` / `alloc()` finalize (`vmm_big_pool`, `mtp_bf16_to_q8`,
-/// and `cuda_kv_cow`) are enabled here so partial-cache models never receive 96G resident-only defaults.
+/// `cuda_kv_cow`, `gr_norm_q8_fused`, `align_cache_every`, and `default_prompt_batch`) are enabled here so partial-cache
+/// models never receive 96G resident-only defaults.
 inline bool is_cuda_sm120_96g_linux_early(const CudaHwTopo& t, bool split, bool partial_cache_expected) noexcept {
     return !t.is_windows && !t.is_wddm && !split && !partial_cache_expected &&
            t.sm_major == 12 && t.sm_minor == 0 &&
@@ -216,6 +217,9 @@ struct CudaTierDefaults {
     // Opt-in sm120-8g-wddm-16g low-RAM Bucket A boolean fields (bit 62)
     bool win_low_ram_policy = false;        // Active sm120-8g-wddm-16g low-RAM reclaim/budget policy
 
+    // Graduated sm120-96g-linux prefill Bucket A boolean fields (bit 63)
+    bool align_cache_every = false;         // STRATA_POLY_ALIGN_CACHE_EVERY (bit 63)
+
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -224,7 +228,21 @@ struct CudaTierDefaults {
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
+    int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
 };
+
+/// Pure policy resolver for CUDA prompt_batch auto-promotion.
+inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prompt_batch_explicit,
+                                                     bool dump, int max_context, int auto_pb,
+                                                     bool autotune_on) noexcept {
+    if (dump || prompt_batch_explicit || prompt_batch != 1024 || !autotune_on) {
+        return prompt_batch;
+    }
+    if (auto_pb > prompt_batch && max_context >= auto_pb) {
+        return auto_pb;
+    }
+    return prompt_batch;
+}
 
 // ---- Env parsing & rollback API ----
 
@@ -368,6 +386,13 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_qsa_shared_pfx = true;
         d.cuda_draft_rows_graph = true;
         d.bco_cold_prefix_split = true;
+        d.gr_norm_q8_fused = true;
+        d.cuda_gr_prefill_opt = true;
+        d.qsa_pair_q8 = true;
+        d.qsa_pair_nvfp4 = true;
+        d.q8_tma_bk64 = true;
+        d.align_cache_every = true;
+        d.default_prompt_batch = 4096;
         return d;
     }
 
@@ -474,6 +499,9 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.vmm_big_pool = true;
         d.mtp_bf16_to_q8 = allow_early_mtp_q8;
         d.cuda_kv_cow = true;
+        d.gr_norm_q8_fused = true;
+        d.align_cache_every = true;
+        d.default_prompt_batch = 4096;
         return d;
     }
 
@@ -909,6 +937,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.qsa_gather_epoch_reuse != base.qsa_gather_epoch_reuse) ++n;
     if (d.cuda_pinned_park != base.cuda_pinned_park) ++n;
     if (d.win_low_ram_policy != base.win_low_ram_policy) ++n;
+    if (d.align_cache_every != base.align_cache_every) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -916,6 +945,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.partial_writing_chunk != base.partial_writing_chunk) ++n;
     if (d.cuda_pinned_park_mib != base.cuda_pinned_park_mib) ++n;
     if (d.win_pvm_stage != base.win_pvm_stage) ++n;
+    if (d.default_prompt_batch != base.default_prompt_batch) ++n;
     return n;
 }
 
@@ -989,6 +1019,7 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     if (d.qsa_gather_epoch_reuse) f |= (uint64_t(1) << 60);
     if (d.cuda_pinned_park) f |= (uint64_t(1) << 61);
     if (d.win_low_ram_policy) f |= (uint64_t(1) << 62);
+    if (d.align_cache_every) f |= (uint64_t(1) << 63);
     return f;
 }
 
@@ -1055,6 +1086,7 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.qsa_gather_epoch_reuse = (f & (uint64_t(1) << 60)) != 0;
     d.cuda_pinned_park = (f & (uint64_t(1) << 61)) != 0;
     d.win_low_ram_policy = (f & (uint64_t(1) << 62)) != 0;
+    d.align_cache_every = (f & (uint64_t(1) << 63)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -1083,6 +1115,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> partial_writing_chunk{0};
     std::atomic<int32_t> cuda_pinned_park_mib{0};
     std::atomic<int32_t> win_pvm_stage{0};
+    std::atomic<int32_t> default_prompt_batch{0};
 };
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
@@ -1121,6 +1154,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.partial_writing_chunk.store(static_cast<int32_t>(d.partial_writing_chunk), std::memory_order_relaxed);
     st.cuda_pinned_park_mib.store(static_cast<int32_t>(d.cuda_pinned_park_mib), std::memory_order_relaxed);
     st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
+    st.default_prompt_batch.store(static_cast<int32_t>(d.default_prompt_batch), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -1142,6 +1176,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t pwc = st.partial_writing_chunk.load(std::memory_order_relaxed);
         const int32_t cppm = st.cuda_pinned_park_mib.load(std::memory_order_relaxed);
         const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
+        const int32_t dpb = st.default_prompt_batch.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
@@ -1158,6 +1193,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.partial_writing_chunk = static_cast<int>(pwc);
             d.cuda_pinned_park_mib = static_cast<int>(cppm);
             d.win_pvm_stage = static_cast<int>(wps);
+            d.default_prompt_batch = static_cast<int>(dpb);
             return d;
         }
     }

@@ -4877,13 +4877,25 @@ void* blas_create(void* stream) {
         const float* f = (const float*) a;
         cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m, m, m, &one, f, m, f + m * m, m, &zero, c, m);
     }
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    // Warm up cuBLAS BF16 Tensor Core kernels during load strictly on verified sm120-96g-linux autotune tiers
+    // (active_cuda_tier_defaults().default_prompt_batch >= 4096 is 0 on all other tiers and when STRATA_CUDA_AUTOTUNE=0,
+    // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp).
+    if (const char* v = std::getenv("STRATA_POLY_WARMUP"); !(v && v[0] == '0') &&
+        cuda_detail::active_cuda_tier_defaults().default_prompt_batch >= 4096) {
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) {
+            cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16BF, n, a + n * n, CUDA_R_16BF, n,
+                         &zero, (float*) (a + 2 * n * n), CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+    }
 #endif
     cudaStreamSynchronize(cs(stream));
-#if defined(STRATA_USE_HIP)
-    // hipBLAS on Windows can leave a stale error behind a product that worked (prefill/gemm.cu): nothing reads these
-    // products, so whatever they leave must not reach the next launch's check
+    // Warmup probes are best-effort; clear any sticky error so nothing leaks to the next launch's check.
     (void) cudaGetLastError();
-#endif
     cudaFree(p);
     return h;
 }

@@ -160,6 +160,11 @@ bool q4_align_cache_every_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_ALIGN_CACHE_EVERY");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().align_cache_every;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static const int env = cuda_detail::parse_optional_bool_env("STRATA_POLY_ALIGN_CACHE_EVERY");
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().align_cache_every;
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_ALIGN_CACHE_EVERY");
@@ -23680,9 +23685,30 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
 
 void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal) {
     const size_t e = (size_t) n_embd_;
-#if defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL)
+    (void) synced_metal;
+#endif
     bool used_gpu_embed = false;
-    if (d_tok_embd_ && d_tok_ids_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (mega_graph_ && d_tok_embd_ && d_tok_one_ && h_tok_one_ && n == 1 && !image_at(row)
+#if defined(STRATA_POLY_HAS_KV_COW)
+        && seq_kv_cow_pfx_len(bound_) == 0
+#endif
+    ) {
+        if (tokens[0] < 0 || tokens[0] >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+        *h_tok_one_ = tokens[0];
+        ck(cudaMemcpyAsync(d_tok_one_, h_tok_one_, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "mega tok_one");
+        DmtpDrafter::gather_embed_rows(d_tok_embd_, tok_type_, n_vocab_, d_tok_one_, 1, n_embd_, cur_, st_);
+        used_gpu_embed = true;
+    }
+#endif
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+                                  !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
+    if (!used_gpu_embed && d_tok_embd_ && d_tok_ids_
+#if !defined(STRATA_GPU_METAL)
+        && h_tok_ids_ && n <= tok_ids_cap_ && q4_embed_gather_supported(tok_type_, n_embd_)
+#endif
+    ) {
         bool ok = true;
         for (int t = 0; t < n; ++t) {
             if (image_at(row + t)) {
@@ -23693,8 +23719,12 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
                 throw std::runtime_error("a token id is outside the vocabulary");
         }
         if (ok) {
+#if defined(STRATA_GPU_METAL)
             int32_t* direct_tid =
                 (synced_metal && n < kStageRows) ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
+#else
+            int32_t* direct_tid = nullptr;
+#endif
             if (direct_tid) {
                 std::memcpy(direct_tid, tokens, (size_t) n * sizeof(int32_t));
             } else {
@@ -23717,56 +23747,43 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
             used_gpu_embed = true;
         }
     }
+#endif
     if (!used_gpu_embed) {
-    float* direct_cur = (synced_metal && n < kStageRows) ? static_cast<float*>(gpu::host_view(cur_)) : nullptr;
-#else
-    (void) synced_metal;
-    float* direct_cur = nullptr;
-#endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (mega_graph_ && d_tok_embd_ && d_tok_one_ && h_tok_one_ && n == 1 && !image_at(row)
-#if defined(STRATA_POLY_HAS_KV_COW)
-        && seq_kv_cow_pfx_len(bound_) == 0
-#endif
-    ) {
-        if (tokens[0] < 0 || tokens[0] >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
-        *h_tok_one_ = tokens[0];
-        ck(cudaMemcpyAsync(d_tok_one_, h_tok_one_, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "mega tok_one");
-        DmtpDrafter::gather_embed_rows(d_tok_embd_, tok_type_, n_vocab_, d_tok_one_, 1, n_embd_, cur_, st_);
-    } else
-#endif
-    if (direct_cur) {
-        for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
-    } else {
-        if (!ev_hr_) {
-            cudaEvent_t ev = nullptr;
-            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-            ev_hr_ = ev;
-        } else {
-            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
-        }
-        const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
-        if (ev_hr_alt_ && (size_t) n > half_hr_rows) {
-            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
-        }
-        const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
-        if (n >= 64 && workers_) {
-            check_image_rows(row, n);
-            for (int t = 0; t < n; ++t)
-                if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(row + t))
-                    throw std::runtime_error("a token id is outside the vocabulary");
-            workers_->run(n, one);
-        } else {
-            for (int t = 0; t < n; ++t) one(t);
-        }
-        if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
-        else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
-        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
-        if ((size_t) n > half_hr_rows) hr_slot_ = 0;
-    }
 #if defined(STRATA_GPU_METAL)
-    }
+        float* direct_cur = (synced_metal && n < kStageRows) ? static_cast<float*>(gpu::host_view(cur_)) : nullptr;
+#else
+        float* direct_cur = nullptr;
 #endif
+        if (direct_cur) {
+            for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
+        } else {
+            if (!ev_hr_) {
+                cudaEvent_t ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                ev_hr_ = ev;
+            } else {
+                ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+            }
+            const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
+            if (ev_hr_alt_ && (size_t) n > half_hr_rows) {
+                ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
+            }
+            const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
+            if (n >= 64 && workers_) {
+                check_image_rows(row, n);
+                for (int t = 0; t < n; ++t)
+                    if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(row + t))
+                        throw std::runtime_error("a token id is outside the vocabulary");
+                workers_->run(n, one);
+            } else {
+                for (int t = 0; t < n; ++t) one(t);
+            }
+            if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
+            else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+            ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+            if ((size_t) n > half_hr_rows) hr_slot_ = 0;
+        }
+    }
 
     // gr_xn_ is sized >= max(buf_rows_, 2) * hc_dim_, holding n * hc_ rows of 2*n_embd_ floats when n <= max(1, buf_rows_/2).
     // lin() enters the prompt MMQ path whenever rows >= kStageRows, which requires prompt/work buffers not to be lent
