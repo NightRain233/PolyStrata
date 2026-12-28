@@ -24,7 +24,7 @@ inline constexpr int kBf16TcDecodeMinOutSum = 1024;
 inline constexpr int kBf16TcR128MaxRows = 128;
 inline constexpr int kBf16TcR128MinRows = 8;
 inline constexpr int kBf16TcR128MinK = 128;
-inline constexpr int kBf16TcR128NarrowMinRows = 16;
+inline constexpr int kBf16TcR128NarrowMinRows = 32;
 inline constexpr int kBf16TcR128NarrowMinOutSum = 16;
 /// Caller-owned per-stream FP32 Split-K scratch size (4 MiB: SPLIT_K <= 8, rows <= 128, n_out1 + n_out2 <= 1024).
 inline constexpr size_t kBf16TcR128ScratchFloats = size_t(8) * 128u * 1024u;
@@ -59,7 +59,7 @@ inline bool cuda_bf16_tc_decode_fit(const void* w1, const void* w2, const float*
 }
 
 /// Shape, nullability, and 16-byte alignment check for opt-in R<=128 + deterministic Split-K BF16 TC decode
-/// (covers both wide n_out1+n_out2 >= 1024 at rows=8..128 and narrow n_out1+n_out2 >= 16 at rows=16..128).
+/// (covers both wide n_out1+n_out2 >= 1024 at rows=8..128 and narrow n_out1+n_out2 >= 16 at rows=32..128).
 inline bool cuda_bf16_tc_r128_fit(const void* w1, const void* w2, const float* x,
                                   int n_in, int n_out1, int n_out2, int rows) noexcept {
     if (rows < kBf16TcR128MinRows || rows > kBf16TcR128MaxRows) return false;

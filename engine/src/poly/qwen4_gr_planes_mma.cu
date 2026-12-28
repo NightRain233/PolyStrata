@@ -4,6 +4,7 @@
 // Zero register spills, PDL-compatible, and CUDA-Graph capturable.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_hw_topo.hpp"
+#include "cuda_sm120_decode_opt_policy.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 
 #include "prefill_q8_gemm.hpp"
@@ -744,8 +745,10 @@ bool q4_gr_planes_up_gate_mean_q8(const void* w_planes, const void* lo_xq, const
         return false;
     }
 
-    const int tier = up_tier_for_rows(rows);
-    if (!ensure_up_smem(dev, tier)) return false;
+    const bool use_low_cta_occ_up =
+        cuda_low_cta_occ_enabled() && rows > 8 && rows <= 16 && ensure_up_smem(dev, 0);
+    const int tier = use_low_cta_occ_up ? 0 : up_tier_for_rows(rows);
+    if (!use_low_cta_occ_up && !ensure_up_smem(dev, tier)) return false;
 
     const int8_t* w_codes = static_cast<const int8_t*>(w_planes);
     const __half* w_scales = reinterpret_cast<const __half*>(
@@ -754,7 +757,11 @@ bool q4_gr_planes_up_gate_mean_q8(const void* w_planes, const void* lo_xq, const
     Q81B* mix_q = static_cast<Q81B*>(mixed_xq);
     const unsigned grid_x = static_cast<unsigned>(n_embd >> 5);
 
-    if (tier == 0) {
+    if (use_low_cta_occ_up) {
+        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<1>, dim3(grid_x, 2u), dim3(256),
+                   static_cast<size_t>(kUpSmemBytes<1>()), cs(stream),
+                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
+    } else if (tier == 0) {
         launch_pdl(q4_gr_up_q8p_32row_q8_kernel<1>, dim3(grid_x, 1u), dim3(256),
                    static_cast<size_t>(kUpSmemBytes<1>()), cs(stream),
                    w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);

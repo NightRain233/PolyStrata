@@ -63,12 +63,14 @@
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "canon_wkey.hpp"
+#include "cuda_sm120_decode_opt_policy.hpp"
 #include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
 #include "dense_tc_note_policy.hpp"
 #include "hc_fp8.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "moe_iq3s_tc.hpp"
+#include "qsa_topk_split_cuda.hpp"
 #endif
 #include "moe_mxfp8.hpp"
 #include "pinned_upload.hpp"
@@ -2321,6 +2323,10 @@ Engine::~Engine() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         poly_moe_hybrid_tc_release(st_);
         moe_nvfp4_sm120_release(st_);
+        prefill_q8::release_shexp_splitk(st_);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        q4_qsa_topk_split_release(st_);
+#endif
 #endif
         cudaStreamDestroy(cs(st_));
     }
@@ -21547,8 +21553,13 @@ void Engine::alloc() {
     // Note: cuda_indirect_graph_enabled() settles after fill_expert_cache() (post-alloc), so allocate the
     // per-slot state-sized rollback pool here only for indirect-capable architectures/modes and gate live
     // pointer swaps on supports_step_indirect_meta() && cuda_indirect_graph_enabled() at step_with()/keep_step().
+    const bool cuda_chain_mtp_eligible =
+        step_ro_verify_supported() && use_batch_mtp && !block_guess_ && opt_.draft_model.empty() &&
+        !opt_.basinkv && !(opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context) && !next_ && !split_ && !pass_;
     if (poly::cuda_gdn_zero_copy_snap_enabled() && snap_dtype_ == SnapDtype::kF32 && !split_ && !next_ && !opt_.dump &&
-        step_snap_slots_ > 0 && rec_dev_n_ > 0 && supports_step_indirect_meta()) {
+        step_snap_slots_ > 0 && rec_dev_n_ > 0 && supports_step_indirect_meta() &&
+        (!cuda_chain_mtp_eligible ||
+         poly::cuda_gdn_zero_copy_snap_needed(cuda_batch_mtp_cfg_, opt_.batch, rows_))) {
         step_snap_zero_copy_ = true;
     }
 #endif
@@ -29007,23 +29018,40 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     }
     const int32_t* const mmvq_ids = rings_metal ? d_bell_ids_ : d_ids_;
 #else
+    bool defer_nvfp4_route = false;
+    CardRouteParams fused_nvfp4_rp{};
+    (void) fused_nvfp4_rp;
     if (!pre_rung) {
         if (L.card == 0) {
             flush_hip_sh_side();
             return false;
         }
-        bool routed = false;
-        if (kernels::native_mmvq_ids_supported((int) L.gu_type) &&
-            kernels::native_mmvq_ids_supported((int) L.u_type) &&
-            kernels::native_mmvq_ids_supported((int) L.d_type)) {
-            routed = route_card(il, n, d_ids_, d_wts_);
+        const bool card_types_ok = kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                   kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                   kernels::native_mmvq_ids_supported((int) L.d_type);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if (card_types_ok && poly::cuda_moe_nvfp4_fused_aux_enabled() &&
+            !bell_ && all_cached() && !L.mxfp8_slots && !L.mixed() && !(situ_beta_ > 0.f) && !gelu_ &&
+            opt_.tail_skip == 0 && moe_nvfp4_sm120_enabled() &&
+            moe_nvfp4_sm120_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, n, n_used_, st_) &&
+            n >= 6 && n <= 32 && n_expert_ <= 256 && n_used_ <= 16 && n_embd_ <= 4096 && rl_ != nullptr &&
+            card_route_params(il, n, fused_nvfp4_rp)) {
+            defer_nvfp4_route = true;
+            L.card = 1;
         }
-        if (!routed) {
-            L.card = 0;
-            flush_hip_sh_side();
-            return false;
+#endif
+        if (!defer_nvfp4_route) {
+            bool routed = false;
+            if (card_types_ok) {
+                routed = route_card(il, n, d_ids_, d_wts_);
+            }
+            if (!routed) {
+                L.card = 0;
+                flush_hip_sh_side();
+                return false;
+            }
+            L.card = 1;
         }
-        L.card = 1;
     }
     const bool rings = bell_ && n >= 1;
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
@@ -29171,11 +29199,32 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         na.n_used = n_used_;
         na.n_embd = n_embd_;
         na.n_ff = n_ff_exp_;
+        if (defer_nvfp4_route) {
+            na.router_logits = rl_;
+            na.route_ids = d_ids_;
+            na.wts = d_wts_;
+            na.route_gate = fused_nvfp4_rp.gate;
+            na.route_in_scale = fused_nvfp4_rp.in_scale;
+            na.route_bias = fused_nvfp4_rp.bias;
+            na.route_escale = fused_nvfp4_rp.escale;
+            na.route_norm = fused_nvfp4_rp.norm;
+            na.route_w_scale = fused_nvfp4_rp.w_scale;
+            na.route_bias_from_rank = fused_nvfp4_rp.bias_from_rank;
+        }
         if (moe_nvfp4_sm120_run(na, st_)) {
+            defer_nvfp4_route = false;
             moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
             if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
             fused_done = true;
         }
+    }
+    if (defer_nvfp4_route) {
+        if (!route_card(il, n, d_ids_, d_wts_)) {
+            L.card = 0;
+            flush_hip_sh_side();
+            return false;
+        }
+        defer_nvfp4_route = false;
     }
     if (!fused_done && poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
         poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
@@ -42168,7 +42217,9 @@ void Engine::keep_step_batch(const int* kept) {
 // tokens[i] at rows[i].pos, with step_h_'s row i (the model's output for the token before it), and keeps its rows
 // in its own sequence's caches (the architecture's step() rows, rows_of_).  With `out` the rows go through the
 // rest of the block too and out[i] gets row i's guess.  The card is left working.
-void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out, float* out_h) {
+void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out, float* out_h,
+                           bool need_prob) {
+    (void) need_prob;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
@@ -42379,7 +42430,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
             ck(cudaMemcpyAsync(step_h_ + r * dh, hn_, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "draft");
         }
-        draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_);
+        draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_, nullptr, /*need_prob=*/false);
         const int pred_written = std::max(async_rank_last_written_, n + (int) rows.size());
         const bool draft_moe = draft_has_moe();
         const bool folded_use = draft_moe ? queue_fold_use() : false;
@@ -42461,6 +42512,23 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
         if (pos_ + 2 > opt_.max_context || draft_pos_ < pos_ || image_at(pos_)) continue;
         active.push_back({i, seqs[i], pos_, tokens[i], 1.0f, -1});
     }
+    if (max_depth >= 2 && eff_min_prob <= 0.0f && !active.empty()) {
+        std::vector<int> a_idx(active.size());
+        std::vector<int> a_seqs(active.size());
+        std::vector<int64_t> a_pos0(active.size());
+        std::vector<int32_t> a_toks(active.size());
+        for (size_t r = 0; r < active.size(); ++r) {
+            a_idx[r] = active[r].idx;
+            a_seqs[r] = active[r].seq;
+            a_pos0[r] = active[r].pos0;
+            a_toks[r] = active[r].cur_tok;
+        }
+        if (try_draft_many_chain_graph(a_idx.data(), a_seqs.data(), a_pos0.data(), a_toks.data(),
+                                       (int) active.size(), max_depth, out_drafts_flat, out_n_drafts, stride)) {
+            hold(home);
+            return;
+        }
+    }
     std::vector<Row> rows;
     std::vector<int32_t> toks;
     std::vector<ActiveSeq> cur;
@@ -42539,7 +42607,8 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
         }
 #endif
         float* const out_h = (j + 1 < max_depth) ? step_chain_h_ : nullptr;
-        draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_, out_h);
+        draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_, out_h,
+                      /*need_prob=*/eff_min_prob > 0.0f);
         sync_st("draft_chain");
         next_active.clear();
         next_active.reserve(cur.size());

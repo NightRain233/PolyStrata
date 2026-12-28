@@ -5,8 +5,10 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
 #include "cuda_hw_topo.hpp"
+#include "cuda_sm120_decode_opt_policy.hpp"
 #include "moe_grouped.hpp"
 #include "qsa_idx_f16_helpers.cuh"
+#include "qsa_topk_split_cuda.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 #include "qwen4_kernels.hpp"
 #if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
@@ -13423,6 +13425,11 @@ void q4_qsa_topk_seg(const float* score, int score_stride, int32_t* sel_ids, int
     if (rows > kQsaSegMaxRows || !at)
         throw std::invalid_argument("q4_qsa_topk_seg: invalid rows or null at");
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (cuda_qsa_topk_split_enabled() &&
+        q4_qsa_topk_seg_split(score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, at, rows,
+                              stream)) {
+        return;
+    }
     if (qsa_topk_v2_enabled() &&
         q4_qsa_topk_seg_v2(score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, at, rows, stream)) {
         return;
@@ -14444,6 +14451,10 @@ q4_gdn_state_reg_segs_ro_indirect_kernel(const float* qkv, const float* decay,
     }
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#include "gdn_ro_indirect_cuda.cuh"
+#endif
+
 __global__ void __launch_bounds__(256)
 q4_ple_conv_res_seqs_indirect_kernel(const float* __restrict__ conv_in, const float* __restrict__ gated,
                                      const float* __restrict__ w_conv,
@@ -14591,14 +14602,15 @@ void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* be
                                           float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                           const float* dt, const float* a, const float* o_norm,
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream, bool state_bf16) {
+                                          float eps, void* stream, bool state_bf16, int max_segs) {
     if (total_rows <= 0) return;
     if (s_dim != 128 || total_rows > Q4StepIndirectMeta::kMaxRows || !d_meta)
         throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro_indirect: requires s_dim == 128, rows <= 256, non-null d_meta");
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
+    const int grid_y = (max_segs > 0 && max_segs < total_rows) ? max_segs : total_rows;
 
-    launch_pdl(q4_gdn_conv_l2_gates_segs_ro_indirect_kernel, dim3(conv_heads + 1, total_rows), dim3(s_dim), 0, cs(stream),
+    launch_pdl(q4_gdn_conv_l2_gates_segs_ro_indirect_kernel, dim3(conv_heads + 1, grid_y), dim3(s_dim), 0, cs(stream),
                qkv_gate, beta_alpha, conv_w, d_meta, past_off, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a,
                s_dim, k_heads, v_heads, eps);
     launched("q4_gdn_conv_l2_gates_segs_ro_indirect");
@@ -14607,11 +14619,22 @@ void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* be
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
     if (state_bf16) {
-        launch_pdl(q4_gdn_state_reg_segs_ro_indirect_kernel<4, true>, dim3(blocks, total_rows), dim3(threads), 0, cs(stream),
+        launch_pdl(q4_gdn_state_reg_segs_ro_indirect_kernel<4, true>, dim3(blocks, grid_y), dim3(threads), 0, cs(stream),
                    ro_qkv, ro_alpha, ro_beta, d_meta, state_off, out, s_dim, v_heads, k_heads);
     } else {
-        launch_pdl(q4_gdn_state_reg_segs_ro_indirect_kernel<4, false>, dim3(blocks, total_rows), dim3(threads), 0, cs(stream),
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (cuda_low_cta_occ_enabled()) {
+            const int blocks_f4 = v_heads * (s_dim / 8);
+            launch_pdl(q4_gdn_state_reg_segs_ro_indirect_f4_kernel<8>, dim3(blocks_f4, grid_y), dim3(256), 0, cs(stream),
+                       ro_qkv, ro_alpha, ro_beta, d_meta, state_off, out, s_dim, v_heads, k_heads);
+        } else {
+            launch_pdl(q4_gdn_state_reg_segs_ro_indirect_kernel<4, false>, dim3(blocks, grid_y), dim3(threads), 0, cs(stream),
+                       ro_qkv, ro_alpha, ro_beta, d_meta, state_off, out, s_dim, v_heads, k_heads);
+        }
+#else
+        launch_pdl(q4_gdn_state_reg_segs_ro_indirect_kernel<4, false>, dim3(blocks, grid_y), dim3(threads), 0, cs(stream),
                    ro_qkv, ro_alpha, ro_beta, d_meta, state_off, out, s_dim, v_heads, k_heads);
+#endif
     }
     launched("q4_gdn_state_reg_segs_ro_indirect");
 
@@ -17059,7 +17082,29 @@ __global__ void q4_embed_gather_kernel(const uint8_t* __restrict__ tok_embd, uin
     }
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+__global__ void __launch_bounds__(256)
+q4_extract_likeliest_tokens_kernel(const Likeliest* in, int32_t* out_tok, int n) {
+    pdl_trigger();
+    pdl_wait();
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i < n) out_tok[i] = in[i].token;
+}
+#endif
+
 }  // namespace
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+void q4_extract_likeliest_tokens(const Likeliest* in, int32_t* out_tok, int n, void* stream) {
+    if (n <= 0) return;
+    if (!in || !out_tok)
+        throw std::invalid_argument("q4_extract_likeliest_tokens: null input or output pointer");
+    const unsigned threads = (n <= 32) ? 32u : (n <= 256 ? (unsigned) ((n + 31) & ~31) : 256u);
+    launch_pdl(q4_extract_likeliest_tokens_kernel, dim3(grid_div(n, (int) threads)), dim3(threads), 0, cs(stream),
+               in, out_tok, n);
+    launched("q4_extract_likeliest_tokens");
+}
+#endif
 
 bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept {
     if (n_embd <= 0) return false;

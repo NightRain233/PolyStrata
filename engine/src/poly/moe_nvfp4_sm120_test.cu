@@ -5,6 +5,7 @@
 #include "moe_nvfp4_sm120.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
+#include "strata/poly/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -1040,6 +1041,142 @@ int main() {
             const std::string lbl = "nexp600_fallback_grp_R" + std::to_string(R);
             all_ok &= f.verify_case(lbl.c_str(), R, ids, true, 7.0f, R == 8, 64, st);
         }
+        f.destroy();
+    }
+
+    // 6. W2-1 Fused route<8> + wide grouper + 1-pass x2_quant: 0-ULP parity vs route_rows + moe_nvfp4_sm120_run
+    {
+        TestFixture f;
+        f.init(/*exp=*/128, /*phys=*/16, /*embd=*/2048, /*ff=*/512, /*max_r=*/32, /*used=*/8, 0xF05EDULL);
+        moe_nvfp4_sm120_prepare(32, 256, 2048, 512, st);
+
+        float* d_logits = nullptr;
+        float* d_bias = nullptr;
+        int32_t *d_ids_ref = nullptr, *d_ids_fus = nullptr;
+        float *d_wts_ref = nullptr, *d_wts_fus = nullptr;
+        float *d_out_ref = nullptr, *d_out_fus = nullptr;
+        CK(cudaMalloc(&d_logits, 32u * 128u * sizeof(float)));
+        CK(cudaMalloc(&d_bias, 128u * sizeof(float)));
+        CK(cudaMalloc(&d_ids_ref, 32u * 8u * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ids_fus, 32u * 8u * sizeof(int32_t)));
+        CK(cudaMalloc(&d_wts_ref, 32u * 8u * sizeof(float)));
+        CK(cudaMalloc(&d_wts_fus, 32u * 8u * sizeof(float)));
+        CK(cudaMalloc(&d_out_ref, 32u * 8u * 2048u * sizeof(float)));
+        CK(cudaMalloc(&d_out_fus, 32u * 8u * 2048u * sizeof(float)));
+
+        std::mt19937 rng(20261228u);
+        std::normal_distribution<float> nd(0.0f, 2.5f);
+        std::vector<float> h_bias(128u);
+        for (float& b : h_bias) b = nd(rng) * 0.25f;
+        CK(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        struct RouteCfg {
+            const char* name;
+            int gate;
+            bool use_bias;
+            bool norm;
+            float w_scale;
+            int bias_from_rank;
+            bool inject_nan;
+        };
+        const RouteCfg cfgs[] = {
+            {"softmax",       0, false, true,  0.0f, 0, false},
+            {"sigmoid_bias",  1, true,  true,  1.25f, 0, false},
+            {"logit_add_rk2", 4, true,  true,  0.0f, 2, false},
+            {"hostile_nan",   0, false, true,  0.0f, 0, true},
+        };
+
+        bool fused_ok = true;
+        for (const RouteCfg& rc : cfgs) {
+            for (int R : {6, 8, 16, 32}) {
+                std::vector<float> h_lg((size_t) R * 128u);
+                for (float& v : h_lg) v = nd(rng);
+                if (rc.inject_nan) {
+                    // Row 1: all NaN; Row 2: mix of -inf and NaN; Row 3: exact tie across 8 experts.
+                    for (int e = 0; e < 128; ++e) h_lg[1 * 128 + e] = std::numeric_limits<float>::quiet_NaN();
+                    for (int e = 0; e < 128; ++e)
+                        h_lg[2 * 128 + e] = (e & 1) ? -std::numeric_limits<float>::infinity()
+                                                    : std::numeric_limits<float>::quiet_NaN();
+                    for (int e = 0; e < 16; ++e) h_lg[3 * 128 + e] = 4.5f;
+                }
+                CK(cudaMemcpyAsync(d_logits, h_lg.data(), h_lg.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                const int rr = R * 8;
+                CK(cudaMemsetAsync(d_out_ref, 0, (size_t) rr * 2048u * sizeof(float), st));
+                CK(cudaMemsetAsync(d_out_fus, 0, (size_t) rr * 2048u * sizeof(float), st));
+
+                // Reference: separate route_rows + moe_nvfp4_sm120_run
+                route_rows(d_logits, 128, 8, R, rc.gate, 1.0f, rc.use_bias ? d_bias : nullptr, nullptr, rc.norm,
+                           rc.w_scale, d_ids_ref, d_wts_ref, st, 0, 0.0f, 2, false, nullptr, rc.bias_from_rank);
+                MoeNvfp4Sm120Args ref_a = f.make_args(R, true, 7.0f);
+                ref_a.ids = d_ids_ref;
+                ref_a.out = d_out_ref;
+                fused_ok &= moe_nvfp4_sm120_run(ref_a, st);
+
+                // Fused: single launch route<8> + group + x2_quant inside moe_nvfp4_sm120_run
+                MoeNvfp4Sm120Args fus_a = f.make_args(R, true, 7.0f);
+                fus_a.ids = d_ids_fus;
+                fus_a.out = d_out_fus;
+                fus_a.router_logits = d_logits;
+                fus_a.route_ids = d_ids_fus;
+                fus_a.wts = d_wts_fus;
+                fus_a.route_gate = rc.gate;
+                fus_a.route_in_scale = 1.0f;
+                fus_a.route_bias = rc.use_bias ? d_bias : nullptr;
+                fus_a.route_escale = nullptr;
+                fus_a.route_norm = rc.norm;
+                fus_a.route_w_scale = rc.w_scale;
+                fus_a.route_bias_from_rank = rc.bias_from_rank;
+                fused_ok &= moe_nvfp4_sm120_run(fus_a, st);
+
+                std::vector<int32_t> ir(rr), ifu(rr);
+                std::vector<uint32_t> wr(rr), wfu(rr);
+                std::vector<uint32_t> orf((size_t) rr * 2048u), ofu((size_t) rr * 2048u);
+                CK(cudaMemcpyAsync(ir.data(), d_ids_ref, (size_t) rr * 4u, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(ifu.data(), d_ids_fus, (size_t) rr * 4u, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(wr.data(), d_wts_ref, (size_t) rr * 4u, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(wfu.data(), d_wts_fus, (size_t) rr * 4u, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(orf.data(), d_out_ref, orf.size() * 4u, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(ofu.data(), d_out_fus, ofu.size() * 4u, cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+
+                const bool eq_ids = (ir == ifu);
+                const bool eq_wts = (wr == wfu);
+                const bool eq_out = (orf == ofu);
+                bool eq_grp = true;
+                if (R == 16 && rc.gate == 0 && !rc.inject_nan) {
+                    CK(cudaMemsetAsync(d_out_fus, 0, (size_t) rr * 2048u * sizeof(float), st));
+                    cudaGraph_t g = nullptr;
+                    cudaGraphExec_t ge = nullptr;
+                    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                    fused_ok &= moe_nvfp4_sm120_run(fus_a, st);
+                    CK(cudaStreamEndCapture(st, &g));
+                    CK(cudaGraphInstantiate(&ge, g, 0));
+                    CK(cudaGraphDestroy(g));
+                    CK(cudaGraphLaunch(ge, st));
+                    std::vector<uint32_t> og((size_t) rr * 2048u);
+                    CK(cudaMemcpyAsync(og.data(), d_out_fus, og.size() * 4u, cudaMemcpyDeviceToHost, st));
+                    CK(cudaStreamSynchronize(st));
+                    CK(cudaGraphExecDestroy(ge));
+                    eq_grp = (og == orf);
+                }
+                if (!eq_ids || !eq_wts || !eq_out || !eq_grp) {
+                    std::fprintf(stderr, "  [FAUX] FAIL %-14s R=%2d ids=%d wts=%d out=%d grp=%d\n",
+                                 rc.name, R, (int) eq_ids, (int) eq_wts, (int) eq_out, (int) eq_grp);
+                    fused_ok = false;
+                }
+            }
+        }
+        std::printf("  [FAUX] W2-1 fused_route_aux (0-ULP ids/wts/out + graph) | %s\n", fused_ok ? "PASS" : "FAIL");
+        all_ok &= fused_ok;
+
+        CK(cudaFree(d_logits));
+        CK(cudaFree(d_bias));
+        CK(cudaFree(d_ids_ref));
+        CK(cudaFree(d_ids_fus));
+        CK(cudaFree(d_wts_ref));
+        CK(cudaFree(d_wts_fus));
+        CK(cudaFree(d_out_ref));
+        CK(cudaFree(d_out_fus));
         f.destroy();
     }
 

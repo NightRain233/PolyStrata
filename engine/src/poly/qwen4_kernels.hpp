@@ -1832,12 +1832,13 @@ void q4_gdn_decode_fused_seqs_indirect(const float* qkv_gate, const float* beta_
                                        float eps, void* stream, bool state_bf16 = false);
 
 /// Device-indirect read-only multi-sequence fused GDN verify (0-ULP identical math; never mutates past/state).
+/// Optional `max_segs` (> 0) caps static `grid.y` to the active sequence upper bound (avoiding wasted empty CTAs).
 void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                           const Q4StepIndirectMeta* d_meta, ptrdiff_t past_off, ptrdiff_t state_off,
                                           float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                           const float* dt, const float* a, const float* o_norm,
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream, bool state_bf16 = false);
+                                          float eps, void* stream, bool state_bf16 = false, int max_segs = 0);
 
 /// Device-indirect multi-sequence PLE dilated causal conv1d + SiLU + residual add (supports up to
 /// Q4StepIndirectMeta::kMaxSegs segments and optional FP32 snapshots via `d_meta`).
@@ -1874,6 +1875,9 @@ void q4_gather_step_h_ptrs(Q4PtrTable src_ptrs, float* dst, size_t dh, int n_row
 
 /// Single-launch bit-exact non-overlapping copy of `n_seqs` rows `tbl.src[i][0..dh)` -> `tbl.dst[i][0..dh)`.
 void q4_shift_hn_ptrs(Q4ShiftHnTable tbl, size_t dh, int n_seqs, void* stream);
+
+/// Tiny 1-CTA device-to-device extract of `in[i].token -> out_tok[i]` (i = 0..n-1) for 1-graph chained draft hops.
+void q4_extract_likeliest_tokens(const Likeliest* in, int32_t* out_tok, int n, void* stream);
 #endif
 #if !defined(STRATA_GPU_SYCL)
 /// True when `tok_type` and `n_embd` are supported by CUDA/HIP `q4_embed_gather`.

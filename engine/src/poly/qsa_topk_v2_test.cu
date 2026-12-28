@@ -2,6 +2,8 @@
 // for opt-in STRATA_POLY_QSA_TOPK_V2 (single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2).
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 #include "cuda_hw_topo.hpp"
+#include "cuda_sm120_decode_opt_policy.hpp"
+#include "qsa_topk_split_cuda.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -754,6 +756,200 @@ int parse_pos_int_arg(const char* arg, const char* name) {
     return (int) v;
 }
 
+void test_qsa_topk_split_parity(cudaStream_t stream) {
+    std::printf("=== Track 5c Multi-CTA Split-Radix Parity (0-bit diffs vs v2 + CUDA Graph) ===\n");
+    cuda_qsa_topk_split_override(1);
+    check(q4_qsa_topk_split_prepare(stream), "q4_qsa_topk_split_prepare");
+
+    struct SplitCase {
+        const char* name;
+        int rows;
+        std::vector<int> n_kvs;
+        int dist_mode;  // 0=random, 1=all-equal (eq_cnt > 4096 overflow), 2=nan/inf/-0.0, 3=ascending ties
+    };
+
+    std::vector<SplitCase> cases;
+    for (int r : {1, 4, 8, 16, 32}) {
+        cases.push_back({"rand_nv2048", r, std::vector<int>(r, 2048), 0});
+        cases.push_back({"rand_nv2051", r, std::vector<int>(r, 2051), 0});
+        cases.push_back({"rand_nv20000", r, std::vector<int>(r, 20000), 0});
+        if (r <= 16) cases.push_back({"rand_nv101753", r, std::vector<int>(r, 101753), 0});
+    }
+    cases.push_back({"small_0", 4, {0, 0, 0, 0}, 0});
+    cases.push_back({"small_1_15", 4, {1, 15, 2048, 2051}, 0});
+    cases.push_back({"mixed_8", 8, {0, 1, 15, 2048, 2051, 20000, 101753, 8195}, 0});
+    cases.push_back({"hostile_all_equal_ovf", 8, {20000, 20000, 101753, 2048, 0, 2051, 40000, 15}, 1});
+    cases.push_back({"hostile_nan_inf_neg0", 8, {20000, 2051, 2048, 101753, 15, 1, 0, 32771}, 2});
+    cases.push_back({"hostile_ties", 16, std::vector<int>(16, 20000), 3});
+
+    constexpr int kCap = 2052;
+    size_t max_sc_elems = 0;
+    for (const auto& c : cases) {
+        int max_nv = 0;
+        for (int n_kv : c.n_kvs) max_nv = std::max(max_nv, n_kv / kIdxBlock);
+        max_sc_elems = std::max(max_sc_elems, (size_t) c.rows * (size_t) std::max(1, max_nv));
+    }
+
+    float* d_sc = nullptr;
+    int32_t *d_ids_ref = nullptr, *d_ids_got = nullptr, *d_cnt_ref = nullptr, *d_cnt_got = nullptr;
+    long long* d_at = nullptr;
+    ck(cudaMalloc(&d_sc, max_sc_elems * sizeof(float)), "split sc");
+    ck(cudaMalloc(&d_ids_ref, (size_t) 32 * kCap * sizeof(int32_t)), "split ids ref");
+    ck(cudaMalloc(&d_ids_got, (size_t) 32 * kCap * sizeof(int32_t)), "split ids got");
+    ck(cudaMalloc(&d_cnt_ref, 32 * sizeof(int32_t)), "split cnt ref");
+    ck(cudaMalloc(&d_cnt_got, 32 * sizeof(int32_t)), "split cnt got");
+    ck(cudaMalloc(&d_at, 64 * sizeof(long long)), "split at");
+
+    // P0 #2 regression check: sel_cap must fit top_blocks * idx_block + (idx_block - 1) = top_blocks * 4 + 3
+    // (fail-closed on top_blocks * 4 and top_blocks * 4 + 2; succeeds on exact top_blocks * 4 + 3 with n_tail = 3).
+    {
+        const int tight_cap = kTopBlocks * kIdxBlock + (kIdxBlock - 1);  // 2051
+        const int n_kv_tail3 = 20003;                                     // nv=5000, n_tail=3 -> 2051 outputs
+        const int nv_tail3 = n_kv_tail3 / kIdxBlock;
+        std::vector<float> h_sc_t((size_t) 4 * (size_t) nv_tail3, 0.25f);
+        for (size_t i = 0; i < h_sc_t.size(); ++i) h_sc_t[i] = (float) ((i * 73u + 19u) % 997u) * 0.01f;
+        std::vector<long long> h_at_t = {n_kv_tail3 - 1, 0, n_kv_tail3 - 1, 0, n_kv_tail3 - 1, 0, n_kv_tail3 - 1, 0};
+        ck(cudaMemcpyAsync(d_sc, h_sc_t.data(), h_sc_t.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "t sc");
+        ck(cudaMemcpyAsync(d_at, h_at_t.data(), h_at_t.size() * sizeof(long long), cudaMemcpyHostToDevice, stream), "t at");
+        ck(cudaMemsetAsync(d_ids_got, 0x55, (size_t) 4 * (size_t) kCap * sizeof(int32_t), stream), "t ids");
+        check(!q4_qsa_topk_seg_split(d_sc, nv_tail3, d_ids_got, kTopBlocks * kIdxBlock, d_cnt_got,
+                                     kTopBlocks, kIdxBlock, d_at, 4, stream),
+              "split must fail-closed when sel_cap == top_blocks * 4");
+        check(!q4_qsa_topk_seg_split(d_sc, nv_tail3, d_ids_got, kTopBlocks * kIdxBlock + 2, d_cnt_got,
+                                     kTopBlocks, kIdxBlock, d_at, 4, stream),
+              "split must fail-closed when sel_cap == top_blocks * 4 + 2");
+        check(q4_qsa_topk_seg_split(d_sc, nv_tail3, d_ids_got, tight_cap, d_cnt_got,
+                                    kTopBlocks, kIdxBlock, d_at, 4, stream),
+              "split must succeed when sel_cap == top_blocks * 4 + 3");
+        // Verify public q4_qsa_topk_seg() entry also routes cleanly when V2=0 and SPLIT=1.
+        q4_qsa_topk_v2_override(0);
+        q4_qsa_topk_seg(d_sc, nv_tail3, d_ids_ref, tight_cap, d_cnt_ref, kTopBlocks, kIdxBlock, d_at, 4, stream);
+        std::vector<int32_t> h_c1(4), h_c2(4), h_i1((size_t) 4 * tight_cap), h_i2((size_t) 4 * tight_cap);
+        ck(cudaMemcpyAsync(h_c1.data(), d_cnt_got, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "t c1");
+        ck(cudaMemcpyAsync(h_c2.data(), d_cnt_ref, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "t c2");
+        ck(cudaMemcpyAsync(h_i1.data(), d_ids_got, h_i1.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "t i1");
+        ck(cudaMemcpyAsync(h_i2.data(), d_ids_ref, h_i2.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "t i2");
+        ck(cudaStreamSynchronize(stream), "t sync");
+        check(h_c1 == h_c2 && h_c1[0] == tight_cap && h_i1 == h_i2, "tight sel_cap=2051 exact parity + public dispatch");
+    }
+
+    std::mt19937 rng(20261228u);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+
+    for (const auto& c : cases) {
+        int max_nv = 1;
+        for (int n_kv : c.n_kvs) max_nv = std::max(max_nv, n_kv / kIdxBlock);
+        std::vector<float> h_sc((size_t) c.rows * (size_t) max_nv, 0.0f);
+        std::vector<long long> h_at((size_t) c.rows * 2u, 0);
+        for (int qi = 0; qi < c.rows; ++qi) {
+            h_at[2 * qi] = (long long) c.n_kvs[qi] - 1;
+            h_at[2 * qi + 1] = 0;
+            const int nv = c.n_kvs[qi] / kIdxBlock;
+            float* row = h_sc.data() + (size_t) qi * (size_t) max_nv;
+            for (int b = 0; b < nv; ++b) {
+                if (c.dist_mode == 0) {
+                    row[b] = nd(rng);
+                } else if (c.dist_mode == 1) {
+                    row[b] = 1.25f;
+                } else if (c.dist_mode == 2) {
+                    const int m = (b + qi) % 7;
+                    if (m == 0) row[b] = std::numeric_limits<float>::quiet_NaN();
+                    else if (m == 1) row[b] = -std::numeric_limits<float>::infinity();
+                    else if (m == 2) row[b] = std::numeric_limits<float>::infinity();
+                    else if (m == 3) row[b] = -0.0f;
+                    else if (m == 4) row[b] = 0.0f;
+                    else row[b] = nd(rng);
+                } else {
+                    row[b] = (float) ((b * 13 + qi) % 16) * 0.25f;
+                }
+            }
+        }
+        ck(cudaMemcpyAsync(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d sc");
+        ck(cudaMemcpyAsync(d_at, h_at.data(), h_at.size() * sizeof(long long), cudaMemcpyHostToDevice, stream), "h2d at");
+        ck(cudaMemsetAsync(d_ids_ref, 0x55, (size_t) c.rows * kCap * sizeof(int32_t), stream), "m ref");
+        ck(cudaMemsetAsync(d_ids_got, 0x55, (size_t) c.rows * kCap * sizeof(int32_t), stream), "m got");
+        ck(cudaMemsetAsync(d_cnt_ref, 0, (size_t) c.rows * sizeof(int32_t), stream), "mc ref");
+        ck(cudaMemsetAsync(d_cnt_got, 0, (size_t) c.rows * sizeof(int32_t), stream), "mc got");
+
+        // Reference: v2 (split OFF)
+        cuda_qsa_topk_split_override(0);
+        q4_qsa_topk_v2_override(1);
+        check(q4_qsa_topk_seg_v2(d_sc, max_nv, d_ids_ref, kCap, d_cnt_ref, kTopBlocks, kIdxBlock, d_at, c.rows, stream),
+              "v2 ref launch");
+
+        // Candidate: split ON
+        cuda_qsa_topk_split_override(1);
+        check(q4_qsa_topk_seg_split(d_sc, max_nv, d_ids_got, kCap, d_cnt_got, kTopBlocks, kIdxBlock, d_at, c.rows, stream),
+              "split launch");
+
+        std::vector<int32_t> h_cnt_ref(c.rows), h_cnt_got(c.rows);
+        std::vector<int32_t> h_ids_ref((size_t) c.rows * kCap), h_ids_got((size_t) c.rows * kCap);
+        ck(cudaMemcpyAsync(h_cnt_ref.data(), d_cnt_ref, (size_t) c.rows * 4, cudaMemcpyDeviceToHost, stream), "d2h cr");
+        ck(cudaMemcpyAsync(h_cnt_got.data(), d_cnt_got, (size_t) c.rows * 4, cudaMemcpyDeviceToHost, stream), "d2h cg");
+        ck(cudaMemcpyAsync(h_ids_ref.data(), d_ids_ref, h_ids_ref.size() * 4, cudaMemcpyDeviceToHost, stream), "d2h ir");
+        ck(cudaMemcpyAsync(h_ids_got.data(), d_ids_got, h_ids_got.size() * 4, cudaMemcpyDeviceToHost, stream), "d2h ig");
+        ck(cudaStreamSynchronize(stream), "split sync");
+
+        if (h_cnt_ref != h_cnt_got || h_ids_ref != h_ids_got) {
+            std::fprintf(stderr, "SPLIT PARITY FAIL case=%s rows=%d\n", c.name, c.rows);
+            for (int qi = 0; qi < c.rows; ++qi) {
+                if (h_cnt_ref[qi] != h_cnt_got[qi]) {
+                    std::fprintf(stderr, "  row %d n_kv=%d cnt ref=%d got=%d\n",
+                                 qi, c.n_kvs[qi], h_cnt_ref[qi], h_cnt_got[qi]);
+                    break;
+                }
+                for (int j = 0; j < kCap; ++j) {
+                    const size_t idx = (size_t) qi * kCap + (size_t) j;
+                    if (h_ids_ref[idx] != h_ids_got[idx]) {
+                        std::fprintf(stderr, "  row %d n_kv=%d j=%d ref=%d got=%d\n",
+                                     qi, c.n_kvs[qi], j, h_ids_ref[idx], h_ids_got[idx]);
+                        break;
+                    }
+                }
+            }
+            std::exit(2);
+        }
+
+        // CUDA Graph capture & replay on mixed_8 and hostile_all_equal_ovf
+        if (std::strcmp(c.name, "mixed_8") == 0 || std::strcmp(c.name, "hostile_all_equal_ovf") == 0) {
+            ck(cudaMemsetAsync(d_ids_got, 0x55, (size_t) c.rows * kCap * sizeof(int32_t), stream), "mg");
+            ck(cudaMemsetAsync(d_cnt_got, 0, (size_t) c.rows * sizeof(int32_t), stream), "mcg");
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "split cap begin");
+            check(q4_qsa_topk_seg_split(d_sc, max_nv, d_ids_got, kCap, d_cnt_got, kTopBlocks, kIdxBlock, d_at, c.rows,
+                                        stream),
+                  "split graph launch");
+            ck(cudaStreamEndCapture(stream, &g), "split cap end");
+            ck(cudaGraphInstantiate(&ge, g, 0), "split inst");
+            ck(cudaGraphDestroy(g), "split destroy g");
+            for (int rep = 0; rep < 2; ++rep) {
+                ck(cudaMemsetAsync(d_ids_got, 0x55, (size_t) c.rows * kCap * sizeof(int32_t), stream), "mg2");
+                ck(cudaGraphLaunch(ge, stream), "split replay");
+                ck(cudaMemcpyAsync(h_cnt_got.data(), d_cnt_got, (size_t) c.rows * 4, cudaMemcpyDeviceToHost, stream), "d2h");
+                ck(cudaMemcpyAsync(h_ids_got.data(), d_ids_got, h_ids_got.size() * 4, cudaMemcpyDeviceToHost, stream), "d2h");
+                ck(cudaStreamSynchronize(stream), "sync g");
+                if (h_cnt_ref != h_cnt_got || h_ids_ref != h_ids_got) {
+                    std::fprintf(stderr, "SPLIT GRAPH REPLAY FAIL case=%s rep=%d\n", c.name, rep);
+                    std::exit(2);
+                }
+            }
+            ck(cudaGraphExecDestroy(ge), "split destroy ge");
+        }
+    }
+
+    q4_qsa_topk_v2_override(-1);
+    cuda_qsa_topk_split_override(-1);
+    q4_qsa_topk_split_release(stream);
+    cudaFree(d_sc);
+    cudaFree(d_ids_ref);
+    cudaFree(d_ids_got);
+    cudaFree(d_cnt_ref);
+    cudaFree(d_cnt_got);
+    cudaFree(d_at);
+    std::printf("  PASS Track 5c split-radix (%zu cases + CUDA Graph replay, 0 bit diffs)\n", cases.size());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -797,6 +993,7 @@ int main(int argc, char** argv) {
 
     test_invalid_arg_fallbacks(stream);
     run_parity(stream, prop.major >= 7);
+    if (prop.major >= 7) test_qsa_topk_split_parity(stream);
 
     if (do_bench) {
         if (prop.major < 7) {

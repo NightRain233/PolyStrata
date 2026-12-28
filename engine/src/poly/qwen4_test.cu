@@ -1,4 +1,5 @@
 // src/poly/qwen4_test.cu - unit tests for Qwen4 kernels (qwen4.cu) and GDN sigmoid gate vs FP64 host references.
+#include "cuda_sm120_decode_opt_policy.hpp"
 #include "draft_head_q4.hpp"
 #include "gdn_state_bf16.hpp"
 #include "hk_chunked_mirror.hpp"
@@ -5629,10 +5630,22 @@ void test_step_indirect_meta_graph_replay(std::mt19937& rng, cudaStream_t st) {
             return m;
         };
 
-        // Capture & replay ONE CUDA Graph per PDL mode (both pdl_scope()=false and pdl_scope()=true).
-        // Verifies that removing __restrict__ on dynamic activation pointers keeps PDL graph edges 0-ULP bit-exact.
+        // Capture & replay ONE CUDA Graph per (low_cta_occ, PDL) mode:
+        // - low_cta_occ=0: baseline strided RO-indirect kernel (0-ULP bit-exact vs non-indirect reference).
+        // - low_cta_occ=1: Track 3 float4 __ldcs RO-indirect kernel (0-ULP graph vs eager, <= 1e-5 FP32 associative parity).
         const Q4StepIndirectMeta cap_meta = fill_meta(cases[0]);
-        for (const bool use_pdl : {false, true}) {
+        float *d_out_ro_eager = nullptr;
+        void *d_xq_ro_eager = nullptr;
+        ck(cudaMalloc(&d_out_ro_eager, (size_t) R * d_inner * 4), "m");
+        ck(cudaMalloc(&d_xq_ro_eager, xq_bytes), "m");
+
+        struct LowCtaOccResetGuard {
+            ~LowCtaOccResetGuard() { cuda_low_cta_occ_override(-1); }
+        } low_cta_occ_reset_guard;
+
+        for (const int low_cta_occ : {0, 1}) {
+            cuda_low_cta_occ_override(low_cta_occ);
+            for (const bool use_pdl : {false, true}) {
             ck(cudaMemcpyAsync(d_meta, &cap_meta, sizeof(Q4StepIndirectMeta), cudaMemcpyHostToDevice, st), "cap meta");
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
@@ -5648,7 +5661,8 @@ void test_step_indirect_meta_graph_replay(std::mt19937& rng, cudaStream_t st) {
                 q4_gdn_decode_fused_seqs_ro_indirect(d_qg, d_ba, d_cw, d_meta, past_off, state_off,
                                                      d_ro_raw_ind, d_ro_qkv_ind, d_ro_a_ind, d_ro_b_ind,
                                                      d_dt, d_a, d_on, d_out_ro_ind, d_xq_ro_ind,
-                                                     s_dim, v_heads, k_heads, R, eps, st);
+                                                     s_dim, v_heads, k_heads, R, eps, st,
+                                                     /*state_bf16=*/false, /*max_segs=*/4);
                 q4_ple_conv_res_segs_ro_indirect(d_ple_in, d_ple_g, d_ple_w, d_meta, hist_off,
                                                  d_ple_ro_ind, d_ple_hid_ro_ind, ple_ch, conv_k, dil, R, st);
                 q4_gdn_decode_fused_seqs_indirect(d_qg, d_ba, d_cw, d_meta, past_off, state_off,
@@ -5677,6 +5691,19 @@ void test_step_indirect_meta_graph_replay(std::mt19937& rng, cudaStream_t st) {
                 const Q4StepIndirectMeta h_meta = fill_meta(rc);
                 ck(cudaMemcpyAsync(d_meta, &h_meta, sizeof(Q4StepIndirectMeta), cudaMemcpyHostToDevice, st), "meta h2d");
                 ck(cudaGraphLaunch(exec, st), "graph launch");
+
+                // Eager ro_indirect with exact max_segs = rc.n_segs (must be 0-ULP identical to graph replay with max_segs=4).
+                ck(cudaMemcpyAsync(d_seq_ref, h_seq_init.data(), h_seq_init.size() * 4, cudaMemcpyHostToDevice, st), "c");
+                Q4StepIndirectMeta h_meta_eager = h_meta;
+                for (int sg = 0; sg < rc.n_segs; ++sg) {
+                    h_meta_eager.gdn_state_base[sg] = d_seq_ref + (size_t) rc.seqs[sg] * seq_stride;
+                }
+                ck(cudaMemcpyAsync(d_meta, &h_meta_eager, sizeof(Q4StepIndirectMeta), cudaMemcpyHostToDevice, st), "meta eager");
+                q4_gdn_decode_fused_seqs_ro_indirect(d_qg, d_ba, d_cw, d_meta, past_off, state_off,
+                                                     d_ro_raw_ref, d_ro_qkv_ref, d_ro_a_ref, d_ro_b_ref,
+                                                     d_dt, d_a, d_on, d_out_ro_eager, d_xq_ro_eager,
+                                                     s_dim, v_heads, k_heads, R, eps, st,
+                                                     /*state_bf16=*/false, /*max_segs=*/rc.n_segs);
 
                 // Direct non-indirect reference calls for this exact case (pdl_scope off outside graph).
                 Q4GdnSegs segs_ref{};
@@ -5730,8 +5757,56 @@ void test_step_indirect_meta_graph_replay(std::mt19937& rng, cudaStream_t st) {
                 ck(cudaMemcpy(b.data(), p_ref, bytes, cudaMemcpyDeviceToHost), "d2h b");
                 ck_bits_eq(a.data(), b.data(), bytes, tag, rc.name);
             };
-            check_dev_eq(d_out_ro_ind, d_out_ro_ref, (size_t) R * d_inner * 4, "gdn_ro_out");
-            check_dev_eq(d_xq_ro_ind, d_xq_ro_ref, xq_bytes, "gdn_ro_xq");
+            // Graph replay (max_segs=4) vs eager ro_indirect (max_segs=rc.n_segs): 0-ULP bit-exact!
+            check_dev_eq(d_out_ro_ind, d_out_ro_eager, (size_t) R * d_inner * 4, "gdn_ro_ind_graph_vs_eager");
+            check_dev_eq(d_xq_ro_ind, d_xq_ro_eager, xq_bytes, "gdn_ro_ind_xq_graph_vs_eager");
+            if (!low_cta_occ) {
+                // Default-OFF baseline kernel: 0-ULP bit-exact vs non-indirect reference!
+                check_dev_eq(d_out_ro_ind, d_out_ro_ref, (size_t) R * d_inner * 4, "gdn_ro_out_baseline_0ulp");
+                check_dev_eq(d_xq_ro_ind, d_xq_ro_ref, xq_bytes, "gdn_ro_xq_baseline_0ulp");
+            } else {
+                // Track 3 float4 contiguous-lane reduction vs strided ro reference: exact FP32 associative parity (<= 1e-5).
+                const size_t n_out = (size_t) R * (size_t) d_inner;
+                std::vector<float> a(n_out), b(n_out);
+                ck(cudaMemcpy(a.data(), d_out_ro_ind, n_out * 4, cudaMemcpyDeviceToHost), "d2h ro out a");
+                ck(cudaMemcpy(b.data(), d_out_ro_ref, n_out * 4, cudaMemcpyDeviceToHost), "d2h ro out b");
+                float max_d = 0.0f;
+                for (size_t i = 0; i < n_out; ++i) {
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                        std::fprintf(stderr, "FAIL gdn_ro_out non-finite (%s) idx=%zu\n", rc.name, i);
+                        std::exit(1);
+                    }
+                    max_d = std::max(max_d, std::fabs(a[i] - b[i]));
+                }
+                if (max_d > 1e-5f) {
+                    std::fprintf(stderr, "FAIL gdn_ro_out (%s): max_abs_diff=%.3e > 1e-5\n", rc.name, max_d);
+                    std::exit(1);
+                }
+                std::vector<uint8_t> qa(xq_bytes), qb(xq_bytes);
+                ck(cudaMemcpy(qa.data(), d_xq_ro_ind, xq_bytes, cudaMemcpyDeviceToHost), "d2h ro xq a");
+                ck(cudaMemcpy(qb.data(), d_xq_ro_ref, xq_bytes, cudaMemcpyDeviceToHost), "d2h ro xq b");
+                const size_t nb = xq_bytes / 36u;
+                for (size_t blk = 0; blk < nb; ++blk) {
+                    __half2 dsa, dsb;
+                    std::memcpy(&dsa, qa.data() + blk * 36u, 4);
+                    std::memcpy(&dsb, qb.data() + blk * 36u, 4);
+                    const float da = __low2float(dsa), db = __low2float(dsb);
+                    if (std::fabs(da - db) > 1e-5f) {
+                        std::fprintf(stderr, "FAIL gdn_ro_xq scale (%s) blk=%zu: da=%.6g db=%.6g\n",
+                                     rc.name, blk, da, db);
+                        std::exit(1);
+                    }
+                    for (int k = 0; k < 32; ++k) {
+                        const int va = (int) (int8_t) qa[blk * 36u + 4u + k];
+                        const int vb = (int) (int8_t) qb[blk * 36u + 4u + k];
+                        if (std::abs(va - vb) > 1) {
+                            std::fprintf(stderr, "FAIL gdn_ro_xq code (%s) blk=%zu k=%d: va=%d vb=%d\n",
+                                         rc.name, blk, k, va, vb);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
             check_dev_eq(d_ro_raw_ind, d_ro_raw_ref, (size_t) R * conv_dim * 4, "gdn_ro_raw_qkv");
             check_dev_eq(d_ro_qkv_ind, d_ro_qkv_ref, (size_t) R * conv_dim * 4, "gdn_ro_qkv");
             check_dev_eq(d_ro_a_ind, d_ro_a_ref, (size_t) R * v_heads * 4, "gdn_ro_alpha");
@@ -5746,7 +5821,9 @@ void test_step_indirect_meta_graph_replay(std::mt19937& rng, cudaStream_t st) {
             }
 
             ck(cudaGraphExecDestroy(exec), "destroy exec");
+            }
         }
+        cudaFree(d_out_ro_eager); cudaFree(d_xq_ro_eager);
         cudaFree(d_qg); cudaFree(d_ba); cudaFree(d_cw); cudaFree(d_dt); cudaFree(d_a); cudaFree(d_on);
         cudaFree(d_ple_in); cudaFree(d_ple_g); cudaFree(d_ple_w); cudaFree(d_src_h);
         cudaFree(d_seq_ind); cudaFree(d_seq_ref); cudaFree(d_snap_ind); cudaFree(d_snap_ref);
@@ -8142,9 +8219,21 @@ void bench_gdn_bf16_c64(cudaStream_t st) {
 int main(int argc, char** argv) {
     bool bench_gr = false;
     bool bench_gdn = false;
+    const char* only_filter = nullptr;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench-gr") == 0) bench_gr = true;
-        if (std::strcmp(argv[i], "--bench") == 0 || std::strcmp(argv[i], "--bench-gdn") == 0) bench_gdn = true;
+        if (std::strcmp(argv[i], "--bench-gr") == 0) {
+            bench_gr = true;
+        } else if (std::strcmp(argv[i], "--bench") == 0 || std::strcmp(argv[i], "--bench-gdn") == 0) {
+            bench_gdn = true;
+        } else if (std::strcmp(argv[i], "--only") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                std::fprintf(stderr, "Usage: %s [--only <substr>] [--bench-gr] [--bench-gdn]\n", argv[0]);
+                return 1;
+            }
+            only_filter = argv[++i];
+        } else if (std::strncmp(argv[i], "--only=", 7) == 0 && argv[i][7]) {
+            only_filter = argv[i] + 7;
+        }
     }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return 77;
@@ -8220,62 +8309,74 @@ int main(int argc, char** argv) {
         ck(cudaStreamDestroy(st), "destroy");
         return 0;
     }
-    test_gr_kernels(rng, st);
+    int matched = 0;
+    auto want = [&](const char* name) {
+        if (!only_filter || std::strstr(name, only_filter) != nullptr) {
+            ++matched;
+            return true;
+        }
+        return false;
+    };
+    if (want("test_gr_kernels")) test_gr_kernels(rng, st);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    test_gr_up_mean_tc(rng, st);
+    if (want("test_gr_up_mean_tc")) test_gr_up_mean_tc(rng, st);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    test_cuda_gr_prefill_opt(rng, st);
+    if (want("test_cuda_gr_prefill_opt")) test_cuda_gr_prefill_opt(rng, st);
 #endif
 #endif
-    test_ple_kernels(rng);
-    test_qsa_kernels(rng);
-    test_qsa_g8_bits(rng);
-    test_hk_translate_bits(rng);
-    test_hk_q4_store(rng);
-    test_k8v4_store_repack(rng);
-    test_hk_k8v4_store(rng);
-    test_k8v4_seg_store(rng);
-    test_qsa_v3_gate_epilogue(rng);
-    test_qsa_score_bits(rng);
-    test_qsa_topk_bits(rng);
+    if (want("test_ple_kernels")) test_ple_kernels(rng);
+    if (want("test_qsa_kernels")) test_qsa_kernels(rng);
+    if (want("test_qsa_g8_bits")) test_qsa_g8_bits(rng);
+    if (want("test_hk_translate_bits")) test_hk_translate_bits(rng);
+    if (want("test_hk_q4_store")) test_hk_q4_store(rng);
+    if (want("test_k8v4_store_repack")) test_k8v4_store_repack(rng);
+    if (want("test_hk_k8v4_store")) test_hk_k8v4_store(rng);
+    if (want("test_k8v4_seg_store")) test_k8v4_seg_store(rng);
+    if (want("test_qsa_v3_gate_epilogue")) test_qsa_v3_gate_epilogue(rng);
+    if (want("test_qsa_score_bits")) test_qsa_score_bits(rng);
+    if (want("test_qsa_topk_bits")) test_qsa_topk_bits(rng);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    test_qsa_gather(rng);
+    if (want("test_qsa_gather")) test_qsa_gather(rng);
 #if !defined(STRATA_USE_HIP)
-    test_qsa_gather_cache(rng);
+    if (want("test_qsa_gather_cache")) test_qsa_gather_cache(rng);
 #endif
 #endif
-    test_gdn_sigmoid(rng);
-    test_gdn_decode_fused(rng, st);
+    if (want("test_gdn_sigmoid")) test_gdn_sigmoid(rng);
+    if (want("test_gdn_decode_fused")) test_gdn_decode_fused(rng, st);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    test_gdn_bf16_convert_roundtrip(rng, st);
-    test_gdn_bf16_host_pack_unpack(rng);
-    test_gdn_bf16_seqs_and_snap(rng, st);
-    test_gdn_bf16_ro_and_commit_segs(rng, st);
-    test_gdn_bf16_solo_fallback_and_graph(rng, st);
+    if (want("test_gdn_bf16_convert_roundtrip")) test_gdn_bf16_convert_roundtrip(rng, st);
+    if (want("test_gdn_bf16_host_pack_unpack")) test_gdn_bf16_host_pack_unpack(rng);
+    if (want("test_gdn_bf16_seqs_and_snap")) test_gdn_bf16_seqs_and_snap(rng, st);
+    if (want("test_gdn_bf16_ro_and_commit_segs")) test_gdn_bf16_ro_and_commit_segs(rng, st);
+    if (want("test_gdn_bf16_solo_fallback_and_graph")) test_gdn_bf16_solo_fallback_and_graph(rng, st);
 #endif
 #if !defined(STRATA_GPU_METAL)
-    test_gr_fused_gemv_and_swiglu(rng, st);
-    test_moe_combine_gr_write(rng, st);
-    test_gr_fast_and_combine_vec4(rng, st);
-    test_mul_sigmoid_q8_1(rng, st);
-    test_loop_kernels(rng, st);
-    test_loop_adapter_loader(rng, st);
-    test_head2_pick(st);
+    if (want("test_gr_fused_gemv_and_swiglu")) test_gr_fused_gemv_and_swiglu(rng, st);
+    if (want("test_moe_combine_gr_write")) test_moe_combine_gr_write(rng, st);
+    if (want("test_gr_fast_and_combine_vec4")) test_gr_fast_and_combine_vec4(rng, st);
+    if (want("test_mul_sigmoid_q8_1")) test_mul_sigmoid_q8_1(rng, st);
+    if (want("test_loop_kernels")) test_loop_kernels(rng, st);
+    if (want("test_loop_adapter_loader")) test_loop_adapter_loader(rng, st);
+    if (want("test_head2_pick")) test_head2_pick(st);
 #if !defined(STRATA_GPU_SYCL)   // the NVFP4 cache, the batched FP16 append and the 4-bit draft head have no SYCL code
-    test_kv_nvfp4(rng, st);
-    test_batch_kv_f16(rng, st);
-    test_draft_head_q4_and_vocab(st);
-    test_bell_add_q4_defer(rng, st);
+    if (want("test_kv_nvfp4")) test_kv_nvfp4(rng, st);
+    if (want("test_batch_kv_f16")) test_batch_kv_f16(rng, st);
+    if (want("test_draft_head_q4_and_vocab")) test_draft_head_q4_and_vocab(st);
+    if (want("test_bell_add_q4_defer")) test_bell_add_q4_defer(rng, st);
 #if defined(__CUDACC__) || defined(__HIPCC__)
-    test_qsa_row_map_at_and_score_seg(rng, st);
+    if (want("test_qsa_row_map_at_and_score_seg")) test_qsa_row_map_at_and_score_seg(rng, st);
 #endif
 #if !defined(STRATA_USE_HIP)
-    test_step_indirect_meta_graph_replay(rng, st);
+    if (want("test_step_indirect_meta_graph_replay")) test_step_indirect_meta_graph_replay(rng, st);
 #endif
 #endif
 #endif
-    test_route_rows_nan_safety(st);
+    if (want("test_route_rows_nan_safety")) test_route_rows_nan_safety(st);
     ck(cudaStreamDestroy(st), "destroy");
-    std::printf("ALL poly_qwen4_test checks PASSED\n");
+    if (only_filter && matched == 0) {
+        std::fprintf(stderr, "FAIL: --only '%s' matched 0 tests\n", only_filter);
+        return 1;
+    }
+    std::printf("ALL poly_qwen4_test checks PASSED (%d test%s)\n", matched, matched == 1 ? "" : "s");
     return 0;
 }

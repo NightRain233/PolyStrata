@@ -6,6 +6,7 @@
 //   (3) mmvq_swiglu_q8_1 parity (n_in=2048/256, n_out=512, clamp=7.0, unit & non-unit scales;
 //       ncols = 1, 8, 16, 17, 31, 32, 33, 63, 64) vs default chunked-16 reference
 //   (4) CUDA Graph capture & replay safety after warmup_wide_tc(dev)
+#include "cuda_sm120_decode_opt_policy.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -514,6 +516,129 @@ void test_cuda_graph_capture(int dev, std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] (4) CUDA Graph capture & replay safety (ncols=31/32/64)\n");
 }
 
+void test_swiglu_fsk4_parity(int dev, std::mt19937& rng, cudaStream_t st) {
+    (void) dev;
+    std::printf("Testing (5) W2-2b Split-K=4 mmvq_swiglu_q8_1 (LOW_CTA_OCC=1) parity & CUDA Graph...\n");
+
+    struct Shape {
+        int n_in;
+        int n_out;
+    };
+    const Shape shapes[] = {{2048, 512}, {1024, 1024}};
+    const int col_cases[] = {4, 8, 16, 24, 32};
+    const float clamps[] = {std::numeric_limits<float>::infinity(), 7.0f, 0.0f};
+    const float scales[][2] = {{1.0f, 1.0f}, {0.73f, 1.37f}};
+
+    strata::poly::cuda_low_cta_occ_override(1);
+    q8::warm_shexp_splitk(st);
+
+    for (const Shape& sh : shapes) {
+        uint8_t* d_gate = make_device_q8_planes(sh.n_out, sh.n_in, rng, st);
+        uint8_t* d_up = make_device_q8_planes(sh.n_out, sh.n_in, rng, st);
+        const int max_nc = 32;
+        const auto h_x = make_randn(static_cast<size_t>(max_nc) * static_cast<size_t>(sh.n_in), rng, 0.8f);
+        float* d_x = d_upload(h_x);
+        const size_t xq_bytes = static_cast<size_t>(max_nc) * strata::kernels::native_q8_1_bytes(sh.n_in);
+        uint8_t* d_xq = d_alloc<uint8_t>(xq_bytes);
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, sh.n_in * max_nc, 1, st);
+        ck(cudaStreamSynchronize(st), "fsk4 xq");
+
+        const size_t out_blocks = static_cast<size_t>(max_nc) * static_cast<size_t>(sh.n_out / 32);
+        BlockQ8_1* d_ref = d_alloc<BlockQ8_1>(out_blocks);
+        BlockQ8_1* d_got = d_alloc<BlockQ8_1>(out_blocks);
+        BlockQ8_1* d_grp = d_alloc<BlockQ8_1>(out_blocks);
+
+        for (int nc : col_cases) {
+            for (float clamp_lim : clamps) {
+                for (const auto& sc : scales) {
+                    const size_t cur_blks = static_cast<size_t>(nc) * static_cast<size_t>(sh.n_out / 32);
+                    ck(cudaMemsetAsync(d_ref, 0, cur_blks * sizeof(BlockQ8_1), st), "z ref");
+                    ck(cudaMemsetAsync(d_got, 0, cur_blks * sizeof(BlockQ8_1), st), "z got");
+
+                    // Baseline: LOW_CTA_OCC=0, WIDE_TC=1 (supports ncols=4..32)
+                    strata::poly::cuda_low_cta_occ_override(0);
+                    q8::q8p_wide_tc_override(1);
+                    if (!q8::mmvq_swiglu_q8_1(d_gate, sc[0], d_up, sc[1], d_xq, d_ref,
+                                              sh.n_in, sh.n_out, nc, clamp_lim, st)) {
+                        fail("baseline mmvq_swiglu_q8_1 returned false");
+                    }
+
+                    // Candidate: LOW_CTA_OCC=1 (Split-K=4 fsk4)
+                    strata::poly::cuda_low_cta_occ_override(1);
+                    if (!q8::mmvq_swiglu_q8_1(d_gate, sc[0], d_up, sc[1], d_xq, d_got,
+                                              sh.n_in, sh.n_out, nc, clamp_lim, st)) {
+                        fail("fsk4 mmvq_swiglu_q8_1 returned false");
+                    }
+                    ck(cudaStreamSynchronize(st), "fsk4 sync");
+
+                    const auto h_ref = d_download(d_ref, cur_blks);
+                    const auto h_got = d_download(d_got, cur_blks);
+                    size_t nans = 0, byte_diffs = 0;
+                    float sum_err = 0.0f;
+                    const float max_err = max_dequant_q8_1_diff(h_got, h_ref, nans, byte_diffs, sum_err);
+                    float max_abs_sum = 0.0f;
+                    float max_abs_val = 0.0f;
+                    for (const BlockQ8_1& blk : h_ref) {
+                        max_abs_sum = std::max(max_abs_sum, std::fabs(__half2float(__ushort_as_half(blk.s))));
+                        max_abs_val = std::max(max_abs_val, std::fabs(__half2float(__ushort_as_half(blk.d))) * 127.0f);
+                    }
+                    // Split-K=4 sums 4 independent K-quarter FP32 accumulators; allow <= 1 Q8_1 step and <= 2 FP16 ULPs on s.
+                    const float val_tol = std::max(5e-2f, 1e-2f * max_abs_val);
+                    const float sum_tol = std::max(1e-1f, 2e-3f * max_abs_sum);
+                    if (nans != 0 || max_err > val_tol || sum_err > sum_tol) {
+                        std::fprintf(stderr,
+                                     "FAIL fsk4 parity (%dx%d nc=%d clamp=%.1f sc=%.2f/%.2f): "
+                                     "nans=%zu max_err=%.4e sum_err=%.4e byte_diffs=%zu\n",
+                                     sh.n_in, sh.n_out, nc, clamp_lim, sc[0], sc[1], nans, max_err, sum_err,
+                                     byte_diffs);
+                        std::exit(1);
+                    }
+
+                    // CUDA Graph capture & replay (0-bit diffs vs eager fsk4).
+                    if (sh.n_in == 2048 && clamp_lim == 7.0f && sc[0] == 1.0f && (nc == 8 || nc == 16 || nc == 32)) {
+                        ck(cudaMemsetAsync(d_grp, 0, cur_blks * sizeof(BlockQ8_1), st), "z grp");
+                        cudaGraph_t g = nullptr;
+                        cudaGraphExec_t ge = nullptr;
+                        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "fsk4 cap begin");
+                        if (!q8::mmvq_swiglu_q8_1(d_gate, sc[0], d_up, sc[1], d_xq, d_grp,
+                                                  sh.n_in, sh.n_out, nc, clamp_lim, st)) {
+                            fail("fsk4 graph capture returned false");
+                        }
+                        ck(cudaStreamEndCapture(st, &g), "fsk4 cap end");
+                        ck(cudaGraphInstantiate(&ge, g, 0), "fsk4 inst");
+                        ck(cudaGraphDestroy(g), "fsk4 destroy g");
+                        ck(cudaGraphLaunch(ge, st), "fsk4 launch");
+                        ck(cudaStreamSynchronize(st), "fsk4 sync g");
+                        ck(cudaGraphExecDestroy(ge), "fsk4 destroy ge");
+                        const auto h_grp = d_download(d_grp, cur_blks);
+                        size_t gnans = 0, gdiffs = 0;
+                        float gsum = 0.0f;
+                        (void) max_dequant_q8_1_diff(h_grp, h_got, gnans, gdiffs, gsum);
+                        if (gnans != 0 || gdiffs != 0) {
+                            std::fprintf(stderr, "FAIL fsk4 graph replay nc=%d: gnans=%zu gdiffs=%zu\n",
+                                         nc, gnans, gdiffs);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        cudaFree(d_gate);
+        cudaFree(d_up);
+        cudaFree(d_x);
+        cudaFree(d_xq);
+        cudaFree(d_ref);
+        cudaFree(d_got);
+        cudaFree(d_grp);
+    }
+
+    q8::release_shexp_splitk(st);
+    q8::q8p_wide_tc_override(-1);
+    strata::poly::cuda_low_cta_occ_override(-1);
+    std::printf("[PASS] (5) W2-2b Split-K=4 mmvq_swiglu_q8_1 (ncols=4..32, clamps, scales, CUDA Graph)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -541,6 +666,7 @@ int main() {
     test_mmvq_multi_wide(rng, st);
     test_swiglu_wide(rng, st);
     test_cuda_graph_capture(dev, rng, st);
+    test_swiglu_fsk4_parity(dev, rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL prefill_q8_wide_tc_test CHECKS PASSED\n");

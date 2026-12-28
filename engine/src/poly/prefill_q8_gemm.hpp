@@ -120,6 +120,18 @@ void warm_mmvq() noexcept;
 /// (`dev < 0` uses the active CUDA device). Call before CUDA Graph capture so cudaFuncSetAttribute never runs inside capture.
 void warmup_wide_tc(int dev) noexcept;
 
+/// Pre-warms SMEM opt-in and per-(device, stream) 1 MiB scratch for opt-in Split-K=4 shared-expert SwiGLU
+/// (`STRATA_POLY_CUDA_LOW_CTA_OCC=1`). No-op (0 B VRAM) when OFF or on non-CUDA builds; capture-safe.
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+inline void warm_shexp_splitk(void*) noexcept {}
+inline void release_shexp_splitk(void* = nullptr) noexcept {}
+#else
+void warm_shexp_splitk(void* stream) noexcept;
+
+/// Releases per-(device, stream) Split-K=4 shared-expert scratch (`stream == nullptr` frees all streams/devices).
+void release_shexp_splitk(void* stream = nullptr) noexcept;
+#endif
+
 /// Multi-matrix fused q8_planes decode MMVQ (1..kMaxDecodeMats independent matrices sharing `x_q8_1`).
 /// `n_in` must be a multiple of 256; `ncols >= 1` (1..3 via warp DP4A, 4..16 or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1
 /// via SM80+ INT8 TC, wider batches chunked).

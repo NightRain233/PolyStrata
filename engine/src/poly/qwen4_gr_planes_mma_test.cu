@@ -1,5 +1,6 @@
 // src/poly/qwen4_gr_planes_mma_test.cu - Parity, default-OFF, CUDA-graph, and vec4 gr_norm tests
 // for qwen4_gr_planes_mma.cu (STRATA_POLY_CUDA_GR_PLANES_MMA=1).
+#include "cuda_sm120_decode_opt_policy.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 #include "qwen4_kernels.hpp"
@@ -814,6 +815,107 @@ void test_dequant_planes_to_bf16(std::mt19937& rng, cudaStream_t st) {
     }
 }
 
+void test_low_cta_occ_up_parity(std::mt19937& rng, cudaStream_t st) {
+    constexpr int n_embd = 2048;
+    constexpr int hc = 4;
+    constexpr int hc_lr = 256;
+    constexpr int hc_dim = hc * n_embd;
+    constexpr int max_rows = 16;
+
+    auto w_up = make_q8_0(hc_lr, hc_dim, rng, 0.002f);
+    void* d_w_up = upload_repacked_q8_planes(w_up, hc_dim, hc_lr, st);
+    auto h_xn = rand_vec(static_cast<size_t>(max_rows) * hc_dim, rng, 0.5f);
+    auto h_lo = rand_vec(static_cast<size_t>(max_rows) * hc_lr, rng, 0.5f);
+
+    const size_t lo_q8_b = static_cast<size_t>(max_rows) * strata::kernels::native_q8_1_bytes(hc_lr);
+    const size_t mix_q8_b = static_cast<size_t>(max_rows) * strata::kernels::native_q8_1_bytes(n_embd);
+
+    float *d_xn = nullptr, *d_lo = nullptr, *d_mix0 = nullptr, *d_mix1 = nullptr;
+    void *d_lo_xq = nullptr, *d_xq0 = nullptr, *d_xq1 = nullptr;
+    ck(cudaMalloc(&d_xn, h_xn.size() * sizeof(float)), "occ m xn");
+    ck(cudaMalloc(&d_lo, h_lo.size() * sizeof(float)), "occ m lo");
+    ck(cudaMalloc(&d_lo_xq, lo_q8_b), "occ m lo_xq");
+    ck(cudaMalloc(&d_mix0, static_cast<size_t>(max_rows) * n_embd * sizeof(float)), "occ m mix0");
+    ck(cudaMalloc(&d_mix1, static_cast<size_t>(max_rows) * n_embd * sizeof(float)), "occ m mix1");
+    ck(cudaMalloc(&d_xq0, mix_q8_b), "occ m xq0");
+    ck(cudaMalloc(&d_xq1, mix_q8_b), "occ m xq1");
+
+    ck(cudaMemcpyAsync(d_xn, h_xn.data(), h_xn.size() * sizeof(float), cudaMemcpyHostToDevice, st), "occ h2d xn");
+    ck(cudaMemcpyAsync(d_lo, h_lo.data(), h_lo.size() * sizeof(float), cudaMemcpyHostToDevice, st), "occ h2d lo");
+    strata::kernels::native_quantize_q8_1(d_lo, d_lo_xq, hc_lr * max_rows, 1, st);
+    ck(cudaStreamSynchronize(st), "occ prep");
+
+    for (int R : {9, 12, 16}) {
+        const size_t mix_bytes = static_cast<size_t>(R) * n_embd * sizeof(float);
+        const size_t xq_bytes = static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(n_embd);
+        ck(cudaMemsetAsync(d_mix0, 0, mix_bytes, st), "z0");
+        ck(cudaMemsetAsync(d_mix1, 0, mix_bytes, st), "z1");
+        ck(cudaMemsetAsync(d_xq0, 0, xq_bytes, st), "zq0");
+        ck(cudaMemsetAsync(d_xq1, 0, xq_bytes, st), "zq1");
+
+        cuda_low_cta_occ_override(0);
+        if (!q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix0, d_xq0, n_embd, hc, hc_lr, R, st)) {
+            std::fprintf(stderr, "FAIL: LOW_CTA_OCC=0 up failed (R=%d)\n", R);
+            std::exit(1);
+        }
+
+        cuda_low_cta_occ_override(1);
+        if (!q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix1, d_xq1, n_embd, hc, hc_lr, R, st)) {
+            std::fprintf(stderr, "FAIL: LOW_CTA_OCC=1 up failed (R=%d)\n", R);
+            std::exit(1);
+        }
+
+        std::vector<uint8_t> m0(mix_bytes), m1(mix_bytes), q0(xq_bytes), q1(xq_bytes);
+        ck(cudaMemcpyAsync(m0.data(), d_mix0, mix_bytes, cudaMemcpyDeviceToHost, st), "d2h m0");
+        ck(cudaMemcpyAsync(m1.data(), d_mix1, mix_bytes, cudaMemcpyDeviceToHost, st), "d2h m1");
+        ck(cudaMemcpyAsync(q0.data(), d_xq0, xq_bytes, cudaMemcpyDeviceToHost, st), "d2h q0");
+        ck(cudaMemcpyAsync(q1.data(), d_xq1, xq_bytes, cudaMemcpyDeviceToHost, st), "d2h q1");
+        ck(cudaStreamSynchronize(st), "sync occ");
+
+        size_t bit_diffs = 0;
+        for (size_t i = 0; i < mix_bytes; ++i) bit_diffs += (m0[i] != m1[i]);
+        for (size_t i = 0; i < xq_bytes; ++i) bit_diffs += (q0[i] != q1[i]);
+        if (bit_diffs != 0) {
+            std::fprintf(stderr, "FAIL: Track 5b LOW_CTA_OCC up parity R=%d bit_diffs=%zu (expected 0)\n", R, bit_diffs);
+            std::exit(1);
+        }
+
+        // Verify CUDA Graph capture & replay under LOW_CTA_OCC=1.
+        ck(cudaMemsetAsync(d_mix1, 0, mix_bytes, st), "zg");
+        ck(cudaMemsetAsync(d_xq1, 0, xq_bytes, st), "zqg");
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "occ begin cap");
+        if (!q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix1, d_xq1, n_embd, hc, hc_lr, R, st)) {
+            std::fprintf(stderr, "FAIL: LOW_CTA_OCC=1 graph capture failed (R=%d)\n", R);
+            std::exit(1);
+        }
+        ck(cudaStreamEndCapture(st, &g), "occ end cap");
+        ck(cudaGraphInstantiateWithFlags(&ge, g, 0), "occ inst");
+        ck(cudaGraphDestroy(g), "occ destroy g");
+        ck(cudaGraphLaunch(ge, st), "occ launch");
+        std::vector<uint8_t> mg(mix_bytes), qg(xq_bytes);
+        ck(cudaMemcpyAsync(mg.data(), d_mix1, mix_bytes, cudaMemcpyDeviceToHost, st), "d2h mg");
+        ck(cudaMemcpyAsync(qg.data(), d_xq1, xq_bytes, cudaMemcpyDeviceToHost, st), "d2h qg");
+        ck(cudaStreamSynchronize(st), "sync occ g");
+        ck(cudaGraphExecDestroy(ge), "occ destroy ge");
+        if (mg != m0 || qg != q0) {
+            std::fprintf(stderr, "FAIL: Track 5b LOW_CTA_OCC graph replay mismatch (R=%d)\n", R);
+            std::exit(1);
+        }
+    }
+    cuda_low_cta_occ_override(-1);
+
+    ck(cudaFree(d_w_up), "f");
+    ck(cudaFree(d_xn), "f");
+    ck(cudaFree(d_lo), "f");
+    ck(cudaFree(d_lo_xq), "f");
+    ck(cudaFree(d_mix0), "f");
+    ck(cudaFree(d_mix1), "f");
+    ck(cudaFree(d_xq0), "f");
+    ck(cudaFree(d_xq1), "f");
+}
+
 }  // namespace
 
 int main() {
@@ -838,6 +940,7 @@ int main() {
     std::mt19937 rng(20261224u);
 
     test_gr_planes_down_up(rng, st);
+    test_low_cta_occ_up_parity(rng, st);
     test_gr_norm_vec4_vs_scalar(rng, st);
     test_dequant_planes_to_bf16(rng, st);
 

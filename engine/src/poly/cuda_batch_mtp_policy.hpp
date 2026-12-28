@@ -104,6 +104,17 @@ inline constexpr int cuda_batch_mtp_alloc_rows(CudaBatchMtpConfig cfg, int opt_b
     return std::min({engine_rows, 64, max_r});
 }
 
+/// Returns false when chained Batch MTP with RO-verify handles all steps up to `opt_batch`
+/// (and compact step_snap_ handles any fallback), so the state-sized zero-copy swap pool is unused.
+inline constexpr bool cuda_gdn_zero_copy_snap_needed(CudaBatchMtpConfig cfg, int opt_batch,
+                                                     int engine_rows) noexcept {
+    if (cfg.enabled() && opt_batch > 0 && engine_rows > 0 &&
+        compute_cuda_batch_mtp_k(cfg, opt_batch, std::min(engine_rows, 64)) >= 2) {
+        return false;
+    }
+    return true;
+}
+
 /// Bucketed chunk size for keep_step_multi() store-only draft_rows_of() CUDA graph capture.
 /// Bounds store-only graph cache keys to 10 sizes while keeping total chunks minimal.
 inline constexpr int next_keep_multi_draft_chunk(int remaining) noexcept {

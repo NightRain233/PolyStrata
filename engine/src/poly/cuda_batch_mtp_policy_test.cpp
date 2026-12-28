@@ -5,6 +5,7 @@
 
 using strata::poly::compute_cuda_batch_mtp_k;
 using strata::poly::cuda_batch_mtp_alloc_rows;
+using strata::poly::cuda_gdn_zero_copy_snap_needed;
 using strata::poly::CudaBatchMtpConfig;
 using strata::poly::CudaBatchMtpMode;
 using strata::poly::next_keep_multi_draft_chunk;
@@ -117,6 +118,22 @@ static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 8, 2048) == 32);
 static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 16, 2048) == 64);
 static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 64, 2048) == 64);
 static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 16, 32) == 32);
+
+// cuda_gdn_zero_copy_snap_needed: skipped when RO-verify batch MTP covers opt_batch (C=4,8 with auto/k=2/k=3).
+static_assert(!cuda_gdn_zero_copy_snap_needed(kAutoCfg, 4, 2048));
+static_assert(!cuda_gdn_zero_copy_snap_needed(kAutoCfg, 8, 2048));
+static_assert(!cuda_gdn_zero_copy_snap_needed(kFixed2Cfg, 4, 2048));
+static_assert(!cuda_gdn_zero_copy_snap_needed(kFixed2Cfg, 8, 2048));
+static_assert(!cuda_gdn_zero_copy_snap_needed(kFixed3Cfg, 4, 2048));
+static_assert(!cuda_gdn_zero_copy_snap_needed(kFixed3Cfg, 8, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(kAutoCfg, 16, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(kAutoCfg, 64, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(kOffCfg, 4, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(kOffCfg, 8, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(resolve_cuda_batch_mtp_config("auto", false), 4, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(resolve_cuda_batch_mtp_config("3", false), 8, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(kAutoCfg, 0, 2048));
+static_assert(cuda_gdn_zero_copy_snap_needed(kAutoCfg, 4, 0));
 
 // next_keep_multi_draft_chunk edge values.
 static_assert(next_keep_multi_draft_chunk(-5) == 0);
@@ -280,6 +297,21 @@ int main() {
             ++g_failures;
         }
     }
+
+    // 6. cuda_gdn_zero_copy_snap_needed matrix
+    check_eq("zc_snap auto C=4", cuda_gdn_zero_copy_snap_needed(kAutoCfg, 4, 2048) ? 1 : 0, 0);
+    check_eq("zc_snap auto C=8", cuda_gdn_zero_copy_snap_needed(kAutoCfg, 8, 2048) ? 1 : 0, 0);
+    check_eq("zc_snap k=2 C=4", cuda_gdn_zero_copy_snap_needed(kFixed2Cfg, 4, 2048) ? 1 : 0, 0);
+    check_eq("zc_snap k=2 C=8", cuda_gdn_zero_copy_snap_needed(kFixed2Cfg, 8, 2048) ? 1 : 0, 0);
+    check_eq("zc_snap k=3 C=4", cuda_gdn_zero_copy_snap_needed(kFixed3Cfg, 4, 2048) ? 1 : 0, 0);
+    check_eq("zc_snap k=3 C=8", cuda_gdn_zero_copy_snap_needed(kFixed3Cfg, 8, 2048) ? 1 : 0, 0);
+    check_eq("zc_snap auto C=16", cuda_gdn_zero_copy_snap_needed(kAutoCfg, 16, 2048) ? 1 : 0, 1);
+    check_eq("zc_snap auto C=64", cuda_gdn_zero_copy_snap_needed(kAutoCfg, 64, 2048) ? 1 : 0, 1);
+    check_eq("zc_snap off C=4", cuda_gdn_zero_copy_snap_needed(kOffCfg, 4, 2048) ? 1 : 0, 1);
+    check_eq("zc_snap autotune=0 auto C=4",
+             cuda_gdn_zero_copy_snap_needed(resolve_cuda_batch_mtp_config("auto", false), 4, 2048) ? 1 : 0, 1);
+    check_eq("zc_snap autotune=0 k=2 C=8",
+             cuda_gdn_zero_copy_snap_needed(resolve_cuda_batch_mtp_config("2", false), 8, 2048) ? 1 : 0, 1);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL cuda_batch_mtp_policy_test: %d failure(s)\n", g_failures);

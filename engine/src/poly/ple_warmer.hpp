@@ -52,6 +52,7 @@ public:
     PleWarmer& operator=(PleWarmer&&) = delete;
 
     bool active() const noexcept { return running_.load(std::memory_order_acquire); }
+    bool completed() const noexcept { return completed_.load(std::memory_order_acquire); }
     size_t touched_bytes() const noexcept { return touched_bytes_.load(std::memory_order_acquire); }
 
     // Records an upper bound of PLE bytes faulted into the working set / page tables since the last
@@ -81,6 +82,7 @@ public:
             thread_.join();
         }
         stop_.store(false, std::memory_order_release);
+        completed_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_release);
         const bool release_chunks = has_span_fn(release_chunk_fn);
         try {
@@ -99,8 +101,12 @@ public:
                 uint8_t acc = 0;
 
                 constexpr size_t kStopCheckPages = 64;
+                bool stopped_early = false;
                 for (size_t off = 0; off < total; off += chunk_bytes) {
-                    if (stop_.load(std::memory_order_acquire)) break;
+                    if (stop_.load(std::memory_order_acquire)) {
+                        stopped_early = true;
+                        break;
+                    }
                     const size_t len = std::min(chunk_bytes, total - off);
                     invoke_span_fn(willneed, base + off, len);
 
@@ -134,7 +140,10 @@ public:
                             note_touched(touched_in_chunk, total);
                         }
                     }
-                    if (stopped) break;
+                    if (stopped) {
+                        stopped_early = true;
+                        break;
+                    }
                 }
                 if (release_chunks && !table_pages.empty() && last_touched_hi > released_end) {
                     const uintptr_t fin_end = std::min(table_pages.end, round_up_uintptr(last_touched_hi, page_bytes));
@@ -143,6 +152,9 @@ public:
                                        static_cast<size_t>(fin_end - released_end));
                         released_end = fin_end;
                     }
+                }
+                if (!stopped_early && !stop_.load(std::memory_order_acquire)) {
+                    completed_.store(true, std::memory_order_release);
                 }
                 volatile uint8_t sink = acc;
                 (void) sink;
@@ -181,6 +193,7 @@ public:
         const bool had_thread = running_.load(std::memory_order_acquire) || thread_.joinable();
         if (thread_.joinable()) thread_.join();
         running_.store(false, std::memory_order_release);
+        completed_.store(false, std::memory_order_release);
 
         const size_t touched = touched_bytes_.exchange(0, std::memory_order_acq_rel);
         if (!base || total == 0) return 0;
@@ -224,6 +237,7 @@ private:
     std::mutex mu_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> completed_{false};
     std::atomic<size_t> touched_bytes_{0};
     std::thread thread_;
 };

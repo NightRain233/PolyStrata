@@ -274,7 +274,11 @@ protected:
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
-                       float* out_h = nullptr) override;
+                       float* out_h = nullptr, bool need_prob = true) override;
+    bool try_draft_many_chain_graph(const int* active_idx, const int* active_seqs,
+                                    const int64_t* active_pos0, const int32_t* active_toks,
+                                    int m, int max_depth,
+                                    int32_t* out_drafts_flat, int* out_n_drafts, int stride) override;
     bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
     size_t recurrent_floats() const override;
     void init_state_layout() override;
@@ -425,6 +429,7 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void slots_moved() override;
+    bool card_route_params(int il, int n, CardRouteParams& out) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
     bool ple_direct_active() const noexcept override { return ple_direct_; }
@@ -1040,6 +1045,7 @@ private:
     int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
     int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
     bool qsa_topk_v2_prepared_ = false;     ///< true once q4_qsa_topk_v2_prepare() ran and logged on this instance
+    bool qsa_topk_split_prepared_ = false;  ///< true once q4_qsa_topk_split_prepare() ran and logged on this instance
     int8_t gr_up_scratch_latched_ = -1;     ///< -1 = unlatched; 0 = omitted, 1 = allocated (latched at prompt scratch sizing)
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
@@ -1076,6 +1082,7 @@ private:
     bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization (Metal a10/simt_k8 or CUDA prefill opt)
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
+    int ple_inline_cooldown_ = 0;            ///< circuit breaker steps back to ple_workers_ after a slow inline PLE fault
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 
@@ -1451,6 +1458,7 @@ private:
     int32_t* shared_screen_dvocab_ = nullptr;
     int64_t shared_screen_rows_ = 0;
     bool mtp_screen_active_ = false;
+    int mtp_screen_max_cols_ = 0;
     void* mtp_screen_scratch_ = nullptr;
     float* mtp_top_val_ = nullptr;
     int32_t* mtp_top_tok_ = nullptr;
@@ -1475,6 +1483,16 @@ private:
     Q4StepIndirectMeta* h_step_meta_ = nullptr;
     QsaSegRowMap* d_draft_row_map_ = nullptr;
     QsaSegRowMap* h_draft_row_map_ = nullptr;
+    // Lazy Track 1b 1-graph chained draft staging (< 32 KiB total; allocated only when STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH=1)
+    QsaSegRowMap* d_chain_row_map_ = nullptr;
+    QsaSegRowMap* h_chain_row_map_ = nullptr;
+    long long* d_chain_at_ = nullptr;
+    long long* h_chain_at_ = nullptr;
+    int32_t* d_chain_toks_ = nullptr;
+    int32_t* h_chain_toks_ = nullptr;
+    Likeliest* d_chain_lk_ = nullptr;
+    std::map<std::vector<int>, void*> draft_chain_graphs_;
+    std::map<void*, uint64_t> draft_chain_graph_used_;
     const QsaSegRowMap* d_active_row_map_ = nullptr;
     bool step_indirect_meta_active_ = false;
     int step_indirect_meta_rows_ = 0;

@@ -48,6 +48,19 @@ struct MoeNvfp4Sm120Args {
     int n_used = 0;
     int n_embd = 0;
     int n_ff = 0;
+    // Optional W2-1 fused routing (STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX=1): when `router_logits != nullptr`,
+    // `moe_nvfp4_sm120_run()` fuses route<8> + wide grouper + 1-pass x2_quant into one PDL launch, writing
+    // `route_ids` and `wts` directly (or returns false cleanly without launching if preconditions are not met).
+    const float* router_logits = nullptr;
+    int32_t* route_ids = nullptr;
+    float* wts = nullptr;
+    int route_gate = 0;
+    float route_in_scale = 1.0f;
+    const float* route_bias = nullptr;
+    const float* route_escale = nullptr;
+    bool route_norm = true;
+    float route_w_scale = 0.0f;
+    int route_bias_from_rank = 0;
 };
 
 #if !defined(STRATA_POLY_MOE_NVFP4_SM120) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || \

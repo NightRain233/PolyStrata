@@ -4,6 +4,7 @@
 // Portions of the 128x128 adjacent-register INT8 MMA tile schedule, vectorized warp quantizer, and
 // SM90+ TMA loader are adapted from Basalt (Apache-2.0).
 #include "cuda_hw_topo.hpp"
+#include "cuda_sm120_decode_opt_policy.hpp"
 #include "cuda_step_r64.hpp"
 #include "prefill_q8_gemm.hpp"
 
@@ -13,9 +14,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #define STRATA_Q81_FASTMATH_DIV 1
@@ -286,6 +289,8 @@ bool gemm_q8_0(const void*, int64_t, int64_t, const void*, int64_t, float*, int6
 }
 void warm_mmvq() noexcept {}
 void warmup_wide_tc(int) noexcept {}
+void warm_shexp_splitk(void*) noexcept {}
+void release_shexp_splitk(void*) noexcept {}
 void mmvq_multi(const DecodeMat*, int, const void*, int, int, void*) {
     throw std::runtime_error("prefill_q8 mmvq_multi: CUDA required");
 }
@@ -2399,6 +2404,8 @@ bool ensure_q8p_swiglu_smem(int dev, int cols_bucket) noexcept {
     }
 }
 
+#include "q8p_shexp_splitk.cuh"
+
 }  // namespace
 
 void warm_mmvq() noexcept {
@@ -2450,6 +2457,10 @@ void warmup_wide_tc(int dev) noexcept {
         (void) cudaGetLastError();
     }
 }
+
+void warm_shexp_splitk(void* stream) noexcept { warm_shexp_splitk_impl(stream); }
+
+void release_shexp_splitk(void* stream) noexcept { release_shexp_splitk_impl(stream); }
 
 void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in, int ncols, void* stream) {
     if (ncols <= 0 || n_mats <= 0) return;
@@ -2582,11 +2593,7 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
                       const void* x_q8_1, void* out_q8_1,
                       int n_in, int n_out, int ncols, float clamp_limit, void* stream) {
     if (!gate_planes || !up_planes || !x_q8_1 || !out_q8_1) return false;
-    const bool wide_tc = q8p_wide_tc_enabled();
-    const int rmax = strata::poly::cuda_step_rmax_limit();
-    const int max_ncols = wide_tc ? std::max(64, rmax) : 16;
-    if (ncols <= 0 || ncols > max_ncols || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || (n_out & 31) != 0)
-        return false;
+    if (ncols <= 0 || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || (n_out & 31) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(x_q8_1) & 15u) != 0u) return false;
     int dev = 0;
     DevCaps caps{};
@@ -2598,6 +2605,16 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
     const __half* us = reinterpret_cast<const __half*>(uc + scale_off(n_out, n_in));
     const Q81Block* xb = static_cast<const Q81Block*>(x_q8_1);
     Q81Block* ob = static_cast<Q81Block*>(out_q8_1);
+
+    if (try_launch_shexp_splitk(dev, gc, gs, gate_scale, uc, us, up_scale, xb, ob,
+                                n_in, n_out, ncols, clamp_limit, stream)) {
+        return true;
+    }
+
+    const bool wide_tc = q8p_wide_tc_enabled();
+    const int rmax = strata::poly::cuda_step_rmax_limit();
+    const int max_ncols = wide_tc ? std::max(64, rmax) : 16;
+    if (ncols > max_ncols) return false;
     const unsigned grid_y = static_cast<unsigned>(n_out >> 5);
 
     if (ncols <= 8) {

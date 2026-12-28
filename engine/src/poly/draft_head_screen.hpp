@@ -17,6 +17,8 @@
 
 namespace strata::poly {
 
+struct Likeliest;
+
 /// Maximum columns scored in one pass of `draft_head_screen_topk` (4 groups x 8 cols).
 constexpr int kScreenTopCols = 32;
 /// Candidates kept per 32-row tile per column during multi-column 2-bit screening.
@@ -80,10 +82,16 @@ inline size_t draft_head_screen_bytes(int n_in, int64_t n_rows) noexcept {
 }
 
 /// Scratch bytes required for `draft_head_screen_topk` with up to `max_cols` columns.
+/// Includes ~1.1 KiB/col of 16B-aligned auxiliary scratch for the CUDA multi-CTA k=1 fast rescore path.
 inline size_t draft_head_screen_topk_scratch_bytes(int64_t n_rows, int max_cols) noexcept {
     if (n_rows <= 0 || max_cols <= 0) return 0;
     const int64_t tiles = (n_rows + 31) / 32;
-    return (size_t) tiles * (size_t) kScreenTopPer * (size_t) max_cols * 8u;  // sizeof(float2) == 8
+    const size_t cand_bytes = (size_t) tiles * (size_t) kScreenTopPer * (size_t) max_cols * 8u;  // sizeof(float2) == 8
+    const size_t cand_aligned = (cand_bytes + 15u) & ~size_t(15u);
+    const size_t aux_bytes =
+        (size_t) max_cols * (8u * 4u + 8u * 4u + (size_t) kScreenTopCand * 4u + (size_t) kScreenTopCand * 4u + 4u) +
+        64u;
+    return cand_aligned + aux_bytes;
 }
 
 /// Scratch bytes required for `draft_head_screen_top1`.
@@ -142,5 +150,17 @@ inline void draft_head_screen_top1(const void*, const void*, uint32_t, const voi
                                    const int32_t*, void*, int32_t*, float*, float*, void*) {}
 
 #endif  // !STRATA_GPU_METAL
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+
+/// Packs `ncols` top-1 token IDs from `draft_head_screen_topk(..., k=1)` into `Likeliest{tok, 1.0f}` entries
+/// (1-CTA PDL-enabled kernel; graph-capture safe; `out` may be device or mapped pinned host memory).
+void draft_head_screen_pack_likeliest(const int32_t* top_tok, int ncols, Likeliest* out, void* stream);
+
+#else
+
+inline void draft_head_screen_pack_likeliest(const int32_t*, int, Likeliest*, void*) {}
+
+#endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
 
 }  // namespace strata::poly

@@ -8,11 +8,13 @@
 //      (DFlash2 top-16 + full sampler chain, MTP one-hot, adversarial out-of-support q, and multi-step chain),
 //      proving exact lossless distribution match (p > 0.05, zero bias).
 //   5. Separate MTP vs DFlash2 cumulative confidence bin tables & adaptive threshold checks (Guesses / DraftCumAdapt).
+#include "cuda_hw_topo.hpp"
 #include "draft_head_screen.hpp"
 #include "guesses.hpp"
 #include "sampler.hpp"
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/poly/kernels.hpp"
 #include "strata/spec/draft_policy.hpp"
 
 #include <cuda_fp16.h>
@@ -1184,6 +1186,281 @@ bool test_guesses_mtp_bins() {
     return ok;
 }
 
+bool test_k1_mcta_parity(bool quick) {
+    std::printf("\n=== Multi-CTA k=1 Fast Rescore Parity + Hostile NaN/Flat + CUDA Graph Replay ===\n");
+    constexpr int64_t kRows = 32768;
+    const int n_in = quick ? 512 : 2048;
+    constexpr uint32_t kType = 14u;  // Q6_K
+    const size_t rbytes = gguf_row_bytes(kType, n_in);
+
+    // Build 32768-row Q6_K table: 256 unique base rows replicated with distinct planted peaks for every test column.
+    std::mt19937 rng(20261228u);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> base_w(256u * (size_t) n_in);
+    for (float& v : base_w) v = nd(rng);
+    std::vector<uint8_t> base_q(256u * rbytes);
+    std::vector<float> base_deq(256u * (size_t) n_in);
+    for (size_t r = 0; r < 256u; ++r) {
+        quantize_and_dequant_row(&base_w[r * (size_t) n_in], n_in, kType, &base_q[r * rbytes],
+                                 &base_deq[r * (size_t) n_in]);
+    }
+
+    std::vector<uint8_t> h_head((size_t) kRows * rbytes);
+    for (int64_t r = 0; r < kRows; ++r) {
+        std::memcpy(&h_head[(size_t) r * rbytes], &base_q[(size_t) (r & 255) * rbytes], rbytes);
+    }
+
+    // Generate 16 query columns:
+    //  - cols 0..12: normal peaked columns with distinct planted winners across chunks 0..7
+    //  - col 13: flat/low-spread column with >200 rows within m-5.0f (exercises Case C overflow guard + peak)
+    //  - col 14: pure Case C flat-tied column (no planted spike; hundreds of rows tie in b == cut -> determinism check)
+    //  - col 15: hostile all-NaN column (exercises empty-candidate fallback)
+    constexpr int kMaxCols = 16;
+    std::vector<float> h_x((size_t) kMaxCols * (size_t) n_in);
+    for (int c = 0; c < kMaxCols; ++c) {
+        const float scale = (c == 13) ? 0.02f : (c == 14 ? 0.005f : 0.45f);
+        for (int j = 0; j < n_in; ++j) h_x[(size_t) c * (size_t) n_in + (size_t) j] = nd(rng) * scale;
+    }
+    for (int j = 0; j < n_in; ++j) {
+        h_x[(size_t) 15 * (size_t) n_in + (size_t) j] = std::numeric_limits<float>::quiet_NaN();
+    }
+
+    // Plant distinct strong peaks in cols 0..13 (leave col 14 purely flat so Case C b == cut tie-break is exercised).
+    std::vector<int> planted_rows(kMaxCols, -1);
+    std::vector<std::vector<float>> planted_deq(kMaxCols);
+    for (int c = 0; c < 14; ++c) {
+        const int target_row = (c * 4093 + 777) % (int) kRows;
+        planted_rows[c] = target_row;
+        std::vector<float> rw((size_t) n_in);
+        const float gain = (c == 13) ? 6.0f : 0.40f;
+        for (int j = 0; j < n_in; ++j) {
+            rw[(size_t) j] = base_w[(size_t) (target_row & 255) * (size_t) n_in + (size_t) j] +
+                             gain * h_x[(size_t) c * (size_t) n_in + (size_t) j];
+        }
+        planted_deq[c].resize((size_t) n_in);
+        quantize_and_dequant_row(rw.data(), n_in, kType, &h_head[(size_t) target_row * rbytes], planted_deq[c].data());
+    }
+
+    // Curated reverse vocab remap to prove vocab_dev remapping on both normal and fallback paths.
+    std::vector<int32_t> h_vocab_rev((size_t) kRows);
+    for (int64_t r = 0; r < kRows; ++r) h_vocab_rev[(size_t) r] = (int32_t) (kRows - 1 - r);
+
+    // Exact FP32 reference argmax for every column c in [0..13] (with identity mapping).
+    std::vector<int32_t> ref_tok(kMaxCols, 0);
+    std::vector<float> ref_val(kMaxCols, -std::numeric_limits<float>::infinity());
+    for (int c = 0; c < 14; ++c) {
+        const float* xc = &h_x[(size_t) c * (size_t) n_in];
+        // Compute 256 base row dots once, then check planted rows.
+        float base_dots[256];
+        for (int b = 0; b < 256; ++b) {
+            double s = 0.0;
+            const float* wb = &base_deq[(size_t) b * (size_t) n_in];
+            for (int j = 0; j < n_in; ++j) s += (double) wb[j] * (double) xc[j];
+            base_dots[b] = (float) s;
+        }
+        float best_v = -std::numeric_limits<float>::infinity();
+        int32_t best_r = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (base_dots[b] > best_v || (base_dots[b] == best_v && b < best_r)) {
+                best_v = base_dots[b];
+                best_r = b;
+            }
+        }
+        for (int pc = 0; pc < 14; ++pc) {
+            const int pr = planted_rows[pc];
+            double s = 0.0;
+            for (int j = 0; j < n_in; ++j) s += (double) planted_deq[pc][(size_t) j] * (double) xc[j];
+            const float fv = (float) s;
+            if (fv > best_v || (fv == best_v && pr < best_r)) {
+                best_v = fv;
+                best_r = pr;
+            }
+        }
+        ref_tok[c] = best_r;
+        ref_val[c] = best_v;
+    }
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    void *d_head = nullptr, *d_screen = nullptr, *d_screen_rev = nullptr, *d_scratch = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_val = nullptr;
+    int32_t *d_tok = nullptr, *d_vocab_rev = nullptr;
+    Likeliest* d_lk = nullptr;
+
+    CK(cudaMalloc(&d_head, h_head.size()));
+    CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_screen, draft_head_screen_bytes(n_in, kRows)));
+    CK(cudaMalloc(&d_screen_rev, draft_head_screen_bytes(n_in, kRows)));
+    CK(cudaMalloc(&d_vocab_rev, (size_t) kRows * sizeof(int32_t)));
+    CK(cudaMemcpy(d_vocab_rev, h_vocab_rev.data(), (size_t) kRows * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_scratch, draft_head_screen_topk_scratch_bytes(kRows, kMaxCols)));
+    CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const size_t xq_col_b = strata::kernels::native_q8_1_bytes(n_in);
+    CK(cudaMalloc(&d_xq, xq_col_b * (size_t) kMaxCols + 4096));
+    CK(cudaMalloc(&d_val, kMaxCols * sizeof(float)));
+    CK(cudaMalloc(&d_tok, kMaxCols * sizeof(int32_t)));
+    CK(cudaMalloc(&d_lk, kMaxCols * sizeof(Likeliest)));
+
+    draft_head_screen_pack(d_head, kType, n_in, kRows, nullptr, kRows, d_screen, st);
+    draft_head_screen_pack(d_head, kType, n_in, kRows, d_vocab_rev, kRows, d_screen_rev, st);
+    for (int c0 = 0; c0 < kMaxCols; c0 += 8) {
+        const int nc = std::min(8, kMaxCols - c0);
+        strata::kernels::native_quantize_q8_1(d_x + (size_t) c0 * n_in,
+                                              static_cast<uint8_t*>(d_xq) + (size_t) c0 * xq_col_b, n_in, nc, st);
+    }
+    CK(cudaStreamSynchronize(st));
+
+    bool ok = true;
+    for (int nc : {4, 8, 16}) {
+        CK(cudaMemsetAsync(d_val, 0, (size_t) nc * sizeof(float), st));
+        CK(cudaMemsetAsync(d_tok, 0xFF, (size_t) nc * sizeof(int32_t), st));
+        CK(cudaMemsetAsync(d_lk, 0, (size_t) nc * sizeof(Likeliest), st));
+        draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, n_in, kRows, nc, /*k=*/1, 1.0f, nullptr,
+                               d_scratch, d_val, d_tok, st);
+        draft_head_screen_pack_likeliest(d_tok, nc, d_lk, st);
+        std::vector<float> h_val((size_t) nc);
+        std::vector<int32_t> h_tok((size_t) nc);
+        std::vector<Likeliest> h_lk((size_t) nc);
+        CK(cudaMemcpyAsync(h_val.data(), d_val, (size_t) nc * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(h_tok.data(), d_tok, (size_t) nc * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(h_lk.data(), d_lk, (size_t) nc * sizeof(Likeliest), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+
+        for (int c = 0; c < nc; ++c) {
+            if (h_lk[c].token != h_tok[c] || h_lk[c].prob != 1.0f) {
+                std::fprintf(stderr, "  FAIL pack_likeliest nc=%d c=%d: got {%d, %.2f} want {%d, 1.00}\n",
+                             nc, c, h_lk[c].token, h_lk[c].prob, h_tok[c]);
+                ok = false;
+            }
+            if (c == 15) {
+                if (h_tok[c] != 0 || !std::isinf(h_val[c]) || h_val[c] > 0.0f) {
+                    std::fprintf(stderr, "  FAIL hostile NaN col nc=%d: got tok=%d val=%.3f\n",
+                                 nc, h_tok[c], h_val[c]);
+                    ok = false;
+                }
+            } else if (c == 14) {
+                if (h_tok[c] < 0 || h_tok[c] >= (int32_t) kRows || !std::isfinite(h_val[c])) {
+                    std::fprintf(stderr, "  FAIL flat Case C col nc=%d: got tok=%d val=%.3f\n",
+                                 nc, h_tok[c], h_val[c]);
+                    ok = false;
+                }
+            } else {
+                const float diff = std::fabs(h_val[c] - ref_val[c]);
+                if (h_tok[c] != ref_tok[c] || diff > 1e-3f) {
+                    std::fprintf(stderr, "  FAIL k1_mcta nc=%d c=%d: got tok=%d (%.5f) want tok=%d (%.5f)\n",
+                                 nc, c, h_tok[c], h_val[c], ref_tok[c], ref_val[c]);
+                    ok = false;
+                }
+            }
+        }
+
+        // Also test determinism across repeated runs (incl. Case C flat-tied col 14), CUDA Graph replay,
+        // curated vocab_dev remap, and STRATA_CUDA_AUTOTUNE=0 atomic rollback fallback for nc = 16.
+        if (nc == 16) {
+            for (int rep = 0; rep < 3; ++rep) {
+                CK(cudaMemsetAsync(d_tok, 0xCC, (size_t) nc * sizeof(int32_t), st));
+                draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, n_in, kRows, nc, /*k=*/1, 1.0f, nullptr,
+                                       d_scratch, d_val, d_tok, st);
+                std::vector<int32_t> rep_tok((size_t) nc);
+                CK(cudaMemcpyAsync(rep_tok.data(), d_tok, (size_t) nc * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                if (rep_tok != h_tok) {
+                    std::fprintf(stderr, "  FAIL k1_mcta determinism mismatch on rep=%d (col14 got=%d want=%d)\n",
+                                 rep, rep_tok[14], h_tok[14]);
+                    ok = false;
+                }
+            }
+
+            // STRATA_CUDA_AUTOTUNE=0 rollback: forces fallback to dispatch_topk_rescore; must still match
+            // exact top-1 on cols 0..13 and unified hostile-NaN fallback (0) on col 15!
+            cuda_detail::set_cuda_autotune_override_for_test(0);
+            CK(cudaMemsetAsync(d_tok, 0xFF, (size_t) nc * sizeof(int32_t), st));
+            draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, n_in, kRows, nc, /*k=*/1, 1.0f, nullptr,
+                                   d_scratch, d_val, d_tok, st);
+            std::vector<int32_t> fb_tok((size_t) nc);
+            std::vector<float> fb_val((size_t) nc);
+            CK(cudaMemcpyAsync(fb_tok.data(), d_tok, (size_t) nc * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(fb_val.data(), d_val, (size_t) nc * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            cuda_detail::set_cuda_autotune_override_for_test(-1);
+            for (int c = 0; c < 14; ++c) {
+                if (fb_tok[c] != ref_tok[c]) {
+                    std::fprintf(stderr, "  FAIL autotune=0 fallback top1 c=%d: got %d want %d\n",
+                                 c, fb_tok[c], ref_tok[c]);
+                    ok = false;
+                }
+            }
+            if (fb_tok[15] != 0 || !std::isinf(fb_val[15]) || fb_val[15] > 0.0f) {
+                std::fprintf(stderr, "  FAIL autotune=0 fallback NaN col: got tok=%d val=%.3f\n",
+                             fb_tok[15], fb_val[15]);
+                ok = false;
+            }
+
+            draft_head_screen_topk(d_screen_rev, d_head, kType, d_xq, d_x, n_in, kRows, nc, /*k=*/1, 1.0f,
+                                   d_vocab_rev, d_scratch, d_val, d_tok, st);
+            draft_head_screen_pack_likeliest(d_tok, nc, d_lk, st);
+            std::vector<int32_t> eager_tok((size_t) nc);
+            std::vector<Likeliest> eager_lk((size_t) nc);
+            CK(cudaMemcpyAsync(eager_tok.data(), d_tok, (size_t) nc * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(eager_lk.data(), d_lk, (size_t) nc * sizeof(Likeliest), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            // Hostile NaN column with vocab_dev must fall back to vocab_dev[0] == kRows - 1.
+            if (eager_tok[15] != (int32_t) (kRows - 1)) {
+                std::fprintf(stderr, "  FAIL hostile NaN vocab_dev fallback: got %d want %lld\n",
+                             eager_tok[15], (long long) (kRows - 1));
+                ok = false;
+            }
+            for (int c = 0; c < 14; ++c) {
+                if (eager_tok[c] != ref_tok[c]) {
+                    std::fprintf(stderr, "  FAIL curated vocab_dev k1_mcta c=%d: got %d want %d\n",
+                                 c, eager_tok[c], ref_tok[c]);
+                    ok = false;
+                }
+            }
+
+            CK(cudaMemsetAsync(d_tok, 0xAA, (size_t) nc * sizeof(int32_t), st));
+            CK(cudaMemsetAsync(d_lk, 0xAA, (size_t) nc * sizeof(Likeliest), st));
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            draft_head_screen_topk(d_screen_rev, d_head, kType, d_xq, d_x, n_in, kRows, nc, /*k=*/1, 1.0f,
+                                   d_vocab_rev, d_scratch, d_val, d_tok, st);
+            draft_head_screen_pack_likeliest(d_tok, nc, d_lk, st);
+            CK(cudaStreamEndCapture(st, &graph));
+            CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            CK(cudaGraphDestroy(graph));
+            CK(cudaGraphLaunch(exec, st));
+            std::vector<int32_t> graph_tok((size_t) nc);
+            std::vector<Likeliest> graph_lk((size_t) nc);
+            CK(cudaMemcpyAsync(graph_tok.data(), d_tok, (size_t) nc * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(graph_lk.data(), d_lk, (size_t) nc * sizeof(Likeliest), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            CK(cudaGraphExecDestroy(exec));
+            if (graph_tok != eager_tok ||
+                std::memcmp(graph_lk.data(), eager_lk.data(), (size_t) nc * sizeof(Likeliest)) != 0) {
+                std::fprintf(stderr, "  FAIL k1_mcta CUDA Graph replay mismatch\n");
+                ok = false;
+            }
+        }
+    }
+
+    cudaFree(d_head);
+    cudaFree(d_screen);
+    cudaFree(d_screen_rev);
+    cudaFree(d_vocab_rev);
+    cudaFree(d_scratch);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    cudaFree(d_val);
+    cudaFree(d_tok);
+    cudaFree(d_lk);
+    CK(cudaStreamDestroy(st));
+    std::printf("[K1-MCTA] rows=%lld n_in=%d ncols={4,8,16} + NaN + flat + curated + Graph : %s\n",
+                (long long) kRows, n_in, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1231,6 +1508,9 @@ int main(int argc, char** argv) {
 
     // Test 5: Separate MTP vs DFlash2 confidence bins
     ok &= test_guesses_mtp_bins();
+
+    // Test 6: Multi-CTA k=1 fast rescore parity, hostile NaN/flat, curated vocab, pack_likeliest, & CUDA Graph
+    ok &= test_k1_mcta_parity(quick);
 
     std::printf("\ndraft_head_screen_test OVERALL: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

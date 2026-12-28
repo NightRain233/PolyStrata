@@ -7,12 +7,14 @@
 #include "batch_df2_policy.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -837,6 +839,8 @@ nvfp4_x2_quant_128t_kernel(const float* __restrict__ x, uint8_t* __restrict__ xq
 #endif
 }
 
+#include "moe_nvfp4_fused_aux.cuh"
+
 template <int MAX_SUB>
 __global__ void nvfp4_swiglu_quant_kernel(const float* __restrict__ gu, uint8_t* __restrict__ xq, int n_ff, int rows,
                                           float limit, int n_expert, const int32_t* __restrict__ ex_ids,
@@ -1280,11 +1284,26 @@ void run_tc_path(const MoeNvfp4Sm120Args& a, const ScratchSnapshot& sc, cudaStre
     const float* x_scales = row_scales(sc.xq, a.n_tok, a.n_embd);
     const float* h_scales = row_scales(sc.hq, rr, a.n_ff);
 
-    nvfp4_moe_group_wide_kernel<BN><<<1, 512, 0, cs>>>(a.ids, rr, a.n_used, a.n_expert, sc.grp);
-    ck_launch("nvfp4_moe_group_wide_kernel");
+    bool used_fused_aux = false;
+    if constexpr (BN == 16) {
+        if (a.router_logits != nullptr && a.route_ids != nullptr && a.wts != nullptr) {
+            strata::kernels::launch_pdl(
+                nvfp4_fused_route_group_x2q_kernel<BN>, dim3(static_cast<unsigned>(1 + a.n_tok)), dim3(512), 0, cs,
+                a.router_logits, a.n_expert, a.n_used, a.n_tok,
+                a.route_gate, a.route_in_scale, a.route_bias, a.route_escale,
+                a.route_norm, a.route_w_scale, a.route_bias_from_rank,
+                a.route_ids, a.wts, sc.grp, a.x, sc.xq, a.n_embd);
+            ck_launch("nvfp4_fused_route_group_x2q_kernel");
+            used_fused_aux = true;
+        }
+    }
+    if (!used_fused_aux) {
+        nvfp4_moe_group_wide_kernel<BN><<<1, 512, 0, cs>>>(a.ids, rr, a.n_used, a.n_expert, sc.grp);
+        ck_launch("nvfp4_moe_group_wide_kernel");
 
-    nvfp4_x2_quant_128t_kernel<<<static_cast<unsigned>(a.n_tok), 128, 0, cs>>>(a.x, sc.xq, a.n_embd, a.n_tok);
-    ck_launch("nvfp4_x2_quant_128t_kernel");
+        nvfp4_x2_quant_128t_kernel<<<static_cast<unsigned>(a.n_tok), 128, 0, cs>>>(a.x, sc.xq, a.n_embd, a.n_tok);
+        ck_launch("nvfp4_x2_quant_128t_kernel");
+    }
 
     const unsigned gy = static_cast<unsigned>(max_tiles_bound(rr, a.n_expert, BN));
     const dim3 grid_gu(static_cast<unsigned>(2 * ((a.n_ff + BM - 1) / BM)), gy);
@@ -1388,7 +1407,8 @@ bool moe_nvfp4_sm120_built(void* stream) noexcept {
         cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 16, 4, 1, 256, true>) == cudaSuccess &&
         cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 16, 4, 1, 128, true>) == cudaSuccess &&
         cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 32, 4, 1, 256, false>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 32, 4, 1, 128, false>) == cudaSuccess;
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 32, 4, 1, 128, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_fused_route_group_x2q_kernel<16>) == cudaSuccess;
     if (!attrs_ok) {
         if (!pending) (void) cudaGetLastError();
         g_built_known[dev].store(1, std::memory_order_release);
@@ -1521,7 +1541,7 @@ void moe_nvfp4_sm120_release(void* stream) noexcept {
 }
 
 bool moe_nvfp4_sm120_run(const MoeNvfp4Sm120Args& args, void* stream) {
-    if (!args.table || !args.ids || !args.x || !args.out) return false;
+    if (!args.table || !args.x || !args.out) return false;
     if (args.n_expert <= 0 || args.n_tok < 1 || args.n_used < 1) return false;
     const int64_t rr64 = static_cast<int64_t>(args.n_tok) * static_cast<int64_t>(args.n_used);
     if (rr64 < 1 || rr64 > kMoeNvfp4Sm120MaxSlots) return false;
@@ -1531,6 +1551,15 @@ bool moe_nvfp4_sm120_run(const MoeNvfp4Sm120Args& args, void* stream) {
     if (((args.up_off | args.down_off) & 7u) != 0u) return false;
 
     const bool use_tc = (args.n_tok >= 6);
+    if (args.router_logits != nullptr) {
+        if (!use_tc || !args.route_ids || !args.wts ||
+            args.n_expert > 256 || args.n_used > 16 || args.n_tok > 32 ||
+            (args.n_embd % 16) != 0 || args.n_embd > 4096) {
+            return false;
+        }
+    } else if (!args.ids) {
+        return false;
+    }
     if (use_tc) {
         if (!args.g_buf || (reinterpret_cast<uintptr_t>(args.g_buf) & 15u) != 0u) return false;
     } else {

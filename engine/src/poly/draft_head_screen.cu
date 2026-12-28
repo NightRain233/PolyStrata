@@ -4,8 +4,10 @@
 // Supports CUDA sm_75-sm_120 (m16n8k32 INT8 TC on sm_80+, bit-exact DP4A fallback on sm_75 and AMD HIP).
 #include "draft_head_screen.hpp"
 
+#include "cuda_hw_topo.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/poly/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1025,9 +1027,16 @@ __global__ void __launch_bounds__(512) screen_topk_rescore_kernel(
             out_tok[rank] = vocab_dev ? vocab_dev[r] : r;
         }
     }
-    for (int j = n + tid; j < k; j += 512) {
-        out_val[j] = ninf;
-        out_tok[j] = -1;
+    if (n == 0 && k == 1) {
+        if (tid == 0) {
+            out_val[0] = ninf;
+            out_tok[0] = vocab_dev ? vocab_dev[0] : 0;
+        }
+    } else {
+        for (int j = n + tid; j < k; j += 512) {
+            out_val[j] = ninf;
+            out_tok[j] = -1;
+        }
     }
     pdl_trigger();
 }
@@ -1430,6 +1439,8 @@ void dispatch_top1(const void* screen, const uint8_t* head, uint32_t src_type, c
     }
 }
 
+#include "draft_head_screen_k1_mcta.cuh"
+
 }  // namespace
 
 void draft_head_screen_pack(const void* head_src, uint32_t src_type, int n_in, int64_t src_rows,
@@ -1490,6 +1501,32 @@ void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t s
     }
 
     const uint8_t* h = static_cast<const uint8_t*>(head_src);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (k == 1 && ncols >= 2 && n_rows >= 32768 && draft_head_screen_width_supported(n_in) &&
+        cuda_detail::cuda_autotune_enabled()) {
+        switch (n_in) {
+        case 512:
+            dispatch_k1_mcta_rescore<512>(h, src_type, x_f32, tiles, cand, scratch, ncols, head_scale, vocab_dev,
+                                          out_val, out_tok, s);
+            break;
+        case 1024:
+            dispatch_k1_mcta_rescore<1024>(h, src_type, x_f32, tiles, cand, scratch, ncols, head_scale, vocab_dev,
+                                           out_val, out_tok, s);
+            break;
+        case 2048:
+            dispatch_k1_mcta_rescore<2048>(h, src_type, x_f32, tiles, cand, scratch, ncols, head_scale, vocab_dev,
+                                           out_val, out_tok, s);
+            break;
+        case 3072:
+            dispatch_k1_mcta_rescore<3072>(h, src_type, x_f32, tiles, cand, scratch, ncols, head_scale, vocab_dev,
+                                           out_val, out_tok, s);
+            break;
+        default: throw std::invalid_argument("draft_head_screen_topk: unsupported n_in");
+        }
+        check_screen_err("topk_k1_mcta");
+        return;
+    }
+#endif
     switch (n_in) {
     case 512: dispatch_topk_rescore<512>(h, src_type, x_f32, tiles, cand, ncols, k, head_scale, vocab_dev, out_val, out_tok, s); break;
     case 1024: dispatch_topk_rescore<1024>(h, src_type, x_f32, tiles, cand, ncols, k, head_scale, vocab_dev, out_val, out_tok, s); break;
@@ -1625,6 +1662,17 @@ __global__ void __launch_bounds__(32) screen_sample_topk16_kernel(
     pdl_trigger();
 }
 
+__global__ void __launch_bounds__(64)
+screen_pack_likeliest_kernel(const int32_t* top_tok, int ncols, Likeliest* out) {
+    pdl_wait();
+    const int i = (int) blockIdx.x * 64 + (int) threadIdx.x;
+    if (i < ncols) {
+        out[i].token = top_tok[i];
+        out[i].prob = 1.0f;
+    }
+    pdl_trigger();
+}
+
 }  // namespace
 
 void draft_head_screen_sample_topk16(const float* top_val, const int32_t* top_tok, int k, float draw_temp,
@@ -1636,6 +1684,17 @@ void draft_head_screen_sample_topk16(const float* top_val, const int32_t* top_to
     launch_pdl(screen_sample_topk16_kernel, dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream),
                top_val, top_tok, k, draw_temp, seed, counter, out_id, out_prob, out_q_ids, out_q_p);
     check_screen_err("sample_topk16");
+}
+
+void draft_head_screen_pack_likeliest(const int32_t* top_tok, int ncols, Likeliest* out, void* stream) {
+    if (ncols <= 0) return;
+    if (!top_tok || !out) {
+        throw std::invalid_argument("draft_head_screen_pack_likeliest: null pointer");
+    }
+    const unsigned blocks = (unsigned) ((ncols + 63) / 64);
+    launch_pdl(screen_pack_likeliest_kernel, dim3(blocks), dim3(64), 0, static_cast<cudaStream_t>(stream),
+               top_tok, ncols, out);
+    check_screen_err("pack_likeliest");
 }
 
 }  // namespace strata::poly

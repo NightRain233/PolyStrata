@@ -82,6 +82,7 @@ void test_chunked_release_aligned_and_unaligned() {
 
             std::vector<std::pair<uintptr_t, uintptr_t>> released;
             PleWarmer warmer;
+            CHECK(!warmer.completed());
             CHECK(warmer.start(
                 base, total, kPg, kChunk, nullptr,
                 [&](const uint8_t* p, size_t n) {
@@ -91,6 +92,7 @@ void test_chunked_release_aligned_and_unaligned() {
             warmer.wait();
 
             CHECK(!warmer.active());
+            CHECK(warmer.completed());
             // All chunks were released during warming, so active WS touched_bytes remains 0.
             CHECK(warmer.touched_bytes() == 0);
             CHECK(released.size() >= 3);
@@ -118,6 +120,7 @@ void test_no_release_mode_touched_and_idempotency() {
 
     size_t willneed_bytes = 0;
     PleWarmer warmer;
+    CHECK(!warmer.completed());
     CHECK(warmer.start(
         buf.data(), buf.size(), kPg, kChunk,
         [&](const uint8_t*, size_t n) { willneed_bytes += n; }, nullptr));
@@ -125,6 +128,7 @@ void test_no_release_mode_touched_and_idempotency() {
 
     CHECK(willneed_bytes == buf.size());
     CHECK(warmer.touched_bytes() == buf.size());
+    CHECK(warmer.completed());
 
     int drop_calls = 0;
     auto drop_fn = [&](const uint8_t* p, size_t n) -> size_t {
@@ -132,11 +136,12 @@ void test_no_release_mode_touched_and_idempotency() {
         return ple_interior_pages(p, n, kPg).bytes();
     };
 
-    // First drop advises once and resets touched_bytes to 0.
+    // First drop advises once and resets touched_bytes to 0 and completed() to false.
     const size_t freed1 = warmer.drop_pages(buf.data(), buf.size(), /*force=*/false, drop_fn);
     CHECK(drop_calls == 1);
     CHECK(freed1 == interior.bytes());
     CHECK(warmer.touched_bytes() == 0);
+    CHECK(!warmer.completed());
 
     // Second idle non-forced drop is a strict no-op (idempotent).
     const size_t freed2 = warmer.drop_pages(buf.data(), buf.size(), /*force=*/false, drop_fn);
@@ -198,7 +203,25 @@ void test_mid_warm_stop_drop_race_and_restart() {
     CHECK(!saw_overlap.load(std::memory_order_acquire));
     CHECK(drop_calls.load(std::memory_order_relaxed) == 1);
     CHECK(!warmer.active());
+    CHECK(!warmer.completed());
     CHECK(freed == 0); // release_chunk mode already released chunks; no false freed inflation
+
+    // Stopping early (without drop_pages) must leave completed() == false.
+    entered_release.store(false, std::memory_order_release);
+    CHECK(warmer.start(
+        buf.data(), buf.size(), kPg, kChunk, nullptr,
+        [&](const uint8_t*, size_t) {
+            entered_release.store(true, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }));
+    const auto deadline_early = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!entered_release.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline_early) {
+        std::this_thread::yield();
+    }
+    warmer.stop();
+    CHECK(!warmer.active());
+    CHECK(!warmer.completed());
 
     // Concurrent stop() + drop_pages() from two threads must also serialize cleanly without double-join or hang.
     entered_release.store(false, std::memory_order_release);
@@ -234,11 +257,13 @@ void test_mid_warm_stop_drop_race_and_restart() {
     CHECK(warmer.start(buf.data(), buf.size(), kPg, kChunk, nullptr, nullptr));
     warmer.wait();
     CHECK(!warmer.active());
+    CHECK(warmer.completed());
     CHECK(warmer.touched_bytes() == buf.size());
     const size_t freed_after_restart =
         warmer.drop_pages(buf.data(), buf.size(), /*force=*/false,
                           [&](const uint8_t* p, size_t n) { return ple_interior_pages(p, n, kPg).bytes(); });
     CHECK(freed_after_restart == ple_interior_pages(buf.data(), buf.size(), kPg).bytes());
+    CHECK(!warmer.completed());
 }
 
 void test_real_os_file_mmap_standby_release() {

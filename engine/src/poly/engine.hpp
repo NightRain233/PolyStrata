@@ -2080,6 +2080,24 @@ protected:
                           int stride);
     /// card_moe() has put a new set of experts in VRAM on the card (d_slots_), before the call's launches.
     virtual void slots_moved() {}
+    /// Parameters for opt-in fused GPU routing inside NVFP4 SM120 MoE (`STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX=1`).
+    struct CardRouteParams {
+        int gate = 0;
+        float in_scale = 1.0f;
+        const float* bias = nullptr;
+        const float* escale = nullptr;
+        bool norm = true;
+        float w_scale = 0.0f;
+        int bias_from_rank = 0;
+    };
+
+    /// Returns true and fills `out` when `route_card(il, n, ...)` is a pure `route_rows()` call that can be fused
+    /// into `moe_nvfp4_sm120_run()`. Returning false keeps the standalone `route_card()` call.
+    virtual bool card_route_params(int il, int n, CardRouteParams& out) const {
+        (void) il, (void) n, (void) out;
+        return false;
+    }
+
     /// A prompt batch's routing on the card: n tokens' experts and weights from their scores in rl_, n_used_ a token
     /// into ids and w (on the card), what route() gives them up to the last bits of a weight.  False: the host routes.
     /// moe_card() routes a few tokens with it too (n < kStageRows), where --cache-bias applies as in route_cached().
@@ -3860,7 +3878,17 @@ protected:
         }
     }
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
-                               float* out_h = nullptr);
+                               float* out_h = nullptr, bool need_prob = true);
+    /// Opt-in 1-graph device-chained multi-hop batch draft (`STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH=1`, default OFF).
+    /// Returns true if all `m` active sequences were drafted across `max_depth` hops; false falls back to the loop.
+    virtual bool try_draft_many_chain_graph(const int* active_idx, const int* active_seqs,
+                                            const int64_t* active_pos0, const int32_t* active_toks,
+                                            int m, int max_depth,
+                                            int32_t* out_drafts_flat, int* out_n_drafts, int stride) {
+        (void) active_idx; (void) active_seqs; (void) active_pos0; (void) active_toks;
+        (void) m; (void) max_depth; (void) out_drafts_flat; (void) out_n_drafts; (void) stride;
+        return false;
+    }
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int> step_first_;                              ///< row offset per sequence in step_multi()
     std::vector<int64_t> step_pos0_;                           ///< start pos per sequence in step_multi()

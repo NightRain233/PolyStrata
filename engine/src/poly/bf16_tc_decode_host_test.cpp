@@ -28,7 +28,7 @@ static_assert(kBf16TcDecodeMinOutSum == 1024);
 static_assert(kBf16TcR128MinRows == 8);
 static_assert(kBf16TcR128MaxRows == 128);
 static_assert(kBf16TcR128MinK == 128);
-static_assert(kBf16TcR128NarrowMinRows == 16);
+static_assert(kBf16TcR128NarrowMinRows == 32);
 static_assert(kBf16TcR128NarrowMinOutSum == 16);
 static_assert(!parse_cuda_bf16_tc_decode_env(nullptr));
 static_assert(!parse_cuda_bf16_tc_decode_env(""));
@@ -162,9 +162,13 @@ void test_fit_boundaries() {
     CHECK(!cuda_bf16_tc_decode_fit(w1, w2, reinterpret_cast<const float*>(x_buf + 8), 2048, 1024, 1024, 16));
     CHECK(!cuda_bf16_tc_decode_fit(w1, w2, reinterpret_cast<const float*>(x_buf + 12), 2048, 1024, 1024, 16));
 
-    // R128 boundaries: rows in [8, 128], n_in >= 128 multiple of 64, narrow out_sum >= 16 at rows >= 16.
+    // R128 boundaries: rows in [8, 128], n_in >= 128 multiple of 64, narrow out_sum >= 16 at rows >= 32.
     CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 7));
     CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 8));
+    CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 16));
+    CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 24));
+    CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 31));
+    CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 32));
     CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 65));
     CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 104));
     CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 2048, 0, 128));
@@ -173,11 +177,17 @@ void test_fit_boundaries() {
     CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 128, 2048, 0, 16));
     CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 192, 2048, 0, 16));
     CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 160, 2048, 0, 16));
-    // Narrow shapes: rejected for rows < 16 or out_sum < 16; accepted for rows >= 16 and out_sum >= 16.
+    // Narrow shapes: rejected for rows < 32 or out_sum < 16; accepted for rows >= 32 and out_sum >= 16.
     CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 16, 0, 15));
-    CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 15, 0, 16));
-    CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 0, 0, 16));
-    CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 16, 0, 16));
+    CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 16, 0, 16));
+    CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 32, 0, 24));
+    CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 256, 0, 31));
+    CHECK(!cuda_bf16_tc_r128_fit(w1, w2, x, 2048, 256, 1, 16));
+    CHECK(!cuda_bf16_tc_r128_fit(w1, w2, x, 2048, 256, 1, 31));
+    CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 15, 0, 32));
+    CHECK(!cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 0, 0, 32));
+    CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 16, 0, 32));
+    CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 32, 0, 64));
     CHECK(cuda_bf16_tc_r128_fit(w1, nullptr, x, 2048, 32, 0, 104));
     CHECK(cuda_bf16_tc_r128_fit(w1, w2, x, 2048, 32, 32, 128));
     CHECK(cuda_bf16_tc_r128_fit(w1, w2, x, 2048, 256, 1, 104));
