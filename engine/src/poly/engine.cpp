@@ -3251,10 +3251,12 @@ size_t Engine::kv_step_bytes() const {
             b += up_to((size_t) ((grow + k.per - 1) / k.per) * k.bytes, unit);
         }
     };
-    add_kv(kv_);
+    if (kv_vec_can_grow(opt_.kv_resident, kv_rows_, metal_hk_flat_prefill_active_)) add_kv(kv_);
     add_kv(kv_lazy_);
     for (const Seq& q : seqs_) {
-        if (!q.kv.empty()) add_kv(q.kv);
+        if (!q.kv.empty() && kv_vec_can_grow(opt_.kv_resident, q.kv_rows, /*metal_hk_flat_prefill_active=*/false)) {
+            add_kv(q.kv);
+        }
         if (!q.kv_lazy.empty()) add_kv(q.kv_lazy);
     }
     return b;
@@ -9763,6 +9765,10 @@ void Engine::demote_kv(bool force) {
             (e->prompt_lends_ && !e->prompt_lent_) || (e->work_map_.base != 0 && !e->work_lent_);
         c.carry_mapped = e->carry_lent_;
         c.lend_mapped = !e->lent_maps_.empty();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        c.cuda_agg_cut = e->cuda_agg_cut_;
+        c.cuda_agg_mapped = e->cuda_agg_lent_;
+#endif
         return c;
     };
     const auto store_cuts = [](Engine* e, const PendingLoanCuts& c) {
@@ -9770,6 +9776,9 @@ void Engine::demote_kv(bool force) {
         e->prompt_cut_ = c.prompt_cut;
         e->carry_cut_ = c.carry_cut;
         e->lend_cut_ = c.lend_cut;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        e->cuda_agg_cut_ = c.cuda_agg_cut;
+#endif
     };
     struct CardCutBaseline {
         Engine* eng = nullptr;
@@ -15776,11 +15785,18 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
                 (prompt_lends_ && !prompt_lent_) || (work_map_.base != 0 && !work_lent_);
             c.carry_mapped = carry_lent_;
             c.lend_mapped = !lent_maps_.empty();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            c.cuda_agg_cut = cuda_agg_cut_;
+            c.cuda_agg_mapped = cuda_agg_lent_;
+#endif
             deduct_unlent_cuts(c, gained);
             stage_cut_ = c.stage_cut;
             prompt_cut_ = c.prompt_cut;
             carry_cut_ = c.carry_cut;
             lend_cut_ = c.lend_cut;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            cuda_agg_cut_ = c.cuda_agg_cut;
+#endif
         };
         if (released > 0 || kv_freed_direct > 0 || need_arena > 0) {
             std::fprintf(stderr,
@@ -15876,11 +15892,18 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
                 (prompt_lends_ && !prompt_lent_) || (work_map_.base != 0 && !work_lent_);
             c.carry_mapped = carry_lent_;
             c.lend_mapped = !lent_maps_.empty();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            c.cuda_agg_cut = cuda_agg_cut_;
+            c.cuda_agg_mapped = cuda_agg_lent_;
+#endif
             deduct_unlent_cuts(c, gained);
             stage_cut_ = c.stage_cut;
             prompt_cut_ = c.prompt_cut;
             carry_cut_ = c.carry_cut;
             lend_cut_ = c.lend_cut;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            cuda_agg_cut_ = c.cuda_agg_cut;
+#endif
         };
         if (pool_on_) {
             const size_t cur_vpool = vpool_bytes();
@@ -16821,9 +16844,31 @@ void Engine::end_read(bool allow_refill) {
         }
 #endif
         const size_t total_reclaim = reclaim + decode_freed;
-        if ((exp_ || slab_experts_enabled()) && total_reclaim > 0) {
-            const size_t grow = std::min(total_reclaim, reclaimable_cache_headroom());
-            if (grow > 0) {
+        const bool has_arena_room = (exp_ != nullptr && arena_.mapped < arena_.reserved);
+        const bool loan_ret_active = loan_ret_.active();
+        const bool cached_all = all_cached();
+        const bool drain_eligible_pre =
+            demote_reclaim_ && pool_on_ && kv_demoted_ && allow_refill && !freeze_experts_ && !cached_all &&
+            has_arena_room && !loan_ret_active && (total_reclaim > 0 || unmapped_any);
+        bool in_shrink_cooldown = false;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (drain_eligible_pre && !vram_physical_) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            in_shrink_cooldown = wddm_hyst_.in_shrink_cooldown(now_ms);
+        }
+#endif
+        const bool drain_demoted_vpool =
+            drain_eligible_pre &&
+            should_attempt_end_read_vpool_drain(demote_reclaim_, pool_on_, kv_demoted_, allow_refill,
+                                                freeze_experts_, cached_all, in_shrink_cooldown, unmapped_any,
+                                                total_reclaim, vpool_bytes(), kv_step_bytes(), kArenaPiece,
+                                                has_arena_room, loan_ret_active);
+        if ((exp_ || slab_experts_enabled()) && (total_reclaim > 0 || drain_demoted_vpool)) {
+            const size_t headroom = reclaimable_cache_headroom();
+            const size_t grow = compute_end_read_vpool_grow(total_reclaim, headroom, drain_demoted_vpool);
+            const bool do_grow = (grow >= kArenaPiece) || (total_reclaim > 0 && grow > 0);
+            if (do_grow) {
                 const size_t before_grow = expert_cache_bytes();
                 grow_cache(grow, true);
                 const size_t after_grow = expert_cache_bytes();
@@ -16842,8 +16887,10 @@ void Engine::end_read(bool allow_refill) {
                     finish_async_loan_return(true);
                 }
 #endif
-            } else held_is_budget();
-            const size_t residual = residual_stage_cut_after_merged_reclaim(reclaim, grow);
+            } else if (total_reclaim > 0 || unmapped_any) {
+                held_is_budget();
+            }
+            const size_t residual = residual_stage_cut_after_merged_reclaim(reclaim, do_grow ? std::min(reclaim, grow) : 0);
             if (residual > 0) {
                 stage_cut_ += residual;
                 reset_vram_poll_state();
@@ -38657,6 +38704,7 @@ int Engine::step_windows_max_rows() const {
 
 void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n,
                           const PolyTreeSpec* trees) {
+    ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -39269,6 +39317,7 @@ void Engine::step_multi(const int* seqs, const int32_t* tokens, int n, const int
 
 void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses,
                        const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride) {
+    ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     const bool is_multi = (multi_drafts != nullptr && multi_n_drafts != nullptr);
     const bool is_multi_mtp = is_multi && draft_ && !block_guess_ && opt_.draft_model.empty() && step_h_ != nullptr;
@@ -41094,6 +41143,7 @@ void Engine::keep_step_multi(const int* kept) {
 
 void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_counts, int n,
                         const uint8_t* pad_mask) {
+    ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -42624,6 +42674,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 }
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
+    ForegroundDecodeGuard fg_dec(*this, n <= 16);
     PhaseProfScope prof_scope(n > 1 ? ProfPhase::Prefill : ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     eval_aborted_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -46027,6 +46078,7 @@ bool Engine::split_all_stages_ro_ready(int t) const {
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
 void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, const PolyTreeSpec16* tree16) {
+    ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, t, !recording_);
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -46345,6 +46397,7 @@ int Engine::max_burst_window() const {
 
 void Engine::burst_window(const int32_t* tokens, int t, bool picks,
                           const std::function<bool(int off, int count)>& on_slice, bool keep_logits) {
+    ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, t, !recording_);
     full_graph_synced_ = false;
     topk_active_ = false;

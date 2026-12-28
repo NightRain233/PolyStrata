@@ -74,4 +74,43 @@ inline size_t drop_ple_mmap_pages(const uint8_t* p, size_t n) noexcept {
 #endif
 }
 
+// RAII guard lowering the current thread's CPU and I/O priority while background PLE warming runs.
+// On Windows, THREAD_MODE_BACKGROUND_BEGIN drops CPU scheduling and disk I/O to VeryLow priority
+// so background page-in does not contend with foreground decode; falls back to THREAD_PRIORITY_IDLE
+// when background mode is unavailable. Strict no-op on non-Windows platforms.
+class PleWarmerBackgroundGuard {
+public:
+    PleWarmerBackgroundGuard() noexcept {
+#if defined(_WIN32)
+        if (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) {
+            bg_mode_ = true;
+        } else {
+            (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        }
+#endif
+    }
+
+    ~PleWarmerBackgroundGuard() {
+#if defined(_WIN32)
+        if (bg_mode_) {
+            (void) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        }
+#endif
+    }
+
+    PleWarmerBackgroundGuard(const PleWarmerBackgroundGuard&) = delete;
+    PleWarmerBackgroundGuard& operator=(const PleWarmerBackgroundGuard&) = delete;
+    PleWarmerBackgroundGuard(PleWarmerBackgroundGuard&&) = delete;
+    PleWarmerBackgroundGuard& operator=(PleWarmerBackgroundGuard&&) = delete;
+
+private:
+#if defined(_WIN32)
+    bool bg_mode_ = false;
+#endif
+};
+
+inline PleWarmerBackgroundGuard ple_warmer_enter_background() noexcept {
+    return PleWarmerBackgroundGuard{};
+}
+
 }  // namespace strata::poly

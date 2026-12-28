@@ -262,6 +262,10 @@ protected:
     }
 #endif
     size_t shrink_arch_host_ram(size_t target_bytes) override;
+    void on_foreground_decode(bool active) noexcept override {
+        if (active) ple_warmer_.pause();
+        else ple_warmer_.resume();
+    }
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }

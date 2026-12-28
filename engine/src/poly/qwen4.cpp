@@ -738,7 +738,7 @@ bool Qwen4::cuda_draft_graph_enabled() noexcept {
     static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_GRAPH");
         if (!v || !*v) return -1;
-        return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return cuda_detail::resolve_cuda_draft_graph_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
     return cuda_detail::active_cuda_tier_defaults().cuda_draft_graph;
@@ -7960,14 +7960,18 @@ void Qwen4::start_ple_warmer() {
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
     // holds the entire PLE table alongside pending cold routed experts, conversation cache, and >= 4 GiB headroom.
     if (!should_warm_ple_table(avail, total, pending_cold, conv_cache)) return;
+#if defined(_WIN32)
+    // On Windows, warm in 64 MiB chunks (16x fewer VirtualUnlock TLB shootdowns) at background
+    // CPU + VeryLow I/O priority, releasing each warmed chunk from active Working Set to Standby List
+    // so warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
+    constexpr size_t kChunk = size_t(64) << 20;
+    const size_t pg = ple_os_page_bytes();
+    auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
+    auto enter_bg = []() noexcept -> PleWarmerBackgroundGuard { return ple_warmer_enter_background(); };
+    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk, enter_bg);
+#else
     constexpr size_t kChunk = size_t(4) << 20;
     const size_t pg = ple_os_page_bytes();
-#if defined(_WIN32)
-    // On Windows, release each warmed chunk from the active Working Set to the Standby List so
-    // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
-    auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
-    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
-#else
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
     (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
 #endif
@@ -23828,6 +23832,7 @@ void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
 }
 
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
+    PleWarmer::PauseGuard ple_pause(ple_warmer_);
     const size_t dh = (size_t) hc_dim_;
     if (draft_pos_ < pos_) {
         zero_draft_gap(draft_pos_, pos_ + n);
@@ -23869,6 +23874,7 @@ void Qwen4::curated_head(float* logits, int rows, bool fast_tc) {
 #endif
 
 void Qwen4::draft_step(int32_t token, int i) {
+    PleWarmer::PauseGuard ple_pause(ple_warmer_);
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));

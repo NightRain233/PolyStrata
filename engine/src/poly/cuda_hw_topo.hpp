@@ -335,6 +335,10 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.win_low_ram_policy = true;
         } else {
             d.bulk_pin_mirror = true;
+            d.cuda_gr_planes_mma = true;
+            d.wide_fast_n32 = true;
+            d.cuda_draft_graph = true;
+            d.gpu_topk = true;
         }
         return d;
     }
@@ -589,6 +593,37 @@ inline bool should_latch_auto_idx_pool_fp16_tc(bool fp16_latched, const char* tc
 /// Explicit STRATA_POLY_IDX_POOL_FP16_TC=0 still wins at dispatch.
 inline void reconcile_latched_idx_pool_fp16_tc(CudaTierDefaults& settled, bool latched_fp16_tc) noexcept {
     if (latched_fp16_tc) settled.idx_pool_fp16_tc = true;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_CUDA_GR_PLANES_MMA (matches q4_gr_planes_mma_enabled()):
+/// non-empty env wins (v[0] != '0' -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_gr_planes_mma_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] != '0';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_WIDE_FAST_N32 (matches wide_mmvq::fast_wide_enabled()):
+/// non-empty env wins (v[0] == '1' -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_wide_fast_n32_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] == '1';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_GRAPH (matches Qwen4::cuda_draft_graph_enabled()):
+/// non-empty env wins (exact "1" -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_draft_graph_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] == '1' && raw_env[1] == '\0';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_GPU_TOPK (matches gpu_topk_enabled()):
+/// non-empty env wins (first char in {'1','t','T','y','Y'} -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_gpu_topk_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) {
+        const char c = raw_env[0];
+        return c == '1' || c == 't' || c == 'T' || c == 'y' || c == 'Y';
+    }
+    return tier_default;
 }
 
 /// Pure tri-state resolver for STRATA_POLY_QSA_TOPK_V2:
