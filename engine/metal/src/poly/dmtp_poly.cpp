@@ -9,6 +9,7 @@
 #include "dmtp_poly.hpp"
 #include "dflash2_poly.hpp"
 #include "draft_head_q4.hpp"
+#include "poly_env.hpp"
 #include "repack.hpp"
 #include "temp_mmap_buf.hpp"
 
@@ -1472,8 +1473,8 @@ DmtpWeightFormat DmtpDrafter::parse_weight_format(const char* s, DmtpWeightForma
 int DmtpDrafter::resolve_full_window(int requested, int max_context, size_t gpu_total_bytes) {
     int req = requested;
     if (req < 0) {
-        if (const char* env = std::getenv("STRATA_POLY_DMTP_FULL_WINDOW"); env && *env) {
-            std::string s(env);
+        if (const char* env_v = env::env_nonempty_str("STRATA_POLY_DMTP_FULL_WINDOW")) {
+            std::string s(env_v);
             for (char& c : s) c = (char) std::tolower((unsigned char) c);
             if (s != "auto") {
                 req = std::atoi(s.c_str());
@@ -1634,11 +1635,11 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
 
     size_t free_b = 0, total_b = 0;
     (void) cudaMemGetInfo(&free_b, &total_b);
-    if (const char* g = std::getenv("STRATA_POLY_DMTP_GRAPHS"); g && g[0] == '0') impl->graphs_on = false;
+    if (!env::env_flag_default("STRATA_POLY_DMTP_GRAPHS", true)) impl->graphs_on = false;
 
     DmtpWeightFormat wf = opts.weights;
     if (wf == DmtpWeightFormat::kAuto) {
-        wf = parse_weight_format(std::getenv("STRATA_POLY_DMTP_WEIGHTS"), DmtpWeightFormat::kAuto);
+        wf = parse_weight_format(env::env_str("STRATA_POLY_DMTP_WEIGHTS"), DmtpWeightFormat::kAuto);
     }
     impl->wf_req = wf;
     if (wf == DmtpWeightFormat::kBF16) {
@@ -1655,13 +1656,13 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     impl->full_cap = std::max(C.sliding_window + 64, eff_l4_span + 64);
     int l4_q8_req = opts.l4_kv_q8;
     if (l4_q8_req < 0) {
-        if (const char* env = std::getenv("STRATA_POLY_DMTP_L4_Q8"); env && *env) {
-            if (env[0] == '0') l4_q8_req = 0;
-            else if (env[0] == '1') l4_q8_req = 1;
+        if (const char* env_v = env::env_nonempty_str("STRATA_POLY_DMTP_L4_Q8")) {
+            if (env_v[0] == '0') l4_q8_req = 0;
+            else if (env_v[0] == '1') l4_q8_req = 1;
         }
     }
     impl->l4_q8 = (l4_q8_req >= 0) ? (l4_q8_req != 0) : (impl->full_cap > 4096);
-    if (const char* ht = std::getenv("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
+    if (const char* ht = env::env_nonempty_str("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
         impl->head_timing = true;
         impl->graphs_on = false;
     }

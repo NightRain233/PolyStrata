@@ -1408,7 +1408,7 @@ int main() {
                 (void) cudaFree(d_ref); (void) cudaFree(d_got);
             }
         }
-        // Test F32 & BF16 dense (router 2048->256): opt-in via STRATA_POLY_HIP_F16_MASK bit 8 (default mask=7)
+        // Test F32 & BF16 dense (router 2048->256): disabled under fixed mask=7
         if ((hip_f16_wmma_mask() & 8) != 0) {
             std::mt19937 rng(1499);
             const int n_out = 256, K = 2048, rows = 265;

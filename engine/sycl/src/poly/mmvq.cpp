@@ -4,6 +4,7 @@
 // warp_sum().  The integer formula of each format is llama.cpp's (ggml-cuda/vecdotq.cuh at the pinned commit), the
 // order of the float sums is not CUDA's: a row is not the CUDA build's to the last bit.
 #include "dev.hpp"
+#include "poly_env.hpp"
 
 #define GGML_COMMON_DECL_SYCL
 #define GGML_COMMON_IMPL_SYCL
@@ -655,7 +656,7 @@ inline void rows_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, 
 // 31.6), 4 for 6 columns or more of 2048 rows or more (2304 x 3072, 8 columns: 95.8 -> 85.2 us), else 1.
 // Columns a sub-group takes when launch() splits them (0: no split).  STRATA_SYCL_MMVQ_SPLIT=0 turns it off.
 inline int split_cols(int n_in, int n_out, int cols) {
-    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_MMVQ_SPLIT"); return !(e && e[0] == '0'); }();
+    static const bool on = strata::poly::env::env_flag_default("STRATA_SYCL_MMVQ_SPLIT", true);
     if (!on || cols < 2) return 0;
     // on an Arc B390, Q8_0 (cache-cold weights): 8192 x 260 at 3 / 4 columns 30.7 / 34.4 -> 27.4 / 29.4 us; 256 x 8192 at
     // 6 / 8 columns 56.6 / 58.6 -> 44.9 / 50.7 us.  2048 x 512 is slower split (14.7 -> 16.8 us at 4 columns).
@@ -759,10 +760,7 @@ struct IdsGroups {
 static_assert(sizeof(IdsGroups) <= kMmvqIdsGroupBytes, "IdsGroups fits kMmvqIdsGroupBytes");
 
 bool ids_group_on() {   // STRATA_IDS_GROUP=0: each pair on its own, the expert read again for every row that picks it
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_IDS_GROUP");
-        return !(v && *v && v[0] == '0');
-    }();
+    static const bool on = strata::poly::env::env_flag_default("STRATA_IDS_GROUP", true);
     return on;
 }
 
@@ -1073,10 +1071,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 // With it the engine routes on the card (route_rows) and a decode step's experts need nothing of the host.
 // STRATA_SYCL_CARD_ROUTE=0 routes on the host instead (the experts then go through native_mmvq_slots).
 bool native_mmvq_ids_supported(int ggml_type) {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_CARD_ROUTE");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = strata::poly::env::env_flag_default("STRATA_SYCL_CARD_ROUTE", true);
     return on && block_elems(ggml_type) != 0;
 }
 
@@ -2502,18 +2497,12 @@ sycl::event dense_dpas(sycl::queue& q, const sycl::half* W, const sycl::half* X,
 
 
 inline bool xmx_reg_on() {
-    static const bool on = [] {   // STRATA_SYCL_MMQ_XMX_REG=0: mmq_xmx (B through local memory) instead of mmq_xmx_r
-        const char* v = std::getenv("STRATA_SYCL_MMQ_XMX_REG");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_XMX_REG", true);
     return on;
 }
 // STRATA_SYCL_MMQ_PARTS=0: the K formats' blocks a step at a time (Raw<T>::load) in mmq_xmx_r, as before
 inline bool k_parts_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_MMQ_PARTS");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_PARTS", true);
     return on;
 }
 template <int TYPE, int SGS, class... A> void mmq_xmx_tok(int tok, A... a) {
@@ -2527,10 +2516,7 @@ template <int TYPE, int SGS, class... A> void mmq_xmx_tok(int tok, A... a) {
         // Tiles of xq loaded ahead in a step, a format's best in the replayed launches of a 4096-token Qwen4 prompt
         // (64 rows a work-group; the same products in the same order, so the same bits): Q4_K 6 (201 -> 191 ms),
         // Q5_K 4 (303 -> 259 ms), else 2.  STRATA_SYCL_MMQ_PRE=0: 2 for all, as before.
-        static const bool pre_on = [] {
-            const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
-            return !(v && v[0] == '0');
-        }();
+        static const bool pre_on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_PRE", true);
         if (tok == 32) mmq_xmx_r<TYPE, SGS, 32>(a...);
         else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6>(a...);
         else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4>(a...);
@@ -2543,10 +2529,7 @@ template <int TYPE, int SGS, class... A> void mmq_xmx_tok(int tok, A... a) {
 }
 // mmq_xmx_tok()'s kernel with SWI (Mmq::mul_swiglu()), the same tiles ahead
 template <int TYPE, int SGS, class... A> void mmq_xmx_swi(int tok, A... a) {
-    static const bool pre_on = [] {
-        const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
-        return !(v && v[0] == '0');
-    }();
+    static const bool pre_on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_PRE", true);
     if (tok == 32) mmq_xmx_r<TYPE, SGS, 32, true, 2, true>(a...);
     else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6, true>(a...);
     else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4, true>(a...);
@@ -2554,10 +2537,7 @@ template <int TYPE, int SGS, class... A> void mmq_xmx_swi(int tok, A... a) {
 }
 // mmq_xmx_tok()'s kernel with HO (Mmq::mul_half()), the same tiles ahead
 template <int TYPE, int SGS, class... A> void mmq_xmx_ho(int tok, A... a) {
-    static const bool pre_on = [] {
-        const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
-        return !(v && v[0] == '0');
-    }();
+    static const bool pre_on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_PRE", true);
     if (tok == 32) mmq_xmx_r<TYPE, SGS, 32, true, 2, false, true>(a...);
     else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6, false, true>(a...);
     else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4, false, true>(a...);
@@ -2577,10 +2557,7 @@ inline int xmx_tok(int64_t max_rows) { return max_rows <= 32 ? 32 : 64; }
 
 inline bool xmx_on(const sycl::device& d) {
     // #775: Alchemist (DG2) lacks SPV_INTEL_2d_block_io / SG16 DPAS; fall back to SG32 integer MMQ automatically.
-    static const bool env_on = [] {   // STRATA_SYCL_MMQ_XMX=0: the integer kernel for the experts' products
-        const char* v = std::getenv("STRATA_SYCL_MMQ_XMX");
-        return !(v && v[0] == '0');
-    }();
+    static const bool env_on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_XMX", true);
     return env_on && strata::poly::xe::has_2d_block_io(d);
 }
 inline bool xmx_on() { return xmx_on(q(nullptr).q.get_device()); }
@@ -2683,14 +2660,8 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
     if (n <= 0 || max_rows <= 0) return;
     const MmqCtx& c = *static_cast<const MmqCtx*>(ctx_);
     const size_t need = size_t(w_rows) * size_t(w_cols);
-    static const bool dense_on = [] {
-        const char* v = std::getenv("STRATA_SYCL_MMQ_DENSE");
-        return !(v && v[0] == '0');
-    }();
-    static const bool keep_on = [] {
-        const char* v = std::getenv("STRATA_SYCL_MMQ_F16");
-        return !(v && v[0] == '0');
-    }();
+    static const bool dense_on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_DENSE", true);
+    static const bool keep_on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_F16", true);
     sycl::half* kept = (dense_on && keep_on && n == 1 && !bounds && !ids && total_rows >= MMQ_DENSE_ROWS)
                            ? kept_halves(w, ggml_type, w_rows, w_cols, stream) : nullptr;
     if (kept || (dense_on && n == 1 && !bounds && !ids && total_rows >= MMQ_DENSE_ROWS && c.work && c.halves >= need)) {
@@ -2702,10 +2673,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         // the dpas kernel where it was faster than oneMKL in the model: 4096 columns at 768 rows of the batch or more (a
         // recurrent layer's output, 2048 x 4096: 612 -> 520 us a 1024-row batch on the Arc B390; at 8192 x 2048 and
         // 4096 x 2048 the two were the same).  STRATA_SYCL_DENSE_DPAS=0: oneMKL for all.
-        static const bool dpas_env_on = [] {
-            const char* v = std::getenv("STRATA_SYCL_DENSE_DPAS");
-            return !(v && v[0] == '0');
-        }();
+        static const bool dpas_env_on = strata::poly::env::env_flag_default("STRATA_SYCL_DENSE_DPAS", true);
         const bool dpas_on = dpas_env_on && strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
         const bool fits = dpas_on && w_cols % 32 == 0 && ld_dst % 8 == 0 && w_rows <= INT32_MAX && total_rows <= INT32_MAX;
         if (fits && w_cols >= 4096 && total_rows >= 768 && w_rows % 128 == 0) {
@@ -2739,10 +2707,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
 // The K formats a gate_up product takes swiglu into (Qwen4's experts: Q4_K, Q5_K, Q6_K), on mmq_xmx_r with 8 or 16
 // sub-groups a work-group: each a gate row block and its up rows.  STRATA_SYCL_MMQ_SWIGLU=0: never.
 bool Mmq::swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_MMQ_SWIGLU");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = strata::poly::env::env_flag_default("STRATA_SYCL_MMQ_SWIGLU", true);
     const int sgs = xmx_sgs(w_rows);
     return on && xmx_on() && xmx_reg_on() && k_parts_on() && w_cols % 256 == 0 && w_rows % 2 == 0 && sgs >= 8 &&
            (w_rows / 2) % (8 * sgs) == 0 && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14);
@@ -2779,10 +2744,8 @@ void Mmq::mul_swiglu(const void* w, int ggml_type, int64_t w_rows, int64_t w_col
 // The K formats mul_half() takes (Qwen4's experts' down: Q4_K, Q5_K, Q6_K), on mmq_xmx_r.  A change of bits (each sum
 // rounded to a half), so only with STRATA_SYCL_MOE_HALF=1.
 bool Mmq::half_fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_MOE_HALF");
-        return v && v[0] == '1';
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_SYCL_MOE_HALF", false, strata::poly::env::BoolParse::OneFirst);
     return on && xmx_on() && xmx_reg_on() && k_parts_on() && w_cols % 256 == 0 && xmx_sgs(w_rows) != 0 &&
            (ggml_type == 12 || ggml_type == 13 || ggml_type == 14);
 }

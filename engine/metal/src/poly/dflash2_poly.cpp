@@ -13,6 +13,7 @@
 #include "df2_attn_cow_pack2.hpp"
 #include "dflash2_a10_test.hpp"
 #include "draft_head_q4.hpp"
+#include "poly_env.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
 #include "temp_mmap_buf.hpp"
@@ -4530,7 +4531,7 @@ struct DFlash2Drafter::Impl {
             return;
         }
         static const bool df2_q4_fast = [] {
-            const char* v = std::getenv("STRATA_METAL_DF2_Q4_FAST");
+            const char* v = env::env_str("STRATA_METAL_DF2_Q4_FAST");
             return v == nullptr || std::strcmp(v, "0") != 0;
         }();
         const bool use_ctx_mma =
@@ -4633,8 +4634,8 @@ struct DFlash2Drafter::Impl {
         }
 
         static const int df2_mma_env = [] {
-            const char* v = std::getenv("STRATA_METAL_DF2_MMA");
-            if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+            const char* v = env::env_nonempty_str("STRATA_METAL_DF2_MMA");
+            if (v) return std::strcmp(v, "1") == 0 ? 1 : 0;
             return -1;
         }();
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
@@ -6410,7 +6411,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 
     WeightQuant wq = opts.quant;
     if (wq == WeightQuant::kAuto) {
-        if (const char* e = std::getenv("STRATA_POLY_DF2_QUANT"); e && *e) {
+        if (const char* e = env::env_nonempty_str("STRATA_POLY_DF2_QUANT")) {
             wq = WeightQuant::kQ8_0;
             if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "BF16") == 0) wq = WeightQuant::kBF16;
             else if (std::strcmp(e, "q8_0") == 0 || std::strcmp(e, "Q8_0") == 0 || std::strcmp(e, "q8") == 0)
@@ -6524,7 +6525,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         impl_->release_all();
         return false;
     }
-    if (const char* e = std::getenv("STRATA_POLY_DF2_TIMING"); e && e[0] == '1') {
+    if (env::env_flag_default("STRATA_POLY_DF2_TIMING", false, env::BoolParse::OneFirst)) {
         impl_->timing = true;
         cudaEventCreate(&impl_->ev_a);
         cudaEventCreate(&impl_->ev_b);
@@ -6754,10 +6755,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
               dev_alloc(&impl_->landing, CL * (size_t) TAP_N) &&
               dev_alloc(&impl_->tag, (size_t) kRing) &&
               dev_alloc(&impl_->d_slot_epochs, (size_t) kMaxBatchSlots);
-    {
-        const char* ce = std::getenv("STRATA_POLY_DF2_CHAIN");
-        impl_->chain_on = !(ce && ce[0] == '0') && C.block_size >= 2;
-    }
+    impl_->chain_on = env::env_flag_default("STRATA_POLY_DF2_CHAIN", true) && C.block_size >= 2;
     impl_->kv_fp16 = df2_kv_fp16_enabled_impl();
     const size_t ring_bytes = impl_->kv_ring_bytes();
     const size_t spec_elems = (size_t) std::max(1, C.block_size - 1) * (size_t) C.num_kv_heads * (size_t) kHd;

@@ -35,6 +35,7 @@
 //
 // HIP on RDNA2 / RDNA3 / RDNA4: the int8 kernel too, NVFP4 included, as on Ampere (--no-prompt-int8 and STRATA_PF_I8MMA=0 turn it off).
 #include "mmq.hpp"
+#include "poly_env.hpp"
 #if STRATA_POLY_X2
 #include "nvfp4_x2.hpp"
 #endif
@@ -96,10 +97,7 @@ int block_values(int t) {
 // NVFP4 rows of whole 128s and not 256s (Inkling 2's downs, K = 1,152) go in 128-value tiles, decoded in shared
 // memory as the 256-value ones are, where they went to a dequantized copy and cuBLAS; STRATA_POLY_NV4_TILE=0: the copy
 bool nv4_off() {
-    static const bool off = [] {
-        const char* v = std::getenv("STRATA_POLY_NV4_TILE");
-        return v && v[0] == '0';
-    }();
+    static const bool off = !env::env_flag_default("STRATA_POLY_NV4_TILE", true);
     return off;
 }
 
@@ -135,13 +133,7 @@ size_t tile_bytes(int t, int64_t cols) {
 // prompts 39-65% faster.  RX 9070 XT (2,240 of 3,072 experts in VRAM, a noisy node): no clear gain, so gfx12 stays
 // opt-in until a clean run; rocBLAS there hands these GEMMs to hipBLASLt.
 bool hip_grouped(bool gfx12) {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_POLY_HIP_GROUPED");
-        if (!e || !*e) return -1;
-        std::string v(e);
-        for (char& ch : v) ch = (char) std::tolower((unsigned char) ch);
-        return v == "1" || v == "true" || v == "yes" || v == "on" ? 1 : 0;
-    }();
+    static const int v = env::env_tri("STRATA_POLY_HIP_GROUPED");
     return v < 0 ? !gfx12 : v == 1;
 }
 #endif
@@ -182,7 +174,7 @@ Card card() {
 // checked on a card that has the tiles
 bool blas_only() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_PROMPT_BLAS");
+        const char* v = env::env_nonempty_str("STRATA_POLY_PROMPT_BLAS");
         return v && v[0] == '1';
     }();
     return on;
@@ -213,8 +205,8 @@ bool by_blas(int t, int64_t rows, int64_t cols) {
 bool x2_rows(int t, int64_t cols) {
 #if STRATA_POLY_X2
     static const bool asked = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
-        return !v || !*v || std::string(v) == "w4a4x2";
+        const char* v = env::env_nonempty_str("STRATA_PREFILL_NVFP4");
+        return !v || std::strcmp(v, "w4a4x2") == 0;
     }();
     return t == 40 && cols % x2::kK == 0 && asked && nvfp4_x2_built();
 #else
@@ -283,8 +275,8 @@ __global__ void finish_rows(const float* __restrict__ y, int64_t ldy, const int3
 // the int8 activations keep about 8 bits of a value where the halves keep 11.
 bool nvfp4_w4a8() {
     static const bool asked = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
-        return v && std::string(v) == "w4a8";
+        const char* v = env::env_nonempty_str("STRATA_PREFILL_NVFP4");
+        return v && std::strcmp(v, "w4a8") == 0;
     }();
     return asked;
 }
@@ -300,10 +292,7 @@ bool nvfp4_w4a8() {
 // Issue #289, RX 7800 XT, Qwen3.6-35B-A3B UD-Q3_K_M, prompts of 4,096 tokens: 546 tok/s off, 2,340 on (0.1.45's MMQ
 // build: 2,104); keeping the FP16 tiles for the matrices they take (its Q8_0 ones) and int8 for the rest: 1,313.
 bool nvfp4_default() {
-    static const bool unset = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
-        return !v || !*v;
-    }();
+    static const bool unset = (env::env_nonempty_str("STRATA_PREFILL_NVFP4") == nullptr);
     return unset;
 }
 #endif

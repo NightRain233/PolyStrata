@@ -7,6 +7,7 @@
 #include "moe_mpp.hpp"
 #include "nemochonk_metal.hpp"
 #include "phase_prof.hpp"
+#include "poly_env.hpp"
 #include "quantized.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
@@ -45,43 +46,30 @@ int64_t arr_at(const MetaValue* v, int il, const char* what) {
 }
 
 bool sparse_down_env_on() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_NEMO_SPARSE_DOWN");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_METAL_NEMO_SPARSE_DOWN", true);
     return on;
 }
 
 bool mpp_up_env_on() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_NEMO_MPP_UP");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_METAL_NEMO_MPP_UP", true);
     return on;
 }
 
 bool ro_verify_env_on() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_NEMO_RO_VERIFY");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_METAL_NEMO_RO_VERIFY", true);
     return on;
 }
 
 bool mtp_chain_env_on() noexcept {
-    const char* v = std::getenv("STRATA_METAL_NEMO_MTP_CHAIN");
-    return !(v && v[0] == '0');
+    return env::env_flag_default("STRATA_METAL_NEMO_MTP_CHAIN", true);
 }
 
 int mtp_chain_k_env() noexcept {
-    const char* v = std::getenv("STRATA_METAL_MTP_CHAIN_K");
-    if (v && *v) return std::clamp(std::atoi(v), 1, 7);
-    return 3;
+    return env::env_int_atoi_clamped("STRATA_METAL_MTP_CHAIN_K", 3, 1, 7);
 }
 
 bool draft_screen_env_on() noexcept {
-    const char* v = std::getenv("STRATA_METAL_NEMO_DRAFT_SCREEN");
-    return !(v && v[0] == '0');
+    return env::env_flag_default("STRATA_METAL_NEMO_DRAFT_SCREEN", true);
 }
 
 bool float_mat(uint32_t t) noexcept { return t == kTypeF32 || t == kTypeBF16; }
@@ -599,8 +587,8 @@ void Nemochonk::metal_on_loaded() {
                                      metal_detail::coop_k4() &&
                                      metal_detail::metal_tier_defaults_now().prefill_a10 &&
                                      (metal_dense_a10_enabled() || metal_dense_simt_k8_standalone_enabled()) &&
-                                     !std::getenv("STRATA_METAL_PREFILL_A10") &&
-                                     !std::getenv("STRATA_METAL_DENSE_I8");
+                                     !env::env_str("STRATA_METAL_PREFILL_A10") &&
+                                     !env::env_str("STRATA_METAL_DENSE_I8");
         const uint64_t dq_bpe = i8_prefill_safe ? 1ULL : 2ULL;
         auto can_k8 = [dq_bpe](const Dev& d, bool check_dq_cap) -> bool {
             if (!d.p || d.type != 8u || d.scale != 1.0f || d.n_in < 512) return false;

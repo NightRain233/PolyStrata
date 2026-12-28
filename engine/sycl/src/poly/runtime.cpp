@@ -11,6 +11,7 @@
 //   - capture records the stream's commands into a sycl_ext_oneapi_graph command graph.
 // One GPU: device 0 of what the SYCL runtime sees (ONEAPI_DEVICE_SELECTOR picks it).
 #include "strata/gpu/runtime.hpp"
+#include "../../../src/poly/poly_env.hpp"
 
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -149,8 +150,7 @@ void wait_all() {
 
 bool integrated() {
     static const bool v = [] {
-        const char* o = std::getenv("STRATA_UMA");
-        if (o && o[0]) return o[0] != '0';
+        if (const char* o = strata::poly::env::env_nonempty_str("STRATA_UMA")) return o[0] != '0';
         return default_queue().get_device().get_info<sycl::info::device::host_unified_memory>();
     }();
     return v;
@@ -170,7 +170,7 @@ size_t uma_free_bytes(size_t total_b) {
         std::fclose(f);
     }
     double head_gib = 6.0;
-    if (const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB"); h && h[0]) head_gib = std::atof(h);
+    if (const char* h = strata::poly::env::env_nonempty_str("STRATA_UMA_HEADROOM_GIB")) head_gib = std::atof(h);
     const unsigned long long room = (avail_kb + reclaim_kb) * 1024ull;
     const unsigned long long head = (unsigned long long) (head_gib * 1073741824.0);
     const unsigned long long free_b = room > head ? room - head : 0;
@@ -189,7 +189,7 @@ size_t uma_free_bytes(size_t total_b) {
 // signal used to. STRATA_SYCL_EXIT_DRAIN=0 leaves the signals alone.
 struct ExitDrain {
     ExitDrain() {
-        if (const char* v = std::getenv("STRATA_SYCL_EXIT_DRAIN"); v && v[0] == '0') return;
+        if (!strata::poly::env::env_flag_default("STRATA_SYCL_EXIT_DRAIN", true)) return;
         sigset_t set;
         sigemptyset(&set);
         sigaddset(&set, SIGTERM), sigaddset(&set, SIGINT), sigaddset(&set, SIGHUP);
@@ -197,8 +197,7 @@ struct ExitDrain {
         std::thread([set] {
             int sig = 0;
             if (sigwait(&set, &sig) != 0) sig = SIGTERM;
-            int wait_s = 10;
-            if (const char* w = std::getenv("STRATA_SYCL_EXIT_WAIT_S"); w && w[0]) wait_s = std::max(1, std::atoi(w));
+            const int wait_s = strata::poly::env::env_int_atoi_clamped("STRATA_SYCL_EXIT_WAIT_S", 10, 1, INT_MAX);
             alarm((unsigned) wait_s);
             std::fprintf(stderr, "strata-poly sycl: signal %d: ending after the card's queued work\n", sig);
             g_ending.store(true, std::memory_order_release);
@@ -216,8 +215,7 @@ struct ExitDrain {
                 }
                 if (empty) break;
             }
-            int settle_ms = 1000;
-            if (const char* m = std::getenv("STRATA_SYCL_EXIT_SETTLE_MS"); m && m[0]) settle_ms = std::max(0, std::atoi(m));
+            const int settle_ms = strata::poly::env::env_int_atoi_clamped("STRATA_SYCL_EXIT_SETTLE_MS", 1000, 0, INT_MAX);
             std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
             std::fflush(stderr);
             _exit(128 + sig);
@@ -531,11 +529,8 @@ Error event_elapsed_ms(float* ms, Event a, Event b) {
 // ---- graphs: the stream's commands recorded into a SYCL command graph
 namespace {
 size_t graph_floor_bytes() {
-    static const size_t b = [] {
-        if (const char* v = std::getenv("STRATA_SYCL_GRAPH_FLOOR_MIB"); v && v[0])
-            return size_t(std::max(0, std::atoi(v))) << 20;
-        return size_t(384) << 20;
-    }();
+    static const size_t b =
+        size_t(strata::poly::env::env_int_atoi_clamped("STRATA_SYCL_GRAPH_FLOOR_MIB", 384, 0, INT_MAX)) << 20;
     return b;
 }
 }  // namespace
@@ -543,7 +538,7 @@ size_t graph_floor_bytes() {
 Error begin_capture(Stream s) {
     sycl::queue& q = q_of(s);
     if (!s) return fail(kErrorUnsupported);   // CUDA refuses to capture the legacy default stream too
-    if (const char* v = std::getenv("STRATA_SYCL_GRAPHS"); v && v[0] == '0') return fail(kErrorUnsupported);
+    if (!strata::poly::env::env_flag_default("STRATA_SYCL_GRAPHS", true)) return fail(kErrorUnsupported);
     return guarded([&] {
         auto* g = new GraphImpl{sx::command_graph<sx::graph_state::modifiable>(q.get_context(), q.get_device())};
         g->home = &q;

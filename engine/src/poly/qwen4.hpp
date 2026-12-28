@@ -332,9 +332,6 @@ protected:
     bool can_read_with_logits() const noexcept override {
         return Engine::can_read_with_logits() && (!dmtp_ || dmtp_l39_slot_ < 0);
     }
-    bool can_bco_read_with_logits(int total_seqs) const noexcept override {
-        return Engine::can_bco_read_with_logits(total_seqs) && (!dmtp_ || dmtp_l39_slot_ < 0);
-    }
     bool supports_in_pass_mark(int call_rows, int mark_row) const noexcept override;
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }

@@ -16,6 +16,7 @@
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
+#include "poly_env.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -3031,10 +3032,7 @@ bool hip_f16_wmma_enabled() {
 #else
     const int ov = g_hip_f16_wmma_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0 && hip_f16_wmma_arch() == 1;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_F16_WMMA");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on = env::env_flag_default("STRATA_POLY_HIP_F16_WMMA", true);
     return env_on && hip_f16_wmma_arch() == 1;
 #endif
 }
@@ -3042,13 +3040,8 @@ bool hip_f16_wmma_enabled() {
 void hip_f16_wmma_override(int mode) { g_hip_f16_wmma_override.store(mode, std::memory_order_relaxed); }
 
 int hip_f16_wmma_mask() {
-    static const int mask = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_F16_MASK");
-        // Default 7 (bits 0..2: Q8_0 dense, GR up/down, MoE). Bit 3 (8: F32/BF16 downcast to FP16) is opt-in
-        // via STRATA_POLY_HIP_F16_MASK=15 so discrete RDNA3 GPUs do not silently truncate BF16/F32 dynamic range.
-        return v ? std::atoi(v) : 7;
-    }();
-    return mask;
+    // Fixed mask 7 (bits 0..2: Q8_0 dense, GR up/down, MoE; bit 3 F32/BF16 FP16 downcast stays off).
+    return 7;
 }
 
 bool hip_f16_wmma_dense_takes(int ty, int n_out, int K) {
@@ -4495,110 +4488,6 @@ void hip_q8_mmvq_nb16_kernel(HipQ8ManyDev m, const Q81Block* __restrict__ xq, in
     }
 }
 
-// 32 lanes/row, 2 rows/wave (8 rows/CTA) with 2-block x 2-row (4-block) full-128b load-ahead for nb % 32 == 0
-// (e.g. K=4096 B.wo at C=1..2): halves xq traffic, doubles LPDDR5X MLP, and sets wave priority.
-template <int MAX_T, bool PLANES>
-__launch_bounds__(128, 4) __global__
-void hip_q8_mmvq_w32_r2_kernel(HipQ8ManyDev m, const Q81Block* __restrict__ xq, int nb, int rows) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 2;
-    if (row0 >= m.first[m.count]) return;
-
-    int mi = 0;
-    while (row0 >= m.first[mi + 1]) ++mi;
-    const int oa = row0 - m.first[mi];
-    const int ob = oa + 1;
-    const int n_out = m.first[mi + 1] - m.first[mi];
-    const uint8_t* w_mi = m.w[mi];
-
-    float acc_a[MAX_T], acc_b[MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) {
-        acc_a[t] = 0.0f;
-        acc_b[t] = 0.0f;
-    }
-
-#if F16W_DEV_GFX11
-    __builtin_amdgcn_s_setprio(3);
-#endif
-    int b0 = 0;
-    for (; b0 + 64 <= nb; b0 += 64) {
-        float dwa0, dwa1, dwb0, dwb1;
-        uint4 ca00, ca01, ca10, ca11, cb00, cb01, cb10, cb11;
-        ld_q8_blk<PLANES>(w_mi, n_out, nb, oa, b0 + lane, dwa0, ca00, ca01);
-        ld_q8_blk<PLANES>(w_mi, n_out, nb, oa, b0 + 32 + lane, dwa1, ca10, ca11);
-        ld_q8_blk<PLANES>(w_mi, n_out, nb, ob, b0 + lane, dwb0, cb00, cb01);
-        ld_q8_blk<PLANES>(w_mi, n_out, nb, ob, b0 + 32 + lane, dwb1, cb10, cb11);
-#pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (t < rows) {
-                const Q81Block* xb0 = xq + static_cast<size_t>(t) * static_cast<size_t>(nb) + b0 + lane;
-                const Q81Block* xb1 = xb0 + 32;
-                uint4 x0a, x0b, x1a, x1b;
-                __builtin_memcpy(&x0a, xb0->qs, 16);
-                __builtin_memcpy(&x0b, xb0->qs + 16, 16);
-                __builtin_memcpy(&x1a, xb1->qs, 16);
-                __builtin_memcpy(&x1b, xb1->qs + 16, 16);
-                const float dx0 = __low2float(xb0->ds);
-                const float dx1 = __low2float(xb1->ds);
-                const int sa0 = q8_dot32_reg(ca00, ca01, x0a, x0b);
-                const int sa1 = q8_dot32_reg(ca10, ca11, x1a, x1b);
-                const int sb0 = q8_dot32_reg(cb00, cb01, x0a, x0b);
-                const int sb1 = q8_dot32_reg(cb10, cb11, x1a, x1b);
-                acc_a[t] = fmaf(dwa0 * dx0, static_cast<float>(sa0), acc_a[t]);
-                acc_a[t] = fmaf(dwa1 * dx1, static_cast<float>(sa1), acc_a[t]);
-                acc_b[t] = fmaf(dwb0 * dx0, static_cast<float>(sb0), acc_b[t]);
-                acc_b[t] = fmaf(dwb1 * dx1, static_cast<float>(sb1), acc_b[t]);
-            }
-        }
-    }
-    for (; b0 < nb; b0 += 32) {
-        float dwa0, dwb0;
-        uint4 ca00, ca01, cb00, cb01;
-        ld_q8_blk<PLANES>(w_mi, n_out, nb, oa, b0 + lane, dwa0, ca00, ca01);
-        ld_q8_blk<PLANES>(w_mi, n_out, nb, ob, b0 + lane, dwb0, cb00, cb01);
-#pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (t < rows) {
-                const Q81Block* xb0 = xq + static_cast<size_t>(t) * static_cast<size_t>(nb) + b0 + lane;
-                uint4 x0a, x0b;
-                __builtin_memcpy(&x0a, xb0->qs, 16);
-                __builtin_memcpy(&x0b, xb0->qs + 16, 16);
-                const float dx0 = __low2float(xb0->ds);
-                const int sa0 = q8_dot32_reg(ca00, ca01, x0a, x0b);
-                const int sb0 = q8_dot32_reg(cb00, cb01, x0a, x0b);
-                acc_a[t] = fmaf(dwa0 * dx0, static_cast<float>(sa0), acc_a[t]);
-                acc_b[t] = fmaf(dwb0 * dx0, static_cast<float>(sb0), acc_b[t]);
-            }
-        }
-    }
-#if F16W_DEV_GFX11
-    __builtin_amdgcn_s_setprio(0);
-#endif
-
-    float* yr = m.y[mi];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) {
-        if (t < rows) {
-            float va = acc_a[t];
-            float vb = acc_b[t];
-            va += q8_dpp_xor(va, 1); va += q8_dpp_xor(va, 2); va += q8_dpp_xor(va, 4);
-            va += q8_dpp_xor(va, 8); va += q8_dpp_xor(va, 16);
-            vb += q8_dpp_xor(vb, 1); vb += q8_dpp_xor(vb, 2); vb += q8_dpp_xor(vb, 4);
-            vb += q8_dpp_xor(vb, 8); vb += q8_dpp_xor(vb, 16);
-            if (lane == 0) {
-                yr[static_cast<size_t>(t) * static_cast<size_t>(n_out) + oa] = va;
-                yr[static_cast<size_t>(t) * static_cast<size_t>(n_out) + ob] = vb;
-            }
-        }
-    }
-}
-
 // 32 lanes/row (4 waves/CTA = 4 rows/CTA) with 2-block full-128b load-ahead for nb % 32 == 0 (K=2048/4096/...).
 template <int MAX_T, bool PLANES>
 __launch_bounds__(128) __global__
@@ -4880,10 +4769,7 @@ bool hip_q8_gemv_enabled() {
 #if !F16W_GFX11
     return false;
 #else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_Q8_GEMV");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_POLY_HIP_Q8_GEMV", true);
     return on && hip_f16_wmma_arch() == 1;
 #endif
 }
@@ -4920,13 +4806,9 @@ bool hip_q8_mmvq_many_ahead(const HipQ8Many& many, const void* x_q8_1,
         if ((many.n_out[i] & 3) != 0) all_m4 = false;
         if ((many.n_out[i] & 1) != 0) all_m2 = false;
     }
-    static const int q8_wmma_min_rows = []() {
-        const char* v = std::getenv("STRATA_POLY_HIP_Q8_WMMA_MIN_ROWS");
-        if (v && *v) return std::atoi(v);
-        return 9;
-    }();
+    static const int q8_wmma_min_rows = env::env_int_atoi_clamped("STRATA_POLY_HIP_Q8_WMMA_MIN_ROWS", 9, INT_MIN, INT_MAX);
     static const int k2048_rpw = []() {
-        const char* v = std::getenv("STRATA_POLY_HIP_K2048_RPW");
+        const char* v = env::env_nonempty_str("STRATA_POLY_HIP_K2048_RPW");
         return (v && v[0] == '4') ? 4 : 2;
     }();
     auto dispatch_scalar = [&]<bool P>(const HipQ8ManyDev& dc, const Q81Block* xqc, int rc) -> bool {
@@ -5693,10 +5575,7 @@ bool hip_q6k_head_enabled() {
 #if !F16W_GFX11
     return false;
 #else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_Q6K_HEAD");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_POLY_HIP_Q6K_HEAD", true);
     return on && hip_f16_wmma_arch() == 1;
 #endif
 }

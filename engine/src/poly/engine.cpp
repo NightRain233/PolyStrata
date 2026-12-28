@@ -27,10 +27,10 @@
 #include "cuda_phase_prof.hpp"
 #endif
 #include "ple_global_prefetch.hpp"
+#include "poly_env.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
 #include "split_ro_verify.hpp"
-#include "stage_copy.hpp"
 #include "stage_lend_decode.hpp"
 #include "temp_mmap_buf.hpp"
 #include "ttrace.hpp"
@@ -277,8 +277,8 @@ bool resolve_vram_physical_opt(bool cli_flag) {
                std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0;
     };
     bool v = cli_flag;
-    if (const char* e = std::getenv("STRATA_VRAM_POOL_PHYSICAL"); e && *e) v = on_word(e);
-    if (const char* e = std::getenv("STRATA_VRAM_PHYSICAL"); e && *e) v = on_word(e);
+    if (const char* e = env::env_nonempty_str("STRATA_VRAM_POOL_PHYSICAL")) v = on_word(e);
+    if (const char* e = env::env_nonempty_str("STRATA_VRAM_PHYSICAL")) v = on_word(e);
     return v;
 }
 
@@ -416,8 +416,8 @@ bool win_hip_pdh_shared_usage(const uint8_t luid_bytes[8], uint64_t& shared_out)
 #if defined(__linux__) && defined(STRATA_USE_HIP)
 int hip_uma_drop_mode() {
     static const int m = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_UMA_DROP");
-        if (!v || !*v) return 1;      // auto: madvise always, posix_fadvise when MemAvailable < 16 GiB
+        const char* v = env::env_nonempty_str("STRATA_POLY_HIP_UMA_DROP");
+        if (!v) return 1;      // auto: madvise always, posix_fadvise when MemAvailable < 16 GiB
         if (v[0] == '0') return 0;    // off
         if (v[0] == '2') return 2;    // force posix_fadvise even with ample RAM
         return 1;
@@ -744,7 +744,7 @@ LinuxNumaDecision stay_near(const std::vector<std::pair<const uint8_t*, size_t>>
 #ifdef __linux__
     LinuxNumaInput in{};
     in.stay_near = true;
-    in.numa_card_off = is_numa_card_switch_off(std::getenv("STRATA_NUMA_CARD"));
+    in.numa_card_off = is_numa_card_switch_off(env::env_str("STRATA_NUMA_CARD"));
     in.threads = threads;
     in.prefer_gpu_node = prefer_gpu_node;
     in.node_allowed_cpus = read_linux_numa_allowed_cpus();
@@ -873,8 +873,7 @@ void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
 // On Windows; STRATA_READ_AHEAD=0 disables all read-ahead, =1 forces it on, unset/auto uses load-time read-ahead
 // and adaptive RAM-aware prefill read-ahead (#866). Explicit env always overrides CudaTierDefaults.
 WinReadAheadMode win_read_ahead_mode() {
-    const char* env = std::getenv("STRATA_READ_AHEAD");
-    if (env && *env) return parse_win_read_ahead_mode(env);
+    if (const char* env_v = env::env_nonempty_str("STRATA_READ_AHEAD")) return parse_win_read_ahead_mode(env_v);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
     !defined(__HIP_PLATFORM_AMD__)
     const int def = cuda_detail::active_cuda_tier_defaults().win_read_ahead_default;
@@ -892,8 +891,7 @@ WinReadAheadMode win_read_ahead_mode() {
 // 1: batched PVM hints (stage_rest + Engine::stage) + ascending plan_ahead sort;
 // 2: cross-layer step_win_ahead() hint; 3/on/true/auto: both.
 int win_pvm_stage_mode() noexcept {
-    const char* v = std::getenv("STRATA_POLY_WIN_PVM_STAGE");
-    if (v && *v) return parse_win_pvm_stage_mode(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_WIN_PVM_STAGE")) return parse_win_pvm_stage_mode(v);
     return cuda_detail::active_cuda_tier_defaults().win_pvm_stage;
 }
 
@@ -933,8 +931,7 @@ void win_prefetch_virtual_ranges(const std::vector<std::pair<const uint8_t*, siz
 #endif
 
 bool resolve_demote_reclaim_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_DEMOTE_RECLAIM");
-    if (v && *v) return demote_reclaim_flag_on(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_DEMOTE_RECLAIM")) return demote_reclaim_flag_on(v);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
     !defined(__HIP_PLATFORM_AMD__)
     return cuda_detail::active_cuda_tier_defaults().demote_reclaim;
@@ -945,8 +942,7 @@ bool resolve_demote_reclaim_enabled() noexcept {
 
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
 bool resolve_stage_lend_decode_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_STAGE_LEND_DECODE");
-    if (v && *v) return parse_stage_lend_decode_env(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_STAGE_LEND_DECODE")) return parse_stage_lend_decode_env(v);
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     return cuda_detail::active_cuda_tier_defaults().stage_lend_decode;
 #else
@@ -957,8 +953,7 @@ bool resolve_stage_lend_decode_enabled() noexcept {
 
 #if !defined(STRATA_GPU_SYCL)
 bool resolve_cuda_moe_agg_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
-    if (v && *v) return cuda_moe_agg_flag_on(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_MOE_AGG")) return cuda_moe_agg_flag_on(v);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cuda_moe_agg;
 #else
@@ -967,8 +962,7 @@ bool resolve_cuda_moe_agg_enabled() noexcept {
 }
 
 int resolve_cuda_agg_ring_stage() noexcept {
-    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE");
-    if (v && *v) return parse_cuda_agg_ring_stage(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_RING_STAGE")) return parse_cuda_agg_ring_stage(v);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cuda_agg_ring_stage;
 #else
@@ -977,8 +971,8 @@ int resolve_cuda_agg_ring_stage() noexcept {
 }
 
 int resolve_cuda_agg_ring_stage_cap_mib() noexcept {
-    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB");
-    if (v && *v) return parse_cuda_agg_ring_stage_cap_mib(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB"))
+        return parse_cuda_agg_ring_stage_cap_mib(v);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cuda_agg_ring_stage_cap_mib;
 #else
@@ -988,8 +982,8 @@ int resolve_cuda_agg_ring_stage_cap_mib() noexcept {
 
 int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept {
     const int max_cap = ring_stage > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax;
-    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER");
-    if (v && *v) return parse_cuda_agg_win_outer(v, max_cap);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_WIN_OUTER"))
+        return parse_cuda_agg_win_outer(v, max_cap);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int def = cuda_detail::active_cuda_tier_defaults().cuda_agg_win_outer;
     if (def <= 0) return 0;
@@ -1000,8 +994,8 @@ int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept {
 }
 
 bool resolve_cuda_agg_async_return() noexcept {
-    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_RETURN");
-    if (v && *v) return parse_cuda_agg_async_return_env(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"))
+        return parse_cuda_agg_async_return_env(v);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cuda_agg_async_return;
 #else
@@ -1013,8 +1007,8 @@ bool resolve_cuda_agg_async_return() noexcept {
 // default ON on verified sm120-8g-wddm-32g and opt-in sm120-8g-wddm-16g under
 // STRATA_CUDA_AUTOTUNE, opt-in elsewhere).
 bool resolve_cuda_agg_async_stage() noexcept {
-    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_STAGE");
-    if (v && *v) return parse_cuda_agg_async_stage_env(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_ASYNC_STAGE"))
+        return parse_cuda_agg_async_stage_env(v);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cuda_agg_async_stage;
@@ -1036,8 +1030,7 @@ bool resolve_cuda_agg_async_overlap_enabled() noexcept {
 }
 
 bool resolve_bell_prearm_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_BELL_PREARM");
-    if (v && *v) return draft_graph_flag_on(v);
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_BELL_PREARM")) return draft_graph_flag_on(v);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().bell_prearm;
 #else
@@ -1609,7 +1602,7 @@ int device_at(int i, int devices) {
 // A card's memory bandwidth in GB/s for split_plan.hpp, from its peak memory clock and bus width; 0 where it is not
 // known (Metal; HIP, whose clocks are not read this way yet).  STRATA_POLY_CARD_GBS=a,b,... gives each card's.
 double card_gbs(int d) {
-    if (const char* v = std::getenv("STRATA_POLY_CARD_GBS"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CARD_GBS")) {
         const char* at = v;
         for (int k = 0; k < d && at; ++k) at = std::strchr(at, ',') ? std::strchr(at, ',') + 1 : nullptr;
         return at ? std::max(0.0, std::atof(at)) : 0.0;
@@ -1750,8 +1743,7 @@ int default_reserve_mib(size_t total_b, bool ram_tight) {
 
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
 int wddm_small_gpu_auto_reserve_mib(int batch) {
-    const char* v = std::getenv("STRATA_POLY_WDDM_RESERVE_FLOOR_MIB");
-    if (v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_WDDM_RESERVE_FLOOR_MIB")) {
         const int n = std::atoi(v);
         if (n >= 128 && n <= 1024) return n;
     }
@@ -12051,7 +12043,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     }
     cards = o.layer_split.empty() ? 1 : devices;
     // STRATA_POLY_CARDS=N: a split's N parts on the devices there are, in turn, so that a split is tried on one card
-    if (const char* v = std::getenv("STRATA_POLY_CARDS"); v && !o.layer_split.empty()) cards = std::max(1, std::atoi(v));
+    if (const char* v = env::env_str("STRATA_POLY_CARDS"); v && !o.layer_split.empty()) cards = std::max(1, std::atoi(v));
     std::vector<int> starts;
     bool swap = false;   // "auto" put the first layers on the second device (layer_starts())
     bool file_has_nextn = false;
@@ -12087,12 +12079,11 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         else if (o.layer_split == "auto" && qwen4 && keep_lo == 0 && keep_hi == 0 && split_dflash2_enabled() &&
                  !o.draft_model.empty() && is_external_draft(o.draft_model) && o.draft && o.window != 1 &&
                  o.batch == 0 && o.dmtp_dir.empty() && !o.dump && std::min(o.prompt_batch, o.max_context) > 1) {
-            const char* env_dmtp = std::getenv("STRATA_POLY_DMTP_DIR");
-            if (!(env_dmtp && *env_dmtp)) {
+            if (!env::env_nonempty_str("STRATA_POLY_DMTP_DIR")) {
                 std::vector<int> df2_taps;
                 if (read_dflash2_tap_layers(o.draft_model, df2_taps)) {
                     const bool bi = split_dflash2_use_block_input(
-                        df2_taps.data(), df2_taps.size(), n_layer_total, std::getenv("STRATA_POLY_DF2_TAP"));
+                        df2_taps.data(), df2_taps.size(), n_layer_total, env::env_str("STRATA_POLY_DF2_TAP"));
                     const int min_il = split_dflash2_min_tap_il(df2_taps.data(), df2_taps.size(), bi, n_layer_total);
                     if (min_il >= cards - 1 && min_il >= 1 && min_il < n_layer_total) {
                         keep_lo = min_il;
@@ -12126,7 +12117,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     // a card after another, each with the next run of layers; the last one has the output and the draft block
     std::vector<int> stage_caps = o.stage_vram_pool_mib;
     if (stage_caps.empty()) {
-        if (const char* v = std::getenv("STRATA_POLY_STAGE_POOL_MIB"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_STAGE_POOL_MIB")) {
             for (const char* p = v; *p;) {
                 char* end = nullptr;
                 const long m = std::strtol(p, &end, 10);
@@ -19916,7 +19907,7 @@ void Engine::load(const Options& o) {
     kv_staged_ = kv_demoted_ = kv_demote_skipped_ = false;
     load_rows_hi_ = 0;
 #if defined(STRATA_GPU_METAL)
-    demote_reclaim_ = demote_reclaim_flag_on(std::getenv("STRATA_POLY_DEMOTE_RECLAIM"));
+    demote_reclaim_ = demote_reclaim_flag_on(env::env_str("STRATA_POLY_DEMOTE_RECLAIM"));
 #else
     demote_reclaim_ = resolve_demote_reclaim_enabled();
 #endif
@@ -19963,35 +19954,35 @@ void Engine::load(const Options& o) {
     if (opt_.route_top < 0) throw std::runtime_error("--route-top cannot be negative");
     if (!(opt_.skip_weight >= 0.f && opt_.skip_weight < 1.f))
         throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
-    if (const char* v = std::getenv("STRATA_GPU_SKIP_WEIGHT"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_GPU_SKIP_WEIGHT")) {
         char* end = nullptr;
         const float x = std::strtof(v, &end);
         if (end == v || *end != '\0' || !std::isfinite(x))
             throw std::runtime_error(std::string("invalid STRATA_GPU_SKIP_WEIGHT: ") + v);
         opt_.gpu_skip_weight = x;
     }
-    if (const char* v = std::getenv("STRATA_GPU_ROUTE_TOP"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_GPU_ROUTE_TOP")) {
         char* end = nullptr;
         const long x = std::strtol(v, &end, 10);
         if (end == v || *end != '\0' || x < 0 || x > INT_MAX)
             throw std::runtime_error(std::string("invalid STRATA_GPU_ROUTE_TOP: ") + v);
         opt_.gpu_route_top = (int) x;
     }
-    if (const char* v = std::getenv("STRATA_GPU_SKIP_MIN"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_GPU_SKIP_MIN")) {
         char* end = nullptr;
         const long x = std::strtol(v, &end, 10);
         if (end == v || *end != '\0' || x < 1 || x > INT_MAX)
             throw std::runtime_error(std::string("invalid STRATA_GPU_SKIP_MIN: ") + v);
         opt_.gpu_skip_min = (int) x;
     }
-    if (const char* v = std::getenv("STRATA_POOL_UNCACHED"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_POOL_UNCACHED")) {
         std::string s(v);
         for (char& c : s) c = (char) std::tolower((unsigned char) c);
         if (s == "1" || s == "true" || s == "on") opt_.pool_uncached = true;
         else if (s == "0" || s == "false" || s == "off") opt_.pool_uncached = false;
         else throw std::runtime_error(std::string("invalid STRATA_POOL_UNCACHED (expected 0/1/on/off): ") + v);
     }
-    if (const char* v = std::getenv("STRATA_TAIL_RENORM"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_TAIL_RENORM")) {
         std::string s(v);
         for (char& c : s) c = (char) std::tolower((unsigned char) c);
         if (s == "1" || s == "true" || s == "on") opt_.tail_renorm = true;
@@ -20028,12 +20019,6 @@ void Engine::load(const Options& o) {
     if (opt_.consensus_bias > 0.f && opt_.cache_bias_from_rank <= 0)
         throw std::runtime_error("--consensus-bias requires --cache-bias-from-rank K >= 1 (recommended: 2)");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
-    const char* stream_stage = std::getenv("STRATA_POLY_STREAM_STAGE");
-    const bool requested_stream_stage = stream_stage && std::atoi(stream_stage) == 1;
-    stream_stage_ = requested_stream_stage && stage_copy_streaming_available();
-    if (requested_stream_stage)
-        std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
-                     stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     {
         const auto t_gguf = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
@@ -20041,7 +20026,7 @@ void Engine::load(const Options& o) {
             dg_ = std::make_unique<Shards>(opt_.draft_model);
         if (sprof) sprof_gguf_ms = sprof_ms(t_gguf, std::chrono::steady_clock::now());
     }
-    if (const char* v = std::getenv("STRATA_GPU_EXPERTS"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_GPU_EXPERTS")) {
         char* end = nullptr;
         const long n = std::strtol(v, &end, 10);
         if (*end || n < 0 || n > (1L << 24))
@@ -20154,7 +20139,7 @@ void Engine::load(const Options& o) {
                                  prop.name);
                 }
             }
-            if (const char* v = std::getenv("STRATA_POLY_EXPERT_TILES"); !(v && v[0] == '0'))
+            if (env::env_flag_default("STRATA_POLY_EXPERT_TILES", true))
                 expert_tiles_ = true;
         }
     }
@@ -20173,7 +20158,7 @@ void Engine::load(const Options& o) {
             if (vram_physical_ && vram_free_pre > 0) vram_free_pre = sizing_free_bytes(vram_free_pre);
         }
         if (should_auto_ple_direct(is_qwen4, opt_.ple_direct, win_direct_env_mode(),
-                                   std::getenv("STRATA_POLY_AUTO_PLE_DIRECT"), (uint64_t) gg_->bytes(),
+                                   env::env_str("STRATA_POLY_AUTO_PLE_DIRECT"), (uint64_t) gg_->bytes(),
                                    (uint64_t) vram_free_pre, (uint64_t) ram_available())) {
             opt_.ple_direct = 1;
             std::fprintf(stderr,
@@ -20187,7 +20172,7 @@ void Engine::load(const Options& o) {
         const MetaValue* ga = gg_->get("general.architecture");
         const bool is_qwen4 = ga && ga->s == "qwen4exp";
         if (should_metal_auto_ple_direct(/*is_metal=*/true, is_qwen4, opt_.ple_direct, opt_.ple_direct_explicit,
-                                         std::getenv("STRATA_PLE_DIRECT"), metal_host_total_bytes())) {
+                                         env::env_str("STRATA_PLE_DIRECT"), metal_host_total_bytes())) {
             opt_.ple_direct = 1;
             std::fprintf(stderr,
                          "strata-poly: <= 18 GiB Metal unified memory: auto-enabling --ple-direct for qwen4exp "
@@ -20226,7 +20211,7 @@ void Engine::load(const Options& o) {
                  opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
                  kv_fmt_name(opt_.kv_format), flash_be, mm_be);
     metal_whole_chunk_ = 0;
-    if (const char* v = std::getenv("STRATA_METAL_WHOLE_CHUNK"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_METAL_WHOLE_CHUNK")) {
         errno = 0;
         char* end = nullptr;
         const long val = std::strtol(v, &end, 10);
@@ -20248,7 +20233,7 @@ void Engine::load(const Options& o) {
     hi_ = end_ < 0 ? n_layer_ : end_;
 
     // STRATA_POLY_PIN_WORKERS=auto|off|LIST: --pin-workers
-    if (const char* v = std::getenv("STRATA_POLY_PIN_WORKERS"); v && *v) opt_.pin_workers = v;
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_PIN_WORKERS")) opt_.pin_workers = v;
 #if defined(STRATA_GPU_METAL)
     // Metal UMA ping-pong staging ring precedence:
     //   1. Explicit CLI --stage-ring 0|1
@@ -20257,11 +20242,11 @@ void Engine::load(const Options& o) {
     //   4. Default auto: opt_.metal_optimize
     if (opt_.stage_ring_explicit) {
         metal_stage_ring_ = opt_.stage_ring;
-    } else if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && *v) {
+    } else if (const char* v = env::env_nonempty_str("STRATA_METAL_STAGE_RING")) {
         const bool parsed = parse_metal_bool_env(v, "STRATA_METAL_STAGE_RING");
         metal_stage_ring_ = parsed;
         opt_.stage_ring = parsed;
-    } else if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) {
+    } else if (const char* v = env::env_nonempty_str("STRATA_POLY_STAGE_RING")) {
         const bool on = (v[0] != '0');
         opt_.stage_ring = on;
         metal_stage_ring_ = on;
@@ -20270,67 +20255,59 @@ void Engine::load(const Options& o) {
     }
 #else
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
-    if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_STAGE_RING")) opt_.stage_ring = v[0] != '0';
 #endif
     // STRATA_METAL_SWAP_ADAPTIVE=1: --swap-adaptive (0 forces off)
-    if (const char* v = std::getenv("STRATA_METAL_SWAP_ADAPTIVE"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_METAL_SWAP_ADAPTIVE")) {
         if (std::strcmp(v, "1") == 0) opt_.swap_adaptive = true;
         else if (std::strcmp(v, "0") == 0) opt_.swap_adaptive = false;
     }
-    stage_uncached_env_ = parse_stage_uncached_env(std::getenv("STRATA_POLY_STAGE_UNCACHED"));
-    cold_expert_prefetch_ = opt_.cold_expert_prefetch;
-    if (!cold_expert_prefetch_) {
-        if (const char* raw = std::getenv("STRATA_POLY_COLD_EXPERT_PREFETCH"); raw && *raw) {
-            std::string s(raw);
-            for (char& c : s) c = (char) std::tolower((unsigned char) c);
-            if (s == "1" || s == "true" || s == "yes" || s == "on") cold_expert_prefetch_ = true;
-        }
-    }
+    stage_uncached_env_ = parse_stage_uncached_env(env::env_nonempty_str("STRATA_POLY_STAGE_UNCACHED"));
 #if defined(STRATA_GPU_METAL)
     metal_detail::metal_autotune_validate_env();
     metal_detail::log_metal_hw_topo(opt_.metal_optimize);
     const bool metal_auto = opt_.metal_optimize && metal_detail::metal_autotune_enabled();
-    if (const char* v = std::getenv("STRATA_METAL_STAGE_FIT"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_METAL_STAGE_FIT")) {
         opt_.stage_fit = parse_metal_bool_env(v, "STRATA_METAL_STAGE_FIT");
     } else if (!opt_.stage_fit_explicit) {
         opt_.stage_fit = opt_.stage_mib <= 0 && metal_auto;
     }
-    if (const char* v = std::getenv("STRATA_METAL_MOE_AGG"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_METAL_MOE_AGG")) {
         opt_.moe_agg = parse_metal_bool_env(v, "STRATA_METAL_MOE_AGG");
     } else if (!opt_.moe_agg_explicit) {
         opt_.moe_agg = metal_auto;
     }
     {
-        const char* moe_dq_env = std::getenv("STRATA_METAL_MOE_DQ_MIN_ROWS");
+        const char* moe_dq_env = env::env_str("STRATA_METAL_MOE_DQ_MIN_ROWS");
         metal_moe_dq_explicit_ = (moe_dq_env && *moe_dq_env);
         metal_moe_dq_min_rows_ = parse_metal_moe_dq_min_rows_env(moe_dq_env);
     }
     {
-        const char* agg_win_env = std::getenv("STRATA_METAL_MOE_AGG_WINDOW");
+        const char* agg_win_env = env::env_str("STRATA_METAL_MOE_AGG_WINDOW");
         metal_moe_agg_window_explicit_ = (agg_win_env && *agg_win_env);
         metal_moe_agg_window_ = parse_metal_moe_agg_window_env(agg_win_env, metal_host_total_bytes());
     }
     dq_cache_validate_env();
     metal_detail::moe_i8_validate_env();
     metal_zero_copy_res_ = metal_auto;
-    if (const char* v = std::getenv("STRATA_METAL_ZERO_COPY_RES"); v && *v)
+    if (const char* v = env::env_nonempty_str("STRATA_METAL_ZERO_COPY_RES"))
         metal_zero_copy_res_ = parse_metal_bool_env(v, "STRATA_METAL_ZERO_COPY_RES");
-    metal_stage_sort_ = parse_metal_stage_sort_env(std::getenv("STRATA_METAL_STAGE_SORT"));
-    metal_stagers_ = parse_metal_stagers_env(std::getenv("STRATA_METAL_STAGERS"));
-    metal_batch_mtp_k_ = parse_metal_batch_mtp_k_env(std::getenv("STRATA_METAL_BATCH_MTP_K"));
-    metal_batch_mtp_min_prob_ = parse_metal_batch_mtp_min_prob_env(std::getenv("STRATA_METAL_BATCH_MTP_MIN_PROB"));
+    metal_stage_sort_ = parse_metal_stage_sort_env(env::env_str("STRATA_METAL_STAGE_SORT"));
+    metal_stagers_ = parse_metal_stagers_env(env::env_str("STRATA_METAL_STAGERS"));
+    metal_batch_mtp_k_ = parse_metal_batch_mtp_k_env(env::env_str("STRATA_METAL_BATCH_MTP_K"));
+    metal_batch_mtp_min_prob_ = parse_metal_batch_mtp_min_prob_env(env::env_str("STRATA_METAL_BATCH_MTP_MIN_PROB"));
     metal_end_read_stage_free_env_ =
-        parse_metal_end_read_stage_free_env(std::getenv("STRATA_METAL_END_READ_STAGE_FREE"));
+        parse_metal_end_read_stage_free_env(env::env_str("STRATA_METAL_END_READ_STAGE_FREE"));
     metal_end_read_unclamp_env_ =
-        parse_metal_end_read_unclamp_env(std::getenv("STRATA_METAL_END_READ_UNCLAMP"));
+        parse_metal_end_read_unclamp_env(env::env_str("STRATA_METAL_END_READ_UNCLAMP"));
     metal_pool_reseed_inplace_env_ =
-        parse_metal_pool_reseed_inplace_env(std::getenv("STRATA_METAL_POOL_RESEED_INPLACE"));
+        parse_metal_pool_reseed_inplace_env(env::env_str("STRATA_METAL_POOL_RESEED_INPLACE"));
     metal_short_read_no_stage_max_env_ =
-        parse_metal_short_read_no_stage_max_env(std::getenv("STRATA_METAL_SHORT_READ_NO_STAGE_MAX"));
+        parse_metal_short_read_no_stage_max_env(env::env_str("STRATA_METAL_SHORT_READ_NO_STAGE_MAX"));
     metal_scratch_sized_regrow_env_ =
-        parse_metal_scratch_sized_regrow_env(std::getenv("STRATA_METAL_SCRATCH_SIZED_REGROW"));
+        parse_metal_scratch_sized_regrow_env(env::env_str("STRATA_METAL_SCRATCH_SIZED_REGROW"));
     metal_mmq_sized_alloc_env_ =
-        parse_metal_mmq_sized_alloc_env(std::getenv("STRATA_METAL_MMQ_SIZED_ALLOC"));
+        parse_metal_mmq_sized_alloc_env(env::env_str("STRATA_METAL_MMQ_SIZED_ALLOC"));
     if (metal_stage_sort_ || metal_stagers_ != 4) {
         std::fprintf(stderr, "strata-poly: Metal staging opt: stage_sort=%s stagers=%d\n",
                      metal_stage_sort_ ? "on" : "off", metal_stagers_);
@@ -20342,14 +20319,14 @@ void Engine::load(const Options& o) {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     cuda_batch_mtp_cfg_ =
-        poly::resolve_cuda_batch_mtp_config(std::getenv("STRATA_CUDA_BATCH_MTP_K"), cuda_detail::cuda_autotune_enabled());
+        poly::resolve_cuda_batch_mtp_config(env::env_str("STRATA_CUDA_BATCH_MTP_K"), cuda_detail::cuda_autotune_enabled());
     cuda_batch_mtp_min_prob_ =
         cuda_batch_mtp_cfg_.enabled()
-            ? parse_batch_mtp_min_prob_env(std::getenv("STRATA_CUDA_BATCH_MTP_MIN_PROB"), 0.0f)
+            ? parse_batch_mtp_min_prob_env(env::env_str("STRATA_CUDA_BATCH_MTP_MIN_PROB"), 0.0f)
             : 0.0f;
 #endif
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
-    if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_STAGE_NEXT")) opt_.stage_next = v[0] != '0';
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
     // STRATA_POLY_STAGE_LEND_DECODE=1: opt-in VMM decode-time lending of narrow stage_map_ down to >=16 MiB floor.
     stage_lend_decode_ = resolve_stage_lend_decode_enabled();
@@ -20363,8 +20340,8 @@ void Engine::load(const Options& o) {
     // CUDA/HIP large-M token-aggregated MoE prefill (explicit env overrides CudaTierDefaults;
     // explicit --stage-next 1 / STRATA_POLY_STAGE_NEXT=1 wins over auto-promoted cuda_moe_agg).
     {
-        const char* agg_env = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
-        cuda_moe_agg_enabled_ = (opt_.stage_next && !(agg_env && *agg_env)) ? false : resolve_cuda_moe_agg_enabled();
+        const char* agg_env = env::env_nonempty_str("STRATA_POLY_CUDA_MOE_AGG");
+        cuda_moe_agg_enabled_ = (opt_.stage_next && !agg_env) ? false : resolve_cuda_moe_agg_enabled();
     }
     cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
     cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
@@ -20373,7 +20350,7 @@ void Engine::load(const Options& o) {
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
-        const char* v = std::getenv("STRATA_POLY_BELL_MULTI");
+        const char* v = env::env_nonempty_str("STRATA_POLY_BELL_MULTI");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         bell_multi_ = !(v && v[0] == '0');
 #else
@@ -20382,22 +20359,16 @@ void Engine::load(const Options& o) {
     }
     // STRATA_POLY_BELL_RETAIN: keep device-planned GPU doorbell after elastic-KV eviction on initially all-cached
     // loads (Basalt 9f29928b); default ON, =0 rolls back to host-planned fallback.
-    {
-        const char* v = std::getenv("STRATA_POLY_BELL_RETAIN");
-        bell_retain_ = !(v && v[0] == '0');
-    }
+    bell_retain_ = env::env_flag_default("STRATA_POLY_BELL_RETAIN", true);
     // STRATA_POLY_SPLIT_ELASTIC: per-stage elastic KV, startup ceilings, split adaptive swaps, doorbell retention,
     // and bounded pinned MTP row bounce across --layer-split stages (default ON, =0 rolls back cleanly).
-    {
-        const char* v = std::getenv("STRATA_POLY_SPLIT_ELASTIC");
-        split_elastic_ = !(v && v[0] == '0');
-    }
+    split_elastic_ = env::env_flag_default("STRATA_POLY_SPLIT_ELASTIC", true);
     // STRATA_POLY_BELL_CAP: multi-row doorbell job cap (default 128 = kBellJobs; opt-in up to 256 = 32 rows x 8 experts
     // via STRATA_POLY_BELL_CAP=256; W1-D measured 256 regressed 12-slot high-miss UD-Q4_K_XL 378.52 -> 229.81 tok/s).
     {
         bell_cap_jobs_ = kBellJobs;
         bell_cap_explicit_ = false;
-        if (const char* v = std::getenv("STRATA_POLY_BELL_CAP"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_BELL_CAP")) {
             const long cap = std::strtol(v, nullptr, 10);
             if (cap > 0) {
                 bell_cap_jobs_ = (int) std::clamp<long>(cap, std::max(1, n_used_), kBellMaxJobs);
@@ -20408,7 +20379,7 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_BELL_THREAD: answer doorbell rings on a dedicated host thread (bell_aside_) while the calling
     // thread runs cudaEventRecord()/cudaEventQuery() (#688); opt-in (=1), default OFF.
     {
-        const char* v = std::getenv("STRATA_POLY_BELL_THREAD");
+        const char* v = env::env_nonempty_str("STRATA_POLY_BELL_THREAD");
         bell_thread_ = v && v[0] == '1';
     }
 #if !defined(STRATA_GPU_SYCL)
@@ -20420,7 +20391,7 @@ void Engine::load(const Options& o) {
 #endif
     // STRATA_POLY_ASYNC_RETURN: async post-prefill loan return on up_ with blocking-sync event throttle; default ON on CUDA.
     {
-        const char* v = std::getenv("STRATA_POLY_ASYNC_RETURN");
+        const char* v = env::env_nonempty_str("STRATA_POLY_ASYNC_RETURN");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         async_return_ = !(v && v[0] == '0');
 #else
@@ -20430,9 +20401,9 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     // STRATA_POLY_TRIM_STACK: VRAM reclamation pack (stack limit trim, cuBLAS :16:8 + explicit workspace,
     // WDDM pinned-host VRAM tax, bounded GraphLru cap, startup PCIe H2D swap probe); default ON on CUDA.
-    if (const char* v = std::getenv("STRATA_POLY_TRIM_STACK"); !(v && v[0] == '0')) {
+    if (env::env_flag_default("STRATA_POLY_TRIM_STACK", true)) {
         trim_stack_ = true;
-        if (!std::getenv("CUBLAS_WORKSPACE_CONFIG")) {
+        if (!env::env_str("CUBLAS_WORKSPACE_CONFIG")) {
 #ifdef _WIN32
             _putenv_s("CUBLAS_WORKSPACE_CONFIG", ":16:8");
 #else
@@ -20442,11 +20413,11 @@ void Engine::load(const Options& o) {
     }
 #endif
     pass_graph_cap_ = trim_stack_ ? 16 : 0;
-    if (const char* v = std::getenv("STRATA_POLY_PASS_GRAPHS"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_PASS_GRAPHS")) {
         const long c = std::strtol(v, nullptr, 10);
         if (c >= 0) pass_graph_cap_ = (size_t) c;
     }
-    if (const char* v = std::getenv("STRATA_POLY_GRAPH_STATS"); v && v[0] == '1') {
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_GRAPH_STATS"); v && v[0] == '1') {
         graph_stats_ = true;
     }
 #else
@@ -20462,16 +20433,12 @@ void Engine::load(const Options& o) {
     metal_mul_at_ = mul_at_env >= 0 ? mul_at_env != 0 : metal_auto;
 #endif
     // STRATA_POLY_ASYNC_SWAP: single-scan usable-pair + once-routed fill + overlapped async swap ranker (default ON).
-    {
-        const char* v = std::getenv("STRATA_POLY_ASYNC_SWAP");
-        async_swap_ = !(v && v[0] == '0');
-    }
+    async_swap_ = env::env_flag_default("STRATA_POLY_ASYNC_SWAP", true);
     // STRATA_POLY_POST_CACHE_BUDGET + STRATA_POLY_EXTRA_VRAM_MIB: post-load VRAM audit before sizing expert cache.
     {
-        const char* v = std::getenv("STRATA_POLY_POST_CACHE_BUDGET");
-        post_cache_budget_ = !(v && v[0] == '0');
+        post_cache_budget_ = env::env_flag_default("STRATA_POLY_POST_CACHE_BUDGET", true);
         extra_vram_bytes_ = 0;
-        if (const char* e = std::getenv("STRATA_POLY_EXTRA_VRAM_MIB"); e && *e) {
+        if (const char* e = env::env_nonempty_str("STRATA_POLY_EXTRA_VRAM_MIB")) {
             const long mib = std::strtol(e, nullptr, 10);
             if (mib > 0) extra_vram_bytes_ = (size_t) mib << 20;
         }
@@ -20482,7 +20449,7 @@ void Engine::load(const Options& o) {
     // are in them: with the median staged expert at 15 rows, a 64-column tile is 43% full.  The numbers are
     // ascending row counts.  The results are one launch's to the bit, except where llama.cpp's MMQ uses stream-k
     // (Mmq::split_exact()), which adds a row's partial sums in an order set by the launch's tile count.
-    if (const char* v = std::getenv("STRATA_POLY_STAGED_TILES"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_STAGED_TILES")) {
         std::vector<int> t;
         bool ok = true;
         for (const char* p = v; *p && ok;) {
@@ -20508,7 +20475,7 @@ void Engine::load(const Options& o) {
     // What it costs: an expert the answer keeps using but that arrived after its first token is computed on the
     // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
-    freeze_experts_ = freeze_experts_asked_ = opt_.freeze_experts || std::getenv("STRATA_FREEZE_EXPERTS") != nullptr;
+    freeze_experts_ = freeze_experts_asked_ = opt_.freeze_experts || env::env_str("STRATA_FREEZE_EXPERTS") != nullptr;
     // STRATA_GPU_EXPERTS=N, a test knob: the expert cache holds exactly the first N experts of the order it fills
     // in, frozen, with no uploads and no resize, for the whole run.  Two builds that leave different VRAM free (one
     // records more launches) cache different numbers of experts, and their sums differ wherever the split does; with
@@ -20597,8 +20564,8 @@ void Engine::load(const Options& o) {
         // never starves DenseTc prefill (+49% pp32768) and multi-turn resume avoids cudaFree/cudaMalloc thrash;
         // STRATA_POLY_DENSE_TC_KEEP=0 restores lazy per-read allocation.
         const MetaValue* ga = gg_->get("general.architecture");
-        const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
-        const bool keep_q4 = (ga && (ga->s == "qwen4exp" || ga->s == "nemochonk")) && !(keep && keep[0] == '0');
+        const bool keep_q4 =
+            (ga && (ga->s == "qwen4exp" || ga->s == "nemochonk")) && env::env_flag_default("STRATA_POLY_DENSE_TC_KEEP", true);
         dense_tc_ = std::make_unique<DenseTc>(keep_q4);
     }
 #elif defined(STRATA_GPU_METAL)
@@ -20777,7 +20744,7 @@ void Engine::load(const Options& o) {
             }
         } metal_dense_drop_guard;
         if (pass == 1 && opt_.metal_balanced) {
-            const char* fast_env = std::getenv("STRATA_METAL_FAST_LOAD");
+            const char* fast_env = env::env_str("STRATA_METAL_FAST_LOAD");
             const bool small_ram = metal_is_small_ram_tier(metal_host_total_bytes());
             const uint64_t host_ram = metal_host_total_bytes();
             bool need_headroom =
@@ -20846,10 +20813,7 @@ void Engine::load(const Options& o) {
         const int bell_env_tri = metal_detail::parse_optional_bool_env("STRATA_METAL_BELL");
         const int adapt_env_tri = metal_detail::parse_optional_bool_env("STRATA_METAL_BELL_ADAPT");
         const int flush_env_tri = metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_FLUSH");
-        const bool bell_force = []() {
-            const char* v = std::getenv("STRATA_METAL_BELL_FORCE");
-            return v && std::strcmp(v, "1") == 0;
-        }();
+        const bool bell_force = env::env_flag_default("STRATA_METAL_BELL_FORCE", false, env::BoolParse::ExactOne);
         const auto& topo = metal_detail::hw_topo();
         metal_bell_adapt_active_ =
             metal_detail::metal_bell_adapt_model_eligible(n_moe_, n_used_) &&
@@ -20870,7 +20834,7 @@ void Engine::load(const Options& o) {
     // of eight.  The layers are counted by now.
 #if defined(STRATA_GPU_METAL)
     bool auto_window = true;
-    if (const char* v = std::getenv("STRATA_AUTO_WINDOW"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_AUTO_WINDOW")) {
         std::string s(v);
         for (char& c : s) c = (char) std::tolower((unsigned char) c);
         if (s == "0" || s == "off" || s == "false") auto_window = false;
@@ -20883,7 +20847,7 @@ void Engine::load(const Options& o) {
         opt_.window = (!has_recurrent || snaps_spread()) ? 8 : 4;
 #if defined(STRATA_GPU_METAL)
         if (auto_window && has_recurrent && metal_predict_partial_cache()) {
-            const char* raw_pw = std::getenv("STRATA_METAL_PARTIAL_AUTO_WINDOW");
+            const char* raw_pw = env::env_str("STRATA_METAL_PARTIAL_AUTO_WINDOW");
             const bool pw_env_set = (raw_pw && *raw_pw);
             const int partial_cap_req = (opt_.partial_window == 0)
                 ? (pw_env_set ? parse_metal_partial_auto_window_env(raw_pw)
@@ -20945,7 +20909,7 @@ void Engine::load(const Options& o) {
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
     // with its blocks and 204 without, and the policy asked for few (docs/BACKENDS.md).
-    const char* bg = std::getenv("STRATA_BLOCK_GUESS");
+    const char* bg = env::env_str("STRATA_BLOCK_GUESS");
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_) dense_tc_->reserve(opt_.prompt_batch);   // before alloc() and the expert cache
 #endif
@@ -20969,8 +20933,7 @@ void Engine::load(const Options& o) {
     if (!opt_.profile.empty()) {
         read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     } else {
-        const char* ap = std::getenv("STRATA_POLY_AUTO_PROFILE");
-        const bool auto_prof = !(ap && ap[0] == '0');
+        const bool auto_prof = env::env_flag_default("STRATA_POLY_AUTO_PROFILE", true);
         const MetaValue* ga = gg_->get("general.architecture");
         const bool is_qwen4 = ga && ga->s == "qwen4exp";
         if (auto_prof && is_qwen4 && n_layer_ == 40 && n_moe_ > 0 && n_expert_ == 256) {
@@ -21078,8 +21041,8 @@ void Engine::load(const Options& o) {
         }
 #endif
         {
-            const char* agg_env = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
-            cuda_moe_agg_enabled_ = (opt_.stage_next && !(agg_env && *agg_env)) ? false : resolve_cuda_moe_agg_enabled();
+            const char* agg_env = env::env_nonempty_str("STRATA_POLY_CUDA_MOE_AGG");
+            cuda_moe_agg_enabled_ = (opt_.stage_next && !agg_env) ? false : resolve_cuda_moe_agg_enabled();
         }
         cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
         cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
@@ -21119,8 +21082,7 @@ void Engine::load(const Options& o) {
         }
         cuda_detail::log_cuda_hw_topo(device_, ctx, latched_idx_pool_fp16_tc());
         if (mtp_bf16_q8_applied_ && !final_d.mtp_bf16_to_q8) {
-            const char* mtp_q8_env = std::getenv("STRATA_POLY_MTP_BF16_TO_Q8");
-            if (!(mtp_q8_env && *mtp_q8_env)) {
+            if (!env::env_nonempty_str("STRATA_POLY_MTP_BF16_TO_Q8")) {
                 const char* profile = cuda_detail::cuda_tier_profile_name(topo, ctx, autotune, low_ram);
                 std::fprintf(stderr,
                              "strata-poly: warning: MTP draft BF16->Q8_0 conversion ran during early load, "
@@ -21236,15 +21198,14 @@ void Engine::load(const Options& o) {
                                  "using default OS file-cache pool\n");
 #endif
     }
-    if (const char* dump = std::getenv("STRATA_COVER_DUMP"); dump && dump[0] == '1')   // measuring only
+    if (const char* dump = env::env_nonempty_str("STRATA_COVER_DUMP"); dump && dump[0] == '1')   // measuring only
         for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
             std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
     ram_experts_all_asked_ = opt_.ram_experts_mib == -1;   // asked for, not settled below
     ram_experts_cap_asked_ = opt_.ram_experts_mib >= 0;    // explicit --ram-experts-mib N given
 #ifdef _WIN32
-    const char* cold_pool_env = std::getenv("STRATA_COLD_POOL");
-    const bool cold_pool_req = cold_pool_env && std::strcmp(cold_pool_env, "1") == 0;
+    const bool cold_pool_req = env::env_flag_default("STRATA_COLD_POOL", false, env::BoolParse::ExactOne);
 #endif
     size_t avail_for_stage = 0, headroom_for_stage = 0;
     if (opt_.ram_experts_mib < -1) {
@@ -21260,7 +21221,7 @@ void Engine::load(const Options& o) {
         const auto tier_d = cuda_detail::active_cuda_tier_defaults();
         const bool win_low_ram_policy = tier_d.win_low_ram_policy;
         const bool tier_win_mirror_off = (tier_d.win_mirror_default == 0);
-        const char* mirror_env = std::getenv("STRATA_POLY_MIRROR");
+        const char* mirror_env = env::env_nonempty_str("STRATA_POLY_MIRROR");
         const bool mirror_explicit_on = (mirror_env && mirror_env[0] == '1');
 #else
         const bool bulk_pin_asked = false;
@@ -21374,11 +21335,11 @@ void Engine::load(const Options& o) {
             bool will_mirror = false;
 #if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             {
-                const char* asked = std::getenv("STRATA_POLY_MIRROR");
+                const bool mirror_allowed = env::env_flag_default("STRATA_POLY_MIRROR", true);
                 const bool bulk_asked = bulk_pin_mirror_enabled();
                 constexpr size_t kHeadroom = size_t(4) << 30;
                 const size_t avail = ram_available();
-                if ((bulk_asked || !(asked && asked[0] == '0')) && opt_.ram_experts_mib == -1 && !pool_ && mmq_ &&
+                if ((bulk_asked || mirror_allowed) && opt_.ram_experts_mib == -1 && !pool_ && mmq_ &&
                     stage_ && !all_cached() && !split_ && n_trade_ >= 1 && !opt_.cold_lut && !opt_.cold_q2_lut &&
                     (bulk_asked || (avail > kHeadroom && outside_bytes_ <= avail - kHeadroom))) {
                     int unified = 0;
@@ -29238,7 +29199,6 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         const bool aside = meanwhile && aside_;
         if (aside) aside_->start(*meanwhile);
         try {
-            if (!pool_) maybe_prefetch_cpu_experts(L, host, n_host);
             cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
                         x, limit, gelu_, cpu, aside ? nullptr : meanwhile, any_late ? late : nullptr, &wait,
                         situ_beta_, situ_lb_);
@@ -29711,7 +29671,6 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         const bool aside = meanwhile && aside_;
         if (aside) aside_->start(*meanwhile);
         try {
-            if (!pool_) maybe_prefetch_cpu_experts(L, host_imm.data(), n_imm);
             cpu_experts(*workers_, host_imm.data(), n_imm, n, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
                         n_ff_exp_, h_x_, limit, gelu_, h_cpu_, aside ? nullptr : meanwhile,
                         any_late ? late.data() : nullptr, &wait, situ_beta_, situ_lb_);
@@ -29781,10 +29740,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         if (any_late) pending.wait = make_pool_wait(L, il, pending.jobs.data());
         else pending.wait = nullptr;
         float* const out_buf = h_cpu_def_[next_slot];
-        const Layer* const def_L = &L;
-        pending.task = [this, &pending, def_L, out_buf, any_late] {
+        pending.task = [this, &pending, out_buf, any_late] {
             const Clock::time_point ts = Clock::now();
-            if (!pool_) maybe_prefetch_cpu_experts(*def_L, pending.jobs.data(), (int) pending.jobs.size());
             cpu_experts(*workers_, pending.jobs.data(), (int) pending.jobs.size(), pending.rows, pending.gu_type,
                         pending.u_type, pending.d_type, n_embd_, n_ff_exp_, pending.x_copy.data(), pending.limit,
                         gelu_, out_buf, nullptr, any_late ? pending.late.data() : nullptr,
@@ -30836,7 +30793,6 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
                         if (!pool_help()) std::this_thread::yield();
                     }
                 };
-                if (!pool_) maybe_prefetch_cpu_experts(L, host, n_ok);
                 cpu_experts(*workers_, host, n_ok, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
                             n_ff_exp_, bx, clamp_exp_[(size_t) il], gelu_, out_buf, nullptr,
                             any_late ? late : nullptr, any_late ? &wait : nullptr, situ_beta_, situ_lb_);
@@ -31198,8 +31154,6 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
             any_late = any_late || late[i];
         }
         if (any_late) wait = make_pool_wait(L, il, host);
-    } else {
-        maybe_prefetch_cpu_experts(L, host, n_host);
     }
     cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, hx,
                 clamp_exp_[(size_t) il], gelu_, out, nullptr, any_late ? late : nullptr, any_late ? &wait : nullptr,
@@ -31749,35 +31703,6 @@ void Engine::wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, con
 #endif
 }
 
-void Engine::maybe_prefetch_cpu_experts(const Layer& L, const CpuExpert* host, int n_host) const {
-    if (!cold_expert_prefetch() || L.exp_owned_mem || pool_ != nullptr || n_host <= 0 || !host || !L.exp_gate ||
-        L.gu_stride == 0 || n_expert_ <= 0) {
-        return;
-    }
-    int32_t ids[64];
-    int n_ids = 0;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(L.exp_gate);
-    const uintptr_t span = static_cast<uintptr_t>(static_cast<size_t>(n_expert_) * L.gu_stride);
-    for (int i = 0; i < n_host && n_ids < 64; ++i) {
-        if (host[i].tmac_gate != nullptr || !host[i].gate) continue;
-        const uintptr_t g = reinterpret_cast<uintptr_t>(host[i].gate);
-        if (g < base || (g - base) >= span) continue;
-        const size_t byte_off = static_cast<size_t>(g - base);
-        if ((byte_off % L.gu_stride) != 0) continue;
-        const int32_t e = static_cast<int32_t>(byte_off / L.gu_stride);
-        if (e < 0 || e >= n_expert_) continue;
-        bool seen = false;
-        for (int k = 0; k < n_ids; ++k) {
-            if (ids[k] == e) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) ids[n_ids++] = e;
-    }
-    if (n_ids > 0) prefetch_expert_pages(L, ids, n_ids);
-}
-
 #if defined(STRATA_GPU_METAL)
 bool Engine::parse_metal_stage_sort_env(const char* raw) {
     if (!raw || !*raw) return false;
@@ -31805,8 +31730,7 @@ void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, in
                            L.exp_up == L.exp_gate + L.gu_bytes && L.u_stride == L.gu_stride &&
                            step >= gu2 && L.gu_stride >= gu2);
     const auto put = [&](void* to, const void* src, size_t bytes) {
-        if (stream_stage_) stage_copy_streaming(to, src, bytes);
-        else std::memcpy(to, src, bytes);
+        std::memcpy(to, src, bytes);
     };
     enum CopyPhase { kCopyGate = 0, kCopyUp = 1, kCopyDown = 2, kCopyGateUp = 3 };
     const auto copy_piece = [&](size_t j, size_t e, int phase) {
@@ -32128,8 +32052,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         add_stage_wait(ms_since(tw));
         // A pool slot stays stable throughout a prompt batch. Soft budgets copy from the mapping.
         const auto put = [&](void* dst, const void* src, size_t bytes) {
-            if (stream_stage_) stage_copy_streaming(dst, src, bytes);
-            else std::memcpy(dst, src, bytes);
+            std::memcpy(dst, src, bytes);
         };
         const auto copy = [&](int i) {
             const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
@@ -33720,8 +33643,7 @@ void Engine::next_gather(int b, int il) {
             const size_t step = LL.gu_step, d_at = pad((size_t) cnt * step);
             uint8_t* const h = next_pin_[b];
             const auto put = [&](void* dst, const void* src, size_t bytes) {
-                if (stream_stage_) stage_copy_streaming(dst, src, bytes);
-                else std::memcpy(dst, src, bytes);
+                std::memcpy(dst, src, bytes);
             };
             const auto one = [&](int j) {   // (as stage()'s copy)
                 const size_t e = (size_t) ex[(size_t) j];
@@ -44835,7 +44757,7 @@ static bool report_slice_progress(const std::function<bool(int, int)>& turn, int
 // the layer's state is what save_state() would find there, and it is copied before the next call changes it.
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
-                  bool want_last_logits, bool want_bco_logits) {
+                  bool want_last_logits) {
     PhaseProfScope prof_scope(ProfPhase::Prefill, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
     kv_demote_skipped_ = false;
@@ -45005,8 +44927,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     const int call_max_rows = rows_;
 #endif
-    int lead_last_call = -1;
-    std::vector<int> co_last_call((size_t) std::max(0, n_co), -1);
     calls_.clear();
     for (int at = 0, k = 0; at < n;) {
         const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
@@ -45021,7 +44941,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             at += m;
             k += ends;
         }
-        if (at == n) lead_last_call = (int) calls_.size() - 1;
     }
     for (int j = 0, row = n; j < n_co; row += co[j].n, ++j) {
         for (int at = 0; at < co[j].n;) {
@@ -45029,7 +44948,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
             at += m;
         }
-        if (co[j].n > 0) co_last_call[(size_t) j] = (int) calls_.size() - 1;
     }
     const int n_calls = (int) calls_.size();
     // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
@@ -45041,7 +44959,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         n_co > 0 && cuda_agg_bco_enabled() &&
         cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) &&
         supports_moe_agg() && mmq_ && vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ &&
-        !want_bco_logits && !want_last_logits && all > rows_ && read_rows_ > rows_ && reads_by_layer() &&
+        !want_last_logits && all > rows_ && read_rows_ > rows_ && reads_by_layer() &&
         !prompt_lent_ && !work_lent_ && !gelu_ && situ_beta_ <= 0.f &&
         n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
 #else
@@ -45053,7 +44971,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         opt_.moe_agg && supports_moe_agg() && mmq_ &&
         (mq_ != nullptr || metal_moe_mmq_deferred_.load(std::memory_order_acquire)) &&
         !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ &&
-        !want_bco_logits && !want_last_logits && all >= kStageRows && read_rows_ > rows_ &&
+        !want_last_logits && all >= kStageRows && read_rows_ > rows_ &&
         reads_by_layer() && !prompt_lent_ && !work_lent_ && !gelu_ && situ_beta_ <= 0.f &&
         mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
     if (metal_agg_bco_eligible) {
@@ -45219,33 +45137,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
     if (want_last_logits && (n_co > 0 || n <= 0 || next_)) {
         throw std::logic_error("read(want_last_logits=true) requires single-card non-co-read with n > 0");
-    }
-    if (want_bco_logits) {
-        if (want_last_logits || n_co <= 0 || n <= 0 || !can_bco_read_with_logits(1 + n_co)) {
-            throw std::logic_error(
-                "read(want_bco_logits=true) requires eligible single-card non-draft co-read with n > 0");
-        }
-        for (int j = 0; j < n_co; ++j) {
-            if (co[j].n <= 0) {
-                throw std::logic_error("read(want_bco_logits=true) requires every co-read to have n > 0");
-            }
-        }
-    }
-    const int bco_out_rows = want_bco_logits ? (1 + n_co) : 0;
-    std::vector<int> bco_out_slot;
-    if (want_bco_logits) {
-        bco_out_slot.assign((size_t) n_calls, -1);
-        if (lead_last_call < 0 || lead_last_call >= n_calls) {
-            throw std::logic_error("read(want_bco_logits=true): missing lead final call");
-        }
-        bco_out_slot[(size_t) lead_last_call] = 0;
-        for (int j = 0; j < n_co; ++j) {
-            const int cidx = co_last_call[(size_t) j];
-            if (cidx < 0 || cidx >= n_calls) {
-                throw std::logic_error("read(want_bco_logits=true): missing co-read final call");
-            }
-            bco_out_slot[(size_t) cidx] = 1 + j;
-        }
     }
     // Co-reads always go through the layers in packs. When read_rows_ <= rows_, shared_scratch() allocates only
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
@@ -47479,17 +47370,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         save_last(to);
                     }
                 }
-                if (want_bco_logits && k == turns - 1) {
-                    for (int c = pk.first; c < pk.first + pk.n; ++c) {
-                        const int out_i = bco_out_slot[(size_t) c];
-                        if (out_i < 0) continue;
-                        const Call& out_call = calls_[(size_t) c];
-                        const float* src = half(p) + (size_t) ((out_call.at - pk.at) + out_call.m - 1) * r_row;
-                        float* dst = uma_res ? (r0 + (size_t) out_i * r_row) : (wlogits_ + (size_t) out_i * r_row);
-                        ck(cudaMemcpyAsync(dst, src, r_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
-                           "bco fold last gather");
-                    }
-                }
                 // The card's work on the next pack starts now.  This pack's rows leave beside it, unless this was
                 // the last turn, and the half is the next pack's that uses it: the one two on, or the one with
                 // this half at the next turn.  After the last turn the next card reads them.
@@ -47502,26 +47382,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                        cs(rs_)),
                        "read");
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
-            }
-            if (want_bco_logits && k == turns - 1) {
-#if defined(STRATA_GPU_METAL)
-                if (n_packs >= 2) dq_cache_pause(st_);
-#endif
-                if (!uma_res) {
-                    ck(cudaMemcpyAsync(r0, wlogits_, (size_t) bco_out_rows * r_bytes, cudaMemcpyDeviceToDevice,
-                                       cs(st_)),
-                       "bco fold last stage");
-                }
-                r_ = r0;
-                hip_xn_f16_rows_ = 0;
-                output_rows(0, bco_out_rows, xn_);
-                lin(output_, xn_, wlogits_, bco_out_rows);
-                finish_logits(wlogits_, bco_out_rows);
-                if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
-                    ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) bco_out_rows * (size_t) n_vocab_ * sizeof(float),
-                                       cudaMemcpyDeviceToHost, cs(st_)),
-                       "bco fold last logits");
-                }
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe_cache) {
@@ -47607,7 +47467,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     if (n_co > 0) {
         on_co_read_done();
-        if (want_bco_logits) flush_co_read_deferred();
     } else if (n > 0) {
         on_read_done(pos0, n);
         if (!checkpoint_packed()) {

@@ -12,6 +12,7 @@
 // See engine/metal/poly_tests/prefill_chunk_parity.cpp for verified state/KV/logits bounds.
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -66,8 +67,8 @@ struct PrefillSliceConfig {
     }
 
     static bool env_truthy(const char* name, bool def_val = false) {
-        const char* v = std::getenv(name);
-        if (!v || !*v) return def_val;
+        const char* v = env::env_nonempty_str(name);
+        if (!v) return def_val;
         if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
             std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
             std::strcmp(v, "OFF") == 0 || std::strcmp(v, "no") == 0) {
@@ -81,46 +82,46 @@ struct PrefillSliceConfig {
     static PrefillSliceConfig from_env() {
         PrefillSliceConfig c;
         c.enabled = env_truthy("STRATA_POLY_MIXED_BATCH", false);
-        if (const char* v = std::getenv("STRATA_POLY_PREFILL_SLICE_MS"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_SLICE_MS")) {
             char* end = nullptr;
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x)) c.target_slice_ms = std::clamp(x, 5.0, 200.0);
         }
-        if (const char* v = std::getenv("STRATA_POLY_PREFILL_MIN_CHUNK"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_MIN_CHUNK")) {
             char* end = nullptr;
             const long long x = std::strtoll(v, &end, 10);
             if (end != v && x > 0) c.min_chunk = clamp_chunk_64(x, 64, 512);
         }
-        if (const char* v = std::getenv("STRATA_POLY_PREFILL_MAX_CHUNK"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_MAX_CHUNK")) {
             char* end = nullptr;
             const long long x = std::strtoll(v, &end, 10);
             if (end != v && x > 0) c.max_chunk = clamp_chunk_64(x, c.min_chunk, 512);
         }
         c.min_chunk = clamp_chunk_64(c.min_chunk, 64, 512);
         c.max_chunk = clamp_chunk_64(c.max_chunk, c.min_chunk, 512);
-        if (const char* v = std::getenv("STRATA_POLY_DECODE_SHARE"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_DECODE_SHARE")) {
             char* end = nullptr;
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x)) c.decode_share = std::clamp(x, 0.1, 2.0);
         }
-        if (const char* v = std::getenv("STRATA_POLY_BATCH_PREFILL_CHUNK"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_BATCH_PREFILL_CHUNK")) {
             char* end = nullptr;
             const long long x = std::strtoll(v, &end, 10);
             if (end != v) {
                 c.batch_prefill_chunk = (x < 0) ? -1 : ((x == 0) ? 0 : std::max<int64_t>(64, round_down_64(x)));
             }
         }
-        if (const char* v = std::getenv("STRATA_POLY_BATCH_DECODE_CAP_MS"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_BATCH_DECODE_CAP_MS")) {
             char* end = nullptr;
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x)) c.batch_decode_cap_ms = std::clamp(x, 0.0, 10000.0);
         }
-        if (const char* v = std::getenv("STRATA_POLY_PREFILL_DECODE_GAP_MS"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_DECODE_GAP_MS")) {
             char* end = nullptr;
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x) && x > 0.0) c.decode_gap_ms = std::clamp(x, 20.0, 10000.0);
         }
-        if (const char* v = std::getenv("STRATA_POLY_PARTIAL_WRITING_CHUNK"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_PARTIAL_WRITING_CHUNK")) {
             char* end = nullptr;
             const long long x = std::strtoll(v, &end, 10);
             if (end != v && x > 0) c.partial_writing_chunk = clamp_chunk_64(x, 1024, 8192);
@@ -133,7 +134,7 @@ struct PrefillSliceConfig {
         }
 #endif
         c.interleave_fair = env_truthy("STRATA_POLY_BATCH_INTERLEAVE_FAIR", false);
-        if (const char* v = std::getenv("STRATA_POLY_BG_PREFILL_CHUNK"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_BG_PREFILL_CHUNK")) {
             char* end = nullptr;
             errno = 0;
             const long long x = std::strtoll(v, &end, 10);
