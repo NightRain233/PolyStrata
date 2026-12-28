@@ -17835,10 +17835,13 @@ bool Engine::prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool require_a
 }
 
 int Engine::effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
-                                       uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept {
+                                       uint64_t total_ram_bytes, bool is_apple10, bool autotune_on,
+                                       int tier_agg_window) noexcept {
     if (explicit_env) return configured_window;
     if (autotune_on && all_cached && is_apple10 && total_ram_bytes >= (uint64_t(64) << 30)) return 32768;
     if (autotune_on && all_cached && is_apple10 && total_ram_bytes >= (uint64_t(32) << 30)) return 16384;
+    if (autotune_on && tier_agg_window >= 4096 && tier_agg_window <= 32768 && (tier_agg_window % 1024) == 0)
+        return tier_agg_window;
     return configured_window;
 }
 
@@ -18040,10 +18043,16 @@ int Engine::parse_metal_moe_agg_window_env(const char* raw) {
     return parse_metal_moe_agg_window_env(raw, metal_system_ram_bytes());
 }
 int Engine::agg_max_window() const {
+    const uint64_t ram = metal_host_total_bytes();
+    const bool autotune = metal_detail::metal_autotune_enabled();
+    auto topo = metal_detail::hw_topo();
+    topo.host_ram_bytes = ram;
+    const int tier_win = (ram > 0) ? metal_detail::metal_tier_defaults(topo, autotune).moe_agg_window : 0;
     return effective_metal_agg_window(metal_moe_agg_window_, metal_moe_agg_window_explicit_, all_cached(),
-                                      metal_host_total_bytes(),
-                                      metal_detail::is_apple10_gen17(metal_detail::hw_topo()),
-                                      metal_detail::metal_autotune_enabled());
+                                      ram,
+                                      metal_detail::is_apple10_gen17(topo),
+                                      autotune,
+                                      tier_win);
 }
 bool Engine::metal_agg_defer_gr_enabled() noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_AGG_DEFER_GR");

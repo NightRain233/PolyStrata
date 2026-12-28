@@ -27283,7 +27283,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Parallel Metal expert cache slab and recycled-slot growth in metal_grow_cache() with per-batch/per-slab coalesced page release (0/off/false=sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count). Default ON (auto threads) on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+; PerSlabMsync on < 96 GiB, PerSlabMadvise on >= 96 GiB with headroom) under STRATA_METAL_AUTOTUNE; OFF on Layer 1 base tiers, apple9-m3-24g, apple10-m5-16g, apple10-ultra-96g+, Apple11, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/auto/msync/2..16 to opt in on other tiers.",
+   "note": "Parallel Metal expert cache slab and recycled-slot growth in metal_grow_cache() with per-batch/per-slab coalesced page release (0/off/false=sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count). Default ON (auto threads) on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g), Apple9 M3 24 GiB (apple9-m3-24g), Apple10 M5 <= 18 GiB (apple10-m5-16g), and Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+; PerSlabMsync on < 96 GiB, PerSlabMadvise on >= 96 GiB with headroom) under STRATA_METAL_AUTOTUNE; OFF on Layer 1 base tiers, apple10-ultra-96g+, Apple11, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/auto/msync/2..16 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29693,7 +29693,7 @@
    "last_date": "2026-12-19",
    "status": "default",
    "owner": "metal/poly",
-   "note": "Maximum grouped tokens. Auto selects 16384 at 64 GiB and above, otherwise 8192.",
+   "note": "Maximum grouped tokens. Auto selects 16384 at 64 GiB and above, otherwise 8192; under STRATA_METAL_AUTOTUNE, all-cached Apple10 uses 32768 (>= 64 GiB) or 16384 (>= 32 GiB), and verified Layer 2 Apple9 M3 24 GiB (apple9-m3-24g) defaults to 12288 (set explicitly or STRATA_METAL_AUTOTUNE=0 to roll back).",
    "retire_after": "",
    "retired_in": ""
   },

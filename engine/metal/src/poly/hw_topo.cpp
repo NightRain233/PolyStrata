@@ -503,6 +503,8 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.end_read_stage_free = true;
     d.end_read_unclamp = true;
     d.bco_warm_resume = true;
+    d.grow_fast_load = true;
+    d.moe_agg_window = 12288;
 }
 
 void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {

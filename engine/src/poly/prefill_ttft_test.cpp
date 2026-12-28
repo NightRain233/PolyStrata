@@ -6357,6 +6357,30 @@ int main() {
                 "non-Apple10 (M4) stays 8192");
         require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, false) == 8192,
                 "autotune=0 disables auto window upgrade");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 12288) == 12288,
+                "tier_agg_window=12288 activates on 24 GiB when !all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, true, 24 * GiB, false, true, 12288) == 12288,
+                "tier_agg_window=12288 activates on 24 GiB when all_cached");
+        require(Engine::effective_metal_agg_window(8192, true, false, 24 * GiB, false, true, 12288) == 8192,
+                "explicit env 8192 overrides tier_agg_window=12288");
+        require(Engine::effective_metal_agg_window(8192, true, true, 24 * GiB, false, true, 12288) == 8192,
+                "explicit env 8192 overrides tier_agg_window=12288 when all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, false, 12288) == 8192,
+                "autotune=0 rolls back tier_agg_window=12288 to 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, true, 12288) == 32768,
+                "64 GiB Apple10 all_cached keeps 32768 precedence over tier_agg_window");
+        require(Engine::effective_metal_agg_window(8192, false, true, 32 * GiB, true, true, 12288) == 16384,
+                "32 GiB Apple10 all_cached keeps 16384 precedence over tier_agg_window");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 0) == 8192,
+                "tier_agg_window=0 keeps configured_window 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 24 * GiB, false, true, 0) == 8192,
+                "tier_agg_window=0 keeps configured_window 8192 when all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 2048) == 8192,
+                "tier_agg_window < 4096 is ignored");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 40960) == 8192,
+                "tier_agg_window > 32768 is ignored");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 10000) == 8192,
+                "unaligned tier_agg_window is ignored");
 
         // 9e. default_metal_moe_dq_min_rows
         require(Engine::default_metal_moe_dq_min_rows(0, true, true, 64 * GiB, true, true, 16384) == 0,

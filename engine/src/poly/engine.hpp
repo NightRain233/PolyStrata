@@ -853,7 +853,8 @@ public:
                                                  bool any_planar_q6_n8 = false,
                                                  bool any_planar_moe_n16 = false) noexcept;
     static int effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
-                                          uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept;
+                                          uint64_t total_ram_bytes, bool is_apple10, bool autotune_on,
+                                          int tier_agg_window = 0) noexcept;
     static int default_metal_moe_dq_min_rows(int configured_min_rows, bool explicit_env, bool all_cached,
                                              uint64_t total_ram_bytes, bool is_apple10, bool autotune_on,
                                              int win_tokens) noexcept;
