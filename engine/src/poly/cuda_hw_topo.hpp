@@ -359,6 +359,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.wide_fast_n32 = true;
             d.cuda_draft_graph = true;
             d.gpu_topk = true;
+            d.bco_cold_prefix_split = true;
         }
         return d;
     }
