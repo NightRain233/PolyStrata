@@ -433,6 +433,11 @@ struct GArgs {   // mm.metal's GemmArgs
     int m=0,n=0,k=0,pad=0;
 };
 static_assert(sizeof(GArgs)==40);
+struct GemmSliceArgs {   // mm.metal's GemmSliceArgs
+    const void* p[3]{};
+    int m=0,n=0,k=0,ld_y=0,m_off=0,n_off=0;
+};
+static_assert(sizeof(GemmSliceArgs)==48);
 struct DqI8Args {   // mm.metal's DqI8Args
     const void* p[3]{};
     uint64_t row_bytes=0;
@@ -1260,6 +1265,7 @@ const PrefillA10Env& prefill_a10_env() noexcept {
 std::atomic<int> prefill_a10_override_master{-1};
 std::atomic<int> prefill_a10_override_dense{-1};
 std::atomic<bool> prefill_a10_override_force{false};
+std::atomic<int> fp16_slice_gemm_override{-1};
 std::atomic<int> dense_i8_row_tile_override{int(DenseI8RowTile::Auto)};
 int dense_i8_splitk_small_n_env() noexcept {
     static const int env = parse_optional_bool_env("STRATA_METAL_DENSE_I8_SPLITK_SMALL_N");
@@ -1594,6 +1600,25 @@ bool metal_dense_i8_r256_opt_enabled() noexcept {
 }
 void set_dense_i8_r256_opt_for_test(int mode) noexcept {
     dense_i8_r256_opt_override.store(mode, std::memory_order_release);
+}
+bool metal_fp16_slice_gemm_flag_on() noexcept {
+    if (metal_force_m3_enabled()) return false;
+    const int ov = fp16_slice_gemm_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_FP16_SLICE_GEMM");
+    return env == 1;
+}
+bool metal_fp16_slice_gemm_enabled() noexcept {
+    if (!metal_fp16_slice_gemm_flag_on()) return false;
+    if (!gpu::metal::optimize() || !is_apple10()) return false;
+    try {
+        return mm_backend() == MmBackend::Metal4Mpp;
+    } catch (...) {
+        return false;
+    }
+}
+void set_fp16_slice_gemm_for_test(int mode) noexcept {
+    fp16_slice_gemm_override.store(mode, std::memory_order_release);
 }
 void* dq_store_ensure(size_t bytes) {
     if (bytes == 0 || bytes > kDqMax) return nullptr;
@@ -3649,6 +3674,12 @@ Mmq::Mmq() {
             if(is_apple10()) {
                 const auto& mmsrc=mm_source();
                 strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),"poly_gemm_half_half_64_32_2",error);
+                if(metal_fp16_slice_gemm_enabled()) {
+                    for(const char* k:{"poly_dq_q4_K",
+                                       "poly_gemm_slice_half_half_64_128_4",
+                                       "poly_gemm_slice_half_half_128_64_4"})
+                        strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),k,error);
+                }
                 prewarm_gdn_mpp();
                 prewarm_qsa_mpp();
                 prewarm_gr_mpp();
@@ -4565,8 +4596,144 @@ bool try_dense_i8_mul_pair(const DenseI8Config& cfg, const void* w1, const void*
              {rgx, rgy, 1}, 256u, {r2, 6, true, nullptr, m2, s2});
     return true;
 }
+
+bool try_fp16_slice_mul(const void* w, int type, int64_t nr, int64_t nc,
+                        const void* x, int64_t total, float* y, void* s,
+                        int64_t nr_slice_override = 0, int64_t m_chunk_override = 0,
+                        bool bypass_size_gate = false) {
+    if (!metal_fp16_slice_gemm_enabled()) return false;
+    if (!w || !x || !y) return false;
+    if (total < 64 || nr < 256 || nc <= 0 || (nc % 64) != 0) return false;
+    if (total > INT32_MAX || nr > INT32_MAX || nc > INT32_MAX) return false;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(s))) return false;
+    if (poly::metal_planar_pack_registry_active() &&
+        poly::metal_planar_pack_query(w) != poly::PlanarPackFormat::None) {
+        return false;
+    }
+    const char* qname = quant_name(type);
+    if (!qname || (nc % block_values(type)) != 0) return false;
+
+    const uint64_t half_bytes_64 = uint64_t(nr) * uint64_t(nc) * 2ULL;
+    if (!bypass_size_gate && half_bytes_64 <= uint64_t(kDqMax)) return false;
+
+    if (uint64_t(total) > (UINT64_MAX / 2ULL) / uint64_t(nc)) return false;
+    if (uint64_t(total) > (UINT64_MAX / 4ULL) / uint64_t(nr)) return false;
+
+    const uint64_t row_bytes = quant::row_bytes(type, nc);
+    if (row_bytes == 0ULL) return false;
+
+    const int64_t max_slice = (int64_t(kDqMax / (2ULL * uint64_t(nc))) / 128) * 128;
+    if (max_slice < 128) return false;
+
+    int64_t nr_slice = 0;
+    const bool is_ultra = is_apple10_ultra_96g_tier(hw_topo());
+    if (nr_slice_override > 0) {
+        nr_slice = std::clamp<int64_t>((nr_slice_override / 128) * 128, 128, max_slice);
+    } else if (nc <= 8192) {
+        // SLC-sized N-slice for K <= 8192 paired with M-chunk = 2048:
+        //   - Apple10 Ultra (>= 48c, >= 96 GiB): ~52 MiB slice (<= kDqMax).
+        //   - Other Apple10 tiers: ~16 MiB slice (e.g. K=6656 -> 1280 rows = 16.25 MiB, K=4096 -> 2048 rows).
+        const size_t target_mib = is_ultra ? size_t(52) : size_t(16);
+        const int64_t target_rows = int64_t((target_mib << 20) / (2ULL * uint64_t(nc)));
+        const int64_t rounded = ((target_rows + 64) / 128) * 128;
+        nr_slice = std::clamp<int64_t>(rounded, 128, max_slice);
+    } else if (is_ultra && total >= 2048) {
+        // Tall-K on Apple10 Ultra (M >= 2048): 1280-row slice fits per-die SLC with M-chunk = 4096.
+        nr_slice = std::clamp<int64_t>(1280, 128, max_slice);
+    } else {
+        // Tall-K (K > 8192): full bounded slice (up to kDqMax) with M-chunk = 4096 and 64x128 tile.
+        nr_slice = max_slice;
+    }
+
+    const int64_t alloc_rows = std::min<int64_t>(nr, nr_slice);
+    const size_t alloc_bytes = size_t(alloc_rows) * size_t(nc) * 2ULL;
+    if (alloc_bytes == 0 || alloc_bytes > kDqMax) return false;
+
+    const int64_t max_dim = std::max<int64_t>(nr, nc);
+    const int64_t max_m_i32 = int64_t(INT32_MAX) / max_dim;
+    if (max_m_i32 < 1) return false;
+    int64_t m_chunk = (m_chunk_override > 0) ? m_chunk_override : ((nc <= 8192) ? int64_t(2048) : int64_t(4096));
+    if (m_chunk > max_m_i32) {
+        m_chunk = (max_m_i32 >= 128) ? ((max_m_i32 / 128) * 128) : max_m_i32;
+    }
+
+    DqStore::Lease dq_lease = dq_store().ensure_leased(alloc_bytes, s);
+    void* cur_dq = dq_lease.ptr;
+    if (!cur_dq) return false;
+    invalidate_dense_i8_x_cache();
+
+    const std::string dq_name = std::string("poly_dq_") + qname;
+    const auto& src = mm_source();
+    const size_t x_total_bytes = size_t(uint64_t(total) * uint64_t(nc) * 2ULL);
+    const size_t y_total_bytes = size_t(uint64_t(total) * uint64_t(nr) * 4ULL);
+
+    for (int64_t n0 = 0; n0 < nr; n0 += nr_slice) {
+        const int64_t cur_n = std::min<int64_t>(nr_slice, nr - n0);
+        const void* w_slice = static_cast<const uint8_t*>(w) + size_t(n0) * size_t(row_bytes);
+        const size_t slice_w_bytes = size_t(cur_n) * size_t(row_bytes);
+        const size_t slice_dq_bytes = size_t(cur_n) * size_t(nc) * 2ULL;
+
+        MArgs dm{};
+        dm.p[0] = w_slice;
+        dm.p[1] = cur_dq;
+        dm.row_bytes = row_bytes;
+        dm.ni = int(nc);
+        dm.no = int(cur_n);
+        const uint64_t dq_threads = uint64_t(cur_n) * uint64_t(nc / 16);
+        if (__builtin_expect(poly::metal_prof_any_active(), 0)) {
+            poly::metal_prof_hint(gpu::metal::ProfCat::Quantize,
+                                  uint64_t(slice_w_bytes) + uint64_t(slice_dq_bytes), 0ULL);
+        }
+        const gpu::metal::Access dq_modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t dq_sizes[2] = {slice_w_bytes, slice_dq_bytes};
+        dispatch("poly_mm", src, dq_name.c_str(), dm, s,
+                 {uint32_t((dq_threads + 255ULL) / 256ULL), 1u, 1u}, 256u,
+                 {dm.p, 2u, true, nullptr, dq_modes, dq_sizes});
+
+        for (int64_t m0 = 0; m0 < total; m0 += m_chunk) {
+            const int64_t cur_m = std::min<int64_t>(m_chunk, total - m0);
+            const bool use_64_128 = (nc > 8192) || (cur_m <= 512);
+            const int tm = use_64_128 ? 64 : 128;
+            const int tn = use_64_128 ? 128 : 64;
+            const char* kname = use_64_128 ? "poly_gemm_slice_half_half_64_128_4"
+                                           : "poly_gemm_slice_half_half_128_64_4";
+
+            GemmSliceArgs ga{};
+            ga.p[0] = x;
+            ga.p[1] = cur_dq;
+            ga.p[2] = y;
+            ga.m = int(cur_m);
+            ga.n = int(cur_n);
+            ga.k = int(nc);
+            ga.ld_y = int(nr);
+            ga.m_off = int(m0);
+            ga.n_off = int(n0);
+            if (__builtin_expect(poly::metal_prof_any_active(), 0)) {
+                const uint64_t a_b = 2ULL * uint64_t(cur_m) * uint64_t(nc);
+                const uint64_t y_b = 4ULL * uint64_t(cur_m) * uint64_t(cur_n);
+                poly::metal_prof_hint(gpu::metal::ProfCat::GemmPrefill,
+                                      a_b + uint64_t(slice_dq_bytes) + y_b,
+                                      2ULL * uint64_t(cur_m) * uint64_t(cur_n) * uint64_t(nc));
+            }
+            const gpu::metal::Access g_modes[3] = {
+                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+            const size_t g_sizes[3] = {x_total_bytes, slice_dq_bytes, y_total_bytes};
+            dispatch("poly_mm", src, kname, ga, s,
+                     {uint32_t((cur_n + tn - 1) / tn), uint32_t((cur_m + tm - 1) / tm), 1u},
+                     128u, {ga.p, 3u, true, nullptr, g_modes, g_sizes});
+        }
+    }
+    return true;
+}
 }
 namespace metal_detail {
+bool metal_fp16_slice_mul_for_test(const void* w, int type, int64_t nr, int64_t nc,
+                                   const void* x, int64_t total, float* y, void* stream,
+                                   int64_t nr_slice_override, int64_t m_chunk_override) {
+    return try_fp16_slice_mul(w, type, nr, nc, x, total, y, stream,
+                              nr_slice_override, m_chunk_override,
+                              /*bypass_size_gate=*/(nr_slice_override > 0 || m_chunk_override > 0));
+}
 bool metal_dense_i8_mul_f32(const void* w, int type, int64_t nr, int64_t nc,
                             const float* x, int64_t total, float* y, void* s) {
     if (!metal_dense_i8_r256_opt_enabled()) return false;
@@ -4702,6 +4869,10 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
     if(type==39 && !metal_m41_mxfp4_force_on() && metal_m41_mxfp4_flag_on() && mm_rows(nc) &&
        !bounds && !ids && !from && n==1 && ld==nr &&
        try_dispatch_m41_mxfp4_mul(w,nr,nc,x,total,y,s)) {
+        return;
+    }
+    if(mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
+       try_fp16_slice_mul(w,type,nr,nc,x,total,y,s)) {
         return;
     }
     if(mm_rows(nc)) {   // TM rows of one matrix and TN outputs a threadgroup, the rows past a matrix's bounds idle

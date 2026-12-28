@@ -415,4 +415,16 @@ void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, 
 /// Test hooks: -1 = env/default, 0 = off, 1 = on.
 void set_fused_norm_q8_for_test(int mode) noexcept;
 void set_dense_gu_swiglu_for_test(int mode) noexcept;
+/// Pure env/override flag check for STRATA_METAL_FP16_SLICE_GEMM (default OFF on all tiers; never compiles pipelines).
+bool metal_fp16_slice_gemm_flag_on() noexcept;
+/// Lossless Apple10 Metal 4 FP16 N-slice + M-chunk prefill GEMM (STRATA_METAL_FP16_SLICE_GEMM, opt-in default OFF).
+/// Reuses bounded dq_store (<= 64 MiB, 0 B extra persistent memory).
+bool metal_fp16_slice_gemm_enabled() noexcept;
+/// Test-only override for STRATA_METAL_FP16_SLICE_GEMM: -1 = env default (off), 0 = off, 1 = on.
+void set_fp16_slice_gemm_for_test(int mode) noexcept;
+/// Test-only direct entrypoint for FP16 N-slice + M-chunk GEMM (bypasses half_bytes > kDqMax size gate when
+/// nr_slice_override > 0 or m_chunk_override > 0 so small/tail-N parity shapes exercise multi-slice paths).
+bool metal_fp16_slice_mul_for_test(const void* w, int type, int64_t nr, int64_t nc,
+                                   const void* x, int64_t total, float* y, void* stream,
+                                   int64_t nr_slice_override = 0, int64_t m_chunk_override = 0);
 }

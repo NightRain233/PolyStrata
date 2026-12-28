@@ -116,6 +116,59 @@ GEMM_TILES(bfloat,bfloat)
 template [[host_name("poly_gemm_float_64_64_4")]] kernel decltype(poly_gemm<float,float,64,64,4>) poly_gemm<float,float,64,64,4>;
 template [[host_name("poly_gemm_float_64_32_4")]] kernel decltype(poly_gemm<float,float,64,32,4>) poly_gemm<float,float,64,32,4>;
 
+// Strided FP16 N-slice + M-chunk GEMM (STRATA_METAL_FP16_SLICE_GEMM):
+// reads A[m_off..m_off+m, 0..k] (stride k), B[0..n, 0..k] (dequantized slice in dq_store, stride k),
+// and writes Y[m_off..m_off+m, n_off..n_off+n] (stride ld_y).
+struct GemmSliceArgs {
+    device void* p[3];   // A, B_slice, Y
+    int m, n, k, ld_y, m_off, n_off;
+};
+static_assert(sizeof(GemmSliceArgs) == 48, "GemmSliceArgs size mismatch");
+
+template<int TM, int TN, int SG>
+kernel void poly_gemm_slice(constant GemmSliceArgs& a [[buffer(0)]],
+                            uint3 tg [[threadgroup_position_in_grid]]) {
+    const int r0 = int(tg.y) * TM;
+    const int f0 = int(tg.x) * TN;
+    if (r0 >= a.m || f0 >= a.n) return;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(
+        static_cast<device half*>(a.p[0]) + ulong(a.m_off) * ulong(a.k),
+        dextents<int32_t, 2>(a.k, a.m));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(
+        static_cast<device half*>(a.p[1]),
+        dextents<int32_t, 2>(a.k, a.n));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(0, f0);
+    if (f0 + TN <= a.n) {
+        tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(
+            static_cast<device float*>(a.p[2]) + ulong(a.m_off) * ulong(a.ld_y),
+            dextents<int32_t, 2>(a.ld_y, a.m));
+        auto mY = tY.slice(a.n_off + f0, r0);
+        op.run(mA, mB, mY);
+    } else {
+        auto acc = op.template get_destination_cooperative_tensor<
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>,
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>, float>();
+        op.run(mA, mB, acc);
+        device float* y_base =
+            static_cast<device float*>(a.p[2]) + ulong(a.m_off) * ulong(a.ld_y) + ulong(a.n_off);
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                const auto ix = acc.get_multidimensional_index(i);
+                const int r = r0 + int(ix[1]);
+                const int c = f0 + int(ix[0]);
+                if (r < a.m && c < a.n) {
+                    y_base[ulong(r) * ulong(a.ld_y) + ulong(c)] = acc[i];
+                }
+            }
+        }
+    }
+}
+template [[host_name("poly_gemm_slice_half_half_64_128_4")]] kernel decltype(poly_gemm_slice<64, 128, 4>) poly_gemm_slice<64, 128, 4>;
+template [[host_name("poly_gemm_slice_half_half_128_64_4")]] kernel decltype(poly_gemm_slice<128, 64, 4>) poly_gemm_slice<128, 64, 4>;
+
 // Split-K Metal 4 MPP dense GEMM for under-saturated tall-K shapes: a.pad = ks >= 2, caller ensures a.k % (ks * 256) == 0.
 template<typename TA, typename TB, int TM, int TN, int SG>
 kernel void poly_gemm_sk(constant GemmArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]]) {

@@ -26208,6 +26208,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FP16_SLICE_GEMM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 1608,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 lossless FP16 N-slice and M-chunk prefill GEMM for quantized dense weights exceeding the 64 MiB dq_store limit (default off on all tiers; reuses bounded dq_store with 0 B extra persistent memory; suppressed by STRATA_METAL_FORCE_M3=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FULL_SNAPS",
    "backends": [
     "metal"
