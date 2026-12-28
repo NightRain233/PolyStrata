@@ -1,8 +1,10 @@
 #include "strata/poly/kernels.hpp"
+#include "attention_g3.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "poly_prof.hpp"
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <mutex>
@@ -35,6 +37,112 @@ void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long 
     const gpu::metal::Access modes[4]={gpu::metal::Access::R,gpu::metal::Access::W,gpu::metal::Access::W,gpu::metal::Access::R};
     const size_t sizes[4]={4ULL*size_t(n)*size_t(rows),0,0,at?16ULL*size_t(rows):0};
     run("poly_store",a,s,{uint32_t((uint64_t(n)*rows+31)/32),1,1},{a.p,4,true,nullptr,modes,sizes});
+}
+constexpr size_t kAttnSplitFloats=size_t(4)<<20;
+void* attn_split_scratch() {
+    static void* const scratch=[]() -> void* {
+        void* p=nullptr;
+        if(gpu::malloc_device_raw(&p,kAttnSplitFloats*4)!=gpu::kSuccess) {
+            (void)gpu::get_last_error();
+            return nullptr;
+        }
+        return p;
+    }();
+    return scratch;
+}
+std::atomic<int> g_attn128_f16_fast_override{-1};
+std::atomic<int> g_attn128_g3_override{-1};
+void run_attn128_g3(const float* q,const uint16_t* k,const uint16_t* v,Kvq8 kq,Kvq8 vq,int64_t pos,int rows,
+                    float* out,int heads,int kv,float scale,int window,int ring,bool whole,const long long* at,
+                    int room,int sink_len,float* ml_out,void* s) {
+    const bool is_q8=(kq.codes!=nullptr && kq.scales!=nullptr && vq.codes!=nullptr && vq.scales!=nullptr);
+    const uint16_t* k_ptr=is_q8?nullptr:k;
+    const uint16_t* v_ptr=is_q8?nullptr:v;
+    const int8_t* kc_ptr=is_q8?kq.codes:nullptr;
+    const uint16_t* ks_ptr=is_q8?kq.scales:nullptr;
+    const int8_t* vc_ptr=is_q8?vq.codes:nullptr;
+    const uint16_t* vs_ptr=is_q8?vq.scales:nullptr;
+    const int per=heads/kv;
+    const int eff_sink=std::max(sink_len,0);
+    Args a;
+    a.p[0]=q;a.p[1]=k_ptr;a.p[2]=v_ptr;a.p[3]=out;a.p[4]=at;
+    a.p[5]=kc_ptr;a.p[6]=ks_ptr;a.p[7]=vc_ptr;a.p[8]=vs_ptr;a.p[10]=ml_out;
+    a.dim=128;a.heads=heads;a.kv=kv;a.pos=pos;a.rows=rows;a.scale=scale;
+    a.window=window;a.ring=ring;a.whole=whole;a.pfx_len=eff_sink;
+
+    int64_t keys=std::max<int64_t>(0,at?std::max<int64_t>(room,rows):(pos+rows));
+    if(window>0) keys=std::min<int64_t>(keys,int64_t(window)+int64_t(eff_sink)+rows);
+
+    const char* kname=nullptr;
+    const int cores=std::max(metal_detail::hw_topo().gpu_cores,1);
+    int max_splits=8;
+    int64_t key_splits=1;
+    size_t shared=0;
+    if(rows==1) {
+        kname=is_q8?"poly_attention_128_q8_g3_k4":"poly_attention_128_f16_g3_k4";
+        max_splits=std::clamp((cores*8+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+127)/128:1;
+        shared=(size_t(4)*size_t(per)*130u*4u+31u)/16u*16u;
+    } else if(rows==2) {
+        kname=is_q8?"poly_attention_128_q8_r2g3_k4":"poly_attention_128_f16_r2g3_k4";
+        max_splits=std::clamp((cores*8+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+127)/128:1;
+        const size_t merge_b=(size_t(4)*size_t(per)*130u*4u+31u)/16u*16u;
+        const size_t sq_b=(size_t(2)*size_t(per)*128u*4u+15u)/16u*16u;
+        shared=std::max(merge_b,sq_b);
+    } else if(rows<=5) {
+        kname=is_q8?"poly_attention_128_q8_mma16":"poly_attention_128_f16_mma16";
+        max_splits=std::clamp((cores*6+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+255)/256:1;
+        shared=0;
+    } else {
+        kname=is_q8?"poly_attention_128_q8_mma24":"poly_attention_128_f16_mma24";
+        max_splits=std::clamp((cores*6+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+255)/256:1;
+        shared=0;
+    }
+
+    int splits=1;
+    void* scratch=nullptr;
+    if(keys>=64) {
+        int desired=int(std::min<int64_t>(key_splits,int64_t(max_splits)));
+        desired=int(std::min<size_t>(size_t(desired),kAttnSplitFloats/(size_t(rows)*size_t(heads)*130u)));
+        if(desired>1) {
+            scratch=attn_split_scratch();
+            if(scratch) { splits=desired;a.stride=splits;a.p[9]=scratch; }
+        }
+    }
+
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+        const uint64_t kv_bytes=is_q8?(uint64_t(keys)*kv*(128u+128u/16u)*2ULL):(4ULL*uint64_t(keys)*kv*128u);
+        const uint64_t b=8ULL*uint64_t(rows)*heads*128u+kv_bytes;
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,b,4ULL*uint64_t(rows)*heads*uint64_t(keys)*128u);
+    }
+
+    const size_t q_b=4ULL*size_t(rows)*size_t(heads)*128u;
+    const size_t at_b=at?16ULL*size_t(rows):0ULL;
+    const size_t scr_b=splits>1?4ULL*size_t(splits)*size_t(rows)*size_t(heads)*130u:0ULL;
+    const size_t ml_b=ml_out?8ULL*size_t(rows)*size_t(heads):0ULL;
+    if(splits>1) {
+        const void* refs1[10]={q,k_ptr,v_ptr,nullptr,at,kc_ptr,ks_ptr,vc_ptr,vs_ptr,scratch};
+        const gpu::metal::Access m1[10]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::W};
+        const size_t s1[10]={q_b,0,0,0,at_b,0,0,0,0,scr_b};
+        run(kname,a,s,{uint32_t(kv),1u,uint32_t(splits)},{refs1,10,true,nullptr,m1,s1},128u,shared);
+        const void* refs2[11]={nullptr,nullptr,nullptr,out,nullptr,nullptr,nullptr,nullptr,nullptr,scratch,ml_out};
+        const gpu::metal::Access m2[11]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
+        const size_t s2[11]={0,0,0,q_b,0,0,0,0,0,scr_b,ml_b};
+        run("poly_attention_join",a,s,{uint32_t(heads),uint32_t(rows),1u},{refs2,11,true,nullptr,m2,s2});
+    } else {
+        const gpu::metal::Access m1[11]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
+        const size_t s1[11]={q_b,0,0,q_b,at_b,0,0,0,0,0,ml_b};
+        run(kname,a,s,{uint32_t(kv),1u,1u},{a.p,11,true,nullptr,m1,s1},128u,shared);
+    }
 }
 }
 void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
@@ -161,25 +269,32 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     const bool is_q8=(kq.codes!=nullptr && kq.scales!=nullptr && vq.codes!=nullptr && vq.scales!=nullptr);
     const bool is_f16=(!kq.codes && !vq.codes && k!=nullptr && v!=nullptr);
     const bool opt=gpu::metal::optimize();
+    if(dim==128 && per>=1 && per<=3 && rows>=1 && rows<=8 && (is_q8 || is_f16) && opt && !sinks &&
+       metal_detail::attn128_g3_enabled()) {
+        run_attn128_g3(q,k,v,kq,vq,pos,rows,out,heads,kv,scale,window,ring,whole,at,room,/*sink_len=*/0,ml_out,s);
+        return;
+    }
     const bool use_128_q8=(dim==128 && is_q8 && opt);
+    const bool use_128_f16=(dim==128 && is_f16 && opt && metal_detail::attn128_f16_fast_enabled());
+    const bool use_128_vec=(use_128_q8 || use_128_f16);
     const bool use_256_fast=(dim==256 && (is_q8 || is_f16) && opt && attn256_fast);
     const bool use_256_q8_g4_legacy=(!use_256_fast && dim==256 && is_q8 && per>=4 && opt);
     int g_max=1,r_max=1;
     const char* kname=nullptr;
-    if(use_128_q8) {
+    if(use_128_vec) {
         if(rows>=2 && rows<=8) {
             const int sw_g8=((per+7)/8)*rows;
             const int sw_r2g6=((per+5)/6)*((rows+1)/2);
             const int sw_r4g4=((per+3)/4)*((rows+3)/4);
             if(sw_g8<=sw_r2g6 && sw_g8<=sw_r4g4) {
-                g_max=8;r_max=1;kname="poly_attention_128_q8_g8";
+                g_max=8;r_max=1;kname=use_128_q8?"poly_attention_128_q8_g8":"poly_attention_128_f16_g8";
             } else if(sw_r2g6<=sw_r4g4) {
-                g_max=6;r_max=2;kname="poly_attention_128_q8_r2g6";
+                g_max=6;r_max=2;kname=use_128_q8?"poly_attention_128_q8_r2g6":"poly_attention_128_f16_r2g6";
             } else {
-                g_max=4;r_max=4;kname="poly_attention_128_q8_r4g4";
+                g_max=4;r_max=4;kname=use_128_q8?"poly_attention_128_q8_r4g4":"poly_attention_128_f16_r4g4";
             }
         } else {
-            g_max=8;r_max=1;kname="poly_attention_128_q8_g8";
+            g_max=8;r_max=1;kname=use_128_q8?"poly_attention_128_q8_g8":"poly_attention_128_f16_g8";
         }
     } else if(use_256_fast) {
         static constexpr const char* kFast256[2][2][2][4]={
@@ -216,27 +331,25 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     }
     const int nh_tile=std::min(per,g_max),n_gqa=(per+g_max-1)/g_max;
     const int r_tile=std::min(rows,r_max),r_groups=(rows+r_max-1)/r_max;
-    // A token's keys among up to 32 threadgroups of 4 SIMD groups (core-scaled 8..32 for use_128_q8 / use_256_fast,
+    // A token's keys among up to 32 threadgroups of 4 SIMD groups (core-scaled 8..32 for use_128_vec / use_256_fast,
     // targeting >=4 TGs/core across M1..M5) when there are 64 or more keys.  The runs meet in a scratch
     // of its own (never freed: recorded launches keep its address).
-    static void* scratch=nullptr;
-    static bool tried=false;
-    constexpr size_t kSplitFloats=size_t(4)<<20;
+    void* scratch=nullptr;
     int splits=1;
     if(rows<32 && keys>=64) {
-        if(!tried) { tried=true; if(gpu::malloc_device_raw(&scratch,kSplitFloats*4)!=gpu::kSuccess) scratch=nullptr; }
-        if(scratch) {
-            int max_splits=32;
-            int64_t key_splits=(keys+127)/128;
-            if(use_128_q8 || use_256_fast) {
-                const int cores=std::max(metal_detail::hw_topo().gpu_cores,1);
-                const int base_tgs=std::max(kv*n_gqa*r_groups,1);
-                max_splits=std::clamp((cores*4+base_tgs-1)/base_tgs,8,32);
-                if(use_256_fast && keys>=256 && base_tgs<cores*2) key_splits=(keys+63)/64;
-            }
-            splits=int(std::min<int64_t>(key_splits,int64_t(max_splits)));
-            splits=int(std::min<size_t>(size_t(splits),kSplitFloats/(size_t(rows)*heads*(dim+2))));
-            splits=std::max(1,splits);
+        int max_splits=32;
+        int64_t key_splits=(keys+127)/128;
+        if(use_128_vec || use_256_fast) {
+            const int cores=std::max(metal_detail::hw_topo().gpu_cores,1);
+            const int base_tgs=std::max(kv*n_gqa*r_groups,1);
+            max_splits=std::clamp((cores*4+base_tgs-1)/base_tgs,8,32);
+            if(use_256_fast && keys>=256 && base_tgs<cores*2) key_splits=(keys+63)/64;
+        }
+        int desired=int(std::min<int64_t>(key_splits,int64_t(max_splits)));
+        desired=int(std::min<size_t>(size_t(desired),kAttnSplitFloats/(size_t(rows)*heads*(dim+2))));
+        if(desired>1) {
+            scratch=attn_split_scratch();
+            if(scratch) splits=desired;
         }
     }
     int groups=1;
@@ -405,6 +518,58 @@ FlashQStore& flash_q_store() {
 }
 }
 namespace metal_detail {
+bool attn128_f16_fast_enabled() noexcept {
+    const int ov=g_attn128_f16_fast_override.load(std::memory_order_acquire);
+    if(__builtin_expect(ov>=0,0)) return ov!=0;
+    static const bool env_on=(parse_optional_bool_env("STRATA_METAL_ATTN128_F16_FAST")==1);
+    return env_on;
+}
+void set_attn128_f16_fast_for_test(int mode) noexcept {
+    g_attn128_f16_fast_override.store(mode,std::memory_order_release);
+}
+bool attn128_g3_enabled() noexcept {
+    const int ov=g_attn128_g3_override.load(std::memory_order_acquire);
+    if(__builtin_expect(ov>=0,0)) return ov!=0;
+    static const bool env_on=(parse_optional_bool_env("STRATA_METAL_ATTN128_G3")==1);
+    return env_on;
+}
+void set_attn128_g3_for_test(int mode) noexcept {
+    g_attn128_g3_override.store(mode,std::memory_order_release);
+}
+void attend_128_g3(const float* q,const uint16_t* kcache,const uint16_t* vcache,Kvq8 kq,Kvq8 vq,int64_t pos,
+                   int rows,float* out,int dim,int n_head,int kv_heads,float scale,int window,int ring,bool whole,
+                   const long long* at,int room,int sink_len,float* ml_out,void* stream) {
+    if(rows<=0) return;
+    if(dim!=128 || kv_heads<=0 || n_head<=0 || (n_head%kv_heads)!=0 || rows>8) {
+        throw std::invalid_argument("Metal attend_128_g3: unsupported shape (requires dim==128, 1<=rows<=8)");
+    }
+    const int per=n_head/kv_heads;
+    if(per<1 || per>3) {
+        throw std::invalid_argument("Metal attend_128_g3: requires 1 <= n_head / kv_heads <= 3");
+    }
+    if(at!=nullptr && room<1) {
+        throw std::invalid_argument("Metal attend_128_g3: at != nullptr requires room >= 1");
+    }
+    if(!q || !out) {
+        throw std::invalid_argument("Metal attend_128_g3: null q or out pointer");
+    }
+    const bool is_q8=(kq.codes!=nullptr || kq.scales!=nullptr || vq.codes!=nullptr || vq.scales!=nullptr);
+    if(is_q8) {
+        if(!kq.codes || !kq.scales || !vq.codes || !vq.scales) {
+            throw std::invalid_argument("Metal attend_128_g3: incomplete Q8_0 KV pointers");
+        }
+        if((kq.rs && kq.rs!=size_t(kv_heads)*128u) || (vq.rs && vq.rs!=size_t(kv_heads)*128u)) {
+            throw std::invalid_argument("Metal attend_128_g3: q8 cache rows must be kv_heads * 128 codes apart");
+        }
+    } else if(!kcache || !vcache) {
+        throw std::invalid_argument("Metal attend_128_g3: null FP16 KV pointers");
+    }
+    if(ring>0 && sink_len>0) {
+        throw std::invalid_argument("Metal attend_128_g3: ring > 0 cannot be combined with sink_len > 0");
+    }
+    run_attn128_g3(q,kcache,vcache,kq,vq,pos,rows,out,n_head,kv_heads,scale,window,ring,whole,at,room,
+                   std::max(sink_len,0),ml_out,stream);
+}
 const char* metal_flash_backend_name() {
     if(flash_mpp_ready()) return "metal4";
     if(flash_mma_ready()) return "metal3-mma";

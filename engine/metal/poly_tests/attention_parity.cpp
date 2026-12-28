@@ -1,6 +1,7 @@
 #include "test_utils.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
+#include "attention_g3.hpp"
 #include "hw_topo.hpp"
 #include "quantized.hpp"
 #include <Foundation/Foundation.hpp>
@@ -1475,6 +1476,12 @@ int main(int argc,char** argv){
                     ++bad;
                 } else {
                     for(const char* fn:{
+                        "poly_attention_128_q8_g8","poly_attention_128_q8_r2g6","poly_attention_128_q8_r4g4",
+                        "poly_attention_128_f16_g8","poly_attention_128_f16_r2g6","poly_attention_128_f16_r4g4",
+                        "poly_attention_128_q8_g3_k4","poly_attention_128_f16_g3_k4",
+                        "poly_attention_128_q8_r2g3_k4","poly_attention_128_f16_r2g3_k4",
+                        "poly_attention_128_q8_mma16","poly_attention_128_f16_mma16",
+                        "poly_attention_128_q8_mma24","poly_attention_128_f16_mma24",
                         "poly_attention_256_q8_g4_legacy",
                         "poly_attention_256_q8_g1","poly_attention_256_q8_g2",
                         "poly_attention_256_q8_g4","poly_attention_256_q8_g4p",
@@ -1807,6 +1814,626 @@ int main(int argc,char** argv){
         const char* fast_env=std::getenv("STRATA_METAL_ATTN256_FAST");
         std::printf("attn256_fast parity matrix done (STRATA_METAL_ATTN256_FAST=%s): %d cases, bad=%d\n",
                     fast_env?fast_env:"unset(default=1)",cases_run,bad);
+    }
+    // Opt-in dim == 128 fast FP16 (STRATA_METAL_ATTN128_F16_FAST) & GQA <= 3 Split-K
+    // (STRATA_METAL_ATTN128_G3 / metal_detail::attend_128_g3) parity, graph replay, and guard suite.
+    {
+        struct ScopedAttn128Reset {
+            bool prev_opt;
+            ScopedAttn128Reset():prev_opt(g::metal::optimize()){}
+            ~ScopedAttn128Reset(){
+                p::metal_detail::set_attn128_f16_fast_for_test(-1);
+                p::metal_detail::set_attn128_g3_for_test(-1);
+                p::metal_detail::set_metal_autotune_override_for_test(-1);
+                p::metal_detail::set_hw_topo_override_for_test(nullptr);
+                g::metal::set_optimize(prev_opt);
+            }
+        } scoped_reset;
+
+        int cases_f16_fast=0,cases_g3=0,cases_guards=0;
+
+        // 1) Default-OFF & STRATA_METAL_AUTOTUNE=0 invariance
+        {
+            const char* e_f16=std::getenv("STRATA_METAL_ATTN128_F16_FAST");
+            const char* e_g3=std::getenv("STRATA_METAL_ATTN128_G3");
+            const bool f16_unset=(!e_f16 || !*e_f16);
+            const bool g3_unset=(!e_g3 || !*e_g3);
+            for(int auto_mode:{-1,0,1}){
+                p::metal_detail::set_metal_autotune_override_for_test(auto_mode);
+                if(f16_unset && p::metal_detail::attn128_f16_fast_enabled()){
+                    std::fprintf(stderr,"FAIL attn128_f16_fast_enabled() should default OFF (autotune=%d)\n",auto_mode);
+                    ++bad;
+                }
+                if(g3_unset && p::metal_detail::attn128_g3_enabled()){
+                    std::fprintf(stderr,"FAIL attn128_g3_enabled() should default OFF (autotune=%d)\n",auto_mode);
+                    ++bad;
+                }
+            }
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
+            p::metal_detail::set_attn128_f16_fast_for_test(1);
+            if(!p::metal_detail::attn128_f16_fast_enabled()){ std::fprintf(stderr,"FAIL f16_fast test override=1\n"); ++bad; }
+            p::metal_detail::set_attn128_f16_fast_for_test(0);
+            if(p::metal_detail::attn128_f16_fast_enabled()){ std::fprintf(stderr,"FAIL f16_fast test override=0\n"); ++bad; }
+            p::metal_detail::set_attn128_f16_fast_for_test(-1);
+            p::metal_detail::set_attn128_g3_for_test(1);
+            if(!p::metal_detail::attn128_g3_enabled()){ std::fprintf(stderr,"FAIL g3 test override=1\n"); ++bad; }
+            p::metal_detail::set_attn128_g3_for_test(0);
+            if(p::metal_detail::attn128_g3_enabled()){ std::fprintf(stderr,"FAIL g3 test override=0\n"); ++bad; }
+            p::metal_detail::set_attn128_g3_for_test(-1);
+        }
+
+        auto compute_ref128=[&](const std::vector<float>& query,const std::vector<float>& k,const std::vector<float>& v,
+                                int heads,int kv,int rows,int pos,int window,int ring,bool whole,int sink_len,
+                                float scale,std::vector<float>& ref_out,std::vector<float>& ref_ml){
+            constexpr int dim=128;
+            const int per=heads/kv;
+            const int eff_sink=(ring<=0 && sink_len>0)?sink_len:0;
+            ref_out.assign(size_t(rows)*heads*dim,0.0f);
+            ref_ml.assign(size_t(rows)*heads*2,0.0f);
+            for(int t=0;t<rows;++t)for(int h=0;h<heads;++h){
+                const int own=pos+t;
+                const int lo=window>0?std::max(0,own-window+1):0;
+                const int hi=whole?(pos+rows-1):own;
+                const int kh=h/per;
+                std::vector<int> idxs;
+                std::vector<double> sc;
+                double mx=-1e100;
+                for(int j=0;j<=hi;++j){
+                    if(j<lo && !(eff_sink>0 && j<eff_sink)) continue;
+                    const int slot=ring>0?(j%ring):j;
+                    const size_t off=(size_t(slot)*kv+kh)*dim;
+                    double dot=0.0;
+                    for(int d=0;d<dim;++d) dot+=double(query[(size_t(t)*heads+h)*dim+d])*double(k[off+d]);
+                    const double sv=dot*double(scale);
+                    idxs.push_back(slot);
+                    sc.push_back(sv);
+                    mx=std::max(mx,sv);
+                }
+                double denom=0.0;
+                for(auto& x:sc){x=std::exp(x-mx);denom+=x;}
+                ref_ml[2*(size_t(t)*heads+h)]=denom>0.0?float(mx):-INFINITY;
+                ref_ml[2*(size_t(t)*heads+h)+1]=float(denom);
+                for(int d=0;d<dim;++d){
+                    double sum=0.0;
+                    for(size_t idx=0;idx<idxs.size();++idx)
+                        sum+=sc[idx]*double(v[(size_t(idxs[idx])*kv+kh)*dim+d]);
+                    ref_out[(size_t(t)*heads+h)*dim+d]=denom>0.0?float(sum/denom):0.0f;
+                }
+            }
+        };
+        auto check_vec_ml=[&](const std::vector<float>& got_out,const std::vector<float>& got_ml,
+                              const std::vector<float>& ref_out,const std::vector<float>& ref_ml,
+                              const char* label,float tol_out,float tol_ml,bool check_ml){
+            int mis=0;float most=0.0f;
+            for(size_t i=0;i<ref_out.size();++i){
+                const float d=std::abs(got_out[i]-ref_out[i]);most=std::max(most,d);
+                mis+=!std::isfinite(got_out[i])||d>tol_out*(1.0f+std::abs(ref_out[i]));
+            }
+            if(mis) std::fprintf(stderr,"FAIL %s: %d mismatches, max error %g (tol=%g)\n",label,mis,most,tol_out);
+            bad+=mis;
+            if(check_ml){
+                int ml_bad=0;float max_m=0.0f,max_l=0.0f;
+                for(size_t i=0;i<ref_ml.size()/2;++i){
+                    if(ref_ml[2*i+1]==0.0f){
+                        ml_bad+=!(std::isinf(got_ml[2*i]) && got_ml[2*i]<0.0f) || got_ml[2*i+1]!=0.0f;
+                    } else {
+                        const float dm=std::abs(got_ml[2*i]-ref_ml[2*i])/(1.0f+std::abs(ref_ml[2*i]));
+                        const float dl=std::abs(got_ml[2*i+1]-ref_ml[2*i+1])/std::max(1e-6f,std::abs(ref_ml[2*i+1]));
+                        max_m=std::max(max_m,dm);max_l=std::max(max_l,dl);
+                        ml_bad+=!std::isfinite(got_ml[2*i])||!std::isfinite(got_ml[2*i+1])||dm>tol_ml||dl>tol_ml;
+                    }
+                }
+                if(ml_bad) std::fprintf(stderr,"FAIL %s ml: %d bad (max_m_rel=%g max_l_rel=%g tol=%g)\n",
+                                        label,ml_bad,max_m,max_l,tol_ml);
+                bad+=ml_bad;
+            }
+        };
+
+        // 2) STRATA_METAL_ATTN128_F16_FAST parity vs =0 and FP64 CPU ref
+        {
+            constexpr int dim=128,kv=2,n=kv*dim,max_rows=520;
+            constexpr float scale=0.08838835f; // 1 / sqrt(128)
+            auto ksrc=values(size_t(max_rows)*n),vsrc=values(size_t(max_rows)*n,.63f);
+            Buffer dk(ksrc),dv(vsrc),kcache(size_t(max_rows)*n*2),vcache(size_t(max_rows)*n*2),at(8);
+            p::store_f16(dk.as(),kcache.as<uint16_t>(),n,0,max_rows,s);
+            p::store_f16(dv.as(),vcache.as<uint16_t>(),n,0,max_rows,s);
+            ck(g::stream_synchronize(s));
+            auto hk=kcache.read<_Float16>(size_t(max_rows)*n),hv=vcache.read<_Float16>(size_t(max_rows)*n);
+            std::vector<float> kdec(hk.size()),vdec(hv.size());
+            for(size_t i=0;i<kdec.size();++i){ kdec[i]=float(hk[i]); vdec[i]=float(hv[i]); }
+
+            g::metal::set_optimize(true);
+            p::metal_detail::set_attn128_g3_for_test(0);
+            for(int per:{4,8}){
+                const int heads=per*kv;
+                for(int rows:{1,2,4}){
+                    auto qsrc=values(size_t(rows)*heads*dim,.42f);
+                    Buffer dq(qsrc),out0(size_t(rows)*heads*dim*4),out1(size_t(rows)*heads*dim*4),
+                           ml0(size_t(rows)*heads*8),ml1(size_t(rows)*heads*8);
+                    auto run_f16_case=[&](int pos,int window,int ring,bool whole){
+                        std::vector<float> ref_out,ref_ml;
+                        compute_ref128(qsrc,kdec,vdec,heads,kv,rows,pos,window,ring,whole,0,scale,ref_out,ref_ml);
+                        p::metal_detail::set_attn128_f16_fast_for_test(0);
+                        p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,2,out0.as(),
+                                  dim,heads,kv,scale,s,window,ring,whole,nullptr,0,0,p::Kvq8{},p::Kvq8{},nullptr,0,ml0.as());
+                        p::metal_detail::set_attn128_f16_fast_for_test(1);
+                        p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,2,out1.as(),
+                                  dim,heads,kv,scale,s,window,ring,whole,nullptr,0,0,p::Kvq8{},p::Kvq8{},nullptr,0,ml1.as());
+                        ck(g::stream_synchronize(s));
+                        auto v0=out0.read(ref_out.size()),v1=out1.read(ref_out.size());
+                        auto m0=ml0.read(ref_ml.size()),m1=ml1.read(ref_ml.size());
+                        char lbl[160];
+                        std::snprintf(lbl,sizeof lbl,"attn128_f16_fast gqa=%d r=%d pos=%d w=%d ring=%d%s",
+                                      per,rows,pos,window,ring,whole?" whole":"");
+                        check_vec_ml(v1,m1,ref_out,ref_ml,lbl,3e-5f,5e-5f,true);
+                        std::snprintf(lbl,sizeof lbl,"attn128_f16_fast_vs0 gqa=%d r=%d pos=%d w=%d ring=%d%s",
+                                      per,rows,pos,window,ring,whole?" whole":"");
+                        check_vec_ml(v1,m1,v0,m0,lbl,3e-5f,5e-5f,true);
+                        ++cases_f16_fast;
+                    };
+                    for(int pos:{16,260,512})
+                        for(bool whole:{false,true})
+                            run_f16_case(pos,0,0,whole);
+                    // SWA window (linear + ring)
+                    for(bool whole:{false,true}){
+                        run_f16_case(260,128,0,whole);
+                        run_f16_case(300,128,192,whole);
+                    }
+                    // Metal graph capture & multi-pos replay (at != nullptr)
+                    long long init_p=0; at.put(&init_p,8);
+                    p::metal_detail::set_attn128_f16_fast_for_test(1);
+                    ck(g::begin_capture(s));
+                    p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),0,rows,nullptr,2,out1.as(),
+                              dim,heads,kv,scale,s,0,0,false,at.as<long long>(),1024,0,p::Kvq8{},p::Kvq8{},nullptr,0,ml1.as());
+                    g::Graph graph; ck(g::end_capture(s,&graph));
+                    g::GraphExec exec; ck(g::graph_instantiate(&exec,graph));
+                    for(int rp:{0,16,260,512}){
+                        long long pval=rp; at.put(&pval,8);
+                        ck(g::graph_launch(exec,s));
+                        p::metal_detail::set_attn128_f16_fast_for_test(0);
+                        p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),rp,rows,nullptr,2,out0.as(),
+                                  dim,heads,kv,scale,s,0,0,false,nullptr,0,0,p::Kvq8{},p::Kvq8{},nullptr,0,ml0.as());
+                        ck(g::stream_synchronize(s));
+                        std::vector<float> ref_out,ref_ml;
+                        compute_ref128(qsrc,kdec,vdec,heads,kv,rows,rp,0,0,false,0,scale,ref_out,ref_ml);
+                        char lbl[160];
+                        std::snprintf(lbl,sizeof lbl,"attn128_f16_fast_graph gqa=%d r=%d pos=%d",per,rows,rp);
+                        check_vec_ml(out1.read(ref_out.size()),ml1.read(ref_ml.size()),ref_out,ref_ml,lbl,3e-5f,5e-5f,true);
+                        check_vec_ml(out1.read(ref_out.size()),ml1.read(ref_ml.size()),
+                                     out0.read(ref_out.size()),ml0.read(ref_ml.size()),lbl,3e-5f,5e-5f,true);
+                        ++cases_f16_fast;
+                    }
+                    g::graph_exec_destroy(exec); g::graph_destroy(graph);
+                }
+            }
+            // Partial tile coverage on f16_r2g6 (per=5, rows={3,5}) and f16_r4g4 (per=3/7, rows={3,5}:
+            // exercises partial r_tile < R_MAX, partial nh_tile < H_MAX, and gt > 0 / r0 > 0 tail tiles).
+            const std::pair<int,int> partial_shapes[]={{5,3},{5,5},{3,3},{7,3},{7,5}};
+            for(auto [per,rows]:partial_shapes){
+                const int heads=per*kv;
+                auto qsrc=values(size_t(rows)*heads*dim,.42f);
+                Buffer dq(qsrc),out0(size_t(rows)*heads*dim*4),out1(size_t(rows)*heads*dim*4),
+                       ml0(size_t(rows)*heads*8),ml1(size_t(rows)*heads*8);
+                auto run_partial=[&](int pos,int window,int ring,bool whole){
+                    std::vector<float> ref_out,ref_ml;
+                    compute_ref128(qsrc,kdec,vdec,heads,kv,rows,pos,window,ring,whole,0,scale,ref_out,ref_ml);
+                    p::metal_detail::set_attn128_f16_fast_for_test(0);
+                    p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,2,out0.as(),
+                              dim,heads,kv,scale,s,window,ring,whole,nullptr,0,0,p::Kvq8{},p::Kvq8{},nullptr,0,ml0.as());
+                    p::metal_detail::set_attn128_f16_fast_for_test(1);
+                    p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,2,out1.as(),
+                              dim,heads,kv,scale,s,window,ring,whole,nullptr,0,0,p::Kvq8{},p::Kvq8{},nullptr,0,ml1.as());
+                    ck(g::stream_synchronize(s));
+                    auto v0=out0.read(ref_out.size()),v1=out1.read(ref_out.size());
+                    auto m0=ml0.read(ref_ml.size()),m1=ml1.read(ref_ml.size());
+                    char lbl[160];
+                    std::snprintf(lbl,sizeof lbl,"attn128_f16_fast_partial gqa=%d r=%d pos=%d w=%d ring=%d%s",
+                                  per,rows,pos,window,ring,whole?" whole":"");
+                    check_vec_ml(v1,m1,ref_out,ref_ml,lbl,3e-5f,5e-5f,true);
+                    check_vec_ml(v1,m1,v0,m0,lbl,3e-5f,5e-5f,true);
+                    ++cases_f16_fast;
+                };
+                for(int pos:{16,260,512})
+                    for(bool whole:{false,true})
+                        run_partial(pos,0,0,whole);
+                for(bool whole:{false,true}){
+                    run_partial(260,128,0,whole);
+                    run_partial(300,128,192,whole);
+                }
+            }
+            p::metal_detail::set_attn128_f16_fast_for_test(-1);
+        }
+
+        // 3) STRATA_METAL_ATTN128_G3 & metal_detail::attend_128_g3 parity + graph replay
+        {
+            constexpr int dim=128,kv=2,n=kv*dim,max_rows=1040;
+            constexpr float scale=0.08838835f;
+            auto ksrc=values(size_t(max_rows)*n),vsrc=values(size_t(max_rows)*n,.63f);
+            Buffer dk(ksrc),dv(vsrc),
+                   kf16(size_t(max_rows)*n*2),vf16(size_t(max_rows)*n*2),
+                   kq8(size_t(max_rows)*n),vq8(size_t(max_rows)*n),
+                   ks(size_t(max_rows)*(n/32)*2),vs(size_t(max_rows)*(n/32)*2),
+                   at(8);
+            p::store_f16(dk.as(),kf16.as<uint16_t>(),n,0,max_rows,s);
+            p::store_f16(dv.as(),vf16.as<uint16_t>(),n,0,max_rows,s);
+            p::store_q8(dk.as(),kq8.as<int8_t>(),ks.as<uint16_t>(),n,0,max_rows,s);
+            p::store_q8(dv.as(),vq8.as<int8_t>(),vs.as<uint16_t>(),n,0,max_rows,s);
+            ck(g::stream_synchronize(s));
+
+            std::vector<float> kdec_f16(size_t(max_rows)*n),vdec_f16(size_t(max_rows)*n);
+            {
+                auto hk=kf16.read<_Float16>(kdec_f16.size()),hv=vf16.read<_Float16>(vdec_f16.size());
+                for(size_t i=0;i<kdec_f16.size();++i){ kdec_f16[i]=float(hk[i]); vdec_f16[i]=float(hv[i]); }
+            }
+            std::vector<float> kdec_q8(size_t(max_rows)*n),vdec_q8(size_t(max_rows)*n);
+            {
+                auto ck_v=kq8.read<int8_t>(kdec_q8.size()),cv_v=vq8.read<int8_t>(vdec_q8.size());
+                auto sk_v=ks.read<_Float16>(kdec_q8.size()/32),sv_v=vs.read<_Float16>(vdec_q8.size()/32);
+                for(size_t i=0;i<kdec_q8.size();++i){
+                    kdec_q8[i]=float(ck_v[i])*float(sk_v[i/32]);
+                    vdec_q8[i]=float(cv_v[i])*float(sv_v[i/32]);
+                }
+            }
+
+            g::metal::set_optimize(true);
+            p::metal_detail::set_attn128_g3_for_test(1);
+            for(bool quant:{false,true}){
+                const auto& kdec=quant?kdec_q8:kdec_f16;
+                const auto& vdec=quant?vdec_q8:vdec_f16;
+                const p::Kvq8 kq{quant?kq8.as<int8_t>():nullptr,quant?ks.as<uint16_t>():nullptr};
+                const p::Kvq8 vq{quant?vq8.as<int8_t>():nullptr,quant?vs.as<uint16_t>():nullptr};
+                const uint16_t* kp=quant?nullptr:kf16.as<uint16_t>();
+                const uint16_t* vp=quant?nullptr:vf16.as<uint16_t>();
+                const char* fs=quant?"q8":"f16";
+
+                // 3a) GQA={1,2,3} x rows={1,2,3,4,5,6,8} x pos={16,158,260,1024} (both attend() G3=1 and attend_128_g3)
+                for(int per:{1,2,3}){
+                    const int heads=per*kv;
+                    for(int rows:{1,2,3,4,5,6,8}){
+                        const float tol_out=(rows<=2)?3e-5f:2e-3f;
+                        const float tol_ml=(rows<=2)?5e-5f:5e-3f;
+                        auto qsrc=values(size_t(rows)*heads*dim,.42f);
+                        Buffer dq(qsrc),out_att(size_t(rows)*heads*dim*4),out_dir(size_t(rows)*heads*dim*4),
+                               ml_att(size_t(rows)*heads*8),ml_dir(size_t(rows)*heads*8);
+                        for(int pos:{16,158,260,1024}){
+                            std::vector<float> ref_out,ref_ml;
+                            compute_ref128(qsrc,kdec,vdec,heads,kv,rows,pos,0,0,false,0,scale,ref_out,ref_ml);
+                            p::attend(dq.as(),kp,vp,pos,rows,nullptr,2,out_att.as(),dim,heads,kv,scale,s,
+                                      0,0,false,nullptr,0,0,kq,vq,nullptr,0,ml_att.as());
+                            p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,pos,rows,out_dir.as(),dim,heads,kv,
+                                                           scale,0,0,false,nullptr,0,0,ml_dir.as(),s);
+                            ck(g::stream_synchronize(s));
+                            char lbl[160];
+                            std::snprintf(lbl,sizeof lbl,"attn128_g3_attend_%s gqa=%d r=%d pos=%d",fs,per,rows,pos);
+                            check_vec_ml(out_att.read(ref_out.size()),ml_att.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            std::snprintf(lbl,sizeof lbl,"attn128_g3_direct_%s gqa=%d r=%d pos=%d",fs,per,rows,pos);
+                            check_vec_ml(out_dir.read(ref_out.size()),ml_dir.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            ++cases_g3;
+                        }
+                    }
+                }
+
+                // 3b) SWA window=128 + sink_len=32 (ring=0), ring=256 (sink_len=0), whole={false,true}, ml_out
+                const int heads=3*kv;
+                for(int rows:{1,2,3,4,6,8}){
+                    const float tol_out=(rows<=2)?3e-5f:2e-3f;
+                    const float tol_ml=(rows<=2)?5e-5f:5e-3f;
+                    auto qsrc=values(size_t(rows)*heads*dim,.42f);
+                    Buffer dq(qsrc),out_att(size_t(rows)*heads*dim*4),out_dir(size_t(rows)*heads*dim*4),
+                           ml_att(size_t(rows)*heads*8),ml_dir(size_t(rows)*heads*8);
+
+                    // whole=true linear
+                    for(int pos:{16,260}){
+                        std::vector<float> ref_out,ref_ml;
+                        compute_ref128(qsrc,kdec,vdec,heads,kv,rows,pos,0,0,true,0,scale,ref_out,ref_ml);
+                        p::attend(dq.as(),kp,vp,pos,rows,nullptr,2,out_att.as(),dim,heads,kv,scale,s,
+                                  0,0,true,nullptr,0,0,kq,vq,nullptr,0,ml_att.as());
+                        p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,pos,rows,out_dir.as(),dim,heads,kv,
+                                                       scale,0,0,true,nullptr,0,0,ml_dir.as(),s);
+                        ck(g::stream_synchronize(s));
+                        char lbl[160];
+                        std::snprintf(lbl,sizeof lbl,"attn128_g3_whole_%s r=%d pos=%d",fs,rows,pos);
+                        check_vec_ml(out_att.read(ref_out.size()),ml_att.read(ref_ml.size()),
+                                     ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                        check_vec_ml(out_dir.read(ref_out.size()),ml_dir.read(ref_ml.size()),
+                                     ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                        ++cases_g3;
+                    }
+
+                    // SWA window=128 + sink_len=32 (ring=0) across pos={16,158,260} & whole={false,true}
+                    for(int pos:{16,158,260}){
+                        for(bool whole:{false,true}){
+                            std::vector<float> ref_out,ref_ml;
+                            compute_ref128(qsrc,kdec,vdec,heads,kv,rows,pos,128,0,whole,32,scale,ref_out,ref_ml);
+                            p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,pos,rows,out_dir.as(),dim,heads,kv,
+                                                           scale,128,0,whole,nullptr,0,32,ml_dir.as(),s);
+                            ck(g::stream_synchronize(s));
+                            char lbl[160];
+                            std::snprintf(lbl,sizeof lbl,"attn128_g3_sink32_%s r=%d pos=%d%s",
+                                          fs,rows,pos,whole?" whole":"");
+                            check_vec_ml(out_dir.read(ref_out.size()),ml_dir.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            ++cases_g3;
+                        }
+                    }
+
+                    // Ring=256 (sink_len=0, window=128) across unwrapped/wrapped pos={100,300,600} & whole={false,true}
+                    for(int pos:{100,300,600}){
+                        for(bool whole:{false,true}){
+                            std::vector<float> ref_out,ref_ml;
+                            compute_ref128(qsrc,kdec,vdec,heads,kv,rows,pos,128,256,whole,0,scale,ref_out,ref_ml);
+                            p::attend(dq.as(),kp,vp,pos,rows,nullptr,2,out_att.as(),dim,heads,kv,scale,s,
+                                      128,256,whole,nullptr,0,0,kq,vq,nullptr,0,ml_att.as());
+                            p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,pos,rows,out_dir.as(),dim,heads,kv,
+                                                           scale,128,256,whole,nullptr,0,0,ml_dir.as(),s);
+                            ck(g::stream_synchronize(s));
+                            char lbl[160];
+                            std::snprintf(lbl,sizeof lbl,"attn128_g3_ring256_%s r=%d pos=%d%s",
+                                          fs,rows,pos,whole?" whole":"");
+                            check_vec_ml(out_att.read(ref_out.size()),ml_att.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            check_vec_ml(out_dir.read(ref_out.size()),ml_dir.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            ++cases_g3;
+                        }
+                    }
+
+                    // Split-K (splits >= 2) mma16/mma24 coverage for sink_len > 0 (keys=419..424 -> splits=2)
+                    // and wrapped ring > 0 (keys=387..392 -> splits=2)
+                    if(rows>=3){
+                        for(bool whole:{false,true}){
+                            std::vector<float> ref_out,ref_ml;
+                            compute_ref128(qsrc,kdec,vdec,heads,kv,rows,600,384,0,whole,32,scale,ref_out,ref_ml);
+                            p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,600,rows,out_dir.as(),dim,heads,kv,
+                                                           scale,384,0,whole,nullptr,0,32,ml_dir.as(),s);
+                            ck(g::stream_synchronize(s));
+                            char lbl[160];
+                            std::snprintf(lbl,sizeof lbl,"attn128_g3_sk_sink32_%s r=%d pos=600%s",
+                                          fs,rows,whole?" whole":"");
+                            check_vec_ml(out_dir.read(ref_out.size()),ml_dir.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            ++cases_g3;
+
+                            compute_ref128(qsrc,kdec,vdec,heads,kv,rows,600,384,512,whole,0,scale,ref_out,ref_ml);
+                            p::attend(dq.as(),kp,vp,600,rows,nullptr,2,out_att.as(),dim,heads,kv,scale,s,
+                                      384,512,whole,nullptr,0,0,kq,vq,nullptr,0,ml_att.as());
+                            p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,600,rows,out_dir.as(),dim,heads,kv,
+                                                           scale,384,512,whole,nullptr,0,0,ml_dir.as(),s);
+                            ck(g::stream_synchronize(s));
+                            std::snprintf(lbl,sizeof lbl,"attn128_g3_sk_ring512_%s r=%d pos=600%s",
+                                          fs,rows,whole?" whole":"");
+                            check_vec_ml(out_att.read(ref_out.size()),ml_att.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            check_vec_ml(out_dir.read(ref_out.size()),ml_dir.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            ++cases_g3;
+                        }
+                    }
+                }
+
+                // 3c) Metal Graph capture & multi-pos replay (at != nullptr, room=1024; includes Split-K
+                //     sink32_sk / ring512_sk modes and negative replay positions for eff_keys==0 / partial-empty)
+                for(int rows:{1,2,4,6,8}){
+                    const float tol_out=(rows<=2)?3e-5f:2e-3f;
+                    const float tol_ml=(rows<=2)?5e-5f:5e-3f;
+                    auto qsrc=values(size_t(rows)*heads*dim,.42f);
+                    Buffer dq(qsrc),out_g(size_t(rows)*heads*dim*4),ml_g(size_t(rows)*heads*8);
+                    const std::vector<float> sent_o(size_t(rows)*heads*dim,99.5f),sent_m(size_t(rows)*heads*2,99.5f);
+
+                    struct GraphMode { const char* tag; int win; int ring; int sink; bool via_attend; };
+                    const GraphMode modes[]={
+                        {"attend",0,0,0,true},
+                        {"sink32",128,0,32,false},
+                        {"sink32_sk",384,0,32,false},
+                        {"ring256",128,256,0,false},
+                        {"ring512_sk",384,512,0,false},
+                    };
+                    for(const auto& gm:modes){
+                        long long init_p=0; at.put(&init_p,8);
+                        ck(g::begin_capture(s));
+                        if(gm.via_attend){
+                            p::attend(dq.as(),kp,vp,0,rows,nullptr,2,out_g.as(),dim,heads,kv,scale,s,
+                                      gm.win,gm.ring,false,at.as<long long>(),1024,0,kq,vq,nullptr,0,ml_g.as());
+                        } else {
+                            p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,0,rows,out_g.as(),dim,heads,kv,
+                                                           scale,gm.win,gm.ring,false,at.as<long long>(),1024,gm.sink,
+                                                           ml_g.as(),s);
+                        }
+                        g::Graph graph; ck(g::end_capture(s,&graph));
+                        g::GraphExec exec; ck(g::graph_instantiate(&exec,graph));
+                        for(int rp:{-10,-2,0,16,158,260,512,600}){
+                            if(rp<0){
+                                out_g.put(sent_o.data(),sent_o.size()*4);
+                                ml_g.put(sent_m.data(),sent_m.size()*4);
+                            }
+                            long long pval=rp; at.put(&pval,8);
+                            ck(g::graph_launch(exec,s));
+                            ck(g::stream_synchronize(s));
+                            std::vector<float> ref_out,ref_ml;
+                            compute_ref128(qsrc,kdec,vdec,heads,kv,rows,rp,gm.win,gm.ring,false,gm.sink,scale,ref_out,ref_ml);
+                            char lbl[160];
+                            std::snprintf(lbl,sizeof lbl,"attn128_g3_graph_%s_%s r=%d pos=%d",gm.tag,fs,rows,rp);
+                            check_vec_ml(out_g.read(ref_out.size()),ml_g.read(ref_ml.size()),
+                                         ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+                            ++cases_g3;
+                        }
+                        g::graph_exec_destroy(exec); g::graph_destroy(graph);
+                    }
+                }
+            }
+
+            // 3d) Empty-key sentinel overwrite (pos < 0, whole=false) & extreme negative logit NaN guard
+            //     across both single-split (pos=128) and Split-K (pos=300, splits>=2 for mma16/mma24) with ml_out
+            {
+                const int heads=3*kv;
+                for(int rows:{1,2,3,4,6,8}){
+                    auto qsrc=values(size_t(rows)*heads*dim,.42f);
+                    Buffer dq(qsrc),out_e(size_t(rows)*heads*dim*4),ml_e(size_t(rows)*heads*8);
+                    std::vector<float> so(size_t(rows)*heads*dim,99.5f),sm(size_t(rows)*heads*2,99.5f);
+                    out_e.put(so.data(),so.size()*4);
+                    ml_e.put(sm.data(),sm.size()*4);
+                    std::vector<float> ref_out,ref_ml;
+                    compute_ref128(qsrc,kdec_f16,vdec_f16,heads,kv,rows,-2,0,0,false,0,scale,ref_out,ref_ml);
+                    p::metal_detail::attend_128_g3(dq.as(),kf16.as<uint16_t>(),vf16.as<uint16_t>(),p::Kvq8{},p::Kvq8{},
+                                                   -2,rows,out_e.as(),dim,heads,kv,scale,0,0,false,nullptr,0,0,ml_e.as(),s);
+                    ck(g::stream_synchronize(s));
+                    const float tol_out=(rows<=2)?3e-5f:2e-3f;
+                    const float tol_ml=(rows<=2)?5e-5f:5e-3f;
+                    char lbl[96];
+                    std::snprintf(lbl,sizeof lbl,"attn128_g3_empty_rows r=%d",rows);
+                    check_vec_ml(out_e.read(ref_out.size()),ml_e.read(ref_ml.size()),ref_out,ref_ml,lbl,tol_out,tol_ml,true);
+
+                    // Extreme negative logits (FP16 & Q8_0, single-split pos=128 and Split-K pos=300): 0 NaNs
+                    std::vector<float> q_neg(size_t(rows)*heads*dim,-1e38f);
+                    dq.put(q_neg.data(),q_neg.size()*4);
+                    for(bool quant:{false,true}){
+                        const p::Kvq8 kq{quant?kq8.as<int8_t>():nullptr,quant?ks.as<uint16_t>():nullptr};
+                        const p::Kvq8 vq{quant?vq8.as<int8_t>():nullptr,quant?vs.as<uint16_t>():nullptr};
+                        const uint16_t* kp=quant?nullptr:kf16.as<uint16_t>();
+                        const uint16_t* vp=quant?nullptr:vf16.as<uint16_t>();
+                        for(int neg_pos:{128,300}){
+                            out_e.put(so.data(),so.size()*4);
+                            ml_e.put(sm.data(),sm.size()*4);
+                            p::metal_detail::attend_128_g3(dq.as(),kp,vp,kq,vq,neg_pos,rows,out_e.as(),dim,heads,kv,
+                                                           scale,0,0,false,nullptr,0,0,ml_e.as(),s);
+                            ck(g::stream_synchronize(s));
+                            auto got_neg=out_e.read(q_neg.size());
+                            auto got_ml=ml_e.read(size_t(rows)*heads*2);
+                            for(float v:got_neg){
+                                if(!std::isfinite(v)){
+                                    std::fprintf(stderr,"FAIL attn128_g3 -Inf logit NaN guard %s r=%d pos=%d\n",
+                                                 quant?"q8":"f16",rows,neg_pos);
+                                    ++bad;
+                                    break;
+                                }
+                            }
+                            for(size_t i=0;i<size_t(rows)*heads;++i){
+                                if(std::isnan(got_ml[2*i]) || std::isnan(got_ml[2*i+1]) || got_ml[2*i+1]<0.0f){
+                                    std::fprintf(stderr,"FAIL attn128_g3 -Inf logit ml guard %s r=%d pos=%d (m=%g l=%g)\n",
+                                                 quant?"q8":"f16",rows,neg_pos,got_ml[2*i],got_ml[2*i+1]);
+                                    ++bad;
+                                    break;
+                                }
+                            }
+                            ++cases_g3;
+                        }
+                    }
+                }
+            }
+
+            // 4) attend_128_g3 no-op (rows <= 0) & std::invalid_argument validation guards
+            {
+                const int heads=6;
+                Buffer dq(size_t(9)*heads*dim*4),out_v(size_t(9)*heads*dim*4);
+                std::vector<float> sentinel(size_t(heads)*dim,42.25f);
+                out_v.put(sentinel.data(),sentinel.size()*4);
+                p::metal_detail::attend_128_g3(dq.as(),kf16.as<uint16_t>(),vf16.as<uint16_t>(),p::Kvq8{},p::Kvq8{},
+                                               0,0,out_v.as(),dim,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                p::metal_detail::attend_128_g3(dq.as(),kf16.as<uint16_t>(),vf16.as<uint16_t>(),p::Kvq8{},p::Kvq8{},
+                                               0,-3,out_v.as(),dim,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                ck(g::stream_synchronize(s));
+                if(out_v.read(sentinel.size())!=sentinel){
+                    std::fprintf(stderr,"FAIL attend_128_g3 rows<=0 modified output\n");
+                    ++bad;
+                }
+                ++cases_guards;
+
+                auto expect_invalid=[&](const char* name,auto&& fn){
+                    bool threw=false;
+                    try { fn(); }
+                    catch(const std::invalid_argument&) { threw=true; }
+                    if(!threw){ std::fprintf(stderr,"FAIL attend_128_g3 guard '%s' did not throw std::invalid_argument\n",name); ++bad; }
+                    ++cases_guards;
+                };
+                const uint16_t* kp=kf16.as<uint16_t>();
+                const uint16_t* vp=vf16.as<uint16_t>();
+                const p::Kvq8 kq_ok{kq8.as<int8_t>(),ks.as<uint16_t>()};
+                const p::Kvq8 vq_ok{vq8.as<int8_t>(),vs.as<uint16_t>()};
+                expect_invalid("ring>0 && sink_len>0",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   128,heads,kv,scale,128,256,false,nullptr,0,32,nullptr,s);
+                });
+                expect_invalid("dim!=128 (64)",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   64,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("dim!=128 (256)",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   256,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("per==4",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   128,8,2,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("n_head%kv_heads!=0",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   128,5,2,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("kv_heads<=0",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   128,6,0,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("rows==9",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,9,out_v.as(),
+                                                   128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("null FP16 kcache",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),nullptr,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("null FP16 vcache",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,nullptr,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("incomplete Q8 (missing kq.scales)",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),nullptr,nullptr,p::Kvq8{kq8.as<int8_t>(),nullptr},vq_ok,
+                                                   16,1,out_v.as(),128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("incomplete Q8 (missing vq.codes)",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),nullptr,nullptr,kq_ok,p::Kvq8{nullptr,vs.as<uint16_t>()},
+                                                   16,1,out_v.as(),128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("valid FP16 + incomplete Q8 (kq.scales only)",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{nullptr,ks.as<uint16_t>()},p::Kvq8{},
+                                                   16,1,out_v.as(),128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("valid FP16 + incomplete Q8 (vq.scales only)",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{nullptr,vs.as<uint16_t>()},
+                                                   16,1,out_v.as(),128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("bad kq.rs",[&]{
+                    p::Kvq8 kq_bad=kq_ok; kq_bad.rs=size_t(kv)*128u+32u;
+                    p::metal_detail::attend_128_g3(dq.as(),nullptr,nullptr,kq_bad,vq_ok,
+                                                   16,1,out_v.as(),128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("bad vq.rs",[&]{
+                    p::Kvq8 vq_bad=vq_ok; vq_bad.rs=size_t(kv)*128u+32u;
+                    p::metal_detail::attend_128_g3(dq.as(),nullptr,nullptr,kq_ok,vq_bad,
+                                                   16,1,out_v.as(),128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("at!=nullptr && room==0",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},0,1,out_v.as(),
+                                                   128,heads,kv,scale,0,0,false,at.as<long long>(),0,0,nullptr,s);
+                });
+                expect_invalid("at!=nullptr && room==-1",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},0,1,out_v.as(),
+                                                   128,heads,kv,scale,0,0,false,at.as<long long>(),-1,0,nullptr,s);
+                });
+                expect_invalid("null q",[&]{
+                    p::metal_detail::attend_128_g3(nullptr,kp,vp,p::Kvq8{},p::Kvq8{},16,1,out_v.as(),
+                                                   128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+                expect_invalid("null out",[&]{
+                    p::metal_detail::attend_128_g3(dq.as(),kp,vp,p::Kvq8{},p::Kvq8{},16,1,nullptr,
+                                                   128,heads,kv,scale,0,0,false,nullptr,0,0,nullptr,s);
+                });
+            }
+            p::metal_detail::set_attn128_g3_for_test(-1);
+        }
+        std::printf("attn128_f16_fast + attn128_g3 parity suite done: f16_fast=%d g3=%d guards=%d bad=%d\n",
+                    cases_f16_fast,cases_g3,cases_guards,bad);
     }
     ck(g::stream_destroy(s));return bad?1:0;
 }

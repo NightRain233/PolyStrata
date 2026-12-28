@@ -22872,6 +22872,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_ATTN128_F16_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 524,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in vectorized 64-bit coalesced uint2 (half4) dim=128 FP16 decode and multi-row attention kernels (poly_attention_128_f16_{g8,r2g6,r4g4}) in engine/metal/src/poly/attention.cpp; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_ATTN128_G3",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 533,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal dim=128, GQA<=3, rows 1..8 Split-K attention kernels (poly_attention_128_{q8,f16}_{g3_k4,r2g3_k4,mma16,mma24}) in engine/metal/src/poly/attention.{cpp,metal}; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ATTN256_FAST",
    "backends": [
     "metal"
