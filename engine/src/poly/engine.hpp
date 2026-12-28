@@ -2718,7 +2718,7 @@ protected:
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
-                               bool keep_logits, const PolyTreeSpec16* tree16 = nullptr);
+                               bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);

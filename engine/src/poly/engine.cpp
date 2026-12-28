@@ -22284,7 +22284,7 @@ void Engine::load_drafter() {
 
 // Per-token buffers hold buf_rows_ tokens, row after row.
 void Engine::ensure_gpu_topk_buffers() {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (!d_topk_ && gpu_topk_enabled() && !split_ && !next_) {
         const size_t topk_rows = std::max<size_t>((size_t) wlogits_rows_, 1u);
         const size_t part_bytes = gpu_topk_part_bytes((int) topk_rows);
@@ -26225,23 +26225,26 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
                 ds.paths.push_back(std::move(st));
             }
         }
-        {
-            DispatchPathState st{};
-            st.name = "gpu_topk";
-            if (gpu_topk_enabled() && d_topk_ != nullptr && d_topk_part_ != nullptr) {
-                st.active = true;
-                st.reason = "ok";
-            } else if (gpu_topk_enabled() && !split_ && !next_) {
-                st.reason = "no_topk_buffers";
-                st.is_downgrade = true;
-            } else if (gpu_topk_enabled()) {
-                st.reason = "split_gpu";
-                st.is_downgrade = true;
-            } else {
-                st.reason = "disabled_by_env";
-            }
-            ds.paths.push_back(std::move(st));
+    }
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__)
+    {
+        DispatchPathState st{};
+        st.name = "gpu_topk";
+        if (gpu_topk_enabled() && d_topk_ != nullptr && d_topk_part_ != nullptr) {
+            st.active = true;
+            st.reason = "ok";
+        } else if (gpu_topk_enabled() && !split_ && !next_) {
+            st.reason = "no_topk_buffers";
+            st.is_downgrade = true;
+        } else if (gpu_topk_enabled()) {
+            st.reason = "split_gpu";
+            st.is_downgrade = true;
+        } else {
+            st.reason = "disabled_by_env";
         }
+        ds.paths.push_back(std::move(st));
     }
 #endif
 
@@ -43878,7 +43881,10 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     auto* r_hv = static_cast<float*>(gpu::host_view(r_));
     auto* tid_hv = use_gpu_emb ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
     const bool picks_uma = picks && gpu::host_view(d_picks_) != nullptr;
-    const bool logits_uma = !picks && gpu::host_view(logits_) != nullptr;
+    const bool use_topk =
+        !picks && topk && n_vocab_ > 0 && d_topk_ != nullptr && d_topk_part_ != nullptr && d_topk_rows_ >= 1;
+    const bool topk_uma = use_topk && gpu::host_view(d_topk_) != nullptr;
+    const bool logits_uma = !picks && !use_topk && gpu::host_view(logits_) != nullptr;
     if (at_hv) {
         at_hv[0] = pos_;
         at_hv[1] = turn(pos_);
@@ -43894,8 +43900,8 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     }
 
     const bool has_extra = h_extra && d_extra && extra_words > 0;
-    std::vector<int> key{picks ? (keep_logits ? 2 : 1) : 0, use_gpu_emb ? 1 : 0, has_extra ? 1 : 0, at_hv ? 1 : 0,
-                         (use_gpu_emb ? (tid_hv ? 1 : 0) : (r_hv ? 1 : 0))};
+    std::vector<int> key{picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0), use_gpu_emb ? 1 : 0, has_extra ? 1 : 0,
+                         at_hv ? 1 : 0, (use_gpu_emb ? (tid_hv ? 1 : 0) : (r_hv ? 1 : 0))};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, 1));
 
     auto it = full_eval_passes_.find(key);
@@ -43947,6 +43953,15 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
                         ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                            "logits");
                     }
+                } else if (use_topk) {
+                    if (!gpu_topk_rows(logits_, n_vocab_, 1, d_topk_part_, d_topk_, st_)) {
+                        ck(cudaGetLastError(), "gpu_topk_rows");
+                        throw std::runtime_error("gpu_topk_rows failed");
+                    }
+                    if (!topk_uma) {
+                        ck(cudaMemcpyAsync(h_topk_, d_topk_, sizeof(TopKRow), cudaMemcpyDeviceToHost, cs(st_)),
+                           "topk");
+                    }
                 } else if (!logits_uma) {
                     ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                                        cs(st_)),
@@ -43963,11 +43978,12 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     }
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
-    (void) topk;
-    eval_topk_active_ = false;
     sync_st("eval");
+    eval_topk_active_ = use_topk;
     if (picks_uma) {
         h_picks_[0] = *static_cast<const Likeliest*>(gpu::host_view(d_picks_));
+    } else if (topk_uma) {
+        h_topk_[0] = *static_cast<const TopKRow*>(gpu::host_view(d_topk_));
     } else if (logits_uma) {
         std::memcpy(h_logits_, gpu::host_view(logits_), (size_t) n_vocab_ * sizeof(float));
     }
@@ -44055,7 +44071,8 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
 }
 
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
-                                   const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16) {
+                                   const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16,
+                                   bool topk) {
 #if !defined(STRATA_GPU_METAL)
     (void) tokens;
     (void) t;
@@ -44064,6 +44081,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     (void) tree;
     (void) keep_logits;
     (void) tree16;
+    (void) topk;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -44158,8 +44176,11 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     auto* r_hv = static_cast<float*>(gpu::host_view(r_));
     auto* tid_hv = stage_tok_ids ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
     const bool picks_uma = picks && gpu::host_view(d_picks_) != nullptr;
-    const bool direct_wlogits = !picks && wlogits_host_ != nullptr && wlogits_host_ != h_wlogits_;
-    const bool logits_uma = !picks && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
+    const bool use_topk = !picks && topk && n_vocab_ > 0 && t > 0 && t <= d_topk_rows_ &&
+                          t <= 65535 && d_topk_ != nullptr && d_topk_part_ != nullptr;
+    const bool topk_uma = use_topk && gpu::host_view(d_topk_) != nullptr;
+    const bool direct_wlogits = !picks && !use_topk && wlogits_host_ != nullptr && wlogits_host_ != h_wlogits_;
+    const bool logits_uma = !picks && !use_topk && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
 
     const long long t0_turn = use_tree16 ? turn(pos_) : 0;
     for (int i = 0; i < t; ++i) {
@@ -44183,7 +44204,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const bool has_extra = h_extra && d_extra && extra_words > 0;
     const bool raw_h = draft_ && draft_h_from_residual();
     std::vector<int> key{t,
-                         picks ? 1 : 0,
+                         picks ? 1 : (use_topk ? 2 : 0),
                          draft_ ? 1 : 0,
                          own_blocks() ? 1 : 0,
                          use_gpu_emb ? 1 : 0,
@@ -44247,6 +44268,16 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                                            cs(st_)),
                            "logits");
                     }
+                } else if (use_topk) {
+                    if (!gpu_topk_rows(wlogits_, n_vocab_, t, d_topk_part_, d_topk_, st_)) {
+                        ck(cudaGetLastError(), "gpu_topk_rows");
+                        throw std::runtime_error("gpu_topk_rows failed");
+                    }
+                    if (!topk_uma) {
+                        ck(cudaMemcpyAsync(h_topk_, d_topk_, (size_t) t * sizeof(TopKRow), cudaMemcpyDeviceToHost,
+                                           cs(st_)),
+                           "topk");
+                    }
                 } else if (!direct_wlogits && !logits_uma) {
                     ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                                        cs(st_)),
@@ -44276,9 +44307,12 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     picks_has_logits_ = picks && keep_logits;
     if (picks && eff_want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     sync_st("window");
+    topk_active_ = use_topk;
     if (fused_draft_ready_) on_fused_draft_synced();
     if (picks_uma) {
         std::memcpy(h_picks_, gpu::host_view(d_picks_), (size_t) t * sizeof(Likeliest));
+    } else if (topk_uma) {
+        std::memcpy(h_topk_, gpu::host_view(d_topk_), (size_t) t * sizeof(TopKRow));
     } else if (logits_uma) {
         std::memcpy(h_wlogits_, gpu::host_view(wlogits_), (size_t) t * n_vocab_ * sizeof(float));
     }
@@ -47745,7 +47779,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
         clear_next_picks();
         throw std::invalid_argument("window: t > opt_.window requires active Tree16 verify");
     }
-    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16)) return;
+    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16, use_topk)) return;
     full_graph_synced_ = false;
     const bool want_tree8 = !want_tree16 && !next_ && !pass_ && tree != nullptr && !tree->is_linear &&
                             t >= 2 && t <= 8 && tree_verify_active(t);
