@@ -1688,7 +1688,7 @@ void Qwen4::load_geometry() {
             parse_metal_batch_mtp_k_env(std::getenv("STRATA_METAL_BATCH_MTP_K")) >= 2;
         ro_verify_en_ = ro_verify_explicit_ ||
                         (!(rv && rv[0] == '0') &&
-                         (metal_small_ram_cap() != SIZE_MAX || !opt_.draft_model.empty() || want_batch_mtp_chain));
+                         (metal_is_small_ram_tier(metal_host_total_bytes()) || !opt_.draft_model.empty() || want_batch_mtp_chain));
 #else
         ro_verify_en_ = !(rv && rv[0] == '0');
 #endif

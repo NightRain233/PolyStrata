@@ -3212,9 +3212,28 @@ protected:
         size_t host_reserve = 0;
         size_t cap_room = SIZE_MAX;
     };
-    MetalHeadroomBreakdown metal_host_headroom_breakdown();
+    MetalHeadroomBreakdown metal_host_headroom_breakdown(bool for_kv_admission = false);
     size_t metal_host_headroom();
     size_t metal_flat_prefill_reclaimable_headroom_bytes();
+    bool metal_aimd_uma_enabled() const noexcept;
+    size_t metal_evictable_cache_bytes() const noexcept;
+    uint64_t metal_rec_wset_bytes() const noexcept;
+    void metal_aimd_ensure_init();
+    MetalAimdSignal metal_aimd_classify_vm(const MetalVmStats& vm,
+                                           uint64_t pending_wired_freed = 0,
+                                           uint64_t eff_file_backed_bytes = UINT64_MAX,
+                                           MetalAimdTelemetry* tel_out = nullptr) const;
+    std::optional<uint64_t> metal_aimd_host_avail_from(const MetalVmStats& vm,
+                                                       const std::optional<uint64_t>& file_backed,
+                                                       MetalAimdSignal* sig_out = nullptr,
+                                                       uint64_t extra_pending_wired_freed = 0,
+                                                       MetalAimdTelemetry* tel_out = nullptr) const;
+    std::optional<uint64_t> metal_aimd_host_avail(const MetalVmStats* vm_in = nullptr,
+                                                  MetalAimdSignal* sig_out = nullptr,
+                                                  MetalAimdTelemetry* tel_out = nullptr) const;
+    size_t metal_aimd_eff_proc_fp(const MetalVmStats& vm,
+                                  size_t metal_allocated_bytes,
+                                  size_t host_footprint_bytes) const noexcept;
     void metal_invalidate_graphs();
     void metal_sync_memory();
     void metal_release_dev_ptr(void* p, bool nothrow = false);
@@ -3283,6 +3302,16 @@ protected:
     int metal_pool_reseed_inplace_env_ = -1;
     int metal_short_read_no_stage_max_env_ = -1;
     int metal_scratch_sized_regrow_env_ = -1;
+    MetalAimdState metal_aimd_{};
+    MetalAimdEnvelope metal_aimd_env_{};
+    uint64_t metal_aimd_rate_anchor_ms_ = UINT64_MAX;
+    uint64_t metal_swapout_win_start_ms_ = UINT64_MAX;
+    uint64_t metal_swap_used_win_base_bytes_ = UINT64_MAX;
+    uint64_t metal_comp_ops_prev_bytes_ = UINT64_MAX;
+    uint64_t metal_decomp_ops_prev_bytes_ = UINT64_MAX;
+    uint64_t metal_comp_pool_prev_bytes_ = UINT64_MAX;
+    bool metal_aimd_was_unwired_idle_ = false;
+    bool metal_aimd_logged_ = false;
     struct StageCopyItem {
         int32_t expert = 0;
         int32_t j = 0;

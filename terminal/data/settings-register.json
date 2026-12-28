@@ -22648,6 +22648,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_AIMD_UMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5021,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in closed-loop AIMD unified-memory controller for balanced Metal (1/on/true/yes; default OFF on all tiers, graduation candidate). Replaces the static 48% RAM cap and 55%/65% VM cliff with a continuous RAM/working-set envelope, 4-signal XNU pressure classifier (swapout/compressor velocity + wired ratio), pending-free footprint reconciliation, and two-layer KV admission. Atomically disabled whenever STRATA_METAL_AUTOTUNE=0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ALLOC_LOG",
    "backends": [
     "metal"

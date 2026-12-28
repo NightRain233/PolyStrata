@@ -52,6 +52,34 @@ constexpr bool metal_pressure_is_non_critical(uint32_t pressure_level) noexcept 
     return pressure_level == kMetalVmPressureNormal || pressure_level == kMetalVmPressureWarn;
 }
 
+constexpr bool metal_is_small_ram_tier(uint64_t total_ram) noexcept {
+    return total_ram > 0 && total_ram <= kMetalSmallRamThresholdBytes;
+}
+
+constexpr uint64_t metal_pct_u64(uint64_t bytes, uint64_t pct) noexcept {
+    return (bytes / 100) * pct + ((bytes % 100) * pct) / 100;
+}
+
+constexpr uint64_t metal_sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+constexpr uint64_t metal_sat_sub_u64(uint64_t a, uint64_t b) noexcept {
+    return a > b ? a - b : 0;
+}
+
+constexpr size_t metal_sat_add_sz(size_t a, size_t b) noexcept {
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+
+constexpr size_t metal_sat_sub_sz(size_t a, size_t b) noexcept {
+    return a > b ? a - b : 0;
+}
+
+constexpr size_t metal_clamp_u64_to_sz(uint64_t v) noexcept {
+    return v > uint64_t(SIZE_MAX) ? SIZE_MAX : size_t(v);
+}
+
 constexpr uint64_t metal_calm_swap_ceiling(uint32_t pressure_level) noexcept {
     if (pressure_level >= kMetalVmPressureCritical) return 0;
     if (metal_pressure_is_non_critical(pressure_level)) return kMetalNormalPressureSwapCeilingBytes;
@@ -73,27 +101,33 @@ struct MetalVmSample {
     uint64_t swapout_bytes = 0;    // cumulative vm_statistics64.swapouts * page_size
     uint64_t proc_phys_footprint_bytes = 0;  // macOS proc_pid_rusage(RUSAGE_INFO_V4).ri_phys_footprint
     bool proc_phys_footprint_valid = false;
+    uint64_t compressions_bytes = 0;         // cumulative vm_statistics64.compressions * page_size
+    uint64_t decompressions_bytes = 0;       // cumulative vm_statistics64.decompressions * page_size
 };
 
 struct MetalPendingFreeSnapshot {
-    size_t freed_bytes = 0;            // wired Metal GPU buffers freed (e.g. expert cache slabs)
+    size_t freed_bytes = 0;                 // self-process wired Metal GPU buffers freed (e.g. expert cache slabs)
     std::optional<uint64_t> pre_file_backed;
     MetalVmSample pre_vm{};
-    size_t pageable_freed_bytes = 0;   // pageable host heap freed (e.g. Conversations delete[]); never lowers wired_bytes
+    size_t pageable_freed_bytes = 0;        // self-process pageable host heap freed; never lowers wired_bytes
+    size_t external_wired_freed_bytes = 0;  // external-process wired GPU memory freed; never lowers self ri_phys_footprint
 
-    bool has_pending() const noexcept { return freed_bytes > 0 || pageable_freed_bytes > 0; }
+    bool has_pending() const noexcept {
+        return freed_bytes > 0 || pageable_freed_bytes > 0 || external_wired_freed_bytes > 0;
+    }
 };
 
 // Compose a newly reclaimed free snapshot with any already-active pending-free snapshot:
 // when an outer snapshot is already active, preserve its pre-free baseline and saturating-add
-// wired and pageable freed bytes independently; otherwise install the fresh snapshot.
+// self wired, self pageable, and external wired freed bytes independently; otherwise install the fresh snapshot.
 inline MetalPendingFreeSnapshot metal_compose_pending_free_snapshot(
     const MetalPendingFreeSnapshot& existing,
     size_t wired_freed_bytes,
     size_t pageable_freed_bytes,
     std::optional<uint64_t> pre_file_backed,
-    const MetalVmSample& pre_vm) noexcept {
-    if (wired_freed_bytes == 0 && pageable_freed_bytes == 0) return existing;
+    const MetalVmSample& pre_vm,
+    size_t external_wired_freed_bytes = 0) noexcept {
+    if (wired_freed_bytes == 0 && pageable_freed_bytes == 0 && external_wired_freed_bytes == 0) return existing;
     const auto sat_add = [](size_t a, size_t b) noexcept {
         return a > SIZE_MAX - b ? SIZE_MAX : a + b;
     };
@@ -101,9 +135,12 @@ inline MetalPendingFreeSnapshot metal_compose_pending_free_snapshot(
         MetalPendingFreeSnapshot merged = existing;
         merged.freed_bytes = sat_add(merged.freed_bytes, wired_freed_bytes);
         merged.pageable_freed_bytes = sat_add(merged.pageable_freed_bytes, pageable_freed_bytes);
+        merged.external_wired_freed_bytes =
+            sat_add(merged.external_wired_freed_bytes, external_wired_freed_bytes);
         return merged;
     }
-    return MetalPendingFreeSnapshot{wired_freed_bytes, pre_file_backed, pre_vm, pageable_freed_bytes};
+    return MetalPendingFreeSnapshot{
+        wired_freed_bytes, pre_file_backed, pre_vm, pageable_freed_bytes, external_wired_freed_bytes};
 }
 
 struct MetalKvGrowthReclaimPlan {
@@ -479,7 +516,8 @@ inline MetalUnreclaimedFree metal_unreclaimed_free_split_calc(const MetalPending
             wired_drop = pending.pre_vm.wired_bytes - post_vm.wired_bytes;
         }
     }
-    const uint64_t wired_freed = uint64_t(pending.freed_bytes);
+    const uint64_t wired_freed =
+        metal_sat_add_u64(uint64_t(pending.freed_bytes), uint64_t(pending.external_wired_freed_bytes));
     const uint64_t wired_reclaimed = std::min(wired_freed, std::max(reclaim_gain, wired_drop));
     const uint64_t unreturned_wired = wired_freed - wired_reclaimed;
     const uint64_t reclaim_used_by_wired = std::min(reclaim_gain, wired_reclaimed);
@@ -822,6 +860,1171 @@ constexpr bool metal_dq_store_release_enabled_calc(uint64_t host_ram_bytes,
     if (env_override > 0) return true;
     if (host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes) return true;
     return legacy_955_enabled;
+}
+
+// ---- Unified Closed-Loop AIMD UMA Memory Controller (STRATA_METAL_AIMD_UMA, opt-in default-OFF) ----
+
+// Strictly opt-in default-OFF and atomically disabled whenever STRATA_METAL_AUTOTUNE=0.
+constexpr bool metal_aimd_uma_enabled_calc(bool metal_balanced,
+                                           bool autotune_enabled,
+                                           int env_override) noexcept {
+    if (!metal_balanced || !autotune_enabled) return false;
+    return env_override > 0;
+}
+
+struct MetalAimdEnvelope {
+    size_t calm_cap_bytes = SIZE_MAX;   // Clean-host ceiling on total eff_proc_fp
+    size_t start_cap_bytes = SIZE_MAX;  // Conservative clean-host starting point
+    size_t safe_floor_bytes = 0;        // Minimum floor under MD retreat
+    size_t ai_step_bytes = 0;           // Additive-increase step (384 MiB <=18G, 512 MiB >18G)
+    size_t host_reserve_bytes = 0;      // Host reserve matching metal_host_reserve_for_ram_calc(R)
+};
+
+// Continuous unified-memory physical envelope parameterized only by total RAM and recommended
+// Metal working-set size (no discontinuous step cliff across 8G/16G/18G/24G/32G/36G/48G/64G+).
+inline MetalAimdEnvelope metal_aimd_envelope_calc(uint64_t total_ram, uint64_t rec_wset) noexcept {
+    MetalAimdEnvelope env{};
+    if (total_ram == 0) {
+        env.ai_step_bytes = size_t(512) << 20;
+        env.host_reserve_bytes = kMetalHostReserveBytes;
+        return env;
+    }
+    const uint64_t eff_wrec =
+        (rec_wset > 0 && rec_wset <= total_ram) ? rec_wset : metal_pct_u64(total_ram, 74);
+    const uint64_t r_os =
+        total_ram < (uint64_t(12) << 30)
+            ? std::max<uint64_t>(uint64_t(2560) << 20, metal_pct_u64(total_ram, 40))
+            : std::clamp<uint64_t>(metal_sat_add_u64(uint64_t(3584) << 20, total_ram / 8),
+                                   uint64_t(3584) << 20, uint64_t(10) << 30);
+    const uint64_t m_gpu = std::clamp<uint64_t>(total_ram / 16, uint64_t(768) << 20, uint64_t(2048) << 20);
+    const uint64_t calm_u64 =
+        std::min(metal_sat_sub_u64(total_ram, r_os), metal_sat_sub_u64(eff_wrec, m_gpu));
+    const uint64_t floor_u64 = std::min(metal_pct_u64(total_ram, 32), calm_u64 / 2);
+    const uint64_t delta_probe = std::clamp<uint64_t>(
+        metal_pct_u64(total_ram, 13), uint64_t(1536) << 20, uint64_t(2560) << 20);
+    const uint64_t start_u64 = std::max(floor_u64, metal_sat_sub_u64(calm_u64, delta_probe));
+
+    env.calm_cap_bytes = metal_clamp_u64_to_sz(calm_u64);
+    env.safe_floor_bytes = metal_clamp_u64_to_sz(floor_u64);
+    env.start_cap_bytes = metal_clamp_u64_to_sz(start_u64);
+    env.ai_step_bytes = (total_ram <= kMetal16GbTierMaxBytes) ? (size_t(384) << 20) : (size_t(512) << 20);
+    env.host_reserve_bytes = metal_host_reserve_for_ram_calc(total_ram);
+    return env;
+}
+
+// Compute OS wired + compressor footprint at boot. If XNU already unwired part or all of
+// metal_allocated_bytes (vm.wired_bytes < metal_allocated_bytes), vm.wired_bytes reflects OS wired
+// directly and must NOT saturate to 0.
+constexpr uint64_t metal_aimd_boot_os_wired_plus_comp_calc(const MetalVmSample& vm,
+                                                           size_t metal_allocated_bytes) noexcept {
+    if (!vm.valid) return 0;
+    const uint64_t alloc_u64 = uint64_t(metal_allocated_bytes);
+    const uint64_t os_wired = (vm.wired_bytes >= alloc_u64) ? (vm.wired_bytes - alloc_u64) : vm.wired_bytes;
+    return metal_sat_add_u64(os_wired, vm.compressor_bytes);
+}
+
+// Clamp the initial AIMD cap down to available boot-time host headroom and OS wired+compressor
+// budget so busy desktops or high-compressor OS configurations start safely below their swapout knee.
+inline size_t metal_aimd_initial_cap_calc(const MetalAimdEnvelope& env,
+                                          size_t boot_eff_proc_fp,
+                                          std::optional<uint64_t> boot_avail_aimd,
+                                          uint64_t total_ram_bytes = 0,
+                                          uint64_t boot_os_wired_plus_comp_bytes = 0) noexcept {
+    if (env.start_cap_bytes == SIZE_MAX) return SIZE_MAX;
+    size_t cap = std::clamp(env.start_cap_bytes, env.safe_floor_bytes, env.calm_cap_bytes);
+    if (boot_avail_aimd) {
+        const size_t headroom = metal_clamp_u64_to_sz(
+            metal_sat_sub_u64(*boot_avail_aimd, uint64_t(env.host_reserve_bytes)));
+        const size_t host_bound = metal_sat_add_sz(boot_eff_proc_fp, headroom);
+        const size_t clamped_host = std::max(env.safe_floor_bytes, host_bound);
+        cap = std::min(cap, clamped_host);
+    }
+    if (total_ram_bytes > 0 && boot_os_wired_plus_comp_bytes > 0) {
+        const size_t boot_wc_bound = metal_clamp_u64_to_sz(
+            metal_sat_sub_u64(metal_pct_u64(total_ram_bytes, 78), boot_os_wired_plus_comp_bytes));
+        cap = std::min(cap, std::max(env.safe_floor_bytes, boot_wc_bound));
+    }
+    return std::clamp(cap, env.safe_floor_bytes, env.calm_cap_bytes);
+}
+
+enum class MetalAimdSignal : uint8_t {
+    Calm,       // Safe for Type 2 AI probe
+    Hold,       // Quiet enough to hold & allow Type 1 recovery, pause AI
+    Mild,       // Pre-knee dynamic swap/churn or high wired+compressor ratio
+    Severe,     // Active swapout growth or severe two-way compressor churn -> fast MD
+    Emergency,  // CRITICAL pressure (4) or eff_wired > rec_wset -> immediate hard MD
+};
+
+constexpr const char* metal_aimd_signal_name(MetalAimdSignal sig) noexcept {
+    switch (sig) {
+    case MetalAimdSignal::Calm: return "calm";
+    case MetalAimdSignal::Hold: return "hold";
+    case MetalAimdSignal::Mild: return "mild";
+    case MetalAimdSignal::Severe: return "severe";
+    case MetalAimdSignal::Emergency: return "emergency";
+    }
+    return "hold";
+}
+
+constexpr uint64_t kMetalAimdRateWindowMs = 5000;
+constexpr uint64_t kMetalAimdSwapWindowMaxMs = 30000;
+
+constexpr long long metal_aimd_signed_mib(int64_t bytes) noexcept {
+    return static_cast<long long>(bytes / (int64_t(1) << 20));
+}
+
+constexpr int64_t metal_aimd_signed_diff_u64(uint64_t cur, uint64_t prev) noexcept {
+    constexpr uint64_t kMaxI64 = static_cast<uint64_t>(INT64_MAX);
+    if (cur >= prev) {
+        const uint64_t d = cur - prev;
+        return d >= kMaxI64 ? INT64_MAX : static_cast<int64_t>(d);
+    }
+    const uint64_t d = prev - cur;
+    return d >= kMaxI64 ? -INT64_MAX : -static_cast<int64_t>(d);
+}
+
+// Scale a counter delta observed over dt_ms to an equivalent kMetalAimdRateWindowMs (5s) rate:
+// - dt_ms <= window_ms (including 0): return raw delta unchanged so bursts fire immediately on
+//   500ms/1s polls while sustained rates accumulate cleanly across the 5s window.
+// - dt_ms > window_ms: overflow-safe floor(delta * window_ms / dt_ms).
+constexpr uint64_t metal_aimd_scale_rate_u64(uint64_t delta,
+                                             uint64_t dt_ms,
+                                             uint64_t window_ms = kMetalAimdRateWindowMs) noexcept {
+    if (delta == 0 || dt_ms <= window_ms || window_ms == 0) return delta;
+    const uint64_t q = delta / dt_ms;
+    const uint64_t r = delta % dt_ms;
+    const uint64_t q_part = q > UINT64_MAX / window_ms ? UINT64_MAX : q * window_ms;
+    const uint64_t r_part =
+        (r <= UINT64_MAX / window_ms)
+            ? (r * window_ms) / dt_ms
+            : (r / (dt_ms / window_ms));
+    return metal_sat_add_u64(q_part, r_part);
+}
+
+// Compute pending-free-reconciled file-backed availability (UINT64_MAX if file_backed_avail is empty).
+inline uint64_t metal_aimd_eff_file_backed_calc(std::optional<uint64_t> file_backed_avail,
+                                                uint64_t total_ram,
+                                                uint64_t memory_limit_bytes,
+                                                const MetalUnreclaimedFree& unreturned) noexcept {
+    if (!file_backed_avail) return UINT64_MAX;
+    const uint64_t cap_ram =
+        (memory_limit_bytes > 0 && (total_ram == 0 || memory_limit_bytes < total_ram))
+            ? memory_limit_bytes
+            : total_ram;
+    const uint64_t sum = metal_sat_add_u64(*file_backed_avail, unreturned.total_bytes());
+    return cap_ram > 0 ? std::min(sum, cap_ram) : sum;
+}
+
+struct MetalAimdTelemetry {
+    const char* sub_reason = "hold";
+    uint64_t dt_ms = 0;
+    uint64_t wired_bytes = 0;          // eff_wired (after pending wired free)
+    uint64_t comp_pool_bytes = 0;      // vm.compressor_bytes
+    uint32_t wc_pct = 0;               // (eff_wired + comp_pool) * 100 / total_ram
+    uint64_t reclaimable_bytes = 0;    // vm.reclaimable_bytes
+    uint64_t file_backed_bytes = 0;    // reconciled eff_file_backed (0 if unavailable)
+    uint64_t dso_bytes = 0;            // 5s-scaled swapout step
+    uint64_t win_so_bytes = 0;         // rolling 30s swapout window delta (0 if expired)
+    int64_t dsw_signed_bytes = 0;      // signed swap_used delta (cur - prev)
+    uint64_t dsw_u_bytes = 0;          // 5s-scaled positive swap_used delta
+    uint64_t win_sw_u_bytes = 0;       // rolling 30s positive swap_used window delta (0 if expired)
+    uint64_t dco_bytes = 0;            // 5s-scaled compressions step
+    uint64_t ddc_bytes = 0;            // 5s-scaled decompressions step
+    int64_t dcn_signed_bytes = 0;      // signed comp_pool delta (cur - prev)
+    bool unwired_idle = false;
+    bool wakeup_rewire = false;
+    bool heavy_severe = false;
+    bool mild_dynamic = false;
+    size_t metal_allocated_bytes = 0;
+};
+
+// 5-level pressure classifier with full diagnostic telemetry:
+// - Requires net swap_used growth (dsw_u / win_sw_u) alongside swapouts to reject XNU swap-file compaction.
+// - Detects XNU unwired-idle (metal_allocated >= 2 GiB && eff_wired < metal_allocated) and wakeup rewire
+//   (unwired_idle -> active transition or decomp_ops >= 512 MiB && comp_pool_drop >= decomp_ops / 2) to
+//   prevent false MD cascades while idle or waking up, while still catching Emergency (CRITICAL/W_rec)
+//   and idle host squeezes.
+// - Replaces one-way compression triggers with genuine two-way churn (comp_ops && decomp_ops) gated on
+//   real memory pressure (WARN, tight file-backed headroom, or high wired+compressor ratio >= 73%/75%),
+//   and separates dynamic Mild triggers (mild-swap/mild-churn) from static wc% Mild triggers.
+inline MetalAimdSignal metal_aimd_classify_with_telemetry_calc(
+    const MetalVmSample& vm,
+    uint64_t prev_swapout,
+    uint64_t swapout_window_base,
+    uint64_t prev_comp_ops,
+    uint64_t prev_decomp_ops,
+    uint64_t prev_comp_pool,
+    uint64_t total_ram,
+    uint64_t rec_wset,
+    uint64_t pending_wired_freed,
+    uint64_t dt_ms,
+    uint64_t prev_swap_used,
+    uint64_t swap_used_win_base,
+    uint64_t swapout_win_elapsed_ms,
+    size_t metal_allocated_bytes,
+    uint64_t eff_file_backed_bytes,
+    size_t host_reserve_bytes,
+    MetalAimdTelemetry& tel,
+    bool was_unwired_idle = false) noexcept {
+    tel = MetalAimdTelemetry{};
+    tel.dt_ms = dt_ms;
+    tel.metal_allocated_bytes = metal_allocated_bytes;
+    tel.file_backed_bytes = (eff_file_backed_bytes != UINT64_MAX) ? eff_file_backed_bytes : 0;
+
+    const auto finish = [&](MetalAimdSignal sig, const char* sub, bool is_mild_dyn = false) noexcept {
+        tel.sub_reason = sub;
+        tel.mild_dynamic = is_mild_dyn;
+        return sig;
+    };
+
+    const uint64_t eff_wired = vm.valid ? metal_sat_sub_u64(vm.wired_bytes, pending_wired_freed) : 0;
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    const uint64_t pinned_plus_comp = vm.valid ? metal_sat_add_u64(eff_wired, vm.compressor_bytes) : 0;
+
+    const uint64_t raw_swapout_step =
+        (vm.valid && prev_swapout != UINT64_MAX && vm.swapout_bytes > prev_swapout)
+            ? (vm.swapout_bytes - prev_swapout)
+            : 0;
+    const uint64_t dso = metal_aimd_scale_rate_u64(raw_swapout_step, dt_ms);
+
+    const uint64_t raw_swap_used_pos =
+        (vm.valid && prev_swap_used != UINT64_MAX && vm.swap_used_bytes > prev_swap_used)
+            ? (vm.swap_used_bytes - prev_swap_used)
+            : 0;
+    const uint64_t dsw_u = metal_aimd_scale_rate_u64(raw_swap_used_pos, dt_ms);
+
+    const bool win_valid = (swapout_win_elapsed_ms <= kMetalAimdSwapWindowMaxMs);
+    const uint64_t win_so =
+        (vm.valid && win_valid && swapout_window_base != UINT64_MAX && vm.swapout_bytes > swapout_window_base)
+            ? (vm.swapout_bytes - swapout_window_base)
+            : 0;
+    const uint64_t win_sw_u =
+        (vm.valid && win_valid && swap_used_win_base != UINT64_MAX && vm.swap_used_bytes > swap_used_win_base)
+            ? (vm.swap_used_bytes - swap_used_win_base)
+            : 0;
+
+    const uint64_t raw_comp_ops_step =
+        (vm.valid && prev_comp_ops != UINT64_MAX && vm.compressions_bytes > prev_comp_ops)
+            ? (vm.compressions_bytes - prev_comp_ops)
+            : 0;
+    const uint64_t comp_ops_step = metal_aimd_scale_rate_u64(raw_comp_ops_step, dt_ms);
+
+    const uint64_t raw_decomp_ops_step =
+        (vm.valid && prev_decomp_ops != UINT64_MAX && vm.decompressions_bytes > prev_decomp_ops)
+            ? (vm.decompressions_bytes - prev_decomp_ops)
+            : 0;
+    const uint64_t decomp_ops_step = metal_aimd_scale_rate_u64(raw_decomp_ops_step, dt_ms);
+
+    const uint64_t raw_comp_pool_drop =
+        (vm.valid && prev_comp_pool != UINT64_MAX && prev_comp_pool > vm.compressor_bytes)
+            ? (prev_comp_pool - vm.compressor_bytes)
+            : 0;
+    const uint64_t comp_pool_drop = metal_aimd_scale_rate_u64(raw_comp_pool_drop, dt_ms);
+
+    const bool fb_tight =
+        (eff_file_backed_bytes != UINT64_MAX) &&
+        (eff_file_backed_bytes < metal_sat_add_u64(uint64_t(host_reserve_bytes), uint64_t(512) << 20));
+    const bool fb_below_reserve =
+        (eff_file_backed_bytes != UINT64_MAX) &&
+        (eff_file_backed_bytes < uint64_t(host_reserve_bytes));
+    const bool unwired_idle =
+        vm.valid && metal_allocated_bytes >= (size_t(2048) << 20) && eff_wired < uint64_t(metal_allocated_bytes);
+    const bool wakeup_transition = vm.valid && was_unwired_idle && !unwired_idle;
+    const bool wakeup_rewire =
+        wakeup_transition ||
+        ((decomp_ops_step >= (uint64_t(512) << 20)) && (comp_pool_drop >= decomp_ops_step / 2));
+    const bool churn_pressure_gate =
+        (eff_pressure >= kMetalVmPressureWarn || fb_tight ||
+         (total_ram > 0 && pinned_plus_comp >= metal_pct_u64(total_ram, 73)));
+    const bool mild_churn_pressure_gate =
+        (eff_pressure >= kMetalVmPressureWarn || fb_tight ||
+         (total_ram > 0 && pinned_plus_comp >= metal_pct_u64(total_ram, 75)));
+    const bool heavy_severe =
+        (dso > (uint64_t(256) << 20) && dsw_u > (uint64_t(192) << 20)) ||
+        (std::min(comp_ops_step, decomp_ops_step) >= (uint64_t(4096) << 20) && !wakeup_rewire && churn_pressure_gate);
+
+    if (vm.valid) {
+        tel.wired_bytes = eff_wired;
+        tel.comp_pool_bytes = vm.compressor_bytes;
+        tel.reclaimable_bytes = vm.reclaimable_bytes;
+        if (total_ram > 0) {
+            const uint64_t ram_mib = std::max<uint64_t>(1, total_ram >> 20);
+            const uint64_t wc_mib = pinned_plus_comp >> 20;
+            tel.wc_pct = static_cast<uint32_t>(std::min<uint64_t>(999, (wc_mib * 100) / ram_mib));
+        }
+        tel.dso_bytes = dso;
+        tel.win_so_bytes = win_so;
+        tel.dsw_signed_bytes =
+            (prev_swap_used != UINT64_MAX) ? metal_aimd_signed_diff_u64(vm.swap_used_bytes, prev_swap_used) : 0;
+        tel.dsw_u_bytes = dsw_u;
+        tel.win_sw_u_bytes = win_sw_u;
+        tel.dco_bytes = comp_ops_step;
+        tel.ddc_bytes = decomp_ops_step;
+        tel.dcn_signed_bytes =
+            (prev_comp_pool != UINT64_MAX) ? metal_aimd_signed_diff_u64(vm.compressor_bytes, prev_comp_pool) : 0;
+        tel.unwired_idle = unwired_idle;
+        tel.wakeup_rewire = wakeup_rewire;
+        tel.heavy_severe = heavy_severe;
+    }
+
+    // 1. Emergency (NEVER gated by unwired_idle).
+    if (vm.pressure_level >= kMetalVmPressureCritical || eff_pressure >= kMetalVmPressureCritical) {
+        return finish(MetalAimdSignal::Emergency, "crit");
+    }
+    if (vm.valid && rec_wset > 0 && eff_wired > rec_wset) {
+        return finish(MetalAimdSignal::Emergency, "wrec");
+    }
+
+    // 2. Fail-closed Hold if VM stats or total RAM are unavailable.
+    if (!vm.valid || total_ram == 0) {
+        return finish(MetalAimdSignal::Hold, "vm-invalid");
+    }
+
+    const uint64_t calm_wc_limit = metal_pct_u64(total_ram, eff_pressure >= kMetalVmPressureWarn ? 70 : 76);
+    const uint64_t projected_wc =
+        unwired_idle
+            ? metal_sat_add_u64(metal_sat_add_u64(eff_wired, uint64_t(metal_allocated_bytes)), vm.compressor_bytes)
+            : pinned_plus_comp;
+    const bool calm_metrics =
+        eff_pressure != 0 && dso <= (uint64_t(8) << 20) && dsw_u <= (uint64_t(8) << 20) &&
+        comp_ops_step < (uint64_t(256) << 20) && decomp_ops_step < (uint64_t(256) << 20) &&
+        projected_wc < calm_wc_limit;
+
+    // 3. XNU unwired-idle: reject benign idle unwire/compaction noise while preserving real host squeeze.
+    if (unwired_idle) {
+        const bool idle_squeeze =
+            (fb_below_reserve &&
+             ((dso > (uint64_t(64) << 20) && dsw_u > (uint64_t(48) << 20)) ||
+              win_sw_u > (uint64_t(96) << 20))) ||
+            ((fb_below_reserve || eff_pressure >= kMetalVmPressureWarn) &&
+             ((dso > (uint64_t(128) << 20) && dsw_u > (uint64_t(96) << 20)) ||
+              (win_so > (uint64_t(192) << 20) && win_sw_u > (uint64_t(128) << 20))));
+        if (idle_squeeze) return finish(MetalAimdSignal::Severe, "idle-host-squeeze");
+        if (calm_metrics) return finish(MetalAimdSignal::Calm, "idle-calm");
+        return finish(MetalAimdSignal::Hold, "unwired-idle");
+    }
+
+    // 4. Active (!unwired_idle) classification.
+    const bool swap_active_step =
+        (dso > (uint64_t(128) << 20) && dsw_u > (uint64_t(96) << 20)) ||
+        (dso > (uint64_t(64) << 20) && dsw_u > (uint64_t(48) << 20) &&
+         (eff_pressure >= kMetalVmPressureWarn || fb_tight));
+    if (swap_active_step) return finish(MetalAimdSignal::Severe, "swap-step");
+
+    const bool swap_active_win =
+        (win_so > (uint64_t(192) << 20) && win_sw_u > (uint64_t(96) << 20) &&
+         (eff_pressure >= kMetalVmPressureWarn || fb_tight));
+    if (swap_active_win) return finish(MetalAimdSignal::Severe, "swap-win");
+
+    const bool swap_steady_thrash =
+        (dso > (uint64_t(192) << 20) &&
+         (prev_swap_used == UINT64_MAX || vm.swap_used_bytes >= prev_swap_used) &&
+         decomp_ops_step >= (uint64_t(512) << 20) && !wakeup_rewire);
+    if (swap_steady_thrash) return finish(MetalAimdSignal::Severe, "swap-steady");
+
+    const bool two_way_churn_severe =
+        (comp_ops_step >= (uint64_t(1536) << 20) && decomp_ops_step >= (uint64_t(1536) << 20) &&
+         !wakeup_rewire && churn_pressure_gate);
+    if (two_way_churn_severe) return finish(MetalAimdSignal::Severe, "churn");
+
+    if (dso > (uint64_t(24) << 20) && dsw_u > (uint64_t(16) << 20)) {
+        return finish(MetalAimdSignal::Mild, "mild-swap", /*is_mild_dyn=*/true);
+    }
+    if (comp_ops_step >= (uint64_t(768) << 20) && decomp_ops_step >= (uint64_t(512) << 20) &&
+        !wakeup_rewire && mild_churn_pressure_gate) {
+        return finish(MetalAimdSignal::Mild, "mild-churn", /*is_mild_dyn=*/true);
+    }
+    if (eff_pressure >= kMetalVmPressureWarn && pinned_plus_comp >= metal_pct_u64(total_ram, 75)) {
+        return finish(MetalAimdSignal::Mild, "mild-warn-wc", /*is_mild_dyn=*/false);
+    }
+    if (pinned_plus_comp >= metal_pct_u64(total_ram, 80)) {
+        return finish(MetalAimdSignal::Mild, "mild-wc80", /*is_mild_dyn=*/false);
+    }
+    if (calm_metrics) return finish(MetalAimdSignal::Calm, "calm");
+    return finish(MetalAimdSignal::Hold, wakeup_rewire ? "wakeup-rewire" : "hold");
+}
+
+inline MetalAimdSignal metal_aimd_classify_pressure_calc(
+    const MetalVmSample& vm,
+    uint64_t prev_swapout,
+    uint64_t swapout_window_base,
+    uint64_t prev_comp_ops,
+    uint64_t prev_decomp_ops,
+    uint64_t prev_comp_pool,
+    uint64_t total_ram,
+    uint64_t rec_wset,
+    uint64_t pending_wired_freed,
+    uint64_t dt_ms = 0,
+    uint64_t prev_swap_used = UINT64_MAX,
+    uint64_t swap_used_win_base = UINT64_MAX,
+    uint64_t swapout_win_elapsed_ms = 0,
+    size_t metal_allocated_bytes = 0,
+    uint64_t eff_file_backed_bytes = UINT64_MAX,
+    size_t host_reserve_bytes = 0,
+    const char** sub_reason_out = nullptr,
+    bool was_unwired_idle = false) noexcept {
+    MetalAimdTelemetry tel{};
+    const MetalAimdSignal sig = metal_aimd_classify_with_telemetry_calc(
+        vm, prev_swapout, swapout_window_base, prev_comp_ops, prev_decomp_ops, prev_comp_pool,
+        total_ram, rec_wset, pending_wired_freed, dt_ms, prev_swap_used, swap_used_win_base,
+        swapout_win_elapsed_ms, metal_allocated_bytes, eff_file_backed_bytes, host_reserve_bytes,
+        tel, was_unwired_idle);
+    if (sub_reason_out) *sub_reason_out = tel.sub_reason;
+    return sig;
+}
+
+struct MetalAimdCalmSwapoutState {
+    uint64_t swapout_window_base_bytes = UINT64_MAX;
+    uint64_t swap_used_window_base_bytes = UINT64_MAX;
+    uint64_t window_start_ms = UINT64_MAX;
+    int calm_samples = 0;
+    uint64_t calm_last_ms = UINT64_MAX;
+};
+
+// Advance calm-plateau rebaselining for AIMD swapout/swap_used rolling windows (100% decoupled from
+// static historical vm.swap_used_bytes level). Requires both dso <= 8 MiB and dsw_u <= 8 MiB under
+// non-critical pressure and resets after 1 calm 5s window (>= sample_spacing_ms).
+inline bool metal_aimd_step_calm_swapout_rebaseline_calc(
+    MetalAimdCalmSwapoutState& st,
+    const MetalVmSample& vm,
+    uint64_t prev_swapout,
+    uint64_t now_ms,
+    uint64_t sample_spacing_ms,
+    uint64_t rate_dt_ms = 0,
+    uint64_t prev_swap_used = UINT64_MAX) noexcept {
+    if (!vm.valid) {
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+        return false;
+    }
+    if (st.swapout_window_base_bytes != UINT64_MAX && vm.swapout_bytes < st.swapout_window_base_bytes) {
+        st.swapout_window_base_bytes = vm.swapout_bytes;
+    }
+    if (st.swap_used_window_base_bytes != UINT64_MAX && vm.swap_used_bytes < st.swap_used_window_base_bytes) {
+        st.swap_used_window_base_bytes = vm.swap_used_bytes;
+    }
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    const bool need_rebaseline =
+        (st.swapout_window_base_bytes != UINT64_MAX && st.swapout_window_base_bytes < vm.swapout_bytes) ||
+        (st.swap_used_window_base_bytes != UINT64_MAX && st.swap_used_window_base_bytes < vm.swap_used_bytes);
+    if (!need_rebaseline) {
+        if (st.swapout_window_base_bytes != UINT64_MAX && st.swap_used_window_base_bytes != UINT64_MAX) {
+            st.window_start_ms = now_ms;
+        }
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+        return false;
+    }
+    const uint64_t raw_so_step =
+        (prev_swapout != UINT64_MAX && vm.swapout_bytes > prev_swapout)
+            ? (vm.swapout_bytes - prev_swapout)
+            : 0;
+    const uint64_t scaled_so_step = metal_aimd_scale_rate_u64(raw_so_step, rate_dt_ms);
+    const uint64_t raw_sw_u_step =
+        (prev_swap_used != UINT64_MAX && vm.swap_used_bytes > prev_swap_used)
+            ? (vm.swap_used_bytes - prev_swap_used)
+            : 0;
+    const uint64_t scaled_sw_u_step = metal_aimd_scale_rate_u64(raw_sw_u_step, rate_dt_ms);
+    const bool swapout_calm =
+        need_rebaseline && prev_swapout != UINT64_MAX &&
+        scaled_so_step <= (uint64_t(8) << 20) && scaled_sw_u_step <= (uint64_t(8) << 20);
+    if (swapout_calm && eff_pressure < kMetalVmPressureCritical) {
+        bool ready =
+            (sample_spacing_ms > 0 && rate_dt_ms >= sample_spacing_ms &&
+             raw_so_step <= (uint64_t(8) << 20) && raw_sw_u_step <= (uint64_t(8) << 20));
+        if (!ready) {
+            if (st.calm_samples == 0) {
+                st.calm_samples = 1;
+                st.calm_last_ms = now_ms;
+            } else if (now_ms < st.calm_last_ms || (now_ms - st.calm_last_ms) >= sample_spacing_ms) {
+                ready = true;
+            }
+        }
+        if (ready) {
+            st.swapout_window_base_bytes = vm.swapout_bytes;
+            st.swap_used_window_base_bytes = vm.swap_used_bytes;
+            st.window_start_ms = now_ms;
+            st.calm_samples = 0;
+            st.calm_last_ms = UINT64_MAX;
+            return true;
+        }
+    } else {
+        st.calm_samples = 0;
+        st.calm_last_ms = UINT64_MAX;
+    }
+    return false;
+}
+
+// Smooth continuous host availability under AIMD UMA (eliminates the legacy 55%/65% step cliff).
+// Strictly falls back to reconciled file-backed availability on Severe/Emergency, !vm.valid,
+// eff_wired > rec_wset, or when a cgroup memory_limit_bytes > 0 is active.
+inline std::optional<uint64_t> metal_aimd_avail_from_vm_calc(
+    std::optional<uint64_t> file_backed_avail,
+    uint64_t total_ram,
+    uint64_t rec_wset,
+    const MetalVmSample& vm,
+    const MetalPendingFreeSnapshot& pending,
+    MetalAimdSignal signal,
+    uint64_t memory_limit_bytes = 0) noexcept {
+    if (!file_backed_avail) return std::nullopt;
+    const MetalUnreclaimedFree unreturned = metal_unreclaimed_free_split_calc(pending, file_backed_avail, vm);
+    const uint64_t cap_ram =
+        (memory_limit_bytes > 0 && (total_ram == 0 || memory_limit_bytes < total_ram))
+            ? memory_limit_bytes
+            : total_ram;
+    const auto sat_cap = [cap_ram](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        const uint64_t sum = metal_sat_add_u64(a, b);
+        return cap_ram > 0 ? std::min(sum, cap_ram) : sum;
+    };
+    const uint64_t eff_file = sat_cap(*file_backed_avail, unreturned.total_bytes());
+    if (memory_limit_bytes > 0 || total_ram == 0 || !vm.valid ||
+        signal == MetalAimdSignal::Emergency || signal == MetalAimdSignal::Severe) {
+        return eff_file;
+    }
+    const uint64_t eff_wired = metal_sat_sub_u64(vm.wired_bytes, unreturned.wired_bytes);
+    if (rec_wset > 0 && eff_wired > rec_wset) {
+        return eff_file;
+    }
+    const uint64_t eff_reclaim = sat_cap(vm.reclaimable_bytes, unreturned.total_bytes());
+    const uint64_t non_pinned = metal_sat_sub_u64(total_ram, metal_sat_add_u64(eff_wired, vm.compressor_bytes));
+    const uint64_t reclaim_eff =
+        (signal == MetalAimdSignal::Mild)
+            ? metal_sat_add_u64(eff_file, metal_sat_sub_u64(eff_reclaim, eff_file) / 2)
+            : std::max(eff_file, eff_reclaim);
+    return std::min(non_pinned, reclaim_eff);
+}
+
+// Compute how much of THIS process's just-freed allocations (self wired + self pageable; NEVER
+// external_wired_freed_bytes from another process) XNU has not yet subtracted from ri_phys_footprint.
+inline uint64_t metal_unreclaimed_self_fp_bytes_calc(const MetalPendingFreeSnapshot& pending,
+                                                     const MetalVmSample& cur_vm) noexcept {
+    const uint64_t self_freed =
+        metal_sat_add_u64(uint64_t(pending.freed_bytes), uint64_t(pending.pageable_freed_bytes));
+    if (self_freed == 0) return 0;
+    const uint64_t fp_drop =
+        (pending.pre_vm.proc_phys_footprint_valid && cur_vm.proc_phys_footprint_valid)
+            ? metal_sat_sub_u64(pending.pre_vm.proc_phys_footprint_bytes, cur_vm.proc_phys_footprint_bytes)
+            : 0;
+    return metal_sat_sub_u64(self_freed, fp_drop);
+}
+
+// Reconcile pending-free bytes against XNU's lagging ri_phys_footprint so just-freed self Metal slabs
+// and host allocations are credited immediately without under-counting tracked engine allocations.
+inline size_t metal_aimd_eff_proc_fp_calc(size_t metal_allocated_bytes,
+                                          size_t host_footprint_bytes,
+                                          uint64_t proc_fp_bytes,
+                                          bool proc_fp_valid,
+                                          uint64_t pending_unreclaimed_self_fp_bytes) noexcept {
+    const size_t tracked = metal_sat_add_sz(metal_allocated_bytes, host_footprint_bytes);
+    if (!proc_fp_valid || proc_fp_bytes == 0) return tracked;
+    const size_t reconciled_fp = metal_clamp_u64_to_sz(
+        metal_sat_sub_u64(proc_fp_bytes, pending_unreclaimed_self_fp_bytes));
+    return std::max(tracked, reconciled_fp);
+}
+
+inline size_t metal_aimd_eff_proc_fp_calc(size_t metal_allocated_bytes,
+                                          size_t host_footprint_bytes,
+                                          const MetalVmSample& cur_vm,
+                                          const MetalPendingFreeSnapshot& pending) noexcept {
+    const uint64_t unreturned_self_fp = metal_unreclaimed_self_fp_bytes_calc(pending, cur_vm);
+    return metal_aimd_eff_proc_fp_calc(
+        metal_allocated_bytes, host_footprint_bytes,
+        cur_vm.proc_phys_footprint_bytes, cur_vm.proc_phys_footprint_valid, unreturned_self_fp);
+}
+
+// AIMD rekeep() / pool_reseed() admission gate (decoupled from legacy 55%/65% wired+comp cliff).
+inline bool metal_aimd_pool_reseed_allowed_calc(bool vm_valid,
+                                                MetalAimdSignal sig,
+                                                bool in_place,
+                                                size_t avail,
+                                                size_t min_free,
+                                                const char** deny_reason = nullptr) noexcept {
+    const auto deny = [&](const char* why) noexcept {
+        if (deny_reason) *deny_reason = why;
+        return false;
+    };
+    if (!vm_valid) return deny("vm-unavailable");
+    if (sig == MetalAimdSignal::Emergency || sig == MetalAimdSignal::Severe) {
+        return deny("aimd-pressure");
+    }
+    if (sig == MetalAimdSignal::Mild) {
+        if (!in_place) return deny("aimd-mild-pressure");
+    } else if (!in_place && avail < min_free) {
+        return deny("low-host-ram");
+    }
+    if (deny_reason) *deny_reason = nullptr;
+    return true;
+}
+
+inline size_t metal_aimd_used_non_cache_calc(size_t eff_proc_fp_bytes,
+                                             size_t held_cache_bytes,
+                                             size_t metal_allocated_bytes,
+                                             size_t host_footprint_bytes) noexcept {
+    const size_t tracked_non_cache =
+        metal_sat_add_sz(metal_sat_sub_sz(metal_allocated_bytes, held_cache_bytes), host_footprint_bytes);
+    return std::max(tracked_non_cache, metal_sat_sub_sz(eff_proc_fp_bytes, held_cache_bytes));
+}
+
+// Two-layer KV admission cap under AIMD UMA: while expert cache is non-empty, enforce active
+// cap_bytes so expert slabs evict cleanly; once held_cache_bytes == 0, relax the soft cap to
+// calm_cap so only hard OS/hardware limits can reject KV growth.
+inline size_t metal_aimd_kv_admission_cap_calc(const MetalAimdEnvelope& env,
+                                               size_t active_cap_bytes,
+                                               size_t external_reserve_bytes,
+                                               size_t held_cache_bytes) noexcept {
+    const size_t base_cap =
+        held_cache_bytes > 0 ? active_cap_bytes : std::max(active_cap_bytes, env.calm_cap_bytes);
+    return metal_effective_small_cap_calc(base_cap, external_reserve_bytes);
+}
+
+// Lagging-wired credit on elastic vision teardown under AIMD UMA (decoupled from static swap_used_bytes).
+inline size_t metal_aimd_vision_return_bytes_calc(size_t old_ext,
+                                                  size_t new_ext,
+                                                  bool vision_return,
+                                                  bool vm_valid,
+                                                  MetalAimdSignal signal,
+                                                  bool has_pre_vision_vm,
+                                                  uint64_t pre_vision_wired_bytes,
+                                                  uint64_t post_exit_wired_bytes) noexcept {
+    if (!vision_return || old_ext <= new_ext || !vm_valid) return 0;
+    if (signal != MetalAimdSignal::Calm && signal != MetalAimdSignal::Hold) return 0;
+    if (!has_pre_vision_vm || post_exit_wired_bytes <= pre_vision_wired_bytes) return 0;
+    const uint64_t wired_delta = post_exit_wired_bytes - pre_vision_wired_bytes;
+    const size_t max_return = old_ext - new_ext;
+    return wired_delta < uint64_t(max_return) ? size_t(wired_delta) : max_return;
+}
+
+struct MetalAimdState {
+    bool initialized = false;
+    size_t cap_bytes = SIZE_MAX;        // Current dynamic cap on eff_proc_fp
+    size_t ssthresh_bytes = SIZE_MAX;   // Learned safe knee ceiling
+    uint32_t calm_streak = 0;           // Consecutive spaced Calm samples
+    uint64_t last_calm_ms = UINT64_MAX; // Spacing timer for calm_streak
+    uint64_t backoff_until_ms = 0;      // Do not AI before this timestamp
+    uint32_t md_streak = 0;             // Consecutive MD events for backoff & ssthresh latching
+    uint64_t last_md_ms = UINT64_MAX;   // Timestamp of most recent MD (inter-MD refractory settling)
+    bool idle_ai_pending = false;       // At most 1 unverified AI step while unwired_idle
+};
+
+struct MetalAimdStepInput {
+    MetalAimdEnvelope env{};
+    MetalAimdSignal signal = MetalAimdSignal::Hold;
+    size_t eff_proc_fp = 0;
+    bool proc_fp_growing = false;
+    std::optional<uint64_t> avail_aimd_bytes;
+    uint64_t swapout_step_bytes = 0;
+    uint64_t swapout_win_bytes = 0;
+    uint64_t swap_used_win_bytes = 0;
+    uint64_t now_ms = 0;
+    uint64_t sample_spacing_ms = 5000;
+    bool mid_gen = false;
+    bool allow_grow = true;
+    bool all_cached = false;
+    size_t external_reserve_bytes = 0;
+    bool heavy_severe = false;
+    bool mild_dynamic = false;
+    bool unwired_idle = false;
+    uint64_t eff_file_backed_bytes = UINT64_MAX;
+};
+
+struct MetalAimdStepResult {
+    bool cap_changed = false;
+    bool cap_decreased = false;
+    bool cap_increased = false;
+    bool bypass_cooldown = false;
+    bool allow_midgen_shrink = false;
+    size_t prev_cap_bytes = SIZE_MAX;
+    size_t new_cap_bytes = SIZE_MAX;
+    const char* reason = "aimd-hold";
+};
+
+inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
+                                                const MetalAimdStepInput& in) noexcept {
+    MetalAimdStepResult res{};
+    if (in.env.calm_cap_bytes == SIZE_MAX) {
+        res.prev_cap_bytes = st.cap_bytes;
+        res.new_cap_bytes = st.cap_bytes;
+        res.reason = "aimd-unbounded";
+        return res;
+    }
+    if (!st.initialized) {
+        st.initialized = true;
+        st.cap_bytes = std::clamp(in.env.start_cap_bytes, in.env.safe_floor_bytes, in.env.calm_cap_bytes);
+        st.ssthresh_bytes = in.env.calm_cap_bytes;
+    }
+    st.cap_bytes = std::clamp(st.cap_bytes, in.env.safe_floor_bytes, in.env.calm_cap_bytes);
+    st.ssthresh_bytes = std::clamp(st.ssthresh_bytes, in.env.safe_floor_bytes, in.env.calm_cap_bytes);
+    if (!in.unwired_idle) {
+        st.idle_ai_pending = false;
+    }
+
+    const size_t prev_cap = st.cap_bytes;
+    const uint32_t prev_md_streak = st.md_streak;
+    res.prev_cap_bytes = prev_cap;
+
+    // Eliminate ref_fp cushion amplification: anchor to st.cap_bytes unless slack > 512 MiB.
+    const size_t anchor =
+        (in.eff_proc_fp < st.cap_bytes && (st.cap_bytes - in.eff_proc_fp) > (size_t(512) << 20))
+            ? std::max(in.eff_proc_fp, in.env.safe_floor_bytes)
+            : st.cap_bytes;
+    const size_t span = metal_sat_sub_sz(anchor, in.env.safe_floor_bytes);
+    const auto in_md_refractory = [&](uint64_t window_ms) noexcept {
+        return st.last_md_ms != UINT64_MAX && in.now_ms >= st.last_md_ms &&
+               (in.now_ms - st.last_md_ms) < window_ms;
+    };
+
+    switch (in.signal) {
+    case MetalAimdSignal::Emergency: {
+        // Emergency ALWAYS bypasses the inter-MD refractory window.
+        const size_t cut = std::max<size_t>(size_t(1024) << 20, span / 2);
+        st.cap_bytes = std::max(in.env.safe_floor_bytes, metal_sat_sub_sz(anchor, cut));
+        if (in.proc_fp_growing || prev_md_streak >= 1u) {
+            st.ssthresh_bytes = std::min(
+                st.ssthresh_bytes, metal_sat_add_sz(st.cap_bytes, size_t(256) << 20));
+        } else {
+            st.ssthresh_bytes = std::min(st.ssthresh_bytes, prev_cap);
+        }
+        st.calm_streak = 0;
+        st.last_calm_ms = UINT64_MAX;
+        st.md_streak = std::min<uint32_t>(prev_md_streak + 1u, 3u);
+        st.last_md_ms = in.now_ms;
+        st.idle_ai_pending = false;
+        const uint64_t bo_ms = st.md_streak >= 2u ? uint64_t(60000) : uint64_t(30000);
+        st.backoff_until_ms = std::max(st.backoff_until_ms, metal_sat_add_u64(in.now_ms, bo_ms));
+        res.bypass_cooldown = true;
+        res.allow_midgen_shrink = true;
+        res.reason = "aimd-emergency";
+        break;
+    }
+    case MetalAimdSignal::Severe: {
+        st.calm_streak = 0;
+        st.last_calm_ms = UINT64_MAX;
+        const uint64_t ref_ms = in.heavy_severe ? uint64_t(5000) : uint64_t(10000);
+        if (in_md_refractory(ref_ms)) {
+            res.reason = "aimd-md-refractory";
+            break;
+        }
+        const size_t span_35 = (span / 100) * 35 + ((span % 100) * 35) / 100;
+        const size_t cut = in.heavy_severe
+                               ? std::max<size_t>(size_t(768) << 20, span_35)
+                               : std::max<size_t>(size_t(512) << 20, span / 4);
+        st.cap_bytes = std::max(in.env.safe_floor_bytes, metal_sat_sub_sz(anchor, cut));
+        if (in.proc_fp_growing || prev_md_streak >= 1u) {
+            st.ssthresh_bytes = std::min(st.ssthresh_bytes, st.cap_bytes);
+        } else {
+            st.ssthresh_bytes = std::min(st.ssthresh_bytes, prev_cap);
+        }
+        st.md_streak = std::min<uint32_t>(prev_md_streak + 1u, 3u);
+        st.last_md_ms = in.now_ms;
+        st.idle_ai_pending = false;
+        const uint64_t bo_ms = st.md_streak >= 2u ? uint64_t(40000) : uint64_t(20000);
+        st.backoff_until_ms = std::max(st.backoff_until_ms, metal_sat_add_u64(in.now_ms, bo_ms));
+        res.bypass_cooldown = true;
+        res.allow_midgen_shrink =
+            in.heavy_severe ||
+            (in.swapout_win_bytes > (uint64_t(256) << 20) && in.swap_used_win_bytes > (uint64_t(128) << 20)) ||
+            (in.avail_aimd_bytes && *in.avail_aimd_bytes < uint64_t(in.env.host_reserve_bytes / 2));
+        res.reason = "aimd-severe";
+        break;
+    }
+    case MetalAimdSignal::Mild: {
+        // MD fires ONLY on dynamic Mild (mild-swap/mild-churn) or host availability below reserve,
+        // NEVER on static wc% alone when avail >= host_reserve.
+        const bool do_mild_md =
+            in.mild_dynamic ||
+            (in.avail_aimd_bytes && *in.avail_aimd_bytes < uint64_t(in.env.host_reserve_bytes));
+        st.calm_streak = 0;
+        st.last_calm_ms = UINT64_MAX;
+        if (do_mild_md) {
+            if (in_md_refractory(uint64_t(10000))) {
+                res.reason = "aimd-md-refractory";
+                break;
+            }
+            const size_t cut = std::max<size_t>(size_t(384) << 20, span / 4);
+            st.cap_bytes = std::max(in.env.safe_floor_bytes, metal_sat_sub_sz(anchor, cut));
+            if (in.proc_fp_growing || prev_md_streak >= 1u) {
+                st.ssthresh_bytes = std::min(st.ssthresh_bytes, st.cap_bytes);
+            } else {
+                st.ssthresh_bytes = std::min(st.ssthresh_bytes, prev_cap);
+            }
+            st.md_streak = std::min<uint32_t>(prev_md_streak + 1u, 3u);
+            st.last_md_ms = in.now_ms;
+            st.idle_ai_pending = false;
+            const uint64_t bo_ms = st.md_streak >= 2u ? uint64_t(30000) : uint64_t(15000);
+            st.backoff_until_ms = std::max(st.backoff_until_ms, metal_sat_add_u64(in.now_ms, bo_ms));
+            res.bypass_cooldown = true;
+            res.reason = "aimd-mild-md";
+        } else {
+            res.reason = "aimd-mild-hold";
+        }
+        break;
+    }
+    case MetalAimdSignal::Hold: {
+        st.calm_streak = 0;
+        st.last_calm_ms = UINT64_MAX;
+        res.reason = "aimd-hold";
+        break;
+    }
+    case MetalAimdSignal::Calm: {
+        if (in.mid_gen || !in.allow_grow) {
+            res.reason = "aimd-calm-paused";
+            break;
+        }
+        if (in.all_cached || in.external_reserve_bytes != 0 || st.cap_bytes >= in.env.calm_cap_bytes) {
+            st.calm_streak = 0;
+            st.last_calm_ms = UINT64_MAX;
+            res.reason = in.all_cached ? "aimd-all-cached" : "aimd-calm-capped";
+            break;
+        }
+        if (in.unwired_idle && st.idle_ai_pending) {
+            st.calm_streak = 0;
+            st.last_calm_ms = UINT64_MAX;
+            res.reason = "aimd-idle-ai-pending";
+            break;
+        }
+        const bool below_ssthresh = (st.cap_bytes < st.ssthresh_bytes);
+        const uint64_t ready_ms =
+            below_ssthresh ? st.backoff_until_ms : metal_sat_add_u64(st.backoff_until_ms, uint64_t(60000));
+        const uint32_t req_samples = below_ssthresh ? 2u : 4u;
+        const size_t step = below_ssthresh ? in.env.ai_step_bytes : (size_t(256) << 20);
+        const uint64_t need_avail =
+            metal_sat_add_u64(uint64_t(in.env.host_reserve_bytes), uint64_t(step));
+        if (in.now_ms < ready_ms) {
+            st.calm_streak = 0;
+            st.last_calm_ms = UINT64_MAX;
+            res.reason = "aimd-backoff";
+            break;
+        }
+        if (in.unwired_idle &&
+            (in.eff_file_backed_bytes == UINT64_MAX || in.eff_file_backed_bytes < need_avail)) {
+            st.calm_streak = 0;
+            st.last_calm_ms = UINT64_MAX;
+            res.reason = "aimd-low-headroom";
+            break;
+        }
+        if (in.avail_aimd_bytes && *in.avail_aimd_bytes < need_avail) {
+            st.calm_streak = 0;
+            st.last_calm_ms = UINT64_MAX;
+            res.reason = "aimd-low-headroom";
+            break;
+        }
+        if (st.last_calm_ms == UINT64_MAX || in.now_ms < st.last_calm_ms ||
+            (in.now_ms - st.last_calm_ms) >= in.sample_spacing_ms) {
+            ++st.calm_streak;
+            st.last_calm_ms = in.now_ms;
+        }
+        if (st.calm_streak >= req_samples) {
+            const size_t ceiling = below_ssthresh ? st.ssthresh_bytes : in.env.calm_cap_bytes;
+            st.cap_bytes = std::min(ceiling, metal_sat_add_sz(st.cap_bytes, step));
+            if (st.cap_bytes > st.ssthresh_bytes) st.ssthresh_bytes = st.cap_bytes;
+            st.calm_streak = 0;
+            st.last_calm_ms = UINT64_MAX;
+            st.md_streak = 0;
+            if (in.unwired_idle) st.idle_ai_pending = true;
+            res.reason = below_ssthresh ? "aimd-ai" : "aimd-reprobe";
+        } else {
+            res.reason = "aimd-calm-confirm";
+        }
+        break;
+    }
+    }
+
+    st.cap_bytes = std::clamp(st.cap_bytes, in.env.safe_floor_bytes, in.env.calm_cap_bytes);
+    st.ssthresh_bytes = std::clamp(st.ssthresh_bytes, in.env.safe_floor_bytes, in.env.calm_cap_bytes);
+    res.new_cap_bytes = st.cap_bytes;
+    res.cap_changed = (st.cap_bytes != prev_cap);
+    res.cap_decreased = (st.cap_bytes < prev_cap);
+    res.cap_increased = (st.cap_bytes > prev_cap);
+    return res;
+}
+
+struct MetalAimdMindInput {
+    MetalAimdEnvelope env{};
+    size_t free_vram_bytes = 0;
+    size_t reserve_bytes = 0;
+    size_t external_reserve_bytes = 0;
+    uint64_t total_ram_bytes = 0;
+    uint64_t rec_wset_bytes = 0;
+    MetalVmSample vm{};
+    std::optional<uint64_t> file_backed_avail_bytes;
+    MetalPendingFreeSnapshot pending{};
+    uint64_t prev_swapout_bytes = UINT64_MAX;
+    uint64_t swapout_window_base_bytes = UINT64_MAX;
+    uint64_t prev_comp_ops_bytes = UINT64_MAX;
+    uint64_t prev_decomp_ops_bytes = UINT64_MAX;
+    uint64_t prev_comp_pool_bytes = UINT64_MAX;
+    size_t held_cache_bytes = 0;
+    size_t metal_allocated_bytes = 0;
+    size_t host_footprint_bytes = 0;
+    bool all_cached = false;
+    bool allow_grow = true;
+    bool mid_gen = false;
+    bool proc_fp_growing = false;
+    bool growth_cooldown = false;
+    bool growth_sample_due = true;
+    unsigned growth_samples = 0;
+    bool shrink_cooldown = false;
+    uint64_t now_ms = 0;
+    uint64_t sample_spacing_ms = 5000;
+    size_t max_cache_bytes = SIZE_MAX;
+    uint64_t rate_anchor_ms = UINT64_MAX;
+    uint64_t memory_limit_bytes = 0;
+    uint64_t prev_swap_used_bytes = UINT64_MAX;
+    uint64_t swap_used_window_base_bytes = UINT64_MAX;
+    uint64_t swapout_win_start_ms = UINT64_MAX;
+    bool was_unwired_idle = false;
+};
+
+struct MetalAimdMindResult {
+    MetalMindAction action = MetalMindAction::None;
+    MetalAimdSignal signal = MetalAimdSignal::Hold;
+    MetalAimdStepResult step{};
+    MetalAimdTelemetry telemetry{};
+    std::optional<uint64_t> avail_aimd_bytes;
+    size_t eff_proc_fp_bytes = 0;
+    size_t eff_cap_bytes = SIZE_MAX;
+    size_t cap_target_bytes = SIZE_MAX;
+    size_t target_bytes = 0;
+    bool cap_clamped = false;
+    bool stepped = false;
+    unsigned next_growth_samples = 0;
+    const char* reason = "aimd-none";
+};
+
+inline MetalAimdMindResult metal_evaluate_aimd_mind_calc(MetalAimdState& st,
+                                                         const MetalAimdMindInput& in) noexcept {
+    MetalAimdMindResult res{};
+    const uint64_t dt_ms =
+        (in.rate_anchor_ms != UINT64_MAX && in.now_ms >= in.rate_anchor_ms) ? (in.now_ms - in.rate_anchor_ms) : 0;
+    const uint64_t win_elapsed_ms =
+        (in.swapout_win_start_ms != UINT64_MAX && in.now_ms >= in.swapout_win_start_ms)
+            ? (in.now_ms - in.swapout_win_start_ms)
+            : 0;
+    const MetalUnreclaimedFree unreturned =
+        metal_unreclaimed_free_split_calc(in.pending, in.file_backed_avail_bytes, in.vm);
+    const uint64_t eff_fb = metal_aimd_eff_file_backed_calc(
+        in.file_backed_avail_bytes, in.total_ram_bytes, in.memory_limit_bytes, unreturned);
+    res.signal = metal_aimd_classify_with_telemetry_calc(
+        in.vm, in.prev_swapout_bytes, in.swapout_window_base_bytes,
+        in.prev_comp_ops_bytes, in.prev_decomp_ops_bytes, in.prev_comp_pool_bytes,
+        in.total_ram_bytes, in.rec_wset_bytes, unreturned.wired_bytes, dt_ms,
+        in.prev_swap_used_bytes, in.swap_used_window_base_bytes, win_elapsed_ms,
+        in.metal_allocated_bytes, eff_fb, in.env.host_reserve_bytes, res.telemetry,
+        in.was_unwired_idle);
+    res.avail_aimd_bytes = metal_aimd_avail_from_vm_calc(
+        in.file_backed_avail_bytes, in.total_ram_bytes, in.rec_wset_bytes,
+        in.vm, in.pending, res.signal, in.memory_limit_bytes);
+    res.eff_proc_fp_bytes = metal_aimd_eff_proc_fp_calc(
+        in.metal_allocated_bytes, in.host_footprint_bytes, in.vm, in.pending);
+
+    const bool midgen_urgent =
+        (res.signal == MetalAimdSignal::Emergency) ||
+        (res.signal == MetalAimdSignal::Severe &&
+         (res.telemetry.heavy_severe ||
+          (res.telemetry.win_so_bytes > (uint64_t(256) << 20) &&
+           res.telemetry.win_sw_u_bytes > (uint64_t(128) << 20)) ||
+          (res.avail_aimd_bytes && *res.avail_aimd_bytes < uint64_t(in.env.host_reserve_bytes / 2))));
+
+    if (!in.mid_gen || midgen_urgent) {
+        MetalAimdStepInput sin{};
+        sin.env = in.env;
+        sin.signal = res.signal;
+        sin.eff_proc_fp = res.eff_proc_fp_bytes;
+        sin.proc_fp_growing = in.proc_fp_growing;
+        sin.avail_aimd_bytes = res.avail_aimd_bytes;
+        sin.swapout_step_bytes = res.telemetry.dso_bytes;
+        sin.swapout_win_bytes = res.telemetry.win_so_bytes;
+        sin.swap_used_win_bytes = res.telemetry.win_sw_u_bytes;
+        sin.now_ms = in.now_ms;
+        sin.sample_spacing_ms = in.sample_spacing_ms;
+        sin.mid_gen = in.mid_gen;
+        sin.allow_grow = in.allow_grow && !in.growth_cooldown;
+        sin.all_cached = in.all_cached;
+        sin.external_reserve_bytes = in.external_reserve_bytes;
+        sin.heavy_severe = res.telemetry.heavy_severe;
+        sin.mild_dynamic = res.telemetry.mild_dynamic;
+        sin.unwired_idle = res.telemetry.unwired_idle;
+        sin.eff_file_backed_bytes = eff_fb;
+        res.step = metal_aimd_step_calc(st, sin);
+        res.stepped = true;
+    } else {
+        res.step.prev_cap_bytes = st.cap_bytes;
+        res.step.new_cap_bytes = st.cap_bytes;
+        res.step.reason = "aimd-midgen-defer";
+    }
+
+    const size_t held = in.held_cache_bytes;
+    const size_t avail_vram = metal_sat_add_sz(in.free_vram_bytes, held);
+    size_t target = metal_sat_sub_sz(avail_vram, in.reserve_bytes);
+    const char* shrink_reason = "aimd-shrink-vram";
+
+    if (res.avail_aimd_bytes) {
+        const size_t host_total =
+            metal_clamp_u64_to_sz(metal_sat_add_u64(*res.avail_aimd_bytes, uint64_t(held)));
+        const size_t host_target = metal_sat_sub_sz(host_total, in.env.host_reserve_bytes);
+        if (host_target < target) {
+            target = host_target;
+            shrink_reason = "aimd-shrink-host";
+        }
+    }
+
+    res.eff_cap_bytes = metal_effective_small_cap_calc(st.cap_bytes, in.external_reserve_bytes);
+    if (res.eff_cap_bytes != SIZE_MAX) {
+        const size_t used_non_cache = metal_aimd_used_non_cache_calc(
+            res.eff_proc_fp_bytes, held, in.metal_allocated_bytes, in.host_footprint_bytes);
+        res.cap_target_bytes = metal_sat_sub_sz(res.eff_cap_bytes, used_non_cache);
+        if (res.cap_target_bytes < target) {
+            res.cap_clamped = true;
+            target = res.cap_target_bytes;
+            shrink_reason = res.step.cap_decreased ? res.step.reason : "aimd-shrink-cap";
+        }
+    }
+
+    if (in.max_cache_bytes < target) {
+        target = in.max_cache_bytes;
+        shrink_reason = "aimd-shrink-max-vram";
+    }
+
+    res.target_bytes = target;
+    if (target < held) {
+        res.next_growth_samples = 0;
+        const bool emergency_zero = (target == 0);
+        const bool emergency_sig = (res.signal == MetalAimdSignal::Emergency);
+        const bool bypass_cd = res.step.bypass_cooldown || emergency_zero || emergency_sig;
+        const bool allow_mg = res.step.allow_midgen_shrink || emergency_zero || emergency_sig;
+        const size_t min_delta =
+            (res.step.cap_decreased || emergency_sig) ? (size_t(64) << 20) : kMetalShrinkHysteresisBytes;
+        if (!emergency_zero && (held - target) < min_delta) {
+            res.reason = "aimd-deadband";
+            return res;
+        }
+        if (in.mid_gen && !allow_mg) {
+            res.reason = "aimd-defer-midgen";
+            return res;
+        }
+        if (in.shrink_cooldown && !bypass_cd) {
+            res.reason = "aimd-grow-shrink-cooldown";
+            return res;
+        }
+        res.action = MetalMindAction::Shrink;
+        res.reason = emergency_zero ? "aimd-hard-deficit" : shrink_reason;
+        return res;
+    }
+
+    if (!in.allow_grow || in.mid_gen) {
+        res.next_growth_samples = in.growth_samples;
+        res.reason = "aimd-allow-grow-off";
+        return res;
+    }
+    if (in.growth_cooldown) {
+        res.next_growth_samples = 0;
+        res.reason = "aimd-cooldown";
+        return res;
+    }
+    if (in.all_cached) {
+        res.next_growth_samples = 0;
+        res.reason = "aimd-all-cached";
+        return res;
+    }
+    if (res.signal != MetalAimdSignal::Calm) {
+        res.next_growth_samples = 0;
+        res.reason = res.step.reason ? res.step.reason : "aimd-pressure-hold";
+        return res;
+    }
+
+    const size_t safe_grow_target = metal_sat_sub_sz(target, kMetalRefillCushionBytes);
+    if (res.step.cap_increased) {
+        res.next_growth_samples = 0;
+        if (safe_grow_target <= held || (safe_grow_target - held) < (size_t(128) << 20)) {
+            res.reason = "aimd-ai-no-slab";
+            return res;
+        }
+        res.action = MetalMindAction::Grow;
+        res.target_bytes = std::min(safe_grow_target, metal_sat_add_sz(held, kMetalMaxGrowStepBytes));
+        res.reason = res.step.reason;
+        return res;
+    }
+
+    const size_t host_grow_min = kMetalRefillCushionBytes + kMetalGrowthMarginBytes;
+    const bool idle_host_tight =
+        res.telemetry.unwired_idle &&
+        (eff_fb == UINT64_MAX || eff_fb < uint64_t(in.env.host_reserve_bytes) ||
+         (eff_fb - uint64_t(in.env.host_reserve_bytes)) < uint64_t(host_grow_min));
+    if (in.now_ms < st.backoff_until_ms || idle_host_tight ||
+        safe_grow_target <= held || (safe_grow_target - held) < kMetalGrowthMarginBytes ||
+        (res.avail_aimd_bytes &&
+         (*res.avail_aimd_bytes < uint64_t(in.env.host_reserve_bytes) ||
+          (*res.avail_aimd_bytes - uint64_t(in.env.host_reserve_bytes)) < uint64_t(host_grow_min)))) {
+        res.next_growth_samples = 0;
+        res.reason = res.step.reason ? res.step.reason : "aimd-deadband";
+        return res;
+    }
+
+    if (!in.growth_samples || !in.growth_sample_due) {
+        res.next_growth_samples = 1;
+        res.reason = "aimd-confirm-sample";
+        return res;
+    }
+    res.next_growth_samples = 0;
+    res.action = MetalMindAction::Grow;
+    const size_t step_limit = std::max(in.env.ai_step_bytes, kMetalGrowthMarginBytes);
+    res.target_bytes = std::min(safe_grow_target, metal_sat_add_sz(held, step_limit));
+    res.reason = "aimd-grow-headroom";
+    return res;
+}
+
+struct MetalAimdEndReadReclaimInput {
+    bool allow_refill = true;
+    size_t held_cache_bytes = 0;
+    size_t target_cache_bytes = 0;
+    size_t freed_prompt_bytes = 0;
+    size_t peak_cache_bytes = 0;
+    MetalAimdSignal signal = MetalAimdSignal::Hold;
+    bool all_cached = false;
+    bool unclamp = true;
+    bool vm_valid = true;
+};
+
+// Type 1 end_read() recovery under AIMD UMA: allows recovery on Calm/Hold (including steady-state
+// WARN(2)), allows net-negative reclaim on Mild (>= 512 MiB freed, returning >= max(25%, 256 MiB)),
+// and pauses only on Emergency/Severe.
+inline MetalEndReadReclaimResult metal_evaluate_aimd_end_read_reclaim_calc(
+    const MetalAimdEndReadReclaimInput& in) noexcept {
+    if (!in.allow_refill) return {false, in.held_cache_bytes, "aimd-refill-disabled"};
+    if (in.all_cached) return {false, in.held_cache_bytes, "aimd-all-cached"};
+    if (in.signal == MetalAimdSignal::Emergency || in.signal == MetalAimdSignal::Severe) {
+        return {false, in.held_cache_bytes,
+                in.signal == MetalAimdSignal::Emergency ? "aimd-emergency" : "aimd-severe"};
+    }
+    bool net_negative_cap = false;
+    if (in.signal == MetalAimdSignal::Mild) {
+        if (!in.vm_valid) return {false, in.held_cache_bytes, "aimd-vm-unavailable"};
+        if (in.freed_prompt_bytes < kMetalEndReadSwapReclaimMinFreedBytes) {
+            return {false, in.held_cache_bytes, "aimd-mild-below-min-freed"};
+        }
+        net_negative_cap = true;
+    }
+    const bool shrunk_during_prompt =
+        in.unclamp && in.peak_cache_bytes > in.held_cache_bytes &&
+        (in.peak_cache_bytes - in.held_cache_bytes) >= kMetalEndReadMinShrunkBytes;
+    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt) {
+        return {false, in.held_cache_bytes, "aimd-below-trigger"};
+    }
+    size_t target = in.target_cache_bytes;
+    if (!in.unclamp) {
+        const size_t max_reclaim = metal_sat_add_sz(in.held_cache_bytes, in.freed_prompt_bytes);
+        target = std::min(target, max_reclaim);
+    }
+    if (net_negative_cap) {
+        const size_t net_margin = std::max(in.freed_prompt_bytes / 4, kMetalEndReadSwapReclaimMinReturnBytes);
+        const size_t max_grow = in.freed_prompt_bytes > net_margin ? (in.freed_prompt_bytes - net_margin) : 0;
+        const size_t net_cap = metal_sat_add_sz(in.held_cache_bytes, max_grow);
+        target = std::min(target, net_cap);
+    }
+    if (target <= in.held_cache_bytes || (target - in.held_cache_bytes) < kMetalEndReadMinGrowBytes) {
+        return {false, in.held_cache_bytes, "aimd-no-headroom"};
+    }
+    return {true, target, net_negative_cap ? "aimd-end-read-mild-reclaim" : "aimd-end-read-reclaim"};
 }
 
 }  // namespace strata::poly
