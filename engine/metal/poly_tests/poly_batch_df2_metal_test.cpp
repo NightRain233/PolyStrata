@@ -2787,7 +2787,6 @@ int test_dflash2_batch_q6k_compact_head_a10() {
                                     bool enable_tile_q6k_n8, bool test_dense_fallback) -> int {
         int cbad = 0;
         ScopedEnv e_tile("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8", enable_tile_q6k_n8 ? "1" : "0");
-        ScopedEnv e_solo("STRATA_METAL_DF2_A10_SOLO_HEAD", "1");
         ScopedEnv e_kv16("STRATA_POLY_DF2_KV_FP16", "1");
         ScopedEnv e_ab("STRATA_METAL_DF2_ATTN_BATCH", "1");
         p::metal_dense_a10_set_override(enable_dense_a10 ? 1 : 0);

@@ -755,12 +755,11 @@ int test_apple10_policy() {
     expect(p::metal_router_a10_select_sk(384) == 1, "n_embd=384 -> SK=1");
     expect(p::metal_router_a10_select_sk(128) == 1, "n_embd=128 -> SK=1");
 
-    p::metal_a10_batch_r32_set_override(1);
     expect(p::metal_router_a10_fits(30, 2048, 256, 4), "BF16 2048x256 M=4 must fit");
     expect(p::metal_router_a10_fits(0, 4096, 512, 16), "F32 4096x512 M=16 must fit");
-    expect(p::metal_router_a10_fits(30, 2048, 256, 20), "BF16 2048x256 M=20 must fit under A10_BATCH_R32");
-    expect(p::metal_router_a10_fits(30, 2048, 256, 24), "BF16 2048x256 M=24 must fit under A10_BATCH_R32");
-    expect(p::metal_router_a10_fits(0, 4096, 512, 32), "F32 4096x512 M=32 must fit under A10_BATCH_R32");
+    expect(p::metal_router_a10_fits(30, 2048, 256, 20), "BF16 2048x256 M=20 must fit");
+    expect(p::metal_router_a10_fits(30, 2048, 256, 24), "BF16 2048x256 M=24 must fit");
+    expect(p::metal_router_a10_fits(0, 4096, 512, 32), "F32 4096x512 M=32 must fit");
     expect(p::metal_router_a10_fits(30, 128, 1, 8), "BF16 128x1 M=8 must fit");
     // Default-OFF (mode 0) + STRATA_METAL_A10_SMALL_N mode 0/1/2/3 eligibility checks.
     p::metal_a10_small_n_set_override(0);
@@ -788,13 +787,6 @@ int test_apple10_policy() {
     expect(!p::metal_router_a10_fits(30, 2048, 513, 8), "n_expert=513 must be rejected");
     expect(!p::metal_router_a10_fits(30, 2048, 0, 8), "n_expert=0 must be rejected");
     expect(!p::metal_router_a10_fits(30, 192, 256, 8), "n_embd%128!=0 must be rejected");
-
-    // A10_BATCH_R32=0 rollback reverts router_shgate cap to M<=16.
-    p::metal_a10_batch_r32_set_override(0);
-    expect(p::metal_router_a10_fits(30, 2048, 256, 16), "A10_BATCH_R32=0: M=16 must still fit");
-    expect(!p::metal_router_a10_fits(30, 2048, 256, 17), "A10_BATCH_R32=0: M=17 must be rejected");
-    expect(!p::metal_router_a10_fits(30, 2048, 256, 32), "A10_BATCH_R32=0: M=32 must be rejected");
-    p::metal_a10_batch_r32_set_override(-1);
 
     expect(p::metal_router_a10_route_group_fits(256, 8, 32, 0, true, false, false), "e=256 k=8 r=32 must fit");
     expect(p::metal_router_a10_route_group_fits(64, 4, 1, 0, true, false, false), "e=64 k=4 r=1 must fit");
@@ -1516,7 +1508,7 @@ int test_apple10_splitk_stress_1000(g::Stream s) {
             }
         }
 
-        const size_t n_cnt = p::metal_a10_batch_r32_enabled() ? 64u : 32u;
+        constexpr size_t n_cnt = 64u;
         uint32_t counters[64]{};
         if (!md::router_a10_read_tile_arrive(counters, n_cnt)) {
             std::printf("FAIL splitk_stress_1000(rows=%d): unable to read tile_arrive counters\n", kRows);
@@ -1757,13 +1749,10 @@ int main() {
         p::metal_router_a10_v3_set_override(0);
         p::warm_router_a10_pipelines();
         p::metal_router_a10_v3_set_override(-1);
-        const size_t want_router_scratch = p::metal_a10_batch_r32_enabled()
-            ? (256ULL * 1024ULL + 8ULL * 1024ULL)
-            : (128ULL * 1024ULL + 4ULL * 1024ULL);
+        constexpr size_t want_router_scratch = 256ULL * 1024ULL + 8ULL * 1024ULL;
         if (md::router_a10_scratch_allocated_bytes() != want_router_scratch) {
-            std::printf("FAIL Apple10 router scratch size: got %zu B, expected %zu B (batch_r32=%d)\n",
-                        md::router_a10_scratch_allocated_bytes(), want_router_scratch,
-                        int(p::metal_a10_batch_r32_enabled()));
+            std::printf("FAIL Apple10 router scratch size: got %zu B, expected %zu B\n",
+                        md::router_a10_scratch_allocated_bytes(), want_router_scratch);
             ++bad;
         }
         bad += check_compile_all_pipelines();

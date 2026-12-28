@@ -1,5 +1,5 @@
 // metal/src/poly/gr_a10_b32.metal - Apple10 Metal 4 atomic-free Split-K=8 TM=32 Gated Residual
-// (TileQ8_0_K8, rows in [17, 64] by default or [17, 256] with STRATA_METAL_GR_A10_B32_R256=1):
+// (TileQ8_0_K8, rows in [17, 64] by default or [17, 127] with STRATA_METAL_GR_A10_B32_R127=1):
 //   - poly_a10_gr_b32_norm_write_h_{a0,a1}: single-pass register-resident RMSNorm (+optional in-place
 //     residual apply) -> FP16 xn_h
 //   - poly_a10_gr_b32_down_sk8_k8: atomic-free Split-K=8 TM=32 (acc0+acc1 sharing one rw load)
@@ -640,9 +640,9 @@ kernel void poly_a10_gr_b32_down_sk8_devlo_k8(constant GrB32DownSk8DevloArgs& a 
                                               uint3 tg [[threadgroup_position_in_grid]],
                                               ushort sg [[simdgroup_index_in_threadgroup]],
                                               ushort lane [[thread_index_in_simdgroup]]) {
-    // Host guarantees m_tiles = ceil(rows/32) <= 2 for 64-row scratch (tile_id < 34) and <= 8 for
-    // R256 scratch (tile_id < 136).
-    if (tg.x >= 17u || tg.z >= 8u || a.rows < 1 || a.rows > 256 ||
+    // Host guarantees m_tiles = ceil(rows/32) <= 2 for 64-row scratch (tile_id < 34) and <= 4 for
+    // R127 scratch (tile_id < 68).
+    if (tg.x >= 17u || tg.z >= 4u || a.rows < 1 || a.rows > 127 ||
         a.hc != 4 || a.hc_lr != 256 || a.hc_dim <= 0 || (a.hc_dim % 2048) != 0) {
         return;
     }

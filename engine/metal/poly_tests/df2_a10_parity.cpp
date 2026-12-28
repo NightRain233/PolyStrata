@@ -3,7 +3,7 @@
 //   - STRATA_METAL_DF2_CONV_VEC (vectorized conv_rms_quant for BOTH FP16/F32 and Q8_0!)
 //   - STRATA_POLY_DF2_KV_FP16 (FP16 KV rings in single-slot + multi-slot + copy_slot_ring + chain)
 //   - Direct FP16 producers (df2_f32_to_half, rms_quant, conv_quant, conv_rms_quant, swiglu_quant, attn_merge)
-//   - STRATA_METAL_DF2_A10 / STRATA_METAL_DF2_SPLITK / STRATA_METAL_DF2_Q8_V2 (policy/zero-VRAM on non-Apple10;
+//   - STRATA_METAL_DF2_A10 / STRATA_METAL_DF2_Q8_V2 (policy/zero-VRAM on non-Apple10;
 //     live Metal 4 COOP_K4 GEMM + Split-K + v2 M=17..32 + ICB Graph + synthetic E2E on Apple10)
 //   - Q4_0 fast-path regression check alongside DF2_CONV_VEC & DF2_KV_FP16
 #include "test_utils.hpp"
@@ -97,7 +97,6 @@ int compare_rel(const std::vector<float>& got, const std::vector<float>& ref,
 struct ResetOverrides {
     ~ResetOverrides() {
         md::df2_a10_set_override(-1);
-        md::df2_splitk_set_override(-1);
         md::df2_q8_v2_set_override(-1);
         md::df2_conv_vec_set_override(-1);
         md::df2_kv_fp16_set_override(-1);
@@ -125,9 +124,6 @@ int test_policy_and_zero_vram(bool is_a10) {
     const bool a10_opt = is_a10 && g::metal::optimize();
     if (!std::getenv("STRATA_METAL_DF2_A10")) {
         expect(md::df2_a10_enabled() == (a10_opt && td.df2_a10), "DF2_A10 default must match tier default");
-        if (!md::df2_a10_enabled()) {
-            expect(!md::df2_splitk_enabled(), "DF2_SPLITK must be inactive when DF2_A10=0");
-        }
     }
     if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) {
         const int want_v2 = (md::df2_a10_enabled() && td.df2_q8_v2) ? 1 : 0;
@@ -146,7 +142,6 @@ int test_policy_and_zero_vram(bool is_a10) {
     md::set_metal_autotune_override_for_test(0);
     if (!std::getenv("STRATA_METAL_DF2_A10")) {
         expect(!md::df2_a10_enabled(), "DF2_A10 autotune=0 must roll back to OFF");
-        expect(!md::df2_splitk_enabled(), "DF2_SPLITK must be inactive under autotune=0");
     }
     if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) expect(md::df2_q8_v2_mode() == 0, "DF2_Q8_V2 autotune=0 OFF");
     if (!std::getenv("STRATA_METAL_DF2_CONV_VEC")) expect(!md::df2_conv_vec_enabled(), "DF2_CONV_VEC autotune=0 OFF");
@@ -218,29 +213,25 @@ int test_policy_and_zero_vram(bool is_a10) {
     md::df2_kv_fp16_set_override(0);
     expect(!md::df2_kv_fp16_enabled(), "DF2_KV_FP16 override=0 must disable");
 
-    // Pick-label checks (Split-K rollback)
-    md::df2_splitk_set_override(1);
+    // Pick-label checks
     expect(std::strcmp(md::df2_a10_pick_label(8192, 2048), "16_k4_s4") == 0, "pick_label 8192x2048 sk=4");
     expect(std::strcmp(md::df2_a10_pick_label(2048, 2048), "16_k8_s2") == 0, "pick_label 2048x2048 sk=2");
-    md::df2_splitk_set_override(0);
-    expect(std::strcmp(md::df2_a10_pick_label(8192, 2048), "16_k8") == 0, "pick_label splitk=0 -> 16_k8");
+    expect(std::strcmp(md::df2_a10_pick_label(1024, 2048), "16_k8") == 0, "pick_label 1024x2048 -> 16_k8");
     p::metal_df2_batch_m32_nosk_set_override(0);
-    expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "none") == 0,
-           "v2 pick_label splitk=0 m32_nosk=0 2048x2048 -> none");
+    expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8_s2") == 0,
+           "v2 pick_label m32_nosk=0 2048x2048 -> pad_m32_16_k8_s2");
     p::metal_df2_batch_m32_nosk_set_override(-1);
     if (is_a10 && p::metal_df2_batch_m32_nosk_enabled()) {
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8") == 0,
-               "v2 pick_label splitk=0 m32_nosk=on 2048x2048 -> pad_m32_16_k8");
+               "v2 pick_label m32_nosk=on 2048x2048 -> pad_m32_16_k8");
     }
     expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 12288, 24), "pad_m32_32_k4") == 0,
            "v2 pick_label 2048x12288 -> pad_m32_32_k4");
-    md::df2_splitk_set_override(-1);
 
     if (!is_a10) {
         md::df2_a10_set_override(1);
         md::df2_q8_v2_set_override(1);
         expect(!md::df2_a10_enabled(), "non-Apple10: DF2_A10 must remain OFF even with override=1");
-        expect(!md::df2_splitk_enabled(), "non-Apple10: DF2_SPLITK must remain OFF");
         expect(md::df2_q8_v2_mode() == 0, "non-Apple10: DF2_Q8_V2 must remain OFF");
         expect(md::df2_a10_scratch_allocated_bytes() == 0, "non-Apple10: Df2A10Scratch must remain 0 bytes");
     } else {
@@ -250,10 +241,6 @@ int test_policy_and_zero_vram(bool is_a10) {
         expect(md::df2_q8_v2_mode() == 0, "Apple10: DF2_A10=0 must disable Q8_V2");
         md::df2_a10_set_override(1);
         expect(md::df2_a10_enabled(), "Apple10: DF2_A10 override=1 must enable");
-        expect(md::df2_splitk_enabled(), "Apple10: DF2_SPLITK defaults ON inside DF2_A10=1");
-        md::df2_splitk_set_override(0);
-        expect(!md::df2_splitk_enabled(), "Apple10: DF2_SPLITK override=0 disables Split-K");
-        md::df2_splitk_set_override(1);
         expect(md::df2_q8_v2_mode() == 1, "Apple10: DF2_A10=1 + Q8_V2=1 must enable v2");
     }
 
@@ -908,7 +895,6 @@ int test_synthetic_drafter_e2e(std::mt19937& rng, bool is_a10) {
     // 4) Apple10 live E2E with DF2_A10=1 + DF2_Q8_V2=1 + DF2_CONV_VEC=1 (both KV_FP16=0 and KV_FP16=1)
     if (is_a10) {
         md::df2_a10_set_override(1);
-        md::df2_splitk_set_override(1);
         md::df2_q8_v2_set_override(1);
         md::df2_conv_vec_set_override(1);
         for (int kv16 = 0; kv16 < 2; ++kv16) {
@@ -957,7 +943,6 @@ int test_apple10_gemms(g::Stream s, std::mt19937& rng, bool is_a10) {
     int bad = 0;
     ResetOverrides guard;
     md::df2_a10_set_override(1);
-    md::df2_splitk_set_override(1);
     md::df2_q8_v2_set_override(1);
 
     if (!md::df2_a10_compile_all_pipelines() || !md::df2_a10_v2_compile_all_pipelines()) {
@@ -969,8 +954,7 @@ int test_apple10_gemms(g::Stream s, std::mt19937& rng, bool is_a10) {
     std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
 
     auto run_shape = [&](int n_in, const std::vector<int>& n_outs_vec, const std::vector<int>& ncols_list,
-                         int splitk_ov, const char* tag) {
-        md::df2_splitk_set_override(splitk_ov);
+                         const char* tag) {
         const int n_mats = int(n_outs_vec.size());
         const int nb = n_in >> 5;
         int n_outs[3]{};
@@ -1039,19 +1023,18 @@ int test_apple10_gemms(g::Stream s, std::mt19937& rng, bool is_a10) {
         }
     };
 
-    // Cover all auto-selected v1 + v2 shapes + Split-K rollback + non-TN-multiple tail masking
-    run_shape(2048, {512, 1024, 256},  {4, 8, 16, 17, 24, 32}, 1, "std_2k_sk");         // 16_k8_sk + pad_m32_16_k8_sk
-    run_shape(8192, {512, 1024, 256},  {4, 8, 16},             1, "k8192_sk4");         // 16_k4_sk (sk=4)
-    run_shape(2048, {4096, 4096, 2048},{4, 8, 16, 24, 32},     1, "rows10240_tn32");    // 32_k4 + pad_m32_32_k4 (TN=32 hoisted)
-    run_shape(2048, {512, 256},        {8, 24, 32},            1, "rows768_pad_gz2");   // 16_k8_sk + pad_16_k8_sk (gz=2)
-    run_shape(2048, {512, 1024, 256},  {8, 16},                0, "sk0_16k8");          // splitk=0 -> 16_k8
-    run_shape(2048, {2048, 2048},      {8, 16},                0, "sk0_16k4");          // splitk=0 -> 16_k4 (total_rows=4096)
-    run_shape(192,  {512, 256},        {8},                    0, "sk0_16k2");          // splitk=0 -> 16_k2 (n_in%128!=0)
-    run_shape(2048, {515, 259},        {8, 24},                1, "tail_mask_tn16");    // non-16-multiple tail masking
-    run_shape(2048, {5123, 5125},      {8, 24},                1, "tail_mask_tn32");    // non-32-multiple TN=32 tail masking
+    // Cover all auto-selected v1 + v2 shapes + non-TN-multiple tail masking
+    run_shape(2048, {512, 1024, 256},  {4, 8, 16, 17, 24, 32}, "std_2k_sk");         // 16_k8_sk + pad_m32_16_k8_sk
+    run_shape(8192, {512, 1024, 256},  {4, 8, 16},             "k8192_sk4");         // 16_k4_sk (sk=4)
+    run_shape(2048, {4096, 4096, 2048},{4, 8, 16, 24, 32},     "rows10240_tn32");    // 32_k4 + pad_m32_32_k4 (TN=32 hoisted)
+    run_shape(2048, {512, 256},        {8, 24, 32},            "rows768_pad_gz2");   // 16_k8_sk + pad_16_k8_sk (gz=2)
+    run_shape(1024, {512, 1024, 256},  {8, 16},                "16k8");              // n_in < 2048 -> 16_k8
+    run_shape(2048, {2048, 2048},      {8, 16},                "16k4");              // total_rows=4096 -> 16_k4
+    run_shape(192,  {512, 256},        {8},                    "16k2");              // n_in%128!=0 -> 16_k2
+    run_shape(2048, {515, 259},        {8, 24},                "tail_mask_tn16");    // non-16-multiple tail masking
+    run_shape(2048, {5123, 5125},      {8, 24},                "tail_mask_tn32");    // non-32-multiple TN=32 tail masking
 
     // Explicitly exercise df2_a10_q8_16_k2_sk (sk=2 & sk=4) + multi-stream concurrent Split-K isolation
-    md::df2_splitk_set_override(1);
     {
         const int n_in = 1024, nb = n_in >> 5, ncols = 8;
         const int n_outs[2] = {512, 256};

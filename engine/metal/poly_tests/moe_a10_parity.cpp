@@ -592,15 +592,14 @@ int test_apple10_policy() {
     g::metal::set_optimize(true);
     expect(p::metal_moe_a10_enabled(), "optimize=true must re-enable moe_a10");
 
-    // Valid Q4_K / Q5_K / Q6_K combinations (A10_BATCH_R32=1 allows M=4..32 with rr<=256)
-    p::metal_a10_batch_r32_set_override(1);
+    // Valid Q4_K / Q5_K / Q6_K combinations (M=4..32 with rr<=256)
     expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 4, 8), "Q4_K/Q6_K M=4 must fit");
     expect(p::metal_moe_a10_fits(13, 13, 2048, 512, 16, 8), "Q5_K/Q5_K M=16 must fit");
     expect(p::metal_moe_a10_fits(14, 12, 4096, 2048, 16, 8), "Q6_K/Q4_K 4096/2048 M=16 must fit");
     expect(p::metal_moe_a10_fits(12, 12, 256, 256, 4, 4), "min 256/256 n_used=4 must fit");
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 20, 8), "Q4_K/Q6_K M=20 must fit under A10_BATCH_R32");
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 24, 8), "Q4_K/Q6_K M=24 must fit under A10_BATCH_R32");
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "Q4_K/Q6_K M=32 (rr=256) must fit under A10_BATCH_R32");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 20, 8), "Q4_K/Q6_K M=20 must fit");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 24, 8), "Q4_K/Q6_K M=24 must fit");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "Q4_K/Q6_K M=32 (rr=256) must fit");
 
     // Default-OFF (mode 0) + STRATA_METAL_A10_SMALL_N mode 0/1/2/3 eligibility checks.
     p::metal_a10_small_n_set_override(0);
@@ -699,13 +698,6 @@ int test_apple10_policy() {
     expect(!p::metal_moe_a10_fits(12, 14, 2048, 4096, 16, 8), "mid_h > 512 KiB must be rejected");
     expect(!p::metal_moe_a10_fits(12, 14, 256, 256, 16, 17), "rr > 256 must be rejected");
     expect(p::metal_moe_a10_fits(12, 14, 4096, 512, 16, 16), "direct read must not require x_grp_h");
-
-    // A10_BATCH_R32=0 rollback must revert max decode rows to Checkpoint #4 (<=16).
-    p::metal_a10_batch_r32_set_override(0);
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 16, 8), "A10_BATCH_R32=0: M=16 must still fit");
-    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 17, 8), "A10_BATCH_R32=0: M=17 must be rejected");
-    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "A10_BATCH_R32=0: M=32 must be rejected");
-    p::metal_a10_batch_r32_set_override(-1);
 
     p::metal_a10_small_n_set_override(-1);
     p::metal_dense_a10_set_override(-1);
@@ -1375,7 +1367,6 @@ int test_apple10_q3_moe_parity(g::Stream s) {
 
     p::metal_moe_a10_set_q3_override(1);
     p::metal_a10_small_n_set_override(3);
-    p::metal_a10_batch_r32_set_override(1);
 
     Buffer d_grp(k::kMmvqIdsGroupBytes);
     for (size_t fi = 0; fi < std::size(fmt_cases); ++fi) {
@@ -1783,7 +1774,6 @@ int test_apple10_q3_moe_parity(g::Stream s) {
         }
     }
 
-    p::metal_a10_batch_r32_set_override(-1);
     p::metal_a10_small_n_set_override(-1);
     p::metal_moe_a10_set_q3_override(-1);
 

@@ -939,12 +939,10 @@ int metal_stream_warmup_rounds() noexcept {
 
 #if defined(STRATA_GPU_METAL)
 // Metal multi-slot batched DFlash2 (step_multi) row budget cap (0 = uncapped; tier default 6 on apple9-m4-16g).
-// When `k_explicit` is true (STRATA_METAL_BATCH_DF2_K set), an unset env bypasses the implicit tier default.
-int metal_batch_df2_max_rows(bool k_explicit) noexcept {
+int metal_batch_df2_max_rows() noexcept {
     return strata::poly::resolve_metal_batch_df2_max_rows(
         std::getenv("STRATA_METAL_BATCH_DF2_MAX_ROWS"),
-        strata::poly::metal_detail::metal_tier_defaults_now().batch_df2_max_rows,
-        k_explicit);
+        strata::poly::metal_detail::metal_tier_defaults_now().batch_df2_max_rows);
 }
 #endif
 
@@ -2353,12 +2351,9 @@ struct Session {
                                              ? (float) engine.cached_experts() / (float) engine.total_experts()
                                              : 1.0f;
             // Online EMA latency tracker for 8-row window() vs 9..15-row RO burst_window() and Block 2 draft.
-            const bool solo_chain_tuned = engine.solo_df2_chain_tuned();
             double ema_win8_ms = all_cached_now ? 8.5 : 32.0;
 #if defined(STRATA_GPU_METAL)
-            // With opt-in STRATA_METAL_SOLO_DF2_CHAIN=1, M=9..15 RO burst starts closer to M=8 (~1.25x);
-            // default keeps conservative M=8 vs M=9..15 initialization.
-            double ema_burst15_ms = all_cached_now ? (solo_chain_tuned ? 10.5 : 15.0) : 42.0;
+            double ema_burst15_ms = all_cached_now ? 15.0 : 42.0;
 #else
             double ema_burst15_ms = all_cached_now ? 12.0 : 40.0;
 #endif
@@ -2368,7 +2363,7 @@ struct Session {
             double ema_chain_tps = 0.0;
             int chain_rounds = 0;
 #if defined(STRATA_GPU_METAL)
-            const float def_chain_thresh = all_cached_now ? (solo_chain_tuned ? 0.08f : 0.25f)
+            const float def_chain_thresh = all_cached_now ? 0.25f
                                                           : (cache_frac_now >= 0.35f ? 0.15f : 0.25f);
 #else
             const float def_chain_thresh = all_cached_now ? 0.05f : (cache_frac_now >= 0.35f ? 0.10f : 0.20f);
@@ -3112,8 +3107,8 @@ struct Session {
                             }
                             const float avg_p = sum_p / (float) n_blk1;
 #if defined(STRATA_GPU_METAL)
-                            const float metal_avg_p_min = solo_chain_tuned ? 0.80f : 0.88f;
-                            const float metal_last_p_min = solo_chain_tuned ? 0.65f : 0.75f;
+                            const float metal_avg_p_min = 0.88f;
+                            const float metal_last_p_min = 0.75f;
                             const bool conf_ok =
                                 (prod_p >= chain_prod_thresh) ||
                                 (!all_cached_now && cache_frac_now >= 0.35f && avg_p >= 0.78f && dp[n_blk1 - 1] >= 0.55f) ||
@@ -3143,10 +3138,7 @@ struct Session {
                                     int best_m = most;
                                     double best_rate = e_acc / std::max(0.5, ema_win8_ms);
                                     const int max_m = 1 + n_blk1 + avail2;
-                                    const double burst_delta_ms =
-                                        (chain_rounds == 0 && solo_chain_tuned && all_cached_now)
-                                            ? std::max(0.5, 0.25 * ema_win8_ms)
-                                            : std::max(0.5, ema_burst15_ms - ema_win8_ms);
+                                    const double burst_delta_ms = std::max(0.5, ema_burst15_ms - ema_win8_ms);
                                     for (int j = 0; j < avail2; ++j) {
                                         const int m_cand = most + 1 + j;
                                         p_reach *= std::clamp((double) dp2[j] * ema_blk2_cal, 0.0, 0.995);
@@ -3226,9 +3218,7 @@ struct Session {
                                 const double frac = std::max(0.2, (double) (bt - most) / 7.0);
                                 const double implied15 = ema_win8_ms + (rms - ema_win8_ms) / frac;
                                 if (implied15 > 0.5 && implied15 < 500.0) {
-                                    ema_burst15_ms = (chain_rounds == 0 && solo_chain_tuned)
-                                                         ? implied15
-                                                         : (0.85 * ema_burst15_ms + 0.15 * implied15);
+                                    ema_burst15_ms = 0.85 * ema_burst15_ms + 0.15 * implied15;
                                 }
                                 if (did_chain) {
                                     const double round_tps = (double) (right + 1) * 1000.0 / std::max(0.5, rms);
@@ -6383,21 +6373,17 @@ int serve(Session& ss) {
         if (which.size() >= 2 && which.size() <= 8u &&
             engine.batch_df2_active() && !engine.steps_windows()) {
             const int c = (int) which.size();
-            static const int env_batch_df2_k = [] {
-                const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
-                return (v && *v) ? std::atoi(v) : -1;
-            }();
-            const int max_rows_budget = metal_batch_df2_max_rows(env_batch_df2_k >= 0);
+            const int max_rows_budget = metal_batch_df2_max_rows();
             static const bool batch_df2_conf_cut_on = [] {
                 const char* v = std::getenv("STRATA_POLY_BATCH_DF2_CONF_CUT");
                 return v && std::strcmp(v, "1") == 0;
             }();
             const int max_blk_k = std::max(0, engine.draft_block_cap() - 1);
             // Prefer native 1-layer --batch-mtp when active (keeps R <= 8 single-pass dense & LM head);
-            // fall back to multi-slot DFlash2 (R <= 16 ladder) when native MTP is absent/off or explicitly forced.
+            // fall back to multi-slot DFlash2 (R <= 16 ladder) when native MTP is absent/off.
             const int default_k = guessing ? 0 : ((c == 2) ? 3 : (c <= 5) ? 2 : 1);
             const int k_batch = strata::poly::compute_metal_batch_df2_k(
-                c, env_batch_df2_k, default_k, engine.step_multi_max_rows(), max_rows_budget, max_blk_k,
+                c, default_k, engine.step_multi_max_rows(), max_rows_budget, max_blk_k,
                 strata::poly::DFlash2Drafter::kMaxDrafts);
             if (k_batch >= 1) {
                 constexpr int kStride = strata::poly::DFlash2Drafter::kMaxDrafts;
@@ -7292,15 +7278,8 @@ int serve(Session& ss) {
                 const int blk_cap = std::clamp(engine.draft_block_cap(), 2, strata::poly::DFlash2Drafter::kMaxRows);
                 const int max_d = blk_cap - 1;
                 batch_max_d = max_d;
-#if defined(STRATA_GPU_METAL)
-                static const int step_r256_low_c_cap =
-                    strata::poly::parse_step_r256_low_c_cap_env(std::getenv("STRATA_POLY_STEP_R256_LOW_C_CAP"));
-#else
-                constexpr int step_r256_low_c_cap = 64;
-#endif
                 const int r_cap = strata::poly::metal_step_r256_effective_r_cap(
-                    engine.metal_step_r256_enabled(), (int) n_act, engine.step_windows_max_rows(),
-                    step_r256_low_c_cap);
+                    engine.metal_step_r256_enabled(), (int) n_act, engine.step_windows_max_rows());
 
                 draft_seqs.clear();
                 draft_feed.clear();

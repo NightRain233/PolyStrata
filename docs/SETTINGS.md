@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (568)
+## Switches you can turn on (565)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -192,7 +192,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_ARCHIVE_DIR` | text | Mac | - |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_BASINKV_QSA_PREFILL` | on / off | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_BATCH_DF2_K` | number | Mac | - |
 | `STRATA_METAL_BATCH_IDX_SEQS` | on / off | Mac | - |
 | `STRATA_METAL_BATCH_MTP_K` | text | Mac | - |
 | `STRATA_METAL_BATCH_MTP_MIN_PROB` | text | Mac | - |
@@ -215,7 +214,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_DF2_HEAD_TILE_Q6K_N8` | text | Mac | - |
 | `STRATA_METAL_DF2_MMA` | on / off | Mac | - |
 | `STRATA_METAL_DF2_Q8_V2` | text | Mac | - |
-| `STRATA_METAL_DF2_ZERO_BLIT` | on / off | Mac | - |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
 | `STRATA_METAL_FAST_LOAD` | on / off | Mac | - |
 | `STRATA_METAL_FAST_MATH` | text | Mac | - |
@@ -280,7 +278,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_SKIP_UNUSED_MMQ` | on / off | Mac | - |
 | `STRATA_METAL_SLAB_MIB` | number | Mac | - |
 | `STRATA_METAL_SME_LONG` | text | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_SOLO_DF2_CHAIN` | on / off | Mac | - |
 | `STRATA_METAL_STAGERS` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_SORT` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STEP_PARALLEL_WAVE` | text | Mac | - |
@@ -586,7 +583,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (305)
+## Switches that go back to earlier behaviour (304)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -653,7 +650,6 @@ version made it the default.
 | `STRATA_METAL_DENSE_I8_XCACHE` | text | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DF2_FUSE_NEXT` | on / off | Mac | - | - |
 | `STRATA_METAL_DF2_Q4_FAST` | on / off | Mac | - | - |
-| `STRATA_METAL_DF2_SPLITK` | text | Mac | - | - |
 | `STRATA_METAL_DQ_CACHE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DQ_CACHE_I8` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DQ_STORE_RELEASE` | text | Mac | - | - |

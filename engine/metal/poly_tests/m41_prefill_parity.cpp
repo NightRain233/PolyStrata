@@ -2,7 +2,6 @@
 // and Apple11 Metal 4.1 hardware MXFP4 & native FP8 NAX GEMM parity, Mmq::mul / mm_gemm_ex E2E,
 // Metal ICB Graph 3x replay, MTLBinaryArchive persistence, and optional --bench A-B-A harness.
 #include "test_utils.hpp"
-#include "../src/poly/gemm_swizzle.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/m41_prefill.hpp"
 #include "../src/poly/pipeline_cache.hpp"
@@ -1054,8 +1053,8 @@ void run_bench(g::Stream s) {
             {"q4k_2048_sq",   2048, 2048, 2048, 8},
             {"q4k_4096_sq",   4096, 4096, 4096, 3},
         };
-        std::printf("\n-- Part B: Q4_K E2E (I8_row_swiz vs STRATA_METAL_M41_FP8=1) --\n");
-        std::printf("%-16s | %9s %9s | %7s\n", "shape", "i8swiz_TF", "m41fp8_TF", "speedup");
+        std::printf("\n-- Part B: Q4_K E2E (I8_row vs STRATA_METAL_M41_FP8=1) --\n");
+        std::printf("%-16s | %9s %9s | %7s\n", "shape", "i8row_TF", "m41fp8_TF", "speedup");
 
         md::metal_m41_mxfp4_set_override(0);
         for (const auto& sh : shapes) {
@@ -1070,9 +1069,7 @@ void run_bench(g::Stream s) {
                 if (v == 0) {
                     md::metal_m41_fp8_set_override(0);
                     md::set_dense_i8_mode(2, false, 1, 256, 0);
-                    md::metal_gemm_swizzle_set_override(1);
                 } else {
-                    md::metal_gemm_swizzle_set_override(0);
                     md::set_dense_i8_mode(0);
                     md::metal_m41_fp8_set_override(1);
                 }
@@ -1101,7 +1098,6 @@ void run_bench(g::Stream s) {
 
     md::metal_m41_mxfp4_set_override(-1);
     md::metal_m41_fp8_set_override(-1);
-    md::metal_gemm_swizzle_set_override(-1);
     md::set_dense_i8_mode(-1);
     std::printf("Peak RSS: %.1f MiB\n", peak_rss_mib());
 }

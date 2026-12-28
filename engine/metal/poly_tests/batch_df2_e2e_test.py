@@ -11,7 +11,7 @@ single-stream --window 1 --no-draft baseline across:
   4) Prefill pause (M=1 engine.step() during seq0_busy) -> batch_df2 resume
   5) Default-OFF (unset) and explicit STRATA_POLY_BATCH_DF2=0 rollback
   6) 4-way shared-prefix BCO + batch DFlash2 warm taps + fused step(B=4) + toggles ON/OFF
-  7) Solo GEN chained DFlash2 (STRATA_METAL_SOLO_DF2_CHAIN=1/0) + dcut min_slope parity
+  7) Solo GEN chained DFlash2 (--batch 4 & --batch 0) + dcut min_slope parity
   8) Generic Metal 4-way Mini-Tree E2E (STRATA_POLY_BATCH_MINI_TREE=1, FP16, Q8_0 & NVFP4 KV)
   9) Uniform-QSA STRATA_METAL_KV_COW=1 positive hit (--kv q8_0 & --kv nvfp4 -> kv_cow_hit=1,
      including STRATA_METAL_BATCH_NVFP4=0 rollback) and fail-closed check (--kv fp16 -> kv_cow_hit=0)
@@ -173,7 +173,6 @@ def clean_env(overrides):
             "STRATA_POLY_FULL_GRAPH",
             "STRATA_METAL_DF2_FUSE_NEXT",
             "STRATA_METAL_COPY_SEQ_BATCH",
-            "STRATA_METAL_SOLO_DF2_CHAIN",
             "STRATA_METAL_BATCH_NVFP4",
             "STRATA_METAL_KV_COW",
             "STRATA_METAL_KV_COW_SFX_GROW",
@@ -760,7 +759,7 @@ def run_bco_df2_shared_prefix(
 
 
 def run_solo_gen_df2_chain(exe: str, model: str, df2_dir: str, prompt_ids, max_new: int, env_overrides, *, batch: int = 4, kv_flag: str = "--kv-whole"):
-    """Exercise solo GEN on bound_==0 under --batch 4 (or --batch 0) with STRATA_METAL_SOLO_DF2_CHAIN=1/0."""
+    """Exercise solo GEN on bound_==0 under --batch 4 (or --batch 0)."""
     proc, q, log = start_serve(
         exe,
         model,
@@ -1558,30 +1557,27 @@ def main() -> int:
                     f"BCO+DF2 [{cname}] mismatch slot {i}:\n  got : {got_bco[i]}\n  base: {want_bco_base[i]}"
                 )
 
-        # 7) Solo GEN chained DFlash2 (STRATA_METAL_SOLO_DF2_CHAIN=1 vs =0) on --batch 4 & --batch 0
+        # 7) Solo GEN chained DFlash2 on --batch 4 & --batch 0 + dcut min_slope parity
         solo_prompt = [((i * 29 + 11) % 240) + 1 for i in range(40)]
         solo_base = run_single_baseline(exe, model, solo_prompt, 32, max_ctx=256, prompt_batch=64, kv_flag=kv_flag)
         chain_offered = {}
-        for chain_v in ("1", "0"):
-            for bmode in (4, 0):
-                env_chain = {
-                    "STRATA_POLY_BATCH_DF2": "1",
-                    "STRATA_METAL_SOLO_DF2_CHAIN": chain_v,
-                    "STRATA_POLY_DCUT_FORCE_MAX": "1",
-                    "STRATA_POLY_CHAIN_THRESH": "0.0",
-                }
-                got_chain, offered = run_solo_gen_df2_chain(
-                    exe, model, df2_dir, solo_prompt, 32, env_chain, batch=bmode, kv_flag=kv_flag
-                )
-                assert got_chain == solo_base, (
-                    f"Solo DF2 chain={chain_v} batch={bmode} mismatch:\n  got : {got_chain}\n  base: {solo_base}"
-                )
-                chain_offered[(chain_v, bmode)] = offered
+        for bmode in (4, 0):
+            env_chain = {
+                "STRATA_POLY_BATCH_DF2": "1",
+                "STRATA_POLY_DCUT_FORCE_MAX": "1",
+                "STRATA_POLY_CHAIN_THRESH": "0.0",
+            }
+            got_chain, offered = run_solo_gen_df2_chain(
+                exe, model, df2_dir, solo_prompt, 32, env_chain, batch=bmode, kv_flag=kv_flag
+            )
+            assert got_chain == solo_base, (
+                f"Solo DF2 chain batch={bmode} mismatch:\n  got : {got_chain}\n  base: {solo_base}"
+            )
+            chain_offered[bmode] = offered
         assert all(v > 0 for v in chain_offered.values()), f"Expected drafts offered > 0: {chain_offered}"
         for slope in ("0.05", "0.16"):
             env_slope = {
                 "STRATA_POLY_BATCH_DF2": "1",
-                "STRATA_METAL_SOLO_DF2_CHAIN": "1",
                 "STRATA_POLY_DCUT_MIN_SLOPE": slope,
             }
             got_slope, _ = run_solo_gen_df2_chain(
@@ -1873,7 +1869,7 @@ def main() -> int:
     print(
         f"batch_df2_e2e_test ({kv_flag}): ALL PASSED (4x shared-prefix, staggered 1->4->reuse->1, "
         "prefill-pause M=1 -> batch_df2 resume, adaptive budget waterfill ON/OFF, BCO warm taps + "
-        "fused step(B=4) + PACK_QSA_PAR + COPY_SEQ_BATCH ON/OFF, SOLO_DF2_CHAIN ON/OFF, "
+        "fused step(B=4) + PACK_QSA_PAR + COPY_SEQ_BATCH ON/OFF, solo GEN DF2 + dcut min_slope, "
         "4-way generic Metal Mini-Tree FP16/Q8_0/NVFP4, uniform-QSA KV CoW Q8_0/NVFP4 hit & FP16 fail-closed, "
         "COMPACT_IDX_SAVE park/restore at pos%idx_block==0, PACK_QSA_PAR MPP FP32/CoW parity, "
         "cold 4-way shared-prefix BCO split ON/OFF + warm kv_cow_hit=1 + mid-Stage-1 STOP recovery, "

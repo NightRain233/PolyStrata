@@ -1,5 +1,4 @@
 // metal/src/poly/gr_a10.hpp - Apple10 Metal 4 Gated Residual (Q8_0 & TileQ8_0_K8):
-//   v1: single-pass RMSNorm+write->FP16, single-dispatch atomic Split-K down, 4-stream up.
 //   v3: single-dispatch K_SG=4 fast_math Split-K down (hoisted/pipelined Q8_0), 1-dispatch 8-SG
 //       8 KiB aliased-TGSM up (v3a), vectorized 1x-read MoE combine+GR write+part_ss, and
 //       512-TG 0-barrier apply_norm_h.
@@ -21,20 +20,6 @@ bool metal_gr_a10_enabled() noexcept;
 
 /// Test-only runtime override for STRATA_METAL_GR_A10 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_override(int v) noexcept;
-
-/// Apple10 GR v3 gate (requires metal_gr_a10_enabled(), STRATA_METAL_GR_A10_V3 != 0, AND v3 pipelines ready).
-/// Default ON when GR_A10=1 on Apple10; STRATA_METAL_GR_A10_V3=0 falls back cleanly to v1 kernels.
-bool metal_gr_a10_v3_enabled() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_GR_A10_V3 (-1 = env default, 0 = off, 1 = on).
-void metal_gr_a10_v3_set_override(int v) noexcept;
-
-/// Apple10 GR v3 norm-cache gate (requires metal_gr_a10_v3_enabled() AND STRATA_METAL_GR_A10_V3_NORM != 0).
-/// Enables vectorized 1x-read moe_combine_gr_write_ss + part_ss + 512-TG poly_a10_gr_apply_norm_h.
-bool metal_gr_a10_v3_norm_enabled() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_GR_A10_V3_NORM (-1 = env default, 0 = off, 1 = on).
-void metal_gr_a10_v3_norm_set_override(int v) noexcept;
 
 /// Apple10 GR v5 gate (opt-in, default OFF: requires metal_gr_a10_enabled(),
 /// STRATA_METAL_GR_A10_V5 != 0, AND v5 pipelines ready).
@@ -134,10 +119,10 @@ bool metal_gr_a10_moe_combine_gr_write_ss(float* r_io, const float* sh_fo, const
                                           float* tap_dst, int64_t tap_stride,
                                           int n_embd, int n_used, int hc, int rows, void* stream);
 
-/// Execute Apple10 GR fast path (v3/v5/SIMT-K8/SK-fuse/BF16-up when enabled & eligible, else v1).
+/// Execute Apple10 GR fast path (v5/SIMT-K8/SK-fuse/BF16-up when enabled & eligible, else v3).
 /// When out_xh_ptr != nullptr, writes direct FP16 out_xh into gr_a10's dedicated non-aliasing scratch
 /// buffer and stores its device pointer in *out_xh_ptr (eliminating downstream poly_a10_f32_to_half).
-/// When use_cached_part_ss == true (and !apply && v3_norm enabled), uses 512-TG poly_a10_gr_apply_norm_h
+/// When use_cached_part_ss == true (and !apply), uses 512-TG poly_a10_gr_apply_norm_h
 /// consuming GrA10Scratch::part_ss written by metal_gr_a10_moe_combine_gr_write_ss.
 /// When out_xq != nullptr, quantizes out_mixed to Q8_1 via native_quantize_q8_1 into out_xq.
 bool metal_gr_a10_read(int w_down_type, const void* w_down,

@@ -135,7 +135,6 @@ protected:
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
     bool can_draft_extend() const override;
-    bool solo_df2_chain_tuned() const override;
     int draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) override;
     bool is_dmtp_active() const override { return next_ ? next_->is_dmtp_active() : (dmtp_ != nullptr); }
 #if !defined(STRATA_GPU_METAL)
@@ -1414,7 +1413,6 @@ private:
     } df2_batch_early_{};
     static bool bco_df2_taps_enabled() noexcept;
     static int64_t bco_df2_tail_len() noexcept;
-    static bool metal_solo_df2_chain_enabled() noexcept;
     static bool pack_qsa_par_enabled() noexcept;
     static bool batch_df2_enabled() noexcept;
     static bool df2_batch_early_commit_enabled() noexcept;

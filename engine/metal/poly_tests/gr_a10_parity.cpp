@@ -1,14 +1,14 @@
 // metal/poly_tests/gr_a10_parity.cpp - Unit parity, Split-K coherence stress, and Metal ICB Graph
-// capture/replay for Apple10 Metal 4 Gated Residual (gr_a10 v1 & v3, Q8_0).
+// capture/replay for Apple10 Metal 4 Gated Residual (gr_a10 v3 & v5, Q8_0).
 //
 // Runs on all Macs:
-//  - On non-Apple10 (e.g. M4): verifies metal_gr_a10_enabled()/v3/v3_norm == false, 0 GPU bytes allocated,
+//  - On non-Apple10 (e.g. M4): verifies metal_gr_a10_enabled() == false, 0 GPU bytes allocated,
 //    live GPU parity for poly_a10_gr_norm_write_h_{a0,a1} AND poly_a10_moe_combine_gr_write_ss_{0,1} +
 //    poly_a10_gr_apply_norm_h vs reference (q4_moe_combine_gr_write + norm_write_h_a0),
-//    and compile-checks all v1 (fast_math=false) + v3 (fast_math=true) gr_a10.metal pipelines.
-//  - On Apple10: runs disabled zero-VRAM check, v1 & v3 policy/override/geometry guards, live norm &
-//    moe_combine_ss+apply_norm parity, full v1 parity/stress/ICB replay, full v3 parity
-//    (down_v3_fast + up_v3a + V3_NORM=1 across rows=1..32, SK=1/4/8, fused+sep w_inj, apply=0/1,
+//    and compile-checks all gr_a10.metal pipelines.
+//  - On Apple10: runs disabled zero-VRAM check, v3 & v5 policy/override/geometry guards, live norm &
+//    moe_combine_ss+apply_norm parity, full v3 parity/stress/ICB replay
+//    (down_v3_fast + up_v3a + cached norm across rows=1..32, SK=1/4/8, fused+sep w_inj, apply=0/1,
 //    out_xh, use_cached_part_ss=0/1, 0xFF poison), v3 Split-K stress (m16 & m32),
 //    v3 & moe_combine_ss->gr_v3 ICB Graph capture & 3x bitwise-identical replay.
 #include "test_utils.hpp"
@@ -51,8 +51,6 @@ struct PipelineCheck {
 constexpr PipelineCheck kAllPipelines[] = {
     {"poly_a10_gr_norm_write_h_a0", false},
     {"poly_a10_gr_norm_write_h_a1", false},
-    {"poly_a10_gr_down_q8_0", false},
-    {"poly_a10_gr_up_q8_0", false},
     {"poly_a10_gr_down_v3_fast_q8_0_m16", true},
     {"poly_a10_gr_down_v3_fast_q8_0_m32", true},
     {"poly_a10_gr_up_v3a_q8_0", true},
@@ -643,54 +641,46 @@ int test_apple10_policy(g::Stream s) {
     // Must allocate 0 scratch bytes when disabled (before enabling override).
     p::metal_dense_a10_set_override(0);
     p::metal_gr_a10_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
     p::metal_gr_a10_widem_set_override(-1);
     expect(!p::metal_gr_a10_enabled(), "dense_a10 override(0) must disable gr_a10");
-    expect(!p::metal_gr_a10_v3_enabled(), "dense_a10 override(0) must disable gr_a10_v3");
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "dense_a10 override(0) must disable gr_a10_v3_norm");
     expect(!p::metal_gr_a10_widem_enabled(), "dense_a10 override(0) must disable gr_a10_widem");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 8), "fits must be false when disabled");
     p::warm_gr_a10_pipelines();
     expect(md::gr_a10_scratch_allocated_bytes() == 0, "disabled warm_gr_a10_pipelines must allocate 0 bytes");
 
-    // Independent STRATA_METAL_GR_A10=0 ablation: disables gr_a10/v3/v3_norm/widem with 0 scratch while dense_a10 stays enabled.
+    // Independent STRATA_METAL_GR_A10=0 ablation: disables gr_a10/widem with 0 scratch while dense_a10 stays enabled.
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(0);
     p::metal_gr_a10_widem_set_override(1);
     expect(p::metal_dense_a10_enabled(), "dense_a10 must stay enabled when gr_a10 is disabled");
     expect(!p::metal_gr_a10_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10");
-    expect(!p::metal_gr_a10_v3_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_v3");
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_v3_norm");
     expect(!p::metal_gr_a10_widem_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_widem");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 8), "fits must be false when gr_a10=0");
     p::warm_gr_a10_pipelines();
     expect(md::gr_a10_scratch_allocated_bytes() == 0, "gr_a10=0 warm_gr_a10_pipelines must allocate 0 bytes");
     p::metal_gr_a10_widem_set_override(-1);
 
-    // Independent v3 & v3_norm switches
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(0);
     expect(p::metal_gr_a10_enabled(), "override(1) must enable gr_a10 on Apple10");
-    expect(!p::metal_gr_a10_v3_enabled(), "GR_A10_V3=0 must disable v3");
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "GR_A10_V3=0 must disable v3_norm");
     g::metal::set_optimize(false);
     expect(!p::metal_gr_a10_enabled(), "optimize=false must disable gr_a10");
-    expect(!p::metal_gr_a10_v3_enabled(), "optimize=false must disable gr_a10_v3");
     g::metal::set_optimize(true);
     expect(p::metal_gr_a10_enabled(), "optimize=true must re-enable gr_a10");
 
-    // v1 valid & rejected shapes (GR_A10_V3=0, V5=0, DOWN_INJ_SIMT_K8=0, WIDEM=0 so Apple10 >= 64 GiB tier defaults don't bypass v1 bounds)
+    // Valid & rejected shapes (rows 1..32)
     p::metal_gr_a10_set_v5_override(0);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
     p::metal_gr_a10_widem_set_override(0);
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 4), "v1 ne=2048 r=4 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 16), "v1 ne=2048 r=16 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, false, 8, 4096, 4, 256, 15), "v1 ne=4096 r=15 no_inj must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 1), "v3 ne=2048 r=1 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 4), "v3 ne=2048 r=4 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 16), "v3 ne=2048 r=16 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, false, 8, 4096, 4, 256, 15), "v3 ne=4096 r=15 no_inj must fit");
     expect(p::metal_gr_a10_fits(8, 8, reinterpret_cast<const void*>(0x100), true, 8, 384, 4, 256, 8),
-           "v1 sep Q8_0 inj ne=384 must fit");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 3), "v1 rows=3 must be rejected");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 17), "v1 rows=17 must be rejected");
+           "v3 sep Q8_0 inj ne=384 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 32), "v3 ne=2048 r=32 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 32, 24), "v3 hc_lr=32 w/ inj r=24 must fit");
+    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 0), "v3 rows=0 must be rejected");
+    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 33), "v3 rows=33 must be rejected");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 2, 256, 8), "hc=2 must be rejected");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 320, 8), "hc_lr=320 must be rejected");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 4128, 4, 256, 8), "n_embd=4128 must be rejected");
@@ -700,21 +690,6 @@ int test_apple10_policy(g::Stream s) {
     expect(!p::metal_gr_a10_fits(8, 12, reinterpret_cast<const void*>(0x100), true, 8, 2048, 4, 256, 8),
            "sep Q4_K inj must be rejected");
     p::metal_gr_a10_widem_set_override(-1);
-
-    // v3 valid & rejected shapes + V3_NORM switch
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
-    expect(p::metal_gr_a10_v3_enabled(), "GR_A10_V3=1 must enable v3");
-    expect(p::metal_gr_a10_v3_norm_enabled(), "GR_A10_V3_NORM=1 must enable v3_norm");
-    p::metal_gr_a10_v3_norm_set_override(0);
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "GR_A10_V3_NORM=0 must disable v3_norm");
-    p::metal_gr_a10_v3_norm_set_override(1);
-
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 1), "v3 ne=2048 r=1 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 32), "v3 ne=2048 r=32 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 32, 24), "v3 hc_lr=32 w/ inj r=24 must fit");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 0), "v3 rows=0 must be rejected");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 33), "v3 rows=33 must be rejected");
 
     // Partial apply & aliasing guards
     Buffer dummy(4096);
@@ -835,29 +810,6 @@ int test_apple10_policy(g::Stream s) {
     g::metal::set_optimize(true);
     p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
 
-    // V3=0, V5=1 with hc_dim % 256 != 0 (n_embd=96 -> hc_dim=384) must reject rows=1 and rows=24 (no v1 OOB)
-    p::metal_gr_a10_v3_set_override(0);
-    p::metal_gr_a10_set_v5_override(1);
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 96, 4, 256, 24),
-           "V3=0 V5=1 ne=96 (hc_dim=384) r=24 must not fit");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 96, 4, 256, 1),
-           "V3=0 V5=1 ne=96 (hc_dim=384) r=1 must not fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 256, 4, 256, 24),
-           "V3=0 V5=1 ne=256 (hc_dim=1024) r=24 must fit");
-    {
-        Buffer b_r(24 * 384 * sizeof(float)), b_wn(384 * sizeof(float));
-        Buffer b_mix(24 * 96 * sizeof(float)), b_inj(24 * 4 * sizeof(float));
-        expect(!p::metal_gr_a10_read(8, dummy.ptr, 0, nullptr, true, 8, dummy.ptr,
-                                     b_r.as(), nullptr, nullptr, b_wn.as(), b_mix.as(), b_inj.as(), nullptr,
-                                     96, 4, 256, 24, 1e-6f, s),
-               "V3=0 V5=1 ne=96 r=24 must return false (no v1 OOB)");
-        expect(!p::metal_gr_a10_read(8, dummy.ptr, 0, nullptr, true, 8, dummy.ptr,
-                                     b_r.as(), nullptr, nullptr, b_wn.as(), b_mix.as(), b_inj.as(), nullptr,
-                                     96, 4, 256, 1, 1e-6f, s),
-               "V3=0 V5=1 ne=96 r=1 must return false (no v1 fallback)");
-    }
-    p::metal_gr_a10_v3_set_override(1);
-
     // Misaligned Q8_0_K8 weight pointer must be rejected cleanly (never read unaligned uint4)
     {
         const uint8_t* unaligned_w = static_cast<const uint8_t*>(dummy.ptr) + 2;
@@ -872,11 +824,9 @@ int test_apple10_policy(g::Stream s) {
 
     p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     p::metal_gr_a10_set_override(-1);
     p::metal_dense_a10_set_override(-1);
-    if (bad == 0) std::printf("PASS Apple10 gr_a10 v1, v3, v5 & PAD_ARRIVE policy, disabled zero-VRAM, & eligibility checks\n");
+    if (bad == 0) std::printf("PASS Apple10 gr_a10 v3, v5 & PAD_ARRIVE policy, disabled zero-VRAM, & eligibility checks\n");
     return bad;
 }
 
@@ -1069,7 +1019,7 @@ int test_apple10_full_parity(g::Stream s) {
 }
 
 // 1000-iteration back-to-back Split-K (SK=8) coherence stress test without host sync between iterations.
-int test_apple10_splitk_stress(g::Stream s, bool use_v3, int rows) {
+int test_apple10_splitk_stress(g::Stream s, int rows) {
     constexpr int kIters = 1000;
     constexpr int kSeeds = 32;
     constexpr int n_embd = 2048;
@@ -1077,11 +1027,9 @@ int test_apple10_splitk_stress(g::Stream s, bool use_v3, int rows) {
     constexpr int hc_lr = 256;
     constexpr int hc_dim = hc * n_embd;
     constexpr float eps = 1e-6f;
-    const char* tag = use_v3 ? "v3" : "v1";
+    const char* tag = "v3";
 
-    p::metal_gr_a10_v3_set_override(use_v3 ? 1 : 0);
-
-    std::mt19937 rng(use_v3 ? (9002u + uint32_t(rows)) : 9001u);
+    std::mt19937 rng(9002u + uint32_t(rows));
     auto wd = make_q8_weight(hc_dim, hc_lr + hc, rng);
     auto wu = make_q8_weight(hc_lr, hc_dim, rng);
     auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
@@ -1312,12 +1260,12 @@ int test_apple10_graph_replay(g::Stream s) {
     g::graph_exec_destroy(ex);
     g::graph_destroy(gr);
     if (bad == 0) {
-        std::printf("PASS Apple10 ICB Graph capture & 3x replay (v1 3-step chain, bitwise identical to eager)\n");
+        std::printf("PASS Apple10 ICB Graph capture & 3x replay (v3 3-step chain, bitwise identical to eager)\n");
     }
     return bad;
 }
 
-// Apple10 full parity for v3 (poly_a10_gr_down_v3_fast_q8_0_{m16,m32} + poly_a10_gr_up_v3a_q8_0 + V3_NORM=1):
+// Apple10 full parity for v3 (poly_a10_gr_down_v3_fast_q8_0_{m16,m32} + poly_a10_gr_up_v3a_q8_0 + cached norm):
 // rows={1,4,8,12,15,16,24,32}, SK={1,4,8}, merged & separate w_inj, apply=0/1, out_xh, use_cached_part_ss=0/1, 0xFF poison.
 int test_apple10_v3_parity(g::Stream s) {
     struct Spec {
@@ -1353,9 +1301,6 @@ int test_apple10_v3_parity(g::Stream s) {
     // Exercise hc_lr=32 (1 Q8_0 block -> up_v3a ks=0 empty / ks=1 active) with and without inject across m16 & m32
     specs.push_back({"ne2048_lr32_inj_r8",  2048, 32,  8,  false, true,  false, true,  true,  false});
     specs.push_back({"ne2048_lr32_inj_r24", 2048, 32,  24, true,  true,  true,  true,  true,  false});
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
 
     constexpr float kRelTol = 3e-3f;
     const float eps = 1e-6f;
@@ -1506,8 +1451,6 @@ int test_apple10_v3_parity(g::Stream s) {
         }
     }
 
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 gr_a10 %s full parity: %zu/%zu cases (rows=1..32, SK=1/4/8, fused+sep, part_ss, out_xh), "
                     "worst rel_err mix=%.3e inj=%.3e xh=%.3e\n",
@@ -1525,9 +1468,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
     constexpr int n_used = 8;
     constexpr int rows = 24;  // exercises TWO_TILES=true (m32) + atomic Split-K + ICB hazard tracking
     constexpr float eps = 1e-6f;
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
 
     std::mt19937 rng(with_moe_ss ? 8889u : 8881u);
     auto wd0 = make_q8_weight(hc_dim, hc_lr + hc, rng);
@@ -1598,8 +1538,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
     ck(g::memset_async(d_mix_dir.ptr, 0xFF, m_elems * sizeof(float), s));
     if (!run_chain(d_r_dir, d_mix_dir, d_inja_dir, d_injf_dir, &xh_dir)) {
         std::printf("FAIL graph_replay (%s): eager chain failed\n", tag);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         return 1;
     }
     ck(g::stream_synchronize(s));
@@ -1617,8 +1555,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
     if (!cap_ok) {
         g::graph_destroy(gr);
         std::printf("FAIL graph_replay (%s): capture chain failed\n", tag);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         return 1;
     }
     g::GraphExec ex{};
@@ -1665,8 +1601,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
 
     g::graph_exec_destroy(ex);
     g::graph_destroy(gr);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 ICB Graph capture & 3x replay (%s, rows=%d, bitwise identical to eager, all 32 counters == 0)\n",
                     tag, rows);
@@ -1696,36 +1630,34 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
         bool use_cached_ss;
         bool force_v5_off_for_k8;
         bool mixed_k8;
-        bool force_v3_off_for_k8;
     };
 
     std::vector<Spec> specs;
     // Full Qwen4 geometry (hc_dim=8192, hc_lr=256 -> sk=8) across rows={1,4,5,8,12,16,24,31,32}
     for (int r : {1, 4, 5, 8, 12, 16, 24, 31, 32}) {
-        specs.push_back({"ne2048_a0_xh", 2048, 256, r, false, true, false, true, true,  false, false, false, false});
-        specs.push_back({"ne2048_a1_xh", 2048, 256, r, true,  true, false, true, true,  false, false, false, false});
-        specs.push_back({"ne2048_ss_xh", 2048, 256, r, false, true, false, true, true,  true,  false, false, false});
+        specs.push_back({"ne2048_a0_xh", 2048, 256, r, false, true, false, true, true,  false, false, false});
+        specs.push_back({"ne2048_a1_xh", 2048, 256, r, true,  true, false, true, true,  false, false, false});
+        specs.push_back({"ne2048_ss_xh", 2048, 256, r, false, true, false, true, true,  true,  false, false});
     }
     // Separate w_inj, no inject, null out_inj, null out_xh, part_ss
-    specs.push_back({"ne2048_sep_r8",      2048, 256, 8,  false, true,  true,  true,  true,  false, false, false, false});
-    specs.push_back({"ne2048_sep_a1_r24",  2048, 256, 24, true,  true,  true,  true,  true,  false, false, false, false});
-    specs.push_back({"ne2048_sep_ss_r31",  2048, 256, 31, false, true,  true,  true,  true,  true,  false, false, false});
-    specs.push_back({"ne2048_noinj_r12",   2048, 256, 12, false, false, false, false, false, false, false, false, false});
-    specs.push_back({"ne2048_noinj_r32",   2048, 256, 32, true,  false, false, false, true,  false, false, false, false});
-    specs.push_back({"ne2048_nullinj_r16", 2048, 256, 16, true,  true,  false, false, false, false, false, false, false});
-    specs.push_back({"ne2048_ss_r5",       2048, 256, 5,  false, true,  false, true,  true,  true,  false, false, false});
+    specs.push_back({"ne2048_sep_r8",      2048, 256, 8,  false, true,  true,  true,  true,  false, false, false});
+    specs.push_back({"ne2048_sep_a1_r24",  2048, 256, 24, true,  true,  true,  true,  true,  false, false, false});
+    specs.push_back({"ne2048_sep_ss_r31",  2048, 256, 31, false, true,  true,  true,  true,  true,  false, false});
+    specs.push_back({"ne2048_noinj_r12",   2048, 256, 12, false, false, false, false, false, false, false, false});
+    specs.push_back({"ne2048_noinj_r32",   2048, 256, 32, true,  false, false, false, true,  false, false, false});
+    specs.push_back({"ne2048_nullinj_r16", 2048, 256, 16, true,  true,  false, false, false, false, false, false});
+    specs.push_back({"ne2048_ss_r5",       2048, 256, 5,  false, true,  false, true,  true,  true,  false, false});
     // Smaller shape (hc_dim=1024 -> sk=4) and sk=1 shape (hc_dim=512 -> sk=1)
-    specs.push_back({"ne256_sk4_a0_r8",      256, 256, 8,  false, true,  false, true,  true,  false, false, false, false});
-    specs.push_back({"ne256_sk4_a1_r24",     256, 256, 24, true,  true,  true,  true,  true,  false, false, false, false});
-    specs.push_back({"ne256_sk4_noinj_r31",  256, 256, 31, false, false, false, false, false, true,  false, false, false});
-    specs.push_back({"ne128_sk1_a1_r16",     128, 256, 16, true,  true,  false, true,  true,  false, false, false, false});
-    specs.push_back({"ne128_sk1_sep_r32",    128, 256, 32, false, true,  true,  true,  true,  false, false, false, false});
-    // Auto-detect TileQ8_0_K8 when STRATA_METAL_GR_A10_V5=0 (all-K8, mixed raw/K8, AND V3=0 && V5=0 at rows=1 & 24!)
-    specs.push_back({"ne2048_autok8_v5off_r8",        2048, 256, 8,  false, true, false, true, true, false, true, false, false});
-    specs.push_back({"ne2048_autok8_v5off_r24",       2048, 256, 24, true,  true, true,  true, true, false, true, false, false});
-    specs.push_back({"ne2048_mixedk8_v5off_r16",      2048, 256, 16, false, true, true,  true, true, false, true, true,  false});
-    specs.push_back({"ne2048_autok8_v3off_v5off_r1",  2048, 256, 1,  false, true, false, true, true, false, true, false, true});
-    specs.push_back({"ne2048_autok8_v3off_v5off_r24", 2048, 256, 24, true,  true, true,  true, true, false, true, false, true});
+    specs.push_back({"ne256_sk4_a0_r8",      256, 256, 8,  false, true,  false, true,  true,  false, false, false});
+    specs.push_back({"ne256_sk4_a1_r24",     256, 256, 24, true,  true,  true,  true,  true,  false, false, false});
+    specs.push_back({"ne256_sk4_noinj_r31",  256, 256, 31, false, false, false, false, false, true,  false, false});
+    specs.push_back({"ne128_sk1_a1_r16",     128, 256, 16, true,  true,  false, true,  true,  false, false, false});
+    specs.push_back({"ne128_sk1_sep_r32",    128, 256, 32, false, true,  true,  true,  true,  false, false, false});
+    // Auto-detect TileQ8_0_K8 when STRATA_METAL_GR_A10_V5=0 (all-K8 and mixed raw/K8)
+    specs.push_back({"ne2048_autok8_v5off_r1",   2048, 256, 1,  false, true, false, true, true, false, true, false});
+    specs.push_back({"ne2048_autok8_v5off_r8",   2048, 256, 8,  false, true, false, true, true, false, true, false});
+    specs.push_back({"ne2048_autok8_v5off_r24",  2048, 256, 24, true,  true, true,  true, true, false, true, false});
+    specs.push_back({"ne2048_mixedk8_v5off_r16", 2048, 256, 16, false, true, true,  true, true, false, true, true});
 
     constexpr float kRelTol = 3e-3f;
     constexpr float kV3MaxAbsTol = 1e-3f;
@@ -1739,9 +1671,6 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
     float worst_k8_vs_raw = 0.0f;
     float worst_mix_rel = 0.0f;
     float worst_inj_rel = 0.0f;
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
 
     std::mt19937 rng(50505u);
     for (const auto& sp : specs) {
@@ -1818,10 +1747,9 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
             d_mw.put(moe_w.data(), moe_w.size() * sizeof(float));
         }
 
-        auto run_one = [&](bool use_v3, bool use_v5, bool use_k8,
+        auto run_one = [&](bool use_v5, bool use_k8,
                            std::vector<float>& out_r, std::vector<float>& out_mix,
                            std::vector<float>& out_inj, std::vector<uint16_t>& out_xh_u16) -> bool {
-            p::metal_gr_a10_v3_set_override(use_v3 ? 1 : 0);
             p::metal_gr_a10_set_v5_override(use_v5 ? 1 : 0);
 
             ScopedPlanarPackReg reg_d, reg_u, reg_i;
@@ -1887,7 +1815,7 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
 
         std::vector<float> r_v3, mix_v3, inj_v3;
         std::vector<uint16_t> xh_v3;
-        if (!run_one(/*use_v3=*/true, /*use_v5=*/false, /*use_k8=*/false, r_v3, mix_v3, inj_v3, xh_v3)) {
+        if (!run_one(/*use_v5=*/false, /*use_k8=*/false, r_v3, mix_v3, inj_v3, xh_v3)) {
             std::printf("FAIL v5_parity %s r=%d: v3 baseline returned false\n", sp.tag, sp.rows);
             ++bad;
             continue;
@@ -1895,7 +1823,7 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
 
         std::vector<float> r_v5r, mix_v5r, inj_v5r;
         std::vector<uint16_t> xh_v5r;
-        if (!run_one(/*use_v3=*/true, /*use_v5=*/true, /*use_k8=*/false, r_v5r, mix_v5r, inj_v5r, xh_v5r)) {
+        if (!run_one(/*use_v5=*/true, /*use_k8=*/false, r_v5r, mix_v5r, inj_v5r, xh_v5r)) {
             std::printf("FAIL v5_parity %s r=%d: v5 raw returned false\n", sp.tag, sp.rows);
             ++bad;
             continue;
@@ -1903,10 +1831,10 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
 
         std::vector<float> r_v5k, mix_v5k, inj_v5k;
         std::vector<uint16_t> xh_v5k;
-        if (!run_one(/*use_v3=*/!sp.force_v3_off_for_k8, /*use_v5=*/!sp.force_v5_off_for_k8, /*use_k8=*/true,
+        if (!run_one(/*use_v5=*/!sp.force_v5_off_for_k8, /*use_k8=*/true,
                      r_v5k, mix_v5k, inj_v5k, xh_v5k)) {
-            std::printf("FAIL v5_parity %s r=%d: v5 K8 (v3_off=%d v5_off=%d) returned false\n",
-                        sp.tag, sp.rows, int(sp.force_v3_off_for_k8), int(sp.force_v5_off_for_k8));
+            std::printf("FAIL v5_parity %s r=%d: v5 K8 (v5_off=%d) returned false\n",
+                        sp.tag, sp.rows, int(sp.force_v5_off_for_k8));
             ++bad;
             continue;
         }
@@ -1976,8 +1904,6 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 gr_a10 v5 full parity (pad_arrive=%d, %d x2 raw+K8 cases, rows=1..32, sk=1/4/8, auto-K8, part_ss, out_xh): "
                     "worst mix_vs_v3=%.3e k8_vs_raw=%.3e mix_rel=%.3e inj_rel=%.3e\n",
@@ -1997,7 +1923,6 @@ int test_apple10_v5_splitk_stress(g::Stream s, bool use_k8, int rows, int pad_ar
     constexpr float eps = 1e-6f;
     const char* fmt_lbl = use_k8 ? "Q8_0_K8" : "raw_Q8_0";
 
-    p::metal_gr_a10_v3_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_v5_gz2_override(0);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
@@ -2110,7 +2035,6 @@ int test_apple10_v5_splitk_stress(g::Stream s, bool use_k8, int rows, int pad_ar
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     return bad;
 }
 
@@ -2125,8 +2049,6 @@ int test_apple10_v5_graph_replay(g::Stream s, bool use_k8, bool with_moe_ss, int
     constexpr float eps = 1e-6f;
     const char* fmt_lbl = use_k8 ? "Q8_0_K8" : "raw_Q8_0";
 
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_v5_gz2_override(0);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
@@ -2301,8 +2223,6 @@ int test_apple10_v5_graph_replay(g::Stream s, bool use_k8, bool with_moe_ss, int
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 ICB Graph capture & 3x replay (v5 %s, ss=%d, pad=%d, rows=%d, bitwise identical, counters==0)\n",
                     fmt_lbl, int(with_moe_ss), pad_arrive, rows);
@@ -2311,8 +2231,6 @@ int test_apple10_v5_graph_replay(g::Stream s, bool use_k8, bool with_moe_ss, int
 }
 
 int test_apple10_v5_gz2_parity(g::Stream s, int pad_arrive) {
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_v5_gz2_override(1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
@@ -2637,8 +2555,6 @@ int test_apple10_v5_gz2_parity(g::Stream s, int pad_arrive) {
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 gr_a10 v5_gz2 parity (pad_arrive=%d, %d cases, raw+K8, out_xh, hc_lr=32, sep_inj, 16-iter stress, ICB 3x, down_arrive all 0)\n",
                     pad_arrive, checks);
@@ -2999,7 +2915,6 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
         } sk_fuse_guard;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
-        p::metal_gr_a10_v3_set_override(1);
         p::metal_gr_a10_set_v5_override(0);
         p::metal_gr_a10_set_down_inj_simt_k8_override(0);
         p::warm_gr_a10_pipelines();
@@ -3134,10 +3049,9 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
             ++bad;
         }
 
-        // M2 contract check: V3=0, V5=0, SIMT_K8=1 with RAW Q8_0 weights (unregistered, e.g. --dense-requant)
+        // M2 contract check: V5=0, SIMT_K8=1 with RAW Q8_0 weights (unregistered, e.g. --dense-requant)
         // must agree between metal_gr_a10_fits() and metal_gr_a10_read() for rows=2 and rows=24 (v5 fallback).
         {
-            p::metal_gr_a10_v3_set_override(0);
             p::metal_gr_a10_set_v5_override(0);
             p::metal_gr_a10_set_down_inj_simt_k8_override(1);
             Buffer d_wd_raw(wd.raw.size()), d_wu_raw(wu.raw.size());
@@ -3188,7 +3102,6 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
         }
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     }
@@ -3677,7 +3590,6 @@ int test_widem_parity(g::Stream s, bool is_a10) {
         } sk_fuse_guard;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
-        p::metal_gr_a10_v3_set_override(1);
         p::metal_gr_a10_set_v5_override(0);
         p::metal_gr_a10_set_down_inj_simt_k8_override(1);
         p::metal_gr_a10_widem_set_override(0);
@@ -3952,7 +3864,6 @@ int test_widem_parity(g::Stream s, bool is_a10) {
         p::metal_gr_a10_widem_set_override(-1);
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     }
@@ -3974,7 +3885,6 @@ int test_apple10_allow_xq_out_xh_null_parity(g::Stream s) {
             p::metal_gr_a10_set_allow_xq_override(-1);
             p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
             p::metal_gr_a10_set_v5_override(-1);
-            p::metal_gr_a10_v3_set_override(-1);
             p::metal_gr_a10_set_override(-1);
             p::metal_dense_a10_set_override(-1);
         }
@@ -3983,7 +3893,6 @@ int test_apple10_allow_xq_out_xh_null_parity(g::Stream s) {
     int bad = 0;
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_allow_xq_override(1);
 
@@ -4309,18 +4218,16 @@ int main() {
 
     int bad = 0;
     const bool is_a10 = md::is_apple10();
-    std::printf("gr_a10_parity: is_apple10=%d, optimize=%d, dense_a10=%d, gr_a10=%d, v3=%d, v3_norm=%d, v5=%d, simt_k8=%d, widem=%d\n",
+    std::printf("gr_a10_parity: is_apple10=%d, optimize=%d, dense_a10=%d, gr_a10=%d, v5=%d, simt_k8=%d, widem=%d\n",
                 int(is_a10), int(g::metal::optimize()), int(p::metal_dense_a10_enabled()),
-                int(p::metal_gr_a10_enabled()), int(p::metal_gr_a10_v3_enabled()),
-                int(p::metal_gr_a10_v3_norm_enabled()), int(p::gr_a10_v5_enabled()),
+                int(p::metal_gr_a10_enabled()), int(p::gr_a10_v5_enabled()),
                 int(p::metal_gr_a10_down_inj_simt_k8_enabled()),
                 int(p::metal_gr_a10_widem_enabled()));
 
     if (!is_a10) {
-        if (p::metal_gr_a10_enabled() || p::metal_gr_a10_v3_enabled() ||
-            p::metal_gr_a10_v3_norm_enabled() || p::gr_a10_v5_enabled() ||
+        if (p::metal_gr_a10_enabled() || p::gr_a10_v5_enabled() ||
             p::metal_gr_a10_allow_xq_enabled()) {
-            std::printf("FAIL non-Apple10: gr_a10/v3/v3_norm/v5/allow_xq enabled returned true\n");
+            std::printf("FAIL non-Apple10: gr_a10/v5/allow_xq enabled returned true\n");
             ++bad;
         }
         p::warm_gr_a10_pipelines();
@@ -4345,44 +4252,37 @@ int main() {
             std::printf("FAIL non-Apple10: metal_gr_a10_moe_combine_gr_write_ss returned true\n");
             ++bad;
         }
-        // Toggle every override (v3, v3_norm, v5, pad_arrive, gz2) on non-Apple10 and verify 0 extra VRAM & disabled gates
-        for (int v3_ov : {0, 1}) {
-            for (int nm_ov : {0, 1}) {
-                for (int v5_ov : {0, 1}) {
-                    for (int pad_ov : {0, 1}) {
-                        for (int gz2_ov : {0, 1}) {
-                            p::metal_gr_a10_set_override(1);
-                            p::metal_gr_a10_v3_set_override(v3_ov);
-                            p::metal_gr_a10_v3_norm_set_override(nm_ov);
-                            p::metal_gr_a10_set_v5_override(v5_ov);
-                            p::metal_gr_a10_set_pad_arrive_override_for_test(pad_ov);
-                            p::metal_gr_a10_set_v5_gz2_override(gz2_ov);
-                            if (p::metal_gr_a10_enabled() || p::metal_gr_a10_v3_enabled() ||
-                                p::metal_gr_a10_v3_norm_enabled() || p::gr_a10_v5_enabled() ||
-                                p::metal_gr_a10_pad_arrive_enabled() || p::metal_gr_a10_v5_gz2_enabled()) {
-                                std::printf("FAIL non-Apple10: override enabled gr_a10 (v3=%d nm=%d v5=%d pad=%d gz2=%d)\n",
-                                            v3_ov, nm_ov, v5_ov, pad_ov, gz2_ov);
-                                ++bad;
-                            }
-                            if (md::gr_a10_pad_arrive_flag_on() != (pad_ov != 0)) {
-                                std::printf("FAIL non-Apple10: pad_arrive flag mismatch (%d != %d)\n",
-                                            int(md::gr_a10_pad_arrive_flag_on()), pad_ov);
-                                ++bad;
-                            }
-                            if (md::gr_a10_v5_gz2_flag_on() != (gz2_ov != 0)) {
-                                std::printf("FAIL non-Apple10: v5_gz2 flag mismatch (%d != %d)\n",
-                                            int(md::gr_a10_v5_gz2_flag_on()), gz2_ov);
-                                ++bad;
-                            }
-                            p::warm_gr_a10_pipelines();
-                            if (md::gr_a10_scratch_allocated_bytes() != 0 ||
-                                md::gr_a10_down_arrive_tiles() != 0) {
-                                std::printf("FAIL non-Apple10: allocated %zu bytes (tiles=%u) under overrides\n",
-                                            md::gr_a10_scratch_allocated_bytes(),
-                                            md::gr_a10_down_arrive_tiles());
-                                ++bad;
-                            }
-                        }
+        // Toggle every override (v5, pad_arrive, gz2) on non-Apple10 and verify 0 extra VRAM & disabled gates
+        for (int v5_ov : {0, 1}) {
+            for (int pad_ov : {0, 1}) {
+                for (int gz2_ov : {0, 1}) {
+                    p::metal_gr_a10_set_override(1);
+                    p::metal_gr_a10_set_v5_override(v5_ov);
+                    p::metal_gr_a10_set_pad_arrive_override_for_test(pad_ov);
+                    p::metal_gr_a10_set_v5_gz2_override(gz2_ov);
+                    if (p::metal_gr_a10_enabled() || p::gr_a10_v5_enabled() ||
+                        p::metal_gr_a10_pad_arrive_enabled() || p::metal_gr_a10_v5_gz2_enabled()) {
+                        std::printf("FAIL non-Apple10: override enabled gr_a10 (v5=%d pad=%d gz2=%d)\n",
+                                    v5_ov, pad_ov, gz2_ov);
+                        ++bad;
+                    }
+                    if (md::gr_a10_pad_arrive_flag_on() != (pad_ov != 0)) {
+                        std::printf("FAIL non-Apple10: pad_arrive flag mismatch (%d != %d)\n",
+                                    int(md::gr_a10_pad_arrive_flag_on()), pad_ov);
+                        ++bad;
+                    }
+                    if (md::gr_a10_v5_gz2_flag_on() != (gz2_ov != 0)) {
+                        std::printf("FAIL non-Apple10: v5_gz2 flag mismatch (%d != %d)\n",
+                                    int(md::gr_a10_v5_gz2_flag_on()), gz2_ov);
+                        ++bad;
+                    }
+                    p::warm_gr_a10_pipelines();
+                    if (md::gr_a10_scratch_allocated_bytes() != 0 ||
+                        md::gr_a10_down_arrive_tiles() != 0) {
+                        std::printf("FAIL non-Apple10: allocated %zu bytes (tiles=%u) under overrides\n",
+                                    md::gr_a10_scratch_allocated_bytes(),
+                                    md::gr_a10_down_arrive_tiles());
+                        ++bad;
                     }
                 }
             }
@@ -4431,13 +4331,11 @@ int main() {
         p::metal_gr_a10_set_allow_xq_override(-1);
         p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
-        std::printf("PASS non-Apple10 policy & zero-VRAM gates (0 bytes allocated across v1/v3/v5/pad_arrive overrides)\n");
+        std::printf("PASS non-Apple10 policy & zero-VRAM gates (0 bytes allocated across v3/v5/pad_arrive overrides)\n");
 
         // Live GPU parity for pure-Metal kernels (norm_write_h + moe_combine_ss + apply_norm_h + inj_v5_{q8_0,q8_k8}),
-        // Apple9+ standalone SIMT K8 end-to-end read, q4_gr_* Q8_0_K8 safe rejection, and compile-check all 18 MSL pipelines.
+        // Apple9+ standalone SIMT K8 end-to-end read, q4_gr_* Q8_0_K8 safe rejection, and compile-check all 16 MSL pipelines.
         bad += test_apple9_gr_simt_k8_standalone(s);
         bad += test_norm_write_h_parity(s);
         bad += test_moe_combine_ss_and_apply_norm_parity(s);
@@ -4481,8 +4379,7 @@ int main() {
         bad += test_q4_gr_q8_k8_safe_reject(s);
         bad += check_compile_all_pipelines();
 
-        // Existing Checkpoint #3 v1 parity, stress & graph replay (intact!)
-        // Pin SK_FUSE=0 across v1/v3/v5/v5_gz2/widem integration sections and WIDEM=0 across v1/v3/v5/v5_gz2
+        // Pin SK_FUSE=0 across v3/v5/v5_gz2/widem integration sections and WIDEM=0 across v3/v5/v5_gz2
         // so default-ON SK_FUSE/WIDEM do not intercept rows 9..16 before those paths execute.
         struct SkFuseIsolateGuard {
             SkFuseIsolateGuard() { p::metal_gr_a10_set_sk_fuse_override(0); }
@@ -4490,18 +4387,16 @@ int main() {
         } sk_fuse_iso;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
-        p::metal_gr_a10_v3_set_override(0);
         p::metal_gr_a10_set_v5_override(0);
         p::metal_gr_a10_set_down_inj_simt_k8_override(0);
         p::metal_gr_a10_widem_set_override(0);
         bad += test_apple10_full_parity(s);
-        bad += test_apple10_splitk_stress(s, /*use_v3=*/false, /*rows=*/8);
         bad += test_apple10_graph_replay(s);
 
-        // v3 (down_v3_fast + up_v3a + V3_NORM=1) full parity, Split-K stress (m16 & m32), & ICB 3x replay
+        // v3 (down_v3_fast + up_v3a + cached norm) full parity, Split-K stress (m16 & m32), & ICB 3x replay
         bad += test_apple10_v3_parity(s);
-        bad += test_apple10_splitk_stress(s, /*use_v3=*/true, /*rows=*/8);
-        bad += test_apple10_splitk_stress(s, /*use_v3=*/true, /*rows=*/24);
+        bad += test_apple10_splitk_stress(s, /*rows=*/8);
+        bad += test_apple10_splitk_stress(s, /*rows=*/24);
         bad += test_apple10_v3_graph_replay(s, /*with_moe_ss=*/false);
         bad += test_apple10_v3_graph_replay(s, /*with_moe_ss=*/true);
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
@@ -4535,8 +4430,6 @@ int main() {
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
         p::metal_gr_a10_set_v5_gz2_override(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     }
