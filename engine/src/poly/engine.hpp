@@ -22,6 +22,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_agg_defer_save.hpp"
+#include "cuda_batch_mtp_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
 #include "gpu_topk.hpp"
@@ -1445,10 +1446,20 @@ public:
     bool steps_guesses() const;
     /// Whether step_multi() / keep_step_multi() supports native chained multi-way MTP on this engine.
     bool steps_multi_mtp() const;
-    /// Active native batch MTP chain depth (1 = default legacy k=1; 2..3 = opt-in Metal chained multi-way MTP).
+    /// Active native batch MTP chain depth (1 = default legacy k=1; 2..3 = opt-in Metal/CUDA chained multi-way MTP).
     int batch_mtp_chain_k() const;
-    /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; default 0.35).
-    float batch_mtp_chain_min_prob() const noexcept { return metal_batch_mtp_min_prob_; }
+    /// Per-concurrency chained MTP draft depth (2..3) under `row_budget`, or 0 to stay on legacy K=1 step().
+    int batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept;
+    /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; Metal default 0.35, CUDA default 0.0).
+    float batch_mtp_chain_min_prob() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        return cuda_batch_mtp_min_prob_;
+#else
+        return metal_batch_mtp_min_prob_;
+#endif
+    }
+    static int parse_batch_mtp_chain_k_env(const char* raw) noexcept;
+    static float parse_batch_mtp_min_prob_env(const char* raw, float default_val) noexcept;
     static int parse_metal_batch_mtp_k_env(const char* raw) noexcept;
     static float parse_metal_batch_mtp_min_prob_env(const char* raw) noexcept;
     static int prune_batch_mtp_chain_probs(const float* probs, int max_depth, float min_cum_prob) noexcept;
@@ -3823,6 +3834,8 @@ protected:
     bool step_multi_has_mtp_ = false;                          ///< pending step_multi() captured native MTP hn_ / step_tok_
     int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
     float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
+    poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)
+    float cuda_batch_mtp_min_prob_ = 0.0f;                     ///< STRATA_CUDA_BATCH_MTP_MIN_PROB (0.0 = uniform fixed K)
     std::vector<int32_t> step_tok_;            ///< step() tokens/guesses, step_multi() native MTP tokens, or step_windows() flat verified tokens
     std::vector<int> step_win_tok_off_;        ///< step_windows() prefix offsets into step_tok_ per sequence
     std::vector<int64_t> step_win_pos0_;       ///< step_windows() starting pos_ per sequence

@@ -6032,15 +6032,16 @@ int serve(Session& ss) {
         };
         bool chain_mtp_no_drafts = false;
         double chain_mtp_draft_ms = 0.0;
-#if defined(STRATA_GPU_METAL)
-        // Shared verify -> pick -> emit -> keep_step_multi() pipeline for Metal multi-draft concurrent speculation
-        // (legacy batched DFlash2 and opt-in native chained multi-way MTP).
-        const auto run_metal_step_multi = [&](const char* tag, const char* trace_mode, double multi_draft_ms,
-                                              const std::vector<int32_t>& multi_drafts,
-                                              const std::vector<int>& multi_n_drafts, int stride) -> bool {
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+        // Shared verify -> pick -> emit -> keep_step_multi() pipeline for Metal/CUDA multi-draft concurrent
+        // speculation (legacy Metal batched DFlash2 and opt-in native chained multi-way MTP).
+        const auto run_step_multi = [&](const char* tag, const char* trace_mode, double multi_draft_ms,
+                                        const std::vector<int32_t>& multi_drafts,
+                                        const std::vector<int>& multi_n_drafts, int stride) -> bool {
             const Clock::time_point mv_t0 = trace_step ? Clock::now() : Clock::time_point{};
             try {
                 if (on_card) engine.step_picks(any_grammar);
+                else if (strata::poly::gpu_topk_enabled()) engine.step_topk();
                 engine.step_multi(seqs.data(), feed.data(), (int) seqs.size(), multi_drafts.data(),
                                   multi_n_drafts.data(), stride);
             } catch (const strata::poly::KvFull& e) {
@@ -6260,6 +6261,7 @@ int serve(Session& ss) {
             maybe_emit_cache();
             return true;
         };
+#if defined(STRATA_GPU_METAL)
         // Multi-slot batched DFlash2 concurrent speculation (legacy Metal step_multi path, inactive when
         // STRATA_POLY_BATCH_DF2=1 enables step_windows()).
         if (which.size() >= 2 && which.size() <= 8u &&
@@ -6357,18 +6359,23 @@ int serve(Session& ss) {
                         return false;
                     }
                     const double md_ms = trace_step ? ms_since(md_t0) : 0.0;
-                    return run_metal_step_multi("batch-df2", "batch_df2", md_ms, multi_drafts, multi_n_drafts, kStride);
+                    return run_step_multi("batch-df2", "batch_df2", md_ms, multi_drafts, multi_n_drafts, kStride);
                 }
             }
         }
-        // Native chained multi-way MTP concurrent speculation (opt-in STRATA_METAL_BATCH_MTP_K=2|3):
+#endif
+        // Native chained multi-way MTP concurrent speculation (opt-in STRATA_METAL_BATCH_MTP_K / STRATA_CUDA_BATCH_MTP_K=2|3|auto):
         // draft up to k chained tokens per active slot via draft_many_chain(), verify all slots in one
         // step_multi() pass (RO-GDN + grouped MoE + batched sparse QSA), and commit via keep_step_multi().
         if (guessing && !engine.batch_df2_active() && !engine.supports_batch_df2() && !engine.steps_windows() &&
             engine.batch_mtp_chain_k() >= 2 && engine.steps_multi_mtp() && !which.empty() && which.size() <= 16) {
             const int c = (int) which.size();
+#if defined(STRATA_GPU_METAL)
             const int row_budget = std::min(engine.step_rows_alone(), 32);
-            const int per_seq_k = std::min(engine.batch_mtp_chain_k(), std::max(0, (row_budget / c) - 1));
+#else
+            const int row_budget = std::min(engine.step_rows_alone(), engine.step_multi_max_rows());
+#endif
+            const int per_seq_k = engine.batch_mtp_chain_k_for(c, row_budget);
             if (per_seq_k >= 2) {
                 constexpr int kStride = 3;
                 std::vector<int> multi_n_drafts(which.size(), 0);
@@ -6450,15 +6457,16 @@ int serve(Session& ss) {
                     const bool any_draft = std::any_of(multi_n_drafts.begin(), multi_n_drafts.end(),
                                                        [](int d) { return d > 0; });
                     if (any_draft) {
-                        return run_metal_step_multi("batch-mtp-chain", "batch_mtp", md_ms, multi_drafts, multi_n_drafts,
-                                                    kStride);
+                        return run_step_multi("batch-mtp-chain", "batch_mtp", md_ms, multi_drafts, multi_n_drafts,
+                                              kStride);
                     }
                     chain_mtp_draft_ms = md_ms;
                     chain_mtp_no_drafts = true;
                 }
             }
         }
-#elif !defined(STRATA_GPU_SYCL)
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing (CUDA/HIP).
         const int max_batch_slots = engine.batch_df2_max_slots();
         if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
@@ -11472,15 +11480,14 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                 continue;
             }
         }
-        const int chain_k =
-            (guessing && !use_batch_df2 && !engine.supports_batch_df2() && !engine.steps_windows() &&
-             engine.steps_multi_mtp())
-                ? engine.batch_mtp_chain_k()
-                : 1;
+#if defined(STRATA_GPU_METAL)
         const int chain_row_budget = std::min(engine.step_rows_alone(), 32);
+#else
+        const int chain_row_budget = std::min(engine.step_rows_alone(), engine.step_multi_max_rows());
+#endif
         const int per_seq_k =
-            (chain_k >= 2 && !live.empty() && (int) live.size() <= 16)
-                ? std::min(chain_k, std::max(0, (chain_row_budget / (int) live.size()) - 1))
+            (guessing && !use_batch_df2 && !engine.supports_batch_df2() && !engine.steps_windows())
+                ? engine.batch_mtp_chain_k_for((int) live.size(), chain_row_budget)
                 : 0;
         if (per_seq_k >= 2) {
             constexpr int kStride = 3;
