@@ -34,6 +34,12 @@ public:
     /// Minimum batch size `n` routed through q8_requant (STRATA_POLY_DENSE_Q8_REQUANT_MIN_N, default min_rows(), min 32).
     static int q8_requant_min_rows() noexcept;
 
+    /// True when q8_requant is enabled and supports `ggml_type` (Q4_K/Q5_K/Q6_K/IQ4_XS).
+    static bool is_q8_requant_type(int ggml_type) noexcept;
+
+    /// Effective q8_requant block-group size (32, 128, or 256) for `(ggml_type, n_in, n)`.
+    static int effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept;
+
     /// Minimum batch size `n` routed through DenseTc (STRATA_POLY_DENSE_TC_MIN_N, default 128).
     static int min_rows() noexcept;
 
@@ -106,7 +112,7 @@ public:
     void release() noexcept;
 
 private:
-    static bool is_q8_requant_type(int ggml_type) noexcept;
+    size_t dynamic_q8_req_cap(size_t full_codes_bytes) const noexcept;
     bool ensure_x(size_t bytes, void* stream) noexcept;
     bool ensure_w(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
@@ -114,7 +120,7 @@ private:
     bool can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept;
     bool ensure_q8_req(size_t w_bytes, size_t sc_bytes, void* stream) noexcept;
     bool mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
-                                 int n_in, int n_out, float* y, int n, void* stream);
+                                 int n_in, int n_out, float* y, int n, int gsize, void* stream);
     bool mul_prepared(void* blas, int ggml_type, const void* w, float scale,
                       int n_in, int n_out, float* y, int n, void* stream);
 

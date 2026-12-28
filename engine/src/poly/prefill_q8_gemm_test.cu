@@ -1872,6 +1872,237 @@ void test_gr_norm_rs_q8_planes_and_prepared(std::mt19937& rng, cudaStream_t st) 
     std::printf("[PASS] (f) GR Norm -> q8_planes bit-exact + DenseTc::mul_q8_prepared + decode mmvq (256/260 planes & 4 Q8_0, OOB clean)\n");
 }
 
+// Test (g): Block-grouped G128/G256 quantize_f32_grp + gemm_grp_segmented (Store/Add/StoreBF16, 1/2 segs, tail rows).
+void test_grp_gemm_g128_g256(std::mt19937& rng, cudaStream_t st) {
+    // 1. q8_prefill_grp override/env policy (default 32 when unset/0/32).
+    q8::q8_prefill_grp_override(0);
+    if (q8::q8_prefill_grp() != 32) fail("q8_prefill_grp_override(0) must yield 32");
+    q8::q8_prefill_grp_override(32);
+    if (q8::q8_prefill_grp() != 32) fail("q8_prefill_grp_override(32) must yield 32");
+    q8::q8_prefill_grp_override(128);
+    if (q8::q8_prefill_grp() != 128) fail("q8_prefill_grp_override(128) must yield 128");
+    q8::q8_prefill_grp_override(256);
+    if (q8::q8_prefill_grp() != 256) fail("q8_prefill_grp_override(256) must yield 256");
+    q8::q8_prefill_grp_override(-1);
+
+    auto quantize_weight_grp_host = [](const std::vector<float>& wf, int64_t rows, int64_t cols, int gsize,
+                                       std::vector<int8_t>& codes_out, std::vector<uint16_t>& sc_t_out) {
+        const int64_t ng = cols / gsize;
+        const int64_t sc_ld = q8::scale_plane_ld(rows);
+        codes_out.assign(static_cast<size_t>(rows * cols), 0);
+        sc_t_out.assign(static_cast<size_t>(ng * sc_ld), 0u);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t g = 0; g < ng; ++g) {
+                const float* p = &wf[static_cast<size_t>(r * cols + g * gsize)];
+                float amax = 0.0f;
+                for (int i = 0; i < gsize; ++i) amax = std::max(amax, std::fabs(p[i]));
+                const __half dh = __float2half(amax * (1.0f / 127.0f));
+                uint16_t dbits = 0;
+                std::memcpy(&dbits, &dh, 2);
+                const float d = __half2float(dh);
+                const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+                sc_t_out[static_cast<size_t>(g * sc_ld + r)] = dbits;
+                for (int i = 0; i < gsize; ++i) {
+                    const int q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(p[i] * inv))));
+                    codes_out[static_cast<size_t>(r * cols + g * gsize + i)] = static_cast<int8_t>(q);
+                }
+            }
+        }
+    };
+
+    auto spot_check_grp_gemm = [&](const std::vector<int8_t>& aq, const std::vector<float>& asc,
+                                   int64_t m, int64_t k, int gsize,
+                                   const std::vector<int8_t>& wq, const std::vector<uint16_t>& wsc,
+                                   int64_t n, int64_t ld,
+                                   const std::vector<float>& got_f32, const std::vector<uint16_t>& got_bf16,
+                                   const std::vector<float>& init_add, q8::Epilogue epi, float out_scale,
+                                   const char* tag) {
+        const int64_t ng = k / gsize;
+        const int64_t a_sc_ld = q8::act_scale_ld(m);
+        const int64_t w_sc_ld = q8::scale_plane_ld(n);
+        const int64_t cand_t[] = {0, 1, 7, 15, 63, 127, 128, m / 2, m - 2, m - 1};
+        const int64_t cand_r[] = {0, 1, 7, 15, 63, 127, 128, n / 2, n - 2, n - 1};
+        std::vector<int64_t> ts, rs;
+        for (int64_t t : cand_t) if (t >= 0 && t < m) ts.push_back(t);
+        for (int64_t r : cand_r) if (r >= 0 && r < n) rs.push_back(r);
+        std::sort(ts.begin(), ts.end());
+        ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+        std::sort(rs.begin(), rs.end());
+        rs.erase(std::unique(rs.begin(), rs.end()), rs.end());
+
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int64_t t : ts) {
+            for (int64_t r : rs) {
+                double acc = 0.0;
+                for (int64_t g = 0; g < ng; ++g) {
+                    int idot = 0;
+                    for (int i = 0; i < gsize; ++i) {
+                        idot += static_cast<int>(aq[static_cast<size_t>(t * k + g * gsize + i)]) *
+                                static_cast<int>(wq[static_cast<size_t>(r * k + g * gsize + i)]);
+                    }
+                    const float sa = asc[static_cast<size_t>(g * a_sc_ld + t)];
+                    __half sh;
+                    std::memcpy(&sh, &wsc[static_cast<size_t>(g * w_sc_ld + r)], 2);
+                    const float sw = __half2float(sh);
+                    acc += static_cast<double>(idot) * (static_cast<double>(sa) * static_cast<double>(sw));
+                }
+                float expected = static_cast<float>(acc * static_cast<double>(out_scale));
+                if (epi == q8::Epilogue::Add) expected += init_add[static_cast<size_t>(t * ld + r)];
+                float got = 0.0f;
+                if (epi == q8::Epilogue::StoreBF16) {
+                    expected = __bfloat162float(__float2bfloat16_rn(expected));
+                    __nv_bfloat16 gb;
+                    std::memcpy(&gb, &got_bf16[static_cast<size_t>(t * ld + r)], 2);
+                    got = __bfloat162float(gb);
+                } else {
+                    got = got_f32[static_cast<size_t>(t * ld + r)];
+                }
+                if (!std::isfinite(got)) {
+                    std::fprintf(stderr, "FAIL gemm_grp (%s G%d): non-finite at (%lld,%lld)\n",
+                                 tag, gsize, (long long) t, (long long) r);
+                    std::exit(1);
+                }
+                max_abs = std::max(max_abs, static_cast<double>(std::fabs(got - expected)));
+                max_ref = std::max(max_ref, static_cast<double>(std::fabs(expected)));
+            }
+        }
+        const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+        const double tol = (epi == q8::Epilogue::StoreBF16) ? 1.5e-2 : 3e-5;
+        if (rel > tol) {
+            std::fprintf(stderr, "FAIL gemm_grp (%s G%d): rel=%.3e (max_abs=%.3e max_ref=%.3e tol=%.3e)\n",
+                         tag, gsize, rel, max_abs, max_ref, tol);
+            std::exit(1);
+        }
+    };
+
+    // 2. gemm_grp_segmented across G128 & G256: Store / Add / StoreBF16 / non-mult M,N / 2-segment / rejections.
+    for (int gsize : {128, 256}) {
+        if (!q8::gemm_grp_supported(gsize)) fail("gemm_grp_supported must be true on SM80+");
+        struct GrpCase {
+            const char* tag;
+            int64_t m, n1, n2, k, ld_pad;
+            q8::Epilogue epi;
+            float s1, s2;
+        };
+        const GrpCase cases[] = {
+            {"single-group ng==1",   131, 259,   0, gsize, 3, q8::Epilogue::Store,   1.0f,   1.0f},
+            {"aligned 1seg Store",   256, 256,   0, 512, 0, q8::Epilogue::Store,     1.0f,   1.0f},
+            {"tail 1seg Store",      263, 389,   0, 768, 5, q8::Epilogue::Store,     0.75f,  1.0f},
+            {"tail 1seg Add",        131, 259,   0, 512, 3, q8::Epilogue::Add,       0.625f, 1.0f},
+            {"tail 1seg StoreBF16",  137, 271,   0, 512, 3, q8::Epilogue::StoreBF16, 1.25f,  1.0f},
+            {"tail 2seg Store",      261, 259, 387, 768, 4, q8::Epilogue::Store,     0.8f,   1.2f},
+            {"tail 2seg Add",        135, 131, 263, 512, 2, q8::Epilogue::Add,       1.1f,   0.7f},
+        };
+
+        for (const auto& tc : cases) {
+            const int nseg = tc.n2 > 0 ? 2 : 1;
+            const auto hx = make_randn(static_cast<size_t>(tc.m * tc.k), rng, 0.7f);
+            float* d_x = d_upload(hx);
+            const size_t abytes = q8::act_bytes_grp(tc.m, tc.k, gsize);
+            void* d_act = d_alloc<uint8_t>(abytes);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison grp act");
+            q8::quantize_f32_grp(d_x, tc.m, tc.k, tc.k, gsize, d_act, st);
+            ck(cudaStreamSynchronize(st), "sync grp quant");
+
+            const int64_t a_sc_ld = q8::act_scale_ld(tc.m);
+            const int64_t ng = tc.k / gsize;
+            const auto h_aq = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(tc.m * tc.k));
+            const auto h_asc = d_download(q8::act_scales_grp(d_act, tc.m, tc.k), static_cast<size_t>(ng * a_sc_ld));
+            for (int64_t g = 0; g < ng; ++g) {
+                for (int64_t t = tc.m; t < a_sc_ld; ++t) {
+                    if (h_asc[static_cast<size_t>(g * a_sc_ld + t)] != 0.0f) {
+                        fail("quantize_f32_grp did not zero scale tail rows");
+                    }
+                }
+            }
+
+            std::vector<int8_t> hwq[2];
+            std::vector<uint16_t> hwsc[2];
+            int8_t* d_wq[2] = {nullptr, nullptr};
+            uint16_t* d_wsc[2] = {nullptr, nullptr};
+            void* d_y[2] = {nullptr, nullptr};
+            std::vector<float> y_init_f[2];
+            std::vector<uint16_t> y_init_b[2];
+            const int64_t ns[2] = {tc.n1, tc.n2};
+            const float scs[2] = {tc.s1, tc.s2};
+            q8::Segment segs[2]{};
+            constexpr float kSentF = 123.45f;
+            constexpr uint16_t kSent16 = 0x5a5au;
+
+            for (int s = 0; s < nseg; ++s) {
+                const auto hwf = make_randn(static_cast<size_t>(ns[s] * tc.k), rng, 0.5f);
+                quantize_weight_grp_host(hwf, ns[s], tc.k, gsize, hwq[s], hwsc[s]);
+                d_wq[s] = d_upload(hwq[s]);
+                d_wsc[s] = d_upload(hwsc[s]);
+                const int64_t ld = ns[s] + tc.ld_pad;
+                if (tc.epi == q8::Epilogue::StoreBF16) {
+                    y_init_b[s].assign(static_cast<size_t>(tc.m * ld), kSent16);
+                    d_y[s] = d_upload(y_init_b[s]);
+                } else {
+                    y_init_f[s].assign(static_cast<size_t>(tc.m * ld), kSentF);
+                    if (tc.epi == q8::Epilogue::Add) {
+                        const auto hb = make_randn(static_cast<size_t>(tc.m * ns[s]), rng, 1.0f);
+                        for (int64_t t = 0; t < tc.m; ++t)
+                            for (int64_t r = 0; r < ns[s]; ++r)
+                                y_init_f[s][static_cast<size_t>(t * ld + r)] = hb[static_cast<size_t>(t * ns[s] + r)];
+                    }
+                    d_y[s] = d_upload(y_init_f[s]);
+                }
+                segs[s] = {d_wq[s], ns[s], d_wsc[s], static_cast<float*>(d_y[s]), ld, scs[s]};
+            }
+
+            if (!q8::gemm_grp_segmented(segs, nseg, tc.k, d_act, tc.m, gsize, tc.epi, st)) {
+                fail("gemm_grp_segmented returned false on valid case");
+            }
+            ck(cudaStreamSynchronize(st), "sync gemm_grp");
+
+            for (int s = 0; s < nseg; ++s) {
+                const int64_t ld = ns[s] + tc.ld_pad;
+                if (tc.epi == q8::Epilogue::StoreBF16) {
+                    const auto hb = d_download(static_cast<const uint16_t*>(d_y[s]), static_cast<size_t>(tc.m * ld));
+                    for (int64_t t = 0; t < tc.m; ++t)
+                        for (int64_t r = ns[s]; r < ld; ++r)
+                            if (hb[static_cast<size_t>(t * ld + r)] != kSent16) fail("gemm_grp OOB BF16 write");
+                    spot_check_grp_gemm(h_aq, h_asc, tc.m, tc.k, gsize, hwq[s], hwsc[s], ns[s], ld,
+                                        {}, hb, {}, tc.epi, scs[s], tc.tag);
+                } else {
+                    const auto hf = d_download(static_cast<const float*>(d_y[s]), static_cast<size_t>(tc.m * ld));
+                    for (int64_t t = 0; t < tc.m; ++t)
+                        for (int64_t r = ns[s]; r < ld; ++r)
+                            if (hf[static_cast<size_t>(t * ld + r)] != kSentF) fail("gemm_grp OOB F32 write");
+                    spot_check_grp_gemm(h_aq, h_asc, tc.m, tc.k, gsize, hwq[s], hwsc[s], ns[s], ld,
+                                        hf, {}, y_init_f[s], tc.epi, scs[s], tc.tag);
+                }
+                cudaFree(d_wq[s]);
+                cudaFree(d_wsc[s]);
+                cudaFree(d_y[s]);
+            }
+            cudaFree(d_x);
+            cudaFree(d_act);
+        }
+
+        // Precondition rejections must return false cleanly without launching.
+        q8::Segment dummy{};
+        if (q8::gemm_grp_segmented(&dummy, 0, 512, reinterpret_cast<void*>(0x1000), 128, gsize,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted nseg=0");
+        if (q8::gemm_grp_segmented(&dummy, 1, 512, reinterpret_cast<void*>(0x1000), 64, gsize,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted ntok < 128");
+        if (q8::gemm_grp_segmented(&dummy, 1, gsize + 32, reinterpret_cast<void*>(0x1000), 128, gsize,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted k_cols % gsize != 0");
+    }
+    {
+        q8::Segment dummy{};
+        if (q8::gemm_grp_segmented(&dummy, 1, 512, reinterpret_cast<void*>(0x1000), 128, 64,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted invalid gsize=64");
+    }
+
+    std::printf("[PASS] (g) Block-grouped G128/G256 quantize_f32_grp + gemm_grp_segmented (1/2 segs, Store/Add/StoreBF16)\n");
+}
+
 // Optional microbenchmark mode (--bench) for tuning 128x128 vs 64x64 vs i8m_kernel on RTX 4090 D.
 void run_microbench(std::mt19937& rng, cudaStream_t st) {
     struct Shape {
@@ -2123,6 +2354,7 @@ int main(int argc, char** argv) {
     test_qsa_prompt_union(rng, st);
     test_kv_q8_finite_scale_guard(rng, st);
     test_gr_norm_rs_q8_planes_and_prepared(rng, st);
+    test_grp_gemm_g128_g256(rng, st);
     if (do_bench) run_microbench(rng, st);
 
     ck(cudaStreamDestroy(st), "destroy stream");

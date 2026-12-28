@@ -1742,6 +1742,21 @@ protected:
     virtual void abort_metal_hk_flat_prefill() {}
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
+    virtual void on_foreground_decode(bool /*active*/) noexcept {}
+    struct ForegroundDecodeGuard {
+        Engine& e;
+        bool active;
+        explicit ForegroundDecodeGuard(Engine& eng, bool en = true) noexcept : e(eng), active(en) {
+            if (active) e.on_foreground_decode(true);
+        }
+        ~ForegroundDecodeGuard() {
+            if (active) e.on_foreground_decode(false);
+        }
+        ForegroundDecodeGuard(const ForegroundDecodeGuard&) = delete;
+        ForegroundDecodeGuard& operator=(const ForegroundDecodeGuard&) = delete;
+        ForegroundDecodeGuard(ForegroundDecodeGuard&&) = delete;
+        ForegroundDecodeGuard& operator=(ForegroundDecodeGuard&&) = delete;
+    };
     virtual void on_reset() {}
     virtual void on_eval_abort() {}
     /// Called by cover_rows() on bound_ whenever rows up to `end` are requested outside map-only pre-mapping.

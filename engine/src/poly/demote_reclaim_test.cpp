@@ -18,11 +18,14 @@ int failed = 0;
     } while (0)
 
 using strata::poly::PendingLoanCuts;
+using strata::poly::compute_end_read_vpool_grow;
 using strata::poly::compute_post_demote_cut_grow;
 using strata::poly::compute_uncredited_refill_growth;
 using strata::poly::deduct_unlent_cuts;
 using strata::poly::demote_kv_live_rows;
 using strata::poly::demote_reclaim_flag_on;
+using strata::poly::kv_vec_can_grow;
+using strata::poly::should_attempt_end_read_vpool_drain;
 using strata::poly::should_proactive_demote_on_resident_overflow;
 using strata::poly::should_skip_demote_for_resident_fit;
 using strata::poly::sum_all_cuts;
@@ -63,6 +66,35 @@ static_assert(compute_uncredited_refill_growth(100, 220, 200, 200) == 120);
 static_assert(demote_kv_live_rows(false, 6000, 19000) == 6000);
 static_assert(demote_kv_live_rows(true, 6000, 19000) == 19000);
 static_assert(demote_kv_live_rows(true, 19000, 0) == 19000);
+static_assert(kv_vec_can_grow(0, 0));
+static_assert(kv_vec_can_grow(0, 65536));
+static_assert(kv_vec_can_grow(22528, 22527));
+static_assert(!kv_vec_can_grow(22528, 22528));
+static_assert(!kv_vec_can_grow(22528, 32768));
+static_assert(kv_vec_can_grow(22528, 22528, true));
+// should_attempt_end_read_vpool_drain compile-time boundary checks:
+// Steady-state decode (total_reclaim == 0 && !unmapped_any) -> false; post-prefill unmapped_any -> true;
+// demote_reclaim == false (STRATA_CUDA_AUTOTUNE=0) -> false; insufficient vpool or no arena room or loan_ret_active -> false.
+static_assert(!should_attempt_end_read_vpool_drain(true, true, true, true, false, false, false, false, 0,
+                                                   256 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024, true, false));
+static_assert(should_attempt_end_read_vpool_drain(true, true, true, true, false, false, false, true, 0,
+                                                  48 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024, true, false));
+static_assert(!should_attempt_end_read_vpool_drain(false, true, true, true, false, false, false, true, 64 * 1024 * 1024,
+                                                   256 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024, true, false));
+static_assert(!should_attempt_end_read_vpool_drain(true, true, true, true, false, false, false, true, 0,
+                                                   48 * 1024 * 1024 - 1, 16 * 1024 * 1024, 16 * 1024 * 1024, true, false));
+static_assert(!should_attempt_end_read_vpool_drain(true, true, true, true, false, false, false, true, 0,
+                                                   256 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024, false, false));
+static_assert(!should_attempt_end_read_vpool_drain(true, true, true, true, false, false, false, true, 0,
+                                                   256 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024, true, true));
+static_assert(!should_attempt_end_read_vpool_drain(true, true, true, true, false, false, true, true, 0,
+                                                   256 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024, true, false));
+static_assert(compute_end_read_vpool_grow(0, 512, true) == 512);
+static_assert(compute_end_read_vpool_grow(128, 512, true) == 512);
+static_assert(compute_end_read_vpool_grow(800, 512, true) == 512);
+static_assert(compute_end_read_vpool_grow(0, 512, false) == 0);
+static_assert(compute_end_read_vpool_grow(128, 512, false) == 128);
+static_assert(compute_end_read_vpool_grow(800, 512, false) == 512);
 
 void test_flag_parsing() {
     CHECK(!demote_reclaim_flag_on(nullptr));
@@ -364,6 +396,170 @@ void test_post_demote_cut_grow() {
     CHECK(compute_post_demote_cut_grow(kMaxSz, kMaxSz) == kMaxSz);
 }
 
+void test_kv_vec_can_grow() {
+    constexpr int kResident = 22528;
+
+    // Uncapped (resident <= 0): always grows regardless of rows or flat-prefill state.
+    CHECK(kv_vec_can_grow(0, 0));
+    CHECK(kv_vec_can_grow(0, 4096));
+    CHECK(kv_vec_can_grow(0, 131072));
+    CHECK(kv_vec_can_grow(-1, 131072));
+    CHECK(kv_vec_can_grow(0, 131072, true));
+
+    // Capped (resident > 0): grows strictly while kv_rows < kv_resident.
+    CHECK(kv_vec_can_grow(kResident, 0));
+    CHECK(kv_vec_can_grow(kResident, 4096));
+    CHECK(kv_vec_can_grow(kResident, kResident - 1));
+
+    // At or past resident cap: fixed ring cannot grow unless Metal ephemeral flat prefill is active.
+    CHECK(!kv_vec_can_grow(kResident, kResident));
+    CHECK(!kv_vec_can_grow(kResident, kResident + 1));
+    CHECK(!kv_vec_can_grow(kResident, 131072));
+    CHECK(!kv_vec_can_grow(kResident, std::numeric_limits<int64_t>::max()));
+    CHECK(kv_vec_can_grow(kResident, kResident, /*metal_hk_flat_prefill_active=*/true));
+    CHECK(kv_vec_can_grow(kResident, 131072, /*metal_hk_flat_prefill_active=*/true));
+}
+
+void test_cuda_agg_loan_cuts() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+
+    // Mapped cuda_agg_cut is included in sum_all_cuts() but excluded from sum_unlent_cuts() and deduction.
+    {
+        PendingLoanCuts c{};
+        c.stage_cut = 32 * kMiB;
+        c.prompt_cut = 48 * kMiB;
+        c.carry_cut = 16 * kMiB;
+        c.lend_cut = 24 * kMiB;
+        c.cuda_agg_cut = 120 * kMiB;
+        c.cuda_agg_mapped = true;
+
+        CHECK(sum_all_cuts(c) == 240 * kMiB);
+        CHECK(sum_unlent_cuts(c) == 120 * kMiB);
+
+        const size_t d = deduct_unlent_cuts(c, 200 * kMiB);
+        CHECK(d == 120 * kMiB);
+        CHECK(c.stage_cut == 0 && c.prompt_cut == 0 && c.carry_cut == 0 && c.lend_cut == 0);
+        CHECK(c.cuda_agg_cut == 120 * kMiB);
+        CHECK(sum_unlent_cuts(c) == 0);
+        CHECK(sum_all_cuts(c) == 120 * kMiB);
+    }
+
+    // Deterministic 5-way deduction order: stage -> prompt -> carry -> lend -> cuda_agg.
+    {
+        PendingLoanCuts c{};
+        c.stage_cut = 10 * kMiB;
+        c.prompt_cut = 20 * kMiB;
+        c.carry_cut = 30 * kMiB;
+        c.lend_cut = 40 * kMiB;
+        c.cuda_agg_cut = 50 * kMiB;
+
+        CHECK(sum_all_cuts(c) == 150 * kMiB);
+        CHECK(sum_unlent_cuts(c) == 150 * kMiB);
+
+        // Deducting 100 MiB clears the first four cuts and leaves cuda_agg_cut intact.
+        CHECK(deduct_unlent_cuts(c, 100 * kMiB) == 100 * kMiB);
+        CHECK(c.stage_cut == 0 && c.prompt_cut == 0 && c.carry_cut == 0 && c.lend_cut == 0);
+        CHECK(c.cuda_agg_cut == 50 * kMiB);
+
+        // Next partial deduction trims cuda_agg_cut cleanly.
+        CHECK(deduct_unlent_cuts(c, 35 * kMiB) == 35 * kMiB);
+        CHECK(c.cuda_agg_cut == 15 * kMiB);
+        CHECK(sum_unlent_cuts(c) == 15 * kMiB);
+
+        // Final over-deduction clears cuda_agg_cut to zero.
+        CHECK(deduct_unlent_cuts(c, 64 * kMiB) == 15 * kMiB);
+        CHECK(c.cuda_agg_cut == 0);
+        CHECK(sum_all_cuts(c) == 0);
+    }
+
+    // Saturating sum with cuda_agg_cut near SIZE_MAX.
+    {
+        PendingLoanCuts c{};
+        c.lend_cut = kMaxSz - 32;
+        c.cuda_agg_cut = 128;
+        CHECK(sum_unlent_cuts(c) == kMaxSz);
+        CHECK(sum_all_cuts(c) == kMaxSz);
+    }
+}
+
+void test_end_read_vpool_grow() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kPiece = 16 * kMiB;
+    constexpr size_t kKvStep = 12 * kMiB;  // slack = max(16, 24) = 24 MiB; min_vpool = 24 + 16 = 40 MiB
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+
+    auto eligible = [&](bool demote_reclaim, bool pool_on, bool kv_demoted, bool allow_refill, bool freeze_experts,
+                        bool all_cached, bool in_shrink_cooldown, bool unmapped_any, size_t total_reclaim,
+                        size_t vpool_bytes, size_t kv_step_bytes, size_t arena_piece, bool has_arena_room,
+                        bool loan_ret_active) {
+        return should_attempt_end_read_vpool_drain(demote_reclaim, pool_on, kv_demoted, allow_refill, freeze_experts,
+                                                   all_cached, in_shrink_cooldown, unmapped_any, total_reclaim,
+                                                   vpool_bytes, kv_step_bytes, arena_piece, has_arena_room,
+                                                   loan_ret_active);
+    };
+
+    // Baseline valid post-prefill transition: unmapped_any == true (even when total_reclaim == 0).
+    CHECK(eligible(true, true, true, true, false, false, false, true, 0, 40 * kMiB, kKvStep, kPiece, true, false));
+    // Valid post-prefill transition via total_reclaim > 0 even if unmapped_any == false.
+    CHECK(eligible(true, true, true, true, false, false, false, false, 64 * kMiB, 40 * kMiB, kKvStep, kPiece, true,
+                   false));
+    // When 2 * kv_step_bytes < arena_piece, slack = arena_piece (16 MiB) -> min_vpool = 32 MiB.
+    CHECK(eligible(true, true, true, true, false, false, false, true, 0, 32 * kMiB, 4 * kMiB, kPiece, true, false));
+    CHECK(!eligible(true, true, true, true, false, false, false, true, 0, 32 * kMiB - 1, 4 * kMiB, kPiece, true,
+                    false));
+
+    // Steady-state decode window()/burst_window() call: total_reclaim == 0 && !unmapped_any -> MUST be false!
+    CHECK(!eligible(true, true, true, true, false, false, false, false, 0, 600 * kMiB, kKvStep, kPiece, true, false));
+
+    // Each individual guard condition forces false (single-bit ablation):
+    // 1. demote_reclaim == false (STRATA_CUDA_AUTOTUNE=0 / unmeasured tiers -> byte-identical baseline).
+    CHECK(!eligible(false, true, true, true, false, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    false));
+    // 2. pool_on == false.
+    CHECK(!eligible(true, false, true, true, false, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    false));
+    // 3. kv_demoted == false.
+    CHECK(!eligible(true, true, false, true, false, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    false));
+    // 4. allow_refill == false.
+    CHECK(!eligible(true, true, true, false, false, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    false));
+    // 5. freeze_experts == true (e.g. STRATA_GPU_EXPERTS).
+    CHECK(!eligible(true, true, true, true, true, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    false));
+    // 6. all_cached == true.
+    CHECK(!eligible(true, true, true, true, false, true, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    false));
+    // 7. in_shrink_cooldown == true (WDDM hysteresis).
+    CHECK(!eligible(true, true, true, true, false, false, true, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    false));
+    // 8. vpool_bytes < slack + arena_piece.
+    CHECK(!eligible(true, true, true, true, false, false, false, true, 64 * kMiB, 40 * kMiB - 1, kKvStep, kPiece, true,
+                    false));
+    CHECK(!eligible(true, true, true, true, false, false, false, true, 64 * kMiB, 0, kKvStep, kPiece, true, false));
+    // 9. has_arena_room == false (arena already at reserved cap or no exp_).
+    CHECK(!eligible(true, true, true, true, false, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, false,
+                    false));
+    // 10. loan_ret_active == true (async loan return already streaming on up_).
+    CHECK(!eligible(true, true, true, true, false, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, kPiece, true,
+                    true));
+    // 11. arena_piece == 0 or overflow in 2 * kv_step_bytes / slack + arena_piece.
+    CHECK(!eligible(true, true, true, true, false, false, false, true, 64 * kMiB, 600 * kMiB, kKvStep, 0, true, false));
+    CHECK(!eligible(true, true, true, true, false, false, false, true, 64 * kMiB, kMaxSz, kMaxSz / 2 + 1, kPiece, true,
+                    false));
+
+    // compute_end_read_vpool_grow(): drain_demoted_vpool == true returns full headroom; false returns min(reclaim, headroom).
+    CHECK(compute_end_read_vpool_grow(0, 600 * kMiB, true) == 600 * kMiB);
+    CHECK(compute_end_read_vpool_grow(128 * kMiB, 600 * kMiB, true) == 600 * kMiB);
+    CHECK(compute_end_read_vpool_grow(800 * kMiB, 600 * kMiB, true) == 600 * kMiB);
+    CHECK(compute_end_read_vpool_grow(128 * kMiB, 0, true) == 0);
+
+    CHECK(compute_end_read_vpool_grow(0, 600 * kMiB, false) == 0);
+    CHECK(compute_end_read_vpool_grow(128 * kMiB, 600 * kMiB, false) == 128 * kMiB);
+    CHECK(compute_end_read_vpool_grow(800 * kMiB, 600 * kMiB, false) == 600 * kMiB);
+}
+
 }  // namespace
 
 int main() {
@@ -375,6 +571,9 @@ int main() {
     test_mid_prefill_proactive_demote_then_end_read();
     test_demote_kv_live_rows();
     test_post_demote_cut_grow();
+    test_kv_vec_can_grow();
+    test_cuda_agg_loan_cuts();
+    test_end_read_vpool_grow();
 
     if (failed) {
         std::fprintf(stderr, "poly_demote_reclaim_test: %d checks failed\n", failed);

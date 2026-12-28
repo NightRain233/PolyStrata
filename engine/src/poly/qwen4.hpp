@@ -266,6 +266,10 @@ protected:
     }
 #endif
     size_t shrink_arch_host_ram(size_t target_bytes) override;
+    void on_foreground_decode(bool active) noexcept override {
+        if (active) ple_warmer_.pause();
+        else ple_warmer_.resume();
+    }
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
@@ -887,6 +891,9 @@ private:
     void validate_draft_head_options();
     bool bind_df2_host_embed(DFlash2Drafter& d, std::string& err) const;
     void finalize_df2_prepare(bool* mega_df2_bound = nullptr);
+    static bool df2_gpu_ring_enabled() noexcept;
+    bool has_df2_gpu_ring() const noexcept { return d_df2_ring_ != nullptr; }
+    void init_df2_tap_ring();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool load_dmtp_drafter(const std::string& dir);
@@ -1290,7 +1297,8 @@ private:
     int df2_max_tap_il_ = -1;
     bool df2_tap_block_input_ = false;
     float* h_df2_ring_ = nullptr;
-    float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
+    float* d_df2_ring_ = nullptr;   ///< Metal UMA device alias OR opt-in CUDA GPU prompt tap ring
+    bool df2_ring_dev_owned_ = false;
     static bool compact_idx_save_enabled() noexcept;
     bool compact_idx_save_ = compact_idx_save_enabled();
     bool compact_idx_slot(const Block& B) const noexcept;

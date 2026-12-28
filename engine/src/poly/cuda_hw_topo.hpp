@@ -230,6 +230,7 @@ struct CudaTierDefaults {
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
     int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
+    int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 128, 256)
 };
 
 /// Pure policy resolver for CUDA prompt_batch auto-promotion.
@@ -354,6 +355,10 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.win_low_ram_policy = true;
         } else {
             d.bulk_pin_mirror = true;
+            d.cuda_gr_planes_mma = true;
+            d.wide_fast_n32 = true;
+            d.cuda_draft_graph = true;
+            d.gpu_topk = true;
         }
         return d;
     }
@@ -623,6 +628,37 @@ inline void reconcile_latched_idx_pool_fp16_tc(CudaTierDefaults& settled, bool l
     if (latched_fp16_tc) settled.idx_pool_fp16_tc = true;
 }
 
+/// Pure tri-state resolver for STRATA_POLY_CUDA_GR_PLANES_MMA (matches q4_gr_planes_mma_enabled()):
+/// non-empty env wins (v[0] != '0' -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_gr_planes_mma_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] != '0';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_WIDE_FAST_N32 (matches wide_mmvq::fast_wide_enabled()):
+/// non-empty env wins (v[0] == '1' -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_wide_fast_n32_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] == '1';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_GRAPH (matches Qwen4::cuda_draft_graph_enabled()):
+/// non-empty env wins (exact "1" -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_draft_graph_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] == '1' && raw_env[1] == '\0';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_GPU_TOPK (matches gpu_topk_enabled()):
+/// non-empty env wins (first char in {'1','t','T','y','Y'} -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_gpu_topk_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) {
+        const char c = raw_env[0];
+        return c == '1' || c == 't' || c == 'T' || c == 'y' || c == 'Y';
+    }
+    return tier_default;
+}
+
 /// Pure tri-state resolver for STRATA_POLY_QSA_TOPK_V2:
 /// - Explicit non-empty env wins ("1"/"true"/"yes"/"on", ASCII case-insensitive -> true, else false).
 /// - When unset/empty, falls back to `tier_default`.
@@ -737,6 +773,10 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     static constexpr const char* kFp16Env = "STRATA_POLY_IDX_POOL_FP16";
     static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
     static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
+    static constexpr const char* kDenseQ8RequantEnv = "STRATA_POLY_DENSE_Q8_REQUANT";
+    static constexpr const char* kQ8TcEnv = "STRATA_POLY_Q8_TC";
+    static constexpr const char* kDenseTcEnv = "STRATA_POLY_DENSE_TC";
+    static constexpr const char* kQ8PrefillGrpEnv = "STRATA_POLY_Q8_PREFILL_GRP";
 
     enum class EnvParserKind : uint8_t {
         kNonZeroFirst,  // v[0] != '0'
@@ -866,6 +906,26 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
         }
         append(spec.label);
     }
+    if (d.q8_prefill_grp == 128 || d.q8_prefill_grp == 256) {
+        const char* dq_env = env_lookup(kDenseQ8RequantEnv);
+        const char* q8_tc_env = env_lookup(kQ8TcEnv);
+        const char* dense_tc_env = env_lookup(kDenseTcEnv);
+        const bool dq_active = d.dense_q8_requant &&
+                               (!(dq_env && *dq_env) || (dq_env[0] == '1' && dq_env[1] == '\0')) &&
+                               !(q8_tc_env && q8_tc_env[0] == '0') &&
+                               !(dense_tc_env && dense_tc_env[0] == '0');
+        if (dq_active) {
+            const char* v = env_lookup(kQ8PrefillGrpEnv);
+            int eff = d.q8_prefill_grp;
+            if (v && *v) {
+                if (std::strcmp(v, "128") == 0) eff = 128;
+                else if (std::strcmp(v, "256") == 0) eff = 256;
+                else eff = 32;
+            }
+            if (eff == 128) append("q8_prefill_grp=128");
+            else if (eff == 256) append("q8_prefill_grp=256");
+        }
+    }
     return out;
 }
 
@@ -953,6 +1013,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_pinned_park_mib != base.cuda_pinned_park_mib) ++n;
     if (d.win_pvm_stage != base.win_pvm_stage) ++n;
     if (d.default_prompt_batch != base.default_prompt_batch) ++n;
+    if (d.q8_prefill_grp != base.q8_prefill_grp) ++n;
     return n;
 }
 
@@ -1134,6 +1195,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> cuda_pinned_park_mib{0};
     std::atomic<int32_t> win_pvm_stage{0};
     std::atomic<int32_t> default_prompt_batch{0};
+    std::atomic<int32_t> q8_prefill_grp{0};
 };
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
@@ -1174,6 +1236,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.cuda_pinned_park_mib.store(static_cast<int32_t>(d.cuda_pinned_park_mib), std::memory_order_relaxed);
     st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
     st.default_prompt_batch.store(static_cast<int32_t>(d.default_prompt_batch), std::memory_order_relaxed);
+    st.q8_prefill_grp.store(static_cast<int32_t>(d.q8_prefill_grp), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -1197,6 +1260,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t cppm = st.cuda_pinned_park_mib.load(std::memory_order_relaxed);
         const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
         const int32_t dpb = st.default_prompt_batch.load(std::memory_order_relaxed);
+        const int32_t qpg = st.q8_prefill_grp.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
@@ -1215,6 +1279,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.cuda_pinned_park_mib = static_cast<int>(cppm);
             d.win_pvm_stage = static_cast<int>(wps);
             d.default_prompt_batch = static_cast<int>(dpb);
+            d.q8_prefill_grp = static_cast<int>(qpg);
             return d;
         }
     }

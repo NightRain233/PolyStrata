@@ -1259,7 +1259,7 @@ bool fast_wide_enabled() noexcept {
     static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_WIDE_FAST_N32");
         if (!v || !*v) return -1;
-        return v[0] == '1' ? 1 : 0;
+        return cuda_detail::resolve_cuda_wide_fast_n32_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
     return cuda_detail::active_cuda_tier_defaults().wide_fast_n32;

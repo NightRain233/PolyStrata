@@ -53,6 +53,7 @@ public:
     static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call
     static constexpr int kBatchLandingRows = 32; ///< device tap landing rows for batch verify (sum of seq windows)
 #endif
+    static constexpr int kMaxSlotRings = kMaxBatchReqs + 1;  ///< slot 0 + up to kMaxBatchReqs sequence rings (65 on CUDA/Metal, 9 on HIP/SYCL)
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
 
@@ -182,6 +183,14 @@ public:
     /// Pre-warm early context commit kernels & graphs on an idle device (prevents CUDA_MODULE_LOADING=LAZY
     /// deadlocks when commit_after() launches beside a live doorbell window; Basalt #1734). Resets the ring after.
     bool warm_commit(std::string& err);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    /// Pre-warm cuBLAS handle, scratch, and BF16 TC kernels for large-context prefill (STRATA_POLY_DF2_CTX_CUBLAS=1).
+    void warm_ctx_cublas() noexcept;
+#else
+    void warm_ctx_cublas() noexcept {}
+#endif
 
     /// Launch async context commit for `n` rows (`1..kMaxRows`) at `[pos0, pos0 + n)` from `taps_dev` on the
     /// drafter's dedicated early-commit stream once `ev_after` (cudaEvent_t) fires, overlapping target LM head.
@@ -314,6 +323,7 @@ public:
         return false;
     }
     int num_slot_rings() const { return n_slot_rings(); }
+    bool has_slot_ring(int slot) const { return debug_slot_has_private_ring(slot); }
     void set_active_slot(int) {}
     int active_slot() const { return 0; }
     float* batch_taps(std::string& err) {
@@ -379,6 +389,7 @@ public:
     }
     bool ensure_slot_rings(int n_slots, std::string& err);
     int num_slot_rings() const;
+    bool has_slot_ring(int slot) const;
     void set_active_slot(int slot);
     int active_slot() const;
     void reset_slot(int slot);
@@ -447,6 +458,7 @@ public:
         return false;
     }
     int num_slot_rings() const { return 1; }
+    bool has_slot_ring(int slot) const { return slot == 0 && loaded(); }
     void set_active_slot(int) {}
     int active_slot() const { return 0; }
     void reset_slot(int slot) { if (slot == 0) reset(); }
@@ -726,6 +738,17 @@ void dispatch_df2_select_tree_test(
     float tree_temp, float depth_decay, void* stream,
     const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
 }  // namespace metal_detail
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+/// True when opt-in CUDA cuBLAS BF16 TC DFlash2 context projection is enabled (STRATA_POLY_DF2_CTX_CUBLAS=1).
+bool df2_ctx_cublas_enabled() noexcept;
+/// Test override for STRATA_POLY_DF2_CTX_CUBLAS: -1 = read env/tier, 0 = force OFF, 1 = force ON.
+void set_df2_ctx_cublas_for_test(int mode) noexcept;
+#else
+inline bool df2_ctx_cublas_enabled() noexcept { return false; }
+inline void set_df2_ctx_cublas_for_test(int) noexcept {}
 #endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \

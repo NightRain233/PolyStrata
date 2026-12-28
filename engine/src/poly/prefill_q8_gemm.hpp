@@ -37,6 +37,13 @@ size_t act_bytes(int64_t rows, int64_t cols) noexcept;
 /// Pointer to the fp32 block scales [cols / 32][act_scale_ld(rows)] inside `act`.
 float* act_scales(void* act, int64_t rows, int64_t cols) noexcept;
 
+/// Group-aware activation buffer bytes (`gsize` in {32, 128, 256}; `cols` a multiple of `gsize`):
+/// int8 codes [rows][cols] (16-byte padded), followed by coalesced fp32 scales [cols / gsize][act_scale_ld(rows)].
+size_t act_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept;
+
+/// Pointer to the fp32 block scales [cols / gsize][act_scale_ld(rows)] inside `act`.
+float* act_scales_grp(void* act, int64_t rows, int64_t cols) noexcept;
+
 /// Exact byte size of a [rows x cols] Q8_0 matrix in q8_planes layout (identical to raw Q8_0: 0 extra persistent VRAM):
 /// int8 codes [rows][cols], followed by row-major fp16 scales [rows][cols / 32].
 inline size_t q8_planes_bytes(int64_t rows, int64_t cols) noexcept {
@@ -45,6 +52,19 @@ inline size_t q8_planes_bytes(int64_t rows, int64_t cols) noexcept {
 
 /// Bytes of transposed fp16 weight block scales [cols / 32][scale_plane_ld(rows)].
 size_t scale_plane_bytes(int64_t rows, int64_t cols) noexcept;
+
+/// Group-aware bytes of transposed fp16 weight block scales [cols / gsize][scale_plane_ld(rows)].
+size_t scale_plane_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept;
+
+/// Effective block-group size for q8_requant prefill GEMM: 32 (default), 128, or 256.
+/// Reads STRATA_POLY_Q8_PREFILL_GRP (0/32 -> 32, 128 -> 128, 256 -> 256; unset -> active tier default).
+int q8_prefill_grp() noexcept;
+
+/// Test override for STRATA_POLY_Q8_PREFILL_GRP: -1 = read env/tier, 0/32 = force 32, 128 = force 128, 256 = force 256.
+void q8_prefill_grp_override(int gsize) noexcept;
+
+/// True when the active GPU is CUDA SM80+ and supports block-grouped G128/G256 q8_planes prefill GEMM.
+bool gemm_grp_supported(int gsize) noexcept;
 
 /// True when STRATA_POLY_Q8_TC is enabled (default ON on SM80+, =0 rolls back; or overridden via q8_tc_override).
 bool q8_tc_enabled() noexcept;
@@ -169,6 +189,10 @@ enum class Epilogue { Store = 0, Add = 1, StoreBF16 = 2 };
 /// zero-padded coalesced FP32 scales [cols / 32][act_scale_ld(rows)].
 void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 
+/// Group-aware FP32 activation quantizer (`gsize` in {32, 128, 256}; `cols` a multiple of `gsize`).
+/// For `gsize == 32` delegates to quantize_f32(); for `128`/`256` uses 1 warp per group with zero tail-row scale padding.
+void quantize_f32_grp(const float* x, int64_t rows, int64_t cols, int64_t ld, int gsize, void* act_out, void* stream);
+
 /// Quantizes FP16 (`bf16 == false`) or BF16 (`bf16 == true`) activation rows into per-32 INT8 planes.
 void quantize_h16(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 
@@ -222,6 +246,12 @@ struct Q80Segment {
 /// `w_cols` must be a multiple of 32; `rows` (ntok) >= 1; each segment's `rows >= 1`, `ld_dst >= rows`.
 bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows,
                     Epilogue epi, void* stream);
+
+/// Runs 1..3 block-grouped (`gsize` in {32, 128, 256}) q8_planes weight segments against one quantized activation
+/// plane in a single launch. For `gsize == 32` delegates to gemm_segmented(); for `128`/`256` runs in-place
+/// INT32-accumulated 128x128 BK=128 IMMA (4 or 8 IMMAs per FP32 rescale). Returns false on unsupported preconditions.
+bool gemm_grp_segmented(const Segment* segs, int nseg, int64_t k_cols, const void* act, int64_t ntok,
+                        int gsize, Epilogue epi, void* stream);
 
 /// Convenience wrapper for a single pre-unpacked q8_planes matrix.
 bool gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols,

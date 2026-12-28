@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -53,6 +54,49 @@ public:
 
     bool active() const noexcept { return running_.load(std::memory_order_acquire); }
     size_t touched_bytes() const noexcept { return touched_bytes_.load(std::memory_order_acquire); }
+    bool paused() const noexcept { return pause_depth_.load(std::memory_order_acquire) > 0; }
+    uint32_t pause_depth() const noexcept { return pause_depth_.load(std::memory_order_acquire); }
+
+    // Ref-counted, lock-free hot-path pause/resume for foreground decode steps.
+    // While pause_depth_ > 0, the warmer blocks between chunks and every kStopCheckPages pages
+    // without holding any mutex on the foreground thread when already paused or when idle.
+    void pause() noexcept { pause_depth_.fetch_add(1, std::memory_order_acq_rel); }
+
+    void resume() noexcept {
+        uint32_t cur = pause_depth_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (pause_depth_.compare_exchange_weak(cur, cur - 1, std::memory_order_seq_cst,
+                                                   std::memory_order_acquire)) {
+                if (cur == 1 && running_.load(std::memory_order_seq_cst)) {
+                    {
+                        std::lock_guard<std::mutex> plk(pause_mu_);
+                    }
+                    pause_cv_.notify_one();
+                }
+                return;
+            }
+        }
+    }
+
+    // Non-copyable, non-movable RAII guard around foreground decode passes.
+    class PauseGuard {
+    public:
+        explicit PauseGuard(PleWarmer& warmer) noexcept : warmer_(&warmer) { warmer_->pause(); }
+        explicit PauseGuard(PleWarmer* warmer) noexcept : warmer_(warmer) {
+            if (warmer_) warmer_->pause();
+        }
+        ~PauseGuard() {
+            if (warmer_) warmer_->resume();
+        }
+
+        PauseGuard(const PauseGuard&) = delete;
+        PauseGuard& operator=(const PauseGuard&) = delete;
+        PauseGuard(PauseGuard&&) = delete;
+        PauseGuard& operator=(PauseGuard&&) = delete;
+
+    private:
+        PleWarmer* warmer_ = nullptr;
+    };
 
     // Records an upper bound of PLE bytes faulted into the working set / page tables since the last
     // drop_pages() call, saturated at cap. Lock-free for the per-step prepare_ple() hot path.
@@ -71,9 +115,12 @@ public:
     // When release_chunk_fn is provided (Windows), each warmed chunk's interior pages are released
     // immediately from the active Working Set to the Standby List so peak active WS stays bounded to
     // one chunk while warmed pages remain hot in Standby RAM.
-    template <class WillNeedFn, class ReleaseChunkFn>
+    // Optional thread_scope_fn runs once on the warmer thread at entry; if it returns an RAII guard
+    // object, that guard stays alive for the lifetime of the warmer thread.
+    template <class WillNeedFn, class ReleaseChunkFn, class ThreadScopeFn = std::nullptr_t>
     bool start(const uint8_t* base, size_t total, size_t page_bytes, size_t chunk_bytes,
-               WillNeedFn willneed_fn, ReleaseChunkFn release_chunk_fn) {
+               WillNeedFn willneed_fn, ReleaseChunkFn release_chunk_fn,
+               ThreadScopeFn thread_scope_fn = nullptr) {
         if (!base || total == 0 || page_bytes == 0 || chunk_bytes == 0) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (thread_.joinable()) {
@@ -81,16 +128,44 @@ public:
             thread_.join();
         }
         stop_.store(false, std::memory_order_release);
-        running_.store(true, std::memory_order_release);
+        running_.store(true, std::memory_order_seq_cst);
         const bool release_chunks = has_span_fn(release_chunk_fn);
         try {
             thread_ = std::thread([this, base, total, page_bytes, chunk_bytes, release_chunks,
                                    willneed = std::move(willneed_fn),
-                                   release = std::move(release_chunk_fn)]() mutable {
+                                   release = std::move(release_chunk_fn),
+                                   thread_scope = std::move(thread_scope_fn)]() mutable {
                 struct RunningGuard {
                     std::atomic<bool>& flag;
                     ~RunningGuard() { flag.store(false, std::memory_order_release); }
                 } guard{running_};
+
+                struct NoopScope {};
+                auto enter_thread_scope = [&]() {
+                    if constexpr (std::is_same_v<std::decay_t<ThreadScopeFn>, std::nullptr_t>) {
+                        (void) thread_scope;
+                        return NoopScope{};
+                    } else if constexpr (std::is_void_v<decltype(thread_scope())>) {
+                        thread_scope();
+                        return NoopScope{};
+                    } else {
+                        return thread_scope();
+                    }
+                };
+                auto bg_scope = enter_thread_scope();
+                (void) bg_scope;
+
+                auto wait_if_paused = [&]() {
+                    if (pause_depth_.load(std::memory_order_seq_cst) == 0 ||
+                        stop_.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    std::unique_lock<std::mutex> plk(pause_mu_);
+                    pause_cv_.wait(plk, [&]() {
+                        return stop_.load(std::memory_order_acquire) ||
+                               pause_depth_.load(std::memory_order_acquire) == 0;
+                    });
+                };
 
                 const PlePageRange table_pages = ple_interior_pages(base, total, page_bytes);
                 uintptr_t released_end = table_pages.begin;
@@ -100,6 +175,7 @@ public:
 
                 constexpr size_t kStopCheckPages = 64;
                 for (size_t off = 0; off < total; off += chunk_bytes) {
+                    wait_if_paused();
                     if (stop_.load(std::memory_order_acquire)) break;
                     const size_t len = std::min(chunk_bytes, total - off);
                     invoke_span_fn(willneed, base + off, len);
@@ -108,9 +184,12 @@ public:
                     size_t page_idx = 0;
                     bool stopped = false;
                     for (size_t i = 0; i < len; i += page_bytes, ++page_idx) {
-                        if ((page_idx & (kStopCheckPages - 1)) == 0 && stop_.load(std::memory_order_acquire)) {
-                            stopped = true;
-                            break;
+                        if ((page_idx & (kStopCheckPages - 1)) == 0) {
+                            wait_if_paused();
+                            if (stop_.load(std::memory_order_acquire)) {
+                                stopped = true;
+                                break;
+                            }
                         }
                         acc ^= vbase[off + i];
                         touched_in_chunk = (len - i > page_bytes) ? (i + page_bytes) : len;
@@ -123,6 +202,7 @@ public:
                         const uintptr_t touched_hi = reinterpret_cast<uintptr_t>(base + off) + touched_in_chunk;
                         if (touched_hi > last_touched_hi) last_touched_hi = touched_hi;
                         if (release_chunks && !table_pages.empty()) {
+                            if (!stopped) wait_if_paused();
                             const uintptr_t chunk_end =
                                 std::min(table_pages.end, touched_hi - (touched_hi % page_bytes));
                             if (chunk_end > released_end) {
@@ -134,7 +214,7 @@ public:
                             note_touched(touched_in_chunk, total);
                         }
                     }
-                    if (stopped) break;
+                    if (stopped || stop_.load(std::memory_order_acquire)) break;
                 }
                 if (release_chunks && !table_pages.empty() && last_touched_hi > released_end) {
                     const uintptr_t fin_end = std::min(table_pages.end, round_up_uintptr(last_touched_hi, page_bytes));
@@ -154,11 +234,12 @@ public:
         return true;
     }
 
-    // Signals any running warmer thread to exit and joins it. Idempotent and thread-safe.
+    // Signals any running warmer thread to exit and joins it. Idempotent, thread-safe,
+    // and deadlock-free even when called while one or more PauseGuards are held.
     void stop() {
-        stop_.store(true, std::memory_order_release);
+        signal_stop();
         std::lock_guard<std::mutex> lk(mu_);
-        stop_.store(true, std::memory_order_release);
+        signal_stop();
         if (thread_.joinable()) thread_.join();
         running_.store(false, std::memory_order_release);
     }
@@ -175,9 +256,9 @@ public:
     // Returns bytes newly advised toward shrink_host_ram()'s target without double-counting idle drops.
     template <class DropFn>
     size_t drop_pages(const uint8_t* base, size_t total, bool force, DropFn&& drop_fn) {
-        stop_.store(true, std::memory_order_release);
+        signal_stop();
         std::lock_guard<std::mutex> lk(mu_);
-        stop_.store(true, std::memory_order_release);
+        signal_stop();
         const bool had_thread = running_.load(std::memory_order_acquire) || thread_.joinable();
         if (thread_.joinable()) thread_.join();
         running_.store(false, std::memory_order_release);
@@ -191,6 +272,14 @@ public:
     }
 
 private:
+    void signal_stop() noexcept {
+        {
+            std::lock_guard<std::mutex> plk(pause_mu_);
+            stop_.store(true, std::memory_order_release);
+        }
+        pause_cv_.notify_all();
+    }
+
     template <class Fn>
     static bool has_span_fn(const Fn& fn) noexcept {
         if constexpr (std::is_same_v<std::decay_t<Fn>, std::nullptr_t>) {
@@ -222,6 +311,9 @@ private:
     }
 
     std::mutex mu_;
+    std::mutex pause_mu_;
+    std::condition_variable pause_cv_;
+    std::atomic<uint32_t> pause_depth_{0};
     std::atomic<bool> stop_{false};
     std::atomic<bool> running_{false};
     std::atomic<size_t> touched_bytes_{0};

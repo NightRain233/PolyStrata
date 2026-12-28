@@ -744,7 +744,7 @@ bool Qwen4::cuda_draft_graph_enabled() noexcept {
     static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_GRAPH");
         if (!v || !*v) return -1;
-        return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return cuda_detail::resolve_cuda_draft_graph_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
     return cuda_detail::active_cuda_tier_defaults().cuda_draft_graph;
@@ -1153,6 +1153,15 @@ Qwen4::~Qwen4() {
     if (ev_df2_multi_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_multi_tap_);
 #endif
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (df2_ring_dev_owned_ && d_df2_ring_) {
+        if (df2_ && df2_->stream()) (void) cudaStreamSynchronize(cs(df2_->stream()));
+        (void) cudaFree(d_df2_ring_);
+        d_df2_ring_ = nullptr;
+        df2_ring_dev_owned_ = false;
+    }
+#endif
     df2_.reset();
     if (dmtp_ && dmtp_->rounds > 0) {
         if (dmtp_->ms_head > 0.0) {
@@ -3225,24 +3234,33 @@ void Qwen4::load_block_drafter() {
     }
 
     const size_t tap_floats = (size_t) d->n_taps() * (size_t) n_embd_;
-    h_df2_ring_ = (float*) hmalloc((size_t) kDf2Ring * tap_floats * sizeof(float), "DFlash2 prompt tap ring");
+    h_df2_ring_ = nullptr;
     d_df2_ring_ = nullptr;
-#if defined(STRATA_GPU_METAL)
-    const bool df2_zero_blit = [] {
-        const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT");
-        if (zb && *zb) return zb[0] == '1';
-        return metal_detail::metal_autotune_enabled();
-    }();
-    if (df2_zero_blit) {
-        void* dev_ring = nullptr;
-        if (cudaHostGetDevicePointer(&dev_ring, h_df2_ring_, 0) == cudaSuccess && dev_ring) {
-            d_df2_ring_ = static_cast<float*>(dev_ring);
-        } else {
-            (void) cudaGetLastError();
-        }
-    }
+    df2_ring_dev_owned_ = false;
+    d_df2_stage_ = nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (!df2_gpu_ring_enabled())
 #endif
-    d_df2_stage_ = (float*) dmalloc((size_t) kDf2StageRows * tap_floats * sizeof(float), "DFlash2 prompt tap stage");
+    {
+        h_df2_ring_ = (float*) hmalloc((size_t) kDf2Ring * tap_floats * sizeof(float), "DFlash2 prompt tap ring");
+#if defined(STRATA_GPU_METAL)
+        const bool df2_zero_blit = [] {
+            const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT");
+            if (zb && *zb) return zb[0] == '1';
+            return metal_detail::metal_autotune_enabled();
+        }();
+        if (df2_zero_blit) {
+            void* dev_ring = nullptr;
+            if (cudaHostGetDevicePointer(&dev_ring, h_df2_ring_, 0) == cudaSuccess && dev_ring) {
+                d_df2_ring_ = static_cast<float*>(dev_ring);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+#endif
+        d_df2_stage_ = (float*) dmalloc((size_t) kDf2StageRows * tap_floats * sizeof(float), "DFlash2 prompt tap stage");
+    }
     d_df2_backup_ =
         (float*) dmalloc((size_t) DFlash2Drafter::kMaxRows * tap_floats * sizeof(float), "DFlash2 landing backup");
     cudaEvent_t ev = nullptr;
@@ -7943,6 +7961,8 @@ void Qwen4::on_loaded() {
 #endif
     if (df2_ && !df2_prepared_) {
         const auto t_df2 = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        init_df2_tap_ring();
+        df2_->warm_ctx_cublas();
         finalize_df2_prepare(
 #if !defined(STRATA_GPU_METAL)
             &mega_df2_bound
@@ -7988,14 +8008,18 @@ void Qwen4::start_ple_warmer() {
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
     // holds the entire PLE table alongside pending cold routed experts, conversation cache, and >= 4 GiB headroom.
     if (!should_warm_ple_table(avail, total, pending_cold, conv_cache)) return;
+#if defined(_WIN32)
+    // On Windows, warm in 64 MiB chunks (16x fewer VirtualUnlock TLB shootdowns) at background
+    // CPU + VeryLow I/O priority, releasing each warmed chunk from active Working Set to Standby List
+    // so warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
+    constexpr size_t kChunk = size_t(64) << 20;
+    const size_t pg = ple_os_page_bytes();
+    auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
+    auto enter_bg = []() noexcept -> PleWarmerBackgroundGuard { return ple_warmer_enter_background(); };
+    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk, enter_bg);
+#else
     constexpr size_t kChunk = size_t(4) << 20;
     const size_t pg = ple_os_page_bytes();
-#if defined(_WIN32)
-    // On Windows, release each warmed chunk from the active Working Set to the Standby List so
-    // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
-    auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
-    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
-#else
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
     (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
 #endif
@@ -15303,10 +15327,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                         if (need_from > p0) off = (int) std::min<int64_t>(n, need_from - p0);
                     }
                     const int64_t p_start = p0 + off;
-#if defined(STRATA_GPU_METAL)
+                    if (!d_df2_ring_ && !h_df2_ring_) init_df2_tap_ring();
                     if (d_df2_ring_) {
-                        // Metal UMA zero-blit path: copy block-input taps directly into unified h_df2_ring_
-                        // (<=2 compute dispatches, 0 BlitCommandEncoder round-trips).
+                        // Zero-bounce GPU tap ring (Metal UMA zero-blit or opt-in CUDA GPU ring):
+                        // copy block-input taps directly into d_df2_ring_ (<=2 launches, 0 D2H traffic).
                         while (off < n) {
                             const int rslot = (int) ((p0 + off) % kDf2Ring);
                             const int m = std::min(n - off, kDf2Ring - rslot);
@@ -15315,9 +15339,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                             DFlash2Drafter::tap_copy_rows(src, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, m, st_);
                             off += m;
                         }
-                    } else
-#endif
-                    {
+                    } else {
                         const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
                         const size_t spitch = (size_t) n_embd_ * sizeof(float);
                         while (off < n) {
@@ -16803,9 +16825,10 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                         if (need_from > p0) off = (int) std::min<int64_t>(n, need_from - p0);
                     }
                     const int64_t p_start = p0 + off;
-#if defined(STRATA_GPU_METAL)
+                    if (!d_df2_ring_ && !h_df2_ring_) init_df2_tap_ring();
                     if (d_df2_ring_) {
-                        // Metal UMA zero-blit path: write HC mean directly into unified h_df2_ring_ (<=2 dispatches, 0 blits).
+                        // Zero-bounce GPU tap ring (Metal UMA zero-blit or opt-in CUDA GPU ring):
+                        // write HC mean directly into d_df2_ring_ (<=2 launches, 0 D2H traffic).
                         while (off < n) {
                             const int rslot = (int) ((p0 + off) % kDf2Ring);
                             const int m = std::min(n - off, kDf2Ring - rslot);
@@ -16814,9 +16837,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                                                         (int64_t) nt * n_embd_, n_embd_, hc_, m, st_);
                             off += m;
                         }
-                    } else
-#endif
-                    {
+                    } else {
                         // Prompt prefill (read() or large eval()): write HC mean into dead gr_gate_, then D2H into pinned ring.
                         DFlash2Drafter::tap_hc_mean(r_, gr_gate_, n_embd_, n_embd_, hc_, n, st_);
                         const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
@@ -17198,23 +17219,77 @@ void Qwen4::flush_df2_pending() {
     df2_pending_n_ = 0;
 }
 
+bool Qwen4::df2_gpu_ring_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int env = cuda_detail::parse_optional_bool_env("STRATA_POLY_QWEN4_DF2_GPU_RING");
+    return env > 0;
+#else
+    return false;
+#endif
+}
+
+void Qwen4::init_df2_tap_ring() {
+    if (!df2_ || d_df2_ring_ || h_df2_ring_) return;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    OnCard here(device_, split_);
+    const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
+    const size_t ring_bytes = (size_t) kDf2Ring * tap_floats * sizeof(float);
+    if (df2_gpu_ring_enabled() && ring_bytes > 0) {
+        constexpr uint64_t kDf2GpuRingHeadroom = uint64_t(1) << 30;  // keep > 1 GiB free headroom beyond ring
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t avail = static_cast<uint64_t>(vram_physical_ ? sizing_free_bytes(free_b) : free_b);
+            if (avail > kDf2GpuRingHeadroom && static_cast<uint64_t>(ring_bytes) <= avail - kDf2GpuRingHeadroom) {
+                void* dev_ring = nullptr;
+                if (cudaMalloc(&dev_ring, ring_bytes) == cudaSuccess && dev_ring != nullptr) {
+                    d_df2_ring_ = static_cast<float*>(dev_ring);
+                    df2_ring_dev_owned_ = true;
+                    std::fprintf(stderr,
+                                 "strata-poly: qwen4: STRATA_POLY_QWEN4_DF2_GPU_RING=1 active "
+                                 "(GPU prompt tap ring=%.1f MiB, 0 D2H/H2D bounce)\n",
+                                 (double) ring_bytes / 1048576.0);
+                    return;
+                }
+                (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: STRATA_POLY_QWEN4_DF2_GPU_RING=1 skipped (insufficient VRAM headroom "
+                     "for %.1f MiB ring); falling back to host pinned ring\n",
+                     (double) ring_bytes / 1048576.0);
+    }
+    h_df2_ring_ = (float*) hmalloc(ring_bytes, "DFlash2 prompt tap ring");
+    d_df2_stage_ = (float*) dmalloc((size_t) kDf2StageRows * tap_floats * sizeof(float), "DFlash2 prompt tap stage");
+#endif
+}
+
 void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
     if (!df2_ || n <= 0) return;
+    if (!d_df2_ring_ && !h_df2_ring_) init_df2_tap_ring();
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
     const int64_t keep = df2_->config().use_sliding_window ? df2_->config().sliding_window : kDf2Ring;
     const int64_t end = pos0 + n;
     int64_t cur = std::max(pos0, end - keep);
     std::string err;
-#if defined(STRATA_GPU_METAL)
     if (d_df2_ring_) {
         ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "df2 ring tap event");
         ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 ring wait tap");
         while (cur < end) {
             const int rslot = (int) (cur % kDf2Ring);
             const int m = (int) std::min<int64_t>(end - cur, (int64_t) (kDf2Ring - rslot));
+#if defined(STRATA_GPU_METAL)
             const bool ok = df2_multi_on_
                                 ? df2_->context_slot(bound_, d_df2_ring_ + (size_t) rslot * tap_floats, m, cur, err)
                                 : df2_->context(d_df2_ring_ + (size_t) rslot * tap_floats, m, cur, err);
+#else
+            const bool ok = (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings())
+                                ? df2_->context_slot(bound_, d_df2_ring_ + (size_t) rslot * tap_floats, m, cur, err)
+                                : df2_->context(d_df2_ring_ + (size_t) rslot * tap_floats, m, cur, err);
+#endif
             if (!ok) throw std::runtime_error("DFlash2 prefill context failed: " + err);
             cur += m;
         }
@@ -17223,7 +17298,6 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
         df2_ring_end_ = 0;
         return;
     }
-#endif
     ck(cudaStreamSynchronize(cs(st_)), "df2 ring sync");
     while (cur < end) {
         const int rslot = (int) (cur % kDf2Ring);
@@ -17392,6 +17466,7 @@ void Qwen4::flush_df2_all_pending(bool only_solo, bool only_batch) {
 
 void Qwen4::upload_df2_ring_slot(int s, int64_t pos0, int64_t n) {
     if (!df2_ || n <= 0) return;
+    if (!d_df2_ring_ && !h_df2_ring_) init_df2_tap_ring();
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
     const int64_t keep = df2_->config().use_sliding_window ? df2_->config().sliding_window : kDf2Ring;
     const int64_t end = pos0 + n;
@@ -24103,6 +24178,7 @@ void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
 }
 
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
+    PleWarmer::PauseGuard ple_pause(ple_warmer_);
     const size_t dh = (size_t) hc_dim_;
     if (draft_pos_ < pos_) {
         zero_draft_gap(draft_pos_, pos_ + n);
@@ -24144,6 +24220,7 @@ void Qwen4::curated_head(float* logits, int rows, bool fast_tc) {
 #endif
 
 void Qwen4::draft_step(int32_t token, int i) {
+    PleWarmer::PauseGuard ple_pause(ple_warmer_);
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));

@@ -26,4 +26,10 @@ size_t row_bytes(int ggml_type, int64_t cols) noexcept;
 void dequant_to_q8_planes(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols,
                           int8_t* codes_out, uint16_t* scales_t_out, void* stream);
 
+/// Group-aware dequantizer/requantizer into contiguous `int8_t` codes `[rows][cols]` and transposed
+/// zero-padded FP16 scales `[cols / gsize][prefill_q8::scale_plane_ld(rows)]`.
+/// Supports `gsize == 32` (delegates to dequant_to_q8_planes), `128`, and `256` across Q4_K/Q5_K/Q6_K/IQ4_XS.
+void dequant_to_q8_planes_grp(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols,
+                              int gsize, int8_t* codes_out, uint16_t* scales_t_out, void* stream);
+
 }  // namespace strata::poly::dense_q8_requant
