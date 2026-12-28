@@ -121,6 +121,7 @@
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dense_a10_b32.hpp"
 #include "../../metal/src/poly/dense_a10_b64.hpp"
+#include "../../metal/src/poly/dense_a10_1pass.hpp"
 #include "../../metal/src/poly/dense_a10_row_i8.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
@@ -21580,6 +21581,7 @@ void Engine::alloc() {
         poly::warm_dense_a10_pipelines();
         poly::warm_dense_a10_b32_pipelines();
         poly::warm_dense_a10_b64_pipelines();
+        poly::warm_dense_a10_1pass_pipelines();
         poly::warm_dense_a10_row_i8_pipelines();
         poly::warm_gdn_a10_pipelines();
         poly::warm_moe_a10_pipelines();
@@ -25586,7 +25588,10 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             }
         }
     }
-    if (metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 && n <= 256 && mmq_ && !prompt_lent_ &&
+    const bool dense_i8_pair_opt =
+        (metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 && n <= 256) ||
+        (metal_detail::metal_prefill_a10_dense_enabled() && poly::metal_a10_1pass_i8_fits(n, w1.n_out, w1.n_in));
+    if (dense_i8_pair_opt && mmq_ && !prompt_lent_ &&
         !work_lent_ && w1.type == w2.type && w1.n_in == w2.n_in && w1.n_out == w2.n_out &&
         w1.scale == 1.0f && w2.scale == 1.0f && !(half_sum_guard_ && Mmq::half_sums((int) w1.type))) {
         if (xq_is_half && xq != nullptr && !xh_in && quantize_once() && same_x_ > 0 && mm_rows_active(w1.n_in) && held_xq_ != xq)
@@ -25677,15 +25682,36 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             }
         }
     }
-    if (eff_xh && opt_.metal_optimize && dense_a10_b64_rows_ok(n)) {
-        auto b64_or_b32_ok = [&](const Dev& w) {
-            return w.p && w.scale == 1.0f &&
-                   (poly::metal_dense_a10_b64_fits((int) w.type, w.p, w.n_in, w.n_out, n) ||
-                    (n <= 64 && poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n)));
+    const bool used_1pass = (n >= kStageRows && n <= 512 && poly::metal_a10_1pass_fuse_enabled());
+    if (eff_xh && opt_.metal_optimize && (dense_a10_b64_rows_ok(n) || used_1pass)) {
+        auto half_x_fast_ok = [&](const Dev& w) {
+            if (!w.p || w.scale != 1.0f) return false;
+            if (dense_a10_b64_rows_ok(n) &&
+                (poly::metal_dense_a10_b64_fits((int) w.type, w.p, w.n_in, w.n_out, n) ||
+                 (n <= 64 && poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n)))) {
+                return true;
+            }
+            if (used_1pass) {
+                if (w.type == kTypeBF16 && poly::metal_a10_1pass_bf16_fits(w.n_in, w.n_out, n)) return true;
+                if (w.type == kTypeF32 && poly::metal_a10_1pass_f32rw_fits(w.p, w.n_in, w.n_out, n)) return true;
+                if (poly::metal_a10_1pass_q8k8_fits((int) w.type, w.p, w.n_in, w.n_out, n)) return true;
+                if (mmq_ && Mmq::fits((int) w.type, w.n_out, w.n_in) && mm_rows_active(w.n_in) &&
+                    !(half_sum_guard_ && Mmq::half_sums((int) w.type))) {
+                    return true;
+                }
+            }
+            return false;
         };
-        const bool b1 = b64_or_b32_ok(w1);
-        const bool b2 = b64_or_b32_ok(w2);
+        const bool b1 = half_x_fast_ok(w1);
+        const bool b2 = half_x_fast_ok(w2);
         if (b1 || b2) {
+            std::optional<SameX> same;
+            if (used_1pass) {
+                same.emplace(*this);
+                if (b1 && quantize_once() && mm_rows_active(w1.n_in) && held_xq_ != eff_xh) {
+                    hold_x(x, w1.n_in, n, -1, eff_xh);
+                }
+            }
             if (b1) lin_half(w1, x, y1, n, eff_xh);
             else lin(w1, x, y1, n, xq);
             if (b2) lin_half(w2, x, y2, n, eff_xh);
@@ -25934,14 +25960,42 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // A prompt batch: one matrix product.  The kernel below has a block for every output of every token,
         // and GLM 5.3 Flash's per-head projections are 32,768 outputs a token.
 #if defined(STRATA_GPU_METAL)
+        const bool a10_1pass_bf16_ok =
+            opt_.metal_optimize && w.type == kTypeBF16 && per == w.n_out &&
+            w.scale == 1.0f && w.p != nullptr &&
+            poly::metal_a10_1pass_bf16_fits(w.n_in, w.n_out, n);
+        if (opt_.metal_optimize && w.type == kTypeF32 && per == w.n_out &&
+            w.scale == 1.0f && w.p != nullptr &&
+            poly::metal_a10_1pass_f32rw_fits(w.p, w.n_in, w.n_out, n)) {
+            const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
+            const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
+            const void* xh = (xq_is_half && xq != nullptr) ? xq : (held ? held_xq_ : nullptr);
+            if (!xh && x != nullptr && metal_parallel_depth_ == 0 && (w.n_in % 4) == 0) {
+                drop_held_x();
+                ensure_metal_mqx_buffer(n);
+                if (mqx_ && (size_t) n * (size_t) w.n_in * 2 <= mqx_bytes_) {
+                    to_half(x, mqx_, w.n_in, w.n_in, n, st_);
+                    xh = mqx_;
+                    if (keep) hold_x(x, w.n_in, n, (int) w.type, mqx_);
+                }
+            }
+            if (xh && poly::metal_a10_1pass_f32rw_mul_f16(w.p, xh, y, w.n_in, w.n_out, n, st_)) {
+                return;
+            }
+        }
         const int max_no = metal_small_n_mmvq_max_no();
         const bool skip_bf16_gemm =
+            !a10_1pass_bf16_ok &&
             max_no > 0 && w.type == kTypeBF16 && in_step_ && n <= 64 && per == w.n_out &&
             w.n_out <= std::min(max_no, 1024) && (w.n_in & 3) == 0;
         if (!skip_bf16_gemm && n >= kStageRows && w.type == kTypeBF16) {
             const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
             const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
-            const void* xh = xq_is_half ? xq : (held ? held_xq_ : nullptr);
+            const void* xh = (xq_is_half && xq != nullptr) ? xq : (held ? held_xq_ : nullptr);
+            if (a10_1pass_bf16_ok && xh != nullptr &&
+                poly::metal_a10_1pass_bf16_mul_f16(w.p, xh, y, w.n_in, w.n_out, n, st_)) {
+                return;
+            }
             if (!xh) {
                 drop_held_x();
                 ensure_metal_mqx_buffer(n);
@@ -26084,6 +26138,27 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         const void* x_ptr = use_half ? xq : static_cast<const void*>(x);
         if (poly::metal_dense_a10_row_i8_mul((int) w.type, w.p, x_ptr, use_half, y,
                                              w.n_in, w.n_out, n, st_)) {
+            return;
+        }
+    }
+    if (opt_.metal_optimize &&
+        (xq == nullptr || xq_is_half || (xq == xq_ && x == xn_)) &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        w.scale == 1.0f && w.p != nullptr &&
+        poly::metal_a10_1pass_q8k8_fits((int) w.type, w.p, w.n_in, w.n_out, n)) {
+        const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
+        const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
+        const void* xh = (xq_is_half && xq != nullptr) ? xq : (held ? held_xq_ : nullptr);
+        if (!xh && x != nullptr && metal_parallel_depth_ == 0 && (w.n_in % 4) == 0) {
+            drop_held_x();
+            ensure_metal_mqx_buffer(n);
+            if (mqx_ && (size_t) n * (size_t) w.n_in * 2 <= mqx_bytes_) {
+                to_half(x, mqx_, w.n_in, w.n_in, n, st_);
+                xh = mqx_;
+                if (keep) hold_x(x, w.n_in, n, (int) w.type, mqx_);
+            }
+        }
+        if (xh && poly::metal_a10_1pass_q8k8_mul_f16(w.p, xh, y, w.n_in, w.n_out, n, st_)) {
             return;
         }
     }

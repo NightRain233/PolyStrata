@@ -188,7 +188,7 @@ void set_dense_i8_r256_opt_for_test(int mode) noexcept;
 /// Returns false when STRATA_METAL_DENSE_I8_R256_OPT is off or shape/type/alignment is ineligible.
 bool metal_dense_i8_mul_f32(const void* w, int type, int64_t nr, int64_t nc,
                             const float* x, int64_t total, float* y, void* stream);
-/// Opt-in zero-copy 2-pointer horizontal pairing for R in [128, 256] (nr1 == nr2 <= 512, PersistentWCache backed).
+/// Opt-in zero-copy 2-pointer horizontal pairing for R in [128, 512] (nr1 == nr2 <= 512, PersistentWCache backed).
 /// Returns false when STRATA_METAL_DENSE_I8_R256_OPT or PersistentWCache is off/ineligible (0 B on < 96 GiB).
 bool metal_dense_i8_mul_pair(const void* w1, const void* w2, int type, int64_t nr1, int64_t nr2, int64_t nc,
                              const void* x, bool x_is_f32, int64_t total, float* y1, float* y2, void* stream);
@@ -232,6 +232,27 @@ struct DqStoreLease {
     ~DqStoreLease() { reset(); }
     explicit operator bool() const noexcept { return ptr != nullptr; }
 };
+/// Pre-resolved device pointers for 1-dispatch paired INT8 GEMM inside a MetalParallelScope.
+/// All weight dequants and X quantization complete before returning; callers hold `lease_out`
+/// across the ParallelScope dispatch so DqStore cannot be released concurrently.
+struct PreparedDenseI8Pair {
+    const void* x_i8 = nullptr;
+    const void* xs = nullptr;
+    const void* w1_i8 = nullptr;
+    const void* ws1 = nullptr;
+    const void* w2_i8 = nullptr;
+    const void* ws2 = nullptr;
+    bool ok() const noexcept { return x_i8 && xs && w1_i8 && ws1 && w2_i8 && ws2; }
+};
+/// Pre-warms PersistentWCache for (w1, w2) and pre-quantizes `x` into DqStore strictly BEFORE a
+/// MetalParallelScope, verifies `w1` remained resident after `w2` allocation and 16B alignment of
+/// `ws1`/`ws2`, and populates `out` + `lease_out` so callers can issue a single barrier-free
+/// `metal_a10_1pass_i8_mul_pair(...)` dispatch inside the scope. Fails closed (returns false).
+bool metal_dense_i8_prepare_pair_for_parallel(const void* w1, const void* w2, int type,
+                                              int64_t nr1, int64_t nr2, int64_t nc,
+                                              const void* x, bool x_is_f32, int64_t total,
+                                              void* stream, PreparedDenseI8Pair& out,
+                                              DqStoreLease& lease_out) noexcept;
 /// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
 /// Calls strata::poly::invalidate_dense_i8_x_cache() whenever non-null memory is returned.
 /// The streamless overload conservatively pins DqStore against uncaptured release (unknown caller stream may be capturing).

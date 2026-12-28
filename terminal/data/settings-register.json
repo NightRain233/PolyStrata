@@ -22483,6 +22483,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_A10_1PASS_FUSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10_1pass.cpp",
+     "line": 30,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": false,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 1-pass TGSM-reduction fusion suite (default OFF on all tiers; strictly disabled when STRATA_METAL_AUTOTUNE=0, STRATA_METAL_FORCE_M3=1, or non-Apple10; 0 B persistent scratch VRAM and 0 pipelines when OFF): lossless pure-FP16 TileQ8_0_K8 narrow-N 16x16_ksg8, lossless small-N BF16/F32 direct-rw ksg8 router/indexer, 1-pass INT8 ksg4/ksg2 (nr<=2048 single + paired inside existing R>=128 INT8 path, 0 B split-K partials), and ParallelScope(router || sh_gu) at R>=32 with strict 0 B DqStore guard.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_A10_BATCH_R32",
    "backends": [
     "metal"

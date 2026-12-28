@@ -448,6 +448,7 @@ struct MetalTierDefaults {
     bool df2_topk_vec4 = false;           // STRATA_METAL_DF2_TOPK_VEC4
     int a10_serial_fuse_auto_mask = 0;    // STRATA_METAL_A10_SERIAL_FUSE (bit 0=qsa, bit 1=gdn; never gr)
     int a10_serial_fuse_auto_min_rows = 0;// row threshold for auto serial fuse (64 on Ultra; 0 = none)
+    bool a10_1pass_fuse = false;          // STRATA_METAL_A10_1PASS_FUSE (default OFF on all tiers)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)

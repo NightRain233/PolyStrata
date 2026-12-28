@@ -3,6 +3,7 @@
 #include "dense_a10.hpp"
 #include "dense_a10_b32.hpp"
 #include "dense_a10_b64.hpp"
+#include "dense_a10_1pass.hpp"
 #include "dflash2_a10_test.hpp"
 #include "dflash2_poly.hpp"
 #include "df2_batch_a10.hpp"
@@ -865,6 +866,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.df2_topk_vec4);
     CHECK(d.a10_serial_fuse_auto_mask == 0);
     CHECK(d.a10_serial_fuse_auto_min_rows == 0);
+    CHECK(!d.a10_1pass_fuse);
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     CHECK(!d.m3_bf16_f16);
     CHECK(!d.gdn_wy_m3);
@@ -1031,6 +1033,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.df2_topk_vec4 == ultra_96g);
     CHECK(d.a10_serial_fuse_auto_mask == (ultra_96g ? 3 : 0));
     CHECK(d.a10_serial_fuse_auto_min_rows == (ultra_96g ? 64 : 0));
+    CHECK(!d.a10_1pass_fuse);
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins stay OFF under default 2-arg metal_tier_defaults (m3_broad_opt=false)
     CHECK(!d.m3_bf16_f16);
     CHECK(!d.gdn_wy_m3);
@@ -1348,6 +1351,15 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(a10_serial_fuse_flag_mask() == 3);
         CHECK(a10_serial_fuse_flag_min_rows() == 64);
     }
+    if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
+        CHECK(!a10_1pass_fuse_flag_on());
+    }
+    // Verify override=1 enables flag under autotune=1, and autotune=0 strictly disables even override=1.
+    strata::poly::metal_a10_1pass_fuse_set_override(1);
+    CHECK(a10_1pass_fuse_flag_on());
+    strata::poly::metal_a10_1pass_fuse_set_override(0);
+    CHECK(!a10_1pass_fuse_flag_on());
+    strata::poly::metal_a10_1pass_fuse_set_override(-1);
     if (!std::getenv("STRATA_METAL_PLANAR_Q8_K8")) CHECK(strata::poly::metal_planar_q8_k8_mode() == strata::poly::kPlanarQ8K8Dense);
     if (!std::getenv("STRATA_METAL_PLANAR_Q6K")) CHECK(strata::poly::metal_planar_q6k_mode() == strata::poly::kPlanarQ6KAll);
     if (parse_optional_bool_env("STRATA_METAL_PLANAR_Q6K_TM32_FT1") < 0) CHECK(planar_q6k_tm32_ft1_flag_on());
@@ -1416,6 +1428,12 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(a10_serial_fuse_flag_mask() == 0);
         CHECK(a10_serial_fuse_flag_min_rows() == 0);
     }
+    if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
+        CHECK(!a10_1pass_fuse_flag_on());
+    }
+    strata::poly::metal_a10_1pass_fuse_set_override(1);
+    CHECK(!a10_1pass_fuse_flag_on());  // STRATA_METAL_AUTOTUNE=0 must atomically disable even override=1
+    strata::poly::metal_a10_1pass_fuse_set_override(-1);
     if (!std::getenv("STRATA_METAL_PLANAR_Q8_K8")) CHECK(strata::poly::metal_planar_q8_k8_mode() == strata::poly::kPlanarQ8K8Off);
     if (!std::getenv("STRATA_METAL_PLANAR_Q6K")) CHECK(strata::poly::metal_planar_q6k_mode() == strata::poly::kPlanarQ6KOff);
     if (parse_optional_bool_env("STRATA_METAL_PLANAR_Q6K_TM32_FT1") < 0) CHECK(!planar_q6k_tm32_ft1_flag_on());
@@ -1956,6 +1974,9 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
             CHECK(a10_serial_fuse_flag_mask() == (expect_ultra ? 3 : 0));
             CHECK(a10_serial_fuse_flag_min_rows() == (expect_ultra ? 64 : 0));
         }
+        if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
+            CHECK(!a10_1pass_fuse_flag_on());
+        }
         const MetalTierDefaults d_now = metal_tier_defaults_now();
         CHECK(d_now.df2_batch_early_commit == expect_verified_l2);
         CHECK(d_now.moe_slc4_echunk_auto == expect_pro_slc);
@@ -1984,6 +2005,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(d_now.df2_topk_vec4 == expect_ultra);
         CHECK(d_now.a10_serial_fuse_auto_mask == (expect_ultra ? 3 : 0));
         CHECK(d_now.a10_serial_fuse_auto_min_rows == (expect_ultra ? 64 : 0));
+        CHECK(!d_now.a10_1pass_fuse);
     };
 
     set_hw_topo_override_for_test(&a10_ultra_256g);
