@@ -264,6 +264,57 @@ Its speed, on a card other jobs were using (single runs of the same setting diff
 W4A4 gains nothing measurable on Qwen3.6 and 10% on LFM2.5 (best of five: 15,232 and 16,785 tokens/s), at 2.6-2.8
 times the KL. The file is 2.2 GB smaller than UD-Q4_K_M, so a card that cannot hold either keeps more of its experts.
 
+### Converting ModelOpt NVFP4 safetensors for strata-poly (Qwen4-35B-A3B, Blackwell)
+
+`terminal/tools/nvfp4_poly_pack.py` converts a local ModelOpt NVFP4 Hugging Face safetensors folder for
+Qwen4-35B-A3B (`qwen4exp`) directly into a `strata-poly` GGUF. It uses only Python's standard library and `numpy` (no
+`torch`, `transformers`, or `safetensors` package), streams large tensors in row chunks, checks free disk space before
+writing, and writes through temporary `.part` files before moving them into place.
+
+- **Experts-only NVFP4:** only the trunk routed experts (`blk.0..39.ffn_{gate,up,down}_exps.weight`) are written as
+  ggml NVFP4 (type 40) with their exact FP32 `.scale` vectors. Both plain `F8_E4M3` `weight_scale` tensors and NVIDIA
+  CSF-encoded scales (`.nvfp4_csf_fixed` + `.nvfp4_csf_exceptions`) are supported. Repacking fails closed if any block
+  scale has its sign bit set or is NaN, or if any tensor-level `weight_scale_2` is non-positive or non-finite.
+- **High-precision non-expert weights:** embeddings, `output.weight`, attention, GDN, hyper-connections, shared experts,
+  and the embedded MTP block (`blk.40`) stay in `Q8_0` (default) or `BF16` (`--dense-dtype`, `--mtp-dtype`); norms and
+  routers stay FP32; indexer and PLE projections stay `BF16`.
+- **Two layouts for the PLE n-gram table:** by default (`--ple-mode q8_0`), the tool streams the checkpoint's FP8 PLE
+  shards into shard 2 (`<name>-00002-of-00002.gguf`) beside shard 1 (`<name>-00001-of-00002.gguf`). Pass
+  `--ple-mode none --ple-gguf <existing PLE shard>` to emit a single-file GGUF and reuse an existing Qwen4 PLE shard
+  instead (or `--single-file` to keep everything in one file).
+- **Pure-Python tokenizer synthesis:** builds GGUF tokenizer metadata from `tiktoken.model`, `tokenizer.json`, or
+  `vocab.json` + `merges.txt` (or copies `tokenizer.*` verbatim from `--template-gguf`).
+
+```sh
+# Inspect checkpoint geometry and estimated output sizes
+python3 terminal/tools/nvfp4_poly_pack.py inspect --model <checkpoint dir>
+
+# Convert to a 2-shard strata-poly GGUF and verify bit-exact NVFP4 parity
+python3 terminal/tools/nvfp4_poly_pack.py convert --model <checkpoint dir> \
+    --outfile <out dir>/qwen4-nvfp4.gguf --verify
+
+# Or emit a single-file GGUF and reuse an existing Qwen4 PLE shard
+python3 terminal/tools/nvfp4_poly_pack.py convert --model <checkpoint dir> \
+    --outfile <out dir>/qwen4-nvfp4.gguf --ple-mode none --ple-gguf <existing-ple-shard.gguf> --verify
+
+# Re-verify an existing GGUF against its source checkpoint (--all-experts checks every expert)
+python3 terminal/tools/nvfp4_poly_pack.py verify --model <checkpoint dir> --gguf <model.gguf>
+```
+
+On NVIDIA Blackwell cards (`sm_120` and up), `setup.py` exposes this flow as an explicit opt-in family
+(`--family qwen4-nvfp4`). Existing `--family qwen4` and `--family qwen4-gsq` GGUF defaults do not change:
+
+```sh
+./setup.sh --family qwen4-nvfp4 --safetensors-dir <checkpoint dir> --yes --no-start
+# Optional: --nvfp4-ple-gguf <ple.gguf> --nvfp4-ple-mode q8_0|q4_0|bf16|none --nvfp4-dense-dtype q8_0|bf16 --nvfp4-tmp-dir <dir>
+```
+
+Setup converts and verifies the checkpoint locally, extracts the tokenizer, and writes a run config with
+`STRATA_POLY_CUDA_MOE_NVFP4=1`. Non-Blackwell NVIDIA GPUs (`sm < 120`), AMD HIP, Intel Arc SYCL, and Apple Silicon
+Macs refuse `--family qwen4-nvfp4` explicitly (no silent fallback) and point to `--family qwen4 --model UD-Q4_K_XL` or
+`--family qwen4-gsq --model IQ3_XXS`. End-to-end Blackwell speed and quality measurements for converted Qwen4-35B-A3B
+NVFP4 packs have not been recorded yet.
+
 ## Tests
 
 - `poly_expert_parity MODEL.gguf`: strata-poly's NVFP4 products against ggml's dequantized weights (with
@@ -272,6 +323,8 @@ times the KL. The file is 2.2 GB smaller than UD-Q4_K_M, so a card that cannot h
 - `nvfp4_avx512_parity`: the CPU rows against ggml-cpu (with `--expert`: one whole expert).
 - `mmq_nvfp4_parity`: the prompt path's products against FP64 (with `--real`: rows dumped by `STRATA_DUMP_MOE_INPUT`).
 - `terminal/tools/nvfp4_verify.py` and `terminal/tools/nvfp4_verify_gguf.py`: the conversion, bit for bit.
+- `terminal/tools/nvfp4_poly_pack.py verify` and `python3 -m unittest terminal.tools.test_nvfp4_poly_pack`: bit-exact
+  NVFP4 repack, Experts-Only redline, synthetic `qwen4exp` conversion/verification, and Blackwell `setup.py` gate (GPU-free).
 
 ## NVIDIA's FP4-Local checkpoint
 

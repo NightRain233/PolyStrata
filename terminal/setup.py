@@ -1769,6 +1769,129 @@ QWEN4_FAMILIES = {
     },
 }
 
+# Explicit Blackwell (sm_120+) opt-in family for locally converted ModelOpt NVFP4 HF Safetensors -> strata-poly GGUF.
+# Isolated from FAMILIES, OWN_PATH_FAMILIES, HY4_FAMILIES, and QWEN4_FAMILIES so existing GGUF menus and defaults stay untouched.
+POLY_NVFP4_FAMILIES = {
+    "qwen4-nvfp4": {
+        "title": "Qwen4-35B-A3B (NVFP4, Blackwell)",
+        "by": "ModelOpt NVFP4 Safetensors (converted locally)",
+        "engine": "poly",
+        "arch": "qwen4exp",
+        "tag": "qwen4-nvfp4-",
+        "name": "qwen4-35b-a3b-nvfp4",
+        "profile": "expert-profile-qwen4.txt",
+        "min_cuda_arch": 120,
+        "vision": True,
+        "mmproj_hf": hf(QWEN4_REPO),
+        "mmproj": "mmproj-BF16.gguf",
+        "vision_gb": 0.9,
+        "vision_vram_gb": 1.6,
+        "dflash2_repo": QWEN4_DFLASH2_REPO,
+        "dflash2_hf": hf(QWEN4_DFLASH2_REPO),
+        "dflash2_files": QWEN4_DFLASH2_FILES,
+        "sha256": QWEN4_FILES,
+        "models": {
+            "NVFP4": {
+                "about": "Experts-Only NVFP4 + high-precision dense/MTP (Blackwell sm_120+ opt-in; converted locally from HF Safetensors)",
+                "download_gb": 0.0,
+                "arena_gb": 16.5,
+                "dense_gb": 4.2,
+                "ple_gb": 21.76,
+                "vram_beside_gb": 5.5,
+                "ram_gb": 32,
+            },
+        },
+    },
+}
+
+
+def _parse_cuda_sm_arch(raw) -> int | None:
+    """Parse a CUDA compute-capability arch (e.g. 120, '120', 'sm_120a', '12.0') -> int, or None for non-CUDA."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    s = str(raw).strip().lower()
+    if not s or s.startswith(("gfx", "metal", "sycl", "xe")):
+        return None
+    m = re.fullmatch(r"(?:sm_|compute_)?(\d+)(?:\.(\d+))?(?:a|-real)?", s)
+    if not m:
+        return None
+    if m.group(2) is not None:
+        return int(m.group(1)) * 10 + int(m.group(2))
+    return int(m.group(1))
+
+
+def qwen4_nvfp4_hardware_error(gpu, hip, multi=None, *, platform=None, all_gpus=None) -> str | None:
+    """Return an explicit refusal reason if the detected hardware is not NVIDIA Blackwell CUDA (sm_120+), else None."""
+    rec = "Use --family qwen4 --model UD-Q4_K_XL or --family qwen4-gsq --model IQ3_XXS instead."
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        return (
+            "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+            f"macOS / Apple Silicon Metal is not supported. {rec}"
+        )
+    if hip:
+        desc = f"{gpu.get('name', 'AMD GPU')} ({gpu.get('arch', 'HIP')})" if isinstance(gpu, dict) else "AMD GPU"
+        return (
+            "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+            f"AMD HIP ({desc}) is not supported. {rec}"
+        )
+
+    cards: list[dict] = []
+    if multi:
+        pool = list(all_gpus) if all_gpus is not None else []
+        by_idx = {g.get("index"): g for g in pool if isinstance(g, dict) and "index" in g}
+        if isinstance(gpu, dict) and "index" in gpu and gpu["index"] not in by_idx:
+            by_idx[gpu["index"]] = gpu
+        for idx in multi:
+            if idx not in by_idx:
+                return (
+                    "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+                    f"selected GPU {idx} could not be verified. {rec}"
+                )
+            cards.append(by_idx[idx])
+    elif isinstance(gpu, dict):
+        cards.append(gpu)
+
+    if not cards:
+        return (
+            "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+            f"no compatible NVIDIA CUDA GPU was detected. {rec}"
+        )
+
+    for c in cards:
+        vendor = str(c.get("vendor") or "").strip().lower()
+        name = c.get("name") or f"GPU {c.get('index', '?')}"
+        if vendor and vendor != "nvidia":
+            return (
+                "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+                f"{name} (vendor {vendor}) is not supported. {rec}"
+            )
+        raw_arch = c.get("arch")
+        sm = _parse_cuda_sm_arch(raw_arch)
+        if sm is None:
+            return (
+                "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+                f"{name} ({raw_arch or 'unknown architecture'}) is not supported. {rec}"
+            )
+        if sm < 120:
+            return (
+                "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+                f"{name} is sm_{sm} (< sm_120). {rec}"
+            )
+        if c.get("archs"):
+            raw_list = c["archs"] if isinstance(c["archs"], (list, tuple, set)) else [c["archs"]]
+            for extra_raw in raw_list:
+                extra_sm = _parse_cuda_sm_arch(extra_raw)
+                if extra_sm is None or extra_sm < 120:
+                    label = f"sm_{extra_sm}" if extra_sm is not None else str(extra_raw)
+                    return (
+                        "--family qwen4-nvfp4 requires an NVIDIA Blackwell CUDA GPU (sm_120+); "
+                        f"selected GPU set includes {label} (< sm_120). {rec}"
+                    )
+    return None
+
 # Every model file PolyStrata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
 # download when the server's size is not the pinned one.  The files are fetched from the commits in HF_REVISIONS.
@@ -9531,25 +9654,46 @@ def choices_from_config(cfg_path: Path) -> dict:
         "basinkv_beta": bkv.get("basinkv_beta"),
     }
     tag = cfg_path.stem[len("strata-"):]
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **POLY_NVFP4_FAMILIES}
     all_tagged = [(len(d["tag"]), f) for f, d in {**FAMILIES, **special_fams}.items()
                   if d.get("tag") and tag.startswith(d["tag"])]
     best = max(all_tagged, key=lambda x: x[0])[1] if all_tagged else None
     own = best if best in special_fams else None
-    if own is not None:                                # Qwen3.6 / Hy4-Flash / Qwen4-35B-A3B: own sizes
+    if own is not None:                                # Qwen3.6 / Hy4-Flash / Qwen4-35B-A3B / Qwen4 NVFP4: own sizes
         d = special_fams[own]
         size = next((m for m in d["models"] if m.lower() == tag[len(d["tag"]):].lower()), None)
+        if size is None and own in POLY_NVFP4_FAMILIES:
+            size = next(iter(d["models"]))
         a = cfg.get("args", [])
         ctx = a[a.index("--max-context") + 1] if "--max-context" in a and a.index("--max-context") + 1 < len(a) else None
         kv = a[a.index("--kv") + 1] if "--kv" in a and a.index("--kv") + 1 < len(a) else None
         vis = cfg.get("vision")
-        return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None,
-                "kv": ("nvfp4" if kv == "fp4" else kv) if own in QWEN4_FAMILIES and kv in ("fp16", "q8_0", "q4_0", "nvfp4", "fp4") else None,
-                "vision": ("yes" if "--vision" in a else "none") if d.get("hy4") else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
-                "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
-                "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": cfg.get("layer_split"),
-                "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
-                **bkv_choices}
+        res = {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None,
+               "kv": ("nvfp4" if kv == "fp4" else kv) if (own in QWEN4_FAMILIES or own in POLY_NVFP4_FAMILIES) and kv in ("fp16", "q8_0", "q4_0", "nvfp4", "fp4") else None,
+               "vision": ("yes" if "--vision" in a else "none") if d.get("hy4") else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
+               "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
+               "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": cfg.get("layer_split"),
+               "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
+               **bkv_choices}
+        if own in POLY_NVFP4_FAMILIES:
+            model_arg = a[a.index("--model") + 1] if "--model" in a and a.index("--model") + 1 < len(a) else None
+            ple_arg = a[a.index("--ple-gguf") + 1] if "--ple-gguf" in a and a.index("--ple-gguf") + 1 < len(a) else None
+            mark_data: dict = {}
+            if model_arg:
+                mp = Path(model_arg)
+                mark_file = mp.with_name(mp.name + ".verify.done")
+                if mark_file.is_file():
+                    try:
+                        parsed = json.loads(mark_file.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            mark_data = parsed
+                    except Exception:
+                        pass
+            res["safetensors_dir"] = mark_data.get("source")
+            res["nvfp4_ple_gguf"] = ple_arg or mark_data.get("ple_gguf")
+            res["nvfp4_dense_dtype"] = mark_data.get("dense_dtype")
+            res["nvfp4_ple_mode"] = mark_data.get("ple_mode")
+        return res
     family = best if best in FAMILIES else "qwen"
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     sizes = FAMILIES[family].get("models", MODELS)     # a family's own sizes, where it has them
@@ -9586,7 +9730,7 @@ def _calibration_match(ch: dict, model: str | None, family: str | None) -> bool:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES) | set(POLY_NVFP4_FAMILIES)
     return [c for c in have
             if (ch := choices_from_config(c))["family"] not in skip and _calibration_match(ch, model, family)]
 
@@ -14764,6 +14908,372 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     return start(cfg_path, port)
 
 
+def _inspect_nvfp4_checkpoint(src_dir: Path) -> dict:
+    """Pure-stdlib pre-install inspection of a local HF ModelOpt NVFP4 checkpoint (runs before pip_install/numpy)."""
+    root_cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
+    tc = root_cfg["text_config"] if isinstance(root_cfg.get("text_config"), dict) else root_cfg
+    has_ple_config = bool(tc.get("ple_layer_ids"))
+
+    ple_shards: set[str] = set()
+    idx_path = src_dir / "model.safetensors.index.json"
+    if idx_path.is_file():
+        wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map") or {}
+        for key in wmap:
+            if ".ngram_embedding.shard_" in key and key.endswith(".weight"):
+                ple_shards.add(key)
+    else:
+        for shard_path in sorted(src_dir.glob("*.safetensors")):
+            with open(shard_path, "rb") as fh:
+                raw_len = fh.read(8)
+                if len(raw_len) < 8:
+                    raise ValueError(f"{shard_path.name}: truncated safetensors header")
+                hdr_len = struct.unpack("<Q", raw_len)[0]
+                if hdr_len == 0 or hdr_len > 256 * 1024 * 1024:
+                    raise ValueError(f"{shard_path.name}: invalid safetensors header length {hdr_len}")
+                hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+            for key in hdr:
+                if key != "__metadata__" and ".ngram_embedding.shard_" in key and key.endswith(".weight"):
+                    ple_shards.add(key)
+
+    return {
+        "has_ple_config": has_ple_config,
+        "ple_shard_count": len(ple_shards),
+    }
+
+
+_NVFP4_TOKENIZER_FILES = (
+    "tiktoken.model",
+    "tokenizer.json",
+    "tokenizer-compat/tokenizer.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+)
+
+
+def _nvfp4_source_fingerprint(src_dir: Path, ple_gguf: Path | None = None) -> dict:
+    """Cheap fingerprint of source checkpoint metadata, shards, tokenizer files, and optional PLE GGUF."""
+    cfg_st = (src_dir / "config.json").stat()
+    fp: dict = {"config": [cfg_st.st_size, cfg_st.st_mtime_ns]}
+    idx_path = src_dir / "model.safetensors.index.json"
+    if idx_path.is_file():
+        idx_st = idx_path.stat()
+        fp["index"] = [idx_st.st_size, idx_st.st_mtime_ns]
+    shards = []
+    for p in sorted(src_dir.glob("*.safetensors")):
+        st = p.stat()
+        shards.append([p.name, st.st_size, st.st_mtime_ns])
+    fp["shards"] = shards
+    tok_files = []
+    for rel in _NVFP4_TOKENIZER_FILES:
+        tp = src_dir / rel
+        if tp.is_file():
+            st = tp.stat()
+            tok_files.append([rel, st.st_size, st.st_mtime_ns])
+    fp["tokenizer"] = tok_files
+    if ple_gguf is not None and ple_gguf.is_file():
+        ple_st = ple_gguf.stat()
+        fp["ple_gguf"] = [ple_st.st_size, ple_st.st_mtime_ns]
+    return fp
+
+
+def install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted, *, all_gpus=None):
+    """Explicit Blackwell (sm_120+) opt-in installer for --family qwen4-nvfp4:
+    converts a local ModelOpt NVFP4 HF Safetensors checkpoint via terminal/tools/nvfp4_poly_pack.py convert --verify,
+    extracts the tokenizer, seeds expert-profile-qwen4.txt, and writes a strata-poly run config with
+    STRATA_POLY_CUDA_MOE_NVFP4=1."""
+    hw_err = qwen4_nvfp4_hardware_error(gpu, hip, multi, all_gpus=all_gpus)
+    if hw_err:
+        fail(hw_err)
+
+    fam = POLY_NVFP4_FAMILIES[family]
+    title = fam["title"]
+    model = a.model or next(iter(fam["models"]))
+    if model not in fam["models"]:
+        fail(f"{title} has no {model} model size", "choose one of: " + ", ".join(fam["models"]))
+    md = fam["models"][model]
+
+    st_raw = getattr(a, "safetensors_dir", None)
+    if not st_raw:
+        fail(
+            f"--family {family} requires --safetensors-dir pointing to a local HF ModelOpt NVFP4 checkpoint folder",
+            "example: ./setup.sh --family qwen4-nvfp4 --safetensors-dir /path/to/Qwen4-35B-A3B-NVFP4 --yes --no-start",
+        )
+    src_dir = Path(st_raw).expanduser().resolve()
+    if not src_dir.is_dir() or not (src_dir / "config.json").is_file():
+        fail(
+            f"--safetensors-dir {src_dir} is not a valid Hugging Face checkpoint directory (missing config.json)",
+            "point --safetensors-dir at the folder containing config.json and the .safetensors shards",
+        )
+
+    ple_gguf_raw = getattr(a, "nvfp4_ple_gguf", None)
+    ple_gguf = Path(ple_gguf_raw).expanduser().resolve() if ple_gguf_raw else None
+    if ple_gguf is not None and not ple_gguf.is_file():
+        fail(f"--nvfp4-ple-gguf {ple_gguf} does not exist")
+
+    ple_mode = "none" if ple_gguf is not None else (getattr(a, "nvfp4_ple_mode", None) or "q8_0")
+    dense_dtype = getattr(a, "nvfp4_dense_dtype", None) or "q8_0"
+    tmp_dir_raw = getattr(a, "nvfp4_tmp_dir", None)
+
+    try:
+        ckpt_info = _inspect_nvfp4_checkpoint(src_dir)
+    except Exception as exc:
+        fail(f"could not inspect --safetensors-dir {src_dir}: {exc}")
+
+    has_ple_config = bool(ckpt_info.get("has_ple_config"))
+    has_ple_shards = int(ckpt_info.get("ple_shard_count") or 0) > 0
+
+    if ple_gguf is not None or ple_mode == "none" or not has_ple_shards:
+        eff_ple_mode = "none"
+    else:
+        eff_ple_mode = ple_mode
+
+    if has_ple_config and eff_ple_mode == "none" and ple_gguf is None:
+        fail(
+            f"{src_dir} configures a PLE n-gram table, so strata-poly cannot boot without PLE weights",
+            "pass --nvfp4-ple-gguf <existing-ple-shard.gguf> to reuse an existing Qwen4 PLE shard, "
+            "or use --nvfp4-ple-mode q8_0|q4_0|bf16 (when PLE shards are present in the checkpoint)",
+        )
+
+    say()
+    say(f"  {title} - {fam['by']}: {md['about']}")
+    ok(f"model: {title} ({model})")
+    ok(f"source checkpoint: {src_dir}")
+    if cuda_tk == 12:
+        warn(f"{title} with CUDA 12 is compiled locally; Blackwell sm_120a NVFP4 kernels require CUDA 12.8+ or CUDA 13")
+
+    slug = re.sub(r"[^a-z0-9]+", "-", src_dir.name.lower()).strip("-") or "nvfp4"
+    tag = fam["tag"] + slug
+    folder = Path(a.models_dir) / tag
+
+    if eff_ple_mode == "none":
+        out_gguf = folder / f"{slug}.gguf"
+        shard2 = None
+    else:
+        out_gguf = folder / f"{slug}-00001-of-00002.gguf"
+        shard2 = folder / f"{slug}-00002-of-00002.gguf"
+
+    vram_gb = float(gpu.get("vram_gb") or 0.0)
+    if multi:
+        cards = {g["index"]: g for g in (all_gpus if all_gpus is not None else gpus())}
+        vram_gb = sum(cards[i]["vram_gb"] for i in multi if i in cards) - 2.0 * (len(multi) - 1)
+
+    vision = "none"
+    if fam.get("vision") is True:
+        auto = "gpu" if vram_gb >= POLY_VISION_GPU_GB else "cpu"
+        if a.vision:
+            vision = {"yes": auto, "no": "none"}.get(a.vision, a.vision)
+        else:
+            vision = auto if ask("Do you want images?", ["y", "n"], "n", a.yes) == "y" else "none"
+        ok("images: " + {"none": "off", "gpu": "on", "cpu": "on (encoder on the CPU)"}[vision])
+
+    if a.context is not None:
+        ctx = a.context
+        if not 16 <= ctx <= 1048576:
+            fail(f"--context {ctx}: {title} takes 16 to 1048576 tokens")
+    else:
+        ctx = POLY_CONTEXTS[int(ask("Context?", [str(i) for i in range(1, len(POLY_CONTEXTS) + 1)],
+                                    str(POLY_CONTEXTS.index(32768) + 1), a.yes)) - 1]
+    ok(f"context: {ctx} tokens")
+
+    cfg_path = ROOT / f"strata-{tag.lower()}.json"
+    earlier = adopted if adopted is not None and adopted.name == cfg_path.name else None
+    kv = a.kv or poly_saved_kv([cfg_path, earlier])
+    if kv in ("nvfp4", "fp4"):
+        kv = "nvfp4"
+    elif kv and kv not in ("fp16", "q8_0", "q4_0"):
+        warn(f"--kv {kv} is not used with {title} on strata-poly: keeping fp16 attention caches")
+        kv = None
+    elif kv == "fp16":
+        kv = None
+
+    conv = poly_saved_conv([cfg_path, earlier])
+    if conv is None:
+        room = ram >= md["ram_gb"] + POLY_CONV_CACHE_MIB / 1024
+        conv = "auto" if ask("Keep several conversations in RAM?", ["y", "n"], "y" if room else "n",
+                             a.yes) == "y" else 0
+
+    drafter = getattr(a, "drafter", None)
+    draft_choice = poly_draft_on(a, [cfg_path, earlier])
+    df2_pick = getattr(a, "dflash2_drafter", None) or "radixark"
+    df2_repo, df2_files, df2_folder = QWEN4_DFLASH2_DRAFTERS[df2_pick]
+    df2_hf = fam["dflash2_hf"] if df2_pick == "radixark" else hf(df2_repo)
+    if df2_pick == "radixark":
+        df2_files = fam["dflash2_files"]
+
+    step(3, "Python packages")
+    pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
+                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+
+    step(4, "the strata-poly engine")
+    llama = get_llama_cpp()
+    if llama:
+        ok(f"llama.cpp checkout {llama} (STRATA_GGML_DIR)")
+    if not a.build and cuda_tk != 12:
+        get_poly_prebuilt(gpu)
+    prev = ROOT / ENGINE_POLY_DIR / "BUILD.json"
+    prev_meta = json.loads(prev.read_text(encoding="utf-8")) if prev.exists() else {}
+    portable = bool(WIN and (getattr(a, "max_compatibility", False) or
+                             (not a.build and prev_meta.get("portable"))))
+    fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
+    eng = build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
+    lib_dirs = engine_lib_dirs(eng)
+    ok(f"engine: {eng / POLY_EXE}")
+
+    step(5, f"converting {title} from Safetensors")
+    folder.mkdir(parents=True, exist_ok=True)
+    verify_mark = out_gguf.with_name(out_gguf.name + ".verify.done")
+    want_mark = {
+        "source": str(src_dir),
+        "outfile": str(out_gguf),
+        "dense_dtype": dense_dtype,
+        "ple_mode": eff_ple_mode,
+        "ple_gguf": str(ple_gguf) if ple_gguf is not None else None,
+        "source_fp": _nvfp4_source_fingerprint(src_dir, ple_gguf=ple_gguf),
+    }
+    existing_mark = None
+    if verify_mark.is_file():
+        try:
+            existing_mark = json.loads(verify_mark.read_text(encoding="utf-8"))
+        except Exception:
+            existing_mark = None
+    shard2_ok = True if shard2 is None else shard2.is_file()
+    converted_now = False
+    if out_gguf.is_file() and shard2_ok and verify_mark.is_file() and existing_mark == want_mark:
+        ok(f"{out_gguf.name} already converted and verified")
+    else:
+        pack_tool = ROOT / "tools" / "nvfp4_poly_pack.py"
+        if not pack_tool.is_file():
+            pack_tool = Path(__file__).resolve().parent / "tools" / "nvfp4_poly_pack.py"
+        conv_cmd = [
+            sys.executable, str(pack_tool), "convert",
+            "--model", str(src_dir),
+            "--outfile", str(out_gguf),
+            "--dense-dtype", dense_dtype,
+            "--ple-mode", eff_ple_mode,
+            "--verify",
+        ]
+        if ple_gguf is not None:
+            conv_cmd += ["--ple-gguf", str(ple_gguf)]
+        if tmp_dir_raw:
+            conv_cmd += ["--tmp-dir", str(Path(tmp_dir_raw).expanduser())]
+        run(conv_cmd)
+        verify_mark.write_text(json.dumps(want_mark, indent=2) + "\n", encoding="utf-8")
+        converted_now = True
+        ok(f"converted and bit-exact verified: {out_gguf.name}")
+
+    mmproj = None
+    if vision != "none" and fam.get("mmproj"):
+        mmproj = folder / fam["mmproj"]
+        if not (mmproj.exists() and done(mmproj)):
+            if not share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
+                download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
+        if mmproj.name in fam["sha256"]:
+            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=False)
+        ok(f"vision encoder: {mmproj}")
+
+    dflash2_dir = None
+    if drafter == "dflash2" and draft_choice:
+        dflash2_dir = data / "drafters" / df2_folder
+        dflash2_dir.mkdir(parents=True, exist_ok=True)
+        for fname, (fsize, fsha) in df2_files.items():
+            dst = dflash2_dir / fname
+            if not (dst.exists() and done(dst)):
+                download(df2_hf + fname, dst, f"DFlash2 drafter ({fname})")
+            verify_sha256(dst, fsize, fsha)
+        ok(f"DFlash2 drafter: {dflash2_dir}")
+
+    step(6, "preparing the model for PolyStrata")
+    pack = find_in([data, *elsewhere], f"packs/{tag.lower()}") or data / "packs" / tag.lower()
+    if converted_now or not (pack / "tokenizer" / "vocab.json").exists():
+        tok_tool = ROOT / "tools" / "strata_tokenizer.py"
+        if not tok_tool.is_file():
+            tok_tool = Path(__file__).resolve().parent / "tools" / "strata_tokenizer.py"
+        run([sys.executable, str(tok_tool), "--gguf", str(out_gguf), "--out", str(pack)],
+            env=dict(os.environ, **gguf_py_env()))
+    profile = prepare_expert_profile(pack, fam.get("profile"))
+    ok(f"model prepared: {pack}")
+
+    step(7, "writing the start script")
+    args = ["--model", str(out_gguf), "--max-context", str(ctx), "--expert-profile", str(profile)]
+    if ple_gguf is not None:
+        args += ["--ple-gguf", str(ple_gguf)]
+    if dflash2_dir is not None:
+        args += ["--draft-model", str(dflash2_dir / "model.safetensors")]
+    elif not draft_choice:
+        args.append("--no-draft")
+    if conv:
+        args += ["--conversation-cache-mib", str(conv)]
+    if kv:
+        args += ["--kv", kv]
+    if a.vram_reserve_mib is not None:
+        args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
+    cores = cpu_cores()
+    threads = hybrid_pool_workers(cores)
+    if threads is not None:
+        args += ["--threads", str(threads)]
+
+    cfg = {
+        "exe": str(eng / POLY_EXE),
+        "args": args,
+        "cwd": str(ROOT),
+        "tokenizer": str(pack / "tokenizer"),
+        "model_name": f"{fam['name']}-{slug}",
+        "display_name": f"{title} ({slug})",
+        "arch": fam["arch"],
+        "env": {"STRATA_POLY_CUDA_MOE_NVFP4": "1"},
+        "log": str(ROOT / f"strata-{tag.lower()}.log"),
+        "lib_dirs": lib_dirs,
+        "port": port,
+    }
+    if not draft_choice:
+        cfg["mtp"] = False
+    elif dflash2_dir is not None:
+        cfg["drafting"] = "dflash2"
+    if multi:
+        cfg["gpu"], cfg["gpus_asked"] = multi, True
+        cfg["layer_split"] = a.layer_split or "auto"
+        ok(f"layer split across GPUs {multi} ({cfg['layer_split']})")
+    elif gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if cuda_tk == 12:
+        cfg["cuda"] = 12
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    if vision != "none" and mmproj is not None:
+        vt = vision_tokens(getattr(a, "vision_tokens", None), vision, cfg_path if cfg_path.is_file() else earlier)
+        cfg["vision"] = {"exe": str(eng / VEXE), "mmproj": str(mmproj), "model": str(out_gguf),
+                         "gpu": vision == "gpu", "max_tokens": vt}
+        if vision == "cpu":
+            cfg["vision"]["threads"] = max(1, (os.cpu_count() or 8) // 2)
+    if a.parallel is not None:
+        cfg["parallel"] = a.parallel if a.parallel >= 2 else 1
+    poly_kv_whole(cfg)
+    warm_start_into(cfg, a)
+
+    def _after_carry(done: dict) -> None:
+        if draft_choice:
+            done.pop("mtp", None)
+
+    write_setup_config(cfg_path, cfg, earlier, after_carry=_after_carry)
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
 def resolve_custom_gguf(path_str: str, check: bool = False) -> tuple[str, str, list[Path]]:
     """--custom-gguf PATH: inspect the GGUF header, match it to a family/model,
     and return (family, model, [shard paths]).  `check`: --check (nothing is installed)."""
@@ -15295,17 +15805,19 @@ def main() -> int:
                                               and (not _peek("--family") or retired.is_name(_peek("--family"))))):
         say("  " + retired.NOT_OFFERED)                # DeepSeek: no longer offered (strata_control/retired.py)
         return 2
+    if sys.platform == "darwin" and _peek("--family") in POLY_NVFP4_FAMILIES:
+        fail(qwen4_nvfp4_hardware_error(None, False, platform="darwin"))
     _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode) and Hy4-Flash go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **POLY_NVFP4_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in f["models"] for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.values())):
+                and not any(model_alias(_peek("--model")) in f["models"] for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **POLY_NVFP4_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(QWEN4_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(QWEN4_FAMILIES) + list(POLY_NVFP4_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, glm = GLM 5.3 Flash (docs/GLM.md), deepseek = "
                          "DeepSeek V4 Flash, lfm25 = LFM2.5-24B-A2B, flint = Flint 40B-A2.5B, qwen36 = "
                          "Qwen3.6-35B-A3B on strata-poly, groot = Groot 19B-A3B (experimental; docs/models/groot.md), "
@@ -15317,12 +15829,14 @@ def main() -> int:
                          "requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash on "
                          "the Strata project's own engine (SQ-64 / SQ-96 / SQ-128), qwen4 = Qwen4-35B-A3B on "
                          "strata-poly, qwen4-gsq = the same model in ISTA-DASLab's GSQ-RCO builds, "
-                         "qwen4-gsq-swift = UkisAI's Swift fine-tune in the same builds (docs/models/qwen4.md)")
+                         "qwen4-gsq-swift = UkisAI's Swift fine-tune in the same builds, qwen4-nvfp4 = locally "
+                         "converted ModelOpt NVFP4 Qwen4-35B-A3B on Blackwell sm_120+ CUDA (docs/models/qwen4.md)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys(
         [*MODELS, *(m for f in FAMILIES.values() for m in f.get("models", {})),
          *(m for f in PREVIEW_FAMILIES.values() for m in f["models"]),
          *(m for f in HY4_FAMILIES.values() for m in f["models"]),
-         *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
+         *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
+         *(m for f in POLY_NVFP4_FAMILIES.values() for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -15524,6 +16038,16 @@ def main() -> int:
                     help="cuda = NVIDIA (default), hip = AMD RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
                          "Linux or Windows (chosen by itself when the PC has no NVIDIA card PolyStrata can use), "
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
+    ap.add_argument("--safetensors-dir", metavar="DIR",
+                    help="local Hugging Face ModelOpt NVFP4 Safetensors checkpoint folder for --family qwen4-nvfp4")
+    ap.add_argument("--nvfp4-ple-gguf", metavar="FILE",
+                    help="existing Qwen4 PLE shard-2 GGUF to reuse via --ple-gguf with --family qwen4-nvfp4")
+    ap.add_argument("--nvfp4-ple-mode", choices=["q8_0", "q4_0", "bf16", "none"], default="q8_0",
+                    help="PLE n-gram table output format for --family qwen4-nvfp4 (default: q8_0)")
+    ap.add_argument("--nvfp4-dense-dtype", choices=["q8_0", "bf16"], default="q8_0",
+                    help="dense/attention/GDN/HC tensor format for --family qwen4-nvfp4 (default: q8_0)")
+    ap.add_argument("--nvfp4-tmp-dir", metavar="DIR",
+                    help="optional temporary staging directory for --family qwen4-nvfp4 conversion")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     a._custom_gguf_shards = None                      # set by --custom-gguf; None means "not using your own file"
@@ -15549,8 +16073,8 @@ def main() -> int:
         return 2
     # a strata-poly family's own size (FAMILIES[f]["models"]) is checked by poly_setup, which names the family
     if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and \
-            a.family not in QWEN4_FAMILIES and not any(a.model in d.get("models", {}) for d in FAMILIES.values()):
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.items()
+            a.family not in QWEN4_FAMILIES and a.family not in POLY_NVFP4_FAMILIES and not any(a.model in d.get("models", {}) for d in FAMILIES.values()):
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **POLY_NVFP4_FAMILIES}.items()
                                                               if a.model in d["models"]))
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
@@ -15588,9 +16112,13 @@ def main() -> int:
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
             return mac_control_setup(a)
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
+        if a.family in POLY_NVFP4_FAMILIES:
+            fail(qwen4_nvfp4_hardware_error({"name": "Intel Arc (SYCL)", "arch": "sycl", "vendor": "intel"}, False))
         if CONTROL:
             return intel_control_setup(a)
         return sycl_setup(sys.argv[1:])
+    if a.backend == "hip" and a.family in POLY_NVFP4_FAMILIES:
+        fail(qwen4_nvfp4_hardware_error(None, True))
     if a.resident_budget_gib is not None and not a.resident_budget_gib > 0:
         ap.error("--resident-budget-gib takes a number of GiB above 0, e.g. --resident-budget-gib 32")
     if a.vision_tokens is not None and a.vision_tokens < 1:
@@ -15625,7 +16153,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    say("PolyStrata - " + ({**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.get(a.family) or {}).get("title",
+    say("PolyStrata - " + ({**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **POLY_NVFP4_FAMILIES}.get(a.family) or {}).get("title",
                                                                                   "Qwen3.8-Flash-Next, GLM 5.3 Flash and smaller MoE models")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -15653,10 +16181,21 @@ def main() -> int:
         prev = previous_config(elsewhere, load_settings())   # up like the last one, from the files already here
         if prev is not None:
             ch = choices_from_config(prev)
-            if ch["model"]:
+            _adopt_ok = bool(ch["model"])
+            if _adopt_ok and ch["family"] in POLY_NVFP4_FAMILIES:
+                _st = ch.get("safetensors_dir")
+                _adopt_ok = bool(_st) and Path(_st).is_dir() and (Path(_st) / "config.json").is_file()
+            if _adopt_ok:
                 say(f"  Found your earlier install in {prev.parent} ({prev.stem[len('strata-'):]}): setting up this "
                     "copy the same way - the model files are reused, nothing big is downloaded.")
                 a.family, a.model, a.context = ch["family"], ch["model"], a.context or ch["context"]
+                if ch["family"] in POLY_NVFP4_FAMILIES:
+                    a.safetensors_dir = a.safetensors_dir or ch.get("safetensors_dir")
+                    a.nvfp4_ple_gguf = a.nvfp4_ple_gguf or ch.get("nvfp4_ple_gguf")
+                    if ch.get("nvfp4_dense_dtype") and _peek("--nvfp4-dense-dtype") is None:
+                        a.nvfp4_dense_dtype = ch["nvfp4_dense_dtype"]
+                    if ch.get("nvfp4_ple_mode") and _peek("--nvfp4-ple-mode") is None:
+                        a.nvfp4_ple_mode = ch["nvfp4_ple_mode"]
                 adopted = prev
                 a.kv = a.kv or ch["kv"]
                 a.vision = a.vision or ch["vision"]
@@ -15712,7 +16251,7 @@ def main() -> int:
         if poly_config(pick_data):
             warn("--calibrate measures settings of the Qwen engine: strata-poly has none of them, so nothing is "
                  "tuned")
-        elif choices_from_config(pick_cfg)["family"] in (set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)):
+        elif choices_from_config(pick_cfg)["family"] in (set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES) | set(POLY_NVFP4_FAMILIES)):
             warn("--calibrate measures settings of the Qwen engine: this model family has none of them, so nothing is "
                  "tuned")
         elif not calibrate_config(pick_cfg):           # #447: said again where it is not lost above the start
@@ -15857,7 +16396,7 @@ def main() -> int:
            + f", compute capability {cc(gpu)}, driver {gpu['driver']}")
         # one engine per model: its oldest card decides
         cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu),
-                                   poly=FAMILIES.get(a.family, {}).get("engine") == "poly")
+                                   poly=FAMILIES.get(a.family, {}).get("engine") == "poly" or a.family in POLY_NVFP4_FAMILIES)
         if why:
             (warn if cuda_tk == 13 or str(a.cuda) == "12" else ok)(f"CUDA {cuda_tk}: {why}")
         min_driver = CUDA12_COMPAT_DRIVER if cuda_tk == 12 else MIN_DRIVER
@@ -15877,7 +16416,7 @@ def main() -> int:
     need = min(d["ram_gb"] for d in MODELS.values() if not d.get("mem_total"))   # Gyro counts VRAM + RAM: not a RAM floor
     low_ok = low_ram_fits("IQ1_M", ram, low_ram_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
     # a family of strata-poly has its own estimate of the RAM it wants, by size and card (poly_setup)
-    own_ram = FAMILIES.get(a.family, {}).get("engine") == "poly" or a.family in QWEN4_FAMILIES   # OWN_PATH_FAMILIES / QWEN4_FAMILIES are not in FAMILIES
+    own_ram = FAMILIES.get(a.family, {}).get("engine") == "poly" or a.family in QWEN4_FAMILIES or a.family in POLY_NVFP4_FAMILIES   # OWN_PATH_FAMILIES / QWEN4_FAMILIES are not in FAMILIES
     if ram < need - 4 and not a.check and not low_ok and not own_ram:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
         # bigger GPU does not lower this.  The owner's rule: a stop by default, a risk the user can take (--model
@@ -15927,6 +16466,10 @@ def main() -> int:
                  "use Linux for an AMD card on this CPU, or an NVIDIA card")
         a.build = True
     if a.check:
+        if a.family in POLY_NVFP4_FAMILIES:
+            hw_err = qwen4_nvfp4_hardware_error(gpu, hip, multi, all_gpus=amd if hip else found)
+            if hw_err:
+                fail(hw_err)
         say()
         any_fits = False
         for m, d in MODELS.items():
@@ -16003,6 +16546,9 @@ def main() -> int:
         return install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: strata-poly engine (native 2-shard GGUF)
         return install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted)
+    if family in POLY_NVFP4_FAMILIES:                  # Qwen4-35B-A3B NVFP4 (Blackwell sm_120+ opt-in, local conversion)
+        return install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted,
+                                   all_gpus=amd if hip else found)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

@@ -643,3 +643,35 @@ and UI OCR checks passed across OpenAI and Anthropic endpoints with zero leftove
 
 Not yet measured on Apple Silicon: 64 GB / 256 GB M5 Metal Qwen4 Vision, `UD-Q3_K_XL` / `UD-Q4_K_XL` multimodal runs,
 and non-Mac CUDA/HIP `--fast-warmup`.
+
+## Local ModelOpt NVFP4 checkpoints (Blackwell `sm_120+` opt-in)
+
+Users with an NVIDIA Blackwell GPU (`sm_120` or newer) and a local ModelOpt NVFP4 Hugging Face safetensors folder can
+convert and install it directly for `strata-poly` using `--family qwen4-nvfp4`. Existing `--family qwen4` and
+`--family qwen4-gsq` GGUF defaults and menus stay unchanged.
+
+```bash
+# Linux (NVIDIA Blackwell sm_120+): Windows uses START-HERE.bat with the same flags
+./setup.sh --family qwen4-nvfp4 --safetensors-dir /path/to/qwen4-modelopt-nvfp4 --yes --no-start
+```
+
+Setup calls `terminal/tools/nvfp4_poly_pack.py` (pure Python standard library + `numpy`, no `torch` or `transformers`)
+to convert the checkpoint locally, verifies bit-exact NVFP4 parity, extracts the tokenizer, and writes a run config
+with `STRATA_POLY_CUDA_MOE_NVFP4=1`:
+
+- **Experts-only NVFP4:** only trunk routed experts (`blk.0..39.ffn_{gate,up,down}_exps.weight`) are repacked without
+  loss to NVFP4 (type 40) with their exact FP32 `.scale` vectors. Embeddings, `output.weight`, attention, GDN,
+  hyper-connections, routers, shared experts, PLE projections, and the embedded MTP block (`blk.40`) stay in high
+  precision (`Q8_0` default or `BF16`; F32 norms/routers).
+- **Optional setup flags:** `--nvfp4-ple-gguf <path>` reuses an existing Qwen4 PLE shard-2 GGUF and skips rebuilding
+  the PLE table; `--nvfp4-ple-mode {q8_0,q4_0,bf16,none}` sets the PLE format when building locally (default `q8_0`);
+  `--nvfp4-dense-dtype {q8_0,bf16}` sets dense matrix precision (default `q8_0`); `--nvfp4-tmp-dir <dir>` puts
+  temporary `.part` files on another disk.
+- **Standalone converter & verifier:** run `python3 terminal/tools/nvfp4_poly_pack.py inspect|convert|verify` directly
+  (supports `tiktoken.model`, `tokenizer.json`, and `vocab.json` + `merges.txt`, or `--template-gguf`); see
+  [docs/NVFP4.md](../NVFP4.md#converting-modelopt-nvfp4-safetensors-for-strata-poly-qwen4-35b-a3b-blackwell) for
+  full flags and details.
+- **Hardware gate:** non-Blackwell NVIDIA GPUs (`sm < 120`), AMD HIP, Intel Arc SYCL, and Apple Silicon Macs refuse
+  `--family qwen4-nvfp4` explicitly with no silent fallback, and recommend `--family qwen4 --model UD-Q4_K_XL` or
+  `--family qwen4-gsq --model IQ3_XXS`. Real-hardware Blackwell speed and quality numbers for converted Qwen4-35B-A3B
+  NVFP4 checkpoints have not been measured yet.
