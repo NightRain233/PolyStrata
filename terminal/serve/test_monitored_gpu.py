@@ -61,7 +61,8 @@ class MonitoredGpu(unittest.TestCase):
                 self.assertIn("MI50", telemetry.gpu_reader(0, amd=True).name(), "card 0 is the idle one the Monitor used to read")
 
     def test_the_server_sets_its_card_through_monitored_gpu(self):
-        src = Path(server.__file__).read_text(encoding="utf-8")
+        src = (Path(server.__file__).read_text(encoding="utf-8") + "\n"
+               + (Path(server.__file__).parent / "server_parts" / "launcher.py").read_text(encoding="utf-8"))
         self.assertIn('svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))', src)
 
 
