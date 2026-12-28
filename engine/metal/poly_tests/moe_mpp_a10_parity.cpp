@@ -28,6 +28,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace p = strata::poly;
@@ -2821,9 +2822,8 @@ int test_gu_f16_k256_parity(g::Stream s) {
         if (!exec_one(1, tn16_with_k256, d_fo_k256, k256_v, tn16_with_k256 ? "k256=1+tn16=1" : "k256=1")) return;
 
         const AccMetrics m = measure_accuracy(k256_v, base_v);
-        // K-split FP32 accumulation ((C0+C2)+(C1+C3) vs C0+C1+C2+C3) can cross an FP16 halfway tie in hs
-        // by 1 FP16 ULP (rel_l2 stays <= 1e-4 and cos >= 0.999999; at |x|=1000 unclamped, 1 FP16 ULP at 65504 is 32).
-        const double max_abs_lim = is_outlier ? 20.0 : 1e-2;
+        // Sequential C0->C1->C2->C3 accumulation matches tn16 parity bounds against 8-SG TN=64 baseline.
+        const double max_abs_lim = is_outlier ? 1.0 : 1e-3;
         const double max_rel_lim = 1e-4;
         if (m.non_finite != 0 || m.cos < 0.999999 || m.rel_l2 > max_rel_lim || m.max_abs > max_abs_lim) {
             std::printf("FAIL k256 %s: cos=%.7f rel_l2=%.6f max_abs=%.6f non_finite=%d\n",
@@ -3074,8 +3074,8 @@ int test_gu_f16_k256_parity(g::Stream s) {
                                                            d_b1.read(size_t(n1) * size_t(pool.n_embd)));
                     const AccMetrics m2 = measure_accuracy(d_k2.read(size_t(n2) * size_t(pool.n_embd)),
                                                            d_b2.read(size_t(n2) * size_t(pool.n_embd)));
-                    if (m1.non_finite != 0 || m1.cos < 0.999999 || m1.rel_l2 > 1e-4 || m1.max_abs > 1e-2 ||
-                        m2.non_finite != 0 || m2.cos < 0.999999 || m2.rel_l2 > 1e-4 || m2.max_abs > 1e-2) {
+                    if (m1.non_finite != 0 || m1.cos < 0.999999 || m1.rel_l2 > 1e-4 || m1.max_abs > 1e-3 ||
+                        m2.non_finite != 0 || m2.cos < 0.999999 || m2.rel_l2 > 1e-4 || m2.max_abs > 1e-3) {
                         std::printf("FAIL k256 unsync_burst(96+16): m1(cos=%.7f rel=%.6f max=%.6f) m2(cos=%.7f rel=%.6f max=%.6f)\n",
                                     m1.cos, m1.rel_l2, m1.max_abs, m2.cos, m2.rel_l2, m2.max_abs);
                         ++bad;
@@ -3163,6 +3163,208 @@ int test_gu_f16_k256_parity(g::Stream s) {
         run_cmp(pool_q3_dn, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
                 "Q4K+IQ3S k256_gu_q3_dn(ind=2)");
         p::metal_moe_mpp_a10_set_q3_override(-1);
+    }
+
+    // 6. Determinism & Row-Permutation Invariance across Q4_K+Q6_K, Q5_K+Q5_K, Q6_K+Q4_K, Q8_0+Q8_0
+    //    with hot experts straddling M_CAP=128 (m_rows in {129, 145, 161, 192, 257}) under both
+    //    plan_fused_1tg (n=200, n_ent=1600<=2048) and plan_place_v2 (n=264, n_ent=2112>2048):
+    //      (a) 5x repeat bit-exactness (memcmp == 0, max_abs == 0.0f)
+    //      (b) Token row-permutation invariance (permute xn/ids/wts/fo_init, unpermute fo -> memcmp == 0)
+    //      (c) Bit-exactness vs TN16 (k256=0, tn16=1: identical C0..C3 order & a10_swiglu -> memcmp == 0)
+    {
+        auto make_hot_multi_tile_routing = [&](int n, int n_exp, int n_used, uint64_t seed,
+                                               std::vector<int32_t>& ids, std::vector<float>& wts) {
+            const size_t total_ent = size_t(n) * size_t(n_used);
+            const int counts[] = {257, 192, 145, 129, 161, 65, 64, 32, 16, 5, 1};
+            std::vector<int32_t> flat;
+            flat.reserve(total_ent);
+            int eid = 3;
+            for (int c : counts) {
+                for (int i = 0; i < c && flat.size() + 8 < total_ent; ++i) flat.push_back(eid);
+                eid = (eid + 17) % n_exp;
+            }
+            while (flat.size() + 8 < total_ent) {
+                const int take = std::min(23, int(total_ent - 8 - flat.size()));
+                for (int i = 0; i < take; ++i) flat.push_back(eid);
+                eid = (eid + 17) % n_exp;
+            }
+            while (flat.size() < total_ent) flat.push_back(-1);
+
+            ids.resize(total_ent);
+            wts.resize(total_ent);
+            uint64_t st = seed;
+            for (int t = 0; t < n; ++t) {
+                float wsum = 0.0f;
+                for (int k = 0; k < n_used; ++k) {
+                    ids[size_t(t) * size_t(n_used) + size_t(k)] = flat[size_t(k) * size_t(n) + size_t(t)];
+                    const float w = 0.1f + 0.3f * float((splitmix64(st) >> 40) & 0xFFFFULL) / 65535.0f;
+                    wts[size_t(t) * size_t(n_used) + size_t(k)] = w;
+                    wsum += w;
+                }
+                for (int k = 0; k < n_used; ++k) wts[size_t(t) * size_t(n_used) + size_t(k)] /= wsum;
+            }
+        };
+
+        auto check_bit_exact = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                                   const char* tag, const char* check_name) -> bool {
+            const AccMetrics m = measure_accuracy(got, ref);
+            const bool eq = (got.size() == ref.size()) &&
+                            (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+            if (!eq || m.non_finite != 0 || m.max_abs != 0.0f) {
+                size_t first_idx = 0;
+                uint32_t g_bits = 0, r_bits = 0;
+                for (size_t i = 0; i < std::min(got.size(), ref.size()); ++i) {
+                    std::memcpy(&g_bits, &got[i], 4);
+                    std::memcpy(&r_bits, &ref[i], 4);
+                    if (g_bits != r_bits) { first_idx = i; break; }
+                }
+                std::printf("FAIL k256_det %s (%s): memcmp=%d max_abs=%.7g nf=%d first_diff[%zu]=0x%08x vs 0x%08x\n",
+                            tag, check_name, int(eq), m.max_abs, m.non_finite, first_idx, g_bits, r_bits);
+                ++bad;
+                return false;
+            }
+            return true;
+        };
+
+        auto run_det_case = [&](const ExpertPool& pool, int n, int n_used, float clamp_limit,
+                                bool add_to_out, bool unchunked, uint64_t seed, const char* tag) {
+            const size_t fo_elems = size_t(n) * size_t(pool.n_embd);
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_hot_multi_tile_routing(n, pool.n_exp, n_used, seed + 1ULL, ids, wts);
+            auto xn = rand_vec(fo_elems, 0.75f, seed + 2ULL);
+            auto fo_init = rand_vec(fo_elems, 0.35f, seed + 3ULL);
+
+            Buffer d_xn(xn);
+            Buffer d_ids(ids.size() * sizeof(int32_t));
+            d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+            Buffer d_wts(wts);
+            Buffer d_fo(fo_elems * sizeof(float));
+
+            auto run_once = [&](int k256_ov, int tn16_ov, Buffer& bx, Buffer& bi, Buffer& bw,
+                                const std::vector<float>& init_v, std::vector<float>& out_v,
+                                uint64_t want_disp, uint64_t want_ind, const char* sub) -> bool {
+                d_fo.put(init_v.data(), fo_elems * sizeof(float));
+                ck(g::stream_synchronize(s));
+                md::set_metal_moe_gu_f16_k256_for_test(k256_ov);
+                md::set_metal_moe_gu_f16_tn16_for_test(tn16_ov);
+                const uint64_t disp0 = g::metal::stats().dispatches;
+                const uint64_t ind0 = g::metal::indirect_dispatches();
+                const bool ok = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, n_used, pool.n_embd, pool.n_ff,
+                    n, clamp_limit, bx.as(), bi.as<int32_t>(), bw.as(), d_fo.as(), s,
+                    nullptr, add_to_out, unchunked, pool.planar_q6_n8);
+                const uint64_t disp_d = g::metal::stats().dispatches - disp0;
+                const uint64_t ind_d = g::metal::indirect_dispatches() - ind0;
+                ck(g::stream_synchronize(s));
+                if (!ok || disp_d != want_disp || ind_d != want_ind) {
+                    std::printf("FAIL k256_det %s (%s): ok=%d disp=%llu(want %llu) ind=%llu(want %llu)\n",
+                                tag, sub, int(ok),
+                                (unsigned long long) disp_d, (unsigned long long) want_disp,
+                                (unsigned long long) ind_d, (unsigned long long) want_ind);
+                    ++bad;
+                    return false;
+                }
+                out_v = d_fo.read<float>(fo_elems);
+                return true;
+            };
+
+            const uint64_t exp_chunks = expected_chunks_for(n, n_used, unchunked);
+            const uint64_t disp_k256 = expected_dispatches_for(n, n_used, pool.n_exp, unchunked, true);
+            const uint64_t disp_tn16 = expected_dispatches_for(n, n_used, pool.n_exp, unchunked, false);
+            const uint64_t want_ind  = 2ULL * exp_chunks;
+
+            // (a) 5x repeat bit-exactness with identical inputs.
+            std::vector<float> ref_v;
+            if (!run_once(1, 0, d_xn, d_ids, d_wts, fo_init, ref_v, disp_k256, want_ind, "rep0")) return;
+            bool all_ok = true;
+            for (int rep = 1; rep < 5; ++rep) {
+                std::vector<float> rep_v;
+                char sub[16];
+                std::snprintf(sub, sizeof(sub), "rep%d", rep);
+                if (!run_once(1, 0, d_xn, d_ids, d_wts, fo_init, rep_v, disp_k256, want_ind, sub)) return;
+                all_ok = check_bit_exact(rep_v, ref_v, tag, sub) && all_ok;
+            }
+
+            // (b) Token row-permutation invariance: permute (xn, ids, wts, fo_init), run K256=1, unpermute fo.
+            std::vector<int> perm(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) perm[size_t(i)] = i;
+            uint64_t pst = seed + 777ULL;
+            for (int i = n - 1; i > 0; --i) {
+                const int j = int(splitmix64(pst) % uint64_t(i + 1));
+                std::swap(perm[size_t(i)], perm[size_t(j)]);
+            }
+            std::vector<float> xn_p(fo_elems), fo_init_p(fo_elems);
+            std::vector<int32_t> ids_p(ids.size());
+            std::vector<float> wts_p(wts.size());
+            for (int pt = 0; pt < n; ++pt) {
+                const int orig_t = perm[size_t(pt)];
+                std::memcpy(xn_p.data() + size_t(pt) * size_t(pool.n_embd),
+                            xn.data() + size_t(orig_t) * size_t(pool.n_embd),
+                            size_t(pool.n_embd) * sizeof(float));
+                std::memcpy(fo_init_p.data() + size_t(pt) * size_t(pool.n_embd),
+                            fo_init.data() + size_t(orig_t) * size_t(pool.n_embd),
+                            size_t(pool.n_embd) * sizeof(float));
+                std::memcpy(ids_p.data() + size_t(pt) * size_t(n_used),
+                            ids.data() + size_t(orig_t) * size_t(n_used),
+                            size_t(n_used) * sizeof(int32_t));
+                std::memcpy(wts_p.data() + size_t(pt) * size_t(n_used),
+                            wts.data() + size_t(orig_t) * size_t(n_used),
+                            size_t(n_used) * sizeof(float));
+            }
+            Buffer d_xn_p(xn_p);
+            Buffer d_ids_p(ids_p.size() * sizeof(int32_t));
+            d_ids_p.put(ids_p.data(), ids_p.size() * sizeof(int32_t));
+            Buffer d_wts_p(wts_p);
+            std::vector<float> fo_p;
+            if (run_once(1, 0, d_xn_p, d_ids_p, d_wts_p, fo_init_p, fo_p, disp_k256, want_ind, "perm")) {
+                std::vector<float> fo_unperm(fo_elems);
+                for (int pt = 0; pt < n; ++pt) {
+                    const int orig_t = perm[size_t(pt)];
+                    std::memcpy(fo_unperm.data() + size_t(orig_t) * size_t(pool.n_embd),
+                                fo_p.data() + size_t(pt) * size_t(pool.n_embd),
+                                size_t(pool.n_embd) * sizeof(float));
+                }
+                all_ok = check_bit_exact(fo_unperm, ref_v, tag, "perm") && all_ok;
+            } else {
+                all_ok = false;
+            }
+
+            // (c) Bit-exactness vs TN16 (k256=0, tn16=1): identical sequential C0..C3 accumulation & a10_swiglu.
+            std::vector<float> tn16_v;
+            if (run_once(0, 1, d_xn, d_ids, d_wts, fo_init, tn16_v, disp_tn16, want_ind, "vs_tn16")) {
+                all_ok = check_bit_exact(tn16_v, ref_v, tag, "vs_tn16") && all_ok;
+            } else {
+                all_ok = false;
+            }
+
+            if (all_ok) {
+                std::printf("PASS k256_det %-42s: 5x_rep=0 perm=0 vs_tn16=0 (disp=%llu/%llu ind=%llu)\n",
+                            tag, (unsigned long long) disp_k256, (unsigned long long) disp_tn16,
+                            (unsigned long long) want_ind);
+            }
+        };
+
+        const struct { int gu; int dn; const char* name; } det_fmts[] = {
+            {kT_Q4_K, kT_Q6_K, "Q4K+Q6K"},
+            {kT_Q5_K, kT_Q5_K, "Q5K+Q5K"},
+            {kT_Q6_K, kT_Q4_K, "Q6K+Q4K"},
+            {kT_Q8_0, kT_Q8_0, "Q8_0+Q8_0"},
+        };
+        for (int fi = 0; fi < 4; ++fi) {
+            ExpertPool pool;
+            pool.init(det_fmts[fi].gu, det_fmts[fi].dn, 256, 2048, 512, /*distinct=*/8,
+                      99500ULL + uint64_t(fi) * 100ULL);
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "%s n=200(fused1tg,m=129..257)", det_fmts[fi].name);
+            run_det_case(pool, /*n=*/200, /*n_used=*/8, /*clamp_limit=*/0.0f, /*add_to_out=*/true,
+                         /*unchunked=*/false, 99600ULL + uint64_t(fi) * 50ULL, tag);
+            if (fi == 0) {
+                run_det_case(pool, /*n=*/264, /*n_used=*/8, /*clamp_limit=*/7.0f, /*add_to_out=*/false,
+                             /*unchunked=*/true, 99900ULL, "Q4K+Q6K n=264(plan_place_v2,clamp=7)");
+            }
+        }
     }
     return bad;
 }

@@ -1491,18 +1491,24 @@ kernel void poly_a10_moe_gu_f16_dev_tn16(constant MoeA10MppArgs& a [[buffer(0)]]
 
 // Opt-in mode=2 GU (STRATA_METAL_MOE_GU_F16_K256=1): TN=16, 4 x execution_simdgroup (128 th/TG, 16 KiB TGSM =
 // 4x K=64 superblock chunks for Gate & Up -> 2 barriers per K=256 superblock, 1 acc/SG, zero weight re-read).
-// For cur_m <= 64 (TM in {16, 32, 64}): 2-way K-split per projection (SG0/SG1 = Gate C0+C2/C1+C3, SG2/SG3 = Up).
-template <int FMT, int TM>
-static inline void a10_gu_f16_dev_tn16_k256_ksplit(constant MoeA10MppArgs& a,
-                                                   threadgroup half* sG, threadgroup half* sU,
-                                                   int e, int row0, int cur_m, int f0, ushort tid, ushort sg) {
-    const bool is_u = (sg >= 2u);
-    const int k_sg  = int(sg & 1u);
-    const int K     = int(a.n_embd);
-    const int n_sb  = K >> 8;
+// Unified 2-way M-split per projection (SG0/SG1 = Gate, SG2/SG3 = Up; TM_SG in {16, 32, 64}) with uniform
+// sequential C0 -> C1 -> C2 -> C3 K-accumulation across all cur_m buckets so outputs stay bit-exact across
+// multi-tile experts (m_rows > 128) under relaxed-atomic row scatter in plan_fused_1tg / plan_place_v2.
+template <int FMT, int TM_SG>
+static inline void a10_gu_f16_dev_tn16_k256_seq(constant MoeA10MppArgs& a,
+                                                threadgroup half* sG, threadgroup half* sU,
+                                                int e, int row0, int cur_m, int f0, ushort tid, ushort sg) {
+    const bool is_u      = (sg >= 2u);
+    const int m_sg       = int(sg & 1u);
+    const int rm0        = m_sg * TM_SG;
+    const bool sg_active = (rm0 < cur_m);
+    const int sg_rm0     = sg_active ? rm0 : 0;
+    const int sg_rows    = sg_active ? min(TM_SG, cur_m - rm0) : 1;
+    const int K          = int(a.n_embd);
+    const int n_sb       = K >> 8;
     const uint local_tid = uint(tid) & 63u;
-    const uint w_row = local_tid >> 2u;   // 0..15
-    const uint sub4  = local_tid & 3u;    // 0..3
+    const uint w_row     = local_tid >> 2u;   // 0..15
+    const uint sub4      = local_tid & 3u;    // 0..3
 
     device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
     device const uchar* E = table[e];
@@ -1511,114 +1517,24 @@ static inline void a10_gu_f16_dev_tn16_k256_ksplit(constant MoeA10MppArgs& a,
     threadgroup half* my_base = sW_mine + w_row * 64u;
 
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
-        static_cast<device half*>(a.p[1]) + ulong(row0) * ulong(K),
-        dextents<int32_t, 2>(K, cur_m));
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW0(
-        sW_mine + k_sg * 1024, dextents<int32_t, 2>(64, 16));
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW1(
-        sW_mine + (2 + k_sg) * 1024, dextents<int32_t, 2>(64, 16));
-
-    constexpr auto desc = matmul2d_descriptor(TM, 16, 64, false, true, false,
-                                              matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroup> op;
-    auto mA0 = tX.slice(0, 0);
-    auto acc = op.template get_destination_cooperative_tensor<
-        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
-        __tensor_ops_detail::__remove_addrspace_t<decltype(tW0)>, float>();
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    }
-
-    for (int sb = 0; sb < n_sb; ++sb) {
-        SbStateF16<FMT> st;
-        st.load_sb(my_row, sb, sub4);
-        st.template decode_k64<0>(my_base + 0u,    sub4);
-        st.template decode_k64<1>(my_base + 1024u, sub4);
-        st.template decode_k64<2>(my_base + 2048u, sub4);
-        st.template decode_k64<3>(my_base + 3072u, sub4);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        auto m0 = tX.slice(sb * 256 + k_sg * 64, 0);
-        auto m1 = tX.slice(sb * 256 + 128 + k_sg * 64, 0);
-        op.run(m0, tW0, acc);
-        op.run(m1, tW1, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Epilogue: final loop iteration ended with a uniform barrier. Alias sG -> fG0[1024]+fG1[1024],
-    // sU -> fU0[1024]+fU1[1024] (each 8 KiB = 2048 floats), reduce K-split in FP32, then SwiGLU + coalesced uint4 write.
-    threadgroup float* fG0 = reinterpret_cast<threadgroup float*>(sG);
-    threadgroup float* fG1 = fG0 + 1024u;
-    threadgroup float* fU0 = reinterpret_cast<threadgroup float*>(sU);
-    threadgroup float* fU1 = fU0 + 1024u;
-    threadgroup float* fDst = (is_u ? fU0 : fG0) + uint(k_sg) * 1024u;
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) {
-            const auto ix = acc.get_multidimensional_index(i);
-            const int r = int(ix[1]), c = int(ix[0]);
-            if (r < cur_m && c < 16) fDst[r * 16 + c] = acc[i];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const bool do_clamp = (a.clamp_limit > 0.0f && isfinite(a.clamp_limit));
-    const ulong s_u4 = ulong(a.n_ff >> 3u);
-    device uint4* dst4 = reinterpret_cast<device uint4*>(static_cast<device half*>(a.p[2])) + ulong(f0 >> 3);
-    for (int r8 = int(tid); r8 < cur_m * 2; r8 += 128) {
-        const int r  = r8 >> 1;
-        const int c8 = r8 & 1;
-        const uint base = uint(r * 16 + c8 * 8);
-        half4 lo, hi;
-        lo.x = a10_hsat(a10_swiglu(fG0[base + 0u] + fG1[base + 0u], fU0[base + 0u] + fU1[base + 0u], do_clamp, a.clamp_limit));
-        lo.y = a10_hsat(a10_swiglu(fG0[base + 1u] + fG1[base + 1u], fU0[base + 1u] + fU1[base + 1u], do_clamp, a.clamp_limit));
-        lo.z = a10_hsat(a10_swiglu(fG0[base + 2u] + fG1[base + 2u], fU0[base + 2u] + fU1[base + 2u], do_clamp, a.clamp_limit));
-        lo.w = a10_hsat(a10_swiglu(fG0[base + 3u] + fG1[base + 3u], fU0[base + 3u] + fU1[base + 3u], do_clamp, a.clamp_limit));
-        hi.x = a10_hsat(a10_swiglu(fG0[base + 4u] + fG1[base + 4u], fU0[base + 4u] + fU1[base + 4u], do_clamp, a.clamp_limit));
-        hi.y = a10_hsat(a10_swiglu(fG0[base + 5u] + fG1[base + 5u], fU0[base + 5u] + fU1[base + 5u], do_clamp, a.clamp_limit));
-        hi.z = a10_hsat(a10_swiglu(fG0[base + 6u] + fG1[base + 6u], fU0[base + 6u] + fU1[base + 6u], do_clamp, a.clamp_limit));
-        hi.w = a10_hsat(a10_swiglu(fG0[base + 7u] + fG1[base + 7u], fU0[base + 7u] + fU1[base + 7u], do_clamp, a.clamp_limit));
-        dst4[ulong(row0 + r) * s_u4 + ulong(c8)] = a10_pack_h8(lo, hi);
-    }
-}
-
-// For 65 <= cur_m <= 128: 2-way M-split per projection (SG0/SG1 = Gate[0..63]/[64..cur_m-1], SG2/SG3 = Up), 0 K-split.
-template <int FMT>
-static inline void a10_gu_f16_dev_tn16_k256_m128(constant MoeA10MppArgs& a,
-                                                 threadgroup half* sG, threadgroup half* sU,
-                                                 int e, int row0, int cur_m, int f0, ushort tid, ushort sg) {
-    const bool is_u   = (sg >= 2u);
-    const int m_sg    = int(sg & 1u);
-    const int rm0     = m_sg * 64;
-    const int sg_rows = min(64, cur_m - rm0);
-    const int K       = int(a.n_embd);
-    const int n_sb    = K >> 8;
-    const uint local_tid = uint(tid) & 63u;
-    const uint w_row = local_tid >> 2u;   // 0..15
-    const uint sub4  = local_tid & 3u;    // 0..3
-
-    device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
-    device const uchar* E = table[e];
-    device const uchar* my_row = E + (is_u ? a.up_off : 0ul) + ulong(f0 + int(w_row)) * ulong(a.gu_row);
-    threadgroup half* sW_mine = is_u ? sU : sG;
-    threadgroup half* my_base = sW_mine + w_row * 64u;
-
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
-        static_cast<device half*>(a.p[1]) + ulong(row0 + rm0) * ulong(K),
+        static_cast<device half*>(a.p[1]) + ulong(row0 + sg_rm0) * ulong(K),
         dextents<int32_t, 2>(K, sg_rows));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW0(sW_mine + 0,    dextents<int32_t, 2>(64, 16));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW1(sW_mine + 1024, dextents<int32_t, 2>(64, 16));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW2(sW_mine + 2048, dextents<int32_t, 2>(64, 16));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW3(sW_mine + 3072, dextents<int32_t, 2>(64, 16));
 
-    constexpr auto desc = matmul2d_descriptor(64, 16, 64, false, true, false,
+    constexpr auto desc = matmul2d_descriptor(TM_SG, 16, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto mA0 = tX.slice(0, 0);
     auto acc = op.template get_destination_cooperative_tensor<
         __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
         __tensor_ops_detail::__remove_addrspace_t<decltype(tW0)>, float>();
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    if (sg_active) {
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        }
     }
 
     for (int sb = 0; sb < n_sb; ++sb) {
@@ -1630,14 +1546,16 @@ static inline void a10_gu_f16_dev_tn16_k256_m128(constant MoeA10MppArgs& a,
         st.template decode_k64<3>(my_base + 3072u, sub4);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        auto m0 = tX.slice(sb * 256 + 0,   0);
-        auto m1 = tX.slice(sb * 256 + 64,  0);
-        auto m2 = tX.slice(sb * 256 + 128, 0);
-        auto m3 = tX.slice(sb * 256 + 192, 0);
-        op.run(m0, tW0, acc);
-        op.run(m1, tW1, acc);
-        op.run(m2, tW2, acc);
-        op.run(m3, tW3, acc);
+        if (sg_active) {
+            auto m0 = tX.slice(sb * 256 + 0,   0);
+            auto m1 = tX.slice(sb * 256 + 64,  0);
+            auto m2 = tX.slice(sb * 256 + 128, 0);
+            auto m3 = tX.slice(sb * 256 + 192, 0);
+            op.run(m0, tW0, acc);
+            op.run(m1, tW1, acc);
+            op.run(m2, tW2, acc);
+            op.run(m3, tW3, acc);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -1645,11 +1563,13 @@ static inline void a10_gu_f16_dev_tn16_k256_m128(constant MoeA10MppArgs& a,
     threadgroup float* fG = reinterpret_cast<threadgroup float*>(sG);
     threadgroup float* fU = reinterpret_cast<threadgroup float*>(sU);
     threadgroup float* fDst = is_u ? fU : fG;
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) {
-            const auto ix = acc.get_multidimensional_index(i);
-            const int r = rm0 + int(ix[1]), c = int(ix[0]);
-            if (r < cur_m && c < 16) fDst[r * 16 + c] = acc[i];
+    if (sg_active) {
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                const auto ix = acc.get_multidimensional_index(i);
+                const int r = rm0 + int(ix[1]), c = int(ix[0]);
+                if (r < cur_m && c < 16) fDst[r * 16 + c] = acc[i];
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1690,10 +1610,9 @@ kernel void poly_a10_moe_gu_f16_dev_tn16_k256(constant MoeA10MppArgs& a [[buffer
         if (sub > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
         const int cur_m  = min(128, m_rows - sub);
         const int cur_r0 = row0 + sub;
-        if (cur_m <= 16)      a10_gu_f16_dev_tn16_k256_ksplit<FMT, 16>(a, sG, sU, e, cur_r0, cur_m, f0, tid, sg);
-        else if (cur_m <= 32) a10_gu_f16_dev_tn16_k256_ksplit<FMT, 32>(a, sG, sU, e, cur_r0, cur_m, f0, tid, sg);
-        else if (cur_m <= 64) a10_gu_f16_dev_tn16_k256_ksplit<FMT, 64>(a, sG, sU, e, cur_r0, cur_m, f0, tid, sg);
-        else                  a10_gu_f16_dev_tn16_k256_m128<FMT>(a, sG, sU, e, cur_r0, cur_m, f0, tid, sg);
+        if (cur_m <= 32)      a10_gu_f16_dev_tn16_k256_seq<FMT, 16>(a, sG, sU, e, cur_r0, cur_m, f0, tid, sg);
+        else if (cur_m <= 64) a10_gu_f16_dev_tn16_k256_seq<FMT, 32>(a, sG, sU, e, cur_r0, cur_m, f0, tid, sg);
+        else                  a10_gu_f16_dev_tn16_k256_seq<FMT, 64>(a, sG, sU, e, cur_r0, cur_m, f0, tid, sg);
     }
 }
 
