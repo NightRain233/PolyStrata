@@ -134,6 +134,28 @@ QuantMatrix make_quant_matrix(int type, int nr, int nc, std::vector<float> wf) {
     return {type, nr, nc, std::move(packed), std::move(dwf)};
 }
 
+std::vector<uint8_t> make_quant_packed_only(int type, int nr, int nc, uint64_t seed) {
+    auto gt = ggml_type(type);
+    ggml_quantize_init(gt);
+    const size_t row_bytes = k::native_mmvq_weight_bytes(type, nc, 1);
+    std::vector<uint8_t> packed(row_bytes * size_t(nr));
+    std::vector<float> imp(size_t(nc), 1.0f);
+    constexpr int kChunk = 256;
+    std::vector<float> wf(size_t(std::min(nr, kChunk)) * size_t(nc));
+    uint64_t st = seed;
+    for (int r0 = 0; r0 < nr; r0 += kChunk) {
+        const int cur = std::min(kChunk, nr - r0);
+        const size_t n_el = size_t(cur) * size_t(nc);
+        for (size_t i = 0; i < n_el; ++i) {
+            const float u0 = float((splitmix64(st) >> 40) & 0xFFFFFFULL) * (1.0f / 16777216.0f);
+            const float u1 = float((splitmix64(st) >> 40) & 0xFFFFFFULL) * (1.0f / 16777216.0f);
+            wf[i] = 0.5f * (u0 + u1 - 1.0f);
+        }
+        ggml_quantize_chunk(gt, wf.data(), packed.data() + size_t(r0) * row_bytes, 0, cur, nc, imp.data());
+    }
+    return packed;
+}
+
 std::vector<float> run_mmq(p::Mmq& mmq, const QuantMatrix& qm, const std::vector<float>& x, int m,
                            int mode, bool force, g::Stream stream,
                            int min_n = 1, int min_k = 512, int max_k = 0) {
@@ -1535,6 +1557,414 @@ int main() {
                     ++bad;
                 }
             }
+        }
+    }
+
+    // 14. Opt-in STRATA_METAL_DENSE_I8_ROW_CHUNK parity & invariant suite:
+    //     - Default-OFF (0-env) and STRATA_METAL_AUTOTUNE=0 keep ROW_CHUNK disabled.
+    //     - Fitting shape (2048x12288x4096): ROW_CHUNK=1 is bit-exact with ROW_CHUNK=0.
+    //     - Overflowing shapes (4096x12288x4096, 2048x15360x4096, plus <128-row-rem 256x16256x4096):
+    //       ROW_CHUNK=0 is bit-exact with FP16 OFF baseline; ROW_CHUNK=1 hits INT8 with non_finite=0,
+    //       cos>=0.9999, and dq_store_cap_bytes() <= 64 MiB.
+    //     - SplitKDyn{2,4,8,16}_64x64 fallback matches T64x64 bit-exact.
+    //     - x_is_f32 guard returns false cleanly on overflowing shapes even when ROW_CHUNK=1.
+    {
+        struct RowChunkTestGuard {
+            ~RowChunkTestGuard() {
+                p::metal_detail::set_dense_i8_row_chunk_for_test(-1);
+                p::metal_detail::set_dense_i8_row_tile_for_test(p::metal_detail::DenseI8RowTile::Auto);
+                p::metal_detail::set_dense_i8_r256_opt_for_test(-1);
+                p::metal_detail::metal_dense_i8_wcache_set_override(-1);
+                p::metal_detail::set_dq_cache_i8_enabled_for_test(-1);
+                p::metal_detail::set_metal_autotune_override_for_test(-1);
+                p::metal_detail::set_dense_i8_mode(-1, false, -1, -1, -1);
+            }
+        } rc_guard;
+
+        // (a) Default-OFF (0-env) & AUTOTUNE=0 invariance.
+        if (!std::getenv("STRATA_METAL_DENSE_I8_ROW_CHUNK")) {
+            p::metal_detail::set_dense_i8_row_chunk_for_test(-1);
+            if (p::metal_detail::dense_i8_row_chunk_enabled()) {
+                std::printf("FAIL row_chunk: expected OFF under default 0-env\n");
+                ++bad;
+            } else {
+                std::printf("PASS row_chunk default 0-env OFF\n");
+            }
+            p::metal_detail::set_metal_autotune_override_for_test(0);
+            if (p::metal_detail::dense_i8_row_chunk_enabled()) {
+                std::printf("FAIL row_chunk: expected OFF under AUTOTUNE=0 with default env\n");
+                ++bad;
+            } else {
+                std::printf("PASS row_chunk AUTOTUNE=0 OFF\n");
+            }
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
+        }
+
+        // Disable persistent/layer W caches so Case B (dq_store <= 64 MiB) is deterministically exercised on all Macs.
+        p::metal_detail::metal_dense_i8_wcache_set_override(0);
+        p::metal_detail::set_dq_cache_i8_enabled_for_test(0);
+        p::set_dense_i8_x_epoch(0);
+
+        const size_t kMaxDq = p::metal_detail::dq_store_max_bytes();
+
+        // (b) Fitting shape (2048x12288x4096 -> ~56 MiB <= 64 MiB): ROW_CHUNK=1 must be bit-exact vs ROW_CHUNK=0.
+        {
+            const int m = 2048, n = 12288, kk = 4096;
+            const auto x = rand_values(size_t(m) * size_t(kk), 0.7f, 0x1401ULL);
+            Buffer dx(x);
+            Buffer qx(p::Mmq::q8_bytes(m, kk));
+            p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+            ck(g::stream_synchronize(stream));
+            Buffer out(size_t(m) * size_t(n) * sizeof(float));
+
+            for (int type : {8, 12}) {
+                auto packed = make_quant_packed_only(type, n, kk, 0x1402ULL + uint64_t(type));
+                Buffer dw(packed.size());
+                dw.put(packed.data(), packed.size());
+                for (int mode : {1, 2}) {
+                    const char* mtag = (mode == 1) ? "k256" : "row";
+                    p::metal_detail::set_dense_i8_mode(mode, true, 1, 512, 0);
+                    p::metal_detail::set_dense_i8_row_chunk_for_test(0);
+                    mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto y_off = out.read(size_t(m) * size_t(n));
+
+                    p::metal_detail::set_dense_i8_row_chunk_for_test(1);
+                    mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto y_on = out.read(size_t(m) * size_t(n));
+
+                    char lbl[160];
+                    std::snprintf(lbl, sizeof(lbl), "row_chunk fitting 2048x12288x4096 %s %s bit-exact OFF",
+                                  mtag, ggml_type_name(ggml_type(type)));
+                    bad += check_bit_exact(y_on, y_off, lbl);
+                }
+            }
+        }
+
+        // (c) Overflowing shapes: 4096x12288x4096 (~64.1 MiB) and 2048x15360x4096 (~68.1 MiB), Q4_K & Q8_0, row & k256.
+        struct OverflowCase { int m, n, k; const char* tag; };
+        const std::vector<OverflowCase> ov_cases = {
+            {4096, 12288, 4096, "4096x12288x4096"},
+            {2048, 15360, 4096, "2048x15360x4096"},
+        };
+        for (const auto& oc : ov_cases) {
+            const auto x = rand_values(size_t(oc.m) * size_t(oc.k), 0.7f, 0x1410ULL + uint64_t(oc.m) + uint64_t(oc.n));
+            Buffer dx(x);
+            Buffer qx(p::Mmq::q8_bytes(oc.m, oc.k));
+            p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 8, oc.k, oc.k, oc.m, stream);
+            ck(g::stream_synchronize(stream));
+            Buffer out(size_t(oc.m) * size_t(oc.n) * sizeof(float));
+
+            for (int type : {8, 12}) {
+                auto packed = make_quant_packed_only(type, oc.n, oc.k, 0x1420ULL + uint64_t(oc.n) + uint64_t(type));
+                Buffer dw(packed.size());
+                dw.put(packed.data(), packed.size());
+
+                // FP16 OFF baseline (dense_i8 mode=0)
+                p::metal_detail::set_dense_i8_row_chunk_for_test(0);
+                p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+                mmq.mul(dw.ptr, type, oc.n, oc.k, 0, 1, qx.ptr, nullptr, nullptr, oc.m, oc.m, out.as(), oc.n, stream);
+                ck(g::stream_synchronize(stream));
+                auto y_fp16 = out.read(size_t(oc.m) * size_t(oc.n));
+
+                for (int mode : {1, 2}) {
+                    const char* mtag = (mode == 1) ? "k256" : "row";
+                    p::metal_detail::set_dense_i8_mode(mode, true, 1, 512, 0);
+
+                    // ROW_CHUNK=0 must fall back bit-exact to FP16 OFF baseline.
+                    p::metal_detail::set_dense_i8_row_chunk_for_test(0);
+                    mmq.mul(dw.ptr, type, oc.n, oc.k, 0, 1, qx.ptr, nullptr, nullptr, oc.m, oc.m, out.as(), oc.n, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto y_rc0 = out.read(size_t(oc.m) * size_t(oc.n));
+                    char lbl[160];
+                    std::snprintf(lbl, sizeof(lbl), "row_chunk=0 %s %s %s bit-exact FP16",
+                                  oc.tag, mtag, ggml_type_name(ggml_type(type)));
+                    bad += check_bit_exact(y_rc0, y_fp16, lbl);
+                    y_rc0.clear();
+                    y_rc0.shrink_to_fit();
+
+                    // ROW_CHUNK=1 must run INT8 chunked, stay <= 64 MiB dq_store, and match FP16 with cos >= 0.9999.
+                    p::metal_detail::set_dense_i8_row_chunk_for_test(1);
+                    mmq.mul(dw.ptr, type, oc.n, oc.k, 0, 1, qx.ptr, nullptr, nullptr, oc.m, oc.m, out.as(), oc.n, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto y_rc1 = out.read(size_t(oc.m) * size_t(oc.n));
+
+                    std::snprintf(lbl, sizeof(lbl), "row_chunk=1 %s %s %s vs FP16",
+                                  oc.tag, mtag, ggml_type_name(ggml_type(type)));
+                    bad += check_accuracy(y_rc1, y_fp16, lbl, /*min_cos=*/0.9999, /*max_rel_l2=*/0.025);
+
+                    const size_t diffs = count_bit_diffs(y_rc1, y_fp16);
+                    if (diffs == 0) {
+                        std::printf("FAIL %s: unexpectedly fell back to FP16 (0 bit diffs)\n", lbl);
+                        ++bad;
+                    }
+                    const size_t cap = p::metal_detail::dq_store_cap_bytes();
+                    if (cap > kMaxDq) {
+                        std::printf("FAIL %s: dq_store_cap_bytes=%zu > %zu\n", lbl, cap, kMaxDq);
+                        ++bad;
+                    }
+                }
+            }
+        }
+
+        // (d) Sub-128-row remaining budget edge case (256x16256x4096 Q8_0 row: w_part ~63.56 MiB leaves <128 rows).
+        {
+            const int m = 256, n = 16256, kk = 4096, type = 8;
+            const auto x = rand_values(size_t(m) * size_t(kk), 0.7f, 0x1430ULL);
+            Buffer dx(x);
+            Buffer qx(p::Mmq::q8_bytes(m, kk));
+            p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+            ck(g::stream_synchronize(stream));
+            auto packed = make_quant_packed_only(type, n, kk, 0x1431ULL);
+            Buffer dw(packed.size());
+            dw.put(packed.data(), packed.size());
+            Buffer out(size_t(m) * size_t(n) * sizeof(float));
+
+            p::metal_detail::set_dense_i8_row_chunk_for_test(0);
+            p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+            mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_fp16 = out.read(size_t(m) * size_t(n));
+
+            p::metal_detail::set_dense_i8_mode(2, true, 1, 512, 0);
+            p::metal_detail::set_dense_i8_row_chunk_for_test(0);
+            mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+            ck(g::stream_synchronize(stream));
+            bad += check_bit_exact(out.read(size_t(m) * size_t(n)), y_fp16,
+                                   "row_chunk=0 sub-128-rem 256x16256x4096 bit-exact FP16");
+
+            p::metal_detail::set_dense_i8_row_chunk_for_test(1);
+            mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_rc1 = out.read(size_t(m) * size_t(n));
+            bad += check_accuracy(y_rc1, y_fp16, "row_chunk=1 sub-128-rem 256x16256x4096 row Q8_0 vs FP16",
+                                  /*min_cos=*/0.9999, /*max_rel_l2=*/0.025);
+            if (count_bit_diffs(y_rc1, y_fp16) == 0) {
+                std::printf("FAIL row_chunk=1 sub-128-rem unexpectedly fell back to FP16\n");
+                ++bad;
+            }
+            if (p::metal_detail::dq_store_cap_bytes() > kMaxDq) {
+                std::printf("FAIL row_chunk=1 sub-128-rem dq_store_cap_bytes=%zu > %zu\n",
+                            p::metal_detail::dq_store_cap_bytes(), kMaxDq);
+                ++bad;
+            }
+        }
+
+        // (e) SplitKDyn{2,4,8,16}_64x64 fallback in select_nonsplitk_tile() must match T64x64 bit-exact.
+        {
+            const int m = 2048, n = 15360, kk = 4096, type = 8;
+            const auto x = rand_values(size_t(m) * size_t(kk), 0.7f, 0x1440ULL);
+            Buffer dx(x);
+            Buffer qx(p::Mmq::q8_bytes(m, kk));
+            p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+            ck(g::stream_synchronize(stream));
+            auto packed = make_quant_packed_only(type, n, kk, 0x1441ULL);
+            Buffer dw(packed.size());
+            dw.put(packed.data(), packed.size());
+            Buffer out(size_t(m) * size_t(n) * sizeof(float));
+
+            p::metal_detail::set_dense_i8_mode(2, true, 1, 512, 0);
+            p::metal_detail::set_dense_i8_row_chunk_for_test(1);
+            p::metal_detail::set_dense_i8_row_tile_for_test(p::metal_detail::DenseI8RowTile::T64x64);
+            mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_t64 = out.read(size_t(m) * size_t(n));
+
+            using Tile = p::metal_detail::DenseI8RowTile;
+            const std::pair<Tile, const char*> sk_tiles[] = {
+                {Tile::SplitK2_64x64,    "SplitK2_64x64"},
+                {Tile::SplitKDyn2_64x64, "SplitKDyn2_64x64"},
+                {Tile::SplitKDyn4_64x64, "SplitKDyn4_64x64"},
+                {Tile::SplitKDyn8_64x64, "SplitKDyn8_64x64"},
+                {Tile::SplitKDyn16_64x64,"SplitKDyn16_64x64"},
+            };
+            for (const auto& [tile, tname] : sk_tiles) {
+                p::metal_detail::set_dense_i8_row_tile_for_test(tile);
+                mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+                ck(g::stream_synchronize(stream));
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "row_chunk %s fallback bit-exact T64x64", tname);
+                bad += check_bit_exact(out.read(size_t(m) * size_t(n)), y_t64, lbl);
+            }
+            p::metal_detail::set_dense_i8_row_tile_for_test(Tile::Auto);
+        }
+
+        // (f) x_is_f32 guard: metal_dense_i8_mul_f32 succeeds on fitting shape and returns false on overflowing shape.
+        {
+            p::metal_detail::set_dense_i8_r256_opt_for_test(1);
+            p::metal_detail::set_dense_i8_mode(2, true, 1, 512, 0);
+            p::metal_detail::set_dense_i8_row_chunk_for_test(1);
+
+            // Fitting shape confirms metal_dense_i8_mul_f32 preconditions are genuinely active.
+            {
+                const int m = 256, n = 1024, kk = 512;
+                const auto x = rand_values(size_t(m) * size_t(kk), 0.7f, 0x1450ULL);
+                auto packed = make_quant_packed_only(8, n, kk, 0x1451ULL);
+                Buffer dw(packed.size());
+                dw.put(packed.data(), packed.size());
+                Buffer dx(x);
+                Buffer out(size_t(m) * size_t(n) * sizeof(float));
+                const bool ok_fit = p::metal_detail::metal_dense_i8_mul_f32(
+                    dw.ptr, 8, n, kk, dx.as(), m, out.as(), stream);
+                ck(g::stream_synchronize(stream));
+                if (!ok_fit) {
+                    std::printf("FAIL row_chunk x_is_f32 guard: fitting 256x1024x512 unexpectedly returned false\n");
+                    ++bad;
+                } else {
+                    std::printf("PASS row_chunk x_is_f32 precondition fitting 256x1024x512 returned true\n");
+                }
+            }
+            // Overflowing shape (4096x12288x4096) must return false cleanly (never treat FP32 X as FP16 in row-chunk).
+            {
+                const int m = 4096, n = 12288, kk = 4096;
+                Buffer dw(k::native_mmvq_weight_bytes(8, kk, n));
+                Buffer dx(size_t(m) * size_t(kk) * sizeof(float));
+                Buffer out(size_t(m) * size_t(n) * sizeof(float));
+                const bool ok_ov = p::metal_detail::metal_dense_i8_mul_f32(
+                    dw.ptr, 8, n, kk, dx.as(), m, out.as(), stream);
+                ck(g::stream_synchronize(stream));
+                if (ok_ov) {
+                    std::printf("FAIL row_chunk x_is_f32 guard: overflowing 4096x12288x4096 unexpectedly returned true\n");
+                    ++bad;
+                } else {
+                    std::printf("PASS row_chunk x_is_f32 guard: overflowing 4096x12288x4096 returned false\n");
+                }
+            }
+            p::metal_detail::set_dense_i8_r256_opt_for_test(-1);
+        }
+
+        // (g) x_fits_whole == false shape (16384x256x4096 Q8_0: x_part > 64 MiB, w_part = 1 MiB):
+        //     ROW_CHUNK=0 must fall back bit-exact to FP16 OFF baseline; ROW_CHUNK=1 must succeed via Case B chunking.
+        {
+            const int m = 16384, n = 256, kk = 4096, type = 8;
+            Buffer qx(p::Mmq::q8_bytes(m, kk));
+            {
+                const auto x = rand_values(size_t(m) * size_t(kk), 0.7f, 0x1460ULL);
+                Buffer dx(x);
+                p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+                ck(g::stream_synchronize(stream));
+            }
+            auto packed = make_quant_packed_only(type, n, kk, 0x1461ULL);
+            Buffer dw(packed.size());
+            dw.put(packed.data(), packed.size());
+            Buffer out(size_t(m) * size_t(n) * sizeof(float));
+
+            p::metal_detail::set_dense_i8_row_chunk_for_test(0);
+            p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+            mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_fp16 = out.read(size_t(m) * size_t(n));
+
+            for (int mode : {1, 2}) {
+                const char* mtag = (mode == 1) ? "k256" : "row";
+                p::metal_detail::set_dense_i8_mode(mode, true, 1, 512, 0);
+
+                p::metal_detail::set_dense_i8_row_chunk_for_test(0);
+                mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+                ck(g::stream_synchronize(stream));
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "row_chunk=0 x_fits_whole=false 16384x256x4096 %s Q8_0 bit-exact FP16",
+                              mtag);
+                bad += check_bit_exact(out.read(size_t(m) * size_t(n)), y_fp16, lbl);
+
+                p::metal_detail::set_dense_i8_row_chunk_for_test(1);
+                mmq.mul(dw.ptr, type, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+                ck(g::stream_synchronize(stream));
+                auto y_rc1 = out.read(size_t(m) * size_t(n));
+                std::snprintf(lbl, sizeof(lbl), "row_chunk=1 x_fits_whole=false 16384x256x4096 %s Q8_0 vs FP16",
+                              mtag);
+                bad += check_accuracy(y_rc1, y_fp16, lbl, /*min_cos=*/0.9999, /*max_rel_l2=*/0.025);
+                if (count_bit_diffs(y_rc1, y_fp16) == 0) {
+                    std::printf("FAIL %s: unexpectedly fell back to FP16\n", lbl);
+                    ++bad;
+                }
+                if (p::metal_detail::dq_store_cap_bytes() > kMaxDq) {
+                    std::printf("FAIL %s: dq_store_cap_bytes=%zu > %zu\n",
+                                lbl, p::metal_detail::dq_store_cap_bytes(), kMaxDq);
+                    ++bad;
+                }
+            }
+        }
+
+        // (h) Active dense_i8_x_cache invalidation across Case B row-chunking (epoch != 0):
+        //     fitting shape populates x_cache -> overflowing Case B row-chunk runs -> repeat fitting shape misses
+        //     instead of reading stale dq_store bytes and remains bit-exact.
+        {
+            p::metal_detail::set_dense_i8_mode(2, true, 1, 512, 0);
+            p::metal_detail::set_dense_i8_row_chunk_for_test(1);
+            p::set_dense_i8_x_cache_enabled(true);
+
+            const int fm = 256, fn = 1024, fk = 512;
+            const auto fx = rand_values(size_t(fm) * size_t(fk), 0.7f, 0x1470ULL);
+            Buffer fdx(fx);
+            Buffer fqx(p::Mmq::q8_bytes(fm, fk));
+            p::Mmq::quantize(fdx.as(), nullptr, fqx.ptr, 8, fk, fk, fm, stream);
+            auto fpacked = make_quant_packed_only(8, fn, fk, 0x1471ULL);
+            Buffer fdw(fpacked.size());
+            fdw.put(fpacked.data(), fpacked.size());
+            Buffer fout(size_t(fm) * size_t(fn) * sizeof(float));
+
+            const int om = 256, on = 16256, ok = 4096;
+            const auto ox = rand_values(size_t(om) * size_t(ok), 0.7f, 0x1472ULL);
+            Buffer odx(ox);
+            Buffer oqx(p::Mmq::q8_bytes(om, ok));
+            p::Mmq::quantize(odx.as(), nullptr, oqx.ptr, 8, ok, ok, om, stream);
+            auto opacked = make_quant_packed_only(8, on, ok, 0x1473ULL);
+            Buffer odw(opacked.size());
+            odw.put(opacked.data(), opacked.size());
+            Buffer oout(size_t(om) * size_t(on) * sizeof(float));
+            ck(g::stream_synchronize(stream));
+
+            p::DenseI8EpochScope ep_scope(0x1470ULL);
+            const uint64_t h0 = p::metal_detail::dense_i8_x_cache_hits();
+            const uint64_t m0 = p::metal_detail::dense_i8_x_cache_misses();
+
+            // 1. Fitting shape populates x_cache (miss +1).
+            mmq.mul(fdw.ptr, 8, fn, fk, 0, 1, fqx.ptr, nullptr, nullptr, fm, fm, fout.as(), fn, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_fit_1 = fout.read(size_t(fm) * size_t(fn));
+            const uint64_t h1 = p::metal_detail::dense_i8_x_cache_hits();
+            const uint64_t m1 = p::metal_detail::dense_i8_x_cache_misses();
+
+            // 2. Repeat fitting shape hits x_cache before row-chunking (hit +1).
+            mmq.mul(fdw.ptr, 8, fn, fk, 0, 1, fqx.ptr, nullptr, nullptr, fm, fm, fout.as(), fn, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_fit_2 = fout.read(size_t(fm) * size_t(fn));
+            const uint64_t h2 = p::metal_detail::dense_i8_x_cache_hits();
+            const uint64_t m2 = p::metal_detail::dense_i8_x_cache_misses();
+
+            // 3. Overflowing Case B row-chunk overwrites dq_store and must invalidate x_cache (miss +1).
+            mmq.mul(odw.ptr, 8, on, ok, 0, 1, oqx.ptr, nullptr, nullptr, om, om, oout.as(), on, stream);
+            ck(g::stream_synchronize(stream));
+            const uint64_t h3 = p::metal_detail::dense_i8_x_cache_hits();
+            const uint64_t m3 = p::metal_detail::dense_i8_x_cache_misses();
+
+            // 4. Repeat fitting shape under the same epoch must miss (miss +1, hit +0) and stay bit-exact.
+            mmq.mul(fdw.ptr, 8, fn, fk, 0, 1, fqx.ptr, nullptr, nullptr, fm, fm, fout.as(), fn, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_fit_3 = fout.read(size_t(fm) * size_t(fn));
+            const uint64_t h4 = p::metal_detail::dense_i8_x_cache_hits();
+            const uint64_t m4 = p::metal_detail::dense_i8_x_cache_misses();
+
+            const bool counters_ok =
+                (h1 == h0 && m1 == m0 + 1) &&
+                (h2 == h1 + 1 && m2 == m1) &&
+                (h3 == h2 && m3 == m2 + 1) &&
+                (h4 == h3 && m4 == m3 + 1);
+            if (!counters_ok) {
+                std::printf("FAIL row_chunk x_cache invalidation counters: "
+                            "h=(%llu,%llu,%llu,%llu,%llu) m=(%llu,%llu,%llu,%llu,%llu)\n",
+                            (unsigned long long) h0, (unsigned long long) h1, (unsigned long long) h2,
+                            (unsigned long long) h3, (unsigned long long) h4,
+                            (unsigned long long) m0, (unsigned long long) m1, (unsigned long long) m2,
+                            (unsigned long long) m3, (unsigned long long) m4);
+                ++bad;
+            } else {
+                std::printf("PASS row_chunk x_cache invalidation counters (miss->hit->row_chunk_inval->miss)\n");
+            }
+            bad += check_bit_exact(y_fit_2, y_fit_1, "row_chunk x_cache pre-inval hit bit-exact");
+            bad += check_bit_exact(y_fit_3, y_fit_1, "row_chunk x_cache post-inval recompute bit-exact");
         }
     }
 

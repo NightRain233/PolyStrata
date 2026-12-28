@@ -1662,6 +1662,13 @@ public:
     static int64_t metal_kv_cow_sfx_grow_step() noexcept;
     /// Test-only override for STRATA_METAL_KV_COW_SFX_GROW (-1 = env default, 0 = off, >0 = explicit step).
     static void set_metal_kv_cow_sfx_grow_for_test(int64_t v) noexcept;
+    /// Parse STRATA_METAL_BATCH_KV_GROW: unset/empty/non-base-10/out-of-[256, kKvGrow] -> 0 (default OFF);
+    /// integer in [256, kKvGrow] rounded up to a multiple of 256 and clamped to kKvGrow.
+    static int64_t parse_metal_batch_kv_grow_env(const char* raw) noexcept;
+    /// Active Metal --batch KV growth step (0 = default kKvGrow path, else [256, kKvGrow] multiple of 256).
+    static int64_t metal_batch_kv_grow_step() noexcept;
+    /// Test-only override for STRATA_METAL_BATCH_KV_GROW (-1 = env default, 0 = off, >0 = explicit step).
+    static void set_metal_batch_kv_grow_for_test(int64_t v) noexcept;
     struct KvCowRawSpan {
         const uint8_t* ptr = nullptr;  ///< nullptr means `len` zero bytes (unless aux_off != SIZE_MAX)
         size_t len = 0;

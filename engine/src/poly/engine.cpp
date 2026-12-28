@@ -7096,6 +7096,7 @@ void Engine::hold(int s) {
 
 #if defined(STRATA_GPU_METAL)
 static std::atomic<int64_t> g_metal_kv_cow_sfx_grow_override{-1};
+static std::atomic<int64_t> g_metal_batch_kv_grow_override{-1};
 #endif
 
 int64_t Engine::parse_metal_kv_cow_sfx_grow_env(const char* raw) noexcept {
@@ -7154,6 +7155,40 @@ int64_t Engine::metal_kv_cow_sfx_grow_step() noexcept {
         return std::min<int64_t>(kKvGrow, ((clamped + 63) / 64) * 64);
     }
     static const int64_t env_step = parse_metal_kv_cow_sfx_grow_env(std::getenv("STRATA_METAL_KV_COW_SFX_GROW"));
+    return env_step;
+#else
+    return 0;
+#endif
+}
+
+int64_t Engine::parse_metal_batch_kv_grow_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    if (raw[0] < '0' || raw[0] > '9') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v < 256 || v > kKvGrow) return 0;
+    const int64_t rounded = ((int64_t) v + 255) / 256 * 256;
+    return std::min<int64_t>(rounded, kKvGrow);
+}
+
+void Engine::set_metal_batch_kv_grow_for_test(int64_t v) noexcept {
+#if defined(STRATA_GPU_METAL)
+    g_metal_batch_kv_grow_override.store(v, std::memory_order_relaxed);
+#else
+    (void) v;
+#endif
+}
+
+int64_t Engine::metal_batch_kv_grow_step() noexcept {
+#if defined(STRATA_GPU_METAL)
+    const int64_t ov = g_metal_batch_kv_grow_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        if (ov == 0) return 0;
+        const int64_t clamped = std::clamp<int64_t>(ov, 256, kKvGrow);
+        return std::min<int64_t>(kKvGrow, ((clamped + 255) / 256) * 256);
+    }
+    static const int64_t env_step = parse_metal_batch_kv_grow_env(std::getenv("STRATA_METAL_BATCH_KV_GROW"));
     return env_step;
 #else
     return 0;
@@ -9430,9 +9465,14 @@ int64_t Engine::kv_rows_for(int64_t end) const {
 // The smaller steps of batch slots are for cover(), which maps more pages of a reservation.  metal_cover() copies the
 // sequence's caches into new buffers and drops every recording, and where memory is short it cuts the expert cache
 // and reads it in again, or ends the step's answers (KvFull): a slot that starts at 1,024 rows grows in the middle
-// of the answer to a 900-token prompt.  On Metal the slots keep kKvGrow's steps, as poly.10's did.
+// of the answer to a 900-token prompt.  On Metal the slots keep kKvGrow's steps by default, as poly.10's did; opt-in
+// STRATA_METAL_BATCH_KV_GROW ([256, 4096], rounded up to a multiple of 256) overrides the step when --batch > 0.
 int64_t Engine::kv_grow() const {
 #if defined(STRATA_GPU_METAL)
+    if (opt_.batch > 0) {
+        const int64_t g = metal_batch_kv_grow_step();
+        if (g > 0) return g;
+    }
     return kKvGrow;
 #else
     return opt_.batch > 0 ? kKvGrowBatch : kKvGrow;
@@ -9441,6 +9481,10 @@ int64_t Engine::kv_grow() const {
 
 int64_t Engine::kv_ahead() const {
 #if defined(STRATA_GPU_METAL)
+    if (opt_.batch > 0) {
+        const int64_t g = metal_batch_kv_grow_step();
+        if (g > 0) return std::min<int64_t>(kKvAhead, g / 4);
+    }
     return kKvAhead;
 #else
     return opt_.batch > 0 ? kKvAheadBatch : kKvAhead;

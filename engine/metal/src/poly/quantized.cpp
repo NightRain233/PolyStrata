@@ -1266,6 +1266,7 @@ int dense_i8_splitk_small_n_env() noexcept {
     return env;
 }
 std::atomic<int> dense_i8_splitk_small_n_override{-1};
+std::atomic<int> dense_i8_row_chunk_override{-1};
 int dense_i8_r256_opt_env() noexcept {
     static const int env = parse_optional_bool_env("STRATA_METAL_DENSE_I8_R256_OPT");
     return env;
@@ -1584,6 +1585,15 @@ bool dense_i8_splitk_small_n_enabled() noexcept {
 }
 void set_dense_i8_splitk_small_n_for_test(int mode) noexcept {
     dense_i8_splitk_small_n_override.store(mode, std::memory_order_release);
+}
+bool dense_i8_row_chunk_enabled() noexcept {
+    const int ov = dense_i8_row_chunk_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_DENSE_I8_ROW_CHUNK");
+    return env == 1;
+}
+void set_dense_i8_row_chunk_for_test(int mode) noexcept {
+    dense_i8_row_chunk_override.store(mode, std::memory_order_release);
 }
 bool metal_dense_i8_r256_opt_enabled() noexcept {
     const int ov = dense_i8_r256_opt_override.load(std::memory_order_acquire);
@@ -3943,6 +3953,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     if (is_k256 ? (nc % 256) != 0 : (nc % 64) != 0) return false;
     const char* qname = is_q8_k8 ? "q8_0_k8" : quant_name(type);
     if (!qname) return false;
+    const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(s));
 
     const size_t n_scales = is_k256 ? size_t(nc / 256) : size_t(1);
     const size_t u_nr = size_t(nr), u_nc = size_t(nc), u_tot = size_t(total);
@@ -3951,20 +3962,77 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         out = a * b;
         return out <= kDqMax;
     };
-    size_t w_i8_raw = 0, ws_raw = 0, x_i8_raw = 0, xs_raw = 0;
-    size_t nr_sc = 0, tot_sc = 0;
+    size_t w_i8_raw = 0, ws_raw = 0, nr_sc = 0;
     if (!mul_le_max(u_nr, u_nc, w_i8_raw)) return false;
     if (!mul_le_max(u_nr, n_scales, nr_sc) || !mul_le_max(nr_sc, sizeof(float), ws_raw)) return false;
-    if (!mul_le_max(u_tot, u_nc, x_i8_raw)) return false;
-    if (!mul_le_max(u_tot, n_scales, tot_sc) || !mul_le_max(tot_sc, sizeof(float), xs_raw)) return false;
-    const size_t x_i8_b = align256(x_i8_raw);
-    const size_t xs_b = align256(xs_raw);
     const size_t w_i8_b = align256(w_i8_raw);
     const size_t ws_b = align256(ws_raw);
-    if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
-    const size_t x_part = x_i8_b + xs_b;
     if (w_i8_b > kDqMax || ws_b > kDqMax - w_i8_b) return false;
     const size_t w_part = w_i8_b + ws_b;
+
+    size_t x_i8_raw = 0, xs_raw = 0, tot_sc = 0;
+    size_t x_i8_b = 0, xs_b = 0, x_part = 0;
+    bool x_fits_whole = mul_le_max(u_tot, u_nc, x_i8_raw) &&
+                        mul_le_max(u_tot, n_scales, tot_sc) &&
+                        mul_le_max(tot_sc, sizeof(float), xs_raw);
+    if (x_fits_whole) {
+        x_i8_b = align256(x_i8_raw);
+        xs_b = align256(xs_raw);
+        if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) {
+            x_fits_whole = false;
+        } else {
+            x_part = x_i8_b + xs_b;
+        }
+    }
+    const bool row_chunk_ok = !capturing && !x_is_f32 && dense_i8_row_chunk_enabled();
+    if (!x_fits_whole && !row_chunk_ok) return false;
+
+    auto select_nonsplitk_tile = [&](int64_t m_rows, int& tm, int& tn, const char*& kname) {
+        if (is_k256) {
+            if (nr <= 512) {
+                tm = 128; tn = 32; kname = "poly_gemm_i8_k256_128_32";
+            } else if (m_rows >= 256 && nr <= 2048) {
+                tm = 32; tn = 128; kname = "poly_gemm_i8_k256_32_128";
+            } else {
+                tm = 64; tn = 64; kname = "poly_gemm_i8_k256_64_64";
+            }
+            return;
+        }
+        const auto tile_ov = static_cast<DenseI8RowTile>(dense_i8_row_tile_override.load(std::memory_order_relaxed));
+        if (tile_ov == DenseI8RowTile::T64x32) {
+            tm = 64; tn = 32; kname = "poly_gemm_i8_row_64_32_4";
+        } else if (tile_ov == DenseI8RowTile::T64x64 ||
+                   tile_ov == DenseI8RowTile::SplitK2_64x64 ||
+                   tile_ov == DenseI8RowTile::SplitKDyn2_64x64 ||
+                   tile_ov == DenseI8RowTile::SplitKDyn4_64x64 ||
+                   tile_ov == DenseI8RowTile::SplitKDyn8_64x64 ||
+                   tile_ov == DenseI8RowTile::SplitKDyn16_64x64) {
+            tm = 64; tn = 64; kname = "poly_gemm_i8_row_64_64_4";
+        } else if (tile_ov == DenseI8RowTile::T128x64 || tile_ov == DenseI8RowTile::SplitK2_128x64) {
+            tm = 128; tn = 64; kname = "poly_gemm_i8_row_128_64_4";
+        } else if (metal_prefill_a10_dense_enabled()) {
+            const uint64_t min_tgs = topo_gemm_min_tgs(hw_topo().gpu_cores);
+            const uint64_t tgs_128_64 = ((uint64_t(m_rows) + 127ULL) / 128ULL) * ((uint64_t(u_nr) + 63ULL) / 64ULL);
+            const uint64_t tgs_64_64 = ((uint64_t(m_rows) + 63ULL) / 64ULL) * ((uint64_t(u_nr) + 63ULL) / 64ULL);
+            if (m_rows >= 256 && tgs_128_64 >= min_tgs) {
+                tm = 128; tn = 64; kname = "poly_gemm_i8_row_128_64_4";
+            } else if (tgs_64_64 >= min_tgs) {
+                tm = 64; tn = 64; kname = "poly_gemm_i8_row_64_64_4";
+            } else if (nr <= 512) {
+                tm = 64; tn = 32; kname = "poly_gemm_i8_row_64_32_4";
+            } else {
+                tm = 64; tn = 64; kname = "poly_gemm_i8_row_64_64_4";
+            }
+        } else {
+            if (nr <= 512) {
+                tm = 64; tn = 32; kname = "poly_gemm_i8_row_64_32_4";
+            } else if (nr <= 1024 || m_rows < 256) {
+                tm = 64; tn = 64; kname = "poly_gemm_i8_row_64_64_4";
+            } else {
+                tm = 128; tn = 64; kname = "poly_gemm_i8_row_128_64_4";
+            }
+        }
+    };
 
     int gemm_tm = 64, gemm_tn = 64, gemm_sk = 1;
     constexpr int gemm_sg = 4;
@@ -3972,16 +4040,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     const char* gemm_kname = nullptr;
     DenseI8RowTile row_tile_ov = DenseI8RowTile::Auto;
     if (is_k256) {
-        if (nr <= 512) {
-            gemm_tm = 128; gemm_tn = 32;
-            gemm_kname = "poly_gemm_i8_k256_128_32";
-        } else if (total >= 256 && nr <= 2048) {
-            gemm_tm = 32; gemm_tn = 128;
-            gemm_kname = "poly_gemm_i8_k256_32_128";
-        } else {
-            gemm_tm = 64; gemm_tn = 64;
-            gemm_kname = "poly_gemm_i8_k256_64_64";
-        }
+        select_nonsplitk_tile(total, gemm_tm, gemm_tn, gemm_kname);
     } else {
         row_tile_ov = static_cast<DenseI8RowTile>(dense_i8_row_tile_override.load(std::memory_order_relaxed));
         const auto tile_ov = row_tile_ov;
@@ -4088,7 +4147,6 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         }
     }
 
-    const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(s));
     const uint64_t row_bytes = quant::row_bytes(type, nc);
     const size_t w_src_bytes = (u_nr > 0 && row_bytes > std::numeric_limits<size_t>::max() / u_nr)
                                ? std::numeric_limits<size_t>::max()
@@ -4098,11 +4156,11 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     bool w_from_pcache = false;
     const LayerDqCache::Key w_key{w, type, nr, nc, is_k256 ? 2 : 1};
     void* w_buf = nullptr;
-    if (!g_suppress_persistent_wcache && !capturing && metal_dense_i8_wcache_enabled()) {
+    if (x_fits_whole && !g_suppress_persistent_wcache && !capturing && metal_dense_i8_wcache_enabled()) {
         w_buf = persistent_wcache().lookup_or_alloc(s, w_key, w_part, w_src_bytes, capturing, w_hit);
         if (w_buf != nullptr) w_from_pcache = true;
     }
-    if (w_buf == nullptr) {
+    if (x_fits_whole && w_buf == nullptr) {
         const bool use_w_cache = dq_cache_i8_enabled() && layer_dq_cache().is_active_for(s) && !capturing;
         w_buf = use_w_cache ? layer_dq_cache().lookup_or_alloc(s, w_key, w_part, w_hit) : nullptr;
     }
@@ -4134,7 +4192,149 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         part_buf = (gemm_sk > 1) ? (p_base + x_part) : nullptr;
     } else {
         // Case B: DqCache inactive, capturing, or arena full -> fall back to dq_store().
-        if (w_part > kDqMax - x_part) return false;
+        if (!x_fits_whole || w_part > kDqMax - x_part) {
+            if (!row_chunk_ok || w_part >= kDqMax) return false;
+            const size_t rem = kDqMax - w_part;
+            const size_t xs_per_row = n_scales * sizeof(float);
+            const size_t per_row_upper = u_nc + xs_per_row;
+            if (per_row_upper == 0) return false;
+            auto calc_chunk_x = [&](int64_t rows, size_t& xi8_raw, size_t& xsr_raw,
+                                    size_t& xi8_b, size_t& xsr_b, size_t& xpart) -> bool {
+                if (rows <= 0) return false;
+                size_t sc_cnt = 0;
+                if (!mul_le_max(size_t(rows), u_nc, xi8_raw)) return false;
+                if (!mul_le_max(size_t(rows), n_scales, sc_cnt) ||
+                    !mul_le_max(sc_cnt, sizeof(float), xsr_raw)) return false;
+                xi8_b = align256(xi8_raw);
+                xsr_b = align256(xsr_raw);
+                if (xi8_b > kDqMax || xsr_b > kDqMax - xi8_b) return false;
+                xpart = xi8_b + xsr_b;
+                return xpart <= rem;
+            };
+            const int64_t max_rows =
+                int64_t(std::min<uint64_t>(uint64_t(rem / per_row_upper), uint64_t(total - 1)));
+            size_t cx_i8_raw = 0, cxs_raw = 0, cx_i8_b = 0, cxs_b = 0, chunk_x_part = 0;
+            int64_t m_chunk = (max_rows / 128) * 128;
+            while (m_chunk >= 128 &&
+                   !calc_chunk_x(m_chunk, cx_i8_raw, cxs_raw, cx_i8_b, cxs_b, chunk_x_part)) {
+                m_chunk -= 128;
+            }
+            if (m_chunk < 128) {
+                m_chunk = max_rows;
+                while (m_chunk >= 1 &&
+                       !calc_chunk_x(m_chunk, cx_i8_raw, cxs_raw, cx_i8_b, cxs_b, chunk_x_part)) {
+                    --m_chunk;
+                }
+                if (m_chunk < 1) return false;
+            }
+
+            dq_lease = dq_store().ensure_leased(chunk_x_part + w_part, s);
+            base = dq_lease.ptr;
+            if (!base) return false;
+            auto& xc = dense_i8_x_cache();
+            ++xc.misses;
+            xc.epoch = 0;
+            xc.prequant_pending = false;
+            xc.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+            uint8_t* p_base = static_cast<uint8_t*>(base);
+            x_i8 = p_base;
+            xs   = p_base + cx_i8_b;
+            w_i8 = p_base + chunk_x_part;
+            ws   = p_base + chunk_x_part + w_i8_b;
+
+            // 1. Dequantize W -> W_i8 + Ws ONCE.
+            DqI8Args da;
+            da.p[0] = w;
+            da.p[1] = w_i8;
+            da.p[2] = ws;
+            da.row_bytes = row_bytes;
+            da.ni = int(nc);
+            da.no = int(nr);
+            const uint32_t dq_gx = is_k256
+                ? uint32_t((uint64_t(u_nr) * uint64_t(n_scales) + 15ULL) / 16ULL)
+                : uint32_t(u_nr);
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                const uint64_t bytes = row_bytes * uint64_t(u_nr) + uint64_t(w_i8_raw) + uint64_t(ws_raw);
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, bytes, 0);
+            }
+            const gpu::metal::Access dq_modes[3] = {
+                gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W
+            };
+            const size_t dq_sizes[3] = {w_src_bytes, w_i8_raw, ws_raw};
+            const uint32_t dq_tg = (dense_i8_splitk_small_n_enabled() && !is_k256 && nc <= 2048) ? 128u : 256u;
+            const std::string dq_kname = std::string(is_k256 ? "poly_dq_i8_k256_" : "poly_dq_i8_row_") + qname;
+            dispatch("poly_mm", mm_source(), dq_kname.c_str(), da, s, {dq_gx, 1, 1}, dq_tg,
+                     {da.p, 3, true, nullptr, dq_modes, dq_sizes});
+
+            // 2. Chunk rows of X (quantize + non-split-K INT8 GEMM) reusing W_i8 + Ws.
+            const char* h2i_kname = is_k256 ? "poly_half_to_i8_k256" : "poly_half_to_i8_row";
+            const uint32_t h2i_tg = (dense_i8_splitk_small_n_enabled() && !is_k256 && nc <= 2048) ? 128u : 256u;
+            const uint16_t* x_h = static_cast<const uint16_t*>(x);
+            for (int64_t r0 = 0; r0 < total; r0 += m_chunk) {
+                const int64_t cur_m = std::min<int64_t>(m_chunk, total - r0);
+                const size_t u_cm = size_t(cur_m);
+                const size_t cur_xi8_raw = u_cm * u_nc;
+                const size_t cur_xs_raw = u_cm * xs_per_row;
+                const uint16_t* x_chunk = x_h + size_t(r0) * u_nc;
+                float* y_chunk = y + size_t(r0) * u_nr;
+
+                HalfToI8Args ha;
+                ha.p[0] = x_chunk;
+                ha.p[1] = x_i8;
+                ha.p[2] = xs;
+                ha.rows = int(cur_m);
+                ha.cols = int(nc);
+                const uint32_t h2i_gx = is_k256
+                    ? uint32_t((uint64_t(u_cm) * uint64_t(n_scales) + 15ULL) / 16ULL)
+                    : uint32_t(u_cm);
+                if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                    const uint64_t bytes = 2ULL * uint64_t(u_cm) * uint64_t(u_nc) +
+                                           uint64_t(cur_xi8_raw) + uint64_t(cur_xs_raw);
+                    strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, bytes, 0);
+                }
+                const gpu::metal::Access h2i_modes[3] = {
+                    gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W
+                };
+                const size_t h2i_sizes[3] = {2ULL * u_cm * u_nc, cur_xi8_raw, cur_xs_raw};
+                dispatch("poly_mm", mm_source(), h2i_kname, ha, s, {h2i_gx, 1, 1}, h2i_tg,
+                         {ha.p, 3, true, nullptr, h2i_modes, h2i_sizes});
+
+                int cur_tm = 64, cur_tn = 64;
+                const char* cur_kname = nullptr;
+                select_nonsplitk_tile(cur_m, cur_tm, cur_tn, cur_kname);
+
+                GemmI8Args ga;
+                ga.p[0] = x_i8;
+                ga.p[1] = w_i8;
+                ga.p[2] = xs;
+                ga.p[3] = ws;
+                ga.p[4] = y_chunk;
+                ga.m = int(cur_m);
+                ga.n = int(nr);
+                ga.k = int(nc);
+                ga.pad = 0;
+
+                if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                    const uint64_t bytes = uint64_t(cur_xi8_raw) + uint64_t(w_i8_raw) +
+                                           uint64_t(cur_xs_raw) + uint64_t(ws_raw) +
+                                           4ULL * uint64_t(u_cm) * uint64_t(u_nr);
+                    const uint64_t flops = 2ULL * uint64_t(u_cm) * uint64_t(u_nr) * uint64_t(u_nc);
+                    strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, bytes, flops);
+                }
+                const gpu::metal::Access g_modes[5] = {
+                    gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::W
+                };
+                const size_t g_sizes[5] = {cur_xi8_raw, w_i8_raw, cur_xs_raw, ws_raw, 4ULL * u_cm * u_nr};
+                const uint32_t g_gx = uint32_t((uint64_t(u_nr) + uint64_t(cur_tn) - 1ULL) / uint64_t(cur_tn));
+                const uint32_t g_gy = uint32_t((uint64_t(u_cm) + uint64_t(cur_tm) - 1ULL) / uint64_t(cur_tm));
+                dispatch("poly_mm", mm_source(), cur_kname, ga, s, {g_gx, g_gy, 1}, uint32_t(gemm_sg * 32),
+                         {ga.p, 5, true, nullptr, g_modes, g_sizes});
+            }
+            return true;
+        }
         if (gemm_sk > 1 && part_b > kDqMax - (x_part + w_part)) disable_splitk();
         dq_lease = dq_store().ensure_leased(x_part + w_part + part_b, s);
         base = dq_lease.ptr;

@@ -23099,6 +23099,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BATCH_KV_GROW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7191,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal --batch KV growth step override ([256, 4096], rounded up to a multiple of 256) with kv_ahead clamped to min(1024, step / 4); default OFF (0 = keeps 4096/1024). Applies only when --batch > 0 on Metal; solo (--batch 0), STRATA_METAL_AUTOTUNE=0 with unset env, and non-Metal backends stay untouched.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_MTP_K",
    "backends": [
     "metal"
@@ -24518,6 +24546,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 R=128..256 dense INT8 dynamic Split-K (dyn_sk4/8 + reduce_v4), direct FP32->INT8 quantizer, zero-copy 2-pointer paired GEMM, and GR w_up PersistentWCache; default OFF. Default ON on Metal verified Apple10 high-RAM Ultra (>= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on <= 64 GiB / <= 40-core Apple10, other Metal tiers, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8_ROW_CHUNK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 1592,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal dense INT8 row-chunked fallback when X_i8 + W_i8 exceeds the 64 MiB dq_store cap (dequantizes W once and chunks FP16 X in 128-row aligned slices, or >=1 row if <128 fit, keeping dq_store <= 64 MiB); default OFF (0/unset = falls back to FP16). Disabled during graph capture and for FP32 X.",
    "retire_after": "",
    "retired_in": ""
   },

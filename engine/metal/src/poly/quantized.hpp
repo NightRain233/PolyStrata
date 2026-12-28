@@ -179,6 +179,12 @@ void set_dense_i8_row_tile_for_test(DenseI8RowTile tile) noexcept;
 bool dense_i8_splitk_small_n_enabled() noexcept;
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DENSE_I8_SPLITK_SMALL_N.
 void set_dense_i8_splitk_small_n_for_test(int mode) noexcept;
+/// Opt-in row-chunked dense INT8 prefill fallback when X_i8 + W_i8 exceeds the 64 MiB dq_store cap
+/// (STRATA_METAL_DENSE_I8_ROW_CHUNK, default OFF). Dequantizes W once and chunks FP16 X in 128-row aligned slices
+/// (or >=1 row when <128 fit).
+bool dense_i8_row_chunk_enabled() noexcept;
+/// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DENSE_I8_ROW_CHUNK.
+void set_dense_i8_row_chunk_for_test(int mode) noexcept;
 /// Opt-in Apple10 R=128..256 dense INT8 tile/split-K dispatch + GR w_up PersistentWCache
 /// (STRATA_METAL_DENSE_I8_R256_OPT=1, default OFF).
 bool metal_dense_i8_r256_opt_enabled() noexcept;
