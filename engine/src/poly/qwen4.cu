@@ -6074,7 +6074,7 @@ bool q4_indexed_tc_sm80() {
     int v = state[dev].load(std::memory_order_acquire);
     if (v == 0) {
         int major = 0;
-        cudaFuncAttributes fa[7]{};
+        cudaFuncAttributes fa[13]{};
         bool ok =
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             major >= 8 &&
@@ -6084,8 +6084,14 @@ bool q4_indexed_tc_sm80() {
             cudaFuncGetAttributes(&fa[3], indexed_q6k_mma_kernel<1>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa[4], indexed_q45k_mma_kernel<false, 2>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa[5], indexed_q45k_mma_kernel<true, 2>) == cudaSuccess &&
-            cudaFuncGetAttributes(&fa[6], indexed_q6k_mma_kernel<2>) == cudaSuccess;
-        for (int i = 0; ok && i < 7; ++i) {
+            cudaFuncGetAttributes(&fa[6], indexed_q6k_mma_kernel<2>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa[7], indexed_q45k_mma_kernel<false, 4>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa[8], indexed_q45k_mma_kernel<true, 4>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa[9], indexed_q6k_mma_kernel<4>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa[10], indexed_q45k_mma_kernel<false, 8>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa[11], indexed_q45k_mma_kernel<true, 8>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa[12], indexed_q6k_mma_kernel<8>) == cudaSuccess;
+        for (int i = 0; ok && i < 13; ++i) {
             // Require both ptxVersion >= 80 and binaryVersion >= 80 so compute_75 PTX JIT'd on SM80+ cannot trap.
             ok = (fa[i].ptxVersion >= 80 && fa[i].binaryVersion >= 80);
         }
@@ -7746,9 +7752,10 @@ void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t
         const QB* q = static_cast<const QB*>(xq);
         const size_t q_stride = (size_t) (width / 32);
         const cudaStream_t s = cs(stream);
-        const bool use_n16 = strata::poly::wide_mmvq::wide_fast_n64_enabled() &&
-                             (type == 12u || type == 13u || type == 14u);
-        const int step = use_n16 ? 16 : 8;
+        const bool is_kq = (type == 12u || type == 13u || type == 14u);
+        const bool use_n64 = strata::poly::wide_mmvq::wide_q6k_r128_enabled() && is_kq && cols > 16;
+        const bool use_n16 = !use_n64 && strata::poly::wide_mmvq::wide_fast_n64_enabled() && is_kq;
+        const int step = use_n64 ? 64 : (use_n16 ? 16 : 8);
         for (int c0 = 0; c0 < cols; c0 += step) {
             const int chunk = std::min(step, cols - c0);
             const float* x_tile = x ? (x + (size_t) c0 * (size_t) width) : nullptr;
@@ -7758,7 +7765,51 @@ void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t
                 q4_draft_head_indexed_gemv(w, type, ids, x_tile, q_tile, y_tile, width, count, chunk, stream);
                 continue;
             }
-            if (use_n16 && chunk > 8) {
+            if (use_n64 && chunk > 32) {
+                switch (type) {
+                case 12u:
+                    indexed_q45k_mma_kernel<false, 8><<<grid, 128, 0, s>>>(
+                        static_cast<const Q4KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                    launched("indexed draft head fast q4_k<8>");
+                    break;
+                case 13u:
+                    indexed_q45k_mma_kernel<true, 8><<<grid, 128, 0, s>>>(
+                        static_cast<const Q5KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                    launched("indexed draft head fast q5_k<8>");
+                    break;
+                case 14u:
+                    indexed_q6k_mma_kernel<8><<<grid, 128, 0, s>>>(
+                        static_cast<const Q6KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                    launched("indexed draft head fast q6_k<8>");
+                    break;
+                default:
+                    break;
+                }
+                continue;
+            }
+            if (use_n64 && chunk > 16) {
+                switch (type) {
+                case 12u:
+                    indexed_q45k_mma_kernel<false, 4><<<grid, 128, 0, s>>>(
+                        static_cast<const Q4KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                    launched("indexed draft head fast q4_k<4>");
+                    break;
+                case 13u:
+                    indexed_q45k_mma_kernel<true, 4><<<grid, 128, 0, s>>>(
+                        static_cast<const Q5KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                    launched("indexed draft head fast q5_k<4>");
+                    break;
+                case 14u:
+                    indexed_q6k_mma_kernel<4><<<grid, 128, 0, s>>>(
+                        static_cast<const Q6KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                    launched("indexed draft head fast q6_k<4>");
+                    break;
+                default:
+                    break;
+                }
+                continue;
+            }
+            if ((use_n64 || use_n16) && chunk > 8) {
                 switch (type) {
                 case 12u:
                     indexed_q45k_mma_kernel<false, 2><<<grid, 128, 0, s>>>(

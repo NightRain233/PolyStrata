@@ -59,6 +59,11 @@ struct WideFastN64Guard {
     ~WideFastN64Guard() { strata::poly::wide_mmvq::wide_fast_n64_override(-1); }
 };
 
+struct WideQ6kR128Guard {
+    explicit WideQ6kR128Guard(int mode) { strata::poly::wide_mmvq::wide_q6k_r128_override(mode); }
+    ~WideQ6kR128Guard() { strata::poly::wide_mmvq::wide_q6k_r128_override(-1); }
+};
+
 void run(int type, int width, const char* head_file, const char* vocab_file, cudaStream_t st) {
     const int max_cols = head_file ? 8 : 32;
     const int full = head_file ? 248320 : 271;
@@ -508,6 +513,118 @@ void run_fast_tc_n64(int type, int width, int count, cudaStream_t st) {
                 type, width, count, worst_abs, worst_rel_l2);
 }
 
+void run_fast_tc_r128(int type, int width, int count, cudaStream_t st) {
+    constexpr int max_cols = 65;
+    const int full = std::max(count + 138, count * 2);
+    const size_t rb = kernels::native_mmvq_weight_bytes(type, width, 1);
+    std::vector<uint8_t> weights(size_t(full) * rb);
+    std::mt19937 rng(1213 + type * 53 + width + count);
+    std::vector<int32_t> ids(full);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    ids.resize(count);
+    for (auto& b : weights) b = static_cast<uint8_t>(rng());
+    const int block = type == 12 ? 144 : type == 13 ? 176 : 210;
+    for (size_t i = 0; i < weights.size(); i += block) {
+        for (int j = 0; j < (type == 12 || type == 13 ? 2 : 1); ++j) {
+            const auto h = __float2half(std::uniform_real_distribution<float>(0.0002f, 0.015f)(rng));
+            std::memcpy(weights.data() + i + (type == 14 ? 208 : 2 * j), &h, 2);
+        }
+    }
+    Buffer<uint8_t> w(weights.size()), w_shift(weights.size() + 16),
+        xq(max_cols * kernels::native_q8_1_bytes(width));
+    Buffer<int32_t> map(count);
+    Buffer<float> x(size_t(max_cols) * width), off_out(size_t(max_cols) * count),
+        on_out(size_t(max_cols) * count), graph_out(size_t(max_cols) * count);
+    check(cudaMemcpyAsync(w.p, weights.data(), weights.size(), cudaMemcpyHostToDevice, st));
+    check(cudaMemcpyAsync(w_shift.p + 2, weights.data(), weights.size(), cudaMemcpyHostToDevice, st));
+    check(cudaMemcpyAsync(map.p, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    std::vector<float> acts(size_t(max_cols) * width);
+    for (float& f : acts) f = std::normal_distribution<float>()(rng);
+    check(cudaMemcpyAsync(x.p, acts.data(), acts.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+    kernels::native_quantize_q8_1(x.p, xq.p, width * max_cols, 1, st);
+
+    float worst_abs = 0.0f;
+    double worst_rel_l2 = 0.0;
+    for (int m : {1, 8, 16, 17, 24, 32, 33, 48, 52, 64, 65}) {
+        const size_t n_out = size_t(count) * size_t(m);
+        check(cudaMemsetAsync(off_out.p, 0, n_out * sizeof(float), st));
+        check(cudaMemsetAsync(on_out.p, 0, n_out * sizeof(float), st));
+        {
+            WideFastN64Guard n64_on(1);
+            WideQ6kR128Guard r128_off(0);
+            q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, off_out.p, width, count, m, st);
+        }
+        {
+            WideFastN64Guard n64_off(0);
+            WideQ6kR128Guard r128_on(1);
+            q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, on_out.p, width, count, m, st);
+        }
+        check(cudaStreamSynchronize(st));
+
+        std::vector<float> a(n_out), b(n_out), c(n_out);
+        check(cudaMemcpy(a.data(), off_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(b.data(), on_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // NTILES=4 and NTILES=8 share identical math with NTILES=2 -> exact bit-for-bit parity for m > 16!
+        if (m == 65 && std::memcmp(a.data() + size_t(64) * size_t(count),
+                                   b.data() + size_t(64) * size_t(count),
+                                   size_t(count) * sizeof(float)) != 0)
+            throw std::runtime_error("fast_tc_r128 m=65 tail chunk==1 must be bit-exact");
+
+        double sum_sq = 0.0, diff_sq = 0.0;
+        for (size_t i = 0; i < n_out; ++i) {
+            const float ae = std::fabs(b[i] - a[i]);
+            worst_abs = std::max(worst_abs, ae);
+            if (!std::isfinite(b[i]) || ae >= 1e-3f) {
+                std::fprintf(stderr, "fast_tc_r128 mismatch type=%d width=%d count=%d m=%d idx=%zu off=%.6g on=%.6g abs=%.3e\n",
+                             type, width, count, m, i, a[i], b[i], ae);
+                throw std::runtime_error("fast_tc_r128 max_abs parity");
+            }
+            const double ai = static_cast<double>(a[i]);
+            const double di = static_cast<double>(b[i]) - ai;
+            sum_sq += ai * ai;
+            diff_sq += di * di;
+        }
+        const double rel_l2 = (sum_sq > 0.0) ? std::sqrt(diff_sq / sum_sq) : std::sqrt(diff_sq);
+        worst_rel_l2 = std::max(worst_rel_l2, rel_l2);
+        if (rel_l2 >= 1e-4) {
+            std::fprintf(stderr, "fast_tc_r128 rel_l2 mismatch type=%d width=%d count=%d m=%d rel_l2=%.3e\n",
+                         type, width, count, m, rel_l2);
+            throw std::runtime_error("fast_tc_r128 rel_l2 parity");
+        }
+
+        if (m == 24 || m == 52 || m == 64) {
+            WideQ6kR128Guard r128_on(1);
+            check(cudaMemsetAsync(graph_out.p, 0, n_out * sizeof(float), st));
+            q4_draft_head_indexed_gemv_fast(w_shift.p + 2, type, map.p, x.p, xq.p, graph_out.p, width, count, m, st);
+            check(cudaStreamSynchronize(st));
+            check(cudaMemcpy(c.data(), graph_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+            if (std::memcmp(b.data(), c.data(), n_out * sizeof(float)) != 0)
+                throw std::runtime_error("fast_tc_r128 +2B unaligned parity");
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, graph_out.p, width, count, m, st);
+            check(cudaStreamEndCapture(st, &graph));
+            check(cudaGraphInstantiate(&exec, graph, 0));
+            for (int rep = 0; rep < 3; ++rep) {
+                check(cudaMemsetAsync(graph_out.p, 0, n_out * sizeof(float), st));
+                check(cudaGraphLaunch(exec, st));
+                check(cudaStreamSynchronize(st));
+                check(cudaMemcpy(c.data(), graph_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+                if (std::memcmp(b.data(), c.data(), n_out * sizeof(float)) != 0)
+                    throw std::runtime_error("fast_tc_r128 graph replay parity");
+            }
+            check(cudaGraphExecDestroy(exec));
+            check(cudaGraphDestroy(graph));
+        }
+    }
+    std::printf("PASS fast_tc_r128 type=%d width=%d count=%d (max_abs=%.2e rel_l2=%.2e, +2B & 3x graph exact)\n",
+                type, width, count, worst_abs, worst_rel_l2);
+}
+
 void run_likeliest_remap_batch_test(cudaStream_t st) {
     std::mt19937 rng(7331);
     for (int n : {133, 32768}) {
@@ -771,6 +888,23 @@ int main(int argc, char** argv) {
                     run_fast_tc_n64(type, 2048, 133, st);
                     run_fast_tc_n64(type, 768, 133, st);
                     run_fast_tc_n64(type, 2048, 4096, st);
+                }
+            }
+            {
+                constexpr const char* kR128Env = "STRATA_POLY_CUDA_WIDE_Q6K_R128";
+                const char* r128_env = std::getenv(kR128Env);
+                const bool expect_r128 = (r128_env != nullptr && r128_env[0] == '1' && r128_env[1] == '\0');
+                if (strata::poly::wide_mmvq::wide_q6k_r128_enabled() != expect_r128)
+                    throw std::runtime_error("wide_q6k_r128_enabled() default mismatch");
+                {
+                    WideQ6kR128Guard g_on(1);
+                    if (!strata::poly::wide_mmvq::wide_q6k_r128_enabled())
+                        throw std::runtime_error("wide_q6k_r128_override(1) failed");
+                }
+                for (int type : {14, 13, 12}) {
+                    run_fast_tc_r128(type, 2048, 133, st);
+                    run_fast_tc_r128(type, 768, 133, st);
+                    run_fast_tc_r128(type, 2048, 4096, st);
                 }
             }
             run_likeliest_remap_batch_test(st);

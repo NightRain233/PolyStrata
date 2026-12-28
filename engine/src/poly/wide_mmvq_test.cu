@@ -44,6 +44,11 @@ struct WideFastN64Guard {
     ~WideFastN64Guard() { strata::poly::wide_mmvq::wide_fast_n64_override(-1); }
 };
 
+struct WideFastN2Guard {
+    explicit WideFastN2Guard(int mode) { strata::poly::wide_mmvq::wide_fast_n2_override(mode); }
+    ~WideFastN2Guard() { strata::poly::wide_mmvq::wide_fast_n2_override(-1); }
+};
+
 int g_checks = 0;
 int g_failed = 0;
 
@@ -182,9 +187,10 @@ void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, 
                                      d_y_ref + static_cast<size_t>(c) * n_out, n_in, n_out, 1, st);
     }
 
+    const int min_fast_kq = strata::poly::wide_mmvq::wide_fast_n2_enabled() ? 2 : 3;
     const bool expected_launch =
         (ncols > 8) || (type == 8 && ncols >= 4) ||
-        (fast_kq_enabled() && ncols >= 3 && (type == 12 || type == 13 || type == 14));
+        (fast_kq_enabled() && ncols >= min_fast_kq && (type == 12 || type == 13 || type == 14));
 
     // Wide MMA (or 8-block Q8_0 MMA / fast K-quant MMA for ncols <= 8)
     const bool launched = strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y_got, n_in, n_out, ncols, st, true);
@@ -662,6 +668,30 @@ int main(int argc, char** argv) {
             WideFastN64Guard n64_off(0);
             for (int tp : kq_types) {
                 run_parity_case(tp, 1024, 4096, 64, st, false);
+            }
+        }
+    }
+
+    // 3c. Opt-in ncols==2 fast K-quant MMA (STRATA_POLY_WIDE_MMA_FAST_N2=1)
+    {
+        constexpr const char* kN2Env = "STRATA_POLY_WIDE_MMA_FAST_N2";
+        const char* n2_env = std::getenv(kN2Env);
+        const bool expect_n2 = (n2_env != nullptr && n2_env[0] == '1' && n2_env[1] == '\0');
+        expect(strata::poly::wide_mmvq::wide_fast_n2_enabled() == expect_n2, "wide_fast_n2 default matches env");
+        {
+            WideFastN2Guard g_on(1);
+            expect(strata::poly::wide_mmvq::wide_fast_n2_enabled(), "wide_fast_n2_override(1) enables");
+            for (int tp : {14, 13, 12}) {
+                run_parity_case(tp, 2048, 1024, 2, st, true);
+                run_parity_case(tp, 1024, 250, 2, st, false);
+                run_parity_case(tp, 1024, 250, 2, st, false, 4u);
+            }
+        }
+        {
+            WideFastN2Guard g_off(0);
+            expect(!strata::poly::wide_mmvq::wide_fast_n2_enabled(), "wide_fast_n2_override(0) disables");
+            for (int tp : {14, 13, 12}) {
+                run_parity_case(tp, 2048, 1024, 2, st, false);
             }
         }
     }

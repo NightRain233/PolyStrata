@@ -781,6 +781,18 @@ size_t Qwen4::arch_graph_count() const noexcept {
 #endif
 }
 
+size_t Qwen4::arch_state_graph_count() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    return mtp_chain_graphs_.size() + draft_rows_graphs_.size();
+#elif !defined(STRATA_GPU_SYCL)
+    // On CUDA (and HIP), draft_rows_graphs_ read only step_h_ and d_draft_row_map_ (never Seq::state or hn_),
+    // so only solo draft_graphs_ can bake per-sequence state pointers.
+    return draft_graphs_.size();
+#else
+    return 0;
+#endif
+}
+
 void Qwen4::collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const {
     GrNormQ8DispatchInputs in{};
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -894,6 +906,14 @@ void Qwen4::clear_arch_graphs() {
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     drop_draft_rows_graphs();
     (void) drop_draft_graphs();
+#elif !defined(STRATA_GPU_SYCL)
+    (void) drop_draft_graphs();
+#endif
+}
+
+void Qwen4::clear_arch_state_graphs() {
+#if defined(STRATA_GPU_METAL)
+    drop_qwen4_metal_graphs();
 #elif !defined(STRATA_GPU_SYCL)
     (void) drop_draft_graphs();
 #endif
@@ -11074,6 +11094,21 @@ int Qwen4::step_wkey_gdn_mode_key() const {
     return 0;
 }
 
+bool Qwen4::supports_step_indirect_meta() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return !opt_.basinkv && kv_ring() == 0;
+#else
+    return false;
+#endif
+}
+
+void Qwen4::on_seq_state_swapped(int seq) noexcept {
+    (void) seq;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    gdn_ro_ptrs_dirty_ = true;
+#endif
+}
+
 bool Qwen4::step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (!poly::cuda_indirect_graph_enabled()) return false;
@@ -11372,6 +11407,7 @@ void Qwen4::prewarm_metal_qsa_topk_dp() {
 #endif
 
 void Qwen4::on_before_capture() {
+    refresh_gdn_ro_ptrs();
     fdec_xor_warmup(device_);
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
@@ -11425,6 +11461,7 @@ void Qwen4::on_graph_launch() {
 }
 
 void Qwen4::on_whole_window_graph_launch() {
+    refresh_gdn_ro_ptrs();
     on_graph_launch();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (!halves_ && df2_ && df2_tap_block_input_ && df2_early_commit_ && !tree_verify_ && !in_read_ &&
@@ -20227,6 +20264,10 @@ void Qwen4::alloc_ro_verify() {
     gdn_ro_count_ = count;
     h_gdn_ro_.clear();
     h_gdn_ro_.reserve((size_t) n_gdn_slots_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    gdn_ro_offs_.clear();
+    gdn_ro_offs_.reserve((size_t) n_gdn_slots_);
+#endif
 #if defined(STRATA_GPU_METAL)
     h_gdn_ro_seq_.clear();
     h_gdn_ro_seq_.reserve((size_t) n_gdn_slots_);
@@ -20246,6 +20287,9 @@ void Qwen4::alloc_ro_verify() {
         rl.beta = cur + raw_f + qkv_f + ab_f;
         cur += per_layer_f;
         h_gdn_ro_.push_back(rl);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        gdn_ro_offs_.push_back({(size_t) (S.past - state_), (size_t) (S.s - state_)});
+#endif
 #if defined(STRATA_GPU_METAL)
         Q4GdnRoSeqLayer sl{};
         sl.past_off = (uint64_t) (S.past - state_);
@@ -20268,7 +20312,18 @@ void Qwen4::alloc_ro_verify() {
         }
     }
     d_gdn_ro_ = (Q4GdnRoLayer*) dmalloc(all_ro.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (step_snap_zero_copy_ && !all_ro.empty()) {
+        gdn_ro_host_pin_ =
+            (Q4GdnRoLayer*) hmalloc(all_ro.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table host");
+        gdn_ro_host_pin_cap_ = all_ro.size();
+    }
+#endif
     h2d(d_gdn_ro_, all_ro.data(), all_ro.size() * sizeof(Q4GdnRoLayer));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    gdn_ro_ptrs_dirty_ = false;
+    gdn_ro_upload_pending_ = false;
+#endif
 
     if (ple_bytes > 0) {
         ple_ro_in_ = (float*) dmalloc(ple_bytes, "PLE read-only verify stash");
@@ -20580,9 +20635,44 @@ void Qwen4::refresh_kv_compact_table() {
 }
 #endif
 
+void Qwen4::refresh_gdn_ro_ptrs() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!poly::gdn_ro_refresh_needed(gdn_ro_ptrs_dirty_, d_gdn_ro_ != nullptr, gdn_ro_count_,
+                                     recording_, st_is_capturing())) {
+        return;
+    }
+    const int n_seq = sequences();
+    if (n_seq <= 0 || gdn_ro_offs_.size() != (size_t) gdn_ro_count_ ||
+        h_gdn_ro_.size() != (size_t) gdn_ro_count_) {
+        return;
+    }
+    const size_t total = (size_t) n_seq * (size_t) gdn_ro_count_;
+    const size_t bytes = total * sizeof(Q4GdnRoLayer);
+    std::vector<float*> seq_bases((size_t) n_seq);
+    for (int s = 0; s < n_seq; ++s) {
+        seq_bases[(size_t) s] = (s == bound_) ? state_ : seqs_[(size_t) s].state;
+    }
+    if (gdn_ro_host_pin_ != nullptr && gdn_ro_host_pin_cap_ >= total) {
+        if (gdn_ro_upload_pending_) sync_st("refresh gdn_ro");
+        poly::rebuild_gdn_ro_table(gdn_ro_host_pin_, h_gdn_ro_.data(), gdn_ro_offs_.data(),
+                                   gdn_ro_count_, seq_bases.data(), n_seq);
+        ck(cudaMemcpyAsync(d_gdn_ro_, gdn_ro_host_pin_, bytes, cudaMemcpyHostToDevice, cs(st_)),
+           "refresh gdn_ro");
+        gdn_ro_upload_pending_ = true;
+    } else {
+        std::vector<Q4GdnRoLayer> tmp(total);
+        poly::rebuild_gdn_ro_table(tmp.data(), h_gdn_ro_.data(), gdn_ro_offs_.data(),
+                                   gdn_ro_count_, seq_bases.data(), n_seq);
+        ck(cudaMemcpy(d_gdn_ro_, tmp.data(), bytes, cudaMemcpyHostToDevice), "refresh gdn_ro");
+    }
+    gdn_ro_ptrs_dirty_ = false;
+#endif
+}
+
 void Qwen4::commit_ro_verify(int n) {
     if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
     if (bound_ < 0 || bound_ >= sequences()) throw std::logic_error("commit_ro_verify: invalid bound sequence");
+    refresh_gdn_ro_ptrs();
 #if defined(STRATA_GPU_METAL)
     if (bound_ != 0 && !h_gdn_ro_seq_.empty()) {
         float* st0 = state_;
@@ -21722,6 +21812,7 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
     if (n > 16) throw std::invalid_argument("commit_ro_verify_tree: n > 16");
     if (bound_ < 0 || bound_ >= sequences()) throw std::logic_error("commit_ro_verify_tree: invalid bound sequence");
+    refresh_gdn_ro_ptrs();
     bool need_compact = false;
     for (int i = 0; i < n; ++i) {
         if ((int) path.idx[i] != i) {

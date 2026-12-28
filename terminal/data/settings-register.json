@@ -49616,6 +49616,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_BF16_TC_R128",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_tc_decode.cu",
+     "line": 567,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable SM80+ deterministic split-K BF16 Tensor Core decode GEMM for rows 8..128 (including narrow projections with n_out1+n_out2>=16 at rows>=16, zero atomicAdd, graph-capture safe; default OFF; inactive on HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_BF16_WIDE_GEMV",
    "backends": [
     "cuda",
@@ -50010,6 +50038,34 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: store Qwen4 GDN recurrent state S.s in compact BF16 on CUDA SM80+ (halving S.s VRAM from 60 to 30 MiB/seq and halving decode state global-memory bandwidth while keeping all in-register recurrence math and checkpoints in FP32; default OFF; inactive on SM75/HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/canon_wkey.hpp",
+     "line": 257,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable zero-copy GDN recurrent state pointer swap on keep_step() rollback when indirect CUDA step graphs and FP32 snapshots are active (replaces D2D restore_snap copies with O(1) buffer pointer swap; default OFF; inactive on HIP/Metal/SYCL).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50569,6 +50625,34 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in CUDA wide decode step batch row ceiling (default unset/0/off -> 64 with 0 B extra VRAM and byte-identical baseline execution; set 128 or 256 to unlock 1-pass wide q8_planes GEMM, GR MMA, and device-indirect R=65..256 decode graphs on single-GPU CUDA; always 64 on HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_WIDE_Q6K_R128",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/wide_mmvq.hpp",
+     "line": 86,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable opt-in 1-pass cols<=64 indexed Q4_K/Q5_K/Q6_K draft head MMA (NTILES=4/8 in q4_draft_head_indexed_gemv_fast; default OFF; inactive on HIP/Metal/SYCL).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58246,6 +58330,34 @@
    "status": "rollback",
    "owner": "",
    "note": "Fast unmasked m16n8k32 INT8 TC kernels for Q4_K/Q5_K/Q6_K at ncols=3..8 (default on when WIDE_MMA active; =0 rolls back).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WIDE_MMA_FAST_N2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/wide_mmvq.hpp",
+     "line": 102,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: extend fast unmasked INT8 TC Q4_K/Q5_K/Q6_K wide_mmvq dispatch to ncols==2 (default OFF; inactive on HIP/Metal/SYCL).",
    "retire_after": "",
    "retired_in": ""
   },

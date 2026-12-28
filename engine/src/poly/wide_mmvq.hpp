@@ -33,9 +33,24 @@ void set_fast_wide_override(int mode) noexcept;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
 inline bool wide_fast_n64_enabled() noexcept { return false; }
 inline void wide_fast_n64_override(int) noexcept {}
+inline bool wide_q6k_r128_enabled() noexcept { return false; }
+inline void wide_q6k_r128_override(int) noexcept {}
+inline bool wide_fast_n2_enabled() noexcept { return false; }
+inline void wide_fast_n2_override(int) noexcept {}
 #else
 namespace detail {
+inline constexpr bool parse_wide_exact_one_env(const char* v) noexcept {
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 inline std::atomic<int>& wide_fast_n64_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+inline std::atomic<int>& wide_q6k_r128_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+inline std::atomic<int>& wide_fast_n2_override_ref() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
 }
@@ -60,6 +75,38 @@ inline bool wide_fast_n64_enabled() noexcept {
 /// Test override for STRATA_POLY_WIDE_FAST_N64: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
 inline void wide_fast_n64_override(int mode) noexcept {
     detail::wide_fast_n64_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// True on CUDA SM80+ when STRATA_POLY_CUDA_WIDE_Q6K_R128=1 (strictly opt-in, default false).
+/// Enables 1-pass C<=64 indexed Q4_K/Q5_K/Q6_K draft head MMA (NTILES=4/8).
+inline bool wide_q6k_r128_enabled() noexcept {
+    const int ov = detail::wide_q6k_r128_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env = []() noexcept {
+        return detail::parse_wide_exact_one_env(std::getenv("STRATA_POLY_CUDA_WIDE_Q6K_R128"));
+    }();
+    return env;
+}
+
+/// Test override for STRATA_POLY_CUDA_WIDE_Q6K_R128: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+inline void wide_q6k_r128_override(int mode) noexcept {
+    detail::wide_q6k_r128_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// True on CUDA SM80+ when STRATA_POLY_WIDE_MMA_FAST_N2=1 (strictly opt-in, default false).
+/// Extends fast K-quant MMA (Q4_K/Q5_K/Q6_K) down to ncols == 2.
+inline bool wide_fast_n2_enabled() noexcept {
+    const int ov = detail::wide_fast_n2_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env = []() noexcept {
+        return detail::parse_wide_exact_one_env(std::getenv("STRATA_POLY_WIDE_MMA_FAST_N2"));
+    }();
+    return env;
+}
+
+/// Test override for STRATA_POLY_WIDE_MMA_FAST_N2: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+inline void wide_fast_n2_override(int mode) noexcept {
+    detail::wide_fast_n2_override_ref().store(mode, std::memory_order_relaxed);
 }
 #endif
 
