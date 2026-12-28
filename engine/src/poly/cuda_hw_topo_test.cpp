@@ -161,7 +161,8 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.ple_win_stride == b.ple_win_stride &&
            a.partial_writing_chunk == b.partial_writing_chunk &&
            a.cuda_pinned_park_mib == b.cuda_pinned_park_mib &&
-           a.win_pvm_stage == b.win_pvm_stage;
+           a.win_pvm_stage == b.win_pvm_stage &&
+           a.q8_prefill_grp == b.q8_prefill_grp;
 }
 
 CudaHwTopo make_win8g_topo(uint64_t vram_bytes = 8 * kGiB, uint64_t host_ram_bytes = uint64_t(31.3 * double(kGiB)),
@@ -1271,16 +1272,23 @@ void test_active_defaults_roundtrip() {
         custom.partial_writing_chunk = 4096;
         custom.cuda_pinned_park_mib = 1024;
         custom.win_pvm_stage = 1;
+        custom.q8_prefill_grp = 256;
         custom.nvfp4_fast = false;
         set_active_cuda_tier_defaults(custom);
         CHECK(defaults_equal(active_cuda_tier_defaults(), custom));
-        CHECK(count_active_cuda_tier_features(custom) == 12);
+        CHECK(count_active_cuda_tier_features(custom) == 13);
 
         CudaTierDefaults pvm_only{};
         pvm_only.win_pvm_stage = 1;
         set_active_cuda_tier_defaults(pvm_only);
         CHECK(defaults_equal(active_cuda_tier_defaults(), pvm_only));
         CHECK(count_active_cuda_tier_features(pvm_only) == 1);
+
+        CudaTierDefaults grp_only{};
+        grp_only.q8_prefill_grp = 128;
+        set_active_cuda_tier_defaults(grp_only);
+        CHECK(defaults_equal(active_cuda_tier_defaults(), grp_only));
+        CHECK(count_active_cuda_tier_features(grp_only) == 1);
     }
 
     reset_active_cuda_tier_defaults();
@@ -2577,6 +2585,41 @@ void test_format_cuda_tier_precision_switches() {
                                       {"STRATA_POLY_HC_FP8_UP_TC", "true"}})) ==
               "nvfp4_swiglu_fuse,nvfp4_down_scatter,q8_tma_bk64,gr_norm_q8_fused,"
               "gr_q8_down_inject_pair,hc_fp8_gr_opt,hc_fp8_up_tc");
+    }
+
+    // 7. Block-grouped q8_prefill_grp precision switch formatting & env rollbacks (default is 0 on all tiers).
+    {
+        CudaTierDefaults d_grp{};
+        d_grp.dense_q8_requant = true;
+        d_grp.q8_prefill_grp = 256;
+        CHECK(format_cuda_tier_precision_switches(d_grp, empty_env) == "dense_q8_requant,q8_prefill_grp=256");
+        CHECK(format_cuda_tier_precision_switches(d_grp, lookup_from({{"STRATA_POLY_Q8_PREFILL_GRP", "128"}})) ==
+              "dense_q8_requant,q8_prefill_grp=128");
+        CHECK(format_cuda_tier_precision_switches(d_grp, lookup_from({{"STRATA_POLY_Q8_PREFILL_GRP", "0"}})) ==
+              "dense_q8_requant");
+        CHECK(format_cuda_tier_precision_switches(d_grp, lookup_from({{"STRATA_POLY_Q8_PREFILL_GRP", "32"}})) ==
+              "dense_q8_requant");
+        CHECK(format_cuda_tier_precision_switches(d_grp, lookup_from({{"STRATA_POLY_DENSE_Q8_REQUANT", "0"}})).empty());
+        CHECK(format_cuda_tier_precision_switches(d_grp, lookup_from({{"STRATA_POLY_Q8_TC", "0"}})) ==
+              "dense_q8_requant");
+        CHECK(format_cuda_tier_precision_switches(d_grp, lookup_from({{"STRATA_POLY_DENSE_TC", "0"}})) ==
+              "dense_q8_requant");
+        // Verify opt-in defaults keep q8_prefill_grp == 0 across all verified tiers.
+        CudaTierContext ctx_res{};
+        ctx_res.all_cached = true;
+        ctx_res.free_vram_bytes = 20 * kGiB;
+        CudaTierContext ctx_part{};
+        ctx_part.all_cached = false;
+        const CudaTierDefaults tiers[] = {
+            cuda_tier_defaults(make_win8g_topo(), ctx_part, true),
+            cuda_tier_defaults(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part, true, true),
+            cuda_tier_defaults(make_linux96g_topo(), ctx_res, true),
+            cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true),
+            cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_part, true),
+        };
+        for (const auto& td : tiers) {
+            CHECK(td.q8_prefill_grp == 0);
+        }
     }
 }
 

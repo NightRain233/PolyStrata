@@ -40,6 +40,7 @@ size_t row_bytes(int ggml_type, int64_t cols) noexcept {
 #if !defined(STRATA_DENSE_Q8_REQUANT_CUDA)
 
 void dequant_to_q8_planes(int, const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
+void dequant_to_q8_planes_grp(int, const void*, int64_t, int64_t, int64_t, int, int8_t*, uint16_t*, void*) {}
 
 #else
 
@@ -96,62 +97,10 @@ __device__ __forceinline__ int8_t quant_s8_finite(float v, float id) {
     return static_cast<int8_t>(__float2int_rn(qf));
 }
 
-// 8 lanes = 1 group of 32 values (4 groups/warp, 32 groups per 256-thread block).
-// Grid covers `sc_ld * nb` groups so tail rows `[rows, sc_ld)` zero-pad `scales_t_out` in the same launch.
 template <int TYPE, bool ALIGNED4>
-__global__ void __launch_bounds__(256)
-dequant_to_q8_planes_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes_stride, int64_t row0,
-                            int64_t rows, int64_t cols, int64_t nb, int nb_shift, int64_t sc_ld,
-                            int8_t* __restrict__ codes_out, uint16_t* __restrict__ scales_t_out) {
-    const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 3;
-    if (g >= sc_ld * nb) return;
-    const int lane = static_cast<int>(threadIdx.x & 31);
-    const int sub = lane >> 3;
-    const int sl = lane & 7;
+__device__ __forceinline__ void decode_sub4(const uint8_t* row_blocks, int64_t sb, int sub_g, int sl,
+                                            float& v0, float& v1, float& v2, float& v3) {
     const int l0 = sl * 4;
-    const int64_t r = (nb_shift >= 0) ? (g >> nb_shift) : (g / nb);
-    const int64_t gi = (nb_shift >= 0) ? (g & (nb - 1)) : (g - r * nb);
-    if (r >= rows) {
-        if (sl == 0) scales_t_out[gi * sc_ld + r] = 0u;
-        return;
-    }
-
-    const uint8_t* row_blocks = blocks + (row0 + r) * row_bytes_stride;
-    const int64_t sb = gi >> 3;
-    const int sub_g = static_cast<int>(gi & 7);
-
-    if constexpr (TYPE == 23) {
-        // IQ4_XS: zero-requant exact path (codebook values already lie in [-127, 113] int8_t).
-        const uint8_t* b = row_blocks + static_cast<size_t>(sb) * 136u;
-        const int ib = sub_g;
-        const uint32_t hdr = ld4<ALIGNED4>(b);
-        const float d = h2f_u16(static_cast<uint16_t>(hdr & 0xffffu));
-        const uint16_t scales_h = static_cast<uint16_t>(hdr >> 16);
-        const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4);
-        const float dl = d * static_cast<float>(ls - 32);
-        char4 out_q;
-        uint16_t sc_bits;
-        if (!isfinite(dl) || dl == 0.0f) {
-            out_q = make_char4(0, 0, 0, 0);
-            sc_bits = 0u;
-        } else {
-            const float dl_clamped = fminf(fmaxf(dl, -65504.0f), 65504.0f);
-            const __half dh = __float2half_rn(dl_clamped);
-            sc_bits = __half_as_ushort(dh);
-            const uint32_t qs = ld4<ALIGNED4>(b + 8 + 16 * ib + (sl & 3) * 4);
-            const bool hi = (sl >= 4);
-            const int q0 = hi ? static_cast<int>((qs >> 4) & 0xfu) : static_cast<int>(qs & 0xfu);
-            const int q1 = hi ? static_cast<int>((qs >> 12) & 0xfu) : static_cast<int>((qs >> 8) & 0xfu);
-            const int q2 = hi ? static_cast<int>((qs >> 20) & 0xfu) : static_cast<int>((qs >> 16) & 0xfu);
-            const int q3 = hi ? static_cast<int>((qs >> 28) & 0xfu) : static_cast<int>((qs >> 24) & 0xfu);
-            out_q = make_char4(iq4_lut(q0), iq4_lut(q1), iq4_lut(q2), iq4_lut(q3));
-        }
-        *reinterpret_cast<char4*>(codes_out + r * cols + (gi << 5) + l0) = out_q;
-        if (sl == 0) scales_t_out[gi * sc_ld + r] = sc_bits;
-        return;
-    }
-
-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if constexpr (TYPE == 12) {
         // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + static_cast<size_t>(sb) * 144u;
@@ -219,12 +168,92 @@ dequant_to_q8_planes_kernel(const uint8_t* __restrict__ blocks, int64_t row_byte
         v1 = dec6(8);
         v2 = dec6(16);
         v3 = dec6(24);
+    } else if constexpr (TYPE == 23) {
+        const uint8_t* b = row_blocks + static_cast<size_t>(sb) * 136u;
+        const int ib = sub_g;
+        const uint32_t hdr = ld4<ALIGNED4>(b);
+        const float d = h2f_u16(static_cast<uint16_t>(hdr & 0xffffu));
+        const uint16_t scales_h = static_cast<uint16_t>(hdr >> 16);
+        const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        if (!isfinite(dl) || dl == 0.0f) {
+            v0 = v1 = v2 = v3 = 0.0f;
+        } else {
+            const uint32_t qs = ld4<ALIGNED4>(b + 8 + 16 * ib + (sl & 3) * 4);
+            const bool hi = (sl >= 4);
+            const int q0 = hi ? static_cast<int>((qs >> 4) & 0xfu) : static_cast<int>(qs & 0xfu);
+            const int q1 = hi ? static_cast<int>((qs >> 12) & 0xfu) : static_cast<int>((qs >> 8) & 0xfu);
+            const int q2 = hi ? static_cast<int>((qs >> 20) & 0xfu) : static_cast<int>((qs >> 16) & 0xfu);
+            const int q3 = hi ? static_cast<int>((qs >> 28) & 0xfu) : static_cast<int>((qs >> 24) & 0xfu);
+            v0 = dl * static_cast<float>(iq4_lut(q0));
+            v1 = dl * static_cast<float>(iq4_lut(q1));
+            v2 = dl * static_cast<float>(iq4_lut(q2));
+            v3 = dl * static_cast<float>(iq4_lut(q3));
+        }
     }
-
     if (!isfinite(v0)) v0 = 0.0f;
     if (!isfinite(v1)) v1 = 0.0f;
     if (!isfinite(v2)) v2 = 0.0f;
     if (!isfinite(v3)) v3 = 0.0f;
+}
+
+// 8 lanes = 1 group of 32 values (4 groups/warp, 32 groups per 256-thread block).
+// Grid covers `sc_ld * nb` groups so tail rows `[rows, sc_ld)` zero-pad `scales_t_out` in the same launch.
+template <int TYPE, bool ALIGNED4>
+__global__ void __launch_bounds__(256)
+dequant_to_q8_planes_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes_stride, int64_t row0,
+                            int64_t rows, int64_t cols, int64_t nb, int nb_shift, int64_t sc_ld,
+                            int8_t* __restrict__ codes_out, uint16_t* __restrict__ scales_t_out) {
+    const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 3;
+    if (g >= sc_ld * nb) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int sub = lane >> 3;
+    const int sl = lane & 7;
+    const int l0 = sl * 4;
+    const int64_t r = (nb_shift >= 0) ? (g >> nb_shift) : (g / nb);
+    const int64_t gi = (nb_shift >= 0) ? (g & (nb - 1)) : (g - r * nb);
+    if (r >= rows) {
+        if (sl == 0) scales_t_out[gi * sc_ld + r] = 0u;
+        return;
+    }
+
+    const uint8_t* row_blocks = blocks + (row0 + r) * row_bytes_stride;
+    const int64_t sb = gi >> 3;
+    const int sub_g = static_cast<int>(gi & 7);
+
+    if constexpr (TYPE == 23) {
+        // IQ4_XS: zero-requant exact path (codebook values already lie in [-127, 113] int8_t).
+        const uint8_t* b = row_blocks + static_cast<size_t>(sb) * 136u;
+        const int ib = sub_g;
+        const uint32_t hdr = ld4<ALIGNED4>(b);
+        const float d = h2f_u16(static_cast<uint16_t>(hdr & 0xffffu));
+        const uint16_t scales_h = static_cast<uint16_t>(hdr >> 16);
+        const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        char4 out_q;
+        uint16_t sc_bits;
+        if (!isfinite(dl) || dl == 0.0f) {
+            out_q = make_char4(0, 0, 0, 0);
+            sc_bits = 0u;
+        } else {
+            const float dl_clamped = fminf(fmaxf(dl, -65504.0f), 65504.0f);
+            const __half dh = __float2half_rn(dl_clamped);
+            sc_bits = __half_as_ushort(dh);
+            const uint32_t qs = ld4<ALIGNED4>(b + 8 + 16 * ib + (sl & 3) * 4);
+            const bool hi = (sl >= 4);
+            const int q0 = hi ? static_cast<int>((qs >> 4) & 0xfu) : static_cast<int>(qs & 0xfu);
+            const int q1 = hi ? static_cast<int>((qs >> 12) & 0xfu) : static_cast<int>((qs >> 8) & 0xfu);
+            const int q2 = hi ? static_cast<int>((qs >> 20) & 0xfu) : static_cast<int>((qs >> 16) & 0xfu);
+            const int q3 = hi ? static_cast<int>((qs >> 28) & 0xfu) : static_cast<int>((qs >> 24) & 0xfu);
+            out_q = make_char4(iq4_lut(q0), iq4_lut(q1), iq4_lut(q2), iq4_lut(q3));
+        }
+        *reinterpret_cast<char4*>(codes_out + r * cols + (gi << 5) + l0) = out_q;
+        if (sl == 0) scales_t_out[gi * sc_ld + r] = sc_bits;
+        return;
+    }
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    decode_sub4<TYPE, ALIGNED4>(row_blocks, sb, sub_g, sl, v0, v1, v2, v3);
 
     float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
     const unsigned mask = 0xffu << (sub * 8);
@@ -240,6 +269,111 @@ dequant_to_q8_planes_kernel(const uint8_t* __restrict__ blocks, int64_t row_byte
         make_char4(quant_s8_finite(v0, id), quant_s8_finite(v1, id),
                    quant_s8_finite(v2, id), quant_s8_finite(v3, id));
     if (sl == 0) scales_t_out[gi * sc_ld + r] = __half_as_ushort(dh);
+}
+
+// 1 warp (32 lanes) = 1 group of GSIZE values (128 -> 4 vals/lane, 256 -> 8 vals/lane; 8 groups/CTA).
+// Grid covers `sc_ld * ng` groups so tail rows `[rows, sc_ld)` zero-pad `scales_t_out` in the same launch.
+template <int TYPE, int GSIZE, bool ALIGNED4>
+__global__ void __launch_bounds__(256)
+dequant_to_q8_planes_grp_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes_stride, int64_t row0,
+                                int64_t rows, int64_t cols, int64_t ng, int ng_shift, int64_t sc_ld,
+                                int8_t* __restrict__ codes_out, uint16_t* __restrict__ scales_t_out) {
+    static_assert(GSIZE == 128 || GSIZE == 256, "GSIZE must be 128 or 256");
+    const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    if (g >= sc_ld * ng) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t r = (ng_shift >= 0) ? (g >> ng_shift) : (g / ng);
+    const int64_t gi = (ng_shift >= 0) ? (g & (ng - 1)) : (g - r * ng);
+    if (r >= rows) {
+        if (lane == 0) scales_t_out[gi * sc_ld + r] = 0u;
+        return;
+    }
+
+    const uint8_t* row_blocks = blocks + (row0 + r) * row_bytes_stride;
+    const int sub = lane >> 3;
+    const int sl = lane & 7;
+
+    if constexpr (GSIZE == 128) {
+        const int64_t sb = gi >> 1;
+        const int half_idx = static_cast<int>(gi & 1);
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        decode_sub4<TYPE, ALIGNED4>(row_blocks, sb, half_idx * 4 + sub, sl, v0, v1, v2, v3);
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float scale_f = fminf(amax * (1.0f / 127.0f), 65504.0f);
+        const __half dh = __float2half_rn(scale_f);
+        const float df = __half2float(dh);
+        const float id = (df > 0.0f && isfinite(df)) ? (1.0f / df) : 0.0f;
+        *reinterpret_cast<char4*>(codes_out + r * cols + (gi << 7) + lane * 4) =
+            make_char4(quant_s8_finite(v0, id), quant_s8_finite(v1, id),
+                       quant_s8_finite(v2, id), quant_s8_finite(v3, id));
+        if (lane == 0) scales_t_out[gi * sc_ld + r] = __half_as_ushort(dh);
+    } else {
+        const int64_t sb = gi;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        decode_sub4<TYPE, ALIGNED4>(row_blocks, sb, sub, sl, a0, a1, a2, a3);
+        decode_sub4<TYPE, ALIGNED4>(row_blocks, sb, 4 + sub, sl, b0, b1, b2, b3);
+        float amax = fmaxf(fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))),
+                           fmaxf(fmaxf(fabsf(b0), fabsf(b1)), fmaxf(fabsf(b2), fabsf(b3))));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float scale_f = fminf(amax * (1.0f / 127.0f), 65504.0f);
+        const __half dh = __float2half_rn(scale_f);
+        const float df = __half2float(dh);
+        const float id = (df > 0.0f && isfinite(df)) ? (1.0f / df) : 0.0f;
+        *reinterpret_cast<char4*>(codes_out + r * cols + (gi << 8) + lane * 4) =
+            make_char4(quant_s8_finite(a0, id), quant_s8_finite(a1, id),
+                       quant_s8_finite(a2, id), quant_s8_finite(a3, id));
+        *reinterpret_cast<char4*>(codes_out + r * cols + (gi << 8) + 128 + lane * 4) =
+            make_char4(quant_s8_finite(b0, id), quant_s8_finite(b1, id),
+                       quant_s8_finite(b2, id), quant_s8_finite(b3, id));
+        if (lane == 0) scales_t_out[gi * sc_ld + r] = __half_as_ushort(dh);
+    }
+}
+
+template <int GSIZE>
+void launch_dequant_grp(int ggml_type, bool aligned4, const uint8_t* bp, int64_t rb, int64_t row0, int64_t rows,
+                        int64_t cols, int64_t ng, int ng_shift, int64_t sc_ld, int8_t* codes_out,
+                        uint16_t* scales_t_out, cudaStream_t st) {
+    const int64_t total_groups = sc_ld * ng;
+    const unsigned grid = static_cast<unsigned>((total_groups + 7) / 8);
+    switch (ggml_type) {
+        case 12:
+            if (aligned4) {
+                dequant_to_q8_planes_grp_kernel<12, GSIZE, true><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            } else {
+                dequant_to_q8_planes_grp_kernel<12, GSIZE, false><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            }
+            break;
+        case 13:
+            if (aligned4) {
+                dequant_to_q8_planes_grp_kernel<13, GSIZE, true><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            } else {
+                dequant_to_q8_planes_grp_kernel<13, GSIZE, false><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            }
+            break;
+        case 14:
+            dequant_to_q8_planes_grp_kernel<14, GSIZE, false><<<grid, 256, 0, st>>>(
+                bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            break;
+        case 23:
+            if (aligned4) {
+                dequant_to_q8_planes_grp_kernel<23, GSIZE, true><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            } else {
+                dequant_to_q8_planes_grp_kernel<23, GSIZE, false><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            }
+            break;
+        default:
+            throw std::invalid_argument("dense_q8_requant dequant_to_q8_planes_grp: unsupported type");
+    }
 }
 
 }  // namespace
@@ -312,6 +446,52 @@ void dequant_to_q8_planes(int ggml_type, const void* blocks, int64_t row0, int64
 
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         throw std::runtime_error(std::string("dense_q8_requant dequant_to_q8_planes: ") + cudaGetErrorString(e));
+    }
+}
+
+void dequant_to_q8_planes_grp(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols,
+                              int gsize, int8_t* codes_out, uint16_t* scales_t_out, void* stream) {
+    if (gsize == 32) {
+        dequant_to_q8_planes(ggml_type, blocks, row0, rows, cols, codes_out, scales_t_out, stream);
+        return;
+    }
+    if (rows <= 0 || cols <= 0) return;
+    if (!supported_type(ggml_type) || (gsize != 128 && gsize != 256) || (cols & 255) != 0 || row0 < 0 ||
+        !blocks || !codes_out || !scales_t_out) {
+        throw std::invalid_argument("dense_q8_requant dequant_to_q8_planes_grp: invalid type, gsize, shape, or pointer");
+    }
+    if (((reinterpret_cast<uintptr_t>(blocks) & 1u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(codes_out) & 3u) != 0u)) {
+        throw std::invalid_argument("dense_q8_requant dequant_to_q8_planes_grp: unaligned buffer");
+    }
+
+    const int64_t rb = static_cast<int64_t>(row_bytes(ggml_type, cols));
+    const int64_t ng = (gsize == 128) ? (cols >> 7) : (cols >> 8);
+    int ng_shift = -1;
+    if ((ng & (ng - 1)) == 0) {
+        int s = 0;
+        int64_t t = ng;
+        while (t > 1) {
+            t >>= 1;
+            ++s;
+        }
+        ng_shift = s;
+    }
+    const int64_t sc_ld = prefill_q8::scale_plane_ld(rows);
+    const uint8_t* bp = static_cast<const uint8_t*>(blocks);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool aligned4 = (ggml_type != 14) && ((reinterpret_cast<uintptr_t>(blocks) & 3u) == 0u);
+
+    if (gsize == 128) {
+        launch_dequant_grp<128>(ggml_type, aligned4, bp, rb, row0, rows, cols, ng, ng_shift, sc_ld,
+                                codes_out, scales_t_out, st);
+    } else {
+        launch_dequant_grp<256>(ggml_type, aligned4, bp, rb, row0, rows, cols, ng, ng_shift, sc_ld,
+                                codes_out, scales_t_out, st);
+    }
+
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        throw std::runtime_error(std::string("dense_q8_requant dequant_to_q8_planes_grp: ") + cudaGetErrorString(e));
     }
 }
 

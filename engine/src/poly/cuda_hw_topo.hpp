@@ -224,6 +224,7 @@ struct CudaTierDefaults {
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
+    int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 128, 256)
 };
 
 // ---- Env parsing & rollback API ----
@@ -705,6 +706,10 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     static constexpr const char* kFp16Env = "STRATA_POLY_IDX_POOL_FP16";
     static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
     static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
+    static constexpr const char* kDenseQ8RequantEnv = "STRATA_POLY_DENSE_Q8_REQUANT";
+    static constexpr const char* kQ8TcEnv = "STRATA_POLY_Q8_TC";
+    static constexpr const char* kDenseTcEnv = "STRATA_POLY_DENSE_TC";
+    static constexpr const char* kQ8PrefillGrpEnv = "STRATA_POLY_Q8_PREFILL_GRP";
 
     enum class EnvParserKind : uint8_t {
         kNonZeroFirst,  // v[0] != '0'
@@ -832,6 +837,26 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
         }
         append(spec.label);
     }
+    if (d.q8_prefill_grp == 128 || d.q8_prefill_grp == 256) {
+        const char* dq_env = env_lookup(kDenseQ8RequantEnv);
+        const char* q8_tc_env = env_lookup(kQ8TcEnv);
+        const char* dense_tc_env = env_lookup(kDenseTcEnv);
+        const bool dq_active = d.dense_q8_requant &&
+                               (!(dq_env && *dq_env) || (dq_env[0] == '1' && dq_env[1] == '\0')) &&
+                               !(q8_tc_env && q8_tc_env[0] == '0') &&
+                               !(dense_tc_env && dense_tc_env[0] == '0');
+        if (dq_active) {
+            const char* v = env_lookup(kQ8PrefillGrpEnv);
+            int eff = d.q8_prefill_grp;
+            if (v && *v) {
+                if (std::strcmp(v, "128") == 0) eff = 128;
+                else if (std::strcmp(v, "256") == 0) eff = 256;
+                else eff = 32;
+            }
+            if (eff == 128) append("q8_prefill_grp=128");
+            else if (eff == 256) append("q8_prefill_grp=256");
+        }
+    }
     return out;
 }
 
@@ -916,6 +941,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.partial_writing_chunk != base.partial_writing_chunk) ++n;
     if (d.cuda_pinned_park_mib != base.cuda_pinned_park_mib) ++n;
     if (d.win_pvm_stage != base.win_pvm_stage) ++n;
+    if (d.q8_prefill_grp != base.q8_prefill_grp) ++n;
     return n;
 }
 
@@ -1083,6 +1109,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> partial_writing_chunk{0};
     std::atomic<int32_t> cuda_pinned_park_mib{0};
     std::atomic<int32_t> win_pvm_stage{0};
+    std::atomic<int32_t> q8_prefill_grp{0};
 };
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
@@ -1121,6 +1148,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.partial_writing_chunk.store(static_cast<int32_t>(d.partial_writing_chunk), std::memory_order_relaxed);
     st.cuda_pinned_park_mib.store(static_cast<int32_t>(d.cuda_pinned_park_mib), std::memory_order_relaxed);
     st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
+    st.q8_prefill_grp.store(static_cast<int32_t>(d.q8_prefill_grp), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -1142,6 +1170,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t pwc = st.partial_writing_chunk.load(std::memory_order_relaxed);
         const int32_t cppm = st.cuda_pinned_park_mib.load(std::memory_order_relaxed);
         const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
+        const int32_t qpg = st.q8_prefill_grp.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
@@ -1158,6 +1187,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.partial_writing_chunk = static_cast<int>(pwc);
             d.cuda_pinned_park_mib = static_cast<int>(cppm);
             d.win_pvm_stage = static_cast<int>(wps);
+            d.q8_prefill_grp = static_cast<int>(qpg);
             return d;
         }
     }

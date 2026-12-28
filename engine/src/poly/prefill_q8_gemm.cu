@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -51,6 +52,7 @@ std::atomic<int> g_q8_tc_override{-1};
 std::atomic<int> g_q8_planes_override{-1};
 std::atomic<int> g_q8p_wide_tc_override{-1};
 std::atomic<int> g_q8_tma_bk64_override{-1};
+std::atomic<int> g_q8_prefill_grp_override{-1};
 std::atomic<int> g_tile_hint{0};
 
 inline size_t scale_off(int64_t rows, int64_t cols) noexcept {
@@ -95,9 +97,55 @@ float* act_scales(void* act, int64_t rows, int64_t cols) noexcept {
     return reinterpret_cast<float*>(static_cast<uint8_t*>(act) + scale_off(rows, cols));
 }
 
+size_t act_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept {
+    if (gsize == 32) return act_bytes(rows, cols);
+    if (rows <= 0 || cols <= 0 || (gsize != 128 && gsize != 256) || (cols % gsize) != 0) return 0;
+    const size_t ng = static_cast<size_t>(cols / gsize);
+    return scale_off(rows, cols) + ng * static_cast<size_t>(act_scale_ld(rows)) * sizeof(float);
+}
+
+float* act_scales_grp(void* act, int64_t rows, int64_t cols) noexcept {
+    return act_scales(act, rows, cols);
+}
+
 size_t scale_plane_bytes(int64_t rows, int64_t cols) noexcept {
     if (rows <= 0 || cols <= 0) return 0;
     return static_cast<size_t>(cols >> 5) * static_cast<size_t>(scale_plane_ld(rows)) * sizeof(uint16_t);
+}
+
+size_t scale_plane_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept {
+    if (gsize == 32) return scale_plane_bytes(rows, cols);
+    if (rows <= 0 || cols <= 0 || (gsize != 128 && gsize != 256) || (cols % gsize) != 0) return 0;
+    const size_t ng = static_cast<size_t>(cols / gsize);
+    return ng * static_cast<size_t>(scale_plane_ld(rows)) * sizeof(uint16_t);
+}
+
+int q8_prefill_grp() noexcept {
+    const int ov = g_q8_prefill_grp_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return (ov == 128 || ov == 256) ? ov : 32;
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_Q8_PREFILL_GRP");
+        if (!v || !*v) return -1;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "32") == 0) return 32;
+        if (std::strcmp(v, "128") == 0) return 128;
+        if (std::strcmp(v, "256") == 0) return 256;
+        std::fprintf(stderr,
+                     "strata-poly: ignoring invalid STRATA_POLY_Q8_PREFILL_GRP='%s' (expected 0/32/128/256), using 32\n",
+                     v);
+        return 32;
+    }();
+    if (env >= 0) return env;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const int td = cuda_detail::active_cuda_tier_defaults().q8_prefill_grp;
+    return (td == 128 || td == 256) ? td : 32;
+#else
+    return 32;
+#endif
+}
+
+void q8_prefill_grp_override(int gsize) noexcept {
+    g_q8_prefill_grp_override.store(gsize, std::memory_order_relaxed);
 }
 
 bool q8_tc_enabled() noexcept {
@@ -271,11 +319,14 @@ void unpack_planes_to_q8_0(const void*, int64_t, int64_t, void*, void*) {}
 
 bool dequant_planes_to_bf16(const void*, int, int, void*, void*) { return false; }
 bool q8_tc_device_supported() noexcept { return false; }
+bool gemm_grp_supported(int) noexcept { return false; }
 void quantize_f32(const float*, int64_t, int64_t, int64_t, void*, void*) {}
+void quantize_f32_grp(const float*, int64_t, int64_t, int64_t, int, void*, void*) {}
 void quantize_h16(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) {}
 void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
 void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) {}
 bool gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { return false; }
+bool gemm_grp_segmented(const Segment*, int, int64_t, const void*, int64_t, int, Epilogue, void*) { return false; }
 bool gemm(const int8_t*, const uint16_t*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*,
           float) {
     return false;
@@ -384,6 +435,14 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+}
+
+__device__ __forceinline__ void mma_s8_acc(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1, unsigned a2,
+                                           unsigned a3, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 __device__ __forceinline__ void cp16_zfill(void* dst, const void* src, bool valid) {
@@ -841,6 +900,223 @@ gemm_cpasync_kernel(const STRATA_GRID_CONST CpArgs p) {
             }
         }
     }
+#endif
+}
+
+constexpr int grp_smem_bytes() {
+    return ST * 128 * BK + ST * 128 * BK + ST * 128 * static_cast<int>(sizeof(float)) +
+           ST * 128 * static_cast<int>(sizeof(__half));
+}
+static_assert(grp_smem_bytes() == 67072, "G128/G256 128x128 BK=128 SMEM size");
+
+// Block-grouped (GSIZE=128: 4x in-place IMMA / rescale; GSIZE=256: 8x in-place IMMA / rescale)
+// 128x128 BK=128 ST=2 cp.async INT8 Tensor Core GEMM (cp.async.ca on A, cp.async.cg on W,
+// register double-buffered A/B fragments, STACK:0 LOCAL:0 on SM80+).
+template <int GSIZE>
+__global__ void __launch_bounds__(512, 1)
+q8_grp_128x128_bk128_kernel(const STRATA_GRID_CONST CpArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(GSIZE == 128 || GSIZE == 256, "GSIZE must be 128 or 256");
+    constexpr int BT = 128, BR = 128, WR = 4, MT = 2, MR = 4;
+    extern __shared__ __align__(128) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = act + ST * BT * BK;
+    float* asc = reinterpret_cast<float*>(wt + ST * BR * BK);
+    __half* wsc = reinterpret_cast<__half*>(asc + ST * BT);
+
+    constexpr int G = 8;
+    const int gsz = G * p.tok_tiles;
+    const int grp = static_cast<int>(blockIdx.x) / gsz;
+    const int rem = static_cast<int>(blockIdx.x) - grp * gsz;
+    const int rg = (grp + 1) * G <= p.total_tiles ? G : (p.total_tiles - grp * G);
+    const int rt = grp * G + rem % rg;
+    const int tt = rem / rg;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i) {
+        if (rt >= p.seg[i].tile0) si = i;
+    }
+    const int8_t* const w_codes = p.seg[si].w_codes;
+    const uint16_t* const w_scale = p.seg[si].w_scale;
+    const int seg_rows = p.seg[si].rows;
+    const int w_sc_ld = p.seg[si].w_sc_ld;
+    const int row0 = (rt - p.seg[si].tile0) * BR;
+    const int tok0 = tt * BT;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wtk = warp / WR;
+    const int wrw = warp % WR;
+    const int am = lane >> 3;
+    const int a_row = (lane & 7) + ((am & 1) << 3);
+    const int a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((am >> 1) << 3);
+    const int b_col = (am & 1) * 16;
+    const int g = lane >> 2;
+    const int c2 = 2 * (lane & 3);
+    const int t_off = wtk * 32 + g;
+    const int r_off = wrw * 32 + c2;
+
+    auto issue = [&](int kt) {
+        const int st = kt & 1;
+        unsigned char* act_st = act + st * BT * BK;
+        unsigned char* wt_st = wt + st * BR * BK;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int id = tid + i * 512;
+            const int row = id >> 3;
+            const int byte = (id & 7) << 4;
+            const bool ok_a = (tok0 + row < p.ntok);
+            const size_t off_a = ok_a ? (static_cast<size_t>(tok0 + row) * static_cast<size_t>(p.k_cols) +
+                                         static_cast<size_t>(kt * BK + byte))
+                                      : 0u;
+            cp16_zfill(act_st + sw(row, byte), p.act_codes + off_a, ok_a);
+            const bool ok_w = (row0 + row < seg_rows);
+            const size_t off_w = ok_w ? (static_cast<size_t>(row0 + row) * static_cast<size_t>(p.k_cols) +
+                                         static_cast<size_t>(kt * BK + byte))
+                                      : 0u;
+            cp16_cg_zfill(wt_st + sw(row, byte), w_codes + off_w, ok_w);
+        }
+        const int gidx = (GSIZE == 128) ? kt : (kt >> 1);
+        if (GSIZE == 128 || (kt & 1) == 0) {
+            const int sc_st = gidx & 1;
+            if (tid < 32) {
+                cp16_zfill(asc + sc_st * BT + tid * 4,
+                           p.a_scale + static_cast<size_t>(gidx) * static_cast<size_t>(p.a_sc_ld) +
+                               static_cast<size_t>(tok0 + tid * 4),
+                           true);
+            }
+            if (tid < 16) {
+                cp16_zfill(wsc + sc_st * BR + tid * 8,
+                           w_scale + static_cast<size_t>(gidx) * static_cast<size_t>(w_sc_ld) +
+                               static_cast<size_t>(row0 + tid * 8),
+                           true);
+            }
+        }
+    };
+
+    float acc[MT][MR][4] = {};
+    if (p.k_tiles > 0) {
+        issue(0);
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+    }
+
+    constexpr int STEP = GSIZE / 128;
+    const int ng = p.k_tiles / STEP;
+    for (int gi = 0; gi < ng; ++gi) {
+        int acc_i[MT][MR][4] = {};
+#pragma unroll
+        for (int s = 0; s < STEP; ++s) {
+            const int kt = gi * STEP + s;
+            if (kt + 1 < p.k_tiles) {
+                issue(kt + 1);
+                cp_commit();
+            }
+            const int st = kt & 1;
+            const unsigned char* as = act + st * BT * BK;
+            const unsigned char* ws = wt + st * BR * BK;
+            unsigned b_cur[MR][2], b_nxt[MR][2];
+            unsigned a_cur[MT][4], a_nxt[MT][4];
+#pragma unroll
+            for (int m2 = 0; m2 < MR; m2 += 2) {
+                ldsm4(b_cur[m2][0], b_cur[m2][1], b_cur[m2 + 1][0], b_cur[m2 + 1][1],
+                      su(ws + sw(wrw * 32 + m2 * 8 + b_row, 0 + b_col)));
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                ldsm4(a_cur[mt][0], a_cur[mt][1], a_cur[mt][2], a_cur[mt][3],
+                      su(as + sw(wtk * 32 + mt * 16 + a_row, 0 + a_col)));
+            }
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                if (ks < 3) {
+#pragma unroll
+                    for (int m2 = 0; m2 < MR; m2 += 2) {
+                        ldsm4(b_nxt[m2][0], b_nxt[m2][1], b_nxt[m2 + 1][0], b_nxt[m2 + 1][1],
+                              su(ws + sw(wrw * 32 + m2 * 8 + b_row, (ks + 1) * 32 + b_col)));
+                    }
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+                        ldsm4(a_nxt[mt][0], a_nxt[mt][1], a_nxt[mt][2], a_nxt[mt][3],
+                              su(as + sw(wtk * 32 + mt * 16 + a_row, (ks + 1) * 32 + a_col)));
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                    for (int mr = 0; mr < MR; ++mr) {
+                        mma_s8_acc(acc_i[mt][mr][0], acc_i[mt][mr][1], acc_i[mt][mr][2], acc_i[mt][mr][3],
+                                   a_cur[mt][0], a_cur[mt][1], a_cur[mt][2], a_cur[mt][3],
+                                   b_cur[mr][0], b_cur[mr][1]);
+                    }
+                }
+                if (ks < 3) {
+#pragma unroll
+                    for (int mr = 0; mr < MR; ++mr) {
+                        b_cur[mr][0] = b_nxt[mr][0];
+                        b_cur[mr][1] = b_nxt[mr][1];
+                    }
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) a_cur[mt][q] = a_nxt[mt][q];
+                    }
+                }
+            }
+            if (s + 1 < STEP) {
+                cp_wait<0>();
+                __syncthreads();
+            }
+        }
+        const int sc_st = gi & 1;
+        float2 db[MR];
+        const __half* wr = wsc + sc_st * BR + r_off;
+#pragma unroll
+        for (int mr = 0; mr < MR; ++mr) {
+            db[mr] = __half22float2(*reinterpret_cast<const __half2*>(wr + mr * 8));
+        }
+        const float* ar = asc + sc_st * BT + t_off;
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const float da0 = ar[mt * 16];
+            const float da1 = ar[mt * 16 + 8];
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                acc[mt][mr][0] = fmaf(static_cast<float>(acc_i[mt][mr][0]), da0 * db[mr].x, acc[mt][mr][0]);
+                acc[mt][mr][1] = fmaf(static_cast<float>(acc_i[mt][mr][1]), da0 * db[mr].y, acc[mt][mr][1]);
+                acc[mt][mr][2] = fmaf(static_cast<float>(acc_i[mt][mr][2]), da1 * db[mr].x, acc[mt][mr][2]);
+                acc[mt][mr][3] = fmaf(static_cast<float>(acc_i[mt][mr][3]), da1 * db[mr].y, acc[mt][mr][3]);
+            }
+        }
+        if ((gi + 1) * STEP < p.k_tiles) {
+            cp_wait<0>();
+            __syncthreads();
+        }
+    }
+
+    const CpSeg& seg = p.seg[si];
+    const float sc = seg.out_scale;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + t_off + mt * 16 + h * 8;
+            if (tk >= p.ntok) continue;
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                const int r = row0 + r_off + mr * 8;
+                if (r < seg.rows) {
+                    const float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
+                    const float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
+                }
+            }
+        }
+    }
+#else
+    (void) p;
 #endif
 }
 
@@ -1360,6 +1636,69 @@ __global__ void quantize_q8_planes_h_kernel(const uint16_t* __restrict__ x, bool
     if (lane == 0) scales[k * sc_ld + r] = d;
 }
 
+__device__ __forceinline__ float finite_or_zero(float v) {
+    return isfinite(v) ? v : 0.0f;
+}
+
+// 1 warp (32 lanes) per GSIZE (128 or 256) group; grid covers `sc_ld * ng` so tail rows zero-pad scales in 1 launch.
+template <int GSIZE, bool VEC4>
+__global__ void __launch_bounds__(256)
+quantize_q8_planes_grp_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
+                              int64_t ng, int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
+    static_assert(GSIZE == 128 || GSIZE == 256, "GSIZE must be 128 or 256");
+    const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    if (g >= sc_ld * ng) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t r = g / ng;
+    const int64_t gi = g - r * ng;
+    if (r >= rows) {
+        if (lane == 0) scales[gi * sc_ld + r] = 0.0f;
+        return;
+    }
+
+    auto load4 = [](const float* p) -> float4 {
+        if constexpr (VEC4) {
+            return *reinterpret_cast<const float4*>(p);
+        } else {
+            return make_float4(p[0], p[1], p[2], p[3]);
+        }
+    };
+
+    if constexpr (GSIZE == 128) {
+        const float4 raw = load4(x + r * ld + (gi << 7) + lane * 4);
+        const float v0 = finite_or_zero(raw.x);
+        const float v1 = finite_or_zero(raw.y);
+        const float v2 = finite_or_zero(raw.z);
+        const float v3 = finite_or_zero(raw.w);
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        *reinterpret_cast<char4*>(codes + r * cols + (gi << 7) + lane * 4) =
+            make_char4(quant_clamp(v0, id), quant_clamp(v1, id), quant_clamp(v2, id), quant_clamp(v3, id));
+        if (lane == 0) scales[gi * sc_ld + r] = d;
+    } else {
+        const float4 ra = load4(x + r * ld + (gi << 8) + lane * 4);
+        const float4 rb = load4(x + r * ld + (gi << 8) + 128 + lane * 4);
+        const float a0 = finite_or_zero(ra.x), a1 = finite_or_zero(ra.y);
+        const float a2 = finite_or_zero(ra.z), a3 = finite_or_zero(ra.w);
+        const float b0 = finite_or_zero(rb.x), b1 = finite_or_zero(rb.y);
+        const float b2 = finite_or_zero(rb.z), b3 = finite_or_zero(rb.w);
+        float amax = fmaxf(fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))),
+                           fmaxf(fmaxf(fabsf(b0), fabsf(b1)), fmaxf(fabsf(b2), fabsf(b3))));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        *reinterpret_cast<char4*>(codes + r * cols + (gi << 8) + lane * 4) =
+            make_char4(quant_clamp(a0, id), quant_clamp(a1, id), quant_clamp(a2, id), quant_clamp(a3, id));
+        *reinterpret_cast<char4*>(codes + r * cols + (gi << 8) + 128 + lane * 4) =
+            make_char4(quant_clamp(b0, id), quant_clamp(b1, id), quant_clamp(b2, id), quant_clamp(b3, id));
+        if (lane == 0) scales[gi * sc_ld + r] = d;
+    }
+}
+
 template <typename T>
 __global__ void zero_scale_tail_kernel(int64_t rows, int64_t nb, int64_t sc_ld, T* __restrict__ scales_t) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1502,6 +1841,14 @@ bool q8_tc_device_supported() noexcept {
     return get_dev_caps(dev, caps);
 }
 
+bool gemm_grp_supported(int gsize) noexcept {
+    if (gsize != 128 && gsize != 256) return false;
+    int dev = 0;
+    DevCaps caps{};
+    if (!get_dev_caps(dev, caps)) return false;
+    return caps.max_smem_optin >= grp_smem_bytes();
+}
+
 void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
     if (rows <= 0 || cols <= 0) return;
     if ((cols & 31) != 0) throw std::invalid_argument("prefill_q8 quantize_f32: cols must be multiple of 32");
@@ -1525,6 +1872,44 @@ void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* 
             rows, nb, sc_ld, sc);
     }
     ck("quantize_f32");
+}
+
+void quantize_f32_grp(const float* x, int64_t rows, int64_t cols, int64_t ld, int gsize, void* act_out, void* stream) {
+    if (gsize == 32) {
+        quantize_f32(x, rows, cols, ld, act_out, stream);
+        return;
+    }
+    if (rows <= 0 || cols <= 0) return;
+    if ((gsize != 128 && gsize != 256) || (cols % gsize) != 0 || !x || !act_out || ld < cols) {
+        throw std::invalid_argument("prefill_q8 quantize_f32_grp: invalid gsize, shape, or pointer");
+    }
+    if ((reinterpret_cast<uintptr_t>(act_out) & 3u) != 0u) {
+        throw std::invalid_argument("prefill_q8 quantize_f32_grp: unaligned act_out");
+    }
+    const int64_t ng = cols / gsize;
+    const int64_t sc_ld = act_scale_ld(rows);
+    const int64_t total_groups = sc_ld * ng;
+    const unsigned grid = static_cast<unsigned>((total_groups + 7) / 8);
+    float* sc = act_scales_grp(act_out, rows, cols);
+    const bool vec4 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && ((ld & 3) == 0);
+    if (gsize == 128) {
+        if (vec4) {
+            quantize_q8_planes_grp_kernel<128, true><<<grid, 256, 0, cs(stream)>>>(
+                x, rows, cols, ld, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        } else {
+            quantize_q8_planes_grp_kernel<128, false><<<grid, 256, 0, cs(stream)>>>(
+                x, rows, cols, ld, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        }
+    } else {
+        if (vec4) {
+            quantize_q8_planes_grp_kernel<256, true><<<grid, 256, 0, cs(stream)>>>(
+                x, rows, cols, ld, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        } else {
+            quantize_q8_planes_grp_kernel<256, false><<<grid, 256, 0, cs(stream)>>>(
+                x, rows, cols, ld, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        }
+    }
+    ck("quantize_f32_grp");
 }
 
 void quantize_h16(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
@@ -1794,6 +2179,57 @@ bool gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w
           Epilogue epi, void* stream, float out_scale) {
     const Segment s{w, w_rows, w_scales_t, dst, ld_dst, out_scale};
     return gemm_segmented(&s, 1, w_cols, act, rows, epi, stream);
+}
+
+bool gemm_grp_segmented(const Segment* segs, int nseg, int64_t k_cols, const void* act, int64_t ntok,
+                        int gsize, Epilogue epi, void* stream) {
+    if (gsize == 32) {
+        return gemm_segmented(segs, nseg, k_cols, act, ntok, epi, stream);
+    }
+    if (!segs || !act || nseg < 1 || nseg > kMaxSegments || ntok < 128 ||
+        (gsize != 128 && gsize != 256) || k_cols <= 0 || (k_cols % gsize) != 0) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(act) & 15u) != 0u) return false;
+    int dev = 0;
+    DevCaps caps{};
+    if (!get_dev_caps(dev, caps) || caps.max_smem_optin < grp_smem_bytes()) return false;
+
+    CpArgs p{};
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = segs[i];
+        if (!s.w || !s.w_scales_t || !s.dst || s.rows <= 0 || s.ld_dst < s.rows) return false;
+        if ((reinterpret_cast<uintptr_t>(s.w) & 15u) != 0u) return false;
+        if ((reinterpret_cast<uintptr_t>(s.w_scales_t) & 15u) != 0u) return false;
+        p.seg[i] = {s.w, s.w_scales_t, nullptr, s.dst, s.ld_dst, s.out_scale,
+                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0};
+        tiles += static_cast<int>((s.rows + 127) / 128);
+    }
+    p.act_codes = static_cast<const int8_t*>(act);
+    p.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(ntok, k_cols));
+    p.nseg = nseg;
+    p.ntok = static_cast<int>(ntok);
+    p.k_cols = static_cast<int>(k_cols);
+    p.tok_tiles = static_cast<int>((ntok + 127) / 128);
+    p.total_tiles = tiles;
+    p.k_tiles = static_cast<int>(k_cols / BK);
+    p.k_blocks = static_cast<int>(k_cols / gsize);
+    p.a_sc_ld = static_cast<int>(act_scale_ld(ntok));
+    p.epi = static_cast<int>(epi);
+    const unsigned grid = static_cast<unsigned>(p.tok_tiles * p.total_tiles);
+
+    if (gsize == 128) {
+        static std::atomic<int8_t> done_g128[64];
+        if (!opt_in_smem_once(dev, done_g128, q8_grp_128x128_bk128_kernel<128>, grp_smem_bytes())) return false;
+        q8_grp_128x128_bk128_kernel<128><<<grid, 512, grp_smem_bytes(), cs(stream)>>>(p);
+    } else {
+        static std::atomic<int8_t> done_g256[64];
+        if (!opt_in_smem_once(dev, done_g256, q8_grp_128x128_bk128_kernel<256>, grp_smem_bytes())) return false;
+        q8_grp_128x128_bk128_kernel<256><<<grid, 512, grp_smem_bytes(), cs(stream)>>>(p);
+    }
+    ck("gemm_grp_segmented");
+    return true;
 }
 
 bool gemm_q8_0_segmented(const Q80Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows,
