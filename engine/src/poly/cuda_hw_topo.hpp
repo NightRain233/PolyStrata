@@ -221,8 +221,11 @@ struct CudaTierDefaults {
     bool align_cache_every = false;         // STRATA_POLY_ALIGN_CACHE_EVERY (bit 63)
     bool nvfp4_gpu_group = false;           // STRATA_POLY_NVFP4_GPU_GROUP (flags_hi bit 0 / logical bit 64)
 
+    // Graduated sm120-8g-wddm-32g K-quant MoE prefill Bucket A boolean field (flags_hi bit 1 / logical bit 65)
+    bool cuda_moe_kquant_tc = false;        // STRATA_POLY_CUDA_MOE_KQUANT_TC (flags_hi bit 1 / logical bit 65)
+
     // Phase 4b/4c graduated Bucket A integer fields
-    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
+    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
     int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192=auto on sm120-8g-wddm-32g)
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
@@ -354,6 +357,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.win_low_ram_policy = true;
         } else {
             d.bulk_pin_mirror = true;
+            d.cuda_agg_win_outer = 18432;
+            d.cuda_moe_kquant_tc = true;
         }
         return d;
     }
@@ -778,6 +783,8 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
          EnvParserKind::kOptBool},
         {"cuda_moe_iq3s_tc", "STRATA_POLY_CUDA_MOE_IQ3S_TC", &CudaTierDefaults::cuda_moe_iq3s_tc,
          EnvParserKind::kOnTrueOne},
+        {"cuda_moe_kquant_tc", "STRATA_POLY_CUDA_MOE_KQUANT_TC", &CudaTierDefaults::cuda_moe_kquant_tc,
+         EnvParserKind::kOnTrueOne},
         {"hc_fp8_gr_opt", "STRATA_POLY_HC_FP8_GR_OPT", &CudaTierDefaults::hc_fp8_gr_opt,
          EnvParserKind::kOptBool},
         {"hc_fp8_up_tc", "STRATA_POLY_HC_FP8_UP_TC", &CudaTierDefaults::hc_fp8_up_tc,
@@ -945,6 +952,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.win_low_ram_policy != base.win_low_ram_policy) ++n;
     if (d.align_cache_every != base.align_cache_every) ++n;
     if (d.nvfp4_gpu_group != base.nvfp4_gpu_group) ++n;
+    if (d.cuda_moe_kquant_tc != base.cuda_moe_kquant_tc) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1033,6 +1041,7 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
 inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     uint64_t f = 0;
     if (d.nvfp4_gpu_group) f |= (uint64_t(1) << 0);
+    if (d.cuda_moe_kquant_tc) f |= (uint64_t(1) << 1);
     return f;
 }
 
@@ -1104,6 +1113,7 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
 
 inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept {
     d.nvfp4_gpu_group = (f & (uint64_t(1) << 0)) != 0;
+    d.cuda_moe_kquant_tc = (f & (uint64_t(1) << 1)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

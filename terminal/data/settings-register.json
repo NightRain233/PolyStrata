@@ -49742,7 +49742,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "Window-Outer token budget for CUDA token-aggregated MoE prefill. Default 17408 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Window-Outer token budget for CUDA token-aggregated MoE prefill. Default 18432 on verified sm120-8g-wddm-32g and 17408 on opt-in sm120-8g-wddm-16g under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50569,6 +50569,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "1/true/on: CUDA SM80+ 0-ULP IQ3_S SWAR + mma.sync.m16n8k32 INT8 Tensor Core fused MoE prefill kernels (independent run_gu / run_dn for cached by_at path, plus run_gu / run_dn_scatter fused weighted atomicAdd scatter in cuda_moe_rows_agg; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_iq3s_tc.cu). Default ON on verified sm120-8g-wddm-32g and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_MOE_KQUANT_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_kquant_tc.cu",
+     "line": 134,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "1/true/on: CUDA SM80+ portable K-quant MoE prefill fused kernels in cuda_moe_rows_agg (Q4_K 0-ULP expf SwiGLU+clamp+Q8_1 64-tile GU and adaptive 64/128-tile Q5_K/Q6_K weighted atomicAdd scatter down, <=48 KiB static SMEM 2-CTA/SM; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_kquant_tc.cu). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers (OFF on sm120-8g-wddm-16g). Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
