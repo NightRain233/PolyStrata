@@ -1,6 +1,8 @@
 // src/poly/solo_df2_leviathan.hpp - Pure helpers for solo DFlash2 + Leviathan D-cut & verification accounting.
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -36,7 +38,7 @@ inline bool parse_leviathan_dcut_env(const char* raw) noexcept {
 
 /// Process-wide opt-in switch for AngelSpec D-cut under --leviathan (STRATA_POLY_LEVIATHAN_DCUT, default OFF).
 inline bool leviathan_dcut_enabled() noexcept {
-    static const bool on = parse_leviathan_dcut_env(std::getenv("STRATA_POLY_LEVIATHAN_DCUT"));
+    static const bool on = parse_leviathan_dcut_env(strata::poly::env::env_str("STRATA_POLY_LEVIATHAN_DCUT"));
     return on;
 }
 

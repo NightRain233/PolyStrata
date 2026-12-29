@@ -2,6 +2,8 @@
 // final `--layer-split` stage (STRATA_POLY_SPLIT_DFLASH2=1, default OFF, CUDA/HIP solo only).
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <atomic>
 #include <climits>
 #include <cstddef>
@@ -40,7 +42,7 @@ inline bool split_dflash2_enabled() noexcept {
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     static const bool env_on = []() noexcept {
-        const char* raw = std::getenv("STRATA_POLY_SPLIT_DFLASH2");
+        const char* raw = strata::poly::env::env_str("STRATA_POLY_SPLIT_DFLASH2");
         return raw && raw[0] == '1' && parse_split_dflash2_env(raw);
     }();
     return env_on;

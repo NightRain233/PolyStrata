@@ -10,6 +10,7 @@
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "attn_flash_dec128_q8.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -590,7 +591,7 @@ bool enabled() noexcept {
     const int ov = detail::g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_FLASH_DEC128_Q8");
+        const char* v = strata::poly::env::env_str("STRATA_POLY_CUDA_FLASH_DEC128_Q8");
         return v != nullptr && detail::parse_env_bool(v);
     }();
     return env;

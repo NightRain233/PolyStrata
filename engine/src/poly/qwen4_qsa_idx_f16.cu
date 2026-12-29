@@ -7,6 +7,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 #include "qsa_idx_f16_helpers.cuh"
 #include "qwen4_kernels.hpp"
 
@@ -431,8 +432,8 @@ bool q4_qsa_score_f16_tc_enabled(bool latched_tc = false) {
     const int ov = g_qsa_score_f16_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16_TC");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_IDX_POOL_FP16_TC");
+        if (!v) return -1;
         return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

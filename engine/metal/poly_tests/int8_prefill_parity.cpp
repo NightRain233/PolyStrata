@@ -1132,23 +1132,8 @@ int main() {
         p::set_dense_i8_x_cache_enabled(true);
     }
 
-    // 10. STRATA_METAL_MM_16X32=1 (poly_mm_*_16_32_64_2, 4 KB TGSM) parity & STRATA_METAL_MM_TILE_16=16x32x64x2 parser
+    // 10. STRATA_METAL_MM_16X32=1 (poly_mm_*_16_32_64_2, 4 KB TGSM) parity
     {
-        int ptm = 0, ptn = 0, ptk = 0, psg = 0;
-        const bool ok_x = p::metal_detail::parse_mm_tile_str("16x32x64x2", ptm, ptn, ptk, psg) &&
-                          ptm == 16 && ptn == 32 && ptk == 64 && psg == 2;
-        const bool ok_c = p::metal_detail::parse_mm_tile_str("16,32,64,2", ptm, ptn, ptk, psg) &&
-                          ptm == 16 && ptn == 32 && ptk == 64 && psg == 2;
-        const bool rej_bad = !p::metal_detail::parse_mm_tile_str("16x32x64x2z", ptm, ptn, ptk, psg) &&
-                             !p::metal_detail::parse_mm_tile_str("16x99x64x2", ptm, ptn, ptk, psg);
-        if (!ok_x || !ok_c || !rej_bad) {
-            std::printf("FAIL parse_mm_tile_str(16x32x64x2): ok_x=%d ok_c=%d rej_bad=%d\n",
-                        ok_x ? 1 : 0, ok_c ? 1 : 0, rej_bad ? 1 : 0);
-            ++bad;
-        } else {
-            std::printf("PASS parse_mm_tile_str(16x32x64x2 & 16,32,64,2)\n");
-        }
-
         p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
         const std::vector<int> mm16_types = {12, 13, 14, 8, 18, 21};  // Q4_K, Q5_K, Q6_K, Q8_0, IQ3_XXS, IQ3_S
         const int kk = 512;

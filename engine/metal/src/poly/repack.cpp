@@ -6,6 +6,7 @@
 #include "launch.hpp"
 #include "moe_mpp.hpp"
 #include "moe_prof_bytes.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -153,8 +154,7 @@ const std::string& repack_a10_source() {
 }
 
 bool env_is_one(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v && std::string_view(v) == "1";
+    return strata::poly::env::env_flag_default(name, false, strata::poly::env::BoolParse::ExactOne);
 }
 
 std::atomic<int> g_override_planar_q6k_tm32_ft1{-1};
@@ -540,8 +540,8 @@ PlanarPackFormat metal_planar_pack_query(const void* dev_ptr) noexcept {
 }
 
 int metal_planar_q8_k8_mode() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    if (!raw || !*raw) {
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q8_K8");
+    if (!raw) {
         const int mode = metal_detail::metal_tier_defaults_now().planar_q8_k8_mode;
         if (mode == kPlanarQ8K8Off) return kPlanarQ8K8Off;
         try {
@@ -563,8 +563,7 @@ int metal_planar_q8_k8_mode() noexcept {
 }
 
 static bool metal_planar_q8_k8_explicit_set() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    return raw != nullptr && *raw != '\0';
+    return strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q8_K8") != nullptr;
 }
 
 bool metal_planar_q8_k8_explicit_off() noexcept {
@@ -719,8 +718,8 @@ void planar_q8_k8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, 
 }
 
 int metal_planar_q6k_mode() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PLANAR_Q6K");
-    if (!raw || !*raw) {
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q6K");
+    if (!raw) {
         const int mode = metal_detail::metal_tier_defaults_now().planar_q6k_mode;
         if (mode == kPlanarQ6KOff) return kPlanarQ6KOff;
         try {

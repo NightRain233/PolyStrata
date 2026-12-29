@@ -3,6 +3,7 @@
 // STRATA_METAL_ARCHIVE_DIR=0/off/false/no/none or STRATA_METAL_AUTOTUNE=0 (when ARCHIVE_DIR is unset).
 #include "pipeline_cache.hpp"
 #include "hw_topo.hpp"
+#include "poly_env.hpp"
 #include "strata/gpu/metal.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -29,14 +30,12 @@ namespace {
 constexpr const char* kArchiveSchemaTag = "polystrata-mtl-binarc-v1";
 
 const char* raw_archive_dir_env() noexcept {
-    return std::getenv("STRATA_METAL_ARCHIVE_DIR");
+    return strata::poly::env::env_str("STRATA_METAL_ARCHIVE_DIR");
 }
 
 bool icb_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_ICB");
-        return !v || v[0] != '0';
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_METAL_ICB", true, strata::poly::env::BoolParse::NonZeroFirst);
     return on;
 }
 
@@ -249,7 +248,7 @@ struct CacheState {
     uint64_t tmp_seq = 0;
 
     CacheState() {
-        env_dir = resolve_archive_dir(raw_archive_dir_env(), std::getenv("HOME"), metal_autotune_enabled());
+        env_dir = resolve_archive_dir(raw_archive_dir_env(), strata::poly::env::env_str("HOME"), metal_autotune_enabled());
         recompute_active_locked();
     }
 
@@ -502,7 +501,7 @@ void set_pipeline_archive_dir_for_test(const char* dir) {
     if (dir == nullptr) {
         st.use_override = false;
         st.override_dir.clear();
-        st.env_dir = resolve_archive_dir(raw_archive_dir_env(), std::getenv("HOME"), metal_autotune_enabled());
+        st.env_dir = resolve_archive_dir(raw_archive_dir_env(), strata::poly::env::env_str("HOME"), metal_autotune_enabled());
     } else {
         st.use_override = true;
         st.override_dir = resolve_archive_dir(dir, nullptr, /*autotune_on=*/false);

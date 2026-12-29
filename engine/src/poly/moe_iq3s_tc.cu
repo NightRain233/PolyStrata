@@ -8,6 +8,7 @@
 //   - Zero host sync, zero cudaMalloc (plans 64-row GroupDesc tiles on GPU into caller scratch)
 #include "moe_iq3s_tc.hpp"
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -63,8 +64,7 @@ bool parse_env_on(const char* v) noexcept {
 }
 
 bool tier_or_env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_CUDA_MOE_IQ3S_TC");
-    if (v && *v) {
+    if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_MOE_IQ3S_TC")) {
         const bool on = parse_env_on(v);
         if (on) {
             static std::atomic<bool> logged{false};

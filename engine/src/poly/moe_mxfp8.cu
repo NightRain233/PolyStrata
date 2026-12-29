@@ -5,6 +5,7 @@
 #include "moe_mxfp8.hpp"
 
 #include "hc_fp8.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -878,7 +879,7 @@ void convert_q8_0_host(const void* src_q8_0, void* dst_mxfp8, int64_t n_rows, in
 bool enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_MXFP8_EXPERTS");
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_MXFP8_EXPERTS");
     return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
 }
 

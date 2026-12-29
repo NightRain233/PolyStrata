@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cstdlib>
 
@@ -41,8 +42,8 @@ inline bool nvfp4_swiglu_fuse_enabled() noexcept {
     return false;
 #else
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_NVFP4_SWIGLU_FUSE");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_NVFP4_SWIGLU_FUSE");
+        if (!v) return -1;
         return parse_nvfp4_swiglu_fuse_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

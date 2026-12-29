@@ -7,6 +7,8 @@
 // across all backends.
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <atomic>
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include <cstdlib>
@@ -52,7 +54,7 @@ inline bool split_whole_step_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     return false;
 #else
-    static const bool env_on = parse_split_whole_step_env(std::getenv("STRATA_POLY_SPLIT_WHOLE_STEP"));
+    static const bool env_on = parse_split_whole_step_env(strata::poly::env::env_str("STRATA_POLY_SPLIT_WHOLE_STEP"));
     return env_on;
 #endif
 }

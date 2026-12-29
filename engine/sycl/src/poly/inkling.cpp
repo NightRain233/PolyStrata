@@ -6,6 +6,7 @@
 // bytes native_quantize_q8_1() gives it here (mmvq.cpp's quantize_one()), as on CUDA.  The attention's kernels are in
 // inkling_attend.cpp.
 #include "dev.hpp"
+#include "poly_env.hpp"
 
 #include "poly/inkling2_kernels.hpp"
 #include "strata/poly/kernels.hpp"
@@ -477,8 +478,10 @@ constexpr int kFastDownThreads = 256;
 int g_fast_ctrl = -1;   // -1: STRATA_INK_FAST_CTRL decides (ink_set_fast_ctrl() for the kernel test)
 bool fast_ctrl_on() {
     if (g_fast_ctrl < 0) {
-        const char* v = std::getenv("STRATA_INK_FAST_CTRL");
-        g_fast_ctrl = v != nullptr && v[0] == '1';
+        g_fast_ctrl =
+            strata::poly::env::env_flag_default("STRATA_INK_FAST_CTRL", false, strata::poly::env::BoolParse::OneFirst)
+                ? 1
+                : 0;
     }
     return g_fast_ctrl == 1;
 }
@@ -1288,10 +1291,8 @@ bool ink_ctrl_down(const float* const* cur, const float* const* msg, const void*
         else ctrl_down_fast<float>(d, n_embd, rank, count, rows, stream);
         return true;
     }
-    static const bool down_rows_on = [] {
-        const char* v = std::getenv("STRATA_INK_DOWN_ROWS");
-        return v == nullptr || v[0] != '0';
-    }();
+    static const bool down_rows_on =
+        strata::poly::env::env_flag_default("STRATA_INK_DOWN_ROWS", true, strata::poly::env::BoolParse::NonZeroFirst);
     if (rows >= 2 && rows <= 8 && down_rows_on) {
         const auto go = [&](auto dummy_w) {
             using W = decltype(dummy_w);

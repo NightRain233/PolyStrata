@@ -11,6 +11,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_hw_topo.hpp"
 #include "moe_grouped.hpp"
+#include "poly_env.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -2084,10 +2085,8 @@ void launch_down_q3(int d_type, dim3 grid, size_t sh, cudaStream_t s,
 }  // namespace
 
 bool poly_moe_fused_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_MOE_FUSED");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_POLY_MOE_FUSED", true, strata::poly::env::BoolParse::NonZeroFirst);
     return on;
 }
 
@@ -2097,8 +2096,8 @@ bool poly_moe_fused_tiled_enabled() noexcept {
     const int ov = g_tiled_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_MOE_TILED");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_MOE_TILED");
+        if (!v) return -1;
         return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
@@ -2112,10 +2111,8 @@ bool poly_moe_fused_q3_opt_enabled() noexcept {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const int ov = g_q3_opt_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_CUDA_MOE_Q3_OPT");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_POLY_CUDA_MOE_Q3_OPT", false, strata::poly::env::BoolParse::ExactOne);
     return on;
 #else
     return false;
@@ -2127,10 +2124,8 @@ bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noe
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
     // In HIP auto-mode (STRATA_POLY_MOE_FUSED unset), restrict to K-quant/Q8 types verified clean on ROCm
     // (explicit STRATA_POLY_MOE_FUSED=1 still allows all formats).
-    static const bool explicit_on = [] {
-        const char* v = std::getenv("STRATA_POLY_MOE_FUSED");
-        return v != nullptr && v[0] == '1';
-    }();
+    static const bool explicit_on =
+        strata::poly::env::env_flag_default("STRATA_POLY_MOE_FUSED", false, strata::poly::env::BoolParse::OneFirst);
     auto hip_auto_ok = [](int t) { return t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14; };
     if (!explicit_on && (!hip_auto_ok(gu_type) || !hip_auto_ok(d_type))) return false;
 #endif

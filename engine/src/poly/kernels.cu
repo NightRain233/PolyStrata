@@ -8,6 +8,7 @@
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 #include "prefill_q8_fuse_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -4875,7 +4876,7 @@ void* blas_create(void* stream) {
     // 4 s with the card idle (an RX 9070 XT, ROCm 10.2), inside the first prompt.  A prompt's two other kinds of
     // product, halves into floats and floats (gemm_f32), are made here once on the zeroed scratch, so the load happens
     // while the model loads.  Nothing reads their results.  STRATA_POLY_WARMUP=0 leaves them out.
-    if (const char* v = std::getenv("STRATA_POLY_WARMUP"); !(v && v[0] == '0')) {
+    if (strata::poly::env::env_flag_default("STRATA_POLY_WARMUP", true, strata::poly::env::BoolParse::NonZeroFirst)) {
         float* c = (float*) (a + 2 * n * n);
         cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16F, n, a + n * n, CUDA_R_16F, n, &zero, c,
                      CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
@@ -4889,7 +4890,7 @@ void* blas_create(void* stream) {
     // (active_cuda_tier_defaults().default_prompt_batch >= 4096 is 0 on all other tiers and when STRATA_CUDA_AUTOTUNE=0,
     // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp),
     // or when opt-in STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1 is enabled.
-    if (const char* v = std::getenv("STRATA_POLY_WARMUP"); !(v && v[0] == '0') &&
+    if (strata::poly::env::env_flag_default("STRATA_POLY_WARMUP", true, strata::poly::env::BoolParse::NonZeroFirst) &&
         (cuda_detail::active_cuda_tier_defaults().default_prompt_batch >= 4096 || prefill_q8_fuse_enabled())) {
         int dev = 0, maj = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
@@ -4926,8 +4927,8 @@ bool cuda_bf16_wide_gemv_enabled() noexcept {
     const int ov = g_bf16_wide_gemv_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_BF16_WIDE_GEMV");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_BF16_WIDE_GEMV");
+        if (!v) return -1;
         return v[0] != '0' ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
@@ -4945,8 +4946,8 @@ void cuda_bf16_wide_gemv_override(int mode) noexcept {
 bool cuda_fuse_sh_gate_wide_enabled() noexcept {
     const int ov = g_fuse_sh_gate_wide_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
-    if (v != nullptr && *v != '\0') return v[0] != '0';
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
+    if (v != nullptr) return v[0] != '0';
 #if !defined(STRATA_HIP_GFX906)
     return cuda_detail::active_cuda_tier_defaults().cuda_fuse_sh_gate_wide;
 #else
@@ -6052,7 +6053,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
 #if defined(STRATA_USE_HIP)
     // STRATA_HIP_SPLIT_ATTEND=1 (opt-in): up to 4 tokens over a long q8_0 cache, heads of 256 values in groups of 8, in one flash-decoding pass that
     // reads each key and value once for all the tokens (hip_split_attend.cuh).  `part_floats` of `score` hold its partial sums.
-    if (!ml_out && kq && vq && part_floats > 0 && hip_split_attend::requested(std::getenv("STRATA_HIP_SPLIT_ATTEND"))) {
+    if (!ml_out && kq && vq && part_floats > 0 && hip_split_attend::requested(strata::poly::env::env_str("STRATA_HIP_SPLIT_ATTEND"))) {
         const int all = int(at ? room : pos + rows);
         if (all >= 4096 && hip_split_attend::fits(dim, n_head, kv_heads, all, std::min(rows, hip_split_attend::kMaxRows), window, ring, whole,
                                                   sinks != nullptr, part_floats)) {
@@ -6061,7 +6062,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                 const int keys = int(at ? room : pos + first + c);
                 hip_split_attend::run(q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, score, out, n_head, kv_heads, (long long) pos, first, c,
                                       scale, (keys + hip_split_attend::kKeys - 1) / hip_split_attend::kKeys, at, (hipStream_t) cs(stream),
-                                      hip_split_attend::mode(std::getenv("STRATA_HIP_SPLIT_ATTEND")));
+                                      hip_split_attend::mode(strata::poly::env::env_str("STRATA_HIP_SPLIT_ATTEND")));
             }
             return;
         }
@@ -6142,7 +6143,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         // The scores are dead after softmax. Reuse them for the partial sums,
         // leaving the transposed weights behind them intact. Off by default.
 #if defined(STRATA_USE_HIP)
-        if (wt && hip_value_split::requested(std::getenv("STRATA_HIP_VALUE_SPLIT")) &&
+        if (wt && hip_value_split::requested(strata::poly::env::env_str("STRATA_HIP_VALUE_SPLIT")) &&
             hip_value_split::fits(dim, n_head, kv_heads, keys, c, window, ring, whole, size_t(wt - score))) {
             hip_value_split::run(wt, vcache, vq8.codes, vq8.scales, score, out, keys, n_head, kv_heads, first, c,
                                  (long long) pos, at, (hipStream_t) stream);
@@ -6701,7 +6702,7 @@ void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int
             // register-blocked one also uses fewer registers.  STRATA_KV_MMA=1 forces it everywhere, =0 turns it
             // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
             // instead, once that is wired in.
-            static const char* mma_env = std::getenv("STRATA_KV_MMA");
+            static const char* mma_env = strata::poly::env::env_str("STRATA_KV_MMA");
             const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
             // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
             // STRATA_KV_MMA cannot force it there, since the kernel would not load
@@ -6713,7 +6714,7 @@ void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int
                 kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
                     q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
             };
-            static const char* reg_env = std::getenv("STRATA_KV_REG");
+            static const char* reg_env = strata::poly::env::env_str("STRATA_KV_REG");
             const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
             if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
             else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
@@ -6783,7 +6784,7 @@ void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h,
             // register-blocked one also uses fewer registers.  STRATA_KV_MMA=1 forces it everywhere, =0 turns it
             // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
             // instead, once that is wired in.
-            static const char* mma_env = std::getenv("STRATA_KV_MMA");
+            static const char* mma_env = strata::poly::env::env_str("STRATA_KV_MMA");
             const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
             // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
             // STRATA_KV_MMA cannot force it there, since the kernel would not load
@@ -6795,7 +6796,7 @@ void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h,
                 kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
                     q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
             };
-            static const char* reg_env = std::getenv("STRATA_KV_REG");
+            static const char* reg_env = strata::poly::env::env_str("STRATA_KV_REG");
             const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
             if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
             else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
@@ -7007,7 +7008,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     // workspace holds a block of FP32 rows, and scratch for the grouped queries; the scores and the weights then
     // take half of what is left each.
     // =2: our own kernels (hip_prefill_gemm.cuh) read the q8 cache as it lies, with no FP32 copy of it and no workspace.
-    const char* fp32_env = std::getenv("STRATA_HIP_PREFILL_FP32");
+    const char* fp32_env = strata::poly::env::env_str("STRATA_HIP_PREFILL_FP32");
     const int level = fp32_env && !fp32_env[1] && (fp32_env[0] == '1' || fp32_env[0] == '2') ? fp32_env[0] - '0' : 0;
     const size_t qres = std::max<size_t>(kAttendResults / sizeof(float), size_t(16) * n_head * dim);
     const int work_rows_f = width > 0 ? (int) std::min<size_t>(work_halves / 2 / (size_t) width, (size_t) INT_MAX) : 0;
@@ -7262,7 +7263,8 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
 #if defined(__HIP_PLATFORM_AMD__)
     // HIP: the scan two columns a warp, 8 a block (gdn_state_multi_kernel: the same bits).  STRATA_GDN_PAIR=0: as before.
-    static const bool pairs = [] { const char* v = std::getenv("STRATA_GDN_PAIR"); return !(v && v[0] == '0'); }();
+    static const bool pairs =
+        strata::poly::env::env_flag_default("STRATA_GDN_PAIR", true, strata::poly::env::BoolParse::NonZeroFirst);
 #else
     constexpr bool pairs = false;
 #endif

@@ -3,6 +3,7 @@
 #include "moe_mpp.hpp"
 #include "hw_topo.hpp"
 #include "moe_prof_bytes.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -30,35 +31,22 @@ std::atomic<int> g_override_moe_combine{-1};
 std::atomic<int> g_override_agg_mpp_tg{-1};
 
 bool env_flag_default0(const char* name) {
-    const char* v = std::getenv(name);
-    return v && std::string_view(v) == "1";
+    return strata::poly::env::env_flag_default(name, false, strata::poly::env::BoolParse::ExactOne);
 }
 
 // STRATA_METAL_AGG_MPP_TG: unset / auto / 1 -> enabled; 0 -> disabled (for clean A/B rollback).
 bool agg_mpp_tg_enabled() noexcept {
     const int ov = g_override_agg_mpp_tg.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_AGG_MPP_TG");
-        if (!v || !*v) return true;
-        auto eq = [&](const char* lit) noexcept {
-            for (size_t i = 0;; ++i) {
-                unsigned char a = static_cast<unsigned char>(v[i]);
-                unsigned char b = static_cast<unsigned char>(lit[i]);
-                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
-                if (a != b) return false;
-                if (b == 0) return true;
-            }
-        };
-        return !(eq("0") || eq("off") || eq("false") || eq("no"));
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_METAL_AGG_MPP_TG", true, strata::poly::env::BoolParse::WordBool);
     return on;
 }
 
 // STRATA_METAL_MOE_MPP_TG=0 puts metal_moe_mpp_run back on poly_moe_gu6/down6 (A/B); default 1
 bool moe_mpp_tg_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_MOE_MPP_TG");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_MOE_MPP_TG");
         return !(v && std::string_view(v) == "0");
     }();
     return on;
@@ -73,8 +61,8 @@ int moe_verify_min_rows() {
     const int ov = g_override_moe_min.load(std::memory_order_relaxed);
     if (ov > 0) return std::clamp(ov, 4, 64);
     static const int val = [] {
-        const char* v = std::getenv("STRATA_METAL_MPP_MOE_MIN");
-        if (v && *v) {
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_MPP_MOE_MIN");
+        if (v) {
             const int parsed = std::atoi(v);
             if (parsed >= 4 && parsed <= 64) return parsed;
         }
@@ -173,7 +161,7 @@ template [[host_name("poly_coop_layout_64")]] kernel decltype(poly_coop_layout<6
 
 bool probe_coop_k4_hw() {
     if (metal_force_m3_enabled() || !is_apple10()) return false;
-    if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;
+    if (const char* e = strata::poly::env::env_str("COOP_K4")) return std::atoi(e) != 0;
     std::string err;
     const char* tiles[3] = {"poly_coop_layout_16", "poly_coop_layout_32", "poly_coop_layout_64"};
     MTL::ComputePipelineState* pipes[3]{};
@@ -635,8 +623,8 @@ bool gemm64_enabled() {
     const int ov = g_override_gemm64.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = [] {
-        const char* v = std::getenv("STRATA_METAL_GEMM64");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_GEMM64");
+        if (!v) return -1;
         return std::string_view(v) == "1" ? 1 : 0;
     }();
     if (env >= 0) return env == 1;
@@ -647,7 +635,7 @@ bool moe_mpp_combine_enabled() {
     const int ov = g_override_moe_combine.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_MOE_MPP_COMBINE");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_MOE_MPP_COMBINE");
         return !(v && std::string_view(v) == "0");
     }();
     return on;

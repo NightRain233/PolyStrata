@@ -1,6 +1,7 @@
 // src/poly/pdl_minimal.cu - Minimal PDL (programmatic dependent launch) symbols for
 // STRATA_POLY_MINIMAL_UPSTREAM=ON builds (mirrors src/kernels/cuda/verify_kernels.cu
 // without compiling the rest of verify_kernels.cu).
+#include "poly_env.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -38,7 +39,7 @@ bool pdl_supported() {
     int s = state[dev].load(std::memory_order_relaxed);
     if (s == 0) {
         static const int env_mode = [] {
-            const char* v = std::getenv("STRATA_DF_PDL");
+            const char* v = strata::poly::env::env_str("STRATA_DF_PDL");
             return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
         }();
         int major = 0, minor = 0;
@@ -92,7 +93,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
         if (!ok) return false;
     }
     static const int mode = [] {
-        const char* v = std::getenv("STRATA_DF_PDL");
+        const char* v = strata::poly::env::env_str("STRATA_DF_PDL");
         return v ? std::atoi(v) : 1;
     }();
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;

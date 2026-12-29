@@ -1,5 +1,7 @@
 #pragma once
 
+#include "poly_env.hpp"
+
 // src/poly/batch_df2_policy.hpp - Pure policy helpers for batch DFlash2 step_windows() gating
 // and CUDA opt-in graphed wide batched DFlash2 (STRATA_POLY_CUDA_BATCH_DF2_WIDE).
 //
@@ -111,7 +113,7 @@ inline int cuda_batch_df2_wide_slots() noexcept {
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int ov = detail::cuda_batch_df2_wide_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
-    static const int env_slots = parse_cuda_batch_df2_wide_env(std::getenv("STRATA_POLY_CUDA_BATCH_DF2_WIDE"));
+    static const int env_slots = parse_cuda_batch_df2_wide_env(strata::poly::env::env_str("STRATA_POLY_CUDA_BATCH_DF2_WIDE"));
     return env_slots;
 #else
     return 0;

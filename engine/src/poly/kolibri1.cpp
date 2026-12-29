@@ -1,6 +1,7 @@
 // src/poly/kolibri1.cpp - the layers of Kolibri 1.  The reference for the math is llama.cpp's kolibri1 graph
 // (src/models/kolibri1.cpp).
 #include "kolibri1.hpp"
+#include "poly_env.hpp"
 
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -205,8 +206,7 @@ void Kolibri1::assign_scratch() {
     // STRATA_KV_INT8=1 reads the q8_0 cache with attend_int8's dp4a instead of the float q8 readers and the
     // dequantized prompt batch.  Opt-in: it changes the arithmetic (the queries are quantized too).
     if (q8() && !q8c_) {
-        const char* e = std::getenv("STRATA_KV_INT8");
-        if (e && std::atoi(e) != 0) {
+        if (strata::poly::env::env_int_atoi_clamped("STRATA_KV_INT8", 0, INT_MIN, INT_MAX) != 0) {
             q8c_ = (int8_t*) dmalloc((size_t) rows_ * n_head_ * head_dim_, "the queries as codes");
             q8d_ = (uint16_t*) dmalloc((size_t) rows_ * n_head_ * (head_dim_ / kQ8_0Values) * sizeof(uint16_t),
                                        "the queries' deltas");

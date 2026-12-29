@@ -6,6 +6,7 @@
 #include "gr_mpp_i8.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -706,8 +707,8 @@ bool qsa_decode_u16_ready() noexcept {
 }
 
 bool qsa_mpp_enabled() {
-    const char* v = std::getenv("STRATA_METAL_QSA_MPP");
-    if (v && *v) return std::string_view(v) != "0";
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_QSA_MPP");
+    if (v) return std::string_view(v) != "0";
     return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
@@ -5119,7 +5120,7 @@ void* q4_attend_seqs_scratch(size_t& out_floats) {
 
 bool q4_metal_batch_nvfp4_enabled() noexcept {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_BATCH_NVFP4");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_BATCH_NVFP4");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
     return on;

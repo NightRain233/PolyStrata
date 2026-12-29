@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cstddef>
 #include <cstdlib>
@@ -20,8 +21,8 @@ constexpr bool parse_lazy_kv_compact_env(const char* v) noexcept {
 /// Process-level check for STRATA_POLY_LAZY_KV_COMPACT (explicit env overrides CudaTierDefaults).
 inline bool lazy_kv_compact_enabled() noexcept {
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_LAZY_KV_COMPACT");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_LAZY_KV_COMPACT");
+        if (!v) return -1;
         return (v[0] == '1' && parse_lazy_kv_compact_env(v)) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

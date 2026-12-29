@@ -10,6 +10,7 @@
 #include "dflash2_kernels.hpp"
 
 #include "dev.hpp"
+#include "poly_env.hpp"
 #include "xe.hpp"
 
 #include <cmath>
@@ -1095,7 +1096,8 @@ void attn_part_xmx(bool kv_bf16, unsigned gx, unsigned gy, void* st, const float
                    int window, int n_heads, int n_kv, int q_tiles, int n_blk, int is_causal, float* part,
                    const int64_t* tag, const int32_t* epoch_ptr, int pair_arg) {
     // STRATA_SYCL_DF2_ATTN_PAIR=0: a work-group a query tile (each tile loads the chunk's K and V itself)
-    static const bool pair_env = [] { const char* e = std::getenv("STRATA_SYCL_DF2_ATTN_PAIR"); return !(e && e[0] == '0'); }();
+    static const bool pair_env =
+        strata::poly::env::env_flag_default("STRATA_SYCL_DF2_ATTN_PAIR", true, strata::poly::env::BoolParse::NonZeroFirst);
     const bool pair = pair_arg < 0 ? pair_env : pair_arg != 0;
 #define STRATA_DF2_ATTN(B, T) attn_part_xmx_t<B, T>(gx, gy, st, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, \
                                 window, n_heads, n_kv, q_tiles, n_blk, is_causal, part, tag, epoch_ptr)

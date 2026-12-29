@@ -11,6 +11,8 @@
 // Strictly opt-in via STRATA_POLY_DRAFT_SCREEN=1 (rollback STRATA_POLY_DRAFT_SCREEN=0 is 100% byte-identical).
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -65,11 +67,10 @@ inline bool draft_head_screen_supported(uint32_t gguf_type, int n_in) noexcept {
 /// Runtime env gate: on AMD HIP defaults ON (80 MiB 131K 2-bit shortlist head, rollback =0);
 /// on CUDA opt-in via STRATA_POLY_DRAFT_SCREEN=1.
 inline bool draft_head_screen_enabled() noexcept {
-    const char* e = std::getenv("STRATA_POLY_DRAFT_SCREEN");
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    return !(e && e[0] == '0');
+    return strata::poly::env::env_flag_default("STRATA_POLY_DRAFT_SCREEN", true, strata::poly::env::BoolParse::NonZeroFirst);
 #else
-    return e && e[0] == '1';
+    return strata::poly::env::env_flag_default("STRATA_POLY_DRAFT_SCREEN", false, strata::poly::env::BoolParse::OneFirst);
 #endif
 }
 

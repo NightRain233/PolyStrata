@@ -1,4 +1,6 @@
 #pragma once
+
+#include "poly_env.hpp"
 // src/poly/split_ro_verify.hpp - Opt-in cross-stage zero-replay RO-GDN verification policy for --layer-split
 // (STRATA_POLY_SPLIT_RO_VERIFY=1).
 //
@@ -33,7 +35,7 @@ inline bool split_ro_verify_enabled() noexcept {
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     static const bool env_on = []() noexcept {
-        const char* raw = std::getenv("STRATA_POLY_SPLIT_RO_VERIFY");
+        const char* raw = strata::poly::env::env_str("STRATA_POLY_SPLIT_RO_VERIFY");
         return raw && raw[0] == '1' && parse_split_ro_verify_env(raw);
     }();
     return env_on;

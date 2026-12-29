@@ -3,6 +3,7 @@
 #include "bf16_tc_decode.hpp"
 #include "cuda_hw_topo.hpp"
 #include "gr_norm_q8_policy.hpp"
+#include "poly_env.hpp"
 #include "runtime.hpp"
 #include "ttrace.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -143,8 +144,8 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         DispatchPathState st{};
         st.name = "icb";
 #if defined(STRATA_GPU_METAL)
-        const char* icb_env = std::getenv("STRATA_METAL_ICB");
-        const bool icb_env_off = icb_env && icb_env[0] == '0';
+        const bool icb_env_off =
+            !strata::poly::env::env_flag_default("STRATA_METAL_ICB", true, strata::poly::env::BoolParse::NonZeroFirst);
         const bool prof_off = gpu::metal::prof_level() >= 2;
         if (!opt_.graphs) {
             st.reason = "disabled_by_no_graphs";
@@ -194,7 +195,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             st.reason = "unsupported_backend";
 #elif defined(STRATA_GPU_METAL)
             const bool bell_env_off = metal_detail::parse_optional_bool_env("STRATA_METAL_BELL") == 0;
-            const char* pool_bell = pool_ ? std::getenv("STRATA_POLY_BELL") : nullptr;
+            const char* pool_bell = pool_ ? strata::poly::env::env_str("STRATA_POLY_BELL") : nullptr;
             if (ds.all_cached || all_cached()) {
                 st.reason = "all_cached";
             } else if (split_) {
@@ -221,8 +222,8 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
                 st.is_downgrade = true;
             }
 #else
-            const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING");
-            const char* pool_bell = pool_ ? std::getenv("STRATA_POLY_BELL") : nullptr;
+            const char* lb = strata::poly::env::env_str("CUDA_LAUNCH_BLOCKING");
+            const char* pool_bell = pool_ ? strata::poly::env::env_str("STRATA_POLY_BELL") : nullptr;
             if (ds.all_cached || all_cached() || (!bell_retain_ && started_all_cached_)) {
                 st.reason = "all_cached";
             } else if (split_ && !split_elastic_) {
@@ -250,12 +251,11 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         st.name = "dual_queue_overlap";
 #if defined(STRATA_GPU_METAL)
         const bool batch_ov = metal_batch_overlap_enabled();
-        const char* qsa_ov_raw = std::getenv("STRATA_METAL_QSA_HK_QKV_OVERLAP");
-        const bool qsa_ov = (qsa_ov_raw && *qsa_ov_raw)
+        const char* qsa_ov_raw = strata::poly::env::env_nonempty_str("STRATA_METAL_QSA_HK_QKV_OVERLAP");
+        const bool qsa_ov = qsa_ov_raw
                                 ? parse_qsa_hk_qkv_overlap_env(qsa_ov_raw)
                                 : metal_detail::metal_tier_defaults_now().qsa_hk_qkv_overlap;
-        const char* t16_env = std::getenv("STRATA_METAL_TREE16_OVERLAP");
-        const bool tree16_ov = t16_env && t16_env[0] == '1';
+        const bool tree16_ov = strata::poly::env::env_flag_default("STRATA_METAL_TREE16_OVERLAP", false, strata::poly::env::BoolParse::OneFirst);
         if (batch_ov) join_detail(st.detail, "batch_overlap");
         if (qsa_ov) join_detail(st.detail, "qsa_hk_qkv_overlap");
         if (tree16_ov) join_detail(st.detail, "tree16_overlap");
@@ -351,8 +351,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             if (bkv) join_detail(st.detail, "basinkv_cow");
         } else {
 #if defined(STRATA_GPU_METAL)
-            const char* v = std::getenv("STRATA_METAL_KV_COW");
-            if (v && std::strcmp(v, "1") == 0) {
+            if (strata::poly::env::env_flag_default("STRATA_METAL_KV_COW", false, strata::poly::env::BoolParse::ExactOne)) {
                 st.reason = "ineligible";
                 st.is_downgrade = true;
             } else {
@@ -361,10 +360,10 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 #elif defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
             st.reason = "unsupported_backend";
 #else
-            const char* park = std::getenv("STRATA_PARK_VRAM_MIB");
+            const char* park = strata::poly::env::env_str("STRATA_PARK_VRAM_MIB");
             const bool park_zero = (park != nullptr && park[0] == '0' && park[1] == '\0');
-            const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
-            const bool env_set = (v && *v);
+            const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_KV_COW");
+            const bool env_set = (v != nullptr);
             const bool env_on = !park_zero && env_set && std::strcmp(v, "1") == 0;
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
             const bool tier_on = !park_zero && !env_set && cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
@@ -523,8 +522,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.total_experts = ds.total_experts;
         in.supports_moe_agg = supports_moe_agg();
         in.opt_moe_agg = opt_.moe_agg;
-        const char* agg_env = std::getenv("STRATA_METAL_MOE_AGG");
-        const bool agg_env_set = (agg_env != nullptr && *agg_env != '\0');
+        const bool agg_env_set = (strata::poly::env::env_nonempty_str("STRATA_METAL_MOE_AGG") != nullptr);
         in.explicit_req = (agg_env_set || opt_.moe_agg_explicit) && opt_.moe_agg;
         in.opt_dump = opt_.dump;
         in.split_gpu = (split_ || next_ != nullptr);
@@ -570,12 +568,12 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.split_gpu = (next_ != nullptr || split_);
         in.reads_by_layer_ok = reads_by_layer();
 #if defined(STRATA_GPU_METAL)
-        const char* wr_raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
+        const char* wr_raw = strata::poly::env::env_str("STRATA_POLY_BCO_WARM_RESUME");
         in.warm_resume_req = (metal_detail::parse_optional_bool_str(wr_raw) == 1);
         in.warm_resume_active = metal_detail::metal_bco_warm_resume_enabled_for_env(wr_raw);
 #else
-        const char* wr_raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
-        const bool wr_env_set = (wr_raw != nullptr && *wr_raw != '\0');
+        const char* wr_raw = strata::poly::env::env_nonempty_str("STRATA_POLY_BCO_WARM_RESUME");
+        const bool wr_env_set = (wr_raw != nullptr);
         in.warm_resume_req = wr_env_set && parse_ttrace_bool_env(wr_raw);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
@@ -591,8 +589,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.fuse_first_step_active =
             (fuse_env >= 0) ? (fuse_env != 0) : metal_detail::metal_tier_defaults_now().bco_fuse_first_step;
 #else
-        const char* fuse_raw = std::getenv("STRATA_POLY_BCO_FUSE_FIRST_STEP");
-        in.fuse_first_step_req = (fuse_raw != nullptr && fuse_raw[0] == '1');
+        in.fuse_first_step_req = strata::poly::env::env_flag_default("STRATA_POLY_BCO_FUSE_FIRST_STEP", false, strata::poly::env::BoolParse::OneFirst);
         in.fuse_first_step_active = in.fuse_first_step_req;
 #endif
         ds.paths.push_back(evaluate_bco_dispatch(in));
@@ -661,8 +658,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         }
         {
             static constexpr const char* kFp16Env = "STRATA_POLY_IDX_POOL_FP16";
-            const char* fp16_env = std::getenv(kFp16Env);
-            const bool fp16_env_unset = !(fp16_env && *fp16_env);
+            const bool fp16_env_unset = (strata::poly::env::env_nonempty_str(kFp16Env) == nullptr);
             if (cuda_detail::cuda_idx_pool_fp16_excluded_by_tc_env(tier_d)) {
                 DispatchPathState st{};
                 st.name = "cuda_idx_pool_fp16";

@@ -5,6 +5,7 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_mpp.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -73,8 +74,8 @@ int dense_a10_q6k_v2_flag_val_impl() noexcept {
     const int ov = g_override_q6k_v2.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_q6k_v2_val(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_Q6K_V2");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_A10_Q6K_V2");
+        if (!raw) return -1;
         char* end = nullptr;
         const long v = std::strtol(raw, &end, 10);
         if (end == raw || (end && *end != '\0')) return 0;
@@ -125,8 +126,8 @@ int dense_a10_no_sk2_flag_val_impl() noexcept {
     const int ov = g_override_no_sk2.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_no_sk2_val(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_NO_SK2");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_A10_NO_SK2");
+        if (!raw) return -1;
         return parse_no_sk2_env(raw);
     }();
     if (env_val >= 0) return env_val;
@@ -205,8 +206,8 @@ int a10_small_n_flag_val_impl() noexcept {
     const int ov = g_override_a10_small_n.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_a10_small_n_val(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_A10_SMALL_N");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_A10_SMALL_N");
+        if (!raw) return -1;
         return parse_a10_small_n_env(raw);
     }();
     if (env_val >= 0) return env_val;
@@ -266,8 +267,8 @@ int dense_a10_kquant_min_rows_impl() noexcept {
     const int ov = g_override_kquant_min_rows.load(std::memory_order_relaxed);
     if (ov >= 0) return clamp_kquant_min_rows(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS");
-        if (!raw || !*raw) return 0;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS");
+        if (!raw) return 0;
         char* end = nullptr;
         const long v = std::strtol(raw, &end, 10);
         if (end == raw || (end && *end != '\0')) return 0;

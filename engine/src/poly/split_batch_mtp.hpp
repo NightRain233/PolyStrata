@@ -2,6 +2,8 @@
 // under --layer-split (STRATA_POLY_SPLIT_BATCH_MTP=1, default OFF).
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <atomic>
 #include <cstdlib>
 
@@ -33,7 +35,7 @@ inline bool split_batch_mtp_enabled() noexcept {
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     static const bool env_on = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_SPLIT_BATCH_MTP");
+        const char* v = strata::poly::env::env_str("STRATA_POLY_SPLIT_BATCH_MTP");
         return v && v[0] == '1' && parse_split_batch_mtp_env(v);
     }();
     return env_on;

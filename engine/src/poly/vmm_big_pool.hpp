@@ -7,6 +7,7 @@
 // platform or GPU runtime dependencies so standalone host unit tests exercise the exact logic.
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -25,8 +26,8 @@ inline bool parse_vmm_big_pool_enabled(const char* val) noexcept {
 }
 
 inline bool vmm_big_pool_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_VMM_BIG_POOL");
-    if (v != nullptr && v[0] != '\0') return parse_vmm_big_pool_enabled(v);
+    if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_VMM_BIG_POOL"))
+        return parse_vmm_big_pool_enabled(v);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().vmm_big_pool;
@@ -75,7 +76,7 @@ inline size_t parse_vmm_big_pool_size_bytes(bool enabled, const char* mib_val, s
 
 inline size_t vmm_big_pool_size_bytes(size_t small_pg) noexcept {
     if (!vmm_big_pool_enabled()) return 0;
-    return parse_vmm_big_pool_size_bytes(true, std::getenv("STRATA_POLY_VMM_BIG_MIB"), small_pg);
+    return parse_vmm_big_pool_size_bytes(true, strata::poly::env::env_str("STRATA_POLY_VMM_BIG_MIB"), small_pg);
 }
 
 constexpr size_t kVmmBigPoolSmallReserveMaxBytes = size_t(64) << 20;

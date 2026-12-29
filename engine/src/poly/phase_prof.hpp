@@ -1,5 +1,7 @@
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1001,8 +1003,8 @@ struct PhaseProfConfig {
 inline const PhaseProfConfig& phase_prof_config() noexcept {
     static const PhaseProfConfig cfg = [] {
         PhaseProfConfig c{};
-        c.stderr_summary = phase_prof_detail::parse_truthy_env(std::getenv("STRATA_POLY_PHASE_PROF"));
-        c.json_path = phase_prof_detail::parse_json_path_env(std::getenv("STRATA_POLY_PHASE_PROF_JSON"));
+        c.stderr_summary = phase_prof_detail::parse_truthy_env(strata::poly::env::env_str("STRATA_POLY_PHASE_PROF"));
+        c.json_path = phase_prof_detail::parse_json_path_env(strata::poly::env::env_str("STRATA_POLY_PHASE_PROF_JSON"));
         c.enabled = c.stderr_summary || !c.json_path.empty();
         return c;
     }();

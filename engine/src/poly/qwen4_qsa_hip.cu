@@ -6,6 +6,7 @@
 // engine/src/poly/ with 0-byte diff to upstream Strata core. Opt-out via STRATA_QSA_HIP_WMMA=0.
 #include "qwen4_kernels.hpp"
 #include "npu_xdna_linear.hpp"
+#include "poly_env.hpp"
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
@@ -62,18 +63,14 @@ int qsa_hip_wmma_arch() {
 bool qsa_hip_wmma_on() {
     const int ov = g_qsa_hip_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_QSA_HIP_WMMA");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_QSA_HIP_WMMA", true, strata::poly::env::BoolParse::NonZeroFirst);
     return env_on;
 }
 
 bool qsa_hip_fast_fp16() {
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_QSA_HIP_FAST");
-        return v != nullptr && v[0] == '1';
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_QSA_HIP_FAST", false, strata::poly::env::BoolParse::OneFirst);
     return env_on;
 }
 
@@ -1765,7 +1762,7 @@ q4_attend_packed4_wmma_kernel(const float* __restrict__ q,
 
 static bool qsa_hip_packed_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_QSA_PACKED");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HIP_QSA_PACKED");
         return !v || std::strcmp(v, "0") != 0;
     }();
     return on;

@@ -24453,41 +24453,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_DENSE_I8_FORCE",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 963,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/MAC.md:770"
-   ],
-   "first_commit": "746d401257",
-   "first_date": "2026-12-16",
-   "since": null,
-   "last_commit": "746d401257",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Bypass the Apple10 check for dense INT8 tests. Requires a dense INT8 mode and Metal 4.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_DENSE_I8_MAX_K",
    "backends": [
     "metal"
@@ -27113,39 +27078,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_GEMM_64",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1101,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "8f52517518",
-   "first_date": "2026-12-10",
-   "since": null,
-   "last_commit": "8f52517518",
-   "last_date": "2026-12-10",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Use 64-K tiled Metal poly_mm GEMM path on Apple9/Apple10 (=0 disables, =1 forces on).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_GEMM_AUTO_TILE",
    "backends": [
     "metal"
@@ -29411,144 +29343,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_MM_INDEXED",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 3018,
-     "backend": "metal",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 3018,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "e4213f5e0d",
-   "first_date": "2026-12-01",
-   "since": null,
-   "last_commit": "e4213f5e0d",
-   "last_date": "2026-12-01",
-   "status": "opt-in",
-   "owner": "",
-   "note": "Metal strata-poly: set 1 to enable indexed row reads in prompt MMQ.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_MM_TILE",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1140,
-     "backend": "metal",
-     "fn": "read_env_mm_tile"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "8f52517518",
-   "first_date": "2026-12-10",
-   "since": null,
-   "last_commit": "de76c21920",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Override Metal poly_mm tile variant for A/B benchmarking.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_MM_TILE_16",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1148,
-     "backend": "metal",
-     "fn": "read_env_mm_tile"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "8f52517518",
-   "first_date": "2026-12-10",
-   "since": null,
-   "last_commit": "8f52517518",
-   "last_date": "2026-12-10",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Override Metal poly_mm tile variant for <=16-row prefill batches.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_MM_TILE_32",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1144,
-     "backend": "metal",
-     "fn": "read_env_mm_tile"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "8f52517518",
-   "first_date": "2026-12-10",
-   "since": null,
-   "last_commit": "8f52517518",
-   "last_date": "2026-12-10",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Override Metal poly_mm tile variant for 17..32-row prefill batches.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_MOE_A10_B64",
    "backends": [
     "metal"
@@ -30688,39 +30482,6 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] Check switch, listed as off unless set. [gh-sweep-1031/INT-TRIAL2.md:95]",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_NR4_MIN",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 132,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "8f52517518",
-   "first_date": "2026-12-10",
-   "since": null,
-   "last_commit": "de76c21920",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "metal/poly",
-   "note": "Minimum output rows for NR=4 Metal MV/k0/k9 kernels on Apple9.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32051,39 +31812,6 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Apple10 Q8_0 decode GEMV V2 dispatch for 1024..2048 output rows inside STRATA_METAL_M5_DECODE (default ON on Apple10 when STRATA_METAL_AUTOTUNE is enabled; =0 restores prior dispatch).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_Q8_FAST_MODE",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1698,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "-1",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "c18db17bb5",
-   "first_date": "2026-12-16",
-   "since": null,
-   "last_commit": "c18db17bb5",
-   "last_date": "2026-12-16",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Kernel variant selector for STRATA_METAL_Q8_DECODE_V2 (0=fast2, 1=fast4_2 <4,2>, 2=fast4 <4,4>; default 2 when V2 is active).",
    "retire_after": "",
    "retired_in": ""
   },

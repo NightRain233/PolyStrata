@@ -6,6 +6,7 @@
 
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -358,7 +359,7 @@ bool ink_ctrl_down(const float* const* cur, const float* const* msg, const void*
                    int count, int n_embd, int rank, int rows, void* stream, bool bf16) {
     if (count < 1 || count > 3) throw std::invalid_argument("ink_ctrl_down: 1 to 3 controllers");
     static const int env_pg = [] {   // STRATA_INK_DOWN_ROWS: outputs a threadgroup (1, 2, 4 or 8; 0: auto)
-        const char* v = std::getenv("STRATA_INK_DOWN_ROWS");
+        const char* v = strata::poly::env::env_str("STRATA_INK_DOWN_ROWS");
         const int n = v ? std::atoi(v) : 0;
         return n == 1 || n == 2 || n == 4 || n == 8 ? n : 0;
     }();
@@ -482,7 +483,7 @@ void ink_control3_gate_rows(const float* const* cur, const float* const* msg, co
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b, 4ULL * uint64_t(count) * rows * n * rank);
     }
     static const bool fast_ctrl = [] {
-        const char* v = std::getenv("STRATA_METAL_FAST_CTRL");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_FAST_CTRL");
         return !(v && std::string_view(v) == "0");
     }();
     bool use_v4 = fast_ctrl && (rank % 4) == 0 && rank <= 128;
@@ -1096,7 +1097,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     constexpr size_t kRunFloats = size_t(4) << 20;
     const size_t per_run = (size_t) c.rows * c.n_head * (c.dim + 2);
     static const int64_t run_keys = [] {
-        const char* v = std::getenv("STRATA_INK_RUN_KEYS");
+        const char* v = strata::poly::env::env_str("STRATA_INK_RUN_KEYS");
         return v ? (int64_t) std::atoll(v) : (int64_t) 128;
     }();
     int splits = 1;
@@ -1112,7 +1113,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     a.p[9] = splits > 1 ? scratch : nullptr;
     const int per = c.n_head / c.n_kv;
     static const int env_gqa = [] {
-        const char* v = std::getenv("STRATA_INK_GQA");
+        const char* v = strata::poly::env::env_str("STRATA_INK_GQA");
         const int n = v ? std::atoi(v) : 0;
         return (n >= 1 && n <= 4) ? n : 0;
     }();

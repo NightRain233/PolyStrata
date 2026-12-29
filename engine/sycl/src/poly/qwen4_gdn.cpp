@@ -7,6 +7,7 @@
 // sums in the same order.  A row quantized here has the bytes native_quantize_q8_1() gives it (mmvq.cpp's
 // quantize_one()), as on CUDA.  Also the B6 mode of native_mmvq.hpp, which Qwen4 sets.
 #include "dev.hpp"
+#include "poly_env.hpp"
 #include "q4_split_view.hpp"
 
 #include "poly/qwen4_kernels.hpp"
@@ -653,8 +654,8 @@ int g_gdn_cols_force = -1;
 int q4_gdn_cols() {
     if (g_gdn_cols_force >= 0) return g_gdn_cols_force;
     static const int n = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_GDN_COLS");
-        if (!v || !*v) return 4;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_SYCL_Q4_GDN_COLS");
+        if (!v) return 4;
         const int c = std::atoi(v);
         return c == 2 || c == 4 || c == 8 ? c : 0;
     }();
@@ -668,20 +669,16 @@ int q4_gdn_cols() {
 int g_gdn_rs_force = -1;
 bool q4_gdn_rs() {
     if (g_gdn_rs_force >= 0) return g_gdn_rs_force != 0;
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_GDN_RS");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_SYCL_Q4_GDN_RS", true, strata::poly::env::BoolParse::NonZeroFirst);
     return on;
 }
 
 // STRATA_SYCL_Q4_GDN_CHUNK=1 (opt-in): a prompt batch of 64 tokens or more takes basic.cpp's chunked scan in place of
 // the token-by-token recurrence.  Its products are tf32, so the logits are not the recurrence's bits.
 bool q4_gdn_chunk_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_GDN_CHUNK");
-        return v && v[0] == '1';
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_SYCL_Q4_GDN_CHUNK", false, strata::poly::env::BoolParse::OneFirst);
     return on;
 }
 }  // namespace
@@ -780,8 +777,7 @@ int g_b6_rows = -1;
 void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
 int native_mmvq_b6_rows() {
     if (g_b6_rows < 0) {
-        const char* v = std::getenv("STRATA_B6_MMVQ_ROWS");
-        g_b6_rows = v ? std::atoi(v) : 0;
+        g_b6_rows = strata::poly::env::env_int_atoi_clamped("STRATA_B6_MMVQ_ROWS", 0, INT_MIN, INT_MAX);
     }
     return g_b6_rows;
 }

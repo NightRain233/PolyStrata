@@ -7,6 +7,7 @@
 #include "kv_compact_helper.hpp"
 #include "kv_restore_clear.hpp"
 #include "phase_prof.hpp"
+#include "poly_env.hpp"
 #include "qwen4_metal_flat_prefill.hpp"
 #include "runtime.hpp"
 #include "strata/poly/vmm_rollback.hpp"
@@ -388,7 +389,7 @@ int64_t Engine::metal_kv_cow_sfx_grow_step() noexcept {
         const int64_t clamped = std::clamp<int64_t>(ov, 256, kKvGrow);
         return std::min<int64_t>(kKvGrow, ((clamped + 63) / 64) * 64);
     }
-    static const int64_t env_step = parse_metal_kv_cow_sfx_grow_env(std::getenv("STRATA_METAL_KV_COW_SFX_GROW"));
+    static const int64_t env_step = parse_metal_kv_cow_sfx_grow_env(strata::poly::env::env_str("STRATA_METAL_KV_COW_SFX_GROW"));
     return env_step;
 #else
     return 0;
@@ -422,7 +423,7 @@ int64_t Engine::metal_batch_kv_grow_step() noexcept {
         const int64_t clamped = std::clamp<int64_t>(ov, 256, kKvGrow);
         return std::min<int64_t>(kKvGrow, ((clamped + 255) / 256) * 256);
     }
-    static const int64_t env_step = parse_metal_batch_kv_grow_env(std::getenv("STRATA_METAL_BATCH_KV_GROW"));
+    static const int64_t env_step = parse_metal_batch_kv_grow_env(strata::poly::env::env_str("STRATA_METAL_BATCH_KV_GROW"));
     return env_step;
 #else
     return 0;
@@ -2175,8 +2176,8 @@ bool Engine::cuda_copy_seq_batch_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
     return false;
 #else
-    const char* v = std::getenv("STRATA_POLY_CUDA_COPY_SEQ_BATCH");
-    if (v && *v) return parse_cuda_copy_seq_batch_env(v);
+    if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_COPY_SEQ_BATCH"))
+        return parse_cuda_copy_seq_batch_env(v);
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     return cuda_detail::active_cuda_tier_defaults().cuda_copy_seq_batch;
 #else
@@ -2210,7 +2211,7 @@ float Engine::auto_dflash2_conf_cut() const noexcept {
 float Engine::effective_dflash2_conf_cut() const noexcept {
     float mode = opt_.dflash2_conf_cut;
     if (mode == -2.f) {
-        const char* raw = std::getenv("STRATA_POLY_DF2_CONF_CUT");
+        const char* raw = strata::poly::env::env_str("STRATA_POLY_DF2_CONF_CUT");
         bool valid = true;
         mode = parse_df2_conf_cut_env(raw, &valid);
         if (!valid) {

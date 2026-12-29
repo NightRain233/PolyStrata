@@ -4,6 +4,7 @@
 // Default ON on CUDA SM80+ (set STRATA_POLY_WIDE_MMA=0 to roll back to stock native_mmvq).
 // Compiles cleanly on sm_75, sm_89, sm_120, and HIP (no-op on < sm_80 and HIP).
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 #include "wide_mmvq.hpp"
 
 #include "strata/kernels/dp4a.hpp"
@@ -1239,10 +1240,8 @@ bool enabled() noexcept {
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     return false;
 #else
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_WIDE_MMA");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_POLY_WIDE_MMA", true, strata::poly::env::BoolParse::NonZeroFirst);
     return env_on;
 #endif
 }
@@ -1257,8 +1256,8 @@ bool fast_wide_enabled() noexcept {
     return false;
 #else
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_WIDE_FAST_N32");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_WIDE_FAST_N32");
+        if (!v) return -1;
         return cuda_detail::resolve_cuda_wide_fast_n32_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
@@ -1314,10 +1313,8 @@ bool run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
     if (ncols <= 8) {
         if (allow_narrow_q80 && ggml_type == 8 && ncols >= 4 && (n_in % kWideQ8K) == 0)
             return run_q80_8blk(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        static const bool fast_kq = [] {
-            const char* v = std::getenv("STRATA_POLY_WIDE_MMA_FAST");
-            return !(v != nullptr && v[0] == '0');
-        }();
+        static const bool fast_kq =
+            strata::poly::env::env_flag_default("STRATA_POLY_WIDE_MMA_FAST", true, strata::poly::env::BoolParse::NonZeroFirst);
         const int min_fast_kq = wide_fast_n2_enabled() ? 2 : 3;
         if (fast_kq && ncols >= min_fast_kq && (n_in % kWideQK) == 0 &&
             (ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {

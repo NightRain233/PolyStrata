@@ -6,6 +6,7 @@
 // 32, with every sum, fma and reduction in the CUDA order.  A row quantized in the launch that makes it has the bytes
 // native_quantize_q8_1() gives it here (mmvq.cpp's quantize_one()), as in inkling.cpp.
 #include "dev.hpp"
+#include "poly_env.hpp"
 #include "q4_split_view.hpp"
 
 #include "poly/qwen4_kernels.hpp"
@@ -719,7 +720,8 @@ void q4_split_2d(const float* in, float* out_a, float* out_b, int na, int nb, in
     if (rows <= 0) return;
     {
         // the qkv | z split (its readers only read; beta | alpha, 32 + 32, is changed in place after: copied)
-        static const bool view = [] { const char* e = std::getenv("STRATA_SYCL_Q4_SPLIT_VIEW"); return !(e && e[0] == '0'); }();
+        static const bool view =
+            strata::poly::env::env_flag_default("STRATA_SYCL_Q4_SPLIT_VIEW", true, strata::poly::env::BoolParse::NonZeroFirst);
         std::lock_guard<std::mutex> lock(g_split_mu);
         // a copied split (beta | alpha, right after qkv | z) leaves the record alone: its readers have not run yet
         if (view && na >= 256 && nb >= 256) {
@@ -774,10 +776,8 @@ std::atomic<int> g_gr_fast_override{-1};
 bool gr_fast_active() {
     const int ov = g_gr_fast_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_GR_FAST");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_POLY_GR_FAST", false, strata::poly::env::BoolParse::NonZeroFirst);
     return env_on;
 }
 // the formats native_mmvq() takes for a GR product of n_in inputs

@@ -1505,10 +1505,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     });
 
     const double prof_t2 = cpu_prof_enabled() ? nemo_now_ms_local() : 0.0;
-    static const bool multirow_down = [] {
-        const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
-        return !(v && v[0] == '0');
-    }();
+    static const bool multirow_down =
+        strata::poly::env::env_flag_default("STRATA_EXPERIMENT_DOWN_MULTIROW", true, strata::poly::env::BoolParse::NonZeroFirst);
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {

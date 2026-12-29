@@ -4,6 +4,7 @@
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
 #include "qwen4_kernels.hpp"
+#include "poly_env.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
@@ -41,8 +42,8 @@ int select_v2_mode() {
     const int ov = g_qsa_select_v2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
     static const int env_mode = []() {
-        const char* s = std::getenv("STRATA_QSA_SELECT_V2");
-        if (!s || !s[0]) return 1;
+        const char* s = strata::poly::env::env_nonempty_str("STRATA_QSA_SELECT_V2");
+        if (!s) return 1;
         if (s[0] == '0') return 0;
         const int v = std::atoi(s);
         return v > 0 ? v : 1;

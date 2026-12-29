@@ -10,6 +10,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -552,8 +553,8 @@ bool qsa_topk_v2_enabled() noexcept {
 #else
     const bool tier_default = false;
 #endif
-    const char* v = std::getenv("STRATA_POLY_QSA_TOPK_V2");
-    return cuda_detail::resolve_cuda_qsa_topk_v2_enabled((v && *v) ? v : nullptr, tier_default);
+    return cuda_detail::resolve_cuda_qsa_topk_v2_enabled(
+        strata::poly::env::env_nonempty_str("STRATA_POLY_QSA_TOPK_V2"), tier_default);
 }
 
 void q4_qsa_topk_v2_override(int mode) noexcept {

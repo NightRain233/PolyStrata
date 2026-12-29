@@ -5,6 +5,7 @@
 // share the exact same policy decisions. Guarded by STRATA_POLY_HOST_RAM_GUARD_OPT=1 (default OFF).
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,14 +30,14 @@ inline bool parse_host_ram_guard_opt_env(const char* val) noexcept {
 }
 
 inline bool host_ram_guard_opt_explicit_env_on() noexcept {
-    const char* v = std::getenv("STRATA_POLY_HOST_RAM_GUARD_OPT");
+    const char* v = strata::poly::env::env_str("STRATA_POLY_HOST_RAM_GUARD_OPT");
     return parse_host_ram_guard_opt_env(v);
 }
 
 inline bool host_ram_guard_opt_enabled() noexcept {
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_HOST_RAM_GUARD_OPT");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HOST_RAM_GUARD_OPT");
+        if (!v) return -1;
         return parse_host_ram_guard_opt_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

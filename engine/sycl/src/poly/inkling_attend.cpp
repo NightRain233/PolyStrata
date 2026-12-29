@@ -9,6 +9,7 @@
 // the token kernels over all its rows; attend_batch() on SYCL has no learned position bias, so every fp16 batch is
 // taken here.  Neither rounds the weights to halves as CUDA's flash kernel rounds them.
 #include "dev.hpp"
+#include "poly_env.hpp"
 
 #include "inkling2_kernels.hpp"
 #include "strata/poly/kernels.hpp"
@@ -505,7 +506,7 @@ void join_launch(const InkAttn& a, const InkAttnRows* rows, int m, int t0, const
 constexpr int kScoreFill = 2;
 int score_steps(int rows, int nk_max, void* stream) {
     static const int forced = [] {
-        const char* v = std::getenv("STRATA_INK_SCORE_STEPS");
+        const char* v = strata::poly::env::env_str("STRATA_INK_SCORE_STEPS");
         const int n = v ? std::atoi(v) : 0;
         return n == 1 || n == 2 || n == 4 || n == 8 ? n : 0;
     }();
@@ -970,10 +971,8 @@ template <int PER> void flash_launch(const InkAttn& a, void* stream) {
 
 // STRATA_INK_FLASH=0: a prompt's attention by attend()'s kernels, a token at a time, as before flash_launch()
 bool flash_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_INK_FLASH");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_INK_FLASH", true, strata::poly::env::BoolParse::NonZeroFirst);
     return on;
 }
 

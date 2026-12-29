@@ -768,9 +768,9 @@ weights and activations, so answers can change. Set either mode to `0` to turn i
   Eligible INT8 batches take priority over automatic MPP routing.
   `STRATA_METAL_MOE_I8_MIN_ROWS` defaults to 128 rows per expert. Positive values
   below 64 count as 64. Zero disables the INT8 split.
-- For testing, `STRATA_METAL_DENSE_I8_FORCE=1` and `STRATA_METAL_MOE_I8_FORCE=1`
-  bypass the Apple10 check for their respective modes. Both default to `0`.
-  They still require a mode to be selected and Metal 4 matrix support.
+- For testing, `STRATA_METAL_MOE_I8_FORCE=1` bypasses the Apple10 check for MoE
+  INT8 mode. It defaults to `0` and still requires a mode to be selected and
+  Metal 4 matrix support.
 
 ### Compare two builds on a 5,000-token prompt
 

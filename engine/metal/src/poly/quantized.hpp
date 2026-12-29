@@ -125,7 +125,7 @@ void set_mm_tile(const char* tile);
 /// Test hook: mode -1 = env default, 0 = off, 1 = k256, 2 = row; force_non_a10 bypasses is_apple10() guard;
 /// min_n / min_k / max_k >= 0 override the shape gates (-1 keeps env default; max_k = 0 means unlimited).
 void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int min_k = -1, int max_k = -1);
-/// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() / use_gemm_64() guard.
+/// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() guard.
 void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
 /// Active state of STRATA_METAL_GEMM_AUTO_TILE (Apple10 gen17 under prefill_fuse by default; Apple11 stays off).
 bool metal_gemm_auto_tile_active() noexcept;
@@ -142,12 +142,10 @@ void metal_gemm_small_n_sk_set_override(int v) noexcept;
 int metal_gemm_small_n_sk_choose_ks(int m, int n, int k, int gpu_cores) noexcept;
 /// Test hook: mode -1 = env default, 0 = off, 1 = on.
 void set_mm_16x32_mode(int mode);
-/// Test hook: parse an MM tile string ("TM,TN,TK,SG" or "TMxTNxTKxSG") using the same validator as STRATA_METAL_MM_TILE*.
-bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DQ_CACHE_I8.
 void set_dq_cache_i8_enabled_for_test(int mode);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_Q8_DECODE_V2;
-/// fast_mode -1 = env/default, 0 = fast2, 1 = fast4_2, 2 = fast4.
+/// fast_mode -1 = default, 0 = fast2, 1 = fast4_2, 2 = fast4.
 void set_q8_decode_v2_for_test(int mode, int fast_mode = -1) noexcept;
 bool metal_q8_decode_v2_enabled() noexcept;
 int metal_q8_fast_mode() noexcept;

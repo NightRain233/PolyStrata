@@ -2,6 +2,7 @@
 // Neural Accelerators (0 extra large memory: strictly reuses dq_store <= 64 MiB).
 #include "moe_i8.hpp"
 #include "hw_topo.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -35,7 +36,7 @@ std::string to_lower_copy(const char* raw) {
 
 MoeI8Env parse_moe_i8_env() {
     MoeI8Env cfg{};
-    if (const char* raw = std::getenv("STRATA_METAL_MOE_I8"); raw && *raw) {
+    if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_MOE_I8")) {
         const std::string s = to_lower_copy(raw);
         if (s == "0" || s == "off" || s == "false" || s == "no") {
             cfg.mode = MoeI8Mode::Off;
@@ -51,7 +52,7 @@ MoeI8Env parse_moe_i8_env() {
                 raw);
         }
     }
-    if (const char* raw = std::getenv("STRATA_METAL_MOE_I8_MIN_ROWS"); raw && *raw) {
+    if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_MOE_I8_MIN_ROWS")) {
         if (!std::isdigit(static_cast<unsigned char>(raw[0]))) {
             throw std::runtime_error(
                 std::string("invalid STRATA_METAL_MOE_I8_MIN_ROWS (expected integer >= 0): ") + raw);
@@ -65,7 +66,7 @@ MoeI8Env parse_moe_i8_env() {
         }
         cfg.min_rows = (v == 0) ? 0 : std::max<int>(int(v), 64);
     }
-    if (const char* raw = std::getenv("STRATA_METAL_MOE_I8_FORCE"); raw && *raw) {
+    if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_MOE_I8_FORCE")) {
         const std::string s = to_lower_copy(raw);
         if (s == "1" || s == "on" || s == "true" || s == "yes") {
             cfg.force = true;

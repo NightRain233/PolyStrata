@@ -5,6 +5,7 @@
 // Attribution: clean-room strata-poly implementation inspired by BasinKV (Zellige AI, Apache-2.0)
 // and OasisKV (Xiao, Cho, et al., arXiv:2608.08097, 2026).
 #include "basinkv.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8161,7 +8162,7 @@ std::shared_ptr<BasinKvBlockStore> BasinKvBlockStore::create(const BasinKvConfig
     // Tests only: STRATA_BASINKV_TEST_LOSE_BLOCK=N[:seq] makes the Nth cold-block commit that needs a fresh block
     // (of sequence `seq` only, when given) lose it, as a device-side OOM would.
     // STRATA_BASINKV_TEST_LOSE_BLOCK=LN[:seq] instead makes the Nth host lease throw BasinKvPoolExhausted.
-    if (const char* lose = std::getenv("STRATA_BASINKV_TEST_LOSE_BLOCK"); lose && *lose) {
+    if (const char* lose = strata::poly::env::env_nonempty_str("STRATA_BASINKV_TEST_LOSE_BLOCK")) {
         const bool lease = *lose == 'L';
         const int32_t n = std::atoi(lose + (lease ? 1 : 0));
         const char* colon = std::strchr(lose, ':');

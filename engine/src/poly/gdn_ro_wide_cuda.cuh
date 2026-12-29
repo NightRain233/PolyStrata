@@ -4,6 +4,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -62,7 +63,7 @@ inline bool cuda_gdn_ro_wide_enabled() noexcept {
     const int ov = detail::cuda_gdn_ro_wide_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    static const bool env = parse_cuda_gdn_ro_wide_env(std::getenv("STRATA_POLY_CUDA_GDN_RO_WIDE"));
+    static const bool env = parse_cuda_gdn_ro_wide_env(strata::poly::env::env_str("STRATA_POLY_CUDA_GDN_RO_WIDE"));
     return env;
 }
 

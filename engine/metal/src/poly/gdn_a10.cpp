@@ -4,6 +4,7 @@
 #include "gr_a10_b32.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "poly_tree.hpp"
 #include "quantized.hpp"
@@ -1952,8 +1953,8 @@ int metal_gdn_a10_mode() noexcept {
         return 0;
     }
     static const int env_mode = [] {
-        const char* raw = std::getenv("STRATA_METAL_GDN_A10");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_GDN_A10");
+        if (!raw) return -1;
         return metal_detail::parse_gdn_a10_mode_str(raw);
     }();
     if (env_mode >= 0) return env_mode;

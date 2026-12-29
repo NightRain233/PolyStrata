@@ -2,6 +2,8 @@
 // for native strata-poly multi-concurrency speculative decoding (0 bytes diff to upstream Strata core).
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -88,27 +90,25 @@ inline int poly_df2_bucket_extra(const PolyDf2BucketConfig& cfg, int eff_slots, 
 
 /// Default policy for native multi-concurrency batched DFlash2 on CUDA & HIP (0 env vars required; =0 disables).
 inline bool poly_batch_df2_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_BATCH_DF2");
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        return !(v && v[0] == '0');
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_POLY_BATCH_DF2", true, strata::poly::env::BoolParse::NonZeroFirst);
 #else
-        return v && v[0] == '1';
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_POLY_BATCH_DF2", false, strata::poly::env::BoolParse::OneFirst);
 #endif
-    }();
     return on;
 }
 
 /// Default policy for fixed-graph {2,4,6,8} prefix bucketing in batch DFlash2 (0 env vars required; =0 disables).
 inline bool poly_batch_fixed_graph_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_BATCH_FIXED_GRAPH");
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        return !(v && v[0] == '0');
+    static const bool on = strata::poly::env::env_flag_default("STRATA_POLY_BATCH_FIXED_GRAPH", true,
+                                                               strata::poly::env::BoolParse::NonZeroFirst);
 #else
-        return v && v[0] == '1';
+    static const bool on = strata::poly::env::env_flag_default("STRATA_POLY_BATCH_FIXED_GRAPH", false,
+                                                               strata::poly::env::BoolParse::OneFirst);
 #endif
-    }();
     return on;
 }
 

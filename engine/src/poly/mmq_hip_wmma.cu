@@ -8,6 +8,7 @@
 //      32-bit global loads (address_space(1)) with LDS-only barriers (lgkmcnt(0) + s_barrier).
 //   4. Exact 0-ULP bit-for-bit accumulation order per 32-value block (or 16-value half-block for Q6_K).
 #include "mmq_hip_wmma.hpp"
+#include "poly_env.hpp"
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
@@ -903,10 +904,8 @@ bool launch_gr_up_type(cudaStream_t s, const uint8_t* W_up, int n_embd,
 bool hip_i8_k128_enabled() {
     const int ov = g_hip_i8_k128_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0 && (hip_i8_k128_arch() == 1 || hip_i8_k128_arch() == 2);
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_I8_K128");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_POLY_HIP_I8_K128", true, strata::poly::env::BoolParse::NonZeroFirst);
     return env_on && (hip_i8_k128_arch() == 1 || hip_i8_k128_arch() == 2);
 }
 

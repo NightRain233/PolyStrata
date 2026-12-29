@@ -5,6 +5,7 @@
 
 #include "q80_lm_head_tc.hpp"
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -229,7 +230,7 @@ bool cuda_q80_wide_tc_enabled() noexcept {
     if (ov < 0) {
         if (!cuda_detail::cuda_autotune_enabled()) return false;
         static const bool env = []() noexcept {
-            return parse_cuda_q80_wide_tc_env(std::getenv("STRATA_POLY_CUDA_Q80_WIDE_TC"));
+            return parse_cuda_q80_wide_tc_env(strata::poly::env::env_str("STRATA_POLY_CUDA_Q80_WIDE_TC"));
         }();
         if (!env) return false;
     }

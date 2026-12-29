@@ -2,6 +2,8 @@
 // descriptor builder for multi-sequence mini-tree verification.
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -74,8 +76,7 @@ inline bool qsa_shared_pfx_enabled() noexcept {
     const int ov = detail::qsa_shared_pfx_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const char* v = std::getenv("STRATA_POLY_QSA_SHARED_PFX");
-    const char* raw = (v && *v) ? v : nullptr;
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_QSA_SHARED_PFX");
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     return cuda_detail::resolve_cuda_qsa_shared_pfx_enabled(
         raw, cuda_detail::active_cuda_tier_defaults().cuda_qsa_shared_pfx);

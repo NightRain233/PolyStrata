@@ -6,6 +6,7 @@
 #include "cuda_batch_mtp_policy.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
+#include "poly_env.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 
 #include "prefill_q8_gemm.hpp"
@@ -546,8 +547,8 @@ bool q4_gr_planes_mma_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_GR_PLANES_MMA");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_GR_PLANES_MMA");
+        if (!v) return -1;
         return cuda_detail::resolve_cuda_gr_planes_mma_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
