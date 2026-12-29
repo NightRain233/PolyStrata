@@ -181,12 +181,22 @@ void test_flag_parser() {
     check(parse_cuda_agg_async_stage_env("Yes"), "async_stage 'Yes' -> true");
     check(parse_cuda_agg_async_stage_env("yes"), "async_stage 'yes' -> true");
 
-    // STRATA_POLY_CUDA_AGG_BCO strict ASCII case-insensitive parser + runtime env helper (default OFF)
+    // STRATA_POLY_CUDA_AGG_BCO strict ASCII case-insensitive parser + tri-state resolver + runtime env helper
     using strata::poly::cuda_agg_bco_enabled;
     using strata::poly::parse_cuda_agg_bco_env;
+    using strata::poly::resolve_cuda_agg_bco_env;
     static_assert(!parse_cuda_agg_bco_env(nullptr), "cuda_agg_bco nullptr constexpr false");
     static_assert(!parse_cuda_agg_bco_env("0"), "cuda_agg_bco '0' constexpr false");
     static_assert(parse_cuda_agg_bco_env("1"), "cuda_agg_bco '1' constexpr true");
+    static_assert(!resolve_cuda_agg_bco_env(nullptr, false), "resolve_cuda_agg_bco nullptr/false -> false");
+    static_assert(resolve_cuda_agg_bco_env(nullptr, true), "resolve_cuda_agg_bco nullptr/true -> true");
+    static_assert(!resolve_cuda_agg_bco_env("", false), "resolve_cuda_agg_bco empty/false -> false");
+    static_assert(resolve_cuda_agg_bco_env("", true), "resolve_cuda_agg_bco empty/true -> true");
+    static_assert(!resolve_cuda_agg_bco_env("0", true), "resolve_cuda_agg_bco '0'/true -> false");
+    static_assert(!resolve_cuda_agg_bco_env("off", true), "resolve_cuda_agg_bco 'off'/true -> false");
+    static_assert(!resolve_cuda_agg_bco_env("false", true), "resolve_cuda_agg_bco 'false'/true -> false");
+    static_assert(resolve_cuda_agg_bco_env("1", false), "resolve_cuda_agg_bco '1'/false -> true");
+    static_assert(resolve_cuda_agg_bco_env("true", false), "resolve_cuda_agg_bco 'true'/false -> true");
     check(!parse_cuda_agg_bco_env(nullptr), "cuda_agg_bco nullptr -> false");
     check(!parse_cuda_agg_bco_env(""), "cuda_agg_bco empty -> false");
     check(!parse_cuda_agg_bco_env("0"), "cuda_agg_bco '0' -> false");
@@ -204,6 +214,19 @@ void test_flag_parser() {
     check(parse_cuda_agg_bco_env("yes"), "cuda_agg_bco 'yes' -> true");
     check(parse_cuda_agg_bco_env("Yes"), "cuda_agg_bco 'Yes' -> true");
 
+    check(!resolve_cuda_agg_bco_env(nullptr, false), "resolve_cuda_agg_bco runtime nullptr/false");
+    check(resolve_cuda_agg_bco_env(nullptr, true), "resolve_cuda_agg_bco runtime nullptr/true");
+    check(!resolve_cuda_agg_bco_env("", false), "resolve_cuda_agg_bco runtime ''/false");
+    check(resolve_cuda_agg_bco_env("", true), "resolve_cuda_agg_bco runtime ''/true");
+    for (const char* f : {"0", "false", "FALSE", "off", "OFF", "no", "NO", "2", " 1", "1 "}) {
+        check(!resolve_cuda_agg_bco_env(f, true), "resolve_cuda_agg_bco falsy overrides tier_default=true");
+        check(!resolve_cuda_agg_bco_env(f, false), "resolve_cuda_agg_bco falsy stays false");
+    }
+    for (const char* t : {"1", "true", "TRUE", "True", "on", "ON", "yes", "Yes", "YES"}) {
+        check(resolve_cuda_agg_bco_env(t, false), "resolve_cuda_agg_bco truthy overrides tier_default=false");
+        check(resolve_cuda_agg_bco_env(t, true), "resolve_cuda_agg_bco truthy stays true");
+    }
+
     // Construct env key indirectly so tools/settings_register.py attributes only cuda_moe_agg.hpp.
     const std::string bco_key = std::string("STRATA_POLY_") + "CUDA_AGG_BCO";
     const auto set_bco_env = [&](const char* v) -> bool {
@@ -216,7 +239,14 @@ void test_flag_parser() {
     const char* orig_bco_raw = std::getenv(bco_key.c_str());
     const bool had_orig_bco = (orig_bco_raw != nullptr);
     const std::string orig_bco_val = had_orig_bco ? std::string(orig_bco_raw) : std::string();
-    check(set_bco_env(nullptr) && !cuda_agg_bco_enabled(), "cuda_agg_bco unset -> false (default OFF)");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    constexpr bool kExpectCudaOnlyTier = true;
+#else
+    constexpr bool kExpectCudaOnlyTier = false;
+#endif
+    strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+    check(set_bco_env(nullptr) && !cuda_agg_bco_enabled(), "cuda_agg_bco unset -> false (baseline default OFF)");
     check(set_bco_env("") && !cuda_agg_bco_enabled(), "cuda_agg_bco '' -> false");
     check(set_bco_env("0") && !cuda_agg_bco_enabled(), "cuda_agg_bco '0' -> false");
     check(set_bco_env("off") && !cuda_agg_bco_enabled(), "cuda_agg_bco 'off' -> false");
@@ -225,6 +255,26 @@ void test_flag_parser() {
     check(set_bco_env("TRUE") && (cuda_agg_bco_enabled() == kExpectCudaHipBcast),
           "cuda_agg_bco 'TRUE' -> true on CUDA/HIP, false on Metal/SYCL");
     check(set_bco_env("0") && !cuda_agg_bco_enabled(), "cuda_agg_bco reset '0' -> false");
+
+    // Active tier snapshot override (e.g. sm120-8g-wddm-32g): CUDA inherits tier default when env is unset/empty,
+    // explicit falsy env overrides ON->OFF, HIP stays explicit env-only, Metal/SYCL stays false.
+    {
+        strata::poly::cuda_detail::CudaTierDefaults tier_on{};
+        tier_on.cuda_agg_bco = true;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(tier_on);
+        check(set_bco_env(nullptr) && (cuda_agg_bco_enabled() == kExpectCudaOnlyTier),
+              "cuda_agg_bco tier_on + unset -> true on CUDA, false on HIP/Metal/SYCL");
+        check(set_bco_env("") && (cuda_agg_bco_enabled() == kExpectCudaOnlyTier),
+              "cuda_agg_bco tier_on + '' -> true on CUDA, false on HIP/Metal/SYCL");
+        check(set_bco_env("0") && !cuda_agg_bco_enabled(), "cuda_agg_bco tier_on + '0' -> false");
+        check(set_bco_env("off") && !cuda_agg_bco_enabled(), "cuda_agg_bco tier_on + 'off' -> false");
+        check(set_bco_env("false") && !cuda_agg_bco_enabled(), "cuda_agg_bco tier_on + 'false' -> false");
+        check(set_bco_env("1") && (cuda_agg_bco_enabled() == kExpectCudaHipBcast),
+              "cuda_agg_bco tier_on + '1' -> true on CUDA/HIP, false on Metal/SYCL");
+        strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+        check(set_bco_env(nullptr) && !cuda_agg_bco_enabled(),
+              "cuda_agg_bco after tier reset + unset -> false");
+    }
     (void) set_bco_env(had_orig_bco ? orig_bco_val.c_str() : nullptr);
 
     // RingStagePipe async lookahead gate: all 8 combinations of (eligible, pending, in_flight < cap)

@@ -94,6 +94,12 @@ constexpr bool parse_cuda_agg_bco_env(const char* v) noexcept {
     return detail::cuda_agg_parse_bool_env(v);
 }
 
+/// Tri-state resolver for STRATA_POLY_CUDA_AGG_BCO: explicit env > tier_default.
+constexpr bool resolve_cuda_agg_bco_env(const char* raw, bool tier_default) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return tier_default;
+    return parse_cuda_agg_bco_env(raw);
+}
+
 /// True iff Engine::end_read() must synchronously drain async loan_ret_ after reclaiming cuda_agg_map_.
 /// Default-OFF (async_return_opt == false), freeze_experts == true, or force_sync_drain == true
 /// (multi-window or already-demoted long prefills): always true when cuda_agg_reclaimed.
@@ -128,10 +134,16 @@ inline bool cuda_agg_embed_bcast_enabled() noexcept {
 #endif
 }
 
-/// Opt-in check for STRATA_POLY_CUDA_AGG_BCO (default OFF on all tiers; CUDA/HIP only).
+/// Opt-in check for STRATA_POLY_CUDA_AGG_BCO (explicit env overrides CudaTierDefaults on CUDA;
+/// explicit env-only on HIP; disabled on Metal/SYCL).
 inline bool cuda_agg_bco_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    return parse_cuda_agg_bco_env(strata::poly::env::env_str("STRATA_POLY_CUDA_AGG_BCO"));
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_AGG_BCO");
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return resolve_cuda_agg_bco_env(raw, cuda_detail::active_cuda_tier_defaults().cuda_agg_bco);
+#else
+    return parse_cuda_agg_bco_env(raw);
+#endif
 #else
     return false;
 #endif

@@ -48007,7 +48007,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other tiers.",
+   "note": "Admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE, and on verified Windows 8 GiB WDDM Blackwell >= 28 GiB RAM (sm120-8g-wddm-32g, advertising bco_multi_wave_auto=1 while coexisting with bco_cold_prefix_split) under STRATA_CUDA_AUTOTUNE; OFF on sm120-8g-wddm-16g, all other Metal/CUDA tiers, and HIP/SYCL. Set =0 or STRATA_METAL_AUTOTUNE=0 / STRATA_CUDA_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49503,8 +49503,8 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -49516,9 +49516,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF (0); set =1/true/on/yes to enable CUDA/HIP token-aggregated MoE prefill (cuda_moe_agg) for multi-sequence BCO co-read passes.",
+   "note": "CUDA/HIP token-aggregated MoE prefill (cuda_moe_agg) for multi-sequence BCO co-read passes. Default ON strictly on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in default OFF on sm120-8g-wddm-16g, all other CUDA tiers, and HIP (disabled on Metal/SYCL). Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other CUDA/HIP tiers.",
    "retire_after": "",
    "retired_in": ""
   },

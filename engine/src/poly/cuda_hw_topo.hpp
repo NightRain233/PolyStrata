@@ -281,6 +281,10 @@ struct CudaTierDefaults {
     bool cuda_moe_nvfp4_fused_aux = false;  // STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX (flags_hi bit 5 / logical bit 69)
     bool solo_leviathan_dcut = false;       // STRATA_POLY_LEVIATHAN_DCUT (flags_hi bit 6 / logical bit 70)
 
+    // Graduated sm120-8g-wddm-32g BCO C=2 multi-wave + token-aggregated BCO Bucket A boolean fields (flags_hi bits 7..8 / logical bits 71..72)
+    bool cuda_agg_bco = false;              // STRATA_POLY_CUDA_AGG_BCO (flags_hi bit 7 / logical bit 71)
+    bool bco_multi_wave = false;            // STRATA_POLY_BCO_MULTI_WAVE (flags_hi bit 8 / logical bit 72)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -461,6 +465,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_agg_async_overlap = true;
             d.cuda_vmm_inplace_resize = true;
             d.bco_cold_prefix_split = true;
+            d.cuda_agg_bco = true;
+            d.bco_multi_wave = true;
         }
         return d;
     }
@@ -1125,6 +1131,8 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_vmm_inplace_resize != base.cuda_vmm_inplace_resize) ++n;
     if (d.cuda_moe_nvfp4_fused_aux != base.cuda_moe_nvfp4_fused_aux) ++n;
     if (d.solo_leviathan_dcut != base.solo_leviathan_dcut) ++n;
+    if (d.cuda_agg_bco != base.cuda_agg_bco) ++n;
+    if (d.bco_multi_wave != base.bco_multi_wave) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1221,6 +1229,8 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_vmm_inplace_resize) f |= (uint64_t(1) << 4);
     if (d.cuda_moe_nvfp4_fused_aux) f |= (uint64_t(1) << 5);
     if (d.solo_leviathan_dcut) f |= (uint64_t(1) << 6);
+    if (d.cuda_agg_bco) f |= (uint64_t(1) << 7);
+    if (d.bco_multi_wave) f |= (uint64_t(1) << 8);
     return f;
 }
 
@@ -1298,6 +1308,8 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_vmm_inplace_resize = (f & (uint64_t(1) << 4)) != 0;
     d.cuda_moe_nvfp4_fused_aux = (f & (uint64_t(1) << 5)) != 0;
     d.solo_leviathan_dcut = (f & (uint64_t(1) << 6)) != 0;
+    d.cuda_agg_bco = (f & (uint64_t(1) << 7)) != 0;
+    d.bco_multi_wave = (f & (uint64_t(1) << 8)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

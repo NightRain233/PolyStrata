@@ -9,10 +9,12 @@
 #include <vector>
 
 using strata::poly::bco_multi_wave_admissible;
+using strata::poly::bco_multi_wave_auto_info_max_rows;
 using strata::poly::bco_multi_wave_effective_waves;
 using strata::poly::bco_multi_wave_max_total_rows;
 using strata::poly::BcoLogitsPool;
 using strata::poly::BcoMultiWaveAdmission;
+using strata::poly::BcoMultiWaveAutoInfoGate;
 using strata::poly::BcoWaveSlice;
 using strata::poly::metal_agg_bco_enabled;
 using strata::poly::parse_bco_multi_wave_env;
@@ -331,6 +333,99 @@ void test_bco_multi_wave_env_and_budget() {
         auto p = kValid;
         p.no_preempt = true;
         CHECK(!bco_multi_wave_admissible(p));
+    }
+
+    // Coexistence with bco_cold_prefix_split on sm120-8g-wddm-32g:
+    // attach_bco_followers sets cold_prefix_split = (bco_split_at > 0) so disjoint cold prompts
+    // (bco_split_at == 0, is_split_stage == false) admit multi-wave while shared cold prompts
+    // (bco_split_at > 0, Stage 2) keep multi-wave strictly OFF.
+    {
+        const int64_t disjoint_split_at = 0;
+        auto p_disjoint = kValid;
+        p_disjoint.is_split_stage = false;
+        p_disjoint.cold_prefix_split = (disjoint_split_at > 0);
+        CHECK(bco_multi_wave_admissible(p_disjoint));
+
+        const int64_t shared_split_at = 32768;
+        auto p_shared_stage2 = kValid;
+        p_shared_stage2.is_split_stage = true;
+        p_shared_stage2.cold_prefix_split = (shared_split_at > 0);
+        CHECK(!bco_multi_wave_admissible(p_shared_stage2));
+
+        auto p_shared_only_split_at = kValid;
+        p_shared_only_split_at.is_split_stage = false;
+        p_shared_only_split_at.cold_prefix_split = (shared_split_at > 0);
+        CHECK(!bco_multi_wave_admissible(p_shared_only_split_at));
+    }
+
+    // CUDA `INFO` emission gate (`bco_multi_wave_auto=1 bco_max_rows=<N>`):
+    // constexpr + runtime checks covering coexistence with bco_cold_prefix_split=true,
+    // STRATA_CUDA_AUTOTUNE=0 and STRATA_POLY_BCO_MULTI_WAVE=0 rollbacks, and every blocker.
+    {
+        constexpr BcoMultiWaveAutoInfoGate kInfoOff{};
+        static_assert(bco_multi_wave_auto_info_max_rows(kInfoOff) == 0);
+        constexpr BcoMultiWaveAutoInfoGate kInfoWin8g{
+            /*batch_slots=*/2,
+            /*co_reads=*/true,
+            /*basinkv_paged=*/false,
+            /*tier_bco_multi_wave=*/true,
+            /*bco_multi_wave_on=*/true,
+            /*max_read=*/40960,
+        };
+        static_assert(bco_multi_wave_auto_info_max_rows(kInfoWin8g) == 163840);
+        CHECK(bco_multi_wave_auto_info_max_rows(kInfoWin8g) == 163840);
+
+        // Coexistence with bco_cold_prefix_split=true: gate intentionally omits any cold-prefix-split blocker,
+        // and supports larger batch sizes and scaled max_read budgets.
+        {
+            auto g = kInfoWin8g;
+            g.batch_slots = 4;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 163840);
+            g.max_read = 32768;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 131072);
+            g.max_read = 16384;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 131072);
+            g.max_read = 8192;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 131072);
+        }
+        // Rollback under STRATA_CUDA_AUTOTUNE=0 (tier_bco_multi_wave == false, even with explicit env=1).
+        {
+            auto g = kInfoWin8g;
+            g.tier_bco_multi_wave = false;
+            g.bco_multi_wave_on = resolve_bco_multi_wave_env("1", /*tier_default=*/false);
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+        }
+        // Rollback under STRATA_POLY_BCO_MULTI_WAVE=0 (tier_bco_multi_wave == true, env overrides OFF).
+        {
+            auto g = kInfoWin8g;
+            g.bco_multi_wave_on = resolve_bco_multi_wave_env("0", /*tier_default=*/true);
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+        }
+        // Independent blockers: slots <= 1, !co_reads, basinkv_paged, max_read <= 0.
+        {
+            auto g = kInfoWin8g;
+            g.batch_slots = 0;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+            g.batch_slots = 1;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+        }
+        {
+            auto g = kInfoWin8g;
+            g.co_reads = false;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+        }
+        {
+            auto g = kInfoWin8g;
+            g.basinkv_paged = true;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+        }
+        {
+            auto g = kInfoWin8g;
+            g.max_read = 0;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+            g.max_read = -40960;
+            CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
+        }
     }
 }
 
