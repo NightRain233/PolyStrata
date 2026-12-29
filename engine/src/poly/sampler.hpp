@@ -11,6 +11,7 @@
 #include "../../metal/src/poly/hw_topo.hpp"
 #endif
 #include "gpu_topk.hpp"
+#include "tree_leviathan.hpp"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -321,7 +322,58 @@ public:
         return true;
     }
 
+    /// Exact lossless multi-sibling residual Tree-Leviathan verification (TVD == 0).
+    /// Verifies ordered sibling drafts `(sib_toks[0..n_sibs-1], sib_props[0..n_sibs-1])` sequentially against
+    /// the running residual target distribution built from `logits` (with full grammar_mask / penalties / filters).
+    ResidualVerifyResult verify_leviathan_siblings(const float* logits, int n_vocab, const Sampling& s,
+                                                   const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                                   const int32_t* sib_toks, const TreeNodeProposal* sib_props,
+                                                   int n_sibs, const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        if (!build_target_dist(logits, n_vocab, s, history, greedy_tok, grammar_mask)) {
+            const double one = 1.0;
+            return verify_residual_siblings_dist(&greedy_tok, &one, 1, n_vocab, sib_toks, sib_props, n_sibs, rng);
+        }
+        return verify_leviathan_siblings_built(n_vocab, rng, sib_toks, sib_props, n_sibs);
+    }
+
+    /// Lossless O(64) fast path for verify_leviathan_siblings() over GPU exact top-64 candidates.
+    /// Returns true and writes `res_out` when the strict boundary certificate holds; returns false without
+    /// touching `rng` so the caller can fall back transparently to full-vocab logits.
+    bool try_verify_leviathan_siblings_from_topk(const TopKRow& tk, int n_vocab, const Sampling& s,
+                                                 const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                                 const int32_t* sib_toks, const TreeNodeProposal* sib_props,
+                                                 int n_sibs, ResidualVerifyResult& res_out,
+                                                 const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        bool dist_ready = false;
+        if (!try_build_target_dist_from_topk(tk, n_vocab, s, history, greedy_tok, dist_ready, grammar_mask))
+            return false;
+        if (!dist_ready) {
+            const double one = 1.0;
+            res_out = verify_residual_siblings_dist(&greedy_tok, &one, 1, n_vocab, sib_toks, sib_props, n_sibs, rng);
+            return true;
+        }
+        res_out = verify_leviathan_siblings_built(n_vocab, rng, sib_toks, sib_props, n_sibs);
+        return true;
+    }
+
 private:
+    ResidualVerifyResult verify_leviathan_siblings_built(int n_vocab, std::mt19937_64& rng,
+                                                         const int32_t* sib_toks, const TreeNodeProposal* sib_props,
+                                                         int n_sibs) {
+        constexpr int kStackIds = 128;
+        int32_t ids_stack[kStackIds];
+        std::vector<int32_t> ids_heap;
+        const int n_cand = static_cast<int>(cand_.size());
+        int32_t* ids = ids_stack;
+        if (n_cand > kStackIds) {
+            ids_heap.resize(static_cast<size_t>(n_cand));
+            ids = ids_heap.data();
+        }
+        for (int i = 0; i < n_cand; ++i) ids[i] = static_cast<int32_t>(cand_[static_cast<size_t>(i)].id);
+        return verify_residual_siblings_dist(ids, p_.data(), n_cand, n_vocab, sib_toks, sib_props, n_sibs, rng);
+    }
     bool verify_leviathan_built(int n_vocab, std::mt19937_64& rng, int32_t draft_token,
                                 const int32_t* q_ids, const float* q_p, int q_n, int32_t& tok_out) {
         // Normalize proposal distribution q in double precision (merging any duplicate ids).

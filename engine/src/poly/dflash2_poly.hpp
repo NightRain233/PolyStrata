@@ -30,6 +30,8 @@
 
 namespace strata::poly {
 
+struct Df2BatchSelectorView;
+
 class DFlash2Drafter {
 public:
     static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
@@ -489,6 +491,14 @@ public:
     }
     int batch_work_cap_slots() const { return 0; }
     size_t batch_work_vram_bytes() const { return 0; }
+#endif
+
+#if defined(STRATA_GPU_METAL)
+    /// Read-only UMA host view of the last completed `draft_batch()` selector inputs
+    /// (`hsel`, `topval`, `toptok`, `pred_cb`, `succ_cb`). Returns `false` if unavailable.
+    bool last_batch_selector_view(Df2BatchSelectorView& out) const;
+#else
+    bool last_batch_selector_view(Df2BatchSelectorView&) const { return false; }
 #endif
 
 #if !defined(STRATA_GPU_SYCL)

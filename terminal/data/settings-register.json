@@ -47651,10 +47651,10 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13816,
+     "file": "engine/metal/src/poly/batch_tree16_a10.cpp",
+     "line": 299,
      "backend": "metal",
-     "fn": "parse_optional_bool_env"
+     "fn": "env_str"
     }
    ],
    "parse": "flag",
@@ -47673,7 +47673,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_DF2=1 to enable generic Metal multi-slot mini-tree DFlash2 verification. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Quad-state Metal batch speculative tree mode (with STRATA_POLY_BATCH_DF2=1): 0/off disables; 1/on enables B<=8 greedy mini-tree verification (default ON on verified apple10-64g+ under STRATA_METAL_AUTOTUNE); 2/residual16/tree16/leviathan enables opt-in lossless without-replacement residual PolyTreeSpec16 Tree-Leviathan verification (default auto C=4 -> M=4, R=16; override STRATA_POLY_BATCH_MINI_TREE_M=4..16; NVFP4/Q8_0/FP16 KV, default OFF on all tiers). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47684,10 +47684,16 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13823,
+     "file": "engine/src/poly/qwen4_batch_tree16.cpp",
+     "line": 31,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "env_str"
+    },
+    {
+     "file": "engine/src/poly/qwen4_batch_tree16.cpp",
+     "line": 42,
+     "backend": "metal",
+     "fn": "env_str"
     }
    ],
    "parse": "int",
@@ -47706,7 +47712,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default 5 (clamped to [4, 6]); tree node budget per slot when STRATA_POLY_BATCH_MINI_TREE=1 is enabled. Default 4 on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; 5 on other tiers/backends. Set explicitly or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Default 5 (clamped to [4, 6]); tree node budget per slot when STRATA_POLY_BATCH_MINI_TREE=1 is enabled (4 on apple10-64g+ under STRATA_METAL_AUTOTUNE). When STRATA_POLY_BATCH_MINI_TREE=2|residual16 is enabled, default auto chooses clamp(16 / n_act, 4, 8) (C=4 -> M=4, R=16; C=3 -> M=5; C=2 -> M=8) for whole-step ICB replay and GDN Adjoint; an explicit positive integer is clamped to [4, 16] to override per-slot target (4..8 runs fixed-slot unified marginal-gain spine-vs-branch allocation; 9..16 runs cross-lane waterfill up to R<=64).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47717,10 +47723,10 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13834,
+     "file": "engine/src/poly/qwen4_batch_tree16.cpp",
+     "line": 49,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "env_str"
     }
    ],
    "parse": "int",

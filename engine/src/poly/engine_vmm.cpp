@@ -844,6 +844,7 @@ struct Engine::KvReclaimScope {
     bool win_tree16_verify;
     bool tree16_request_allowed;
     bool ro_step_verify_tree;
+    bool ro_step_verify_tree16;
     int burst_n;
     bool burst_ro_verify;
     std::vector<int> saved_bound;
@@ -857,6 +858,7 @@ struct Engine::KvReclaimScope {
           win_tree16_verify(root.win_tree16_verify_),
           tree16_request_allowed(root.tree16_request_allowed_),
           ro_step_verify_tree(root.ro_step_verify_tree_),
+          ro_step_verify_tree16(root.ro_step_verify_tree16_),
           burst_n(root.burst_n_),
           burst_ro_verify(root.burst_ro_verify_) {
         for (Engine* e = &root; e; e = e->next_.get()) {
@@ -884,6 +886,7 @@ struct Engine::KvReclaimScope {
         root.win_tree16_verify_ = win_tree16_verify;
         root.tree16_request_allowed_ = tree16_request_allowed;
         root.ro_step_verify_tree_ = ro_step_verify_tree;
+        root.ro_step_verify_tree16_ = ro_step_verify_tree16;
         root.burst_n_ = burst_n;
         root.burst_ro_verify_ = burst_ro_verify;
     }

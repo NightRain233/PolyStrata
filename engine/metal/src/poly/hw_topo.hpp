@@ -377,6 +377,7 @@ struct MetalTierDefaults {
     bool df2_attn_batch = false;
     bool batch_overlap = false;
     bool batch_mini_tree = false;
+    bool batch_tree16_residual = false;
     int batch_mini_tree_m = 5;           // pre-Phase-4 default 5; apple10-64g+ = 4
     bool batch_idx_seqs = false;
 
