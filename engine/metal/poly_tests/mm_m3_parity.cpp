@@ -20,6 +20,7 @@
 #include "../src/poly/moe_i8.hpp"
 #include "../src/poly/moe_mpp.hpp"
 #include "../src/poly/dense_a10.hpp"
+#include "../src/poly/dense_a10_1pass.hpp"
 #include "../src/poly/dense_a10_b32.hpp"
 #include "../src/poly/gr_a10.hpp"
 #include "../src/poly/gr_a10_b32.hpp"
@@ -344,6 +345,7 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     md::set_mpp_overrides_for_test(1, 1, 8, 1, 1);
     md::set_prefill_a10_for_test(1, 1, false);
     p::metal_dense_a10_set_override(1);
+    p::metal_a10_1pass_fuse_set_override(1);
     p::metal_dense_a10_b32_set_override(1);
     p::metal_gr_a10_set_override(1);
     p::metal_gr_a10_b32_set_override(1);
@@ -402,6 +404,7 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
         expect_false(md::metal_moe_i8_active(), "metal_moe_i8_active");
         expect_false(p::metal_moe_mpp_ready_for(12, 12, 64, 2048, 1024), "metal_moe_mpp_ready_for");
         expect_false(p::metal_dense_a10_enabled(), "metal_dense_a10_enabled");
+        expect_false(p::metal_a10_1pass_fuse_enabled(), "metal_a10_1pass_fuse_enabled");
         expect_false(p::metal_gr_a10_enabled(), "metal_gr_a10_enabled");
         expect_false(p::metal_moe_a10_enabled(), "metal_moe_a10_enabled");
         expect_false(p::metal_router_a10_enabled(), "metal_router_a10_enabled");
@@ -476,6 +479,7 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
     p::metal_gr_a10_b32_set_override(-1);
     p::metal_gr_a10_set_override(-1);
     p::metal_dense_a10_b32_set_override(-1);
+    p::metal_a10_1pass_fuse_set_override(-1);
     p::metal_dense_a10_set_override(-1);
     md::set_prefill_a10_for_test(-1, -1, false);
     md::set_mpp_overrides_for_test(-1, -1, -1, -1, -1);

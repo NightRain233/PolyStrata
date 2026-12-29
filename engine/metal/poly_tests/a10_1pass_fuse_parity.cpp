@@ -1,12 +1,12 @@
 // metal/poly_tests/a10_1pass_fuse_parity.cpp - Unit parity, policy, zero-VRAM, and
-// ParallelScope concurrency tests for opt-in Apple10 Metal 4 1-pass TGSM-reduction kernels
-// (STRATA_METAL_A10_1PASS_FUSE, default OFF on all tiers, 0 B persistent scratch).
+// ParallelScope concurrency tests for Apple10 Metal 4 1-pass TGSM-reduction kernels
+// (STRATA_METAL_A10_1PASS_FUSE; default ON on apple10-ultra-96g+, OFF elsewhere, 0 B persistent scratch).
 //
 // Runs cleanly on all Macs:
-//  - On non-Apple10 (e.g. Apple9 M4): verifies Default-OFF (0 B scratch, 0 PSOs probed),
-//    tri-state override(0/1/-1), atomic STRATA_METAL_AUTOTUNE=0 rollback, fail-closed on
-//    non-Apple10, optimize=false, force_m3=1, non-Metal4Mpp, and compiles all 10 MSL kernels
-//    when Metal4Mpp is available.
+//  - Verifies synthetic tier-pinned policy (non-Ultra tiers & AUTOTUNE=0 default OFF with 0 B scratch
+//    and 0 PSOs probed; apple10-ultra-96g+ defaults ON under autotune=1), tri-state override(0/1/-1),
+//    atomic STRATA_METAL_AUTOTUNE=0 rollback, fail-closed on non-Apple10, optimize=false, force_m3=1,
+//    non-Metal4Mpp, and compiles all 10 MSL kernels when Metal4Mpp is available.
 //  - On Apple10: runs full GPU parity for all 3 kernel families + ParallelScope & xcache safety:
 //    (2A) Lossless pure-FP16 TileQ8_0_K8 16x16_ksg8 (R=32,64,65,128,255,256,384 + |x|=1000 outlier)
 //    (2B) Lossless small-N BF16 (16x16/16x32/32x16 ksg8) & F32 direct-rw (16x16/32x16 ksg8)
@@ -64,6 +64,11 @@ struct ScopedForceM3Override {
 struct ScopedAutotuneOverride {
     explicit ScopedAutotuneOverride(int v) noexcept { md::set_metal_autotune_override_for_test(v); }
     ~ScopedAutotuneOverride() { md::set_metal_autotune_override_for_test(-1); }
+};
+
+struct ScopedTopoOverride {
+    explicit ScopedTopoOverride(const md::MetalHwTopo* t) noexcept { md::set_hw_topo_override_for_test(t); }
+    ~ScopedTopoOverride() { md::set_hw_topo_override_for_test(nullptr); }
 };
 
 struct ScopedK8Reg {
@@ -326,24 +331,82 @@ std::vector<float> cpu_ref_q8_gemm(const uint8_t* w_raw, int ni, int no,
 }
 
 void test_policy_and_zero_scratch() {
-    // 1. Default-OFF invariant before any override (assuming env var unset).
-    if (md::parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
-        expect(!md::a10_1pass_fuse_flag_on(), "STRATA_METAL_A10_1PASS_FUSE must be Default-OFF on all tiers");
-        expect(!p::metal_a10_1pass_fuse_enabled(), "metal_a10_1pass_fuse_enabled() must be false by default");
-        p::warm_dense_a10_1pass_pipelines();
-        expect(!md::a10_1pass_fuse_pipelines_probed(), "warm_dense_a10_1pass_pipelines() must not probe when OFF");
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * kGiB;
+        return t;
+    };
+    const md::MetalHwTopo orig           = md::hw_topo();
+    const md::MetalHwTopo a9_m4_16g      = make_topo(false, false, 16, 10,  16);
+    const md::MetalHwTopo a10_m5_16g     = make_topo(true,  false, 17,  8,  16);
+    const md::MetalHwTopo a10_pro_64g    = make_topo(true,  false, 17, 20,  64);
+    const md::MetalHwTopo a10_max_128g   = make_topo(true,  false, 17, 40, 128);
+    const md::MetalHwTopo a10_ultra_256g = make_topo(true,  false, 17, 64, 256);
+    const md::MetalHwTopo a11_256g       = make_topo(true,  true,  18, 64, 256);
+
+    // 1. Synthetic tier-pinned default checks (run non-Ultra / OFF paths BEFORE any Ultra probe
+    //    so a10_1pass_fuse_pipelines_probed() stays strictly false when OFF on ALL hosts).
+    const bool env_unset = (md::parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0);
+    if (env_unset) {
+        for (const md::MetalHwTopo& t : {a9_m4_16g, a10_m5_16g, a10_pro_64g, a10_max_128g, a11_256g}) {
+            ScopedTopoOverride topo(&t);
+            ScopedAutotuneOverride at_on(1);
+            Scoped1PassOverride ov_auto(-1);
+            expect(!md::a10_1pass_fuse_flag_on(), "non-Ultra tiers must default OFF for STRATA_METAL_A10_1PASS_FUSE");
+            expect(!p::metal_a10_1pass_fuse_enabled(), "metal_a10_1pass_fuse_enabled() must be false on non-Ultra tiers");
+            p::warm_dense_a10_1pass_pipelines();
+            expect(!md::a10_1pass_fuse_pipelines_probed(), "warm_dense_a10_1pass_pipelines() must not probe when OFF");
+        }
+        // apple10-ultra-96g+ with AUTOTUNE=0 or explicit override=0 must also stay OFF with 0 PSO probes.
+        {
+            ScopedTopoOverride topo(&a10_ultra_256g);
+            {
+                ScopedAutotuneOverride at_off(0);
+                Scoped1PassOverride ov_auto(-1);
+                expect(!md::a10_1pass_fuse_flag_on(), "AUTOTUNE=0 must force a10_1pass_fuse_flag_on() == false on Ultra");
+                expect(!p::metal_a10_1pass_fuse_enabled(), "AUTOTUNE=0 must disable 1pass fuse on Ultra");
+                p::warm_dense_a10_1pass_pipelines();
+                expect(!md::a10_1pass_fuse_pipelines_probed(), "AUTOTUNE=0 must not probe 1pass pipelines on Ultra");
+            }
+            {
+                ScopedAutotuneOverride at_on(1);
+                Scoped1PassOverride ov_off(0);
+                expect(!md::a10_1pass_fuse_flag_on(), "override=0 must force a10_1pass_fuse_flag_on() == false on Ultra");
+                expect(!p::metal_a10_1pass_fuse_enabled(), "override=0 must disable 1pass fuse on Ultra");
+                p::warm_dense_a10_1pass_pipelines();
+                expect(!md::a10_1pass_fuse_pipelines_probed(), "override=0 must not probe 1pass pipelines on Ultra");
+            }
+        }
+        // apple10-ultra-96g+ with autotune=1 defaults ON.
+        {
+            ScopedTopoOverride topo(&a10_ultra_256g);
+            ScopedAutotuneOverride at_on(1);
+            Scoped1PassOverride ov_auto(-1);
+            expect(md::a10_1pass_fuse_flag_on(), "apple10-ultra-96g+ must default ON under autotune=1");
+            if (orig.is_apple10 && md::mm_backend() == md::MmBackend::Metal4Mpp && !md::metal_force_m3_enabled()) {
+                expect(p::metal_a10_1pass_fuse_enabled(),
+                       "apple10-ultra-96g+ must enable 1pass fuse by default on Apple10 Metal4Mpp");
+            }
+        }
     }
 
-    // 2. STRATA_METAL_AUTOTUNE=0 atomic rollback overrides even override=1.
+    // 2. STRATA_METAL_AUTOTUNE=0 atomic rollback overrides even override=1 on apple10-ultra-96g+.
     {
+        ScopedTopoOverride topo(&a10_ultra_256g);
         ScopedAutotuneOverride at_off(0);
         Scoped1PassOverride ov_on(1);
         expect(!md::a10_1pass_fuse_flag_on(), "AUTOTUNE=0 must force a10_1pass_fuse_flag_on() == false");
         expect(!p::metal_a10_1pass_fuse_enabled(), "AUTOTUNE=0 must force metal_a10_1pass_fuse_enabled() == false");
     }
 
-    // 3. STRATA_METAL_FORCE_M3=1 and optimize=false both disable runtime enablement.
+    // 3. STRATA_METAL_FORCE_M3=1 and optimize=false both disable runtime enablement on apple10-ultra-96g+.
     {
+        ScopedTopoOverride topo(&a10_ultra_256g);
         ScopedAutotuneOverride at_on(1);
         Scoped1PassOverride ov_on(1);
         {
@@ -358,14 +421,10 @@ void test_policy_and_zero_scratch() {
 
     // 4. Non-Apple10 synthetic topology strictly fails closed.
     {
+        ScopedTopoOverride topo(&a9_m4_16g);
         ScopedAutotuneOverride at_on(1);
         Scoped1PassOverride ov_on(1);
-        md::MetalHwTopo a9 = md::hw_topo();
-        a9.is_apple10 = false;
-        a9.gpu_gen = 16;
-        md::set_hw_topo_override_for_test(&a9);
         expect(!p::metal_a10_1pass_fuse_enabled(), "non-Apple10 topology must disable 1pass fuse");
-        md::set_hw_topo_override_for_test(nullptr);
     }
 
     // 5. All 10 dense_a10_1pass MSL kernels compile via archive-backed pipeline cache
