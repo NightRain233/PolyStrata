@@ -1,0 +1,178 @@
+// src/poly/mirror_swap_policy.hpp - Host-only policy for STRATA_POLY_MIRROR mode parsing,
+// opt-in persistent read-only host expert mirrors (STRATA_POLY_MIRROR=persistent),
+// low-prior resident pre-mirror budgeting, and spare-watermark retention guards.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::poly {
+
+enum class MirrorEnvMode : int {
+    kAuto = 0,        ///< unset / "" / unrecognized: default mirror + async retiring reclaim, persistent OFF
+    kOff = 1,         ///< "0" / "off" / "false" / "no": mirror disabled
+    kOn = 2,          ///< "1" / "on" / "true" / "yes": normal mirror explicitly enabled + async reclaim, persistent OFF
+    kPersistent = 3,  ///< "persistent": mirror explicitly enabled + opt-in persistent retention/pre-mirror (if RAM fits)
+};
+
+struct PersistentMirrorPolicyInput {
+    bool persistent_opt_in = false;        ///< true only when STRATA_POLY_MIRROR=persistent is explicitly requested
+    bool is_windows = false;
+    bool lock_experts = false;
+    size_t avail_bytes = 0;                ///< available host RAM (ram_available())
+    size_t base_mirror_bytes = 0;          ///< required cold + lent + base spares mirror bytes
+    size_t headroom_bytes = 0;             ///< conservative host RAM headroom floor
+    size_t avg_slot_bytes = 0;             ///< average expert slot stride across cached trade classes
+    size_t remaining_cached_experts = 0;   ///< initially-resident experts not already in want[]
+    bool is_sycl = false;                  ///< SYCL backend
+    bool is_uma = false;                   ///< integrated/unified-memory device (VRAM == system RAM)
+};
+
+struct PersistentMirrorPlan {
+    bool persistent_keep = false;
+    size_t pre_mirror_resident_count = 0;
+    size_t extra_spare_count = 0;
+};
+
+inline constexpr size_t kPersistentMirrorMinHeadroomBytes = size_t(6) << 30;  // 6 GiB
+inline constexpr size_t kPersistentMirrorMinSpareBytes = size_t(256) << 20;   // 256 MiB
+inline constexpr size_t kPersistentMirrorMaxPreMirror = 1024;
+inline constexpr size_t kPersistentMirrorMaxExtraSpares = 256;
+inline constexpr size_t kPersistentMirrorPreBudgetPct = 60;
+inline constexpr size_t kPersistentMirrorSpareBudgetPct = 20;
+
+namespace detail {
+
+inline constexpr char mirror_policy_ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+inline bool mirror_policy_ieq(const char* s, const char* lower_lit) noexcept {
+    if (!s || !lower_lit) return false;
+    while (*s != '\0' && *lower_lit != '\0') {
+        if (mirror_policy_ascii_lower(*s) != *lower_lit) return false;
+        ++s;
+        ++lower_lit;
+    }
+    return *s == '\0' && *lower_lit == '\0';
+}
+
+/// Overflow-safe `bytes * pct / 100`.
+inline constexpr size_t mirror_policy_percent_bytes(size_t bytes, size_t pct) noexcept {
+    return (bytes / 100u) * pct + ((bytes % 100u) * pct) / 100u;
+}
+
+}  // namespace detail
+
+/// Parse STRATA_POLY_MIRROR into its mode:
+/// - nullptr / "" / unrecognized -> kAuto (normal mirror per OS/tier + async retiring reclaim, persistent OFF)
+/// - "0" / "off" / "false" / "no" (case-insensitive) -> kOff (mirror disabled)
+/// - "1" / "on" / "true" / "yes" (case-insensitive) -> kOn (normal mirror explicitly enabled, persistent OFF)
+/// - "persistent" (case-insensitive) -> kPersistent (mirror explicitly enabled + opt-in persistent mode)
+inline MirrorEnvMode parse_mirror_env(const char* raw) noexcept {
+    if (!raw || *raw == '\0') return MirrorEnvMode::kAuto;
+    if (detail::mirror_policy_ieq(raw, "0") || detail::mirror_policy_ieq(raw, "off") ||
+        detail::mirror_policy_ieq(raw, "false") || detail::mirror_policy_ieq(raw, "no")) {
+        return MirrorEnvMode::kOff;
+    }
+    if (detail::mirror_policy_ieq(raw, "1") || detail::mirror_policy_ieq(raw, "on") ||
+        detail::mirror_policy_ieq(raw, "true") || detail::mirror_policy_ieq(raw, "yes")) {
+        return MirrorEnvMode::kOn;
+    }
+    if (detail::mirror_policy_ieq(raw, "persistent")) {
+        return MirrorEnvMode::kPersistent;
+    }
+    return MirrorEnvMode::kAuto;
+}
+
+inline constexpr bool mirror_env_explicit_on(MirrorEnvMode mode) noexcept {
+    return mode == MirrorEnvMode::kOn || mode == MirrorEnvMode::kPersistent;
+}
+
+inline constexpr bool mirror_env_wants_persistent(MirrorEnvMode mode) noexcept {
+    return mode == MirrorEnvMode::kPersistent;
+}
+
+/// Watermark guard for opt-in persistent read-only host mirror retention:
+/// Keep an expert's pinned mirror attached after promotion ONLY while its trade class retains at least
+/// `base_spares` spare slots (including in-flight retiring / pending-return spares). When evictions
+/// draw spares below `base_spares`, callers return the promoted expert's mirror so `mirror_spare_[c]`
+/// can never permanently exhaust.
+inline constexpr bool should_keep_persistent_mirror_for_trade(bool persistent_keep, size_t spares_available,
+                                                              size_t base_spares) noexcept {
+    return persistent_keep && base_spares > 0 && spares_available >= base_spares;
+}
+
+/// Compute the opt-in persistent read-only host mirror plan during Engine::build_mirror().
+///
+/// Default (persistent_opt_in == false): always returns disabled ({false, 0, 0}) with 0 extra host RAM
+/// and 0 extra startup latency; non-blocking retiring mirror reclaim handles swap retirement cleanly.
+///
+/// When explicitly opted in via STRATA_POLY_MIRROR=persistent (persistent_opt_in == true) and spare host
+/// RAM above `base_mirror_bytes + headroom_bytes` is at least 256 MiB:
+/// - Promoted experts retain their read-only pinned host mirror while their trade class stays at or
+///   above its baseline spare watermark, eliminating redundant D2H copies on subsequent evictions.
+/// - Up to 1,024 lowest-prior initially-resident experts are pre-mirrored at load time (capped by
+///   60% of spare RAM above headroom_bytes) so first-time evictions also skip D2H.
+/// - Up to 256 extra persistent spares are allocated (capped by 20% of remaining spare RAM) so
+///   evictions beyond the pre-mirrored set perform at most one D2H copy.
+inline PersistentMirrorPlan compute_persistent_mirror_plan(const PersistentMirrorPolicyInput& in) noexcept {
+    (void) in.is_windows;
+    (void) in.lock_experts;
+    (void) in.is_sycl;
+    (void) in.is_uma;
+    if (!in.persistent_opt_in) return {};
+    if (in.avg_slot_bytes == 0) return {};
+    if (in.avail_bytes <= in.base_mirror_bytes) return {};
+    const size_t after_base = in.avail_bytes - in.base_mirror_bytes;
+    if (after_base <= in.headroom_bytes) return {};
+    const size_t spare_ram = after_base - in.headroom_bytes;
+    if (spare_ram < kPersistentMirrorMinSpareBytes) return {};
+
+    PersistentMirrorPlan plan{};
+    plan.persistent_keep = true;
+    if (in.remaining_cached_experts == 0) return plan;
+
+    const size_t pre_budget = detail::mirror_policy_percent_bytes(spare_ram, kPersistentMirrorPreBudgetPct);
+    const size_t max_pre_by_ram = pre_budget / in.avg_slot_bytes;
+    const size_t want_pre = std::min(in.remaining_cached_experts, kPersistentMirrorMaxPreMirror);
+    plan.pre_mirror_resident_count = std::min(want_pre, max_pre_by_ram);
+
+    const size_t pre_used_bytes = plan.pre_mirror_resident_count * in.avg_slot_bytes;
+    const size_t rem_spare_ram = spare_ram > pre_used_bytes ? (spare_ram - pre_used_bytes) : 0;
+    const size_t rem_cached = in.remaining_cached_experts - plan.pre_mirror_resident_count;
+    if (rem_cached > 0 && rem_spare_ram > 0) {
+        const size_t spare_budget =
+            detail::mirror_policy_percent_bytes(rem_spare_ram, kPersistentMirrorSpareBudgetPct);
+        const size_t max_spares_by_ram = spare_budget / in.avg_slot_bytes;
+        const size_t want_spares = std::min(rem_cached, kPersistentMirrorMaxExtraSpares);
+        plan.extra_spare_count = std::min(want_spares, max_spares_by_ram);
+    }
+    if (in.remaining_cached_experts > 0 && plan.pre_mirror_resident_count == 0 && plan.extra_spare_count == 0) {
+        return {};
+    }
+    return plan;
+}
+
+inline PersistentMirrorPlan compute_persistent_mirror_plan(bool persistent_opt_in, bool is_windows, bool lock_experts,
+                                                           size_t avail_bytes, size_t base_mirror_bytes,
+                                                           size_t headroom_bytes, size_t avg_slot_bytes,
+                                                           size_t remaining_cached_experts,
+                                                           bool is_sycl = false,
+                                                           bool is_uma = false) noexcept {
+    PersistentMirrorPolicyInput in{};
+    in.persistent_opt_in = persistent_opt_in;
+    in.is_windows = is_windows;
+    in.lock_experts = lock_experts;
+    in.avail_bytes = avail_bytes;
+    in.base_mirror_bytes = base_mirror_bytes;
+    in.headroom_bytes = headroom_bytes;
+    in.avg_slot_bytes = avg_slot_bytes;
+    in.remaining_cached_experts = remaining_cached_experts;
+    in.is_sycl = is_sycl;
+    in.is_uma = is_uma;
+    return compute_persistent_mirror_plan(in);
+}
+
+}  // namespace strata::poly

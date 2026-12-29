@@ -55449,7 +55449,7 @@
    "last_date": "2026-12-10",
    "status": "default",
    "owner": "poly",
-   "note": "[reviewed] the host mirror of the experts outside VRAM that the card reads (CUDA, unified addressing), on where it applies unless =0; on Windows off unless =1 or --lock-experts; auto-set to 0 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE (engine/src/poly/engine.cpp:5100)",
+   "note": "[reviewed] the host mirror of the experts outside VRAM that the card reads (CUDA, unified addressing), on where it applies unless =0/off/false/no; on Windows off unless =1/on/true/yes/persistent or --lock-experts; auto-set to 0 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE (engine/src/poly/engine.cpp:5100). Default uses non-blocking event-guarded retiring reclaim (0 extra host RAM). Opt-in =persistent keeps read-only pinned mirrors attached across swaps above the baseline spare watermark and pre-mirrors up to 1,024 lowest-prior resident experts (+ up to 256 extra spares) when host RAM headroom fits (>= 6 GiB free + 256 MiB spare).",
    "retire_after": "",
    "retired_in": ""
   },

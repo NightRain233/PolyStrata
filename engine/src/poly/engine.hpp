@@ -30,6 +30,7 @@
 #include "host_res_alloc.hpp"
 #include "kv_cold_layout.hpp"
 #include "metal_balanced_budget.hpp"
+#include "mirror_swap_policy.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "metal_fast_load.hpp"
@@ -2910,7 +2911,14 @@ protected:
     /// back from the card: given back, the copies held every 4,833-token read of Qwen3.6 UD-Q3_K_M on a 4090 2-3%
     /// under the default's.
     bool refills_mirror() const { return opt_.lock_experts; }
-    void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again
+    void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again (sync)
+    void mirror_give_async(int il, int e);    ///< non-blocking event-guarded mirror retirement into mirror_retiring_
+    void reclaim_retiring_mirrors(int block_for_trade = -1);  ///< poll/reclaim retiring mirrors to mirror_spare_
+    void drain_retiring_mirrors() noexcept;   ///< wait on all retiring mirrors before mirror_blocks_ teardown/rebuild
+    size_t count_retiring_for_trade(int c) const noexcept;
+    bool should_keep_mirror_persistent(int c, size_t pending_returns = 0) const noexcept;
+    void* acquire_retire_event();
+    void release_retire_event(void*& ev) noexcept;
     void mirror_keep(int il, int e, const uint8_t* vram);   ///< the expert leaves the card: its slot copied back
     GatherPiece* gather_slot();
     void vram_ahead(int j, int n, size_t part);
@@ -3482,11 +3490,25 @@ protected:
     double node_share_ = 0;
     std::thread mapper_;                  ///< reads the experts' pages once after load, so they are mapped
     std::atomic<bool> mapper_done_{true}; ///< false while mapper_ is running; trim() defers trim_dropped_slot_ latch until true
+    struct RetiringMirror {
+        int trade = -1;
+        uint8_t* ptr = nullptr;
+        void* ev_st = nullptr;
+        void* ev_up = nullptr;
+        void* ev_swap = nullptr;
+        bool wait_st = false;
+        bool wait_up = false;
+        bool wait_swap = false;
+    };
     std::vector<MirrorPiece> mirror_blocks_;        ///< the mirror's pinned memory
     std::vector<uint8_t*> mirror_of_;               ///< per (layer, expert): its slot in the mirror, or null
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
     std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
     bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
+    std::vector<RetiringMirror> mirror_retiring_;   ///< retired mirror slots awaiting stream events before reuse
+    std::vector<void*> mirror_retire_ev_pool_;      ///< reusable cudaEvent_t pool (cudaEventDisableTiming)
+    std::vector<size_t> mirror_base_spares_;        ///< per trade class: baseline spare watermark before persistent extras
+    bool mirror_persistent_keep_ = false;           ///< read-only pinned mirrors stay attached across swaps above watermark
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     BulkPinMirror bulk_pin_;                        ///< opt-in immutable contiguous-plane bulk pinned mirror
     std::vector<BulkPinDmaRun> bulk_pin_gu_runs_;   ///< reusable coalesced [gu] DMA runs for stage()

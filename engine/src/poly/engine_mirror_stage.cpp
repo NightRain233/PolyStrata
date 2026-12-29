@@ -3,6 +3,7 @@
 #include "engine_internal.hpp"
 #include "cold_lut_cache.hpp"
 #include "cuda_hw_topo.hpp"
+#include "mirror_swap_policy.hpp"
 #include "poly_env.hpp"
 #include "runtime.hpp"
 #include "stage_lend_decode.hpp"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -853,6 +855,8 @@ bool Engine::attach_cold_lut(int il, int e, CpuExpert& ce) {
 // with no spare left is copied into the mirror too, by lock_loop()'s thread, so it comes to stay in RAM as well.
 // Where there is no mirror, the mapping's pages are locked as before.
 void Engine::build_mirror() {
+    mirror_persistent_keep_ = false;
+    mirror_base_spares_.clear();
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     return;
 #else
@@ -1107,20 +1111,20 @@ void Engine::build_mirror() {
         return;
     }
 #endif
-    const char* asked = strata::poly::env::env_nonempty_str("STRATA_POLY_MIRROR");
-    const bool asked_set = (asked != nullptr);
+    const MirrorEnvMode mirror_mode = parse_mirror_env(strata::poly::env::env_nonempty_str("STRATA_POLY_MIRROR"));
+    const bool mirror_explicit_on = mirror_env_explicit_on(mirror_mode);
     const bool mirror_off =
-        (asked_set && asked[0] == '0')
+        (mirror_mode == MirrorEnvMode::kOff)
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-        || (!asked_set && cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
+        || (mirror_mode == MirrorEnvMode::kAuto && cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
 #endif
         ;
     int unified = 0;   // the card reads host memory at the host's addresses (the gather)
     cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
     if (mirror_off || !unified || opt_.ram_experts_mib != -1 || pool_ || !mmq_ || !stage_ ||
         all_cached() || split_ || n_trade_ < 1 ||
-        (cold_lut_active() && !(asked && asked[0] == '1') && (cold_lut_mapped_ || !opt_.lock_experts))) {
+        (cold_lut_active() && !mirror_explicit_on && (cold_lut_mapped_ || !opt_.lock_experts))) {
         if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
             std::fprintf(stderr, "strata-poly: --lock-experts: no pinned copy of the experts outside VRAM in this setup, "
                                  "so their pages in the model file are locked\n");
@@ -1130,7 +1134,7 @@ void Engine::build_mirror() {
     const bool win_direct = should_win_direct_mirror();
     // On Windows, auto-enable cache-less IOCP pinned mirror when host RAM headroom allows (>= expert_bytes + 2 GiB),
     // with STRATA_POLY_WIN_DIRECT=0 rolling back 100% to mapped files.
-    if (!(asked && asked[0] == '1') && !opt_.lock_experts && !win_direct) {
+    if (!mirror_explicit_on && !opt_.lock_experts && !win_direct) {
         std::fprintf(stderr, "strata-poly: the experts outside VRAM stay in the mapped files: no pinned copy of them on "
                              "Windows (STRATA_POLY_MIRROR=1 or STRATA_POLY_WIN_DIRECT=1 makes one)\n");
         return;
@@ -1168,30 +1172,38 @@ void Engine::build_mirror() {
     // 160 to 300 ms with the card idle (513 MB in the longest).  So those experts get a pinned copy now, as the ones
     // outside VRAM do, ranked as shrink_cache() ranks them; they keep it when they leave, with no copy from the card.
     // The RAM it takes is about the VRAM the prompt takes.  STRATA_POLY_MIRROR_LENT=0 leaves it out.
+    struct Low {
+        float recent;
+        int64_t prior;
+        int il, e;
+    };
+    std::vector<Low> low;
+    bool low_built = false;
+    const auto ensure_low = [&] {
+        if (low_built) return;
+        low_built = true;
+        low.reserve(cached_all);
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.trade < 0) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                if (!L.slot[(size_t) e]) continue;
+                const size_t i = (size_t) il * (size_t) n_expert_ + (size_t) e;
+                low.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e});
+            }
+        }
+        std::sort(low.begin(), low.end(), [](const Low& a, const Low& b) {
+            return a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior;
+        });
+    };
+    size_t low_used = 0;
     {
         const bool lent_on = strata::poly::env::env_flag_default("STRATA_POLY_MIRROR_LENT", true, strata::poly::env::BoolParse::NonZeroFirst);
         const size_t lent = lent_on
                                 ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) + (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
                                 : 0;
         if (lent > 0) {
-            struct Low {
-                float recent;
-                int64_t prior;
-                int il, e;
-            };
-            std::vector<Low> low;
-            for (int il = 0; il < (int) layers_.size(); ++il) {
-                const Layer& L = layers_[(size_t) il];
-                if (L.trade < 0) continue;
-                for (int e = 0; e < n_expert_; ++e) {
-                    if (!L.slot[(size_t) e]) continue;
-                    const size_t i = (size_t) il * (size_t) n_expert_ + (size_t) e;
-                    low.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e});
-                }
-            }
-            std::sort(low.begin(), low.end(), [](const Low& a, const Low& b) {
-                return a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior;
-            });
+            ensure_low();
             // the cut takes whole pieces of the arena, a little more than the bytes asked
             const size_t need = lent + lent / 4;
             size_t bytes = 0;
@@ -1200,6 +1212,7 @@ void Engine::build_mirror() {
                 const Layer& L = layers_[(size_t) x.il];
                 want[(size_t) L.trade].push_back({x.il, x.e});
                 ++added[(size_t) L.trade];
+                ++low_used;
                 bytes += L.slot_bytes;
             }
         }
@@ -1221,6 +1234,7 @@ void Engine::build_mirror() {
 #endif
     if (avail && total + kHeadroom > avail) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);
+        low_used = 0;
         count_total();
     }
     if (!avail || total + kHeadroom > avail) {
@@ -1229,6 +1243,100 @@ void Engine::build_mirror() {
                      (double) avail / (1 << 30), (double) total / (1 << 30),
                      opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
         return;
+    }
+    // Opt-in persistent read-only host mirror + low-prior resident pre-mirror (STRATA_POLY_MIRROR=persistent):
+    // Default OFF (0 extra host RAM, 0 extra load time; non-blocking retiring reclaim handles swap retirement).
+    // When explicitly requested via STRATA_POLY_MIRROR=persistent and spare host RAM fits above a conservative
+    // 6 GiB headroom floor, keep promoted experts' read-only mirrors attached (above the baseline spare watermark)
+    // and pre-mirror the lowest-prior resident experts once from the model files so evictions skip swap_st_ D2H.
+    const std::vector<size_t> base_spares = spares;
+    const size_t base_total = total;
+    std::vector<size_t> base_want_sizes((size_t) n_trade_, 0);
+    for (size_t c = 0; c < (size_t) n_trade_; ++c) base_want_sizes[c] = want[c].size();
+    const size_t kPersistHeadroom = std::max(kPersistentMirrorMinHeadroomBytes, (size_t) host_min_free_bytes_);
+    const bool persist_opt_in = mirror_env_wants_persistent(mirror_mode);
+#ifdef _WIN32
+    constexpr bool kPersistIsWindows = true;
+#else
+    constexpr bool kPersistIsWindows = false;
+#endif
+#ifdef STRATA_GPU_SYCL
+    constexpr bool kPersistIsSycl = true;
+#else
+    constexpr bool kPersistIsSycl = false;
+#endif
+    int integrated = 0;
+    if (persist_opt_in && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        integrated = 0;
+    }
+    const bool persist_is_uma = (integrated != 0);
+    size_t avg_slot_bytes = 0;
+    {
+        size_t cached_slot_bytes_sum = 0;
+        for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+            if (stride[c] > 0 && cached[c] > 0) cached_slot_bytes_sum += cached[c] * stride[c];
+        }
+        if (cached_all > 0 && cached_slot_bytes_sum > 0) {
+            avg_slot_bytes = cached_slot_bytes_sum / cached_all;
+        } else {
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) avg_slot_bytes = std::max(avg_slot_bytes, stride[c]);
+        }
+    }
+    const size_t remaining_cached = cached_all > low_used ? (cached_all - low_used) : 0;
+    PersistentMirrorPlan persist_plan = compute_persistent_mirror_plan(
+        persist_opt_in, kPersistIsWindows, opt_.lock_experts, avail, total, kPersistHeadroom, avg_slot_bytes,
+        remaining_cached, kPersistIsSycl, persist_is_uma);
+    size_t persist_pre_added = 0;
+    size_t persist_extra_spares = 0;
+    if (persist_plan.persistent_keep) {
+        const size_t persist_budget =
+            (avail > total && avail - total > kPersistHeadroom) ? (avail - total - kPersistHeadroom) : 0;
+        size_t persist_bytes = 0;
+        if (persist_plan.pre_mirror_resident_count > 0) {
+            ensure_low();
+            for (size_t idx = low_used;
+                 idx < low.size() && persist_pre_added < persist_plan.pre_mirror_resident_count; ++idx) {
+                const Low& x = low[idx];
+                const Layer& L = layers_[(size_t) x.il];
+                const size_t c = (size_t) L.trade;
+                if (!stride[c] || persist_bytes + stride[c] > persist_budget) break;
+                want[c].push_back({x.il, x.e});
+                persist_bytes += stride[c];
+                ++persist_pre_added;
+            }
+        }
+        if (persist_plan.extra_spare_count > 0 && cached_all > 0) {
+            size_t assigned = 0;
+            std::vector<size_t> class_extra((size_t) n_trade_, 0);
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+                if (!stride[c] || cached[c] == 0) continue;
+                const size_t share = (size_t) ((double) persist_plan.extra_spare_count *
+                                               ((double) cached[c] / (double) cached_all));
+                class_extra[c] = share;
+                assigned += share;
+            }
+            while (assigned < persist_plan.extra_spare_count) {
+                size_t best_c = (size_t) n_trade_;
+                for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+                    if (!stride[c] || cached[c] == 0) continue;
+                    if (best_c == (size_t) n_trade_ || cached[c] > cached[best_c]) best_c = c;
+                }
+                if (best_c == (size_t) n_trade_) break;
+                ++class_extra[best_c];
+                ++assigned;
+            }
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+                size_t give = class_extra[c];
+                while (give > 0 && persist_bytes + stride[c] <= persist_budget) {
+                    ++spares[c];
+                    persist_bytes += stride[c];
+                    ++persist_extra_spares;
+                    --give;
+                }
+            }
+        }
+        total += persist_bytes;
     }
     // the copies are read from the files (read_file()), through the file cache, or past it under a cgroup's limit:
     // through the mapping every page of them would be faulted in, and on Windows a fault reads a few pages at a
@@ -1267,14 +1375,6 @@ void Engine::build_mirror() {
     struct Piece {
         size_t c, first, n;   // class c's slots [first, first + n): its experts, then its spares
     };
-    std::vector<Piece> pieces;
-    for (size_t c = 0; c < want.size(); ++c) {
-        if (!stride[c]) continue;
-        const size_t all = want[c].size() + spares[c], per = std::max<size_t>(1, kPiece / stride[c]);
-        for (size_t i = 0; i < all; i += per) pieces.push_back({c, i, std::min(per, all - i)});
-    }
-    std::vector<MirrorPiece> got(pieces.size());
-    std::atomic<bool> failed{false};
     // Cache-less depth-32 direct I/O batch load:
     //   - Windows: active whenever STRATA_POLY_WIN_DIRECT != 0 (avoids standby cache double-charge + depth-32 NVMe).
     //   - Linux: active under cgroup memory limit (pool_uncached_) or explicit STRATA_POLY_WIN_DIRECT=1.
@@ -1283,148 +1383,173 @@ void Engine::build_mirror() {
 #else
     const bool use_direct_batch = win_direct_enabled() && (pool_uncached_ || win_direct_env_mode() == 1) && !views_.empty();
 #endif
+    std::vector<Piece> pieces;
+    std::vector<MirrorPiece> got;
     DirectReadStats dir_stats{};
     bool used_direct_io = false;
-    if (use_direct_batch) {
-        // Drop mapped cold-expert pages first so unbuffered reads never double-charge working set / standby cache.
-        for (const Layer& L : layers_)
-            if (L.moe_cache && !L.exp_owned_mem)
-                expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e]; }, drop_pages);
-        // 1) Allocate mirror blocks in parallel across workers.
-        workers_->run((int) pieces.size(), [&](int k) {
-            const Piece& p = pieces[(size_t) k];
-            MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
-            if (m.registered) m.base = host_alloc(m.bytes);
-            else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
-            if (!m.base) {
-                failed = true;
-                return;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        pieces.clear();
+        for (size_t c = 0; c < want.size(); ++c) {
+            if (!stride[c]) continue;
+            const size_t all = want[c].size() + spares[c], per = std::max<size_t>(1, kPiece / stride[c]);
+            for (size_t i = 0; i < all; i += per) pieces.push_back({c, i, std::min(per, all - i)});
+        }
+        got.assign(pieces.size(), MirrorPiece{});
+        std::atomic<bool> failed{false};
+        dir_stats = DirectReadStats{};
+        used_direct_io = false;
+        if (use_direct_batch) {
+            // Drop mapped cold-expert pages first so unbuffered reads never double-charge working set / standby cache.
+            for (const Layer& L : layers_)
+                if (L.moe_cache && !L.exp_owned_mem)
+                    expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e]; }, drop_pages);
+            // 1) Allocate mirror blocks in parallel across workers.
+            workers_->run((int) pieces.size(), [&](int k) {
+                const Piece& p = pieces[(size_t) k];
+                MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
+                if (m.registered) m.base = host_alloc(m.bytes);
+                else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
+                if (!m.base) {
+                    failed = true;
+                    return;
+                }
+                got[(size_t) k] = m;
+            });
+            if (!failed.load()) {
+                // 2) Group all cold-expert spans by shard file and sort by offset for sequential depth-32 NVMe I/O.
+                struct SpanItem {
+                    DirectReadSpan span;
+                    const uint8_t* src;
+                };
+                std::vector<std::vector<SpanItem>> per_file(views_.size());
+                std::vector<std::pair<uint8_t*, std::pair<const uint8_t*, size_t>>> unmapped_copies;
+                for (size_t k = 0; k < pieces.size(); ++k) {
+                    const Piece& p = pieces[k];
+                    for (size_t i = p.first; i < p.first + p.n && i < want[p.c].size(); ++i) {
+                        const Layer& L = layers_[(size_t) want[p.c][i].il];
+                        const size_t e = (size_t) want[p.c][i].e;
+                        uint8_t* to = got[k].base + (i - p.first) * stride[p.c];
+                        const std::pair<uint8_t*, const uint8_t*> parts[3] = {
+                            {to, L.exp_gate + e * L.gu_stride},
+                            {to + L.gu_bytes, L.exp_up + e * L.u_stride},
+                            {to + L.gu2(), L.exp_down + e * L.d_bytes},
+                        };
+                        const size_t lens[3] = {L.gu_bytes, L.u_bytes, L.d_bytes};
+                        for (int q = 0; q < 3; ++q) {
+                            if (lens[q] == 0) continue;
+                            size_t fv = views_.size();
+                            for (size_t fi = 0; fi < views_.size(); ++fi) {
+                                if (parts[q].second >= views_[fi].base &&
+                                    parts[q].second + lens[q] <= views_[fi].base + views_[fi].bytes) {
+                                    fv = fi;
+                                    break;
+                                }
+                            }
+                            if (fv < views_.size()) {
+                                per_file[fv].push_back({{(uint64_t) (parts[q].second - views_[fv].base), (uint64_t) lens[q],
+                                                         parts[q].first},
+                                                        parts[q].second});
+                            } else {
+                                unmapped_copies.push_back({parts[q].first, {parts[q].second, lens[q]}});
+                            }
+                        }
+                    }
+                }
+                for (size_t fi = 0; fi < views_.size(); ++fi) {
+                    auto& items = per_file[fi];
+                    if (items.empty()) continue;
+                    std::sort(items.begin(), items.end(),
+                              [](const SpanItem& a, const SpanItem& b) { return a.span.offset < b.span.offset; });
+                    std::vector<DirectReadSpan> spans;
+                    spans.reserve(items.size());
+                    for (const SpanItem& it : items) spans.push_back(it.span);
+                    DirectIoReader reader;
+                    std::string err;
+                    DirectReadStats st{};
+                    if (reader.open(views_[fi].path, err, /*workers=*/0, /*mapped_elsewhere=*/false,
+                                    DirectAccessHint::kSequential) &&
+                        reader.read_batch(spans.data(), spans.size(), err, &st)) {
+                        dir_stats.total_bytes += st.total_bytes;
+                        dir_stats.direct_bytes += st.direct_bytes;
+                        dir_stats.bounce_bytes += st.bounce_bytes;
+                        dir_stats.fallback_bytes += st.fallback_bytes;
+                        dir_stats.direct_pieces += st.direct_pieces;
+                        dir_stats.bounce_pieces += st.bounce_pieces;
+                        dir_stats.unbuffered = dir_stats.unbuffered || st.unbuffered;
+                        used_direct_io = true;
+                    } else {
+                        for (const SpanItem& it : items) unmapped_copies.push_back({it.span.dst, {it.src, (size_t) it.span.length}});
+                    }
+                }
+                if (!unmapped_copies.empty()) {
+                    workers_->run((int) unmapped_copies.size(), [&](int idx) {
+                        const auto& c = unmapped_copies[(size_t) idx];
+                        if (!read_file(c.first, c.second.first, c.second.second, true))
+                            std::memcpy(c.first, c.second.first, c.second.second);
+                    });
+                }
+                // 3) Pin all mirror pieces in parallel.
+                if (same != 0) {
+                    workers_->run((int) pieces.size(), [&](int k) {
+                        MirrorPiece& m = got[(size_t) k];
+                        if (!m.base) return;
+                        if (cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
+                            cudaSuccess) {
+                            cudaGetLastError();
+                            host_free(m.base);
+                            m.base = nullptr;
+                            failed = true;
+                        }
+                    });
+                }
             }
-            got[(size_t) k] = m;
-        });
-        if (!failed.load()) {
-            // 2) Group all cold-expert spans by shard file and sort by offset for sequential depth-32 NVMe I/O.
-            struct SpanItem {
-                DirectReadSpan span;
-                const uint8_t* src;
-            };
-            std::vector<std::vector<SpanItem>> per_file(views_.size());
-            std::vector<std::pair<uint8_t*, std::pair<const uint8_t*, size_t>>> unmapped_copies;
-            for (size_t k = 0; k < pieces.size(); ++k) {
-                const Piece& p = pieces[k];
+        } else {
+            workers_->run((int) pieces.size(), [&](int k) {
+                const Piece& p = pieces[(size_t) k];
+                MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
+                if (m.registered) m.base = host_alloc(m.bytes);
+                else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
+                if (!m.base) {
+                    failed = true;
+                    return;
+                }
                 for (size_t i = p.first; i < p.first + p.n && i < want[p.c].size(); ++i) {
                     const Layer& L = layers_[(size_t) want[p.c][i].il];
                     const size_t e = (size_t) want[p.c][i].e;
-                    uint8_t* to = got[k].base + (i - p.first) * stride[p.c];
-                    const std::pair<uint8_t*, const uint8_t*> parts[3] = {
-                        {to, L.exp_gate + e * L.gu_stride},
-                        {to + L.gu_bytes, L.exp_up + e * L.u_stride},
-                        {to + L.gu2(), L.exp_down + e * L.d_bytes},
+                    uint8_t* to = m.base + (i - p.first) * stride[p.c];
+                    const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                        if (!read_file(dst, src, n, true)) std::memcpy(dst, src, n);
                     };
-                    const size_t lens[3] = {L.gu_bytes, L.u_bytes, L.d_bytes};
-                    for (int q = 0; q < 3; ++q) {
-                        if (lens[q] == 0) continue;
-                        size_t fv = views_.size();
-                        for (size_t fi = 0; fi < views_.size(); ++fi) {
-                            if (parts[q].second >= views_[fi].base &&
-                                parts[q].second + lens[q] <= views_[fi].base + views_[fi].bytes) {
-                                fv = fi;
-                                break;
-                            }
-                        }
-                        if (fv < views_.size()) {
-                            per_file[fv].push_back({{(uint64_t) (parts[q].second - views_[fv].base), (uint64_t) lens[q],
-                                                     parts[q].first},
-                                                    parts[q].second});
-                        } else {
-                            unmapped_copies.push_back({parts[q].first, {parts[q].second, lens[q]}});
-                        }
-                    }
+                    get(to, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                    get(to + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                    get(to + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
                 }
-            }
-            for (size_t fi = 0; fi < views_.size(); ++fi) {
-                auto& items = per_file[fi];
-                if (items.empty()) continue;
-                std::sort(items.begin(), items.end(),
-                          [](const SpanItem& a, const SpanItem& b) { return a.span.offset < b.span.offset; });
-                std::vector<DirectReadSpan> spans;
-                spans.reserve(items.size());
-                for (const SpanItem& it : items) spans.push_back(it.span);
-                DirectIoReader reader;
-                std::string err;
-                DirectReadStats st{};
-                if (reader.open(views_[fi].path, err, /*workers=*/0, /*mapped_elsewhere=*/false,
-                                DirectAccessHint::kSequential) &&
-                    reader.read_batch(spans.data(), spans.size(), err, &st)) {
-                    dir_stats.total_bytes += st.total_bytes;
-                    dir_stats.direct_bytes += st.direct_bytes;
-                    dir_stats.bounce_bytes += st.bounce_bytes;
-                    dir_stats.fallback_bytes += st.fallback_bytes;
-                    dir_stats.direct_pieces += st.direct_pieces;
-                    dir_stats.bounce_pieces += st.bounce_pieces;
-                    dir_stats.unbuffered = dir_stats.unbuffered || st.unbuffered;
-                    used_direct_io = true;
-                } else {
-                    for (const SpanItem& it : items) unmapped_copies.push_back({it.span.dst, {it.src, (size_t) it.span.length}});
+                // portable: a worker has no card of its own (cudaSetDevice())
+                if (m.registered && cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
+                                        cudaSuccess) {
+                    cudaGetLastError();
+                    host_free(m.base);
+                    failed = true;
+                    return;
                 }
-            }
-            if (!unmapped_copies.empty()) {
-                workers_->run((int) unmapped_copies.size(), [&](int idx) {
-                    const auto& c = unmapped_copies[(size_t) idx];
-                    if (!read_file(c.first, c.second.first, c.second.second, true))
-                        std::memcpy(c.first, c.second.first, c.second.second);
-                });
-            }
-            // 3) Pin all mirror pieces in parallel.
-            if (same != 0) {
-                workers_->run((int) pieces.size(), [&](int k) {
-                    MirrorPiece& m = got[(size_t) k];
-                    if (!m.base) return;
-                    if (cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
-                        cudaSuccess) {
-                        cudaGetLastError();
-                        host_free(m.base);
-                        m.base = nullptr;
-                        failed = true;
-                    }
-                });
-            }
+                got[(size_t) k] = m;
+            });
         }
-    } else {
-        workers_->run((int) pieces.size(), [&](int k) {
-            const Piece& p = pieces[(size_t) k];
-            MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
-            if (m.registered) m.base = host_alloc(m.bytes);
-            else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
-            if (!m.base) {
-                failed = true;
-                return;
-            }
-            for (size_t i = p.first; i < p.first + p.n && i < want[p.c].size(); ++i) {
-                const Layer& L = layers_[(size_t) want[p.c][i].il];
-                const size_t e = (size_t) want[p.c][i].e;
-                uint8_t* to = m.base + (i - p.first) * stride[p.c];
-                const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
-                    if (!read_file(dst, src, n, true)) std::memcpy(dst, src, n);
-                };
-                get(to, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-                get(to + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-                get(to + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
-            }
-            // portable: a worker has no card of its own (cudaSetDevice())
-            if (m.registered && cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
-                                    cudaSuccess) {
-                cudaGetLastError();
-                host_free(m.base);
-                failed = true;
-                return;
-            }
-            got[(size_t) k] = m;
-        });
-    }
-    if (failed.load()) {
+        if (!failed.load()) break;
         cudaGetLastError();
         free_pieces(got);
+        if (attempt == 0 && persist_plan.persistent_keep && (persist_pre_added > 0 || persist_extra_spares > 0)) {
+            std::fprintf(stderr,
+                         "strata-poly: persistent mirror pinning failed; retrying base mirror without resident "
+                         "pre-mirror/extra spares\n");
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(base_want_sizes[c]);
+            spares = base_spares;
+            total = base_total;
+            persist_plan = PersistentMirrorPlan{};
+            persist_pre_added = 0;
+            persist_extra_spares = 0;
+            continue;
+        }
         std::fprintf(stderr, "strata-poly: no pinned copy of the experts outside VRAM: no memory for it%s\n",
                      opt_.lock_experts ? ", so --lock-experts locks their pages in the model file" : "");
         return;
@@ -1447,11 +1572,14 @@ void Engine::build_mirror() {
     // the mapping's pages of every routed expert leave the working set: the mirror has the ones outside VRAM
     for (const Layer& L : layers_)
         if (L.moe_cache && !L.exp_owned_mem) expert_bytes(L, 0, n_expert_, drop_pages);
+    drain_retiring_mirrors();
     mirror_blocks_ = std::move(got);
     mirror_of_ = std::move(table);
     mirror_spare_ = std::move(spare);
+    mirror_base_spares_ = base_spares;
     mirror_stride_ = std::move(stride);
     mirror_registered_ = same != 0;
+    mirror_persistent_keep_ = persist_plan.persistent_keep;
     win_direct_mirror_ = win_direct && used_direct_io;
     if (used_direct_io) {
         std::fprintf(stderr,
@@ -1463,6 +1591,10 @@ void Engine::build_mirror() {
     } else {
         std::fprintf(stderr, "strata-poly: the %zu experts outside VRAM in %.1f GiB of pinned memory in %.1f s\n", n,
                      (double) total / (1 << 30), ms_since(t0) / 1000.0);
+    }
+    if (mirror_persistent_keep_) {
+        std::fprintf(stderr, "strata-poly: persistent mirror: +%zu resident pre-mirrored, +%zu spares\n",
+                     persist_pre_added, persist_extra_spares);
     }
     if (opt_.lock_experts) {
         std::fprintf(stderr, "strata-poly: --lock-experts: copied the %zu experts outside VRAM into %.1f GiB of RAM and "
@@ -1724,6 +1856,211 @@ bool Engine::flush_win_deferred_picks(int n, const PolyCommitPath* path) {
         did_host_flush = true;
     }
     return did_gpu_flush || did_host_flush;
+}
+
+uint8_t* Engine::mirror_take(int il) {
+    const int c = layers_[(size_t) il].trade;
+    if (mirror_spare_.empty() || c < 0 || (size_t) c >= mirror_spare_.size()) return nullptr;
+#if !defined(STRATA_GPU_METAL)
+    if (mirror_spare_[(size_t) c].empty() && !mirror_retiring_.empty()) {
+        reclaim_retiring_mirrors(c);
+    }
+#endif
+    if (mirror_spare_[(size_t) c].empty()) return nullptr;
+    uint8_t* s = mirror_spare_[(size_t) c].back();
+    mirror_spare_[(size_t) c].pop_back();
+    return s;
+}
+
+size_t Engine::count_retiring_for_trade(int c) const noexcept {
+    if (c < 0) return 0;
+    size_t n = 0;
+    for (const RetiringMirror& r : mirror_retiring_) {
+        if (r.trade == c && r.ptr != nullptr) ++n;
+    }
+    return n;
+}
+
+bool Engine::should_keep_mirror_persistent(int c, size_t pending_returns) const noexcept {
+    if (!mirror_persistent_keep_ || c < 0) return false;
+    const size_t uc = (size_t) c;
+    if (uc >= mirror_spare_.size() || uc >= mirror_base_spares_.size()) return false;
+    const size_t spares_avail = mirror_spare_[uc].size() + count_retiring_for_trade(c) + pending_returns;
+    return should_keep_persistent_mirror_for_trade(mirror_persistent_keep_, spares_avail, mirror_base_spares_[uc]);
+}
+
+void* Engine::acquire_retire_event() {
+#if defined(STRATA_GPU_METAL)
+    return nullptr;
+#else
+    if (!mirror_retire_ev_pool_.empty()) {
+        void* ev = mirror_retire_ev_pool_.back();
+        mirror_retire_ev_pool_.pop_back();
+        return ev;
+    }
+    cudaEvent_t ev = nullptr;
+    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "the expert cache");
+    return ev;
+#endif
+}
+
+void Engine::release_retire_event(void*& ev) noexcept {
+    if (!ev) return;
+    void* const e = ev;
+    ev = nullptr;
+    try {
+        mirror_retire_ev_pool_.push_back(e);
+    } catch (...) {
+#if !defined(STRATA_GPU_METAL)
+        (void) cudaEventDestroy((cudaEvent_t) e);
+        (void) cudaGetLastError();
+#endif
+    }
+}
+
+void Engine::mirror_give_async(int il, int e) {
+#if defined(STRATA_GPU_METAL)
+    mirror_give(il, e);
+#else
+    // #1066: never query/record st_ events or recycle a pinned mirror buffer while st_ is capturing.
+    if (st_is_capturing()) return;
+    if (mirror_of_.empty()) return;
+    uint8_t*& m = mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+    const int c = layers_[(size_t) il].trade;
+    if (!m || c < 0) {
+        m = nullptr;
+        return;
+    }
+    uint8_t* const ptr = m;
+    m = nullptr;
+    RetiringMirror r{};
+    r.trade = c;
+    r.ptr = ptr;
+    const auto record_if_busy = [&](void* stream, void*& ev_out, bool& wait_out) {
+        if (!stream) return;
+        const cudaError_t q = cudaStreamQuery(cs(stream));
+        if (q == cudaSuccess) return;
+        if (q != cudaErrorNotReady) ck(q, "the expert cache");
+        void* ev = acquire_retire_event();
+        const cudaError_t rec = cudaEventRecord((cudaEvent_t) ev, cs(stream));
+        if (rec != cudaSuccess) {
+            release_retire_event(ev);
+            ck(rec, "the expert cache");
+        }
+        ev_out = ev;
+        wait_out = true;
+    };
+    try {
+        record_if_busy(st_, r.ev_st, r.wait_st);
+        record_if_busy(up_, r.ev_up, r.wait_up);
+        record_if_busy(swap_st_, r.ev_swap, r.wait_swap);
+        if (!r.wait_st && !r.wait_up && !r.wait_swap) {
+            if ((size_t) c < mirror_spare_.size()) mirror_spare_[(size_t) c].push_back(ptr);
+            return;
+        }
+        mirror_retiring_.push_back(r);
+    } catch (...) {
+        release_retire_event(r.ev_st);
+        release_retire_event(r.ev_up);
+        release_retire_event(r.ev_swap);
+        m = ptr;
+        throw;
+    }
+#endif
+}
+
+void Engine::reclaim_retiring_mirrors(int block_for_trade) {
+#if defined(STRATA_GPU_METAL)
+    (void) block_for_trade;
+#else
+    if (mirror_retiring_.empty()) return;
+    // #1066: never query or synchronize st_ events while st_ is actively capturing.
+    if (st_is_capturing()) return;
+    // Pass 1 (non-blocking): poll active events and return completed mirrors to mirror_spare_.
+    size_t write = 0;
+    for (size_t i = 0; i < mirror_retiring_.size(); ++i) {
+        RetiringMirror& r = mirror_retiring_[i];
+        const auto poll = [&](void*& ev, bool& wait) {
+            if (!wait) return;
+            const cudaError_t q = cudaEventQuery((cudaEvent_t) ev);
+            if (q == cudaSuccess) {
+                wait = false;
+                release_retire_event(ev);
+            } else if (q != cudaErrorNotReady) {
+                ck(q, "the expert cache");
+            }
+        };
+        poll(r.ev_st, r.wait_st);
+        poll(r.ev_up, r.wait_up);
+        poll(r.ev_swap, r.wait_swap);
+        if (!r.wait_st && !r.wait_up && !r.wait_swap) {
+            uint8_t* const ptr = r.ptr;
+            const int trade = r.trade;
+            r = RetiringMirror{};
+            if (ptr && trade >= 0 && (size_t) trade < mirror_spare_.size()) {
+                mirror_spare_[(size_t) trade].push_back(ptr);
+            }
+        } else {
+            if (write != i) {
+                mirror_retiring_[write] = r;
+                r = RetiringMirror{};
+            }
+            ++write;
+        }
+    }
+    mirror_retiring_.resize(write);
+
+    // Pass 2 (targeted blocking fallback): only if block_for_trade >= 0 and its spare stack is still empty.
+    if (block_for_trade < 0 || (size_t) block_for_trade >= mirror_spare_.size() ||
+        !mirror_spare_[(size_t) block_for_trade].empty()) {
+        return;
+    }
+    for (size_t i = 0; i < mirror_retiring_.size(); ++i) {
+        if (mirror_retiring_[i].trade != block_for_trade) continue;
+        RetiringMirror r = mirror_retiring_[i];
+        mirror_retiring_.erase(mirror_retiring_.begin() + (std::ptrdiff_t) i);
+        const auto sync_ev = [&](void*& ev, bool& wait) {
+            if (!wait) return;
+            const cudaError_t err = cudaEventSynchronize((cudaEvent_t) ev);
+            wait = false;
+            release_retire_event(ev);
+            if (err != cudaSuccess) ck(err, "the expert cache");
+        };
+        try {
+            sync_ev(r.ev_st, r.wait_st);
+            sync_ev(r.ev_up, r.wait_up);
+            sync_ev(r.ev_swap, r.wait_swap);
+        } catch (...) {
+            release_retire_event(r.ev_st);
+            release_retire_event(r.ev_up);
+            release_retire_event(r.ev_swap);
+            throw;
+        }
+        if (r.ptr) mirror_spare_[(size_t) block_for_trade].push_back(r.ptr);
+        return;
+    }
+#endif
+}
+
+void Engine::drain_retiring_mirrors() noexcept {
+#if !defined(STRATA_GPU_METAL)
+    for (RetiringMirror& r : mirror_retiring_) {
+        if (r.wait_st && r.ev_st) (void) cudaEventSynchronize((cudaEvent_t) r.ev_st);
+        if (r.wait_up && r.ev_up) (void) cudaEventSynchronize((cudaEvent_t) r.ev_up);
+        if (r.wait_swap && r.ev_swap) (void) cudaEventSynchronize((cudaEvent_t) r.ev_swap);
+        release_retire_event(r.ev_st);
+        release_retire_event(r.ev_up);
+        release_retire_event(r.ev_swap);
+        if (r.ptr && r.trade >= 0 && (size_t) r.trade < mirror_spare_.size()) {
+            try {
+                mirror_spare_[(size_t) r.trade].push_back(r.ptr);
+            } catch (...) {
+            }
+        }
+    }
+    mirror_retiring_.clear();
+    (void) cudaGetLastError();
+#endif
 }
 
 }  // namespace strata::poly
