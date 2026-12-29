@@ -7593,6 +7593,10 @@ bool q4_metal_qsa_score_v3_enabled() noexcept {
     return qsa_score_v3_enabled_impl();
 }
 
+bool q4_metal_qsa_score_v3_stream_enabled() noexcept {
+    return qsa_score_v3_enabled_impl() && metal_detail::metal_tier_defaults_now().qsa_score_v3_stream;
+}
+
 void set_qsa_score_v3_for_test(int mode) noexcept {
     g_qsa_score_v3_override.store(mode, std::memory_order_release);
 }

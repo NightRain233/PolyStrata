@@ -183,11 +183,13 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
     const int env_gr_i8_v2 = md::parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8_V2");
     const bool expect_master = is_a10 && ((env_master >= 0) ? (env_master != 0) : td.prefill_a10);
     const bool expect_gr = has_m4 && expect_master && (env_gr < 0 ? true : (env_gr != 0));
+    const bool expect_gr_f16 = has_m4 && (expect_master || td.prefill_gr_f16) && (env_gr < 0 ? true : (env_gr != 0));
     const bool expect_gr_i8 = expect_gr && ((env_gr_i8 >= 0) ? (env_gr_i8 != 0) : td.gr_prefill_i8);
     const bool expect_gr_i8_v2 = expect_gr_i8 && ((env_gr_i8_v2 >= 0) ? (env_gr_i8_v2 != 0) : td.gr_prefill_i8_v2);
 
     const size_t alloc_before = g::metal::current_allocated_bytes();
     expect(p::metal_prefill_a10_gr_enabled() == expect_gr, "startup metal_prefill_a10_gr_enabled() mismatch");
+    expect(p::metal_prefill_gr_f16_enabled() == expect_gr_f16, "startup metal_prefill_gr_f16_enabled() mismatch");
     expect(p::metal_gr_prefill_i8_enabled() == expect_gr_i8, "startup metal_gr_prefill_i8_enabled() mismatch");
     expect(p::metal_gr_prefill_i8_v2_enabled() == expect_gr_i8_v2, "startup metal_gr_prefill_i8_v2_enabled() mismatch");
     if (env_gr_i8 < 0) {
@@ -201,7 +203,10 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
     md::set_metal_autotune_override_for_test(0);
     if (env_gr_i8 < 0) expect(!md::gr_prefill_i8_flag_on(), "GR_PREFILL_I8 autotune=0 must roll back to OFF");
     if (env_gr_i8_v2 < 0) expect(!md::gr_prefill_i8_v2_flag_on(), "GR_PREFILL_I8_V2 autotune=0 must roll back to OFF");
-    if (env_master < 0) expect(!p::metal_prefill_a10_gr_enabled(), "PREFILL_A10_GR autotune=0 must roll back to OFF");
+    if (env_master < 0) {
+        expect(!p::metal_prefill_a10_gr_enabled(), "PREFILL_A10_GR autotune=0 must roll back to OFF");
+        expect(!p::metal_prefill_gr_f16_enabled(), "metal_prefill_gr_f16_enabled autotune=0 must roll back to OFF");
+    }
     md::set_metal_autotune_override_for_test(-1);
     p::warm_gr_mpp_i8_pipelines();
     const size_t alloc_after_warm = g::metal::current_allocated_bytes();
@@ -286,6 +291,76 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
     md::set_prefill_a10_for_test(-1);
     expect(p::metal_gr_prefill_i8_v2_enabled() == expect_gr_i8_v2, "override(-1) must restore GR_PREFILL_I8_V2 default");
 
+    // Synthetic hardware-tier policy matrix for metal_prefill_gr_f16_enabled() (strict apple9-m4-16g whitelist):
+    {
+        struct SynthPolicyGuard {
+            ~SynthPolicyGuard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_metal_force_m3_override_for_test(-1);
+                md::set_prefill_a10_for_test(-1);
+                p::metal_prefill_a10_gr_set_override(-1);
+                p::metal_gr_prefill_i8_set_override(-1);
+                p::metal_gr_prefill_i8_v2_set_override(-1);
+                g::metal::set_optimize(true);
+            }
+        } spg;
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m3_24g = make_topo(false, 15, 10, 24);
+        const md::MetalHwTopo m4_24g = make_topo(false, 16, 10, 24);
+        const md::MetalHwTopo a7_16g = make_topo(false, 13,  8, 16);
+        const md::MetalHwTopo a8_24g = make_topo(false, 14, 10, 24);
+
+        md::set_hw_topo_override_for_test(&m4_16g);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_prefill_a10_for_test(0, 0, false);
+        p::metal_prefill_a10_gr_set_override(1);
+        p::metal_gr_prefill_i8_set_override(-1);
+        p::metal_gr_prefill_i8_v2_set_override(-1);
+        expect(p::metal_prefill_gr_f16_enabled() == has_m4,
+               "apple9-m4-16g must enable metal_prefill_gr_f16_enabled() iff Metal4Mpp");
+        expect(!p::metal_prefill_a10_gr_enabled(),
+               "apple9-m4-16g must keep metal_prefill_a10_gr_enabled() false");
+        expect(!p::metal_gr_prefill_i8_enabled(),
+               "apple9-m4-16g must keep metal_gr_prefill_i8_enabled() false");
+        expect(!p::metal_gr_prefill_i8_v2_enabled(),
+               "apple9-m4-16g must keep metal_gr_prefill_i8_v2_enabled() false");
+
+        // Rollback gates on apple9-m4-16g: AUTOTUNE=0, PREFILL_A10_GR=0, FORCE_M3=1, optimize=false.
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_prefill_gr_f16_enabled(), "apple9-m4-16g AUTOTUNE=0 must disable metal_prefill_gr_f16_enabled()");
+        md::set_metal_autotune_override_for_test(1);
+
+        p::metal_prefill_a10_gr_set_override(0);
+        expect(!p::metal_prefill_gr_f16_enabled(), "PREFILL_A10_GR=0 must disable metal_prefill_gr_f16_enabled()");
+        p::metal_prefill_a10_gr_set_override(1);
+
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_prefill_gr_f16_enabled(), "FORCE_M3=1 must disable metal_prefill_gr_f16_enabled()");
+        md::set_metal_force_m3_override_for_test(-1);
+
+        g::metal::set_optimize(false);
+        expect(!p::metal_prefill_gr_f16_enabled(), "optimize=false must disable metal_prefill_gr_f16_enabled()");
+        g::metal::set_optimize(true);
+
+        // Non-whitelisted non-Apple10 tiers must remain strictly OFF.
+        for (const md::MetalHwTopo& non_m4 : {m3_24g, m4_24g, a7_16g, a8_24g}) {
+            md::set_hw_topo_override_for_test(&non_m4);
+            expect(!p::metal_prefill_gr_f16_enabled(),
+                   "non-apple9-m4-16g non-Apple10 tier must keep metal_prefill_gr_f16_enabled() false");
+            expect(!p::metal_prefill_a10_gr_enabled(),
+                   "non-Apple10 tier must keep metal_prefill_a10_gr_enabled() false");
+        }
+    }
+
     if (bad == 0) {
         std::printf("PASS policy & zero-VRAM gates (is_a10=%d, env_master=%d, env_gr=%d, env_gr_i8=%d, env_gr_i8_v2=%d, extra_vram=0 B)\n",
                     is_a10 ? 1 : 0, env_master, env_gr, env_gr_i8, env_gr_i8_v2);
@@ -293,7 +368,7 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
     return bad;
 }
 
-// 2) Compile-check & occupancy check all 18 gr_mpp_i8.metal pipelines (8 FP16 + 10 INT8; works on Apple9 & Apple10).
+// 2) Compile-check & occupancy check all 19 gr_mpp_i8.metal pipelines (9 FP16 + 10 INT8; works on Apple9 & Apple10).
 int test_compile_all_pipelines() {
     const auto& src = md::gr_mpp_i8_source();
     int bad = 0;
@@ -317,6 +392,24 @@ int test_compile_all_pipelines() {
             ++bad;
         } else {
             ++ok_cnt;
+        }
+    }
+    {
+        std::string err;
+        auto* pipe = g::metal::pipeline("poly_gr_mpp_i8", src.c_str(), "poly_gr_up_gate_mean_mpp_64x64_sg8_f16", err,
+                                        /*fast_math=*/true);
+        if (!pipe) {
+            std::printf("FAIL compile poly_gr_up_gate_mean_mpp_64x64_sg8_f16 (fast_math=true): %s\n", err.c_str());
+            ++bad;
+        } else {
+            const uint32_t mt = g::metal::max_threads(pipe);
+            std::printf("  %-42s: max_threads=%u\n", "poly_gr_up_gate_mean_mpp_64x64_sg8_f16", mt);
+            if (mt < 256u) {
+                std::printf("FAIL occupancy poly_gr_up_gate_mean_mpp_64x64_sg8_f16: max_threads=%u < 256\n", mt);
+                ++bad;
+            } else {
+                ++ok_cnt;
+            }
         }
     }
     std::printf("GR INT8 pipelines compile & occupancy (max_threads >= 256):\n");
@@ -373,7 +466,7 @@ int test_compile_all_pipelines() {
             }
         }
     }
-    const size_t total = std::size(kSafePipelines) + 1u + std::size(kI8SafePipelines) + 2u;
+    const size_t total = std::size(kSafePipelines) + 2u + std::size(kI8SafePipelines) + 2u;
     if (bad == 0) {
         std::printf("PASS compile-check: %zu/%zu gr_mpp_i8.metal pipelines compiled\n", ok_cnt, total);
     }
@@ -2001,6 +2094,221 @@ int test_q8_k8_parity(g::Stream s, bool is_a10) {
     return bad;
 }
 
+// 4e) Live GPU parity for 0-TGSM 64x64 SG=8 FP16 poly_gr_up_gate_mean_mpp_64x64_sg8_f16 (including non-multiple-of-64
+//     tail rows) and end-to-end metal_gr_mpp_up_gate_mean on synthetic apple9-m4-16g topology.
+int test_up_gate_mean_f16_64x64_parity(g::Stream s) {
+    int bad = 0;
+    int checks = 0;
+    constexpr int kHc = 4;
+    constexpr int kHcLr = 256;
+    std::mt19937 rng(646408u);
+
+    // Part A: Raw 64x64 SG=8 FP16 kernel vs independent FP64 CPU reference on exact-sized buffers.
+    for (int n_embd : {64, 256, 2048}) {
+        const size_t w_n = size_t(kHc) * size_t(n_embd) * size_t(kHcLr);
+        auto w_f = rand_vec(w_n, rng, 0.12f);
+        std::vector<uint16_t> w_h(w_n);
+        std::vector<float> w_q(w_n);
+        for (size_t i = 0; i < w_n; ++i) {
+            w_h[i] = ggml_fp32_to_fp16(w_f[i]);
+            w_q[i] = ggml_fp16_to_fp32(w_h[i]);
+        }
+        Buffer d_w(w_n * sizeof(uint16_t));
+        d_w.put(w_h.data(), w_n * sizeof(uint16_t));
+
+        for (int rows : {32, 63, 64, 65, 127, 256}) {
+            const size_t lo_n = size_t(rows) * size_t(kHcLr);
+            const size_t xn_n = size_t(rows) * size_t(kHc) * size_t(n_embd);
+            const size_t out_n = size_t(rows) * size_t(n_embd);
+            auto lo_f = rand_vec(lo_n, rng, 1.2f);
+            auto xn_f = rand_vec(xn_n, rng, 1.5f);
+            std::vector<uint16_t> lo_h(lo_n), xn_h(xn_n);
+            std::vector<float> lo_q(lo_n), xn_q(xn_n);
+            for (size_t i = 0; i < lo_n; ++i) {
+                lo_h[i] = ggml_fp32_to_fp16(lo_f[i]);
+                lo_q[i] = ggml_fp16_to_fp32(lo_h[i]);
+            }
+            for (size_t i = 0; i < xn_n; ++i) {
+                xn_h[i] = ggml_fp32_to_fp16(xn_f[i]);
+                xn_q[i] = ggml_fp16_to_fp32(xn_h[i]);
+            }
+
+            Buffer d_lo(lo_n * sizeof(uint16_t));
+            Buffer d_xn(xn_n * sizeof(uint16_t));
+            Buffer d_out(out_n * sizeof(float));
+            d_lo.put(lo_h.data(), lo_n * sizeof(uint16_t));
+            d_xn.put(xn_h.data(), xn_n * sizeof(uint16_t));
+            ck(g::memset_async(d_out.ptr, 0xFF, out_n * sizeof(float), s));
+
+            md::gr_mpp_up_gate_mean_f16_64x64_raw(d_lo.ptr, d_w.ptr, d_xn.ptr, d_out.as(),
+                                                  n_embd, kHcLr, rows, s);
+            ck(g::stream_synchronize(s));
+            auto got = d_out.read(out_n);
+
+            size_t full_nonfin = 0;
+            for (float v : got) if (!std::isfinite(v)) ++full_nonfin;
+
+            std::vector<int> srows;
+            if (n_embd <= 256) {
+                srows.resize(size_t(rows));
+                for (int t = 0; t < rows; ++t) srows[size_t(t)] = t;
+            } else {
+                for (int t : {0, 1, 31, 32, 62, 63, 64, rows / 2, rows - 2, rows - 1}) {
+                    if (t >= 0 && t < rows && std::find(srows.begin(), srows.end(), t) == srows.end()) {
+                        srows.push_back(t);
+                    }
+                }
+            }
+            std::vector<float> ref(srows.size() * size_t(n_embd));
+            std::vector<float> sub(srows.size() * size_t(n_embd));
+            for (size_t ri = 0; ri < srows.size(); ++ri) {
+                const int t = srows[ri];
+                const float* lo_r = lo_q.data() + size_t(t) * size_t(kHcLr);
+                for (int d = 0; d < n_embd; ++d) {
+                    double acc = 0.0;
+                    for (int c = 0; c < kHc; ++c) {
+                        const float* wu = w_q.data() + (size_t(c) * size_t(n_embd) + size_t(d)) * size_t(kHcLr);
+                        double gv = 0.0;
+                        for (int k = 0; k < kHcLr; ++k) gv += double(lo_r[k]) * double(wu[k]);
+                        const double xv = double(xn_q[(size_t(t) * 4u + size_t(c)) * size_t(n_embd) + size_t(d)]);
+                        acc += xv * sig64(std::clamp(gv, -80.0, 80.0));
+                    }
+                    ref[ri * size_t(n_embd) + size_t(d)] = float(0.25 * acc);
+                    sub[ri * size_t(n_embd) + size_t(d)] = got[size_t(t) * size_t(n_embd) + size_t(d)];
+                }
+            }
+            const auto e = eval_err(sub, ref);
+            const bool ok = (full_nonfin == 0) && e.finite && e.max_abs < 1e-3f && e.cos >= 0.999999;
+            if (!ok) {
+                std::printf("FAIL gr_f16_64x64_raw r=%d ne=%d | nonfin=%zu max=%.3e rel=%.3e cos=%.8f\n",
+                            rows, n_embd, full_nonfin, e.max_abs, e.rel_err, e.cos);
+                ++bad;
+            }
+            ++checks;
+        }
+    }
+
+    // Part B: Full metal_gr_mpp_up_gate_mean under synthetic apple9-m4-16g topology (dispatches 64x64 SG=8 FP16,
+    //         keeping metal_prefill_a10_gr_enabled() == false, metal_gr_prefill_i8_enabled() == false, 0 B extra VRAM).
+    {
+        struct Apple9Guard {
+            ~Apple9Guard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_prefill_a10_for_test(-1);
+                p::metal_prefill_a10_gr_set_override(-1);
+                p::metal_gr_prefill_i8_set_override(-1);
+            }
+        } a9g;
+        md::MetalHwTopo m4_16g{};
+        m4_16g.is_apple10 = false;
+        m4_16g.gpu_gen = 16;
+        m4_16g.gpu_cores = 10;
+        m4_16g.host_ram_bytes = uint64_t(16) << 30;
+        md::set_hw_topo_override_for_test(&m4_16g);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_prefill_a10_for_test(0, 0, false);
+        p::metal_prefill_a10_gr_set_override(1);
+        p::metal_gr_prefill_i8_set_override(-1);
+
+        if (p::metal_prefill_a10_gr_enabled() || p::metal_gr_prefill_i8_enabled() ||
+            !p::metal_prefill_gr_f16_enabled()) {
+            std::printf("FAIL gr_f16_64x64 apple9-m4-16g policy mismatch (a10_gr=%d i8=%d gr_f16=%d)\n",
+                        int(p::metal_prefill_a10_gr_enabled()), int(p::metal_gr_prefill_i8_enabled()),
+                        int(p::metal_prefill_gr_f16_enabled()));
+            ++bad;
+        }
+
+        const int n_embd = 2048;
+        const int hc_dim = kHc * n_embd;
+        const float eps = 1e-6f;
+        auto wn_h = rand_vec(size_t(hc_dim), rng, 0.25f);
+        for (float& v : wn_h) v += 1.0f;
+        auto w_up = make_q8_weight(kHcLr, hc_dim, rng, 0.10f);
+        Buffer d_wn(wn_h), d_wup(w_up.raw.size());
+        d_wup.put(w_up.raw.data(), w_up.raw.size());
+
+        for (int rows : {128, 129, 256, 257}) {
+            const bool has_split = ((rows & 1) == 0);
+            auto r_h = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.2f);
+            auto lo_in_h = rand_vec(size_t(rows) * size_t(has_split ? (kHcLr + kHc) : kHcLr), rng, 2.0f);
+            Buffer d_r(r_h), d_lo_in(lo_in_h);
+            Buffer d_mq(size_t(rows) * size_t(hc_dim) * sizeof(uint16_t));
+            Buffer d_inv(size_t(rows) * size_t(kHc) * sizeof(float));
+            Buffer d_lo_sc(size_t(rows) * size_t(kHcLr + kHc) * sizeof(float));
+            Buffer d_gate(size_t(rows) * size_t(hc_dim) * sizeof(float));
+            Buffer d_mix(size_t(rows) * size_t(n_embd) * sizeof(float));
+            Buffer d_inj(size_t(rows) * size_t(kHc) * sizeof(float));
+
+            p::q4_gr_norm_half(d_r.as(), d_wn.as(), nullptr, d_mq.ptr, n_embd, kHc, rows, eps, s, d_inv.as());
+            ck(g::stream_synchronize(s));
+            auto mq_before = d_mq.read<uint16_t>(size_t(rows) * size_t(hc_dim));
+            auto inv_host = d_inv.read(size_t(rows) * size_t(kHc));
+
+            ck(g::memset_async(d_mix.ptr, 0xFF, size_t(rows) * size_t(n_embd) * sizeof(float), s));
+            const size_t alloc_before = g::metal::current_allocated_bytes();
+            const bool ran = p::metal_gr_mpp_up_gate_mean(
+                has_split, d_lo_in.as(), d_lo_sc.ptr, has_split ? d_inj.as() : nullptr,
+                d_wup.ptr, d_gate.ptr, d_mq.ptr, d_mix.as(), n_embd, kHc, kHcLr, rows, s);
+            const size_t alloc_after = g::metal::current_allocated_bytes();
+            ck(g::stream_synchronize(s));
+
+            if (!ran || alloc_after != alloc_before ||
+                d_mq.read<uint16_t>(size_t(rows) * size_t(hc_dim)) != mq_before) {
+                std::printf("FAIL gr_f16_64x64 apple9 full r=%d split=%d: ran=%d alloc_delta=%zd\n",
+                            rows, int(has_split), int(ran),
+                            static_cast<ptrdiff_t>(alloc_after) - static_cast<ptrdiff_t>(alloc_before));
+                ++bad;
+                ++checks;
+                continue;
+            }
+            auto mix_got = d_mix.read(size_t(rows) * size_t(n_embd));
+            std::vector<int> srows;
+            for (int t : {0, 1, 63, 64, 127, rows - 2, rows - 1}) {
+                if (t >= 0 && t < rows && std::find(srows.begin(), srows.end(), t) == srows.end()) {
+                    srows.push_back(t);
+                }
+            }
+            std::vector<float> cpu_ref(srows.size() * size_t(n_embd));
+            std::vector<float> sub_got(srows.size() * size_t(n_embd));
+            std::vector<double> lo_row(static_cast<size_t>(kHcLr));
+            for (size_t ri = 0; ri < srows.size(); ++ri) {
+                const int t = srows[ri];
+                const size_t lo_stride = size_t(has_split ? (kHcLr + kHc) : kHcLr);
+                for (int k = 0; k < kHcLr; ++k) {
+                    const double v = double(lo_in_h[size_t(t) * lo_stride + size_t(k)]) * 0.25;
+                    lo_row[size_t(k)] = v * sig64(v);
+                }
+                for (int d = 0; d < n_embd; ++d) {
+                    double acc = 0.0;
+                    for (int c = 0; c < kHc; ++c) {
+                        const size_t x_off = (size_t(t) * 4u + size_t(c)) * size_t(n_embd) + size_t(d);
+                        const double xn_v = double(r_h[x_off]) * double(inv_host[size_t(t) * 4u + size_t(c)]) *
+                                            double(wn_h[size_t(c) * size_t(n_embd) + size_t(d)]);
+                        const float* wu = w_up.fp32.data() + (size_t(c) * size_t(n_embd) + size_t(d)) * size_t(kHcLr);
+                        double gv = 0.0;
+                        for (int k = 0; k < kHcLr; ++k) gv += double(wu[k]) * lo_row[size_t(k)];
+                        acc += xn_v * sig64(gv);
+                    }
+                    cpu_ref[ri * size_t(n_embd) + size_t(d)] = float(0.25 * acc);
+                    sub_got[ri * size_t(n_embd) + size_t(d)] = mix_got[size_t(t) * size_t(n_embd) + size_t(d)];
+                }
+            }
+            const auto e = eval_err(sub_got, cpu_ref);
+            const bool ok = e.finite && e.rel_err < 2e-3f && e.cos >= 0.99999;
+            std::printf("%s gr_f16_64x64 apple9 full r=%3d split=%d | max=%.3e rel=%.3e cos=%.8f\n",
+                        ok ? "PASS" : "FAIL", rows, int(has_split), e.max_abs, e.rel_err, e.cos);
+            if (!ok) ++bad;
+            ++checks;
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS gr_mpp_up_gate_mean_f16_64x64_sg8 parity: %d/%d cases passed\n", checks, checks);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2024,6 +2332,7 @@ int main() {
     bad += test_norm_half_4s_i8_and_xcache(s, is_a10);
     bad += test_step_a_b_parity(s);
     bad += test_up_gate_mean_mpp_parity(s, is_a10);
+    bad += test_up_gate_mean_f16_64x64_parity(s);
     bad += test_up_gate_mean_i8_parity(s, is_a10);
     bad += test_up_gate_mean_i8_v2_parity(s, is_a10);
     bad += test_q8_k8_parity(s, is_a10);

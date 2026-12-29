@@ -414,6 +414,7 @@ int test_force_m3_full_fallback_guards(bool has_m4) {
         expect_false(md::df2_ctx_mpp_enabled(), "df2_ctx_mpp_enabled");
         expect_false(p::metal_prefill_a10_gdn_enabled(), "metal_prefill_a10_gdn_enabled");
         expect_false(p::metal_prefill_a10_gr_enabled(), "metal_prefill_a10_gr_enabled");
+        expect_false(p::metal_prefill_gr_f16_enabled(), "metal_prefill_gr_f16_enabled");
         expect_false(p::metal_moe_mpp_a10_enabled(), "metal_moe_mpp_a10_enabled");
         expect_false(p::metal_dense_a10_b32_enabled(), "metal_dense_a10_b32_enabled");
         expect_false(p::metal_gr_a10_b32_enabled(), "metal_gr_a10_b32_enabled");
