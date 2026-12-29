@@ -42,6 +42,8 @@ inline int64_t align_cache_every_for_max_rows(int64_t every, int64_t max_rows, b
 }
 
 struct PrefillSliceConfig {
+    static constexpr int64_t kUlCtxThreshold = 65536;  // 64K context threshold for ul_min_chunk floor
+
     bool enabled = false;                   // STRATA_POLY_MIXED_BATCH=1 (default 0: opt-in)
     double target_slice_ms = 20.0;          // STRATA_POLY_PREFILL_SLICE_MS (target max prefill slice while decoding)
     int64_t min_chunk = 64;                 // STRATA_POLY_PREFILL_MIN_CHUNK (multiple of 64, [64, 512])
@@ -52,9 +54,11 @@ struct PrefillSliceConfig {
     double decode_gap_ms = 0.0;             // STRATA_POLY_PREFILL_DECODE_GAP_MS (0=off; >0 clamped [20, 10000])
     int64_t partial_writing_chunk = 0;      // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; >0 clamped [1024, 8192] mult of 64)
     bool interleave_fair = false;           // STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 (default 0: opt-in)
+    double fair_no_preempt_max_ms = 150.0;  // STRATA_POLY_FAIR_NO_PREEMPT_MS (default 150.0; [0.0, 150.0]; 0=disable bypass under interleave_fair)
     bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
     int64_t auto_burst_writing_chunk = 0;   // Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = off)
     int64_t bg_prefill_chunk = 0;           // STRATA_POLY_BG_PREFILL_CHUNK (0=off; >0 clamped [128, 4096] mult of 64)
+    int64_t ul_min_chunk = 0;               // STRATA_POLY_PREFILL_UL_MIN_CHUNK (0=off; >0 clamped [128, 2048] mult of 64 for ctx_pos >= 64K)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 
@@ -134,11 +138,32 @@ struct PrefillSliceConfig {
         }
 #endif
         c.interleave_fair = env_truthy("STRATA_POLY_BATCH_INTERLEAVE_FAIR", false);
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_FAIR_NO_PREEMPT_MS")) {
+            char* end = nullptr;
+            const int saved_errno = errno; errno = 0;
+            const double x = std::strtod(v, &end);
+            const int parse_errno = errno; errno = saved_errno;
+            while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) ++end;
+            if (parse_errno != ERANGE && end != v && end && *end == '\0' && std::isfinite(x) &&
+                x >= 0.0 && !std::signbit(x)) {
+                c.fair_no_preempt_max_ms = std::clamp(x, 0.0, 150.0);
+            }
+        }
         if (const char* v = env::env_nonempty_str("STRATA_POLY_BG_PREFILL_CHUNK")) {
             char* end = nullptr;
             errno = 0;
             const long long x = std::strtoll(v, &end, 10);
             if (errno != ERANGE && end != v && *end == '\0' && x > 0) c.bg_prefill_chunk = clamp_chunk_64(x, 128, 4096);
+        }
+        if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_UL_MIN_CHUNK")) {
+            char* end = nullptr;
+            const int saved_errno = errno; errno = 0;
+            const long long x = std::strtoll(v, &end, 10);
+            const int parse_errno = errno; errno = saved_errno;
+            while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) ++end;
+            if (parse_errno != ERANGE && end != v && end && *end == '\0' && x > 0) {
+                c.ul_min_chunk = clamp_chunk_64(x, 128, 2048);
+            }
         }
 #if defined(STRATA_GPU_METAL)
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
@@ -158,6 +183,7 @@ public:
     static constexpr double kFairWorkThresholdMs = 15.0;
     static constexpr double kFairNoPreemptMaxMs = 150.0;
     static constexpr int64_t kFairNoPreemptMaxToks = 4096;
+    static constexpr int64_t kUlCtxThreshold = PrefillSliceConfig::kUlCtxThreshold;
 
     explicit PrefillSliceController(PrefillSliceConfig cfg = {}) : cfg_(cfg) {
         cfg_.min_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.min_chunk, 64, 512);
@@ -183,6 +209,15 @@ public:
         cfg_.bg_prefill_chunk =
             (cfg_.bg_prefill_chunk > 0)
                 ? PrefillSliceConfig::clamp_chunk_64(cfg_.bg_prefill_chunk, 128, 4096)
+                : 0;
+        cfg_.fair_no_preempt_max_ms =
+            (std::isfinite(cfg_.fair_no_preempt_max_ms) && cfg_.fair_no_preempt_max_ms >= 0.0 &&
+             !std::signbit(cfg_.fair_no_preempt_max_ms))
+                ? std::clamp(cfg_.fair_no_preempt_max_ms, 0.0, kFairNoPreemptMaxMs)
+                : kFairNoPreemptMaxMs;
+        cfg_.ul_min_chunk =
+            (cfg_.ul_min_chunk > 0)
+                ? PrefillSliceConfig::clamp_chunk_64(cfg_.ul_min_chunk, 128, 2048)
                 : 0;
         cur_chunk_ = PrefillSliceConfig::clamp_chunk_64(128, cfg_.min_chunk, cfg_.max_chunk);
     }
@@ -247,25 +282,43 @@ public:
     // Next piece_max_tokens for Session::generate().
     // Precedence:
     //   1) !writing: 0 (full kPiece * max_rows solo prefill).
-    //   2) MIXED_BATCH=1 && all_cached: adaptive [min_chunk, min(max_rows, max_chunk)] (<= 512).
-    //   3) decode_gap_ms > 0 && all_cached: conservative 512 before first sample, then [64, max_rows].
+    //   2) MIXED_BATCH=1 && all_cached: adaptive [min_chunk, min(max_rows, max_chunk)] (<= 512),
+    //      with optional ultra-long floor ul_min_chunk when ctx_pos >= kUlCtxThreshold (64K).
+    //   3) decode_gap_ms > 0 && all_cached: conservative 512 before first sample, then [64, max_rows],
+    //      with optional ultra-long floor ul_min_chunk when ctx_pos >= kUlCtxThreshold (64K).
     //   4) Otherwise: writing_chunk(max_rows, all_cached, prefill_burst) (exact min(max_rows, 512) on legacy/!all_cached).
-    int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached, bool prefill_burst = false) const {
+    int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached, bool prefill_burst = false,
+                       int64_t ctx_pos = 0) const {
         if (!writing) return 0;
+        const bool ul_floor = cfg_.ul_min_chunk > 0 && ctx_pos >= PrefillSliceConfig::kUlCtxThreshold;
         if (gap_active(all_cached) && max_rows >= 64) {
+            const int64_t eff_min = ul_floor
+                ? PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.ul_min_chunk), 64, max_rows)
+                : 64;
             if (samples_ == 0) {
-                return PrefillSliceConfig::clamp_chunk_64(std::min<int64_t>(max_rows, kLegacyWritingChunk), 64, max_rows);
+                return PrefillSliceConfig::clamp_chunk_64(
+                    std::max(eff_min, std::min<int64_t>(max_rows, kLegacyWritingChunk)), eff_min, max_rows);
             }
-            return PrefillSliceConfig::clamp_chunk_64(cur_gap_chunk_, 64, max_rows);
+            return PrefillSliceConfig::clamp_chunk_64(cur_gap_chunk_, eff_min, max_rows);
         }
         if (!active(all_cached) || max_rows < 64) return writing_chunk(max_rows, all_cached, prefill_burst);
-        const int64_t eff_max = PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.max_chunk), 64, 512);
-        const int64_t eff_min = std::min(eff_max, cfg_.min_chunk);
+        int64_t eff_max = PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.max_chunk), 64, 512);
+        int64_t eff_min = std::min(eff_max, cfg_.min_chunk);
+        if (ul_floor) {
+            const int64_t ul_min =
+                PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.ul_min_chunk), 64, max_rows);
+            eff_min = std::max(eff_min, ul_min);
+            eff_max = std::max(eff_max, eff_min);
+        }
         return PrefillSliceConfig::clamp_chunk_64(cur_chunk_, eff_min, eff_max);
     }
 
     // Record one completed prefill chunk measurement while decode slots are active.
-    void observe_chunk(int64_t chunk_tokens, double piece_ms, int64_t max_rows, bool all_cached) {
+    // When ul_min_chunk > 0 and ctx_pos >= kUlCtxThreshold, skip updating adaptive short-context state so
+    // ultra-long fixed-floor slices do not poison cur_chunk_ / ewma_chunk_ms_ for < 64K tool injections.
+    void observe_chunk(int64_t chunk_tokens, double piece_ms, int64_t max_rows, bool all_cached,
+                       int64_t ctx_pos = 0) {
+        if (cfg_.ul_min_chunk > 0 && ctx_pos >= PrefillSliceConfig::kUlCtxThreshold) return;
         if (gap_active(all_cached) && max_rows >= 64) {
             if (chunk_tokens < 64 || piece_ms <= 0.0 || !std::isfinite(piece_ms)) return;
             // Reject anomalous OS scheduling/swap pauses (>10x target gap).
@@ -396,14 +449,15 @@ public:
 
     // Whether a no_preempt prefill request may keep skipping between-piece decode preemption.
     // Default (interleave_fair=false): legacy 4096-token cap only.
-    // Opt-in (interleave_fair=true): also enforces a 150 ms wall-clock prefill cap (fail-closed on non-finite).
+    // Opt-in (interleave_fair=true): also enforces fair_no_preempt_max_ms wall-clock prefill cap
+    // (default 150 ms; 0 disables the no_preempt bypass while decoding slots wait; fail-closed on non-finite).
     bool allow_no_preempt_piece(bool req_no_preempt, int64_t done_unread,
                                 double elapsed_no_preempt_ms) const noexcept {
         if (!cfg_.interleave_fair) {
             return req_no_preempt && done_unread < kFairNoPreemptMaxToks;
         }
-        return req_no_preempt && done_unread < kFairNoPreemptMaxToks &&
-               std::isfinite(elapsed_no_preempt_ms) && elapsed_no_preempt_ms < kFairNoPreemptMaxMs;
+        return req_no_preempt && cfg_.fair_no_preempt_max_ms > 0.0 && done_unread < kFairNoPreemptMaxToks &&
+               std::isfinite(elapsed_no_preempt_ms) && elapsed_no_preempt_ms < cfg_.fair_no_preempt_max_ms;
     }
 
     // Whether between() should run decode steps for active slots on this chunk boundary.
@@ -415,12 +469,38 @@ public:
     // Max tokens per prefill piece while a no_preempt request is active alongside decoding slots.
     // Default (interleave_fair=false): legacy 4096 - done_unread in one span.
     // Opt-in (interleave_fair=true): slice at <= min(max_rows, 512) so between() checks the
-    // 150 ms wall-clock budget mid-prompt rather than after up to 4096 tokens finish.
-    int64_t no_preempt_piece_tokens(int64_t done_unread, int64_t max_rows) const noexcept {
+    // wall-clock budget mid-prompt rather than after up to 4096 tokens finish. When a tighter
+    // positive fair_no_preempt_max_ms (< 150 ms) is combined with MIXED_BATCH=1 (all_cached),
+    // further cap by cur_chunk_ so the first piece does not immediately exceed the tighter budget.
+    int64_t no_preempt_piece_tokens(int64_t done_unread, int64_t max_rows,
+                                    bool all_cached = false) const noexcept {
         const int64_t rem = std::max<int64_t>(0, kFairNoPreemptMaxToks - done_unread);
         if (!cfg_.interleave_fair) return rem;
-        const int64_t cap = std::min<int64_t>(std::max<int64_t>(1, max_rows), kLegacyWritingChunk);
+        if (cfg_.fair_no_preempt_max_ms <= 0.0) return 0;
+        int64_t cap = std::min<int64_t>(std::max<int64_t>(1, max_rows), kLegacyWritingChunk);
+        if (active(all_cached) && cfg_.fair_no_preempt_max_ms < kFairNoPreemptMaxMs && max_rows >= 64) {
+            const int64_t eff_max = PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.max_chunk), 64, 512);
+            const int64_t eff_min = std::min(eff_max, cfg_.min_chunk);
+            cap = std::min<int64_t>(cap, PrefillSliceConfig::clamp_chunk_64(cur_chunk_, eff_min, eff_max));
+        }
         return std::min<int64_t>(rem, cap);
+    }
+
+    // Effective BCO follower row budget during active mixed prefill+decode.
+    // Default (fair_no_preempt_max_ms >= kFairNoPreemptMaxMs or !interleave_fair) or when no
+    // slot is actively decoding (!is_writing): returns base_budget unchanged (byte-identical).
+    // When STRATA_POLY_FAIR_NO_PREEMPT_MS is tightened below 150 ms and decoders are active
+    // outside a no_preempt grace window, cap BCO coalescing to first_most so queued short
+    // prompts cannot bundle up to engine.max_read() tokens into one un-preemptible read().
+    int64_t bco_row_budget(int64_t base_budget, int64_t first_most,
+                           bool is_writing, bool piece_is_no_preempt) const noexcept {
+        if (!cfg_.interleave_fair || cfg_.fair_no_preempt_max_ms >= kFairNoPreemptMaxMs) {
+            return base_budget;
+        }
+        if (!is_writing || piece_is_no_preempt || first_most <= 0) {
+            return base_budget;
+        }
+        return std::min<int64_t>(base_budget, first_most);
     }
 
     // Whether between() should execute one guaranteed decode step before honoring BYIELD so active

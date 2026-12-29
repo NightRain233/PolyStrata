@@ -831,6 +831,370 @@ void test_bg_prefill_chunk() {
     std::printf("PASS prefill_slice_test (bg_prefill_chunk)\n");
 }
 
+void test_fair_no_preempt_ms() {
+    const double kNan = std::nan("");
+    const double kInf = HUGE_VAL;
+
+    // 1) Default-OFF byte-identity: fair_no_preempt_max_ms == 150.0.
+    {
+        PrefillSliceConfig def_cfg;
+        require(std::fabs(def_cfg.fair_no_preempt_max_ms - 150.0) < 1e-9,
+                "fair_no_preempt_max_ms must default to 150.0");
+        PrefillSliceController def_ctl(def_cfg);
+        require(std::fabs(def_ctl.config().fair_no_preempt_max_ms - 150.0) < 1e-9,
+                "controller preserves default fair_no_preempt_max_ms=150.0");
+
+        // With interleave_fair=true and MIXED_BATCH=1 at default 150.0, no_preempt_piece_tokens stays 512.
+        PrefillSliceConfig fair_def;
+        fair_def.interleave_fair = true;
+        fair_def.enabled = true;
+        PrefillSliceController fair_ctl(fair_def);
+        require(fair_ctl.no_preempt_piece_tokens(0, 1024, true) == 512,
+                "default 150ms fair_no_preempt_max_ms keeps 512 no_preempt_piece_tokens");
+    }
+
+    // 2) fair_no_preempt_max_ms == 0.0: disables bypass ONLY when interleave_fair=true;
+    //    interleave_fair=false stays exact legacy, and solo (!writing) stays untouched.
+    {
+        PrefillSliceConfig leg_cfg;
+        leg_cfg.interleave_fair = false;
+        leg_cfg.fair_no_preempt_max_ms = 0.0;
+        PrefillSliceController leg_ctl(leg_cfg);
+        require(leg_ctl.allow_no_preempt_piece(true, 0, 0.0),
+                "interleave_fair=false stays legacy even when fair_no_preempt_max_ms=0");
+        require(leg_ctl.allow_no_preempt_piece(true, 4095, 9999.0),
+                "interleave_fair=false ignores wall-clock even when fair_no_preempt_max_ms=0");
+        require(!leg_ctl.should_run_between_decode(true, 512, 500.0),
+                "interleave_fair=false suppresses decode <4096 toks");
+        require(leg_ctl.no_preempt_piece_tokens(0, 1024) == 4096,
+                "interleave_fair=false keeps legacy 4096 piece span");
+
+        PrefillSliceConfig cfg;
+        cfg.interleave_fair = true;
+        cfg.enabled = true;
+        cfg.fair_no_preempt_max_ms = 0.0;
+        PrefillSliceController ctl(cfg);
+        require(std::fabs(ctl.config().fair_no_preempt_max_ms) < 1e-12, "0.0 preserved");
+        require(!ctl.allow_no_preempt_piece(true, 0, 0.0),
+                "fair_no_preempt_max_ms=0 disables no_preempt bypass at 0ms");
+        require(!ctl.allow_no_preempt_piece(true, 0, -1.0),
+                "fair_no_preempt_max_ms=0 disables no_preempt bypass even at negative elapsed");
+        require(ctl.should_run_between_decode(true, 0, 0.0),
+                "fair_no_preempt_max_ms=0 runs between() decode on every slice");
+        require(ctl.no_preempt_piece_tokens(0, 1024, true) == 0,
+                "fair_no_preempt_max_ms=0 returns 0 no_preempt_piece_tokens");
+        // Solo prefill (writing=false) remains 100% untouched; writing=true uses MIXED_BATCH next_chunk.
+        require(ctl.next_chunk(1024, false, true) == 0, "solo prefill (!writing) stays 0");
+        require(ctl.next_chunk(1024, true, true) == 128, "concurrent writing routes through MIXED_BATCH chunk");
+    }
+
+    // 3) Positive tighter cap (e.g. 25.0 ms): enforces elapsed < 25.0 and caps MIXED_BATCH piece by cur_chunk_.
+    {
+        PrefillSliceConfig cfg;
+        cfg.interleave_fair = true;
+        cfg.fair_no_preempt_max_ms = 25.0;
+        PrefillSliceController ctl(cfg);
+        require(ctl.allow_no_preempt_piece(true, 0, 0.0), "25ms cap allows 0ms");
+        require(ctl.allow_no_preempt_piece(true, 512, 24.99), "25ms cap allows 24.99ms");
+        require(!ctl.allow_no_preempt_piece(true, 512, 25.0), "25ms cap stops at 25.0ms");
+        require(!ctl.allow_no_preempt_piece(true, 512, 40.0), "25ms cap stops above 25.0ms");
+        require(!ctl.allow_no_preempt_piece(true, 4096, 5.0), "25ms cap still enforces 4096-tok cap");
+        require(!ctl.allow_no_preempt_piece(true, 512, kNan), "25ms cap fail-closed on NaN");
+        require(!ctl.should_run_between_decode(true, 512, 24.9), "25ms cap suppresses decode <25ms");
+        require(ctl.should_run_between_decode(true, 512, 25.0), "25ms cap unblocks decode at 25ms");
+        require(ctl.no_preempt_piece_tokens(0, 1024, true) == 512,
+                "without MIXED_BATCH, 25ms cap keeps min(max_rows, 512)");
+
+        cfg.enabled = true;
+        PrefillSliceController ctl_mb(cfg);
+        require(ctl_mb.no_preempt_piece_tokens(0, 1024, true) == 128,
+                "with MIXED_BATCH + tighter 25ms cap, no_preempt piece capped by cur_chunk_=128");
+        require(ctl_mb.no_preempt_piece_tokens(4000, 1024, true) == 96,
+                "with MIXED_BATCH + tighter 25ms cap, respects remaining tokens");
+        require(ctl_mb.no_preempt_piece_tokens(0, 1024, false) == 512,
+                "!all_cached never shrinks no_preempt piece below 512");
+        require(ctl_mb.no_preempt_piece_tokens(0, 2048) == 512,
+                "2-arg no_preempt_piece_tokens defaults fail-safe to all_cached=false (512)");
+        ctl_mb.observe_chunk(128, 36.0, 1024, true);
+        require(ctl_mb.no_preempt_piece_tokens(0, 1024, true) == 64,
+                "tighter 25ms cap tracks adapted cur_chunk_=64");
+        require(ctl_mb.no_preempt_piece_tokens(0, 2048) == 512,
+                "2-arg no_preempt_piece_tokens stays 512 even after cur_chunk_ shrinks to 64");
+    }
+
+    // 4) Constructor clamping and fail-closed normalization.
+    {
+        PrefillSliceConfig cfg_hi;
+        cfg_hi.fair_no_preempt_max_ms = 250.0;
+        require(std::fabs(PrefillSliceController(cfg_hi).config().fair_no_preempt_max_ms - 150.0) < 1e-9,
+                ">150.0 clamps to 150.0");
+
+        for (double bad : {-1.0, -0.0, kNan, kInf, -kInf}) {
+            PrefillSliceConfig cfg_bad;
+            cfg_bad.fair_no_preempt_max_ms = bad;
+            require(std::fabs(PrefillSliceController(cfg_bad).config().fair_no_preempt_max_ms - 150.0) < 1e-9,
+                    "negative/NaN/Inf fair_no_preempt_max_ms fails closed to 150.0");
+        }
+    }
+
+    // 5) Environment parsing round-trip via PrefillSliceConfig::from_env().
+#if !defined(_WIN32)
+    {
+        unsetenv("STRATA_POLY_FAIR_NO_PREEMPT_MS");
+        require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 150.0) < 1e-9,
+                "unset STRATA_POLY_FAIR_NO_PREEMPT_MS defaults to 150.0");
+        setenv("STRATA_POLY_FAIR_NO_PREEMPT_MS", "", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 150.0) < 1e-9,
+                "empty STRATA_POLY_FAIR_NO_PREEMPT_MS defaults to 150.0");
+        setenv("STRATA_POLY_FAIR_NO_PREEMPT_MS", "0", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 0.0) < 1e-12,
+                "STRATA_POLY_FAIR_NO_PREEMPT_MS=0 sets 0.0");
+        setenv("STRATA_POLY_FAIR_NO_PREEMPT_MS", "0.0", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 0.0) < 1e-12,
+                "STRATA_POLY_FAIR_NO_PREEMPT_MS=0.0 sets 0.0");
+        setenv("STRATA_POLY_FAIR_NO_PREEMPT_MS", " 0 ", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 0.0) < 1e-12,
+                "STRATA_POLY_FAIR_NO_PREEMPT_MS=' 0 ' sets 0.0");
+        setenv("STRATA_POLY_FAIR_NO_PREEMPT_MS", "25.0", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 25.0) < 1e-9,
+                "STRATA_POLY_FAIR_NO_PREEMPT_MS=25.0 sets 25.0");
+        setenv("STRATA_POLY_FAIR_NO_PREEMPT_MS", "300.0", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 150.0) < 1e-9,
+                "STRATA_POLY_FAIR_NO_PREEMPT_MS=300.0 clamps to 150.0");
+        for (const char* bad : {"-1", "-0.5", "-0.0", "nan", "NaN", "inf", "+inf", "-inf", "INFINITY",
+                                "1e500", "bad", "25ms", "0abc"}) {
+            setenv("STRATA_POLY_FAIR_NO_PREEMPT_MS", bad, 1);
+            require(std::fabs(PrefillSliceConfig::from_env().fair_no_preempt_max_ms - 150.0) < 1e-9,
+                    "invalid STRATA_POLY_FAIR_NO_PREEMPT_MS fails closed to 150.0");
+        }
+        unsetenv("STRATA_POLY_FAIR_NO_PREEMPT_MS");
+    }
+#endif
+    std::printf("PASS prefill_slice_test (fair_no_preempt_ms)\n");
+}
+
+void test_prefill_ul_min_chunk() {
+    // 1) Default-OFF byte-identity: ul_min_chunk == 0 and kUlCtxThreshold == 65536.
+    {
+        require(PrefillSliceConfig::kUlCtxThreshold == 65536, "kUlCtxThreshold must be 65536");
+        require(PrefillSliceController::kUlCtxThreshold == 65536, "controller kUlCtxThreshold must be 65536");
+        PrefillSliceConfig def_cfg;
+        require(def_cfg.ul_min_chunk == 0, "ul_min_chunk must default to 0 (off)");
+
+        def_cfg.enabled = true;
+        PrefillSliceController ctl(def_cfg);
+        require(ctl.next_chunk(2048, true, true, false, 0) == 128, "ul off ctx=0 -> 128");
+        require(ctl.next_chunk(2048, true, true, false, 220000) == 128, "ul off ctx=220K -> 128");
+        ctl.observe_chunk(128, 36.0, 2048, true, 220000);
+        require(ctl.next_chunk(2048, true, true, false, 0) == 64, "ul off observes normally at 220K");
+    }
+
+    // 2) MIXED_BATCH=1 + ul_min_chunk (512 and 1024):
+    //    - ctx_pos < 65536 keeps fine [min_chunk, max_chunk] slicing
+    //    - ctx_pos >= 65536 enforces ul_min_chunk floor (clamped to max_rows)
+    //    - observe_chunk at ctx_pos >= 65536 NEVER poisons short-context cur_chunk_ / ewma_chunk_ms_
+    for (const int64_t ul_floor : {int64_t(512), int64_t(1024)}) {
+        PrefillSliceConfig cfg;
+        cfg.enabled = true;
+        cfg.target_slice_ms = 20.0;
+        cfg.min_chunk = 64;
+        cfg.max_chunk = 512;
+        cfg.ul_min_chunk = ul_floor;
+        PrefillSliceController ctl(cfg);
+
+        require(ctl.next_chunk(2048, false, true, false, 220000) == 0, "ul solo !writing -> 0");
+        require(ctl.next_chunk(2048, true, false, false, 220000) == 512, "ul !all_cached stays exact 512");
+        require(ctl.next_chunk(2048, true, true, false, 0) == 128, "ul ctx=0 keeps cold start 128");
+        require(ctl.next_chunk(2048, true, true, false, 65535) == 128, "ul ctx=65535 (<64K) keeps 128");
+        require(ctl.next_chunk(2048, true, true, false, 65536) == ul_floor, "ul ctx=65536 enforces ul_min_chunk");
+        require(ctl.next_chunk(2048, true, true, false, 220000) == ul_floor, "ul ctx=220K enforces ul_min_chunk");
+        require(ctl.next_chunk(256, true, true, false, 220000) == 256, "ul ctx=220K clamps to max_rows=256");
+        require(ctl.next_chunk(700, true, true, false, 220000) == std::min<int64_t>(ul_floor, 640),
+                "ul ctx=220K rounds max_rows=700 down to mult of 64");
+
+        // Calibrate short-context cur_chunk_ upward to 256 via fast < 64K slices.
+        ctl.observe_chunk(128, 8.0, 2048, true, 4096);
+        ctl.observe_chunk(192, 10.0, 2048, true, 16384);
+        const int64_t short_chunk = ctl.current_chunk();
+        const double short_ewma = ctl.ewma_chunk_ms();
+        require(short_chunk == 256, "fast <64K slices ramp cur_chunk_ to 256");
+        require(ctl.next_chunk(2048, true, true, false, 4096) == 256, "short ctx=4K uses calibrated 256");
+        require(ctl.next_chunk(2048, true, true, false, 32768) == 256, "short ctx=32K uses calibrated 256");
+
+        // Ultra-long slices at >=64K taking 168ms / 95ms must NOT poison short-context cur_chunk_ or ewma!
+        ctl.observe_chunk(ul_floor, 168.0, 2048, true, 220000);
+        ctl.observe_chunk(ul_floor, 95.0, 2048, true, 65536);
+        ctl.observe_chunk(ul_floor, 180.0, 2048, true, 131072);
+        require(ctl.current_chunk() == short_chunk, "observe_chunk(>=64K) must not poison cur_chunk_");
+        require(std::fabs(ctl.ewma_chunk_ms() - short_ewma) < 1e-9,
+                "observe_chunk(>=64K) must not poison ewma_chunk_ms_");
+        require(ctl.next_chunk(2048, true, true, false, 4096) == short_chunk,
+                "subsequent 4K tool injection stays calibrated at 256");
+        require(ctl.next_chunk(2048, true, true, false, 220000) == ul_floor,
+                "subsequent 220K slice stays floored at ul_min_chunk");
+    }
+
+    // 3) When ul_min_chunk < cur_chunk_ (e.g. ul_min_chunk=256, cur_chunk_=512), floor does not shrink cur_chunk_.
+    {
+        PrefillSliceConfig cfg;
+        cfg.enabled = true;
+        cfg.ul_min_chunk = 256;
+        PrefillSliceController ctl(cfg);
+        for (int i = 0; i < 10; ++i) ctl.observe_chunk(ctl.next_chunk(2048, true, true, false, 4096), 8.0, 2048, true, 4096);
+        require(ctl.current_chunk() == 512, "short-context cur_chunk_ ramped to 512");
+        require(ctl.next_chunk(2048, true, true, false, 131072) == 512,
+                "ul_min_chunk=256 does not shrink cur_chunk_=512");
+
+        // Shrink cur_chunk_ down to 64 via slow short-context samples -> >=64K still floors at 256.
+        for (int i = 0; i < 10; ++i) ctl.observe_chunk(ctl.next_chunk(2048, true, true, false, 4096), 40.0, 2048, true, 4096);
+        require(ctl.next_chunk(2048, true, true, false, 4096) < 256, "short-context shrank below 256");
+        require(ctl.next_chunk(2048, true, true, false, 131072) == 256, "ul ctx>=64K floors at 256");
+    }
+
+    // 4) gap_active (decode_gap_ms > 0) + ul_min_chunk=1024: respects floor at >=64K and ignores >=64K samples.
+    {
+        PrefillSliceConfig cfg;
+        cfg.decode_gap_ms = 400.0;
+        cfg.ul_min_chunk = 1024;
+        PrefillSliceController ctl(cfg);
+        require(ctl.next_chunk(4096, true, true, false, 0) == 512, "gap_active ctx=0 cold start 512");
+        require(ctl.next_chunk(4096, true, true, false, 65536) == 1024, "gap_active ctx=64K cold start floors 1024");
+        ctl.observe_chunk(512, 1024.0, 4096, true, 4096);  // 2.0 ms/tok -> cur_gap_chunk_=192
+        const double ewma_after_short = ctl.ewma_chunk_ms();
+        require(ctl.next_chunk(4096, true, true, false, 4096) == 192, "gap_active ctx=4K shrinks to 192");
+        require(ctl.next_chunk(4096, true, true, false, 65536) == 1024, "gap_active ctx=64K floors at 1024");
+        require(ctl.next_chunk(512, true, true, false, 65536) == 512, "gap_active ctx=64K clamps to max_rows=512");
+        ctl.observe_chunk(1024, 3000.0, 4096, true, 220000);
+        require(std::fabs(ctl.ewma_chunk_ms() - ewma_after_short) < 1e-9,
+                "gap_active observe_chunk(>=64K) does not poison ewma");
+        require(ctl.next_chunk(4096, true, true, false, 4096) == 192,
+                "gap_active ctx=4K stays 192 after >=64K observation");
+    }
+
+    // 5) Constructor clamping [128, 2048] mult of 64, <=0 -> 0.
+    {
+        PrefillSliceConfig cfg_neg;
+        cfg_neg.ul_min_chunk = -128;
+        require(PrefillSliceController(cfg_neg).config().ul_min_chunk == 0, "negative ul_min_chunk -> 0");
+
+        PrefillSliceConfig cfg_lo;
+        cfg_lo.ul_min_chunk = 64;
+        require(PrefillSliceController(cfg_lo).config().ul_min_chunk == 128, "64 clamps low to 128");
+
+        PrefillSliceConfig cfg_round;
+        cfg_round.ul_min_chunk = 500;
+        require(PrefillSliceController(cfg_round).config().ul_min_chunk == 448, "500 rounds down to 448");
+
+        PrefillSliceConfig cfg_hi;
+        cfg_hi.ul_min_chunk = 4096;
+        require(PrefillSliceController(cfg_hi).config().ul_min_chunk == 2048, "4096 clamps high to 2048");
+    }
+
+    // 6) Environment parsing round-trip via PrefillSliceConfig::from_env().
+#if !defined(_WIN32)
+    {
+        unsetenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK");
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 0, "unset UL_MIN_CHUNK -> 0");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 0, "empty UL_MIN_CHUNK -> 0");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "0", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 0, "0 UL_MIN_CHUNK -> 0");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "-64", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 0, "negative UL_MIN_CHUNK -> 0");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "bad", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 0, "garbage UL_MIN_CHUNK -> 0");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "512abc", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 0, "trailing junk UL_MIN_CHUNK -> 0");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "99999999999999999999999999", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 0, "ERANGE UL_MIN_CHUNK -> 0");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "64", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 128, "64 UL_MIN_CHUNK clamps low to 128");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "500", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 448, "500 UL_MIN_CHUNK rounds down to 448");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "512", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 512, "512 UL_MIN_CHUNK -> 512");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", " 1024 ", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 1024, "' 1024 ' UL_MIN_CHUNK -> 1024");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "2048", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 2048, "2048 UL_MIN_CHUNK -> 2048");
+        setenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK", "4096", 1);
+        require(PrefillSliceConfig::from_env().ul_min_chunk == 2048, "4096 UL_MIN_CHUNK clamps high to 2048");
+        unsetenv("STRATA_POLY_PREFILL_UL_MIN_CHUNK");
+    }
+#endif
+    std::printf("PASS prefill_slice_test (prefill_ul_min_chunk)\n");
+}
+
+void test_bco_row_budget() {
+    constexpr int64_t kBase = 16384;
+
+    // 1) Default fair_no_preempt_max_ms == 150.0 or !interleave_fair -> returns base_budget unchanged.
+    {
+        PrefillSliceConfig def_cfg;  // interleave_fair = false, fair_no_preempt_max_ms = 150.0
+        PrefillSliceController def_ctl(def_cfg);
+        require(def_ctl.bco_row_budget(kBase, 256, true, false) == kBase,
+                "default off returns base_budget unchanged");
+
+        PrefillSliceConfig no_fair_cfg;
+        no_fair_cfg.interleave_fair = false;
+        no_fair_cfg.fair_no_preempt_max_ms = 0.0;
+        PrefillSliceController no_fair_ctl(no_fair_cfg);
+        require(no_fair_ctl.bco_row_budget(kBase, 256, true, false) == kBase,
+                "!interleave_fair returns base_budget even when fair_no_preempt_max_ms=0");
+
+        PrefillSliceConfig fair_def_cfg;
+        fair_def_cfg.interleave_fair = true;
+        fair_def_cfg.fair_no_preempt_max_ms = 150.0;
+        PrefillSliceController fair_def_ctl(fair_def_cfg);
+        require(fair_def_ctl.bco_row_budget(kBase, 256, true, false) == kBase,
+                "fair_no_preempt_max_ms=150.0 returns base_budget unchanged");
+    }
+
+    // 2) fair_no_preempt_max_ms == 0.0 with !is_writing (solo / cold wave-1) -> base_budget unchanged.
+    {
+        PrefillSliceConfig cfg;
+        cfg.interleave_fair = true;
+        cfg.fair_no_preempt_max_ms = 0.0;
+        PrefillSliceController ctl(cfg);
+        require(ctl.bco_row_budget(kBase, 256, false, false) == kBase,
+                "!is_writing returns base_budget unchanged");
+    }
+
+    // 3) fair_no_preempt_max_ms == 25.0 with piece_is_no_preempt == true -> base_budget unchanged;
+    //    when grace window expires (piece_is_no_preempt == false) while writing -> capped to first_most.
+    {
+        PrefillSliceConfig cfg;
+        cfg.interleave_fair = true;
+        cfg.fair_no_preempt_max_ms = 25.0;
+        PrefillSliceController ctl(cfg);
+        require(ctl.bco_row_budget(kBase, 256, true, true) == kBase,
+                "piece_is_no_preempt=true preserves base_budget during grace window");
+        require(ctl.bco_row_budget(kBase, 256, true, false) == 256,
+                "piece_is_no_preempt=false caps BCO row budget to first_most");
+    }
+
+    // 4) fair_no_preempt_max_ms == 0.0 with is_writing == true && !piece_is_no_preempt ->
+    //    caps to first_most (256), while first_most <= 0 or > base_budget returns base_budget.
+    {
+        PrefillSliceConfig cfg;
+        cfg.interleave_fair = true;
+        cfg.fair_no_preempt_max_ms = 0.0;
+        PrefillSliceController ctl(cfg);
+        require(ctl.bco_row_budget(kBase, 256, true, false) == 256,
+                "active writing with fair_no_preempt_max_ms=0 caps BCO budget to 256");
+        require(ctl.bco_row_budget(kBase, 0, true, false) == kBase,
+                "first_most == 0 returns base_budget");
+        require(ctl.bco_row_budget(kBase, -64, true, false) == kBase,
+                "first_most < 0 returns base_budget");
+        require(ctl.bco_row_budget(kBase, 32768, true, false) == kBase,
+                "first_most > base_budget clamps to base_budget");
+        require(ctl.bco_row_budget(kBase, kBase, true, false) == kBase,
+                "first_most == base_budget returns base_budget");
+    }
+
+    std::printf("PASS prefill_slice_test (bco_row_budget)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -847,5 +1211,8 @@ int main() {
     test_batch_interleave_fair();
     test_auto_burst_writing_chunk();
     test_bg_prefill_chunk();
+    test_fair_no_preempt_ms();
+    test_prefill_ul_min_chunk();
+    test_bco_row_budget();
     return 0;
 }
