@@ -3,10 +3,12 @@
 // Controlled by STRATA_POLY_CUDA_MOE_NVFP4=1 (default OFF; 0 B extra VRAM when OFF or when no NVFP4 MoE layers
 // exist).  Combines:
 //   - R = 1:        256-thread fused FP32-activation NVFP4 gate+up+SwiGLU GEMV + 2-row overlapped NVFP4 down GEMV
-//                   (0 B SMEM, skips grouper, zero activation quantization error).
-//   - R = 2..5:     GPU SMEM-histogram hot-first tiled grouper (TILE_CN=8) + 128-thread grouped FP32-activation
-//                   NVFP4 gate+up+SwiGLU GEMV + 4-row NVFP4 down GEMV.
-//   - R = 6..32:    Single-stream grouped sm_120a m16n8k64 W4A4x2 Tensor Core (64x16, 4W, 2-stage cp.async, CG_W=true).
+//                   (0 B SMEM, skips grouper, zero activation quantization error; __ldcs weights when L2-stream ON).
+//   - R = 2..5:     (or R = 2..8 when STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM is active) GPU SMEM-histogram hot-first
+//                   tiled grouper (TILE_CN=8) + 128-thread grouped FP32-activation NVFP4 gate+up+SwiGLU GEMV +
+//                   4-row NVFP4 down GEMV (__ldcs weights when L2-stream ON).
+//   - R = 6..32:    (or R = 9..32 when L2-stream ON) Single-stream grouped sm_120a m16n8k64 W4A4x2 Tensor Core
+//                   (64x16, 4W, 2-stage cp.async, CG_W=true; L2::evict_first cache hint on weights when L2-stream ON).
 //   - R = 33..256:  Single-stream grouped sm_120a m16n8k64 W4A4x2 Tensor Core (64x32, 4W, 2-stage cp.async, CG_W=false).
 //
 // Reuses the engine's existing g_ (TC GU output) and h_ (GEMV SwiGLU output) scratch buffers; per-(device, stream)
@@ -26,7 +28,8 @@ inline constexpr int kMoeNvfp4Sm120MaxSlots = 2048;
 /// Arguments for moe_nvfp4_sm120_run().
 ///
 /// Alignment preconditions:
-/// - `x`, `out`, `g_buf` (required for `n_tok >= 6`), and `h_buf` (required for `n_tok <= 5`) must be 16-byte aligned.
+/// - `x`, `out`, `g_buf` (required for `n_tok >= moe_nvfp4_sm120_tc_min_tokens()`), and `h_buf`
+///   (required for `n_tok < moe_nvfp4_sm120_tc_min_tokens()`) must be 16-byte aligned.
 /// - `up_off` and `down_off` must be 8-byte aligned (16-byte aligned unlocks the `KK=256` 16B `cp.async` TC path).
 /// - Every non-null device pointer `table[e]` (for `0 <= e < n_expert`) must be 16-byte aligned when the `KK=256`
 ///   16B `cp.async` TC path is eligible (`(k_cols % 256 == 0) && ((up_off | down_off) % 16 == 0)`), and 8-byte aligned
@@ -68,6 +71,10 @@ struct MoeNvfp4Sm120Args {
 
 inline bool moe_nvfp4_sm120_enabled() noexcept { return false; }
 inline void moe_nvfp4_sm120_set_override(int) noexcept {}
+inline bool moe_nvfp4_l2_stream_enabled() noexcept { return false; }
+inline void moe_nvfp4_l2_stream_override(int) noexcept {}
+inline void moe_nvfp4_l2_stream_reset_env_cache_for_test() noexcept {}
+inline int moe_nvfp4_sm120_tc_min_tokens() noexcept { return 6; }
 inline bool moe_nvfp4_sm120_built(void* = nullptr) noexcept { return false; }
 inline bool moe_nvfp4_sm120_supported(int, int, int, int, int, int, void* = nullptr) noexcept { return false; }
 inline void moe_nvfp4_sm120_prepare(int, int, int, int, void*) {}
@@ -81,6 +88,24 @@ bool moe_nvfp4_sm120_enabled() noexcept;
 
 /// Test override: -1 = follow STRATA_POLY_CUDA_MOE_NVFP4 env, 0 = force off, 1 = force on.
 void moe_nvfp4_sm120_set_override(int mode) noexcept;
+
+/// True when opt-in MoE-NVFP4 L2-streaming (`__ldcs` GEMV extended to R<=8 + `L2::evict_first` `cp.async.cg` weight
+/// loads on TC<64,16> R>=9) is active. Controlled by STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM (default OFF on all tiers;
+/// STRATA_CUDA_AUTOTUNE=0 forces OFF atomically).
+bool moe_nvfp4_l2_stream_enabled() noexcept;
+
+/// Test override: -1 = follow env + autotune, 0 = force off, 1 = force on.
+void moe_nvfp4_l2_stream_override(int mode) noexcept;
+
+/// Resets cached STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM env state for unit tests mutating process env.
+void moe_nvfp4_l2_stream_reset_env_cache_for_test() noexcept;
+
+/// Minimum token count routed to grouped W4A4x2 Tensor Core path (9 when L2-streaming is active, 6 otherwise).
+int moe_nvfp4_sm120_tc_min_tokens() noexcept;
+
+/// Test-only helper launching the non-streaming (STREAM_W=false) GEMV path for R = 1..8 to verify 0-ULP parity
+/// against STREAM_W=true across R = 1..8 (including cn = 6, 7, 8).
+bool moe_nvfp4_sm120_run_gemv_nostream_for_test(const MoeNvfp4Sm120Args& args, void* stream);
 
 /// True when the active device is compute capability 12.x and this binary contains the sm_120a FP4 kernels.
 /// Capture-safe: if unprobed while `stream` is capturing, returns false without allocating or permanently caching.

@@ -50342,7 +50342,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_sm120_decode_opt_policy.hpp",
-     "line": 178,
+     "line": 204,
      "backend": "cuda",
      "fn": "cached_env_flag"
     }
@@ -50363,7 +50363,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "1/true/on/yes: Opt-in CUDA low-CTA occupancy split kernels for 4x128K decode batches: (1) q4_gr_up_q8p_32row_q8_kernel<1> with grid=(grid_x,2) for 9..16 rows (0-ULP bit-exact), (2) Split-K=4 fused shared-expert Gate+Up q8_planes INT8 TC + SwiGLU + Q8_1 (1 MiB/stream scratch, 4 <= ncols <= 32, n_out <= 1024), (3) inline hot-RAM small-batch (n<=32, all_cached, mmap) PLE dequant avoiding 32-thread wakeup latency, and (4) Track 3 float4 __ldcs RO-indirect GDN state kernel (gdn_ro_indirect_cuda.cuh); default OFF with 0 B extra VRAM; rolls back atomically under STRATA_CUDA_AUTOTUNE=0; engine/src/poly/cuda_sm120_decode_opt_policy.hpp).",
+   "note": "1/true/on/yes: Opt-in CUDA low-CTA occupancy split kernels for 4x128K decode batches: (1) q4_gr_up_q8p_32row_q8_kernel<1> with grid=(grid_x,2) for 9..16 rows (0-ULP bit-exact), (2) Split-K=4 fused shared-expert Gate+Up q8_planes INT8 TC + SwiGLU + Q8_1 (1 MiB/stream scratch, 4 <= ncols <= 32, n_out <= 1024), (3) inline hot-RAM small-batch (n<=32, all_cached, mmap) PLE dequant avoiding 32-thread wakeup latency, and (4) Track 3 float4 __ldcs RO-indirect GDN state kernel (gdn_ro_indirect_cuda.cuh). Strictly opt-in (default OFF on all tiers, 0 B extra VRAM); rolls back atomically under STRATA_CUDA_AUTOTUNE=0 (engine/src/poly/cuda_sm120_decode_opt_policy.hpp).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50540,9 +50540,42 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_sm120_decode_opt_policy.hpp",
-     "line": 164,
+     "line": 187,
      "backend": "cuda",
-     "fn": "cached_env_flag"
+     "fn": "cached_env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "1/true/on/yes: Single-launch fused route<8> + wide grouper + 1-pass register-cached two-term NVFP4 activation quantization inside Blackwell sm_120a moe_nvfp4_sm120_run() (tc_min <= n <= 32, n_expert <= 256, n_used <= 16, n_embd <= 4096; 0-ULP bit-exact to route_rows + moe_nvfp4_sm120_run). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers; set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back (engine/src/poly/moe_nvfp4_fused_aux.cuh).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_nvfp4_sm120.cu",
+     "line": 1443,
+     "backend": "cuda",
+     "fn": "env_str"
     }
    ],
    "parse": "flag",
@@ -50561,7 +50594,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "1/true/on/yes: Opt-in single-launch fused route<8> + wide grouper + 1-pass register-cached two-term NVFP4 activation quantization inside Blackwell sm_120a moe_nvfp4_sm120_run() (6 <= n <= 32, n_expert <= 256, n_used <= 16, n_embd <= 4096; 0-ULP bit-exact to route_rows + moe_nvfp4_sm120_run; default OFF; rolls back atomically under STRATA_CUDA_AUTOTUNE=0; engine/src/poly/moe_nvfp4_fused_aux.cuh).",
+   "note": "1/true/on/yes: Opt-in Blackwell sm_120a MoE-NVFP4 L2-streaming mode inside moe_nvfp4_sm120_run(): extends FP32-activation GEMV<128,8> with __ldcs expert weight loads up to n_tok <= 8 (0-ULP vs __ldg, preserves 128 MiB L2) and applies cuda::access_property::streaming L2::evict_first cache hints to TC<64,16> cp.async.cg weight loads at n_tok = 9..32 (0-ULP bitwise exact). Strictly opt-in (default OFF on all tiers); rolls back atomically under STRATA_CUDA_AUTOTUNE=0 (engine/src/poly/moe_nvfp4_sm120.cu).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54990,9 +55023,9 @@
    "reads": [
     {
      "file": "engine/src/poly/solo_df2_leviathan.hpp",
-     "line": 39,
+     "line": 81,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "env_str"
     }
    ],
    "parse": "flag",
@@ -55009,9 +55042,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default OFF): set =1/on/true/yes to enable AngelSpec D-cut under --leviathan for 1-shot DFlash2 solo and serve_batch solo_df2; default stays byte-identical to serial Guesses::takes() without D-cut (engine/src/poly/solo_df2_leviathan.hpp, engine/src/poly/main.cpp)",
+   "note": "Enable AngelSpec D-cut under --leviathan for C=1 solo 1-shot DFlash2 and serve_batch solo_df2 (1/on/true/yes; 0/off/false/no disables). Default ON for C=1 solo on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE (C >= 2 batch Leviathan causal-budgeting requires explicit =1); opt-in (default OFF) on other tiers and non-CUDA backends; set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back (engine/src/poly/solo_df2_leviathan.hpp, engine/src/poly/main.cpp).",
    "retire_after": "",
    "retired_in": ""
   },

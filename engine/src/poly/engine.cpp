@@ -21795,7 +21795,8 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             !bell_ && all_cached() && !L.mxfp8_slots && !L.mixed() && !(situ_beta_ > 0.f) && !gelu_ &&
             opt_.tail_skip == 0 && moe_nvfp4_sm120_enabled() &&
             moe_nvfp4_sm120_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, n, n_used_, st_) &&
-            n >= 6 && n <= 32 && n_expert_ <= 256 && n_used_ <= 16 && n_embd_ <= 4096 && rl_ != nullptr &&
+            n >= moe_nvfp4_sm120_tc_min_tokens() && n <= 32 && n_expert_ <= 256 && n_used_ <= 16 && n_embd_ <= 4096 &&
+            rl_ != nullptr &&
             card_route_params(il, n, fused_nvfp4_rp)) {
             defer_nvfp4_route = true;
             L.card = 1;
@@ -29539,8 +29540,12 @@ bool Engine::full_graph_enabled() noexcept {
 }
 
 bool Engine::hybrid_df2_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (!cuda_detail::cuda_autotune_enabled()) return false;
+#endif
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_HYBRID_DF2");
+        const char* v = strata::poly::env::env_str("STRATA_POLY_HYBRID_DF2");
 #if defined(STRATA_GPU_METAL)
         return !(v && v[0] == '0');
 #else

@@ -5,6 +5,7 @@
 #include "moe_nvfp4_sm120.hpp"
 
 #include "batch_df2_policy.hpp"
+#include "cuda_hw_topo.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
 #include "poly_env.hpp"
@@ -12,6 +13,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef STRATA_X2_HAS_FP4
+#include <cuda/annotated_ptr>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +76,8 @@ struct ScratchSnapshot {
 };
 
 std::atomic<int> g_override{-1};
+std::atomic<int> g_l2_stream_override{-1};
+std::atomic<int> g_l2_stream_env_cache{-2};  // -2 = uninit, -1 = unset, 0 = explicit off, 1 = explicit on
 std::atomic<int> g_built_known[kMaxDevs];  // 0 = unknown, 1 = no, 2 = yes
 std::mutex g_built_mu;
 DeviceScratchTable g_dev_tables[kMaxDevs];
@@ -158,6 +164,30 @@ __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
 }
 __device__ __forceinline__ void cp_async16_ca(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+}
+// Use libcu++ cuda::access_property::streaming (NEVER raw createpolicy.fractional PTX on sm_120a,
+// which can make CUDA 13.0 ptxas allocate an odd uniform register desc[UR1] and trap!).
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cuda::access_property ap(cuda::access_property::streaming{});
+    return static_cast<uint64_t>(ap);
+#else
+    return 0ULL;
+#endif
+}
+__device__ __forceinline__ void cp_async16_cg_evict(void* dst, const void* src, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(smem_u32(dst)), "l"(src), "l"(policy) : "memory");
+#else
+    (void) policy;
+    cp_async16_cg(dst, src);
+#endif
+}
+template <bool STREAM_W>
+__device__ __forceinline__ uint32_t ld_w_u32(const uint32_t* p) {
+    if constexpr (STREAM_W) return __ldcs(p);
+    else return __ldg(p);
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
@@ -390,10 +420,10 @@ nvfp4_moe_group_wide_kernel(const int32_t* __restrict__ ids, int count, int n_us
 }
 
 // ============================================================================================================
-// PATH 1: R = 1..5 Fused FP32-Activation NVFP4 GEMV (Zero Activation Quant Loss, 100% STACK:0 LOCAL:0)
+// PATH 1: R = 1..5 (or 1..8 with L2-stream) Fused FP32-Activation NVFP4 GEMV (100% STACK:0 LOCAL:0)
 // ============================================================================================================
 
-template <int NT, int MAX_CN>
+template <int NT, int MAX_CN, bool STREAM_W = false>
 __global__ void __launch_bounds__(NT, 2)
 nvfp4_gu_swiglu_gemv_kernel(const void* const* __restrict__ table, const int32_t* __restrict__ ids,
                             const WideGroups* __restrict__ grp, size_t up_off, size_t gu_row,
@@ -455,12 +485,12 @@ nvfp4_gu_swiglu_gemv_kernel(const void* const* __restrict__ table, const int32_t
             const size_t blk_off = static_cast<size_t>(blk) * kBlockBytes;
             const size_t qs_off = blk_off + 4u + static_cast<size_t>(sub) * 8u;
 
-            const uint32_t dpg = __ldg(reinterpret_cast<const uint32_t*>(gw + blk_off));
-            const uint32_t u0g = __ldg(reinterpret_cast<const uint32_t*>(gw + qs_off));
-            const uint32_t u1g = __ldg(reinterpret_cast<const uint32_t*>(gw + qs_off + 4u));
-            const uint32_t dpu = __ldg(reinterpret_cast<const uint32_t*>(uw + blk_off));
-            const uint32_t u0u = __ldg(reinterpret_cast<const uint32_t*>(uw + qs_off));
-            const uint32_t u1u = __ldg(reinterpret_cast<const uint32_t*>(uw + qs_off + 4u));
+            const uint32_t dpg = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(gw + blk_off));
+            const uint32_t u0g = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(gw + qs_off));
+            const uint32_t u1g = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(gw + qs_off + 4u));
+            const uint32_t dpu = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(uw + blk_off));
+            const uint32_t u0u = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(uw + qs_off));
+            const uint32_t u1u = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(uw + qs_off + 4u));
 
             const float4* x4 = reinterpret_cast<const float4*>(xr + sb * 16);
             const float4 a0 = __ldg(x4 + 0);
@@ -506,12 +536,12 @@ nvfp4_gu_swiglu_gemv_kernel(const void* const* __restrict__ table, const int32_t
                         const size_t blk_off = static_cast<size_t>(blk) * kBlockBytes;
                         const size_t qs_off = blk_off + 4u + static_cast<size_t>(sub) * 8u;
 
-                        const uint32_t dpg = __ldg(reinterpret_cast<const uint32_t*>(gw + blk_off));
-                        const uint32_t u0g = __ldg(reinterpret_cast<const uint32_t*>(gw + qs_off));
-                        const uint32_t u1g = __ldg(reinterpret_cast<const uint32_t*>(gw + qs_off + 4u));
-                        const uint32_t dpu = __ldg(reinterpret_cast<const uint32_t*>(uw + blk_off));
-                        const uint32_t u0u = __ldg(reinterpret_cast<const uint32_t*>(uw + qs_off));
-                        const uint32_t u1u = __ldg(reinterpret_cast<const uint32_t*>(uw + qs_off + 4u));
+                        const uint32_t dpg = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(gw + blk_off));
+                        const uint32_t u0g = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(gw + qs_off));
+                        const uint32_t u1g = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(gw + qs_off + 4u));
+                        const uint32_t dpu = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(uw + blk_off));
+                        const uint32_t u0u = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(uw + qs_off));
+                        const uint32_t u1u = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(uw + qs_off + 4u));
 
                         const float dg = ue4m3_to_f32(static_cast<uint8_t>((dpg >> (8 * sub)) & 0xFFu));
                         const float du = ue4m3_to_f32(static_cast<uint8_t>((dpu >> (8 * sub)) & 0xFFu));
@@ -592,7 +622,7 @@ nvfp4_gu_swiglu_gemv_kernel(const void* const* __restrict__ table, const int32_t
 #endif
 }
 
-template <int NT, int MAX_CN, int RPW>
+template <int NT, int MAX_CN, int RPW, bool STREAM_W = false>
 __global__ void __launch_bounds__(NT, (MAX_CN >= 8 && NT >= 256) ? 1 : 2)
 nvfp4_down_gemv_kernel(const void* const* __restrict__ table, const int32_t* __restrict__ ids,
                        const WideGroups* __restrict__ grp, size_t down_off, size_t d_row,
@@ -668,9 +698,9 @@ nvfp4_down_gemv_kernel(const void* const* __restrict__ table, const int32_t* __r
                 const int r = r_base + p;
                 if (r < n_embd) {
                     const uint8_t* wr = w_base + static_cast<size_t>(r) * d_row;
-                    dp_arr[p] = __ldg(reinterpret_cast<const uint32_t*>(wr + blk_off));
-                    u0_arr[p] = __ldg(reinterpret_cast<const uint32_t*>(wr + qs_off));
-                    u1_arr[p] = __ldg(reinterpret_cast<const uint32_t*>(wr + qs_off + 4u));
+                    dp_arr[p] = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(wr + blk_off));
+                    u0_arr[p] = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(wr + qs_off));
+                    u1_arr[p] = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(wr + qs_off + 4u));
                 } else {
                     dp_arr[p] = 0u;
                     u0_arr[p] = 0u;
@@ -727,9 +757,9 @@ nvfp4_down_gemv_kernel(const void* const* __restrict__ table, const int32_t* __r
                             const int sub = sb & 3;
                             const size_t blk_off = static_cast<size_t>(blk) * kBlockBytes;
                             const size_t qs_off = blk_off + 4u + static_cast<size_t>(sub) * 8u;
-                            const uint32_t dp = __ldg(reinterpret_cast<const uint32_t*>(wr + blk_off));
-                            const uint32_t u0 = __ldg(reinterpret_cast<const uint32_t*>(wr + qs_off));
-                            const uint32_t u1 = __ldg(reinterpret_cast<const uint32_t*>(wr + qs_off + 4u));
+                            const uint32_t dp = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(wr + blk_off));
+                            const uint32_t u0 = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(wr + qs_off));
+                            const uint32_t u1 = ld_w_u32<STREAM_W>(reinterpret_cast<const uint32_t*>(wr + qs_off + 4u));
                             const float dw = ue4m3_to_f32(static_cast<uint8_t>((dp >> (8 * sub)) & 0xFFu));
                             {
                                 const float2 w0 = e2m1x2_to_f32x2(static_cast<uint8_t>(u0));
@@ -918,7 +948,7 @@ __global__ void nvfp4_swiglu_quant_kernel(const float* __restrict__ gu, uint8_t*
 #endif
 }
 
-template <bool IS_GU, int BM, int BN, int WM, int WN, int KK, bool CG_W>
+template <bool IS_GU, int BM, int BN, int WM, int WN, int KK, bool CG_W, bool EVICT_W = false>
 __device__ __forceinline__ void nvfp4_tc_grouped_impl(
     const void* const* __restrict__ table, const WideGroups* __restrict__ grp,
     size_t mat_off, size_t w_row, int n_expert, int w_rows, int k_cols,
@@ -1004,6 +1034,7 @@ __device__ __forceinline__ void nvfp4_tc_grouped_impl(
 
     const uint8_t* w = blob + (IS_GU ? (is_up ? mat_off : size_t(0)) : mat_off);
     const int steps = k_cols / KK;
+    const uint64_t w_policy = (KK == 256 && CG_W && EVICT_W) ? l2_evict_first_policy() : 0ULL;
 
     auto load_stage = [&](int st, int step) {
         uint8_t* sm_w = sm + st * kStageBytes;
@@ -1028,8 +1059,13 @@ __device__ __forceinline__ void nvfp4_tc_grouped_impl(
                 const int byte = 16 * (i - row * kWRowP);
                 const int wr = min(r0 + row, w_rows - 1);
                 if constexpr (CG_W) {
-                    cp_async16_cg(sm_w + row * kWStride + byte,
-                                  w + static_cast<size_t>(wr) * w_row + w_step_off + byte);
+                    if constexpr (EVICT_W) {
+                        cp_async16_cg_evict(sm_w + row * kWStride + byte,
+                                            w + static_cast<size_t>(wr) * w_row + w_step_off + byte, w_policy);
+                    } else {
+                        cp_async16_cg(sm_w + row * kWStride + byte,
+                                      w + static_cast<size_t>(wr) * w_row + w_step_off + byte);
+                    }
                 } else {
                     cp_async16_ca(sm_w + row * kWStride + byte,
                                   w + static_cast<size_t>(wr) * w_row + w_step_off + byte);
@@ -1160,24 +1196,26 @@ __device__ __forceinline__ void nvfp4_tc_grouped_impl(
 #endif
 }
 
-template <int BM, int BN, int WM, int WN, int KK, bool CG_W>
+template <int BM, int BN, int WM, int WN, int KK, bool CG_W, bool EVICT_W = false>
 __global__ void __launch_bounds__(WM * WN * 32, (KK == 128 && BM == 64) ? 4 : ((BN == 16 && WM * WN == 4) ? 3 : 2))
 nvfp4_tc_gu_kernel(const void* const* __restrict__ table, const WideGroups* __restrict__ grp,
                    size_t up_off, size_t gu_row, int n_expert, int n_ff, int n_embd,
                    const uint8_t* __restrict__ xq, const float* __restrict__ x_scales, size_t x_row,
                    float* __restrict__ gu_out) {
-    nvfp4_tc_grouped_impl<true, BM, BN, WM, WN, KK, CG_W>(table, grp, up_off, gu_row, n_expert, n_ff, n_embd,
-                                                          xq, x_scales, x_row, gu_out, static_cast<int64_t>(2 * n_ff));
+    nvfp4_tc_grouped_impl<true, BM, BN, WM, WN, KK, CG_W, EVICT_W>(
+        table, grp, up_off, gu_row, n_expert, n_ff, n_embd, xq, x_scales, x_row, gu_out,
+        static_cast<int64_t>(2 * n_ff));
 }
 
-template <int BM, int BN, int WM, int WN, int KK, bool CG_W>
+template <int BM, int BN, int WM, int WN, int KK, bool CG_W, bool EVICT_W = false>
 __global__ void __launch_bounds__(WM * WN * 32, (KK == 128 && BM == 64) ? 4 : ((BN == 16 && WM * WN == 4) ? 3 : 2))
 nvfp4_tc_down_kernel(const void* const* __restrict__ table, const WideGroups* __restrict__ grp,
                      size_t down_off, size_t d_row, int n_expert, int n_embd, int n_ff,
                      const uint8_t* __restrict__ hq, const float* __restrict__ h_scales, size_t h_row,
                      float* __restrict__ out) {
-    nvfp4_tc_grouped_impl<false, BM, BN, WM, WN, KK, CG_W>(table, grp, down_off, d_row, n_expert, n_embd, n_ff,
-                                                           hq, h_scales, h_row, out, static_cast<int64_t>(n_embd));
+    nvfp4_tc_grouped_impl<false, BM, BN, WM, WN, KK, CG_W, EVICT_W>(
+        table, grp, down_off, d_row, n_expert, n_embd, n_ff, hq, h_scales, h_row, out,
+        static_cast<int64_t>(n_embd));
 }
 
 // ---------------- Per-(Device, Stream) Scratch Helpers ----------------
@@ -1275,7 +1313,39 @@ bool ensure_scratch(int dev, cudaStream_t key_stream, bool need_grp, size_t need
     return true;
 }
 
-template <int BM, int BN, int WM, int WN, bool CG_W>
+template <bool STREAM_W>
+void launch_gemv_path(const MoeNvfp4Sm120Args& args, const ScratchSnapshot& sc, int rr, cudaStream_t cs) {
+    const size_t gu_row = static_cast<size_t>(args.n_embd / kBlock) * kBlockBytes;
+    const size_t d_row = static_cast<size_t>(args.n_ff / kBlock) * kBlockBytes;
+    if (args.n_tok == 1) {
+        const unsigned gx_gu = static_cast<unsigned>((args.n_ff + 7) / 8);
+        const unsigned gx_dn = static_cast<unsigned>((args.n_embd + 15) / 16);
+        nvfp4_gu_swiglu_gemv_kernel<256, 1, STREAM_W><<<dim3(gx_gu, static_cast<unsigned>(rr)), 256, 0, cs>>>(
+            args.table, args.ids, nullptr, args.up_off, gu_row, args.x, args.h_buf,
+            args.gate_scale, args.up_scale, args.clamp_limit, args.n_expert, rr, args.n_used, args.n_embd, args.n_ff);
+        ck_launch("nvfp4_gu_swiglu_gemv_kernel<256,1>");
+        nvfp4_down_gemv_kernel<256, 1, 2, STREAM_W><<<dim3(gx_dn, static_cast<unsigned>(rr)), 256, 0, cs>>>(
+            args.table, args.ids, nullptr, args.down_off, d_row, args.h_buf, args.out,
+            args.n_expert, rr, args.n_ff, args.n_embd);
+        ck_launch("nvfp4_down_gemv_kernel<256,1,2>");
+        return;
+    }
+    const unsigned gx_gu = static_cast<unsigned>((args.n_ff + 3) / 4);
+    const unsigned gx_dn = static_cast<unsigned>((args.n_embd + 15) / 16);
+    nvfp4_moe_group_wide_kernel<8><<<1, 512, 0, cs>>>(args.ids, rr, args.n_used, args.n_expert, sc.grp);
+    ck_launch("nvfp4_moe_group_wide_kernel<8>");
+    const unsigned gy = static_cast<unsigned>(max_tiles_bound(rr, args.n_expert, 8));
+    nvfp4_gu_swiglu_gemv_kernel<128, 8, STREAM_W><<<dim3(gx_gu, gy), 128, 0, cs>>>(
+        args.table, args.ids, sc.grp, args.up_off, gu_row, args.x, args.h_buf,
+        args.gate_scale, args.up_scale, args.clamp_limit, args.n_expert, rr, args.n_used, args.n_embd, args.n_ff);
+    ck_launch("nvfp4_gu_swiglu_gemv_kernel<128,8>");
+    nvfp4_down_gemv_kernel<128, 8, 4, STREAM_W><<<dim3(gx_dn, gy), 128, 0, cs>>>(
+        args.table, args.ids, sc.grp, args.down_off, d_row, args.h_buf, args.out,
+        args.n_expert, rr, args.n_ff, args.n_embd);
+    ck_launch("nvfp4_down_gemv_kernel<128,8,4>");
+}
+
+template <int BM, int BN, int WM, int WN, bool CG_W, bool EVICT_W = false>
 void run_tc_path(const MoeNvfp4Sm120Args& a, const ScratchSnapshot& sc, cudaStream_t cs) {
     const int rr = a.n_tok * a.n_used;
     const size_t gu_row = static_cast<size_t>(a.n_embd / kBlock) * kBlockBytes;
@@ -1313,10 +1383,10 @@ void run_tc_path(const MoeNvfp4Sm120Args& a, const ScratchSnapshot& sc, cudaStre
     const bool dn_k256 = (a.n_ff % 256 == 0) && off_16_aligned;
 
     if (gu_k256) {
-        nvfp4_tc_gu_kernel<BM, BN, WM, WN, 256, CG_W><<<grid_gu, WM * WN * 32, 0, cs>>>(
+        nvfp4_tc_gu_kernel<BM, BN, WM, WN, 256, CG_W, EVICT_W><<<grid_gu, WM * WN * 32, 0, cs>>>(
             a.table, sc.grp, a.up_off, gu_row, a.n_expert, a.n_ff, a.n_embd, sc.xq, x_scales, x_row, a.g_buf);
     } else {
-        nvfp4_tc_gu_kernel<BM, BN, WM, WN, 128, CG_W><<<grid_gu, WM * WN * 32, 0, cs>>>(
+        nvfp4_tc_gu_kernel<BM, BN, WM, WN, 128, CG_W, false><<<grid_gu, WM * WN * 32, 0, cs>>>(
             a.table, sc.grp, a.up_off, gu_row, a.n_expert, a.n_ff, a.n_embd, sc.xq, x_scales, x_row, a.g_buf);
     }
     ck_launch("nvfp4_tc_gu_kernel");
@@ -1337,10 +1407,10 @@ void run_tc_path(const MoeNvfp4Sm120Args& a, const ScratchSnapshot& sc, cudaStre
 
     const dim3 grid_dn(static_cast<unsigned>((a.n_embd + BM - 1) / BM), gy);
     if (dn_k256) {
-        nvfp4_tc_down_kernel<BM, BN, WM, WN, 256, CG_W><<<grid_dn, WM * WN * 32, 0, cs>>>(
+        nvfp4_tc_down_kernel<BM, BN, WM, WN, 256, CG_W, EVICT_W><<<grid_dn, WM * WN * 32, 0, cs>>>(
             a.table, sc.grp, a.down_off, d_row, a.n_expert, a.n_embd, a.n_ff, sc.hq, h_scales, h_row, a.out);
     } else {
-        nvfp4_tc_down_kernel<BM, BN, WM, WN, 128, CG_W><<<grid_dn, WM * WN * 32, 0, cs>>>(
+        nvfp4_tc_down_kernel<BM, BN, WM, WN, 128, CG_W, false><<<grid_dn, WM * WN * 32, 0, cs>>>(
             a.table, sc.grp, a.down_off, d_row, a.n_expert, a.n_embd, a.n_ff, sc.hq, h_scales, h_row, a.out);
     }
     ck_launch("nvfp4_tc_down_kernel");
@@ -1351,12 +1421,41 @@ void run_tc_path(const MoeNvfp4Sm120Args& a, const ScratchSnapshot& sc, cudaStre
 bool moe_nvfp4_sm120_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = []() noexcept { const char* v = strata::poly::env::env_str("STRATA_POLY_CUDA_MOE_NVFP4"); return v != nullptr && batch_df2_env_truthy(v); }();
+    if (!cuda_detail::cuda_autotune_enabled()) return false;
+    static const bool env_on = []() noexcept {
+        const char* v = strata::poly::env::env_str("STRATA_POLY_CUDA_MOE_NVFP4");
+        return v != nullptr && batch_df2_env_truthy(v);
+    }();
     return env_on;
 }
 
 void moe_nvfp4_sm120_set_override(int mode) noexcept {
     g_override.store(mode, std::memory_order_relaxed);
+}
+
+bool moe_nvfp4_l2_stream_enabled() noexcept {
+    const int ov = g_l2_stream_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (!cuda_detail::cuda_autotune_enabled()) return false;
+    int env = g_l2_stream_env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        env = cuda_detail::parse_optional_bool_str(
+            strata::poly::env::env_str("STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM"));
+        g_l2_stream_env_cache.store(env, std::memory_order_relaxed);
+    }
+    return env == 1;
+}
+
+void moe_nvfp4_l2_stream_override(int mode) noexcept {
+    g_l2_stream_override.store(mode, std::memory_order_relaxed);
+}
+
+void moe_nvfp4_l2_stream_reset_env_cache_for_test() noexcept {
+    g_l2_stream_env_cache.store(-2, std::memory_order_relaxed);
+}
+
+int moe_nvfp4_sm120_tc_min_tokens() noexcept {
+    return moe_nvfp4_l2_stream_enabled() ? 9 : 6;
 }
 
 bool moe_nvfp4_sm120_built(void* stream) noexcept {
@@ -1397,18 +1496,24 @@ bool moe_nvfp4_sm120_built(void* stream) noexcept {
 
     cudaFuncAttributes fa{};
     const bool attrs_ok =
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_gu_swiglu_gemv_kernel<256, 1>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_down_gemv_kernel<256, 1, 2>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_gu_swiglu_gemv_kernel<128, 8>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_down_gemv_kernel<128, 8, 4>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 16, 4, 1, 256, true>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 16, 4, 1, 128, true>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 32, 4, 1, 256, false>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 32, 4, 1, 128, false>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 16, 4, 1, 256, true>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 16, 4, 1, 128, true>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 32, 4, 1, 256, false>) == cudaSuccess &&
-        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 32, 4, 1, 128, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_gu_swiglu_gemv_kernel<256, 1, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_down_gemv_kernel<256, 1, 2, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_gu_swiglu_gemv_kernel<128, 8, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_down_gemv_kernel<128, 8, 4, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_gu_swiglu_gemv_kernel<256, 1, true>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_down_gemv_kernel<256, 1, 2, true>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_gu_swiglu_gemv_kernel<128, 8, true>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_down_gemv_kernel<128, 8, 4, true>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 16, 4, 1, 256, true, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 16, 4, 1, 256, true, true>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 16, 4, 1, 128, true, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 32, 4, 1, 256, false, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_gu_kernel<64, 32, 4, 1, 128, false, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 16, 4, 1, 256, true, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 16, 4, 1, 256, true, true>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 16, 4, 1, 128, true, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 32, 4, 1, 256, false, false>) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, (const void*) nvfp4_tc_down_kernel<64, 32, 4, 1, 128, false, false>) == cudaSuccess &&
         cudaFuncGetAttributes(&fa, (const void*) nvfp4_fused_route_group_x2q_kernel<16>) == cudaSuccess;
     if (!attrs_ok) {
         if (!pending) (void) cudaGetLastError();
@@ -1551,7 +1656,9 @@ bool moe_nvfp4_sm120_run(const MoeNvfp4Sm120Args& args, void* stream) {
     if (((reinterpret_cast<uintptr_t>(args.x) | reinterpret_cast<uintptr_t>(args.out)) & 15u) != 0u) return false;
     if (((args.up_off | args.down_off) & 7u) != 0u) return false;
 
-    const bool use_tc = (args.n_tok >= 6);
+    const bool l2_stream = moe_nvfp4_l2_stream_enabled();
+    const int tc_min = l2_stream ? 9 : 6;
+    const bool use_tc = (args.n_tok >= tc_min);
     if (args.router_logits != nullptr) {
         if (!use_tc || !args.route_ids || !args.wts ||
             args.n_expert > 256 || args.n_used > 16 || args.n_tok > 32 ||
@@ -1597,46 +1704,59 @@ bool moe_nvfp4_sm120_run(const MoeNvfp4Sm120Args& args, void* stream) {
         }
     }
 
-    if (args.n_tok == 1) {
-        const size_t gu_row = static_cast<size_t>(args.n_embd / kBlock) * kBlockBytes;
-        const size_t d_row = static_cast<size_t>(args.n_ff / kBlock) * kBlockBytes;
-        const unsigned gx_gu = static_cast<unsigned>((args.n_ff + 7) / 8);
-        const unsigned gx_dn = static_cast<unsigned>((args.n_embd + 15) / 16);
-        nvfp4_gu_swiglu_gemv_kernel<256, 1><<<dim3(gx_gu, static_cast<unsigned>(rr)), 256, 0, cs>>>(
-            args.table, args.ids, nullptr, args.up_off, gu_row, args.x, args.h_buf,
-            args.gate_scale, args.up_scale, args.clamp_limit, args.n_expert, rr, args.n_used, args.n_embd, args.n_ff);
-        ck_launch("nvfp4_gu_swiglu_gemv_kernel<256,1>");
-        nvfp4_down_gemv_kernel<256, 1, 2><<<dim3(gx_dn, static_cast<unsigned>(rr)), 256, 0, cs>>>(
-            args.table, args.ids, nullptr, args.down_off, d_row, args.h_buf, args.out,
-            args.n_expert, rr, args.n_ff, args.n_embd);
-        ck_launch("nvfp4_down_gemv_kernel<256,1,2>");
-        return true;
-    }
-
-    if (args.n_tok <= 5) {
-        const size_t gu_row = static_cast<size_t>(args.n_embd / kBlock) * kBlockBytes;
-        const size_t d_row = static_cast<size_t>(args.n_ff / kBlock) * kBlockBytes;
-        const unsigned gx_gu = static_cast<unsigned>((args.n_ff + 3) / 4);
-        const unsigned gx_dn = static_cast<unsigned>((args.n_embd + 15) / 16);
-        nvfp4_moe_group_wide_kernel<8><<<1, 512, 0, cs>>>(args.ids, rr, args.n_used, args.n_expert, sc.grp);
-        ck_launch("nvfp4_moe_group_wide_kernel<8>");
-        const unsigned gy = static_cast<unsigned>(max_tiles_bound(rr, args.n_expert, 8));
-        nvfp4_gu_swiglu_gemv_kernel<128, 8><<<dim3(gx_gu, gy), 128, 0, cs>>>(
-            args.table, args.ids, sc.grp, args.up_off, gu_row, args.x, args.h_buf,
-            args.gate_scale, args.up_scale, args.clamp_limit, args.n_expert, rr, args.n_used, args.n_embd, args.n_ff);
-        ck_launch("nvfp4_gu_swiglu_gemv_kernel<128,8>");
-        nvfp4_down_gemv_kernel<128, 8, 4><<<dim3(gx_dn, gy), 128, 0, cs>>>(
-            args.table, args.ids, sc.grp, args.down_off, d_row, args.h_buf, args.out,
-            args.n_expert, rr, args.n_ff, args.n_embd);
-        ck_launch("nvfp4_down_gemv_kernel<128,8,4>");
+    if (!use_tc) {
+        if (l2_stream) launch_gemv_path<true>(args, sc, rr, cs);
+        else launch_gemv_path<false>(args, sc, rr, cs);
         return true;
     }
 
     if (args.n_tok <= 32) {
-        run_tc_path<64, 16, 4, 1, true>(args, sc, cs);
+        if (l2_stream) run_tc_path<64, 16, 4, 1, true, true>(args, sc, cs);
+        else run_tc_path<64, 16, 4, 1, true, false>(args, sc, cs);
     } else {
-        run_tc_path<64, 32, 4, 1, false>(args, sc, cs);
+        run_tc_path<64, 32, 4, 1, false, false>(args, sc, cs);
     }
+    return true;
+}
+
+bool moe_nvfp4_sm120_run_gemv_nostream_for_test(const MoeNvfp4Sm120Args& args, void* stream) {
+    if (!args.table || !args.ids || !args.x || !args.h_buf || !args.out) return false;
+    if (args.n_expert <= 0 || args.n_tok < 1 || args.n_tok > 8 || args.n_used < 1) return false;
+    const int64_t rr64 = static_cast<int64_t>(args.n_tok) * static_cast<int64_t>(args.n_used);
+    if (rr64 < 1 || rr64 > kMoeNvfp4Sm120MaxSlots) return false;
+    if (args.n_embd < 128 || (args.n_embd % 128) != 0) return false;
+    if (args.n_ff < 128 || (args.n_ff % 128) != 0) return false;
+    if (((reinterpret_cast<uintptr_t>(args.x) | reinterpret_cast<uintptr_t>(args.h_buf) |
+          reinterpret_cast<uintptr_t>(args.out)) &
+         15u) != 0u) {
+        return false;
+    }
+    if (((args.up_off | args.down_off) & 7u) != 0u) return false;
+
+    const bool pending = cudaPeekAtLastError() != cudaSuccess;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
+        if (!pending) (void) cudaGetLastError();
+        return false;
+    }
+    const cudaStream_t cs = to_cuda_stream(stream);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &cap_st) != cudaSuccess) {
+        if (!pending) (void) cudaGetLastError();
+        return false;
+    }
+    if (!moe_nvfp4_sm120_built(stream)) return false;
+
+    const int rr = static_cast<int>(rr64);
+    const bool need_grp = (args.n_tok >= 2);
+    ScratchSnapshot sc{};
+    if (need_grp) {
+        if (!try_get_scratch(dev, cs, true, 0u, 0u, sc)) {
+            if (cap_st != cudaStreamCaptureStatusNone) return false;
+            if (!ensure_scratch(dev, cs, true, 0u, 0u, &sc)) return false;
+        }
+    }
+    launch_gemv_path<false>(args, sc, rr, cs);
     return true;
 }
 

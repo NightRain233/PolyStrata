@@ -38,6 +38,7 @@ inline bool wide_q6k_r128_enabled() noexcept { return false; }
 inline void wide_q6k_r128_override(int) noexcept {}
 inline bool wide_fast_n2_enabled() noexcept { return false; }
 inline void wide_fast_n2_override(int) noexcept {}
+inline void wide_fast_n2_reset_env_cache_for_test() noexcept {}
 #else
 namespace detail {
 inline constexpr bool parse_wide_exact_one_env(const char* v) noexcept {
@@ -54,6 +55,10 @@ inline std::atomic<int>& wide_q6k_r128_override_ref() noexcept {
 inline std::atomic<int>& wide_fast_n2_override_ref() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
+}
+inline std::atomic<int>& wide_fast_n2_env_cache_ref() noexcept {
+    static std::atomic<int> cached{-1};
+    return cached;
 }
 }  // namespace detail
 
@@ -94,20 +99,31 @@ inline void wide_q6k_r128_override(int mode) noexcept {
     detail::wide_q6k_r128_override_ref().store(mode, std::memory_order_relaxed);
 }
 
-/// True on CUDA SM80+ when STRATA_POLY_WIDE_MMA_FAST_N2=1 (strictly opt-in, default false).
+/// True on CUDA SM80+ when STRATA_POLY_WIDE_MMA_FAST_N2=1 (strictly opt-in, default false;
+/// forced OFF atomically when STRATA_CUDA_AUTOTUNE=0 unless overridden via wide_fast_n2_override).
 /// Extends fast K-quant MMA (Q4_K/Q5_K/Q6_K) down to ncols == 2.
 inline bool wide_fast_n2_enabled() noexcept {
     const int ov = detail::wide_fast_n2_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env = []() noexcept {
-        return detail::parse_wide_exact_one_env(strata::poly::env::env_str("STRATA_POLY_WIDE_MMA_FAST_N2"));
-    }();
-    return env;
+#if !defined(STRATA_HIP_GFX906)
+    if (!cuda_detail::cuda_autotune_enabled()) return false;
+#endif
+    int cached = detail::wide_fast_n2_env_cache_ref().load(std::memory_order_relaxed);
+    if (cached < 0) {
+        cached = detail::parse_wide_exact_one_env(strata::poly::env::env_str("STRATA_POLY_WIDE_MMA_FAST_N2")) ? 1 : 0;
+        detail::wide_fast_n2_env_cache_ref().store(cached, std::memory_order_relaxed);
+    }
+    return cached != 0;
 }
 
 /// Test override for STRATA_POLY_WIDE_MMA_FAST_N2: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
 inline void wide_fast_n2_override(int mode) noexcept {
     detail::wide_fast_n2_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// Resets cached STRATA_POLY_WIDE_MMA_FAST_N2 env state for unit tests mutating process environment variables.
+inline void wide_fast_n2_reset_env_cache_for_test() noexcept {
+    detail::wide_fast_n2_env_cache_ref().store(-1, std::memory_order_relaxed);
 }
 #endif
 

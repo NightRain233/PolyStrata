@@ -17,6 +17,7 @@ using strata::poly::cuda_qsa_topk_split_enabled;
 using strata::poly::cuda_qsa_topk_split_override;
 using strata::poly::cuda_sm120_opt_reset_env_cache_for_test;
 using strata::poly::parse_cuda_sm120_opt_flag;
+using strata::poly::parse_cuda_sm120_opt_tri;
 using strata::poly::resolve_cuda_sm120_opt_flag;
 
 namespace {
@@ -45,6 +46,19 @@ static_assert(!resolve_cuda_sm120_opt_flag(nullptr, true));
 static_assert(!resolve_cuda_sm120_opt_flag("0", true));
 static_assert(resolve_cuda_sm120_opt_flag("1", true));
 static_assert(resolve_cuda_sm120_opt_flag("ON", true));
+static_assert(parse_cuda_sm120_opt_tri(nullptr) == -1);
+static_assert(parse_cuda_sm120_opt_tri("") == -1);
+static_assert(parse_cuda_sm120_opt_tri("0") == 0);
+static_assert(parse_cuda_sm120_opt_tri("false") == 0);
+static_assert(parse_cuda_sm120_opt_tri("1") == 1);
+static_assert(parse_cuda_sm120_opt_tri("On") == 1);
+static_assert(resolve_cuda_sm120_opt_flag(nullptr, true, true));
+static_assert(resolve_cuda_sm120_opt_flag("", true, true));
+static_assert(!resolve_cuda_sm120_opt_flag("0", true, true));
+static_assert(!resolve_cuda_sm120_opt_flag("false", true, true));
+static_assert(!resolve_cuda_sm120_opt_flag(nullptr, false, true));
+static_assert(!resolve_cuda_sm120_opt_flag("1", false, true));
+static_assert(resolve_cuda_sm120_opt_flag("1", true, false));
 
 int g_checks = 0;
 int g_failed = 0;
@@ -155,6 +169,121 @@ void test_switch(const char* env_name, bool (*enabled_fn)() noexcept, void (*ove
 #endif
 }
 
+void test_tier_defaults_pinned() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    using namespace strata::poly::cuda_detail;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+
+    EnvRestore r_faux("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX");
+    EnvRestore r_lco("STRATA_POLY_CUDA_LOW_CTA_OCC");
+    EnvRestore r_dcg("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH");
+    EnvRestore r_qts("STRATA_POLY_CUDA_QSA_TOPK_SPLIT");
+    set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+    set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
+    set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", nullptr);
+    set_env_var("STRATA_POLY_CUDA_QSA_TOPK_SPLIT", nullptr);
+    cuda_sm120_opt_reset_env_cache_for_test();
+    cuda_moe_nvfp4_fused_aux_override(-1);
+    cuda_low_cta_occ_override(-1);
+    cuda_draft_chain_graph_override(-1);
+    cuda_qsa_topk_split_override(-1);
+
+    // Synthetic topologies (never dependent on build host GPU).
+    CudaHwTopo t96{};
+    t96.sm_major = 12;
+    t96.sm_minor = 0;
+    t96.sm_count = 188;
+    t96.total_vram_bytes = 96 * kGiB;
+    t96.host_ram_bytes = 128 * kGiB;
+
+    CudaHwTopo t89{};
+    t89.sm_major = 8;
+    t89.sm_minor = 9;
+    t89.sm_count = 128;
+    t89.total_vram_bytes = 24 * kGiB;
+    t89.host_ram_bytes = 64 * kGiB;
+
+    CudaHwTopo tw8{};
+    tw8.sm_major = 12;
+    tw8.sm_minor = 0;
+    tw8.sm_count = 26;
+    tw8.total_vram_bytes = 8 * kGiB;
+    tw8.host_ram_bytes = 32 * kGiB;
+    tw8.is_windows = true;
+    tw8.is_wddm = true;
+
+    CudaHwTopo tgb10{};
+    tgb10.sm_major = 12;
+    tgb10.sm_minor = 1;
+    tgb10.sm_count = 48;
+    tgb10.total_vram_bytes = 128 * kGiB;
+    tgb10.host_ram_bytes = 128 * kGiB;
+
+    CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.free_vram_bytes = 20 * kGiB;
+    CudaTierContext ctx_part{};
+    ctx_part.all_cached = false;
+
+    set_cuda_autotune_override_for_test(1);
+
+    // 1. sm120-96g-linux: fused_aux defaults ON; low_cta_occ, draft_chain_graph, and qsa_topk_split stay OFF.
+    set_active_cuda_tier_defaults(cuda_tier_defaults(t96, ctx_res, true));
+    CHECK(cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(!cuda_low_cta_occ_enabled());
+    CHECK(!cuda_draft_chain_graph_enabled());
+    CHECK(!cuda_qsa_topk_split_enabled());
+
+    // Explicit env=0 rolls back fused_aux on sm120-96g-linux; explicit env=1 opts in low_cta_occ.
+    set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", "0");
+    set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", "1");
+    cuda_sm120_opt_reset_env_cache_for_test();
+    CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(cuda_low_cta_occ_enabled());
+
+    // STRATA_CUDA_AUTOTUNE=0 rolls back BOTH tier-default fused_aux and explicit opt-in low_cta_occ atomically.
+    set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+    cuda_sm120_opt_reset_env_cache_for_test();
+    CHECK(cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(cuda_low_cta_occ_enabled());
+    set_cuda_autotune_override_for_test(0);
+    CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(!cuda_low_cta_occ_enabled());
+    set_cuda_autotune_override_for_test(1);
+    set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
+    cuda_sm120_opt_reset_env_cache_for_test();
+    CHECK(!cuda_low_cta_occ_enabled());
+
+    // 2. Non-96g tiers (sm89-24g, sm120-8g-wddm, sm121-gb10): default OFF when env unset, opt-in via env=1.
+    const CudaTierDefaults others[] = {
+        cuda_tier_defaults(t89, ctx_res, true),
+        cuda_tier_defaults(tw8, ctx_part, true),
+        cuda_tier_defaults(tgb10, ctx_res, true),
+    };
+    for (const auto& d : others) {
+        set_active_cuda_tier_defaults(d);
+        set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+        set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
+        cuda_sm120_opt_reset_env_cache_for_test();
+        CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+        CHECK(!cuda_low_cta_occ_enabled());
+
+        set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", "1");
+        set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", "1");
+        cuda_sm120_opt_reset_env_cache_for_test();
+        CHECK(cuda_moe_nvfp4_fused_aux_enabled());
+        CHECK(cuda_low_cta_occ_enabled());
+    }
+
+    reset_active_cuda_tier_defaults();
+    set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+    set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
+    cuda_sm120_opt_reset_env_cache_for_test();
+    set_cuda_autotune_override_for_test(-1);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +295,7 @@ int main() {
                 cuda_moe_nvfp4_fused_aux_override);
     test_switch("STRATA_POLY_CUDA_LOW_CTA_OCC", cuda_low_cta_occ_enabled,
                 cuda_low_cta_occ_override);
+    test_tier_defaults_pinned();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "cuda_sm120_decode_opt_policy_test: %d/%d FAILED\n", g_failed, g_checks);
