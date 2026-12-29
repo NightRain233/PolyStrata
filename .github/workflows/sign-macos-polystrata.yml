@@ -1,0 +1,284 @@
+name: Sign macOS PolyStrata archive
+
+# Cross-platform macOS arm64 Developer ID signing (and optional Apple notarization) for PolyStrata
+# release tarballs using rcodesign on ubuntu-24.04 (no macOS runner required). On pull requests or
+# when Developer ID secrets are not configured, the workflow emits a notice and runs dry-run /
+# bundle unit validation cleanly.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag containing the macOS arm64 archive (for example v0.2.20)'
+        required: false
+        default: ''
+        type: string
+      archive_name:
+        description: 'Release asset name to sign'
+        required: false
+        default: 'polystrata-macos-arm64.tar.gz'
+        type: string
+      upload:
+        description: 'Upload signed archive, .sha256, and updated checksum manifests back to the GitHub release'
+        required: false
+        default: false
+        type: boolean
+  pull_request:
+    paths:
+      - '.github/workflows/sign-macos-polystrata.yml'
+      - 'tools/packaging/mac/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign-macos-polystrata-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  APPLE_CODESIGN_VERSION: 0.29.0
+  APPLE_CODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+
+jobs:
+  validate:
+    name: Validate macOS packaging and signing dry-run
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Notice when running in pull_request dry-run mode
+        if: ${{ github.event_name == 'pull_request' }}
+        run: echo "::notice::Pull request event detected; running macOS bundle and rcodesign dry-run validation without Developer ID secrets."
+      - name: Run macOS bundle and signing dry-run unit tests
+        run: python3 -m unittest tools/packaging/test_polystrata_macos_bundle.py tools/packaging/test_verify_poly_mac_archive.py -v
+
+  sign:
+    name: Sign macOS arm64 release archive
+    needs: validate
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check signing prerequisites
+        id: gate
+        env:
+          HAS_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' }}
+          HAS_PWD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD != '' }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+        run: |
+          set -eu
+          if [ "$HAS_P12" != "true" ] || [ "$HAS_PWD" != "true" ]; then
+            echo "::notice::MACOS_DEVELOPER_ID_P12_BASE64 or MACOS_DEVELOPER_ID_PASSWORD is not configured; skipping live signing."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::notice::No release_tag input provided; dry-run validation succeeded and live signing is skipped."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$ARCHIVE_NAME" in
+            ""|*/*|*..*|*[!A-Za-z0-9._+-]*)
+              echo "::error::Unsafe archive_name input: $ARCHIVE_NAME"
+              exit 1
+              ;;
+          esac
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned rcodesign
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        run: |
+          set -euo pipefail
+          name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/rcodesign.tar.gz" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$APPLE_CODESIGN_VERSION/$name.tar.gz"
+          echo "$APPLE_CODESIGN_SHA256  $RUNNER_TEMP/rcodesign.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP"
+          echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >> "$GITHUB_ENV"
+
+      - name: Download release archive
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/assets"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ARCHIVE_NAME" \
+            --dir "$RUNNER_TEMP/assets"
+          python3 tools/packaging/mac/sign_polystrata_macos.py \
+            "$RUNNER_TEMP/assets/$ARCHIVE_NAME" --dry-run
+
+      - name: Sign archive with Developer ID
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        env:
+          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys="$RUNNER_TEMP/signing"
+          mkdir -p "$keys"
+          printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | tr -d '[:space:]' | base64 -d > "$keys/developer-id.p12"
+          printf '%s' "$MACOS_DEVELOPER_ID_PASSWORD" > "$keys/developer-id.password"
+          python3 tools/packaging/mac/sign_polystrata_macos.py \
+            "$RUNNER_TEMP/assets/$ARCHIVE_NAME" \
+            --developer-id "$keys/developer-id.p12" \
+            --password-file "$keys/developer-id.password" \
+            --rcodesign "$RCODESIGN" \
+            --json
+          python3 tools/packaging/mac/package_polystrata_macos.py \
+            --verify "$RUNNER_TEMP/assets/$ARCHIVE_NAME"
+
+      - name: Notarize signed binaries (optional, requires MACOS_NOTARY_KEY_JSON)
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        env:
+          MACOS_NOTARY_KEY_JSON: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_NOTARY_KEY_JSON" ]; then
+            echo "::notice::MACOS_NOTARY_KEY_JSON is not configured; skipping Apple notarization (Developer ID signing succeeded)."
+            exit 0
+          fi
+          umask 077
+          keys="$RUNNER_TEMP/signing"
+          mkdir -p "$keys"
+          printf '%s' "$MACOS_NOTARY_KEY_JSON" > "$keys/notary-key.json"
+          # Apple Notary API accepts .zip/.dmg/.pkg (not .tar.gz); stage signed bundle preserving symlinks (-y).
+          notary_stage="$RUNNER_TEMP/notary-stage"
+          notary_zip="$RUNNER_TEMP/polystrata-notary.zip"
+          trap 'rm -rf "$notary_stage" "$notary_zip"' EXIT
+          rm -rf "$notary_stage" "$notary_zip"
+          mkdir -p "$notary_stage"
+          tar -xzf "$RUNNER_TEMP/assets/$ARCHIVE_NAME" -C "$notary_stage"
+          (cd "$notary_stage" && zip -yqr "$notary_zip" .)
+
+          set +e
+          submit_out=$("$RCODESIGN" notary-submit --api-key-file "$keys/notary-key.json" --wait "$notary_zip" 2>&1)
+          submit_rc=$?
+          set -e
+          printf '%s\n' "$submit_out"
+
+          submission_id=$(printf '%s\n' "$submit_out" | sed -n 's/.*created submission ID:[[:space:]]*\([0-9a-fA-F-]\{36\}\).*/\1/p' | head -1)
+          if [ -z "$submission_id" ]; then
+            echo "::error::Failed to parse Apple notarization submission ID from rcodesign notary-submit output (rc=$submit_rc)."
+            exit 1
+          fi
+
+          set +e
+          log_json=$("$RCODESIGN" notary-log --api-key-file "$keys/notary-key.json" "$submission_id" 2>&1)
+          log_rc=$?
+          set -e
+          printf '%s\n' "$log_json"
+
+          if [ "$log_rc" -ne 0 ]; then
+            echo "::error::Failed to retrieve Apple notarization log for submission $submission_id (rc=$log_rc)."
+            exit 1
+          fi
+          python3 - "$log_json" "$submit_rc" <<'PY'
+          import json, sys
+          payload = json.loads(sys.argv[1])
+          submit_rc = int(sys.argv[2])
+          status = payload.get("status") if isinstance(payload, dict) else None
+          if status != "Accepted" or submit_rc != 0:
+              raise SystemExit(
+                  f"Apple notarization failed (status={status!r}, submit_rc={submit_rc})"
+              )
+          print("Apple notarization verdict: Accepted")
+          PY
+
+      - name: Remove temporary signing keys
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
+
+      - name: Upload signed archive, checksum, and updated manifests to release
+        if: ${{ steps.gate.outputs.ready == 'true' && inputs.upload == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/assets"
+          archive_path="$assets/$ARCHIVE_NAME"
+          sha_path="$assets/$ARCHIVE_NAME.sha256"
+          new_sha=$(awk 'NF { print tolower($1); exit }' "$sha_path")
+          new_bytes=$(stat -c '%s' "$archive_path")
+
+          set -- "$archive_path" "$sha_path"
+
+          # Keep polystrata-manifest.txt and SHA256SUMS.txt synchronized when present on the release.
+          if gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "polystrata-manifest.txt" --dir "$assets" 2>/dev/null; then
+            python3 - "$assets/polystrata-manifest.txt" "$ARCHIVE_NAME" "$new_sha" "$new_bytes" <<'PY'
+          import sys
+          from pathlib import Path
+          p, arc_name, new_sha, new_bytes = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+          out = []
+          for line in p.read_text(encoding="utf-8").splitlines():
+              stripped = line.strip()
+              parts = stripped.split()
+              if len(parts) >= 4 and not stripped.startswith("#") and (parts[0] == "macos-arm64" or parts[2] == arc_name):
+                  out.append(f"{parts[0]} {parts[1]} {parts[2]} {new_sha} {new_bytes}")
+              else:
+                  out.append(line)
+          p.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+            set -- "$@" "$assets/polystrata-manifest.txt"
+          fi
+
+          if gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "SHA256SUMS.txt" --dir "$assets" 2>/dev/null; then
+            python3 - "$assets/SHA256SUMS.txt" "$ARCHIVE_NAME" "$new_sha" <<'PY'
+          import sys
+          from pathlib import Path
+          p, arc_name, new_sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          out = []
+          for line in p.read_text(encoding="utf-8").splitlines():
+              stripped = line.strip()
+              parts = stripped.split(None, 1)
+              if len(parts) == 2 and not stripped.startswith("#") and parts[1].lstrip("*").removeprefix("./") == arc_name:
+                  out.append(f"{new_sha}  {parts[1]}")
+              else:
+                  out.append(line)
+          p.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+            set -- "$@" "$assets/SHA256SUMS.txt"
+          fi
+
+          gh release upload "$RELEASE_TAG" "$@" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+      - name: Summary
+        if: always()
+        env:
+          READY: ${{ steps.gate.outputs.ready }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+          UPLOAD: ${{ inputs.upload }}
+        run: |
+          {
+            echo "### PolyStrata macOS signing"
+            if [ "$READY" = "true" ]; then
+              echo "- release: \`$RELEASE_TAG\`"
+              echo "- archive: \`$ARCHIVE_NAME\`"
+              echo "- uploaded: \`$UPLOAD\`"
+            else
+              echo "- live signing skipped (secrets not configured or release_tag empty); dry-run validation passed."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

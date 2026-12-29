@@ -1,19 +1,23 @@
 name: Docker images
 
-# Builds the PolyStrata container images of one release from its engine packages and pushes them to ghcr.io.
-# Run by hand only (Actions tab -> Docker images -> Run workflow). Nothing starts it on its own.
+# Validates Docker build assets on pull requests and builds/publishes PolyStrata container images
+# to ghcr.io/simplexai-labs/polystrata on version tag pushes (upstream repo only) or manual
+# workflow_dispatch runs.
 #
-# For each flavor the job downloads the engine package from the release and checks it against the signed update feed
-# (tools/docker/fetch-engines.py: the feed's Ed25519 signature, the archive's SHA-256, the manifest hash, the package signature,
-# every file's hash), builds the image with tools/docker/build.sh and, only when "push" is on, pushes
-#   ghcr.io/niko1221/strata:<version>-<flavor>   and   ghcr.io/niko1221/strata:latest-<flavor>
-# The first run with "push" off builds everything without publishing it (a dry run).
+# For each flavor, tools/docker/fetch-engines.py verifies the signed update feed and engine archive,
+# tools/docker/build.sh builds the image, and only when push is allowed does the workflow publish:
+#   ghcr.io/simplexai-labs/polystrata:vX.Y.Z-<flavor>   (and :latest-<flavor> for stable tags)
+# plus top-level tags on the default flavor (cuda13, or the first available flavor):
+#   ghcr.io/simplexai-labs/polystrata:vX.Y.Z            (and :latest for stable tags)
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag whose engine packages go into the images (for example v0.2.7)'
+        description: 'Release tag whose engine packages go into the images (for example v0.2.20)'
         required: true
         type: string
       flavors:
@@ -27,48 +31,204 @@ on:
         default: false
         type: boolean
       latest:
-        description: 'Also move the latest-<flavor> tags (turn off for a pre-release or a test)'
+        description: 'Also move the latest / latest-<flavor> tags (automatically disabled for pre-releases containing -)'
         required: true
         default: true
         type: boolean
       source_ref:
-        description: 'Git ref of the tools/docker/Dockerfile.src and the Terminal sources (empty: the release tag)'
+        description: 'Git ref of tools/docker/Dockerfile.src and the Terminal sources (empty: the release tag)'
         required: false
         default: ''
         type: string
+      image:
+        description: 'Target container image repository (empty: ghcr.io/simplexai-labs/polystrata)'
+        required: false
+        default: ''
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/docker-images.yml'
+      - 'tools/docker/**'
 
 permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/niko1221/strata
+  IMAGE: ghcr.io/simplexai-labs/polystrata
+  DEFAULT_TAG_FLAVOR: cuda13
 
 jobs:
-  plan:
+  validate:
+    name: Validate Docker scripts and Dockerfiles
     runs-on: ubuntu-24.04
-    outputs:
-      flavors: ${{ steps.list.outputs.flavors }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || inputs.release_tag }}
-      - name: Which flavors does the release have a package for
-        id: list
-        env:
-          WANT: ${{ inputs.flavors }}
-          TAG: ${{ inputs.release_tag }}
+          persist-credentials: false
+      - name: Check Docker shell scripts syntax
         run: |
           set -eu
-          args="--release-tag $TAG --list --skip-missing"
-          [ -n "$WANT" ] && args="$args --flavors $WANT"
-          python3 tools/docker/fetch-engines.py $args > list.tsv
+          for script in \
+            tools/docker/entrypoint.sh \
+            tools/docker/strata-wrapper.sh \
+            tools/docker/healthcheck.sh \
+            tools/docker/build.sh \
+            tools/docker/publish.sh; do
+            sh -n "$script"
+          done
+          bash -n tools/docker/smoke-test.sh
+      - name: Check Dockerfile and Dockerfile.src directives
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          for rel in ("tools/docker/Dockerfile", "tools/docker/Dockerfile.src"):
+              text = Path(rel).read_text(encoding="utf-8")
+              for required in (
+                  "HEALTHCHECK",
+                  "STOPSIGNAL SIGTERM",
+                  'ENTRYPOINT ["/usr/bin/tini", "--", "/opt/strata/entrypoint.sh"]',
+                  'VOLUME ["/data"]',
+                  "STRATA_COMPONENTS_DIR=/opt/strata/components",
+              ):
+                  assert required in text, f"{rel} missing required directive: {required}"
+              assert "--mount=" not in text, f"{rel} uses BuildKit-only --mount="
+              assert not re.search(r"COPY\s+--chmod", text), f"{rel} uses BuildKit-only COPY --chmod"
+          print("Dockerfile directives OK")
+          PY
+      - name: Check fetch-engines.py CLI
+        run: python3 tools/docker/fetch-engines.py --help >/dev/null
+
+  plan:
+    needs: validate
+    if: ${{ github.event_name != 'pull_request' && (github.event_name != 'push' || github.repository == 'simplexai-labs/PolyStrata') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      has_flavors: ${{ steps.list.outputs.has_flavors }}
+      release_tag: ${{ steps.list.outputs.release_tag }}
+      version_tag: ${{ steps.list.outputs.version_tag }}
+      flavors: ${{ steps.list.outputs.flavors }}
+      default_flavor: ${{ steps.list.outputs.default_flavor }}
+      update_latest: ${{ steps.list.outputs.update_latest }}
+      target_image: ${{ steps.list.outputs.target_image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || inputs.release_tag || github.ref_name }}
+          persist-credentials: false
+      - name: Validate inputs and resolve flavors, primary tag flavor, and latest policy
+        id: list
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_FLAVORS: ${{ inputs.flavors }}
+          INPUT_LATEST: ${{ inputs.latest }}
+          INPUT_IMAGE: ${{ inputs.image }}
+          DEFAULT_IMAGE: ${{ env.IMAGE }}
+          PRIMARY_FLAVOR: ${{ env.DEFAULT_TAG_FLAVOR }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          else
+            tag="$INPUT_TAG"
+          fi
+          # Strictly validate tag, target_image, and INPUT_FLAVORS before writing GITHUB_OUTPUT.
+          if ! printf '%s\n' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' || [ "${tag#*..}" != "$tag" ]; then
+            echo "::error::Invalid release tag format: $tag" >&2
+            exit 1
+          fi
+          version_tag="v${tag#v}"
+          target_image="${INPUT_IMAGE:-$DEFAULT_IMAGE}"
+          if ! printf '%s\n' "$target_image" | grep -Eq '^[a-z0-9][a-z0-9._/-]*$' || [ "${target_image#*..}" != "$target_image" ] || [ "${target_image#*//}" != "$target_image" ]; then
+            echo "::error::Invalid target image repository: $target_image" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_FLAVORS" ] && ! printf '%s\n' "$INPUT_FLAVORS" | grep -Eq '^[a-z0-9,-]+$'; then
+            echo "::error::Invalid flavors input: $INPUT_FLAVORS" >&2
+            exit 1
+          fi
+
+          is_prerelease="false"
+          case "$version_tag" in
+            *-*) is_prerelease="true" ;;
+          esac
+
+          if [ "$is_prerelease" = "true" ]; then
+            update_latest="false"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            update_latest="true"
+          elif [ "$INPUT_LATEST" = "true" ]; then
+            update_latest="true"
+          else
+            update_latest="false"
+          fi
+
+          set -- --release-tag "$tag" --list --skip-missing
+          if [ -n "$INPUT_FLAVORS" ]; then
+            set -- "$@" --flavors "$INPUT_FLAVORS"
+          fi
+          set +e
+          python3 tools/docker/fetch-engines.py "$@" > list.tsv 2> fetch.err
+          fetch_rc=$?
+          set -e
+          if [ -s fetch.err ]; then
+            cat fetch.err >&2
+          fi
+          if [ "$fetch_rc" -ne 0 ]; then
+            if [ "$EVENT_NAME" = "push" ]; then
+              echo "::notice::No verified engine feed/packages found for tag $tag; skipping Docker image build."
+              {
+                echo "has_flavors=false"
+                echo "flavors=[]"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit "$fetch_rc"
+          fi
           cat list.tsv
+
           flavors=$(awk -F'\t' '$3 != "SKIP" {printf "%s\"%s\"", (n++ ? "," : ""), $1}' list.tsv)
-          [ -n "$flavors" ] || { echo "the release has no engine package for any requested flavor"; exit 1; }
-          echo "flavors=[$flavors]" >> "$GITHUB_OUTPUT"
+          if [ -z "$flavors" ]; then
+            if [ "$EVENT_NAME" = "push" ]; then
+              echo "::notice::Release $tag has no engine package for any requested flavor; skipping Docker image build."
+              {
+                echo "has_flavors=false"
+                echo "flavors=[]"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "the release has no engine package for any requested flavor" >&2
+            exit 1
+          fi
+
+          default_flavor=$(awk -F'\t' -v pref="$PRIMARY_FLAVOR" '
+            $3 != "SKIP" {
+              if (!first) first = $1
+              if ($1 == pref) chosen = $1
+            }
+            END { print (chosen ? chosen : first) }
+          ' list.tsv)
+
+          {
+            echo "has_flavors=true"
+            echo "release_tag=$tag"
+            echo "version_tag=$version_tag"
+            echo "flavors=[$flavors]"
+            echo "default_flavor=$default_flavor"
+            echo "update_latest=$update_latest"
+            echo "target_image=$target_image"
+          } >> "$GITHUB_OUTPUT"
 
   image:
     needs: plan
+    if: ${{ github.event_name != 'pull_request' && needs.plan.outputs.has_flavors == 'true' && (github.event_name != 'push' || github.repository == 'simplexai-labs/PolyStrata') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -82,33 +242,76 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || inputs.release_tag }}
+          ref: ${{ inputs.source_ref || needs.plan.outputs.release_tag }}
+          persist-credentials: false
       - name: Free disk space (the runner has about 14 GB; a package plus its image needs about 10 GB)
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           docker system prune -af >/dev/null 2>&1 || true
           df -h /
       - name: Log in to ghcr.io
-        if: ${{ inputs.push }}
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'simplexai-labs/PolyStrata') || (github.event_name == 'workflow_dispatch' && inputs.push) }}
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REGISTRY_USER: ${{ github.actor }}
         run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-      - name: Fetch, verify, build (and push when push is on)
+      - name: Fetch, verify, build (and push when push is permitted)
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+          VERSION_TAG: ${{ needs.plan.outputs.version_tag }}
           FLAVOR: ${{ matrix.flavor }}
-          PUSH: ${{ inputs.push && '--push' || '' }}
-          LATEST: ${{ !inputs.latest && '--no-latest' || '' }}
+          DEFAULT_FLAVOR: ${{ needs.plan.outputs.default_flavor }}
+          TARGET_IMAGE: ${{ needs.plan.outputs.target_image }}
+          UPDATE_LATEST: ${{ needs.plan.outputs.update_latest }}
+          ALLOW_PUSH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'simplexai-labs/PolyStrata') || (github.event_name == 'workflow_dispatch' && inputs.push) }}
         run: |
-          tools/docker/publish.sh --release-tag "$TAG" --flavors "$FLAVOR" --image "$IMAGE" $PUSH $LATEST
+          set -eu
+          set -- --release-tag "$TAG" --version "$VERSION_TAG" --flavors "$FLAVOR" --image "$TARGET_IMAGE"
+          if [ "$ALLOW_PUSH" = "true" ]; then
+            set -- "$@" --push
+          fi
+          if [ "$UPDATE_LATEST" != "true" ]; then
+            set -- "$@" --no-latest
+          fi
+          if [ "$FLAVOR" = "$DEFAULT_FLAVOR" ]; then
+            set -- "$@" --keep-images
+          fi
+
+          tools/docker/publish.sh "$@"
+
+          if [ "$FLAVOR" = "$DEFAULT_FLAVOR" ]; then
+            src_img="$TARGET_IMAGE:$VERSION_TAG-$FLAVOR"
+            docker tag "$src_img" "$TARGET_IMAGE:$VERSION_TAG"
+            if [ "$UPDATE_LATEST" = "true" ]; then
+              docker tag "$src_img" "$TARGET_IMAGE:latest"
+            fi
+            if [ "$ALLOW_PUSH" = "true" ]; then
+              docker push "$TARGET_IMAGE:$VERSION_TAG"
+              if [ "$UPDATE_LATEST" = "true" ]; then
+                docker push "$TARGET_IMAGE:latest"
+              fi
+              docker rmi "$TARGET_IMAGE:$VERSION_TAG" "$src_img" >/dev/null 2>&1 || true
+              if [ "$UPDATE_LATEST" = "true" ]; then
+                docker rmi "$TARGET_IMAGE:latest" "$TARGET_IMAGE:latest-$FLAVOR" >/dev/null 2>&1 || true
+              fi
+            fi
+          fi
       - name: Summary
         if: ${{ always() }}
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          VERSION_TAG: ${{ needs.plan.outputs.version_tag }}
+          FLAVOR: ${{ matrix.flavor }}
+          DEFAULT_FLAVOR: ${{ needs.plan.outputs.default_flavor }}
+          TARGET_IMAGE: ${{ needs.plan.outputs.target_image }}
+          UPDATE_LATEST: ${{ needs.plan.outputs.update_latest }}
+          ALLOW_PUSH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'simplexai-labs/PolyStrata') || (github.event_name == 'workflow_dispatch' && inputs.push) }}
         run: |
           {
-            echo "### ${{ matrix.flavor }}"
-            echo "- release: ${{ inputs.release_tag }}, pushed: ${{ inputs.push }}"
-            echo "- image: \`$IMAGE:${INPUT_TAG#v}-${{ matrix.flavor }}\`"
+            echo "### $FLAVOR"
+            echo "- release: \`$RELEASE_TAG\`, pushed: \`$ALLOW_PUSH\`, latest: \`$UPDATE_LATEST\`"
+            echo "- flavor image: \`$TARGET_IMAGE:$VERSION_TAG-$FLAVOR\`"
+            if [ "$FLAVOR" = "$DEFAULT_FLAVOR" ]; then
+              echo "- top-level tag: \`$TARGET_IMAGE:$VERSION_TAG\`$([ "$UPDATE_LATEST" = "true" ] && echo " and \`$TARGET_IMAGE:latest\`")"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
-        env:
-          INPUT_TAG: ${{ inputs.release_tag }}

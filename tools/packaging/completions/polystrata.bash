@@ -1,0 +1,77 @@
+# Bash completion for polystrata
+
+_polystrata_completions() {
+  local cur prev
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev=""
+  if [ "$COMP_CWORD" -gt 0 ]; then
+    prev="${COMP_WORDS[COMP_CWORD - 1]}"
+  fi
+
+  local commands="chat benchmark claude codex opencode doctor update"
+  local global_flags="--list-models --model --port --url --api-key --version --json --dry-run --check --help"
+  local chat_flags="--model --port --url --api-key --think --max-tokens --help"
+  local benchmark_flags="--model --port --url --api-key --max-tokens --prompt-tokens --json --help"
+  local connect_flags="--model --port --url --api-key --dry-run --json --help"
+  local doctor_flags="--url --port --json --help"
+  local update_flags="--check --dry-run --version --url --json --help"
+
+  local subcmd=""
+  local i
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    case "${COMP_WORDS[i]}" in
+      chat|benchmark|claude|codex|opencode|doctor|update)
+        subcmd="${COMP_WORDS[i]}"
+        break
+        ;;
+    esac
+  done
+
+  case "$prev" in
+    --think)
+      COMPREPLY=( $(compgen -W "none low medium high" -- "$cur") )
+      return 0
+      ;;
+    --json)
+      if [ "$subcmd" = "benchmark" ]; then
+        COMPREPLY=( $(compgen -f -- "$cur") )
+        return 0
+      fi
+      ;;
+    --model|--port|--url|--api-key|--max-tokens|--prompt-tokens)
+      return 0
+      ;;
+  esac
+
+  if [ -z "$subcmd" ]; then
+    if [[ "$cur" == -* ]]; then
+      COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") )
+    else
+      COMPREPLY=( $(compgen -W "$commands $global_flags" -- "$cur") )
+    fi
+    return 0
+  fi
+
+  case "$subcmd" in
+    chat)
+      COMPREPLY=( $(compgen -W "$chat_flags" -- "$cur") )
+      ;;
+    benchmark)
+      COMPREPLY=( $(compgen -W "$benchmark_flags" -- "$cur") )
+      ;;
+    claude|codex|opencode)
+      COMPREPLY=( $(compgen -W "$connect_flags" -- "$cur") )
+      ;;
+    doctor)
+      COMPREPLY=( $(compgen -W "$doctor_flags" -- "$cur") )
+      ;;
+    update)
+      COMPREPLY=( $(compgen -W "$update_flags" -- "$cur") )
+      ;;
+    *)
+      COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") )
+      ;;
+  esac
+}
+
+complete -F _polystrata_completions polystrata

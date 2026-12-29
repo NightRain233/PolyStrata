@@ -1,0 +1,90 @@
+#compdef polystrata
+
+_polystrata() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'chat:Start an interactive chat session with an installed model'
+    'benchmark:Run speed, memory, and cache benchmarks'
+    'claude:Configure or connect Claude Code to PolyStrata'
+    'codex:Configure or connect Codex CLI to PolyStrata'
+    'opencode:Configure or connect OpenCode to PolyStrata'
+    'doctor:Inspect local PolyStrata environment and runtime health'
+    'update:Check for or install PolyStrata updates'
+  )
+
+  _arguments -C \
+    '--list-models[List installed models and show which is loaded]' \
+    '--model[Model name or substring]:model name:' \
+    '--port[Server port]:port:' \
+    '--url[Server or release base URL]:url:_urls' \
+    '--api-key[API key for the PolyStrata server]:api key:' \
+    '--version[Show PolyStrata version]' \
+    '--json[Emit machine-readable JSON output]' \
+    '--dry-run[Preview actions without making changes]' \
+    '--check[Check status or available updates without modifying files]' \
+    '(-h --help)'{-h,--help}'[Show help message]' \
+    '1:command:->cmd' \
+    '*::arg:->args'
+
+  case "$state" in
+    cmd)
+      _describe -t commands 'polystrata commands' commands
+      ;;
+    args)
+      case "$line[1]" in
+        chat)
+          _arguments \
+            '--model[Model name or substring]:model name:' \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--api-key[API key]:api key:' \
+            '--think[Reasoning effort level]:level:(none low medium high)' \
+            '--max-tokens[Maximum reply tokens]:tokens:' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        benchmark)
+          _arguments \
+            '--model[Model name or substring]:model name:' \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--api-key[API key]:api key:' \
+            '--max-tokens[Maximum output tokens]:tokens:' \
+            '--prompt-tokens[Comma-separated prompt token sizes]:sizes:' \
+            '--json[Write benchmark report JSON to path]:json file:_files' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        claude|codex|opencode)
+          _arguments \
+            '--model[Model name or substring]:model name:' \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--api-key[API key]:api key:' \
+            '--dry-run[Print configuration without writing files]' \
+            '--json[Output configuration as JSON]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        doctor)
+          _arguments \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--json[Emit JSON diagnostics]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        update)
+          _arguments \
+            '--check[Check for updates without installing]' \
+            '--dry-run[Preview update steps without modifying files]' \
+            '--version[Target release version]:version:' \
+            '--url[Release base URL]:url:_urls' \
+            '--json[Emit update status as JSON]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_polystrata "$@"
