@@ -704,10 +704,13 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         sp_cfg["shared_prefix_mib"] = over["shared_prefix_mib"]
     if "shared_prefix_dir" in over:
         sp_cfg["shared_prefix_dir"] = over["shared_prefix_dir"]
+    if "shared_prefix_slots" in over:
+        sp_cfg["shared_prefix_slots"] = over["shared_prefix_slots"]
     if "radix_prefix" in over:
         sp_cfg["radix_prefix"] = over["radix_prefix"]
     sp_mib = _srv().effective_shared_prefix_mib(sp_cfg)
     sp_dir = _srv().configured_shared_prefix_dir(sp_cfg)
+    sp_slots = _srv().effective_shared_prefix_slots(sp_cfg)
     radix_on = _srv().effective_radix_prefix(sp_cfg)
     if sp_dir and sp_mib <= 0:
         raise ValueError('"shared_prefix_dir" requires "shared_prefix_mib" > 0')
@@ -743,6 +746,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "shared_prefix_mib": sp_mib,
         "shared_prefix_dir": sp_dir,
+        "shared_prefix_slots": sp_slots,
         "radix_prefix": radix_on,
         "repeat_stop_tokens": rs,
         "reasoning_budget_configured": budget is not None,
@@ -1241,6 +1245,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--shared-prefix-mib", type=int, default=None, metavar="MIB",
                     help="opt-in RAM/spill budget in MiB for automatically captured shared prefixes "
                          "(also \"shared_prefix_mib\" in the config; default 0 = off)")
+    ap.add_argument("--shared-prefix-slots", type=int, default=None, metavar="N",
+                    help="opt-in max automatically captured shared prefixes kept, in 1..256 "
+                         "(also \"shared_prefix_slots\" in the config; default engine 4)")
     ap.add_argument("--shared-prefix-dir", default=None, metavar="DIR",
                     help="opt-in directory for persistent shared-prefix KV cache across restarts "
                          "(requires --shared-prefix-mib > 0; also \"shared_prefix_dir\" in the config)")
@@ -1409,6 +1416,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.shared_prefix_mib < 0:
             ap.error("--shared-prefix-mib must be 0 or more")
         cfg_overrides["shared_prefix_mib"] = a.shared_prefix_mib
+    if a.shared_prefix_slots is not None:
+        if a.shared_prefix_slots < 1 or a.shared_prefix_slots > 256:
+            ap.error("--shared-prefix-slots must be in 1..256")
+        cfg_overrides["shared_prefix_slots"] = a.shared_prefix_slots
     if a.shared_prefix_dir is not None:
         if not a.shared_prefix_dir.strip():
             ap.error("--shared-prefix-dir must be a non-empty directory path")
@@ -1439,6 +1450,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:
         _sp_mib = _srv().effective_shared_prefix_mib(cfg)
         _sp_dir = _srv().configured_shared_prefix_dir(cfg)
+        _ = _srv().effective_shared_prefix_slots(cfg)
         _ = _srv().effective_radix_prefix(cfg)
         if _sp_dir and _sp_mib <= 0:
             ap.error("--shared-prefix-dir requires --shared-prefix-mib > 0")
@@ -1542,6 +1554,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["thinking_max_codeblocks"] = a.thinking_max_codeblocks
     if a.shared_prefix_mib is not None:
         overrides["shared_prefix_mib"] = a.shared_prefix_mib
+    if a.shared_prefix_slots is not None:
+        overrides["shared_prefix_slots"] = a.shared_prefix_slots
     if a.shared_prefix_dir is not None:
         overrides["shared_prefix_dir"] = a.shared_prefix_dir
     if a.radix_prefix:

@@ -4702,7 +4702,7 @@ int serve(Session& ss) {
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
-                "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
+                "shared_prefix_mib=%lld shared_prefix_slots=%d prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=0 ple_direct=%d req_id=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
@@ -4712,7 +4712,8 @@ int serve(Session& ss) {
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0,
                 decision_kv ? " decision=1 decision_kv=1 decision_stable=1" : (decision_enabled ? " decision=1" : ""),
                 (long long) ss.kept.pinned_tokens(),
-                ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
+                ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_slots,
+                ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
                 ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0,
@@ -11834,6 +11835,7 @@ void usage() {
                  "  --pin-cache-mib N      RAM limit in MiB for named pinned prefixes (default 0 = unlimited)\n"
                  "  --shared-prefix-mib N  --serve: RAM/spill budget in MiB for automatically captured shared prefixes\n"
                  "                         across single-seq and --batch requests (default 0 = off)\n"
+                 "  --shared-prefix-slots N --serve: max automatically captured shared prefixes kept (1..256, default 4)\n"
                  "  --shared-prefix-dir DIR --serve: persistent disk cache directory for auto-captured shared prefixes\n"
                  "                         (requires --shared-prefix-mib > 0; lazy reload on restart; default off)\n"
                  "  --radix-prefix         --serve: opt-in dynamic Radix fork-point checkpointing, hot-node shared-prefix\n"
@@ -12339,6 +12341,19 @@ int main(int argc, char** argv) {
                 return 2;
             }
             cache.o.auto_prefix_mib = x;
+        }
+        else if (a == "--shared-prefix-slots" || a.rfind("--shared-prefix-slots=", 0) == 0) {
+            constexpr size_t kSlotsEqLen = sizeof("--shared-prefix-slots=") - 1;
+            const char* raw = (a == "--shared-prefix-slots") ? val() : (a.c_str() + kSlotsEqLen);
+            char* end = nullptr;
+            errno = 0;
+            const long long x = std::strtoll(raw, &end, 10);
+            if (raw[0] == '\0' || std::isspace((unsigned char) raw[0]) || errno != 0 || end == raw || *end != '\0' ||
+                x < 1 || x > 256) {
+                std::fprintf(stderr, "strata-poly: --shared-prefix-slots %s: expected an integer in 1..256\n", raw);
+                return 2;
+            }
+            cache.o.auto_prefix_slots = (int) x;
         }
         else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
         else if (a == "--radix-prefix") cache.o.radix_prefix = true;

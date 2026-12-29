@@ -190,6 +190,11 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
 from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, file split)
     end_token_ids,
 )
+from serve.server_parts.prefix_tok_cache import (  # noqa: F401
+    effective_shared_prefix_slots,
+    resolve_engine_bin_path,
+    resolve_prefix_tok_cache_limits,
+)
 from serve.server_parts import vision_preencode
 from serve.server_parts.vision_shm import (
     MAX_PREFETCH_SHM_BYTES,
@@ -720,17 +725,21 @@ def _should_skip_sibling_put(
     text_bytes: int,
     cache_bytes: int,
     same_head_count: int,
+    max_bytes: int | None = None,
+    max_siblings: int | None = None,
 ) -> bool:
     if hit_meta is None:
         return False
     reused_chars, base_len, base_indexed = hit_meta
     if not (base_indexed and reused_chars * 4 >= prompt_len * 3):
         return False
-    if prompt_len <= base_len + 16384 and cache_bytes + text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES:
+    eff_max_bytes = _PREFIX_TOK_CACHE_MAX_BYTES if max_bytes is None else max_bytes
+    eff_max_siblings = _PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD if max_siblings is None else max_siblings
+    if prompt_len <= base_len + 16384 and cache_bytes + text_bytes > eff_max_bytes:
         return True
     if (prompt_len <= base_len + _PREFIX_TOK_CACHE_SIBLING_GROW_CHARS
             and (prompt_len - reused_chars) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS
-            and same_head_count >= _PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD):
+            and same_head_count >= eff_max_siblings):
         return True
     return False
 
@@ -11000,6 +11009,12 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_arg_flag(args, "--shared-prefix-dir")
             if sp_dir:
                 args += ["--shared-prefix-dir", sp_dir]
+        sp_slots = effective_shared_prefix_slots(cfg, args)
+        if sp_slots is not None:
+            args = _strip_arg_flag(args, "--shared-prefix-slots")
+            bin_path = resolve_engine_bin_path(exe, cfg)
+            if bin_path and engine_has_text(bin_path, b"--shared-prefix-slots") is True:
+                args += ["--shared-prefix-slots", str(sp_slots)]
         has_cfg_radix = "radix_prefix" in cfg and cfg["radix_prefix"] is not None
         radix_on = effective_radix_prefix(cfg, args)
         if has_cfg_radix:
@@ -12197,6 +12212,7 @@ class Service:
         self.pin_cache_mib: int = 0
         self.shared_prefix_mib: int = 0
         self.shared_prefix_dir: str | None = None
+        self.shared_prefix_slots: int | None = None
         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
         self._pin_lock = threading.Lock()
         self.real_requests_pending = 0
@@ -15683,8 +15699,11 @@ class Service:
         cache = getattr(self, "_shared_prefix_tok_cache", None)
         if cache is None:
             return
+        max_entries, max_bytes, max_siblings = resolve_prefix_tok_cache_limits(
+            _PREFIX_TOK_CACHE_MAX_ENTRIES, _PREFIX_TOK_CACHE_MAX_BYTES, _PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD,
+        )
         text_bytes = sys.getsizeof(prompt)
-        if text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES:
+        if text_bytes > max_bytes:
             return
         scope = self._prompt_cache_scope()
         if head_hash is None:
@@ -15693,7 +15712,8 @@ class Service:
         if hit_meta is not None:
             with self._prompt_cache_lock:
                 same_head = sum(1 for e in cache.values() if e.scope == scope and e.head_hash == head_hash)
-                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head):
+                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head,
+                                            max_bytes=max_bytes, max_siblings=max_siblings):
                     return
         plain_t = tuple(sorted(plain)) if plain else ()
         key = (scope, head_hash, prompt_len, hash(prompt), plain_t)
@@ -15701,7 +15721,8 @@ class Service:
         with self._prompt_cache_lock:
             if hit_meta is not None and key not in cache:
                 same_head = sum(1 for e in cache.values() if e.scope == scope and e.head_hash == head_hash)
-                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head):
+                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head,
+                                            max_bytes=max_bytes, max_siblings=max_siblings):
                     return
             prev = cache.pop(key, None)
             if prev is not None:
@@ -15712,8 +15733,8 @@ class Service:
             cache.move_to_end(key)
             self._shared_prefix_tok_bytes += entry.text_bytes
             self._shared_prefix_tok_gen += 1
-            while (len(cache) > _PREFIX_TOK_CACHE_MAX_ENTRIES
-                   or self._shared_prefix_tok_bytes > _PREFIX_TOK_CACHE_MAX_BYTES):
+            while (len(cache) > max_entries
+                   or self._shared_prefix_tok_bytes > max_bytes):
                 _, evicted = cache.popitem(last=False)
                 self._shared_prefix_tok_bytes -= evicted.text_bytes
             if self._shared_prefix_tok_bytes < 0:
