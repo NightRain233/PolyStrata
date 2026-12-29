@@ -518,7 +518,11 @@ void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {
     d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
     d.bell_card_rows = true;
+    d.bco_warm_resume = true;
     d.grow_fast_load = true;
+    d.hk_flat_prefill = true;
+    d.bco_multi_wave = true;
+    d.metal_agg_bco = true;
 }
 
 void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {
