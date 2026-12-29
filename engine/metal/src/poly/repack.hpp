@@ -165,11 +165,11 @@ void metal_planar_q6_n8_guard_table(const char* entry_point, int ggml_type,
 
 // ---- STRATA_METAL_PLANAR_MOE_N16 (0 B In-Place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 Routed MoE) ----
 
-/// Strictly Default-OFF opt-in switch (STRATA_METAL_PLANAR_MOE_N16=1).
-/// Requires Apple10 + Metal 4 MPP backend + !metal_force_m3_enabled().
+/// Default-ON on verified Layer 2 apple10-64g+ (under STRATA_METAL_AUTOTUNE + Metal4Mpp + !FORCE_M3);
+/// opt-in (=1) on other Apple10 tiers; strictly OFF elsewhere.
 bool metal_planar_moe_n16_enabled() noexcept;
 
-/// Pure env/override check for STRATA_METAL_PLANAR_MOE_N16 (for synthetic-topology policy tests).
+/// Effective flag check for STRATA_METAL_PLANAR_MOE_N16: override > env > (tier default && !FORCE_M3 && Metal4Mpp).
 bool metal_planar_moe_n16_flag_on() noexcept;
 
 /// Test-only runtime override for STRATA_METAL_PLANAR_MOE_N16 (-1 = env default, 0 = off, 1 = on).

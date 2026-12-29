@@ -30864,7 +30864,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 870,
+     "line": 889,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -30883,9 +30883,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Graduation-candidate opt-in (=1, strictly OFF by default on all tiers): load-time 0-VRAM in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 routed MoE repack plus Apple10 Metal 4 M_CAP=32 adaptive zero-weight-TGSM register-direct NAX routed MoE kernels, prefill dq_i8_row decoders, solo ICB moe_a10 N16 kernels, and pure-MSL planar_n16_ids_q8_1 fallback. Requires Apple10 Metal4Mpp, all-cached experts, and no dense-requant/split/SME. Set =0 or leave unset for byte-identical default path.",
+   "note": "Load-time 0-VRAM in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 routed MoE repack plus Apple10 Metal 4 M_CAP=32 adaptive zero-weight-TGSM register-direct NAX routed MoE kernels, prefill dq_i8_row decoders, solo ICB moe_a10 N16 kernels, and pure-MSL planar_n16_ids_q8_1 fallback. Default ON strictly on verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+) under STRATA_METAL_AUTOTUNE with Metal 4 MPP (!STRATA_METAL_FORCE_M3) and all-cached experts (no dense-requant/split/SME); yields to explicit STRATA_METAL_PLANAR_Q6K=moe unless STRATA_METAL_PLANAR_MOE_N16=1 is set explicitly; OFF on Layer 1 apple10-base-64g+, apple10-ultra-96g+, <= 48 GiB / unmeasured Apple10, future Apple11, other Metal tiers, and non-Metal backends (opt-in =1 on other Apple10 tiers). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
