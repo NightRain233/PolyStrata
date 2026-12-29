@@ -144,6 +144,14 @@ void metal_step_r256_set_override(int v) noexcept;
 bool metal_dense_a10_widem_enabled() noexcept;
 void metal_dense_a10_widem_set_override(int v) noexcept;
 
+/// Opt-in Apple10 Pro TileQ8_0_K8 dense tail routing improvements
+/// (STRATA_METAL_DENSE_A10_PRO_TAIL, default 0 = OFF, +0 B extra VRAM):
+///   - rows in {7, 8} && total_no <= 1024 && ni >= 1024 -> pipe16_k8_d instead of simt_k8_k4_r7 / simt_k8_h16(8, 1)
+///   - ni == 512 && total_no <= 2048 && rows in [8, 16] -> poly_a10_ksg_coop_q8_0_k8_16_k2_d (sk=1)
+/// Requires metal_dense_a10_enabled() + Apple10; fails closed on non-Apple10.
+bool metal_dense_a10_pro_tail_enabled() noexcept;
+void metal_dense_a10_pro_tail_set_override(int v) noexcept;
+
 /// Opt-in Apple10 K-quant (Q4_K/Q5_K/Q6_K) dense_a10 minimum-rows threshold
 /// (STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS, default 0 = disabled / legacy rows >= 4).
 /// Positive values are clamped into [4, 64] (e.g. 9 or 12); non-positive or malformed values return 0.
@@ -250,6 +258,11 @@ bool widem_verify_flag_on() noexcept;
 /// Pure env/override check and pipeline probe status for STRATA_METAL_DENSE_A10_WIDEM (policy tests).
 bool dense_a10_widem_flag_on() noexcept;
 bool dense_a10_widem_ready_probed() noexcept;
+
+/// Pure env/override check and test dispatch counters for STRATA_METAL_DENSE_A10_PRO_TAIL.
+bool dense_a10_pro_tail_flag_on() noexcept;
+uint64_t dense_a10_pro_tail_pipe16_r8_count_for_test() noexcept;
+uint64_t dense_a10_pro_tail_k2_shdown_count_for_test() noexcept;
 
 /// Pure string parser for STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS (for policy tests on all Macs).
 int parse_dense_a10_kquant_min_rows_str(const char* raw) noexcept;

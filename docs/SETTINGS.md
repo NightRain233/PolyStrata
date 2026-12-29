@@ -697,6 +697,7 @@ version made it the default.
 | `STRATA_METAL_DENSE_A10_FAST_MATH` | on / off | Mac | - | - |
 | `STRATA_METAL_DENSE_A10_NO_SK2` | on / off | Mac | - | - |
 | `STRATA_METAL_DENSE_A10_PAD_ARRIVE` | on / off | Mac | - | - |
+| `STRATA_METAL_DENSE_A10_PRO_TAIL` | on / off | Mac | - | - |
 | `STRATA_METAL_DENSE_A10_Q6K_V2` | number | Mac | - | - |
 | `STRATA_METAL_DENSE_A10_SIMT_K8` | text | Mac | - | - |
 | `STRATA_METAL_DENSE_A10_TM32_LARGE` | on / off | Mac | - | - |
@@ -743,6 +744,7 @@ version made it the default.
 | `STRATA_METAL_FUSED_NORM_Q8` | text | Mac | - | - |
 | `STRATA_METAL_FUSED_OUT_HEAD` | on / off | Mac | - | - |
 | `STRATA_METAL_GDN_A10` | on / off | Mac | - | - |
+| `STRATA_METAL_GDN_A10_NAX_F32` | on / off | Mac | - | - |
 | `STRATA_METAL_GDN_A10_PAD_HEAD_DONE` | on / off | Mac | - | - |
 | `STRATA_METAL_GDN_A10_SEQS` | on / off | Mac | - | - |
 | `STRATA_METAL_GDN_A10_SEQS_ADJOINT` | on / off | Mac | - | - |
@@ -766,6 +768,7 @@ version made it the default.
 | `STRATA_METAL_GR_A10_B32_R127` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8` | text | Mac | - | - |
 | `STRATA_METAL_GR_A10_PAD_ARRIVE` | on / off | Mac | - | - |
+| `STRATA_METAL_GR_A10_SK2_4SG` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_A10_SK_FUSE` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_A10_V5` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_A10_V5_GZ2` | on / off | Mac | - | - |

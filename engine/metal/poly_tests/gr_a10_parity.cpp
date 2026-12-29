@@ -16,6 +16,8 @@
 #include "../src/poly/gr_a10.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/launch.hpp"
+#include "../src/poly/moe_mpp.hpp"
+#include "../src/poly/poly_env.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/repack.hpp"
 #include "qwen4_kernels.hpp"
@@ -263,6 +265,506 @@ int check_compile_all_pipelines() {
     if (bad == 0) {
         std::printf("PASS compile-check: %zu/%zu gr_a10.metal pipelines compiled (poly_gr_a10_simt + poly_gr_a10 MPP)\n",
                     std::size(kAllPipelines), std::size(kAllPipelines));
+    }
+    return bad;
+}
+
+int test_sk2_4sg_policy_and_zero_compile(bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL sk2_4sg policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    p::metal_gr_a10_sk2_4sg_set_override(-1);
+    const bool env_on = (p::env::env_tri("STRATA_METAL_GR_A10_SK2_4SG") == 1);
+    expect(md::gr_a10_sk2_4sg_flag_on() == env_on, "default flag must match STRATA_METAL_GR_A10_SK2_4SG (default OFF)");
+    if (!env_on) {
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "default OFF must keep metal_gr_a10_sk2_4sg_enabled() == false");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "default OFF must compile 0 poly_gr_a10_sk2_4sg pipelines");
+    }
+
+    p::metal_gr_a10_sk2_4sg_set_override(0);
+    expect(!md::gr_a10_sk2_4sg_flag_on(), "override(0) -> false");
+    expect(!p::metal_gr_a10_sk2_4sg_enabled(), "override(0) must disable sk2_4sg");
+    expect(!md::gr_a10_sk2_4sg_ready_probed(), "override(0) must not probe/compile sk2_4sg pipelines");
+
+    p::metal_gr_a10_sk2_4sg_set_override(1);
+    expect(md::gr_a10_sk2_4sg_flag_on(), "override(1) -> true");
+
+    if (!is_a10) {
+        p::metal_dense_a10_set_override(1);
+        p::metal_gr_a10_set_override(1);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "non-Apple10 must fail closed");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "non-Apple10 must not probe/compile sk2_4sg");
+        p::warm_gr_a10_pipelines();
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "non-Apple10 warm must not compile sk2_4sg");
+        expect(md::gr_a10_scratch_allocated_bytes() == 0, "non-Apple10 must allocate 0 scratch bytes");
+        p::metal_gr_a10_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+    } else {
+        p::metal_dense_a10_set_override(0);
+        p::metal_gr_a10_set_override(1);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "dense_a10=0 must disable sk2_4sg");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "dense_a10=0 must not compile sk2_4sg");
+
+        p::metal_dense_a10_set_override(1);
+        p::metal_gr_a10_set_override(0);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "gr_a10=0 must disable sk2_4sg");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "gr_a10=0 must not compile sk2_4sg");
+
+        p::metal_gr_a10_set_override(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "force_m3=1 must disable sk2_4sg");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "force_m3=1 must not compile sk2_4sg");
+        md::set_metal_force_m3_override_for_test(-1);
+
+        p::metal_gr_a10_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+    }
+
+    p::metal_gr_a10_sk2_4sg_set_override(-1);
+    if (bad == 0) {
+        std::printf("PASS sk2_4sg policy & zero-compile checks (is_a10=%d)\n", int(is_a10));
+    }
+    return bad;
+}
+
+int test_sk2_4sg_parity_and_icb(g::Stream s, bool is_a10) {
+    if (md::mm_backend() != md::MmBackend::Metal4Mpp) {
+        std::printf("SKIP gr_a10_sk2_4sg compile-check & parity: Metal 4 MPP unavailable (mm_backend=%s)\n",
+                    md::mm_backend_name());
+        return 0;
+    }
+    int bad = 0;
+    // Compile-check dedicated lazy gr_a10_sk2_4sg.metal pipelines on all Metal 4-capable Macs.
+    {
+        const auto& src = md::gr_a10_sk2_4sg_source();
+        static constexpr const char* kNames[] = {
+            "poly_a10_gr_down_inj_sk2_ksg8_k8",
+            "poly_a10_gr_up_v5_reduce_sk2_4sg_k8",
+        };
+        for (const char* name : kNames) {
+            std::string err;
+            auto* pso = g::metal::pipeline("poly_gr_a10_sk2_4sg", src.c_str(), name, err, /*fast_math=*/true);
+            if (!pso) {
+                std::printf("FAIL compile poly_gr_a10_sk2_4sg::%s: %s\n", name, err.c_str());
+                ++bad;
+            }
+        }
+    }
+    if (!is_a10) {
+        if (bad == 0) {
+            std::printf("PASS compile-check: 2/2 gr_a10_sk2_4sg.metal pipelines compiled\n");
+        }
+        return bad;
+    }
+
+    struct Sk2Guard {
+        Sk2Guard() {
+            p::metal_dense_a10_set_override(1);
+            p::metal_gr_a10_set_override(1);
+            p::metal_gr_a10_set_v5_override(1);
+            p::metal_gr_a10_set_sk_fuse_override(0);
+            p::metal_gr_a10_widem_set_override(0);
+            p::metal_gr_a10_sk2_4sg_set_override(1);
+        }
+        ~Sk2Guard() {
+            p::metal_gr_a10_sk2_4sg_set_override(-1);
+            p::metal_gr_a10_widem_set_override(-1);
+            p::metal_gr_a10_set_sk_fuse_override(-1);
+            p::metal_gr_a10_set_v5_override(-1);
+            p::metal_gr_a10_set_override(-1);
+            p::metal_dense_a10_set_override(-1);
+        }
+    } guard;
+
+    if (!p::metal_gr_a10_sk2_4sg_enabled()) {
+        std::printf("FAIL Apple10: metal_gr_a10_sk2_4sg_enabled() returned false\n");
+        return bad + 1;
+    }
+    p::warm_gr_a10_pipelines();
+
+    std::mt19937 rng(20260504u);
+    constexpr int hc = 4;
+    constexpr int hc_lr = 256;
+    constexpr float eps = 1e-6f;
+    float worst_mix_rel = 0.0f;
+    float worst_inj_rel = 0.0f;
+    int checks = 0;
+
+    // 1) Full metal_gr_a10_read parity across n_embd={1024, 2048}, rows={7, 8, 10, 12, 16},
+    //    has_inj={false, true}, separate_inj={false, true}, out_xh={nullptr, non-null}.
+    for (int n_embd : {1024, 2048}) {
+        const int hc_dim = hc * n_embd;
+        auto wd_fused = make_q8_weight(hc_dim, hc_lr + hc, rng, 0.08f);
+        auto w_inj_sep = make_q8_weight(hc_dim, hc, rng, 0.08f);
+        auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 1.0f);
+
+        Buffer d_wd(wd_fused.raw.size()), d_wi(w_inj_sep.raw.size()), d_wu(wu.raw.size()), d_wn(wn);
+        d_wd.put(wd_fused.raw.data(), wd_fused.raw.size());
+        d_wi.put(w_inj_sep.raw.data(), w_inj_sep.raw.size());
+        d_wu.put(wu.raw.data(), wu.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wd.ptr, hc_dim, hc_lr + hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wi.ptr, hc_dim, hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wu.ptr, hc_lr, hc_dim, s);
+        ck(g::stream_synchronize(s));
+
+        ScopedPlanarPackReg r_wd(d_wd.ptr, wd_fused.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc_lr + hc);
+        ScopedPlanarPackReg r_wi(d_wi.ptr, w_inj_sep.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc);
+        ScopedPlanarPackReg r_wu(d_wu.ptr, wu.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
+
+        for (int rows : {7, 8, 10, 12, 16}) {
+            for (bool has_inj : {false, true}) {
+                for (bool want_xh : {false, true}) {
+                    const bool sep_inj = has_inj && ((rows == 7 || rows == 12) && want_xh);
+                    const bool apply = ((rows & 1) == 0);
+                    auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 0.8f);
+                    auto bo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.5f);
+                    auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.0f);
+
+                    std::vector<float> r_ref, inj_ref, mix_ref;
+                    run_fp64_gr_ref(r0, bo, pinj, wn, wd_fused.fp32, w_inj_sep.fp32, wu.fp32,
+                                    apply, has_inj, sep_inj, n_embd, hc, hc_lr, rows, eps,
+                                    r_ref, inj_ref, mix_ref);
+
+                    Buffer d_r(r0), d_bo(bo), d_pinj(pinj);
+                    Buffer d_mix(size_t(rows) * size_t(n_embd) * sizeof(float));
+                    Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+                    ck(g::memset_async(d_mix.ptr, 0xFF, size_t(rows) * size_t(n_embd) * sizeof(float), s));
+                    ck(g::memset_async(d_inj.ptr, 0xFF, size_t(rows) * size_t(hc) * sizeof(float), s));
+
+                    void* out_xh_dev = nullptr;
+                    const uint64_t c0 = md::gr_a10_sk2_4sg_dispatch_count_for_test();
+                    const bool ok = p::metal_gr_a10_read(
+                        8, d_wd.ptr, sep_inj ? 8 : 0, sep_inj ? d_wi.ptr : nullptr, has_inj,
+                        8, d_wu.ptr, d_r.as(), apply ? d_bo.as() : nullptr, apply ? d_pinj.as() : nullptr,
+                        d_wn.as(), d_mix.as(), has_inj ? d_inj.as() : nullptr,
+                        want_xh ? &out_xh_dev : nullptr,
+                        n_embd, hc, hc_lr, rows, eps, s);
+                    ck(g::stream_synchronize(s));
+                    const uint64_t c1 = md::gr_a10_sk2_4sg_dispatch_count_for_test();
+
+                    if (!ok || c1 != c0 + 1ULL || (want_xh && out_xh_dev == nullptr)) {
+                        std::printf("FAIL sk2_4sg E=%d r=%d inj=%d sep=%d xh=%d: ok=%d cnt=%llu->%llu xh_ptr=%p\n",
+                                    n_embd, rows, int(has_inj), int(sep_inj), int(want_xh),
+                                    int(ok), (unsigned long long) c0, (unsigned long long) c1, out_xh_dev);
+                        ++bad;
+                        continue;
+                    }
+                    const auto got_mix = d_mix.read(size_t(rows) * size_t(n_embd));
+                    const auto em = eval_l2_err(got_mix, mix_ref);
+                    worst_mix_rel = std::max(worst_mix_rel, em.rel_err);
+                    if (!em.finite || em.rel_err > 1.5e-2f) {
+                        std::printf("FAIL sk2_4sg mix E=%d r=%d inj=%d xh=%d: finite=%d rel=%.3e abs=%.3e\n",
+                                    n_embd, rows, int(has_inj), int(want_xh), int(em.finite), em.rel_err, em.max_abs);
+                        ++bad;
+                    }
+                    if (has_inj) {
+                        const auto got_inj = d_inj.read(size_t(rows) * size_t(hc));
+                        const auto ei = eval_l2_err(got_inj, inj_ref);
+                        worst_inj_rel = std::max(worst_inj_rel, ei.rel_err);
+                        if (!ei.finite || ei.rel_err > 1.5e-2f) {
+                            std::printf("FAIL sk2_4sg inj E=%d r=%d sep=%d: finite=%d rel=%.3e abs=%.3e\n",
+                                        n_embd, rows, int(sep_inj), int(ei.finite), ei.rel_err, ei.max_abs);
+                            ++bad;
+                        }
+                    }
+                    if (want_xh && out_xh_dev) {
+                        std::vector<uint16_t> got_xh(size_t(rows) * size_t(n_embd));
+                        ck(g::memcpy_sync(got_xh.data(), out_xh_dev, got_xh.size() * sizeof(uint16_t), g::kDeviceToHost));
+                        std::vector<float> got_xh_f(got_xh.size());
+                        for (size_t i = 0; i < got_xh.size(); ++i) got_xh_f[i] = ggml_fp16_to_fp32(got_xh[i]);
+                        const auto ex = eval_l2_err(got_xh_f, got_mix);
+                        if (!ex.finite || ex.rel_err > 2e-3f) {
+                            std::printf("FAIL sk2_4sg out_xh E=%d r=%d: finite=%d rel=%.3e\n",
+                                        n_embd, rows, int(ex.finite), ex.rel_err);
+                            ++bad;
+                        }
+                    }
+                    ++checks;
+                }
+            }
+        }
+
+        // Guard check: rows in {4, 5, 6} must NOT route through sk2_4sg in metal_gr_a10_read
+        // (M=5,6 stay on faster simt_k8_ksg4); direct gr_a10_sk2_4sg_raw still works at rows=5,6.
+        for (int r_low : {4, 5, 6}) {
+            auto r0 = rand_vec(size_t(r_low) * size_t(hc_dim), rng, 0.8f);
+            Buffer d_r(r0), d_mix(size_t(r_low) * size_t(n_embd) * sizeof(float)),
+                   d_inj(size_t(r_low) * size_t(hc) * sizeof(float));
+            const uint64_t c0 = md::gr_a10_sk2_4sg_dispatch_count_for_test();
+            const bool ok = p::metal_gr_a10_read(8, d_wd.ptr, 0, nullptr, true, 8, d_wu.ptr,
+                                                 d_r.as(), nullptr, nullptr, d_wn.as(), d_mix.as(), d_inj.as(),
+                                                 nullptr, n_embd, hc, hc_lr, r_low, eps, s);
+            ck(g::stream_synchronize(s));
+            if (!ok || md::gr_a10_sk2_4sg_dispatch_count_for_test() != c0) {
+                std::printf("FAIL sk2_4sg guard rows=%d E=%d: ok=%d cnt_delta=%llu\n",
+                            r_low, n_embd, int(ok),
+                            (unsigned long long)(md::gr_a10_sk2_4sg_dispatch_count_for_test() - c0));
+                ++bad;
+            }
+            if (r_low >= 5 && n_embd == 2048) {
+                // Direct kernel parity at rows=5,6 (verifying partial-tile safety below production row gate).
+                std::vector<float> r_ref, inj_ref, mix_ref, empty_bo, empty_pi;
+                run_fp64_gr_ref(r0, empty_bo, empty_pi, wn, wd_fused.fp32, w_inj_sep.fp32, wu.fp32,
+                                false, true, false, n_embd, hc, hc_lr, r_low, eps,
+                                r_ref, inj_ref, mix_ref);
+                Buffer d_r2(r0);
+                Buffer d_xnh(size_t(r_low) * size_t(hc_dim) * sizeof(uint16_t));
+                Buffer d_part(2ULL * size_t(r_low) * size_t(hc_lr + hc) * sizeof(float));
+                ck(g::memset_async(d_mix.ptr, 0xFF, size_t(r_low) * size_t(n_embd) * sizeof(float), s));
+                ck(g::memset_async(d_inj.ptr, 0xFF, size_t(r_low) * size_t(hc) * sizeof(float), s));
+                md::gr_a10_norm_write_h_raw(d_r2.as(), nullptr, nullptr, d_wn.as(), d_xnh.ptr,
+                                            n_embd, r_low, eps, s);
+                md::gr_a10_sk2_4sg_raw(d_wd.ptr, nullptr, true, d_wu.ptr, d_xnh.ptr, d_part.as(),
+                                       d_mix.as(), d_inj.as(), nullptr, n_embd, hc, hc_lr, r_low, s);
+                ck(g::stream_synchronize(s));
+                const auto em = eval_l2_err(d_mix.read(size_t(r_low) * size_t(n_embd)), mix_ref);
+                const auto ei = eval_l2_err(d_inj.read(size_t(r_low) * size_t(hc)), inj_ref);
+                if (!em.finite || em.rel_err > 1.5e-2f || !ei.finite || ei.rel_err > 1.5e-2f) {
+                    std::printf("FAIL sk2_4sg direct r=%d E=%d: mix_rel=%.3e inj_rel=%.3e\n",
+                                r_low, n_embd, em.rel_err, ei.rel_err);
+                    ++bad;
+                }
+                ++checks;
+            }
+        }
+    }
+
+    // 2) Tail-bounds parity for n_embd={2064, 2055}:
+    //    - metal_gr_a10_read rejects n_embd=2064 cleanly (hc_dim=8256 % 2048 != 0) without dispatching sk2_4sg.
+    //    - Direct poly_a10_gr_up_v5_reduce_sk2_4sg_k8 verifies v0/v1 and col<n_embd guards at n_embd=2064 & 2055!
+    {
+        for (int n_embd : {2064, 2055}) {
+            const int rows = 8;
+            const int hc_dim = hc * n_embd;
+            auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+            Buffer d_wu(wu.raw.size());
+            d_wu.put(wu.raw.data(), wu.raw.size());
+            p::repack_q8_0_to_k8_inplace_gpu(d_wu.ptr, hc_lr, hc_dim, s);
+            ck(g::stream_synchronize(s));
+
+            auto part_f = rand_vec(2ULL * size_t(rows) * size_t(hc_lr + hc), rng, 1.5f);
+            auto xn_f = rand_vec(size_t(rows) * size_t(hc_dim), rng, 0.8f);
+            std::vector<uint16_t> xn_u16(xn_f.size());
+            std::vector<float> xn_q(xn_f.size());
+            for (size_t i = 0; i < xn_f.size(); ++i) {
+                xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
+                xn_q[i] = ggml_fp16_to_fp32(xn_u16[i]);
+            }
+            Buffer d_part(part_f), d_xnh(xn_u16.size() * sizeof(uint16_t));
+            d_xnh.put(xn_u16.data(), xn_u16.size() * sizeof(uint16_t));
+            Buffer d_mix(size_t(rows) * size_t(n_embd) * sizeof(float));
+            Buffer d_xh(size_t(rows) * size_t(n_embd) * sizeof(uint16_t));
+            Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+            ck(g::memset_async(d_mix.ptr, 0xFF, size_t(rows) * size_t(n_embd) * sizeof(float), s));
+            ck(g::memset_async(d_xh.ptr,  0xFF, size_t(rows) * size_t(n_embd) * sizeof(uint16_t), s));
+            ck(g::memset_async(d_inj.ptr, 0xFF, size_t(rows) * size_t(hc) * sizeof(float), s));
+
+            struct UpSk2Args {
+                const void* w_up;
+                const void* down_part;
+                const void* xn_h;
+                float* out_mixed;
+                void* out_xh;
+                float* out_inj;
+                uint64_t row_bytes;
+                int32_t n_embd;
+                int32_t hc_lr;
+                int32_t hc;
+                int32_t rows;
+            } au{};
+            au.w_up = d_wu.ptr;
+            au.down_part = d_part.ptr;
+            au.xn_h = d_xnh.ptr;
+            au.out_mixed = d_mix.as();
+            au.out_xh = d_xh.ptr;
+            au.out_inj = d_inj.as();
+            au.row_bytes = q::row_bytes(8, hc_lr);
+            au.n_embd = n_embd;
+            au.hc_lr = hc_lr;
+            au.hc = hc;
+            au.rows = rows;
+
+            const void* ptrs[6] = {d_wu.ptr, d_part.ptr, d_xnh.ptr, d_mix.ptr, d_xh.ptr, d_inj.ptr};
+            const g::metal::Access modes[6] = {
+                g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
+                g::metal::Access::W, g::metal::Access::W, g::metal::Access::W};
+            const size_t sizes[6] = {
+                wu.raw.size(), part_f.size() * 4ULL, xn_u16.size() * 2ULL,
+                size_t(rows) * size_t(n_embd) * 4ULL, size_t(rows) * size_t(n_embd) * 2ULL,
+                size_t(rows) * size_t(hc) * 4ULL};
+            md::dispatch("poly_gr_a10_sk2_4sg", md::gr_a10_sk2_4sg_source(),
+                         "poly_a10_gr_up_v5_reduce_sk2_4sg_k8", au, s,
+                         {uint32_t((n_embd + 15) / 16), 1u, 1u}, 128u,
+                         {ptrs, 6u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+            ck(g::stream_synchronize(s));
+
+            // FP64 reference for prologue reduction + up + gate-mean + out_inj
+            std::vector<float> ref_mix(size_t(rows) * size_t(n_embd), 0.0f);
+            std::vector<float> ref_inj(size_t(rows) * size_t(hc), 0.0f);
+            const size_t lo_split = size_t(rows) * size_t(hc_lr);
+            const size_t inj_off = 2ULL * lo_split;
+            const size_t inj_split = size_t(rows) * size_t(hc);
+            for (size_t i = 0; i < inj_split; ++i) {
+                ref_inj[i] = float(double(part_f[inj_off + i]) + double(part_f[inj_off + inj_split + i]));
+            }
+            for (int r = 0; r < rows; ++r) {
+                std::vector<double> lo(static_cast<size_t>(hc_lr));
+                for (int k_i = 0; k_i < hc_lr; ++k_i) {
+                    const size_t idx = size_t(r) * size_t(hc_lr) + size_t(k_i);
+                    const double v = (double(part_f[idx]) + double(part_f[lo_split + idx])) * 0.25;
+                    const float silu = std::clamp(float(v * sig64(v)), -65504.0f, 65504.0f);
+                    lo[size_t(k_i)] = double(ggml_fp16_to_fp32(ggml_fp32_to_fp16(silu)));
+                }
+                for (int d = 0; d < n_embd; ++d) {
+                    double acc = 0.0;
+                    for (int c = 0; c < hc; ++c) {
+                        const float* wr = wu.fp32.data() + (size_t(c) * size_t(n_embd) + size_t(d)) * size_t(hc_lr);
+                        double gv = 0.0;
+                        for (int k_i = 0; k_i < hc_lr; ++k_i) gv += double(wr[k_i]) * lo[size_t(k_i)];
+                        acc += double(xn_q[(size_t(r) * size_t(hc) + size_t(c)) * size_t(n_embd) + size_t(d)]) * sig64(gv);
+                    }
+                    ref_mix[size_t(r) * size_t(n_embd) + size_t(d)] = float(acc * 0.25);
+                }
+            }
+            const auto em = eval_l2_err(d_mix.read(ref_mix.size()), ref_mix);
+            const auto ei = eval_l2_err(d_inj.read(ref_inj.size()), ref_inj);
+            if (!em.finite || em.rel_err > 1e-2f || !ei.finite || ei.rel_err > 1e-5f) {
+                std::printf("FAIL sk2_4sg up tail n_embd=%d: mix_rel=%.3e inj_rel=%.3e\n",
+                            n_embd, em.rel_err, ei.rel_err);
+                ++bad;
+            }
+            ++checks;
+        }
+    }
+
+    // 3) 3x bit-exact Metal ICB Graph capture & replay (rows=8 & rows=12, n_embd=2048, has_inj=true, out_xh!=nullptr)
+    {
+        constexpr int n_embd = 2048;
+        constexpr int hc_dim = hc * n_embd;
+        auto wd = make_q8_weight(hc_dim, hc_lr + hc, rng, 0.08f);
+        auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 1.0f);
+        Buffer d_wd(wd.raw.size()), d_wu(wu.raw.size()), d_wn(wn);
+        d_wd.put(wd.raw.data(), wd.raw.size());
+        d_wu.put(wu.raw.data(), wu.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wd.ptr, hc_dim, hc_lr + hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wu.ptr, hc_lr, hc_dim, s);
+        ck(g::stream_synchronize(s));
+        ScopedPlanarPackReg r_wd(d_wd.ptr, wd.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc_lr + hc);
+        ScopedPlanarPackReg r_wu(d_wu.ptr, wu.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
+
+        for (int rows : {8, 12}) {
+            const size_t r_el = size_t(rows) * size_t(hc_dim);
+            const size_t m_el = size_t(rows) * size_t(n_embd);
+            const size_t i_el = size_t(rows) * size_t(hc);
+            auto r0_a = rand_vec(r_el, rng, 0.8f);
+            auto bo_a = rand_vec(m_el, rng, 0.5f);
+            auto pi_a = rand_vec(i_el, rng, 1.0f);
+            auto r0_b = rand_vec(r_el, rng, 0.9f);
+            auto bo_b = rand_vec(m_el, rng, 0.6f);
+            auto pi_b = rand_vec(i_el, rng, 1.1f);
+
+            Buffer d_r(r0_a), d_bo(bo_a), d_pi(pi_a);
+            Buffer d_mix(m_el * sizeof(float)), d_inj(i_el * sizeof(float));
+            void* xh_ptr = nullptr;
+
+            auto run_eager = [&](const std::vector<float>& ri, const std::vector<float>& bi, const std::vector<float>& pi,
+                                 std::vector<float>& or_, std::vector<float>& om, std::vector<float>& oi,
+                                 std::vector<uint16_t>& oxh) -> bool {
+                d_r.put(ri.data(), r_el * sizeof(float));
+                d_bo.put(bi.data(), m_el * sizeof(float));
+                d_pi.put(pi.data(), i_el * sizeof(float));
+                ck(g::memset_async(d_mix.ptr, 0xFF, m_el * sizeof(float), s));
+                ck(g::memset_async(d_inj.ptr, 0xFF, i_el * sizeof(float), s));
+                const bool ok = p::metal_gr_a10_read(8, d_wd.ptr, 0, nullptr, true, 8, d_wu.ptr,
+                                                     d_r.as(), d_bo.as(), d_pi.as(), d_wn.as(),
+                                                     d_mix.as(), d_inj.as(), &xh_ptr,
+                                                     n_embd, hc, hc_lr, rows, eps, s);
+                ck(g::stream_synchronize(s));
+                if (!ok || !xh_ptr) return false;
+                or_ = d_r.read(r_el);
+                om = d_mix.read(m_el);
+                oi = d_inj.read(i_el);
+                oxh.resize(m_el);
+                ck(g::memcpy_sync(oxh.data(), xh_ptr, m_el * sizeof(uint16_t), g::kDeviceToHost));
+                return true;
+            };
+
+            std::vector<float> er_a, em_a, ei_a, er_b, em_b, ei_b;
+            std::vector<uint16_t> exh_a, exh_b;
+            if (!run_eager(r0_a, bo_a, pi_a, er_a, em_a, ei_a, exh_a) ||
+                !run_eager(r0_b, bo_b, pi_b, er_b, em_b, ei_b, exh_b)) {
+                std::printf("FAIL sk2_4sg ICB eager r=%d\n", rows);
+                ++bad;
+                continue;
+            }
+
+            d_r.put(r0_a.data(), r_el * sizeof(float));
+            d_bo.put(bo_a.data(), m_el * sizeof(float));
+            d_pi.put(pi_a.data(), i_el * sizeof(float));
+            ck(g::begin_capture(s));
+            const bool cap_ok = p::metal_gr_a10_read(8, d_wd.ptr, 0, nullptr, true, 8, d_wu.ptr,
+                                                     d_r.as(), d_bo.as(), d_pi.as(), d_wn.as(),
+                                                     d_mix.as(), d_inj.as(), &xh_ptr,
+                                                     n_embd, hc, hc_lr, rows, eps, s);
+            g::Graph gr{};
+            ck(g::end_capture(s, &gr));
+            if (!cap_ok || !xh_ptr) {
+                g::graph_destroy(gr);
+                std::printf("FAIL sk2_4sg ICB capture r=%d\n", rows);
+                ++bad;
+                continue;
+            }
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+
+            for (int rep = 0; rep < 3; ++rep) {
+                const bool use_b = (rep == 2);
+                const auto& ri = use_b ? r0_b : r0_a;
+                const auto& bi = use_b ? bo_b : bo_a;
+                const auto& pi = use_b ? pi_b : pi_a;
+                const auto& er = use_b ? er_b : er_a;
+                const auto& em = use_b ? em_b : em_a;
+                const auto& ei = use_b ? ei_b : ei_a;
+                const auto& exh = use_b ? exh_b : exh_a;
+
+                d_r.put(ri.data(), r_el * sizeof(float));
+                d_bo.put(bi.data(), m_el * sizeof(float));
+                d_pi.put(pi.data(), i_el * sizeof(float));
+                ck(g::memset_async(d_mix.ptr, 0xFF, m_el * sizeof(float), s));
+                ck(g::memset_async(d_inj.ptr, 0xFF, i_el * sizeof(float), s));
+                ck(g::memset_async(xh_ptr,    0xFF, m_el * sizeof(uint16_t), s));
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+
+                auto gr_v = d_r.read(r_el);
+                auto gm_v = d_mix.read(m_el);
+                auto gi_v = d_inj.read(i_el);
+                std::vector<uint16_t> gxh_v(m_el);
+                ck(g::memcpy_sync(gxh_v.data(), xh_ptr, m_el * sizeof(uint16_t), g::kDeviceToHost));
+                if (std::memcmp(gr_v.data(), er.data(), r_el * sizeof(float)) != 0 ||
+                    std::memcmp(gm_v.data(), em.data(), m_el * sizeof(float)) != 0 ||
+                    std::memcmp(gi_v.data(), ei.data(), i_el * sizeof(float)) != 0 ||
+                    std::memcmp(gxh_v.data(), exh.data(), m_el * sizeof(uint16_t)) != 0) {
+                    std::printf("FAIL sk2_4sg ICB replay r=%d rep=%d: mismatch vs eager\n", rows, rep);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 sk2_4sg parity + tail bounds + 3x ICB replay (%d cases, "
+                    "worst_mix_rel=%.3e worst_inj_rel=%.3e)\n",
+                    checks, worst_mix_rel, worst_inj_rel);
     }
     return bad;
 }
@@ -4343,8 +4845,11 @@ int main() {
         bad += test_down_inj_simt_k8_parity(s, /*is_a10=*/false);
         bad += test_widem_parity(s, /*is_a10=*/false);
         bad += test_q4_gr_q8_k8_safe_reject(s);
+        bad += test_sk2_4sg_policy_and_zero_compile(false);
+        bad += test_sk2_4sg_parity_and_icb(s, /*is_a10=*/false);
         bad += check_compile_all_pipelines();
     } else {
+        bad += test_sk2_4sg_policy_and_zero_compile(true);
         bad += test_apple10_policy(s);
         // Check initial warm_gr_a10_pipelines() exact scratch bytes/stride/tiles while scratch is still 0 bytes
         // (before test_down_inj_simt_k8_parity allocates an intermediate 16-tile buffer under v5=0).
@@ -4379,11 +4884,17 @@ int main() {
         bad += test_q4_gr_q8_k8_safe_reject(s);
         bad += check_compile_all_pipelines();
 
-        // Pin SK_FUSE=0 across v3/v5/v5_gz2/widem integration sections and WIDEM=0 across v3/v5/v5_gz2
-        // so default-ON SK_FUSE/WIDEM do not intercept rows 9..16 before those paths execute.
+        // Pin SK_FUSE=0 and SK2_4SG=0 across v3/v5/v5_gz2/widem integration sections and WIDEM=0 across v3/v5/v5_gz2
+        // so default-ON SK_FUSE/WIDEM (or env SK2_4SG=1) do not intercept rows before those paths execute.
         struct SkFuseIsolateGuard {
-            SkFuseIsolateGuard() { p::metal_gr_a10_set_sk_fuse_override(0); }
-            ~SkFuseIsolateGuard() { p::metal_gr_a10_set_sk_fuse_override(-1); }
+            SkFuseIsolateGuard() {
+                p::metal_gr_a10_set_sk_fuse_override(0);
+                p::metal_gr_a10_sk2_4sg_set_override(0);
+            }
+            ~SkFuseIsolateGuard() {
+                p::metal_gr_a10_sk2_4sg_set_override(-1);
+                p::metal_gr_a10_set_sk_fuse_override(-1);
+            }
         } sk_fuse_iso;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
@@ -4423,6 +4934,9 @@ int main() {
 
         // Apple10 STRATA_METAL_GR_A10_ALLOW_XQ out_xh == nullptr + Q8_1 roundtrip + ICB replay (rows=4,8,16)
         bad += test_apple10_allow_xq_out_xh_null_parity(s);
+
+        // Apple10 STRATA_METAL_GR_A10_SK2_4SG parity, tail-bounds, & 3x ICB replay
+        bad += test_sk2_4sg_parity_and_icb(s, /*is_a10=*/true);
 
         p::metal_gr_a10_set_allow_xq_override(-1);
         p::metal_gr_a10_widem_set_override(-1);

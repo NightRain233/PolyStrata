@@ -64,6 +64,16 @@ bool metal_gdn_a10_tree_adjoint_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GDN_A10_TREE_ADJOINT (-1 = env default, 0 = off, 1 = on).
 void metal_gdn_a10_set_tree_adjoint_override(int v) noexcept;
 
+/// Opt-in gate for FP32 NAX matmul2d<16, 16, 32> Stage-2 Adjoint GDN decode
+/// (STRATA_METAL_GDN_A10_NAX_F32, default OFF / 0). Uses dedicated lazy library "poly_gdn_a10_nax"
+/// (poly_a10_gdn_adjoint_s2_nax_p4, P=4, ~9.1 KiB aliased TGSM, FP32 state only, rows in [4, 16]).
+/// Requires Apple10 + Metal 4 MPP (mm_backend == Metal4Mpp && coop_k4()) + !metal_force_m3_enabled()
+/// + metal_gdn_a10_enabled(). 0 compile overhead & 0 B extra VRAM when OFF or on non-Apple10.
+bool metal_gdn_a10_nax_f32_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GDN_A10_NAX_F32 (-1 = env default, 0 = off, 1 = on).
+void metal_gdn_a10_nax_f32_set_override(int v) noexcept;
+
 /// Opt-in gate for BF16 Qwen4 GDN recurrent state S.s (STRATA_METAL_GDN_STATE_BF16, default OFF / 0).
 /// Requires hardware BF16 (is_apple10 || gpu_gen >= 15, i.e., M3/M4/M5+) and a passing lazy MSL bfloat4 probe.
 /// Compiles 0 pipelines and allocates 0 bytes when disabled.
@@ -195,6 +205,9 @@ const std::string& gdn_a10_commit_v2_source();
 /// (separate lazy library poly_gdn_adjoint, cached as poly_gdn_adjoint_fm with fast_math=true).
 const std::string& gdn_a10_adjoint_source();
 
+/// MSL source for dedicated lazy FP32 NAX Stage-2 Adjoint GDN kernel (library "poly_gdn_a10_nax").
+const std::string& gdn_a10_nax_source();
+
 /// MSL source variants compiled lazily only when BF16 state or multi-seq adjoint is enabled.
 const std::string& gdn_a10_bf16_source();
 const std::string& gdn_a10_commit_v2_bf16_source();
@@ -308,6 +321,12 @@ void q4_gdn_commit_all_layers_v2_raw(const Q4GdnRoLayer* d_layers, int n_layers,
 /// Pure flag helper for STRATA_METAL_GDN_A10_TREE_ADJOINT (respects test override, independent of hw_topo).
 bool gdn_a10_tree_adjoint_flag_on() noexcept;
 
+/// Pure flag helper for STRATA_METAL_GDN_A10_NAX_F32 (respects test override, independent of hw_topo).
+bool gdn_a10_nax_f32_flag_on() noexcept;
+
+/// True iff gdn_a10_nax_f32_ready() has been probed/compiled in this process (false when OFF or non-Apple10).
+bool gdn_a10_nax_f32_ready_probed() noexcept;
+
 /// Pure flag helper for STRATA_METAL_GDN_A10_SEQS_ADJOINT (respects test override, independent of hw_topo).
 bool gdn_a10_seqs_adjoint_flag_on() noexcept;
 
@@ -378,6 +397,9 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
 
 /// Test-only counter incremented once per validated gdn_a10_adjoint_tree16_raw launch.
 uint64_t gdn_a10_adjoint_dispatch_count_for_test() noexcept;
+
+/// Test-only counter incremented once per poly_a10_gdn_adjoint_s2_nax_p4 Stage-2 dispatch.
+uint64_t gdn_a10_nax_f32_dispatch_count_for_test() noexcept;
 
 /// Test-only counter incremented once per validated gdn_a10_adjoint_seqs_raw launch.
 uint64_t gdn_a10_adjoint_seqs_dispatch_count_for_test() noexcept;
