@@ -1762,7 +1762,7 @@ protected:
         last_can_record_n_ = n;
         return true;
     }
-    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*, float*) override {}
+    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*, float*, bool) override {}
     void slots_moved() override {
         if (!(opt_.cache_bias > 0.f)) return;
         const size_t ne = size_t(n_expert_);
@@ -2307,6 +2307,21 @@ private:
 
 
 int main() {
+    struct ScopedAimdOffGuard {
+        bool had = false;
+        std::string prev;
+        ScopedAimdOffGuard() {
+            if (const char* v = std::getenv("STRATA_METAL_AIMD_UMA")) {
+                had = true;
+                prev = v;
+            }
+            setenv("STRATA_METAL_AIMD_UMA", "0", 1);
+        }
+        ~ScopedAimdOffGuard() {
+            if (had) setenv("STRATA_METAL_AIMD_UMA", prev.c_str(), 1);
+            else unsetenv("STRATA_METAL_AIMD_UMA");
+        }
+    } aimd_off_guard;
     try {
         g::metal::set_scoped_residency(true);
         {

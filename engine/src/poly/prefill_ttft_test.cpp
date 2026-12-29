@@ -1591,7 +1591,18 @@ public:
     size_t test_aimd_ssthresh_bytes() const { return metal_aimd_.ssthresh_bytes; }
     size_t test_aimd_calm_cap_bytes() const { return metal_aimd_env_.calm_cap_bytes; }
     size_t test_aimd_safe_floor_bytes() const { return metal_aimd_env_.safe_floor_bytes; }
+    size_t test_aimd_active_cap_bytes() const { return metal_aimd_active_cap_bytes(); }
     void set_aimd_cap_for_test(size_t cap) { metal_aimd_.cap_bytes = cap; }
+    void set_hk_flat_prefill_active_for_test(bool on) { metal_hk_flat_prefill_active_ = on; }
+    void set_prompt_active_for_test(bool on) { metal_prompt_active_ = on; }
+    void set_in_read_for_test(bool on) { in_read_ = on; }
+    bool test_prompt_active_flag() const { return metal_prompt_active_; }
+    void test_alloc_h_res(int need_rows, size_t r_bytes) {
+        read_rows_ = std::max(read_rows_, need_rows);
+        alloc_h_res(need_rows, r_bytes);
+    }
+    void test_free_h_res() noexcept { free_h_res(); }
+    void test_proactive_prompt_headroom(size_t need_bytes) { metal_proactive_prompt_headroom(need_bytes); }
     void set_aimd_baselines(uint64_t anchor_ms, uint64_t swapout, uint64_t swapout_win_base,
                             uint64_t comp_ops, uint64_t decomp_ops, uint64_t comp_pool,
                             uint64_t proc_fp, uint64_t swap_used = UINT64_MAX,
@@ -1739,6 +1750,24 @@ private:
     std::vector<KvBufSpec> specs_;
     std::vector<void*> bound_ptrs_;
 };
+
+struct ScopedMetalAimdOffGuard {
+    bool had = false;
+    std::string prev;
+    ScopedMetalAimdOffGuard() {
+        if (const char* v = std::getenv("STRATA_METAL_AIMD_UMA")) {
+            had = true;
+            prev = v;
+        }
+        setenv("STRATA_METAL_AIMD_UMA", "0", 1);
+    }
+    ~ScopedMetalAimdOffGuard() {
+        if (had) setenv("STRATA_METAL_AIMD_UMA", prev.c_str(), 1);
+        else unsetenv("STRATA_METAL_AIMD_UMA");
+    }
+    ScopedMetalAimdOffGuard(const ScopedMetalAimdOffGuard&) = delete;
+    ScopedMetalAimdOffGuard& operator=(const ScopedMetalAimdOffGuard&) = delete;
+};
 #endif
 
 void test_metal_cover_budget_shrink() {
@@ -1856,6 +1885,7 @@ void test_metal_cover_budget_shrink() {
     }
 
 #if defined(STRATA_GPU_METAL)
+    ScopedMetalAimdOffGuard aimd_off;
     // 2. Engine::metal_host_avail_for_budget() pending-free credit in both headroom and target budget.
     {
         MetalCoverBudgetTestEngine eng;
@@ -2267,6 +2297,7 @@ void test_metal_cover_budget_shrink() {
 
 void test_metal_prepare_prompt_kv() {
 #if defined(STRATA_GPU_METAL)
+    ScopedMetalAimdOffGuard aimd_off;
     constexpr size_t MiB = size_t(1) << 20;
 
     // 1. Out-of-range / already-covered hints are defensive no-ops and never throw.
@@ -2331,6 +2362,7 @@ void test_metal_prepare_prompt_kv() {
 
 void test_metal_end_read_reclaim() {
 #if defined(STRATA_GPU_METAL)
+    ScopedMetalAimdOffGuard aimd_off;
     constexpr size_t MiB = size_t(1) << 20;
     constexpr size_t kPromptFreed = 492 * MiB;
     constexpr size_t kHeld = 2360 * MiB;
@@ -3197,6 +3229,7 @@ void test_metal_aimd_uma_engine() {
         ~AimdEnvAutotuneGuard() {
             if (had) setenv(key, val.c_str(), 1);
             else unsetenv(key);
+            strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
             strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
         }
     } guard{kAimdEnv, orig_env != nullptr, orig_env ? std::string(orig_env) : std::string()};
@@ -3219,19 +3252,57 @@ void test_metal_aimd_uma_engine() {
         return vm;
     };
 
-    // 1. Default-OFF opt-in gate + atomic STRATA_METAL_AUTOTUNE=0 rollback.
+    // 1. Layer-2 verified apple9-m4-16g default-ON whitelist, all other tiers (incl. apple10-m5-16g) default-OFF,
+    //    explicit =0/=1 overrides, and atomic STRATA_METAL_AUTOTUNE=0 rollback.
     {
+        namespace md = strata::poly::metal_detail;
+        auto make_topo = [&](bool is_a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = is_a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        const md::MetalHwTopo m4_16g     = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m5_8c_16g  = make_topo(true,  17,  8, 16);
+        const md::MetalHwTopo m3_24g     = make_topo(false, 15, 10, 24);
+        const md::MetalHwTopo m5_pro_64g = make_topo(true,  17, 20, 64);
+
         MetalCoverBudgetTestEngine eng;
-        strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
-        unsetenv(kAimdEnv);
-        require(!eng.test_aimd_uma_enabled(), "AIMD-1: unset STRATA_METAL_AIMD_UMA must default OFF");
-        setenv(kAimdEnv, "0", 1);
-        require(!eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=0 must be OFF");
-        setenv(kAimdEnv, "1", 1);
-        require(eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=1 with autotune=1 must enable AIMD");
-        strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
-        require(!eng.test_aimd_uma_enabled(),
-                "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD even when STRATA_METAL_AIMD_UMA=1");
+        {
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            unsetenv(kAimdEnv);
+            require(eng.test_aimd_uma_enabled(),
+                    "AIMD-1: unset STRATA_METAL_AIMD_UMA must default ON on verified apple9-m4-16g");
+            setenv(kAimdEnv, "0", 1);
+            require(!eng.test_aimd_uma_enabled(),
+                    "AIMD-1: STRATA_METAL_AIMD_UMA=0 must roll back to OFF on apple9-m4-16g");
+            unsetenv(kAimdEnv);
+            md::set_metal_autotune_override_for_test(0);
+            require(!eng.test_aimd_uma_enabled(),
+                    "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD on apple9-m4-16g");
+            setenv(kAimdEnv, "1", 1);
+            require(!eng.test_aimd_uma_enabled(),
+                    "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD even when STRATA_METAL_AIMD_UMA=1");
+        }
+        for (const md::MetalHwTopo* t : {&m5_8c_16g, &m3_24g, &m5_pro_64g}) {
+            md::set_hw_topo_override_for_test(t);
+            md::set_metal_autotune_override_for_test(1);
+            unsetenv(kAimdEnv);
+            require(!eng.test_aimd_uma_enabled(),
+                    "AIMD-1: unset STRATA_METAL_AIMD_UMA must stay OFF outside verified apple9-m4-16g");
+            setenv(kAimdEnv, "0", 1);
+            require(!eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=0 must be OFF");
+            setenv(kAimdEnv, "1", 1);
+            require(eng.test_aimd_uma_enabled(),
+                    "AIMD-1: STRATA_METAL_AIMD_UMA=1 with autotune=1 must enable AIMD on opt-in tiers");
+            md::set_metal_autotune_override_for_test(0);
+            require(!eng.test_aimd_uma_enabled(),
+                    "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD even when STRATA_METAL_AIMD_UMA=1");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
     }
 
     setenv(kAimdEnv, "1", 1);
@@ -3616,6 +3687,172 @@ void test_metal_aimd_uma_engine() {
         require(eng.resizes == 1 && eng.test_aimd_cap_bytes() <= cap0 - size_t(512) * MiB,
                 "AIMD-8: Severe swap-win must cut cap by >= 512 MiB (not expired to Mild)");
     }
+
+    // 9. AIMD x prompt-prefill seam fix (4K + 64K/200K flat prefill):
+    //    - RAII in_read_ gate prevents decode (burst_window / step*) from arming or inheriting prefill cap.
+    //    - Untrimmed 48% + 256 MiB (8,120 MiB) prefill cap ignores legacy static swap-trim even at 7 GiB swap.
+    //    - High-swap (>= 4 GiB) boot initial cap guard clamps 16 GiB start_cap cleanly to 8,120 MiB.
+    //    - First-call proactive headroom arming, alloc_h_res() guard, and immediate end_read rebound.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 800000;
+        eng.mock_host = 6000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 500 * MiB, 8000 * MiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 0, 5000 * MiB, 0, 0);
+        eng.test_aimd_ensure_init();
+        const size_t full_cap = size_t(8614) * MiB;
+        eng.set_aimd_cap_for_test(full_cap);
+        const size_t untrimmed_small_cap =
+            strata::poly::metal_small_ram_cap_for_calc(16 * GiB, 0, false, strata::poly::kMetalVmPressureNormal);
+        const size_t expected_prefill_cap = untrimmed_small_cap + strata::poly::kMetalAimdFlatPrefillExtraBytes;
+        require(expected_prefill_cap < full_cap, "AIMD-9: 16 GiB prefill cap must sit below 8614 MiB start_cap");
+
+        eng.attach_mock_exp(2000 * MiB);
+        eng.mock_non_cache_metal = 6000 * MiB; // total = 8000 MiB
+        eng.mock_vm.proc_phys_footprint_bytes = 8000 * MiB;
+
+        // (a) Decode / burst_window / step* (in_read_ == false):
+        //     - Even if metal_prompt_active_ is stale-true, in_read_ == false keeps full AIMD cap!
+        //     - Calling metal_proactive_prompt_headroom() when in_read_ == false must NOT arm metal_prompt_active_
+        //       and must evaluate against full_cap (no spurious shrink at 8520 < 8614 MiB).
+        eng.set_in_read_for_test(false);
+        eng.set_hk_flat_prefill_active_for_test(false);
+        eng.set_prompt_active_for_test(true);
+        require(eng.test_aimd_active_cap_bytes() == full_cap,
+                "AIMD-9: in_read_==false must keep full AIMD cap even if metal_prompt_active_ is true");
+        require(eng.test_headroom_breakdown(/*for_kv_admission=*/false).cap_room == full_cap - 8000 * MiB,
+                "AIMD-9: decode headroom breakdown must use full AIMD cap");
+
+        eng.set_prompt_active_for_test(false);
+        eng.attach_mock_exp(1000 * MiB);
+        eng.mock_non_cache_metal = expected_prefill_cap - 1100 * MiB; // total = expected_prefill_cap - 100 MiB (~8020 MiB)
+        eng.mock_vm.proc_phys_footprint_bytes = expected_prefill_cap - 100 * MiB;
+        eng.resizes = 0;
+        eng.test_proactive_prompt_headroom(500 * MiB); // projected ~8520 MiB < full_cap 8614 MiB
+        require(!eng.test_prompt_active_flag(),
+                "AIMD-9: metal_proactive_prompt_headroom() with in_read_==false must NOT arm metal_prompt_active_");
+        require(eng.resizes == 0 && eng.cache_bytes() == 1000 * MiB,
+                "AIMD-9: metal_proactive_prompt_headroom() with in_read_==false must use full AIMD cap");
+
+        // (b) 4K prefill (in_read_ == true, metal_prompt_active_ == true, metal_hk_flat_prefill_active_ == false)
+        //     with 7 GiB historical desktop swap:
+        //     - Legacy metal_small_ram_cap() trims -1 GiB to ~6840 MiB, but AIMD prefill cap MUST stay at
+        //       untrimmed 8,120 MiB (never dropping to 7,096 MiB!).
+        eng.mock_vm.swap_used_bytes = 7 * GiB;
+        eng.mock_vm.pressure_level = strata::poly::kMetalVmPressureWarn;
+        require(eng.test_small_ram_cap() < untrimmed_small_cap,
+                "AIMD-9: sanity check that legacy small_ram_cap() trims at 7 GiB swap");
+        eng.attach_mock_exp(2000 * MiB);
+        eng.mock_non_cache_metal = 6000 * MiB;
+        eng.mock_vm.proc_phys_footprint_bytes = 8000 * MiB;
+        eng.set_in_read_for_test(true);
+        eng.set_prompt_active_for_test(true);
+        require(eng.test_aimd_active_cap_bytes() == expected_prefill_cap,
+                "AIMD-9: 4K prefill with 7 GiB swap must enforce untrimmed 8120 MiB cap (not swap-trimmed 7096 MiB)");
+        require(eng.test_headroom_breakdown(/*for_kv_admission=*/false).cap_room == expected_prefill_cap - 8000 * MiB,
+                "AIMD-9: 4K prefill headroom breakdown must enforce untrimmed 8120 MiB cap");
+        eng.attach_mock_exp(2500 * MiB);
+        eng.mock_vm.proc_phys_footprint_bytes = 8500 * MiB;
+        require(eng.test_compute_target(/*for_runtime_mind=*/false) == expected_prefill_cap - 6000 * MiB,
+                "AIMD-9: 4K prefill target cache bytes must enforce untrimmed 8120 MiB cap");
+        eng.set_prompt_active_for_test(false);
+        require(eng.test_aimd_active_cap_bytes() == full_cap,
+                "AIMD-9: clearing metal_prompt_active_ must immediately restore full AIMD cap");
+
+        // (c) First prefill allocation inside read() (in_read_ == true, both prompt flags initially false):
+        //     metal_proactive_prompt_headroom() must arm metal_prompt_active_ BEFORE reading eff_cap so
+        //     projected (~8520 MiB < full_cap 8614 MiB) still evicts 400 MiB against 8,120 MiB!
+        eng.attach_mock_exp(1000 * MiB);
+        eng.mock_non_cache_metal = expected_prefill_cap - 1100 * MiB;
+        eng.mock_vm.proc_phys_footprint_bytes = expected_prefill_cap - 100 * MiB;
+        eng.resizes = 0;
+        eng.test_proactive_prompt_headroom(500 * MiB);
+        require(eng.test_prompt_active_flag(),
+                "AIMD-9: first metal_proactive_prompt_headroom() inside in_read_ must arm metal_prompt_active_");
+        require(eng.resizes == 1 && eng.cache_bytes() == 600 * MiB,
+                "AIMD-9: first metal_proactive_prompt_headroom() inside in_read_ must enforce 8120 MiB cap (evict 400 MiB)");
+
+        // (d) Active flat prefill with held_cache > 0 (even if in_read_ == false during prepare_prompt_kv):
+        //     caps headroom, KV admission, and target cache at untrimmed 8,120 MiB.
+        eng.set_in_read_for_test(false);
+        eng.set_prompt_active_for_test(false);
+        eng.mock_vm.swap_used_bytes = 0;
+        eng.mock_vm.pressure_level = strata::poly::kMetalVmPressureNormal;
+        eng.attach_mock_exp(2000 * MiB);
+        eng.mock_non_cache_metal = 6000 * MiB;
+        eng.mock_vm.proc_phys_footprint_bytes = 8000 * MiB;
+        eng.set_hk_flat_prefill_active_for_test(true);
+        require(eng.test_aimd_active_cap_bytes() == expected_prefill_cap,
+                "AIMD-9: active flat prefill must cap active AIMD cap to untrimmed 8120 MiB");
+        require(eng.test_headroom_breakdown(/*for_kv_admission=*/false).cap_room == expected_prefill_cap - 8000 * MiB,
+                "AIMD-9: active normal headroom breakdown must enforce flat-prefill cap");
+        require(eng.test_headroom_breakdown(/*for_kv_admission=*/true).cap_room == expected_prefill_cap - 8000 * MiB,
+                "AIMD-9: active KV admission with held_cache>0 must enforce flat-prefill cap so experts evict");
+        // With held (2500 MiB) > cap_target (expected_prefill_cap - 6000 MiB), no refill cushion applies.
+        eng.attach_mock_exp(2500 * MiB);
+        eng.mock_vm.proc_phys_footprint_bytes = 8500 * MiB;
+        require(eng.test_compute_target(/*for_runtime_mind=*/false) == expected_prefill_cap - 6000 * MiB,
+                "AIMD-9: active target cache bytes must enforce flat-prefill cap");
+
+        // Two-layer KV admission: once held_cache == 0, for_kv_admission still relaxes to calm_cap (no spurious KvFull).
+        eng.attach_mock_exp(0);
+        eng.mock_vm.proc_phys_footprint_bytes = 6000 * MiB;
+        require(eng.test_headroom_breakdown(/*for_kv_admission=*/true).cap_room ==
+                    eng.test_aimd_calm_cap_bytes() - 6000 * MiB,
+                "AIMD-9: active KV admission with held_cache==0 must still relax to calm_cap");
+
+        // (e) Proactive alloc_h_res() guard under prefill cap (inside read()):
+        eng.set_in_read_for_test(true);
+        eng.attach_mock_exp(500 * MiB);
+        eng.mock_non_cache_metal = expected_prefill_cap - 501 * MiB; // total = expected_prefill_cap - 1 MiB
+        eng.mock_vm.proc_phys_footprint_bytes = expected_prefill_cap - 1 * MiB;
+        eng.resizes = 0;
+        eng.test_alloc_h_res(/*need_rows=*/4096, /*r_bytes=*/1024); // 4 MiB pinned -> deficit 3 MiB
+        require(eng.resizes == 1 && eng.cache_bytes() == 497 * MiB,
+                "AIMD-9: fresh alloc_h_res must proactively shrink expert cache by exact deficit (3 MiB)");
+        eng.mock_vm.proc_phys_footprint_bytes = expected_prefill_cap;
+        eng.test_alloc_h_res(/*need_rows=*/2048, /*r_bytes=*/1024); // already covered -> 0 delta
+        require(eng.resizes == 1 && eng.cache_bytes() == 497 * MiB,
+                "AIMD-9: covered alloc_h_res must not shrink expert cache");
+        eng.test_alloc_h_res(/*need_rows=*/8192, /*r_bytes=*/1024); // 8 MiB total, +4 MiB delta -> deficit 4 MiB
+        require(eng.resizes == 2 && eng.cache_bytes() == 493 * MiB,
+                "AIMD-9: growing alloc_h_res must proactively shrink expert cache by exact delta (4 MiB)");
+        eng.test_free_h_res();
+
+        // Exiting read() / flat prefill immediately rebounds to full AIMD cap!
+        eng.set_hk_flat_prefill_active_for_test(false);
+        eng.set_in_read_for_test(false);
+        eng.set_prompt_active_for_test(false);
+        require(eng.test_aimd_active_cap_bytes() == full_cap,
+                "AIMD-9: exiting read() / flat prefill must immediately restore full AIMD cap");
+        require(eng.test_compute_target(/*for_runtime_mind=*/false) > expected_prefill_cap - eng.mock_non_cache_metal,
+                "AIMD-9: post-prefill target cache must rebound beyond temporary prefill cap");
+
+        // (f) High-swap (>= 4 GiB) boot init on 16 GiB clamps initial cap_bytes to at most untrimmed 8,120 MiB
+        //     (strictly below a clean-host boot whenever the host envelope's start_cap exceeds 8,120 MiB).
+        {
+            MetalCoverBudgetTestEngine clean;
+            clean.mock_total_ram = 16 * GiB;
+            clean.mock_now_ms = 810000;
+            clean.mock_host = 6000 * MiB;
+            clean.mock_vm = make_aimd_vm(3000 * MiB, 500 * MiB, 10000 * MiB, 1 * GiB,
+                                         strata::poly::kMetalVmPressureNormal, 0, 2000 * MiB, 0, 0);
+            clean.mock_non_cache_metal = 2000 * MiB;
+            clean.test_aimd_ensure_init();
+
+            MetalCoverBudgetTestEngine hs;
+            hs.mock_total_ram = 16 * GiB;
+            hs.mock_now_ms = 810000;
+            hs.mock_host = 6000 * MiB;
+            hs.mock_vm = make_aimd_vm(3000 * MiB, 500 * MiB, 10000 * MiB, 7 * GiB,
+                                      strata::poly::kMetalVmPressureWarn, 0, 2000 * MiB, 0, 0);
+            hs.mock_non_cache_metal = 2000 * MiB;
+            hs.test_aimd_ensure_init();
+            require(hs.test_aimd_cap_bytes() == std::min(clean.test_aimd_cap_bytes(), expected_prefill_cap),
+                    "AIMD-9: 16 GiB boot with 7 GiB swap must clamp initial AIMD cap to min(clean_start_cap, 8120 MiB)");
+        }
+    }
 #endif
     std::printf("  [PASS] test_metal_aimd_uma_engine\n");
 }
@@ -3890,6 +4127,7 @@ public:
         setup_deferred_mmq_fixture(128 * 1024, /*has_mqx=*/true);
     }
     void call_take_prompt(int need_rows) { take_prompt(need_rows); }
+    void set_in_read_for_test(bool on) { in_read_ = on; }
     int cur_buf_rows() const { return buf_rows_; }
     float* scratch_ptr() const { return scratch_; }
     float* r_ptr() const { return r_; }
@@ -4117,6 +4355,7 @@ private:
 };
 
 void test_metal_temp_stage_reclaim_and_reseed() {
+    ScopedMetalAimdOffGuard aimd_off;
     constexpr size_t KiB = size_t(1) << 10;
     constexpr size_t MiB = size_t(1) << 20;
     constexpr uint64_t GiB = uint64_t(1) << 30;
@@ -4777,7 +5016,9 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         eng.mock_non_cache_metal = cap - cache_before - (batch_b > 64 * KiB ? batch_b - 64 * KiB : 0);
         eng.set_prompt_shrink(/*active=*/false, 0);
 
+        eng.set_in_read_for_test(true);
         eng.call_take_prompt(512);
+        eng.set_in_read_for_test(false);
         require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512 && eng.scratch_ptr() != nullptr,
                 "Turn-2 take_prompt(512) must regrow scratch_ back to 512 rows");
         require(eng.is_dev_tracked(eng.scratch_ptr()), "regrown 512-row scratch_ must be tracked");

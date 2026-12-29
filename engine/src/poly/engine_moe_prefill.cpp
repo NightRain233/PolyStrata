@@ -2138,6 +2138,18 @@ void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
     if ((agg_rows_ > 0 || agg_cpu_rows_ > 0 || agg_work_ != nullptr) && st_)
         ck(cudaStreamSynchronize(cs(st_)), "moe_agg realloc");
     free_agg_buffers();
+    {
+        size_t total_want_bytes = 0;
+        total_want_bytes = saturating_add_sz(total_want_bytes, (size_t) want_rows * (size_t) n_embd_ * 2);
+        total_want_bytes = saturating_add_sz(total_want_bytes, (size_t) want_rows * (size_t) n_embd_ * sizeof(float));
+        if (want_tail > 0) {
+            total_want_bytes =
+                saturating_add_sz(total_want_bytes, (size_t) want_rows * (size_t) want_tail * sizeof(float));
+        }
+        total_want_bytes = saturating_add_sz(total_want_bytes, (size_t) want_rows * (size_t) n_expert_ * sizeof(float));
+        total_want_bytes = saturating_add_sz(total_want_bytes, want_tab_bytes);
+        metal_proactive_prompt_headroom(total_want_bytes);
+    }
     try {
         agg_h_xq_ = (uint8_t*) hmalloc((size_t) want_rows * (size_t) n_embd_ * 2, "moe_agg fp16 inputs");
         void* d_xq = nullptr;
@@ -2185,6 +2197,7 @@ void Engine::ensure_agg_cpu_buffer(int win_rows) {
         agg_cpu_rows_ = 0;
     };
     free_cpu_host();
+    metal_proactive_prompt_headroom((size_t) want_rows * (size_t) n_embd_ * sizeof(float));
     try {
         agg_h_cpu_ = (float*) hmalloc((size_t) want_rows * (size_t) n_embd_ * sizeof(float), "moe_agg cpu out");
         void* d_cpu = nullptr;
@@ -2213,8 +2226,8 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
     const bool pbias = prefill_bias_active(n);
     const bool ahead = moe_rows_ahead(n);
     int ring_n = 0;
-    const bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &ring_n);
-    const bool metal_ring = ring_ok && stage_ && gpu::host_view(stage_) != nullptr;
+    bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &ring_n);
+    bool metal_ring = ring_ok && stage_ && gpu::host_view(stage_) != nullptr;
 
     agg_ids_.resize((size_t) rr_all);
     agg_wts_.resize((size_t) rr_all);
@@ -2345,14 +2358,20 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
         mm_rows_active(n_embd_) && mm_rows_active(ff);
 
     const int base_rr_cap = std::max(1, rows_ * std::max(1, n_used_));
-    const bool use_wide = (all_cached() && agg_work_ != nullptr && agg_rr_cap_ > base_rr_cap && !L.mixed() && !guard);
+    bool use_wide = (all_cached() && agg_work_ != nullptr && agg_rr_cap_ > base_rr_cap && !L.mixed() && !guard);
     int rr_cap = use_wide ? agg_rr_cap_ : base_rr_cap;
     if (use_wide && moe_i8_on) {
         // Leave enough room in dq_store for INT8 weights + scales (both gu and down) when STRATA_METAL_MOE_I8 is active.
         rr_cap = compute_metal_moe_i8_rr_cap(rr_cap, base_rr_cap, dq_max, n_embd_, ff, gu_rows);
     }
     if (!use_wide) {
+        const size_t cache_before_mmq = metal_cache_bytes_;
         ensure_metal_moe_mmq_buffers(n);
+        if (metal_cache_bytes_ != cache_before_mmq) {
+            ring_n = 0;
+            ring_ok = stage_ring_enabled() && ring_plan_for(L, &ring_n);
+            metal_ring = ring_ok && stage_ && gpu::host_view(stage_) != nullptr;
+        }
         if (metal_moe_mmq_total_ > 0) {
             const int mmq_cap = metal_moe_mmq_cap_rows_.load(std::memory_order_acquire);
             if (mmq_cap > 0) {
@@ -2360,12 +2379,12 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
             }
         }
     }
-    float* const sub_gu = use_wide ? agg_gu_ : gu_;
-    float* const sub_hx = use_wide ? agg_hx_ : hx_;
-    float* const sub_dx = use_wide ? agg_dx_ : dx_;
-    void* const sub_mq = use_wide ? agg_mq_ : mq_;
-    void* const sub_mq2 = use_wide ? agg_mq2_ : mq2_;
-    int32_t* const sub_iota = use_wide ? agg_iota_ : iota_;
+    float* sub_gu = use_wide ? agg_gu_ : gu_;
+    float* sub_hx = use_wide ? agg_hx_ : hx_;
+    float* sub_dx = use_wide ? agg_dx_ : dx_;
+    void* sub_mq = use_wide ? agg_mq_ : mq_;
+    void* sub_mq2 = use_wide ? agg_mq2_ : mq2_;
+    int32_t* sub_iota = use_wide ? agg_iota_ : iota_;
 
     size_t tab_pos = 0;
     int sub_enqueued = 0;
@@ -2762,29 +2781,33 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
     };
 
     // Cold expert round planning (pure CPU metadata; needed ahead of SME2 split and GPU cold execution).
-    if (ahead) plan_ahead(L, il);
-    const int n_ahead = ahead ? (int) L.ahead.size() : 0;
-    group_.clear();
-    group_.insert(group_.end(), L.ahead.begin(), L.ahead.begin() + n_ahead);
-    sent_.assign((size_t) n_expert_, 0);
-    for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
-    for (int e = 0; e < n_expert_; ++e)
-        if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e])
-            group_.push_back(e);
-    const int n_group = (int) group_.size();
-    const int per_round = metal_ring ? ring_n : (int) (stage_bytes_ / (step + L.d_bytes));
-    if (n_group > 0 && per_round <= 0)
-        throw std::logic_error("moe_rows_agg: staging buffer holds no experts");
-    round_.assign(1, 0);
-    if (n_ahead > 0 && metal_ring) {
-        for (int a = 0; a < n_ahead; a += ring_n)
-            round_.push_back(std::min(a + ring_n, n_ahead));
-    } else if (n_ahead > 0) {
-        round_.push_back(n_ahead);
-    }
-    while (round_.back() < n_group)
-        round_.push_back(std::min(round_.back() + per_round, n_group));
-    const int n_round = (int) round_.size() - 1;
+    int n_round = 0;
+    const auto build_cold_rounds = [&]() {
+        if (ahead) plan_ahead(L, il);
+        const int n_ahead = ahead ? (int) L.ahead.size() : 0;
+        group_.clear();
+        group_.insert(group_.end(), L.ahead.begin(), L.ahead.begin() + n_ahead);
+        sent_.assign((size_t) n_expert_, 0);
+        for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
+        for (int e = 0; e < n_expert_; ++e)
+            if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e])
+                group_.push_back(e);
+        const int n_group = (int) group_.size();
+        const int per_round = metal_ring ? ring_n : (int) (stage_bytes_ / (step + L.d_bytes));
+        if (n_group > 0 && per_round <= 0)
+            throw std::logic_error("moe_rows_agg: staging buffer holds no experts");
+        round_.assign(1, 0);
+        if (n_ahead > 0 && metal_ring) {
+            for (int a = 0; a < n_ahead; a += ring_n)
+                round_.push_back(std::min(a + ring_n, n_ahead));
+        } else if (n_ahead > 0) {
+            round_.push_back(n_ahead);
+        }
+        while (round_.back() < n_group)
+            round_.push_back(std::min(round_.back() + per_round, n_group));
+        n_round = (int) round_.size() - 1;
+    };
+    build_cold_rounds();
 
     const auto round_rows = [&](int r) {
         int sum = 0;
@@ -2817,24 +2840,44 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
                               ? 1
                               : ((sme_env.auto_mode && !(mr_env && *mr_env)) ? std::max(sme_env.min_rows, 32)
                                                                              : sme_env.min_rows);
-        on_sme_.assign((size_t) n_expert_, 0);
-        sme_cand_.clear();
-        sme_experts_.clear();
         const auto is_resident = [&](int e) -> bool {
             return (L.slot[(size_t) e] && gpu::host_view(L.slot[(size_t) e]) != nullptr) ||
                    pool_has(il, e) != nullptr || mirror(il, e) != nullptr;
         };
-        const bool can_stage_cold_sme = (metal_ring && n_round > 0 && n_round <= 2);
-        const auto can_read_agg = [&](int e) -> bool {
-            if (is_resident(e)) return true;
-            if (L.slot[(size_t) e]) return false;
-            return can_stage_cold_sme;
+        const auto populate_sme_cand = [&]() {
+            on_sme_.assign((size_t) n_expert_, 0);
+            sme_cand_.clear();
+            sme_experts_.clear();
+            sme_cpu_rows = 0;
+            const bool can_stage_cold_sme = (metal_ring && n_round > 0 && n_round <= 2);
+            const auto can_read_agg = [&](int e) -> bool {
+                if (is_resident(e)) return true;
+                if (L.slot[(size_t) e]) return false;
+                return can_stage_cold_sme;
+            };
+            for (int e = 0; e < n_expert_; ++e) {
+                if (count_[(size_t) e] < min_r) continue;
+                if (!can_read_agg(e)) continue;
+                sme_cand_.push_back(e);
+            }
         };
-        for (int e = 0; e < n_expert_; ++e) {
-            if (count_[(size_t) e] < min_r) continue;
-            if (!can_read_agg(e)) continue;
-            sme_cand_.push_back(e);
-        }
+        const auto pick_sme_experts = [&](float share) {
+            const int target_rows = share >= 0.999f ? rg_all : (int) (share * (float) rg_all);
+            if (target_rows <= 0 || sme_cand_.empty()) return;
+            std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
+                const bool ar = is_resident(a);
+                const bool br = is_resident(b);
+                if (ar != br) return ar;
+                return count_[(size_t) a] > count_[(size_t) b];
+            });
+            for (const int32_t e : sme_cand_) {
+                if (sme_cpu_rows >= target_rows) break;
+                on_sme_[(size_t) e] = 1;
+                sme_experts_.push_back(e);
+                sme_cpu_rows += count_[(size_t) e];
+            }
+        };
+        populate_sme_cand();
         if (sme_auto_long_share) {
             // Skip bandit sync stalls on small-core non-Apple10 GPUs and apple10-m5-16g (8c M5);
             // keep bandit for explicit SME_LONG on >16-core / other Apple10 GPUs.
@@ -2848,24 +2891,40 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
                 sme_share = 0.30f;
             }
         }
-        const int target_rows = sme_share >= 0.999f ? rg_all : (int) (sme_share * (float) rg_all);
-        if (target_rows > 0 && !sme_cand_.empty()) {
-            std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
-                const bool ar = is_resident(a);
-                const bool br = is_resident(b);
-                if (ar != br) return ar;
-                return count_[(size_t) a] > count_[(size_t) b];
-            });
-            for (const int32_t e : sme_cand_) {
-                if (sme_cpu_rows >= target_rows) break;
-                on_sme_[(size_t) e] = 1;
-                sme_experts_.push_back(e);
-                sme_cpu_rows += count_[(size_t) e];
+        pick_sme_experts(sme_share);
+        if (sme_cpu_rows > 0) {
+            const size_t cache_before_cpu = metal_cache_bytes_;
+            ensure_agg_cpu_buffer(n);
+            if (metal_cache_bytes_ != cache_before_cpu) {
+                // Proactive headroom shrink evicted expert slabs: refresh wide/MMQ pointers, stage ring,
+                // cold round plan, and SME selection before dispatch so no evicted expert is dropped.
+                if (use_wide && (!all_cached() || agg_work_ == nullptr)) {
+                    use_wide = false;
+                    rr_cap = base_rr_cap;
+                    ensure_metal_moe_mmq_buffers(n);
+                    if (metal_moe_mmq_total_ > 0) {
+                        const int mmq_cap = metal_moe_mmq_cap_rows_.load(std::memory_order_acquire);
+                        if (mmq_cap > 0) {
+                            rr_cap = std::min(rr_cap, std::max(1, mmq_cap * std::max(1, n_used_)));
+                        }
+                    }
+                    sub_gu = gu_;
+                    sub_hx = hx_;
+                    sub_dx = dx_;
+                    sub_mq = mq_;
+                    sub_mq2 = mq2_;
+                    sub_iota = iota_;
+                }
+                if (!all_cached() && mmq_) ensure_stage();
+                ring_n = 0;
+                ring_ok = stage_ring_enabled() && ring_plan_for(L, &ring_n);
+                metal_ring = ring_ok && stage_ && gpu::host_view(stage_) != nullptr;
+                build_cold_rounds();
+                populate_sme_cand();
+                pick_sme_experts(sme_share);
             }
-            if (sme_cpu_rows > 0) {
-                use_agg_sme = true;
-                ensure_agg_cpu_buffer(n);
-            }
+            use_agg_sme = (sme_cpu_rows > 0);
+            if (!use_agg_sme) sme_bandit_measure = false;
         }
     }
 #endif

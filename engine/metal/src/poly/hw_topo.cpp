@@ -497,6 +497,8 @@ void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
     d.hk_flat_prefill = true;
     d.bco_multi_wave = true;
     d.metal_agg_bco = true;
+    d.aimd_uma = true;
+    d.disk_kv_direct_mount = true;
     apply_metal3_compute_opt(d);
     d.qsa_score_m3_u16 = true;
 }
@@ -617,6 +619,13 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
 
 MetalTierDefaults metal_tier_defaults_now() noexcept {
     return metal_tier_defaults(hw_topo(), metal_autotune_enabled(), metal_m3_broad_opt_enabled());
+}
+
+bool metal_disk_kv_direct_mount_policy(int env_override, bool autotune_enabled,
+                                       const MetalHwTopo& topo, bool m3_broad_opt) noexcept {
+    if (env_override >= 0) return env_override != 0;
+    if (!autotune_enabled) return false;
+    return metal_tier_defaults(topo, autotune_enabled, m3_broad_opt).disk_kv_direct_mount;
 }
 
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune, bool m3_broad_opt) noexcept {

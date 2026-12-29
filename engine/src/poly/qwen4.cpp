@@ -525,8 +525,8 @@ bool Qwen4::metal_kv_cold_interleave_enabled() noexcept {
 }
 
 bool Qwen4::metal_disk_kv_direct_mount_enabled() noexcept {
-    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DISK_KV_DIRECT_MOUNT");
-    return env == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DISK_KV_DIRECT_MOUNT");
+    return metal_detail::metal_disk_kv_direct_mount_policy(env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo());
 }
 
 bool Qwen4::metal_gpu_ple_enabled() noexcept {

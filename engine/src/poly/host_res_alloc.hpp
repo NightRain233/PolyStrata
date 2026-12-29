@@ -39,6 +39,19 @@ struct HostResBuffer {
         else free_pageable(p);
     }
 
+    size_t planned_growth_bytes(int need_rows, int max_rows, size_t row_bytes, int gran = 4096) const noexcept {
+        if (need_rows <= 0 || max_rows < need_rows || row_bytes == 0) return 0;
+        if (ptr && rows >= need_rows) return 0;
+        const int64_t g = gran > 0 ? gran : 4096;
+        const int64_t rounded = ((int64_t(need_rows) + g - 1) / g) * g;
+        const int want_rows = (int) std::min<int64_t>(max_rows, rounded);
+        const size_t ur = (size_t) want_rows;
+        if (ur > std::numeric_limits<size_t>::max() / row_bytes) return 0;
+        const size_t want_bytes = std::max<size_t>(ur * row_bytes, size_t(256));
+        const size_t cur_bytes = ptr ? bytes : 0;
+        return want_bytes > cur_bytes ? (want_bytes - cur_bytes) : 0;
+    }
+
     template <class AllocPinned, class FreePinned, class AllocPageable, class FreePageable, class OnFallback>
     float* ensure(int need_rows, int max_rows, size_t row_bytes, AllocPinned&& alloc_pinned,
                   FreePinned&& free_pinned, AllocPageable&& alloc_pageable, FreePageable&& free_pageable,

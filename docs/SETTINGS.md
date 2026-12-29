@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (600)
+## Switches you can turn on (598)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -193,7 +193,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MAX_VRAM_MIB` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_METAL_AIMD_UMA` | text | Mac | - |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_ATTN128_F16_FAST` | on / off | Mac | - |
 | `STRATA_METAL_ATTN128_G3` | on / off | Mac | - |
@@ -214,7 +213,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_DF2_CAUSAL_TRIM_BLK` | on / off | Mac | - |
 | `STRATA_METAL_DF2_COMPACT_HEAD` | on / off | Mac | - |
 | `STRATA_METAL_DF2_PLANAR_Q8_K8` | on / off | Mac | - |
-| `STRATA_METAL_DISK_KV_DIRECT_MOUNT` | on / off | Mac | - |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
 | `STRATA_METAL_FAST_MATH` | text | Mac | - |
 | `STRATA_METAL_FLASH_NO_MPP` | on / off | Mac | - |
@@ -618,7 +616,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (549)
+## Switches that go back to earlier behaviour (551)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -680,6 +678,7 @@ version made it the default.
 | `STRATA_METAL_A10_SMALL_N` | on / off | Mac | - | - |
 | `STRATA_METAL_AGG_DEFER_GR` | on / off | Mac | - | - |
 | `STRATA_METAL_AGG_MPP_TG` | on / off | Mac | - | - |
+| `STRATA_METAL_AIMD_UMA` | text | Mac | - | - |
 | `STRATA_METAL_AUTOTUNE` | text | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_BATCH_DF2_MAX_ROWS` | text | Mac | - | - |
 | `STRATA_METAL_BATCH_IDX_SEQS` | text | Mac | - | - |
@@ -731,6 +730,7 @@ version made it the default.
 | `STRATA_METAL_DF2_RING_COW` | on / off | Mac | - | - |
 | `STRATA_METAL_DF2_SELECT_FAST` | on / off | Mac | - | - |
 | `STRATA_METAL_DF2_TOPK_VEC4` | on / off | Mac | - | - |
+| `STRATA_METAL_DISK_KV_DIRECT_MOUNT` | on / off | Mac | - | - |
 | `STRATA_METAL_DQ_CACHE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DQ_CACHE_I8` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DQ_STORE_RELEASE` | text | Mac | - | - |
