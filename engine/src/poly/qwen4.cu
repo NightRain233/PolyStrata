@@ -14225,7 +14225,8 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
                    float* out, float* part_buf, size_t part_floats,
                    int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                    size_t q8_rs, int rows, float scale, void* stream,
-                   const float* qg, void* q8_out, const QsaSegRowMap* d_row_map, bool any_cow) {
+                   const float* qg, void* q8_out, const QsaSegRowMap* d_row_map, bool any_cow,
+                   bool sel_sorted) {
     if (rows <= 0 || rows > kQsaSegMaxRows || !q || !d_slots) return false;
     if (!sparse && !at) return false;
     if (sparse && (!sel_ids || !sel_count || sel_cap <= 0)) return false;
@@ -14245,7 +14246,7 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
     }
 
     if (kv_mode == kQsaSegFp16 && dim == 256 && G == 8 && q4_hip_is_wave32() && q4_hip_qsa_tiled_enabled()) {
-        if (rows >= 2 && q4_hip_qsa_mq_wmma_mode() > 0) {
+        if ((!sparse || sel_sorted) && rows >= 2 && q4_hip_qsa_mq_wmma_mode() > 0) {
             const size_t min_per_row = (size_t) n_head * 2u * 258u;
             if (part_floats >= (size_t) rows * min_per_row) {
                 int mq_splits = 0;
@@ -15887,7 +15888,9 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
                    float* out, float* part_buf, size_t part_floats,
                    int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                    size_t q8_rs, int rows, float scale, void* stream,
-                   const float* qg, void* q8_out, const QsaSegRowMap* d_row_map, bool any_cow) {
+                   const float* qg, void* q8_out, const QsaSegRowMap* d_row_map, bool any_cow,
+                   bool sel_sorted) {
+    (void) sel_sorted;
     if (rows <= 0 || rows > kQsaSegMaxRows || !q || !d_slots) return false;
     if (!sparse && !at) return false;
     if (sparse && (!sel_ids || !sel_count || sel_cap <= 0)) return false;

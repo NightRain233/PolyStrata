@@ -47317,6 +47317,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BATCH_HK_SEG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_batch_hostkv.cu",
+     "line": 579,
+     "backend": "cuda-hip",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": "unset / 0 / non-zero",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/qwen4",
+   "note": "Default OFF (0); set =1 to enable batched multi-sequence shared host-KV store, translation, multi-seg attention, and indirect CUDA graph capture for Qwen4 (--batch > 0 + --kv-block-cache). Unset or =0 keeps the byte-identical per-sequence host-KV path with 0 extra allocation.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BATCH_INTERLEAVE_FAIR",
    "backends": [
     "cuda-hip",
