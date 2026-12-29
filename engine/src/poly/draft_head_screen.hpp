@@ -84,8 +84,19 @@ inline size_t draft_head_screen_bytes(int n_in, int64_t n_rows) noexcept {
 
 /// Scratch bytes required for `draft_head_screen_topk` with up to `max_cols` columns.
 /// Includes ~1.1 KiB/col of 16B-aligned auxiliary scratch for the CUDA multi-CTA k=1 fast rescore path.
+/// On Metal, `draft_head_screen_topk` chunks in passes of up to 16 columns and stages FP16 activations
+/// (`x_h`), 64-row Top-4 candidates, shortlisted indices, and rescored logits inside `scratch`.
 inline size_t draft_head_screen_topk_scratch_bytes(int64_t n_rows, int max_cols) noexcept {
     if (n_rows <= 0 || max_cols <= 0) return 0;
+#if defined(STRATA_GPU_METAL)
+    const size_t eff_cols = (size_t) (max_cols < 16 ? max_cols : 16);
+    const int64_t n_tg64 = (n_rows + 63) / 64;
+    const size_t xh_bytes = ((eff_cols * 3072u * 2u) + 15u) & ~size_t(15u);
+    const size_t cand_bytes = ((eff_cols * (size_t) n_tg64 * 4u * 8u) + 15u) & ~size_t(15u);
+    const size_t idx_bytes = ((eff_cols * (size_t) kScreenTopCand * 4u) + 15u) & ~size_t(15u);
+    const size_t res_bytes = ((eff_cols * (size_t) kScreenTopCand * 4u) + 15u) & ~size_t(15u);
+    return xh_bytes + cand_bytes + idx_bytes + res_bytes + 64u;
+#else
     const int64_t tiles = (n_rows + 31) / 32;
     const size_t cand_bytes = (size_t) tiles * (size_t) kScreenTopPer * (size_t) max_cols * 8u;  // sizeof(float2) == 8
     const size_t cand_aligned = (cand_bytes + 15u) & ~size_t(15u);
@@ -93,16 +104,26 @@ inline size_t draft_head_screen_topk_scratch_bytes(int64_t n_rows, int max_cols)
         (size_t) max_cols * (8u * 4u + 8u * 4u + (size_t) kScreenTopCand * 4u + (size_t) kScreenTopCand * 4u + 4u) +
         64u;
     return cand_aligned + aux_bytes;
+#endif
 }
 
 /// Scratch bytes required for `draft_head_screen_top1`.
 inline size_t draft_head_screen_top1_scratch_bytes(int64_t n_rows) noexcept {
     if (n_rows <= 0) return 0;
+#if defined(STRATA_GPU_METAL)
+    const int64_t n_tg64 = (n_rows + 63) / 64;
+    const size_t xh_bytes = ((3072u * 2u) + 15u) & ~size_t(15u);
+    const size_t cand_bytes = (((size_t) n_tg64 * 4u * 8u) + 15u) & ~size_t(15u);
+    const size_t part_bytes = (((size_t) n_tg64 * 8u) + 15u) & ~size_t(15u);
+    const size_t idx_bytes = (((size_t) kScreenTopCand * 4u) + 15u) & ~size_t(15u);
+    const size_t res_bytes = (((size_t) kScreenTopCand * 4u) + 15u) & ~size_t(15u);
+    const size_t approx_bytes = (((size_t) kScreenTopCand * 4u) + 15u) & ~size_t(15u);
+    return xh_bytes + cand_bytes + part_bytes + idx_bytes + res_bytes + approx_bytes + 64u;
+#else
     const int64_t tiles = (n_rows + 31) / 32;
     return (size_t) tiles * (size_t) (kScreenTop1Per + 1) * 8u;  // cand + part float2
+#endif
 }
-
-#if !defined(STRATA_GPU_METAL)
 
 /// Packs `out_rows` rows from native device head `head_src` (`src_type`, `[src_rows, n_in]`) into the 2-bit screen
 /// table `screen_dst` (sized by `draft_head_screen_bytes(n_in, out_rows)`).
@@ -113,9 +134,10 @@ void draft_head_screen_pack(const void* head_src, uint32_t src_type, int n_in, i
 /// Multi-column 2-bit shortlist + exact rescoring top-K (for DFlash2 / DMTP).
 ///   - `screen`: packed 2-bit table from `draft_head_screen_pack` (`n_rows` rows of width `n_in`).
 ///   - `head_src` / `src_type`: original native target LM head (`output_.p`), untouched.
-///   - `x_q8_1`: Q8_1 quantized inputs `[ncols][n_in/32]` (from `native_quantize_q8_1`) for 2-bit screening.
+///   - `x_q8_1`: Q8_1 quantized inputs `[ncols][n_in/32]` (from `native_quantize_q8_1`) for 2-bit screening
+///               (unused / may be nullptr on Metal, which converts `x_f32` to FP16 internally inside `scratch`).
 ///   - `x_f32`: FP32 inputs `[ncols][n_in]` for exact FP32 rescoring against `head_src`.
-///   - `ncols`: number of columns (`>= 1`; chunks in passes of up to 32 columns).
+///   - `ncols`: number of columns (`>= 1`; chunks in passes of up to 32 columns on CUDA/HIP/SYCL, 16 on Metal).
 ///   - `k`: number of top exact candidates per column (`1 <= k <= kScreenTopCand`).
 ///   - `head_scale`: optional scalar logit multiplier (normally 1.0f).
 ///   - `vocab_dev`: optional `[n_rows]` token ID map (nullptr for identity `0..n_rows-1`).
@@ -133,6 +155,8 @@ void draft_head_screen_top1(const void* screen, const void* head_src, uint32_t s
                             const float* x_f32, int n_in, int64_t n_rows, float head_scale, const int32_t* vocab_dev,
                             void* scratch, int32_t* out_id, float* out_logit, float* out_prob, void* stream);
 
+#if !defined(STRATA_GPU_METAL)
+
 /// Samples one token from exact top-K (`1 <= k <= 16`) logits + token IDs using Philox4x32 (`"MTPQ"` tag).
 /// When `draw_temp > 0.0f`, computes softmax(val / draw_temp), samples one token into `*out_id` / `*out_prob`,
 /// and writes the exact 16-entry proposal distribution to `out_q_ids[0..15]` and `out_q_p[0..15]` (padded with -1 / 0).
@@ -141,14 +165,6 @@ void draft_head_screen_top1(const void* screen, const void* head_src, uint32_t s
 void draft_head_screen_sample_topk16(const float* top_val, const int32_t* top_tok, int k, float draw_temp,
                                      uint64_t seed, uint64_t counter, int32_t* out_id, float* out_prob,
                                      int32_t* out_q_ids, float* out_q_p, void* stream);
-
-#else
-
-inline void draft_head_screen_pack(const void*, uint32_t, int, int64_t, const int32_t*, int64_t, void*, void*) {}
-inline void draft_head_screen_topk(const void*, const void*, uint32_t, const void*, const float*, int, int64_t, int,
-                                   int, float, const int32_t*, void*, float*, int32_t*, void*) {}
-inline void draft_head_screen_top1(const void*, const void*, uint32_t, const void*, const float*, int, int64_t, float,
-                                   const int32_t*, void*, int32_t*, float*, float*, void*) {}
 
 #endif  // !STRATA_GPU_METAL
 

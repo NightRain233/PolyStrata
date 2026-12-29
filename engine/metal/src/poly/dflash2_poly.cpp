@@ -13,6 +13,7 @@
 #include "df2_attn_cow_pack2.hpp"
 #include "dflash2_a10_test.hpp"
 #include "draft_head_q4.hpp"
+#include "draft_head_screen.hpp"
 #include "poly_env.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
@@ -2766,15 +2767,20 @@ struct DFlash2Drafter::Impl {
     float head_scale = 1.0f;
     bool head_indexed = false;
     bool head_tile_q6k_n8 = false;
+    bool head_screen_opt = false;
     int64_t head_pad_rows = 0;
     int64_t logits_cols = 0;
     int32_t* dvocab = nullptr;
     uint8_t* dhead = nullptr;
+    void* screen_table = nullptr;
+    void* screen_scratch = nullptr;
     uint16_t* xh_head = nullptr;
     size_t xh_head_elems = 0;
     size_t xh_head_bytes = 0;
     size_t dvocab_bytes = 0;
     size_t dhead_bytes = 0;
+    size_t screen_table_bytes = 0;
+    size_t screen_scratch_bytes = 0;
     size_t logits_bytes = 0;
 
     cudaStream_t cs = nullptr;
@@ -2806,6 +2812,7 @@ struct DFlash2Drafter::Impl {
     int graph_cow_pack2_chunks = 0;
     poly::PlanarPackFormat graphs_head_planar_fmt = poly::PlanarPackFormat::None;
     bool graphs_head_tile_q6k_n8 = false;
+    bool graphs_head_screen = false;
     int64_t graphs_head_pad_rows = 0;
     bool graphs_planar_q6k_tm32_ft1 = false;
 
@@ -2826,6 +2833,7 @@ struct DFlash2Drafter::Impl {
     void record_graphs_head_state() noexcept {
         graphs_head_planar_fmt = head_planar_fmt_live();
         graphs_head_tile_q6k_n8 = head_tile_q6k_n8;
+        graphs_head_screen = (screen_table != nullptr);
         graphs_head_pad_rows = head_pad_rows;
         graphs_planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
     }
@@ -2833,8 +2841,10 @@ struct DFlash2Drafter::Impl {
     void invalidate_graphs_if_head_changed() {
         const auto live_planar = head_planar_fmt_live();
         const bool cur_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
+        const bool cur_screen = (screen_table != nullptr);
         if (graphs_head_planar_fmt != live_planar ||
             graphs_head_tile_q6k_n8 != head_tile_q6k_n8 ||
+            graphs_head_screen != cur_screen ||
             graphs_head_pad_rows != head_pad_rows ||
             graphs_planar_q6k_tm32_ft1 != cur_ft1) {
             if (cs) (void) cudaStreamSynchronize(cs);
@@ -2842,6 +2852,7 @@ struct DFlash2Drafter::Impl {
             drop_graphs();
             graphs_head_planar_fmt = live_planar;
             graphs_head_tile_q6k_n8 = head_tile_q6k_n8;
+            graphs_head_screen = cur_screen;
             graphs_head_pad_rows = head_pad_rows;
             graphs_planar_q6k_tm32_ft1 = cur_ft1;
         }
@@ -2937,6 +2948,7 @@ struct DFlash2Drafter::Impl {
         uint32_t head_type = 0;
         bool head_indexed = false;
         bool head_tile_q6k_n8 = false;
+        bool head_screen = false;
         int64_t head_pad_rows = 0;
         bool planar_q6k_tm32_ft1 = false;
         poly::PlanarPackFormat head_planar_fmt = poly::PlanarPackFormat::None;
@@ -2971,7 +2983,8 @@ struct DFlash2Drafter::Impl {
         bool operator==(const BatchGraphKey& o) const noexcept {
             if (n_reqs != o.n_reqs || nd != o.nd || blk_rows != o.blk_rows || head_type != o.head_type ||
                 head_indexed != o.head_indexed ||
-                head_tile_q6k_n8 != o.head_tile_q6k_n8 || head_pad_rows != o.head_pad_rows ||
+                head_tile_q6k_n8 != o.head_tile_q6k_n8 || head_screen != o.head_screen ||
+                head_pad_rows != o.head_pad_rows ||
                 planar_q6k_tm32_ft1 != o.planar_q6k_tm32_ft1 || head_planar_fmt != o.head_planar_fmt ||
                 df2_head_n8_wide != o.df2_head_n8_wide ||
                 n_dvocab != o.n_dvocab || embed_kind != o.embed_kind ||
@@ -3293,6 +3306,7 @@ struct DFlash2Drafter::Impl {
         }
         graphs_head_planar_fmt = poly::PlanarPackFormat::None;
         graphs_head_tile_q6k_n8 = false;
+        graphs_head_screen = false;
         graphs_head_pad_rows = 0;
         graphs_planar_q6k_tm32_ft1 = false;
     }
@@ -3936,6 +3950,8 @@ struct DFlash2Drafter::Impl {
         if (h_anchor_emb) { cudaFreeHost(h_anchor_emb); h_anchor_emb = nullptr; m_anchor_emb = nullptr; }
         fr(dvocab); dvocab = nullptr;
         fr(dhead); dhead = nullptr;
+        fr(screen_table); screen_table = nullptr; screen_table_bytes = 0;
+        fr(screen_scratch); screen_scratch = nullptr; screen_scratch_bytes = 0;
         fr(xh_head); xh_head = nullptr;
         xh_head_elems = 0;
         xh_head_bytes = 0;
@@ -5328,85 +5344,92 @@ struct DFlash2Drafter::Impl {
             }
 
             const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
-            if (head_tile_q6k_n8) {
-                for (int r0 = 0; r0 < ndraft; r0 += 32) {
-                    const int rc = std::min(32, ndraft - r0);
-                    poly::planar_q6_n8_gemm_f32(
-                        head_w, mask_rows + size_t(r0) * size_t(N),
-                        logits + size_t(r0) * size_t(lcols),
-                        N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
-                }
-            } else if (head_type == 0u) {
-                gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
-                         ndraft, st);
-            } else if (head_type == 30u) {
-                gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
-                          ndraft, st);
+            if (screen_table != nullptr && screen_scratch != nullptr) {
+                poly::draft_head_screen_topk(screen_table, head_w, head_type, nullptr, mask_rows,
+                                             N, n_dvocab, ndraft, kTopK, head_scale,
+                                             head_indexed ? dvocab : nullptr,
+                                             screen_scratch, topval, toptok, st);
             } else {
-                bool head_done = false;
-                if (poly::metal_dense_a10_enabled() && !head_indexed &&
-                    xh_head != nullptr && size_t(ndraft) * size_t(N) <= xh_head_elems &&
-                    n_dvocab >= 4096 &&
-                    poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, ndraft)) {
-                    poly::metal_detail::dense_a10_f32_to_half_raw(mask_rows, xh_head, ndraft * N, st);
-                    head_done = poly::metal_dense_a10_mul_f16_head(
-                        (int) head_type, head_w, xh_head, logits, N, (int) n_dvocab, ndraft, st);
-                }
-                if (!head_done) {
-                    bool planar_done = false;
-                    if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
-                        int64_t no_full = 0;
-                        const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
-                        if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
-                            if (head_indexed) {
-                                poly::planar_q6_n8_gemm_f32_indexed(
-                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
-                                    mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
-                            } else {
-                                if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
-                                    poly::metal_planar_q6_n8_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                if (head_tile_q6k_n8) {
+                    for (int r0 = 0; r0 < ndraft; r0 += 32) {
+                        const int rc = std::min(32, ndraft - r0);
+                        poly::planar_q6_n8_gemm_f32(
+                            head_w, mask_rows + size_t(r0) * size_t(N),
+                            logits + size_t(r0) * size_t(lcols),
+                            N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
+                    }
+                } else if (head_type == 0u) {
+                    gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
+                             ndraft, st);
+                } else if (head_type == 30u) {
+                    gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
+                              ndraft, st);
+                } else {
+                    bool head_done = false;
+                    if (poly::metal_dense_a10_enabled() && !head_indexed &&
+                        xh_head != nullptr && size_t(ndraft) * size_t(N) <= xh_head_elems &&
+                        n_dvocab >= 4096 &&
+                        poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, ndraft)) {
+                        poly::metal_detail::dense_a10_f32_to_half_raw(mask_rows, xh_head, ndraft * N, st);
+                        head_done = poly::metal_dense_a10_mul_f16_head(
+                            (int) head_type, head_w, xh_head, logits, N, (int) n_dvocab, ndraft, st);
+                    }
+                    if (!head_done) {
+                        bool planar_done = false;
+                        if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
+                            int64_t no_full = 0;
+                            const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                            if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
+                                if (head_indexed) {
+                                    poly::planar_q6_n8_gemm_f32_indexed(
+                                        head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                        mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
+                                } else {
+                                    if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                        poly::metal_planar_q6_n8_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                                    }
+                                    poly::planar_q6_n8_gemm_f32(
+                                        head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
+                                        poly::metal_fast_math_enabled());
                                 }
-                                poly::planar_q6_n8_gemm_f32(
-                                    head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
-                                    poly::metal_fast_math_enabled());
-                            }
-                            planar_done = true;
-                        } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
-                            if (head_indexed) {
-                                poly::planar_q6_n16_gemm_f32_indexed(
-                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
-                                    mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
-                            } else {
-                                if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
-                                    poly::metal_planar_moe_n16_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                                planar_done = true;
+                            } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                                if (head_indexed) {
+                                    poly::planar_q6_n16_gemm_f32_indexed(
+                                        head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                        mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
+                                } else {
+                                    if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                                        poly::metal_planar_moe_n16_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                                    }
+                                    poly::planar_q6_n16_gemm_f32(
+                                        head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
+                                        poly::metal_fast_math_enabled());
                                 }
-                                poly::planar_q6_n16_gemm_f32(
-                                    head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
-                                    poly::metal_fast_math_enabled());
+                                planar_done = true;
                             }
-                            planar_done = true;
+                        }
+                        if (!planar_done) {
+                            kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
+                            if (head_indexed) {
+                                const size_t x_row_b = kernels::native_q8_1_bytes(N);
+                                for (int r0 = 0; r0 < ndraft; r0 += 8) {
+                                    const int rc = std::min(8, ndraft - r0);
+                                    mmvq_rows_indexed((int) head_type, head_w, dvocab,
+                                                      static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
+                                                      logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                                }
+                            } else {
+                                kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                            }
                         }
                     }
-                    if (!planar_done) {
-                        kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                        if (head_indexed) {
-                            const size_t x_row_b = kernels::native_q8_1_bytes(N);
-                            for (int r0 = 0; r0 < ndraft; r0 += 8) {
-                                const int rc = std::min(8, ndraft - r0);
-                                mmvq_rows_indexed((int) head_type, head_w, dvocab,
-                                                  static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
-                                                  logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
-                            }
-                        } else {
-                            kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
-                        }
-                    }
                 }
-            }
-            if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * lcols), false, st);
+                if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * lcols), false, st);
 
-            launch_df2_topk_impl(logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
-                                 dvocab, topscratch, topval, toptok, ndraft, df2_topk_vec4_enabled_impl(), st);
+                launch_df2_topk_impl(logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
+                                     dvocab, topscratch, topval, toptok, ndraft, df2_topk_vec4_enabled_impl(), st);
+            }
             {
                 Df2Args a;
                 a.p[0] = hsel;
@@ -5519,7 +5542,10 @@ struct DFlash2Drafter::Impl {
     }
 
     bool ensure_planar_q6_n8_head_scratch(cudaStream_t st, int rows) {
-        if (!head_is_planar_q6k_live() && !head_tile_q6k_n8) {
+        if (screen_table != nullptr && screen_scratch != nullptr) {
+            return true;
+        }
+        if (head_planar_fmt_live() != poly::PlanarPackFormat::Q6_K_N8 && !head_tile_q6k_n8) {
             return true;
         }
         const size_t need_rows = size_t(std::max(32, rows));
@@ -6098,112 +6124,119 @@ struct DFlash2Drafter::Impl {
             }
 
             const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
-            if (head_tile_q6k_n8) {
-                for (int r0 = 0; r0 < H_all; r0 += 32) {
-                    const int rc = std::min(32, H_all - r0);
-                    poly::planar_q6_n8_gemm_f32(
-                        head_w, ms_mask_fn + size_t(r0) * size_t(N),
-                        ms_logits + size_t(r0) * size_t(lcols),
-                        N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
-                }
-            } else if (head_type == 0u) {
-                gemv_f32(static_cast<const float*>(head_w), ms_mask_fn, ms_logits, N, (int) n_dvocab, (int) n_dvocab,
-                         H_all, st);
-            } else if (head_type == 30u) {
-                gemv_bf16(static_cast<const uint16_t*>(head_w), ms_mask_fn, ms_logits, N, (int) n_dvocab,
-                          (int) n_dvocab, H_all, st);
+            if (screen_table != nullptr && screen_scratch != nullptr) {
+                poly::draft_head_screen_topk(screen_table, head_w, head_type, nullptr, ms_mask_fn,
+                                             N, n_dvocab, H_all, kTopK, head_scale,
+                                             head_indexed ? dvocab : nullptr,
+                                             screen_scratch, ms_topval, ms_toptok, st);
             } else {
-                bool head_done = false;
-                if (poly::metal_dense_a10_enabled() && !head_indexed && ms_xh_head != nullptr &&
-                    H_all <= kMsMaxHeadRows &&
-                    n_dvocab >= 4096) {
-                    const int max_r = poly::metal_a10_max_decode_rows();
-                    bool all_chunks_ok = true;
-                    for (int r0 = 0; r0 < H_all; r0 += max_r) {
-                        const int rc = std::min(max_r, H_all - r0);
-                        if (!poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, rc)) {
-                            all_chunks_ok = false;
-                            break;
-                        }
+                if (head_tile_q6k_n8) {
+                    for (int r0 = 0; r0 < H_all; r0 += 32) {
+                        const int rc = std::min(32, H_all - r0);
+                        poly::planar_q6_n8_gemm_f32(
+                            head_w, ms_mask_fn + size_t(r0) * size_t(N),
+                            ms_logits + size_t(r0) * size_t(lcols),
+                            N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
                     }
-                    if (all_chunks_ok) {
-                        bool ok_a10 = true;
+                } else if (head_type == 0u) {
+                    gemv_f32(static_cast<const float*>(head_w), ms_mask_fn, ms_logits, N, (int) n_dvocab, (int) n_dvocab,
+                             H_all, st);
+                } else if (head_type == 30u) {
+                    gemv_bf16(static_cast<const uint16_t*>(head_w), ms_mask_fn, ms_logits, N, (int) n_dvocab,
+                              (int) n_dvocab, H_all, st);
+                } else {
+                    bool head_done = false;
+                    if (poly::metal_dense_a10_enabled() && !head_indexed && ms_xh_head != nullptr &&
+                        H_all <= kMsMaxHeadRows &&
+                        n_dvocab >= 4096) {
+                        const int max_r = poly::metal_a10_max_decode_rows();
+                        bool all_chunks_ok = true;
                         for (int r0 = 0; r0 < H_all; r0 += max_r) {
                             const int rc = std::min(max_r, H_all - r0);
-                            uint16_t* const xh_dst = ms_xh_head + size_t(r0) * size_t(N);
-                            poly::metal_detail::dense_a10_f32_to_half_raw(
-                                ms_mask_fn + size_t(r0) * size_t(N), xh_dst, rc * N, st);
-                            if (!poly::metal_dense_a10_mul_f16_head(
-                                    (int) head_type, head_w, xh_dst, ms_logits + size_t(r0) * size_t(n_dvocab),
-                                    N, (int) n_dvocab, rc, st)) {
-                                ok_a10 = false;
+                            if (!poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, rc)) {
+                                all_chunks_ok = false;
                                 break;
                             }
                         }
-                        head_done = ok_a10;
-                    }
-                }
-                if (!head_done) {
-                    bool planar_done = false;
-                    if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
-                        int64_t no_full = 0;
-                        const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
-                        if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
-                            if (head_indexed) {
-                                poly::planar_q6_n8_gemm_f32_indexed(
-                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
-                                    ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
-                            } else {
-                                if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
-                                    poly::metal_planar_q6_n8_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
+                        if (all_chunks_ok) {
+                            bool ok_a10 = true;
+                            for (int r0 = 0; r0 < H_all; r0 += max_r) {
+                                const int rc = std::min(max_r, H_all - r0);
+                                uint16_t* const xh_dst = ms_xh_head + size_t(r0) * size_t(N);
+                                poly::metal_detail::dense_a10_f32_to_half_raw(
+                                    ms_mask_fn + size_t(r0) * size_t(N), xh_dst, rc * N, st);
+                                if (!poly::metal_dense_a10_mul_f16_head(
+                                        (int) head_type, head_w, xh_dst, ms_logits + size_t(r0) * size_t(n_dvocab),
+                                        N, (int) n_dvocab, rc, st)) {
+                                    ok_a10 = false;
+                                    break;
                                 }
-                                poly::planar_q6_n8_gemm_f32(
-                                    head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
-                                    poly::metal_fast_math_enabled());
                             }
-                            planar_done = true;
-                        } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
-                            if (head_indexed) {
-                                poly::planar_q6_n16_gemm_f32_indexed(
-                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
-                                    ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
-                            } else {
-                                if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
-                                    poly::metal_planar_moe_n16_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
-                                }
-                                poly::planar_q6_n16_gemm_f32(
-                                    head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
-                                    poly::metal_fast_math_enabled());
-                            }
-                            planar_done = true;
+                            head_done = ok_a10;
                         }
                     }
-                    if (!planar_done) {
-                        kernels::native_quantize_q8_1(ms_mask_fn, ms_xq_head, N, H_all, st);
-                        const size_t x_row_b = kernels::native_q8_1_bytes(N);
-                        if (head_indexed) {
-                            for (int r0 = 0; r0 < H_all; r0 += 8) {
-                                const int rc = std::min(8, H_all - r0);
-                                mmvq_rows_indexed((int) head_type, head_w, dvocab,
-                                                  static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
-                                                  ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                    if (!head_done) {
+                        bool planar_done = false;
+                        if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
+                            int64_t no_full = 0;
+                            const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                            if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
+                                if (head_indexed) {
+                                    poly::planar_q6_n8_gemm_f32_indexed(
+                                        head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                        ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
+                                } else {
+                                    if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                        poly::metal_planar_q6_n8_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
+                                    }
+                                    poly::planar_q6_n8_gemm_f32(
+                                        head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
+                                        poly::metal_fast_math_enabled());
+                                }
+                                planar_done = true;
+                            } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                                if (head_indexed) {
+                                    poly::planar_q6_n16_gemm_f32_indexed(
+                                        head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                        ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
+                                } else {
+                                    if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                                        poly::metal_planar_moe_n16_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
+                                    }
+                                    poly::planar_q6_n16_gemm_f32(
+                                        head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
+                                        poly::metal_fast_math_enabled());
+                                }
+                                planar_done = true;
                             }
-                        } else {
-                            const int step = std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
-                            for (int r0 = 0; r0 < H_all; r0 += step) {
-                                const int rc = std::min(step, H_all - r0);
-                                kernels::native_mmvq((int) head_type, head_w,
-                                                     static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
-                                                     ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                        }
+                        if (!planar_done) {
+                            kernels::native_quantize_q8_1(ms_mask_fn, ms_xq_head, N, H_all, st);
+                            const size_t x_row_b = kernels::native_q8_1_bytes(N);
+                            if (head_indexed) {
+                                for (int r0 = 0; r0 < H_all; r0 += 8) {
+                                    const int rc = std::min(8, H_all - r0);
+                                    mmvq_rows_indexed((int) head_type, head_w, dvocab,
+                                                      static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
+                                                      ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                                }
+                            } else {
+                                const int step = std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
+                                for (int r0 = 0; r0 < H_all; r0 += step) {
+                                    const int rc = std::min(step, H_all - r0);
+                                    kernels::native_mmvq((int) head_type, head_w,
+                                                         static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
+                                                         ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (head_scale != 1.0f) axpy(ms_logits, head_scale, ms_logits, (int) (H_all * lcols), false, st);
+                if (head_scale != 1.0f) axpy(ms_logits, head_scale, ms_logits, (int) (H_all * lcols), false, st);
 
-            launch_df2_topk_impl(ms_logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
-                                 dvocab, ms_topscratch, ms_topval, ms_toptok, H_all, df2_topk_vec4_enabled_impl(), st);
+                launch_df2_topk_impl(ms_logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
+                                     dvocab, ms_topscratch, ms_topval, ms_toptok, H_all, df2_topk_vec4_enabled_impl(), st);
+            }
             {
                 Df2Args a;
                 a.p[0] = ms_hsel;
@@ -6455,6 +6488,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         }
     }
     impl_->wquant = wq;
+    impl_->head_screen_opt = opts.head_screen;
     {
         const int cb_env = metal_detail::parse_optional_bool_env("STRATA_POLY_DF2_CB_Q4");
         if (cb_env >= 0) {
@@ -7039,6 +7073,18 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         impl_->vram -= impl_->dhead_bytes;
         impl_->dhead_bytes = 0;
     }
+    if (impl_->screen_table) {
+        cudaFree(impl_->screen_table);
+        impl_->screen_table = nullptr;
+        impl_->vram -= impl_->screen_table_bytes;
+        impl_->screen_table_bytes = 0;
+    }
+    if (impl_->screen_scratch) {
+        cudaFree(impl_->screen_scratch);
+        impl_->screen_scratch = nullptr;
+        impl_->vram -= impl_->screen_scratch_bytes;
+        impl_->screen_scratch_bytes = 0;
+    }
     if (impl_->logits) {
         cudaFree(impl_->logits);
         impl_->logits = nullptr;
@@ -7066,6 +7112,18 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
             impl_->vram -= impl_->dhead_bytes;
             impl_->dhead_bytes = 0;
         }
+        if (impl_->screen_table) {
+            cudaFree(impl_->screen_table);
+            impl_->screen_table = nullptr;
+            impl_->vram -= impl_->screen_table_bytes;
+            impl_->screen_table_bytes = 0;
+        }
+        if (impl_->screen_scratch) {
+            cudaFree(impl_->screen_scratch);
+            impl_->screen_scratch = nullptr;
+            impl_->vram -= impl_->screen_scratch_bytes;
+            impl_->screen_scratch_bytes = 0;
+        }
         if (impl_->dvocab) {
             cudaFree(impl_->dvocab);
             impl_->dvocab = nullptr;
@@ -7080,6 +7138,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
 
     const void* active_head = head_w_dev;
     int64_t active_rows = head_rows;
+    const bool want_screen_base = (impl_->head_screen_opt || poly::draft_head_screen_enabled());
 
     if (!draft_vocab.empty()) {
         for (int32_t id : draft_vocab) {
@@ -7102,6 +7161,8 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         const bool is_compact_quant =
             (head_type == 8u || head_type == 12u || head_type == 13u || head_type == 14u);
         const int compact_env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_COMPACT_HEAD");
+        const int tile_q6k_n8_env_explicit =
+            metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8");
         const bool want_tile_q6k_n8_env = df2_head_tile_q6k_n8_enabled();
         const bool want_compact =
             is_f32_bf16 ||
@@ -7110,8 +7171,26 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                                                    metal_detail::metal_autotune_enabled(),
                                                    metal_detail::hw_topo()));
 
-        if (!want_compact) {
-            // Legacy zero-copy indexed head via mmvq_rows_indexed() (0 extra VRAM on non-Apple10 by default).
+        const bool screen_eligible =
+            want_screen_base && active_rows >= 4096 &&
+            poly::metal_draft_head_screen_available(head_type, N, head_w_dev);
+        const bool want_tile_q6k_n8 =
+            want_compact &&
+            (head_type == 14u) &&
+            want_tile_q6k_n8_env &&
+            (!screen_eligible || tile_q6k_n8_env_explicit == 1) &&
+            (draft_vocab.size() >= 4096u) &&
+            (N >= 256) && ((N % 256) == 0) &&
+            !(poly::metal_planar_pack_registry_active() &&
+              (poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N8 ||
+               poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N16)) &&
+            (poly::metal_planar_pack_a10_available() ||
+             (gpu::metal::optimize() && metal_detail::hw_topo().gpu_gen >= 16 &&
+              poly::metal_planar_q6_n8_msl_ready()));
+        const bool skip_compact_for_screen = !want_tile_q6k_n8 && screen_eligible;
+
+        if (!want_compact || skip_compact_for_screen) {
+            // Legacy zero-copy indexed head via mmvq_rows_indexed() (or 2-bit shortlist screen directly over head_w_dev).
             active_head = head_w_dev;
             impl_->head_indexed = true;
         } else {
@@ -7123,19 +7202,6 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                 active_head = head_w_dev;
                 impl_->head_indexed = true;
             } else {
-                const bool tile_q6k_n8_hw_ok =
-                    poly::metal_planar_pack_a10_available() ||
-                    (gpu::metal::optimize() && metal_detail::hw_topo().gpu_gen >= 16 &&
-                     poly::metal_planar_q6_n8_msl_ready());
-                const bool want_tile_q6k_n8 =
-                    (head_type == 14u) &&
-                    want_tile_q6k_n8_env &&
-                    tile_q6k_n8_hw_ok &&
-                    (draft_vocab.size() >= 4096u) &&
-                    (N >= 256) && ((N % 256) == 0) &&
-                    !(poly::metal_planar_pack_registry_active() &&
-                      (poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N8 ||
-                       poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N16));
                 int64_t pad_rows = (int64_t) draft_vocab.size();
                 size_t dh_bytes = 0;
                 bool size_ok = true;
@@ -7235,6 +7301,61 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                     active_head = impl_->dhead;
                 }
             }
+        }
+    }
+
+    if (want_screen_base && !impl_->head_tile_q6k_n8 &&
+        (!impl_->dvocab || impl_->head_indexed) &&
+        active_rows >= 4096 &&
+        poly::metal_draft_head_screen_available(head_type, N, active_head)) {
+        const size_t tbl_bytes = poly::draft_head_screen_bytes(N, active_rows);
+        // Metal draft_head_screen_topk chunks in passes of <= 16 cols, so 16-col scratch (~2.0 MiB for 248K)
+        // covers solo (<= 7) AND all concurrent batch D values with zero extra BatchWork allocation.
+        const size_t scr_bytes = poly::draft_head_screen_topk_scratch_bytes(active_rows, 16);
+        void* tbl_ptr = nullptr;
+        void* scr_ptr = nullptr;
+        if (tbl_bytes > 0 && scr_bytes > 0 &&
+            cudaMalloc(&tbl_ptr, tbl_bytes) == cudaSuccess &&
+            cudaMalloc(&scr_ptr, scr_bytes) == cudaSuccess) {
+            bool pack_ok = false;
+            double pack_ms = 0.0;
+            try {
+                const auto t0 = Clock::now();
+                poly::draft_head_screen_pack(active_head, head_type, N, head_rows,
+                                             impl_->head_indexed ? impl_->dvocab : nullptr,
+                                             active_rows, tbl_ptr, impl_->cs);
+                if (cudaStreamSynchronize(impl_->cs) == cudaSuccess) {
+                    pack_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    pack_ok = true;
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr,
+                             "dflash2_poly: Metal 4 2-bit shortlist pack failed (%s); falling back to native head\n",
+                             ex.what());
+            }
+            if (pack_ok) {
+                impl_->screen_table = tbl_ptr;
+                impl_->screen_scratch = scr_ptr;
+                impl_->screen_table_bytes = tbl_bytes;
+                impl_->screen_scratch_bytes = scr_bytes;
+                impl_->vram += tbl_bytes + scr_bytes;
+                std::fprintf(stderr,
+                             "dflash2_poly: Metal 4 2-bit shortlist draft head active "
+                             "(rows=%lld/%lld, type=%u, table=%.2f MiB, scratch=%.2f MiB, pack=%.1f ms)\n",
+                             (long long) active_rows, (long long) head_rows, head_type,
+                             double(tbl_bytes) / 1048576.0, double(scr_bytes) / 1048576.0, pack_ms);
+            } else {
+                (void) cudaGetLastError();
+                cudaFree(scr_ptr);
+                cudaFree(tbl_ptr);
+            }
+        } else {
+            (void) cudaGetLastError();
+            if (scr_ptr) cudaFree(scr_ptr);
+            if (tbl_ptr) cudaFree(tbl_ptr);
+            std::fprintf(stderr,
+                         "dflash2_poly: Metal 4 2-bit shortlist alloc failed (need %.1f MiB); falling back to native head\n",
+                         double(tbl_bytes + scr_bytes) / 1048576.0);
         }
     }
 
@@ -7984,6 +8105,7 @@ const char* DFlash2Drafter::weight_quant_name() const {
     }
 }
 bool DFlash2Drafter::codebook_q4() const { return impl_->cb_q4; }
+bool DFlash2Drafter::head_screen() const { return impl_->screen_table != nullptr; }
 int DFlash2Drafter::device() const { return impl_->device; }
 uint64_t DFlash2Drafter::vram_bytes() const { return impl_->vram; }
 float* DFlash2Drafter::landing() const { return impl_->landing; }
@@ -9885,8 +10007,11 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                     use_planar_n8_wide_head = true;
                 }
             }
+            const bool use_screen_head = (screen_table != nullptr && screen_scratch != nullptr);
             bool a10_head = false;
-            if (head_tile_q6k_n8) {
+            if (use_screen_head) {
+                a10_head = false;
+            } else if (head_tile_q6k_n8) {
                 a10_head = (bw->xh != nullptr) && size_t(D) * size_t(N) <= bw->xh_elems &&
                            poly::metal_dense_a10_enabled();
             } else if (use_planar_n8_wide_head || use_planar_n16_head) {
@@ -9927,177 +10052,185 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         : (D <= 8 || (wquant == WeightQuant::kQ8_0 && gpu::metal::optimize() && (N & 63) == 0));
             const bool par_sel_head_en = allow_par_sel_head && sel_single_disp;
 
-            if (use_planar_n16_head) {
-                const bool head_single_disp = (D <= 32);
-                if (par_sel_head_en && head_single_disp) {
-                    gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
-                    run_sel_proj();
-                    poly::planar_q6_n16_gemm_f16(
-                        head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st,
-                        poly::metal_fast_math_enabled());
-                } else {
-                    run_sel_proj();
-                    poly::planar_q6_n16_gemm_f16(
-                        head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st,
-                        poly::metal_fast_math_enabled());
-                }
-            } else if (head_tile_q6k_n8 || use_planar_n8_wide_head) {
-                const int head_rows_out = head_tile_q6k_n8 ? (int) head_pad_rows : (int) n_dvocab;
-                if (a10_head) {
-                    const bool head_single_disp = (D <= head_tile_step);
+            if (use_screen_head) {
+                run_sel_proj();
+                poly::draft_head_screen_topk(screen_table, head_w, head_type, nullptr, bw->fn_mask,
+                                             N, n_dvocab, D, kTopK, head_scale,
+                                             head_indexed ? dvocab : nullptr,
+                                             screen_scratch, bw->topval, bw->toptok, st);
+            } else {
+                if (use_planar_n16_head) {
+                    const bool head_single_disp = (D <= 32);
                     if (par_sel_head_en && head_single_disp) {
                         gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
                         run_sel_proj();
-                        poly::planar_q6_n8_gemm_f16(
-                            head_w, bw->xh, bw->logits, N, head_rows_out, D, st,
+                        poly::planar_q6_n16_gemm_f16(
+                            head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st,
                             poly::metal_fast_math_enabled());
+                    } else {
+                        run_sel_proj();
+                        poly::planar_q6_n16_gemm_f16(
+                            head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st,
+                            poly::metal_fast_math_enabled());
+                    }
+                } else if (head_tile_q6k_n8 || use_planar_n8_wide_head) {
+                    const int head_rows_out = head_tile_q6k_n8 ? (int) head_pad_rows : (int) n_dvocab;
+                    if (a10_head) {
+                        const bool head_single_disp = (D <= head_tile_step);
+                        if (par_sel_head_en && head_single_disp) {
+                            gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
+                            run_sel_proj();
+                            poly::planar_q6_n8_gemm_f16(
+                                head_w, bw->xh, bw->logits, N, head_rows_out, D, st,
+                                poly::metal_fast_math_enabled());
+                        } else {
+                            run_sel_proj();
+                            for (int c0 = 0; c0 < D; c0 += head_tile_step) {
+                                const int nc = std::min(head_tile_step, D - c0);
+                                poly::planar_q6_n8_gemm_f16(
+                                    head_w, bw->xh + size_t(c0) * size_t(N),
+                                    bw->logits + size_t(c0) * size_t(lcols),
+                                    N, head_rows_out, nc, st, poly::metal_fast_math_enabled());
+                            }
+                        }
                     } else {
                         run_sel_proj();
                         for (int c0 = 0; c0 < D; c0 += head_tile_step) {
                             const int nc = std::min(head_tile_step, D - c0);
-                            poly::planar_q6_n8_gemm_f16(
-                                head_w, bw->xh + size_t(c0) * size_t(N),
+                            poly::planar_q6_n8_gemm_f32(
+                                head_w, bw->fn_mask + size_t(c0) * size_t(N),
                                 bw->logits + size_t(c0) * size_t(lcols),
                                 N, head_rows_out, nc, st, poly::metal_fast_math_enabled());
                         }
                     }
-                } else {
+                } else if (head_type == 0u) {
+                    gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), par_sel_head_en);
                     run_sel_proj();
-                    for (int c0 = 0; c0 < D; c0 += head_tile_step) {
-                        const int nc = std::min(head_tile_step, D - c0);
-                        poly::planar_q6_n8_gemm_f32(
-                            head_w, bw->fn_mask + size_t(c0) * size_t(N),
-                            bw->logits + size_t(c0) * size_t(lcols),
-                            N, head_rows_out, nc, st, poly::metal_fast_math_enabled());
-                    }
-                }
-            } else if (head_type == 0u) {
-                gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), par_sel_head_en);
-                run_sel_proj();
-                gemv_f32(static_cast<const float*>(head_w), bw->fn_mask, bw->logits, N, (int) n_dvocab,
-                         (int) n_dvocab, D, st);
-            } else if (head_type == 30u) {
-                gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), par_sel_head_en);
-                run_sel_proj();
-                gemv_bf16(static_cast<const uint16_t*>(head_w), bw->fn_mask, bw->logits, N, (int) n_dvocab,
-                          (int) n_dvocab, D, st);
-            } else {
-                bool head_done = false;
-                bool sel_done = false;
-                if (a10_head) {
-                    const bool head_single_disp = (D <= head_max_r);
-                    if (par_sel_head_en && head_single_disp) {
-                        gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
-                        run_sel_proj();
-                        sel_done = true;
-                        head_done = poly::metal_dense_a10_mul_f16_head(
-                            (int) head_type, head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st);
-                    } else {
-                        run_sel_proj();
-                        sel_done = true;
-                        head_done = true;
-                        for (int c0 = 0; c0 < D;) {
-                            const int nc = batch_head_chunk_rows(D - c0);
-                            if (!poly::metal_dense_a10_mul_f16_head(
-                                    (int) head_type, head_w, bw->xh + size_t(c0) * size_t(N),
-                                    bw->logits + size_t(c0) * size_t(n_dvocab), N, (int) n_dvocab,
-                                    nc, st)) {
-                                head_done = false;
-                                break;
-                            }
-                            c0 += nc;
-                        }
-                    }
-                }
-                if (!head_done) {
-                    bool planar_done = false;
-                    if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
-                        int64_t no_full = 0;
-                        const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
-                        if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
-                            if (head_indexed) {
-                                if (!sel_done) {
-                                    run_sel_proj();
-                                    sel_done = true;
-                                }
-                                poly::planar_q6_n8_gemm_f32_indexed(
-                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
-                                    bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
-                            } else {
-                                if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
-                                    poly::metal_planar_q6_n8_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
-                                }
-                                if (!sel_done) {
-                                    run_sel_proj();
-                                    sel_done = true;
-                                }
-                                poly::planar_q6_n8_gemm_f32(
-                                    head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
-                                    poly::metal_fast_math_enabled());
-                            }
-                            planar_done = true;
-                        } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
-                            if (head_indexed) {
-                                if (!sel_done) {
-                                    run_sel_proj();
-                                    sel_done = true;
-                                }
-                                poly::planar_q6_n16_gemm_f32_indexed(
-                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
-                                    bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
-                            } else {
-                                if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
-                                    poly::metal_planar_moe_n16_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
-                                }
-                                if (!sel_done) {
-                                    run_sel_proj();
-                                    sel_done = true;
-                                }
-                                poly::planar_q6_n16_gemm_f32(
-                                    head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
-                                    poly::metal_fast_math_enabled());
-                            }
-                            planar_done = true;
-                        }
-                    }
-                    if (!planar_done) {
-                        {
-                            gpu::metal::ParallelScope par_q(static_cast<gpu::Stream>(st), !sel_done && par_sel_head_en);
-                            if (!sel_done) {
-                                run_sel_proj();
-                                sel_done = true;
-                            }
-                            kernels::native_quantize_q8_1(bw->fn_mask, bw->xq_head, N, D, st);
-                        }
-                        const size_t xq_row_b = kernels::native_q8_1_bytes(N);
-                        if (head_indexed) {
-                            for (int c0 = 0; c0 < D; c0 += 8) {
-                                const int nc = std::min(8, D - c0);
-                                mmvq_rows_indexed((int) head_type, head_w, dvocab,
-                                                  bw->xq_head + size_t(c0) * xq_row_b,
-                                                  bw->logits + size_t(c0) * size_t(n_dvocab),
-                                                  N, (int) n_dvocab, nc, st);
-                            }
+                    gemv_f32(static_cast<const float*>(head_w), bw->fn_mask, bw->logits, N, (int) n_dvocab,
+                             (int) n_dvocab, D, st);
+                } else if (head_type == 30u) {
+                    gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), par_sel_head_en);
+                    run_sel_proj();
+                    gemv_bf16(static_cast<const uint16_t*>(head_w), bw->fn_mask, bw->logits, N, (int) n_dvocab,
+                              (int) n_dvocab, D, st);
+                } else {
+                    bool head_done = false;
+                    bool sel_done = false;
+                    if (a10_head) {
+                        const bool head_single_disp = (D <= head_max_r);
+                        if (par_sel_head_en && head_single_disp) {
+                            gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
+                            run_sel_proj();
+                            sel_done = true;
+                            head_done = poly::metal_dense_a10_mul_f16_head(
+                                (int) head_type, head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st);
                         } else {
-                            const int chunk_lim =
-                                std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
-                            for (int c0 = 0; c0 < D; c0 += chunk_lim) {
-                                const int nc = std::min(chunk_lim, D - c0);
-                                kernels::native_mmvq((int) head_type, head_w,
-                                                     bw->xq_head + size_t(c0) * xq_row_b,
-                                                     bw->logits + size_t(c0) * size_t(n_dvocab),
-                                                     N, (int) n_dvocab, nc, st);
+                            run_sel_proj();
+                            sel_done = true;
+                            head_done = true;
+                            for (int c0 = 0; c0 < D;) {
+                                const int nc = batch_head_chunk_rows(D - c0);
+                                if (!poly::metal_dense_a10_mul_f16_head(
+                                        (int) head_type, head_w, bw->xh + size_t(c0) * size_t(N),
+                                        bw->logits + size_t(c0) * size_t(n_dvocab), N, (int) n_dvocab,
+                                        nc, st)) {
+                                    head_done = false;
+                                    break;
+                                }
+                                c0 += nc;
+                            }
+                        }
+                    }
+                    if (!head_done) {
+                        bool planar_done = false;
+                        if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
+                            int64_t no_full = 0;
+                            const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                            if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
+                                if (head_indexed) {
+                                    if (!sel_done) {
+                                        run_sel_proj();
+                                        sel_done = true;
+                                    }
+                                    poly::planar_q6_n8_gemm_f32_indexed(
+                                        head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                        bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
+                                } else {
+                                    if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                        poly::metal_planar_q6_n8_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
+                                    }
+                                    if (!sel_done) {
+                                        run_sel_proj();
+                                        sel_done = true;
+                                    }
+                                    poly::planar_q6_n8_gemm_f32(
+                                        head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
+                                        poly::metal_fast_math_enabled());
+                                }
+                                planar_done = true;
+                            } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                                if (head_indexed) {
+                                    if (!sel_done) {
+                                        run_sel_proj();
+                                        sel_done = true;
+                                    }
+                                    poly::planar_q6_n16_gemm_f32_indexed(
+                                        head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                        bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
+                                } else {
+                                    if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                                        poly::metal_planar_moe_n16_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
+                                    }
+                                    if (!sel_done) {
+                                        run_sel_proj();
+                                        sel_done = true;
+                                    }
+                                    poly::planar_q6_n16_gemm_f32(
+                                        head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
+                                        poly::metal_fast_math_enabled());
+                                }
+                                planar_done = true;
+                            }
+                        }
+                        if (!planar_done) {
+                            {
+                                gpu::metal::ParallelScope par_q(static_cast<gpu::Stream>(st), !sel_done && par_sel_head_en);
+                                if (!sel_done) {
+                                    run_sel_proj();
+                                    sel_done = true;
+                                }
+                                kernels::native_quantize_q8_1(bw->fn_mask, bw->xq_head, N, D, st);
+                            }
+                            const size_t xq_row_b = kernels::native_q8_1_bytes(N);
+                            if (head_indexed) {
+                                for (int c0 = 0; c0 < D; c0 += 8) {
+                                    const int nc = std::min(8, D - c0);
+                                    mmvq_rows_indexed((int) head_type, head_w, dvocab,
+                                                      bw->xq_head + size_t(c0) * xq_row_b,
+                                                      bw->logits + size_t(c0) * size_t(n_dvocab),
+                                                      N, (int) n_dvocab, nc, st);
+                                }
+                            } else {
+                                const int chunk_lim =
+                                    std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
+                                for (int c0 = 0; c0 < D; c0 += chunk_lim) {
+                                    const int nc = std::min(chunk_lim, D - c0);
+                                    kernels::native_mmvq((int) head_type, head_w,
+                                                         bw->xq_head + size_t(c0) * xq_row_b,
+                                                         bw->logits + size_t(c0) * size_t(n_dvocab),
+                                                         N, (int) n_dvocab, nc, st);
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (head_scale != 1.0f) {
-                axpy(bw->logits, head_scale, bw->logits, (int) (D * lcols), false, st);
-            }
+                if (head_scale != 1.0f) {
+                    axpy(bw->logits, head_scale, bw->logits, (int) (D * lcols), false, st);
+                }
 
-            launch_df2_topk_impl(bw->logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
-                                 dvocab, bw->topscratch, bw->topval, bw->toptok, D, df2_topk_vec4_enabled_impl(), st);
+                launch_df2_topk_impl(bw->logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
+                                     dvocab, bw->topscratch, bw->topval, bw->toptok, D, df2_topk_vec4_enabled_impl(), st);
+            }
             {
                 const size_t cb_b = cb_q4 ? size_t(C.vocab_size) * size_t(R >> 5) * 18u
                                           : size_t(C.vocab_size) * size_t(R) * 2u;
@@ -10203,6 +10336,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.head_type = head_type;
             key.head_indexed = head_indexed;
             key.head_tile_q6k_n8 = head_tile_q6k_n8;
+            key.head_screen = (screen_table != nullptr);
             key.head_pad_rows = head_pad_rows;
             key.planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
             key.head_planar_fmt = head_planar_fmt_live();

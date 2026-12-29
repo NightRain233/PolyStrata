@@ -563,11 +563,7 @@ public:
     WeightQuant weight_quant() const;
     const char* weight_quant_name() const;
     bool codebook_q4() const;
-#if !defined(STRATA_GPU_METAL)
     bool head_screen() const;
-#else
-    bool head_screen() const { return false; }
-#endif
     int device() const;
     uint64_t vram_bytes() const;
     float* landing() const;   ///< fixed device buffer [kMaxRows][n_taps * N] for target layer taps
