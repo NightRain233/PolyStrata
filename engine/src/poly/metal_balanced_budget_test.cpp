@@ -863,6 +863,37 @@ void test_end_read_reclaim_policy() {
         CHECK(rsh.should_grow && rsh.target_bytes == size_t(1500) * MiB);
         shrunk_only.unclamp = false;
         CHECK(!metal_evaluate_end_read_reclaim_calc(shrunk_only).should_grow);
+
+        // Deferred vision grow with 0 freed_prompt and 0 shrink triggers cleanly even when unclamp=false,
+        // while still respecting CRITICAL pressure and swap_growing guards.
+        MetalEndReadReclaimInput vis_def = in;
+        vis_def.freed_prompt_bytes = 0;
+        vis_def.peak_cache_bytes = vis_def.held_cache_bytes;
+        vis_def.unclamp = false;
+        vis_def.vision_grow_deferred = true;
+        const MetalEndReadReclaimResult rvd = metal_evaluate_end_read_reclaim_calc(vis_def);
+        CHECK(rvd.should_grow && rvd.target_bytes == size_t(1500) * MiB &&
+              std::strcmp(rvd.reason, "end-read-vision-reclaim") == 0);
+        vis_def.eff_pressure = kMetalVmPressureCritical;
+        CHECK(!metal_evaluate_end_read_reclaim_calc(vis_def).should_grow);
+        vis_def.eff_pressure = kMetalVmPressureNormal;
+        vis_def.swap_growing = true;
+        CHECK(!metal_evaluate_end_read_reclaim_calc(vis_def).should_grow);
+
+        // Fix 3 (legacy): transient CRITICAL / swap_growing pauses MUST preserve vision_grow_deferred;
+        // clear only on all_cached, actual grow, or calm/non-critical non-swap-growing no-headroom.
+        CHECK(!metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, false, kMetalVmPressureCritical, false, nullptr));
+        CHECK(!metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, false, kMetalVmPressureWarn, true, nullptr));
+        CHECK(!metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, true, kMetalVmPressureWarn, true, "no-headroom"));
+        CHECK(metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, true, kMetalVmPressureWarn, false, "no-headroom"));
+        CHECK(metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, true, true, true, kMetalVmPressureWarn, true, "end-read-swap-reclaim"));
+        CHECK(metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, true, false, false, false, kMetalVmPressureCritical, true, nullptr));
     }
 }
 
@@ -2502,6 +2533,83 @@ void test_aimd_state_machine_and_dirty_desktop_lifecycle() {
         CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(er).should_grow);
         er.signal = MetalAimdSignal::Emergency;
         CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(er).should_grow);
+
+        // Deferred vision grow triggers on Calm/Hold even with 0 freed_prompt and unclamp=false,
+        // while still pausing on Mild (< 512 MiB freed), Severe, and Emergency.
+        MetalAimdEndReadReclaimInput vd = er;
+        vd.freed_prompt_bytes = 0;
+        vd.peak_cache_bytes = vd.held_cache_bytes;
+        vd.unclamp = false;
+        vd.vision_grow_deferred = true;
+        vd.signal = MetalAimdSignal::Calm;
+        const auto rvdc = metal_evaluate_aimd_end_read_reclaim_calc(vd);
+        CHECK(rvdc.should_grow && rvdc.target_bytes == size_t(5200) * MiB &&
+              std::strcmp(rvdc.reason, "aimd-end-read-vision-reclaim") == 0);
+        vd.signal = MetalAimdSignal::Hold;
+        CHECK(metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+        vd.signal = MetalAimdSignal::Mild;
+        CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+        vd.signal = MetalAimdSignal::Severe;
+        CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+        vd.signal = MetalAimdSignal::Emergency;
+        CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+
+        // Fix 3 (AIMD): transient Mild/Severe/Emergency pauses preserve vision_grow_deferred until next Calm/Hold;
+        // clear only on all_cached, actual growth, or Calm/Hold no-headroom/completed-grow.
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Emergency, nullptr));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Severe, nullptr));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Mild, "aimd-mild-below-min-freed"));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Mild, "aimd-no-headroom"));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, true, MetalAimdSignal::Mild, "aimd-end-read-mild-reclaim"));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Calm, "aimd-end-read-vision-reclaim"));  // e.g. resize threw
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Calm, "aimd-no-headroom"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Hold, "aimd-no-headroom"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, true, true, MetalAimdSignal::Mild, "aimd-end-read-mild-reclaim"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, true, MetalAimdSignal::Calm, "aimd-end-read-vision-reclaim"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, true, false, false, MetalAimdSignal::Emergency, nullptr));
+
+        // Fix 1: deferred vision return preserves external delta & pre-vision VM credit across fallback restore
+        // on BOTH AIMD and legacy balanced paths, and clears cleanly on a new shrink.
+        {
+            const size_t ext_vis = size_t(1024) * MiB;
+            // Step 1: initial deferred vision return drops ext 1024 -> 0.
+            const auto p_def = metal_deferred_vision_return_plan_calc(ext_vis, 0, true, true, false, 0);
+            CHECK(!p_def.is_deferred_restore && p_def.is_vision_return_drop && p_def.defer_this_grow);
+            CHECK(p_def.effective_ext_released == ext_vis && p_def.effective_old_ext == ext_vis);
+
+            // Step 1b: idempotent repeat of defer-grow with ext 0 -> 0 preserves saved delta.
+            const auto p_rep = metal_deferred_vision_return_plan_calc(0, 0, true, true, true, p_def.effective_ext_released);
+            CHECK(!p_rep.is_deferred_restore && p_rep.defer_this_grow && p_rep.effective_ext_released == ext_vis);
+
+            // Step 2: fallback synchronous vision-return (ext already 0 -> 0, defer_grow=false) keeps full credit & skip_cushion.
+            const auto p_fb = metal_deferred_vision_return_plan_calc(0, 0, true, false, true, p_def.effective_ext_released);
+            CHECK(p_fb.is_deferred_restore && p_fb.is_vision_return_drop && !p_fb.defer_this_grow);
+            CHECK(p_fb.effective_ext_released == ext_vis && p_fb.effective_old_ext == ext_vis);
+            CHECK(metal_aimd_vision_return_bytes_calc(
+                      p_fb.effective_old_ext, 0, true, true, MetalAimdSignal::Calm,
+                      true, 6000 * MiB, 6800 * MiB) == size_t(800) * MiB);
+            CHECK(metal_elastic_vision_skip_cushion_calc(
+                      p_fb.effective_old_ext, 0, true, true, true, kMetalVmPressureWarn, 2048 * MiB));
+            CHECK(metal_elastic_vision_return_bytes_calc(
+                      p_fb.effective_old_ext, 0, true, true, true, kMetalVmPressureWarn, 2048 * MiB,
+                      true, 6000 * MiB, 6800 * MiB) == size_t(800) * MiB);
+
+            // Step 3: new shrink while previously deferred clears deferred restore state.
+            const auto p_sh = metal_deferred_vision_return_plan_calc(0, ext_vis, false, false, true, ext_vis);
+            CHECK(!p_sh.is_deferred_restore && !p_sh.is_vision_return_drop && !p_sh.defer_this_grow);
+            CHECK(p_sh.effective_ext_released == 0);
+        }
 
         // Vision return lagging-wired credit works on Calm/Hold regardless of static swap, blocked on Mild/Severe/Emergency.
         CHECK(metal_aimd_vision_return_bytes_calc(size_t(1024) * MiB, 0, true, true, MetalAimdSignal::Calm,

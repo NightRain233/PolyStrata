@@ -3131,5 +3131,414 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
             self.assertFalse(S.vision_on_demand_by_default(cfg_at0))
 
 
+class MetalFastElasticVisionTests(unittest.TestCase):
+    """P1-1 post-encode defer-grow protocol + cancel/error/idle recovery and P1-2 macOS fast VRAM handoff."""
+
+    def _make_service(self, *, info_extra=None, release_after_encode=True, max_context=4096):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        eng.max_context = max_context
+        eng.info = {"vram_elastic": 1, "vram_vision_return": 1, "vram_vision_defer_grow": 1, **(info_extra or {})}
+        vram_calls: list[tuple[int | None, bool, bool]] = []
+
+        def recording_vram(reserve_mib, timeout=120.0, device=None, **kwargs):
+            vr = bool(kwargs.get("vision_return", False))
+            dg = bool(kwargs.get("defer_grow", False))
+            vram_calls.append((reserve_mib, vr, dg))
+            r = 700 if reserve_mib is None else reserve_mib
+            return {
+                "reserve_mib": r,
+                "expert_slots": max(100, 4000 - r),
+                "expert_cache_mib": max(500, 6000 - r),
+                "expert_cache_full_mib": 6000,
+                "vram_free_mib": r,
+                "prompt_chunk": 4096,
+            }
+
+        eng.vram = recording_vram
+        vis = ElasticVision(d, elastic=True)
+        vis.elastic_release_after_encode = release_after_encode
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: None
+        self.addCleanup(svc.drop_embeddings)
+        return svc, eng, vis, vram_calls
+
+    def test_engine_vram_wire_command_formats_defer_grow_only_with_vision_return(self):
+        import queue
+        from serve.server import StrataEngine
+
+        def make_eng():
+            e = StrataEngine("missing-executable", [], lazy=True)
+            e.proc = mock.Mock()
+            e.proc.poll.return_value = None
+            e.proc.stdin = io.StringIO()
+            e.ended = False
+            e.lines = queue.Queue()
+            e.lines.put("VRAM reserve_mib=256 expert_slots=3700\n")
+            return e
+
+        e1 = make_eng()
+        e1.vram(None, vision_return=True, defer_grow=True)
+        self.assertEqual(e1.proc.stdin.getvalue(), "VRAM vision-return defer-grow\n")
+
+        e2 = make_eng()
+        e2.vram(512, vision_return=True, defer_grow=True)
+        self.assertEqual(e2.proc.stdin.getvalue(), "VRAM 512 vision-return defer-grow\n")
+
+        e3 = make_eng()
+        e3.vram(512, vision_return=True, defer_grow=False)
+        self.assertEqual(e3.proc.stdin.getvalue(), "VRAM 512 vision-return\n")
+
+        # defer_grow without vision_return must never emit bare defer-grow
+        e4 = make_eng()
+        e4.vram(512, vision_return=False, defer_grow=True)
+        self.assertEqual(e4.proc.stdin.getvalue(), "VRAM 512\n")
+
+    def test_defer_grow_sent_on_clean_post_encode_release_and_cleared_on_run(self):
+        import os
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "STRATA_METAL_AUTOTUNE"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            # 1. Non-meta prepare() -> sends vision_return=True, defer_grow=True; run() clears flag.
+            svc, eng, vis, calls = self._make_service()
+            ids, thinking, max_new = svc.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "describe"}, IMAGE]}], None, {}, max_new=8
+            )
+            self.assertGreater(len(ids), 0)
+            self.assertFalse(vis.up)
+            self.assertFalse(svc.vision_held)
+            self.assertTrue(svc._vision_grow_deferred)
+            self.assertEqual(calls, [(2048, False, False), (0, True, True)])
+
+            events = list(svc.run(ids, thinking, None, max_new, {}, threading.Event()))
+            self.assertTrue(any(k == "done" for k, _ in events))
+            self.assertFalse(svc._vision_grow_deferred)
+            # No extra VRAM restore call was needed because GENI ran.
+            self.assertEqual(calls, [(2048, False, False), (0, True, True)])
+
+            # 2. Meta flow (_encode_vision_items) -> sends vision_return=True, defer_grow=True.
+            svc_m, eng_m, vis_m, calls_m = self._make_service(info_extra={"probe_prefix": 1})
+            eng_m.probe_prefix = lambda ids, pad, meta, cancel=None: 0
+            meta_store: dict[str, tuple[int, int, int]] = {}
+            vis_m.prepare_keys = lambda imgs, cancel=None: [(src, f"k32:{src}", f"k16:{src}") for src in imgs]
+            vis_m.lookup_meta_entry = lambda k32, k16: meta_store.get(k32)
+            vis_m.lookup_emb_cached = lambda k32, held_shm=None, held_temps=None: None
+            orig_enc_m = vis_m.encode
+
+            def enc_with_meta(src):
+                res = orig_enc_m(src)
+                meta_store[f"k32:{src}"] = (res[1], 1, res[1])
+                return res
+
+            vis_m.encode = enc_with_meta
+            ids_m, _, _ = svc_m.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "meta"}, IMAGE]}], None, {}, max_new=8
+            )
+            self.assertGreater(len(ids_m), 0)
+            self.assertTrue(svc_m._vision_grow_deferred)
+            self.assertEqual(calls_m, [(2048, False, False), (0, True, True)])
+
+    def test_defer_grow_backward_compat_without_info_capability(self):
+        import os
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "STRATA_METAL_AUTOTUNE"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            # Missing vram_vision_defer_grow -> falls back to synchronous vision_return=True (no defer_grow kwarg).
+            svc, eng, _, _ = self._make_service(info_extra={"vram_vision_defer_grow": 0})
+            seen = []
+
+            def compat_vram(reserve_mib, timeout=120.0, device=None, vision_return=False):
+                seen.append((reserve_mib, vision_return))
+                return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000, "vram_free_mib": 2048}
+
+            eng.vram = compat_vram
+            svc.prepare([{"role": "user", "content": [{"type": "text", "text": "old"}, IMAGE]}], None, {}, max_new=8)
+            self.assertFalse(svc._vision_grow_deferred)
+            self.assertEqual(seen, [(2048, False), (0, True)])
+
+            # Key absent entirely -> same backward-compatible fallback.
+            svc2, eng2, _, _ = self._make_service()
+            del eng2.info["vram_vision_defer_grow"]
+            seen2 = []
+
+            def compat_vram2(reserve_mib, timeout=120.0, device=None, vision_return=False):
+                seen2.append((reserve_mib, vision_return))
+                return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000, "vram_free_mib": 2048}
+
+            eng2.vram = compat_vram2
+            svc2.prepare([{"role": "user", "content": [{"type": "text", "text": "older"}, IMAGE]}], None, {}, max_new=8)
+            self.assertFalse(svc2._vision_grow_deferred)
+            self.assertEqual(seen2, [(2048, False), (0, True)])
+
+    def test_defer_grow_atomic_rollback_on_metal_autotune_zero(self):
+        import os
+
+        for off_val in ("0", "false", "off", "no"):
+            with self.subTest(env_val=off_val), mock.patch.dict(os.environ, {"STRATA_METAL_AUTOTUNE": off_val}, clear=False):
+                svc, _, _, calls = self._make_service()
+                svc.prepare([{"role": "user", "content": [{"type": "text", "text": "rollback"}, IMAGE]}], None, {}, max_new=8)
+                self.assertFalse(svc._vision_grow_deferred)
+                self.assertEqual(calls, [(2048, False, False), (0, True, False)])
+
+        # Also honored via vision child env even if os.environ does not disable it.
+        clean_env = {k: v for k, v in os.environ.items() if k != "STRATA_METAL_AUTOTUNE"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            svc_e, _, vis_e, calls_e = self._make_service()
+            vis_e._vision_env = {"STRATA_METAL_AUTOTUNE": "0"}
+            svc_e.prepare([{"role": "user", "content": [{"type": "text", "text": "child-env"}, IMAGE]}], None, {}, max_new=8)
+            self.assertFalse(svc_e._vision_grow_deferred)
+            self.assertEqual(calls_e, [(2048, False, False), (0, True, False)])
+
+    def test_defer_grow_error_cancel_and_idle_safety_never_leaves_engine_shrunk(self):
+        import os
+        from serve.server import ContextOverflow
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "STRATA_METAL_AUTOTUNE"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            # 1. Encode failure -> direct synchronous restore (defer_grow=False), never sets _vision_grow_deferred.
+            svc1, _, vis1, calls1 = self._make_service()
+            vis1.encode = mock.Mock(side_effect=ValueError("corrupt image"))
+            with self.assertRaisesRegex(ValueError, "corrupt image"):
+                svc1.prepare([{"role": "user", "content": [{"type": "text", "text": "bad"}, IMAGE]}], None, {}, max_new=8)
+            self.assertFalse(svc1.vision_held)
+            self.assertFalse(svc1._vision_grow_deferred)
+            self.assertEqual(calls1, [(2048, False, False), (0, True, False)])
+
+            # 2. Error AFTER deferred post-encode release inside prepare() (e.g. ContextOverflow) ->
+            #    prepare()'s finally restores synchronously with defer_grow=False!
+            svc2, _, vis2, calls2 = self._make_service(max_context=32)
+            long_text = "x" * 200
+            with self.assertRaises(ContextOverflow):
+                svc2.prepare(
+                    [{"role": "user", "content": [{"type": "text", "text": long_text}, IMAGE]}], None, {}, max_new=8
+                )
+            self.assertFalse(vis2.up)
+            self.assertFalse(svc2.vision_held)
+            self.assertFalse(svc2._vision_grow_deferred)
+            self.assertEqual(calls2, [(2048, False, False), (0, True, True), (0, True, False)])
+
+            # 3. Cancel in Service.run() BEFORE engine.generate() executes -> restores synchronously!
+            svc3, _, _, calls3 = self._make_service()
+            ids3, thinking3, max_new3 = svc3.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "cancel-run"}, IMAGE]}], None, {}, max_new=8
+            )
+            self.assertTrue(svc3._vision_grow_deferred)
+            self.assertEqual(calls3, [(2048, False, False), (0, True, True)])
+            cancel3 = threading.Event()
+            cancel3.set()
+            events3 = list(svc3.run(ids3, thinking3, None, max_new3, {}, cancel3))
+            self.assertEqual(events3[-1][0], "done")
+            self.assertEqual(events3[-1][1]["finish"], "cancel")
+            self.assertFalse(svc3._vision_grow_deferred)
+            self.assertEqual(calls3, [(2048, False, False), (0, True, True), (0, True, False)])
+
+            # 4. If prepare() completed with _vision_grow_deferred=True and caller never invoked run(),
+            #    _vision_idle_down() restores synchronously and clears _vision_grow_deferred.
+            svc4, _, _, calls4 = self._make_service()
+            svc4.prepare([{"role": "user", "content": [{"type": "text", "text": "orphan"}, IMAGE]}], None, {}, max_new=8)
+            self.assertFalse(svc4.vision_held)
+            self.assertTrue(svc4._vision_grow_deferred)
+            self.assertEqual(svc4._vision_idle_down(), "down")
+            self.assertFalse(svc4._vision_grow_deferred)
+            self.assertEqual(calls4, [(2048, False, False), (0, True, True), (0, True, False)])
+            self.assertEqual(svc4._vision_idle_down(), "nothing")
+
+    def test_darwin_fast_handoff_skips_sleep_and_respects_metal_autotune_rollback(self):
+        import os
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "STRATA_METAL_AUTOTUNE"}
+        with mock.patch.object(sys, "platform", "darwin"):
+            # Default on darwin -> skips 0.2 s sleep (even if reported vram_free_mib < elastic_mib,
+            # because metal_shrink_cache() frees MTLBuffer synchronously before VRAM replies).
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                svc, eng, vis, _ = self._make_service()
+                orig_vram = eng.vram
+
+                def low_free_vram(reserve_mib, timeout=120.0, device=None, **kwargs):
+                    out = orig_vram(reserve_mib, timeout=timeout, device=device, **kwargs)
+                    out["vram_free_mib"] = 512
+                    return out
+
+                eng.vram = low_free_vram
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc._vision_up()
+                m_sleep.assert_not_called()
+                self.assertEqual(vis.starts, 1)
+
+            # STRATA_METAL_AUTOTUNE=0 (os.environ) -> restores 0.2 s sleep.
+            for off_val in ("0", "false", "off", "no"):
+                with self.subTest(env_val=off_val), mock.patch.dict(
+                    os.environ, {**clean_env, "STRATA_METAL_AUTOTUNE": off_val}, clear=True
+                ):
+                    svc_off, _, _, _ = self._make_service()
+                    with mock.patch("serve.server.time.sleep") as m_sleep:
+                        svc_off._vision_up()
+                    m_sleep.assert_called_once_with(0.2)
+
+            # STRATA_METAL_AUTOTUNE=0 in vision child env -> restores 0.2 s sleep.
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                svc_child, _, vis_child, _ = self._make_service()
+                vis_child._vision_env = {"STRATA_METAL_AUTOTUNE": "0"}
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_child._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+
+    def test_defer_grow_mid_prefill_cancel_gpubusy_nonfinite_and_batch_isolation(self):
+        import os
+        from serve.server import EngineNonFinite, GpuBusy
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "STRATA_METAL_AUTOTUNE"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            # 1. Mid-prefill cancel (after heartbeat None, before any token emitted) MUST restore synchronously.
+            svc1, eng1, _, calls1 = self._make_service()
+            ids1, th1, mn1 = svc1.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "mid-cancel"}, IMAGE]}], None, {}, max_new=8
+            )
+            self.assertTrue(svc1._vision_grow_deferred)
+            cancel1 = threading.Event()
+            saw_deferred_at_heartbeat = []
+
+            def gen_cancel_mid_prefill(prompt, max_new, sampling, cancel, **kwargs):
+                yield None
+                saw_deferred_at_heartbeat.append(svc1._vision_grow_deferred)
+                cancel.set()
+                eng1.last = {"finish": "cancel", "generated": 0}
+                return
+
+            eng1.generate = gen_cancel_mid_prefill
+            evs1 = list(svc1.run(ids1, th1, None, mn1, {}, cancel1))
+            self.assertEqual(saw_deferred_at_heartbeat, [True])
+            self.assertEqual(evs1[-1][0], "done")
+            self.assertEqual(evs1[-1][1]["finish"], "cancel")
+            self.assertFalse(svc1._vision_grow_deferred)
+            self.assertEqual(calls1, [(2048, False, False), (0, True, True), (0, True, False)])
+
+            # 2. GpuBusy on engine.generate() (before prefill) MUST restore synchronously.
+            svc2, eng2, _, calls2 = self._make_service()
+            ids2, th2, mn2 = svc2.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "gpubusy"}, IMAGE]}], None, {}, max_new=8
+            )
+
+            def gen_gpu_busy(prompt, max_new, sampling, cancel, **kwargs):
+                raise GpuBusy("batch slots busy")
+                yield  # pragma: no cover
+
+            eng2.generate = gen_gpu_busy
+            with self.assertRaises(GpuBusy):
+                list(svc2.run(ids2, th2, None, mn2, {}, threading.Event()))
+            self.assertFalse(svc2._vision_grow_deferred)
+            self.assertEqual(calls2, [(2048, False, False), (0, True, True), (0, True, False)])
+
+            # 3a. EngineNonFinite twice on prefill (n == 0) keeps deferred through retry 1, restores after retry 2 fails.
+            svc3, eng3, _, calls3 = self._make_service()
+            ids3, th3, mn3 = svc3.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "nf-fail"}, IMAGE]}], None, {}, max_new=8
+            )
+            nf_attempts = []
+
+            def gen_nonfinite_twice(prompt, max_new, sampling, cancel, **kwargs):
+                nf_attempts.append(svc3._vision_grow_deferred)
+                raise EngineNonFinite("nan logits")
+                yield  # pragma: no cover
+
+            eng3.generate = gen_nonfinite_twice
+            with self.assertRaises(EngineNonFinite):
+                list(svc3.run(ids3, th3, None, mn3, {}, threading.Event()))
+            self.assertEqual(nf_attempts, [True, True])
+            self.assertFalse(svc3._vision_grow_deferred)
+            self.assertEqual(calls3, [(2048, False, False), (0, True, True), (0, True, False)])
+
+            # 3b. EngineNonFinite once then succeeds on retry -> clears cleanly with NO extra VRAM restore RPC.
+            svc3b, eng3b, _, calls3b = self._make_service()
+            ids3b, th3b, mn3b = svc3b.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "nf-ok"}, IMAGE]}], None, {}, max_new=8
+            )
+            orig_gen3b = eng3b.generate
+            nf_once = {"n": 0}
+
+            def gen_nonfinite_once(prompt, max_new, sampling, cancel, **kwargs):
+                nf_once["n"] += 1
+                if nf_once["n"] == 1:
+                    raise EngineNonFinite("nan once")
+                yield from orig_gen3b(prompt, max_new, sampling, cancel, **kwargs)
+
+            eng3b.generate = gen_nonfinite_once
+            evs3b = list(svc3b.run(ids3b, th3b, None, mn3b, {}, threading.Event()))
+            self.assertTrue(any(k == "done" for k, _ in evs3b))
+            self.assertFalse(svc3b._vision_grow_deferred)
+            self.assertEqual(calls3b, [(2048, False, False), (0, True, True)])
+
+            # 4. --batch concurrent plain-text turn MUST NOT clear or restore vision request's deferred grow.
+            svc4, eng4, _, calls4 = self._make_service()
+            eng4.batch = 2
+            ids4_vis, th4_vis, mn4_vis = svc4.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "vis-turn"}, IMAGE]}], None, {}, max_new=8
+            )
+            self.assertTrue(svc4._vision_grow_deferred)
+            self.assertEqual(calls4, [(2048, False, False), (0, True, True)])
+
+            plain_err: list[BaseException] = []
+
+            def run_plain_text_thread():
+                try:
+                    ids_p, th_p, mn_p = svc4.prepare(
+                        [{"role": "user", "content": "plain text"}], None, {}, max_new=8
+                    )
+                    # Plain-text normal completion must not clear vision turn's deferred flag.
+                    list(svc4.run(ids_p, th_p, None, mn_p, {}, threading.Event()))
+                    # Plain-text cancelled run must not trigger restore of vision turn's deferred flag either.
+                    c_p = threading.Event()
+                    c_p.set()
+                    list(svc4.run(ids_p, th_p, None, mn_p, {}, c_p))
+                except BaseException as exc:  # noqa: BLE001
+                    plain_err.append(exc)
+
+            t_plain = threading.Thread(target=run_plain_text_thread)
+            t_plain.start()
+            t_plain.join(timeout=5.0)
+            self.assertFalse(plain_err, plain_err)
+            # Vision turn's deferred grow is STILL armed and untouched!
+            self.assertTrue(svc4._vision_grow_deferred)
+            self.assertEqual(calls4, [(2048, False, False), (0, True, True)])
+
+            # Now vision turn completes its own prefill and clears _vision_grow_deferred cleanly.
+            evs4 = list(svc4.run(ids4_vis, th4_vis, None, mn4_vis, {}, threading.Event()))
+            self.assertTrue(any(k == "done" for k, _ in evs4))
+            self.assertFalse(svc4._vision_grow_deferred)
+            self.assertEqual(calls4, [(2048, False, False), (0, True, True)])
+
+            # 5. Lazy fallback ERR IMAGE_CACHE_MISS re-encode followed by retry GpuBusy MUST restore synchronously.
+            svc5, eng5, vis5, calls5 = self._make_service(info_extra={"probe_prefix": 1})
+            eng5.probe_prefix = lambda ids, pad, meta, cancel=None: len(ids)
+            meta5: dict[str, tuple[int, int, int]] = {}
+            vis5.prepare_keys = lambda imgs, cancel=None: [(src, f"k32:{src}", f"k16:{src}") for src in imgs]
+            vis5.lookup_meta_entry = lambda k32, k16: meta5.get(k32)
+            vis5.lookup_emb_cached = lambda k32, held_shm=None, held_temps=None: None
+            # Pre-seed metadata so initial prepare() skips vision encode (lazy metadata-only path).
+            meta5[f"k32:{IMAGE['source']}"] = (1, 1, 1)
+            ids5, th5, mn5 = svc5.prepare(
+                [{"role": "user", "content": [{"type": "text", "text": "lazy-miss"}, IMAGE]}], None, {}, max_new=8
+            )
+            self.assertFalse(svc5._vision_grow_deferred)
+            self.assertEqual(calls5, [])
+            gen5_calls = {"n": 0}
+
+            def gen_miss_then_busy(prompt, max_new, sampling, cancel, **kwargs):
+                gen5_calls["n"] += 1
+                if gen5_calls["n"] == 1:
+                    raise ValueError("IMAGE_CACHE_MISS evicted")
+                raise GpuBusy("busy on retry")
+                yield  # pragma: no cover
+
+            eng5.generate = gen_miss_then_busy
+            with self.assertRaises(GpuBusy):
+                list(svc5.run(ids5, th5, None, mn5, {}, threading.Event()))
+            self.assertEqual(gen5_calls["n"], 2)
+            self.assertFalse(svc5._vision_grow_deferred)
+            self.assertEqual(calls5, [(2048, False, False), (0, True, True), (0, True, False)])
+
+
 if __name__ == "__main__":
     unittest.main()

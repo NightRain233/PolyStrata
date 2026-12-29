@@ -79,6 +79,9 @@ public:
     bool read_raw(const GgufTensorInfo& t, void* dst, std::string& err) const;
     // a byte sub-range of the tensor's raw bytes (zero-copy direct read into staging buffers)
     bool read_raw_slice(const GgufTensorInfo& t, uint64_t byte_off, void* dst, uint64_t nbytes, std::string& err) const;
+    // thread-safe positional raw read (uses pread on POSIX without modifying file offset or triggering mmap faults;
+    // falls back to read_raw_slice elsewhere). Safe to call concurrently from multiple threads on disjoint ranges.
+    bool pread_raw_slice(const GgufTensorInfo& t, uint64_t byte_off, void* dst, uint64_t nbytes, std::string& err) const;
 
 private:
     struct Value {
@@ -99,6 +102,8 @@ private:
 #if defined(_WIN32)
     void* win_file_ = nullptr;
     mutable uint64_t win_pos_ = ~uint64_t(0);
+#else
+    int posix_fd_ = -1;
 #endif
     const uint8_t* mapped_ = nullptr;
     size_t mapped_size_ = 0;

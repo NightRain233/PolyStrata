@@ -464,12 +464,40 @@ def _cuda_vit_fast_enabled(cfg: dict | None = None, env: dict | None = None) -> 
     return _srv()._is_win_sm120_8g_wddm_gpu(cfg, env)
 
 
+def _metal_autotune_off(env: dict | None = None) -> bool:
+    """True when STRATA_METAL_AUTOTUNE explicitly disables Metal hardware-tier auto-promotion."""
+    raw = _srv()._env_lookup("STRATA_METAL_AUTOTUNE", env)
+    if raw is None:
+        return False
+    return raw.strip().lower() in ("0", "false", "no", "off")
+
+
+def _service_vision_defer_grow_allowed(svc) -> bool:
+    """True when post-encode vision VRAM restore may defer synchronous SSD cache grow to end_read()."""
+    info = getattr(svc.engine, "info", None) or {}
+    if not (info.get("vram_vision_return") and info.get("vram_vision_defer_grow")):
+        return False
+    v = getattr(svc, "vision", None)
+    eff_env = _srv()._effective_env(getattr(v, "_vision_cfg", None), getattr(v, "_vision_env", None))
+    if eff_env is None:
+        spawn = getattr(svc.engine, "spawn", None)
+        if isinstance(spawn, tuple) and len(spawn) > 4 and isinstance(spawn[4], dict):
+            eff_env = spawn[4]
+    return not _srv()._metal_autotune_off(eff_env)
+
+
 def _service_vision_fast_handoff(v) -> bool:
-    """Resolve fast VRAM handoff for Service._vision_up using explicit env > STRATA_CUDA_AUTOTUNE=0 >
-    cached Vision._cuda_fast_handoff_default > tier probe for test doubles."""
+    """Resolve fast VRAM handoff for Service._vision_up: macOS Metal (synchronous MTLBuffer release, rolled
+    back by STRATA_METAL_AUTOTUNE=0), or CUDA via explicit env > STRATA_CUDA_AUTOTUNE=0 > cached tier default."""
     v_cfg = getattr(v, "_vision_cfg", None)
     v_env = getattr(v, "_vision_env", None)
     eff_env = _srv()._effective_env(v_cfg, v_env)
+    if _srv().sys.platform == "darwin":
+        return bool(
+            getattr(v, "elastic", False)
+            and not getattr(v, "on_cpu", False)
+            and not _srv()._metal_autotune_off(eff_env)
+        )
     ov = _srv()._parse_tri_bool_env("STRATA_VISION_CUDA_FAST_HANDOFF", eff_env)
     if ov is not None:
         return ov

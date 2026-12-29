@@ -266,3 +266,180 @@ kernel void vm_flash_attn(device const half* Q [[buffer(0)]], device const half*
         }
 }
 template [[host_name("vm_flash_attn_128")]] kernel decltype(vm_flash_attn<128>) vm_flash_attn<128>;
+
+// Dedicated HD=72 Metal 4 MPP FlashAttention (Apple10):
+// 4 SGs x 16 Q rows = 64 Q rows / TG, zero D-split (each SG computes full 72 HD padded to 80),
+// coalesced TGSM staging for Q/K/V, warp-parallel softmax, total TGSM = 27,392 B <= 32 KiB.
+// Requires a.HD == 72 and (a.D & 3) == 0 (caller enforces alignment).
+kernel void vm_flash_attn_72_q64(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]],
+                                 device const half* V [[buffer(2)]], device float* out [[buffer(3)]],
+                                 constant ViTFlashArgs& a [[buffer(15)]], uint2 tg [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int kQB = 16;   // per SG -> 64 per TG
+    constexpr int kKC = 64;
+    constexpr int kHDP = 80;  // 72 padded to 80 (multiple of 16, 16-byte aligned)
+    constexpr float kLog2E = 1.4426950408889634f;
+
+    threadgroup half qs[4 * kQB * kHDP];              // 10,240 B
+    threadgroup uint4 work[16384 / 16];                // 16,384 B: skv[64][80] -> sp_f[64][64] -> sp_h[64][64] + skv_v[32][80]
+    threadgroup float mrun[4 * kQB];
+    threadgroup float lsum[4 * kQB];
+    threadgroup float fac[4 * kQB];
+
+    const int h = int(tg.y);
+    const int t0_tg = int(tg.x) * (4 * kQB);
+    const int t0_sg = t0_tg + int(sg) * kQB;
+    const int n_tg = min(4 * kQB, max(0, a.N - t0_tg));
+    if (n_tg <= 0) return;
+    const int n_sg = min(kQB, max(0, a.N - t0_sg));
+    const int col = h * a.HD;
+    const int hd4 = a.HD >> 2;
+
+    // Load 64 Q rows cooperatively into qs[64][80]
+    for (int r = int(sg); r < 4 * kQB; r += 4) {
+        threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(qs + r * kHDP);
+        if (r < n_tg && int(lane) < hd4) {
+            dst[lane] = reinterpret_cast<device const half4*>(Q + ulong(t0_tg + r) * ulong(a.D) + ulong(col))[lane];
+        } else if (int(lane) < (kHDP >> 2)) {
+            dst[lane] = half4(0.0h);
+        }
+    }
+    if (tid < 4 * kQB) { mrun[tid] = -INFINITY; lsum[tid] = 0.0f; fac[tid] = 1.0f; }
+
+    threadgroup half* skv = reinterpret_cast<threadgroup half*>(work);
+    threadgroup float* sp_f = reinterpret_cast<threadgroup float*>(work);
+    threadgroup half* sp_h_buf = reinterpret_cast<threadgroup half*>(work);
+    threadgroup half* skv_v = reinterpret_cast<threadgroup half*>(reinterpret_cast<threadgroup uchar*>(work) + 8192);
+
+    constexpr auto dS = matmul2d_descriptor(kQB, kKC, kHDP, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(kQB, kHDP, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ_sg(qs + int(sg) * kQB * kHDP, dextents<int32_t, 2>(kHDP, kQB));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tK(skv, dextents<int32_t, 2>(kHDP, kKC));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP_sg(sp_h_buf + int(sg) * kQB * kKC, dextents<int32_t, 2>(kKC, kQB));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tV(skv_v, dextents<int32_t, 2>(kHDP, 32));
+
+    auto tP0 = tP_sg.template slice<32, kQB>(0, 0);
+    using PType = __tensor_ops_detail::__remove_addrspace_t<decltype(tP0)>;
+    using VType = __tensor_ops_detail::__remove_addrspace_t<decltype(tV)>;
+    auto acc = opO.template get_destination_cooperative_tensor<PType, VType, float>();
+    auto tot = opO.template get_destination_cooperative_tensor<PType, VType, float>();
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i) if (tot.is_valid_element(i)) tot[i] = 0.0f;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float* sp_f_sg = sp_f + int(sg) * kQB * kKC;
+    threadgroup half* sp_h_sg = sp_h_buf + int(sg) * kQB * kKC;
+    const int sg_base = int(sg) * kQB;
+
+    for (int c0 = 0; c0 < a.N; c0 += kKC) {
+        const int nc = min(kKC, a.N - c0);
+
+        // Cooperatively load 64 K rows into skv[64][80]
+        for (int c = int(sg); c < kKC; c += 4) {
+            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(skv + c * kHDP);
+            if (c < nc && int(lane) < hd4) {
+                dst[lane] = reinterpret_cast<device const half4*>(K + ulong(c0 + c) * ulong(a.D) + ulong(col))[lane];
+            } else if (int(lane) < (kHDP >> 2)) {
+                dst[lane] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Q (16x80) * K^T (80x64) -> s (16x64) in registers
+        auto s = opS.template get_destination_cooperative_tensor<
+            __tensor_ops_detail::__remove_addrspace_t<decltype(tQ_sg)>,
+            __tensor_ops_detail::__remove_addrspace_t<decltype(tK)>, float>();
+        opS.run(tQ_sg, tK, s);
+
+        // Barrier before overwriting skv with sp_f
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp_f_sg, dextents<int32_t, 2>(kKC, kQB));
+        s.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Warp-parallel online softmax over 16 rows x 64 keys (2 keys/lane)
+        half w0_r[kQB], w1_r[kQB];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < kQB; ++r) {
+            float w0 = 0.0f, w1 = 0.0f, f = 1.0f;
+            if (r < n_sg) {
+                const bool v0 = int(lane) < nc;
+                const bool v1 = int(lane) + 32 < nc;
+                const float s0 = v0 ? sp_f_sg[r * kKC + int(lane)] : -INFINITY;
+                const float s1 = v1 ? sp_f_sg[r * kKC + int(lane) + 32] : -INFINITY;
+                const float mc = simd_max(max(s0, s1));
+                if (mc != -INFINITY) {
+                    const float m0 = mrun[sg_base + r];
+                    const float mn = max(m0, mc);
+                    f = (m0 == -INFINITY) ? 0.0f : exp2((m0 - mn) * kLog2E);
+                    w0 = v0 ? exp2((s0 - mn) * kLog2E) : 0.0f;
+                    w1 = v1 ? exp2((s1 - mn) * kLog2E) : 0.0f;
+                    const float lc = simd_sum(w0 + w1);
+                    if (lane == 0u) { mrun[sg_base + r] = mn; lsum[sg_base + r] = fma(lsum[sg_base + r], f, lc); }
+                }
+            }
+            w0_r[r] = half(w0); w1_r[r] = half(w1);
+            if (lane == 0u) fac[sg_base + r] = f;
+        }
+        // All warps done reading sp_f -> barrier -> write sp_h into work[0..8192)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int r = 0; r < kQB; ++r) {
+            sp_h_sg[r * kKC + int(lane)] = w0_r[r];
+            sp_h_sg[r * kKC + int(lane) + 32] = w1_r[r];
+        }
+
+        // Load V[0..31][80] into skv_v (work[8192..13312))
+        for (int c = int(sg); c < 32; c += 4) {
+            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(skv_v + c * kHDP);
+            if (c < nc && int(lane) < hd4) {
+                dst[lane] = reinterpret_cast<device const half4*>(V + ulong(c0 + c) * ulong(a.D) + ulong(col))[lane];
+            } else if (int(lane) < (kHDP >> 2)) {
+                dst[lane] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        tP0 = tP_sg.template slice<32, kQB>(0, 0);
+        opO.run(tP0, tV, acc);
+
+        if (nc > 32) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int c = int(sg); c < 32; c += 4) {
+                threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(skv_v + c * kHDP);
+                if (32 + c < nc && int(lane) < hd4) {
+                    dst[lane] = reinterpret_cast<device const half4*>(V + ulong(c0 + 32 + c) * ulong(a.D) + ulong(col))[lane];
+                } else if (int(lane) < (kHDP >> 2)) {
+                    dst[lane] = half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tP1 = tP_sg.template slice<32, kQB>(32, 0);
+            opO.run(tP1, tV, acc);
+        }
+
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                const int rr = acc.get_multidimensional_index(i)[1];
+                tot[i] = fma(tot[i], fac[sg_base + rr], acc[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i) {
+        if (tot.is_valid_element(i)) {
+            const auto ix = tot.get_multidimensional_index(i);
+            const int rr = ix[1], dd = ix[0];
+            if (rr < n_sg && dd < a.HD) {
+                const float l = lsum[sg_base + rr];
+                out[ulong(t0_sg + rr) * ulong(a.D) + ulong(col + dd)] = l > 0.0f ? (tot[i] / l) : 0.0f;
+            }
+        }
+    }
+}

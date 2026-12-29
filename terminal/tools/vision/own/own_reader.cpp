@@ -223,16 +223,21 @@ int own_reader_run(const OwnReaderOptions& o) {
         const auto w0 = clock::now();
         const char* fw = std::getenv("STRATA_VIT_FAST_WARMUP");
         const bool fast_warmup = (fw && *fw) ? (std::strcmp(fw, "0") != 0) : o.fast_warmup;
-        ImageU8 gray;
-        const int side = fast_warmup ? std::max(256, geo.align() * 4) : 2048;
-        gray.w = gray.h = side;
-        gray.rgb.assign((size_t) side * (size_t) side * 3, 128);
         std::vector<float> rows;
         int nx = 0, ny = 0;
         err.clear();
         if (own_reader_inject_failure("warmup")) err = "out of GPU memory" + injected;
         bool warmed = false;
-        if (err.empty()) {
+        bool pso_only_warmup = false;
+        if (err.empty() && fast_warmup && gpu->fast_warmup_psos(geo, err)) {
+            warmed = true;
+            pso_only_warmup = true;
+        }
+        if (err.empty() && !warmed) {
+            ImageU8 gray;
+            const int side = fast_warmup ? std::max(256, geo.align() * 4) : 2048;
+            gray.w = gray.h = side;
+            gray.rgb.assign((size_t) side * (size_t) side * 3, 128);
 #ifdef STRATA_VIT_CUDA
             if (gpu->supports_fast_u8() && !geo.minicpmv()) {
                 warmed = gpu->encode_u8(gray, o.min_tokens, o.max_tokens, rows, nx, ny, err);
@@ -251,7 +256,7 @@ int own_reader_run(const OwnReaderOptions& o) {
             const double warmup_s = std::chrono::duration<double>(clock::now() - w0).count();
             std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory%s\n", nx * ny,
                          warmup_s, (double) gpu->device_bytes() / 1048576.0,
-                         fast_warmup ? " (fast warmup)" : "");
+                         pso_only_warmup ? " (fast warmup, PSOs preloaded)" : (fast_warmup ? " (fast warmup)" : ""));
             if (vit_prof) {
                 const VitLoadProf& lp = gpu->load_prof();
                 std::fprintf(stderr,
