@@ -397,6 +397,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_CUDA_MOE_NVFP4` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_MOE_Q3_OPT` | on / off | NVIDIA | - |
+| `STRATA_POLY_CUDA_PREFILL_BF16_ACT` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_PREFILL_FUSE_Q8P` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_Q80_WIDE_TC` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_QSA_TOPK_SPLIT` | on / off | NVIDIA | - |

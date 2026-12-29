@@ -276,6 +276,7 @@ struct Segment {
     int64_t ld_dst = 0;
     float out_scale = 1.0f;
     const float* row_gate = nullptr;  ///< optional per-token sigmoid multiplier: dst[tk, :] *= 1/(1+expf(-row_gate[tk]))
+    int epi_override = -1;            ///< optional per-segment Epilogue override (-1 = use launch epi)
 };
 
 /// Direct raw Q8_0 weight segment (34-byte ggml block_q8_0 rows, 0 extra VRAM / 0 weight scratch).
@@ -286,6 +287,7 @@ struct Q80Segment {
     int64_t ld_dst = 0;
     float out_scale = 1.0f;
     const float* row_gate = nullptr;  ///< optional per-token sigmoid multiplier: dst[tk, :] *= 1/(1+expf(-row_gate[tk]))
+    int epi_override = -1;            ///< optional per-segment Epilogue override (-1 = use launch epi)
 };
 
 /// Runs 1..3 pre-unpacked q8_planes weight segments against one quantized activation plane in a single launch.

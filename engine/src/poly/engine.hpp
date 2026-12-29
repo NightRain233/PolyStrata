@@ -2568,6 +2568,13 @@ protected:
         (void) x; (void) n; (void) n_in;
         return false;
     }
+    /// True when `xn_` currently holds native BF16 activations for `n` rows (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1).
+    virtual bool has_bf16_xn(int n) const noexcept {
+        (void) n;
+        return false;
+    }
+    /// Expands native BF16 `xn_` back to FP32 in-place if currently live; no-op otherwise.
+    virtual void flush_bf16_xn() {}
     /// Fused residual add (optional) + RMS norm + projection input quantization (FP16 into mqx_ on Metal prefill,
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
     const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,

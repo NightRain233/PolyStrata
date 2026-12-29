@@ -1578,6 +1578,98 @@ bool test_scatter_strip_parity(int64_t w_rows, int64_t w_cols, int n_tok, bool m
     return ok;
 }
 
+bool test_nvfp4_x2_quantize_bf16(std::mt19937& rng) {
+    bool ok = true;
+    auto f32_to_bf16_bits = [](float v) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        const uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_to_f32_bits = [](uint16_t h) -> float {
+        const uint32_t u = static_cast<uint32_t>(h) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    std::uniform_real_distribution<float> dist(-3.5f, 3.5f);
+
+    for (int64_t cols : {int64_t(512), int64_t(2048)}) {
+        for (int64_t rows : {int64_t(1), int64_t(17), int64_t(129), int64_t(256)}) {
+            const int64_t src_rows = rows + 11;
+            const size_t x_elems = static_cast<size_t>(src_rows * cols);
+            std::vector<uint16_t> h_bf16(x_elems);
+            std::vector<float> h_f32(x_elems);
+            for (size_t i = 0; i < x_elems; ++i) {
+                const uint16_t b = f32_to_bf16_bits(dist(rng));
+                h_bf16[i] = b;
+                h_f32[i] = bf16_to_f32_bits(b);
+            }
+            // Inject an all-zero block to verify amax == 0 handling.
+            for (int c = 0; c < 32; ++c) {
+                h_bf16[static_cast<size_t>(64 + c)] = 0u;
+                h_f32[static_cast<size_t>(64 + c)] = 0.0f;
+            }
+            std::vector<int32_t> h_ids(static_cast<size_t>(rows));
+            for (int64_t r = 0; r < rows; ++r) {
+                h_ids[static_cast<size_t>(r)] = static_cast<int32_t>((r * 7 + 3) % src_rows);
+            }
+
+            const size_t xq_b = x2::rows_bytes(rows, cols);
+            uint16_t* d_bf16 = nullptr;
+            float* d_f32 = nullptr;
+            int32_t* d_ids = nullptr;
+            void* d_xq_ref = nullptr;
+            void* d_xq_got = nullptr;
+            ok = ck(cudaMalloc(&d_bf16, x_elems * sizeof(uint16_t)), "bf16_q malloc bf16") && ok;
+            ok = ck(cudaMalloc(&d_f32, x_elems * sizeof(float)), "bf16_q malloc f32") && ok;
+            ok = ck(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "bf16_q malloc ids") && ok;
+            ok = ck(cudaMalloc(&d_xq_ref, xq_b), "bf16_q malloc ref") && ok;
+            ok = ck(cudaMalloc(&d_xq_got, xq_b), "bf16_q malloc got") && ok;
+            ok = ck(cudaMemcpy(d_bf16, h_bf16.data(), x_elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "H2D bf16") && ok;
+            ok = ck(cudaMemcpy(d_f32, h_f32.data(), x_elems * sizeof(float), cudaMemcpyHostToDevice), "H2D f32") && ok;
+            ok = ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "H2D ids") && ok;
+
+            for (bool use_ids : {false, true}) {
+                const int32_t* ids_ptr = use_ids ? d_ids : nullptr;
+                cudaMemset(d_xq_ref, 0xA5, xq_b);
+                cudaMemset(d_xq_got, 0x5A, xq_b);
+
+                nvfp4_x2_quantize(d_f32, ids_ptr, d_xq_ref, cols, cols, rows, nullptr);
+                if (!Mmq::quantize_bf16(d_bf16, ids_ptr, d_xq_got, kTypeNvfp4, cols, cols, rows, nullptr)) {
+                    std::printf("FAIL Test 9: Mmq::quantize_bf16 returned false (cols=%lld rows=%lld ids=%d)\n",
+                                (long long) cols, (long long) rows, (int) use_ids);
+                    ok = false;
+                }
+                ok = ck(cudaDeviceSynchronize(), "bf16_q sync") && ok;
+
+                std::vector<uint8_t> h_ref(xq_b), h_got(xq_b);
+                cudaMemcpy(h_ref.data(), d_xq_ref, xq_b, cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_got.data(), d_xq_got, xq_b, cudaMemcpyDeviceToHost);
+                if (std::memcmp(h_ref.data(), h_got.data(), xq_b) != 0) {
+                    std::printf("FAIL Test 9: nvfp4_x2_quantize_bf16 mismatch (cols=%lld rows=%lld ids=%d)\n",
+                                (long long) cols, (long long) rows, (int) use_ids);
+                    ok = false;
+                }
+            }
+
+            // Fail-closed: non-NVFP4 type must return false cleanly.
+            if (Mmq::quantize_bf16(d_bf16, nullptr, d_xq_got, /*Q8_0=*/8, cols, cols, rows, nullptr)) {
+                std::printf("FAIL Test 9: Mmq::quantize_bf16 accepted non-NVFP4 type\n");
+                ok = false;
+            }
+
+            cudaFree(d_bf16);
+            cudaFree(d_f32);
+            cudaFree(d_ids);
+            cudaFree(d_xq_ref);
+            cudaFree(d_xq_got);
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1631,6 +1723,9 @@ int main() {
         all_ok = test_scatter_strip_parity(300, 512, n_tok, /*misalign_dst=*/false, rng) && all_ok;
         all_ok = test_scatter_strip_parity(300, 512, n_tok, /*misalign_dst=*/true, rng) && all_ok;
     }
+
+    // Test 9: 0-byte bit-exact parity of nvfp4_x2_quantize_bf16 / Mmq::quantize_bf16 vs bf16->f32 + nvfp4_x2_quantize
+    all_ok = test_nvfp4_x2_quantize_bf16(rng) && all_ok;
 
     std::puts(all_ok ? "PASS" : "FAIL");
     return all_ok ? 0 : 1;

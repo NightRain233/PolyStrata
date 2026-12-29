@@ -19651,6 +19651,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         float* ys[2] = {y1, y2};
         if (dense_tc_->mul_q8_planes_multi_prepared(wp, sc, no, ys, 2, w1.n_in, n, st_)) return;
     }
+    if (x == xn_) flush_bf16_xn();
 #endif
     if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && w1.n_in == w2.n_in && n >= min_n &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
@@ -20180,6 +20181,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         w.type == prefill_q8::kTypeQ8Planes && has_prepared_q8_act(x, n, w.n_in) &&
         dense_tc_->mul_q8_prepared((int) w.type, w.p, 1.0f, w.n_in, w.n_out, y, n, st_))
         return;
+    if (x == xn_) flush_bf16_xn();
 #endif
     if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
@@ -25720,7 +25722,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                                 d_moe_grp_ntiles_, max_tiles, st_)) {
                         throw std::logic_error("moe_rows: nvfp4_group_route failed for eligible NVFP4 layer");
                     }
-                    Mmq::quantize(xn_, nullptr, mq_, gt, n_embd_, n_embd_, n, st_);
+                    if (!(has_bf16_xn(n) &&
+                          Mmq::quantize_bf16(reinterpret_cast<const uint16_t*>(xn_), nullptr, mq_, gt,
+                                             n_embd_, n_embd_, n, st_))) {
+                        flush_bf16_xn();
+                        Mmq::quantize(xn_, nullptr, mq_, gt, n_embd_, n_embd_, n, st_);
+                    }
                     const float limit = clamp_exp_[(size_t) il];
                     if (use_flat_swiglu) {
                         if (!mmq_->mul_at_flat_swiglu(L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_, d_bounds_w,
@@ -25867,6 +25874,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
     ensure_metal_moe_mmq_buffers(n);
 #endif
+    flush_bf16_xn();
     if (on_card) {
         copy2(d_ids_, h_ids_, rr, d_wts_, w, rr, st_);
         if (spare) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
