@@ -73,9 +73,9 @@ TOP6_FILE_CAPS: dict[str, int] = {
 # and once LOC drops <= target cap the entry should be deleted.
 TOP6_BASELINE_ALLOWLIST: dict[str, int] = {
     "engine/metal/src/poly/qwen4.metal": 13356,
-    # Pre-#1483 PR #1495 baseline (+151 LOC over target cap 26500); shrink-only
-    # until Beat 2B monolith split brings qwen4.cpp back <= 26500.
-    "engine/src/poly/qwen4.cpp": 26651,
+    # Pre-#1483 baseline (+164 LOC over target cap 26500: #1495 + #1482 + #1490);
+    # shrink-only until Beat 2B monolith split brings qwen4.cpp back <= 26500.
+    "engine/src/poly/qwen4.cpp": 26664,
 }
 NEW_FILE_MAX_LOC = 2500
 
@@ -136,9 +136,10 @@ CENTRAL_TOPO_FILES: frozenset[str] = frozenset(
         "engine/src/poly/vram_physical.cpp",
     }
 )
-# Includes +2 pre-#1483 opt-in switches (STRATA_POLY_BATCH_HK_SEG from #1495,
-# STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM from #1498); tighten back in Beat 2B cleanup.
-POLY_ONLY_SWITCHES_CAP = 767
+# Includes pre-#1483 opt-in switches (+2 from #1495/#1498 and +6 Metal switches from
+# #1482/#1490/#1497: HEAD_Q6K_N16, DENSE_A10_PRO_TAIL, GDN_A10_NAX_F32, GR_A10_SK2_4SG,
+# DF2_PLANAR_Q8_K8, MOE_N16_ADAPTIVE); tighten back in Beat 2B cleanup.
+POLY_ONLY_SWITCHES_CAP = 773
 
 # ---- Check 6: .cu.o ELF .text Size Thresholds ----
 DEFAULT_CU_TEXT_WARN_MIB = 8.0
