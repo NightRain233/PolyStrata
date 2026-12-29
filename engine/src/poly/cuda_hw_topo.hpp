@@ -289,6 +289,11 @@ struct CudaTierDefaults {
     bool bulk_pin_hot_rank = false;         // Hot-ranked bulk_pin_mirror cold-expert selection (flags_hi bit 9 / logical bit 73)
     bool direct_bulk_swap = false;          // Direct bulk_pin_ H2D swap enqueue + draft-window budget + decay-before-add (flags_hi bit 10 / logical bit 74)
 
+    // Graduated sm120-96g-linux solo decode & side-stream overlap Bucket A boolean fields (flags_hi bits 11..13 / logical bits 75..77)
+    bool cuda_window_full_graph = false;    // Single-graph CUDA window(t) + warmed inline PLE (flags_hi bit 11 / logical bit 75)
+    bool cuda_shexp_side_overlap = false;   // High-priority side_st_ moe_shared // moe_card overlap (flags_hi bit 12 / logical bit 76)
+    bool cuda_gdn_mid_chain = false;        // Persistent 1-kernel GDN mid-chain (flags_hi bit 13 / logical bit 77)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -521,6 +526,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_moe_nvfp4_fused_aux = true;
         d.solo_leviathan_dcut = true;
         d.solo_dcut_min_slope = 0.02;
+        d.cuda_window_full_graph = true;
+        d.cuda_shexp_side_overlap = true;
+        d.cuda_gdn_mid_chain = true;
         return d;
     }
 
@@ -1143,6 +1151,9 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.bco_multi_wave != base.bco_multi_wave) ++n;
     if (d.bulk_pin_hot_rank != base.bulk_pin_hot_rank) ++n;
     if (d.direct_bulk_swap != base.direct_bulk_swap) ++n;
+    if (d.cuda_window_full_graph != base.cuda_window_full_graph) ++n;
+    if (d.cuda_shexp_side_overlap != base.cuda_shexp_side_overlap) ++n;
+    if (d.cuda_gdn_mid_chain != base.cuda_gdn_mid_chain) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1244,6 +1255,9 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.bco_multi_wave) f |= (uint64_t(1) << 8);
     if (d.bulk_pin_hot_rank) f |= (uint64_t(1) << 9);
     if (d.direct_bulk_swap) f |= (uint64_t(1) << 10);
+    if (d.cuda_window_full_graph) f |= (uint64_t(1) << 11);
+    if (d.cuda_shexp_side_overlap) f |= (uint64_t(1) << 12);
+    if (d.cuda_gdn_mid_chain) f |= (uint64_t(1) << 13);
     return f;
 }
 
@@ -1325,6 +1339,9 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.bco_multi_wave = (f & (uint64_t(1) << 8)) != 0;
     d.bulk_pin_hot_rank = (f & (uint64_t(1) << 9)) != 0;
     d.direct_bulk_swap = (f & (uint64_t(1) << 10)) != 0;
+    d.cuda_window_full_graph = (f & (uint64_t(1) << 11)) != 0;
+    d.cuda_shexp_side_overlap = (f & (uint64_t(1) << 12)) != 0;
+    d.cuda_gdn_mid_chain = (f & (uint64_t(1) << 13)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

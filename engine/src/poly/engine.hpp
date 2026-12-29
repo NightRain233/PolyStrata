@@ -2712,6 +2712,8 @@ protected:
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
                                bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
+    bool try_cuda_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
+                                    bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -2763,6 +2765,7 @@ protected:
     // unrecorded (run_direct()), unless `run_if_not` is false, when the caller runs it with run_direct() itself.
     template <class F>
     void* record(F&& work, bool run_if_not = true);
+    void* record_fn(const std::function<void()>& work, bool run_if_not = true);
     template <class F>
     void run_direct(F&& work);
     /// cudaGraphInstantiate, with VRAM given back first when the card has none for it (the step recordings, then
