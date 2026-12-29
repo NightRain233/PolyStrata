@@ -277,7 +277,11 @@ struct CudaTierDefaults {
     bool cuda_agg_async_overlap = false;    // STRATA_POLY_CUDA_AGG_ASYNC_OVERLAP (flags_hi bit 3 / logical bit 67)
     bool cuda_vmm_inplace_resize = false;   // STRATA_POLY_CUDA_VMM_INPLACE_RESIZE (flags_hi bit 4 / logical bit 68)
 
-    // Phase 4b/4c graduated Bucket A integer fields
+    // Graduated sm120-96g-linux Blackwell decode Bucket A boolean fields (flags_hi bits 5..6 / logical bits 69..70)
+    bool cuda_moe_nvfp4_fused_aux = false;  // STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX (flags_hi bit 5 / logical bit 69)
+    bool solo_leviathan_dcut = false;       // STRATA_POLY_LEVIATHAN_DCUT (flags_hi bit 6 / logical bit 70)
+
+    // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
     int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192=auto on sm120-8g-wddm-32g)
@@ -287,7 +291,15 @@ struct CudaTierDefaults {
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
     int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
     int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 128, 256)
+    double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
 };
+
+/// Pure policy resolver for CUDA default AngelSpec D-cut min_slope:
+/// returns `d.solo_dcut_min_slope` when `autotune_on && d.solo_dcut_min_slope > 0.0`, else legacy `0.16`.
+inline constexpr double resolve_cuda_default_dcut_min_slope(const CudaTierDefaults& d,
+                                                            bool autotune_on) noexcept {
+    return (autotune_on && d.solo_dcut_min_slope > 0.0) ? d.solo_dcut_min_slope : 0.16;
+}
 
 /// Pure policy resolver for CUDA prompt_batch auto-promotion.
 inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prompt_batch_explicit,
@@ -492,6 +504,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.nvfp4_swiglu_fuse = true;
         d.nvfp4_down_scatter = true;
         d.nvfp4_gpu_group = true;
+        d.cuda_moe_nvfp4_fused_aux = true;
+        d.solo_leviathan_dcut = true;
+        d.solo_dcut_min_slope = 0.02;
         return d;
     }
 
@@ -1103,6 +1118,8 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.win_read_cached_normal != base.win_read_cached_normal) ++n;
     if (d.cuda_agg_async_overlap != base.cuda_agg_async_overlap) ++n;
     if (d.cuda_vmm_inplace_resize != base.cuda_vmm_inplace_resize) ++n;
+    if (d.cuda_moe_nvfp4_fused_aux != base.cuda_moe_nvfp4_fused_aux) ++n;
+    if (d.solo_leviathan_dcut != base.solo_leviathan_dcut) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1112,6 +1129,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.win_pvm_stage != base.win_pvm_stage) ++n;
     if (d.default_prompt_batch != base.default_prompt_batch) ++n;
     if (d.q8_prefill_grp != base.q8_prefill_grp) ++n;
+    if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
     return n;
 }
 
@@ -1196,6 +1214,8 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.win_read_cached_normal) f |= (uint64_t(1) << 2);
     if (d.cuda_agg_async_overlap) f |= (uint64_t(1) << 3);
     if (d.cuda_vmm_inplace_resize) f |= (uint64_t(1) << 4);
+    if (d.cuda_moe_nvfp4_fused_aux) f |= (uint64_t(1) << 5);
+    if (d.solo_leviathan_dcut) f |= (uint64_t(1) << 6);
     return f;
 }
 
@@ -1271,6 +1291,8 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.win_read_cached_normal = (f & (uint64_t(1) << 2)) != 0;
     d.cuda_agg_async_overlap = (f & (uint64_t(1) << 3)) != 0;
     d.cuda_vmm_inplace_resize = (f & (uint64_t(1) << 4)) != 0;
+    d.cuda_moe_nvfp4_fused_aux = (f & (uint64_t(1) << 5)) != 0;
+    d.solo_leviathan_dcut = (f & (uint64_t(1) << 6)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -1281,6 +1303,18 @@ inline uint32_t float_to_u32(float v) noexcept {
 
 inline float u32_to_float(uint32_t bits) noexcept {
     float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+inline uint64_t double_to_u64(double v) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+inline double u64_to_double(uint64_t bits) noexcept {
+    double v = 0.0;
     std::memcpy(&v, &bits, sizeof(v));
     return v;
 }
@@ -1302,6 +1336,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> win_pvm_stage{0};
     std::atomic<int32_t> default_prompt_batch{0};
     std::atomic<int32_t> q8_prefill_grp{0};
+    std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
 };
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
@@ -1343,6 +1378,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
     st.default_prompt_batch.store(static_cast<int32_t>(d.default_prompt_batch), std::memory_order_relaxed);
     st.q8_prefill_grp.store(static_cast<int32_t>(d.q8_prefill_grp), std::memory_order_relaxed);
+    st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -1367,6 +1403,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
         const int32_t dpb = st.default_prompt_batch.load(std::memory_order_relaxed);
         const int32_t qpg = st.q8_prefill_grp.load(std::memory_order_relaxed);
+        const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
@@ -1386,6 +1423,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.win_pvm_stage = static_cast<int>(wps);
             d.default_prompt_batch = static_cast<int>(dpb);
             d.q8_prefill_grp = static_cast<int>(qpg);
+            d.solo_dcut_min_slope = detail::u64_to_double(sdms);
             return d;
         }
     }

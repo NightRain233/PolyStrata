@@ -2,6 +2,7 @@
 // for the Blackwell sm_120a grouped MoE-NVFP4 decode & batch operator (moe_nvfp4_sm120.{hpp,cu}).
 //
 // Exit codes: 0 = PASS, 77 = skipped (no Blackwell sm_120a NVFP4 support), 1 = FAIL.
+#include "cuda_hw_topo.hpp"
 #include "moe_nvfp4_sm120.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
@@ -424,7 +425,7 @@ struct TestFixture {
             cudaGraphDestroy(graph);
         }
 
-        const bool is_tc = (n_tok >= 6);
+        const bool is_tc = (n_tok >= moe_nvfp4_sm120_tc_min_tokens());
         const int stride = std::max(1, rr / std::max(1, sample_slots));
         std::vector<float> got_s;
         std::vector<double> ref_fp32_s;
@@ -516,7 +517,7 @@ struct TestFixture {
                            const std::vector<float>& got, bool use_scales, float clamp_limit,
                            int sample_slots) {
         const int rr = n_tok * n_used;
-        const bool is_tc = (n_tok >= 6);
+        const bool is_tc = (n_tok >= moe_nvfp4_sm120_tc_min_tokens());
         const int stride = std::max(1, rr / std::max(1, sample_slots));
         std::vector<float> got_s;
         std::vector<double> ref_fp32_s, ref_x2_s;
@@ -575,7 +576,26 @@ struct TestFixture {
 #endif  // STRATA_X2_HAS_FP4
 
 bool test_default_off_and_override() {
+    auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+    const char* const kL2Env = "STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM";
+    const char* prev_l2 = std::getenv(kL2Env);
+    const bool had_l2 = (prev_l2 != nullptr);
+    const std::string prev_l2_val = had_l2 ? std::string(prev_l2) : std::string();
+
     moe_nvfp4_sm120_set_override(-1);
+    moe_nvfp4_l2_stream_override(-1);
+    cuda_detail::reset_active_cuda_tier_defaults();
+    cuda_detail::set_cuda_autotune_override_for_test(1);
+    set_env(kL2Env, nullptr);
+    moe_nvfp4_l2_stream_reset_env_cache_for_test();
+
     const char* env = std::getenv("STRATA_POLY_CUDA_MOE_NVFP4");
     bool ok = true;
     if (!env || !*env) {
@@ -595,6 +615,100 @@ bool test_default_off_and_override() {
         ok = false;
     }
     moe_nvfp4_sm120_set_override(-1);
+
+    // L2-stream tri-state, hardware-tier defaults (synthetic CudaHwTopo), and STRATA_CUDA_AUTOTUNE=0 rollback:
+    if (moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 6) {
+        std::fprintf(stderr, "FAIL: L2-stream must be OFF (tc_min=6) on baseline tier when env unset\n");
+        ok = false;
+    }
+    {
+        constexpr uint64_t kGiB = uint64_t(1) << 30;
+        cuda_detail::CudaHwTopo t96{};
+        t96.sm_major = 12;
+        t96.sm_minor = 0;
+        t96.sm_count = 188;
+        t96.total_vram_bytes = 96 * kGiB;
+        t96.host_ram_bytes = 128 * kGiB;
+        cuda_detail::CudaTierContext ctx_res{};
+        ctx_res.all_cached = true;
+        ctx_res.free_vram_bytes = 20 * kGiB;
+
+        cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults(t96, ctx_res, true));
+        // L2-stream is strictly opt-in (default OFF on ALL tiers including sm120-96g-linux).
+        if (moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 6) {
+            std::fprintf(stderr, "FAIL: L2-stream must stay OFF (tc_min=6) on sm120-96g-linux when env unset\n");
+            ok = false;
+        }
+        // Explicit env=1 opts in (tc_min=9), and STRATA_CUDA_AUTOTUNE=0 rolls it back atomically.
+        set_env(kL2Env, "1");
+        moe_nvfp4_l2_stream_reset_env_cache_for_test();
+        if (!moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 9) {
+            std::fprintf(stderr, "FAIL: explicit L2_STREAM=1 did not enable on sm120-96g-linux\n");
+            ok = false;
+        }
+        cuda_detail::set_cuda_autotune_override_for_test(0);
+        if (moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 6) {
+            std::fprintf(stderr, "FAIL: STRATA_CUDA_AUTOTUNE=0 did not roll back explicit L2-stream=1\n");
+            ok = false;
+        }
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        set_env(kL2Env, "0");
+        moe_nvfp4_l2_stream_reset_env_cache_for_test();
+        if (moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 6) {
+            std::fprintf(stderr, "FAIL: explicit L2_STREAM=0 did not disable on sm120-96g-linux\n");
+            ok = false;
+        }
+
+        // Non-96g tiers (sm89-24g, sm120-8g-wddm, sm121-gb10) stay OFF when unset; explicit =1 opts in.
+        cuda_detail::CudaHwTopo t89{};
+        t89.sm_major = 8; t89.sm_minor = 9; t89.sm_count = 128;
+        t89.total_vram_bytes = 24 * kGiB; t89.host_ram_bytes = 64 * kGiB;
+        cuda_detail::CudaHwTopo tw8{};
+        tw8.sm_major = 12; tw8.sm_minor = 0; tw8.sm_count = 26;
+        tw8.total_vram_bytes = 8 * kGiB; tw8.host_ram_bytes = 32 * kGiB;
+        tw8.is_windows = true; tw8.is_wddm = true;
+        cuda_detail::CudaHwTopo tgb10{};
+        tgb10.sm_major = 12; tgb10.sm_minor = 1; tgb10.sm_count = 48;
+        tgb10.total_vram_bytes = 128 * kGiB; tgb10.host_ram_bytes = 128 * kGiB;
+        cuda_detail::CudaTierContext ctx_part{};
+        ctx_part.all_cached = false;
+
+        const cuda_detail::CudaTierDefaults others[] = {
+            cuda_detail::cuda_tier_defaults(t89, ctx_res, true),
+            cuda_detail::cuda_tier_defaults(tw8, ctx_part, true),
+            cuda_detail::cuda_tier_defaults(tgb10, ctx_res, true),
+        };
+        for (const auto& d : others) {
+            cuda_detail::set_active_cuda_tier_defaults(d);
+            set_env(kL2Env, nullptr);
+            moe_nvfp4_l2_stream_reset_env_cache_for_test();
+            if (moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 6) {
+                std::fprintf(stderr, "FAIL: L2-stream leaked ON onto non-96g tier\n");
+                ok = false;
+            }
+            set_env(kL2Env, "1");
+            moe_nvfp4_l2_stream_reset_env_cache_for_test();
+            if (!moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 9) {
+                std::fprintf(stderr, "FAIL: explicit L2_STREAM=1 did not enable on non-96g tier\n");
+                ok = false;
+            }
+        }
+    }
+
+    // Override(1)/(0)/(-1) deterministic checks.
+    moe_nvfp4_l2_stream_override(1);
+    if (!moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 9) ok = false;
+    moe_nvfp4_l2_stream_override(0);
+    if (moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 6) ok = false;
+    moe_nvfp4_l2_stream_override(-1);
+
+    // Restore clean baseline state for subsequent GPU tests.
+    cuda_detail::reset_active_cuda_tier_defaults();
+    if (had_l2) set_env(kL2Env, prev_l2_val.c_str());
+    else set_env(kL2Env, nullptr);
+    moe_nvfp4_l2_stream_reset_env_cache_for_test();
+    cuda_detail::set_cuda_autotune_override_for_test(-1);
+
     std::printf("  [ENV ] default_off_and_override | %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -660,6 +774,7 @@ int main() {
     cudaStream_t st = nullptr;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     moe_nvfp4_sm120_set_override(1);
+    moe_nvfp4_l2_stream_override(0);  // Sections 1..6 validate baseline TC-from-6 path; Section 7 validates L2-stream.
 
     // 1. Primary 2048x512 shape: R = 1, 2, 4, 5, 6, 8, 16, 32, 64, 128, 256 + scales / null scales / inf clamp / skew / graphs
     {
@@ -1180,7 +1295,114 @@ int main() {
         f.destroy();
     }
 
+    // 7. L2-streaming mode (STRATA_POLY_CUDA_MOE_NVFP4_L2_STREAM=1):
+    //    - GEMV<256,1> / GEMV<128,8> STREAM_W=true vs STREAM_W=false at n_tok=1,5,6,7,8:
+    //      0-ULP bitwise exact + FP32 ref accuracy (max_rel < 1e-5) + 3x CUDA Graph capture/replay
+    //    - TC<64,16> EVICT_W=true vs EVICT_W=false at n_tok=9,16,32:
+    //      0-ULP bitwise exact + 3x CUDA Graph capture/replay + fused_aux guard at R=6..8 vs R=9,16
+    {
+        TestFixture f;
+        f.init(/*exp=*/256, /*phys=*/64, /*embd=*/2048, /*ff=*/512, /*max_r=*/32, /*used=*/8, 0x1257AEA0ULL);
+        moe_nvfp4_sm120_prepare(32, 256, 2048, 512, st);
+
+        bool l2s_ok = true;
+
+        // 7a) GEMV STREAM_W=true vs STREAM_W=false across R = 1, 5, 6, 7, 8
+        for (int R : {1, 5, 6, 7, 8}) {
+            const int rr = R * 8;
+            const size_t elems = static_cast<size_t>(rr) * 2048u;
+            auto ids = gen_zipf_routing(256, 8, R, 1.38, 12000u + static_cast<uint32_t>(R));
+            // Force a hot expert hit across ALL R tokens so cn == R (including cn = 6, 7, 8) is exercised!
+            for (int t = 0; t < R; ++t) ids[static_cast<size_t>(t) * 8u] = 0;
+
+            // Verify STREAM_W=true via moe_nvfp4_sm120_run against FP32 ref (max_rel < 1e-5) + 3x CUDA Graph!
+            moe_nvfp4_l2_stream_override(1);
+            const std::string lbl = "l2s_gemv_stream_R" + std::to_string(R);
+            l2s_ok &= f.verify_case(lbl.c_str(), R, ids, true, 7.0f, /*check_graph=*/true, rr, st);
+
+            // Capture STREAM_W=true output
+            std::vector<uint32_t> bits_stream(elems), bits_nostream(elems);
+            CK(cudaMemcpy(bits_stream.data(), f.d_out, elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+            // Compare 0-ULP bitwise exact against STREAM_W=false on the exact same inputs!
+            CK(cudaMemsetAsync(f.d_out, 0xCC, elems * sizeof(float), st));
+            CK(cudaMemsetAsync(f.d_h_buf, 0xCC, static_cast<size_t>(rr) * 512u * sizeof(float), st));
+            const MoeNvfp4Sm120Args a = f.make_args(R, true, 7.0f);
+            bool ref_ok = false;
+            if (R <= 5) {
+                moe_nvfp4_l2_stream_override(0);
+                ref_ok = moe_nvfp4_sm120_run(a, st);
+            } else {
+                ref_ok = moe_nvfp4_sm120_run_gemv_nostream_for_test(a, st);
+            }
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(bits_nostream.data(), f.d_out, elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            const bool exact = ref_ok && (bits_stream == bits_nostream);
+            if (!exact) {
+                std::fprintf(stderr, "  [L2S ] FAIL GEMV STREAM_W=true vs false mismatch at R=%d (ref_ok=%d)\n",
+                             R, (int) ref_ok);
+                l2s_ok = false;
+            }
+        }
+
+        // Verify router_logits != nullptr fails closed cleanly at R = 6, 7, 8 when L2-stream raises tc_min to 9!
+        {
+            moe_nvfp4_l2_stream_override(1);
+            float *d_rl = nullptr, *d_wts = nullptr;
+            CK(cudaMalloc(&d_rl, 16u * 256u * sizeof(float)));
+            CK(cudaMalloc(&d_wts, 16u * 8u * sizeof(float)));
+            CK(cudaMemset(d_rl, 0, 16u * 256u * sizeof(float)));
+            for (int R : {6, 7, 8}) {
+                MoeNvfp4Sm120Args fa = f.make_args(R, true, 7.0f);
+                fa.router_logits = d_rl;
+                fa.route_ids = f.d_ids;
+                fa.wts = d_wts;
+                if (moe_nvfp4_sm120_run(fa, st) || cudaPeekAtLastError() != cudaSuccess) {
+                    std::fprintf(stderr, "  [L2S ] FAIL router_logits should fail closed at R=%d when L2-stream ON\n", R);
+                    l2s_ok = false;
+                }
+            }
+            CK(cudaFree(d_rl));
+            CK(cudaFree(d_wts));
+        }
+
+        // 7b) TC<64,16> EVICT_W=true vs EVICT_W=false at R = 9, 16, 32: 0-ULP bitwise exact + 3x CUDA Graph!
+        for (int R : {9, 16, 32}) {
+            const int rr = R * 8;
+            const size_t elems = static_cast<size_t>(rr) * 2048u;
+            auto ids = gen_zipf_routing(256, 8, R, 1.38, 12900u + static_cast<uint32_t>(R));
+
+            // EVICT_W=true accuracy + 3x CUDA Graph capture/replay check
+            moe_nvfp4_l2_stream_override(1);
+            const std::string lbl = "l2s_tc_evict_R" + std::to_string(R);
+            l2s_ok &= f.verify_case(lbl.c_str(), R, ids, true, 7.0f, /*check_graph=*/true, std::min(rr, 128), st);
+
+            std::vector<uint32_t> bits_evict(elems), bits_plain(elems);
+            CK(cudaMemcpy(bits_evict.data(), f.d_out, elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+            // EVICT_W=false on exact same inputs -> MUST match 0-ULP bitwise exact!
+            moe_nvfp4_l2_stream_override(0);
+            CK(cudaMemsetAsync(f.d_out, 0xCC, elems * sizeof(float), st));
+            CK(cudaMemsetAsync(f.d_g_buf, 0xCC, static_cast<size_t>(rr) * 2u * 512u * sizeof(float), st));
+            const bool plain_ok = moe_nvfp4_sm120_run(f.make_args(R, true, 7.0f), st);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(bits_plain.data(), f.d_out, elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            const bool exact = plain_ok && (bits_evict == bits_plain);
+            if (!exact) {
+                std::fprintf(stderr, "  [L2S ] FAIL TC<64,16> EVICT_W=true vs false mismatch at R=%d (plain_ok=%d)\n",
+                             R, (int) plain_ok);
+                l2s_ok = false;
+            }
+        }
+
+        std::printf("  [L2S ] GEMV(R=1,5,6,7,8 __ldcs) + TC<64,16>(R=9,16,32 evict_first) 0-ULP + Graph | %s\n",
+                    l2s_ok ? "PASS" : "FAIL");
+        all_ok &= l2s_ok;
+        f.destroy();
+    }
+
     moe_nvfp4_sm120_release();
+    moe_nvfp4_l2_stream_override(-1);
     moe_nvfp4_sm120_set_override(-1);
     CK(cudaStreamDestroy(st));
 

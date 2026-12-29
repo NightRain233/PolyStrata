@@ -2189,6 +2189,10 @@ bool Engine::cuda_copy_seq_batch_enabled() noexcept {
 double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     return 0.20;
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return cuda_detail::resolve_cuda_default_dcut_min_slope(cuda_detail::active_cuda_tier_defaults(),
+                                                            cuda_detail::cuda_autotune_enabled());
 #else
     return 0.16;
 #endif

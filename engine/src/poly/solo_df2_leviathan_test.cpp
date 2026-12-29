@@ -3,10 +3,18 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
+using strata::poly::leviathan_dcut_enabled;
+using strata::poly::leviathan_dcut_explicit_env_enabled;
+using strata::poly::leviathan_dcut_reset_env_cache_for_test;
 using strata::poly::parse_leviathan_dcut_env;
+using strata::poly::parse_leviathan_dcut_env_tri;
+using strata::poly::resolve_leviathan_dcut_env;
 using strata::poly::run_solo_df2_leviathan_verify;
+using strata::poly::should_enter_hybrid_solo_df2;
 using strata::poly::should_use_solo_dcut;
 using strata::poly::SoloDf2LeviathanResult;
 
@@ -91,6 +99,246 @@ void test_should_use_solo_dcut() {
     CHECK(!should_use_solo_dcut(true, true, true, true, true));
     CHECK(!should_use_solo_dcut(false, false, true, true, true));
     CHECK(!should_use_solo_dcut(true, false, true, false, true));
+}
+
+void test_should_enter_hybrid_solo_df2() {
+    // Compile-time constant evaluation checks.
+    static_assert(!should_enter_hybrid_solo_df2(false, false, 1, 1));
+    static_assert(should_enter_hybrid_solo_df2(false, false, 2, 1));
+    static_assert(!should_enter_hybrid_solo_df2(false, true, 10, 5));
+    static_assert(!should_enter_hybrid_solo_df2(false, true, 32, 1));
+    static_assert(should_enter_hybrid_solo_df2(false, true, 32, 2));
+    static_assert(should_enter_hybrid_solo_df2(true, true, 2, 1));
+    static_assert(!should_enter_hybrid_solo_df2(true, true, 1, 10));
+
+    // 1. rem_tokens < 2 always blocks entry (even if already_in_solo_df2 or !was_multi_slot).
+    for (int64_t rem : {-5, -1, 0, 1}) {
+        CHECK(!should_enter_hybrid_solo_df2(false, false, rem, 0));
+        CHECK(!should_enter_hybrid_solo_df2(false, false, rem, 10));
+        CHECK(!should_enter_hybrid_solo_df2(true, false, rem, 10));
+        CHECK(!should_enter_hybrid_solo_df2(true, true, rem, 10));
+        CHECK(!should_enter_hybrid_solo_df2(false, true, rem, 10, 0, 0));
+    }
+
+    // 2. True solo start (!was_multi_slot): enters immediately when rem_tokens >= 2 (zero latency penalty).
+    CHECK(should_enter_hybrid_solo_df2(false, false, 2, 0));
+    CHECK(should_enter_hybrid_solo_df2(false, false, 2, 1));
+    CHECK(should_enter_hybrid_solo_df2(false, false, 10, 1));
+    CHECK(should_enter_hybrid_solo_df2(false, false, 128, 1));
+
+    // 3. Already in solo_df2 for this slot: keeps decoding while rem_tokens >= 2 regardless of tail/streak.
+    CHECK(should_enter_hybrid_solo_df2(true, true, 2, 0));
+    CHECK(should_enter_hybrid_solo_df2(true, true, 10, 1));
+    CHECK(should_enter_hybrid_solo_df2(true, true, 31, 1));
+    CHECK(should_enter_hybrid_solo_df2(true, false, 2, 1));
+
+    // 4. Draining after a C >= 2 wave (was_multi_slot && !already_in_solo_df2):
+    //    must satisfy BOTH rem_tokens >= min_tail_tokens (default 32) AND lone_slot_streak >= min_streak (default 2).
+    //    (a) Short tail (e.g., 8x64k final 10 tokens): stays in --batch-mtp even for large streak.
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 10, 1));
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 10, 2));
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 10, 10));
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 31, 2));
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 31, 100));
+    //    (b) Long tail but streak < 2 (first lone step after wave): waits 1 step for hysteresis.
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 32, 0));
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 32, 1));
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 256, 1));
+    //    (c) Exact threshold & above: enters solo_df2 cleanly.
+    CHECK(should_enter_hybrid_solo_df2(false, true, 32, 2));
+    CHECK(should_enter_hybrid_solo_df2(false, true, 33, 2));
+    CHECK(should_enter_hybrid_solo_df2(false, true, 128, 5));
+
+    // 5. Custom min_tail_tokens and min_streak parameters.
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 63, 3, 64, 3));
+    CHECK(!should_enter_hybrid_solo_df2(false, true, 64, 2, 64, 3));
+    CHECK(should_enter_hybrid_solo_df2(false, true, 64, 3, 64, 3));
+
+    // 6. Multi-step wave drain state-machine simulation:
+    //    8x64k wave -> 7 slots finish -> last slot has 100 tokens -> step 1 skips (streak=1),
+    //    step 2 enters (streak=2, rem=98>=32), subsequent steps stay in solo_df2 even when rem drops < 32.
+    {
+        bool in_solo = false;
+        const bool saw_multi = true;
+        int streak = 0;
+        int64_t rem = 100;
+        // Step 1 alone: streak=1 -> stay on batch-mtp.
+        ++streak;
+        CHECK(!should_enter_hybrid_solo_df2(in_solo, saw_multi, rem, streak));
+        rem -= 2;
+        // Step 2 alone: streak=2, rem=98 -> enter solo_df2!
+        ++streak;
+        CHECK(should_enter_hybrid_solo_df2(in_solo, saw_multi, rem, streak));
+        in_solo = true;
+        // Later when rem drops to 10: still stays in solo_df2!
+        rem = 10;
+        CHECK(should_enter_hybrid_solo_df2(in_solo, saw_multi, rem, streak));
+        // When rem drops to 1: exits solo_df2!
+        rem = 1;
+        CHECK(!should_enter_hybrid_solo_df2(in_solo, saw_multi, rem, streak));
+    }
+}
+
+void test_leviathan_dcut_autotune_rollback() {
+    // Pure tri-state & resolver checks.
+    CHECK(parse_leviathan_dcut_env_tri(nullptr) == -1);
+    CHECK(parse_leviathan_dcut_env_tri("") == -1);
+    CHECK(parse_leviathan_dcut_env_tri(" \t\n ") == -1);
+    CHECK(parse_leviathan_dcut_env_tri("0") == 0);
+    CHECK(parse_leviathan_dcut_env_tri("off") == 0);
+    CHECK(parse_leviathan_dcut_env_tri("1") == 1);
+    CHECK(parse_leviathan_dcut_env_tri(" Yes ") == 1);
+
+    CHECK(!resolve_leviathan_dcut_env(nullptr, true));
+    CHECK(!resolve_leviathan_dcut_env("0", true));
+    CHECK(resolve_leviathan_dcut_env("1", true));
+    CHECK(resolve_leviathan_dcut_env("true", true));
+    CHECK(!resolve_leviathan_dcut_env("1", false));
+    CHECK(!resolve_leviathan_dcut_env("true", false));
+    CHECK(!resolve_leviathan_dcut_env("YES", false));
+    // Tier-default tri-state precedence: unset/whitespace defers to tier_default; explicit 0/1 overrides;
+    // STRATA_CUDA_AUTOTUNE=0 overrides everything.
+    CHECK(resolve_leviathan_dcut_env(nullptr, true, /*tier_default=*/true));
+    CHECK(resolve_leviathan_dcut_env("   ", true, /*tier_default=*/true));
+    CHECK(!resolve_leviathan_dcut_env("0", true, /*tier_default=*/true));
+    CHECK(!resolve_leviathan_dcut_env("off", true, /*tier_default=*/true));
+    CHECK(!resolve_leviathan_dcut_env(nullptr, false, /*tier_default=*/true));
+    CHECK(!resolve_leviathan_dcut_env("1", false, /*tier_default=*/true));
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    using namespace strata::poly::cuda_detail;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    const char* const kEnv = "STRATA_POLY_LEVIATHAN_DCUT";
+    const char* prev_raw = std::getenv(kEnv);
+    const bool had_prev = (prev_raw != nullptr);
+    const std::string prev_val = had_prev ? std::string(prev_raw) : std::string();
+    auto set_var = [](const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+
+    // Baseline tier: default OFF when unset and autotune=1.
+    reset_active_cuda_tier_defaults();
+    set_cuda_autotune_override_for_test(1);
+    set_var(kEnv, nullptr);
+    leviathan_dcut_reset_env_cache_for_test();
+    CHECK(!leviathan_dcut_enabled());
+
+    // Opt-in ON when STRATA_POLY_LEVIATHAN_DCUT=1 and autotune=1.
+    set_var(kEnv, "1");
+    leviathan_dcut_reset_env_cache_for_test();
+    CHECK(leviathan_dcut_enabled());
+
+    // Atomic rollback: STRATA_CUDA_AUTOTUNE=0 disables even cached STRATA_POLY_LEVIATHAN_DCUT=1.
+    set_cuda_autotune_override_for_test(0);
+    CHECK(!leviathan_dcut_enabled());
+
+    // Restoring autotune=1 restores cached opt-in value.
+    set_cuda_autotune_override_for_test(1);
+    CHECK(leviathan_dcut_enabled());
+
+    // Topology-pinned tier defaults (explicit synthetic CudaHwTopo fixtures, independent of build host GPU):
+    CudaHwTopo t96{};
+    t96.sm_major = 12;
+    t96.sm_minor = 0;
+    t96.sm_count = 188;
+    t96.total_vram_bytes = 96 * kGiB;
+    t96.host_ram_bytes = 128 * kGiB;
+
+    CudaHwTopo t89{};
+    t89.sm_major = 8;
+    t89.sm_minor = 9;
+    t89.sm_count = 128;
+    t89.total_vram_bytes = 24 * kGiB;
+    t89.host_ram_bytes = 64 * kGiB;
+
+    CudaHwTopo tw8{};
+    tw8.sm_major = 12;
+    tw8.sm_minor = 0;
+    tw8.sm_count = 26;
+    tw8.total_vram_bytes = 8 * kGiB;
+    tw8.host_ram_bytes = 32 * kGiB;
+    tw8.is_windows = true;
+    tw8.is_wddm = true;
+
+    CudaHwTopo tgb10{};
+    tgb10.sm_major = 12;
+    tgb10.sm_minor = 1;
+    tgb10.sm_count = 48;
+    tgb10.total_vram_bytes = 128 * kGiB;
+    tgb10.host_ram_bytes = 128 * kGiB;
+
+    CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.free_vram_bytes = 20 * kGiB;
+    CudaTierContext ctx_part{};
+    ctx_part.all_cached = false;
+
+    // 1) sm120-96g-linux: solo leviathan_dcut_enabled() defaults ON when unset + autotune=1,
+    //    while C>=2 batch guard leviathan_dcut_explicit_env_enabled() stays OFF unless explicitly opted in!
+    set_active_cuda_tier_defaults(cuda_tier_defaults(t96, ctx_res, true));
+    set_var(kEnv, nullptr);
+    leviathan_dcut_reset_env_cache_for_test();
+    CHECK(leviathan_dcut_enabled());
+    CHECK(!leviathan_dcut_explicit_env_enabled());
+    CHECK(resolve_cuda_default_dcut_min_slope(active_cuda_tier_defaults(), true) == 0.02);
+    CHECK(resolve_cuda_default_dcut_min_slope(active_cuda_tier_defaults(), false) == 0.16);
+
+    // Explicit =1 enables both solo and C>=2 explicit-env helper; AUTOTUNE=0 rolls back both atomically.
+    set_var(kEnv, "1");
+    leviathan_dcut_reset_env_cache_for_test();
+    CHECK(leviathan_dcut_enabled());
+    CHECK(leviathan_dcut_explicit_env_enabled());
+    set_cuda_autotune_override_for_test(0);
+    CHECK(!leviathan_dcut_enabled());
+    CHECK(!leviathan_dcut_explicit_env_enabled());
+    set_cuda_autotune_override_for_test(1);
+
+    set_var(kEnv, "0");
+    leviathan_dcut_reset_env_cache_for_test();
+    CHECK(!leviathan_dcut_enabled());
+    CHECK(!leviathan_dcut_explicit_env_enabled());
+
+    set_var(kEnv, nullptr);
+    leviathan_dcut_reset_env_cache_for_test();
+    CHECK(leviathan_dcut_enabled());
+    CHECK(!leviathan_dcut_explicit_env_enabled());
+    set_cuda_autotune_override_for_test(0);
+    CHECK(!leviathan_dcut_enabled());
+    CHECK(!leviathan_dcut_explicit_env_enabled());
+    set_cuda_autotune_override_for_test(1);
+
+    // 2) Non-96g tiers (sm89-24g, sm120-8g-wddm, sm121-gb10): default OFF when unset, slope stays 0.16.
+    const CudaTierDefaults others[] = {
+        cuda_tier_defaults(t89, ctx_res, true),
+        cuda_tier_defaults(tw8, ctx_part, true),
+        cuda_tier_defaults(tgb10, ctx_res, true),
+    };
+    for (const auto& d : others) {
+        set_active_cuda_tier_defaults(d);
+        set_var(kEnv, nullptr);
+        leviathan_dcut_reset_env_cache_for_test();
+        CHECK(!leviathan_dcut_enabled());
+        CHECK(!leviathan_dcut_explicit_env_enabled());
+        CHECK(resolve_cuda_default_dcut_min_slope(active_cuda_tier_defaults(), true) == 0.16);
+        set_var(kEnv, "1");
+        leviathan_dcut_reset_env_cache_for_test();
+        CHECK(leviathan_dcut_enabled());
+        CHECK(leviathan_dcut_explicit_env_enabled());
+    }
+
+    // Restore process env, active defaults & autotune override.
+    reset_active_cuda_tier_defaults();
+    if (had_prev) set_var(kEnv, prev_val.c_str());
+    else set_var(kEnv, nullptr);
+    leviathan_dcut_reset_env_cache_for_test();
+    set_cuda_autotune_override_for_test(-1);
+#endif
 }
 
 struct MockStep {
@@ -532,6 +780,8 @@ void test_verify_case7_reject_hits_eos() {
 int main() {
     test_parse_leviathan_dcut_env();
     test_should_use_solo_dcut();
+    test_should_enter_hybrid_solo_df2();
+    test_leviathan_dcut_autotune_rollback();
     test_verify_case1_reject_at_0();
     test_verify_case2_accept_0_reject_1();
     test_verify_case3_accept_all_plus_bonus();

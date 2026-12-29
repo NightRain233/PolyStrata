@@ -29,7 +29,7 @@ __device__ __forceinline__ void poly_pdl_wait() {
 
 __device__ __forceinline__ void poly_pdl_trigger() {
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;" :::);
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 

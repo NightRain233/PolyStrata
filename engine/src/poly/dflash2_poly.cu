@@ -596,8 +596,8 @@ __device__ __forceinline__ void k4_scale_min(int j, const uint8_t* q, uint8_t& d
 // Gathers `n` token rows from device `tok_embd` (GGUF type) into float32 `out[n][n_embd]`.
 __global__ void embed_gather_kernel(const uint8_t* __restrict__ tok_embd, uint32_t tok_type, int64_t n_vocab,
                                     const int32_t* tokens, int n_embd, float* out) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int r = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd) return;
@@ -696,20 +696,20 @@ __global__ void host_embed_fill_kernel(const float* anchor_emb, const float* __r
                                        float* out, int n_embd, int rows) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const float mv = (i < n_embd) ? mask_emb[i] : 0.0f;
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     if (i >= n_embd) return;
     out[i] = anchor_emb[i];
     for (int r = 1; r < rows; ++r) out[(size_t) r * n_embd + i] = mv;
 }
 
-__global__ void host_embed_fill_slots_kernel(const float* __restrict__ anchor_embs, const float* __restrict__ mask_emb,
-                                             float* __restrict__ out, int n_embd, int block_size, int n_slots) {
+__global__ void host_embed_fill_slots_kernel(const float* anchor_embs, const float* __restrict__ mask_emb,
+                                             float* out, int n_embd, int block_size, int n_slots) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int s = blockIdx.y;
     const float mv = (i < n_embd) ? mask_emb[i] : 0.0f;
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     if (i >= n_embd || s >= n_slots) return;
     const float av = anchor_embs[(size_t) s * n_embd + i];
     float* dst = out + (size_t) s * (size_t) block_size * (size_t) n_embd;
@@ -717,10 +717,10 @@ __global__ void host_embed_fill_slots_kernel(const float* __restrict__ anchor_em
     for (int r = 1; r < block_size; ++r) dst[(size_t) r * n_embd + i] = mv;
 }
 
-__global__ void gather_slot_rows_kernel(const float* __restrict__ fn, int slot_stride, int row0, int m, int N,
-                                        float* __restrict__ out) {
-    poly_pdl_trigger();
+__global__ void gather_slot_rows_kernel(const float* fn, int slot_stride, int row0, int m, int N,
+                                        float* out) {
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int dst_r = (int) blockIdx.x;
     const int s = dst_r / m;
     const int k = dst_r - s * m;
@@ -730,8 +730,8 @@ __global__ void gather_slot_rows_kernel(const float* __restrict__ fn, int slot_s
 }
 
 __global__ void copy_i32_kernel(int32_t* dst, const int32_t* src, int n) {
-    poly_pdl_trigger();
     for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = src[i];
+    poly_pdl_trigger();
 }
 
 __global__ void iota_pos_kernel(int32_t* __restrict__ pos, int32_t pos0, int rows) {
@@ -772,8 +772,8 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
 }
 
 __global__ void quant_rows_kernel(const float* x, int K, int8_t* xq, float* xd) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= K) return;
     quant_block(x[(size_t) col * K + blk * 32 + lane], blk, col, K, xq, xd);
@@ -781,8 +781,8 @@ __global__ void quant_rows_kernel(const float* x, int K, int8_t* xq, float* xd) 
 
 __global__ void rms_quant_kernel(const float* h, const float* __restrict__ gamma, float* xn, int N, float eps,
                                  int8_t* xq, float* xd) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ float red[8];
     float ss = 0.0f;
@@ -812,8 +812,8 @@ __global__ void conv_quant_kernel(const float* x, const float* dyn, int dyn_stri
     const int local_b = (block_len > 0) ? (b % block_len) : b;
     const float b0 = base[c];
     const float b1 = base[H + c];
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     float acc = 0.0f;
     {
         const float k0 = b0 + dyn[(size_t) b * dyn_stride + c / group];
@@ -835,8 +835,8 @@ __global__ void __launch_bounds__(256) conv_rms_quant_kernel(const float* x, con
                                                              const float* __restrict__ gamma, float* xn, int H,
                                                              int group, float eps, int8_t* xq, float* xd,
                                                              int block_len = 0) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int local_b = (block_len > 0) ? (b % block_len) : b;
     const int groups = H / group, nb = H / 32;
@@ -885,8 +885,8 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x, co
                                                               const float* __restrict__ gamma, float* xn, int H,
                                                               int group, float eps, int8_t* xq, float* xd,
                                                               int block_len = 0) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int local_b = (block_len > 0) ? (b % block_len) : b;
     const int groups = H / group, nb = H / 32;
@@ -931,8 +931,8 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x, co
 #endif
 
 __global__ void swiglu_quant_kernel(const float* gate, const float* up, int I, float* out, int8_t* xq, float* xd) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= I) return;
     const size_t i = (size_t) b * I + blk * 32 + lane;
@@ -951,8 +951,8 @@ __global__ void rope_table_inv_kernel(const int32_t* pos, int rows, const double
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
     const double inv = inv_tab[i];
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     double ang = (double) pos[r] * inv;
     const double two_pi = 6.283185307179586476925286766559;
     ang -= two_pi * rint(ang / two_pi);   // [-pi, pi]
@@ -971,8 +971,8 @@ __global__ void norm_rope_qk_kernel(const float* q, const float* k, const float*
     const float* in = isq ? q : k;
     const float gval = (isq ? gq : gk)[d];
     float* out = isq ? qo : ko;
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ float red[4];
     __shared__ float y[kHd];
     const float x = in[((size_t) r * heads + h) * kHd + d];
@@ -1008,14 +1008,14 @@ struct Df2KvSlotsDescDev {
 template <bool KV_BF16>
 __global__ void kv_ring_slots_indirect_kernel(const float* kin, const float* vin, const float* __restrict__ gk,
                                               const int32_t* pos, const float* table,
-                                              const Df2KvSlotsDescDev* __restrict__ desc,
-                                              const uint8_t* __restrict__ row_slot, int slots, int heads, float eps,
+                                              const Df2KvSlotsDescDev* desc,
+                                              const uint8_t* row_slot, int slots, int heads, float eps,
                                               const int32_t* epochs) {
+    poly_pdl_wait();
+    poly_pdl_trigger();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const int si = (int) row_slot[r];
     const float gval = gk[d];
-    poly_pdl_trigger();
-    poly_pdl_wait();
     __shared__ float red[4];
     __shared__ float y[kHd];
     const float x = kin[((size_t) r * heads + h) * kHd + d];
@@ -1052,13 +1052,13 @@ __global__ void kv_ring_slots_indirect_kernel(const float* kin, const float* vin
 template <bool KV_BF16>
 __global__ void kv_ring_slots_kernel(const float* kin, const float* vin, const float* __restrict__ gk,
                                      const int32_t* pos, const float* table, Df2KvSlotsDesc desc,
-                                     const uint8_t* __restrict__ row_slot, int slots, int heads, float eps,
+                                     const uint8_t* row_slot, int slots, int heads, float eps,
                                      const int32_t* epochs) {
+    poly_pdl_wait();
+    poly_pdl_trigger();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const int si = (int) row_slot[r];
     const float gval = gk[d];
-    poly_pdl_trigger();
-    poly_pdl_wait();
     __shared__ float red[4];
     __shared__ float y[kHd];
     const float x = kin[((size_t) r * heads + h) * kHd + d];
@@ -1095,10 +1095,10 @@ __global__ void kv_ring_slots_kernel(const float* kin, const float* vin, const f
 __global__ void kv_ring_kernel(const float* kin, const float* vin, const float* __restrict__ gk, const int32_t* pos,
                                const float* table, float* kring, float* vring, int slots, int heads, float eps,
                                int64_t* tag, const int32_t* epoch_ptr) {
+    poly_pdl_wait();
+    poly_pdl_trigger();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float gval = gk[d];
-    poly_pdl_trigger();
-    poly_pdl_wait();
     __shared__ float red[4];
     __shared__ float y[kHd];
     const float x = kin[((size_t) r * heads + h) * kHd + d];
@@ -1121,10 +1121,10 @@ __global__ void kv_ring_bf16_kernel(const float* kin, const float* vin, const fl
                                     const float* table, uint16_t* kring, uint16_t* vring, int slots, int heads,
                                     float eps, int64_t* tag, const int32_t* epoch_ptr) {
 #if POLY_DF2_TC_SM80 || defined(__HIP_PLATFORM_AMD__)
+    poly_pdl_wait();
+    poly_pdl_trigger();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float gval = gk[d];
-    poly_pdl_trigger();
-    poly_pdl_wait();
     __shared__ float red[4];
     __shared__ float y[kHd];
     const float x = kin[((size_t) r * heads + h) * kHd + d];
@@ -1153,11 +1153,11 @@ __global__ void kv_ring_bf16_kernel(const float* kin, const float* vin, const fl
 #endif
 }
 
-__global__ void save_spec_kv_bf16_kernel(const float* __restrict__ kblk, const float* __restrict__ vblk,
-                                         uint16_t* __restrict__ sk, uint16_t* __restrict__ sv, int count) {
+__global__ void save_spec_kv_bf16_kernel(const float* kblk, const float* vblk,
+                                         uint16_t* sk, uint16_t* sv, int count) {
 #if POLY_DF2_TC_SM80 || defined(__HIP_PLATFORM_AMD__)
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
 #if POLY_DF2_TC_SM80
@@ -1173,10 +1173,10 @@ __global__ void save_spec_kv_bf16_kernel(const float* __restrict__ kblk, const f
 #endif
 }
 
-__global__ void save_spec_kv_f32_kernel(const float* __restrict__ kblk, const float* __restrict__ vblk,
-                                        float* __restrict__ sk, float* __restrict__ sv, int count) {
-    poly_pdl_trigger();
+__global__ void save_spec_kv_f32_kernel(const float* kblk, const float* vblk,
+                                        float* sk, float* sv, int count) {
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         sk[i] = kblk[i];
@@ -1200,8 +1200,8 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
     const int32_t* anchor_pos, int ring_slots, int window, int n_heads, int n_kv, int q_tiles, int n_blk, int is_causal,
     float* part, const int64_t* tag, const int32_t* epoch_ptr,
     const float* spec_k = nullptr, const float* spec_v = nullptr, int n_spec = 0) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ __align__(16) float Qs[32 * AS_F32];
     __shared__ __align__(16) float Ks[32 * AS_F32];
     __shared__ __align__(16) float Ps[32 * PS_F32];
@@ -1891,8 +1891,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     float* part, const int64_t* tag, const int32_t* epoch_ptr,
     const uint16_t* spec_k = nullptr, const uint16_t* spec_v = nullptr, int n_spec = 0) {
 #if POLY_DF2_TC_SM80
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ __align__(16) uint16_t Qs[32 * AS16];
     __shared__ __align__(16) union {
         uint16_t K[32 * AS16];
@@ -2158,14 +2158,14 @@ static int compute_cuda_batch_attn_chunks(int n_items, int n_tiles, int max_keys
 // (reads per-item ring pointers from device memory `desc` so CUDA Graphs stay slot-independent).
 template <bool KV_BF16>
 __global__ void __launch_bounds__(128) attn_part_tc_batch_kernel(
-    const float* __restrict__ q_all, const Df2AttnSlotsDescDev* __restrict__ desc,
-    const float* __restrict__ kblk_all, const float* __restrict__ vblk_all,
-    const int32_t* __restrict__ anchor_pos_all, int ring_slots, int window,
+    const float* q_all, const Df2AttnSlotsDescDev* desc,
+    const float* kblk_all, const float* vblk_all,
+    const int32_t* anchor_pos_all, int ring_slots, int window,
     int n_heads, int n_kv, int q_tiles, int n_blk, int is_causal, int chunk_tokens,
-    float* __restrict__ part_all, size_t part_stride, const int32_t* __restrict__ epoch_all) {
+    float* part_all, size_t part_stride, const int32_t* epoch_all) {
 #if POLY_DF2_TC_SM80
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ __align__(16) uint16_t Qs[32 * AS16];
     __shared__ __align__(16) union {
         uint16_t K[32 * AS16];
@@ -2406,8 +2406,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_batch_kernel(
 __global__ void attn_merge_kernel(const float* part, const int32_t* anchor_pos, int window, int n_heads, int n_kv,
                                   int q_tiles, int n_blk, float* ao_out, int8_t* xq, float* xd,
                                   int chunk_tokens = kAttnChunk, int max_chunks = kMaxAttnChunks) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int a = blockIdx.x;
     const int tile_idx = a >> 5, qi = a & 31, d = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
@@ -2444,8 +2444,8 @@ __global__ void attn_merge_kernel(const float* part, const int32_t* anchor_pos, 
 __global__ void attn_merge_batch_kernel(const float* part_all, size_t part_stride, const int32_t* anchor_pos_all,
                                         int window, int n_heads, int n_kv, int q_tiles, int n_blk, int chunk_tokens,
                                         int max_chunks, float* ao_all, int8_t* xq_all, float* xd_all) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     const int a = blockIdx.x, item = blockIdx.z;
     const int tile_idx = a >> 5, qi = a & 31, d = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
@@ -2557,8 +2557,8 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_rows_kernel(Df2Segs segs, co
             dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
         }
         if (st == 0) {
-            poly_pdl_trigger();
             poly_pdl_wait();
+            poly_pdl_trigger();
         }
         float xs[8];
 #pragma unroll
@@ -2611,8 +2611,8 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
             dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
         }
         if (st == 0) {
-            poly_pdl_trigger();
             poly_pdl_wait();
+            poly_pdl_trigger();
         }
         float xs[8];
 #pragma unroll
@@ -2666,18 +2666,18 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
     const int n_in_i4 = n_in >> 4;
     const int4* xq4 = reinterpret_cast<const int4*>(xq);
 
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
 
     for (int st = 0; st < steps; ++st) {
         const int tot_i4 = ncols * 32;
         for (int i = tid; i < tot_i4; i += 128) {
             const int c = i >> 5, k4 = i & 31;
-            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = df2_ldg(xq4 + (size_t) c * n_in_i4 + st * 32 + k4);
+            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
         }
         if (tid < ncols * 16) {
             const int c = tid >> 4, bi = tid & 15;
-            s_xd[c][bi] = df2_ldg(xd + (size_t) c * nb + st * 16 + bi);
+            s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
         }
         __syncthreads();
 #pragma unroll
@@ -2776,18 +2776,18 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
 
     const int tot_i4 = nc * 8;
     const int tot_d = nc * 4;
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     for (int st = 0; st < steps; ++st) {
         for (int s = 0; s < 4; ++s) {
             for (int i = tid; i < tot_i4; i += 128) {
                 const int c = i >> 3, k4 = i & 7;
                 *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) =
-                    df2_ldg(xq4 + (size_t) (c_base + c) * n_in_i4 + st * 32 + s * 8 + k4);
+                    xq4[(size_t) (c_base + c) * n_in_i4 + st * 32 + s * 8 + k4];
             }
             for (int i = tid; i < tot_d; i += 128) {
                 const int c = i >> 2, bi4 = i & 3;
-                s_xd[c][bi4] = df2_ldg(xd + (size_t) (c_base + c) * nb + st * 16 + s * 4 + bi4);
+                s_xd[c][bi4] = xd[(size_t) (c_base + c) * nb + st * 16 + s * 4 + bi4];
             }
             __syncthreads();
 
@@ -3257,8 +3257,8 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_bf16_f32_kernel(Df2Segs segs,
         for (int r = 0; r < R; ++r)
             wraw[r] = df2_ldg(reinterpret_cast<const uint4*>(wbase + (size_t) r * n_in + k8 * 8));
         if (k8 == lane) {
-            poly_pdl_trigger();
             poly_pdl_wait();
+            poly_pdl_trigger();
         }
         for (int c = 0; c < ncols; ++c) {
             const float4 xa = *reinterpret_cast<const float4*>(x + (size_t) c * n_in + k8 * 8);
@@ -3292,8 +3292,8 @@ __device__ __forceinline__ bool better_cand(float va, int ia, float vb, int ib) 
 // Per-thread local top-16 streaming over a contiguous slice [c0, c1) — supports arbitrary n <= 64 * 8192 without
 // overflowing shared memory (uses only 17 KB smem total, zero second pass over logits!).
 __global__ void __launch_bounds__(256) topk_part_kernel(const float* logits, int n, float* cval, int32_t* cidx) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ float sv[256][kTopK + 1];
     __shared__ int si[256][kTopK + 1];
     __shared__ float wv[8];
@@ -3372,8 +3372,8 @@ __global__ void __launch_bounds__(256) topk_part_kernel(const float* logits, int
 __global__ void __launch_bounds__(256) topk_merge_kernel(const float* cval, const int32_t* cidx,
                                                          const int32_t* __restrict__ idx_map, int n_blocks, float* val,
                                                          int32_t* tok) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ float sv[kMaxTopBlocks * kTopK];
     __shared__ int si[kMaxTopBlocks * kTopK];
     __shared__ float wv[8];
@@ -3464,8 +3464,8 @@ __global__ void __launch_bounds__(256) select_kernel(const float* hp, const floa
                                                      int64_t vocab_size, float out_mult, float softcap,
                                                      const int32_t* anchor_tok, int32_t* out_tok, float* out_prob,
                                                      const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ float vp[256];
     __shared__ float sc[kTopK];
     __shared__ int prev;
@@ -3575,8 +3575,8 @@ __global__ void __launch_bounds__(256) select_batch_kernel(
     const float* hp_all, const float* unary_all, const int32_t* tok_all, const uint16_t* __restrict__ pred_cb,
     const uint16_t* __restrict__ succ_cb, int rank, int rows, int64_t vocab_size, float out_mult, float softcap,
     const int32_t* anchor_tok_all, int32_t* out_tok_all, float* out_prob_all, int out_stride) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ float vp[256];
     __shared__ float sc[kTopK];
     __shared__ int prev;
@@ -3656,8 +3656,8 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
     const int32_t* anchor_tok, int32_t* out_tok, float* out_prob,
     const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p,
     PolyTreeSpec* out_tree, float tree_temp, float depth_decay, int max_width) {
-    poly_pdl_trigger();
     poly_pdl_wait();
+    poly_pdl_trigger();
     __shared__ float vp[256];
     __shared__ float sc[kTopK];
     __shared__ float cand_prob[8][kTopK];

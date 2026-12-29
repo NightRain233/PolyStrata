@@ -4830,6 +4830,9 @@ int serve(Session& ss) {
             decode_steps = 0;
         }
     } solo_df2;
+    bool hybrid_saw_multi = false;
+    int hybrid_lone_streak = 0;
+    bool hybrid_in_solo_df2 = false;
     struct BatchDf2Adaptive {
         enum : size_t { kBins = 14 };
         std::array<double, kBins> seen{};
@@ -4989,6 +4992,12 @@ int serve(Session& ss) {
         if (solo_df2.slot == (int) b) {
             solo_df2.prefetched = false;
             solo_df2.slot = -1;
+            hybrid_in_solo_df2 = false;
+        }
+        if (!writing()) {
+            hybrid_saw_multi = false;
+            hybrid_lone_streak = 0;
+            hybrid_in_solo_df2 = false;
         }
         if (!ss.kept.multi_gpu_enabled()) return;
         Slot& sl = slots[b];
@@ -5040,6 +5049,12 @@ int serve(Session& ss) {
         if (solo_df2.slot == (int) b) {
             solo_df2.prefetched = false;
             solo_df2.slot = -1;
+            hybrid_in_solo_df2 = false;
+        }
+        if (!writing()) {
+            hybrid_saw_multi = false;
+            hybrid_lone_streak = 0;
+            hybrid_in_solo_df2 = false;
         }
         if (seq >= 0) {
             if (ss.kept.multi_gpu_enabled()) ss.kept.drop_gpu_seq(seq);
@@ -5129,6 +5144,17 @@ int serve(Session& ss) {
                 feed.push_back(slots[b].next);
                 which.push_back(b);
             }
+        if (which.empty()) {
+            hybrid_saw_multi = false;
+            hybrid_lone_streak = 0;
+            hybrid_in_solo_df2 = false;
+        } else if (which.size() >= 2) {
+            hybrid_saw_multi = true;
+            hybrid_lone_streak = 0;
+            hybrid_in_solo_df2 = false;
+        } else {
+            ++hybrid_lone_streak;
+        }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
         // every slot greedy with no penalty, logit_bias, or active soft/hard think budget: the card picks,
@@ -5150,11 +5176,23 @@ int serve(Session& ss) {
             engine.max_window() > 1 && !lines.has_waiting()) {
             const size_t b = which[0];
             Slot& sl = slots[b];
-            sl.df2_draft_n = 0;
             const int seq = slot_seq(b);
             const int most = std::min(engine.max_window(), (int) strata::spec::DraftPolicy::kMaxT);
-            if (!sl.stop && (sl.max_new - sl.produced) >= 2 &&
+            const bool apply_hybrid_hysteresis =
+#if defined(STRATA_GPU_METAL)
+                false;
+#else
+                engine.hybrid_df2_active() && !engine.batch_df2_active() && !engine.supports_batch_df2();
+#endif
+            const bool hybrid_enter_ok =
+                !apply_hybrid_hysteresis ||
+                strata::poly::should_enter_hybrid_solo_df2(hybrid_in_solo_df2 && solo_df2.slot == (int) b,
+                                                           hybrid_saw_multi, sl.max_new - sl.produced,
+                                                           hybrid_lone_streak);
+            sl.df2_draft_n = 0;
+            if (!sl.stop && hybrid_enter_ok && (sl.max_new - sl.produced) >= 2 &&
                 (long long) sl.held.size() + most + 1 <= engine.max_context()) {
+                hybrid_in_solo_df2 = true;
                 // The remaining slot now decodes outside the batch step.
                 flush_batch_decode_window(true);
                 if (solo_df2.slot != (int) b) {
@@ -5851,6 +5889,7 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+        hybrid_in_solo_df2 = false;
         engine.clear_fused_draft();
         flush_solo_df2_decode_window(true);
         if (trace_step && !bdec_open) {
@@ -7233,7 +7272,7 @@ int serve(Session& ss) {
 
                 const auto& bctx_post = strata::poly::batch_dflash2_draw_context();
                 const bool batch_lev_stoch_active = !use_trees && bctx_post.active && bctx_post.valid;
-                batch_lev_causal_budget = batch_lev_stoch_active && !strata::poly::leviathan_dcut_enabled();
+                batch_lev_causal_budget = batch_lev_stoch_active && !strata::poly::leviathan_dcut_explicit_env_enabled();
 
                 bool have_adapt_plan = false;
                 int adapt_plan_total_rows = 0;
@@ -8574,6 +8613,9 @@ int serve(Session& ss) {
     for (;;) {
         std::string line;
         if (!writing()) {
+            hybrid_saw_multi = false;
+            hybrid_lone_streak = 0;
+            hybrid_in_solo_df2 = false;
             fair_step_due = false;
             if (!lines.pop_for(line, 250.0)) {
                 reclaim_stale_bcok_slots();
