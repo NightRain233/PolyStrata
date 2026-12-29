@@ -89,6 +89,7 @@ struct Likeliest;
 struct ColdLutMapping;
 struct ColdLutLayer;
 struct PoolClassPlan;
+struct Df2BatchSelectorView;
 enum class LinuxNumaReason : int;
 
 /// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
@@ -1462,7 +1463,7 @@ public:
     /// contiguous tokens starting at its current position, with sum(counts) <= step_windows_max_rows().
     /// Recurrent state (GDN/PLE) is never mutated during verify; call keep_step(kept, paths) to commit accepted rows.
     void step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n,
-                      const PolyTreeSpec* trees = nullptr);
+                      const PolyTreeSpec* trees = nullptr, const PolyTreeSpec16* trees16 = nullptr);
     /// Whether the most recent step_windows() call recorded a new graph (for cost models excluding capture spikes).
     bool last_step_recorded() const noexcept { return last_step_recorded_; }
     /// Graph-recording CPU time (ms) spent inside the most recent step_windows() call (0.0 on cache hit).
@@ -1484,9 +1485,16 @@ public:
         return false;
     }
     /// True when opt-in multi-sequence mini-tree verify is enabled and supported (batch DFlash2).
+    virtual int batch_mini_tree_mode() const { return 0; }
     virtual bool supports_batch_mini_tree() const { return false; }
+    virtual bool supports_batch_tree16() const { return false; }
     virtual int batch_mini_tree_m() const { return 0; }
+    virtual int batch_tree16_m() const { return 0; }
     virtual int batch_mini_tree_width() const { return 0; }
+    virtual bool last_batch_df2_selector_view(Df2BatchSelectorView& out) const {
+        (void) out;
+        return false;
+    }
     virtual bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
                                         int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                                         PolyTreeSpec* trees_out, int max_drafts_cap = 0) {
@@ -2501,7 +2509,13 @@ protected:
     /// Lazily allocates multi-sequence RO verify scratch on first step_windows() (0 bytes when unused).
     virtual void ensure_ro_step_verify() {}
     virtual void ensure_ro_step_mini_tree() {}
+    virtual void ensure_ro_step_batch_tree16() {}
     virtual void prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) {
+        (void) seqs;
+        (void) trees;
+        (void) n;
+    }
+    virtual void prepare_batch_tree16(const int* seqs, const PolyTreeSpec16* trees, int n) {
         (void) seqs;
         (void) trees;
         (void) n;
@@ -3864,9 +3878,12 @@ protected:
     bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
     bool ro_step_verify_ = false;       ///< the call under way is a multi-sequence RO verify step_windows()
     bool ro_step_verify_tree_ = false;  ///< step_windows() is running with non-linear mini-trees
+    bool ro_step_verify_tree16_ = false; ///< step_windows() is running with non-linear PolyTreeSpec16 trees
     bool step_win_ro_verify_ = false;   ///< pending step_windows() used ro_step_verify_ and awaits keep_step()
     bool step_win_ro_verify_tree_ = false; ///< pending step_windows() used mini-trees and awaits keep_step(kept, paths)
+    bool step_win_ro_verify_tree16_ = false; ///< pending step_windows() used PolyTreeSpec16 trees and awaits keep_step(kept, paths)
     std::vector<PolyTreeSpec> step_trees_; ///< pending mini-trees for keep_step() commit validation
+    std::vector<PolyTreeSpec16> step_trees16_; ///< pending PolyTreeSpec16 trees for keep_step() commit validation
     bool last_step_recorded_ = false;   ///< most recent step_windows() recorded a new graph
     double last_step_record_ms_ = 0.0;  ///< graph-recording CPU ms spent inside most recent step_windows()
     double last_record_call_ms_ = 0.0;  ///< CPU ms spent inside the latest record() / record_step() instantiation

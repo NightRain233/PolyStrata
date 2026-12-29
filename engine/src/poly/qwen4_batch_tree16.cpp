@@ -1,0 +1,607 @@
+// src/poly/qwen4_batch_tree16.cpp - Qwen4 multi-sequence mini-tree (B<=8) and adaptive
+// PolyTreeSpec16 residual Tree-Leviathan (C=4, n<=16, R<=64) setup, staging, and dispatch.
+#include "qwen4.hpp"
+#include "poly_env.hpp"
+#include "qsa_tree_shared_pfx.hpp"
+#include "qwen4_kernels.hpp"
+#include "runtime.hpp"
+#include "tree_leviathan.hpp"
+
+#if defined(STRATA_GPU_METAL)
+#include "gdn_step_adjoint.hpp"
+#include "strata/gpu/runtime.hpp"
+#include "../../metal/src/poly/batch_tree16_a10.hpp"
+#include "../../metal/src/poly/dense_a10.hpp"
+#include "../../metal/src/poly/gdn_a10.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+namespace strata::poly {
+
+#if defined(STRATA_GPU_METAL)
+
+bool Qwen4::batch_mini_tree_enabled() noexcept {
+    return metal_batch_mini_tree_mode() == 1;
+}
+
+int Qwen4::batch_mini_tree_m_env() noexcept {
+    static const int env_val = []() noexcept {
+        if (const char* v = env::env_str("STRATA_POLY_BATCH_MINI_TREE_M"); v && *v) {
+            return std::clamp((int) std::strtol(v, nullptr, 10), 4, 6);
+        }
+        return -1;
+    }();
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_tier_defaults_now().batch_mini_tree_m;
+}
+
+int Qwen4::batch_tree16_m_env() noexcept {
+    static const int env_val = []() noexcept {
+        return parse_batch_tree16_m_override(env::env_str("STRATA_POLY_BATCH_MINI_TREE_M"));
+    }();
+    return env_val;
+}
+
+int Qwen4::batch_mini_tree_width_env() noexcept {
+    static const int val = []() noexcept {
+        if (const char* v = env::env_str("STRATA_POLY_BATCH_MINI_TREE_WIDTH"); v && *v) {
+            return std::clamp((int) std::strtol(v, nullptr, 10), 1, 2);
+        }
+        return 2;
+    }();
+    return val;
+}
+
+#endif  // STRATA_GPU_METAL
+
+int Qwen4::batch_mini_tree_mode() const {
+#if defined(STRATA_GPU_METAL)
+    return metal_batch_mini_tree_mode();
+#else
+    return 0;
+#endif
+}
+
+bool Qwen4::supports_batch_mini_tree() const {
+#if defined(STRATA_GPU_METAL)
+    if (!batch_mini_tree_enabled() || !metal_win_batch_df2_active() || !df2_) return false;
+    if (basinkv_on() || kv_ring() != 0 || nvfp4_kv() || opt_.dump || !opt_.metal_optimize) return false;
+    if (df2_->config().selector_rank != 256 || head_dim_ != 256 || s_dim_ != 128 || n_gdn_slots_ <= 0) return false;
+    if (v_heads_ <= 0 || v_heads_ > 64 || k_heads_ <= 0 || (v_heads_ % k_heads_) != 0) return false;
+    if (idx_dim_ <= 0 || idx_dim_ > 256 || (idx_dim_ % 32) != 0) return false;
+    if (opt_.kv_format != KvFmt::kFp16 && opt_.kv_format != KvFmt::kQ8_0) return false;
+    if (!qsa_sel_ids_ || !qsa_sel_count_ || qsa_sel_cap_ <= 0) return false;
+    if (has_ple_) {
+        const int ple_hlen = (ple_conv_k_ - 1) * ple_dil_;
+        if (!runs(ple_layer_) || ple_hlen < 1 || ple_hlen > 16) return false;
+    }
+    int attn_n = 0;
+    for (const CacheSlot& S : slots_) {
+        if (!runs(S.il) || S.il >= n_layer_) continue;
+        const Block& B = blocks_[(size_t) S.il];
+        if (B.gdn) {
+            if (!B.wqkv_gate.p || !B.beta_alpha.p) return false;
+            continue;
+        }
+        ++attn_n;
+        if (B.idx_block > 0 && (B.idx_block > 24 || !S.idx_raw_ring)) return false;
+    }
+    return attn_n > 0;
+#else
+    return false;
+#endif
+}
+
+bool Qwen4::supports_batch_tree16() const {
+#if defined(STRATA_GPU_METAL)
+    if (batch_mini_tree_mode() != 2 || !metal_win_batch_df2_active() || !df2_) return false;
+    if (basinkv_on() || kv_ring() != 0 || opt_.dump || !opt_.metal_optimize) return false;
+    if (df2_->config().selector_rank != 256 || head_dim_ != 256 || s_dim_ != 128 || n_gdn_slots_ <= 0) return false;
+    if (v_heads_ <= 0 || v_heads_ > 64 || k_heads_ <= 0 || (v_heads_ % k_heads_) != 0) return false;
+    if (idx_dim_ <= 0 || idx_dim_ > 256 || (idx_dim_ % 32) != 0) return false;
+    if (opt_.kv_format != KvFmt::kFp16 && opt_.kv_format != KvFmt::kQ8_0 && opt_.kv_format != KvFmt::kNvfp4)
+        return false;
+    if (nvfp4_kv() && !q4_metal_batch_nvfp4_enabled()) return false;
+    if (!qsa_sel_ids_ || !qsa_sel_count_ || qsa_sel_cap_ <= 0) return false;
+    if (has_ple_) {
+        const int ple_hlen = (ple_conv_k_ - 1) * ple_dil_;
+        if (!runs(ple_layer_) || ple_hlen < 1 || ple_hlen > 16) return false;
+    }
+    int attn_n = 0;
+    for (const CacheSlot& S : slots_) {
+        if (!runs(S.il) || S.il >= n_layer_) continue;
+        const Block& B = blocks_[(size_t) S.il];
+        if (B.gdn) {
+            if (!B.wqkv_gate.p || !B.beta_alpha.p) return false;
+            continue;
+        }
+        ++attn_n;
+        if (B.idx_block > 0 && (B.idx_block > 24 || !S.idx_raw_ring)) return false;
+    }
+    return attn_n > 0;
+#else
+    return false;
+#endif
+}
+
+int Qwen4::batch_mini_tree_m() const {
+#if defined(STRATA_GPU_METAL)
+    return batch_mini_tree_m_env();
+#else
+    return 0;
+#endif
+}
+
+int Qwen4::batch_tree16_m() const {
+#if defined(STRATA_GPU_METAL)
+    return batch_tree16_m_env();
+#else
+    return 0;
+#endif
+}
+
+int Qwen4::batch_mini_tree_width() const {
+#if defined(STRATA_GPU_METAL)
+    return batch_mini_tree_width_env();
+#else
+    return 0;
+#endif
+}
+
+bool Qwen4::last_batch_df2_selector_view(Df2BatchSelectorView& out) const {
+    out = Df2BatchSelectorView{};
+#if defined(STRATA_GPU_METAL)
+    if (!df2_) return false;
+    return df2_->last_batch_selector_view(out);
+#else
+    return false;
+#endif
+}
+
+void Qwen4::ensure_ro_step_mini_tree() {
+#if defined(STRATA_GPU_METAL)
+    if (!supports_batch_mini_tree()) return;
+    ensure_ro_step_verify();
+    const size_t n_slots = (size_t) opt_.batch + 1u;
+    if (!d_batch_trees_) {
+        d_batch_trees_ = (PolyTreeSpec*) dmalloc(n_slots * sizeof(PolyTreeSpec), "batch mini-tree PolyTreeSpec table");
+    }
+    if (batch_tree_hosts_.size() < n_slots) {
+        batch_tree_hosts_.resize(n_slots);
+        for (size_t i = 0; i < n_slots; ++i) fill_linear_poly_tree(batch_tree_hosts_[i], 1);
+    }
+    if (!d_kv_at_) {
+        d_kv_at_ = (long long*) dmalloc(32u * 2u * sizeof(long long), "batch mini-tree linear KV slot table");
+        d_kv_at_cap_ = 32;
+    }
+    if (qsa_ro_kraw_ != nullptr && qsa_ro_max_rows_ < 32) {
+        throw std::logic_error("Qwen4::ensure_ro_step_mini_tree: unexpected prior smaller qsa_ro_kraw_");
+    }
+    if (!qsa_ro_kraw_ || !qsa_tree_spec_pool_) {
+        qsa_ro_max_rows_ = 32;
+        int qsa_idx = 0;
+        qsa_max_idx_block_ = 0;
+        for (CacheSlot& S : slots_) {
+            if (!runs(S.il) || S.il >= n_layer_) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (B.gdn || B.idx_block <= 0) continue;
+            S.qsa_ro_idx = qsa_idx++;
+            qsa_max_idx_block_ = std::max(qsa_max_idx_block_, B.idx_block);
+        }
+        qsa_ro_count_ = qsa_idx;
+        if (qsa_ro_count_ > 0 && idx_dim_ > 0) {
+            qsa_ro_kraw_ = (float*) dmalloc(
+                (size_t) qsa_ro_count_ * (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
+                "QSA batch mini-tree idx_kraw stash");
+            qsa_tree_spec_pool_ = (float*) dmalloc(
+                32u * (size_t) idx_dim_ * sizeof(float),
+                "QSA batch mini-tree spec pool");
+        }
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: batch mini-tree verify active (M=%d, width=%d, %d QSA layers)\n",
+                     batch_mini_tree_m(), batch_mini_tree_width(), qsa_ro_count_);
+    }
+#endif
+}
+
+void Qwen4::ensure_ro_step_batch_tree16() {
+#if defined(STRATA_GPU_METAL)
+    if (!supports_batch_tree16()) return;
+    ensure_ro_step_verify();
+    const size_t n_slots = (size_t) opt_.batch + 1u;
+    bool grew = false;
+    if (!d_batch_trees16_) {
+        d_batch_trees16_ =
+            (PolyTreeSpec16*) dmalloc(n_slots * sizeof(PolyTreeSpec16), "batch tree16 PolyTreeSpec16 table");
+    }
+    if (batch_tree16_hosts_.size() < n_slots) {
+        batch_tree16_hosts_.resize(n_slots);
+        for (size_t i = 0; i < n_slots; ++i) fill_linear_poly_tree16(&batch_tree16_hosts_[i], 1);
+    }
+    if (!d_batch_trees_) {
+        d_batch_trees_ = (PolyTreeSpec*) dmalloc(n_slots * sizeof(PolyTreeSpec), "batch tree16 PolyTreeSpec table");
+    }
+    if (batch_tree_hosts_.size() < n_slots) {
+        batch_tree_hosts_.resize(n_slots);
+        for (size_t i = 0; i < n_slots; ++i) fill_linear_poly_tree(batch_tree_hosts_[i], 1);
+    }
+    if (d_kv_at_ != nullptr && d_kv_at_cap_ < 64) {
+        sync_st("ensure_ro_step_batch_tree16 grow d_kv_at");
+        void* old_kv = d_kv_at_;
+        dfree_tracked(old_kv);
+        d_kv_at_ = nullptr;
+        d_kv_at_cap_ = 0;
+        grew = true;
+    }
+    if (!d_kv_at_) {
+        d_kv_at_ = (long long*) dmalloc(64u * 2u * sizeof(long long), "batch tree16 linear KV slot table");
+        d_kv_at_cap_ = 64;
+    }
+    if ((qsa_ro_kraw_ != nullptr || qsa_tree_spec_pool_ != nullptr) && qsa_ro_max_rows_ < 64) {
+        sync_st("ensure_ro_step_batch_tree16 grow qsa_ro");
+        if (qsa_ro_kraw_) {
+            void* old_kraw = qsa_ro_kraw_;
+            dfree_tracked(old_kraw);
+            qsa_ro_kraw_ = nullptr;
+        }
+        if (qsa_tree_spec_pool_) {
+            void* old_pool = qsa_tree_spec_pool_;
+            dfree_tracked(old_pool);
+            qsa_tree_spec_pool_ = nullptr;
+        }
+        grew = true;
+    }
+    if (!qsa_ro_kraw_ || !qsa_tree_spec_pool_) {
+        qsa_ro_max_rows_ = 64;
+        int qsa_idx = 0;
+        qsa_max_idx_block_ = 0;
+        for (CacheSlot& S : slots_) {
+            if (!runs(S.il) || S.il >= n_layer_) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (B.gdn || B.idx_block <= 0) continue;
+            S.qsa_ro_idx = qsa_idx++;
+            qsa_max_idx_block_ = std::max(qsa_max_idx_block_, B.idx_block);
+        }
+        qsa_ro_count_ = qsa_idx;
+        if (qsa_ro_count_ > 0 && idx_dim_ > 0) {
+            qsa_ro_kraw_ = (float*) dmalloc(
+                (size_t) qsa_ro_count_ * (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
+                "QSA batch tree16 idx_kraw stash");
+            qsa_tree_spec_pool_ = (float*) dmalloc(
+                (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
+                "QSA batch tree16 spec pool");
+        }
+        if (!batch_tree16_logged_) {
+            batch_tree16_logged_ = true;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: batch tree16 residual Tree-Leviathan active (max_rows=64, %d QSA layers)\n",
+                         qsa_ro_count_);
+        }
+    }
+    if (d_inner_ > 0) {
+        warm_batch_tree16_scratch(64u * (size_t) d_inner_ * sizeof(uint16_t), st_);
+    }
+    if (gdn_step_adjoint_enabled()) {
+        poly::warm_gdn_a10_seqs_tree_pipelines(gdn_state_bf16_);
+    }
+    if (grew) {
+        metal_invalidate_graphs();
+    }
+#endif
+}
+
+void Qwen4::prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) {
+#if defined(STRATA_GPU_METAL)
+    if (!d_batch_trees_ || !seqs || !trees || n <= 0)
+        throw std::logic_error("Qwen4::prepare_batch_mini_trees: buffers not initialized");
+    auto* hv = static_cast<PolyTreeSpec*>(gpu::host_view(d_batch_trees_));
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        if (s < 0 || (size_t) s >= batch_tree_hosts_.size())
+            throw std::logic_error("Qwen4::prepare_batch_mini_trees: seq out of range");
+        batch_tree_hosts_[(size_t) s] = trees[i];
+        if (hv) {
+            std::memcpy(hv + s, &trees[i], sizeof(PolyTreeSpec));
+        } else {
+            h2d(d_batch_trees_ + s, &trees[i], sizeof(PolyTreeSpec));
+        }
+    }
+#else
+    (void) seqs; (void) trees; (void) n;
+#endif
+}
+
+void Qwen4::prepare_batch_tree16(const int* seqs, const PolyTreeSpec16* trees, int n) {
+#if defined(STRATA_GPU_METAL)
+    if (!d_batch_trees16_ || !seqs || !trees || n <= 0)
+        throw std::logic_error("Qwen4::prepare_batch_tree16: buffers not initialized");
+    auto* hv = static_cast<PolyTreeSpec16*>(gpu::host_view(d_batch_trees16_));
+    auto* hv8 = d_batch_trees_ ? static_cast<PolyTreeSpec*>(gpu::host_view(d_batch_trees_)) : nullptr;
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        if (s < 0 || (size_t) s >= batch_tree16_hosts_.size())
+            throw std::logic_error("Qwen4::prepare_batch_tree16: seq out of range");
+        batch_tree16_hosts_[(size_t) s] = trees[i];
+        if (hv) {
+            std::memcpy(hv + s, &trees[i], sizeof(PolyTreeSpec16));
+        } else {
+            h2d(d_batch_trees16_ + s, &trees[i], sizeof(PolyTreeSpec16));
+        }
+        if (d_batch_trees_ && trees[i].n <= 8 && (size_t) s < batch_tree_hosts_.size()) {
+            PolyTreeSpec ts8{};
+            ts8.n = static_cast<int8_t>(trees[i].n);
+            ts8.is_linear = static_cast<int8_t>(trees[i].is_linear);
+            for (int k = 0; k < 6; ++k) ts8._pad[k] = 0;
+            for (int b = 0; b < 8; ++b) {
+                ts8.parent[b] = trees[i].parent[b];
+                ts8.depth[b] = static_cast<int8_t>(trees[i].depth[b]);
+                ts8.branch_slot[b] = trees[i].branch_slot[b];
+                ts8.mask[b] = trees[i].mask[b];
+                for (int d = 0; d < 8; ++d) ts8.anc[b][d] = static_cast<int8_t>(trees[i].anc[b][d]);
+                for (int k = 0; k < 3; ++k) {
+                    ts8.gdn_anc[b][k] = trees[i].gdn_anc[b][k];
+                    ts8.ple_anc[b][k] = trees[i].ple_anc[b][k];
+                }
+            }
+            batch_tree_hosts_[(size_t) s] = ts8;
+            if (hv8) {
+                std::memcpy(hv8 + s, &ts8, sizeof(PolyTreeSpec));
+            } else {
+                h2d(d_batch_trees_ + s, &ts8, sizeof(PolyTreeSpec));
+            }
+        }
+    }
+#else
+    (void) seqs; (void) trees; (void) n;
+#endif
+}
+
+void Qwen4::fill_batch_kv_at(const long long* kv_at_host, int total_rows) {
+#if defined(STRATA_GPU_METAL)
+    if (!d_kv_at_ || !kv_at_host || total_rows <= 0 || total_rows > d_kv_at_cap_ || total_rows > 64)
+        throw std::logic_error("Qwen4::fill_batch_kv_at: invalid buffer or row count");
+    if (auto* hv = static_cast<long long*>(gpu::host_view(d_kv_at_))) {
+        for (int r = 0; r < total_rows; ++r) {
+            hv[2 * r] = kv_at_host[r];
+            hv[2 * r + 1] = 0;
+        }
+    } else {
+        long long tmp[128]{};
+        for (int r = 0; r < total_rows; ++r) tmp[2 * r] = kv_at_host[r];
+        h2d(d_kv_at_, tmp, (size_t) total_rows * 2u * sizeof(long long));
+    }
+#else
+    (void) kv_at_host; (void) total_rows;
+#endif
+}
+
+#if defined(STRATA_GPU_METAL)
+
+void Qwen4::dispatch_ple_ro_seqs_tree16(const Block& B, int n) {
+    if (!ple_ro_in_ || !d_batch_trees16_ || n < 1 || n > gdn_ro_max_rows_ || n > 64)
+        throw std::runtime_error("Qwen4::ple tree16: missing tree16 buffers or row limit exceeded");
+    Q4PleRoSeqsTree16 segs{};
+    segs.d_trees = d_batch_trees16_;
+    for (int i = 0, m; i < n; i += m) {
+        if (segs.base.n >= Q4PleRoSeqs::kMaxSeqs)
+            throw std::logic_error("Qwen4::ple ro_step_verify_tree16: too many segments");
+        const int s = rows_of_[i].seq;
+        m = 1;
+        while (i + m < n && rows_of_[i + m].seq == s) ++m;
+        const int si = segs.base.n++;
+        segs.base.first[si] = i;
+        segs.base.rows[si] = m;
+        segs.base.hist[si] = seq_state(s, B.ple_hist);
+        segs.tree_idx[si] = s;
+    }
+    q4_ple_ro_seqs_tree16(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), segs, ple_ro_in_, r_,
+                          hc_dim_, ple_conv_k_, ple_dil_, n, st_);
+}
+
+void Qwen4::dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, const Q4GdnRoSeqs& segs,
+                                        int n, bool q_wo) {
+    if (!d_batch_trees16_ || n < 1 || n > 64)
+        throw std::runtime_error("Qwen4::gdn tree16: missing d_batch_trees16_ or row limit exceeded");
+    const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
+    int tree_ids[Q4GdnRoSeqs::kMaxSeqs]{};
+    bool branch_ok_1disp = true;
+    bool all_le8 = (d_batch_trees_ != nullptr && n < kStageRows);
+    for (int si = 0; si < segs.n; ++si) {
+        const int s = rows_of_[segs.first[si]].seq;
+        tree_ids[si] = s;
+        if (s < 0 || (size_t) s >= batch_tree16_hosts_.size()) {
+            branch_ok_1disp = false;
+            all_le8 = false;
+            continue;
+        }
+        if (batch_tree16_hosts_[(size_t) s].max_branch_slot > 2) {
+            branch_ok_1disp = false;
+        }
+        if (segs.rows[si] < 1 || segs.rows[si] > 8 || batch_tree16_hosts_[(size_t) s].n > 8) {
+            all_le8 = false;
+        }
+    }
+    if (!branch_ok_1disp) all_le8 = false;
+    if (all_le8 && gdn_step_adjoint_enabled()) {
+        const bool wo_dense_fits =
+            poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+            poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n);
+        if (gdn_step_adjoint_wo_eligible(
+                opt_.metal_optimize, n < kStageRows, q_wo, opt_.dump, B.wo.p != nullptr, B.wo.scale,
+                B.wo.n_in, B.wo.n_out, d_inner_, n_embd_, wo_dense_fits,
+                poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_))) {
+            drop_held_x();
+            if (void* wo_xh = poly::metal_gdn_a10_decode_ro_seqs_adjoint(
+                    qkv_gate_, beta_alpha_, fp(B.conv), segs,
+                    rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                    fp(B.dt), fp(B.a), fp(B.o_norm), gated_,
+                    d_batch_trees_, tree_ids,
+                    s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_)) {
+                lin_half(B.wo, gated_, ao_, n, wo_xh);
+                return;
+            }
+        }
+    }
+    if (branch_ok_1disp && !q_wo && wo_accepts_a10_half(B.wo, n) &&
+        B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_) {
+        drop_held_x();
+        if (void* wo_xh = poly::metal_batch_tree16_gdn_fused_ro_seqs(
+                qkv_gate_, beta_alpha_, fp(B.conv), segs,
+                rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                fp(B.dt), fp(B.a), fp(B.o_norm), gated_,
+                d_batch_trees16_, tree_ids,
+                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_)) {
+            lin_half(B.wo, gated_, ao_, n, wo_xh);
+            return;
+        }
+    }
+    Q4GdnRoSeqsTree16 tsegs{};
+    tsegs.base = segs;
+    tsegs.d_trees = d_batch_trees16_;
+    for (int si = 0; si < segs.n; ++si) tsegs.tree_idx[si] = tree_ids[si];
+    q4_gdn_decode_fused_ro_seqs_tree16(qkv_gate_, beta_alpha_, fp(B.conv), tsegs,
+                                       rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                                       fp(B.dt), fp(B.a), fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
+                                       s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_);
+    lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
+}
+
+void Qwen4::dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& S, bool use_qsa_sel,
+                                               const long long* at, int n) {
+    if (!qsa_ro_kraw_ || S.qsa_ro_idx < 0 || !d_batch_trees16_ || n > qsa_ro_max_rows_ || n > 64)
+        throw std::runtime_error("Qwen4::attn_rows tree16: QSA stash buffers unavailable");
+    Q4Tree16SeqsDesc tdesc{};
+    tdesc.d_trees = d_batch_trees16_;
+    tdesc.at = at;
+    const float* raw_rings[Q4Tree16SeqsDesc::kMaxSeqs]{};
+    for (int i = 0, len; i < n; i += len) {
+        if (tdesc.n_seqs >= Q4Tree16SeqsDesc::kMaxSeqs)
+            throw std::logic_error("Qwen4::attn_rows tree16: too many QSA segments");
+        const int seq = rows_of_[i].seq;
+        len = 1;
+        while (i + len < n && rows_of_[i + len].seq == seq) ++len;
+        const int si = tdesc.n_seqs++;
+        tdesc.first[si] = i;
+        tdesc.rows[si] = len;
+        tdesc.tree_idx[si] = seq;
+        raw_rings[si] = (const float*) seq_buf(seq, S.idx_raw_ring);
+    }
+    float* dst_kraw = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_;
+    q4_tree16_idx_stash_pool_seqs(idx_kraw_, fp(B.idx_k_norm), raw_rings, dst_kraw,
+                                  use_qsa_sel ? nullptr : qsa_tree_spec_pool_, tdesc,
+                                  idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
+}
+
+void Qwen4::dispatch_qsa_dense_sel_tree16(int blk_off, int n_blk, const long long* at) {
+    if (!d_batch_trees16_ || !qsa_sel_ids_ || !qsa_sel_count_ || qsa_sel_cap_ <= 0)
+        throw std::runtime_error("Qwen4::attn_rows tree16 dense: missing tree16 or selection buffers");
+    Q4Tree16SeqsDesc tdesc{};
+    tdesc.d_trees = d_batch_trees16_;
+    tdesc.at = at + 2 * blk_off;
+    for (int i = 0, len; i < n_blk; i += len) {
+        if (tdesc.n_seqs >= Q4Tree16SeqsDesc::kMaxSeqs)
+            throw std::logic_error("Qwen4::attn_rows tree16 dense: too many segments");
+        const int seq = rows_of_[blk_off + i].seq;
+        len = 1;
+        while (i + len < n_blk && rows_of_[blk_off + i + len].seq == seq) ++len;
+        if (rows_of_[blk_off + i].pos + len > qsa_sel_cap_)
+            throw std::runtime_error("Qwen4::attn_rows tree16 dense: context exceeds qsa_sel_cap_");
+        const int si = tdesc.n_seqs++;
+        tdesc.first[si] = i;
+        tdesc.rows[si] = len;
+        tdesc.tree_idx[si] = seq;
+    }
+    q4_tree16_build_dense_sel_seqs(tdesc, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, n_blk, st_);
+}
+
+void Qwen4::dispatch_qsa_sparse_score_tree16(const Block& B, int blk_off, int off, int end, bool any_pfx,
+                                             int max_blocks_all, int score_stride, size_t iq,
+                                             const void* const* pools_raw, const void* const* pfx_pools_raw,
+                                             const int32_t* pfx_blocks_row, const int32_t* kv_pfx_len,
+                                             const long long* at) {
+    if (!d_batch_trees16_ || !qsa_tree_spec_pool_)
+        throw std::runtime_error("Qwen4::attn_rows tree16 sparse: missing tree16 or spec pool buffers");
+    const int m = end - off;
+    const int g_off = blk_off + off;
+    Q4Tree16SeqsDesc sub_tdesc{};
+    sub_tdesc.d_trees = d_batch_trees16_;
+    sub_tdesc.at = at + 2 * g_off;
+    for (int i = off, len; i < end; i += len) {
+        if (sub_tdesc.n_seqs >= Q4Tree16SeqsDesc::kMaxSeqs)
+            throw std::logic_error("Qwen4::attn_rows tree16 sparse: too many segments");
+        const int seq = rows_of_[blk_off + i].seq;
+        len = 1;
+        while (i + len < end && rows_of_[blk_off + i + len].seq == seq) ++len;
+        const int si = sub_tdesc.n_seqs++;
+        sub_tdesc.first[si] = i - off;
+        sub_tdesc.rows[si] = len;
+        sub_tdesc.tree_idx[si] = seq;
+    }
+    bool shared_pfx_done = false;
+    if (qsa_tree_shared_pfx_enabled() && metal_qsa_decode_shared_pfx_enabled()) {
+        QsaA10SharedPfxScoreDesc t_desc{};
+        if (build_qsa_tree_shared_pfx_desc(
+                m, off, g_off, any_pfx, max_blocks_all, sub_tdesc,
+                pools_raw, pfx_pools_raw, pfx_blocks_row,
+                [&](int row_idx) noexcept { return rows_of_[row_idx].pos; },
+                at, t_desc)) {
+            shared_pfx_done = q4_qsa_a10_score_shared_pfx(
+                idx_q_ + (size_t) g_off * iq, t_desc, score_, score_stride,
+                max_blocks_all, idx_heads_, idx_dim_, B.idx_block,
+                idx_pool_fp16(), st_);
+        }
+    }
+    if (!shared_pfx_done) {
+        MetalParallelScope par(*this, sub_tdesc.n_seqs > 1);
+        for (int si = 0; si < sub_tdesc.n_seqs; ++si) {
+            const int loc = sub_tdesc.first[si];
+            const int g0 = g_off + loc;
+            if (!pools_raw[off + loc] && !pfx_pools_raw[off + loc])
+                throw std::runtime_error("Qwen4::attn_rows tree16 sparse: missing idx_pool");
+            QsaKv2Seg g_pfx{};
+            g_pfx.idx_pool = pfx_pools_raw[off + loc];
+            g_pfx.pfx_len = kv_pfx_len[off + loc];
+            g_pfx.pfx_blocks = pfx_blocks_row[off + loc];
+            qsa_score_pool(idx_q_ + (size_t) g0 * iq, pools_raw[off + loc],
+                           score_ + (size_t) loc * (size_t) score_stride,
+                           score_stride, max_blocks_all, B.idx_block,
+                           rows_of_[g0].pos, sub_tdesc.rows[si], at + 2 * g0,
+                           kv2seg_ptr(g_pfx), /*uniform_committed=*/true);
+        }
+    }
+    q4_tree16_qsa_score_spec_seqs(idx_q_ + (size_t) g_off * iq,
+                                  qsa_tree_spec_pool_ + (size_t) g_off * (size_t) idx_dim_,
+                                  score_, sub_tdesc, score_stride, max_blocks_all,
+                                  idx_heads_, idx_dim_, B.idx_block, m, st_);
+}
+
+void Qwen4::dispatch_qsa_remap_sel_ids_tree16(int sel_off, int blk_off, int off, int end, const long long* at) {
+    const int m = end - off;
+    const int g_off = blk_off + off;
+    Q4Tree16SeqsDesc sub_tdesc{};
+    sub_tdesc.d_trees = d_batch_trees16_;
+    sub_tdesc.at = at + 2 * g_off;
+    for (int i = off, len; i < end; i += len) {
+        if (sub_tdesc.n_seqs >= Q4Tree16SeqsDesc::kMaxSeqs)
+            throw std::logic_error("Qwen4::attn_rows tree16 remap: too many segments");
+        const int seq = rows_of_[blk_off + i].seq;
+        len = 1;
+        while (i + len < end && rows_of_[blk_off + i + len].seq == seq) ++len;
+        const int si = sub_tdesc.n_seqs++;
+        sub_tdesc.first[si] = i - off;
+        sub_tdesc.rows[si] = len;
+        sub_tdesc.tree_idx[si] = seq;
+    }
+    q4_tree16_remap_sel_ids_seqs(qsa_sel_ids_ + (size_t) sel_off * (size_t) qsa_sel_cap_,
+                                 qsa_sel_count_ + sel_off, sub_tdesc, qsa_sel_cap_, m, st_);
+}
+
+#endif  // STRATA_GPU_METAL
+
+}  // namespace strata::poly

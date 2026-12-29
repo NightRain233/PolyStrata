@@ -17019,7 +17019,9 @@ void Engine::alloc() {
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
 #if defined(STRATA_GPU_METAL)
     const int metal_multi_cap =
-        poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1));
+        poly::metal_step_r256_enabled()
+            ? 256
+            : ((poly::metal_step_r64_enabled() || batch_mini_tree_mode() == 2) ? 64 : (kStageRows - 1));
     const int metal_multi_rows = std::max(
         (opt_.batch > 0 && !opt_.draft_model.empty() && !split_ && !next_) ? std::min(rows_, metal_multi_cap) : 0,
         metal_chain_mtp_rows);
@@ -17703,9 +17705,12 @@ void Engine::reset() {
         win_tree16_verify_ = false;
         tree16_request_allowed_ = true;
         ro_step_verify_tree_ = false;
+        ro_step_verify_tree16_ = false;
         if (step_seqs_.empty()) {
             step_win_ro_verify_tree_ = false;
+            step_win_ro_verify_tree16_ = false;
             step_trees_.clear();
+            step_trees16_.clear();
         }
         burst_n_ = 0;
         burst_ro_verify_ = false;
@@ -19148,7 +19153,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (output_planar_q6_n16_ && w.p == output_.p && w.type == 14u &&
         (n < kStageRows ||
          (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
-                        (poly::metal_step_r64_enabled() && n <= 64)))) &&
+                        ((poly::metal_step_r64_enabled() || batch_mini_tree_mode() == 2) && n <= 64)))) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
         const bool fm = poly::metal_fast_math_enabled();
         for (int r0 = 0; r0 < n; r0 += 32) {
@@ -19167,11 +19172,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (output_planar_q6_n8_ && w.p == output_.p && w.type == 14u &&
         (n < kStageRows ||
          (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
-                        (poly::metal_step_r64_enabled() && n <= 64)))) &&
+                        ((poly::metal_step_r64_enabled() || batch_mini_tree_mode() == 2) && n <= 64)))) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
         const bool fm = poly::metal_fast_math_enabled();
         const int max_chunk =
-            poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : 32);
+            poly::metal_step_r256_enabled()
+                ? 256
+                : (poly::metal_step_r64_enabled() ? 64 : 32);
         for (int r0 = 0; r0 < n; r0 += max_chunk) {
             const int chunk = std::min(max_chunk, n - r0);
             float* const yr = y + (size_t) r0 * (size_t) w.n_out;
@@ -25899,10 +25906,11 @@ bool Engine::steps_windows() const {
 int Engine::step_windows_max_rows() const {
 #if defined(STRATA_GPU_METAL)
     const bool r256 = poly::metal_step_r256_enabled();
-    const bool r64 = !r256 && poly::metal_step_r64_enabled();
+    const bool r64 = !r256 && (poly::metal_step_r64_enabled() || supports_batch_tree16());
     const int stage_lim = r256 ? 256 : (r64 ? 64 : (kStageRows - 1));
     const int hard_lim = r256 ? 256 : (r64 ? 64 : 31);
-    int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
+    const int alone_lim = r64 ? std::min(rows_, 64) : step_rows_alone();
+    int lim = std::min({alone_lim, wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
     // At R >= 32, step_windows() takes the non-card moe_rows() path, so card_rows() / n_used_ only bounds R < 32.
     if (!r256 && !r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
@@ -25934,7 +25942,7 @@ int Engine::step_windows_max_rows() const {
 }
 
 void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n,
-                          const PolyTreeSpec* trees) {
+                          const PolyTreeSpec* trees, const PolyTreeSpec16* trees16) {
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
@@ -25956,7 +25964,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         bool& on;
         ~BoolGuard() { on = false; }
     } in_step{in_step_ = true}, in_step_guesses{in_step_guesses_ = false}, ro_guard{ro_step_verify_ = true},
-      ro_tree_guard{ro_step_verify_tree_ = false};
+      ro_tree_guard{ro_step_verify_tree_ = false}, ro_tree16_guard{ro_step_verify_tree16_ = false};
     struct StepLaunchGuard {
         const int*& s;
         int& n;
@@ -25971,6 +25979,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     step_launch_n_ = n;
 
     if (!steps_windows()) throw std::logic_error("step_windows: not supported in this configuration");
+    if (trees && trees16) throw std::logic_error("step_windows: cannot pass both trees and trees16");
     if (!seqs || !tokens || !counts || n < 1 || n > sequences())
         throw std::logic_error("step_windows: invalid sequence count");
     ActiveProtectScope active_protect(pipeline_root(), seqs, n);
@@ -25981,11 +25990,15 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     int R = 0;
     bool any_spec = false;
     bool any_nonlinear = false;
+    bool any_nonlinear16 = false;
+    const int max_m = trees16 ? PolyTreeSpec16::kMaxN : 8;
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
             throw std::logic_error("step_windows: no such sequence, or one twice");
         const int m = counts[i];
-        if (m < 1 || m > 8) throw std::logic_error("step_windows: per-sequence count must be 1..8");
+        if (m < 1 || m > max_m)
+            throw std::logic_error(trees16 ? "step_windows: per-sequence tree16 count must be 1..16"
+                                           : "step_windows: per-sequence count must be 1..8");
         if (m > 1) any_spec = true;
         if (trees) {
             const PolyTreeSpec& ts = trees[i];
@@ -26033,6 +26046,53 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             if (used_slots != uint8_t((1u << uint32_t(n_branch)) - 1u))
                 throw std::logic_error("step_windows: non-canonical branch_slot numbering");
             if (ts.is_linear == 0) any_nonlinear = true;
+        } else if (trees16) {
+            const PolyTreeSpec16& ts = trees16[i];
+            if (ts.n != m || ts.n < 1 || ts.n > PolyTreeSpec16::kMaxN)
+                throw std::logic_error("step_windows: invalid tree16 node count");
+            if (ts.parent[0] != -1 || ts.depth[0] != 0 || ts.anc[0][0] != 0)
+                throw std::logic_error("step_windows: invalid tree16 root");
+            int ch_cnt[PolyTreeSpec16::kMaxN] = {};
+            bool actual_lin = true;
+            for (int u = 1; u < m; ++u) {
+                const int p = (int) ts.parent[u];
+                if (p < 0 || p >= u)
+                    throw std::logic_error("step_windows: invalid tree16 parent link");
+                if (p != u - 1) actual_lin = false;
+                ++ch_cnt[p];
+                const int d = (int) ts.depth[u];
+                if (d != (int) ts.depth[p] + 1 || d >= 8)
+                    throw std::logic_error("step_windows: invalid tree16 depth");
+                int cur = u;
+                for (int k = d; k >= 0; --k) {
+                    if (cur < 0 || (int) ts.anc[u][k] != cur)
+                        throw std::logic_error("step_windows: tree16 anc mismatch");
+                    cur = (k > 0) ? (int) ts.parent[cur] : -1;
+                }
+            }
+            if ((ts.is_linear != 0) != actual_lin)
+                throw std::logic_error("step_windows: tree16 is_linear mismatch");
+            constexpr int kMaxTree16Branch = 7;
+            uint8_t used_slots = 0;
+            int n_branch = 0;
+            for (int u = 0; u < m; ++u) {
+                const int bs = (int) ts.branch_slot[u];
+                if (ch_cnt[u] >= 2) {
+                    if (bs < 0 || bs >= kMaxTree16Branch)
+                        throw std::logic_error("step_windows: invalid tree16 branch_slot for branch node");
+                    if (used_slots & (uint8_t(1u) << bs))
+                        throw std::logic_error("step_windows: duplicate tree16 branch_slot");
+                    used_slots |= (uint8_t(1u) << bs);
+                    ++n_branch;
+                } else if (bs != -1) {
+                    throw std::logic_error("step_windows: non-branch tree16 node must have branch_slot == -1");
+                }
+            }
+            if (n_branch > kMaxTree16Branch || (int) ts.max_branch_slot != n_branch)
+                throw std::logic_error("step_windows: tree16 branch count mismatch");
+            if (used_slots != uint8_t((1u << uint32_t(n_branch)) - 1u))
+                throw std::logic_error("step_windows: non-canonical tree16 branch_slot numbering");
+            if (ts.is_linear == 0) any_nonlinear16 = true;
         }
         const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
         if (s_pos + m > opt_.max_context)
@@ -26045,8 +26105,15 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         throw std::logic_error("step_windows: non-linear mini-tree requires total rows >= 4");
     if (trees && any_nonlinear && R > 32)
         throw std::logic_error("step_windows: non-linear mini-tree supports at most 32 total rows");
+    if (trees16 && any_nonlinear16 && !supports_batch_tree16())
+        throw std::logic_error("step_windows: non-linear tree16 requested but unsupported");
+    if (trees16 && any_nonlinear16 && R < 4)
+        throw std::logic_error("step_windows: non-linear tree16 requires total rows >= 4");
+    if (trees16 && any_nonlinear16 && R > 64)
+        throw std::logic_error("step_windows: non-linear tree16 supports at most 64 total rows");
     prof_scope.set_tokens(R);
     ro_step_verify_tree_ = (trees != nullptr && any_nonlinear && supports_batch_mini_tree());
+    ro_step_verify_tree16_ = (trees16 != nullptr && any_nonlinear16 && supports_batch_tree16());
     if (R < 1 || R > step_windows_max_rows())
         throw std::logic_error("step_windows: total rows exceed step_windows_max_rows()");
 
@@ -26064,6 +26131,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
     ensure_ro_step_verify();
     if (ro_step_verify_tree_) ensure_ro_step_mini_tree();
+    if (ro_step_verify_tree16_) ensure_ro_step_batch_tree16();
     on_before_step_windows(seqs, n);
     if (opt_.basinkv_pool_mib != 0) reserve_cold_all_with_reclaim(seqs, counts, n, /*protect_seq=*/-1);
     in_step_guesses_ = any_spec;
@@ -26127,7 +26195,8 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     rseq.reserve((size_t) R);
     rtok.reserve((size_t) R);
     at.reserve((size_t) R);
-    if (ro_step_verify_tree_) kv_at_host.reserve((size_t) R);
+    const bool ro_any_tree = ro_step_verify_tree_ || ro_step_verify_tree16_;
+    if (ro_any_tree) kv_at_host.reserve((size_t) R);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Per-sequence KV CoW presence mask for canonical wkeys; CoW slab binding/prefix-length transitions
     // are invalidated via drop_all_recordings().
@@ -26159,11 +26228,12 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         tok_off[(size_t) i] = cur_off;
         pos0[(size_t) i] = pos_;
         for (int j = 0; j < m; ++j) {
-            const int dep = ro_step_verify_tree_ ? (int) trees[i].depth[j] : j;
+            const int dep = ro_step_verify_tree16_ ? (int) trees16[i].depth[j]
+                                                   : (ro_step_verify_tree_ ? (int) trees[i].depth[j] : j);
             rseq.push_back(seqs[i]);
             rtok.push_back(tokens[cur_off + j]);
             at.push_back(pos_ + dep);
-            if (ro_step_verify_tree_) kv_at_host.push_back(pos_ + j);
+            if (ro_any_tree) kv_at_host.push_back(pos_ + j);
         }
         cur_off += m;
     }
@@ -26266,7 +26336,10 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     if (!at_hv)
 #endif
         copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
-    if (ro_step_verify_tree_) {
+    if (ro_step_verify_tree16_) {
+        prepare_batch_tree16(seqs, trees16, n);
+        fill_batch_kv_at(kv_at_host.data(), R);
+    } else if (ro_step_verify_tree_) {
         prepare_batch_mini_trees(seqs, trees, n);
         fill_batch_kv_at(kv_at_host.data(), R);
     }
@@ -26351,8 +26424,19 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
 
     if (whole) {
         const int64_t keep_pos = pos_;
+        bool any_tree16_wide_branch = false;
+        if (ro_step_verify_tree16_) {
+            for (int i = 0; i < n; ++i) {
+                if (trees16[i].max_branch_slot > 2) {
+                    any_tree16_wide_branch = true;
+                    break;
+                }
+            }
+        }
         // Negative first entry guarantees disjoint namespace from Engine::step() wkeys (which start with R > 0).
-        std::vector<int> wkey{-R, picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0), ro_step_verify_tree_ ? 3 : 1};
+        std::vector<int> wkey{-R, picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0),
+                              ro_step_verify_tree16_ ? (any_tree16_wide_branch ? 5 : 4)
+                                                     : (ro_step_verify_tree_ ? 3 : 1)};
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (use_canon_wkey && (int) scow.size() == n && step_wkey_uses_max_room(R)) {
             int max_rk = 0;
@@ -26531,6 +26615,9 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     step_win_ro_verify_tree_ = ro_step_verify_tree_;
     if (ro_step_verify_tree_) step_trees_.assign(trees, trees + n);
     else step_trees_.clear();
+    step_win_ro_verify_tree16_ = ro_step_verify_tree16_;
+    if (ro_step_verify_tree16_) step_trees16_.assign(trees16, trees16 + n);
+    else step_trees16_.clear();
     use(home);
 #if defined(STRATA_GPU_METAL)
     if (metal_batch_overlap_enabled() && !next_ && !draft_ && !prompt_scratch_ && !is_dmtp_active()) {
@@ -28153,22 +28240,27 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     } restore_bound{*this, home};
     if (step_win_ro_verify_) {
         const int n_seq = (int) step_seqs_.size();
-        const bool use_tree_paths = step_win_ro_verify_tree_;
-        if (use_tree_paths && (!paths || step_trees_.size() != (size_t) n_seq))
+        const bool use_tree_paths = step_win_ro_verify_tree_ || step_win_ro_verify_tree16_;
+        if (step_win_ro_verify_tree_ && (!paths || step_trees_.size() != (size_t) n_seq))
             throw std::logic_error("keep_step: mini-tree step requires commit paths");
+        if (step_win_ro_verify_tree16_ && (!paths || step_trees16_.size() != (size_t) n_seq))
+            throw std::logic_error("keep_step: tree16 step requires commit paths");
         for (int i = 0; i < n_seq; ++i) {
             const int k = kept[i], m = step_rows_[i];
-            if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
+            const int max_k = step_win_ro_verify_tree16_ ? std::min(m, 8) : m;
+            if (k < 1 || k > max_k) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
             if (use_tree_paths) {
                 if (paths[i].idx[0] != 0)
-                    throw std::logic_error("keep_step: mini-tree commit path must start at root 0");
+                    throw std::logic_error("keep_step: tree commit path must start at root 0");
                 for (int j = 1; j < k; ++j) {
                     const int cur = (int) paths[i].idx[j];
                     const int prev = (int) paths[i].idx[j - 1];
                     if (cur <= prev || cur < j || cur >= m)
-                        throw std::logic_error("keep_step: invalid mini-tree commit path index");
-                    if ((int) step_trees_[(size_t) i].parent[cur] != prev)
-                        throw std::logic_error("keep_step: mini-tree commit path breaks parent link");
+                        throw std::logic_error("keep_step: invalid tree commit path index");
+                    const int par = step_win_ro_verify_tree16_ ? (int) step_trees16_[(size_t) i].parent[cur]
+                                                               : (int) step_trees_[(size_t) i].parent[cur];
+                    if (par != prev)
+                        throw std::logic_error("keep_step: tree commit path breaks parent link");
                 }
             }
         }
@@ -28194,7 +28286,9 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         step_win_pos0_.clear();
         step_win_ro_verify_ = false;
         step_win_ro_verify_tree_ = false;
+        step_win_ro_verify_tree16_ = false;
         step_trees_.clear();
+        step_trees16_.clear();
         hold(home);
 #if defined(STRATA_GPU_METAL)
         if (metal_batch_overlap_enabled() && prev_host_idle && !draft_ && !next_ && !is_dmtp_active() &&

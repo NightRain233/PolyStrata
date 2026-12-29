@@ -119,6 +119,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_solo_df2_leviathan_test src/poly/solo_df2_leviathan_test.cpp)
   target_include_directories(poly_solo_df2_leviathan_test PRIVATE src/poly)
   add_test(NAME poly_solo_df2_leviathan_test COMMAND poly_solo_df2_leviathan_test)
+  add_executable(poly_tree_leviathan_test metal/poly_tests/poly_tree_leviathan_test.cpp src/poly/tree_leviathan.cpp)
+  target_include_directories(poly_tree_leviathan_test PRIVATE src/poly)
+  add_test(NAME poly_tree_leviathan_test COMMAND poly_tree_leviathan_test)
   add_executable(poly_wide_cap_test src/poly/wide_cap_test.cpp)
   add_test(NAME poly_wide_cap_test COMMAND poly_wide_cap_test)
   add_executable(poly_cuda_step_r64_test src/poly/cuda_step_r64_test.cpp)
@@ -806,7 +809,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_vmm.cpp
       src/poly/engine_moe_prefill.cpp)
   set(STRATA_POLY_QWEN4_SPLIT_SRCS
-      src/poly/qwen4_state_io.cpp)
+      src/poly/qwen4_state_io.cpp
+      src/poly/qwen4_batch_tree16.cpp
+      src/poly/tree_leviathan.cpp)
   if(MSVC)
     set_source_files_properties(src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} PROPERTIES COMPILE_OPTIONS "/bigobj")
   endif()

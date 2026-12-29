@@ -150,7 +150,9 @@ protected:
     bool ro_step_verify_supported() const override;
     void ensure_ro_step_verify() override;
     void ensure_ro_step_mini_tree() override;
+    void ensure_ro_step_batch_tree16() override;
     void prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) override;
+    void prepare_batch_tree16(const int* seqs, const PolyTreeSpec16* trees, int n) override;
     void fill_batch_kv_at(const long long* kv_at_host, int total_rows) override;
     void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
                                const int64_t* pos0, const int* kept, int n,
@@ -159,9 +161,13 @@ protected:
     bool draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
                             int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                             int max_drafts_cap = 0) override;
+    int batch_mini_tree_mode() const override;
     bool supports_batch_mini_tree() const override;
+    bool supports_batch_tree16() const override;
     int batch_mini_tree_m() const override;
+    int batch_tree16_m() const override;
     int batch_mini_tree_width() const override;
+    bool last_batch_df2_selector_view(Df2BatchSelectorView& out) const override;
     bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
                                 int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                                 PolyTreeSpec* trees_out, int max_drafts_cap = 0) override;
@@ -1452,7 +1458,19 @@ private:
     static bool df2_batch_early_commit_enabled() noexcept;
     static bool batch_mini_tree_enabled() noexcept;
     static int batch_mini_tree_m_env() noexcept;
+    static int batch_tree16_m_env() noexcept;
     static int batch_mini_tree_width_env() noexcept;
+    void dispatch_ple_ro_seqs_tree16(const Block& B, int n);
+    void dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, const Q4GdnRoSeqs& segs, int n, bool q_wo);
+    void dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& S, bool use_qsa_sel,
+                                            const long long* at, int n);
+    void dispatch_qsa_dense_sel_tree16(int blk_off, int n_blk, const long long* at);
+    void dispatch_qsa_sparse_score_tree16(const Block& B, int blk_off, int off, int end, bool any_pfx,
+                                          int max_blocks_all, int score_stride, size_t iq,
+                                          const void* const* pools_raw, const void* const* pfx_pools_raw,
+                                          const int32_t* pfx_blocks_row, const int32_t* kv_pfx_len,
+                                          const long long* at);
+    void dispatch_qsa_remap_sel_ids_tree16(int sel_off, int blk_off, int off, int end, const long long* at);
     bool metal_win_batch_df2_active() const;
     void invalidate_df2_batch_early();
     void ensure_df2_seqs();
@@ -1633,9 +1651,13 @@ private:
     int qsa_ro_count_ = 0;
     int qsa_ro_max_rows_ = 8;
     PolyTreeSpec* d_batch_trees_ = nullptr;
+    PolyTreeSpec16* d_batch_trees16_ = nullptr;
     long long* d_kv_at_ = nullptr;
+    int d_kv_at_cap_ = 0;
     std::vector<PolyTreeSpec> batch_tree_hosts_;
+    std::vector<PolyTreeSpec16> batch_tree16_hosts_;
 #if defined(STRATA_GPU_METAL)
+    bool batch_tree16_logged_ = false;
     bool tree16_en_ = false;
     bool tree16_layers_ok_ = false;
     bool tree16_has_dense_only_attn_ = false;

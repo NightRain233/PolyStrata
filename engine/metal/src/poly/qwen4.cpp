@@ -196,7 +196,7 @@ inline void validate_path8_bytes(uint64_t path_packed, int n_keep, bool require_
     int prev = -1;
     for (int step = 0; step < n_keep; ++step) {
         const int v = int((path_packed >> (step * 8)) & 0xFFu);
-        if (v >= 8) throw std::invalid_argument(std::string(fn) + ": path byte out of range 0..7");
+        if (v >= 16) throw std::invalid_argument(std::string(fn) + ": path byte out of range 0..15");
         if (require_strict_inc && (v < step || v <= prev))
             throw std::invalid_argument(std::string(fn) + ": path must be strictly increasing with path[j] >= j");
         prev = v;
