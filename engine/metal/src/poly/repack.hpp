@@ -165,14 +165,24 @@ void metal_planar_q6_n8_guard_table(const char* entry_point, int ggml_type,
 
 // ---- STRATA_METAL_PLANAR_MOE_N16 (0 B In-Place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 Routed MoE) ----
 
-/// Default-ON on verified Layer 2 apple10-64g+ (under STRATA_METAL_AUTOTUNE + Metal4Mpp + !FORCE_M3);
-/// opt-in (=1) on other Apple10 tiers; strictly OFF elsewhere.
+/// Default-ON (=1) on verified Layer 2 apple10-64g+ (under STRATA_METAL_AUTOTUNE + Metal4Mpp + !FORCE_M3);
+/// opt-in (=1) on other Apple10 tiers; =2/midbatch opt-in on apple10-ultra-96g+; strictly OFF elsewhere.
 bool metal_planar_moe_n16_enabled() noexcept;
 
-/// Effective flag check for STRATA_METAL_PLANAR_MOE_N16: override > env > (tier default && !FORCE_M3 && Metal4Mpp).
+/// Parse effective STRATA_METAL_PLANAR_MOE_N16 mode (override > explicit env > tier default):
+///   0 = off (explicit 0/off/false/no/unrecognized, or unset on non-apple10-64g+ / FORCE_M3 / !Metal4Mpp)
+///   1 = planar N16 routed MoE (explicit 1/on/true/yes, or unset default-ON on apple10-64g+)
+///   2 = planar N16 + Apple10 Ultra mid-batch ICB DN R=12..31, Hybrid R=32..64, Dense R=33..48 (explicit 2/midbatch)
+int metal_planar_moe_n16_mode() noexcept;
+
+/// Effective flag check for STRATA_METAL_PLANAR_MOE_N16 >= 1 (override > env > tier default).
 bool metal_planar_moe_n16_flag_on() noexcept;
 
-/// Test-only runtime override for STRATA_METAL_PLANAR_MOE_N16 (-1 = env default, 0 = off, 1 = on).
+/// Pure env/override check for STRATA_METAL_PLANAR_MOE_N16 >= 2 ("2"/"midbatch").
+bool metal_planar_moe_n16_midbatch_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_PLANAR_MOE_N16
+/// (-1 = env default, 0 = off, 1 = planar N16, 2 = planar N16 + mid-batch).
 void metal_planar_moe_n16_set_override(int v) noexcept;
 
 // ---- STRATA_METAL_HEAD_Q6K_N16 (0 B In-Place TileQ6K_N16 TK=64 Target LM Head) ----

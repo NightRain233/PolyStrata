@@ -6,6 +6,7 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "midbatch_a10.hpp"
 #include "moe_prof_bytes.hpp"
 #include "poly_env.hpp"
 #include "poly_prof.hpp"
@@ -33,6 +34,17 @@ std::atomic<int> g_override_moe_a10_q3{-1};
 std::atomic<int> g_override_moe_n16_adaptive{-1};
 std::atomic<size_t> g_warmed_n16_pipelines{0};
 std::atomic<size_t> g_warmed_n16_opt_pipelines{0};
+
+int moe_n16_adaptive_env_tri() noexcept {
+    static const int env = strata::poly::env::env_tri("STRATA_METAL_MOE_N16_ADAPTIVE");
+    return env;
+}
+
+bool moe_n16_adaptive_explicitly_off() noexcept {
+    const int ov = g_override_moe_n16_adaptive.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 0;
+    return moe_n16_adaptive_env_tri() == 0;
+}
 
 const char* moe_a10_type_tag(int type) noexcept {
     switch (type) {
@@ -265,7 +277,7 @@ bool moe_a10_gu_direct_raw(int gu_type, const void* const* table, uint64_t gate_
 
     if (planar_moe_n16) {
         if (use_opt) {
-            const int grid_y = std::max(1, std::min<int>(count, (n_tok <= 5) ? 28 : 48));
+            const int grid_y = midbatch_a10_icb_grid_y(n_tok, count, metal_midbatch_a10_enabled());
             a.n_groups_cap = grid_y;
             const char* kname = (gu_type == 12) ? "poly_a10_moe_gu_direct_n16_opt_q4_K"
                                                 : "poly_a10_moe_gu_direct_n16_opt_q5_K";
@@ -299,9 +311,13 @@ bool moe_a10_down_raw(int d_type, const void* const* table, uint64_t down_off,
     if (count <= 0 || count > 256 || n_used < 1) return false;
     if (n_ff_exp < 256 || (n_ff_exp % 256) != 0 || n_embd < 1) return false;
     const bool use_opt = planar_moe_n16 && metal_moe_n16_adaptive_enabled();
+    const bool use_midbatch_dn = planar_moe_n16 && !moe_n16_adaptive_explicitly_off() && metal_midbatch_a10_enabled();
+    const int n_tok_eff = std::max(1, (count + n_used - 1) / n_used);
+    bool dispatch_midbatch_dn = false;
     if (planar_moe_n16) {
         if ((d_type != 13 && d_type != 14) || (n_embd & 15) != 0 || (down_off & 15ULL) != 0ULL) return false;
-        if (!use_opt && !moe_a10_n16_ready()) return false;
+        dispatch_midbatch_dn = use_midbatch_dn && n_tok_eff >= 12 && metal_detail::midbatch_a10_moe_ready();
+        if (!dispatch_midbatch_dn && !use_opt && !moe_a10_n16_ready()) return false;
     } else {
         metal_planar_moe_n16_guard_table("moe_a10_down_raw", d_type, table, down_off, 1, nullptr);
         if (planar_q6_n8) {
@@ -341,9 +357,18 @@ bool moe_a10_down_raw(int d_type, const void* const* table, uint64_t down_off,
     const size_t sizes[4] = {0ULL, kernels::kMmvqIdsGroupBytes, mid_b, out_b};
 
     if (planar_moe_n16) {
-        if (use_opt) {
-            const int n_tok_eff = std::max(1, (count + n_used - 1) / n_used);
-            const int grid_y = std::max(1, std::min<int>(count, (n_tok_eff <= 5) ? 28 : 48));
+        if (dispatch_midbatch_dn) {
+            const int grid_y = use_opt ? midbatch_a10_icb_grid_y(n_tok_eff, count, true) : count;
+            a.n_groups_cap = grid_y;
+            const char* kname = (d_type == 13) ? "poly_a10_moe_dn_n16_midbatch_tm16_q5_K"
+                                               : "poly_a10_moe_dn_n16_midbatch_tm16_q6_K";
+            dispatch(metal_detail::kMidbatchMoeLibName, metal_detail::midbatch_a10_moe_source(),
+                     kname, a, stream,
+                     {uint32_t(n_embd / 16), uint32_t(grid_y), 1u}, 64u,
+                     {a.p, 4u, true, table, modes, sizes, true},
+                     /*threadgroup_bytes=*/0u, /*fast_math=*/true);
+        } else if (use_opt) {
+            const int grid_y = midbatch_a10_icb_grid_y(n_tok_eff, count, metal_midbatch_a10_enabled());
             a.n_groups_cap = grid_y;
             const char* kname = (d_type == 13) ? "poly_a10_moe_dn_n16_opt_q5_K"
                                                : "poly_a10_moe_dn_n16_opt_q6_K";
@@ -410,8 +435,7 @@ void metal_moe_a10_set_q3_override(int v) noexcept {
 bool metal_moe_n16_adaptive_flag_on() noexcept {
     const int ov = g_override_moe_n16_adaptive.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int env = strata::poly::env::env_tri("STRATA_METAL_MOE_N16_ADAPTIVE");
-    return env == 1;
+    return moe_n16_adaptive_env_tri() == 1;
 }
 
 void metal_moe_n16_adaptive_set_override(int v) noexcept {
@@ -486,6 +510,10 @@ void warm_moe_a10_pipelines() {
                 return true;
             }();
             (void) warmed_n16;
+        }
+        if (metal_midbatch_a10_enabled() && !moe_n16_adaptive_explicitly_off()) {
+            std::string err;
+            metal_detail::warm_midbatch_a10_moe_pipelines(err);
         }
     }
     (void) moe_a10_scratch().ensure();
