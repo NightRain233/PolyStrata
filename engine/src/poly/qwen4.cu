@@ -9027,7 +9027,21 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
     if (rows <= 0 || max_blocks <= 0) return;
 #if defined(STRATA_POLY_HAS_KV_COW)
     (void) uniform_committed;
-    if (pfx && pfx->idx_pool && pfx->pfx_blocks > 0) {
+    const bool two_seg = (pfx && pfx->idx_pool && pfx->pfx_blocks > 0);
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (q4_qsa_select_v2_enabled() &&
+        q4_qsa_score_v2(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                        pos, rows, stream, at
+#if defined(STRATA_POLY_HAS_KV_COW)
+                        , pfx
+#endif
+                        )) {
+        return;
+    }
+#endif
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (two_seg) {
         const dim3 blocks(grid_div(max_blocks, 8), rows);
         q4_qsa_score_kernel<true><<<blocks, 256, 0, cs(stream)>>>(
             idx_q, idx_pool, (const float*) pfx->idx_pool, pfx->pfx_blocks,
@@ -9036,13 +9050,7 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
         return;
     }
 #endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    if (q4_qsa_select_v2_enabled() &&
-        q4_qsa_score_v2(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
-                        pos, rows, stream, at)) {
-        return;
-    }
-#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     if (g_qsa_score_tiled &&
         q4_qsa_score_hip(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
                          pos, rows, stream, at)) {

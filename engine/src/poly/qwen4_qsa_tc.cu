@@ -1174,7 +1174,7 @@ __device__ __forceinline__ bool pair_next_merged_tile(const int32_t* __restrict_
 }
 #endif
 
-template <bool GATE>
+template <bool GATE, bool HAS_PFX = false>
 __global__ void __launch_bounds__(THREADS, 2)
 prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1280,14 +1280,18 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
 
     unsigned char* const stg = &S.stage[warp][0][0];
     constexpr int VOFF = Smem3PairNvfp4::STAGE;
-    const int ring = a.ring;
 
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1LL;
-        return ring > 0 ? (long long) (cell % ring) : (long long) cell;
+        if constexpr (HAS_PFX) {
+            return (long long) cell;   // ring == 0 enforced by host launcher for 2-segment CoW
+        } else {
+            return a.ring > 0 ? (long long) (cell % a.ring) : (long long) cell;
+        }
     };
 
-    auto issue_nvfp4_raw = [&](long long r, const uint8_t* pool, unsigned char* dst) {
+    auto issue_nvfp4_raw = [&](long long r, const uint8_t* pool, const uint8_t* pfx_pool, unsigned char* dst) {
+        if constexpr (!HAS_PFX) (void) pfx_pool;
         constexpr int PIECES = TILE * (NV4_ROWB / 16);   // 16 * 9 = 144 16-byte pieces
 #pragma unroll
         for (int k = 0; k < (PIECES + 31) / 32; ++k) {
@@ -1297,8 +1301,16 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
             const long long rr = __shfl_sync(0xffffffffu, r, row);
             if (i < PIECES) {
                 const bool ok = rr >= 0;
-                const size_t off = ok ? (((size_t) rr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
-                cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, pool + off, ok);
+                if constexpr (HAS_PFX) {
+                    const bool in_pfx = !ok || (rr < a.pfx_len);
+                    const long long lr = in_pfx ? rr : (rr - a.pfx_len);
+                    const uint8_t* src = in_pfx ? pfx_pool : pool;
+                    const size_t off = ok ? (((size_t) lr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
+                    cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, src + off, ok);
+                } else {
+                    const size_t off = ok ? (((size_t) rr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
+                    cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, pool + off, ok);
+                }
             }
         }
     };
@@ -1330,9 +1342,9 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
 
     const long long r_cur = has_cur ? row_of(cur_cell) : -1LL;
     long long r_next = has_next ? row_of(next_cell) : -1LL;
-    if (has_cur) issue_nvfp4_raw(r_cur, a.k_nv4, stg);
+    if (has_cur) issue_nvfp4_raw(r_cur, a.k_nv4, a.pfx_k_nv4, stg);
     cp_async_commit();
-    if (has_cur) issue_nvfp4_raw(r_cur, a.v_nv4, stg + VOFF);
+    if (has_cur) issue_nvfp4_raw(r_cur, a.v_nv4, a.pfx_v_nv4, stg + VOFF);
     cp_async_commit();
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
@@ -1390,7 +1402,7 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
 
         // K consumed: kick off next tile's K while softmax and P*V run.
         __syncwarp();
-        if (has_next) issue_nvfp4_raw(r_next, a.k_nv4, stg);
+        if (has_next) issue_nvfp4_raw(r_next, a.k_nv4, a.pfx_k_nv4, stg);
         cp_async_commit();
 
         // Independent per-query NaN-safe online softmax (rows 0..7 = q0, rows 8..15 = q1).
@@ -1481,7 +1493,7 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
 
         // V consumed: kick off next tile's V and advance the streaming merge cursor.
         __syncwarp();
-        if (has_next) issue_nvfp4_raw(r_next, a.v_nv4, stg + VOFF);
+        if (has_next) issue_nvfp4_raw(r_next, a.v_nv4, a.pfx_v_nv4, stg + VOFF);
         cp_async_commit();
 
         has_cur = has_next;
@@ -1650,7 +1662,7 @@ static_assert(NWARP * 16 * Smem3PairQ8::OSTRIDE * 4 <= NWARP * 2 * Smem3PairQ8::
               "pair q8 merge fits stage");
 static_assert(sizeof(Smem3PairQ8) <= 49152, "pair q8 smem fits 2 CTAs/SM");
 
-template <bool GATE>
+template <bool GATE, bool HAS_PFX = false>
 __global__ void __launch_bounds__(THREADS, 2)
 prompt_attn_pair_q8_kernel(PromptV3Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1756,28 +1768,62 @@ prompt_attn_pair_q8_kernel(PromptV3Args a) {
 
     unsigned char* const stg = &S.stage[warp][0][0];
     constexpr int VOFF = Smem3PairQ8::STAGE;
-    const int ring = a.ring;
 
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1LL;
-        return ring > 0 ? (long long) (cell % ring) : (long long) cell;
+        if constexpr (HAS_PFX) {
+            return (long long) cell;   // ring == 0 enforced by host launcher for 2-segment CoW
+        } else {
+            return a.ring > 0 ? (long long) (cell % a.ring) : (long long) cell;
+        }
     };
 
-    auto issue_q8 = [&](long long r, const int8_t* codes, const uint16_t* scales, unsigned char* dst) {
+    auto issue_q8 = [&](long long r, const int8_t* codes, const uint16_t* scales,
+                        const int8_t* pfx_codes, const uint16_t* pfx_scales, unsigned char* dst) {
+        if constexpr (!HAS_PFX) {
+            (void) pfx_codes;
+            (void) pfx_scales;
+        }
         const size_t cs_row = a.q8_cs;
         const size_t ss_row = a.q8_ss;
+        if constexpr (HAS_PFX) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int row = 2 * j + (lane >> 4), c = lane & 15;
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
-            const bool ok = rr >= 0;
-            const size_t off = ok ? ((size_t) rr * cs_row + (size_t) kvh * HD + c * 16) : 0;
-            cp_async_zfill<16>(dst + swz16(row, KROW, c), codes + off, ok);
+#endif
+            for (int j = 0; j < 8; ++j) {
+                const int row = 2 * j + (lane >> 4), c = lane & 15;
+                const long long rr = __shfl_sync(0xffffffffu, r, row);
+                const bool ok = rr >= 0;
+                const bool in_pfx = !ok || (rr < a.pfx_len);
+                const long long lr = in_pfx ? rr : (rr - a.pfx_len);
+                const int8_t* src = in_pfx ? pfx_codes : codes;
+                const size_t off = ok ? ((size_t) lr * cs_row + (size_t) kvh * HD + c * 16) : 0;
+                cp_async_zfill<16>(dst + swz16(row, KROW, c), src + off, ok);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = 2 * j + (lane >> 4), c = lane & 15;
+                const long long rr = __shfl_sync(0xffffffffu, r, row);
+                const bool ok = rr >= 0;
+                const size_t off = ok ? ((size_t) rr * cs_row + (size_t) kvh * HD + c * 16) : 0;
+                cp_async_zfill<16>(dst + swz16(row, KROW, c), codes + off, ok);
+            }
         }
         if (lane < 16) {
             const bool ok = r >= 0;
-            const size_t soff = ok ? ((size_t) r * ss_row + (size_t) kvh * NSC_Q8) : 0;
-            cp_async_zfill<16>(dst + TILE * KROW + lane * 16, scales + soff, ok);
+            if constexpr (HAS_PFX) {
+                const bool in_pfx = !ok || (r < a.pfx_len);
+                const long long lr = in_pfx ? r : (r - a.pfx_len);
+                const uint16_t* ssrc = in_pfx ? pfx_scales : scales;
+                const size_t soff = ok ? ((size_t) lr * ss_row + (size_t) kvh * NSC_Q8) : 0;
+                cp_async_zfill<16>(dst + TILE * KROW + lane * 16, ssrc + soff, ok);
+            } else {
+                const size_t soff = ok ? ((size_t) r * ss_row + (size_t) kvh * NSC_Q8) : 0;
+                cp_async_zfill<16>(dst + TILE * KROW + lane * 16, scales + soff, ok);
+            }
         }
     };
 
@@ -1796,9 +1842,9 @@ prompt_attn_pair_q8_kernel(PromptV3Args a) {
 
     const long long r_cur = has_cur ? row_of(cur_cell) : -1LL;
     long long r_next = has_next ? row_of(next_cell) : -1LL;
-    if (has_cur) issue_q8(r_cur, a.k_q8, a.k_sc, stg);
+    if (has_cur) issue_q8(r_cur, a.k_q8, a.k_sc, a.pfx_k_q8, a.pfx_k_sc, stg);
     cp_async_commit();
-    if (has_cur) issue_q8(r_cur, a.v_q8, a.v_sc, stg + VOFF);
+    if (has_cur) issue_q8(r_cur, a.v_q8, a.v_sc, a.pfx_v_q8, a.pfx_v_sc, stg + VOFF);
     cp_async_commit();
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
@@ -1847,7 +1893,7 @@ prompt_attn_pair_q8_kernel(PromptV3Args a) {
 
         // K consumed: kick off next tile's K while softmax and P*V run.
         __syncwarp();
-        if (has_next) issue_q8(r_next, a.k_q8, a.k_sc, stg);
+        if (has_next) issue_q8(r_next, a.k_q8, a.k_sc, a.pfx_k_q8, a.pfx_k_sc, stg);
         cp_async_commit();
 
         // Independent per-query NaN-safe online softmax (rows 0..7 = q0, rows 8..15 = q1).
@@ -1944,7 +1990,7 @@ prompt_attn_pair_q8_kernel(PromptV3Args a) {
 
         // V consumed: kick off next tile's V and advance the streaming merge cursor.
         __syncwarp();
-        if (has_next) issue_q8(r_next, a.v_q8, a.v_sc, stg + VOFF);
+        if (has_next) issue_q8(r_next, a.v_q8, a.v_sc, a.pfx_v_q8, a.pfx_v_sc, stg + VOFF);
         cp_async_commit();
 
         has_cur = has_next;
@@ -3568,11 +3614,11 @@ bool dispatch_prompt_warp(PromptV3Args a, int rows, int dev, cudaStream_t st) {
                 : launch_prompt_warp<KIND, 16, false, DENSE, TWO_SEG>(a, rows, dev, st);
 }
 
-template <bool GATE>
+template <bool GATE, bool HAS_PFX = false>
 bool launch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st) {
     static std::atomic<bool> done[64];
     constexpr size_t bytes = sizeof(Smem3PairNvfp4);
-    if (!opt_in_smem_once(dev, done, prompt_attn_pair_nvfp4_kernel<GATE>, bytes)) return false;
+    if (!opt_in_smem_once(dev, done, prompt_attn_pair_nvfp4_kernel<GATE, HAS_PFX>, bytes)) return false;
     const size_t hq = (size_t) a.n_head * HD;
     // Keep chunk size even so only the very last chunk can have an odd tail row.
     constexpr int kMaxChunkRows = 65535 * 2;
@@ -3588,23 +3634,27 @@ bool launch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st
         sub.sel_count = a.sel_count + q0;
         sub.rows = nb;
         sub.q8p_row_off = a.q8p_row_off + q0;
-        prompt_attn_pair_nvfp4_kernel<GATE>
+        prompt_attn_pair_nvfp4_kernel<GATE, HAS_PFX>
             <<<dim3((unsigned) pairs, (unsigned) a.n_kv), THREADS, bytes, st>>>(sub);
     }
     checked_launch("prompt_attn_pair_nvfp4_kernel");
     return true;
 }
 
-bool dispatch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st) {
-    return (a.qg != nullptr) ? launch_prompt_pair_nvfp4<true>(a, rows, dev, st)
-                             : launch_prompt_pair_nvfp4<false>(a, rows, dev, st);
+bool dispatch_prompt_pair_nvfp4(PromptV3Args a, int rows, bool has_pfx, int dev, cudaStream_t st) {
+    if (has_pfx) {
+        return (a.qg != nullptr) ? launch_prompt_pair_nvfp4<true, true>(a, rows, dev, st)
+                                 : launch_prompt_pair_nvfp4<false, true>(a, rows, dev, st);
+    }
+    return (a.qg != nullptr) ? launch_prompt_pair_nvfp4<true, false>(a, rows, dev, st)
+                             : launch_prompt_pair_nvfp4<false, false>(a, rows, dev, st);
 }
 
-template <bool GATE>
+template <bool GATE, bool HAS_PFX = false>
 bool launch_prompt_pair_q8(PromptV3Args a, int rows, int dev, cudaStream_t st) {
     static std::atomic<bool> done[64];
     constexpr size_t bytes = sizeof(Smem3PairQ8);
-    if (!opt_in_smem_once(dev, done, prompt_attn_pair_q8_kernel<GATE>, bytes)) return false;
+    if (!opt_in_smem_once(dev, done, prompt_attn_pair_q8_kernel<GATE, HAS_PFX>, bytes)) return false;
     const size_t hq = (size_t) a.n_head * HD;
     // Keep chunk size even so only the very last chunk can have an odd tail row.
     constexpr int kMaxChunkRows = 65535 * 2;
@@ -3620,16 +3670,20 @@ bool launch_prompt_pair_q8(PromptV3Args a, int rows, int dev, cudaStream_t st) {
         sub.sel_count = a.sel_count + q0;
         sub.rows = nb;
         sub.q8p_row_off = a.q8p_row_off + q0;
-        prompt_attn_pair_q8_kernel<GATE>
+        prompt_attn_pair_q8_kernel<GATE, HAS_PFX>
             <<<dim3((unsigned) pairs, (unsigned) a.n_kv), THREADS, bytes, st>>>(sub);
     }
     checked_launch("prompt_attn_pair_q8_kernel");
     return true;
 }
 
-bool dispatch_prompt_pair_q8(PromptV3Args a, int rows, int dev, cudaStream_t st) {
-    return (a.qg != nullptr) ? launch_prompt_pair_q8<true>(a, rows, dev, st)
-                             : launch_prompt_pair_q8<false>(a, rows, dev, st);
+bool dispatch_prompt_pair_q8(PromptV3Args a, int rows, bool has_pfx, int dev, cudaStream_t st) {
+    if (has_pfx) {
+        return (a.qg != nullptr) ? launch_prompt_pair_q8<true, true>(a, rows, dev, st)
+                                 : launch_prompt_pair_q8<false, true>(a, rows, dev, st);
+    }
+    return (a.qg != nullptr) ? launch_prompt_pair_q8<true, false>(a, rows, dev, st)
+                             : launch_prompt_pair_q8<false, false>(a, rows, dev, st);
 }
 
 template <int KV_MODE>
@@ -3809,7 +3863,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     const cudaStream_t st = cs(stream);
 
     if (q8p_act != nullptr) {
-        if (!qg || q8_out != nullptr || has_pfx || !sel_sorted || G != 8 || rows < 2) return false;
+        if (!qg || q8_out != nullptr || !sel_sorted || G != 8 || rows < 2) return false;
         if (!a16(q8p_act) || q8p_total_rows <= 0 || q8p_row_off < 0 || q8p_row_off > q8p_total_rows - rows)
             return false;
         const bool pair_ok =
@@ -3932,8 +3986,8 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     // (rows >= 128), where adjacent queries share enough selected blocks for unioning to pay off; at 32K-100K+
     // diverse contexts or short multi-turn resume batches, union overflow + fallback costs +25-30% prefill time.
     // Explicit STRATA_POLY_QSA_UNION=1 (mode 2) forces all 3 KV formats and all lengths.
-    // Always bypassed when 2-segment KV CoW (`has_pfx`) is active so every query runs cleanly through
-    // prompt_attn_warp_kernel<..., true> across any pfx_len boundary.
+    // Always bypassed when 2-segment KV CoW (`has_pfx`) is active so queries run through
+    // prompt_attn_pair_{nvfp4,q8}_kernel<..., true> (or prompt_attn_warp_kernel<..., true> fallback) across any pfx_len boundary.
     const int u_mode = qsa_union_mode();
     const bool auto_union_ok = (kv_mode == KV3_FP16) && (rows >= 128) && (kv_len_hint == 0 || kv_len_hint <= 16384);
     const bool use_union = !has_pfx && ((u_mode >= 2) || (u_mode == 1 && auto_union_ok));
@@ -3947,22 +4001,22 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
             return true;
     }
 
+    // Opt-in 2-query paired NVFP4 / Q8_0 QSA prompt attention (STRATA_POLY_QSA_PAIR_NVFP4 / STRATA_POLY_QSA_PAIR_Q8):
+    // supports both single-segment and 2-segment KV CoW (`has_pfx`) when `sel_ids` is strictly ascending
+    // (all q4_qsa_topk / q4_qsa_topk_v2 prompt emitters satisfy this; host-KV translated hk_ids_ passes sel_sorted=false).
+    if (!use_union && sel_sorted && kv_mode == KV3_NVFP4 && G == 8 && rows >= 2 && qsa_pair_nvfp4_enabled()) {
+        if (dispatch_prompt_pair_nvfp4(pa, rows, has_pfx, dev, st)) return true;
+    }
+    if (!use_union && sel_sorted && kv_mode == KV3_Q8 && G == 8 && rows >= 2 && qsa_pair_q8_enabled()) {
+        if (dispatch_prompt_pair_q8(pa, rows, has_pfx, dev, st)) return true;
+    }
+    if (q8p_act != nullptr) return false;
+
     if (has_pfx) {
         if (kv_mode == KV3_Q8) return dispatch_prompt_warp<KV3_Q8, false, true>(pa, rows, dev, st);
         if (kv_mode == KV3_NVFP4) return dispatch_prompt_warp<KV3_NVFP4, false, true>(pa, rows, dev, st);
         return false;
     }
-
-    // Opt-in 2-query paired NVFP4 / Q8_0 QSA prompt attention (STRATA_POLY_QSA_PAIR_NVFP4 / STRATA_POLY_QSA_PAIR_Q8):
-    // requires single-segment KV (!has_pfx) and strictly ascending sel_ids (all q4_qsa_topk /
-    // q4_qsa_topk_v2 prompt emitters satisfy this; host-KV translated hk_ids_ passes sel_sorted=false).
-    if (!use_union && sel_sorted && kv_mode == KV3_NVFP4 && G == 8 && rows >= 2 && qsa_pair_nvfp4_enabled()) {
-        if (dispatch_prompt_pair_nvfp4(pa, rows, dev, st)) return true;
-    }
-    if (!use_union && sel_sorted && kv_mode == KV3_Q8 && G == 8 && rows >= 2 && qsa_pair_q8_enabled()) {
-        if (dispatch_prompt_pair_q8(pa, rows, dev, st)) return true;
-    }
-    if (q8p_act != nullptr) return false;
 
     if (kv_mode == KV3_FP16) return dispatch_prompt_warp<KV3_FP16, false, false>(pa, rows, dev, st);
     if (kv_mode == KV3_Q8) return dispatch_prompt_warp<KV3_Q8, false, false>(pa, rows, dev, st);

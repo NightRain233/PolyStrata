@@ -565,6 +565,198 @@ void test_matrix_and_edges(std::mt19937& rng, cudaStream_t st) {
     }
     std::printf("[PASS] edge cases (empty, asymmetric, prescale divergence, ring=1024, sel_sorted=false)\n");
 
+#if defined(STRATA_POLY_HAS_KV_COW)
+    // 5) 2-segment KV CoW (`has_pfx=true`): split prefix + suffix NVFP4 buffers must match single-segment
+    //    concatenated buffer 0-ULP bit-exact across boundary-crossing pfx_len={1,15,16,17,64,464}, odd rows={2,17,33},
+    //    both queries crossing pfx_len at different indices inside merged 16-cell tiles, GATE=false/true,
+    //    q8_out, AND direct q8p_act != nullptr!
+    {
+        constexpr int cow_kv = 2048;
+        constexpr int sel_cap = 256;
+        const size_t row_b = kv_nvfp4_bytes_per_row(n_kv, dim);
+        const float scale = 1.0f / std::sqrt((float) dim);
+
+        // Reuse the first cow_kv rows of `pool` as the single-segment concatenated ground truth.
+        for (int pfx_len : {1, 15, 16, 17, 64, 464}) {
+            const int sfx_len = cow_kv - pfx_len;
+            uint8_t* d_pk = d_alloc<uint8_t>((size_t) pfx_len * row_b);
+            uint8_t* d_pv = d_alloc<uint8_t>((size_t) pfx_len * row_b);
+            uint8_t* d_sk = d_alloc<uint8_t>((size_t) sfx_len * row_b);
+            uint8_t* d_sv = d_alloc<uint8_t>((size_t) sfx_len * row_b);
+            ck(cudaMemcpyAsync(d_pk, pool.d_k, (size_t) pfx_len * row_b, cudaMemcpyDeviceToDevice, st), "D2D pk");
+            ck(cudaMemcpyAsync(d_pv, pool.d_v, (size_t) pfx_len * row_b, cudaMemcpyDeviceToDevice, st), "D2D pv");
+            ck(cudaMemcpyAsync(d_sk, pool.d_k + (size_t) pfx_len * row_b, (size_t) sfx_len * row_b,
+                               cudaMemcpyDeviceToDevice, st), "D2D sk");
+            ck(cudaMemcpyAsync(d_sv, pool.d_v + (size_t) pfx_len * row_b, (size_t) sfx_len * row_b,
+                               cudaMemcpyDeviceToDevice, st), "D2D sv");
+            QsaKv2Seg pfx{};
+            pfx.k_nvfp4 = d_pk;
+            pfx.v_nvfp4 = d_pv;
+            pfx.pfx_len = pfx_len;
+
+            const std::vector<int> row_cases = (pfx_len == 16 || pfx_len == 464) ? std::vector<int>{2, 17, 33}
+                                                                                 : std::vector<int>{17};
+            for (int rows : row_cases) {
+                const auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.8f);
+                const auto h_qg = make_randn((size_t) rows * n_head * 2 * dim, rng, 0.9f);
+
+                // Force every pair (q0, q1) to cross pfx_len at different positions, explicitly including
+                // adjacent boundary cells (pfx_len - 1) and (pfx_len) inside the merged tile.
+                std::vector<int32_t> h_ids((size_t) rows * sel_cap, 0);
+                std::vector<int32_t> h_cnt(rows, 0);
+                for (int r = 0; r < rows; ++r) {
+                    std::vector<int32_t> s;
+                    s.reserve(sel_cap);
+                    // Always include boundary straddlers so pfx_len - 1 and pfx_len share the same 16-cell tile.
+                    const int lo = std::max(0, pfx_len - 5 - (r % 7));
+                    const int hi = std::min(cow_kv, pfx_len + 6 + ((r * 3) % 9));
+                    for (int c = lo; c < hi; ++c) s.push_back(c);
+                    // Add extra prefix cells (if any) and suffix cells at distinct strides for q0 vs q1.
+                    const int stride = (r & 1) ? 7 : 5;
+                    const int phase = (r * 3) % stride;
+                    for (int c = phase; c < cow_kv && (int) s.size() < sel_cap; c += stride) {
+                        if (c < lo || c >= hi) s.push_back(c);
+                    }
+                    std::sort(s.begin(), s.end());
+                    s.erase(std::unique(s.begin(), s.end()), s.end());
+                    if ((int) s.size() > sel_cap) s.resize(sel_cap);
+                    h_cnt[r] = (int32_t) s.size();
+                    std::memcpy(h_ids.data() + (size_t) r * sel_cap, s.data(), s.size() * sizeof(int32_t));
+                }
+
+                float* d_q = d_upload(h_q);
+                float* d_qg = d_upload(h_qg);
+                int32_t* d_ids = d_upload(h_ids);
+                int32_t* d_cnt = d_upload(h_cnt);
+                const size_t n_out = (size_t) rows * (size_t) n_head * (size_t) dim;
+                const size_t q8_b = (size_t) rows * strata::kernels::native_q8_1_bytes(n_head * dim);
+                const size_t act_b = prefill_q8::act_bytes(rows, n_head * dim);
+                float* d_out_1s = d_alloc<float>(n_out);
+                float* d_out_2s = d_alloc<float>(n_out);
+                uint8_t* d_q8_1s = d_alloc<uint8_t>(q8_b);
+                uint8_t* d_q8_2s = d_alloc<uint8_t>(q8_b);
+                uint8_t* d_act_1s = d_alloc<uint8_t>(act_b);
+                uint8_t* d_act_2s = d_alloc<uint8_t>(act_b);
+
+                q4_qsa_v3_override(1);
+                q4_qsa_union_override(0);
+                q4_qsa_pair_nvfp4_override(1);
+
+                // ep=0: GATE=false; ep=1: GATE=true (out + q8_out); ep=2: GATE=true (q8p_act != nullptr)
+                for (int ep = 0; ep < 3; ++ep) {
+                    const float* qg_p = (ep == 0) ? nullptr : d_qg;
+                    float* out_1s = (ep == 2) ? nullptr : d_out_1s;
+                    float* out_2s = (ep == 2) ? nullptr : d_out_2s;
+                    void* q8_1s = (ep == 1) ? d_q8_1s : nullptr;
+                    void* q8_2s = (ep == 1) ? d_q8_2s : nullptr;
+                    void* act_1s = (ep == 2) ? d_act_1s : nullptr;
+                    void* act_2s = (ep == 2) ? d_act_2s : nullptr;
+
+                    if (out_1s) {
+                        ck(cudaMemsetAsync(d_out_1s, 0x5a, n_out * sizeof(float), st), "z out1s");
+                        ck(cudaMemsetAsync(d_out_2s, 0x5a, n_out * sizeof(float), st), "z out2s");
+                    }
+                    if (q8_1s) {
+                        ck(cudaMemsetAsync(d_q8_1s, 0x5a, q8_b, st), "z q81s");
+                        ck(cudaMemsetAsync(d_q8_2s, 0x5a, q8_b, st), "z q82s");
+                    }
+                    if (act_1s) {
+                        ck(cudaMemsetAsync(d_act_1s, 0x5a, act_b, st), "z act1s");
+                        ck(cudaMemsetAsync(d_act_2s, 0x5a, act_b, st), "z act2s");
+                    }
+
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
+                                          d_ids, sel_cap, d_cnt, out_1s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_1s, 0,
+                                          nullptr, true, act_1s, ep == 2 ? rows : 0, 0)) {
+                        fail("kv_cow_2seg nvfp4 single-seg ref returned false");
+                    }
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_sk, d_sv,
+                                          d_ids, sel_cap, d_cnt, out_2s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_2s, 0,
+                                          &pfx, true, act_2s, ep == 2 ? rows : 0, 0)) {
+                        fail("kv_cow_2seg nvfp4 2-seg returned false");
+                    }
+                    if (ep == 2) {
+                        prefill_q8::zero_act_scale_tail(d_act_1s, rows, (int64_t) n_head * dim, st);
+                        prefill_q8::zero_act_scale_tail(d_act_2s, rows, (int64_t) n_head * dim, st);
+                    }
+                    ck(cudaStreamSynchronize(st), "sync kv_cow_2seg nvfp4");
+
+                    if (out_1s) {
+                        const auto h1 = d_download(d_out_1s, n_out);
+                        const auto h2 = d_download(d_out_2s, n_out);
+                        if (std::memcmp(h1.data(), h2.data(), n_out * sizeof(float)) != 0) {
+                            const auto ds = compare_vec(h2, h1);
+                            std::fprintf(stderr,
+                                         "FAIL kv_cow_2seg nvfp4 out 0-ULP [pfx=%d rows=%d ep=%d]: "
+                                         "nans=%d max_abs=%.6e\n",
+                                         pfx_len, rows, ep, ds.nans, ds.max_abs);
+                            std::exit(1);
+                        }
+                    }
+                    if (q8_1s) {
+                        const auto q1 = d_download(d_q8_1s, q8_b);
+                        const auto q2 = d_download(d_q8_2s, q8_b);
+                        if (std::memcmp(q1.data(), q2.data(), q8_b) != 0) {
+                            std::fprintf(stderr, "FAIL kv_cow_2seg nvfp4 q8_out 0-ULP [pfx=%d rows=%d]\n",
+                                         pfx_len, rows);
+                            std::exit(1);
+                        }
+                    }
+                    if (act_1s) {
+                        const auto a1 = d_download(d_act_1s, act_b);
+                        const auto a2 = d_download(d_act_2s, act_b);
+                        if (std::memcmp(a1.data(), a2.data(), act_b) != 0) {
+                            std::fprintf(stderr, "FAIL kv_cow_2seg nvfp4 q8p_act 0-ULP [pfx=%d rows=%d]\n",
+                                         pfx_len, rows);
+                            std::exit(1);
+                        }
+                    }
+                }
+
+                // Also verify sel_sorted=false under CoW bypasses pair kernel -> 0-ULP match with pair_override(0).
+                if (pfx_len == 464 && rows == 17) {
+                    q4_qsa_pair_nvfp4_override(0);
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_sk, d_sv,
+                                          d_ids, sel_cap, d_cnt, d_out_1s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, d_qg, nullptr, 0, &pfx, false))
+                        fail("kv_cow_2seg nvfp4 sel_sorted=false ref failed");
+                    q4_qsa_pair_nvfp4_override(1);
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_sk, d_sv,
+                                          d_ids, sel_cap, d_cnt, d_out_2s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, d_qg, nullptr, 0, &pfx, false))
+                        fail("kv_cow_2seg nvfp4 sel_sorted=false pair=1 failed");
+                    ck(cudaStreamSynchronize(st), "sync cow unsorted nvfp4");
+                    const auto h1 = d_download(d_out_1s, n_out);
+                    const auto h2 = d_download(d_out_2s, n_out);
+                    if (std::memcmp(h1.data(), h2.data(), n_out * sizeof(float)) != 0)
+                        fail("kv_cow_2seg nvfp4 sel_sorted=false did not bypass pair kernel");
+                }
+
+                q4_qsa_pair_nvfp4_override(-1);
+                q4_qsa_union_override(-1);
+                q4_qsa_v3_override(-1);
+                cudaFree(d_q);
+                cudaFree(d_qg);
+                cudaFree(d_ids);
+                cudaFree(d_cnt);
+                cudaFree(d_out_1s);
+                cudaFree(d_out_2s);
+                cudaFree(d_q8_1s);
+                cudaFree(d_q8_2s);
+                cudaFree(d_act_1s);
+                cudaFree(d_act_2s);
+            }
+            cudaFree(d_pk);
+            cudaFree(d_pv);
+            cudaFree(d_sk);
+            cudaFree(d_sv);
+        }
+        std::printf("[PASS] 2-seg KV CoW 0-ULP parity (pfx_len={1,15,16,17,64,464}, rows={2,17,33}, GATE=0/1, q8_out, q8p_act)\n");
+    }
+#endif
+
     free_nvfp4_pool(pool);
 }
 
