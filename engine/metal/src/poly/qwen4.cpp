@@ -718,6 +718,7 @@ std::atomic<int> g_qsa_v3_cow_override{-1};
 std::atomic<int> g_pack_head_cow_par_override{-1};
 std::atomic<int> g_qsa_score_v3_override{-1};
 std::atomic<int> g_qsa_score_v4_override{-1};
+std::atomic<int> g_qsa_score_m3_u16_override{-1};
 
 bool qsa_topk_part_release_enabled_impl() noexcept {
     const int ov = g_qsa_topk_part_release_override.load(std::memory_order_acquire);
@@ -777,6 +778,14 @@ bool qsa_score_v4_enabled_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V4");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().qsa_score_v4;
+}
+
+bool qsa_score_m3_u16_enabled_impl() noexcept {
+    const int ov = g_qsa_score_m3_u16_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_M3_U16");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_score_m3_u16;
 }
 
 bool qsa_mpp_v3_ready() {
@@ -1018,6 +1027,27 @@ bool qsa_topk_v3_u16_ready() {
                gpu::metal::max_threads(p4) >= 256u &&
                gpu::metal::max_threads(p2) >= 256u;
     }();
+    return ok;
+}
+
+bool qsa_score_m3_u16_pso_ready_for(bool f16_idx) {
+    struct ReadySlot {
+        std::atomic<int> v{-1};
+    };
+    static ReadySlot cache[2];
+    const int idx = f16_idx ? 1 : 0;
+    const int cached = cache[idx].v.load(std::memory_order_acquire);
+    if (__builtin_expect(cached >= 0, 1)) return cached != 0;
+    bool ok = false;
+    try {
+        std::string err;
+        const char* kname = f16_idx ? "q4_qsa_score_m3_32x32_f16_u16" : "q4_qsa_score_m3_32x32_u16";
+        auto* p = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), kname, err);
+        ok = (p != nullptr && gpu::metal::max_threads(p) >= 128u);
+    } catch (...) {
+        ok = false;
+    }
+    cache[idx].v.store(ok ? 1 : 0, std::memory_order_release);
     return ok;
 }
 
@@ -7572,7 +7602,25 @@ bool q4_qsa_score_v3_u16_ready(bool f16_idx) {
            qsa_score_v3_u16_ready_for(f16_idx) &&
            qsa_topk_v3_u16_ready();
 }
+
+bool q4_metal_qsa_score_m3_u16_enabled() noexcept {
+    return qsa_score_m3_u16_enabled_impl();
+}
+
+void set_qsa_score_m3_u16_for_test(int mode) noexcept {
+    g_qsa_score_m3_u16_override.store(mode, std::memory_order_release);
+}
+
+bool q4_qsa_score_m3_u16_ready(bool f16_idx) {
+    return gpu::metal::optimize() &&
+           qsa_score_m3_u16_pso_ready_for(f16_idx) &&
+           qsa_topk_v3_u16_ready();
+}
 namespace metal_detail {
+
+const std::string& qwen4_source() {
+    return ::strata::poly::qwen4_source();
+}
 
 const std::string& qsa_mpp_source() {
     return ::strata::poly::qsa_mpp_source();
@@ -8384,6 +8432,57 @@ bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16
     return metal_detail::q4_qsa_score_v3_raw(
         idx_q, idx_pool, pool_f16, score_u16, score_stride, max_blocks, idx_heads, idx_dim, idx_block, pos, rows,
         stream, at, uniform_committed, idx_qh_scratch, idx_qh_scratch_bytes, /*force_path=*/0);
+}
+
+bool q4_qsa_score_m3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at,
+                         bool uniform_committed) {
+    if (rows <= 0 || max_blocks <= 0) return true;
+    if (!idx_q || !idx_pool || !score_u16 || idx_dim != 128 || idx_heads < 1 || idx_heads > 16 ||
+        idx_block <= 0 || score_stride < max_blocks) {
+        return false;
+    }
+    if (((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) != 0u) return false;
+    if (!qsa_score_m3_u16_pso_ready_for(pool_f16)) return false;
+
+    const uint64_t k_elem_b = pool_f16 ? 2ULL : 4ULL;
+    const size_t q_b = 4ULL * size_t(rows) * size_t(idx_heads) * 128ULL;
+    const size_t sc_b = 2ULL * size_t(rows) * size_t(score_stride);
+
+    Q4Args a;
+    a.p[0] = idx_q;
+    a.p[1] = idx_pool;
+    a.p[2] = score_u16;
+    a.p[3] = at;
+    a.pos = pos;
+    a.n[0] = score_stride;
+    a.n[1] = max_blocks;
+    a.n[2] = idx_heads;
+    a.n[3] = idx_dim;
+    a.n[4] = idx_block;
+    a.n[5] = rows;
+    a.n[6] = (((uintptr_t(score_u16) & 7u) == 0u) && ((score_stride & 3) == 0)) ? 1 : 0;
+    a.n[7] = uniform_committed ? 1 : 0;
+
+    const void* refs[4]{};
+    gpu::metal::Access modes[4]{};
+    size_t sizes[4]{};
+    size_t nr = 0;
+    refs[nr] = idx_q;     modes[nr] = gpu::metal::Access::R; sizes[nr++] = q_b;
+    refs[nr] = idx_pool;  modes[nr] = gpu::metal::Access::R; sizes[nr++] = 0ULL;
+    refs[nr] = score_u16; modes[nr] = gpu::metal::Access::W; sizes[nr++] = sc_b;
+    if (at) { refs[nr] = at; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 8ULL; }
+
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t k_b = k_elem_b * uint64_t(max_blocks) * 128ULL;
+        const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(max_blocks) * uint64_t(idx_heads) * 128ULL;
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_b + k_b + sc_b, fl);
+    }
+    run(pool_f16 ? "q4_qsa_score_m3_32x32_f16_u16" : "q4_qsa_score_m3_32x32_u16", a, stream,
+        {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 32), 1u}, 128u,
+        {refs, nr, true, nullptr, modes, sizes});
+    return true;
 }
 
 bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,

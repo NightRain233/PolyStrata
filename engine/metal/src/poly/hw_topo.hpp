@@ -269,6 +269,16 @@ inline bool is_apple9_verified_tier(const MetalHwTopo& topo) noexcept {
     return is_apple9_verified_tier(topo, topo.host_ram_bytes);
 }
 
+/// Shared backend eligibility predicate for graduated Metal 3 (MSL 3.1) `gdn_wy_m3`:
+/// eligible on Metal3Simdgroup and on Metal4Mpp strictly on verified `apple9-m4-16g`
+/// (where Apple10 Metal 4 `gdn_mpp` is OFF). Strictly false on Apple10 under Metal4Mpp
+/// and on scalar (`MmBackend::None`).
+inline bool metal_gdn_wy_m3_backend_eligible(const MetalHwTopo& topo,
+                                             bool m3_backend,
+                                             bool m4_backend) noexcept {
+    return m3_backend || (m4_backend && is_apple9_m4_tier(topo));
+}
+
 /// Tri-state policy resolution for STRATA_METAL_KV_COLD_INTERLEAVE (-1=auto, 0=off, 1=on).
 inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
                                             const MetalHwTopo& topo,
@@ -457,6 +467,7 @@ struct MetalTierDefaults {
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
     bool gdn_wy_m3 = false;               // STRATA_METAL_GDN_WY_M3 (pure MSL 3.1 simdgroup_half8x8 chunkwise WY GDN prefill)
+    bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g only)
 
     // Opt-in Apple10 candidates (strictly false on all tiers until hardware-verified)
     bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16

@@ -834,7 +834,9 @@ bool metal_gdn_wy_m3_enabled() noexcept {
     if (!metal_tier_defaults_now().gdn_wy_m3) return false;
     if (metal_m3_broad_opt_enabled()) return true;
     try {
-        return mm_backend() == MmBackend::Metal3Simdgroup;
+        const MmBackend b = mm_backend();
+        return metal_gdn_wy_m3_backend_eligible(
+            hw_topo(), b == MmBackend::Metal3Simdgroup, b == MmBackend::Metal4Mpp);
     } catch (...) {
         return false;
     }
