@@ -48,6 +48,18 @@ struct Df2BatchAttnAdaptArgs {
 };
 static_assert(sizeof(Df2BatchAttnAdaptArgs) == 3728, "Df2BatchAttnAdaptArgs size mismatch");
 
+struct Df2AttnCowPack2Args {
+    Df2BatchAttnAdaptArgs base;
+    uint8_t pair_r0[64];
+    uint8_t pair_r1[64];   // 0xFF (255) = singleton group (no second member)
+    int32_t n_groups;
+    int32_t pad0;
+    int32_t pad1;
+    int32_t pad2;
+};
+static_assert(sizeof(Df2AttnCowPack2Args) == 3872, "Df2AttnCowPack2Args size mismatch");
+static_assert(sizeof(Df2AttnCowPack2Args) <= 4096, "Df2AttnCowPack2Args must fit 4 KiB setBytes limit");
+
 struct Df2AttnCowPack2MergeArgs {
     device void* part;
     device void* ao_out;
@@ -79,18 +91,23 @@ inline bool df2_pack2_key_allowed(int k, int nprev, int lo, int window, int win_
 }
 
 // In-TGSM P=2 shared-prefix packed CoW batched DFlash2 MPP attention (4 SGs = 128 threads).
-// Packs 2 pair-homogeneous CoW requests (r0 = 2*g, r1 = 2*g + 1) with n_blk <= 4 (<= 16 Q rows/req)
-// into sQ[32, 128] so Phase A reads shared-prefix K/V once per pair (2.0x less prefix KV traffic)
-// and Phase B processes each member's private suffix + block keys while masking the other member.
+// Packs homogeneous CoW request pairs (r0 = pa.pair_r0[g], r1 = pa.pair_r1[g]) and optional singletons
+// (pa.pair_r1[g] == 0xFF: odd CoW leftovers or unshared pfx_kring == nullptr requests) with n_blk <= 4
+// (<= 16 Q rows/req) into sQ[32, 128] so Phase A reads shared-prefix K/V once per pair (2.0x less prefix
+// KV traffic) and Phase B processes private suffix + block keys while masking the other member.
 // DirectOut=true:  n_chunks == 1, writes normalized outputs directly to ao_out/xh_out/xq_out+xd_out.
-// DirectOut=false: splits Phase A across n_chunks, runs Phase B in chunk (n_chunks - 1), and writes
-//                  per-request partials to part[req][n_chunks][n_tiles][32][130] for df2_attn_cow_pack2_merge_f16.
+// DirectOut=false: splits Phase A across n_chunks (or splits Phase B private ring across n_chunks for
+//                  unshared singletons), runs private suffix + block keys in chunk (n_chunks - 1), and
+//                  writes per-request partials to part[req][n_chunks][n_tiles][32][130] for
+//                  df2_attn_cow_pack2_merge_f16.
 template <bool DirectOut>
-kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
+kernel void df2_attn_cow_pack2(constant Df2AttnCowPack2Args& pa [[buffer(0)]],
                                uint2 tg [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]]) {
+    constant Df2BatchAttnAdaptArgs& a = pa.base;
+
     threadgroup uint4 sBuf[64 * 16];
     threadgroup float sS[32 * 32];
     threadgroup half  sP[32 * 32];
@@ -117,8 +134,10 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
     const int tile_idx = int(tg.x) - pair_idx * n_tiles;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx - kvh * q_tiles;
-    const int r0 = pair_idx * 2;
-    const int r1 = r0 + 1;
+    const int r0 = int(pa.pair_r0[pair_idx]);
+    const int r1_raw = int(pa.pair_r1[pair_idx]);
+    const bool has_r1 = (r1_raw != 255);
+    const int r1 = has_r1 ? r1_raw : r0;
 
     const int n_chunks = DirectOut ? 1 : a.n_chunks;
     const int chunk = DirectOut ? 0 : int(tg.y);
@@ -133,36 +152,50 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
     long ep_arr[2];
 #pragma clang loop unroll(full)
     for (int m = 0; m < 2; ++m) {
-        const int req = r0 + m;
-        const ulong mbase = ulong(req) * ulong(a.meta_stride);
-        const int s_m = meta[mbase + ulong(a.s_off)];
-        const int lo_m = (window > 0 && s_m - (window - 1) > 0) ? (s_m - (window - 1)) : 0;
-        int ps_m = (a.pfx_s_off >= 0) ? meta[mbase + ulong(a.pfx_s_off)] : a.pfx_s[req];
-        if (ps_m < 0) ps_m = 0;
-        const int nprev_m = max(0, s_m - lo_m);
-        const int p_end_m = min(s_m, ps_m);
-        const int n_pfx_m = max(0, min(nprev_m, p_end_m - lo_m));
-        s_arr[m] = s_m;
-        lo_arr[m] = lo_m;
-        p_end_arr[m] = p_end_m;
-        nprev_arr[m] = nprev_m;
-        nkeys_arr[m] = nprev_m + n_blk;
-        k_priv_start_arr[m] = n_pfx_m;
-        ep_arr[m] = (a.tag[req] != nullptr) ? (long(meta[mbase + ulong(a.ep_off)]) << 32) : 0L;
+        if (m == 1 && !has_r1) {
+            s_arr[1] = 0;
+            lo_arr[1] = 0;
+            p_end_arr[1] = 0;
+            nprev_arr[1] = 0;
+            nkeys_arr[1] = 0;
+            k_priv_start_arr[1] = 0;
+            ep_arr[1] = 0L;
+        } else {
+            const int req = (m == 0) ? r0 : r1;
+            const ulong mbase = ulong(req) * ulong(a.meta_stride);
+            const int s_m = meta[mbase + ulong(a.s_off)];
+            const int lo_m = (window > 0 && s_m - (window - 1) > 0) ? (s_m - (window - 1)) : 0;
+            int ps_m = 0;
+            if (a.pfx_kring[req] != nullptr && a.pfx_vring[req] != nullptr) {
+                ps_m = (a.pfx_s_off >= 0) ? meta[mbase + ulong(a.pfx_s_off)] : a.pfx_s[req];
+                if (ps_m < 0) ps_m = 0;
+            }
+            const int nprev_m = max(0, s_m - lo_m);
+            const int p_end_m = min(s_m, ps_m);
+            const int n_pfx_m = max(0, min(nprev_m, p_end_m - lo_m));
+            s_arr[m] = s_m;
+            lo_arr[m] = lo_m;
+            p_end_arr[m] = p_end_m;
+            nprev_arr[m] = nprev_m;
+            nkeys_arr[m] = nprev_m + n_blk;
+            k_priv_start_arr[m] = n_pfx_m;
+            ep_arr[m] = (a.tag[req] != nullptr) ? (long(meta[mbase + ulong(a.ep_off)]) << 32) : 0L;
+        }
     }
 
-    // Shared prefix pointers and epoch are guaranteed identical across (r0, r1) by host eligibility.
+    // Shared prefix pointers and epoch are guaranteed identical across (r0, r1) for pairs by host eligibility.
     device const half* pfx_kring = static_cast<device const half*>(a.pfx_kring[r0]);
     device const half* pfx_vring = static_cast<device const half*>(a.pfx_vring[r0]);
     device const long* pfx_tag = static_cast<device const long*>(a.pfx_tag[r0]);
-    const long pfx_ep = (pfx_tag != nullptr) ? (long(a.pfx_epoch[r0]) << 32) : 0L;
+    const bool pfx_valid = (pfx_kring != nullptr && pfx_vring != nullptr);
+    const long pfx_ep = (pfx_valid && pfx_tag != nullptr) ? (long(a.pfx_epoch[r0]) << 32) : 0L;
 
     // Load 32 packed queries into sQ[32, 128]:
-    // qi in 0..15 -> r0 (q_row = 0..3, g = 0..3); qi in 16..31 -> r1 (q_row = 0..3, g = 0..3).
+    // qi in 0..15 -> r0 (q_row = 0..3, g = 0..3); qi in 16..31 -> r1 (or 0 for singleton groups).
     const ulong q_req_stride = ulong(n_blk) * ulong(n_heads) * ulong(kHd);
     device const float* q_base = static_cast<device const float*>(a.q);
     device const float* q_req0 = q_base + ulong(r0) * q_req_stride;
-    device const float* q_req1 = q_base + ulong(r1) * q_req_stride;
+    device const float* q_req1 = has_r1 ? (q_base + ulong(r1) * q_req_stride) : q_req0;
     const float scale = rsqrt(float(kHd));
     const int qh0 = kvh * gqa + qt * 4;
 #pragma clang loop unroll(full)
@@ -172,7 +205,7 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
         const int q_loc_load = qi_load & 15;
         const int r_load = q_loc_load >> 2;
         half4 qh4 = half4(0.0h);
-        if (r_load < n_blk) {
+        if ((mem_load == 0 || has_r1) && r_load < n_blk) {
             const int g_load = q_loc_load & 3;
             device const float* q_src = (mem_load == 0) ? q_req0 : q_req1;
             const ulong q_off = (ulong(r_load) * ulong(n_heads) + ulong(qh0 + g_load)) * ulong(kHd) + ulong(lane) * 4ul;
@@ -221,8 +254,8 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
     bool have_accum = false;
 
     // ---- Phase A: Shared Prefix [p_pfx_begin, p_pfx_end) read once for both requests ----
-    const bool has_pfx0 = (k_priv_start_arr[0] > 0);
-    const bool has_pfx1 = (k_priv_start_arr[1] > 0);
+    const bool has_pfx0 = pfx_valid && (k_priv_start_arr[0] > 0);
+    const bool has_pfx1 = has_r1 && pfx_valid && (k_priv_start_arr[1] > 0);
     int p_pfx_begin = 0;
     int p_pfx_end = 0;
     if (has_pfx0 && has_pfx1) {
@@ -307,7 +340,7 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
             const int c_k = (((c_idx + qi) & 7) << 2) + j;
             const int p = p_sub + c_k;
             float v = -INFINITY;
-            if (q_row < n_blk && s_valid[c_k] != 0 &&
+            if ((mem == 0 || has_r1) && q_row < n_blk && s_valid[c_k] != 0 &&
                 p >= lo_self && p < p_end_self &&
                 (window <= 0 || p > win_min_p)) {
                 v = sS[qi * 32 + c_k] * kLog2E;
@@ -366,18 +399,34 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
         have_accum = true;
     }
 
-    // ---- Phase B: Private Suffix + Block Keys per member (in chunk n_chunks - 1 when !DirectOut) ----
-    if (DirectOut || chunk == n_chunks - 1) {
+    // ---- Phase B: Private Suffix + Block Keys per member ----
+    // For CoW pairs and CoW singletons, Phase A splits the shared prefix across chunks and Phase B runs in
+    // chunk (n_chunks - 1). For unshared singletons (pfx_kring == nullptr), Phase A is empty, so split the
+    // private ring [0, nprev_m) across all n_chunks in 32-key tiles and append block keys in chunk (n_chunks - 1).
+    const bool unshared_singleton = (!has_r1 && !pfx_valid);
+    if (DirectOut || unshared_singleton || chunk == n_chunks - 1) {
         const ulong kv_blk_req_stride = ulong(n_blk) * ulong(n_kv) * ulong(kHd);
         device const float* kblk_base = static_cast<device const float*>(a.kblk);
         device const float* vblk_base = static_cast<device const float*>(a.vblk);
+        const int n_mem = has_r1 ? 2 : 1;
 
-        for (int m = 0; m < 2; ++m) {
-            const int req_m = r0 + m;
+        for (int m = 0; m < n_mem; ++m) {
+            const int req_m = (m == 0) ? r0 : r1;
             const int lo_m = lo_arr[m];
             const int nprev_m = nprev_arr[m];
-            const int k_priv_begin = k_priv_start_arr[m];
-            const int k_priv_end = nkeys_arr[m];
+            int k_priv_begin = k_priv_start_arr[m];
+            int k_priv_end = nkeys_arr[m];
+            if constexpr (!DirectOut) {
+                if (unshared_singleton) {
+                    const int n_priv_tiles = (nprev_m + 31) / 32;
+                    const int tiles_per_chunk = (n_priv_tiles + n_chunks - 1) / n_chunks;
+                    const int c_off_begin = chunk * tiles_per_chunk * 32;
+                    k_priv_begin = min(c_off_begin, nprev_m);
+                    k_priv_end = (chunk == n_chunks - 1)
+                                     ? nkeys_arr[0]
+                                     : min(c_off_begin + tiles_per_chunk * 32, nprev_m);
+                }
+            }
             const long ep_m = ep_arr[m];
             device const half* kring_m = static_cast<device const half*>(a.kring[req_m]);
             device const half* vring_m = static_cast<device const half*>(a.vring[req_m]);
@@ -545,12 +594,13 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
         for (int it = 0; it < 8; ++it) {
             const int qi_o = it * 4 + int(sg);
             const int mem_o = qi_o >> 4;
+            if (mem_o == 1 && !has_r1) continue;
             const int q_loc_o = qi_o & 15;
             const int r_o = q_loc_o >> 2;
             if (r_o >= n_blk) continue;
             const int g_o = q_loc_o & 3;
             const int qh = qh0 + g_o;
-            const int req = r0 + mem_o;
+            const int req = (mem_o == 0) ? r0 : r1;
             const int grow = req * n_blk + r_o;
             const float inv_l = s_fac[qi_o];
             const ulong out_base = (ulong(grow) * ulong(n_heads) + ulong(qh)) * ulong(kHd);
@@ -577,8 +627,8 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
         device float* part_base = static_cast<device float*>(a.part);
         const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul;
 
-        if (j == 0 && q_row < n_blk) {
-            const int req = r0 + mem;
+        if (j == 0 && (mem == 0 || has_r1) && q_row < n_blk) {
+            const int req = (mem == 0) ? r0 : r1;
             device float* pbase = part_base + ulong(req) * part_per_req + (chunk_tile_base + ulong(q_loc)) * 130ul;
             pbase[0] = (m_run == -INFINITY) ? -INFINITY : (m_run * kLn2);
             pbase[1] = l_run;
@@ -589,8 +639,8 @@ kernel void df2_attn_cow_pack2(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
                 const int row_qi = int(ix[1]);
                 const int row_mem = row_qi >> 4;
                 const int row_qloc = row_qi & 15;
-                if ((row_qloc >> 2) < n_blk) {
-                    const int req = r0 + row_mem;
+                if ((row_mem == 0 || has_r1) && (row_qloc >> 2) < n_blk) {
+                    const int req = (row_mem == 0) ? r0 : r1;
                     part_base[ulong(req) * part_per_req + (chunk_tile_base + ulong(row_qloc)) * 130ul +
                               2ul + ulong(ix[0])] = tot[i];
                 }

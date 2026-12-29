@@ -186,6 +186,28 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     expect(p::metal_df2_attn_cow_pack2_select_chunks(16, 4, 0) == 0, "invalid override=34 -> 0");
     p::metal_df2_attn_cow_pack2_chunks_override(0);
 
+    // 3b. Group-based chunk selector math (pairs + singletons, 128-TG target)
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(1, 4, 0) == 32, "groups=1 x4 -> c=32");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(2, 4, 0) == 16, "groups=2 x4 -> c=16");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(3, 4, 0) == 16, "groups=3 x4 -> c=16");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(7, 4, 0) == 8, "groups=7 x4 -> c=8");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, 0) == 4, "groups=9 x4 -> c=4 (144 TGs)");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, 2) == 2, "groups=9 x4 max=2 -> c=2");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(32, 4, 0) == 1, "groups=32 x4 -> c=1 (128 TGs)");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(63, 4, 0) == 1, "groups=63 x4 -> c=1 (252 TGs)");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(0, 4, 0) == 0, "groups=0 -> 0");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(-1, 4, 0) == 0, "groups=-1 -> 0");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 0, 0) == 0, "groups n_tiles=0 -> 0");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, -1) == 0, "groups max_chunks=-1 -> 0");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, 34) == 0, "groups max_chunks=34 -> 0");
+    p::metal_df2_attn_cow_pack2_chunks_override(8);
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, 4) == 0, "groups ov=8 > max_chunks=4 -> 0");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, 8) == 8, "groups ov=8 == max_chunks=8 -> 8");
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, 0) == 8, "groups ov=8 max=0 -> 8");
+    p::metal_df2_attn_cow_pack2_chunks_override(34);
+    expect(p::metal_df2_attn_cow_pack2_select_chunks_groups(9, 4, 0) == 0, "groups invalid ov=34 -> 0");
+    p::metal_df2_attn_cow_pack2_chunks_override(0);
+
     // 4. Default-OFF 0-byte alloc + fail-closed rejection checks (0 dispatches)
     Buffer dummy_q(4096), dummy_kb(4096), dummy_vb(4096), dummy_meta(256), dummy_out(4096), dummy_part(4096);
     Buffer dummy_pk0(4096), dummy_pv0(4096), dummy_pt0(256);
@@ -249,16 +271,45 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     { auto a = make_valid_args(); a.n_blk = 5; check_reject(a, "reject n_blk=5"); }
     { auto a = make_valid_args(); a.n_blk = 8; check_reject(a, "reject n_blk=8"); }
     { auto a = make_valid_args(); a.n_spec = 1; check_reject(a, "reject n_spec=1"); }
-    { auto a = make_valid_args(); a.n_reqs = 1; check_reject(a, "reject odd n_reqs=1"); }
-    { auto a = make_valid_args(); a.n_reqs = 3; check_reject(a, "reject odd n_reqs=3"); }
+    { auto a = make_valid_args(); a.n_reqs = 1; check_reject(a, "reject n_reqs=1"); }
+    { auto a = make_valid_args(); a.n_reqs = 65; check_reject(a, "reject n_reqs=65"); }
     { auto a = make_valid_args(); a.n_reqs = 66; check_reject(a, "reject n_reqs=66"); }
-    { auto a = make_valid_args(); a.pfx_kring[1] = dummy_pk1.ptr; check_reject(a, "reject mixed pfx_kring in pair"); }
-    { auto a = make_valid_args(); a.pfx_vring[1] = dummy_pv1.ptr; check_reject(a, "reject mixed pfx_vring in pair"); }
-    { auto a = make_valid_args(); a.pfx_tag[1] = dummy_pt1.ptr; check_reject(a, "reject mixed pfx_tag in pair"); }
-    { auto a = make_valid_args(); a.pfx_tag[1] = nullptr; check_reject(a, "reject null vs non-null pfx_tag in pair"); }
-    { auto a = make_valid_args(); a.pfx_epoch[1] = 2; check_reject(a, "reject mixed pfx_epoch in pair"); }
-    { auto a = make_valid_args(); a.pfx_kring[0] = nullptr; a.pfx_kring[1] = nullptr; check_reject(a, "reject null pfx_kring"); }
+    { auto a = make_valid_args(); a.n_reqs = 2; a.pfx_kring[1] = dummy_pk1.ptr; check_reject(a, "reject n_paired=0 distinct pfx_kring"); }
+    { auto a = make_valid_args(); a.n_reqs = 2; a.pfx_vring[1] = dummy_pv1.ptr; check_reject(a, "reject n_paired=0 distinct pfx_vring"); }
+    { auto a = make_valid_args(); a.n_reqs = 2; a.pfx_tag[1] = dummy_pt1.ptr; check_reject(a, "reject n_paired=0 distinct pfx_tag"); }
+    { auto a = make_valid_args(); a.n_reqs = 2; a.pfx_tag[1] = nullptr; check_reject(a, "reject n_paired=0 null vs non-null pfx_tag"); }
+    { auto a = make_valid_args(); a.n_reqs = 2; a.pfx_epoch[1] = 2; check_reject(a, "reject n_paired=0 distinct pfx_epoch"); }
+    {
+        auto a = make_valid_args();
+        a.n_reqs = 2;
+        a.pfx_kring[0] = nullptr;
+        a.pfx_vring[0] = nullptr;
+        a.pfx_tag[0] = nullptr;
+        a.kring[0] = dummy_pk1.ptr;
+        a.vring[0] = dummy_pv1.ptr;
+        check_reject(a, "reject n_paired=0 1 null + 1 non-null pfx");
+    }
+    {
+        auto a = make_valid_args();
+        for (int r = 0; r < 4; ++r) {
+            a.pfx_kring[r] = nullptr;
+            a.pfx_vring[r] = nullptr;
+            a.pfx_tag[r] = nullptr;
+            a.kring[r] = dummy_pk1.ptr;
+            a.vring[r] = dummy_pv1.ptr;
+        }
+        check_reject(a, "reject n_paired=0 all-null pfx_kring");
+    }
+    { auto a = make_valid_args(); a.pfx_kring[0] = nullptr; check_reject(a, "reject half-null pfx_kring"); }
+    { auto a = make_valid_args(); a.pfx_vring[0] = nullptr; check_reject(a, "reject half-null pfx_vring"); }
     { auto a = make_valid_args(); a.kring[0] = dummy_pk1.ptr; a.vring[0] = nullptr; check_reject(a, "reject half-null priv ring"); }
+    {
+        auto a = make_valid_args();
+        a.pfx_kring[0] = nullptr;
+        a.pfx_vring[0] = nullptr;
+        a.pfx_tag[0] = nullptr;
+        check_reject(a, "reject req with neither priv nor pfx ring");
+    }
     { auto a = make_valid_args(); a.ao_out = nullptr; check_reject(a, "reject all outputs null"); }
     { auto a = make_valid_args(); a.xq_out = dummy_out.ptr; a.xd_out = nullptr; check_reject(a, "reject xq without xd"); }
     { auto a = make_valid_args(); a.part = nullptr; a.n_chunks = 0; check_reject(a, "reject chunked with null part"); }
@@ -886,6 +937,618 @@ int test_pack2_vs_adapt_parity(g::Stream s, std::mt19937& rng) {
 }
 
 // ============================================================================
+// Test 3b: Homogeneous-Subset Pairing, Odd n_reqs, Unshared Singletons & Mixed ICB
+// ============================================================================
+
+struct SubsetCase {
+    const char* name;
+    int n_reqs;
+    int ring_slots;
+    int window;
+    int n_heads;
+    int n_kv;
+    int n_blk;
+    int is_causal;
+    int n_groups_expect;
+    int pack2_chunks_ov;  // 0 = auto, >0 = explicit
+    int adapt_chunks;
+    std::vector<int> pfx_group;  // -1 = unshared (pfx_kring=nullptr), >=0 = shared prefix id
+    std::vector<int> s_vec;
+    std::vector<int> pfx_s_vec;
+    std::vector<bool> null_priv;  // optional per-req flag: true -> kring/vring/tag = nullptr
+};
+
+int run_subset_case(g::Stream s, std::mt19937& rng, const SubsetCase& tc) {
+    ResetOverrides guard;
+    p::metal_df2_attn_1pass_set_override(1);
+    p::metal_df2_ring_cow_set_override(1);
+
+    const int gqa = tc.n_heads / tc.n_kv;
+    const int q_tiles = gqa / 4;
+    const int n_tiles = tc.n_kv * q_tiles;
+    const int hq = tc.n_heads * kHd;
+    const int kv = tc.n_kv * kHd;
+    const size_t ring_elems = size_t(tc.n_kv) * size_t(tc.ring_slots) * size_t(kHd);
+
+    const size_t q_n = size_t(tc.n_reqs * tc.n_blk) * size_t(hq);
+    const size_t kvb_n = size_t(tc.n_reqs * tc.n_blk) * size_t(kv);
+    const size_t xd_n = size_t(tc.n_reqs * tc.n_blk) * size_t(hq >> 5);
+    const size_t canary_n = 256u;
+
+    auto h_q = rand_f32(q_n, rng, -0.5f, 0.5f);
+    auto h_kb = rand_f32(kvb_n, rng, -0.4f, 0.4f);
+    auto h_vb = rand_f32(kvb_n, rng, -0.4f, 0.4f);
+
+    int max_pg = -1;
+    for (int pg : tc.pfx_group) max_pg = std::max(max_pg, pg);
+    const int n_pfx_groups = std::max(1, max_pg + 1);
+    const size_t n_pfx_sz = static_cast<size_t>(n_pfx_groups);
+    std::vector<std::unique_ptr<Buffer>> d_pk(n_pfx_sz);
+    std::vector<std::unique_ptr<Buffer>> d_pv(n_pfx_sz);
+    std::vector<std::unique_ptr<Buffer>> d_pt(n_pfx_sz);
+    std::vector<int> pfx_epochs(size_t(n_pfx_groups), 0);
+    for (int g = 0; g < n_pfx_groups; ++g) {
+        pfx_epochs[size_t(g)] = 3 + g * 4;
+        int pfx_hi = tc.ring_slots;
+        for (int r = 0; r < tc.n_reqs; ++r) {
+            if (tc.pfx_group[size_t(r)] == g) {
+                pfx_hi = std::max(pfx_hi, tc.pfx_s_vec[size_t(r)]);
+            }
+        }
+        const int pfx_lo = std::max(0, pfx_hi - tc.ring_slots);
+        auto hpk = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+        auto hpv = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+        std::vector<int64_t> hpt(size_t(tc.ring_slots), -1);
+        for (int pos = pfx_lo; pos < pfx_hi; ++pos) {
+            hpt[size_t(pos % tc.ring_slots)] = (int64_t(pfx_epochs[size_t(g)]) << 32) | int64_t(pos);
+        }
+        d_pk[size_t(g)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+        d_pv[size_t(g)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+        d_pt[size_t(g)] = std::make_unique<Buffer>(size_t(tc.ring_slots) * sizeof(int64_t));
+        d_pk[size_t(g)]->put(hpk.data(), ring_elems * sizeof(uint16_t));
+        d_pv[size_t(g)]->put(hpv.data(), ring_elems * sizeof(uint16_t));
+        d_pt[size_t(g)]->put(hpt.data(), size_t(tc.ring_slots) * sizeof(int64_t));
+    }
+
+    std::vector<std::unique_ptr<Buffer>> d_kr(size_t(tc.n_reqs));
+    std::vector<std::unique_ptr<Buffer>> d_vr(size_t(tc.n_reqs));
+    std::vector<std::unique_ptr<Buffer>> d_tg(size_t(tc.n_reqs));
+    std::vector<int32_t> h_meta(size_t(tc.n_reqs) * 4u, 0);
+
+    // Build distinct private rings quickly even at 32K by tiling a 128K random pool at per-request offsets.
+    constexpr size_t kPoolElems = 131072u;
+    std::vector<uint16_t> pool_k, pool_v, buf_k, buf_v;
+    if (tc.ring_slots > 512) {
+        pool_k = f32_to_f16_vec(rand_f32(kPoolElems, rng, -0.4f, 0.4f));
+        pool_v = f32_to_f16_vec(rand_f32(kPoolElems, rng, -0.4f, 0.4f));
+        buf_k.resize(ring_elems);
+        buf_v.resize(ring_elems);
+    }
+    for (int r = 0; r < tc.n_reqs; ++r) {
+        const int ep = 11 + (r & 7);
+        const int s_r = tc.s_vec[size_t(r)];
+        const bool no_priv = !tc.null_priv.empty() && tc.null_priv[size_t(r)];
+        if (!no_priv) {
+            const int lo_r = (tc.window > 0 && s_r - (tc.window - 1) > 0) ? (s_r - (tc.window - 1)) : 0;
+            std::vector<int64_t> htg(size_t(tc.ring_slots), -1);
+            for (int pos = lo_r; pos < s_r; ++pos) {
+                htg[size_t(pos % tc.ring_slots)] = (int64_t(ep) << 32) | int64_t(pos);
+            }
+            d_kr[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+            d_vr[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+            d_tg[size_t(r)] = std::make_unique<Buffer>(size_t(tc.ring_slots) * sizeof(int64_t));
+            if (tc.ring_slots <= 512) {
+                auto hk = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+                auto hv = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+                d_kr[size_t(r)]->put(hk.data(), ring_elems * sizeof(uint16_t));
+                d_vr[size_t(r)]->put(hv.data(), ring_elems * sizeof(uint16_t));
+            } else {
+                const size_t base_off = (size_t(r) * 7919u) & 65535u;
+                for (size_t pos = 0; pos < ring_elems; pos += 65536u) {
+                    const size_t chunk = std::min<size_t>(65536u, ring_elems - pos);
+                    const size_t src_off = (base_off + (pos >> 16) * 257u) & 65535u;
+                    std::memcpy(buf_k.data() + pos, pool_k.data() + src_off, chunk * sizeof(uint16_t));
+                    std::memcpy(buf_v.data() + pos, pool_v.data() + src_off, chunk * sizeof(uint16_t));
+                }
+                d_kr[size_t(r)]->put(buf_k.data(), ring_elems * sizeof(uint16_t));
+                d_vr[size_t(r)]->put(buf_v.data(), ring_elems * sizeof(uint16_t));
+            }
+            d_tg[size_t(r)]->put(htg.data(), size_t(tc.ring_slots) * sizeof(int64_t));
+        }
+        h_meta[size_t(r * 4 + 1)] = s_r;
+        h_meta[size_t(r * 4 + 2)] = ep;
+        h_meta[size_t(r * 4 + 3)] = tc.pfx_s_vec[size_t(r)];
+    }
+
+    Buffer d_q(h_q), d_kb(h_kb), d_vb(h_vb);
+    Buffer d_meta(h_meta.size() * sizeof(int32_t));
+    d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+    p::metal_df2_attn_cow_pack2_chunks_override(tc.pack2_chunks_ov);
+    const int want_c = p::metal_df2_attn_cow_pack2_select_chunks_groups(tc.n_groups_expect, n_tiles, 0);
+    p::metal_df2_attn_cow_pack2_chunks_override(0);
+    const int max_chunks_needed = std::max(tc.adapt_chunks, std::max(want_c, tc.pack2_chunks_ov));
+    const size_t part_elems = size_t(tc.n_reqs) * size_t(std::max(1, max_chunks_needed)) * size_t(n_tiles) * 32u * 130u;
+    Buffer d_part(part_elems * sizeof(float));
+
+    Buffer d_ao_ref(q_n * sizeof(float)), d_xh_ref(q_n * sizeof(uint16_t));
+    Buffer d_xq_ref(q_n), d_xd_ref(xd_n * sizeof(float));
+
+    std::vector<float> ao_init(q_n + canary_n, kCanaryF32);
+    std::vector<uint16_t> xh_init(q_n + canary_n, kCanaryH16);
+    std::vector<int8_t> xq_init(q_n + canary_n, kCanaryI8);
+    std::vector<float> xd_init(xd_n + canary_n, kCanaryF32);
+    Buffer d_ao_p2(ao_init);
+    Buffer d_xh_p2(xh_init.size() * sizeof(uint16_t));
+    d_xh_p2.put(xh_init.data(), xh_init.size() * sizeof(uint16_t));
+    Buffer d_xq_p2(xq_init.size());
+    d_xq_p2.put(xq_init.data(), xq_init.size());
+    Buffer d_xd_p2(xd_init);
+
+    auto make_args = [&](int n_chunks, Buffer& dao, Buffer& dxh, Buffer& dxq, Buffer& dxd) {
+        p::Df2BatchAttnAdaptArgs a{};
+        a.q = d_q.ptr;
+        a.kblk = d_kb.ptr;
+        a.vblk = d_vb.ptr;
+        a.meta = d_meta.ptr;
+        a.part = (n_chunks == 1) ? nullptr : d_part.ptr;
+        a.ao_out = dao.ptr;
+        a.xh_out = dxh.ptr;
+        a.xq_out = dxq.ptr;
+        a.xd_out = dxd.ptr;
+        for (int r = 0; r < tc.n_reqs; ++r) {
+            if (d_kr[size_t(r)]) {
+                a.kring[r] = d_kr[size_t(r)]->ptr;
+                a.vring[r] = d_vr[size_t(r)]->ptr;
+                a.tag[r] = d_tg[size_t(r)]->ptr;
+            }
+            const int pg = tc.pfx_group[size_t(r)];
+            if (pg >= 0) {
+                a.pfx_kring[r] = d_pk[size_t(pg)]->ptr;
+                a.pfx_vring[r] = d_pv[size_t(pg)]->ptr;
+                a.pfx_tag[r] = d_pt[size_t(pg)]->ptr;
+                a.pfx_s[r] = tc.pfx_s_vec[size_t(r)];
+                a.pfx_epoch[r] = pfx_epochs[size_t(pg)];
+            }
+        }
+        a.ring_slots = tc.ring_slots;
+        a.window = tc.window;
+        a.n_heads = tc.n_heads;
+        a.n_kv = tc.n_kv;
+        a.q_tiles = q_tiles;
+        a.n_blk = tc.n_blk;
+        a.is_causal = tc.is_causal;
+        a.n_spec = 0;
+        a.n_reqs = tc.n_reqs;
+        a.meta_stride = 4;
+        a.s_off = 1;
+        a.ep_off = 2;
+        a.pfx_s_off = 3;
+        a.n_chunks = n_chunks;
+        return a;
+    };
+
+    // Baseline: df2_attn_adapt_batch_f16_mpp (trim OFF)
+    p::metal_df2_causal_trim_blk_set_override(0);
+    p::metal_df2_attn_cow_pack2_chunks_override(0);
+    ck(g::memset_device(d_part.ptr, 0xFF, part_elems * sizeof(float)));
+    auto a_ref = make_args(tc.adapt_chunks, d_ao_ref, d_xh_ref, d_xq_ref, d_xd_ref);
+    const bool ok_ref = p::metal_df2_batch_attn_adapt_try(a_ref, h_meta.size() * sizeof(int32_t), true, s);
+    ck(g::stream_synchronize(s));
+
+    // Candidate: direct metal_df2_attn_cow_pack2_try() (trim ON)
+    p::metal_df2_causal_trim_blk_set_override(1);
+    p::metal_df2_attn_cow_pack2_chunks_override(tc.pack2_chunks_ov);
+    ck(g::memset_device(d_part.ptr, 0xFF, part_elems * sizeof(float)));
+    const size_t alloc_before = g::metal::current_allocated_bytes();
+    const uint64_t disp_before = g::metal::stats().dispatches;
+    auto a_p2 = make_args(want_c == 1 ? 1 : 0, d_ao_p2, d_xh_p2, d_xq_p2, d_xd_p2);
+    const bool ok_p2 = p::metal_df2_attn_cow_pack2_try(a_p2, h_meta.size() * sizeof(int32_t), s);
+    const uint64_t disp_delta = g::metal::stats().dispatches - disp_before;
+    const size_t alloc_after = g::metal::current_allocated_bytes();
+    ck(g::stream_synchronize(s));
+
+    if (!ok_ref || !ok_p2) {
+        std::printf("FAIL %s: launch failed (ref=%d p2=%d)\n", tc.name, int(ok_ref), int(ok_p2));
+        return 1;
+    }
+
+    auto h_ao_ref = d_ao_ref.read<float>(q_n);
+    auto h_xh_ref = d_xh_ref.read<uint16_t>(q_n);
+    auto h_xq_ref = d_xq_ref.read<int8_t>(q_n);
+    auto h_xd_ref = d_xd_ref.read<float>(xd_n);
+
+    auto h_ao_p2 = d_ao_p2.read<float>(q_n + canary_n);
+    auto h_xh_p2 = d_xh_p2.read<uint16_t>(q_n + canary_n);
+    auto h_xq_p2 = d_xq_p2.read<int8_t>(q_n + canary_n);
+    auto h_xd_p2 = d_xd_p2.read<float>(xd_n + canary_n);
+
+    const auto dao = compare_f32(h_ao_p2, h_ao_ref, q_n);
+    const auto dxh = compare_f16(h_xh_p2, h_xh_ref, q_n);
+    const auto dq8 = compare_q8_dequant(h_xq_p2, h_xd_p2, h_xq_ref, h_xd_ref, q_n);
+
+    int canary_bad = 0;
+    for (size_t i = 0; i < canary_n; ++i) {
+        if (h_ao_p2[q_n + i] != kCanaryF32) ++canary_bad;
+        if (h_xh_p2[q_n + i] != kCanaryH16) ++canary_bad;
+        if (h_xq_p2[q_n + i] != kCanaryI8) ++canary_bad;
+        if (h_xd_p2[xd_n + i] != kCanaryF32) ++canary_bad;
+    }
+    const uint64_t expect_disp = (want_c == 1) ? 1ULL : 2ULL;
+    const bool ok = (dao.nonfin == 0 && dxh.nonfin == 0 && dq8.nonfin == 0 &&
+                     dao.max_abs < 5e-5f && dxh.max_abs < 2e-3f && dq8.max_abs < 2e-2f &&
+                     canary_bad == 0 && disp_delta == expect_disp && alloc_after == alloc_before);
+    std::printf("%s (g=%d, c=%d, disp=%llu): %s (ao=%.3e xh=%.3e q8=%.3e canary=%d extra_bytes=%zu)\n",
+                tc.name, tc.n_groups_expect, want_c, static_cast<unsigned long long>(disp_delta),
+                ok ? "PASS" : "FAIL", dao.max_abs, dxh.max_abs, dq8.max_abs,
+                canary_bad, alloc_after - alloc_before);
+    return ok ? 0 : 1;
+}
+
+int test_pack2_subset_and_singleton_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+
+    // 1. Live 16x32K repro: reqs {0, 3} unshared (pfx=nullptr, full private ring),
+    //    remaining 14 share pfx0 -> 7 pairs + 2 unshared singletons (n_groups = 9), c=1 and c=4 (auto).
+    for (int ov : {1, 0}) {
+        SubsetCase tc{};
+        tc.name = (ov == 1) ? "pack2_subset_16x32K_14cow_2unshared_c1"
+                            : "pack2_subset_16x32K_14cow_2unshared_c4";
+        tc.n_reqs = 16; tc.ring_slots = 32768; tc.window = 0;
+        tc.n_heads = 16; tc.n_kv = 1; tc.n_blk = 4; tc.is_causal = 1;
+        tc.n_groups_expect = 9;
+        tc.pack2_chunks_ov = ov; tc.adapt_chunks = (ov == 1) ? 1 : 4;
+        tc.pfx_group = {-1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const int suf[16] = {10, 0, 17, 45, 32, 33, 64, 65, 99, 0, 7, 31, 48, 80, 111, 3};
+        tc.s_vec.resize(16);
+        tc.pfx_s_vec.resize(16);
+        for (int r = 0; r < 16; ++r) {
+            tc.s_vec[size_t(r)] = 32000 + suf[r];
+            // Include non-zero dummy meta[pfx_s_off] on req 0 to prove kernel forces ps_m = 0 when pfx_kring == nullptr.
+            tc.pfx_s_vec[size_t(r)] = (r == 0) ? 16000 : ((r == 3) ? 0 : 32000);
+        }
+        bad += run_subset_case(s, rng, tc);
+    }
+
+    // 2. Odd n_reqs=5: 3 share pfx0 (1 pair + 1 CoW singleton) + 2 share pfx1 (1 pair),
+    //    interleaved [pfx0, pfx1, pfx0, pfx1, pfx0] -> n_groups = 3, c=1 and c=4.
+    for (int ov : {1, 4}) {
+        SubsetCase tc{};
+        tc.name = (ov == 1) ? "pack2_subset_odd5_interleaved_c1"
+                            : "pack2_subset_odd5_interleaved_c4";
+        tc.n_reqs = 5; tc.ring_slots = 512; tc.window = 0;
+        tc.n_heads = 16; tc.n_kv = 1; tc.n_blk = 3; tc.is_causal = 1;
+        tc.n_groups_expect = 3;
+        tc.pack2_chunks_ov = ov; tc.adapt_chunks = ov;
+        tc.pfx_group = {0, 1, 0, 1, 0};
+        tc.s_vec = {310, 260, 345, 290, 300};
+        tc.pfx_s_vec = {256, 200, 256, 200, 256};
+        bad += run_subset_case(s, rng, tc);
+    }
+
+    // 3. Non-adjacent multi-prefix + unshared mix (n_reqs=7):
+    //    [null(nprev=0), pfx0, pfx1, null(nprev=100), pfx0, pfx1, pfx0] -> 2 pairs + 3 singletons (n_groups = 5),
+    //    both c=1 (DirectOut) and c=8 (auto: 5*4=20 -> c=8, 160 TGs).
+    for (int ov : {1, 0}) {
+        SubsetCase tc{};
+        tc.name = (ov == 1) ? "pack2_subset_mix7_nprev0_100_c1"
+                            : "pack2_subset_mix7_nprev0_100_c8";
+        tc.n_reqs = 7; tc.ring_slots = 512; tc.window = 0;
+        tc.n_heads = 16; tc.n_kv = 1; tc.n_blk = 4; tc.is_causal = 1;
+        tc.n_groups_expect = 5;
+        tc.pack2_chunks_ov = ov; tc.adapt_chunks = (ov == 1) ? 1 : 8;
+        tc.pfx_group = {-1, 0, 1, -1, 0, 1, 0};
+        tc.s_vec = {0, 220, 190, 100, 240, 205, 210};
+        // Non-zero dummy pfx_s on unshared reqs 0 and 3 verifies ps_m is forced to 0 when pfx_kring == nullptr.
+        tc.pfx_s_vec = {64, 180, 150, 64, 180, 150, 180};
+        bad += run_subset_case(s, rng, tc);
+    }
+
+    // 3b. Sliding window (window > 0) + ring wraparound (s > ring_slots) on unshared singletons & CoW singleton,
+    //     plus a CoW pair (1, 2) where r0 has kring == nullptr and r1 has kring != nullptr, both c=1 and c=4.
+    for (int ov : {1, 4}) {
+        SubsetCase tc{};
+        tc.name = (ov == 1) ? "pack2_subset_win192_wrap_mixedpriv_c1"
+                            : "pack2_subset_win192_wrap_mixedpriv_c4";
+        tc.n_reqs = 5; tc.ring_slots = 256; tc.window = 192;
+        tc.n_heads = 16; tc.n_kv = 1; tc.n_blk = 4; tc.is_causal = 1;
+        tc.n_groups_expect = 4;
+        tc.pack2_chunks_ov = ov; tc.adapt_chunks = ov;
+        tc.pfx_group = {-1, 0, 0, -1, 0};
+        tc.s_vec = {380, 320, 365, 450, 340};
+        tc.pfx_s_vec = {128, 320, 320, 0, 320};
+        tc.null_priv = {false, true, false, false, false};
+        bad += run_subset_case(s, rng, tc);
+    }
+
+    // 4. 3x Metal ICB capture & replay on mixed 16-req subset (reqs {0, 3} unshared, 14 share pfx0, n_groups=9):
+    //    verify bit-for-bit equality vs direct execution + parity vs baseline adapt + 0 B persistent GPU alloc.
+    {
+        ResetOverrides guard;
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(1);
+
+        auto run_mixed16_icb = [&](const char* label, int chunks_ov) {
+            const int n_reqs = 16;
+            const int n_layers = (chunks_ov == 1) ? 4 : 2;
+            const int ring_slots = 512;
+            const int n_heads = 16;
+            const int n_kv = 1;
+            const int q_tiles = (n_heads / n_kv) / 4;
+            const int n_tiles = n_kv * q_tiles;
+            const int n_blk = 4;
+            const int hq = n_heads * kHd;
+            const int kv = n_kv * kHd;
+            const size_t ring_elems = size_t(n_kv) * size_t(ring_slots) * size_t(kHd);
+            const size_t q_n = size_t(n_reqs * n_blk) * size_t(hq);
+            const size_t kvb_n = size_t(n_reqs * n_blk) * size_t(kv);
+            const size_t xd_n = size_t(n_reqs * n_blk) * size_t(hq >> 5);
+            const size_t part_elems = size_t(n_reqs) * size_t(std::max(1, chunks_ov)) * size_t(n_tiles) * 32u * 130u;
+
+            std::vector<int64_t> h_pt(size_t(ring_slots), -1);
+            for (int pos = 0; pos < ring_slots; ++pos) h_pt[size_t(pos)] = (int64_t(5) << 32) | int64_t(pos);
+            Buffer d_pt(size_t(ring_slots) * sizeof(int64_t));
+            d_pt.put(h_pt.data(), size_t(ring_slots) * sizeof(int64_t));
+
+            const size_t n_lay_sz = static_cast<size_t>(n_layers);
+            const size_t n_req_sz = static_cast<size_t>(n_reqs);
+            std::vector<std::unique_ptr<Buffer>> d_pk(n_lay_sz), d_pv(n_lay_sz);
+            std::vector<std::unique_ptr<Buffer>> d_kr(n_lay_sz * n_req_sz), d_vr(n_lay_sz * n_req_sz);
+            std::vector<std::unique_ptr<Buffer>> d_tg(n_req_sz);
+            std::vector<std::unique_ptr<Buffer>> d_ao_icb(n_lay_sz), d_ao_dir(n_lay_sz), d_ao_ref(n_lay_sz);
+            std::vector<std::unique_ptr<Buffer>> d_xh_icb(n_lay_sz), d_xh_dir(n_lay_sz), d_xh_ref(n_lay_sz);
+            std::vector<std::unique_ptr<Buffer>> d_xq_icb(n_lay_sz), d_xq_dir(n_lay_sz), d_xq_ref(n_lay_sz);
+            std::vector<std::unique_ptr<Buffer>> d_xd_icb(n_lay_sz), d_xd_dir(n_lay_sz), d_xd_ref(n_lay_sz);
+
+            for (int r = 0; r < n_reqs; ++r) {
+                std::vector<int64_t> htg(size_t(ring_slots), -1);
+                for (int pos = 0; pos < ring_slots; ++pos) htg[size_t(pos)] = (int64_t(9) << 32) | int64_t(pos);
+                d_tg[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+                d_tg[size_t(r)]->put(htg.data(), size_t(ring_slots) * sizeof(int64_t));
+            }
+            for (int l = 0; l < n_layers; ++l) {
+                auto hpk = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+                auto hpv = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+                d_pk[size_t(l)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                d_pv[size_t(l)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                d_pk[size_t(l)]->put(hpk.data(), ring_elems * sizeof(uint16_t));
+                d_pv[size_t(l)]->put(hpv.data(), ring_elems * sizeof(uint16_t));
+                for (int r = 0; r < n_reqs; ++r) {
+                    auto hk = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+                    auto hv = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.4f, 0.4f));
+                    d_kr[size_t(l * n_reqs + r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                    d_vr[size_t(l * n_reqs + r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                    d_kr[size_t(l * n_reqs + r)]->put(hk.data(), ring_elems * sizeof(uint16_t));
+                    d_vr[size_t(l * n_reqs + r)]->put(hv.data(), ring_elems * sizeof(uint16_t));
+                }
+                d_ao_icb[size_t(l)] = std::make_unique<Buffer>(q_n * sizeof(float));
+                d_ao_dir[size_t(l)] = std::make_unique<Buffer>(q_n * sizeof(float));
+                d_ao_ref[size_t(l)] = std::make_unique<Buffer>(q_n * sizeof(float));
+                d_xh_icb[size_t(l)] = std::make_unique<Buffer>(q_n * sizeof(uint16_t));
+                d_xh_dir[size_t(l)] = std::make_unique<Buffer>(q_n * sizeof(uint16_t));
+                d_xh_ref[size_t(l)] = std::make_unique<Buffer>(q_n * sizeof(uint16_t));
+                d_xq_icb[size_t(l)] = std::make_unique<Buffer>(q_n);
+                d_xq_dir[size_t(l)] = std::make_unique<Buffer>(q_n);
+                d_xq_ref[size_t(l)] = std::make_unique<Buffer>(q_n);
+                d_xd_icb[size_t(l)] = std::make_unique<Buffer>(xd_n * sizeof(float));
+                d_xd_dir[size_t(l)] = std::make_unique<Buffer>(xd_n * sizeof(float));
+                d_xd_ref[size_t(l)] = std::make_unique<Buffer>(xd_n * sizeof(float));
+            }
+
+            Buffer d_q(rand_f32(q_n, rng, -0.5f, 0.5f));
+            Buffer d_kb(rand_f32(kvb_n, rng, -0.4f, 0.4f));
+            Buffer d_vb(rand_f32(kvb_n, rng, -0.4f, 0.4f));
+            Buffer d_part(part_elems * sizeof(float));
+            std::vector<int32_t> h_meta(size_t(n_reqs) * 4u, 0);
+            for (int r = 0; r < n_reqs; ++r) {
+                h_meta[size_t(r * 4 + 1)] = 200;
+                h_meta[size_t(r * 4 + 2)] = 9;
+                h_meta[size_t(r * 4 + 3)] = (r == 0 || r == 3) ? 0 : 160;
+            }
+            Buffer d_meta(h_meta.size() * sizeof(int32_t));
+            d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+            auto build_layer_args = [&](int l, Buffer& dao, Buffer& dxh, Buffer& dxq, Buffer& dxd, int n_chunks) {
+                p::Df2BatchAttnAdaptArgs a{};
+                a.q = d_q.ptr;
+                a.kblk = d_kb.ptr;
+                a.vblk = d_vb.ptr;
+                a.meta = d_meta.ptr;
+                a.part = (n_chunks == 1) ? nullptr : d_part.ptr;
+                a.ao_out = dao.ptr;
+                a.xh_out = dxh.ptr;
+                a.xq_out = dxq.ptr;
+                a.xd_out = dxd.ptr;
+                for (int r = 0; r < n_reqs; ++r) {
+                    a.kring[r] = d_kr[size_t(l * n_reqs + r)]->ptr;
+                    a.vring[r] = d_vr[size_t(l * n_reqs + r)]->ptr;
+                    a.tag[r] = d_tg[size_t(r)]->ptr;
+                    if (r != 0 && r != 3) {
+                        a.pfx_kring[r] = d_pk[size_t(l)]->ptr;
+                        a.pfx_vring[r] = d_pv[size_t(l)]->ptr;
+                        a.pfx_tag[r] = d_pt.ptr;
+                        a.pfx_epoch[r] = 5;
+                    }
+                }
+                a.ring_slots = ring_slots;
+                a.window = 0;
+                a.n_heads = n_heads;
+                a.n_kv = n_kv;
+                a.q_tiles = q_tiles;
+                a.n_blk = n_blk;
+                a.is_causal = 1;
+                a.n_spec = 0;
+                a.n_reqs = n_reqs;
+                a.meta_stride = 4;
+                a.s_off = 1;
+                a.ep_off = 2;
+                a.pfx_s_off = 3;
+                a.n_chunks = n_chunks;
+                return a;
+            };
+
+            p::metal_df2_causal_trim_blk_set_override(1);
+            p::metal_df2_attn_cow_pack2_chunks_override(chunks_ov);
+            if (!p::metal_df2_attn_cow_pack2_ready()) {
+                std::printf("FAIL %s: pack2 pipelines not ready\n", label);
+                ++bad;
+                return;
+            }
+
+            const size_t alloc_before_icb = g::metal::current_allocated_bytes();
+            g::Graph graph = nullptr;
+            g::GraphExec exec = nullptr;
+            ck(g::begin_capture(s));
+            bool cap_ok = true;
+            for (int l = 0; l < n_layers; ++l) {
+                auto a = build_layer_args(l, *d_ao_icb[size_t(l)], *d_xh_icb[size_t(l)],
+                                          *d_xq_icb[size_t(l)], *d_xd_icb[size_t(l)], chunks_ov);
+                if (!p::metal_df2_attn_cow_pack2_try(a, h_meta.size() * sizeof(int32_t), s)) {
+                    cap_ok = false;
+                }
+            }
+            ck(g::end_capture(s, &graph));
+            size_t node_cnt = 0;
+            if (graph) ck(g::graph_node_count(graph, &node_cnt));
+            const size_t expect_nodes = size_t(n_layers) * size_t((chunks_ov == 1) ? 1 : 2);
+            if (!cap_ok || !graph || node_cnt != expect_nodes) {
+                if (graph) ck(g::graph_destroy(graph));
+                std::printf("FAIL %s: ICB capture failed (cap_ok=%d nodes=%zu expect=%zu)\n",
+                            label, int(cap_ok), node_cnt, expect_nodes);
+                ++bad;
+                return;
+            }
+            ck(g::graph_instantiate(&exec, graph));
+            ck(g::graph_destroy(graph));
+
+            float worst_ao = 0.0f;
+            float worst_xh = 0.0f;
+            float worst_q8 = 0.0f;
+            int bit_mismatch = 0;
+            int replay_bad = 0;
+            size_t extra_dir_bytes = 0;
+            const int replay_s_cow[3] = {256, 384, 140};
+            const int replay_pfx_cow[3] = {200, 384, 0};
+            const int replay_s_u0[3] = {250, 0, 100};
+            const int replay_s_u3[3] = {100, 384, 1};
+
+            for (int it = 0; it < 3; ++it) {
+                for (int r = 0; r < n_reqs; ++r) {
+                    if (r == 0) {
+                        h_meta[size_t(r * 4 + 1)] = replay_s_u0[it];
+                        h_meta[size_t(r * 4 + 3)] = 128;  // dummy non-zero pfx_s ignored for unshared
+                    } else if (r == 3) {
+                        h_meta[size_t(r * 4 + 1)] = replay_s_u3[it];
+                        h_meta[size_t(r * 4 + 3)] = 0;
+                    } else {
+                        h_meta[size_t(r * 4 + 1)] = std::min(ring_slots, replay_s_cow[it] + (r % 37));
+                        h_meta[size_t(r * 4 + 3)] = replay_pfx_cow[it];
+                    }
+                }
+                d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+                auto new_q = rand_f32(q_n, rng, -0.5f, 0.5f);
+                auto new_kb = rand_f32(kvb_n, rng, -0.4f, 0.4f);
+                auto new_vb = rand_f32(kvb_n, rng, -0.4f, 0.4f);
+                d_q.put(new_q.data(), q_n * sizeof(float));
+                d_kb.put(new_kb.data(), kvb_n * sizeof(float));
+                d_vb.put(new_vb.data(), kvb_n * sizeof(float));
+
+                for (int l = 0; l < n_layers; ++l) {
+                    ck(g::memset_device(d_ao_icb[size_t(l)]->ptr, 0xFF, q_n * sizeof(float)));
+                    ck(g::memset_device(d_xh_icb[size_t(l)]->ptr, 0xFF, q_n * sizeof(uint16_t)));
+                    ck(g::memset_device(d_xq_icb[size_t(l)]->ptr, 0xFF, q_n));
+                    ck(g::memset_device(d_xd_icb[size_t(l)]->ptr, 0xFF, xd_n * sizeof(float)));
+                    ck(g::memset_device(d_ao_dir[size_t(l)]->ptr, 0xEE, q_n * sizeof(float)));
+                    ck(g::memset_device(d_xh_dir[size_t(l)]->ptr, 0xEE, q_n * sizeof(uint16_t)));
+                    ck(g::memset_device(d_xq_dir[size_t(l)]->ptr, 0xEE, q_n));
+                    ck(g::memset_device(d_xd_dir[size_t(l)]->ptr, 0xEE, xd_n * sizeof(float)));
+                }
+                ck(g::memset_device(d_part.ptr, 0xFF, part_elems * sizeof(float)));
+                ck(g::graph_launch(exec, s));
+                ck(g::stream_synchronize(s));
+
+                // Direct eager pack2 execution for bit-for-bit verification + 0 B alloc check
+                p::metal_df2_causal_trim_blk_set_override(1);
+                p::metal_df2_attn_cow_pack2_chunks_override(chunks_ov);
+                ck(g::memset_device(d_part.ptr, 0xFF, part_elems * sizeof(float)));
+                const size_t dir_alloc_before = g::metal::current_allocated_bytes();
+                for (int l = 0; l < n_layers; ++l) {
+                    auto ad = build_layer_args(l, *d_ao_dir[size_t(l)], *d_xh_dir[size_t(l)],
+                                               *d_xq_dir[size_t(l)], *d_xd_dir[size_t(l)], chunks_ov);
+                    if (!p::metal_df2_attn_cow_pack2_try(ad, h_meta.size() * sizeof(int32_t), s)) {
+                        ++replay_bad;
+                    }
+                }
+                extra_dir_bytes = std::max(extra_dir_bytes, g::metal::current_allocated_bytes() - dir_alloc_before);
+                ck(g::stream_synchronize(s));
+
+                // Baseline eager adapt execution (trim OFF)
+                p::metal_df2_causal_trim_blk_set_override(0);
+                p::metal_df2_attn_cow_pack2_chunks_override(0);
+                ck(g::memset_device(d_part.ptr, 0xFF, part_elems * sizeof(float)));
+                for (int l = 0; l < n_layers; ++l) {
+                    auto ar = build_layer_args(l, *d_ao_ref[size_t(l)], *d_xh_ref[size_t(l)],
+                                               *d_xq_ref[size_t(l)], *d_xd_ref[size_t(l)], chunks_ov);
+                    if (!p::metal_df2_batch_attn_adapt_try(ar, h_meta.size() * sizeof(int32_t), true, s)) {
+                        ++replay_bad;
+                    }
+                }
+                ck(g::stream_synchronize(s));
+
+                for (int l = 0; l < n_layers; ++l) {
+                    auto h_ao_i = d_ao_icb[size_t(l)]->read<float>(q_n);
+                    auto h_xh_i = d_xh_icb[size_t(l)]->read<uint16_t>(q_n);
+                    auto h_xq_i = d_xq_icb[size_t(l)]->read<int8_t>(q_n);
+                    auto h_xd_i = d_xd_icb[size_t(l)]->read<float>(xd_n);
+
+                    auto h_ao_d = d_ao_dir[size_t(l)]->read<float>(q_n);
+                    auto h_xh_d = d_xh_dir[size_t(l)]->read<uint16_t>(q_n);
+                    auto h_xq_d = d_xq_dir[size_t(l)]->read<int8_t>(q_n);
+                    auto h_xd_d = d_xd_dir[size_t(l)]->read<float>(xd_n);
+
+                    if (std::memcmp(h_ao_i.data(), h_ao_d.data(), q_n * sizeof(float)) != 0 ||
+                        std::memcmp(h_xh_i.data(), h_xh_d.data(), q_n * sizeof(uint16_t)) != 0 ||
+                        std::memcmp(h_xq_i.data(), h_xq_d.data(), q_n) != 0 ||
+                        std::memcmp(h_xd_i.data(), h_xd_d.data(), xd_n * sizeof(float)) != 0) {
+                        ++bit_mismatch;
+                    }
+
+                    const auto dao = compare_f32(h_ao_i, d_ao_ref[size_t(l)]->read<float>(q_n), q_n);
+                    const auto dxh = compare_f16(h_xh_i, d_xh_ref[size_t(l)]->read<uint16_t>(q_n), q_n);
+                    const auto dq8 = compare_q8_dequant(h_xq_i, h_xd_i,
+                                                        d_xq_ref[size_t(l)]->read<int8_t>(q_n),
+                                                        d_xd_ref[size_t(l)]->read<float>(xd_n), q_n);
+                    worst_ao = std::max(worst_ao, dao.max_abs);
+                    worst_xh = std::max(worst_xh, dxh.max_abs);
+                    worst_q8 = std::max(worst_q8, dq8.max_abs);
+                    // With chunks_ov > 1 and s=1 (2 valid keys on q_row=0), pack2 merges chunk 0 (ring) and
+                    // chunk n_chunks-1 (block) in FP32 while adapt rounds both weights in FP16 sP (~1e-4 diff).
+                    const float ao_tol = (chunks_ov > 1) ? 2e-4f : 5e-5f;
+                    if (dao.nonfin || dxh.nonfin || dq8.nonfin ||
+                        dao.max_abs >= ao_tol || dxh.max_abs >= 2e-3f || dq8.max_abs >= 2e-2f) {
+                        ++replay_bad;
+                    }
+                }
+            }
+
+            ck(g::graph_exec_destroy(exec));
+            const size_t alloc_after_icb = g::metal::current_allocated_bytes();
+            const bool ok = (replay_bad == 0 && bit_mismatch == 0 &&
+                             extra_dir_bytes == 0u && alloc_after_icb == alloc_before_icb);
+            std::printf("%s (3x bit-exact replay): %s (bit_mismatch=%d worst_ao=%.3e worst_xh=%.3e worst_q8=%.3e extra_dir=%zu leak=%lld)\n",
+                        label, ok ? "PASS" : "FAIL", bit_mismatch, worst_ao, worst_xh, worst_q8,
+                        extra_dir_bytes, static_cast<long long>(alloc_after_icb) - static_cast<long long>(alloc_before_icb));
+            if (!ok) ++bad;
+        };
+
+        run_mixed16_icb("icb_pack2_subset_mixed16_c1", 1);
+        run_mixed16_icb("icb_pack2_subset_mixed16_c4", 4);
+    }
+
+    return bad;
+}
+
+// ============================================================================
 // Test 4: Metal ICB Capture + 3x Mutated Replay (DirectOut 4L=4 disp & Chunk 2L=4 disp)
 // ============================================================================
 
@@ -1300,6 +1963,7 @@ int main(int argc, char** argv) {
         } else {
             bad += test_adapt_causal_trim_parity(s, rng);
             bad += test_pack2_vs_adapt_parity(s, rng);
+            bad += test_pack2_subset_and_singleton_parity(s, rng);
             bad += test_icb_capture_and_replay(s, rng);
         }
     }
