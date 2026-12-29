@@ -1454,6 +1454,7 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     if (!has_attn_ || n == 0) return;
+    if (!basinkv_on()) cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();

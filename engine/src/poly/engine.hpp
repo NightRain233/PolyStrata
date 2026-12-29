@@ -2430,6 +2430,8 @@ protected:
     void ensure_nvfp4_grp_buffers();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
+    float* hn_write_tail(int n);
+    float* consume_hn_read_base(int first, int n);
     virtual void draft_rows(const int32_t* tokens, int first, int n);
     void zero_draft_gap(int64_t from, int64_t to);
     void heal_draft_gap();
@@ -3734,6 +3736,7 @@ protected:
     std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
     int64_t kv_reach_ = 0;       ///< the furthest row cover() was asked for since the last trim_kv()
+    bool lazy_batch_kv_commit_ = false;  ///< STRATA_POLY_LAZY_BATCH_KV_COMMIT=1 active for batch sequences 1..opt_.batch
     bool metal_hk_flat_prefill_active_ = false;   ///< opt-in Metal file-backed host-KV ephemeral flat prefill armed
     // The sequences (bind()).  The bound one's are the members above and below (pos_, kv_, state_ ...); the
     // others wait in seqs_, with what alloc_caches() gave them and the launches recorded with their buffers.
@@ -3832,6 +3835,9 @@ protected:
     // The draft block reads the model's output for the token before each of its tokens.  Row 0 is the output of
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
+    int per_seq_hn_rows_ = 0;       ///< per-sequence hn_ tail row capacity (rows_ by default; shrunk under STRATA_POLY_SHARED_HN_SCRATCH=1)
+    float* hn_read_buf_ = nullptr;  ///< shared (1 + rows_) * dh scratch for single-sequence read/eval/burst when n > per_seq_hn_rows_
+    int hn_tail_shared_seq_ = -1;   ///< sequence whose uncommitted hn_ tail currently lives in hn_read_buf_ (-1 when unused)
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
     int32_t win_tok_[16] = {};          ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,

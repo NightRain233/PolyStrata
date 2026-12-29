@@ -119,6 +119,7 @@
 #include "ple_warmer_os.hpp"
 #include "kv_compact_helper.hpp"
 #include "kv_restore_clear.hpp"
+#include "shared_hn_scratch.hpp"
 
 namespace strata::poly {
 
@@ -18736,6 +18737,8 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
                     const int64_t pe = dmtp_ring_end_ > p0 ? dmtp_ring_end_ : (pos0 + n);
                     upload_dmtp_ring(p0, pe - p0);
                 } else if (!in_read_ && n <= DmtpDrafter::kMaxWindowRows) {
+                    static_assert(kPerSeqHnMinRows >= DmtpDrafter::kMaxWindowRows,
+                                  "per_seq_hn_rows_ must cover DmtpDrafter::kMaxWindowRows for on_eval_done()");
                     if (dmtp_l39_slot_ >= 0) {
                         const int nt = dmtp_->n_taps();
                         gr_read(out_hc_, hn_ + (size_t) hc_dim_, ao_, nullptr, nullptr, n);
@@ -25127,17 +25130,18 @@ void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     PleWarmer::PauseGuard ple_pause(ple_warmer_);
     const size_t dh = (size_t) hc_dim_;
+    float* const base = consume_hn_read_base(first, n);
     if (draft_pos_ < pos_) {
         zero_draft_gap(draft_pos_, pos_ + n);
     } else if (block_layer_ && first < n) {
         const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)));
         for (int at = first; at < n; at += step_cap) {
             const int m = std::min(step_cap, n - at);
-            draft_input_q4(tokens + at, pos_ + at, hn_ + (size_t) at * dh, m);
+            draft_input_q4(tokens + at, pos_ + at, base + (size_t) at * dh, m);
             block_rows(pos_ + at, m);
         }
     }
-    copy2(hn_ + (size_t) n * dh, hn_, hc_dim_, nullptr, nullptr, 0, st_);
+    copy2(base + (size_t) n * dh, hn_, hc_dim_, nullptr, nullptr, 0, st_);
     draft_pos_ = pos_ + n;
     ahead_pos_ = -1;
 }
