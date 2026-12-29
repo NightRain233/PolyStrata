@@ -1668,12 +1668,14 @@ struct Engine::AsyncRank {
     int latest_written[2] = {0, 0};
     int latest_n_free = 0;
     int latest_n_trade = 0;
+    bool latest_direct_bulk = false;
 
     // Mailbox payload (protected by mu; overwritten non-blockingly by kick_async_rank, swapped to work_* by worker).
     int pending_slots = 0;
     int pending_written[2] = {0, 0};
     int pending_n_free = 0;
     int pending_n_trade = 0;
+    bool pending_direct_bulk = false;
     std::vector<float> pending_recent_in;
     std::vector<uint8_t> pending_resident;
     std::vector<uint8_t> pending_coming;
@@ -1684,6 +1686,7 @@ struct Engine::AsyncRank {
     int work_written[2] = {0, 0};
     int work_n_free = 0;
     int work_n_trade = 0;
+    bool work_direct_bulk = false;
     std::vector<float> work_recent_in;
     std::vector<uint8_t> work_resident;
     std::vector<uint8_t> work_coming;
@@ -1697,11 +1700,11 @@ struct Engine::AsyncRank {
     int done_written[2] = {0, 0};
     int done_n_free = 0;
     int done_n_trade = 0;
+    bool done_direct_bulk = false;
     std::vector<uint8_t> done_resident;
     std::vector<uint8_t> done_coming;
     std::vector<float> done_recent[2];
     std::vector<SwapPair> done_result[2];
-
     Scratch worker_scratch;
     Scratch main_scratch;
     std::vector<uint8_t> main_resident;
@@ -9297,6 +9300,7 @@ void Engine::start_async_ranker() {
             p->work_written[1] = p->pending_written[1];
             p->work_n_free = p->pending_n_free;
             p->work_n_trade = p->pending_n_trade;
+            p->work_direct_bulk = p->pending_direct_bulk;
             p->work_recent_in.swap(p->pending_recent_in);
             p->work_resident.swap(p->pending_resident);
             p->work_coming.swap(p->pending_coming);
@@ -9308,12 +9312,14 @@ void Engine::start_async_ranker() {
             const int written[2] = {p->work_written[0], p->work_written[1]};
             const int n_free = p->work_n_free;
             const int n_trade = p->work_n_trade;
+            const bool work_direct_bulk = p->work_direct_bulk;
 
             const auto rank_slot = [&](int slot) {
                 const float keep = std::exp2(-(float) written[slot] / (float) swap_half());
                 auto& rec = p->work_done_recent[slot];
                 rec.resize(p->work_recent_in.size());
                 for (size_t i = 0; i < rec.size(); ++i) rec[i] = p->work_recent_in[i] * keep;
+                const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, work_direct_bulk);
                 auto& out = p->work_result[slot];
                 out.clear();
                 if (n_free <= 0 || n_trade <= 0) return;
@@ -9360,8 +9366,8 @@ void Engine::start_async_ranker() {
                         if (p->work_resident[i]) {
                             vc.push_back({il, e, r, pr});
                         } else if (!p->work_coming[i]) {
-                            if (r >= kSwapMin) cc.push_back({il, e, r, pr});
-                            else if (r >= 1.0f) oc.push_back({il, e, r, pr});
+                            if (r >= thr.swap_min) cc.push_back({il, e, r, pr});
+                            else if (r >= thr.once_min) oc.push_back({il, e, r, pr});
                         }
                     }
                 }
@@ -9386,7 +9392,7 @@ void Engine::start_async_ranker() {
                         if (ci >= sc.cand[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
                         const auto& in = sc.cand[(size_t) c][ci];
                         const auto& victim = sc.vict[(size_t) c][vi];
-                        if (in.recent < 2.f * victim.recent + kSwapMin) continue;
+                        if (in.recent < 2.f * victim.recent + thr.swap_min) continue;
                         const float g = in.recent - victim.recent;
                         if (best < 0 || g > gain) {
                             best = c;
@@ -9446,6 +9452,7 @@ void Engine::start_async_ranker() {
                 p->done_written[1] = p->work_written[1];
                 p->done_n_free = p->work_n_free;
                 p->done_n_trade = p->work_n_trade;
+                p->done_direct_bulk = p->work_direct_bulk;
                 p->done_resident.swap(p->work_resident);
                 p->done_coming.swap(p->work_coming);
                 for (int slot = 0; slot < p->work_slots && slot < 2; ++slot) {
@@ -9477,7 +9484,7 @@ void Engine::stop_async_ranker() {
 }
 
 void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
-                             const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out) {
+                             const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out, float keep) {
     out.clear();
     if (n_free <= 0 || n_trade_ <= 0) return;
     const size_t ne = (size_t) n_expert_;
@@ -9509,6 +9516,8 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
         std::sort(v.begin(), mid, cmp);
     };
     const float eff_draft_boost = effective_draft_cache_boost();
+    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
+    const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, direct_bulk_swap_active);
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0 || L.trade >= n_trade_) continue;
@@ -9523,8 +9532,8 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
             if (resident[i]) {
                 vc.push_back({il, e, r, pr});
             } else if (!coming[i]) {
-                if (r >= kSwapMin) cc.push_back({il, e, r, pr});
-                else if (r >= 1.0f) oc.push_back({il, e, r, pr});
+                if (r >= thr.swap_min) cc.push_back({il, e, r, pr});
+                else if (r >= thr.once_min) oc.push_back({il, e, r, pr});
             }
         }
     }
@@ -9549,7 +9558,7 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
             if (ci >= sc.cand[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
             const auto& in = sc.cand[(size_t) c][ci];
             const auto& victim = sc.vict[(size_t) c][vi];
-            if (in.recent < 2.f * victim.recent + kSwapMin) continue;
+            if (in.recent < 2.f * victim.recent + thr.swap_min) continue;
             const float g = in.recent - victim.recent;
             if (best < 0 || g > gain) {
                 best = c;
@@ -9598,7 +9607,9 @@ void Engine::kick_async_rank(int predicted_written, int alt_written) {
     if (!async_swap_ || !async_rank_ || n_swap_ == 0 || freeze_experts_ || all_cached() || n_trade_ <= 0 ||
         recent_.empty() || !refill_.empty() || plan.count <= 0 || loan_ret_.active())
         return;
+    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
     int nf = n_swap_;
+    if (bulk_pin_empty() && direct_bulk_base_swaps_ > 0) nf = std::min(nf, direct_bulk_base_swaps_);
     if (card_far_) nf = std::max(0, std::min(nf, kFarTrades));
     nf = std::min(nf, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
     if (nf <= 0) return;
@@ -9611,6 +9622,7 @@ void Engine::kick_async_rank(int predicted_written, int alt_written) {
     async_rank_->latest_written[1] = async_rank_->pending_written[1] = plan.written[1];
     async_rank_->latest_n_free = async_rank_->pending_n_free = nf;
     async_rank_->latest_n_trade = async_rank_->pending_n_trade = n_trade_;
+    async_rank_->latest_direct_bulk = async_rank_->pending_direct_bulk = direct_bulk_swap_active;
     async_rank_->pending_recent_in = recent_;
     async_rank_->pending_resident.assign(total, 0);
     async_rank_->pending_trade.resize(layers_.size());
@@ -9641,15 +9653,17 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
     if (!async_rank_) return false;
     const size_t ne = (size_t) n_expert_;
     const size_t total = layers_.size() * ne;
+    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
     std::unique_lock<std::mutex> lk(async_rank_->mu);
-    if (select_async_rank_slot(async_rank_->req_seq, async_rank_->latest_slots,
+    if (async_rank_->latest_direct_bulk != direct_bulk_swap_active ||
+        select_async_rank_slot(async_rank_->req_seq, async_rank_->latest_slots,
                                async_rank_->latest_written, async_rank_->latest_n_free,
                                async_rank_->latest_n_trade, written, n_free, n_trade_) < 0) {
         ++async_rank_misses_;
         return false;
     }
     async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
-    if (async_rank_->quit) {
+    if (async_rank_->quit || async_rank_->done_direct_bulk != direct_bulk_swap_active) {
         ++async_rank_misses_;
         return false;
     }
@@ -14404,6 +14418,7 @@ void Engine::follow(int written) {
     if (cuda_agg_async_return_ && loan_ret_.active()) written = 0;
 #endif
     if (written <= 0 || n_swap_ == 0 || (all_cached() && refill_.empty())) return;
+    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
     const float keep = std::exp2(-(float) written / (float) swap_half());
     for (float& r : recent_) r *= keep;
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
@@ -14445,6 +14460,7 @@ void Engine::follow(int written) {
     // Trades take a mirror spare each for the expert that goes out (build_mirror() keeps about kSwapTrades): more
     // uploads at a time (Inkling 2's default_swaps()) only fill a read's empty slots sooner, trades stay as many.
     n_free = std::min(n_free, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
+    if (bulk_pin_empty() && direct_bulk_base_swaps_ > 0) n_free = std::min(n_free, direct_bulk_base_swaps_);
     if (opt_.swap_adaptive && n_free > 0) {
         // The host-RAM limit also counts uploads already in flight.
         const Clock::time_point now = Clock::now();
@@ -14467,13 +14483,13 @@ void Engine::follow(int written) {
     }
 
     // Dispatch helper: launches one (in, out) swap pair on a free Swap slot.
-    const auto dispatch_pair = [&](int in_il, int in_e, int out_il, int out_e) {
+    const auto dispatch_pair = [&](int in_il, int in_e, int out_il, int out_e) -> bool {
         Swap* s = nullptr;
         for (int j = 0; j < n_swap_ && !s; ++j)
             if (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kFree) s = &swap_[(size_t) j];
-        if (!s) return;
+        if (!s) return false;
         uint8_t*& given = layers_[(size_t) out_il].slot[(size_t) out_e];
-        if (!given) return;
+        if (!given) return false;
         s->il = in_il;
         s->e = in_e;
         s->slot = given;
@@ -14539,20 +14555,93 @@ void Engine::follow(int written) {
         // only kept_ handed over, the experts the cache gave up for slotted ones were 28% of a short chat's misses
         // after a 32K prompt on lab-pro6000.
         if (pool_ && s->from >= 0 && (kept_.empty() || !kept_[xo])) s->gets = (int64_t) xo;
+        bool moved_kept = false;
+        uint8_t prev_kept_xo = 0;
         if ((pool_ || soft_mmap_) && !kept_.empty() && kept_[xi]) {
+            moved_kept = true;
+            prev_kept_xo = kept_[xo];
             kept_[xi] = 0;
             if (!has_cold_lut(out_il, out_e)) {
                 kept_[xo] = 1;
                 if (pool_) s->takes = (int64_t) xo;
             }
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        if (direct_bulk_swap_active && !asked && swap_st_ && s->done && !s->mirror && !s->spare && s->from < 0 &&
+            s->takes < 0 && (warm_pin_.empty() || !warm_pin_[xi]) && bulk_pin_has(in_il, in_e)) {
+            bool can_direct = false;
+            {
+                std::lock_guard<std::mutex> l(swap_m_);
+                if (!swap_busy_) {
+                    can_direct = true;
+                    for (int j = 0; j < n_swap_; ++j) {
+                        if (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kAsked) {
+                            can_direct = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (can_direct) {
+                const Layer& Li = layers_[(size_t) in_il];
+                const size_t gu2 = Li.gu2();
+                cudaError_t err = cudaSuccess;
+                const char* err_tag = "direct bulk swap";
+                if (s->wait_freed) {
+                    err_tag = "direct bulk swap wait";
+                    err = cudaStreamWaitEvent(cs(swap_st_), s->freed, 0);
+                    s->wait_freed = false;
+                }
+                bool gu_enqueued = false;
+                if (err == cudaSuccess) {
+                    err_tag = "direct bulk swap gu";
+                    err = cudaMemcpyAsync(s->slot, bulk_pin_gu(in_il, in_e), gu2, cudaMemcpyHostToDevice, cs(swap_st_));
+                    if (err == cudaSuccess) gu_enqueued = true;
+                }
+                if (err == cudaSuccess) {
+                    err_tag = "direct bulk swap d";
+                    err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(in_il, in_e), Li.d_bytes, cudaMemcpyHostToDevice,
+                                          cs(swap_st_));
+                }
+                if (err == cudaSuccess) {
+                    err_tag = "direct bulk swap done";
+                    err = cudaEventRecord(s->done, cs(swap_st_));
+                }
+                if (err != cudaSuccess) {
+                    if (!gu_enqueued) {
+                        layers_[(size_t) out_il].slot[(size_t) out_e] = s->slot;
+                    } else {
+                        if (cached_ > 0) --cached_;
+                        slots_table_dirty_ = true;
+                    }
+                    s->slot = nullptr;
+                    coming_[xi] = 0;
+                    if (moved_kept) {
+                        kept_[xi] = 1;
+                        kept_[xo] = prev_kept_xo;
+                    }
+                    s->at.store(Swap::kFree, std::memory_order_release);
+                    ck(err, err_tag);
+                }
+                swap_htod_bytes_.fetch_add((int64_t) (gu2 + Li.d_bytes), std::memory_order_relaxed);
+                swap_htod_count_.fetch_add(2, std::memory_order_relaxed);
+                s->at.store(Swap::kSent, std::memory_order_release);
+                return true;
+            }
+        }
+#else
+        (void) moved_kept;
+        (void) prev_kept_xo;
+#endif
         s->at.store(Swap::kAsked, std::memory_order_release);
         asked = true;
+        return true;
     };
 
+    std::vector<SwapPair> local_pairs;
+    std::vector<SwapPair>& pairs = (async_swap_ && async_rank_) ? async_rank_->main_pairs : local_pairs;
     if (async_swap_) {
-        std::vector<SwapPair> local_pairs;
-        std::vector<SwapPair>& pairs = async_rank_ ? async_rank_->main_pairs : local_pairs;
         if (!take_async_rank(written, n_free, pairs)) {
             std::vector<uint8_t> local_res;
             std::vector<uint8_t>& resident = async_rank_ ? async_rank_->main_resident : local_res;
@@ -14563,11 +14652,12 @@ void Engine::follow(int written) {
                 for (size_t e = 0; e < ne; ++e)
                     if (L.slot[e]) resident[il * ne + e] = 1;
             }
-            rank_swaps_fast(recent_, resident, coming_, n_free, pairs);
+            rank_swaps_fast(recent_, resident, coming_, n_free, pairs, keep);
         }
-        for (const SwapPair& sp : pairs) dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e);
     } else {
         // Legacy synchronous ranker (STRATA_POLY_ASYNC_SWAP=0 rollback path).
+        pairs.clear();
+        const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, direct_bulk_swap_active);
         const size_t most = (size_t) n_free;
         in_.assign((size_t) n_trade_ * most, Pick{});
         out_.assign((size_t) n_trade_ * most, Pick{});
@@ -14594,7 +14684,7 @@ void Engine::follow(int written) {
                 const float r = draft_boost > 1.0f ? recent_[i] * draft_boost : recent_[i];
                 const int64_t p = prior_.empty() ? 0 : prior_[i];
                 if (L.slot[(size_t) e]) put(out, {il, e, r, p}, less);
-                else if (r >= kSwapMin && !coming_[i]) put(in, {il, e, r, p}, more);
+                else if (r >= thr.swap_min && !coming_[i]) put(in, {il, e, r, p}, more);
             }
         }
         trade_at_.assign((size_t) n_trade_, 0);
@@ -14605,7 +14695,7 @@ void Engine::follow(int written) {
                 const size_t k = (size_t) c * most + trade_at_[(size_t) c];
                 const Pick& in = in_[k];
                 const Pick& out = out_[k];
-                if (in.il < 0 || out.il < 0 || in.recent < 2.f * out.recent + kSwapMin) continue;
+                if (in.il < 0 || out.il < 0 || in.recent < 2.f * out.recent + thr.swap_min) continue;
                 if (best < 0 || in.recent - out.recent > gain) {
                     best = c;
                     gain = in.recent - out.recent;
@@ -14614,8 +14704,22 @@ void Engine::follow(int written) {
             if (best < 0) break;
             const size_t k = (size_t) best * most + trade_at_[(size_t) best]++;
             const Pick in = in_[k], out = out_[k];
-            dispatch_pair(in.il, in.e, out.il, out.e);
+            pairs.push_back({in.il, in.e, out.il, out.e, in.recent - out.recent});
         }
+    }
+    if (direct_bulk_swap_active) {
+        const int unpinned_cap = resolve_direct_bulk_unpinned_cap(direct_bulk_base_swaps_, n_swap_);
+        for (const SwapPair& sp : pairs) {
+            if (bulk_pin_has(sp.in_il, sp.in_e)) dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e);
+        }
+        int unpinned_sent = 0;
+        for (const SwapPair& sp : pairs) {
+            if (bulk_pin_has(sp.in_il, sp.in_e)) continue;
+            if (unpinned_sent >= unpinned_cap) continue;
+            if (dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e)) ++unpinned_sent;
+        }
+    } else {
+        for (const SwapPair& sp : pairs) dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e);
     }
     if (asked) {
         { std::lock_guard<std::mutex> l(swap_m_); }
@@ -16074,6 +16178,7 @@ void Engine::load(const Options& o) {
     // and 5,120 MiB 87 and 98, UD-Q4_K_M there 31 and 38, Gemma 4 UD-Q6_K_XL with 5,120 MiB under 11 GiB at 6.9 GB
     // 100 and 137, at 2.9 GB 42 and 78.  In unified memory a swap is a copy within RAM: on the M5 Ultra held to 6-7
     // GiB, 64 of them wrote 3-5% faster.
+    direct_bulk_base_swaps_ = 0;
     if (opt_.expert_swaps < 0) {
         int swaps = default_swaps();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
@@ -16089,6 +16194,28 @@ void Engine::load(const Options& o) {
                              h2d_gbps_, swaps);
             }
         }
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        if (!all_cached() && !freeze_experts_ && direct_bulk_swap_enabled()) {
+            size_t total_slot_bytes = 0;
+            size_t moe_layer_count = 0;
+            for (const Layer& L : layers_) {
+                if (L.trade >= 0 && L.slot_bytes > 0) {
+                    total_slot_bytes += L.slot_bytes;
+                    ++moe_layer_count;
+                }
+            }
+            const size_t avg_slot_bytes = moe_layer_count > 0 ? (total_slot_bytes / moe_layer_count) : 0;
+            const int base_swaps = swaps;
+            const int expanded = resolve_direct_bulk_swap_budget(base_swaps, avg_slot_bytes, true);
+            direct_bulk_base_swaps_ = base_swaps;
+            if (expanded != base_swaps) {
+                swaps = expanded;
+                std::fprintf(stderr,
+                             "strata-poly: direct bulk swap budget: avg_slot=%.2f MiB -> expert swaps %d (base %d)\n",
+                             (double) avg_slot_bytes / (double) (size_t(1) << 20), swaps, base_swaps);
+            }
+        }
+#endif
 #endif
         opt_.expert_swaps = swaps;
     }

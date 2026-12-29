@@ -365,6 +365,85 @@ inline size_t plan_bulk_pin_keep_prefix(const BulkPinPlan& plan, size_t register
     return kept_bytes;
 }
 
+inline void sort_bulk_pin_cold_experts_by_hotness(
+    std::vector<int>& cold_experts,
+    int il, int n_expert,
+    const std::vector<float>& recent,
+    const std::vector<int64_t>& prior,
+    const std::vector<int64_t>& use) noexcept {
+    if (cold_experts.size() <= 1) return;
+    const bool valid_layer =
+        (il >= 0 && n_expert > 0 &&
+         static_cast<size_t>(il) <= std::numeric_limits<size_t>::max() / static_cast<size_t>(n_expert));
+    const size_t base = valid_layer ? static_cast<size_t>(il) * static_cast<size_t>(n_expert) : 0;
+    auto idx_of = [&](int e, size_t& out) noexcept -> bool {
+        if (!valid_layer || e < 0 || e >= n_expert) return false;
+        const size_t ue = static_cast<size_t>(e);
+        if (base > std::numeric_limits<size_t>::max() - ue) return false;
+        out = base + ue;
+        return true;
+    };
+    auto recent_of = [&](int e) noexcept -> float {
+        size_t idx = 0;
+        if (!idx_of(e, idx) || idx >= recent.size()) return 0.0f;
+        const float r = recent[idx];
+        return std::isnan(r) ? 0.0f : r;
+    };
+    auto total_of = [&](int e) noexcept -> int64_t {
+        size_t idx = 0;
+        if (!idx_of(e, idx)) return 0;
+        const int64_t p = idx < prior.size() ? prior[idx] : 0;
+        const int64_t u = idx < use.size() ? use[idx] : 0;
+        if (u > 0 && p > std::numeric_limits<int64_t>::max() - u) return std::numeric_limits<int64_t>::max();
+        if (u < 0 && p < std::numeric_limits<int64_t>::min() - u) return std::numeric_limits<int64_t>::min();
+        return p + u;
+    };
+    std::sort(cold_experts.begin(), cold_experts.end(), [&](int a, int b) noexcept {
+        const float ra = recent_of(a);
+        const float rb = recent_of(b);
+        if (ra != rb) return ra > rb;
+        const int64_t ta = total_of(a);
+        const int64_t tb = total_of(b);
+        if (ta != tb) return ta > tb;
+        return a < b;
+    });
+}
+
+struct SwapRankThresholds {
+    float swap_min = 2.0f;
+    float once_min = 1.0f;
+};
+
+inline SwapRankThresholds resolve_swap_rank_thresholds(float base_swap_min, float keep,
+                                                       bool direct_bulk_swap_active) noexcept {
+    if (!direct_bulk_swap_active || !(keep > 0.0f) || keep >= 1.0f) {
+        return {base_swap_min, 1.0f};
+    }
+    // Post-add decay multiplies `recent_` by `keep = exp2(-written / swap_half())`.
+    // Scaling thresholds by `keep * (1 - 1e-5f)` restores exact decay-before-add semantics across
+    // all decode paths (including AsyncRank & finish_fold_use): 2-use hits (`2*keep`) enter Phase 1,
+    // cross-step 2-hits (`>=1.5*keep`) enter Phase 2, and 1-use noise (`1*keep < 1.5*keep`) never
+    // evicts warm prior_ residents.
+    constexpr float kEps = 1.0f - 1e-5f;
+    return {base_swap_min * keep * kEps, 1.5f * keep * kEps};
+}
+
+inline int resolve_direct_bulk_swap_budget(int base_swaps, size_t avg_slot_bytes,
+                                           bool direct_bulk_swap) noexcept {
+    if (!direct_bulk_swap || base_swaps <= 0 || avg_slot_bytes == 0) return base_swaps;
+    constexpr size_t kTargetBytes = size_t(36) << 20;
+    const size_t by_bytes = kTargetBytes / avg_slot_bytes;
+    const int hi = std::max(base_swaps, 28);
+    const int capped = by_bytes > static_cast<size_t>(hi) ? hi : static_cast<int>(by_bytes);
+    return std::clamp(capped, base_swaps, hi);
+}
+
+inline int resolve_direct_bulk_unpinned_cap(int base_swaps, int eff_swaps) noexcept {
+    if (eff_swaps <= 0) return 0;
+    if (base_swaps > 0 && eff_swaps > base_swaps) return std::min(base_swaps, 8);
+    return eff_swaps;
+}
+
 inline void sort_experts_by_bulk_pin_ptr(int32_t* first, int32_t* last,
                                          const uint8_t* const* layer_ptrs, int n_expert) {
     if (!first || !last || first >= last) return;
@@ -500,5 +579,14 @@ inline size_t bulk_pin_mirror_cap_bytes(uint64_t total_ram_bytes, uint64_t avail
                                          bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes);
 }
 #endif
+
+inline bool direct_bulk_swap_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().direct_bulk_swap && bulk_pin_mirror_enabled();
+#else
+    return false;
+#endif
+}
 
 }   // namespace strata::poly

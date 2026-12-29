@@ -4579,6 +4579,7 @@ protected:
     };
     std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, opt_.expert_swaps at most
     int n_swap_ = 0, n_trade_ = 0;
+    int direct_bulk_base_swaps_ = 0; ///< pre-expansion auto swap budget for unpinned fallback cap
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
     void* side_st_ = nullptr;        ///< non-blocking auxiliary compute stream (Shared Expert / GDN overlap)
@@ -4685,7 +4686,8 @@ protected:
     bool queue_fold_use();
     void finish_fold_use(bool queued);
     void rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
-                         const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out);
+                         const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out,
+                         float keep = 1.0f);
     bool should_win_direct_mirror() const;
     // The slots come in a size for each size of expert, side by side, each size with its share of the budget and a
     // clock of its own.  Every slot the size of the largest one, Qwen3.6's 6 GiB held 3263 of its experts where
