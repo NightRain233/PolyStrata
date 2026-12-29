@@ -414,6 +414,208 @@ class TestCheckPolyArch(unittest.TestCase):
         self.assertEqual(parsed["checks"]["heavy_header_guard"]["status"], "PASS")
         self.assertEqual(parsed["checks"]["hygiene_and_regressions"]["status"], "PASS")
 
+    def test_p0_elf64_and_elf32_shn_xindex_reads_sh_link_and_validates_strtab(self) -> None:
+        mib = 1024 * 1024
+
+        # Build ELF64 with SHN_XINDEX (e_shnum=0, e_shstrndx=0xFFFF):
+        # shdr[0].sh_size = 3 (total sections), shdr[0].sh_link (+40) = 2 (.shstrtab),
+        # shdr[0].sh_info (+44) = 1 (POISONED non-strtab .text index!).
+        shstrtab = b"\x00.text\x00.shstrtab\x00"
+        shstr_off = 64
+        shoff = (shstr_off + len(shstrtab) + 7) & ~7
+        pad = b"\x00" * (shoff - (shstr_off + len(shstrtab)))
+        ehdr64 = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8 + struct.pack(
+            "<HHIQQQIHHHHHH",
+            1, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64,
+            0,       # e_shnum == 0 -> read shdr[0].sh_size
+            0xFFFF,  # e_shstrndx == SHN_XINDEX -> read shdr[0].sh_link (+40)
+        )
+        shdr0 = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 3, 2, 1, 0, 0)        # sh_link=2, sh_info=1 (poison)
+        shdr1 = struct.pack("<IIQQQQIIQQ", 1, 1, 0x6, 0, 0, 20 * mib, 0, 0, 1, 0)  # .text 20 MiB
+        shdr2 = struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)  # SHT_STRTAB
+        elf64_xindex = ehdr64 + shstrtab + pad + shdr0 + shdr1 + shdr2
+        self.assertEqual(cpa.parse_elf_text_size(elf64_xindex), 20 * mib)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / "xindex_big.cu.o"
+            obj.write_bytes(elf64_xindex)
+            c6 = cpa.check_cu_obj_text_sizes([obj])
+            self.assertEqual(c6["status"], "FAIL")
+            self.assertIn("20.00 MiB", " ".join(c6["errors"]))
+
+        # ELF32 SHN_XINDEX: sh_size (+20) = 3, sh_link (+24) = 2, sh_info (+28) = 1 (poison)
+        shstr_off32 = 52
+        shoff32 = (shstr_off32 + len(shstrtab) + 3) & ~3
+        pad32 = b"\x00" * (shoff32 - (shstr_off32 + len(shstrtab)))
+        ehdr32 = b"\x7fELF" + bytes([1, 1, 1, 0]) + b"\x00" * 8 + struct.pack(
+            "<HHIIIIIHHHHHH",
+            1, 3, 1, 0, 0, shoff32, 0, 52, 0, 0, 40,
+            0, 0xFFFF,
+        )
+        s0_32 = struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 3, 2, 1, 0, 0)
+        s1_32 = struct.pack("<IIIIIIIIII", 1, 1, 0x6, 0, 0, 9 * mib, 0, 0, 1, 0)
+        s2_32 = struct.pack("<IIIIIIIIII", 7, 3, 0, 0, shstr_off32, len(shstrtab), 0, 0, 1, 0)
+        elf32_xindex = ehdr32 + shstrtab + pad32 + s0_32 + s1_32 + s2_32
+        self.assertEqual(cpa.parse_elf_text_size(elf32_xindex), 9 * mib)
+
+        # Non-SHT_STRTAB section at shstrndx MUST return None (to trigger size/readelf fallback)
+        shdr2_bad = struct.pack("<IIQQQQIIQQ", 7, 1, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)  # PROGBITS, not STRTAB
+        elf64_bad_strtab = ehdr64 + shstrtab + pad + shdr0 + shdr1 + shdr2_bad
+        self.assertIsNone(cpa.parse_elf_text_size(elf64_bad_strtab))
+
+    def test_p1_check1_metal_and_sycl_upstream_core_boundaries(self) -> None:
+        forbidden = [
+            "engine/src/core.cpp",
+            "engine/include/strata/engine.h",
+            "engine/cmake/strata_gpu_engine.cmake",
+            "engine/metal/src/engine/stream.cpp",
+            "engine/metal/src/q36/foo.cpp",
+            "engine/metal/kernels/moe.metal",
+            "engine/metal/src/mtl_rt.mm",
+            "engine/metal/src/mtl_rt.h",
+            "engine/metal/tests/gemv_parity.cpp",
+            "engine/metal/include/metal_compat/cuda.h",
+            "engine/sycl/CMakeLists.txt",
+            "engine/sycl/src/core/foo.cpp",
+            "engine/sycl/src/kernels/gemv_parity.cpp",
+            "engine/sycl/include/dpct/dpct.hpp",
+            "engine/sycl/include/strata/sycl_queue.hpp",
+        ]
+        allowed = [
+            "engine/src/poly/engine.cpp",
+            "engine/cmake/strata_poly.cmake",
+            "engine/cmake/poly_kernel_stack.cmake",
+            "engine/metal/CMakeLists.txt",
+            "engine/metal/src/poly/qwen4.metal",
+            "engine/metal/poly_tests/hw_topo_test.cpp",
+            "engine/metal/include/strata/poly/foo.hpp",
+            "engine/metal/src/gpu/runtime.cpp",
+            "engine/sycl/src/poly/qwen4.cpp",
+            "engine/sycl/poly_tests/mmq_test.cpp",
+            "engine/sycl/include/poly_compat/cuda_runtime.h",
+            "engine/sycl/cmake/strata_poly_sycl.cmake",
+            "engine/sycl/tools/gen_poly_unported.py",
+        ]
+        for p in forbidden:
+            self.assertTrue(cpa.is_upstream_strata_core_path(p), f"expected forbidden: {p}")
+        for p in allowed:
+            self.assertFalse(cpa.is_upstream_strata_core_path(p), f"expected allowed: {p}")
+
+    def test_p1_check5a_allows_nonzero_validity_guards_and_blocks_tier_magic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # Routine validity / non-zero guards MUST PASS
+            _write(
+                root,
+                "engine/src/poly/engine.cpp",
+                (
+                    "if (total_vram_bytes > 0 && sm_count >= 1 && gpu_cores != 0) {}\n"
+                    "if (host_ram_bytes == 0 || totalGlobalMem <= 0 || sm_count <= 1) return;\n"
+                ),
+            )
+            res_ok = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_ok["checks"]["hygiene_and_regressions"]["status"], "PASS", res_ok)
+
+            # Real hardware-tier threshold magic MUST FAIL
+            for bad_line in (
+                "if (total_vram_bytes <= 8589934592ULL) {}\n",
+                "if (gpu_cores >= 32) {}\n",
+                "if (host_ram_bytes < (1ULL << 34)) {}\n",
+            ):
+                with self.subTest(bad_line=bad_line.strip()):
+                    _write(root, "engine/src/poly/engine.cpp", bad_line)
+                    res_bad = cpa.run_all_checks(root, base_ref="main")
+                    c5 = res_bad["checks"]["hygiene_and_regressions"]
+                    self.assertEqual(c5["status"], "FAIL", c5)
+                    self.assertTrue(c5["chip_magic_violations"])
+
+    def test_p1_git_non_ascii_path_quotepath_and_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # Create a non-ASCII source file under engine/src/poly/ (unquoted UTF-8 path)
+            non_ascii_rel = "engine/src/poly/辅助_helper.cpp"
+            _write(root, non_ascii_rel, 'const char* x = std::getenv("STRATA_BAD_UTF8");\n')
+            subprocess.run(["git", "add", non_ascii_rel], cwd=root, check=True, env=_git_env())
+
+            res = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res["checks"]["raw_getenv_ratchet"]["status"], "FAIL")
+            self.assertIn(non_ascii_rel, " ".join(res["checks"]["raw_getenv_ratchet"]["errors"]))
+
+    def test_p2_strip_comments_preserves_glob_strings_and_check5c_ignores_docstring_imports(self) -> None:
+        # 1. String literal containing /* must NOT swallow subsequent getenv() or #include <chrono>
+        src = (
+            'const char* glob = "models/*.gguf";\n'
+            'const char* bad = std::getenv("STRATA_AFTER_GLOB");\n'
+            'const char* url = "https://example.com/a";\n'
+            '#include <chrono>\n'
+        )
+        stripped = cpa._strip_cpp_comments(src)
+        self.assertIn('std::getenv("STRATA_AFTER_GLOB")', stripped)
+        self.assertIn("#include <chrono>", stripped)
+
+        # 2. Check 5c uses AST (not regex) for setup_tool_imports:
+        #    - `import doc_only_tool` inside a docstring is NOT auto-bundled -> by-path ref MUST FAIL
+        #    - real code-level `import doc_only_tool` IS auto-bundled -> by-path ref MUST PASS
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+            _write(root, "terminal/tools/doc_only_tool.py", "# exists on disk\n")
+            _write(
+                root,
+                "terminal/setup.py",
+                (
+                    '"""Example usage:\n'
+                    'import doc_only_tool\n'
+                    '"""\n'
+                    'from pathlib import Path\n'
+                    'ROOT = Path(".")\n'
+                    'A = ROOT / "tools" / "ok_script.py"\n'
+                    'B = ROOT / "tools" / "doc_only_tool.py"\n'
+                ),
+            )
+            res_doc = cpa.run_all_checks(root, base_ref="main")
+            c5_doc = res_doc["checks"]["hygiene_and_regressions"]
+            self.assertEqual(c5_doc["status"], "FAIL", c5_doc)
+            self.assertIn("tools/doc_only_tool.py", " ".join(c5_doc["errors"]))
+
+            _write(
+                root,
+                "terminal/setup.py",
+                (
+                    'import doc_only_tool\n'
+                    'from pathlib import Path\n'
+                    'ROOT = Path(".")\n'
+                    'A = ROOT / "tools" / "ok_script.py"\n'
+                    'B = ROOT / "tools" / "doc_only_tool.py"\n'
+                ),
+            )
+            res_real = cpa.run_all_checks(root, base_ref="main")
+            c5_real = res_real["checks"]["hygiene_and_regressions"]
+            self.assertEqual(c5_real["status"], "PASS", c5_real)
+
+    def test_p2_shallow_or_unrelated_merge_base_fallback_emits_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # Create an orphan branch with unrelated history so `git merge-base main HEAD` fails
+            subprocess.run(["git", "checkout", "-q", "--orphan", "orphan_branch"], cwd=root, check=True, env=_git_env())
+            subprocess.run(["git", "commit", "-q", "-m", "orphan root"], cwd=root, check=True, env=_git_env())
+
+            res = cpa.run_all_checks(root, base_ref="main")
+            self.assertTrue(res["merge_base_fallback"], res)
+            self.assertTrue(any("merge-base" in w for w in res["warnings"]), res["warnings"])
+            human = cpa.format_human_report(res)
+            self.assertIn("[WARN] git merge-base main HEAD failed", human)
+
 
 if __name__ == "__main__":
     unittest.main()

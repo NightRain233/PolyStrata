@@ -384,6 +384,233 @@ class TestCheckMetalCoherence(unittest.TestCase):
             self.assertEqual(rc_badj, 2)
             self.assertIn("cannot read exemptions file", err_badj)
 
+    def test_p0_strict_fence_scope_and_order_and_mem_barrier(self) -> None:
+        # scope=4 (simdgroup), order=0 (relaxed), order=1 (consume), and mem.barrier scope=1/4 MUST fail!
+        weak_fences = [
+            ("simdgroup_scope4", "tail call void @air.atomic.fence(i32 1, i32 5, i32 4)"),
+            ("relaxed_order0", "tail call void @air.atomic.fence(i32 1, i32 0, i32 2)"),
+            ("consume_order1", "tail call void @air.atomic.fence(i32 1, i32 1, i32 2)"),
+            ("mem_barrier_tg_scope1", "tail call void @air.mem.barrier(i32 1, i32 1)"),
+            ("mem_barrier_sg_scope4", "tail call void @air.mem.barrier(i32 1, i32 4)"),
+        ]
+        for label, fence_inst in weak_fences:
+            with self.subTest(case=label):
+                ir = f"""\
+define void @k_{label}(ptr addrspace(1) %coh, ptr addrspace(1) %flag) {{
+entry:
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %coh)
+  {fence_inst}
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  %v = tail call float @air.load.device_coherent.f32.p1f32(ptr addrspace(1) %coh)
+  ret void
+}}
+"""
+                reps = cmc.analyze_llvm_ir(ir, exemptions={})
+                codes = {h["code"] for h in reps[0].hazards}
+                self.assertIn("MISSING_DEVICE_FENCE", codes, f"{label}: {reps[0].hazards}")
+
+        # Valid device-scope fences: order=2 (acquire), scope=2 (device) and mem.barrier(1, 2) MUST pass!
+        for label, fence_inst in (
+            ("acquire_dev_scope2", "tail call void @air.atomic.fence(i32 1, i32 2, i32 2)"),
+            ("mem_barrier_dev_scope2", "tail call void @air.mem.barrier(i32 1, i32 2)"),
+        ):
+            with self.subTest(valid=label):
+                ir = f"""\
+define void @k_{label}(ptr addrspace(1) %coh, ptr addrspace(1) %flag) {{
+entry:
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %coh)
+  {fence_inst}
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  %v = tail call float @air.load.device_coherent.f32.p1f32(ptr addrspace(1) %coh)
+  ret void
+}}
+"""
+                reps = cmc.analyze_llvm_ir(ir, exemptions={})
+                self.assertEqual(reps[0].hazards, [], f"{label}: {reps[0].hazards}")
+
+    def test_p0_const_struct_gep_metadata_bitcast_and_field0_aliasing(self) -> None:
+        # 1. Trailing !tbaa metadata + multi-index GEP + addrspace(2) bitcast propagation
+        ir_gep_bitcast = """\
+%struct.Inner = type { ptr addrspace(1), ptr addrspace(1) }
+%struct.Args = type { ptr addrspace(1), %struct.Inner, ptr addrspace(1) }
+
+define void @k_gep_meta_bitcast(ptr addrspace(2) %a) {
+entry:
+  %f1 = getelementptr inbounds %struct.Args, ptr addrspace(2) %a, i64 0, i32 1, i32 1, !tbaa !78
+  %p_coh = load ptr addrspace(1), ptr addrspace(2) %f1, align 8, !tbaa !79
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %p_coh)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %f_flag = getelementptr inbounds %struct.Args, ptr addrspace(2) %a, i64 0, i32 2, !tbaa !80
+  %flag = load ptr addrspace(1), ptr addrspace(2) %f_flag, align 8
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  %f1_dup = getelementptr inbounds %struct.Args, ptr addrspace(2) %a, i64 0, i32 1, i32 1, !dbg !12
+  %f1_bc = bitcast ptr addrspace(2) %f1_dup to ptr addrspace(2)
+  %p_bad = load ptr addrspace(1), ptr addrspace(2) %f1_bc, align 8
+  %v_bad = load float, ptr addrspace(1) %p_bad, align 4
+  ret void
+}
+"""
+        reps1 = cmc.analyze_llvm_ir(ir_gep_bitcast, exemptions={})
+        self.assertIn("COHERENT_STRIP_CAST", {h["code"] for h in reps1[0].hazards}, reps1[0].hazards)
+
+        # 2. Direct field-0 load from %a (or bitcast %a) aliases explicit GEP (0, 0)
+        ir_field0 = """\
+%struct.Args = type { ptr addrspace(1), ptr addrspace(1) }
+
+define void @k_field0_alias(ptr addrspace(2) %a) {
+entry:
+  %a_bc = bitcast ptr addrspace(2) %a to ptr addrspace(2)
+  %p0_coh = load ptr addrspace(1), ptr addrspace(2) %a_bc, align 8
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %p0_coh)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %f_flag = getelementptr inbounds %struct.Args, ptr addrspace(2) %a, i64 0, i32 1
+  %flag = load ptr addrspace(1), ptr addrspace(2) %f_flag, align 8
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  %f0 = getelementptr inbounds %struct.Args, ptr addrspace(2) %a, i64 0, i32 0
+  %p0_bad = load ptr addrspace(1), ptr addrspace(2) %f0, align 8
+  %v = load float, ptr addrspace(1) %p0_bad, align 4
+  ret void
+}
+"""
+        reps2 = cmc.analyze_llvm_ir(ir_field0, exemptions={})
+        self.assertIn("COHERENT_STRIP_CAST", {h["code"] for h in reps2[0].hazards}, reps2[0].hazards)
+
+        # 3. Distinct fields (field 0 direct vs field 1 GEP) MUST NOT false-positive
+        ir_distinct = """\
+%struct.Args = type { ptr addrspace(1), ptr addrspace(1), ptr addrspace(1) }
+
+define void @k_distinct_fields(ptr addrspace(2) %a) {
+entry:
+  %p0_coh = load ptr addrspace(1), ptr addrspace(2) %a, align 8
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %p0_coh)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %f2 = getelementptr inbounds %struct.Args, ptr addrspace(2) %a, i64 0, i32 2
+  %flag = load ptr addrspace(1), ptr addrspace(2) %f2, align 8
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  %v_ok = tail call float @air.load.device_coherent.f32.p1f32(ptr addrspace(1) %p0_coh)
+  %f1 = getelementptr inbounds %struct.Args, ptr addrspace(2) %a, i64 0, i32 1
+  %p1_out = load ptr addrspace(1), ptr addrspace(2) %f1, align 8
+  store float %v_ok, ptr addrspace(1) %p1_out, align 4
+  ret void
+}
+"""
+        reps3 = cmc.analyze_llvm_ir(ir_distinct, exemptions={})
+        self.assertEqual(reps3[0].hazards, [], reps3[0].hazards)
+
+    def test_p1_multiline_define_scoped_ssa_isolation_phi_select_and_interproc_taint(self) -> None:
+        # 1. Multi-line define + function-scoped %0 isolation (no cross-function %0 collision)
+        ir_iso = """\
+define void @k_scoped_iso(
+    ptr addrspace(1) align 4 %coh,
+    ptr addrspace(1) align 4 %out,
+    ptr addrspace(1) align 4 %flag) {
+entry:
+  %0 = getelementptr inbounds float, ptr addrspace(1) %coh, i64 0
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %0)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  %v = tail call float @air.load.device_coherent.f32.p1f32(ptr addrspace(1) %0)
+  tail call fastcc void @_helper_out(ptr addrspace(1) %out, float %v)
+  ret void
+}
+
+define internal fastcc void @_helper_out(ptr addrspace(1) %dst, float %val) {
+entry:
+  %0 = getelementptr inbounds float, ptr addrspace(1) %dst, i64 0
+  store float %val, ptr addrspace(1) %0, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_scoped_iso}
+"""
+        reps_iso = cmc.analyze_llvm_ir(ir_iso, exemptions={})
+        self.assertEqual(len(reps_iso), 1)
+        self.assertEqual(reps_iso[0].hazards, [], reps_iso[0].hazards)
+
+        # 2. Inter-procedural arg->param propagation catches helper stripping coherent pointer
+        ir_interproc_bad = """\
+define void @k_interproc_strip(ptr addrspace(1) %coh, ptr addrspace(1) %flag) {
+entry:
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %coh)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  tail call fastcc void @_bad_reader(ptr addrspace(1) %coh)
+  ret void
+}
+
+define internal fastcc void @_bad_reader(ptr addrspace(1) %renamed_ptr) {
+entry:
+  %bad = load float, ptr addrspace(1) %renamed_ptr, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_interproc_strip}
+"""
+        reps_bad = cmc.analyze_llvm_ir(ir_interproc_bad, exemptions={})
+        self.assertIn("COHERENT_STRIP_CAST", {h["code"] for h in reps_bad[0].hazards}, reps_bad[0].hazards)
+
+        # 3. phi and select pointer propagation catches non-coherent alias through CFG merge
+        ir_phi_sel = """\
+define void @k_phi_select(ptr addrspace(1) %coh, ptr addrspace(1) %other, ptr addrspace(1) %flag, i1 %c) {
+entry:
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %coh)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  %sel = select i1 %c, ptr addrspace(1) %coh, ptr addrspace(1) %other
+  br label %merge
+merge:
+  %merged = phi ptr addrspace(1) [ %sel, %entry ]
+  %bad = load float, ptr addrspace(1) %merged, align 4
+  ret void
+}
+"""
+        reps_phi = cmc.analyze_llvm_ir(ir_phi_sel, exemptions={})
+        self.assertIn("COHERENT_STRIP_CAST", {h["code"] for h in reps_phi[0].hazards}, reps_phi[0].hazards)
+
+    def test_p1_vector_literal_store_and_struct_load_with_commas(self) -> None:
+        ir_vec_store = """\
+define void @k_vec_store(ptr addrspace(1) %buf, ptr addrspace(1) %flag) {
+entry:
+  store <4 x float> <float 1.0, float 2.0, float 3.0, float 4.0>, ptr addrspace(1) %buf, align 16
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  ret void
+}
+"""
+        reps_vs = cmc.analyze_llvm_ir(ir_vec_store, exemptions={})
+        self.assertEqual(reps_vs[0].non_coherent_device_stores, 1)
+        self.assertIn("MISSING_COHERENT_DEVICE", {h["code"] for h in reps_vs[0].hazards})
+
+        ir_struct_load = """\
+define void @k_struct_load(ptr addrspace(1) %buf, ptr addrspace(1) %flag) {
+entry:
+  %v = load { float, float }, ptr addrspace(1) %buf, align 4
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag, i32 1, i32 0, i32 2, i1 true)
+  ret void
+}
+"""
+        reps_sl = cmc.analyze_llvm_ir(ir_struct_load, exemptions={})
+        self.assertEqual(reps_sl[0].non_coherent_device_loads, 1)
+        self.assertIn("MISSING_COHERENT_DEVICE", {h["code"] for h in reps_sl[0].hazards})
+
+    def test_p2_invalid_or_directory_disassembler_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            air_bin = Path(tmp) / "sample.air"
+            air_bin.write_bytes(b"BC\xc0\xde\x00\x01\x02\x03")
+
+            # Missing path -> exit 2 (never silent SKIP exit 0)
+            rc_missing, out_missing, _ = _run_cli(
+                ["--air", str(air_bin), "--disassembler", str(Path(tmp) / "nope_dis")]
+            )
+            self.assertEqual(rc_missing, 2, out_missing)
+            self.assertIn("invalid --disassembler", out_missing)
+
+            # Directory path (has execute bit on POSIX!) -> MUST exit 2
+            rc_dir, out_dir, _ = _run_cli(["--air", str(air_bin), "--disassembler", tmp])
+            self.assertEqual(rc_dir, 2, out_dir)
+            self.assertIn("invalid --disassembler", out_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

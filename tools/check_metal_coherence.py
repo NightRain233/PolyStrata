@@ -85,16 +85,16 @@ MTLB_CONTAINER_EXTS: frozenset[str] = frozenset({".metallib", ".mtlarc"})
 ALL_SUPPORTED_EXTS: frozenset[str] = AIR_TEXT_EXTS | AIR_BINARY_EXTS | MTLB_CONTAINER_EXTS
 
 # Regexes for LLVM / Apple AIR textual IR parsing.
-_DEFINE_RE = re.compile(
+_DEFINE_HEAD_RE = re.compile(
     r"^\s*define\s+(?P<linkage>(?:(?:internal|private|weak|weak_odr|linkonce|linkonce_odr|"
     r"external|dso_local|hidden|protected|fastcc|ccc|spir_kernel|kernel)\s+)*)"
-    r"[^\n@]*?@(?P<name>\"[^\"]+\"|[-A-Za-z0-9_.$]+)\s*\((?P<params>[^)]*)\)"
+    r"[^\n@]*?@(?P<name>\"[^\"]+\"|[-A-Za-z0-9_.$]+)\s*\("
 )
 _AIR_KERNEL_LIST_RE = re.compile(r"^\s*!air\.kernel\s*=\s*!\{([^}]*)\}", re.MULTILINE)
 _MD_DEF_RE = re.compile(r"^\s*(!\d+)\s*=\s*!\{([^\n]*)\}", re.MULTILINE)
 _FUNC_REF_RE = re.compile(r"@(?:\"([^\"]+)\"|([-A-Za-z0-9_.$]+))")
-_CALL_TARGET_RE = re.compile(
-    r"\b(?:tail\s+|musttail\s+|notail\s+)?call\b[^\n@]*?@(?:\"([^\"]+)\"|([-A-Za-z0-9_.$]+))\s*\((.*)\)"
+_CALL_HEAD_RE = re.compile(
+    r"\b(?:tail\s+|musttail\s+|notail\s+)?call\b[^\n@]*?@(?:\"([^\"]+)\"|([-A-Za-z0-9_.$]+))\s*\("
 )
 
 # Device atomic / fence / barrier / coherent patterns.
@@ -103,68 +103,149 @@ _LLVM_ATOMIC_DEV_RE = re.compile(
     r"\b(atomicrmw|cmpxchg)\b[^\n]*(?:ptr\s+addrspace\(1\)|addrspace\(1\)\s*\*)"
 )
 _AIR_WG_BARRIER_RE = re.compile(r"@air\.wg\.barrier\s*\(\s*i32\s+(\d+)\s*,\s*i32\s+(\d+)\s*\)")
-_AIR_MEM_BARRIER_RE = re.compile(r"@air\.mem\.barrier\s*\(\s*i32\s+(\d+)")
+# Metal AIR thread_scope: 1=threadgroup, 2=device, 4=simdgroup.
+# Strict device-scope fence requires mem_device (bit 0 == 1) and scope == 2.
+_AIR_MEM_BARRIER_RE = re.compile(r"@air\.mem\.barrier\s*\(\s*i32\s+(\d+)\s*,\s*i32\s+(\d+)\s*\)")
+# Metal AIR memory_order: 0=relaxed, 1=consume, 2=acquire, 3=release, 4=acq_rel, 5=seq_cst.
 _AIR_ATOMIC_FENCE_RE = re.compile(
     r"@air\.atomic\.fence\s*\(\s*i32\s+(\d+)\s*,\s*i32\s+(\d+)\s*,\s*i32\s+(\d+)\s*\)"
 )
 _LLVM_FENCE_RE = re.compile(
     r"^\s*fence\s+(?:syncscope\(\"([^\"]+)\"\)\s+)?(acquire|release|acq_rel|seq_cst)\b"
 )
-_AIR_COHERENT_CALL_RE = re.compile(
-    r"@(air\.(load|store)\.device_coherent\.[A-Za-z0-9_.]+)\s*\((.*)\)"
+_AIR_COHERENT_HEAD_RE = re.compile(
+    r"@(air\.(load|store)\.device_coherent\.[A-Za-z0-9_.]+)\s*\("
 )
 _LLVM_ATOMIC_LS_DEV_RE = re.compile(
     r"^\s*(?:%[^\s=]+\s*=\s*)?(load|store)\s+atomic\b[^\n]*(?:ptr\s+addrspace\(1\)|addrspace\(1\)\s*\*)"
 )
-_PLAIN_DEV_LOAD_RE = re.compile(
-    r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*load\s+(?!atomic\b)(?:volatile\s+)?[^,\n]+,\s*(?:ptr\s+addrspace\(1\)|[^,\n]*addrspace\(1\)\s*\*)\s*(%[-A-Za-z0-9_.$]+)"
-)
-_PLAIN_DEV_STORE_RE = re.compile(
-    r"^\s*store\s+(?!atomic\b)(?:volatile\s+)?[^,\n]+,\s*(?:ptr\s+addrspace\(1\)|[^,\n]*addrspace\(1\)\s*\*)\s*(%[-A-Za-z0-9_.$]+)"
-)
 
-# SSA pointer lineage tracking for coherent-stripping cast / alias detection.
-_GEP_ASSIGN_RE = re.compile(
-    r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*getelementptr\b[^,\n]*,\s*(?:ptr\s+addrspace\((\d+)\)|[^,\n]*addrspace\((\d+)\)\s*\*)\s*(%[-A-Za-z0-9_.$]+)(.*)"
-)
+# Bracket-balanced IR instruction entry patterns (comma-safe for vectors/structs).
+_LOAD_INST_RE = re.compile(r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*load\s+(?!atomic\b)(.+)$")
+_STORE_INST_RE = re.compile(r"^\s*store\s+(?!atomic\b)(.+)$")
+_GEP_INST_RE = re.compile(r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(.+)$")
 _CAST_ASSIGN_RE = re.compile(
-    r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*(bitcast|addrspacecast|inttoptr|ptrtoint)\b[^\n]*?\s(%[-A-Za-z0-9_.$]+)\s+to\b"
+    r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*(bitcast|addrspacecast|inttoptr|ptrtoint)\s+(.+?)\s+to\s+(.+)$"
 )
-_LOAD_DEV_PTR_FROM_CONST_RE = re.compile(
-    r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*load\s+(?:ptr\s+addrspace\(1\)|[^,\n]*addrspace\(1\)\s*\*),\s*(?:ptr\s+addrspace\(2\)|[^,\n]*addrspace\(2\)\s*\*)\s*(%[-A-Za-z0-9_.$]+)"
-)
+_SELECT_INST_RE = re.compile(r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*select\s+(.+)$")
+_PHI_INST_RE = re.compile(r"^\s*(%[-A-Za-z0-9_.$]+)\s*=\s*phi\s+(.+)$")
+_PHI_INCOMING_RE = re.compile(r"\[\s*(%[-A-Za-z0-9_.$]+)\s*,")
 _SSA_VAR_RE = re.compile(r"%[-A-Za-z0-9_.$]+")
-_STRUCT_GEP_FIELD_RE = re.compile(r",\s*i32\s+(\d+)\s*$")
+_CONST_INT_IDX_RE = re.compile(r"^(?:i8|i16|i32|i64)\s+(-?\d+)$")
+_ADDRSPACE_RE = re.compile(r"\baddrspace\((\d+)\)")
+_GEP_QUAL_RE = re.compile(r"^(?:(?:inbounds|nuw|nusw)\s+)+")
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Return (inside_parens, close_idx) matching the '(' at open_idx, or None."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_str:
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i
+    return None
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """Split LLVM IR operand list on commas outside (), <>, {}, [], and strings."""
+    parts: list[str] = []
+    p_depth = a_depth = b_depth = s_depth = 0
+    in_str = False
+    escaped = False
+    start = 0
+    for i, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_str:
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")" and p_depth > 0:
+            p_depth -= 1
+        elif ch == "<":
+            a_depth += 1
+        elif ch == ">" and a_depth > 0:
+            a_depth -= 1
+        elif ch == "{":
+            b_depth += 1
+        elif ch == "}" and b_depth > 0:
+            b_depth -= 1
+        elif ch == "[":
+            s_depth += 1
+        elif ch == "]" and s_depth > 0:
+            s_depth -= 1
+        elif ch == "," and p_depth == 0 and a_depth == 0 and b_depth == 0 and s_depth == 0:
+            parts.append(text[start:i].strip())
+            start = i + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _trailing_ssa_var(operand: str) -> str | None:
+    """Return the trailing SSA variable token from an LLVM IR operand, ignoring %struct type names."""
+    clean = operand.split("!", 1)[0].strip()
+    if not clean:
+        return None
+    tok = clean.split()[-1]
+    return tok if _SSA_VAR_RE.fullmatch(tok) else None
+
+
+def _extract_addrspace_ptr_var(operand: str, expected_aspace: str) -> str | None:
+    """Return the SSA pointer variable from an operand in expected_aspace, or None."""
+    if f"addrspace({expected_aspace})" not in operand:
+        return None
+    return _trailing_ssa_var(operand)
 
 
 def _extract_addrspace1_ptrs(args_str: str) -> list[str]:
     """Split a call argument list on top-level commas and extract addrspace(1) SSA pointers."""
-    parts: list[str] = []
-    depth = 0
-    start = 0
-    for i, ch in enumerate(args_str):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            if depth == 0:
-                parts.append(args_str[start:i])
-                start = len(args_str)
-                break
-            depth -= 1
-        elif ch == "," and depth == 0:
-            parts.append(args_str[start:i])
-            start = i + 1
-    if start < len(args_str):
-        parts.append(args_str[start:])
-
     ptrs: list[str] = []
-    for part in parts:
-        if "addrspace(1)" not in part:
-            continue
-        matches = _SSA_VAR_RE.findall(part)
-        if matches:
-            ptrs.append(matches[-1])
+    for part in _split_top_level_commas(args_str):
+        v = _extract_addrspace_ptr_var(part, "1")
+        if v:
+            ptrs.append(v)
     return ptrs
+
+
+def _parse_param_list(params_str: str) -> list[tuple[int, str, str]]:
+    """Parse LLVM function parameter list into [(index, raw_type_attrs, ssa_name), ...]."""
+    out: list[tuple[int, str, str]] = []
+    if not params_str.strip():
+        return out
+    for idx, raw_param in enumerate(_split_top_level_commas(params_str)):
+        if raw_param == "...":
+            continue
+        pname = _trailing_ssa_var(raw_param) or f"%{idx}"
+        out.append((idx, raw_param, pname))
+    return out
 
 
 @dataclass
@@ -172,8 +253,10 @@ class FunctionIR:
     name: str
     linkage: str
     params: str
+    param_list: list[tuple[int, str, str]] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
     callees: set[str] = field(default_factory=set)
+    call_sites: list[tuple[str, list[str]]] = field(default_factory=list)
 
 
 @dataclass
@@ -239,32 +322,66 @@ def parse_module_functions(ir_text: str) -> tuple[dict[str, FunctionIR], list[st
     funcs: dict[str, FunctionIR] = {}
     order: list[str] = []
     cur: FunctionIR | None = None
+    pending_header: str | None = None
     brace_depth = 0
 
     for raw_line in ir_text.splitlines():
         line = _strip_ir_comment(raw_line)
         if cur is None:
-            m = _DEFINE_RE.match(line)
-            if m:
-                name = _unquote(m.group("name"))
-                cur = FunctionIR(
-                    name=name,
-                    linkage=m.group("linkage").strip(),
-                    params=m.group("params").strip(),
-                )
-                brace_depth = line.count("{") - line.count("}")
-                if brace_depth <= 0 and "{" in line:
-                    funcs[name] = cur
-                    order.append(name)
-                    cur = None
+            if pending_header is not None:
+                pending_header = pending_header + " " + line.strip()
+                header_text = pending_header
+            else:
+                if not _DEFINE_HEAD_RE.match(line):
+                    continue
+                header_text = line
+
+            m = _DEFINE_HEAD_RE.match(header_text)
+            if not m:
+                pending_header = None
+                continue
+            open_idx = m.end() - 1
+            bal = _extract_balanced_parens(header_text, open_idx)
+            if bal is None:
+                # Multi-line define parameter list: keep accumulating lines until matching ')'.
+                pending_header = header_text
+                continue
+            params_str, close_idx = bal
+            after_params = header_text[close_idx + 1 :]
+            if "{" not in after_params:
+                pending_header = header_text
+                continue
+
+            pending_header = None
+            name = _unquote(m.group("name"))
+            cur = FunctionIR(
+                name=name,
+                linkage=m.group("linkage").strip(),
+                params=params_str.strip(),
+                param_list=_parse_param_list(params_str),
+            )
+            brace_pos = after_params.find("{")
+            body_tail = after_params[brace_pos:]
+            brace_depth = body_tail.count("{") - body_tail.count("}")
+            if brace_depth <= 0:
+                inner = body_tail[1 : body_tail.rfind("}")].strip()
+                if inner:
+                    cur.lines.append(inner)
+                funcs[name] = cur
+                order.append(name)
+                cur = None
             continue
 
         brace_depth += line.count("{") - line.count("}")
         cur.lines.append(line)
-        for cm in _CALL_TARGET_RE.finditer(line):
+        for cm in _CALL_HEAD_RE.finditer(line):
             callee = cm.group(1) or cm.group(2)
-            if callee:
-                cur.callees.add(callee)
+            if not callee:
+                continue
+            cur.callees.add(callee)
+            bal = _extract_balanced_parens(line, cm.end() - 1)
+            if bal is not None:
+                cur.call_sites.append((callee, _split_top_level_commas(bal[0])))
         if brace_depth <= 0:
             funcs[cur.name] = cur
             order.append(cur.name)
@@ -297,45 +414,92 @@ def parse_module_functions(ir_text: str) -> tuple[dict[str, FunctionIR], list[st
     return funcs, entries
 
 
-def _reachable_functions(funcs: dict[str, FunctionIR], entry: str) -> list[FunctionIR]:
-    seen: set[str] = set()
-    stack = [entry]
-    out: list[FunctionIR] = []
+def _resolve_roots(
+    var: str,
+    parents: dict[str, set[str]],
+    *,
+    scope_prefix: str,
+) -> set[str]:
+    """Follow multi-parent SSA lineage graph to leaf roots, scoping local SSA names."""
+    roots: set[str] = set()
+    visited: set[str] = set()
+    stack = [var]
     while stack:
         cur = stack.pop()
-        if cur in seen or cur not in funcs:
+        if cur in visited:
             continue
-        seen.add(cur)
-        fn = funcs[cur]
-        out.append(fn)
-        for callee in sorted(fn.callees):
-            if callee in funcs and callee not in seen:
-                stack.append(callee)
+        visited.add(cur)
+        ps = parents.get(cur)
+        if not ps:
+            if cur.startswith("%"):
+                roots.add(f"local:{scope_prefix}:{cur}")
+            else:
+                roots.add(cur)
+        else:
+            for p in ps:
+                if p not in visited:
+                    stack.append(p)
+    return roots
+
+
+def _make_const_field_keys(
+    base_roots: set[str],
+    elem_type: str,
+    idxs: list[int],
+) -> set[str]:
+    """Format canonical constant-buffer field keys from base roots, GEP element type, and indices."""
+    out: set[str] = set()
+    is_byte_gep = elem_type.strip() == "i8"
+    for r in base_roots:
+        if all(v == 0 for v in idxs):
+            out.add(f"arg_field:{r}:0")
+        elif is_byte_gep and len(idxs) == 1:
+            out.add(f"arg_field:{r}:byte_{idxs[0]}")
+        elif len(idxs) >= 2 and idxs[0] == 0:
+            suffix = ".".join(str(v) for v in idxs[1:])
+            out.add(f"arg_field:{r}:{suffix}")
+        else:
+            suffix = ".".join(str(v) for v in idxs)
+            out.add(f"arg_field:{r}:{suffix}")
     return out
 
 
-def _resolve_root(var: str, parents: dict[str, str]) -> str:
-    cur = var
-    visited: set[str] = set()
-    while cur in parents and cur not in visited:
-        visited.add(cur)
-        cur = parents[cur]
-    return cur
+def _extend_const_field_keys(
+    prior_keys: set[str],
+    elem_type: str,
+    idxs: list[int],
+) -> set[str]:
+    """Extend already-derived constant-buffer field keys through a chained GEP."""
+    out: set[str] = set()
+    is_byte_gep = elem_type.strip() == "i8"
+    for key in prior_keys:
+        if all(v == 0 for v in idxs):
+            out.add(key)
+        elif is_byte_gep and len(idxs) == 1:
+            m = re.match(r"^(arg_field:.+:)(?:byte_(-?\d+)|0)$", key)
+            if m:
+                prev_off = int(m.group(2)) if m.group(2) is not None else 0
+                new_off = prev_off + idxs[0]
+                out.add(f"{m.group(1)}0" if new_off == 0 else f"{m.group(1)}byte_{new_off}")
+            else:
+                out.add(f"{key}+byte_{idxs[0]}")
+        elif len(idxs) >= 2 and idxs[0] == 0:
+            suffix = ".".join(str(v) for v in idxs[1:])
+            out.add(f"{key}.{suffix}")
+        else:
+            suffix = ".".join(str(v) for v in idxs)
+            out.add(f"{key}.{suffix}")
+    return out
 
 
 def _analyze_function_pointer_coherence(
     fn: FunctionIR,
-) -> tuple[
-    set[str],
-    set[str],
-    set[str],
-    set[str],
-    int,
-    int,
-    set[str],
-    set[str],
-    set[tuple[str, str]],
-]:
+    *,
+    dev_param_seeds: dict[str, set[str]] | None = None,
+    const_param_seeds: dict[str, set[str]] | None = None,
+    const_field_seeds: dict[str, set[str]] | None = None,
+    cast_param_seeds: dict[str, set[str]] | None = None,
+) -> dict[str, Any]:
     """Analyze a single LLVM/AIR function body for coherence signals and pointer roots."""
     dev_atomics: set[str] = set()
     dev_barriers: set[str] = set()
@@ -344,49 +508,134 @@ def _analyze_function_pointer_coherence(
     raw_dev_loads = 0
     raw_dev_stores = 0
 
-    parents: dict[str, str] = {}
-    gep_const_field: dict[str, str] = {}
-    cast_stripped_vars: dict[str, str] = {}
+    dev_parents: dict[str, set[str]] = {}
+    const_parents: dict[str, set[str]] = {}
+    gep_const_field: dict[str, set[str]] = {}
+    cast_stripped_vars: dict[str, set[str]] = {}
     coh_roots: set[str] = set()
     non_coh_roots: set[str] = set()
     cast_uses: set[tuple[str, str]] = set()
 
-    # Track kernel parameter pointers directly (e.g., ptr addrspace(1) %buf)
-    for pm in re.finditer(
-        r"(?:ptr\s+addrspace\(1\)|[^,)]*addrspace\(1\)\s*\*)[^,)]*?(%[-A-Za-z0-9_.$]+)",
-        fn.params,
-    ):
-        pname = pm.group(1)
-        parents.setdefault(pname, f"param:{pname}")
+    # Seed parameter lineage from inter-procedural caller bindings or local parameter fallback.
+    for idx, raw_param, pname in fn.param_list:
+        if dev_param_seeds and pname in dev_param_seeds:
+            dev_parents.setdefault(pname, set()).update(dev_param_seeds[pname])
+        elif "addrspace(1)" in raw_param:
+            dev_parents.setdefault(pname, set()).add(f"param:{fn.name}:{idx}")
+
+        if const_param_seeds and pname in const_param_seeds:
+            const_parents.setdefault(pname, set()).update(const_param_seeds[pname])
+        elif "addrspace(2)" in raw_param:
+            const_parents.setdefault(pname, set()).add(f"param:{fn.name}:{idx}")
+
+        if const_field_seeds and pname in const_field_seeds:
+            gep_const_field.setdefault(pname, set()).update(const_field_seeds[pname])
+        if cast_param_seeds and pname in cast_param_seeds:
+            cast_stripped_vars.setdefault(pname, set()).update(cast_param_seeds[pname])
 
     for line in fn.lines:
-        # 1. Pointer derivation tracking (GEP, bitcast/addrspacecast, constant-struct field loads)
-        m_gep = _GEP_ASSIGN_RE.match(line)
+        # 1a. GEP tracking (handles addrspace(1), addrspace(2), i32/i64 indices, and trailing !metadata)
+        m_gep = _GEP_INST_RE.match(line)
         if m_gep:
             dst = m_gep.group(1)
-            aspace = m_gep.group(2) or m_gep.group(3)
-            src = m_gep.group(4)
-            tail = m_gep.group(5)
-            if aspace == "2":
-                mf = _STRUCT_GEP_FIELD_RE.search(tail.strip())
-                if mf:
-                    gep_const_field[dst] = f"arg_field:{src}:{mf.group(1)}"
-            elif aspace == "1":
-                parents[dst] = src
-                if src in cast_stripped_vars:
-                    cast_stripped_vars[dst] = cast_stripped_vars[src]
+            ops = [
+                op for op in _split_top_level_commas(m_gep.group(2)) if op and not op.startswith("!")
+            ]
+            if len(ops) >= 2:
+                elem_type = _GEP_QUAL_RE.sub("", ops[0]).strip()
+                base_op = ops[1]
+                m_as = _ADDRSPACE_RE.search(base_op)
+                aspace = m_as.group(1) if m_as else None
+                src = _trailing_ssa_var(base_op)
+                if src and aspace == "2":
+                    const_parents.setdefault(dst, set()).add(src)
+                    idx_ops = ops[2:]
+                    parsed_idxs: list[int] = []
+                    all_const = bool(idx_ops)
+                    for idx_op in idx_ops:
+                        mi = _CONST_INT_IDX_RE.match(idx_op.strip())
+                        if mi:
+                            parsed_idxs.append(int(mi.group(1)))
+                        else:
+                            all_const = False
+                            break
+                    if all_const:
+                        if src in gep_const_field:
+                            gep_const_field.setdefault(dst, set()).update(
+                                _extend_const_field_keys(gep_const_field[src], elem_type, parsed_idxs)
+                            )
+                        else:
+                            c_roots = _resolve_roots(src, const_parents, scope_prefix=fn.name)
+                            gep_const_field.setdefault(dst, set()).update(
+                                _make_const_field_keys(c_roots, elem_type, parsed_idxs)
+                            )
+                elif src and aspace == "1":
+                    dev_parents.setdefault(dst, set()).add(src)
+                    if src in cast_stripped_vars:
+                        cast_stripped_vars.setdefault(dst, set()).update(cast_stripped_vars[src])
 
-        m_ld_ptr = _LOAD_DEV_PTR_FROM_CONST_RE.match(line)
-        if m_ld_ptr:
-            dst, src_field_ptr = m_ld_ptr.group(1), m_ld_ptr.group(2)
-            if src_field_ptr in gep_const_field:
-                parents[dst] = gep_const_field[src_field_ptr]
-
+        # 1b. Cast tracking (bitcast / addrspacecast / inttoptr / ptrtoint)
         m_cast = _CAST_ASSIGN_RE.match(line)
         if m_cast:
-            dst, op, src = m_cast.group(1), m_cast.group(2), m_cast.group(3)
-            parents[dst] = src
-            cast_stripped_vars[dst] = f"{op}({src}->{dst})"
+            dst, op, src_expr, dst_type = (
+                m_cast.group(1),
+                m_cast.group(2),
+                m_cast.group(3),
+                m_cast.group(4),
+            )
+            src = _trailing_ssa_var(src_expr)
+            if src:
+                is_const_cast = "addrspace(2)" in src_expr or "addrspace(2)" in dst_type
+                is_dev_cast = (
+                    "addrspace(1)" in src_expr
+                    or "addrspace(1)" in dst_type
+                    or op in ("addrspacecast", "inttoptr", "ptrtoint")
+                )
+                if is_const_cast:
+                    const_parents.setdefault(dst, set()).add(src)
+                    if src in gep_const_field:
+                        gep_const_field.setdefault(dst, set()).update(gep_const_field[src])
+                if is_dev_cast or not is_const_cast:
+                    dev_parents.setdefault(dst, set()).add(src)
+                    cast_stripped_vars.setdefault(dst, set()).add(f"{op}({src}->{dst})")
+                    if src in cast_stripped_vars:
+                        cast_stripped_vars[dst].update(cast_stripped_vars[src])
+
+        # 1c. select pointer tracking
+        m_sel = _SELECT_INST_RE.match(line)
+        if m_sel:
+            dst = m_sel.group(1)
+            ops = [
+                op for op in _split_top_level_commas(m_sel.group(2)) if op and not op.startswith("!")
+            ]
+            if len(ops) >= 3:
+                for branch_op in ops[1:3]:
+                    v1 = _extract_addrspace_ptr_var(branch_op, "1")
+                    if v1:
+                        dev_parents.setdefault(dst, set()).add(v1)
+                        if v1 in cast_stripped_vars:
+                            cast_stripped_vars.setdefault(dst, set()).update(cast_stripped_vars[v1])
+                    v2 = _extract_addrspace_ptr_var(branch_op, "2")
+                    if v2:
+                        const_parents.setdefault(dst, set()).add(v2)
+                        if v2 in gep_const_field:
+                            gep_const_field.setdefault(dst, set()).update(gep_const_field[v2])
+
+        # 1d. phi pointer tracking
+        m_phi = _PHI_INST_RE.match(line)
+        if m_phi:
+            dst, phi_rhs = m_phi.group(1), m_phi.group(2)
+            incoming = _PHI_INCOMING_RE.findall(phi_rhs)
+            if "addrspace(1)" in phi_rhs:
+                for v in incoming:
+                    dev_parents.setdefault(dst, set()).add(v)
+                    if v in cast_stripped_vars:
+                        cast_stripped_vars.setdefault(dst, set()).update(cast_stripped_vars[v])
+            if "addrspace(2)" in phi_rhs:
+                for v in incoming:
+                    const_parents.setdefault(dst, set()).add(v)
+                    if v in gep_const_field:
+                        gep_const_field.setdefault(dst, set()).update(gep_const_field[v])
 
         # 2. Device atomics
         for am in _AIR_GLOBAL_ATOMIC_RE.finditer(line):
@@ -401,61 +650,94 @@ def _analyze_function_pointer_coherence(
             if (mem_flags & 1) != 0:
                 dev_barriers.add(f"@air.wg.barrier(mem={mem_flags},scope={scope})")
 
-        # 4. Device-scope memory fences
+        # 4. Strict device-scope memory fences:
+        #    @air.atomic.fence requires mem_device (bit 0), order >= acquire (2), AND scope == device (2)
+        #    (explicitly rejecting threadgroup scope=1, simdgroup scope=4, and relaxed order=0).
         for fm in _AIR_ATOMIC_FENCE_RE.finditer(line):
             mem_flags, order, scope = int(fm.group(1)), int(fm.group(2)), int(fm.group(3))
-            if (mem_flags & 1) != 0 and scope >= 2:
+            if (mem_flags & 1) != 0 and order >= 2 and scope == 2:
                 dev_fences.add(f"@air.atomic.fence(mem={mem_flags},order={order},scope={scope})")
         for mbm in _AIR_MEM_BARRIER_RE.finditer(line):
-            mem_flags = int(mbm.group(1))
-            if (mem_flags & 1) != 0:
-                dev_fences.add(f"@air.mem.barrier(mem={mem_flags})")
+            mem_flags, scope = int(mbm.group(1)), int(mbm.group(2))
+            if (mem_flags & 1) != 0 and scope == 2:
+                dev_fences.add(f"@air.mem.barrier(mem={mem_flags},scope={scope})")
         m_lf = _LLVM_FENCE_RE.match(line)
         if m_lf:
             ss = (m_lf.group(1) or "system").lower()
             order = m_lf.group(2)
-            if ss not in ("singlethread", "workgroup", "threadgroup", "subgroup"):
+            if ss not in ("singlethread", "workgroup", "threadgroup", "subgroup", "simdgroup"):
                 dev_fences.add(f"fence({ss},{order})")
 
         # 5. Coherent device memory operations
-        for cm in _AIR_COHERENT_CALL_RE.finditer(line):
+        for cm in _AIR_COHERENT_HEAD_RE.finditer(line):
             coh_ops.add("@" + cm.group(1))
-            for ptr_var in _extract_addrspace1_ptrs(cm.group(3)):
-                coh_roots.add(_resolve_root(ptr_var, parents))
+            bal = _extract_balanced_parens(line, cm.end() - 1)
+            if bal is not None:
+                for ptr_var in _extract_addrspace1_ptrs(bal[0]):
+                    coh_roots.update(_resolve_roots(ptr_var, dev_parents, scope_prefix=fn.name))
         m_als = _LLVM_ATOMIC_LS_DEV_RE.match(line)
         if m_als:
             coh_ops.add(f"{m_als.group(1)}_atomic")
 
-        # 6. Plain non-coherent device loads and stores (addrspace(1))
-        m_pl = _PLAIN_DEV_LOAD_RE.match(line)
-        if m_pl:
-            raw_dev_loads += 1
-            ptr_var = m_pl.group(2)
-            root = _resolve_root(ptr_var, parents)
-            non_coh_roots.add(root)
-            if ptr_var in cast_stripped_vars:
-                cast_uses.add((root, f"non-coherent load via {cast_stripped_vars[ptr_var]}"))
+        # 6. Plain non-coherent device loads / constant-struct device pointer loads / device stores
+        #    Uses bracket-balanced operand splitting so vector literals (<4 x float> <...>) and
+        #    struct types ({ float, float }) containing commas are always parsed accurately.
+        m_ld = _LOAD_INST_RE.match(line)
+        if m_ld:
+            dst = m_ld.group(1)
+            ops = _split_top_level_commas(m_ld.group(2))
+            if len(ops) >= 2:
+                loaded_ty, ptr_op = ops[0], ops[1]
+                # Case A: Loading a device pointer from constant argument struct (addrspace(2))
+                const_src = _extract_addrspace_ptr_var(ptr_op, "2")
+                if const_src and "addrspace(1)" in loaded_ty:
+                    if const_src in gep_const_field:
+                        dev_parents.setdefault(dst, set()).update(gep_const_field[const_src])
+                    else:
+                        c_roots = _resolve_roots(const_src, const_parents, scope_prefix=fn.name)
+                        for r in c_roots:
+                            dev_parents.setdefault(dst, set()).add(f"arg_field:{r}:0")
+                # Case B: Plain non-coherent load from device memory (addrspace(1))
+                dev_src = _extract_addrspace_ptr_var(ptr_op, "1")
+                if dev_src:
+                    raw_dev_loads += 1
+                    roots = _resolve_roots(dev_src, dev_parents, scope_prefix=fn.name)
+                    non_coh_roots.update(roots)
+                    if dev_src in cast_stripped_vars:
+                        labels = ", ".join(sorted(cast_stripped_vars[dev_src]))
+                        for r in roots:
+                            cast_uses.add((r, f"non-coherent load via {labels}"))
 
-        m_ps = _PLAIN_DEV_STORE_RE.match(line)
-        if m_ps:
-            raw_dev_stores += 1
-            ptr_var = m_ps.group(1)
-            root = _resolve_root(ptr_var, parents)
-            non_coh_roots.add(root)
-            if ptr_var in cast_stripped_vars:
-                cast_uses.add((root, f"non-coherent store via {cast_stripped_vars[ptr_var]}"))
+        m_st = _STORE_INST_RE.match(line)
+        if m_st:
+            ops = _split_top_level_commas(m_st.group(1))
+            if len(ops) >= 2:
+                ptr_op = ops[1]
+                dev_dst = _extract_addrspace_ptr_var(ptr_op, "1")
+                if dev_dst:
+                    raw_dev_stores += 1
+                    roots = _resolve_roots(dev_dst, dev_parents, scope_prefix=fn.name)
+                    non_coh_roots.update(roots)
+                    if dev_dst in cast_stripped_vars:
+                        labels = ", ".join(sorted(cast_stripped_vars[dev_dst]))
+                        for r in roots:
+                            cast_uses.add((r, f"non-coherent store via {labels}"))
 
-    return (
-        dev_atomics,
-        dev_barriers,
-        dev_fences,
-        coh_ops,
-        raw_dev_loads,
-        raw_dev_stores,
-        coh_roots,
-        non_coh_roots,
-        cast_uses,
-    )
+    return {
+        "dev_atomics": dev_atomics,
+        "dev_barriers": dev_barriers,
+        "dev_fences": dev_fences,
+        "coh_ops": coh_ops,
+        "raw_dev_loads": raw_dev_loads,
+        "raw_dev_stores": raw_dev_stores,
+        "coh_roots": coh_roots,
+        "non_coh_roots": non_coh_roots,
+        "cast_uses": cast_uses,
+        "dev_parents": dev_parents,
+        "const_parents": const_parents,
+        "gep_const_field": gep_const_field,
+        "cast_stripped_vars": cast_stripped_vars,
+    }
 
 
 def analyze_llvm_ir(
@@ -471,7 +753,85 @@ def analyze_llvm_ir(
     reports: list[KernelReport] = []
 
     for kname in kernels:
-        reachable = _reachable_functions(funcs, kname)
+        if kname not in funcs:
+            continue
+        # Inter-procedural fixpoint propagation of parameter pointer lineage & cast taint
+        # from kernel entry point through intra-module call sites.
+        dev_seeds: dict[str, dict[str, set[str]]] = {kname: {}}
+        const_seeds: dict[str, dict[str, set[str]]] = {kname: {}}
+        field_seeds: dict[str, dict[str, set[str]]] = {kname: {}}
+        cast_seeds: dict[str, dict[str, set[str]]] = {kname: {}}
+
+        for idx, raw_param, pname in funcs[kname].param_list:
+            if "addrspace(1)" in raw_param:
+                dev_seeds[kname][pname] = {f"param:{kname}:{idx}"}
+            if "addrspace(2)" in raw_param:
+                const_seeds[kname][pname] = {f"param:{kname}:{idx}"}
+
+        fn_results: dict[str, dict[str, Any]] = {}
+        worklist: list[str] = [kname]
+        in_queue: set[str] = {kname}
+        max_iters = max(16, len(funcs) * 8)
+        iters = 0
+
+        while worklist and iters < max_iters:
+            iters += 1
+            cur_name = worklist.pop(0)
+            in_queue.discard(cur_name)
+            fn = funcs[cur_name]
+            info = _analyze_function_pointer_coherence(
+                fn,
+                dev_param_seeds=dev_seeds.get(cur_name),
+                const_param_seeds=const_seeds.get(cur_name),
+                const_field_seeds=field_seeds.get(cur_name),
+                cast_param_seeds=cast_seeds.get(cur_name),
+            )
+            fn_results[cur_name] = info
+
+            for callee_name, arg_ops in fn.call_sites:
+                if callee_name not in funcs:
+                    continue
+                callee = funcs[callee_name]
+                changed = callee_name not in fn_results
+                c_dev = dev_seeds.setdefault(callee_name, {})
+                c_const = const_seeds.setdefault(callee_name, {})
+                c_field = field_seeds.setdefault(callee_name, {})
+                c_cast = cast_seeds.setdefault(callee_name, {})
+
+                for idx, raw_param, pname in callee.param_list:
+                    if idx >= len(arg_ops):
+                        break
+                    arg_op = arg_ops[idx]
+                    avar = _trailing_ssa_var(arg_op)
+                    if not avar:
+                        continue
+                    if "addrspace(1)" in raw_param or "addrspace(1)" in arg_op:
+                        roots = _resolve_roots(avar, info["dev_parents"], scope_prefix=fn.name)
+                        dst_set = c_dev.setdefault(pname, set())
+                        if not roots.issubset(dst_set):
+                            dst_set.update(roots)
+                            changed = True
+                        if avar in info["cast_stripped_vars"]:
+                            cast_set = c_cast.setdefault(pname, set())
+                            if not info["cast_stripped_vars"][avar].issubset(cast_set):
+                                cast_set.update(info["cast_stripped_vars"][avar])
+                                changed = True
+                    if "addrspace(2)" in raw_param or "addrspace(2)" in arg_op:
+                        c_roots = _resolve_roots(avar, info["const_parents"], scope_prefix=fn.name)
+                        dst_cset = c_const.setdefault(pname, set())
+                        if not c_roots.issubset(dst_cset):
+                            dst_cset.update(c_roots)
+                            changed = True
+                        if avar in info["gep_const_field"]:
+                            fset = c_field.setdefault(pname, set())
+                            if not info["gep_const_field"][avar].issubset(fset):
+                                fset.update(info["gep_const_field"][avar])
+                                changed = True
+
+                if changed and callee_name not in in_queue:
+                    worklist.append(callee_name)
+                    in_queue.add(callee_name)
+
         dev_atomics: set[str] = set()
         dev_barriers: set[str] = set()
         dev_fences: set[str] = set()
@@ -482,17 +842,16 @@ def analyze_llvm_ir(
         non_coh_roots: set[str] = set()
         cast_uses: set[tuple[str, str]] = set()
 
-        for fn in reachable:
-            da, db, df, co, rl, rs, cr, ncr, cu = _analyze_function_pointer_coherence(fn)
-            dev_atomics.update(da)
-            dev_barriers.update(db)
-            dev_fences.update(df)
-            coh_ops.update(co)
-            raw_loads += rl
-            raw_stores += rs
-            coh_roots.update(cr)
-            non_coh_roots.update(ncr)
-            cast_uses.update(cu)
+        for info in fn_results.values():
+            dev_atomics.update(info["dev_atomics"])
+            dev_barriers.update(info["dev_barriers"])
+            dev_fences.update(info["dev_fences"])
+            coh_ops.update(info["coh_ops"])
+            raw_loads += info["raw_dev_loads"]
+            raw_stores += info["raw_dev_stores"]
+            coh_roots.update(info["coh_roots"])
+            non_coh_roots.update(info["non_coh_roots"])
+            cast_uses.update(info["cast_uses"])
 
         # Normalize local-function roots vs struct-field roots: a shared arg_field
         # root accessed both coherently and non-coherently indicates coherence
@@ -656,8 +1015,8 @@ def find_disassembler(hint: str | None = None) -> tuple[str, list[str]] | None:
     Returns (kind, command_prefix) where kind is 'llvm-dis', 'metal-dis', or
     'metal-objdump', or None if no suitable tool is installed on this host.
     """
-    if hint:
-        if os.access(hint, os.X_OK):
+    if hint is not None:
+        if hint and os.path.isfile(hint) and os.access(hint, os.X_OK):
             base = os.path.basename(hint).lower()
             if "metal-objdump" in base:
                 return ("metal-objdump", [hint])
@@ -850,8 +1209,28 @@ def run_check(
             "reports": [],
         }
 
+    if disassembler_hint is not None:
+        explicit_tool = find_disassembler(disassembler_hint)
+        if explicit_tool is None:
+            return {
+                "ok": False,
+                "exit_code": 2,
+                "errors": [
+                    f"invalid --disassembler path (must be an existing executable file): {disassembler_hint}"
+                ],
+                "kernels_checked": 0,
+                "violations": [],
+                "stale_exemptions": [],
+                "exempted": [],
+                "skipped_binary": [],
+                "disassembly_errors": [],
+                "reports": [],
+            }
+    else:
+        explicit_tool = None
+
     needs_disasm = any(f.suffix.lower() not in AIR_TEXT_EXTS for f in files)
-    tool = find_disassembler(disassembler_hint) if needs_disasm else None
+    tool = explicit_tool if explicit_tool is not None else (find_disassembler(None) if needs_disasm else None)
 
     reports: list[KernelReport] = []
     skipped_binary: list[str] = []

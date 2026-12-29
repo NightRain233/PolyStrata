@@ -7,7 +7,8 @@ architecture governance checklist:
 
   1. 0-Byte Diff on the Strata project's core (--base <ref>):
      Blocks edits under engine/src/ (outside engine/src/poly/), engine/include/,
-     and upstream engine/cmake/ (outside strata_poly*.cmake and poly_*.cmake).
+     upstream engine/cmake/ (outside strata_poly*.cmake and poly_*.cmake), and
+     upstream core paths in engine/metal/ and engine/sycl/.
   2. Dual-Track File Size Ratchet:
      - Monolith non-increase caps on the Top-6 poly/serve files (with explicit
        shrink-only baseline allowlist for pre-existing over-cap files).
@@ -139,7 +140,12 @@ DEFAULT_CU_TEXT_WARN_MIB = 8.0
 DEFAULT_CU_TEXT_FAIL_MIB = 16.0
 
 # Compiled regexes
-_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+# Match double-quoted and single-quoted string literals first so tokens like "models/*.gguf"
+# or "http://..." are preserved intact instead of triggering comment stripping.
+_COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/',
+    re.DOTALL,
+)
 _RAW_GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
 _RAW_GETENV_LITERAL_RE = re.compile(r'\b(?:std::)?getenv\s*\(\s*"([^"]+)"')
 _HEAVY_INCLUDE_RE = re.compile(
@@ -169,9 +175,12 @@ _CHIP_MAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "scattered_vram_or_core_tier_branch",
+        # Exclude routine validity/non-zero guards (> 0, <= 0, == 0, != 0, >= 1, <= 1);
+        # flag actual capacity / core-count hardware-tier magic thresholds (>= 2, hex, GiB shifts).
         re.compile(
             r"\b(?:total_vram_bytes|totalGlobalMem|recommendedMaxWorkingSetSize|"
-            r"host_ram_bytes|gpu_cores|sm_count)\b\s*(?:<=|>=|<|>|==)\s*\d"
+            r"host_ram_bytes|gpu_cores|sm_count)\b\s*(?:<=|>=|<|>|==)\s*\(?\s*"
+            r"(?:0[xX][0-9a-fA-F]+|[2-9]\d*|1\d+|1[uUlL]*\s*(?:<<|\*))"
         ),
     ),
 )
@@ -185,7 +194,10 @@ _POLY_RESIDENCY_RE = re.compile(
 
 
 def _strip_cpp_comments(text: str) -> str:
-    return _COMMENT_RE.sub(" ", text)
+    return _COMMENT_OR_STRING_RE.sub(
+        lambda m: m.group(0) if m.group(0)[0] in ('"', "'") else " ",
+        text,
+    )
 
 
 def _count_loc(text: str) -> int:
@@ -222,9 +234,11 @@ def _is_vendor_path(rel: str) -> bool:
 def _git_run(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> tuple[int, str, str]:
     try:
         cp = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
+            ["git", "-c", "core.quotepath=false", "-C", str(repo_root), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -233,15 +247,22 @@ def _git_run(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> tupl
         return 1, "", str(exc)
 
 
-def resolve_diff_base(repo_root: Path, base_ref: str) -> tuple[str | None, str | None]:
-    """Resolve effective diff base using git merge-base(base_ref, HEAD) with fallback to base_ref."""
+def resolve_diff_base(repo_root: Path, base_ref: str) -> tuple[str | None, bool, str | None]:
+    """Resolve effective diff base using git merge-base(base_ref, HEAD) with fallback to base_ref.
+
+    Returns (resolved_ref, used_fallback, error_message).
+    """
     rc_mb, out_mb, _ = _git_run(repo_root, ["merge-base", base_ref, "HEAD"])
     if rc_mb == 0 and out_mb.strip():
-        return out_mb.strip(), None
+        return out_mb.strip(), False, None
     rc_v, _, err_v = _git_run(repo_root, ["rev-parse", "--verify", "--quiet", base_ref])
     if rc_v != 0:
-        return None, f"git ref {base_ref!r} could not be resolved: {err_v.strip() or 'unknown ref'}"
-    return base_ref, None
+        return (
+            None,
+            False,
+            f"git ref {base_ref!r} could not be resolved: {err_v.strip() or 'unknown ref'}",
+        )
+    return base_ref, True, None
 
 
 def get_changed_files(repo_root: Path, diff_base: str) -> tuple[list[str], list[str]]:
@@ -296,6 +317,41 @@ def is_upstream_strata_core_path(rel: str) -> bool:
             and (name.startswith("strata_poly") or name.startswith("poly_"))
         )
         if not is_poly_cmake:
+            return True
+    if norm.startswith("engine/metal/"):
+        # Upstream read-only Metal trees & runtime files (mac-kern / mac-design engine core):
+        if norm.startswith(
+            (
+                "engine/metal/kernels/",
+                "engine/metal/tests/",
+                "engine/metal/include/metal_compat/",
+                "engine/metal/src/engine/",
+                "engine/metal/src/q36/",
+            )
+        ):
+            return True
+        # Direct files under engine/metal/src/ (mtl_rt.*, gguf_lite.*, ref_quant.*, moe_tiles.h, resource_path.h)
+        if norm.startswith("engine/metal/src/") and norm.count("/") == 3:
+            return True
+    if norm.startswith("engine/sycl/"):
+        # Only PolyStrata's own SYCL paths are editable under engine/sycl/.
+        is_poly_sycl = (
+            norm.startswith(
+                (
+                    "engine/sycl/src/poly/",
+                    "engine/sycl/poly_tests/",
+                    "engine/sycl/include/poly_compat/",
+                )
+            )
+            or norm == "engine/sycl/tools/gen_poly_unported.py"
+            or (
+                norm.startswith("engine/sycl/cmake/")
+                and norm.count("/") == 3
+                and Path(norm).name.startswith("strata_poly")
+                and norm.endswith(".cmake")
+            )
+        )
+        if not is_poly_sycl:
             return True
     return False
 
@@ -568,26 +624,19 @@ def _flatten_ast_div(node: ast.AST) -> list[ast.AST]:
     return [node]
 
 
-_PY_IMPORT_LINE_RE = re.compile(
-    r"^\s*(?:import\s+([A-Za-z_][A-Za-z0-9_.,\s]*)|from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b)"
-)
-
-
-def _fast_imported_top_modules(src_text: str) -> list[str]:
+def _ast_imported_top_modules(tree: ast.AST) -> list[str]:
+    """Extract top-level imported module names via AST (matching package_terminal.py)."""
     mods: list[str] = []
-    for line in src_text.splitlines():
-        if "import" not in line:
-            continue
-        m = _PY_IMPORT_LINE_RE.match(line)
-        if not m:
-            continue
-        if m.group(1):
-            for part in m.group(1).split(","):
-                tok = part.strip().split()[0].split(".")[0] if part.strip() else ""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                tok = alias.name.split(".")[0]
                 if tok:
                     mods.append(tok)
-        elif m.group(2):
-            mods.append(m.group(2).split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            tok = node.module.split(".")[0]
+            if tok:
+                mods.append(tok)
     return mods
 
 
@@ -620,13 +669,22 @@ def _check_bundled_installer_scripts(repo_root: Path) -> tuple[list[str], dict[s
     installer_tools = lists.get("INSTALLER_TOOLS", ())
     installer_scripts = lists.get("INSTALLER_SCRIPTS", ())
 
+    ast_cache: dict[Path, ast.AST] = {}
+
+    def _parse(fp: Path) -> ast.AST:
+        tree = ast_cache.get(fp)
+        if tree is None:
+            tree = ast.parse(fp.read_text(encoding="utf-8-sig"))
+            ast_cache[fp] = tree
+        return tree
+
     # 1. Discover direct tools/* imports from INSTALLER_FILES (matching setup_tool_imports).
     setup_imports: set[str] = set()
     for fname in installer_files:
         fp = term / fname
         if not fp.is_file():
             continue
-        for m in _fast_imported_top_modules(fp.read_text(encoding="utf-8-sig")):
+        for m in _ast_imported_top_modules(_parse(fp)):
             if (term / "tools" / f"{m}.py").is_file():
                 setup_imports.add(m)
 
@@ -646,10 +704,12 @@ def _check_bundled_installer_scripts(repo_root: Path) -> tuple[list[str], dict[s
 
     refs: dict[str, set[str]] = {}
     for fp in scan_files:
-        src_text = fp.read_text(encoding="utf-8-sig")
-        if "tools" not in src_text or ".py" not in src_text:
-            continue
-        tree = ast.parse(src_text)
+        if fp not in ast_cache:
+            src_text = fp.read_text(encoding="utf-8-sig")
+            if "tools" not in src_text or ".py" not in src_text:
+                continue
+            ast_cache[fp] = ast.parse(src_text)
+        tree = ast_cache[fp]
         rel_caller = fp.relative_to(term).as_posix()
         for node in ast.walk(tree):
             if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
@@ -683,7 +743,7 @@ def _check_bundled_installer_scripts(repo_root: Path) -> tuple[list[str], dict[s
             if not src.is_file():
                 continue
             sub = mod.rsplit("/", 1)[0] + "/" if "/" in mod else ""
-            for m in _fast_imported_top_modules(src.read_text(encoding="utf-8-sig")):
+            for m in _ast_imported_top_modules(_parse(src)):
                 for rel in ((sub + m,) if sub else ()) + (m,):
                     if (term / "tools" / f"{rel}.py").is_file():
                         if rel not in seen_tools:
@@ -867,11 +927,11 @@ def parse_elf_text_size(data: bytes) -> int | None:
         e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 58)
         if e_shoff == 0 or e_shentsize < 64:
             return None
-        # Handle ELF extended section numbering (SHN_XINDEX / e_shnum == 0).
+        # Handle ELF extended section numbering (SHN_XINDEX: sh_size @ +32, sh_link @ +40).
         if e_shnum == 0 and e_shoff + 64 <= len(data):
             e_shnum = struct.unpack_from(endian + "Q", data, e_shoff + 32)[0]
         if e_shstrndx == 0xFFFF and e_shoff + 64 <= len(data):
-            e_shstrndx = struct.unpack_from(endian + "I", data, e_shoff + 44)[0]
+            e_shstrndx = struct.unpack_from(endian + "I", data, e_shoff + 40)[0]
         sec_fmt = endian + "IIQQQQIIQQ"
         sh_name_idx, sh_type_idx, sh_flags_idx, sh_off_idx, sh_size_idx = 0, 1, 2, 4, 5
     elif ei_class == 1:  # ELF32
@@ -879,10 +939,11 @@ def parse_elf_text_size(data: bytes) -> int | None:
         e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 46)
         if e_shoff == 0 or e_shentsize < 40:
             return None
+        # Handle ELF32 extended section numbering (SHN_XINDEX: sh_size @ +20, sh_link @ +24).
         if e_shnum == 0 and e_shoff + 40 <= len(data):
             e_shnum = struct.unpack_from(endian + "I", data, e_shoff + 20)[0]
         if e_shstrndx == 0xFFFF and e_shoff + 40 <= len(data):
-            e_shstrndx = struct.unpack_from(endian + "I", data, e_shoff + 28)[0]
+            e_shstrndx = struct.unpack_from(endian + "I", data, e_shoff + 24)[0]
         sec_fmt = endian + "IIIIIIIIII"
         sh_name_idx, sh_type_idx, sh_flags_idx, sh_off_idx, sh_size_idx = 0, 1, 2, 4, 5
     else:
@@ -890,10 +951,13 @@ def parse_elf_text_size(data: bytes) -> int | None:
 
     if e_shnum == 0 or e_shoff + e_shnum * e_shentsize > len(data):
         return None
-    if e_shstrndx >= e_shnum:
+    if e_shstrndx == 0 or e_shstrndx >= e_shnum:
         return None
 
     shstr_hdr = struct.unpack_from(sec_fmt, data, e_shoff + e_shstrndx * e_shentsize)
+    # Section header string table MUST be SHT_STRTAB (3); otherwise fall back to size/readelf.
+    if shstr_hdr[sh_type_idx] != 3:
+        return None
     shstr_off, shstr_sz = shstr_hdr[sh_off_idx], shstr_hdr[sh_size_idx]
     if shstr_off + shstr_sz > len(data):
         return None
@@ -1059,20 +1123,29 @@ def run_all_checks(
 ) -> dict[str, Any]:
     repo_root = Path(repo_root).resolve()
     diff_base: str | None = None
+    merge_base_fallback = False
+    top_warnings: list[str] = []
     changed_files: list[str] | None = None
     added_files: list[str] | None = None
 
     if base_ref:
-        diff_base, base_err = resolve_diff_base(repo_root, base_ref)
+        diff_base, merge_base_fallback, base_err = resolve_diff_base(repo_root, base_ref)
         if base_err or diff_base is None:
             return {
                 "ok": False,
                 "exit_code": 2,
                 "repo_root": str(repo_root),
                 "base_ref": base_ref,
+                "merge_base_fallback": False,
+                "warnings": [],
                 "error": base_err or "failed to resolve --base",
                 "checks": {},
             }
+        if merge_base_fallback:
+            top_warnings.append(
+                f"git merge-base {base_ref} HEAD failed (shallow clone or unrelated history); "
+                f"fell back to direct diff against {diff_base}"
+            )
         try:
             changed_files, added_files = get_changed_files(repo_root, diff_base)
         except RuntimeError as exc:
@@ -1081,6 +1154,8 @@ def run_all_checks(
                 "exit_code": 2,
                 "repo_root": str(repo_root),
                 "base_ref": base_ref,
+                "merge_base_fallback": merge_base_fallback,
+                "warnings": top_warnings,
                 "error": str(exc),
                 "checks": {},
             }
@@ -1123,6 +1198,8 @@ def run_all_checks(
         "repo_root": str(repo_root),
         "base_ref": base_ref,
         "diff_base": diff_base,
+        "merge_base_fallback": merge_base_fallback,
+        "warnings": top_warnings,
         "changed_files_count": len(changed_files) if changed_files is not None else 0,
         "failures": failures,
         "checks": checks,
@@ -1136,6 +1213,8 @@ def format_human_report(res: dict[str, Any], *, verbose: bool = False) -> str:
     overall = "PASS" if res["ok"] else "FAIL"
     base_lbl = f"base={res['base_ref']}" if res.get("base_ref") else "base=none"
     lines = [f"[check_poly_arch] {base_lbl} | OVERALL: {overall}"]
+    for w in res.get("warnings") or []:
+        lines.append(f"  [WARN] {w}")
     checks = res["checks"]
 
     c1 = checks["upstream_strata_core_diff"]
