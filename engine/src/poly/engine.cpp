@@ -11,6 +11,7 @@
 #include "bell_obs.hpp"
 #include "bf16_tc_decode.hpp"
 #include "bf16_wide_gemv.hpp"
+#include "bulk_pin_mirror.hpp"
 #include "cold_lut_cache.hpp"
 #include "cuda_cold_r1_policy.hpp"
 #include "cuda_hw_topo.hpp"
