@@ -181,8 +181,13 @@ function Write-WindowsWrapper([string]$rootDir, [string]$entryRel) {
     $binDir = Join-Path $rootDir 'bin'
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     $cmdPath = Join-Path $binDir 'polystrata.cmd'
-    # Avoid %VAR% expansion inside parenthesized blocks and use UTF-8 (no BOM) + chcp 65001
-    # so non-ASCII user profile paths and real exit codes work reliably on cmd.exe.
+    # Build each command string outside @(...) because PowerShell's comma operator (,) has
+    # higher precedence than (+). Use UTF-8 (no BOM) + chcp 65001 and label jumps (no %VAR%
+    # inside parenthesized blocks) so non-ASCII paths and real exit codes work reliably on cmd.exe.
+    $entryPath = '%ROOT%\' + $entryRel
+    $runSystem = 'python "' + $entryPath + '" %*'
+    $runEnv = '"%POLYSTRATA_PYTHON%" "' + $entryPath + '" %*'
+    $runBundled = '"%ROOT%\python\python.exe" "' + $entryPath + '" %*'
     $lines = @(
         '@echo off',
         'setlocal',
@@ -192,17 +197,17 @@ function Write-WindowsWrapper([string]$rootDir, [string]$entryRel) {
         'if "%~1"=="-V" goto :show_ver',
         'if defined POLYSTRATA_PYTHON goto :run_env',
         'if exist "%ROOT%\python\python.exe" goto :run_bundled',
-        'python "%ROOT%\' + $entryRel + '" %*',
-        'exit /b',
+        $runSystem,
+        'exit /b %ERRORLEVEL%',
         ':run_env',
-        '"%POLYSTRATA_PYTHON%" "%ROOT%\' + $entryRel + '" %*',
-        'exit /b',
+        $runEnv,
+        'exit /b %ERRORLEVEL%',
         ':run_bundled',
         'set "PYTHONNOUSERSITE=1"',
         'set "PYTHONHOME="',
         'set "PYTHONPATH="',
-        '"%ROOT%\python\python.exe" "%ROOT%\' + $entryRel + '" %*',
-        'exit /b',
+        $runBundled,
+        'exit /b %ERRORLEVEL%',
         ':show_ver',
         'if not exist "%ROOT%\VERSION" goto :show_ver_unknown',
         'set "PS_VER="',
@@ -462,11 +467,12 @@ try {
                 }
             }
             New-Item -ItemType Directory -Force -Path (Join-Path $current 'bin') | Out-Null
+            $callLine = 'call "' + (Join-Path $dest 'bin\polystrata.cmd') + '" %*'
             Write-Utf8NoBom (Join-Path $current 'bin\polystrata.cmd') @(
                 '@echo off',
                 'chcp 65001 >nul',
-                ('call "' + (Join-Path $dest 'bin\polystrata.cmd') + '" %*'),
-                'exit /b'
+                $callLine,
+                'exit /b %ERRORLEVEL%'
             )
             Write-Utf8NoBom (Join-Path $current 'current.txt') @($dest)
             Write-Host '  (junction unavailable on this volume; created a lightweight launcher instead)'

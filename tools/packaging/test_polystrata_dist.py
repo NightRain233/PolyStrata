@@ -444,11 +444,62 @@ class WindowsInstallerContractTests(unittest.TestCase):
         self.assertIn('call "', text)
         self.assertIn("ConvertTo-LongPath", text)
         self.assertIn("goto :show_ver", text)
-        self.assertNotIn("echo PolyStrata %PS_VER%\n", text)
-        self.assertNotIn("%ERRORLEVEL%", text)
+        self.assertEqual(text.count("'exit /b %ERRORLEVEL%'"), 4, "all 3 wrapper branches + fallback must propagate %ERRORLEVEL%")
+        self.assertNotIn("'exit /b'", text, "bare exit /b swallows Python exit codes in cmd.exe")
+        # Ensure %ERRORLEVEL% and %PS_VER% are never inside parenthesized cmd.exe if (...) blocks.
+        self.assertIsNone(re.search(r"if\s+[^'\n]*\([^)]*%(?:ERRORLEVEL|PS_VER)%", text, re.IGNORECASE))
         self.assertNotIn("-Encoding Ascii", text)
         self.assertNotIn("mklink /J", text)
         self.assertIsNone(re.search(r"\bsetx\b", text, re.IGNORECASE), "setx must never be used in polystrata-install.ps1")
+
+    def test_ps1_arrays_have_no_unparenthesized_plus_concatenation(self) -> None:
+        """Regression for PowerShell 5.1 precedence bug: comma (,) binds tighter than (+), so
+        unparenthesized `'a' + $x + 'b',` inside `@(...)` splits into broken array elements."""
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        # Extract every @(...) block by balancing parentheses (ignoring strings/comments on the line).
+        idx = 0
+        blocks: list[str] = []
+        while True:
+            pos = text.find("@(", idx)
+            if pos == -1:
+                break
+            depth = 0
+            in_sq = False
+            in_dq = False
+            end = pos + 1
+            for i in range(pos + 1, len(text)):
+                ch = text[i]
+                if ch == "'" and not in_dq:
+                    in_sq = not in_sq
+                elif ch == '"' and not in_sq and (i == 0 or text[i - 1] != "`"):
+                    in_dq = not in_dq
+                elif not in_sq and not in_dq:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = i
+                            break
+            blocks.append(text[pos + 2:end])
+            idx = end + 1
+
+        self.assertGreaterEqual(len(blocks), 2, "expected @(...) array literals in polystrata-install.ps1")
+        for block in blocks:
+            # Strip quoted literals before checking for bare `+` inside comma-separated @(...) blocks.
+            if "," not in block:
+                continue
+            unquoted = re.sub(r"'[^']*'|\"(?:`\"|[^\"])*\"", "STR", block)
+            self.assertNotRegex(
+                unquoted,
+                r"STR\s*\+|\+\s*STR",
+                f"unsafe string concatenation inside @(...) array literal (PowerShell `,` binds tighter than `+`): {block!r}",
+            )
+
+        # Verify all three Python invocation lines are constructed outside @(...) as complete single lines.
+        self.assertIn("$runSystem = 'python \"' + $entryPath + '\" %*'", text)
+        self.assertIn("$runEnv = '\"%POLYSTRATA_PYTHON%\" \"' + $entryPath + '\" %*'", text)
+        self.assertIn("$runBundled = '\"%ROOT%\\python\\python.exe\" \"' + $entryPath + '\" %*'", text)
 
     def test_upstream_installers_untouched(self) -> None:
         for rel in ("tools/packaging/install.sh", "tools/packaging/install.ps1", "START-HERE.bat"):
