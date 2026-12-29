@@ -53012,6 +53012,78 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_FAIR_NO_PREEMPT_MS",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 141,
+     "backend": "cuda-hip",
+     "fn": "env_nonempty_str"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "150.0",
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 939
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 942
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 945
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 948
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 951
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 954
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 957
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 962
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 966
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in wall-clock cap in ms for no_preempt prefill pieces when STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 (default 150.0, clamped [0.0, 150.0]; 0.0 disables the no_preempt bypass while concurrent decode slots wait; when lowered below 150 ms while decoders are active, also caps batch co-read coalescing to the active prefill slice budget; invalid/negative/NaN/Inf fail closed to 150.0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_FAST_TOPP",
    "backends": [
     "cuda-hip",
@@ -56397,6 +56469,98 @@
    "status": "opt-in",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_UL_MIN_CHUNK",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 158,
+     "backend": "cuda-hip",
+     "fn": "env_nonempty_str"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1092
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1094
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1096
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1098
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1100
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1102
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1104
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1106
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1108
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1110
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1112
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1114
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1116
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 1118
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in minimum prefill chunk floor in tokens for ultra-long contexts (ctx_pos >= 65536) under MIXED_BATCH or decode_gap_ms (default 0=off; >0 clamped [128, 2048], multiple of 64); skips observe_chunk updates at ctx_pos >= 65536 so ultra-long fixed-floor slices do not poison short-context adaptive chunk sizing.",
    "retire_after": "",
    "retired_in": ""
   },

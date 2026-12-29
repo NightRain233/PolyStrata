@@ -8415,7 +8415,7 @@ int serve(Session& ss) {
     const auto is_prefill_burst = [&]() -> bool {
         return engine.total_experts() > 0 && (req_co_wait || active_decode_slots() >= 2);
     };
-    const auto set_prefill_piece = [&](int64_t done_unread = 0) {
+    const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0) {
         const bool is_writing = writing();
         const bool bg_slice = ss.prefill_slice.bg_slice_active(req_is_bg);
         const bool allow_no_preempt =
@@ -8435,11 +8435,11 @@ int serve(Session& ss) {
                                            ? 1
                                            : kPiece));
         int64_t pmax = piece_was_no_preempt
-                           ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows())
+                           ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows(), cached)
                            : (partial_writing
                                   ? ss.prefill_slice.partial_writing_tokens(engine.max_rows(), engine.max_read(), kPiece)
                                   : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached,
-                                                                is_prefill_burst()));
+                                                                is_prefill_burst(), ctx_pos));
         if (!preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0) {
             pmax = std::min<int64_t>(engine.max_rows(), kBatchDenseSoloPieceMax);
         }
@@ -8549,7 +8549,7 @@ int serve(Session& ss) {
         const int64_t done_total = std::max<int64_t>(0, at - resume);
         const bool bg_slice_now = ss.prefill_slice.bg_slice_active(req_is_bg);
         if (writing() && !piece_was_no_preempt && !bg_slice_now) {
-            ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached);
+            ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached, at);
         }
         const Clock::time_point t0 = Clock::now();
         bool traced_between = false;
@@ -8558,7 +8558,7 @@ int serve(Session& ss) {
         const int64_t writing_chunk = ss.piece_max_tokens > 0
                                           ? ss.piece_max_tokens
                                           : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached,
-                                                                        is_prefill_burst());
+                                                                        is_prefill_burst(), at);
         const int prefill_seq = ss.kept.cur_gpu_seq();
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
         while (writing() &&
@@ -8591,7 +8591,7 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        set_prefill_piece(done_total);
+        set_prefill_piece(done_total, at);
         if (traced_between) {
             flush_batch_decode_window(true);
             flush_solo_df2_decode_window(true);
@@ -9674,13 +9674,21 @@ int serve(Session& ss) {
                             mw_p.prefill_only = req_prefill_only;
                             mw_p.ephemeral = req_ephemeral;
                             mw_p.no_preempt = req_no_preempt;
-                            const bool bco_multi_wave_active = strata::poly::bco_multi_wave_admissible(mw_p);
-                            const int64_t co_row_budget =
-                                bco_multi_wave_active
+                            const bool mw_eligible = strata::poly::bco_multi_wave_admissible(mw_p);
+                            const int64_t mw_budget =
+                                mw_eligible
                                     ? strata::poly::bco_multi_wave_max_total_rows(
                                           engine.max_read(),
                                           strata::poly::bco_multi_wave_effective_waves(engine.max_read()))
                                     : (int64_t) engine.max_read();
+                            const bool bco_fair_capped =
+                                ss.prefill_slice.bco_row_budget(mw_budget, first_most, writing(),
+                                                                piece_was_no_preempt) < mw_budget;
+                            const bool bco_multi_wave_active = !bco_fair_capped && mw_eligible;
+                            const int64_t raw_co_budget =
+                                bco_multi_wave_active ? mw_budget : (int64_t) engine.max_read();
+                            const int64_t co_row_budget = ss.prefill_slice.bco_row_budget(
+                                raw_co_budget, first_most, writing(), piece_was_no_preempt);
                             const int64_t lead_rem = std::max<int64_t>(0, n - 1 - fork_pos);
                             const int64_t stage2_first_most = std::min<int64_t>(first_most, bco_split_planned_first_most);
                             const int64_t lead_first_m = is_split_stage
@@ -9970,6 +9978,9 @@ int serve(Session& ss) {
                         }
                     }
                     on_resumed = [&](int64_t lead_resumed) {
+                        if (lead_resumed > 0 && ss.prefill_slice.config().ul_min_chunk > 0) {
+                            set_prefill_piece(0, lead_resumed);
+                        }
                         if (!engine.basinkv_paged()) {
                             bco_split_planned_first_most = INT64_MAX;
                             if (bco_cold_prefix_split_enabled() && !req_prefill_only && !req_ephemeral &&
@@ -10031,6 +10042,8 @@ int serve(Session& ss) {
                                 : INT64_MAX;
                         const int64_t lead_first_m = std::min<int64_t>(
                             {std::max<int64_t>(0, n - 1 - lead_resumed), (int64_t) engine.max_read(), first_most});
+                        const int64_t paged_co_budget = ss.prefill_slice.bco_row_budget(
+                            (int64_t) engine.max_read(), first_most, writing(), piece_was_no_preempt);
                         int64_t co_rows = lead_first_m;
                         for (const CoReq& c : co_set) {
                             if (c.slot == admit || slots[(size_t) c.slot].active ||
@@ -10043,7 +10056,7 @@ int serve(Session& ss) {
                             while (lcp < lim && ids[(size_t) lcp] == c.ids[(size_t) lcp]) ++lcp;
                             if (lead_resumed > 0 && lcp == lead_resumed && (int64_t) c.ids.size() >= lead_resumed + 1) {
                                 const int64_t suffix_n = (int64_t) c.ids.size() - lead_resumed - 1;
-                                if (co_rows + suffix_n > engine.max_read()) continue;
+                                if (co_rows + suffix_n > paged_co_budget) continue;
                                 const int dst_seq = alloc_bco_seq(c);
                                 if (dst_seq < 0) continue;
                                 struct SlotGuard {
@@ -10111,7 +10124,7 @@ int serve(Session& ss) {
                                 slot_guard.active = false;
                             } else {
                                 const int64_t full_n = (int64_t) c.ids.size() - 1;
-                                if (full_n < 1 || co_rows + full_n > engine.max_read()) continue;
+                                if (full_n < 1 || co_rows + full_n > paged_co_budget) continue;
                                 const int dst_seq = alloc_bco_seq(c);
                                 if (dst_seq < 0) continue;
                                 struct SlotGuard {
@@ -10262,6 +10275,7 @@ int serve(Session& ss) {
                             pp_prev_at = at;
                             piece_start_at = at;
                             piece_t0 = Clock::now();
+                            if (at > 0 && ss.prefill_slice.config().ul_min_chunk > 0) set_prefill_piece(0, at);
                             if (ss.trace_events) {
                                 pp_prev_at = at;
                                 pp_prev_st = engine.stats();
