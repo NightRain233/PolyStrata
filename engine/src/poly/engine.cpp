@@ -1932,6 +1932,7 @@ Engine::~Engine() {
     metal_dq_cache_used_ = false;
     metal_detail::metal_dense_i8_wcache_release_stream(st_);
 #endif
+    drain_retiring_mirrors();
     free_pieces(mirror_blocks_);
     free_pieces(lock_blocks_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
@@ -2028,6 +2029,9 @@ Engine::~Engine() {
     }
     for (void* e : swap_pin_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
+    for (void* e : mirror_retire_ev_pool_)
+        if (e) cudaEventDestroy((cudaEvent_t) e);
+    mirror_retire_ev_pool_.clear();
     for (void* e : loan_ret_.events)
         if (e) cudaEventDestroy((cudaEvent_t) e);
     loan_ret_.events.clear();
@@ -7850,14 +7854,12 @@ size_t Engine::post_cache_vram_bytes() const { return post_cache_vram_breakdown(
 bool Engine::should_win_direct_mirror() const {
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (win_direct_env_mode() == 0) return false;
-    const char* asked = std::getenv("STRATA_POLY_MIRROR");
-    if (asked && *asked) {
-        if (asked[0] == '0') return false;
-    } else {
+    const MirrorEnvMode mirror_mode = parse_mirror_env(env::env_nonempty_str("STRATA_POLY_MIRROR"));
+    if (mirror_mode == MirrorEnvMode::kOff) return false;
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-        if (cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0) return false;
+    if (mirror_mode == MirrorEnvMode::kAuto && cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
+        return false;
 #endif
-    }
     if (opt_.cold_lut || opt_.cold_q2_lut) return false;
     return true;
 #else
@@ -8041,15 +8043,15 @@ void Engine::fill_expert_cache() {
         size_t pinned_after = card_state_bytes();
         if (mmq_) pinned_after += 2 * (chunk_bytes_ ? chunk_bytes_ : (size_t(64) << 20));
         if (opt_.expert_swaps != 0) pinned_after += kSwapPins * est_slot_max;
-        const char* asked_mirror = std::getenv("STRATA_POLY_MIRROR");
+        const MirrorEnvMode mirror_mode = parse_mirror_env(env::env_nonempty_str("STRATA_POLY_MIRROR"));
         const bool mirror_off =
-            (asked_mirror && asked_mirror[0] == '0')
+            (mirror_mode == MirrorEnvMode::kOff)
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-            || ((!asked_mirror || !*asked_mirror) && cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
+            || (mirror_mode == MirrorEnvMode::kAuto && cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
 #endif
             ;
         const bool mirror_on = !mirror_off &&
-                               ((asked_mirror && asked_mirror[0] == '1') ||
+                               (mirror_env_explicit_on(mirror_mode) ||
                                 (opt_.ram_experts_mib < 0 &&
                                  (opt_.lock_experts || should_win_direct_mirror())));
         if (mirror_on) {
@@ -10010,6 +10012,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
     // Drain in-flight swaps via settle_swaps() so pool_pin_[s.from], s.mirror, and s.spare are released cleanly
     // instead of leaking pins/spares or leaving stale metadata on Swap slots reused by later grow_cache() refills.
     settle_swaps();
+    drain_retiring_mirrors();
     for (int j = 0; j < n_swap_; ++j) {
         Swap& s = swap_[(size_t) j];
         s.at.store(Swap::kFree);
@@ -12541,6 +12544,7 @@ int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bo
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
     std::vector<std::pair<int, int>> to_give;
+    std::vector<size_t> pending_give((size_t) std::max(0, n_trade_), 0);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     constexpr size_t kPinChunk = size_t(16) << 20;
     size_t pinned_cold_bytes = 0;
@@ -12596,7 +12600,11 @@ int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bo
 #endif
         if (const uint8_t* m = mirror(c.il, c.e)) {
             h2d(s, m, L.gu2() + L.d_bytes);
-            if (!refills_mirror()) to_give.emplace_back(c.il, c.e);
+            const size_t pend = (L.trade >= 0 && (size_t) L.trade < pending_give.size()) ? pending_give[(size_t) L.trade] : 0;
+            if (!refills_mirror() && !should_keep_mirror_persistent(L.trade, pend)) {
+                to_give.emplace_back(c.il, c.e);
+                if (L.trade >= 0 && (size_t) L.trade < pending_give.size()) ++pending_give[(size_t) L.trade];
+            }
         } else if (const uint8_t* bg = bulk_pin_gu(c.il, c.e)) {
             h2d(s, bg, L.gu2());
             h2d(s + L.gu2(), bulk_pin_d(c.il, c.e), L.d_bytes);
@@ -12708,12 +12716,17 @@ void Engine::fill_now() {
     finish_async_loan_return(true);
     const bool filled_any = !refill_.empty();
     std::vector<std::pair<int, int>> to_give;
+    std::vector<size_t> pending_give((size_t) std::max(0, n_trade_), 0);
     for (const Refill& r : refill_) {
         Layer& L = layers_[(size_t) r.il];
         const size_t e = (size_t) r.e;
         if (const uint8_t* m = mirror(r.il, r.e)) {
             h2d(r.slot, m, L.gu2() + L.d_bytes);
-            if (!refills_mirror()) to_give.emplace_back(r.il, r.e);
+            const size_t pend = (L.trade >= 0 && (size_t) L.trade < pending_give.size()) ? pending_give[(size_t) L.trade] : 0;
+            if (!refills_mirror() && !should_keep_mirror_persistent(L.trade, pend)) {
+                to_give.emplace_back(r.il, r.e);
+                if (L.trade >= 0 && (size_t) L.trade < pending_give.size()) ++pending_give[(size_t) L.trade];
+            }
         } else if (const uint8_t* bg = bulk_pin_gu(r.il, r.e)) {
             h2d(r.slot, bg, L.gu2());
             h2d(r.slot + L.gu2(), bulk_pin_d(r.il, r.e), L.d_bytes);
@@ -12774,7 +12787,9 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
             }
             sync_st("the expert cache");
             for (const LoanEntry& le : entries)
-                if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+                if (le.mirror && !refills_mirror() &&
+                    !should_keep_mirror_persistent(layers_[(size_t) le.il].trade))
+                    mirror_give(le.il, le.e);
             if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
             return;
         }
@@ -12834,7 +12849,9 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
         }
         sync_st("the expert cache");
         for (const LoanEntry& le : fallback)
-            if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+            if (le.mirror && !refills_mirror() &&
+                !should_keep_mirror_persistent(layers_[(size_t) le.il].trade))
+                mirror_give(le.il, le.e);
         loan_ret_.done.store(true, std::memory_order_release);
         if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
     }
@@ -12955,7 +12972,8 @@ void Engine::finish_async_loan_return(bool wait) {
             layers_[(size_t) le.il].slot[(size_t) le.e] = le.slot;
             invalidate_trim_dropped(le.il, le.e);
             coming_[(size_t) le.il * ne + (size_t) le.e] = 0;
-            if (le.mirror && !refills_mirror()) {
+            if (le.mirror && !refills_mirror() &&
+                !should_keep_mirror_persistent(layers_[(size_t) le.il].trade)) {
                 // This batch's completion event on up_ has already passed (and up_busy() kept vram_ahead() off up_
                 // while loan_ret_ was active), so le.mirror has no in-flight readers; return it to mirror_spare_
                 // directly without calling cudaStreamSynchronize(up_) against loan_ret_.worker's later batches.
@@ -13845,6 +13863,7 @@ void Engine::follow_loop() {
             }
 #endif
             err = cudaMemcpyAsync(spare, s->slot, L.slot_bytes, cudaMemcpyDeviceToHost, cs(swap_st_));
+            if (err == cudaSuccess) prof_swap.add_bytes(uint64_t(L.slot_bytes));
         }
         if (err == cudaSuccess && mirrored) {
 #if defined(STRATA_GPU_METAL)
@@ -14090,6 +14109,7 @@ void Engine::follow(int written) {
             if (n_swap_ > 0 && i < recent_.size()) recent_[i] += (float) h_use_[i];
         }
     }
+    reclaim_retiring_mirrors(-1);
 #endif
     int n_free = 0;
     for (int j = 0; j < n_swap_; ++j) {
@@ -14103,7 +14123,9 @@ void Engine::follow(int written) {
             invalidate_trim_dropped(s.il, s.e);
             slots_table_dirty_ = true;
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
-            if (s.mirror && !(s.adds && refills_mirror())) mirror_give(s.il, s.e);
+            if (!should_keep_mirror_persistent(layers_[(size_t) s.il].trade) && s.mirror &&
+                !(s.adds && refills_mirror()))
+                mirror_give_async(s.il, s.e);
             if (s.spare) mirror_of_[(size_t) s.out] = s.spare;
             s.mirror = nullptr;
             s.spare = nullptr;
@@ -15746,7 +15768,7 @@ void Engine::load(const Options& o) {
         const bool win_low_ram_policy = tier_d.win_low_ram_policy;
         const bool tier_win_mirror_off = (tier_d.win_mirror_default == 0);
         const char* mirror_env = env::env_nonempty_str("STRATA_POLY_MIRROR");
-        const bool mirror_explicit_on = (mirror_env && mirror_env[0] == '1');
+        const bool mirror_explicit_on = mirror_env_explicit_on(parse_mirror_env(mirror_env));
 #else
         const bool bulk_pin_asked = false;
         const bool win_low_ram_policy = false;
@@ -15859,7 +15881,8 @@ void Engine::load(const Options& o) {
             bool will_mirror = false;
 #if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             {
-                const bool mirror_allowed = env::env_flag_default("STRATA_POLY_MIRROR", true);
+                const bool mirror_allowed =
+                    parse_mirror_env(env::env_nonempty_str("STRATA_POLY_MIRROR")) != MirrorEnvMode::kOff;
                 const bool bulk_asked = bulk_pin_mirror_enabled();
                 constexpr size_t kHeadroom = size_t(4) << 30;
                 const size_t avail = ram_available();
@@ -23567,14 +23590,6 @@ int Engine::parse_metal_stagers_env(const char* raw) {
     return (int) v;
 }
 #endif
-
-uint8_t* Engine::mirror_take(int il) {
-    const int c = layers_[(size_t) il].trade;
-    if (mirror_spare_.empty() || c < 0 || mirror_spare_[(size_t) c].empty()) return nullptr;
-    uint8_t* s = mirror_spare_[(size_t) c].back();
-    mirror_spare_[(size_t) c].pop_back();
-    return s;
-}
 
 // Options::lock_experts: an expert that leaves the card with no spare slot goes back to the mapping, as without the
 // option, and lock_loop() copies it from the files into a slot of its own; lock_settle() makes the copy the mirror's.
