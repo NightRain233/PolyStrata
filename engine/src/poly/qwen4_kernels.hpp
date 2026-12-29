@@ -1141,11 +1141,22 @@ bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16
                          int64_t pos, int rows, void* stream, const long long* at = nullptr,
                          bool uniform_committed = false, void* idx_qh_scratch = nullptr,
                          size_t idx_qh_scratch_bytes = 0);
+/// Pure-MSL-3.1 32x32 simdgroup_half8x8 monotonic-uint16 QSA indexer score (STRATA_METAL_QSA_SCORE_M3_U16;
+/// default ON strictly on verified apple9-m4-16g under STRATA_METAL_AUTOTUNE, OFF on all other tiers;
+/// prioritized below Apple10 Metal 4 STRATA_METAL_QSA_SCORE_V3).
+bool q4_metal_qsa_score_m3_u16_enabled() noexcept;
+void set_qsa_score_m3_u16_for_test(int mode) noexcept;
+bool q4_qsa_score_m3_u16_ready(bool f16_idx);
+bool q4_qsa_score_m3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false);
 bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
                         int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
                         void* stream, const long long* at = nullptr, bool per_row_at = false);
 
 namespace metal_detail {
+const std::string& qwen4_source();
 const std::string& qsa_mpp_source();
 bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16, void* score_out,
                          int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
