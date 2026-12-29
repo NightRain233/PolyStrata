@@ -5776,7 +5776,7 @@ struct DFlash2Drafter::Impl {
         if (screen_table != nullptr && screen_scratch != nullptr) {
             return true;
         }
-        if (head_planar_fmt_live() != poly::PlanarPackFormat::Q6_K_N8 && !head_tile_q6k_n8) {
+        if (!head_is_planar_q6k_live() && !head_tile_q6k_n8) {
             return true;
         }
         const size_t need_rows = size_t(std::max(32, rows));
