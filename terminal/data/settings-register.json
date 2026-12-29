@@ -54859,6 +54859,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_LAZY_BATCH_KV_COMMIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 18511,
+     "backend": "cuda-hip",
+     "fn": "env_flag_default"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: defer initial cover(1) VMM KV page commit (and eager full-context pre-map) for idle batch sequences 1..opt_.batch when vmm_ && opt_.kv_grow && !kv_.empty(), leaving kv_rows_=0 until each sequence's first cover() (default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_LAZY_KV_COMPACT",
    "backends": [
     "cuda-hip"
@@ -57114,6 +57147,39 @@
    "status": "research",
    "owner": "",
    "note": "test only: Inkling 2, every Nth layer recording (CUDA graph) fails as one the card has no VRAM for, so that call runs unrecorded. Like STRATA_POLY_STEP_RECORD_FAIL, which does it for batch-slot step recordings.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SHARED_HN_SCRATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 18297,
+     "backend": "cuda-hip",
+     "fn": "env_flag_default"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: shrink per-sequence draft hn_ tail inside Seq::state from rows_ to min(rows_, max(window, tree16_cap, 16)) and route single-sequence writes with n > per_seq_hn_rows_ through one shared engine-global hn_read_buf_ (default OFF).",
    "retire_after": "",
    "retired_in": ""
   },

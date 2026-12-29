@@ -31,6 +31,7 @@
 #include "poly_env.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
+#include "shared_hn_scratch.hpp"
 #include "split_ro_verify.hpp"
 #include "stage_lend_decode.hpp"
 #include "temp_mmap_buf.hpp"
@@ -17141,7 +17142,7 @@ void Engine::load(const Options& o) {
 #else
     constexpr bool skip_uma_eager_kv = false;
 #endif
-    if (!skip_uma_eager_kv && (!kv_.empty() || !kv_lazy_.empty()) && all_cached()) {
+    if (!skip_uma_eager_kv && !lazy_batch_kv_commit_ && (!kv_.empty() || !kv_lazy_.empty()) && all_cached()) {
         const auto t_kv = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         size_t more = 0;
         for (const Kv& k : kv_) more += k.reserved - k.mapped;
@@ -18293,10 +18294,17 @@ void Engine::alloc() {
     const size_t dh = (size_t) draft_h_floats();
     state_n_ = rec_n_ + (draft_ ? dh : 0);
     state_dev_n_ = rec_dev_n_ + (draft_ ? dh : 0);
-    const size_t state_floats = state_dev_n_ + (draft_ ? (size_t) rows_ * dh : 0);
+    const bool shared_hn_scratch = env::env_flag_default("STRATA_POLY_SHARED_HN_SCRATCH", false);
+    per_seq_hn_rows_ = poly::compute_per_seq_hn_rows(shared_hn_scratch, draft_, rows_, opt_.window,
+                                                     tree16_window_cap());
+    const size_t state_floats = state_dev_n_ + (draft_ ? (size_t) per_seq_hn_rows_ * dh : 0);
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
     if (draft_) {
         hn_ = state_ + rec_dev_n_;
+        if (shared_hn_scratch && per_seq_hn_rows_ < rows_) {
+            hn_read_buf_ =
+                (float*) dmalloc(((size_t) rows_ + 1u) * dh * sizeof(float), "shared draft read scratch");
+        }
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
     if (block_guess_ || draft_) {
@@ -18500,6 +18508,8 @@ void Engine::alloc() {
     ensure_gpu_topk_buffers();
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
+    const bool lazy_batch_kv_env = env::env_flag_default("STRATA_POLY_LAZY_BATCH_KV_COMMIT", false);
+    lazy_batch_kv_commit_ = lazy_batch_kv_env && opt_.batch > 0 && vmm_ && opt_.kv_grow && !kv_.empty();
     // --batch: the other sequences, each with a state and caches of its own (bind())
     seqs_.resize((size_t) opt_.batch + 1);
     for (int s = 1; s <= opt_.batch; ++s) {
@@ -18511,11 +18521,27 @@ void Engine::alloc() {
         ck(cudaMemset(state_, 0, state_dev_n_ * sizeof(float)), "the recurrent state");
         if (draft_) hn_ = state_ + rec_dev_n_;
         alloc_caches();
-        cover(1);
+        if (!lazy_batch_kv_commit_) cover(1);
     }
     if (bound_ != 0) {
         park_bound();
         take_bound(0);
+    }
+    if (hn_read_buf_) {
+        const int n_state_bufs = (opt_.batch + 1) + (step_snap_zero_copy_ ? step_snap_slots_ : 0);
+        const double shared_mib = (double) (((size_t) rows_ + 1u) * dh * sizeof(float)) / 1048576.0;
+        const double saved_mib =
+            (double) ((size_t) n_state_bufs * (size_t) (rows_ - per_seq_hn_rows_) * dh * sizeof(float)) / 1048576.0 -
+            shared_mib;
+        std::fprintf(stderr,
+                     "strata-poly: STRATA_POLY_SHARED_HN_SCRATCH=1: per-seq hn tail %d rows "
+                     "(shared read buf %.1f MiB, saved %.1f MiB across %d state bufs)\n",
+                     per_seq_hn_rows_, shared_mib, saved_mib, n_state_bufs);
+    }
+    if (lazy_batch_kv_commit_) {
+        std::fprintf(stderr,
+                     "strata-poly: STRATA_POLY_LAZY_BATCH_KV_COMMIT=1: deferred initial KV commit for %d batch sequences\n",
+                     opt_.batch);
     }
 #if defined(STRATA_GPU_METAL)
     alloc_ro_verify();
@@ -19156,6 +19182,7 @@ void Engine::reset() {
     }
 #endif
     ck(cudaMemsetAsync(state_, 0, state_dev_n_ * sizeof(float), cs(st_)), "reset");
+    if (hn_tail_shared_seq_ == bound_) hn_tail_shared_seq_ = -1;
     pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
     kv_demote_skipped_ = false;
@@ -32662,8 +32689,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         const int m = is_multi ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
         if (is_multi && multi_n_drafts[i] > multi_stride)
             throw std::logic_error("step_multi: n_drafts exceeds draft_stride");
-        if (is_multi_mtp && m > rows_)
-            throw std::logic_error("step_multi: per-sequence rows exceed state capacity");
+        const int hn_cap = per_seq_hn_rows_ > 0 ? per_seq_hn_rows_ : rows_;
+        if ((guesses || is_multi_mtp) && m > hn_cap)
+            throw std::logic_error("step: per-sequence rows exceed hn_ tail capacity");
         if (m > 1) any_guess = true;
         if (!is_multi && m == 2) ++n_spec_seqs;
         if (m > max_m) max_m = m;
@@ -36032,6 +36060,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 
     const bool has_extra = h_extra && d_extra && extra_words > 0;
     const bool raw_h = draft_ && draft_h_from_residual();
+    float* const hn_tail = draft_ ? hn_write_tail(t) : nullptr;
     std::vector<int> key{t,
                          picks ? 1 : (use_topk ? 2 : 0),
                          draft_ ? 1 : 0,
@@ -36076,9 +36105,9 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
             }
             if (raw_h) {
                 const size_t dh = (size_t) draft_h_floats();
-                copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
+                copy2(r_, hn_tail, t * (int) dh, nullptr, nullptr, 0, st_);
             }
-            float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+            float* h = draft_ && !raw_h ? hn_tail : xn_;
             hip_xn_f16_rows_ = 0;
             output_rows(0, t, h);
             if (picks && !keep_logits && try_bitplane_picks(h, t, d_picks_)) {
@@ -36211,7 +36240,8 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
         const bool raw_h = draft_ && draft_h_from_residual();
         const int m = draft_ && !raw_h ? n : 1;
-        float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+        float* const hn_tail = draft_ ? hn_write_tail(n) : nullptr;
+        float* h = draft_ && !raw_h ? hn_tail : xn_;
 #if defined(STRATA_GPU_METAL)
         static const bool uma_picks_env = [] {
             const char* v = std::getenv("STRATA_METAL_UMA_PICKS");
@@ -36230,8 +36260,8 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                                        r_ + (size_t) (in_pass_mark_row_ - 1) * dh, dh * sizeof(float),
                                        cudaMemcpyDeviceToHost, cs(st_)), "in-pass save_last");
                 }
-                if (n < kStageRows) copy2(r_, hn_ + dh, n * (int) dh, nullptr, nullptr, 0, st_);
-                else ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice,
+                if (n < kStageRows) copy2(r_, hn_tail, n * (int) dh, nullptr, nullptr, 0, st_);
+                else ck(cudaMemcpyAsync(hn_tail, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice,
                                         cs(st_)),
                         "draft");
                 if (!want_logits) return;
@@ -36336,11 +36366,12 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
         return;
     }
     const bool raw_h = draft_ && draft_h_from_residual();
+    float* const hn_tail = draft_ ? hn_write_tail(n) : nullptr;
     if (raw_h) {
         const size_t dh = (size_t) draft_h_floats();
-        ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
+        ck(cudaMemcpyAsync(hn_tail, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
     }
-    float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+    float* const h = draft_ && !raw_h ? hn_tail : xn_;
     hip_xn_f16_rows_ = 0;
     output_rows(0, n, h);
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
@@ -37944,13 +37975,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     layer(il, call.m);
                     prefill_more_packs_ = false;
                 } else {
+                    float* const hn_tail = hn_write_tail(call.m);
                     if (draft_h_from_residual()) {
                         const size_t dh = (size_t) draft_h_floats();
-                        ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) call.m * dh * sizeof(float),
+                        ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float),
                                            cudaMemcpyDeviceToDevice, cs(st_)),
                            "draft");
                     } else {
-                        output_rows(0, call.m, hn_ + n_embd_);
+                        output_rows(0, call.m, hn_tail);
                     }
                     prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
                     draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
@@ -38834,13 +38866,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                     read_next_moe_il_ = -1;
                                     ring_last_call_ = false;
                                 } else {
+                                    float* const hn_tail = hn_write_tail(call.m);
                                     if (draft_h_from_residual()) {
                                         const size_t dh = (size_t) draft_h_floats();
-                                        ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) call.m * dh * sizeof(float),
+                                        ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float),
                                                            cudaMemcpyDeviceToDevice, cs(st_)),
                                            "draft");
                                     } else {
-                                        output_rows(0, call.m, hn_ + n_embd_);
+                                        output_rows(0, call.m, hn_tail);
                                     }
                                     prefill_more_packs_ =
                                         (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
@@ -39037,13 +39070,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
                             ring_last_call_ = false;
                         } else {
+                            float* const hn_tail = hn_write_tail(call.m);
                             if (draft_h_from_residual()) {
                                 const size_t dh = (size_t) draft_h_floats();
-                                ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) call.m * dh * sizeof(float),
+                                ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float),
                                                    cudaMemcpyDeviceToDevice, cs(st_)),
                                    "draft");
                             } else {
-                                output_rows(0, call.m, hn_ + n_embd_);
+                                output_rows(0, call.m, hn_tail);
                             }
                             prefill_more_packs_ =
                                 (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
@@ -39641,13 +39675,14 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
     const bool raw_h = draft_ && draft_h_from_residual();
+    float* const hn_tail = draft_ ? hn_write_tail(t) : nullptr;
     if (raw_h) {
         const size_t dh = (size_t) draft_h_floats();
-        if (t < kStageRows) copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
-        else ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+        if (t < kStageRows) copy2(r_, hn_tail, t * (int) dh, nullptr, nullptr, 0, st_);
+        else ck(cudaMemcpyAsync(hn_tail, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                 "draft");
     }
-    float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+    float* h = draft_ && !raw_h ? hn_tail : xn_;
     hip_xn_f16_rows_ = 0;
     output_rows(0, t, h);
     if (picks && !keep_logits && try_bitplane_picks(h, t, d_picks_)) {
@@ -39879,11 +39914,12 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     if (use_ro_burst) on_trunk_done(pos_, t);
 
     const bool raw_h = draft_ && draft_h_from_residual();
+    float* const hn_tail = draft_ ? hn_write_tail(t) : nullptr;
     if (raw_h) {
         const size_t dh = (size_t) draft_h_floats();
-        ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
+        ck(cudaMemcpyAsync(hn_tail, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
     }
-    float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+    float* const h = draft_ && !raw_h ? hn_tail : xn_;
     hip_xn_f16_rows_ = 0;
     output_rows(0, t, h);
 
@@ -39952,12 +39988,13 @@ void Engine::burst_keep(int n) {
         run(burst_tok_.data(), n);
         if (draft_) {
             const bool raw_h = draft_h_from_residual();
+            float* const hn_tail = hn_write_tail(n);
             if (raw_h) {
                 const size_t dh = (size_t) draft_h_floats();
-                ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+                ck(cudaMemcpyAsync(hn_tail, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                    "draft");
             } else {
-                output_rows(0, n, hn_ + n_embd_);
+                output_rows(0, n, hn_tail);
             }
         }
     }
@@ -40075,18 +40112,36 @@ void Engine::heal_draft_gap() {
     ahead_pos_ = -1;
 }
 
+float* Engine::hn_write_tail(int n) {
+    const int hn_cap = per_seq_hn_rows_ > 0 ? per_seq_hn_rows_ : rows_;
+    return poly::resolve_hn_write_tail(hn_, hn_read_buf_, (size_t) draft_h_floats(), rows_, hn_cap, bound_,
+                                       hn_tail_shared_seq_, n);
+}
+
+float* Engine::consume_hn_read_base(int first, int n) {
+    const int hn_cap = per_seq_hn_rows_ > 0 ? per_seq_hn_rows_ : rows_;
+    const poly::HnReadBase r =
+        poly::resolve_consume_hn_read_base(hn_, hn_read_buf_, hn_cap, bound_, hn_tail_shared_seq_, draft_pos_ >= pos_,
+                                           block_layer_, first, n);
+    if (r.copy_row0_to_shared) {
+        copy2(hn_, hn_read_buf_, draft_h_floats(), nullptr, nullptr, 0, st_);
+    }
+    return r.base;
+}
+
 // The rows the draft block's attention keeps for tokens [first, n) of a call that has run: token i is at pos() + i,
 // and hn_'s row i is the model's output for the token before it.  A row is all a later guess reads of a token, so
 // the rest of the block is not computed for it.  Then the call's last output is the one the next token pairs with.
 void Engine::draft_rows(const int32_t* tokens, int first, int n) {
     const size_t e = (size_t) n_embd_;
+    float* const base = consume_hn_read_base(first, n);
     if (draft_pos_ < pos_) {
         zero_draft_gap(draft_pos_, pos_ + n);
     } else if (block_layer_ && first < n) {
-        draft_input(tokens + first, pos_ + first, hn_ + (size_t) first * e, n - first);
+        draft_input(tokens + first, pos_ + first, base + (size_t) first * e, n - first);
         block_rows(pos_ + first, n - first);
     }
-    copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+    copy2(base + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
     draft_pos_ = pos_ + n;
     ahead_pos_ = -1;
 }
