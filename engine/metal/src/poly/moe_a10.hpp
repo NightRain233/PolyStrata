@@ -21,6 +21,18 @@ bool metal_moe_a10_q3_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_MOE_A10_Q3 (-1 = env default [off], 0 = off, 1 = on).
 void metal_moe_a10_set_q3_override(int v) noexcept;
 
+/// Strictly Default-OFF opt-in switch (STRATA_METAL_MOE_N16_ADAPTIVE=1):
+/// Routes Planar N=16 solo routed MoE through adaptive TM=8 / m=1..3 SIMT / persistent-grid kernels
+/// in lazy library "poly_moe_a10_n16_opt" (0 compile cost and byte-identical moe_a10_n16.metal when OFF).
+/// Requires metal_moe_a10_enabled() + Apple10 Metal 4 MPP + !metal_force_m3_enabled() + opt pipelines ready.
+bool metal_moe_n16_adaptive_enabled() noexcept;
+
+/// Pure env/override check for STRATA_METAL_MOE_N16_ADAPTIVE (for policy tests on all Macs).
+bool metal_moe_n16_adaptive_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_MOE_N16_ADAPTIVE (-1 = env default [off], 0 = off, 1 = on).
+void metal_moe_n16_adaptive_set_override(int v) noexcept;
+
 /// Compile all moe_a10 Metal 4 pipelines and pre-allocate fixed scratch (512 KiB mid_h)
 /// on Apple10 when enabled. Zero-cost immediate return when disabled or on non-Apple10.
 /// Safe before ICB capture.
@@ -58,8 +70,14 @@ const std::string& moe_a10_source();
 /// Embedded/read MSL source for moe_a10_n16.metal (lazy opt-in planar N=16 library).
 const std::string& moe_a10_n16_source();
 
+/// Embedded/read MSL source for moe_a10_n16_opt.metal (lazy opt-in adaptive planar N=16 library).
+const std::string& moe_a10_n16_opt_source();
+
 /// Count of planar N=16 pipelines warmed by warm_moe_a10_pipelines() (strictly 0 while gate is OFF).
 size_t moe_a10_warmed_n16_pipelines_for_test() noexcept;
+
+/// Count of adaptive planar N=16 opt pipelines warmed by warm_moe_a10_pipelines() (strictly 0 while gate is OFF).
+size_t moe_a10_warmed_n16_opt_pipelines_for_test() noexcept;
 
 /// Bytes currently allocated in MoeA10Scratch (guaranteed 0 on non-Apple10 or when disabled).
 size_t moe_a10_scratch_allocated_bytes() noexcept;

@@ -100,10 +100,25 @@ int check_compile_all_pipelines() {
             ++bad;
         }
     }
+    const auto& n16_opt_src = md::moe_a10_n16_opt_source();
+    constexpr const char* kN16OptPipelines[] = {
+        "poly_a10_moe_gu_direct_n16_opt_q4_K",
+        "poly_a10_moe_gu_direct_n16_opt_q5_K",
+        "poly_a10_moe_dn_n16_opt_q5_K",
+        "poly_a10_moe_dn_n16_opt_q6_K",
+    };
+    for (const char* fn : kN16OptPipelines) {
+        std::string err;
+        if (!g::metal::pipeline("poly_moe_a10_n16_opt", n16_opt_src.c_str(), fn, err)) {
+            std::printf("FAIL compile n16_opt %s: %s\n", fn, err.c_str());
+            ++bad;
+        }
+    }
     if (bad == 0) {
-        std::printf("PASS compile-check: %zu/%zu moe_a10 + %zu/%zu moe_a10_n16 pipelines compiled\n",
+        std::printf("PASS compile-check: %zu/%zu moe_a10 + %zu/%zu moe_a10_n16 + %zu/%zu moe_a10_n16_opt pipelines compiled\n",
                     std::size(kAllPipelines), std::size(kAllPipelines),
-                    std::size(kN16Pipelines), std::size(kN16Pipelines));
+                    std::size(kN16Pipelines), std::size(kN16Pipelines),
+                    std::size(kN16OptPipelines), std::size(kN16OptPipelines));
     }
     return bad;
 }
@@ -1993,6 +2008,242 @@ int test_apple10_planar_n16_parity_and_icb(g::Stream s) {
     return bad;
 }
 
+int test_apple10_planar_n16_adaptive_parity_and_icb(g::Stream s) {
+    int bad = 0;
+    struct Guard {
+        Guard() {
+            p::metal_a10_small_n_set_override(3);
+            p::metal_planar_moe_n16_set_override(1);
+            p::metal_moe_n16_adaptive_set_override(-1);
+        }
+        ~Guard() {
+            md::set_metal_force_m3_override_for_test(-1);
+            p::metal_moe_n16_adaptive_set_override(-1);
+            p::metal_planar_moe_n16_set_override(-1);
+            p::metal_a10_small_n_set_override(-1);
+        }
+    } guard;
+
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL moe_a10_n16_adaptive: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // Policy gating: strictly Default-OFF, FORCE_M3=1 fails closed, override=0/1 toggles cleanly.
+    if (std::getenv("STRATA_METAL_MOE_N16_ADAPTIVE") == nullptr) {
+        expect(!p::metal_moe_n16_adaptive_flag_on(), "STRATA_METAL_MOE_N16_ADAPTIVE must default OFF");
+        expect(!p::metal_moe_n16_adaptive_enabled(), "metal_moe_n16_adaptive_enabled() must default OFF");
+    }
+    p::metal_moe_n16_adaptive_set_override(0);
+    expect(!p::metal_moe_n16_adaptive_flag_on(), "override=0 must disable flag_on()");
+    expect(!p::metal_moe_n16_adaptive_enabled(), "override=0 must disable enabled()");
+
+    p::metal_moe_n16_adaptive_set_override(1);
+    expect(p::metal_moe_n16_adaptive_flag_on(), "override=1 must enable flag_on()");
+    expect(p::metal_moe_n16_adaptive_enabled(), "override=1 must enable enabled() on Apple10");
+
+    md::set_metal_force_m3_override_for_test(1);
+    expect(!p::metal_moe_n16_adaptive_enabled(), "FORCE_M3=1 must disable adaptive N16");
+    md::set_metal_force_m3_override_for_test(-1);
+    expect(p::metal_moe_n16_adaptive_enabled(), "clearing FORCE_M3 must re-enable adaptive N16");
+
+    constexpr int kNi = 2048, kNFf = 512, kNUsed = 8;
+    constexpr float kRelTol = 3e-3f;
+    Buffer d_grp(k::kMmvqIdsGroupBytes);
+    int total_checks = 0;
+    float worst_rel = 0.0f;
+
+    const struct { const char* name; int gu; int dn; uint32_t seed; } fmts[] = {
+        {"Q4_K/Q6_K", 12, 14, 81001u},
+        {"Q5_K/Q5_K", 13, 13, 82001u},
+    };
+    for (const auto& fc : fmts) {
+        auto bank = ExpertBank::build(fc.gu, fc.dn, kNi, kNFf, 128, 8, fc.seed, /*planar_moe_n16=*/true);
+        const size_t up_off = (bank.gu_bytes + 15ULL) & ~15ULL;
+
+        struct RunSpec { const char* tag; int M; std::vector<int32_t> ids; bool check_icb; };
+        std::vector<RunSpec> runs;
+        // 1) Explicit m in {1, 2, 3, 4, 6, 8, 12, 16} (sum = 52 -> M=7, n_used=8, rr=56, +4 singletons)
+        {
+            const int sizes[] = {16, 12, 8, 6, 4, 3, 2, 1, 1, 1, 1, 1};
+            std::vector<int32_t> fids;
+            int eid = 0;
+            for (int sz : sizes) {
+                for (int k = 0; k < sz; ++k) fids.push_back(eid);
+                ++eid;
+            }
+            runs.push_back({"forced_m_1_2_3_4_6_8_12_16", 7, std::move(fids), true});
+        }
+        // 2) Persistent loop overflow (n_groups > grid_y): M=8, count=64, 64 unique experts (grid_y=48 -> 2nd iter!)
+        {
+            std::vector<int32_t> uids(64);
+            for (int i = 0; i < 64; ++i) uids[size_t(i)] = i;
+            runs.push_back({"overflow_m8_64uniq_gy48", 8, std::move(uids), true});
+        }
+        // 3) Mixed m>=2 / m=1 crossing grid_y=48 boundary (M=8, count=64: 9 groups of m=2 + 46 groups of m=1 = 55 groups)
+        {
+            std::vector<int32_t> mids;
+            mids.reserve(64);
+            for (int e = 0; e < 9; ++e) {
+                mids.push_back(e);
+                mids.push_back(e);
+            }
+            for (int e = 9; e < 55; ++e) mids.push_back(e);
+            runs.push_back({"overflow_mixed_m2_to_m1_gy48", 8, std::move(mids), true});
+        }
+        // 4) Persistent loop overflow at small M<=5 (grid_y=28): M=5, count=40, 40 unique experts (n_groups=40 > 28)
+        {
+            std::vector<int32_t> uids(40);
+            for (int i = 0; i < 40; ++i) uids[size_t(i)] = i + 3;
+            runs.push_back({"overflow_m5_40uniq_gy28", 5, std::move(uids), false});
+        }
+        // 5) Mixed m=4,3,2,1 crossing grid_y=28 (M=5, count=40: m=4, 3, 2, 2, 2 + 27 singletons = 32 groups > 28)
+        {
+            const int sizes[] = {4, 3, 2, 2, 2};
+            std::vector<int32_t> mids;
+            int eid = 0;
+            for (int sz : sizes) {
+                for (int k = 0; k < sz; ++k) mids.push_back(eid);
+                ++eid;
+            }
+            while (int(mids.size()) < 40) mids.push_back(eid++);
+            runs.push_back({"overflow_mixed_m5_gy28", 5, std::move(mids), false});
+        }
+        // 6) Zipf decode batches M in {1, 4, 8, 12, 16}
+        for (int M : {1, 4, 8, 12, 16}) {
+            runs.push_back({"zipf", M, gen_routing(64, kNUsed, M, 1.2, fc.seed + uint32_t(M * 37)), M == 12});
+        }
+
+        for (const auto& rs : runs) {
+            const int rr = rs.M * kNUsed;
+            auto x_host = make_unit_rms_x(rs.M, kNi, fc.seed + uint32_t(total_checks * 19 + 5));
+            auto ref = ref_moe_f32(bank, x_host, rs.ids, kNUsed);
+
+            Buffer d_x(x_host);
+            Buffer d_ids(size_t(rr) * sizeof(int32_t));
+            d_ids.put(rs.ids.data(), size_t(rr) * sizeof(int32_t));
+            Buffer d_out(size_t(rr) * size_t(kNi) * sizeof(float));
+
+            auto run_once = [&]() -> bool {
+                void* xh = p::metal_dense_a10_to_half(d_x.as(), kNi, rs.M, s, false);
+                if (!xh) return false;
+                p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
+                if (!p::metal_moe_a10_gu(fc.gu, bank.table_ptr(), up_off, d_grp.ptr, xh,
+                                         kNi, kNFf, rs.M, kNUsed, s, /*planar_moe_n16=*/true)) {
+                    return false;
+                }
+                return p::metal_moe_a10_down(fc.dn, bank.table_ptr(), bank.down_off, d_grp.ptr,
+                                             d_out.as(), kNFf, kNi, rs.M, kNUsed, s,
+                                             /*planar_q6_n8=*/false, /*planar_moe_n16=*/true);
+            };
+
+            ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNi) * sizeof(float), s));
+            if (!run_once()) {
+                std::printf("FAIL moe_a10_n16_adaptive %s %s M=%d: dispatch returned false\n", fc.name, rs.tag, rs.M);
+                ++bad;
+                ++total_checks;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto eager = d_out.read(size_t(rr) * size_t(kNi));
+            auto st = eval_l2_err(eager, ref);
+            worst_rel = std::max(worst_rel, st.rel_err);
+            ++total_checks;
+            if (!st.finite || st.rel_err >= kRelTol) {
+                std::printf("FAIL moe_a10_n16_adaptive %s %s M=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                            fc.name, rs.tag, rs.M, int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                ++bad;
+                continue;
+            }
+
+            if (rs.check_icb) {
+                ck(g::begin_capture(s));
+                const bool cap_ok = run_once();
+                g::Graph gr{};
+                ck(g::end_capture(s, &gr));
+                if (!cap_ok) {
+                    g::graph_destroy(gr);
+                    std::printf("FAIL moe_a10_n16_adaptive ICB capture %s %s M=%d\n", fc.name, rs.tag, rs.M);
+                    ++bad;
+                    continue;
+                }
+                g::GraphExec ex{};
+                ck(g::graph_instantiate(&ex, gr));
+                for (int rep = 0; rep < 3; ++rep) {
+                    ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNi) * sizeof(float), s));
+                    ck(g::graph_launch(ex, s));
+                    ck(g::stream_synchronize(s));
+                    auto got = d_out.read(size_t(rr) * size_t(kNi));
+                    if (std::memcmp(got.data(), eager.data(), eager.size() * sizeof(float)) != 0) {
+                        std::printf("FAIL moe_a10_n16_adaptive ICB replay %s %s M=%d rep=%d: mismatch vs eager\n",
+                                    fc.name, rs.tag, rs.M, rep);
+                        ++bad;
+                    }
+                }
+                g::graph_exec_destroy(ex);
+                g::graph_destroy(gr);
+            }
+        }
+    }
+
+    // Edge shape ni=256, n_ff=256 (n_sb == 1!) covering m=1, m=2, m=3, m=4, m=12!
+    {
+        constexpr int kEdgeNi = 256, kEdgeNFf = 256;
+        for (const auto& fc : fmts) {
+            auto bank = ExpertBank::build(fc.gu, fc.dn, kEdgeNi, kEdgeNFf, 64, 8, fc.seed + 700u, /*planar_moe_n16=*/true);
+            const size_t up_off = (bank.gu_bytes + 15ULL) & ~15ULL;
+
+            const struct { const char* tag; int M; std::vector<int32_t> ids; } edge_runs[] = {
+                {"nsb1_m1", 1, {1, 6, 11, 16, 21, 26, 31, 36}},
+                {"nsb1_m1_2_3_4_12", 3, {0,0,0,0,0,0,0,0,0,0,0,0, 1,1,1,1, 2,2,2, 3,3, 4, 5, 6}},
+            };
+            for (const auto& rs : edge_runs) {
+                const int rr = rs.M * kNUsed;
+                auto x_host = make_unit_rms_x(rs.M, kEdgeNi, fc.seed + uint32_t(total_checks * 23 + 11));
+                auto ref = ref_moe_f32(bank, x_host, rs.ids, kNUsed);
+
+                Buffer d_x(x_host);
+                Buffer d_ids(size_t(rr) * sizeof(int32_t));
+                d_ids.put(rs.ids.data(), size_t(rr) * sizeof(int32_t));
+                Buffer d_out(size_t(rr) * size_t(kEdgeNi) * sizeof(float));
+
+                ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kEdgeNi) * sizeof(float), s));
+                void* xh = p::metal_dense_a10_to_half(d_x.as(), kEdgeNi, rs.M, s, false);
+                p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
+                const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu, bank.table_ptr(), up_off, d_grp.ptr, xh,
+                                                             kEdgeNi, kEdgeNFf, rs.M, kNUsed, s, /*planar_moe_n16=*/true);
+                const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.dn, bank.table_ptr(), bank.down_off, d_grp.ptr,
+                                                                  d_out.as(), kEdgeNFf, kEdgeNi, rs.M, kNUsed, s,
+                                                                  /*planar_q6_n8=*/false, /*planar_moe_n16=*/true);
+                if (!ok_dn) {
+                    std::printf("FAIL moe_a10_n16_adaptive %s %s M=%d: dispatch returned false\n", fc.name, rs.tag, rs.M);
+                    ++bad;
+                    ++total_checks;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto got = d_out.read(size_t(rr) * size_t(kEdgeNi));
+                auto st = eval_l2_err(got, ref);
+                worst_rel = std::max(worst_rel, st.rel_err);
+                ++total_checks;
+                if (!st.finite || st.rel_err >= kRelTol) {
+                    std::printf("FAIL moe_a10_n16_adaptive %s %s M=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                                fc.name, rs.tag, rs.M, int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 moe_a10 planar_n16 adaptive parity & ICB replay: %d/%d cases (m=1,2,3,4,6,8,12,16 + grid_y overflow + n_sb=1), worst rel_err=%.3e\n",
+                    total_checks, total_checks, worst_rel);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2021,6 +2272,12 @@ int main() {
             ++bad;
         }
         p::metal_moe_a10_set_q3_override(-1);
+        p::metal_moe_n16_adaptive_set_override(1);
+        if (p::metal_moe_n16_adaptive_enabled()) {
+            std::printf("FAIL non-Apple10: metal_moe_n16_adaptive_enabled() returned true with override(1)\n");
+            ++bad;
+        }
+        p::metal_moe_n16_adaptive_set_override(-1);
         p::warm_moe_a10_pipelines();
         if (md::moe_a10_scratch_allocated_bytes() != 0) {
             std::printf("FAIL non-Apple10: warm_moe_a10_pipelines allocated %zu bytes (expected 0)\n",
@@ -2072,6 +2329,12 @@ int main() {
                         md::moe_a10_warmed_n16_pipelines_for_test());
             ++bad;
         }
+        if (md::parse_optional_bool_env("STRATA_METAL_MOE_N16_ADAPTIVE") <= 0 &&
+            md::moe_a10_warmed_n16_opt_pipelines_for_test() != 0) {
+            std::printf("FAIL Apple10 warm: STRATA_METAL_MOE_N16_ADAPTIVE OFF warmed %zu N16 opt pipelines (expected 0)\n",
+                        md::moe_a10_warmed_n16_opt_pipelines_for_test());
+            ++bad;
+        }
         const size_t warmed_bytes = md::moe_a10_scratch_allocated_bytes();
         if (warmed_bytes != kExpectedMidBytes) {
             std::printf("FAIL Apple10 warm scratch: got %zu bytes (expected %zu = 512 KiB)\n",
@@ -2097,6 +2360,7 @@ int main() {
             bad += test_apple10_graph_replay(s);
             bad += test_apple10_q3_graph_replay(s);
             bad += test_apple10_planar_n16_parity_and_icb(s);
+            bad += test_apple10_planar_n16_adaptive_parity_and_icb(s);
 
             const size_t post_bytes = md::moe_a10_scratch_allocated_bytes();
             if (post_bytes != kExpectedMidBytes) {

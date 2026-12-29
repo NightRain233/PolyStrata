@@ -9,6 +9,7 @@
 #include "batch_leviathan_ctx.hpp"
 #include "dflash2_ctx_mpp_test.hpp"
 #include "dense_a10.hpp"
+#include "dense_a10_b64.hpp"
 #include "df2_batch_a10.hpp"
 #include "df2_attn_cow_pack2.hpp"
 #include "dflash2_a10_test.hpp"
@@ -27,6 +28,7 @@
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/quant/fp16.hpp"
 #include "strata/quant/types.hpp"
 
 #include <cuda_runtime.h>
@@ -61,6 +63,174 @@ inline double ms_since(Clock::time_point t) {
 
 constexpr int kHd = 128;
 constexpr int kAttnChunk = 64;
+
+// ============================================================================
+// Opt-in Apple10 TileQ8_0_K8 0-VRAM Planar DFlash2 Weights (STRATA_METAL_DF2_PLANAR_Q8_K8)
+// ============================================================================
+std::atomic<int> g_override_df2_planar_q8_k8{-1};
+
+void df2_bf16_to_tile_q8_k8_cpu_impl(const uint16_t* src_bf16, uint8_t* dst_k8, int64_t rows, int64_t cols) {
+    if (!src_bf16 || !dst_k8 || rows <= 0 || cols < 256 || (cols % 256) != 0) {
+        throw std::invalid_argument("df2_bf16_to_tile_q8_k8_cpu: bad arguments");
+    }
+    const size_t nblk = size_t(cols / 32);
+    const size_t row_bytes = nblk * 34ULL;
+    std::vector<uint8_t> row_ggml(row_bytes);
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint16_t* srow = src_bf16 + size_t(r) * size_t(cols);
+        for (size_t b = 0; b < nblk; ++b) {
+            const uint16_t* s = srow + b * 32u;
+            float v[32];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const uint32_t u = uint32_t(s[i]) << 16u;
+                std::memcpy(&v[i], &u, 4);
+                const float av = std::fabs(v[i]);
+                if (av > amax) amax = av;
+            }
+            const float d = amax / 127.0f;
+            const uint16_t d_f16 = quant::fp32_to_fp16(d);
+            const float inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            uint8_t* blk = row_ggml.data() + b * 34u;
+            std::memcpy(blk, &d_f16, sizeof(uint16_t));
+            int8_t* qs = reinterpret_cast<int8_t*>(blk + 2u);
+            for (int i = 0; i < 32; ++i) {
+                const int q = std::clamp(int(std::rint(v[i] * inv)), -127, 127);
+                qs[i] = int8_t(q);
+            }
+        }
+        repack_q8_0_to_k8_cpu(row_ggml.data(), dst_k8 + size_t(r) * row_bytes, cols, 1);
+    }
+}
+
+void warm_df2_planar_q8_k8_pipelines() {
+    if (!metal_dense_a10_enabled()) return;
+    poly::warm_dense_a10_pipelines();
+    (void) metal_dense_a10_b64_enabled();
+    const auto& src = metal_detail::dense_a10_source();
+    const auto& simt_src = metal_detail::dense_a10_simt_source();
+    const bool fm = metal_dense_a10_fast_math_enabled();
+    std::string err;
+    static constexpr const char* kK8Kernels[] = {
+        "poly_a10_ksg_coop_pipe_q8_0_k8_16_k8_d",
+        "poly_a10_ksg_coop_q8_0_k8_16_k4_d",
+    };
+    for (const char* k : kK8Kernels) {
+        (void) metal_detail::pipeline("poly_dense_a10", src.c_str(), k, err, /*fast_math=*/false);
+        if (fm) (void) metal_detail::pipeline("poly_dense_a10", src.c_str(), k, err, /*fast_math=*/true);
+    }
+    if (metal_dense_a10_tm32_large_enabled()) {
+        (void) metal_detail::pipeline("poly_dense_a10", src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_k8_32_k4_d",
+                                      err, /*fast_math=*/false);
+        if (fm) {
+            (void) metal_detail::pipeline("poly_dense_a10", src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_k8_32_k4_d",
+                                          err, /*fast_math=*/true);
+        }
+    }
+    static constexpr const char* kSimtSmallKernels[] = {
+        "poly_a10_dense_simt_k8_k1_r1", "poly_a10_dense_simt_k8_k1_r2", "poly_a10_dense_simt_k8_k1_r3",
+        "poly_a10_dense_simt_k8_k4_r1", "poly_a10_dense_simt_k8_k4_r2", "poly_a10_dense_simt_k8_k4_r3",
+    };
+    for (const char* k : kSimtSmallKernels) {
+        (void) metal_detail::pipeline("poly_dense_a10_simt", simt_src.c_str(), k, err, /*fast_math=*/true);
+    }
+}
+
+bool dispatch_df2_planar_q8_k8_chunk(const void* const* ws, const void* x_h, float* const* ys,
+                                     const int* n_outs, int n_mats, int n_in, int nc,
+                                     bool allow_sk, void* stream) {
+    (void) allow_sk;
+    if (!ws || !x_h || !ys || !n_outs || n_mats < 1 || n_mats > 3 || nc < 1 || nc > 32) return false;
+    int64_t total_no = 0;
+    for (int i = 0; i < n_mats; ++i) {
+        if (!ws[i] || !ys[i] || n_outs[i] <= 0) return false;
+        total_no += int64_t(n_outs[i]);
+    }
+
+    if (nc <= 3) {
+        const int k_sg = (total_no <= 2048 && n_in >= 2048) ? 4 : 1;
+        if ((reinterpret_cast<uintptr_t>(x_h) & 7ULL) == 0ULL &&
+            metal_detail::dense_a10_simt_k8_raw(ws, x_h, ys, n_outs, n_mats, n_in, nc, 1, k_sg, nc, stream)) {
+            return true;
+        }
+        return metal_detail::dense_a10_mul_many_f16_pipe16_k8_d(ws, x_h, ys, n_outs, n_mats, n_in, nc, stream);
+    }
+
+    if (nc <= 16) {
+        // Pure zero-atomic pipelined sk=1 TileQ8_0_K8 NAX (pipe16_k8_d): hardware-measured fastest
+        // on Apple10 M5 Pro over both atomic unpipelined 16_k8_sk (-0.33 ms/st faster) and
+        // h16_k1_r8 small-N routing (-0.09 ms/st faster), and inherently safe on async commit_cs.
+        if (metal_detail::dense_a10_mul_many_f16_pipe16_k8_d(ws, x_h, ys, n_outs, n_mats, n_in, nc, stream)) {
+            return true;
+        }
+        return metal_detail::dense_a10_mul_many_f16_cfg(8, ws, x_h, ys, n_outs, n_mats, n_in, nc, 16, 4, 1, stream);
+    }
+
+    // nc in [17, 32]
+    if (metal_dense_a10_b64_enabled() && uint64_t(nc) * uint64_t(n_in) <= 1048576ULL &&
+        metal_dense_a10_b64_mul_many_f16(8, ws, x_h, ys, n_outs, n_mats, n_in, nc, stream)) {
+        return true;
+    }
+    if (metal_dense_a10_tm32_large_enabled() && total_no >= 2048 && (n_in % 128) == 0 &&
+        metal_detail::dense_a10_mul_many_f16_cfg(8, ws, x_h, ys, n_outs, n_mats, n_in, nc, 32, 4, 1, stream)) {
+        return true;
+    }
+    if (metal_detail::dense_a10_mul_many_f16_pipe16_k8_d(ws, x_h, ys, n_outs, n_mats, n_in, nc, stream)) {
+        return true;
+    }
+    return metal_detail::dense_a10_mul_many_f16_cfg(8, ws, x_h, ys, n_outs, n_mats, n_in, nc, 16, 4, 1, stream);
+}
+
+bool dispatch_df2_planar_q8_k8(const void* const* ws, const void* x_h, const float* x_f32,
+                               float* const* ys, const int* n_outs, int n_mats, int n_in,
+                               int ncols, bool allow_sk, void* stream) {
+    if (!ws || !ys || !n_outs || n_mats < 1 || n_mats > 3 || ncols < 1 || n_in < 256 || (n_in % 256) != 0) {
+        return false;
+    }
+    if (x_h == nullptr) {
+        if (x_f32 == nullptr) return false;
+        // Convert FP32 -> FP16 in chunks fitting DenseA10Scratch::xh_main (512 KiB = 262,144 halfs).
+        const int max_chunk = std::max(1, std::min(32, int(262144 / n_in)));
+        for (int c0 = 0; c0 < ncols; c0 += max_chunk) {
+            const int nc = std::min(max_chunk, ncols - c0);
+            void* sub_xh = metal_dense_a10_to_half(x_f32 + size_t(c0) * size_t(n_in), n_in, nc, stream, false);
+            if (!sub_xh) return false;
+            float* sub_outs[3]{};
+            for (int i = 0; i < n_mats; ++i) sub_outs[i] = ys[i] + size_t(c0) * size_t(n_outs[i]);
+            if (!dispatch_df2_planar_q8_k8_chunk(ws, sub_xh, sub_outs, n_outs, n_mats, n_in, nc, allow_sk, stream)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const auto* xh_u16 = static_cast<const uint16_t*>(x_h);
+    int c0 = 0;
+    if (ncols - c0 >= 17 && metal_dense_a10_b64_enabled()) {
+        const int max_b64 = std::min<int>(256, int(1048576ULL / uint64_t(n_in)));
+        while (ncols - c0 >= 17 && max_b64 >= 17) {
+            const int nc = std::min(max_b64, ncols - c0);
+            float* sub_outs[3]{};
+            for (int i = 0; i < n_mats; ++i) sub_outs[i] = ys[i] + size_t(c0) * size_t(n_outs[i]);
+            if (!metal_dense_a10_b64_mul_many_f16(8, ws, xh_u16 + size_t(c0) * size_t(n_in),
+                                                  sub_outs, n_outs, n_mats, n_in, nc, stream)) {
+                break;
+            }
+            c0 += nc;
+        }
+    }
+    while (c0 < ncols) {
+        const int nc = std::min(32, ncols - c0);
+        float* sub_outs[3]{};
+        for (int i = 0; i < n_mats; ++i) sub_outs[i] = ys[i] + size_t(c0) * size_t(n_outs[i]);
+        if (!dispatch_df2_planar_q8_k8_chunk(ws, xh_u16 + size_t(c0) * size_t(n_in), sub_outs,
+                                             n_outs, n_mats, n_in, nc, allow_sk, stream)) {
+            return false;
+        }
+        c0 += nc;
+    }
+    return true;
+}
 
 // ============================================================================
 // Opt-in Apple10 Metal 4 INT8 Context GEMM (STRATA_METAL_DF2_CTX_MPP, default OFF)
@@ -2659,6 +2829,7 @@ struct DFlash2Drafter::Impl {
         size_t lm_w_off = 0;
         size_t lm_s_off = 0;
         bool lm_valid = false;
+        bool planar_q8_k8 = false;
     };
 
     struct LayerWeights {
@@ -2689,6 +2860,7 @@ struct DFlash2Drafter::Impl {
 
     struct RuntimeModeKey {
         bool df2_a10 = false;
+        bool df2_planar_q8_k8 = false;
         int df2_q8_v2 = 0;
         bool df2_large_m = false;
         bool df2_large_m_sk = false;
@@ -2705,6 +2877,7 @@ struct DFlash2Drafter::Impl {
         int tree16_off_spine_permille = 0;
         bool operator==(const RuntimeModeKey& o) const noexcept {
             return df2_a10 == o.df2_a10 &&
+                   df2_planar_q8_k8 == o.df2_planar_q8_k8 &&
                    df2_q8_v2 == o.df2_q8_v2 && df2_large_m == o.df2_large_m &&
                    df2_large_m_sk == o.df2_large_m_sk &&
                    df2_conv_vec == o.df2_conv_vec &&
@@ -2732,6 +2905,8 @@ struct DFlash2Drafter::Impl {
     int ndraft = 7;
 
     uint8_t* blob = nullptr;
+    size_t blob_bytes = 0;
+    bool blob_planar_q8_k8 = false;
     bool large_m_cached = false;
     uint8_t* large_m_w_buf = nullptr;
     float* large_m_s_buf = nullptr;
@@ -2944,6 +3119,7 @@ struct DFlash2Drafter::Impl {
         bool df2_causal_trim_blk = false;
         int df2_cow_pack2_chunks = 0;
         bool df2_a10 = false;
+        bool df2_planar_q8_k8 = false;
         bool dense_a10 = false;
         int df2_q8_v2 = 0;
         bool df2_large_m = false;
@@ -2972,7 +3148,7 @@ struct DFlash2Drafter::Impl {
                 df2_attn_1pass != o.df2_attn_1pass || df2_ring_cow != o.df2_ring_cow ||
                 df2_causal_trim_blk != o.df2_causal_trim_blk ||
                 df2_cow_pack2_chunks != o.df2_cow_pack2_chunks ||
-                df2_a10 != o.df2_a10 || dense_a10 != o.dense_a10 ||
+                df2_a10 != o.df2_a10 || df2_planar_q8_k8 != o.df2_planar_q8_k8 || dense_a10 != o.dense_a10 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_large_m != o.df2_large_m ||
                 df2_large_m_sk != o.df2_large_m_sk ||
                 df2_conv_vec != o.df2_conv_vec ||
@@ -3004,6 +3180,7 @@ struct DFlash2Drafter::Impl {
         int total_ctx = 0;
         bool kv_fp16 = false;
         bool df2_a10 = false;
+        bool df2_planar_q8_k8 = false;
         int df2_q8_v2 = 0;
         bool df2_large_m = false;
         bool df2_large_m_sk = false;
@@ -3014,6 +3191,7 @@ struct DFlash2Drafter::Impl {
         bool operator==(const BatchCommitGraphKey& o) const noexcept {
             if (taps_dev != o.taps_dev || n_reqs != o.n_reqs || total_ctx != o.total_ctx ||
                 kv_fp16 != o.kv_fp16 || df2_a10 != o.df2_a10 ||
+                df2_planar_q8_k8 != o.df2_planar_q8_k8 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_large_m != o.df2_large_m ||
                 df2_large_m_sk != o.df2_large_m_sk ||
                 df2_batch_m32_nosk != o.df2_batch_m32_nosk ||
@@ -3753,7 +3931,8 @@ struct DFlash2Drafter::Impl {
             return false;
         }
         const int64_t need_logits_cols = (this->logits_cols > 0) ? this->logits_cols : std::max<int64_t>(n_dvocab, 1);
-        const bool want_xh = df2_a10_enabled_impl() || poly::metal_dense_a10_enabled() || head_tile_q6k_n8 ||
+        const bool want_xh = blob_planar_q8_k8 || df2_a10_enabled_impl() || poly::metal_dense_a10_enabled() ||
+                             head_tile_q6k_n8 ||
                              (df2_head_q6k_n8_wide_enabled_impl() && poly::metal_planar_pack_a10_available());
         const size_t N = size_t(cfg.hidden_size);
         const size_t I = size_t(cfg.intermediate_size);
@@ -3923,6 +4102,11 @@ struct DFlash2Drafter::Impl {
         free_batch_work();
         free_extra_slots();
         auto fr = [](void* p) { if (p) cudaFree(p); };
+        if (blob && blob_planar_q8_k8 && blob_bytes > 0) {
+            poly::metal_planar_pack_unregister_range(blob, blob_bytes);
+        }
+        blob_planar_q8_k8 = false;
+        blob_bytes = 0;
         fr(blob); blob = nullptr;
         fr(mask_emb_dev); mask_emb_dev = nullptr;
         if (h_anchor_emb) { cudaFreeHost(h_anchor_emb); h_anchor_emb = nullptr; m_anchor_emb = nullptr; }
@@ -4042,8 +4226,9 @@ struct DFlash2Drafter::Impl {
     RuntimeModeKey current_runtime_mode() const noexcept {
         RuntimeModeKey k{};
         k.df2_a10 = (wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
+        k.df2_planar_q8_k8 = blob_planar_q8_k8;
         k.df2_q8_v2 = k.df2_a10 ? df2_q8_v2_mode_impl() : 0;
-        k.df2_large_m = k.df2_a10 && metal_df2_large_m_enabled() && large_m_cached;
+        k.df2_large_m = !blob_planar_q8_k8 && k.df2_a10 && metal_df2_large_m_enabled() && large_m_cached;
         k.df2_large_m_sk = k.df2_large_m && metal_df2_large_m_sk_enabled();
         k.df2_conv_vec = df2_conv_vec_enabled_impl();
         k.kv_fp16 = kv_fp16;
@@ -4088,6 +4273,7 @@ struct DFlash2Drafter::Impl {
     }
 
     bool ensure_df2_large_m_cache(cudaStream_t st, size_t need_x_elems = 0, size_t need_x_rows = 0) {
+        if (blob_planar_q8_k8) return false;
         if (!blob || wquant != WeightQuant::kQ8_0 || !df2_a10_enabled_impl()) return false;
         if (!metal_df2_large_m_enabled()) return false;
         if (large_m_cached && large_m_w_buf != nullptr && large_m_s_buf != nullptr) {
@@ -4205,7 +4391,7 @@ struct DFlash2Drafter::Impl {
     }
 
     bool ensure_xh_solo() {
-        if (wquant != WeightQuant::kQ8_0 || !df2_a10_enabled_impl()) return false;
+        if (wquant != WeightQuant::kQ8_0 || (!blob_planar_q8_k8 && !df2_a10_enabled_impl())) return false;
         if (xh_ctx && xh_blk) return true;
         const size_t N = size_t(cfg.hidden_size);
         const size_t I = size_t(cfg.intermediate_size);
@@ -4228,7 +4414,7 @@ struct DFlash2Drafter::Impl {
     }
 
     bool ensure_xh_ms() {
-        if (wquant != WeightQuant::kQ8_0 || !df2_a10_enabled_impl()) return false;
+        if (wquant != WeightQuant::kQ8_0 || (!blob_planar_q8_k8 && !df2_a10_enabled_impl())) return false;
         if (ms_xh_ctx && ms_xh_blk) return true;
         const size_t N = size_t(cfg.hidden_size);
         const size_t I = size_t(cfg.intermediate_size);
@@ -4249,7 +4435,7 @@ struct DFlash2Drafter::Impl {
     }
 
     bool ensure_ctx_batch_xh(CtxBatch* cb) {
-        if (!cb || wquant != WeightQuant::kQ8_0 || !df2_a10_enabled_impl()) return false;
+        if (!cb || wquant != WeightQuant::kQ8_0 || (!blob_planar_q8_k8 && !df2_a10_enabled_impl())) return false;
         if (cb->xh) return true;
         const size_t N = size_t(cfg.hidden_size);
         const size_t tap_n = std::max<size_t>(cfg.tap_layers.size(), 1) * N;
@@ -4291,16 +4477,19 @@ struct DFlash2Drafter::Impl {
             graph_cow_pack2_chunks = cur_cow_pack2_chunks;
             graph_mode_valid = true;
         }
-        if (cur.df2_a10) {
+        if (cur.df2_a10 || blob_planar_q8_k8) {
             (void) ensure_xh_solo();
             if (ms_ready) (void) ensure_xh_ms();
         }
     }
 
     bool can_a10_gemm(int ncols, int n_in, const uint16_t* xh_buf, size_t xh_cap) const noexcept {
-        return xh_buf != nullptr && wquant == WeightQuant::kQ8_0 &&
-               ncols >= 4 && (n_in & 63) == 0 && df2_a10_enabled_impl() &&
-               size_t(ncols) * size_t(n_in) <= xh_cap;
+        if (xh_buf == nullptr || wquant != WeightQuant::kQ8_0) return false;
+        if (size_t(ncols) * size_t(n_in) > xh_cap) return false;
+        if (blob_planar_q8_k8) {
+            return ncols >= 1 && n_in >= 256 && (n_in % 256) == 0;
+        }
+        return ncols >= 4 && (n_in & 63) == 0 && df2_a10_enabled_impl();
     }
 
     void launch_f32_to_half(const float* src, uint16_t* dst, int64_t total, cudaStream_t st) {
@@ -4452,6 +4641,36 @@ struct DFlash2Drafter::Impl {
         if (n_mats < 1 || n_mats > 3 || ncols < 1) throw std::invalid_argument("dflash2_poly: bad gemm args");
         const int n_in = mats[0]->n_in;
         const WeightQuant fmt = mats[0]->fmt;
+        bool any_planar = false;
+        bool all_planar = true;
+        for (int i = 0; i < n_mats; ++i) {
+            if (mats[i]->n_in != n_in || mats[i]->fmt != fmt) {
+                throw std::invalid_argument("dflash2_poly: mismatched gemm mats");
+            }
+            if (mats[i]->planar_q8_k8) any_planar = true;
+            else all_planar = false;
+        }
+        if (any_planar) {
+            if (!all_planar) {
+                throw std::invalid_argument("dflash2_poly: mixed planar_q8_k8 and raw gemm mats");
+            }
+            if (xh_in == nullptr) {
+                throw std::runtime_error("dflash2_poly: planar_q8_k8 requires FP16 activation buffer");
+            }
+            const void* ws[3]{};
+            int n_outs[3]{};
+            for (int i = 0; i < n_mats; ++i) {
+                ws[i] = blob + mats[i]->off;
+                n_outs[i] = mats[i]->n_out;
+            }
+            // Never contend on global DenseA10Scratch::part_sk/tile_arrive from async commit_cs.
+            const bool allow_sk = (st != commit_cs);
+            if (!dispatch_df2_planar_q8_k8(ws, xh_in, /*x_f32=*/nullptr, outs, n_outs, n_mats, n_in, ncols, allow_sk,
+                                           st)) {
+                throw std::runtime_error("dflash2_poly: planar_q8_k8 gemm dispatch failed");
+            }
+            return;
+        }
         if (xh_in != nullptr && fmt == WeightQuant::kQ8_0 && ncols >= 4 && (n_in & 63) == 0 &&
             df2_a10_enabled_impl()) {
             if (ncols >= 64 && metal_df2_large_m_enabled() && large_m_cached &&
@@ -5136,6 +5355,10 @@ struct DFlash2Drafter::Impl {
             const bool bf16 = (wquant == WeightQuant::kBF16);
             const bool a10_fc = can_a10_gemm(n, tap_n, xh_ctx, xh_ctx_elems);
             const bool a10_kv = can_a10_gemm(n, cfg.hidden_size, xh_ctx, xh_ctx_elems);
+            if ((fc_w.planar_q8_k8 && !a10_fc) || (!layers.empty() && layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 context activation buffer";
+                return false;
+            }
             if (do_rope) launch_rope_table(meta_dev + 0, n, rt_ctx, st);
             if (a10_fc) {
                 launch_f32_to_half(taps, xh_ctx, int64_t(n) * int64_t(tap_n), st);
@@ -5208,6 +5431,14 @@ struct DFlash2Drafter::Impl {
                                  can_a10_gemm(B, I, xh_blk, xh_blk_elems);
             const bool a10_sel = can_a10_gemm(ndraft, N, xh_blk, xh_blk_elems) &&
                                  (xh_blk_elems >= size_t(B) * size_t(N));
+            if ((!layers.empty() &&
+                 (layers[0].attn_conv_proj.planar_q8_k8 || layers[0].q_proj.planar_q8_k8 ||
+                  layers[0].o_proj.planar_q8_k8 || layers[0].down_proj.planar_q8_k8) &&
+                 !a10_blk) ||
+                (sel_proj_w.planar_q8_k8 && !a10_sel)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 block activation buffer";
+                return false;
+            }
 
             launch_rms_quant(h, layers[0].input_norm, xn, N, cfg.rms_norm_eps,
                              (bf16 || a10_blk) ? nullptr : xqp, (bf16 || a10_blk) ? nullptr : xdp, B, st,
@@ -5753,7 +5984,7 @@ struct DFlash2Drafter::Impl {
         ms_out_prob = reinterpret_cast<float*>(m_out_tmp + 64);
         ms_logits_bytes = need_logits;
         ms_ready = true;
-        if (wquant == WeightQuant::kQ8_0 && df2_a10_enabled_impl()) {
+        if (wquant == WeightQuant::kQ8_0 && (df2_a10_enabled_impl() || blob_planar_q8_k8)) {
             (void) ensure_xh_ms();
         }
         return true;
@@ -5765,6 +5996,10 @@ struct DFlash2Drafter::Impl {
             const bool bf16 = (wquant == WeightQuant::kBF16);
             const bool a10_fc = can_a10_gemm(n_ctx, tap_n, ms_xh_ctx, ms_xh_ctx_elems);
             const bool a10_kv = can_a10_gemm(n_ctx, cfg.hidden_size, ms_xh_ctx, ms_xh_ctx_elems);
+            if ((fc_w.planar_q8_k8 && !a10_fc) || (!layers.empty() && layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 multi-slot context activation buffer";
+                return false;
+            }
             {
                 Df2Args a;
                 a.p[0] = d_ms_meta;
@@ -5896,6 +6131,14 @@ struct DFlash2Drafter::Impl {
                                     can_a10_gemm(M, hq, ms_xh_blk, ms_xh_blk_elems) &&
                                     can_a10_gemm(M, I, ms_xh_blk, ms_xh_blk_elems);
             const bool a10_ms_sel = can_a10_gemm(H_all, N, ms_xh_blk, ms_xh_blk_elems);
+            if ((!layers.empty() &&
+                 (layers[0].attn_conv_proj.planar_q8_k8 || layers[0].q_proj.planar_q8_k8 ||
+                  layers[0].o_proj.planar_q8_k8 || layers[0].down_proj.planar_q8_k8) &&
+                 !a10_ms_blk) ||
+                (sel_proj_w.planar_q8_k8 && !a10_ms_sel)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 multi-slot block activation buffer";
+                return false;
+            }
 
             launch_rms_quant(ms_h, layers[0].input_norm, ms_xn, N, cfg.rms_norm_eps,
                              (bf16 || a10_ms_blk) ? nullptr : ms_xqp, (bf16 || a10_ms_blk) ? nullptr : ms_xdp, M, st,
@@ -6536,6 +6779,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         impl_->release_all();
         return false;
     }
+    impl_->blob_bytes = blob_bytes;
     impl_->vram += blob_bytes;
 
     uint8_t* tmp_dev = nullptr;
@@ -6555,8 +6799,12 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         impl_->release_all();
         return false;
     }
+    const bool use_planar_q8_k8 = (wq == WeightQuant::kQ8_0) && metal_df2_planar_q8_k8_enabled();
+    uint8_t* const blob_host_view = use_planar_q8_k8 ? static_cast<uint8_t*>(gpu::host_view(impl_->blob)) : nullptr;
+    std::vector<uint8_t> k8_stage;
     strata::poly::TempMmapBuf<uint8_t> hbuf;
     std::unordered_map<std::string, size_t> slot_off;
+    std::unordered_map<std::string, bool> slot_planar;
     try {
         for (const PlanItem& item : plan) {
             const SafeTensorsFile::Entry* e = st.find(item.name);
@@ -6643,6 +6891,25 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
                         impl_->release_all();
                         return false;
                     }
+                } else if (use_planar_q8_k8 && item.cols >= 256 && (item.cols % 256) == 0 && item.rows >= 1 &&
+                           (reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0ULL) {
+                    // Direct CPU BF16 -> TileQ8_0_K8 (+0 B extra VRAM, 0 GPU repack cost).
+                    const auto* src_bf16 = reinterpret_cast<const uint16_t*>(hbuf.data());
+                    if (blob_host_view != nullptr) {
+                        df2_bf16_to_tile_q8_k8_cpu_impl(src_bf16, blob_host_view + item.dst_off, item.rows, item.cols);
+                    } else {
+                        k8_stage.resize(item.dst_bytes);
+                        df2_bf16_to_tile_q8_k8_cpu_impl(src_bf16, k8_stage.data(), item.rows, item.cols);
+                        if (cudaMemcpy(dst, k8_stage.data(), item.dst_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            err = "dflash2_poly: TileQ8_0_K8 upload failed for " + item.name;
+                            impl_->release_all();
+                            return false;
+                        }
+                    }
+                    poly::metal_planar_pack_register(dst, item.dst_bytes, poly::PlanarPackFormat::Q8_0_K8,
+                                                     item.cols, item.rows);
+                    impl_->blob_planar_q8_k8 = true;
+                    slot_planar[item.name] = true;
                 } else {
                     if (cudaMemcpy(tmp_dev, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "dflash2_poly: upload failed for " + item.name;
@@ -6672,7 +6939,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     }
 
     auto mat_slot = [&](const std::string& name, int rows, int cols) {
-        return Impl::MatSlot{slot_off.at(name), rows, cols, wq};
+        Impl::MatSlot ms{slot_off.at(name), rows, cols, wq};
+        auto it = slot_planar.find(name);
+        ms.planar_q8_k8 = (it != slot_planar.end()) && it->second;
+        return ms;
     };
     auto f32_ptr = [&](const std::string& name) -> const float* {
         return reinterpret_cast<const float*>(impl_->blob + slot_off.at(name));
@@ -6847,7 +7117,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         return false;
     }
 
-    if (impl_->wquant == WeightQuant::kQ8_0) {
+    if (impl_->blob_planar_q8_k8) {
+        warm_df2_planar_q8_k8_pipelines();
+    }
+    if (impl_->wquant == WeightQuant::kQ8_0 && !impl_->blob_planar_q8_k8) {
         (void) df2_ctx_mpp_enabled_impl();
     }
     if (impl_->can_attn_batch_f16()) {
@@ -7522,10 +7795,17 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
                         {a.p, 1, true, nullptr, md, sz});
             }
             impl_->launch_rope_table(cb->pos, m, cb->rt, impl_->cs);
-            const bool a10_cb = (m >= 4 && m <= 32 && impl_->wquant == WeightQuant::kQ8_0 &&
-                                 df2_a10_enabled_impl() && impl_->ensure_ctx_batch_xh(cb));
+            const bool a10_cb = impl_->blob_planar_q8_k8
+                                    ? impl_->ensure_ctx_batch_xh(cb)
+                                    : (m >= 4 && m <= 32 && impl_->wquant == WeightQuant::kQ8_0 &&
+                                       df2_a10_enabled_impl() && impl_->ensure_ctx_batch_xh(cb));
             const bool a10_fc = a10_cb && impl_->can_a10_gemm(m, tap_n, cb->xh, cb->xh_elems);
             const bool a10_kv = a10_cb && impl_->can_a10_gemm(m, N, cb->xh, cb->xh_elems);
+            if ((impl_->fc_w.planar_q8_k8 && !a10_fc) ||
+                (!impl_->layers.empty() && impl_->layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 context batch buffer";
+                return false;
+            }
             if (a10_fc) {
                 impl_->launch_f32_to_half(src, cb->xh, int64_t(m) * int64_t(tap_n), impl_->cs);
             } else if (!bf16) {
@@ -8791,10 +9071,17 @@ bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, in
                         {a.p, 1, true, nullptr, md, sz});
             }
             impl_->launch_rope_table(cb->pos, m, cb->rt, impl_->cs);
-            const bool a10_cb = (m >= 4 && m <= 32 && impl_->wquant == WeightQuant::kQ8_0 &&
-                                 df2_a10_enabled_impl() && impl_->ensure_ctx_batch_xh(cb));
+            const bool a10_cb = impl_->blob_planar_q8_k8
+                                    ? impl_->ensure_ctx_batch_xh(cb)
+                                    : (m >= 4 && m <= 32 && impl_->wquant == WeightQuant::kQ8_0 &&
+                                       df2_a10_enabled_impl() && impl_->ensure_ctx_batch_xh(cb));
             const bool a10_fc = a10_cb && impl_->can_a10_gemm(m, tap_n, cb->xh, cb->xh_elems);
             const bool a10_kv = a10_cb && impl_->can_a10_gemm(m, N, cb->xh, cb->xh_elems);
+            if ((impl_->fc_w.planar_q8_k8 && !a10_fc) ||
+                (!impl_->layers.empty() && impl_->layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 context_slot batch buffer";
+                return false;
+            }
             if (a10_fc) {
                 impl_->launch_f32_to_half(src, cb->xh, int64_t(m) * int64_t(tap_n), impl_->cs);
             } else if (!bf16) {
@@ -8823,6 +9110,11 @@ bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, in
             impl_->launch_rope_table(impl_->d_meta + 0, m, impl_->rt_ctx, impl_->cs);
             const bool a10_fc = impl_->can_a10_gemm(m, tap_n, impl_->xh_ctx, impl_->xh_ctx_elems);
             const bool a10_kv = impl_->can_a10_gemm(m, N, impl_->xh_ctx, impl_->xh_ctx_elems);
+            if ((impl_->fc_w.planar_q8_k8 && !a10_fc) ||
+                (!impl_->layers.empty() && impl_->layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 context_slot activation buffer";
+                return false;
+            }
             if (a10_fc) {
                 impl_->launch_f32_to_half(src, impl_->xh_ctx, int64_t(m) * int64_t(tap_n), impl_->cs);
             } else if (!bf16) {
@@ -8876,8 +9168,13 @@ bool DFlash2Drafter::context_slot_async(int slot, const float* taps_dev, int64_t
         impl_->last_draw_active = false;
     }
     if (!impl_->ensure_slot(slot, err)) return false;
+    impl_->sync_runtime_mode();
     if (!impl_->ensure_ctx_batch()) {
         err = "dflash2_poly: context_slot_async ctx_batch alloc failed";
+        return false;
+    }
+    if (impl_->blob_planar_q8_k8 && !impl_->ensure_ctx_batch_xh(impl_->ctx_batch)) {
+        err = "dflash2_poly: planar_q8_k8 requires FP16 context_slot_async buffer";
         return false;
     }
     impl_->on_slot_write(slot, pos0, n);
@@ -8900,6 +9197,14 @@ bool DFlash2Drafter::context_slot_async(int slot, const float* taps_dev, int64_t
         while (off < n) {
             const int m = (int) std::min<int64_t>(kB, n - off);
             const float* src = taps_dev + off * (int64_t) tap_n;
+            const bool a10_cb = impl_->blob_planar_q8_k8 && impl_->ensure_ctx_batch_xh(cb);
+            const bool a10_fc = a10_cb && impl_->can_a10_gemm(m, tap_n, cb->xh, cb->xh_elems);
+            const bool a10_kv = a10_cb && impl_->can_a10_gemm(m, N, cb->xh, cb->xh_elems);
+            if ((impl_->fc_w.planar_q8_k8 && !a10_fc) ||
+                (!impl_->layers.empty() && impl_->layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 context_slot_async activation buffer";
+                return false;
+            }
             impl_->ctx_pending = true;
             {
                 Df2Args a;
@@ -8911,15 +9216,21 @@ bool DFlash2Drafter::context_slot_async(int slot, const float* taps_dev, int64_t
                 run_df2("df2_iota_pos", a, impl_->cs, {grid_div(m, 256), 1, 1}, 256, {a.p, 1, true, nullptr, md, sz});
             }
             impl_->launch_rope_table(cb->pos, m, cb->rt, impl_->cs);
-            if (!bf16) impl_->launch_quant_rows(src, tap_n, cb->xqc, cb->xdc, m, impl_->cs);
+            if (a10_fc) {
+                impl_->launch_f32_to_half(src, cb->xh, int64_t(m) * int64_t(tap_n), impl_->cs);
+            } else if (!bf16) {
+                impl_->launch_quant_rows(src, tap_n, cb->xqc, cb->xdc, m, impl_->cs);
+            }
             const Impl::MatSlot* fcm[1] = {&impl_->fc_w};
             float* fco[1] = {cb->fcy};
-            impl_->launch_gemm(fcm, fco, 1, src, cb->xqc, cb->xdc, m, impl_->cs);
+            impl_->launch_gemm(fcm, fco, 1, src, cb->xqc, cb->xdc, m, impl_->cs, a10_fc ? cb->xh : nullptr);
             impl_->launch_rms_quant(cb->fcy, impl_->hidden_norm, bf16 ? cb->hctx : nullptr, N,
-                                    impl_->cfg.rms_norm_eps, bf16 ? nullptr : cb->xqc,
-                                    bf16 ? nullptr : cb->xdc, m, impl_->cs);
+                                    impl_->cfg.rms_norm_eps, (bf16 || a10_kv) ? nullptr : cb->xqc,
+                                    (bf16 || a10_kv) ? nullptr : cb->xdc, m, impl_->cs,
+                                    a10_kv ? cb->xh : nullptr);
             if (!impl_->record_context_kv(m, cb->hctx, cb->xqc, cb->xdc, cb->pos, cb->rt, cb->kc, cb->vc,
-                                          impl_->cs, err, impl_->d_slot_epochs + slot, slot))
+                                          impl_->cs, err, impl_->d_slot_epochs + slot, slot,
+                                          a10_kv ? cb->xh : nullptr))
                 return false;
             off += m;
         }
@@ -8974,6 +9285,7 @@ bool DFlash2Drafter::draft_slot(int slot, const float* taps_dev, int n_new, int6
     }
     if (impl_->cow_state[slot].pfx && !impl_->materialize_cow_slot(slot, err)) return false;
     if (!impl_->ensure_slot(slot, err)) return false;
+    impl_->sync_runtime_mode();
     if (n_new > 0) impl_->on_slot_write(slot, pos0, n_new);
 
     impl_->launch_t0 = Clock::now();
@@ -9128,6 +9440,11 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
     const bool bf16 = (impl_->wquant == WeightQuant::kBF16);
     const bool a10_fc = impl_->can_a10_gemm(total_ctx, TAP_N, bw->xh, bw->xh_elems);
     const bool a10_kv = impl_->can_a10_gemm(total_ctx, N, bw->xh, bw->xh_elems);
+    if ((impl_->fc_w.planar_q8_k8 && !a10_fc) ||
+        (!impl_->layers.empty() && impl_->layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+        err = "dflash2_poly: planar_q8_k8 requires FP16 batch commit activation buffer";
+        return false;
+    }
     cudaStream_t st = impl_->commit_cs;
     if (total_ctx >= 64 && (a10_fc || a10_kv) && metal_df2_large_m_enabled()) {
         (void) impl_->ensure_df2_large_m_cache(st, size_t(total_ctx) * size_t(TAP_N), size_t(total_ctx));
@@ -9216,6 +9533,7 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
             key.total_ctx = total_ctx;
             key.kv_fp16 = impl_->kv_fp16;
             key.df2_a10 = (impl_->wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
+            key.df2_planar_q8_k8 = impl_->blob_planar_q8_k8;
             key.df2_q8_v2 = key.df2_a10 ? df2_q8_v2_mode_impl() : 0;
             key.df2_large_m = key.df2_a10 && metal_df2_large_m_enabled() && impl_->large_m_cached;
             key.df2_large_m_sk = key.df2_large_m && metal_df2_large_m_sk_enabled();
@@ -9551,6 +9869,10 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             launch_rope_table(bw->d_ctx_pos, total_ctx, bw->rt_ctx, st);
             const bool a10_fc = can_a10_gemm(total_ctx, TAP_N, bw->xh, bw->xh_elems);
             const bool a10_kv = can_a10_gemm(total_ctx, N, bw->xh, bw->xh_elems);
+            if ((fc_w.planar_q8_k8 && !a10_fc) || (!layers.empty() && layers[0].k_proj.planar_q8_k8 && !a10_kv)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 batch context activation buffer";
+                return false;
+            }
             if (a10_fc) {
                 launch_f32_to_half(bw->ctx_taps, bw->xh, int64_t(total_ctx) * int64_t(TAP_N), st);
             } else if (!bf16) {
@@ -9653,6 +9975,14 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                                  can_a10_gemm(M, HQ, bw->xh, bw->xh_elems) &&
                                  can_a10_gemm(M, I, bw->xh, bw->xh_elems);
             const bool a10_sel = can_a10_gemm(D, N, bw->xh, bw->xh_elems);
+            if ((!layers.empty() &&
+                 (layers[0].attn_conv_proj.planar_q8_k8 || layers[0].q_proj.planar_q8_k8 ||
+                  layers[0].o_proj.planar_q8_k8 || layers[0].down_proj.planar_q8_k8) &&
+                 !a10_blk) ||
+                (sel_proj_w.planar_q8_k8 && !a10_sel)) {
+                err = "dflash2_poly: planar_q8_k8 requires FP16 batch block activation buffer";
+                return false;
+            }
 
             launch_rms_quant(bw->h, layers[0].input_norm, bw->xn, N, C.rms_norm_eps,
                              (bf16 || a10_blk) ? nullptr : bw->xqp,
@@ -9884,8 +10214,10 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                     ? df2_a10_q8_v2_max_tile(q8_v2_mode, N, R, uint32_t((R + 15) / 16))
                     : 16;
             const bool sel_single_disp =
-                a10_sel ? (D <= sel_max_tile && (!lm_on || D < 64))
-                        : (D <= 8 || (wquant == WeightQuant::kQ8_0 && gpu::metal::optimize() && (N & 63) == 0));
+                blob_planar_q8_k8
+                    ? (a10_sel && (D <= 32 || (poly::metal_dense_a10_b64_enabled() && D <= 256)))
+                    : (a10_sel ? (D <= sel_max_tile && (!lm_on || D < 64))
+                               : (D <= 8 || (wquant == WeightQuant::kQ8_0 && gpu::metal::optimize() && (N & 63) == 0)));
             const bool par_sel_head_en = allow_par_sel_head && sel_single_disp;
 
             if (head_tile_q6k_n8 || use_planar_n8_wide_head) {
@@ -10146,6 +10478,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.df2_causal_trim_blk = metal_df2_causal_trim_blk_enabled();
             key.df2_cow_pack2_chunks = metal_df2_attn_cow_pack2_chunks_override_value();
             key.df2_a10 = (wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
+            key.df2_planar_q8_k8 = blob_planar_q8_k8;
             key.dense_a10 = poly::metal_dense_a10_enabled();
             key.df2_q8_v2 = q8_v2_mode;
             key.df2_large_m = lm_on && large_m_cached;
@@ -11685,6 +12018,39 @@ void set_metal_df2_ring_cache_for_test(int mode) noexcept {
     g_override_df2_ring_cache.store(mode, std::memory_order_relaxed);
 }
 
+void df2_bf16_to_tile_q8_k8_cpu(const uint16_t* src_bf16, uint8_t* dst_k8, int64_t rows, int64_t cols) {
+    df2_bf16_to_tile_q8_k8_cpu_impl(src_bf16, dst_k8, rows, cols);
+}
+
+bool df2_test_planar_q8_k8_gemm(const void* const* ws, const void* x_h, const float* x_f32,
+                                float* const* ys, const int* n_outs, int n_mats, int n_in,
+                                int ncols, bool allow_sk, void* stream) {
+    return dispatch_df2_planar_q8_k8(ws, x_h, x_f32, ys, n_outs, n_mats, n_in, ncols, allow_sk, stream);
+}
+
 }  // namespace metal_detail
+
+bool metal_df2_planar_q8_k8_flag_on() noexcept {
+    const int ov = g_override_df2_planar_q8_k8.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = strata::poly::env::env_tri("STRATA_METAL_DF2_PLANAR_Q8_K8");
+    return env == 1;
+}
+
+void metal_df2_planar_q8_k8_set_override(int v) noexcept {
+    g_override_df2_planar_q8_k8.store(v, std::memory_order_relaxed);
+}
+
+bool metal_df2_planar_q8_k8_enabled() noexcept {
+    if (!metal_df2_planar_q8_k8_flag_on()) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    try {
+        if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    } catch (...) {
+        return false;
+    }
+    return metal_dense_a10_enabled();
+}
 
 }  // namespace strata::poly

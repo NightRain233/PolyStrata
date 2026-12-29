@@ -7,6 +7,14 @@
 
 namespace strata::poly {
 struct PolyTreeSpec16;
+
+/// Strictly Default-OFF opt-in switch (STRATA_METAL_DF2_PLANAR_Q8_K8=1):
+/// Packs eligible DFlash2 Q8_0 weights in-place (+0 B extra VRAM) as TileQ8_0_K8 on CPU during
+/// DFlash2Drafter::load() and dispatches Apple10 dense_a10 TileQ8_0_K8 kernels.
+/// Requires Apple10 Metal 4 MPP + metal_dense_a10_enabled() + !metal_force_m3_enabled().
+bool metal_df2_planar_q8_k8_flag_on() noexcept;
+bool metal_df2_planar_q8_k8_enabled() noexcept;
+void metal_df2_planar_q8_k8_set_override(int v) noexcept;
 }
 
 namespace strata::poly::metal_detail {
@@ -136,5 +144,13 @@ void dispatch_df2_select_tree16_fast_test(
     int rank, int rows, int max_width, int target_nodes,
     float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
     const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+/// CPU BF16 -> TileQ8_0_K8 quantizer/packer (bit-exact with BF16->GGML Q8_0 + repack_q8_0_to_k8_cpu).
+void df2_bf16_to_tile_q8_k8_cpu(const uint16_t* src_bf16, uint8_t* dst_k8, int64_t rows, int64_t cols);
+
+/// Direct TileQ8_0_K8 DFlash2 GEMM dispatcher for parity & ICB tests (1..3 mats, any ncols >= 1).
+bool df2_test_planar_q8_k8_gemm(const void* const* ws, const void* x_h, const float* x_f32,
+                                float* const* ys, const int* n_outs, int n_mats, int n_in,
+                                int ncols, bool allow_sk, void* stream);
 
 }  // namespace strata::poly::metal_detail
