@@ -23,6 +23,18 @@ constexpr const char* kDf2CowPack2Pipelines[] = {
     "df2_attn_cow_pack2_merge_f16",
 };
 
+struct Df2AttnCowPack2Args {
+    Df2BatchAttnAdaptArgs base;
+    uint8_t pair_r0[64];
+    uint8_t pair_r1[64];  // 0xFF (255) = singleton group (no second member)
+    int32_t n_groups;
+    int32_t pad0;
+    int32_t pad1;
+    int32_t pad2;
+};
+static_assert(sizeof(Df2AttnCowPack2Args) == 3872, "Df2AttnCowPack2Args size mismatch");
+static_assert(sizeof(Df2AttnCowPack2Args) <= 4096, "Df2AttnCowPack2Args must fit 4 KiB setBytes limit");
+
 struct Df2AttnCowPack2MergeArgs {
     const void* part = nullptr;
     void* ao_out = nullptr;
@@ -78,8 +90,8 @@ int metal_df2_attn_cow_pack2_chunks_override_value() noexcept {
     return g_override_df2_cow_pack2_chunks.load(std::memory_order_relaxed);
 }
 
-int metal_df2_attn_cow_pack2_select_chunks(int n_reqs, int n_tiles, int max_chunks) noexcept {
-    if (n_reqs < 2 || (n_reqs & 1) != 0 || n_tiles < 1) return 0;
+int metal_df2_attn_cow_pack2_select_chunks_groups(int n_groups, int n_tiles, int max_chunks) noexcept {
+    if (n_groups < 1 || n_tiles < 1) return 0;
     if (max_chunks < 0 || max_chunks > int(kMaxAttnChunks)) return 0;
     const int ov = g_override_df2_cow_pack2_chunks.load(std::memory_order_relaxed);
     if (ov > 0) {
@@ -87,8 +99,7 @@ int metal_df2_attn_cow_pack2_select_chunks(int n_reqs, int n_tiles, int max_chun
         if (max_chunks > 0 && ov > max_chunks) return 0;
         return ov;
     }
-    const int n_pairs = n_reqs / 2;
-    const int base_tgs = n_pairs * n_tiles;
+    const int base_tgs = n_groups * n_tiles;
     int c = 1;
     if (base_tgs < 128) {
         c = 32;
@@ -103,6 +114,11 @@ int metal_df2_attn_cow_pack2_select_chunks(int n_reqs, int n_tiles, int max_chun
         c = std::min(c, max_chunks);
     }
     return std::clamp(c, 1, int(kMaxAttnChunks));
+}
+
+int metal_df2_attn_cow_pack2_select_chunks(int n_reqs, int n_tiles, int max_chunks) noexcept {
+    if (n_reqs < 2 || (n_reqs & 1) != 0) return 0;
+    return metal_df2_attn_cow_pack2_select_chunks_groups(n_reqs / 2, n_tiles, max_chunks);
 }
 
 bool metal_df2_attn_cow_pack2_ready() noexcept {
@@ -137,7 +153,7 @@ bool metal_df2_attn_cow_pack2_try(const Df2BatchAttnAdaptArgs& args, size_t meta
     if (args.n_blk < 2 || args.n_blk > 4) return false;
     if (args.n_spec != 0) return false;
     if (args.n_chunks < 0 || args.n_chunks > int(kMaxAttnChunks)) return false;
-    if (args.n_reqs < 2 || (args.n_reqs & 1) != 0 || args.n_reqs > 64) return false;
+    if (args.n_reqs < 2 || args.n_reqs > 64) return false;
     if (args.n_kv < 1 || args.n_heads < args.n_kv || (args.n_heads % args.n_kv) != 0) return false;
     const int gqa = args.n_heads / args.n_kv;
     if (gqa < 4 || (gqa % 4) != 0) return false;
@@ -148,21 +164,60 @@ bool metal_df2_attn_cow_pack2_try(const Df2BatchAttnAdaptArgs& args, size_t meta
     if (args.xq_out != nullptr && args.xd_out == nullptr) return false;
     if (!args.ao_out && !args.xh_out && !args.xq_out) return false;
 
-    const int n_pairs = args.n_reqs / 2;
-    for (int g = 0; g < n_pairs; ++g) {
-        const int r0 = g * 2;
-        const int r1 = r0 + 1;
-        if (!args.pfx_kring[r0] || !args.pfx_vring[r0]) return false;
-        if (args.pfx_kring[r0] != args.pfx_kring[r1]) return false;
-        if (args.pfx_vring[r0] != args.pfx_vring[r1]) return false;
-        if (args.pfx_tag[r0] != args.pfx_tag[r1]) return false;
-        if (args.pfx_epoch[r0] != args.pfx_epoch[r1]) return false;
-        if ((args.kring[r0] != nullptr) != (args.vring[r0] != nullptr)) return false;
-        if ((args.kring[r1] != nullptr) != (args.vring[r1] != nullptr)) return false;
+    for (int r = 0; r < args.n_reqs; ++r) {
+        const bool has_priv_k = (args.kring[r] != nullptr);
+        const bool has_priv_v = (args.vring[r] != nullptr);
+        const bool has_pfx_k = (args.pfx_kring[r] != nullptr);
+        const bool has_pfx_v = (args.pfx_vring[r] != nullptr);
+        if (has_priv_k != has_priv_v) return false;
+        if (has_pfx_k != has_pfx_v) return false;
+        if (!has_priv_k && !has_pfx_k) return false;
     }
 
+    Df2AttnCowPack2Args pa{};
+    pa.base = args;
+    for (int i = 0; i < 64; ++i) {
+        pa.pair_r0[i] = 0u;
+        pa.pair_r1[i] = 0xFFu;
+    }
+
+    bool used[64]{};
+    int n_paired = 0;
+    int n_groups = 0;
+    // Pass 1: Deterministic greedy homogeneous CoW pairs.
+    for (int i = 0; i < args.n_reqs; ++i) {
+        if (used[i] || args.pfx_kring[i] == nullptr) continue;
+        for (int j = i + 1; j < args.n_reqs; ++j) {
+            if (used[j]) continue;
+            if (args.pfx_kring[j] == args.pfx_kring[i] &&
+                args.pfx_vring[j] == args.pfx_vring[i] &&
+                args.pfx_tag[j] == args.pfx_tag[i] &&
+                args.pfx_epoch[j] == args.pfx_epoch[i]) {
+                pa.pair_r0[n_groups] = uint8_t(i);
+                pa.pair_r1[n_groups] = uint8_t(j);
+                used[i] = true;
+                used[j] = true;
+                ++n_paired;
+                ++n_groups;
+                break;
+            }
+        }
+    }
+    if (n_paired == 0) return false;
+
+    // Pass 2: Singletons (odd CoW leftovers + unshared pfx_kring == nullptr requests).
+    for (int i = 0; i < args.n_reqs; ++i) {
+        if (!used[i]) {
+            pa.pair_r0[n_groups] = uint8_t(i);
+            pa.pair_r1[n_groups] = 0xFFu;
+            used[i] = true;
+            ++n_groups;
+        }
+    }
+    pa.n_groups = n_groups;
+
     const int n_tiles = args.n_kv * args.q_tiles;
-    const int eff_chunks = metal_df2_attn_cow_pack2_select_chunks(args.n_reqs, n_tiles, args.n_chunks);
+    const int eff_chunks = metal_df2_attn_cow_pack2_select_chunks_groups(n_groups, n_tiles, args.n_chunks);
     if (eff_chunks < 1 || eff_chunks > int(kMaxAttnChunks)) return false;
     if (eff_chunks > 1 && !args.part) return false;
 
@@ -185,9 +240,8 @@ bool metal_df2_attn_cow_pack2_try(const Df2BatchAttnAdaptArgs& args, size_t meta
     const size_t xq_bytes = args.xq_out ? (size_t(args.n_reqs * args.n_blk) * size_t(hq)) : 0u;
     const size_t xd_bytes = args.xq_out ? (size_t(args.n_reqs * args.n_blk) * size_t(hq >> 5) * 4u) : 0u;
 
-    Df2BatchAttnAdaptArgs a = args;
-    a.n_chunks = eff_chunks;
-    if (eff_chunks == 1) a.part = nullptr;
+    pa.base.n_chunks = eff_chunks;
+    if (eff_chunks == 1) pa.base.part = nullptr;
 
     const void* ptrs[416]{};
     gpu::metal::Access modes[416]{};
@@ -200,22 +254,22 @@ bool metal_df2_attn_cow_pack2_try(const Df2BatchAttnAdaptArgs& args, size_t meta
         sizes[nres] = sz;
         ++nres;
     };
-    add_res(a.q, gpu::metal::Access::R, q_bytes);
-    add_res(a.kblk, gpu::metal::Access::R, kvblk_bytes);
-    add_res(a.vblk, gpu::metal::Access::R, kvblk_bytes);
-    add_res(a.meta, gpu::metal::Access::R, eff_meta_bytes);
+    add_res(pa.base.q, gpu::metal::Access::R, q_bytes);
+    add_res(pa.base.kblk, gpu::metal::Access::R, kvblk_bytes);
+    add_res(pa.base.vblk, gpu::metal::Access::R, kvblk_bytes);
+    add_res(pa.base.meta, gpu::metal::Access::R, eff_meta_bytes);
     if (eff_chunks > 1) {
-        add_res(a.part, gpu::metal::Access::W, part_bytes);
+        add_res(pa.base.part, gpu::metal::Access::W, part_bytes);
     } else {
-        add_res(a.ao_out, gpu::metal::Access::W, ao_bytes);
-        add_res(a.xh_out, gpu::metal::Access::W, xh_bytes);
-        add_res(a.xq_out, gpu::metal::Access::W, xq_bytes);
-        add_res(a.xd_out, gpu::metal::Access::W, xd_bytes);
+        add_res(pa.base.ao_out, gpu::metal::Access::W, ao_bytes);
+        add_res(pa.base.xh_out, gpu::metal::Access::W, xh_bytes);
+        add_res(pa.base.xq_out, gpu::metal::Access::W, xq_bytes);
+        add_res(pa.base.xd_out, gpu::metal::Access::W, xd_bytes);
     }
-    for (int r = 0; r < a.n_reqs; ++r) {
-        add_res(a.kring[r], gpu::metal::Access::R, kv_ring_bytes);
-        add_res(a.vring[r], gpu::metal::Access::R, kv_ring_bytes);
-        add_res(a.tag[r], gpu::metal::Access::R, tag_bytes);
+    for (int r = 0; r < pa.base.n_reqs; ++r) {
+        add_res(pa.base.kring[r], gpu::metal::Access::R, kv_ring_bytes);
+        add_res(pa.base.vring[r], gpu::metal::Access::R, kv_ring_bytes);
+        add_res(pa.base.tag[r], gpu::metal::Access::R, tag_bytes);
     }
     const size_t pfx_start = nres;
     auto add_pfx_dedup = [&](const void* p, size_t sz) {
@@ -225,47 +279,51 @@ bool metal_df2_attn_cow_pack2_try(const Df2BatchAttnAdaptArgs& args, size_t meta
         }
         add_res(p, gpu::metal::Access::R, sz);
     };
-    for (int g = 0; g < n_pairs; ++g) {
-        const int r0 = g * 2;
-        add_pfx_dedup(a.pfx_kring[r0], kv_ring_bytes);
-        add_pfx_dedup(a.pfx_vring[r0], kv_ring_bytes);
-        add_pfx_dedup(a.pfx_tag[r0], tag_bytes);
+    for (int g = 0; g < n_groups; ++g) {
+        const int r0 = int(pa.pair_r0[g]);
+        if (pa.base.pfx_kring[r0] != nullptr) {
+            add_pfx_dedup(pa.base.pfx_kring[r0], kv_ring_bytes);
+            add_pfx_dedup(pa.base.pfx_vring[r0], kv_ring_bytes);
+            add_pfx_dedup(pa.base.pfx_tag[r0], tag_bytes);
+        }
     }
 
     const uint64_t kv_keys =
-        uint64_t(a.window > 0 ? std::min(a.ring_slots, a.window) : a.ring_slots) + uint64_t(a.n_blk);
+        uint64_t(pa.base.window > 0 ? std::min(pa.base.ring_slots, pa.base.window) : pa.base.ring_slots) +
+        uint64_t(pa.base.n_blk);
     const uint64_t out_bytes_tot = uint64_t(ao_bytes) + uint64_t(xh_bytes) + uint64_t(xq_bytes) + uint64_t(xd_bytes);
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t kv_b = uint64_t(n_pairs) * 2ULL * kv_keys * uint64_t(a.n_kv) * 128ULL * 2ULL;
-        const uint64_t flops = 4ULL * uint64_t(a.n_reqs) * uint64_t(a.n_blk) * uint64_t(a.n_heads) * kv_keys * 128ULL;
+        const uint64_t kv_b = uint64_t(n_groups) * 2ULL * kv_keys * uint64_t(pa.base.n_kv) * 128ULL * 2ULL;
+        const uint64_t flops =
+            4ULL * uint64_t(pa.base.n_reqs) * uint64_t(pa.base.n_blk) * uint64_t(pa.base.n_heads) * kv_keys * 128ULL;
         const uint64_t w_b = (eff_chunks == 1) ? out_bytes_tot : uint64_t(part_bytes);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, uint64_t(q_bytes) + kv_b + w_b, flops});
     }
 
     if (eff_chunks == 1) {
         metal_detail::dispatch(kDf2CowPack2LibName, df2_attn_cow_pack2_source(), "df2_attn_cow_pack2_direct",
-                               a, stream, {uint32_t(n_pairs * n_tiles), 1u, 1u}, 128u,
+                               pa, stream, {uint32_t(n_groups * n_tiles), 1u, 1u}, 128u,
                                {ptrs, nres, true, nullptr, modes, sizes},
                                /*threadgroup_bytes=*/0, /*fast_math=*/false);
         return true;
     }
 
     metal_detail::dispatch(kDf2CowPack2LibName, df2_attn_cow_pack2_source(), "df2_attn_cow_pack2_chunk",
-                           a, stream, {uint32_t(n_pairs * n_tiles), uint32_t(eff_chunks), 1u}, 128u,
+                           pa, stream, {uint32_t(n_groups * n_tiles), uint32_t(eff_chunks), 1u}, 128u,
                            {ptrs, nres, true, nullptr, modes, sizes},
                            /*threadgroup_bytes=*/0, /*fast_math=*/false);
 
     Df2AttnCowPack2MergeArgs ma{};
-    ma.part = a.part;
-    ma.ao_out = a.ao_out;
-    ma.xq_out = a.xq_out;
-    ma.xd_out = a.xd_out;
-    ma.xh_out = a.xh_out;
-    ma.n_heads = a.n_heads;
-    ma.n_kv = a.n_kv;
-    ma.q_tiles = a.q_tiles;
-    ma.n_blk = a.n_blk;
-    ma.n_reqs = a.n_reqs;
+    ma.part = pa.base.part;
+    ma.ao_out = pa.base.ao_out;
+    ma.xq_out = pa.base.xq_out;
+    ma.xd_out = pa.base.xd_out;
+    ma.xh_out = pa.base.xh_out;
+    ma.n_heads = pa.base.n_heads;
+    ma.n_kv = pa.base.n_kv;
+    ma.q_tiles = pa.base.q_tiles;
+    ma.n_blk = pa.base.n_blk;
+    ma.n_reqs = pa.base.n_reqs;
     ma.n_chunks = eff_chunks;
 
     const void* mptrs[5]{};
@@ -289,7 +347,7 @@ bool metal_df2_attn_cow_pack2_try(const Df2BatchAttnAdaptArgs& args, size_t meta
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, uint64_t(part_bytes) + out_bytes_tot, 0ULL});
     }
     metal_detail::dispatch(kDf2CowPack2LibName, df2_attn_cow_pack2_source(), "df2_attn_cow_pack2_merge_f16",
-                           ma, stream, {uint32_t(n_tiles * a.n_blk * 4), uint32_t(a.n_reqs), 1u}, 128u,
+                           ma, stream, {uint32_t(n_tiles * pa.base.n_blk * 4), uint32_t(pa.base.n_reqs), 1u}, 128u,
                            {mptrs, mnres, true, nullptr, mmodes, msizes},
                            /*threadgroup_bytes=*/0, /*fast_math=*/false);
     return true;
