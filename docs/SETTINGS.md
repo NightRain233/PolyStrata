@@ -1029,7 +1029,7 @@ version made it the default.
 | `STRATA_POLY_HOST_RAM_GUARD_OPT` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_IDX_POOL_FP16` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_IDX_POOL_FP16_TC` | on / off | NVIDIA | - | - |
-| `STRATA_POLY_IN_PASS_MARK` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_IN_PASS_MARK` | on / off | NVIDIA and AMD, Mac | - | - |
 | `STRATA_POLY_LAZY_KV_COMPACT` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_METAL_AGG_BCO` | on / off | Mac | - | - |
 | `STRATA_POLY_MIRROR_LENT` | on / off | NVIDIA | - | [inkling.md](models/inkling.md) |
