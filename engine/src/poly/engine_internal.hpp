@@ -1,11 +1,11 @@
 // src/poly/engine_internal.hpp - thin internal declarations shared between engine.cpp
 // and its extracted subsystem translation units (engine_kv_cow.cpp, engine_state_io.cpp,
-// engine_dispatch_summary.cpp, engine_mirror_stage.cpp).
+// engine_dispatch_summary.cpp, engine_mirror_stage.cpp, engine_vmm.cpp, engine_moe_prefill.cpp).
 //
 // ODR policy: no mutable static globals or thread_local caches live in this header.
 // Inline definitions are restricted to pure functions, constexpr helpers, templates,
 // and header-only RAII structs; stateful or OS-specific helpers are declared here and
-// defined once in engine.cpp.
+// defined once in their owning .cpp.
 #pragma once
 
 #include "engine.hpp"
@@ -16,7 +16,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -87,6 +90,54 @@ struct MetalPendingFreeGuard {
 
 inline constexpr size_t up_to(size_t n, size_t grain) noexcept { return (n + grain - 1) / grain * grain; }
 
+// A launch's tiles are as wide as the most rows one of its matrices has, up to 128, and every matrix in it
+// computes whole tiles.  So a prompt batch's cached experts go by how many rows they have (moe_rows()): a launch
+// for the experts of up to 32 rows, one for those of up to 128, and one for the experts with more.  Narrower
+// widths saved less work than their launches cost.
+#if defined(STRATA_GPU_METAL)
+inline constexpr int kTile[] = {16, 32};
+#else
+inline constexpr int kTile[] = {32, 128};
+#endif
+inline constexpr int kClasses = (int) (sizeof(kTile) / sizeof(kTile[0])) + 1;
+inline constexpr int kMaxStagedTiles = 8;   // the most size classes STRATA_POLY_STAGED_TILES makes of the staged experts
+
+inline int tile_class(int rows) noexcept {
+    int c = 0;
+    while (c < kClasses - 1 && rows > kTile[c]) ++c;
+    return c;
+}
+
+inline constexpr uint64_t kMetalSmallRamBytes = kMetalSmallRamThresholdBytes;
+
+// Work on a thread of its own, whose exception wait() throws.  Going out of scope it waits and drops the exception.
+class Behind {
+public:
+    Behind() = default;
+    Behind(const Behind&) = delete;
+    Behind& operator=(const Behind&) = delete;
+    ~Behind() {
+        if (th_.joinable()) th_.join();
+    }
+    void go(std::function<void()> work) {
+        th_ = std::thread([this, work = std::move(work)] {
+            try {
+                work();
+            } catch (...) {
+                err_ = std::current_exception();
+            }
+        });
+    }
+    void wait() {
+        if (th_.joinable()) th_.join();
+        if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
+    }
+
+private:
+    std::thread th_;
+    std::exception_ptr err_;
+};
+
 // Experts [e0, e1) of L in the mapped file, to f(start, bytes): their gates and ups (one span where the file keeps
 // an expert's two in one tensor), and their downs.
 template <class F> inline void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
@@ -136,7 +187,21 @@ void win_prefetch_virtual_ranges(const std::vector<std::pair<const uint8_t*, siz
                                  const std::atomic<bool>* cancel = nullptr) noexcept;
 #endif
 
+#if defined(STRATA_USE_HIP)
+bool is_hip_igpu(int dev);
+#endif
+
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+uint64_t linux_hip_carveout_free_bytes(int dev);
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+bool resolve_cuda_agg_async_stage() noexcept;
+#endif
+
+// Defined once in engine_vmm.cpp:
 #ifdef STRATA_VMM_EQUAL_PIECES
+bool arena_equal_pieces();
 bool vmm_equal_pieces();
 inline constexpr size_t vmm_unit(size_t grain) noexcept { return up_to(size_t(2) << 20, grain); }
 size_t vmm_piece(size_t reserved, size_t first, size_t bytes, size_t piece, size_t unit);

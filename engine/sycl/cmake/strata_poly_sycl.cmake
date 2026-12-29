@@ -84,6 +84,7 @@ target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
             ${_poly_src}/poly/engine_kv_cow.cpp ${_poly_src}/poly/engine_state_io.cpp
             ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
+            ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
             ${_poly_src}/poly/expert_card.cpp
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
@@ -109,7 +110,7 @@ target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels st
 if(NOT TARGET strata_poly_xgrammar)
   add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
 endif()
-add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/grammar.cpp)
+add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/cli_options.cpp ${_poly_src}/poly/grammar.cpp)
 target_link_libraries(strata-poly PRIVATE strata_poly_sycl_engine strata_poly_xgrammar)
 # the engine's logits for a list of tokens, to hold against llama.cpp's, run by hand as on CUDA (cmake/strata_poly.cmake)
 add_executable(poly_logits_dump ${_poly_src}/poly/logits_dump.cpp)

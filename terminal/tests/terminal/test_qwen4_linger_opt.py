@@ -1091,11 +1091,15 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
     def test_run_qwen4_launcher_flags_are_all_parsed_by_strata_poly(self):
-        """Every engine flag the launcher passes, in every mode and RAM tier, is one strata-poly's main.cpp parses.
+        """Every engine flag the launcher passes, in every mode and RAM tier, is one strata-poly parses.
         --basinkv-pool-mib is the one exception: the launcher drops it when the engine's --help does not list it."""
         import re
-        main_cpp = (TERMINAL.parent / "engine" / "src" / "poly" / "main.cpp").read_text(encoding="utf-8")
-        parsed = set(re.findall(r'a == "(--[a-z0-9-]+)"', main_cpp))
+        poly_dir = TERMINAL.parent / "engine" / "src" / "poly"
+        cli_sources = "\n".join(
+            (poly_dir / name).read_text(encoding="utf-8")
+            for name in ("main.cpp", "cli_options.cpp")
+        )
+        parsed = set(re.findall(r'a == "(--[a-z0-9-]+)"', cli_sources))
         self.assertIn("--ple-direct", parsed)
         with tempfile.TemporaryDirectory() as td:
             model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
