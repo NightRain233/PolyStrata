@@ -1933,8 +1933,61 @@ int test_apple10_planar_n16_parity_and_icb(g::Stream s) {
         }
     }
 
+    // Minimum n_sb == 1 (ni=256, n_ff=256) edge-case parity for m==1 half-row and m>=2 K-split.
+    {
+        constexpr int kEdgeNi = 256, kEdgeNFf = 256;
+        for (const auto& fc : fmts) {
+            expect(p::metal_moe_a10_fits(fc.gu, fc.dn, kEdgeNi, kEdgeNFf, 1, kNUsed, /*planar_moe_n16=*/true),
+                   "n_sb=1 M=1 must fit");
+            expect(p::metal_moe_a10_fits(fc.gu, fc.dn, kEdgeNi, kEdgeNFf, 2, kNUsed, /*planar_moe_n16=*/true),
+                   "n_sb=1 M=2 must fit");
+            auto bank = ExpertBank::build(fc.gu, fc.dn, kEdgeNi, kEdgeNFf, 64, 8, fc.seed + 500u, /*planar_moe_n16=*/true);
+            const size_t up_off = (bank.gu_bytes + 15ULL) & ~15ULL;
+
+            const struct { const char* tag; int M; std::vector<int32_t> ids; } edge_runs[] = {
+                {"solo_m1_nsb1", 1, {1, 6, 11, 16, 21, 26, 31, 36}},
+                {"mix_m2_nsb1",  2, {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11}},
+            };
+            for (const auto& rs : edge_runs) {
+                const int rr = rs.M * kNUsed;
+                auto x_host = make_unit_rms_x(rs.M, kEdgeNi, fc.seed + uint32_t(total_checks * 19 + 7));
+                auto ref = ref_moe_f32(bank, x_host, rs.ids, kNUsed);
+
+                Buffer d_x(x_host);
+                Buffer d_ids(size_t(rr) * sizeof(int32_t));
+                d_ids.put(rs.ids.data(), size_t(rr) * sizeof(int32_t));
+                Buffer d_out(size_t(rr) * size_t(kEdgeNi) * sizeof(float));
+
+                ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kEdgeNi) * sizeof(float), s));
+                void* xh = p::metal_dense_a10_to_half(d_x.as(), kEdgeNi, rs.M, s, false);
+                p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
+                const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu, bank.table_ptr(), up_off, d_grp.ptr, xh,
+                                                             kEdgeNi, kEdgeNFf, rs.M, kNUsed, s, /*planar_moe_n16=*/true);
+                const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.dn, bank.table_ptr(), bank.down_off, d_grp.ptr,
+                                                                  d_out.as(), kEdgeNFf, kEdgeNi, rs.M, kNUsed, s,
+                                                                  /*planar_q6_n8=*/false, /*planar_moe_n16=*/true);
+                if (!ok_dn) {
+                    std::printf("FAIL moe_a10_n16 %s %s M=%d: dispatch returned false\n", fc.name, rs.tag, rs.M);
+                    ++bad;
+                    ++total_checks;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto got = d_out.read(size_t(rr) * size_t(kEdgeNi));
+                auto st = eval_l2_err(got, ref);
+                worst_rel = std::max(worst_rel, st.rel_err);
+                ++total_checks;
+                if (!st.finite || st.rel_err >= kRelTol) {
+                    std::printf("FAIL moe_a10_n16 %s %s M=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                                fc.name, rs.tag, rs.M, int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                    ++bad;
+                }
+            }
+        }
+    }
+
     if (bad == 0) {
-        std::printf("PASS Apple10 moe_a10 planar_n16 parity & ICB replay: %d/%d cases (M=1..15 + m=1,2,3,4,8,12,16), worst rel_err=%.3e\n",
+        std::printf("PASS Apple10 moe_a10 planar_n16 parity & ICB replay: %d/%d cases (M=1..15 + m=1,2,3,4,8,12,16 + n_sb=1), worst rel_err=%.3e\n",
                     total_checks, total_checks, worst_rel);
     }
     return bad;
