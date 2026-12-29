@@ -894,6 +894,12 @@ void Engine::build_mirror() {
             in.d_bytes = L.d_bytes;
             for (int e = 0; e < n_expert_; ++e)
                 if (!L.slot[(size_t) e]) in.cold_experts.push_back(e);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            if (cuda_detail::active_cuda_tier_defaults().bulk_pin_hot_rank) {
+                sort_bulk_pin_cold_experts_by_hotness(in.cold_experts, il, n_expert_, recent_, prior_, use_);
+            }
+#endif
             layer_to_input[(size_t) il] = (int) inputs.size();
             inputs.push_back(std::move(in));
         }

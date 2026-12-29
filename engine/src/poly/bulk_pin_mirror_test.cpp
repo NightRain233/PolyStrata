@@ -748,6 +748,195 @@ void test_cap_floor_and_partial_ws_reserve() {
     }
 }
 
+void test_hot_rank_cold_experts_and_plan_truncation() {
+    // 1. Precedence: recent > (prior + use) > ascending expert ID.
+    {
+        constexpr int kLayer = 1;
+        constexpr int kNExpert = 8;
+        std::vector<float> recent(2 * kNExpert, 0.0f);
+        std::vector<int64_t> prior(2 * kNExpert, 0);
+        std::vector<int64_t> use(2 * kNExpert, 0);
+        const size_t base = (size_t) kLayer * (size_t) kNExpert;
+
+        // Expert 5: highest recent (3.5), low prior+use -> #1
+        recent[base + 5] = 3.5f;
+        prior[base + 5] = 1;
+        // Expert 2: recent 2.0, prior+use = 50 -> #2
+        recent[base + 2] = 2.0f;
+        prior[base + 2] = 30;
+        use[base + 2] = 20;
+        // Expert 7: recent 2.0, prior+use = 40 -> #3
+        recent[base + 7] = 2.0f;
+        prior[base + 7] = 40;
+        // Expert 6: recent 0.0, prior+use = 100 -> #4 (beats expert 4 with 100? No, tie-break 4 < 6!)
+        prior[base + 6] = 60;
+        use[base + 6] = 40;
+        // Expert 4: recent 0.0, prior+use = 100 -> #4 before expert 6 (ascending ID tie-break)
+        prior[base + 4] = 90;
+        use[base + 4] = 10;
+        // Experts 0, 1, 3: all (0.0f, 0) -> ascending ID tie-break: 0, 1, 3
+        std::vector<int> cold = {7, 3, 6, 1, 5, 4, 0, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, kLayer, kNExpert, recent, prior, use);
+        const std::vector<int> expected = {5, 2, 7, 4, 6, 0, 1, 3};
+        expect(cold == expected, "hot_rank: recent > prior+use > ascending expert ID tie-break");
+    }
+
+    // 2. Empty / short vectors, NaN recent, overflow-saturating prior+use, and invalid layer/n_expert guards.
+    {
+        std::vector<int> cold = {9, 2, 5, 0, 7};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 16, {}, {}, {});
+        expect((cold == std::vector<int>{0, 2, 5, 7, 9}), "hot_rank: empty vectors fall back to ascending ID");
+
+        // Short vectors: only indices 0..3 present; indices >= 4 treated as (0.0f, 0).
+        std::vector<float> short_recent = {0.0f, 0.0f, 1.5f};
+        std::vector<int64_t> short_prior = {0, 0, 0, 0, 0, 50};
+        std::vector<int64_t> short_use = {};
+        cold = {9, 5, 2, 0, 7};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 16, short_recent, short_prior, short_use);
+        expect((cold == std::vector<int>{2, 5, 0, 7, 9}), "hot_rank: short vectors safely treat OOB as 0");
+
+        // Invalid il < 0 or n_expert <= 0: never indexes vectors, sorts deterministically ascending.
+        cold = {4, 1, 3, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, -1, 8, {99.f}, {99}, {99});
+        expect((cold == std::vector<int>{1, 2, 3, 4}), "hot_rank: il < 0 safely falls back to ascending ID");
+        cold = {4, 1, 3, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 0, {99.f}, {99}, {99});
+        expect((cold == std::vector<int>{1, 2, 3, 4}), "hot_rank: n_expert <= 0 safely falls back to ascending ID");
+
+        // NaN recent treated as 0.0f and int64 overflow saturates cleanly.
+        std::vector<float> nan_recent = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f};
+        std::vector<int64_t> big_prior = {std::numeric_limits<int64_t>::max() - 5, 0, 10};
+        std::vector<int64_t> big_use = {100, 0, 0};
+        cold = {2, 0, 1};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 3, nan_recent, big_prior, big_use);
+        expect((cold == std::vector<int>{1, 0, 2}), "hot_rank: NaN recent treated as 0.0f and int64 prior+use saturates");
+
+        // Single-element and empty vectors are safe no-ops.
+        std::vector<int> one = {42};
+        sort_bulk_pin_cold_experts_by_hotness(one, 0, 64, {}, {}, {});
+        expect((one == std::vector<int>{42}), "hot_rank: single element unchanged");
+        std::vector<int> none;
+        sort_bulk_pin_cold_experts_by_hotness(none, 0, 64, {}, {}, {});
+        expect(none.empty(), "hot_rank: empty cold_experts safe");
+    }
+
+    // 3. End-to-end with plan_bulk_pin_mirror cap truncation: keeps hottest cold experts, packed ascending for DMA.
+    {
+        constexpr int kNExpert = 16;
+        constexpr size_t kGuStep = 8192;
+        constexpr size_t kDBytes = 4096;   // 12 KiB/expert; 4 experts = 32 KiB [gu] + 16 KiB [d] = 48 KiB
+        std::vector<float> recent(kNExpert, 0.0f);
+        std::vector<int64_t> prior(kNExpert, 0);
+        std::vector<int64_t> use(kNExpert, 0);
+        // Make high-ID cold experts {14, 11, 9, 6} the hottest; low-ID experts {0..5} stay cold (score 0).
+        recent[14] = 5.0f;
+        prior[11] = 500;
+        prior[9] = 300;
+        use[6] = 200;
+
+        BulkPinLayerInput in{};
+        in.il = 0;
+        in.gu_step = kGuStep;
+        in.d_bytes = kDBytes;
+        for (int e = 0; e < kNExpert; ++e) in.cold_experts.push_back(e);
+        sort_bulk_pin_cold_experts_by_hotness(in.cold_experts, 0, kNExpert, recent, prior, use);
+
+        // Cap of 48 KiB fits exactly 4 experts out of 16.
+        const BulkPinPlan plan = plan_bulk_pin_mirror({in}, 48 * 1024, 4, 4096);
+        verify_plan_invariants(plan, 48 * 1024, 4, 4096, "hot_rank truncated plan invariants");
+        expect(plan.layers.size() == 1 && plan.n_cold_included == 4, "hot_rank truncated plan: 4 hottest cold experts fit");
+        const std::vector<int> exp_selected = {6, 9, 11, 14};
+        expect(plan.layers[0].experts == exp_selected,
+               "hot_rank truncated plan: retains hottest {14,11,9,6} and sorts ascending {6,9,11,14} for DMA coalescing");
+    }
+}
+
+void test_direct_bulk_swap_budget_and_unpinned_cap() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kSlotIQ3S = size_t(1310720);    // 1.25 MiB -> 36 MiB / 1.25 MiB = 28
+    constexpr size_t kSlotIQ3SAvg = size_t(1321205); // ~1.26 MiB avg (1x 1.69 MiB Q4_K + 37x 1.25 MiB IQ3_S) -> 28
+    constexpr size_t kSlotUDQ4Avg = size_t(2055209); // ~1.96 MiB avg -> 18
+    constexpr size_t kSlotUDQ4 = 2 * kMiB;           // 2.00 MiB -> 36 MiB / 2.00 MiB = 18
+
+    // OFF returns base_swaps unchanged.
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3S, false) == 17, "budget OFF: returns base_swaps");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4, false) == 17, "budget OFF UD-Q4: returns base_swaps");
+
+    // Non-positive base_swaps or avg_slot_bytes == 0 returns base_swaps unchanged.
+    expect(resolve_direct_bulk_swap_budget(0, kSlotIQ3S, true) == 0, "budget base=0: returns 0");
+    expect(resolve_direct_bulk_swap_budget(-1, kSlotIQ3S, true) == -1, "budget base=-1: returns -1");
+    expect(resolve_direct_bulk_swap_budget(17, 0, true) == 17, "budget avg_slot_bytes=0: returns base_swaps");
+
+    // Target 36 MiB draft-window byte budget using avg_slot_bytes (immune to Layer-0 Q4_K outlier).
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3S, true) == 28, "budget 1.25 MiB IQ3_S: expands 17 -> 28");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3SAvg, true) == 28, "budget 1.26 MiB IQ3_S avg: expands 17 -> 28");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4Avg, true) == 18, "budget 1.96 MiB UD-Q4 avg: expands 17 -> 18");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4, true) == 18, "budget 2.0 MiB UD-Q4: expands 17 -> 18");
+    expect(resolve_direct_bulk_swap_budget(17, 4 * kMiB, true) == 17, "budget 4.0 MiB: never shrinks below base_swaps");
+    expect(resolve_direct_bulk_swap_budget(17, 256 * 1024, true) == 28, "budget tiny slot: caps at 28");
+
+    // base_swaps > 28 preserved unchanged (e.g. high-BW PCIe or TRIM_STACK=0).
+    expect(resolve_direct_bulk_swap_budget(64, kSlotIQ3S, true) == 64, "budget base=64 > 28: preserved");
+    expect(resolve_direct_bulk_swap_budget(32, kSlotUDQ4, true) == 32, "budget base=32 > 28: preserved");
+
+    // resolve_direct_bulk_unpinned_cap: normal vs expanded budget.
+    expect(resolve_direct_bulk_unpinned_cap(17, 17) == 17, "unpinned_cap normal (17, 17) -> 17");
+    expect(resolve_direct_bulk_unpinned_cap(17, 10) == 10, "unpinned_cap below base (17, 10) -> 10");
+    expect(resolve_direct_bulk_unpinned_cap(0, 28) == 28, "unpinned_cap explicit/unset base (0, 28) -> 28");
+    expect(resolve_direct_bulk_unpinned_cap(17, 28) == 8, "unpinned_cap expanded IQ3_S (17, 28) -> 8");
+    expect(resolve_direct_bulk_unpinned_cap(17, 18) == 8, "unpinned_cap expanded UD-Q4 (17, 18) -> 8");
+    expect(resolve_direct_bulk_unpinned_cap(4, 28) == 4, "unpinned_cap small base expanded (4, 28) -> 4");
+    expect(resolve_direct_bulk_unpinned_cap(17, 0) == 0, "unpinned_cap eff=0 -> 0");
+    expect(resolve_direct_bulk_unpinned_cap(17, -1) == 0, "unpinned_cap eff<0 -> 0");
+}
+
+void test_resolve_swap_rank_thresholds() {
+    // 1. OFF or keep <= 0 / >= 1 / NaN returns exact legacy {base_swap_min, 1.0f}.
+    {
+        const SwapRankThresholds off = resolve_swap_rank_thresholds(2.0f, 0.95f, false);
+        expect(off.swap_min == 2.0f && off.once_min == 1.0f, "thresholds OFF: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds k1 = resolve_swap_rank_thresholds(2.0f, 1.0f, true);
+        expect(k1.swap_min == 2.0f && k1.once_min == 1.0f, "thresholds keep=1.0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds kgt1 = resolve_swap_rank_thresholds(2.0f, 1.05f, true);
+        expect(kgt1.swap_min == 2.0f && kgt1.once_min == 1.0f, "thresholds keep>1.0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds k0 = resolve_swap_rank_thresholds(2.0f, 0.0f, true);
+        expect(k0.swap_min == 2.0f && k0.once_min == 1.0f, "thresholds keep=0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds kneg = resolve_swap_rank_thresholds(2.0f, -0.5f, true);
+        expect(kneg.swap_min == 2.0f && kneg.once_min == 1.0f, "thresholds keep<0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds knan =
+            resolve_swap_rank_thresholds(2.0f, std::numeric_limits<float>::quiet_NaN(), true);
+        expect(knan.swap_min == 2.0f && knan.once_min == 1.0f, "thresholds keep=NaN: legacy {2.0, 1.0}");
+    }
+
+    // 2. Active on decode steps written in {3, 4, 8} with swap_half = 64.
+    for (int written : {3, 4, 8}) {
+        const float keep = std::exp2(-(float) written / 64.0f);
+        const SwapRankThresholds thr = resolve_swap_rank_thresholds(2.0f, keep, true);
+
+        // 2-use miss in a single step -> decayed score is 2.0f * keep -> MUST enter Phase 1 (cand).
+        const float two_use = 2.0f * keep;
+        expect(two_use >= thr.swap_min, "thresholds: 2*keep enters Phase 1");
+        // Even 1 ULP below 2.0f * keep survives kEps = 1 - 1e-5f rounding guard.
+        expect(std::nextafter(two_use, 0.0f) >= thr.swap_min, "thresholds: 1-ULP below 2*keep enters Phase 1");
+        // Clearly below 2*keep does not enter Phase 1.
+        expect(1.999f * keep < thr.swap_min, "thresholds: 1.999*keep stays below Phase 1");
+
+        // Cross-step 2-hit (e.g. 1.98*keep or (keep + 1.0f)*keep) -> enters Phase 2 (once).
+        expect(1.98f * keep >= thr.once_min, "thresholds: 1.98*keep enters Phase 2");
+        expect((keep + 1.0f) * keep >= thr.once_min, "thresholds: (keep+1)*keep enters Phase 2");
+        expect(std::nextafter(1.5f * keep, 0.0f) >= thr.once_min, "thresholds: 1-ULP below 1.5*keep enters Phase 2");
+        expect(1.499f * keep < thr.once_min, "thresholds: 1.499*keep stays below Phase 2");
+
+        // 1-use noise miss -> decayed score is 1.0f * keep -> MUST stay strictly below Phase 2.
+        expect(1.0f * keep < thr.once_min, "thresholds: 1*keep noise rejected from Phase 2");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -759,6 +948,9 @@ int main() {
     test_cap_and_env();
     test_plan_max_slabs_8_and_keep_prefix();
     test_cap_floor_and_partial_ws_reserve();
+    test_hot_rank_cold_experts_and_plan_truncation();
+    test_direct_bulk_swap_budget_and_unpinned_cap();
+    test_resolve_swap_rank_thresholds();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;
