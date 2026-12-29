@@ -31,6 +31,7 @@
 #include "ple_global_prefetch.hpp"
 #include "poly_env.hpp"
 #include "q4k_quant.hpp"
+#include "read_card_moe_policy.hpp"
 #include "sampler.hpp"
 #include "shared_hn_scratch.hpp"
 #include "split_ro_verify.hpp"
@@ -27057,7 +27058,21 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #else
     constexpr bool zero_copy_swap_active = false;
 #endif
-    bool whole = split_stage_whole_step_eligible(replay, card, batch_heads(), next_ != nullptr, allow_split_whole);
+    const bool whole_eligible =
+        split_stage_whole_step_eligible(replay, card, batch_heads(), next_ != nullptr, allow_split_whole);
+    if (poly::should_prearm_step_card_moe(
+            {full_graph_enabled(), card, whole_eligible, bell_, card_route_supported()})) {
+        for (int il = lo_; il < hi_; ++il) {
+            Layer& L = layers_[(size_t) il];
+            if (L.moe && L.card < 0 && !batched(L, R) &&
+                kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                kernels::native_mmvq_ids_supported((int) L.d_type)) {
+                L.card = 1;
+            }
+        }
+    }
+    bool whole = whole_eligible;
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
@@ -28708,7 +28723,20 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         }
     };
 
-    bool whole = replay && card && batch_heads() && !next_;
+    const bool whole_eligible = replay && card && batch_heads() && !next_;
+    if (poly::should_prearm_step_card_moe(
+            {full_graph_enabled(), card, whole_eligible, bell_, card_route_supported()})) {
+        for (int il = lo_; il < hi_; ++il) {
+            Layer& L = layers_[(size_t) il];
+            if (L.moe && L.card < 0 && !batched(L, R) &&
+                kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                kernels::native_mmvq_ids_supported((int) L.d_type)) {
+                L.card = 1;
+            }
+        }
+    }
+    bool whole = whole_eligible;
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
@@ -30298,9 +30326,33 @@ void Engine::layer(int il, int n) {
     if (batched(L, n)) {
         moe_rows(L, il, n);
     } else {
-        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-        moe_shared(L, il, n);
-        if (moe(L, il, n)) moe_add(n);
+#if defined(STRATA_GPU_METAL)
+        const bool read_card_moe_backend =
+            metal_detail::metal_autotune_enabled() && metal_detail::metal_tier_defaults_now().full_graph;
+#else
+        constexpr bool read_card_moe_backend = false;
+#endif
+        // read() runs with whole_rec_ == false and in_step_ == false so moe_sum_later(n) is false;
+        // guard !moe_sum_later(n) defensively so a moe_card() fallback never sees moe_shared() in sh_fo_.
+        const bool try_card =
+            L.card != 0 &&
+            poly::should_use_read_card_moe({all_cached(), bell_, opt_.dump, prefill_bias_active(n),
+                                            opt_.skip_weight, opt_.route_top, read_card_moe_backend,
+                                            n, moe_stage_min_rows()}) &&
+            !moe_sum_later(n) && card_moe(n);
+        if (try_card) {
+            moe_shared(L, il, n);
+            if (moe_card(L, il, n)) {
+                stats_.gpu_experts += n * n_used_;
+            } else {
+                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                if (moe(L, il, n)) moe_add(n);
+            }
+        } else {
+            ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            moe_shared(L, il, n);
+            if (moe(L, il, n)) moe_add(n);
+        }
     }
     layer_tail(L, il, n);
 }
@@ -30342,9 +30394,33 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
         if (batched(L, p.m)) {
             moe_rows(L, il, p.m);
         } else {
-            ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-            moe_shared(L, il, p.m);
-            if (moe(L, il, p.m)) moe_add(p.m);
+#if defined(STRATA_GPU_METAL)
+            const bool read_card_moe_backend =
+                metal_detail::metal_autotune_enabled() && metal_detail::metal_tier_defaults_now().full_graph;
+#else
+            constexpr bool read_card_moe_backend = false;
+#endif
+            // read() runs with whole_rec_ == false and in_step_ == false so moe_sum_later(p.m) is false;
+            // guard !moe_sum_later(p.m) defensively so a moe_card() fallback never sees moe_shared() in sh_fo_.
+            const bool try_card =
+                L.card != 0 &&
+                poly::should_use_read_card_moe({all_cached(), bell_, opt_.dump, prefill_bias_active(p.m),
+                                                opt_.skip_weight, opt_.route_top, read_card_moe_backend,
+                                                p.m, moe_stage_min_rows()}) &&
+                !moe_sum_later(p.m) && card_moe(p.m);
+            if (try_card) {
+                moe_shared(L, il, p.m);
+                if (moe_card(L, il, p.m)) {
+                    stats_.gpu_experts += p.m * n_used_;
+                } else {
+                    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                    if (moe(L, il, p.m)) moe_add(p.m);
+                }
+            } else {
+                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                moe_shared(L, il, p.m);
+                if (moe(L, il, p.m)) moe_add(p.m);
+            }
         }
         layer_tail(L, il, p.m);
     }
