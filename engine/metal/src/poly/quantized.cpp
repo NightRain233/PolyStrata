@@ -5190,7 +5190,8 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
     }
     if(__builtin_expect(type==14 && poly::metal_planar_pack_registry_active(),0)) {
         int64_t n_in_reg=0, n_out_reg=0;
-        if(poly::metal_planar_pack_query_entry(w,&n_in_reg,&n_out_reg)==poly::PlanarPackFormat::Q6_K_N8) {
+        const auto pfmt=poly::metal_planar_pack_query_entry(w,&n_in_reg,&n_out_reg);
+        if(pfmt==poly::PlanarPackFormat::Q6_K_N8) {
             dense_i8_x_cache().prequant_pending = false;
             if(bounds || ids || from || ld!=nr || n!=1) {
                 poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(batched/indexed/strided)",w);
@@ -5206,6 +5207,26 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             for(int64_t at=0; at<total; at+=max_chunk) {
                 const int chunk=int(std::min<int64_t>(max_chunk,total-at));
                 poly::planar_q6_n8_gemm_f16(
+                    w,static_cast<const uint16_t*>(x)+size_t(at)*size_t(nc),
+                    y+size_t(at)*size_t(nr),int(nc),int(nr),chunk,s,fm);
+            }
+            return;
+        }
+        if(pfmt==poly::PlanarPackFormat::Q6_K_N16) {
+            dense_i8_x_cache().prequant_pending = false;
+            if(bounds || ids || from || ld!=nr || n!=1) {
+                poly::metal_planar_moe_n16_abort_unsupported("Mmq::mul(batched/indexed/strided)",w);
+            }
+            if(nr<16 || (nr&15)!=0 || (n_out_reg&15)!=0) {
+                poly::metal_planar_moe_n16_abort_unsupported("Mmq::mul(unaligned row slice)",w);
+            }
+            if(!mm_rows(nc) || !poly::metal_planar_pack_a10_available()) {
+                poly::metal_planar_moe_n16_abort_unsupported("Mmq::mul(non-FP16 input or non-A10)",w);
+            }
+            const bool fm=poly::metal_fast_math_enabled();
+            for(int64_t at=0; at<total; at+=32) {
+                const int chunk=int(std::min<int64_t>(32,total-at));
+                poly::planar_q6_n16_gemm_f16(
                     w,static_cast<const uint16_t*>(x)+size_t(at)*size_t(nc),
                     y+size_t(at)*size_t(nr),int(nc),int(nr),chunk,s,fm);
             }

@@ -740,6 +740,11 @@ bool dispatch_many_cfg(int type, const void* const* ws, const void* x_h, float* 
         return false;
     }
     bool all_k8 = false;
+    if (type == 14 && metal_planar_pack_registry_active()) {
+        for (int j = 0; j < count; ++j) {
+            if (!ws[j] || metal_planar_pack_query(ws[j]) != PlanarPackFormat::None) return false;
+        }
+    }
     if (type == 8 && metal_planar_pack_registry_active()) {
         int n_k8 = 0;
         for (int j = 0; j < count; ++j) {
@@ -2030,9 +2035,21 @@ bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x
     if (type == 14 && count == 1 && ws && ws[0] && x_h && ys && ys[0] && n_outs &&
         metal_planar_pack_registry_active()) {
         int64_t n_in_reg = 0, n_out_reg = 0;
-        if (metal_planar_pack_query_entry(ws[0], &n_in_reg, &n_out_reg) == PlanarPackFormat::Q6_K_N8) {
+        const auto fmt = metal_planar_pack_query_entry(ws[0], &n_in_reg, &n_out_reg);
+        if (fmt == PlanarPackFormat::Q6_K_N8) {
             if (rows < 1 || rows > 32 || (n_outs[0] & 7) != 0 || (n_out_reg & 7) != 0) return false;
             planar_q6_n8_gemm_f16(ws[0], x_h, ys[0], ni, n_outs[0], rows, stream, metal_fast_math_enabled());
+            return true;
+        }
+        if (fmt == PlanarPackFormat::Q6_K_N16) {
+            if (rows < 1 || n_outs[0] < 16 || (n_outs[0] & 15) != 0 || (n_out_reg & 15) != 0 ||
+                ni < 256 || (ni % 256) != 0 ||
+                (reinterpret_cast<uintptr_t>(ws[0]) & 15ULL) != 0ULL ||
+                (reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL ||
+                !metal_planar_pack_a10_available()) {
+                return false;
+            }
+            planar_q6_n16_gemm_f16(ws[0], x_h, ys[0], ni, n_outs[0], rows, stream, metal_fast_math_enabled());
             return true;
         }
     }
@@ -2148,9 +2165,21 @@ bool metal_dense_a10_mul_f16_head(int type, const void* w, const void* x_h, floa
                                   int ni, int no, int rows, void* stream) {
     if (type == 14 && w && x_h && y && metal_planar_pack_registry_active()) {
         int64_t n_in_reg = 0, n_out_reg = 0;
-        if (metal_planar_pack_query_entry(w, &n_in_reg, &n_out_reg) == PlanarPackFormat::Q6_K_N8) {
+        const auto fmt = metal_planar_pack_query_entry(w, &n_in_reg, &n_out_reg);
+        if (fmt == PlanarPackFormat::Q6_K_N8) {
             if (rows < 1 || rows > 32 || (no & 7) != 0 || (n_out_reg & 7) != 0) return false;
             planar_q6_n8_gemm_f16(w, x_h, y, ni, no, rows, stream, metal_fast_math_enabled());
+            return true;
+        }
+        if (fmt == PlanarPackFormat::Q6_K_N16) {
+            if (rows < 1 || no < 16 || (no & 15) != 0 || (n_out_reg & 15) != 0 ||
+                ni < 256 || (ni % 256) != 0 ||
+                (reinterpret_cast<uintptr_t>(w) & 15ULL) != 0ULL ||
+                (reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL ||
+                !metal_planar_pack_a10_available()) {
+                return false;
+            }
+            planar_q6_n16_gemm_f16(w, x_h, y, ni, no, rows, stream, metal_fast_math_enabled());
             return true;
         }
     }

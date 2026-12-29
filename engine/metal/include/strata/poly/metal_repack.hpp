@@ -102,4 +102,21 @@ void planar_n16_ids_q8_1(int ggml_type, const void* const* table, const int32_t*
                          float* y, size_t y_stride, int count, int ni, int no,
                          void* stream, bool fast_math = false);
 
+// ---- Opt-in Apple10 Planar Q6_K_N16 TK=64 Target LM Head ----
+
+bool metal_head_q6k_n16_enabled() noexcept;
+bool metal_head_q6k_n16_flag_on() noexcept;
+void metal_head_q6k_n16_set_override(int v) noexcept;
+bool metal_head_q6k_n16_ready() noexcept;
+void planar_q6_n16_gemm_f16(const void* w_n16, const void* x_f16, float* y_f32,
+                            int ni, int no, int rows, void* stream, bool fast_math = false);
+void planar_q6_n16_gemm_f16_indexed(const void* w_n16, const int32_t* row_ids, int n_sel, int no_full,
+                                    const void* x_f16, float* y_f32,
+                                    int ni, int rows, void* stream, bool fast_math = false);
+void planar_q6_n16_gemm_f32(const void* w_n16, const float* x_f32, float* y_f32,
+                            int ni, int no, int rows, void* stream, bool fast_math = false);
+void planar_q6_n16_gemm_f32_indexed(const void* w_n16, const int32_t* row_ids, int n_sel, int no_full,
+                                    const float* x_f32, float* y_f32,
+                                    int ni, int rows, void* stream, bool fast_math = false);
+
 }  // namespace strata::poly

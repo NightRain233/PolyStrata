@@ -8115,7 +8115,7 @@ void Qwen4::on_loaded() {
         }
         if (sprof) sprof_embed_ms += sprof_ms(t_emb, std::chrono::steady_clock::now());
     }
-    const bool had_head_q6_n8 = output_planar_q6_n8_;
+    const bool had_head_q6_n8 = output_planar_q6_n8_ || output_planar_q6_n16_;
     {
         const auto t_repack = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         maybe_repack_planar_moe_n16();
@@ -8123,7 +8123,7 @@ void Qwen4::on_loaded() {
         maybe_repack_planar_q8_k8();
         if (sprof) sprof_repack_ms += sprof_ms(t_repack, std::chrono::steady_clock::now());
     }
-    const bool head_q6_n8_changed = !had_head_q6_n8 && output_planar_q6_n8_;
+    const bool head_q6_n8_changed = !had_head_q6_n8 && (output_planar_q6_n8_ || output_planar_q6_n16_);
     if (df2_ && d_tok_embd_) {
         const auto t_emb = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::string err;
@@ -25219,6 +25219,18 @@ void Qwen4::draft_step(int32_t token, int i) {
 
 #if defined(STRATA_GPU_METAL)
 void Qwen4::draft_head_indexed(int m, float* logits) {
+    if (output_planar_q6_n16_ && output_.type == 14u) {
+        for (int at = 0; at < m; at += 32) {
+            const int chunk = std::min(32, m - at);
+            poly::planar_q6_n16_gemm_f32_indexed(output_.p, mtp_dvocab_, mtp_head_rows_, output_.n_out,
+                                                 xn_ + (size_t) at * (size_t) output_.n_in,
+                                                 logits + (size_t) at * (size_t) mtp_head_rows_,
+                                                 output_.n_in, chunk, st_, poly::metal_fast_math_enabled());
+        }
+        if (output_.scale != 1.0f) axpy(logits, output_.scale, logits, m * mtp_head_rows_, false, st_);
+        finish_logits(logits, m);
+        return;
+    }
     if (output_planar_q6_n8_ && output_.type == 14u) {
         for (int at = 0; at < m; at += 32) {
             const int chunk = std::min(32, m - at);
