@@ -1,6 +1,6 @@
 // metal/src/poly/moe_a10_n16.metal - Opt-in Apple10 Metal 4 Planar N=16 ICB-Capturable Solo Routed MoE Kernels:
-//  - poly_a10_moe_gu_direct_n16_{q4_K,q5_K}: 4-SG (128 th, 8 KiB TGSM, 0 weight TGSM, 0 cross-SG K-barriers)
-//  - poly_a10_moe_dn_n16_{q5_K,q6_K}:        2-SG (64 th,  2 KiB TGSM, 0 weight TGSM, 0 K-barriers)
+//  - poly_a10_moe_gu_direct_n16_{q4_K,q5_K}: 4-SG (128 th, 8 KiB TGSM, 0 weight TGSM; m==1 4-way half-row Gate/Up)
+//  - poly_a10_moe_dn_n16_{q5_K,q6_K}:        2-SG (64 th,  2 KiB TGSM, 0 weight TGSM; m==1 0 TGSM, 0 barrier)
 // Compiled lazily into its own library ONLY when STRATA_METAL_PLANAR_MOE_N16=1 (0 compile cost when OFF).
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -60,179 +60,157 @@ static inline uint a10_q5_hbit(uint qh) {
     else                         return (qh >> uint(SUB - 4)) & 0x10101010u;
 }
 
-// ---- 1. m == 1 Register-Direct Dot Product Helper (__attribute__((noinline)) to isolate from NAX rw) ----
+// ---- 1. m == 1 Register-Direct Inline Half-Row Dot Product Helper ----
 
-#define SOLO_DOT_ACC_STEP(SB, C, W0A, W0B, W0C, W0D, W1A, W1B, W1C, W1D) \
+static inline uint2 a10_load_half_u4(device const uint4* tile, uint idx, uint side) {
+    return reinterpret_cast<device const uint2*>(tile + idx)[side];
+}
+
+#define SOLO_HALF_ACC(SB, C, WA, WB, WC, WD) \
     do { \
         const ulong _kb4 = ulong(((SB) * 256 + (C) * 64) >> 2) + ulong(_q); \
         const float4 _x0 = float4(_xr[_kb4 +  0ul]); \
         const float4 _x1 = float4(_xr[_kb4 +  4ul]); \
         const float4 _x2 = float4(_xr[_kb4 +  8ul]); \
         const float4 _x3 = float4(_xr[_kb4 + 12ul]); \
-        a0 += dot(float4(W0A), _x0) + dot(float4(W0B), _x1) + dot(float4(W0C), _x2) + dot(float4(W0D), _x3); \
-        a1 += dot(float4(W1A), _x0) + dot(float4(W1B), _x1) + dot(float4(W1C), _x2) + dot(float4(W1D), _x3); \
+        acc += dot(float4(WA), _x0) + dot(float4(WB), _x1) + dot(float4(WC), _x2) + dot(float4(WD), _x3); \
     } while (0)
 
-#define SOLO_DOT_Q4K(SB, C, QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+#define SOLO_HALF_Q4K(SB, C, QU2, DA, NMA, DB, NMB) \
     do { \
-        const half4 _w0a = fma(half4(as_type<uchar4>((QU4).x & 0x0F0F0F0Fu)),         (D0A), (NM0A)); \
-        const half4 _w0b = fma(half4(as_type<uchar4>((QU4).y & 0x0F0F0F0Fu)),         (D0A), (NM0A)); \
-        const half4 _w0c = fma(half4(as_type<uchar4>(((QU4).x >> 4u) & 0x0F0F0F0Fu)), (D0B), (NM0B)); \
-        const half4 _w0d = fma(half4(as_type<uchar4>(((QU4).y >> 4u) & 0x0F0F0F0Fu)), (D0B), (NM0B)); \
-        const half4 _w1a = fma(half4(as_type<uchar4>((QU4).z & 0x0F0F0F0Fu)),         (D1A), (NM1A)); \
-        const half4 _w1b = fma(half4(as_type<uchar4>((QU4).w & 0x0F0F0F0Fu)),         (D1A), (NM1A)); \
-        const half4 _w1c = fma(half4(as_type<uchar4>(((QU4).z >> 4u) & 0x0F0F0F0Fu)), (D1B), (NM1B)); \
-        const half4 _w1d = fma(half4(as_type<uchar4>(((QU4).w >> 4u) & 0x0F0F0F0Fu)), (D1B), (NM1B)); \
-        SOLO_DOT_ACC_STEP(SB, C, _w0a, _w0b, _w0c, _w0d, _w1a, _w1b, _w1c, _w1d); \
+        const half4 _wa = fma(half4(as_type<uchar4>((QU2).x & 0x0F0F0F0Fu)),         (DA), (NMA)); \
+        const half4 _wb = fma(half4(as_type<uchar4>((QU2).y & 0x0F0F0F0Fu)),         (DA), (NMA)); \
+        const half4 _wc = fma(half4(as_type<uchar4>(((QU2).x >> 4u) & 0x0F0F0F0Fu)), (DB), (NMB)); \
+        const half4 _wd = fma(half4(as_type<uchar4>(((QU2).y >> 4u) & 0x0F0F0F0Fu)), (DB), (NMB)); \
+        SOLO_HALF_ACC(SB, C, _wa, _wb, _wc, _wd); \
     } while (0)
 
-#define SOLO_DOT_Q5K(SB, C, QU4, QHU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+#define SOLO_HALF_Q5K(SB, C, QU2, QHU2, DA, NMA, DB, NMB) \
     do { \
-        const uint _q0a = ((QU4).x & 0x0F0F0F0Fu)         | a10_q5_hbit<2 * (C)    >((QHU4).x); \
-        const uint _q0b = ((QU4).y & 0x0F0F0F0Fu)         | a10_q5_hbit<2 * (C)    >((QHU4).y); \
-        const uint _q0c = (((QU4).x >> 4u) & 0x0F0F0F0Fu) | a10_q5_hbit<2 * (C) + 1>((QHU4).x); \
-        const uint _q0d = (((QU4).y >> 4u) & 0x0F0F0F0Fu) | a10_q5_hbit<2 * (C) + 1>((QHU4).y); \
-        const uint _q1a = ((QU4).z & 0x0F0F0F0Fu)         | a10_q5_hbit<2 * (C)    >((QHU4).z); \
-        const uint _q1b = ((QU4).w & 0x0F0F0F0Fu)         | a10_q5_hbit<2 * (C)    >((QHU4).w); \
-        const uint _q1c = (((QU4).z >> 4u) & 0x0F0F0F0Fu) | a10_q5_hbit<2 * (C) + 1>((QHU4).z); \
-        const uint _q1d = (((QU4).w >> 4u) & 0x0F0F0F0Fu) | a10_q5_hbit<2 * (C) + 1>((QHU4).w); \
-        const half4 _w0a = fma(half4(as_type<uchar4>(_q0a)), (D0A), (NM0A)); \
-        const half4 _w0b = fma(half4(as_type<uchar4>(_q0b)), (D0A), (NM0A)); \
-        const half4 _w0c = fma(half4(as_type<uchar4>(_q0c)), (D0B), (NM0B)); \
-        const half4 _w0d = fma(half4(as_type<uchar4>(_q0d)), (D0B), (NM0B)); \
-        const half4 _w1a = fma(half4(as_type<uchar4>(_q1a)), (D1A), (NM1A)); \
-        const half4 _w1b = fma(half4(as_type<uchar4>(_q1b)), (D1A), (NM1A)); \
-        const half4 _w1c = fma(half4(as_type<uchar4>(_q1c)), (D1B), (NM1B)); \
-        const half4 _w1d = fma(half4(as_type<uchar4>(_q1d)), (D1B), (NM1B)); \
-        SOLO_DOT_ACC_STEP(SB, C, _w0a, _w0b, _w0c, _w0d, _w1a, _w1b, _w1c, _w1d); \
+        const uint _qa = ((QU2).x & 0x0F0F0F0Fu)         | a10_q5_hbit<2 * (C)    >((QHU2).x); \
+        const uint _qb = ((QU2).y & 0x0F0F0F0Fu)         | a10_q5_hbit<2 * (C)    >((QHU2).y); \
+        const uint _qc = (((QU2).x >> 4u) & 0x0F0F0F0Fu) | a10_q5_hbit<2 * (C) + 1>((QHU2).x); \
+        const uint _qd = (((QU2).y >> 4u) & 0x0F0F0F0Fu) | a10_q5_hbit<2 * (C) + 1>((QHU2).y); \
+        const half4 _wa = fma(half4(as_type<uchar4>(_qa)), (DA), (NMA)); \
+        const half4 _wb = fma(half4(as_type<uchar4>(_qb)), (DA), (NMA)); \
+        const half4 _wc = fma(half4(as_type<uchar4>(_qc)), (DB), (NMB)); \
+        const half4 _wd = fma(half4(as_type<uchar4>(_qd)), (DB), (NMB)); \
+        SOLO_HALF_ACC(SB, C, _wa, _wb, _wc, _wd); \
     } while (0)
 
-#define SOLO_DOT_Q6K(SB, C, HI, QLU4, QHU4, SC0_W, SC1_W, D0_H, D1_H) \
+#define SOLO_HALF_Q6K(SB, C, HI, QLU2, QHU2, SC_W, D_H) \
     do { \
-        const half4 _ds0 = half4(as_type<char4>(SC0_W)) * (D0_H); \
-        const half4 _ds1 = half4(as_type<char4>(SC1_W)) * (D1_H); \
-        const half4 _b0  = -32.0h * _ds0; \
-        const half4 _b1  = -32.0h * _ds1; \
-        uint _q0a, _q0b, _q0c, _q0d, _q1a, _q1b, _q1c, _q1d; \
+        const half4 _ds = half4(as_type<char4>(SC_W)) * (D_H); \
+        const half4 _b  = -32.0h * _ds; \
+        uint _qa, _qb, _qc, _qd; \
         if constexpr ((HI) == 0) { \
-            _q0a = ((QLU4).x & 0x0F0F0F0Fu)         | (((QHU4).x << 4u) & 0x30303030u); \
-            _q0b = ((QLU4).y & 0x0F0F0F0Fu)         | (((QHU4).y << 4u) & 0x30303030u); \
-            _q0c = (((QLU4).x >> 4u) & 0x0F0F0F0Fu) | (((QHU4).x << 2u) & 0x30303030u); \
-            _q0d = (((QLU4).y >> 4u) & 0x0F0F0F0Fu) | (((QHU4).y << 2u) & 0x30303030u); \
-            _q1a = ((QLU4).z & 0x0F0F0F0Fu)         | (((QHU4).z << 4u) & 0x30303030u); \
-            _q1b = ((QLU4).w & 0x0F0F0F0Fu)         | (((QHU4).w << 4u) & 0x30303030u); \
-            _q1c = (((QLU4).z >> 4u) & 0x0F0F0F0Fu) | (((QHU4).z << 2u) & 0x30303030u); \
-            _q1d = (((QLU4).w >> 4u) & 0x0F0F0F0Fu) | (((QHU4).w << 2u) & 0x30303030u); \
+            _qa = ((QLU2).x & 0x0F0F0F0Fu)         | (((QHU2).x << 4u) & 0x30303030u); \
+            _qb = ((QLU2).y & 0x0F0F0F0Fu)         | (((QHU2).y << 4u) & 0x30303030u); \
+            _qc = (((QLU2).x >> 4u) & 0x0F0F0F0Fu) | (((QHU2).x << 2u) & 0x30303030u); \
+            _qd = (((QLU2).y >> 4u) & 0x0F0F0F0Fu) | (((QHU2).y << 2u) & 0x30303030u); \
         } else { \
-            _q0a = ((QLU4).x & 0x0F0F0F0Fu)         | ((QHU4).x         & 0x30303030u); \
-            _q0b = ((QLU4).y & 0x0F0F0F0Fu)         | ((QHU4).y         & 0x30303030u); \
-            _q0c = (((QLU4).x >> 4u) & 0x0F0F0F0Fu) | (((QHU4).x >> 2u) & 0x30303030u); \
-            _q0d = (((QLU4).y >> 4u) & 0x0F0F0F0Fu) | (((QHU4).y >> 2u) & 0x30303030u); \
-            _q1a = ((QLU4).z & 0x0F0F0F0Fu)         | ((QHU4).z         & 0x30303030u); \
-            _q1b = ((QLU4).w & 0x0F0F0F0Fu)         | ((QHU4).w         & 0x30303030u); \
-            _q1c = (((QLU4).z >> 4u) & 0x0F0F0F0Fu) | (((QHU4).z >> 2u) & 0x30303030u); \
-            _q1d = (((QLU4).w >> 4u) & 0x0F0F0F0Fu) | (((QHU4).w >> 2u) & 0x30303030u); \
+            _qa = ((QLU2).x & 0x0F0F0F0Fu)         | ((QHU2).x         & 0x30303030u); \
+            _qb = ((QLU2).y & 0x0F0F0F0Fu)         | ((QHU2).y         & 0x30303030u); \
+            _qc = (((QLU2).x >> 4u) & 0x0F0F0F0Fu) | (((QHU2).x >> 2u) & 0x30303030u); \
+            _qd = (((QLU2).y >> 4u) & 0x0F0F0F0Fu) | (((QHU2).y >> 2u) & 0x30303030u); \
         } \
-        const half4 _w0a = fma(half4(as_type<uchar4>(_q0a)), _ds0.x, _b0.x); \
-        const half4 _w0b = fma(half4(as_type<uchar4>(_q0b)), _ds0.y, _b0.y); \
-        const half4 _w0c = fma(half4(as_type<uchar4>(_q0c)), _ds0.z, _b0.z); \
-        const half4 _w0d = fma(half4(as_type<uchar4>(_q0d)), _ds0.w, _b0.w); \
-        const half4 _w1a = fma(half4(as_type<uchar4>(_q1a)), _ds1.x, _b1.x); \
-        const half4 _w1b = fma(half4(as_type<uchar4>(_q1b)), _ds1.y, _b1.y); \
-        const half4 _w1c = fma(half4(as_type<uchar4>(_q1c)), _ds1.z, _b1.z); \
-        const half4 _w1d = fma(half4(as_type<uchar4>(_q1d)), _ds1.w, _b1.w); \
-        SOLO_DOT_ACC_STEP(SB, C, _w0a, _w0b, _w0c, _w0d, _w1a, _w1b, _w1c, _w1d); \
+        const half4 _wa = fma(half4(as_type<uchar4>(_qa)), _ds.x, _b.x); \
+        const half4 _wb = fma(half4(as_type<uchar4>(_qb)), _ds.y, _b.y); \
+        const half4 _wc = fma(half4(as_type<uchar4>(_qc)), _ds.z, _b.z); \
+        const half4 _wd = fma(half4(as_type<uchar4>(_qd)), _ds.w, _b.w); \
+        SOLO_HALF_ACC(SB, C, _wa, _wb, _wc, _wd); \
     } while (0)
 
 template <int FMT>
-static __attribute__((noinline)) void moe_a10_n16_m1_dot(device const uchar* w_base, int tile_g,
-                                                         int n_sb, int sb0, int sb1,
-                                                         device const half* x_row, ushort lane,
-                                                         thread float& out0, thread float& out1) {
+static inline float moe_a10_n16_m1_half_dot(device const uchar* w_base, int tile_g,
+                                            int n_sb, int sb0, int sb1,
+                                            device const half* x_row, ushort lane, uint side) {
     constexpr ulong TILE_U4 = (FMT == A10_FMT_Q4_K_N16) ? 144ul : ((FMT == A10_FMT_Q5_K_N16) ? 176ul : 210ul);
     device const uint4* tile = reinterpret_cast<device const uint4*>(w_base)
                              + (ulong(tile_g) * ulong(n_sb) + ulong(sb0)) * TILE_U4;
     const uint _slot = uint(lane);
     const uint _q    = _slot >> 3u;
     const uint _np   = _slot & 7u;
+    const uint _hidx = side * 8u + _np;
     device const half4* _xr = reinterpret_cast<device const half4*>(x_row);
-    float a0 = 0.0f;
-    float a1 = 0.0f;
+    float acc = 0.0f;
 
     if (sb0 < sb1) {
         if constexpr (FMT == A10_FMT_Q4_K_N16) {
-            uint4 h0 = tile[_np], h1 = tile[_np + 8u];
-            uint4 q_cur = tile[16u + _slot];
+            uint4 h = tile[_hidx];
+            uint2 q_cur = a10_load_half_u4(tile, 16u + _slot, side);
             for (int sb = sb0; sb < sb1; ++sb) {
-                half4 d0l, d0h, m0l, m0h, d1l, d1h, m1l, m1h;
-                a10_unpack_k45_scales_u4(h0, d0l, d0h, m0l, m0h);
-                a10_unpack_k45_scales_u4(h1, d1l, d1h, m1l, m1h);
-                uint4 q_nxt = tile[48u + _slot];
-                SOLO_DOT_Q4K(sb, 0, q_cur, d0l.x, m0l.x, d0l.y, m0l.y, d1l.x, m1l.x, d1l.y, m1l.y);
-                q_cur = tile[80u + _slot];
-                SOLO_DOT_Q4K(sb, 1, q_nxt, d0l.z, m0l.z, d0l.w, m0l.w, d1l.z, m1l.z, d1l.w, m1l.w);
-                q_nxt = tile[112u + _slot];
-                SOLO_DOT_Q4K(sb, 2, q_cur, d0h.x, m0h.x, d0h.y, m0h.y, d1h.x, m1h.x, d1h.y, m1h.y);
+                half4 dl, dh, ml, mh;
+                a10_unpack_k45_scales_u4(h, dl, dh, ml, mh);
+                uint2 q_nxt = a10_load_half_u4(tile, 48u + _slot, side);
+                SOLO_HALF_Q4K(sb, 0, q_cur, dl.x, ml.x, dl.y, ml.y);
+                q_cur = a10_load_half_u4(tile, 80u + _slot, side);
+                SOLO_HALF_Q4K(sb, 1, q_nxt, dl.z, ml.z, dl.w, ml.w);
+                q_nxt = a10_load_half_u4(tile, 112u + _slot, side);
+                SOLO_HALF_Q4K(sb, 2, q_cur, dh.x, mh.x, dh.y, mh.y);
                 tile += 144ul;
-                if (sb + 1 < sb1) { h0 = tile[_np]; h1 = tile[_np + 8u]; q_cur = tile[16u + _slot]; }
-                SOLO_DOT_Q4K(sb, 3, q_nxt, d0h.z, m0h.z, d0h.w, m0h.w, d1h.z, m1h.z, d1h.w, m1h.w);
+                if (sb + 1 < sb1) { h = tile[_hidx]; q_cur = a10_load_half_u4(tile, 16u + _slot, side); }
+                SOLO_HALF_Q4K(sb, 3, q_nxt, dh.z, mh.z, dh.w, mh.w);
             }
         } else if constexpr (FMT == A10_FMT_Q5_K_N16) {
-            uint4 h0 = tile[_np], h1 = tile[_np + 8u];
-            uint4 qh_cur = tile[16u + _slot];
-            uint4 q_cur  = tile[48u + _slot];
+            uint4 h = tile[_hidx];
+            uint2 qh_cur = a10_load_half_u4(tile, 16u + _slot, side);
+            uint2 q_cur  = a10_load_half_u4(tile, 48u + _slot, side);
             for (int sb = sb0; sb < sb1; ++sb) {
-                half4 d0l, d0h, m0l, m0h, d1l, d1h, m1l, m1h;
-                a10_unpack_k45_scales_u4(h0, d0l, d0h, m0l, m0h);
-                a10_unpack_k45_scales_u4(h1, d1l, d1h, m1l, m1h);
-                const uint4 qh = qh_cur;
-                uint4 q_nxt = tile[80u + _slot];
-                SOLO_DOT_Q5K(sb, 0, q_cur, qh, d0l.x, m0l.x, d0l.y, m0l.y, d1l.x, m1l.x, d1l.y, m1l.y);
-                q_cur = tile[112u + _slot];
-                SOLO_DOT_Q5K(sb, 1, q_nxt, qh, d0l.z, m0l.z, d0l.w, m0l.w, d1l.z, m1l.z, d1l.w, m1l.w);
-                q_nxt = tile[144u + _slot];
-                SOLO_DOT_Q5K(sb, 2, q_cur, qh, d0h.x, m0h.x, d0h.y, m0h.y, d1h.x, m1h.x, d1h.y, m1h.y);
+                half4 dl, dh, ml, mh;
+                a10_unpack_k45_scales_u4(h, dl, dh, ml, mh);
+                const uint2 qh = qh_cur;
+                uint2 q_nxt = a10_load_half_u4(tile, 80u + _slot, side);
+                SOLO_HALF_Q5K(sb, 0, q_cur, qh, dl.x, ml.x, dl.y, ml.y);
+                q_cur = a10_load_half_u4(tile, 112u + _slot, side);
+                SOLO_HALF_Q5K(sb, 1, q_nxt, qh, dl.z, ml.z, dl.w, ml.w);
+                q_nxt = a10_load_half_u4(tile, 144u + _slot, side);
+                SOLO_HALF_Q5K(sb, 2, q_cur, qh, dh.x, mh.x, dh.y, mh.y);
                 tile += 176ul;
                 if (sb + 1 < sb1) {
-                    h0 = tile[_np]; h1 = tile[_np + 8u];
-                    qh_cur = tile[16u + _slot]; q_cur = tile[48u + _slot];
+                    h = tile[_hidx];
+                    qh_cur = a10_load_half_u4(tile, 16u + _slot, side);
+                    q_cur  = a10_load_half_u4(tile, 48u + _slot, side);
                 }
-                SOLO_DOT_Q5K(sb, 3, q_nxt, qh, d0h.z, m0h.z, d0h.w, m0h.w, d1h.z, m1h.z, d1h.w, m1h.w);
+                SOLO_HALF_Q5K(sb, 3, q_nxt, qh, dh.z, mh.z, dh.w, mh.w);
             }
         } else {
-            uint4 sc0 = tile[_np], sc1 = tile[_np + 8u];
-            half2 dp  = reinterpret_cast<device const half2*>(tile + 16u)[_np];
-            uint4 qh_cur = tile[18u + _slot];
-            uint4 ql_cur = tile[82u + _slot];
+            uint4 sc = tile[_hidx];
+            half2 dp = reinterpret_cast<device const half2*>(tile + 16u)[_np];
+            uint2 qh_cur = a10_load_half_u4(tile, 18u + _slot, side);
+            uint2 ql_cur = a10_load_half_u4(tile, 82u + _slot, side);
             for (int sb = sb0; sb < sb1; ++sb) {
-                const uint4 sc0_c = sc0, sc1_c = sc1;
-                const half2 dp_c  = dp;
-                const uint4 qh0   = qh_cur;
-                uint4 ql_nxt = tile[114u + _slot];
-                uint4 qh1    = tile[50u + _slot];
-                SOLO_DOT_Q6K(sb, 0, 0, ql_cur, qh0, sc0_c.x, sc1_c.x, dp_c.x, dp_c.y);
-                ql_cur = tile[146u + _slot];
-                SOLO_DOT_Q6K(sb, 1, 1, ql_nxt, qh0, sc0_c.y, sc1_c.y, dp_c.x, dp_c.y);
-                ql_nxt = tile[178u + _slot];
-                SOLO_DOT_Q6K(sb, 2, 0, ql_cur, qh1, sc0_c.z, sc1_c.z, dp_c.x, dp_c.y);
+                const uint4 sc_c = sc;
+                const half  d_c  = (side == 0u) ? dp.x : dp.y;
+                const uint2 qh0  = qh_cur;
+                uint2 ql_nxt = a10_load_half_u4(tile, 114u + _slot, side);
+                uint2 qh1    = a10_load_half_u4(tile, 50u + _slot, side);
+                SOLO_HALF_Q6K(sb, 0, 0, ql_cur, qh0, sc_c.x, d_c);
+                ql_cur = a10_load_half_u4(tile, 146u + _slot, side);
+                SOLO_HALF_Q6K(sb, 1, 1, ql_nxt, qh0, sc_c.y, d_c);
+                ql_nxt = a10_load_half_u4(tile, 178u + _slot, side);
+                SOLO_HALF_Q6K(sb, 2, 0, ql_cur, qh1, sc_c.z, d_c);
                 tile += 210ul;
                 if (sb + 1 < sb1) {
-                    sc0 = tile[_np]; sc1 = tile[_np + 8u];
-                    dp  = reinterpret_cast<device const half2*>(tile + 16u)[_np];
-                    qh_cur = tile[18u + _slot]; ql_cur = tile[82u + _slot];
+                    sc = tile[_hidx];
+                    dp = reinterpret_cast<device const half2*>(tile + 16u)[_np];
+                    qh_cur = a10_load_half_u4(tile, 18u + _slot, side);
+                    ql_cur = a10_load_half_u4(tile, 82u + _slot, side);
                 }
-                SOLO_DOT_Q6K(sb, 3, 1, ql_nxt, qh1, sc0_c.w, sc1_c.w, dp_c.x, dp_c.y);
+                SOLO_HALF_Q6K(sb, 3, 1, ql_nxt, qh1, sc_c.w, d_c);
             }
         }
     }
 
-    a0 += simd_shuffle_xor(a0, 8u);
-    a0 += simd_shuffle_xor(a0, 16u);
-    a1 += simd_shuffle_xor(a1, 8u);
-    a1 += simd_shuffle_xor(a1, 16u);
-    out0 = a0;
-    out1 = a1;
+    acc += simd_shuffle_xor(acc, 8u);
+    acc += simd_shuffle_xor(acc, 16u);
+    return acc;
 }
+
+#undef SOLO_HALF_Q6K
+#undef SOLO_HALF_Q5K
+#undef SOLO_HALF_Q4K
+#undef SOLO_HALF_ACC
 
 // ---- 2. m >= 2 Register-Direct rw NAX matmul2d<16, 16, 64> Helpers ----
 
@@ -592,7 +570,7 @@ static __attribute__((noinline)) void moe_a10_dn_n16_m2_body(device const uchar*
 
 // ---- 3. ICB-Capturable Solo Routed MoE Kernels ----
 
-// 4 SGs (128 th/TG), 16 outputs/TG: SG0/SG1 = Gate K-split, SG2/SG3 = Up K-split.
+// 4 SGs (128 th/TG), 16 outputs/TG: m==1 4-way half-row Gate/Up split (full K); m>=2 SG0/SG1 Gate K-split, SG2/SG3 Up K-split.
 template <int FMT>
 kernel void poly_a10_moe_gu_direct_n16_t(constant MoeA10Args& a [[buffer(0)]],
                                          uint2 tg [[threadgroup_position_in_grid]],
@@ -626,17 +604,20 @@ kernel void poly_a10_moe_gu_direct_n16_t(constant MoeA10Args& a [[buffer(0)]],
 
     if (m == 1) {
         device const half* x_row = x_base + ulong(grp->member[s0] / a.n_used) * ulong(a.ni);
-        float a0 = 0.0f, a1 = 0.0f;
-        moe_a10_n16_m1_dot<FMT>(w_src, tile_g, n_sb, sb0, sb1, x_row, lane, a0, a1);
+        const uint side = uint(sg >> 1u);
+        const bool m1_up = ((sg & 1u) != 0u);
+        device const uchar* m1_w = slot_base + (m1_up ? a.up_off : a.w_off);
+        const float val = moe_a10_n16_m1_half_dot<FMT>(m1_w, tile_g, n_sb, 0, n_sb, x_row, lane, side);
         threadgroup float* s_m1 = reinterpret_cast<threadgroup float*>(sg_buf[0]);
         if (lane < 8u) {
-            s_m1[uint(sg) * 16u + uint(lane)]      = a0;
-            s_m1[uint(sg) * 16u + uint(lane) + 8u] = a1;
+            s_m1[uint(sg) * 8u + uint(lane)] = val;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 16u) {
-            const float g_v = s_m1[tid] + s_m1[16u + tid];
-            const float u_v = s_m1[32u + tid] + s_m1[48u + tid];
+            const uint sd = tid >> 3u;
+            const uint ln = tid & 7u;
+            const float g_v = s_m1[(sd * 2u) * 8u + ln];
+            const float u_v = s_m1[(sd * 2u + 1u) * 8u + ln];
             h_ptr[ulong(n0) + ulong(tid)] = a10_hsat(a10_swiglu_solo(g_v, u_v));
         }
         return;
@@ -670,7 +651,7 @@ kernel void poly_a10_moe_gu_direct_n16_t(constant MoeA10Args& a [[buffer(0)]],
     }
 }
 
-// 2 SGs (64 th/TG), 16 outputs/TG: 2-way K-split, 0 weight TGSM, 0 activation TGSM.
+// 2 SGs (64 th/TG), 16 outputs/TG: m==1 2-way half-row split (full K, 0 TGSM, 0 barrier); m>=2 2-way K-split.
 template <int FMT>
 kernel void poly_a10_moe_dn_n16_t(constant MoeA10Args& a [[buffer(0)]],
                                   uint2 tg [[threadgroup_position_in_grid]],
@@ -700,16 +681,11 @@ kernel void poly_a10_moe_dn_n16_t(constant MoeA10Args& a [[buffer(0)]],
     alignas(16) threadgroup float red[2][256];  // 2 KiB
 
     if (m == 1) {
-        float a0 = 0.0f, a1 = 0.0f;
-        moe_a10_n16_m1_dot<FMT>(w_base, tile_g, n_sb, sb0, sb1, h_ptr, lane, a0, a1);
+        const uint side = uint(sg);
+        const float val = moe_a10_n16_m1_half_dot<FMT>(w_base, tile_g, n_sb, 0, n_sb, h_ptr, lane, side);
         if (lane < 8u) {
-            red[sg][uint(lane)]      = a0;
-            red[sg][uint(lane) + 8u] = a1;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 16u) {
             const int slot = grp->member[s0];
-            d_out[ulong(slot) * ulong(a.no) + ulong(n0) + ulong(tid)] = red[0][tid] + red[1][tid];
+            d_out[ulong(slot) * ulong(a.no) + ulong(n0) + ulong(side * 8u + uint(lane))] = val;
         }
         return;
     }
