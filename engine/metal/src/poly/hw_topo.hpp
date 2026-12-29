@@ -435,6 +435,7 @@ struct MetalTierDefaults {
     bool bco_no_split_mark = false;       // STRATA_POLY_BCO_NO_SPLIT_MARK
     bool gr_a10_down_inj_simt_k8_cap8 = false; // cap gr_a10_down_inj_simt_k8 to rows <= 8 on apple10-64g+
     bool serve_warmup_spec = false;       // extended serve warmup (draft + window 4/8) on apple10-64g+
+    bool planar_moe_n16 = false;          // STRATA_METAL_PLANAR_MOE_N16 (apple10-64g+ only)
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
     bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM

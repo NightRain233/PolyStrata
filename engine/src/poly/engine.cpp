@@ -3324,7 +3324,7 @@ size_t Engine::metal_flat_prefill_reclaimable_headroom_bytes() {
     const size_t ext = metal_external_reserve_bytes();
     bool has_planar_q6_n8 = false;
     for (const Layer& L : layers_) {
-        if (L.planar_q6_n8 || (aimd_on && L.planar_moe_n16)) {
+        if (L.planar_q6_n8 || L.planar_moe_n16) {
             has_planar_q6_n8 = true;
             break;
         }

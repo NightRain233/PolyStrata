@@ -546,6 +546,7 @@ void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) 
     d.grow_fast_load = true;
     d.bco_no_split_mark = true;
     d.gr_a10_down_inj_simt_k8_cap8 = true;
+    d.planar_moe_n16 = true;
     apply_metal3_compute_opt(d);
 }
 

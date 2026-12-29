@@ -887,7 +887,22 @@ bool metal_planar_moe_n16_flag_on() noexcept {
     const int ov = g_override_planar_moe_n16.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    if (!metal_detail::metal_tier_defaults_now().planar_moe_n16) return false;
+    if (const char* q6k_raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q6K")) {
+        if ((q6k_raw[0] == 'm' || q6k_raw[0] == 'M') &&
+            (q6k_raw[1] == 'o' || q6k_raw[1] == 'O') &&
+            (q6k_raw[2] == 'e' || q6k_raw[2] == 'E') &&
+            q6k_raw[3] == '\0') {
+            return false;
+        }
+    }
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    try {
+        return metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp;
+    } catch (...) {
+        return false;
+    }
 }
 
 void metal_planar_moe_n16_set_override(int v) noexcept {

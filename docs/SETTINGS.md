@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (594)
+## Switches you can turn on (593)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -252,7 +252,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN_K` | number | Mac | - |
 | `STRATA_METAL_PARALLEL_WAVES` | on / off | Mac | - |
-| `STRATA_METAL_PLANAR_MOE_N16` | on / off | Mac | - |
 | `STRATA_METAL_POLY_GDN_TB` | number | Mac | - |
 | `STRATA_METAL_PREFILL_A10_DENSE` | text | Mac | - |
 | `STRATA_METAL_PREFILL_A10_GDN` | text | Mac | - |
@@ -612,7 +611,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (547)
+## Switches that go back to earlier behaviour (548)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -807,6 +806,7 @@ version made it the default.
 | `STRATA_METAL_PACK_HEAD_COW_PAR` | on / off | Mac | - | - |
 | `STRATA_METAL_PACK_HEAD_NVFP4` | on / off | Mac | - | - |
 | `STRATA_METAL_PARTIAL_AUTO_WINDOW` | text | Mac | - | - |
+| `STRATA_METAL_PLANAR_MOE_N16` | on / off | Mac | - | - |
 | `STRATA_METAL_PLANAR_Q6K` | on / off | Mac | - | - |
 | `STRATA_METAL_PLANAR_Q6K_TM32_FT1` | on / off | Mac | - | - |
 | `STRATA_METAL_PLANAR_Q8_K8` | on / off | Mac | - | - |

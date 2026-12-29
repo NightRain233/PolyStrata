@@ -901,12 +901,96 @@ int test_policy_and_zero_vram(g::Stream s) {
     expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == (has_m4 ? 20u : 0u),
            "K256 warm(mode=4, override=0) must compile +0 K256 pipelines");
 
-    // 10. Opt-in STRATA_METAL_PLANAR_MOE_N16=1: strictly Default-OFF unless env/override=1,
+    // 10. Graduated STRATA_METAL_PLANAR_MOE_N16: Default-ON strictly on verified apple10-64g+
+    //     under autotune + Metal4Mpp + !FORCE_M3; OFF on all other tiers and autotune=0;
     //     0 N16 pipelines warmed when OFF, mutually exclusive with planar_q6_n8, mode=1 fail-closed.
     {
-        if (md::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16") <= 0) {
+        const int env_n16 = md::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16");
+        if (env_n16 <= 0) {
             expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == 0,
-                   "PLANAR_MOE_N16 OFF must compile 0 N16 pipelines during earlier warm calls");
+                   "PLANAR_MOE_N16 OFF on non-Apple10 must compile 0 N16 pipelines during earlier warm calls");
+        }
+        if (env_n16 < 0) {
+            auto make_n16_topo = [](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+                md::MetalHwTopo t{};
+                t.is_apple10 = a10;
+                t.is_apple11 = a11;
+                t.gpu_gen = gen;
+                t.gpu_cores = cores;
+                t.host_ram_bytes = ram_gib << 30;
+                return t;
+            };
+            const auto pro_64g    = make_n16_topo(true,  false, 17, 20,  64);
+            const auto ultra_256g = make_n16_topo(true,  false, 17, 64, 256);
+            const auto max_128g   = make_n16_topo(true,  false, 17, 40, 128);
+            const auto m5_16g     = make_n16_topo(true,  false, 17,  8,  16);
+            const auto m4_16g     = make_n16_topo(false, false, 16, 10,  16);
+            const auto a11_256g   = make_n16_topo(true,  true,  18, 64, 256);
+
+            struct Q6kEnvGuard {
+                bool had = false;
+                std::string saved;
+                Q6kEnvGuard() {
+                    if (const char* v = std::getenv("STRATA_METAL_PLANAR_Q6K")) {
+                        had = true;
+                        saved = v;
+                    }
+                    unsetenv("STRATA_METAL_PLANAR_Q6K");
+                }
+                ~Q6kEnvGuard() {
+                    if (had) setenv("STRATA_METAL_PLANAR_Q6K", saved.c_str(), 1);
+                    else unsetenv("STRATA_METAL_PLANAR_Q6K");
+                }
+            } q6k_guard;
+
+            p::metal_planar_moe_n16_set_override(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+            md::set_hw_topo_override_for_test(&pro_64g);
+            md::set_metal_autotune_override_for_test(1);
+            expect(p::metal_planar_moe_n16_flag_on() == has_m4,
+                   "apple10-64g+ autotune=1 must enable PLANAR_MOE_N16 flag iff Metal 4 MPP available");
+            expect(p::metal_planar_moe_n16_enabled() == has_m4,
+                   "apple10-64g+ autotune=1 must enable PLANAR_MOE_N16 iff Metal 4 MPP available");
+
+            setenv("STRATA_METAL_PLANAR_Q6K", "moe", 1);
+            expect(!p::metal_planar_moe_n16_flag_on(),
+                   "apple10-64g+ explicit STRATA_METAL_PLANAR_Q6K=moe must yield implicit PLANAR_MOE_N16 default");
+            expect(!p::metal_planar_moe_n16_enabled(),
+                   "apple10-64g+ explicit STRATA_METAL_PLANAR_Q6K=moe must disable implicit PLANAR_MOE_N16");
+            unsetenv("STRATA_METAL_PLANAR_Q6K");
+
+            md::set_metal_force_m3_override_for_test(1);
+            expect(!p::metal_planar_moe_n16_flag_on(),
+                   "apple10-64g+ FORCE_M3=1 must disable PLANAR_MOE_N16 flag");
+            expect(!p::metal_planar_moe_n16_enabled(),
+                   "apple10-64g+ FORCE_M3=1 must disable PLANAR_MOE_N16");
+            md::set_metal_force_m3_override_for_test(-1);
+
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::metal_planar_moe_n16_flag_on(),
+                   "apple10-64g+ autotune=0 must roll PLANAR_MOE_N16 flag back to OFF");
+            expect(!p::metal_planar_moe_n16_enabled(),
+                   "apple10-64g+ autotune=0 must disable PLANAR_MOE_N16");
+            const size_t n16_before_rb = md::moe_mpp_a10_warmed_n16_pipelines_for_test();
+            p::metal_moe_mpp_a10_set_override(4);
+            p::warm_moe_mpp_a10_pipelines();
+            expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_rb,
+                   "apple10-64g+ autotune=0 warm must compile +0 N16 pipelines");
+
+            md::set_metal_autotune_override_for_test(1);
+            for (const auto& t : {ultra_256g, max_128g, m5_16g, m4_16g, a11_256g}) {
+                md::set_hw_topo_override_for_test(&t);
+                expect(!p::metal_planar_moe_n16_flag_on(), "non-apple10-64g+ tier must keep PLANAR_MOE_N16 flag OFF");
+                expect(!p::metal_planar_moe_n16_enabled(), "non-apple10-64g+ tier must keep PLANAR_MOE_N16 disabled");
+            }
+            md::set_hw_topo_override_for_test(&ultra_256g);
+            p::warm_moe_mpp_a10_pipelines();
+            expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_rb,
+                   "non-apple10-64g+ (Ultra) warm must compile +0 N16 pipelines");
+
+            md::set_metal_force_m3_override_for_test(-1);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_hw_topo_override_for_test(&non_a10);
         }
         p::metal_planar_moe_n16_set_override(0);
         const size_t n16_before_off = md::moe_mpp_a10_warmed_n16_pipelines_for_test();

@@ -2063,13 +2063,24 @@ int main() {
             std::printf("NOTE: STRATA_METAL_DENSE_A10 not enabled in env; forcing override=1 for Apple10 parity\n");
             p::metal_dense_a10_set_override(1);
         }
-        // Verify warm scratch allocates ONLY mid_h (512 KiB).
+        // Verify warm scratch allocates ONLY mid_h (512 KiB), and N16 pipelines are warmed
+        // strictly iff metal_planar_moe_n16_enabled() is active (Default-ON on apple10-64g+ under autotune;
+        // 0 pipelines when override=0 or on non-apple10-64g+ tiers).
+        p::metal_planar_moe_n16_set_override(0);
         p::warm_dense_a10_pipelines();
         p::warm_moe_a10_pipelines();
-        if (md::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16") <= 0 &&
-            md::moe_a10_warmed_n16_pipelines_for_test() != 0) {
-            std::printf("FAIL Apple10 warm: STRATA_METAL_PLANAR_MOE_N16 OFF warmed %zu N16 pipelines (expected 0)\n",
+        if (md::moe_a10_warmed_n16_pipelines_for_test() != 0) {
+            std::printf("FAIL Apple10 warm: STRATA_METAL_PLANAR_MOE_N16 override=0 warmed %zu N16 pipelines (expected 0)\n",
                         md::moe_a10_warmed_n16_pipelines_for_test());
+            ++bad;
+        }
+        p::metal_planar_moe_n16_set_override(-1);
+        const bool expect_n16_warm = p::metal_planar_moe_n16_enabled();
+        p::warm_moe_a10_pipelines();
+        const size_t warmed_n16 = md::moe_a10_warmed_n16_pipelines_for_test();
+        if (warmed_n16 != (expect_n16_warm ? 4u : 0u)) {
+            std::printf("FAIL Apple10 warm: STRATA_METAL_PLANAR_MOE_N16=%d warmed %zu N16 pipelines (expected %u)\n",
+                        int(expect_n16_warm), warmed_n16, expect_n16_warm ? 4u : 0u);
             ++bad;
         }
         const size_t warmed_bytes = md::moe_a10_scratch_allocated_bytes();
