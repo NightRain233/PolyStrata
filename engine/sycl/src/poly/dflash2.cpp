@@ -1561,7 +1561,6 @@ struct DFlash2Drafter::Impl {
                         } else
 #endif
                         {
-                            (void) il_on;
                             kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
                         }
                     }
