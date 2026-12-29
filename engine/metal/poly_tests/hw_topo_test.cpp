@@ -100,6 +100,10 @@ static_assert(noexcept(metal_q568_k1_mode()), "metal_q568_k1_mode() must be noex
 static_assert(noexcept(metal_dedup_max_count()), "metal_dedup_max_count() must be noexcept");
 static_assert(noexcept(metal_gemm_auto_tile_active()), "metal_gemm_auto_tile_active() must be noexcept");
 static_assert(noexcept(metal_gemm_splitk_active()), "metal_gemm_splitk_active() must be noexcept");
+static_assert(noexcept(strata::poly::metal_prefill_gr_f16_enabled()),
+              "metal_prefill_gr_f16_enabled() must be noexcept");
+static_assert(noexcept(strata::poly::q4_metal_qsa_score_v3_stream_enabled()),
+              "q4_metal_qsa_score_v3_stream_enabled() must be noexcept");
 
 namespace {
 
@@ -754,6 +758,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.qsa_a10_cow);
     // Apple10 INT8 / MPP Prefill Suite
     CHECK(!d.prefill_a10);
+    CHECK(!d.prefill_gr_f16);
     CHECK(d.prefill_a10_moe_mode == 2);
     CHECK(!d.gr_prefill_i8);
     CHECK(!d.gr_prefill_i8_v2);
@@ -763,6 +768,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.qsa_prefill_v3_fast);
     CHECK(!d.qsa_score_v3);
     CHECK(!d.qsa_score_v4);
+    CHECK(!d.qsa_score_v3_stream);
     CHECK(!d.dense_i8_splitk_small_n);
     CHECK(!d.df2_ctx_mpp);
     CHECK(!d.align_cache_every);
@@ -927,6 +933,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.qsa_a10_cow);
     // Apple10 INT8 / MPP Prefill Suite
     CHECK(d.prefill_a10);
+    CHECK(!d.prefill_gr_f16);
     CHECK(d.prefill_a10_moe_mode == 4);
     CHECK(d.gr_prefill_i8);
     CHECK(d.gr_prefill_i8_v2);
@@ -936,6 +943,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.qsa_prefill_v3_fast);
     CHECK(d.qsa_score_v3);
     CHECK(d.qsa_score_v4);
+    CHECK(!d.qsa_score_v3_stream);
     CHECK(d.dense_i8_splitk_small_n);
     CHECK(d.df2_ctx_mpp);
     CHECK(d.align_cache_every);
@@ -1217,6 +1225,10 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.metal_agg_bco);
         CHECK(d.m3_bf16_f16);
         CHECK(d.gdn_wy_m3);
+        CHECK(d.prefill_gr_f16);
+        CHECK(d.qsa_score_v3);
+        CHECK(d.qsa_score_v4);
+        CHECK(d.qsa_score_v3_stream);
         CHECK(d.qsa_score_m3_u16);
         CHECK(!d.end_read_stage_free);
         CHECK(!d.end_read_unclamp);
@@ -1247,6 +1259,10 @@ void test_gate1_tier_defaults_matrix() {
         d.metal_agg_bco = false;
         d.m3_bf16_f16 = false;
         d.gdn_wy_m3 = false;
+        d.prefill_gr_f16 = false;
+        d.qsa_score_v3 = false;
+        d.qsa_score_v4 = false;
+        d.qsa_score_v3_stream = false;
         d.qsa_score_m3_u16 = false;
         check_all_tier_defaults_baseline(d);
     }
@@ -1506,6 +1522,10 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.metal_agg_bco);
         CHECK(d.m3_bf16_f16);
         CHECK(d.gdn_wy_m3);
+        CHECK(d.prefill_gr_f16);
+        CHECK(d.qsa_score_v3);
+        CHECK(d.qsa_score_v4);
+        CHECK(d.qsa_score_v3_stream);
         CHECK(d.qsa_score_m3_u16);
     }
     if (parse_optional_bool_env("STRATA_METAL_GDN_STATE_BF16") < 0) CHECK(!gdn_state_bf16_flag_on());
@@ -1667,6 +1687,10 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         CHECK(d.metal_agg_bco);
         CHECK(d.m3_bf16_f16);
         CHECK(d.gdn_wy_m3);
+        CHECK(d.prefill_gr_f16);
+        CHECK(d.qsa_score_v3);
+        CHECK(d.qsa_score_v4);
+        CHECK(d.qsa_score_v3_stream);
         CHECK(d.qsa_score_m3_u16);
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
@@ -1694,6 +1718,10 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         d.metal_agg_bco = false;
         d.m3_bf16_f16 = false;
         d.gdn_wy_m3 = false;
+        d.prefill_gr_f16 = false;
+        d.qsa_score_v3 = false;
+        d.qsa_score_v4 = false;
+        d.qsa_score_v3_stream = false;
         d.qsa_score_m3_u16 = false;
         check_all_tier_defaults_baseline(d);
     }
@@ -1767,7 +1795,8 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
               d.batch_df2_max_rows == 6 && d.radix_tail_mark && d.df2_q4 && d.df2_cb_q4 &&
               d.fast_topp && d.bco_warm_resume && d.grow_fast_load &&
               d.hk_flat_prefill && d.bco_multi_wave && d.metal_agg_bco &&
-              d.m3_bf16_f16 && d.gdn_wy_m3 && d.qsa_score_m3_u16);
+              d.m3_bf16_f16 && d.gdn_wy_m3 && d.prefill_gr_f16 &&
+              d.qsa_score_v3 && d.qsa_score_v4 && d.qsa_score_v3_stream && d.qsa_score_m3_u16);
     }
 
     // 5. Tri-state resolve_metal_bool_override precedence (explicit =0/=1 wins over tier default).
@@ -2678,11 +2707,12 @@ void test_metal_tier_precision_flags_and_log() {
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_pro_64g, false)).empty());
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_ultra_256g, false)).empty());
 
-    // apple9-stream-base and apple9-m3-24g: df2_q4 + df2_cb_q4; apple9-m4-16g adds qsa_score_m3_u16 + m3_bf16_f16
+    // apple9-stream-base and apple9-m3-24g: df2_q4 + df2_cb_q4;
+    // apple9-m4-16g adds qsa_score_v3_u16 + qsa_score_m3_u16 (fallback) + m3_bf16_f16
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m3_10c_24g, false)).empty());
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m3_10c_24g, true)) == "df2_q4,df2_cb_q4");
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m4_16g, true)) ==
-          "df2_q4,df2_cb_q4,qsa_score_m3_u16,m3_bf16_f16");
+          "df2_q4,df2_cb_q4,qsa_score_v3_u16,qsa_score_m3_u16,m3_bf16_f16");
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m4_10c_24g, true)) == "df2_q4,df2_cb_q4");
 
     // apple10-m5-16g and apple10-stream-base <= 24G vs 32G/36G
@@ -2752,16 +2782,18 @@ void test_metal_tier_precision_flags_and_log() {
         const MetalTierDefaults d_a10 = metal_tier_defaults(m5_pro_64g, true);
 
         // Clean env + metal_optimize=true + m3_backend=false -> Metal 4 precision flags stay byte-identical on Apple10;
-        // apple9-m4-16g includes pure-MSL-3.1 qsa_score_m3_u16 while keeping m3_bf16_f16 strictly gated to m3_backend=true.
+        // apple9-m4-16g reports Metal 4 qsa_score_v3_u16 (suppressing shadowed fallback qsa_score_m3_u16) and keeps
+        // m3_bf16_f16 strictly gated to m3_backend=true.
         CHECK(format_effective_metal_precision_flags(d_m3, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/false) ==
               "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/false) ==
-              "df2_q4,df2_cb_q4,qsa_score_m3_u16");
+              "df2_q4,df2_cb_q4,qsa_score_v3_u16");
         CHECK(format_effective_metal_precision_flags(d_m5_16g, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/false) ==
               kExpectedM5_16g);
         CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/false) ==
               kExpectedA10);
-        // On Metal 3 backend (m3_backend=true): m4_16g and apple10-64g+ include m3_bf16_f16; unmeasured tiers do not.
+        // On Metal 3 backend (m3_backend=true): m4_16g falls back to qsa_score_m3_u16 and includes m3_bf16_f16;
+        // apple10-64g+ includes m3_bf16_f16; unmeasured tiers do not.
         CHECK(format_effective_metal_precision_flags(d_m3, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/true) ==
               "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/true) ==
@@ -2777,11 +2809,18 @@ void test_metal_tier_precision_flags_and_log() {
               "df2_q4,df2_cb_q4,qsa_score_m3_u16");
         CHECK(format_effective_metal_precision_flags(d_a10, true, false, /*m3_backend=*/true) == "df2_kv_fp16");
         unsetenv("STRATA_METAL_M3_BF16_F16");
+        // Disabling STRATA_METAL_QSA_SCORE_V3=0 reveals the Metal 3 fallback qsa_score_m3_u16 cleanly.
+        setenv("STRATA_METAL_QSA_SCORE_V3", "0", 1);
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false, /*m3_backend=*/false) ==
+              "df2_q4,df2_cb_q4,qsa_score_m3_u16");
         setenv("STRATA_METAL_QSA_SCORE_M3_U16", "0", 1);
         CHECK(format_effective_metal_precision_flags(d_m4, true, false, /*m3_backend=*/false) ==
               "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, true, false, /*m3_backend=*/true) ==
               "df2_q4,df2_cb_q4,m3_bf16_f16");
+        unsetenv("STRATA_METAL_QSA_SCORE_V3");
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false, /*m3_backend=*/false) ==
+              "df2_q4,df2_cb_q4,qsa_score_v3_u16");
         unsetenv("STRATA_METAL_QSA_SCORE_M3_U16");
 
         // metal_optimize=false (--no-metal-optimize) -> empty on all tiers
@@ -2790,7 +2829,7 @@ void test_metal_tier_precision_flags_and_log() {
         CHECK(format_effective_metal_precision_flags(d_m5_16g, /*metal_optimize=*/false, /*force_m3=*/false).empty());
         CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/false, /*force_m3=*/false).empty());
 
-        // force_m3=true (STRATA_METAL_FORCE_M3=1): suppresses all Apple10 Metal 4 MPP flags; keeps Metal 3 DF2 & M3 U16 flags
+        // force_m3=true (STRATA_METAL_FORCE_M3=1): suppresses all Metal 4 MPP flags; keeps Metal 3 DF2 & M3 U16 flags
         CHECK(format_effective_metal_precision_flags(d_m3, /*metal_optimize=*/true, /*force_m3=*/true) ==
               "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/true, /*force_m3=*/true) ==
@@ -2800,19 +2839,23 @@ void test_metal_tier_precision_flags_and_log() {
         CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/true, /*force_m3=*/true) ==
               "df2_kv_fp16");
 
-        // Explicit M3/M4 env rollback: STRATA_POLY_DF2_QUANT=q8_0, STRATA_POLY_DF2_CB_Q4=0, STRATA_METAL_QSA_SCORE_M3_U16=0
+        // Explicit M3/M4 env rollback: STRATA_POLY_DF2_QUANT=q8_0, STRATA_POLY_DF2_CB_Q4=0,
+        // STRATA_METAL_QSA_SCORE_V3=0, STRATA_METAL_QSA_SCORE_M3_U16=0
         setenv("STRATA_POLY_DF2_QUANT", "q8_0", 1);
         CHECK(format_effective_metal_precision_flags(d_m3, true, false) == "df2_cb_q4");
-        CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_cb_q4,qsa_score_m3_u16");
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_cb_q4,qsa_score_v3_u16");
         setenv("STRATA_POLY_DF2_CB_Q4", "0", 1);
         CHECK(format_effective_metal_precision_flags(d_m3, true, false).empty());
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "qsa_score_v3_u16");
+        setenv("STRATA_METAL_QSA_SCORE_V3", "0", 1);
         CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "qsa_score_m3_u16");
         setenv("STRATA_METAL_QSA_SCORE_M3_U16", "0", 1);
         CHECK(format_effective_metal_precision_flags(d_m4, true, false).empty());
+        unsetenv("STRATA_METAL_QSA_SCORE_V3");
         unsetenv("STRATA_METAL_QSA_SCORE_M3_U16");
         setenv("STRATA_POLY_DF2_QUANT", "q4_0", 1);
         CHECK(format_effective_metal_precision_flags(d_m3, true, false) == "df2_q4");
-        CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_q4,qsa_score_m3_u16");
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_q4,qsa_score_v3_u16");
         unsetenv("STRATA_POLY_DF2_QUANT");
         unsetenv("STRATA_POLY_DF2_CB_Q4");
 
@@ -3842,8 +3885,8 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(d_on.hk_flat_prefill);
         CHECK(d_on.bco_multi_wave);
         CHECK(d_on.metal_agg_bco);
-        // Lossless flags must not alter format_metal_tier_precision_flags() beyond graduated df2_q4/cb_q4/qsa_score_m3_u16/m3_bf16_f16.
-        CHECK(format_metal_tier_precision_flags(d_on) == "df2_q4,df2_cb_q4,qsa_score_m3_u16,m3_bf16_f16");
+        // Lossless flags must not alter format_metal_tier_precision_flags() beyond graduated df2_q4/cb_q4/qsa_score_{v3,m3}_u16/m3_bf16_f16.
+        CHECK(format_metal_tier_precision_flags(d_on) == "df2_q4,df2_cb_q4,qsa_score_v3_u16,qsa_score_m3_u16,m3_bf16_f16");
 
         const MetalTierDefaults d_off = metal_tier_defaults(t, false);
         CHECK(!d_off.bco_warm_resume);
@@ -4249,6 +4292,88 @@ void test_metal3_wave1_compute_graduation_and_m4_isolation() {
         for (const MetalHwTopo& non_m4 : {m5_pro_64g, m5_ult_64c_256g, make_topo(false, false, 15, 10, 24)}) {
             set_hw_topo_override_for_test(&non_m4);
             if (qsa_m3_env_unset) CHECK(!strata::poly::q4_metal_qsa_score_m3_u16_enabled());
+        }
+    }
+
+    // 2c. Strict apple9-m4-16g whitelist & rollback for prefill_gr_f16, qsa_score_v3/v4, and qsa_score_v3_stream.
+    {
+        struct QsaV3Guard {
+            ~QsaV3Guard() {
+                strata::poly::set_qsa_score_v3_for_test(-1);
+                set_qsa_score_v4_for_test(-1);
+            }
+        } qsa_v3_guard;
+        const bool qsa_v3_env_unset = (parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V3") < 0);
+        const bool qsa_v4_env_unset = (parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V4") < 0);
+        for (const MetalHwTopo& t : {make_topo(false, false, 16,  8, 16),
+                                     make_topo(false, false, 16, 10, 16),
+                                     make_topo(false, false, 16, 16, 18)}) {
+            const MetalTierDefaults d_on = metal_tier_defaults(t, true, false);
+            const MetalTierDefaults d_broad = metal_tier_defaults(t, true, true);
+            const MetalTierDefaults d_off = metal_tier_defaults(t, false, false);
+            const MetalTierDefaults d_off_b = metal_tier_defaults(t, false, true);
+            CHECK(d_on.prefill_gr_f16 && d_on.qsa_score_v3 && d_on.qsa_score_v4 &&
+                  d_on.qsa_score_v3_stream && d_on.qsa_score_m3_u16);
+            CHECK(d_broad.prefill_gr_f16 && d_broad.qsa_score_v3 && d_broad.qsa_score_v4 &&
+                  d_broad.qsa_score_v3_stream && d_broad.qsa_score_m3_u16);
+            CHECK(!d_off.prefill_gr_f16 && !d_off.qsa_score_v3 && !d_off.qsa_score_v4 &&
+                  !d_off.qsa_score_v3_stream && !d_off.qsa_score_m3_u16);
+            CHECK(!d_off_b.prefill_gr_f16 && !d_off_b.qsa_score_v3 && !d_off_b.qsa_score_v4 &&
+                  !d_off_b.qsa_score_v3_stream && !d_off_b.qsa_score_m3_u16);
+        }
+        // Strictly OFF on ALL non-apple9-m4-16g tiers (including apple10-m5-16g, apple10-64g+, apple10-ultra-96g+,
+        // apple9-m3-24g, apple9-stream-base, Apple7/8, Apple11).
+        for (const MetalHwTopo& t : unmeasured) {
+            for (bool broad : {false, true}) {
+                const MetalTierDefaults d_on = metal_tier_defaults(t, true, broad);
+                CHECK(!d_on.prefill_gr_f16);
+                CHECK(!d_on.qsa_score_v3_stream);
+                if (!t.is_apple10) {
+                    CHECK(!d_on.qsa_score_v3);
+                    CHECK(!d_on.qsa_score_v4);
+                }
+            }
+        }
+        for (const MetalHwTopo& t : {make_topo(true, false, 17, 16, 64),
+                                     make_topo(true, false, 17, 20, 64),
+                                     make_topo(true, false, 17, 24, 64),
+                                     make_topo(true, false, 17, 20, 96)}) {
+            CHECK(!metal_tier_defaults(t, true, false).prefill_gr_f16);
+            CHECK(!metal_tier_defaults(t, true, true).prefill_gr_f16);
+            CHECK(!metal_tier_defaults(t, true, false).qsa_score_v3_stream);
+            CHECK(!metal_tier_defaults(t, true, true).qsa_score_v3_stream);
+        }
+
+        // Dynamic runtime getter verification for q4_metal_qsa_score_v3_stream_enabled() and rollback.
+        set_hw_topo_override_for_test(&m4_16g);
+        set_metal_autotune_override_for_test(1);
+        set_metal_m3_broad_opt_override_for_test(0);
+        strata::poly::set_qsa_score_v3_for_test(-1);
+        set_qsa_score_v4_for_test(-1);
+        if (qsa_v3_env_unset) {
+            CHECK(strata::poly::q4_metal_qsa_score_v3_enabled());
+            CHECK(strata::poly::q4_metal_qsa_score_v3_stream_enabled());
+        }
+        if (qsa_v4_env_unset) CHECK(qsa_score_v4_enabled());
+        strata::poly::set_qsa_score_v3_for_test(0);
+        CHECK(!strata::poly::q4_metal_qsa_score_v3_enabled());
+        CHECK(!strata::poly::q4_metal_qsa_score_v3_stream_enabled());
+        strata::poly::set_qsa_score_v3_for_test(1);
+        CHECK(strata::poly::q4_metal_qsa_score_v3_stream_enabled());
+        strata::poly::set_qsa_score_v3_for_test(-1);
+        set_metal_autotune_override_for_test(0);
+        if (qsa_v3_env_unset) {
+            CHECK(!strata::poly::q4_metal_qsa_score_v3_enabled());
+            CHECK(!strata::poly::q4_metal_qsa_score_v3_stream_enabled());
+        }
+        if (qsa_v4_env_unset) CHECK(!qsa_score_v4_enabled());
+        set_metal_autotune_override_for_test(1);
+
+        // Zero leakage onto apple10-m5-16g, apple10-64g+, apple10-ultra-96g+, apple9-m3-24g.
+        const MetalHwTopo m5_8c_16g = make_topo(true, false, 17, 8, 16);
+        for (const MetalHwTopo& non_m4 : {m5_8c_16g, m5_pro_64g, m5_ult_64c_256g, make_topo(false, false, 15, 10, 24)}) {
+            set_hw_topo_override_for_test(&non_m4);
+            CHECK(!strata::poly::q4_metal_qsa_score_v3_stream_enabled());
         }
     }
 

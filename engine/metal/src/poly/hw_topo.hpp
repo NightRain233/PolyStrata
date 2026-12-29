@@ -347,6 +347,7 @@ struct MetalTierDefaults {
 
     // Apple10 INT8 / MPP Prefill Suite
     bool prefill_a10 = false;
+    bool prefill_gr_f16 = false;         // lossless FP16 GR up+gate-mean Metal 4 MPP (apple9-m4-16g)
     int prefill_a10_moe_mode = 2;        // pre-Phase-4 default 2; apple10-64g+ = 4
     bool gr_prefill_i8 = false;
     bool gr_prefill_i8_v2 = false;
@@ -356,6 +357,7 @@ struct MetalTierDefaults {
     bool qsa_prefill_v3_fast = false;
     bool qsa_score_v3 = false;
     bool qsa_score_v4 = false;
+    bool qsa_score_v3_stream = false;    // Metal 4 uint16 QSA score V3/V4 in attn_stream_qsa (apple9-m4-16g only)
     bool dense_i8_splitk_small_n = false;
     bool df2_ctx_mpp = false;
     bool align_cache_every = false;

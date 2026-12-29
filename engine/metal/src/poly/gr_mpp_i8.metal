@@ -1104,3 +1104,66 @@ kernel void poly_a10_gr_up_gate_mean_mpp_i8_v2(constant GrMppUpI8Args& a [[buffe
         }
     }
 }
+
+// ---- 10. 0-TGSM 64x64 SG=8 FP16 Metal 4 MPP Up-Projection + Sigmoid Gate-Mean (hc_lr == 256) ----
+// Zero threadgroup memory and zero threadgroup barriers; bounds-checked slices handle non-64-aligned rows safely.
+// Grid: {ceil(n_embd / 64), ceil(rows / 64), 1}, Threads: 256 (execution_simdgroups<8>).
+kernel void poly_gr_up_gate_mean_mpp_64x64_sg8_f16(constant GrMppUpArgs& a [[buffer(0)]],
+                                                   uint2 tg [[threadgroup_position_in_grid]]) {
+    const int d0 = int(tg.x) * 64;
+    const int t0 = int(tg.y) * 64;
+    if (t0 >= a.rows || d0 >= a.n_embd) return;
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tLo_all(
+        a.lo_h, dextents<int32_t, 2>(256, a.rows));
+    auto mLo = tLo_all.slice(0, t0);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tW0(
+        a.w_up_h, dextents<int32_t, 2>(256, a.n_embd));
+    auto mW0 = tW0.slice(0, d0);
+
+    constexpr auto desc = matmul2d_descriptor(64, 64, 256, false, true, false);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto cGate = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mLo)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mW0)>, float>();
+    auto cAcc = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mLo)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mW0)>, float>();
+
+    const ulong ne = ulong(a.n_embd);
+    const ulong stream_w_elems = ne * 256ul;
+
+    for (int s = 0; s < 4; ++s) {
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tW_s(
+            a.w_up_h + ulong(s) * stream_w_elems, dextents<int32_t, 2>(256, a.n_embd));
+        auto mW_s = tW_s.slice(0, d0);
+        op.run(mLo, mW_s, cGate);
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cGate.get_capacity(); ++i) {
+            if (cGate.is_valid_element(i)) {
+                const auto ids = cGate.get_multidimensional_index(i);
+                const int d = d0 + int(ids[0]);
+                const int t = t0 + int(ids[1]);
+                if (t < a.rows && d < a.n_embd) {
+                    const float x = float(a.xn_h[(ulong(t) * 4ul + ulong(s)) * ne + ulong(d)]);
+                    const float g = 1.0f / (1.0f + exp(-clamp(cGate[i], -80.0f, 80.0f)));
+                    cAcc[i] = (s == 0) ? (x * g) : fma(x, g, cAcc[i]);
+                } else if (s == 0) {
+                    cAcc[i] = 0.0f;
+                }
+            }
+        }
+    }
+
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) {
+        if (cAcc.is_valid_element(i)) {
+            const auto ids = cAcc.get_multidimensional_index(i);
+            const int d = d0 + int(ids[0]);
+            const int t = t0 + int(ids[1]);
+            if (t < a.rows && d < a.n_embd) {
+                a.out_mixed[ulong(t) * ne + ulong(d)] = cAcc[i] * 0.25f;
+            }
+        }
+    }
+}

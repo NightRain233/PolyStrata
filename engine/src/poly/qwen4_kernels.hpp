@@ -1134,6 +1134,8 @@ void metal_qsa_topk_part_release_scratch(void* stream);
 
 /// Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + top-K (STRATA_METAL_QSA_SCORE_V3=1, default OFF).
 bool q4_metal_qsa_score_v3_enabled() noexcept;
+/// Streaming-ring QSA score V3/V4 gate (strictly apple9-m4-16g tier default + STRATA_METAL_QSA_SCORE_V3).
+bool q4_metal_qsa_score_v3_stream_enabled() noexcept;
 void set_qsa_score_v3_for_test(int mode) noexcept;
 bool q4_qsa_score_v3_u16_ready(bool f16_idx);
 bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,

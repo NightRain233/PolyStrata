@@ -39,6 +39,46 @@ bool gr_mpp_ready() noexcept {
     return ok;
 }
 
+bool gr_mpp_f16_64x64_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::gr_mpp_i8_source();
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_gr_up_gate_mean_mpp_64x64_sg8_f16", err, /*fast_math=*/true);
+            return p != nullptr && gpu::metal::max_threads(p) >= 256u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool gr_mpp_f16_up_ready(bool require_64x64) noexcept {
+    static const bool base_ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::gr_mpp_i8_source();
+            static constexpr const char* kF16UpSafeKernels[] = {
+                "poly_a10_gr_split_silu_h",
+                "poly_a10_gr_silu_h",
+                "poly_a10_dequant_q8_0_to_half",
+            };
+            for (const char* k : kF16UpSafeKernels) {
+                auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+                if (!p || gpu::metal::max_threads(p) < 256u) return false;
+            }
+            auto* pmpp = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_f16", err, /*fast_math=*/true);
+            return pmpp != nullptr && gpu::metal::max_threads(pmpp) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    if (!base_ok) return false;
+    return !require_64x64 || gr_mpp_f16_64x64_ready();
+}
+
 static constexpr const char* kI8SafeKernels[] = {
     "poly_a10_gr_norm_half_4s_i8",
     "poly_a10_gr_norm_half_4s_i8_xn",
@@ -504,10 +544,49 @@ void gr_mpp_dequant_q8_0_to_half_raw(const void* w_q8, void* dst_h, int no, int 
              {gx, 1u, 1u}, 256u, {ptrs, 2u, true, nullptr, modes, sizes});
 }
 
+void gr_mpp_up_gate_mean_f16_64x64_raw(const void* lo_h, const void* w_up_h, const void* xn_h,
+                                       float* out_mixed, int n_embd, int hc_lr, int rows, void* stream) {
+    if (!lo_h || !w_up_h || !xn_h || !out_mixed) return;
+    if (rows <= 0 || n_embd <= 0 || (n_embd % 64) != 0 || hc_lr != 256) return;
+
+    GrMppUpArgs a{};
+    a.lo_h = const_cast<void*>(lo_h);
+    a.w_up_h = const_cast<void*>(w_up_h);
+    a.xn_h = xn_h;
+    a.out_mixed = out_mixed;
+    a.n_embd = n_embd;
+    a.hc_lr = hc_lr;
+    a.rows = rows;
+
+    const size_t lo_b = 2ULL * size_t(rows) * 256ULL;
+    const size_t w_b = 2ULL * 4ULL * size_t(n_embd) * 256ULL;
+    const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
+    const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t flops = 2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd) * 256ULL;
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, uint64_t(lo_b + w_b + xn_b + out_b), flops);
+    }
+
+    const void* ptrs[4] = {lo_h, w_up_h, xn_h, out_mixed};
+    const gpu::metal::Access modes[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[4] = {lo_b, w_b, xn_b, out_b};
+    const uint32_t gx = uint32_t((size_t(n_embd) + 63ULL) / 64ULL);
+    const uint32_t gy = uint32_t((size_t(rows) + 63ULL) / 64ULL);
+    dispatch(kLibName, gr_mpp_i8_source(), "poly_gr_up_gate_mean_mpp_64x64_sg8_f16", a, stream,
+             {gx, gy, 1u}, 256u, {ptrs, 4u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+}
+
 void gr_mpp_up_gate_mean_f16_raw(const void* lo_h, const void* w_up_h, const void* xn_h,
                                  float* out_mixed, int n_embd, int hc_lr, int rows, void* stream) {
     if (!lo_h || !w_up_h || !xn_h || !out_mixed) return;
     if (rows <= 0 || n_embd <= 0 || (n_embd & 3) != 0 || hc_lr <= 0 || (hc_lr & 31) != 0) return;
+
+    if (!hw_topo().is_apple10 && hc_lr == 256 && (n_embd % 64) == 0 && gr_mpp_f16_64x64_ready()) {
+        gr_mpp_up_gate_mean_f16_64x64_raw(lo_h, w_up_h, xn_h, out_mixed, n_embd, hc_lr, rows, stream);
+        return;
+    }
 
     GrMppUpArgs a{};
     a.lo_h = const_cast<void*>(lo_h);
@@ -672,6 +751,17 @@ bool metal_prefill_a10_gr_enabled() noexcept {
     return gr_mpp_ready();
 }
 
+bool metal_prefill_gr_f16_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    if (!metal_detail::prefill_a10_gr_flag_on()) return false;
+    const bool want =
+        metal_detail::metal_prefill_a10_enabled() ||
+        metal_detail::metal_tier_defaults_now().prefill_gr_f16;
+    if (!want) return false;
+    return gr_mpp_f16_up_ready(/*require_64x64=*/!metal_detail::hw_topo().is_apple10);
+}
+
 void metal_prefill_a10_gr_set_override(int v) noexcept {
     g_override_gr_mpp.store(v, std::memory_order_release);
 }
@@ -697,26 +787,43 @@ void metal_gr_prefill_i8_v2_set_override(int v) noexcept {
 }
 
 void warm_gr_mpp_i8_pipelines() {
-    if (!metal_prefill_a10_gr_enabled()) return;
-    static const bool warmed = [] {
+    const bool a10_gr = metal_prefill_a10_gr_enabled();
+    const bool f16_gr = a10_gr || metal_prefill_gr_f16_enabled();
+    if (!f16_gr) return;
+    static const bool warmed_f16 = [] {
         const auto& src = metal_detail::gr_mpp_i8_source();
         std::string err;
-        static constexpr const char* kSafeKernels[] = {
-            "poly_a10_gr_norm_half_4s",
-            "poly_a10_gr_norm_half_4s_xn",
-            "poly_a10_gr_write_norm_half_4s",
-            "poly_a10_gr_write_norm_half_4s_xn",
+        static constexpr const char* kF16UpSafeKernels[] = {
             "poly_a10_gr_split_silu_h",
             "poly_a10_gr_silu_h",
             "poly_a10_dequant_q8_0_to_half",
         };
-        for (const char* k : kSafeKernels) {
+        for (const char* k : kF16UpSafeKernels) {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
         }
         strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_f16", err, /*fast_math=*/true);
         return true;
     }();
-    (void) warmed;
+    (void) warmed_f16;
+    if (!metal_detail::hw_topo().is_apple10) {
+        (void) gr_mpp_f16_64x64_ready();
+    }
+    if (!a10_gr) return;
+    static const bool warmed_norm = [] {
+        const auto& src = metal_detail::gr_mpp_i8_source();
+        std::string err;
+        static constexpr const char* kNormSafeKernels[] = {
+            "poly_a10_gr_norm_half_4s",
+            "poly_a10_gr_norm_half_4s_xn",
+            "poly_a10_gr_write_norm_half_4s",
+            "poly_a10_gr_write_norm_half_4s_xn",
+        };
+        for (const char* k : kNormSafeKernels) {
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+        }
+        return true;
+    }();
+    (void) warmed_norm;
     if (metal_gr_prefill_i8_enabled()) {
         static const bool warmed_i8 = [] {
             const auto& src = metal_detail::gr_mpp_i8_source();
@@ -786,7 +893,7 @@ bool metal_gr_mpp_write_norm_half_4s(float* r, const float* block_out, const flo
 bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_scratch, float* out_inj,
                                const void* w_up_q8, void* w_up_h_scratch, const void* xn_h,
                                float* out_mixed, int n_embd, int hc, int hc_lr, int rows, void* stream) {
-    if (!metal_prefill_a10_gr_enabled()) return false;
+    if (!metal_prefill_gr_f16_enabled()) return false;
     if (!lo_in || !lo_h_scratch || !w_up_q8 || !w_up_h_scratch || !xn_h || !out_mixed) return false;
     if (hc != 4 || n_embd <= 0 || (n_embd & 3) != 0 || hc_lr <= 0 || (hc_lr & 31) != 0 || rows <= 0) return false;
     if (size_t(rows) * 2ULL < size_t(hc_lr)) return false;

@@ -17,6 +17,12 @@ namespace strata::poly {
 /// On non-Apple10 GPUs or when disabled: allocates 0 bytes and compiles 0 Metal 4 pipelines.
 bool metal_prefill_a10_gr_enabled() noexcept;
 
+/// Lossless FP16 GR up+gate-mean Metal 4 MPP gate:
+/// Returns true when metal_optimize is ON, Metal4Mpp is active, STRATA_METAL_PREFILL_A10_GR != 0,
+/// (metal_prefill_a10_enabled() || metal_tier_defaults_now().prefill_gr_f16), AND the FP16 GR up+gate-mean
+/// pipelines compile and meet threadgroup occupancy requirements.
+bool metal_prefill_gr_f16_enabled() noexcept;
+
 /// Test-only runtime override for STRATA_METAL_PREFILL_A10_GR (-1 = env default, 0 = off, 1 = on).
 void metal_prefill_a10_gr_set_override(int v) noexcept;
 
@@ -38,8 +44,10 @@ bool metal_gr_prefill_i8_v2_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_PREFILL_I8_V2 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_prefill_i8_v2_set_override(int v) noexcept;
 
-/// Compile all gr_mpp_i8 pipelines once when metal_prefill_a10_gr_enabled(). Zero-cost immediate return when disabled
-/// or on non-Apple10. Allocates 0 persistent GPU bytes.
+/// Compile gr_mpp_i8 pipelines once when enabled: warms full GR FP16/INT8 pipelines when
+/// metal_prefill_a10_gr_enabled(), or FP16 up+gate-mean pipelines on apple9-m4-16g when
+/// metal_prefill_gr_f16_enabled(). Zero-cost immediate return when both are disabled.
+/// Allocates 0 persistent GPU bytes.
 void warm_gr_mpp_i8_pipelines();
 
 /// 1-TG-per-row 4-stream GR RMSNorm -> FP16 mq (+ optional FP32 xn or inv_out).
@@ -98,6 +106,8 @@ void gr_mpp_dequant_q8_0_to_half_raw(const void* w_q8, void* dst_h,
                                      int no, int ni, void* stream);
 void gr_mpp_up_gate_mean_f16_raw(const void* lo_h, const void* w_up_h, const void* xn_h,
                                  float* out_mixed, int n_embd, int hc_lr, int rows, void* stream);
+void gr_mpp_up_gate_mean_f16_64x64_raw(const void* lo_h, const void* w_up_h, const void* xn_h,
+                                       float* out_mixed, int n_embd, int hc_lr, int rows, void* stream);
 void gr_mpp_split_silu_i8_k256_raw(const float* lo_inj, void* lo_i8, void* lo_s, float* out_inj,
                                    int hc_lr, int hc, int rows, void* stream);
 void gr_mpp_silu_i8_k256_raw(const float* lo, void* lo_i8, void* lo_s,

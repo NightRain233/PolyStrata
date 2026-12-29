@@ -498,6 +498,10 @@ void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
     d.bco_multi_wave = true;
     d.metal_agg_bco = true;
     apply_metal3_compute_opt(d);
+    d.prefill_gr_f16 = true;
+    d.qsa_score_v3 = true;
+    d.qsa_score_v4 = true;
+    d.qsa_score_v3_stream = true;
     d.qsa_score_m3_u16 = true;
 }
 
@@ -684,7 +688,6 @@ std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
     }
     eff.df2_cb_q4 = eff_bool(d.df2_cb_q4, "STRATA_POLY_DF2_CB_Q4");
     eff.df2_kv_fp16 = eff_bool(d.df2_kv_fp16, "STRATA_POLY_DF2_KV_FP16");
-    eff.qsa_score_m3_u16 = eff_bool(d.qsa_score_m3_u16, "STRATA_METAL_QSA_SCORE_M3_U16");
     eff.m3_bf16_f16 = m3_backend && eff_bool(d.m3_bf16_f16, "STRATA_METAL_M3_BF16_F16");
     if (!force_m3 && !m3_backend) {
         const bool dense_a10_allowed = (parse_optional_bool_env("STRATA_METAL_DENSE_A10") != 0);
@@ -703,6 +706,7 @@ std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
         eff.qsa_score_v3 = eff_bool(d.qsa_score_v3, "STRATA_METAL_QSA_SCORE_V3");
         eff.df2_ctx_mpp = eff_bool(d.df2_ctx_mpp, "STRATA_METAL_DF2_CTX_MPP");
     }
+    eff.qsa_score_m3_u16 = eff_bool(d.qsa_score_m3_u16, "STRATA_METAL_QSA_SCORE_M3_U16") && !eff.qsa_score_v3;
     return format_metal_tier_precision_flags(eff);
 }
 

@@ -5546,7 +5546,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 #if defined(STRATA_GPU_METAL)
         const bool can_gr_mpp =
             opt_.metal_optimize &&
-            poly::metal_prefill_a10_gr_enabled() &&
+            poly::metal_prefill_gr_f16_enabled() &&
             held_x_ == gr_xn_ && held_cols_ == hc_dim_ && held_n_ == n &&
             out_xq == nullptr &&
             hc_ == 4 &&
@@ -10233,6 +10233,86 @@ void Qwen4::qsa_score_pool(const float* idx_q, const void* pool_base, float* sco
                  );
 }
 
+#if defined(STRATA_GPU_METAL)
+Qwen4::MetalScoreU16Plan Qwen4::plan_metal_score_u16(const float* iq_base, const void* pool_base, bool pool_f16,
+                                                     int n_rows, int max_chunk_rows, int idx_block, int top_blocks,
+                                                     int max_blocks, bool stream_mode, int& q_chunk) const {
+    MetalScoreU16Plan plan{};
+    const bool shape_ok =
+        n_rows > 16 && idx_dim_ == 128 && idx_heads_ >= 1 && idx_heads_ <= 16 && idx_block > 0 &&
+        top_blocks > 0 && max_blocks > 0 &&
+        qsa_sel_ids_ != nullptr && qsa_sel_count_ != nullptr && qsa_sel_cap_ >= 0 &&
+        q4_score_v3_pools_ok(iq_base, pool_base, max_blocks);
+    if (!shape_ok) return plan;
+    int v3_rdy = -1;
+    auto is_v3_ready = [&]() {
+        if (v3_rdy < 0) v3_rdy = q4_qsa_score_v3_u16_ready(pool_f16) ? 1 : 0;
+        return v3_rdy != 0;
+    };
+    const bool v3_en = q4_metal_qsa_score_v3_enabled();
+    const bool want_v3 = (stream_mode ? q4_metal_qsa_score_v3_stream_enabled() : v3_en) && is_v3_ready();
+    const bool want_m3 = !want_v3 && q4_metal_qsa_score_m3_u16_enabled() &&
+                         !(v3_en && is_v3_ready()) && q4_qsa_score_m3_u16_ready(pool_f16);
+    if (!want_v3 && !want_m3) return plan;
+    uint16_t* sc_u16 = reinterpret_cast<uint16_t*>(score_);
+    size_t sc_u16_cap = score_floats_ * 2u;
+    const size_t awork_floats =
+        (awork_ != nullptr) ? q4_awork_floats(buf_rows_, n_head_, head_dim_, kStageRows) : 0u;
+    if (awork_ != nullptr && ((uintptr_t(awork_) & 15u) == 0u) && awork_floats > score_floats_) {
+        sc_u16 = reinterpret_cast<uint16_t*>(awork_);
+        sc_u16_cap = awork_floats * 2u;
+    }
+    const int sc_stride = (max_blocks + 7) & ~7;
+    if (sc_u16 == nullptr || sc_u16_cap < (size_t) sc_stride) return plan;
+    plan.sc_u16 = sc_u16;
+    plan.sc_stride = sc_stride;
+    plan.use_v3 = want_v3;
+    plan.use_m3 = want_m3;
+    q_chunk = std::max(1, (int) std::min<size_t>((size_t) max_chunk_rows, sc_u16_cap / (size_t) sc_stride));
+    if (plan.use_v3 && idx_qraw_ != nullptr && buf_rows_ > 0 && ((uintptr_t(idx_qraw_) & 15u) == 0u)) {
+        const size_t iq_row_bytes = (size_t) idx_heads_ * (size_t) idx_dim_ * sizeof(float);
+        const size_t iq_bytes = (size_t) n_rows * iq_row_bytes;
+        const size_t qh_bytes = (size_t) buf_rows_ * iq_row_bytes;
+        const uintptr_t iq_lo = uintptr_t(iq_base);
+        const uintptr_t iq_hi = iq_lo + iq_bytes;
+        const uintptr_t qr_lo = uintptr_t(idx_qraw_);
+        const uintptr_t qr_hi = qr_lo + qh_bytes;
+        if (iq_hi >= iq_lo && qr_hi >= qr_lo && (iq_hi <= qr_lo || qr_hi <= iq_lo)) {
+            plan.idx_qh_scratch = idx_qraw_;
+            plan.idx_qh_bytes = qh_bytes;
+        }
+    }
+    return plan;
+}
+
+void Qwen4::run_metal_score_u16_or_fallback(const MetalScoreU16Plan& plan, const float* iq_row,
+                                            const void* pool_base, bool pool_f16, int max_blocks, int top_blocks,
+                                            int idx_block, int64_t pos, int m, const char* caller) const {
+    const size_t iq = (size_t) idx_heads_ * (size_t) idx_dim_;
+    const bool u16_ok =
+        (plan.use_v3
+             ? q4_qsa_score_v3_u16(iq_row, pool_base, pool_f16, plan.sc_u16, plan.sc_stride, max_blocks,
+                                   idx_heads_, idx_dim_, idx_block, pos, m, st_, nullptr, false,
+                                   plan.idx_qh_scratch, plan.idx_qh_bytes)
+             : q4_qsa_score_m3_u16(iq_row, pool_base, pool_f16, plan.sc_u16, plan.sc_stride, max_blocks,
+                                   idx_heads_, idx_dim_, idx_block, pos, m, st_, nullptr, false)) &&
+        q4_qsa_topk_v3_u16(plan.sc_u16, plan.sc_stride, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                           top_blocks, idx_block, pos, m, st_, nullptr, false);
+    if (u16_ok) return;
+    if (score_ == nullptr || score_floats_ < (size_t) max_blocks) {
+        throw std::runtime_error(std::string(caller) + ": Score U16 fallback requires score_ >= max_blocks");
+    }
+    const int fb_chunk = std::max(1, (int) std::min<size_t>((size_t) m, score_floats_ / (size_t) max_blocks));
+    for (int sub = 0; sub < m; sub += fb_chunk) {
+        const int sm = std::min(fb_chunk, m - sub);
+        qsa_score_pool(iq_row + (size_t) sub * iq, pool_base, score_, max_blocks, max_blocks,
+                       idx_block, pos + sub, sm, nullptr);
+        q4_qsa_topk(score_, max_blocks, qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_,
+                    qsa_sel_cap_, qsa_sel_count_ + sub, top_blocks, idx_block, pos + sub, sm, st_, nullptr);
+    }
+}
+#endif
+
 void Qwen4::idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n) {
     if (B.idx_block <= 0) return;
     const auto store_slice = [&](int row_off, int64_t p, int rows) {
@@ -11141,33 +11221,10 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
     (void) qg_sub;
     (void) q8_sub;
 #else
-    uint16_t* sc_u16 = nullptr;
-    int sc_stride_u16 = 0;
-    bool use_score_m3_u16 = false;
     const bool pool_f16 = (CS.idx_pool_f16 != nullptr);
-    if (q4_metal_qsa_score_m3_u16_enabled() &&
-        n > 16 && idx_dim_ == 128 && idx_heads_ >= 1 && idx_heads_ <= 16 && B.idx_block > 0 &&
-        top_blocks > 0 && max_blocks > 0 &&
-        qsa_sel_ids_ != nullptr && qsa_sel_count_ != nullptr && qsa_sel_cap_ >= 0 &&
-        q4_score_v3_pools_ok(iq_base, pool_base, max_blocks) &&
-        !(q4_metal_qsa_score_v3_enabled() && q4_qsa_score_v3_u16_ready(pool_f16)) &&
-        q4_qsa_score_m3_u16_ready(pool_f16)) {
-        sc_u16 = reinterpret_cast<uint16_t*>(score_);
-        size_t sc_u16_cap = score_floats_ * 2u;
-        const size_t awork_floats =
-            (awork_ != nullptr) ? q4_awork_floats(buf_rows_, n_head_, head_dim_, kStageRows) : 0u;
-        if (awork_ != nullptr && ((uintptr_t(awork_) & 15u) == 0u) && awork_floats > score_floats_) {
-            sc_u16 = reinterpret_cast<uint16_t*>(awork_);
-            sc_u16_cap = awork_floats * 2u;
-        }
-        sc_stride_u16 = (max_blocks + 7) & ~7;
-        if (sc_u16 != nullptr && sc_u16_cap >= (size_t) sc_stride_u16) {
-            use_score_m3_u16 = true;
-            q_chunk = std::max(
-                1, (int) std::min<size_t>({(size_t) n, (size_t) std::max(1, buf_rows_),
-                                           sc_u16_cap / (size_t) sc_stride_u16}));
-        }
-    }
+    const MetalScoreU16Plan score_u16 = plan_metal_score_u16(
+        iq_base, pool_base, pool_f16, n, std::min(n, std::max(1, buf_rows_)),
+        B.idx_block, top_blocks, max_blocks, /*stream_mode=*/true, q_chunk);
     bool try_metal_gated = (qg_sub != nullptr && q8_sub != nullptr && q4_metal_qsa_merge_gate_q8_enabled());
     bool all_metal_gated = try_metal_gated;
     bool mid_fallback_gate = false;
@@ -11178,30 +11235,11 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
     for (int off = 0; off < n; off += q_chunk) {
         const int m = std::min(q_chunk, n - off);
 #if defined(STRATA_GPU_METAL)
-        if (use_score_m3_u16) {
-            const bool m3_ok =
-                q4_qsa_score_m3_u16(iq_base + (size_t) off * (size_t) idx_heads_ * (size_t) idx_dim_,
-                                    pool_base, pool_f16, sc_u16, sc_stride_u16, max_blocks,
-                                    idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, nullptr, false) &&
-                q4_qsa_topk_v3_u16(sc_u16, sc_stride_u16, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                                   top_blocks, B.idx_block, pos + off, m, st_, nullptr, false);
-            if (!m3_ok) {
-                if (score_ == nullptr || score_floats_ < (size_t) max_blocks) {
-                    throw std::runtime_error(
-                        "Qwen4::attn_stream_qsa: Score M3 U16 fallback requires score_ >= max_blocks");
-                }
-                const int fb_chunk =
-                    std::max(1, (int) std::min<size_t>((size_t) m, score_floats_ / (size_t) max_blocks));
-                for (int sub = 0; sub < m; sub += fb_chunk) {
-                    const int sm = std::min(fb_chunk, m - sub);
-                    qsa_score_pool(iq_base + (size_t) (off + sub) * (size_t) idx_heads_ * (size_t) idx_dim_,
-                                   pool_base, score_, max_blocks, max_blocks, B.idx_block, pos + off + sub, sm,
-                                   nullptr);
-                    q4_qsa_topk(score_, max_blocks, qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_,
-                                qsa_sel_cap_, qsa_sel_count_ + sub, top_blocks, B.idx_block,
-                                pos + off + sub, sm, st_, nullptr);
-                }
-            }
+        if (score_u16.active()) {
+            run_metal_score_u16_or_fallback(
+                score_u16, iq_base + (size_t) off * (size_t) idx_heads_ * (size_t) idx_dim_,
+                pool_base, pool_f16, max_blocks, top_blocks, B.idx_block, pos + off, m,
+                "Qwen4::attn_stream_qsa");
         } else
 #endif
         {
@@ -13127,47 +13165,13 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             throw std::logic_error("Qwen4 QSA: score_ workspace too small for recorded batch");
         }
 #if defined(STRATA_GPU_METAL)
-        uint16_t* sc_u16 = nullptr;
-        size_t sc_u16_cap = 0;
-        int sc_stride_u16 = 0;
-        void* idx_qh_scratch = nullptr;
-        size_t idx_qh_bytes = 0;
-        bool use_score_v3 = false;
-        bool use_score_m3_u16 = false;
         const void* const idx_pool_p = idx_pool_ptr(S);
         const bool pool_f16 = (S.idx_pool_f16 != nullptr);
-        const bool u16_shape_ok =
-            !pfx_p && !at && !tree_verify_ && !hk_rec && n_qsa > 16 &&
-            idx_dim_ == 128 && idx_heads_ >= 1 && idx_heads_ <= 16 && B.idx_block > 0 &&
-            top_blocks > 0 && max_blocks > 0 &&
-            qsa_sel_ids_ != nullptr && qsa_sel_count_ != nullptr && qsa_sel_cap_ >= 0 &&
-            q4_score_v3_pools_ok(idx_q_, idx_pool_p, max_blocks);
-        const bool want_score_v3 =
-            u16_shape_ok && q4_metal_qsa_score_v3_enabled() && q4_qsa_score_v3_u16_ready(pool_f16);
-        const bool want_score_m3_u16 =
-            !want_score_v3 && u16_shape_ok && q4_metal_qsa_score_m3_u16_enabled() &&
-            q4_qsa_score_m3_u16_ready(pool_f16);
-        if (want_score_v3 || want_score_m3_u16) {
-            sc_u16 = reinterpret_cast<uint16_t*>(score_);
-            sc_u16_cap = score_floats_ * 2u;
-            const size_t awork_floats =
-                (awork_ != nullptr) ? q4_awork_floats(buf_rows_, n_head_, head_dim_, kStageRows) : 0u;
-            if (awork_ != nullptr && ((uintptr_t(awork_) & 15u) == 0u) && awork_floats > score_floats_) {
-                sc_u16 = reinterpret_cast<uint16_t*>(awork_);
-                sc_u16_cap = awork_floats * 2u;
-            }
-            sc_stride_u16 = (max_blocks + 7) & ~7;
-            if (sc_u16 != nullptr && sc_u16_cap >= (size_t) sc_stride_u16) {
-                use_score_v3 = want_score_v3;
-                use_score_m3_u16 = want_score_m3_u16;
-                q_chunk = std::max(1, (int) std::min<size_t>((size_t) n_qsa, sc_u16_cap / (size_t) sc_stride_u16));
-                if (use_score_v3) {
-                    idx_qh_scratch =
-                        (idx_qraw_ != nullptr && ((uintptr_t(idx_qraw_) & 15u) == 0u)) ? idx_qraw_ : nullptr;
-                    idx_qh_bytes = (size_t) buf_rows_ * iq * sizeof(float);
-                }
-            }
-        }
+        const MetalScoreU16Plan score_u16 =
+            (!pfx_p && !at && !tree_verify_ && !hk_rec)
+                ? plan_metal_score_u16(idx_q_, idx_pool_p, pool_f16, n_qsa, n_qsa,
+                                       B.idx_block, top_blocks, max_blocks, /*stream_mode=*/false, q_chunk)
+                : MetalScoreU16Plan{};
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         void* qsa_q8p_act = nullptr;
@@ -13198,32 +13202,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 at_c = hk_at_off_ + piece;
             }
 #if defined(STRATA_GPU_METAL)
-            if (use_score_v3 || use_score_m3_u16) {
-                const bool u16_ok =
-                    (use_score_v3
-                         ? q4_qsa_score_v3_u16(idx_q_ + (size_t) off * iq, idx_pool_p, pool_f16, sc_u16,
-                                               sc_stride_u16, max_blocks, idx_heads_, idx_dim_, B.idx_block,
-                                               pos + off, m, st_, nullptr, false, idx_qh_scratch, idx_qh_bytes)
-                         : q4_qsa_score_m3_u16(idx_q_ + (size_t) off * iq, idx_pool_p, pool_f16, sc_u16,
-                                               sc_stride_u16, max_blocks, idx_heads_, idx_dim_, B.idx_block,
-                                               pos + off, m, st_, nullptr, false)) &&
-                    q4_qsa_topk_v3_u16(sc_u16, sc_stride_u16, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                                       top_blocks, B.idx_block, pos + off, m, st_, nullptr, false);
-                if (!u16_ok) {
-                    if (score_ == nullptr || score_floats_ < (size_t) max_blocks) {
-                        throw std::runtime_error("Qwen4::attn: Score U16 fallback requires score_ >= max_blocks");
-                    }
-                    const int fb_chunk =
-                        std::max(1, (int) std::min<size_t>((size_t) m, score_floats_ / (size_t) max_blocks));
-                    for (int sub = 0; sub < m; sub += fb_chunk) {
-                        const int sm = std::min(fb_chunk, m - sub);
-                        qsa_score_pool(idx_q_ + (size_t) (off + sub) * iq, idx_pool_p, score_, max_blocks, max_blocks,
-                                       B.idx_block, pos + off + sub, sm, nullptr, pfx_p);
-                        q4_qsa_topk(score_, max_blocks, qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_,
-                                    qsa_sel_cap_, qsa_sel_count_ + sub, top_blocks, B.idx_block,
-                                    pos + off + sub, sm, st_, nullptr);
-                    }
-                }
+            if (score_u16.active()) {
+                run_metal_score_u16_or_fallback(
+                    score_u16, idx_q_ + (size_t) off * iq, idx_pool_p, pool_f16, max_blocks, top_blocks,
+                    B.idx_block, pos + off, m, "Qwen4::attn");
             } else {
                 bool did_decode_u16 = false;
                 if (!pfx_p && !hk_rec && idx_pool_fp16() && S.idx_pool_f16 != nullptr &&

@@ -982,6 +982,23 @@ private:
                         , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
 #endif
                         ) const;
+#if defined(STRATA_GPU_METAL)
+    struct MetalScoreU16Plan {
+        uint16_t* sc_u16 = nullptr;
+        int sc_stride = 0;
+        void* idx_qh_scratch = nullptr;
+        size_t idx_qh_bytes = 0;
+        bool use_v3 = false;
+        bool use_m3 = false;
+        bool active() const noexcept { return use_v3 || use_m3; }
+    };
+    MetalScoreU16Plan plan_metal_score_u16(const float* iq_base, const void* pool_base, bool pool_f16,
+                                           int n_rows, int max_chunk_rows, int idx_block, int top_blocks,
+                                           int max_blocks, bool stream_mode, int& q_chunk) const;
+    void run_metal_score_u16_or_fallback(const MetalScoreU16Plan& plan, const float* iq_row,
+                                         const void* pool_base, bool pool_f16, int max_blocks, int top_blocks,
+                                         int idx_block, int64_t pos, int m, const char* caller) const;
+#endif
 #if defined(STRATA_POLY_HAS_KV_COW)
     static int kv_cow_env_state() noexcept;  // -1 = unset/empty (CUDA), 0 = explicit off, 1 = explicit on
     int kv_cow_env_state_ = kv_cow_env_state();
