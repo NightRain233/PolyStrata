@@ -7,11 +7,14 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_prof_bytes.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
+#include "quantized.hpp"
 #include "repack.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/types.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -23,10 +26,13 @@ namespace {
 
 constexpr const char* kLibName = "poly_moe_a10";
 constexpr const char* kN16LibName = "poly_moe_a10_n16";
+constexpr const char* kN16OptLibName = "poly_moe_a10_n16_opt";
 constexpr size_t kMidBytes = 128ULL * 2048ULL * 2ULL;  // 512 KiB (e.g. rr<=256, n_ff_exp<=1024 or rr<=128, n_ff_exp<=2048)
 
 std::atomic<int> g_override_moe_a10_q3{-1};
+std::atomic<int> g_override_moe_n16_adaptive{-1};
 std::atomic<size_t> g_warmed_n16_pipelines{0};
+std::atomic<size_t> g_warmed_n16_opt_pipelines{0};
 
 const char* moe_a10_type_tag(int type) noexcept {
     switch (type) {
@@ -59,7 +65,7 @@ struct MoeA10Args {
     uint64_t up_off = 0;
     int32_t ni = 0;
     int32_t no = 0;
-    int32_t n_groups_cap = 0;
+    int32_t n_groups_cap = 0;  // In moe_a10_n16_opt kernels, carries persistent grid_y stride (>= 1).
     int32_t n_used = 8;
 };
 static_assert(sizeof(MoeA10Args) == 72);
@@ -138,6 +144,27 @@ bool moe_a10_n16_ready() noexcept {
     return ok;
 }
 
+bool moe_a10_n16_opt_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            if (!moe_a10_ready()) return false;
+            std::string err;
+            const auto& src = metal_detail::moe_a10_n16_opt_source();
+            auto ok_p = [&](const char* name, uint32_t min_th) -> bool {
+                auto* p = strata::poly::metal_detail::pipeline(kN16OptLibName, src.c_str(), name, err);
+                return p != nullptr && gpu::metal::max_threads(p) >= min_th;
+            };
+            return ok_p("poly_a10_moe_gu_direct_n16_opt_q4_K", 128u) &&
+                   ok_p("poly_a10_moe_gu_direct_n16_opt_q5_K", 128u) &&
+                   ok_p("poly_a10_moe_dn_n16_opt_q5_K", 64u) &&
+                   ok_p("poly_a10_moe_dn_n16_opt_q6_K", 64u);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 }  // namespace
 
 namespace metal_detail {
@@ -152,8 +179,17 @@ const std::string& moe_a10_n16_source() {
     return src;
 }
 
+const std::string& moe_a10_n16_opt_source() {
+    static const std::string src = read_source(STRATA_POLY_MOE_A10_N16_OPT_SOURCE);
+    return src;
+}
+
 size_t moe_a10_warmed_n16_pipelines_for_test() noexcept {
     return g_warmed_n16_pipelines.load(std::memory_order_relaxed);
+}
+
+size_t moe_a10_warmed_n16_opt_pipelines_for_test() noexcept {
+    return g_warmed_n16_opt_pipelines.load(std::memory_order_relaxed);
 }
 
 size_t moe_a10_scratch_allocated_bytes() noexcept {
@@ -189,10 +225,11 @@ bool moe_a10_gu_direct_raw(int gu_type, const void* const* table, uint64_t gate_
         return false;
     }
     if (n_embd < 256 || (n_embd % 256) != 0 || n_ff_exp < 1) return false;
+    const bool use_opt = planar_moe_n16 && metal_moe_n16_adaptive_enabled();
     if (planar_moe_n16) {
         if ((gu_type != 12 && gu_type != 13) || (n_ff_exp & 15) != 0) return false;
         if ((gate_off & 15ULL) != 0ULL || (up_off & 15ULL) != 0ULL) return false;
-        if (!moe_a10_n16_ready()) return false;
+        if (!use_opt && !moe_a10_n16_ready()) return false;
     } else {
         metal_planar_moe_n16_guard_table("moe_a10_gu_direct_raw", gu_type, table, gate_off, 1, nullptr);
         metal_planar_moe_n16_guard_table("moe_a10_gu_direct_raw", gu_type, table, up_off, 1, nullptr);
@@ -227,10 +264,20 @@ bool moe_a10_gu_direct_raw(int gu_type, const void* const* table, uint64_t gate_
     const size_t sizes[4] = {0ULL, kernels::kMmvqIdsGroupBytes, x_b, mid_b};
 
     if (planar_moe_n16) {
-        const char* kname = (gu_type == 12) ? "poly_a10_moe_gu_direct_n16_q4_K" : "poly_a10_moe_gu_direct_n16_q5_K";
-        dispatch(kN16LibName, moe_a10_n16_source(), kname, a, stream,
-                 {uint32_t(n_ff_exp / 16), uint32_t(count), 1u}, 128u,
-                 {a.p, 4u, true, table, modes, sizes, true});
+        if (use_opt) {
+            const int grid_y = std::max(1, std::min<int>(count, (n_tok <= 5) ? 28 : 48));
+            a.n_groups_cap = grid_y;
+            const char* kname = (gu_type == 12) ? "poly_a10_moe_gu_direct_n16_opt_q4_K"
+                                                : "poly_a10_moe_gu_direct_n16_opt_q5_K";
+            dispatch(kN16OptLibName, moe_a10_n16_opt_source(), kname, a, stream,
+                     {uint32_t(n_ff_exp / 16), uint32_t(grid_y), 1u}, 128u,
+                     {a.p, 4u, true, table, modes, sizes, true});
+        } else {
+            const char* kname = (gu_type == 12) ? "poly_a10_moe_gu_direct_n16_q4_K" : "poly_a10_moe_gu_direct_n16_q5_K";
+            dispatch(kN16LibName, moe_a10_n16_source(), kname, a, stream,
+                     {uint32_t(n_ff_exp / 16), uint32_t(count), 1u}, 128u,
+                     {a.p, 4u, true, table, modes, sizes, true});
+        }
     } else {
         char kname[48];
         std::snprintf(kname, sizeof kname, "poly_a10_moe_gu_direct_%s", tag);
@@ -251,9 +298,10 @@ bool moe_a10_down_raw(int d_type, const void* const* table, uint64_t down_off,
     if (!tag || !table || !group_buf || !mid_h || !d_out) return false;
     if (count <= 0 || count > 256 || n_used < 1) return false;
     if (n_ff_exp < 256 || (n_ff_exp % 256) != 0 || n_embd < 1) return false;
+    const bool use_opt = planar_moe_n16 && metal_moe_n16_adaptive_enabled();
     if (planar_moe_n16) {
         if ((d_type != 13 && d_type != 14) || (n_embd & 15) != 0 || (down_off & 15ULL) != 0ULL) return false;
-        if (!moe_a10_n16_ready()) return false;
+        if (!use_opt && !moe_a10_n16_ready()) return false;
     } else {
         metal_planar_moe_n16_guard_table("moe_a10_down_raw", d_type, table, down_off, 1, nullptr);
         if (planar_q6_n8) {
@@ -293,10 +341,21 @@ bool moe_a10_down_raw(int d_type, const void* const* table, uint64_t down_off,
     const size_t sizes[4] = {0ULL, kernels::kMmvqIdsGroupBytes, mid_b, out_b};
 
     if (planar_moe_n16) {
-        const char* kname = (d_type == 13) ? "poly_a10_moe_dn_n16_q5_K" : "poly_a10_moe_dn_n16_q6_K";
-        dispatch(kN16LibName, moe_a10_n16_source(), kname, a, stream,
-                 {uint32_t(n_embd / 16), uint32_t(count), 1u}, 64u,
-                 {a.p, 4u, true, table, modes, sizes, true});
+        if (use_opt) {
+            const int n_tok_eff = std::max(1, (count + n_used - 1) / n_used);
+            const int grid_y = std::max(1, std::min<int>(count, (n_tok_eff <= 5) ? 28 : 48));
+            a.n_groups_cap = grid_y;
+            const char* kname = (d_type == 13) ? "poly_a10_moe_dn_n16_opt_q5_K"
+                                               : "poly_a10_moe_dn_n16_opt_q6_K";
+            dispatch(kN16OptLibName, moe_a10_n16_opt_source(), kname, a, stream,
+                     {uint32_t(n_embd / 16), uint32_t(grid_y), 1u}, 64u,
+                     {a.p, 4u, true, table, modes, sizes, true});
+        } else {
+            const char* kname = (d_type == 13) ? "poly_a10_moe_dn_n16_q5_K" : "poly_a10_moe_dn_n16_q6_K";
+            dispatch(kN16LibName, moe_a10_n16_source(), kname, a, stream,
+                     {uint32_t(n_embd / 16), uint32_t(count), 1u}, 64u,
+                     {a.p, 4u, true, table, modes, sizes, true});
+        }
     } else {
         char kname[64];
         if (planar_q6_n8) {
@@ -348,6 +407,29 @@ void metal_moe_a10_set_q3_override(int v) noexcept {
     g_override_moe_a10_q3.store(v, std::memory_order_relaxed);
 }
 
+bool metal_moe_n16_adaptive_flag_on() noexcept {
+    const int ov = g_override_moe_n16_adaptive.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = strata::poly::env::env_tri("STRATA_METAL_MOE_N16_ADAPTIVE");
+    return env == 1;
+}
+
+void metal_moe_n16_adaptive_set_override(int v) noexcept {
+    g_override_moe_n16_adaptive.store(v, std::memory_order_relaxed);
+}
+
+bool metal_moe_n16_adaptive_enabled() noexcept {
+    if (!metal_moe_n16_adaptive_flag_on()) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!metal_moe_a10_enabled()) return false;
+    try {
+        if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    } catch (...) {
+        return false;
+    }
+    return moe_a10_n16_opt_ready();
+}
+
 void warm_moe_a10_pipelines() {
     if (!metal_moe_a10_enabled()) return;
     static const bool warmed_pipes = [] {
@@ -378,18 +460,33 @@ void warm_moe_a10_pipelines() {
         (void) warmed_n8;
     }
     if (metal_planar_moe_n16_enabled()) {
-        static const bool warmed_n16 = [] {
-            const auto& src = metal_detail::moe_a10_n16_source();
-            std::string err;
-            size_t ok_n = 0;
-            for (const char* k : {"poly_a10_moe_gu_direct_n16_q4_K", "poly_a10_moe_gu_direct_n16_q5_K",
-                                  "poly_a10_moe_dn_n16_q5_K", "poly_a10_moe_dn_n16_q6_K"}) {
-                if (strata::poly::metal_detail::pipeline(kN16LibName, src.c_str(), k, err) != nullptr) ++ok_n;
-            }
-            g_warmed_n16_pipelines.fetch_add(ok_n, std::memory_order_relaxed);
-            return true;
-        }();
-        (void) warmed_n16;
+        if (metal_moe_n16_adaptive_flag_on() && !metal_detail::metal_force_m3_enabled()) {
+            static const bool warmed_n16_opt = [] {
+                const auto& src = metal_detail::moe_a10_n16_opt_source();
+                std::string err;
+                size_t ok_n = 0;
+                for (const char* k : {"poly_a10_moe_gu_direct_n16_opt_q4_K", "poly_a10_moe_gu_direct_n16_opt_q5_K",
+                                      "poly_a10_moe_dn_n16_opt_q5_K", "poly_a10_moe_dn_n16_opt_q6_K"}) {
+                    if (strata::poly::metal_detail::pipeline(kN16OptLibName, src.c_str(), k, err) != nullptr) ++ok_n;
+                }
+                g_warmed_n16_opt_pipelines.fetch_add(ok_n, std::memory_order_relaxed);
+                return true;
+            }();
+            (void) warmed_n16_opt;
+        } else {
+            static const bool warmed_n16 = [] {
+                const auto& src = metal_detail::moe_a10_n16_source();
+                std::string err;
+                size_t ok_n = 0;
+                for (const char* k : {"poly_a10_moe_gu_direct_n16_q4_K", "poly_a10_moe_gu_direct_n16_q5_K",
+                                      "poly_a10_moe_dn_n16_q5_K", "poly_a10_moe_dn_n16_q6_K"}) {
+                    if (strata::poly::metal_detail::pipeline(kN16LibName, src.c_str(), k, err) != nullptr) ++ok_n;
+                }
+                g_warmed_n16_pipelines.fetch_add(ok_n, std::memory_order_relaxed);
+                return true;
+            }();
+            (void) warmed_n16;
+        }
     }
     (void) moe_a10_scratch().ensure();
 }
@@ -399,7 +496,7 @@ bool metal_moe_a10_fits(int gu_type, int d_type, int n_embd, int n_ff_exp, int n
     if (!metal_moe_a10_enabled()) return false;
     if (planar_moe_n16) {
         if ((gu_type != 12 && gu_type != 13) || (d_type != 13 && d_type != 14)) return false;
-        if (!moe_a10_n16_ready()) return false;
+        if (!metal_moe_n16_adaptive_enabled() && !moe_a10_n16_ready()) return false;
     } else {
         if (!moe_a10_type_tag(gu_type) || !moe_a10_type_tag(d_type)) return false;
     }

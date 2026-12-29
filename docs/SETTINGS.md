@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (594)
+## Switches you can turn on (596)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -212,6 +212,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_DENSE_I8_WCACHE_MIB` | number | Mac | - |
 | `STRATA_METAL_DF2_CAUSAL_TRIM_BLK` | on / off | Mac | - |
 | `STRATA_METAL_DF2_COMPACT_HEAD` | on / off | Mac | - |
+| `STRATA_METAL_DF2_PLANAR_Q8_K8` | on / off | Mac | - |
 | `STRATA_METAL_DISK_KV_DIRECT_MOUNT` | on / off | Mac | - |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
 | `STRATA_METAL_FAST_MATH` | text | Mac | - |
@@ -248,6 +249,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_MOE_DQ_MIN_ROWS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MOE_I8` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MOE_I8_MIN_ROWS` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MOE_N16_ADAPTIVE` | on / off | Mac | - |
 | `STRATA_METAL_MOE_SLC4_DN_K` | number | Mac | - |
 | `STRATA_METAL_MPP_VERIFY` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |

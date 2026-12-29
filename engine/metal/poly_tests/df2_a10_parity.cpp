@@ -7,10 +7,12 @@
 //     live Metal 4 COOP_K4 GEMM + Split-K + v2 M=17..32 + ICB Graph + synthetic E2E on Apple10)
 //   - Q4_0 fast-path regression check alongside DF2_CONV_VEC & DF2_KV_FP16
 #include "test_utils.hpp"
+#include "../src/poly/dense_a10.hpp"
 #include "../src/poly/df2_batch_a10.hpp"
 #include "../src/poly/dflash2_a10_test.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
+#include "../src/poly/repack.hpp"
 #include "dflash2_poly.hpp"
 #include "strata/gpu/metal.hpp"
 
@@ -103,6 +105,9 @@ struct ResetOverrides {
         md::df2_attn_mpp_set_override(-1);
         md::df2_select_fast_set_override(-1);
         md::df2_head_q6k_n8_wide_set_override(-1);
+        p::metal_df2_planar_q8_k8_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+        md::set_metal_force_m3_override_for_test(-1);
         p::metal_df2_batch_m32_nosk_set_override(-1);
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);
@@ -1885,6 +1890,487 @@ int test_df2_opt_select_fast_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+int test_df2_planar_q8_k8_parity_and_e2e(g::Stream s, std::mt19937& rng, bool is_a10) {
+    int bad = 0;
+    ResetOverrides guard;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL df2_planar_q8_k8: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // 1) Policy gating: strictly Default-OFF, FORCE_M3=1 fails closed, non-Apple10 fails closed.
+    if (std::getenv("STRATA_METAL_DF2_PLANAR_Q8_K8") == nullptr) {
+        expect(!p::metal_df2_planar_q8_k8_flag_on(), "must default OFF when unset");
+        expect(!p::metal_df2_planar_q8_k8_enabled(), "enabled() must default OFF when unset");
+    }
+    p::metal_df2_planar_q8_k8_set_override(0);
+    expect(!p::metal_df2_planar_q8_k8_flag_on(), "override=0 must disable flag_on");
+    expect(!p::metal_df2_planar_q8_k8_enabled(), "override=0 must disable enabled");
+
+    // 2) CPU pack bit-exactness vs manual BF16->GGML Q8_0 + repack_q8_0_to_k8_cpu (runs on all Macs!)
+    {
+        const struct { int rows; int cols; } pack_shapes[] = {
+            {1, 256}, {16, 512}, {37, 1024}, {64, 2048},
+        };
+        std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+        for (const auto& ps : pack_shapes) {
+            std::vector<uint16_t> bf16(size_t(ps.rows) * size_t(ps.cols));
+            for (auto& h : bf16) h = f32_to_bf16(dist(rng));
+            // Inject exact zero block & edge values
+            for (int i = 0; i < 32; ++i) bf16[size_t(i)] = 0u;
+            bf16[32] = f32_to_bf16(127.0f);
+            bf16[33] = f32_to_bf16(-127.0f);
+
+            const size_t nblk_row = size_t(ps.cols / 32);
+            const size_t mat_bytes = size_t(ps.rows) * nblk_row * 34u;
+            std::vector<uint8_t> got_k8(mat_bytes, 0xCC);
+            md::df2_bf16_to_tile_q8_k8_cpu(bf16.data(), got_k8.data(), ps.rows, ps.cols);
+
+            std::vector<uint8_t> ggml_q8(mat_bytes, 0);
+            for (int r = 0; r < ps.rows; ++r) {
+                for (size_t b = 0; b < nblk_row; ++b) {
+                    const uint16_t* sp = bf16.data() + size_t(r) * size_t(ps.cols) + b * 32u;
+                    float v[32], amax = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        uint32_t u = uint32_t(sp[i]) << 16u;
+                        std::memcpy(&v[i], &u, 4);
+                        amax = std::max(amax, std::fabs(v[i]));
+                    }
+                    const float d = amax / 127.0f;
+                    const uint16_t df16 = ggml_fp32_to_fp16(d);
+                    const float inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+                    uint8_t* blk = ggml_q8.data() + (size_t(r) * nblk_row + b) * 34u;
+                    std::memcpy(blk, &df16, 2);
+                    for (int i = 0; i < 32; ++i) {
+                        blk[2 + i] = uint8_t(int8_t(std::clamp(int(std::rint(v[i] * inv)), -127, 127)));
+                    }
+                }
+            }
+            std::vector<uint8_t> ref_k8(mat_bytes, 0x33);
+            p::repack_q8_0_to_k8_cpu(ggml_q8.data(), ref_k8.data(), ps.cols, ps.rows);
+            if (got_k8 != ref_k8) {
+                std::printf("FAIL df2_planar_q8_k8 cpu_pack (%dx%d): byte mismatch vs repack_q8_0_to_k8_cpu\n",
+                            ps.rows, ps.cols);
+                ++bad;
+            }
+        }
+    }
+
+    const bool mpp_a10 = is_a10 && !md::metal_force_m3_enabled() &&
+                         md::mm_backend() == md::MmBackend::Metal4Mpp;
+    if (!mpp_a10) {
+        p::metal_dense_a10_set_override(1);
+        p::metal_df2_planar_q8_k8_set_override(1);
+        expect(!p::metal_df2_planar_q8_k8_enabled(), "non-Apple10/FORCE_M3 must stay OFF even with override=1");
+        std::printf("df2_planar_q8_k8_parity: CPU pack + non-Apple10/FORCE_M3 gate %s\n", bad ? "FAIL" : "OK");
+        return bad;
+    }
+
+    p::metal_dense_a10_set_override(1);
+    p::metal_df2_planar_q8_k8_set_override(1);
+    expect(p::metal_df2_planar_q8_k8_flag_on(), "override=1 must enable flag_on");
+    expect(p::metal_df2_planar_q8_k8_enabled(), "override=1 + dense_a10=1 must enable on Apple10");
+
+    md::set_metal_force_m3_override_for_test(1);
+    expect(!p::metal_df2_planar_q8_k8_enabled(), "FORCE_M3=1 must disable df2_planar_q8_k8");
+    md::set_metal_force_m3_override_for_test(-1);
+
+    p::metal_dense_a10_set_override(0);
+    expect(!p::metal_df2_planar_q8_k8_enabled(), "dense_a10=0 must disable df2_planar_q8_k8");
+    p::metal_dense_a10_set_override(1);
+    p::warm_dense_a10_pipelines();
+
+    // 3) Direct TileQ8_0_K8 GEMM parity: 1-mat, 2-mat, 3-mat across ncols={1,2,4,7,8,12,16,48,96}
+    //    (both xh_in != nullptr and xh_in == nullptr FP32 fallback, plus allow_sk=true/false + 3x ICB replay)
+    {
+        struct MatGroup { const char* tag; int n_in; std::vector<int> n_outs; };
+        const MatGroup groups[] = {
+            {"1m_2048x256_sel",      2048, {256}},
+            {"1m_2048x2048_o",       2048, {2048}},
+            {"1m_6144x512_dn",       6144, {512}},
+            {"2m_2048x256_256_kv",   2048, {256, 256}},
+            {"2m_2048x2048_2048_gu", 2048, {2048, 2048}},
+            {"3m_2048x1024_256_256", 2048, {1024, 256, 256}},
+            {"1m_512x128_tiny",       512, {128}},
+        };
+        const int ncols_list[] = {1, 2, 4, 7, 8, 12, 16, 48, 96};
+        std::uniform_real_distribution<float> wdist(-0.4f, 0.4f);
+
+        for (const auto& grp : groups) {
+            const int n_mats = int(grp.n_outs.size());
+            const int n_in = grp.n_in;
+            const size_t nblk_row = size_t(n_in / 32);
+            std::vector<std::unique_ptr<Buffer>> d_w;
+            std::vector<std::vector<float>> w_deq(static_cast<size_t>(n_mats));
+            const void* ws[3]{};
+            int n_outs[3]{};
+            std::vector<size_t> w_bytes(static_cast<size_t>(n_mats));
+
+            for (int j = 0; j < n_mats; ++j) {
+                n_outs[j] = grp.n_outs[size_t(j)];
+                std::vector<uint16_t> bf16(size_t(n_outs[j]) * size_t(n_in));
+                for (auto& h : bf16) h = f32_to_bf16(wdist(rng));
+                w_bytes[size_t(j)] = size_t(n_outs[j]) * nblk_row * 34u;
+                std::vector<uint8_t> k8(w_bytes[size_t(j)]);
+                md::df2_bf16_to_tile_q8_k8_cpu(bf16.data(), k8.data(), n_outs[j], n_in);
+
+                // Dequantize exact quantized Q8_0 weights for FP32 CPU reference
+                w_deq[size_t(j)].resize(size_t(n_outs[j]) * size_t(n_in));
+                for (int r = 0; r < n_outs[j]; ++r) {
+                    for (size_t b = 0; b < nblk_row; ++b) {
+                        const uint16_t* sp = bf16.data() + size_t(r) * size_t(n_in) + b * 32u;
+                        float v[32], amax = 0.0f;
+                        for (int i = 0; i < 32; ++i) {
+                            uint32_t u = uint32_t(sp[i]) << 16u;
+                            std::memcpy(&v[i], &u, 4);
+                            amax = std::max(amax, std::fabs(v[i]));
+                        }
+                        const float d = amax / 127.0f;
+                        const float d_h = ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
+                        const float inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+                        for (int i = 0; i < 32; ++i) {
+                            const int q = std::clamp(int(std::rint(v[i] * inv)), -127, 127);
+                            w_deq[size_t(j)][size_t(r) * size_t(n_in) + b * 32u + size_t(i)] = float(q) * d_h;
+                        }
+                    }
+                }
+
+                d_w.push_back(std::make_unique<Buffer>(w_bytes[size_t(j)]));
+                d_w.back()->put(k8.data(), w_bytes[size_t(j)]);
+                p::metal_planar_pack_register(d_w.back()->ptr, w_bytes[size_t(j)],
+                                              p::PlanarPackFormat::Q8_0_K8, n_in, n_outs[j]);
+                ws[j] = d_w.back()->ptr;
+            }
+
+            struct UnregGuard {
+                std::vector<std::unique_ptr<Buffer>>& bufs;
+                const std::vector<size_t>& bytes;
+                ~UnregGuard() {
+                    for (size_t i = 0; i < bufs.size(); ++i) {
+                        p::metal_planar_pack_unregister_range(bufs[i]->ptr, bytes[i]);
+                    }
+                }
+            } unreg{d_w, w_bytes};
+
+            for (int ncols : ncols_list) {
+                auto h_x = rand_vec(size_t(ncols) * size_t(n_in), rng, -1.0f, 1.0f);
+                Buffer d_x(h_x);
+                Buffer d_xh(size_t(ncols) * size_t(n_in) * sizeof(uint16_t));
+                md::df2_f32_to_half_raw(d_x.as<float>(), d_xh.ptr, int64_t(ncols) * int64_t(n_in), s);
+
+                // FP32 CPU reference
+                std::vector<std::vector<float>> y_ref(static_cast<size_t>(n_mats));
+                for (int j = 0; j < n_mats; ++j) {
+                    y_ref[size_t(j)].resize(size_t(ncols) * size_t(n_outs[j]));
+                    for (int c = 0; c < ncols; ++c) {
+                        const float* xr = h_x.data() + size_t(c) * size_t(n_in);
+                        for (int r = 0; r < n_outs[j]; ++r) {
+                            const float* wr = w_deq[size_t(j)].data() + size_t(r) * size_t(n_in);
+                            double acc = 0.0;
+                            for (int k_i = 0; k_i < n_in; ++k_i) acc += double(wr[k_i]) * double(xr[k_i]);
+                            y_ref[size_t(j)][size_t(c) * size_t(n_outs[j]) + size_t(r)] = float(acc);
+                        }
+                    }
+                }
+
+                std::vector<std::unique_ptr<Buffer>> d_y;
+                float* ys[3]{};
+                for (int j = 0; j < n_mats; ++j) {
+                    d_y.push_back(std::make_unique<Buffer>(size_t(ncols) * size_t(n_outs[j]) * sizeof(float)));
+                    ys[j] = d_y.back()->as<float>();
+                }
+
+                // Mode 0: xh_in != null, allow_sk = true; Mode 1: xh_in != null, allow_sk = false;
+                // Mode 2: xh_in == null (FP32 fallback) on representative ncols {2, 8, 48}
+                const int n_modes = (ncols == 2 || ncols == 8 || ncols == 48) ? 3 : 2;
+                for (int mode = 0; mode < n_modes; ++mode) {
+                    const bool allow_sk = (mode != 1);
+                    const void* xh_arg = (mode == 2) ? nullptr : d_xh.ptr;
+                    const float* f32_arg = (mode == 2) ? d_x.as<float>() : nullptr;
+                    for (int j = 0; j < n_mats; ++j) {
+                        ck(g::memset_async(ys[j], 0xFF, size_t(ncols) * size_t(n_outs[j]) * sizeof(float), s));
+                    }
+                    const bool ok = md::df2_test_planar_q8_k8_gemm(
+                        ws, xh_arg, f32_arg, ys, n_outs, n_mats, n_in, ncols, allow_sk, s);
+                    if (!ok) {
+                        std::printf("FAIL df2_planar_q8_k8 %s ncols=%d mode=%d: dispatch returned false\n",
+                                    grp.tag, ncols, mode);
+                        ++bad;
+                        continue;
+                    }
+                    ck(g::stream_synchronize(s));
+                    std::vector<std::vector<float>> eager(static_cast<size_t>(n_mats));
+                    for (int j = 0; j < n_mats; ++j) {
+                        eager[size_t(j)] = d_y[size_t(j)]->read<float>(size_t(ncols) * size_t(n_outs[j]));
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof lbl, "df2_k8_%s_M%d_m%d_j%d", grp.tag, ncols, mode, j);
+                        bad += compare_rel(eager[size_t(j)], y_ref[size_t(j)], 4e-3f, lbl);
+                    }
+
+                    // 3x bitwise-identical Metal ICB capture & replay on mode 0 for ncols in {8, 48}
+                    if (mode == 0 && (ncols == 8 || ncols == 48)) {
+                        g::Graph gr = nullptr;
+                        g::GraphExec ex = nullptr;
+                        ck(g::begin_capture(s));
+                        const bool cap_ok = md::df2_test_planar_q8_k8_gemm(
+                            ws, d_xh.ptr, nullptr, ys, n_outs, n_mats, n_in, ncols, true, s);
+                        ck(g::end_capture(s, &gr));
+                        if (!cap_ok) {
+                            if (gr) g::graph_destroy(gr);
+                            std::printf("FAIL df2_planar_q8_k8 ICB capture %s ncols=%d\n", grp.tag, ncols);
+                            ++bad;
+                            continue;
+                        }
+                        ck(g::graph_instantiate(&ex, gr));
+                        ck(g::graph_destroy(gr));
+                        for (int rep = 0; rep < 3; ++rep) {
+                            for (int j = 0; j < n_mats; ++j) {
+                                ck(g::memset_async(ys[j], 0xFF, size_t(ncols) * size_t(n_outs[j]) * sizeof(float), s));
+                            }
+                            ck(g::graph_launch(ex, s));
+                            ck(g::stream_synchronize(s));
+                            for (int j = 0; j < n_mats; ++j) {
+                                auto got = d_y[size_t(j)]->read<float>(size_t(ncols) * size_t(n_outs[j]));
+                                if (std::memcmp(got.data(), eager[size_t(j)].data(),
+                                                got.size() * sizeof(float)) != 0) {
+                                    std::printf("FAIL df2_planar_q8_k8 ICB replay %s M=%d j=%d rep=%d\n",
+                                                grp.tag, ncols, j, rep);
+                                    ++bad;
+                                }
+                            }
+                        }
+                        ck(g::graph_exec_destroy(ex));
+                    }
+                }
+            }
+        }
+        expect(md::dense_a10_tile_arrive_all_zero(), "DenseA10Scratch::tile_arrive must remain all-zero after sk=2");
+    }
+
+    // 4) Full synthetic DFlash2Drafter E2E: baseline Q8_0 vs STRATA_METAL_DF2_PLANAR_Q8_K8=1
+    //    (covers n_ctx=48 > 32 prefill chunking, n_ctx=2 small-M SIMT, 2x ICB draft, draft_chain,
+    //     4-slot draft_slots M=32, context_slot_async, +0 B weight VRAM, and clean registry unregister!)
+    {
+        SynthDf2Fixture fx(rng);
+        const int TAP_N = 2 * fx.N;
+        const int n_ctx = 48;  // > 32 to exercise prefill chunking!
+        const int n_new = 2;   // in [1, 3] to exercise small-M SIMT!
+        auto h_taps_ctx = rand_vec(size_t(n_ctx) * size_t(TAP_N), rng, -0.5f, 0.5f);
+        auto h_taps_step = rand_vec(size_t(n_new) * size_t(TAP_N), rng, -0.5f, 0.5f);
+        auto h_taps_async = rand_vec(size_t(40) * size_t(TAP_N), rng, -0.5f, 0.5f);
+        Buffer d_taps_ctx(h_taps_ctx), d_taps_step(h_taps_step), d_taps_async(h_taps_async);
+        Buffer d_embed(fx.embed), d_head(fx.head);
+
+        struct E2eOut {
+            uint64_t vram = 0;
+            std::vector<float> fn_fp16_exact;
+            std::vector<float> prob_fp16_exact;
+            std::vector<float> fn_solo;
+            std::vector<float> prob_solo, prob_chain;
+            std::vector<float> prob_ms[4];
+            std::vector<float> prob_batch;
+        };
+        auto h_taps_step4 = rand_vec(size_t(4) * size_t(TAP_N), rng, -0.5f, 0.5f);
+        Buffer d_taps_step4(h_taps_step4);
+        auto run_e2e = [&](bool planar_on, p::DFlash2Drafter::WeightQuant wq, E2eOut& out, const char* tag) -> bool {
+            md::df2_a10_set_override(1);
+            md::df2_q8_v2_set_override(1);
+            md::df2_conv_vec_set_override(1);
+            md::df2_kv_fp16_set_override(1);
+            p::metal_df2_planar_q8_k8_set_override(planar_on ? 1 : 0);
+
+            p::DFlash2Drafter d;
+            std::string err;
+            p::DFlash2Drafter::LoadOptions opt;
+            opt.quant = wq;
+            opt.target_n_layer = 8;
+            if (!d.load(fx.dir.string(), 0, err, opt)) {
+                std::printf("FAIL %s load: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.bind_device_embed(d_embed.ptr, 0u, fx.V, err) ||
+                !d.bind_head(d_head.ptr, 0u, fx.V, {}, err)) {
+                std::printf("FAIL %s bind: %s\n", tag, err.c_str());
+                return false;
+            }
+            // Sub-test A: n_ctx=16, n_new=4 (both DF2_A10 and planar_q8_k8 use FP16 activations -> tight parity!)
+            d.reset();
+            out.vram = d.vram_bytes();
+            if (!d.context(d_taps_ctx.as<float>(), 16, 0, err)) {
+                std::printf("FAIL %s context(16): %s\n", tag, err.c_str());
+                return false;
+            }
+            std::vector<int32_t> tok4(size_t(fx.B - 1));
+            out.prob_fp16_exact.resize(size_t(fx.B - 1));
+            if (!d.draft(d_taps_step4.as<float>(), 4, 16, 5, tok4.data(), out.prob_fp16_exact.data(), err) ||
+                !d.draft(d_taps_step4.as<float>(), 4, 16, 5, tok4.data(), out.prob_fp16_exact.data(), err)) {
+                std::printf("FAIL %s draft(n_new=4): %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.debug_final_hidden(out.fn_fp16_exact, err)) {
+                std::printf("FAIL %s debug_final_hidden(16): %s\n", tag, err.c_str());
+                return false;
+            }
+
+            // Sub-test B: n_ctx=48 (>32 prefill chunking) + n_new=2 (1..3 SIMT) + chain + async + batch + M=32 slots
+            d.reset();
+            if (!d.context(d_taps_ctx.as<float>(), n_ctx, 0, err)) {
+                std::printf("FAIL %s context(48): %s\n", tag, err.c_str());
+                return false;
+            }
+            std::vector<int32_t> tok(size_t(fx.B - 1));
+            out.prob_solo.resize(size_t(fx.B - 1));
+            if (!d.draft(d_taps_step.as<float>(), n_new, n_ctx, 5, tok.data(), out.prob_solo.data(), err) ||
+                !d.draft(d_taps_step.as<float>(), n_new, n_ctx, 5, tok.data(), out.prob_solo.data(), err)) {
+                std::printf("FAIL %s draft(n_new=2): %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.debug_final_hidden(out.fn_solo, err)) {
+                std::printf("FAIL %s debug_final_hidden: %s\n", tag, err.c_str());
+                return false;
+            }
+            std::vector<int32_t> tok_c(size_t(fx.B - 1));
+            out.prob_chain.resize(size_t(fx.B - 1));
+            if (!d.draft_chain(n_ctx + n_new + fx.B - 1, tok.back(), tok_c.data(), out.prob_chain.data(), err)) {
+                std::printf("FAIL %s draft_chain: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.context_slot_async(1, d_taps_async.as<float>(), 40, 0, err) || !d.context_wait(err)) {
+                std::printf("FAIL %s context_slot_async: %s\n", tag, err.c_str());
+                return false;
+            }
+            p::DFlash2Drafter::BatchSlotReq breqs[2]{};
+            breqs[0] = {0, 0, 0, n_ctx + n_new, 5};
+            breqs[1] = {1, 0, 0, 40, 7};
+            std::vector<int32_t> btok(size_t(2 * (fx.B - 1)));
+            out.prob_batch.resize(size_t(2 * (fx.B - 1)));
+            if (!d.draft_batch(nullptr, breqs, 2, btok.data(), out.prob_batch.data(), fx.B - 1, err) ||
+                !d.draft_batch(nullptr, breqs, 2, btok.data(), out.prob_batch.data(), fx.B - 1, err)) {
+                std::printf("FAIL %s draft_batch: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.init_slot_rings(4, err) || !d.copy_slot_ring(0, 1, err) ||
+                !d.copy_slot_ring(0, 2, err) || !d.copy_slot_ring(0, 3, err)) {
+                std::printf("FAIL %s init_slot_rings: %s\n", tag, err.c_str());
+                return false;
+            }
+            p::DFlash2Drafter::SlotDraftItem items[4]{};
+            std::vector<int32_t> mtok[4];
+            for (int si = 0; si < 4; ++si) {
+                mtok[si].resize(size_t(fx.B - 1));
+                out.prob_ms[si].resize(size_t(fx.B - 1));
+                items[si] = {si, (si == 0) ? d_taps_step.as<float>() : nullptr, (si == 0) ? 2 : 0,
+                             n_ctx + n_new, 5 + si, mtok[si].data(), out.prob_ms[si].data()};
+            }
+            if (!d.draft_slots(items, 4, fx.B - 1, err) || !d.draft_slots(items, 4, fx.B - 1, err)) {
+                std::printf("FAIL %s draft_slots(M=32): %s\n", tag, err.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        E2eOut ref_out{}, k8_out{}, bf16_out{};
+        if (!run_e2e(false, p::DFlash2Drafter::WeightQuant::kQ8_0, ref_out, "e2e_base_q8") ||
+            !run_e2e(false, p::DFlash2Drafter::WeightQuant::kBF16, bf16_out, "e2e_bf16_ref") ||
+            !run_e2e(true,  p::DFlash2Drafter::WeightQuant::kQ8_0, k8_out, "e2e_planar_q8_k8")) {
+            ++bad;
+        } else {
+            expect(k8_out.vram == ref_out.vram, "planar_q8_k8 must use +0 B extra weight VRAM vs base Q8_0");
+            // Tight FP16-vs-FP16 parity when both paths use FP16 activations (n_ctx=16, n_new=4)
+            bad += compare_cos_rmse(k8_out.fn_fp16_exact, ref_out.fn_fp16_exact, 0.99999, 2e-3,
+                                    "e2e_planar_k8_fp16_exact_fn");
+            bad += compare_rel(k8_out.prob_fp16_exact, ref_out.prob_fp16_exact, 3e-3f,
+                               "e2e_planar_k8_fp16_exact_prob");
+            // n_ctx=48 + n_new=2 uses higher-precision FP16 activations vs base_q8's INT8 activations:
+            // verify both tight fidelity vs unquantized BF16 reference and parity vs base_q8.
+            bad += compare_cos_rmse(k8_out.fn_solo, bf16_out.fn_solo, 0.9995, 2.5e-2, "e2e_planar_k8_vs_bf16_fn_solo");
+            bad += compare_cos_rmse(k8_out.fn_solo, ref_out.fn_solo, 0.9995, 1.5e-2, "e2e_planar_k8_fn_solo");
+            bad += compare_rel(k8_out.prob_solo, ref_out.prob_solo, 4e-2f, "e2e_planar_k8_prob_solo");
+            bad += compare_rel(k8_out.prob_chain, ref_out.prob_chain, 4e-2f, "e2e_planar_k8_prob_chain");
+            bad += compare_rel(k8_out.prob_batch, ref_out.prob_batch, 4e-2f, "e2e_planar_k8_prob_batch");
+            for (int si = 0; si < 4; ++si) {
+                char lbl[64];
+                std::snprintf(lbl, sizeof lbl, "e2e_planar_k8_prob_ms_s%d", si);
+                bad += compare_rel(k8_out.prob_ms[si], ref_out.prob_ms[si], 4e-2f, lbl);
+            }
+        }
+        // Sub-test C: P0 regression — fresh drafter calling context_slot_async(1) + context_wait() + draft_slot(1)
+        // AND fresh drafter calling draft_slot(1) directly as its very first call (never calling draft(slot=0)!).
+        auto run_slot1_only = [&](bool planar_on, bool with_async_ctx, std::vector<float>& prob_out,
+                                  std::vector<float>& fn_out, const char* tag) -> bool {
+            md::df2_a10_set_override(1);
+            md::df2_q8_v2_set_override(1);
+            md::df2_conv_vec_set_override(1);
+            md::df2_kv_fp16_set_override(1);
+            p::metal_df2_planar_q8_k8_set_override(planar_on ? 1 : 0);
+
+            p::DFlash2Drafter d;
+            std::string err;
+            p::DFlash2Drafter::LoadOptions opt;
+            opt.quant = p::DFlash2Drafter::WeightQuant::kQ8_0;
+            opt.target_n_layer = 8;
+            if (!d.load(fx.dir.string(), 0, err, opt)) {
+                std::printf("FAIL %s load: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.bind_device_embed(d_embed.ptr, 0u, fx.V, err) ||
+                !d.bind_head(d_head.ptr, 0u, fx.V, {}, err)) {
+                std::printf("FAIL %s bind: %s\n", tag, err.c_str());
+                return false;
+            }
+            int64_t pos0 = 0;
+            if (with_async_ctx) {
+                if (!d.context_slot_async(1, d_taps_async.as<float>(), 40, 0, err) || !d.context_wait(err)) {
+                    std::printf("FAIL %s context_slot_async(1): %s\n", tag, err.c_str());
+                    return false;
+                }
+                pos0 = 40;
+            }
+            std::vector<int32_t> tok(size_t(fx.B - 1));
+            prob_out.resize(size_t(fx.B - 1));
+            if (!d.draft_slot(1, d_taps_step4.as<float>(), 4, pos0, 5, tok.data(), prob_out.data(), err)) {
+                std::printf("FAIL %s draft_slot(1): %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.debug_final_hidden(fn_out, err)) {
+                std::printf("FAIL %s debug_final_hidden: %s\n", tag, err.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        std::vector<float> s1_async_prob_ref, s1_async_fn_ref, s1_async_prob_k8, s1_async_fn_k8;
+        if (!run_slot1_only(false, true, s1_async_prob_ref, s1_async_fn_ref, "slot1_async_base") ||
+            !run_slot1_only(true,  true, s1_async_prob_k8,  s1_async_fn_k8,  "slot1_async_k8")) {
+            ++bad;
+        } else {
+            // context_slot_async(40) uses FP16 activations on planar_q8_k8 vs INT8 on base Q8_0.
+            bad += compare_cos_rmse(s1_async_fn_k8, s1_async_fn_ref, 0.9995, 1.5e-2, "slot1_async_fn");
+            bad += compare_rel(s1_async_prob_k8, s1_async_prob_ref, 4e-2f, "slot1_async_prob");
+        }
+
+        std::vector<float> s1_direct_prob_ref, s1_direct_fn_ref, s1_direct_prob_k8, s1_direct_fn_k8;
+        if (!run_slot1_only(false, false, s1_direct_prob_ref, s1_direct_fn_ref, "slot1_direct_base") ||
+            !run_slot1_only(true,  false, s1_direct_prob_k8,  s1_direct_fn_k8,  "slot1_direct_k8")) {
+            ++bad;
+        } else {
+            // Both paths use FP16 activations at n_new=4 -> tight parity.
+            bad += compare_cos_rmse(s1_direct_fn_k8, s1_direct_fn_ref, 0.99999, 2e-3, "slot1_direct_fn");
+            bad += compare_rel(s1_direct_prob_k8, s1_direct_prob_ref, 3e-3f, "slot1_direct_prob");
+        }
+
+        // Verify clean unregister: after drafter destructor ran, registry has no lingering entries from this test.
+        expect(!p::metal_planar_pack_registry_active(),
+               "metal_planar_pack_registry must be empty after DFlash2Drafter destruction");
+    }
+
+    std::printf("df2_planar_q8_k8_parity (CPU pack + 1/2/3-mat M=1..96 + ICB + E2E + slot1 + unregister): %s\n",
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1903,6 +2389,7 @@ int main() {
     bad += test_apple10_gemms(s, rng, is_a10);
     bad += test_df2_opt_attn_mpp_parity(s, rng, is_a10);
     bad += test_df2_opt_select_fast_parity(s, rng);
+    bad += test_df2_planar_q8_k8_parity_and_e2e(s, rng, is_a10);
 
     ck(g::stream_destroy(s));
     std::printf("poly_df2_a10_parity: %s\n", bad ? "FAIL" : "PASS");
