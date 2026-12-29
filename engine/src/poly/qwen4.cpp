@@ -13097,9 +13097,6 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         void* qsa_q8p_act = nullptr;
         if (!recording_ && !opt_.dump && !q_wo && try_v3_fused && qsa_start == 0 &&
-#if defined(STRATA_POLY_HAS_KV_COW)
-            !pfx_p &&
-#endif
             prefill_q8_fuse_enabled() && n >= 128 && dense_tc_ && B.wo.p && ao_ &&
             (B.wo.type == prefill_q8::kTypeQ8Planes || B.wo.type == 8u) &&
             B.wo.n_in == (int) hq && B.wo.n_out == n_embd_ &&

@@ -710,6 +710,236 @@ void test_qsa_pair_q8p(std::mt19937& rng, cudaStream_t st) {
         }
     }
 
+#if defined(STRATA_POLY_HAS_KV_COW)
+    // 2-segment KV CoW direct q8p_act parity (both Q8_0 and NVFP4, single-chunk 128 + multi-chunk {64, 66, 1} tail
+    // fallback, across boundary-crossing pfx_len={1, 15, 16, 17, 64, 464}): 0-ULP bit-exact vs single-seg concatenated!
+    // Use an isolated RNG so adding CoW coverage does not perturb downstream test RNG streams.
+    std::mt19937 cow_rng(20260417u);
+    for (bool use_nvfp4 : {false, true}) {
+        for (int pfx_len : {1, 15, 16, 17, 64, 464}) {
+            const int sfx_len = kv_rows - pfx_len;
+            int8_t* d_pkq8_c = nullptr;
+            uint16_t* d_pkq8_s = nullptr;
+            int8_t* d_pvq8_c = nullptr;
+            uint16_t* d_pvq8_s = nullptr;
+            int8_t* d_skq8_c = nullptr;
+            uint16_t* d_skq8_s = nullptr;
+            int8_t* d_svq8_c = nullptr;
+            uint16_t* d_svq8_s = nullptr;
+            uint8_t* d_pknv4 = nullptr;
+            uint8_t* d_pvnv4 = nullptr;
+            uint8_t* d_sknv4 = nullptr;
+            uint8_t* d_svnv4 = nullptr;
+
+            QsaKv2Seg pfx{};
+            pfx.pfx_len = pfx_len;
+            Kvq8 sfx_kq8{}, sfx_vq8{};
+            if (use_nvfp4) {
+                d_pknv4 = d_alloc<uint8_t>(static_cast<size_t>(pfx_len) * nv4_row_b);
+                d_pvnv4 = d_alloc<uint8_t>(static_cast<size_t>(pfx_len) * nv4_row_b);
+                d_sknv4 = d_alloc<uint8_t>(static_cast<size_t>(sfx_len) * nv4_row_b);
+                d_svnv4 = d_alloc<uint8_t>(static_cast<size_t>(sfx_len) * nv4_row_b);
+                ck(cudaMemcpyAsync(d_pknv4, d_knv4, static_cast<size_t>(pfx_len) * nv4_row_b, cudaMemcpyDeviceToDevice, st), "pk4");
+                ck(cudaMemcpyAsync(d_pvnv4, d_vnv4, static_cast<size_t>(pfx_len) * nv4_row_b, cudaMemcpyDeviceToDevice, st), "pv4");
+                ck(cudaMemcpyAsync(d_sknv4, d_knv4 + static_cast<size_t>(pfx_len) * nv4_row_b,
+                                   static_cast<size_t>(sfx_len) * nv4_row_b, cudaMemcpyDeviceToDevice, st), "sk4");
+                ck(cudaMemcpyAsync(d_svnv4, d_vnv4 + static_cast<size_t>(pfx_len) * nv4_row_b,
+                                   static_cast<size_t>(sfx_len) * nv4_row_b, cudaMemcpyDeviceToDevice, st), "sv4");
+                pfx.k_nvfp4 = d_pknv4;
+                pfx.v_nvfp4 = d_pvnv4;
+            } else {
+                const size_t ss_q8 = rs_q8 >> 5;
+                d_pkq8_c = d_alloc<int8_t>(static_cast<size_t>(pfx_len) * rs_q8);
+                d_pkq8_s = d_alloc<uint16_t>(static_cast<size_t>(pfx_len) * ss_q8);
+                d_pvq8_c = d_alloc<int8_t>(static_cast<size_t>(pfx_len) * rs_q8);
+                d_pvq8_s = d_alloc<uint16_t>(static_cast<size_t>(pfx_len) * ss_q8);
+                d_skq8_c = d_alloc<int8_t>(static_cast<size_t>(sfx_len) * rs_q8);
+                d_skq8_s = d_alloc<uint16_t>(static_cast<size_t>(sfx_len) * ss_q8);
+                d_svq8_c = d_alloc<int8_t>(static_cast<size_t>(sfx_len) * rs_q8);
+                d_svq8_s = d_alloc<uint16_t>(static_cast<size_t>(sfx_len) * ss_q8);
+                ck(cudaMemcpyAsync(d_pkq8_c, d_kq8_c, static_cast<size_t>(pfx_len) * rs_q8, cudaMemcpyDeviceToDevice, st), "pkc");
+                ck(cudaMemcpyAsync(d_pkq8_s, d_kq8_s, static_cast<size_t>(pfx_len) * ss_q8 * 2, cudaMemcpyDeviceToDevice, st), "pks");
+                ck(cudaMemcpyAsync(d_pvq8_c, d_vq8_c, static_cast<size_t>(pfx_len) * rs_q8, cudaMemcpyDeviceToDevice, st), "pvc");
+                ck(cudaMemcpyAsync(d_pvq8_s, d_vq8_s, static_cast<size_t>(pfx_len) * ss_q8 * 2, cudaMemcpyDeviceToDevice, st), "pvs");
+                ck(cudaMemcpyAsync(d_skq8_c, d_kq8_c + static_cast<size_t>(pfx_len) * rs_q8,
+                                   static_cast<size_t>(sfx_len) * rs_q8, cudaMemcpyDeviceToDevice, st), "skc");
+                ck(cudaMemcpyAsync(d_skq8_s, d_kq8_s + static_cast<size_t>(pfx_len) * ss_q8,
+                                   static_cast<size_t>(sfx_len) * ss_q8 * 2, cudaMemcpyDeviceToDevice, st), "sks");
+                ck(cudaMemcpyAsync(d_svq8_c, d_vq8_c + static_cast<size_t>(pfx_len) * rs_q8,
+                                   static_cast<size_t>(sfx_len) * rs_q8, cudaMemcpyDeviceToDevice, st), "svc");
+                ck(cudaMemcpyAsync(d_svq8_s, d_vq8_s + static_cast<size_t>(pfx_len) * ss_q8,
+                                   static_cast<size_t>(sfx_len) * ss_q8 * 2, cudaMemcpyDeviceToDevice, st), "svs");
+                pfx.k = {d_pkq8_c, d_pkq8_s};
+                pfx.v = {d_pvq8_c, d_pvq8_s};
+                sfx_kq8 = {d_skq8_c, d_skq8_s, rs_q8};
+                sfx_vq8 = {d_svq8_c, d_svq8_s, rs_q8};
+            }
+
+            const std::vector<std::vector<int>> cow_plans =
+                (pfx_len == 464) ? std::vector<std::vector<int>>{{128}, {64, 66, 1}}
+                                 : std::vector<std::vector<int>>{{33}};
+            for (const auto& plan : cow_plans) {
+                const int total_rows = std::accumulate(plan.begin(), plan.end(), 0);
+                const auto h_q = make_randn(static_cast<size_t>(total_rows) * hq, cow_rng, 0.8f);
+                const auto h_qg = make_randn(static_cast<size_t>(total_rows) * (2 * hq), cow_rng, 1.0f);
+
+                std::vector<int32_t> h_sel_ids(static_cast<size_t>(total_rows) * sel_cap, 0);
+                std::vector<int32_t> h_sel_cnt(static_cast<size_t>(total_rows), 0);
+                for (int r = 0; r < total_rows; ++r) {
+                    std::vector<int32_t> s;
+                    const int lo = std::max(0, pfx_len - 4 - (r % 5));
+                    const int hi = std::min(kv_rows, pfx_len + 5 + ((r * 3) % 7));
+                    for (int c = lo; c < hi; ++c) s.push_back(c);
+                    const int stride = (r & 1) ? 5 : 3;
+                    for (int c = (r % stride); c < kv_rows && (int) s.size() < sel_cap; c += stride) {
+                        if (c < lo || c >= hi) s.push_back(c);
+                    }
+                    std::sort(s.begin(), s.end());
+                    s.erase(std::unique(s.begin(), s.end()), s.end());
+                    if ((int) s.size() > sel_cap) s.resize(sel_cap);
+                    h_sel_cnt[r] = static_cast<int32_t>(s.size());
+                    std::memcpy(&h_sel_ids[static_cast<size_t>(r) * sel_cap], s.data(), s.size() * sizeof(int32_t));
+                }
+
+                float* d_q = d_upload(h_q);
+                float* d_qg = d_upload(h_qg);
+                int32_t* d_sel_ids = d_upload(h_sel_ids);
+                int32_t* d_sel_cnt = d_upload(h_sel_cnt);
+                float* d_att_tmp = d_alloc<float>(static_cast<size_t>(total_rows) * hq);
+                float* d_part = d_alloc<float>(static_cast<size_t>(total_rows) * 1024u);
+                const size_t act_b = prefill_q8::act_bytes(total_rows, hq);
+                uint8_t* d_act_1s = d_alloc<uint8_t>(act_b);
+                uint8_t* d_act_2s = d_alloc<uint8_t>(act_b);
+                ck(cudaMemsetAsync(d_act_1s, 0xA5, act_b, st), "poison cow 1s");
+                ck(cudaMemsetAsync(d_act_2s, 0xA5, act_b, st), "poison cow 2s");
+
+                // Single-segment concatenated q8p_act reference (and m==1 fallback via non-v3 attend + mul_sigmoid
+                // matching Qwen4::attn's CoW m==1 fallback so ALL rows including m==1 are 0-ULP comparable!).
+                int off = 0;
+                for (int m : plan) {
+                    const bool ok_1s = use_nvfp4
+                        ? q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
+                                           d_knv4, d_vnv4, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                           d_sel_cnt + off, nullptr, d_part,
+                                           static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                           d_qg + static_cast<size_t>(off) * (2 * hq), nullptr, kv_rows,
+                                           nullptr, /*sel_sorted=*/true, d_act_1s, total_rows, off)
+                        : q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, kq8, vq8,
+                                           nullptr, nullptr, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                           d_sel_cnt + off, nullptr, d_part,
+                                           static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                           d_qg + static_cast<size_t>(off) * (2 * hq), nullptr, kv_rows,
+                                           nullptr, /*sel_sorted=*/true, d_act_1s, total_rows, off);
+                    if (m >= 2 && !ok_1s) fail("CoW q8p single-seg ref failed on m >= 2");
+                    if (!ok_1s) {
+                        float* out_sub = d_att_tmp + static_cast<size_t>(off) * hq;
+                        // Match the 2-seg m<=16 fallback (which bypasses v3 split-K) so row 130 is also 0-ULP exact.
+                        q4_qsa_v3_override(0);
+                        if (use_nvfp4) {
+                            q4_qsa_attend_nvfp4(d_q + static_cast<size_t>(off) * hq, d_knv4, d_vnv4,
+                                                d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                                d_sel_cnt + off, out_sub, d_part,
+                                                static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale,
+                                                0, st, nullptr);
+                        } else {
+                            q4_qsa_attend(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, kq8, vq8,
+                                          d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap, d_sel_cnt + off,
+                                          out_sub, d_part, static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv,
+                                          m, scale, 0, st, nullptr);
+                        }
+                        q4_qsa_v3_override(1);
+                        mul_sigmoid(out_sub, d_qg + static_cast<size_t>(off) * (2 * hq) + dim, dim, m * n_head,
+                                    2 * dim, false, st);
+                        prefill_q8::quantize_f32_slice(out_sub, m, off, total_rows, hq, hq, d_act_1s, st);
+                    }
+                    off += m;
+                }
+                prefill_q8::zero_act_scale_tail(d_act_1s, total_rows, hq, st);
+
+                // 2-segment CoW direct q8p_act path (exact Qwen4::attn sequence).
+                off = 0;
+                for (int m : plan) {
+                    const bool ok_2s = use_nvfp4
+                        ? q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
+                                           d_sknv4, d_svnv4, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                           d_sel_cnt + off, nullptr, d_part,
+                                           static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                           d_qg + static_cast<size_t>(off) * (2 * hq), nullptr, kv_rows,
+                                           &pfx, /*sel_sorted=*/true, d_act_2s, total_rows, off)
+                        : q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, sfx_kq8, sfx_vq8,
+                                           nullptr, nullptr, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                           d_sel_cnt + off, nullptr, d_part,
+                                           static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                           d_qg + static_cast<size_t>(off) * (2 * hq), nullptr, kv_rows,
+                                           &pfx, /*sel_sorted=*/true, d_act_2s, total_rows, off);
+                    if (m >= 2 && !ok_2s) fail("CoW q8p 2-seg failed on m >= 2");
+                    if (m < 2 && ok_2s) fail("CoW q8p 2-seg must fail closed on m < 2");
+                    if (!ok_2s) {
+                        float* out_sub = d_att_tmp + static_cast<size_t>(off) * hq;
+                        const bool ok_v3_fb = use_nvfp4
+                            ? q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
+                                               d_sknv4, d_svnv4, d_sel_ids + static_cast<size_t>(off) * sel_cap,
+                                               sel_cap, d_sel_cnt + off, out_sub, d_part,
+                                               static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0,
+                                               st, d_qg + static_cast<size_t>(off) * (2 * hq), nullptr, kv_rows, &pfx)
+                            : q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, sfx_kq8, sfx_vq8,
+                                               nullptr, nullptr, d_sel_ids + static_cast<size_t>(off) * sel_cap,
+                                               sel_cap, d_sel_cnt + off, out_sub, d_part,
+                                               static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0,
+                                               st, d_qg + static_cast<size_t>(off) * (2 * hq), nullptr, kv_rows, &pfx);
+                        if (!ok_v3_fb) {
+                            if (use_nvfp4) {
+                                q4_qsa_attend_nvfp4(d_q + static_cast<size_t>(off) * hq, d_sknv4, d_svnv4,
+                                                    d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                                    d_sel_cnt + off, out_sub, d_part,
+                                                    static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m,
+                                                    scale, 0, st, &pfx);
+                            } else {
+                                q4_qsa_attend(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, sfx_kq8, sfx_vq8,
+                                              d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap, d_sel_cnt + off,
+                                              out_sub, d_part, static_cast<size_t>(total_rows) * 1024u, dim, n_head,
+                                              n_kv, m, scale, 0, st, &pfx);
+                            }
+                            mul_sigmoid(out_sub, d_qg + static_cast<size_t>(off) * (2 * hq) + dim, dim, m * n_head,
+                                        2 * dim, false, st);
+                        }
+                        prefill_q8::quantize_f32_slice(out_sub, m, off, total_rows, hq, hq, d_act_2s, st);
+                    }
+                    off += m;
+                }
+                prefill_q8::zero_act_scale_tail(d_act_2s, total_rows, hq, st);
+                ck(cudaStreamSynchronize(st), "sync cow qsa q8p");
+
+                char tag[128];
+                std::snprintf(tag, sizeof(tag), "qsa_pair_q8p_cow fmt=%s pfx=%d rows=%d",
+                              use_nvfp4 ? "nvfp4" : "q8", pfx_len, total_rows);
+                verify_q8_act_bit_exact(d_download(d_act_2s, act_b), d_download(d_act_1s, act_b), total_rows, hq, tag);
+
+                cudaFree(d_q);
+                cudaFree(d_qg);
+                cudaFree(d_sel_ids);
+                cudaFree(d_sel_cnt);
+                cudaFree(d_att_tmp);
+                cudaFree(d_part);
+                cudaFree(d_act_1s);
+                cudaFree(d_act_2s);
+            }
+            if (d_pkq8_c) cudaFree(d_pkq8_c);
+            if (d_pkq8_s) cudaFree(d_pkq8_s);
+            if (d_pvq8_c) cudaFree(d_pvq8_c);
+            if (d_pvq8_s) cudaFree(d_pvq8_s);
+            if (d_skq8_c) cudaFree(d_skq8_c);
+            if (d_skq8_s) cudaFree(d_skq8_s);
+            if (d_svq8_c) cudaFree(d_svq8_c);
+            if (d_svq8_s) cudaFree(d_svq8_s);
+            if (d_pknv4) cudaFree(d_pknv4);
+            if (d_pvnv4) cudaFree(d_pvnv4);
+            if (d_sknv4) cudaFree(d_sknv4);
+            if (d_svnv4) cudaFree(d_svnv4);
+        }
+    }
+#endif
+
     q4_qsa_v3_override(-1);
     q4_qsa_union_override(-1);
     q4_qsa_pair_q8_override(-1);
@@ -723,7 +953,7 @@ void test_qsa_pair_q8p(std::mt19937& rng, cudaStream_t st) {
     cudaFree(d_vq8_s);
     cudaFree(d_knv4);
     cudaFree(d_vnv4);
-    std::printf("[PASS] test_qsa_pair_q8p (0-ULP bitwise Q8 & NVFP4, multi-chunk + odd tail fallback, fail-closed)\n");
+    std::printf("[PASS] test_qsa_pair_q8p (0-ULP bitwise Q8 & NVFP4, 1-seg & 2-seg CoW, multi-chunk + odd tail fallback, fail-closed)\n");
 }
 
 // ============================================================================

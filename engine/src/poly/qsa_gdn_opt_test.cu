@@ -22,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace strata::poly;
@@ -836,6 +837,234 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
         cudaFree(d_pool);
         cudaFree(d_at);
     }
+
+#if defined(STRATA_POLY_HAS_KV_COW)
+    // ---- 4A-2. 2-Segment KV CoW q4_qsa_score_v2 & q4_qsa_score parity (0-ULP vs single-seg v2 + scalar parity) ----
+    {
+        auto f32_bits = [](float x) {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        const uint32_t neg_inf_bits = f32_bits(-std::numeric_limits<float>::infinity());
+        const uint32_t pad_bits = f32_bits(777.0f);
+
+        struct CowScoreV2Case {
+            int mode;
+            int rows;
+            int max_blocks;
+            int score_stride;
+            int64_t pos;
+            int pfx_blocks;
+            bool null_sfx;
+            bool use_at;
+        };
+        std::vector<CowScoreV2Case> cases;
+        // Boundary & unaligned pfx_blocks across rg (rows=1,4,8,15), BF16 TC (rows=64,129), 3xTF32 TC (rows=64).
+        for (int pb : {1, 7, 63, 64, 65, 116}) {
+            cases.push_back({1, 1, 200, 216, 680, pb, false, pb == 63});
+            cases.push_back({1, 4, 200, 216, 680, pb, false, pb == 64});
+            cases.push_back({1, 8, 200, 216, 680, pb, false, false});
+            cases.push_back({1, 15, 200, 216, 680, pb, false, false});
+            cases.push_back({1, 64, 200, 216, 520, pb, false, false});
+            cases.push_back({1, 129, 200, 216, 260, pb, false, false});
+            cases.push_back({2, 64, 200, 216, 520, pb, false, false});
+        }
+        // Pure-prefix CoW: pfx_blocks == max_blocks with idx_pool == nullptr across all 3 score_v2 paths.
+        for (auto [mode, rows, pos] : std::vector<std::tuple<int, int, int64_t>>{
+                 {1, 1, 400}, {1, 4, 400}, {1, 8, 400}, {1, 15, 400},
+                 {1, 64, 200}, {1, 129, 100}, {2, 64, 200}}) {
+            cases.push_back({mode, rows, 116, 128, pos, 116, true, rows == 4});
+        }
+
+        long long* d_at = d_alloc<long long>(2);
+        for (const auto& tc : cases) {
+            const int64_t nv_max = (tc.pos + tc.rows) / idx_block;
+            auto h_pool = make_randn((size_t) tc.max_blocks * idx_dim, rng, 0.7f);
+            for (int b = 0; b < tc.max_blocks; ++b) {
+                if (b >= nv_max) {
+                    for (int d = 0; d < idx_dim; ++d)
+                        h_pool[(size_t) b * idx_dim + d] = std::numeric_limits<float>::quiet_NaN();
+                }
+            }
+            const size_t pfx_f = (size_t) tc.pfx_blocks * idx_dim;
+            std::vector<float> h_pfx(h_pool.begin(), h_pool.begin() + (ptrdiff_t) pfx_f);
+            std::vector<float> h_sfx(h_pool.begin() + (ptrdiff_t) pfx_f, h_pool.end());
+
+            const auto h_iq = make_randn((size_t) tc.rows * idx_heads * idx_dim, rng, 0.7f);
+            const std::vector<float> sentinel((size_t) tc.rows * tc.score_stride, 777.0f);
+
+            float* d_pool_full = d_upload(h_pool);
+            float* d_pfx = d_upload(h_pfx);
+            float* d_sfx = tc.null_sfx ? nullptr : d_upload(h_sfx);
+            float* d_iq = d_upload(h_iq);
+            float* d_sc_single = d_upload(sentinel);
+            float* d_sc_2seg_v2 = d_upload(sentinel);
+            float* d_sc_2seg_pub = d_upload(sentinel);
+            float* d_sc_scalar = d_upload(sentinel);
+
+            const long long at_v[2] = {(long long) tc.pos, 0};
+            ck(cudaMemcpyAsync(d_at, at_v, sizeof(at_v), cudaMemcpyHostToDevice, st), "at cow sc");
+            const long long* at_p = tc.use_at ? d_at : nullptr;
+            const int64_t call_pos = tc.use_at ? 0 : tc.pos;
+
+            QsaKv2Seg pfx{};
+            pfx.idx_pool = d_pfx;
+            pfx.pfx_blocks = tc.pfx_blocks;
+
+            q4_qsa_select_v2_override(tc.mode);
+            if (!q4_qsa_score_v2(d_iq, d_pool_full, d_sc_single, tc.score_stride, tc.max_blocks,
+                                 idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, nullptr)) {
+                fail("2-seg test: single-seg q4_qsa_score_v2 returned false");
+            }
+            if (!q4_qsa_score_v2(d_iq, d_sfx, d_sc_2seg_v2, tc.score_stride, tc.max_blocks,
+                                 idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, &pfx)) {
+                fail("2-seg test: two-seg q4_qsa_score_v2 returned false");
+            }
+            q4_qsa_score(d_iq, d_sfx, d_sc_2seg_pub, tc.score_stride, tc.max_blocks,
+                         idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, &pfx);
+
+            // Scalar 2-seg fallback ground truth (q4_qsa_score_kernel<true>).
+            q4_qsa_select_v2_override(0);
+            q4_qsa_score(d_iq, d_sfx, d_sc_scalar, tc.score_stride, tc.max_blocks,
+                         idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, &pfx);
+            ck(cudaStreamSynchronize(st), "sync cow score_v2");
+
+            const auto hs = d_download(d_sc_single, sentinel.size());
+            const auto h2 = d_download(d_sc_2seg_v2, sentinel.size());
+            const auto hp = d_download(d_sc_2seg_pub, sentinel.size());
+            const auto hk = d_download(d_sc_scalar, sentinel.size());
+
+            float max_err_scalar = 0.0f;
+            for (int r = 0; r < tc.rows; ++r) {
+                const int64_t nv = (tc.pos + r + 1) / idx_block;
+                for (int b = 0; b < tc.score_stride; ++b) {
+                    const size_t idx = (size_t) r * tc.score_stride + (size_t) b;
+                    if (b >= tc.max_blocks) {
+                        if (f32_bits(h2[idx]) != pad_bits || f32_bits(hp[idx]) != pad_bits) {
+                            std::fprintf(stderr, "FAIL score_v2 2seg pad mode=%d rows=%d pb=%d r=%d b=%d\n",
+                                         tc.mode, tc.rows, tc.pfx_blocks, r, b);
+                            std::exit(1);
+                        }
+                        continue;
+                    }
+                    if (f32_bits(h2[idx]) != f32_bits(hs[idx]) || f32_bits(hp[idx]) != f32_bits(hs[idx])) {
+                        std::fprintf(stderr,
+                                     "FAIL score_v2 2seg 0-ULP mismatch mode=%d rows=%d pb=%d null=%d r=%d b=%d: "
+                                     "single=%.8g (0x%08x) 2seg=%.8g (0x%08x) pub=%.8g (0x%08x)\n",
+                                     tc.mode, tc.rows, tc.pfx_blocks, (int) tc.null_sfx, r, b,
+                                     hs[idx], f32_bits(hs[idx]), h2[idx], f32_bits(h2[idx]),
+                                     hp[idx], f32_bits(hp[idx]));
+                        std::exit(1);
+                    }
+                    if (b >= nv) {
+                        if (f32_bits(h2[idx]) != neg_inf_bits) {
+                            std::fprintf(stderr, "FAIL score_v2 2seg -INF mode=%d rows=%d pb=%d r=%d b=%d: got=%g\n",
+                                         tc.mode, tc.rows, tc.pfx_blocks, r, b, h2[idx]);
+                            std::exit(1);
+                        }
+                    } else {
+                        if (!std::isfinite(h2[idx])) {
+                            std::fprintf(stderr, "FAIL score_v2 2seg nonfinite mode=%d rows=%d pb=%d r=%d b=%d\n",
+                                         tc.mode, tc.rows, tc.pfx_blocks, r, b);
+                            std::exit(1);
+                        }
+                        max_err_scalar = std::max(max_err_scalar, std::fabs(h2[idx] - hk[idx]));
+                    }
+                }
+            }
+            const float tol_scalar = (tc.rows <= 16) ? 1e-5f : (tc.mode == 2 ? 2e-4f : 5e-2f);
+            if (max_err_scalar > tol_scalar) {
+                std::fprintf(stderr, "FAIL score_v2 2seg vs scalar mode=%d rows=%d pb=%d: max_err=%.6g tol=%.6g\n",
+                             tc.mode, tc.rows, tc.pfx_blocks, max_err_scalar, tol_scalar);
+                std::exit(1);
+            }
+
+            cudaFree(d_pool_full);
+            cudaFree(d_pfx);
+            if (d_sfx) cudaFree(d_sfx);
+            cudaFree(d_iq);
+            cudaFree(d_sc_single);
+            cudaFree(d_sc_2seg_v2);
+            cudaFree(d_sc_2seg_pub);
+            cudaFree(d_sc_scalar);
+        }
+
+        // Fail-closed / fallback guards for 2-seg q4_qsa_score_v2:
+        //  (1) pfx_blocks > 0 with pfx->idx_pool == nullptr -> returns false
+        //  (2) misaligned pfx->idx_pool -> returns false
+        //  (3) idx_pool == nullptr with max_blocks > pfx_blocks -> returns false
+        //  (4) unsupported idx_dim == 64 with 2-seg -> q4_qsa_score falls back to q4_qsa_score_kernel<true> (never single-seg!)
+        {
+            q4_qsa_select_v2_override(1);
+            const auto h_iq = make_randn((size_t) 32 * idx_heads * idx_dim, rng, 0.7f);
+            const auto h_pool = make_randn((size_t) 64 * idx_dim, rng, 0.7f);
+            float* d_iq = d_upload(h_iq);
+            float* d_pool = d_upload(h_pool);
+            float* d_sc = d_alloc<float>((size_t) 32 * 64);
+
+            QsaKv2Seg bad_null{};
+            bad_null.idx_pool = nullptr;
+            bad_null.pfx_blocks = 16;
+            if (q4_qsa_score_v2(d_iq, d_pool, d_sc, 64, 64, idx_heads, idx_dim, idx_block, 128, 32, st, nullptr,
+                                &bad_null)) {
+                fail("q4_qsa_score_v2 accepted pfx_blocks > 0 with null pfx->idx_pool");
+            }
+            QsaKv2Seg bad_align{};
+            bad_align.idx_pool = d_pool + 1;   // 4B-aligned, non-16B
+            bad_align.pfx_blocks = 16;
+            if (q4_qsa_score_v2(d_iq, d_pool, d_sc, 64, 64, idx_heads, idx_dim, idx_block, 128, 32, st, nullptr,
+                                &bad_align)) {
+                fail("q4_qsa_score_v2 accepted misaligned pfx->idx_pool");
+            }
+            QsaKv2Seg good_pfx{};
+            good_pfx.idx_pool = d_pool;
+            good_pfx.pfx_blocks = 16;
+            if (q4_qsa_score_v2(d_iq, nullptr, d_sc, 64, 64, idx_heads, idx_dim, idx_block, 128, 32, st, nullptr,
+                                &good_pfx)) {
+                fail("q4_qsa_score_v2 accepted null idx_pool when max_blocks > pfx_blocks");
+            }
+
+            // idx_dim=64 fallback: q4_qsa_score(v2_on) must route to 2-seg scalar kernel (NOT single-seg!), matching v2_off bit-exact.
+            constexpr int d64 = 64, mb64 = 48, pb64 = 20, r64 = 20;
+            const auto h_iq64 = make_randn((size_t) r64 * idx_heads * d64, rng, 0.7f);
+            const auto h_p64 = make_randn((size_t) mb64 * d64, rng, 0.7f);
+            std::vector<float> h_pfx64(h_p64.begin(), h_p64.begin() + (ptrdiff_t) pb64 * d64);
+            std::vector<float> h_sfx64(h_p64.begin() + (ptrdiff_t) pb64 * d64, h_p64.end());
+            float* d_iq64 = d_upload(h_iq64);
+            float* d_pfx64 = d_upload(h_pfx64);
+            float* d_sfx64 = d_upload(h_sfx64);
+            float* d_sc_on = d_alloc<float>((size_t) r64 * mb64);
+            float* d_sc_off = d_alloc<float>((size_t) r64 * mb64);
+            QsaKv2Seg pfx64{};
+            pfx64.idx_pool = d_pfx64;
+            pfx64.pfx_blocks = pb64;
+            q4_qsa_select_v2_override(1);
+            q4_qsa_score(d_iq64, d_sfx64, d_sc_on, mb64, mb64, idx_heads, d64, idx_block, 120, r64, st, nullptr,
+                         &pfx64);
+            q4_qsa_select_v2_override(0);
+            q4_qsa_score(d_iq64, d_sfx64, d_sc_off, mb64, mb64, idx_heads, d64, idx_block, 120, r64, st, nullptr,
+                         &pfx64);
+            ck(cudaStreamSynchronize(st), "sync 2seg d64 fallback");
+            const auto g_on = d_download(d_sc_on, (size_t) r64 * mb64);
+            const auto g_off = d_download(d_sc_off, (size_t) r64 * mb64);
+            if (std::memcmp(g_on.data(), g_off.data(), g_on.size() * sizeof(float)) != 0) {
+                fail("q4_qsa_score 2-seg fallback (idx_dim=64) diverged from q4_qsa_score_kernel<true>");
+            }
+            cudaFree(d_iq);
+            cudaFree(d_pool);
+            cudaFree(d_sc);
+            cudaFree(d_iq64);
+            cudaFree(d_pfx64);
+            cudaFree(d_sfx64);
+            cudaFree(d_sc_on);
+            cudaFree(d_sc_off);
+        }
+        q4_qsa_select_v2_override(-1);
+        cudaFree(d_at);
+        std::printf("[PASS] test_qsa_select_v2_2seg_cow (0-ULP rg/BF16/3xTF32 across pb={1,7,63,64,65,116,pure-pfx null}, guards)\n");
+    }
+#endif
 
     // ---- 4B. Top-K: exact bitwise equality of (sel_count, sel_ids) across ALL regimes ----
     {

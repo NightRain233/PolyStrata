@@ -1565,11 +1565,16 @@ bool q4_qsa_select_v2_enabled();
 /// 2 = 3xTF32 TC + cluster/reg, 3 = BF16 TC + force non-cluster reg/wide decode top-k.
 void q4_qsa_select_v2_override(int mode);
 
-/// Opt-in QSA block scorer: register-resident decode (rows <= 8) or BF16 / 3xTF32 TC prompt scorer (rows > 8).
+/// Opt-in QSA block scorer: register-resident decode (rows <= 16) or BF16 / 3xTF32 TC prompt scorer (rows > 16).
+/// Supports 2-segment KV CoW (`pfx`) on CUDA when `STRATA_POLY_HAS_KV_COW` is defined.
 /// Returns true if launched, false to fall back to stock q4_qsa_score.
 bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                     int64_t pos, int rows, void* stream, const long long* at = nullptr);
+                     int64_t pos, int rows, void* stream, const long long* at = nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                     , const QsaKv2Seg* pfx = nullptr
+#endif
+                     );
 
 /// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
 /// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.
