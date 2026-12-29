@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -105,6 +107,7 @@ struct PlanarRegistry {
     std::mutex mu;
     std::vector<PlanarEntry> entries;
     std::atomic<bool> active_all{false};
+    std::atomic<bool> active_q4k_n16{false};
 };
 
 PlanarRegistry& registry() {
@@ -123,11 +126,14 @@ bool entries_strided_disjoint(const PlanarEntry& x, const PlanarEntry& y) noexce
 
 void refresh_registry_flags_locked(PlanarRegistry& r) noexcept {
     uintptr_t cur_max = 0;
+    bool any_q4k_n16 = false;
     for (auto& e : r.entries) {
         if (e.hi > cur_max) cur_max = e.hi;
         e.prefix_max_hi = cur_max;
+        if (e.fmt == PlanarPackFormat::Q4_K_N16) any_q4k_n16 = true;
     }
     r.active_all.store(!r.entries.empty(), std::memory_order_release);
+    r.active_q4k_n16.store(any_q4k_n16, std::memory_order_release);
 }
 
 const std::string& repack_raw_source() {
@@ -168,6 +174,8 @@ std::atomic<int> g_override_q6n8_wide_head_r256{-1};
 std::atomic<int> g_override_planar_moe_n16{-1};
 std::atomic<int> g_override_head_q6k_n16{-1};
 std::atomic<int> g_override_q6_n16_m1_mode{0};
+std::atomic<int> g_override_muse_planar_q4k_n16{-1};
+std::atomic<int> g_override_muse_planar_q4k_n16_head{-1};
 
 inline uint32_t cpu_rd32(const uint8_t* p) noexcept {
     uint32_t v = 0;
@@ -517,10 +525,15 @@ void metal_planar_pack_clear_registry() {
     std::lock_guard<std::mutex> lk(r.mu);
     r.entries.clear();
     r.active_all.store(false, std::memory_order_release);
+    r.active_q4k_n16.store(false, std::memory_order_release);
+}
+
+bool metal_planar_q4k_n16_registry_active() noexcept {
+    return registry().active_q4k_n16.load(std::memory_order_acquire);
 }
 
 PlanarPackFormat metal_planar_pack_query_entry(const void* dev_ptr, int64_t* n_in_out,
-                                               int64_t* n_out_out) noexcept {
+                                               int64_t* n_out_out, const void** base_out) noexcept {
     if (!dev_ptr) return PlanarPackFormat::None;
     auto& r = registry();
     if (!r.active_all.load(std::memory_order_acquire)) return PlanarPackFormat::None;
@@ -537,13 +550,19 @@ PlanarPackFormat metal_planar_pack_query_entry(const void* dev_ptr, int64_t* n_i
         }
         if (n_in_out) *n_in_out = it->n_in;
         if (n_out_out) *n_out_out = it->n_out;
+        if (base_out) {
+            const uintptr_t elem_base = (it->stride_bytes != 0ULL)
+                ? (it->lo + ((addr - it->lo) / it->stride_bytes) * it->stride_bytes)
+                : it->lo;
+            *base_out = reinterpret_cast<const void*>(elem_base);
+        }
         return it->fmt;
     }
     return PlanarPackFormat::None;
 }
 
 PlanarPackFormat metal_planar_pack_query(const void* dev_ptr) noexcept {
-    return metal_planar_pack_query_entry(dev_ptr, nullptr, nullptr);
+    return metal_planar_pack_query_entry(dev_ptr, nullptr, nullptr, nullptr);
 }
 
 int metal_planar_q8_k8_mode() noexcept {
@@ -1549,10 +1568,106 @@ void repack_n16_inplace_gpu_impl(void* dev_ptr, int64_t n_in, int64_t n_out, voi
 
 }  // namespace
 
+bool metal_muse_planar_q4k_n16_flag_on() noexcept {
+    const int ov = g_override_muse_planar_q4k_n16.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().muse_planar_q4k_n16;
+}
+
+bool metal_muse_planar_q4k_n16_enabled() noexcept {
+    if (!metal_muse_planar_q4k_n16_flag_on()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!gpu::metal::optimize()) return false;
+    if (!metal_detail::mm_backend_is_m4()) return false;
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    if (!metal_detail::mm_rows(256)) return false;
+    if (!metal_dense_a10_enabled()) return false;
+    return metal_dense_a10_q4k_n16_pipelines_ready();
+}
+
+void set_muse_planar_q4k_n16_for_test(int mode) noexcept {
+    g_override_muse_planar_q4k_n16.store(mode, std::memory_order_relaxed);
+}
+
+bool metal_muse_planar_q4k_n16_head_flag_on() noexcept {
+    const int ov = g_override_muse_planar_q4k_n16_head.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().muse_planar_q4k_n16_head;
+}
+
+bool metal_muse_planar_q4k_n16_head_enabled() noexcept {
+    if (!metal_muse_planar_q4k_n16_head_flag_on()) return false;
+    return metal_muse_planar_q4k_n16_enabled();
+}
+
+void set_muse_planar_q4k_n16_head_for_test(int mode) noexcept {
+    g_override_muse_planar_q4k_n16_head.store(mode, std::memory_order_relaxed);
+}
+
+bool metal_planar_q4k_n16_shape_eligible(int64_t n_in, int64_t n_out) noexcept {
+    return n_in >= 256 && n_in <= kPlanarQ4kN16MaxNi && (n_in % 256) == 0 &&
+           n_out >= 16 && n_out <= (int64_t(INT_MAX) / 2) && (n_out % 16) == 0;
+}
+
+[[noreturn]] void metal_planar_q4k_n16_abort_unsupported(const char* where, const void* w) noexcept {
+    std::fprintf(stderr,
+                 "FATAL: TileQ4K_N16 tensor %p passed to non-planar Metal dispatch entry '%s'. "
+                 "Aborting to prevent silent misread (disable with STRATA_METAL_AUTOTUNE=0).\n",
+                 w, where ? where : "<unknown>");
+    std::fflush(stderr);
+    std::abort();
+}
+
 void repack_q4_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out) {
     repack_n16_cpu_impl(src_gguf, dst_n16, n_in, n_out, 144ULL,
                         &repack_q4_k_stripe_to_n16, &repack_q4_k_to_n16_inplace_cpu,
                         "repack_q4_k_to_n16_cpu");
+}
+
+void repack_q4_k_to_n16_cpu_mt(const void* src_raw, void* dst_n16, int64_t n_in, int64_t n_out) {
+    if (!src_raw || !dst_n16 || n_in < 256 || (n_in % 256) != 0 || n_out < 16 || (n_out % 16) != 0) {
+        throw std::invalid_argument("repack_q4_k_to_n16_cpu_mt: bad arguments");
+    }
+    if (src_raw == dst_n16) {
+        repack_q4_k_to_n16_inplace_cpu(dst_n16, n_in, n_out);
+        return;
+    }
+    const size_t nb = size_t(n_in / 256);
+    const size_t n_stripes = size_t(n_out) / 16ULL;
+    const size_t stripe_bytes = 16ULL * nb * 144ULL;
+    const size_t total_bytes = n_stripes * stripe_bytes;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t n_threads = std::min<size_t>({size_t(8), n_stripes, size_t(hw > 0 ? hw : 4u)});
+    if (n_stripes < 64ULL || total_bytes < (4ULL << 20) || n_threads <= 1ULL) {
+        repack_q4_k_to_n16_cpu(src_raw, dst_n16, n_in, n_out);
+        return;
+    }
+    const uint8_t* src = static_cast<const uint8_t*>(src_raw);
+    uint8_t* dst = static_cast<uint8_t*>(dst_n16);
+    auto worker = [&](size_t t) noexcept {
+        const size_t g0 = (n_stripes * t) / n_threads;
+        const size_t g1 = (n_stripes * (t + 1ULL)) / n_threads;
+        for (size_t g = g0; g < g1; ++g) {
+            repack_q4_k_stripe_to_n16(src + g * stripe_bytes, dst + g * stripe_bytes, nb);
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads - 1ULL);
+    struct ThreadJoinGuard {
+        std::vector<std::thread>& vec;
+        ~ThreadJoinGuard() {
+            for (auto& th : vec) {
+                if (th.joinable()) th.join();
+            }
+        }
+    } join_guard{threads};
+    for (size_t t = 1ULL; t < n_threads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    worker(0ULL);
 }
 
 void repack_q4_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out) {

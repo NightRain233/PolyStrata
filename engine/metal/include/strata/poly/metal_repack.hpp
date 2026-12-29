@@ -58,7 +58,8 @@ void metal_planar_pack_register_strided(const void* dev_ptr, size_t elem_bytes, 
 void metal_planar_pack_unregister_range(const void* base, size_t bytes);
 PlanarPackFormat metal_planar_pack_query(const void* dev_ptr) noexcept;
 PlanarPackFormat metal_planar_pack_query_entry(const void* dev_ptr, int64_t* n_in_out = nullptr,
-                                               int64_t* n_out_out = nullptr) noexcept;
+                                               int64_t* n_out_out = nullptr,
+                                               const void** base_out = nullptr) noexcept;
 int metal_planar_q6k_mode() noexcept;
 int metal_planar_q6k_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
                              bool is_split, bool big_ram_ok, bool moe_a10_ok, bool moe_mpp_a10_ok,
@@ -118,5 +119,21 @@ void planar_q6_n16_gemm_f32(const void* w_n16, const float* x_f32, float* y_f32,
 void planar_q6_n16_gemm_f32_indexed(const void* w_n16, const int32_t* row_ids, int n_sel, int no_full,
                                     const float* x_f32, float* y_f32,
                                     int ni, int rows, void* stream, bool fast_math = false);
+
+// ---- Apple10 MuseGlimmer 0-VRAM Planar Q4_K N=16 (TileQ4K_N16) ----
+
+constexpr int64_t kPlanarQ4kN16MaxNi = 32768;
+bool metal_muse_planar_q4k_n16_enabled() noexcept;
+bool metal_muse_planar_q4k_n16_flag_on() noexcept;
+void set_muse_planar_q4k_n16_for_test(int mode) noexcept;
+bool metal_muse_planar_q4k_n16_head_enabled() noexcept;
+bool metal_muse_planar_q4k_n16_head_flag_on() noexcept;
+void set_muse_planar_q4k_n16_head_for_test(int mode) noexcept;
+bool metal_planar_q4k_n16_registry_active() noexcept;
+bool metal_planar_q4k_n16_shape_eligible(int64_t n_in, int64_t n_out) noexcept;
+[[noreturn]] void metal_planar_q4k_n16_abort_unsupported(const char* where, const void* w) noexcept;
+void repack_q4_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out);
+void repack_q4_k_to_n16_cpu_mt(const void* src_raw, void* dst_n16, int64_t n_in, int64_t n_out);
+void repack_q4_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
 
 }  // namespace strata::poly

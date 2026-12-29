@@ -570,6 +570,11 @@ public:
         if (v > 0.0 && v < 0.9) default_min_slope_ = v;
     }
 
+    /// Opt-in Step-1 flat slope prior (default false): when true and `min_slope < 0.10`,
+    /// `estimate_step_ms()` uses `min_slope * one_` before the first `t >= 2` measurement instead
+    /// of the legacy `0.25 * one_` fallback. Preserved across `soft_reset_for_request()`.
+    void set_flat_step1_prior(bool on) noexcept { flat_step1_prior_ = on; }
+
     static bool dcut_enabled() {
         static const bool on = env::env_flag_default("STRATA_DCUT", true);
         return on;
@@ -717,6 +722,19 @@ public:
         }
     }
 
+    /// Record a real 1-token verify duration (e.g. from df2_needs_seed() eval) into `ms_[1]` and
+    /// `policy`'s 1-token cost without incrementing `round_` or perturbing `gate.seen/tokens/ms`.
+    void seed_one_ms(spec::DraftPolicy& policy, double ms) {
+        if (!(ms > 0.0) || !std::isfinite(ms)) return;
+        if (!fixed_) {
+            const double sample = (at_[1] > 0 && ms_[1] > 0.0) ? std::min(ms, 2.0 * ms_[1]) : ms;
+            ms_[1] = (at_[1] > 0 && ms_[1] > 0.0) ? (ms_[1] + 0.1 * (sample - ms_[1])) : sample;
+            at_[1] = std::max<long long>(round_, 1);
+            measured_ = true;
+        }
+        policy.observe_forced(1, ms);
+    }
+
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
     /// which is the policy's too: none for a round that recorded launches or had cold-expert swap warm-up churn,
     /// which took many rounds' time and would otherwise pollute `ms_[t]` or falsely trip `gate`.
@@ -777,6 +795,15 @@ private:
         return std::clamp((acc_sum_[i] + 4.0 * g_cal) / (pred_sum_[i] + 4.0), 0.55, 1.15);
     }
     double estimate_step_ms(int max_t) const {
+        static const double env_min_slope = [] {
+            const char* v = env::env_nonempty_str("STRATA_POLY_DCUT_MIN_SLOPE");
+            if (v) {
+                const double x = std::atof(v);
+                if (x > 0.0 && x < 0.9) return x;
+            }
+            return -1.0;
+        }();
+        const double min_slope = env_min_slope > 0.0 ? env_min_slope : default_min_slope_;
         int hi = -1;
         for (int t = std::min(max_t, spec::DraftPolicy::kMaxT); t >= 2; --t)
             if (knows(t)) {
@@ -785,16 +812,10 @@ private:
             }
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            static const double env_min_slope = [] {
-                const char* v = env::env_nonempty_str("STRATA_POLY_DCUT_MIN_SLOPE");
-                if (v) {
-                    const double x = std::atof(v);
-                    if (x > 0.0 && x < 0.9) return x;
-                }
-                return -1.0;
-            }();
-            const double min_slope = env_min_slope > 0.0 ? env_min_slope : default_min_slope_;
             return std::clamp(slope, min_slope * one_, 0.95 * one_);
+        }
+        if (flat_step1_prior_ && one_ > 0.0 && min_slope < 0.10) {
+            return min_slope * one_;
         }
         return 0.25 * one_;
     }
@@ -827,6 +848,7 @@ private:
     double round_ask_ms_ = 0.0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;
     double default_min_slope_ = 0.16;
+    bool flat_step1_prior_ = false;
     // online fixed-bucket {4, 8, 12} round-time EMA for opt-in STRATA_METAL_TREE16_ADAPT=1
     double t16_ms_[3] = {kTree16PriorMs[0], kTree16PriorMs[1], kTree16PriorMs[2]};
     int t16_seen_[3] = {};

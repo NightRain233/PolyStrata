@@ -86,6 +86,8 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
             ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
             ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
             ${_poly_src}/poly/cuda_window_graph.cpp
+            ${_poly_src}/poly/engine_muse_ops.cpp ${_poly_src}/poly/muse_glimmer.cpp
+            ${_poly_src}/poly/muse_glimmer_state.cpp ${_poly_src}/poly/muse_glimmer_exec.cpp
             ${_poly_src}/poly/expert_card.cpp
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp

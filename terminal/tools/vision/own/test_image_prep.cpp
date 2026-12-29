@@ -78,6 +78,85 @@ int main(int argc, char** argv) {
             CHECK(ov == c.ov && cell == c.cell && gx == c.gx && gy == c.gy);
         }
     }
+    // --- Muse Glimmer 1.5 grid sizing & Lanczos3 separable resize ---
+    {
+        VitGeometry g;
+        g.projector = "muse-glimmer-1.5";
+        g.patch = 14;
+        g.merge = 2;
+        g.min_tokens = 1;
+        g.max_tokens = 4096;
+        g.mean[0] = g.mean[1] = g.mean[2] = 0.5f;
+        g.stdv[0] = g.stdv[1] = g.stdv[2] = 0.5f;
+        CHECK(g.align() == 28);
+        CHECK(muse_glimmer_grid_size(896, 896, 28, 1, 4096) == (Size2{896, 896}));
+        CHECK(muse_glimmer_grid_size(2048, 2048, 28, 1, 4096) == (Size2{1792, 1792}));   // clamped to 64x64 = 4096 tokens
+        CHECK(muse_glimmer_grid_size(560, 280, 28, 1, 4096) == (Size2{560, 280}));       // wide 2:1 exact
+        CHECK(muse_glimmer_grid_size(280, 560, 28, 1, 4096) == (Size2{280, 560}));       // tall 1:2 exact
+        CHECK(muse_glimmer_grid_size(10, 10, 28, 1, 4096) == (Size2{28, 28}));           // tiny -> 1x1 token
+        CHECK(muse_glimmer_grid_size(42, 42, 28, 1, 4096) == (Size2{56, 56}));           // tie-break prefers larger area (2x2 over 1x1)
+        CHECK(muse_glimmer_grid_size(0, 100, 28, 1, 4096) == (Size2{0, 0}));
+        CHECK(prepared_size(896, 896, g, 0, 0) == (Size2{896, 896}));
+        CHECK(prepared_size(2048, 2048, g, 0, 0) == (Size2{1792, 1792}));
+        // Sweep including extreme aspect ratios and >4096-token images: always multiples of 28 and <= max_tokens
+        for (int w : {1, 10, 28, 100, 500, 1920, 4000, 10000, 500000}) {
+            for (int h : {1, 10, 28, 100, 500, 1080, 4000, 10000}) {
+                const Size2 s = muse_glimmer_grid_size(w, h, 28, 1, 4096);
+                CHECK(s.w >= 28 && s.h >= 28 && s.w % 28 == 0 && s.h % 28 == 0);
+                const int64_t toks = (int64_t) (s.w / 28) * (int64_t) (s.h / 28);
+                CHECK(toks >= 1 && toks <= 4096);
+            }
+        }
+        // Lanczos3: constant image preservation across upscale and downscale
+        ImageU8 cimg;
+        cimg.w = 37; cimg.h = 29;
+        cimg.rgb.resize((size_t) cimg.w * cimg.h * 3);
+        for (size_t i = 0; i < (size_t) cimg.w * cimg.h; ++i) {
+            cimg.rgb[i * 3 + 0] = 64;
+            cimg.rgb[i * 3 + 1] = 128;
+            cimg.rgb[i * 3 + 2] = 200;
+        }
+        for (Size2 sz : std::vector<Size2>{{56, 28}, {14, 14}, {84, 56}, {37, 29}}) {
+            ImageU8 out;
+            resize_lanczos(cimg, out, sz.w, sz.h);
+            CHECK(out.w == sz.w && out.h == sz.h && out.rgb.size() == (size_t) sz.w * sz.h * 3);
+            for (size_t i = 0; i < (size_t) sz.w * sz.h; ++i) {
+                CHECK(out.rgb[i * 3 + 0] == 64 && out.rgb[i * 3 + 1] == 128 && out.rgb[i * 3 + 2] == 200);
+            }
+        }
+        // Lanczos3: smooth horizontal gradient preserves monotonicity away from edges and stays well-bounded
+        ImageU8 grad;
+        grad.w = 64; grad.h = 32;
+        grad.rgb.resize((size_t) grad.w * grad.h * 3);
+        for (int y = 0; y < grad.h; ++y) {
+            for (int x = 0; x < grad.w; ++x) {
+                const uint8_t v = (uint8_t) (20 + x * 3);
+                grad.rgb[((size_t) y * grad.w + x) * 3 + 0] = v;
+                grad.rgb[((size_t) y * grad.w + x) * 3 + 1] = v;
+                grad.rgb[((size_t) y * grad.w + x) * 3 + 2] = v;
+            }
+        }
+        ImageU8 gres;
+        resize_lanczos(grad, gres, 56, 28);
+        CHECK(gres.w == 56 && gres.h == 28);
+        for (int x = 3; x + 4 < gres.w; ++x) {
+            CHECK(gres.rgb[(size_t) (14 * gres.w + x) * 3] <= gres.rgb[(size_t) (14 * gres.w + x + 1) * 3] + 1);
+        }
+        // prepare_image for muse-glimmer: direct stretch + (v/255 - 0.5)/0.5 normalization, no black padding
+        PreparedImage prep;
+        ImageU8 resized_out;
+        std::string perr;
+        CHECK(prepare_image(cimg, g, 0, 0, prep, perr, &resized_out));
+        const Size2 want_sz = prepared_size(cimg.w, cimg.h, g, 0, 0);
+        CHECK(prep.w == want_sz.w && prep.h == want_sz.h && resized_out.w == want_sz.w && resized_out.h == want_sz.h);
+        const size_t npix = (size_t) prep.w * prep.h;
+        CHECK(prep.chw.size() == 3 * npix);
+        const float want_c[3] = {(64.0f / 255.0f - 0.5f) / 0.5f, (128.0f / 255.0f - 0.5f) / 0.5f, (200.0f / 255.0f - 0.5f) / 0.5f};
+        for (int c = 0; c < 3; ++c) {
+            CHECK(std::fabs(prep.chw[(size_t) c * npix] - want_c[c]) < 1e-6f);
+            CHECK(std::fabs(prep.chw[(size_t) c * npix + npix - 1] - want_c[c]) < 1e-6f);
+        }
+    }
     if (argc < 6) {
         std::printf(g_fail ? "own_prep_check: %d FAILED\n" : "own_prep_check: self-checks ok\n", g_fail);
         return g_fail ? 1 : 0;

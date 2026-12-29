@@ -13,6 +13,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -29,6 +31,10 @@ std::atomic<const MetalHwTopo*> g_topo_override{nullptr};
 std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_force_m3_override{-1};  // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_m3_broad_opt_override{-1}; // -1 = env, 0 = off, 1 = on
+std::mutex g_muse_owner_mu;
+std::vector<std::pair<const void*, bool>> g_muse_owners;
+std::atomic<bool> g_muse_active{false};
+std::atomic<int> g_muse_override{-1};      // -1 = owner stack, 0 = false, 1 = true
 std::atomic<int> g_m5_decode_override{-1}; // -1 = env/auto, 0 = off, 1 = on
 
 std::string lower_copy(const char* raw) {
@@ -317,6 +323,67 @@ bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept {
     return optimize && is_apple10_gen17(topo) && metal_autotune_enabled();
 }
 
+void register_metal_muse_glimmer_owner(const void* owner, bool is_muse) noexcept {
+    if (!owner) {
+        g_muse_active.store(is_muse, std::memory_order_release);
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(g_muse_owner_mu);
+        for (auto it = g_muse_owners.begin(); it != g_muse_owners.end(); ++it) {
+            if (it->first == owner) {
+                g_muse_owners.erase(it);
+                break;
+            }
+        }
+        g_muse_owners.emplace_back(owner, is_muse);
+        g_muse_active.store(is_muse, std::memory_order_release);
+    } catch (...) {
+        g_muse_active.store(is_muse, std::memory_order_release);
+    }
+}
+
+void unregister_metal_muse_glimmer_owner(const void* owner) noexcept {
+    if (!owner) return;
+    try {
+        std::lock_guard<std::mutex> lk(g_muse_owner_mu);
+        for (auto it = g_muse_owners.begin(); it != g_muse_owners.end(); ++it) {
+            if (it->first == owner) {
+                g_muse_owners.erase(it);
+                break;
+            }
+        }
+        g_muse_active.store(g_muse_owners.empty() ? false : g_muse_owners.back().second,
+                            std::memory_order_release);
+    } catch (...) {
+    }
+}
+
+bool find_metal_muse_glimmer_owner(const void* owner, bool& out) noexcept {
+    if (!owner) return false;
+    try {
+        std::lock_guard<std::mutex> lk(g_muse_owner_mu);
+        for (const auto& entry : g_muse_owners) {
+            if (entry.first == owner) {
+                out = entry.second;
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+bool metal_muse_glimmer_active() noexcept {
+    const int ov = g_muse_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    return g_muse_active.load(std::memory_order_acquire);
+}
+
+void set_metal_muse_glimmer_override_for_test(int mode) noexcept {
+    g_muse_override.store(mode, std::memory_order_release);
+}
+
 namespace {
 
 // ---- Layer 1 composable base helpers (architectural invariants only; zero SKU-fitted thresholds) ----
@@ -591,14 +658,48 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
 
 }  // namespace
 
-MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bool m3_broad_opt) noexcept {
+MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bool m3_broad_opt,
+                                      bool is_muse_glimmer) noexcept {
     MetalTierDefaults d{};
     if (!autotune) return d;
 
     if (is_apple10_highram_base_tier(topo)) {
         apply_common_zero_vram(d);
         apply_apple10_highram_base(d);
-        if (is_apple10_verified_tier(topo)) apply_exact_apple10_verified_64g(d);
+        if (is_apple10_verified_tier(topo)) {
+            apply_exact_apple10_verified_64g(d);
+            // Muse-Glimmer-1.5-30B verified defaults on apple10-64g+ (20c 64 GiB) and apple10-ultra-96g+ (64c 256 GiB),
+            // strictly scoped to is_muse_glimmer (all 15 Muse defaults ON + prefill_a10=false for lossless FP16 prefill;
+            // non-Muse models and unmeasured tiers remain untouched).
+            if (is_muse_glimmer) {
+                d.muse_q4k_mpp = true;
+                d.df2_a10_q4 = true;
+                d.muse_df2_q4 = true;
+                d.muse_q4k_m5u = true;
+                d.muse_q4k_wide = true;
+                d.muse_attn_batch = true;
+                d.muse_kv_cow = true;
+                d.muse_batch_df2 = true;
+                d.prefill_a10 = false;
+                d.fp16_slice_gemm = true;
+                d.flash128_gqa_dkv = true;
+                d.attn_q8_mpp = true;
+                d.bco_prefix_restore = true;
+                d.coalesce_warm_unread = true;
+                d.coalesce_shared_prefix = true;
+                d.muse_pack_prefill = true;
+                if (is_apple10_ultra_96g_tier(topo)) {
+                    d.muse_planar_q4k_n16 = true;
+                    d.muse_planar_q4k_n16_head = true;
+                    d.muse_attn_batch_devq = true;
+                    d.muse_q4k_w4 = true;
+                    d.df2_b16_adapt = true;
+                    d.df2_q4_occ_route = 2;
+                    d.df2_batch_b_eff = true;
+                    d.muse_co_df2 = true;
+                }
+            }
+        }
         if (is_apple10_pro_64g_tier(topo)) apply_exact_apple10_pro_64g(d, topo.host_ram_bytes);
         if (is_apple10_ultra_96g_tier(topo)) apply_exact_apple10_ultra_96g(d);
     } else if (is_apple10_stream_base_tier(topo)) {
@@ -622,11 +723,12 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
 }
 
 MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) noexcept {
-    return metal_tier_defaults(topo, autotune, false);
+    return metal_tier_defaults(topo, autotune, false, false);
 }
 
 MetalTierDefaults metal_tier_defaults_now() noexcept {
-    return metal_tier_defaults(hw_topo(), metal_autotune_enabled(), metal_m3_broad_opt_enabled());
+    return metal_tier_defaults(hw_topo(), metal_autotune_enabled(), metal_m3_broad_opt_enabled(),
+                               metal_muse_glimmer_active());
 }
 
 bool metal_disk_kv_direct_mount_policy(int env_override, bool autotune_enabled,
@@ -705,13 +807,17 @@ std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
     if (!force_m3 && !m3_backend) {
         const bool dense_a10_allowed = (parse_optional_bool_env("STRATA_METAL_DENSE_A10") != 0);
         const bool qsa_fast_allowed = (parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST") != 0);
-        const bool prefill_a10_allowed = (parse_optional_bool_env("STRATA_METAL_PREFILL_A10") != 0);
+        const int prefill_env = parse_optional_bool_env("STRATA_METAL_PREFILL_A10");
+        const bool prefill_a10_tier_capable = d.prefill_a10 || d.gr_prefill_i8 || d.gdn_v2_fp16_out;
         eff.dense_a10_fast_math =
             dense_a10_allowed && eff_bool(d.dense_a10_fast_math, "STRATA_METAL_DENSE_A10_FAST_MATH");
         eff.qsa_a10_fexp =
             qsa_fast_allowed && eff_bool(d.qsa_a10_fexp, "STRATA_METAL_QSA_A10_FEXP");
         eff.qsa_decode_u16 = eff_bool(d.qsa_decode_u16, "STRATA_METAL_QSA_DECODE_U16");
-        eff.prefill_a10 = eff_bool(d.prefill_a10, "STRATA_METAL_PREFILL_A10");
+        eff.prefill_a10 = prefill_a10_tier_capable
+                              ? ((prefill_env >= 0) ? (prefill_env != 0) : d.prefill_a10)
+                              : false;
+        const bool prefill_a10_allowed = (prefill_env >= 0) ? (prefill_env != 0) : eff.prefill_a10;
         eff.gr_prefill_i8 =
             prefill_a10_allowed && eff_bool(d.gr_prefill_i8, "STRATA_METAL_GR_PREFILL_I8");
         eff.gdn_v2_fp16_out =
@@ -759,7 +865,7 @@ void log_metal_hw_topo(bool metal_optimize) {
                  fm3 ? ", force_m3=on" : "",
                  broad ? ", m3_broad_opt=on" : "");
     if (at && metal_optimize && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
-        const MetalTierDefaults d = metal_tier_defaults(t, at, broad);
+        const MetalTierDefaults d = metal_tier_defaults(t, at, broad, metal_muse_glimmer_active());
         const bool m3_backend = (mm_backend() == MmBackend::Metal3Simdgroup);
         const std::string prec = format_effective_metal_precision_flags(d, metal_optimize, fm3, m3_backend);
         std::fprintf(stderr,

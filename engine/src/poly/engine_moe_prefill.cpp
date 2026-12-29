@@ -65,11 +65,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
-    if (stage_decode_lent_ && n >= kStageRows && !all_cached() && mmq_ && !recording_)
+    if (stage_decode_lent_ && n >= kStageRows && !all_cached() && moe_tiles_ && !recording_)
         restore_stage_from_decode();
 #if defined(STRATA_GPU_METAL)
     metal_prompt_active_ = true;
-    if (!all_cached() && mmq_) ensure_stage();
+    if (!all_cached() && moe_tiles_) ensure_stage();
 #endif
     const int rr = n * n_used_;
     if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
@@ -2125,7 +2125,7 @@ void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
     const auto try_alloc_agg_work = [&]() {
         if (agg_work_ != nullptr || agg_work_tried_) return;
         if (!metal_detail::metal_autotune_enabled()) return;
-        if (!all_cached() || half_sum_guard_ || !mmq_ || n_embd_ <= 0 || n_ff_exp_ <= 0) return;
+        if (!all_cached() || half_sum_guard_ || !moe_tiles_ || n_embd_ <= 0 || n_ff_exp_ <= 0) return;
         const uint64_t total_ram = metal_host_total_bytes();
         if (total_ram < (uint64_t(32) << 30)) return;
         agg_work_tried_ = true;
@@ -2256,7 +2256,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     metal_prompt_active_ = true;
-    if (!all_cached() && mmq_) ensure_stage();
+    if (!all_cached() && moe_tiles_) ensure_stage();
 
     const int rr_all = n * n_used_;
     const bool pbias = prefill_bias_active(n);

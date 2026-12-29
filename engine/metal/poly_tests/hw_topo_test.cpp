@@ -49,7 +49,12 @@ static_assert(noexcept(metal_prefill_fuse_enabled()), "metal_prefill_fuse_enable
 static_assert(noexcept(metal_serve_warmup_enabled()), "metal_serve_warmup_enabled() must be noexcept");
 static_assert(noexcept(metal_tier_defaults(hw_topo(), true)), "metal_tier_defaults() must be noexcept");
 static_assert(noexcept(metal_tier_defaults(hw_topo(), true, true)), "metal_tier_defaults(topo, at, broad) must be noexcept");
+static_assert(noexcept(metal_tier_defaults(hw_topo(), true, false, true)),
+              "metal_tier_defaults(topo, at, broad, is_muse_glimmer) must be noexcept");
 static_assert(noexcept(metal_tier_defaults_now()), "metal_tier_defaults_now() must be noexcept");
+static_assert(noexcept(metal_muse_glimmer_active()), "metal_muse_glimmer_active() must be noexcept");
+static_assert(noexcept(set_metal_muse_glimmer_override_for_test(-1)),
+              "set_metal_muse_glimmer_override_for_test() must be noexcept");
 static_assert(noexcept(metal_bco_warm_resume_enabled_for_env(nullptr)),
               "metal_bco_warm_resume_enabled_for_env() must be noexcept");
 static_assert(noexcept(metal_tier_profile_name(hw_topo(), true)), "metal_tier_profile_name() must be noexcept");
@@ -885,10 +890,35 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.m3_bf16_f16);
     CHECK(!d.gdn_wy_m3);
     CHECK(!d.qsa_score_m3_u16);
+    // Muse-Glimmer-1.5-30B verified Metal defaults (15 shared + 8 Ultra-only)
+    CHECK(!d.muse_q4k_mpp);
+    CHECK(!d.muse_q4k_m5u);
+    CHECK(!d.muse_q4k_wide);
+    CHECK(!d.muse_attn_batch);
+    CHECK(!d.muse_kv_cow);
+    CHECK(!d.muse_batch_df2);
+    CHECK(!d.df2_a10_q4);
+    CHECK(!d.muse_df2_q4);
+    CHECK(!d.fp16_slice_gemm);
+    CHECK(!d.flash128_gqa_dkv);
+    CHECK(!d.attn_q8_mpp);
+    CHECK(!d.bco_prefix_restore);
+    CHECK(!d.coalesce_warm_unread);
+    CHECK(!d.coalesce_shared_prefix);
+    CHECK(!d.muse_pack_prefill);
+    CHECK(!d.muse_planar_q4k_n16);
+    CHECK(!d.muse_planar_q4k_n16_head);
+    CHECK(!d.muse_attn_batch_devq);
+    CHECK(!d.muse_q4k_w4);
+    CHECK(!d.df2_b16_adapt);
+    CHECK(d.df2_q4_occ_route == 0);
+    CHECK(!d.df2_batch_b_eff);
+    CHECK(!d.muse_co_df2);
 }
 
 void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_96g = false,
-                                         bool verified_l2 = true, bool pro_slc_lt_96g = true) {
+                                         bool verified_l2 = true, bool pro_slc_lt_96g = true,
+                                         bool is_muse_glimmer = false) {
     // Zero-VRAM & Load
     CHECK(d.skip_unused_mmq);
     CHECK(d.qsa_topk_part_release);
@@ -940,7 +970,9 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.qsa_seqs_split_boost == 1);
     CHECK(d.qsa_a10_cow);
     // Apple10 INT8 / MPP Prefill Suite
-    CHECK(d.prefill_a10);
+    // Muse on verified apple10-64g+ and apple10-ultra-96g+ disables default lossy INT8 activations
+    // (prefill_a10 == false), keeping non-Muse models and Layer-1 base tiers untouched (prefill_a10 == true).
+    CHECK(d.prefill_a10 == !(is_muse_glimmer && verified_l2));
     CHECK(!d.prefill_gr_f16);
     CHECK(d.prefill_a10_moe_mode == 4);
     CHECK(d.gr_prefill_i8);
@@ -1067,6 +1099,35 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.m3_bf16_f16 == pro_64g);
     CHECK(d.gdn_wy_m3 == pro_64g);
     CHECK(!d.qsa_score_m3_u16);
+    // Muse-Glimmer-1.5-30B verified Metal defaults: strictly scoped to is_muse_glimmer
+    // (all 15 Muse defaults ON on verified apple10-64g+ and apple10-ultra-96g+;
+    // all 15 OFF when !is_muse_glimmer or !verified_l2).
+    const bool muse_l2 = is_muse_glimmer && verified_l2;
+    CHECK(d.muse_q4k_mpp == muse_l2);
+    CHECK(d.df2_a10_q4 == muse_l2);
+    CHECK(d.muse_df2_q4 == muse_l2);
+    CHECK(d.muse_q4k_m5u == muse_l2);
+    CHECK(d.muse_q4k_wide == muse_l2);
+    CHECK(d.muse_attn_batch == muse_l2);
+    CHECK(d.muse_kv_cow == muse_l2);
+    CHECK(d.muse_batch_df2 == muse_l2);
+    CHECK(d.fp16_slice_gemm == muse_l2);
+    CHECK(d.flash128_gqa_dkv == muse_l2);
+    CHECK(d.attn_q8_mpp == muse_l2);
+    CHECK(d.bco_prefix_restore == muse_l2);
+    CHECK(d.coalesce_warm_unread == muse_l2);
+    CHECK(d.coalesce_shared_prefix == muse_l2);
+    CHECK(d.muse_pack_prefill == muse_l2);
+    // Muse-Glimmer-1.5-30B Ultra-only defaults (8 switches): ON iff is_muse_glimmer && ultra_96g
+    const bool muse_ultra = is_muse_glimmer && ultra_96g;
+    CHECK(d.muse_planar_q4k_n16 == muse_ultra);
+    CHECK(d.muse_planar_q4k_n16_head == muse_ultra);
+    CHECK(d.muse_attn_batch_devq == muse_ultra);
+    CHECK(d.muse_q4k_w4 == muse_ultra);
+    CHECK(d.df2_b16_adapt == muse_ultra);
+    CHECK(d.df2_q4_occ_route == (muse_ultra ? 2 : 0));
+    CHECK(d.df2_batch_b_eff == muse_ultra);
+    CHECK(d.muse_co_df2 == muse_ultra);
 }
 
 void test_gate1_tier_defaults_matrix() {
@@ -1354,8 +1415,15 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(!is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-64g+") == 0);
         CHECK(std::strcmp(metal_tier_profile_name(t, false), "off") == 0);
-        check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/false);
-        check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
+        check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/false,
+                                            /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+                                            /*is_muse_glimmer=*/false);
+        check_all_tier_defaults_apple10_64g(
+            metal_tier_defaults(t, true, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true),
+            /*ultra_96g=*/false, /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+            /*is_muse_glimmer=*/true);
+        check_all_tier_defaults_baseline(
+            metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
     }
 
     // Verified Apple10 high-RAM Ultra tier (gen=17, >= 48 GPU cores, >= 96 GiB)
@@ -1368,8 +1436,15 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-ultra-96g+") == 0);
         CHECK(std::strcmp(metal_tier_profile_name(t, false), "off") == 0);
-        check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/true);
-        check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
+        check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/true,
+                                            /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+                                            /*is_muse_glimmer=*/false);
+        check_all_tier_defaults_apple10_64g(
+            metal_tier_defaults(t, true, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true),
+            /*ultra_96g=*/true, /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+            /*is_muse_glimmer=*/true);
+        check_all_tier_defaults_baseline(
+            metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
     }
 
     // Live runtime topology + autotune override toggle checks (proves zero static const topology freezing!)
@@ -1439,6 +1514,74 @@ void test_gate1_tier_defaults_matrix() {
     if (parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8_V2") < 0) CHECK(gr_prefill_i8_v2_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_IQ4XS_FAST") < 0) CHECK(metal_iq4xs_fast_enabled());
     if (parse_optional_bool_env("STRATA_POLY_BATCH_DF2") < 0) CHECK(metal_batch_df2_enabled());
+
+    // Owner-scoped MuseGlimmer model stack check (nested Muse -> non-Muse -> pop -> Muse -> pop -> false).
+    {
+        int owner_muse = 0, owner_qwen = 0;
+        set_metal_muse_glimmer_override_for_test(-1);
+        CHECK(!metal_muse_glimmer_active());
+        register_metal_muse_glimmer_owner(&owner_muse, true);
+        CHECK(metal_muse_glimmer_active());
+        register_metal_muse_glimmer_owner(&owner_qwen, false);
+        CHECK(!metal_muse_glimmer_active());
+        bool found = false;
+        CHECK(find_metal_muse_glimmer_owner(&owner_muse, found) && found);
+        CHECK(find_metal_muse_glimmer_owner(&owner_qwen, found) && !found);
+        unregister_metal_muse_glimmer_owner(&owner_qwen);
+        CHECK(metal_muse_glimmer_active());
+        unregister_metal_muse_glimmer_owner(&owner_muse);
+        CHECK(!metal_muse_glimmer_active());
+        CHECK(!find_metal_muse_glimmer_owner(&owner_muse, found));
+    }
+
+    // Non-Muse vs MuseGlimmer on apple10-ultra-96g+ and apple10-64g+ via metal_tier_defaults_now().
+    set_metal_muse_glimmer_override_for_test(0);
+    check_all_tier_defaults_apple10_64g(metal_tier_defaults_now(), /*ultra_96g=*/true,
+                                        /*verified_l2=*/true, /*pro_slc_lt_96g=*/true, /*is_muse_glimmer=*/false);
+    set_metal_muse_glimmer_override_for_test(1);
+    check_all_tier_defaults_apple10_64g(metal_tier_defaults_now(), /*ultra_96g=*/true,
+                                        /*verified_l2=*/true, /*pro_slc_lt_96g=*/true, /*is_muse_glimmer=*/true);
+    if (parse_optional_bool_env("STRATA_METAL_PREFILL_A10") < 0) CHECK(!metal_prefill_a10_enabled());
+
+    set_hw_topo_override_for_test(&m5_pro_64g);
+    set_metal_autotune_override_for_test(1);
+    set_metal_muse_glimmer_override_for_test(0);
+    check_all_tier_defaults_apple10_64g(metal_tier_defaults_now(), /*ultra_96g=*/false,
+                                        /*verified_l2=*/true, /*pro_slc_lt_96g=*/true, /*is_muse_glimmer=*/false);
+    set_metal_muse_glimmer_override_for_test(1);
+    check_all_tier_defaults_apple10_64g(metal_tier_defaults_now(), /*ultra_96g=*/false,
+                                        /*verified_l2=*/true, /*pro_slc_lt_96g=*/true, /*is_muse_glimmer=*/true);
+    if (parse_optional_bool_env("STRATA_METAL_PREFILL_A10") < 0) CHECK(!metal_prefill_a10_enabled());
+
+    // autotune=0 on apple10-64g+ with is_muse_glimmer=true rolls back all Muse flags cleanly.
+    set_metal_autotune_override_for_test(0);
+    check_all_tier_defaults_baseline(metal_tier_defaults_now());
+    set_metal_autotune_override_for_test(1);
+
+    // Unmeasured tiers (M5 Max 36c / Apple11 / M5 16g / M4 16g / M3 24g) keep all 23 Muse flags strictly OFF.
+    {
+        const MetalHwTopo m5_max_36c_128g = make_topo(36, 128, 17, true);
+        const MetalHwTopo m5_base_16g = make_topo(8, 16, 17, true);
+        for (const MetalHwTopo& t_un : {m5_max_36c_128g, a11_64c_256g, m5_base_16g, m4_16g, m3_10c_24g}) {
+            const MetalTierDefaults d_un =
+                metal_tier_defaults(t_un, true, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true);
+            CHECK(!d_un.muse_q4k_mpp && !d_un.muse_q4k_m5u && !d_un.muse_q4k_wide &&
+                  !d_un.muse_attn_batch && !d_un.muse_kv_cow && !d_un.muse_batch_df2 &&
+                  !d_un.df2_a10_q4 && !d_un.muse_df2_q4 &&
+                  !d_un.fp16_slice_gemm && !d_un.flash128_gqa_dkv && !d_un.attn_q8_mpp &&
+                  !d_un.bco_prefix_restore && !d_un.coalesce_warm_unread &&
+                  !d_un.coalesce_shared_prefix && !d_un.muse_pack_prefill &&
+                  !d_un.muse_planar_q4k_n16 && !d_un.muse_planar_q4k_n16_head &&
+                  !d_un.muse_attn_batch_devq && !d_un.muse_q4k_w4 &&
+                  !d_un.df2_b16_adapt &&
+                  d_un.df2_q4_occ_route == 0 && !d_un.df2_batch_b_eff &&
+                  !d_un.muse_co_df2);
+        }
+    }
+
+    // Restore ultra & reset muse override for following Finding 1 / autotune=0 rollback assertions.
+    set_metal_muse_glimmer_override_for_test(-1);
+    set_hw_topo_override_for_test(&m5_ultra_256g);
 
     // Finding 1 regression: disabling DENSE_A10 or GR_A10 on apple10-64g+ must NOT turn on standalone SIMT-K8!
     {
@@ -1896,8 +2039,15 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-ultra-96g+") == 0);
         CHECK(std::strcmp(metal_tier_profile_name(t, false), "off") == 0);
-        check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/true);
-        check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
+        check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/true,
+                                            /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+                                            /*is_muse_glimmer=*/false);
+        check_all_tier_defaults_apple10_64g(
+            metal_tier_defaults(t, true, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true),
+            /*ultra_96g=*/true, /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+            /*is_muse_glimmer=*/true);
+        check_all_tier_defaults_baseline(
+            metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
     }
     // Verified Apple10 Pro (16c/20c/24c, 64 GiB) -> apple10-64g+ (all 6 graduated fields ON; all 14 Ultra-only OFF)
     for (const MetalHwTopo& t : {a10_pro_16c_64g, a10_pro_64g, a10_pro_24c_64g}) {
@@ -1907,7 +2057,12 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-64g+") == 0);
         CHECK(std::strcmp(metal_tier_profile_name(t, false), "off") == 0);
         const MetalTierDefaults d = metal_tier_defaults(t, true);
-        check_all_tier_defaults_apple10_64g(d, /*ultra_96g=*/false, /*verified_l2=*/true, /*pro_slc_lt_96g=*/true);
+        check_all_tier_defaults_apple10_64g(d, /*ultra_96g=*/false, /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+                                            /*is_muse_glimmer=*/false);
+        check_all_tier_defaults_apple10_64g(
+            metal_tier_defaults(t, true, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true),
+            /*ultra_96g=*/false, /*verified_l2=*/true, /*pro_slc_lt_96g=*/true,
+            /*is_muse_glimmer=*/true);
         CHECK(d.dense_a10_b64 && d.dense_a10_widem && d.serve_warmup_spec && d.planar_moe_n16);
         // Explicit negative assertion: all remaining Ultra-only switches remain strictly OFF on apple10-64g+
         CHECK(!d.tree16_adapt && !d.step_r64 && !d.step_r256 &&
@@ -1918,7 +2073,8 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.df2_large_m_sk && !d.df2_topk_vec4 &&
               !d.a10_1pass_fuse && !d.qsa_nvfp4_pfx_f16 && !d.gpu_topk &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
-        check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
+        check_all_tier_defaults_baseline(
+            metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
     }
     // Verified Apple10 Pro 20c / 96 GiB: <96 GiB SLC/burst/radix overrides stay OFF/0 (>= 96 GiB), other Pro fields ON, Ultra-only OFF
     {
@@ -2833,6 +2989,12 @@ void test_metal_tier_precision_flags_and_log() {
         const MetalTierDefaults d_m4 = metal_tier_defaults(m4_16g, true);
         const MetalTierDefaults d_m5_16g = metal_tier_defaults(m5_8c_16g, true);
         const MetalTierDefaults d_a10 = metal_tier_defaults(m5_pro_64g, true);
+        const MetalTierDefaults d_a10_muse_pro =
+            metal_tier_defaults(m5_pro_64g, true, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true);
+        const MetalTierDefaults d_a10_muse_ultra =
+            metal_tier_defaults(m5_ultra_256g, true, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true);
+        const std::string kExpectedA10Muse =
+            "dense_a10_fast_math,df2_kv_fp16,qsa_a10_fexp,qsa_decode_u16,qsa_score_v3_u16,df2_ctx_mpp";
 
         // Clean env + metal_optimize=true + m3_backend=false -> Metal 4 precision flags stay byte-identical on Apple10;
         // apple9-m4-16g reports Metal 4 qsa_score_v3_u16 (suppressing shadowed fallback qsa_score_m3_u16) and keeps
@@ -2845,6 +3007,23 @@ void test_metal_tier_precision_flags_and_log() {
               kExpectedM5_16g);
         CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/false) ==
               kExpectedA10);
+        // MuseGlimmer on apple10-64g+ and apple10-ultra-96g+: lossless FP16 prefill hides prefill_a10_i8
+        // (and its prefill_a10-gated sub-flags gr_prefill_i8 / gdn_v2_fp16_out) by default.
+        for (const MetalTierDefaults& d_muse : {d_a10_muse_pro, d_a10_muse_ultra}) {
+            const std::string eff_muse =
+                format_effective_metal_precision_flags(d_muse, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/false);
+            CHECK(eff_muse == kExpectedA10Muse);
+            CHECK(eff_muse.find("prefill_a10_i8") == std::string::npos);
+            CHECK(eff_muse.find("gr_prefill_i8") == std::string::npos);
+            CHECK(eff_muse.find("gdn_v2_fp16_out") == std::string::npos);
+        }
+        // Explicit STRATA_METAL_PREFILL_A10=1 on Muse opts back into prefill_a10_i8 (Apple9 stays unaffected).
+        setenv("STRATA_METAL_PREFILL_A10", "1", 1);
+        CHECK(format_effective_metal_precision_flags(d_a10_muse_pro, true, false, false) == kExpectedA10);
+        CHECK(format_effective_metal_precision_flags(d_a10_muse_ultra, true, false, false) == kExpectedA10);
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false, false) ==
+              "df2_q4,df2_cb_q4,qsa_score_v3_u16");
+        unsetenv("STRATA_METAL_PREFILL_A10");
         // On Metal 3 backend (m3_backend=true): m4_16g falls back to qsa_score_m3_u16 and includes m3_bf16_f16;
         // apple10-64g+ includes m3_bf16_f16; unmeasured tiers do not.
         CHECK(format_effective_metal_precision_flags(d_m3, /*metal_optimize=*/true, /*force_m3=*/false, /*m3_backend=*/true) ==
@@ -2933,7 +3112,11 @@ void test_metal_tier_precision_flags_and_log() {
         set_hw_topo_override_for_test(t);
         set_metal_autotune_override_for_test(1);
         set_metal_force_m3_override_for_test(0);
+        set_metal_muse_glimmer_override_for_test(0);
         log_metal_hw_topo(/*metal_optimize=*/true);
+        set_metal_muse_glimmer_override_for_test(1);
+        log_metal_hw_topo(/*metal_optimize=*/true);
+        set_metal_muse_glimmer_override_for_test(-1);
         log_metal_hw_topo(/*metal_optimize=*/false);
         set_metal_force_m3_override_for_test(1);
         log_metal_hw_topo(/*metal_optimize=*/true);

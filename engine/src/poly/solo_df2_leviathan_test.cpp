@@ -314,6 +314,8 @@ void test_leviathan_dcut_autotune_rollback() {
     set_cuda_autotune_override_for_test(1);
 
     // 2) Non-96g tiers (sm89-24g, sm120-8g-wddm, sm121-gb10): default OFF when unset, slope stays 0.16.
+    //    Model-aware overload leviathan_dcut_enabled(model_default) honors model_default=true when env is unset,
+    //    lets explicit =0 override model_default=true, and rolls back atomically on STRATA_CUDA_AUTOTUNE=0.
     const CudaTierDefaults others[] = {
         cuda_tier_defaults(t89, ctx_res, true),
         cuda_tier_defaults(tw8, ctx_part, true),
@@ -324,11 +326,24 @@ void test_leviathan_dcut_autotune_rollback() {
         set_var(kEnv, nullptr);
         leviathan_dcut_reset_env_cache_for_test();
         CHECK(!leviathan_dcut_enabled());
+        CHECK(!leviathan_dcut_enabled(false));
+        CHECK(leviathan_dcut_enabled(true));
         CHECK(!leviathan_dcut_explicit_env_enabled());
         CHECK(resolve_cuda_default_dcut_min_slope(active_cuda_tier_defaults(), true) == 0.16);
+
+        set_cuda_autotune_override_for_test(0);
+        CHECK(!leviathan_dcut_enabled(true));
+        set_cuda_autotune_override_for_test(1);
+
+        set_var(kEnv, "0");
+        leviathan_dcut_reset_env_cache_for_test();
+        CHECK(!leviathan_dcut_enabled(true));
+
         set_var(kEnv, "1");
         leviathan_dcut_reset_env_cache_for_test();
         CHECK(leviathan_dcut_enabled());
+        CHECK(leviathan_dcut_enabled(false));
+        CHECK(leviathan_dcut_enabled(true));
         CHECK(leviathan_dcut_explicit_env_enabled());
     }
 
@@ -338,6 +353,28 @@ void test_leviathan_dcut_autotune_rollback() {
     else set_var(kEnv, nullptr);
     leviathan_dcut_reset_env_cache_for_test();
     set_cuda_autotune_override_for_test(-1);
+#else
+    const char* const kEnv = "STRATA_POLY_LEVIATHAN_DCUT";
+    const char* prev_raw = std::getenv(kEnv);
+    const bool had_prev = (prev_raw != nullptr);
+    const std::string prev_val = had_prev ? std::string(prev_raw) : std::string();
+    auto set_var = [](const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+    set_var(kEnv, nullptr);
+    CHECK(!leviathan_dcut_enabled(false));
+    CHECK(leviathan_dcut_enabled(true));
+    set_var(kEnv, "0");
+    CHECK(!leviathan_dcut_enabled(true));
+    set_var(kEnv, "1");
+    CHECK(leviathan_dcut_enabled(false));
+    if (had_prev) set_var(kEnv, prev_val.c_str());
+    else set_var(kEnv, nullptr);
 #endif
 }
 

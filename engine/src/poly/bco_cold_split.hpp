@@ -39,6 +39,14 @@ inline bool parse_bco_cold_prefix_split_env(const char* raw) noexcept {
            std::strcmp(buf, "yes") == 0;
 }
 
+// Prevents warm-lead BCO from downgrading a follower with a substantial shared prefix
+// (`lcp >= min_prefix_guard`) but `lcp < fork_pos` into a cold `reused = 0` full prefill.
+// Skipping it lets the follower coalesce with prefix reuse on the next turn without starvation
+// (the lead drains from the wait queue as soon as its read finishes).
+inline bool bco_allow_cold_fallback(int64_t fork_pos, int64_t lcp, int64_t min_prefix_guard = 256) noexcept {
+    return !(fork_pos > 0 && lcp >= min_prefix_guard);
+}
+
 // Computes the Stage-2 lead row reservation shared identically by plan_bco_cold_prefix_split()
 // and serve()'s attach_bco_followers(..., /*is_split_stage=*/true).
 // When the lead still has a long suffix (`lead_budget >= max_read`), reserves half of `max_read`

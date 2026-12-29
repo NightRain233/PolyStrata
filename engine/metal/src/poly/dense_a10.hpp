@@ -152,6 +152,62 @@ void metal_dense_a10_widem_set_override(int v) noexcept;
 bool metal_dense_a10_pro_tail_enabled() noexcept;
 void metal_dense_a10_pro_tail_set_override(int v) noexcept;
 
+/// Apple10 Super-Block Hoisted Q4_K Metal 4 MPP path (muse_q4k_mpp tier default / override).
+/// Accelerates Q4_K dense projections (single & multi-matrix, rows = 2..16, arbitrary ni % 256 == 0
+/// including wide ni up to 32768) and fused Gate+Up+SwiGLU -> FP16. Default ON for MuseGlimmer on
+/// apple10-64g+ / apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; fail-closed on non-Apple10 /
+/// FORCE_M3=1 (0 ms compile & 0 bytes VRAM when OFF or non-Apple10).
+bool metal_dense_a10_q4k_hoist_enabled() noexcept;
+void metal_dense_a10_q4k_hoist_set_override(int mode) noexcept;
+void metal_dense_a10_q4k_m5u_set_override(int mode) noexcept;
+
+/// Apple10 Wide-M (rows = 17..64) Super-Block Hoisted Q4_K Metal 4 MPP path (muse_q4k_wide tier
+/// default / override). Requires muse_q4k_mpp + Apple10 Metal 4. Reuses dequantized Q4_K weight
+/// tiles across 32 or 64 rows in a single pass and extends fused Gate+Up+SwiGLU -> FP16 to rows <= 64.
+bool metal_dense_a10_q4k_wide_enabled() noexcept;
+void metal_dense_a10_q4k_wide_set_override(int v) noexcept;
+
+/// Eligibility check for fused Q4_K Gate+Up+SwiGLU -> FP16 followed by hoisted Q4_K Down GEMM.
+bool metal_dense_a10_q4k_hoist_gu_swiglu_supported(int gate_type, int up_type, int down_type,
+                                                   int ni, int n_ff, int no_down, int rows) noexcept;
+
+/// Fused super-block hoisted Q4_K Gate+Up+SwiGLU -> FP16 out_f16[rows, n_ff].
+/// Uses xh_in if non-null; otherwise converts x_f32[rows, ni] via metal_dense_a10_to_half().
+bool metal_dense_a10_q4k_hoist_gu_swiglu_f16(const void* w_gate, const void* w_up,
+                                             const float* x_f32, const void* xh_in,
+                                             void* out_f16, int ni, int n_ff, int rows, void* stream);
+
+/// Single-matrix super-block hoisted Q4_K GEMM over caller-provided FP16 xh_in[rows, ni] -> FP32 y_f32[rows, no].
+/// Supports arbitrary ni % 256 == 0 (no 256 KiB scratch cap) and epilogue scaling by `scale`.
+bool metal_dense_a10_q4k_hoist_mul_f16(const void* w, const void* xh_in, float* y_f32,
+                                       int ni, int no, int rows, float scale, void* stream);
+
+/// Cached compile/max_threads readiness check for all 11 TileQ4K_N16 Metal 4 pipelines (0 scratch allocated).
+/// Must only be called on Apple10 Metal 4 when muse_planar_q4k_n16 is enabled.
+bool metal_dense_a10_q4k_n16_pipelines_ready() noexcept;
+
+/// Wave 4 fast-path TileQ4K_N16 GEMM (k2/k4f/k6f/k8f) + single-matmul2d<32,16,64> fused Gate+Up+SwiGLU
+/// (gu_16x16_k64_kh2 / gu_32x16_k64_kh3) gate (STRATA_METAL_MUSE_Q4K_W4). Default ON strictly for
+/// MuseGlimmer on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; opt-in elsewhere. Compiles 0 pipelines
+/// and allocates 0 bytes when OFF, FORCE_M3=1, or non-Apple10; fails closed to baseline N16 on compile error.
+bool metal_muse_q4k_w4_flag_on() noexcept;
+bool metal_muse_q4k_w4_enabled() noexcept;
+void metal_muse_q4k_w4_set_override(int mode) noexcept;
+
+/// Production auto-dispatched Apple10 TileQ4K_N16 GEMM (rows = 1..64, count = 1..8, shared FP16 x_half).
+bool metal_dense_a10_q4k_n16_mul_many_f16(const void* const* ws, const void* x_half, float* const* ys,
+                                          const int* n_outs, int count, int n_in, int rows,
+                                          float scale, void* stream);
+
+/// Production auto-dispatched single-matrix Apple10 TileQ4K_N16 GEMM (rows = 1..64, FP16 x_half -> FP32 y).
+bool metal_dense_a10_q4k_n16_mul_f16(const void* w, const void* x_half, float* y,
+                                     int n_in, int n_out, int rows, float scale, void* stream);
+
+/// Production auto-dispatched Apple10 TileQ4K_N16 fused Gate+Up+SwiGLU -> FP16 out_half[rows, n_ff] (rows = 1..64).
+bool metal_dense_a10_q4k_n16_gu_swiglu_f16(const void* w_gate, const void* w_up,
+                                           const void* x_half, void* out_half,
+                                           int n_in, int n_ff, int rows, void* stream);
+
 /// Opt-in Apple10 K-quant (Q4_K/Q5_K/Q6_K) dense_a10 minimum-rows threshold
 /// (STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS, default 0 = disabled / legacy rows >= 4).
 /// Positive values are clamped into [4, 64] (e.g. 9 or 12); non-positive or malformed values return 0.
@@ -263,6 +319,61 @@ bool dense_a10_widem_ready_probed() noexcept;
 bool dense_a10_pro_tail_flag_on() noexcept;
 uint64_t dense_a10_pro_tail_pipe16_r8_count_for_test() noexcept;
 uint64_t dense_a10_pro_tail_k2_shdown_count_for_test() noexcept;
+
+/// Pure override/tier check, pipeline probe status, and wide FP16 scratch bytes for muse_q4k_mpp / muse_q4k_m5u.
+bool dense_a10_q4k_hoist_flag_on() noexcept;
+bool dense_a10_q4k_m5u_flag_on() noexcept;
+bool dense_a10_q4k_hoist_ready_probed() noexcept;
+size_t dense_a10_q4k_wide_scratch_allocated_bytes() noexcept;
+
+/// Pure override/tier check, pipeline probe status, and M<=64 FP16 scratch bytes for muse_q4k_wide.
+bool dense_a10_q4k_wide_flag_on() noexcept;
+size_t dense_a10_q4k_wide_m64_scratch_allocated_bytes() noexcept;
+bool dense_a10_q4k_wide_pipelines_probed() noexcept;
+
+/// Direct Wide-M (rows = 17..64) Q4_K launchers for Apple10 parity & microbenchmarking:
+///   kernel_id: 0 = auto, 1 = 32x16_k4, 2 = 32x16_k8, 3 = 64x16_k4, 4 = 32x32_k4,
+///              5 = rw_32x16_k64_k4, 6 = rw_32x32_k32_k4, 7 = rw_64x16_k64_k4
+bool dense_a10_q4k_wide_mul_many_f16_explicit(const void* const* ws, const void* x_h, float* const* ys,
+                                              const int* n_outs, int count, int ni, int rows,
+                                              float scale, int kernel_id, void* stream);
+/// Direct Hoist (rows = 2..16) TK=64 Q4_K launcher for Apple10 parity testing (`k_sg` in {4, 8}).
+bool dense_a10_q4k_hoist_k64_mul_many_f16_explicit(const void* const* ws, const void* x_h, float* const* ys,
+                                                   const int* n_outs, int count, int ni, int rows,
+                                                   float scale, int k_sg, void* stream);
+bool dense_a10_q4k_wide_gu_swiglu_f16_explicit(const void* w_gate, const void* w_up,
+                                               const void* x_h, void* out_f16,
+                                               int ni, int n_ff, int rows, void* stream);
+
+/// Direct TileQ4K_N16 Apple10 Metal 4 launchers (lazily compiles "poly_dense_a10_q4k_n16" /
+/// "poly_dense_a10_q4k_n16_w4" ONLY when explicitly invoked; 0 compile cost & 0 scratch bytes when unused):
+///   mul_many kernel_id: 1=m1_k4, 2=m1_k8, 3=rw_16x16_k64_k4, 4=rw_16x16_k64_k8,
+///                       5=rw_32x16_k64_k4, 6=rw_32x16_k64_k8, 7=rw_64x16_k64_k4,
+///                       8=w4_16x16_k2, 9=w4_16x16_k4f, 10=w4_16x16_k6f, 11=w4_16x16_k8f,
+///                       12=w4_32x16_k2, 13=w4_32x16_k4f, 14=w4_32x16_k6f
+///   gu_swiglu kernel_id: 1=m1_kh4, 2=16x16_k64_kh4, 3=32x16_k64_kh4,
+///                        4=w4_16x16_k64_kh2, 5=w4_32x16_k64_kh3
+bool dense_a10_q4k_n16_w4_pipelines_probed() noexcept;
+bool dense_a10_q4k_n16_mul_many_f16_explicit(const void* const* ws_n16, const void* x_h, float* const* ys,
+                                             const int* n_outs, int count, int ni, int rows,
+                                             float scale, int kernel_id, void* stream);
+bool dense_a10_q4k_n16_gu_swiglu_f16_explicit(const void* w_gate_n16, const void* w_up_n16,
+                                              const void* x_h, void* out_f16,
+                                              int ni, int n_ff, int rows, int kernel_id, void* stream);
+bool dense_a10_q4k_n16_dq_to_f16_explicit(const void* w_n16, void* dst_f16,
+                                          int ni, int n0, int n_slice, void* stream);
+
+/// Internal dense_a10.cpp -> dense_a10_muse_q4k.cpp glue hooks.
+void warm_dense_a10_muse_q4k_pipelines();
+int dense_a10_muse_q4k_fits(int ni, int no, int rows) noexcept;
+int dense_a10_muse_q4k_many_fits(int ni, const int* n_outs, int count, int rows) noexcept;
+void* dense_a10_muse_q4k_m64_xh_buf(int ni, int rows, bool use_sh_slot, void* stream, bool& handled);
+void* dense_a10_muse_q4k_wide_xh_buf(int ni, int rows, bool use_sh_slot, void* stream);
+bool dense_a10_muse_q4k_try_hoist_many(const void* const* ws, const void* x_h, float* const* ys,
+                                       const int* n_outs, int count, int ni, int rows,
+                                       float scale, void* stream);
+bool dense_a10_muse_q4k_try_head_n16(const void* w, const void* x_h, float* y,
+                                     int ni, int no, int rows, void* stream, bool& matched_n16);
 
 /// Pure string parser for STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS (for policy tests on all Macs).
 int parse_dense_a10_kquant_min_rows_str(const char* raw) noexcept;

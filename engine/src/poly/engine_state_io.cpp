@@ -13,6 +13,7 @@
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/attn_q8_mpp.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/pipeline_cache.hpp"
 #endif
@@ -2023,7 +2024,8 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         }
 #if defined(STRATA_GPU_METAL)
         const size_t agg_b = agg_buffers_bytes();
-        if (agg_b > 0 || metal_dq_cache_used_) {
+        const size_t flash_kv16_b = poly::metal_flash_kv16_allocated_bytes();
+        if (agg_b > 0 || metal_dq_cache_used_ || flash_kv16_b > 0) {
             if (st_) sync_st("metal shrink_host_ram");
             if (agg_b > 0) {
                 freed += agg_b;
@@ -2032,6 +2034,12 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
             if (metal_dq_cache_used_) {
                 dq_cache_free(st_);
                 metal_dq_cache_used_ = false;
+            }
+            if (flash_kv16_b > 0) {
+                const size_t before_fk = poly::metal_flash_kv16_allocated_bytes();
+                poly::metal_flash_kv16_release_stream(st_);
+                const size_t after_fk = poly::metal_flash_kv16_allocated_bytes();
+                if (before_fk > after_fk) freed += (before_fk - after_fk);
             }
         }
 #endif

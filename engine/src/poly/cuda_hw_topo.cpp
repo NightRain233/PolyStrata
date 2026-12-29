@@ -368,10 +368,13 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
 
 int cuda_uma_drop_mode() noexcept {
 #if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
-    static const int mode = []() noexcept {
-        return parse_cuda_uma_drop_mode(std::getenv("STRATA_POLY_CUDA_UMA_DROP"));
+    static const int env_mode = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_UMA_DROP");
+        if (!v || !*v) return -1;
+        return parse_cuda_uma_drop_mode(v);
     }();
-    return mode;
+    if (env_mode >= 0) return env_mode;
+    return active_cuda_tier_defaults().cuda_uma_drop ? 1 : 0;
 #else
     return 0;
 #endif

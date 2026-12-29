@@ -41,12 +41,18 @@ bool image_load_file(const std::string& path, ImageU8& out, std::string& err);
 // mtmd's calc_size_preserved_ratio (HF smart_resize): sides rounded to `align`, then bounded by max_pixels / min_pixels (0 = no bound)
 Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels);
 
+// Muse Glimmer target pixel size {best_npw * patch_hw, best_nph * patch_hw} (llama.cpp mtmd-image.cpp / HF image_processing_muse_glimmer.py)
+Size2 muse_glimmer_grid_size(int img_w, int img_h, int patch_hw, int min_tokens, int max_tokens);
+
 // Pillow-compatible bicubic (a = -0.5) 22-bit fixed-point filter coefficients for one dimension:
 // bounds[2 * i] is the first input pixel and bounds[2 * i + 1] is the tap count; weights[i * ksize + tap] is in Q22; returns ksize.
 int precompute_bicubic_weights(int in_size, int out_size, std::vector<int>& bounds, std::vector<int32_t>& weights);
 
 // Pillow-compatible separable bicubic (a = -0.5), 22-bit fixed point on uint8, as mtmd's resize_pillow
 void resize_bicubic(const ImageU8& src, ImageU8& dst, int target_w, int target_h);
+
+// Pillow-compatible separable Lanczos3 (a = 3), 22-bit fixed point on uint8
+void resize_lanczos(const ImageU8& src, ImageU8& dst, int target_w, int target_h);
 
 // mtmd's img_tool::resize with PAD_CEIL and a black canvas: aspect kept, centred, padded
 void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target);

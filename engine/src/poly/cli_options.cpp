@@ -9,6 +9,7 @@
 #include "host_ram_reclaim_policy.hpp"
 #include "poly_env.hpp"
 #include "poly_memory_defaults.hpp"
+#include "prefill_nvfp4_gemm.hpp"
 #include "prefill_slice.hpp"
 #include "qwen4_hk_prefill.hpp"
 #include "solo_tree16_leviathan.hpp"
@@ -1721,7 +1722,8 @@ void finalize_post_load_config(const Engine& engine, CliConfig& cfg) {
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const bool align_cache_every_default =
-        strata::poly::cuda_detail::active_cuda_tier_defaults().align_cache_every;
+        strata::poly::cuda_detail::active_cuda_tier_defaults().align_cache_every ||
+        (strata::poly::nvfp4_prefill::enabled() && (o.prompt_batch > 2048 || engine.max_rows() > 2048));
 #else
     const bool align_cache_every_default = false;
 #endif
@@ -1853,7 +1855,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     std::vector<int> live, kept, draft_live;
     std::vector<int32_t> feed, guess, draft_feed, draft_out;
     std::vector<size_t> draft_idx;
-    std::vector<std::array<int32_t, strata::poly::DFlash2Drafter::kMaxDrafts>> slot_df2_d((size_t) k);
+    std::vector<std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBlockDrafts>> slot_df2_d((size_t) k);
     std::vector<int> slot_df2_n((size_t) k, 0);
     std::vector<int64_t> slot_pos((size_t) k, 0);
     for (int j = 0; j < k; ++j) slot_pos[(size_t) j] = (int64_t) prompt[(size_t) j].size();
@@ -1911,17 +1913,17 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                         ++n_pre;
                     }
                 }
+                const int df2_stride = engine.batch_df2_draft_stride();
                 if (n_pre > 0) {
                     std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
-                                            strata::poly::DFlash2Drafter::kMaxDrafts>
+                                            strata::poly::DFlash2Drafter::kMaxBlockDrafts>
                         pre_d{};
                     if (engine.draft_batch_df2(pre_s.data(), pre_a.data(), pre_p0.data(), pre_nn.data(), n_pre, W,
                                                pre_d.data(), nullptr, false, nullptr)) {
                         for (int m = 0; m < n_pre; ++m) {
                             const int j = pre_j[(size_t) m];
                             for (int d = 0; d < W; ++d)
-                                slot_df2_d[(size_t) j][(size_t) d] =
-                                    pre_d[(size_t) m * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                slot_df2_d[(size_t) j][(size_t) d] = pre_d[(size_t) m * (size_t) df2_stride + (size_t) d];
                             slot_df2_n[(size_t) j] = W;
                         }
                     }
@@ -2019,15 +2021,14 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                             : 1;
                     if (next_w > 0) {
                         std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
-                                                strata::poly::DFlash2Drafter::kMaxDrafts>
+                                                strata::poly::DFlash2Drafter::kMaxBlockDrafts>
                             post_d{};
                         if (engine.draft_batch_df2(post_s.data(), post_a.data(), post_p0.data(), post_nn.data(), n_post,
                                                    next_w, post_d.data(), nullptr, true, post_f.data())) {
                             for (int m = 0; m < n_post; ++m) {
                                 const int j = post_j[(size_t) m];
                                 for (int d = 0; d < next_w; ++d)
-                                    slot_df2_d[(size_t) j][(size_t) d] =
-                                        post_d[(size_t) m * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                    slot_df2_d[(size_t) j][(size_t) d] = post_d[(size_t) m * (size_t) df2_stride + (size_t) d];
                                 slot_df2_n[(size_t) j] = next_w;
                             }
                         }

@@ -109,6 +109,19 @@ public:
                          float* y, int n, void* stream, const float* row_gate = nullptr,
                          bool out_bf16 = false);
 
+    /// Reserves `q8_act_` for caller-populated group-aware (`gsize` in {32, 128, 256}) q8_requant activations
+    /// and verifies minimum requant weight-tile VRAM headroom. Returns `q8_act_` on success, else nullptr.
+    void* prepare_q8_requant_act(int n, int n_in, int gsize, void* stream) noexcept;
+
+    /// Runs q8_requant INT8 TC GEMM against an already-populated `q8_act_` plane (`gsize` in {32, 128, 256}).
+    bool mul_q8_requant_prepared_act(int ggml_type, const void* w, float scale, int n_in, int n_out,
+                                     float* y, int n, int gsize, void* stream);
+
+    /// Runs fused 2-matrix q8_requant INT8 TC GEMM against an already-populated `q8_act_` plane (`gsize` in {32, 128, 256}).
+    bool mul_pair_q8_requant_prepared_act(int type1, const void* w1, float scale1, int n_out1,
+                                          int type2, const void* w2, float scale2, int n_out2,
+                                          int n_in, float* y1, float* y2, int n, int gsize, void* stream);
+
     /// Registers a caller-owned static pre-transposed FP16 scale plane [n_in / 32][scale_plane_ld(n_out)]
     /// (16-byte aligned) for a `kTypeQ8Planes` weight pointer so prefill GEMMs skip per-call transpose_scales().
     /// Caller must call clear_pretransposed_scales() before freeing backing storage.

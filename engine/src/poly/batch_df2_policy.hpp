@@ -131,4 +131,20 @@ inline int cuda_batch_df2_wide_ro_rows(int wide_slots) noexcept {
     return std::min(256, std::max(64, wide_slots * 4));
 }
 
+/// Auto per-slot draft depth W(C) policy for Metal MuseGlimmer (block_size=16) bounded by step_windows' 1..8 cap:
+///   - explicit_w > 0: explicit override always wins.
+///   - C <= 4: W <= 7 on non-Ultra Apple10 when max_r >= 32 and Q4_K wide is active (R <= 32), else W <= 5.
+///   - C in 5..8: W <= 3.
+///   - C >= 9: W <= min(3, max(1, max_r / C - 1)).
+inline int muse_batch_df2_auto_w_policy(int n_active, int max_r, int explicit_w,
+                                        bool is_ultra, bool q4k_wide_on) noexcept {
+    if (explicit_w > 0) return explicit_w;
+    if (n_active <= 4) {
+        return (!is_ultra && max_r >= 32 && q4k_wide_on) ? 7 : 5;
+    }
+    if (n_active <= 8) return 3;
+    const int per_slot = (n_active > 0) ? (max_r / n_active - 1) : 1;
+    return std::min(3, std::max(1, per_slot));
+}
+
 }  // namespace strata::poly

@@ -1,0 +1,2069 @@
+// src/poly/muse_nvfp4_dense.cu - Persistent native ModelOpt QAT NVFP4 dense linear engine
+// for Muse-Glimmer-1.5-30B target and wide NVFP4 DFlash-2 drafter on Blackwell sm_120+ (sm_121a GB10 UMA).
+//
+// Zero duplicate weights, 0 B stack kernels, pre-cached cuBLASLt NVFP4 (sk=1, ws=0B preferred,
+// POINTER_MODE_DEVICE) with 100% CUDA Graph capture/replay parity.
+// Compiles cleanly as no-op stubs on HIP and CUDA < 12.8.
+#include "muse_nvfp4_dense.hpp"
+#include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
+
+#include <atomic>
+#include <cstdlib>
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && defined(STRATA_CUBLASLT_MXFP8)
+
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 8))
+#  if defined(__has_include)
+#    if __has_include(<cuda_fp4.h>)
+#      define STRATA_MUSE_NVFP4_DENSE_ENABLED 1
+#    endif
+#  else
+#    define STRATA_MUSE_NVFP4_DENSE_ENABLED 1
+#  endif
+#endif
+
+#if defined(STRATA_MUSE_NVFP4_DENSE_ENABLED) && STRATA_MUSE_NVFP4_DENSE_ENABLED
+#  include <cuda_fp4.h>
+#endif
+
+#endif  // !HIP && STRATA_CUBLASLT_MXFP8
+
+#ifndef STRATA_MUSE_NVFP4_DENSE_ENABLED
+#  define STRATA_MUSE_NVFP4_DENSE_ENABLED 0
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace strata::poly::muse_nvfp4_dense {
+namespace {
+
+std::atomic<int> g_enabled_override{-1};
+std::atomic<int> g_head_f32_override{-1};
+
+}  // namespace
+
+int override_for_test() noexcept {
+    return g_enabled_override.load(std::memory_order_relaxed);
+}
+
+void set_enabled_for_test(int mode) noexcept {
+    g_enabled_override.store(mode, std::memory_order_relaxed);
+}
+
+int env_value() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    static const int v = strata::poly::env::env_tri("STRATA_CUDA_MUSE_NVFP4_DENSE");
+    return v;
+#else
+    return -1;
+#endif
+}
+
+bool enabled() noexcept {
+    const int ov = g_enabled_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const int ev = env_value();
+    if (ev >= 0) return ev != 0;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    return cuda_detail::active_cuda_tier_defaults().muse_nvfp4_dense;
+#else
+    return false;
+#endif
+}
+
+void set_head_f32_for_test(int mode) noexcept {
+    g_head_f32_override.store(mode, std::memory_order_relaxed);
+}
+
+bool head_f32_enabled() noexcept {
+    const int ov = g_head_f32_override.load(std::memory_order_relaxed);
+    return ov > 0;
+}
+
+bool sm120_plan_enabled(int sm_count) noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    static const int env = strata::poly::env::env_tri("STRATA_CUDA_MUSE_NVFP4_SM120_PLAN");
+    if (env == 0) return false;
+    if (env > 0) return true;
+    return cuda_detail::cuda_autotune_enabled() && cuda_detail::cuda_muse_nvfp4_high_sm_device(sm_count);
+#else
+    (void) sm_count;
+    return false;
+#endif
+}
+
+#if !STRATA_MUSE_NVFP4_DENSE_ENABLED
+
+bool device_supported(int) noexcept { return false; }
+
+void split_qkv_gate(const float*, float*, float*, float*, float*, int, int, int, void*) {}
+void split_qkv(const float*, float*, float*, float*, int, int, int, void*) {}
+void split_2way(const float*, float*, float*, int, int, int, void*) {}
+
+struct Nvfp4LinearCtx::Impl {};
+
+Nvfp4LinearCtx::Nvfp4LinearCtx() = default;
+Nvfp4LinearCtx::~Nvfp4LinearCtx() = default;
+Nvfp4LinearCtx::Nvfp4LinearCtx(Nvfp4LinearCtx&&) noexcept = default;
+Nvfp4LinearCtx& Nvfp4LinearCtx::operator=(Nvfp4LinearCtx&&) noexcept = default;
+
+void Nvfp4LinearCtx::reset() noexcept {}
+void Nvfp4LinearCtx::begin_pass(int, int) {}
+void Nvfp4LinearCtx::end_upload(void*) {}
+size_t Nvfp4LinearCtx::arena_bytes() const noexcept { return 0; }
+size_t Nvfp4LinearCtx::scratch_bytes() const noexcept { return 0; }
+int Nvfp4LinearCtx::sm_count() const noexcept { return 0; }
+bool Nvfp4LinearCtx::sm120_plan_active() const noexcept { return false; }
+
+Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml(int, const void*, int, int, float, float, bool, void*) {
+    return {};
+}
+Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml_fused(int, const void* const*, const int*, int, int, float, float,
+                                                         bool, void*) {
+    return {};
+}
+Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_modelopt(int, const void* const*, const void* const*, const int*, int,
+                                                       int, float, void*) {
+    return {};
+}
+void Nvfp4LinearCtx::prewarm(int, int, int, const int*, int, const int*, int, void*, bool, int) {}
+void Nvfp4LinearCtx::ensure_bf16_plan(int, int, int) {}
+void Nvfp4LinearCtx::matmul(const Nvfp4Matrix&, const float*, float*, int, void*, int, bool) {}
+void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix&, const float*, float*, float*, int, int, void*, int) {}
+bool Nvfp4LinearCtx::bf16_matmul_f32(const void*, const float*, float*, int, int, int, void*, int) { return false; }
+
+#else  // STRATA_MUSE_NVFP4_DENSE_ENABLED
+
+namespace {
+
+constexpr int kMaxDevices = 64;
+constexpr size_t kUploadStageBytes = size_t(64) << 20;  // 64 MiB reusable H2D staging (freed in end_upload)
+constexpr size_t kMaxLtWorkspaceBytes = size_t(32) << 20;
+constexpr int kMaxMChunk = 4096;
+constexpr int kStripN = 4096;
+constexpr int kNumSlots = 2;
+
+inline size_t align256(size_t n) noexcept { return (n + 255u) & ~size_t(255u); }
+inline int pad16(int n) noexcept { return (n + 15) & ~15; }
+inline int pad128(int n) noexcept { return (n + 127) & ~127; }
+inline int k_sc_pad(int k) noexcept { return (((k / 16) + 3) / 4) * 4; }
+
+inline cudaStream_t as_stream(void* s) noexcept { return static_cast<cudaStream_t>(s); }
+
+inline void ck_cuda(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string("muse_nvfp4_dense: ") + what + ": " + cudaGetErrorString(e));
+    }
+}
+
+inline void ck_lt(cublasStatus_t e, const char* what) {
+    if (e != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("muse_nvfp4_dense: ") + what + " (cublasStatus=" +
+                                 std::to_string(static_cast<int>(e)) + ")");
+    }
+}
+
+// ------------------------------------------------------------------ Device Helpers & Kernels (0 B stack)
+
+__device__ __host__ __forceinline__ size_t sf_swizzle_128x4(int r, int k_blk, int k_sc_pad16) noexcept {
+    const size_t tile_r = static_cast<size_t>(r) >> 7;
+    const size_t tile_k = static_cast<size_t>(k_blk) >> 2;
+    const size_t r_mod = static_cast<size_t>(r) & 31u;
+    const size_t r_grp = (static_cast<size_t>(r) >> 5) & 3u;
+    const size_t k_in = static_cast<size_t>(k_blk) & 3u;
+    const size_t tiles_per_row = static_cast<size_t>(k_sc_pad16) >> 2;
+    return (tile_r * tiles_per_row + tile_k) * 512u + r_mod * 16u + r_grp * 4u + k_in;
+}
+
+__device__ __forceinline__ float dev_ue4m3_to_f32_exact(uint8_t x) {
+    const uint8_t ax = x & 0x7Fu;
+    if (ax == 0u || ax == 0x7Fu) return 0.0f;
+    const uint32_t e = (ax >> 3) & 0x0Fu;
+    const uint32_t m = ax & 0x07u;
+    if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
+    return __uint_as_float(((e + 120u) << 23) | (m << 20));
+}
+
+#if !defined(__CUDA_ARCH_FEAT_SM120_ALL) && !defined(__CUDA_ARCH_FEAT_SM121_ALL)
+__device__ __forceinline__ float dev_e2m1_nib_to_f32(uint32_t nib) {
+    constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = kMag[nib & 7u];
+    return (nib & 8u) ? -v : v;
+}
+#endif
+
+__device__ __forceinline__ float2 dev_e2m1x2_to_f32x2(uint8_t b) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    const __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(b), __NV_E2M1);
+    return __half22float2(__half2(h2));
+#else
+    return make_float2(dev_e2m1_nib_to_f32(b & 0x0Fu), dev_e2m1_nib_to_f32(b >> 4));
+#endif
+}
+
+__device__ __forceinline__ uint8_t dev_encode_ue4m3(float x, float& decoded) {
+    if (!(x > 0.0f)) {
+        decoded = 0.0f;
+        return 0u;
+    }
+    const __nv_fp8_e4m3 fp8(fminf(x, 448.0f));
+    decoded = static_cast<float>(fp8);
+    return fp8.__x;
+}
+
+#if !defined(__CUDA_ARCH_FEAT_SM120_ALL) && !defined(__CUDA_ARCH_FEAT_SM121_ALL)
+__device__ __forceinline__ uint32_t cvt_f32_to_e2m1_fast(float v) {
+    const float f = fabsf(v);
+    const uint32_t s = (__float_as_uint(v) >> 28) & 8u;
+    const uint32_t m =
+        static_cast<uint32_t>(f > 0.25f) +
+        static_cast<uint32_t>(f >= 0.75f) +
+        static_cast<uint32_t>(f > 1.25f) +
+        static_cast<uint32_t>(f >= 1.75f) +
+        static_cast<uint32_t>(f > 2.5f) +
+        static_cast<uint32_t>(f >= 3.5f) +
+        static_cast<uint32_t>(f > 5.0f);
+    return s | m;
+}
+#endif
+
+__device__ __forceinline__ uint8_t dev_pack_e2m1x2(float lo, float hi) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    return static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(make_float2(lo, hi), __NV_E2M1, cudaRoundNearest));
+#else
+    return static_cast<uint8_t>(cvt_f32_to_e2m1_fast(lo) | (cvt_f32_to_e2m1_fast(hi) << 4));
+#endif
+}
+
+__device__ __forceinline__ float dev_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float dev_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float dev_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// Repack ggml block_nvfp4 (36 B / 64 elems, split-half nibbles) -> cuBLASLt adjacent E2M1 + 128x4 swizzled scales.
+__global__ void __launch_bounds__(256)
+repack_ggml_nvfp4_to_cublaslt_kernel(const uint8_t* __restrict__ src_ggml,
+                                     uint8_t* __restrict__ dst_fp4,
+                                     uint8_t* __restrict__ dst_sf,
+                                     int dst_row0,
+                                     int row_count,
+                                     int blocks64_per_row,
+                                     int k_sc_pad16) {
+    const size_t total = static_cast<size_t>(row_count) * static_cast<size_t>(blocks64_per_row);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (idx >= total) return;
+
+    const int row_local = static_cast<int>(idx / static_cast<size_t>(blocks64_per_row));
+    const int g64 = static_cast<int>(idx - static_cast<size_t>(row_local) * static_cast<size_t>(blocks64_per_row));
+    const int row = dst_row0 + row_local;
+
+    const uint8_t* blk = src_ggml + idx * 36u;
+    const uint32_t s4 = static_cast<uint32_t>(blk[0]) | (static_cast<uint32_t>(blk[1]) << 8) |
+                        (static_cast<uint32_t>(blk[2]) << 16) | (static_cast<uint32_t>(blk[3]) << 24);
+    *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) = s4;
+
+    uint8_t* out_row = dst_fp4 + static_cast<size_t>(row) * (static_cast<size_t>(blocks64_per_row) * 32u) +
+                       static_cast<size_t>(g64) * 32u;
+
+#pragma unroll
+    for (int sb = 0; sb < 4; ++sb) {
+        const uint8_t* in = blk + 4u + sb * 8u;
+        const uint8_t i0 = in[0], i1 = in[1], i2 = in[2], i3 = in[3];
+        const uint8_t i4 = in[4], i5 = in[5], i6 = in[6], i7 = in[7];
+
+        const uint32_t o0 = static_cast<uint32_t>((i0 & 0x0Fu) | ((i1 & 0x0Fu) << 4));
+        const uint32_t o1 = static_cast<uint32_t>((i2 & 0x0Fu) | ((i3 & 0x0Fu) << 4));
+        const uint32_t o2 = static_cast<uint32_t>((i4 & 0x0Fu) | ((i5 & 0x0Fu) << 4));
+        const uint32_t o3 = static_cast<uint32_t>((i6 & 0x0Fu) | ((i7 & 0x0Fu) << 4));
+
+        const uint32_t o4 = static_cast<uint32_t>((i0 >> 4) | (i1 & 0xF0u));
+        const uint32_t o5 = static_cast<uint32_t>((i2 >> 4) | (i3 & 0xF0u));
+        const uint32_t o6 = static_cast<uint32_t>((i4 >> 4) | (i5 & 0xF0u));
+        const uint32_t o7 = static_cast<uint32_t>((i6 >> 4) | (i7 & 0xF0u));
+
+        uint2 w8;
+        w8.x = o0 | (o1 << 8) | (o2 << 16) | (o3 << 24);
+        w8.y = o4 | (o5 << 8) | (o6 << 16) | (o7 << 24);
+        *reinterpret_cast<uint2*>(out_row + sb * 8u) = w8;
+    }
+}
+
+// Swizzle linear UE4M3 scales [row_count, blocks64_per_row * 4] -> 128x4 cuBLASLt scale layout.
+__global__ void __launch_bounds__(256)
+swizzle_sf_linear_to_128x4_kernel(const uint8_t* __restrict__ src_sf,
+                                  uint8_t* __restrict__ dst_sf,
+                                  int dst_row0,
+                                  int row_count,
+                                  int blocks64_per_row,
+                                  int k_sc_pad16) {
+    const size_t total = static_cast<size_t>(row_count) * static_cast<size_t>(blocks64_per_row);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (idx >= total) return;
+
+    const int row_local = static_cast<int>(idx / static_cast<size_t>(blocks64_per_row));
+    const int g64 = static_cast<int>(idx - static_cast<size_t>(row_local) * static_cast<size_t>(blocks64_per_row));
+    const int row = dst_row0 + row_local;
+
+    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(src_sf + idx * 4u);
+    *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) = s4;
+}
+
+// Zero padding rows [n_out, n_out_pad128) in both d_fp4 and swizzled d_sf.
+__global__ void __launch_bounds__(256)
+zero_nvfp4_tail_rows_kernel(uint8_t* __restrict__ dst_fp4,
+                            uint8_t* __restrict__ dst_sf,
+                            int n_out,
+                            int n_out_pad128,
+                            int blocks64_per_row,
+                            int k_sc_pad16) {
+    const int pad_rows = n_out_pad128 - n_out;
+    if (pad_rows <= 0) return;
+    const size_t total = static_cast<size_t>(pad_rows) * static_cast<size_t>(blocks64_per_row);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (idx >= total) return;
+
+    const int rl = static_cast<int>(idx / static_cast<size_t>(blocks64_per_row));
+    const int g64 = static_cast<int>(idx - static_cast<size_t>(rl) * static_cast<size_t>(blocks64_per_row));
+    const int row = n_out + rl;
+
+    uint4* fp4_p = reinterpret_cast<uint4*>(
+        dst_fp4 + static_cast<size_t>(row) * (static_cast<size_t>(blocks64_per_row) * 32u) +
+        static_cast<size_t>(g64) * 32u);
+    fp4_p[0] = make_uint4(0u, 0u, 0u, 0u);
+    fp4_p[1] = make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) = 0u;
+}
+
+// Single-block amax -> d_gx & d_alpha (used when n_elems <= 65536; zero atomics, zero reset).
+__global__ void __launch_bounds__(256)
+amax_single_block_to_gx_alpha_kernel(const float* __restrict__ src,
+                                     size_t n_f4,
+                                     float* __restrict__ d_gx,
+                                     float* __restrict__ d_alpha,
+                                     float w_scale) {
+    __shared__ float sm[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    float mx = 0.0f;
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    for (size_t i = static_cast<size_t>(tid); i < n_f4; i += 256u) {
+        const float4 v = __ldg(src4 + i);
+        const float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        if (isfinite(a)) mx = fmaxf(mx, a);
+    }
+    mx = dev_warp_max(mx);
+    if ((tid & 31) == 0) sm[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float bmax = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) bmax = fmaxf(bmax, sm[w]);
+        const float gx = fmaxf(bmax * (1.0f / (6.0f * 448.0f)), 1e-12f);
+        *d_gx = gx;
+        *d_alpha = gx * w_scale;
+    }
+}
+
+// Multi-block amax reduction into positive-float u32 slot (paired with finalize_gx_alpha_kernel).
+__global__ void __launch_bounds__(256)
+amax_reduce_u32_kernel(const float* __restrict__ src, size_t n_f4, uint32_t* __restrict__ d_amax_u32) {
+    __shared__ float sm[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * 256u;
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    float mx = 0.0f;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(tid); i < n_f4; i += stride) {
+        const float4 v = __ldg(src4 + i);
+        const float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        if (isfinite(a)) mx = fmaxf(mx, a);
+    }
+    mx = dev_warp_max(mx);
+    if ((tid & 31) == 0) sm[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float bmax = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) bmax = fmaxf(bmax, sm[w]);
+        if (bmax > 0.0f) atomicMax(d_amax_u32, __float_as_uint(bmax));
+    }
+}
+
+// Multi-block SwiGLU(gate, up) amax reduction into u32 slot (zero intermediate FP32 buffer).
+__global__ void __launch_bounds__(256)
+swiglu_amax_reduce_u32_kernel(const float* __restrict__ gate_up, int rows, int n_ff_f4,
+                              uint32_t* __restrict__ d_amax_u32) {
+    __shared__ float sm[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t total_f4 = static_cast<size_t>(rows) * static_cast<size_t>(n_ff_f4);
+    const size_t stride = static_cast<size_t>(gridDim.x) * 256u;
+    const size_t row_f4_stride = static_cast<size_t>(n_ff_f4) * 2u;
+    const float4* base4 = reinterpret_cast<const float4*>(gate_up);
+    float mx = 0.0f;
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(tid); idx < total_f4;
+         idx += stride) {
+        const size_t row = idx / static_cast<size_t>(n_ff_f4);
+        const size_t col = idx - row * static_cast<size_t>(n_ff_f4);
+        const float4 g = __ldg(base4 + row * row_f4_stride + col);
+        const float4 u = __ldg(base4 + row * row_f4_stride + static_cast<size_t>(n_ff_f4) + col);
+        const float v0 = fabsf(dev_silu(g.x) * u.x);
+        const float v1 = fabsf(dev_silu(g.y) * u.y);
+        const float v2 = fabsf(dev_silu(g.z) * u.z);
+        const float v3 = fabsf(dev_silu(g.w) * u.w);
+        const float a = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+        if (isfinite(a)) mx = fmaxf(mx, a);
+    }
+    mx = dev_warp_max(mx);
+    if ((tid & 31) == 0) sm[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float bmax = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) bmax = fmaxf(bmax, sm[w]);
+        if (bmax > 0.0f) atomicMax(d_amax_u32, __float_as_uint(bmax));
+    }
+}
+
+// Finalize d_gx & d_alpha from d_amax_u32 and auto-reset *d_amax_u32 = 0 (CUDA Graph replay safe!).
+__global__ void __launch_bounds__(32)
+finalize_gx_alpha_kernel(uint32_t* __restrict__ d_amax_u32,
+                         float* __restrict__ d_gx,
+                         float* __restrict__ d_alpha,
+                         float w_scale) {
+    if (threadIdx.x == 0) {
+        const uint32_t bits = *d_amax_u32;
+        *d_amax_u32 = 0u;
+        const float amax = __uint_as_float(bits);
+        const float gx = fmaxf(amax * (1.0f / (6.0f * 448.0f)), 1e-12f);
+        *d_gx = gx;
+        *d_alpha = gx * w_scale;
+    }
+}
+
+// FP32 -> cuBLASLt NVFP4 (adjacent E2M1 + 128x4 swizzled UE4M3 scales).
+template <bool DevGx>
+__global__ void __launch_bounds__(256)
+quant_f32_to_nvfp4_swizzled_kernel(const float* __restrict__ src,
+                                   uint8_t* __restrict__ dst_fp4,
+                                   uint8_t* __restrict__ dst_sf,
+                                   int rows,
+                                   int rows_gemm,
+                                   int rows_pad128,
+                                   int groups64_per_row,
+                                   int k_sc_pad16,
+                                   float static_gx,
+                                   const float* __restrict__ d_gx_ptr) {
+    const size_t total_g = static_cast<size_t>(rows_pad128) * static_cast<size_t>(groups64_per_row);
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 16u + static_cast<size_t>(threadIdx.x >> 4);
+    if (gid >= total_g) return;
+
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int sub = lane & 15;
+    const int t4 = sub & 3;
+    const int row = static_cast<int>(gid / static_cast<size_t>(groups64_per_row));
+    const int g64 = static_cast<int>(gid - static_cast<size_t>(row) * static_cast<size_t>(groups64_per_row));
+
+    const size_t row_bytes_fp4 = static_cast<size_t>(groups64_per_row) * 32u;
+    const size_t fp4_off = static_cast<size_t>(row) * row_bytes_fp4 +
+                           static_cast<size_t>(g64) * 32u + static_cast<size_t>(sub >> 1) * 4u;
+
+    if (row >= rows) {
+        if (row < rows_gemm && (t4 & 1) == 0) {
+            *reinterpret_cast<uint32_t*>(dst_fp4 + fp4_off) = 0u;
+        }
+        if (sub == 0) {
+            *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) = 0u;
+        }
+        return;
+    }
+
+    const float g_x = DevGx ? __ldg(d_gx_ptr) : static_gx;
+    const size_t elem_off = static_cast<size_t>(row) * static_cast<size_t>(groups64_per_row) * 64u +
+                            static_cast<size_t>(g64) * 64u + static_cast<size_t>(sub) * 4u;
+    const float4 v = __ldg(reinterpret_cast<const float4*>(src + elem_off));
+
+    const unsigned hmask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
+    float amax16 = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax16 = fmaxf(amax16, __shfl_xor_sync(hmask, amax16, 2));
+    amax16 = fmaxf(amax16, __shfl_xor_sync(hmask, amax16, 1));
+
+    const float inv_6_gx = (g_x > 0.0f) ? (1.0f / (6.0f * g_x)) : 0.0f;
+    float s_sub = 0.0f;
+    const uint8_t s_code = dev_encode_ue4m3(amax16 * inv_6_gx, s_sub);
+    const float denom = g_x * s_sub;
+    const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+
+    const uint32_t lo8 = dev_pack_e2m1x2(v.x * inv, v.y * inv);
+    const uint32_t hi8 = dev_pack_e2m1x2(v.z * inv, v.w * inv);
+    const uint32_t p16 = lo8 | (hi8 << 8);
+    const uint32_t partner16 = __shfl_xor_sync(hmask, p16, 1);
+    if ((t4 & 1) == 0) {
+        *reinterpret_cast<uint32_t*>(dst_fp4 + fp4_off) = p16 | (partner16 << 16);
+    }
+
+    const int hbase = lane & 16;
+    const uint32_t su = static_cast<uint32_t>(s_code);
+    const uint32_t s0 = __shfl_sync(hmask, su, hbase + 0);
+    const uint32_t s1 = __shfl_sync(hmask, su, hbase + 4);
+    const uint32_t s2 = __shfl_sync(hmask, su, hbase + 8);
+    const uint32_t s3 = __shfl_sync(hmask, su, hbase + 12);
+    if (sub == 0) {
+        *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) =
+            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+}
+
+// Fused SwiGLU(gate_up [M, 2*n_ff]) -> cuBLASLt NVFP4 (adjacent E2M1 + 128x4 swizzled UE4M3).
+template <bool DevGx>
+__global__ void __launch_bounds__(256)
+swiglu_gate_up_to_nvfp4_kernel(const float* __restrict__ gate_up,
+                               uint8_t* __restrict__ dst_fp4,
+                               uint8_t* __restrict__ dst_sf,
+                               int rows,
+                               int rows_gemm,
+                               int rows_pad128,
+                               int groups64_per_row,
+                               int k_sc_pad16,
+                               float static_gx,
+                               const float* __restrict__ d_gx_ptr) {
+    const size_t total_g = static_cast<size_t>(rows_pad128) * static_cast<size_t>(groups64_per_row);
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 16u + static_cast<size_t>(threadIdx.x >> 4);
+    if (gid >= total_g) return;
+
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int sub = lane & 15;
+    const int t4 = sub & 3;
+    const int row = static_cast<int>(gid / static_cast<size_t>(groups64_per_row));
+    const int g64 = static_cast<int>(gid - static_cast<size_t>(row) * static_cast<size_t>(groups64_per_row));
+
+    const size_t row_bytes_fp4 = static_cast<size_t>(groups64_per_row) * 32u;
+    const size_t fp4_off = static_cast<size_t>(row) * row_bytes_fp4 +
+                           static_cast<size_t>(g64) * 32u + static_cast<size_t>(sub >> 1) * 4u;
+
+    if (row >= rows) {
+        if (row < rows_gemm && (t4 & 1) == 0) {
+            *reinterpret_cast<uint32_t*>(dst_fp4 + fp4_off) = 0u;
+        }
+        if (sub == 0) {
+            *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) = 0u;
+        }
+        return;
+    }
+
+    const float g_x = DevGx ? __ldg(d_gx_ptr) : static_gx;
+    const size_t n_ff = static_cast<size_t>(groups64_per_row) * 64u;
+    const size_t row_off = static_cast<size_t>(row) * (2u * n_ff);
+    const size_t col_off = static_cast<size_t>(g64) * 64u + static_cast<size_t>(sub) * 4u;
+    const float4 g = __ldg(reinterpret_cast<const float4*>(gate_up + row_off + col_off));
+    const float4 u = __ldg(reinterpret_cast<const float4*>(gate_up + row_off + n_ff + col_off));
+
+    const float v0 = dev_silu(g.x) * u.x;
+    const float v1 = dev_silu(g.y) * u.y;
+    const float v2 = dev_silu(g.z) * u.z;
+    const float v3 = dev_silu(g.w) * u.w;
+
+    const unsigned hmask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
+    float amax16 = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    amax16 = fmaxf(amax16, __shfl_xor_sync(hmask, amax16, 2));
+    amax16 = fmaxf(amax16, __shfl_xor_sync(hmask, amax16, 1));
+
+    const float inv_6_gx = (g_x > 0.0f) ? (1.0f / (6.0f * g_x)) : 0.0f;
+    float s_sub = 0.0f;
+    const uint8_t s_code = dev_encode_ue4m3(amax16 * inv_6_gx, s_sub);
+    const float denom = g_x * s_sub;
+    const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+
+    const uint32_t lo8 = dev_pack_e2m1x2(v0 * inv, v1 * inv);
+    const uint32_t hi8 = dev_pack_e2m1x2(v2 * inv, v3 * inv);
+    const uint32_t p16 = lo8 | (hi8 << 8);
+    const uint32_t partner16 = __shfl_xor_sync(hmask, p16, 1);
+    if ((t4 & 1) == 0) {
+        *reinterpret_cast<uint32_t*>(dst_fp4 + fp4_off) = p16 | (partner16 << 16);
+    }
+
+    const int hbase = lane & 16;
+    const uint32_t su = static_cast<uint32_t>(s_code);
+    const uint32_t s0 = __shfl_sync(hmask, su, hbase + 0);
+    const uint32_t s1 = __shfl_sync(hmask, su, hbase + 4);
+    const uint32_t s2 = __shfl_sync(hmask, su, hbase + 8);
+    const uint32_t s3 = __shfl_sync(hmask, su, hbase + 12);
+    if (sub == 0) {
+        *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) =
+            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+}
+
+// FP32 SwiGLU for M == 1 W4A32 path: reads [1, 2*n_ff] gate_up, writes [1, n_ff] silu(gate)*up.
+__global__ void __launch_bounds__(256)
+swiglu_gate_up_m1_f32_kernel(const float* __restrict__ gate_up, float* __restrict__ dst_h, int n_ff_f4) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= n_ff_f4) return;
+    const float4* src4 = reinterpret_cast<const float4*>(gate_up);
+    const float4 g = __ldg(src4 + i);
+    const float4 u = __ldg(src4 + n_ff_f4 + i);
+    reinterpret_cast<float4*>(dst_h)[i] =
+        make_float4(dev_silu(g.x) * u.x, dev_silu(g.y) * u.y, dev_silu(g.z) * u.z, dev_silu(g.w) * u.w);
+}
+
+// Custom FP32-activation NVFP4 GEMV directly on persistent (d_fp4, d_sf) layout (256T, RPW=2, STACK: 0 B).
+// Supports M >= 1 via blockIdx.y (M=1 decode and optional M<=16 W4A32 lm_head).
+template <int NT, int RPW>
+__global__ void __launch_bounds__(NT, 2)
+gemv_256t_m1_swizzled_kernel(const uint8_t* __restrict__ W_fp4,
+                             const uint8_t* __restrict__ W_sf,
+                             const float* __restrict__ X,
+                             float* __restrict__ Y,
+                             int N,
+                             int K,
+                             int k_sc_pad16,
+                             float g_w) {
+    constexpr int kWarps = NT / 32;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int r_base = static_cast<int>(blockIdx.x) * (kWarps * RPW) + warp * RPW;
+    if (r_base >= N) return;
+
+    const int tok = static_cast<int>(blockIdx.y);
+    const float* X_tok = X + static_cast<size_t>(tok) * static_cast<size_t>(K);
+    float* Y_tok = Y + static_cast<size_t>(tok) * static_cast<size_t>(N);
+
+    const size_t fp4_row = static_cast<size_t>(K >> 1);
+    const int n_sb = K >> 4;
+
+    float acc[RPW];
+#pragma unroll
+    for (int p = 0; p < RPW; ++p) acc[p] = 0.0f;
+
+    for (int sb = lane; sb < n_sb; sb += 32) {
+        const float4* x4 = reinterpret_cast<const float4*>(X_tok + sb * 16);
+        const float4 a0 = __ldg(x4 + 0);
+        const float4 a1 = __ldg(x4 + 1);
+        const float4 a2 = __ldg(x4 + 2);
+        const float4 a3 = __ldg(x4 + 3);
+
+        uint2 fp4_arr[RPW];
+        uint8_t sc_arr[RPW];
+#pragma unroll
+        for (int p = 0; p < RPW; ++p) {
+            const int r = r_base + p;
+            if (r < N) {
+                fp4_arr[p] = __ldg(reinterpret_cast<const uint2*>(
+                    W_fp4 + static_cast<size_t>(r) * fp4_row + static_cast<size_t>(sb) * 8u));
+                sc_arr[p] = __ldg(W_sf + sf_swizzle_128x4(r, sb, k_sc_pad16));
+            } else {
+                fp4_arr[p] = make_uint2(0u, 0u);
+                sc_arr[p] = 0u;
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < RPW; ++p) {
+            if (r_base + p < N) {
+                const float dw = dev_ue4m3_to_f32_exact(sc_arr[p]);
+                const uint32_t u0 = fp4_arr[p].x;
+                const uint32_t u1 = fp4_arr[p].y;
+                const float2 w0 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u0));
+                const float2 w1 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u0 >> 8));
+                const float2 w2 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u0 >> 16));
+                const float2 w3 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u0 >> 24));
+                float s = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a0.z, w1.y * a0.w)));
+                s = fmaf(w2.x, a1.x, fmaf(w2.y, a1.y, fmaf(w3.x, a1.z, fmaf(w3.y, a1.w, s))));
+
+                const float2 w4 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u1));
+                const float2 w5 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u1 >> 8));
+                const float2 w6 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u1 >> 16));
+                const float2 w7 = dev_e2m1x2_to_f32x2(static_cast<uint8_t>(u1 >> 24));
+                s = fmaf(w4.x, a2.x, fmaf(w4.y, a2.y, fmaf(w5.x, a2.z, fmaf(w5.y, a2.w, s))));
+                s = fmaf(w6.x, a3.x, fmaf(w6.y, a3.y, fmaf(w7.x, a3.z, fmaf(w7.y, a3.w, s))));
+                acc[p] = fmaf(dw, s, acc[p]);
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < RPW; ++p) {
+        const int r = r_base + p;
+        if (r < N) {
+            const float v = dev_warp_sum(acc[p]) * g_w;
+            if (lane == 0) Y_tok[r] = v;
+        }
+    }
+}
+
+// Copy [rows, cols] from src (stride ld_src) to dst (stride ld_dst).
+__global__ void __launch_bounds__(256)
+copy_rows_2d_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                    int rows, int cols, int ld_src, int ld_dst) {
+    const int c4 = cols >> 2;
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (r >= rows) return;
+    if ((cols & 3) == 0 && (ld_src & 3) == 0 && (ld_dst & 3) == 0) {
+        if (i < c4) {
+            reinterpret_cast<float4*>(dst + static_cast<size_t>(r) * ld_dst)[i] =
+                __ldg(reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * ld_src) + i);
+        }
+    } else {
+        for (int c = i; c < cols; c += static_cast<int>(gridDim.x) * 256) {
+            dst[static_cast<size_t>(r) * ld_dst + c] = src[static_cast<size_t>(r) * ld_src + c];
+        }
+    }
+}
+
+// Fused split of [M, q_dim + 2*kv_dim + q_dim] -> (q, k, v, gate) in a single pass.
+__global__ void __launch_bounds__(256)
+split_qkv_gate_kernel(const float* __restrict__ src,
+                      float* __restrict__ q,
+                      float* __restrict__ k,
+                      float* __restrict__ v,
+                      float* __restrict__ gate,
+                      int M,
+                      int q_dim,
+                      int kv_dim) {
+    const int total_w = 2 * q_dim + 2 * kv_dim;
+    const int total_f4 = total_w >> 2;
+    const int q_f4 = q_dim >> 2;
+    const int kv_f4 = kv_dim >> 2;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (r >= M || c >= total_f4) return;
+
+    const float4 val = __ldg(reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * total_w) + c);
+    if (c < q_f4) {
+        reinterpret_cast<float4*>(q + static_cast<size_t>(r) * q_dim)[c] = val;
+    } else if (c < q_f4 + kv_f4) {
+        reinterpret_cast<float4*>(k + static_cast<size_t>(r) * kv_dim)[c - q_f4] = val;
+    } else if (c < q_f4 + 2 * kv_f4) {
+        reinterpret_cast<float4*>(v + static_cast<size_t>(r) * kv_dim)[c - q_f4 - kv_f4] = val;
+    } else {
+        reinterpret_cast<float4*>(gate + static_cast<size_t>(r) * q_dim)[c - q_f4 - 2 * kv_f4] = val;
+    }
+}
+
+// Fused split of [M, q_dim + 2*kv_dim] -> (q, k, v) in a single pass.
+__global__ void __launch_bounds__(256)
+split_qkv_kernel(const float* __restrict__ src,
+                 float* __restrict__ q,
+                 float* __restrict__ k,
+                 float* __restrict__ v,
+                 int M,
+                 int q_dim,
+                 int kv_dim) {
+    const int total_w = q_dim + 2 * kv_dim;
+    const int total_f4 = total_w >> 2;
+    const int q_f4 = q_dim >> 2;
+    const int kv_f4 = kv_dim >> 2;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (r >= M || c >= total_f4) return;
+
+    const float4 val = __ldg(reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * total_w) + c);
+    if (c < q_f4) {
+        reinterpret_cast<float4*>(q + static_cast<size_t>(r) * q_dim)[c] = val;
+    } else if (c < q_f4 + kv_f4) {
+        reinterpret_cast<float4*>(k + static_cast<size_t>(r) * kv_dim)[c - q_f4] = val;
+    } else {
+        reinterpret_cast<float4*>(v + static_cast<size_t>(r) * kv_dim)[c - q_f4 - kv_f4] = val;
+    }
+}
+
+// Fused 2-way split of [M, n_a + n_b] -> (a, b).
+__global__ void __launch_bounds__(256)
+split_2way_kernel(const float* __restrict__ src,
+                  float* __restrict__ a,
+                  float* __restrict__ b,
+                  int M,
+                  int n_a,
+                  int n_b) {
+    const int total_w = n_a + n_b;
+    const int total_f4 = total_w >> 2;
+    const int a_f4 = n_a >> 2;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (r >= M || c >= total_f4) return;
+
+    const float4 val = __ldg(reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * total_w) + c);
+    if (c < a_f4) {
+        reinterpret_cast<float4*>(a + static_cast<size_t>(r) * n_a)[c] = val;
+    } else {
+        reinterpret_cast<float4*>(b + static_cast<size_t>(r) * n_b)[c - a_f4] = val;
+    }
+}
+
+// Fast vectorized FP32 -> BF16 conversion for cuBLASLt BF16 inputs.
+__global__ void __launch_bounds__(256)
+f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n_f4) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (i >= n_f4) return;
+    const float4 v = __ldg(reinterpret_cast<const float4*>(src) + i);
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+    uint2 out;
+    std::memcpy(&out.x, &b0, 4);
+    std::memcpy(&out.y, &b1, 4);
+    reinterpret_cast<uint2*>(dst)[i] = out;
+}
+
+// ------------------------------------------------------------------ cuBLASLt Key & Plan Caches
+
+struct LtKey {
+    int m_gemm;
+    int n_out;
+    int k_in;
+    int ldc;
+    bool operator==(const LtKey& o) const noexcept {
+        return m_gemm == o.m_gemm && n_out == o.n_out && k_in == o.k_in && ldc == o.ldc;
+    }
+};
+
+struct LtKeyHash {
+    size_t operator()(const LtKey& k) const noexcept {
+        size_t h = static_cast<size_t>(k.m_gemm) * 2654435761u;
+        h ^= static_cast<size_t>(k.n_out) * 2246822519u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.k_in) * 3266489917u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.ldc) * 668265263u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct LtPlan {
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    size_t ws_bytes = 0;
+    bool ok = false;
+
+    void destroy() noexcept {
+        if (c_desc) { cublasLtMatrixLayoutDestroy(c_desc); c_desc = nullptr; }
+        if (b_desc) { cublasLtMatrixLayoutDestroy(b_desc); b_desc = nullptr; }
+        if (a_desc) { cublasLtMatrixLayoutDestroy(a_desc); a_desc = nullptr; }
+        ok = false;
+    }
+};
+
+inline int lt_get_attr_i32(const cublasLtMatmulAlgo_t& algo, cublasLtMatmulAlgoConfigAttributes_t attr) noexcept {
+    int32_t v = 0;
+    size_t sz = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &v, sizeof(v), &sz) != CUBLAS_STATUS_SUCCESS ||
+        sz != sizeof(v)) {
+        return -999;
+    }
+    return static_cast<int>(v);
+}
+
+struct ScratchSlot {
+    uint8_t* d_x_fp4 = nullptr;
+    size_t x_fp4_cap = 0;
+    uint8_t* d_x_sf = nullptr;
+    size_t x_sf_cap = 0;
+    float* d_y_pad = nullptr;
+    size_t y_pad_cap = 0;  // bytes
+    uint32_t* d_amax_u32 = nullptr;
+    float* d_dyn_gx = nullptr;
+    float* d_dyn_alpha = nullptr;
+    __nv_bfloat16* d_x_bf16 = nullptr;
+    size_t x_bf16_cap = 0;  // bytes
+    void* d_ws = nullptr;
+    size_t ws_cap = 0;
+    cublasLtMatmulDesc_t lt_desc_nv4 = nullptr;
+    cublasLtMatmulDesc_t lt_desc_bf16 = nullptr;
+
+    void free_all() noexcept {
+        if (lt_desc_bf16) { cublasLtMatmulDescDestroy(lt_desc_bf16); lt_desc_bf16 = nullptr; }
+        if (lt_desc_nv4) { cublasLtMatmulDescDestroy(lt_desc_nv4); lt_desc_nv4 = nullptr; }
+        if (d_ws) { (void) cudaFree(d_ws); d_ws = nullptr; ws_cap = 0; }
+        if (d_x_bf16) { (void) cudaFree(d_x_bf16); d_x_bf16 = nullptr; x_bf16_cap = 0; }
+        if (d_dyn_alpha) { (void) cudaFree(d_dyn_alpha); d_dyn_alpha = nullptr; }
+        if (d_dyn_gx) { (void) cudaFree(d_dyn_gx); d_dyn_gx = nullptr; }
+        if (d_amax_u32) { (void) cudaFree(d_amax_u32); d_amax_u32 = nullptr; }
+        if (d_y_pad) { (void) cudaFree(d_y_pad); d_y_pad = nullptr; y_pad_cap = 0; }
+        if (d_x_sf) { (void) cudaFree(d_x_sf); d_x_sf = nullptr; x_sf_cap = 0; }
+        if (d_x_fp4) { (void) cudaFree(d_x_fp4); d_x_fp4 = nullptr; x_fp4_cap = 0; }
+    }
+
+    size_t total_bytes() const noexcept {
+        return x_fp4_cap + x_sf_cap + y_pad_cap + x_bf16_cap + ws_cap + (d_amax_u32 ? 12u : 0u);
+    }
+};
+
+}  // namespace
+
+bool device_supported(int device) noexcept {
+    static std::atomic<int> cache[kMaxDevices];
+    static std::once_flag init_once;
+    std::call_once(init_once, []() {
+        for (int i = 0; i < kMaxDevices; ++i) cache[i].store(-1, std::memory_order_relaxed);
+    });
+    if (device >= 0 && device < kMaxDevices) {
+        const int c = cache[device].load(std::memory_order_acquire);
+        if (c >= 0) return c != 0;
+    }
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool ok = (major >= 12);
+    if (device >= 0 && device < kMaxDevices) {
+        cache[device].store(ok ? 1 : 0, std::memory_order_release);
+    }
+    return ok;
+}
+
+void split_qkv_gate(const float* src, float* q, float* k, float* v, float* gate,
+                    int M, int q_dim, int kv_dim, void* stream) {
+    if (M <= 0 || q_dim <= 0 || kv_dim <= 0) return;
+    const int total_f4 = (2 * q_dim + 2 * kv_dim) >> 2;
+    const dim3 grid(static_cast<unsigned>((total_f4 + 255) / 256), static_cast<unsigned>(M));
+    split_qkv_gate_kernel<<<grid, 256, 0, as_stream(stream)>>>(src, q, k, v, gate, M, q_dim, kv_dim);
+    ck_cuda(cudaGetLastError(), "split_qkv_gate");
+}
+
+void split_qkv(const float* src, float* q, float* k, float* v,
+               int M, int q_dim, int kv_dim, void* stream) {
+    if (M <= 0 || q_dim <= 0 || kv_dim <= 0) return;
+    const int total_f4 = (q_dim + 2 * kv_dim) >> 2;
+    const dim3 grid(static_cast<unsigned>((total_f4 + 255) / 256), static_cast<unsigned>(M));
+    split_qkv_kernel<<<grid, 256, 0, as_stream(stream)>>>(src, q, k, v, M, q_dim, kv_dim);
+    ck_cuda(cudaGetLastError(), "split_qkv");
+}
+
+void split_2way(const float* src, float* a, float* b, int M, int n_a, int n_b, void* stream) {
+    if (M <= 0 || n_a <= 0 || n_b <= 0) return;
+    const int total_f4 = (n_a + n_b) >> 2;
+    const dim3 grid(static_cast<unsigned>((total_f4 + 255) / 256), static_cast<unsigned>(M));
+    split_2way_kernel<<<grid, 256, 0, as_stream(stream)>>>(src, a, b, M, n_a, n_b);
+    ck_cuda(cudaGetLastError(), "split_2way");
+}
+
+// Shared M-slice decomposition used identically by prewarm(), matmul(), and swiglu_down()
+// so every sub-slice executed inside CUDA Graph capture is guaranteed pre-cached.
+template <class Fn>
+inline void for_each_m_slice(int M, Fn&& fn) {
+    for (int m0 = 0; m0 < M; m0 += kMaxMChunk) {
+        int mc = std::min(kMaxMChunk, M - m0);
+        int cur = m0;
+        if (mc > 512 && (mc & 511) != 0) {
+            const int m_hi = mc & ~511;
+            fn(cur, m_hi);
+            cur += m_hi;
+            mc -= m_hi;
+        }
+        if (mc > 16 && (mc & 15) != 0) {
+            const int m_full = mc & ~15;
+            fn(cur, m_full);
+            fn(cur + m_full, mc - m_full);
+        } else {
+            fn(cur, mc);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Nvfp4LinearCtx::Impl
+
+struct Nvfp4LinearCtx::Impl {
+    int device = 0;
+    int sm_count = 0;
+    cublasLtHandle_t lt = nullptr;
+
+    uint8_t* d_arena = nullptr;
+    size_t arena_cap = 0;
+    size_t arena_at = 0;
+
+    float* d_static_alphas = nullptr;
+    size_t static_alpha_cap = 0;
+    size_t static_alpha_at = 0;
+
+    float* d_consts = nullptr;  // [0] = 0.0f (beta), [1] = 1.0f (bf16 alpha)
+
+    uint8_t* d_stage = nullptr;
+    size_t stage_cap = 0;
+
+    float* d_bench_y = nullptr;  // temporary reusable output buffer alive only during prewarm()
+    size_t bench_y_cap = 0;
+    cudaStream_t bench_st = nullptr;
+    cudaEvent_t bench_ev0 = nullptr;
+    cudaEvent_t bench_ev1 = nullptr;
+
+    int active_slots = 1;
+    size_t max_plan_ws_bytes = 0;
+    ScratchSlot slots[kNumSlots];
+
+    std::unordered_map<LtKey, LtPlan, LtKeyHash> nv4_plans;
+    std::unordered_map<LtKey, LtPlan, LtKeyHash> bf16_plans;
+
+    ~Impl() { reset(); }
+
+    void reset() noexcept {
+        if (device >= 0) (void) cudaSetDevice(device);
+        for (auto& kv : nv4_plans) kv.second.destroy();
+        nv4_plans.clear();
+        for (auto& kv : bf16_plans) kv.second.destroy();
+        bf16_plans.clear();
+        for (int s = 0; s < kNumSlots; ++s) slots[s].free_all();
+        active_slots = 1;
+        max_plan_ws_bytes = 0;
+        if (d_bench_y) { (void) cudaFree(d_bench_y); d_bench_y = nullptr; bench_y_cap = 0; }
+        bench_st = nullptr;
+        bench_ev0 = nullptr;
+        bench_ev1 = nullptr;
+        if (d_stage) { (void) cudaFree(d_stage); d_stage = nullptr; stage_cap = 0; }
+        if (d_consts) { (void) cudaFree(d_consts); d_consts = nullptr; }
+        if (d_static_alphas) { (void) cudaFree(d_static_alphas); d_static_alphas = nullptr; static_alpha_cap = 0; }
+        if (d_arena) { (void) cudaFree(d_arena); d_arena = nullptr; arena_cap = 0; }
+        arena_at = 0;
+        static_alpha_at = 0;
+        sm_count = 0;
+        if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+    }
+
+    void ensure_sm_count() noexcept {
+        if (sm_count <= 0) {
+            int cnt = 0;
+            if (cudaDeviceGetAttribute(&cnt, cudaDevAttrMultiProcessorCount, device) == cudaSuccess && cnt > 0) {
+                sm_count = cnt;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+
+    void ensure_lt_and_consts() {
+        ensure_sm_count();
+        if (!lt) ck_lt(cublasLtCreate(&lt), "cublasLtCreate");
+        if (!d_consts) {
+            ck_cuda(cudaMalloc(&d_consts, 2 * sizeof(float)), "d_consts");
+            const float c[2] = {0.0f, 1.0f};
+            ck_cuda(cudaMemcpy(d_consts, c, sizeof(c), cudaMemcpyHostToDevice), "d_consts init");
+        }
+    }
+
+    void ensure_slot_base(int s) {
+        ScratchSlot& sl = slots[s];
+        if (!sl.d_amax_u32) {
+            ck_cuda(cudaMalloc(&sl.d_amax_u32, sizeof(uint32_t)), "d_amax_u32");
+            ck_cuda(cudaMemset(sl.d_amax_u32, 0, sizeof(uint32_t)), "d_amax_u32 zero");
+        }
+        if (!sl.d_dyn_gx) ck_cuda(cudaMalloc(&sl.d_dyn_gx, sizeof(float)), "d_dyn_gx");
+        if (!sl.d_dyn_alpha) ck_cuda(cudaMalloc(&sl.d_dyn_alpha, sizeof(float)), "d_dyn_alpha");
+        if (!sl.lt_desc_nv4) {
+            ck_lt(cublasLtMatmulDescCreate(&sl.lt_desc_nv4, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc_nv4");
+            const cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+            const cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+            const int32_t sm = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)), "ta");
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)), "tb");
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm)), "pm");
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)), "asm");
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)), "bsm");
+        }
+        if (!sl.lt_desc_bf16) {
+            ck_lt(cublasLtMatmulDescCreate(&sl.lt_desc_bf16, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc_bf16");
+            const cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+            const cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_bf16, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)), "b_ta");
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_bf16, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)), "b_tb");
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_bf16, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm)), "b_pm");
+        }
+    }
+
+    void ensure_slot_ypad(int s, size_t need_ypad) {
+        ScratchSlot& sl = slots[s];
+        const size_t alloc_b = align256(need_ypad);
+        if (alloc_b > sl.y_pad_cap) {
+            if (sl.d_y_pad) (void) cudaFree(sl.d_y_pad);
+            ck_cuda(cudaMalloc(&sl.d_y_pad, alloc_b), "d_y_pad");
+            sl.y_pad_cap = alloc_b;
+        }
+    }
+
+    void ensure_slot_ws(int s, size_t ws_bytes) {
+        if (ws_bytes == 0) return;
+        ScratchSlot& sl = slots[s];
+        if (ws_bytes > sl.ws_cap) {
+            if (sl.d_ws) (void) cudaFree(sl.d_ws);
+            const size_t alloc_b = align256(ws_bytes);
+            ck_cuda(cudaMalloc(&sl.d_ws, alloc_b), "d_ws");
+            sl.ws_cap = alloc_b;
+        }
+    }
+
+    void ensure_all_active_slots_ws(size_t ws_bytes) {
+        if (ws_bytes > max_plan_ws_bytes) max_plan_ws_bytes = ws_bytes;
+        if (max_plan_ws_bytes == 0) return;
+        for (int s = 0; s < active_slots; ++s) ensure_slot_ws(s, max_plan_ws_bytes);
+    }
+
+    void ensure_slot_scratch(int s, int max_m, int max_k, int max_n_pad128, bool with_bf16) {
+        ensure_lt_and_consts();
+        ensure_slot_base(s);
+        ScratchSlot& sl = slots[s];
+
+        const int mp16 = pad16(std::min(max_m, kMaxMChunk));
+        const int mp128 = pad128(std::min(max_m, kMaxMChunk));
+        const int ksp = k_sc_pad(max_k);
+
+        const size_t need_fp4 = align256(static_cast<size_t>(mp16) * static_cast<size_t>(max_k >> 1));
+        const size_t need_sf = align256(static_cast<size_t>(mp128) * static_cast<size_t>(ksp));
+        // Base d_y_pad covers 16 padded rows of max_n_pad128 (m_tail < 16); prewarm() grows dynamically
+        // for any plan whose direct output layout requires staging through d_y_pad.
+        const size_t need_ypad = static_cast<size_t>(16) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+
+        if (need_fp4 > sl.x_fp4_cap) {
+            if (sl.d_x_fp4) (void) cudaFree(sl.d_x_fp4);
+            ck_cuda(cudaMalloc(&sl.d_x_fp4, need_fp4), "d_x_fp4");
+            sl.x_fp4_cap = need_fp4;
+        }
+        if (need_sf > sl.x_sf_cap) {
+            if (sl.d_x_sf) (void) cudaFree(sl.d_x_sf);
+            ck_cuda(cudaMalloc(&sl.d_x_sf, need_sf), "d_x_sf");
+            sl.x_sf_cap = need_sf;
+        }
+        ensure_slot_ypad(s, need_ypad);
+        if (with_bf16) {
+            const size_t need_bf16 = align256(static_cast<size_t>(max_m) * static_cast<size_t>(max_k) * sizeof(__nv_bfloat16));
+            if (need_bf16 > sl.x_bf16_cap) {
+                if (sl.d_x_bf16) (void) cudaFree(sl.d_x_bf16);
+                ck_cuda(cudaMalloc(&sl.d_x_bf16, need_bf16), "d_x_bf16");
+                sl.x_bf16_cap = need_bf16;
+            }
+        }
+        if (max_plan_ws_bytes > 0) ensure_slot_ws(s, max_plan_ws_bytes);
+    }
+
+    const LtPlan& get_or_build_nv4_plan(int m_gemm, int n_out, int k_in, int ldc, int slot_hint,
+                                        bool allow_bench = false) {
+        const LtKey key{m_gemm, n_out, k_in, ldc};
+        auto it = nv4_plans.find(key);
+        if (it != nv4_plans.end()) return it->second;
+
+        ensure_lt_and_consts();
+        ensure_slot_base(slot_hint);
+        LtPlan plan{};
+        const bool ok_lay =
+            cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_4F_E2M1, k_in, n_out, k_in) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_4F_E2M1, k_in, m_gemm, k_in) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_32F, n_out, m_gemm, ldc) == CUBLAS_STATUS_SUCCESS;
+        if (!ok_lay) {
+            plan.destroy();
+            return nv4_plans.emplace(key, plan).first->second;
+        }
+
+        // Bind valid non-null dummy pointers for heuristic query (actual pointers are set per-call).
+        const void* dummy_a = d_arena ? static_cast<const void*>(d_arena) : static_cast<const void*>(d_consts);
+        const void* dummy_b = slots[slot_hint].d_x_sf ? static_cast<const void*>(slots[slot_hint].d_x_sf)
+                                                      : static_cast<const void*>(d_consts);
+        (void) cublasLtMatmulDescSetAttribute(slots[slot_hint].lt_desc_nv4, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                              &dummy_a, sizeof(dummy_a));
+        (void) cublasLtMatmulDescSetAttribute(slots[slot_hint].lt_desc_nv4, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                              &dummy_b, sizeof(dummy_b));
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+            plan.destroy();
+            return nv4_plans.emplace(key, plan).first->second;
+        }
+        const size_t max_ws = kMaxLtWorkspaceBytes;
+        (void) cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
+                                                    sizeof(max_ws));
+
+        constexpr int kMaxCand = 16;
+        cublasLtMatmulHeuristicResult_t cand[kMaxCand];
+        int returned = 0;
+        const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+            lt, slots[slot_hint].lt_desc_nv4, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc, pref, kMaxCand, cand,
+            &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+
+        if (hst != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+            plan.destroy();
+            return nv4_plans.emplace(key, plan).first->second;
+        }
+
+        int pick = -1;
+        if (!sm120_plan_enabled(sm_count)) {
+            // Legacy 48-SM GB10 path: strictly prefer sk == 1 && ws == 0 (never Stream-K sk < 0!).
+            for (int i = 0; i < returned; ++i) {
+                if (cand[i].state != CUBLAS_STATUS_SUCCESS) continue;
+                const int sk = lt_get_attr_i32(cand[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM);
+                if (sk == 1 && cand[i].workspaceSize == 0u) {
+                    pick = i;
+                    break;
+                }
+            }
+            if (pick < 0) {
+                for (int i = 0; i < returned; ++i) {
+                    if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspaceSize > kMaxLtWorkspaceBytes) continue;
+                    const int sk = lt_get_attr_i32(cand[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM);
+                    if (sk >= 0) {
+                        pick = i;
+                        break;
+                    }
+                }
+            }
+        } else {
+            // High-SM sm_120 path (e.g. 188-SM RTX PRO 6000): allow Stream-K (sk < 0) and Split-K (sk > 1)
+            // up to kMaxLtWorkspaceBytes, empirically benchmarking up to 8 candidates during prewarm().
+            int valid_idx[kMaxCand];
+            int n_valid = 0;
+            for (int i = 0; i < returned; ++i) {
+                if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize <= kMaxLtWorkspaceBytes) {
+                    valid_idx[n_valid++] = i;
+                }
+            }
+            if (n_valid > 0) {
+                pick = valid_idx[0];
+                if (allow_bench) {
+                    ensure_slot_ws(slot_hint, kMaxLtWorkspaceBytes);
+                    ScratchSlot& sl = slots[slot_hint];
+                    const size_t a_fp4_need =
+                        align256(static_cast<size_t>(pad128(n_out)) * static_cast<size_t>(k_in >> 1));
+                    const size_t a_sf_need =
+                        align256(static_cast<size_t>(pad128(n_out)) * static_cast<size_t>(k_sc_pad(k_in)));
+                    const size_t b_fp4_need = static_cast<size_t>(m_gemm) * static_cast<size_t>(k_in >> 1);
+                    const size_t b_sf_need =
+                        static_cast<size_t>(pad128(m_gemm)) * static_cast<size_t>(k_sc_pad(k_in));
+                    const size_t c_need = static_cast<size_t>(m_gemm) * static_cast<size_t>(ldc) * sizeof(float);
+                    const bool inputs_ok =
+                        n_valid > 1 && bench_st != nullptr && bench_ev0 != nullptr && bench_ev1 != nullptr &&
+                        d_arena != nullptr && arena_cap >= a_fp4_need + a_sf_need &&
+                        sl.d_x_fp4 != nullptr && sl.x_fp4_cap >= b_fp4_need &&
+                        sl.d_x_sf != nullptr && sl.x_sf_cap >= b_sf_need &&
+                        d_consts != nullptr && ldc >= n_out;
+                    if (inputs_ok) {
+                        float* bench_y = nullptr;
+                        if (sl.d_y_pad != nullptr && sl.y_pad_cap >= c_need) {
+                            bench_y = sl.d_y_pad;
+                        } else if (d_bench_y != nullptr && bench_y_cap >= c_need) {
+                            bench_y = d_bench_y;
+                        } else {
+                            const size_t alloc_b = align256(c_need);
+                            size_t free_b = 0, total_b = 0;
+                            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                                free_b + bench_y_cap > alloc_b + (size_t(2) << 30)) {
+                                if (d_bench_y) {
+                                    // Ensure no prior candidate matmul on bench_st still references d_bench_y.
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    (void) cudaFree(d_bench_y);
+                                    d_bench_y = nullptr;
+                                    bench_y_cap = 0;
+                                }
+                                if (cudaMalloc(&d_bench_y, alloc_b) == cudaSuccess) {
+                                    bench_y_cap = alloc_b;
+                                    bench_y = d_bench_y;
+                                } else {
+                                    (void) cudaGetLastError();
+                                }
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+
+                        if (bench_y != nullptr) {
+                            const void* a_sf_p = static_cast<const void*>(d_arena + a_fp4_need);
+                            const void* b_sf_p = static_cast<const void*>(sl.d_x_sf);
+                            (void) cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4,
+                                                                  CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                                                  &a_sf_p, sizeof(a_sf_p));
+                            (void) cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4,
+                                                                  CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                                                  &b_sf_p, sizeof(b_sf_p));
+                            const int n_try = std::min(n_valid, 8);
+                            float best_ms = 1e30f;
+                            for (int ci = 0; ci < n_try; ++ci) {
+                                const int idx = valid_idx[ci];
+                                const size_t ws_sz = cand[idx].workspaceSize;
+                                void* ws_p = (ws_sz > 0u) ? sl.d_ws : nullptr;
+                                if (ws_sz > sl.ws_cap) continue;
+                                bool cand_ok = true;
+                                for (int w = 0; w < 2; ++w) {
+                                    if (cublasLtMatmul(lt, sl.lt_desc_nv4, d_consts + 1,
+                                                       d_arena, plan.a_desc, sl.d_x_fp4, plan.b_desc,
+                                                       d_consts, bench_y, plan.c_desc, bench_y, plan.c_desc,
+                                                       &cand[idx].algo, ws_p, ws_sz, bench_st) != CUBLAS_STATUS_SUCCESS) {
+                                        cand_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!cand_ok) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                if (cudaEventRecord(bench_ev0, bench_st) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                for (int it_r = 0; it_r < 4; ++it_r) {
+                                    if (cublasLtMatmul(lt, sl.lt_desc_nv4, d_consts + 1,
+                                                       d_arena, plan.a_desc, sl.d_x_fp4, plan.b_desc,
+                                                       d_consts, bench_y, plan.c_desc, bench_y, plan.c_desc,
+                                                       &cand[idx].algo, ws_p, ws_sz, bench_st) != CUBLAS_STATUS_SUCCESS) {
+                                        cand_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!cand_ok) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                if (cudaEventRecord(bench_ev1, bench_st) != cudaSuccess ||
+                                    cudaEventSynchronize(bench_ev1) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                float ms = 0.0f;
+                                if (cudaEventElapsedTime(&ms, bench_ev0, bench_ev1) == cudaSuccess &&
+                                    ms > 0.0f && ms < best_ms) {
+                                    best_ms = ms;
+                                    pick = idx;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (pick < 0) {
+            plan.destroy();
+            return nv4_plans.emplace(key, plan).first->second;
+        }
+        plan.algo = cand[pick].algo;
+        plan.ws_bytes = cand[pick].workspaceSize;
+        plan.ok = true;
+        if (slot_hint + 1 > active_slots) active_slots = std::min(kNumSlots, slot_hint + 1);
+        if (plan.ws_bytes > 0) ensure_all_active_slots_ws(plan.ws_bytes);
+        return nv4_plans.emplace(key, plan).first->second;
+    }
+
+    const LtPlan& get_or_build_bf16_plan(int M, int N, int K, int slot_hint) {
+        const LtKey key{M, N, K, N};
+        auto it = bf16_plans.find(key);
+        if (it != bf16_plans.end()) return it->second;
+
+        ensure_lt_and_consts();
+        ensure_slot_base(slot_hint);
+        LtPlan plan{};
+        const bool ok_lay =
+            cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_16BF, K, N, K) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_16BF, K, M, K) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_32F, N, M, N) == CUBLAS_STATUS_SUCCESS;
+        if (!ok_lay) {
+            plan.destroy();
+            return bf16_plans.emplace(key, plan).first->second;
+        }
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+            plan.destroy();
+            return bf16_plans.emplace(key, plan).first->second;
+        }
+        const size_t max_ws = kMaxLtWorkspaceBytes;
+        (void) cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
+                                                    sizeof(max_ws));
+        constexpr int kMaxCand = 8;
+        cublasLtMatmulHeuristicResult_t cand[kMaxCand];
+        int returned = 0;
+        const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+            lt, slots[slot_hint].lt_desc_bf16, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc, pref, kMaxCand, cand,
+            &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hst != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+            plan.destroy();
+            return bf16_plans.emplace(key, plan).first->second;
+        }
+        int pick = -1;
+        for (int i = 0; i < returned; ++i) {
+            if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize == 0u) {
+                pick = i;
+                break;
+            }
+        }
+        if (pick < 0) {
+            for (int i = 0; i < returned; ++i) {
+                if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize <= kMaxLtWorkspaceBytes) {
+                    pick = i;
+                    break;
+                }
+            }
+        }
+        if (pick < 0) {
+            plan.destroy();
+            return bf16_plans.emplace(key, plan).first->second;
+        }
+        plan.algo = cand[pick].algo;
+        plan.ws_bytes = cand[pick].workspaceSize;
+        plan.ok = true;
+        if (slot_hint + 1 > active_slots) active_slots = std::min(kNumSlots, slot_hint + 1);
+        if (plan.ws_bytes > 0) ensure_all_active_slots_ws(plan.ws_bytes);
+        return bf16_plans.emplace(key, plan).first->second;
+    }
+
+    // Dispatch one already-quantized slice: X_fp4/X_sf in slot `s` [m_slice, k_in] -> d_y [m_slice, w.n_out].
+    // `m_gemm = pad16(m_slice)`. Uses `strip4096` when `m_gemm >= 1024 && w.n_out > strip_thresh_n`
+    // (8192 on 48-SM GB10; 16384 on 188-SM sm_120 so qkvg N=8704 runs full-width while gu N=39936 stays L2-resident).
+    void exec_quantized_matmul(const Nvfp4Matrix& w, const float* d_alpha_ptr, float* d_y,
+                               int m_slice, int m_gemm, int s, cudaStream_t st) {
+        ScratchSlot& sl = slots[s];
+        const float* d_beta = d_consts;  // 0.0f
+
+        auto run_one = [&](const Nvfp4Matrix& mat, float* y_dst, int y_ldc) {
+            const bool can_direct = (m_slice == m_gemm) && ((y_ldc & 3) == 0);
+            if (can_direct) {
+                const LtPlan& pl = get_or_build_nv4_plan(m_gemm, mat.n_out, mat.n_in, y_ldc, s);
+                if (pl.ok) {
+                    const void* a_sf = mat.d_sf;
+                    const void* b_sf = sl.d_x_sf;
+                    ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                                         &a_sf, sizeof(a_sf)), "a_sf");
+                    ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                                         &b_sf, sizeof(b_sf)), "b_sf");
+                    void* ws_p = (pl.ws_bytes > 0u) ? sl.d_ws : nullptr;
+                    ck_lt(cublasLtMatmul(lt, sl.lt_desc_nv4, d_alpha_ptr,
+                                         mat.d_fp4, pl.a_desc, sl.d_x_fp4, pl.b_desc,
+                                         d_beta, y_dst, pl.c_desc, y_dst, pl.c_desc,
+                                         &pl.algo, ws_p, pl.ws_bytes, st), "cublasLtMatmul");
+                    return;
+                }
+            }
+
+            // Fallback through sl.d_y_pad (always used for m_slice < 16 or if mat.n_out needs pad128).
+            int n_gemm = mat.n_out;
+            const LtPlan* pl = &get_or_build_nv4_plan(m_gemm, n_gemm, mat.n_in, n_gemm, s);
+            if (!pl->ok && mat.n_out_pad128 != mat.n_out) {
+                n_gemm = mat.n_out_pad128;
+                pl = &get_or_build_nv4_plan(m_gemm, n_gemm, mat.n_in, n_gemm, s);
+            }
+            if (!pl->ok) {
+                throw std::runtime_error("muse_nvfp4_dense: no cuBLASLt NVFP4 algo for M=" +
+                                         std::to_string(m_gemm) + " N=" + std::to_string(mat.n_out) +
+                                         " K=" + std::to_string(mat.n_in));
+            }
+            const size_t need_bytes = static_cast<size_t>(m_gemm) * static_cast<size_t>(n_gemm) * sizeof(float);
+            if (need_bytes > sl.y_pad_cap) {
+                throw std::runtime_error("muse_nvfp4_dense: d_y_pad too small (need " +
+                                         std::to_string(need_bytes) + " B, cap " +
+                                         std::to_string(sl.y_pad_cap) + " B); prewarm() missing?");
+            }
+            const void* a_sf = mat.d_sf;
+            const void* b_sf = sl.d_x_sf;
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                                 &a_sf, sizeof(a_sf)), "a_sf_pad");
+            ck_lt(cublasLtMatmulDescSetAttribute(sl.lt_desc_nv4, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                                 &b_sf, sizeof(b_sf)), "b_sf_pad");
+            void* ws_p = (pl->ws_bytes > 0u) ? sl.d_ws : nullptr;
+            ck_lt(cublasLtMatmul(lt, sl.lt_desc_nv4, d_alpha_ptr,
+                                 mat.d_fp4, pl->a_desc, sl.d_x_fp4, pl->b_desc,
+                                 d_beta, sl.d_y_pad, pl->c_desc, sl.d_y_pad, pl->c_desc,
+                                 &pl->algo, ws_p, pl->ws_bytes, st), "cublasLtMatmul_pad");
+            const int c4 = (mat.n_out + 3) / 4;
+            const dim3 grid(static_cast<unsigned>((c4 + 255) / 256), static_cast<unsigned>(m_slice));
+            copy_rows_2d_kernel<<<grid, 256, 0, st>>>(sl.d_y_pad, y_dst, m_slice, mat.n_out, n_gemm, y_ldc);
+            ck_cuda(cudaGetLastError(), "copy_rows_2d");
+        };
+
+        const int strip_thresh_n = sm120_plan_enabled(sm_count) ? 16384 : 8192;
+        if (m_gemm >= 1024 && w.n_out > strip_thresh_n) {
+            for (int n0 = 0; n0 < w.n_out; n0 += kStripN) {
+                const int n_cur = std::min(kStripN, w.n_out - n0);
+                const Nvfp4Matrix sub = slice_rows(w, n0, n_cur);
+                run_one(sub, d_y + n0, w.n_out);
+            }
+        } else {
+            run_one(w, d_y, w.n_out);
+        }
+    }
+};
+
+Nvfp4LinearCtx::Nvfp4LinearCtx() : impl_(std::make_unique<Impl>()) {}
+Nvfp4LinearCtx::~Nvfp4LinearCtx() = default;
+Nvfp4LinearCtx::Nvfp4LinearCtx(Nvfp4LinearCtx&&) noexcept = default;
+Nvfp4LinearCtx& Nvfp4LinearCtx::operator=(Nvfp4LinearCtx&&) noexcept = default;
+
+void Nvfp4LinearCtx::reset() noexcept {
+    if (impl_) impl_->reset();
+}
+
+size_t Nvfp4LinearCtx::arena_bytes() const noexcept {
+    return impl_ ? impl_->arena_cap : 0;
+}
+
+size_t Nvfp4LinearCtx::scratch_bytes() const noexcept {
+    if (!impl_) return 0;
+    size_t b = 0;
+    for (int s = 0; s < kNumSlots; ++s) b += impl_->slots[s].total_bytes();
+    return b;
+}
+
+int Nvfp4LinearCtx::sm_count() const noexcept {
+    return impl_ ? impl_->sm_count : 0;
+}
+
+bool Nvfp4LinearCtx::sm120_plan_active() const noexcept {
+    return impl_ && sm120_plan_enabled(impl_->sm_count);
+}
+
+void Nvfp4LinearCtx::begin_pass(int pass, int device) {
+    if (!impl_) impl_ = std::make_unique<Impl>();
+    impl_->device = device;
+    ck_cuda(cudaSetDevice(device), "cudaSetDevice");
+    if (pass == 0) {
+        impl_->reset();
+        impl_->device = device;
+        impl_->ensure_sm_count();
+        impl_->arena_at = 0;
+        impl_->static_alpha_at = 0;
+    } else {
+        impl_->ensure_lt_and_consts();
+        const size_t need_arena = impl_->arena_at;
+        const size_t need_sa = impl_->static_alpha_at;
+        impl_->arena_at = 0;
+        impl_->static_alpha_at = 0;
+        if (need_arena > 0) {
+            ck_cuda(cudaMalloc(&impl_->d_arena, need_arena), "d_arena");
+            impl_->arena_cap = need_arena;
+        }
+        if (need_sa > 0) {
+            ck_cuda(cudaMalloc(&impl_->d_static_alphas, need_sa * sizeof(float)), "d_static_alphas");
+            impl_->static_alpha_cap = need_sa;
+        }
+        if (need_arena > 0 && !impl_->d_stage) {
+            ck_cuda(cudaMalloc(&impl_->d_stage, kUploadStageBytes), "d_stage");
+            impl_->stage_cap = kUploadStageBytes;
+        }
+    }
+}
+
+void Nvfp4LinearCtx::end_upload(void* stream) {
+    if (!impl_) return;
+    ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
+    ck_cuda(cudaStreamSynchronize(as_stream(stream)), "end_upload sync");
+    if (impl_->d_stage) {
+        (void) cudaFree(impl_->d_stage);
+        impl_->d_stage = nullptr;
+        impl_->stage_cap = 0;
+    }
+}
+
+Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml(int pass, const void* host_ggml, int n_out, int n_in,
+                                                   float w_scale, float in_scale, bool has_in_scale, void* stream) {
+    const void* parts[1] = {host_ggml};
+    const int rows[1] = {n_out};
+    return reserve_or_upload_ggml_fused(pass, parts, rows, 1, n_in, w_scale, in_scale, has_in_scale, stream);
+}
+
+Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml_fused(int pass, const void* const* host_parts, const int* part_rows,
+                                                         int n_parts, int n_in, float w_scale, float in_scale,
+                                                         bool has_in_scale, void* stream) {
+    if (!impl_ || n_parts <= 0 || n_in <= 0 || (n_in & 63) != 0) {
+        throw std::invalid_argument("muse_nvfp4_dense: invalid ggml NVFP4 matrix geometry");
+    }
+    int n_out = 0;
+    for (int p = 0; p < n_parts; ++p) n_out += part_rows[p];
+    const int n_pad = pad128(n_out);
+    const int ksp = k_sc_pad(n_in);
+    const size_t fp4_bytes = align256(static_cast<size_t>(n_pad) * static_cast<size_t>(n_in >> 1));
+    const size_t sf_bytes = align256(static_cast<size_t>(n_pad) * static_cast<size_t>(ksp));
+
+    Nvfp4Matrix m{};
+    m.n_out = n_out;
+    m.n_out_pad128 = n_pad;
+    m.n_in = n_in;
+    m.k_sc_pad16 = ksp;
+    m.w_scale = w_scale;
+    m.in_scale = has_in_scale ? in_scale : 0.0f;
+    m.has_in_scale = has_in_scale;
+
+    if (pass == 0) {
+        impl_->arena_at += fp4_bytes + sf_bytes;
+        if (has_in_scale) impl_->static_alpha_at += 1;
+        return m;
+    }
+
+    if (impl_->arena_at + fp4_bytes + sf_bytes > impl_->arena_cap) {
+        throw std::runtime_error("muse_nvfp4_dense: arena overflow during ggml upload");
+    }
+    m.d_fp4 = impl_->d_arena + impl_->arena_at;
+    impl_->arena_at += fp4_bytes;
+    m.d_sf = impl_->d_arena + impl_->arena_at;
+    impl_->arena_at += sf_bytes;
+
+    cudaStream_t st = as_stream(stream);
+    if (has_in_scale) {
+        if (impl_->static_alpha_at >= impl_->static_alpha_cap) {
+            throw std::runtime_error("muse_nvfp4_dense: static alpha table overflow");
+        }
+        m.d_static_alpha = impl_->d_static_alphas + impl_->static_alpha_at++;
+        const float alpha_val = in_scale * w_scale;
+        ck_cuda(cudaMemcpy(m.d_static_alpha, &alpha_val, sizeof(float), cudaMemcpyHostToDevice),
+                "static_alpha");
+    }
+
+    const int bpr = n_in / 64;
+    const size_t ggml_row_bytes = static_cast<size_t>(bpr) * 36u;
+    const int chunk_rows = std::max(1, static_cast<int>(impl_->stage_cap / ggml_row_bytes));
+
+    int dst_row = 0;
+    for (int p = 0; p < n_parts; ++p) {
+        const uint8_t* src_base = static_cast<const uint8_t*>(host_parts[p]);
+        int r0 = 0;
+        while (r0 < part_rows[p]) {
+            const int rc = std::min(chunk_rows, part_rows[p] - r0);
+            const size_t copy_b = static_cast<size_t>(rc) * ggml_row_bytes;
+            ck_cuda(cudaMemcpyAsync(impl_->d_stage, src_base + static_cast<size_t>(r0) * ggml_row_bytes,
+                                    copy_b, cudaMemcpyHostToDevice, st), "ggml_stage_h2d");
+            const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
+            const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
+            repack_ggml_nvfp4_to_cublaslt_kernel<<<grid, 256, 0, st>>>(
+                impl_->d_stage, m.d_fp4, m.d_sf, dst_row, rc, bpr, ksp);
+            ck_cuda(cudaGetLastError(), "repack_ggml_nvfp4_to_cublaslt");
+            // Wait before overwriting shared staging buffer on next chunk.
+            ck_cuda(cudaStreamSynchronize(st), "ggml_stage_sync");
+            dst_row += rc;
+            r0 += rc;
+        }
+    }
+    if (n_pad > n_out) {
+        const size_t tail_blk = static_cast<size_t>(n_pad - n_out) * static_cast<size_t>(bpr);
+        const unsigned grid = static_cast<unsigned>((tail_blk + 255u) / 256u);
+        zero_nvfp4_tail_rows_kernel<<<grid, 256, 0, st>>>(m.d_fp4, m.d_sf, n_out, n_pad, bpr, ksp);
+        ck_cuda(cudaGetLastError(), "zero_nvfp4_tail_rows");
+    }
+    return m;
+}
+
+Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_modelopt(int pass, const void* const* host_fp4_parts,
+                                                       const void* const* host_sf_parts, const int* part_rows,
+                                                       int n_parts, int n_in, float w_scale, void* stream) {
+    if (!impl_ || n_parts <= 0 || n_in <= 0 || (n_in & 63) != 0) {
+        throw std::invalid_argument("muse_nvfp4_dense: invalid modelopt NVFP4 matrix geometry");
+    }
+    int n_out = 0;
+    for (int p = 0; p < n_parts; ++p) n_out += part_rows[p];
+    const int n_pad = pad128(n_out);
+    const int ksp = k_sc_pad(n_in);
+    const size_t fp4_bytes = align256(static_cast<size_t>(n_pad) * static_cast<size_t>(n_in >> 1));
+    const size_t sf_bytes = align256(static_cast<size_t>(n_pad) * static_cast<size_t>(ksp));
+
+    Nvfp4Matrix m{};
+    m.n_out = n_out;
+    m.n_out_pad128 = n_pad;
+    m.n_in = n_in;
+    m.k_sc_pad16 = ksp;
+    m.w_scale = w_scale;
+    m.in_scale = 0.0f;
+    m.has_in_scale = false;
+
+    if (pass == 0) {
+        impl_->arena_at += fp4_bytes + sf_bytes;
+        return m;
+    }
+    if (impl_->arena_at + fp4_bytes + sf_bytes > impl_->arena_cap) {
+        throw std::runtime_error("muse_nvfp4_dense: arena overflow during modelopt upload");
+    }
+    m.d_fp4 = impl_->d_arena + impl_->arena_at;
+    impl_->arena_at += fp4_bytes;
+    m.d_sf = impl_->d_arena + impl_->arena_at;
+    impl_->arena_at += sf_bytes;
+
+    cudaStream_t st = as_stream(stream);
+    const size_t fp4_row_b = static_cast<size_t>(n_in >> 1);
+    const int bpr = n_in / 64;
+    const size_t sf_row_b = static_cast<size_t>(bpr) * 4u;
+    const int sf_chunk_rows = std::max(1, static_cast<int>(impl_->stage_cap / sf_row_b));
+
+    int dst_row = 0;
+    for (int p = 0; p < n_parts; ++p) {
+        const size_t part_fp4_b = static_cast<size_t>(part_rows[p]) * fp4_row_b;
+        ck_cuda(cudaMemcpyAsync(m.d_fp4 + static_cast<size_t>(dst_row) * fp4_row_b, host_fp4_parts[p],
+                                part_fp4_b, cudaMemcpyHostToDevice, st), "modelopt_fp4_h2d");
+
+        const uint8_t* sf_base = static_cast<const uint8_t*>(host_sf_parts[p]);
+        int r0 = 0;
+        while (r0 < part_rows[p]) {
+            const int rc = std::min(sf_chunk_rows, part_rows[p] - r0);
+            ck_cuda(cudaMemcpyAsync(impl_->d_stage, sf_base + static_cast<size_t>(r0) * sf_row_b,
+                                    static_cast<size_t>(rc) * sf_row_b, cudaMemcpyHostToDevice, st), "modelopt_sf_h2d");
+            const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
+            const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
+            swizzle_sf_linear_to_128x4_kernel<<<grid, 256, 0, st>>>(
+                impl_->d_stage, m.d_sf, dst_row + r0, rc, bpr, ksp);
+            ck_cuda(cudaGetLastError(), "swizzle_sf_linear_to_128x4");
+            ck_cuda(cudaStreamSynchronize(st), "modelopt_sf_sync");
+            r0 += rc;
+        }
+        dst_row += part_rows[p];
+    }
+    if (n_pad > n_out) {
+        const size_t tail_blk = static_cast<size_t>(n_pad - n_out) * static_cast<size_t>(bpr);
+        const unsigned grid = static_cast<unsigned>((tail_blk + 255u) / 256u);
+        zero_nvfp4_tail_rows_kernel<<<grid, 256, 0, st>>>(m.d_fp4, m.d_sf, n_out, n_pad, bpr, ksp);
+        ck_cuda(cudaGetLastError(), "zero_nvfp4_tail_rows_mo");
+    }
+    return m;
+}
+
+void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* nk_pairs, int n_shapes,
+                             const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16, int n_slots) {
+    if (!impl_) return;
+    ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
+    const int ns = std::clamp(n_slots, 1, kNumSlots);
+    impl_->active_slots = std::max(impl_->active_slots, ns);
+    for (int s = 0; s < impl_->active_slots; ++s) {
+        impl_->ensure_slot_scratch(s, std::max(max_m, 16), max_k, max_n_pad128, with_bf16);
+    }
+
+    const bool use_sm120 = sm120_plan_enabled(impl_->sm_count);
+    if (use_sm120) {
+        // Pre-allocate workspace for all active slots so Stream-K/Split-K never allocates inside CUDA Graph capture.
+        impl_->ensure_all_active_slots_ws(kMaxLtWorkspaceBytes);
+    }
+
+    // Lazily initialize empirical benchmark resources ONLY on the first nv4_plans cache miss.
+    // Steady-state hot-path calls (e.g. DFlash2Drafter::draft_slots() / context_async() when all
+    // shapes already hit nv4_plans) perform zero stream/event creation, zero memset, and zero sync.
+    struct BenchScope {
+        Impl* impl = nullptr;
+        cudaStream_t caller_st = nullptr;
+        bool may_bench = false;
+        bool initialized = false;
+        bool ready = false;
+        cudaStream_t st = nullptr;
+        cudaEvent_t ev0 = nullptr;
+        cudaEvent_t ev1 = nullptr;
+
+        bool ensure_ready() {
+            if (initialized) return ready;
+            initialized = true;
+            if (!may_bench || !impl || impl->d_arena == nullptr) return false;
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(caller_st, &cap_st) != cudaSuccess ||
+                cap_st != cudaStreamCaptureStatusNone) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            // Drain caller stream BEFORE touching slots[0] scratch from non-blocking bench stream
+            // so concurrent work on caller_st never races with benchmark memset/matmul.
+            if (cudaStreamSynchronize(caller_st) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaEventCreate(&ev0) == cudaSuccess &&
+                cudaEventCreate(&ev1) == cudaSuccess) {
+                impl->bench_st = st;
+                impl->bench_ev0 = ev0;
+                impl->bench_ev1 = ev1;
+                if (impl->slots[0].d_x_fp4 && impl->slots[0].x_fp4_cap > 0) {
+                    (void) cudaMemsetAsync(impl->slots[0].d_x_fp4, 0, impl->slots[0].x_fp4_cap, st);
+                }
+                if (impl->slots[0].d_x_sf && impl->slots[0].x_sf_cap > 0) {
+                    // 0x38 = 1.0 in UE4M3 so benchmark inputs are finite non-NaN scales.
+                    (void) cudaMemsetAsync(impl->slots[0].d_x_sf, 0x38, impl->slots[0].x_sf_cap, st);
+                }
+                ready = true;
+                return true;
+            }
+            (void) cudaGetLastError();
+            if (st) { (void) cudaStreamDestroy(st); st = nullptr; }
+            if (ev1) { (void) cudaEventDestroy(ev1); ev1 = nullptr; }
+            if (ev0) { (void) cudaEventDestroy(ev0); ev0 = nullptr; }
+            return false;
+        }
+
+        ~BenchScope() {
+            if (st) {
+                (void) cudaStreamSynchronize(st);
+                (void) cudaStreamDestroy(st);
+            }
+            if (ev1) (void) cudaEventDestroy(ev1);
+            if (ev0) (void) cudaEventDestroy(ev0);
+            if (impl) {
+                if (impl->d_bench_y) {
+                    (void) cudaFree(impl->d_bench_y);
+                    impl->d_bench_y = nullptr;
+                    impl->bench_y_cap = 0;
+                }
+                impl->bench_st = nullptr;
+                impl->bench_ev0 = nullptr;
+                impl->bench_ev1 = nullptr;
+            }
+        }
+    };
+
+    size_t need_ypad = static_cast<size_t>(16) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+    {
+        BenchScope bs{impl_.get(), as_stream(stream), use_sm120};
+
+        auto fetch_plan = [&](int mg, int n_cur, int k_in, int ldc) -> const LtPlan& {
+            const LtKey key{mg, n_cur, k_in, ldc};
+            auto it = impl_->nv4_plans.find(key);
+            if (it != impl_->nv4_plans.end()) return it->second;
+            const bool bench_now = bs.ensure_ready();
+            return impl_->get_or_build_nv4_plan(mg, n_cur, k_in, ldc, 0, bench_now);
+        };
+
+        auto prewarm_one = [&](int mg, int m_cur, int n_cur, int k_in, int y_ldc) {
+            const bool can_direct = (m_cur == mg) && ((y_ldc & 3) == 0);
+            if (can_direct) {
+                const LtPlan& pl = fetch_plan(mg, n_cur, k_in, y_ldc);
+                if (pl.ok) return;
+            }
+            int n_gemm = n_cur;
+            const LtPlan* pl = &fetch_plan(mg, n_gemm, k_in, n_gemm);
+            if (!pl->ok && pad128(n_cur) != n_cur) {
+                n_gemm = pad128(n_cur);
+                pl = &fetch_plan(mg, n_gemm, k_in, n_gemm);
+            }
+            if (pl->ok) {
+                need_ypad = std::max(need_ypad, static_cast<size_t>(mg) * static_cast<size_t>(n_gemm) * sizeof(float));
+            }
+        };
+
+        const int strip_thresh_n = use_sm120 ? 16384 : 8192;
+        for (int si = 0; si < n_shapes; ++si) {
+            const int n_out = nk_pairs[2 * si + 0];
+            const int k_in = nk_pairs[2 * si + 1];
+            for (int mi = 0; mi < n_m_buckets; ++mi) {
+                if (m_buckets[mi] <= 0) continue;
+                for_each_m_slice(m_buckets[mi], [&](int, int m_cur) {
+                    const int mg = pad16(m_cur);
+                    if (mg >= 1024 && n_out > strip_thresh_n) {
+                        const int full_strip = std::min(kStripN, n_out);
+                        prewarm_one(mg, m_cur, full_strip, k_in, n_out);
+                        const int rem = n_out % kStripN;
+                        if (rem > 0) prewarm_one(mg, m_cur, rem, k_in, n_out);
+                    } else {
+                        prewarm_one(mg, m_cur, n_out, k_in, n_out);
+                    }
+                });
+            }
+        }
+    }
+
+    for (int s = 0; s < impl_->active_slots; ++s) {
+        impl_->ensure_slot_ypad(s, need_ypad);
+    }
+    impl_->ensure_all_active_slots_ws(impl_->max_plan_ws_bytes);
+}
+
+void Nvfp4LinearCtx::ensure_bf16_plan(int M, int N, int K) {
+    if (!impl_ || M <= 0 || N <= 0 || K <= 0) return;
+    ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
+    for (int s = 0; s < kNumSlots; ++s) {
+        if (impl_->slots[s].d_x_bf16) {
+            const size_t need = align256(static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(__nv_bfloat16));
+            if (need > impl_->slots[s].x_bf16_cap) {
+                (void) cudaFree(impl_->slots[s].d_x_bf16);
+                ck_cuda(cudaMalloc(&impl_->slots[s].d_x_bf16, need), "d_x_bf16_grow");
+                impl_->slots[s].x_bf16_cap = need;
+            }
+        }
+    }
+    (void) impl_->get_or_build_bf16_plan(M, N, K, 0);
+}
+
+void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, int M, void* stream,
+                            int slot, bool force_gemv_m1) {
+    if (!impl_ || !w.valid() || M <= 0) return;
+    const int s = (slot == 1) ? 1 : 0;
+    cudaStream_t st = as_stream(stream);
+    impl_->ensure_sm_count();
+
+    // On 188-SM sm_120, cuBLASLt m_gemm=16 Stream-K beats gemv_256t_m1_swizzled_kernel by ~27% at M=1;
+    // keep force_gemv_m1 (HEAD_F32) and 48-SM GB10 / rollback on the exact W4A32 GEMV kernel.
+    const bool use_m1_gemv = (M == 1 && !sm120_plan_enabled(impl_->sm_count));
+    if (use_m1_gemv || (force_gemv_m1 && M <= 16)) {
+        constexpr int kNT = 256;
+        constexpr int kRPW = 2;
+        constexpr int kRowsPerBlk = (kNT / 32) * kRPW;
+        const dim3 grid(static_cast<unsigned>((w.n_out + kRowsPerBlk - 1) / kRowsPerBlk),
+                        static_cast<unsigned>(M));
+        gemv_256t_m1_swizzled_kernel<kNT, kRPW><<<grid, kNT, 0, st>>>(
+            w.d_fp4, w.d_sf, d_x, d_y, w.n_out, w.n_in, w.k_sc_pad16, w.w_scale);
+        ck_cuda(cudaGetLastError(), "gemv_256t_m1_swizzled");
+        return;
+    }
+
+    ScratchSlot& sl = impl_->slots[s];
+    const int gpr64 = w.n_in / 64;
+
+    auto run_slice = [&](int m0, int m_cur) {
+        const float* x_src = d_x + static_cast<size_t>(m0) * static_cast<size_t>(w.n_in);
+        float* y_dst = d_y + static_cast<size_t>(m0) * static_cast<size_t>(w.n_out);
+        const int mg = pad16(m_cur);
+        const int mp128 = pad128(m_cur);
+        const size_t need_fp4 = static_cast<size_t>(mg) * static_cast<size_t>(w.n_in >> 1);
+        const size_t need_sf = static_cast<size_t>(mp128) * static_cast<size_t>(w.k_sc_pad16);
+        if (!impl_->lt || !impl_->d_consts || !sl.lt_desc_nv4 || !sl.d_x_fp4 || need_fp4 > sl.x_fp4_cap ||
+            !sl.d_x_sf || need_sf > sl.x_sf_cap) {
+            throw std::runtime_error("muse_nvfp4_dense: matmul scratch uninitialized or too small (need fp4=" +
+                                     std::to_string(need_fp4) + " B cap=" + std::to_string(sl.x_fp4_cap) +
+                                     " B, sf=" + std::to_string(need_sf) + " B cap=" + std::to_string(sl.x_sf_cap) +
+                                     " B); prewarm() missing?");
+        }
+        const size_t total_g = static_cast<size_t>(mp128) * static_cast<size_t>(gpr64);
+        const unsigned q_grid = static_cast<unsigned>((total_g + 15u) / 16u);
+
+        const float* d_alpha_ptr = nullptr;
+        if (w.has_in_scale && w.d_static_alpha) {
+            quant_f32_to_nvfp4_swizzled_kernel<false><<<q_grid, 256, 0, st>>>(
+                x_src, sl.d_x_fp4, sl.d_x_sf, m_cur, mg, mp128, gpr64, w.k_sc_pad16, w.in_scale, nullptr);
+            ck_cuda(cudaGetLastError(), "quant_nvfp4_static");
+            d_alpha_ptr = w.d_static_alpha;
+        } else {
+            if (!sl.d_dyn_gx || !sl.d_dyn_alpha || !sl.d_amax_u32) {
+                throw std::runtime_error(
+                    "muse_nvfp4_dense: matmul dynamic scale scratch uninitialized; prewarm() missing?");
+            }
+            const size_t n_elems = static_cast<size_t>(m_cur) * static_cast<size_t>(w.n_in);
+            const size_t n_f4 = n_elems >> 2;
+            if (n_elems <= 65536u) {
+                amax_single_block_to_gx_alpha_kernel<<<1, 256, 0, st>>>(
+                    x_src, n_f4, sl.d_dyn_gx, sl.d_dyn_alpha, w.w_scale);
+                ck_cuda(cudaGetLastError(), "amax_single_block");
+            } else {
+                const unsigned a_grid = static_cast<unsigned>(std::min<size_t>(256u, (n_f4 + 255u) / 256u));
+                amax_reduce_u32_kernel<<<a_grid, 256, 0, st>>>(x_src, n_f4, sl.d_amax_u32);
+                ck_cuda(cudaGetLastError(), "amax_reduce_u32");
+                finalize_gx_alpha_kernel<<<1, 32, 0, st>>>(sl.d_amax_u32, sl.d_dyn_gx, sl.d_dyn_alpha, w.w_scale);
+                ck_cuda(cudaGetLastError(), "finalize_gx_alpha");
+            }
+            quant_f32_to_nvfp4_swizzled_kernel<true><<<q_grid, 256, 0, st>>>(
+                x_src, sl.d_x_fp4, sl.d_x_sf, m_cur, mg, mp128, gpr64, w.k_sc_pad16, 0.0f, sl.d_dyn_gx);
+            ck_cuda(cudaGetLastError(), "quant_nvfp4_dyn");
+            d_alpha_ptr = sl.d_dyn_alpha;
+        }
+        impl_->exec_quantized_matmul(w, d_alpha_ptr, y_dst, m_cur, mg, s, st);
+    };
+
+    for_each_m_slice(M, run_slice);
+}
+
+void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_up, float* d_y, float* d_h_m1,
+                                 int M, int n_ff, void* stream, int slot) {
+    if (!impl_ || !w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
+    const int s = (slot == 1) ? 1 : 0;
+    ScratchSlot& sl = impl_->slots[s];
+    cudaStream_t st = as_stream(stream);
+    impl_->ensure_sm_count();
+
+    if (M == 1 && !sm120_plan_enabled(impl_->sm_count)) {
+        float* h_buf = d_h_m1 ? d_h_m1 : sl.d_y_pad;
+        if (!h_buf || (!d_h_m1 && static_cast<size_t>(n_ff) * sizeof(float) > sl.y_pad_cap)) {
+            throw std::runtime_error("muse_nvfp4_dense: swiglu_down M=1 scratch uninitialized or too small");
+        }
+        const int n_ff_f4 = n_ff >> 2;
+        const unsigned grid = static_cast<unsigned>((n_ff_f4 + 255) / 256);
+        swiglu_gate_up_m1_f32_kernel<<<grid, 256, 0, st>>>(d_gate_up, h_buf, n_ff_f4);
+        ck_cuda(cudaGetLastError(), "swiglu_gate_up_m1_f32");
+        matmul(w_down, h_buf, d_y, 1, stream, slot, false);
+        return;
+    }
+
+    const int gpr64 = n_ff / 64;
+    const int n_ff_f4 = n_ff >> 2;
+
+    auto run_slice = [&](int m0, int m_cur) {
+        const float* gu_src = d_gate_up + static_cast<size_t>(m0) * static_cast<size_t>(2 * n_ff);
+        float* y_dst = d_y + static_cast<size_t>(m0) * static_cast<size_t>(w_down.n_out);
+        const int mg = pad16(m_cur);
+        const int mp128 = pad128(m_cur);
+        const size_t need_fp4 = static_cast<size_t>(mg) * static_cast<size_t>(n_ff >> 1);
+        const size_t need_sf = static_cast<size_t>(mp128) * static_cast<size_t>(w_down.k_sc_pad16);
+        if (!impl_->lt || !impl_->d_consts || !sl.lt_desc_nv4 || !sl.d_x_fp4 || need_fp4 > sl.x_fp4_cap ||
+            !sl.d_x_sf || need_sf > sl.x_sf_cap) {
+            throw std::runtime_error("muse_nvfp4_dense: swiglu_down scratch uninitialized or too small (need fp4=" +
+                                     std::to_string(need_fp4) + " B cap=" + std::to_string(sl.x_fp4_cap) +
+                                     " B, sf=" + std::to_string(need_sf) + " B cap=" + std::to_string(sl.x_sf_cap) +
+                                     " B); prewarm() missing?");
+        }
+        const size_t total_g = static_cast<size_t>(mp128) * static_cast<size_t>(gpr64);
+        const unsigned q_grid = static_cast<unsigned>((total_g + 15u) / 16u);
+
+        const float* d_alpha_ptr = nullptr;
+        if (w_down.has_in_scale && w_down.d_static_alpha) {
+            swiglu_gate_up_to_nvfp4_kernel<false><<<q_grid, 256, 0, st>>>(
+                gu_src, sl.d_x_fp4, sl.d_x_sf, m_cur, mg, mp128, gpr64, w_down.k_sc_pad16, w_down.in_scale, nullptr);
+            ck_cuda(cudaGetLastError(), "swiglu_nvfp4_static");
+            d_alpha_ptr = w_down.d_static_alpha;
+        } else {
+            if (!sl.d_dyn_gx || !sl.d_dyn_alpha || !sl.d_amax_u32) {
+                throw std::runtime_error(
+                    "muse_nvfp4_dense: swiglu_down dynamic scale scratch uninitialized; prewarm() missing?");
+            }
+            const size_t total_f4 = static_cast<size_t>(m_cur) * static_cast<size_t>(n_ff_f4);
+            const unsigned a_grid = static_cast<unsigned>(std::min<size_t>(256u, (total_f4 + 255u) / 256u));
+            swiglu_amax_reduce_u32_kernel<<<a_grid, 256, 0, st>>>(gu_src, m_cur, n_ff_f4, sl.d_amax_u32);
+            ck_cuda(cudaGetLastError(), "swiglu_amax_reduce_u32");
+            finalize_gx_alpha_kernel<<<1, 32, 0, st>>>(sl.d_amax_u32, sl.d_dyn_gx, sl.d_dyn_alpha, w_down.w_scale);
+            ck_cuda(cudaGetLastError(), "swiglu_finalize_gx_alpha");
+            swiglu_gate_up_to_nvfp4_kernel<true><<<q_grid, 256, 0, st>>>(
+                gu_src, sl.d_x_fp4, sl.d_x_sf, m_cur, mg, mp128, gpr64, w_down.k_sc_pad16, 0.0f, sl.d_dyn_gx);
+            ck_cuda(cudaGetLastError(), "swiglu_nvfp4_dyn");
+            d_alpha_ptr = sl.d_dyn_alpha;
+        }
+        impl_->exec_quantized_matmul(w_down, d_alpha_ptr, y_dst, m_cur, mg, s, st);
+    };
+
+    for_each_m_slice(M, run_slice);
+}
+
+bool Nvfp4LinearCtx::bf16_matmul_f32(const void* d_w_bf16, const float* d_x_f32, float* d_y_f32,
+                                     int M, int N, int K, void* stream, int slot) {
+    if (!impl_ || !d_w_bf16 || !d_x_f32 || !d_y_f32 || M <= 0 || N <= 0 || K <= 0 || (K & 3) != 0) return false;
+    const int s = (slot == 1) ? 1 : 0;
+    ScratchSlot& sl = impl_->slots[s];
+    const size_t need_bf16 = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+    if (!impl_->lt || !impl_->d_consts || !sl.lt_desc_bf16 || !sl.d_x_bf16 || need_bf16 > sl.x_bf16_cap) return false;
+
+    const LtPlan& pl = impl_->get_or_build_bf16_plan(M, N, K, s);
+    if (!pl.ok) return false;
+
+    cudaStream_t st = as_stream(stream);
+    const size_t n_f4 = (static_cast<size_t>(M) * static_cast<size_t>(K)) >> 2;
+    const unsigned grid = static_cast<unsigned>((n_f4 + 255u) / 256u);
+    f32_to_bf16_kernel<<<grid, 256, 0, st>>>(d_x_f32, sl.d_x_bf16, n_f4);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    const float* d_one = impl_->d_consts + 1;
+    const float* d_zero = impl_->d_consts + 0;
+    void* ws_p = (pl.ws_bytes > 0u) ? sl.d_ws : nullptr;
+    const cublasStatus_t mst = cublasLtMatmul(
+        impl_->lt, sl.lt_desc_bf16, d_one, d_w_bf16, pl.a_desc, sl.d_x_bf16, pl.b_desc,
+        d_zero, d_y_f32, pl.c_desc, d_y_f32, pl.c_desc,
+        &pl.algo, ws_p, pl.ws_bytes, st);
+    return mst == CUBLAS_STATUS_SUCCESS;
+}
+
+#endif  // STRATA_MUSE_NVFP4_DENSE_ENABLED
+
+}  // namespace strata::poly::muse_nvfp4_dense

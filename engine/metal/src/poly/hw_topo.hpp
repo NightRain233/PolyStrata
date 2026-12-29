@@ -479,12 +479,59 @@ struct MetalTierDefaults {
     bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g only)
     // Opt-in Apple10 candidates (strictly false on all tiers until hardware-verified)
     bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (opt-in causal pre-sampling waterfill)
+
+    // Muse-Glimmer-1.5-30B verified Metal defaults (strictly is_muse_glimmer only:
+    // all 15 Muse defaults ON + prefill_a10=false on verified apple10-64g+ and apple10-ultra-96g+;
+    // non-Muse models and unmeasured tiers remain untouched)
+    bool muse_q4k_mpp = false;            // Muse Q4_K MPP hoist
+    bool muse_q4k_m5u = false;            // Muse Q4_K M5U decode
+    bool muse_q4k_wide = false;           // Muse Q4_K wide GEMM
+    bool muse_attn_batch = false;         // Muse batched attention
+    bool muse_kv_cow = false;             // Muse 2-seg KV CoW
+    bool muse_batch_df2 = false;          // Muse batched DFlash2
+    bool df2_a10_q4 = false;              // Apple10 Q4_0 DFlash2 GEMM
+    bool muse_df2_q4 = false;             // Muse-only default WeightQuant::kQ4_0 (keeps Qwen4 d.df2_q4 unchanged)
+    bool fp16_slice_gemm = false;         // Muse FP16 slice GEMM
+    bool flash128_gqa_dkv = false;        // Muse Flash128 GQA dKV attention
+    bool attn_q8_mpp = false;             // Muse Q8_0 MPP attention
+    bool bco_prefix_restore = false;      // BCO prefix restore
+    bool coalesce_warm_unread = false;    // Coalesce warm unread
+    bool coalesce_shared_prefix = false;  // Coalesce shared prefix
+    bool muse_pack_prefill = false;       // Muse packed prefill
+
+    // Muse-Glimmer-1.5-30B Ultra-only verified Metal defaults (strictly is_muse_glimmer && is_apple10_ultra_96g_tier)
+    bool muse_planar_q4k_n16 = false;       // Muse planar Q4_K N=16
+    bool muse_planar_q4k_n16_head = false;  // Muse planar Q4_K N=16 head
+    bool muse_attn_batch_devq = false;      // Muse batched attention dev-Q
+    bool muse_q4k_w4 = false;               // Muse Wave 4 Q4_K TileQ4K_N16 GEMM & fused GU+SwiGLU
+    bool df2_b16_adapt = false;             // DFlash2 B=16 adaptive dispatch
+    int df2_q4_occ_route = 0;               // DFlash2 Q4 occupancy routing (0=off, 2=strict 4*cores)
+    bool df2_batch_b_eff = false;           // DFlash2 batch B_eff routing
+    bool muse_co_df2 = false;               // Metal co-read DF2 tap capture & df2_step_capture_
 };
 
-/// Resolve tier defaults for a given hardware topology, autotune state, and broad Metal 3 opt-in.
-MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bool m3_broad_opt) noexcept;
+/// Register or update `owner` on the mutex-protected MuseGlimmer model-owner stack
+/// and publish the stack top to metal_muse_glimmer_active().
+void register_metal_muse_glimmer_owner(const void* owner, bool is_muse) noexcept;
 
-/// Resolve tier defaults for a given hardware topology and autotune state (pure 0-env default: m3_broad_opt = false).
+/// Remove `owner` from the MuseGlimmer model-owner stack (reverting to previous owner or false).
+void unregister_metal_muse_glimmer_owner(const void* owner) noexcept;
+
+/// Lookup `owner`'s registered flag on the MuseGlimmer owner stack; returns false if not registered.
+bool find_metal_muse_glimmer_owner(const void* owner, bool& out) noexcept;
+
+/// True iff test override is 1, or test override is -1 and the owner stack top is MuseGlimmer.
+bool metal_muse_glimmer_active() noexcept;
+
+/// Test-only runtime override for metal_muse_glimmer_active(): -1 = owner stack, 0 = false, 1 = true.
+void set_metal_muse_glimmer_override_for_test(int mode) noexcept;
+
+/// Resolve tier defaults for a given hardware topology, autotune state, broad Metal 3 opt-in, and model scope.
+/// `is_muse_glimmer` defaults to false so non-matching models and 3-arg callers see all Muse fields strictly OFF.
+MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bool m3_broad_opt,
+                                      bool is_muse_glimmer = false) noexcept;
+
+/// Resolve tier defaults for a given hardware topology and autotune state (pure 0-env default: m3_broad_opt = false, is_muse_glimmer = false).
 MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) noexcept;
 
 /// Resolve tier defaults dynamically for the active hw_topo(), metal_autotune_enabled(), and metal_m3_broad_opt_enabled().

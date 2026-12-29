@@ -1164,6 +1164,77 @@ bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_i
     return false;
 }
 
+void* DenseTc::prepare_q8_requant_act(int n, int n_in, int gsize, void* stream) noexcept {
+    if (!sm80_ || !enabled() || !q8_requant_enabled() || !prefill_q8::q8_tc_enabled()) return nullptr;
+    if (gsize != 32 && gsize != 128 && gsize != 256) return nullptr;
+    if (gsize > 32 && (n < 128 || !prefill_q8::gemm_grp_supported(gsize))) return nullptr;
+    if (n < q8_requant_min_rows() || n_in < 256 || (n_in % 256) != 0 || (n_in % gsize) != 0) return nullptr;
+    const size_t need_act = prefill_q8::act_bytes_grp(n, n_in, gsize);
+    if (need_act == 0 || !ensure_q8_act(need_act, stream)) return nullptr;
+    if ((reinterpret_cast<uintptr_t>(q8_act_) & 15u) != 0u) return nullptr;
+    const size_t min_w = static_cast<size_t>(128) * static_cast<size_t>(n_in);
+    const size_t min_sc = prefill_q8::scale_plane_bytes_grp(128, n_in, gsize);
+    if (!can_alloc_q8_req(min_w, min_sc)) return nullptr;
+    ++q8_act_epoch_;
+    return q8_act_;
+}
+
+bool DenseTc::mul_q8_requant_prepared_act(int ggml_type, const void* w, float scale, int n_in, int n_out,
+                                          float* y, int n, int gsize, void* stream) {
+    if (!sm80_ || !enabled() || !is_q8_requant_type(ggml_type)) return false;
+    if (!w || !y || !q8_act_ || n < q8_requant_min_rows() || n_in < 256 || (n_in % 256) != 0 || n_out < 32) {
+        return false;
+    }
+    if (gsize != 32 && gsize != 128 && gsize != 256) return false;
+    if (gsize > 32 && (n < 128 || (n_in % gsize) != 0 || !prefill_q8::gemm_grp_supported(gsize))) return false;
+    if (q8_act_bytes_ < prefill_q8::act_bytes_grp(n, n_in, gsize)) return false;
+    return mul_q8_requant_prepared(ggml_type, w, scale, n_in, n_out, y, n, gsize, stream);
+}
+
+bool DenseTc::mul_pair_q8_requant_prepared_act(int type1, const void* w1, float scale1, int n_out1,
+                                               int type2, const void* w2, float scale2, int n_out2,
+                                               int n_in, float* y1, float* y2, int n, int gsize, void* stream) {
+    if (!sm80_ || !enabled() || !is_q8_requant_type(type1) || !is_q8_requant_type(type2)) return false;
+    if (!w1 || !w2 || !y1 || !y2 || !q8_act_) return false;
+    if (n < q8_requant_min_rows() || n_in < 256 || (n_in % 256) != 0 || n_out1 < 32 || n_out2 < 32) return false;
+    if (gsize != 32 && gsize != 128 && gsize != 256) return false;
+    if (gsize > 32 && (n < 128 || (n_in % gsize) != 0 || !prefill_q8::gemm_grp_supported(gsize))) return false;
+    if (q8_act_bytes_ < prefill_q8::act_bytes_grp(n, n_in, gsize)) return false;
+
+    const size_t w1_bytes = static_cast<size_t>(n_out1) * static_cast<size_t>(n_in);
+    const size_t w2_bytes = static_cast<size_t>(n_out2) * static_cast<size_t>(n_in);
+    const size_t pair_cap = (gsize > 32) ? dynamic_q8_req_cap(w1_bytes + w2_bytes) : w_cap_bytes_;
+    if (w1_bytes + w2_bytes <= pair_cap) {
+        const size_t w2_off = (w1_bytes + 15u) & ~size_t(15u);
+        const size_t total_w = w2_off + w2_bytes;
+        const size_t sc1_bytes = prefill_q8::scale_plane_bytes_grp(n_out1, n_in, gsize);
+        const size_t sc2_off = (sc1_bytes + 15u) & ~size_t(15u);
+        const size_t total_sc = sc2_off + prefill_q8::scale_plane_bytes_grp(n_out2, n_in, gsize);
+        if (ensure_q8_req(total_w, total_sc, stream)) {
+            int8_t* w2_codes = q8_req_w_ + w2_off;
+            uint16_t* w2_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(q8_req_sc_) + sc2_off);
+            dense_q8_requant::dequant_to_q8_planes_grp(type1, w1, 0, n_out1, n_in, gsize, q8_req_w_, q8_req_sc_, stream);
+            dense_q8_requant::dequant_to_q8_planes_grp(type2, w2, 0, n_out2, n_in, gsize, w2_codes, w2_sc, stream);
+            const prefill_q8::Segment segs[2] = {
+                {q8_req_w_, n_out1, q8_req_sc_, y1, n_out1, scale1},
+                {w2_codes, n_out2, w2_sc, y2, n_out2, scale2},
+            };
+            if (gsize == 32) {
+                return prefill_q8::gemm_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+            }
+            return prefill_q8::gemm_grp_segmented(segs, 2, n_in, q8_act_, n, gsize, prefill_q8::Epilogue::Store, stream);
+        }
+    }
+
+    const int min_rows = std::max(std::min(n_out1, 128), std::min(n_out2, 128));
+    if (!can_alloc_q8_req(static_cast<size_t>(min_rows) * static_cast<size_t>(n_in),
+                          prefill_q8::scale_plane_bytes_grp(min_rows, n_in, gsize))) {
+        return false;
+    }
+    if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, gsize, stream)) return false;
+    return mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, gsize, stream);
+}
+
 bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
                   const float* x, float* y, int n, void* stream) {
     if (!supported(ggml_type, n_in, n_out, n) || !w || !x || !y) return false;

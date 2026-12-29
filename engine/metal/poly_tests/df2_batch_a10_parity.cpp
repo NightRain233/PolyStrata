@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,9 +52,14 @@ struct ResetOverrides {
         p::metal_df2_batch_m32_nosk_set_override(-1);
         p::metal_df2_attn_1pass_set_override(-1);
         p::metal_df2_ring_cow_set_override(-1);
+        p::metal_df2_b16_adapt_set_override(-1);
+        p::metal_df2_batch_b_eff_set_override(-1);
         p::metal_df2_large_m_set_override(-1);
         p::metal_df2_large_m_tile_set_override(0);
         md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::df2_q4_occ_route_set_override(-1);
         p::metal_df2_large_m_sk_set_override(-1);
         md::df2_topk_vec4_set_override(-1);
         md::set_hw_topo_override_for_test(nullptr);
@@ -163,6 +169,35 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(!p::metal_df2_ring_cow_enabled(), "DF2_RING_COW autotune=0 must roll back to OFF");
         md::set_metal_autotune_override_for_test(-1);
     }
+    {
+        const bool expect_b16 = is_a10_m4 && td.df2_b16_adapt;
+        expect(md::df2_b16_adapt_flag_on() == td.df2_b16_adapt,
+               "df2_b16_adapt flag default must match tier default");
+        expect(p::metal_df2_b16_adapt_enabled() == expect_b16,
+               "df2_b16_adapt default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_b16_adapt_flag_on(), "df2_b16_adapt flag autotune=0 must roll back to OFF");
+        expect(!p::metal_df2_b16_adapt_enabled(), "df2_b16_adapt autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+    {
+        const bool expect_beff = p::metal_df2_b16_adapt_enabled() && td.df2_batch_b_eff;
+        expect(md::df2_batch_b_eff_flag_on() == td.df2_batch_b_eff,
+               "df2_batch_b_eff flag default must match tier default");
+        expect(p::metal_df2_batch_b_eff_enabled() == expect_beff,
+               "df2_batch_b_eff default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_batch_b_eff_flag_on(), "df2_batch_b_eff flag autotune=0 must roll back to OFF");
+        expect(!p::metal_df2_batch_b_eff_enabled(), "df2_batch_b_eff autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+    {
+        expect(md::df2_q4_occ_route_mode() == td.df2_q4_occ_route,
+               "df2_q4_occ_route default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(md::df2_q4_occ_route_mode() == 0, "df2_q4_occ_route autotune=0 must roll back to 0");
+        md::set_metal_autotune_override_for_test(-1);
+    }
     if (md::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK") < 0) {
         const bool expect_sk = p::metal_df2_large_m_enabled() && td.df2_large_m_sk;
         expect(md::df2_large_m_sk_flag_on() == td.df2_large_m_sk,
@@ -214,6 +249,77 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);
     }
+    // Ultra-only MuseGlimmer Wave 3 DF2 tier-matrix & rollback checks
+    {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g   = make_topo(true,  17, 64, 256);
+        const auto pro_64g      = make_topo(true,  17, 20,  64);
+        const auto max_36c_128g = make_topo(true,  17, 36, 128);
+        const auto m5_16g       = make_topo(true,  17,  8,  16);
+        const auto m4_16g       = make_topo(false, 16, 10,  16);
+        const auto m3_36g       = make_topo(false, 15, 18,  36);
+        const auto a11_256g     = make_topo(true,  18, 64, 256);
+
+        // Ultra + Muse + autotune=1 -> ON
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_muse_glimmer_override_for_test(1);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        expect(md::df2_b16_adapt_flag_on(), "Ultra+Muse autotune=1 must enable df2_b16_adapt");
+        expect(md::df2_batch_b_eff_flag_on(), "Ultra+Muse autotune=1 must enable df2_batch_b_eff");
+        expect(md::df2_q4_occ_route_mode() == 2, "Ultra+Muse autotune=1 must set df2_q4_occ_route=2");
+
+        // Explicit overrides = 0 roll back even on Ultra+Muse
+        p::metal_df2_b16_adapt_set_override(0);
+        p::metal_df2_batch_b_eff_set_override(0);
+        md::df2_q4_occ_route_set_override(0);
+        expect(!md::df2_b16_adapt_flag_on(), "Ultra+Muse override=0 must disable df2_b16_adapt");
+        expect(!md::df2_batch_b_eff_flag_on(), "Ultra+Muse override=0 must disable df2_batch_b_eff");
+        expect(md::df2_q4_occ_route_mode() == 0, "Ultra+Muse override=0 must set df2_q4_occ_route=0");
+        p::metal_df2_b16_adapt_set_override(-1);
+        p::metal_df2_batch_b_eff_set_override(-1);
+        md::df2_q4_occ_route_set_override(-1);
+
+        // autotune=0 -> ALL OFF
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_b16_adapt_flag_on(), "Ultra+Muse autotune=0 must disable df2_b16_adapt");
+        expect(!md::df2_batch_b_eff_flag_on(), "Ultra+Muse autotune=0 must disable df2_batch_b_eff");
+        expect(md::df2_q4_occ_route_mode() == 0, "Ultra+Muse autotune=0 must disable df2_q4_occ_route");
+
+        // FORCE_M3=1 -> ALL OFF
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!md::df2_b16_adapt_flag_on(), "Ultra+Muse FORCE_M3=1 must disable df2_b16_adapt");
+        expect(!md::df2_batch_b_eff_flag_on(), "Ultra+Muse FORCE_M3=1 must disable df2_batch_b_eff");
+        expect(md::df2_q4_occ_route_mode() == 0, "Ultra+Muse FORCE_M3=1 must disable df2_q4_occ_route");
+        md::set_metal_force_m3_override_for_test(0);
+
+        // Ultra non-Muse -> ALL OFF
+        md::set_metal_muse_glimmer_override_for_test(0);
+        expect(!md::df2_b16_adapt_flag_on(), "Ultra non-Muse must keep df2_b16_adapt OFF");
+        expect(!md::df2_batch_b_eff_flag_on(), "Ultra non-Muse must keep df2_batch_b_eff OFF");
+        expect(md::df2_q4_occ_route_mode() == 0, "Ultra non-Muse must keep df2_q4_occ_route=0");
+
+        // Non-Ultra tiers + Muse -> ALL OFF
+        md::set_metal_muse_glimmer_override_for_test(1);
+        for (const auto& t : {pro_64g, max_36c_128g, m5_16g, m4_16g, m3_36g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::df2_b16_adapt_flag_on(), "non-Ultra+Muse must keep df2_b16_adapt OFF");
+            expect(!md::df2_batch_b_eff_flag_on(), "non-Ultra+Muse must keep df2_batch_b_eff OFF");
+            expect(md::df2_q4_occ_route_mode() == 0, "non-Ultra+Muse must keep df2_q4_occ_route=0");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+    }
     md::df2_topk_vec4_set_override(1);
     expect(md::df2_topk_vec4_enabled(), "DF2_TOPK_VEC4 override=1 must enable");
     md::df2_topk_vec4_set_override(2);
@@ -222,7 +328,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     expect(!md::df2_topk_vec4_enabled(), "DF2_TOPK_VEC4 override=0 must disable");
     md::df2_topk_vec4_set_override(-1);
 
-    // Adaptive chunk selection boundaries
+    // Adaptive chunk selection boundaries (B=8 unchanged + B=16 occupancy-scaled by GPU core count)
     expect(p::metal_df2_attn_adapt_chunks(1) == 33, "adapt_chunks(1) == 33");
     expect(p::metal_df2_attn_adapt_chunks(11) == 33, "adapt_chunks(11) == 33");
     expect(p::metal_df2_attn_adapt_chunks(12) == 4, "adapt_chunks(12) == 4");
@@ -231,11 +337,56 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     expect(p::metal_df2_attn_adapt_chunks(32) == 1, "adapt_chunks(32) == 1");
     expect(p::metal_df2_attn_adapt_chunks(64) == 1, "adapt_chunks(64) == 1");
 
+    expect(p::metal_df2_attn_adapt_chunks_for_blk(4, 2, 8) == 33, "adapt_chunks_for_blk(4,2,8) == 33");
+    expect(p::metal_df2_attn_adapt_chunks_for_blk(12, 2, 8) == 4, "adapt_chunks_for_blk(12,2,8) == 4");
+    expect(p::metal_df2_attn_adapt_chunks_for_blk(32, 2, 8) == 1, "adapt_chunks_for_blk(32,2,8) == 1");
+    expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 8) == 33, "adapt_chunks_for_blk(8,8,8,b16=false) == 33");
+    expect(p::metal_df2_attn_adapt_chunks_for_blk(12, 8, 8) == 4, "adapt_chunks_for_blk(12,8,8,b16=false) == 4");
+    expect(p::metal_df2_attn_adapt_chunks_for_blk(32, 8, 8) == 1, "adapt_chunks_for_blk(32,8,8,b16=false) == 1");
+    {
+        struct ScopedTopoReset {
+            ~ScopedTopoReset() { md::set_hw_topo_override_for_test(nullptr); }
+        } topo_guard;
+
+        md::MetalHwTopo fake_pro = md::hw_topo();
+        fake_pro.is_apple10 = true;
+        fake_pro.gpu_gen = 17;
+        fake_pro.gpu_cores = 20;
+        fake_pro.host_ram_bytes = uint64_t(64) << 30;
+        md::set_hw_topo_override_for_test(&fake_pro);
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(4, 8, 16, true) == 1, "Pro 20c B=16 C=4 -> 1");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 16, true) == 1, "Pro 20c B=16 C=8 -> 1");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(16, 8, 16, true) == 1, "Pro 20c B=16 C=16 -> 1");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(2, 8, 16, true) == 4, "Pro 20c B=16 C=2 -> 4");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(1, 8, 16, true) == 8, "Pro 20c B=16 C=1 -> 8");
+
+        md::MetalHwTopo fake_ultra = fake_pro;
+        fake_ultra.gpu_cores = 64;
+        fake_ultra.host_ram_bytes = uint64_t(256) << 30;
+        md::set_hw_topo_override_for_test(&fake_ultra);
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(4, 8, 16, true) == 4, "Ultra 64c B=16 C=4 -> 4");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 16, true) == 2, "Ultra 64c B=16 C=8 -> 2");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(16, 8, 16, true) == 1, "Ultra 64c B=16 C=16 -> 1");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(2, 8, 16, true) == 8, "Ultra 64c B=16 C=2 -> 8");
+        // Smooth monotonic occupancy across B_eff in {4, 6, 7, 8, 9, 16} when b16_family=true (no n_kv jump at B=8)
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(4, 8, 4, true) == 8, "Ultra 64c B=4 C=4 -> 8");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 4, true) == 4, "Ultra 64c B=4 C=8 -> 4");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(4, 8, 6, true) == 8, "Ultra 64c B=6 C=4 -> 8");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 6, true) == 4, "Ultra 64c B=6 C=8 -> 4");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 7, true) == 4, "Ultra 64c B=7 C=8 -> 4");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 8, true) == 4, "Ultra 64c B=8 b16_family=true C=8 -> 4");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 8, 9, true) == 2, "Ultra 64c B=9 b16_family=true C=8 -> 2");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(8, 2, 8, true) == 8, "Ultra 64c B=8 n_kv=2 b16_family=true C=8 -> 8");
+        expect(p::metal_df2_attn_adapt_chunks_for_blk(24, 8, 6, true) == 1, "Ultra 64c B=6 C=24 -> 1");
+    }
+
     // optimize()==false must keep all disabled even with overrides
     p::metal_df2_batch_a10_mpp_set_override(1);
     p::metal_df2_batch_m32_nosk_set_override(1);
     p::metal_df2_attn_1pass_set_override(1);
     p::metal_df2_ring_cow_set_override(1);
+    p::metal_df2_b16_adapt_set_override(1);
+    p::metal_df2_batch_b_eff_set_override(1);
     p::metal_df2_large_m_set_override(1);
     p::metal_df2_large_m_sk_set_override(1);
     g::metal::set_optimize(false);
@@ -243,11 +394,15 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     expect(!p::metal_df2_batch_m32_nosk_enabled(), "optimize=false must disable m32_nosk");
     expect(!p::metal_df2_attn_1pass_enabled(), "optimize=false must disable DF2_ATTN_1PASS");
     expect(!p::metal_df2_ring_cow_enabled(), "optimize=false must disable DF2_RING_COW");
+    expect(!p::metal_df2_b16_adapt_enabled(), "optimize=false must disable df2_b16_adapt");
+    expect(!p::metal_df2_batch_b_eff_enabled(), "optimize=false must disable df2_batch_b_eff");
     expect(!p::metal_df2_large_m_enabled(), "optimize=false must disable DF2_LARGE_M");
     expect(!p::metal_df2_large_m_sk_enabled(), "optimize=false must disable DF2_LARGE_M_SK");
     g::metal::set_optimize(true);
     p::metal_df2_attn_1pass_set_override(-1);
     p::metal_df2_ring_cow_set_override(-1);
+    p::metal_df2_b16_adapt_set_override(-1);
+    p::metal_df2_batch_b_eff_set_override(-1);
     p::metal_df2_large_m_set_override(-1);
     p::metal_df2_large_m_sk_set_override(-1);
 
@@ -259,11 +414,17 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         md::set_hw_topo_override_for_test(&fake_a9);
         p::metal_df2_attn_1pass_set_override(1);
         p::metal_df2_ring_cow_set_override(1);
+        p::metal_df2_b16_adapt_set_override(1);
+        p::metal_df2_batch_b_eff_set_override(1);
         expect(!p::metal_df2_attn_1pass_enabled(), "Apple9 must fail closed on DF2_ATTN_1PASS=1");
         expect(!p::metal_df2_ring_cow_enabled(), "Apple9 must fail closed on DF2_RING_COW=1");
+        expect(!p::metal_df2_b16_adapt_enabled(), "Apple9 must fail closed on df2_b16_adapt=1");
+        expect(!p::metal_df2_batch_b_eff_enabled(), "Apple9 must fail closed on df2_batch_b_eff=1");
         md::set_hw_topo_override_for_test(nullptr);
         p::metal_df2_attn_1pass_set_override(-1);
         p::metal_df2_ring_cow_set_override(-1);
+        p::metal_df2_b16_adapt_set_override(-1);
+        p::metal_df2_batch_b_eff_set_override(-1);
     }
 
     // RAM-tier gate check: < 96 GiB Apple10 and Apple9 must fail closed on DF2_LARGE_M even with override=1
@@ -335,7 +496,8 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     check_reject([](auto& a) { a.n_reqs = 64; a.kring[63] = nullptr; }, "n_reqs=64 null kring[63] must fail");
     check_reject([](auto& a) { a.n_reqs = 64; a.vring[63] = nullptr; }, "n_reqs=64 null vring[63] must fail");
     check_reject([](auto& a) { a.n_blk = 4; }, "n_blk=4 must fail");
-    check_reject([](auto& a) { a.n_blk = 16; }, "n_blk=16 must fail");
+    check_reject([](auto& a) { a.n_blk = 12; }, "n_blk=12 must fail");
+    check_reject([](auto& a) { a.n_blk = 24; }, "n_blk=24 must fail");
     check_reject([](auto& a) { a.n_kv = 0; }, "n_kv=0 must fail");
     check_reject([](auto& a) { a.n_heads = 1; a.n_kv = 2; }, "n_heads < n_kv must fail");
     check_reject([](auto& a) { a.n_heads = 10; a.n_kv = 4; }, "n_heads % n_kv != 0 must fail");
@@ -397,16 +559,19 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
 
     p::metal_df2_attn_1pass_set_override(0);
     p::metal_df2_ring_cow_set_override(0);
+    p::metal_df2_b16_adapt_set_override(0);
     expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, false, s), "adapt disabled must reject non-CoW");
     expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, true, s), "adapt disabled must reject CoW");
 
     p::metal_df2_attn_1pass_set_override(0);
     p::metal_df2_ring_cow_set_override(1);
+    p::metal_df2_b16_adapt_set_override(0);
     expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, false, s), "COW=1 1PASS=0 must reject non-CoW");
     expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, true, s), "COW=1 1PASS=0 must reject n_chunks=4");
 
     p::metal_df2_attn_1pass_set_override(1);
     p::metal_df2_ring_cow_set_override(1);
+    p::metal_df2_b16_adapt_set_override(0);
     auto check_adapt_reject = [&](auto mutator, bool use_cow, const char* msg) {
         p::Df2BatchAttnAdaptArgs a = abase;
         mutator(a);
@@ -417,7 +582,21 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     check_adapt_reject([](auto& a) { a.n_reqs = 0; }, false, "adapt n_reqs=0 must fail");
     check_adapt_reject([](auto& a) { a.n_reqs = 65; }, false, "adapt n_reqs=65 must fail");
     check_adapt_reject([](auto& a) { a.n_blk = 1; }, false, "adapt n_blk<2 must fail");
-    check_adapt_reject([](auto& a) { a.n_blk = 9; }, false, "adapt n_blk>8 must fail");
+    check_adapt_reject([](auto& a) { a.n_blk = 9; }, false, "adapt n_blk>8 must fail when B16_ADAPT=0");
+    check_adapt_reject([](auto& a) { a.n_blk = 12; }, false, "adapt n_blk=12 must fail when B16_ADAPT=0");
+    check_adapt_reject([](auto& a) { a.n_blk = 24; }, false, "adapt n_blk=24 must fail");
+    check_adapt_reject([](auto& a) { a.n_blk = 16; }, false, "adapt B=16 non-CoW must reject when B16_ADAPT=0");
+    check_adapt_reject([](auto& a) { a.n_blk = 16; }, true, "adapt B=16 CoW must reject when B16_ADAPT=0");
+    p::metal_df2_b16_adapt_set_override(1);
+    check_adapt_reject([](auto& a) { a.n_blk = 0; }, false, "adapt n_blk=0 must fail when B16_ADAPT=1");
+    check_adapt_reject([](auto& a) { a.n_blk = 1; }, false, "adapt n_blk=1 must fail when B16_ADAPT=1");
+    check_adapt_reject([](auto& a) { a.n_blk = 17; }, false, "adapt n_blk=17 must fail when B16_ADAPT=1");
+    check_adapt_reject([](auto& a) { a.n_blk = 24; }, false, "adapt n_blk=24 must fail when B16_ADAPT=1");
+    p::metal_df2_ring_cow_set_override(0);
+    check_adapt_reject([](auto& a) { a.n_blk = 16; }, true, "adapt B=16 CoW must reject when RING_COW=0");
+    check_adapt_reject([](auto& a) { a.n_blk = 6; }, true, "adapt B=6 CoW must reject when RING_COW=0");
+    p::metal_df2_ring_cow_set_override(1);
+    p::metal_df2_b16_adapt_set_override(-1);
     check_adapt_reject([](auto& a) { a.ao_out = nullptr; }, false, "adapt no outputs must fail");
     check_adapt_reject([](auto& a) { a.ao_out = nullptr; a.xq_out = a.part; a.xd_out = nullptr; }, false,
                        "adapt xq_out without xd_out must fail");
@@ -438,6 +617,8 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         p::metal_df2_batch_m32_nosk_set_override(1);
         p::metal_df2_attn_1pass_set_override(1);
         p::metal_df2_ring_cow_set_override(1);
+        p::metal_df2_b16_adapt_set_override(1);
+        p::metal_df2_batch_b_eff_set_override(1);
         p::metal_df2_large_m_set_override(1);
         p::metal_df2_large_m_sk_set_override(1);
         expect(!p::metal_df2_batch_attn_mpp_ready(), "non-Apple10/non-M4: ready() must remain false");
@@ -447,6 +628,8 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(!p::metal_df2_batch_attn_adapt_ready(), "non-Apple10/non-M4: adapt_ready() must remain false");
         expect(!p::metal_df2_attn_1pass_enabled(), "non-Apple10/non-M4: 1pass must remain false with override=1");
         expect(!p::metal_df2_ring_cow_enabled(), "non-Apple10/non-M4: ring_cow must remain false with override=1");
+        expect(!p::metal_df2_b16_adapt_enabled(), "non-Apple10/non-M4: b16_adapt must remain false with override=1");
+        expect(!p::metal_df2_batch_b_eff_enabled(), "non-Apple10/non-M4: batch_b_eff must remain false with override=1");
         expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, false, s), "non-Apple10/non-M4: adapt_try() must return false");
         expect(!p::metal_df2_large_m_ready(), "non-Apple10/non-M4: large_m_ready() must remain false");
         expect(!p::metal_df2_large_m_enabled(), "non-Apple10/non-M4: large_m_enabled() must remain false");
@@ -455,19 +638,49 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     } else {
         p::metal_df2_attn_1pass_set_override(0);
         p::metal_df2_ring_cow_set_override(0);
+        p::metal_df2_b16_adapt_set_override(0);
+        p::metal_df2_batch_b_eff_set_override(0);
         expect(!p::metal_df2_attn_1pass_enabled(), "Apple10 M4: 1pass override=0 must disable");
         expect(!p::metal_df2_ring_cow_enabled(), "Apple10 M4: ring_cow override=0 must disable");
+        expect(!p::metal_df2_b16_adapt_enabled(), "Apple10 M4: b16_adapt override=0 must disable");
+        expect(!p::metal_df2_batch_b_eff_enabled(), "Apple10 M4: batch_b_eff override=0 must disable");
         p::metal_df2_attn_1pass_set_override(1);
         p::metal_df2_ring_cow_set_override(1);
+        p::metal_df2_b16_adapt_set_override(1);
+        p::metal_df2_batch_b_eff_set_override(1);
         expect(p::metal_df2_batch_attn_adapt_ready(), "Apple10 M4: adapt_ready() must succeed");
         expect(p::metal_df2_attn_1pass_enabled(), "Apple10 M4: 1pass override=1 must enable");
         expect(p::metal_df2_ring_cow_enabled(), "Apple10 M4: ring_cow override=1 must enable");
+        expect(p::metal_df2_b16_adapt_enabled(), "Apple10 M4: b16_adapt override=1 must enable");
+        expect(p::metal_df2_batch_b_eff_enabled(), "Apple10 M4: batch_b_eff override=1 must enable");
+        // Dependency check: batch_b_eff requires b16_adapt even when batch_b_eff override=1
+        {
+            struct ScopedBeffDepReset {
+                ~ScopedBeffDepReset() {
+                    p::metal_df2_b16_adapt_set_override(-1);
+                    p::metal_df2_batch_b_eff_set_override(-1);
+                }
+            } beff_dep_guard;
+            p::metal_df2_b16_adapt_set_override(0);
+            p::metal_df2_batch_b_eff_set_override(1);
+            expect(!p::metal_df2_batch_b_eff_enabled(),
+                   "Apple10 M4: batch_b_eff must be false when b16_adapt override=0");
+            p::metal_df2_b16_adapt_set_override(1);
+            expect(p::metal_df2_batch_b_eff_enabled(),
+                   "Apple10 M4: batch_b_eff must be true when both b16_adapt and batch_b_eff overrides=1");
+        }
         p::metal_df2_attn_1pass_set_override(2);
         p::metal_df2_ring_cow_set_override(2);
+        p::metal_df2_b16_adapt_set_override(2);
+        p::metal_df2_batch_b_eff_set_override(2);
         expect(!p::metal_df2_attn_1pass_enabled(), "Apple10 M4: invalid override=2 must disable 1pass");
         expect(!p::metal_df2_ring_cow_enabled(), "Apple10 M4: invalid override=2 must disable ring_cow");
+        expect(!p::metal_df2_b16_adapt_enabled(), "Apple10 M4: invalid override=2 must disable b16_adapt");
+        expect(!p::metal_df2_batch_b_eff_enabled(), "Apple10 M4: invalid override=2 must disable batch_b_eff");
         p::metal_df2_attn_1pass_set_override(-1);
         p::metal_df2_ring_cow_set_override(-1);
+        p::metal_df2_b16_adapt_set_override(-1);
+        p::metal_df2_batch_b_eff_set_override(-1);
         if (md::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_1PASS") < 0) {
             expect(p::metal_df2_attn_1pass_enabled() == td.df2_attn_1pass,
                    "Apple10 M4: 1pass reset override=-1 must restore tier default");
@@ -4528,6 +4741,833 @@ int test_cow_slot_lifecycle(std::mt19937& rng) {
     return bad;
 }
 
+// ============================================================================
+// Test 9: block_size=16 Adaptive 1-Pass / N-Chunk + 2-Segment CoW Parity
+//   Geometry: n_blk=16, n_heads=32, n_kv=8, window=2048, ring=2048, is_causal=0
+// ============================================================================
+
+int test_attn_b16_adapt_and_cow_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    ResetOverrides guard;
+
+    constexpr int ring_slots = 2048;
+    constexpr int window = 2048;
+    constexpr int n_heads = 32;
+    constexpr int n_kv = 8;
+    constexpr int B = 16;
+    constexpr int is_causal = 0;
+    constexpr int gqa = n_heads / n_kv;
+    constexpr int q_tiles = gqa / 4;
+    constexpr int n_tiles = n_kv * q_tiles;
+    constexpr int HQ = n_heads * kHd;
+    constexpr size_t ring_elems = size_t(n_kv) * size_t(ring_slots) * size_t(kHd);
+    constexpr int max_reqs = 16;
+
+    auto calc_err = [](const float* got, const float* ref, size_t n,
+                       double& max_abs_out, double& cos_out, int& nonfin_out) {
+        double ma = 0.0, dot = 0.0, g2 = 0.0, r2 = 0.0;
+        int nf = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float gv = got[i];
+            const float rv = ref[i];
+            if (!std::isfinite(gv) || !std::isfinite(rv)) {
+                ++nf;
+                continue;
+            }
+            const double d = std::fabs(double(gv) - double(rv));
+            ma = std::max(ma, d);
+            dot += double(gv) * double(rv);
+            g2 += double(gv) * double(gv);
+            r2 += double(rv) * double(rv);
+        }
+        max_abs_out = ma;
+        cos_out = (g2 > 0.0 && r2 > 0.0) ? (dot / (std::sqrt(g2) * std::sqrt(r2)))
+                                         : ((g2 == 0.0 && r2 == 0.0) ? 1.0 : 0.0);
+        nonfin_out = nf;
+    };
+
+    // ---- Part A: Non-CoW (use_cow=false), C in {1, 4, 8, 16}, n_chunks in {1, 2, 4, 8} ----
+    double worst_ao = 0.0, worst_xh = 0.0, worst_q8 = 0.0;
+    double min_cos_ao = 1.0, min_cos_xh = 1.0;
+    int non_cow_cases = 0;
+    {
+        std::vector<std::unique_ptr<Buffer>> d_kr(max_reqs), d_vr(max_reqs), d_tg(max_reqs);
+        std::vector<int> s_all(max_reqs), ep_all(max_reqs);
+        const int s_pat[8] = {2048, 0, 17, 195, 1024, 2048, 3000, 4096};
+        for (int r = 0; r < max_reqs; ++r) {
+            auto h_kr = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+            auto h_vr = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+            s_all[size_t(r)] = s_pat[r % 8] + (r >= 8 ? r * 11 : 0);
+            ep_all[size_t(r)] = 30 + r;
+            std::vector<int64_t> h_tg(size_t(ring_slots), -1);
+            const int sv = s_all[size_t(r)];
+            const int fill_lo = std::max(0, sv - ring_slots);
+            for (int pos = fill_lo; pos < sv; ++pos) {
+                if ((pos % 29) == 13) continue;  // intentional stale slot
+                h_tg[size_t(pos % ring_slots)] = (int64_t(ep_all[size_t(r)]) << 32) | int64_t(pos);
+            }
+            d_kr[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+            d_vr[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+            d_tg[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+            d_kr[size_t(r)]->put(h_kr.data(), ring_elems * sizeof(uint16_t));
+            d_vr[size_t(r)]->put(h_vr.data(), ring_elems * sizeof(uint16_t));
+            d_tg[size_t(r)]->put(h_tg.data(), size_t(ring_slots) * sizeof(int64_t));
+        }
+
+        auto h_q = rand_f32(size_t(max_reqs * B) * size_t(HQ), rng, -0.35f, 0.35f);
+        auto h_kb = rand_f32(size_t(max_reqs * B) * size_t(n_kv * kHd), rng, -0.35f, 0.35f);
+        auto h_vb = rand_f32(size_t(max_reqs * B) * size_t(n_kv * kHd), rng, -0.35f, 0.35f);
+        Buffer d_q(h_q), d_kb(h_kb), d_vb(h_vb);
+
+        std::vector<int32_t> h_meta(size_t(max_reqs) * 4u, 0);
+        for (int r = 0; r < max_reqs; ++r) {
+            h_meta[size_t(r * 4 + 1)] = s_all[size_t(r)];
+            h_meta[size_t(r * 4 + 2)] = ep_all[size_t(r)];
+        }
+        Buffer d_meta(h_meta.size() * sizeof(int32_t));
+        d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+        const size_t part_per_req_33 = size_t(kMaxAttnChunks) * size_t(n_tiles) * 64u * 130u;
+        const size_t part_per_req_8 = size_t(8) * size_t(n_tiles) * 64u * 130u;
+        Buffer d_part_ref(size_t(max_reqs) * part_per_req_33 * sizeof(float));
+        Buffer d_part_got(size_t(max_reqs) * part_per_req_8 * sizeof(float));
+        const size_t ao_max = size_t(max_reqs * B) * size_t(HQ);
+        Buffer d_ao_ref(ao_max * sizeof(float)), d_ao_got(ao_max * sizeof(float));
+        Buffer d_xh_ref(ao_max * sizeof(uint16_t)), d_xh_got(ao_max * sizeof(uint16_t));
+        Buffer d_xq_ref(ao_max), d_xq_got(ao_max);
+        Buffer d_xd_ref((ao_max >> 5) * sizeof(float)), d_xd_got((ao_max >> 5) * sizeof(float));
+
+        const void* krings[max_reqs]{};
+        const void* vrings[max_reqs]{};
+        const int64_t* tags[max_reqs]{};
+        for (int r = 0; r < max_reqs; ++r) {
+            krings[r] = d_kr[size_t(r)]->ptr;
+            vrings[r] = d_vr[size_t(r)]->ptr;
+            tags[r] = static_cast<const int64_t*>(d_tg[size_t(r)]->ptr);
+        }
+
+        for (int n_reqs : {1, 4, 8, 16}) {
+            const size_t ao_n = size_t(n_reqs * B) * size_t(HQ);
+            // Baseline 33-chunk MPP reference
+            p::metal_df2_batch_a10_mpp_set_override(1);
+            p::metal_df2_b16_adapt_set_override(0);
+            if (!md::df2_test_attn_batch_f16(
+                    d_q.as(), krings, vrings, d_kb.as(), d_vb.as(),
+                    static_cast<const int32_t*>(d_meta.ptr), 4, 1, 2, size_t(n_reqs) * 16u, tags,
+                    d_part_ref.as(), d_ao_ref.as(), d_xq_ref.ptr, d_xd_ref.as(), d_xh_ref.ptr,
+                    n_reqs, ring_slots, window, n_heads, n_kv, B, is_causal, s)) {
+                std::printf("FAIL b16_adapt ref(C=%d)\n", n_reqs);
+                return 1;
+            }
+            ck(g::stream_synchronize(s));
+            auto ref_ao = d_ao_ref.read<float>(ao_n);
+            auto ref_xh_u16 = d_xh_ref.read<uint16_t>(ao_n);
+            auto ref_xq = d_xq_ref.read<int8_t>(ao_n);
+            auto ref_xd = d_xd_ref.read<float>(ao_n >> 5);
+            std::vector<float> ref_xh(ao_n), ref_q8(ao_n);
+            for (size_t i = 0; i < ao_n; ++i) {
+                ref_xh[i] = ggml_fp16_to_fp32(ref_xh_u16[i]);
+                ref_q8[i] = float(ref_xq[i]) * ref_xd[i >> 5];
+            }
+
+            for (int n_chunks : {1, 2, 4, 8}) {
+                ck(g::memset_device(d_ao_got.ptr, 0xFF, ao_n * sizeof(float)));
+                ck(g::memset_device(d_xh_got.ptr, 0xFF, ao_n * sizeof(uint16_t)));
+                ck(g::memset_device(d_xq_got.ptr, 0x7F, ao_n));
+                ck(g::memset_device(d_xd_got.ptr, 0xFF, (ao_n >> 5) * sizeof(float)));
+                if (n_chunks > 1) {
+                    ck(g::memset_device(d_part_got.ptr, 0xFF,
+                                        size_t(n_reqs) * size_t(n_chunks) * size_t(n_tiles) * 64u * 130u * sizeof(float)));
+                }
+
+                p::metal_df2_b16_adapt_set_override(1);
+                p::Df2BatchAttnAdaptArgs aa{};
+                aa.q = d_q.ptr; aa.kblk = d_kb.ptr; aa.vblk = d_vb.ptr; aa.meta = d_meta.ptr;
+                aa.part = (n_chunks == 1) ? nullptr : d_part_got.ptr;
+                aa.ao_out = d_ao_got.ptr;
+                aa.xq_out = d_xq_got.ptr;
+                aa.xd_out = d_xd_got.ptr;
+                aa.xh_out = d_xh_got.ptr;
+                for (int r = 0; r < n_reqs; ++r) {
+                    aa.kring[r] = krings[r]; aa.vring[r] = vrings[r]; aa.tag[r] = tags[r];
+                }
+                aa.ring_slots = ring_slots; aa.window = window; aa.n_heads = n_heads; aa.n_kv = n_kv;
+                aa.q_tiles = q_tiles; aa.n_blk = B; aa.is_causal = is_causal; aa.n_spec = 0;
+                aa.n_reqs = n_reqs; aa.meta_stride = 4; aa.s_off = 1; aa.ep_off = 2; aa.pfx_s_off = -1;
+                aa.n_chunks = n_chunks;
+                if (!p::metal_df2_batch_attn_adapt_try(aa, size_t(n_reqs) * 16u, false, s)) {
+                    std::printf("FAIL b16_adapt launch(C=%d,chunks=%d)\n", n_reqs, n_chunks);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+
+                auto got_ao = d_ao_got.read<float>(ao_n);
+                auto got_xh_u16 = d_xh_got.read<uint16_t>(ao_n);
+                auto got_xq = d_xq_got.read<int8_t>(ao_n);
+                auto got_xd = d_xd_got.read<float>(ao_n >> 5);
+                std::vector<float> got_xh(ao_n), got_q8(ao_n);
+                for (size_t i = 0; i < ao_n; ++i) {
+                    got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                    got_q8[i] = float(got_xq[i]) * got_xd[i >> 5];
+                }
+
+                double ma_ao = 0.0, cos_ao = 1.0; int nf_ao = 0;
+                double ma_xh = 0.0, cos_xh = 1.0; int nf_xh = 0;
+                double ma_xd = 0.0, cos_xd = 1.0; int nf_xd = 0;
+                double ma_q8 = 0.0, cos_q8 = 1.0; int nf_q8 = 0;
+                calc_err(got_ao.data(), ref_ao.data(), ao_n, ma_ao, cos_ao, nf_ao);
+                calc_err(got_xh.data(), ref_xh.data(), ao_n, ma_xh, cos_xh, nf_xh);
+                calc_err(got_xd.data(), ref_xd.data(), ao_n >> 5, ma_xd, cos_xd, nf_xd);
+                calc_err(got_q8.data(), ref_q8.data(), ao_n, ma_q8, cos_q8, nf_q8);
+                worst_ao = std::max(worst_ao, ma_ao);
+                worst_xh = std::max(worst_xh, ma_xh);
+                worst_q8 = std::max(worst_q8, ma_q8);
+                min_cos_ao = std::min(min_cos_ao, cos_ao);
+                min_cos_xh = std::min(min_cos_xh, cos_xh);
+                ++non_cow_cases;
+                if (nf_ao != 0 || nf_xh != 0 || nf_xd != 0 || nf_q8 != 0 ||
+                    ma_ao > 1e-4 || cos_ao < 0.999999 ||
+                    ma_xh > 1e-3 || cos_xh < 0.999999 ||
+                    ma_xd > 1e-4 || ma_q8 > 1e-2 || cos_q8 < 0.9999) {
+                    std::printf("FAIL b16_adapt(C=%d,chunks=%d): ao(nf=%d ma=%.3e cos=%.8f) "
+                                "xh(nf=%d ma=%.3e cos=%.8f) xd(nf=%d ma=%.3e) q8(nf=%d ma=%.3e cos=%.8f)\n",
+                                n_reqs, n_chunks, nf_ao, ma_ao, cos_ao,
+                                nf_xh, ma_xh, cos_xh, nf_xd, ma_xd, nf_q8, ma_q8, cos_q8);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    // ---- Part B: 2-segment CoW (use_cow=true), C in {4, 8}, n_chunks in {1, 4} ----
+    // Tests BOTH pure-CoW (all null private rings, s == pfx_s) AND mixed CoW (prefix + private suffix).
+    int cow_cases = 0;
+    {
+        constexpr int cow_max_reqs = 8;
+        constexpr int pfx_s_base = 2500;
+        constexpr int pfx_epoch = 17;
+
+        auto h_pfx_k = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+        auto h_pfx_v = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+        std::vector<int64_t> h_pfx_tag(size_t(ring_slots), -1);
+        for (int pos = pfx_s_base - ring_slots; pos < pfx_s_base; ++pos) {
+            h_pfx_tag[size_t(pos % ring_slots)] = (int64_t(pfx_epoch) << 32) | int64_t(pos);
+        }
+        Buffer d_pfx_k(ring_elems * sizeof(uint16_t)), d_pfx_v(ring_elems * sizeof(uint16_t));
+        Buffer d_pfx_tag(size_t(ring_slots) * sizeof(int64_t));
+        d_pfx_k.put(h_pfx_k.data(), ring_elems * sizeof(uint16_t));
+        d_pfx_v.put(h_pfx_v.data(), ring_elems * sizeof(uint16_t));
+        d_pfx_tag.put(h_pfx_tag.data(), size_t(ring_slots) * sizeof(int64_t));
+
+        auto h_q = rand_f32(size_t(cow_max_reqs * B) * size_t(HQ), rng, -0.35f, 0.35f);
+        auto h_kb = rand_f32(size_t(cow_max_reqs * B) * size_t(n_kv * kHd), rng, -0.35f, 0.35f);
+        auto h_vb = rand_f32(size_t(cow_max_reqs * B) * size_t(n_kv * kHd), rng, -0.35f, 0.35f);
+        Buffer d_q(h_q), d_kb(h_kb), d_vb(h_vb);
+
+        const size_t part_per_req_33 = size_t(kMaxAttnChunks) * size_t(n_tiles) * 64u * 130u;
+        const size_t part_per_req_4 = size_t(4) * size_t(n_tiles) * 64u * 130u;
+        const size_t ao_max = size_t(cow_max_reqs * B) * size_t(HQ);
+        Buffer d_part_ref(size_t(cow_max_reqs) * part_per_req_33 * sizeof(float));
+        Buffer d_part_cow(size_t(cow_max_reqs) * part_per_req_4 * sizeof(float));
+        Buffer d_ao_ref(ao_max * sizeof(float)), d_ao_cow(ao_max * sizeof(float));
+        Buffer d_xh_ref(ao_max * sizeof(uint16_t)), d_xh_cow(ao_max * sizeof(uint16_t));
+        Buffer d_xq_ref(ao_max), d_xq_cow(ao_max);
+        Buffer d_xd_ref((ao_max >> 5) * sizeof(float)), d_xd_cow((ao_max >> 5) * sizeof(float));
+
+        for (int cow_mode = 0; cow_mode < 2; ++cow_mode) {
+            const bool pure_cow = (cow_mode == 0);
+            std::vector<std::unique_ptr<Buffer>> d_priv_k(cow_max_reqs), d_priv_v(cow_max_reqs), d_priv_tag(cow_max_reqs);
+            std::vector<std::unique_ptr<Buffer>> d_flat_k(cow_max_reqs), d_flat_v(cow_max_reqs), d_flat_tag(cow_max_reqs);
+            std::vector<int> s_vec(cow_max_reqs), ep_vec(cow_max_reqs), pfx_s_vec(cow_max_reqs);
+            std::vector<bool> has_priv(cow_max_reqs, !pure_cow);
+            std::vector<bool> has_pfx(cow_max_reqs, true);
+
+            for (int r = 0; r < cow_max_reqs; ++r) {
+                ep_vec[size_t(r)] = 50 + cow_mode * 20 + r;
+                pfx_s_vec[size_t(r)] = pfx_s_base;
+                if (pure_cow) {
+                    s_vec[size_t(r)] = pfx_s_base;
+                    has_priv[size_t(r)] = false;
+                } else {
+                    if (r == 0) {
+                        // Pure CoW request inside mixed batch (null private ring!)
+                        s_vec[size_t(r)] = pfx_s_base;
+                        has_priv[size_t(r)] = false;
+                    } else if (r == cow_max_reqs - 1) {
+                        // Rewound pfx_s + divergent suffix
+                        pfx_s_vec[size_t(r)] = pfx_s_base - 120;
+                        s_vec[size_t(r)] = pfx_s_base - 40;
+                    } else {
+                        // Prefix [0, pfx_s) + private suffix [pfx_s, s)
+                        s_vec[size_t(r)] = pfx_s_base + r * 73;
+                    }
+                }
+
+                const int cur_s = s_vec[size_t(r)];
+                const int cur_pfx_s = pfx_s_vec[size_t(r)];
+                const int cur_ep = ep_vec[size_t(r)];
+
+                std::vector<uint16_t> priv_k(ring_elems, 0u), priv_v(ring_elems, 0u);
+                std::vector<int64_t> priv_tag(size_t(ring_slots), -1);
+                std::vector<uint16_t> flat_k(ring_elems, 0u), flat_v(ring_elems, 0u);
+                std::vector<int64_t> flat_tag(size_t(ring_slots), -1);
+
+                const int pfx_lo = std::max(0, pfx_s_base - ring_slots);
+                for (int pos = pfx_lo; pos < cur_pfx_s; ++pos) {
+                    const int sl = pos % ring_slots;
+                    flat_tag[size_t(sl)] = (int64_t(cur_ep) << 32) | int64_t(pos);
+                    for (int kvh = 0; kvh < n_kv; ++kvh) {
+                        const size_t off = (size_t(kvh) * size_t(ring_slots) + size_t(sl)) * size_t(kHd);
+                        std::memcpy(flat_k.data() + off, h_pfx_k.data() + off, size_t(kHd) * sizeof(uint16_t));
+                        std::memcpy(flat_v.data() + off, h_pfx_v.data() + off, size_t(kHd) * sizeof(uint16_t));
+                    }
+                }
+                if (has_priv[size_t(r)]) {
+                    const int suf_start = std::max(cur_pfx_s, cur_s - ring_slots);
+                    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+                    for (int pos = suf_start; pos < cur_s; ++pos) {
+                        const int sl = pos % ring_slots;
+                        const int64_t tg = (int64_t(cur_ep) << 32) | int64_t(pos);
+                        priv_tag[size_t(sl)] = tg;
+                        flat_tag[size_t(sl)] = tg;
+                        for (int kvh = 0; kvh < n_kv; ++kvh) {
+                            const size_t off = (size_t(kvh) * size_t(ring_slots) + size_t(sl)) * size_t(kHd);
+                            for (int d = 0; d < kHd; ++d) {
+                                const uint16_t kh = ggml_fp32_to_fp16(dist(rng));
+                                const uint16_t vh = ggml_fp32_to_fp16(dist(rng));
+                                priv_k[off + size_t(d)] = kh;
+                                priv_v[off + size_t(d)] = vh;
+                                flat_k[off + size_t(d)] = kh;
+                                flat_v[off + size_t(d)] = vh;
+                            }
+                        }
+                    }
+                    d_priv_k[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                    d_priv_v[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                    d_priv_tag[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+                    d_priv_k[size_t(r)]->put(priv_k.data(), ring_elems * sizeof(uint16_t));
+                    d_priv_v[size_t(r)]->put(priv_v.data(), ring_elems * sizeof(uint16_t));
+                    d_priv_tag[size_t(r)]->put(priv_tag.data(), size_t(ring_slots) * sizeof(int64_t));
+                }
+
+                d_flat_k[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                d_flat_v[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                d_flat_tag[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+                d_flat_k[size_t(r)]->put(flat_k.data(), ring_elems * sizeof(uint16_t));
+                d_flat_v[size_t(r)]->put(flat_v.data(), ring_elems * sizeof(uint16_t));
+                d_flat_tag[size_t(r)]->put(flat_tag.data(), size_t(ring_slots) * sizeof(int64_t));
+            }
+
+            std::vector<int32_t> h_meta(size_t(cow_max_reqs) * 4u, 0);
+            for (int r = 0; r < cow_max_reqs; ++r) {
+                h_meta[size_t(r * 4 + 1)] = s_vec[size_t(r)];
+                h_meta[size_t(r * 4 + 2)] = ep_vec[size_t(r)];
+                h_meta[size_t(r * 4 + 3)] = pfx_s_vec[size_t(r)];
+            }
+            Buffer d_meta(h_meta.size() * sizeof(int32_t));
+            d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+            const void* flat_kr[cow_max_reqs]{};
+            const void* flat_vr[cow_max_reqs]{};
+            const int64_t* flat_tg[cow_max_reqs]{};
+            for (int r = 0; r < cow_max_reqs; ++r) {
+                flat_kr[r] = d_flat_k[size_t(r)]->ptr;
+                flat_vr[r] = d_flat_v[size_t(r)]->ptr;
+                flat_tg[r] = static_cast<const int64_t*>(d_flat_tag[size_t(r)]->ptr);
+            }
+
+            for (int n_reqs : {4, 8}) {
+                const size_t ao_n = size_t(n_reqs * B) * size_t(HQ);
+                p::metal_df2_batch_a10_mpp_set_override(1);
+                p::metal_df2_b16_adapt_set_override(0);
+                p::metal_df2_ring_cow_set_override(0);
+                if (!md::df2_test_attn_batch_f16(
+                        d_q.as(), flat_kr, flat_vr, d_kb.as(), d_vb.as(),
+                        static_cast<const int32_t*>(d_meta.ptr), 4, 1, 2, size_t(n_reqs) * 16u, flat_tg,
+                        d_part_ref.as(), d_ao_ref.as(), d_xq_ref.ptr, d_xd_ref.as(), d_xh_ref.ptr,
+                        n_reqs, ring_slots, window, n_heads, n_kv, B, is_causal, s)) {
+                    std::printf("FAIL b16_cow ref(mode=%d,C=%d)\n", cow_mode, n_reqs);
+                    return 1;
+                }
+                ck(g::stream_synchronize(s));
+                auto ref_ao = d_ao_ref.read<float>(ao_n);
+                auto ref_xh_u16 = d_xh_ref.read<uint16_t>(ao_n);
+                auto ref_xq = d_xq_ref.read<int8_t>(ao_n);
+                auto ref_xd = d_xd_ref.read<float>(ao_n >> 5);
+                std::vector<float> ref_xh(ao_n), ref_q8(ao_n);
+                for (size_t i = 0; i < ao_n; ++i) {
+                    ref_xh[i] = ggml_fp16_to_fp32(ref_xh_u16[i]);
+                    ref_q8[i] = float(ref_xq[i]) * ref_xd[i >> 5];
+                }
+
+                for (int n_chunks : {1, 4}) {
+                    ck(g::memset_device(d_ao_cow.ptr, 0xFF, ao_n * sizeof(float)));
+                    ck(g::memset_device(d_xh_cow.ptr, 0xFF, ao_n * sizeof(uint16_t)));
+                    ck(g::memset_device(d_xq_cow.ptr, 0x7F, ao_n));
+                    ck(g::memset_device(d_xd_cow.ptr, 0xFF, (ao_n >> 5) * sizeof(float)));
+                    if (n_chunks > 1) {
+                        ck(g::memset_device(d_part_cow.ptr, 0xFF,
+                                            size_t(n_reqs) * size_t(n_chunks) * size_t(n_tiles) * 64u * 130u * sizeof(float)));
+                    }
+
+                    p::metal_df2_b16_adapt_set_override(1);
+                    p::metal_df2_ring_cow_set_override(1);
+                    p::Df2BatchAttnAdaptArgs ca{};
+                    ca.q = d_q.ptr; ca.kblk = d_kb.ptr; ca.vblk = d_vb.ptr; ca.meta = d_meta.ptr;
+                    ca.part = (n_chunks == 1) ? nullptr : d_part_cow.ptr;
+                    ca.ao_out = d_ao_cow.ptr;
+                    ca.xq_out = d_xq_cow.ptr;
+                    ca.xd_out = d_xd_cow.ptr;
+                    ca.xh_out = d_xh_cow.ptr;
+                    for (int r = 0; r < n_reqs; ++r) {
+                        if (has_priv[size_t(r)]) {
+                            ca.kring[r] = d_priv_k[size_t(r)]->ptr;
+                            ca.vring[r] = d_priv_v[size_t(r)]->ptr;
+                            ca.tag[r] = d_priv_tag[size_t(r)]->ptr;
+                        }
+                        if (has_pfx[size_t(r)]) {
+                            ca.pfx_kring[r] = d_pfx_k.ptr;
+                            ca.pfx_vring[r] = d_pfx_v.ptr;
+                            ca.pfx_tag[r] = d_pfx_tag.ptr;
+                            ca.pfx_s[r] = 999999;  // verify dynamic meta pfx_s_off=3 wins
+                            ca.pfx_epoch[r] = pfx_epoch;
+                        }
+                    }
+                    ca.ring_slots = ring_slots; ca.window = window; ca.n_heads = n_heads; ca.n_kv = n_kv;
+                    ca.q_tiles = q_tiles; ca.n_blk = B; ca.is_causal = is_causal; ca.n_spec = 0;
+                    ca.n_reqs = n_reqs; ca.meta_stride = 4; ca.s_off = 1; ca.ep_off = 2; ca.pfx_s_off = 3;
+                    ca.n_chunks = n_chunks;
+                    if (!p::metal_df2_batch_attn_adapt_try(ca, size_t(n_reqs) * 16u, true, s)) {
+                        std::printf("FAIL b16_cow launch(mode=%d,C=%d,chunks=%d)\n", cow_mode, n_reqs, n_chunks);
+                        ++bad;
+                        continue;
+                    }
+                    ck(g::stream_synchronize(s));
+
+                    auto got_ao = d_ao_cow.read<float>(ao_n);
+                    auto got_xh_u16 = d_xh_cow.read<uint16_t>(ao_n);
+                    auto got_xq = d_xq_cow.read<int8_t>(ao_n);
+                    auto got_xd = d_xd_cow.read<float>(ao_n >> 5);
+                    std::vector<float> got_xh(ao_n), got_q8(ao_n);
+                    for (size_t i = 0; i < ao_n; ++i) {
+                        got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                        got_q8[i] = float(got_xq[i]) * got_xd[i >> 5];
+                    }
+
+                    double ma_ao = 0.0, cos_ao = 1.0; int nf_ao = 0;
+                    double ma_xh = 0.0, cos_xh = 1.0; int nf_xh = 0;
+                    double ma_xd = 0.0, cos_xd = 1.0; int nf_xd = 0;
+                    double ma_q8 = 0.0, cos_q8 = 1.0; int nf_q8 = 0;
+                    calc_err(got_ao.data(), ref_ao.data(), ao_n, ma_ao, cos_ao, nf_ao);
+                    calc_err(got_xh.data(), ref_xh.data(), ao_n, ma_xh, cos_xh, nf_xh);
+                    calc_err(got_xd.data(), ref_xd.data(), ao_n >> 5, ma_xd, cos_xd, nf_xd);
+                    calc_err(got_q8.data(), ref_q8.data(), ao_n, ma_q8, cos_q8, nf_q8);
+                    worst_ao = std::max(worst_ao, ma_ao);
+                    worst_xh = std::max(worst_xh, ma_xh);
+                    worst_q8 = std::max(worst_q8, ma_q8);
+                    min_cos_ao = std::min(min_cos_ao, cos_ao);
+                    min_cos_xh = std::min(min_cos_xh, cos_xh);
+                    ++cow_cases;
+                    if (nf_ao != 0 || nf_xh != 0 || nf_xd != 0 || nf_q8 != 0 ||
+                        ma_ao > 1e-4 || cos_ao < 0.999999 ||
+                        ma_xh > 1e-3 || cos_xh < 0.999999 ||
+                        ma_xd > 1e-4 || ma_q8 > 1e-2 || cos_q8 < 0.9999) {
+                        std::printf("FAIL b16_cow(mode=%s,C=%d,chunks=%d): ao(nf=%d ma=%.3e cos=%.8f) "
+                                    "xh(nf=%d ma=%.3e cos=%.8f) xd(nf=%d ma=%.3e) q8(nf=%d ma=%.3e cos=%.8f)\n",
+                                    pure_cow ? "pure" : "mixed", n_reqs, n_chunks,
+                                    nf_ao, ma_ao, cos_ao, nf_xh, ma_xh, cos_xh,
+                                    nf_xd, ma_xd, nf_q8, ma_q8, cos_q8);
+                        ++bad;
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("test_attn_b16_adapt_and_cow_parity (%d non-CoW + %d CoW cases): %s "
+                "(worst_ao=%.3e cos_ao=%.8f worst_xh=%.3e cos_xh=%.8f worst_q8=%.3e)\n",
+                non_cow_cases, cow_cases, bad ? "FAIL" : "OK",
+                worst_ao, min_cos_ao, worst_xh, min_cos_xh, worst_q8);
+    return bad;
+}
+
+// ============================================================================
+// Test 12: Adaptive Truncated Block (n_blk in {4, 6}) DirectOut + N-Chunk + CoW
+//          Parity vs Exact CPU FP64 Reference + OOB Canary Check
+// ============================================================================
+
+int test_attn_b_eff_adapt_and_cow_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    ResetOverrides guard;
+
+    constexpr int ring_slots = 2048;
+    constexpr int window = 2048;
+    constexpr int n_heads = 32;
+    constexpr int n_kv = 8;
+    constexpr int is_causal = 0;
+    constexpr int gqa = n_heads / n_kv;
+    constexpr int q_tiles = gqa / 4;
+    constexpr int n_tiles = n_kv * q_tiles;
+    constexpr int HQ = n_heads * kHd;
+    constexpr size_t ring_elems = size_t(n_kv) * size_t(ring_slots) * size_t(kHd);
+    constexpr int max_reqs = 8;
+    constexpr size_t kCanaryAo = size_t(HQ);
+    constexpr size_t kCanaryXd = size_t(HQ >> 5);
+    constexpr size_t kCanaryPart = 1024u;
+    constexpr uint32_t kCanaryU32 = 0xA5A55A5Au;
+    constexpr uint16_t kCanaryU16 = 0xA55Au;
+    constexpr int8_t   kCanaryI8  = int8_t(0x5A);
+
+    auto calc_err = [](const float* got, const float* ref, size_t n,
+                       double& max_abs_out, double& cos_out, int& nonfin_out) {
+        double ma = 0.0, dot = 0.0, g2 = 0.0, r2 = 0.0;
+        int nf = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float gv = got[i];
+            const float rv = ref[i];
+            if (!std::isfinite(gv) || !std::isfinite(rv)) {
+                ++nf;
+                continue;
+            }
+            const double d = std::fabs(double(gv) - double(rv));
+            ma = std::max(ma, d);
+            dot += double(gv) * double(rv);
+            g2 += double(gv) * double(gv);
+            r2 += double(rv) * double(rv);
+        }
+        max_abs_out = ma;
+        cos_out = (g2 > 0.0 && r2 > 0.0) ? (dot / (std::sqrt(g2) * std::sqrt(r2)))
+                                         : ((g2 == 0.0 && r2 == 0.0) ? 1.0 : 0.0);
+        nonfin_out = nf;
+    };
+
+    double worst_ao = 0.0, worst_xh = 0.0, worst_q8 = 0.0;
+    double min_cos_ao = 1.0, min_cos_xh = 1.0, min_cos_q8 = 1.0;
+    int non_cow_cases = 0, cow_cases = 0;
+    const std::vector<float> empty_spec;
+
+    for (int B : {4, 6}) {
+        const size_t ao_max = size_t(max_reqs * B) * size_t(HQ);
+        const size_t xd_max = ao_max >> 5;
+        const size_t part_max = size_t(max_reqs) * 4u * size_t(n_tiles) * 32u * 130u;
+
+        auto h_q = rand_f32(ao_max, rng, -0.35f, 0.35f);
+        auto h_kb = rand_f32(size_t(max_reqs * B) * size_t(n_kv * kHd), rng, -0.35f, 0.35f);
+        auto h_vb = rand_f32(size_t(max_reqs * B) * size_t(n_kv * kHd), rng, -0.35f, 0.35f);
+        Buffer d_q(h_q), d_kb(h_kb), d_vb(h_vb);
+
+        Buffer d_ao((ao_max + kCanaryAo) * sizeof(float));
+        Buffer d_xh((ao_max + kCanaryAo) * sizeof(uint16_t));
+        Buffer d_xq(ao_max + kCanaryAo);
+        Buffer d_xd((xd_max + kCanaryXd) * sizeof(float));
+        Buffer d_part((part_max + kCanaryPart) * sizeof(float));
+
+        auto prepare_and_check = [&](const p::Df2BatchAttnAdaptArgs& base_a,
+                                     size_t meta_bytes, bool use_cow,
+                                     int n_reqs, int n_chunks,
+                                     const std::vector<float>& ref_ao,
+                                     const char* tag_lbl) {
+            const size_t ao_n = size_t(n_reqs * B) * size_t(HQ);
+            const size_t xd_n = ao_n >> 5;
+            const size_t part_n = (n_chunks > 1)
+                                      ? (size_t(n_reqs) * size_t(n_chunks) * size_t(n_tiles) * 32u * 130u)
+                                      : 0u;
+
+            // Poison active region with NaN/0x7F and stamp canary tails past [0, ao_n)
+            std::vector<uint32_t> init_ao(ao_n + kCanaryAo, 0xFFFFFFFFu);
+            std::fill(init_ao.begin() + static_cast<std::ptrdiff_t>(ao_n), init_ao.end(), kCanaryU32);
+            d_ao.put(init_ao.data(), init_ao.size() * sizeof(uint32_t));
+
+            std::vector<uint16_t> init_xh(ao_n + kCanaryAo, 0xFFFFu);
+            std::fill(init_xh.begin() + static_cast<std::ptrdiff_t>(ao_n), init_xh.end(), kCanaryU16);
+            d_xh.put(init_xh.data(), init_xh.size() * sizeof(uint16_t));
+
+            std::vector<int8_t> init_xq(ao_n + kCanaryAo, int8_t(0x7F));
+            std::fill(init_xq.begin() + static_cast<std::ptrdiff_t>(ao_n), init_xq.end(), kCanaryI8);
+            d_xq.put(init_xq.data(), init_xq.size());
+
+            std::vector<uint32_t> init_xd(xd_n + kCanaryXd, 0xFFFFFFFFu);
+            std::fill(init_xd.begin() + static_cast<std::ptrdiff_t>(xd_n), init_xd.end(), kCanaryU32);
+            d_xd.put(init_xd.data(), init_xd.size() * sizeof(uint32_t));
+
+            if (n_chunks > 1) {
+                std::vector<uint32_t> init_part(part_n + kCanaryPart, 0xFFFFFFFFu);
+                std::fill(init_part.begin() + static_cast<std::ptrdiff_t>(part_n), init_part.end(), kCanaryU32);
+                d_part.put(init_part.data(), init_part.size() * sizeof(uint32_t));
+            }
+
+            p::Df2BatchAttnAdaptArgs a = base_a;
+            a.n_reqs = n_reqs;
+            a.n_blk = B;
+            a.n_chunks = n_chunks;
+            a.part = (n_chunks > 1) ? d_part.ptr : nullptr;
+            a.ao_out = d_ao.ptr;
+            a.xh_out = d_xh.ptr;
+            a.xq_out = d_xq.ptr;
+            a.xd_out = d_xd.ptr;
+
+            p::metal_df2_b16_adapt_set_override(1);
+            p::metal_df2_ring_cow_set_override(use_cow ? 1 : 0);
+            if (!p::metal_df2_batch_attn_adapt_try(a, meta_bytes, use_cow, s)) {
+                std::printf("FAIL %s(B=%d,C=%d,chunks=%d): adapt_try returned false\n",
+                            tag_lbl, B, n_reqs, n_chunks);
+                ++bad;
+                return;
+            }
+            ck(g::stream_synchronize(s));
+
+            auto got_ao_u32 = d_ao.read<uint32_t>(ao_n + kCanaryAo);
+            auto got_xh_u16 = d_xh.read<uint16_t>(ao_n + kCanaryAo);
+            auto got_xq_i8  = d_xq.read<int8_t>(ao_n + kCanaryAo);
+            auto got_xd_u32 = d_xd.read<uint32_t>(xd_n + kCanaryXd);
+
+            int canary_bad = 0;
+            for (size_t i = ao_n; i < ao_n + kCanaryAo; ++i) {
+                if (got_ao_u32[i] != kCanaryU32) ++canary_bad;
+                if (got_xh_u16[i] != kCanaryU16) ++canary_bad;
+                if (got_xq_i8[i] != kCanaryI8) ++canary_bad;
+            }
+            for (size_t i = xd_n; i < xd_n + kCanaryXd; ++i) {
+                if (got_xd_u32[i] != kCanaryU32) ++canary_bad;
+            }
+            if (n_chunks > 1) {
+                auto got_part_u32 = d_part.read<uint32_t>(part_n + kCanaryPart);
+                for (size_t i = part_n; i < part_n + kCanaryPart; ++i) {
+                    if (got_part_u32[i] != kCanaryU32) ++canary_bad;
+                }
+            }
+
+            std::vector<float> got_ao(ao_n), got_xh(ao_n), got_q8(ao_n);
+            std::vector<float> got_xd(xd_n);
+            std::memcpy(got_ao.data(), got_ao_u32.data(), ao_n * sizeof(float));
+            std::memcpy(got_xd.data(), got_xd_u32.data(), xd_n * sizeof(float));
+            for (size_t i = 0; i < ao_n; ++i) {
+                got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                got_q8[i] = float(got_xq_i8[i]) * got_xd[i >> 5];
+            }
+
+            double ma_ao = 0.0, cos_ao = 1.0; int nf_ao = 0;
+            double ma_xh = 0.0, cos_xh = 1.0; int nf_xh = 0;
+            double ma_q8 = 0.0, cos_q8 = 1.0; int nf_q8 = 0;
+            calc_err(got_ao.data(), ref_ao.data(), ao_n, ma_ao, cos_ao, nf_ao);
+            calc_err(got_xh.data(), ref_ao.data(), ao_n, ma_xh, cos_xh, nf_xh);
+            calc_err(got_q8.data(), ref_ao.data(), ao_n, ma_q8, cos_q8, nf_q8);
+
+            worst_ao = std::max(worst_ao, ma_ao);
+            worst_xh = std::max(worst_xh, ma_xh);
+            worst_q8 = std::max(worst_q8, ma_q8);
+            min_cos_ao = std::min(min_cos_ao, cos_ao);
+            min_cos_xh = std::min(min_cos_xh, cos_xh);
+            min_cos_q8 = std::min(min_cos_q8, cos_q8);
+
+            if (use_cow) ++cow_cases;
+            else ++non_cow_cases;
+
+            if (canary_bad != 0 || nf_ao != 0 || nf_xh != 0 || nf_q8 != 0 ||
+                cos_ao < 0.9999 || ma_ao > 5e-3 ||
+                cos_xh < 0.9999 || ma_xh > 6e-3 ||
+                cos_q8 < 0.9995 || ma_q8 > 2e-2) {
+                std::printf("FAIL %s(B=%d,C=%d,chunks=%d): canary_bad=%d "
+                            "ao(nf=%d ma=%.3e cos=%.8f) xh(nf=%d ma=%.3e cos=%.8f) "
+                            "q8(nf=%d ma=%.3e cos=%.8f)\n",
+                            tag_lbl, B, n_reqs, n_chunks, canary_bad,
+                            nf_ao, ma_ao, cos_ao, nf_xh, ma_xh, cos_xh, nf_q8, ma_q8, cos_q8);
+                ++bad;
+            }
+        };
+
+        // ---- Part A: Non-CoW vs exact CPU FP64 reference ----
+        {
+            std::vector<std::vector<uint16_t>> h_kr(max_reqs), h_vr(max_reqs);
+            std::vector<std::vector<int64_t>> h_tg(max_reqs);
+            std::vector<std::unique_ptr<Buffer>> d_kr(max_reqs), d_vr(max_reqs), d_tg(max_reqs);
+            const std::vector<int> s_vec = {0, 17, 64, 195, 513, 1024, 2048, 2500};
+            std::vector<int> ep_vec(max_reqs);
+            for (int r = 0; r < max_reqs; ++r) {
+                h_kr[size_t(r)] = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+                h_vr[size_t(r)] = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+                ep_vec[size_t(r)] = 70 + B * 10 + r;
+                h_tg[size_t(r)].assign(size_t(ring_slots), -1);
+                const int sv = s_vec[size_t(r)];
+                const int fill_lo = std::max(0, sv - ring_slots);
+                for (int pos = fill_lo; pos < sv; ++pos) {
+                    if ((pos % 31) == 7) continue;  // intentional stale slot
+                    h_tg[size_t(r)][size_t(pos % ring_slots)] = (int64_t(ep_vec[size_t(r)]) << 32) | int64_t(pos);
+                }
+                d_kr[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                d_vr[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                d_tg[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+                d_kr[size_t(r)]->put(h_kr[size_t(r)].data(), ring_elems * sizeof(uint16_t));
+                d_vr[size_t(r)]->put(h_vr[size_t(r)].data(), ring_elems * sizeof(uint16_t));
+                d_tg[size_t(r)]->put(h_tg[size_t(r)].data(), size_t(ring_slots) * sizeof(int64_t));
+            }
+            std::vector<float> ref_part, ref_ao;
+            cpu_ref_batch_attn_part(h_q, h_kr, h_vr, h_tg, h_kb, h_vb, empty_spec, empty_spec,
+                                    s_vec.data(), ep_vec.data(), max_reqs, ring_slots, window,
+                                    n_heads, n_kv, B, is_causal, 0, ref_part, ref_ao);
+
+            std::vector<int32_t> h_meta(size_t(max_reqs) * 4u, 0);
+            for (int r = 0; r < max_reqs; ++r) {
+                h_meta[size_t(r * 4 + 1)] = s_vec[size_t(r)];
+                h_meta[size_t(r * 4 + 2)] = ep_vec[size_t(r)];
+            }
+            Buffer d_meta(h_meta.size() * sizeof(int32_t));
+            d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+            p::Df2BatchAttnAdaptArgs aa{};
+            aa.q = d_q.ptr; aa.kblk = d_kb.ptr; aa.vblk = d_vb.ptr; aa.meta = d_meta.ptr;
+            for (int r = 0; r < max_reqs; ++r) {
+                aa.kring[r] = d_kr[size_t(r)]->ptr;
+                aa.vring[r] = d_vr[size_t(r)]->ptr;
+                aa.tag[r]   = d_tg[size_t(r)]->ptr;
+            }
+            aa.ring_slots = ring_slots; aa.window = window; aa.n_heads = n_heads; aa.n_kv = n_kv;
+            aa.q_tiles = q_tiles; aa.is_causal = is_causal; aa.n_spec = 0;
+            aa.meta_stride = 4; aa.s_off = 1; aa.ep_off = 2; aa.pfx_s_off = -1;
+
+            for (int n_reqs : {4, 8}) {
+                for (int n_chunks : {1, 4}) {
+                    prepare_and_check(aa, size_t(n_reqs) * 16u, false, n_reqs, n_chunks, ref_ao, "beff_nocow");
+                }
+            }
+        }
+
+        // ---- Part B: 2-Segment CoW (pure-CoW + mixed) vs exact CPU FP64 reference ----
+        {
+            constexpr int pfx_s_base = 2300;
+            constexpr int pfx_epoch = 23;
+            auto h_pfx_k = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+            auto h_pfx_v = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.35f, 0.35f));
+            std::vector<int64_t> h_pfx_tag(size_t(ring_slots), -1);
+            for (int pos = pfx_s_base - ring_slots; pos < pfx_s_base; ++pos) {
+                h_pfx_tag[size_t(pos % ring_slots)] = (int64_t(pfx_epoch) << 32) | int64_t(pos);
+            }
+            Buffer d_pfx_k(ring_elems * sizeof(uint16_t)), d_pfx_v(ring_elems * sizeof(uint16_t));
+            Buffer d_pfx_tag(size_t(ring_slots) * sizeof(int64_t));
+            d_pfx_k.put(h_pfx_k.data(), ring_elems * sizeof(uint16_t));
+            d_pfx_v.put(h_pfx_v.data(), ring_elems * sizeof(uint16_t));
+            d_pfx_tag.put(h_pfx_tag.data(), size_t(ring_slots) * sizeof(int64_t));
+
+            for (int cow_mode = 0; cow_mode < 2; ++cow_mode) {
+                const bool pure_cow = (cow_mode == 0);
+                std::vector<std::vector<uint16_t>> flat_k(max_reqs), flat_v(max_reqs);
+                std::vector<std::vector<int64_t>> flat_tg(max_reqs);
+                std::vector<std::unique_ptr<Buffer>> d_priv_k(max_reqs), d_priv_v(max_reqs), d_priv_tg(max_reqs);
+                std::vector<int> s_vec(max_reqs), ep_vec(max_reqs), pfx_s_vec(max_reqs);
+                std::vector<bool> has_priv(max_reqs, !pure_cow);
+
+                for (int r = 0; r < max_reqs; ++r) {
+                    ep_vec[size_t(r)] = 90 + cow_mode * 16 + r;
+                    pfx_s_vec[size_t(r)] = pfx_s_base;
+                    if (pure_cow || r == 0) {
+                        s_vec[size_t(r)] = pfx_s_base;
+                        has_priv[size_t(r)] = false;
+                    } else if (r == max_reqs - 1) {
+                        pfx_s_vec[size_t(r)] = pfx_s_base - 96;
+                        s_vec[size_t(r)] = pfx_s_base - 24;
+                    } else {
+                        s_vec[size_t(r)] = pfx_s_base + r * 53;
+                    }
+                    const int cur_s = s_vec[size_t(r)];
+                    const int cur_pfx_s = pfx_s_vec[size_t(r)];
+                    const int cur_ep = ep_vec[size_t(r)];
+
+                    flat_k[size_t(r)].assign(ring_elems, 0u);
+                    flat_v[size_t(r)].assign(ring_elems, 0u);
+                    flat_tg[size_t(r)].assign(size_t(ring_slots), -1);
+                    std::vector<uint16_t> priv_k(ring_elems, 0u), priv_v(ring_elems, 0u);
+                    std::vector<int64_t> priv_tg(size_t(ring_slots), -1);
+
+                    const int pfx_lo = std::max(0, pfx_s_base - ring_slots);
+                    for (int pos = pfx_lo; pos < cur_pfx_s; ++pos) {
+                        const int sl = pos % ring_slots;
+                        flat_tg[size_t(r)][size_t(sl)] = (int64_t(cur_ep) << 32) | int64_t(pos);
+                        for (int kvh = 0; kvh < n_kv; ++kvh) {
+                            const size_t off = (size_t(kvh) * size_t(ring_slots) + size_t(sl)) * size_t(kHd);
+                            std::memcpy(flat_k[size_t(r)].data() + off, h_pfx_k.data() + off, size_t(kHd) * sizeof(uint16_t));
+                            std::memcpy(flat_v[size_t(r)].data() + off, h_pfx_v.data() + off, size_t(kHd) * sizeof(uint16_t));
+                        }
+                    }
+                    if (has_priv[size_t(r)]) {
+                        const int suf_start = std::max(cur_pfx_s, cur_s - ring_slots);
+                        std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+                        for (int pos = suf_start; pos < cur_s; ++pos) {
+                            const int sl = pos % ring_slots;
+                            const int64_t tg = (int64_t(cur_ep) << 32) | int64_t(pos);
+                            priv_tg[size_t(sl)] = tg;
+                            flat_tg[size_t(r)][size_t(sl)] = tg;
+                            for (int kvh = 0; kvh < n_kv; ++kvh) {
+                                const size_t off = (size_t(kvh) * size_t(ring_slots) + size_t(sl)) * size_t(kHd);
+                                for (int d = 0; d < kHd; ++d) {
+                                    const uint16_t kh = ggml_fp32_to_fp16(dist(rng));
+                                    const uint16_t vh = ggml_fp32_to_fp16(dist(rng));
+                                    priv_k[off + size_t(d)] = kh;
+                                    priv_v[off + size_t(d)] = vh;
+                                    flat_k[size_t(r)][off + size_t(d)] = kh;
+                                    flat_v[size_t(r)][off + size_t(d)] = vh;
+                                }
+                            }
+                        }
+                        d_priv_k[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                        d_priv_v[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+                        d_priv_tg[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+                        d_priv_k[size_t(r)]->put(priv_k.data(), ring_elems * sizeof(uint16_t));
+                        d_priv_v[size_t(r)]->put(priv_v.data(), ring_elems * sizeof(uint16_t));
+                        d_priv_tg[size_t(r)]->put(priv_tg.data(), size_t(ring_slots) * sizeof(int64_t));
+                    }
+                }
+
+                std::vector<float> ref_part, ref_ao;
+                cpu_ref_batch_attn_part(h_q, flat_k, flat_v, flat_tg, h_kb, h_vb, empty_spec, empty_spec,
+                                        s_vec.data(), ep_vec.data(), max_reqs, ring_slots, window,
+                                        n_heads, n_kv, B, is_causal, 0, ref_part, ref_ao);
+
+                std::vector<int32_t> h_meta(size_t(max_reqs) * 4u, 0);
+                for (int r = 0; r < max_reqs; ++r) {
+                    h_meta[size_t(r * 4 + 1)] = s_vec[size_t(r)];
+                    h_meta[size_t(r * 4 + 2)] = ep_vec[size_t(r)];
+                    h_meta[size_t(r * 4 + 3)] = pfx_s_vec[size_t(r)];
+                }
+                Buffer d_meta(h_meta.size() * sizeof(int32_t));
+                d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+                p::Df2BatchAttnAdaptArgs ca{};
+                ca.q = d_q.ptr; ca.kblk = d_kb.ptr; ca.vblk = d_vb.ptr; ca.meta = d_meta.ptr;
+                for (int r = 0; r < max_reqs; ++r) {
+                    if (has_priv[size_t(r)]) {
+                        ca.kring[r] = d_priv_k[size_t(r)]->ptr;
+                        ca.vring[r] = d_priv_v[size_t(r)]->ptr;
+                        ca.tag[r]   = d_priv_tg[size_t(r)]->ptr;
+                    }
+                    ca.pfx_kring[r] = d_pfx_k.ptr;
+                    ca.pfx_vring[r] = d_pfx_v.ptr;
+                    ca.pfx_tag[r]   = d_pfx_tag.ptr;
+                    ca.pfx_s[r]     = 999999;  // dynamic pfx_s_off=3 must win
+                    ca.pfx_epoch[r] = pfx_epoch;
+                }
+                ca.ring_slots = ring_slots; ca.window = window; ca.n_heads = n_heads; ca.n_kv = n_kv;
+                ca.q_tiles = q_tiles; ca.is_causal = is_causal; ca.n_spec = 0;
+                ca.meta_stride = 4; ca.s_off = 1; ca.ep_off = 2; ca.pfx_s_off = 3;
+
+                for (int n_reqs : {4, 8}) {
+                    for (int n_chunks : {1, 4}) {
+                        prepare_and_check(ca, size_t(n_reqs) * 16u, true, n_reqs, n_chunks, ref_ao,
+                                          pure_cow ? "beff_cow_pure" : "beff_cow_mixed");
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("test_attn_b_eff_adapt_and_cow_parity (%d non-CoW + %d CoW cases, OOB canary verified): %s "
+                "(worst_ao=%.3e cos_ao=%.8f worst_xh=%.3e cos_xh=%.8f worst_q8=%.3e cos_q8=%.8f)\n",
+                non_cow_cases, cow_cases, bad ? "FAIL" : "OK",
+                worst_ao, min_cos_ao, worst_xh, min_cos_xh, worst_q8, min_cos_q8);
+    return bad;
+}
+
+
 }  // namespace
 
 int main() {
@@ -4556,6 +5596,8 @@ int main() {
         bad += test_attn_adapt_1pass_and_4chunk_parity(s, rng);
         bad += test_attn_cow_2seg_parity(s, rng);
         bad += test_cow_slot_lifecycle(rng);
+        bad += test_attn_b16_adapt_and_cow_parity(s, rng);
+        bad += test_attn_b_eff_adapt_and_cow_parity(s, rng);
     }
 
     ck(g::stream_destroy(s));

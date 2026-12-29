@@ -104,6 +104,23 @@ inline bool leviathan_dcut_enabled() noexcept {
 #endif
 }
 
+/// Model-aware overload of `leviathan_dcut_enabled()` that also accepts a verified per-model default
+/// (e.g. `Engine::default_solo_leviathan_dcut()`), while still honoring explicit `STRATA_POLY_LEVIATHAN_DCUT=0/1`
+/// and `STRATA_CUDA_AUTOTUNE=0` atomic rollback.
+inline bool leviathan_dcut_enabled(bool model_default) noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (!cuda_detail::cuda_autotune_enabled()) return false;
+    const int cached = detail::cached_leviathan_dcut_env_tri();
+    if (cached >= 0) return cached != 0;
+    return model_default || cuda_detail::active_cuda_tier_defaults().solo_leviathan_dcut;
+#else
+    const int tri = parse_leviathan_dcut_env_tri(strata::poly::env::env_str("STRATA_POLY_LEVIATHAN_DCUT"));
+    if (tri >= 0) return tri != 0;
+    return model_default;
+#endif
+}
+
 /// True ONLY when STRATA_POLY_LEVIATHAN_DCUT is explicitly set truthy in the environment (and on CUDA,
 /// STRATA_CUDA_AUTOTUNE is not disabled). Keeps C >= 2 batch Leviathan causal-budgeting isolated from the
 /// C=1 solo `solo_leviathan_dcut` hardware-tier default.

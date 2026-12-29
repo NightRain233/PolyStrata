@@ -57,7 +57,7 @@ bool metal_df2_batch_m32_nosk_enabled() noexcept;
 /// True when the dedicated Metal 4 library "poly_dflash2_batch_attn_mpp" compiled on Apple10 Metal 4.
 bool metal_df2_batch_attn_mpp_ready() noexcept;
 
-/// Attempt to dispatch df2_attn_part_batch_f16_mpp (32-Q shared-KV MPP attention for n_reqs <= 64, n_blk == 8, gqa % 4 == 0).
+/// Attempt to dispatch df2_attn_part_batch_f16_mpp (32-Q shared-KV MPP attention for n_reqs <= 64, n_blk in {8, 16}, gqa % 4 == 0).
 /// Returns false cleanly (without dispatching) when disabled or any shape/pointer guard fails.
 bool metal_df2_batch_attn_mpp_try(const Df2BatchAttnMppArgs& args, void* stream, gpu::metal::Resources res);
 
@@ -118,11 +118,36 @@ void metal_df2_ring_cow_set_override(int mode) noexcept;
 /// (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; OFF on all other tiers; explicit =0/1 wins).
 bool metal_df2_ring_cow_enabled() noexcept;
 
+/// True when Metal Muse batched DFlash-2 is enabled (override > STRATA_METAL_MUSE_BATCH_DF2 > tier default).
+bool metal_muse_batch_df2_enabled() noexcept;
+
+/// Test override for STRATA_METAL_MUSE_BATCH_DF2: -1 = env/tier default, 0 = force off, 1 = force on.
+void set_metal_muse_batch_df2_for_test(int mode) noexcept;
+
+/// Test override for df2_b16_adapt: -1 = tier default, 0 = force off, 1 = force on.
+void metal_df2_b16_adapt_set_override(int mode) noexcept;
+
+/// True when block_size=16 adaptive 1-pass / N-chunk DF2 batch attention is enabled on Apple10 Metal 4
+/// (reads metal_tier_defaults_now().df2_b16_adapt + C++ override).
+bool metal_df2_b16_adapt_enabled() noexcept;
+
+/// Test override for df2_batch_b_eff: -1 = tier default, 0 = force off, 1 = force on.
+void metal_df2_batch_b_eff_set_override(int mode) noexcept;
+
+/// True when lossless adaptive batch block truncation (B_eff = clamp(nd + 1, 4, 16) for block_size=16)
+/// is enabled on Apple10 Metal 4 (requires metal_df2_b16_adapt_enabled(); reads metal_tier_defaults_now().df2_batch_b_eff).
+bool metal_df2_batch_b_eff_enabled() noexcept;
+
 /// True when the dedicated Metal 4 library "poly_dflash2_batch_attn_adapt_mpp" compiled on Apple10 Metal 4.
 bool metal_df2_batch_attn_adapt_ready() noexcept;
 
 /// Adaptive chunk count selector: n_reqs >= 32 -> 1 (direct out), n_reqs in [12, 31] -> 4, n_reqs < 12 -> 33.
 int metal_df2_attn_adapt_chunks(int n_reqs) noexcept;
+
+/// Block-size-aware adaptive chunk count selector: when `!b16_family && n_blk <= 8`, delegates
+/// byte-identically to metal_df2_attn_adapt_chunks(n_reqs); otherwise picks 1-pass or {2, 4, 8}-chunk
+/// occupancy-scaled split by GPU core count smoothly across n_blk in [2, 16].
+int metal_df2_attn_adapt_chunks_for_blk(int n_reqs, int n_kv, int n_blk, bool b16_family = false) noexcept;
 
 /// Attempt to run adaptive 1-pass / N-chunk (and optional 2-segment CoW) batched MPP attention
 /// plus its matching N-chunk merge when effective n_chunks > 1. When effective n_chunks == 1,
@@ -193,6 +218,12 @@ bool df2_attn_1pass_flag_on() noexcept;
 /// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
 /// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_DF2_RING_COW=0/1 always wins.
 bool df2_ring_cow_flag_on() noexcept;
+
+/// Flag helper for df2_b16_adapt (C++ override > metal_tier_defaults_now().df2_b16_adapt).
+bool df2_b16_adapt_flag_on() noexcept;
+
+/// Flag helper for df2_batch_b_eff (C++ override > metal_tier_defaults_now().df2_batch_b_eff).
+bool df2_batch_b_eff_flag_on() noexcept;
 
 /// Flag helper for STRATA_METAL_DF2_LARGE_M_SK (override > explicit env > metal_tier_defaults_now().df2_large_m_sk):
 /// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under

@@ -286,7 +286,7 @@ if(STRATA_METAL_POLY)
     add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
   endif()
   target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_a10.cpp src/poly/qsa_a10_dense_nvfp4.cpp src/poly/qsa_score_r256.cpp src/poly/qwen4_ple_mtp.cpp src/poly/draft_head_screen.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/basinkv.cpp src/poly/nemochonk_metal.cpp src/poly/unported.cpp)
-  target_sources(strata_poly_metal_kernels PRIVATE src/poly/moe_mpp.cpp src/poly/moe_i8.cpp src/poly/moe_mpp_a10.cpp src/poly/midbatch_a10.cpp src/poly/gr_mpp_i8.cpp src/poly/gdn_mpp_v2.cpp src/poly/dense_a10.cpp src/poly/dense_a10_b32.cpp src/poly/dense_a10_b64.cpp src/poly/dense_a10_1pass.cpp src/poly/dense_a10_row_i8.cpp src/poly/gdn_a10.cpp src/poly/batch_tree16_a10.cpp src/poly/moe_a10.cpp src/poly/moe_a10_b64.cpp src/poly/gr_a10.cpp src/poly/gr_a10_b32.cpp src/poly/router_a10.cpp src/poly/df2_batch_a10.cpp src/poly/df2_attn_cow_pack2.cpp src/poly/qsa_a10_nvfp4_mpp.cpp src/poly/qsa_a10_q8_mpp.cpp src/poly/m41_prefill.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/moe_mpp.cpp src/poly/moe_i8.cpp src/poly/moe_mpp_a10.cpp src/poly/midbatch_a10.cpp src/poly/gr_mpp_i8.cpp src/poly/gdn_mpp_v2.cpp src/poly/dense_a10.cpp src/poly/dense_a10_muse_q4k.cpp src/poly/dense_a10_b32.cpp src/poly/dense_a10_b64.cpp src/poly/dense_a10_1pass.cpp src/poly/dense_a10_row_i8.cpp src/poly/gdn_a10.cpp src/poly/batch_tree16_a10.cpp src/poly/moe_a10.cpp src/poly/moe_a10_b64.cpp src/poly/gr_a10.cpp src/poly/gr_a10_b32.cpp src/poly/router_a10.cpp src/poly/df2_batch_a10.cpp src/poly/df2_a10_q4.cpp src/poly/df2_attn_cow_pack2.cpp src/poly/qsa_a10_nvfp4_mpp.cpp src/poly/qsa_a10_q8_mpp.cpp src/poly/muse_attn_batch_a10.cpp src/poly/m41_prefill.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
   endif()
@@ -347,7 +347,11 @@ if(STRATA_METAL_POLY)
     ${S}/poly/engine_mirror_stage.cpp
     ${S}/poly/engine_vmm.cpp
     ${S}/poly/engine_moe_prefill.cpp
-    ${S}/poly/cuda_window_graph.cpp)
+    ${S}/poly/cuda_window_graph.cpp
+    ${S}/poly/engine_muse_ops.cpp
+    ${S}/poly/muse_glimmer.cpp
+    ${S}/poly/muse_glimmer_state.cpp
+    ${S}/poly/muse_glimmer_exec.cpp)
   set(STRATA_POLY_METAL_QWEN4_SPLIT_SRCS
     ${S}/poly/qwen4_state_io.cpp
     ${S}/poly/qwen4_draft_head.cpp
@@ -893,6 +897,15 @@ if(STRATA_METAL_POLY)
   add_executable(poly_fp16_slice_gemm_parity poly_tests/fp16_slice_gemm_parity.cpp)
   target_include_directories(poly_fp16_slice_gemm_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_fp16_slice_gemm_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_muse_attn_batch_parity poly_tests/muse_attn_batch_parity.cpp)
+  target_include_directories(poly_muse_attn_batch_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_muse_attn_batch_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_muse_q4k_wide_parity poly_tests/muse_q4k_wide_parity.cpp)
+  target_include_directories(poly_muse_q4k_wide_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_muse_q4k_wide_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_muse_q4k_n16_parity poly_tests/muse_q4k_n16_parity.cpp)
+  target_include_directories(poly_muse_q4k_n16_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_muse_q4k_n16_parity PRIVATE strata_poly_metal_kernels ggml-base)
   if(BUILD_TESTING)
     add_test(NAME poly_repack_parity COMMAND poly_repack_parity)
     set_tests_properties(poly_repack_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
@@ -1002,6 +1015,12 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_qsa_score_r256_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
     add_test(NAME poly_fp16_slice_gemm_parity COMMAND poly_fp16_slice_gemm_parity)
     set_tests_properties(poly_fp16_slice_gemm_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    add_test(NAME poly_muse_attn_batch_parity COMMAND poly_muse_attn_batch_parity)
+    set_tests_properties(poly_muse_attn_batch_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    add_test(NAME poly_muse_q4k_wide_parity COMMAND poly_muse_q4k_wide_parity)
+    set_tests_properties(poly_muse_q4k_wide_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    add_test(NAME poly_muse_q4k_n16_parity COMMAND poly_muse_q4k_n16_parity)
+    set_tests_properties(poly_muse_q4k_n16_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
   endif()
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_executable(poly_sme_prefill_parity poly_tests/sme_prefill_parity.cpp ${S}/poly/cpu_experts_sme.cpp)
@@ -1497,6 +1516,24 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)
   set_tests_properties(poly_save_extra_only_test PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK metal_gpu TIMEOUT 120
     LABELS "metal;gpu;poly")
+
+  add_library(poly_muse_glimmer_test_common STATIC ${S}/poly/muse_glimmer_test_common.cpp)
+  target_link_libraries(poly_muse_glimmer_test_common PUBLIC poly_engine_test_host)
+  foreach(_entry IN ITEMS
+      poly_muse_glimmer_core_test:${S}/poly/muse_glimmer_core_test.cpp
+      poly_muse_glimmer_metal_w1_test:${S}/poly/muse_glimmer_metal_w1_test.cpp
+      poly_muse_glimmer_nvfp4_kv_test:${S}/poly/muse_glimmer_nvfp4_kv_test.cpp
+      poly_muse_glimmer_wavea_df2_test:${S}/poly/muse_glimmer_wavea_df2_test.cpp)
+    string(REPLACE ":" ";" _pair "${_entry}")
+    list(GET _pair 0 _tgt)
+    list(GET _pair 1 _src)
+    add_executable(${_tgt} ${_src})
+    target_include_directories(${_tgt} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_link_libraries(${_tgt} PRIVATE poly_muse_glimmer_test_common)
+    add_test(NAME ${_tgt} COMMAND ${_tgt})
+    set_tests_properties(${_tgt} PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 300
+      SKIP_RETURN_CODE 77 LABELS "metal;gpu;poly;synthetic")
+  endforeach()
 
   # Keep CTest runs isolated from the user's real ~/Library/Caches/PolyStrata/metal-archive
   # (poly_pipeline_cache_test controls STRATA_METAL_ARCHIVE_DIR and HOME explicitly).

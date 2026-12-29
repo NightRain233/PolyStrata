@@ -61,6 +61,90 @@ Size2 smart_resize(int width, int height, int align, int min_pixels, int max_pix
     return {w_bar, h_bar};
 }
 
+Size2 muse_glimmer_grid_size(int img_w, int img_h, int patch_hw, int min_tokens, int max_tokens) {
+    if (img_w <= 0 || img_h <= 0 || patch_hw <= 0) return {0, 0};
+    if (min_tokens < 1) min_tokens = 1;
+    if (max_tokens < min_tokens) max_tokens = min_tokens;
+
+    double i_nph = (double) img_h / (double) patch_hw;
+    double i_npw = (double) img_w / (double) patch_hw;
+    const double ratio = i_nph > 0.0 ? i_npw / i_nph : 1.0;
+
+    if (i_nph * i_npw > (double) max_tokens) {
+        i_nph = std::sqrt((double) max_tokens / ratio);
+        i_npw = i_nph * ratio;
+    } else if (i_nph * i_npw < (double) min_tokens) {
+        i_nph = std::sqrt((double) min_tokens / ratio);
+        i_npw = i_nph * ratio;
+    }
+
+    const double target_ar = (double) img_h / (double) img_w;
+    int best_npw = 0, best_nph = 0;
+    double best_err = std::numeric_limits<double>::infinity();
+    int64_t best_area = -1;
+
+    const int h_cands[2] = {(int) std::floor(i_nph), (int) std::ceil(i_nph)};
+    const int w_cands[2] = {(int) std::floor(i_npw), (int) std::ceil(i_npw)};
+    for (int nph : h_cands) {
+        for (int npw : w_cands) {
+            if (nph < 1 || npw < 1) continue;
+            const int64_t area = (int64_t) nph * (int64_t) npw;
+            if (area < min_tokens || area > max_tokens) continue;
+            const double err = std::fabs((double) nph / (double) npw - target_ar);
+            if (err < best_err - 1e-12 || (std::fabs(err - best_err) <= 1e-12 && area > best_area)) {
+                best_err = err;
+                best_area = area;
+                best_npw = npw;
+                best_nph = nph;
+            }
+        }
+    }
+
+    if (best_npw == 0 || best_nph == 0) {
+        int nph = std::max(1, (int) std::lround(i_nph));
+        int npw = std::max(1, (int) std::lround(i_npw));
+        if ((int64_t) nph * npw > max_tokens) {
+            if (nph >= npw) {
+                nph = std::min(nph, max_tokens);
+                npw = std::max(1, max_tokens / nph);
+            } else {
+                npw = std::min(npw, max_tokens);
+                nph = std::max(1, max_tokens / npw);
+            }
+        }
+        best_nph = nph;
+        best_npw = npw;
+        best_err = std::fabs((double) nph / (double) npw - target_ar);
+        best_area = (int64_t) nph * (int64_t) npw;
+        auto try_pair = [&](int hc, int wc) {
+            if (hc < 1 || wc < 1) return;
+            const int64_t area = (int64_t) hc * (int64_t) wc;
+            if (area > max_tokens) return;
+            const double err = std::fabs((double) hc / (double) wc - target_ar);
+            if (err < best_err - 1e-12 || (std::fabs(err - best_err) <= 1e-12 && area > best_area)) {
+                best_err = err;
+                best_area = area;
+                best_nph = hc;
+                best_npw = wc;
+            }
+        };
+        try_pair(1, std::min(max_tokens, std::max(1, (int) std::lround(ratio))));
+        try_pair(std::min(max_tokens, std::max(1, (int) std::lround(1.0 / ratio))), 1);
+        for (int dh = -2; dh <= 2; ++dh) {
+            const int hc = nph + dh;
+            if (hc >= 1 && hc <= max_tokens) {
+                const int wc_max = max_tokens / hc;
+                const int wc_ideal = std::max(1, std::min(wc_max, (int) std::lround(hc * ratio)));
+                try_pair(hc, wc_ideal);
+                if (wc_ideal > 1) try_pair(hc, wc_ideal - 1);
+                if (wc_ideal < wc_max) try_pair(hc, wc_ideal + 1);
+            }
+        }
+    }
+
+    return {best_npw * patch_hw, best_nph * patch_hw};
+}
+
 namespace {
 
 const int PRECISION_BITS = 32 - 8 - 2;   // 22 fractional bits: 32 - 8 (uint8 pixels) - 2 (headroom for the accumulation)
@@ -73,8 +157,64 @@ double bicubic(double x) {               // Pillow's a = -0.5
     return 0.0;
 }
 
+double sinc_pi(double x) {
+    x *= 3.14159265358979323846;
+    if (x == 0.0) return 1.0;
+    return std::sin(x) / x;
+}
+
+double lanczos3(double x) {              // Pillow's Lanczos (a = 3)
+    if (x < 0.0) x = -x;
+    if (x < 3.0) return sinc_pi(x) * sinc_pi(x / 3.0);
+    return 0.0;
+}
+
 uint8_t clip8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t) v; }
 
+// the filter coefficients of one dimension: bounds[2 i] first input pixel, bounds[2 i + 1] their count; weights in fixed point; returns the kernel size
+int precompute_weights(int in_size, int out_size, double (*filter)(double), double filter_support, std::vector<int>& bounds,
+                       std::vector<int32_t>& weights) {
+    if (in_size <= 0 || out_size <= 0) {
+        bounds.clear();
+        weights.clear();
+        return 0;
+    }
+    double filterscale, scale;
+    filterscale = scale = (double) in_size / out_size;
+    if (filterscale < 1.0) filterscale = 1.0;
+    const double support = filter_support * filterscale;
+    const int ksize = (int) std::ceil(support) * 2 + 1;
+    std::vector<double> pre((size_t) out_size * ksize);
+    bounds.resize((size_t) out_size * 2);
+    for (int xx = 0; xx < out_size; ++xx) {
+        const double center = (xx + 0.5) * scale;
+        double ww = 0.0;
+        const double ss = 1.0 / filterscale;
+        int xmin = (int) (center - support + 0.5);
+        if (xmin < 0) xmin = 0;
+        int xmax = (int) (center + support + 0.5);
+        if (xmax > in_size) xmax = in_size;
+        xmax -= xmin;
+        int x = 0;
+        for (; x < xmax; ++x) {
+            const double w = filter((x + xmin - center + 0.5) * ss);
+            pre[(size_t) xx * ksize + x] = w;
+            ww += w;
+        }
+        for (x = 0; x < xmax; ++x)
+            if (ww != 0.0) pre[(size_t) xx * ksize + x] /= ww;
+        for (; x < ksize; ++x) pre[(size_t) xx * ksize + x] = 0;
+        bounds[(size_t) xx * 2 + 0] = xmin;
+        bounds[(size_t) xx * 2 + 1] = xmax;
+    }
+    weights.resize((size_t) out_size * ksize);
+    const double fxp_scale = std::ldexp(1.0, PRECISION_BITS);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const double rounded = pre[i] * fxp_scale + (pre[i] < 0 ? -0.5 : 0.5);   // Pillow: add 0.5 then truncate toward zero
+        weights[i] = (int32_t) rounded;
+    }
+    return ksize;
+}
 std::vector<uint8_t> resample_horizontal(const uint8_t* src, int in_nx, int in_ny, int out_nx, int ksize, const std::vector<int>& bounds,
                                          const std::vector<int32_t>& weights) {
     std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
@@ -120,59 +260,14 @@ std::vector<uint8_t> resample_vertical(const uint8_t* src, int in_nx, int out_ny
     return out;
 }
 
-}  // namespace
-
-// the filter coefficients of one dimension: bounds[2 i] first input pixel, bounds[2 i + 1] their count; weights in fixed point; returns the kernel size
-int precompute_bicubic_weights(int in_size, int out_size, std::vector<int>& bounds, std::vector<int32_t>& weights) {
-    if (in_size <= 0 || out_size <= 0) {
-        bounds.clear();
-        weights.clear();
-        return 0;
-    }
-    double filterscale, scale;
-    filterscale = scale = (double) in_size / out_size;
-    if (filterscale < 1.0) filterscale = 1.0;
-    const double support = 2.0 * filterscale;
-    const int ksize = (int) std::ceil(support) * 2 + 1;
-    std::vector<double> pre((size_t) out_size * ksize);
-    bounds.resize((size_t) out_size * 2);
-    for (int xx = 0; xx < out_size; ++xx) {
-        const double center = (xx + 0.5) * scale;
-        double ww = 0.0;
-        const double ss = 1.0 / filterscale;
-        int xmin = (int) (center - support + 0.5);
-        if (xmin < 0) xmin = 0;
-        int xmax = (int) (center + support + 0.5);
-        if (xmax > in_size) xmax = in_size;
-        xmax -= xmin;
-        int x = 0;
-        for (; x < xmax; ++x) {
-            const double w = bicubic((x + xmin - center + 0.5) * ss);
-            pre[(size_t) xx * ksize + x] = w;
-            ww += w;
-        }
-        for (x = 0; x < xmax; ++x)
-            if (ww != 0.0) pre[(size_t) xx * ksize + x] /= ww;
-        for (; x < ksize; ++x) pre[(size_t) xx * ksize + x] = 0;
-        bounds[(size_t) xx * 2 + 0] = xmin;
-        bounds[(size_t) xx * 2 + 1] = xmax;
-    }
-    weights.resize((size_t) out_size * ksize);
-    const double fxp_scale = std::ldexp(1.0, PRECISION_BITS);
-    for (size_t i = 0; i < weights.size(); ++i) {
-        const double rounded = pre[i] * fxp_scale + (pre[i] < 0 ? -0.5 : 0.5);   // Pillow: add 0.5 then truncate toward zero
-        weights[i] = (int32_t) rounded;
-    }
-    return ksize;
-}
-
-void resize_bicubic(const ImageU8& img, ImageU8& dst, int target_w, int target_h) {
+void resize_separable(const ImageU8& img, ImageU8& dst, int target_w, int target_h, double (*filter)(double), double filter_support) {
+    if (img.w <= 0 || img.h <= 0 || target_w <= 0 || target_h <= 0) { dst = ImageU8{}; return; }
     const bool need_h = target_w != img.w, need_v = target_h != img.h;
     std::vector<int> bh, bv;
     std::vector<int32_t> wh, wv;
     int kh = 0, kv = 0;
-    if (need_h) kh = precompute_bicubic_weights(img.w, target_w, bh, wh);
-    if (need_v) kv = precompute_bicubic_weights(img.h, target_h, bv, wv);
+    if (need_h) kh = precompute_weights(img.w, target_w, filter, filter_support, bh, wh);
+    if (need_v) kv = precompute_weights(img.h, target_h, filter, filter_support, bv, wv);
     std::vector<uint8_t> res;
     if (need_h && need_v) {
         auto tmp = resample_horizontal(img.rgb.data(), img.w, img.h, target_w, kh, bh, wh);
@@ -187,6 +282,25 @@ void resize_bicubic(const ImageU8& img, ImageU8& dst, int target_w, int target_h
     dst.w = target_w;
     dst.h = target_h;
     dst.rgb = std::move(res);
+}
+
+}  // namespace
+
+int precompute_bicubic_weights(int in_size, int out_size, std::vector<int>& bounds, std::vector<int32_t>& weights) {
+    if (in_size <= 0 || out_size <= 0) {
+        bounds.clear();
+        weights.clear();
+        return 0;
+    }
+    return precompute_weights(in_size, out_size, bicubic, 2.0, bounds, weights);
+}
+
+void resize_bicubic(const ImageU8& img, ImageU8& dst, int target_w, int target_h) {
+    resize_separable(img, dst, target_w, target_h, bicubic, 2.0);
+}
+
+void resize_lanczos(const ImageU8& img, ImageU8& dst, int target_w, int target_h) {
+    resize_separable(img, dst, target_w, target_h, lanczos3, 3.0);
 }
 
 void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target) {
@@ -220,6 +334,11 @@ Size2 inkling_content(int w, int h, const VitGeometry& g, int max_px) {
 }  // namespace
 
 Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_tokens) {
+    if (g.muse_glimmer()) {
+        const int mn = min_tokens > 0 ? min_tokens : g.min_tokens;
+        const int mx = max_tokens > 0 ? max_tokens : g.max_tokens;
+        return muse_glimmer_grid_size(w, h, g.align(), mn, mx);
+    }
     const int patch_area = g.patch * g.patch * g.merge * g.merge;
     const int min_px = (min_tokens > 0 ? min_tokens : g.min_tokens) * patch_area;
     const int max_px = (max_tokens > 0 ? max_tokens : g.max_tokens) * patch_area;
@@ -351,6 +470,13 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
                         ? ((float) in->rgb[((size_t) y * in->w + x) * 3 + ch] / 255.0f - g.mean[ch]) / g.stdv[ch] : pad;
         }
         if (resized) *resized = *in;
+        return true;
+    }
+    if (g.muse_glimmer()) {
+        ImageU8 r;
+        resize_lanczos(src, r, t.w, t.h);
+        normalise(r, g, out);
+        if (resized) *resized = std::move(r);
         return true;
     }
     ImageU8 r;

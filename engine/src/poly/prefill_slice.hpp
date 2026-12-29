@@ -15,6 +15,7 @@
 #include "poly_env.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -39,6 +40,57 @@ inline int64_t align_cache_every_for_max_rows(int64_t every, int64_t max_rows, b
         return max_rows;
     }
     return every;
+}
+
+constexpr int64_t kBatchDenseSoloPieceMax = 512;
+
+namespace detail {
+inline std::atomic<int>& dense_solo_full_piece_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+}  // namespace detail
+
+/// Test override for dense solo full-piece prefill: -1 = read tier default, 0 = force OFF, 1 = force ON.
+inline void set_dense_solo_full_piece_for_test(int mode) noexcept {
+    detail::dense_solo_full_piece_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// Opt-in unlock allowing solo pure-dense `--batch` prefill requests (with 0 active writers and 0
+/// queued waiters) to run full `engine.max_rows()` pieces instead of the legacy 512-token cap.
+/// Test override wins when >= 0; otherwise reads `cuda_detail::active_cuda_tier_defaults().dense_solo_full_piece`
+/// on CUDA (verified `sm120-96g-linux`, `sm121-gb10-128g-uma`, and `sm89-24g-linux-resident` Muse-Glimmer),
+/// and `false` on Metal/HIP/SYCL/other CUDA tiers/AUTOTUNE=0.
+inline bool dense_solo_full_piece_enabled() noexcept {
+    const int ov = detail::dense_solo_full_piece_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().dense_solo_full_piece;
+#else
+    return false;
+#endif
+}
+
+// Compute solo-prefill piece_max_tokens for pure dense models (total_experts == 0) under --batch
+// when no active writing-slice cap was set (`pmax == 0`).
+// - When `allow_solo_full_piece == false` (default on all non-verified tiers and STRATA_CUDA_AUTOTUNE=0):
+//   preserves the exact pre-Wave-A cap `min(max_rows, 512)` whenever `sequences > 1`.
+// - When `allow_solo_full_piece == true` (verified `sm120-96g-linux`, `sm121-gb10-128g-uma`, or
+//   `sm89-24g-linux-resident` Muse-Glimmer, or test override): only clamps to 512 when another
+//   sequence is actually writing or waiting (`active_writers > 0 || queued_waiters > 0`); a solo request
+//   runs at full `max_rows` (returns 0 -> `engine.max_rows()`).
+inline int64_t batch_dense_solo_piece_max(int64_t pmax, bool preempt_writing, bool piece_was_no_preempt,
+                                          bool is_dense, int sequences, int64_t max_rows,
+                                          int active_writers, int queued_waiters,
+                                          bool allow_solo_full_piece = false) noexcept {
+    if (pmax != 0 || preempt_writing || piece_was_no_preempt || !is_dense || sequences <= 1) {
+        return pmax;
+    }
+    if (!allow_solo_full_piece || active_writers > 0 || queued_waiters > 0) {
+        return std::min<int64_t>(max_rows, kBatchDenseSoloPieceMax);
+    }
+    return 0;
 }
 
 struct PrefillSliceConfig {
@@ -539,5 +591,20 @@ private:
     bool has_prev_ = false;
     uint64_t samples_ = 0;
 };
+
+// Effective remaining-token threshold for honoring BYIELD inside between().
+// When dense solo full-piece prefill is active (`is_dense && has_batch_slots && piece_max_tokens == 0`),
+// piece_lim would otherwise equal `max_rows` (e.g. 4096) and silently drop BYIELD for remaining tokens
+// in [512, max_rows - 1]. Clamp the BYIELD base threshold to `min(piece_lim, 512)` (matching server.py's
+// YIELD_MIN_REMAINING_TOKENS = 512) so BYIELD yields cleanly whenever >= 512 tokens remain.
+inline int64_t batch_byield_min_remaining(const PrefillSliceController& ctrl, int64_t piece_max_tokens,
+                                          int64_t max_rows, bool is_dense, bool has_batch_slots,
+                                          bool all_cached) noexcept {
+    const int64_t piece_lim = piece_max_tokens > 0 ? piece_max_tokens : max_rows;
+    const int64_t base_lim = (is_dense && has_batch_slots && piece_max_tokens == 0)
+                                 ? std::min<int64_t>(piece_lim, kBatchDenseSoloPieceMax)
+                                 : piece_lim;
+    return ctrl.byield_min_remaining(base_lim, all_cached);
+}
 
 }  // namespace strata::poly

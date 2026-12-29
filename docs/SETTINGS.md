@@ -614,7 +614,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (553)
+## Switches that go back to earlier behaviour (563)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -629,6 +629,10 @@ version made it the default.
 | `STRATA_CONVERT_THREADS` | number | NVIDIA and AMD | v0.2.17 | - |
 | `STRATA_CPU_IQ3S` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_CUDA_AUTOTUNE` | text | NVIDIA and AMD | - | - |
+| `STRATA_CUDA_MUSE_BATCH_DF2` | on / off | NVIDIA | - | - |
+| `STRATA_CUDA_MUSE_NVFP4_D128` | on / off | NVIDIA | - | - |
+| `STRATA_CUDA_MUSE_NVFP4_DENSE` | on / off | NVIDIA | - | - |
+| `STRATA_CUDA_MUSE_NVFP4_SM120_PLAN` | on / off | NVIDIA | - | - |
 | `STRATA_DCUT` | on / off | NVIDIA and AMD | - | [inkling.md](models/inkling.md) |
 | `STRATA_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_DEQUANT_WIDE` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
@@ -677,6 +681,7 @@ version made it the default.
 | `STRATA_METAL_AGG_DEFER_GR` | on / off | Mac | - | - |
 | `STRATA_METAL_AGG_MPP_TG` | on / off | Mac | - | - |
 | `STRATA_METAL_AIMD_UMA` | text | Mac | - | - |
+| `STRATA_METAL_ATTN_NVFP4_MPP` | on / off | Mac | - | - |
 | `STRATA_METAL_AUTOTUNE` | text | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_BATCH_DF2_MAX_ROWS` | text | Mac | - | - |
 | `STRATA_METAL_BATCH_IDX_SEQS` | text | Mac | - | - |
@@ -803,6 +808,8 @@ version made it the default.
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
 | `STRATA_METAL_MULR16` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_MUL_AT` | text | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_MUSE_BATCH_DF2` | on / off | Mac | - | - |
+| `STRATA_METAL_MUSE_Q4K_W4` | on / off | Mac | - | - |
 | `STRATA_METAL_NEMO_DRAFT_SCREEN` | on / off | Mac | - | - |
 | `STRATA_METAL_NEMO_MPP_UP` | on / off | Mac | - | - |
 | `STRATA_METAL_NEMO_MTP_CHAIN` | on / off | Mac | - | - |
@@ -1002,6 +1009,7 @@ version made it the default.
 | `STRATA_POLY_EXPERT_TILES` | on / off | NVIDIA and AMD | - | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md), [inkling.md](models/inkling.md) |
 | `STRATA_POLY_FAST_TOPP` | on / off | NVIDIA and AMD, Mac | - | - |
 | `STRATA_POLY_FDEC_XOR` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_FLASH128_V2` | text | NVIDIA and AMD | - | - |
 | `STRATA_POLY_FULL_GRAPH` | on / off | NVIDIA and AMD, Mac | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_FUSE_LAST_TOKEN` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_GDN_PROMPT` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
@@ -1045,10 +1053,12 @@ version made it the default.
 | `STRATA_POLY_MTP_BF16_TO_Q8` | on / off | NVIDIA and AMD, Intel Arc, Mac | - | - |
 | `STRATA_POLY_MTP_CUM` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_MULTI_SEG_ATTN` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_POLY_MUSE_KV_COW` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_NV4_TILE` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_NVFP4_DOWN_SCATTER` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_NVFP4_FAST` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_NVFP4_GPU_GROUP` | on / off | NVIDIA | - | - |
+| `STRATA_POLY_NVFP4_PREFILL` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_NVFP4_SWIGLU_FUSE` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_OMNI_TREE` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_PACK_HEAD_BATCH` | text | NVIDIA and AMD, Mac | - | - |

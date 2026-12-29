@@ -1,0 +1,1916 @@
+// src/poly/muse_glimmer_nvfp4_dense_test.cpp - Wave 2 Track 3 (native ModelOpt QAT NVFP4 dense engine,
+// NVFP4 DFlash-2 drafter, sm120-96g C-adaptive gearbox & solo dcut) and Track 4 (Engine::step() DF2 tap
+// preservation + co_df2 partial-cap & oversized flush/abort trim).
+//
+// Exit 0: all checks passed; 77: no GPU device available.
+#include "muse_glimmer_test_common.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#include "cuda_hw_topo.hpp"
+#include "muse_kernels.hpp"
+#include "muse_nvfp4_dense.hpp"
+#include "qwen4_kernels.hpp"
+#include "qwen4_kv_nvfp4.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace strata::poly;
+using namespace strata::poly::muse_test;
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+void test_wave2_track3_native_nvfp4(const std::string& tmp) {
+    std::printf("[Wave 2 Track 3] Native ModelOpt QAT NVFP4 dense + embed_gather + NVFP4 DFlash-2 + caps...\n");
+
+    auto ue4m3_to_f32 = [](uint8_t x) -> float {
+        if (x == 0u || x == 0x7Fu) return 0.0f;
+        const uint32_t e = (x >> 3) & 0x0Fu;
+        const uint32_t m = x & 0x07u;
+        if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
+        uint32_t bits = ((e + 120u) << 23) | (m << 20);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+
+    auto f32_to_ue4m3 = [&](float v) -> uint8_t {
+        if (!(v > 0.0f)) return 0u;
+        // Exact nearest UE4M3 in 0x01..0x7E (positive only, no sign bit, no NaN 0x7F).
+        uint8_t best = 1u;
+        float best_err = std::fabs(v - ue4m3_to_f32(1u));
+        for (uint32_t c = 2u; c <= 0x7Eu; ++c) {
+            const float d = std::fabs(v - ue4m3_to_f32((uint8_t) c));
+            if (d < best_err) {
+                best_err = d;
+                best = (uint8_t) c;
+            }
+        }
+        return best;
+    };
+
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    auto f32_to_e2m1 = [](float v) -> uint8_t {
+        const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+        const float a = std::fabs(v);
+        static constexpr float kPos[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        uint8_t best = 0u;
+        float best_err = std::fabs(a - kPos[0]);
+        for (uint8_t i = 1u; i < 8u; ++i) {
+            const float d = std::fabs(a - kPos[i]);
+            if (d < best_err) {
+                best_err = d;
+                best = i;
+            }
+        }
+        return static_cast<uint8_t>(sign | best);
+    };
+
+    // Pack FP32 [n_out, n_in] -> ggml kTypeNVFP4 (40) split-half blocks + ModelOpt adjacent-nibble bytes + exact dequant.
+    auto pack_nvfp4 = [&](const std::vector<float>& vals, int n_out, int n_in, float w_scale,
+                          std::vector<uint8_t>& ggml_out, std::vector<uint8_t>& mo_fp4_out,
+                          std::vector<uint8_t>& mo_sf_out, std::vector<float>& deq_out) {
+        CHECK((n_in & 63) == 0, "pack_nvfp4: n_in must be a multiple of 64");
+        const int bpr = n_in / 64;
+        ggml_out.assign((size_t) n_out * (size_t) bpr * 36u, 0u);
+        mo_fp4_out.assign((size_t) n_out * (size_t) (n_in / 2), 0u);
+        mo_sf_out.assign((size_t) n_out * (size_t) (n_in / 16), 0u);
+        deq_out.assign((size_t) n_out * (size_t) n_in, 0.0f);
+
+        for (int r = 0; r < n_out; ++r) {
+            for (int g = 0; g < bpr; ++g) {
+                uint8_t* blk = ggml_out.data() + ((size_t) r * bpr + g) * 36u;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const float* src = vals.data() + (size_t) r * n_in + (size_t) g * 64u + (size_t) sb * 16u;
+                    float amax = 0.0f;
+                    for (int k = 0; k < 16; ++k) amax = std::max(amax, std::fabs(src[k]));
+                    const float raw_sc = (w_scale > 0.0f) ? (amax / (6.0f * w_scale)) : 0.0f;
+                    const uint8_t sc_byte = f32_to_ue4m3(raw_sc);
+                    const float sc_val = ue4m3_to_f32(sc_byte);
+                    const float denom = sc_val * w_scale;
+                    const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                    blk[sb] = sc_byte;
+                    mo_sf_out[(size_t) r * (n_in / 16) + g * 4 + sb] = sc_byte;
+
+                    uint8_t nib[16];
+                    for (int k = 0; k < 16; ++k) {
+                        nib[k] = f32_to_e2m1(src[k] * inv);
+                        deq_out[(size_t) r * n_in + (size_t) g * 64u + (size_t) sb * 16u + k] =
+                            kE2M1[nib[k]] * sc_val * w_scale;
+                    }
+                    // ggml split-half: out[j] = lo(elem j) | hi(elem 8+j)
+                    for (int j = 0; j < 8; ++j) {
+                        blk[4 + sb * 8 + j] = (uint8_t) ((nib[j] & 0x0Fu) | ((nib[8 + j] & 0x0Fu) << 4));
+                    }
+                    // ModelOpt adjacent: out[j] = lo(elem 2j) | hi(elem 2j+1)
+                    uint8_t* mo_p = mo_fp4_out.data() + (size_t) r * (n_in / 2) + (size_t) g * 32u + (size_t) sb * 8u;
+                    for (int j = 0; j < 8; ++j) {
+                        mo_p[j] = (uint8_t) ((nib[2 * j] & 0x0Fu) | ((nib[2 * j + 1] & 0x0Fu) << 4));
+                    }
+                }
+            }
+        }
+    };
+
+    auto cos_and_stats = [](const std::vector<float>& a, const std::vector<float>& b,
+                            float& out_max, double& out_rel_rmse) -> double {
+        CHECK(a.size() == b.size() && !a.empty(), "cos_and_stats size mismatch");
+        double dot = 0.0, na = 0.0, nb = 0.0, sse = 0.0;
+        float mx = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            CHECK(std::isfinite(a[i]) && std::isfinite(b[i]), "non-finite value in Track 3 comparison");
+            dot += (double) a[i] * (double) b[i];
+            na += (double) a[i] * (double) a[i];
+            nb += (double) b[i] * (double) b[i];
+            const double d = (double) a[i] - (double) b[i];
+            sse += d * d;
+            mx = std::max(mx, std::fabs(a[i] - b[i]));
+        }
+        out_max = mx;
+        out_rel_rmse = (nb > 0.0) ? std::sqrt(sse / nb) : std::sqrt(sse);
+        return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+    };
+
+    // ---- Track3-2: kTypeNVFP4 (40) GPU embed_gather (cuda_embed_gather in muse_kernels_norm.cu) with scale != 1 ----
+    // Note: q4_embed_gather lives in qwen4.cu (held at 0-byte diff vs origin/main); Engine routes tok_type == 40u to
+    // cuda_embed_gather while keeping all non-NVFP4 models on q4_embed_gather.
+    {
+        constexpr int kV = 32;
+        constexpr int kE = 256;
+        constexpr int kN = 9;
+        constexpr float kScale = 0.001069568f;
+        CHECK(cuda_embed_gather_type_supported(40u, kE), "Track3-2 cuda_embed_gather_type_supported(40, 256) must be true");
+        CHECK(cuda_embed_gather_type_supported(40u, 192), "Track3-2 cuda_embed_gather_type_supported(40, 192) must be true");
+        CHECK(!cuda_embed_gather_type_supported(40u, 96), "Track3-2 cuda_embed_gather_type_supported(40, 96) must be false");
+
+        const auto h_w = make_weights((size_t) kV * kE, 30021u, 0.35f);
+        std::vector<uint8_t> ggml_w, mo_fp4, mo_sf;
+        std::vector<float> deq_w;
+        pack_nvfp4(h_w, kV, kE, kScale, ggml_w, mo_fp4, mo_sf, deq_w);
+        const size_t row_bytes = (size_t) (kE / 64) * 36u;
+
+        const std::vector<int32_t> h_ids = {0, 7, 31, 13, 0, 22, 5, 19, 31};
+        std::vector<float> ref((size_t) kN * kE, 0.0f);
+        std::vector<float> cpu_row(kE, 0.0f);
+        for (int i = 0; i < kN; ++i) {
+            type_to_floats(40u, ggml_w.data() + (size_t) h_ids[i] * row_bytes, cpu_row.data(), kE);
+            for (int c = 0; c < kE; ++c) {
+                ref[(size_t) i * kE + c] = cpu_row[c] * kScale;
+                CHECK(std::fabs(ref[(size_t) i * kE + c] - deq_w[(size_t) h_ids[i] * kE + c]) < 1e-6f,
+                      "Track3-2 pack_nvfp4 vs type_to_floats mismatch");
+            }
+        }
+
+        void* d_tbl = nullptr;
+        int32_t* d_ids = nullptr;
+        float* d_out = nullptr;
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreate(&st) == cudaSuccess, "Track3-2 stream");
+        CHECK(cudaMalloc(&d_tbl, ggml_w.size()) == cudaSuccess &&
+                  cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)) == cudaSuccess &&
+                  cudaMalloc(&d_out, ref.size() * sizeof(float)) == cudaSuccess,
+              "Track3-2 cudaMalloc");
+        CHECK(cudaMemcpy(d_tbl, ggml_w.data(), ggml_w.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) ==
+                      cudaSuccess,
+              "Track3-2 H2D");
+
+        cuda_embed_gather(d_tbl, 40u, row_bytes, (uint64_t) kV, d_ids, d_out, kE, 1, kN, kScale, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-2 sync");
+
+        std::vector<float> got(ref.size());
+        CHECK(cudaMemcpy(got.data(), d_out, ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+              "Track3-2 D2H");
+        const float diff = max_abs_diff_f32(got, ref);
+        CHECK(diff < 1e-6f, "Track3-2 cuda_embed_gather(40) max_abs exceeded 1e-6");
+        std::printf("  [Track3-2 kTypeNVFP4(40) cuda_embed_gather scale=%.6f] cuda_diff=%.3e PASS\n",
+                    kScale, diff);
+
+        cudaFree(d_tbl);
+        cudaFree(d_ids);
+        cudaFree(d_out);
+        cudaStreamDestroy(st);
+    }
+
+    // ---- Track3-1: Nvfp4LinearCtx repack + cuBLASLt (M=1..1024 + strip4096) + gemv_256t_m1 + swiglu_down + split + Graph ----
+    if (muse_nvfp4_dense::device_supported(0)) {
+        using namespace muse_nvfp4_dense;
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreate(&st) == cudaSuccess, "Track3-1 stream");
+
+        constexpr int K = 256;
+        constexpr int N1 = 256;
+        constexpr int N_non128 = 320;
+        constexpr int N_wide = 8704;  // > 8192 -> triggers strip4096 at M=1024!
+        constexpr int N_ff = 512;
+
+        const auto hw_dyn = make_weights((size_t) N1 * K, 31001u, 0.25f);
+        const auto hw_stat = make_weights((size_t) N1 * K, 31002u, 0.25f);
+        const auto hw_n128 = make_weights((size_t) N_non128 * K, 31003u, 0.25f);
+        const auto hw_wide = make_weights((size_t) N_wide * K, 31004u, 0.18f);
+        const auto hw_dn_stat = make_weights((size_t) N1 * N_ff, 31005u, 0.20f);
+        const auto hw_dn_dyn = make_weights((size_t) N1 * N_ff, 31006u, 0.20f);
+
+        std::vector<uint8_t> g_dyn, g_stat, g_n128, g_wide, g_dn_stat, g_dn_dyn, tmp_f, tmp_s;
+        std::vector<float> dq_dyn, dq_stat, dq_n128, dq_wide, dq_dn_stat, dq_dn_dyn;
+        const float ws_dyn = 0.00137f, ws_stat = 0.00211f, ws_n128 = 0.00153f, ws_wide = 0.00119f;
+        const float ws_dn_s = 0.00171f, ws_dn_d = 0.00193f;
+        const float in_sc_stat = 0.00050f;
+        const float in_sc_dn = 0.00040f;
+
+        pack_nvfp4(hw_dyn, N1, K, ws_dyn, g_dyn, tmp_f, tmp_s, dq_dyn);
+        pack_nvfp4(hw_stat, N1, K, ws_stat, g_stat, tmp_f, tmp_s, dq_stat);
+        pack_nvfp4(hw_n128, N_non128, K, ws_n128, g_n128, tmp_f, tmp_s, dq_n128);
+        pack_nvfp4(hw_wide, N_wide, K, ws_wide, g_wide, tmp_f, tmp_s, dq_wide);
+        pack_nvfp4(hw_dn_stat, N1, N_ff, ws_dn_s, g_dn_stat, tmp_f, tmp_s, dq_dn_stat);
+        pack_nvfp4(hw_dn_dyn, N1, N_ff, ws_dn_d, g_dn_dyn, tmp_f, tmp_s, dq_dn_dyn);
+
+        Nvfp4LinearCtx ctx;
+        Nvfp4Matrix m_dyn, m_stat, m_n128, m_wide, m_dn_stat, m_dn_dyn;
+        for (int pass = 0; pass < 2; ++pass) {
+            ctx.begin_pass(pass, 0);
+            m_dyn = ctx.reserve_or_upload_ggml(pass, g_dyn.data(), N1, K, ws_dyn, 0.0f, false, st);
+            m_stat = ctx.reserve_or_upload_ggml(pass, g_stat.data(), N1, K, ws_stat, in_sc_stat, true, st);
+            m_n128 = ctx.reserve_or_upload_ggml(pass, g_n128.data(), N_non128, K, ws_n128, 0.0f, false, st);
+            m_wide = ctx.reserve_or_upload_ggml(pass, g_wide.data(), N_wide, K, ws_wide, 0.0f, false, st);
+            m_dn_stat = ctx.reserve_or_upload_ggml(pass, g_dn_stat.data(), N1, N_ff, ws_dn_s, in_sc_dn, true, st);
+            m_dn_dyn = ctx.reserve_or_upload_ggml(pass, g_dn_dyn.data(), N1, N_ff, ws_dn_d, 0.0f, false, st);
+        }
+        ctx.end_upload(st);
+        CHECK(ctx.arena_bytes() > 0, "Track3-1 arena_bytes must be > 0");
+
+        const int nk_pairs[] = {N1, K, N_non128, K, N_wide, K, N1, N_ff};
+        const int m_buckets[] = {16, 32, 64, 128, 256, 512, 1024};
+        ctx.prewarm(1024, N_ff, N_wide, nk_pairs, 4, m_buckets, 7, st, false, 1);
+
+        auto cpu_gemm = [](const std::vector<float>& X, const std::vector<float>& W, int M, int N, int Kin) {
+            std::vector<float> Y((size_t) M * N, 0.0f);
+            for (int r = 0; r < M; ++r) {
+                for (int o = 0; o < N; ++o) {
+                    double s = 0.0;
+                    const float* xr = X.data() + (size_t) r * Kin;
+                    const float* wr = W.data() + (size_t) o * Kin;
+                    for (int k = 0; k < Kin; ++k) s += (double) xr[k] * (double) wr[k];
+                    Y[(size_t) r * N + o] = (float) s;
+                }
+            }
+            return Y;
+        };
+
+        float* d_x = nullptr;
+        float* d_y = nullptr;
+        CHECK(cudaMalloc(&d_x, (size_t) 1024 * N_ff * 2u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&d_y, (size_t) 1024 * N_wide * sizeof(float)) == cudaSuccess,
+              "Track3-1 alloc IO");
+
+        // Verify M = 1, 4, 16, 64, 128, 256, 512, 1024.
+        const int test_ms[] = {1, 4, 16, 64, 128, 256, 512, 1024};
+        for (int M : test_ms) {
+            const auto h_x = make_weights((size_t) M * K, 31100u + (uint32_t) M, 0.7f);
+            CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "Track3-1 cp X");
+
+            // Dynamic scale matmul
+            ctx.matmul(m_dyn, d_x, d_y, M, st, 0, false);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync dyn");
+            std::vector<float> got((size_t) M * N1);
+            CHECK(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "Track3-1 D2H dyn");
+            const auto ref = cpu_gemm(h_x, dq_dyn, M, N1, K);
+            float mx = 0.0f;
+            double rr = 0.0;
+            const double c = cos_and_stats(got, ref, mx, rr);
+            if (M == 1) {
+                if (ctx.sm120_plan_active()) {
+                    CHECK(c > 0.990 && rr < 0.14, "Track3-1 sm120 cuBLASLt M=1 dynamic NVFP4 parity diverged");
+                    // Also verify explicit force_gemv_m1=true stays bit-exact W4A32 at M=1 (HEAD_F32 path).
+                    ctx.matmul(m_dyn, d_x, d_y, 1, st, 0, /*force_gemv_m1=*/true);
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync force_gemv M=1");
+                    std::vector<float> got_m1_f32((size_t) N1);
+                    CHECK(cudaMemcpy(got_m1_f32.data(), d_y, got_m1_f32.size() * sizeof(float),
+                                     cudaMemcpyDeviceToHost) == cudaSuccess,
+                          "Track3-1 D2H force_gemv M=1");
+                    CHECK(max_abs_diff_f32(got_m1_f32, ref) < 1e-4f,
+                          "Track3-1 force_gemv_m1 M=1 W4A32 parity exceeded 1e-4");
+                } else {
+                    CHECK(mx < 1e-4f, "Track3-1 gemv_256t_m1 M=1 parity exceeded 1e-4");
+                }
+            } else {
+                CHECK(c > 0.990 && rr < 0.14, "Track3-1 cuBLASLt dynamic NVFP4 parity diverged");
+            }
+
+            // Static input_scale matmul + non-128 N matmul
+            if (M == 4 || M == 16 || M == 128 || M == 512) {
+                ctx.matmul(m_stat, d_x, d_y, M, st, 0, false);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync stat");
+                CHECK(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 D2H stat");
+                const auto ref_s = cpu_gemm(h_x, dq_stat, M, N1, K);
+                float mxs = 0.0f;
+                double rrs = 0.0;
+                const double cs = cos_and_stats(got, ref_s, mxs, rrs);
+                CHECK(cs > 0.990 && rrs < 0.14, "Track3-1 cuBLASLt static input_scale parity diverged");
+
+                ctx.matmul(m_n128, d_x, d_y, M, st, 0, false);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync n128");
+                std::vector<float> got_n128((size_t) M * N_non128);
+                CHECK(cudaMemcpy(got_n128.data(), d_y, got_n128.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "Track3-1 D2H n128");
+                const auto ref_n128 = cpu_gemm(h_x, dq_n128, M, N_non128, K);
+                float mxn = 0.0f;
+                double rrn = 0.0;
+                const double cn = cos_and_stats(got_n128, ref_n128, mxn, rrn);
+                CHECK(cn > 0.990 && rrn < 0.14, "Track3-1 non-128 N parity diverged");
+            }
+
+            // W4A32 forced GEMV for M == 4 (HEAD_F32 path)
+            if (M == 4) {
+                ctx.matmul(m_n128, d_x, d_y, M, st, 0, /*force_gemv_m1=*/true);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync force_gemv");
+                std::vector<float> got_f32((size_t) M * N_non128);
+                CHECK(cudaMemcpy(got_f32.data(), d_y, got_f32.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "Track3-1 D2H force_gemv");
+                const auto ref_f32 = cpu_gemm(h_x, dq_n128, M, N_non128, K);
+                const float df = max_abs_diff_f32(got_f32, ref_f32);
+                CHECK(df < 1e-4f, "Track3-1 force_gemv_m1 M=4 parity exceeded 1e-4");
+            }
+
+            // strip4096 path: N=8704 > 8192 at M=1024!
+            if (M == 1024) {
+                ctx.matmul(m_wide, d_x, d_y, M, st, 0, false);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync strip4096");
+                std::vector<float> got_w((size_t) M * N_wide);
+                CHECK(cudaMemcpy(got_w.data(), d_y, got_w.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 D2H strip4096");
+                // Spot-check first 4 rows and last 4 rows across all 8704 cols (covers all 3 strips: 0..4095, 4096..8191, 8192..8703).
+                std::vector<float> sub_got, sub_ref;
+                for (int r : {0, 1, 511, 1023}) {
+                    for (int o = 0; o < N_wide; ++o) {
+                        double s = 0.0;
+                        const float* xr = h_x.data() + (size_t) r * K;
+                        const float* wr = dq_wide.data() + (size_t) o * K;
+                        for (int k = 0; k < K; ++k) s += (double) xr[k] * (double) wr[k];
+                        sub_got.push_back(got_w[(size_t) r * N_wide + o]);
+                        sub_ref.push_back((float) s);
+                    }
+                }
+                float mxw = 0.0f;
+                double rrw = 0.0;
+                const double cw = cos_and_stats(sub_got, sub_ref, mxw, rrw);
+                CHECK(cw > 0.990 && rrw < 0.14, "Track3-1 strip4096 M=1024 N=8704 parity diverged");
+            }
+        }
+
+        // Verify swiglu_down (M=1 W4A32 + M=16 static & dynamic).
+        for (int M : {1, 16}) {
+            const auto h_gu = make_weights((size_t) M * (2 * N_ff), 31200u + (uint32_t) M, 0.8f);
+            std::vector<float> h_sw((size_t) M * N_ff);
+            for (int r = 0; r < M; ++r) {
+                for (int i = 0; i < N_ff; ++i) {
+                    const float g = h_gu[(size_t) r * (2 * N_ff) + i];
+                    const float u = h_gu[(size_t) r * (2 * N_ff) + N_ff + i];
+                    h_sw[(size_t) r * N_ff + i] = (g / (1.0f + std::exp(-g))) * u;
+                }
+            }
+            CHECK(cudaMemcpy(d_x, h_gu.data(), h_gu.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "Track3-1 cp gu");
+            ctx.swiglu_down(m_dn_stat, d_x, d_y, nullptr, M, N_ff, st, 0);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync swiglu stat");
+            std::vector<float> got_s((size_t) M * N1);
+            CHECK(cudaMemcpy(got_s.data(), d_y, got_s.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "Track3-1 D2H swiglu stat");
+            const auto ref_s = cpu_gemm(h_sw, dq_dn_stat, M, N1, N_ff);
+            float mxs = 0.0f;
+            double rrs = 0.0;
+            const double cs = cos_and_stats(got_s, ref_s, mxs, rrs);
+            if (M == 1 && !ctx.sm120_plan_active()) CHECK(mxs < 1e-4f, "Track3-1 swiglu_down M=1 parity exceeded 1e-4");
+            else CHECK(cs > 0.990 && rrs < 0.14, "Track3-1 swiglu_down static parity diverged");
+
+            ctx.swiglu_down(m_dn_dyn, d_x, d_y, nullptr, M, N_ff, st, 0);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sync swiglu dyn");
+            std::vector<float> got_d((size_t) M * N1);
+            CHECK(cudaMemcpy(got_d.data(), d_y, got_d.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "Track3-1 D2H swiglu dyn");
+            const auto ref_d = cpu_gemm(h_sw, dq_dn_dyn, M, N1, N_ff);
+            float mxd = 0.0f;
+            double rrd = 0.0;
+            const double cd = cos_and_stats(got_d, ref_d, mxd, rrd);
+            if (M == 1 && !ctx.sm120_plan_active()) CHECK(mxd < 1e-4f, "Track3-1 swiglu_down dyn M=1 parity exceeded 1e-4");
+            else CHECK(cd > 0.990 && rrd < 0.14, "Track3-1 swiglu_down dyn parity diverged");
+        }
+
+        // Verify split_qkv_gate bit-exactness (M=17, q_dim=128, kv_dim=64).
+        {
+            constexpr int Msp = 17, Qd = 128, KVd = 64;
+            const int tot = Qd + 2 * KVd + Qd;
+            const auto h_src = make_weights((size_t) Msp * tot, 31300u, 1.5f);
+            float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr;
+            CHECK(cudaMalloc(&dq, (size_t) Msp * Qd * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dk, (size_t) Msp * KVd * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dv, (size_t) Msp * KVd * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dg, (size_t) Msp * Qd * sizeof(float)) == cudaSuccess,
+                  "Track3-1 split alloc");
+            CHECK(cudaMemcpy(d_x, h_src.data(), h_src.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "Track3-1 split H2D");
+            split_qkv_gate(d_x, dq, dk, dv, dg, Msp, Qd, KVd, st);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 split sync");
+            std::vector<float> gq((size_t) Msp * Qd), gk((size_t) Msp * KVd), gv((size_t) Msp * KVd), gg((size_t) Msp * Qd);
+            CHECK(cudaMemcpy(gq.data(), dq, gq.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(gk.data(), dk, gk.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(gv.data(), dv, gv.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(gg.data(), dg, gg.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "Track3-1 split D2H");
+            for (int r = 0; r < Msp; ++r) {
+                const float* row = h_src.data() + (size_t) r * tot;
+                for (int i = 0; i < Qd; ++i) {
+                    CHECK(gq[(size_t) r * Qd + i] == row[i], "Track3-1 split Q mismatch");
+                    CHECK(gg[(size_t) r * Qd + i] == row[Qd + 2 * KVd + i], "Track3-1 split gate mismatch");
+                }
+                for (int i = 0; i < KVd; ++i) {
+                    CHECK(gk[(size_t) r * KVd + i] == row[Qd + i], "Track3-1 split K mismatch");
+                    CHECK(gv[(size_t) r * KVd + i] == row[Qd + KVd + i], "Track3-1 split V mismatch");
+                }
+            }
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dg);
+        }
+
+        // Verify bit-exact CUDA Graph capture & multi-replay across dynamic, static, M=1, and swiglu_down!
+        {
+            constexpr int Mg = 16;
+            float *d_x16 = nullptr, *d_gu16 = nullptr, *d_y1 = nullptr, *d_y2 = nullptr, *d_y3 = nullptr, *d_y4 = nullptr;
+            CHECK(cudaMalloc(&d_x16, (size_t) Mg * K * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&d_gu16, (size_t) Mg * (2 * N_ff) * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&d_y1, (size_t) Mg * N1 * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&d_y2, (size_t) Mg * N1 * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&d_y3, (size_t) N1 * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&d_y4, (size_t) Mg * N1 * sizeof(float)) == cudaSuccess,
+                  "Track3-1 graph alloc");
+
+            auto run_ops = [&]() {
+                ctx.matmul(m_dyn, d_x16, d_y1, Mg, st, 0, false);
+                ctx.matmul(m_stat, d_x16, d_y2, Mg, st, 0, false);
+                ctx.matmul(m_dyn, d_x16, d_y3, 1, st, 0, false);
+                ctx.swiglu_down(m_dn_dyn, d_gu16, d_y4, nullptr, Mg, N_ff, st, 0);
+            };
+            auto read_all = [&]() {
+                std::vector<float> out((size_t) (3 * Mg + 1) * N1);
+                CHECK(cudaMemcpy(out.data(), d_y1, (size_t) Mg * N1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          cudaMemcpy(out.data() + (size_t) Mg * N1, d_y2, (size_t) Mg * N1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          cudaMemcpy(out.data() + (size_t) 2 * Mg * N1, d_y3, (size_t) N1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          cudaMemcpy(out.data() + (size_t) (2 * Mg + 1) * N1, d_y4, (size_t) Mg * N1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 graph D2H");
+                return out;
+            };
+
+            const auto x_a = make_weights((size_t) Mg * K, 31401u, 0.6f);
+            const auto gu_a = make_weights((size_t) Mg * (2 * N_ff), 31402u, 0.7f);
+            CHECK(cudaMemcpy(d_x16, x_a.data(), x_a.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(d_gu16, gu_a.data(), gu_a.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "Track3-1 graph H2D A");
+            run_ops();
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 eager A");
+            const auto eager_a = read_all();
+
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "Track3-1 begin capture");
+            run_ops();
+            CHECK(cudaStreamEndCapture(st, &gr) == cudaSuccess &&
+                      cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0) == cudaSuccess,
+                  "Track3-1 end/instantiate capture");
+            cudaGraphDestroy(gr);
+
+            CHECK(cudaGraphLaunch(gx, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 replay A");
+            const auto graph_a = read_all();
+            CHECK(max_abs_diff_f32(graph_a, eager_a) == 0.0f, "Track3-1 CUDA Graph replay A must be bit-exact vs eager");
+
+            // Replay B with completely different inputs (exercises auto-resetting amax & device alpha inside graph!).
+            const auto x_b = make_weights((size_t) Mg * K, 31501u, 1.1f);
+            const auto gu_b = make_weights((size_t) Mg * (2 * N_ff), 31502u, 1.3f);
+            CHECK(cudaMemcpy(d_x16, x_b.data(), x_b.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(d_gu16, gu_b.data(), gu_b.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "Track3-1 graph H2D B");
+            CHECK(cudaGraphLaunch(gx, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 replay B");
+            const auto graph_b = read_all();
+            run_ops();
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 eager B");
+            const auto eager_b = read_all();
+            CHECK(max_abs_diff_f32(graph_b, eager_b) == 0.0f, "Track3-1 CUDA Graph replay B must be bit-exact vs eager");
+
+            cudaGraphExecDestroy(gx);
+            cudaFree(d_x16); cudaFree(d_gu16); cudaFree(d_y1); cudaFree(d_y2); cudaFree(d_y3); cudaFree(d_y4);
+        }
+
+        // Verify shared for_each_m_slice prewarm + CUDA Graph capture/replay for M=528 (512+16) & M=533 (512+16+5)
+        // AND n_slots=2 slot=1 execution on a fresh context prewarmed with ONLY {528, 533}!
+        {
+            Nvfp4LinearCtx ctx2;
+            Nvfp4Matrix m2_dyn, m2_dn;
+            for (int pass = 0; pass < 2; ++pass) {
+                ctx2.begin_pass(pass, 0);
+                m2_dyn = ctx2.reserve_or_upload_ggml(pass, g_dyn.data(), N1, K, ws_dyn, 0.0f, false, st);
+                m2_dn = ctx2.reserve_or_upload_ggml(pass, g_dn_dyn.data(), N1, N_ff, ws_dn_d, 0.0f, false, st);
+            }
+            ctx2.end_upload(st);
+            const int nk2[] = {N1, K, N1, N_ff};
+            const int mb2[] = {528, 533};
+            ctx2.prewarm(533, N_ff, N1, nk2, 2, mb2, 2, st, /*with_bf16=*/false, /*n_slots=*/2);
+
+            float *dx533 = nullptr, *dgu533 = nullptr, *dy528 = nullptr, *dy533 = nullptr, *dysw533 = nullptr;
+            CHECK(cudaMalloc(&dx533, (size_t) 533 * K * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dgu533, (size_t) 533 * (2 * N_ff) * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dy528, (size_t) 528 * N1 * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dy533, (size_t) 533 * N1 * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dysw533, (size_t) 533 * N1 * sizeof(float)) == cudaSuccess,
+                  "Track3-1 sub-slice graph alloc");
+
+            auto run_sub_ops = [&]() {
+                ctx2.matmul(m2_dyn, dx533, dy528, 528, st, /*slot=*/0, false);
+                ctx2.matmul(m2_dyn, dx533, dy533, 533, st, /*slot=*/1, false);
+                ctx2.swiglu_down(m2_dn, dgu533, dysw533, nullptr, 533, N_ff, st, /*slot=*/1);
+            };
+            auto read_sub_all = [&]() {
+                std::vector<float> out((size_t) (528 + 533 + 533) * N1);
+                CHECK(cudaMemcpy(out.data(), dy528, (size_t) 528 * N1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          cudaMemcpy(out.data() + (size_t) 528 * N1, dy533, (size_t) 533 * N1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          cudaMemcpy(out.data() + (size_t) (528 + 533) * N1, dysw533, (size_t) 533 * N1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 sub-slice D2H");
+                return out;
+            };
+
+            // Capture FIRST before any eager call so missing sub-slice plans (512, 16) would fail immediately!
+            cudaGraph_t gr2 = nullptr;
+            cudaGraphExec_t gx2 = nullptr;
+            CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "Track3-1 sub begin capture");
+            run_sub_ops();
+            CHECK(cudaStreamEndCapture(st, &gr2) == cudaSuccess &&
+                      cudaGraphInstantiate(&gx2, gr2, nullptr, nullptr, 0) == cudaSuccess,
+                  "Track3-1 sub end/instantiate capture");
+            cudaGraphDestroy(gr2);
+
+            for (int rep = 0; rep < 2; ++rep) {
+                const auto hx = make_weights((size_t) 533 * K, 31600u + (uint32_t) rep * 17u, 0.65f + 0.25f * rep);
+                const auto hgu = make_weights((size_t) 533 * (2 * N_ff), 31700u + (uint32_t) rep * 17u, 0.75f);
+                CHECK(cudaMemcpy(dx533, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                          cudaMemcpy(dgu533, hgu.data(), hgu.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "Track3-1 sub H2D");
+                CHECK(cudaGraphLaunch(gx2, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess,
+                      "Track3-1 sub graph launch");
+                const auto got_g = read_sub_all();
+                run_sub_ops();
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 sub eager");
+                const auto got_e = read_sub_all();
+                CHECK(max_abs_diff_f32(got_g, got_e) == 0.0f,
+                      "Track3-1 M=528/533 slot=0/1 graph replay must be bit-exact vs eager");
+
+                // Spot-check tail rows (511, 512, 527, 528, 532) against CPU FP32 reference.
+                std::vector<float> sub_g, sub_r;
+                for (int r : {0, 511, 512, 527, 528, 532}) {
+                    for (int o = 0; o < N1; ++o) {
+                        double s = 0.0;
+                        const float* xr = hx.data() + (size_t) r * K;
+                        const float* wr = dq_dyn.data() + (size_t) o * K;
+                        for (int k = 0; k < K; ++k) s += (double) xr[k] * (double) wr[k];
+                        sub_g.push_back(got_g[(size_t) (528 + r) * N1 + o]);
+                        sub_r.push_back((float) s);
+                    }
+                }
+                float mxs = 0.0f;
+                double rrs = 0.0;
+                const double cs = cos_and_stats(sub_g, sub_r, mxs, rrs);
+                CHECK(cs > 0.990 && rrs < 0.14, "Track3-1 M=533 slot=1 tail-row parity diverged");
+            }
+            cudaGraphExecDestroy(gx2);
+            cudaFree(dx533); cudaFree(dgu533); cudaFree(dy528); cudaFree(dy533); cudaFree(dysw533);
+        }
+
+        // Odd groups64_per_row (K_odd=192 -> 3 groups/row) + odd M (5, 7) proves half-warp hmask shuffle safety
+        // (odd M * odd groups64_per_row puts an active half-warp and an early-returning half-warp in the same warp),
+        // plus fail-closed check when prewarm() was omitted.
+        {
+            constexpr int K_odd = 192;  // 3 * 64 -> odd groups64_per_row
+            constexpr int N_odd = 128;
+            const auto w_od = make_weights((size_t) N_odd * K_odd, 31801u, 0.25f);
+            const auto w_os = make_weights((size_t) N_odd * K_odd, 31802u, 0.25f);
+            const float ws_od = 0.00161f, ws_os = 0.00187f;
+            std::vector<uint8_t> g_od, g_os;
+            std::vector<float> dq_od, dq_os;
+            pack_nvfp4(w_od, N_odd, K_odd, ws_od, g_od, tmp_f, tmp_s, dq_od);
+            pack_nvfp4(w_os, N_odd, K_odd, ws_os, g_os, tmp_f, tmp_s, dq_os);
+            const float in_sc_odd = 0.00050f;
+
+            Nvfp4LinearCtx ctx_odd;
+            Nvfp4Matrix m_od{}, m_os{};
+            for (int pass = 0; pass < 2; ++pass) {
+                ctx_odd.begin_pass(pass, 0);
+                m_od = ctx_odd.reserve_or_upload_ggml(pass, g_od.data(), N_odd, K_odd, ws_od, 0.0f, false, st);
+                m_os = ctx_odd.reserve_or_upload_ggml(pass, g_os.data(), N_odd, K_odd, ws_os, in_sc_odd, true, st);
+            }
+            ctx_odd.end_upload(st);
+
+            float *dx_odd = nullptr, *dgu_odd = nullptr, *dy_odd = nullptr;
+            CHECK(cudaMalloc(&dx_odd, (size_t) 7 * K_odd * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dgu_odd, (size_t) 7 * (2 * K_odd) * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dy_odd, (size_t) 7 * N_odd * sizeof(float)) == cudaSuccess,
+                  "Track3-1 odd alloc");
+
+            // Fail-closed before prewarm(): must throw std::runtime_error instead of launching on null scratch.
+            bool threw_unprewarmed = false;
+            try {
+                ctx_odd.matmul(m_od, dx_odd, dy_odd, 5, st, 0, false);
+            } catch (const std::runtime_error&) {
+                threw_unprewarmed = true;
+            }
+            CHECK(threw_unprewarmed, "Track3-1 unprewarmed matmul(M=5) must fail closed");
+
+            const int nk_odd[] = {N_odd, K_odd};
+            const int mb_odd[] = {5, 7};
+            ctx_odd.prewarm(7, K_odd, N_odd, nk_odd, 1, mb_odd, 2, st, /*with_bf16=*/false, /*n_slots=*/1);
+
+            for (int M : {5, 7}) {
+                const auto hx = make_weights((size_t) M * K_odd, 31810u + (uint32_t) M, 0.7f);
+                const auto hgu = make_weights((size_t) M * (2 * K_odd), 31820u + (uint32_t) M, 0.7f);
+                CHECK(cudaMemcpy(dx_odd, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                          cudaMemcpy(dgu_odd, hgu.data(), hgu.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "Track3-1 odd H2D");
+
+                auto check_odd = [&](const std::vector<float>& got, const std::vector<float>& ref, const char* msg) {
+                    float mx = 0.0f;
+                    double rr = 0.0;
+                    const double c = cos_and_stats(got, ref, mx, rr);
+                    CHECK(c > 0.990 && rr < 0.14, msg);
+                };
+
+                // Dynamic + static matmul
+                const auto ref_d = cpu_gemm(hx, dq_od, M, N_odd, K_odd);
+                const auto ref_s = cpu_gemm(hx, dq_os, M, N_odd, K_odd);
+
+                std::vector<float> got((size_t) M * N_odd);
+                ctx_odd.matmul(m_od, dx_odd, dy_odd, M, st, 0, false);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(got.data(), dy_odd, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 odd dyn matmul");
+                check_odd(got, ref_d, "Track3-1 odd K=192 dyn matmul parity diverged");
+
+                ctx_odd.matmul(m_os, dx_odd, dy_odd, M, st, 0, false);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(got.data(), dy_odd, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 odd stat matmul");
+                check_odd(got, ref_s, "Track3-1 odd K=192 stat matmul parity diverged");
+
+                // Dynamic + static swiglu_down
+                std::vector<float> h_swi((size_t) M * K_odd);
+                for (int r = 0; r < M; ++r) {
+                    for (int k = 0; k < K_odd; ++k) {
+                        const float g = hgu[(size_t) r * (2 * K_odd) + k];
+                        const float u = hgu[(size_t) r * (2 * K_odd) + K_odd + k];
+                        h_swi[(size_t) r * K_odd + k] = (g / (1.0f + std::exp(-g))) * u;
+                    }
+                }
+                const auto ref_sw_d = cpu_gemm(h_swi, dq_od, M, N_odd, K_odd);
+                const auto ref_sw_s = cpu_gemm(h_swi, dq_os, M, N_odd, K_odd);
+
+                ctx_odd.swiglu_down(m_od, dgu_odd, dy_odd, nullptr, M, K_odd, st, 0);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(got.data(), dy_odd, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 odd dyn swiglu_down");
+                check_odd(got, ref_sw_d, "Track3-1 odd K=192 dyn swiglu_down parity diverged");
+
+                ctx_odd.swiglu_down(m_os, dgu_odd, dy_odd, nullptr, M, K_odd, st, 0);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(got.data(), dy_odd, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 odd stat swiglu_down");
+                check_odd(got, ref_sw_s, "Track3-1 odd K=192 stat swiglu_down parity diverged");
+
+                // Graph capture + bit-exact replay on odd M & odd groups64_per_row
+                cudaGraph_t gr_o = nullptr;
+                cudaGraphExec_t gx_o = nullptr;
+                CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                      "Track3-1 odd begin capture");
+                ctx_odd.swiglu_down(m_od, dgu_odd, dy_odd, nullptr, M, K_odd, st, 0);
+                CHECK(cudaStreamEndCapture(st, &gr_o) == cudaSuccess &&
+                          cudaGraphInstantiate(&gx_o, gr_o, nullptr, nullptr, 0) == cudaSuccess,
+                      "Track3-1 odd end/inst capture");
+                cudaGraphDestroy(gr_o);
+                std::vector<float> got_g((size_t) M * N_odd), got_e((size_t) M * N_odd);
+                CHECK(cudaGraphLaunch(gx_o, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(got_g.data(), dy_odd, got_g.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 odd graph launch");
+                ctx_odd.swiglu_down(m_od, dgu_odd, dy_odd, nullptr, M, K_odd, st, 0);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(got_e.data(), dy_odd, got_e.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "Track3-1 odd eager");
+                CHECK(max_abs_diff_f32(got_g, got_e) == 0.0f, "Track3-1 odd K=192 graph replay must be bit-exact");
+                cudaGraphExecDestroy(gx_o);
+            }
+            cudaFree(dx_odd); cudaFree(dgu_odd); cudaFree(dy_odd);
+        }
+
+        // Wide N > 16384 (20992 = 5 * 4096 + 512) at M = 1024 exercises sm_120 strip4096 (both full 4096
+        // strips and non-zero remainder strip) AND verifies repeated prewarm() on already-warmed shapes is
+        // a zero-sync, CUDA Graph capture-safe fast-path no-op.
+        {
+            constexpr int M_s = 1024;
+            constexpr int N_s = 20992;  // > 16384: 5 * 4096 + 512 remainder strip
+            constexpr int K_s = 256;
+            const auto w_s = make_weights((size_t) N_s * K_s, 31901u, 0.20f);
+            const float ws_s = 0.00143f;
+            std::vector<uint8_t> g_s;
+            std::vector<float> dq_s;
+            pack_nvfp4(w_s, N_s, K_s, ws_s, g_s, tmp_f, tmp_s, dq_s);
+
+            Nvfp4LinearCtx ctx_s;
+            Nvfp4Matrix m_s{};
+            for (int pass = 0; pass < 2; ++pass) {
+                ctx_s.begin_pass(pass, 0);
+                m_s = ctx_s.reserve_or_upload_ggml(pass, g_s.data(), N_s, K_s, ws_s, 0.0f, false, st);
+            }
+            ctx_s.end_upload(st);
+
+            const int nk_s[] = {N_s, K_s};
+            const int mb_s[] = {16, M_s};
+            ctx_s.prewarm(M_s, K_s, N_s, nk_s, 1, mb_s, 2, st, /*with_bf16=*/false, /*n_slots=*/1);
+
+            // Second prewarm() on identical warmed shapes must hit 100% cache with zero stream/sync overhead.
+            const auto t_pw_hit0 = std::chrono::steady_clock::now();
+            ctx_s.prewarm(M_s, K_s, N_s, nk_s, 1, mb_s, 2, st, /*with_bf16=*/false, /*n_slots=*/1);
+            const double pw_hit_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pw_hit0).count();
+            CHECK(pw_hit_ms < 2.0, "Track3-1 repeated prewarm() on already-warmed shapes must be zero-sync fast path");
+
+            float *dx_s = nullptr, *dy_s = nullptr;
+            CHECK(cudaMalloc(&dx_s, (size_t) M_s * K_s * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dy_s, (size_t) M_s * N_s * sizeof(float)) == cudaSuccess,
+                  "Track3-1 strip20k alloc");
+            const auto hx_s = make_weights((size_t) M_s * K_s, 31902u, 0.7f);
+            CHECK(cudaMemcpy(dx_s, hx_s.data(), hx_s.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "Track3-1 strip20k H2D");
+
+            ctx_s.matmul(m_s, dx_s, dy_s, M_s, st, 0, false);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "Track3-1 strip20k sync");
+            std::vector<float> got_s((size_t) M_s * N_s);
+            CHECK(cudaMemcpy(got_s.data(), dy_s, got_s.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "Track3-1 strip20k D2H");
+            std::vector<float> sub_got, sub_ref;
+            for (int r : {0, 1, 511, 1023}) {
+                for (int o = 0; o < N_s; ++o) {
+                    double acc = 0.0;
+                    const float* xr = hx_s.data() + (size_t) r * K_s;
+                    const float* wr = dq_s.data() + (size_t) o * K_s;
+                    for (int k = 0; k < K_s; ++k) acc += (double) xr[k] * (double) wr[k];
+                    sub_got.push_back(got_s[(size_t) r * N_s + o]);
+                    sub_ref.push_back((float) acc);
+                }
+            }
+            float mxs20 = 0.0f;
+            double rrs20 = 0.0;
+            const double cs20 = cos_and_stats(sub_got, sub_ref, mxs20, rrs20);
+            CHECK(cs20 > 0.990 && rrs20 < 0.14, "Track3-1 strip4096 M=1024 N=20992 (>16384) parity diverged");
+
+            // Calling prewarm() on warmed shapes inside CUDA Graph capture must succeed cleanly with bit-exact replay.
+            cudaGraph_t gr_pw = nullptr;
+            cudaGraphExec_t gx_pw = nullptr;
+            CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                  "Track3-1 warmed prewarm begin capture");
+            ctx_s.prewarm(M_s, K_s, N_s, nk_s, 1, mb_s, 2, st, /*with_bf16=*/false, /*n_slots=*/1);
+            ctx_s.matmul(m_s, dx_s, dy_s, 16, st, 0, false);
+            CHECK(cudaStreamEndCapture(st, &gr_pw) == cudaSuccess &&
+                      cudaGraphInstantiate(&gx_pw, gr_pw, nullptr, nullptr, 0) == cudaSuccess,
+                  "Track3-1 warmed prewarm end/inst capture");
+            cudaGraphDestroy(gr_pw);
+            std::vector<float> got_pw_g((size_t) 16 * N_s), got_pw_e((size_t) 16 * N_s);
+            CHECK(cudaGraphLaunch(gx_pw, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+                      cudaMemcpy(got_pw_g.data(), dy_s, got_pw_g.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "Track3-1 warmed prewarm graph launch");
+            ctx_s.matmul(m_s, dx_s, dy_s, 16, st, 0, false);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                      cudaMemcpy(got_pw_e.data(), dy_s, got_pw_e.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "Track3-1 warmed prewarm eager");
+            CHECK(max_abs_diff_f32(got_pw_g, got_pw_e) == 0.0f,
+                  "Track3-1 warmed prewarm graph replay must be bit-exact vs eager");
+            cudaGraphExecDestroy(gx_pw);
+
+            cudaFree(dx_s);
+            cudaFree(dy_s);
+        }
+
+        cudaFree(d_x);
+        cudaFree(d_y);
+        cudaStreamDestroy(st);
+        std::printf("  [Track3-1 Nvfp4LinearCtx M=1..1024 + strip4096(8K+20K) + prewarm-hit-nosync + swiglu_down + split + M=528/533 slot0/1 + odd K=192 M=5/7 Graph bit-exact] PASS\n");
+    } else {
+        std::printf("  [Track3-1 Nvfp4LinearCtx] skipped (non-SM120 device)\n");
+    }
+
+    // Helper: write a synthetic ModelOpt NVFP4 DFlash-2 checkpoint directory.
+    struct MoStTensor {
+        std::string name;
+        std::string dtype;
+        std::vector<int64_t> shape;
+        std::vector<uint8_t> bytes;
+    };
+    auto write_safetensors_mixed = [](const std::string& path, const std::vector<MoStTensor>& ts) {
+        std::ostringstream hdr;
+        hdr << "{";
+        uint64_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            const auto& t = ts[i];
+            if (i) hdr << ",";
+            hdr << "\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
+            for (size_t j = 0; j < t.shape.size(); ++j) hdr << (j ? "," : "") << t.shape[j];
+            hdr << "],\"data_offsets\":[" << off << "," << (off + t.bytes.size()) << "]}";
+            off += t.bytes.size();
+        }
+        hdr << "}";
+        std::string h = hdr.str();
+        while (h.size() % 8 != 0) h.push_back(' ');
+        const uint64_t hlen = (uint64_t) h.size();
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        CHECK((bool) out, "Track3 cannot open mixed safetensors");
+        out.write(reinterpret_cast<const char*>(&hlen), 8);
+        out.write(h.data(), (std::streamsize) h.size());
+        for (const auto& t : ts) {
+            if (!t.bytes.empty())
+                out.write(reinterpret_cast<const char*>(t.bytes.data()), (std::streamsize) t.bytes.size());
+        }
+        out.flush();
+        CHECK((bool) out, "Track3 failed writing mixed safetensors");
+    };
+
+    auto build_synthetic_nvfp4_df2_dir = [&](const std::string& dir, int n_embd, int n_vocab, int block_size,
+                                             const std::vector<int>& taps, uint32_t seed,
+                                             uint8_t bad_sf_byte = 0u) {
+        ensure_dir(dir);
+        const int L = 2;
+        const int NH = 4;
+        const int NKV = 2;
+        const int HD = 128;
+        const int I = 512;
+        const int ks = 2;
+        const int grp = 32;
+        const int rank = 256;
+        const int topk = 16;
+        const int HQ = NH * HD;
+        const int KV = NKV * HD;
+        const int TAP_N = (int) taps.size() * n_embd;
+        const int DYN_R = 2 * ks * (n_embd / grp);
+
+        std::vector<MoStTensor> ts;
+        uint32_t s = seed;
+        auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, float sc, float bias = 0.0f) {
+            int64_t nel = 1;
+            for (int64_t d : shape) nel *= d;
+            const auto vals = make_weights((size_t) nel, s++, sc, bias);
+            std::vector<uint8_t> raw((size_t) nel * 2u);
+            for (int64_t i = 0; i < nel; ++i) {
+                const uint16_t b = bf16_of(vals[(size_t) i]);
+                std::memcpy(raw.data() + (size_t) i * 2u, &b, 2);
+            }
+            ts.push_back({name, "BF16", std::move(shape), std::move(raw)});
+        };
+        auto add_nv4 = [&](const std::string& prefix, int n_out, int n_in, float w_scale, bool poison_sf = false) {
+            const auto vals = make_weights((size_t) n_out * n_in, s++, 0.04f);
+            std::vector<uint8_t> g_tmp, mo_fp4, mo_sf;
+            std::vector<float> dq_tmp;
+            pack_nvfp4(vals, n_out, n_in, w_scale, g_tmp, mo_fp4, mo_sf, dq_tmp);
+            if (poison_sf && !mo_sf.empty()) mo_sf[0] = bad_sf_byte;
+            ts.push_back({prefix + ".weight", "U8", {n_out, n_in / 2}, std::move(mo_fp4)});
+            ts.push_back({prefix + ".weight_scale", "F8_E4M3", {n_out, n_in / 16}, std::move(mo_sf)});
+            std::vector<uint8_t> ws_b(4);
+            std::memcpy(ws_b.data(), &w_scale, 4);
+            ts.push_back({prefix + ".weight_scale_2", "F32", {}, std::move(ws_b)});
+        };
+
+        add_nv4("fc", n_embd, TAP_N, 0.0014f, bad_sf_byte != 0u);
+        add_bf16("hidden_norm.weight", {n_embd}, 0.1f, 1.0f);
+        add_bf16("norm.weight", {n_embd}, 0.1f, 1.0f);
+        add_bf16("candidate_selector.hidden_projection.weight", {rank, n_embd}, 0.04f);
+        add_bf16("candidate_selector.predecessor_codebook", {n_vocab, rank}, 0.1f);
+        add_bf16("candidate_selector.successor_codebook", {n_vocab, rank}, 0.1f);
+
+        for (int l = 0; l < L; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            add_bf16(p + "input_layernorm.weight", {n_embd}, 0.1f, 1.0f);
+            add_bf16(p + "post_attention_layernorm.weight", {n_embd}, 0.1f, 1.0f);
+            add_bf16(p + "self_attn.q_norm.weight", {HD}, 0.1f, 1.0f);
+            add_bf16(p + "self_attn.k_norm.weight", {HD}, 0.1f, 1.0f);
+            add_bf16(p + "attention_conv.base_kernel", {4, n_embd}, 0.15f);
+            add_bf16(p + "mlp_conv.base_kernel", {4, n_embd}, 0.15f);
+            add_bf16(p + "attention_conv.kernel_projection.weight", {DYN_R, n_embd}, 0.03f);
+            add_bf16(p + "mlp_conv.kernel_projection.weight", {DYN_R, n_embd}, 0.03f);
+            // Shared weight_scale_2 across (q, k, v) and (gate, up) matching real Muse assistant.
+            const float ws_qkv = 0.00125f + 0.0001f * (float) l;
+            const float ws_gu = 0.00155f + 0.0001f * (float) l;
+            add_nv4(p + "self_attn.q_proj", HQ, n_embd, ws_qkv);
+            add_nv4(p + "self_attn.k_proj", KV, n_embd, ws_qkv);
+            add_nv4(p + "self_attn.v_proj", KV, n_embd, ws_qkv);
+            add_nv4(p + "self_attn.o_proj", n_embd, HQ, 0.00135f);
+            add_nv4(p + "mlp.gate_proj", I, n_embd, ws_gu);
+            add_nv4(p + "mlp.up_proj", I, n_embd, ws_gu);
+            add_nv4(p + "mlp.down_proj", n_embd, I, 0.00145f);
+        }
+        write_safetensors_mixed(join_path(dir, "model.safetensors"), ts);
+
+        std::ostringstream cfg;
+        cfg << "{\n"
+            << "  \"architectures\": [\"DFlash2DraftModel\"],\n"
+            << "  \"model_type\": \"qwen3\",\n"
+            << "  \"hidden_size\": " << n_embd << ",\n"
+            << "  \"num_hidden_layers\": " << L << ",\n"
+            << "  \"num_attention_heads\": " << NH << ",\n"
+            << "  \"num_key_value_heads\": " << NKV << ",\n"
+            << "  \"head_dim\": " << HD << ",\n"
+            << "  \"intermediate_size\": " << I << ",\n"
+            << "  \"vocab_size\": " << n_vocab << ",\n"
+            << "  \"block_size\": " << block_size << ",\n"
+            << "  \"use_sliding_window\": true,\n"
+            << "  \"sliding_window\": 128,\n"
+            << "  \"is_causal\": false,\n"
+            << "  \"rope_theta\": 500000,\n"
+            << "  \"rms_norm_eps\": 1e-5,\n"
+            << "  \"dflash_config\": {\n"
+            << "    \"block_size\": " << block_size << ",\n"
+            << "    \"mask_token_id\": 0,\n"
+            << "    \"conv_kernel_size\": " << ks << ",\n"
+            << "    \"conv_group_size\": " << grp << ",\n"
+            << "    \"selector_rank\": " << rank << ",\n"
+            << "    \"selector_top_k\": " << topk << ",\n"
+            << "    \"target_layer_ids\": [";
+        for (size_t i = 0; i < taps.size(); ++i) cfg << (i ? ", " : "") << taps[i];
+        cfg << "]\n"
+            << "  }\n"
+            << "}\n";
+        std::ofstream cf(join_path(dir, "config.json"), std::ios::binary | std::ios::trunc);
+        cf << cfg.str();
+        cf.flush();
+        CHECK((bool) cf, "Track3 failed writing nvfp4 df2 config.json");
+    };
+
+    // ---- Track3-3: Synthetic ModelOpt NVFP4 DFlash-2 + bind_nvfp4_head + C=16(nd=15) & C=32(nd=7) Graph replay ----
+    const std::string df2_nv4_dir = join_path(tmp, "wave2_track3_df2_nvfp4");
+    if (muse_nvfp4_dense::device_supported(0)) {
+        constexpr int H = 512;
+        constexpr int V = 256;
+        constexpr int B = 16;
+        const std::vector<int> taps = {0, 1};
+        const int tap_n = (int) taps.size() * H;
+        build_synthetic_nvfp4_df2_dir(df2_nv4_dir, H, V, B, taps, 33001u);
+
+        // Fail-closed check: sign bit (0x80) and NaN (0x7F) in UE4M3 weight_scale must reject cleanly.
+        for (uint8_t bad_b : {uint8_t(0x80u), uint8_t(0x7Fu)}) {
+            const std::string bad_dir = join_path(tmp, "wave2_track3_bad_sf_" + std::to_string((int) bad_b));
+            build_synthetic_nvfp4_df2_dir(bad_dir, H, V, B, taps, 33009u, bad_b);
+            DFlash2Drafter bad_df;
+            DFlash2Drafter::LoadOptions bopt;
+            bopt.target_n_layer = 2;
+            bopt.target_n_embd = H;
+            bopt.target_n_vocab = V;
+            std::string berr;
+            CHECK(!bad_df.load(bad_dir, 0, berr, bopt),
+                  "Track3-3 malformed NVFP4 weight_scale (sign/NaN) must fail closed");
+        }
+
+        // Build persistent NVFP4 token_embd (ggml) and lm_head (Nvfp4LinearCtx).
+        const float tok_sc = 0.00107f;
+        const float head_sc = 0.00131f;
+        const auto h_emb = make_weights((size_t) V * H, 33101u, 0.30f);
+        const auto h_hd = make_weights((size_t) V * H, 33102u, 0.25f);
+        std::vector<uint8_t> g_emb, g_hd, tf, ts;
+        std::vector<float> dq_emb, dq_hd;
+        pack_nvfp4(h_emb, V, H, tok_sc, g_emb, tf, ts, dq_emb);
+        pack_nvfp4(h_hd, V, H, head_sc, g_hd, tf, ts, dq_hd);
+
+        void* d_emb = nullptr;
+        CHECK(cudaMalloc(&d_emb, g_emb.size()) == cudaSuccess && h2d_sync(d_emb, g_emb.data(), g_emb.size()),
+              "Track3-3 alloc/cp NVFP4 tok_embd");
+        const size_t emb_row_b = (size_t) (H / 64) * 36u;
+
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreate(&st) == cudaSuccess, "Track3-3 stream");
+        muse_nvfp4_dense::Nvfp4LinearCtx head_ctx;
+        muse_nvfp4_dense::Nvfp4Matrix head_mat;
+        for (int pass = 0; pass < 2; ++pass) {
+            head_ctx.begin_pass(pass, 0);
+            head_mat = head_ctx.reserve_or_upload_ggml(pass, g_hd.data(), V, H, head_sc, 0.0f, false, st);
+        }
+        head_ctx.end_upload(st);
+
+        DFlash2Drafter df;
+        DFlash2Drafter::LoadOptions lopt;
+        lopt.quant = DFlash2Drafter::WeightQuant::kAuto;
+        lopt.head_screen = true;  // Must be bypassed by bind_nvfp4_head!
+        lopt.target_n_layer = 2;
+        lopt.target_n_embd = H;
+        lopt.target_n_vocab = V;
+        std::string err;
+        CHECK(df.load(df2_nv4_dir, 0, err, lopt), ("Track3-3 load failed: " + err).c_str());
+        CHECK(df.weight_quant() == DFlash2Drafter::WeightQuant::kNVFP4, "Track3-3 expected WeightQuant::kNVFP4");
+        CHECK(std::strcmp(df.weight_quant_name(), "NVFP4") == 0, "Track3-3 expected weight_quant_name == NVFP4");
+        CHECK(df.bind_embed_fn(
+                  [d_emb, emb_row_b, tok_sc](const int32_t* tok_dev, int n, float* out_dev, void* stream) {
+                      cuda_embed_gather(d_emb, 40u, emb_row_b, (uint64_t) V, tok_dev, out_dev, H, 1, n, tok_sc, stream);
+                  },
+                  err),
+              ("Track3-3 bind_embed_fn failed: " + err).c_str());
+        CHECK(df.uses_device_embed(), "Track3-3 uses_device_embed() must be true for kCallback");
+        CHECK(df.bind_nvfp4_head(head_mat, err), ("Track3-3 bind_nvfp4_head failed: " + err).c_str());
+        CHECK(!df.head_screen(), "Track3-3 bind_nvfp4_head must bypass 2-bit DraftHeadScreen");
+        // Verify warm_commit() prewarms NVFP4 before prepare() is ever called.
+        CHECK(df.warm_commit(err), ("Track3-3 warm_commit before prepare failed: " + err).c_str());
+        CHECK(df.prepare(df.landing(), err), ("Track3-3 prepare failed: " + err).c_str());
+
+        // Solo capture + deterministic replay check.
+        const auto h_pfx = make_weights((size_t) 20 * tap_n, 33201u, 0.2f);
+        const auto h_new = make_weights((size_t) 4 * tap_n, 33202u, 0.2f);
+        float* d_ctx = nullptr;
+        CHECK(cudaMalloc(&d_ctx, h_pfx.size() * sizeof(float)) == cudaSuccess &&
+                  h2d_sync(d_ctx, h_pfx.data(), h_pfx.size() * sizeof(float)),
+              "Track3-3 cp solo pfx");
+        CHECK(df.context(d_ctx, 20, 0, err), ("Track3-3 solo context failed: " + err).c_str());
+        CHECK(h2d_sync(df.landing(), h_new.data(), h_new.size() * sizeof(float)), "Track3-3 cp landing");
+        int32_t s_tok1[15] = {}, s_tok2[15] = {};
+        float s_pr1[15] = {}, s_pr2[15] = {};
+        CHECK(df.draft(df.landing(), 4, 20, 17, s_tok1, s_pr1, err), ("Track3-3 solo draft1 failed: " + err).c_str());
+        // Re-run identically from clean ring -> exact bit-for-bit match!
+        df.reset();
+        CHECK(df.context(d_ctx, 20, 0, err), "Track3-3 solo context2");
+        CHECK(h2d_sync(df.landing(), h_new.data(), h_new.size() * sizeof(float)), "Track3-3 cp landing2");
+        CHECK(df.draft(df.landing(), 4, 20, 17, s_tok2, s_pr2, err), ("Track3-3 solo draft2 failed: " + err).c_str());
+        for (int j = 0; j < 15; ++j) {
+            CHECK(s_tok1[j] >= 0 && s_tok1[j] < V && std::isfinite(s_pr1[j]) && s_pr1[j] >= 0.0f && s_pr1[j] <= 1.0001f,
+                  "Track3-3 solo invalid token/prob");
+            CHECK(s_tok1[j] == s_tok2[j] && s_pr1[j] == s_pr2[j], "Track3-3 solo replay must be deterministic");
+        }
+        // Near-max_context set_max_drafts(14) & (8) without re-calling prepare(): proves prewarm_nv4_for_solo()
+        // pre-caches all m in 8..block_size-1 BF16 selector plans so CUDA Graph re-capture never hits heuristic miss.
+        for (int nd_sub : {14, 8}) {
+            df.set_max_drafts(nd_sub);
+            df.reset();
+            CHECK(df.context(d_ctx, 20, 0, err), "Track3-3 set_max_drafts context");
+            CHECK(h2d_sync(df.landing(), h_new.data(), h_new.size() * sizeof(float)), "Track3-3 set_max_drafts landing");
+            int32_t sub_tok1[15] = {}, sub_tok2[15] = {};
+            float sub_pr1[15] = {}, sub_pr2[15] = {};
+            CHECK(df.draft(df.landing(), 4, 20, 17, sub_tok1, sub_pr1, err),
+                  ("Track3-3 set_max_drafts(" + std::to_string(nd_sub) + ") draft1 failed: " + err).c_str());
+            df.reset();
+            CHECK(df.context(d_ctx, 20, 0, err), "Track3-3 set_max_drafts context2");
+            CHECK(h2d_sync(df.landing(), h_new.data(), h_new.size() * sizeof(float)), "Track3-3 set_max_drafts landing2");
+            CHECK(df.draft(df.landing(), 4, 20, 17, sub_tok2, sub_pr2, err),
+                  ("Track3-3 set_max_drafts(" + std::to_string(nd_sub) + ") draft2 failed: " + err).c_str());
+            for (int j = 0; j < nd_sub; ++j) {
+                CHECK(sub_tok1[j] >= 0 && sub_tok1[j] < V && std::isfinite(sub_pr1[j]) &&
+                          sub_pr1[j] >= 0.0f && sub_pr1[j] <= 1.0001f,
+                      "Track3-3 set_max_drafts invalid token/prob");
+                CHECK(sub_tok1[j] == sub_tok2[j] && sub_pr1[j] == sub_pr2[j],
+                      "Track3-3 set_max_drafts graph replay must be deterministic");
+            }
+        }
+        df.set_max_drafts(15);
+        cudaFree(d_ctx);
+
+        // Batched NVFP4 DF2 at C=16 (B_eff=16, nd=15) and C=32 (B_eff=16, nd=7): capture + replay + solo parity!
+        struct Nv4BatchCase {
+            int C;
+            int nd;
+            const char* label;
+        };
+        const Nv4BatchCase cases[] = {
+            {16, 15, "C16_B16_nd15"},
+            {32, 7, "C32_B16_nd7"},
+        };
+        for (const auto& bc : cases) {
+            std::vector<int> pfx_lens(bc.C), n1_lens(bc.C), n2_lens(bc.C);
+            std::vector<int> n1_off(bc.C), n2_off(bc.C);
+            std::vector<int32_t> anc1(bc.C), anc2(bc.C);
+            int tot_n1 = 0, tot_n2 = 0;
+            for (int s = 0; s < bc.C; ++s) {
+                pfx_lens[s] = 10 + (s % 5);
+                n1_lens[s] = 1 + (s % 4);
+                n2_lens[s] = 1 + ((s + 2) % 4);
+                n1_off[s] = tot_n1;
+                tot_n1 += n1_lens[s];
+                n2_off[s] = tot_n2;
+                tot_n2 += n2_lens[s];
+                anc1[s] = (int32_t) ((s * 13 + 7) % (V - 1) + 1);
+                anc2[s] = (int32_t) ((s * 17 + 11) % (V - 1) + 1);
+            }
+            const auto h_n1 = make_weights((size_t) tot_n1 * tap_n, 33300u + (uint32_t) bc.C, 0.2f);
+            const auto h_n2 = make_weights((size_t) tot_n2 * tap_n, 33400u + (uint32_t) bc.C, 0.2f);
+            std::vector<std::vector<float>> h_pfxs(bc.C);
+            for (int s = 0; s < bc.C; ++s) {
+                h_pfxs[s] = make_weights((size_t) pfx_lens[s] * tap_n, 33500u + (uint32_t) (bc.C * 64 + s), 0.2f);
+            }
+
+            // Build per-slot solo references for both rounds.
+            std::vector<int32_t> ref1_tok((size_t) bc.C * 15), ref2_tok((size_t) bc.C * 15);
+            std::vector<float> ref1_pr((size_t) bc.C * 15), ref2_pr((size_t) bc.C * 15);
+            float* d_tmp = nullptr;
+            CHECK(cudaMalloc(&d_tmp, (size_t) 32 * tap_n * sizeof(float)) == cudaSuccess, "Track3-3 d_tmp");
+            for (int s = 0; s < bc.C; ++s) {
+                df.reset();
+                CHECK(h2d_sync(d_tmp, h_pfxs[s].data(), h_pfxs[s].size() * sizeof(float)), "Track3-3 ref pfx H2D");
+                CHECK(df.context(d_tmp, pfx_lens[s], 0, err), "Track3-3 ref ctx");
+                CHECK(h2d_sync(df.landing(), h_n1.data() + (size_t) n1_off[s] * tap_n,
+                               (size_t) n1_lens[s] * tap_n * sizeof(float)),
+                      "Track3-3 ref n1 H2D");
+                CHECK(df.draft(df.landing(), n1_lens[s], pfx_lens[s], anc1[s],
+                               ref1_tok.data() + (size_t) s * 15, ref1_pr.data() + (size_t) s * 15, err),
+                      "Track3-3 ref draft1");
+                CHECK(h2d_sync(df.landing(), h_n2.data() + (size_t) n2_off[s] * tap_n,
+                               (size_t) n2_lens[s] * tap_n * sizeof(float)),
+                      "Track3-3 ref n2 H2D");
+                CHECK(df.draft(df.landing(), n2_lens[s], pfx_lens[s] + n1_lens[s], anc2[s],
+                               ref2_tok.data() + (size_t) s * 15, ref2_pr.data() + (size_t) s * 15, err),
+                      "Track3-3 ref draft2");
+            }
+
+            // Seed per-slot KV rings for batched execution.
+            for (int s = 0; s < bc.C; ++s) {
+                df.reset_slot(s);
+                CHECK(h2d_sync(d_tmp, h_pfxs[s].data(), h_pfxs[s].size() * sizeof(float)), "Track3-3 slot pfx H2D");
+                CHECK(df.context_slot(s, d_tmp, pfx_lens[s], 0, err), "Track3-3 context_slot");
+            }
+            cudaFree(d_tmp);
+
+            float* d_bl = df.batch_landing(err);
+            CHECK(d_bl != nullptr, "Track3-3 batch_landing null");
+            std::vector<DFlash2Drafter::BatchSlotReq> reqs((size_t) bc.C);
+            for (int s = 0; s < bc.C; ++s) {
+                reqs[s] = {s, n1_off[s], n1_lens[s], pfx_lens[s], anc1[s]};
+            }
+            CHECK(h2d_sync(d_bl, h_n1.data(), h_n1.size() * sizeof(float)), "Track3-3 bl n1");
+            std::vector<int32_t> got_tok((size_t) bc.C * 15, -1);
+            std::vector<float> got_pr((size_t) bc.C * 15, 0.0f);
+            CHECK(df.draft_batch(d_bl, reqs.data(), bc.C, got_tok.data(), got_pr.data(), 15, err, bc.nd),
+                  ("Track3-3 round1 draft_batch failed: " + err).c_str());
+            const size_t g_after1 = df.debug_batch_slot_graph_count();
+            CHECK(g_after1 >= 1, "Track3-3 round1 must capture batch CUDA Graph");
+
+            int tok_match1 = 0;
+            double sum_pr1 = 0.0;
+            for (int s = 0; s < bc.C; ++s) {
+                for (int j = 0; j < bc.nd; ++j) {
+                    const int32_t gt = got_tok[(size_t) s * 15 + j];
+                    const float gp = got_pr[(size_t) s * 15 + j];
+                    CHECK(gt >= 0 && gt < V && std::isfinite(gp) && gp >= 0.0f && gp <= 1.0001f,
+                          "Track3-3 round1 invalid output");
+                    if (gt == ref1_tok[(size_t) s * 15 + j]) ++tok_match1;
+                    sum_pr1 += std::fabs((double) gp - (double) ref1_pr[(size_t) s * 15 + j]);
+                }
+            }
+            const double mean_pr1 = sum_pr1 / (double) (bc.C * bc.nd);
+            // Dynamic per-batch NVFP4 amax shares g_x across all C*16 rows vs solo's 16 rows:
+            // verify strong >50% exact argmax token agreement (chance = 0.4%) and low mean prob delta.
+            CHECK(tok_match1 * 2 >= bc.C * bc.nd && mean_pr1 < 0.10,
+                  "Track3-3 round1 batched NVFP4 diverged from solo reference");
+
+            // Round 2: CUDA Graph replay (must NOT recapture) + compare against fresh eager round-2!
+            for (int s = 0; s < bc.C; ++s) {
+                reqs[s] = {s, n2_off[s], n2_lens[s], pfx_lens[s] + n1_lens[s], anc2[s]};
+            }
+            CHECK(h2d_sync(d_bl, h_n2.data(), h_n2.size() * sizeof(float)), "Track3-3 bl n2");
+            std::vector<int32_t> got_tok2((size_t) bc.C * 15, -1);
+            std::vector<float> got_pr2((size_t) bc.C * 15, 0.0f);
+            CHECK(df.draft_batch(d_bl, reqs.data(), bc.C, got_tok2.data(), got_pr2.data(), 15, err, bc.nd),
+                  ("Track3-3 round2 draft_batch failed: " + err).c_str());
+            CHECK(df.debug_batch_slot_graph_count() == g_after1, "Track3-3 round2 must replay cached batch CUDA Graph");
+
+            int tok_match2 = 0;
+            double sum_pr2 = 0.0;
+            for (int s = 0; s < bc.C; ++s) {
+                for (int j = 0; j < bc.nd; ++j) {
+                    const int32_t gt = got_tok2[(size_t) s * 15 + j];
+                    const float gp = got_pr2[(size_t) s * 15 + j];
+                    CHECK(gt >= 0 && gt < V && std::isfinite(gp) && gp >= 0.0f && gp <= 1.0001f,
+                          "Track3-3 round2 invalid output");
+                    if (gt == ref2_tok[(size_t) s * 15 + j]) ++tok_match2;
+                    sum_pr2 += std::fabs((double) gp - (double) ref2_pr[(size_t) s * 15 + j]);
+                }
+            }
+            const double mean_pr2 = sum_pr2 / (double) (bc.C * bc.nd);
+            if (!(tok_match2 * 2 >= bc.C * bc.nd && mean_pr2 < 0.10)) {
+                std::fprintf(stderr, "Track3-3 diag %s r1=(%d/%d, mean=%.4f) r2=(%d/%d, mean=%.4f) s0: [%d/%.4f vs %d/%.4f] [%d/%.4f vs %d/%.4f]\n",
+                             bc.label, tok_match1, bc.C * bc.nd, mean_pr1, tok_match2, bc.C * bc.nd, mean_pr2,
+                             got_tok2[0], got_pr2[0], ref2_tok[0], ref2_pr[0],
+                             got_tok2[1], got_pr2[1], ref2_tok[1], ref2_pr[1]);
+            }
+            CHECK(tok_match2 * 2 >= bc.C * bc.nd && mean_pr2 < 0.10,
+                  "Track3-3 round2 graph replay diverged from solo reference");
+
+            // Re-seed slots and replay round 1 + round 2 with the exact same cached graph -> MUST be 0-ULP bit-exact!
+            CHECK(cudaMalloc(&d_tmp, (size_t) 32 * tap_n * sizeof(float)) == cudaSuccess, "Track3-3 d_tmp2");
+            for (int s = 0; s < bc.C; ++s) {
+                df.reset_slot(s);
+                CHECK(h2d_sync(d_tmp, h_pfxs[s].data(), h_pfxs[s].size() * sizeof(float)), "Track3-3 slot2 pfx H2D");
+                CHECK(df.context_slot(s, d_tmp, pfx_lens[s], 0, err), "Track3-3 context_slot2");
+            }
+            cudaFree(d_tmp);
+            for (int s = 0; s < bc.C; ++s) reqs[s] = {s, n1_off[s], n1_lens[s], pfx_lens[s], anc1[s]};
+            CHECK(h2d_sync(d_bl, h_n1.data(), h_n1.size() * sizeof(float)), "Track3-3 bl n1 rep");
+            std::vector<int32_t> rep_tok1((size_t) bc.C * 15, -1), rep_tok2((size_t) bc.C * 15, -1);
+            std::vector<float> rep_pr1((size_t) bc.C * 15, 0.0f), rep_pr2((size_t) bc.C * 15, 0.0f);
+            CHECK(df.draft_batch(d_bl, reqs.data(), bc.C, rep_tok1.data(), rep_pr1.data(), 15, err, bc.nd),
+                  "Track3-3 replay1");
+            for (int s = 0; s < bc.C; ++s) reqs[s] = {s, n2_off[s], n2_lens[s], pfx_lens[s] + n1_lens[s], anc2[s]};
+            CHECK(h2d_sync(d_bl, h_n2.data(), h_n2.size() * sizeof(float)), "Track3-3 bl n2 rep");
+            CHECK(df.draft_batch(d_bl, reqs.data(), bc.C, rep_tok2.data(), rep_pr2.data(), 15, err, bc.nd),
+                  "Track3-3 replay2");
+            CHECK(df.debug_batch_slot_graph_count() == g_after1, "Track3-3 repeat must keep exact cached graph");
+            float rep_max = 0.0f;
+            for (int s = 0; s < bc.C; ++s) {
+                for (int j = 0; j < bc.nd; ++j) {
+                    const size_t idx = (size_t) s * 15 + j;
+                    CHECK(rep_tok1[idx] == got_tok[idx] && rep_tok2[idx] == got_tok2[idx],
+                          "Track3-3 graph replay token non-deterministic");
+                    rep_max = std::max(rep_max, std::fabs(rep_pr1[idx] - got_pr[idx]));
+                    rep_max = std::max(rep_max, std::fabs(rep_pr2[idx] - got_pr2[idx]));
+                }
+            }
+            CHECK(rep_max == 0.0f, "Track3-3 graph replay probs must be bit-exact (0.0)");
+            std::printf("  [Track3-3 NVFP4 DF2 %s] r1_match=%d/%d(mean=%.3e) r2_match=%d/%d(mean=%.3e) graph_rep=%.1e PASS\n",
+                        bc.label, tok_match1, bc.C * bc.nd, mean_pr1, tok_match2, bc.C * bc.nd, mean_pr2, rep_max);
+        }
+
+        cudaFree(d_emb);
+        cudaStreamDestroy(st);
+    } else {
+        std::printf("  [Track3-3 NVFP4 DFlash-2] skipped (non-SM120 device)\n");
+    }
+
+    // ---- Track3-5: Cap lift strictly for NVFP4+NVFP4-DF2 (Q4_K stays 8/64/7) + E2E NVFP4 MuseGlimmer ON vs OFF ----
+    {
+        struct Track3Guard {
+            ~Track3Guard() {
+                muse_nvfp4_dense::set_enabled_for_test(-1);
+                muse_nvfp4_dense::set_head_f32_for_test(-1);
+                MuseGlimmer::set_cuda_batch_df2_for_test(-1);
+                MuseGlimmer::set_cuda_batch_df2_caps_for_test(-1, -1, -1);
+            }
+        } guard;
+
+        MuseGlimmer::set_cuda_batch_df2_caps_for_test(-1, -1, -1);
+        {
+            // Q4_K defaults MUST remain byte-identical (8 / 64 / 7)!
+            CHECK(MuseGlimmer::cuda_batch_df2_max_c_for_test(/*nvfp4_wide=*/false) == 8,
+                  "Track3-5 Q4_K default MAX_C must remain 8");
+            CHECK(MuseGlimmer::cuda_batch_df2_max_r_for_test(/*nvfp4_wide=*/false) == 64,
+                  "Track3-5 Q4_K default MAX_R must remain 64");
+            CHECK(MuseGlimmer::cuda_batch_df2_auto_w_for_test(8, 64) == 7,
+                  "Track3-5 Q4_K default MAX_W must remain 7");
+
+            // Native NVFP4 + NVFP4-DF2 defaults lift to 32 / 256 / up to 15!
+            CHECK(MuseGlimmer::cuda_batch_df2_max_c_for_test(/*nvfp4_wide=*/true) == 32,
+                  "Track3-5 NVFP4 default MAX_C must lift to 32");
+            CHECK(MuseGlimmer::cuda_batch_df2_max_r_for_test(/*nvfp4_wide=*/true) == 256,
+                  "Track3-5 NVFP4 default MAX_R must lift to 256");
+            CHECK(MuseGlimmer::cuda_batch_df2_auto_w_for_test(16, 256) == 15,
+                  "Track3-5 NVFP4 auto_w(16, 256) must be 15");
+            CHECK(MuseGlimmer::cuda_batch_df2_auto_w_for_test(32, 256) == 7,
+                  "Track3-5 NVFP4 auto_w(32, 256) must be 7");
+        }
+
+        // Build a synthetic NVFP4 MuseGlimmer GGUF (2 layers, H=512, n_ff=512, 4Q/2KV D=128, V=256).
+        MuseSpec sp;
+        sp.n_layer = 2;
+        sp.n_embd = 512;
+        sp.n_ff = 512;
+        sp.n_head = 4;
+        sp.n_kv = 2;
+        sp.head_dim = 128;
+        sp.n_rot = 128;
+        sp.n_vocab = 256;
+        sp.window = 16;
+        sp.swa_pattern = {1, 0};
+        const MuseWeights w = generate_muse_weights(sp, 35001u);
+
+        const float tok_sc = 0.00109f;
+        const float out_sc = 0.00137f;
+        const std::string gguf_nv4 = join_path(tmp, "muse_wave2_track3_nvfp4.gguf");
+        {
+            const std::string pre = sp.arch + ".";
+            MiniGguf g;
+            g.add_str("general.architecture", sp.arch);
+            g.add_u32(pre + "block_count", (uint32_t) sp.n_layer);
+            g.add_u32(pre + "context_length", 512u);
+            g.add_u32(pre + "embedding_length", (uint32_t) sp.n_embd);
+            g.add_u32(pre + "feed_forward_length", (uint32_t) sp.n_ff);
+            g.add_u32(pre + "vocab_size", (uint32_t) sp.n_vocab);
+            g.add_u32(pre + "attention.head_count", (uint32_t) sp.n_head);
+            g.add_u32(pre + "attention.head_count_kv", (uint32_t) sp.n_kv);
+            g.add_u32(pre + "attention.key_length", (uint32_t) sp.head_dim);
+            g.add_u32(pre + "attention.value_length", (uint32_t) sp.head_dim);
+            g.add_f32(pre + "attention.layer_norm_rms_epsilon", sp.rms_eps);
+            g.add_u32(pre + "attention.sliding_window", (uint32_t) sp.window);
+            g.add_bool_arr(pre + "attention.sliding_window_pattern", sp.swa_pattern);
+            g.add_u32(pre + "rope.dimension_count", (uint32_t) sp.n_rot);
+            g.add_f32(pre + "rope.freq_base", sp.freq_base);
+            g.add_f32(pre + "logit_scale", sp.logit_scale);
+            g.add_f32(pre + "final_logit_softcapping", sp.softcap);
+
+            auto add_nv4_gguf = [&](const std::string& base, int n_in, int n_out, const std::vector<float>& vals,
+                                    float ws, float in_sc = 0.0f) {
+                std::vector<uint8_t> raw, tf, ts;
+                std::vector<float> dq;
+                pack_nvfp4(vals, n_out, n_in, ws, raw, tf, ts, dq);
+                g.add_raw_tensor(base + ".weight", {(uint64_t) n_in, (uint64_t) n_out}, 40u, std::move(raw));
+                g.add_f32_tensor(base + ".scale", {1u}, {ws});
+                if (in_sc > 0.0f) g.add_f32_tensor(base + ".in_scale", {1u}, {in_sc});
+            };
+
+            add_nv4_gguf("token_embd", sp.n_embd, sp.n_vocab, w.tok_embd, tok_sc);
+            g.add_f32_tensor("output_norm.weight", {(uint64_t) sp.n_embd}, w.out_norm);
+            add_nv4_gguf("output", sp.n_embd, sp.n_vocab, w.output, out_sc);
+
+            const int q_dim = sp.n_head * sp.head_dim;
+            const int kv_dim = sp.n_kv * sp.head_dim;
+            for (int il = 0; il < sp.n_layer; ++il) {
+                const auto& L = w.layers[(size_t) il];
+                const std::string p = "blk." + std::to_string(il) + ".";
+                g.add_f32_tensor(p + "attn_norm.weight", {(uint64_t) sp.n_embd}, L.attn_norm);
+                g.add_f32_tensor(p + "post_attention_norm.weight", {(uint64_t) sp.n_embd}, L.post_attn);
+                g.add_f32_tensor(p + "ffn_norm.weight", {(uint64_t) sp.n_embd}, L.ffn_norm);
+                g.add_f32_tensor(p + "post_ffw_norm.weight", {(uint64_t) sp.n_embd}, L.post_ffn);
+                g.add_f32_tensor(p + "attn_q_norm.weight", {(uint64_t) sp.head_dim}, L.q_norm);
+                g.add_f32_tensor(p + "attn_k_norm.weight", {(uint64_t) sp.head_dim}, L.k_norm);
+                const float ws_qkvg = 0.00121f + 0.0001f * (float) il;
+                const float ws_gu = 0.00151f + 0.0001f * (float) il;
+                add_nv4_gguf(p + "attn_q", sp.n_embd, q_dim, L.wq, ws_qkvg);
+                add_nv4_gguf(p + "attn_k", sp.n_embd, kv_dim, L.wk, ws_qkvg);
+                add_nv4_gguf(p + "attn_v", sp.n_embd, kv_dim, L.wv, ws_qkvg);
+                add_nv4_gguf(p + "attn_gate", sp.n_embd, q_dim, L.wgate, ws_qkvg);
+                add_nv4_gguf(p + "attn_output", q_dim, sp.n_embd, L.wo, 0.00131f);
+                add_nv4_gguf(p + "ffn_gate", sp.n_embd, sp.n_ff, L.ffn_gate, ws_gu, 0.0020f);
+                add_nv4_gguf(p + "ffn_up", sp.n_embd, sp.n_ff, L.ffn_up, ws_gu, 0.0020f);
+                add_nv4_gguf(p + "ffn_down", sp.n_ff, sp.n_embd, L.ffn_down, 0.00141f, 0.0020f);
+            }
+            g.write(gguf_nv4);
+        }
+
+        if (muse_nvfp4_dense::device_supported(0)) {
+            MuseGlimmer::set_cuda_batch_df2_for_test(1);
+            MuseGlimmer::set_cuda_batch_df2_caps_for_test(-1, -1, -1);
+
+            const std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69, 73, 77};
+            const int32_t dec_tok = 81;
+            const int32_t win8[8] = {81, 85, 89, 93, 97, 101, 105, 109};
+
+            auto run_e2e = [&](bool nv4_on, int& out_max_c, int& out_max_r,
+                               int& out_tier_c, int& out_tier_r, bool& out_sm120_plan,
+                               std::vector<float>& out_pure_m1, std::vector<float>& out_m1, std::vector<float>& out_w8) {
+                muse_nvfp4_dense::set_enabled_for_test(nv4_on ? 1 : 0);
+                Options opt;
+                opt.model = gguf_nv4;
+                opt.max_context = 512;
+                opt.prompt_batch = 256;
+                opt.batch = 32;
+                opt.kv_format = KvFmt::kQ8_0;
+                opt.draft = true;
+                opt.window = 16;
+                opt.draft_model = df2_nv4_dir;
+                opt.graphs = true;
+                auto eng = Engine::open(opt);
+                auto* mg = dynamic_cast<MuseGlimmer*>(eng.get());
+                CHECK(mg != nullptr, "Track3-5 expected MuseGlimmer");
+                CHECK(mg->nvfp4_dense_active() == nv4_on, "Track3-5 nvfp4_dense_active mismatch");
+                CHECK(mg->nvfp4_wide_batch_df2_active() == nv4_on, "Track3-5 nvfp4_wide_batch_df2_active mismatch");
+                CHECK(std::fabs(SaveExtraOnlyTestAccess::embed_scale(*mg) - tok_sc) < 1e-7f,
+                      "Track3-5 embed_scale() mismatch");
+                CHECK(mg->dflash2_drafter() != nullptr &&
+                          mg->dflash2_drafter()->weight_quant() == DFlash2Drafter::WeightQuant::kNVFP4,
+                      "Track3-5 expected NVFP4 DFlash-2 drafter");
+                if (nv4_on) {
+                    CHECK(!mg->dflash2_drafter()->head_screen(), "Track3-5 NVFP4 DF2 must bypass 2-bit screen");
+                }
+                const auto td = cuda_detail::active_cuda_tier_defaults();
+                out_tier_c = td.cuda_muse_batch_df2_max_c;
+                out_tier_r = td.cuda_muse_batch_df2_max_r;
+                out_sm120_plan = mg->nvfp4_sm120_plan_active();
+                out_max_c = eng->batch_df2_max_active_seqs();
+                out_max_r = eng->step_windows_max_rows();
+
+                // Pure M=1 step-by-step decode (cuBLASLt m_gemm=16 on sm120_plan, W4A32 gemv_256t_m1 otherwise)
+                eng->bind(0);
+                eng->reset();
+                for (int k = 0; k < 4; ++k) eng->eval(&prompt[k], 1, k == 3);
+                out_pure_m1 = read_logits(*eng);
+
+                // Solo prefill + M=1 decode + window(8)
+                eng->bind(0);
+                eng->reset();
+                CHECK(eng->read(prompt.data(), (int) prompt.size()), "Track3-5 read");
+                eng->end_read();
+                eng->eval(&dec_tok, 1, true);
+                out_m1 = read_logits(*eng);
+
+                eng->bind(0);
+                eng->reset();
+                CHECK(eng->read(prompt.data(), (int) prompt.size()), "Track3-5 read2");
+                eng->end_read();
+                eng->window(win8, 8);
+                out_w8.clear();
+                for (int i = 0; i < 8; ++i) {
+                    const auto li = read_logits_of(*eng, i);
+                    out_w8.insert(out_w8.end(), li.begin(), li.end());
+                }
+                eng->keep(4);
+
+                // Verify batch step_windows + draft_batch_blocks(auto_w(4, out_max_r)) when nv4_on.
+                if (nv4_on) {
+                    eng->bind(0);
+                    eng->reset();
+                    CHECK(eng->read(prompt.data(), (int) prompt.size()), "Track3-5 batch read");
+                    eng->end_read();
+                    eng->copy_seq_many(0, {1, 2, 3});
+                    int seqs4[4] = {0, 1, 2, 3};
+                    int cnts4[4] = {4, 4, 4, 4};
+                    int kept4[4] = {2, 3, 2, 4};
+                    int32_t toks16[16];
+                    for (int i = 0; i < 16; ++i) toks16[i] = (int32_t) (11 + i * 7);
+                    eng->step_windows(seqs4, toks16, cnts4, 4, nullptr);
+                    eng->keep_step(kept4);
+                    int32_t anc4[4] = {21, 31, 41, 51};
+                    std::vector<int32_t> dr4(4 * 15, -1);
+                    std::vector<float> pr4(4 * 15, 0.0f);
+                    int dc4[4] = {};
+                    CHECK(eng->draft_batch_blocks(seqs4, anc4, 4, dr4.data(), pr4.data(), 15, dc4),
+                          "Track3-5 draft_batch_blocks failed");
+                    const int expect_w4 = MuseGlimmer::cuda_batch_df2_auto_w_for_test(4, out_max_r);
+                    for (int i = 0; i < 4; ++i) {
+                        CHECK(dc4[i] == expect_w4, "Track3-5 unexpected W drafts for C=4 under active MAX_R");
+                    }
+                }
+            };
+
+            int off_c = 0, off_r = 0, on_c = 0, on_r = 0;
+            int off_tc = 0, off_tr = 0, on_tc = 0, on_tr = 0;
+            bool off_sm120 = false, on_sm120 = false;
+            std::vector<float> off_pm1, off_m1, off_w8, on_pm1, on_m1, on_w8;
+            run_e2e(false, off_c, off_r, off_tc, off_tr, off_sm120, off_pm1, off_m1, off_w8);
+            run_e2e(true, on_c, on_r, on_tc, on_tr, on_sm120, on_pm1, on_m1, on_w8);
+
+            {
+                const int expect_off_c = off_tc > 0 ? off_tc : 8;
+                const int expect_off_r = off_tr > 0 ? off_tr : 64;
+                const int expect_on_c = on_tc > 0 ? on_tc : 32;
+                const int expect_on_r = on_tr > 0 ? on_tr : 256;
+                CHECK(off_c == expect_off_c && off_r == expect_off_r,
+                      "Track3-5 rollback MAX_C/MAX_R mismatch vs active tier defaults");
+                CHECK(on_c == expect_on_c && on_r == expect_on_r,
+                      "Track3-5 NVFP4+NVFP4-DF2 MAX_C/MAX_R mismatch vs active tier defaults");
+            }
+            float mx_pm1 = 0.0f, mx_m1 = 0.0f, mx_w8 = 0.0f;
+            double rr_pm1 = 0.0, rr_m1 = 0.0, rr_w8 = 0.0;
+            const double cos_pm1 = cos_and_stats(on_pm1, off_pm1, mx_pm1, rr_pm1);
+            const double cos_m1 = cos_and_stats(on_m1, off_m1, mx_m1, rr_m1);
+            const double cos_w8 = cos_and_stats(on_w8, off_w8, mx_w8, rr_w8);
+            // When sm120_plan routes M==1 to cuBLASLt NVFP4 (W4A4 across all layers + LM head),
+            // M=1 sits in the same W4A4 quantization band as W=8 (cos > 0.960, rr < 0.28);
+            // non-sm120 / GB10 keeps W4A32 gemv_256t_m1 at M=1 (cos > 0.999 / 0.985).
+            const double pm1_cos_min = on_sm120 ? 0.960 : 0.999;
+            const double pm1_rr_max = on_sm120 ? 0.28 : 0.04;
+            const double m1_cos_min = on_sm120 ? 0.960 : 0.985;
+            const double m1_rr_max = on_sm120 ? 0.28 : 0.18;
+            if (!(cos_pm1 > pm1_cos_min && rr_pm1 < pm1_rr_max)) {
+                std::fprintf(stderr, "Track3-5 diag pureM1 cos=%.6f rr=%.4f mx=%.4f sm120=%d\n",
+                             cos_pm1, rr_pm1, mx_pm1, (int) on_sm120);
+            }
+            if (!(cos_m1 > m1_cos_min && rr_m1 < m1_rr_max)) {
+                std::fprintf(stderr, "Track3-5 diag M=1 cos=%.6f rr=%.4f mx=%.4f sm120=%d\n",
+                             cos_m1, rr_m1, mx_m1, (int) on_sm120);
+            }
+            if (!(cos_w8 > 0.960 && rr_w8 < 0.28)) {
+                std::fprintf(stderr, "Track3-5 diag W=8 cos=%.6f rr=%.4f mx=%.4f\n", cos_w8, rr_w8, mx_w8);
+            }
+            CHECK(cos_pm1 > pm1_cos_min && rr_pm1 < pm1_rr_max,
+                  "Track3-5 E2E pure M=1 NVFP4 dense vs stock rollback diverged");
+            CHECK(cos_m1 > m1_cos_min && rr_m1 < m1_rr_max,
+                  "Track3-5 E2E prefill+M=1 NVFP4 dense vs stock rollback diverged");
+            CHECK(cos_w8 > 0.960 && rr_w8 < 0.28, "Track3-5 E2E window(8) NVFP4 dense vs stock rollback diverged");
+            if (on_sm120) {
+                // Verify M=1 cuBLASLt path matches W=8 row 0 (same dec_tok=81 at pos=20, differing only in
+                // 1-row vs 8-row dynamic amax on layers without static in_scale).
+                std::vector<float> on_w8_r0(on_w8.begin(), on_w8.begin() + (ptrdiff_t) on_m1.size());
+                float mx_m1_w8 = 0.0f;
+                double rr_m1_w8 = 0.0;
+                const double cos_m1_w8 = cos_and_stats(on_m1, on_w8_r0, mx_m1_w8, rr_m1_w8);
+                if (!(cos_m1_w8 > 0.960 && rr_m1_w8 < 0.28)) {
+                    std::fprintf(stderr, "Track3-5 diag M1_vs_W8r0 cos=%.6f rr=%.4f mx=%.4f\n",
+                                 cos_m1_w8, rr_m1_w8, mx_m1_w8);
+                }
+                CHECK(cos_m1_w8 > 0.960 && rr_m1_w8 < 0.28,
+                      "Track3-5 sm120 M=1 cuBLASLt diverged from W=8 row 0 on same token");
+                std::printf("  [Track3-5 sm120 M=1 vs W=8 row0 cos=%.6f rr=%.4f] PASS\n", cos_m1_w8, rr_m1_w8);
+            }
+            std::printf("  [Track3-5 E2E NVFP4 Muse+DF2 caps %d/%d -> %d/%d (sm120_plan=%d), pureM1 cos=%.6f mx=%.3e, M=1 cos=%.6f, W=8 cos=%.6f] PASS\n",
+                        off_c, off_r, on_c, on_r, (int) on_sm120, cos_pm1, mx_pm1, cos_m1, cos_w8);
+
+            // Verify Stage 2 Track P3 sm120-96g-linux gearbox under 0-env:
+            // (a) NVFP4 model activates nvfp4_dense + supports_batch_df2 with bounded MAX_C=8, MAX_R=64.
+            // (b) Disabling nvfp4_dense (simulating Q4_K) keeps supports_batch_df2() OFF via nvfp4_only guard.
+            // (c) STRATA_CUDA_AUTOTUNE=0 rolls back both nvfp4_dense and supports_batch_df2() atomically.
+            if (!std::getenv("STRATA_CUDA_MUSE_BATCH_DF2") && !std::getenv("STRATA_CUDA_MUSE_NVFP4_DENSE")) {
+                cuda_detail::CudaHwTopo topo96{};
+                topo96.sm_major = 12;
+                topo96.sm_minor = 0;
+                topo96.sm_count = 188;
+                topo96.total_vram_bytes = uint64_t(96) << 30;
+                topo96.host_ram_bytes = uint64_t(256) << 30;
+                topo96.is_windows = false;
+                topo96.is_wddm = false;
+                topo96.cpu_has_avx512_vnni = true;
+                topo96.device_name = "NVIDIA RTX PRO 6000 Blackwell";
+
+                ScopedCudaTopoOverride topo_g(&topo96);
+                MuseGlimmer::set_cuda_batch_df2_for_test(-1);
+                MuseGlimmer::set_cuda_batch_df2_caps_for_test(-1, -1, -1);
+
+                Options opt_gb;
+                opt_gb.model = gguf_nv4;
+                opt_gb.max_context = 512;
+                opt_gb.prompt_batch = 256;
+                opt_gb.batch = 16;
+                opt_gb.kv_format = KvFmt::kQ8_0;
+                opt_gb.draft = true;
+                opt_gb.window = 16;
+                opt_gb.draft_model = df2_nv4_dir;
+                opt_gb.graphs = false;
+
+                {
+                    ScopedCudaAutotuneOverride at_on(1);
+                    muse_nvfp4_dense::set_enabled_for_test(-1);
+                    auto eng_nv4 = Engine::open(opt_gb);
+                    auto* mg_nv4 = dynamic_cast<MuseGlimmer*>(eng_nv4.get());
+                    CHECK(mg_nv4 != nullptr && mg_nv4->nvfp4_dense_active(),
+                          "Track3-5 sm120-96g gearbox must auto-enable nvfp4_dense on NVFP4 model");
+                    CHECK(eng_nv4->supports_batch_df2(),
+                          "Track3-5 sm120-96g gearbox must auto-enable supports_batch_df2() on NVFP4 model");
+                    CHECK(eng_nv4->batch_df2_max_active_seqs() == 8 && eng_nv4->step_windows_max_rows() == 64,
+                          "Track3-5 sm120-96g gearbox must bound NVFP4 BDF2 to MAX_C=8, MAX_R=64");
+                    if (mg_nv4->nvfp4_sm120_plan_active()) {
+                        CHECK(std::fabs(eng_nv4->default_dcut_min_slope() - 0.002) < 1e-9,
+                              "Track3-5 sm120-96g NVFP4 must lower default_dcut_min_slope() to 0.002");
+                        CHECK(eng_nv4->default_solo_leviathan_dcut(),
+                              "Track3-5 sm120-96g NVFP4 must default_solo_leviathan_dcut() == true");
+                    } else {
+                        CHECK(std::fabs(eng_nv4->default_dcut_min_slope() - 0.02) < 1e-9,
+                              "Track3-5 non-sm120_plan must keep default_dcut_min_slope() == 0.02");
+                        CHECK(!eng_nv4->default_solo_leviathan_dcut(),
+                              "Track3-5 non-sm120_plan must keep default_solo_leviathan_dcut() == false");
+                    }
+
+                    muse_nvfp4_dense::set_enabled_for_test(0);
+                    auto eng_non_nv4 = Engine::open(opt_gb);
+                    auto* mg_non_nv4 = dynamic_cast<MuseGlimmer*>(eng_non_nv4.get());
+                    CHECK(mg_non_nv4 != nullptr && !mg_non_nv4->nvfp4_dense_active(),
+                          "Track3-5 nvfp4_dense=0 override must disable nvfp4_dense");
+                    CHECK(!eng_non_nv4->supports_batch_df2(),
+                          "Track3-5 sm120-96g nvfp4_only guard must disable supports_batch_df2() when !nvfp4_dense");
+                    CHECK(std::fabs(eng_non_nv4->default_dcut_min_slope() - 0.02) < 1e-9,
+                          "Track3-5 sm120-96g non-NVFP4 must keep default_dcut_min_slope() == 0.02");
+                    CHECK(!eng_non_nv4->default_solo_leviathan_dcut(),
+                          "Track3-5 sm120-96g non-NVFP4 must keep default_solo_leviathan_dcut() == false");
+                }
+                {
+                    ScopedCudaAutotuneOverride at_off(0);
+                    muse_nvfp4_dense::set_enabled_for_test(-1);
+                    auto eng_rb = Engine::open(opt_gb);
+                    auto* mg_rb = dynamic_cast<MuseGlimmer*>(eng_rb.get());
+                    CHECK(mg_rb != nullptr && !mg_rb->nvfp4_dense_active() && !eng_rb->supports_batch_df2(),
+                          "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back both nvfp4_dense and batch_df2 atomically");
+                    CHECK(std::fabs(eng_rb->default_dcut_min_slope() - 0.16) < 1e-9,
+                          "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back default_dcut_min_slope() to 0.16");
+                    CHECK(!eng_rb->default_solo_leviathan_dcut(),
+                          "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back default_solo_leviathan_dcut() to false");
+                }
+                std::printf("  [Track3-5 sm120-96g C-adaptive gearbox + solo dcut 0.002/lev (NVFP4 8/64, !NVFP4 OFF/0.02, AUTOTUNE=0 rollback)] PASS\n");
+            }
+        } else {
+            std::printf("  [Track3-5 cap policy] PASS (E2E SM120 NVFP4 skipped on non-SM120 device)\n");
+        }
+    }
+}
+
+void test_wave2_track4_step_df2_taps(const std::string& tmp) {
+    std::printf("[Wave 2 Track 4] MuseGlimmer Engine::step() DF2 tap preservation (co_read -> step -> draft_batch_blocks + graph replay + cap fallback)...\n");
+
+    struct Track4Guards {
+        ~Track4Guards() {
+            MuseGlimmer::set_cuda_batch_df2_for_test(-1);
+            MuseGlimmer::set_cuda_batch_df2_caps_for_test(-1, -1, -1);
+            MuseGlimmer::set_co_df2_max_bytes_for_test(0);
+            MuseGlimmer::set_co_df2_soft_keep_bytes_for_test(0);
+            MuseGlimmer::set_pack_prefill_for_test(-1);
+        }
+    } guards;
+    MuseGlimmer::set_cuda_batch_df2_for_test(1);
+    MuseGlimmer::set_cuda_batch_df2_caps_for_test(8, 64, 7);
+    MuseGlimmer::set_pack_prefill_for_test(0);  // keep F32 lin() < kStageRows=64 (off TF32) for tight <=1e-4 parity
+
+    constexpr int H = 512;
+    constexpr int V = 512;
+    constexpr int B = 16;
+    const std::vector<int> taps = {0, 1};  // Layer 0 = SWA, Layer 1 = Global
+    const std::string df_dir = join_path(tmp, "wave2_track4_df2_b16");
+    build_synthetic_df2_dir(df_dir, H, V, B, taps, 9601u, nullptr, /*num_heads=*/4, /*num_kv_heads=*/2,
+                            /*inter=*/512, /*grp=*/32, /*sliding_window=*/128);
+
+    MuseSpec sp;
+    sp.n_layer = 2;
+    sp.n_embd = H;
+    sp.n_ff = 1024;
+    sp.n_head = 4;
+    sp.n_kv = 2;
+    sp.head_dim = 128;
+    sp.n_rot = 128;
+    sp.n_vocab = V;
+    sp.window = 16;
+    sp.swa_pattern = {1, 0};  // 1 SWA + 1 Global
+    sp.q8_weights = false;
+    const MuseWeights w_f32 = generate_muse_weights(sp, 9611u);
+    const std::string gguf_f32 = join_path(tmp, "muse_wave2_track4_f32.gguf");
+    write_muse_gguf(gguf_f32, w_f32);
+
+    Options o_batch;
+    o_batch.model = gguf_f32;
+    o_batch.max_context = 512;
+    o_batch.prompt_batch = 64;
+    o_batch.batch = 8;
+    o_batch.kv_format = KvFmt::kFp16;
+    o_batch.draft = true;
+    o_batch.window = 16;
+    o_batch.draft_model = df_dir;
+    o_batch.graphs = true;  // exercises CUDA Graph capture & replay with step_captures_taps()
+
+    auto e_batch = Engine::open(o_batch);
+    CHECK(e_batch->supports_batch_df2(), "Track4 supports_batch_df2() must be true");
+    CHECK(e_batch->co_reads(), "Track4 co_reads() must be true");
+    auto* mg = dynamic_cast<MuseGlimmer*>(e_batch.get());
+    CHECK(mg != nullptr, "Track4 expected MuseGlimmer engine");
+
+    Options o_ref = o_batch;
+    o_ref.batch = 0;
+    o_ref.graphs = false;
+    auto e_ref = Engine::open(o_ref);
+
+    // 48-token shared prefix + 16-token suffixes (seq 1 matches seq 0 identically; seqs 2, 3 distinct).
+    std::vector<int32_t> pfx(48);
+    for (int i = 0; i < 48; ++i) pfx[(size_t) i] = (int32_t) ((i * 19 + 5) % (V - 2) + 1);
+    std::vector<std::vector<int32_t>> sfx(4, std::vector<int32_t>(16));
+    for (int i = 0; i < 16; ++i) {
+        sfx[0][(size_t) i] = (int32_t) ((i * 13 + 41) % (V - 2) + 1);
+        sfx[1][(size_t) i] = sfx[0][(size_t) i];  // identical to seq 0!
+        sfx[2][(size_t) i] = (int32_t) ((i * 23 + 97) % (V - 2) + 1);
+        sfx[3][(size_t) i] = (int32_t) ((i * 29 + 151) % (V - 2) + 1);
+    }
+    const int32_t last_tok[4] = {101, 101, 203, 307};  // seq 1 final token == seq 0 final token
+
+    // 1) Read 48-token shared prefix on seq 0 -> copy_seq_many(0, {1, 2, 3}) -> co_read 16-tok suffixes (pos 48..64).
+    e_batch->bind(0);
+    e_batch->reset();
+    CHECK(e_batch->read(pfx.data(), 48), "Track4 prefix read failed");
+    e_batch->end_read();
+    e_batch->copy_seq_many(0, {1, 2, 3});
+    for (int s : {0, 1, 2, 3}) {
+        CHECK(e_batch->batch_df2_slot_ready(s), "Track4 post-copy prefix slot must be ready");
+    }
+
+    const Engine::CoRead co3[3] = {
+        {1, sfx[1].data(), 16, 48},
+        {2, sfx[2].data(), 16, 48},
+        {3, sfx[3].data(), 16, 48},
+    };
+    e_batch->bind(0);
+    CHECK(e_batch->read(sfx[0].data(), 16, nullptr, 0, nullptr, co3, 3), "Track4 co_read failed");
+    e_batch->end_read();
+
+    // 2) Advance seq 0 via eval(1) and followers {1, 2, 3} via step(3) — exact BCO follower flow (pos 64 -> 65)!
+    e_batch->bind(0);
+    e_batch->eval(&last_tok[0], 1, true);
+    const int f_seqs[3] = {1, 2, 3};
+    const int32_t f_toks[3] = {last_tok[1], last_tok[2], last_tok[3]};
+    e_batch->step(f_seqs, f_toks, 3);
+    CHECK(!SaveExtraOnlyTestAccess::step_captures_taps(*mg),
+          "Track4 df2_step_capture_ must reset to false after step()");
+
+    // Assert (1): ALL 4 slots remain warm & synced right after step()!
+    for (int s : {0, 1, 2, 3}) {
+        e_batch->bind(s);
+        CHECK(e_batch->pos() == 65, "Track4 expected pos=65 after final prompt token");
+        CHECK(e_batch->batch_df2_slot_ready(s),
+              "Track4 batch_df2_slot_ready() must stay true for co-read followers after Engine::step()");
+    }
+
+    // Assert (2): draft_batch_blocks({0, 1, 2, 3}) matches bit-exact between seq 0 (eval) and seq 1 (step)!
+    const int all4[4] = {0, 1, 2, 3};
+    const int32_t anc4[4] = {77, 77, 88, 99};
+    int32_t d4[4 * 7] = {};
+    float p4[4 * 7] = {};
+    int c4[4] = {};
+    CHECK(e_batch->draft_batch_blocks(all4, anc4, 4, d4, p4, 7, c4), "Track4 draft_batch_blocks(4) failed");
+    for (int i = 0; i < 4; ++i) CHECK(c4[i] == 7, "Track4 expected 7 drafts per slot");
+    float max_seq01_prob_diff = 0.0f;
+    for (int j = 0; j < 7; ++j) {
+        const float dp = std::fabs(p4[1 * 7 + j] - p4[0 * 7 + j]);
+        max_seq01_prob_diff = std::max(max_seq01_prob_diff, dp);
+        CHECK(d4[1 * 7 + j] == d4[0 * 7 + j],
+              "Track4 follower seq 1 (step) draft token diverged from identical lead seq 0 (eval)");
+        CHECK(dp == 0.0f, "Track4 follower seq 1 (step) draft prob must be bit-exact vs lead seq 0 (eval)");
+    }
+
+    // Assert (3): Two consecutive step(n=2) calls on {1, 2} exercise CUDA Graph capture + replay of step_captures_taps()
+    // and match a clean solo reference engine that evaluated every token via read() + eval()!
+    const int s12[2] = {1, 2};
+    const int32_t t12_a[2] = {121, 222};
+    const int32_t t12_b[2] = {131, 232};
+    e_batch->step(s12, t12_a, 2);  // captures step(n=2, taps=true) CUDA Graph
+    CHECK(e_batch->batch_df2_slot_ready(1) && e_batch->batch_df2_slot_ready(2),
+          "Track4 slots 1,2 must stay ready after first step(n=2)");
+    e_batch->step(s12, t12_b, 2);  // replays cached step(n=2, taps=true) CUDA Graph!
+    CHECK(!e_batch->last_step_recorded(), "Track4 second step(n=2) must replay cached CUDA Graph");
+    CHECK(e_batch->batch_df2_slot_ready(1) && e_batch->batch_df2_slot_ready(2),
+          "Track4 slots 1,2 must stay ready after replayed step(n=2)");
+
+    const int32_t anc12[2] = {55, 66};
+    int32_t d12[2 * 7] = {};
+    float p12[2 * 7] = {};
+    int c12[2] = {};
+    CHECK(e_batch->draft_batch_blocks(s12, anc12, 2, d12, p12, 7, c12), "Track4 draft_batch_blocks(2) failed");
+    CHECK(c12[0] == 7 && c12[1] == 7, "Track4 expected 7 drafts after step(n=2) replay");
+
+    float worst_replay_diff = 0.0f;
+    for (int idx = 0; idx < 2; ++idx) {
+        const int s = s12[idx];
+        e_ref->bind(0);
+        e_ref->reset();
+        CHECK(e_ref->read(pfx.data(), 48), "Track4 ref pfx read failed");
+        e_ref->end_read();
+        CHECK(e_ref->read(sfx[(size_t) s].data(), 16), "Track4 ref sfx read failed");
+        e_ref->end_read();
+        e_ref->eval(&last_tok[s], 1, true);
+        e_ref->eval(&t12_a[idx], 1, true);
+        e_ref->eval(&t12_b[idx], 1, true);
+        float rp0 = 0.0f;
+        const int32_t rd0 = e_ref->draft(anc12[idx], 0, &rp0);
+        int32_t rtok[7] = {rd0};
+        float rpr[7] = {rp0};
+        for (int j = 1; j < 7; ++j) {
+            rtok[j] = e_ref->block_token(j);
+            rpr[j] = e_ref->block_prob(j);
+        }
+        for (int j = 0; j < 7; ++j) {
+            const float dp = std::fabs(p12[idx * 7 + j] - rpr[j]);
+            worst_replay_diff = std::max(worst_replay_diff, dp);
+            CHECK(d12[idx * 7 + j] == rtok[j] && dp <= 1e-4f,
+                  "Track4 step(n=2) CUDA Graph replay DF2 diverged from clean solo eval() reference");
+        }
+    }
+
+    // Assert (4): Fallback when n > batch_df2_max_active_seqs() cleanly invalidates stepped slots without crashing
+    // and leaves unstepped slot 0 intact + step_captures_taps() == false.
+    CHECK(SaveExtraOnlyTestAccess::co_df2_dev_buf(*mg) != nullptr &&
+              SaveExtraOnlyTestAccess::co_df2_dev_cap_rows(*mg) == 64u,
+          "Track4 normal co_read (<= 256 MiB) must retain co_df2_dev_buf with 64-row capacity");
+    MuseGlimmer::set_cuda_batch_df2_caps_for_test(2, -1, -1);
+    const int32_t f_toks_fb[3] = {141, 242, 343};
+    e_batch->step(f_seqs, f_toks_fb, 3);  // n=3 > max_c=2 -> must NOT capture taps, must invalidate slots 1,2,3
+    CHECK(!SaveExtraOnlyTestAccess::step_captures_taps(*mg),
+          "Track4 fallback step(n>max_c) must keep step_captures_taps()==false");
+    CHECK(e_batch->batch_df2_slot_ready(0), "Track4 unstepped slot 0 must stay ready after fallback step");
+    for (int s : {1, 2, 3}) {
+        CHECK(!e_batch->batch_df2_slot_ready(s),
+              "Track4 fallback step(n>max_c) must cleanly invalidate stepped slots");
+    }
+
+    // Assert (5): Co-read partial-keep cap truncation (fit 2 of 4 sequences, invalidate tail 2 cleanly without
+    // corrupting the 2 kept slots; plus kept_count==0 safe cold fallback).
+    MuseGlimmer::set_cuda_batch_df2_caps_for_test(8, 64, 7);
+    const size_t tap_bytes = (size_t) mg->dflash2_drafter()->n_taps() * (size_t) H * sizeof(float);
+    e_batch->bind(0);
+    e_batch->reset();
+    CHECK(e_batch->read(pfx.data(), 48), "Track4-5 prefix read failed");
+    e_batch->end_read();
+    e_batch->copy_seq_many(0, {1, 2, 3});
+    for (int s : {0, 1, 2, 3}) {
+        CHECK(e_batch->batch_df2_slot_ready(s), "Track4-5 post-copy slot must be ready");
+    }
+
+    MuseGlimmer::set_co_df2_max_bytes_for_test(2u * 16u * tap_bytes);  // fits lead (0) + follower (1) = 32 rows
+    e_batch->bind(0);
+    CHECK(e_batch->read(sfx[0].data(), 16, nullptr, 0, nullptr, co3, 3), "Track4-5 partial-cap co_read failed");
+    e_batch->end_read();
+    CHECK(e_batch->batch_df2_slot_ready(0) && e_batch->batch_df2_slot_ready(1),
+          "Track4-5 partial-cap must keep fitting slots 0,1 ready");
+    CHECK(!e_batch->batch_df2_slot_ready(2) && !e_batch->batch_df2_slot_ready(3),
+          "Track4-5 partial-cap must invalidate truncated tail slots 2,3");
+
+    // Advance kept pair (seq 0 via eval, seq 1 via step) and verify bit-exact uncorrupted drafts.
+    e_batch->bind(0);
+    e_batch->eval(&last_tok[0], 1, true);
+    const int s1_only[1] = {1};
+    const int32_t t1_only[1] = {last_tok[1]};
+    e_batch->step(s1_only, t1_only, 1);
+    CHECK(e_batch->batch_df2_slot_ready(0) && e_batch->batch_df2_slot_ready(1),
+          "Track4-5 kept slots 0,1 must stay ready after final prompt token");
+    const int s01[2] = {0, 1};
+    const int32_t anc01[2] = {77, 77};
+    int32_t d01[2 * 7] = {};
+    float p01[2 * 7] = {};
+    int c01[2] = {};
+    CHECK(e_batch->draft_batch_blocks(s01, anc01, 2, d01, p01, 7, c01), "Track4-5 draft_batch_blocks(0,1) failed");
+    float max_partial_prob_diff = 0.0f;
+    for (int j = 0; j < 7; ++j) {
+        const float dp = std::fabs(p01[1 * 7 + j] - p01[0 * 7 + j]);
+        max_partial_prob_diff = std::max(max_partial_prob_diff, dp);
+        CHECK(d01[1 * 7 + j] == d01[0 * 7 + j] && dp == 0.0f,
+              "Track4-5 partial-cap kept slot 1 diverged from identical lead slot 0");
+    }
+
+    // Also verify kept_count == 0 (cap < 1 row) cleanly invalidates all 4 slots without crashing.
+    e_batch->bind(0);
+    e_batch->reset();
+    CHECK(e_batch->read(pfx.data(), 48), "Track4-5b prefix read failed");
+    e_batch->end_read();
+    e_batch->copy_seq_many(0, {1, 2, 3});
+    MuseGlimmer::set_co_df2_max_bytes_for_test(1u);
+    e_batch->bind(0);
+    CHECK(e_batch->read(sfx[0].data(), 16, nullptr, 0, nullptr, co3, 3), "Track4-5b zero-fit co_read failed");
+    e_batch->end_read();
+    for (int s : {0, 1, 2, 3}) {
+        CHECK(!e_batch->batch_df2_slot_ready(s),
+              "Track4-5b zero-fit co_read must invalidate all 4 slots cleanly");
+    }
+    MuseGlimmer::set_co_df2_max_bytes_for_test(0);
+
+    // Assert (6): Oversized co_df2 buffer post-flush trim (flush_co_read_deferred) AND abort trim (on_co_read_abort).
+    MuseGlimmer::set_co_df2_soft_keep_bytes_for_test(1u);
+    e_batch->bind(0);
+    e_batch->reset();
+    CHECK(e_batch->read(pfx.data(), 48), "Track4-6 prefix read failed");
+    e_batch->end_read();
+    e_batch->copy_seq_many(0, {1, 2, 3});
+    e_batch->bind(0);
+    CHECK(e_batch->read(sfx[0].data(), 16, nullptr, 0, nullptr, co3, 3), "Track4-6 co_read failed");
+    CHECK(SaveExtraOnlyTestAccess::co_df2_dev_buf(*mg) != nullptr &&
+              SaveExtraOnlyTestAccess::co_df2_dev_cap_rows(*mg) >= 64u,
+          "Track4-6 co_df2_dev_buf must be allocated before deferred flush");
+    e_batch->end_read();  // triggers flush_co_read_deferred() -> uploads all 4 slots then trims oversized buffer
+    for (int s : {0, 1, 2, 3}) {
+        CHECK(e_batch->batch_df2_slot_ready(s), "Track4-6 all 4 slots must stay warm after oversized flush");
+    }
+    CHECK(SaveExtraOnlyTestAccess::co_df2_dev_buf(*mg) == nullptr &&
+              SaveExtraOnlyTestAccess::co_df2_dev_cap_rows(*mg) == 0u,
+          "Track4-6 flush_co_read_deferred() must free co_df2_dev_buf when > soft_keep_bytes");
+
+    // 6b: Verify on_co_read_abort() frees an oversized buffer without throwing and invalidates aborted slots.
+    SaveExtraOnlyTestAccess::call_on_co_read_begin(*mg, 0, 64, 16, co3, 3);
+    CHECK(SaveExtraOnlyTestAccess::co_df2_dev_buf(*mg) != nullptr &&
+              SaveExtraOnlyTestAccess::co_df2_dev_cap_rows(*mg) == 64u,
+          "Track4-6b on_co_read_begin must allocate 64-row co_df2_dev_buf");
+    SaveExtraOnlyTestAccess::call_on_co_read_abort(*mg);
+    CHECK(SaveExtraOnlyTestAccess::co_df2_dev_buf(*mg) == nullptr &&
+              SaveExtraOnlyTestAccess::co_df2_dev_cap_rows(*mg) == 0u,
+          "Track4-6b on_co_read_abort() must free oversized co_df2_dev_buf");
+    for (int s : {0, 1, 2, 3}) {
+        CHECK(!e_batch->batch_df2_slot_ready(s),
+              "Track4-6b on_co_read_abort() must invalidate all aborted slots");
+    }
+    MuseGlimmer::set_co_df2_soft_keep_bytes_for_test(0);
+
+    std::printf("  [Track4 step() DF2 tap preservation + co_df2 partial-cap + oversized flush/abort trim] seq0_vs_seq1_prob=%.3e replay2_prob=%.3e partial_keep_prob=%.3e fallback_ok PASS\n",
+                max_seq01_prob_diff, worst_replay_diff, max_partial_prob_diff);
+}
+#endif
+
+void run_all([[maybe_unused]] const std::string& tmp) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    test_wave2_track3_native_nvfp4(tmp);
+    test_wave2_track4_step_df2_taps(tmp);
+#else
+    std::printf("[Wave 2 T3/T4] SKIP (non-CUDA build)\n");
+#endif
+}
+
+}  // namespace
+
+int main() {
+    return strata::poly::muse_test::run_muse_test_main("poly_muse_glimmer_nvfp4_dense_test", run_all);
+}

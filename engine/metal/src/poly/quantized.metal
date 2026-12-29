@@ -5961,6 +5961,87 @@ kernel void poly_add_rms_norm_q8_1(constant NormQ8Args& a [[buffer(0)]],
     }
 }
 
+// Single-launch fused post-sublayer RMSNorm + residual add into r[] + pre-sublayer RMSNorm -> FP32 xn + FP16 xh.
+// Eliminates intermediate cur_ HBM round-trip and second r[] load for n_embd <= 8192 (n_embd % 32 == 0).
+struct MuseFuseNormArgs {
+    device void* p[6];   // y_in, w_post, r, w_pre, xn, xh
+    int n_embd, rows;
+    float post_eps, pre_eps;
+};
+static_assert(sizeof(MuseFuseNormArgs) == 64, "MuseFuseNormArgs size mismatch");
+
+kernel void poly_muse_post_add_pre_rms_norm_half(constant MuseFuseNormArgs& a [[buffer(0)]],
+                                                 uint row [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+    const int n4 = a.n_embd >> 2;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const ulong row_off4 = ulong(row) * ulong(n4);
+
+    device const float4* y_row = static_cast<device const float4*>(a.p[0]) + row_off4;
+    device const float4* w_post4 = static_cast<device const float4*>(a.p[1]);
+    device float4* r_row = static_cast<device float4*>(a.p[2]) + row_off4;
+    device const float4* w_pre4 = static_cast<device const float4*>(a.p[3]);
+    device float4* xn_row = a.p[4] ? (static_cast<device float4*>(a.p[4]) + row_off4) : nullptr;
+    device half4* xh_row = a.p[5] ? (static_cast<device half4*>(a.p[5]) + row_off4) : nullptr;
+
+    threadgroup float partial_post[8];
+    threadgroup float partial_pre[8];
+
+    // Pass 1: load y_in into registers and compute post-norm inverse RMS.
+    float4 reg[8];
+    float ss_post = 0.0f;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int idx = k * 256 + int(tid);
+        if (idx < n4) {
+            const float4 yv = y_row[idx];
+            reg[k] = yv;
+            ss_post += dot(yv, yv);
+        }
+    }
+    const float wsum_post = simd_sum(ss_post);
+    if (lane == 0u) partial_post[sg] = wsum_post;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_post = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint s = 0u; s < 8u; ++s) total_post += partial_post[s];
+    const float inv_post = rsqrt(total_post / float(a.n_embd) + a.post_eps);
+
+    // Pass 2: fuse post-norm + residual add into r[] and compute pre-norm inverse RMS.
+    float ss_pre = 0.0f;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int idx = k * 256 + int(tid);
+        if (idx < n4) {
+            const float4 wp = w_post4 ? w_post4[idx] : float4(1.0f);
+            const float4 rv = r_row[idx] + (reg[k] * inv_post) * wp;
+            r_row[idx] = rv;
+            reg[k] = rv;
+            ss_pre += dot(rv, rv);
+        }
+    }
+    const float wsum_pre = simd_sum(ss_pre);
+    if (lane == 0u) partial_pre[sg] = wsum_pre;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_pre = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint s = 0u; s < 8u; ++s) total_pre += partial_pre[s];
+    const float inv_pre = rsqrt(total_pre / float(a.n_embd) + a.pre_eps);
+
+    // Pass 3: write pre-normed FP32 xn and FP16 xh directly from registers.
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int idx = k * 256 + int(tid);
+        if (idx < n4) {
+            const float4 wr = w_pre4 ? w_pre4[idx] : float4(1.0f);
+            const float4 xv = (reg[k] * inv_pre) * wr;
+            if (xn_row) xn_row[idx] = xv;
+            if (xh_row) xh_row[idx] = half4(xv);
+        }
+    }
+}
+
 // Direct 2-pointer fused Gate + Up + SwiGLU/GeGLU + Q8_1 for dense FFN decode (rows = 1..8).
 struct DenseGuSwigluArgs {
     device void* p[4];   // w_gate, w_up, x_q8_1, q8_out

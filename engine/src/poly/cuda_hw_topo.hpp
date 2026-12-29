@@ -37,6 +37,7 @@ struct CudaTierContext {
     bool kv_block_cache = false;
     bool hc_fp8 = false;
     bool ple_direct = false;
+    bool is_muse_glimmer = false;
     int batch = 0;
     uint64_t free_vram_bytes = 0;
 };
@@ -58,6 +59,28 @@ inline size_t cuda_uma_effective_free_bytes(size_t cuda_free_b, size_t cuda_tota
     if (!uma_guard_on || !host_avail_b || *host_avail_b == 0) return cuda_free_b;
     const uint64_t capped = std::min<uint64_t>(*host_avail_b, static_cast<uint64_t>(cuda_total_b));
     return std::max<size_t>(cuda_free_b, static_cast<size_t>(capped));
+}
+
+/// Minimum post-weight/post-drafter free VRAM required before promoting default `prompt_batch`
+/// from 1024 to `tier_pb` ahead of `dense_tc_->reserve()` / `alloc()`:
+/// - `tier_pb >= 4096` (sm120-96g-linux & sm121-gb10-128g-uma Muse): 8 GiB headroom floor (unchanged).
+/// - `tier_pb > 1024` (e.g. 2048 on sm89-24g-linux-resident Muse): 3 GiB pre-alloc headroom so
+///   post-`alloc()` free VRAM stays safely > 2 GiB after `buf_rows_=2048` + SWA ring allocation.
+/// - `tier_pb <= 1024`: 0 (no promotion).
+inline uint64_t muse_prompt_batch_prealloc_min_free_bytes(int tier_pb) noexcept {
+    if (tier_pb >= 4096) return uint64_t(8) << 30;
+    if (tier_pb > 1024) return uint64_t(3) << 30;
+    return 0;
+}
+
+/// Centralized SM-count hardware capability predicates for Muse-Glimmer CUDA dispatch
+/// (keeps SM thresholds out of kernel/model translation units).
+inline constexpr bool cuda_muse_nvfp4_high_sm_device(int sm_count) noexcept {
+    return sm_count >= 120;
+}
+
+inline constexpr bool cuda_muse_attn_high_sm_device(int sm_count) noexcept {
+    return sm_count >= 48;
 }
 
 /// Pure tri-state env parser for STRATA_POLY_CUDA_UMA_DROP:
@@ -121,6 +144,27 @@ inline bool is_cuda_sm120_96g_linux_tier(const CudaHwTopo& t, const CudaTierCont
     return !t.is_windows && !t.is_wddm && ctx.all_cached && !ctx.split &&
            t.sm_major == 12 && t.sm_minor == 0 &&
            t.total_vram_bytes >= (uint64_t(80) << 30);
+}
+
+/// Verified Linux 128 GiB DGX Spark GB10 UMA hardware predicate (sm_121, >= 100 GiB UMA VRAM & host RAM, non-Windows/WDDM).
+inline bool is_cuda_sm121_gb10_128g_uma_hw(const CudaHwTopo& t) noexcept {
+    return !t.is_windows && !t.is_wddm &&
+           t.sm_major == 12 && t.sm_minor == 1 &&
+           t.total_vram_bytes >= (uint64_t(100) << 30) &&
+           t.host_ram_bytes >= (uint64_t(100) << 30);
+}
+
+/// Verified Linux 128 GiB DGX Spark GB10 UMA tier for Muse-Glimmer-1.5-30B (all_cached, non-split, is_muse_glimmer).
+/// Non-Muse models remain on baseline until separately hardware-verified.
+inline bool is_cuda_sm121_gb10_128g_uma_tier(const CudaHwTopo& t, const CudaTierContext& ctx) noexcept {
+    return is_cuda_sm121_gb10_128g_uma_hw(t) && ctx.all_cached && !ctx.split && ctx.is_muse_glimmer;
+}
+
+/// Early pre-allocation predicate for verified Linux 128 GiB DGX Spark GB10 UMA Muse-Glimmer hardware
+/// (non-split, partial_cache_expected == false, is_muse_glimmer == true).
+inline bool is_cuda_sm121_gb10_128g_uma_early(const CudaHwTopo& t, bool split,
+                                              bool partial_cache_expected, bool is_muse_glimmer) noexcept {
+    return is_cuda_sm121_gb10_128g_uma_hw(t) && !split && !partial_cache_expected && is_muse_glimmer;
 }
 
 /// Verified Linux 24 GiB Ada Lovelace tier hardware predicate (sm_89, >= 100 SMs, 20..28 GiB VRAM, non-Windows/WDDM).
@@ -301,6 +345,29 @@ struct CudaTierDefaults {
     bool nvfp4_x2_sm120 = false;            // SM120 128x128 planar x2 MoE prefill (flags_hi bit 17 / logical bit 81)
     bool q8_ws_tma_bk128 = false;           // SM120 WS-TMA BK=128 Dense INT8 prefill (flags_hi bit 18 / logical bit 82)
 
+    // Muse-Glimmer-1.5-30B verified CUDA Bucket A boolean fields (flags_hi bits 19..39 / logical bits 83..103)
+    bool muse_kv_cow = false;               // Muse 2-seg KV CoW (flags_hi bit 19)
+    bool muse_cascade_attn = false;         // Muse Cascade attention (flags_hi bit 20)
+    bool muse_pack_prefill = false;         // Muse packed prefill (flags_hi bit 21)
+    bool muse_wide_fast = false;            // Muse dense/splitk2/run_many/fuse_norm via wide_mmvq::fast_wide_explicit_enabled() (flags_hi bit 22)
+    bool fast_head_norm_rope = false;       // Fast constant-table head_norm_rope (flags_hi bit 23)
+    bool df2_b16_fast = false;              // DFlash2 B=16 fast path (flags_hi bit 24)
+    bool draft_screen = false;              // STRATA_POLY_DRAFT_SCREEN tier default (flags_hi bit 25)
+    bool df2_gpu_embed = false;             // DFlash2 GPU embedding gather (flags_hi bit 26)
+    bool muse_nvfp4_d128 = false;           // Muse SM80+ NVFP4-G16 D=128 attention (flags_hi bit 27)
+    bool nvfp4_keep_scratch = false;        // Keep NVFP4 prefill scratch resident when > 4 GiB free (flags_hi bit 28)
+    bool muse_df2_gpu_ring = false;         // Keep DFlash2 tap ring on GPU when > 4 GiB free (flags_hi bit 29)
+    bool df2_ctx_cublas = false;            // STRATA_POLY_DF2_CTX_CUBLAS tier default (flags_hi bit 30)
+    bool muse_dcut_low_slope = false;       // MuseGlimmer::default_dcut_min_slope() low slope on sm120-96g (flags_hi bit 31)
+    bool muse_q8_decode_v2 = false;         // Muse Q8_0 decode v2 attention (flags_hi bit 32)
+    bool nvfp4_no_streamk = false;          // Disable NVFP4 Stream-K on sm121-gb10 (flags_hi bit 33)
+    bool wide_fast_n64_gt32 = false;        // 1-pass 64-col K-quant MMA strictly for ncols > 32 on sm121-gb10 (flags_hi bit 34)
+    bool cuda_uma_drop = false;             // STRATA_POLY_CUDA_UMA_DROP tier default on sm121-gb10 (flags_hi bit 35)
+    bool dense_solo_full_piece = false;     // Solo pure-dense --batch full max_rows prefill piece (flags_hi bit 36)
+    bool cuda_muse_batch_df2 = false;       // CUDA batched block_size=16 DFlash2 (flags_hi bit 37)
+    bool muse_nvfp4_dense = false;          // Native persistent NVFP4 dense target + wide NVFP4 DFlash2 (flags_hi bit 38)
+    bool cuda_muse_batch_df2_nvfp4_only = false;  // Gate tier-default cuda_muse_batch_df2 on nvfp4_dense_on_ (sm120-96g protects Q4_K) (flags_hi bit 39)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -313,6 +380,13 @@ struct CudaTierDefaults {
     int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux when batch==0 and free VRAM headroom allows
     int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 1=row, 128, 256)
     int mtp_draft_tier0_rows = 0;           // 0 = off; 40960 on sm120-8g-wddm-32g (2-tier curated MTP draft vocab)
+    int flash128_v2_mode = 0;               // Muse Flash128V2 attention mode (0=off, 1=safe lossless, 2=fp8)
+    int nvfp4_prefill_mode = 0;             // Muse NVFP4 prefill mode (0=off, 1=all nvfp4, 2=hybrid)
+    int nvfp4_gu_tile_n = 0;                // Muse NVFP4 gate/up N-tile split (0=off; 4096 on sm121-gb10-128g-uma)
+    int nvfp4_min_rows = 0;                 // Muse NVFP4 prefill min_rows (0=default 256; 128 on sm120-96g & sm121-gb10)
+    int muse_prompt_batch = 0;              // 0=unchanged (1024); 4096 on sm120-96g & sm121-gb10 Muse (>8 GiB free), 2048 on sm89-24g Muse (batch<=4, >2 GiB free)
+    int cuda_muse_batch_df2_max_c = 0;      // 0=legacy (nvfp4_wide ? 32 : 8); 8 on sm120-96g-linux (C>=9 auto-shifts to NVFP4 AR)
+    int cuda_muse_batch_df2_max_r = 0;      // 0=legacy (nvfp4_wide ? 256 : 64); 64 on sm120-96g-linux (bounds C=2..8 ITL)
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
 };
 
@@ -423,12 +497,25 @@ inline int parse_optional_bool_env(const char* name) noexcept {
     return parse_optional_bool_str(std::getenv(name));
 }
 
+/// Pure tri-state resolver for Muse NVFP4-G16 D=128 attention:
+/// - `test_override >= 0` wins (0 -> false, 1 -> true)
+/// - `env_val >= 0` wins (0 -> false, 1 -> true; -1 when unused)
+/// - otherwise `tier_default`.
+inline bool resolve_cuda_muse_nvfp4_d128_enabled(int test_override, int env_val,
+                                                 bool tier_default) noexcept {
+    if (test_override >= 0) return test_override != 0;
+    if (env_val >= 0) return env_val != 0;
+    return tier_default;
+}
+
 /// Process-cached physical CUDA topology for `device` (honors set_cuda_hw_topo_override_for_test()).
 const CudaHwTopo& cuda_hw_topo(int device = 0) noexcept;
 
 /// Resolve full tier defaults for a given hardware topology, settled context, and autotune state.
 inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTierContext& ctx,
-                                           bool autotune, bool low_ram_opt_in = false) noexcept {
+                                           bool autotune, bool low_ram_opt_in = false,
+                                           int muse_nvfp4_d128_override = -1,
+                                           int muse_nvfp4_d128_env = -1) noexcept {
     CudaTierDefaults d{};
     if (!autotune) return d;
 
@@ -539,22 +626,114 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.q8_tma_bk64 = true;
         d.align_cache_every = true;
         d.default_prompt_batch = 4096;
-        d.default_solo_prompt_batch = 16384;
         d.nvfp4_swiglu_fuse = true;
         d.nvfp4_down_scatter = true;
         d.nvfp4_gpu_group = true;
         d.cuda_moe_nvfp4_fused_aux = true;
         d.solo_leviathan_dcut = true;
         d.solo_dcut_min_slope = 0.02;
-        d.cuda_window_full_graph = true;
-        d.cuda_shexp_side_overlap = true;
-        d.cuda_gdn_mid_chain = true;
-        d.prefill_q8_fuse = true;
-        d.prefill_bf16_act = true;
-        d.nvfp4_scatter_strip = true;
-        d.nvfp4_x2_sm120 = true;
-        d.q8_ws_tma_bk128 = true;
-        d.q8_prefill_grp = 1;
+        if (!ctx.is_muse_glimmer) {
+            d.default_solo_prompt_batch = 16384;
+            d.cuda_window_full_graph = true;
+            d.cuda_shexp_side_overlap = true;
+            d.cuda_gdn_mid_chain = true;
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.nvfp4_scatter_strip = true;
+            d.nvfp4_x2_sm120 = true;
+            d.q8_ws_tma_bk128 = true;
+            d.q8_prefill_grp = 1;
+        }
+        if (ctx.is_muse_glimmer && !ctx.dump) {
+            d.muse_nvfp4_d128 = true;
+            // NVFP4 2-seg CoW/Cascade stay ON iff muse_nvfp4_d128 is effectively ON.
+            const bool nv4_eff = !ctx.kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                                      muse_nvfp4_d128_override,
+                                                      muse_nvfp4_d128_env,
+                                                      d.muse_nvfp4_d128);
+            d.muse_kv_cow = nv4_eff;
+            d.muse_cascade_attn = nv4_eff;
+            d.muse_pack_prefill = true;
+            d.muse_wide_fast = true;
+            d.fast_head_norm_rope = true;
+            d.df2_b16_fast = true;
+            d.draft_screen = true;
+            d.df2_gpu_embed = ctx.free_vram_bytes > (uint64_t(512) << 20);
+            // Global NVFP4 layers dispatch to muse_nvfp4_d128 / q4_attend_nvfp4 and return before
+            // flash128_v2, so SWA Q8_0 layers always benefit from v7a_q8 even under --kv nvfp4.
+            d.flash128_v2_mode = 1;
+            d.nvfp4_prefill_mode = 1;
+            d.nvfp4_min_rows = 128;
+            d.muse_prompt_batch = ctx.free_vram_bytes > (uint64_t(8) << 30) ? 4096 : 0;
+            d.dense_solo_full_piece = true;
+            d.nvfp4_keep_scratch = ctx.free_vram_bytes > (uint64_t(4) << 30);
+            d.muse_df2_gpu_ring = ctx.free_vram_bytes > (uint64_t(4) << 30);
+            d.df2_ctx_cublas = true;
+            d.muse_dcut_low_slope = true;
+            d.muse_q8_decode_v2 = true;
+            // Stage 2 Track P3 C-adaptive gearbox (sm120-96g-linux ONLY):
+            // - muse_nvfp4_dense auto-gates via check_nvfp4_dense_eligible() (Q4_K stays 100% byte-identical).
+            // - cuda_muse_batch_df2 is gated on nvfp4_dense_on_ (protects Q4_K from SM120-96G-D52) with
+            //   bounded C<=8, R<=64 (C=1 solo DF2, C=2..8 BDF2, C>=9 auto-shifts to NVFP4 AR).
+            d.muse_nvfp4_dense = true;
+            d.cuda_muse_batch_df2 = true;
+            d.cuda_muse_batch_df2_nvfp4_only = true;
+            d.cuda_muse_batch_df2_max_c = 8;
+            d.cuda_muse_batch_df2_max_r = 64;
+            // Keep sm121-only switches (nvfp4_no_streamk, nvfp4_gu_tile_n, wide_fast_n64_gt32, cuda_uma_drop)
+            // strictly OFF on sm120-96g-linux.
+        }
+        return d;
+    }
+
+    if (is_cuda_sm121_gb10_128g_uma_tier(topo, ctx)) {
+        // Keep GB10 UMA redline/regressive switches strictly OFF (pinned_row_ring_mib,
+        // cuda_copy_seq_batch, coalesce_warm_unread, cuda_bf16_tc_decode, cuda_fuse_sh_gate_wide,
+        // wide_fast_n64 [SM121-GB10-D11 for ncols <= 32], muse_dcut_low_slope [Gate 0-2A -2.1%]).
+        d.fast_topp = true;
+        d.lazy_kv_compact = true;
+        d.cuda_canon_wkey = true;
+        d.wide_fast_n32 = true;
+        d.gpu_topk = true;
+        d.bco_warm_resume = true;
+        d.cuda_draft_graph = true;
+        d.cuda_indirect_graph = true;
+        d.cuda_gpu_embed = !ctx.dump && ctx.free_vram_bytes > (uint64_t(512) << 20);
+        if (!ctx.dump) {
+            d.muse_nvfp4_d128 = true;
+            const bool nv4_eff = !ctx.kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                                      muse_nvfp4_d128_override,
+                                                      muse_nvfp4_d128_env,
+                                                      d.muse_nvfp4_d128);
+            d.muse_kv_cow = nv4_eff;
+            d.muse_cascade_attn = nv4_eff;
+            d.muse_pack_prefill = true;
+            d.muse_wide_fast = true;
+            d.fast_head_norm_rope = true;
+            d.df2_b16_fast = true;
+            d.draft_screen = true;
+            d.df2_gpu_embed = ctx.free_vram_bytes > (uint64_t(512) << 20);
+            // Global NVFP4 layers dispatch to muse_nvfp4_d128 BEFORE flash128_v2, so SWA Q8_0 layers
+            // always benefit from v7a_q8 (flash128_v2_mode == 1) even under --kv nvfp4.
+            d.flash128_v2_mode = 1;
+            d.nvfp4_prefill_mode = 1;
+            d.nvfp4_keep_scratch = ctx.free_vram_bytes > (uint64_t(4) << 30);
+            d.muse_df2_gpu_ring = ctx.free_vram_bytes > (uint64_t(4) << 30);
+            d.df2_ctx_cublas = true;
+            d.nvfp4_no_streamk = true;
+            d.nvfp4_gu_tile_n = 4096;
+            d.nvfp4_min_rows = 128;
+            d.muse_prompt_batch = ctx.free_vram_bytes > (uint64_t(8) << 30) ? 4096 : 0;
+            d.dense_solo_full_piece = true;
+            d.muse_dcut_low_slope = false;
+            d.bco_cold_prefix_split = true;
+            d.muse_q8_decode_v2 = true;
+            d.wide_fast_n64 = false;
+            d.wide_fast_n64_gt32 = true;
+            d.cuda_uma_drop = true;
+            d.cuda_muse_batch_df2 = true;
+            d.muse_nvfp4_dense = true;
+        }
         return d;
     }
 
@@ -583,6 +762,46 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         if (topo.host_ram_bytes >= (uint64_t(32) << 30)) {
             d.cuda_pinned_park = true;
             d.cuda_pinned_park_mib = 1024;
+        }
+        if (ctx.is_muse_glimmer && !ctx.dump) {
+            d.muse_nvfp4_d128 = true;
+            const bool nv4_eff = !ctx.kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                                      muse_nvfp4_d128_override,
+                                                      muse_nvfp4_d128_env,
+                                                      d.muse_nvfp4_d128);
+            d.muse_kv_cow = nv4_eff;
+            d.muse_cascade_attn = nv4_eff;
+            d.muse_pack_prefill = true;
+            d.muse_wide_fast = true;
+            d.fast_head_norm_rope = true;
+            d.df2_b16_fast = true;
+            d.draft_screen = true;
+            // 24 GiB VRAM guardrail: solo-only and > 3.5 GiB free headroom so 4x64K DF2 saves 721 MiB VRAM.
+            d.df2_gpu_embed = (ctx.batch <= 1) && (ctx.free_vram_bytes > (uint64_t(3584) << 20));
+            // Global NVFP4 layers dispatch to muse_nvfp4_d128 BEFORE flash128_v2, so SWA Q8_0 layers
+            // always benefit from v7a_q8 (flash128_v2_mode == 1) even under --kv nvfp4.
+            d.flash128_v2_mode = 1;
+            d.muse_q8_decode_v2 = true;
+            d.dense_solo_full_piece = true;
+            // 24 GiB VRAM guardrails (matching df2_gpu_embed batch <= 1):
+            // - cuda_muse_batch_df2 for batch <= 8 only (saves ~1,306 MiB slot rings + graphs at --batch 16).
+            // - prompt_batch=2048 for batch <= 4 && > 2 GiB free only (saves ~938 MiB SWA rings + scratch at --batch 8..16).
+            d.cuda_muse_batch_df2 = (ctx.batch <= 8);
+            d.muse_prompt_batch = (ctx.batch <= 4 && ctx.free_vram_bytes > (uint64_t(2) << 30)) ? 2048 : 0;
+            d.q8_prefill_grp = 256;
+            // Verified killed / zero-extrapolation on sm89-24g (keep strictly OFF/0):
+            d.nvfp4_prefill_mode = 0;
+            d.nvfp4_keep_scratch = false;
+            d.nvfp4_min_rows = 0;
+            d.nvfp4_no_streamk = false;
+            d.nvfp4_gu_tile_n = 0;
+            d.df2_ctx_cublas = false;
+            d.muse_df2_gpu_ring = false;
+            d.wide_fast_n64 = false;
+            d.wide_fast_n64_gt32 = false;
+            d.muse_dcut_low_slope = false;
+            d.cuda_uma_drop = false;
+            d.muse_nvfp4_dense = false;
         }
         return d;
     }
@@ -641,7 +860,10 @@ inline bool estimate_partial_cache_expected(const CudaHwTopo& topo, uint64_t gpu
 /// (e.g. `gpu_experts && !dump && no STRATA_GPU_EXPERTS cap && expert_count present`).
 inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool split, bool partial_cache_expected,
                                                  bool autotune, bool allow_early_mtp_q8 = true,
-                                                 bool low_ram_opt_in = false) noexcept {
+                                                 bool low_ram_opt_in = false,
+                                                 bool is_muse_glimmer = false, bool kv_nvfp4 = false,
+                                                 bool dump = false, int muse_nvfp4_d128_override = -1,
+                                                 int muse_nvfp4_d128_env = -1, int batch = 0) noexcept {
     CudaTierDefaults d{};
     if (!autotune) return d;
 
@@ -671,7 +893,53 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.gr_norm_q8_fused = true;
         d.align_cache_every = true;
         d.default_prompt_batch = 4096;
-        d.default_solo_prompt_batch = 16384;
+        if (!is_muse_glimmer) {
+            d.default_solo_prompt_batch = 16384;
+        }
+        if (is_muse_glimmer && !dump) {
+            d.muse_nvfp4_d128 = true;
+            const bool nv4_eff = !kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                                  muse_nvfp4_d128_override,
+                                                  muse_nvfp4_d128_env,
+                                                  d.muse_nvfp4_d128);
+            d.muse_kv_cow = nv4_eff;
+            d.nvfp4_prefill_mode = 1;
+            d.nvfp4_min_rows = 128;
+            d.muse_prompt_batch = 4096;  // Needed before Engine::load() alloc() sizes buf_rows_ (gated on >8 GiB free).
+            d.df2_b16_fast = true;
+            d.draft_screen = true;
+            d.muse_wide_fast = true;
+            d.wide_fast_n32 = true;  // Ensures DFlash2::prepare() captures identical wide_mmvq::run() graph (ncols=2..16).
+            d.muse_nvfp4_dense = true;
+            d.cuda_muse_batch_df2 = true;
+            d.cuda_muse_batch_df2_nvfp4_only = true;
+            d.cuda_muse_batch_df2_max_c = 8;
+            d.cuda_muse_batch_df2_max_r = 64;
+        }
+        return d;
+    }
+
+    if (is_cuda_sm121_gb10_128g_uma_early(topo, split, partial_cache_expected, is_muse_glimmer)) {
+        if (!dump) {
+            d.muse_nvfp4_d128 = true;
+            const bool nv4_eff = !kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                                  muse_nvfp4_d128_override,
+                                                  muse_nvfp4_d128_env,
+                                                  d.muse_nvfp4_d128);
+            d.muse_kv_cow = nv4_eff;
+            d.nvfp4_prefill_mode = 1;
+            d.nvfp4_no_streamk = true;
+            d.nvfp4_gu_tile_n = 4096;
+            d.nvfp4_min_rows = 128;
+            d.muse_prompt_batch = 4096;
+            d.cuda_uma_drop = true;
+            d.cuda_muse_batch_df2 = true;
+            d.muse_nvfp4_dense = true;
+            d.df2_b16_fast = true;
+            d.draft_screen = true;
+            d.muse_wide_fast = true;
+            d.wide_fast_n32 = true;  // Ensures DFlash2::prepare() captures identical wide_mmvq::run() graph (ncols=2..16).
+        }
         return d;
     }
 
@@ -680,6 +948,21 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         if (!partial_cache_expected) {
             d.dense_tc_skip_output_note = true;
             d.cuda_kv_cow = true;
+            if (is_muse_glimmer && !dump) {
+                d.muse_nvfp4_d128 = true;
+                const bool nv4_eff = !kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                                      muse_nvfp4_d128_override,
+                                                      muse_nvfp4_d128_env,
+                                                      d.muse_nvfp4_d128);
+                d.muse_kv_cow = nv4_eff;
+                d.df2_b16_fast = true;
+                d.draft_screen = true;
+                d.muse_wide_fast = true;
+                d.wide_fast_n32 = true;  // Ensures DFlash2::prepare() captures identical wide_mmvq::run() graph.
+                d.muse_prompt_batch = (batch <= 4) ? 2048 : 0;
+                d.cuda_muse_batch_df2 = (batch <= 8);
+                d.nvfp4_prefill_mode = 0;
+            }
         }
         return d;
     }
@@ -688,13 +971,14 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
 }
 
 /// Human-readable tier profile label: "off", "sm120-8g-wddm-16g", "sm120-8g-wddm-32g", "sm120-96g-linux",
-/// "sm89-24g-linux-resident", "sm89-24g-linux-partial", or "baseline".
+/// "sm121-gb10-128g-uma", "sm89-24g-linux-resident", "sm89-24g-linux-partial", or "baseline".
 inline const char* cuda_tier_profile_name(const CudaHwTopo& topo, const CudaTierContext& ctx,
                                           bool autotune, bool low_ram_opt_in = false) noexcept {
     if (!autotune) return "off";
     if (is_cuda_sm120_8g_wddm_16g_tier(topo, ctx, low_ram_opt_in)) return "sm120-8g-wddm-16g";
     if (is_cuda_sm120_8g_wddm_tier(topo, ctx)) return "sm120-8g-wddm-32g";
     if (is_cuda_sm120_96g_linux_tier(topo, ctx)) return "sm120-96g-linux";
+    if (is_cuda_sm121_gb10_128g_uma_tier(topo, ctx)) return "sm121-gb10-128g-uma";
     if (is_cuda_sm89_24g_linux_resident_tier(topo, ctx)) return "sm89-24g-linux-resident";
     if (is_cuda_sm89_24g_linux_partial_tier(topo, ctx)) return "sm89-24g-linux-partial";
     return "baseline";
@@ -941,6 +1225,8 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     static constexpr const char* kQ8TmaBk64Env = "STRATA_POLY_Q8_TMA_BK64";
     static constexpr const char* kPrefillFuseQ8pEnv = "STRATA_POLY_CUDA_PREFILL_FUSE_Q8P";
     static constexpr const char* kPrefillBf16ActEnv = "STRATA_POLY_CUDA_PREFILL_BF16_ACT";
+    static constexpr const char* kNvfp4PrefillEnv = "STRATA_POLY_NVFP4_PREFILL";
+    static constexpr const char* kFlash128V2Env = "STRATA_POLY_FLASH128_V2";
 
     enum class EnvParserKind : uint8_t {
         kNonZeroFirst,  // v[0] != '0'
@@ -1079,6 +1365,18 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
         const bool bf16_ok = !(bf16_v && *bf16_v) || (parse_optional_bool_str(bf16_v) == 1);
         if (fuse_ok && bf16_ok) append("prefill_bf16_act");
     }
+    if (d.nvfp4_prefill_mode > 0) {
+        const char* nv_env = env_lookup(kNvfp4PrefillEnv);
+        if (!(nv_env && *nv_env && parse_optional_bool_str(nv_env) == 0)) {
+            append("nvfp4_prefill");
+        }
+    }
+    if (d.flash128_v2_mode == 2) {
+        const char* f128_env = env_lookup(kFlash128V2Env);
+        if (!(f128_env && *f128_env && std::strcmp(f128_env, "2") != 0)) {
+            append("flash128_v2_fp8");
+        }
+    }
     if (d.q8_prefill_grp == 1 || d.q8_prefill_grp == 128 || d.q8_prefill_grp == 256) {
         const char* dq_env = env_lookup(kDenseQ8RequantEnv);
         const char* q8_tc_env = env_lookup(kQ8TcEnv);
@@ -1210,6 +1508,27 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.nvfp4_scatter_strip != base.nvfp4_scatter_strip) ++n;
     if (d.nvfp4_x2_sm120 != base.nvfp4_x2_sm120) ++n;
     if (d.q8_ws_tma_bk128 != base.q8_ws_tma_bk128) ++n;
+    if (d.muse_kv_cow != base.muse_kv_cow) ++n;
+    if (d.muse_cascade_attn != base.muse_cascade_attn) ++n;
+    if (d.muse_pack_prefill != base.muse_pack_prefill) ++n;
+    if (d.muse_wide_fast != base.muse_wide_fast) ++n;
+    if (d.fast_head_norm_rope != base.fast_head_norm_rope) ++n;
+    if (d.df2_b16_fast != base.df2_b16_fast) ++n;
+    if (d.draft_screen != base.draft_screen) ++n;
+    if (d.df2_gpu_embed != base.df2_gpu_embed) ++n;
+    if (d.muse_nvfp4_d128 != base.muse_nvfp4_d128) ++n;
+    if (d.nvfp4_keep_scratch != base.nvfp4_keep_scratch) ++n;
+    if (d.muse_df2_gpu_ring != base.muse_df2_gpu_ring) ++n;
+    if (d.df2_ctx_cublas != base.df2_ctx_cublas) ++n;
+    if (d.muse_dcut_low_slope != base.muse_dcut_low_slope) ++n;
+    if (d.muse_q8_decode_v2 != base.muse_q8_decode_v2) ++n;
+    if (d.nvfp4_no_streamk != base.nvfp4_no_streamk) ++n;
+    if (d.wide_fast_n64_gt32 != base.wide_fast_n64_gt32) ++n;
+    if (d.cuda_uma_drop != base.cuda_uma_drop) ++n;
+    if (d.dense_solo_full_piece != base.dense_solo_full_piece) ++n;
+    if (d.cuda_muse_batch_df2 != base.cuda_muse_batch_df2) ++n;
+    if (d.muse_nvfp4_dense != base.muse_nvfp4_dense) ++n;
+    if (d.cuda_muse_batch_df2_nvfp4_only != base.cuda_muse_batch_df2_nvfp4_only) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1221,6 +1540,13 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.default_solo_prompt_batch != base.default_solo_prompt_batch) ++n;
     if (d.q8_prefill_grp != base.q8_prefill_grp) ++n;
     if (d.mtp_draft_tier0_rows != base.mtp_draft_tier0_rows) ++n;
+    if (d.flash128_v2_mode != base.flash128_v2_mode) ++n;
+    if (d.nvfp4_prefill_mode != base.nvfp4_prefill_mode) ++n;
+    if (d.nvfp4_gu_tile_n != base.nvfp4_gu_tile_n) ++n;
+    if (d.nvfp4_min_rows != base.nvfp4_min_rows) ++n;
+    if (d.muse_prompt_batch != base.muse_prompt_batch) ++n;
+    if (d.cuda_muse_batch_df2_max_c != base.cuda_muse_batch_df2_max_c) ++n;
+    if (d.cuda_muse_batch_df2_max_r != base.cuda_muse_batch_df2_max_r) ++n;
     if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
     return n;
 }
@@ -1320,6 +1646,27 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.nvfp4_scatter_strip) f |= (uint64_t(1) << 16);
     if (d.nvfp4_x2_sm120) f |= (uint64_t(1) << 17);
     if (d.q8_ws_tma_bk128) f |= (uint64_t(1) << 18);
+    if (d.muse_kv_cow) f |= (uint64_t(1) << 19);
+    if (d.muse_cascade_attn) f |= (uint64_t(1) << 20);
+    if (d.muse_pack_prefill) f |= (uint64_t(1) << 21);
+    if (d.muse_wide_fast) f |= (uint64_t(1) << 22);
+    if (d.fast_head_norm_rope) f |= (uint64_t(1) << 23);
+    if (d.df2_b16_fast) f |= (uint64_t(1) << 24);
+    if (d.draft_screen) f |= (uint64_t(1) << 25);
+    if (d.df2_gpu_embed) f |= (uint64_t(1) << 26);
+    if (d.muse_nvfp4_d128) f |= (uint64_t(1) << 27);
+    if (d.nvfp4_keep_scratch) f |= (uint64_t(1) << 28);
+    if (d.muse_df2_gpu_ring) f |= (uint64_t(1) << 29);
+    if (d.df2_ctx_cublas) f |= (uint64_t(1) << 30);
+    if (d.muse_dcut_low_slope) f |= (uint64_t(1) << 31);
+    if (d.muse_q8_decode_v2) f |= (uint64_t(1) << 32);
+    if (d.nvfp4_no_streamk) f |= (uint64_t(1) << 33);
+    if (d.wide_fast_n64_gt32) f |= (uint64_t(1) << 34);
+    if (d.cuda_uma_drop) f |= (uint64_t(1) << 35);
+    if (d.dense_solo_full_piece) f |= (uint64_t(1) << 36);
+    if (d.cuda_muse_batch_df2) f |= (uint64_t(1) << 37);
+    if (d.muse_nvfp4_dense) f |= (uint64_t(1) << 38);
+    if (d.cuda_muse_batch_df2_nvfp4_only) f |= (uint64_t(1) << 39);
     return f;
 }
 
@@ -1409,6 +1756,27 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.nvfp4_scatter_strip = (f & (uint64_t(1) << 16)) != 0;
     d.nvfp4_x2_sm120 = (f & (uint64_t(1) << 17)) != 0;
     d.q8_ws_tma_bk128 = (f & (uint64_t(1) << 18)) != 0;
+    d.muse_kv_cow = (f & (uint64_t(1) << 19)) != 0;
+    d.muse_cascade_attn = (f & (uint64_t(1) << 20)) != 0;
+    d.muse_pack_prefill = (f & (uint64_t(1) << 21)) != 0;
+    d.muse_wide_fast = (f & (uint64_t(1) << 22)) != 0;
+    d.fast_head_norm_rope = (f & (uint64_t(1) << 23)) != 0;
+    d.df2_b16_fast = (f & (uint64_t(1) << 24)) != 0;
+    d.draft_screen = (f & (uint64_t(1) << 25)) != 0;
+    d.df2_gpu_embed = (f & (uint64_t(1) << 26)) != 0;
+    d.muse_nvfp4_d128 = (f & (uint64_t(1) << 27)) != 0;
+    d.nvfp4_keep_scratch = (f & (uint64_t(1) << 28)) != 0;
+    d.muse_df2_gpu_ring = (f & (uint64_t(1) << 29)) != 0;
+    d.df2_ctx_cublas = (f & (uint64_t(1) << 30)) != 0;
+    d.muse_dcut_low_slope = (f & (uint64_t(1) << 31)) != 0;
+    d.muse_q8_decode_v2 = (f & (uint64_t(1) << 32)) != 0;
+    d.nvfp4_no_streamk = (f & (uint64_t(1) << 33)) != 0;
+    d.wide_fast_n64_gt32 = (f & (uint64_t(1) << 34)) != 0;
+    d.cuda_uma_drop = (f & (uint64_t(1) << 35)) != 0;
+    d.dense_solo_full_piece = (f & (uint64_t(1) << 36)) != 0;
+    d.cuda_muse_batch_df2 = (f & (uint64_t(1) << 37)) != 0;
+    d.muse_nvfp4_dense = (f & (uint64_t(1) << 38)) != 0;
+    d.cuda_muse_batch_df2_nvfp4_only = (f & (uint64_t(1) << 39)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -1454,6 +1822,13 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> default_solo_prompt_batch{0};
     std::atomic<int32_t> q8_prefill_grp{0};
     std::atomic<int32_t> mtp_draft_tier0_rows{0};
+    std::atomic<int32_t> flash128_v2_mode{0};
+    std::atomic<int32_t> nvfp4_prefill_mode{0};
+    std::atomic<int32_t> nvfp4_gu_tile_n{0};
+    std::atomic<int32_t> nvfp4_min_rows{0};
+    std::atomic<int32_t> muse_prompt_batch{0};
+    std::atomic<int32_t> cuda_muse_batch_df2_max_c{0};
+    std::atomic<int32_t> cuda_muse_batch_df2_max_r{0};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
 };
 
@@ -1498,6 +1873,13 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.default_solo_prompt_batch.store(static_cast<int32_t>(d.default_solo_prompt_batch), std::memory_order_relaxed);
     st.q8_prefill_grp.store(static_cast<int32_t>(d.q8_prefill_grp), std::memory_order_relaxed);
     st.mtp_draft_tier0_rows.store(static_cast<int32_t>(d.mtp_draft_tier0_rows), std::memory_order_relaxed);
+    st.flash128_v2_mode.store(static_cast<int32_t>(d.flash128_v2_mode), std::memory_order_relaxed);
+    st.nvfp4_prefill_mode.store(static_cast<int32_t>(d.nvfp4_prefill_mode), std::memory_order_relaxed);
+    st.nvfp4_gu_tile_n.store(static_cast<int32_t>(d.nvfp4_gu_tile_n), std::memory_order_relaxed);
+    st.nvfp4_min_rows.store(static_cast<int32_t>(d.nvfp4_min_rows), std::memory_order_relaxed);
+    st.muse_prompt_batch.store(static_cast<int32_t>(d.muse_prompt_batch), std::memory_order_relaxed);
+    st.cuda_muse_batch_df2_max_c.store(static_cast<int32_t>(d.cuda_muse_batch_df2_max_c), std::memory_order_relaxed);
+    st.cuda_muse_batch_df2_max_r.store(static_cast<int32_t>(d.cuda_muse_batch_df2_max_r), std::memory_order_relaxed);
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
@@ -1525,6 +1907,13 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t dspb = st.default_solo_prompt_batch.load(std::memory_order_relaxed);
         const int32_t qpg = st.q8_prefill_grp.load(std::memory_order_relaxed);
         const int32_t mdtr = st.mtp_draft_tier0_rows.load(std::memory_order_relaxed);
+        const int32_t f128 = st.flash128_v2_mode.load(std::memory_order_relaxed);
+        const int32_t nv4pf = st.nvfp4_prefill_mode.load(std::memory_order_relaxed);
+        const int32_t gu_tn = st.nvfp4_gu_tile_n.load(std::memory_order_relaxed);
+        const int32_t min_r = st.nvfp4_min_rows.load(std::memory_order_relaxed);
+        const int32_t m_pb = st.muse_prompt_batch.load(std::memory_order_relaxed);
+        const int32_t bdf2_mc = st.cuda_muse_batch_df2_max_c.load(std::memory_order_relaxed);
+        const int32_t bdf2_mr = st.cuda_muse_batch_df2_max_r.load(std::memory_order_relaxed);
         const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
@@ -1547,6 +1936,13 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.default_solo_prompt_batch = static_cast<int>(dspb);
             d.q8_prefill_grp = static_cast<int>(qpg);
             d.mtp_draft_tier0_rows = static_cast<int>(mdtr);
+            d.flash128_v2_mode = static_cast<int>(f128);
+            d.nvfp4_prefill_mode = static_cast<int>(nv4pf);
+            d.nvfp4_gu_tile_n = static_cast<int>(gu_tn);
+            d.nvfp4_min_rows = static_cast<int>(min_r);
+            d.muse_prompt_batch = static_cast<int>(m_pb);
+            d.cuda_muse_batch_df2_max_c = static_cast<int>(bdf2_mc);
+            d.cuda_muse_batch_df2_max_r = static_cast<int>(bdf2_mr);
             d.solo_dcut_min_slope = detail::u64_to_double(sdms);
             return d;
         }

@@ -873,13 +873,13 @@ void Engine::build_mirror() {
         cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
         const bool bounded_pool_ram =
             (opt_.ram_experts_mib >= 0 && (!soft_mmap_ || (ram_experts_cap_asked_ && !bulk_pin_mirror_explicit_env_on())));
-        if (!unified || bounded_pool_ram || pool_ || bounded_pinned_ || !mmq_ || !stage_ || all_cached() || split_ ||
+        if (!unified || bounded_pool_ram || pool_ || bounded_pinned_ || !moe_tiles_ || !stage_ || all_cached() || split_ ||
             n_trade_ < 1 || cold_lut_active()) {
             const char* why = !unified           ? "no unified addressing"
                               : bounded_pool_ram ? "bounded --ram-experts-mib pool"
                               : pool_            ? "RAM pool active"
                               : bounded_pinned_  ? "bounded pinned RAM active"
-                              : !mmq_            ? "no MMQ"
+                              : !moe_tiles_      ? "no MMQ"
                               : !stage_          ? "no staging buffer"
                               : all_cached()     ? "all experts cached in VRAM"
                               : split_           ? "layer-split active"
@@ -1135,7 +1135,7 @@ void Engine::build_mirror() {
         ;
     int unified = 0;   // the card reads host memory at the host's addresses (the gather)
     cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
-    if (mirror_off || !unified || opt_.ram_experts_mib != -1 || pool_ || !mmq_ || !stage_ ||
+    if (mirror_off || !unified || opt_.ram_experts_mib != -1 || pool_ || !moe_tiles_ || !stage_ ||
         all_cached() || split_ || n_trade_ < 1 ||
         (cold_lut_active() && !mirror_explicit_on && (cold_lut_mapped_ || !opt_.lock_experts))) {
         if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())

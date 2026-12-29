@@ -2100,7 +2100,252 @@ void test_grp_gemm_g128_g256(std::mt19937& rng, cudaStream_t st) {
             fail("gemm_grp_segmented accepted invalid gsize=64");
     }
 
-    std::printf("[PASS] (g) Block-grouped G128/G256 quantize_f32_grp + gemm_grp_segmented (1/2 segs, Store/Add/StoreBF16)\n");
+    // 3. Fused swiglu_clamp_quantize_q8 (G32/G128/G256, INFINITY + finite clamp, tail scale zeroing).
+    for (int gsize : {32, 128, 256}) {
+        for (float clamp_val : {INFINITY, 2.0f}) {
+            const int64_t rows = 131;
+            const int64_t cols = 512;
+            const auto hg = make_randn(static_cast<size_t>(rows * cols), rng, 2.5f);
+            const auto hu = make_randn(static_cast<size_t>(rows * cols), rng, 2.5f);
+            float* d_g = d_upload(hg);
+            float* d_u = d_upload(hu);
+            const size_t abytes = q8::act_bytes_grp(rows, cols, gsize);
+            void* d_act = d_alloc<uint8_t>(abytes);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison swiglu act");
+            q8::swiglu_clamp_quantize_q8(d_g, d_u, rows, cols, clamp_val, gsize, d_act, st);
+            ck(cudaStreamSynchronize(st), "sync swiglu_q8");
+
+            const int64_t sc_ld = q8::act_scale_ld(rows);
+            const int64_t ng = cols / gsize;
+            const auto got_q = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(rows * cols));
+            const auto got_sc = d_download(q8::act_scales_grp(d_act, rows, cols), static_cast<size_t>(ng * sc_ld));
+
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t r = rows; r < sc_ld; ++r)
+                    if (got_sc[static_cast<size_t>(g * sc_ld + r)] != 0.0f)
+                        fail("swiglu_clamp_quantize_q8 did not zero tail scale rows");
+
+            const bool has_clamp = std::isfinite(clamp_val) && clamp_val > 0.0f;
+            double max_sc_diff = 0.0;
+            int max_code_diff = 0;
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t g = 0; g < ng; ++g) {
+                    std::vector<float> href(static_cast<size_t>(gsize));
+                    float amax = 0.0f;
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(r * cols + g * gsize + i);
+                        float gv = hg[idx];
+                        float uv = hu[idx];
+                        if (has_clamp) {
+                            gv = std::min(gv, clamp_val);
+                            uv = std::min(std::max(uv, -clamp_val), clamp_val);
+                        }
+                        const float hv = (gv / (1.0f + std::exp(-gv))) * uv;
+                        href[static_cast<size_t>(i)] = hv;
+                        amax = std::max(amax, std::fabs(hv));
+                    }
+                    const float ref_sc = amax * (1.0f / 127.0f);
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const float g_sc = got_sc[static_cast<size_t>(g * sc_ld + r)];
+                    max_sc_diff = std::max(max_sc_diff, static_cast<double>(std::fabs(g_sc - ref_sc)));
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(r * cols + g * gsize + i);
+                        const int ref_q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(href[static_cast<size_t>(i)] * inv))));
+                        max_code_diff = std::max(max_code_diff, std::abs(static_cast<int>(got_q[idx]) - ref_q));
+                    }
+                }
+            }
+            if (max_sc_diff > 1e-5 || max_code_diff > 1) {
+                std::fprintf(stderr, "FAIL swiglu_clamp_quantize_q8 G%d clamp=%g: sc_diff=%.3e max_code_diff=%d\n",
+                             gsize, clamp_val, max_sc_diff, max_code_diff);
+                std::exit(1);
+            }
+            cudaFree(d_g);
+            cudaFree(d_u);
+            cudaFree(d_act);
+        }
+    }
+
+    // 4. Fused post_add_pre_rms_norm_quantize_q8 & add_rms_norm_quantize_q8 (G32/G128/G256, xn_opt null & non-null).
+    for (int gsize : {32, 128, 256}) {
+        const int64_t rows = 131;
+        const int64_t n_embd = 512;
+        const float post_eps = 1e-8f;
+        const float pre_eps = 1e-5f;
+        const auto h_sub = make_randn(static_cast<size_t>(rows * n_embd), rng, 1.2f);
+        const auto h_r0 = make_randn(static_cast<size_t>(rows * n_embd), rng, 0.9f);
+        const auto h_wp = make_randn(static_cast<size_t>(n_embd), rng, 0.5f);
+        const auto h_wr = make_randn(static_cast<size_t>(n_embd), rng, 0.5f);
+
+        // Compute exact FP64 reference for post_add_pre.
+        std::vector<float> ref_r(h_r0.size()), ref_xn(h_r0.size());
+        for (int64_t t = 0; t < rows; ++t) {
+            double ss_sub = 0.0;
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const double v = h_sub[static_cast<size_t>(t * n_embd + c)];
+                ss_sub += v * v;
+            }
+            const double inv_sub = 1.0 / std::sqrt(ss_sub / static_cast<double>(n_embd) + post_eps);
+            double ss_r = 0.0;
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const size_t idx = static_cast<size_t>(t * n_embd + c);
+                const double rv = static_cast<double>(h_r0[idx]) +
+                                  static_cast<double>(h_sub[idx]) * inv_sub * static_cast<double>(h_wp[static_cast<size_t>(c)]);
+                ref_r[idx] = static_cast<float>(rv);
+                ss_r += rv * rv;
+            }
+            const double inv_r = 1.0 / std::sqrt(ss_r / static_cast<double>(n_embd) + pre_eps);
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const size_t idx = static_cast<size_t>(t * n_embd + c);
+                ref_xn[idx] = static_cast<float>(static_cast<double>(ref_r[idx]) * inv_r *
+                                                 static_cast<double>(h_wr[static_cast<size_t>(c)]));
+            }
+        }
+
+        float* d_sub = d_upload(h_sub);
+        float* d_wp = d_upload(h_wp);
+        float* d_wr = d_upload(h_wr);
+        const size_t abytes = q8::act_bytes_grp(rows, n_embd, gsize);
+        void* d_act = d_alloc<uint8_t>(abytes);
+        float* d_xn = d_alloc<float>(ref_xn.size());
+
+        for (bool write_xn : {false, true}) {
+            float* d_r = d_upload(h_r0);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison norm act");
+            q8::post_add_pre_rms_norm_quantize_q8(d_sub, d_wp, post_eps, d_r, d_wr, pre_eps,
+                                                  write_xn ? d_xn : nullptr, d_act,
+                                                  static_cast<int>(n_embd), static_cast<int>(rows), gsize, st);
+            ck(cudaStreamSynchronize(st), "sync post_add_pre_q8");
+
+            const auto got_r = d_download(d_r, ref_r.size());
+            float max_r = 0.0f;
+            for (size_t i = 0; i < ref_r.size(); ++i) max_r = std::max(max_r, std::fabs(got_r[i] - ref_r[i]));
+            if (max_r > 2e-5f) {
+                std::fprintf(stderr, "FAIL post_add_pre_rms_norm_quantize_q8 G%d: max_r=%.3e\n", gsize, max_r);
+                std::exit(1);
+            }
+            if (write_xn) {
+                const auto got_xn = d_download(d_xn, ref_xn.size());
+                float max_xn = 0.0f;
+                for (size_t i = 0; i < ref_xn.size(); ++i) max_xn = std::max(max_xn, std::fabs(got_xn[i] - ref_xn[i]));
+                if (max_xn > 2e-5f) {
+                    std::fprintf(stderr, "FAIL post_add_pre_rms_norm_quantize_q8 G%d: max_xn=%.3e\n", gsize, max_xn);
+                    std::exit(1);
+                }
+            }
+            const int64_t sc_ld = q8::act_scale_ld(rows);
+            const int64_t ng = n_embd / gsize;
+            const auto got_q = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(rows * n_embd));
+            const auto got_sc = d_download(q8::act_scales_grp(d_act, rows, n_embd), static_cast<size_t>(ng * sc_ld));
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t r = rows; r < sc_ld; ++r)
+                    if (got_sc[static_cast<size_t>(g * sc_ld + r)] != 0.0f)
+                        fail("post_add_pre_rms_norm_quantize_q8 did not zero tail scale rows");
+            double max_sc_diff = 0.0;
+            int max_code_diff = 0;
+            for (int64_t t = 0; t < rows; ++t) {
+                for (int64_t g = 0; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (int i = 0; i < gsize; ++i) {
+                        amax = std::max(amax, std::fabs(ref_xn[static_cast<size_t>(t * n_embd + g * gsize + i)]));
+                    }
+                    const float ref_sc = amax * (1.0f / 127.0f);
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const float sc = got_sc[static_cast<size_t>(g * sc_ld + t)];
+                    max_sc_diff = std::max(max_sc_diff, static_cast<double>(std::fabs(sc - ref_sc)));
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(t * n_embd + g * gsize + i);
+                        const int ref_q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(ref_xn[idx] * inv))));
+                        max_code_diff = std::max(max_code_diff, std::abs(static_cast<int>(got_q[idx]) - ref_q));
+                    }
+                }
+            }
+            if (max_sc_diff > 1e-5 || max_code_diff > 1) {
+                std::fprintf(stderr, "FAIL post_add_pre_rms_norm_quantize_q8 G%d: sc_diff=%.3e max_code_diff=%d\n",
+                             gsize, max_sc_diff, max_code_diff);
+                std::exit(1);
+            }
+            cudaFree(d_r);
+        }
+
+        // Also test add_rms_norm_quantize_q8 (both add_opt == nullptr and add_opt != nullptr).
+        for (bool has_add : {false, true}) {
+            std::vector<float> ref_r2(h_r0.size()), ref_xn2(h_r0.size());
+            for (int64_t t = 0; t < rows; ++t) {
+                double ss = 0.0;
+                for (int64_t c = 0; c < n_embd; ++c) {
+                    const size_t idx = static_cast<size_t>(t * n_embd + c);
+                    const double rv = static_cast<double>(h_r0[idx]) + (has_add ? static_cast<double>(h_sub[idx]) : 0.0);
+                    ref_r2[idx] = static_cast<float>(rv);
+                    ss += rv * rv;
+                }
+                const double inv = 1.0 / std::sqrt(ss / static_cast<double>(n_embd) + pre_eps);
+                for (int64_t c = 0; c < n_embd; ++c) {
+                    const size_t idx = static_cast<size_t>(t * n_embd + c);
+                    ref_xn2[idx] = static_cast<float>(static_cast<double>(ref_r2[idx]) * inv *
+                                                      static_cast<double>(h_wr[static_cast<size_t>(c)]));
+                }
+            }
+            float* d_r = d_upload(h_r0);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison add_rms act");
+            q8::add_rms_norm_quantize_q8(d_r, has_add ? d_sub : nullptr, d_wr, pre_eps, d_xn, d_act,
+                                         static_cast<int>(n_embd), static_cast<int>(rows), gsize, st);
+            ck(cudaStreamSynchronize(st), "sync add_rms_q8");
+            const auto got_r = d_download(d_r, ref_r2.size());
+            const auto got_xn = d_download(d_xn, ref_xn2.size());
+            float max_r = 0.0f, max_xn = 0.0f;
+            for (size_t i = 0; i < ref_r2.size(); ++i) {
+                max_r = std::max(max_r, std::fabs(got_r[i] - ref_r2[i]));
+                max_xn = std::max(max_xn, std::fabs(got_xn[i] - ref_xn2[i]));
+            }
+            if (max_r > 2e-5f || max_xn > 2e-5f) {
+                std::fprintf(stderr, "FAIL add_rms_norm_quantize_q8 G%d add=%d: r=%.3e xn=%.3e\n",
+                             gsize, (int) has_add, max_r, max_xn);
+                std::exit(1);
+            }
+            const int64_t sc_ld = q8::act_scale_ld(rows);
+            const int64_t ng = n_embd / gsize;
+            const auto got_q = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(rows * n_embd));
+            const auto got_sc = d_download(q8::act_scales_grp(d_act, rows, n_embd), static_cast<size_t>(ng * sc_ld));
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t r = rows; r < sc_ld; ++r)
+                    if (got_sc[static_cast<size_t>(g * sc_ld + r)] != 0.0f)
+                        fail("add_rms_norm_quantize_q8 did not zero tail scale rows");
+            double max_sc_diff = 0.0;
+            int max_code_diff = 0;
+            for (int64_t t = 0; t < rows; ++t) {
+                for (int64_t g = 0; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (int i = 0; i < gsize; ++i) {
+                        amax = std::max(amax, std::fabs(ref_xn2[static_cast<size_t>(t * n_embd + g * gsize + i)]));
+                    }
+                    const float ref_sc = amax * (1.0f / 127.0f);
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const float sc = got_sc[static_cast<size_t>(g * sc_ld + t)];
+                    max_sc_diff = std::max(max_sc_diff, static_cast<double>(std::fabs(sc - ref_sc)));
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(t * n_embd + g * gsize + i);
+                        const int ref_q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(ref_xn2[idx] * inv))));
+                        max_code_diff = std::max(max_code_diff, std::abs(static_cast<int>(got_q[idx]) - ref_q));
+                    }
+                }
+            }
+            if (max_sc_diff > 1e-5 || max_code_diff > 1) {
+                std::fprintf(stderr, "FAIL add_rms_norm_quantize_q8 G%d: sc_diff=%.3e max_code_diff=%d\n",
+                             gsize, max_sc_diff, max_code_diff);
+                std::exit(1);
+            }
+            cudaFree(d_r);
+        }
+
+        cudaFree(d_sub);
+        cudaFree(d_wp);
+        cudaFree(d_wr);
+        cudaFree(d_act);
+        cudaFree(d_xn);
+    }
+
+    std::printf("[PASS] (g) Block-grouped G128/G256 gemm_grp_segmented + fused SwiGLU->q8 & Norm->q8 (G32/G128/G256)\n");
 }
 
 // Optional microbenchmark mode (--bench) for tuning 128x128 vs 64x64 vs i8m_kernel on RTX 4090 D.

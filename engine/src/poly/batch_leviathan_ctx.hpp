@@ -14,7 +14,7 @@ namespace strata::poly {
 /// the exact original 7-resource greedy selector kernel.
 struct BatchDFlash2DrawContext {
     static constexpr int kMaxReqs = 64;
-    static constexpr int kMaxDrafts = DFlash2Drafter::kMaxDrafts;
+    static constexpr int kMaxDrafts = DFlash2Drafter::kMaxBlockDrafts;
     static constexpr int kTopK = DFlash2Drafter::kTopK;
 
     // Request inputs (written by caller before Engine::draft_batch_blocks):

@@ -3,6 +3,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
 #include "attn_flash_dec128_q8.hpp"
+#include "muse_kernels.hpp"
 #include "qwen4_kernels.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
@@ -2581,25 +2582,34 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     __shared__ float part[8];
     const float* xr = x + size_t(blockIdx.x) * x_stride;
     float* yr = y + size_t(blockIdx.x) * dim;
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
-    ss = block_sum(ss, part);
-    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    // eps < 0 skips per-head RMSNorm; n_rot < 0 rotates adjacent pairs (2j, 2j+1) (LLAMA_ROPE_TYPE_NORM).
+    float scale = 1.0f;
+    if (eps >= 0.0f) {
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
+        ss = block_sum(ss, part);
+        scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    }
     const int tok = blockIdx.x / heads;
     // at_stride: a row of its own sequence, its turn at[tok * at_stride] (head_norm_rope_rows())
     const float own = at_stride ? float(at[size_t(tok) * at_stride]) : float((at ? *at : pos) + tok);
-    const int half = n_rot / 2;
+    const bool norm_pair = n_rot < 0;
+    const int rot = norm_pair ? -n_rot : n_rot;
+    const int half = rot / 2;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        if (i >= n_rot) {
+        if (i >= rot) {
             yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
             continue;
         }
-        const int j = i < half ? i : i - half;
+        const int j = norm_pair ? (i >> 1) : (i < half ? i : i - half);
+        const bool first = norm_pair ? ((i & 1) == 0) : (i < half);
+        const int i0 = norm_pair ? (2 * j) : j;
+        const int i1 = norm_pair ? (2 * j + 1) : (j + half);
         const float p = axes ? float(axes[size_t(tok) * 3 + (j % sections) % 3]) : own;
         const float turn = p * powf(theta_scale, float(j));
         const float theta = freq ? turn / freq[j] : turn;
-        const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
-        const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
+        const float x0 = w ? xr[i0] * scale * w[i0] : xr[i0] * scale;
+        const float x1 = w ? xr[i1] * scale * w[i1] : xr[i1] * scale;
         if constexpr (YARN) {
             // ggml's rope_yarn: the interpolated angle, mixed with the extrapolated one by the ramp over the pairs
             // (rope_yarn_ramp: pair j's place between corr_low and corr_high), and the magnitude on cos and sin
@@ -2611,10 +2621,10 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
                 angle = interp * (1.0f - ramp) + theta * ramp;
             }
             const float c = cosf(angle) * yarn.mscale, s = sinf(angle) * yarn.mscale;
-            yr[i] = i < half ? x0 * c - x1 * s : x0 * s + x1 * c;
+            yr[i] = first ? x0 * c - x1 * s : x0 * s + x1 * c;
         } else {
             (void) yarn;
-            yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
+            yr[i] = first ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
         }
     }
 }
@@ -6064,6 +6074,11 @@ void add_bias(const float* b, float* acc, int n, int rows, void* stream) {
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq,
                     const int32_t* axes, int sections, const long long* at) {
+    if (fast_head_norm_rope_enabled()) {
+        launch_head_norm_rope_fast(x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, rows, eps,
+                                   axes, sections, at, 0, stream);
+        return;
+    }
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at, 0, RopeYarn{});
 }
@@ -6077,6 +6092,11 @@ void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y,
 
 void head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                          float theta_scale, int rows, float eps, void* stream, int sections, const long long* turns) {
+    if (fast_head_norm_rope_enabled()) {
+        launch_head_norm_rope_fast(x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, rows, eps,
+                                   nullptr, sections, turns, 2, stream);
+        return;
+    }
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, eps, nullptr, sections, turns, 2, RopeYarn{});
 }
@@ -6092,6 +6112,12 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const long long last = !whole ? -1 : at ? -2 : pos + rows - 1;   // -2: the launch's last token (attn_last())
     const int per = n_head / kv_heads;
     const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (try_attend_g16_muse(q, kcache, vcache, pos, rows, score, out, dim, n_head, kv_heads, scale, stream, window,
+                            ring, whole, at, room, score_floats, kq8, vq8, sinks, ml_out)) {
+        return;
+    }
+#endif
     // attn_split_kernel, a launch as many tokens as score has room for every block's sums of at the longest the call
     // can attend
     const int most = grid(size_t(at ? room : pos + rows), SPLIT_KEYS);
@@ -6253,6 +6279,11 @@ int attend_value_tiles(int c, int chunk, int dim, int n_head, int kv_heads) {
 bool attend_seqs_plan(AttnSeqs& a, float* score, size_t score_floats, int chunk, int dim, int n_head, int kv_heads) {
     const int per = n_head / kv_heads;
     if (a.n < 1 || a.n > AttnSeqs::kMax) return false;
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (dim == 128 && per == 16 &&
+        attend_seqs_g16_plan(a, score, score_floats, chunk, dim, n_head, kv_heads, 0, 0))
+        return true;
+#endif
     // attend() reads an fp16 cache of these shapes through its split kernels where `score` holds a call's
     // blocks (its fit): so do the sequences here, each its blocks in score[k]
     if (a.f16 && ((dim == 64 && per == 4) || (dim == 128 && per == 8))) {
@@ -6290,6 +6321,12 @@ bool attend_seqs_plan(AttnSeqs& a, float* score, size_t score_floats, int chunk,
 
 void attend_seqs(const AttnSeqs& a, int dim, int n_head, int kv_heads, float scale, void* stream) {
     const int per = n_head / kv_heads, dims = grid(dim, VALUE_DIMS);
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (dim == 128 && per == 16 && flash_dec_g16_enabled() && kernels_ptx() >= 80 && a.wt[0] == nullptr) {
+        attend_seqs_g16(a, dim, n_head, kv_heads, scale, 0, 0, stream);
+        return;
+    }
+#endif
     if (a.f16 && ((dim == 64 && per == 4) || (dim == 128 && per == 8))) {
         int most = 0;
         for (int k = 0; k < a.n; ++k) most = std::max(most, (int) grid(size_t(a.keys[k]), SPLIT_KEYS));
@@ -7025,6 +7062,13 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f, window, ring, sinks);
         return;
     }
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (dim == 128 && per == 16 && !whole && !ml_out && !bias &&
+        try_attend_batch_flash128_muse(q, kcache, vcache, pos, rows, out, dim, n_head, kv_heads, scale, stream,
+                                       window, ring, kq8, vq8, sinks)) {
+        return;
+    }
+#endif
     if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
         kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
@@ -7068,14 +7112,19 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     const bool own = level == 2 && kq && vq && !strided && dim % 32 == 0 && width % 32 == 0 && score_floats >= 4 * qres &&
                      cells_f / n_head >= 64 * chunk_max;
     const bool f32 = own || (level >= 1 && kq && vq && !strided && work_rows_f >= 256 && score_floats >= 4 * qres);
-    const size_t cells = f32 ? cells_f : score_floats / 3 * 2;
+    // Keep `weight = (half*)(score + cells)` 16-byte aligned whenever `score` is 16-byte aligned so
+    // cuBLAS/hipBLAS FP16 Tensor Core GEMM picks the same aligned kernel independent of `score_floats`.
+    const size_t cells_half = score_floats >= 6 ? ((score_floats / 3 * 2) & ~size_t(3)) : (score_floats / 3 * 2);
+    const size_t cells = f32 ? cells_f : cells_half;
     float* weight32 = score + cells;
     float* qg32 = score + 2 * cells;   // the grouped queries as floats, in the scratch past the scores and weights
 #else
     const bool own = false;
     const bool f32 = false;
     const int work_rows_f = 0;
-    const size_t cells = score_floats / 3 * 2;
+    // Keep `weight = (half*)(score + cells)` 16-byte aligned whenever `score` is 16-byte aligned so
+    // cuBLAS/hipBLAS FP16 Tensor Core GEMM picks the same aligned kernel independent of `score_floats`.
+    const size_t cells = score_floats >= 6 ? ((score_floats / 3 * 2) & ~size_t(3)) : (score_floats / 3 * 2);
 #endif
     if (bias && (own || f32)) throw std::invalid_argument("attend_batch: a bias is not taken on the FP32 products");
     half* weight = (half*) (score + cells);

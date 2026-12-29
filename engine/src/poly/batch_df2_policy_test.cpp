@@ -568,6 +568,118 @@ void test_cuda_batch_df2_wide_policy() {
     cuda_batch_df2_wide_override(-1);
 }
 
+void test_dense_vs_moe_cost_prior() {
+    using strata::poly::ConcaveStepCostModel;
+
+    // Default constructor / omitted prior_concave_ratio stays 100% byte-identical (0.15) for BOTH MoE and Dense!
+    ConcaveStepCostModel moe(128, 8, 32, 64);
+    CHECK(std::fabs(moe.params().c2 - ConcaveStepCostModel::kPriorConcaveRatio) < 1e-12);
+    const double moe_r8_stage0 = moe.predict_ms(8);
+    CHECK(std::fabs(moe_r8_stage0 - (1.0 + 0.15 * (moe.basis_phi(8) - 1.0))) < 1e-12);
+
+    ConcaveStepCostModel dense_default(0, 0, 32, 64);
+    CHECK(std::fabs(dense_default.params().c2 - ConcaveStepCostModel::kPriorConcaveRatio) < 1e-12);
+    CHECK(std::fabs(dense_default.predict_ms(8) - (1.0 + 0.15 * 7.0)) < 1e-12);
+
+    // Explicit opt-in prior (Muse apple10-64g+ !ultra) uses kPriorDenseRatio (0.025) across Stage 0 and Stage 1.
+    ConcaveStepCostModel dense_opt(0, 0, 32, 64, ConcaveStepCostModel::kPriorDenseRatio);
+    CHECK(std::fabs(dense_opt.params().c2 - ConcaveStepCostModel::kPriorDenseRatio) < 1e-12);
+    CHECK(std::fabs(dense_opt.predict_ms(1) - 1.0) < 1e-12);
+    CHECK(std::fabs(dense_opt.predict_ms(8) - (1.0 + 0.025 * 7.0)) < 1e-12);
+
+    dense_opt.observe_step(/*R=*/8, /*verify_ms=*/20.0, /*draft_ms=*/2.0, /*exclude=*/false);
+    CHECK(dense_opt.has_observations() && !dense_opt.has_fitted());
+    const double expected_scale = 20.0 / (1.0 + 0.025 * 7.0);
+    CHECK(std::fabs(dense_opt.params().c0 - expected_scale) < 1e-9);
+    CHECK(std::fabs(dense_opt.params().c2 - 0.025 * expected_scale) < 1e-9);
+    CHECK(std::fabs(dense_opt.predict_ms(8) - 20.0) < 1e-9);
+}
+
+void test_waterfill_bucket_31_vs_32() {
+    using strata::poly::BatchBudgetAllocator;
+    using strata::poly::BudgetPlan;
+    using strata::poly::ConcaveStepCostModel;
+    using strata::poly::LaneDraftInput;
+    using strata::poly::MultiLaneDepthCalibrator;
+
+    MultiLaneDepthCalibrator cal;
+    BatchBudgetAllocator alloc;
+
+    // 1) C=8, r_cap=64 (e.g. Qwen4 Ultra): buckets {16,24,31,48,64} vs {16,24,32,48,64}.
+    //    With probs high through depth 3 (total_rows=32 -> 4/lane) and low past depth 3,
+    //    31/32 beats both 24 and 48; default use_bucket_32=false MUST stay bit-identical at 31!
+    {
+        const float probs_d3[7] = {0.95f, 0.92f, 0.90f, 0.15f, 0.10f, 0.08f, 0.05f};
+        LaneDraftInput lanes8[8];
+        for (int i = 0; i < 8; ++i) {
+            lanes8[i] = LaneDraftInput{probs_d3, 7, 128, 4096, 8, false};
+        }
+        ConcaveStepCostModel cost(0, 0, 64, 64, ConcaveStepCostModel::kPriorDenseRatio);
+        const BudgetPlan p_off = alloc.allocate(lanes8, 8, /*r_cap=*/64, cost, cal,
+                                                /*force_max=*/false, /*draft_ms_override=*/2.0,
+                                                /*snap_shapes=*/true, /*waterfill_buckets=*/true,
+                                                /*probe_force_max=*/false, /*clamp_draft_spike=*/false,
+                                                /*use_bucket_32=*/false);
+        CHECK(p_off.total_rows == 31);
+
+        const BudgetPlan p_on = alloc.allocate(lanes8, 8, /*r_cap=*/64, cost, cal,
+                                               /*force_max=*/false, /*draft_ms_override=*/2.0,
+                                               /*snap_shapes=*/true, /*waterfill_buckets=*/true,
+                                               /*probe_force_max=*/false, /*clamp_draft_spike=*/false,
+                                               /*use_bucket_32=*/true);
+        CHECK(p_on.total_rows == 32);
+        for (int i = 0; i < 8; ++i) CHECK(p_on.win_counts[i] == 4);
+    }
+
+    // 2) C=4: r_cap==31 stays 31 (8,8,8,7) regardless of use_bucket_32; r_cap==64 + use_bucket_32=true -> 32 (8,8,8,8).
+    {
+        const float probs_hi[7] = {0.98f, 0.97f, 0.96f, 0.95f, 0.94f, 0.93f, 0.92f};
+        LaneDraftInput lanes4[4];
+        for (int i = 0; i < 4; ++i) {
+            lanes4[i] = LaneDraftInput{probs_hi, 7, 128, 4096, 8, false};
+        }
+        for (bool use32 : {false, true}) {
+            ConcaveStepCostModel cost(0, 0, 31, 64, ConcaveStepCostModel::kPriorDenseRatio);
+            const BudgetPlan p = alloc.allocate(lanes4, 4, /*r_cap=*/31, cost, cal,
+                                                /*force_max=*/false, /*draft_ms_override=*/2.0,
+                                                /*snap_shapes=*/true, /*waterfill_buckets=*/true,
+                                                /*probe_force_max=*/false, /*clamp_draft_spike=*/false,
+                                                /*use_bucket_32=*/use32);
+            CHECK(p.total_rows == 31);
+            CHECK(p.win_counts[0] == 8 && p.win_counts[1] == 8 && p.win_counts[2] == 8 && p.win_counts[3] == 7);
+        }
+        ConcaveStepCostModel cost64(0, 0, 64, 64, ConcaveStepCostModel::kPriorDenseRatio);
+        const BudgetPlan p = alloc.allocate(lanes4, 4, /*r_cap=*/64, cost64, cal,
+                                            /*force_max=*/false, /*draft_ms_override=*/2.0,
+                                            /*snap_shapes=*/true, /*waterfill_buckets=*/true,
+                                            /*probe_force_max=*/false, /*clamp_draft_spike=*/false,
+                                            /*use_bucket_32=*/true);
+        CHECK(p.total_rows == 32);
+        CHECK(p.win_counts[0] == 8 && p.win_counts[1] == 8 && p.win_counts[2] == 8 && p.win_counts[3] == 8);
+    }
+}
+
+void test_muse_batch_df2_auto_w_policy() {
+    using strata::poly::muse_batch_df2_auto_w_policy;
+
+    // Explicit override always wins.
+    CHECK(muse_batch_df2_auto_w_policy(4, 64, 4, /*is_ultra=*/false, /*q4k_wide_on=*/true) == 4);
+    CHECK(muse_batch_df2_auto_w_policy(4, 64, 6, /*is_ultra=*/true, /*q4k_wide_on=*/true) == 6);
+    // Non-Ultra Apple10 with Q4_K wide + max_r >= 32: C <= 4 unlocks W=7.
+    for (int c : {1, 2, 3, 4}) {
+        CHECK(muse_batch_df2_auto_w_policy(c, 64, 0, /*is_ultra=*/false, /*q4k_wide_on=*/true) == 7);
+        CHECK(muse_batch_df2_auto_w_policy(c, 32, 0, /*is_ultra=*/false, /*q4k_wide_on=*/true) == 7);
+        // Ultra, max_r < 32, or q4k_wide OFF stay byte-identical at W=5.
+        CHECK(muse_batch_df2_auto_w_policy(c, 64, 0, /*is_ultra=*/true, /*q4k_wide_on=*/true) == 5);
+        CHECK(muse_batch_df2_auto_w_policy(c, 24, 0, /*is_ultra=*/false, /*q4k_wide_on=*/true) == 5);
+        CHECK(muse_batch_df2_auto_w_policy(c, 64, 0, /*is_ultra=*/false, /*q4k_wide_on=*/false) == 5);
+    }
+    // C in 5..8 -> 3; C >= 9 -> min(3, max(1, max_r/C - 1)).
+    CHECK(muse_batch_df2_auto_w_policy(8, 64, 0, false, true) == 3);
+    CHECK(muse_batch_df2_auto_w_policy(16, 64, 0, false, true) == 3);
+    CHECK(muse_batch_df2_auto_w_policy(16, 48, 0, false, true) == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -579,6 +691,9 @@ int main() {
     test_empirical_mode_policy_and_transitions();
     test_batch_step_needs_keep_policy();
     test_cuda_batch_df2_wide_policy();
+    test_dense_vs_moe_cost_prior();
+    test_waterfill_bucket_31_vs_32();
+    test_muse_batch_df2_auto_w_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_df2_policy_test: FAILED (%d failures, %d passed)\n", g_fail, g_pass);
         return 1;

@@ -336,6 +336,162 @@ int main(int argc, char** argv) {
         CHECK(ir_chunked.not_exact == ir_whole.not_exact && ir_chunked.max_abs_error == ir_whole.max_abs_error);
     }
 
+    // --- 1d. Muse Glimmer 1.5 (patch_taps=2 and 1), legacy muse-glimmer (swap_pos_wh=true), negative cases, and window plan ---
+    {
+        auto write_muse = [&](const std::string& ppath, const char* proj_type, bool two_taps, bool drop_mm1,
+                              const char* extra_bad_tensor, std::vector<int64_t> extra_ne, bool non_square_pos) {
+            W w;
+            struct T { std::string name; std::vector<int64_t> ne; };
+            std::vector<T> ts = {
+                {"v.patch_embd.weight", {4, 4, 3, 16}},
+                {"v.position_embd.weight", {16, non_square_pos ? 15 : 16}},
+                {"v.pre_ln.weight", {16}}, {"v.pre_ln.bias", {16}},
+                {"v.post_ln.weight", {16}}, {"v.post_ln.bias", {16}},
+                {"mm.0.weight", {64, 24}},
+                {"mm.2.weight", {24, 20}},
+            };
+            if (two_taps) ts.push_back({"v.patch_embd.weight.1", {4, 4, 3, 16}});
+            if (!drop_mm1) ts.push_back({"mm.1.weight", {24, 24}});
+            if (extra_bad_tensor) ts.push_back({extra_bad_tensor, extra_ne});
+            for (int il = 0; il < 2; ++il) {
+                const std::string p = "v.blk." + std::to_string(il) + ".";
+                for (const char* n : {"ln1", "ln2"}) {
+                    ts.push_back({p + n + ".weight", {16}});
+                    ts.push_back({p + n + ".bias", {16}});
+                }
+                for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+                    ts.push_back({p + n + ".weight", {16, 16}});
+                    ts.push_back({p + n + ".bias", {16}});
+                }
+                ts.push_back({p + "ffn_up.weight", {16, 32}});
+                ts.push_back({p + "ffn_up.bias", {32}});
+                ts.push_back({p + "ffn_down.weight", {32, 16}});
+                ts.push_back({p + "ffn_down.bias", {16}});
+            }
+            w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(ts.size()); w.put<uint64_t>(14);
+            auto str_kv = [&](const char* k, const char* v) { w.str(k); w.put<uint32_t>(8); w.str(v); };
+            auto bool_kv = [&](const char* k, bool v) { w.str(k); w.put<uint32_t>(7); w.put<uint8_t>(v ? 1 : 0); };
+            auto u32_kv = [&](const char* k, uint32_t v) { w.str(k); w.put<uint32_t>(4); w.put<uint32_t>(v); };
+            auto f32_kv = [&](const char* k, float v) { w.str(k); w.put<uint32_t>(6); w.put<float>(v); };
+            auto arr3_kv = [&](const char* k, float a, float b, float c) {
+                w.str(k); w.put<uint32_t>(9); w.put<uint32_t>(6); w.put<uint64_t>(3); w.put<float>(a); w.put<float>(b); w.put<float>(c);
+            };
+            str_kv("general.architecture", "clip");
+            bool_kv("clip.has_vision_encoder", true);
+            str_kv("clip.vision.projector_type", proj_type);
+            u32_kv("clip.vision.block_count", 2);
+            u32_kv("clip.vision.embedding_length", 16);
+            u32_kv("clip.vision.attention.head_count", 4);
+            u32_kv("clip.vision.feed_forward_length", 32);
+            u32_kv("clip.vision.patch_size", 4);
+            u32_kv("clip.vision.spatial_merge_size", 2);
+            u32_kv("clip.vision.image_size", 16);
+            u32_kv("clip.vision.projection_dim", 20);
+            f32_kv("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+            arr3_kv("clip.vision.image_mean", 0.5f, 0.5f, 0.5f);
+            arr3_kv("clip.vision.image_std", 0.5f, 0.5f, 0.5f);
+            uint64_t off = 0;
+            for (const T& t : ts) {
+                w.str(t.name); w.put<uint32_t>((uint32_t) t.ne.size());
+                int64_t n = 1;
+                for (int64_t d : t.ne) { w.put<uint64_t>((uint64_t) d); n *= d; }
+                w.put<uint32_t>(GT_F32); w.put<uint64_t>(off);
+                off += (uint64_t) n * 4;
+            }
+            while (w.b.size() % 32) w.b.push_back(0);
+            w.b.resize(w.b.size() + (size_t) off, 0);
+            FILE* fp = std::fopen(ppath.c_str(), "wb");
+            CHECK(fp != nullptr);
+            if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
+        };
+
+        // Valid muse-glimmer-1.5 with patch_taps=2
+        {
+            write_muse(tmp, "muse-glimmer-1.5", true, false, nullptr, {}, false);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.muse_glimmer() && !mg.muse_swap_pos_wh && mg.patch_taps == 2);
+            CHECK(mg.layers == 2 && mg.width == 16 && mg.heads == 4 && mg.head_dim == 4 && mg.ffn == 32);
+            CHECK(mg.patch == 4 && mg.merge == 2 && mg.pos_grid == 4 && mg.out_dim == 20);
+            CHECK(mg.merger_in == 64 && mg.merger_hidden == 24 && mg.mm1_hidden == 24);
+            CHECK(mg.norm == NormKind::LayerNorm && mg.act == ActKind::GeluErf && mg.pre_ln && mg.post_ln && !mg.fused_qkv && !mg.gated_ffn);
+            CHECK(mg.sparse_factor == 4 && mg.min_tokens == 1 && mg.max_tokens == 4096 && std::fabs(mg.eps - 1e-5f) < 1e-8f);
+            CHECK(vit_geometry_supported(mg, why));
+            CHECK(!vit_geometry_qwen(mg, why));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Valid muse-glimmer-1.5 with patch_taps=1
+        {
+            write_muse(tmp, "muse-glimmer-1.5", false, false, nullptr, {}, false);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.muse_glimmer() && !mg.muse_swap_pos_wh && mg.patch_taps == 1 && vit_geometry_supported(mg, why));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Valid legacy muse-glimmer (swap_pos_wh=true)
+        {
+            write_muse(tmp, "muse-glimmer", true, false, nullptr, {}, false);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.muse_glimmer() && mg.muse_swap_pos_wh && vit_geometry_supported(mg, why));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Negative: missing mm.1.weight
+        {
+            write_muse(tmp, "muse-glimmer-1.5", true, true, nullptr, {}, false);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Negative: unexpected biases / gates / layer scales / non-square position table
+        for (const auto& neg : std::vector<std::pair<const char*, std::vector<int64_t>>>{
+                 {"v.patch_embd.bias", {16}},
+                 {"mm.0.bias", {24}},
+                 {"mm.1.bias", {24}},
+                 {"mm.2.bias", {20}},
+                 {"v.blk.0.ffn_gate.weight", {16, 32}},
+                 {"v.blk.0.ls1.weight", {16}},
+                 {"v.blk.0.ls2.weight", {16}},
+             }) {
+            write_muse(tmp, "muse-glimmer-1.5", true, false, neg.first, neg.second, false);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        {
+            write_muse(tmp, "muse-glimmer-1.5", true, false, nullptr, {}, true);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Window partition & global layer schedule sanity
+        {
+            const MuseWindowPlan p1 = muse_glimmer_window_plan(4, 4, 4);
+            CHECK(p1.identity && p1.sp_slens.size() == 1 && p1.sp_slens[0] == 16);
+            for (int i = 0; i < 16; ++i) {
+                CHECK(p1.sp_perm[(size_t) i] == i && p1.inv_perm[(size_t) i] == i);
+                CHECK(p1.pos_w[(size_t) i] == (i % 4) + 1 && p1.pos_h[(size_t) i] == (i / 4) + 1);
+            }
+            const MuseWindowPlan p2 = muse_glimmer_window_plan(10, 8, 4);
+            CHECK(!p2.identity && p2.sp_slens == (std::vector<int32_t>{16, 16, 8, 16, 16, 8}));
+            CHECK(p2.sp_perm.size() == 80 && p2.inv_perm.size() == 80);
+            for (int i = 0; i < 80; ++i) {
+                const int orig = p2.sp_perm[(size_t) i];
+                CHECK(orig >= 0 && orig < 80 && p2.inv_perm[(size_t) orig] == i);
+                CHECK(p2.pos_w[(size_t) i] == (orig % 10) + 1 && p2.pos_h[(size_t) i] == (orig / 10) + 1);
+            }
+            CHECK(!muse_glimmer_is_global_layer(0, 50, 4) && !muse_glimmer_is_global_layer(2, 50, 4));
+            CHECK(muse_glimmer_is_global_layer(3, 50, 4) && muse_glimmer_is_global_layer(47, 50, 4));
+            CHECK(!muse_glimmer_is_global_layer(48, 50, 4) && muse_glimmer_is_global_layer(49, 50, 4));
+        }
+    }
+
     // --- 2. real mmproj files given on the command line ---
     for (int a = 1; a < argc; ++a) {
         Gguf g;
@@ -354,6 +510,10 @@ int main(int argc, char** argv) {
             CHECK(geo.patch == 14 && geo.merge == 2 && geo.out_dim == 3072);
             CHECK(geo.merger_in == 8192 && geo.patch_merger_out == 2048 && geo.merger_hidden == 3072);
             CHECK(geo.img_break);
+        } else if (geo.muse_glimmer()) {
+            CHECK(geo.layers == 50 && geo.width == 1536 && geo.heads == 16 && geo.head_dim == 96 && geo.ffn == 8960);
+            CHECK(geo.patch == 14 && geo.merge == 2 && geo.pos_grid == 32 && geo.out_dim == 6656);
+            CHECK(geo.merger_in == 6144 && geo.merger_hidden == 4096 && geo.mm1_hidden == 4096);
         } else {
             CHECK(geo.layers == 27 && geo.width == 1152 && geo.heads == 16 && geo.head_dim == 72 && geo.ffn == 4304);
             CHECK(geo.patch == 16 && geo.merge == 2 && geo.pos_grid == 48 && geo.patch_taps == 2);

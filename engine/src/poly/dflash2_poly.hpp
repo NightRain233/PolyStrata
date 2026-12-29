@@ -32,15 +32,23 @@ namespace strata::poly {
 
 struct Df2BatchSelectorView;
 
+namespace muse_nvfp4_dense {
+struct Nvfp4Matrix;
+}  // namespace muse_nvfp4_dense
+
 class DFlash2Drafter {
 public:
-    static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
+    static constexpr int kMaxRows = 8;      ///< legacy Qwen4 max block size (anchor + up to 7 mask rows; DO NOT CHANGE)
 #if !defined(STRATA_GPU_SYCL)
-    static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify without D2H/H2D bounce)
+    static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify & block_size=16)
+    static constexpr int kMaxBlockRows = 16;   ///< max supported block_size (e.g. Muse-Glimmer B=16)
+    static constexpr int kMaxBlockDrafts = 15; ///< max supported drafted tokens per round (B - 1)
 #else
     static constexpr int kLandingRows = kMaxRows;
+    static constexpr int kMaxBlockRows = kMaxRows;
+    static constexpr int kMaxBlockDrafts = 7;
 #endif
-    static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
+    static constexpr int kMaxDrafts = 7;    ///< legacy Qwen4 max drafted tokens per round (DO NOT CHANGE)
 #if defined(STRATA_GPU_METAL)
     static constexpr int kMaxBatchSlots = 65;    ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
     static constexpr int kMaxBatchReqs = 64;     ///< max simultaneous sequences per draft_batch() call (R256 opt-in; 16 for R64; 8 when off)
@@ -88,10 +96,11 @@ public:
     };
 
     enum class WeightQuant {
-        kAuto = 0,   ///< default: respects STRATA_POLY_DF2_QUANT (bf16/q8_0/q4_0), else backend/tier default
+        kAuto = 0,   ///< default: respects STRATA_POLY_DF2_QUANT (bf16/q8_0/q4_0/nvfp4), else backend/tier default
         kBF16 = 1,   ///< native BF16 weights (Tensor Core m16n8k16 on sm_80+, FP32 fallback on HIP/older)
         kQ8_0 = 2,   ///< GPU-quantized tiled Q8_0 weights (dp4a / INT8 TC m16n8k32)
         kQ4_0 = 3,   ///< GPU-quantized tiled Q4_0 weights (dp4a / INT8 TC m16n8k32)
+        kNVFP4 = 4,  ///< native ModelOpt NVFP4 weights (cuBLASLt sm_120+ persistent arena, BF16 conv/selector)
     };
 
     struct LoadOptions {
@@ -99,6 +108,8 @@ public:
         bool codebook_q4 = false;     ///< quantize selector codebooks to Q4_0 rows (~183 MiB VRAM saved)
         bool head_q4 = false;         ///< opt-in 4-bit (Q4_0) draft LM head copy (CUDA & HIP; target head untouched)
         bool head_screen = false;     ///< opt-in universal 2-bit shortlist + exact rescoring head (STRATA_POLY_DRAFT_SCREEN=1)
+        bool ring_window_fallback = false; ///< clamp use_sliding_window=false configs to bounded (kRing-16) drafter ring
+        int default_is_causal = -1; ///< fallback when config.json omits "is_causal": -1=backend default (Metal=false, CUDA=true), 0=false, 1=true
         int target_n_layer = 0;       ///< if > 0, enforces 0 <= tap < target_n_layer for every tap layer
         int target_n_embd = 0;        ///< if > 0, enforces hidden_size == target_n_embd
         int target_n_vocab = 0;       ///< if > 0, enforces draft vocab <= target_n_vocab
@@ -162,6 +173,17 @@ public:
     /// When `draft_vocab` is non-empty, gathers those rows once on GPU and maps candidate indices back via `draft_vocab`.
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
                    const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// Bind target model's persistent cuBLASLt NVFP4 LM head (non-owning). Bypasses 2-bit DraftHeadScreen
+    /// and executes 1-pass cuBLASLt NVFP4 + topk directly inside solo & batched CUDA Graphs.
+    bool bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix& head, std::string& err);
+#else
+    bool bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix&, std::string& err) {
+        err = "dflash2_poly: bind_nvfp4_head not supported on this backend";
+        return false;
+    }
+#endif
 
 #if !defined(STRATA_GPU_METAL)
     /// Optional: supply an externally owned 2-bit DraftHeadScreen table before `bind_head()` so Qwen4 avoids
@@ -325,7 +347,9 @@ public:
         return false;
     }
     int num_slot_rings() const { return n_slot_rings(); }
+    int slot_ring_limit() const noexcept { return kMaxSlotRings; }
     bool has_slot_ring(int slot) const { return debug_slot_has_private_ring(slot); }
+    size_t debug_batch_slot_graph_count() const { return 0; }
     void set_active_slot(int) {}
     int active_slot() const { return 0; }
     float* batch_taps(std::string& err) {
@@ -342,40 +366,21 @@ public:
 #elif !defined(STRATA_GPU_SYCL)
     bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
     int n_slot_rings() const { return num_slot_rings(); }
-    bool copy_slot(int, int, std::string& err) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return false;
-    }
-    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err) {
-        if (src_empty) {
-            for (int to : to_slots) {
-                if (to != from_slot) reset_slot(to);
-            }
-            return true;
-        }
-        for (int to : to_slots) {
-            if (to == from_slot) continue;
-            if (!copy_slot(from_slot, to, err)) return false;
-        }
-        return true;
-    }
+    int slot_ring_limit() const noexcept { return kMaxSlotRings; }
+    size_t debug_batch_slot_graph_count() const;
+    bool copy_slot(int from_slot, int to_slot, std::string& err);
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err);
     bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
         return context_slot(slot, taps_dev, n, pos0, err);
     }
     void flush_async() {}
-    bool draft_slot(int, const float*, int, int64_t, int32_t, int32_t*, float*, std::string& err) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return false;
-    }
-    float* batch_landing(std::string& err) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return nullptr;
-    }
-    int batch_landing_rows() const { return kBatchLandingRows; }
-    bool draft_batch(const float*, const BatchSlotReq*, int, int32_t*, float*, int, std::string& err, int = 0) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return false;
-    }
+    bool draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
+                    int32_t* drafts, float* probs, std::string& err);
+    float* batch_landing(std::string& err);
+    int batch_landing_rows() const;
+    bool draft_batch(const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
+                     int32_t* drafts_out, float* probs_out, int stride_drafts, std::string& err,
+                     int max_drafts_override = 0);
     bool draft_batch_mini_tree(const float*, const BatchSlotReq*, int, int, int, float, float,
                                int32_t*, float*, int, int*, PolyTreeSpec*, std::string& err, int = 0) {
         err = "dflash2_poly: multi-slot batch mini-tree draft not implemented on this backend";
@@ -460,7 +465,9 @@ public:
         return false;
     }
     int num_slot_rings() const { return 1; }
+    int slot_ring_limit() const noexcept { return 1; }
     bool has_slot_ring(int slot) const { return slot == 0 && loaded(); }
+    size_t debug_batch_slot_graph_count() const { return 0; }
     void set_active_slot(int) {}
     int active_slot() const { return 0; }
     void reset_slot(int slot) { if (slot == 0) reset(); }
@@ -633,6 +640,7 @@ public:
     double ms_head = 0.0;
     double ms_batch_slots = 0.0;
     int64_t rounds = 0;
+    int64_t batch_calls = 0;
     int64_t batch_slot_rounds = 0;
     int64_t batch_slot_graph_captures = 0;
     int64_t batch_slot_graph_hits = 0;
@@ -656,8 +664,8 @@ struct DFlash2DrawContext {
     int32_t anchor = -1;
     int n_drafts = 0;
     int top_k = DFlash2Drafter::kTopK;
-    int32_t q_ids[DFlash2Drafter::kMaxDrafts * DFlash2Drafter::kTopK] = {};
-    float q_p[DFlash2Drafter::kMaxDrafts * DFlash2Drafter::kTopK] = {};
+    int32_t q_ids[DFlash2Drafter::kMaxBlockDrafts * DFlash2Drafter::kTopK] = {};
+    float q_p[DFlash2Drafter::kMaxBlockDrafts * DFlash2Drafter::kTopK] = {};
 
     void clear() noexcept {
         temperature = 0.0f;
@@ -789,9 +797,15 @@ void dispatch_df2_select_tree_test(
 bool df2_ctx_cublas_enabled() noexcept;
 /// Test override for STRATA_POLY_DF2_CTX_CUBLAS: -1 = read env/tier, 0 = force OFF, 1 = force ON.
 void set_df2_ctx_cublas_for_test(int mode) noexcept;
+/// True when CUDA B<=16 pipelined INT8 Tensor Core GEMM is enabled (active_cuda_tier_defaults().df2_b16_fast + test override).
+bool df2_b16_fast_enabled() noexcept;
+/// Test override for df2_b16_fast_enabled(): -1 = tier default, 0 = force OFF, 1 = force ON.
+void set_df2_b16_fast_for_test(int mode) noexcept;
 #else
 inline bool df2_ctx_cublas_enabled() noexcept { return false; }
 inline void set_df2_ctx_cublas_for_test(int) noexcept {}
+inline bool df2_b16_fast_enabled() noexcept { return false; }
+inline void set_df2_b16_fast_for_test(int) noexcept {}
 #endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \

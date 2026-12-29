@@ -1875,12 +1875,22 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     C.block_size = get_i(jcfg, "block_size", 8);
     C.sliding_window = get_i(jcfg, "sliding_window", 2048);
     C.use_sliding_window = get_b(jcfg, "use_sliding_window", true);
-    C.is_causal = get_b(jcfg, "is_causal", true);
+    const bool def_causal = (opts.default_is_causal >= 0) ? (opts.default_is_causal != 0) : true;
+    C.is_causal = get_b(jcfg, "is_causal", def_causal);
     C.use_gemma_norm = get_b(jcfg, "use_gemma_norm", false);
     C.rms_norm_eps = get_f(jcfg, "rms_norm_eps", 1e-6f);
     C.rope_theta = get_f(jcfg, "rope_theta", 10000.0f);
     if (const JsonVal* rs = jcfg.get("rope_scaling")) C.rope_theta = get_f(*rs, "rope_theta", C.rope_theta);
     if (const JsonVal* rp = jcfg.get("rope_parameters")) C.rope_theta = get_f(*rp, "rope_theta", C.rope_theta);
+
+    if (opts.ring_window_fallback && !C.use_sliding_window) {
+        C.use_sliding_window = true;
+        C.sliding_window = kRing - 16;
+        std::fprintf(stderr,
+                     "strata-poly: dflash2_poly: config has use_sliding_window=false; enabling bounded %d-token "
+                     "drafter ring fallback (target remains full-context lossless)\n",
+                     C.sliding_window);
+    }
 
     const JsonVal* dc = jcfg.get("dflash_config");
     if (!dc || dc->type != JsonVal::kObj) {

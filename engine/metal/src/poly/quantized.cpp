@@ -1570,7 +1570,8 @@ bool metal_fp16_slice_gemm_flag_on() noexcept {
     const int ov = fp16_slice_gemm_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     static const int env = parse_optional_bool_env("STRATA_METAL_FP16_SLICE_GEMM");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().fp16_slice_gemm;
 }
 bool metal_fp16_slice_gemm_enabled() noexcept {
     if (!metal_fp16_slice_gemm_flag_on()) return false;
@@ -1822,13 +1823,21 @@ namespace {
 const void* dq_to_half_cached_impl(const void* w, int type, int64_t nr, int64_t nc, void* s, DqStore::Lease* out_lease) {
     if(!w || nr<=0 || nc<=0 || nr>INT32_MAX || nc>INT32_MAX) return nullptr;
     if(type==1) return w;
+    int64_t n_in_reg = 0, n_out_reg = 0;
+    const void* base_reg = nullptr;
     const auto pack_fmt=__builtin_expect(poly::metal_planar_pack_registry_active(),0)
-                            ? poly::metal_planar_pack_query(w)
+                            ? poly::metal_planar_pack_query_entry(w, &n_in_reg, &n_out_reg, &base_reg)
                             : poly::PlanarPackFormat::None;
     if(type==14 && pack_fmt==poly::PlanarPackFormat::Q6_K_N8) {
         poly::metal_planar_q6_n8_abort_unsupported("dq_to_half_cached", w);
     }
-    if(poly::is_planar_moe_n16_format(pack_fmt)) {
+    const bool is_planar_q4k_n16=(type==12 && pack_fmt==poly::PlanarPackFormat::Q4_K_N16);
+    if(is_planar_q4k_n16 &&
+       (base_reg!=w || n_in_reg!=nc || n_out_reg!=nr ||
+        !poly::metal_planar_q4k_n16_shape_eligible(nc, nr))) {
+        poly::metal_planar_q4k_n16_abort_unsupported("dq_to_half_cached(shape/offset)", w);
+    }
+    if(poly::is_planar_moe_n16_format(pack_fmt) && !is_planar_q4k_n16) {
         poly::metal_planar_moe_n16_abort_unsupported("dq_to_half_cached", w);
     }
     if(!mm_rows(nc) || (nc%16)!=0) return nullptr;
@@ -1836,8 +1845,9 @@ const void* dq_to_half_cached_impl(const void* w, int type, int64_t nr, int64_t 
     const size_t half_bytes=size_t(nr)*size_t(nc)*2;
     const bool is_planar_q8_k8=(type==8 && pack_fmt==poly::PlanarPackFormat::Q8_0_K8);
     if(is_planar_q8_k8 && (nc<256 || (nc%256)!=0)) return nullptr;
-    const char* qname=is_planar_q8_k8?nullptr:quant_name(type);
-    if(!is_planar_q8_k8 && (!qname || (nc%block_values(type))!=0)) return nullptr;
+    const bool is_any_planar=(is_planar_q8_k8 || is_planar_q4k_n16);
+    const char* qname=is_any_planar?nullptr:quant_name(type);
+    if(!is_any_planar && (!qname || (nc%block_values(type))!=0)) return nullptr;
 
     void* cur_dq=nullptr;
     bool dq_hit=false;
@@ -1858,7 +1868,11 @@ const void* dq_to_half_cached_impl(const void* w, int type, int64_t nr, int64_t 
     if(!cur_dq) return nullptr;
     if(!dq_hit) {
         try {
-            if(is_planar_q8_k8) {
+            if(is_planar_q4k_n16) {
+                if(!poly::metal_detail::dense_a10_q4k_n16_dq_to_f16_explicit(w,cur_dq,int(nc),0,int(nr),s)) {
+                    poly::metal_planar_q4k_n16_abort_unsupported("dq_to_half_cached(dq_to_f16)", w);
+                }
+            } else if(is_planar_q8_k8) {
                 poly::planar_q8_k8_dq_to_f16(w,cur_dq,nr,nc,s);
             } else {
                 MArgs m;m.p[0]=w;m.p[1]=cur_dq;m.row_bytes=quant::row_bytes(type,nc);m.ni=int(nc);m.no=int(nr);
@@ -2801,6 +2815,67 @@ void add_rms_norm_half(float* x, const float* add, const float* w, float* y, voi
     if (add) axpy_rows(add, x, n, rows, s);
     if (y) poly::rms_norm(x, w, y, n, rows, eps, s);
     if (y_half) to_half(y, y_half, n, n, rows, s);
+}
+void muse_post_add_pre_rms_norm_half(const float* y_in, const float* w_post, float post_eps,
+                                     float* r, const float* w_pre, float pre_eps,
+                                     float* xn, void* xh, int n_embd, int rows, void* s) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if (!y_in || !r || n_embd > 8192 || (n_embd & 31) != 0) {
+        throw std::invalid_argument("muse_post_add_pre_rms_norm_half: invalid arguments or n_embd");
+    }
+    struct MuseFuseNormArgs {
+        const void* p[6]{};
+        int n_embd = 0;
+        int rows = 0;
+        float post_eps = 1e-8f;
+        float pre_eps = 1e-5f;
+    };
+    static_assert(sizeof(MuseFuseNormArgs) == 64);
+
+    if (xh) dense_i8_clear_prequant_for_x(xh);
+    static const auto source = quant_source();
+    MuseFuseNormArgs a;
+    a.p[0] = y_in;
+    a.p[1] = w_post;
+    a.p[2] = r;
+    a.p[3] = w_pre;
+    a.p[4] = xn;
+    a.p[5] = xh;
+    a.n_embd = n_embd;
+    a.rows = rows;
+    a.post_eps = post_eps;
+    a.pre_eps = pre_eps;
+
+    const size_t x_b = 4ULL * size_t(n_embd) * size_t(rows);
+    const size_t w_b = 4ULL * size_t(n_embd);
+    const size_t xh_b = 2ULL * size_t(n_embd) * size_t(rows);
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t bytes = 3ULL * uint64_t(x_b) +
+                               (w_post ? uint64_t(w_b) : 0ULL) +
+                               (w_pre ? uint64_t(w_b) : 0ULL) +
+                               (xn ? uint64_t(x_b) : 0ULL) +
+                               (xh ? uint64_t(xh_b) : 0ULL);
+        const uint64_t flops = 8ULL * uint64_t(n_embd) * uint64_t(rows);
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
+    }
+    const gpu::metal::Access modes[6] = {
+        gpu::metal::Access::R,
+        gpu::metal::Access::R,
+        gpu::metal::Access::RW,
+        gpu::metal::Access::R,
+        gpu::metal::Access::W,
+        gpu::metal::Access::W,
+    };
+    const size_t sizes[6] = {
+        x_b,
+        w_post ? w_b : 0ULL,
+        x_b,
+        w_pre ? w_b : 0ULL,
+        xn ? x_b : 0ULL,
+        xh ? xh_b : 0ULL,
+    };
+    dispatch("poly_quantized", source, "poly_muse_post_add_pre_rms_norm_half", a, s,
+             {uint32_t(rows), 1, 1}, 256u, {a.p, 6, true, nullptr, modes, sizes});
 }
 bool dense_gu_swiglu_q8_supported(int ggml_type, int ni, int n_ff, int rows) {
     if (ggml_type != 8 && ggml_type != 12 && ggml_type != 13 && ggml_type != 14) return false;
@@ -4757,20 +4832,36 @@ bool try_fp16_slice_mul(const void* w, int type, int64_t nr, int64_t nc,
                         const void* x, int64_t total, float* y, void* s,
                         int64_t nr_slice_override = 0, int64_t m_chunk_override = 0,
                         bool bypass_size_gate = false) {
-    if (!metal_fp16_slice_gemm_enabled()) return false;
+    int64_t n_in_reg = 0, n_out_reg = 0;
+    const void* base_reg = nullptr;
+    const auto pack_fmt = (w != nullptr && poly::metal_planar_pack_registry_active())
+        ? poly::metal_planar_pack_query_entry(w, &n_in_reg, &n_out_reg, &base_reg)
+        : poly::PlanarPackFormat::None;
+    const bool is_q4k_n16 = (type == 12 && pack_fmt == poly::PlanarPackFormat::Q4_K_N16);
+    if (is_q4k_n16 && (base_reg != w || n_in_reg != nc || n_out_reg != nr)) {
+        poly::metal_planar_q4k_n16_abort_unsupported("try_fp16_slice_mul(shape/offset)", w);
+    }
+    if (!is_q4k_n16 && pack_fmt != poly::PlanarPackFormat::None) {
+        return false;
+    }
+    const uint64_t half_bytes_64 = (nr > 0 && nc > 0) ? uint64_t(nr) * uint64_t(nc) * 2ULL : 0ULL;
+    const bool allow_q4k_n16_fallback =
+        is_q4k_n16 && half_bytes_64 > uint64_t(kDqMax) &&
+        !metal_force_m3_enabled() && gpu::metal::optimize() && is_apple10() &&
+        mm_backend() == MmBackend::Metal4Mpp;
+    if (!metal_fp16_slice_gemm_enabled() && !allow_q4k_n16_fallback) return false;
     if (!w || !x || !y) return false;
     if (total < 64 || nr < 256 || nc <= 0 || (nc % 64) != 0) return false;
     if (total > INT32_MAX || nr > INT32_MAX || nc > INT32_MAX) return false;
     if (gpu::stream_capturing(static_cast<gpu::Stream>(s))) return false;
-    if (poly::metal_planar_pack_registry_active() &&
-        poly::metal_planar_pack_query(w) != poly::PlanarPackFormat::None) {
-        return false;
-    }
+    if (is_q4k_n16 && ((nr % 16) != 0 || nc < 256 || (nc % 256) != 0)) return false;
     const char* qname = quant_name(type);
     if (!qname || (nc % block_values(type)) != 0) return false;
 
-    const uint64_t half_bytes_64 = uint64_t(nr) * uint64_t(nc) * 2ULL;
-    if (!bypass_size_gate && half_bytes_64 <= uint64_t(kDqMax)) return false;
+    if (!bypass_size_gate && half_bytes_64 <= uint64_t(kDqMax) &&
+        !(metal_muse_glimmer_active() && nr >= 1024 && total >= 512)) {
+        return false;
+    }
 
     if (uint64_t(total) > (UINT64_MAX / 2ULL) / uint64_t(nc)) return false;
     if (uint64_t(total) > (UINT64_MAX / 4ULL) / uint64_t(nr)) return false;
@@ -4800,6 +4891,7 @@ bool try_fp16_slice_mul(const void* w, int type, int64_t nr, int64_t nc,
         // Tall-K (K > 8192): full bounded slice (up to kDqMax) with M-chunk = 4096 and 64x128 tile.
         nr_slice = max_slice;
     }
+    if (is_q4k_n16 && (nr_slice % 16) != 0) return false;
 
     const int64_t alloc_rows = std::min<int64_t>(nr, nr_slice);
     const size_t alloc_bytes = size_t(alloc_rows) * size_t(nc) * 2ULL;
@@ -4825,26 +4917,34 @@ bool try_fp16_slice_mul(const void* w, int type, int64_t nr, int64_t nc,
 
     for (int64_t n0 = 0; n0 < nr; n0 += nr_slice) {
         const int64_t cur_n = std::min<int64_t>(nr_slice, nr - n0);
-        const void* w_slice = static_cast<const uint8_t*>(w) + size_t(n0) * size_t(row_bytes);
-        const size_t slice_w_bytes = size_t(cur_n) * size_t(row_bytes);
         const size_t slice_dq_bytes = size_t(cur_n) * size_t(nc) * 2ULL;
 
-        MArgs dm{};
-        dm.p[0] = w_slice;
-        dm.p[1] = cur_dq;
-        dm.row_bytes = row_bytes;
-        dm.ni = int(nc);
-        dm.no = int(cur_n);
-        const uint64_t dq_threads = uint64_t(cur_n) * uint64_t(nc / 16);
-        if (__builtin_expect(poly::metal_prof_any_active(), 0)) {
-            poly::metal_prof_hint(gpu::metal::ProfCat::Quantize,
-                                  uint64_t(slice_w_bytes) + uint64_t(slice_dq_bytes), 0ULL);
+        if (is_q4k_n16) {
+            if (!poly::metal_detail::dense_a10_q4k_n16_dq_to_f16_explicit(
+                    w, cur_dq, int(nc), int(n0), int(cur_n), s)) {
+                poly::metal_planar_q4k_n16_abort_unsupported("try_fp16_slice_mul(dq_to_f16)", w);
+            }
+        } else {
+            const void* w_slice = static_cast<const uint8_t*>(w) + size_t(n0) * size_t(row_bytes);
+            const size_t slice_w_bytes = size_t(cur_n) * size_t(row_bytes);
+
+            MArgs dm{};
+            dm.p[0] = w_slice;
+            dm.p[1] = cur_dq;
+            dm.row_bytes = row_bytes;
+            dm.ni = int(nc);
+            dm.no = int(cur_n);
+            const uint64_t dq_threads = uint64_t(cur_n) * uint64_t(nc / 16);
+            if (__builtin_expect(poly::metal_prof_any_active(), 0)) {
+                poly::metal_prof_hint(gpu::metal::ProfCat::Quantize,
+                                      uint64_t(slice_w_bytes) + uint64_t(slice_dq_bytes), 0ULL);
+            }
+            const gpu::metal::Access dq_modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+            const size_t dq_sizes[2] = {slice_w_bytes, slice_dq_bytes};
+            dispatch("poly_mm", src, dq_name.c_str(), dm, s,
+                     {uint32_t((dq_threads + 255ULL) / 256ULL), 1u, 1u}, 256u,
+                     {dm.p, 2u, true, nullptr, dq_modes, dq_sizes});
         }
-        const gpu::metal::Access dq_modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
-        const size_t dq_sizes[2] = {slice_w_bytes, slice_dq_bytes};
-        dispatch("poly_mm", src, dq_name.c_str(), dm, s,
-                 {uint32_t((dq_threads + 255ULL) / 256ULL), 1u, 1u}, 256u,
-                 {dm.p, 2u, true, nullptr, dq_modes, dq_sizes});
 
         for (int64_t m0 = 0; m0 < total; m0 += m_chunk) {
             const int64_t cur_m = std::min<int64_t>(m_chunk, total - m0);
@@ -5233,6 +5333,68 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             return;
         }
     }
+    if(__builtin_expect(type==12 && poly::metal_planar_pack_registry_active(),0)) {
+        int64_t n_in_reg=0, n_out_reg=0;
+        const void* base_reg=nullptr;
+        if(poly::metal_planar_pack_query_entry(w,&n_in_reg,&n_out_reg,&base_reg)==poly::PlanarPackFormat::Q4_K_N16) {
+            dense_i8_x_cache().prequant_pending = false;
+            if(bounds || ids || from || ld!=nr || n!=1 || !mm_rows(nc) ||
+               base_reg!=w || n_in_reg!=nc || n_out_reg!=nr ||
+               !poly::metal_planar_q4k_n16_shape_eligible(nc, nr)) {
+                poly::metal_planar_q4k_n16_abort_unsupported("Mmq::mul(shape/mode)",w);
+            }
+            auto run_chunked_64=[&]() {
+                for(int64_t at=0; at<total; at+=64) {
+                    const int chunk=int(std::min<int64_t>(64,total-at));
+                    const void* const x_at=static_cast<const uint16_t*>(x)+size_t(at)*size_t(nc);
+                    float* const y_at=y+size_t(at)*size_t(nr);
+                    if(!poly::metal_dense_a10_q4k_n16_mul_f16(w,x_at,y_at,int(nc),int(nr),chunk,1.0f,s)) {
+                        poly::metal_planar_q4k_n16_abort_unsupported("Mmq::mul(chunked_64)",w);
+                    }
+                }
+            };
+            const bool capturing=gpu::stream_capturing(static_cast<gpu::Stream>(s));
+            if(total<=64 || capturing) {
+                run_chunked_64();
+                return;
+            }
+            if(try_fp16_slice_mul(w,type,nr,nc,x,total,y,s)) {
+                return;
+            }
+            if(half_bytes<=kDqMax) {
+                void* cur_dq=nullptr;
+                bool dq_hit=false;
+                const LayerDqCache::Key key{w,type,nr,nc,0};
+                if(__builtin_expect(layer_dq_cache().is_active_for(s),0)) {
+                    cur_dq=layer_dq_cache().lookup_or_alloc(s,key,half_bytes,dq_hit);
+                }
+                const bool in_layer_cache=cur_dq!=nullptr;
+                DqStore::Lease dq_lease;
+                if(!cur_dq) {
+                    dq_lease=dq_store().ensure_leased(half_bytes,s);
+                    cur_dq=dq_lease.ptr;
+                    if(cur_dq) invalidate_dense_i8_x_cache();
+                }
+                if(cur_dq) {
+                    if(!dq_hit) {
+                        try {
+                            if(!poly::metal_detail::dense_a10_q4k_n16_dq_to_f16_explicit(w,cur_dq,int(nc),0,int(nr),s)) {
+                                poly::metal_planar_q4k_n16_abort_unsupported("Mmq::mul(dq_to_f16)",w);
+                            }
+                        } catch (...) {
+                            if(in_layer_cache) layer_dq_cache().rollback_alloc(s,key,cur_dq);
+                            throw;
+                        }
+                    }
+                    ScopedSuppressM41Fp8 suppress_fp8;
+                    mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
+                    return;
+                }
+            }
+            run_chunked_64();
+            return;
+        }
+    }
     poly::metal_planar_moe_n16_guard("Mmq::mul",type,w);
     if(metal_m41_fp8_enabled() && mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
        try_dispatch_m41_fp8_mul(w,type,nr,nc,x,total,y,s)) {
@@ -5248,6 +5410,10 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         return;
     }
     dense_i8_x_cache().prequant_pending = false;
+    if(metal_muse_glimmer_active() && mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
+       try_fp16_slice_mul(w,type,nr,nc,x,total,y,s)) {
+        return;
+    }
     if(mm_rows(nc) && !bounds && !ids && ld==nr && total>=kDqRows && half_bytes<=kDqMax) {
         DqStore::Lease dq_lease;
         if(const void* cur_dq=dq_to_half_cached_impl(w,type,nr,nc,s,&dq_lease)) {

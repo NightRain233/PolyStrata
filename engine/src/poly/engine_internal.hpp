@@ -187,11 +187,16 @@ void win_prefetch_virtual_ranges(const std::vector<std::pair<const uint8_t*, siz
                                  const std::atomic<bool>* cancel = nullptr) noexcept;
 #endif
 
+#if defined(STRATA_GPU_METAL)
+void drop_file_pages(const void* p, size_t n);
+#endif
+
 #if defined(STRATA_USE_HIP)
 bool is_hip_igpu(int dev);
 #endif
 
 #if defined(__linux__) && defined(STRATA_USE_HIP)
+int hip_uma_drop_mode();
 uint64_t linux_hip_carveout_free_bytes(int dev);
 #endif
 

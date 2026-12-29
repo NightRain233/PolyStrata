@@ -274,13 +274,18 @@ _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
 _EFFORT_MISTRAL = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
                    "low": "low", "medium": "high", "high": "high",
                    "xhigh": "max", "max": "max", "maximum": "max"}
+# Meta Muse Glimmer 1.5: chat_template.jinja requires reasoning_effort in ('low', 'medium', 'high', 'xhigh');
+# "none"/"off"/"minimal" map to its lightest effort, low.
+_EFFORT_MUSE_GLIMMER = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+                        "low": "low", "medium": "medium", "high": "high",
+                        "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): the Qwen table,
-    Qwen4's (off/low/high/xhigh), Hy4-Flash's (its template knows no_think, high and max: serve/hy4_dialect.py), or
-    Inkling 2's (minimal, low, medium, high, xhigh, max, or 0..0.99)."""
+    Qwen4's (off/low/high/xhigh), Hy4-Flash's (its template knows no_think, high and max: serve/hy4_dialect.py),
+    Inkling 2's (minimal, low, medium, high, xhigh, max, or 0..0.99), or Muse Glimmer's (low/medium/high/xhigh)."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
@@ -297,6 +302,9 @@ def use_family(family: str | None) -> None:
     if family == "mistral":
         EFFORT.update(_EFFORT_MISTRAL)
         return
+    if family == "muse_glimmer":
+        EFFORT.update(_EFFORT_MUSE_GLIMMER)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -305,14 +313,14 @@ def effort_kwargs(value) -> dict:
     if value is None or value == "":
         return {}
     if value is False:
-        if _FAMILY == "mistral":
+        if _FAMILY in ("mistral", "muse_glimmer"):
             return {"reasoning_effort": "low"}
         return {"enable_thinking": False}
     if _FAMILY == "hy4":
         from serve import hy4_dialect
         mode = hy4_dialect.normalize_effort(value)
         return {"enable_thinking": False} if mode == "no_think" else {"reasoning_effort": mode}
-    if _FAMILY == "mistral":
+    if _FAMILY in ("mistral", "muse_glimmer"):
         key = str(value).strip().lower()
         if key in EFFORT:
             return {"reasoning_effort": EFFORT[key]}
@@ -5183,13 +5191,31 @@ class MistralOutputParser(OutputParser):
         return out
 
 
+_mg_mod = sys.modules.get("serve.server_parts.muse_glimmer")
+if _mg_mod is None or hasattr(_mg_mod, "MuseGlimmerOutputParser"):
+    from serve.server_parts.muse_glimmer import (  # noqa: E402, F401
+        MUSE_ASSIST_START,
+        MUSE_ATEM_CLOSE,
+        MUSE_ATEM_OPEN,
+        MUSE_END_OF_TEXT,
+        MUSE_EOM,
+        MUSE_EOT,
+        MUSE_HEADER_MAX,
+        MUSE_MESSAGE,
+        MUSE_START,
+        MuseGlimmerOutputParser,
+    )
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
-    Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form gets MistralOutputParser; the JSON form gets JsonOutputParser; the
-    XML form every PolyStrata model ships with, templates without tools, and forms nothing here reads keep OutputParser
-    (the same class as before this existed)."""
+    Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form gets MistralOutputParser; Muse Glimmer's `<atem:function_calls>`
+    form gets MuseGlimmerOutputParser; the JSON form gets JsonOutputParser; the XML form every PolyStrata model ships
+    with, templates without tools, and forms nothing here reads keep OutputParser (the same class as before this existed)."""
     from serve import toolformat
     src = source or ""
+    if MUSE_ATEM_OPEN in src:
+        return MuseGlimmerOutputParser
     if MISTRAL_TOOL_CALLS in src and MISTRAL_ARGS in src:
         return MistralOutputParser
     kind = toolformat.tool_format(src)

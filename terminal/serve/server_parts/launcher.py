@@ -998,6 +998,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     for target in (getattr(engine, "engines", None) or ([engine.decode] if hasattr(engine, "decode") else [engine])):
         target.max_active_decode = max_active_decode
         target.decode_quantum = decode_quantum
+        if cfg.get("arch") is not None:
+            target.arch = cfg.get("arch")
         if max_active_decode is not None and getattr(target, "batch", 0) > 1:
             if getattr(target, "slot_gs", 0) > 1:
                 print(f"[strata] max_active_decode={max_active_decode}: disabled on pipelined --batch-groups "
@@ -1735,7 +1737,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
+        svc.set_family("hy4" if svc.hy4 else "muse_glimmer" if svc.call_format == "muse_glimmer"
+                       else "inkling" if svc.call_format == "inkling"
                        else "qwen4" if svc.qwen4 else "mistral" if svc.call_format == "mistral" else None)
         if svc.hy4:
             svc._force_text = _srv().hy4_dialect.force_text

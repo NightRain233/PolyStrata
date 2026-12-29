@@ -50,6 +50,7 @@ struct ResetOverrides {
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);
         md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_muse_glimmer_override_for_test(-1);
         g::metal::set_optimize(prev_opt);
     }
 };
@@ -210,28 +211,64 @@ int test_policy_and_rollback() {
     const md::MetalHwTopo a11_20c_64g   = make_topo(true,  18, 20,  64);
 
     if (md::parse_optional_bool_env("STRATA_METAL_FP16_SLICE_GEMM") < 0) {
-        // Strictly Default-OFF on ALL tiers under both autotune=1 and autotune=0.
+        // Strictly Default-OFF for non-Muse on ALL tiers under both autotune=1 and autotune=0.
         md::set_fp16_slice_gemm_for_test(-1);
         md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(0);
         for (const md::MetalHwTopo* t : {&m5_pro_64g, &m5_ultra_256g, &m5_8c_16g,
                                          &m5_max_36c, &m4_16g, &a11_20c_64g}) {
             md::set_hw_topo_override_for_test(t);
             md::set_metal_autotune_override_for_test(1);
             expect(!md::metal_fp16_slice_gemm_flag_on(),
-                   "0-env with autotune=1 must keep fp16_slice_gemm OFF on all tiers");
+                   "0-env non-Muse with autotune=1 must keep fp16_slice_gemm OFF on all tiers");
             expect(!md::metal_fp16_slice_gemm_enabled(),
-                   "0-env with autotune=1 must keep fp16_slice_gemm_enabled OFF on all tiers");
+                   "0-env non-Muse with autotune=1 must keep fp16_slice_gemm_enabled OFF on all tiers");
             md::set_metal_autotune_override_for_test(0);
             expect(!md::metal_fp16_slice_gemm_flag_on(),
-                   "0-env with autotune=0 must keep fp16_slice_gemm OFF on all tiers");
+                   "0-env non-Muse with autotune=0 must keep fp16_slice_gemm OFF on all tiers");
             expect(!md::metal_fp16_slice_gemm_enabled(),
-                   "0-env with autotune=0 must keep fp16_slice_gemm_enabled OFF on all tiers");
+                   "0-env non-Muse with autotune=0 must keep fp16_slice_gemm_enabled OFF on all tiers");
         }
+
+        // Strictly ON for MuseGlimmer on verified apple10-64g+ and apple10-ultra-96g+ when autotune=1 && !force_m3.
+        for (const md::MetalHwTopo* t : {&m5_pro_64g, &m5_ultra_256g}) {
+            md::set_hw_topo_override_for_test(t);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(1);
+            expect(md::metal_fp16_slice_gemm_flag_on(),
+                   "MuseGlimmer on verified Apple10 tier must enable fp16_slice_gemm");
+
+            // Rollback via STRATA_METAL_AUTOTUNE=0.
+            md::set_metal_autotune_override_for_test(0);
+            expect(!md::metal_fp16_slice_gemm_flag_on(), "Muse autotune=0 must disable fp16_slice_gemm");
+            expect(!md::metal_fp16_slice_gemm_enabled(), "Muse autotune=0 must disable fp16_slice_gemm_enabled");
+            md::set_metal_autotune_override_for_test(1);
+
+            // Rollback via STRATA_METAL_FORCE_M3=1.
+            md::set_metal_force_m3_override_for_test(1);
+            expect(!md::metal_fp16_slice_gemm_flag_on(), "Muse force_m3=1 must disable fp16_slice_gemm");
+            expect(!md::metal_fp16_slice_gemm_enabled(), "Muse force_m3=1 must disable fp16_slice_gemm_enabled");
+            md::set_metal_force_m3_override_for_test(0);
+        }
+
+        // All unmeasured / non-verified tiers stay OFF even for MuseGlimmer.
+        md::set_metal_muse_glimmer_override_for_test(1);
+        md::set_metal_autotune_override_for_test(1);
+        for (const md::MetalHwTopo* t : {&m5_8c_16g, &m5_max_36c, &m4_16g, &a11_20c_64g}) {
+            md::set_hw_topo_override_for_test(t);
+            expect(!md::metal_fp16_slice_gemm_flag_on(),
+                   "Muse on unmeasured/non-verified tier must keep fp16_slice_gemm OFF");
+            expect(!md::metal_fp16_slice_gemm_enabled(),
+                   "Muse on unmeasured/non-verified tier must keep fp16_slice_gemm_enabled OFF");
+        }
+        md::set_metal_muse_glimmer_override_for_test(-1);
     }
 
-    // Explicit override=0 forces OFF across all topologies.
+    // Explicit override=0 forces OFF across all topologies (including MuseGlimmer on verified Apple10).
     md::set_metal_autotune_override_for_test(1);
     md::set_metal_force_m3_override_for_test(0);
+    md::set_metal_muse_glimmer_override_for_test(1);
     md::set_fp16_slice_gemm_for_test(0);
     for (const md::MetalHwTopo* t : {&m5_pro_64g, &m5_ultra_256g, &m5_8c_16g,
                                      &m5_max_36c, &m4_16g, &a11_20c_64g}) {
@@ -239,6 +276,7 @@ int test_policy_and_rollback() {
         expect(!md::metal_fp16_slice_gemm_flag_on(), "override=0 must force flag OFF");
         expect(!md::metal_fp16_slice_gemm_enabled(), "override=0 must force enabled OFF");
     }
+    md::set_metal_muse_glimmer_override_for_test(-1);
 
     // Explicit override=1: force_m3=1 must disable both flag and enabled; m4_16g and optimize=false must fail closed.
     md::set_fp16_slice_gemm_for_test(1);

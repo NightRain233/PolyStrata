@@ -484,9 +484,19 @@ from serve.server_parts.vision_engine import (  # noqa: F401  (moved out of serv
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
+                            MuseGlimmerOutputParser, MUSE_ATEM_OPEN,
                             MistralOutputParser, mistral_forced_call, parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
+from serve.server_parts.muse_glimmer import (  # noqa: E402
+    MUSE_GLIMMER_ARCHS,
+    coalesce_shared_prefix_allowed,
+    is_muse_glimmer_arch,
+    muse_glimmer_bco_split_auto,
+    muse_glimmer_stop_ids,
+    normalize_muse_glimmer_effort,
+    normalize_muse_tool_args,
+)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
@@ -1569,7 +1579,8 @@ TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "glm": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
                 "dsml": ("<｜User｜>", "<｜Assistant｜>"), "lfm2": ("<|im_start|>",),
                 "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>"),
-                "mistral": ("[INST]",)}
+                "mistral": ("[INST]",),
+                "muse_glimmer": ("<|start|>",)}
 # A model whose turns are not its call format's: Laguna writes GLM's calls, and of its turn tags only <assistant> is
 # one token (<system>, <user> and <tool_response> are text)
 TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",)}
@@ -3496,6 +3507,7 @@ class StrataEngine:
     _RESTART_FRESH_INFO_KEYS = frozenset((
         "ephemeral_prefill", "ephemeral_transactional", "prefill_commit_end",
         "all_cached", "think_budget", "probe_prefix", "coalesce_warm_unread_auto",
+        "coalesce_shared_prefix_auto", "arch", "bco_cold_prefix_split",
         "bco_multi_wave_auto", "bco_max_rows",
     ))
 
@@ -5180,10 +5192,7 @@ class StrataEngine:
         else:
             if int(getattr(eng, "batch", info.get("batch_slots") or 0)) <= 1 or info.get("co_read") != 1:
                 return 0
-            sp_raw = os.environ.get("STRATA_COALESCE_SHARED_PREFIX")
-            if sp_raw is None or sp_raw.strip().lower() not in ("1", "true", "on", "yes"):
-                return 0
-            if not (int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1):
+            if not coalesce_shared_prefix_allowed(eng, info, os.environ.get("STRATA_COALESCE_SHARED_PREFIX")):
                 return 0
         return v
 
@@ -5605,18 +5614,16 @@ class StrataEngine:
         with self.slot_cv:
             self._release_preslot_locked(cancel)
 
+    _MUSE_GLIMMER_ARCHS = MUSE_GLIMMER_ARCHS
+    _is_muse_glimmer_arch = staticmethod(is_muse_glimmer_arch)
+    _muse_glimmer_bco_split_auto = staticmethod(muse_glimmer_bco_split_auto)
+
     def _coalesce_shared_prefix_enabled(self) -> bool:
-        """Opt-in STRATA_COALESCE_SHARED_PREFIX toggle (default off; 1/true/on/yes enables when
-        batch>1, co_read=1, and shared_prefix_mib>0 or radix_prefix=1)."""
+        """STRATA_COALESCE_SHARED_PREFIX toggle (honors explicit env, coalesce_shared_prefix_auto, and Muse BCO split)."""
         info = self.info or {}
         if self.batch <= 1 or info.get("co_read") != 1:
             return False
-        raw = os.environ.get("STRATA_COALESCE_SHARED_PREFIX")
-        if raw is None or raw.strip() == "":
-            return False
-        if raw.strip().lower() not in ("1", "true", "on", "yes"):
-            return False
-        return int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1
+        return coalesce_shared_prefix_allowed(self, info, os.environ.get("STRATA_COALESCE_SHARED_PREFIX"))
 
     def _bco_multi_wave_auto_enabled(self) -> bool:
         """True when the engine advertises bco_multi_wave_auto=1 with multi-slot co_read=1."""
@@ -12172,10 +12179,19 @@ class Service:
                 pre_q = self.__dict__.get("_sp_preindex_q")
                 if pre_q is not None:
                     pre_q.clear()
+        src_template = getattr(self.template, "source", None) or ""
+        eng_arch = getattr(self.engine, "arch", None) or (getattr(self.engine, "info", None) or {}).get("arch")
+        self.muse_glimmer = (
+            (MUSE_ATEM_OPEN in src_template)
+            or is_muse_glimmer_arch(getattr(self, "model_arch", None))
+            or is_muse_glimmer_arch(eng_arch)
+        )
         self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         im_end = tokenizer.encode(IM_END, parse_special=True)
-        if len(im_end) == 1:
+        if self.muse_glimmer:
+            self.stop_ids = muse_glimmer_stop_ids(tokenizer)
+        elif len(im_end) == 1:
             self.stop_ids = set(im_end + tokenizer.encode("<|endoftext|>", parse_special=True))
         else:   # not a ChatML model (GLM): the ids its GGUF names for the end of the text, the turn and the message
             special = getattr(tokenizer, "special_ids", None) or {}
@@ -12201,23 +12217,29 @@ class Service:
         pre = getattr(tokenizer, "pre", "")
         self.compact_think = bool(getattr(self.template, "compact_think", False))
         self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
-        self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
+        # Check Muse Glimmer BEFORE pre == "inkling2": real Muse-Glimmer GGUFs set tokenizer.ggml.pre = "inkling2".
+        self.call_format = "muse_glimmer" if self.muse_glimmer else \
+            "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
             "inkling" if pre == "inkling2" else "mistral" if pre in ("tekken", "tekken-num3") else "function"
         self.text_open_ids = []
-        if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
+        self._force_text = None
+        if self.call_format == "muse_glimmer":
+            self.parser_cls = MuseGlimmerOutputParser
+        elif self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
         elif self.call_format == "mistral":
             self.parser_cls = MistralOutputParser
             self._force_text = mistral_forced_call
-        self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
+        self.set_family("hy4" if self.hy4 else "muse_glimmer" if self.call_format == "muse_glimmer"
+                        else "inkling" if self.call_format == "inkling"
                         else "qwen4" if self.qwen4 else "mistral" if self.call_format == "mistral" else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
-        # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's, DeepSeek's
-        # and Mistral's look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
-        self.openai_tools = self.call_format in ("gemma", "dsml", "mistral") or pre == "laguna"
+        # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's, DeepSeek's,
+        # Mistral's and Muse Glimmer's look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
+        self.openai_tools = self.call_format in ("gemma", "dsml", "mistral", "muse_glimmer") or pre == "laguna"
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
@@ -12259,6 +12281,7 @@ class Service:
                 "lfm2": (LFM2_CALL,),
                 "inkling": ("<|content_invoke_tool_json|>",),
                 "mistral": ("[TOOL_CALLS]",),
+                "muse_glimmer": (MUSE_ATEM_OPEN,),
             }.get(self.call_format, (CALL_START,))
         ban_ids = []
         for marker in tool_openers:
@@ -12275,6 +12298,8 @@ class Service:
         src_template = getattr(self.template, "source", "")
         self.image_marks = ("<|image|>", None, ("<|image>", "<image|>")) if self.call_format == "gemma" else \
             ("<|unused_200054|>", "<|content_image|>", None) if self.call_format == "inkling" else \
+            ("<|patch|>", "<|image_start|>", None) if self.call_format == "muse_glimmer" and "<|image_start|>" in src_template else \
+            ("<|patch|>", None, ("<|image_start|>", "<|image_end|>")) if self.call_format == "muse_glimmer" else \
             ("[IMG]", None, (None, "[IMG_END]")) if self.call_format == "mistral" and "[IMG]" in src_template else \
             (IMAGE_PAD, VISION_START if VISION_START in src_template else None, None)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
@@ -12810,6 +12835,7 @@ class Service:
             self.engine, self.tok, self.template, self.vision = engine, tok, template, vision
             self.model = cfg.get("model_name", target["id"])
             self.sampling_defaults = dict(sampling_defaults or {})
+            self.model_arch = settings.get("model_arch")
             self.effort_end = bool(effort_end)
             self._read_tokenizer(tok)
             self.apply_settings(settings)                 # #37: the new model's own settings, not the earlier one's
@@ -15117,6 +15143,8 @@ class Service:
     def _compute_grammar_trigger(self, parser, thinking: bool | None = None):
         """Return (gtrig, gban) strings for this generation pass, (None, None) for immediate ACTIVE,
         or 'UNSUPPORTED' when thinking needs a trigger tag that is not a single token ID."""
+        if self.call_format == "muse_glimmer":
+            return "UNSUPPORTED"
         if thinking is False:
             return None, None
         if self.call_format == "inkling":
@@ -15141,6 +15169,8 @@ class Service:
         return str(end_ids[0]), None
 
     def _grammar_trigger_supported(self, ids, thinking: bool) -> bool:
+        if self.call_format == "muse_glimmer":
+            return False
         if not thinking:
             return True
         opened = self._prompt_opened(ids)
@@ -15619,13 +15649,17 @@ class Service:
         # preserve_thinking is the default; a request's chat_template_kwargs can still override it.
         kwargs = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kwargs,
                   "enable_thinking": not off}
-        if off:
+        if self.muse_glimmer:
+            normalize_muse_glimmer_effort(kwargs, off)
+        elif off:
             if self.call_format == "mistral":
                 kwargs["reasoning_effort"] = "low"
             else:
                 kwargs.pop("reasoning_effort", None)
         elif self.qwen4 and kwargs.get("reasoning_effort") == "medium":
             kwargs["reasoning_effort"] = "high"
+        if self.muse_glimmer:
+            messages = normalize_muse_tool_args(messages)
         if self.openai_tools and tools:   # their templates read a tool as OpenAI sends it (_read_tokenizer())
             tools = [{"type": "function", "function": t} for t in tools]
         if self.call_format == "inkling":
@@ -17326,13 +17360,17 @@ class Service:
         else:
             kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw,
                   "enable_thinking": not off}
-            if off:
+            if self.muse_glimmer:
+                normalize_muse_glimmer_effort(kw, off)
+            elif off:
                 if self.call_format == "mistral":
                     kw["reasoning_effort"] = "low"
                 else:
                     kw.pop("reasoning_effort", None)
             elif self.qwen4 and kw.get("reasoning_effort") == "medium":
                 kw["reasoning_effort"] = "high"
+        if self.muse_glimmer:
+            marked = normalize_muse_tool_args(marked)
         if self.openai_tools and marked_tools:
             marked_tools = [{"type": "function", "function": t} for t in marked_tools]
         kw["add_generation_prompt"] = False

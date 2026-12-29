@@ -604,6 +604,70 @@ int main() {
               "partial-cache warmup=4: choose_block adapts to steep learned verify curve vs blinded default",
               double(last_k_off - last_k_on));
     }
+
+    // seed_one_ms() + opt-in flat_step1_prior_ (< 0.10 min_slope) Step-1 prior:
+    // - Default flat_step1_prior_ == false MUST keep legacy 0.25 * one_ even when default_min_slope == 0.02
+    //   (preserving CUDA sm120, M5 Pro, and all non-Ultra/non-Muse paths byte-identical to baseline).
+    // - With set_flat_step1_prior(true) and default_min_slope == 0.02, Step 1 uses 0.02 * one_ and
+    //   seed_one_ms() seeds ms_[1] cleanly without perturbing Gate counters.
+    {
+        struct ForceMaxGuard {
+            ~ForceMaxGuard() { Guesses::set_dcut_force_max_for_test(-1); }
+        } guard;
+        Guesses::set_dcut_force_max_for_test(0);
+
+        Guesses g_dense, g_low_slope_off, g_default;
+        DraftPolicy pol_dense{16}, pol_low_slope_off{16}, pol_default{16};
+        pol_dense.set_all_cached(true);
+        g_dense.set_default_min_slope(0.02);
+        g_dense.set_flat_step1_prior(true);
+        g_low_slope_off.set_default_min_slope(0.02);  // flat_step1_prior_ stays default false
+
+        g_dense.seed_one_ms(pol_dense, 29.0);
+        g_low_slope_off.seed_one_ms(pol_low_slope_off, 29.0);
+        g_default.seed_one_ms(pol_default, 29.0);
+        check(g_dense.gate.seen[0] == 0 && g_dense.gate.seen[1] == 0 && g_dense.gate.rounds == 0,
+              "seed_one_ms must not perturb Gate counters", double(g_dense.gate.seen[0] + g_dense.gate.seen[1]));
+        check(std::fabs(pol_dense.cost_ms(1) - 29.0) < 1e-6,
+              "seed_one_ms updates DraftPolicy 1-token cost", pol_dense.cost_ms(1));
+
+        // Invalid/non-finite seed values are ignored safely.
+        g_dense.seed_one_ms(pol_dense, 0.0);
+        g_dense.seed_one_ms(pol_dense, -5.0);
+        g_dense.seed_one_ms(pol_dense, std::numeric_limits<double>::quiet_NaN());
+        check(std::fabs(pol_dense.cost_ms(1) - 29.0) < 1e-6,
+              "seed_one_ms ignores non-positive / NaN inputs", pol_dense.cost_ms(1));
+
+        // soft_reset_for_request() must preserve flat_step1_prior_ just like default_min_slope_.
+        g_dense.soft_reset_for_request();
+
+        (void) g_dense.begin(true, pol_dense, true);
+        (void) g_low_slope_off.begin(true, pol_low_slope_off, true);
+        (void) g_default.begin(true, pol_default, true);
+        // Before any t >= 2 measurement:
+        // - g_dense (flat_step1_prior=true, min_slope=0.02): 29 + 0.02*29*15 = 37.7 ms
+        // - g_low_slope_off (flat_step1_prior=false, min_slope=0.02): legacy 29 + 0.25*29*15 = 137.75 ms
+        // - g_default (flat_step1_prior=false, min_slope=0.16): legacy 29 + 0.25*29*15 = 137.75 ms
+        const double est_dense_16 = g_dense.estimate_window_ms(16, 0.0);
+        const double est_low_off_16 = g_low_slope_off.estimate_window_ms(16, 0.0);
+        const double est_default_16 = g_default.estimate_window_ms(16, 0.0);
+        check(std::fabs(est_dense_16 - (29.0 + 0.02 * 29.0 * 15.0)) < 1e-6,
+              "flat_step1_prior=true + min_slope<0.10 uses min_slope * one_ before first window measurement", est_dense_16);
+        check(std::fabs(est_low_off_16 - (29.0 + 0.25 * 29.0 * 15.0)) < 1e-6,
+              "flat_step1_prior=false keeps legacy 0.25 * one_ even when min_slope=0.02", est_low_off_16);
+        check(std::fabs(est_default_16 - (29.0 + 0.25 * 29.0 * 15.0)) < 1e-6,
+              "default min_slope (0.16) preserves legacy 0.25 * one_ before first window measurement", est_default_16);
+
+        // On Step 1 with realistic Muse probabilities, dense model keeps deep window instead of chopping to ~4..7.
+        float p15[15];
+        for (int i = 0; i < 15; ++i) p15[i] = 0.85f;
+        const int k_dense = g_dense.choose_block(p15, 15, 2.5);
+        const int k_low_off = g_low_slope_off.choose_block(p15, 15, 2.5);
+        const int k_default = g_default.choose_block(p15, 15, 2.5);
+        check(k_dense >= 12 && k_dense > k_low_off && k_low_off == k_default,
+              "seeded dense model keeps deep Step-1 window while flat_step1_prior=false matches legacy",
+              double(k_dense - k_low_off));
+    }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;
 }

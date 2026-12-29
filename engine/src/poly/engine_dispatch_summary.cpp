@@ -23,6 +23,7 @@
 #include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/moe_mpp.hpp"
 #include "../../metal/src/poly/moe_mpp_a10.hpp"
+#include "../../metal/src/poly/muse_attn_batch_a10.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #endif
 
@@ -102,6 +103,8 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         ctx.kv_block_cache = (opt_.kv_block_cache > 0 || kv_staged_);
         ctx.hc_fp8 = hc_fp8_on_;
         ctx.ple_direct = ple_direct_active();
+        const MetaValue* ds_arch = gg_ ? gg_->get("general.architecture") : nullptr;
+        ctx.is_muse_glimmer = ds_arch && (ds_arch->s == "muse-glimmer" || ds_arch->s == "muse_glimmer");
         ctx.batch = opt_.batch;
         ctx.free_vram_bytes = static_cast<uint64_t>(cur_free);
         ds.autotune_enabled = cuda_detail::cuda_autotune_enabled();
@@ -356,7 +359,15 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             if (bkv) join_detail(st.detail, "basinkv_cow");
         } else {
 #if defined(STRATA_GPU_METAL)
-            if (strata::poly::env::env_flag_default("STRATA_METAL_KV_COW", false, strata::poly::env::BoolParse::ExactOne)) {
+            const MetaValue* cow_arch = gg_ ? gg_->get("general.architecture") : nullptr;
+            const bool is_muse_glimmer =
+                cow_arch && (cow_arch->s == "muse-glimmer" || cow_arch->s == "muse_glimmer");
+            const bool metal_cow_req =
+                is_muse_glimmer
+                    ? poly::metal_muse_kv_cow_flag_on()
+                    : strata::poly::env::env_flag_default("STRATA_METAL_KV_COW", false,
+                                                          strata::poly::env::BoolParse::ExactOne);
+            if (metal_cow_req) {
                 st.reason = "ineligible";
                 st.is_downgrade = true;
             } else {
@@ -367,11 +378,17 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 #else
             const char* park = strata::poly::env::env_str("STRATA_PARK_VRAM_MIB");
             const bool park_zero = (park != nullptr && park[0] == '0' && park[1] == '\0');
-            const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_KV_COW");
+            const MetaValue* cow_arch = gg_ ? gg_->get("general.architecture") : nullptr;
+            const bool is_muse_glimmer =
+                cow_arch && (cow_arch->s == "muse-glimmer" || cow_arch->s == "muse_glimmer");
+            const char* v = is_muse_glimmer
+                                ? strata::poly::env::env_nonempty_str("STRATA_POLY_MUSE_KV_COW")
+                                : strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_KV_COW");
             const bool env_set = (v != nullptr);
             const bool env_on = !park_zero && env_set && std::strcmp(v, "1") == 0;
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-            const bool tier_on = !park_zero && !env_set && cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
+            const auto td = cuda_detail::active_cuda_tier_defaults();
+            const bool tier_on = !park_zero && !env_set && (is_muse_glimmer ? td.muse_kv_cow : td.cuda_kv_cow);
 #else
             const bool tier_on = false;
 #endif
@@ -539,7 +556,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.reads_by_layer = reads_by_layer();
         in.mm_rows_ok = mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
         const bool mq_avail = (mq_ != nullptr) || metal_moe_mmq_deferred_.load(std::memory_order_acquire);
-        in.has_mmq = (mmq_ != nullptr && mq_avail);
+        in.has_mmq = (moe_tiles_ && mq_avail);
         in.read_rows_gt_rows = (read_rows_ > rows_);
         in.all_cached = ds.all_cached;
         st = evaluate_metal_moe_agg_dispatch(in);
@@ -558,7 +575,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             st.reason = "disabled_by_option";
             st.detail = "dump";
             st.is_downgrade = true;
-        } else if (!mmq_ || !vmm_) {
+        } else if (!moe_tiles_ || !vmm_) {
             st.reason = !vmm_ ? "no_vmm_or_grow" : "ineligible";
             st.detail = !vmm_ ? "no_vmm" : "no_mmq";
             st.is_downgrade = true;

@@ -5,6 +5,7 @@
 #include "df2_attn_cow_pack2.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 
@@ -50,6 +51,9 @@ std::atomic<int> g_override_df2_batch_a10_mpp{-1};
 std::atomic<int> g_override_df2_batch_m32_nosk{-1};
 std::atomic<int> g_override_df2_attn_1pass{-1};
 std::atomic<int> g_override_df2_ring_cow{-1};
+std::atomic<int> g_override_muse_batch_df2{-1};
+std::atomic<int> g_override_df2_b16_adapt{-1};
+std::atomic<int> g_override_df2_batch_b_eff{-1};
 std::atomic<int> g_override_df2_large_m{-1};
 std::atomic<int> g_override_df2_large_m_tile{0};
 std::atomic<int> g_override_df2_large_m_sk{-1};
@@ -80,6 +84,20 @@ bool df2_ring_cow_flag_on() noexcept {
     static const int env = parse_optional_bool_env("STRATA_METAL_DF2_RING_COW");
     if (env >= 0) return env != 0;
     return metal_tier_defaults_now().df2_ring_cow;
+}
+
+bool df2_b16_adapt_flag_on() noexcept {
+    const int ov = g_override_df2_b16_adapt.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    if (metal_force_m3_enabled()) return false;
+    return metal_tier_defaults_now().df2_b16_adapt;
+}
+
+bool df2_batch_b_eff_flag_on() noexcept {
+    const int ov = g_override_df2_batch_b_eff.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    if (metal_force_m3_enabled()) return false;
+    return metal_tier_defaults_now().df2_batch_b_eff;
 }
 
 bool df2_large_m_sk_flag_on() noexcept {
@@ -168,10 +186,10 @@ inline bool df2_key_allowed(int k, int nprev, int lo, int window, int win_min_p,
     return (is_causal == 0) || (k <= nprev + q_row);
 }
 
-// 32-Q shared-KV MPP batched DFlash2 attention (n_blk == 8, 4 Q heads per tile -> 32 queries/TG).
-// Grid: {n_reqs * n_kv * q_tiles, 33, 1}, Threads: 128 (4 SIMD groups), compiled with fast_math=false.
+// 32-Q shared-KV MPP batched DFlash2 attention (n_blk in {8, 16}, 4 Q heads per tile -> 32 queries/TG).
+// Grid: {n_reqs * n_kv * q_tiles, 33, ceil(n_blk / 8)}, Threads: 128 (4 SIMD groups), compiled with fast_math=false.
 kernel void df2_attn_part_batch_f16_mpp(constant Df2BatchAttnMppArgs& a [[buffer(0)]],
-                                        uint2 tg [[threadgroup_position_in_grid]],
+                                        uint3 tg [[threadgroup_position_in_grid]],
                                         ushort tid [[thread_index_in_threadgroup]],
                                         ushort sg [[simdgroup_index_in_threadgroup]],
                                         ushort lane [[thread_index_in_simdgroup]]) {
@@ -228,12 +246,13 @@ kernel void df2_attn_part_batch_f16_mpp(constant Df2BatchAttnMppArgs& a [[buffer
     const long ep = (tag != nullptr) ? (long(meta[ulong(req) * ulong(a.meta_stride) + ulong(a.ep_off)]) << 32) : 0L;
 
     // Load 32 queries (8 block rows x 4 Q heads) pre-scaled by 1/sqrt(128) and clamped to FP16 range.
+    const int r_base = int(tg.z) * 8;
     const float scale = rsqrt(float(kHd));
     const int qh0 = kvh * gqa + qt * 4;
 #pragma clang loop unroll(full)
     for (int it = 0; it < 8; ++it) {
         const int qi_load = it * 4 + int(sg);
-        const int r_load = qi_load >> 2;
+        const int r_load = r_base + (qi_load >> 2);
         const int g_load = qi_load & 3;
         const ulong q_off = (ulong(r_load) * ulong(n_heads) + ulong(qh0 + g_load)) * ulong(kHd) + ulong(lane) * 4ul;
         const float4 qv = (*reinterpret_cast<device const float4*>(q_req + q_off)) * scale;
@@ -267,7 +286,7 @@ kernel void df2_attn_part_batch_f16_mpp(constant Df2BatchAttnMppArgs& a [[buffer
 
     const int qi = int(tid >> 2u);          // 0..31 (4 threads/query row for online softmax)
     const int j = int(tid & 3u);            // 0..3
-    const int q_row = qi >> 2;              // 0..7
+    const int q_row = r_base + (qi >> 2);   // 0..7 (tg.z==0) or 8..15 (tg.z==1)
     const int win_min_p = (window > 0) ? (s + q_row - window) : -1;
     const ulong kv_ring_base = ulong(kvh) * ulong(ring_slots);
 
@@ -431,9 +450,10 @@ kernel void df2_attn_part_batch_f16_mpp(constant Df2BatchAttnMppArgs& a [[buffer
         }
     }
 
-    const ulong part_per_req = ulong(kMaxAttnChunks) * ulong(n_tiles) * 32ul * 130ul;
+    const ulong pq_ul = (n_blk > 8) ? 64ul : 32ul;
+    const ulong part_per_req = ulong(kMaxAttnChunks) * ulong(n_tiles) * pq_ul * 130ul;
     device float* part_req = static_cast<device float*>(a.part) + ulong(req) * part_per_req;
-    const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul;
+    const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * pq_ul + ulong(tg.z) * 32ul;
 
     if (j == 0) {
         device float* pbase = part_req + (chunk_tile_base + ulong(qi)) * 130ul;
@@ -602,13 +622,14 @@ inline int df2_adapt_chunk_keys(int nkeys, int n_chunks) {
     return max(32, sub_per_chunk * 32);
 }
 
-// Adaptive 32-Q shared-KV MPP batched DFlash2 FlashAttention (n_blk in [2, 8], 4 Q heads/tile -> up to 32 queries/TG).
+// Adaptive 32-Q shared-KV MPP batched DFlash2 FlashAttention (n_blk in [2, 16], 4 Q heads/tile -> up to 32 queries/TG).
+// Grid: {n_reqs * n_tiles, DirectOut ? 1 : n_chunks, (n_blk + 7) / 8}, Threads: 128 (4 SGs), fast_math = false.
 // DirectOut=true:  n_chunks == 1, writes normalized o_acc / l_run directly to ao_out/xh_out/xq_out+xd_out (0 part, 0 merge).
-// DirectOut=false: writes chunk partials to part[req][n_chunks][n_tiles][32][130] for df2_attn_merge_nchunk_f16.
+// DirectOut=false: writes chunk partials to part[req][n_chunks][n_tiles][pq][130] (pq=32 for B<=8, 64 for B>8) for df2_attn_merge_nchunk_f16.
 // UseCow=true:     2-segment Shared-Prefix CoW ring (p < pfx_s -> pfx_kring/vring/tag; p >= pfx_s -> private kring/vring/tag).
 template <bool DirectOut, bool UseCow>
 kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buffer(0)]],
-                                         uint2 tg [[threadgroup_position_in_grid]],
+                                         uint3 tg [[threadgroup_position_in_grid]],
                                          ushort tid [[thread_index_in_threadgroup]],
                                          ushort sg [[simdgroup_index_in_threadgroup]],
                                          ushort lane [[thread_index_in_simdgroup]]) {
@@ -638,6 +659,7 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
     const int tile_idx = int(tg.x) - req * n_tiles;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx - kvh * q_tiles;
+    const int r_base = int(tg.z) * 8;
 
     device const int* meta = static_cast<device const int*>(a.meta);
     const int s = meta[ulong(req) * ulong(a.meta_stride) + ulong(a.s_off)];
@@ -686,13 +708,13 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
         }
     }
 
-    // Load up to 32 queries (n_blk in [2, 8] block rows x 4 Q heads) pre-scaled by 1/sqrt(128) and clamped to FP16 range.
+    // Load up to 32 queries (8 block rows starting at r_base x 4 Q heads) pre-scaled by 1/sqrt(128) and clamped to FP16 range.
     const float scale = rsqrt(float(kHd));
     const int qh0 = kvh * gqa + qt * 4;
 #pragma clang loop unroll(full)
     for (int it = 0; it < 8; ++it) {
         const int qi_load = it * 4 + int(sg);
-        const int r_load = qi_load >> 2;
+        const int r_load = r_base + (qi_load >> 2);
         half4 qh4 = half4(0.0h);
         if (r_load < n_blk) {
             const int g_load = qi_load & 3;
@@ -729,7 +751,7 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
 
     const int qi = int(tid >> 2u);          // 0..31 (4 threads/query row for online softmax)
     const int j = int(tid & 3u);            // 0..3
-    const int q_row = qi >> 2;              // 0..7
+    const int q_row = r_base + (qi >> 2);   // 0..7 (tg.z==0) or 8..15 (tg.z==1)
     const int win_min_p = (window > 0) ? (s + q_row - window) : -1;
     const ulong kv_ring_base = ulong(kvh) * ulong(ring_slots);
 
@@ -818,6 +840,7 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
         {
             auto s_coop = opS.template get_destination_cooperative_tensor<QType, KVType, float>();
             opS.run(tQ, tKV, s_coop);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             s_coop.store(tS);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -935,7 +958,7 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
 
         for (int it = 0; it < 8; ++it) {
             const int qi_o = it * 4 + int(sg);
-            const int r_o = qi_o >> 2;
+            const int r_o = r_base + (qi_o >> 2);
             if (r_o >= n_blk) continue;
             const int g_o = qi_o & 3;
             const int qh = qh0 + g_o;
@@ -961,11 +984,12 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
             }
         }
     } else {
-        const ulong part_per_req = ulong(n_chunks) * ulong(n_tiles) * 32ul * 130ul;
+        const ulong pq_ul = (n_blk > 8) ? 64ul : 32ul;
+        const ulong part_per_req = ulong(n_chunks) * ulong(n_tiles) * pq_ul * 130ul;
         device float* part_req = static_cast<device float*>(a.part) + ulong(req) * part_per_req;
-        const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul;
+        const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * pq_ul + ulong(tg.z) * 32ul;
 
-        if (j == 0 && qi < n_blk * 4) {
+        if (j == 0 && r_base * 4 + qi < n_blk * 4) {
             device float* pbase = part_req + (chunk_tile_base + ulong(qi)) * 130ul;
             pbase[0] = (m_run == -INFINITY) ? -INFINITY : (m_run * kLn2);
             pbase[1] = l_run;
@@ -973,7 +997,7 @@ kernel void df2_attn_adapt_batch_f16_mpp(constant Df2BatchAttnAdaptArgs& a [[buf
         for (uint16_t i = 0; i < tot.get_capacity(); ++i) {
             if (tot.is_valid_element(i)) {
                 const auto ix = tot.get_multidimensional_index(i);
-                if (int(ix[1]) < n_blk * 4) {
+                if (r_base * 4 + int(ix[1]) < n_blk * 4) {
                     part_req[(chunk_tile_base + ulong(ix[1])) * 130ul + 2ul + ulong(ix[0])] = tot[i];
                 }
             }
@@ -1014,7 +1038,8 @@ kernel void df2_attn_merge_nchunk_f16(constant Df2BatchAttnMergeNChunkArgs& a [[
     const int chunk_keys = df2_adapt_chunk_keys(nkeys, n_chunks);
     const int active_chunks = (nkeys > 0) ? clamp((nkeys + chunk_keys - 1) / chunk_keys, 1, n_chunks) : 1;
 
-    const ulong part_per_req = ulong(n_chunks) * ulong(n_tiles) * 32ul * 130ul;
+    const ulong pq_ul = (n_blk > 8) ? 64ul : 32ul;
+    const ulong part_per_req = ulong(n_chunks) * ulong(n_tiles) * pq_ul * 130ul;
     device const float* part = static_cast<device const float*>(a.part) + ulong(req) * part_per_req;
     device float* ao_out = static_cast<device float*>(a.ao_out);
     device char* xq = static_cast<device char*>(a.xq_out);
@@ -1023,11 +1048,11 @@ kernel void df2_attn_merge_nchunk_f16(constant Df2BatchAttnMergeNChunkArgs& a [[
 
     float M = -INFINITY;
     for (int c = 0; c < active_chunks; ++c) {
-        M = max(M, part[((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul]);
+        M = max(M, part[((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * pq_ul + ulong(qi)) * 130ul]);
     }
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < active_chunks; ++c) {
-        device const float* p = part + ((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul;
+        device const float* p = part + ((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * pq_ul + ulong(qi)) * 130ul;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : exp(mc - M);
         L += p[1] * w;
@@ -1602,7 +1627,7 @@ bool metal_df2_batch_m32_nosk_enabled() noexcept {
 bool metal_df2_batch_attn_mpp_try(const Df2BatchAttnMppArgs& args, void* stream, gpu::metal::Resources res) {
     if (!metal_df2_batch_a10_mpp_enabled()) return false;
     if (args.n_reqs < 1 || args.n_reqs > 64) return false;
-    if (args.n_blk != 8) return false;
+    if (args.n_blk != 8 && args.n_blk != 16) return false;
     if (args.n_kv < 1 || args.n_heads < args.n_kv || (args.n_heads % args.n_kv) != 0) return false;
     const int gqa = args.n_heads / args.n_kv;
     if (gqa < 4 || (gqa % 4) != 0) return false;
@@ -1617,19 +1642,21 @@ bool metal_df2_batch_attn_mpp_try(const Df2BatchAttnMppArgs& args, void* stream,
     }
 
     const int n_tiles = args.n_kv * args.q_tiles;
+    const uint64_t pq = (args.n_blk > 8) ? 64ULL : 32ULL;
+    const uint32_t grid_z = uint32_t((args.n_blk + 7) / 8);
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t kv_keys =
             uint64_t(args.window > 0 ? std::min(args.ring_slots, args.window) : args.ring_slots) +
             uint64_t(args.n_blk);
         const uint64_t q_b = uint64_t(args.n_reqs) * uint64_t(args.n_blk) * uint64_t(args.n_heads) * 128ULL * 4ULL;
         const uint64_t kv_b = uint64_t(args.n_reqs) * 2ULL * kv_keys * uint64_t(args.n_kv) * 128ULL * 2ULL;
-        const uint64_t part_b = uint64_t(args.n_reqs) * uint64_t(kMaxAttnChunks) * uint64_t(n_tiles) * 32ULL * 130ULL * 4ULL;
+        const uint64_t part_b = uint64_t(args.n_reqs) * uint64_t(kMaxAttnChunks) * uint64_t(n_tiles) * pq * 130ULL * 4ULL;
         const uint64_t flops = 4ULL * uint64_t(args.n_reqs) * uint64_t(args.n_blk) * uint64_t(args.n_heads) * kv_keys * 128ULL;
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_b + kv_b + part_b, flops);
     }
 
     metal_detail::dispatch(kDf2BatchAttnMppLibName, df2_batch_attn_mpp_source(), kDf2BatchAttnMppKernelName,
-                           args, stream, {uint32_t(args.n_reqs * n_tiles), kMaxAttnChunks, 1u}, 128u, res,
+                           args, stream, {uint32_t(args.n_reqs * n_tiles), kMaxAttnChunks, grid_z}, 128u, res,
                            /*threadgroup_bytes=*/0, /*fast_math=*/false);
     return true;
 }
@@ -1640,6 +1667,27 @@ void metal_df2_attn_1pass_set_override(int mode) noexcept {
 
 void metal_df2_ring_cow_set_override(int mode) noexcept {
     g_override_df2_ring_cow.store(mode, std::memory_order_relaxed);
+}
+
+void set_metal_muse_batch_df2_for_test(int mode) noexcept {
+    g_override_muse_batch_df2.store(mode, std::memory_order_relaxed);
+}
+
+bool metal_muse_batch_df2_enabled() noexcept {
+    const int ov = g_override_muse_batch_df2.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const int env_v = strata::poly::env::env_tri("STRATA_METAL_MUSE_BATCH_DF2");
+    if (env_v >= 0) return env_v != 0;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().muse_batch_df2;
+}
+
+void metal_df2_b16_adapt_set_override(int mode) noexcept {
+    g_override_df2_b16_adapt.store(mode, std::memory_order_relaxed);
+}
+
+void metal_df2_batch_b_eff_set_override(int mode) noexcept {
+    g_override_df2_batch_b_eff.store(mode, std::memory_order_relaxed);
 }
 
 bool metal_df2_batch_attn_adapt_ready() noexcept {
@@ -1676,19 +1724,44 @@ bool metal_df2_ring_cow_enabled() noexcept {
     return metal_df2_batch_attn_adapt_ready();
 }
 
+bool metal_df2_b16_adapt_enabled() noexcept {
+    if (!metal_detail::df2_b16_adapt_flag_on()) return false;
+    if (!df2_batch_a10_hw_capable()) return false;
+    return metal_df2_batch_attn_adapt_ready();
+}
+
+bool metal_df2_batch_b_eff_enabled() noexcept {
+    if (!metal_detail::df2_batch_b_eff_flag_on()) return false;
+    if (!metal_df2_b16_adapt_enabled()) return false;
+    return true;
+}
+
 int metal_df2_attn_adapt_chunks(int n_reqs) noexcept {
     if (n_reqs >= 32) return 1;
     if (n_reqs >= 12) return 4;
     return int(kMaxAttnChunks);
 }
 
+int metal_df2_attn_adapt_chunks_for_blk(int n_reqs, int n_kv, int n_blk, bool b16_family) noexcept {
+    if (!b16_family && n_blk <= 8) return metal_df2_attn_adapt_chunks(n_reqs);
+    const int cores = std::max(metal_detail::hw_topo().gpu_cores, 1);
+    const int base_tgs = std::max(1, n_reqs * std::max(n_kv, 1) * ((n_blk + 7) / 8));
+    if (base_tgs >= cores * 3) return 1;
+    const int want = (cores * 4 + base_tgs - 1) / base_tgs;
+    return (want <= 2) ? 2 : ((want <= 4) ? 4 : 8);
+}
+
 bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t meta_bytes,
                                     bool use_cow, void* stream) {
     if (!df2_batch_a10_hw_capable() || !metal_df2_batch_attn_adapt_ready()) return false;
     const bool one_pass_on = metal_df2_attn_1pass_enabled();
+    const bool b16_on = metal_df2_b16_adapt_enabled();
     const bool cow_on = metal_df2_ring_cow_enabled();
+    if (args.n_blk < 2 || args.n_blk > 16) return false;
+    if (args.n_blk > 8 && !b16_on) return false;
+    const bool adapt_on = (args.n_blk > 8) ? b16_on : (one_pass_on || b16_on);
     if (use_cow && !cow_on) return false;
-    if (!use_cow && !one_pass_on) return false;
+    if (!use_cow && !adapt_on) return false;
 
     if (use_cow && args.n_blk >= 2 && args.n_blk <= 4 && metal_df2_causal_trim_blk_enabled()) {
         if (metal_df2_attn_cow_pack2_try(args, meta_bytes, stream)) return true;
@@ -1697,12 +1770,12 @@ bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t me
     if (args.n_reqs < 1 || args.n_reqs > 64) return false;
     int eff_chunks = args.n_chunks;
     if (eff_chunks == 0) {
-        eff_chunks = one_pass_on ? metal_df2_attn_adapt_chunks(args.n_reqs) : int(kMaxAttnChunks);
+        eff_chunks = adapt_on ? metal_df2_attn_adapt_chunks_for_blk(args.n_reqs, args.n_kv, args.n_blk, b16_on)
+                              : int(kMaxAttnChunks);
     }
     if (eff_chunks < 1 || eff_chunks > int(kMaxAttnChunks)) return false;
-    if (eff_chunks != int(kMaxAttnChunks) && !one_pass_on) return false;
+    if (eff_chunks != int(kMaxAttnChunks) && !adapt_on) return false;
 
-    if (args.n_blk < 2 || args.n_blk > 8) return false;
     if (args.n_kv < 1 || args.n_heads < args.n_kv || (args.n_heads % args.n_kv) != 0) return false;
     const int gqa = args.n_heads / args.n_kv;
     if (gqa < 4 || (gqa % 4) != 0) return false;
@@ -1744,9 +1817,10 @@ bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t me
         args.n_reqs * std::max(args.meta_stride, 1),
         (args.n_reqs - 1) * std::max(args.meta_stride, 0) + max_meta_off + 1));
     const size_t eff_meta_bytes = (meta_bytes > 0u) ? meta_bytes : (std::max<size_t>(1u, min_meta_elems) * 4u);
+    const size_t pq = (args.n_blk > 8) ? 64u : 32u;
     const size_t part_bytes =
         (eff_chunks > 1)
-            ? (size_t(args.n_reqs) * size_t(eff_chunks) * size_t(n_tiles) * 32u * 130u * 4u)
+            ? (size_t(args.n_reqs) * size_t(eff_chunks) * size_t(n_tiles) * pq * 130u * 4u)
             : 0u;
     const size_t ao_bytes = args.ao_out ? (size_t(args.n_reqs * args.n_blk) * size_t(hq) * 4u) : 0u;
     const size_t xh_bytes = args.xh_out ? (size_t(args.n_reqs * args.n_blk) * size_t(hq) * 2u) : 0u;
@@ -1815,11 +1889,12 @@ bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t me
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, uint64_t(q_bytes) + kv_b + w_b, flops});
     }
 
+    const uint32_t grid_z = uint32_t((a.n_blk + 7) / 8);
     if (eff_chunks == 1) {
         const char* kname = use_cow ? "df2_attn_adapt_batch_f16_mpp_direct_cow"
                                     : "df2_attn_adapt_batch_f16_mpp_direct";
         metal_detail::dispatch(kDf2BatchAttnAdaptLibName, df2_batch_attn_adapt_source(), kname,
-                               a, stream, {uint32_t(a.n_reqs * n_tiles), 1u, 1u}, 128u,
+                               a, stream, {uint32_t(a.n_reqs * n_tiles), 1u, grid_z}, 128u,
                                {ptrs, nres, true, nullptr, modes, sizes},
                                /*threadgroup_bytes=*/0, /*fast_math=*/false);
         return true;
@@ -1828,7 +1903,7 @@ bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t me
     const char* kname = use_cow ? "df2_attn_adapt_batch_f16_mpp_chunk_cow"
                                 : "df2_attn_adapt_batch_f16_mpp_chunk";
     metal_detail::dispatch(kDf2BatchAttnAdaptLibName, df2_batch_attn_adapt_source(), kname,
-                           a, stream, {uint32_t(a.n_reqs * n_tiles), uint32_t(eff_chunks), 1u}, 128u,
+                           a, stream, {uint32_t(a.n_reqs * n_tiles), uint32_t(eff_chunks), grid_z}, 128u,
                            {ptrs, nres, true, nullptr, modes, sizes},
                            /*threadgroup_bytes=*/0, /*fast_math=*/false);
 

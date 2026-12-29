@@ -111,6 +111,7 @@ kernel void poly_gemm(constant GemmArgs& a [[buffer(0)]],uint3 tg [[threadgroup_
 #define GEMM(TA,TB,TM,TN,SG) template [[host_name("poly_gemm_" #TA "_" #TB "_" #TM "_" #TN "_" #SG)]] kernel decltype(poly_gemm<TA,TB,TM,TN,SG>) poly_gemm<TA,TB,TM,TN,SG>;
 #define GEMM_TILES(TA,TB) GEMM(TA,TB,16,32,1) GEMM(TA,TB,16,64,2) GEMM(TA,TB,64,32,2) GEMM(TA,TB,64,32,4) GEMM(TA,TB,64,64,4) GEMM(TA,TB,128,64,4)
 GEMM_TILES(half,half)
+GEMM(half,half,64,128,4)
 GEMM_TILES(half,bfloat)
 GEMM_TILES(bfloat,bfloat)
 template [[host_name("poly_gemm_float_64_64_4")]] kernel decltype(poly_gemm<float,float,64,64,4>) poly_gemm<float,float,64,64,4>;

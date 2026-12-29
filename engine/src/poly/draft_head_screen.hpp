@@ -13,9 +13,15 @@
 
 #include "poly_env.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "cuda_hw_topo.hpp"
+#endif
 
 namespace strata::poly {
 
@@ -54,9 +60,23 @@ inline bool draft_head_screen_type_supported(uint32_t gguf_type) noexcept {
     }
 }
 
-/// Supported hidden widths (`n_in` must be a multiple of 256, NB = n_in / 32 <= 96).
+/// Supported hidden widths (`n_in` must be a multiple of 256, 256 <= n_in <= 16384 on CUDA/HIP/SYCL;
+/// Metal stays on {512, 1024, 2048, 3072}).
+/// On AMD HIP where `draft_head_screen_enabled()` defaults ON, keep unset-env behavior byte-identical to the legacy
+/// {512, 1024, 2048, 3072} set; widths outside that set require explicit STRATA_POLY_DRAFT_SCREEN=1.
 inline bool draft_head_screen_width_supported(int n_in) noexcept {
+#if defined(STRATA_GPU_METAL)
     return n_in == 512 || n_in == 1024 || n_in == 2048 || n_in == 3072;
+#else
+    if (n_in < 256 || n_in > 16384 || (n_in % 256) != 0) return false;
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (n_in != 512 && n_in != 1024 && n_in != 2048 && n_in != 3072) {
+        const char* e = strata::poly::env::env_nonempty_str("STRATA_POLY_DRAFT_SCREEN");
+        return e != nullptr && e[0] == '1';
+    }
+#endif
+    return true;
+#endif
 }
 
 /// Combined support check for type and width.
@@ -64,13 +84,38 @@ inline bool draft_head_screen_supported(uint32_t gguf_type, int n_in) noexcept {
     return draft_head_screen_type_supported(gguf_type) && draft_head_screen_width_supported(n_in);
 }
 
+inline std::atomic<int>& draft_head_screen_override_slot() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+
+/// Test override for STRATA_POLY_DRAFT_SCREEN: -1 = env/tier default, 0 = force OFF, 1 = force ON.
+inline void set_draft_head_screen_for_test(int mode) noexcept {
+    draft_head_screen_override_slot().store(mode, std::memory_order_relaxed);
+}
+
 /// Runtime env gate: on AMD HIP defaults ON (80 MiB 131K 2-bit shortlist head, rollback =0);
-/// on CUDA opt-in via STRATA_POLY_DRAFT_SCREEN=1.
+/// on CUDA honors explicit STRATA_POLY_DRAFT_SCREEN=0|1 (cached, aligned with engine.cpp 1/t/T/y/Y),
+/// falling back to active CUDA tier defaults.
 inline bool draft_head_screen_enabled() noexcept {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    return strata::poly::env::env_flag_default("STRATA_POLY_DRAFT_SCREEN", true, strata::poly::env::BoolParse::NonZeroFirst);
+    const int ov = draft_head_screen_override_slot().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env_v = []() noexcept {
+        const char* e = strata::poly::env::env_nonempty_str("STRATA_POLY_DRAFT_SCREEN");
+        if (!e) return -1;
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+        return (e[0] == '0') ? 0 : 1;
 #else
-    return strata::poly::env::env_flag_default("STRATA_POLY_DRAFT_SCREEN", false, strata::poly::env::BoolParse::OneFirst);
+        return (e[0] == '1' || e[0] == 't' || e[0] == 'T' || e[0] == 'y' || e[0] == 'Y') ? 1 : 0;
+#endif
+    }();
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+    return env_v != 0;
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (env_v >= 0) return env_v != 0;
+    return cuda_detail::active_cuda_tier_defaults().draft_screen;
+#else
+    return env_v == 1;
 #endif
 }
 

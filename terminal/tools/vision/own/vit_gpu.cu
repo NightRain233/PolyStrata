@@ -1899,6 +1899,122 @@ __global__ void k_pix_gather_cast(const float* __restrict__ x, int pw, int K, in
     }
 }
 
+// ---- Meta Muse Glimmer 1.5 / 1.0 tower (muse-glimmer / muse-glimmer-1.5) ----
+
+// x[t] += the square position table (G x G) resized bilinearly (half-pixel centres) to (pos_w, pos_h),
+// where pos_w = swap_pos_wh ? ph : pw, pos_h = swap_pos_wh ? pw : ph.  Patches in raster order.
+__global__ void k_muse_pos(float* __restrict__ x, const float* __restrict__ pos, int G, int pw, int ph, int swap_pos_wh, int D) {
+    const int t = blockIdx.x;
+    const int pos_w = swap_pos_wh ? ph : pw;
+    const int pos_h = swap_pos_wh ? pw : ph;
+    float* xr = x + (size_t) t * D;
+    if (pos_w == G && pos_h == G) {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) xr[i] += pos[(size_t) t * D + i];
+        return;
+    }
+    const int i0 = t % pos_w, i1 = t / pos_w;
+    const float sf0 = (float) pos_w / G, sf1 = (float) pos_h / G;
+    const float y = ((float) i1 + 0.5f) / sf1 - 0.5f, xx = ((float) i0 + 0.5f) / sf0 - 0.5f;
+    int y0 = (int) floorf(y), x0 = (int) floorf(xx), y1 = y0 + 1, x1 = x0 + 1;
+    y0 = max(0, min(y0, G - 1)); y1 = max(0, min(y1, G - 1));
+    x0 = max(0, min(x0, G - 1)); x1 = max(0, min(x1, G - 1));
+    const float dy = fmaxf(0.0f, fminf(y - (float) y0, 1.0f)), dx = fmaxf(0.0f, fminf(xx - (float) x0, 1.0f));
+    const float* a = pos + ((size_t) y0 * G + x0) * D;
+    const float* b = pos + ((size_t) y0 * G + x1) * D;
+    const float* c = pos + ((size_t) y1 * G + x0) * D;
+    const float* d = pos + ((size_t) y1 * G + x1) * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x)
+        xr[i] += a[i] * (1.0f - dx) * (1.0f - dy) + b[i] * dx * (1.0f - dy) + c[i] * (1.0f - dx) * dy + d[i] * dx * dy;
+}
+
+// dst[row] = src[perm[row]], for sp_perm / inv_perm row permutation of [N][D] float32.
+__global__ void k_muse_gather_rows(const float* __restrict__ src, const int32_t* __restrict__ perm, int D, float* __restrict__ dst) {
+    const int row = blockIdx.x, srow = perm[row];
+    const float* sr = src + (size_t) srow * D;
+    float* dr = dst + (size_t) row * D;
+    if ((D & 3) == 0) {
+        const int D4 = D >> 2;
+        const float4* s4 = (const float4*) sr;
+        float4* d4 = (float4*) dr;
+        for (int i = threadIdx.x; i < D4; i += blockDim.x) d4[i] = s4[i];
+        return;
+    }
+    for (int i = threadIdx.x; i < D; i += blockDim.x) dr[i] = sr[i];
+}
+
+// Joined q, k, v product + bias -> F16 [N][D] each with 2D NORM RoPE using per-token 1-indexed (pos_w[t], pos_h[t]), q scaled by qscale.
+__global__ void k_muse_qkv(const float* __restrict__ y, const float* __restrict__ bias,
+                           const int32_t* __restrict__ pos_w, const int32_t* __restrict__ pos_h,
+                           int row0, int heads, int hd, float theta_scale, float qscale,
+                           uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v) {
+    const int t = row0 + blockIdx.x, D = heads * hd, half = hd / 2, pairs = half / 2;
+    const int px = pos_w[t], py = pos_h[t];
+    __shared__ float sc_c0[64], sc_s0[64], sc_c1[64], sc_s1[64];
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        const float f = powf(theta_scale, (float) p);
+        sincosf((float) px * f, &sc_s0[p], &sc_c0[p]);
+        sincosf((float) py * f, &sc_s1[p], &sc_c1[p]);
+    }
+    __syncthreads();
+    const float* yr = y + (size_t) blockIdx.x * 3 * D;
+    const size_t out = (size_t) t * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const int j = i % hd, part = j / half, jj = j % half, pair = jj >> 1, e0 = i - (jj & 1);
+        const float c = part ? sc_c1[pair] : sc_c0[pair];
+        const float s = part ? sc_s1[pair] : sc_s0[pair];
+        const float q0 = yr[e0] + bias[e0], q1 = yr[e0 + 1] + bias[e0 + 1];
+        const float k0 = yr[D + e0] + bias[D + e0], k1 = yr[D + e0 + 1] + bias[D + e0 + 1];
+        const float qv = (jj & 1) ? q0 * s + q1 * c : q0 * c - q1 * s;
+        const float kv = (jj & 1) ? k0 * s + k1 * c : k0 * c - k1 * s;
+        q[out + i] = f_to_f16bits(qv * qscale);
+        k[out + i] = f_to_f16bits(kv);
+        v[out + i] = f_to_f16bits(yr[2 * D + i] + bias[2 * D + i]);
+    }
+}
+
+// Channel-outer, spatial-inner K x K pixel shuffle for chunk rows [r0, r0 + rn), cast directly into `kind`:
+// out[(m - r0) * (D * K^2) + c * K^2 + (ry * K + rx)] = x[((oy_i * K + ry) * pw + (ox_i * K + rx)) * D + c].
+__global__ void k_muse_pixel_shuffle(const float* __restrict__ x, int pw, int K, int D, int r0, void* out, int kind) {
+    const int ox = pw / K, m = r0 + (int) blockIdx.x, oy_i = m / ox, ox_i = m % ox;
+    const int K2 = K * K, Kin = D * K2;
+    const size_t dstbase = (size_t) blockIdx.x * (size_t) Kin;
+    for (int e = (int) threadIdx.x; e < Kin; e += (int) blockDim.x) {
+        const int c = e / K2, s = e % K2, ry = s / K, rx = s % K;
+        const int p = (oy_i * K + ry) * pw + (ox_i * K + rx);
+        store_kind(out, dstbase + (size_t) e, x[(size_t) p * (size_t) D + (size_t) c], kind);
+    }
+}
+
+// out = gelu_erf(y) into `kind` (bias-less erf GELU for Muse Glimmer's mm.0 and mm.1)
+__global__ void k_gelu_erf_cast(const float* __restrict__ y, int n, void* out, int kind) {
+    const size_t base = (size_t) blockIdx.x * n;
+    if ((n & 3) == 0) {
+        const int n4 = n >> 2;
+        const float4* y4 = (const float4*) (y + base);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 yv = y4[i];
+            const float g0 = d_gelu_erf(yv.x), g1 = d_gelu_erf(yv.y);
+            const float g2 = d_gelu_erf(yv.z), g3 = d_gelu_erf(yv.w);
+            if (kind == K_F16 || kind == K_HF) {
+                const float c0 = kind == K_HF ? f16_clamp(g0) : g0;
+                const float c1 = kind == K_HF ? f16_clamp(g1) : g1;
+                const float c2 = kind == K_HF ? f16_clamp(g2) : g2;
+                const float c3 = kind == K_HF ? f16_clamp(g3) : g3;
+                uint2 u;
+                u.x = (uint32_t) f_to_f16bits(c0) | ((uint32_t) f_to_f16bits(c1) << 16);
+                u.y = (uint32_t) f_to_f16bits(c2) | ((uint32_t) f_to_f16bits(c3) << 16);
+                ((uint2*) out)[(base >> 2) + i] = u;
+            } else {
+                const size_t o = base + (size_t) i * 4;
+                store_kind(out, o + 0, g0, kind); store_kind(out, o + 1, g1, kind);
+                store_kind(out, o + 2, g2, kind); store_kind(out, o + 3, g3, kind);
+            }
+        }
+        return;
+    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) store_kind(out, base + i, d_gelu_erf(y[base + i]), kind);
+}
+
 // ---- host side ----
 uint16_t host_f32_to_bf16(float f) {
     uint32_t u;
@@ -1927,7 +2043,7 @@ struct VitGpuImpl {
     size_t n_weight_allocs = 0;
 
     float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
-    DevW mm0, mm2;
+    DevW mm0, mm1, mm2;
     std::vector<DevLayer> layers;
     struct DevGemma {     // gemma4v: RMS norm weights, the per-head q / k norms, no biases; q, k, v one matrix and gate, up one (one product each)
         float *ln1 = nullptr, *ln2 = nullptr, *attn_post = nullptr, *ffn_post = nullptr, *q_norm = nullptr, *k_norm = nullptr;
@@ -1983,55 +2099,63 @@ struct VitGpuImpl {
         }
         (void) cudaGetLastError();
     }
-    // the fused attention of every head into d_ctx; false: not here (the caller takes the batched products)
-    bool attend_fa_wmma(int N, int D, int H, int HD) {
+    // the fused attention of every head over [offset, offset + len) into d_ctx; false: not here (the caller takes the batched products)
+    bool attend_fa_wmma_range(int offset, int len, int D, int H, int HD) {
         const int hdp = (HD + 15) / 16 * 16;
         probe_fa_wmma(HD);
         if (fa_wmma_hdp != hdp) return false;
-        const dim3 grid((unsigned) ((N + kFaBQ - 1) / kFaBQ), (unsigned) H);
-        const __half* q = (const __half*) d_q16;
-        const __half* k = (const __half*) d_k16;
-        const __half* v = (const __half*) d_v16;
+        const dim3 grid((unsigned) ((len + kFaBQ - 1) / kFaBQ), (unsigned) H);
+        const __half* q = (const __half*) (d_q16 + (size_t) offset * D);
+        const __half* k = (const __half*) (d_k16 + (size_t) offset * D);
+        const __half* v = (const __half*) (d_v16 + (size_t) offset * D);
+        float* out = d_ctx + (size_t) offset * D;
         if (fa_mma) switch (hdp) {
-            case 64: fa_mma_launch<64>(grid, q, k, v, d_ctx, N, D, HD); break;
-            case 80: fa_mma_launch<80>(grid, q, k, v, d_ctx, N, D, HD); break;
-            case 96: fa_mma_launch<96>(grid, q, k, v, d_ctx, N, D, HD); break;
-            case 112: fa_mma_launch<112>(grid, q, k, v, d_ctx, N, D, HD); break;
-            default: fa_mma_launch<128>(grid, q, k, v, d_ctx, N, D, HD); break;
+            case 64: fa_mma_launch<64>(grid, q, k, v, out, len, D, HD); break;
+            case 80: fa_mma_launch<80>(grid, q, k, v, out, len, D, HD); break;
+            case 96: fa_mma_launch<96>(grid, q, k, v, out, len, D, HD); break;
+            case 112: fa_mma_launch<112>(grid, q, k, v, out, len, D, HD); break;
+            default: fa_mma_launch<128>(grid, q, k, v, out, len, D, HD); break;
         }
         else switch (hdp) {
-            case 64: fa_wmma_launch<64>(fa_wmma_bk, grid, q, k, v, d_ctx, N, D, HD); break;
-            case 80: fa_wmma_launch<80>(fa_wmma_bk, grid, q, k, v, d_ctx, N, D, HD); break;
-            case 96: fa_wmma_launch<96>(fa_wmma_bk, grid, q, k, v, d_ctx, N, D, HD); break;
-            case 112: fa_wmma_launch<112>(fa_wmma_bk, grid, q, k, v, d_ctx, N, D, HD); break;
-            default: fa_wmma_launch<128>(fa_wmma_bk, grid, q, k, v, d_ctx, N, D, HD); break;
+            case 64: fa_wmma_launch<64>(fa_wmma_bk, grid, q, k, v, out, len, D, HD); break;
+            case 80: fa_wmma_launch<80>(fa_wmma_bk, grid, q, k, v, out, len, D, HD); break;
+            case 96: fa_wmma_launch<96>(fa_wmma_bk, grid, q, k, v, out, len, D, HD); break;
+            case 112: fa_wmma_launch<112>(fa_wmma_bk, grid, q, k, v, out, len, D, HD); break;
+            default: fa_wmma_launch<128>(fa_wmma_bk, grid, q, k, v, out, len, D, HD); break;
         }
         return true;
     }
-    bool attend_fa_wmma_ex(int N, int D, int H, int HD, void* f16_out_or_null) {
+    bool attend_fa_wmma(int N, int D, int H, int HD) { return attend_fa_wmma_range(0, N, D, H, HD); }
+    bool attend_fa_wmma_ex_range(int offset, int len, int D, int H, int HD, void* f16_out_or_null) {
         const int hdp = (HD + 15) / 16 * 16;
         probe_fa_wmma(HD);
         if (fa_wmma_hdp != hdp) return false;
-        if (N <= 0) return true;
+        if (len <= 0) return true;
         if (cuda_fast && fa_mma && (hdp == 64 || hdp == 80)) {
-            const dim3 grid((unsigned) ((N + kFaMmaBQ128 - 1) / kFaMmaBQ128), (unsigned) H);
-            const __half* q = (const __half*) d_q16;
-            const __half* k = (const __half*) d_k16;
-            const __half* v = (const __half*) d_v16;
+            const dim3 grid((unsigned) ((len + kFaMmaBQ128 - 1) / kFaMmaBQ128), (unsigned) H);
+            const __half* q = (const __half*) (d_q16 + (size_t) offset * D);
+            const __half* k = (const __half*) (d_k16 + (size_t) offset * D);
+            const __half* v = (const __half*) (d_v16 + (size_t) offset * D);
             if (f16_out_or_null) {
-                if (hdp == 64) k_attn_fa_mma_bq128<64, true><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<64>()>>>(q, k, v, f16_out_or_null, N, D, HD);
-                else k_attn_fa_mma_bq128<80, true><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<80>()>>>(q, k, v, f16_out_or_null, N, D, HD);
+                void* out16 = static_cast<uint16_t*>(f16_out_or_null) + (size_t) offset * D;
+                if (hdp == 64) k_attn_fa_mma_bq128<64, true><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<64>()>>>(q, k, v, out16, len, D, HD);
+                else k_attn_fa_mma_bq128<80, true><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<80>()>>>(q, k, v, out16, len, D, HD);
             } else {
-                if (hdp == 64) k_attn_fa_mma_bq128<64, false><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<64>()>>>(q, k, v, d_ctx, N, D, HD);
-                else k_attn_fa_mma_bq128<80, false><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<80>()>>>(q, k, v, d_ctx, N, D, HD);
+                float* out = d_ctx + (size_t) offset * D;
+                if (hdp == 64) k_attn_fa_mma_bq128<64, false><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<64>()>>>(q, k, v, out, len, D, HD);
+                else k_attn_fa_mma_bq128<80, false><<<grid, 32 * kFaMmaWarps128, fa_mma_bq128_smem<80>()>>>(q, k, v, out, len, D, HD);
             }
             return true;
         }
         if (f16_out_or_null != nullptr) return false;
-        return attend_fa_wmma(N, D, H, HD);
+        return attend_fa_wmma_range(offset, len, D, H, HD);
+    }
+    bool attend_fa_wmma_ex(int N, int D, int H, int HD, void* f16_out_or_null) {
+        return attend_fa_wmma_ex_range(0, N, D, H, HD, f16_out_or_null);
     }
 #endif
-    bool attend(int N, std::string& err);
+    bool attend_range(int offset, int len, std::string& err);
+    bool attend(int N, std::string& err) { return attend_range(0, N, err); }
     bool encode_qwen_from_patches(int N, int pw, int ph, int nbx, std::vector<float>& rows, int& nx, int& ny, double pmark_in, double pt0_ms, std::string& err);
     bool load_gemma4(const Gguf& gg, std::string& err);
     bool encode_gemma4(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
@@ -2045,6 +2169,9 @@ struct VitGpuImpl {
     bool encode_inkling(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     bool load_pixtral(const Gguf& gg, std::string& err);
     bool encode_pixtral(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    bool load_muse_glimmer(const Gguf& gg, std::string& err);
+    bool encode_muse_glimmer(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    int32_t *d_perm = nullptr, *d_inv_perm = nullptr, *d_pos_w = nullptr, *d_pos_h = nullptr;   // muse-glimmer window perm & RoPE coords
     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
     uint16_t* d_q8_f16 = nullptr;     // shared F16 dequant scratch for compact Q8_0 weight matrices (#6470)
     size_t q8_scratch_elems = 0;
@@ -2965,11 +3092,14 @@ struct VitGpuImpl {
         bytes -= work_bytes;
         work_bytes = 0;
         allocs.resize(n_weight_allocs);
-        const size_t N = (size_t) patches, D = (size_t) g.width, F = (size_t) std::max(g.ffn, g.merger_hidden);
+        const size_t N = (size_t) patches, D = (size_t) g.width, F = (size_t) std::max({g.ffn, g.merger_hidden, g.mm1_hidden});
         const size_t K0 = (size_t) 3 * g.patch * g.patch;
+        const size_t K2 = (size_t) std::max(1, g.merge * g.merge);
+        const size_t M_max = (N + K2 - 1) / K2;
         d_x = d_y = d_ctx = d_out = nullptr;
         d_a = d_f16 = d_q16 = d_k16 = d_v16 = nullptr;
         d_S = nullptr;
+        d_perm = d_inv_perm = d_pos_w = d_pos_h = nullptr;
         // attention by batched GEMMs: scores S (float32) and probabilities P (F16) of a chunk of queries for every head, at most kScoreElems each
         // (a very large picture gets at least 64 queries per chunk, so its many chunks stay few)
         // a score row is padded to a multiple of 8 elements (the product's leading dimension): with an odd row length the BLAS cannot use its tensor-core
@@ -2982,13 +3112,18 @@ struct VitGpuImpl {
         sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(budget, (size_t) g.heads * Np * 64));
         const size_t R = std::min<size_t>(N, (size_t) kRows);
         // d_ctx holds, one after the other: the patch matrix, the attention context, and at the end the projector's output rows (d_out)
-        const size_t ctx_elems = std::max({N * D, N * K0, (N / 4) * (size_t) g.out_dim});
+        const size_t ctx_elems = std::max({N * D, N * K0, M_max * (size_t) g.out_dim});
+        const size_t a_elems = std::max(R * D, (size_t) g.merger_in);
         // (Gemma 4 and Pixtral: gate and up in one product, 2 ffn a row)
         y_elems = R * std::max<size_t>(3 * D, (gemma() || pixtral()) ? 2 * F : F);
         y_elems = std::max(y_elems, N * K0);   // the picture goes up into d_y whole (3 P P floats a patch) for GPU k_patches
         bool ok = alloc(d_x, N * D, err, false) && alloc(d_ctx, ctx_elems, err, false) && alloc(d_y, y_elems, err, false) &&
-                  alloc(d_a, R * D, err, false) && alloc(d_f16, R * F, err, false) &&
+                  alloc(d_a, a_elems, err, false) && alloc(d_f16, R * F, err, false) &&
                   alloc(d_q16, N * D, err, false) && alloc(d_k16, N * D, err, false) && alloc(d_v16, N * D, err, false);
+        if (ok && g.muse_glimmer()) {
+            ok = alloc(d_perm, N, err, false) && alloc(d_inv_perm, N, err, false) &&
+                 alloc(d_pos_w, N, err, false) && alloc(d_pos_h, N, err, false);
+        }
 #if defined(STRATA_VIT_HIP)
         d_y16 = d_pv16 = nullptr;
         y16_elems = pv16_elems = 0;
@@ -3152,7 +3287,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     };
     std::string why;
     if (!vit_geometry_supported(g, why) ||
-        !(g.projector == "gemma4v" || g.minicpmv() || g.inkling() || g.pixtral() || vit_geometry_qwen(g, why))) {
+        !(g.projector == "gemma4v" || g.minicpmv() || g.inkling() || g.pixtral() || g.muse_glimmer() || vit_geometry_qwen(g, why))) {
         err = "this tower is not supported: " + why;
         return false;
     }
@@ -3271,6 +3406,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (!m.load_inkling(gg, err)) return false;
     } else if (g.pixtral()) {
         if (!m.load_pixtral(gg, err)) return false;
+    } else if (g.muse_glimmer()) {
+        if (!m.load_muse_glimmer(gg, err)) return false;
     } else {
         // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
         {
@@ -3359,6 +3496,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     if (g.minicpmv()) return m.encode_minicpmv(img, rows, nx, ny, err);
     if (g.inkling()) return m.encode_inkling(img, rows, nx, ny, err);
     if (g.pixtral()) return m.encode_pixtral(img, rows, nx, ny, err);
+    if (g.muse_glimmer()) return m.encode_muse_glimmer(img, rows, nx, ny, err);
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
@@ -3632,37 +3770,42 @@ bool VitGpu::encode_u8(const ImageU8& src, int min_tokens, int max_tokens, std::
 }
 #endif
 
-// softmax(q k^T) v of every head over N tokens from d_q16 / d_k16 / d_v16 into d_ctx, the scale (if any) already in q.  The fused attention where the card
-// has it (no score matrix at all); else float32 scores (k_softmax_rows_f32), the probabilities F16 in place, as long as a row fits the registers, and past
-// 16,384 patches F16 scores as the Qwen tower has them.
-bool VitGpuImpl::attend(int N, std::string& err) {
+// softmax(q k^T) v of every head over [offset, offset + len) tokens from d_q16 / d_k16 / d_v16 into d_ctx, the scale (if any) already in q.
+// The fused attention where the card has it (no score matrix at all); else float32 scores (k_softmax_rows_f32), the probabilities F16 in place,
+// as long as a row fits the registers, and past 16,384 patches F16 scores as the Qwen tower has them.
+bool VitGpuImpl::attend_range(int offset, int len, std::string& err) {
     const int D = g.width, H = g.heads, HD = g.head_dim;
     bool fused = false;
 #if !defined(STRATA_VIT_HIP)
-    fused = attend_fa_wmma_ex(N, D, H, HD, nullptr);
+    fused = attend_fa_wmma_ex_range(offset, len, D, H, HD, nullptr);
 #endif
     if (fused) return true;
-    if (!ensure_score_buf(N, err)) return false;
-    const bool f32 = N <= kSoftmaxThreads * kSoftmaxPer;
-    const int Np = (int) padded((size_t) N);
-    int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, sp_elems / ((f32 ? 2 : 1) * (size_t) H * Np)));
-    const int qa = align_for((size_t) N);
-    if (qa > 1 && QC < N && QC >= qa) QC -= QC % qa;
-    for (int q0 = 0; q0 < N; q0 += QC) {
-        const int qc = std::min(QC, N - q0);
+    if (!ensure_score_buf(len, err)) return false;
+    const uint16_t* q_base = d_q16 + (size_t) offset * D;
+    const uint16_t* k_base = d_k16 + (size_t) offset * D;
+    const uint16_t* v_base = d_v16 + (size_t) offset * D;
+    float* ctx_base = d_ctx + (size_t) offset * D;
+    const int Np = (int) padded((size_t) len);
+    const bool f32 = len <= kSoftmaxThreads * kSoftmaxPer && sp_elems >= 2 * (size_t) H * (size_t) Np;
+    int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) len, sp_elems / ((f32 ? 2 : 1) * (size_t) H * Np)));
+    const int qa = align_for((size_t) len);
+    if (qa > 1 && QC < len && QC >= qa) QC -= QC % qa;
+    for (int q0 = 0; q0 < len; q0 += QC) {
+        const int qc = std::min(QC, len - q0);
         if (f32) {
-            if (!bgemm(true, false, N, qc, HD, d_k16, CUDA_R_16F, D, HD, d_q16 + (size_t) q0 * D, CUDA_R_16F, D, HD, d_S, CUDA_R_32F, Np, (long long) qc * Np, H, err))
+            if (!bgemm(true, false, len, qc, HD, k_base, CUDA_R_16F, D, HD, q_base + (size_t) q0 * D, CUDA_R_16F, D, HD, d_S, CUDA_R_32F, Np, (long long) qc * Np, H, err))
                 return false;
-            softmax_rows_f32((float*) d_S, N, Np, H * qc);
-            if (!bgemm(false, false, HD, qc, N, d_v16, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, 2 * Np, 2LL * qc * Np, d_ctx + (size_t) q0 * D, CUDA_R_32F, D, HD, H,
+            softmax_rows_f32((float*) d_S, len, Np, H * qc);
+            if (!bgemm(false, false, HD, qc, len, v_base, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, 2 * Np, 2LL * qc * Np, ctx_base + (size_t) q0 * D, CUDA_R_32F, D, HD, H,
                        err))
                 return false;
             continue;
         }
-        if (!bgemm(true, false, N, qc, HD, d_k16, CUDA_R_16F, D, HD, d_q16 + (size_t) q0 * D, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, Np, (long long) qc * Np, H, err))
+        if (!bgemm(true, false, len, qc, HD, k_base, CUDA_R_16F, D, HD, q_base + (size_t) q0 * D, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, Np, (long long) qc * Np, H, err))
             return false;
-        k_softmax_rows_long<<<H * qc, kSoftmaxThreads>>>(d_S, N, Np);
-        if (!bgemm(false, false, HD, qc, N, d_v16, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, Np, (long long) qc * Np, d_ctx + (size_t) q0 * D, CUDA_R_32F, D, HD, H, err))
+        if (len <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(d_S, len, Np, H * qc);
+        else k_softmax_rows_long<<<H * qc, kSoftmaxThreads>>>(d_S, len, Np);
+        if (!bgemm(false, false, HD, qc, len, v_base, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, Np, (long long) qc * Np, ctx_base + (size_t) q0 * D, CUDA_R_32F, D, HD, H, err))
             return false;
     }
     return true;
@@ -4268,6 +4411,214 @@ bool VitGpuImpl::encode_pixtral(const PreparedImage& img, std::vector<float>& ro
     if (prof)
         std::fprintf(stderr, "vit-prof pixtral N=%d: patches %.2f, norm+qkv %.2f, attention %.2f, o-proj+ffn %.2f, merger %.2f, copy-out %.2f ms\n", N,
                      pt[0], pt[2], pt[3], pt[4], pt[5], pt[6]);
+    return true;
+}
+
+bool VitGpuImpl::load_muse_glimmer(const Gguf& gg, std::string& err) {
+    {   // patch embedding: 1 or 2 temporal taps summed for still images, float32, no bias
+        const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+        if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+        std::vector<float> w0((size_t) t0->nelem()), w1;
+        if (!gg.read_f32(*t0, w0.data(), err)) return false;
+        if (g.patch_taps == 2) {
+            const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+            w1.resize(w0.size());
+            if (!t1 || !gg.read_f32(*t1, w1.data(), err)) {
+                if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1";
+                return false;
+            }
+            for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+        }
+#if !defined(STRATA_VIT_HIP)
+        if (bulk_recording) {
+            BulkOp op{};
+            op.op = BulkOp::OP_HOST_BYTES;
+            op.target_f32 = &patch_w;
+            op.nbytes = w0.size() * 4;
+            op.host_bytes.resize(op.nbytes);
+            if (op.nbytes > 0) std::memcpy(op.host_bytes.data(), w0.data(), op.nbytes);
+            bulk_push(std::move(op));
+        } else
+#endif
+        {
+            if (!alloc(patch_w, w0.size(), err, true)) return false;
+            if (cudaMemcpy(patch_w, w0.data(), w0.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+        }
+    }
+    if (!upload_f32(pos, gg, "v.position_embd.weight", err) ||
+        !upload_f32(pre_w, gg, "v.pre_ln.weight", err) || !upload_f32(pre_b, gg, "v.pre_ln.bias", err) ||
+        !upload_f32(post_w, gg, "v.post_ln.weight", err) || !upload_f32(post_b, gg, "v.post_ln.bias", err) ||
+        !upload_matrix(mm0, gg, "mm.0.weight", err) || !upload_matrix(mm1, gg, "mm.1.weight", err) ||
+        !upload_matrix(mm2, gg, "mm.2.weight", err))
+        return false;
+    layers.assign((size_t) g.layers, DevLayer{});
+    for (int il = 0; il < g.layers; ++il) {
+        DevLayer& L = layers[(size_t) il];
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        if (!upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
+            !upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
+            !upload_matrix(L.qkv, gg, std::vector<std::string>{p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"}, err) ||
+            !upload_f32(L.qkv_b, gg, std::vector<std::string>{p + "attn_q.bias", p + "attn_k.bias", p + "attn_v.bias"}, err) ||
+            !upload_matrix(L.o, gg, p + "attn_out.weight", err) || !upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
+            !upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+            !upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+            return false;
+    }
+    return true;
+}
+
+// Meta Muse Glimmer 1.5 / 1.0 tower on CUDA / HIP: VitCpu::encode_muse_glimmer with cuBLAS / hipBLAS products,
+// sparse window attention via attend_range on contiguous sp_slens slices, channel-outer pixel shuffle, and 3-layer MLP.
+bool VitGpuImpl::encode_muse_glimmer(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    if (layers.empty()) { err = "the tower is not loaded"; return false; }
+    const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn, G = g.pos_grid, K = g.merge;
+    if (img.w <= 0 || img.h <= 0 || img.w % (P * K) != 0 || img.h % (P * K) != 0) {
+        err = "the picture size is not a multiple of patch * merge";
+        return false;
+    }
+    if (HD > 128 || HD % 4 != 0) { err = "this tower's heads are not handled by the GPU kernels"; return false; }
+    const int pw = img.w / P, ph = img.h / P, N = pw * ph;
+    if (cudaSetDevice(device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+    if (!size_buffers(N, err)) return false;
+    const int R = std::min(N, kRows);
+    if ((size_t) 3 * img.w * img.h > y_elems) { err = "the picture is larger than the work buffers"; return false; }
+    auto sync_err = [&](const char* what) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { err = std::string(what) + ": " + cudaGetErrorString(e); return false; }
+        return true;
+    };
+    static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
+    double pt[6] = {0, 0, 0, 0, 0, 0};
+    auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double pmark = prof ? pclock() : 0.0;
+    auto stage = [&](int i) {
+        if (!prof) return;
+        (void) cudaDeviceSynchronize();
+        const double now = pclock();
+        pt[i] += now - pmark;
+        pmark = now;
+    };
+
+    const MuseWindowPlan plan = muse_glimmer_window_plan(pw, ph, G);
+    if (cudaMemcpy(d_pos_w, plan.pos_w.data(), (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_pos_h, plan.pos_h.data(), (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "GPU copy failed";
+        return false;
+    }
+    if (!plan.identity) {
+        if (cudaMemcpy(d_perm, plan.sp_perm.data(), (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_inv_perm, plan.inv_perm.data(), (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "GPU copy failed";
+            return false;
+        }
+    }
+
+    const int K0 = 3 * P * P;
+    {
+        const size_t n_chw = img.chw.size();
+        const float* src_chw = img.chw.data();
+        if (float* pin = ensure_pin(n_chw)) {
+            std::memcpy(pin, src_chw, n_chw * sizeof(float));
+            src_chw = pin;
+        }
+        if (cudaMemcpy(d_y, src_chw, n_chw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+    }
+    k_patches<<<N, 256>>>(d_y, img.w, img.h, P, pw, 0, 0, 1.0f, 0.0f, d_ctx);
+    DevW pw_w;
+    pw_w.p = patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
+    if (!gemm(pw_w, d_ctx, N, d_x, CUDA_R_32F, err)) return false;
+    k_muse_pos<<<N, 256>>>(d_x, pos, G, pw, ph, g.muse_swap_pos_wh ? 1 : 0, D);
+    if (plan.identity) {
+        k_layernorm<<<N, 256>>>(d_x, pre_w, pre_b, g.eps, D, d_x, (int) K_F32);
+    } else {
+        k_layernorm<<<N, 256>>>(d_x, pre_w, pre_b, g.eps, D, d_ctx, (int) K_F32);
+        k_muse_gather_rows<<<N, 256>>>(d_ctx, d_perm, D, d_x);
+    }
+    if (!sync_err("patch embedding")) return false;
+    stage(0);
+
+    const float theta_scale = powf(g.rope_theta, -2.0f / (float) (HD / 2));
+    const float qscale = 1.0f / sqrtf((float) HD);
+    const bool fuse_single = !prof && N <= R;
+    uint16_t* const a16 = d_a;
+    for (int il = 0; il < g.layers; ++il) {
+        const DevLayer& L = layers[(size_t) il];
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            if (!(fuse_single && il > 0))
+                k_layernorm<<<rn, 256>>>(d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind);
+            if (!gemm(L.qkv, a16, rn, d_y, dtype(L.qkv.kind), err)) return false;
+            k_muse_qkv<<<rn, 256>>>(d_y, L.qkv_b, d_pos_w, d_pos_h, r0, H, HD, theta_scale, qscale, d_q16, d_k16, d_v16);
+        }
+        stage(1);
+        const bool is_global = muse_glimmer_is_global_layer(il, g.layers, g.sparse_factor) || plan.identity;
+        if (is_global) {
+            if (!attend_range(0, N, err)) return false;
+        } else {
+            int off = 0;
+            for (int s : plan.sp_slens) {
+                if (!attend_range(off, s, err)) return false;
+                off += s;
+            }
+        }
+        stage(2);
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            k_cast<<<blocks_for((size_t) rn * D), 256>>>(d_ctx + (size_t) r0 * D, (size_t) rn * D, a16, (int) L.o.kind);
+            if (!gemm(L.o, a16, rn, d_y, dtype(L.o.kind), err)) return false;
+            if (fuse_single) {
+                k_res_layernorm<<<rn, 256>>>(d_x + (size_t) r0 * D, d_y, L.o_b, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind);
+            } else {
+                k_add_bias_res<<<rn, 256>>>(d_x + (size_t) r0 * D, d_y, L.o_b, D);
+                k_layernorm<<<rn, 256>>>(d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind);
+            }
+            if (!gemm(L.up, a16, rn, d_y, dtype(L.up.kind), err)) return false;
+            k_bias_gelu_erf_cast<<<rn, 256>>>(d_y, L.up_b, F, d_f16, (int) L.down.kind);
+            if (!gemm(L.down, d_f16, rn, d_y, dtype(L.down.kind), err)) return false;
+            if (fuse_single && il + 1 < g.layers) {
+                const DevLayer& Ln = layers[(size_t) il + 1];
+                k_res_layernorm<<<rn, 256>>>(d_x + (size_t) r0 * D, d_y, L.down_b, Ln.ln1_w, Ln.ln1_b, g.eps, D, a16, (int) Ln.qkv.kind);
+            } else {
+                k_add_bias_res<<<rn, 256>>>(d_x + (size_t) r0 * D, d_y, L.down_b, D);
+            }
+        }
+        stage(3);
+    }
+    if (plan.identity) {
+        k_layernorm<<<N, 256>>>(d_x, post_w, post_b, g.eps, D, d_x, (int) K_F32);
+    } else {
+        k_layernorm<<<N, 256>>>(d_x, post_w, post_b, g.eps, D, d_ctx, (int) K_F32);
+        k_muse_gather_rows<<<N, 256>>>(d_ctx, d_inv_perm, D, d_x);
+    }
+    if (!sync_err("the layers")) return false;
+
+    // Channel-outer pixel shuffle + 3-layer bias-less erf-GELU MLP (mm.0 -> mm.1 -> mm.2), writing into d_out (== d_ctx)
+    const int ox = pw / K, oy = ph / K, M = ox * oy, RM = std::max(1, R / (K * K));
+    for (int r0 = 0; r0 < M; r0 += RM) {
+        const int rn = std::min(RM, M - r0);
+        k_muse_pixel_shuffle<<<rn, 256>>>(d_x, pw, K, D, r0, a16, (int) mm0.kind);
+        if (!gemm(mm0, a16, rn, d_y, dtype(mm0.kind), err)) return false;
+        k_gelu_erf_cast<<<rn, 256>>>(d_y, g.merger_hidden, d_f16, (int) mm1.kind);
+        if (!gemm(mm1, d_f16, rn, d_y, dtype(mm1.kind), err)) return false;
+        k_gelu_erf_cast<<<rn, 256>>>(d_y, g.mm1_hidden, d_f16, (int) mm2.kind);
+        if (!gemm(mm2, d_f16, rn, d_out + (size_t) r0 * g.out_dim, dtype(mm2.kind), err)) return false;
+    }
+    if (!sync_err("the projector")) return false;
+    stage(4);
+
+    rows.resize((size_t) M * g.out_dim);
+    if (float* pin = ensure_pin(rows.size())) {
+        if (cudaMemcpy(pin, d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        std::memcpy(rows.data(), pin, rows.size() * 4);
+    } else {
+        if (cudaMemcpy(rows.data(), d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    }
+    stage(5);
+    if (prof)
+        std::fprintf(stderr, "vit-prof muse-glimmer N=%d: patches %.2f, ln+qkv %.2f, attention %.2f, o-proj+ffn %.2f, merger %.2f, copy-out %.2f ms\n",
+                     N, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]);
+    nx = ox;
+    ny = oy;
     return true;
 }
 

@@ -374,6 +374,10 @@ void quantize_f32(const float*, int64_t, int64_t, int64_t, void*, void*) {}
 void quantize_f32_slice(const float*, int64_t, int64_t, int64_t, int64_t, int64_t, void*, void*) {}
 void zero_act_scale_tail(void*, int64_t, int64_t, void*) {}
 void quantize_f32_grp(const float*, int64_t, int64_t, int64_t, int, void*, void*) {}
+void swiglu_clamp_quantize_q8(const float*, const float*, int64_t, int64_t, float, int, void*, void*) {}
+void post_add_pre_rms_norm_quantize_q8(const float*, const float*, float, float*, const float*, float, float*, void*,
+                                       int, int, int, void*) {}
+void add_rms_norm_quantize_q8(float*, const float*, const float*, float, float*, void*, int, int, int, void*) {}
 void quantize_h16(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) {}
 void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
 void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) {}
@@ -1768,6 +1772,12 @@ __device__ __forceinline__ float finite_or_zero(float v) {
     return isfinite(v) ? v : 0.0f;
 }
 
+__device__ __forceinline__ float swiglu_clamp_val(float gv, float uv, float limit) {
+    const float g = fminf(gv, limit);
+    const float u = fminf(fmaxf(uv, -limit), limit);
+    return finite_or_zero(g / (1.0f + expf(-g)) * u);
+}
+
 // 1 warp (32 lanes) per GSIZE (128 or 256) group; grid covers `sc_ld * ng` so tail rows zero-pad scales in 1 launch.
 template <int GSIZE, bool VEC4>
 __global__ void __launch_bounds__(256)
@@ -1824,6 +1834,385 @@ quantize_q8_planes_grp_kernel(const float* __restrict__ x, int64_t rows, int64_t
         *reinterpret_cast<char4*>(codes + r * cols + (gi << 8) + 128 + lane * 4) =
             make_char4(quant_clamp(b0, id), quant_clamp(b1, id), quant_clamp(b2, id), quant_clamp(b3, id));
         if (lane == 0) scales[gi * sc_ld + r] = d;
+    }
+}
+
+// Fused SwiGLU (+ optional clamp) -> q8_planes activation quantizer for GSIZE in {32, 128, 256}.
+// Grid covers `sc_ld * ng` groups so tail rows `[rows, sc_ld)` zero-pad `scales` in the same launch.
+template <int GSIZE, bool VEC4>
+__global__ void __launch_bounds__(256)
+swiglu_clamp_quantize_q8_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                int64_t rows, int64_t cols, float limit, int64_t ng, int64_t sc_ld,
+                                int8_t* __restrict__ codes, float* __restrict__ scales) {
+    static_assert(GSIZE == 32 || GSIZE == 128 || GSIZE == 256, "GSIZE must be 32, 128, or 256");
+    auto load4 = [](const float* p) -> float4 {
+        if constexpr (VEC4) {
+            return *reinterpret_cast<const float4*>(p);
+        } else {
+            return make_float4(p[0], p[1], p[2], p[3]);
+        }
+    };
+
+    if constexpr (GSIZE == 32) {
+        const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 3;
+        if (g >= sc_ld * ng) return;
+        const int lane = static_cast<int>(threadIdx.x & 31);
+        const int sub = lane >> 3;
+        const int sl = lane & 7;
+        const int64_t r = g / ng;
+        const int64_t gi = g - r * ng;
+        if (r >= rows) {
+            if (sl == 0) scales[gi * sc_ld + r] = 0.0f;
+            return;
+        }
+        const int64_t off = r * cols + (gi << 5) + sl * 4;
+        const float4 gv = load4(gate + off);
+        const float4 uv = load4(up + off);
+        const float h0 = swiglu_clamp_val(gv.x, uv.x, limit);
+        const float h1 = swiglu_clamp_val(gv.y, uv.y, limit);
+        const float h2 = swiglu_clamp_val(gv.z, uv.z, limit);
+        const float h3 = swiglu_clamp_val(gv.w, uv.w, limit);
+        const unsigned mask = 0xffu << (sub * 8);
+        float amax = fmaxf(fmaxf(fabsf(h0), fabsf(h1)), fmaxf(fabsf(h2), fabsf(h3)));
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        *reinterpret_cast<char4*>(codes + off) =
+            make_char4(quant_clamp(h0, id), quant_clamp(h1, id), quant_clamp(h2, id), quant_clamp(h3, id));
+        if (sl == 0) scales[gi * sc_ld + r] = d;
+    } else if constexpr (GSIZE == 128) {
+        const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+        if (g >= sc_ld * ng) return;
+        const int lane = static_cast<int>(threadIdx.x & 31);
+        const int64_t r = g / ng;
+        const int64_t gi = g - r * ng;
+        if (r >= rows) {
+            if (lane == 0) scales[gi * sc_ld + r] = 0.0f;
+            return;
+        }
+        const int64_t off = r * cols + (gi << 7) + lane * 4;
+        const float4 gv = load4(gate + off);
+        const float4 uv = load4(up + off);
+        const float h0 = swiglu_clamp_val(gv.x, uv.x, limit);
+        const float h1 = swiglu_clamp_val(gv.y, uv.y, limit);
+        const float h2 = swiglu_clamp_val(gv.z, uv.z, limit);
+        const float h3 = swiglu_clamp_val(gv.w, uv.w, limit);
+        float amax = fmaxf(fmaxf(fabsf(h0), fabsf(h1)), fmaxf(fabsf(h2), fabsf(h3)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        *reinterpret_cast<char4*>(codes + off) =
+            make_char4(quant_clamp(h0, id), quant_clamp(h1, id), quant_clamp(h2, id), quant_clamp(h3, id));
+        if (lane == 0) scales[gi * sc_ld + r] = d;
+    } else {
+        const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+        if (g >= sc_ld * ng) return;
+        const int lane = static_cast<int>(threadIdx.x & 31);
+        const int64_t r = g / ng;
+        const int64_t gi = g - r * ng;
+        if (r >= rows) {
+            if (lane == 0) scales[gi * sc_ld + r] = 0.0f;
+            return;
+        }
+        const int64_t off0 = r * cols + (gi << 8) + lane * 4;
+        const int64_t off1 = off0 + 128;
+        const float4 ga = load4(gate + off0), ua = load4(up + off0);
+        const float4 gb = load4(gate + off1), ub = load4(up + off1);
+        const float a0 = swiglu_clamp_val(ga.x, ua.x, limit), a1 = swiglu_clamp_val(ga.y, ua.y, limit);
+        const float a2 = swiglu_clamp_val(ga.z, ua.z, limit), a3 = swiglu_clamp_val(ga.w, ua.w, limit);
+        const float b0 = swiglu_clamp_val(gb.x, ub.x, limit), b1 = swiglu_clamp_val(gb.y, ub.y, limit);
+        const float b2 = swiglu_clamp_val(gb.z, ub.z, limit), b3 = swiglu_clamp_val(gb.w, ub.w, limit);
+        float amax = fmaxf(fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))),
+                           fmaxf(fmaxf(fabsf(b0), fabsf(b1)), fmaxf(fabsf(b2), fabsf(b3))));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        *reinterpret_cast<char4*>(codes + off0) =
+            make_char4(quant_clamp(a0, id), quant_clamp(a1, id), quant_clamp(a2, id), quant_clamp(a3, id));
+        *reinterpret_cast<char4*>(codes + off1) =
+            make_char4(quant_clamp(b0, id), quant_clamp(b1, id), quant_clamp(b2, id), quant_clamp(b3, id));
+        if (lane == 0) scales[gi * sc_ld + r] = d;
+    }
+}
+
+// Single-launch fused post-RMSNorm + residual add + pre-RMSNorm -> q8_planes activation quantizer.
+// Exact 0-ULP arithmetic match to muse_post_add_pre_rms_norm_f32 + quantize_f32_grp (n_embd <= 8192, n_embd % GSIZE == 0).
+template <int GSIZE>
+__launch_bounds__(1024, 1)
+__global__ void post_add_pre_rms_norm_quantize_q8_kernel(
+    const float* __restrict__ sub, const float* __restrict__ w_post, float post_eps,
+    float* __restrict__ r, const float* __restrict__ w_pre, float pre_eps,
+    float* __restrict__ xn_opt, int8_t* __restrict__ codes, float* __restrict__ scales,
+    int n_embd, int rows, int sc_ld) {
+    static_assert(GSIZE == 32 || GSIZE == 128 || GSIZE == 256, "GSIZE must be 32, 128, or 256");
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x);
+
+    if (row >= rows) {
+        const int ng = n_embd / GSIZE;
+        for (int gi = tid; gi < ng; gi += 1024) {
+            scales[static_cast<size_t>(gi) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float s_post[32];
+    __shared__ float s_pre[32];
+    constexpr int kAmaxRows = (GSIZE > 32) ? 8 : 1;
+    __shared__ float s_amax[kAmaxRows][32];
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(n_embd);
+
+    float wp[8], wr[8], v[8];
+    float ss_post = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = k * 1024 + tid;
+        if (i < n_embd) {
+            wp[k] = w_post[i];
+            wr[k] = w_pre[i];
+            const float yv = sub[row_off + i];
+            v[k] = yv;
+            ss_post = __fmaf_rn(yv, yv, ss_post);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss_post += __shfl_xor_sync(0xffffffffu, ss_post, off);
+    if (lane == 0) s_post[warp] = ss_post;
+    __syncthreads();
+
+    float sum_post = 0.0f;
+#pragma unroll
+    for (int wb = 0; wb < 32; ++wb) sum_post = __fadd_rn(sum_post, s_post[wb]);
+    const float inv_post = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum_post, static_cast<float>(n_embd)), post_eps)));
+
+    float ss_pre = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = k * 1024 + tid;
+        if (i < n_embd) {
+            const float normed = __fmul_rn(__fmul_rn(v[k], inv_post), wp[k]);
+            const float rn = __fadd_rn(r[row_off + i], normed);
+            r[row_off + i] = rn;
+            v[k] = rn;
+            ss_pre = __fmaf_rn(rn, rn, ss_pre);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss_pre += __shfl_xor_sync(0xffffffffu, ss_pre, off);
+    if (lane == 0) s_pre[warp] = ss_pre;
+    __syncthreads();
+
+    float sum_pre = 0.0f;
+#pragma unroll
+    for (int wb = 0; wb < 32; ++wb) sum_pre = __fadd_rn(sum_pre, s_pre[wb]);
+    const float inv_pre = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum_pre, static_cast<float>(n_embd)), pre_eps)));
+
+    if constexpr (GSIZE == 32) {
+        (void) s_amax;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = k * 1024 + tid;
+            float xf = 0.0f;
+            if (i < n_embd) {
+                const float xi = __fmul_rn(__fmul_rn(v[k], inv_pre), wr[k]);
+                if (xn_opt != nullptr) xn_opt[row_off + i] = xi;
+                xf = finite_or_zero(xi);
+            }
+            float amax = fabsf(xf);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            if (i < n_embd) {
+                const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                codes[row_off + i] = quant_clamp(xf, id);
+                if (lane == 0) {
+                    scales[static_cast<size_t>(i >> 5) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = d;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = k * 1024 + tid;
+            float xf = 0.0f;
+            if (i < n_embd) {
+                const float xi = __fmul_rn(__fmul_rn(v[k], inv_pre), wr[k]);
+                if (xn_opt != nullptr) xn_opt[row_off + i] = xi;
+                xf = finite_or_zero(xi);
+            }
+            v[k] = xf;
+            float wmax = fabsf(xf);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, off));
+            if (lane == 0) s_amax[k][warp] = wmax;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = k * 1024 + tid;
+            if (i < n_embd) {
+                float amax = 0.0f;
+                if constexpr (GSIZE == 128) {
+                    const int w0 = (warp >> 2) * 4;
+                    amax = fmaxf(fmaxf(s_amax[k][w0 + 0], s_amax[k][w0 + 1]),
+                                 fmaxf(s_amax[k][w0 + 2], s_amax[k][w0 + 3]));
+                } else {
+                    const int w0 = (warp >> 3) * 8;
+                    const float m0 = fmaxf(fmaxf(s_amax[k][w0 + 0], s_amax[k][w0 + 1]),
+                                           fmaxf(s_amax[k][w0 + 2], s_amax[k][w0 + 3]));
+                    const float m1 = fmaxf(fmaxf(s_amax[k][w0 + 4], s_amax[k][w0 + 5]),
+                                           fmaxf(s_amax[k][w0 + 6], s_amax[k][w0 + 7]));
+                    amax = fmaxf(m0, m1);
+                }
+                const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                codes[row_off + i] = quant_clamp(v[k], id);
+                if constexpr (GSIZE == 128) {
+                    if ((tid & 127) == 0) {
+                        scales[static_cast<size_t>(i >> 7) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = d;
+                    }
+                } else {
+                    if ((tid & 255) == 0) {
+                        scales[static_cast<size_t>(i >> 8) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = d;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Single-launch fused optional residual add + pre-RMSNorm -> q8_planes activation quantizer.
+// Exact 0-ULP arithmetic match to add_rms_norm_f32 + quantize_f32_grp (n_embd <= 8192, n_embd % GSIZE == 0).
+template <bool HAS_ADD, int GSIZE>
+__launch_bounds__(1024, 1)
+__global__ void add_rms_norm_quantize_q8_kernel(
+    float* __restrict__ r, const float* __restrict__ add_opt, const float* __restrict__ w_pre, float pre_eps,
+    float* __restrict__ xn_opt, int8_t* __restrict__ codes, float* __restrict__ scales,
+    int n_embd, int rows, int sc_ld) {
+    static_assert(GSIZE == 32 || GSIZE == 128 || GSIZE == 256, "GSIZE must be 32, 128, or 256");
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x);
+
+    if (row >= rows) {
+        const int ng = n_embd / GSIZE;
+        for (int gi = tid; gi < ng; gi += 1024) {
+            scales[static_cast<size_t>(gi) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float s_sum[32];
+    constexpr int kAmaxRows = (GSIZE > 32) ? 8 : 1;
+    __shared__ float s_amax[kAmaxRows][32];
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(n_embd);
+
+    float wr[8], v[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = k * 1024 + tid;
+        if (i < n_embd) {
+            if (w_pre != nullptr) wr[k] = w_pre[i];
+            float rn = r[row_off + i];
+            if constexpr (HAS_ADD) {
+                rn = __fadd_rn(rn, add_opt[row_off + i]);
+                r[row_off + i] = rn;
+            }
+            v[k] = rn;
+            ss = __fmaf_rn(rn, rn, ss);
+        }
+    }
+    if constexpr (!HAS_ADD) (void) add_opt;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    if (lane == 0) s_sum[warp] = ss;
+    __syncthreads();
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int wb = 0; wb < 32; ++wb) sum = __fadd_rn(sum, s_sum[wb]);
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum, static_cast<float>(n_embd)), pre_eps)));
+
+    if constexpr (GSIZE == 32) {
+        (void) s_amax;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = k * 1024 + tid;
+            float xf = 0.0f;
+            if (i < n_embd) {
+                const float scaled = __fmul_rn(v[k], inv);
+                const float xi = (w_pre != nullptr) ? __fmul_rn(scaled, wr[k]) : scaled;
+                if (xn_opt != nullptr) xn_opt[row_off + i] = xi;
+                xf = finite_or_zero(xi);
+            }
+            float amax = fabsf(xf);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            if (i < n_embd) {
+                const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                codes[row_off + i] = quant_clamp(xf, id);
+                if (lane == 0) {
+                    scales[static_cast<size_t>(i >> 5) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = d;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = k * 1024 + tid;
+            float xf = 0.0f;
+            if (i < n_embd) {
+                const float scaled = __fmul_rn(v[k], inv);
+                const float xi = (w_pre != nullptr) ? __fmul_rn(scaled, wr[k]) : scaled;
+                if (xn_opt != nullptr) xn_opt[row_off + i] = xi;
+                xf = finite_or_zero(xi);
+            }
+            v[k] = xf;
+            float wmax = fabsf(xf);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, off));
+            if (lane == 0) s_amax[k][warp] = wmax;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = k * 1024 + tid;
+            if (i < n_embd) {
+                float amax = 0.0f;
+                if constexpr (GSIZE == 128) {
+                    const int w0 = (warp >> 2) * 4;
+                    amax = fmaxf(fmaxf(s_amax[k][w0 + 0], s_amax[k][w0 + 1]),
+                                 fmaxf(s_amax[k][w0 + 2], s_amax[k][w0 + 3]));
+                } else {
+                    const int w0 = (warp >> 3) * 8;
+                    const float m0 = fmaxf(fmaxf(s_amax[k][w0 + 0], s_amax[k][w0 + 1]),
+                                           fmaxf(s_amax[k][w0 + 2], s_amax[k][w0 + 3]));
+                    const float m1 = fmaxf(fmaxf(s_amax[k][w0 + 4], s_amax[k][w0 + 5]),
+                                           fmaxf(s_amax[k][w0 + 6], s_amax[k][w0 + 7]));
+                    amax = fmaxf(m0, m1);
+                }
+                const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                codes[row_off + i] = quant_clamp(v[k], id);
+                if constexpr (GSIZE == 128) {
+                    if ((tid & 127) == 0) {
+                        scales[static_cast<size_t>(i >> 7) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = d;
+                    }
+                } else {
+                    if ((tid & 255) == 0) {
+                        scales[static_cast<size_t>(i >> 8) * static_cast<size_t>(sc_ld) + static_cast<size_t>(row)] = d;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2071,6 +2460,121 @@ void quantize_f32_grp(const float* x, int64_t rows, int64_t cols, int64_t ld, in
         }
     }
     ck("quantize_f32_grp");
+}
+
+void swiglu_clamp_quantize_q8(const float* gate, const float* up, int64_t rows, int64_t cols,
+                              float clamp_limit, int gsize, void* act_out, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((gsize != 32 && gsize != 128 && gsize != 256) || (cols % gsize) != 0 || !gate || !up || !act_out) {
+        throw std::invalid_argument("prefill_q8 swiglu_clamp_quantize_q8: invalid gsize, shape, or pointer");
+    }
+    if ((reinterpret_cast<uintptr_t>(act_out) & 3u) != 0u) {
+        throw std::invalid_argument("prefill_q8 swiglu_clamp_quantize_q8: unaligned act_out");
+    }
+    const float eff_limit = (!std::isfinite(clamp_limit) || clamp_limit <= 0.0f) ? INFINITY : clamp_limit;
+    const int64_t ng = cols / gsize;
+    const int64_t sc_ld = act_scale_ld(rows);
+    const int64_t total_groups = sc_ld * ng;
+    float* sc = act_scales_grp(act_out, rows, cols);
+    const bool vec4 = ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u);
+    if (gsize == 32) {
+        const unsigned grid = static_cast<unsigned>((total_groups + 31) / 32);
+        if (vec4) {
+            swiglu_clamp_quantize_q8_kernel<32, true><<<grid, 256, 0, cs(stream)>>>(
+                gate, up, rows, cols, eff_limit, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        } else {
+            swiglu_clamp_quantize_q8_kernel<32, false><<<grid, 256, 0, cs(stream)>>>(
+                gate, up, rows, cols, eff_limit, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        }
+    } else if (gsize == 128) {
+        const unsigned grid = static_cast<unsigned>((total_groups + 7) / 8);
+        if (vec4) {
+            swiglu_clamp_quantize_q8_kernel<128, true><<<grid, 256, 0, cs(stream)>>>(
+                gate, up, rows, cols, eff_limit, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        } else {
+            swiglu_clamp_quantize_q8_kernel<128, false><<<grid, 256, 0, cs(stream)>>>(
+                gate, up, rows, cols, eff_limit, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        }
+    } else {
+        const unsigned grid = static_cast<unsigned>((total_groups + 7) / 8);
+        if (vec4) {
+            swiglu_clamp_quantize_q8_kernel<256, true><<<grid, 256, 0, cs(stream)>>>(
+                gate, up, rows, cols, eff_limit, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        } else {
+            swiglu_clamp_quantize_q8_kernel<256, false><<<grid, 256, 0, cs(stream)>>>(
+                gate, up, rows, cols, eff_limit, ng, sc_ld, static_cast<int8_t*>(act_out), sc);
+        }
+    }
+    ck("swiglu_clamp_quantize_q8");
+}
+
+void post_add_pre_rms_norm_quantize_q8(const float* sub, const float* w_post, float post_eps,
+                                       float* r, const float* w_pre, float pre_eps,
+                                       float* xn_opt, void* act_out, int n_embd, int n, int gsize,
+                                       void* stream) {
+    if (n <= 0) return;
+    if (!sub || !w_post || !r || !w_pre || !act_out || n_embd <= 0 || n_embd > 8192 ||
+        (gsize != 32 && gsize != 128 && gsize != 256) || (n_embd % gsize) != 0) {
+        throw std::invalid_argument("prefill_q8 post_add_pre_rms_norm_quantize_q8: invalid arguments");
+    }
+    if ((reinterpret_cast<uintptr_t>(act_out) & 3u) != 0u) {
+        throw std::invalid_argument("prefill_q8 post_add_pre_rms_norm_quantize_q8: act_out must be 4-byte aligned");
+    }
+    const int sc_ld = static_cast<int>(act_scale_ld(n));
+    float* sc = act_scales_grp(act_out, n, n_embd);
+    int8_t* codes = static_cast<int8_t*>(act_out);
+    if (gsize == 32) {
+        post_add_pre_rms_norm_quantize_q8_kernel<32><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+            sub, w_post, post_eps, r, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+    } else if (gsize == 128) {
+        post_add_pre_rms_norm_quantize_q8_kernel<128><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+            sub, w_post, post_eps, r, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+    } else {
+        post_add_pre_rms_norm_quantize_q8_kernel<256><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+            sub, w_post, post_eps, r, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+    }
+    ck("post_add_pre_rms_norm_quantize_q8");
+}
+
+void add_rms_norm_quantize_q8(float* r, const float* add_opt, const float* w_pre, float pre_eps,
+                              float* xn_opt, void* act_out, int n_embd, int n, int gsize,
+                              void* stream) {
+    if (n <= 0) return;
+    if (!r || !act_out || n_embd <= 0 || n_embd > 8192 ||
+        (gsize != 32 && gsize != 128 && gsize != 256) || (n_embd % gsize) != 0) {
+        throw std::invalid_argument("prefill_q8 add_rms_norm_quantize_q8: invalid arguments");
+    }
+    if ((reinterpret_cast<uintptr_t>(act_out) & 3u) != 0u) {
+        throw std::invalid_argument("prefill_q8 add_rms_norm_quantize_q8: act_out must be 4-byte aligned");
+    }
+    const int sc_ld = static_cast<int>(act_scale_ld(n));
+    float* sc = act_scales_grp(act_out, n, n_embd);
+    int8_t* codes = static_cast<int8_t*>(act_out);
+    if (add_opt != nullptr) {
+        if (gsize == 32) {
+            add_rms_norm_quantize_q8_kernel<true, 32><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+                r, add_opt, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+        } else if (gsize == 128) {
+            add_rms_norm_quantize_q8_kernel<true, 128><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+                r, add_opt, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+        } else {
+            add_rms_norm_quantize_q8_kernel<true, 256><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+                r, add_opt, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+        }
+    } else {
+        if (gsize == 32) {
+            add_rms_norm_quantize_q8_kernel<false, 32><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+                r, nullptr, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+        } else if (gsize == 128) {
+            add_rms_norm_quantize_q8_kernel<false, 128><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+                r, nullptr, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+        } else {
+            add_rms_norm_quantize_q8_kernel<false, 256><<<static_cast<unsigned>(sc_ld), 1024, 0, cs(stream)>>>(
+                r, nullptr, w_pre, pre_eps, xn_opt, codes, sc, n_embd, n, sc_ld);
+        }
+    }
+    ck("add_rms_norm_quantize_q8");
 }
 
 void quantize_h16(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {

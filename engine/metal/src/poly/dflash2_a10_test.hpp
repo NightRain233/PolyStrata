@@ -32,6 +32,24 @@ const std::string& df2_a10_v2_source();
 bool df2_a10_enabled() noexcept;
 void df2_a10_set_override(int v) noexcept;
 
+/// Apple10 split-planar Q4_0 COOP_K4 DFlash2 GEMM (default ON for MuseGlimmer kQ4_0 drafters
+/// on apple10-64g+ / apple10-ultra-96g+ via metal_tier_defaults_now().df2_a10_q4 + test override).
+const std::string& df2_a10_q4_source();
+bool df2_a10_q4_enabled() noexcept;
+void df2_a10_q4_set_override(int v) noexcept;
+bool df2_a10_q4_compile_all_pipelines() noexcept;
+bool df2_a10_q4_tm64_flag_on() noexcept;
+bool df2_a10_q4_tm64_pipeline_probed() noexcept;
+int df2_q4_occ_route_mode() noexcept;
+void df2_q4_occ_route_set_override(int v) noexcept;
+bool df2_a10_gemm_q4(const void* const* w_q, const void* const* w_d, const void* x_h,
+                     float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                     void* stream);
+/// Wide-M (ncols >= 17) split-planar Q4_0 COOP_K4 GEMM: tm_override = 0 (auto), 32 (32_32_k4), 64 (64_32_k4).
+bool df2_a10_gemm_q4_ctx(const void* const* w_q, const void* const* w_d, const void* x_h,
+                         float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                         int tm_override, void* stream);
+
 int df2_q8_v2_mode() noexcept;
 int df2_q8_v2_flag_val() noexcept;
 void df2_q8_v2_set_override(int v) noexcept;

@@ -56,7 +56,8 @@ void metal_planar_pack_unregister_range(const void* base, size_t bytes);
 void metal_planar_pack_clear_registry();
 PlanarPackFormat metal_planar_pack_query(const void* dev_ptr) noexcept;
 PlanarPackFormat metal_planar_pack_query_entry(const void* dev_ptr, int64_t* n_in_out = nullptr,
-                                               int64_t* n_out_out = nullptr) noexcept;
+                                               int64_t* n_out_out = nullptr,
+                                               const void** base_out = nullptr) noexcept;
 
 // ---- Line 25: STRATA_METAL_PLANAR_Q8_K8 (0-VRAM In-Place TileQ8_0_K8 for GR & Dense) ----
 
@@ -303,12 +304,47 @@ void planar_q6_n16_gemm_f32_indexed(const void* w_n16, const int32_t* row_ids, i
                                     const float* x_f32, float* y_f32,
                                     int ni, int rows, void* stream, bool fast_math = false);
 
+// ---- Apple10 MuseGlimmer 0-VRAM Planar Q4_K N=16 (TileQ4K_N16) ----
+
+constexpr int64_t kPlanarQ4kN16MaxNi = 32768;
+
+/// Apple10 MuseGlimmer 0-VRAM TileQ4K_N16 weight repack gate (tier default or test override;
+/// default ON strictly for MuseGlimmer on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE).
+bool metal_muse_planar_q4k_n16_enabled() noexcept;
+/// Pure tier/override flag resolver for muse_planar_q4k_n16 (never probes pipelines).
+bool metal_muse_planar_q4k_n16_flag_on() noexcept;
+/// Test-only runtime override for muse_planar_q4k_n16 (-1 = tier default, 0 = off, 1 = on).
+void set_muse_planar_q4k_n16_for_test(int mode) noexcept;
+/// Apple10 MuseGlimmer 0-VRAM TileQ4K_N16 non-tied output.weight head repack gate
+/// (tier default or test override; requires metal_muse_planar_q4k_n16_enabled()).
+bool metal_muse_planar_q4k_n16_head_enabled() noexcept;
+/// Pure tier/override flag resolver for muse_planar_q4k_n16_head (never probes pipelines).
+bool metal_muse_planar_q4k_n16_head_flag_on() noexcept;
+/// Test-only runtime override for muse_planar_q4k_n16_head (-1 = tier default, 0 = off, 1 = on).
+void set_muse_planar_q4k_n16_head_for_test(int mode) noexcept;
+/// Fast lock-free atomic check: true iff at least one TileQ4K_N16 tensor is registered.
+bool metal_planar_q4k_n16_registry_active() noexcept;
+/// Shape eligibility check for TileQ4K_N16: n_in in [256, 32768] (multiple of 256),
+/// n_out in [16, INT_MAX / 2] (multiple of 16, preventing 2*n_out overflow in fused gate+up).
+bool metal_planar_q4k_n16_shape_eligible(int64_t n_in, int64_t n_out) noexcept;
+/// Hard abort invoked when any non-planar-aware dispatch entry receives a registered TileQ4K_N16 tensor.
+[[noreturn]] void metal_planar_q4k_n16_abort_unsupported(const char* where, const void* w) noexcept;
+
+inline void metal_planar_q4k_n16_guard(const char* entry_point, int ggml_type, const void* ptr) noexcept {
+    if (__builtin_expect(ggml_type == 12 && ptr != nullptr && metal_planar_pack_registry_active(), 0)) {
+        if (metal_planar_pack_query(ptr) == PlanarPackFormat::Q4_K_N16) {
+            metal_planar_q4k_n16_abort_unsupported(entry_point, ptr);
+        }
+    }
+}
+
 /// CPU streaming repacks (0 extra bytes, bit-exact with GPU in-place repacks).
 void repack_q8_0_to_k8_cpu(const void* src_gguf, void* dst_k8, int64_t n_in, int64_t n_out);
 void repack_q8_0_to_k8_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
 void repack_q6_k_to_n8_cpu(const void* src_gguf, void* dst_n8, int64_t n_in, int64_t n_out);
 void repack_q6_k_to_n8_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
 void repack_q4_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out);
+void repack_q4_k_to_n16_cpu_mt(const void* src_raw, void* dst_n16, int64_t n_in, int64_t n_out);
 void repack_q4_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
 void repack_q5_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out);
 void repack_q5_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);

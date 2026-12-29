@@ -138,8 +138,10 @@ CENTRAL_TOPO_FILES: frozenset[str] = frozenset(
 )
 # Includes pre-#1483 opt-in switches (+2 from #1495/#1498 and +6 Metal switches from
 # #1482/#1490/#1497: HEAD_Q6K_N16, DENSE_A10_PRO_TAIL, GDN_A10_NAX_F32, GR_A10_SK2_4SG,
-# DF2_PLANAR_Q8_K8, MOE_N16_ADAPTIVE); tighten back in Beat 2B cleanup.
-POLY_ONLY_SWITCHES_CAP = 773
+# DF2_PLANAR_Q8_K8, MOE_N16_ADAPTIVE), plus Muse-Glimmer-1.5-30B model family onboarding
+# (+10 core opt-in/rollback switches; 39 sub-knobs folded into central topo + C++ test hooks;
+# 9 dead/ablation switches pruned).
+POLY_ONLY_SWITCHES_CAP = 783
 
 # ---- Check 6: .cu.o ELF .text Size Thresholds ----
 DEFAULT_CU_TEXT_WARN_MIB = 8.0

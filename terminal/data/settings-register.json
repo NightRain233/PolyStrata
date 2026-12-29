@@ -5134,6 +5134,138 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CUDA_MUSE_BATCH_DF2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_batch_df2_cuda.hpp",
+     "line": 77,
+     "backend": "cuda",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "CUDA batched block_size=16 DFlash-2 speculative decoding for Muse-Glimmer (1/on enables, 0/off disables). Default ON for Muse-Glimmer on verified sm120-96g-linux (native NVFP4 dense only, C<=8, R<=64), sm121-gb10-128g-uma, and sm89-24g-linux (batch<=8) under STRATA_CUDA_AUTOTUNE=1; OFF on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CUDA_MUSE_NVFP4_D128",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_nvfp4_d128.cu",
+     "line": 1192,
+     "backend": "cuda",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "CUDA SM80+ Tensor-Core NVFP4-G16 head_dim=128 GQA=16 attention, 2-segment KV CoW, multi-sequence decode, and Cascade Attention for Muse-Glimmer --kv nvfp4. Default ON for Muse-Glimmer on verified sm120-96g-linux, sm121-gb10-128g-uma, and sm89-24g-linux under STRATA_CUDA_AUTOTUNE=1; opt-in (default OFF) on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CUDA_MUSE_NVFP4_DENSE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_nvfp4_dense.cu",
+     "line": 71,
+     "backend": "cuda",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Native Blackwell SM120+ cuBLASLt NVFP4 dense weight linear engine for Muse-Glimmer NVFP4 GGUFs (1/on enables, 0/off disables). Default ON for Muse-Glimmer on verified sm120-96g-linux and sm121-gb10-128g-uma under STRATA_CUDA_AUTOTUNE=1 (non-NVFP4 GGUFs stay unaffected); OFF on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CUDA_MUSE_NVFP4_SM120_PLAN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_nvfp4_dense.cu",
+     "line": 101,
+     "backend": "cuda",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "High-SM Blackwell cuBLASLt NVFP4 execution plan selection for Muse-Glimmer native NVFP4 dense linear layers (1/on forces high-SM plan, 0/off disables). Default ON on high-SM Blackwell GPUs under STRATA_CUDA_AUTOTUNE=1; OFF on lower-SM GPUs and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CUDA_WIN8G_LOW_RAM",
    "backends": [
     "cuda-hip"
@@ -23022,6 +23154,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_ATTN_NVFP4_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 694,
+     "backend": "metal",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Apple10 Metal 4 MPP Flash-Decode NVFP4-G16 head_dim=128 attention for --kv nvfp4 (1/on enables, 0/off disables). Default ON on Apple10 Metal 4 under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on non-Apple10 GPUs, STRATA_METAL_FORCE_M3=1, or non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_AUTOTUNE",
    "backends": [
     "metal"
@@ -30482,6 +30647,72 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Group cached experts across non-contiguous slots by byte offset. Enabled with Metal optimization and autotune.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MUSE_BATCH_DF2",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/df2_batch_a10.cpp",
+     "line": 1679,
+     "backend": "metal",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Apple10 Metal 4 batched block_size=16 DFlash-2 speculative decoding for Muse-Glimmer (1/on enables, 0/off disables). Default ON strictly for Muse-Glimmer on verified apple10-64g+ and apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1; OFF for non-Muse models, unmeasured tiers, STRATA_METAL_FORCE_M3=1, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MUSE_Q4K_W4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10_muse_q4k.cpp",
+     "line": 69,
+     "backend": "metal",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Apple10 Metal 4 Wave 4 fast-path TileQ4K_N16 GEMM and single-matmul2d fused Gate+Up+SwiGLU for Muse-Glimmer (1/on enables, 0/off disables). Default ON strictly for Muse-Glimmer on verified apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1; OFF on apple10-64g+, unmeasured tiers, non-Muse models, STRATA_METAL_FORCE_M3=1, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53277,6 +53508,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_FLASH128_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/attn_flash128_v2.cu",
+     "line": 1576,
+     "backend": "cuda-hip",
+     "fn": "env_str"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "CUDA SM80+ head_dim=128 FlashAttention v2 prefill and 2-segment CoW kernel mode (0/off = disabled, 1/on = safe lossless FP16-accum, 2/fp8 = FP8-QK fast mode). Default mode 1 for Muse-Glimmer on verified sm120-96g-linux, sm121-gb10-128g-uma, and sm89-24g-linux under STRATA_CUDA_AUTOTUNE=1; OFF on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_FULL_GRAPH",
    "backends": [
     "cuda-hip",
@@ -55754,6 +56018,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MUSE_KV_COW",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine_dispatch_summary.cpp",
+     "line": 380,
+     "backend": "cuda",
+     "fn": "env_nonempty_str"
+    },
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 381,
+     "backend": "cuda-hip",
+     "fn": "env_nonempty_str"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "2-segment Global KV Copy-on-Write shared prefix cache for Muse-Glimmer on CUDA (1 enables, 0 disables). Default ON for Muse-Glimmer on verified sm120-96g-linux, sm121-gb10-128g-uma, and sm89-24g-linux under STRATA_CUDA_AUTOTUNE=1; OFF on other tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MXFP8_EXPERTS",
    "backends": [
     "cuda-hip"
@@ -55925,6 +56229,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "Blackwell sm_120 all-cached GPU MoE routing grouper and single-launch flattened-tile NVFP4 prefill schedule (zero host sync). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_NVFP4_PREFILL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_nvfp4_gemm.cu",
+     "line": 967,
+     "backend": "cuda",
+     "fn": "env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Blackwell SM120+ cuBLASLt dynamic NVFP4 (VEC16_UE4M3) dense prefill GEMM for quantized weights (0/off disables, 1/on enables). Default ON for Muse-Glimmer on verified sm120-96g-linux and sm121-gb10-128g-uma under STRATA_CUDA_AUTOTUNE=1; OFF on pre-Blackwell / unmeasured tiers and non-CUDA backends. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58860,7 +59197,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1\u20134096. Default 128.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58895,7 +59232,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1\u201364. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -247,7 +247,109 @@ bool pixtral_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     return true;
 }
 
+// Meta Muse Glimmer 1.5 / 1.0's ViT-G/14 tower (llama.cpp's models/muse-glimmer.cpp and HF transformers/models/muse_glimmer):
+// patch conv (1 or 2 temporal taps summed, no bias), learned square position table resized bilinearly to the patch grid (swapped
+// (ph, pw) for legacy "muse-glimmer", standard (pw, ph) for "muse-glimmer-1.5"), v.pre_ln LayerNorm, window-partitioned sparse
+// attention on non-global layers (global on il == layers - 1 or (il + 1) % sparse_factor == 0), LayerNorm + separate q/k/v/o with
+// biases + 2D NORM RoPE (1-indexed col/row) + erf-GELU MLP with biases, v.post_ln LayerNorm, un-permute, channel-outer spatial-inner
+// pixel-shuffle (K x K merge), and a bias-less 3-linear erf-GELU projector (mm.0 -> mm.1 -> mm.2).
+bool muse_glimmer_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
+    g.norm = NormKind::LayerNorm;
+    g.act = ActKind::GeluErf;
+    g.fused_qkv = false;
+    g.gated_ffn = false;
+    g.pre_ln = true;
+    g.post_ln = true;
+    g.rope_theta = 10000.0f;
+    gg.get_f32("clip.rope.freq_base", g.rope_theta);
+    if (!gg.has("clip.vision.attention.layer_norm_epsilon")) g.eps = 1e-5f;
+    g.min_tokens = 1;
+    g.max_tokens = 4096;
+    g.sparse_factor = 4;
+    g.muse_swap_pos_wh = (g.projector == "muse-glimmer");
+    g.patch_taps = gg.tensor("v.patch_embd.weight.1") != nullptr ? 2 : 1;
+
+    const int64_t W = g.width, F = g.ffn;
+    if (!shape_is(gg, "v.patch_embd.weight", {g.patch, g.patch, 3, W}, err)) return false;
+    if (g.patch_taps == 2 && !shape_is(gg, "v.patch_embd.weight.1", {g.patch, g.patch, 3, W}, err)) return false;
+    if (gg.tensor("v.patch_embd.bias")) { err = "a muse-glimmer patch embedding with a bias, which this tower does not read"; return false; }
+
+    const GgufTensorInfo* pos = gg.tensor("v.position_embd.weight");
+    if (!pos || pos->ne.size() != 2 || pos->ne[0] != W) { err = "the vision projector's position table is missing or not [width, rows]"; return false; }
+    g.pos_grid = (int) std::lround(std::sqrt((double) pos->ne[1]));
+    if (g.pos_grid <= 0 || (int64_t) g.pos_grid * g.pos_grid != pos->ne[1]) { err = "the position table's rows are not a square grid"; return false; }
+
+    auto vec = [&](const std::string& n, int64_t len) { return shape_is(gg, n, {len}, err); };
+    if (!vec("v.pre_ln.weight", W) || !vec("v.pre_ln.bias", W) || !vec("v.post_ln.weight", W) || !vec("v.post_ln.bias", W)) return false;
+
+    for (int il = 0; il < g.layers; ++il) {
+        for (const char* n : {"ln1", "ln2"})
+            if (!vec(blk(il, n, "weight"), W) || !vec(blk(il, n, "bias"), W)) return false;
+        for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"})
+            if (!shape_is(gg, blk(il, n, "weight"), {W, W}, err) || !vec(blk(il, n, "bias"), W)) return false;
+        if (!shape_is(gg, blk(il, "ffn_up", "weight"), {W, F}, err) || !vec(blk(il, "ffn_up", "bias"), F) ||
+            !shape_is(gg, blk(il, "ffn_down", "weight"), {F, W}, err) || !vec(blk(il, "ffn_down", "bias"), W))
+            return false;
+        if (gg.tensor(blk(il, "ffn_gate", "weight")) || gg.tensor(blk(il, "ls1", "weight")) || gg.tensor(blk(il, "ls2", "weight"))) {
+            err = "a muse-glimmer layer with a gate or layer scales, which this tower does not read";
+            return false;
+        }
+    }
+
+    g.merger_in = (int) (W * g.merge * g.merge);
+    const GgufTensorInfo* m0 = gg.tensor("mm.0.weight");
+    if (!m0 || m0->ne.size() != 2 || m0->ne[0] != g.merger_in || m0->ne[1] <= 0) {
+        err = "the muse-glimmer tower's mm.0.weight is missing or not [width * merge^2, hidden]";
+        return false;
+    }
+    g.merger_hidden = (int) m0->ne[1];
+    const GgufTensorInfo* m1 = gg.tensor("mm.1.weight");
+    if (!m1 || m1->ne.size() != 2 || m1->ne[0] != g.merger_hidden || m1->ne[1] <= 0) {
+        err = "the muse-glimmer tower's mm.1.weight is missing or not [hidden0, hidden1]";
+        return false;
+    }
+    g.mm1_hidden = (int) m1->ne[1];
+    if (!shape_is(gg, "mm.2.weight", {g.mm1_hidden, g.out_dim}, err)) return false;
+    for (const char* b : {"mm.0.bias", "mm.1.bias", "mm.2.bias"}) {
+        if (gg.tensor(b)) { err = std::string("the muse-glimmer tower has ") + b + ", which this tower does not read"; return false; }
+    }
+    return true;
+}
+
 }  // namespace
+
+MuseWindowPlan muse_glimmer_window_plan(int pw, int ph, int win) {
+    MuseWindowPlan p;
+    const int N = pw * ph;
+    if (N <= 0 || win <= 0) return p;
+    p.sp_perm.reserve((size_t) N);
+    p.inv_perm.resize((size_t) N, 0);
+    p.pos_w.reserve((size_t) N);
+    p.pos_h.reserve((size_t) N);
+    const int nwy = (ph + win - 1) / win;
+    const int nwx = (pw + win - 1) / win;
+    for (int wy = 0; wy < nwy; ++wy) {
+        const int y0 = wy * win, y1 = std::min(ph, y0 + win);
+        for (int wx = 0; wx < nwx; ++wx) {
+            const int x0 = wx * win, x1 = std::min(pw, x0 + win);
+            int cnt = 0;
+            for (int gy = y0; gy < y1; ++gy) {
+                for (int gx = x0; gx < x1; ++gx) {
+                    const int orig = gy * pw + gx;
+                    const int i = (int) p.sp_perm.size();
+                    p.sp_perm.push_back(orig);
+                    p.inv_perm[(size_t) orig] = i;
+                    p.pos_w.push_back(gx + 1);
+                    p.pos_h.push_back(gy + 1);
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) p.sp_slens.push_back(cnt);
+        }
+    }
+    p.identity = p.sp_slens.size() <= 1;
+    return p;
+}
 
 bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     g = VitGeometry{};
@@ -285,6 +387,7 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if (g.minicpmv()) return minicpmv47_from_gguf(gg, g, err);
     if (g.inkling()) return inkling2v_from_gguf(gg, g, err);
     if (g.pixtral()) return pixtral_from_gguf(gg, g, err);
+    if (g.muse_glimmer()) return muse_glimmer_from_gguf(gg, g, err);
 
     // the layer layout, from which tensors exist
     g.fused_qkv = gg.tensor(blk(0, "attn_qkv", "weight")) != nullptr;
@@ -359,6 +462,15 @@ bool vit_geometry_supported(const VitGeometry& g, std::string& why) {
     if (g.inkling()) {
         if (g.head_dim % 4 != 0) { why = "a head size that is not a multiple of 4 (the 2D rotary turns pairs in each half of a head)"; return false; }
         if (g.merge < 1 || g.pos_grid < 1) { why = "no merge size or position table"; return false; }
+        return true;
+    }
+    if (g.muse_glimmer()) {
+        if (g.norm != NormKind::LayerNorm) { why = "muse-glimmer without LayerNorm"; return false; }
+        if (g.act != ActKind::GeluErf) { why = "a muse-glimmer activation other than erf GELU"; return false; }
+        if (g.head_dim % 4 != 0) { why = "a head size that is not a multiple of 4 (the 2D rotary turns pairs in each half of a head)"; return false; }
+        if (g.merge < 1 || g.pos_grid < 1) { why = "no merge size or position table"; return false; }
+        if (g.merger_hidden <= 0 || g.mm1_hidden <= 0 || g.merger_in != g.width * g.merge * g.merge) { why = "no usable 3-layer merger"; return false; }
+        if (g.patch_taps != 1 && g.patch_taps != 2) { why = "unsupported patch tap count"; return false; }
         return true;
     }
     if (g.projector != "qwen3vl_merger") { why = "projector type " + g.projector + " is not one of this tower's families"; return false; }

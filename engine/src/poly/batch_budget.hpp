@@ -130,6 +130,7 @@ class ConcaveStepCostModel {
 public:
     static constexpr int kMaxRows = 256;
     static constexpr double kPriorConcaveRatio = 0.15;
+    static constexpr double kPriorDenseRatio = 0.025;
     static constexpr size_t kNumEmpiricalBuckets = 11;
     static constexpr std::array<int, kNumEmpiricalBuckets> kEmpiricalBuckets = {
         16, 24, 31, 48, 64, 96, 128, 192, 256, 320, 384};
@@ -145,16 +146,21 @@ public:
     ConcaveStepCostModel() noexcept { reset(); }
 
     ConcaveStepCostModel(int n_experts, int n_used, int max_rows = 32,
-                         int fresh_rounds = 64) noexcept {
-        configure(n_experts, n_used, max_rows, fresh_rounds);
+                         int fresh_rounds = 64,
+                         double prior_concave_ratio = kPriorConcaveRatio) noexcept {
+        configure(n_experts, n_used, max_rows, fresh_rounds, prior_concave_ratio);
     }
 
     void configure(int n_experts, int n_used, int max_rows = 32,
-                   int fresh_rounds = 64) noexcept {
+                   int fresh_rounds = 64,
+                   double prior_concave_ratio = kPriorConcaveRatio) noexcept {
         n_experts_ = n_experts;
         n_used_ = n_used;
         max_rows_ = std::clamp(max_rows, 1, kMaxRows);
         fresh_rounds_ = std::clamp(fresh_rounds, 4, 10000);
+        prior_ratio_ = (std::isfinite(prior_concave_ratio) && prior_concave_ratio > 0.0)
+                           ? prior_concave_ratio
+                           : kPriorConcaveRatio;
         reset();
     }
 
@@ -220,7 +226,7 @@ public:
         draft_last_round_ = 0;
         c0_ = 1.0;
         c1_ = 0.0;
-        c2_ = kPriorConcaveRatio;
+        c2_ = prior_ratio_;
         has_observations_ = false;
         has_fitted_ = false;
         fresh_distinct_ = 0;
@@ -339,7 +345,7 @@ private:
     }
 
     double prior_curve_(int R) const noexcept {
-        return 1.0 + kPriorConcaveRatio * (basis_phi(R) - 1.0);
+        return 1.0 + prior_ratio_ * (basis_phi(R) - 1.0);
     }
 
     /// Exact Cholesky solver for n x n (n in {1, 2, 3}) symmetric positive-definite linear system.
@@ -387,6 +393,7 @@ private:
         double fresh_y[kMaxRows];
         int n_fresh = 0;
 
+        const double pr = prior_ratio_;
         double total_w = 0.0;
         double wy_sum = 0.0;
         double w_prior_sum = 0.0;
@@ -413,7 +420,7 @@ private:
 
             total_w += w;
             wy_sum += w * y;
-            w_prior_sum += w * (1.0 + kPriorConcaveRatio * psi);
+            w_prior_sum += w * (1.0 + pr * psi);
         }
 
         fresh_distinct_ = n_fresh;
@@ -422,7 +429,7 @@ private:
         if (n_fresh == 0 || !(total_w > 0.0)) {
             c0_ = 1.0;
             c1_ = 0.0;
-            c2_ = kPriorConcaveRatio;
+            c2_ = pr;
             has_observations_ = false;
             has_fitted_ = false;
             return;
@@ -433,7 +440,7 @@ private:
             const double scale = fresh_y[0] / prior_curve_(fresh_r[0]);
             c0_ = scale;
             c1_ = 0.0;
-            c2_ = kPriorConcaveRatio * scale;
+            c2_ = pr * scale;
             has_observations_ = true;
             has_fitted_ = false;
             return;
@@ -443,7 +450,7 @@ private:
         const double y_bar = wy_sum / total_w;
         const double scale_prior = wy_sum / w_prior_sum;
         const double c1_prior = 0.0;
-        const double c2_prior = kPriorConcaveRatio * scale_prior;
+        const double c2_prior = pr * scale_prior;
         const double lambda_reg = 1e-3 / total_w;
 
         const double lb[3] = {1e-4 * y_bar, 0.0, 0.0};
@@ -757,6 +764,7 @@ private:
     uint32_t draft_count_ = 0;
     uint64_t draft_last_round_ = 0;
 
+    double prior_ratio_ = kPriorConcaveRatio;
     double c0_ = 1.0;
     double c1_ = 0.0;
     double c2_ = kPriorConcaveRatio;
@@ -920,7 +928,8 @@ public:
                         bool snap_shapes = false,
                         bool waterfill_buckets = false,
                         bool probe_force_max = false,
-                        bool clamp_draft_spike = false) const noexcept {
+                        bool clamp_draft_spike = false,
+                        bool use_bucket_32 = false) const noexcept {
         BudgetPlan plan{};
         if (!lanes || n_lanes <= 0) return plan;
 
@@ -1025,19 +1034,20 @@ public:
                     const int actual_extra =
                         greedy_marginal_sweep(B, max_extra, base_E, cap, gain, chosen_lane, cum_E);
                     const int r_max = B + actual_extra;
-                    static constexpr int kLegacyBuckets[] = {16, 24, 31, 48, 64, 96, 128, 192, 256};
                     const bool use_emp_buckets = cost_model.empirical_mode();
-                    const int* bucket_ptr = use_emp_buckets
-                                                ? ConcaveStepCostModel::kEmpiricalBuckets.data()
-                                                : kLegacyBuckets;
-                    const size_t n_buckets = use_emp_buckets
-                                                 ? ConcaveStepCostModel::kNumEmpiricalBuckets
-                                                 : (sizeof(kLegacyBuckets) / sizeof(kLegacyBuckets[0]));
                     const int model_cap =
                         use_emp_buckets
                             ? std::max(cost_model.max_rows(), ConcaveStepCostModel::kEmpiricalMaxRows)
                             : std::max(64, cost_model.max_rows());
                     const int bucket_cap = std::min(r_cap, model_cap);
+                    const int b32 = (use_bucket_32 && bucket_cap >= 32) ? 32 : 31;
+                    const int legacy_buckets[] = {16, 24, b32, 48, 64, 96, 128, 192, 256};
+                    const int* bucket_ptr = use_emp_buckets
+                                                ? ConcaveStepCostModel::kEmpiricalBuckets.data()
+                                                : legacy_buckets;
+                    const size_t n_buckets = use_emp_buckets
+                                                 ? ConcaveStepCostModel::kNumEmpiricalBuckets
+                                                 : (sizeof(legacy_buckets) / sizeof(legacy_buckets[0]));
                     int cand_rs[ConcaveStepCostModel::kNumEmpiricalBuckets + 1] = {};
                     int n_cands = 0;
                     for (size_t bi = 0; bi < n_buckets; ++bi) {

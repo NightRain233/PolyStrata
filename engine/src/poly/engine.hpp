@@ -547,7 +547,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 65;
+constexpr uint32_t kPolyEngineAbiRev = 66;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1013,6 +1013,11 @@ public:
     /// Native multi-concurrency batched DFlash2 speculative decoding (Metal step_multi or CUDA step_batch).
     virtual bool batch_df2_active() const { return !next_ && !split_ && supports_batch_df2(); }
     virtual bool supports_batch_df2() const { return false; }
+    /// Optional per-model maximum active concurrency for batch DFlash2 window stepping (0 = no extra cap).
+    virtual int batch_df2_max_active_seqs() const { return 0; }
+    /// Stride (elements per slot) written by `draft_batch_df2()` into `out_drafts` / `out_probs`.
+    /// Qwen4 uses `DFlash2Drafter::kMaxDrafts` (7); block_size=16 models override to `DFlash2Drafter::kMaxBlockDrafts` (15).
+    virtual int batch_df2_draft_stride() const noexcept { return 7; }
     virtual int batch_df2_max_slots() const {
 #if defined(STRATA_GPU_METAL)
         return 65;
@@ -1061,7 +1066,14 @@ public:
     /// True when the active block drafter supports self-speculative 2nd-block extension (Wave 2A: B=8 -> B=15).
     virtual bool can_draft_extend() const { return false; }
     /// Default dcut minimum marginal slope (fraction of one_ per extra token) when STRATA_POLY_DCUT_MIN_SLOPE is unset.
-    double default_dcut_min_slope() const noexcept;
+    virtual double default_dcut_min_slope() const noexcept;
+    /// Default AngelSpec D-cut enablement under --leviathan when STRATA_POLY_LEVIATHAN_DCUT is unset.
+    /// Opt-in false by default; overridden only on verified hardware/quant tiers (e.g. sm120-96g-linux NVFP4).
+    virtual bool default_solo_leviathan_dcut() const noexcept { return false; }
+    /// True for architectures that opt into CUDA solo `d_tok_embd_` gathering inside `Engine::run()` / `try_eval_full_graph()`.
+    virtual bool use_cuda_solo_gpu_embed() const noexcept { return false; }
+    /// GGUF `general.architecture` string of the loaded model (empty if unavailable).
+    std::string model_arch() const;
     /// Hardware-tier auto DFlash2 cumulative confidence cutoff (same value used by `--dflash2-conf-cut auto`).
     float auto_dflash2_conf_cut() const noexcept;
     /// Effective DFlash2 cumulative confidence cutoff (0 = off, (0, 1] = threshold).
@@ -1673,6 +1685,22 @@ protected:
     /// through twice: begin_pass() is called before each.
     virtual void load_layer(int il) = 0;
     virtual void begin_pass() {}
+    /// Optional custom output/lm_head upload hook (e.g. persistent native NVFP4 arena).
+    /// Returns true if the architecture handled `output_` for this pass (`pass1 == false` reserve, `true` upload).
+    virtual bool load_output_custom(const TensorInfo* head, bool pass1) {
+        (void) head;
+        (void) pass1;
+        return false;
+    }
+    /// Optional custom linear projection hook invoked at the top of `Engine::lin()` / `Engine::lin_half()`
+    /// when `rows_per_x == 0` (e.g. persistent native NVFP4 `output_`). Returning true skips stock `lin_raw` + `scale`.
+    virtual bool try_lin_custom(const Dev& w, const float* x, float* y, int n) {
+        (void) w;
+        (void) x;
+        (void) y;
+        (void) n;
+        return false;
+    }
     /// Throws when the draft block is not one the architecture runs.
     virtual void check_draft_block() {}
     /// The weights of what guesses ahead, to VRAM.  The engine's own: the draft block's parts beside its layer.
@@ -2188,6 +2216,9 @@ protected:
     bool whole_chunk_end_ = false;   ///< last layer run of a split whole-pass chunk (blocks cross-layer fusion)
     bool step_wave_pass_ = false;    ///< contiguous single-pass step()/step_multi()/step_windows() calling moe_parallel_wave() without per-layer graph splits
 #if defined(STRATA_GPU_METAL)
+    int planar_q4k_n16_tensors_ = 0;
+    size_t planar_q4k_n16_bytes_ = 0;
+    double planar_q4k_n16_ms_ = 0.0;
     bool output_planar_q6_n8_ = false;
     bool output_planar_q6_n16_ = false;
     int saved_expert_swaps_ = -1;
@@ -2196,6 +2227,11 @@ protected:
     void maybe_repack_planar_moe_n16();
     void maybe_repack_planar_q6k(bool allow_head = true);
     virtual void maybe_repack_planar_q8_k8() {}
+    /// Opt-in per architecture: returns true if a dense Q4_K tensor `name` may be repacked to TileQ4K_N16 at load.
+    virtual bool allow_planar_q4k_n16_tensor(const std::string& name) const {
+        (void) name;
+        return false;
+    }
     /// Opt-in per architecture: run moe_shared() + moe_card() as concurrent ParallelScope waves inside whole_rec_.
     /// Returning false falls through to stock moe_shared() + moe_card().
     virtual bool moe_parallel_wave(Layer& L, int il, int n) {
@@ -2441,6 +2477,8 @@ protected:
                            const TensorInfo* t2, const std::string& name2, int64_t n_out2, int64_t n_in);
 #endif
     float global_scale(const TensorInfo& t) const;
+    float input_scale(const TensorInfo& t, bool& has_scale) const;
+    void record_uma_uploaded(const TensorInfo& t);
     const TensorInfo* tensor(int il, const char* name) const;
     const TensorInfo* tensor_in(const Shards& source, int il, const char* name) const;
     const Shards& home(const TensorInfo& t) const;
@@ -2591,6 +2629,21 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void embed_rows_single(const int32_t* tokens, int64_t pos, int n, float* dst_1s) const;
+    /// Optional CUDA/HIP prefill GPU embed_gather fast path (default false): when true, Engine::run() can
+    /// skip host embed_rows() + H2D memcpy + pre-chunk sync_st("eval") for n >= 256.
+    virtual bool can_gpu_embed_rows(const int32_t* tokens, int64_t pos, int n) const {
+        (void) tokens;
+        (void) pos;
+        (void) n;
+        return false;
+    }
+    virtual bool try_gpu_embed_rows(const int32_t* tokens, int64_t pos, int n, float* dst_dev) {
+        (void) tokens;
+        (void) pos;
+        (void) n;
+        (void) dst_dev;
+        return false;
+    }
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
@@ -2613,6 +2666,8 @@ protected:
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
     const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
                              bool& xq_is_half, int n, float eps = -1.0f);
+    /// True iff this model uses Q4_K dense projections eligible for Apple10 hoisted Q4_K FP16 input staging.
+    virtual bool norm_proj_in_q4k_eligible() const noexcept { return false; }
     /// Member wrapper over `strata::poly::rms_norm()` that invalidates `hip_xn_f16_rows_` whenever `y == xn_`.
     void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream,
                   int y_stride = 0) {
@@ -2624,7 +2679,8 @@ protected:
     /// Fused dense FFN: Metal decode uses 2-launch dense_gu_{swiglu,geglu}_q8 + down; Metal prefill uses
     /// lin_pair + {swiglu_clamp_half,geglu_half} into mqx_ + lin_half(down); safe fallback elsewhere.
     void dense_ffn_fused(const Dev& gate, const Dev& up, const Dev& down, const float* x, const void* xq,
-                         bool xq_is_half, float* y, int n, bool gelu = false, float clamp = 0.0f);
+                         bool xq_is_half, float* y, int n, bool gelu = false, float clamp = 0.0f,
+                         int q8_req_gsize = 0);
     /// Products of one x, nothing writing x between them: in the scope a prompt's lin() quantizes x once for the
     /// products of one type (SYCL: Mmq::quantize() writes the same halves each time, so the same bits).  Scopes nest.
     /// STRATA_SYCL_QUANTIZE_ONCE=0: each product quantizes x, as before.
@@ -2639,10 +2695,47 @@ protected:
         SameX(const SameX&) = delete;
         SameX& operator=(const SameX&) = delete;
     };
+    /// RAII guard for fused Norm->NVFP4 paths that skip writing FP32 `xn_`: if any downstream projection falls back
+    /// from nvfp4_prefill to a consumer reading `xn_`, `materialize_deferred_xn()` recovers `xn_ = rms_norm(r_, w, eps)`
+    /// lazily with zero hot-path overhead.
+    struct DeferredXnGuard {
+        Engine& e;
+        explicit DeferredXnGuard(Engine& en) noexcept : e(en) {}
+        void arm(const float* w, int rows, float eps) noexcept { e.set_deferred_xn(w, rows, eps); }
+        ~DeferredXnGuard() { e.clear_deferred_xn(); }
+        DeferredXnGuard(const DeferredXnGuard&) = delete;
+        DeferredXnGuard& operator=(const DeferredXnGuard&) = delete;
+    };
+    void set_deferred_xn(const float* w, int rows, float eps) noexcept {
+        deferred_xn_active_ = true;
+        deferred_xn_w_ = w;
+        deferred_xn_rows_ = rows;
+        deferred_xn_eps_ = eps;
+    }
+    void clear_deferred_xn() noexcept {
+        deferred_xn_active_ = false;
+        deferred_xn_w_ = nullptr;
+        deferred_xn_rows_ = 0;
+        deferred_xn_eps_ = 0.0f;
+    }
+    void materialize_deferred_xn(const float* x, int n) {
+        if (deferred_xn_active_ && x == xn_) {
+            const float* const w = deferred_xn_w_;
+            const float eps = deferred_xn_eps_;
+            const int rows = deferred_xn_rows_ > 0 ? deferred_xn_rows_ : n;
+            clear_deferred_xn();
+            rms_norm(r_, w, xn_, n_embd_, rows, eps, st_);
+        }
+    }
     static bool quantize_once();
+    virtual bool cuda_mmq_quantize_once() const noexcept { return false; }
+    virtual int cuda_mmq_min_rows(const Dev&) const noexcept { return 32; /* kStageRows */ }
 #if defined(STRATA_GPU_METAL)
     uint64_t held_x_epoch() noexcept;
     void invalidate_held_x_epoch() noexcept;
+#elif !defined(STRATA_GPU_SYCL)
+    uint64_t nvfp4_same_x_epoch() noexcept;
+    void invalidate_nvfp4_x_epoch() noexcept;
 #endif
     void drop_held_x(bool clear_prequant = true) noexcept {
         held_x_ = nullptr;
@@ -2654,10 +2747,21 @@ protected:
         a10_held_n_ = 0;
         if (held_x_epoch_) invalidate_held_x_epoch();
         if (clear_prequant) clear_dense_i8_prequant();
+#elif !defined(STRATA_GPU_SYCL)
+        (void) clear_prequant;
+        if (nvfp4_x_epoch_) invalidate_nvfp4_x_epoch();
 #else
         (void) clear_prequant;
 #endif
     }
+#if defined(STRATA_GPU_METAL)
+    void set_a10_held_x(const float* x, const void* xh, int64_t cols, int n) noexcept {
+        a10_held_x_ = x;
+        a10_held_xh_ = xh;
+        a10_held_cols_ = x ? cols : 0;
+        a10_held_n_ = x ? n : 0;
+    }
+#endif
     /// Target F16 row stride (halves) for cached `xn_` in `mqx_`: pads 2048 -> 2080 (+32 halves = +64 B) on
     /// gfx1151 to break 4 KiB power-of-2 pitch aliasing while leaving room for piggybacked small inputs (e.g. 512).
     int hip_xn_f16_target_stride(int n) const noexcept {
@@ -3912,6 +4016,7 @@ protected:
     size_t snap_stride_ = 0;     ///< elements per snapshot slot (equals rec_n_ for F32, 16-aligned for FP16/BF16)
     size_t snap_alloc_bytes_ = 0;///< total unified snapshot buffer bytes allocated in alloc()
     bool partial_window_on_ = false;  ///< --partial-window took this start's window above metal_auto_window()'s
+    bool window_was_auto_ = false;    ///< Options::window arrived as 0 (auto) before default resolution in load()
     int step_snap_slots_ = 0;    ///< max concurrent speculating sequences supported by step_snap_
     uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
     uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_
@@ -4111,7 +4216,8 @@ protected:
     bool eval_aborted_ = false;                                    ///< true when the latest eval()/run() returned early on abort
 
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
-    std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
+    std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' or dense mats' types
+    bool moe_tiles_ = false;     ///< true only when at least one MoE layer uses MMQ tiles (governs staging/lending)
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
     float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
@@ -4132,7 +4238,15 @@ protected:
     int ffn_xh_layer_ = -1;      ///< Layer index owning cached FP16 ffn_xh_
     int ffn_xh_rows_ = 0;        ///< Row count matching cached FP16 ffn_xh_
     bool ffn_xh_recorded_ = false;  ///< recording_ state when ffn_xh_ was produced (prevents cross-graph mismatch)
+#elif !defined(STRATA_GPU_SYCL)
+    uint64_t nvfp4_x_epoch_ = 0; ///< Unique while nvfp4_prefill caches the same activation inside a SameX scope.
 #endif
+    bool nvfp4_prefill_dirty_ = false; ///< True when prefill/multi-row work may have allocated nvfp4_prefill scratch.
+    bool flash128_v2_dirty_ = false;   ///< True when prefill/multi-row work may have allocated attn_flash128_v2 scratch.
+    bool deferred_xn_active_ = false;  ///< True while fused Norm->NVFP4 skipped writing FP32 `xn_` (r_ holds post-add)
+    const float* deferred_xn_w_ = nullptr;
+    int deferred_xn_rows_ = 0;
+    float deferred_xn_eps_ = 0.0f;
     void* ffn_xh_ = nullptr;          ///< cached FP16 xn_ passed from hc_ffn gr_a10 / gr_a10_b32 to FFN projections/MoE
     bool ffn_xq_skipped_ = false;     ///< true when hc_ffn skipped Q8_1 quantization (Metal or CUDA batched prefill)
     int ffn_xq_skipped_layer_ = -1;   ///< layer index owning ffn_xq_skipped_ across active_pack_ calls
@@ -4572,9 +4686,10 @@ protected:
     // launches.
     bool expert_tiles_ = false;
     bool metal_mul_at_ = false;   ///< collapse non-contiguous cached slots into one launch per class
+    size_t q8_bytes_ = 0;
+    size_t xq_bytes_ = 0;
 #if defined(STRATA_GPU_METAL)
     bool metal_zero_copy_res_ = false;
-    size_t q8_bytes_ = 0;
     void pool_drain();
 #endif
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
@@ -4925,6 +5040,46 @@ private:
     PagedKvReclaimHook paged_kv_reclaim_hook_;
     bool in_kv_reclaim_hook_ = false;
     bool owns_cuda_tier_defaults_ = false;
+#if defined(STRATA_GPU_METAL)
+    bool owns_metal_muse_glimmer_ = false;
+#endif
+    // Muse-Glimmer / dense-engine helpers defined in engine_muse_ops.cpp (keeps engine.cpp under LOC cap):
+    bool load_shape_muse_dense();
+    bool has_muse_dense_tiles() const;
+    void maybe_promote_muse_prompt_batch();
+    void release_muse_prefill_scratch(bool full_destroy) noexcept;
+    bool try_lin_pair_muse(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n,
+                           const void* xq, bool xq_is_half, const void* xh_in);
+    bool try_norm_proj_in_muse(float* r, const float* add, const float* w, float* xn, float eff_eps, int n,
+                               const void*& out_ptr, bool& xq_is_half);
+    bool try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev& down, const float* x, const void* xq,
+                                  bool xq_is_half, float* y, int n, bool gelu, float clamp, int q8_req_gsize);
+    bool try_lin_raw_muse_pre(const Dev& w, const float* x, float* y, int n, int rows_per_x);
+    bool try_lin_raw_muse_metal(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x,
+                                bool xq_is_half);
+    bool check_run_muse_skip_sync(const int32_t* tokens, int n) const;
+    bool try_run_muse_gpu_embed(const int32_t* tokens, int n, bool skipped_eval_sync);
+    bool muse_cuda_mmq_small_ok(const Dev& w, int n) const noexcept;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    bool cuda_full_graph_gpu_embed_ready() const noexcept;
+    void cuda_full_graph_emit_embed(const void* h_extra, void* d_extra, int extra_words, int at_words);
+#endif
+#if defined(STRATA_GPU_METAL)
+    struct MetalMuseLoadGuard {
+        Engine* self = nullptr;
+        bool is_root = false;
+        bool armed = false;
+        bool had_prev = false;
+        bool prev = false;
+        explicit MetalMuseLoadGuard(Engine* e) noexcept;
+        void arm_arch(const Shards& gg) noexcept;
+        void commit() noexcept;
+        ~MetalMuseLoadGuard();
+    };
+    bool try_upload_metal_planar_q4k_n16(const TensorInfo* t, const std::string& name, uint32_t type, int64_t n_in,
+                                         int64_t n_out, size_t bytes, const Dev& d, bool& drop_handled);
+    void resolve_metal_muse_kv_format();
+#endif
     size_t stage_kv_reclaimed_bytes_ = 0;
     std::vector<int> active_protect_seqs_;
     Engine& pipeline_root() noexcept { return root_ ? *root_ : *this; }

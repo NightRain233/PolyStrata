@@ -242,6 +242,24 @@ void zero_act_scale_tail(void* act, int64_t rows, int64_t cols, void* stream);
 /// For `gsize == 32` delegates to quantize_f32(); for `128`/`256` uses 1 warp per group with zero tail-row scale padding.
 void quantize_f32_grp(const float* x, int64_t rows, int64_t cols, int64_t ld, int gsize, void* act_out, void* stream);
 
+/// Fused SwiGLU (+ optional finite clamp matching swiglu_clamp_kernel) -> q8_planes activation quantizer
+/// (`gsize` in {32, 128, 256}), eliminating intermediate FP32 `h_` traffic and zero-padding scale tail rows.
+void swiglu_clamp_quantize_q8(const float* gate, const float* up, int64_t rows, int64_t cols,
+                              float clamp_limit, int gsize, void* act_out, void* stream);
+
+/// Fused post-RMSNorm + residual add + pre-RMSNorm -> q8_planes activation quantizer (`gsize` in {32, 128, 256},
+/// `n_embd <= 8192`, `n_embd % gsize == 0`). Writes `xn_opt` only when non-null; zero-pads scale tail rows.
+void post_add_pre_rms_norm_quantize_q8(const float* sub, const float* w_post, float post_eps,
+                                       float* r, const float* w_pre, float pre_eps,
+                                       float* xn_opt, void* act_out, int n_embd, int n, int gsize,
+                                       void* stream);
+
+/// Fused optional residual add + pre-RMSNorm -> q8_planes activation quantizer (`gsize` in {32, 128, 256},
+/// `n_embd <= 8192`, `n_embd % gsize == 0`). Writes `xn_opt` only when non-null; zero-pads scale tail rows.
+void add_rms_norm_quantize_q8(float* r, const float* add_opt, const float* w_pre, float pre_eps,
+                              float* xn_opt, void* act_out, int n_embd, int n, int gsize,
+                              void* stream);
+
 /// Quantizes FP16 (`bf16 == false`) or BF16 (`bf16 == true`) activation rows into per-32 INT8 planes.
 void quantize_h16(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 

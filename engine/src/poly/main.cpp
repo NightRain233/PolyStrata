@@ -105,6 +105,7 @@
 #include "strata/core/vision_shm.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/quantized.hpp"
 #endif
 
 #ifndef STRATA_VERSION
@@ -2177,7 +2178,7 @@ struct Session {
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
             const bool use_dcut = strata::poly::should_use_solo_dcut(
                 engine.guesses_at_once(), engine.is_dmtp_active(), use_leviathan, Guesses::dcut_enabled(),
-                strata::poly::leviathan_dcut_enabled());
+                strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
             static const bool chain_cascade_on =
                 strata::poly::env::env_flag_default("STRATA_POLY_CHAIN_CASCADE", true);
             static const float chain_thresh_env =
@@ -2214,6 +2215,15 @@ struct Session {
             } draw_ctx_guard;
             strata::poly::dflash2_draw_context().clear();
             guesses.set_default_min_slope(engine.default_dcut_min_slope());
+#if defined(STRATA_GPU_METAL)
+            guesses.set_flat_step1_prior(
+                !strata::poly::metal_detail::metal_force_m3_enabled() &&
+                strata::poly::metal_detail::metal_autotune_enabled() &&
+                strata::poly::metal_detail::metal_muse_glimmer_active() &&
+                strata::poly::metal_detail::is_apple10_ultra_96g_tier(strata::poly::metal_detail::hw_topo()));
+#else
+            guesses.set_flat_step1_prior(false);
+#endif
             guesses.reset_mtp_request();
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
@@ -3649,8 +3659,8 @@ struct Slot {
     bool incomplete_prefill = false; // true when yielded mid-prefill before completion
     std::unique_ptr<PolyGrammarState> grammar;
     std::unique_ptr<ThinkBudgetState> think_budget;
-    std::array<int32_t, strata::poly::DFlash2Drafter::kMaxDrafts> df2_draft{};
-    std::array<float, strata::poly::DFlash2Drafter::kMaxDrafts> df2_prob{};
+    std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBlockDrafts> df2_draft{};
+    std::array<float, strata::poly::DFlash2Drafter::kMaxBlockDrafts> df2_prob{};
     int df2_draft_n = 0;
     std::unique_ptr<strata::poly::ContextSuffixAutomaton> sam;
     int sam_streak = 0;
@@ -4731,7 +4741,15 @@ int serve(Session& ss) {
     if (const std::string gpu_pci = engine.gpu_pci_bus_ids(); !gpu_pci.empty()) {
         std::printf(" gpu_pci=%s", gpu_pci.c_str());
     }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    if (const std::string arch = engine.model_arch(); !arch.empty()) std::printf(" arch=%s", arch.c_str());
+    if (bco_cold_prefix_split_enabled()) std::printf(" bco_cold_prefix_split=1");
+#if defined(STRATA_GPU_METAL)
+    if (!strata::poly::metal_detail::metal_force_m3_enabled()) {
+        const auto md = strata::poly::metal_detail::metal_tier_defaults_now();
+        if (md.coalesce_warm_unread) std::printf(" coalesce_warm_unread_auto=1");
+        if (md.coalesce_shared_prefix) std::printf(" coalesce_shared_prefix_auto=1");
+    }
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (strata::poly::cuda_detail::active_cuda_tier_defaults().coalesce_warm_unread) {
         std::printf(" coalesce_warm_unread_auto=1");
@@ -4943,22 +4961,38 @@ int serve(Session& ss) {
         strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_FUSE_FIRST_STEP");
     const bool bco_fuse_first_step_en =
         (bco_fuse_first_step_env >= 0) ? (bco_fuse_first_step_env != 0) : batch_tier_d.bco_fuse_first_step;
+    static const int bco_prefix_restore_env =
+        strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_PREFIX_RESTORE");
+    const bool bco_prefix_restore_en =
+        (bco_prefix_restore_env >= 0)
+            ? (bco_prefix_restore_env != 0)
+            : (!strata::poly::metal_detail::metal_force_m3_enabled() && batch_tier_d.bco_prefix_restore);
+    const bool muse_a10_dense_budget =
+        !strata::poly::metal_detail::metal_force_m3_enabled() &&
+        strata::poly::metal_detail::metal_autotune_enabled() &&
+        strata::poly::metal_detail::metal_muse_glimmer_active() &&
+        strata::poly::metal_detail::is_apple10_verified_tier(strata::poly::metal_detail::hw_topo());
+    const bool muse_a10_ultra_solo_opt =
+        muse_a10_dense_budget &&
+        strata::poly::metal_detail::is_apple10_ultra_96g_tier(strata::poly::metal_detail::hw_topo());
 #else
     const bool adapt_budget_on = (adapt_env == 1);
     const auto wf_modes = strata::poly::resolve_batch_budget_waterfill_modes(waterfill_env, false, false);
     const bool adapt_nd_on = (adapt_nd_env == 1);
     static const bool bco_fuse_first_step_en =
         strata::poly::env::env_flag_default("STRATA_POLY_BCO_FUSE_FIRST_STEP", false, strata::poly::env::BoolParse::OneFirst);
+    const bool bco_prefix_restore_en = env_flag_truthy("STRATA_POLY_BCO_PREFIX_RESTORE");
+    constexpr bool muse_a10_dense_budget = false;
+    constexpr bool muse_a10_ultra_solo_opt = false;
 #endif
     const bool waterfill_budget_on = wf_modes.waterfill;
     const bool batch_lev_causal_wf_on = wf_modes.causal_leviathan;
     const bool bco_warm_resume_en = bco_warm_resume_enabled();
-    const bool bco_prefix_restore_en = env_flag_truthy("STRATA_POLY_BCO_PREFIX_RESTORE");
-    const int batch_cost_max_rows = std::min(
-        (engine.metal_step_r256_enabled() || engine.cuda_step_rmax_limit() > 64) ? 256 : 64,
-        std::max(1, engine.step_windows_max_rows()));
+    const int batch_cost_max_rows = std::min(256, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
-        engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64);
+        engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64,
+        muse_a10_dense_budget ? strata::poly::ConcaveStepCostModel::kPriorDenseRatio
+                              : strata::poly::ConcaveStepCostModel::kPriorConcaveRatio);
     batch_cost_model.set_empirical_mode(empirical_budget_on);
     strata::poly::MultiLaneDepthCalibrator batch_depth_cal;
     strata::poly::CausalUnaryBinCalibrator batch_unary_cal;
@@ -4989,11 +5023,13 @@ int serve(Session& ss) {
         int32_t prefetched_anchor = -1;
         int64_t prefetched_pos = -1;
         int64_t decode_steps = 0;
-        void reset(int s, int max_t, double min_slope) {
+        void reset(int s, int max_t, double min_slope, bool all_cached = false, bool flat_step1_prior = false) {
             slot = s;
             guesses = Guesses{};
             guesses.set_default_min_slope(min_slope);
+            guesses.set_flat_step1_prior(flat_step1_prior);
             policy = strata::spec::DraftPolicy{max_t};
+            if (all_cached) policy.set_all_cached(true);
             prefetched = false;
             prefetched_anchor = -1;
             prefetched_pos = -1;
@@ -5367,7 +5403,8 @@ int serve(Session& ss) {
                 flush_batch_decode_window(true);
                 if (solo_df2.slot != (int) b) {
                     flush_solo_df2_decode_window(true);
-                    solo_df2.reset((int) b, most, engine.default_dcut_min_slope());
+                    solo_df2.reset((int) b, most, engine.default_dcut_min_slope(),
+                                   muse_a10_ultra_solo_opt, muse_a10_ultra_solo_opt);
                 }
                 if (trace_step && !df2_dec_open) {
                     df2_dec_open = true;
@@ -5495,10 +5532,17 @@ int serve(Session& ss) {
                     if (engine.df2_needs_seed()) {
                         solo_df2.prefetched = false;
                         engine.clear_fused_draft();
-                        const Clock::time_point vt0 = trace_step ? Clock::now() : Clock::time_point{};
+                        const int64_t seed_swaps0 = muse_a10_ultra_solo_opt ? engine.stats().swapped_experts : 0;
+                        const Clock::time_point seed_t0 =
+                            (muse_a10_ultra_solo_opt || trace_step) ? Clock::now() : Clock::time_point{};
+                        const Clock::time_point vt0 = trace_step ? seed_t0 : Clock::time_point{};
                         if (on_card) engine.eval_picks(sl.grammar != nullptr);
                         else if (strata::poly::gpu_topk_enabled()) engine.eval_topk();
                         engine.eval(&sl.next, 1, true);
+                        if (muse_a10_ultra_solo_opt && !engine.took_record() &&
+                            engine.stats().swapped_experts == seed_swaps0) {
+                            solo_df2.guesses.seed_one_ms(solo_df2.policy, ms_since(seed_t0));
+                        }
                         const Clock::time_point ct0 = trace_step ? Clock::now() : Clock::time_point{};
                         if (trace_step) df2_verify_ms += std::chrono::duration<double, std::milli>(ct0 - vt0).count();
                         sl.held.push_back(sl.next);
@@ -5640,7 +5684,7 @@ int serve(Session& ss) {
                     const bool use_lev_draft = ss.leviathan && !on_card && sl.s.temperature > 0.f;
                     const bool use_dcut = strata::poly::should_use_solo_dcut(
                         /*guesses_at_once=*/true, engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
-                        strata::poly::leviathan_dcut_enabled());
+                        strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
                     const float df2_conf_cut =
                         (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
                                                                                : 0.f;
@@ -6432,11 +6476,11 @@ int serve(Session& ss) {
             // Prefer native 1-layer --batch-mtp when active (keeps R <= 8 single-pass dense & LM head);
             // fall back to multi-slot DFlash2 (R <= 16 ladder) when native MTP is absent/off.
             const int default_k = guessing ? 0 : ((c == 2) ? 3 : (c <= 5) ? 2 : 1);
+            const int df2_stride = engine.batch_df2_draft_stride();
             const int k_batch = strata::poly::compute_metal_batch_df2_k(
-                c, default_k, engine.step_multi_max_rows(), max_rows_budget, max_blk_k,
-                strata::poly::DFlash2Drafter::kMaxDrafts);
+                c, default_k, engine.step_multi_max_rows(), max_rows_budget, max_blk_k, df2_stride);
             if (k_batch >= 1) {
-                constexpr int kStride = strata::poly::DFlash2Drafter::kMaxDrafts;
+                const int kStride = df2_stride;
                 std::vector<int> multi_n_drafts(which.size(), 0);
                 std::vector<int32_t> multi_drafts(which.size() * (size_t) kStride, 0);
                 std::vector<int> d_seqs;
@@ -6742,12 +6786,13 @@ int serve(Session& ss) {
                             ++n_pre;
                         }
                     }
+                    const int df2_stride = engine.batch_df2_draft_stride();
                     if (n_pre > 0) {
                         std::array<int32_t,
-                                   strata::poly::DFlash2Drafter::kMaxBatchSlots * strata::poly::DFlash2Drafter::kMaxDrafts>
+                                   strata::poly::DFlash2Drafter::kMaxBatchSlots * strata::poly::DFlash2Drafter::kMaxBlockDrafts>
                             pre_d{};
                         std::array<float,
-                                   strata::poly::DFlash2Drafter::kMaxBatchSlots * strata::poly::DFlash2Drafter::kMaxDrafts>
+                                   strata::poly::DFlash2Drafter::kMaxBatchSlots * strata::poly::DFlash2Drafter::kMaxBlockDrafts>
                             pre_p{};
                         const Clock::time_point td0 = Clock::now();
                         double pre_ms = 0.0;
@@ -6759,10 +6804,8 @@ int serve(Session& ss) {
                             for (int j = 0; j < n_pre; ++j) {
                                 Slot& sl = slots[pre_b[(size_t) j]];
                                 for (int d = 0; d < draft_w; ++d) {
-                                    sl.df2_draft[(size_t) d] =
-                                        pre_d[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
-                                    sl.df2_prob[(size_t) d] =
-                                        pre_p[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                    sl.df2_draft[(size_t) d] = pre_d[(size_t) j * (size_t) df2_stride + (size_t) d];
+                                    sl.df2_prob[(size_t) d] = pre_p[(size_t) j * (size_t) df2_stride + (size_t) d];
                                 }
                                 sl.df2_draft_n = draft_w;
                             }
@@ -6772,7 +6815,7 @@ int serve(Session& ss) {
                     for (int i = 0; i < n_act; ++i) {
                         if (!slot_is_copy[(size_t) i]) continue;
                         Slot& sl = slots[which[(size_t) i]];
-                        const int take = std::min({draft_w, copy_k[(size_t) i], strata::poly::DFlash2Drafter::kMaxDrafts});
+                        const int take = std::min({draft_w, copy_k[(size_t) i], df2_stride});
                         if (take >= 4) {
                             for (int d = 0; d < take; ++d) {
                                 sl.df2_draft[(size_t) d] = copy_buf[(size_t) i][(size_t) d];
@@ -6829,7 +6872,8 @@ int serve(Session& ss) {
                 std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_pos0{};
                 std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_eff_w{};
                 std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_kept{};
-                std::array<std::array<float, strata::poly::DFlash2Drafter::kMaxDrafts>,
+                const int df2_stride = engine.batch_df2_draft_stride();
+                std::array<std::array<float, strata::poly::DFlash2Drafter::kMaxBlockDrafts>,
                            strata::poly::DFlash2Drafter::kMaxBatchSlots>
                     b_probs{};
                 std::vector<int32_t> b_toks((size_t) P * (size_t) (1 + W), 0);
@@ -6857,7 +6901,7 @@ int serve(Session& ss) {
                                 : 0;
                     }
                     if (!all_copy) {
-                        for (int d = 0; d < std::min(eff_w, strata::poly::DFlash2Drafter::kMaxDrafts); ++d) {
+                        for (int d = 0; d < std::min(eff_w, df2_stride); ++d) {
                             b_probs[(size_t) i][(size_t) d] = sl.df2_prob[(size_t) d];
                         }
                     }
@@ -7148,7 +7192,7 @@ int serve(Session& ss) {
                 for (int i = 0; i < n_act; ++i) {
                     if (slot_nonfinite[(size_t) i]) end_slot(which[(size_t) i], "nonfinite");
                     else if (!all_copy && !slot_is_copy[(size_t) i]) {
-                        const int ew = std::min(b_eff_w[(size_t) i], strata::poly::DFlash2Drafter::kMaxDrafts);
+                        const int ew = std::min(b_eff_w[(size_t) i], df2_stride);
                         const int r = vres[(size_t) i].acc;
                         const int obs = std::min(ew, r + 1);
                         for (int k = 0; k < obs; ++k) {
@@ -7212,10 +7256,10 @@ int serve(Session& ss) {
                     }
                     if (next_w > 0) {
                         std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
-                                                strata::poly::DFlash2Drafter::kMaxDrafts>
+                                                strata::poly::DFlash2Drafter::kMaxBlockDrafts>
                             post_d{};
                         std::array<float, strata::poly::DFlash2Drafter::kMaxBatchSlots *
-                                              strata::poly::DFlash2Drafter::kMaxDrafts>
+                                              strata::poly::DFlash2Drafter::kMaxBlockDrafts>
                             post_p{};
                         const Clock::time_point td1 = Clock::now();
                         if (engine.draft_batch_df2(post_seqs.data(), post_anc.data(), post_pos0.data(),
@@ -7227,10 +7271,8 @@ int serve(Session& ss) {
                             for (int j = 0; j < n_post; ++j) {
                                 Slot& sl = slots[post_b[(size_t) j]];
                                 for (int d = 0; d < next_w; ++d) {
-                                    sl.df2_draft[(size_t) d] =
-                                        post_d[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
-                                    sl.df2_prob[(size_t) d] =
-                                        post_p[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                    sl.df2_draft[(size_t) d] = post_d[(size_t) j * (size_t) df2_stride + (size_t) d];
+                                    sl.df2_prob[(size_t) d] = post_p[(size_t) j * (size_t) df2_stride + (size_t) d];
                                 }
                                 sl.df2_draft_n = next_w;
                             }
@@ -7270,9 +7312,12 @@ int serve(Session& ss) {
 #endif
         const size_t batch_df2_min_seqs = strata::poly::batch_df2_min_decode_seqs(
             prefill_seq, batch_df2_in_prefill, batch_df2_single_in_prefill);
-        const int bdf2_max_seqs = (engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled())
-                                      ? (engine.step_windows_max_rows() - 1)
-                                      : engine.step_windows_max_rows();
+        const int base_bdf2_max_seqs = (engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled())
+                                           ? (engine.step_windows_max_rows() - 1)
+                                           : engine.step_windows_max_rows();
+        const int model_bdf2_max = engine.batch_df2_max_active_seqs();
+        const int bdf2_max_seqs =
+            (model_bdf2_max > 0) ? std::min(base_bdf2_max_seqs, model_bdf2_max) : base_bdf2_max_seqs;
         const bool batch_df2 = (prefill_seq < 0 || batch_df2_in_prefill) &&
                                engine.steps_windows() && engine.supports_batch_df2() &&
                                seqs.size() >= batch_df2_min_seqs &&
@@ -7330,7 +7375,7 @@ int serve(Session& ss) {
                     empirical_warmup_pending = true;
                     batch_cost_last_n_act = n_act;
                 }
-                const int blk_cap = std::clamp(engine.draft_block_cap(), 2, strata::poly::DFlash2Drafter::kMaxRows);
+                const int blk_cap = std::clamp(engine.draft_block_cap(), 2, strata::poly::DFlash2Drafter::kMaxBlockRows);
                 const int max_d = blk_cap - 1;
                 batch_max_d = max_d;
                 const int r_cap = strata::poly::metal_step_r256_effective_r_cap(
@@ -7451,7 +7496,8 @@ int serve(Session& ss) {
                     if (!draft_seqs.empty()) {
                         const size_t n_elig = draft_seqs.size();
                         const bool r64_trim = !can_try_tree16 &&
-                                              (engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled());
+                                              (engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled() ||
+                                               engine.step_windows_max_rows() > 31);
                         bool r64_did_trim = false;
                         const int free_slots = r_cap - (int) n_act;
                         if (r64_trim && free_slots <= 0) {
@@ -7861,7 +7907,8 @@ int serve(Session& ss) {
                         /*snap_shapes=*/(n_act >= 2 && !Guesses::dcut_force_max()),
                         /*waterfill_buckets=*/waterfill_budget_on,
                         /*probe_force_max=*/probe_is_upward,
-                        /*clamp_draft_spike=*/batch_lev_causal_wf_on);
+                        /*clamp_draft_spike=*/batch_lev_causal_wf_on,
+                        /*use_bucket_32=*/muse_a10_dense_budget);
                     if (!step_is_alt_probe) {
                         batch_last_chosen_r = plan.total_rows;
                         empirical_need_eval_after_probe = false;
@@ -8876,12 +8923,8 @@ int serve(Session& ss) {
         const int tot = engine.total_experts();
         return tot == 0 || engine.cached_experts() >= tot;
     };
-    // For pure dense models (total_experts == 0) under --batch, kPiece > 1 saves no expert
-    // streaming and only delays BYIELD preemption checks. Cap solo --batch dense pieces to <= 512
-    // tokens (matching server.py's YIELD_MIN_REMAINING_TOKENS = 512) so cached or short waiters
-    // preempt promptly, while leaving --batch 0 and all MoE models (including Metal all-cached
-    // --moe-agg and partial-cache layer-major streaming) untouched.
-    constexpr int64_t kBatchDenseSoloPieceMax = 512;
+    // For pure dense models (total_experts == 0) under --batch, only clamp pieces to <= 512 tokens
+    // when another sequence is actually writing or waiting (see batch_dense_solo_piece_max()).
     const auto active_decode_slots = [&]() -> int {
         int n = 0;
         for (const Slot& sl : slots)
@@ -8916,13 +8959,30 @@ int serve(Session& ss) {
                                   ? ss.prefill_slice.partial_writing_tokens(engine.max_rows(), engine.max_read(), kPiece)
                                   : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached,
                                                                 is_prefill_burst(), ctx_pos));
-        if (!preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0) {
-            pmax = std::min<int64_t>(engine.max_rows(), kBatchDenseSoloPieceMax);
-        }
         if (bg_slice) {
             const int64_t bg_cap = ss.prefill_slice.bg_chunk_tokens(engine.max_rows());
             if (bg_cap > 0) pmax = (pmax > 0) ? std::min(pmax, bg_cap) : bg_cap;
         }
+#if defined(STRATA_GPU_METAL)
+        if (!bg_slice && !preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0 &&
+            strata::poly::metal_detail::metal_fp16_slice_gemm_enabled()) {
+            pmax = std::min<int64_t>(engine.max_rows(), int64_t(4096));
+        } else if (!bg_slice) {
+            const int queued_waiters = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
+            pmax = strata::poly::batch_dense_solo_piece_max(
+                pmax, preempt_writing, piece_was_no_preempt, is_dense,
+                slots.empty() ? 1 : engine.sequences(), engine.max_rows(),
+                active_decode_slots(), queued_waiters, strata::poly::dense_solo_full_piece_enabled());
+        }
+#else
+        if (!bg_slice) {
+            const int queued_waiters = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
+            pmax = strata::poly::batch_dense_solo_piece_max(
+                pmax, preempt_writing, piece_was_no_preempt, is_dense,
+                slots.empty() ? 1 : engine.sequences(), engine.max_rows(),
+                active_decode_slots(), queued_waiters, strata::poly::dense_solo_full_piece_enabled());
+        }
+#endif
         ss.piece_max_tokens = pmax;
     };
     // The BSTOPs waiting: one for an active slot stops it.  One for the slot being admitted stays queued, and is
@@ -8984,8 +9044,9 @@ int serve(Session& ss) {
         const bool cached = all_cached_now();
         int to = -1;
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
-        const int64_t piece_lim = ss.piece_max_tokens > 0 ? ss.piece_max_tokens : (int64_t) engine.max_rows();
-        const int64_t yield_min = ss.prefill_slice.byield_min_remaining(piece_lim, cached);
+        const int64_t yield_min = strata::poly::batch_byield_min_remaining(
+            ss.prefill_slice, ss.piece_max_tokens, (int64_t) engine.max_rows(),
+            engine.total_experts() == 0, !slots.empty(), cached);
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
             at < ids_n - 1 && ids_n - at >= yield_min) {
             const double yield_piece_ms = ms_since(piece_t0);
@@ -10351,7 +10412,7 @@ int serve(Session& ss) {
                                                        suffix_n, fork_pos});
                                     fork_dsts.push_back(dst_seq);
                                     fork_slots.push_back(c.slot);
-                                } else if (!shared_only) {
+                                } else if (!shared_only && strata::poly::bco_allow_cold_fallback(fork_pos, lcp)) {
                                     const int64_t full_n = (int64_t) c.ids.size() - 1;
                                     if (full_n < 1 || co_rows + full_n > co_row_budget) return;
                                     const int dst_seq = alloc_bco_seq(c);

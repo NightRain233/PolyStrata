@@ -1705,3 +1705,128 @@ kernel void vk_ls_res(device float* x [[buffer(0)]], device const float* y [[buf
     }
     for (int i = tid; i < a.D; i += nt) x[base + i] += (y[base + i] + bias[i]) * ls[i];
 }
+
+// ---- Meta Muse Glimmer 1.5 / 1.0 tower (muse-glimmer / muse-glimmer-1.5) ----
+struct MusePosArgs { int G, pw, ph, swap_pos_wh, D; };
+// x[t] += the square position table (G x G) resized bilinearly (half-pixel centres) to (pos_w, pos_h),
+// where pos_w = swap_pos_wh ? ph : pw, pos_h = swap_pos_wh ? pw : ph.  Patches in raster order.
+kernel void vk_muse_pos(device float* x [[buffer(0)]], device const float* pos [[buffer(1)]],
+                        constant MusePosArgs& a [[buffer(15)]], uint grp [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort nt [[threads_per_threadgroup]]) {
+    const int t = int(grp), G = a.G, D = a.D;
+    const int pos_w = a.swap_pos_wh ? a.ph : a.pw;
+    const int pos_h = a.swap_pos_wh ? a.pw : a.ph;
+    device float* xr = x + ulong(t) * ulong(D);
+    if (pos_w == G && pos_h == G) {
+        for (int i = tid; i < D; i += nt) xr[i] += pos[ulong(t) * ulong(D) + i];
+        return;
+    }
+    const int i0 = t % pos_w, i1 = t / pos_w;
+    const float sf0 = float(pos_w) / float(G), sf1 = float(pos_h) / float(G);
+    const float y = (float(i1) + 0.5f) / sf1 - 0.5f, xx = (float(i0) + 0.5f) / sf0 - 0.5f;
+    int y0 = int(floor(y)), x0 = int(floor(xx)), y1 = y0 + 1, x1 = x0 + 1;
+    y0 = max(0, min(y0, G - 1)); y1 = max(0, min(y1, G - 1));
+    x0 = max(0, min(x0, G - 1)); x1 = max(0, min(x1, G - 1));
+    const float dy = fmax(0.0f, fmin(y - float(y0), 1.0f)), dx = fmax(0.0f, fmin(xx - float(x0), 1.0f));
+    device const float* pa = pos + (ulong(y0) * G + x0) * D;
+    device const float* pb = pos + (ulong(y0) * G + x1) * D;
+    device const float* pc = pos + (ulong(y1) * G + x0) * D;
+    device const float* pd = pos + (ulong(y1) * G + x1) * D;
+    for (int i = tid; i < D; i += nt)
+        xr[i] += pa[i] * (1.0f - dx) * (1.0f - dy) + pb[i] * dx * (1.0f - dy) + pc[i] * (1.0f - dx) * dy + pd[i] * dx * dy;
+}
+
+struct MuseGatherArgs { int D; };
+// dst[row] = src[perm[row]], for sp_perm / inv_perm row permutation of [N][D] float32.
+kernel void vk_muse_gather_rows(device const float* src [[buffer(0)]], device const int* perm [[buffer(1)]],
+                                device float* dst [[buffer(2)]], constant MuseGatherArgs& a [[buffer(15)]],
+                                uint row [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                ushort nt [[threads_per_threadgroup]]) {
+    const int D = a.D, srow = perm[row];
+    device const float* sr = src + ulong(srow) * ulong(D);
+    device float* dr = dst + ulong(row) * ulong(D);
+    if ((D & 3) == 0) {
+        const int D4 = D >> 2;
+        device const float4* s4 = (device const float4*) sr;
+        device float4* d4 = (device float4*) dr;
+        for (int i = tid; i < D4; i += nt) d4[i] = s4[i];
+        return;
+    }
+    for (int i = tid; i < D; i += nt) dr[i] = sr[i];
+}
+
+struct MuseQkvArgs { int row0, heads, hd; float theta_scale, qscale; };
+// Joined q, k, v product + bias -> F16 [N][D] each with 2D NORM RoPE using per-token 1-indexed (pos_w[t], pos_h[t]), q scaled by qscale.
+kernel void vk_muse_qkv(device const float* y [[buffer(0)]], device const float* bias [[buffer(1)]],
+                        device const int* pos_w [[buffer(2)]], device const int* pos_h [[buffer(3)]],
+                        device ushort* q [[buffer(4)]], device ushort* k [[buffer(5)]], device ushort* v [[buffer(6)]],
+                        constant MuseQkvArgs& a [[buffer(15)]], uint gr [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort nt [[threads_per_threadgroup]]) {
+    const int t = a.row0 + int(gr), D = a.heads * a.hd, half_ = a.hd / 2, pairs = half_ / 2;
+    const int px = pos_w[t], py = pos_h[t];
+    threadgroup float sc_c0[64], sc_s0[64], sc_c1[64], sc_s1[64];
+    for (int p = tid; p < pairs; p += nt) {
+        const float f = precise::pow(a.theta_scale, float(p));
+        float c0, c1;
+        sc_s0[p] = precise::sincos(float(px) * f, c0);
+        sc_c0[p] = c0;
+        sc_s1[p] = precise::sincos(float(py) * f, c1);
+        sc_c1[p] = c1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float* yr = y + ulong(gr) * 3ul * ulong(D);
+    const ulong out = ulong(t) * ulong(D);
+    for (int i = tid; i < D; i += nt) {
+        const int j = i % a.hd, part = j / half_, jj = j % half_, pair = jj >> 1, e0 = i - (jj & 1);
+        const float c = part ? sc_c1[pair] : sc_c0[pair];
+        const float s = part ? sc_s1[pair] : sc_s0[pair];
+        const float q0 = yr[e0] + bias[e0], q1 = yr[e0 + 1] + bias[e0 + 1];
+        const float k0 = yr[D + e0] + bias[D + e0], k1 = yr[D + e0 + 1] + bias[D + e0 + 1];
+        const float qv = (jj & 1) ? q0 * s + q1 * c : q0 * c - q1 * s;
+        const float kv = (jj & 1) ? k0 * s + k1 * c : k0 * c - k1 * s;
+        q[out + i] = f_to_f16bits(qv * a.qscale);
+        k[out + i] = f_to_f16bits(kv);
+        v[out + i] = f_to_f16bits(yr[2 * D + i] + bias[2 * D + i]);
+    }
+}
+
+struct MuseShuffleArgs { int pw, K, D, r0, kind; };
+// Channel-outer, spatial-inner K x K pixel shuffle for chunk rows [r0, r0 + rn), cast directly into `kind`.
+kernel void vk_muse_pixel_shuffle(device const float* x [[buffer(0)]], device void* out [[buffer(1)]],
+                                  constant MuseShuffleArgs& a [[buffer(15)]], uint gr [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]], ushort nt [[threads_per_threadgroup]]) {
+    const int ox = a.pw / a.K, m = a.r0 + int(gr), oy_i = m / ox, ox_i = m % ox;
+    const int K2 = a.K * a.K, Kin = a.D * K2;
+    const ulong dstbase = ulong(gr) * ulong(Kin);
+    for (int e = int(tid); e < Kin; e += int(nt)) {
+        const int c = e / K2, s = e % K2, ry = s / a.K, rx = s % a.K;
+        const int p = (oy_i * a.K + ry) * a.pw + (ox_i * a.K + rx);
+        store_kind(out, dstbase + ulong(e), x[ulong(p) * ulong(a.D) + ulong(c)], a.kind);
+    }
+}
+
+// out = gelu_erf(y) into `kind` (bias-less erf GELU for Muse Glimmer's mm.0 and mm.1).  One group a row of D.
+kernel void vk_gelu_erf_cast(device const float* y [[buffer(0)]], device void* out [[buffer(1)]],
+                             constant EltArgs& a [[buffer(15)]], uint row [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]], ushort nt [[threads_per_threadgroup]]) {
+    const ulong base = ulong(row) * ulong(a.D);
+    if ((a.D & 3) == 0) {
+        const int D4 = a.D >> 2;
+        device const float4* y4 = (device const float4*) (y + base);
+        const ulong base4 = base >> 2;
+        for (int i = tid; i < D4; i += nt) {
+            const float4 x = y4[i];
+            const float4 g = float4(
+                0.5f * x.x * (1.0f + erf_as(x.x * 0.70710678118654752f)),
+                0.5f * x.y * (1.0f + erf_as(x.y * 0.70710678118654752f)),
+                0.5f * x.z * (1.0f + erf_as(x.z * 0.70710678118654752f)),
+                0.5f * x.w * (1.0f + erf_as(x.w * 0.70710678118654752f)));
+            store_kind4(out, base4 + i, g, a.kind);
+        }
+        return;
+    }
+    for (int i = tid; i < a.D; i += nt) {
+        const float x = y[base + i];
+        store_kind(out, base + i, 0.5f * x * (1.0f + erf_as(x * 0.70710678118654752f)), a.kind);
+    }
+}

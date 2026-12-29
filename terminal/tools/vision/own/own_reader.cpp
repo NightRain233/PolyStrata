@@ -179,7 +179,7 @@ int own_reader_run(const OwnReaderOptions& o) {
     std::unique_ptr<VitGpu> gpu;
     if (o.gpu) {
         std::string why;
-        const int max_hd = geo.pixtral() ? kVitGpuPixtralMaxHeadDim : kVitGpuMaxHeadDim;
+        const int max_hd = (geo.pixtral() || geo.muse_glimmer()) ? kVitGpuPixtralMaxHeadDim : kVitGpuMaxHeadDim;
         if (geo.head_dim > max_hd)
             return fail("this picture reader file has attention heads of size " + std::to_string(geo.head_dim) + "; the GPU picture reader handles up to " +
                             std::to_string(max_hd) + " (the CPU picture reader reads it)", 1);
