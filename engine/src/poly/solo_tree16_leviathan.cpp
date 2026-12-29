@@ -1,0 +1,557 @@
+// src/poly/solo_tree16_leviathan.cpp - Lossless C=1 Solo Multi-Branch Residual Tree16-Leviathan (TVD == 0).
+#include "solo_tree16_leviathan.hpp"
+#include "poly_env.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SOLO_TREE16_STANDALONE)
+#include "qwen4.hpp"
+#endif
+
+namespace strata::poly {
+
+namespace {
+
+constexpr int kDf2TopK = 16;
+constexpr int kMaxSelectorRank = 1024;
+
+inline bool is_ascii_space(unsigned char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+inline float bf16_to_f32(uint16_t u) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t frac = h & 0x03FFu;
+    if (exp == 0u) {
+        if (frac == 0u) {
+            float f = 0.0f;
+            std::memcpy(&f, &sign, sizeof(f));
+            return f;
+        }
+        const float v = static_cast<float>(frac) * (1.0f / 16777216.0f);
+        return sign ? -v : v;
+    }
+    const uint32_t bits = (exp == 31u) ? (sign | 0x7F800000u | (frac << 13))
+                                       : (sign | ((exp + 112u) << 23) | (frac << 13));
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+/// Deterministic Philox-4x32-10 53-bit uniform double in [0, 1) with stream tag "TR16".
+inline double philox_uniform_f64(uint64_t seed, uint64_t counter, uint32_t step) noexcept {
+    uint32_t c0 = static_cast<uint32_t>(counter & 0xFFFFFFFFULL);
+    uint32_t c1 = static_cast<uint32_t>(counter >> 32);
+    uint32_t c2 = 0x54523136u;  // "TR16" domain separation tag
+    uint32_t c3 = step;
+    uint32_t k0 = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = static_cast<uint64_t>(c0) * 0xD2511F53ULL;
+        const uint64_t p1 = static_cast<uint64_t>(c2) * 0xCD9E8D57ULL;
+        const uint32_t lo0 = static_cast<uint32_t>(p0);
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+        const uint32_t lo1 = static_cast<uint32_t>(p1);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const uint64_t bits64 = (static_cast<uint64_t>(c0) << 32) | static_cast<uint64_t>(c1);
+    return static_cast<double>(bits64 >> 11) * (1.0 / 9007199254740992.0);
+}
+
+}  // namespace
+
+SoloTree16Mode parse_metal_tree_verify_env(const char* raw) noexcept {
+    if (!raw) return SoloTree16Mode::kOff;
+    while (*raw && is_ascii_space(static_cast<unsigned char>(*raw))) ++raw;
+    const char* end = raw;
+    while (*end) ++end;
+    while (end > raw && is_ascii_space(static_cast<unsigned char>(end[-1]))) --end;
+    const size_t len = static_cast<size_t>(end - raw);
+    if (len == 0 || len >= 16) return SoloTree16Mode::kOff;
+
+    char buf[16];
+    for (size_t i = 0; i < len; ++i) {
+        const char c = raw[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    buf[len] = '\0';
+
+    if (std::strcmp(buf, "1") == 0 || std::strcmp(buf, "on") == 0 || std::strcmp(buf, "true") == 0) {
+        return SoloTree16Mode::kGreedyOnly;
+    }
+    if (std::strcmp(buf, "2") == 0 || std::strcmp(buf, "residual") == 0 || std::strcmp(buf, "leviathan") == 0) {
+        return SoloTree16Mode::kResidual;
+    }
+    return SoloTree16Mode::kOff;
+}
+
+bool metal_tree_verify_residual_env_enabled() noexcept {
+    return parse_metal_tree_verify_env(strata::poly::env::env_str("STRATA_METAL_TREE_VERIFY")) ==
+           SoloTree16Mode::kResidual;
+}
+
+int resolve_solo_tree16_max_nodes(SoloTree16Mode mode, const char* max_n_raw) noexcept {
+    (void) mode;
+    if (max_n_raw && *max_n_raw) {
+        const int raw_n = std::atoi(max_n_raw);
+        return (raw_n >= 14) ? 16 : ((raw_n >= 10) ? 12 : 8);
+    }
+    return 8;
+}
+
+int solo_tree16_width_cap_for_depth(int dep, int max_width) noexcept {
+    const int w = std::clamp(max_width, 2, 4);
+    if (dep <= 1) return w;
+    return std::min(w, 2);
+}
+
+void score_df2_bilinear_row(const DFlash2Drafter::SoloDf2SelectorView& view, int32_t prev_tok, int depth_row,
+                            float out_scores[16]) noexcept {
+    for (int j = 0; j < kDf2TopK; ++j) out_scores[j] = -std::numeric_limits<float>::infinity();
+    if (!view.valid() || depth_row < 0 || depth_row >= view.ndraft) return;
+    if (prev_tok < 0 || static_cast<int64_t>(prev_tok) >= view.vocab_size) return;
+    if (view.rank <= 0 || view.rank > kMaxSelectorRank || (view.rank & 31) != 0) return;
+
+    const int rank = view.rank;
+    const float* hrow = view.hsel + static_cast<size_t>(depth_row) * static_cast<size_t>(rank);
+    float vp[kMaxSelectorRank];
+
+    if (view.cb_q4) {
+        const int n_blks = rank >> 5;
+        const size_t row_bytes = static_cast<size_t>(n_blks) * 18u;
+        const uint8_t* pr = static_cast<const uint8_t*>(view.pred_cb) + static_cast<size_t>(prev_tok) * row_bytes;
+        for (int b = 0; b < n_blks; ++b) {
+            const uint8_t* blk = pr + static_cast<size_t>(b) * 18u;
+            const uint16_t d16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+            const float d = f16_to_f32(d16);
+            const int base = b << 5;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t byte = blk[2 + j];
+                const float lo = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * d;
+                const float hi = static_cast<float>(static_cast<int>(byte >> 4) - 8) * d;
+                vp[base + j] = lo * hrow[base + j];
+                vp[base + 16 + j] = hi * hrow[base + 16 + j];
+            }
+        }
+    } else {
+        const uint16_t* pr = static_cast<const uint16_t*>(view.pred_cb) +
+                             static_cast<size_t>(prev_tok) * static_cast<size_t>(rank);
+        for (int k = 0; k < rank; ++k) {
+            vp[k] = bf16_to_f32(pr[k]) * hrow[k];
+        }
+    }
+
+    const int32_t* toptok = view.toptok + static_cast<size_t>(depth_row) * kDf2TopK;
+    const float* topval = view.topval + static_cast<size_t>(depth_row) * kDf2TopK;
+
+    if (view.cb_q4) {
+        const int n_blks = rank >> 5;
+        const size_t row_bytes = static_cast<size_t>(n_blks) * 18u;
+        const uint8_t* succ_base = static_cast<const uint8_t*>(view.succ_cb);
+        for (int j = 0; j < kDf2TopK; ++j) {
+            const int32_t tok = toptok[j];
+            if (tok < 0 || static_cast<int64_t>(tok) >= view.vocab_size) {
+                out_scores[j] = -std::numeric_limits<float>::infinity();
+                continue;
+            }
+            const uint8_t* sr = succ_base + static_cast<size_t>(tok) * row_bytes;
+            float acc = 0.0f;
+            for (int b = 0; b < n_blks; ++b) {
+                const uint8_t* blk = sr + static_cast<size_t>(b) * 18u;
+                const uint16_t d16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+                const float d = f16_to_f32(d16);
+                const int base = b << 5;
+                for (int e = 0; e < 16; ++e) {
+                    const uint8_t byte = blk[2 + e];
+                    const float lo = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * d;
+                    const float hi = static_cast<float>(static_cast<int>(byte >> 4) - 8) * d;
+                    acc = std::fma(lo, vp[base + e], acc);
+                    acc = std::fma(hi, vp[base + 16 + e], acc);
+                }
+            }
+            float val = topval[j] * view.out_mult + acc;
+            if (view.softcap > 0.0f) val = view.softcap * std::tanh(val / view.softcap);
+            out_scores[j] = val;
+        }
+    } else {
+        const uint16_t* succ_base = static_cast<const uint16_t*>(view.succ_cb);
+        for (int j = 0; j < kDf2TopK; ++j) {
+            const int32_t tok = toptok[j];
+            if (tok < 0 || static_cast<int64_t>(tok) >= view.vocab_size) {
+                out_scores[j] = -std::numeric_limits<float>::infinity();
+                continue;
+            }
+            const uint16_t* sr = succ_base + static_cast<size_t>(tok) * static_cast<size_t>(rank);
+            float acc = 0.0f;
+            for (int k = 0; k < rank; ++k) {
+                acc = std::fma(bf16_to_f32(sr[k]), vp[k], acc);
+            }
+            float val = topval[j] * view.out_mult + acc;
+            if (view.softcap > 0.0f) val = view.softcap * std::tanh(val / view.softcap);
+            out_scores[j] = val;
+        }
+    }
+}
+
+void rebuild_solo_tree16_dfs_preserve_order(int n_nodes, const int8_t* raw_par, const uint8_t raw_ch[16][16],
+                                            const uint8_t* raw_nch, const int32_t* raw_tok, const float* raw_prob,
+                                            const SoloTree16Proposal* raw_prop,
+                                            SoloResidualTree16Result& out) noexcept {
+    out = SoloResidualTree16Result{};
+    if (!raw_par || !raw_nch || !raw_tok || !raw_prob || !raw_prop || n_nodes < 1) return;
+    if (n_nodes > PolyTreeSpec16::kMaxN) n_nodes = PolyTreeSpec16::kMaxN;
+
+    int stk[16] = {};
+    int dfs_to_raw[16] = {};
+    int raw_to_dfs[16] = {};
+    int valid_nch[16] = {};
+    bool visited[16] = {};
+    for (int i = 0; i < 16; ++i) raw_to_dfs[i] = -1;
+
+    int top = 0;
+    int n_dfs = 0;
+    stk[top++] = 0;
+    visited[0] = true;
+    while (top > 0) {
+        const int r = stk[--top];
+        raw_to_dfs[r] = n_dfs;
+        dfs_to_raw[n_dfs] = r;
+        ++n_dfs;
+        const int nc = std::min<int>(raw_nch[r], 16);
+        // Push children in reverse chronological draw order so DFS visits them in exact draw order:
+        // raw_ch[r][0], raw_ch[r][1], ..., raw_ch[r][nc - 1]. NEVER sort by probability!
+        for (int i = nc - 1; i >= 0; --i) {
+            const int c = static_cast<int>(raw_ch[r][i]);
+            if (c > 0 && c < n_nodes && !visited[c] && static_cast<int>(raw_par[c]) == r) {
+                visited[c] = true;
+                ++valid_nch[r];
+                stk[top++] = c;
+            }
+        }
+    }
+
+    PolyTreeSpec16& ts = out.tree;
+    ts.n = static_cast<uint8_t>(n_dfs);
+    for (int i = 0; i < 5; ++i) ts._pad[i] = 0;
+    for (int i = 0; i < 8; ++i) ts._tail_pad[i] = 0;
+
+    int next_bslot = 0;
+    int is_lin = 1;
+    for (int b = 0; b < 16; ++b) {
+        if (b >= n_dfs) {
+            ts.parent[b] = static_cast<int8_t>(-1);
+            ts.depth[b] = 0u;
+            ts.branch_slot[b] = static_cast<int8_t>(-1);
+            ts.mask[b] = 0u;
+            for (int d = 0; d < 16; ++d) ts.anc[b][d] = 0u;
+            for (int k = 0; k < 3; ++k) ts.gdn_anc[b][k] = static_cast<int8_t>(-1);
+            for (int k = 0; k < 3; ++k) ts.ple_anc[b][k] = static_cast<int8_t>(-1);
+            out.tokens[b] = 0;
+            out.probs[b] = 0.0f;
+            out.prop[b] = SoloTree16Proposal{};
+            continue;
+        }
+        const int r = dfs_to_raw[b];
+        out.tokens[b] = raw_tok[r];
+        out.probs[b] = (b == 0) ? 1.0f : raw_prob[r];
+        out.prop[b] = (b == 0) ? SoloTree16Proposal{} : raw_prop[r];
+
+        const int8_t par = (b == 0) ? static_cast<int8_t>(-1) : static_cast<int8_t>(raw_to_dfs[static_cast<int>(raw_par[r])]);
+        const int dep = (b == 0) ? 0 : (static_cast<int>(ts.depth[static_cast<int>(par)]) + 1);
+        ts.parent[b] = par;
+        ts.depth[b] = static_cast<uint8_t>(dep);
+        if (b > 0 && static_cast<int>(par) != b - 1) is_lin = 0;
+        ts.branch_slot[b] = (valid_nch[r] >= 2) ? static_cast<int8_t>(next_bslot++) : static_cast<int8_t>(-1);
+        if (b == 0) {
+            ts.mask[0] = 1u;
+            ts.anc[0][0] = 0u;
+            for (int d = 1; d < 16; ++d) ts.anc[0][d] = 0u;
+        } else {
+            ts.mask[b] = static_cast<uint16_t>(ts.mask[static_cast<int>(par)] | (1u << b));
+            for (int d = 0; d < dep; ++d) ts.anc[b][d] = ts.anc[static_cast<int>(par)][d];
+            ts.anc[b][dep] = static_cast<uint8_t>(b);
+            for (int d = dep + 1; d < 16; ++d) ts.anc[b][d] = 0u;
+        }
+        ts.gdn_anc[b][0] = (dep >= 3) ? static_cast<int8_t>(ts.anc[b][dep - 3]) : static_cast<int8_t>(dep - 3);
+        ts.gdn_anc[b][1] = (dep >= 2) ? static_cast<int8_t>(ts.anc[b][dep - 2]) : static_cast<int8_t>(dep - 2);
+        ts.gdn_anc[b][2] = (dep >= 1) ? static_cast<int8_t>(ts.anc[b][dep - 1]) : static_cast<int8_t>(dep - 1);
+        ts.ple_anc[b][0] = (dep >= 9) ? static_cast<int8_t>(ts.anc[b][dep - 9]) : static_cast<int8_t>(dep - 9);
+        ts.ple_anc[b][1] = (dep >= 6) ? static_cast<int8_t>(ts.anc[b][dep - 6]) : static_cast<int8_t>(dep - 6);
+        ts.ple_anc[b][2] = (dep >= 3) ? static_cast<int8_t>(ts.anc[b][dep - 3]) : static_cast<int8_t>(dep - 3);
+    }
+    ts.is_linear = static_cast<uint8_t>(is_lin);
+    ts.max_branch_slot = static_cast<uint8_t>(next_bslot);
+    out.valid = (n_dfs >= 2);
+}
+
+bool build_solo_residual_tree16(const DFlash2Drafter::SoloDf2SelectorView& view, int32_t anchor, int max_nodes,
+                                int max_width, float depth_decay, float draw_temp, uint64_t seed, uint64_t counter,
+                                SoloResidualTree16Result& out) noexcept {
+    out = SoloResidualTree16Result{};
+    if (!view.valid() || view.ndraft < 1) return false;
+    if (anchor < 0 || static_cast<int64_t>(anchor) >= view.vocab_size) return false;
+
+    const int target_nodes = std::clamp(max_nodes, 2, PolyTreeSpec16::kMaxN);
+    const int eff_width = std::clamp(max_width, 2, 4);
+    const double eff_decay = static_cast<double>(std::clamp(depth_decay, 0.50f, 1.0f));
+    const double eff_temp = static_cast<double>(std::clamp(draw_temp, 0.05f, 4.0f));
+    const double inv_temp = 1.0 / eff_temp;
+
+    int32_t raw_tok[16] = {};
+    int8_t raw_par[16] = {};
+    uint8_t raw_dep[16] = {};
+    uint8_t raw_ch[16][16] = {};
+    uint8_t raw_nch[16] = {};
+    float raw_prob[16] = {};
+    SoloTree16Proposal raw_prop[16]{};
+
+    double est_reach[16] = {};
+    uint16_t used_mask[16] = {};
+
+    bool base_ready[16] = {};
+    int32_t base_ids[16][kDf2TopK] = {};
+    double base_p[16][kDf2TopK] = {};
+    int base_n[16] = {};
+    double coll_p[16] = {};
+
+    raw_tok[0] = anchor;
+    raw_par[0] = static_cast<int8_t>(-1);
+    raw_dep[0] = 0u;
+    raw_prob[0] = 1.0f;
+    est_reach[0] = 1.0;
+
+    auto ensure_node_base = [&](int u) noexcept {
+        if (base_ready[u]) return;
+        base_ready[u] = true;
+        base_n[u] = 0;
+        coll_p[u] = 0.0;
+        const int du = static_cast<int>(raw_dep[u]);
+        if (du < 0 || du >= view.ndraft) return;
+        float scores[kDf2TopK];
+        score_df2_bilinear_row(view, raw_tok[u], du, scores);
+
+        const int32_t* toptok = view.toptok + static_cast<size_t>(du) * kDf2TopK;
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < kDf2TopK; ++j) {
+            const int32_t tok = toptok[j];
+            if (tok >= 0 && static_cast<int64_t>(tok) < view.vocab_size && std::isfinite(scores[j])) {
+                if (scores[j] > mx) mx = scores[j];
+            }
+        }
+        if (!std::isfinite(mx)) return;
+
+        double w_sum = 0.0;
+        int m = 0;
+        for (int j = 0; j < kDf2TopK; ++j) {
+            const int32_t tok = toptok[j];
+            if (tok < 0 || static_cast<int64_t>(tok) >= view.vocab_size || !std::isfinite(scores[j])) continue;
+            const double w = std::exp((static_cast<double>(scores[j]) - static_cast<double>(mx)) * inv_temp);
+            if (!(w > 0.0) || !std::isfinite(w)) continue;
+            int at = -1;
+            for (int k = 0; k < m; ++k) {
+                if (base_ids[u][k] == tok) {
+                    at = k;
+                    break;
+                }
+            }
+            if (at >= 0) {
+                base_p[u][at] += w;
+            } else {
+                base_ids[u][m] = tok;
+                base_p[u][m] = w;
+                ++m;
+            }
+            w_sum += w;
+        }
+        if (m <= 0 || !(w_sum > 0.0) || !std::isfinite(w_sum)) {
+            base_n[u] = 0;
+            coll_p[u] = 0.0;
+            return;
+        }
+        const double inv_w = 1.0 / w_sum;
+        double c_sum = 0.0;
+        for (int k = 0; k < m; ++k) {
+            base_p[u][k] *= inv_w;
+            c_sum += base_p[u][k] * base_p[u][k];
+        }
+        base_n[u] = m;
+        coll_p[u] = c_sum;
+    };
+
+    // Strictly F_{t-1}-measurable first-child Leviathan acceptance proxy (depends only on coll_p[u] and depth).
+    auto a_first_for = [&](int u) noexcept -> double {
+        const double clamped_c = std::clamp(coll_p[u], 0.05, 0.96);
+        const int du = static_cast<int>(raw_dep[u]);
+        return (du == 0) ? std::clamp(0.54 + 0.38 * clamped_c, 0.56, 0.92)
+                         : std::clamp(0.46 + 0.42 * clamped_c, 0.48, 0.88);
+    };
+
+    int n_nodes = 1;
+    int n_branch_nodes = 0;
+    uint32_t draw_step = 0;
+
+    // Shared filtration-safe without-replacement child draw from node u.
+    // `child_reach` MUST be F_{t-1}-measurable (computed before drawing child v; never scaled by base_p[chosen_k]).
+    auto draw_child_from_node = [&](int u, double child_reach) noexcept -> int {
+        double unused_sum = 0.0;
+        int best_unused_k = -1;
+        double best_unused_p = -1.0;
+        for (int k = 0; k < base_n[u]; ++k) {
+            if ((used_mask[u] & static_cast<uint16_t>(1u << k)) != 0u) continue;
+            if (base_p[u][k] > 0.0) {
+                unused_sum += base_p[u][k];
+                if (base_p[u][k] > best_unused_p) {
+                    best_unused_p = base_p[u][k];
+                    best_unused_k = k;
+                }
+            }
+        }
+        if (best_unused_k < 0 || !(unused_sum > 0.0)) return -1;
+
+        SoloTree16Proposal q_prop{};
+        int cand_k_map[kDf2TopK] = {};
+        const double inv_unused = 1.0 / unused_sum;
+        for (int k = 0; k < base_n[u]; ++k) {
+            if ((used_mask[u] & static_cast<uint16_t>(1u << k)) != 0u) continue;
+            if (!(base_p[u][k] > 0.0)) continue;
+            const float qp_f = static_cast<float>(base_p[u][k] * inv_unused);
+            if (qp_f > 0.0f && std::isfinite(qp_f)) {
+                q_prop.q_ids[q_prop.q_n] = base_ids[u][k];
+                q_prop.q_p[q_prop.q_n] = qp_f;
+                cand_k_map[q_prop.q_n] = k;
+                ++q_prop.q_n;
+            }
+        }
+        if (q_prop.q_n == 0) {
+            q_prop.q_ids[0] = base_ids[u][best_unused_k];
+            q_prop.q_p[0] = 1.0f;
+            cand_k_map[0] = best_unused_k;
+            q_prop.q_n = 1;
+        }
+
+        // Sample child from the EXACT double-normalized stored float q_prop.q_p so draft law == verifier q_j
+        // to full 53-bit IEEE-754 double precision.
+        double q_sum = 0.0;
+        for (int m = 0; m < q_prop.q_n; ++m) q_sum += static_cast<double>(q_prop.q_p[m]);
+        const double u_draw = philox_uniform_f64(seed, counter, draw_step++);
+        const double target = u_draw * q_sum;
+        double cum = 0.0;
+        int chosen_m = q_prop.q_n - 1;
+        for (int m = 0; m < q_prop.q_n; ++m) {
+            cum += static_cast<double>(q_prop.q_p[m]);
+            if (target < cum) {
+                chosen_m = m;
+                break;
+            }
+        }
+        const int chosen_k = cand_k_map[chosen_m];
+
+        const int v = n_nodes++;
+        raw_tok[v] = base_ids[u][chosen_k];
+        raw_par[v] = static_cast<int8_t>(u);
+        raw_dep[v] = static_cast<uint8_t>(raw_dep[u] + 1u);
+        raw_prob[v] = static_cast<float>(base_p[u][chosen_k]);
+        raw_prop[v] = q_prop;
+        if (raw_nch[u] == 1) ++n_branch_nodes;
+        raw_ch[u][raw_nch[u]++] = static_cast<uint8_t>(v);
+        used_mask[u] |= static_cast<uint16_t>(1u << chosen_k);
+        est_reach[v] = child_reach;
+        return v;
+    };
+
+    // Phase 1 (unified across M=8/12/16): draw root's first child 0 -> 1 with est_reach[1] = a_first_for(0).
+    // All remaining target_nodes - 2 nodes compete fairly in Phase 2 on expected accepted-token marginal gain:
+    // high-confidence steps naturally grow a full depth-7 spine first, while uncertain steps allocate slots to
+    // high-value residual siblings and their continuations instead of wasting budget on low-survival tail depth.
+    ensure_node_base(0);
+    (void) draw_child_from_node(0, a_first_for(0));
+
+    // Phase 2: Unified F_{t-1}-measurable marginal gain expansion (no 1e-6 rem_mass cutoff so sharp long-ctx
+    // distributions still fill the fixed ICB bucket).
+    while (n_nodes < target_nodes) {
+        int best_u = -1;
+        double best_gain = -1.0;
+        double best_next_reach = 0.0;
+
+        for (int u = 0; u < n_nodes; ++u) {
+            const int du = static_cast<int>(raw_dep[u]);
+            if (du >= view.ndraft) continue;
+            if (static_cast<int>(raw_nch[u]) >= solo_tree16_width_cap_for_depth(du, eff_width)) continue;
+            if (raw_nch[u] == 1 && n_branch_nodes >= 7) continue;
+            ensure_node_base(u);
+
+            double unused_sum = 0.0;
+            int best_unused_k = -1;
+            double best_unused_p = -1.0;
+            for (int k = 0; k < base_n[u]; ++k) {
+                if ((used_mask[u] & static_cast<uint16_t>(1u << k)) != 0u) continue;
+                if (base_p[u][k] > 0.0) {
+                    unused_sum += base_p[u][k];
+                    if (base_p[u][k] > best_unused_p) {
+                        best_unused_p = base_p[u][k];
+                        best_unused_k = k;
+                    }
+                }
+            }
+            if (best_unused_k < 0 || !(unused_sum > 0.0)) continue;
+
+            const double top1_wor = std::clamp(best_unused_p / unused_sum, 0.0, 1.0);
+            const double decay_pow = std::pow(eff_decay, static_cast<double>(du));
+            double next_reach = 0.0;
+            if (raw_nch[u] == 0) {
+                next_reach = est_reach[u] * a_first_for(u);
+            } else {
+                const double a1 = a_first_for(u);
+                const double fail_rate = (1.0 - a1) / std::max(0.25, 1.0 - coll_p[u]);
+                const double p_wor_accept = std::min(1.0, unused_sum * fail_rate) * (0.45 + 0.55 * top1_wor);
+                next_reach = est_reach[u] * p_wor_accept;
+            }
+            const double gain = next_reach * decay_pow;
+            if (gain > best_gain) {
+                best_gain = gain;
+                best_u = u;
+                best_next_reach = next_reach;
+            }
+        }
+
+        if (best_u < 0) break;
+        if (draw_child_from_node(best_u, best_next_reach) < 0) break;
+    }
+
+    if (n_nodes < 2) return false;
+    rebuild_solo_tree16_dfs_preserve_order(n_nodes, raw_par, raw_ch, raw_nch, raw_tok, raw_prob, raw_prop, out);
+    return out.valid;
+}
+
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SOLO_TREE16_STANDALONE)
+bool Qwen4::build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
+                                       uint64_t counter, SoloResidualTree16Result& out) const {
+    out = SoloResidualTree16Result{};
+    if (!tree16_residual_en_ || !df2_ || !tree16_verify_supported()) return false;
+    const DFlash2Drafter::SoloDf2SelectorView view = df2_->solo_selector_view();
+    if (!view.valid() || view.ndraft < 2) return false;
+    return strata::poly::build_solo_residual_tree16(
+        view, anchor, max_nodes, tree16_width_, tree16_decay_, draw_temp, seed, counter, out);
+}
+#endif
+
+}  // namespace strata::poly

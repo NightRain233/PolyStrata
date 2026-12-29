@@ -93,6 +93,7 @@ struct ColdLutMapping;
 struct ColdLutLayer;
 struct PoolClassPlan;
 struct Df2BatchSelectorView;
+struct SoloResidualTree16Result;
 enum class LinuxNumaReason : int;
 
 /// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
@@ -1083,11 +1084,18 @@ public:
     virtual const PolyTreeSpec* block_tree() const { return nullptr; }
     /// True when the engine supports B<=16 Metal Apple10 solo speculative tree verify (STRATA_METAL_TREE_VERIFY=1).
     virtual bool tree16_verify_supported() const { return false; }
+    /// True when STRATA_METAL_TREE_VERIFY=2|residual enables lossless T>0 Solo Residual Tree16-Leviathan.
+    virtual bool tree16_residual_enabled() const { return false; }
     /// Target verify bucket size (0 when OFF/Apple9, else 8/12/16) for sizing h_block_/wlogits_rows_.
     virtual int tree16_window_cap() const { return 0; }
     bool can_tree16_verify(int t) const { return tree16_verify_active(t); }
     /// Non-null when the last guess_block() produced a B<=16 tree topology eligible for Metal Apple10 solo tree verify.
     virtual const PolyTreeSpec16* block_tree16() const { return nullptr; }
+    /// Build a filtration-safe without-replacement residual Tree16 directly from DFlash2's Metal UMA selector buffers.
+    virtual bool build_solo_residual_tree16(int32_t, int, float, uint64_t, uint64_t,
+                                            SoloResidualTree16Result&) const {
+        return false;
+    }
     /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
     void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
     int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }

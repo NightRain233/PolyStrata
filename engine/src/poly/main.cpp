@@ -40,6 +40,7 @@
 #include "qwen4_hk_prefill.hpp"
 #include "shared_prefix_writer.hpp"
 #include "solo_df2_leviathan.hpp"
+#include "solo_tree16_leviathan.hpp"
 #include "tree_leviathan.hpp"
 #include "ttrace.hpp"
 #include "vision_pictures.hpp"
@@ -495,6 +496,32 @@ int verify_leviathan_siblings_row(Sampler& sampler, const strata::poly::Engine& 
     return res.accepted ? res.accepted_child_idx : -1;
 }
 
+bool verify_leviathan_siblings_row(Sampler& sampler, const strata::poly::Engine& engine, int row, const Sampling& s,
+                                   const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                   const int32_t* child_tokens, const int32_t* const* child_q_ids,
+                                   const float* const* child_q_p, const int* child_q_n, int n_children,
+                                   int32_t& tok_out, int& accepted_child_idx, const int32_t* grammar_mask,
+                                   const float** picked_from_out = nullptr) {
+    if (const strata::poly::TopKRow* tk = engine.topk_of(row)) {
+        bool accepted = false;
+        if (sampler.try_verify_leviathan_siblings_from_topk(*tk, engine.n_vocab(), s, history, rng, child_tokens,
+                                                            child_q_ids, child_q_p, child_q_n, n_children, tok_out,
+                                                            accepted, accepted_child_idx, grammar_mask)) {
+            return accepted;
+        }
+        const float* lg = engine.logits_of_topk(row);
+        if (picked_from_out) *picked_from_out = lg;
+        return sampler.verify_leviathan_siblings(lg, engine.n_vocab(), s, history, rng, child_tokens, child_q_ids,
+                                                 child_q_p, child_q_n, n_children, tok_out, accepted_child_idx,
+                                                 grammar_mask);
+    }
+    const float* lg = engine.logits_of(row);
+    if (picked_from_out) *picked_from_out = lg;
+    return sampler.verify_leviathan_siblings(lg, engine.n_vocab(), s, history, rng, child_tokens, child_q_ids,
+                                             child_q_p, child_q_n, n_children, tok_out, accepted_child_idx,
+                                             grammar_mask);
+}
+
 struct GenGrammarReq {
     std::string gid;
     GrammarTrigger trig;
@@ -908,6 +935,7 @@ struct Session {
     bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
     bool stochastic_mtp = true;           // --stochastic-mtp / STRATA_POLY_STOCHASTIC_MTP (default ON under --leviathan)
     float draw_temp_scale = 0.4f;         // --draw-temp / STRATA_POLY_DRAW_TEMP: DFlash2/DMTP draw temperature scale
+    bool draw_temp_explicit = false;      // true iff user explicitly set --draw-temp or STRATA_POLY_DRAW_TEMP
     float mtp_draw_temp_scale = 0.4f;     // STRATA_POLY_MTP_DRAW_TEMP: MTP draw temperature scale (default = draw_temp_scale)
     bool lookup_aimd = false;             // STRATA_POLY_LOOKUP_AIMD=1: opt-in adaptive AIMD burst lookup window (up to 64)
     int batch_mtp_cap = 0;                // --batch-mtp-cap / STRATA_POLY_BATCH_MTP_CAP (0 = auto row budget cap)
@@ -998,13 +1026,14 @@ struct Session {
     }
 
     void configure_spec(int req_mtp_window, bool lev, bool stoch_mtp, float draw_scale, float mtp_draw_scale,
-                        bool aimd_lookup, int bm_cap) {
+                        bool aimd_lookup, int bm_cap, bool draw_scale_explicit = false) {
         const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
         mtp_window = strata::poly::Engine::resolve_mtp_window(
             req_mtp_window, most, kBlockWindow, is_qwen4, engine.is_pre_sm80());
         leviathan = lev;
         stochastic_mtp = stoch_mtp;
         draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
+        draw_temp_explicit = draw_scale_explicit && std::isfinite(draw_scale) && draw_scale >= 0.f;
         mtp_draw_temp_scale =
             (std::isfinite(mtp_draw_scale) && mtp_draw_scale >= 0.f) ? mtp_draw_scale : draw_temp_scale;
         lookup_aimd = aimd_lookup;
@@ -2496,20 +2525,32 @@ struct Session {
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 const strata::poly::PolyTreeSpec* active_tree = nullptr;
                 const strata::poly::PolyTreeSpec16* active_tree16 = nullptr;
+                strata::poly::SoloResidualTree16Result res_tree16{};
+                bool use_res_tree16 = false;
+                uint64_t res_draw_counter = 0;
                 int dcut_sent = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
+                const bool want_res_tree16 = use_leviathan && engine.tree16_residual_enabled() &&
+                                             engine.guesses_at_once() && !engine.is_dmtp_active() &&
+                                             !(grammar && grammar->active()) && !tree16_oom_disabled;
                 engine.set_tree16_request_allowed(
-                    s.temperature <= 0.0f && !(grammar && grammar->active()) && !use_leviathan && !tree16_oom_disabled);
+                    (want_res_tree16 || (s.temperature <= 0.0f && !use_leviathan)) &&
+                    !(grammar && grammar->active()) && !tree16_oom_disabled);
                 if (ask) {
                     const int max_d = std::min(wide.active() ? std::min(step_most, wide.cap()) : step_most, block_window) - 1;
                     int n_d = 0;
                     if (engine.guesses_at_once()) {
                         auto& dctx = strata::poly::dflash2_draw_context();
-                        if (use_leviathan && draw_temp_scale > 0.f) {
-                            dctx.temperature = s.temperature * draw_temp_scale;
+                        if (use_leviathan && (draw_temp_scale > 0.f || want_res_tree16)) {
+                            const float eff_scale =
+                                want_res_tree16
+                                    ? (draw_temp_explicit ? (draw_temp_scale > 0.f ? draw_temp_scale : 1.0f) : 1.0f)
+                                    : draw_temp_scale;
+                            dctx.temperature = s.temperature * eff_scale;
                             dctx.seed = lev_seed;
-                            dctx.counter = ((uint64_t) draft_pos << 4) + (draw_round_ctr++ << 3);
+                            res_draw_counter = ((uint64_t) draft_pos << 4) + (draw_round_ctr++ << 3);
+                            dctx.counter = res_draw_counter;
                             dctx.valid = false;
                         } else {
                             dctx.clear();
@@ -2613,6 +2654,32 @@ struct Session {
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
+                    if (want_res_tree16 && max_d > 0 && !use.lookup && (drafts_called > 0 || use_prefetched)) {
+                        const int t16_cap = engine.tree16_window_cap();
+                        const int64_t avail_ctx = engine.max_context() - engine.pos();
+                        const int64_t avail_new = (int64_t) max_new - (int64_t) r.produced;
+                        const int cap = (int) std::min<int64_t>(
+                            {(int64_t) t16_cap, (int64_t) tb_max_win, avail_ctx, avail_new});
+                        if (t16_cap >= 2 && cap == t16_cap && engine.can_tree16_verify(cap)) {
+                            const float res_scale =
+                                draw_temp_explicit ? (draw_temp_scale > 0.f ? draw_temp_scale : 1.0f) : 1.0f;
+                            const float res_draw_temp = s.temperature * res_scale;
+                            if (engine.build_solo_residual_tree16(t, cap, res_draw_temp, lev_seed, res_draw_counter,
+                                                                  res_tree16) &&
+                                res_tree16.valid && (int) res_tree16.tree.n == cap) {
+                                for (int b = 1; b < cap; ++b) {
+                                    d[b - 1] = res_tree16.tokens[b];
+                                    dp[b - 1] = res_tree16.probs[b];
+                                }
+                                strata::poly::dflash2_draw_context().valid = false;
+                                use.lookup = false;
+                                use.t = cap;
+                                active_tree16 = &res_tree16.tree;
+                                use_res_tree16 = true;
+                                dcut_sent = 0;
+                            }
+                        }
+                    }
                     if (!use_leviathan && s.temperature <= 0.0f && engine.guesses_at_once() &&
                         !(grammar && grammar->active()) && max_d > 0 && (drafts_called > 0 || use_prefetched)) {
                         const int t16_cap = engine.tree16_window_cap();
@@ -2839,6 +2906,7 @@ struct Session {
                 if (use.t > tb_max_win) {
                     active_tree = nullptr;
                     active_tree16 = nullptr;
+                    use_res_tree16 = false;
                     use.t = std::max(1, tb_max_win);
                 }
                 if (use.t > 1) {
@@ -3074,6 +3142,10 @@ struct Session {
                         active_tree = nullptr;
                         if (active_tree16 != nullptr) {
                             active_tree16 = nullptr;
+                            if (use_res_tree16) {
+                                use_res_tree16 = false;
+                                strata::poly::dflash2_draw_context().valid = false;
+                            }
                             tree16_oom_disabled = true;
                             engine.set_tree16_request_allowed(false);
                             use.t = std::min(use.t, most);
@@ -3116,7 +3188,40 @@ struct Session {
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                if (use_leviathan) {
+                if (use_leviathan && use_res_tree16 && active_tree16 != nullptr) {
+                    const auto res_ver = strata::poly::run_solo_residual_tree16_verify(
+                        res_tree16, w, use.t, /*emit_on_reject=*/false,
+                        [&](int32_t& forced) -> bool {
+                            return think_budget && think_budget->next_forced_token(forced);
+                        },
+                        [&](int row, const int32_t* child_toks, const int32_t* const* q_ids,
+                            const float* const* q_p, const int* q_n, int nc, int32_t& tok_out, int& acc_idx) -> bool {
+                            const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                            int32_t soft_tok = -1;
+                            float soft_bias = 0.0f;
+                            if (think_budget && think_budget->pending_soft_bias(soft_tok, soft_bias)) {
+                                Sampling s_eff = s;
+                                s_eff.logit_bias.emplace_back(soft_tok, soft_bias);
+                                return verify_leviathan_siblings_row(sampler, engine, row, s_eff, history, rng,
+                                                                     child_toks, q_ids, q_p, q_n, nc, tok_out, acc_idx,
+                                                                     gmask, &picked_from);
+                            }
+                            return verify_leviathan_siblings_row(sampler, engine, row, s, history, rng,
+                                                                 child_toks, q_ids, q_p, q_n, nc, tok_out, acc_idx,
+                                                                 gmask, &picked_from);
+                        },
+                        [&](int32_t tok_out) {
+                            if (grammar) grammar->accept(tok_out);
+                            if (think_budget) think_budget->observe(tok_out);
+                        },
+                        [&](int32_t tok_out) -> bool { return show(tok_out, /*flush=*/false); },
+                        [&](int32_t) {});
+                    t = res_ver.next_token;
+                    right = res_ver.right;
+                    more = res_ver.more;
+                    engine.keep(res_ver.kept_n, &res_ver.cpath);
+                    kept.read(res_ver.acc_toks, res_ver.kept_n);
+                } else if (use_leviathan) {
                     const auto& dctx = strata::poly::dflash2_draw_context();
                     const bool have_df2_q = !use.lookup && dctx.valid &&
                                             dctx.pos == draft_pos && dctx.anchor == w[0] && dctx.n_drafts >= use.t - 1;
@@ -3193,7 +3298,7 @@ struct Session {
                     if (any_override) engine.clear_fused_draft();
                     kept.read(w, right + 1);
                 }
-                if (use_leviathan) {
+                if (use_leviathan && !use_res_tree16) {
                     engine.keep(right + 1);
                     kept.read(w, right + 1);
                 }
@@ -3213,7 +3318,7 @@ struct Session {
                 const bool win_warmup = strata::poly::is_stream_warmup_round(
                     metal_stream_warmup_rounds(), engine_all_cached(engine), decode_steps,
                     engine.stats().swapped_experts, round_swaps0);
-                if (Guesses::tree16_adapt_enabled() && active_tree16 != nullptr) {
+                if (Guesses::tree16_adapt_enabled() && active_tree16 != nullptr && !use_res_tree16) {
                     guesses.observe_tree16_bucket(use.t, win_round_ms, win_recorded, win_warmup);
                     float obs_prob[strata::poly::PolyTreeSpec16::kMaxN] = {};
                     obs_prob[0] = 1.0f;
@@ -5565,16 +5670,31 @@ int serve(Session& ss) {
                     }
                     const strata::poly::PolyTreeSpec16* active_tree16 = nullptr;
                     strata::poly::PolyTreeSpec16 pruned_tree16{};
+                    strata::poly::SoloResidualTree16Result res_tree16{};
+                    bool use_res_tree16 = false;
+                    uint64_t res_draw_seed = 0;
+                    uint64_t res_draw_counter = 0;
                     int dcut_sent = 0;
+                    const bool want_res_tree16 = use_lev_draft && engine.tree16_residual_enabled() &&
+                                                 engine.guesses_at_once() && !engine.is_dmtp_active() &&
+                                                 !(sl.grammar && sl.grammar->active());
                     engine.set_tree16_request_allowed(
-                        sl.s.temperature <= 0.0f && !(sl.grammar && sl.grammar->active()) && !use_lev_draft);
+                        (want_res_tree16 || (sl.s.temperature <= 0.0f && !use_lev_draft)) &&
+                        !(sl.grammar && sl.grammar->active()));
                     if (ask) {
                         auto& dctx = strata::poly::dflash2_draw_context();
-                        if (use_lev_draft && ss.draw_temp_scale > 0.f) {
-                            dctx.temperature = sl.s.temperature * ss.draw_temp_scale;
-                            dctx.seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
-                            dctx.counter =
+                        if (use_lev_draft && (ss.draw_temp_scale > 0.f || want_res_tree16)) {
+                            const float eff_scale =
+                                want_res_tree16
+                                    ? (ss.draw_temp_explicit ? (ss.draw_temp_scale > 0.f ? ss.draw_temp_scale : 1.0f)
+                                                             : 1.0f)
+                                    : ss.draw_temp_scale;
+                            dctx.temperature = sl.s.temperature * eff_scale;
+                            res_draw_seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
+                            res_draw_counter =
                                 ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
+                            dctx.seed = res_draw_seed;
+                            dctx.counter = res_draw_counter;
                             dctx.valid = false;
                         } else {
                             dctx.clear();
@@ -5645,6 +5765,32 @@ int serve(Session& ss) {
                             }
                         }
                         use = solo_df2.policy.choose(1 + n_d, 0, 0);
+                        if (did_draft && max_d > 0 && want_res_tree16 && !solo_sam_copy) {
+                            const int t16_cap = engine.tree16_window_cap();
+                            const int64_t avail_ctx = engine.max_context() - (int64_t) sl.held.size() - 1;
+                            const int64_t avail_new = (int64_t) sl.max_new - (int64_t) sl.produced;
+                            const int tb_lim = sl.think_budget ? sl.think_budget->max_spec_window(t16_cap) : t16_cap;
+                            const int cap = (int) std::min<int64_t>(
+                                {(int64_t) t16_cap, avail_new, avail_ctx, (int64_t) tb_lim});
+                            if (t16_cap >= 2 && cap == t16_cap && engine.can_tree16_verify(cap)) {
+                                const float res_scale =
+                                    ss.draw_temp_explicit ? (ss.draw_temp_scale > 0.f ? ss.draw_temp_scale : 1.0f) : 1.0f;
+                                const float res_draw_temp = sl.s.temperature * res_scale;
+                                if (engine.build_solo_residual_tree16(sl.next, cap, res_draw_temp, res_draw_seed,
+                                                                      res_draw_counter, res_tree16) &&
+                                    res_tree16.valid && (int) res_tree16.tree.n == cap) {
+                                    for (int bi = 1; bi < cap; ++bi) {
+                                        d[bi - 1] = res_tree16.tokens[bi];
+                                        dp[bi - 1] = res_tree16.probs[bi];
+                                    }
+                                    strata::poly::dflash2_draw_context().valid = false;
+                                    use.t = cap;
+                                    active_tree16 = &res_tree16.tree;
+                                    use_res_tree16 = true;
+                                    dcut_sent = 0;
+                                }
+                            }
+                        }
                         if (did_draft && max_d > 0 && sl.s.temperature <= 0.0f &&
                             !(sl.grammar && sl.grammar->active())) {
                             const int t16_cap = engine.tree16_window_cap();
@@ -5707,9 +5853,13 @@ int serve(Session& ss) {
                          (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1,
                          (int64_t) (sl.think_budget ? sl.think_budget->max_spec_window(use.t) : use.t)});
                     use.t = std::max(1, max_t);
-                    if (active_tree16 != nullptr && use.t != (int) active_tree16->n) active_tree16 = nullptr;
+                    if (active_tree16 != nullptr && use.t != (int) active_tree16->n) {
+                        active_tree16 = nullptr;
+                        use_res_tree16 = false;
+                    }
                     if (sl.grammar && sl.grammar->active() && use.t > 1) {
                         active_tree16 = nullptr;
+                        use_res_tree16 = false;
                         // Skip grammar draft pruning for stochastic Leviathan draws so d[j] ~ q stays unconditioned;
                         // verify_leviathan_row(..., gmask) rejects grammar-disallowed drafts via the exact residual.
                         if (!(use_lev_draft && strata::poly::dflash2_draw_context().valid)) {
@@ -5770,8 +5920,45 @@ int serve(Session& ss) {
                     int32_t t = 0;
                     bool more = true;
                     int tree16_last_matched = 0;
+                    const bool use_res_tree16_solo = use_lev_draft && use_res_tree16 && active_tree16 != nullptr;
                     const bool use_lev_solo = use_lev_draft && active_tree16 == nullptr;
-                    if (use_lev_solo) {
+                    if (use_res_tree16_solo) {
+                        const auto res_ver = strata::poly::run_solo_residual_tree16_verify(
+                            res_tree16, w, use.t, /*emit_on_reject=*/true,
+                            [&](int32_t& forced) -> bool {
+                                return sl.think_budget && sl.think_budget->next_forced_token(forced);
+                            },
+                            [&](int row, const int32_t* child_toks, const int32_t* const* q_ids,
+                                const float* const* q_p, const int* q_n, int nc, int32_t& tok_out,
+                                int& acc_idx) -> bool {
+                                const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                int32_t soft_tok = -1;
+                                float soft_bias = 0.0f;
+                                if (sl.think_budget && sl.think_budget->pending_soft_bias(soft_tok, soft_bias)) {
+                                    Sampling s_eff = sl.s;
+                                    s_eff.logit_bias.emplace_back(soft_tok, soft_bias);
+                                    return verify_leviathan_siblings_row(sp, engine, row, s_eff, sl.held, sl.rng,
+                                                                         child_toks, q_ids, q_p, q_n, nc, tok_out,
+                                                                         acc_idx, gmask);
+                                }
+                                return verify_leviathan_siblings_row(sp, engine, row, sl.s, sl.held, sl.rng,
+                                                                     child_toks, q_ids, q_p, q_n, nc, tok_out, acc_idx,
+                                                                     gmask);
+                            },
+                            [&](int32_t tok_out) {
+                                if (sl.grammar) sl.grammar->accept(tok_out);
+                                if (sl.think_budget) sl.think_budget->observe(tok_out);
+                            },
+                            emit_tok,
+                            [&](int32_t tok_out) { sl.held.push_back(tok_out); });
+                        t = res_ver.next_token;
+                        kept_n = res_ver.kept_n;
+                        right = res_ver.right;
+                        more = res_ver.more;
+                        any_override = res_ver.any_override;
+                        sl.next = t;
+                        engine.keep(kept_n, &res_ver.cpath);
+                    } else if (use_lev_solo) {
                         const auto& dctx = strata::poly::dflash2_draw_context();
                         const bool have_df2_q = !solo_sam_copy && dctx.valid && dctx.pos == draft_pos_lev &&
                                                 dctx.anchor == w[0] && dctx.n_drafts >= use.t - 1;
@@ -5856,7 +6043,7 @@ int serve(Session& ss) {
                     if (trace_step) df2_commit_ms += ms_since(win_ct0);
 
                     const int acc_step =
-                        use_lev_solo
+                        (use_lev_solo || use_res_tree16_solo)
                             ? right
                             : (right + (active_tree16 != nullptr
                                             ? tree16_last_matched
@@ -5870,7 +6057,7 @@ int serve(Session& ss) {
                         const bool win_warmup = strata::poly::is_stream_warmup_round(
                             metal_stream_warmup_rounds(), engine_all_cached(engine), solo_df2.decode_steps,
                             engine.stats().swapped_experts, solo_swaps0);
-                        if (Guesses::tree16_adapt_enabled() && active_tree16 != nullptr) {
+                        if (Guesses::tree16_adapt_enabled() && active_tree16 != nullptr && !use_res_tree16_solo) {
                             solo_df2.guesses.observe_tree16_bucket(use.t, win_round_ms, win_recorded, win_warmup);
                             float obs_prob[strata::poly::PolyTreeSpec16::kMaxN] = {};
                             obs_prob[0] = 1.0f;
@@ -5884,7 +6071,7 @@ int serve(Session& ss) {
                             solo_df2.guesses.end(use.t, kept_n, win_round_ms, win_recorded, engine.fused_draft_ready(),
                                                  win_warmup));
                     }
-                    if (more && !use_lev_solo && engine.fused_draft_ready()) {
+                    if (more && !use_lev_solo && !use_res_tree16_solo && engine.fused_draft_ready()) {
                         solo_df2.prefetched = true;
                         solo_df2.prefetched_anchor = t;
                         solo_df2.prefetched_pos = engine.pos();
@@ -12007,7 +12194,7 @@ int main(int argc, char** argv) {
         ss.start_t0 = t0;
         ss.has_start_t0 = true;
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
-                          want_lookup_aimd, batch_mtp_cap);
+                          want_lookup_aimd, batch_mtp_cap, cli.draw_temp_explicit);
         ss.init_grammar(o.model, want_grammar);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         engine.warn_host_ram_config();

@@ -563,6 +563,33 @@ public:
     const PolyTreeSpec16* last_tree16() const { return nullptr; }
 #endif
 
+    /// Zero-copy UMA host view of the single-slot DFlash2 selector inputs populated by the latest
+    /// completed `draft()` / `draft_slot()` call (Metal UMA only; empty on other backends).
+    struct SoloDf2SelectorView {
+        const float* hsel = nullptr;      ///< [ndraft][rank] fp32 selector hidden states
+        const float* topval = nullptr;    ///< [ndraft][16] fp32 unary top-16 logits
+        const int32_t* toptok = nullptr;  ///< [ndraft][16] int32 unary top-16 token IDs
+        const void* pred_cb = nullptr;    ///< [vocab_size][rank] BF16 uint16_t or Q4_0 bytes
+        const void* succ_cb = nullptr;    ///< [vocab_size][rank] BF16 uint16_t or Q4_0 bytes
+        int64_t vocab_size = 0;
+        int rank = 0;
+        int ndraft = 0;
+        float out_mult = 1.0f;
+        float softcap = 0.0f;
+        bool cb_q4 = false;
+
+        bool valid() const noexcept {
+            return hsel != nullptr && topval != nullptr && toptok != nullptr &&
+                   pred_cb != nullptr && succ_cb != nullptr &&
+                   vocab_size > 0 && rank > 0 && (rank & 31) == 0 && ndraft >= 1;
+        }
+    };
+#if defined(STRATA_GPU_METAL)
+    SoloDf2SelectorView solo_selector_view() const noexcept;
+#else
+    SoloDf2SelectorView solo_selector_view() const noexcept { return {}; }
+#endif
+
     /// Toggle CUDA/HIP graph execution (enabled by default; useful for diagnostics / profiling).
     void set_graphs_enabled(bool on);
 

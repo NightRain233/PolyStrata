@@ -8,6 +8,7 @@
 #include "poly_memory_defaults.hpp"
 #include "prefill_slice.hpp"
 #include "qwen4_hk_prefill.hpp"
+#include "solo_tree16_leviathan.hpp"
 #include "ttrace.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -690,6 +691,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
     bool& want_stochastic_mtp = out.want_stochastic_mtp;
     int& req_mtp_window = out.req_mtp_window;
     float& draw_temp_scale = out.draw_temp_scale;
+    bool& draw_temp_explicit = out.draw_temp_explicit;
     float& mtp_draw_temp_scale = out.mtp_draw_temp_scale;
     bool& want_lookup_aimd = out.want_lookup_aimd;
     int& batch_mtp_cap = out.batch_mtp_cap;
@@ -723,11 +725,18 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
                               std::strcmp(v, "off") != 0;
         if (want_stochastic_mtp) want_leviathan = true;
     }
+#if defined(STRATA_GPU_METAL)
+    if (strata::poly::metal_tree_verify_residual_env_enabled()) want_leviathan = true;
+#endif
     req_mtp_window = strata::poly::env::env_int_atoi_clamped("STRATA_POLY_MTP_WINDOW", -1, INT_MIN, INT_MAX);
     draw_temp_scale = 0.4f;
+    draw_temp_explicit = false;
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_DRAW_TEMP")) {
         const float x = std::strtof(v, nullptr);
-        if (std::isfinite(x) && x >= 0.f) draw_temp_scale = x;
+        if (std::isfinite(x) && x >= 0.f) {
+            draw_temp_scale = x;
+            draw_temp_explicit = true;
+        }
     }
     mtp_draw_temp_scale = -1.f;
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_MTP_DRAW_TEMP")) {
@@ -1311,6 +1320,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
                 return 2;
             }
             draw_temp_scale = x;
+            draw_temp_explicit = true;
         }
         else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
         else if (a == "--prompt-batch") { o.prompt_batch = std::atoi(val()); o.prompt_batch_explicit = true; }

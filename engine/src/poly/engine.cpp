@@ -30031,7 +30031,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const bool t16_adapt = Guesses::tree16_adapt_enabled();
     const bool t16_bucket_ok =
         t16_adapt ? (t <= t16_cap && (t == t16_cap || t == 4 || t == 8 || t == 12)) : (t == t16_cap);
-    const bool t16_shape_ok = (tree16 != nullptr) && (t16_adapt || !tree16->is_linear);
+    const bool t16_shape_ok = (tree16 != nullptr) && (t16_adapt || tree16_residual_enabled() || !tree16->is_linear);
     const bool use_tree16 =
         t16_cap >= 2 && t16_bucket_ok && t16_shape_ok && t >= 2 && t <= 16 && tree16_verify_active(t);
     if (!use_tree16 && tree16 != nullptr && !tree16->is_linear && t >= 2 && t <= 16 && tree16_verify_active(t)) {
@@ -33767,8 +33767,9 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     end_read();
     const int t16_cap = tree16_window_cap();
     const bool t16_adapt_linear_ok =
-        Guesses::tree16_adapt_enabled() && t16_cap >= 2 && t <= t16_cap &&
-        (t == t16_cap || t == 4 || t == 8 || t == 12);
+        (Guesses::tree16_adapt_enabled() && t16_cap >= 2 && t <= t16_cap &&
+         (t == t16_cap || t == 4 || t == 8 || t == 12)) ||
+        (tree16_residual_enabled() && t16_cap >= 2 && t == t16_cap);
     const bool want_tree16 = !next_ && !pass_ && tree16 != nullptr &&
                              (!tree16->is_linear || t16_adapt_linear_ok) &&
                              t >= 2 && t <= 16 && tree16_verify_active(t);

@@ -24,6 +24,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "solo_tree16_leviathan.hpp"
 #include "split_dflash2.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #if !defined(STRATA_GPU_METAL)
@@ -193,10 +194,13 @@ protected:
 #endif
 #if defined(STRATA_GPU_METAL)
     bool tree16_verify_supported() const override;
+    bool tree16_residual_enabled() const override { return tree16_residual_en_ && tree16_verify_supported(); }
     int tree16_window_cap() const override;
     const PolyTreeSpec16* block_tree16() const override;
     bool tree16_verify_active(int t) const override;
     void prepare_tree16_verify(const PolyTreeSpec16& tree) override;
+    bool build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
+                                    uint64_t counter, SoloResidualTree16Result& out) const override;
 #endif
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
@@ -1693,6 +1697,7 @@ private:
 #if defined(STRATA_GPU_METAL)
     bool batch_tree16_logged_ = false;
     bool tree16_en_ = false;
+    bool tree16_residual_en_ = false;
     bool tree16_layers_ok_ = false;
     bool tree16_has_dense_only_attn_ = false;
     int tree16_max_nodes_ = 0;

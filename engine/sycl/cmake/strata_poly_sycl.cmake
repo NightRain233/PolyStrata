@@ -89,7 +89,7 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
             ${_poly_src}/poly/expert_card.cpp
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
-            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/qwen4_state_io.cpp ${_poly_src}/poly/qwen4_draft_head.cpp ${_poly_src}/poly/qwen4_cuda_solo_decode.cpp ${_poly_src}/poly/qwen4_batch_tree16.cpp ${_poly_src}/poly/tree_leviathan.cpp ${_poly_src}/poly/inkling2.cpp
+            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/qwen4_state_io.cpp ${_poly_src}/poly/qwen4_draft_head.cpp ${_poly_src}/poly/qwen4_cuda_solo_decode.cpp ${_poly_src}/poly/qwen4_batch_tree16.cpp ${_poly_src}/poly/tree_leviathan.cpp ${_poly_src}/poly/solo_tree16_leviathan.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
             ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
@@ -138,6 +138,12 @@ if(BUILD_TESTING)
   target_link_libraries(sampler_fast_topp_test PRIVATE Threads::Threads)
   add_test(NAME sampler_fast_topp_test COMMAND sampler_fast_topp_test)
   set_tests_properties(sampler_fast_topp_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(poly_solo_tree16_leviathan_test ${_poly_src}/poly/solo_tree16_leviathan_test.cpp ${_poly_src}/poly/solo_tree16_leviathan.cpp)
+  target_include_directories(poly_solo_tree16_leviathan_test PRIVATE ${_poly_src}/poly)
+  target_compile_definitions(poly_solo_tree16_leviathan_test PRIVATE STRATA_POLY_SOLO_TREE16_STANDALONE=1)
+  target_link_libraries(poly_solo_tree16_leviathan_test PRIVATE Threads::Threads)
+  add_test(NAME poly_solo_tree16_leviathan_test COMMAND poly_solo_tree16_leviathan_test)
+  set_tests_properties(poly_solo_tree16_leviathan_test PROPERTIES LABELS "sycl;poly;cpu")
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)

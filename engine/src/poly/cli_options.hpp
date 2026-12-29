@@ -48,6 +48,7 @@ struct CliConfig {
     bool want_stochastic_mtp = true;
     int req_mtp_window = -1;
     float draw_temp_scale = 0.4f;
+    bool draw_temp_explicit = false;
     float mtp_draw_temp_scale = -1.f;
     bool want_lookup_aimd = false;
     int batch_mtp_cap = 0;
