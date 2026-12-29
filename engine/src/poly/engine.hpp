@@ -19,6 +19,7 @@
 #endif
 #include "batch_df2_policy.hpp"
 #include "bco_fold_last.hpp"
+#include "bco_in_pass_mark.hpp"
 #include "poly_env.hpp"
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
@@ -3966,6 +3967,7 @@ protected:
     bool in_co_read_ = false;         ///< true while Engine::read() runs multi-sequence co-reads (n_co > 0)
     int in_pass_mark_row_ = 0;        ///< > 0 while eval() captures an in-pass recurrent-state checkpoint at this row
     uint8_t* in_pass_mark_dst_ = nullptr; ///< staging/destination buffer for in-pass save_layer() + save_last()
+    uint8_t* bco_in_pass_mark_dst_ = nullptr; ///< non-owning staging/destination buffer valid only inside layer_pack()
     const Pack* active_pack_ = nullptr; ///< active Pack while Engine::layer_pack() runs (for co-read output taps)
 #if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to UMA VRAM

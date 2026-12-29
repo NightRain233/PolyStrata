@@ -30428,7 +30428,24 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
             pos_ = call.pos - by;
             shift_rows(by);
             tok_ = call.tok;
-            layer_head(L, il, call.m);
+            {
+                const bool do_mark =
+                    call.in_pass_mark >= 0 && call.in_pass_row > 0 && call.in_pass_row < call.m &&
+                    bco_in_pass_mark_dst_ != nullptr;
+                struct InPassGuard {
+                    int& row;
+                    uint8_t*& dst;
+                    int prev_row;
+                    uint8_t* prev_dst;
+                    ~InPassGuard() {
+                        row = prev_row;
+                        dst = prev_dst;
+                    }
+                } in_pass_guard{in_pass_mark_row_, in_pass_mark_dst_, in_pass_mark_row_, in_pass_mark_dst_};
+                in_pass_mark_row_ = do_mark ? call.in_pass_row : 0;
+                in_pass_mark_dst_ = do_mark ? bco_in_pass_mark_dst_ : nullptr;
+                layer_head(L, il, call.m);
+            }
             tok_ = nullptr;
             shift_rows(-by);
         }
@@ -30684,33 +30701,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     const int call_max_rows = rows_;
 #endif
-    calls_.clear();
-    for (int at = 0, k = 0; at < n;) {
-        const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
-        const bool ends = k < n_marks && at + m == marks[k].at;
-        if (ends && allow_in_pass_merge && k + 1 == n_marks && (n - at) <= call_max_rows &&
-            supports_in_pass_mark(n - at, m)) {
-            calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
-            at = n;
-            ++k;
-        } else {
-            calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at, -1, 0});
-            at += m;
-            k += ends;
-        }
-    }
-    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j) {
-        for (int at = 0; at < co[j].n;) {
-            const int m = std::min(call_max_rows, co[j].n - at);
-            calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
-            at += m;
-        }
-    }
-    const int n_calls = (int) calls_.size();
-    // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
-    // the layer's state is copied after the pack.  Under opt-in STRATA_POLY_CUDA_AGG_BCO=1 or
-    // STRATA_POLY_METAL_AGG_BCO=1, keep co-read calls as single-call packs (pk.n == 1) when eligible for
-    // token-aggregated MoE prefill so Phase A/C bind each call's sequence cleanly.
+    // Compute agg-BCO and read_groups guards before building calls_ so opt-in BCO in-pass mark merging
+    // stays mutually exclusive with token-aggregated MoE prefill and carried-row read_groups().
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const bool cuda_agg_bco_eligible =
         n_co > 0 && cuda_agg_bco_enabled() &&
@@ -30743,6 +30735,54 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     constexpr bool metal_agg_bco_eligible = false;
 #endif
+    // An architecture whose calls keep rows of their own between layer runs takes them through the runs a group at a
+    // time (read_groups()), where the staging buffer can grow for the read.
+    const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
+    const bool allow_bco_in_pass_merge = bco_in_pass_mark_eligible(BcoInPassMarkInputs{
+        /*enabled=*/bco_in_pass_mark_enabled(),
+        /*n_co=*/n_co,
+        /*n_marks=*/n_marks,
+        /*all_rows=*/all,
+        /*call_max_rows=*/call_max_rows,
+        /*has_next=*/next_ != nullptr,
+        /*all_cached=*/all_cached(),
+        /*suppress_in_pass_for_agg=*/suppress_in_pass_for_agg,
+        /*cuda_agg_bco=*/cuda_agg_bco_eligible,
+        /*metal_agg_bco=*/metal_agg_bco_eligible,
+        /*dump=*/opt_.dump,
+        /*split=*/split_,
+        /*pass=*/pass_ != nullptr,
+        /*block_pass=*/block_pass_,
+        /*read_groups=*/groups,
+    });
+    // Keep calls_/packs_ BCO in-pass merging below in sync with plan_bco_read_packs() in bco_in_pass_mark.hpp.
+    calls_.clear();
+    for (int at = 0, k = 0; at < n;) {
+        const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
+        const bool ends = k < n_marks && at + m == marks[k].at;
+        if (ends && (allow_in_pass_merge || allow_bco_in_pass_merge) && k + 1 == n_marks &&
+            (n - at) <= call_max_rows && supports_in_pass_mark(n - at, m)) {
+            calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
+            at = n;
+            ++k;
+        } else {
+            calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at, -1, 0});
+            at += m;
+            k += ends;
+        }
+    }
+    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j) {
+        for (int at = 0; at < co[j].n;) {
+            const int m = std::min(call_max_rows, co[j].n - at);
+            calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
+            at += m;
+        }
+    }
+    const int n_calls = (int) calls_.size();
+    // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
+    // the layer's state is copied after the pack.  Under opt-in STRATA_POLY_CUDA_AGG_BCO=1 or
+    // STRATA_POLY_METAL_AGG_BCO=1, keep co-read calls as single-call packs (pk.n == 1) when eligible for
+    // token-aggregated MoE prefill so Phase A/C bind each call's sequence cleanly.
     packs_.clear();
     pack_tok_.clear();
     for (const Call& call : calls_) {
@@ -30767,9 +30807,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    // An architecture whose calls keep rows of their own between layer runs takes them through the runs a group at a
-    // time (read_groups()), where the staging buffer can grow for the read.
-    const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
     // a call's carried rows reach a later card through eval(), which the card before takes such calls through below
     if (pass_ && carry_rows() > 0) throw std::logic_error("read: a later card's carried rows come through eval()");
     const bool no_in_pass_marks =
@@ -33034,10 +33071,29 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 continue;
             }
 #endif
+            const auto mark_dst_for = [&](const Call& call) -> uint8_t* {
+                if (call.in_pass_mark < 0 || call.in_pass_mark >= n_marks) return nullptr;
+                uint8_t* const state = marks[call.in_pass_mark].state;
+                if (!state) return nullptr;
+                return staged[(size_t) call.in_pass_mark] ? staged[(size_t) call.in_pass_mark] : state;
+            };
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
                 if (host && !uma_res) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
                 if (il < n_layer_ && pk.n > 1) {
+                    uint8_t* pack_mark_dst = nullptr;
+                    for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                        if (uint8_t* dst = mark_dst_for(calls_[(size_t) c])) {
+                            pack_mark_dst = dst;
+                            break;
+                        }
+                    }
+                    struct BcoInPassGuard {
+                        uint8_t*& dst;
+                        uint8_t* prev;
+                        ~BcoInPassGuard() { dst = prev; }
+                    } bco_mark_guard{bco_in_pass_mark_dst_, bco_in_pass_mark_dst_};
+                    bco_in_pass_mark_dst_ = pack_mark_dst;
                     ring_last_call_ = p == n_packs - 1;   // (STRATA_POLY_STAGE_NEXT: the layer's last call)
                     prefill_more_packs_ = (n_co == 0 && !ring_last_call_);
                     layer_pack(il, pk, half(p));
@@ -33050,7 +33106,22 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         r_ = half(p) + (size_t) (call.at - pk.at) * r_row;
                         pos_ = call.pos;
                         tok_ = call.tok;
+                        uint8_t* const mark_dst = mark_dst_for(call);
+                        const bool do_mark =
+                            mark_dst != nullptr && call.in_pass_row > 0 && call.in_pass_row < call.m;
+                        struct InPassGuard {
+                            int& row;
+                            uint8_t*& dst;
+                            int prev_row;
+                            uint8_t* prev_dst;
+                            ~InPassGuard() {
+                                row = prev_row;
+                                dst = prev_dst;
+                            }
+                        } in_pass_guard{in_pass_mark_row_, in_pass_mark_dst_, in_pass_mark_row_, in_pass_mark_dst_};
                         if (il < n_layer_) {
+                            in_pass_mark_row_ = do_mark ? call.in_pass_row : 0;
+                            in_pass_mark_dst_ = do_mark ? mark_dst : nullptr;
                             ring_last_call_ = p == n_packs - 1 && c == pk.first + pk.n - 1;
 #if defined(STRATA_GPU_METAL)
                             read_next_moe_il_ = ring_last_call_ ? layer_next_moe : -1;
@@ -33066,15 +33137,30 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             float* const hn_tail = hn_write_tail(call.m);
                             if (draft_h_from_residual()) {
                                 const size_t dh = (size_t) draft_h_floats();
+                                if (do_mark) {
+                                    ck(cudaMemcpyAsync(mark_dst + rec_n_ * sizeof(float),
+                                                       r_ + (size_t) (call.in_pass_row - 1) * dh, dh * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, cs(st_)),
+                                       "bco in-pass save last");
+                                }
                                 ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float),
                                                    cudaMemcpyDeviceToDevice, cs(st_)),
                                    "draft");
                             } else {
                                 output_rows(0, call.m, hn_tail);
+                                if (do_mark) {
+                                    const size_t dh = (size_t) draft_h_floats();
+                                    ck(cudaMemcpyAsync(mark_dst + rec_n_ * sizeof(float),
+                                                       hn_tail + (size_t) (call.in_pass_row - 1) * dh,
+                                                       dh * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+                                       "bco in-pass save last");
+                                }
                             }
                             prefill_more_packs_ =
                                 (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
                             if (uma_res) r_ = r0;
+                            in_pass_mark_row_ = do_mark ? call.in_pass_row : 0;
+                            in_pass_mark_dst_ = do_mark ? mark_dst : nullptr;
                             draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
                             prefill_more_packs_ = false;
                             ++read_draft_calls_;
@@ -33096,6 +33182,18 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
                         save_last(to);
                     }
+                }
+                if (k == turns - 1 && !draft_ && layers_.size() > (size_t) n_layer_) {
+                    const int saved_seq = bound_;
+                    for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                        const Call& mc = calls_[(size_t) c];
+                        uint8_t* const dst = mark_dst_for(mc);
+                        if (!dst || mc.in_pass_row <= 0 || mc.in_pass_row >= mc.m) continue;
+                        if (mc.seq != bound_) hold(mc.seq);
+                        for (int j = n_layer_; j < (int) layers_.size(); ++j)
+                            save_layer(j, mc.pos + mc.in_pass_row, dst);
+                    }
+                    if (bound_ != saved_seq) hold(saved_seq);
                 }
                 // The card's work on the next pack starts now.  This pack's rows leave beside it, unless this was
                 // the last turn, and the half is the next pack's that uses it: the one two on, or the one with

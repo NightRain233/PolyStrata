@@ -22,6 +22,10 @@
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/gdn_mpp_v2.hpp"
 #endif
+#ifdef STRATA_POLY_GDN_MMA
+#include "gdn_mma.hpp"
+#include "strata/kernels/gdn_mma_policy.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -943,6 +947,217 @@ void Qwen4::save_qsa_idx_state_at(const Block& B, const CacheSlot& S, int64_t po
                                cudaMemcpyDeviceToHost, cs(st_)), "save compact idx tail block");
         }
     }
+}
+
+void Qwen4::bco_pack_ple_call(Block& B, const Call& call) {
+    const bool do_ple_mark =
+        call.in_pass_mark >= 0 && call.in_pass_row > 0 && call.in_pass_row < call.m &&
+        bco_in_pass_mark_dst_ != nullptr;
+    struct InPassGuard {
+        int& row;
+        uint8_t*& dst;
+        int prev_row;
+        uint8_t* prev_dst;
+        ~InPassGuard() {
+            row = prev_row;
+            dst = prev_dst;
+        }
+    } ple_mark_guard{in_pass_mark_row_, in_pass_mark_dst_, in_pass_mark_row_, in_pass_mark_dst_};
+    in_pass_mark_row_ = do_ple_mark ? call.in_pass_row : 0;
+    in_pass_mark_dst_ = do_ple_mark ? bco_in_pass_mark_dst_ : nullptr;
+    ple(B, call.m);
+}
+
+void Qwen4::bco_pack_gdn_call(const Block& B, CacheSlot& S, const Call& call, size_t call_off) {
+    const int m = call.m;
+    const int qkv_str = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : conv_dim_;
+    const int z_str = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : d_inner_;
+    const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+
+    const auto run_gdn_seg = [&](int seg_off, int seg_m) {
+        const size_t off = call_off + (size_t) seg_off;
+        const float* qkv_src = B.wqkv_gate.p ? (qkv_gate_ + off * (size_t) (conv_dim_ + d_inner_))
+                                             : (proj_ + off * (size_t) conv_dim_);
+        const float* z_src = B.wqkv_gate.p ? (qkv_src + conv_dim_) : (z_ + off * (size_t) d_inner_);
+        float* b_src = B.beta_alpha.p ? (beta_alpha_ + off * (size_t) (2 * v_heads_))
+                                      : (beta_ + off * (size_t) v_heads_);
+        float* a_src = B.beta_alpha.p ? (b_src + v_heads_) : (alpha_ + off * (size_t) v_heads_);
+        float* gated_dst = gated_ + off * (size_t) d_inner_;
+
+        bool call_done = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (seg_m >= 16 && B.beta_alpha.p && q4_gdn_prompt_enabled()) {
+            const size_t work_bytes = (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
+            if (gdn_state_bf16_) {
+                const bool prompt_ok =
+                    s_dim_ == 128 && k_heads_ == 16 && (v_heads_ == 32 || v_heads_ == 48) &&
+                    qkv_src && z_src && a_src && b_src && fp(B.conv) && S.past && fp(B.dt) && fp(B.a) && S.s &&
+                    fp(B.o_norm) && gated_dst && alpha_ && beta_ && qkv_ &&
+                    (reinterpret_cast<uintptr_t>(qkv_src) & 15u) == 0u && (qkv_str & 3) == 0 &&
+                    (reinterpret_cast<uintptr_t>(fp(B.conv)) & 15u) == 0u &&
+                    work_bytes >= q4_gdn_prompt_work_bytes(seg_m, v_heads_);
+                if (prompt_ok) {
+                    if (float* f32_s = ensure_gdn_mma_f32_s()) {
+                        const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+                        q4_bf16_to_f32(S.s, f32_s, s_n, st_);
+                        call_done = q4_gdn_prompt_fused(
+                            qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                            fp(B.conv), S.past, fp(B.dt), fp(B.a), f32_s, fp(B.o_norm), gated_dst,
+                            alpha_, beta_, qkv_, work_bytes,
+                            s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, true, st_);
+                        if (call_done) q4_f32_to_bf16(f32_s, S.s, s_n, st_);
+                    }
+                }
+            } else {
+                call_done = q4_gdn_prompt_fused(
+                    qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                    fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_dst,
+                    alpha_, beta_, qkv_, work_bytes,
+                    s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, true, st_);
+            }
+        }
+#elif defined(STRATA_GPU_METAL)
+        if (opt_.metal_optimize && poly::metal_prefill_a10_gdn_enabled() && seg_m >= 16 && s_dim_ == 128 &&
+            k_heads_ > 0 && v_heads_ > 0 && (v_heads_ % k_heads_) == 0) {
+            call_done = poly::metal_gdn_mpp_v2_prefill(
+                qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                gated_dst, s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, /*sigmoid_gate=*/true, st_,
+                gdn_state_bf16_);
+        }
+        if (!call_done && seg_m >= 64 && metal_gdn_strided_enabled()) {
+            call_done = gdn_state_bf16_
+                ? metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+                    qkv_src, qkv_str, S.past, fp(B.conv), a_src, b_src, ab_str,
+                    fp(B.dt), fp(B.a), S.s, z_src, z_str, fp(B.o_norm), gated_dst, nullptr,
+                    s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, st_)
+                : gdn_conv4_step_sigmoid_strided_try(
+                    qkv_src, qkv_str, S.past, fp(B.conv), a_src, b_src, ab_str,
+                    fp(B.dt), fp(B.a), S.s, z_src, z_str, fp(B.o_norm), gated_dst, nullptr,
+                    s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, st_);
+        }
+#endif
+        if (!call_done && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && seg_m < 16) {
+            q4_gdn_decode_fused(qkv_src, b_src, fp(B.conv), S.past, qkv_, alpha_, beta_,
+                                fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_dst, nullptr,
+                                s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, st_, nullptr, nullptr,
+                                0, 0, (int) snap_dtype_, d_snap_ovf_
+#if defined(STRATA_GPU_METAL)
+                                , gdn_state_bf16_
+#elif defined(STRATA_USE_HIP)
+                                , nullptr
+#elif !defined(STRATA_GPU_SYCL)
+                                , gdn_state_bf16_
+#endif
+                                );
+            call_done = true;
+        }
+        if (!call_done) {
+            const float* c_proj = proj_ + off * (size_t) conv_dim_;
+            const float* c_z = z_ + off * (size_t) d_inner_;
+            if (B.wqkv_gate.p) {
+                if (seg_m == 1) {
+                    c_proj = qkv_src;
+                    c_z = z_src;
+                } else {
+                    q4_split_2d(qkv_src, proj_ + off * (size_t) conv_dim_, z_ + off * (size_t) d_inner_,
+                                conv_dim_, d_inner_, seg_m, st_);
+                }
+            }
+            float* c_alpha = alpha_ + off * (size_t) v_heads_;
+            float* c_beta = beta_ + off * (size_t) v_heads_;
+            if (B.beta_alpha.p) {
+                if (seg_m == 1) {
+                    c_beta = b_src;
+                    c_alpha = a_src;
+                } else {
+                    q4_split_2d(b_src, beta_ + off * (size_t) v_heads_, alpha_ + off * (size_t) v_heads_,
+                                v_heads_, v_heads_, seg_m, st_);
+                }
+            }
+            float* c_qkv = qkv_ + off * (size_t) conv_dim_;
+            conv4_silu(c_proj, S.past, fp(B.conv), c_qkv, conv_dim_, seg_m, st_, nullptr, 0, 0,
+                       (int) snap_dtype_, d_snap_ovf_);
+#ifdef STRATA_POLY_GDN_MMA
+            bool mma_done = false;
+            if (gdn_mma_.enabled()) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                if (gdn_state_bf16_) {
+                    if (strata::kernels::gdn_mma_shape(s_dim_, v_heads_, k_heads_, seg_m, false)) {
+                        if (float* f32_s = ensure_gdn_mma_f32_s()) {
+                            const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+                            q4_bf16_to_f32(S.s, f32_s, s_n, st_);
+                            mma_done = gdn_mma_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), f32_s, c_z,
+                                                            fp(B.o_norm), gated_dst, s_dim_, v_heads_, k_heads_, seg_m,
+                                                            rms_eps_, st_, false);
+                            if (mma_done) q4_f32_to_bf16(f32_s, S.s, s_n, st_);
+                        }
+                    }
+                } else
+#endif
+                {
+                    mma_done = gdn_mma_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z,
+                                                    fp(B.o_norm), gated_dst, s_dim_, v_heads_, k_heads_, seg_m,
+                                                    rms_eps_, st_, false);
+                }
+            }
+            if (!mma_done) {
+#endif
+#if defined(STRATA_GPU_METAL)
+            if (gdn_state_bf16_) {
+                metal_gdn_step_sigmoid_bf16(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm),
+                                            gated_dst, s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, st_, nullptr, 0, 0,
+                                            (int) snap_dtype_, d_snap_ovf_);
+            } else
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            if (gdn_state_bf16_) {
+                cuda_gdn_step_sigmoid_bf16(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm),
+                                           gated_dst, s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, st_, nullptr, 0, 0,
+                                           (int) snap_dtype_, d_snap_ovf_);
+            } else
+#endif
+            gdn_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm), gated_dst,
+                             s_dim_, v_heads_, k_heads_, seg_m, rms_eps_, st_, nullptr, 0, 0,
+                             (int) snap_dtype_, d_snap_ovf_);
+#ifdef STRATA_POLY_GDN_MMA
+            }
+#endif
+        }
+    };
+    const bool do_call_mark =
+        call.in_pass_mark >= 0 && call.in_pass_row > 0 && call.in_pass_row < m &&
+        bco_in_pass_mark_dst_ != nullptr;
+    if (do_call_mark) {
+        const int m1 = call.in_pass_row;
+        run_gdn_seg(0, m1);
+        save_gdn_state_at(S, bco_in_pass_mark_dst_);
+        run_gdn_seg(m1, m - m1);
+    } else {
+        run_gdn_seg(0, m);
+    }
+}
+
+void Qwen4::bco_pack_qsa_idx_mark(const Block& B, const CacheSlot& S, const Call& call, size_t call_off,
+                                  int64_t call_turn, int64_t pfx_blocks) {
+    const int m1 = call.in_pass_row;
+    const float* c_idx_kraw = idx_kraw_ + call_off * (size_t) idx_dim_;
+    idx_store_pool_raw(c_idx_kraw, fp(B.idx_k_norm), S.idx_raw_ring, idx_pool_ptr(S),
+                       B.idx_block, call.pos, call_turn, m1, nullptr, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                       , (int32_t) pfx_blocks
+#endif
+                       );
+    save_qsa_idx_state_at(B, S, call.pos + m1, bco_in_pass_mark_dst_);
+    idx_store_pool_raw(c_idx_kraw + (size_t) m1 * (size_t) idx_dim_, fp(B.idx_k_norm),
+                       S.idx_raw_ring, idx_pool_ptr(S), B.idx_block, call.pos + m1,
+                       turn(call.pos + m1), call.m - m1, nullptr, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                       , (int32_t) pfx_blocks
+#endif
+                       );
+#if !defined(STRATA_POLY_HAS_KV_COW)
+    (void) pfx_blocks;
+#endif
 }
 
 void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) { save_slots(il, -1, pos, dst); }

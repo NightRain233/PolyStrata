@@ -785,6 +785,10 @@ private:
     void save_ple_state_at(const Block& B, int64_t pos, uint8_t* dst);
     void save_gdn_state_at(const CacheSlot& S, uint8_t* dst);
     void save_qsa_idx_state_at(const Block& B, const CacheSlot& S, int64_t pos, uint8_t* dst);
+    void bco_pack_ple_call(Block& B, const Call& call);
+    void bco_pack_gdn_call(const Block& B, CacheSlot& S, const Call& call, size_t call_off);
+    void bco_pack_qsa_idx_mark(const Block& B, const CacheSlot& S, const Call& call, size_t call_off,
+                               int64_t call_turn, int64_t pfx_blocks);
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
