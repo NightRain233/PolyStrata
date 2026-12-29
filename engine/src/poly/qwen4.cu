@@ -281,19 +281,20 @@ static_assert(sizeof(Q6KB) == 210 && alignof(Q6KB) == 2 && offsetof(Q6KB, qh) ==
               offsetof(Q6KB, scales) == 192 && offsetof(Q6KB, d) == 208, "q6_k block");
 
 struct Q4KB {  // GGUF Q4_K block (144 bytes, 2-byte aligned)
-    half2 dm;
+    half dm[2];
     uint8_t scales[12];
     uint8_t qs[128];
 };
-static_assert(sizeof(Q4KB) == 144 && offsetof(Q4KB, scales) == 4 && offsetof(Q4KB, qs) == 16, "q4_k block");
+static_assert(sizeof(Q4KB) == 144 && alignof(Q4KB) == 2 && offsetof(Q4KB, scales) == 4 &&
+              offsetof(Q4KB, qs) == 16, "q4_k block");
 
 struct Q5KB {  // GGUF Q5_K block (176 bytes, 2-byte aligned)
-    half2 dm;
+    half dm[2];
     uint8_t scales[12];
     uint8_t qh[32];
     uint8_t qs[128];
 };
-static_assert(sizeof(Q5KB) == 176 && offsetof(Q5KB, scales) == 4 &&
+static_assert(sizeof(Q5KB) == 176 && alignof(Q5KB) == 2 && offsetof(Q5KB, scales) == 4 &&
               offsetof(Q5KB, qh) == 16 && offsetof(Q5KB, qs) == 48, "q5_k block");
 
 constexpr int kTypeQ8_0_Id = 8;
@@ -430,6 +431,11 @@ __device__ __forceinline__ int load_int_b2(const void* x, int i32) {
     const uint16_t* x16 = reinterpret_cast<const uint16_t*>(x);
     return (int) ((uint32_t) x16[2 * i32 + 0] | ((uint32_t) x16[2 * i32 + 1] << 16));
 #endif
+}
+
+__device__ __forceinline__ half2 load_half2_b2(const void* x) {
+    const uint16_t* x16 = reinterpret_cast<const uint16_t*>(x);
+    return __halves2half2(__ushort_as_half(x16[0]), __ushort_as_half(x16[1]));
 }
 
 __device__ __forceinline__ void q4_k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
@@ -5904,7 +5910,7 @@ __device__ __forceinline__ void row_dot(const Q4KB* w, int r, const QB* xn_xq,
         q4_k_scale_min(wb->scales, bq8_offset, aux);
         const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
         const uint8_t* m = sc + 2;
-        const half2 dm = wb->dm;
+        const half2 dm = load_half2_b2(wb->dm);
         const int b0 = (kbx << 3) + bq8_offset;
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
@@ -5964,7 +5970,7 @@ __device__ __forceinline__ void row_dot(const Q5KB* w, int r, const QB* xn_xq,
         q4_k_scale_min(wb->scales, bq8_offset, aux);
         const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
         const uint8_t* m = sc + 2;
-        const half2 dm = wb->dm;
+        const half2 dm = load_half2_b2(wb->dm);
         const int b0 = (kbx << 3) + bq8_offset;
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
@@ -6315,8 +6321,8 @@ indexed_q45k_mma_kernel(const std::conditional_t<IsQ5K, Q5KB, Q4KB>* __restrict_
         const int m0_a = int(aux_a[1] & 0xffu), m1_a = int((aux_a[1] >> 8) & 0xffu);
         const int sc0_b = int(aux_b[0] & 0xffu), sc1_b = int((aux_b[0] >> 8) & 0xffu);
         const int m0_b = int(aux_b[1] & 0xffu), m1_b = int((aux_b[1] >> 8) & 0xffu);
-        const float2 dmf_a = __half22float2(ba->dm);
-        const float2 dmf_b = __half22float2(bb->dm);
+        const float2 dmf_a = __half22float2(load_half2_b2(ba->dm));
+        const float2 dmf_b = __half22float2(load_half2_b2(bb->dm));
 
         float s0_a = 0.0f, s1_a = 0.0f, n0_a = 0.0f, n1_a = 0.0f;
         float s0_b = 0.0f, s1_b = 0.0f, n0_b = 0.0f, n1_b = 0.0f;
@@ -7752,7 +7758,7 @@ q4_gr_up_q4k_fast_kernel(const Q4KB* __restrict__ w_up, const QB* lo_xq_,
             q4_k_scale_min(wb->scales, bq8_offset, aux);
             const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
             const uint8_t* m = sc + 2;
-            const half2 dm = wb->dm;
+            const half2 dm = load_half2_b2(wb->dm);
             const int b0 = (kbx << 3) + bq8_offset;
 #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
@@ -7854,7 +7860,7 @@ q4_gr_up_q5k_fast_kernel(const Q5KB* __restrict__ w_up, const QB* lo_xq_,
             q4_k_scale_min(wb->scales, bq8_offset, aux);
             const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
             const uint8_t* m = sc + 2;
-            const half2 dm = wb->dm;
+            const half2 dm = load_half2_b2(wb->dm);
             const int b0 = (kbx << 3) + bq8_offset;
 #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
@@ -11523,59 +11529,6 @@ q4_kv_store_seg_q8_kernel(const float* __restrict__ k, const float* __restrict__
     for (int j = 0; j < 32; ++j) cr[j] = q4_seg_q8_quant_rint(xr[j], id);
 }
 
-__global__ void __launch_bounds__(64)
-q4_kv_store_seg_q4_kernel(const float* __restrict__ k, const float* __restrict__ v,
-                          const QsaSegSlot* __restrict__ d_slots, QsaSegRowMap row_map,
-                          const QsaSegRowMap* __restrict__ d_row_map,
-                          const long long* __restrict__ at, int kv_dim, int nb) {
-    const int blk = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
-    if (blk >= nb) return;
-    const int r = (int) blockIdx.y;
-    const bool is_v = blockIdx.z != 0u;
-    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at(r);
-    const QsaSegSlot* const sl = &d_slots[sid];
-    const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
-    const long long pos = at[2 * r];
-    if (pos < pfx_len) return;
-    const size_t lpos = (size_t) (pos - pfx_len);
-    const float* xr = (is_v ? v : k) + (size_t) r * (size_t) kv_dim + (size_t) blk * 32;
-    float amax = 0.0f, mval = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float val = xr[j];
-        const float a = fabsf(val);
-        if (a > amax || (a == amax && val > mval)) {
-            amax = a;
-            mval = val;
-        }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
-    // Write block_q4_0::d via a 2-byte aligned uint16_t* store (sizeof(block_q4_0) == 18 is always even).
-    // Avoids CUDA 12.4 ptxas miscompiling packed U8 stores of half bits into F2I.U8.F16.TRUNC.NTZ.
-    const uint16_t d_bits = __half_as_ushort(__float2half(d));
-    block_q4_0* out = static_cast<block_q4_0*>(is_v ? sl->v_primary : sl->k_primary);
-    const size_t bidx = lpos * (size_t) nb + (size_t) blk;
-    block_q4_0& b = out[bidx];
-    *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + bidx * sizeof(block_q4_0)) = d_bits;
-    int8_t* shadow = is_v ? sl->v_q8_shadow : sl->k_q8_shadow;
-    uint16_t* scales = static_cast<uint16_t*>(is_v ? sl->v_aux : sl->k_aux);
-    if (scales) scales[lpos * (size_t) nb + (size_t) blk] = d_bits;
-    int8_t* cr = shadow ? (shadow + lpos * (size_t) kv_dim + (size_t) blk * 32) : nullptr;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int q0 = __float2int_rz(xr[j] * id + 8.5f);
-        const int q1 = __float2int_rz(xr[j + 16] * id + 8.5f);
-        const uint8_t c0 = (uint8_t) (q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
-        const uint8_t c1 = (uint8_t) (q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
-        b.qs[j] = (uint8_t) (c0 | (c1 << 4));
-        if (cr) {
-            cr[j]      = (int8_t) ((int) c0 - 8);
-            cr[j + 16] = (int8_t) ((int) c1 - 8);
-        }
-    }
-}
-
 __device__ __forceinline__ void q4_k8v4_v_scale(const float* xr, float& d_out, float& id_out) {
     float amax = 0.0f, mval = 0.0f;
 #pragma unroll
@@ -11604,10 +11557,55 @@ __device__ __forceinline__ void q4_k8v4_v_scale(const float* xr, float& d_out, f
     id_out = id;
 }
 
-__device__ __forceinline__ int8_t q4_k8v4_v_code(float val, float id) {
-    if (!isfinite(val)) return 0;
+__device__ __forceinline__ uint8_t q4_k8v4_v_nibble(float val, float id) {
+    if (!isfinite(val)) return 8u;
     const float s = fminf(fmaxf(val * id + 8.5f, 0.0f), 15.0f);
-    return (int8_t) (__float2int_rz(s) - 8);
+    return (uint8_t) __float2int_rz(s);
+}
+
+__device__ __forceinline__ int8_t q4_k8v4_v_code(float val, float id) {
+    return (int8_t) ((int) q4_k8v4_v_nibble(val, id) - 8);
+}
+
+__global__ void __launch_bounds__(64)
+q4_kv_store_seg_q4_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                          const QsaSegSlot* __restrict__ d_slots, QsaSegRowMap row_map,
+                          const QsaSegRowMap* __restrict__ d_row_map,
+                          const long long* __restrict__ at, int kv_dim, int nb) {
+    const int blk = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (blk >= nb) return;
+    const int r = (int) blockIdx.y;
+    const bool is_v = blockIdx.z != 0u;
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at(r);
+    const QsaSegSlot* const sl = &d_slots[sid];
+    const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
+    const long long pos = at[2 * r];
+    if (pos < pfx_len) return;
+    const size_t lpos = (size_t) (pos - pfx_len);
+    const float* xr = (is_v ? v : k) + (size_t) r * (size_t) kv_dim + (size_t) blk * 32;
+    float d, id;
+    q4_k8v4_v_scale(xr, d, id);
+    // Write block_q4_0::d via a 2-byte aligned uint16_t* store (sizeof(block_q4_0) == 18 is always even).
+    // Avoids CUDA 12.4 ptxas miscompiling packed U8 stores of half bits into F2I.U8.F16.TRUNC.NTZ.
+    const uint16_t d_bits = __half_as_ushort(__float2half(d));
+    block_q4_0* out = static_cast<block_q4_0*>(is_v ? sl->v_primary : sl->k_primary);
+    const size_t bidx = lpos * (size_t) nb + (size_t) blk;
+    block_q4_0& b = out[bidx];
+    *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + bidx * sizeof(block_q4_0)) = d_bits;
+    int8_t* shadow = is_v ? sl->v_q8_shadow : sl->k_q8_shadow;
+    uint16_t* scales = static_cast<uint16_t*>(is_v ? sl->v_aux : sl->k_aux);
+    if (scales) scales[lpos * (size_t) nb + (size_t) blk] = d_bits;
+    int8_t* cr = shadow ? (shadow + lpos * (size_t) kv_dim + (size_t) blk * 32) : nullptr;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t c0 = q4_k8v4_v_nibble(xr[j], id);
+        const uint8_t c1 = q4_k8v4_v_nibble(xr[j + 16], id);
+        b.qs[j] = (uint8_t) (c0 | (c1 << 4));
+        if (cr) {
+            cr[j]      = (int8_t) ((int) c0 - 8);
+            cr[j + 16] = (int8_t) ((int) c1 - 8);
+        }
+    }
 }
 
 __global__ void __launch_bounds__(64)

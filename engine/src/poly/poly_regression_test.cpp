@@ -3224,8 +3224,43 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
         ~ScopedIdxF16TcOverride() { q4_qsa_score_f16_tc_override(-1); }
     };
 
-    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 and Q8_0.
+    bool cow_sm80_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    {
+        int cow_dev = 0, cow_major = 0;
+        cow_sm80_ok =
+            cudaGetDevice(&cow_dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cow_major, cudaDevAttrComputeCapabilityMajor, cow_dev) == cudaSuccess &&
+            cow_major >= 8;
+    }
+#endif
+
+    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 (SM80+) and Q8_0.
     for (KvFmt fmt : {KvFmt::kNvfp4, KvFmt::kQ8_0}) {
+        if (fmt == KvFmt::kNvfp4 && !cow_sm80_ok) {
+            bool rejected = false;
+            try {
+                ScopedIdxF16Override f16_guard(1);
+                ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
+                Options o;
+                o.model = model_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 32;
+                o.threads = 2;
+                o.draft = false;
+                o.kv_grow = true;
+                o.batch = 1;
+                o.kv_format = fmt;
+                o.gpu_experts = true;
+                o.freeze_experts = true;
+                o.cpu_share = 0.0f;
+                (void) Engine::open(o);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find("SM80+") != std::string::npos;
+            }
+            expect(rejected, "CUDA KV CoW rejects NVFP4 cleanly on pre-SM80 CUDA (SM80+ required)");
+            continue;
+        }
         bool f16_cow_ok = false;
         try {
             ScopedIdxF16Override f16_guard(1);
@@ -3323,6 +3358,7 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
     };
 
     for (const CowCase& tc : cases) {
+        if (tc.fmt == KvFmt::kNvfp4 && !cow_sm80_ok) continue;
         bool ok = false;
         std::string fail_msg;
         try {

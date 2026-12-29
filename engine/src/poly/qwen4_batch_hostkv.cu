@@ -63,6 +63,35 @@ __device__ __forceinline__ uint32_t hk_pack_i8x4(int8_t a, int8_t b, int8_t c, i
            (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
 
+__device__ __forceinline__ void hk_q4_block_scale(const float* xr, float& d_out, float& id_out) {
+    float amax = 0.0f;
+    float mval = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float val = xr[j];
+        if (!isfinite(val)) continue;
+        const float a = fabsf(val);
+        if (a > amax || (a == amax && val > mval)) {
+            amax = a;
+            mval = val;
+        }
+    }
+    float d = mval / -8.0f;
+    float id = 0.0f;
+    if (!isfinite(d)) {
+        d = 0.0f;
+    } else {
+        if (fabsf(d) > 65504.0f) d = d > 0.0f ? 65504.0f : -65504.0f;
+        if (d != 0.0f) {
+            const float inv = 1.0f / d;
+            if (isfinite(inv)) id = inv;
+            else d = 0.0f;
+        }
+    }
+    d_out = d;
+    id_out = id;
+}
+
 __device__ __forceinline__ uint8_t hk_k8v4_v_nibble(float val, float id) {
     if (!isfinite(val)) return 8u;
     const float s = fminf(fmaxf(val * id + 8.5f, 0.0f), 15.0f);
@@ -295,19 +324,9 @@ hk_store_mirror_seqs_q4_kernel(const float* __restrict__ k, const float* __restr
 
     const float* xr = (is_v ? v : k) + static_cast<size_t>(r) * static_cast<size_t>(kv_dim) +
                       static_cast<size_t>(blk) * 32u;
-    float amax = 0.0f;
-    float mval = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float val = xr[j];
-        const float a = fabsf(val);
-        if (a > amax || (a == amax && val > mval)) {
-            amax = a;
-            mval = val;
-        }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    float d = 0.0f;
+    float id = 0.0f;
+    hk_q4_block_scale(xr, d, id);
     const uint16_t d_bits = __half_as_ushort(__float2half(d));
 
     int8_t* const dev_codes =
@@ -323,10 +342,8 @@ hk_store_mirror_seqs_q4_kernel(const float* __restrict__ k, const float* __restr
     *reinterpret_cast<uint16_t*>(h_blk) = d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const int q0 = __float2int_rz(xr[j] * id + 8.5f);
-        const int q1 = __float2int_rz(xr[j + 16] * id + 8.5f);
-        const uint8_t c0 = static_cast<uint8_t>(q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
-        const uint8_t c1 = static_cast<uint8_t>(q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
+        const uint8_t c0 = hk_k8v4_v_nibble(xr[j], id);
+        const uint8_t c1 = hk_k8v4_v_nibble(xr[j + 16], id);
         h_blk[2 + j] = static_cast<uint8_t>(c0 | (c1 << 4));
         dev_codes[j] = static_cast<int8_t>(static_cast<int>(c0) - 8);
         dev_codes[j + 16] = static_cast<int8_t>(static_cast<int>(c1) - 8);
@@ -377,30 +394,9 @@ hk_store_mirror_seqs_k8v4_kernel(const float* __restrict__ k, const float* __res
             hc4[g] = w;
         }
     } else {
-        float amax = 0.0f;
-        float mval = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            const float val = xr[j];
-            if (!isfinite(val)) continue;
-            const float a = fabsf(val);
-            if (a > amax || (a == amax && val > mval)) {
-                amax = a;
-                mval = val;
-            }
-        }
-        float d = mval / -8.0f;
+        float d = 0.0f;
         float id = 0.0f;
-        if (!isfinite(d)) {
-            d = 0.0f;
-        } else {
-            if (fabsf(d) > 65504.0f) d = d > 0.0f ? 65504.0f : -65504.0f;
-            if (d != 0.0f) {
-                const float inv = 1.0f / d;
-                if (isfinite(inv)) id = inv;
-                else d = 0.0f;
-            }
-        }
+        hk_q4_block_scale(xr, d, id);
         const uint16_t d_bits = __half_as_ushort(__float2half(d));
         reinterpret_cast<uint16_t*>(L.plane[3].dev)[ring_row * static_cast<size_t>(nb) + static_cast<size_t>(blk)] =
             d_bits;
