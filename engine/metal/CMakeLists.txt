@@ -344,7 +344,8 @@ if(STRATA_METAL_POLY)
     ${S}/poly/engine_vmm.cpp
     ${S}/poly/engine_moe_prefill.cpp)
   set(STRATA_POLY_METAL_QWEN4_SPLIT_SRCS
-    ${S}/poly/qwen4_state_io.cpp)
+    ${S}/poly/qwen4_state_io.cpp
+    ${S}/poly/solo_tree16_leviathan.cpp)
   add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/cli_options.cpp ${S}/poly/grammar.cpp ${S}/poly/engine.cpp ${STRATA_POLY_METAL_ENGINE_SPLIT_SRCS} ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp ${STRATA_POLY_METAL_QWEN4_SPLIT_SRCS}
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/nemochonk.cpp src/poly/nemochonk_engine_metal.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
     ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
@@ -394,6 +395,10 @@ if(STRATA_METAL_POLY)
   add_executable(sampler_fast_topp_test ${S}/poly/sampler_fast_topp_test.cpp)
   target_include_directories(sampler_fast_topp_test PRIVATE ${S}/poly)
   target_link_libraries(sampler_fast_topp_test PRIVATE Threads::Threads)
+  add_executable(poly_solo_tree16_leviathan_test ${S}/poly/solo_tree16_leviathan_test.cpp ${S}/poly/solo_tree16_leviathan.cpp)
+  target_include_directories(poly_solo_tree16_leviathan_test PRIVATE ${S}/poly)
+  target_compile_definitions(poly_solo_tree16_leviathan_test PRIVATE STRATA_POLY_SOLO_TREE16_STANDALONE=1)
+  target_link_libraries(poly_solo_tree16_leviathan_test PRIVATE Threads::Threads)
   add_executable(poly_basinkv_host_test ${S}/poly/basinkv_host_test.cpp ${S}/poly/basinkv.cpp)
   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_executable(poly_nemochonk_metal_test poly_tests/nemochonk_metal_test.cpp
@@ -437,6 +442,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(sampler_guard_test PROPERTIES LABELS "metal;poly;cpu")
     add_test(NAME sampler_fast_topp_test COMMAND sampler_fast_topp_test)
     set_tests_properties(sampler_fast_topp_test PROPERTIES LABELS "metal;poly;cpu")
+    add_test(NAME poly_solo_tree16_leviathan_test COMMAND poly_solo_tree16_leviathan_test)
+    set_tests_properties(poly_solo_tree16_leviathan_test PROPERTIES LABELS "metal;poly;cpu")
     add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
   endif()
 endif()

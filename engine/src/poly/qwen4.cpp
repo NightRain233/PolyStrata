@@ -1811,18 +1811,18 @@ void Qwen4::load_geometry() {
         if (has_tree_w_env) tree_width_ = std::atoi(tree_w_env);
 #if defined(STRATA_GPU_METAL)
         {
-            const char* mtv = std::getenv("STRATA_METAL_TREE_VERIFY");
-            const bool want_tree16 = (mtv && mtv[0] == '1');
-            if (want_tree16 && !opt_.draft_model.empty() && opt_.metal_optimize &&
+            const SoloTree16Mode t16_mode =
+                parse_metal_tree_verify_env(strata::poly::env::env_str("STRATA_METAL_TREE_VERIFY"));
+            if (t16_mode != SoloTree16Mode::kOff && !opt_.draft_model.empty() && opt_.metal_optimize &&
                 metal_detail::hw_topo().is_apple10 && opt_.window != 1 && ro_verify_en_ &&
                 !basinkv_on() && kv_ring() == 0 && !loop_on() && !opt_.dump) {
                 tree16_en_ = true;
-                int raw_n = 8;
-                if (const char* e = std::getenv("STRATA_METAL_TREE_MAX_N"); e && *e) raw_n = std::atoi(e);
-                tree16_max_nodes_ = (raw_n >= 14) ? 16 : ((raw_n >= 10) ? 12 : 8);
+                tree16_residual_en_ = (t16_mode == SoloTree16Mode::kResidual);
+                tree16_max_nodes_ = resolve_solo_tree16_max_nodes(
+                    t16_mode, strata::poly::env::env_str("STRATA_METAL_TREE_MAX_N"));
                 tree16_width_ = std::clamp(has_tree_w_env ? tree_width_ : 3, 2, 4);
                 tree16_temp_ = std::clamp(tree_temp_, 0.05f, 4.0f);
-                tree16_decay_ = std::clamp(tree_decay_, 0.50f, 1.0f);
+                tree16_decay_ = std::clamp((!has_tree_d_env && tree16_residual_en_) ? 0.90f : tree_decay_, 0.50f, 1.0f);
                 if (Guesses::tree16_adapt_enabled()) {
                     if (!has_tree_d_env) tree16_decay_ = 0.90f;
                     tree16_width_d0_ = 6;
@@ -22560,7 +22560,7 @@ bool Qwen4::tree16_verify_active(int t) const {
         t > rows_ || t > buf_rows_ || t > std::min(wlogits_rows_, d_picks_rows_) ||
         rows_of_ || in_read_ || in_keep_replay_ || !images_.empty())
         return false;
-    if (dflash2_draw_context().temperature > 0.0f) return false;
+    if (dflash2_draw_context().temperature > 0.0f && !tree16_residual_en_) return false;
     if (qsa_sel_cap_ <= 0) return false;
     if (tree16_has_dense_only_attn_ && pos_ + t > qsa_sel_cap_) return false;
     return pos_ + t <= opt_.max_context;
