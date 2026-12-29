@@ -147,6 +147,16 @@ class _Nvml:
             pass
         return None
 
+    def read_mem(self):
+        out = {}
+        m = self.Mem()
+        try:
+            if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
+                out["mem_used"], out["mem_total"] = m.used, m.total
+        except (AttributeError, OSError):
+            pass
+        return out
+
     def read(self):
         out = {}
         u = self.Util()
@@ -156,12 +166,7 @@ class _Nvml:
                 out["mem_util"] = u.memory
         except (AttributeError, OSError):
             pass
-        m = self.Mem()
-        try:
-            if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
-                out["mem_used"], out["mem_total"] = m.used, m.total
-        except (AttributeError, OSError):
-            pass
+        out.update(self.read_mem())
         out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
         mw = self._uint("nvmlDeviceGetPowerUsage")
         out["power"] = mw / 1000.0 if mw is not None else None
@@ -1643,7 +1648,7 @@ def free_vram_mib(index=0, amd=False):
     if isinstance(g, _Intel) and g.integrated:
         free = g.shared_free()
         return int(free >> 20) if free is not None else None
-    r = g.read()
+    r = g.read_mem() if hasattr(g, "read_mem") else g.read()
     if r.get("mem_total") is None or r.get("mem_used") is None:
         return None
     return int((r["mem_total"] - r["mem_used"]) >> 20)

@@ -2589,10 +2589,11 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
             self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
             self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--max-context", "32768", "--vision", "--kv-grow"])))
 
-            # apply_vision_defaults turns on elastic, elastic_release_after_encode, and vram_elastic
+            # apply_vision_defaults turns on elastic, elastic_release_after_encode, fast_warmup, and vram_elastic
             applied = S.apply_vision_defaults(self._cfg())
             self.assertIs(applied["vision"]["elastic"], True)
             self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+            self.assertIs(applied["vision"]["fast_warmup"], True)
             self.assertIs(applied["vram_elastic"], True)
 
             # Service._vision_up skips 0.2 s sleep iff vram_free_mib >= 1536 (both Vision and ElasticVision)
@@ -2699,9 +2700,10 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
                 self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
                 self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
                 self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
-                # Non-batch plain NVIDIA config must NOT receive elastic_release_after_encode
+                # Non-batch plain NVIDIA config must NOT receive elastic_release_after_encode or fast_warmup
                 plain = S.apply_vision_defaults(self._cfg(args=["--max-context", "32768", "--vision"]))
                 self.assertNotIn("elastic_release_after_encode", plain["vision"])
+                self.assertNotIn("fast_warmup", plain["vision"])
                 svc, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, elastic_mib=2048)
                 with mock.patch("serve.server.time.sleep") as m_sleep:
                     svc._vision_up()
@@ -2751,10 +2753,11 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
                     self.assertFalse(S.vision_on_demand_by_default(cfg_m))
                     if label != "non_poly_strata":
                         self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_m))
-            # Non-poly plain NVIDIA config does NOT get elastic_release_after_encode
+            # Non-poly plain NVIDIA config does NOT get elastic_release_after_encode or fast_warmup
             non_poly_plain = S.apply_vision_defaults(self._cfg(exe="C:/e/strata.exe", args=["--vision"]))
             self.assertIs(non_poly_plain["vision"]["elastic"], True)
             self.assertNotIn("elastic_release_after_encode", non_poly_plain["vision"])
+            self.assertNotIn("fast_warmup", non_poly_plain["vision"])
 
     def test_explicit_overrides_rollback_and_allow_win8g_default(self):
         import serve.server as S
@@ -2767,14 +2770,24 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
                 self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": explicit_mib}, 1024), explicit_mib)
                 self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": explicit_mib}, 16384), explicit_mib)
 
-            # 2. Explicit vision.elastic=False and vision.elastic_release_after_encode=False always win
+            # 2. Explicit vision.elastic=False, elastic_release_after_encode=False, and fast_warmup=False/None win
             opt_out_el = S.apply_vision_defaults(self._cfg(vision={"elastic": False}))
             self.assertIs(opt_out_el["vision"]["elastic"], False)
             self.assertNotIn("elastic_release_after_encode", opt_out_el["vision"])
+            self.assertNotIn("fast_warmup", opt_out_el["vision"])
 
             opt_out_rel = S.apply_vision_defaults(self._cfg(vision={"elastic_release_after_encode": False}))
             self.assertIs(opt_out_rel["vision"]["elastic"], True)
             self.assertIs(opt_out_rel["vision"]["elastic_release_after_encode"], False)
+            self.assertIs(opt_out_rel["vision"]["fast_warmup"], True)
+
+            opt_out_fw = S.apply_vision_defaults(self._cfg(vision={"fast_warmup": False}))
+            self.assertIs(opt_out_fw["vision"]["elastic"], True)
+            self.assertIs(opt_out_fw["vision"]["elastic_release_after_encode"], True)
+            self.assertIs(opt_out_fw["vision"]["fast_warmup"], False)
+
+            opt_none_fw = S.apply_vision_defaults(self._cfg(vision={"fast_warmup": None}))
+            self.assertIsNone(opt_none_fw["vision"]["fast_warmup"])
 
             # 3. Vision(..., allow_win8g_default=False) keeps 2048 and sleep(0.2) unless explicit env =1
             v_dis = self._make_real_vision({**vis, "elastic": True}, allow_win8g_default=False)
@@ -2916,6 +2929,7 @@ class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
             self.assertFalse(S.vision_on_demand_by_default(cfg_at0))
             plain_at0 = S.apply_vision_defaults(self._cfg(args=["--vision"], env={"STRATA_CUDA_AUTOTUNE": "0"}))
             self.assertNotIn("elastic_release_after_encode", plain_at0["vision"])
+            self.assertNotIn("fast_warmup", plain_at0["vision"])
             m_run.assert_not_called()
 
         # 2. cfg["env"] carrying STRATA_VISION_CUDA_ELASTIC_BUDGET="0" overrides os.environ="1"

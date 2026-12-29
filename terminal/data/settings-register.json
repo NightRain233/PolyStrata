@@ -51031,6 +51031,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_VMM_INPLACE_RESIZE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 990,
+     "backend": "cuda",
+     "fn": "env::env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "In-place O(delta) CUDA VMM expert-cache resize in Engine::resize_card_cache() with pinned double-buffered delta uploads in Engine::grow_cache() (graduation-candidate; engine/src/poly/cuda_vmm_inplace_resize.hpp, engine/src/poly/engine.cpp). Default ON strictly on sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in default OFF on all other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back to full-arena wipe+refill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_WIDE_Q6K_R128",
    "backends": [
     "cuda"

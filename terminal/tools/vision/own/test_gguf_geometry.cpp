@@ -4,6 +4,7 @@
 // Exit 0 when every check passes.  A real mmproj given on the command line is parsed and its geometry printed; the two known Qwen
 // towers (27 layers, width 1152, out 2560 or 2048) are also checked against the numbers read from their headers.
 #include "own_reader.h"
+#include "vit_f16.h"
 #include "vit_geometry.h"
 #include "vit_gpu.h"
 
@@ -189,6 +190,21 @@ int main(int argc, char** argv) {
         CHECK(t && g.read_f32(*t, v, err) && v[0] == 1.0f && v[1] == -2.0f && v[2] == 0.25f && v[3] == 3.5f);
         t = g.tensor("t.f32");
         CHECK(t && g.read_f32(*t, v, err) && v[3] == 3.5f);
+        {
+            std::vector<uint8_t> raw_f32((size_t) t->nbytes);
+            CHECK(g.read_raw(*t, raw_f32.data(), err));
+#if !defined(_WIN32)
+            CHECK(g.mapped_data() != nullptr);
+            CHECK(g.tensor_ptr(*t) != nullptr);
+            CHECK(std::memcmp(raw_f32.data(), g.tensor_ptr(*t), (size_t) t->nbytes) == 0);
+#else
+            CHECK(g.mapped_data() == nullptr);
+#endif
+            std::vector<uint8_t> slice(8);
+            CHECK(g.read_raw_slice(*t, 4, slice.data(), 8, err));
+            CHECK(std::memcmp(raw_f32.data() + 4, slice.data(), 8) == 0);
+            CHECK(!g.read_raw_slice(*t, t->nbytes, slice.data(), 4, err));
+        }
         t = g.tensor("t.bf16");
         CHECK(t && g.read_f32(*t, v, err) && v[1] == -2.0f && v[2] == 0.25f);
         t = g.tensor("t.q8");
@@ -209,12 +225,17 @@ int main(int argc, char** argv) {
         CHECK(g.tensor("nope") == nullptr);
         CHECK(std::fabs(gguf_f16_to_f32(0x0001) - 5.9604645e-08f) < 1e-12f);   // the smallest subnormal half
         CHECK(gguf_f16_to_f32(0x7C00) > 1e30f);                                // inf
+        // Release mapping & handle before overwriting tmp (required on Windows); close() is idempotent.
+        g.close();
+        g.close();
+        CHECK(g.mapped_data() == nullptr);
         // not a GGUF / cut short
         FILE* bad = std::fopen(tmp.c_str(), "wb");
         if (bad) { std::fwrite("GGUF", 1, 4, bad); std::fclose(bad); }
         Gguf g2;
         CHECK(!g2.open(tmp, err));
         CHECK(!g2.open(tmp + ".missing", err));
+        g2.close();
         std::remove(tmp.c_str());
     }
 
@@ -281,7 +302,38 @@ int main(int argc, char** argv) {
         CHECK(pg.patch == 2 && pg.merge == 2 && pg.out_dim == 12 && pg.merger_in == 32);
         CHECK(pg.patch_merger_out == 8 && pg.merger_hidden == 12 && pg.img_break && pg.pre_ln && pg.gated_ffn);
         CHECK(vit_geometry_supported(pg, why));
+        g.close();
         std::remove(tmp.c_str());
+    }
+
+    // --- 1c. chunked BF16 -> F16 range/error scan matches whole-tensor scan bit-for-bit ---
+    {
+        std::vector<uint16_t> all(65536);
+        for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<uint16_t>(i);
+        const Bf16F16Count whole = bf16_count_f16(all.data(), (long long) all.size());
+        const long long whole_ov = bf16_count_beyond_f16(all.data(), (long long) all.size());
+        CHECK(whole.overflow == whole_ov && !bf16_matrix_fits_f16(whole.overflow));
+        Bf16F16Count chunked{};
+        long long chunked_ov = 0;
+        const size_t step = 4093;  // prime chunk size exercises arbitrary split boundaries
+        for (size_t off = 0; off < all.size(); off += step) {
+            const size_t cnt = std::min(step, all.size() - off);
+            bf16_count_merge(chunked, bf16_count_f16(all.data() + off, (long long) cnt));
+            chunked_ov += bf16_count_beyond_f16(all.data() + off, (long long) cnt);
+        }
+        CHECK(chunked.not_exact == whole.not_exact);
+        CHECK(chunked.overflow == whole.overflow);
+        CHECK(chunked.max_abs_error == whole.max_abs_error);
+        CHECK(chunked_ov == whole_ov);
+        // Subnormal + in-range normal values must all fit in F16 across chunks.
+        std::vector<uint16_t> in_range = {0x0000, 0x0001, 0x3F80, 0xBF80, 0x477F, 0xC77F};
+        Bf16F16Count ir_whole = bf16_count_f16(in_range.data(), (long long) in_range.size());
+        Bf16F16Count ir_chunked{};
+        for (size_t off = 0; off < in_range.size(); off += 2) {
+            bf16_count_merge(ir_chunked, bf16_count_f16(in_range.data() + off, 2));
+        }
+        CHECK(ir_whole.overflow == 0 && ir_chunked.overflow == 0 && bf16_matrix_fits_f16(ir_chunked.overflow));
+        CHECK(ir_chunked.not_exact == ir_whole.not_exact && ir_chunked.max_abs_error == ir_whole.max_abs_error);
     }
 
     // --- 2. real mmproj files given on the command line ---

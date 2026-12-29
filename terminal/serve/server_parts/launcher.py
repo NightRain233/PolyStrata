@@ -571,19 +571,22 @@ def apply_vision_defaults(cfg: dict) -> dict:
         cfg["vision"] = vis
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}
+    eff_env = _srv()._effective_env(cfg, None)
     if (
         _srv().sys.platform == "win32"
         and _srv().poly_engine(cfg)
-        and "elastic_release_after_encode" not in cfg["vision"]
         and (
             is_win8g_poly
             or (
-                _srv()._parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _srv()._effective_env(cfg, None)) is True
+                _srv()._parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", eff_env) is True
                 and _srv()._is_win_sm120_8g_wddm_gpu(cfg)
             )
         )
     ):
-        cfg["vision"]["elastic_release_after_encode"] = True
+        if "elastic_release_after_encode" not in cfg["vision"]:
+            cfg["vision"]["elastic_release_after_encode"] = True
+        if not _srv()._cuda_autotune_off(eff_env):
+            cfg["vision"].setdefault("fast_warmup", True)
     if _srv().VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
         cfg["vram_elastic"] = True                     # the cache gives the reader its room when a picture comes; nothing is held back before
         return cfg

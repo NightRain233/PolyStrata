@@ -13,6 +13,7 @@
 #include "cold_lut_cache.hpp"
 #include "cuda_cold_r1_policy.hpp"
 #include "cuda_hw_topo.hpp"
+#include "cuda_vmm_inplace_resize.hpp"
 #include "basinkv.hpp"
 #include "demote_reclaim.hpp"
 #include "device_pick.hpp"
@@ -980,6 +981,86 @@ bool resolve_cuda_agg_async_overlap_enabled() noexcept {
 #endif
     return resolve_cuda_agg_async_overlap(std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_OVERLAP"), tier_default);
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+// In-place O(delta) CUDA VMM resize in resize_card_cache() (default ON strictly on verified
+// sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in elsewhere; explicit env overrides).
+bool resolve_cuda_vmm_inplace_resize_enabled() noexcept {
+    const int ov = env::env_tri("STRATA_POLY_CUDA_VMM_INPLACE_RESIZE");
+    if (ov >= 0) return ov != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_vmm_inplace_resize;
+}
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+struct CudaPinnedOps {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool ev_ok = false;
+
+    explicit CudaPinnedOps(cudaStream_t st, bool want_events) : stream(st) {
+        if (!want_events) return;
+        if (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess) {
+            ev_ok = true;
+        } else {
+            (void) cudaGetLastError();
+            for (int s = 0; s < 2; ++s) {
+                if (ev[s]) {
+                    (void) cudaEventDestroy(ev[s]);
+                    ev[s] = nullptr;
+                }
+            }
+        }
+    }
+    ~CudaPinnedOps() noexcept {
+        for (int s = 0; s < 2; ++s) {
+            if (ev[s]) {
+                (void) cudaEventDestroy(ev[s]);
+                ev[s] = nullptr;
+            }
+        }
+    }
+    CudaPinnedOps(const CudaPinnedOps&) = delete;
+    CudaPinnedOps& operator=(const CudaPinnedOps&) = delete;
+    CudaPinnedOps(CudaPinnedOps&& o) noexcept
+        : stream(o.stream), ev{o.ev[0], o.ev[1]}, ev_ok(o.ev_ok) {
+        o.ev[0] = nullptr;
+        o.ev[1] = nullptr;
+        o.ev_ok = false;
+    }
+    CudaPinnedOps& operator=(CudaPinnedOps&&) = delete;
+
+    uint8_t* alloc(size_t bytes) noexcept {
+        if (!ev_ok || bytes == 0) return nullptr;
+        void* ptr = nullptr;
+        if (cudaMallocHost(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(ptr);
+    }
+    void free(uint8_t* ptr) noexcept {
+        if (ptr) (void) cudaFreeHost(ptr);
+    }
+    void wait_slot(int slot) {
+        ck(cudaEventSynchronize(ev[slot]), "pinned expert cache upload wait");
+    }
+    void submit_slot(int slot, uint8_t* dev_dst, const uint8_t* host_src, size_t bytes) {
+        ck(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream),
+           "pinned expert cache upload");
+        const cudaError_t er = cudaEventRecord(ev[slot], stream);
+        if (er != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream);
+            ck(er, "pinned expert cache upload event");
+        }
+    }
+    void sync_all() noexcept {
+        if (stream) (void) cudaStreamSynchronize(stream);
+    }
+};
+#endif
 
 bool resolve_bell_prearm_enabled() noexcept {
     if (const char* v = env::env_nonempty_str("STRATA_POLY_BELL_PREARM")) return draft_graph_flag_on(v);
@@ -10720,72 +10801,6 @@ void Engine::fill_expert_cache() {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     constexpr size_t kPinChunk = size_t(16) << 20;
-    struct CudaPinnedOps {
-        cudaStream_t stream = nullptr;
-        cudaEvent_t ev[2] = {nullptr, nullptr};
-        bool ev_ok = false;
-
-        explicit CudaPinnedOps(cudaStream_t st, bool want_events) : stream(st) {
-            if (!want_events) return;
-            if (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
-                cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess) {
-                ev_ok = true;
-            } else {
-                (void) cudaGetLastError();
-                for (int s = 0; s < 2; ++s) {
-                    if (ev[s]) {
-                        (void) cudaEventDestroy(ev[s]);
-                        ev[s] = nullptr;
-                    }
-                }
-            }
-        }
-        ~CudaPinnedOps() noexcept {
-            for (int s = 0; s < 2; ++s) {
-                if (ev[s]) {
-                    (void) cudaEventDestroy(ev[s]);
-                    ev[s] = nullptr;
-                }
-            }
-        }
-        CudaPinnedOps(const CudaPinnedOps&) = delete;
-        CudaPinnedOps& operator=(const CudaPinnedOps&) = delete;
-        CudaPinnedOps(CudaPinnedOps&& o) noexcept
-            : stream(o.stream), ev{o.ev[0], o.ev[1]}, ev_ok(o.ev_ok) {
-            o.ev[0] = nullptr;
-            o.ev[1] = nullptr;
-            o.ev_ok = false;
-        }
-        CudaPinnedOps& operator=(CudaPinnedOps&&) = delete;
-
-        uint8_t* alloc(size_t bytes) noexcept {
-            if (!ev_ok || bytes == 0) return nullptr;
-            void* ptr = nullptr;
-            if (cudaMallocHost(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
-                (void) cudaGetLastError();
-                return nullptr;
-            }
-            return static_cast<uint8_t*>(ptr);
-        }
-        void free(uint8_t* ptr) noexcept {
-            if (ptr) (void) cudaFreeHost(ptr);
-        }
-        void wait_slot(int slot) {
-            ck(cudaEventSynchronize(ev[slot]), "pinned expert cache upload wait");
-        }
-        void submit_slot(int slot, uint8_t* dev_dst, const uint8_t* host_src, size_t bytes) {
-            ck(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream),
-               "pinned expert cache upload");
-            const cudaError_t er = cudaEventRecord(ev[slot], stream);
-            if (er != cudaSuccess) {
-                (void) cudaStreamSynchronize(stream);
-                ck(er, "pinned expert cache upload event");
-            }
-        }
-        void sync_all() noexcept {
-            if (stream) (void) cudaStreamSynchronize(stream);
-        }
-    };
 
     size_t pinned_layer_bytes = 0;
     for (size_t li0 = 0; li0 < taken.size();) {
@@ -11779,23 +11794,23 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
-    {
 #if !defined(STRATA_GPU_SYCL)
-        bool mxfp8_would_run = false;
-        if (moe_mxfp8::enabled() && moe_mxfp8::device_supported() && card_route_supported() &&
-            (n_embd_ % 128) == 0 && (n_ff_exp_ % 128) == 0 && !opt_.dump && !split_ && n_moe_ > 0) {
-            for (const Layer& L : layers_) {
-                if (L.moe_cache && L.gu_type == 8u && L.u_type == 8u && L.d_type == 8u &&
-                    L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty()) {
-                    mxfp8_would_run = true;
-                    break;
-                }
+    bool mxfp8_would_run = false;
+    if (moe_mxfp8::enabled() && moe_mxfp8::device_supported() && card_route_supported() &&
+        (n_embd_ % 128) == 0 && (n_ff_exp_ % 128) == 0 && !opt_.dump && !split_ && n_moe_ > 0) {
+        for (const Layer& L : layers_) {
+            if (L.moe_cache && L.gu_type == 8u && L.u_type == 8u && L.d_type == 8u &&
+                L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty()) {
+                mxfp8_would_run = true;
+                break;
             }
         }
-        const bool mxfp8_mode_changed = (mxfp8_experts_on_ != mxfp8_would_run);
+    }
+    const bool mxfp8_mode_changed = (mxfp8_experts_on_ != mxfp8_would_run);
 #else
-        constexpr bool mxfp8_mode_changed = false;
+    constexpr bool mxfp8_mode_changed = false;
 #endif
+    {
         if (exp_ != nullptr && all_cached() && !prompt_lent_ && !work_lent_ && !stage_decode_lent_ &&
             !loan_ret_.active() && !swaps_in_flight() && refill_.empty() &&
             !(stage_trims_ && stage_ && stage_full_ > stage_bytes_) && !mxfp8_mode_changed) {
@@ -12038,6 +12053,270 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         invalidate_midgen_vram_poll_cache();
         return;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    {
+        CudaVmmInplaceEligibility vmm_elig{};
+        vmm_elig.enabled = resolve_cuda_vmm_inplace_resize_enabled();
+        vmm_elig.vmm = vmm_;
+        vmm_elig.has_exp = (exp_ != nullptr);
+        vmm_elig.slab_experts = slab_experts_enabled();
+        vmm_elig.mxfp8_mode_changed = mxfp8_mode_changed;
+        vmm_elig.all_cached = all_cached();
+        vmm_elig.freeze_experts = freeze_experts_;
+        vmm_elig.prompt_lent = prompt_lent_;
+        vmm_elig.work_lent = work_lent_;
+        vmm_elig.stage_decode_lent = stage_decode_lent_;
+        vmm_elig.stage_trims = stage_trims_;
+        vmm_elig.stage_full = stage_full_;
+        vmm_elig.stage_bytes = stage_bytes_;
+
+        if (cuda_vmm_inplace_resize_eligible(vmm_elig)) {
+            fill_now();
+            if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
+            sync_st("resize");
+            std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
+
+            size_t all_bytes = 0;
+            for (const Layer& L : layers_) {
+                if (L.trade >= 0) all_bytes += L.slot_bytes * (size_t) n_expert_;
+            }
+
+            if (all_bytes > 0 && arena_.mapped > 0) {
+                size_t free_b = 0, total_b = 0;
+                ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+                const VramBudgetSnapshot pre_snap = query_vram_snapshot(0, /*force=*/true);
+                int new_reserve_mib = new_reserve_opt >= 0 ? std::max(new_reserve_opt, 256)
+                                                           : default_reserve_mib(total_b, ram_tight_);
+#if defined(_WIN32)
+                wddm_small_gpu_ = total_b <= (size_t(10) << 30);
+                if (post_cache_budget_ && new_reserve_opt < 0 && expert_cap_ < 0 && wddm_small_gpu_) {
+                    new_reserve_mib = wddm_small_gpu_auto_reserve_mib(opt_.batch);
+                }
+#endif
+                const PostCacheVramBreakdown pc_bd = post_cache_vram_breakdown();
+                const bool solo_graphs_live =
+                    recorded_ || !graphs_.empty() || !rec_made_.empty() || arch_graph_count() > 0;
+                const bool batch_graphs_live = !step_used_.empty();
+                const size_t post_cache = cuda_vmm_inplace_remaining_post_cache_bytes(CudaVmmPostCacheInput{
+                    pc_bd.extra, pc_bd.graphs, pc_bd.draft, pc_bd.batch, pc_bd.dmtp, pc_bd.screen, pc_bd.stage,
+                    expert_cap_, solo_graphs_live, batch_graphs_live});
+                const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+
+                const auto finish_inplace = [&](bool is_pool_budget) {
+                    prompt_cut_ = prompt_lends_
+                                      ? ((!prompt_lent_ ? prompt_map_.mapped : 0) +
+                                         (work_map_.base && !work_lent_ ? work_map_.mapped : 0))
+                                      : 0;
+                    stage_cut_ = 0;
+                    carry_cut_ = 0;
+                    if (is_pool_budget) {
+                        const size_t stage_slack = (size_t(opt_.stage_mib > 0 ? opt_.stage_mib : 128) + 8) << 20;
+                        const size_t pool_reserve =
+                            (stage_map_.base || !mmq_)
+                                ? 0
+                                : (stage_pool_bytes_ > 0 && stage_bytes_ > 0
+                                       ? std::min(stage_slack, up_to(stage_bytes_ + 256 + kTail, pg_))
+                                       : stage_slack);
+                        const size_t pool_total = arena_.mapped + vpool_bytes();
+                        budget_ = (pool_total > pool_reserve ? pool_total - pool_reserve : arena_.mapped) + other_rows();
+                        for (const Kv& k : kv_) budget_ += k.mapped;
+                        for (const Kv& k : kv_lazy_) budget_ += k.mapped;
+                    } else {
+                        held_is_budget();
+                    }
+                    trim_stage();
+                    ensure_stage();
+                    if (prompt_lends_ && all_cached() && (prompt_lent_ || work_lent_)) {
+                        take_prompt(rows_);
+                        if (two_scratch_) use_scratch(false);
+                        prompt_cut_ = (!prompt_lent_ ? prompt_map_.mapped : 0) +
+                                      (work_map_.base && !work_lent_ ? work_map_.mapped : 0);
+                    }
+                    if (was_all_cached != all_cached()) {
+                        invalidate_card_moe_graphs();
+                        if (was_all_cached && !all_cached() && mmq_ && !h_stage_[0]) stage_pins();
+                    }
+                    if (!all_cached() && opt_.ram_experts_mib >= 0 && !pool_ && !bounded_pinned_) {
+                        if (soft_mmap_ || init_unbounded_cold_pool(true)) {
+                            std::vector<uint8_t> keep = ram_keep();
+                            std::lock_guard<std::mutex> l(swap_m_);
+                            kept_.swap(keep);
+                        }
+                    }
+                    recompute_outside_bytes();
+                    refresh_stage_uncached();
+                    start_swaps();
+                    if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
+                    invalidate_midgen_vram_poll_cache();
+                };
+
+                if (pool_on_ && pool_claimed_) {
+                    const bool over_max_vram =
+                        max_vram_bytes > 0 && engine_vram_used_bytes(&pre_snap) > max_vram_bytes;
+                    if (!over_max_vram) {
+                        const size_t target_reserve = size_t(new_reserve_mib) << 20;
+                        const size_t cap_total =
+                            stage_pool_bytes_ > 0 ? up_to(stage_pool_bytes_, pg_) : pool_cap_bytes_;
+                        const size_t held_total = pool_bytes_total();
+                        const size_t room_cap = cap_total > held_total ? cap_total - held_total : 0;
+                        const VpoolResizePlan vpp =
+                            plan_vpool_resize(pre_snap, vram_physical_, target_reserve, pg_, room_cap);
+                        bool pool_handled = true;
+                        if (vpp.release_bytes > 0) {
+                            const size_t need_rel =
+                                (size_t) std::min<uint64_t>(vpp.release_bytes, (uint64_t) SIZE_MAX);
+                            if (vpool_bytes() < need_rel) {
+                                const size_t need_unmap = need_rel - vpool_bytes();
+                                if (need_unmap + kArenaPiece > arena_.mapped || need_unmap + kTail >= arena_.mapped) {
+                                    pool_handled = false;
+                                } else {
+                                    shrink_cache(need_unmap);
+                                }
+                            }
+                            if (pool_handled && vpool_bytes() > 0) {
+                                size_t rel = 0;
+                                vpool_release(need_rel, &rel);
+                                dxgi_reclaim_.note_reclaim(pre_snap.dxgi_valid, pre_snap.dxgi_usage_bytes, rel);
+                            }
+                        } else {
+                            if (pg_ > 0 && vpp.claim_cap_bytes >= pg_) {
+                                size_t add_cap =
+                                    (size_t) std::min<uint64_t>(vpp.claim_cap_bytes, (uint64_t) SIZE_MAX);
+                                if (max_vram_bytes > 0) {
+                                    const uint64_t cap_headroom =
+                                        vram_saturating_sub(max_vram_bytes, engine_vram_used_bytes(&pre_snap));
+                                    add_cap = std::min<size_t>(
+                                        add_cap,
+                                        static_cast<size_t>(std::min<uint64_t>(cap_headroom, (uint64_t) SIZE_MAX)));
+                                }
+                                size_t claimed = 0;
+                                const size_t limit_pool = vpool_bytes() + add_cap;
+                                if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
+                                    const size_t before_bytes = vpool_bytes();
+                                    vpool_claim(add_cap);
+                                    claimed = vpool_bytes() - before_bytes;
+                                }
+                                dxgi_reclaim_.note_alloc(claimed);
+                            }
+                            const size_t stage_slack =
+                                (size_t(opt_.stage_mib > 0 ? opt_.stage_mib : 128) + 8) << 20;
+                            const size_t pool_reserve =
+                                (stage_map_.base || !mmq_)
+                                    ? 0
+                                    : (stage_pool_bytes_ > 0 && stage_bytes_ > 0
+                                           ? std::min(stage_slack, up_to(stage_bytes_ + 256 + kTail, pg_))
+                                           : stage_slack);
+                            const size_t avail_pool =
+                                vpool_bytes() > pool_reserve ? vpool_bytes() - pool_reserve : 0;
+                            const size_t max_arena = std::min(all_bytes + kTail, arena_.reserved);
+                            const size_t min_pool_grow = pg_ > 0 ? std::min(kArenaPiece, pg_) : kArenaPiece;
+                            if (avail_pool >= min_pool_grow && arena_.mapped < max_arena) {
+                                const size_t add = std::min(max_arena - arena_.mapped, avail_pool);
+                                (void) grow_cache(add, /*later=*/false, /*exact_reserve_margin=*/0,
+                                                  /*use_pinned_uploader=*/true, /*use_fill_ranking=*/true);
+                            }
+                        }
+                        if (pool_handled) {
+                            opt_.vram_reserve_mib = new_reserve_opt;
+                            reserve_mib_ = new_reserve_mib;
+                            reset_wddm_state_after_resize();
+                            if (wddm_cliff_cap_ == 0) {
+                                wddm_claim_budget_b_ = 0;
+                                wddm_claim_budget_ms_ = 0;
+                            }
+                            reset_vram_poll_state();
+                            finish_inplace(/*is_pool_budget=*/true);
+                            return;
+                        }
+                    }
+                } else {
+                    // Match baseline full-wipe (reset_wddm_state_after_resize() before refill):
+                    // clear any stale pre-exit WDDM cliff cap BEFORE clamping free_b so an explicit
+                    // VRAM resize/restore observes live DXGI headroom (vmm_map_wddm_guarded() will
+                    // re-learn a fresh cap if an external GPU contender is still active).
+                    reset_wddm_state_after_resize();
+                    if (vram_physical_) free_b = sizing_free_bytes(free_b);
+                    free_b = cuda_uma_clamp_free(free_b, total_b);
+                    free_b = wddm_clamp_free_bytes(free_b);
+
+                    const size_t reserve = (size_t(new_reserve_mib) << 20) + post_cache;
+                    CudaVmmInplacePlanInput pin{};
+                    pin.elig = vmm_elig;
+                    pin.held_bytes = arena_.mapped;
+                    pin.free_bytes = free_b;
+                    pin.reserve_bytes = reserve;
+                    pin.all_bytes = all_bytes;
+                    pin.arena_reserved_bytes = arena_.reserved;
+                    pin.piece_bytes = kArenaPiece;
+                    pin.grain_bytes = grain_;
+                    pin.tail_bytes = kTail;
+#ifdef STRATA_VMM_EQUAL_PIECES
+                    pin.equal_pieces = arena_.equal || vmm_equal_pieces();
+#endif
+                    if (stage_pool_bytes_ > 0) {
+                        const size_t kv_now = total_kv_mapped_bytes();
+                        pin.has_stage_pool_cap = true;
+                        pin.stage_pool_cap_bytes = stage_pool_bytes_ > kv_now ? stage_pool_bytes_ - kv_now : 0;
+                    }
+                    if (max_vram_bytes > 0) {
+                        const uint64_t non_arena_used =
+                            vram_saturating_sub(pre_snap.engine_used_bytes, static_cast<uint64_t>(arena_.mapped));
+                        const size_t raw_avail =
+                            free_b > SIZE_MAX - arena_.mapped ? SIZE_MAX : free_b + arena_.mapped;
+                        const size_t req_target =
+                            raw_avail > reserve ? std::min(all_bytes + kTail, raw_avail - reserve) : 0;
+                        const MaxVramCacheCapResult cap = clamp_cache_budget_to_max_vram(
+                            static_cast<uint64_t>(req_target), max_vram_bytes, non_arena_used,
+                            static_cast<uint64_t>(post_cache), pre_snap.vpool_bytes);
+                        pin.has_max_vram_cap = true;
+                        pin.max_vram_cap_bytes =
+                            static_cast<size_t>(std::min<uint64_t>(cap.capped_cache_bytes, (uint64_t) SIZE_MAX));
+                    }
+
+                    const CudaVmmInplacePlan vplan = plan_cuda_vmm_inplace_resize(pin);
+                    if (vplan.action == CudaVmmResizeAction::ShrinkInPlace) {
+                        const size_t before_mapped = arena_.mapped;
+                        shrink_cache(vplan.need_shrink_bytes);
+                        const size_t freed = before_mapped > arena_.mapped ? before_mapped - arena_.mapped : 0;
+                        if (freed > 0) {
+                            dxgi_reclaim_.note_reclaim(pre_snap.dxgi_valid, pre_snap.dxgi_usage_bytes, freed);
+                        }
+                        opt_.vram_reserve_mib = new_reserve_opt;
+                        reserve_mib_ = new_reserve_mib;
+                        reset_wddm_state_after_resize();
+                        reset_vram_poll_state();
+                        finish_inplace(/*is_pool_budget=*/false);
+                        return;
+                    }
+                    if (vplan.action == CudaVmmResizeAction::GrowInPlace) {
+                        opt_.vram_reserve_mib = new_reserve_opt;
+                        reserve_mib_ = new_reserve_mib;
+                        reset_wddm_state_after_resize();
+                        reset_vram_poll_state();
+                        const size_t before_mapped = arena_.mapped;
+                        (void) grow_cache(vplan.need_grow_bytes, /*later=*/false,
+                                          /*exact_reserve_margin=*/reserve, /*use_pinned_uploader=*/true,
+                                          /*use_fill_ranking=*/true);
+                        if (arena_.mapped > before_mapped) {
+                            dxgi_reclaim_.note_alloc(arena_.mapped - before_mapped);
+                        }
+                        finish_inplace(/*is_pool_budget=*/false);
+                        return;
+                    }
+                    if (vplan.action == CudaVmmResizeAction::NoOp) {
+                        opt_.vram_reserve_mib = new_reserve_opt;
+                        reserve_mib_ = new_reserve_mib;
+                        reset_wddm_state_after_resize();
+                        reset_vram_poll_state();
+                        finish_inplace(/*is_pool_budget=*/false);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+#endif
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     trim_dropped_slot_.clear();
@@ -14017,10 +14296,14 @@ size_t Engine::other_rows() const {
 // keeps what was mapped.  Returns the experts it took.  `later`: the follower uploads them while the answer is
 // written (follow()), in place of a wait here: 57 ms for the 148 experts Gemma 4 lent a read's staging buffer.
 // Options::lock_experts: an expert that comes back this way keeps its slot in the mirror (refills_mirror()).
-int Engine::grow_cache(size_t bytes, bool later) {
+int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bool use_pinned_uploader,
+                       bool use_fill_ranking) {
     if (slab_experts_enabled()) {
         if (freeze_experts_) return 0;
         (void) later;
+        (void) exact_reserve_margin;
+        (void) use_pinned_uploader;
+        (void) use_fill_ranking;
         const int added = slab_grow_to(slab_total_cap() + bytes);
         if (added > 0) held_is_budget();
         if (!swap_ && cached_ > 0 && !all_cached() && opt_.expert_swaps > 0) start_swaps();
@@ -14046,28 +14329,98 @@ int Engine::grow_cache(size_t bytes, bool later) {
         double value;
     };
     std::vector<Cand> cands;
+    const bool fill_ranking = use_fill_ranking || (exact_reserve_margin > 0);
+    const bool has_prior = !prior_.empty();
+    const bool explicit_boost = opt_.draft_cache_boost_explicit || opt_.draft_cache_boost > 1.0f;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
-        for (int e = 0; e < n_expert_; ++e) {
-            const size_t i = (size_t) il * n_expert_ + e;
-            if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
-            double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
-            if (use_async_loan) {
-                if (i < prompt_use_.size()) used += 10.0 * (double) prompt_use_[i];
-                if (i < recent_.size()) used += (double) recent_[i];
+        if (!fill_ranking) {
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + e;
+                if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
+                double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+                if (use_async_loan) {
+                    if (i < prompt_use_.size()) used += 10.0 * (double) prompt_use_[i];
+                    if (i < recent_.size()) used += (double) recent_[i];
+                }
+                cands.push_back({il, e, used / (double) L.slot_bytes});
             }
-            cands.push_back({il, e, used / (double) L.slot_bytes});
+            continue;
         }
+        const double draft_boost = (draft_ && il == n_layer_) ? (double) effective_draft_cache_boost() : 1.0;
+        int already_cached_draft = 0;
+        if (draft_ && il == n_layer_) {
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + (size_t) e;
+                if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) ++already_cached_draft;
+            }
+        }
+        const int draft_cap = (draft_ && il == n_layer_ && expert_cap_ < 0 && !opt_.draft_cache_boost_explicit)
+                                  ? max_draft_vram_experts()
+                                  : -1;
+        const int rem_draft_cap = draft_cap >= 0 ? std::max(0, draft_cap - already_cached_draft) : -1;
+        if (rem_draft_cap == 0) continue;
+        bool draft_unprofiled = false;
+        double draft_seed_value = 0.0;
+        if (draft_ && il == n_layer_ && draft_boost > 1.0 && has_prior && expert_cap_ < 0) {
+            bool any_draft_count = false;
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + (size_t) e;
+                if (prior_[i] > 0 || use_[i] > 0 || (i < recent_.size() && recent_[i] > 0.0f)) {
+                    any_draft_count = true;
+                    break;
+                }
+            }
+            if (!any_draft_count) {
+                // Seed over ALL cacheable trunk experts (cached + uncached), matching fill_expert_cache(),
+                // so a partial grow_cache() refill still places unprofiled MTP draft experts at the true
+                // 75th percentile of the full trunk distribution rather than only the cold uncached tail.
+                std::vector<double> trunk_vals;
+                trunk_vals.reserve((size_t) n_layer_ * (size_t) n_expert_);
+                for (int tl = 0; tl < n_layer_; ++tl) {
+                    const Layer& TL = layers_[(size_t) tl];
+                    if (TL.trade < 0 || TL.slot_bytes == 0) continue;
+                    for (int te = 0; te < n_expert_; ++te) {
+                        const size_t ti = (size_t) tl * (size_t) n_expert_ + (size_t) te;
+                        double tused = (double) (prior_[ti] + use_[ti]);
+                        if (ti < recent_.size()) tused += (double) recent_[ti];
+                        const double tval = tused / (double) TL.slot_bytes;
+                        if (tval > 0.0) trunk_vals.push_back(tval);
+                    }
+                }
+                draft_seed_value = compute_unprofiled_draft_seed(std::move(trunk_vals));
+                draft_unprofiled = draft_seed_value > 0.0;
+            }
+        }
+        std::vector<Cand> layer_cands;
+        layer_cands.reserve((size_t) n_expert_);
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) il * n_expert_ + (size_t) e;
+            if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
+            double used = (double) ((has_prior ? prior_[i] : 0) + use_[i]);
+            if (i < recent_.size()) used += (double) recent_[i];
+            const double val = compute_draft_candidate_value(used, L.slot_bytes, e, draft_boost, explicit_boost,
+                                                             has_prior, draft_unprofiled, draft_seed_value);
+            layer_cands.push_back({il, e, val});
+        }
+        if (rem_draft_cap > 0 && rem_draft_cap < (int) layer_cands.size()) {
+            std::stable_sort(layer_cands.begin(), layer_cands.end(),
+                             [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+            layer_cands.resize((size_t) rem_draft_cap);
+        }
+        for (const Cand& c : layer_cands) cands.push_back(c);
     }
     if (cands.empty()) return 0;
     const size_t old_mapped = arena_.mapped;
     bool newly_zeroed = false;
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (!pool_on_ && !vram_physical_ && luid_valid_) {
-        const VramBudgetConfig vcfg = vram_budget_config();
-        const size_t grow_margin =
-            (size_t) std::max(vcfg.grow_reserve_bytes, vcfg.wddm_floor_bytes) + 2 * kv_step_bytes();
+        const size_t grow_margin = [&]() -> size_t {
+            if (exact_reserve_margin > 0) return exact_reserve_margin;
+            const VramBudgetConfig vcfg = vram_budget_config();
+            return (size_t) std::max(vcfg.grow_reserve_bytes, vcfg.wddm_floor_bytes) + 2 * kv_step_bytes();
+        }();
         vmm_map_wddm_guarded(arena_, std::min(arena_.mapped + bytes, arena_.reserved), kArenaPiece, grow_margin,
                              "the expert cache", /*zero_pieces=*/true);
         newly_zeroed = true;
@@ -14118,20 +14471,53 @@ int Engine::grow_cache(size_t bytes, bool later) {
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
     std::vector<std::pair<int, int>> to_give;
-    for (const Cand& c : taken) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    constexpr size_t kPinChunk = size_t(16) << 20;
+    size_t pinned_cold_bytes = 0;
+    size_t max_cold_slot = 0;
+    if (use_pinned_uploader && !later) {
+        for (const Cand& c : taken) {
+            const Layer& L = layers_[(size_t) c.il];
+            if (!L.mxfp8_slots && !mirror(c.il, c.e) && !bulk_pin_gu(c.il, c.e) && L.slot_bytes <= kPinChunk) {
+                pinned_cold_bytes += L.slot_bytes;
+                max_cold_slot = std::max(max_cold_slot, L.slot_bytes);
+            }
+        }
+    }
+    const size_t pin_chunk_bytes =
+        pinned_cold_bytes > 0 ? std::min(kPinChunk, std::max(max_cold_slot, pinned_cold_bytes)) : 0;
+    PinnedDoubleUploader<CudaPinnedOps> uploader(pin_chunk_bytes,
+                                                 CudaPinnedOps(cs(st_), pin_chunk_bytes > 0));
+    constexpr size_t kMinParallelPackBytes = size_t(32) << 20;
+    std::unique_ptr<Workers> tmp_workers;
+    if (uploader.ready() && workers_ == nullptr && pinned_cold_bytes >= kMinParallelPackBytes) {
+        const int avail_threads = opt_.threads > 0 ? opt_.threads : default_threads(opt_.stay_near);
+        const int pack_threads = std::clamp(avail_threads, 1, 8);
+        if (pack_threads > 1) tmp_workers = std::make_unique<Workers>(pack_threads);
+    }
+    Workers* const pack_workers = workers_ ? workers_.get() : tmp_workers.get();
+    int pin_slot = 0;
+    std::vector<size_t> run_bytes;
+    std::vector<PinnedBatchRange> batches;
+    std::vector<PinnedExpertSlot> batch_slots;
+    std::vector<uint8_t> mx_tmp;
+#else
+    (void) use_pinned_uploader;
+#endif
+    const auto upload_one_direct = [&](const Cand& c) {
         Layer& L = layers_[(size_t) c.il];
         uint8_t* s = exp_ + exp_at_;
         exp_at_ += L.slot_bytes;
         if (later) {
             refill_.push_back({c.il, c.e, s});
             coming_[(size_t) c.il * n_expert_ + c.e] = 1;
-            continue;
+            return;
         }
         const size_t e = (size_t) c.e;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (L.mxfp8_slots) {
             const size_t total_mx = 2 * L.mxfp8_gu_bytes + L.mxfp8_d_bytes;
-            std::vector<uint8_t> mx_tmp(total_mx);
+            if (mx_tmp.size() < total_mx) mx_tmp.resize(total_mx);
             moe_mxfp8::convert_q8_0_host(L.exp_gate + e * L.gu_stride, mx_tmp.data(), n_ff_exp_, n_embd_);
             moe_mxfp8::convert_q8_0_host(L.exp_up + e * L.u_stride, mx_tmp.data() + L.mxfp8_gu_bytes, n_ff_exp_, n_embd_);
             moe_mxfp8::convert_q8_0_host(L.exp_down + e * L.d_bytes, mx_tmp.data() + 2 * L.mxfp8_gu_bytes, n_embd_, n_ff_exp_);
@@ -14153,6 +14539,80 @@ int Engine::grow_cache(size_t bytes, bool later) {
         invalidate_trim_dropped(c.il, c.e);
         ++cached_;
         slots_table_dirty_ = true;
+    };
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (use_pinned_uploader && !later && uploader.ready()) {
+        const auto is_cold_pin_cand = [&](const Cand& c) {
+            const Layer& L = layers_[(size_t) c.il];
+            return !L.mxfp8_slots && !mirror(c.il, c.e) && !bulk_pin_gu(c.il, c.e) &&
+                   L.slot_bytes <= pin_chunk_bytes;
+        };
+        for (size_t ti = 0; ti < taken.size();) {
+            if (!is_cold_pin_cand(taken[ti])) {
+                upload_one_direct(taken[ti]);
+                ++ti;
+                continue;
+            }
+            size_t run_end = ti + 1;
+            while (run_end < taken.size() && is_cold_pin_cand(taken[run_end])) ++run_end;
+            const size_t run_n = run_end - ti;
+            run_bytes.resize(run_n);
+            for (size_t k = 0; k < run_n; ++k) run_bytes[k] = layers_[(size_t) taken[ti + k].il].slot_bytes;
+            plan_pinned_batches(run_bytes.data(), run_n, pin_chunk_bytes, batches);
+            for (const PinnedBatchRange& b : batches) {
+                if (b.bytes > pin_chunk_bytes) {
+                    for (size_t j = 0; j < b.count; ++j) upload_one_direct(taken[ti + b.first + j]);
+                    continue;
+                }
+                const size_t batch_exp_off = exp_at_;
+                batch_slots.resize(b.count);
+                size_t rel_off = 0;
+                for (size_t j = 0; j < b.count; ++j) {
+                    const Cand& c = taken[ti + b.first + j];
+                    const Layer& L = layers_[(size_t) c.il];
+                    const size_t e = (size_t) c.e;
+                    batch_slots[j] = PinnedExpertSlot{
+                        rel_off,
+                        L.slot_bytes,
+                        L.exp_gate + e * L.gu_stride,
+                        L.gu_bytes,
+                        L.exp_up + e * L.u_stride,
+                        L.u_bytes,
+                        L.exp_down + e * L.d_bytes,
+                        L.d_bytes,
+                    };
+                    rel_off += L.slot_bytes;
+                }
+                uint8_t* pin = uploader.begin_slot(pin_slot);
+                if (pack_workers != nullptr && pack_workers->threads() > 1 && b.count > 1 &&
+                    b.count <= static_cast<size_t>(INT_MAX)) {
+                    pack_workers->run(static_cast<int>(b.count), [&](int j) {
+                        pack_pinned_expert_slot(pin, batch_slots[(size_t) j]);
+                    });
+                } else {
+                    for (size_t j = 0; j < b.count; ++j) {
+                        pack_pinned_expert_slot(pin, batch_slots[j]);
+                    }
+                }
+                uploader.submit(pin_slot, exp_ + batch_exp_off, b.bytes);
+                pin_slot ^= 1;
+                for (size_t j = 0; j < b.count; ++j) {
+                    const Cand& c = taken[ti + b.first + j];
+                    uint8_t* s = exp_ + batch_exp_off + batch_slots[j].dst_off;
+                    layers_[(size_t) c.il].slot[(size_t) c.e] = s;
+                    invalidate_trim_dropped(c.il, c.e);
+                    ++cached_;
+                }
+                exp_at_ = batch_exp_off + b.bytes;
+                slots_table_dirty_ = true;
+            }
+            ti = run_end;
+        }
+        uploader.finish();
+    } else
+#endif
+    {
+        for (const Cand& c : taken) upload_one_direct(c);
     }
     if (!to_give.empty()) {
         sync_st("the expert cache");   // h2d() on st_ reads mirror buffers before they return to mirror_spare_
@@ -15453,13 +15913,7 @@ int Engine::swap_half() const { return warm_half_ > 0 ? warm_half_ : kSwapHalf; 
 // slot of the cached expert of its size that was used least (among equals, the one the profile ranks last).
 //
 double Engine::compute_unprofiled_draft_seed(std::vector<double> trunk_values) {
-    trunk_values.erase(
-        std::remove_if(trunk_values.begin(), trunk_values.end(), [](double v) { return !(v > 0.0) || !std::isfinite(v); }),
-        trunk_values.end());
-    if (trunk_values.empty()) return 0.0;
-    const size_t idx = std::min((trunk_values.size() * 3) / 4, trunk_values.size() - 1);
-    std::nth_element(trunk_values.begin(), trunk_values.begin() + (ptrdiff_t) idx, trunk_values.end());
-    return trunk_values[idx];
+    return compute_unprofiled_draft_seed_75p(std::move(trunk_values));
 }
 
 double Engine::compute_draft_candidate_value(double raw_used, size_t bytes, int e, double draft_boost,
