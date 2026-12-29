@@ -2,6 +2,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qsa_a10.hpp"
+#include "qsa_a10_dense_nvfp4.hpp"
 #include "gdn_a10.hpp"
 #include "gr_mpp_i8.hpp"
 #include "hw_topo.hpp"
@@ -1057,6 +1058,7 @@ std::atomic<bool> g_qsa_nvfp4_tc{true};
 void prewarm_qsa_mpp_impl() {
     if (!metal_detail::metal_force_m3_enabled() && gpu::metal::optimize() && qsa_mpp_enabled()) (void) qsa_mpp_ready();
     q4_qsa_a10_warm_pipelines();
+    q4_qsa_a10_dense_nvfp4_warm_pipelines();
     if (!metal_detail::metal_force_m3_enabled() && q4_metal_qsa_decode_u16_enabled()) (void) qsa_decode_u16_ready();
     if (gpu::metal::optimize() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
         qsa_prefill_v3_enabled()) {
@@ -3436,6 +3438,12 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
     }
     if (at && room < 1)
         throw std::invalid_argument("q4_attend_nvfp4: device position `at` requires room >= 1");
+
+    if (!whole && ml_out == nullptr && dim == 256 && G <= 8 && rows <= 16 && part_buf != nullptr &&
+        q4_qsa_a10_dense_nvfp4_try(q, k_nvfp4, v_nvfp4, pos, rows, out, part_buf, part_floats,
+                                   dim, n_head, n_kv, scale, stream, whole, at, room, ring, ml_out, pfx)) {
+        return;
+    }
 
     const int64_t max_keys = at ? int64_t(room) : (pos + int64_t(rows));
     int keys_per_chunk = kQsaChunk;
