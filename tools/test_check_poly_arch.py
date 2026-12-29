@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Offline unit tests for tools/check_poly_arch.py (balanced architecture redline gate)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import check_poly_arch as cpa  # noqa: E402
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+    )
+    return env
+
+
+def _write(root: Path, rel: str, text: str) -> Path:
+    fp = root / rel
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text(text, encoding="utf-8")
+    return fp
+
+
+def _init_synth_repo(root: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, env=_git_env())
+    _write(root, "engine/src/core.cpp", "// upstream core\n")
+    _write(root, "engine/include/strata/core.hpp", "#pragma once\n")
+    _write(root, "engine/cmake/strata_gpu_engine.cmake", "# upstream cmake\n")
+    _write(root, "engine/cmake/strata_poly.cmake", "# poly cmake\n")
+    _write(root, "engine/src/poly/engine.cpp", "// engine\n" * 10)
+    _write(root, "engine/src/poly/qwen4.cpp", "// qwen4\n" * 10)
+    _write(root, "engine/src/poly/qwen4.cu", "// qwen4 cu\n" * 10)
+    _write(root, "engine/src/poly/main.cpp", "// main\n" * 10)
+    _write(root, "engine/metal/src/poly/qwen4.metal", "// qwen4 metal\n" * 10)
+    _write(root, "engine/metal/src/poly/hw_topo.cpp", 'const char* x = std::getenv("STRATA_A");\n')
+    _write(root, "engine/src/poly/cuda_hw_topo.hpp", '#pragma once\n// central topo\n')
+    _write(root, "engine/metal/src/gpu/runtime.cpp", "void f() { cb->useResidencySet(rs); }\n")
+    _write(root, "terminal/serve/server.py", "# server\n" * 10)
+    _write(
+        root,
+        "terminal/setup.py",
+        'from pathlib import Path\nP = Path("tools") / "ok_script.py"\n',
+    )
+    _write(root, "terminal/tools/ok_script.py", "# bundled tool\n")
+    _write(
+        root,
+        "tools/packaging/package_terminal.py",
+        (
+            'TOOLS_SUBSET = ()\n'
+            'INSTALLER_FILES = ("setup.py",)\n'
+            'INSTALLER_TOOLS = ()\n'
+            'INSTALLER_SCRIPTS = ("ok_script",)\n'
+        ),
+    )
+    _write(
+        root,
+        "terminal/data/settings-register.json",
+        json.dumps(
+            {
+                "version": 1,
+                "settings": [
+                    {
+                        "name": "STRATA_POLY_A",
+                        "reads": [{"file": "engine/src/poly/engine.cpp"}],
+                    }
+                ],
+            }
+        ),
+    )
+    subprocess.run(["git", "add", "."], cwd=root, check=True, env=_git_env())
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True, env=_git_env())
+    subprocess.run(["git", "branch", "-M", "main"], cwd=root, check=True, env=_git_env())
+
+
+def _build_synthetic_elf64(sections: list[tuple[str, int, int, int]]) -> bytes:
+    """Build a minimal valid little-endian ELF64 relocatable object with given sections.
+
+    Each section tuple is (name, sh_type, sh_flags, declared_sh_size).
+    """
+    shstrtab = bytearray(b"\x00")
+    sec_entries: list[tuple[int, int, int, int, int]] = [(0, 0, 0, 0, 0)]
+    for name, sh_type, sh_flags, sh_size in sections:
+        off = len(shstrtab)
+        shstrtab += name.encode("ascii") + b"\x00"
+        sec_entries.append((off, sh_type, sh_flags, 0, sh_size))
+    shstr_name_off = len(shstrtab)
+    shstrtab += b".shstrtab\x00"
+
+    shstr_file_off = 64
+    shstr_sz = len(shstrtab)
+    sec_entries.append((shstr_name_off, 3, 0, shstr_file_off, shstr_sz))  # SHT_STRTAB = 3
+
+    shoff = (shstr_file_off + shstr_sz + 7) & ~7
+    pad = b"\x00" * (shoff - (shstr_file_off + shstr_sz))
+    shnum = len(sec_entries)
+    shstrndx = shnum - 1
+
+    # ELF64 header (64 bytes)
+    e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        1,          # ET_REL
+        62,         # EM_X86_64
+        1,          # EV_CURRENT
+        0,          # e_entry
+        0,          # e_phoff
+        shoff,      # e_shoff
+        0,          # e_flags
+        64,         # e_ehsize
+        0,          # e_phentsize
+        0,          # e_phnum
+        64,         # e_shentsize
+        shnum,      # e_shnum
+        shstrndx,   # e_shstrndx
+    )
+    assert len(ehdr) == 64
+
+    shdrs = bytearray()
+    for name_off, sh_type, sh_flags, file_off, sh_size in sec_entries:
+        shdrs += struct.pack(
+            "<IIQQQQIIQQ",
+            name_off, sh_type, sh_flags, 0, file_off, sh_size, 0, 0, 1, 0
+        )
+    return ehdr + bytes(shstrtab) + pad + bytes(shdrs)
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cpa.main(argv)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TestCheckPolyArch(unittest.TestCase):
+    def test_clean_synthetic_repo_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            res = cpa.run_all_checks(root, base_ref="main")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["exit_code"], 0)
+            self.assertEqual(res["failures"], [])
+
+    def test_check1_upstream_strata_core_diff_blocks_core_and_allows_poly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # Allowed poly cmake & poly src edits pass Check 1
+            _write(root, "engine/cmake/strata_poly.cmake", "# poly cmake updated\n")
+            _write(root, "engine/src/poly/new_helper.cpp", "// helper\n")
+            res_ok = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_ok["checks"]["upstream_strata_core_diff"]["status"], "PASS")
+
+            # Editing upstream engine/src/, engine/include/, or upstream engine/cmake/ FAILS Check 1
+            _write(root, "engine/src/core.cpp", "// modified upstream\n")
+            _write(root, "engine/include/strata/core.hpp", "#pragma once\n// bad\n")
+            _write(root, "engine/cmake/strata_gpu_engine.cmake", "# modified\n")
+            res_bad = cpa.run_all_checks(root, base_ref="main")
+            self.assertFalse(res_bad["ok"])
+            c1 = res_bad["checks"]["upstream_strata_core_diff"]
+            self.assertEqual(c1["status"], "FAIL")
+            self.assertEqual(
+                c1["violations"],
+                [
+                    "engine/cmake/strata_gpu_engine.cmake",
+                    "engine/include/strata/core.hpp",
+                    "engine/src/core.cpp",
+                ],
+            )
+
+    def test_check2_dual_track_top6_caps_and_new_file_2500_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # New source file at 2,500 LOC passes; at 2,501 LOC FAILS
+            _write(root, "engine/src/poly/big_new.cpp", "// x\n" * 2500)
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="main")["checks"]["dual_track_file_size_ratchet"]["status"],
+                "PASS",
+            )
+            _write(root, "engine/src/poly/big_new.cpp", "// x\n" * 2501)
+            res_new = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_new["checks"]["dual_track_file_size_ratchet"]["status"], "FAIL")
+            self.assertIn("exceeds 2500 LOC cap", " ".join(res_new["checks"]["dual_track_file_size_ratchet"]["errors"]))
+
+            # Remove big_new.cpp; test over-cap baseline allowlist growth rejection on qwen4.metal
+            (root / "engine/src/poly/big_new.cpp").unlink()
+            _write(root, "engine/metal/src/poly/qwen4.metal", "// m\n" * 13300)
+            subprocess.run(["git", "add", "engine/metal/src/poly/qwen4.metal"], cwd=root, check=True, env=_git_env())
+            subprocess.run(["git", "commit", "-q", "-m", "base qwen4.metal"], cwd=root, check=True, env=_git_env())
+            # Same size as base (13300 <= 13356 allowlist) passes default, fails --strict-caps
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="HEAD")["checks"]["dual_track_file_size_ratchet"]["status"],
+                "PASS",
+            )
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="HEAD", strict_caps=True)["checks"]["dual_track_file_size_ratchet"]["status"],
+                "FAIL",
+            )
+            # Growing over-cap file even by +1 line (13300 -> 13301) FAILS under --base!
+            _write(root, "engine/metal/src/poly/qwen4.metal", "// m\n" * 13301)
+            res_grow = cpa.run_all_checks(root, base_ref="HEAD")
+            self.assertEqual(res_grow["checks"]["dual_track_file_size_ratchet"]["status"], "FAIL")
+            self.assertIn("over-cap Top-6 file grew", " ".join(res_grow["checks"]["dual_track_file_size_ratchet"]["errors"]))
+
+    def test_check3_raw_getenv_diff_and_total_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # Adding getenv() in central topo hw_topo.cpp is allowed (while total <= 210)
+            _write(
+                root,
+                "engine/metal/src/poly/hw_topo.cpp",
+                'const char* a = std::getenv("STRATA_A");\nconst char* b = getenv("STRATA_B");\n',
+            )
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="main")["checks"]["raw_getenv_ratchet"]["status"],
+                "PASS",
+            )
+
+            # Adding raw getenv() in non-central engine.cpp FAILS
+            _write(root, "engine/src/poly/engine.cpp", 'const char* bad = std::getenv("STRATA_NEW");\n')
+            res_bad = cpa.run_all_checks(root, base_ref="main")
+            c3 = res_bad["checks"]["raw_getenv_ratchet"]
+            self.assertEqual(c3["status"], "FAIL")
+            self.assertIn("outside central topo", " ".join(c3["errors"]))
+
+            # Commented-out getenv() does NOT false-trigger
+            _write(root, "engine/src/poly/engine.cpp", '// std::getenv("IGNORED")\n/* getenv("ALSO_IGNORED") */\n')
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="main")["checks"]["raw_getenv_ratchet"]["status"],
+                "PASS",
+            )
+
+            # Exceeding global cap (211) FAILS even inside central topo
+            _write(
+                root,
+                "engine/metal/src/poly/hw_topo.cpp",
+                'const char* x = getenv("STRATA_X");\n' * (cpa.RAW_GETENV_CAP + 1),
+            )
+            res_cap = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_cap["checks"]["raw_getenv_ratchet"]["status"], "FAIL")
+            self.assertIn("exceeds monotonic cap", " ".join(res_cap["checks"]["raw_getenv_ratchet"]["errors"]))
+
+    def test_check4_heavy_headers_in_shared_hpp_cuh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # Commented heavy include is ignored
+            _write(root, "engine/src/poly/new_hdr.hpp", "#pragma once\n// #include <chrono>\n")
+            self.assertEqual(cpa.check_heavy_headers(root)["status"], "PASS")
+
+            # New heavy includes in .hpp and .cuh FAIL
+            _write(root, "engine/src/poly/new_hdr.hpp", "#pragma once\n#include <chrono>\n#include <regex>\n")
+            _write(root, "engine/src/poly/new_kern.cuh", '#pragma once\n#include "nvtx3/nvToolsExt.h"\n')
+            res = cpa.check_heavy_headers(root)
+            self.assertEqual(res["status"], "FAIL")
+            joined = " | ".join(res["errors"])
+            self.assertIn("<chrono>", joined)
+            self.assertIn("<regex>", joined)
+            self.assertIn("nvtx3/nvToolsExt.h", joined)
+
+            # Allowlisted pre-existing header/include pair passes
+            (root / "engine/src/poly/new_hdr.hpp").unlink()
+            (root / "engine/src/poly/new_kern.cuh").unlink()
+            _write(root, "engine/src/poly/runtime.hpp", "#pragma once\n#include <chrono>\n")
+            self.assertEqual(cpa.check_heavy_headers(root)["status"], "PASS")
+
+    def test_check5_chip_magic_residency_installer_scripts_and_switch_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # 5a: scattered chip magic in engine.cpp FAILS (while central hw_topo.cpp is allowed)
+            _write(
+                root,
+                "engine/src/poly/engine.cpp",
+                'bool is_u = (device_name.find("Apple M5 Ultra") != std::string::npos);\n'
+                'if (total_vram_bytes <= 8589934592ULL) {}\n',
+            )
+            res_chip = cpa.run_all_checks(root, base_ref="main")
+            c5 = res_chip["checks"]["hygiene_and_regressions"]
+            self.assertEqual(c5["status"], "FAIL")
+            self.assertGreaterEqual(len(c5["chip_magic_violations"]), 2)
+            _write(root, "engine/src/poly/engine.cpp", "// clean\n")
+
+            # 5b: global queue addResidencySet regression in gpu/runtime.cpp AND poly residency set FAIL
+            _write(
+                root,
+                "engine/metal/src/gpu/runtime.cpp",
+                "void f() { s->q->addResidencySet(r.rs); }\n",
+            )
+            _write(
+                root,
+                "engine/metal/src/poly/bad_res.cpp",
+                "void g() { auto* rs = dev->newResidencySet(d, &e); }\n",
+            )
+            res_res = cpa.run_all_checks(root, base_ref="main")
+            c5_res = res_res["checks"]["hygiene_and_regressions"]
+            self.assertEqual(c5_res["status"], "FAIL")
+            self.assertEqual(len(c5_res["residency_violations"]), 2)
+            _write(root, "engine/metal/src/gpu/runtime.cpp", "void f() { cb->useResidencySet(rs); }\n")
+            (root / "engine/metal/src/poly/bad_res.cpp").unlink()
+
+            # 5c: unbundled by-path script in setup.py FAILS (both ROOT / "tools" / ... and Path("tools") / ...)
+            _write(
+                root,
+                "terminal/setup.py",
+                (
+                    'from pathlib import Path\n'
+                    'ROOT = Path(".")\n'
+                    'A = ROOT / "tools" / "ok_script.py"\n'
+                    'B = ROOT / "tools" / "missing_tool.py"\n'
+                    'C = Path("tools") / "missing_tool2.py"\n'
+                ),
+            )
+            res_inst = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_inst["checks"]["hygiene_and_regressions"]["status"], "FAIL")
+            inst_errs = " ".join(res_inst["checks"]["hygiene_and_regressions"]["errors"])
+            self.assertIn("tools/missing_tool.py", inst_errs)
+            self.assertIn("tools/missing_tool2.py", inst_errs)
+            _write(root, "terminal/setup.py", 'from pathlib import Path\nP = Path("tools") / "ok_script.py"\n')
+
+            # 5d: poly_only switch count > 765 FAILS
+            too_many = [
+                {"name": f"STRATA_P_{i}", "reads": [{"file": "engine/src/poly/engine.cpp"}]}
+                for i in range(cpa.POLY_ONLY_SWITCHES_CAP + 1)
+            ]
+            _write(
+                root,
+                "terminal/data/settings-register.json",
+                json.dumps({"version": 1, "settings": too_many}),
+            )
+            res_sw = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_sw["checks"]["hygiene_and_regressions"]["status"], "FAIL")
+            self.assertIn("exceeds monotonic cap", " ".join(res_sw["checks"]["hygiene_and_regressions"]["errors"]))
+
+    def test_check6_cu_obj_elf_text_size_pass_warn_and_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            obj_dir = Path(tmp) / "objs"
+            obj_dir.mkdir()
+            mib = 1024 * 1024
+
+            # Small object: 2 MiB .text -> PASS
+            (obj_dir / "small.cu.o").write_bytes(
+                _build_synthetic_elf64([(".text", 1, 0x6, 2 * mib)])
+            )
+            c6_ok = cpa.check_cu_obj_text_sizes([obj_dir])
+            self.assertEqual(c6_ok["status"], "PASS")
+            self.assertEqual(c6_ok["objects_checked"], 1)
+            self.assertEqual(c6_ok["warnings"], [])
+
+            # Medium object: 6 MiB .text + 4 MiB .text.startup = 10 MiB -> WARN (PASS default, FAIL --fail-on-warn)
+            (obj_dir / "med.cu.o").write_bytes(
+                _build_synthetic_elf64(
+                    [(".text", 1, 0x6, 6 * mib), (".text.startup", 1, 0x6, 4 * mib)]
+                )
+            )
+            c6_warn = cpa.check_cu_obj_text_sizes([obj_dir])
+            self.assertEqual(c6_warn["status"], "PASS")
+            self.assertEqual(len(c6_warn["warnings"]), 1)
+            self.assertIn("med.cu.o", c6_warn["warnings"][0])
+
+            c6_warn_strict = cpa.check_cu_obj_text_sizes([obj_dir], fail_on_warn=True)
+            self.assertEqual(c6_warn_strict["status"], "FAIL")
+
+            # Huge object: 18 MiB .text -> FAIL
+            (obj_dir / "huge.cu.o").write_bytes(
+                _build_synthetic_elf64([(".text", 1, 0x6, 18 * mib)])
+            )
+            c6_fail = cpa.check_cu_obj_text_sizes([obj_dir])
+            self.assertEqual(c6_fail["status"], "FAIL")
+            self.assertIn("huge.cu.o", " ".join(c6_fail["errors"]))
+
+    def test_live_repo_passes_cleanly_via_cli(self) -> None:
+        rc, out, err = _run_cli(["--repo-root", str(REPO_ROOT), "--json"])
+        self.assertEqual(rc, 0, f"stderr={err}\nstdout={out}")
+        parsed = json.loads(out)
+        self.assertTrue(parsed["ok"], parsed)
+        self.assertEqual(parsed["checks"]["raw_getenv_ratchet"]["status"], "PASS")
+        self.assertEqual(parsed["checks"]["heavy_header_guard"]["status"], "PASS")
+        self.assertEqual(parsed["checks"]["hygiene_and_regressions"]["status"], "PASS")
+
+
+if __name__ == "__main__":
+    unittest.main()
