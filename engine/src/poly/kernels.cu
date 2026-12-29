@@ -11,6 +11,7 @@
 #include "poly_env.hpp"
 #include "prefill_q8_fuse_policy.hpp"
 #include "cuda_moe_agg.hpp"
+#include "swap_accept_accounting.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "gdn_head_map.hpp"
@@ -5569,6 +5570,45 @@ __global__ void count_picks_kernel(const int32_t* __restrict__ ids, int rr, int 
 
 void count_picks(const int32_t* ids, int rr, int n_expert, int32_t* uses, void* stream) {
     if (rr > 0) count_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, n_expert, uses);
+}
+
+__global__ void record_window_picks_kernel(const int32_t* __restrict__ ids, int rr, int32_t* __restrict__ dst) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < rr) dst[k] = ids[k];
+}
+
+void record_window_picks(const int32_t* ids, int rr, int32_t* win_layer_ids, void* stream) {
+    if (rr > 0 && ids && win_layer_ids)
+        record_window_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, win_layer_ids);
+}
+
+__global__ void count_window_picks_accepted_kernel(int32_t* __restrict__ d_win_ids, int n_layers, int max_rows,
+                                                   int n_used, int n_expert, WinKeepRows keep,
+                                                   int32_t* __restrict__ d_use) {
+    const int total = n_layers * max_rows * n_used;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t id = d_win_ids[idx];
+    d_win_ids[idx] = -1;
+    if (id < 0 || id >= n_expert) return;
+    const int per_layer = max_rows * n_used;
+    const int il = idx / per_layer;
+    const int row = (idx - il * per_layer) / n_used;
+    const int kn = keep.n <= 0 ? 0 : (keep.n < kWinKeepMaxRows ? keep.n : kWinKeepMaxRows);
+    for (int i = 0; i < kn; ++i) {
+        if (static_cast<int>(keep.idx[i]) == row) {
+            atomicAdd(&d_use[static_cast<size_t>(il) * static_cast<size_t>(n_expert) + static_cast<size_t>(id)], 1);
+            return;
+        }
+    }
+}
+
+void count_window_picks_accepted(int32_t* d_win_ids, int n_layers, int max_rows, int n_used, int n_expert,
+                                 WinKeepRows keep, int32_t* d_use, void* stream) {
+    if (!d_win_ids || !d_use || n_layers <= 0 || max_rows <= 0 || n_used <= 0 || n_expert <= 0) return;
+    const int total = n_layers * max_rows * n_used;
+    count_window_picks_accepted_kernel<<<(total + 255) / 256, 256, 0, cs(stream)>>>(
+        d_win_ids, n_layers, max_rows, n_used, n_expert, keep, d_use);
 }
 
 void far_plan(const void* const* slots, const void* const* far, const int32_t* ids, int rr, int n_expert,

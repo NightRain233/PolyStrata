@@ -1607,4 +1607,123 @@ void Engine::build_mirror() {
 #endif
 }
 
+DraftPrefillScale Engine::compute_engine_draft_prefill_scale() const noexcept {
+    if (!draft_ || n_expert_ <= 0 || n_layer_ < 0 || (size_t) n_layer_ >= layers_.size()) return {};
+    if (layers_[(size_t) n_layer_].trade < 0) return {};
+    const size_t ne = (size_t) n_expert_;
+    DraftPrefillInputs in{};
+    in.has_prior = !prior_.empty();
+    for (int il = 0; il < (int) layers_.size(); ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.trade < 0) continue;
+        if (il < n_layer_) {
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * ne + (size_t) e;
+                if (i < prior_.size()) in.trunk_prior_sum += (double) prior_[i];
+                if (i < use_.size()) in.trunk_use_sum += (double) use_[i];
+                if (i < recent_.size()) in.trunk_recent_sum += (double) recent_[i];
+                if (i < prompt_use_.size()) in.trunk_prompt_use_sum += (double) prompt_use_[i];
+                ++in.trunk_count;
+            }
+        } else if (il == n_layer_) {
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * ne + (size_t) e;
+                if (i < prior_.size()) in.draft_prior_sum += (double) prior_[i];
+                if (i < use_.size()) in.draft_use_sum += (double) use_[i];
+                if (i < recent_.size()) in.draft_recent_sum += (double) recent_[i];
+                ++in.draft_count;
+            }
+        }
+    }
+    return compute_draft_prefill_scale(in);
+}
+
+bool Engine::defer_gpu_window_picks(int n) const noexcept {
+#if !defined(STRATA_GPU_METAL)
+    // Single-pass architectures (reads_by_layer() == true) visit each layer at most once per
+    // window(), so one slice per layer in d_win_ids_ is exact. Multi-pass looped-core models
+    // (reads_by_layer() == false) revisit layers across passes and would overwrite earlier passes'
+    // slices; keep direct count_picks() for those.
+    const int cap = std::min(win_ids_max_rows_, kWinKeepMaxRows);
+    return windowed_ && !in_halves_ && !block_pass_ && !keep_replaying_ && reads_by_layer() &&
+           d_win_ids_ != nullptr && n > 0 && n <= cap;
+#else
+    (void) n;
+    return false;
+#endif
+}
+
+void Engine::reset_win_deferred_picks() {
+    h_win_picks_.clear();
+#if !defined(STRATA_GPU_METAL)
+    if (win_deferred_gpu_) {
+        win_deferred_gpu_ = false;
+        if (d_win_ids_ && win_ids_bytes_ > 0 && st_) {
+            ck(cudaMemsetAsync(d_win_ids_, 0xFF, win_ids_bytes_, cs(st_)), "window picks");
+        }
+    }
+#else
+    win_deferred_gpu_ = false;
+#endif
+}
+
+void Engine::record_host_moe_pick(int il, int row, size_t e) {
+    if (block_pass_ || keep_replaying_) return;
+    if (windowed_ && !in_halves_) {
+        if (h_win_picks_.capacity() == 0)
+            h_win_picks_.reserve((size_t) std::max(1, n_moe_) * (size_t) kWinKeepMaxRows *
+                                 (size_t) std::max(1, n_used_));
+        h_win_picks_.push_back({il, row, (int32_t) e});
+    } else {
+        ++use_[(size_t) il * n_expert_ + e];
+        if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
+    }
+}
+
+void Engine::record_card_moe_picks(int il, int n, int rr) {
+#if !defined(STRATA_GPU_METAL)
+    if (block_pass_ || keep_replaying_) return;
+    if (defer_gpu_window_picks(n)) {
+        record_window_picks(d_ids_, rr, d_win_ids_ + (size_t) il * win_ids_stride_, st_);
+        if (!recording_) win_deferred_gpu_ = true;
+    } else {
+        count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
+    }
+#else
+    (void) il;
+    (void) n;
+    (void) rr;
+#endif
+}
+
+bool Engine::flush_win_deferred_picks(int n, const PolyCommitPath* path) {
+    const WinKeepRows kr = build_win_keep_rows(n, win_tree_verify_, path ? path->idx : nullptr);
+    bool did_gpu_flush = false;
+#if !defined(STRATA_GPU_METAL)
+    if (win_deferred_gpu_) {
+        win_deferred_gpu_ = false;
+        if (d_win_ids_ && d_use_ && win_ids_max_rows_ > 0 && n_used_ > 0 && n_expert_ > 0) {
+            count_window_picks_accepted(d_win_ids_, (int) layers_.size(), win_ids_max_rows_, n_used_, n_expert_, kr,
+                                        d_use_, st_);
+            if (!all_cached() || card_far_) bell_counts_ = true;
+            did_gpu_flush = true;
+        }
+    }
+#endif
+    bool did_host_flush = false;
+    if (!h_win_picks_.empty()) {
+        const size_t ne = (size_t) n_expert_;
+        for (const WinHostPick& p : h_win_picks_) {
+            if (!win_keep_contains_row(kr, p.row)) continue;
+            if (p.il < 0 || (size_t) p.il >= layers_.size() || p.e < 0 || p.e >= n_expert_) continue;
+            const size_t idx = (size_t) p.il * ne + (size_t) p.e;
+            if (idx < use_.size()) ++use_[idx];
+            if (n_swap_ > 0 && idx < recent_.size()) recent_[idx] += 1.f;
+        }
+        h_win_picks_.clear();
+        did_host_flush = true;
+    }
+    return did_gpu_flush || did_host_flush;
+}
+
 }  // namespace strata::poly

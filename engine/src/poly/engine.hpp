@@ -42,6 +42,7 @@
 #include "poly_tree.hpp"
 #include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
+#include "swap_accept_accounting.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
@@ -4110,6 +4111,21 @@ protected:
     int* d_nfetch_ = nullptr;
     int32_t* d_use_ = nullptr;                    ///< per (layer, expert): picks of calls routed on the card
     std::vector<int32_t> h_use_;
+    int32_t* d_win_ids_ = nullptr;                ///< per (layer, row, slot): deferred speculative window picks
+    int win_ids_max_rows_ = 0;                    ///< max rows per layer in d_win_ids_
+    size_t win_ids_stride_ = 0;                   ///< win_ids_max_rows_ * n_used_ int32s per layer
+    size_t win_ids_bytes_ = 0;                    ///< total byte size of d_win_ids_
+    bool win_deferred_gpu_ = false;               ///< true when current window recorded picks into d_win_ids_
+    bool keep_replaying_ = false;                 ///< true during keep() snapshot replay run() (do not double-count)
+    bool in_halves_ = false;                      ///< true only inside Engine::run()'s active two-halves loop
+    std::vector<WinHostPick> h_win_picks_;        ///< deferred host-routed picks from window() until keep()
+    int last_kept_tokens_ = 0;                    ///< accepted token count from the last keep(), consumed by follow()
+    DraftPrefillScale compute_engine_draft_prefill_scale() const noexcept;
+    bool defer_gpu_window_picks(int n) const noexcept;
+    void reset_win_deferred_picks();
+    void record_host_moe_pick(int il, int row, size_t e);
+    void record_card_moe_picks(int il, int n, int rr);
+    bool flush_win_deferred_picks(int n, const PolyCommitPath* path);
     bool card_routes() const { return all_cached() || card_far_; }
     // The doorbell (bells()): a token routed on the card with experts outside VRAM.  moe_card() rings h_bell_ with the
     // ones the card lacks and multiplies the others, their misses reading zero_slot_ (d_zslots_); the host's threads
