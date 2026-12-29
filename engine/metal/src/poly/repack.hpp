@@ -165,14 +165,24 @@ void metal_planar_q6_n8_guard_table(const char* entry_point, int ggml_type,
 
 // ---- STRATA_METAL_PLANAR_MOE_N16 (0 B In-Place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 Routed MoE) ----
 
-/// Strictly Default-OFF opt-in switch (STRATA_METAL_PLANAR_MOE_N16=1).
+/// Strictly Default-OFF opt-in switch (STRATA_METAL_PLANAR_MOE_N16=1|2|midbatch).
 /// Requires Apple10 + Metal 4 MPP backend + !metal_force_m3_enabled().
 bool metal_planar_moe_n16_enabled() noexcept;
 
-/// Pure env/override check for STRATA_METAL_PLANAR_MOE_N16 (for synthetic-topology policy tests).
+/// Parse STRATA_METAL_PLANAR_MOE_N16 (honors test override):
+///   0 = unset/empty/0/off/false/no/unrecognized (off)
+///   1 = 1/on/true/yes (planar N16 routed MoE)
+///   2 = 2/midbatch (planar N16 + Apple10 Ultra mid-batch ICB DN R=12..31, Hybrid R=32..64, Dense R=33..48)
+int metal_planar_moe_n16_mode() noexcept;
+
+/// Pure env/override check for STRATA_METAL_PLANAR_MOE_N16 >= 1 (for synthetic-topology policy tests).
 bool metal_planar_moe_n16_flag_on() noexcept;
 
-/// Test-only runtime override for STRATA_METAL_PLANAR_MOE_N16 (-1 = env default, 0 = off, 1 = on).
+/// Pure env/override check for STRATA_METAL_PLANAR_MOE_N16 >= 2 ("2"/"midbatch").
+bool metal_planar_moe_n16_midbatch_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_PLANAR_MOE_N16
+/// (-1 = env default, 0 = off, 1 = planar N16, 2 = planar N16 + mid-batch).
 void metal_planar_moe_n16_set_override(int v) noexcept;
 
 // ---- STRATA_METAL_HEAD_Q6K_N16 (0 B In-Place TileQ6K_N16 TK=64 Target LM Head) ----

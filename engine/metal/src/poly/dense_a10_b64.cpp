@@ -4,6 +4,7 @@
 #include "dense_a10_b64.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "midbatch_a10.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -234,6 +235,10 @@ void metal_dense_a10_b64_set_override(int v) noexcept {
 void warm_dense_a10_b64_pipelines() {
     if (!metal_dense_a10_b64_enabled()) return;
     (void) b64_scratch().ensure(nullptr);
+    if (metal_midbatch_a10_enabled()) {
+        std::string err;
+        metal_detail::warm_midbatch_a10_dense_r48_pipelines(err);
+    }
 }
 
 bool metal_dense_a10_b64_many_fits(int type, const void* const* ws, int ni, const int* n_outs,
@@ -302,9 +307,23 @@ bool metal_dense_a10_b64_mul_many_f16(int type, const void* const* ws, const voi
         sum_no += uint64_t(n_outs[j]);
     }
 
+    const bool use_r48 = (rows >= 33 && rows <= 48 &&
+                          metal_midbatch_a10_enabled() &&
+                          metal_detail::midbatch_a10_dense_r48_ready());
+    const char* lib_name = kLibName;
+    const std::string* lib_src = &metal_detail::dense_a10_b64_source();
     uint32_t threads = 0u;
     uint32_t tile_m = 64u;
-    const char* kname = metal_detail::dense_a10_b64_pick_kernel(rows, sum_no, &threads, &tile_m);
+    const char* kname = nullptr;
+    if (use_r48) {
+        lib_name = metal_detail::kMidbatchDenseR48LibName;
+        lib_src = &metal_detail::midbatch_a10_dense_r48_source();
+        kname = (sum_no > 2048ULL) ? "poly_a10_b64_1x48_k64_sg1" : "poly_a10_b64_1x48_k8";
+        threads = (sum_no > 2048ULL) ? 32u : 256u;
+        tile_m = 48u;
+    } else {
+        kname = metal_detail::dense_a10_b64_pick_kernel(rows, sum_no, &threads, &tile_m);
+    }
     constexpr uint32_t kTn = 16u;
 
     DenseA10B64Args a{};
@@ -349,7 +368,7 @@ bool metal_dense_a10_b64_mul_many_f16(int type, const void* const* ws, const voi
                                       2ULL * uint64_t(rows) * sum_no * uint64_t(ni));
     }
     const uint32_t gz = (uint32_t(rows) + tile_m - 1u) / tile_m;
-    metal_detail::dispatch(kLibName, metal_detail::dense_a10_b64_source(), kname, a, stream,
+    metal_detail::dispatch(lib_name, *lib_src, kname, a, stream,
                            {tiles, 1u, gz}, threads,
                            {ptrs, nres, true, nullptr, modes, sizes},
                            /*threadgroup_bytes=*/0u, /*fast_math=*/true);

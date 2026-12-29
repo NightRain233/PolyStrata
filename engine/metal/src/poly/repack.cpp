@@ -890,11 +890,45 @@ void metal_planar_q6_n8_guard_table(const char* entry_point, int ggml_type,
     }
 }
 
-bool metal_planar_moe_n16_flag_on() noexcept {
+static bool planar_moe_ieq_ascii(const char* raw, const char* lit) noexcept {
+    if (!raw) return false;
+    for (size_t i = 0;; ++i) {
+        unsigned char a = static_cast<unsigned char>(raw[i]);
+        unsigned char b = static_cast<unsigned char>(lit[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (a != b) return false;
+        if (b == 0) return true;
+    }
+}
+
+int metal_planar_moe_n16_mode() noexcept {
     const int ov = g_override_planar_moe_n16.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16");
-    return env == 1;
+    if (ov >= 0) return (ov >= 2) ? 2 : ov;
+    static const int env = []() noexcept {
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_MOE_N16");
+        if (!raw) return 0;
+        if (planar_moe_ieq_ascii(raw, "0") || planar_moe_ieq_ascii(raw, "off") ||
+            planar_moe_ieq_ascii(raw, "false") || planar_moe_ieq_ascii(raw, "no")) {
+            return 0;
+        }
+        if (planar_moe_ieq_ascii(raw, "1") || planar_moe_ieq_ascii(raw, "on") ||
+            planar_moe_ieq_ascii(raw, "true") || planar_moe_ieq_ascii(raw, "yes")) {
+            return 1;
+        }
+        if (planar_moe_ieq_ascii(raw, "2") || planar_moe_ieq_ascii(raw, "midbatch")) {
+            return 2;
+        }
+        return 0;
+    }();
+    return env;
+}
+
+bool metal_planar_moe_n16_flag_on() noexcept {
+    return metal_planar_moe_n16_mode() >= 1;
+}
+
+bool metal_planar_moe_n16_midbatch_flag_on() noexcept {
+    return metal_planar_moe_n16_mode() >= 2;
 }
 
 void metal_planar_moe_n16_set_override(int v) noexcept {

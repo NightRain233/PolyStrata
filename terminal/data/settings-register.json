@@ -30002,7 +30002,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_a10.cpp",
-     "line": 413,
+     "line": 39,
      "backend": "metal",
      "fn": "env_tri"
     }
@@ -30864,9 +30864,9 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 870,
+     "line": 908,
      "backend": "metal",
-     "fn": "parse_optional_bool_env"
+     "fn": "env_nonempty_str"
     }
    ],
    "parse": "flag",
@@ -30885,7 +30885,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Graduation-candidate opt-in (=1, strictly OFF by default on all tiers): load-time 0-VRAM in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 routed MoE repack plus Apple10 Metal 4 M_CAP=32 adaptive zero-weight-TGSM register-direct NAX routed MoE kernels, prefill dq_i8_row decoders, solo ICB moe_a10 N16 kernels, and pure-MSL planar_n16_ids_q8_1 fallback. Requires Apple10 Metal4Mpp, all-cached experts, and no dense-requant/split/SME. Set =0 or leave unset for byte-identical default path.",
+   "note": "Graduation-candidate opt-in (strictly OFF by default on all tiers): =1 enables load-time 0-VRAM in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 routed MoE repack plus Apple10 Metal 4 M_CAP=32 adaptive zero-weight-TGSM register-direct NAX routed MoE kernels, prefill dq_i8_row decoders, solo ICB moe_a10 N16 kernels, and pure-MSL planar_n16_ids_q8_1 fallback. =2 / =midbatch additionally enables the Apple10 Ultra (>=48c, >=96 GiB; apple10-ultra-96g+) mid-batch bandwidth path: whole-step Metal ICB DN upgrade for R in [12, 31] (2 KiB TGSM m=1..3 SIMT + TM=8/TM=16 NAX with grid_y=count; keeps baseline TM=16 GU untouched to avoid shared-prefix m>=9 double-reads unless STRATA_METAL_MOE_N16_ADAPTIVE=1, and respects explicit STRATA_METAL_MOE_N16_ADAPTIVE=0), batched R=32..64 Hybrid m==1 SIMT+NAX moe_mpp_a10_n16, and native TM=48 Dense D1_1x48 for R in [33, 48], strictly gated by STRATA_METAL_AUTOTUNE=1 and !STRATA_METAL_FORCE_M3 (fail-closed on all other tiers). Requires Apple10 Metal4Mpp, all-cached experts, and no dense-requant/split/SME. Roll back with STRATA_METAL_AUTOTUNE=0, STRATA_METAL_FORCE_M3=1, =1 (planar N16 only), or =0 / unset (byte-identical default path).",
    "retire_after": "",
    "retired_in": ""
   },

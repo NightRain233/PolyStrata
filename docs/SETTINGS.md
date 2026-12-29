@@ -258,7 +258,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN_K` | number | Mac | - |
 | `STRATA_METAL_PARALLEL_WAVES` | on / off | Mac | - |
-| `STRATA_METAL_PLANAR_MOE_N16` | on / off | Mac | - |
+| `STRATA_METAL_PLANAR_MOE_N16` | `0` / `1` / `2` (`midbatch`) | Mac | - |
 | `STRATA_METAL_POLY_GDN_TB` | number | Mac | - |
 | `STRATA_METAL_PREFILL_A10_DENSE` | text | Mac | - |
 | `STRATA_METAL_PREFILL_A10_GDN` | text | Mac | - |

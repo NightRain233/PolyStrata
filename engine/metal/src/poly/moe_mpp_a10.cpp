@@ -9,16 +9,19 @@
 #include "gr_mpp_i8.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "midbatch_a10.hpp"
 #include "moe_prof_bytes.hpp"
 #include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
+#include "strata/gpu/metal.hpp"
 #include "strata/quant/types.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -497,6 +500,28 @@ struct MoeA10PlanSlcArgs {
 };
 static_assert(sizeof(MoeA10PlanSlcArgs) == 104);
 
+struct MoeA10PlanSplitArgs {
+    const void* p[6]{}; // 0:ids, 1:nax_tiles, 2:simt_tiles, 3:meta, 4:srt_tok, 5:pos
+    uint32_t n_ent = 0;
+    uint32_t topk = 0;
+    uint32_t n_expert = 0;
+    uint32_t simt_max_m = 0;
+    uint32_t gu_nax_gx = 0;
+    uint32_t dn_nax_gx = 0;
+    uint32_t gu_simt_gx = 0;
+    uint32_t dn_simt_gx = 0;
+};
+static_assert(sizeof(MoeA10PlanSplitArgs) == 80);
+static_assert(offsetof(MoeA10PlanSplitArgs, p) == 0);
+static_assert(offsetof(MoeA10PlanSplitArgs, n_ent) == 48);
+static_assert(offsetof(MoeA10PlanSplitArgs, topk) == 52);
+static_assert(offsetof(MoeA10PlanSplitArgs, n_expert) == 56);
+static_assert(offsetof(MoeA10PlanSplitArgs, simt_max_m) == 60);
+static_assert(offsetof(MoeA10PlanSplitArgs, gu_nax_gx) == 64);
+static_assert(offsetof(MoeA10PlanSplitArgs, dn_nax_gx) == 68);
+static_assert(offsetof(MoeA10PlanSplitArgs, gu_simt_gx) == 72);
+static_assert(offsetof(MoeA10PlanSplitArgs, dn_simt_gx) == 76);
+
 struct MoeA10CvtArgs {
     const void* p[4]{};
     uint32_t rows = 0;
@@ -595,11 +620,13 @@ struct ChunkLayout {
     uint32_t block_th = 256;
     uint32_t n_blocks = 0;
     uint32_t max_tiles = 0;
+    uint32_t max_simt_tiles = 0;
     size_t bcnt_b = 0;
     size_t boff_b = 0;
     size_t eoff_b = 0;
     size_t ecnt_b = 0;  // eff_mode=3/4 only: uint32_t[n_expert]
     size_t tiles_b = 0;
+    size_t simt_tiles_b = 0;
     size_t cmeta_b = 0; // eff_mode=3: uint2[n_expert]; eff_mode=4: uint2[n_chunks]
     size_t meta_b = 0;
     size_t stok_b = 0;
@@ -824,7 +851,8 @@ SlcChunkCfg compute_slc4_plan(int n_expert, int n_used, int n_embd, int n_ff, in
 }
 
 ChunkLayout compute_layout(int mode, int n_expert, int n_used, int n_embd, int n_ff, int n,
-                           bool has_xn_h_pre, bool planar_moe_n16 = false) noexcept {
+                           bool has_xn_h_pre, bool planar_moe_n16 = false,
+                           bool midbatch_split = false) noexcept {
     ChunkLayout l{};
     l.n_ent = uint32_t(int64_t(n) * int64_t(n_used));
     l.block_th = 256u;
@@ -854,6 +882,10 @@ ChunkLayout compute_layout(int mode, int n_expert, int n_used, int n_embd, int n
     l.boff_b  = l.bcnt_b;
     l.eoff_b  = align256(size_t(n_expert) * sizeof(uint32_t));
     l.tiles_b = align256(size_t(l.max_tiles) * 4ULL * sizeof(int32_t));
+    if (midbatch_split && planar_moe_n16 && l.eff_mode == 2 && n >= 32 && n <= 64) {
+        l.max_simt_tiles = std::min<uint32_t>(uint32_t(n_expert), l.n_ent) + 1u;
+        l.simt_tiles_b = align256(size_t(l.max_simt_tiles) * 4ULL * sizeof(int32_t));
+    }
     l.meta_b  = 256ULL;
     l.stok_b  = align256(size_t(l.n_ent) * sizeof(int32_t));
     l.pos_b   = align256(size_t(l.n_ent) * sizeof(int32_t));
@@ -878,7 +910,7 @@ ChunkLayout compute_layout(int mode, int n_expert, int n_used, int n_embd, int n
         l.hs_b    = align256(size_t(l.n_ent) * size_t(n_ff) * sizeof(uint16_t));
         l.ye_h_b  = align256(size_t(l.n_ent) * size_t(n_embd) * sizeof(uint16_t));
     }
-    l.total_b = l.bcnt_b + l.boff_b + l.eoff_b + l.ecnt_b + l.tiles_b + l.cmeta_b + l.meta_b +
+    l.total_b = l.bcnt_b + l.boff_b + l.eoff_b + l.ecnt_b + l.tiles_b + l.simt_tiles_b + l.cmeta_b + l.meta_b +
                 l.stok_b + l.pos_b + l.x_buf_b + l.xs_s_b + l.hs_b + l.hs_s_b + l.ye_h_b;
     return l;
 }
@@ -909,7 +941,8 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                int n_embd, int n_ff, int n, float clamp_limit,
                const float* xn, const void* xn_h_pre,
                const int32_t* ids, const float* d_wts, float* fo,
-               bool add_to_out, bool planar_q6_n8, bool planar_moe_n16, bool allow_q3, void* stream) {
+               bool add_to_out, bool planar_q6_n8, bool planar_moe_n16, bool allow_q3,
+               bool midbatch_on, void* stream) {
     const int mode = l.eff_mode;
     size_t off = 0;
     auto take = [&](size_t sz) -> void* {
@@ -918,20 +951,21 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         off += sz;
         return p;
     };
-    void* bcnt    = take(l.bcnt_b);
-    void* boff    = take(l.boff_b);
-    void* eoff    = take(l.eoff_b);
-    void* ecnt    = take(l.ecnt_b);
-    void* tiles   = take(l.tiles_b);
-    void* cmeta   = take(l.cmeta_b);
-    void* meta    = take(l.meta_b);
-    void* srt_tok = take(l.stok_b);
-    void* pos     = take(l.pos_b);
-    void* x_buf   = take(l.x_buf_b);
-    void* xs_s    = take(l.xs_s_b);
-    void* hs      = take(l.hs_b);
-    void* hs_s    = take(l.hs_s_b);
-    void* ye_h    = take(l.ye_h_b);
+    void* bcnt       = take(l.bcnt_b);
+    void* boff       = take(l.boff_b);
+    void* eoff       = take(l.eoff_b);
+    void* ecnt       = take(l.ecnt_b);
+    void* tiles      = take(l.tiles_b);
+    void* simt_tiles = take(l.simt_tiles_b);
+    void* cmeta      = take(l.cmeta_b);
+    void* meta       = take(l.meta_b);
+    void* srt_tok    = take(l.stok_b);
+    void* pos        = take(l.pos_b);
+    void* x_buf      = take(l.x_buf_b);
+    void* xs_s       = take(l.xs_s_b);
+    void* hs         = take(l.hs_b);
+    void* hs_s       = take(l.hs_s_b);
+    void* ye_h       = take(l.ye_h_b);
 
     const auto& src = metal_detail::moe_mpp_a10_source();
     const size_t ids_b = size_t(l.n_ent) * sizeof(int32_t);
@@ -967,8 +1001,19 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     const bool want_ind = (use_n16_mode2 || use_gu_k256 || use_gu_tn16) &&
                           gu_ind_gx > 0u && gu_ind_gx <= 65535u &&
                           dn_gx > 0u && dn_gx <= 65535u;
+    const uint32_t gu_simt_gx = uint32_t(n_ff / 8);
+    const uint32_t dn_simt_gx = uint32_t(n_embd / 16);
+    const bool use_midbatch_hybrid =
+        midbatch_on && use_n16_mode2 && want_ind &&
+        !gpu::stream_capturing(static_cast<gpu::Stream>(stream)) &&
+        (n >= 32 && n <= 64) && (n_expert <= 256) && (l.n_ent <= 4096u) &&
+        (simt_tiles != nullptr) &&
+        gu_simt_gx > 0u && gu_simt_gx <= 65535u &&
+        dn_simt_gx > 0u && dn_simt_gx <= 65535u &&
+        metal_detail::midbatch_a10_moe_ready();
+    const int simt_max_m = use_midbatch_hybrid ? midbatch_a10_simt_max_m(n) : 0;
     const bool use_plan_fused_1tg_m32 =
-        use_n16_mode2 && (n_expert <= 256) && (l.n_ent <= 4096u);
+        !use_midbatch_hybrid && use_n16_mode2 && (n_expert <= 256) && (l.n_ent <= 4096u);
     const bool use_plan_fused_1tg =
         !use_n16_mode2 && (mode == 2) && use_gu_k256 && (n_expert <= 256) && (l.n_ent <= 2048u);
 
@@ -988,7 +1033,32 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     pa.block_th = l.block_th;
     pa.pad = want_ind ? ((gu_ind_gx << 16u) | dn_gx) : 0u;
 
-    if (use_plan_fused_1tg_m32) {
+    if (use_midbatch_hybrid) {
+        const auto& mb_src = metal_detail::midbatch_a10_moe_source();
+        MoeA10PlanSplitArgs psa{};
+        psa.p[0] = ids;
+        psa.p[1] = tiles;
+        psa.p[2] = simt_tiles;
+        psa.p[3] = meta;
+        psa.p[4] = srt_tok;
+        psa.p[5] = pos;
+        psa.n_ent = l.n_ent;
+        psa.topk = uint32_t(n_used);
+        psa.n_expert = uint32_t(n_expert);
+        psa.simt_max_m = uint32_t(simt_max_m);
+        psa.gu_nax_gx = gu_ind_gx;
+        psa.dn_nax_gx = dn_gx;
+        psa.gu_simt_gx = gu_simt_gx;
+        psa.dn_simt_gx = dn_simt_gx;
+        const void* r[6] = {ids, tiles, simt_tiles, meta, srt_tok, pos};
+        const gpu::metal::Access m[6] = {gpu::metal::Access::R, gpu::metal::Access::W,
+                                         gpu::metal::Access::W, gpu::metal::Access::W,
+                                         gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sz[6] = {ids_b, l.tiles_b, l.simt_tiles_b, l.meta_b, l.stok_b, l.pos_b};
+        metal_detail::dispatch(metal_detail::kMidbatchMoeLibName, mb_src,
+                               "poly_a10_moe_plan_fused_1tg_split_m32", psa, stream,
+                               {1u, 1u, 1u}, 256u, {r, 6u, true, nullptr, m, sz}, 0, false);
+    } else if (use_plan_fused_1tg_m32) {
         const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
         const void* r[5] = {ids, tiles, meta, srt_tok, pos};
         const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::W,
@@ -1746,7 +1816,29 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             size_t(n_expert) * sizeof(void*), gu_x_bytes, l.hs_b,
             l.tiles_b, l.meta_b, l.stok_b};
         const gpu::metal::Resources res{ma.p, mode == 1 ? 6u : 5u, true, table, m, sz, true};
-        if (use_n16_mode2) {
+        if (use_midbatch_hybrid) {
+            const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
+            const auto& mb_src = metal_detail::midbatch_a10_moe_source();
+            const char* nax_k = (gu_type == 12)
+                ? "poly_a10_moe_gu_f16_n16_ks_q4_K"
+                : "poly_a10_moe_gu_f16_n16_ks_q5_K";
+            const char* simt_k = (gu_type == 12)
+                ? "poly_a10_moe_simt_gu_4sg_m1_q4_K"
+                : "poly_a10_moe_simt_gu_4sg_m1_q5_K";
+            MoeA10MppArgs ma_s = ma;
+            ma_s.p[3] = simt_tiles;
+            const size_t sz_s[5] = {
+                size_t(n_expert) * sizeof(void*), gu_x_bytes, l.hs_b,
+                l.simt_tiles_b, l.meta_b};
+            const gpu::metal::Resources res_s{ma_s.p, 5u, true, table, m, sz_s, true};
+            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(stream), true);
+            a10_dispatch_maybe_indirect(kN16LibName, nax_k, n16_src, ma, stream, meta, 16ULL,
+                                        gu_ind_gx, l.max_tiles, 128u, res, want_ind,
+                                        prof, prof_b, prof_f);
+            a10_dispatch_maybe_indirect(metal_detail::kMidbatchMoeLibName, simt_k, mb_src, ma_s,
+                                        stream, meta, 48ULL, gu_simt_gx, l.max_simt_tiles, 128u,
+                                        res_s, want_ind, false, 0ULL, 0ULL);
+        } else if (use_n16_mode2) {
             const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
             const char* kname = n16_gu_ks
                 ? ((gu_type == 12) ? "poly_a10_moe_gu_f16_n16_ks_q4_K" : "poly_a10_moe_gu_f16_n16_ks_q5_K")
@@ -1805,7 +1897,29 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             size_t(n_expert) * sizeof(void*), l.hs_b, l.ye_h_b,
             l.tiles_b, l.meta_b};
         const gpu::metal::Resources res{ma.p, 5u, true, table, m, sz, true};
-        if (use_n16_mode2) {
+        if (use_midbatch_hybrid) {
+            const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
+            const auto& mb_src = metal_detail::midbatch_a10_moe_source();
+            const char* nax_k = (d_type == 13)
+                ? "poly_a10_moe_dn_f16_n16_2sg_q5_K"
+                : "poly_a10_moe_dn_f16_n16_2sg_q6_K";
+            const char* simt_k = (d_type == 13)
+                ? "poly_a10_moe_simt_dn_m1_q5_K"
+                : "poly_a10_moe_simt_dn_m1_q6_K";
+            MoeA10MppArgs ma_s = ma;
+            ma_s.p[3] = simt_tiles;
+            const size_t sz_s[5] = {
+                size_t(n_expert) * sizeof(void*), l.hs_b, l.ye_h_b,
+                l.simt_tiles_b, l.meta_b};
+            const gpu::metal::Resources res_s{ma_s.p, 5u, true, table, m, sz_s, true};
+            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(stream), true);
+            a10_dispatch_maybe_indirect(kN16LibName, nax_k, n16_src, ma, stream, meta, 32ULL,
+                                        dn_gx, l.max_tiles, 64u, res, want_ind,
+                                        prof, prof_b, prof_f);
+            a10_dispatch_maybe_indirect(metal_detail::kMidbatchMoeLibName, simt_k, mb_src, ma_s,
+                                        stream, meta, 64ULL, dn_simt_gx, l.max_simt_tiles, 64u,
+                                        res_s, want_ind, false, 0ULL, 0ULL);
+        } else if (use_n16_mode2) {
             const auto& n16_src = metal_detail::moe_mpp_a10_n16_source();
             const char* kname = n16_dn_2sg
                 ? ((d_type == 13) ? "poly_a10_moe_dn_f16_n16_2sg_q5_K" : "poly_a10_moe_dn_f16_n16_2sg_q6_K")
@@ -1906,16 +2020,17 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
         return false;
     }
 
+    const bool midbatch_on = planar_moe_n16 && (mode != 1) && metal_midbatch_a10_enabled();
     const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
     const int max_n = (!unchunked && is_small_mem_mac()) ? std::min(256, max_by_ent) : max_by_ent;
     const int peak_m = std::min(n, max_n);
     const ChunkLayout peak_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, peak_m,
-                                              xn_h_pre != nullptr, planar_moe_n16);
+                                              xn_h_pre != nullptr, planar_moe_n16, midbatch_on);
     size_t peak_need = peak_l.total_b;
     const int tail_m = (n > max_n) ? (n % max_n) : 0;
     if (tail_m > 0) {
         const ChunkLayout tail_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, tail_m,
-                                                  xn_h_pre != nullptr, planar_moe_n16);
+                                                  xn_h_pre != nullptr, planar_moe_n16, midbatch_on);
         peak_need = std::max(peak_need, tail_l.total_b);
     }
     auto scratch_lease = moe_mpp_a10_scratch().ensure_leased(peak_need, stream);
@@ -1927,7 +2042,7 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
         const ChunkLayout cl = (m == peak_m)
             ? peak_l
             : compute_layout(mode, n_expert, n_used, n_embd, n_ff, m,
-                             xn_h_pre != nullptr, planar_moe_n16);
+                             xn_h_pre != nullptr, planar_moe_n16, midbatch_on);
         run_chunk(base, cl, table, gu_type, d_type, up_off, down_off, n_expert, n_used,
                   n_embd, n_ff, m, clamp_limit,
                   xn ? (xn + size_t(off) * size_t(n_embd)) : nullptr,
@@ -1935,7 +2050,7 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
                   ids + size_t(off) * size_t(n_used),
                   d_wts + size_t(off) * size_t(n_used),
                   fo + size_t(off) * size_t(n_embd),
-                  add_to_out, planar_q6_n8, planar_moe_n16, allow_q3, stream);
+                  add_to_out, planar_q6_n8, planar_moe_n16, allow_q3, midbatch_on, stream);
     }
     return true;
 }
@@ -1966,6 +2081,9 @@ void warm_n16_pipelines(int mode, std::string& err) {
         }
     }
     g_warmed_n16_pipelines.fetch_add(ok_n, std::memory_order_relaxed);
+    if (metal_midbatch_a10_enabled()) {
+        metal_detail::warm_midbatch_a10_moe_pipelines(err);
+    }
 }
 
 void warm_gu_f16_tn16_pipelines(const std::string& src, std::string& err) {
