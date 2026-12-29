@@ -1,6 +1,7 @@
 // tools/vision/own/gguf_lite.cpp - see gguf_lite.h
 #include "gguf_lite.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -137,6 +138,10 @@ void Gguf::close_backing() {
         ::munmap(const_cast<uint8_t*>(mapped_), mapped_size_);
         mapped_ = nullptr;
     }
+    if (posix_fd_ >= 0) {
+        ::close(posix_fd_);
+        posix_fd_ = -1;
+    }
 #endif
     mapped_size_ = 0;
     if (fp_) {
@@ -266,8 +271,8 @@ bool Gguf::open(const std::string& path, std::string& err) {
 #else
         const int fd = ::open(path.c_str(), O_RDONLY);
         if (fd >= 0) {
+            posix_fd_ = fd;
             void* view = ::mmap(nullptr, static_cast<size_t>(file_size_), PROT_READ, MAP_PRIVATE, fd, 0);
-            ::close(fd);
             if (view != MAP_FAILED) {
                 (void) ::madvise(view, static_cast<size_t>(file_size_), MADV_SEQUENTIAL);
                 mapped_ = static_cast<const uint8_t*>(view);
@@ -399,6 +404,46 @@ bool Gguf::read_raw_slice(const GgufTensorInfo& t, uint64_t byte_off, void* dst,
         return false;
     }
     return read_at(data_start_ + t.offset + byte_off, dst, nbytes, err);
+}
+
+bool Gguf::pread_raw_slice(const GgufTensorInfo& t, uint64_t byte_off, void* dst, uint64_t nbytes,
+                           std::string& err) const {
+    if (t.nbytes == 0) return read_raw(t, nullptr, err);
+    if (byte_off > t.nbytes || nbytes > t.nbytes - byte_off) {
+        err = "the tensor data is cut short in " + path_;
+        return false;
+    }
+    if (nbytes == 0) return true;
+    const uint64_t pos = data_start_ + t.offset + byte_off;
+    if (pos > file_size_ || nbytes > file_size_ - pos) {
+        err = "the tensor data is cut short in " + path_;
+        return false;
+    }
+#if !defined(_WIN32)
+    if (posix_fd_ >= 0) {
+        unsigned char* p = static_cast<unsigned char*>(dst);
+        uint64_t rem = nbytes;
+        uint64_t cur = pos;
+        while (rem > 0) {
+            const size_t step = static_cast<size_t>(rem < (64ull << 20) ? rem : (64ull << 20));
+            const ssize_t got = ::pread(posix_fd_, p, step, static_cast<off_t>(cur));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                err = "pread failed on " + path_;
+                return false;
+            }
+            if (got == 0) {
+                err = "the tensor data is cut short in " + path_;
+                return false;
+            }
+            p += static_cast<size_t>(got);
+            cur += static_cast<uint64_t>(got);
+            rem -= static_cast<uint64_t>(got);
+        }
+        return true;
+    }
+#endif
+    return read_raw_slice(t, byte_off, dst, nbytes, err);
 }
 
 bool Gguf::read_f32(const GgufTensorInfo& t, float* dst, std::string& err) const {

@@ -766,6 +766,7 @@ struct MetalEndReadReclaimInput {
     bool vm_valid = true;
     uint64_t swap_used_bytes = 0;
     bool settled_from_critical = false;
+    bool vision_grow_deferred = false;
 };
 
 struct MetalEndReadReclaimResult {
@@ -826,11 +827,12 @@ inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
     const bool shrunk_during_prompt =
         in.unclamp && in.peak_cache_bytes > in.held_cache_bytes &&
         (in.peak_cache_bytes - in.held_cache_bytes) >= kMetalEndReadMinShrunkBytes;
-    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt) {
+    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt &&
+        !in.vision_grow_deferred) {
         return {false, in.held_cache_bytes, "below-trigger"};
     }
     size_t target = in.target_cache_bytes;
-    if (!in.unclamp) {
+    if (!in.unclamp && !in.vision_grow_deferred) {
         const size_t max_reclaim =
             in.held_cache_bytes > SIZE_MAX - in.freed_prompt_bytes
                 ? SIZE_MAX
@@ -847,7 +849,9 @@ inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
     if (target <= in.held_cache_bytes || (target - in.held_cache_bytes) < kMetalEndReadMinGrowBytes) {
         return {false, in.held_cache_bytes, "no-headroom"};
     }
-    return {true, target, net_negative_cap ? "end-read-swap-reclaim" : "end-read-reclaim"};
+    return {true, target,
+            net_negative_cap ? "end-read-swap-reclaim"
+                             : (in.vision_grow_deferred ? "end-read-vision-reclaim" : "end-read-reclaim")};
 }
 
 // Gate uncaptured DqStore release in end_read() / dq_cache_free() via STRATA_METAL_DQ_STORE_RELEASE:
@@ -1981,6 +1985,7 @@ struct MetalAimdEndReadReclaimInput {
     bool all_cached = false;
     bool unclamp = true;
     bool vm_valid = true;
+    bool vision_grow_deferred = false;
 };
 
 // Type 1 end_read() recovery under AIMD UMA: allows recovery on Calm/Hold (including steady-state
@@ -2005,11 +2010,12 @@ inline MetalEndReadReclaimResult metal_evaluate_aimd_end_read_reclaim_calc(
     const bool shrunk_during_prompt =
         in.unclamp && in.peak_cache_bytes > in.held_cache_bytes &&
         (in.peak_cache_bytes - in.held_cache_bytes) >= kMetalEndReadMinShrunkBytes;
-    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt) {
+    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt &&
+        !in.vision_grow_deferred) {
         return {false, in.held_cache_bytes, "aimd-below-trigger"};
     }
     size_t target = in.target_cache_bytes;
-    if (!in.unclamp) {
+    if (!in.unclamp && !in.vision_grow_deferred) {
         const size_t max_reclaim = metal_sat_add_sz(in.held_cache_bytes, in.freed_prompt_bytes);
         target = std::min(target, max_reclaim);
     }
@@ -2022,7 +2028,89 @@ inline MetalEndReadReclaimResult metal_evaluate_aimd_end_read_reclaim_calc(
     if (target <= in.held_cache_bytes || (target - in.held_cache_bytes) < kMetalEndReadMinGrowBytes) {
         return {false, in.held_cache_bytes, "aimd-no-headroom"};
     }
-    return {true, target, net_negative_cap ? "aimd-end-read-mild-reclaim" : "aimd-end-read-reclaim"};
+    return {true, target,
+            net_negative_cap ? "aimd-end-read-mild-reclaim"
+                             : (in.vision_grow_deferred ? "aimd-end-read-vision-reclaim" : "aimd-end-read-reclaim")};
+}
+
+constexpr bool metal_cstr_eq(const char* a, const char* b) noexcept {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+// Reconcile reserve deltas when a synchronous `VRAM ... vision-return` fallback arrives after an
+// earlier `VRAM ... vision-return defer-grow` already dropped `old_ext` back to `new_ext`.
+struct MetalDeferredVisionReturnPlan {
+    bool is_deferred_restore = false;
+    bool is_vision_return_drop = false;
+    size_t effective_ext_released = 0;
+    size_t effective_old_ext = 0;
+    bool defer_this_grow = false;
+};
+
+inline MetalDeferredVisionReturnPlan metal_deferred_vision_return_plan_calc(
+    size_t old_ext,
+    size_t new_ext,
+    bool vision_return,
+    bool defer_grow,
+    bool was_grow_deferred,
+    size_t saved_deferred_ext_delta) noexcept {
+    MetalDeferredVisionReturnPlan p{};
+    p.is_deferred_restore = vision_return && !defer_grow && was_grow_deferred;
+    const size_t direct_released = old_ext > new_ext ? (old_ext - new_ext) : 0;
+    p.defer_this_grow =
+        vision_return && defer_grow && (direct_released > 0 || (old_ext == new_ext && was_grow_deferred));
+    p.effective_ext_released =
+        direct_released > 0
+            ? direct_released
+            : ((p.is_deferred_restore || p.defer_this_grow) ? saved_deferred_ext_delta : 0);
+    p.effective_old_ext = metal_sat_add_sz(new_ext, p.effective_ext_released);
+    p.is_vision_return_drop = vision_return && (direct_released > 0 || p.is_deferred_restore);
+    return p;
+}
+
+// Clear deferred vision grow in AIMD end_read() only when cache is full, growth actually ran,
+// or calm/hold evaluation confirmed no headroom; preserve across transient Mild/Severe/Emergency pauses.
+inline bool metal_aimd_end_read_should_clear_vision_defer_calc(
+    bool vision_grow_deferred,
+    bool all_cached,
+    bool grew,
+    bool grow_executed,
+    MetalAimdSignal post_sig,
+    const char* reclaim_reason) noexcept {
+    if (!vision_grow_deferred) return false;
+    if (all_cached || grew) return true;
+    if (post_sig == MetalAimdSignal::Calm || post_sig == MetalAimdSignal::Hold) {
+        if (grow_executed) return true;
+        if (reclaim_reason && metal_cstr_eq(reclaim_reason, "aimd-no-headroom")) return true;
+    }
+    return false;
+}
+
+// Clear deferred vision grow in legacy balanced end_read() only when cache is full, growth actually ran,
+// or non-critical non-swap-growing evaluation confirmed no headroom; preserve across transient pauses.
+inline bool metal_legacy_end_read_should_clear_vision_defer_calc(
+    bool vision_grow_deferred,
+    bool all_cached,
+    bool grew,
+    bool grow_executed,
+    bool can_attempt_reclaim,
+    uint32_t post_pressure,
+    bool swap_growing,
+    const char* reclaim_reason) noexcept {
+    if (!vision_grow_deferred) return false;
+    if (all_cached || grew) return true;
+    if (can_attempt_reclaim && post_pressure < kMetalVmPressureCritical && !swap_growing) {
+        if (grow_executed) return true;
+        if (reclaim_reason && metal_cstr_eq(reclaim_reason, "no-headroom")) return true;
+    }
+    return false;
 }
 
 }  // namespace strata::poly

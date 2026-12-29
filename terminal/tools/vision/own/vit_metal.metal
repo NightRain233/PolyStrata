@@ -1028,6 +1028,252 @@ kernel void vk_flash_attn_mma_t(device const half* Q [[buffer(0)]], device const
     }
 }
 
+template <uint kKvStride>
+inline void vit_load32_h4(device const half* src, threadgroup half* dst, int r0, int nr,
+                          int D, int col, int HD, uint warp, uint lane) {
+    const int hd4 = HD >> 2;
+    if (nr == 32) {
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 32; c += 4) {
+            const uint cr = uint(c) + warp;
+            if (int(lane) < hd4) {
+                reinterpret_cast<threadgroup half4*>(dst + cr * kKvStride)[lane] =
+                    reinterpret_cast<device const half4*>(src + ulong(r0 + int(cr)) * ulong(D) + ulong(col))[lane];
+            }
+        }
+    } else {
+        for (int c = int(warp); c < 32; c += 4) {
+            threadgroup half4* drow = reinterpret_cast<threadgroup half4*>(dst + uint(c) * kKvStride);
+            if (c < nr && int(lane) < hd4) {
+                drow[lane] = reinterpret_cast<device const half4*>(src + ulong(r0 + c) * ulong(D) + ulong(col))[lane];
+            } else if (int(lane) < hd4) {
+                drow[lane] = half4(0.0h);
+            }
+        }
+    }
+}
+
+// Dedicated HD=72 simdgroup_matrix FlashAttention (Apple9 / MSL 3.1):
+// QB=32 (4 warps x 8 Q), KC=64 via two 32-key sub-tiles, kTiles=9 (exact 72), 1-pass O_acc rescale,
+// unified TGSM arena = 14,336 B (total <= 16 KiB -> preserves 2 TGs/core), single-op exp2 softmax.
+// Requires a.HD == 72 and (a.D & 3) == 0 (caller enforces alignment).
+kernel void vk_flash_attn_mma_72_kc64(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]],
+                                      device const half* V [[buffer(2)]], device float* out [[buffer(3)]],
+                                      constant ViTFlashArgs& a [[buffer(15)]], uint2 tg [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int kM = 32;
+    constexpr int kTiles = 9;        // 9 * 8 = 72
+    constexpr int kKvStride = 80;    // 72 + 8 half -> 16-byte aligned, bank-conflict-free
+    constexpr int kPhStride = 72;    // 64 + 8 half -> 16-byte aligned
+    constexpr float kLog2E = 1.4426950408889634f;
+
+    // Unified TGSM arena: 14,336 B (total TGSM 14,720 B <= 16,384 B).
+    // During QK / Softmax:
+    //   skv_k:     [0 .. 5120)     = 32 x 80 half
+    //   sp_f:      [5120 .. 13312) = 4 warps x 8 x 64 float (8,192 B)
+    // During Rescale & PV:
+    //   sp_h:      [0 .. 4608)     = 4 warps x 8 x 72 half (4,608 B)
+    //   o_tmp_all: [4608 .. 13824) = 4 warps x 9 x 64 float (9,216 B, 1-pass)
+    //   skv_v:     [4608 .. 9728)  = 32 x 80 half (after rescale)
+    threadgroup uint4 arena[14336 / 16];
+    threadgroup float s_m[kM];
+    threadgroup float s_l[kM];
+    threadgroup float s_alpha[kM];
+
+    threadgroup half* skv_k = reinterpret_cast<threadgroup half*>(arena);
+    threadgroup float* sp_f = reinterpret_cast<threadgroup float*>(reinterpret_cast<threadgroup uchar*>(arena) + 5120);
+    threadgroup half* sp_h = reinterpret_cast<threadgroup half*>(arena);
+    threadgroup float* o_tmp_all = reinterpret_cast<threadgroup float*>(reinterpret_cast<threadgroup uchar*>(arena) + 4608);
+    threadgroup half* skv_v = reinterpret_cast<threadgroup half*>(reinterpret_cast<threadgroup uchar*>(arena) + 4608);
+
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const int h = int(tg.y);
+    const int q0 = int(tg.x) * kM;
+    const int col = h * a.HD;
+    const int nq = min(kM, max(0, a.N - q0));
+    if (nq <= 0) return;
+
+    if (tid < uint(kM)) { s_m[tid] = -INFINITY; s_l[tid] = 0.0f; s_alpha[tid] = 1.0f; }
+
+    vit_load32_h4<kKvStride>(Q, skv_k, q0, nq, a.D, col, a.HD, warp, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 Q_reg[kTiles];
+    simdgroup_float8x8 O_acc[kTiles];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < kTiles; ++k) {
+        simdgroup_load(Q_reg[k], skv_k + warp * 8u * uint(kKvStride) + uint(k * 8), kKvStride, ulong2(0, 0), false);
+        O_acc[k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float* sp_f_w = sp_f + warp * 512u;
+    threadgroup half* sp_h_w = sp_h + warp * uint(8 * kPhStride);
+    threadgroup float* o_tmp = o_tmp_all + warp * uint(kTiles * 64);
+
+    for (int c0 = 0; c0 < a.N; c0 += 64) {
+        const int nc = min(64, a.N - c0);
+
+        // Phase 1a: First 32 K rows -> sp_f_w[:, 0..31]
+        vit_load32_h4<kKvStride>(K, skv_k, c0, min(32, nc), a.D, col, a.HD, warp, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            simdgroup_float8x8 S0[4];
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) S0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < kTiles; ++k) {
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_half8x8 mk;
+                    simdgroup_load(mk, skv_k + uint(j) * 8u * uint(kKvStride) + uint(k * 8), kKvStride, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(S0[j], Q_reg[k], mk, S0[j]);
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) simdgroup_store(S0[j], sp_f_w + uint(j) * 8u, 64, ulong2(0, 0), false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 1b: Second 32 K rows -> sp_f_w[:, 32..63]
+        if (nc > 32) {
+            vit_load32_h4<kKvStride>(K, skv_k, c0 + 32, nc - 32, a.D, col, a.HD, warp, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 S1[4];
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) S1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < kTiles; ++k) {
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_half8x8 mk;
+                    simdgroup_load(mk, skv_k + uint(j) * 8u * uint(kKvStride) + uint(k * 8), kKvStride, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(S1[j], Q_reg[k], mk, S1[j]);
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) simdgroup_store(S1[j], sp_f_w + 32u + uint(j) * 8u, 64, ulong2(0, 0), false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 2: Online softmax over 64 keys (2 keys/lane, exp2), stage weights in registers
+        half w0_reg[8], w1_reg[8];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) {
+            const int m = int(warp * 8u) + r;
+            float w0 = 0.0f, w1 = 0.0f, alpha = 1.0f;
+            if (m < nq) {
+                const bool v0 = int(lane) < nc;
+                const bool v1 = int(lane) + 32 < nc;
+                const float s0 = v0 ? sp_f_w[uint(r) * 64u + lane] : -INFINITY;
+                const float s1 = v1 ? sp_f_w[uint(r) * 64u + lane + 32u] : -INFINITY;
+                const float m_chunk = simd_max(max(s0, s1));
+                if (m_chunk != -INFINITY) {
+                    const float m_old = s_m[m];
+                    const float m_new = max(m_old, m_chunk);
+                    alpha = (m_old == -INFINITY) ? 0.0f : exp2((m_old - m_new) * kLog2E);
+                    w0 = v0 ? exp2((s0 - m_new) * kLog2E) : 0.0f;
+                    w1 = v1 ? exp2((s1 - m_new) * kLog2E) : 0.0f;
+                    const float l_chunk = simd_sum(w0 + w1);
+                    if (lane == 0u) { s_m[m] = m_new; s_l[m] = fma(s_l[m], alpha, l_chunk); }
+                }
+            }
+            w0_reg[r] = half(w0);
+            w1_reg[r] = half(w1);
+            if (lane == 0u) s_alpha[m] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) {
+            sp_h_w[uint(r) * uint(kPhStride) + lane] = w0_reg[r];
+            sp_h_w[uint(r) * uint(kPhStride) + lane + 32u] = w1_reg[r];
+        }
+
+        // Phase 3a: 1-pass O_acc rescale (o_tmp at [4608..13824), disjoint from sp_h [0..4608))
+        if (c0 > 0) {
+            bool need_rescale = false;
+            for (int r = 0; r < 8; ++r) {
+                const int m = int(warp * 8u) + r;
+                if (m < nq && s_alpha[m] != 1.0f) need_rescale = true;
+            }
+            if (need_rescale) {
+                const uint r0 = lane >> 3u;
+                const uint r1 = (lane + 32u) >> 3u;
+                const float a0 = s_alpha[warp * 8u + r0];
+                const float a1 = s_alpha[warp * 8u + r1];
+#pragma clang loop unroll(full)
+                for (int j = 0; j < kTiles; ++j) simdgroup_store(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                for (uint j = 0u; j < uint(kTiles); ++j) {
+                    o_tmp[j * 64u + lane] *= a0;
+                    o_tmp[j * 64u + lane + 32u] *= a1;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < kTiles; ++j) simdgroup_load(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 3b: V first 32 rows -> skv_v
+        vit_load32_h4<kKvStride>(V, skv_v, c0, min(32, nc), a.D, col, a.HD, warp, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int k0 = 0; k0 < 32; k0 += 8) {
+            simdgroup_half8x8 mp;
+            simdgroup_load(mp, sp_h_w + k0, kPhStride, ulong2(0, 0), false);
+            threadgroup half* sv = skv_v + uint(k0) * uint(kKvStride);
+#pragma clang loop unroll(full)
+            for (int j = 0; j < kTiles; ++j) {
+                simdgroup_half8x8 mv;
+                simdgroup_load(mv, sv + uint(j * 8), kKvStride, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(O_acc[j], mp, mv, O_acc[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 3c: V second 32 rows -> skv_v
+        if (nc > 32) {
+            vit_load32_h4<kKvStride>(V, skv_v, c0 + 32, nc - 32, a.D, col, a.HD, warp, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int k0 = 0; k0 < 32; k0 += 8) {
+                simdgroup_half8x8 mp;
+                simdgroup_load(mp, sp_h_w + 32 + k0, kPhStride, ulong2(0, 0), false);
+                threadgroup half* sv = skv_v + uint(k0) * uint(kKvStride);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < kTiles; ++j) {
+                    simdgroup_half8x8 mv;
+                    simdgroup_load(mv, sv + uint(j * 8), kKvStride, ulong2(0, 0), false);
+                    simdgroup_multiply_accumulate(O_acc[j], mp, mv, O_acc[j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Phase 4: Final normalize & store (1-pass via o_tmp)
+    const uint r0 = lane >> 3u, c0_l = lane & 7u, r1 = (lane + 32u) >> 3u;
+    const int gr0 = q0 + int(warp * 8u + r0), gr1 = q0 + int(warp * 8u + r1);
+    const float inv0 = (gr0 < a.N && s_l[warp * 8u + r0] > 0.0f) ? (1.0f / s_l[warp * 8u + r0]) : 0.0f;
+    const float inv1 = (gr1 < a.N && s_l[warp * 8u + r1] > 0.0f) ? (1.0f / s_l[warp * 8u + r1]) : 0.0f;
+#pragma clang loop unroll(full)
+    for (int j = 0; j < kTiles; ++j) simdgroup_store(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (gr0 < a.N) {
+        device float* op0 = out + ulong(gr0) * ulong(a.D) + ulong(col);
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < uint(kTiles); ++j) op0[j * 8u + c0_l] = o_tmp[j * 64u + lane] * inv0;
+    }
+    if (gr1 < a.N) {
+        device float* op1 = out + ulong(gr1) * ulong(a.D) + ulong(col);
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < uint(kTiles); ++j) op1[j * 8u + c0_l] = o_tmp[j * 64u + lane + 32u] * inv1;
+    }
+}
+
 template [[host_name("vk_flash_attn_mma_80")]] kernel decltype(vk_flash_attn_mma_t<80>) vk_flash_attn_mma_t<80>;
 template [[host_name("vk_flash_attn_mma")]] kernel decltype(vk_flash_attn_mma_t<128>) vk_flash_attn_mma_t<128>;
 

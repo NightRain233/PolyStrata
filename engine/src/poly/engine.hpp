@@ -1314,7 +1314,7 @@ public:
     /// The expert cache sized again, to leave `mib` of VRAM free (below 0: what load() left), and filled with the
     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
-    void resize_cache(int mib, bool vision_return = false);
+    void resize_cache(int mib, bool vision_return = false, bool defer_grow = false);
     /// Between requests: the cache gives up VRAM when little is free, and (when allow_grow is true) takes VRAM that
     /// came free (see the definition for how much stays free).  True when it changed.
     bool mind_vram(bool allow_grow = true);
@@ -3188,7 +3188,7 @@ protected:
     void lend_stage_for_decode();
     void restore_stage_from_decode();
     void trim_stage();
-    void resize_card_cache(int mib, bool vision_return = false);   ///< resize_cache() and mind_vram() for this engine's card
+    void resize_card_cache(int mib, bool vision_return = false, bool defer_grow = false);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
     /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
     /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
@@ -3348,6 +3348,8 @@ protected:
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     bool metal_vision_released_ = false;
+    bool metal_vision_grow_deferred_ = false;
+    size_t metal_deferred_vision_ext_delta_ = 0;
     int metal_whole_chunk_ = 0;
     int metal_end_read_stage_free_env_ = -1;
     bool metal_stage_temp_released_ = false;

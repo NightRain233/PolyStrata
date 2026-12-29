@@ -16,6 +16,8 @@
 #include "vit_metal_src.h"     // generated at build time: kVitMetalSrc, kVitMetalMppSrc
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -23,13 +25,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace strata_vit {
 
@@ -114,6 +123,232 @@ float host_f16_to_f32(uint16_t u) {
     return (float) h;
 }
 
+// 1-pass BF16 -> F16 (round-to-nearest-even, 0 ULP vs host_f32_to_f16) with exact bf16_beyond_f16 overflow check.
+// Returns false if any element has ((b & 0x7FFF) >= 0x4780), i.e., |v| >= 65536, inf, or NaN.
+bool convert_bf16_to_f16_checked(const uint16_t* src, uint16_t* dst, size_t n) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    const uint16x8_t v_abs_mask = vdupq_n_u16(0x7FFFu);
+    const uint16x8_t v_ov_thresh = vdupq_n_u16(0x4780u);
+    uint16x8_t v_any_ov = vdupq_n_u16(0);
+    for (; i + 8 <= n; i += 8) {
+        const uint16x8_t b = vld1q_u16(src + i);
+        v_any_ov = vorrq_u16(v_any_ov, vcgeq_u16(vandq_u16(b, v_abs_mask), v_ov_thresh));
+        const uint32x4_t lo_u = vshlq_n_u32(vmovl_u16(vget_low_u16(b)), 16);
+        const uint32x4_t hi_u = vshlq_n_u32(vmovl_u16(vget_high_u16(b)), 16);
+        const float16x4_t lo_h = vcvt_f16_f32(vreinterpretq_f32_u32(lo_u));
+        const float16x4_t hi_h = vcvt_f16_f32(vreinterpretq_f32_u32(hi_u));
+        vst1q_u16(dst + i, vreinterpretq_u16_f16(vcombine_f16(lo_h, hi_h)));
+    }
+    if (vmaxvq_u16(v_any_ov) != 0) return false;
+#endif
+    for (; i < n; ++i) {
+        const uint16_t b = src[i];
+        if (bf16_beyond_f16(b)) return false;
+        const uint32_t u = (uint32_t) b << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        dst[i] = host_f32_to_f16(f);
+    }
+    return true;
+}
+
+// 1-pass Q8_0 (34 B/block = 2 B F16 scale + 32 int8 quants) -> F16 directly into destination buffer.
+void convert_q8_0_to_f16(const uint8_t* src, uint16_t* dst, size_t n_blocks) {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* bp = src + b * 34;
+        uint16_t d16;
+        std::memcpy(&d16, bp, 2);
+        const float d = host_f16_to_f32(d16);
+        uint16_t* out = dst + b * 32;
+#if defined(__aarch64__)
+        const float32x4_t vd = vdupq_n_f32(d);
+        const int8x16_t q0 = vld1q_s8(reinterpret_cast<const int8_t*>(bp + 2));
+        const int8x16_t q1 = vld1q_s8(reinterpret_cast<const int8_t*>(bp + 18));
+        const int16x8_t q0_lo = vmovl_s8(vget_low_s8(q0));
+        const int16x8_t q0_hi = vmovl_s8(vget_high_s8(q0));
+        const int16x8_t q1_lo = vmovl_s8(vget_low_s8(q1));
+        const int16x8_t q1_hi = vmovl_s8(vget_high_s8(q1));
+        const float16x4_t h0 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_lo))), vd));
+        const float16x4_t h1 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_lo))), vd));
+        const float16x4_t h2 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_hi))), vd));
+        const float16x4_t h3 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_hi))), vd));
+        const float16x4_t h4 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_lo))), vd));
+        const float16x4_t h5 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_lo))), vd));
+        const float16x4_t h6 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_hi))), vd));
+        const float16x4_t h7 = vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_hi))), vd));
+        vst1q_u16(out + 0,  vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+        vst1q_u16(out + 8,  vreinterpretq_u16_f16(vcombine_f16(h2, h3)));
+        vst1q_u16(out + 16, vreinterpretq_u16_f16(vcombine_f16(h4, h5)));
+        vst1q_u16(out + 24, vreinterpretq_u16_f16(vcombine_f16(h6, h7)));
+#else
+        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+        for (int j = 0; j < 32; ++j) out[j] = host_f32_to_f16(d * (float) qs[j]);
+#endif
+    }
+}
+
+uint64_t fnv1a_64_update(uint64_t h, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t fnv1a_64_str(uint64_t h, const char* s) {
+    if (s) h = fnv1a_64_update(h, s, std::strlen(s));
+    const uint8_t sep = 0xffu;
+    return fnv1a_64_update(h, &sep, 1);
+}
+
+void vit_mkdir_p(const std::string& path) {
+    if (path.empty()) return;
+    std::string cur;
+    size_t i = 0;
+    if (path[0] == '/') { cur = "/"; i = 1; }
+    while (i < path.size()) {
+        const size_t slash = path.find('/', i);
+        const size_t end = (slash == std::string::npos) ? path.size() : slash;
+        if (end > i) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur.append(path, i, end - i);
+            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return;
+        }
+        if (slash == std::string::npos) break;
+        i = slash + 1;
+    }
+}
+
+std::string vit_cache_dir() {
+    if (const char* d = std::getenv("STRATA_CACHE_DIR"); d && *d) return std::string(d) + "/vit_metal";
+    if (const char* h = std::getenv("HOME"); h && *h) return std::string(h) + "/Library/Caches/polystrata/vit_metal";
+    if (const char* t = std::getenv("TMPDIR"); t && *t) return std::string(t) + "/polystrata_vit_metal";
+    return "/tmp/polystrata_vit_metal";
+}
+
+std::string vit_os_build_version() {
+    char buf[128] = {};
+    size_t len = sizeof(buf) - 1;
+    if (::sysctlbyname("kern.osversion", buf, &len, nullptr, 0) == 0 && len > 0) {
+        buf[std::min(len, sizeof(buf) - 1)] = '\0';
+        return std::string(buf);
+    }
+    return "unknown";
+}
+
+std::string vit_compute_cache_key(id<MTLDevice> dev, bool metal4, bool is_apple10) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_64_str(h, "vit_metal_cache_v1");
+    const char* dname = (dev && [dev name]) ? [[dev name] UTF8String] : "unknown";
+    h = fnv1a_64_str(h, dname ? dname : "unknown");
+    const std::string osver = vit_os_build_version();
+    h = fnv1a_64_str(h, osver.c_str());
+    if (@available(macOS 15.0, *)) h = fnv1a_64_str(h, "math_safe_15");
+    else h = fnv1a_64_str(h, "math_nofast_14");
+    h = fnv1a_64_str(h, metal4 ? "m4" : "m3");
+    h = fnv1a_64_str(h, is_apple10 ? "a10" : "a9");
+    h = fnv1a_64_str(h, kVitMetalSrc);
+    h = fnv1a_64_str(h, kVitMetalMppSrc);
+    char hex[24];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) h);
+    return std::string(hex);
+}
+
+struct SelftestCache {
+    bool valid = false;
+    bool bf16 = false;
+    bool f16 = false;
+    bool s_tested = false, s = false;
+    bool pv_tested = false, pv = false;
+    bool f32_tested = false, f32 = false;
+    bool fa_tested = false, fa = false;
+    bool fa72_tested = false, fa72 = false;
+};
+
+SelftestCache load_selftest_cache(const std::string& path) {
+    SelftestCache c;
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return c;
+    char buf[256];
+    const size_t nr = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[nr] = '\0';
+    int bf16 = 0, f16 = 0, st = 0, s = 0, pvt = 0, pv = 0, f32t = 0, f32 = 0, fat = 0, fa = 0, fa72t = 0, fa72 = 0;
+    if (std::sscanf(buf,
+                    "v1 bf16=%d f16=%d s_t=%d s=%d pv_t=%d pv=%d f32_t=%d f32=%d fa_t=%d fa=%d fa72_t=%d fa72=%d",
+                    &bf16, &f16, &st, &s, &pvt, &pv, &f32t, &f32, &fat, &fa, &fa72t, &fa72) == 12) {
+        c.valid = true;
+        c.bf16 = bf16 != 0;
+        c.f16 = f16 != 0;
+        c.s_tested = st != 0;
+        c.s = s != 0;
+        c.pv_tested = pvt != 0;
+        c.pv = pv != 0;
+        c.f32_tested = f32t != 0;
+        c.f32 = f32 != 0;
+        c.fa_tested = fat != 0;
+        c.fa = fa != 0;
+        c.fa72_tested = fa72t != 0;
+        c.fa72 = fa72 != 0;
+    }
+    return c;
+}
+
+void save_selftest_cache(const std::string& path, const SelftestCache& c) {
+    const size_t slash = path.rfind('/');
+    if (slash != std::string::npos) vit_mkdir_p(path.substr(0, slash));
+    const std::string tmp = path + ".tmp." + std::to_string((long) ::getpid());
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f) return;
+    const int nw = std::fprintf(
+        f,
+        "v1 bf16=%d f16=%d s_t=%d s=%d pv_t=%d pv=%d f32_t=%d f32=%d fa_t=%d fa=%d fa72_t=%d fa72=%d\n",
+        c.bf16 ? 1 : 0, c.f16 ? 1 : 0,
+        c.s_tested ? 1 : 0, c.s ? 1 : 0,
+        c.pv_tested ? 1 : 0, c.pv ? 1 : 0,
+        c.f32_tested ? 1 : 0, c.f32 ? 1 : 0,
+        c.fa_tested ? 1 : 0, c.fa ? 1 : 0,
+        c.fa72_tested ? 1 : 0, c.fa72 ? 1 : 0);
+    const int closed = std::fclose(f);
+    if (nw <= 0 || closed != 0 || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+    }
+}
+
+id<MTLLibrary> compile_metal_lib(id<MTLDevice> dev, const char* src, bool use_m4_opts, std::string& err_out) {
+    MTLCompileOptions* o = [MTLCompileOptions new];
+    if (@available(macOS 15.0, *)) {
+        o.mathMode = MTLMathModeSafe;
+    } else if (!use_m4_opts) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        o.fastMathEnabled = NO;     // macOS before 15: the only switch there (fast maths is the default)
+#pragma clang diagnostic pop
+    }
+    NSError* e = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:o error:&e];
+    if (!lib) {
+        err_out = e ? std::string([[e localizedDescription] UTF8String]) : "unknown";
+    }
+    return lib;
+}
+
+struct ThreadJoiner {
+    std::thread& t;
+    ~ThreadJoiner() { if (t.joinable()) t.join(); }
+};
+
+struct BytesRollback {
+    size_t& bytes;
+    size_t& work;
+    size_t saved_bytes;
+    size_t saved_work;
+    BytesRollback(size_t& b, size_t& w) : bytes(b), work(w), saved_bytes(b), saved_work(w) {}
+    ~BytesRollback() { bytes = saved_bytes; work = saved_work; }
+};
+
 }  // namespace
 
 struct VitGpuImpl {
@@ -121,6 +356,11 @@ struct VitGpuImpl {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil, lib_mpp = nil;
+    id<MTLBinaryArchive> bin_arc = nil;
+    std::string bin_arc_path;
+    bool bin_arc_loaded = false;
+    bool bin_arc_dirty = false;
+    bool metal_autotune_off = false;
     std::map<std::string, id<MTLComputePipelineState>> pipes;
     id<MTLCommandBuffer> cb = nil;
     id<MTLComputeCommandEncoder> enc = nil;
@@ -146,7 +386,7 @@ struct VitGpuImpl {
     bool f32_scores() const { return gemma() || g.minicpmv(); }
 
     // the product kernels chosen at load (the self-test): tensor op or plain, per product
-    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, mma_fa = false, use_fa = false;
+    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, mpp_fa72 = false, mma_fa = false, use_fa = false;
 
     int cap_patches = 0;
     // work buffers (as vit_gpu.cu): d_x residual [N][D]; d_ctx context [N][D] (also the patch matrix, and the projector's output at the end); d_y one
@@ -196,8 +436,52 @@ struct VitGpuImpl {
         map_len = len;
         file_data = gg.data_start();
     }
+    void open_binary_archive(const std::string& dir, const std::string& key) {
+        if (@available(macOS 11.0, *)) {
+            bin_arc_path = dir + "/" + key + ".mtlarc";
+            bin_arc = nil;
+            bin_arc_loaded = false;
+            bin_arc_dirty = false;
+            if (::access(bin_arc_path.c_str(), R_OK) == 0) {
+                MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+                ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:bin_arc_path.c_str()]];
+                NSError* ae = nil;
+                bin_arc = [dev newBinaryArchiveWithDescriptor:ad error:&ae];
+                if (bin_arc) bin_arc_loaded = true;
+            }
+            if (!bin_arc) {
+                MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+                ad.url = nil;
+                NSError* ae = nil;
+                bin_arc = [dev newBinaryArchiveWithDescriptor:ad error:&ae];
+                bin_arc_loaded = false;
+            }
+        }
+    }
+    void save_binary_archive() {
+        if (!bin_arc || !bin_arc_dirty || bin_arc_path.empty()) return;
+        if (@available(macOS 11.0, *)) {
+            const size_t slash = bin_arc_path.rfind('/');
+            if (slash != std::string::npos) vit_mkdir_p(bin_arc_path.substr(0, slash));
+            const std::string tmp = bin_arc_path + ".tmp." + std::to_string((long) ::getpid());
+            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
+            NSError* e = nil;
+            if ([bin_arc serializeToURL:url error:&e]) {
+                if (::rename(tmp.c_str(), bin_arc_path.c_str()) != 0) {
+                    ::unlink(tmp.c_str());
+                } else {
+                    bin_arc_dirty = false;
+                    bin_arc_loaded = true;
+                }
+            } else {
+                ::unlink(tmp.c_str());
+            }
+        }
+    }
     ~VitGpuImpl() {
         finish();
+        save_binary_archive();
+        bin_arc = nil;
         d_file = nil;
         if (map_base) munmap(map_base, map_len);
     }
@@ -302,8 +586,33 @@ struct VitGpuImpl {
         if (it != pipes.end()) return it->second;
         id<MTLLibrary> L = fn.rfind("vm_", 0) == 0 ? lib_mpp : lib;
         id<MTLFunction> f = L ? [L newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]] : nil;
+        if (!f) { pipes[fn] = nil; return nil; }
         NSError* e = nil;
-        id<MTLComputePipelineState> p = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+        id<MTLComputePipelineState> p = nil;
+        if (bin_arc) {
+            if (@available(macOS 11.0, *)) {
+                MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
+                pd.computeFunction = f;
+                pd.binaryArchives = @[bin_arc];
+                if (bin_arc_loaded) {
+                    p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&e];
+                }
+                if (!p) {
+                    e = nil;
+                    p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone reflection:nil error:&e];
+                    if (p) {
+                        NSError* ae = nil;
+                        if ([bin_arc addComputePipelineFunctionsWithDescriptor:pd error:&ae]) {
+                            bin_arc_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!p) {
+            e = nil;
+            p = [dev newComputePipelineStateWithFunction:f error:&e];
+        }
         pipes[fn] = p;
         return p;
     }
@@ -449,10 +758,16 @@ struct VitGpuImpl {
         const int D = g.width, H = g.heads, HD = g.head_dim;
         const ViTFlashArgs fa{n, D, H, HD};
         if (mpp_fa && HD <= 128) {
+            if (mpp_fa72 && !metal_autotune_off && HD == 72 && (D & 3) == 0 && pipe("vm_flash_attn_72_q64") != nil) {
+                go("vm_flash_attn_72_q64", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 63) / 64, H, 1), 128);
+                return;
+            }
             const char* fn = HD <= 64 ? "vm_flash_attn_64" : "vm_flash_attn_128";
             const NSUInteger th = HD <= 64 ? 128 : 64;
             const int qb = HD <= 64 ? 64 : 16;
             go(fn, {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + qb - 1) / qb, H, 1), th);
+        } else if (mma_fa && !metal_autotune_off && HD == 72 && (D & 3) == 0 && pipe("vk_flash_attn_mma_72_kc64") != nil) {
+            go("vk_flash_attn_mma_72_kc64", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 31) / 32, H, 1), 128);
         } else if (HD <= 80 && pipe("vk_flash_attn_mma_80") != nil) {
             go("vk_flash_attn_mma_80", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 31) / 32, H, 1), 128);
         } else if (HD <= 128 && pipe("vk_flash_attn_mma") != nil) {
@@ -993,6 +1308,7 @@ struct VitGpuImpl {
     // float32 rounding of a different summation order.  One check per product kind.  ti 0: float32 inputs, held to float32 products (a tensor op that
     // rounds its inputs, to TF32 or F16, fails it).
     bool mpp_check(const char* plain, const char* mpp, int ti /* 0 float32, 1 F16, 2 BF16 */, bool wn, bool out_half, std::string& why) {
+        BytesRollback rb(bytes, work_bytes);
         const int M = 70, N = 90, K = 100, LDX = 104, LDW = wn ? 136 : 104, LDY = 96, B = 2;
         const size_t sx = (size_t) M * LDX, sw = (size_t) (wn ? K : N) * LDW, sy = (size_t) M * LDY, es = ti == 0 ? 4 : 2;
         std::string e;
@@ -1039,8 +1355,6 @@ struct VitGpuImpl {
         gemm(plain, mpp, BO(bx), BO(bw), BO(y1), M, K, N, LDX, LDW, LDY, sx, sw, sy, B, 64);
         std::string ferr;
         const bool ran = fail.empty() && finish(&ferr);
-        bytes -= (sx * B * es + sw * B * es + sy * B * 8);
-        work_bytes -= (sx * B * es + sw * B * es + sy * B * 8);
         if (!ran) { why = fail.empty() ? ferr : fail; fail.clear(); return false; }
         double worst = 0.0;
         for (int z = 0; z < B; ++z)
@@ -1063,64 +1377,288 @@ struct VitGpuImpl {
         return true;
     }
 
-    bool mpp_flash_check(std::string& why) {
-        auto run_case = [&](int HD, const char* fn, NSUInteger th, int qb) {
-            const int N = 100, H = 2, D = H * HD;
-            const size_t n16 = (size_t) N * D;
-            std::string e;
-            id<MTLBuffer> bq = buf(n16 * 2, false, e), bk = buf(n16 * 2, false, e), bv = buf(n16 * 2, false, e), bo = buf(n16 * 4, false, e);
-            if (!bq || !bk || !bv || !bo) { why = "no memory for flash check"; return false; }
-            uint32_t seed = 54321u;
-            auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float) ((seed >> 8) & 0xffffu) / 32768.0f - 1.0f; };
-            const float sc = 1.0f / std::sqrt((float) HD);
-            uint16_t* pq = (uint16_t*) [bq contents];
-            uint16_t* pk = (uint16_t*) [bk contents];
-            uint16_t* pv = (uint16_t*) [bv contents];
-            for (size_t i = 0; i < n16; ++i) {
-                pq[i] = host_f32_to_f16(rnd() * sc);
-                pk[i] = host_f32_to_f16(rnd());
-                pv[i] = host_f32_to_f16(rnd());
-            }
-            std::memset([bo contents], 0, n16 * 4);
-            const ViTFlashArgs fa{N, D, H, HD};
-            go(fn, {BO(bq), BO(bk), BO(bv), BO(bo)}, &fa, sizeof fa, MTLSizeMake((N + qb - 1) / qb, H, 1), th);
-            std::string ferr;
-            const bool ran = fail.empty() && finish(&ferr);
-            bytes -= n16 * 10;
-            work_bytes -= n16 * 10;
-            if (!ran) { why = fail.empty() ? ferr : fail; fail.clear(); return false; }
-            const float* out = (const float*) [bo contents];
-            for (int h = 0; h < H; ++h) {
-                for (int i = 0; i < N; ++i) {
-                    std::vector<double> scores(N);
-                    double mx = -1e30;
-                    for (int j = 0; j < N; ++j) {
-                        double s = 0.0;
-                        for (int d = 0; d < HD; ++d)
-                            s += (double) host_f16_to_f32(pq[(size_t) i * D + h * HD + d]) * (double) host_f16_to_f32(pk[(size_t) j * D + h * HD + d]);
-                        scores[j] = s;
-                        mx = std::max(mx, s);
-                    }
-                    double sum = 0.0;
-                    for (int j = 0; j < N; ++j) { scores[j] = std::exp(scores[j] - mx); sum += scores[j]; }
-                    for (int d = 0; d < HD; ++d) {
-                        double acc = 0.0;
-                        for (int j = 0; j < N; ++j) acc += scores[j] * (double) host_f16_to_f32(pv[(size_t) j * D + h * HD + d]);
-                        const double ref = acc / sum;
-                        const double got = (double) out[(size_t) i * D + h * HD + d];
-                        const double diff = std::fabs(got - ref);
-                        if (!(diff <= 2e-3 + 2e-3 * std::fabs(ref))) {
-                            char msg[160];
-                            std::snprintf(msg, sizeof msg, "HD=%d flash mismatch (%g vs %g at h=%d,i=%d,d=%d)", HD, got, ref, h, i, d);
-                            why = msg;
-                            return false;
-                        }
+    bool mpp_flash_check_one(int HD, const char* fn, NSUInteger th, int qb, std::string& why) {
+        BytesRollback rb(bytes, work_bytes);
+        const int N = 100, H = 2, D = H * HD;
+        const size_t n16 = (size_t) N * D;
+        std::string e;
+        id<MTLBuffer> bq = buf(n16 * 2, false, e), bk = buf(n16 * 2, false, e), bv = buf(n16 * 2, false, e), bo = buf(n16 * 4, false, e);
+        if (!bq || !bk || !bv || !bo) { why = "no memory for flash check"; return false; }
+        uint32_t seed = 54321u;
+        auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float) ((seed >> 8) & 0xffffu) / 32768.0f - 1.0f; };
+        const float sc = 1.0f / std::sqrt((float) HD);
+        uint16_t* pq = (uint16_t*) [bq contents];
+        uint16_t* pk = (uint16_t*) [bk contents];
+        uint16_t* pv = (uint16_t*) [bv contents];
+        for (size_t i = 0; i < n16; ++i) {
+            pq[i] = host_f32_to_f16(rnd() * sc);
+            pk[i] = host_f32_to_f16(rnd());
+            pv[i] = host_f32_to_f16(rnd());
+        }
+        std::memset([bo contents], 0, n16 * 4);
+        const ViTFlashArgs fa{N, D, H, HD};
+        go(fn, {BO(bq), BO(bk), BO(bv), BO(bo)}, &fa, sizeof fa, MTLSizeMake((N + qb - 1) / qb, H, 1), th);
+        std::string ferr;
+        const bool ran = fail.empty() && finish(&ferr);
+        if (!ran) { why = fail.empty() ? ferr : fail; fail.clear(); return false; }
+        const float* out = (const float*) [bo contents];
+        for (int h = 0; h < H; ++h) {
+            for (int i = 0; i < N; ++i) {
+                std::vector<double> scores(N);
+                double mx = -1e30;
+                for (int j = 0; j < N; ++j) {
+                    double s = 0.0;
+                    for (int d = 0; d < HD; ++d)
+                        s += (double) host_f16_to_f32(pq[(size_t) i * D + h * HD + d]) * (double) host_f16_to_f32(pk[(size_t) j * D + h * HD + d]);
+                    scores[j] = s;
+                    mx = std::max(mx, s);
+                }
+                double sum = 0.0;
+                for (int j = 0; j < N; ++j) { scores[j] = std::exp(scores[j] - mx); sum += scores[j]; }
+                for (int d = 0; d < HD; ++d) {
+                    double acc = 0.0;
+                    for (int j = 0; j < N; ++j) acc += scores[j] * (double) host_f16_to_f32(pv[(size_t) j * D + h * HD + d]);
+                    const double ref = acc / sum;
+                    const double got = (double) out[(size_t) i * D + h * HD + d];
+                    const double diff = std::fabs(got - ref);
+                    if (!(diff <= 2e-3 + 2e-3 * std::fabs(ref))) {
+                        char msg[160];
+                        std::snprintf(msg, sizeof msg, "HD=%d flash mismatch (%g vs %g at h=%d,i=%d,d=%d)", HD, got, ref, h, i, d);
+                        why = msg;
+                        return false;
                     }
                 }
             }
+        }
+        return true;
+    }
+
+    bool mpp_flash_check(std::string& why) {
+        return mpp_flash_check_one(64, "vm_flash_attn_64", 128, 64, why) &&
+               mpp_flash_check_one(72, "vm_flash_attn_128", 64, 16, why);
+    }
+
+    bool mpp_flash_check_72(std::string& why) {
+        return mpp_flash_check_one(72, "vm_flash_attn_72_q64", 128, 64, why);
+    }
+
+    // Parallel 4-6 thread pread + 1-pass ARM64 NEON (BF16->F16 / Q8_0->F16) loader for Qwen towers.
+    // Allocates all MTLBuffers on the main thread (preserving exact bytes accounting) and streams disjoint
+    // tensor byte ranges via pread directly into [MTLBuffer contents] without temporary full-tensor float buffers.
+    bool load_qwen_parallel(const Gguf& gg, const VitGeometry& geo, std::string& err) {
+        auto is_f16_tensor = [&](const std::string& name) {
+            const GgufTensorInfo* t = gg.tensor(name);
+            return t && t->type == GT_F16;
+        };
+        bool any_f16 = is_f16_tensor("mm.0.weight") || is_f16_tensor("mm.2.weight");
+        for (int il = 0; !any_f16 && il < geo.layers; ++il) {
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            any_f16 = is_f16_tensor(p + "attn_qkv.weight") || is_f16_tensor(p + "attn_out.weight") ||
+                      is_f16_tensor(p + "ffn_up.weight") || is_f16_tensor(p + "ffn_down.weight");
+        }
+        if (any_f16) map_file(gg);
+
+        struct MatrixJob {
+            DevW* w;
+            const GgufTensorInfo* t;
+            uint16_t* dst;
+        };
+        struct FallbackJob {
+            DevW* w;
+            std::string name;
+        };
+        std::vector<MatrixJob> jobs;
+        std::vector<FallbackJob> fallback_jobs;
+        jobs.reserve((size_t) geo.layers * 4 + 2);
+
+        auto prepare_matrix = [&](DevW& w, const std::string& name) -> bool {
+            const GgufTensorInfo* t = gg.tensor(name);
+            if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
+            const size_t n = (size_t) t->nelem();
+            if (d_file && t->type == GT_F16) {
+                w.cols = (int) t->ne[0];
+                w.rows = (int) t->ne[1];
+                w.kind = K_F16;
+                w.b = d_file;
+                w.off = (size_t) (file_data + t->offset);
+                return true;
+            }
+            const bool can_fast_bf16 = (t->type == GT_BF16 && t->nbytes == (uint64_t) n * 2ULL);
+            const bool can_fast_q8 = (t->type == GT_Q8_0 && (n % 32 == 0) && t->nbytes == (uint64_t) (n / 32) * 34ULL);
+            const bool can_fast_f16 = (t->type == GT_F16 && t->nbytes == (uint64_t) n * 2ULL);
+            if (can_fast_bf16 || can_fast_q8 || can_fast_f16) {
+                w.cols = (int) t->ne[0];
+                w.rows = (int) t->ne[1];
+                w.off = 0;
+                w.b = buf(n * 2, true, err);
+                if (!w.b) return false;
+                jobs.push_back(MatrixJob{&w, t, (uint16_t*) [w.b contents]});
+                return true;
+            }
+            fallback_jobs.push_back(FallbackJob{&w, name});
             return true;
         };
-        return run_case(64, "vm_flash_attn_64", 128, 64) && run_case(72, "vm_flash_attn_128", 64, 16);
+
+        layers.assign((size_t) geo.layers, DevLayer{});
+        if (!prepare_matrix(mm0, "mm.0.weight") || !prepare_matrix(mm2, "mm.2.weight")) return false;
+        for (int il = 0; il < geo.layers; ++il) {
+            DevLayer& L = layers[(size_t) il];
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            if (!prepare_matrix(L.qkv, p + "attn_qkv.weight") ||
+                !prepare_matrix(L.o, p + "attn_out.weight") ||
+                !prepare_matrix(L.up, p + "ffn_up.weight") ||
+                !prepare_matrix(L.down, p + "ffn_down.weight"))
+                return false;
+        }
+
+        std::atomic<size_t> next_job{0};
+        std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::string first_err;
+        auto record_err = [&](const std::string& e) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (first_err.empty()) first_err = e;
+            failed.store(true, std::memory_order_release);
+        };
+
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = std::min<size_t>(jobs.size(), std::min<size_t>(6u, std::max<size_t>(2u, (size_t) (hw / 2))));
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        struct VecJoiner {
+            std::vector<std::thread>& ts;
+            ~VecJoiner() { for (auto& t : ts) if (t.joinable()) t.join(); }
+        } join_workers{workers};
+
+        const int local_bf16_mode = bf16_mode;
+        for (size_t ti = 0; ti < n_threads; ++ti) {
+            workers.emplace_back([&]() {
+                constexpr size_t kBf16ChunkElems = 131072;   // 256 KiB per thread
+                constexpr size_t kQ8ChunkBlocks = 61440;     // ~2.0 MiB per thread (61440 * 34 B)
+                std::vector<uint16_t> bf16_buf;
+                std::vector<uint8_t> q8_buf;
+                std::string lerr;
+                while (!failed.load(std::memory_order_acquire)) {
+                    const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= jobs.size()) break;
+                    const MatrixJob& job = jobs[idx];
+                    DevW* w = job.w;
+                    const GgufTensorInfo* t = job.t;
+                    const size_t n = (size_t) t->nelem();
+                    uint16_t* raw = job.dst;
+                    if (t->type == GT_BF16) {
+                        if (local_bf16_mode == BF16_TO_F16) {
+                            if (bf16_buf.empty()) bf16_buf.resize(kBf16ChunkElems);
+                            bool overflow = false;
+                            for (size_t e0 = 0; e0 < n; e0 += kBf16ChunkElems) {
+                                if (failed.load(std::memory_order_relaxed)) break;
+                                const size_t ne = std::min(kBf16ChunkElems, n - e0);
+                                if (!gg.pread_raw_slice(*t, (uint64_t) e0 * 2ULL, bf16_buf.data(), (uint64_t) ne * 2ULL, lerr)) {
+                                    record_err(lerr);
+                                    return;
+                                }
+                                if (!convert_bf16_to_f16_checked(bf16_buf.data(), raw + e0, ne)) {
+                                    overflow = true;
+                                    break;
+                                }
+                            }
+                            if (failed.load(std::memory_order_relaxed)) return;
+                            if (!overflow) {
+                                w->kind = K_HF;
+                            } else {
+                                if (!gg.pread_raw_slice(*t, 0, raw, (uint64_t) n * 2ULL, lerr)) {
+                                    record_err(lerr);
+                                    return;
+                                }
+                                w->kind = K_BF16;
+                            }
+                        } else {
+                            if (!gg.pread_raw_slice(*t, 0, raw, (uint64_t) n * 2ULL, lerr)) {
+                                record_err(lerr);
+                                return;
+                            }
+                            w->kind = K_BF16;
+                        }
+                    } else if (t->type == GT_Q8_0) {
+                        if (q8_buf.empty()) q8_buf.resize(kQ8ChunkBlocks * 34);
+                        const size_t n_blocks = n / 32;
+                        for (size_t blk0 = 0; blk0 < n_blocks; blk0 += kQ8ChunkBlocks) {
+                            if (failed.load(std::memory_order_relaxed)) return;
+                            const size_t nb = std::min(kQ8ChunkBlocks, n_blocks - blk0);
+                            if (!gg.pread_raw_slice(*t, (uint64_t) blk0 * 34ULL, q8_buf.data(), (uint64_t) nb * 34ULL, lerr)) {
+                                record_err(lerr);
+                                return;
+                            }
+                            convert_q8_0_to_f16(q8_buf.data(), raw + blk0 * 32, nb);
+                        }
+                        w->kind = K_F16;
+                    } else {
+                        if (!gg.pread_raw_slice(*t, 0, raw, (uint64_t) n * 2ULL, lerr)) {
+                            record_err(lerr);
+                            return;
+                        }
+                        w->kind = K_F16;
+                    }
+                }
+            });
+        }
+
+        bool main_ok = true;
+        {
+            const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+            if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; main_ok = false; }
+            if (main_ok) {
+                std::vector<float> w0((size_t) t0->nelem()), w1;
+                if (!gg.read_f32(*t0, w0.data(), err)) main_ok = false;
+                if (main_ok && geo.patch_taps == 2) {
+                    const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+                    w1.resize(w0.size());
+                    if (!t1 || !gg.read_f32(*t1, w1.data(), err)) {
+                        if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1";
+                        main_ok = false;
+                    } else {
+                        for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+                    }
+                }
+                if (main_ok) {
+                    patch_w = buf_from(w0.data(), w0.size() * 4, err);
+                    if (!patch_w) main_ok = false;
+                }
+            }
+        }
+        if (main_ok) {
+            main_ok = upload_f32(patch_b, gg, "v.patch_embd.bias", err) &&
+                      upload_f32(pos, gg, "v.position_embd.weight", err) &&
+                      upload_f32(post_w, gg, "v.post_ln.weight", err) &&
+                      upload_f32(post_b, gg, "v.post_ln.bias", err) &&
+                      upload_f32(mm0_b, gg, "mm.0.bias", err) &&
+                      upload_f32(mm2_b, gg, "mm.2.bias", err);
+        }
+        for (int il = 0; main_ok && il < geo.layers; ++il) {
+            DevLayer& L = layers[(size_t) il];
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            main_ok = upload_f32(L.ln1_w, gg, p + "ln1.weight", err) &&
+                      upload_f32(L.ln1_b, gg, p + "ln1.bias", err) &&
+                      upload_f32(L.ln2_w, gg, p + "ln2.weight", err) &&
+                      upload_f32(L.ln2_b, gg, p + "ln2.bias", err) &&
+                      upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) &&
+                      upload_f32(L.o_b, gg, p + "attn_out.bias", err) &&
+                      upload_f32(L.up_b, gg, p + "ffn_up.bias", err) &&
+                      upload_f32(L.down_b, gg, p + "ffn_down.bias", err);
+        }
+        for (const FallbackJob& fj : fallback_jobs) {
+            if (!main_ok) break;
+            main_ok = upload_matrix(*fj.w, gg, fj.name, err);
+        }
+        if (!main_ok) failed.store(true, std::memory_order_release);
+
+        for (auto& t : workers) if (t.joinable()) t.join();
+        if (!main_ok) return false;
+        if (failed.load(std::memory_order_acquire)) {
+            err = first_err.empty() ? "parallel weight load failed" : first_err;
+            return false;
+        }
+        return true;
     }
 };
 
@@ -1140,6 +1678,13 @@ std::string VitGpu::arch_name() { return ""; }      // (only the HIP reader chec
 
 bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
     @autoreleasepool {
+        using clock = std::chrono::steady_clock;
+        auto ms_since = [](clock::time_point t0) {
+            return std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+        };
+        const auto load_t0 = clock::now();
+        load_prof_ = VitLoadProf{};
+
         VitGpuImpl& m = *impl_;
         (void) device;      // one GPU on a Mac
         std::string why;
@@ -1155,126 +1700,294 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (!m.dev) { err = "no Metal GPU"; return false; }
         m.queue = [m.dev newCommandQueue];
         footprint_note("device and queue");
-        // the kernels: safe maths (no fast-math), compiled from the embedded source
-        {
-            MTLCompileOptions* o = [MTLCompileOptions new];
-            if (@available(macOS 15.0, *)) o.mathMode = MTLMathModeSafe;
-            else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                o.fastMathEnabled = NO;     // macOS before 15: the only switch there (fast maths is the default)
-#pragma clang diagnostic pop
-            }
-            NSError* e = nil;
-            m.lib = [m.dev newLibraryWithSource:[NSString stringWithUTF8String:kVitMetalSrc] options:o error:&e];
-            if (!m.lib) { err = std::string("the Metal kernels do not compile: ") + (e ? [[e localizedDescription] UTF8String] : "unknown"); return false; }
-        }
-        footprint_note("plain kernels compiled");
-        if (std::getenv("STRATA_VIT_MEM")) {     // diagnostic: does any first dispatch cost the ~250 MB, or only the product kernels' (D5)?
-            std::string e;
-            id<MTLBuffer> t = m.buf(4096, false, e), tb = m.buf(4096, false, e);
-            const EltArgs a{0, 0, 16};
-            m.go("vk_add_bias", {BO(t), BO(tb)}, &a, sizeof a, MTLSizeMake(4, 1, 1), 32);
-            (void) m.finish();
-            footprint_note("after one tiny vk_add_bias");
-            m.bytes -= 8192; m.work_bytes -= 8192;
-        }
-        // the tensor-op products: Metal 4 only, then per product a self-test against the plain kernel
-        std::string mpp_why;
+
+        const bool is_qwen = !m.gemma() && !g.minicpmv() && !g.inkling();
+        const bool is_apple10 = vit_dev_supports_apple10(m.dev);
+        const bool metal_autotune_off = vit_env_falsy("STRATA_METAL_AUTOTUNE");
+        m.metal_autotune_off = metal_autotune_off;
         const bool no_mpp = std::getenv("STRATA_VIT_NO_MPP") != nullptr;
         const bool force_m3 = !no_mpp && vit_env_truthy("STRATA_METAL_FORCE_M3");
         const bool metal4 = (!no_mpp && !force_m3) && vit_dev_supports_metal4(m.dev);
-        if (no_mpp) mpp_why = "STRATA_VIT_NO_MPP";
-        else if (force_m3) mpp_why = "STRATA_METAL_FORCE_M3";
-        else if (!metal4) mpp_why = "no Metal 4 on this GPU or macOS";
-        else {
-            MTLCompileOptions* o = [MTLCompileOptions new];
-            if (@available(macOS 15.0, *)) o.mathMode = MTLMathModeSafe;
-            NSError* e = nil;
-            m.lib_mpp = [m.dev newLibraryWithSource:[NSString stringWithUTF8String:kVitMetalMppSrc] options:o error:&e];
-            if (!m.lib_mpp) mpp_why = std::string("the tensor-op kernels do not compile (") + (e ? std::string([[e localizedDescription] UTF8String]).substr(0, 160) : "unknown") + ")";
-        }
-        std::string w_bf, w_f16, w_s, w_pv, w_f32, w_fa;
-        if (m.lib_mpp) {
-            m.mpp_bf16 = m.mpp_check("vk_gemm_bf16", "vm_gemm_bf16_64", 2, false, false, w_bf);
-            m.mpp_f16 = m.mpp_check("vk_gemm_f16", "vm_gemm_f16_64", 1, false, false, w_f16);
-            m.mpp_s = m.mpp_check("vk_gemm_s", "vm_gemm_s", 1, false, true, w_s);
-            m.mpp_pv = m.mpp_check("vk_gemm_pv", "vm_gemm_pv", 1, true, false, w_pv);
-            m.mpp_f32 = m.mpp_check("vk_gemm_f32", "vm_gemm_f32_64", 0, false, false, w_f32);
-            if (m.gemma()) m.gemma_qk32 = m.mpp_f32;
-            m.mpp_fa = m.mpp_flash_check(w_fa);
-        }
-        if (m.gemma() && std::getenv("STRATA_VIT_QK16")) { m.gemma_qk32 = false; w_f32 = "STRATA_VIT_QK16"; }     // a diagnostic: Gemma 4's q and k in F16
-        if (m.gemma())
-            std::fprintf(stderr, "strata-vision: Gemma 4's q and k %s\n", m.gemma_qk32 ? "float32 (float32 tensor-op scores)" : ("F16 (" + (w_f32.empty() ? mpp_why : w_f32) + ")").c_str());
-        // diagnostics: the plain kernel for one product only (STRATA_VIT_NO_MPP_W: the weight products, _S: the scores, _PV: the context)
-        if (std::getenv("STRATA_VIT_NO_MPP_W")) { m.mpp_bf16 = m.mpp_f16 = m.mpp_f32 = false; w_bf = w_f16 = w_f32 = "STRATA_VIT_NO_MPP_W"; }
-        if (std::getenv("STRATA_VIT_NO_MPP_S")) { m.mpp_s = false; w_s = "STRATA_VIT_NO_MPP_S"; }
-        if (std::getenv("STRATA_VIT_NO_MPP_PV")) { m.mpp_pv = false; w_pv = "STRATA_VIT_NO_MPP_PV"; }
-        if (std::getenv("STRATA_VIT_NO_MPP_FA")) { m.mpp_fa = false; w_fa = "STRATA_VIT_NO_MPP_FA"; }
-        const bool fa_allowed = (std::getenv("STRATA_VIT_NO_FA") == nullptr) && !m.gemma_qk32;
-        m.mma_fa = fa_allowed && !m.mpp_fa && (m.pipe("vk_flash_attn_mma") != nil);
-        // Never pick scalar vk_flash_attn automatically: if neither MPP nor MMA FlashAttention is available, fall back to tiled GEMM attention.
-        m.use_fa = fa_allowed && (m.mpp_fa || m.mma_fa);
-        auto say = [&](bool on, const std::string& w) { return on ? std::string("tensor op") : "plain" + (w.empty() ? (mpp_why.empty() ? std::string() : " (" + mpp_why + ")") : " (" + w + ")"); };
-        const char* fa_mode = !m.use_fa ? "off" : (m.mpp_fa ? "MPP" : (m.mma_fa ? "MMA" : "plain"));
-        std::fprintf(stderr, "strata-vision: Metal tower on %s; products: BF16 weights %s, F16 weights %s, F32 patch %s, FA %s, attention S %s, P*V %s\n",
-                     [[m.dev name] UTF8String], say(m.mpp_bf16, w_bf).c_str(), say(m.mpp_f16, w_f16).c_str(), say(m.mpp_f32, w_f32).c_str(),
-                     fa_mode, say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
-        m.bytes = m.work_bytes = 0;
-        footprint_note("kernels compiled, self-test done");
-        // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
-        m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), BF16_TO_F16) == BF16_TO_F16 ? BF16_TO_F16 : BF16_STORED;     // before the matrices are uploaded
+        const char* no_mpp_fa_env = std::getenv("STRATA_VIT_NO_MPP_FA");
+        const bool force_mpp_fa_on = (no_mpp_fa_env != nullptr && vit_str_ieq(no_mpp_fa_env, "0"));
+        const bool force_mpp_fa_off = (no_mpp_fa_env != nullptr && !force_mpp_fa_on);
+        const bool skip_mpp_fa_apple9 = (!is_apple10 && !metal_autotune_off && !force_mpp_fa_on);
+        const bool no_mpp_w = std::getenv("STRATA_VIT_NO_MPP_W") != nullptr;
+        const bool no_mpp_s = std::getenv("STRATA_VIT_NO_MPP_S") != nullptr;
+        const bool no_mpp_pv = std::getenv("STRATA_VIT_NO_MPP_PV") != nullptr;
+        const bool vit_mem = std::getenv("STRATA_VIT_MEM") != nullptr;
+
+        // Parse weight/buffer tunables up front so overlapped Qwen weight loading sees final bf16_mode.
+        m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), BF16_TO_F16) == BF16_TO_F16 ? BF16_TO_F16 : BF16_STORED;
         if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
         if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
         if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
         if (const char* e = std::getenv("STRATA_VIT_SCORES_LARGE")) { const long v = std::atol(e); if (v >= 1) m.kScoreElemsLarge = (size_t) v << 20; }
         if (const char* e = std::getenv("STRATA_VIT_NPAD")) { const int v = std::atoi(e); if (v >= 8 && v % 8 == 0) m.n_pad = v; }
         if (const char* e = std::getenv("STRATA_VIT_QALIGN")) { const int v = std::atoi(e); if (v >= 1) m.q_align = v; }
-        m.map_file(gg);
-        if (m.gemma() || g.minicpmv() || g.inkling()) {
-            const bool loaded = m.gemma() ? m.load_gemma(gg, err)
-                              : g.minicpmv() ? m.load_minicpm(gg, err)
-                                             : m.load_inkling(gg, err);
-            if (!loaded) return false;
-            footprint_note("weights uploaded");
-            const bool okg = m.size_buffers(std::max(max_patches, 16), err);
-            malloc_zone_pressure_relief(nullptr, 0);
-            return okg;
+
+        std::string mpp_why;
+        if (no_mpp) mpp_why = "STRATA_VIT_NO_MPP";
+        else if (force_m3) mpp_why = "STRATA_METAL_FORCE_M3";
+        else if (!metal4) mpp_why = "no Metal 4 on this GPU or macOS";
+
+        std::string cache_dir, cache_key, selftest_path;
+        const bool use_disk_cache = !metal_autotune_off && !vit_mem;
+        if (use_disk_cache) {
+            cache_dir = vit_cache_dir();
+            cache_key = vit_compute_cache_key(m.dev, metal4, is_apple10);
+            selftest_path = cache_dir + "/" + cache_key + ".selftest";
+            m.open_binary_archive(cache_dir, cache_key);
         }
-        {
-            const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
-            if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
-            std::vector<float> w0((size_t) t0->nelem()), w1;
-            if (!gg.read_f32(*t0, w0.data(), err)) return false;
-            if (g.patch_taps == 2) {
-                const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
-                w1.resize(w0.size());
-                if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
-                for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+
+        bool weights_loaded = false;
+        if (is_qwen && !metal_autotune_off && !vit_mem) {
+            // Overlap Metal library compilation (2 background threads) with parallel pread + NEON weight loading.
+            id<MTLDevice> dev_cap = m.dev;
+            __strong id<MTLLibrary> lib_out = nil;
+            __strong id<MTLLibrary> mpp_out = nil;
+            std::string lib_err, mpp_err;
+            std::thread t_lib([dev_cap, &lib_out, &lib_err]() {
+                @autoreleasepool {
+                    lib_out = compile_metal_lib(dev_cap, kVitMetalSrc, false, lib_err);
+                }
+            });
+            ThreadJoiner join_lib{t_lib};
+            std::thread t_lib_mpp;
+            if (metal4) {
+                t_lib_mpp = std::thread([dev_cap, &mpp_out, &mpp_err]() {
+                    @autoreleasepool {
+                        mpp_out = compile_metal_lib(dev_cap, kVitMetalMppSrc, true, mpp_err);
+                    }
+                });
             }
-            m.patch_w = m.buf_from(w0.data(), w0.size() * 4, err);
-            if (!m.patch_w) return false;
-        }
-        if (!m.upload_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.upload_f32(m.pos, gg, "v.position_embd.weight", err) ||
-            !m.upload_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.upload_f32(m.post_b, gg, "v.post_ln.bias", err) ||
-            !m.upload_matrix(m.mm0, gg, "mm.0.weight", err) || !m.upload_f32(m.mm0_b, gg, "mm.0.bias", err) ||
-            !m.upload_matrix(m.mm2, gg, "mm.2.weight", err) || !m.upload_f32(m.mm2_b, gg, "mm.2.bias", err))
-            return false;
-        m.layers.assign((size_t) g.layers, DevLayer{});
-        for (int il = 0; il < g.layers; ++il) {
-            DevLayer& L = m.layers[(size_t) il];
-            const std::string p = "v.blk." + std::to_string(il) + ".";
-            if (!m.upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
-                !m.upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
-                !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
-                !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
-                !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
-                !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+            ThreadJoiner join_mpp{t_lib_mpp};
+
+            const auto w_t0 = clock::now();
+            const bool w_ok = m.load_qwen_parallel(gg, g, err);
+            load_prof_.weights_upload_ms = ms_since(w_t0);
+
+            if (t_lib.joinable()) t_lib.join();
+            if (t_lib_mpp.joinable()) t_lib_mpp.join();
+            if (!w_ok) return false;
+            m.lib = lib_out;
+            m.lib_mpp = mpp_out;
+            if (!m.lib) {
+                err = "the Metal kernels do not compile: " + (lib_err.empty() ? "unknown" : lib_err);
                 return false;
+            }
+            if (metal4 && !m.lib_mpp) {
+                mpp_why = "the tensor-op kernels do not compile (" + mpp_err.substr(0, 160) + ")";
+            }
+            weights_loaded = true;
+            load_prof_.cuda_init_ms = std::max(0.0, ms_since(load_t0) - load_prof_.weights_upload_ms);
+            footprint_note("kernels compiled and weights uploaded (overlapped)");
+        } else {
+            std::string lib_err;
+            m.lib = compile_metal_lib(m.dev, kVitMetalSrc, false, lib_err);
+            if (!m.lib) {
+                err = "the Metal kernels do not compile: " + (lib_err.empty() ? "unknown" : lib_err);
+                return false;
+            }
+            footprint_note("plain kernels compiled");
+            if (vit_mem) {     // diagnostic: does any first dispatch cost the ~250 MB, or only the product kernels' (D5)?
+                BytesRollback rb(m.bytes, m.work_bytes);
+                std::string e;
+                id<MTLBuffer> t = m.buf(4096, false, e), tb = m.buf(4096, false, e);
+                const EltArgs a{0, 0, 16};
+                m.go("vk_add_bias", {BO(t), BO(tb)}, &a, sizeof a, MTLSizeMake(4, 1, 1), 32);
+                (void) m.finish();
+                footprint_note("after one tiny vk_add_bias");
+            }
+            if (metal4) {
+                std::string mpp_err;
+                m.lib_mpp = compile_metal_lib(m.dev, kVitMetalMppSrc, true, mpp_err);
+                if (!m.lib_mpp) {
+                    mpp_why = "the tensor-op kernels do not compile (" + mpp_err.substr(0, 160) + ")";
+                }
+            }
+            load_prof_.cuda_init_ms = ms_since(load_t0);
         }
-        footprint_note("weights uploaded");
+
+        const auto st_t0 = clock::now();
+        std::string w_bf, w_f16, w_s, w_pv, w_f32, w_fa;
+        const bool minimal_qwen_selftest = is_qwen && !metal_autotune_off;
+        const bool use_selftest_cache = use_disk_cache && !no_mpp && !force_m3 &&
+                                        no_mpp_fa_env == nullptr && !no_mpp_w && !no_mpp_s && !no_mpp_pv;
+        SelftestCache st = (m.lib_mpp && use_selftest_cache) ? load_selftest_cache(selftest_path) : SelftestCache{};
+        bool st_dirty = false;
+
+        if (m.lib_mpp) {
+            if (st.valid) {
+                m.mpp_bf16 = st.bf16;
+                m.mpp_f16 = st.f16;
+            } else {
+                m.mpp_bf16 = m.mpp_check("vk_gemm_bf16", "vm_gemm_bf16_64", 2, false, false, w_bf);
+                m.mpp_f16 = m.mpp_check("vk_gemm_f16", "vm_gemm_f16_64", 1, false, false, w_f16);
+                st.bf16 = m.mpp_bf16;
+                st.f16 = m.mpp_f16;
+                st.valid = true;
+                st_dirty = true;
+            }
+            if (!minimal_qwen_selftest) {
+                if (st.valid && st.f32_tested) {
+                    m.mpp_f32 = st.f32;
+                } else {
+                    m.mpp_f32 = m.mpp_check("vk_gemm_f32", "vm_gemm_f32_64", 0, false, false, w_f32);
+                    st.f32_tested = true;
+                    st.f32 = m.mpp_f32;
+                    st_dirty = true;
+                }
+            } else {
+                m.mpp_f32 = false;
+                w_f32 = "skipped (Qwen4)";
+            }
+            if (m.gemma()) m.gemma_qk32 = m.mpp_f32;
+            if (force_mpp_fa_off) {
+                m.mpp_fa = false;
+                m.mpp_fa72 = false;
+                w_fa = "STRATA_VIT_NO_MPP_FA";
+            } else if (skip_mpp_fa_apple9) {
+                m.mpp_fa = false;
+                m.mpp_fa72 = false;
+                w_fa = "Apple9 MMA default";
+            } else {
+                if (st.valid && st.fa_tested) {
+                    m.mpp_fa = st.fa;
+                } else {
+                    m.mpp_fa = m.mpp_flash_check(w_fa);
+                    st.fa_tested = true;
+                    st.fa = m.mpp_fa;
+                    st_dirty = true;
+                }
+                if (m.mpp_fa && !metal_autotune_off) {
+                    if (st.valid && st.fa72_tested) {
+                        m.mpp_fa72 = st.fa72;
+                    } else {
+                        std::string w_fa72;
+                        m.mpp_fa72 = m.mpp_flash_check_72(w_fa72);
+                        st.fa72_tested = true;
+                        st.fa72 = m.mpp_fa72;
+                        st_dirty = true;
+                    }
+                }
+            }
+        }
+        if (m.gemma() && std::getenv("STRATA_VIT_QK16")) { m.gemma_qk32 = false; w_f32 = "STRATA_VIT_QK16"; }     // a diagnostic: Gemma 4's q and k in F16
+        if (m.gemma())
+            std::fprintf(stderr, "strata-vision: Gemma 4's q and k %s\n", m.gemma_qk32 ? "float32 (float32 tensor-op scores)" : ("F16 (" + (w_f32.empty() ? mpp_why : w_f32) + ")").c_str());
+        // diagnostics: the plain kernel for one product only (STRATA_VIT_NO_MPP_W: the weight products, _S: the scores, _PV: the context)
+        if (no_mpp_w) { m.mpp_bf16 = m.mpp_f16 = m.mpp_f32 = false; w_bf = w_f16 = w_f32 = "STRATA_VIT_NO_MPP_W"; }
+        if (force_mpp_fa_off) { m.mpp_fa = false; m.mpp_fa72 = false; w_fa = "STRATA_VIT_NO_MPP_FA"; }
+        const bool fa_allowed = (std::getenv("STRATA_VIT_NO_FA") == nullptr) && !m.gemma_qk32;
+        if (fa_allowed && !m.mpp_fa) {
+            if (!metal_autotune_off && g.head_dim == 72 && (g.width & 3) == 0 && m.pipe("vk_flash_attn_mma_72_kc64") != nil) {
+                m.mma_fa = true;
+            } else {
+                m.mma_fa = (m.pipe("vk_flash_attn_mma") != nil);
+            }
+        }
+        // Never pick scalar vk_flash_attn automatically: if neither MPP nor MMA FlashAttention is available, fall back to tiled GEMM attention.
+        m.use_fa = fa_allowed && (m.mpp_fa || m.mma_fa);
+        if (m.lib_mpp) {
+            const bool need_tiled_attn = !minimal_qwen_selftest || !m.use_fa || m.gemma_qk32;
+            if (need_tiled_attn && !no_mpp_s) {
+                if (st.valid && st.s_tested) {
+                    m.mpp_s = st.s;
+                } else {
+                    m.mpp_s = m.mpp_check("vk_gemm_s", "vm_gemm_s", 1, false, true, w_s);
+                    st.s_tested = true;
+                    st.s = m.mpp_s;
+                    st_dirty = true;
+                }
+            } else if (!no_mpp_s) {
+                m.mpp_s = false;
+                w_s = "skipped (FA active)";
+            }
+            if (need_tiled_attn && !no_mpp_pv) {
+                if (st.valid && st.pv_tested) {
+                    m.mpp_pv = st.pv;
+                } else {
+                    m.mpp_pv = m.mpp_check("vk_gemm_pv", "vm_gemm_pv", 1, true, false, w_pv);
+                    st.pv_tested = true;
+                    st.pv = m.mpp_pv;
+                    st_dirty = true;
+                }
+            } else if (!no_mpp_pv) {
+                m.mpp_pv = false;
+                w_pv = "skipped (FA active)";
+            }
+            if (use_selftest_cache && st_dirty) {
+                save_selftest_cache(selftest_path, st);
+            }
+        }
+        if (no_mpp_s) { m.mpp_s = false; w_s = "STRATA_VIT_NO_MPP_S"; }
+        if (no_mpp_pv) { m.mpp_pv = false; w_pv = "STRATA_VIT_NO_MPP_PV"; }
+        load_prof_.cublas_create_ms = ms_since(st_t0);
+
+        auto say = [&](bool on, const std::string& w) { return on ? std::string("tensor op") : "plain" + (w.empty() ? (mpp_why.empty() ? std::string() : " (" + mpp_why + ")") : " (" + w + ")"); };
+        const char* fa_mode = !m.use_fa ? "off"
+                            : (m.mpp_fa ? ((m.mpp_fa72 && !metal_autotune_off && g.head_dim == 72 && (g.width & 3) == 0) ? "MPP-72" : "MPP")
+                                        : (m.mma_fa ? ((!metal_autotune_off && g.head_dim == 72 && (g.width & 3) == 0 && m.pipe("vk_flash_attn_mma_72_kc64") != nil) ? "MMA-72" : "MMA")
+                                                    : "plain"));
+        std::fprintf(stderr, "strata-vision: Metal tower on %s; products: BF16 weights %s, F16 weights %s, F32 patch %s, FA %s, attention S %s, P*V %s\n",
+                     [[m.dev name] UTF8String], say(m.mpp_bf16, w_bf).c_str(), say(m.mpp_f16, w_f16).c_str(), say(m.mpp_f32, w_f32).c_str(),
+                     fa_mode, say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
+        footprint_note("kernels compiled, self-test done");
+
+        if (!weights_loaded) {
+            const auto w_t0 = clock::now();
+            m.map_file(gg);
+            if (m.gemma() || g.minicpmv() || g.inkling()) {
+                const bool loaded = m.gemma() ? m.load_gemma(gg, err)
+                                  : g.minicpmv() ? m.load_minicpm(gg, err)
+                                                 : m.load_inkling(gg, err);
+                load_prof_.weights_upload_ms = ms_since(w_t0);
+                if (!loaded) return false;
+                footprint_note("weights uploaded");
+                const auto sb_t0 = clock::now();
+                const bool okg = m.size_buffers(std::max(max_patches, 16), err);
+                load_prof_.size_buffers_ms = ms_since(sb_t0);
+                malloc_zone_pressure_relief(nullptr, 0);
+                return okg;
+            }
+            {
+                const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+                if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+                std::vector<float> w0((size_t) t0->nelem()), w1;
+                if (!gg.read_f32(*t0, w0.data(), err)) return false;
+                if (g.patch_taps == 2) {
+                    const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+                    w1.resize(w0.size());
+                    if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
+                    for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+                }
+                m.patch_w = m.buf_from(w0.data(), w0.size() * 4, err);
+                if (!m.patch_w) return false;
+            }
+            if (!m.upload_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.upload_f32(m.pos, gg, "v.position_embd.weight", err) ||
+                !m.upload_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.upload_f32(m.post_b, gg, "v.post_ln.bias", err) ||
+                !m.upload_matrix(m.mm0, gg, "mm.0.weight", err) || !m.upload_f32(m.mm0_b, gg, "mm.0.bias", err) ||
+                !m.upload_matrix(m.mm2, gg, "mm.2.weight", err) || !m.upload_f32(m.mm2_b, gg, "mm.2.bias", err))
+                return false;
+            m.layers.assign((size_t) g.layers, DevLayer{});
+            for (int il = 0; il < g.layers; ++il) {
+                DevLayer& L = m.layers[(size_t) il];
+                const std::string p = "v.blk." + std::to_string(il) + ".";
+                if (!m.upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
+                    !m.upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
+                    !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
+                    !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
+                    !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+                    !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+                    return false;
+            }
+            load_prof_.weights_upload_ms = ms_since(w_t0);
+            footprint_note("weights uploaded");
+        }
+        const auto sb_t0 = clock::now();
         const bool ok = m.size_buffers(std::max(max_patches, 16), err);
+        load_prof_.size_buffers_ms = ms_since(sb_t0);
         footprint_note("work buffers");
         // the host copies of the weights (one matrix at a time, up to ~10 MB each) are freed by now, but macOS's allocator keeps freed large blocks in its
         // cache, where they count in the reader's footprint (87 MB at READY, RESULTS-OWN-3V.md D5): hand them back
@@ -1283,13 +1996,82 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     }
 }
 
+bool VitGpu::fast_warmup_psos(const VitGeometry& g, std::string& err) {
+    @autoreleasepool {
+        (void) err;
+        VitGpuImpl& m = *impl_;
+        if (m.metal_autotune_off || !m.lib || m.gemma() || g.minicpmv() || g.inkling() || m.layers.empty()) {
+            return false;
+        }
+        auto need = [&](const char* fn) -> bool { return m.pipe(fn) != nil; };
+        if (!need("vk_patches") || !need(m.mpp_f32 ? "vm_gemm_f32_64" : "vk_gemm_f32_tiled") ||
+            !need("vk_patch_post") || !need("vk_layernorm") || !need("vk_qkv_rope") ||
+            !need("vk_cast") || !need("vk_res_layernorm") || !need("vk_add_bias_res") ||
+            !need("vk_bias_gelu_cast") || !need("vk_add_bias")) {
+            return false;
+        }
+        if (m.round_out && !need("vk_round")) return false;
+
+        bool has_f16 = (m.mm0.kind == K_F16 || m.mm0.kind == K_HF || m.mm2.kind == K_F16 || m.mm2.kind == K_HF);
+        bool has_bf16 = (m.mm0.kind == K_BF16 || m.mm2.kind == K_BF16);
+        for (const DevLayer& L : m.layers) {
+            for (const DevW* w : {&L.qkv, &L.o, &L.up, &L.down}) {
+                if (w->kind == K_F16 || w->kind == K_HF) has_f16 = true;
+                else if (w->kind == K_BF16) has_bf16 = true;
+            }
+        }
+        if (has_f16) {
+            if (m.mpp_f16) {
+                if (!need("vm_gemm_f16_128") || !need("vm_gemm_f16_64")) return false;
+            } else if (!need("vk_gemm_f16")) {
+                return false;
+            }
+        }
+        if (has_bf16) {
+            if (m.mpp_bf16) {
+                if (!need("vm_gemm_bf16_128") || !need("vm_gemm_bf16_64")) return false;
+            } else if (!need("vk_gemm_bf16")) {
+                return false;
+            }
+        }
+        if (m.use_fa && g.head_dim <= 128) {
+            const int HD = g.head_dim, D = g.width;
+            bool fa_ok = false;
+            if (m.mpp_fa) {
+                if (m.mpp_fa72 && HD == 72 && (D & 3) == 0 && need("vm_flash_attn_72_q64")) {
+                    fa_ok = true;
+                } else {
+                    fa_ok = need(HD <= 64 ? "vm_flash_attn_64" : "vm_flash_attn_128");
+                }
+            } else if (m.mma_fa && HD == 72 && (D & 3) == 0 && need("vk_flash_attn_mma_72_kc64")) {
+                fa_ok = true;
+            } else if (HD <= 80 && need("vk_flash_attn_mma_80")) {
+                fa_ok = true;
+            } else if (need("vk_flash_attn_mma")) {
+                fa_ok = true;
+            } else {
+                fa_ok = need("vk_flash_attn");
+            }
+            if (!fa_ok) return false;
+        } else {
+            if (!need(m.mpp_s ? "vm_gemm_s" : "vk_gemm_s") ||
+                !need(m.mpp_pv ? "vm_gemm_pv" : "vk_gemm_pv") ||
+                !need("vk_softmax_rows_16") || !need("vk_softmax_rows_long")) {
+                return false;
+            }
+        }
+        if (m.bin_arc_dirty) m.save_binary_archive();
+        return true;
+    }
+}
+
 bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     @autoreleasepool {
         VitGpuImpl& m = *impl_;
         const VitGeometry& g = m.g;
-        if (m.gemma()) return m.encode_gemma(img, rows, nx, ny, err);
-        if (g.minicpmv()) return m.encode_minicpm(img, rows, nx, ny, err);
-        if (g.inkling()) return m.encode_inkling(img, rows, nx, ny, err);
+        if (m.gemma()) { const bool ok = m.encode_gemma(img, rows, nx, ny, err); if (ok && m.bin_arc_dirty) m.save_binary_archive(); return ok; }
+        if (g.minicpmv()) { const bool ok = m.encode_minicpm(img, rows, nx, ny, err); if (ok && m.bin_arc_dirty) m.save_binary_archive(); return ok; }
+        if (g.inkling()) { const bool ok = m.encode_inkling(img, rows, nx, ny, err); if (ok && m.bin_arc_dirty) m.save_binary_archive(); return ok; }
         if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
         if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
         if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
@@ -1425,6 +2207,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         const bool ok = m.finish(&ferr);
         if (!m.fail.empty()) { err = m.fail; return false; }
         if (!ok) { err = ferr; return false; }
+        if (m.bin_arc_dirty) m.save_binary_archive();
         stage(6);
         rows.resize((size_t) M * g.out_dim);
         std::memcpy(rows.data(), [m.d_ctx contents], rows.size() * 4);

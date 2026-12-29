@@ -416,8 +416,10 @@ from serve.server_parts.launcher import (  # noqa: F401  (moved out of serve/ser
     _ensure_shape_tokenizer,
     _is_win_sm120_8g_wddm_gpu,
     _main,
+    _metal_autotune_off,
     _poly_state_arena_budgets,
     _resolve_cfg_exe_safe,
+    _service_vision_defer_grow_allowed,
     _service_vision_fast_handoff,
     _start_options,
     _startup_needs_tok_before_spawn,
@@ -3867,12 +3869,12 @@ class StrataEngine:
                     slot_cv.notify_all()
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None,
-             vision_return: bool = False) -> dict:
+             vision_return: bool = False, defer_grow: bool = False) -> dict:
         with self._exclusive_control():
-            return self._vram(reserve_mib, timeout, device, vision_return=vision_return)
+            return self._vram(reserve_mib, timeout, device, vision_return=vision_return, defer_grow=defer_grow)
 
     def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None,
-              vision_return: bool = False) -> dict:
+              vision_return: bool = False, defer_grow: bool = False) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
         started with.  -> the engine's figures (expert_slots, expert_cache_mib, vram_free_mib, ...); raises ValueError
@@ -3884,6 +3886,8 @@ class StrataEngine:
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
         if vision_return and device is None:
             cmd += " vision-return"
+            if defer_grow:
+                cmd += " defer-grow"
         proc, lines = self.proc, self.lines
         proc.stdin.write(cmd + "\n")
         proc.stdin.flush()
@@ -12181,6 +12185,8 @@ class Service:
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
+        self._vision_grow_deferred = False               # post-encode VRAM grow deferred to engine end_read()
+        self._vision_grow_deferred_seq = 0               # monotonic owner token for the latest deferred vision grow
         self._vision_stuck_proc = None                   # unreaped encoder child blocking VRAM restore until it exits
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
@@ -12928,6 +12934,7 @@ class Service:
             # what belonged to the earlier model: its encoder's VRAM, its kept prompt start, and the conversation an
             # image job saved to restore into it at its next load
             self.vision_held, self.last_image_at, self.warm_ids = False, 0.0, None
+            self._vision_grow_deferred = False
             if self.restore_after_load:
                 with contextlib.suppress(OSError):
                     os.unlink(self.restore_after_load)
@@ -13629,6 +13636,7 @@ class Service:
             print("[strata] the engine is not running but its picture encoder is: stopping the encoder to give its memory back", flush=True)
             vision.unload()
             self.vision_held = False
+            self._vision_grow_deferred = False
             return True
         except Exception as e:                              # noqa: BLE001 - freeing memory never turns a request into a crash
             print(f"[strata] the picture encoder could not be stopped: {e}", flush=True)
@@ -13778,6 +13786,7 @@ class Service:
                         base_res = self._poly_startup_reserve()
                     vram_out = self.engine.vram(base_res + v.elastic_mib)
                     self.vision_held = True
+                    self._vision_grow_deferred = False
                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                           f"({vram_out.get('expert_cache_mib')} of {vram_out.get('expert_cache_full_mib')} MiB left)", flush=True)
                 except ValueError as e:
@@ -13790,9 +13799,14 @@ class Service:
             skip_sleep = (
                 _service_vision_fast_handoff(v)
                 and isinstance(vram_out, dict)
-                and isinstance(vram_out.get("vram_free_mib"), (int, float))
-                and not isinstance(vram_out.get("vram_free_mib"), bool)
-                and vram_out["vram_free_mib"] >= v.elastic_mib
+                and (
+                    sys.platform == "darwin"
+                    or (
+                        isinstance(vram_out.get("vram_free_mib"), (int, float))
+                        and not isinstance(vram_out.get("vram_free_mib"), bool)
+                        and vram_out["vram_free_mib"] >= v.elastic_mib
+                    )
+                )
             )
             if self.vision_held and not skip_sleep:
                 time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
@@ -13818,13 +13832,72 @@ class Service:
                 else:
                     self.vision_held = False
 
-    def _restore_vision_vram(self):
+    def _restore_vision_vram(self, defer_grow: bool = False):
         """Restore the engine reserve after releasing an elastic image encoder, opting into `vision-return`
-        only when the engine advertised support in INFO."""
+        (and optional `defer-grow`) only when the engine advertised support in INFO."""
         reserve = self._engine_reserve()
+        status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
         if (getattr(self.engine, "info", None) or {}).get("vram_vision_return"):
-            return self.engine.vram(reserve, vision_return=True)
-        return self.engine.vram(reserve)
+            if defer_grow and _service_vision_defer_grow_allowed(self):
+                out = self.engine.vram(reserve, vision_return=True, defer_grow=True)
+                with status_lock:
+                    seq = getattr(self, "_vision_grow_deferred_seq", 0) + 1
+                    self._vision_grow_deferred_seq = seq
+                    self._vision_grow_deferred = True
+                self.embeddings.vision_grow_deferred_seq = seq
+                return out
+            out = self.engine.vram(reserve, vision_return=True)
+            with status_lock:
+                self._vision_grow_deferred = False
+            self.embeddings.vision_grow_deferred_seq = None
+            return out
+        out = self.engine.vram(reserve)
+        with status_lock:
+            self._vision_grow_deferred = False
+        self.embeddings.vision_grow_deferred_seq = None
+        return out
+
+    def _clear_deferred_vision_grow(self, expected_seq: int | None = None) -> None:
+        """Clear _vision_grow_deferred once prefill completes without clobbering a newer deferred vision turn."""
+        status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+        with status_lock:
+            if not getattr(self, "_vision_grow_deferred", False):
+                return
+            if expected_seq is not None and getattr(self, "_vision_grow_deferred_seq", 0) != expected_seq:
+                return
+            self._vision_grow_deferred = False
+
+    def _restore_deferred_vision_grow(self, cancel=None, expected_seq: int | None = None) -> None:
+        """Synchronously restore a deferred vision cache grow if generation will not complete prefill."""
+        status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+        with status_lock:
+            if not getattr(self, "_vision_grow_deferred", False):
+                return
+            if expected_seq is not None and getattr(self, "_vision_grow_deferred_seq", 0) != expected_seq:
+                return
+        if not (hasattr(self.engine, "vram") and self.loaded()):
+            self._clear_deferred_vision_grow(expected_seq=expected_seq)
+            return
+        if cancel is not None:
+            end_tok = getattr(getattr(self, "engine", None), "end_tokenizing", None)
+            if end_tok is not None:
+                end_tok(cancel)
+        use_quiesce = not getattr(self.vision, "cpu_only", False)
+        try:
+            with self._turn():
+                quiesce_ctx = self._quiesce_batch() if use_quiesce else contextlib.nullcontext()
+                with quiesce_ctx:
+                    with status_lock:
+                        still_mine = (
+                            getattr(self, "_vision_grow_deferred", False)
+                            and (expected_seq is None or getattr(self, "_vision_grow_deferred_seq", 0) == expected_seq)
+                        )
+                    if still_mine and not self.vision_held and self.loaded():
+                        self._restore_vision_vram(defer_grow=False)
+        except Exception as e:  # noqa: BLE001 - cleanup must not mask primary error; _vision_idle_down retries
+            if not self.loaded():
+                self._clear_deferred_vision_grow(expected_seq=expected_seq)
+            print(f"[strata] images: deferred VRAM grow restore skipped ({e})", flush=True)
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -13837,7 +13910,7 @@ class Service:
         elif note:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
-    def _vision_release_after_encode(self, telemetry=None):
+    def _vision_release_after_encode(self, telemetry=None, defer_grow: bool = False):
         """Immediately unload an elastic encoder and restore engine VRAM right after encoding while the caller still
         holds self.fifo and _quiesce_batch().  Used on <= 24 GiB macOS so the image encoder's memory and VRAM
         reservation are freed before prompt prefill starts."""
@@ -13892,7 +13965,7 @@ class Service:
         if self.vision_held and not still_alive:
             if hasattr(self.engine, "vram") and self.loaded():
                 try:
-                    out = self._restore_vision_vram()
+                    out = self._restore_vision_vram(defer_grow=defer_grow)
                     self.vision_held = False
                     self._vision_stuck_proc = None
                     restored = True
@@ -13902,10 +13975,12 @@ class Service:
                 except Exception as e:  # noqa: BLE001 - leave vision_held=True so _vision_idle_down can retry
                     if not self.loaded():
                         self.vision_held = False
+                        self._vision_grow_deferred = False
                         self._vision_stuck_proc = None
                     print(f"[strata] images: failed to restore engine VRAM after encoding ({e})", flush=True)
             else:
                 self.vision_held = False
+                self._vision_grow_deferred = False
                 self._vision_stuck_proc = None
                 restored = True
         if (needs_unload and not still_alive) or restored:
@@ -13917,7 +13992,8 @@ class Service:
         holding anything)."""
         v = self.vision
         has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
-        if not getattr(v, "elastic", False) or not (self.vision_held or v.alive() or has_dangling):
+        grow_deferred = bool(getattr(self, "_vision_grow_deferred", False))
+        if not getattr(v, "elastic", False) or not (self.vision_held or grow_deferred or v.alive() or has_dangling):
             return "nothing"
         if not force:
             with self.status_lock:
@@ -13935,7 +14011,8 @@ class Service:
                     if getattr(self, "_vision_deferred_depth", 0) > 0:
                         return "busy"
             has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
-            if not (self.vision_held or v.alive() or has_dangling):
+            grow_deferred = bool(getattr(self, "_vision_grow_deferred", False))
+            if not (self.vision_held or grow_deferred or v.alive() or has_dangling):
                 return "nothing"
             if not ignore_age and time.time() - self.last_image_at < v.elastic_idle_s:
                 return "busy"
@@ -13957,12 +14034,13 @@ class Service:
                     return "busy"
                 self._vision_stuck_proc = None
             back = ""
-            if self.vision_held:
+            if self.vision_held or grow_deferred:
                 if hasattr(self.engine, "vram") and self.loaded():
-                    out = self._restore_vision_vram()
+                    out = self._restore_vision_vram(defer_grow=False)
                     back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                             f"{out.get('expert_cache_full_mib')} MiB)")
                 self.vision_held = False
+                self._vision_grow_deferred = False
                 self._vision_stuck_proc = None
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
             if was_alive:
@@ -14181,6 +14259,7 @@ class Service:
             if hasattr(self.vision, "unload"):
                 self.vision.unload()
             self.vision_held = False
+            self._vision_grow_deferred = False
             restart_vision_after_engine = True
         if getattr(self.engine, "unloaded", False):
             print("[strata] loading the model again (it was unloaded) ...", flush=True)
@@ -14200,6 +14279,7 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
+        self._vision_grow_deferred = False
         self._sync_gpu_from_engine()
         self.load_saved_pins(fifo_held=True)
         if self.warm_start:                              # the kept prompt start, when its session file is there
@@ -14254,6 +14334,7 @@ class Service:
             # an elastic encoder that runs keeps its VRAM on top of the asked reserve
             base_res = reserve_mib if reserve_mib is not None else self._poly_startup_reserve()
             out = self.engine.vram((base_res + self.vision.elastic_mib) if self.vision_held else reserve_mib, device=device)
+            self._vision_grow_deferred = False
             self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
             print(f"[strata] VRAM: {out.get('vram_free_mib')} MiB free, expert cache {out.get('expert_cache_mib')} of "
                   f"{out.get('expert_cache_full_mib')} MiB ({out.get('expert_slots')} experts)", flush=True)
@@ -14499,6 +14580,7 @@ class Service:
                 if self.vision is not None and hasattr(self.vision, "unload"):
                     self.vision.unload()
                 self.vision_held = False
+                self._vision_grow_deferred = False
             finally:
                 if store is not None:
                     store.worker.release()
@@ -16371,6 +16453,7 @@ class Service:
             with quiesce_ctx:
                 if q_t0 is not None:
                     telemetry["quiesce_ms"] = telemetry.get("quiesce_ms", 0.0) + (time.perf_counter() - q_t0) * 1000.0
+                encode_ok = False
                 try:
                     need_up = not all(
                         self.vision.lookup_emb_cached(norm_items[idx][1]) is not None
@@ -16379,11 +16462,13 @@ class Service:
                     if need_up:
                         self._vision_up(cancel)
                     try:
-                        return _do_encode()
+                        res = _do_encode()
+                        encode_ok = True
+                        return res
                     finally:
                         self.last_image_at = time.time()
                 finally:
-                    self._vision_release_after_encode(telemetry=telemetry)
+                    self._vision_release_after_encode(telemetry=telemetry, defer_grow=encode_ok)
 
     def _materialize_full_embeddings(self, lazy_fallback: dict, cancel, telemetry: dict,
                                      holding_fifo: bool = False):
@@ -16426,7 +16511,8 @@ class Service:
         finally:
             self._release_held_vision(held_shm, held_temps)
 
-    def _note_unreadable_tool_images(self, messages, cancel=None, *, release_after: bool = True, telemetry=None):
+    def _note_unreadable_tool_images(self, messages, cancel=None, *, release_after: bool = True, telemetry=None,
+                                     defer_grow: bool = False):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
@@ -16547,7 +16633,10 @@ class Service:
                                 exited_cleanly = True
                             finally:
                                 if release_after or not exited_cleanly:
-                                    self._vision_release_after_encode(telemetry=telemetry)
+                                    self._vision_release_after_encode(
+                                        telemetry=telemetry,
+                                        defer_grow=exited_cleanly and release_after and defer_grow,
+                                    )
                                 elif (isinstance(telemetry, dict)
                                       and getattr(self.vision, "elastic", False)
                                       and getattr(self.vision, "elastic_release_after_encode", False)):
@@ -16644,6 +16733,7 @@ class Service:
             sched.on_request_start()
         self.embeddings.recovery_rerender = None
         self.embeddings.precommit_ctx = None
+        self.embeddings.vision_grow_deferred_seq = None
         vision_telemetry = {
             "vision_ms": 0.0,
             "vision_hit": 0,
@@ -16654,13 +16744,16 @@ class Service:
         self.embeddings.telemetry = vision_telemetry
         tool_encoded_keys: set[str] = set()
         self.embeddings.tool_encoded_keys = tool_encoded_keys
+        prepare_ok = False
         try:
-            return self._prepare_inner(
+            res = self._prepare_inner(
                 messages, tools, kwargs, max_new=max_new, force=force, req=req, cancel=cancel,
                 anthropic_req=anthropic_req, cache_marks_out=cache_marks_out,
                 vision_telemetry=vision_telemetry, tool_encoded_keys=tool_encoded_keys,
                 prefetched_images=prefetched_images,
             )
+            prepare_ok = True
+            return res
         finally:
             status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
             with status_lock:
@@ -16675,7 +16768,9 @@ class Service:
                     with self._turn():
                         quiesce_ctx = self._quiesce_batch() if use_quiesce else contextlib.nullcontext()
                         with quiesce_ctx:
-                            self._vision_release_after_encode(telemetry=vision_telemetry)
+                            self._vision_release_after_encode(
+                                telemetry=vision_telemetry, defer_grow=prepare_ok,
+                            )
                 except Exception as e:  # noqa: BLE001 - cleanup must not mask primary prepare error
                     print(f"[strata] images: deferred post-encode release skipped ({e})", flush=True)
                 finally:
@@ -16683,6 +16778,11 @@ class Service:
                         if vision_telemetry.get("deferred_release"):
                             vision_telemetry["deferred_release"] = False
                             self._vision_deferred_depth = max(0, getattr(self, "_vision_deferred_depth", 0) - 1)
+            if not prepare_ok:
+                prep_seq = getattr(self.embeddings, "vision_grow_deferred_seq", None)
+                self.embeddings.vision_grow_deferred_seq = None
+                if prep_seq is not None:
+                    self._restore_deferred_vision_grow(cancel=cancel, expected_seq=prep_seq)
 
     def _prepare_inner(self, messages, tools, kwargs, *, max_new, force, req, cancel,
                        anthropic_req, cache_marks_out, vision_telemetry, tool_encoded_keys,
@@ -16746,7 +16846,7 @@ class Service:
         fetched = (
             self._note_unreadable_tool_images(messages, cancel, release_after=False, telemetry=vision_telemetry)
             if has_uncached_non_tool_images
-            else self._note_unreadable_tool_images(messages, cancel)
+            else self._note_unreadable_tool_images(messages, cancel, defer_grow=True)
         )
         if prefetched_images:
             fetched.update(prefetched_images)
@@ -17047,6 +17147,7 @@ class Service:
                                 with quiesce_ctx:
                                     if q_t0 is not None:
                                         vision_telemetry["quiesce_ms"] += (time.perf_counter() - q_t0) * 1000.0
+                                    encode_ok = False
                                     try:
                                         if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
                                             self._vision_up(cancel)
@@ -17054,10 +17155,13 @@ class Service:
                                             encoded = (self.vision.encode_all(images, cancel)
                                                        if hasattr(self.vision, "encode_all")
                                                        else [self.vision.encode(src) for src in images])
+                                            encode_ok = True
                                         finally:
                                             self.last_image_at = time.time()
                                     finally:
-                                        self._vision_release_after_encode(telemetry=vision_telemetry)
+                                        self._vision_release_after_encode(
+                                            telemetry=vision_telemetry, defer_grow=encode_ok,
+                                        )
                         vision_telemetry["vision_miss"] += len(encoded)
                     ids, _ = expand_pads([e[1] for e in encoded])
                 vision_telemetry["vision_ms"] += (time.perf_counter() - vision_t0) * 1000.0
@@ -17926,6 +18030,7 @@ class Service:
         self.embeddings.precommit_gen = None
         self.embeddings.lazy_fallback = None
         self.embeddings.telemetry = None
+        self.embeddings.vision_grow_deferred_seq = None
         if path is not None:
             if hasattr(path, "release"):
                 path.release()
@@ -18447,6 +18552,7 @@ class Service:
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         img_miss_retried = False                        # race fallback: KV evicted between PROBE_PREFIX and GENI
+        vision_prefill_completed = False
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         reasoning_ids: list[int] = []
@@ -18467,6 +18573,9 @@ class Service:
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         lazy_fallback, self.embeddings.lazy_fallback = getattr(self.embeddings, "lazy_fallback", None), None
         vision_telemetry, self.embeddings.telemetry = getattr(self.embeddings, "telemetry", None), None
+        deferred_vision_seq, self.embeddings.vision_grow_deferred_seq = (
+            getattr(self.embeddings, "vision_grow_deferred_seq", None), None
+        )
         if not isinstance(vision_telemetry, dict):
             vision_telemetry = {
                 "vision_ms": 0.0,
@@ -18886,6 +18995,10 @@ class Service:
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                     continue
+                                if not vision_prefill_completed and (not isinstance(raw_item, tuple) or len(raw_item) > 0):
+                                    vision_prefill_completed = True
+                                    if deferred_vision_seq is not None:
+                                        self._clear_deferred_vision_grow(expected_seq=deferred_vision_seq)
                                 if pending_opening:
                                     for ev in pending_opening:
                                         yield "event", ev
@@ -19265,6 +19378,13 @@ class Service:
                                         break
                                 if stop_gen:
                                     break
+                            if (not vision_prefill_completed and not cancel.is_set()
+                                    and not leaving and not nonfinite and not image_cache_miss):
+                                done_meta = getattr(self.engine, "last", None)
+                                if not isinstance(done_meta, dict) or done_meta.get("finish") not in ("cancel", "error"):
+                                    vision_prefill_completed = True
+                                    if deferred_vision_seq is not None:
+                                        self._clear_deferred_vision_grow(expected_seq=deferred_vision_seq)
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -19321,9 +19441,15 @@ class Service:
                                     saved_live = self.live_reqs.pop(id(st), None)
                                     self._vision_cond.notify_all()
                             old_emb = emb
+                            self.embeddings.vision_grow_deferred_seq = None
                             new_emb = self._materialize_full_embeddings(
                                 lazy_fallback, cancel, vision_telemetry, holding_fifo=not par,
                             )
+                            retry_seq = getattr(self.embeddings, "vision_grow_deferred_seq", None)
+                            self.embeddings.vision_grow_deferred_seq = None
+                            if retry_seq is not None:
+                                deferred_vision_seq = retry_seq
+                                vision_prefill_completed = False
                             emb = new_emb
                             if old_emb:
                                 if hasattr(old_emb, "release"):
@@ -19739,6 +19865,14 @@ class Service:
                     emb.release()
                 else:
                     Path(emb).unlink(missing_ok=True)
+            pending_seq = deferred_vision_seq
+            later_seq = getattr(self.embeddings, "vision_grow_deferred_seq", None)
+            self.embeddings.vision_grow_deferred_seq = None
+            if later_seq is not None:
+                pending_seq = later_seq
+                vision_prefill_completed = False
+            if pending_seq is not None and not vision_prefill_completed:
+                self._restore_deferred_vision_grow(expected_seq=pending_seq)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 yield "event", ev

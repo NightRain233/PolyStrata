@@ -59,7 +59,7 @@ struct VitLoadProf {
 class VitGpu {
 public:
     VitGpu();
-    ~VitGpu();
+    virtual ~VitGpu();
     VitGpu(const VitGpu&) = delete;
     VitGpu& operator=(const VitGpu&) = delete;
 
@@ -76,6 +76,14 @@ public:
 
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
+    // Preloads active GPU pipelines so fast warmup can skip a full dummy forward pass (Metal only).
+    // Returns true when pipelines were preloaded; false falls back to the standard warmup forward pass.
+#ifdef STRATA_VIT_METAL
+    virtual bool fast_warmup_psos(const VitGeometry& g, std::string& err);
+#else
+    virtual bool fast_warmup_psos(const VitGeometry&, std::string&) { return false; }
+#endif
 
 #ifdef STRATA_VIT_CUDA
     // True when the CUDA vision fast path (STRATA_VIT_CUDA_FAST) is active on a supported Qwen3/4 tower and RGB8 can be prepared on the GPU.

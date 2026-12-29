@@ -38,6 +38,14 @@ uint16_t f32_to_f16(float f) {
     return u;
 }
 
+uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x40);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+
 float f16_to_f32(uint16_t u) {
     __fp16 h;
     std::memcpy(&h, &u, 2);
@@ -125,7 +133,8 @@ void test_gemm_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipel
 }
 
 void test_flash_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> pipe,
-                     int N, int H, int HD, bool scaled, uint32_t seed) {
+                     int N, int H, int HD, bool scaled, uint32_t seed,
+                     const char* label = "vk_flash_attn_mma", int qb = 32) {
     CHECK(pipe != nil);
     if (!pipe) return;
     const int D = H * HD;
@@ -155,7 +164,7 @@ void test_flash_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipe
     [enc setBuffer:bv offset:0 atIndex:2];
     [enc setBuffer:bo offset:0 atIndex:3];
     [enc setBytes:&fa length:sizeof fa atIndex:15];
-    [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake((N + qb - 1) / qb, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -203,8 +212,8 @@ void test_flash_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipe
             }
         }
     }
-    std::printf("vk_flash_attn_mma (N=%d H=%d HD=%d%s): %d mismatches, max err %.6g\n",
-                N, H, HD, scaled ? "" : " unscaled", bad, worst);
+    std::printf("%s (N=%d H=%d HD=%d%s): %d mismatches, max err %.6g\n",
+                label, N, H, HD, scaled ? "" : " unscaled", bad, worst);
     if (bad) ++g_fail;
 }
 
@@ -217,9 +226,9 @@ struct GgufWriter {
     void pad32() { while (b.size() % 32) b.push_back(0); }
 };
 
-void test_vit_gpu_e2e() {
-    // Tiny Qwen3VL tower: 2 layers, D=144 (H=2, HD=72), F=256, patch=16, merge=2, pos_grid=4, out=128
-    const int L = 2, D = 144, H = 2, HD = 72, F = 256, P = 16, G = 4, OUT = 128, M_IN = 4 * D, M_HID = 256;
+void test_vit_gpu_e2e_dtype(uint32_t wtype, const char* wlabel, bool inject_bf16_overflow = false) {
+    // Tiny Qwen3VL tower: 2 layers, D=288 (H=4, HD=72; multiple of 32 for Q8_0), F=256, patch=16, merge=2, pos_grid=4, out=128
+    const int L = 2, D = 288, H = 4, HD = 72, F = 256, P = 16, G = 4, OUT = 128, M_IN = 4 * D, M_HID = 256;
     const int K0 = 3 * P * P;
     struct TSpec { std::string name; std::vector<int64_t> ne; uint32_t type; std::vector<float> vals; };
     Rng rng{77777u};
@@ -235,16 +244,20 @@ void test_vit_gpu_e2e() {
     };
     std::vector<TSpec> ts;
     auto add_f32 = [&](const std::string& n, std::vector<int64_t> ne, std::vector<float> v) { ts.push_back({n, ne, GT_F32, std::move(v)}); };
-    auto add_f16 = [&](const std::string& n, std::vector<int64_t> ne, std::vector<float> v) { ts.push_back({n, ne, GT_F16, std::move(v)}); };
+    auto add_mat = [&](const std::string& n, std::vector<int64_t> ne, std::vector<float> v) { ts.push_back({n, ne, wtype, std::move(v)}); };
     add_f32("v.patch_embd.weight", {P, P, 3, D}, vec_f((size_t) K0 * D, 0.05f));
     add_f32("v.patch_embd.weight.1", {P, P, 3, D}, vec_f((size_t) K0 * D, 0.05f));
     add_f32("v.patch_embd.bias", {D}, vec_f(D, 0.05f));
     add_f32("v.position_embd.weight", {D, G * G}, vec_f((size_t) G * G * D, 0.05f));
     add_f32("v.post_ln.weight", {D}, ones_f(D));
     add_f32("v.post_ln.bias", {D}, vec_f(D, 0.02f));
-    add_f16("mm.0.weight", {M_IN, M_HID}, vec_f((size_t) M_IN * M_HID, 0.04f));
+    add_mat("mm.0.weight", {M_IN, M_HID}, vec_f((size_t) M_IN * M_HID, 0.04f));
     add_f32("mm.0.bias", {M_HID}, vec_f(M_HID, 0.02f));
-    add_f16("mm.2.weight", {M_HID, OUT}, vec_f((size_t) M_HID * OUT, 0.04f));
+    {
+        auto mm2_w = vec_f((size_t) M_HID * OUT, 0.04f);
+        if (inject_bf16_overflow && wtype == GT_BF16 && !mm2_w.empty()) mm2_w[0] = 65536.0f;
+        add_mat("mm.2.weight", {M_HID, OUT}, std::move(mm2_w));
+    }
     add_f32("mm.2.bias", {OUT}, vec_f(OUT, 0.02f));
     for (int il = 0; il < L; ++il) {
         const std::string p = "v.blk." + std::to_string(il) + ".";
@@ -252,13 +265,13 @@ void test_vit_gpu_e2e() {
         add_f32(p + "ln1.bias", {D}, vec_f(D, 0.02f));
         add_f32(p + "ln2.weight", {D}, ones_f(D));
         add_f32(p + "ln2.bias", {D}, vec_f(D, 0.02f));
-        add_f16(p + "attn_qkv.weight", {D, 3 * D}, vec_f((size_t) 3 * D * D, 0.05f));
+        add_mat(p + "attn_qkv.weight", {D, 3 * D}, vec_f((size_t) 3 * D * D, 0.05f));
         add_f32(p + "attn_qkv.bias", {3 * D}, vec_f(3 * D, 0.02f));
-        add_f16(p + "attn_out.weight", {D, D}, vec_f((size_t) D * D, 0.05f));
+        add_mat(p + "attn_out.weight", {D, D}, vec_f((size_t) D * D, 0.05f));
         add_f32(p + "attn_out.bias", {D}, vec_f(D, 0.02f));
-        add_f16(p + "ffn_up.weight", {D, F}, vec_f((size_t) F * D, 0.05f));
+        add_mat(p + "ffn_up.weight", {D, F}, vec_f((size_t) F * D, 0.05f));
         add_f32(p + "ffn_up.bias", {F}, vec_f(F, 0.02f));
-        add_f16(p + "ffn_down.weight", {F, D}, vec_f((size_t) D * F, 0.05f));
+        add_mat(p + "ffn_down.weight", {F, D}, vec_f((size_t) D * F, 0.05f));
         add_f32(p + "ffn_down.bias", {D}, vec_f(D, 0.02f));
     }
 
@@ -293,13 +306,30 @@ void test_vit_gpu_e2e() {
         for (int64_t d : t.ne) w.put<uint64_t>((uint64_t) d);
         w.put<uint32_t>(t.type);
         w.put<uint64_t>(off);
-        const uint64_t nb = t.vals.size() * (t.type == GT_F32 ? 4ULL : 2ULL);
+        uint64_t nb = 0;
+        if (t.type == GT_F32) nb = t.vals.size() * 4ULL;
+        else if (t.type == GT_Q8_0) nb = (t.vals.size() / 32ULL) * 34ULL;
+        else nb = t.vals.size() * 2ULL;
         off += (nb + 31ULL) / 32ULL * 32ULL;
     }
     w.pad32();
     for (const auto& t : ts) {
         if (t.type == GT_F32) {
             w.raw(t.vals.data(), t.vals.size() * 4);
+        } else if (t.type == GT_BF16) {
+            for (float v : t.vals) w.put<uint16_t>(f32_to_bf16(v));
+        } else if (t.type == GT_Q8_0) {
+            for (size_t i = 0; i < t.vals.size(); i += 32) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(t.vals[i + j]));
+                const uint16_t d16 = f32_to_f16(amax / 127.0f);
+                const float d = f16_to_f32(d16);
+                w.put<uint16_t>(d16);
+                for (int j = 0; j < 32; ++j) {
+                    const int q = d > 0.0f ? std::max(-127, std::min(127, (int) std::lround(t.vals[i + j] / d))) : 0;
+                    w.put<int8_t>((int8_t) q);
+                }
+            }
         } else {
             for (float v : t.vals) w.put<uint16_t>(f32_to_f16(v));
         }
@@ -307,7 +337,7 @@ void test_vit_gpu_e2e() {
     }
 
     const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") +
-                             "/strata_vit_metal_e2e_" + std::to_string((long) getpid()) + ".gguf";
+                             "/strata_vit_metal_e2e_" + wlabel + "_" + std::to_string((long) getpid()) + ".gguf";
     FILE* fp = std::fopen(path.c_str(), "wb");
     CHECK(fp != nullptr);
     if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
@@ -327,8 +357,14 @@ void test_vit_gpu_e2e() {
 
     VitRef ref;
     VitGpu gpu;
-    CHECK(ref.load(gg, geo, err));
-    CHECK(gpu.load(gg, geo, 0, 64, err));
+    const bool ref_ok = ref.load(gg, geo, err);
+    CHECK(ref_ok);
+    const bool gpu_ok = gpu.load(gg, geo, 0, 64, err);
+    CHECK(gpu_ok);
+    if (!ref_ok || !gpu_ok) { std::remove(path.c_str()); return; }
+    if (!vit_env_falsy("STRATA_METAL_AUTOTUNE")) {
+        CHECK(gpu.fast_warmup_psos(geo, err));
+    }
     std::vector<float> ref_rows, gpu_rows;
     int rnx = 0, rny = 0, gnx = 0, gny = 0;
     CHECK(ref.encode(img, 2, ref_rows, rnx, rny, err));
@@ -337,14 +373,30 @@ void test_vit_gpu_e2e() {
     if (ref_rows.size() == gpu_rows.size() && !ref_rows.empty()) {
         const double cos = cosine(ref_rows.data(), gpu_rows.data(), ref_rows.size());
         double max_d = 0.0;
-        for (size_t i = 0; i < ref_rows.size(); ++i) max_d = std::max(max_d, (double) std::fabs(ref_rows[i] - gpu_rows[i]));
+        bool all_finite = true;
+        for (size_t i = 0; i < ref_rows.size(); ++i) {
+            if (!std::isfinite(gpu_rows[i])) all_finite = false;
+            max_d = std::max(max_d, (double) std::fabs(ref_rows[i] - gpu_rows[i]));
+        }
         const char* mpp_note = std::getenv("STRATA_VIT_NO_MPP") ? "STRATA_VIT_NO_MPP"
                              : (vit_env_truthy("STRATA_METAL_FORCE_M3") ? "STRATA_METAL_FORCE_M3" : "unset");
-        std::printf("VitGpu synthetic E2E (64 patches, HD=72, NO_MPP=%s): cosine=%.8f max_diff=%.6g\n",
-                    mpp_note, cos, max_d);
-        CHECK(cos > 0.9999 && max_d < 1e-2);
+        std::printf("VitGpu synthetic E2E (%s, 64 patches, HD=72, NO_MPP=%s): cosine=%.8f max_diff=%.6g finite=%d\n",
+                    wlabel, mpp_note, cos, max_d, all_finite ? 1 : 0);
+        CHECK(all_finite);
+        if (inject_bf16_overflow) {
+            CHECK(cos > 0.999);
+        } else {
+            CHECK(cos > 0.9999 && max_d < 1e-2);
+        }
     }
     std::remove(path.c_str());
+}
+
+void test_vit_gpu_e2e() {
+    test_vit_gpu_e2e_dtype(GT_F16, "f16");
+    test_vit_gpu_e2e_dtype(GT_BF16, "bf16");
+    test_vit_gpu_e2e_dtype(GT_BF16, "bf16_ov", true);
+    test_vit_gpu_e2e_dtype(GT_Q8_0, "q8_0");
 }
 
 void run_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib31) {
@@ -455,6 +507,7 @@ void run_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib31) {
     };
 
     id<MTLComputePipelineState> p_fa_scalar = make_pipe(dev, lib31, "vk_flash_attn");
+    id<MTLComputePipelineState> p_fa_mma72 = make_pipe(dev, lib31, "vk_flash_attn_mma_72_kc64");
     id<MTLComputePipelineState> p_fa_mma80 = make_pipe(dev, lib31, "vk_flash_attn_mma_80");
     id<MTLComputePipelineState> p_fa_mma = make_pipe(dev, lib31, "vk_flash_attn_mma");
     id<MTLComputePipelineState> p_gemm_f16 = make_pipe(dev, lib31, "vk_gemm_f16");
@@ -464,11 +517,16 @@ void run_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib31) {
 
     const double ms_fa_scalar_3 = time_fa(p_fa_scalar, MTLSizeMake((N + 7) / 8, H, 1), 256, 3);
     const double ms_fa_scalar_27 = (ms_fa_scalar_3 > 0) ? (ms_fa_scalar_3 * 9.0) : -1.0;
+    const double ms_fa_mma72_27 = time_fa(p_fa_mma72, MTLSizeMake((N + 31) / 32, H, 1), 128, LAYERS);
     const double ms_fa_mma80_27 = time_fa(p_fa_mma80, MTLSizeMake((N + 31) / 32, H, 1), 128, LAYERS);
     const double ms_fa_mma_27 = time_fa(p_fa_mma, MTLSizeMake((N + 31) / 32, H, 1), 128, LAYERS);
     const double ms_gemm_27 = time_gemms(p_gemm_f16, 64, LAYERS);
 
     std::printf("vk_flash_attn (scalar):        3 layers = %.1f ms -> 27 layers est = %.1f ms\n", ms_fa_scalar_3, ms_fa_scalar_27);
+    if (ms_fa_mma72_27 >= 0.0) {
+        std::printf("vk_flash_attn_mma_72_kc64:     27 layers = %.1f ms (%.2fx vs scalar FA)\n",
+                    ms_fa_mma72_27, ms_fa_scalar_27 / std::max(ms_fa_mma72_27, 1e-6));
+    }
     if (ms_fa_mma80_27 >= 0.0) {
         std::printf("vk_flash_attn_mma_80 (M3 MMA): 27 layers = %.1f ms (%.2fx vs scalar FA)\n",
                     ms_fa_mma80_27, ms_fa_scalar_27 / std::max(ms_fa_mma80_27, 1e-6));
@@ -478,7 +536,7 @@ void run_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib31) {
                     ms_fa_mma_27, ms_fa_scalar_27 / std::max(ms_fa_mma_27, 1e-6));
     }
     std::printf("vk_gemm_f16 (4 matmuls):       27 layers = %.1f ms\n", ms_gemm_27);
-    const double best_fa = (ms_fa_mma80_27 >= 0.0) ? ms_fa_mma80_27 : ms_fa_mma_27;
+    const double best_fa = (ms_fa_mma72_27 >= 0.0) ? ms_fa_mma72_27 : ((ms_fa_mma80_27 >= 0.0) ? ms_fa_mma80_27 : ms_fa_mma_27);
     if (best_fa >= 0.0) {
         std::printf("Metal 3 MMA total (FA+GEMM, 27 layers): %.1f ms (vs scalar FA + GEMM = %.1f ms)\n",
                     best_fa + ms_gemm_27, ms_fa_scalar_27 + ms_gemm_27);
@@ -494,11 +552,13 @@ void run_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib31) {
             id<MTLLibrary> lib_mpp = [dev newLibraryWithSource:[NSString stringWithUTF8String:kVitMetalMppSrc] options:o error:&err];
             if (lib_mpp) {
                 id<MTLComputePipelineState> p_vm_fa = make_pipe(dev, lib_mpp, "vm_flash_attn_128");
+                id<MTLComputePipelineState> p_vm_fa72 = make_pipe(dev, lib_mpp, "vm_flash_attn_72_q64");
                 id<MTLComputePipelineState> p_vm_gemm = make_pipe(dev, lib_mpp, "vm_gemm_f16_128");
                 const double ms_mpp_fa = time_fa(p_vm_fa, MTLSizeMake((N + 15) / 16, H, 1), 64, LAYERS);
+                const double ms_mpp_fa72 = time_fa(p_vm_fa72, MTLSizeMake((N + 63) / 64, H, 1), 128, LAYERS);
                 const double ms_mpp_gemm = time_gemms(p_vm_gemm, 128, LAYERS);
-                std::printf("Metal 4 MPP reference:      FA 27L = %.1f ms, GEMM 27L = %.1f ms, total = %.1f ms\n",
-                            ms_mpp_fa, ms_mpp_gemm, ms_mpp_fa + ms_mpp_gemm);
+                std::printf("Metal 4 MPP reference:      FA128 27L = %.1f ms, FA72_q64 27L = %.1f ms, GEMM 27L = %.1f ms\n",
+                            ms_mpp_fa, ms_mpp_fa72, ms_mpp_gemm);
             }
         }
     }
@@ -543,6 +603,7 @@ int main(int argc, char** argv) {
             id<MTLComputePipelineState> p_pv  = make_pipe(dev, lib31, "vk_gemm_pv");
             id<MTLComputePipelineState> p_fa   = make_pipe(dev, lib31, "vk_flash_attn_mma");
             id<MTLComputePipelineState> p_fa80 = make_pipe(dev, lib31, "vk_flash_attn_mma_80");
+            id<MTLComputePipelineState> p_fa72 = make_pipe(dev, lib31, "vk_flash_attn_mma_72_kc64");
 
             // 2. vk_gemm_f16, vk_gemm_s, vk_gemm_pv parity (aligned, odd, batched, unaligned strides)
             test_gemm_case(dev, q, p_f16, "vk_gemm_f16 aligned",   false, false, 128, 128, 128, 128, 128, 128, 1, 101u);
@@ -578,7 +639,36 @@ int main(int argc, char** argv) {
             test_flash_case(dev, q, p_fa80, 70, 2,  72, true,  418u);
             test_flash_case(dev, q, p_fa80, 70, 2,  80, true,  419u);
             test_flash_case(dev, q, p_fa80, 257, 4, 72, true,  420u);
-            test_flash_case(dev, q, p_fa80, 1024, 2, 72, true, 421u);
+            test_flash_case(dev, q, p_fa80, 1024, 2, 72, true, 421u, "vk_flash_attn_mma_80", 32);
+
+            // 3b. Dedicated HD=72 Apple9 MMA FlashAttention (vk_flash_attn_mma_72_kc64)
+            test_flash_case(dev, q, p_fa72,    1, 2, 72, true,  431u, "vk_flash_attn_mma_72_kc64", 32);
+            test_flash_case(dev, q, p_fa72,    7, 2, 72, true,  432u, "vk_flash_attn_mma_72_kc64", 32);
+            test_flash_case(dev, q, p_fa72,   32, 2, 72, true,  433u, "vk_flash_attn_mma_72_kc64", 32);
+            test_flash_case(dev, q, p_fa72,   64, 2, 72, true,  434u, "vk_flash_attn_mma_72_kc64", 32);
+            test_flash_case(dev, q, p_fa72,   70, 2, 72, true,  435u, "vk_flash_attn_mma_72_kc64", 32);
+            test_flash_case(dev, q, p_fa72,  100, 2, 72, false, 436u, "vk_flash_attn_mma_72_kc64", 32);
+            test_flash_case(dev, q, p_fa72,  257, 4, 72, true,  437u, "vk_flash_attn_mma_72_kc64", 32);
+            test_flash_case(dev, q, p_fa72, 1024, 2, 72, true,  438u, "vk_flash_attn_mma_72_kc64", 32);
+
+            // 3c. Dedicated HD=72 Metal 4 MPP FlashAttention (vm_flash_attn_72_q64) when Metal 4 is supported
+            if (std::getenv("STRATA_VIT_NO_MPP") == nullptr && !vit_env_truthy("STRATA_METAL_FORCE_M3") && vit_dev_supports_metal4(dev)) {
+                MTLCompileOptions* om = [MTLCompileOptions new];
+                if (@available(macOS 15.0, *)) om.mathMode = MTLMathModeSafe;
+                NSError* merr = nil;
+                id<MTLLibrary> lib_mpp = [dev newLibraryWithSource:[NSString stringWithUTF8String:kVitMetalMppSrc] options:om error:&merr];
+                CHECK(lib_mpp != nil);
+                if (lib_mpp) {
+                    id<MTLComputePipelineState> p_vm72 = make_pipe(dev, lib_mpp, "vm_flash_attn_72_q64");
+                    test_flash_case(dev, q, p_vm72,   1, 2, 72, true,  441u, "vm_flash_attn_72_q64", 64);
+                    test_flash_case(dev, q, p_vm72,   7, 2, 72, true,  442u, "vm_flash_attn_72_q64", 64);
+                    test_flash_case(dev, q, p_vm72,  32, 2, 72, true,  443u, "vm_flash_attn_72_q64", 64);
+                    test_flash_case(dev, q, p_vm72,  64, 2, 72, true,  444u, "vm_flash_attn_72_q64", 64);
+                    test_flash_case(dev, q, p_vm72,  70, 2, 72, true,  445u, "vm_flash_attn_72_q64", 64);
+                    test_flash_case(dev, q, p_vm72, 100, 2, 72, false, 446u, "vm_flash_attn_72_q64", 64);
+                    test_flash_case(dev, q, p_vm72, 257, 4, 72, true,  447u, "vm_flash_attn_72_q64", 64);
+                }
+            }
 
             // 4. Synthetic end-to-end VitGpu vs VitRef check
             test_vit_gpu_e2e();

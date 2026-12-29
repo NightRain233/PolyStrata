@@ -4558,7 +4558,7 @@ int serve(Session& ss) {
     const int total_experts = engine.total_experts();
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
-                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 "
+                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 vram_vision_defer_grow=%d "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld shared_prefix_slots=%d prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=0 ple_direct=%d req_id=1 engine=" STRATA_VERSION,
@@ -4566,7 +4566,13 @@ int serve(Session& ss) {
                 (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
-                engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
+                engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(),
+#if defined(STRATA_GPU_METAL)
+                1,
+#else
+                0,
+#endif
+                (int) slots.size(),
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0,
                 decision_kv ? " decision=1 decision_kv=1 decision_stable=1" : (decision_enabled ? " decision=1" : ""),
                 (long long) ss.kept.pinned_tokens(),
@@ -8787,7 +8793,7 @@ int serve(Session& ss) {
         int32_t pad = -1;
         int64_t turn_at = -1, prefix_at = -1;
         std::string file;
-        // VRAM [reserve_mib] [vision-return], the server's POST /v1/vram: the expert cache sized again between
+        // VRAM [reserve_mib] [vision-return [defer-grow]], the server's POST /v1/vram: the expert cache sized again between
         // requests, to leave that much VRAM to other programs; alone, back to what the engine started with
         if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
             if (writing()) {
@@ -8798,12 +8804,31 @@ int serve(Session& ss) {
             const size_t arg_pos = line.find_first_not_of(' ', 4);
             long long reserve = -1;
             bool vision_return = false;
+            bool defer_grow = false;
             bool bad_vram_cmd = false;
+            auto consume_vision_tokens = [&](size_t pos) {
+                if (pos == std::string::npos) return;
+                const char* tok = line.c_str() + pos;
+                if (std::strncmp(tok, "vision-return", 13) == 0 && (tok[13] == '\0' || tok[13] == ' ')) {
+                    vision_return = true;
+                    const size_t next = line.find_first_not_of(' ', pos + 13);
+                    if (next != std::string::npos) {
+                        const char* q = line.c_str() + next;
+                        if (std::strncmp(q, "defer-grow", 10) == 0 && (q[10] == '\0' || q[10] == ' ')) {
+                            defer_grow = true;
+                            if (line.find_first_not_of(' ', next + 10) != std::string::npos) bad_vram_cmd = true;
+                        } else {
+                            bad_vram_cmd = true;
+                        }
+                    }
+                } else {
+                    bad_vram_cmd = true;
+                }
+            };
             if (arg_pos != std::string::npos) {
                 const char* p = line.c_str() + arg_pos;
                 if (std::strncmp(p, "vision-return", 13) == 0 && (p[13] == '\0' || p[13] == ' ')) {
-                    vision_return = true;
-                    if (line.find_first_not_of(' ', arg_pos + 13) != std::string::npos) bad_vram_cmd = true;
+                    consume_vision_tokens(arg_pos);
                 } else {
                     char* end = nullptr;
                     errno = 0;
@@ -8812,23 +8837,12 @@ int serve(Session& ss) {
                         reserve < 0 || reserve > (1LL << 24)) {
                         bad_vram_cmd = true;
                     } else {
-                        const size_t tail_pos = line.find_first_not_of(' ', (size_t) (end - line.c_str()));
-                        if (tail_pos != std::string::npos) {
-                            const char* tail = line.c_str() + tail_pos;
-                            if (std::strncmp(tail, "vision-return", 13) == 0 &&
-                                (tail[13] == '\0' || tail[13] == ' ')) {
-                                vision_return = true;
-                                if (line.find_first_not_of(' ', tail_pos + 13) != std::string::npos)
-                                    bad_vram_cmd = true;
-                            } else {
-                                bad_vram_cmd = true;
-                            }
-                        }
+                        consume_vision_tokens(line.find_first_not_of(' ', (size_t) (end - line.c_str())));
                     }
                 }
             }
             if (bad_vram_cmd) {
-                std::printf("ERR expected: VRAM [reserve_mib] [vision-return]\n");
+                std::printf("ERR expected: VRAM [reserve_mib] [vision-return [defer-grow]]\n");
                 std::fflush(stdout);
                 continue;
             }
@@ -8838,7 +8852,7 @@ int serve(Session& ss) {
                 // The operator's resize is the one thing a freeze gives way to (STRATA_FREEZE_EXPERTS):
                 // the cache it leaves is what every request after reads, and stays frozen again.
                 engine.unfreeze_experts();
-                engine.resize_cache((int) reserve, vision_return);
+                engine.resize_cache((int) reserve, vision_return, defer_grow);
                 engine.refreeze_experts();
                 ss.sync_policy_all_cached();
                 const long long free_mib = (long long) engine.vram_free_mib();
