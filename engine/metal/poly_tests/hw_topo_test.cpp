@@ -2247,10 +2247,14 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.qsa_a10_fast);
         CHECK(d.qsa_a10_fexp);
         CHECK(d.qsa_a10_merge_v2);
-        // Verified Apple10 M5 16 GiB parallel fast-load, elastic-vision refill & row-bell defaults
+        // Verified Apple10 M5 16 GiB parallel fast-load, elastic-vision refill, row-bell, flat-prefill & BCO defaults
         CHECK(d.fast_load_auto);
         CHECK(d.bell_card_rows);
+        CHECK(d.bco_warm_resume);
         CHECK(d.grow_fast_load);
+        CHECK(d.hk_flat_prefill);
+        CHECK(d.bco_multi_wave);
+        CHECK(d.metal_agg_bco);
 
         // Explicit assertions for excluded flags before exhaustive baseline check.
         CHECK(!d.df2_compact_head);
@@ -2269,7 +2273,7 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.prefill_a10_moe_mode == 2);
         CHECK(d.batch_df2_max_rows == 0);
 
-        // Clear the exact 40 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
+        // Clear the exact 44 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
@@ -2309,7 +2313,11 @@ void test_apple10_m5_16g_tier_matrix() {
         d.qsa_a10_fexp = false;
         d.qsa_a10_merge_v2 = false;
         d.bell_card_rows = false;
+        d.bco_warm_resume = false;
         d.grow_fast_load = false;
+        d.hk_flat_prefill = false;
+        d.bco_multi_wave = false;
+        d.metal_agg_bco = false;
         check_all_tier_defaults_baseline(d);
     }
 
@@ -2338,6 +2346,8 @@ void test_apple10_m5_16g_tier_matrix() {
     CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "apple10-m5-16g") == 0);
     CHECK(metal_tier_defaults_now().fast_load_auto && metal_tier_defaults_now().dense_a10 &&
           metal_tier_defaults_now().qsa_a10_fast && metal_tier_defaults_now().prefill_a10_moe_mode == 2 &&
+          metal_tier_defaults_now().bco_warm_resume && metal_tier_defaults_now().hk_flat_prefill &&
+          metal_tier_defaults_now().bco_multi_wave && metal_tier_defaults_now().metal_agg_bco &&
           !metal_tier_defaults_now().gr_a10_v5);
     set_metal_autotune_override_for_test(0);
     CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "off") == 0);
@@ -3781,19 +3791,23 @@ void test_qsa_nvfp4_pfx_f16_policy_matrix() {
 }
 
 void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
+    ScopedBroadOptOverride broad_off(0);
     // Explicit synthetic MetalHwTopo fixtures (zero live-host dependence) verifying
-    // hk_flat_prefill, bco_multi_wave, and metal_agg_bco activate strictly on
-    // apple9-m4-16g with autotune=true and remain strictly false on every other tier
-    // and when autotune=false.
+    // hk_flat_prefill, bco_multi_wave, and metal_agg_bco activate strictly on the verified
+    // Layer 2 16 GiB streaming tiers (apple9-m4-16g and apple10-m5-16g) with autotune=true
+    // and remain strictly false on every other tier and when autotune=false.
     constexpr uint64_t GiB = uint64_t(1) << 30;
-    auto make_topo = [&](int gpu_gen, bool is_apple10, bool is_apple11, int gpu_cores, uint64_t ram_gib) {
+    auto make_topo_bytes = [&](int gpu_gen, bool is_apple10, bool is_apple11, int gpu_cores, uint64_t ram_bytes) {
         MetalHwTopo t{};
         t.gpu_gen = gpu_gen;
         t.is_apple10 = is_apple10;
         t.is_apple11 = is_apple11;
         t.gpu_cores = gpu_cores;
-        t.host_ram_bytes = ram_gib * GiB;
+        t.host_ram_bytes = ram_bytes;
         return t;
+    };
+    auto make_topo = [&](int gpu_gen, bool is_apple10, bool is_apple11, int gpu_cores, uint64_t ram_gib) {
+        return make_topo_bytes(gpu_gen, is_apple10, is_apple11, gpu_cores, ram_gib * GiB);
     };
 
     // Verified Layer 2 apple9-m4-16g (gen=16, !apple10, !apple11, 8..16c, <= 18 GiB): ON iff autotune=true.
@@ -3802,6 +3816,7 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
                                  make_topo(16, false, false, 16, 18)}) {
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple9-m4-16g") == 0);
         const MetalTierDefaults d_on = metal_tier_defaults(t, true);
+        CHECK(d_on.bco_warm_resume);
         CHECK(d_on.hk_flat_prefill);
         CHECK(d_on.bco_multi_wave);
         CHECK(d_on.metal_agg_bco);
@@ -3809,30 +3824,58 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(format_metal_tier_precision_flags(d_on) == "df2_q4,df2_cb_q4,m3_bf16_f16");
 
         const MetalTierDefaults d_off = metal_tier_defaults(t, false);
+        CHECK(!d_off.bco_warm_resume);
         CHECK(!d_off.hk_flat_prefill);
         CHECK(!d_off.bco_multi_wave);
         CHECK(!d_off.metal_agg_bco);
     }
 
-    // All other Metal tiers MUST keep all 3 flags strictly false (both autotune=true and autotune=false).
+    // Verified Layer 2 apple10-m5-16g (gen=17, apple10, !apple11, 8c, <= 18 GiB): ON iff autotune=true.
+    const std::string kExpectedM5_16gPrec =
+        "df2_q4,df2_cb_q4,qsa_a10_fexp,prefill_a10_i8,gr_prefill_i8,gdn_v2_fp16_out,qsa_score_v3_u16";
+    for (const MetalHwTopo& t : {make_topo(17, true, false, 8, 16),
+                                 make_topo(17, true, false, 8, 18)}) {
+        CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-m5-16g") == 0);
+        const MetalTierDefaults d_on = metal_tier_defaults(t, true);
+        CHECK(d_on.bco_warm_resume);
+        CHECK(d_on.hk_flat_prefill);
+        CHECK(d_on.bco_multi_wave);
+        CHECK(d_on.metal_agg_bco);
+        // Lossless flags must not alter format_metal_tier_precision_flags() on apple10-m5-16g.
+        CHECK(format_metal_tier_precision_flags(d_on) == kExpectedM5_16gPrec);
+
+        const MetalTierDefaults d_off = metal_tier_defaults(t, false);
+        CHECK(!d_off.bco_warm_resume);
+        CHECK(!d_off.hk_flat_prefill);
+        CHECK(!d_off.bco_multi_wave);
+        CHECK(!d_off.metal_agg_bco);
+    }
+
+    // All other Metal tiers MUST keep hk_flat_prefill, bco_multi_wave, and metal_agg_bco strictly false
+    // (both autotune=true and autotune=false), and keep bco_warm_resume off except on verified apple9-m3-24g.
     const MetalHwTopo must_be_off[] = {
-        make_topo(15, false, false,  8,  24),  // apple9-m3-24g (8c)
-        make_topo(15, false, false, 10,  24),  // apple9-m3-24g (10c)
-        make_topo(15, false, false, 10,  16),  // apple9-stream-base (M3 16G)
-        make_topo(16, false, false, 10,  24),  // apple9-stream-base (M4 24G)
-        make_topo(16, false, false, 10,  32),  // apple9-base (M4 32G)
-        make_topo(16, false, false, 20,  48),  // apple9-base (M4 Pro 48G)
-        make_topo(17,  true, false,  8,  16),  // apple10-m5-16g
-        make_topo(17,  true, false, 10,  16),  // apple10-stream-base (10c 16G)
-        make_topo(17,  true, false, 10,  32),  // apple10-stream-base (10c 32G)
-        make_topo(17,  true, false, 40, 128),  // apple10-base-64g+
-        make_topo(17,  true, false, 20,  64),  // apple10-64g+
-        make_topo(17,  true, false, 48,  96),  // apple10-ultra-96g+
-        make_topo(17,  true, false, 64, 256),  // apple10-ultra-96g+
-        make_topo(13, false, false,  8,  16),  // baseline (Apple7)
-        make_topo(14, false, false, 10,  24),  // baseline (Apple8)
-        make_topo(17,  true, false, 20,  48),  // baseline (Apple10 48G)
-        make_topo(18,  true,  true, 20,  64),  // baseline (Apple11)
+        make_topo(15, false, false,  8,  24),              // apple9-m3-24g (8c)
+        make_topo(15, false, false, 10,  24),              // apple9-m3-24g (10c)
+        make_topo(15, false, false, 10,  16),              // apple9-stream-base (M3 16G)
+        make_topo(16, false, false, 10,  24),              // apple9-stream-base (M4 24G)
+        make_topo(16, false, false, 10,  32),              // apple9-base (M4 32G)
+        make_topo(16, false, false, 20,  48),              // apple9-base (M4 Pro 48G)
+        make_topo_bytes(17, true, false, 8, 18 * GiB + 1), // apple10-stream-base (8c > 18 GiB boundary)
+        make_topo(17,  true, false,  8,  24),              // apple10-stream-base (8c 24G)
+        make_topo(17,  true, false,  7,  16),              // baseline (7c < 8c)
+        make_topo(17,  true, false,  9,  16),              // apple10-stream-base (9c 16G)
+        make_topo(17,  true, false, 10,  16),              // apple10-stream-base (10c 16G)
+        make_topo(17,  true, false, 10,  32),              // apple10-stream-base (10c 32G)
+        make_topo(17,  true, false, 40, 128),              // apple10-base-64g+
+        make_topo(17,  true, false, 20,  64),              // apple10-64g+
+        make_topo(17,  true, false, 48,  96),              // apple10-ultra-96g+
+        make_topo(17,  true, false, 64, 256),              // apple10-ultra-96g+
+        make_topo(13, false, false,  8,  16),              // baseline (Apple7)
+        make_topo(14, false, false, 10,  24),              // baseline (Apple8)
+        make_topo(17,  true, false, 20,  48),              // baseline (Apple10 48G)
+        make_topo(17,  true,  true,  8,  16),              // baseline (Apple11 flag on 8c 16G)
+        make_topo(18,  true,  true,  8,  16),              // baseline (Apple11 gen=18 8c 16G)
+        make_topo(18,  true,  true, 20,  64),              // baseline (Apple11)
     };
     for (const MetalHwTopo& t : must_be_off) {
         for (bool at : {true, false}) {
@@ -3840,27 +3883,50 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
             CHECK(!d.hk_flat_prefill);
             CHECK(!d.bco_multi_wave);
             CHECK(!d.metal_agg_bco);
+            CHECK(d.bco_warm_resume == (at && is_apple9_m3_24g_tier(t)));
         }
     }
 
     // Dynamic override round-trip through metal_tier_defaults_now().
     const MetalHwTopo orig = hw_topo();
-    const MetalHwTopo m4_16g = make_topo(16, false, false, 10, 16);
-    const MetalHwTopo m3_24g = make_topo(15, false, false, 10, 24);
+    const MetalHwTopo m4_16g     = make_topo(16, false, false, 10, 16);
+    const MetalHwTopo m3_24g     = make_topo(15, false, false, 10, 24);
+    const MetalHwTopo m5_8c_16g  = make_topo(17,  true, false,  8, 16);
+    const MetalHwTopo m5_10c_16g = make_topo(17,  true, false, 10, 16);
     set_hw_topo_override_for_test(&m4_16g);
     set_metal_autotune_override_for_test(1);
     CHECK(metal_tier_defaults_now().hk_flat_prefill);
     CHECK(metal_tier_defaults_now().bco_multi_wave);
     CHECK(metal_tier_defaults_now().metal_agg_bco);
+    CHECK(metal_tier_defaults_now().bco_warm_resume);
     set_metal_autotune_override_for_test(0);
     CHECK(!metal_tier_defaults_now().hk_flat_prefill);
     CHECK(!metal_tier_defaults_now().bco_multi_wave);
     CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().bco_warm_resume);
     set_hw_topo_override_for_test(&m3_24g);
     set_metal_autotune_override_for_test(1);
     CHECK(!metal_tier_defaults_now().hk_flat_prefill);
     CHECK(!metal_tier_defaults_now().bco_multi_wave);
     CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(metal_tier_defaults_now().bco_warm_resume);
+    set_hw_topo_override_for_test(&m5_8c_16g);
+    set_metal_autotune_override_for_test(1);
+    CHECK(metal_tier_defaults_now().hk_flat_prefill);
+    CHECK(metal_tier_defaults_now().bco_multi_wave);
+    CHECK(metal_tier_defaults_now().metal_agg_bco);
+    CHECK(metal_tier_defaults_now().bco_warm_resume);
+    set_metal_autotune_override_for_test(0);
+    CHECK(!metal_tier_defaults_now().hk_flat_prefill);
+    CHECK(!metal_tier_defaults_now().bco_multi_wave);
+    CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().bco_warm_resume);
+    set_hw_topo_override_for_test(&m5_10c_16g);
+    set_metal_autotune_override_for_test(1);
+    CHECK(!metal_tier_defaults_now().hk_flat_prefill);
+    CHECK(!metal_tier_defaults_now().bco_multi_wave);
+    CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().bco_warm_resume);
     set_hw_topo_override_for_test(nullptr);
     set_metal_autotune_override_for_test(-1);
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);

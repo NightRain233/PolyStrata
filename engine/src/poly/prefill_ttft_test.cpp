@@ -5564,7 +5564,7 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             require(!env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =0 disables mmq_sized_alloc");
 
             // Direct Metal runtime branch matrix for STRATA_POLY_FAST_TOPP (Layer 1 common) and
-            // STRATA_POLY_BCO_WARM_RESUME (Layer 2 apple9-m4-16g & apple9-m3-24g) via shared production resolvers.
+            // STRATA_POLY_BCO_WARM_RESUME (Layer 2 apple9-m4-16g, apple9-m3-24g & apple10-m5-16g) via shared production resolvers.
             auto check_fast_and_bco_matrix = [&](const char* label, const md::MetalHwTopo& topo, int at_mode,
                                                  bool expect_fast_topp, bool expect_bco_warm) {
                 md::set_hw_topo_override_for_test(&topo);
@@ -5590,7 +5590,8 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             check_fast_and_bco_matrix("8a: m3_pro_14c_24g autotune=1", m3_pro_14c_24g, 1, true, false);
             check_fast_and_bco_matrix("8a: m4_32g autotune=1", m4_32g, 1, true, false);
             check_fast_and_bco_matrix("8a: a10_64g autotune=1", a10_64g, 1, true, false);
-            check_fast_and_bco_matrix("8a: m5_8c_16g autotune=1", m5_8c_16g, 1, true, false);
+            check_fast_and_bco_matrix("8a: m5_8c_16g autotune=1", m5_8c_16g, 1, true, true);
+            check_fast_and_bco_matrix("8a: m5_8c_16g autotune=0", m5_8c_16g, 0, false, false);
             check_fast_and_bco_matrix("8a: m5_10c_16g autotune=1", m5_10c_16g, 1, true, false);
             check_fast_and_bco_matrix("8a: a11_20c_64g autotune=1", a11_20c_64g, 1, false, false);
         }
