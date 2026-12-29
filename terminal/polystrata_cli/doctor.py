@@ -1,0 +1,1080 @@
+"""Cross-platform environment diagnostics (`polystrata doctor`)."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from strata_control import sysinfo
+from strata_control.childenv import windows_no_window_kwargs
+
+from .probe import ProbeError, ServerCapabilities, probe_server, resolve_server_target
+
+_DEFAULT_CMD_TIMEOUT = 5.0
+_DEFAULT_SERVER_TIMEOUT = 1.5
+_CORE_PYTHON_DEPS: tuple[tuple[str, str], ...] = (
+    ("jinja2", "jinja2"),
+    ("yaml", "pyyaml"),
+    ("regex", "regex"),
+    ("psutil", "psutil"),
+    ("requests", "requests"),
+    ("numpy", "numpy"),
+    ("PIL", "pillow"),
+)
+_OPTIONAL_TUI_DEPS: tuple[tuple[str, str], ...] = (("textual", "textual"),)
+_LINUX_REQUIRED_LIBS: tuple[str, ...] = ("libatomic.so.1", "libgomp.so.1", "libstdc++.so.6")
+_STATUS_BADGE = {"ok": "OK", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
+
+
+def _default_run_cmd(cmd: Sequence[str], timeout: float = _DEFAULT_CMD_TIMEOUT) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            **windows_no_window_kwargs(),
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return -1, "", str(exc)
+
+
+def _default_read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _default_glob_paths(base: Path, pattern: str) -> list[Path]:
+    try:
+        if not base.is_dir():
+            return []
+        return sorted(base.glob(pattern))
+    except OSError:
+        return []
+
+
+def _default_psutil_vmem() -> tuple[int, int] | None:
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available)
+    except Exception:
+        return None
+
+
+def _default_windows_memory() -> tuple[int, int] | None:
+    if os.name != "nt":
+        return None
+    try:
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not k32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return None
+        return int(stat.ullTotalPhys), int(stat.ullAvailPhys)
+    except Exception:
+        return None
+
+
+@dataclass
+class DoctorEnv:
+    """Injectable host environment probes for `polystrata doctor`."""
+
+    os_name: Callable[[], str] = sysinfo.system
+    os_release: Callable[[], str] = sysinfo.release
+    os_version: Callable[[], str] = sysinfo.version
+    machine: Callable[[], str] = sysinfo.machine
+    processor: Callable[[], str] = sysinfo.processor
+    python_version: Callable[[], str] = lambda: sys.version.split()[0]
+    cpu_count: Callable[[], int | None] = os.cpu_count
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
+    run_cmd: Callable[[Sequence[str], float], tuple[int, str, str]] = _default_run_cmd
+    which: Callable[[str], str | None] = shutil.which
+    read_text: Callable[[Path], str | None] = _default_read_text
+    path_exists: Callable[[Path], bool] = lambda p: p.exists()
+    is_file: Callable[[Path], bool] = lambda p: p.is_file()
+    is_dir: Callable[[Path], bool] = lambda p: p.is_dir()
+    access: Callable[[Path, int], bool] = lambda p, mode: os.access(p, mode)
+    glob_paths: Callable[[Path, str], list[Path]] = _default_glob_paths
+    find_spec: Callable[[str], Any] = importlib.util.find_spec
+    psutil_vmem: Callable[[], tuple[int, int] | None] = _default_psutil_vmem
+    windows_memory: Callable[[], tuple[int, int] | None] = _default_windows_memory
+    probe_fn: Callable[..., ServerCapabilities] = probe_server
+    search_roots: list[Path] | None = None
+    home: Path | None = None
+
+
+@dataclass
+class CheckResult:
+    """One structured diagnostic check produced by `polystrata doctor`."""
+
+    name: str
+    status: str
+    summary: str
+    details: dict[str, Any] = field(default_factory=dict)
+    remediations: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "status": self.status,
+            "summary": self.summary,
+            "details": dict(self.details),
+            "remediations": list(self.remediations),
+        }
+
+
+@dataclass
+class DoctorReport:
+    """Aggregate report returned by :func:`run_doctor`."""
+
+    schema_version: int
+    ok: bool
+    platform: dict[str, str]
+    summary: dict[str, int]
+    checks: list[CheckResult]
+    remediations: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "ok": self.ok,
+            "platform": dict(self.platform),
+            "summary": dict(self.summary),
+            "checks": [c.to_dict() for c in self.checks],
+            "remediations": list(self.remediations),
+        }
+
+
+def _gib(num_bytes: int | None) -> float | None:
+    if num_bytes is None or num_bytes < 0:
+        return None
+    return round(num_bytes / (1024**3), 2)
+
+
+def _probe_macos_memory(env: DoctorEnv) -> tuple[int | None, int | None]:
+    total_bytes: int | None = None
+    avail_bytes: int | None = None
+    rc, out, _ = env.run_cmd(["sysctl", "-n", "hw.memsize"], _DEFAULT_CMD_TIMEOUT)
+    if rc == 0:
+        try:
+            total_bytes = int(out.strip())
+        except ValueError:
+            total_bytes = None
+    rc_vm, vm_out, _ = env.run_cmd(["vm_stat"], _DEFAULT_CMD_TIMEOUT)
+    if rc_vm == 0 and vm_out:
+        m_page = re.search(r"page size of (\d+) bytes", vm_out)
+        page_size = int(m_page.group(1)) if m_page else 4096
+        pages = 0
+        for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+            m = re.search(rf"{re.escape(label)}:\s+(\d+)\.", vm_out)
+            if m:
+                pages += int(m.group(1))
+        if pages > 0:
+            avail_bytes = pages * page_size
+    return total_bytes, avail_bytes
+
+
+def _probe_linux_memory(env: DoctorEnv) -> tuple[int | None, int | None]:
+    text = env.read_text(Path("/proc/meminfo"))
+    if not text:
+        return None, None
+    vals: dict[str, int] = {}
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z0-9_()]+):\s+(\d+)\s*kB", line)
+        if m:
+            vals[m.group(1)] = int(m.group(2)) * 1024
+    total = vals.get("MemTotal")
+    avail = vals.get("MemAvailable", vals.get("MemFree"))
+    return total, avail
+
+
+def _probe_memory(os_lower: str, env: DoctorEnv) -> tuple[int | None, int | None]:
+    vmem = env.psutil_vmem()
+    if vmem is not None:
+        return vmem[0], vmem[1]
+    if os_lower == "darwin":
+        return _probe_macos_memory(env)
+    if os_lower == "linux":
+        return _probe_linux_memory(env)
+    if os_lower == "windows":
+        wmem = env.windows_memory()
+        if wmem is not None:
+            return wmem[0], wmem[1]
+    return None, None
+
+
+def _check_system(env: DoctorEnv) -> tuple[CheckResult, dict[str, str]]:
+    os_name = env.os_name() or "Unknown"
+    os_rel = env.os_release() or ""
+    os_ver = env.os_version() or ""
+    arch = env.machine() or "unknown"
+    py_ver = env.python_version() or ""
+    plat = {
+        "system": os_name,
+        "release": os_rel,
+        "version": os_ver,
+        "machine": arch,
+        "python": py_ver,
+    }
+    os_low = os_name.lower()
+    arch_low = arch.lower()
+
+    if os_low == "darwin" and arch_low not in ("arm64", "aarch64"):
+        return (
+            CheckResult(
+                name="system",
+                status="fail",
+                summary=f"macOS {os_rel} ({arch}) is unsupported — Apple Silicon (arm64) is required",
+                details=plat,
+                remediations=["PolyStrata on macOS requires an Apple Silicon Mac (M1 or newer) with Metal."],
+            ),
+            plat,
+        )
+    if os_low == "windows" and arch_low in ("arm64", "aarch64"):
+        return (
+            CheckResult(
+                name="system",
+                status="warn",
+                summary=f"Windows {os_rel} ({arch}) — Windows ARM64 has limited GPU backend support",
+                details=plat,
+                remediations=[
+                    "Windows ARM64 is experimental; Windows x86_64 with an NVIDIA or AMD GPU is recommended."
+                ],
+            ),
+            plat,
+        )
+    return (
+        CheckResult(
+            name="system",
+            status="ok",
+            summary=f"{os_name} {os_rel} ({arch}), Python {py_ver}".strip(),
+            details=plat,
+        ),
+        plat,
+    )
+
+
+def _check_cpu_memory(os_lower: str, env: DoctorEnv) -> tuple[CheckResult, float | None]:
+    cores = env.cpu_count() or 0
+    proc_name = (env.processor() or "").strip()
+    if not proc_name and os_lower == "darwin":
+        rc, out, _ = env.run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"], _DEFAULT_CMD_TIMEOUT)
+        if rc == 0:
+            proc_name = out.strip()
+    if not proc_name and os_lower == "linux":
+        cpuinfo = env.read_text(Path("/proc/cpuinfo")) or ""
+        m = re.search(r"^model name\s*:\s*(.+)$", cpuinfo, re.MULTILINE)
+        if m:
+            proc_name = m.group(1).strip()
+
+    total_b, avail_b = _probe_memory(os_lower, env)
+    total_gib = _gib(total_b)
+    avail_gib = _gib(avail_b)
+    details = {
+        "logical_cores": cores,
+        "processor": proc_name or "unknown",
+        "memory_total_gib": total_gib,
+        "memory_available_gib": avail_gib,
+    }
+
+    rems: list[str] = []
+    if total_gib is None:
+        status = "warn"
+        summary = f"{cores} logical CPUs ({proc_name or 'unknown'}), system RAM could not be detected"
+        rems.append("Install `psutil` (`pip install psutil`) for reliable memory detection.")
+    elif total_gib < 8.0:
+        status = "warn"
+        summary = f"{cores} logical CPUs, {total_gib} GiB RAM ({avail_gib} GiB available) — low memory"
+        rems.append(
+            "At least 8 GiB system RAM is recommended for running local models (16+ GiB for larger MoE models)."
+        )
+    else:
+        avail_txt = f", {avail_gib} GiB available" if avail_gib is not None else ""
+        cpu_txt = f" ({proc_name})" if proc_name else ""
+        summary = f"{cores} logical CPUs{cpu_txt}, {total_gib} GiB RAM{avail_txt}"
+        status = "ok"
+    return CheckResult(name="cpu_memory", status=status, summary=summary, details=details, remediations=rems), total_gib
+
+
+def _decode_kfd_gfx(raw_version: int) -> str | None:
+    if raw_version <= 0:
+        return None
+    major = raw_version // 10000
+    minor = (raw_version // 100) % 100
+    stepping = raw_version % 100
+    if major <= 0:
+        return None
+    return f"gfx{major}{minor:x}{stepping:x}"
+
+
+def _expand_with_subdirs(dirs: Sequence[Path], env: DoctorEnv) -> list[Path]:
+    expanded: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p not in seen:
+            seen.add(p)
+            expanded.append(p)
+
+    for base in dirs:
+        _add(base)
+        for sub in env.glob_paths(base, "*"):
+            if env.is_dir(sub):
+                _add(sub)
+    return expanded
+
+
+def _detect_cublas(
+    os_lower: str,
+    env: DoctorEnv,
+    search_roots: list[Path],
+    engine_dir: Path | None = None,
+) -> bool:
+    extra_roots = ([engine_dir] if engine_dir is not None else []) + _expand_with_subdirs(search_roots, env)
+    if os_lower == "linux":
+        rc, out, _ = env.run_cmd(["ldconfig", "-p"], _DEFAULT_CMD_TIMEOUT)
+        if rc == 0 and "libcublas.so" in out:
+            return True
+        lib_dirs: list[Path] = [
+            Path("/usr/local/cuda/lib64"),
+            Path("/usr/lib/x86_64-linux-gnu"),
+            Path("/usr/lib/aarch64-linux-gnu"),
+            Path("/usr/lib64"),
+        ]
+        cuda_path = env.environ.get("CUDA_PATH", "").strip()
+        if cuda_path:
+            lib_dirs.append(Path(cuda_path) / "lib64")
+        for seg in env.environ.get("LD_LIBRARY_PATH", "").split(":"):
+            if seg.strip():
+                lib_dirs.append(Path(seg.strip()))
+        lib_dirs.extend(extra_roots)
+        for base in lib_dirs:
+            if env.glob_paths(base, "libcublas.so*"):
+                return True
+        return False
+
+    if os_lower == "windows":
+        dll_dirs: list[Path] = []
+        cuda_path = env.environ.get("CUDA_PATH", "").strip()
+        if cuda_path:
+            dll_dirs.append(Path(cuda_path) / "bin")
+        for seg in env.environ.get("PATH", "").split(";"):
+            if seg.strip():
+                dll_dirs.append(Path(seg.strip()))
+        dll_dirs.extend(extra_roots)
+        for base in dll_dirs:
+            if env.glob_paths(base, "cublas64_*.dll"):
+                return True
+        return False
+
+    return False
+
+
+def _probe_nvidia(
+    os_lower: str,
+    env: DoctorEnv,
+    search_roots: list[Path],
+    engine_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    rc, out, _ = env.run_cmd(
+        ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
+        _DEFAULT_CMD_TIMEOUT,
+    )
+    if rc != 0 or not out.strip():
+        return None
+    gpus: list[dict[str, Any]] = []
+    driver = ""
+    total_mib = 0.0
+    vram_known_count = 0
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        name = parts[0]
+        raw_mem = parts[1]
+        vram_gib: float | None = None
+        if raw_mem and "n/a" not in raw_mem.lower():
+            try:
+                mib = float(raw_mem)
+                if mib >= 0:
+                    total_mib += mib
+                    vram_known_count += 1
+                    vram_gib = round(mib / 1024.0, 2)
+            except ValueError:
+                vram_gib = None
+        drv = parts[2] if len(parts) >= 3 else ""
+        if drv and not driver:
+            driver = drv
+        gpus.append({"name": name, "vram_gib": vram_gib})
+    if not gpus:
+        return None
+    cublas_ok = _detect_cublas(os_lower, env, search_roots, engine_dir=engine_dir)
+    return {
+        "backend": "cuda",
+        "count": len(gpus),
+        "gpus": gpus,
+        "total_vram_gib": round(total_mib / 1024.0, 2) if vram_known_count > 0 else None,
+        "driver_version": driver or "unknown",
+        "cublas_found": cublas_ok,
+    }
+
+
+def _probe_rocm(os_lower: str, env: DoctorEnv) -> dict[str, Any] | None:
+    archs: list[str] = []
+    names: list[str] = []
+    seen_arch: set[str] = set()
+
+    def _add_arch(tag: str) -> None:
+        low = tag.lower()
+        if low == "gfx000" or low in seen_arch:
+            return
+        seen_arch.add(low)
+        archs.append(low)
+
+    rc_info, out_info, _ = env.run_cmd(["rocminfo"], _DEFAULT_CMD_TIMEOUT)
+    if rc_info == 0 and out_info:
+        for m in re.finditer(r"\b(gfx[0-9a-fA-F]{3,5})\b", out_info):
+            _add_arch(m.group(1))
+        for m in re.finditer(r"Marketing Name:\s*(.+)", out_info):
+            name = m.group(1).strip()
+            if name and "CPU" not in name.upper() and name not in names:
+                names.append(name)
+
+    kfd_present = False
+    kfd_rw = True
+    render_nodes: list[str] = []
+    render_rw = True
+
+    if os_lower == "linux":
+        topo_root = Path("/sys/class/kfd/kfd/topology/nodes")
+        for node_dir in env.glob_paths(topo_root, "*"):
+            props = env.read_text(node_dir / "properties") or ""
+            m_gfx = re.search(r"^gfx_target_version\s+(\d+)", props, re.MULTILINE)
+            if m_gfx:
+                decoded = _decode_kfd_gfx(int(m_gfx.group(1)))
+                if decoded:
+                    _add_arch(decoded)
+
+        kfd_path = Path("/dev/kfd")
+        kfd_present = env.path_exists(kfd_path)
+        if kfd_present:
+            kfd_rw = env.access(kfd_path, os.R_OK | os.W_OK)
+
+        dri_nodes = env.glob_paths(Path("/dev/dri"), "renderD*")
+        render_nodes = [str(p) for p in dri_nodes]
+        if dri_nodes:
+            render_rw = any(env.access(p, os.R_OK | os.W_OK) for p in dri_nodes)
+        elif kfd_present:
+            render_rw = False
+
+    if not archs and not kfd_present:
+        rc_smi, out_smi, _ = env.run_cmd(["rocm-smi", "--showproductname"], _DEFAULT_CMD_TIMEOUT)
+        if rc_smi != 0 or not out_smi.strip():
+            return None
+        for line in out_smi.splitlines():
+            if "Card series" in line or "Card Model" in line:
+                names.append(line.split(":", 1)[-1].strip())
+
+    return {
+        "backend": "rocm",
+        "gfx_archs": archs,
+        "names": names,
+        "kfd_present": kfd_present,
+        "kfd_accessible": kfd_rw,
+        "render_nodes": render_nodes,
+        "render_accessible": render_rw,
+    }
+
+
+def _check_gpu(
+    os_lower: str,
+    arch_lower: str,
+    total_ram_gib: float | None,
+    env: DoctorEnv,
+    search_roots: list[Path],
+    engine_dir: Path | None = None,
+) -> CheckResult:
+    if os_lower == "darwin":
+        if arch_lower not in ("arm64", "aarch64"):
+            return CheckResult(
+                name="gpu",
+                status="fail",
+                summary="Apple Metal backend is unavailable on Intel macOS",
+                details={"backend": "none"},
+                remediations=["Use an Apple Silicon Mac (arm64) for Metal acceleration."],
+            )
+        rc_brand, brand_out, _ = env.run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"], _DEFAULT_CMD_TIMEOUT)
+        chip = brand_out.strip() if rc_brand == 0 and brand_out.strip() else "Apple Silicon"
+        gpu_cores: int | None = None
+        rc_sp, sp_out, _ = env.run_cmd(["system_profiler", "SPDisplaysDataType"], _DEFAULT_CMD_TIMEOUT)
+        if rc_sp == 0 and sp_out:
+            m_cores = re.search(r"Total Number of Cores:\s*(\d+)", sp_out)
+            if m_cores:
+                gpu_cores = int(m_cores.group(1))
+        details = {
+            "backend": "metal",
+            "chip": chip,
+            "unified_memory_gib": total_ram_gib,
+            "gpu_cores": gpu_cores,
+        }
+        mem_txt = f", {total_ram_gib} GiB unified memory" if total_ram_gib is not None else ""
+        core_txt = f", {gpu_cores} GPU cores" if gpu_cores is not None else ""
+        return CheckResult(
+            name="gpu",
+            status="ok",
+            summary=f"Apple Metal ({chip}{core_txt}{mem_txt})",
+            details=details,
+        )
+
+    nvidia = _probe_nvidia(os_lower, env, search_roots, engine_dir=engine_dir)
+    rocm = _probe_rocm(os_lower, env)
+
+    if nvidia is not None:
+        rems: list[str] = []
+        first_name = nvidia["gpus"][0]["name"]
+        count = nvidia["count"]
+        vram = nvidia["total_vram_gib"]
+        drv = nvidia["driver_version"]
+        if not nvidia["cublas_found"]:
+            status = "warn"
+            rems.append(
+                "CUDA cuBLAS runtime library was not detected; install CUDA runtime libraries or use a bundled PolyStrata engine build."
+            )
+            cublas_note = " (cuBLAS runtime not found)"
+        else:
+            status = "ok"
+            cublas_note = ""
+        details = {"nvidia": nvidia, **({"rocm": rocm} if rocm is not None else {})}
+        vram_txt = f"{vram} GiB VRAM" if vram is not None else "unified/shared VRAM"
+        return CheckResult(
+            name="gpu",
+            status=status,
+            summary=f"NVIDIA CUDA: {count}x {first_name}, {vram_txt}, driver {drv}{cublas_note}",
+            details=details,
+            remediations=rems,
+        )
+
+    if rocm is not None:
+        rems = []
+        perm_ok = rocm["kfd_accessible"] and rocm["render_accessible"]
+        archs_txt = ", ".join(rocm["gfx_archs"]) if rocm["gfx_archs"] else "ROCm device"
+        if os_lower == "linux" and not perm_ok:
+            status = "warn"
+            rems.append(
+                "Grant AMD GPU device access: `sudo usermod -aG render,video $USER` (then log out and sign back in)."
+            )
+            summary = f"AMD ROCm ({archs_txt}) detected, but /dev/kfd or /dev/dri/renderD* lacks read/write access"
+        else:
+            status = "ok"
+            summary = f"AMD ROCm/HIP ({archs_txt})"
+        return CheckResult(
+            name="gpu",
+            status=status,
+            summary=summary,
+            details={"rocm": rocm},
+            remediations=rems,
+        )
+
+    return CheckResult(
+        name="gpu",
+        status="warn",
+        summary="No supported GPU detected (checked NVIDIA CUDA and AMD ROCm/HIP)",
+        details={"backend": "none"},
+        remediations=[
+            "Verify GPU drivers are installed (`nvidia-smi` for NVIDIA or `rocminfo` for AMD ROCm) before running GPU-accelerated models."
+        ],
+    )
+
+
+def _append_windows_current_ptr(base: Path, roots: list[Path], env: DoctorEnv) -> None:
+    ptr_text = env.read_text(base / "current" / "current.txt")
+    if not ptr_text:
+        return
+    raw_rel = ptr_text.strip().replace("\\", "/")
+    if not raw_rel:
+        return
+    resolved = base / Path(raw_rel)
+    roots.extend([resolved, resolved / "bin", resolved / "engine"])
+
+
+def _default_search_roots(os_lower: str, env: DoctorEnv) -> list[Path]:
+    if env.search_roots is not None:
+        return list(env.search_roots)
+    home = env.home or Path.home()
+    roots: list[Path] = []
+    env_install = env.environ.get("POLYSTRATA_INSTALL_DIR", "").strip()
+    if env_install:
+        inst = Path(env_install).expanduser()
+        roots.extend([inst / "current", inst / "current" / "bin", inst / "current" / "engine"])
+        if os_lower == "windows":
+            _append_windows_current_ptr(inst, roots, env)
+    if os_lower == "windows":
+        local = Path(env.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")) / "PolyStrata"
+        roots.extend([local / "current", local / "current" / "bin", local / "components" / "engine"])
+        _append_windows_current_ptr(local, roots, env)
+    else:
+        xdg_data = Path(env.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")) / "polystrata"
+        xdg_state = Path(env.environ.get("XDG_STATE_HOME") or str(home / ".local" / "state")) / "polystrata"
+        roots.extend(
+            [
+                xdg_data / "current",
+                xdg_data / "current" / "bin",
+                xdg_state / "components" / "engine",
+            ]
+        )
+    terminal_root = Path(__file__).resolve().parents[1]
+    repo_root = terminal_root.parent
+    roots.extend(
+        [
+            terminal_root,
+            terminal_root / "bin",
+            repo_root,
+            repo_root / "engine" / "build",
+            repo_root / "engine" / "metal",
+            repo_root / "components" / "engine",
+        ]
+    )
+    return roots
+
+
+def _find_binary(names: Sequence[str], roots: Sequence[Path], env: DoctorEnv) -> Path | None:
+    for root in roots:
+        for name in names:
+            cand = root / name
+            if env.is_file(cand):
+                return cand
+        for sub in env.glob_paths(root, "*"):
+            if env.is_dir(sub):
+                for name in names:
+                    cand = sub / name
+                    if env.is_file(cand):
+                        return cand
+    for name in names:
+        hit = env.which(name)
+        if hit:
+            return Path(hit)
+    return None
+
+
+def _check_metal_shaders(roots: Sequence[Path], engine_path: Path | None, env: DoctorEnv) -> dict[str, Any]:
+    cand_dirs: list[Path] = []
+    repo_candidates: list[Path] = []
+    if engine_path is not None:
+        cand_dirs.extend(
+            [
+                engine_path.parent,
+                engine_path.parent / "metal",
+                engine_path.parent.parent / "metal",
+            ]
+        )
+        repo_candidates.extend([engine_path.parent, engine_path.parent.parent, engine_path.parent.parent.parent])
+    for root in roots:
+        cand_dirs.extend([root, root / "metal", root / "engine" / "metal"])
+        repo_candidates.append(root)
+        if root.name == "engine":
+            repo_candidates.append(root.parent)
+        elif root.name in ("build", "metal") and root.parent.name == "engine":
+            repo_candidates.append(root.parent.parent)
+
+    seen: set[Path] = set()
+    for d in cand_dirs:
+        if d in seen:
+            continue
+        seen.add(d)
+        common_hdr = d / "strata-quant-common.h"
+        if not env.is_file(common_hdr):
+            continue
+        for shader_dir, layout in (
+            (d, "flat"),
+            (d / "kernels", "kernels"),
+            (d / "engine-msl", "engine-msl"),
+        ):
+            metal_files = env.glob_paths(shader_dir, "*.metal")
+            if metal_files:
+                return {
+                    "found": True,
+                    "dir": str(shader_dir),
+                    "shader_count": len(metal_files),
+                    "has_common_header": True,
+                    "layout": layout,
+                }
+
+    seen_repos: set[Path] = set()
+    for repo in repo_candidates:
+        if repo in seen_repos:
+            continue
+        seen_repos.add(repo)
+        src_hdr = repo / "engine" / "include" / "strata" / "quant" / "strata-quant-common.h"
+        if not env.is_file(src_hdr):
+            continue
+        for shader_dir in (
+            repo / "engine" / "metal" / "src" / "poly",
+            repo / "engine" / "metal" / "kernels",
+            repo / "engine" / "metal",
+        ):
+            metal_files = env.glob_paths(shader_dir, "*.metal")
+            if metal_files:
+                return {
+                    "found": True,
+                    "dir": str(shader_dir),
+                    "shader_count": len(metal_files),
+                    "has_common_header": True,
+                    "layout": "source-tree",
+                }
+
+    return {"found": False, "dir": None, "shader_count": 0, "has_common_header": False}
+
+
+def _missing_linux_libs(env: DoctorEnv) -> list[str]:
+    rc, out, _ = env.run_cmd(["ldconfig", "-p"], _DEFAULT_CMD_TIMEOUT)
+    ld_text = out if rc == 0 else ""
+    std_dirs = (
+        Path("/usr/lib/x86_64-linux-gnu"),
+        Path("/usr/lib/aarch64-linux-gnu"),
+        Path("/usr/lib64"),
+        Path("/usr/lib"),
+        Path("/lib/x86_64-linux-gnu"),
+        Path("/lib64"),
+    )
+    missing: list[str] = []
+    for lib in _LINUX_REQUIRED_LIBS:
+        if lib in ld_text:
+            continue
+        if any(env.is_file(d / lib) or env.path_exists(d / lib) for d in std_dirs):
+            continue
+        missing.append(lib)
+    return missing
+
+
+def _check_binaries(os_lower: str, env: DoctorEnv, search_roots: list[Path]) -> CheckResult:
+    ext = ".exe" if os_lower == "windows" else ""
+    engine_bin = _find_binary((f"strata-poly{ext}", f"strata{ext}"), search_roots, env)
+    vision_bin = _find_binary((f"strata-vision{ext}",), search_roots, env)
+
+    details: dict[str, Any] = {
+        "engine_binary": str(engine_bin) if engine_bin else None,
+        "vision_binary": str(vision_bin) if vision_bin else None,
+    }
+    rems: list[str] = []
+    status = "ok"
+    notes: list[str] = []
+
+    if engine_bin is not None:
+        notes.append(f"engine={engine_bin.name}")
+    else:
+        status = "warn"
+        notes.append("engine binary not found")
+        setup_hint = "START-HERE.bat" if os_lower == "windows" else "./setup.sh"
+        rems.append(f"Install or download the PolyStrata engine with `{setup_hint}` (or `polystrata update`).")
+
+    if vision_bin is not None:
+        notes.append(f"vision={vision_bin.name}")
+    else:
+        notes.append("vision=absent (optional)")
+
+    if os_lower == "darwin":
+        metal_info = _check_metal_shaders(search_roots, engine_bin, env)
+        details["metal_shaders"] = metal_info
+        if metal_info["found"]:
+            notes.append(f"metal_shaders={metal_info['shader_count']}")
+        else:
+            status = "warn"
+            notes.append("Metal shaders missing")
+            rems.append(
+                "Ensure `metal/*.metal` and `metal/strata-quant-common.h` are present beside the PolyStrata Metal engine."
+            )
+
+    if os_lower == "linux":
+        missing_libs = _missing_linux_libs(env)
+        details["missing_linux_runtime_libs"] = missing_libs
+        if missing_libs:
+            status = "fail"
+            notes.append(f"missing runtime libs: {', '.join(missing_libs)}")
+            rems.append(
+                "Install required C++ runtime libraries: "
+                "Ubuntu/Debian: `sudo apt install libatomic1 libgomp1 libstdc++6`; "
+                "Fedora/RHEL: `sudo dnf install libatomic libgomp libstdc++`; "
+                "Arch: `sudo pacman -S gcc-libs`."
+            )
+
+    return CheckResult(
+        name="binaries",
+        status=status,
+        summary=", ".join(notes),
+        details=details,
+        remediations=rems,
+    )
+
+
+def _check_dependencies(env: DoctorEnv) -> CheckResult:
+    missing_core: list[str] = []
+    present_core: list[str] = []
+    for mod, pkg in _CORE_PYTHON_DEPS:
+        if env.find_spec(mod) is None:
+            missing_core.append(pkg)
+        else:
+            present_core.append(pkg)
+
+    missing_optional: list[str] = []
+    for mod, pkg in _OPTIONAL_TUI_DEPS:
+        if env.find_spec(mod) is None:
+            missing_optional.append(pkg)
+
+    proxy_set = any(
+        bool((env.environ.get(var) or "").strip())
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+    )
+    no_proxy_tokens = {
+        tok.strip().lower().strip("[]")
+        for var in ("NO_PROXY", "no_proxy")
+        for tok in (env.environ.get(var) or "").split(",")
+        if tok.strip()
+    }
+    proxy_warning = proxy_set and ("127.0.0.1" not in no_proxy_tokens)
+
+    rems: list[str] = []
+    status = "ok"
+    parts: list[str] = []
+    if missing_core:
+        status = "warn"
+        parts.append(f"missing core Python packages: {', '.join(missing_core)}")
+        rems.append(f"Install missing Python packages: `python3 -m pip install {' '.join(missing_core)}`.")
+    else:
+        parts.append(f"all {len(present_core)} core Python packages installed")
+
+    if missing_optional:
+        parts.append(f"optional TUI not installed ({', '.join(missing_optional)})")
+
+    if proxy_warning:
+        status = "warn"
+        parts.append("HTTP_PROXY/HTTPS_PROXY is set without 127.0.0.1 in NO_PROXY")
+        rems.append('Bypass proxy for local requests: `export NO_PROXY="127.0.0.1,localhost,::1${NO_PROXY:+,$NO_PROXY}"`.')
+
+    return CheckResult(
+        name="dependencies",
+        status=status,
+        summary="; ".join(parts),
+        details={
+            "present_core": present_core,
+            "missing_core": missing_core,
+            "missing_optional": missing_optional,
+            "proxy_warning": proxy_warning,
+        },
+        remediations=rems,
+    )
+
+
+def _check_server(
+    env: DoctorEnv,
+    *,
+    url: str | None = None,
+    port: int | None = None,
+    api_key: str | None = None,
+    require_server: bool = False,
+    timeout: float = _DEFAULT_SERVER_TIMEOUT,
+) -> CheckResult:
+    explicit_target = bool(require_server or url is not None or port is not None)
+    root_url = url or (f"http://127.0.0.1:{port}" if port else "default URL")
+    try:
+        root_url, resolved_key = resolve_server_target(url, port, api_key, env=env.environ)
+        caps = env.probe_fn(root_url, api_key=resolved_key, timeout=timeout)
+    except ProbeError as exc:
+        if exc.kind == "unreachable" and not explicit_target:
+            return CheckResult(
+                name="server",
+                status="info",
+                summary=f"No PolyStrata server running at {url or (f'http://127.0.0.1:{port}' if port else 'default URL')} (optional)",
+                details={"reachable": False, "kind": exc.kind},
+            )
+        if exc.kind == "not_polystrata" and not explicit_target:
+            return CheckResult(
+                name="server",
+                status="warn",
+                summary=f"Another service is occupying the default port at {root_url} (not PolyStrata)",
+                details={"reachable": False, "kind": exc.kind, "root_url": root_url},
+                remediations=[
+                    "The default port is in use by another application; start PolyStrata with `--port <PORT>` and pass `--port`/`--url` to clients."
+                ],
+            )
+        rem = (
+            "Provide `--api-key` or set `POLYSTRATA_API_KEY` / `STRATA_API_KEY`."
+            if exc.kind == "auth_failed"
+            else "Start the PolyStrata server or check `--url` / `--port`."
+        )
+        return CheckResult(
+            name="server",
+            status="fail",
+            summary=exc.message,
+            details={"reachable": False, "kind": exc.kind},
+            remediations=[rem],
+        )
+
+    ctx_txt = f"context={caps.max_context}" if caps.max_context else "context=unreported"
+    flags = []
+    if caps.vision:
+        flags.append("vision")
+    if caps.reasoning:
+        flags.append("reasoning")
+    cap_txt = f" [{', '.join(flags)}]" if flags else ""
+    return CheckResult(
+        name="server",
+        status="ok",
+        summary=f"Running at {caps.root_url}: model={caps.model_id}, {ctx_txt}{cap_txt}",
+        details={
+            "reachable": True,
+            "root_url": caps.root_url,
+            "model_id": caps.model_id,
+            "max_context": caps.max_context,
+            "context_reported": caps.context_reported,
+            "vision": caps.vision,
+            "reasoning": caps.reasoning,
+            "reasoning_efforts": list(caps.reasoning_efforts),
+            "loaded": caps.loaded,
+        },
+    )
+
+
+def run_doctor(
+    *,
+    url: str | None = None,
+    port: int | None = None,
+    api_key: str | None = None,
+    require_server: bool = False,
+    timeout: float = _DEFAULT_SERVER_TIMEOUT,
+    env: DoctorEnv | None = None,
+) -> DoctorReport:
+    """Run all 6 PolyStrata environment checks and return a structured DoctorReport."""
+    ctx = env or DoctorEnv()
+    sys_check, plat = _check_system(ctx)
+    os_lower = plat["system"].lower()
+    arch_lower = plat["machine"].lower()
+    search_roots = _default_search_roots(os_lower, ctx)
+
+    cpu_check, total_ram_gib = _check_cpu_memory(os_lower, ctx)
+    bin_check = _check_binaries(os_lower, ctx, search_roots)
+    raw_eng = bin_check.details.get("engine_binary")
+    engine_dir = Path(raw_eng).parent if isinstance(raw_eng, str) and raw_eng else None
+    gpu_check = _check_gpu(os_lower, arch_lower, total_ram_gib, ctx, search_roots, engine_dir=engine_dir)
+    dep_check = _check_dependencies(ctx)
+    srv_check = _check_server(
+        ctx,
+        url=url,
+        port=port,
+        api_key=api_key,
+        require_server=require_server,
+        timeout=timeout,
+    )
+
+    checks = [sys_check, cpu_check, gpu_check, bin_check, dep_check, srv_check]
+    counts = {"ok": 0, "warn": 0, "fail": 0, "info": 0, "total": len(checks)}
+    remediations: list[str] = []
+    seen_rems: set[str] = set()
+    for chk in checks:
+        counts[chk.status] = counts.get(chk.status, 0) + 1
+        for rem in chk.remediations:
+            if rem not in seen_rems:
+                seen_rems.add(rem)
+                remediations.append(rem)
+
+    return DoctorReport(
+        schema_version=1,
+        ok=(counts["fail"] == 0),
+        platform=plat,
+        summary=counts,
+        checks=checks,
+        remediations=remediations,
+    )
+
+
+def format_doctor_text(report: DoctorReport) -> str:
+    """Render a DoctorReport as a concise human-readable terminal summary."""
+    lines = [
+        f"PolyStrata Doctor — {report.platform['system']} {report.platform['release']} "
+        f"({report.platform['machine']}), Python {report.platform['python']}",
+        "",
+    ]
+    for chk in report.checks:
+        badge = _STATUS_BADGE.get(chk.status, chk.status.upper())
+        lines.append(f"[{badge:>4s}] {chk.name:<13s} {chk.summary}")
+    lines.append("")
+    s = report.summary
+    lines.append(f"Summary: {s['ok']} ok, {s['warn']} warn, {s['fail']} fail, {s['info']} info")
+    if report.remediations:
+        lines.append("")
+        lines.append("Suggested fixes:")
+        for rem in report.remediations:
+            lines.append(f"  - {rem}")
+    return "\n".join(lines) + "\n"
+
+
+def run_doctor_cli(
+    argv: Sequence[str],
+    *,
+    env: DoctorEnv | None = None,
+    stdout: Any = None,
+    stderr: Any = None,
+) -> int:
+    """CLI entrypoint for `polystrata doctor`."""
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+
+    ap = argparse.ArgumentParser(
+        prog="polystrata doctor",
+        description="Inspect system hardware, runtime libraries, Python dependencies, and local PolyStrata server.",
+    )
+    ap.add_argument("--url", help="PolyStrata server URL to probe")
+    ap.add_argument("--port", type=int, help="Local PolyStrata server port to probe")
+    ap.add_argument("--api-key", help="Bearer token for the PolyStrata server")
+    ap.add_argument("--require-server", action="store_true", help="Fail if the PolyStrata server is unreachable")
+    ap.add_argument("--timeout", type=float, default=_DEFAULT_SERVER_TIMEOUT, help="Server probe timeout in seconds")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+    try:
+        ns = ap.parse_args(list(argv))
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+    if ns.url and ns.port is not None:
+        err_stream.write("polystrata doctor: cannot pass both --url and --port.\n")
+        return 2
+
+    report = run_doctor(
+        url=ns.url,
+        port=ns.port,
+        api_key=ns.api_key,
+        require_server=ns.require_server,
+        timeout=ns.timeout,
+        env=env,
+    )
+    if ns.as_json:
+        out_stream.write(json.dumps(report.to_dict(), indent=2) + "\n")
+    else:
+        out_stream.write(format_doctor_text(report))
+    return 0 if report.ok else 1

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""PolyStrata from a terminal: which models are installed, a chat with one of them, and a benchmark.
+"""PolyStrata from a terminal: launch Coding Agents, run doctor/update, chat, and benchmark.
 
+    python polystrata.py claude [--port 8080] [-- <claude args...>]
+    python polystrata.py codex [--port 8080] [-- <codex args...>]
+    python polystrata.py opencode [--port 8080] [-- <opencode args...>]
+    python polystrata.py doctor [--json]
+    python polystrata.py update [--check]
+    python polystrata.py --version
     python polystrata.py --list-models
     python polystrata.py --model <name>                chat with it; /model in the chat changes it
     python polystrata.py benchmark --model <name>      speeds, memory and cache figures, as a table and as JSON
@@ -11,19 +17,25 @@ one, a server is started here and stopped when the chat or the benchmark ends.
 """
 from __future__ import annotations
 
+import sys
+
+if sys.platform == "win32":
+    sys.modules["_wmi"] = None
+
 import argparse
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent               # terminal/: the run configs, serve/ and tools/
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))            # chat.py
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))          # chat.py
 import chat as terminal  # noqa: E402
 from serve import models as registry  # noqa: E402
 from serve import winjob  # noqa: E402
@@ -213,27 +225,89 @@ def benchmark(a) -> int:
     return 0
 
 
-def main() -> int:
+def _has_flag_before_sep(args: list[str], flag: str) -> bool:
+    for tok in args:
+        if tok == "--":
+            return False
+        if tok == flag:
+            return True
+    return False
+
+
+def _has_any_flag_before_sep(args: list[str], flags: tuple[str, ...]) -> bool:
+    for tok in args:
+        if tok == "--":
+            return False
+        if tok in flags:
+            return True
+    return False
+
+
+def _notify_update_safe(command: str, *, as_json: bool = False) -> None:
+    try:
+        from polystrata_cli import maybe_notify_update
+
+        maybe_notify_update(command=command, as_json=as_json)
+    except Exception:
+        pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    from polystrata_cli import (
+        agent_command_names,
+        product_version,
+        run_agent_cli,
+        run_doctor_cli,
+        run_update_cli,
+    )
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args:
+        first = args[0]
+        if first in ("--version", "-V"):
+            print(f"PolyStrata {product_version()}")
+            return 0
+        if first.lower() in set(agent_command_names()):
+            sub_args = args[1:]
+            if not _has_any_flag_before_sep(sub_args, ("-h", "--help")):
+                dry_json = _has_flag_before_sep(sub_args, "--dry-run") and _has_flag_before_sep(sub_args, "--json")
+                _notify_update_safe(first.lower(), as_json=dry_json)
+            return run_agent_cli(first, sub_args)
+        if first == "doctor":
+            sub_args = args[1:]
+            if not _has_any_flag_before_sep(sub_args, ("-h", "--help")):
+                _notify_update_safe("doctor", as_json=_has_flag_before_sep(sub_args, "--json"))
+            return run_doctor_cli(sub_args)
+        if first == "update":
+            return run_update_cli(args[1:], entry_path=Path(__file__))
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", choices=["chat", "benchmark"], default="chat")
+    ap.add_argument("--version", "-V", action="store_true", help="print the PolyStrata version and exit")
     ap.add_argument("--list-models", action="store_true", help="the installed models, and which is in memory")
     ap.add_argument("--model", help="a model's name, as --list-models shows it (a part of it is enough when only "
                                     "one name has it)")
     ap.add_argument("--port", type=int, help="the server's port (default: the model's own, from its config)")
-    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""))
+    ap.add_argument("--api-key", default=os.environ.get("POLYSTRATA_API_KEY") or os.environ.get("STRATA_API_KEY", ""))
     ap.add_argument("--think", default="medium", choices=["none", "low", "medium", "high"])
     ap.add_argument("--max-tokens", type=int, help="a reply's length (chat: 4096, benchmark: 256)")
     ap.add_argument("--prompt-tokens", type=lambda s: [int(x) for x in s.split(",")], default=[2000, 8000],
                     help="benchmark: the long prompts' sizes in tokens, roughly (default 2000,8000)")
     ap.add_argument("--json", help="benchmark: also write the figures to this file")
-    a = ap.parse_args()
+    a = ap.parse_args(args)
+    if a.version:
+        print(f"PolyStrata {product_version()}")
+        return 0
     if a.list_models:
+        _notify_update_safe("list-models")
         return list_models(a.port, a.api_key)
     if not a.model:
         ap.error("give --model <name> (see --list-models)")
     if a.command == "benchmark":
         a.max_tokens = a.max_tokens or 256
+        _notify_update_safe("benchmark", as_json=bool(a.json))
         return benchmark(a)
+    _notify_update_safe("chat")
     entry = entry_of(a.model)
     srv = Server(entry, port_of(entry, a.port), a.api_key)
     try:
