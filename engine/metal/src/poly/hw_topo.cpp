@@ -539,6 +539,9 @@ void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) 
         d.batch_prefill_chunk_burst = 4096;
         d.radix_checkpoints_min = 8;
     }
+    d.dense_a10_b64 = true;
+    d.dense_a10_widem = true;
+    d.serve_warmup_spec = true;
     d.gr_a10_b32_devlo = true;
     d.grow_fast_load = true;
     d.bco_no_split_mark = true;

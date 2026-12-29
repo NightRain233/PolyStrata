@@ -1663,6 +1663,12 @@ void Engine::warmup_serve_graphs() {
                     e.pool_drain();
                 } catch (...) {}
             }
+            try {
+                e.clear_fused_draft();
+            } catch (...) {}
+            e.fuse_draft_ = false;
+            e.win_ = 0;
+            e.block_n_ = 0;
             e.picks_ = false;
             e.picks_has_logits_ = false;
             e.eval_picks_ = false;
@@ -1698,6 +1704,35 @@ void Engine::warmup_serve_graphs() {
             eval_picks();
             eval(&tok0, 1, /*want_logits=*/true);
             reset();
+        }
+        if (metal_detail::metal_tier_defaults_now().serve_warmup_spec &&
+            all_cached() && opt_.window >= 4 && opt_.max_context >= 16) {
+            const int32_t wtoks[8] = {tok0, tok0, tok0, tok0, tok0, tok0, tok0, tok0};
+            eval(&tok0, 1, /*want_logits=*/true);
+            if (drafts()) {
+                try {
+                    float dummy_prob = 0.0f;
+                    (void) draft(tok0, 0, &dummy_prob);
+                } catch (...) {}
+            }
+            window(wtoks, 4);
+            keep(1);
+            if (d_picks_) {
+                eval_picks();
+                window(wtoks, 4);
+                keep(1);
+            }
+            if (opt_.window >= 8) {
+                window(wtoks, 8);
+                keep(1);
+                if (d_picks_) {
+                    eval_picks();
+                    window(wtoks, 8);
+                    keep(1);
+                }
+            }
+            reset();
+            clear_fused_draft();
         }
         sync_st("serve warmup");
         pool_drain();

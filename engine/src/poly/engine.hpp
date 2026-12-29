@@ -751,7 +751,8 @@ public:
     /// prefill batch and produce next-token FP32 logits directly without splitting out a separate `eval(1, true)`.
     virtual bool can_read_with_logits() const noexcept {
 #if defined(STRATA_GPU_METAL)
-        return !next_ && !split_ && all_cached() && !(opt_.moe_agg && supports_moe_agg());
+        return !next_ && !split_ && all_cached() &&
+               (!opt_.moe_agg || !supports_moe_agg() || metal_moe_mpp_prefill_covers_layers());
 #elif !defined(STRATA_GPU_SYCL)
         return !next_ && !split_ && all_cached() &&
                !cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg(), all_cached());
@@ -3171,6 +3172,8 @@ protected:
     int metal_short_read_no_stage_max() const noexcept;
     bool metal_scratch_sized_regrow_enabled() const noexcept;
     int metal_scratch_target_rows(int need_rows) const noexcept;
+    bool metal_moe_mpp_prefill_covers_layers(bool any_planar_moe_n16, bool require_a10_only) const noexcept;
+    bool metal_moe_mpp_prefill_covers_layers() const noexcept;
     virtual void* metal_alloc_scratch(size_t bytes) { return dmalloc(bytes, "scratch"); }
     void refresh_metal_logits_host() noexcept;
     void metal_proactive_prompt_headroom(size_t need_bytes);

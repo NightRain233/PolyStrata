@@ -2202,6 +2202,57 @@ int Engine::metal_scratch_target_rows(int need_rows) const noexcept {
     return metal_sized_row_bucket(need_rows, rows_);
 }
 
+bool Engine::metal_moe_mpp_prefill_covers_layers(bool any_planar_moe_n16, bool require_a10_only) const noexcept {
+    if (!all_cached() || !d_slots_ || opt_.dump || gelu_ || situ_beta_ > 0.f) return false;
+    const bool a10_enabled = metal_moe_mpp_a10_enabled();
+    if (!(a10_enabled || (!require_a10_only && metal_detail::moe_mpp_enabled()))) return false;
+    const int lo = std::max(0, lo_);
+    const int hi = std::min(hi_, (int) layers_.size());
+    bool moe_mpp_prefill = false;
+    for (int il = lo; il < hi; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.moe || !L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty())
+            continue;
+        if (a10_enabled &&
+            metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
+                                        L.planar_q6_n8, L.planar_moe_n16)) {
+            return true;
+        }
+        if (require_a10_only) continue;
+        if (L.planar_q6_n8 || L.planar_moe_n16) continue;
+        if (!any_planar_moe_n16 && !(half_sum_guard_ && Mmq::half_sums((int) L.d_type)) &&
+            metal_detail::metal_moe_i8_can_run((int) L.gu_type, (int) L.d_type, 2LL * n_ff_exp_,
+                                               n_embd_, n_ff_exp_, L.mixed())) {
+            return false;
+        }
+        if (metal_moe_mpp_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_)) {
+            moe_mpp_prefill = true;
+            if (!metal_detail::metal_moe_i8_active()) return true;
+        }
+    }
+    return moe_mpp_prefill;
+}
+
+bool Engine::metal_moe_mpp_prefill_covers_layers() const noexcept {
+    if (!all_cached()) return false;
+    bool any_planar_moe_n16 = false;
+    const int lo = std::max(0, lo_);
+    const int hi = std::min(hi_, (int) layers_.size());
+    for (int il = lo; il < hi; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.moe && L.planar_moe_n16) {
+            any_planar_moe_n16 = true;
+            break;
+        }
+    }
+    const bool want_agg_long_possible =
+        !any_planar_moe_n16 &&
+        prefer_metal_agg_over_mpp(8192, metal_host_total_bytes(),
+                                  metal_detail::is_apple10_gen17(metal_detail::hw_topo()),
+                                  metal_detail::moe_mpp_explicit(), metal_detail::metal_autotune_enabled());
+    return metal_moe_mpp_prefill_covers_layers(any_planar_moe_n16, /*require_a10_only=*/want_agg_long_possible);
+}
+
 Engine::MetalMoeMmqLayout Engine::compute_metal_moe_mmq_layout(int cap_rows, int n_used, int64_t n_embd,
                                                                int64_t n_ff_exp, int64_t q_max, bool custom_moe,
                                                                bool mixed_tiles, bool defer_mqx) noexcept {
@@ -30486,13 +30537,17 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // When a trailing mark (such as a 5-token chat `turn_at` header) sits inside the final `max_rows()` chunk and
     // the architecture supports in-pass recurrent-state snapshots, merge both pieces into a single call!
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const bool suppress_in_pass_for_cuda_agg =
+    const bool suppress_in_pass_for_agg =
         cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) && supports_moe_agg() &&
         !want_last_logits && n > rows_;
+#elif defined(STRATA_GPU_METAL)
+    const bool suppress_in_pass_for_agg =
+        opt_.moe_agg && supports_moe_agg() && !want_last_logits && n > rows_ &&
+        !metal_moe_mpp_prefill_covers_layers();
 #else
-    constexpr bool suppress_in_pass_for_cuda_agg = false;
+    constexpr bool suppress_in_pass_for_agg = false;
 #endif
-    const bool allow_in_pass_merge = (n_co == 0 && !next_ && all_cached() && !suppress_in_pass_for_cuda_agg);
+    const bool allow_in_pass_merge = (n_co == 0 && !next_ && all_cached() && !suppress_in_pass_for_agg);
 #if defined(STRATA_GPU_METAL)
     const int call_max_rows =
         short_no_stage_read ? std::min(rows_, direct_cap)
@@ -30592,18 +30647,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         std::none_of(calls_.begin(), calls_.end(), [](const Call& c) { return c.in_pass_mark >= 0; });
 #if defined(STRATA_GPU_METAL)
     // Prefer GPU routing when every expert is resident, unless long-prompt aggregation or INT8 aggregation applies.
-    bool moe_mpp_prefill = false;
-    const bool a10_enabled = metal_moe_mpp_a10_enabled();
-    const bool can_check_mpp =
-        opt_.moe_agg && n_calls >= 2 && all_cached() && d_slots_ && !opt_.dump && !gelu_ && situ_beta_ <= 0.f;
     const bool want_agg_long =
         prefer_metal_agg_over_mpp(all, metal_host_total_bytes(),
                                   metal_detail::is_apple10_gen17(metal_detail::hw_topo()),
                                   metal_detail::moe_mpp_explicit(), metal_detail::metal_autotune_enabled());
-    bool any_a10_moe = false;
     bool any_planar_moe_n16 = false;
     if (all_cached()) {
-        for (int il = lo_; il < hi_; ++il) {
+        const int lo = std::max(0, lo_);
+        const int hi = std::min(hi_, (int) layers_.size());
+        for (int il = lo; il < hi; ++il) {
             const Layer& L = layers_[(size_t) il];
             if (L.moe && L.planar_moe_n16) {
                 any_planar_moe_n16 = true;
@@ -30611,45 +30663,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
     }
-    if (want_agg_long && a10_enabled && can_check_mpp) {
-        for (int il = lo_; il < hi_; ++il) {
-            const Layer& L = layers_[(size_t) il];
-            if (!L.moe) continue;
-            const bool layer_a10 =
-                L.mmq && !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
-                metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
-                                            L.planar_q6_n8, L.planar_moe_n16);
-            if (layer_a10) {
-                any_a10_moe = true;
-                break;
-            }
-        }
-    }
+    const bool check_mpp = opt_.moe_agg && n_calls >= 2;
+    const bool any_a10_moe =
+        want_agg_long && check_mpp &&
+        metal_moe_mpp_prefill_covers_layers(any_planar_moe_n16, /*require_a10_only=*/true);
     const bool prefer_agg_long =
         prefer_metal_agg_over_mpp_layers(want_agg_long, any_a10_moe, any_planar_moe_n16);
-    if (can_check_mpp && !prefer_agg_long && (metal_detail::moe_mpp_enabled() || a10_enabled)) {
-        for (int il = lo_; il < hi_; ++il) {
-            const Layer& L = layers_[(size_t) il];
-            if (!L.moe || !L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty())
-                continue;
-            if (metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
-                                            L.planar_q6_n8, L.planar_moe_n16)) {
-                moe_mpp_prefill = true;
-                break;
-            }
-            if (L.planar_q6_n8 || L.planar_moe_n16) continue;
-            if (!any_planar_moe_n16 && !(half_sum_guard_ && Mmq::half_sums((int) L.d_type)) &&
-                metal_detail::metal_moe_i8_can_run((int) L.gu_type, (int) L.d_type, 2LL * n_ff_exp_,
-                                                   n_embd_, n_ff_exp_, L.mixed())) {
-                moe_mpp_prefill = false;
-                break;
-            }
-            if (metal_moe_mpp_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_)) {
-                moe_mpp_prefill = true;
-                if (!metal_detail::metal_moe_i8_active()) break;
-            }
-        }
-    }
+    const bool moe_mpp_prefill =
+        check_mpp && !prefer_agg_long &&
+        metal_moe_mpp_prefill_covers_layers(any_planar_moe_n16, /*require_a10_only=*/false);
     const bool mq_avail = mq_ != nullptr || metal_moe_mmq_deferred_.load(std::memory_order_acquire);
     const bool allow_agg_all_cached =
         all_cached() && opt_.moe_agg && !moe_mpp_prefill && supports_moe_agg() && reads_by_layer() && !groups &&

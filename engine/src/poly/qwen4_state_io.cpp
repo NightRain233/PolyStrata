@@ -20,6 +20,7 @@
 #include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
+#include "../../metal/src/poly/gdn_mpp_v2.hpp"
 #endif
 
 #include <algorithm>
@@ -850,6 +851,25 @@ bool Qwen4::supports_in_pass_mark(int call_rows, int mark_row) const noexcept {
             return false;
         }
     }
+    return true;
+#elif defined(STRATA_GPU_METAL)
+    static const bool in_pass_on = [] {
+        const char* v = std::getenv("STRATA_POLY_IN_PASS_MARK");
+        return !(v && v[0] == '0');
+    }();
+    if (!in_pass_on) return false;
+    const int rem = call_rows - mark_row;
+    if (loop_on() || recording_ || snap_bits_ || gdn_state_bf16_ || opt_.dump || !images_.empty() ||
+        prompt_lent_ || work_lent_ || !opt_.metal_optimize || !poly::metal_prefill_a10_gdn_enabled() ||
+        !poly::metal_gdn_mpp_v2_ready() || !metal_gdn_strided_enabled()) {
+        return false;
+    }
+    if (mark_row < 16 || rem < 1 || rem > 24 || call_rows > rows_ || call_rows > buf_rows_ || call_rows < 17) {
+        return false;
+    }
+    if (has_ple_ && (ple_ngram_ + rem > kPleRing)) return false;
+    if (s_dim_ != 128 || k_heads_ <= 0 || v_heads_ <= 0 || (v_heads_ % k_heads_) != 0) return false;
+    if (qkv_ == nullptr || gated_ == nullptr) return false;
     return true;
 #else
     (void) call_rows;

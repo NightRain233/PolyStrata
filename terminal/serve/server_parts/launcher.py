@@ -553,6 +553,8 @@ def apply_vision_defaults(cfg: dict) -> dict:
     """cfg with the on-demand reader switched on (vision.elastic) where vision_on_demand_by_default says so; the same dict.
     macOS <= 24 GiB: turns on vision.elastic, vision.elastic_release_after_encode and vision.fast_warmup (unless already
     set) without injecting --vram-reserve-mib or vram_elastic (strata-poly on Metal already supports VRAM natively).
+    macOS >= 64 GiB (non-elastic Metal strata-vision): turns on vision.fast_warmup (unless already set) without
+    changing vision.elastic or vision.elastic_release_after_encode.
     NVIDIA (owner 11-11, "picture reader loaded on demand with no memory reserve": Ok): no room is held back for the reader before the first
     picture.  The expert cache is started in segments ("vram_elastic": the engine's --vram-elastic) and makes the reader's room when a picture
     arrives, then takes it back after vision.elastic_idle_s; the reserve setup wrote (700 MiB, or none) stays as it is.  Measured on an RTX A6000
@@ -562,6 +564,20 @@ def apply_vision_defaults(cfg: dict) -> dict:
     (any other number) is kept."""
     on_demand, is_win8g_poly = _srv()._vision_on_demand_decision(cfg)
     if not on_demand:
+        vis = cfg.get("vision")
+        if (
+            _srv().sys.platform == "darwin"
+            and isinstance(vis, dict)
+            and vis.get("gpu") is True
+            and vis.get("cuda_device") is None
+            and vis.get("elastic") is not True
+            and "fast_warmup" not in vis
+            and cfg.get("backend") in (None, "metal")
+            and re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower() == _srv().vision_reader.CPU_READER
+        ):
+            ram = _srv()._darwin_total_ram_bytes()
+            if ram is not None and ram >= 64 * (1 << 30):
+                cfg["vision"] = {**vis, "fast_warmup": True}
         return cfg
     if _srv().sys.platform == "darwin":
         vis = {**cfg["vision"], "elastic": True}

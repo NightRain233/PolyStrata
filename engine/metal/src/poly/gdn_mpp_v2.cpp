@@ -767,6 +767,10 @@ bool metal_prefill_a10_gdn_enabled() noexcept {
     return (ov >= 0) ? (ov != 0) : prefill_a10_gdn_env();
 }
 
+bool metal_gdn_mpp_v2_ready() noexcept {
+    return metal_prefill_a10_gdn_enabled() && gdn_mpp_v2_ready();
+}
+
 void metal_gdn_mpp_v2_fp16_out_set_override(int mode) noexcept {
     g_override_fp16_out.store(mode, std::memory_order_release);
 }
