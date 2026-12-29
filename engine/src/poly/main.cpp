@@ -257,10 +257,14 @@ bool bco_multi_wave_enabled() {
     return strata::poly::resolve_bco_multi_wave_env(
         raw,
         strata::poly::metal_detail::metal_tier_defaults_now().bco_multi_wave);
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_BCO_MULTI_WAVE");
+    return strata::poly::resolve_bco_multi_wave_env(
+        raw, strata::poly::cuda_detail::active_cuda_tier_defaults().bco_multi_wave);
 #else
-    static const bool on = strata::poly::parse_bco_multi_wave_env(
+    return strata::poly::parse_bco_multi_wave_env(
         strata::poly::env::env_str("STRATA_POLY_BCO_MULTI_WAVE"));
-    return on;
 #endif
 }
 
@@ -1596,7 +1600,7 @@ struct Session {
                                         !pictures_any && co_read.empty() && !bco_split_active;
         const bool bco_multi_wave_gen =
             was_bco_mw_armed && bco_multi_wave_enabled() && !bco_split_active &&
-            !bco_cold_prefix_split_enabled() && !engine.basinkv_paged() && !pictures_any &&
+            !engine.basinkv_paged() && !pictures_any &&
             !prefill_only && !ephemeral && !co_read.empty();
         if (was_bco_mw_armed && !bco_multi_wave_gen && !co_read.empty()) {
             // Defensive fail-closed: multi-wave followers may exceed engine.max_read(), so never fall back to
@@ -4597,6 +4601,21 @@ int serve(Session& ss) {
         bco_multi_wave_enabled() && engine.max_read() > 0) {
         const int64_t mw_rows = strata::poly::bco_multi_wave_max_total_rows(
             engine.max_read(), strata::poly::bco_multi_wave_effective_waves(engine.max_read()));
+        if (mw_rows > 0) {
+            std::printf(" bco_multi_wave_auto=1 bco_max_rows=%lld", (long long) mw_rows);
+        }
+    }
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    {
+        strata::poly::BcoMultiWaveAutoInfoGate mw_info{};
+        mw_info.batch_slots = slots.size();
+        mw_info.co_reads = engine.co_reads();
+        mw_info.basinkv_paged = engine.basinkv_paged();
+        mw_info.tier_bco_multi_wave = strata::poly::cuda_detail::active_cuda_tier_defaults().bco_multi_wave;
+        mw_info.bco_multi_wave_on = bco_multi_wave_enabled();
+        mw_info.max_read = engine.max_read();
+        const int64_t mw_rows = strata::poly::bco_multi_wave_auto_info_max_rows(mw_info);
         if (mw_rows > 0) {
             std::printf(" bco_multi_wave_auto=1 bco_max_rows=%lld", (long long) mw_rows);
         }
@@ -9428,6 +9447,7 @@ int serve(Session& ss) {
         bool fused_admit_failed = false;
         std::vector<std::vector<float>> fused_co_logits;
         const auto release_unused_bco = [&]() {
+            ss.bco_split_at = 0;
             ss.bco_multi_wave_armed = false;
             ss.bco_piece_extra_toks = 0;
             ss.bco_logits_pool.recycle_all(fused_co_logits);
@@ -9529,6 +9549,7 @@ int serve(Session& ss) {
                 // re-prefilling already-cached prefix tokens from scratch.
                 ss.co_read.clear();
                 ss.co_done = false;
+                ss.bco_split_at = 0;
                 ss.bco_multi_wave_armed = false;
                 ss.bco_piece_extra_toks = 0;
                 co_used.clear();
@@ -9568,7 +9589,7 @@ int serve(Session& ss) {
                             mw_p.env_enabled = bco_multi_wave_enabled();
                             mw_p.bco_fold_active = false;
                             mw_p.is_split_stage = is_split_stage;
-                            mw_p.cold_prefix_split = bco_cold_prefix_split_enabled();
+                            mw_p.cold_prefix_split = (ss.bco_split_at > 0);
                             mw_p.basinkv_paged = engine.basinkv_paged();
                             mw_p.has_pictures = !pictures.at.empty();
                             mw_p.prefill_only = req_prefill_only;
@@ -10197,6 +10218,7 @@ int serve(Session& ss) {
                     on_bco_split ? &on_bco_split : nullptr);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
+                ss.bco_split_at = 0;
                 ss.bco_multi_wave_armed = false;
                 ss.bco_piece_extra_toks = 0;
                 if (!co_ok) release_unused_bco();
