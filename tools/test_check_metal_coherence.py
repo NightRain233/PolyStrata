@@ -611,6 +611,61 @@ entry:
             self.assertEqual(rc_dir, 2, out_dir)
             self.assertIn("invalid --disassembler", out_dir)
 
+    def test_p1_const_struct_dynamic_gep_no_field0_collision_and_same_slot_strip(self) -> None:
+        # (a) Field-0 coherent + Field-1 dynamic-index GEP non-coherent -> MUST PASS (0 false positives).
+        ir_no_collision = """\
+%struct.DynArgs = type { ptr addrspace(1), [8 x ptr addrspace(1)], ptr addrspace(1) }
+define void @k_dyn_no_collision(ptr addrspace(2) %a, i64 %slot) {
+entry:
+  %f0_p = load ptr addrspace(1), ptr addrspace(2) %a, align 8
+  tail call void @air.store.device_coherent.f32.p1f32(float 1.0, ptr addrspace(1) %f0_p)
+  %f0_v = tail call float @air.load.device_coherent.f32.p1f32(ptr addrspace(1) %f0_p)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %flag_gep = getelementptr inbounds %struct.DynArgs, ptr addrspace(2) %a, i64 0, i32 2
+  %flag_p = load ptr addrspace(1), ptr addrspace(2) %flag_gep, align 8
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag_p, i32 1, i32 0, i32 2, i1 true)
+  %f1_dyn = getelementptr inbounds %struct.DynArgs, ptr addrspace(2) %a, i64 0, i32 1, i64 %slot
+  %f1_bc = bitcast ptr addrspace(2) %f1_dyn to ptr addrspace(2)
+  %f1_p = load ptr addrspace(1), ptr addrspace(2) %f1_bc, align 8, !tbaa !4
+  %plain1 = load float, ptr addrspace(1) %f1_p, align 4
+  %f1_base = getelementptr inbounds %struct.DynArgs, ptr addrspace(2) %a, i64 0, i32 1
+  %f1_chained = getelementptr inbounds [8 x ptr addrspace(1)], ptr addrspace(2) %f1_base, i64 0, i64 %slot
+  %f1_cp = load ptr addrspace(1), ptr addrspace(2) %f1_chained, align 8
+  store float %plain1, ptr addrspace(1) %f1_cp, align 4
+  ret void
+}
+"""
+        reps_ok = cmc.analyze_llvm_ir(ir_no_collision, exemptions={}, strict=True)
+        self.assertEqual(len(reps_ok), 1)
+        self.assertEqual(reps_ok[0].hazards, [], reps_ok[0].hazards)
+
+        # (b) Same field-1 same dynamic slot %slot: coherent store via direct GEP + non-coherent load
+        #     via chained GEP MUST still trigger COHERENT_STRIP_CAST with preserved 1.dyn:...:%slot key.
+        ir_same_slot_strip = """\
+%struct.DynArgs = type { ptr addrspace(1), [8 x ptr addrspace(1)], ptr addrspace(1) }
+define void @k_dyn_same_slot_strip(ptr addrspace(2) %a, i64 %slot) {
+entry:
+  %f1_dyn = getelementptr inbounds %struct.DynArgs, ptr addrspace(2) %a, i64 0, i32 1, i64 %slot
+  %f1_p_coh = load ptr addrspace(1), ptr addrspace(2) %f1_dyn, align 8
+  tail call void @air.store.device_coherent.f32.p1f32(float 2.0, ptr addrspace(1) %f1_p_coh)
+  tail call void @air.atomic.fence(i32 1, i32 5, i32 2)
+  %flag_gep = getelementptr inbounds %struct.DynArgs, ptr addrspace(2) %a, i64 0, i32 2
+  %flag_p = load ptr addrspace(1), ptr addrspace(2) %flag_gep, align 8
+  %old = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %flag_p, i32 1, i32 0, i32 2, i1 true)
+  %f1_base = getelementptr inbounds %struct.DynArgs, ptr addrspace(2) %a, i64 0, i32 1
+  %f1_chained = getelementptr inbounds [8 x ptr addrspace(1)], ptr addrspace(2) %f1_base, i64 0, i64 %slot
+  %f1_p_plain = load ptr addrspace(1), ptr addrspace(2) %f1_chained, align 8
+  %bad = load float, ptr addrspace(1) %f1_p_plain, align 4
+  ret void
+}
+"""
+        reps_bad = cmc.analyze_llvm_ir(ir_same_slot_strip, exemptions={})
+        self.assertEqual(len(reps_bad), 1)
+        codes = {h["code"] for h in reps_bad[0].hazards}
+        self.assertIn("COHERENT_STRIP_CAST", codes, reps_bad[0].hazards)
+        strip_msgs = " ".join(reps_bad[0].coherent_strip_hazards)
+        self.assertIn("1.dyn:k_dyn_same_slot_strip:%slot", strip_msgs)
+
 
 if __name__ == "__main__":
     unittest.main()

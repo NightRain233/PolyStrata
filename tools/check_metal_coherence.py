@@ -442,20 +442,34 @@ def _resolve_roots(
     return roots
 
 
+def _parse_const_gep_index(idx_op: str, fn_name: str) -> int | str:
+    """Parse a single addrspace(2) GEP index into a constant int or function-scoped dynamic token."""
+    cleaned = re.sub(r"^inrange\s+", "", idx_op.strip())
+    mi = _CONST_INT_IDX_RE.match(cleaned)
+    if mi:
+        return int(mi.group(1))
+    ssa = _trailing_ssa_var(cleaned)
+    if ssa:
+        return f"dyn:{fn_name}:{ssa}"
+    tok = re.sub(r"\s+", "_", cleaned) or "unknown"
+    return f"dyn:{fn_name}:{tok}"
+
+
 def _make_const_field_keys(
     base_roots: set[str],
     elem_type: str,
-    idxs: list[int],
+    idxs: list[int | str],
 ) -> set[str]:
     """Format canonical constant-buffer field keys from base roots, GEP element type, and indices."""
     out: set[str] = set()
     is_byte_gep = elem_type.strip() == "i8"
+    all_zero = bool(idxs) and all(isinstance(v, int) and v == 0 for v in idxs)
     for r in base_roots:
-        if all(v == 0 for v in idxs):
+        if all_zero:
             out.add(f"arg_field:{r}:0")
         elif is_byte_gep and len(idxs) == 1:
             out.add(f"arg_field:{r}:byte_{idxs[0]}")
-        elif len(idxs) >= 2 and idxs[0] == 0:
+        elif len(idxs) >= 2 and isinstance(idxs[0], int) and idxs[0] == 0:
             suffix = ".".join(str(v) for v in idxs[1:])
             out.add(f"arg_field:{r}:{suffix}")
         else:
@@ -467,23 +481,27 @@ def _make_const_field_keys(
 def _extend_const_field_keys(
     prior_keys: set[str],
     elem_type: str,
-    idxs: list[int],
+    idxs: list[int | str],
 ) -> set[str]:
     """Extend already-derived constant-buffer field keys through a chained GEP."""
     out: set[str] = set()
     is_byte_gep = elem_type.strip() == "i8"
+    all_zero = bool(idxs) and all(isinstance(v, int) and v == 0 for v in idxs)
     for key in prior_keys:
-        if all(v == 0 for v in idxs):
+        if all_zero:
             out.add(key)
         elif is_byte_gep and len(idxs) == 1:
-            m = re.match(r"^(arg_field:.+:)(?:byte_(-?\d+)|0)$", key)
-            if m:
-                prev_off = int(m.group(2)) if m.group(2) is not None else 0
-                new_off = prev_off + idxs[0]
-                out.add(f"{m.group(1)}0" if new_off == 0 else f"{m.group(1)}byte_{new_off}")
+            if isinstance(idxs[0], int):
+                m = re.match(r"^(arg_field:.+:)(?:byte_(-?\d+)|0)$", key)
+                if m:
+                    prev_off = int(m.group(2)) if m.group(2) is not None else 0
+                    new_off = prev_off + idxs[0]
+                    out.add(f"{m.group(1)}0" if new_off == 0 else f"{m.group(1)}byte_{new_off}")
+                else:
+                    out.add(f"{key}+byte_{idxs[0]}")
             else:
                 out.add(f"{key}+byte_{idxs[0]}")
-        elif len(idxs) >= 2 and idxs[0] == 0:
+        elif len(idxs) >= 2 and isinstance(idxs[0], int) and idxs[0] == 0:
             suffix = ".".join(str(v) for v in idxs[1:])
             out.add(f"{key}.{suffix}")
         else:
@@ -550,16 +568,8 @@ def _analyze_function_pointer_coherence(
                 if src and aspace == "2":
                     const_parents.setdefault(dst, set()).add(src)
                     idx_ops = ops[2:]
-                    parsed_idxs: list[int] = []
-                    all_const = bool(idx_ops)
-                    for idx_op in idx_ops:
-                        mi = _CONST_INT_IDX_RE.match(idx_op.strip())
-                        if mi:
-                            parsed_idxs.append(int(mi.group(1)))
-                        else:
-                            all_const = False
-                            break
-                    if all_const:
+                    if idx_ops:
+                        parsed_idxs = [_parse_const_gep_index(idx_op, fn.name) for idx_op in idx_ops]
                         if src in gep_const_field:
                             gep_const_field.setdefault(dst, set()).update(
                                 _extend_const_field_keys(gep_const_field[src], elem_type, parsed_idxs)
@@ -569,6 +579,8 @@ def _analyze_function_pointer_coherence(
                             gep_const_field.setdefault(dst, set()).update(
                                 _make_const_field_keys(c_roots, elem_type, parsed_idxs)
                             )
+                    elif src in gep_const_field:
+                        gep_const_field.setdefault(dst, set()).update(gep_const_field[src])
                 elif src and aspace == "1":
                     dev_parents.setdefault(dst, set()).add(src)
                     if src in cast_stripped_vars:
