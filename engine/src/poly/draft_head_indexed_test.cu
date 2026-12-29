@@ -331,8 +331,8 @@ void run_fast_tc(int type, int width, int count, bool bench, cudaStream_t st) {
             throw std::runtime_error("fast_tc rel_l2 parity");
         }
 
-        // Exercise 2-byte-aligned (!aligned16) weight pointer staging fallback at m=4, 8, 16, 32
-        if (m == 4 || m == 8 || m == 16 || m == 32) {
+        // Exercise 2-byte-aligned (!aligned16) weight pointer on both fast_tc and direct scalar/Turing fallback
+        if (m == 1 || m == 4 || m == 8 || m == 16 || m == 32) {
             check(cudaMemsetAsync(graph_out.p, 0, n_out * sizeof(float), st));
             q4_draft_head_indexed_gemv_fast(w_shift.p + 2, type, map.p, x.p, xq.p, graph_out.p, width, count, m, st);
             check(cudaStreamSynchronize(st));
@@ -341,6 +341,15 @@ void run_fast_tc(int type, int width, int count, bool bench, cudaStream_t st) {
                 std::fprintf(stderr, "fast_tc +2B unaligned mismatch type=%d width=%d count=%d m=%d\n",
                              type, width, count, m);
                 throw std::runtime_error("fast_tc unaligned +2B parity");
+            }
+            check(cudaMemsetAsync(graph_out.p, 0, n_out * sizeof(float), st));
+            q4_draft_head_indexed_gemv(w_shift.p + 2, type, map.p, x.p, xq.p, graph_out.p, width, count, m, st);
+            check(cudaStreamSynchronize(st));
+            check(cudaMemcpy(c.data(), graph_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+            if (std::memcmp(a.data(), c.data(), n_out * sizeof(float)) != 0) {
+                std::fprintf(stderr, "indexed_gemv +2B unaligned mismatch type=%d width=%d count=%d m=%d\n",
+                             type, width, count, m);
+                throw std::runtime_error("indexed_gemv unaligned +2B parity");
             }
         }
 

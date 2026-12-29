@@ -504,6 +504,29 @@ bool bench_full_248k(bool quick) {
     const int warmup = quick ? 2 : 10;
     const int iters = quick ? 5 : 40;
 
+    double peak_gb_s = 0.0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    {
+        int dev = 0, mem_khz = 0, bus_bits = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev) == cudaSuccess &&
+            mem_khz > 0 && bus_bits > 0) {
+            peak_gb_s = 2.0 * (double) mem_khz * 1e3 * ((double) bus_bits / 8.0) / 1e9;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
+    const bool low_bw_gpu = (peak_gb_s > 0.0 && peak_gb_s < 500.0);
+    const float bw_cap_ms = low_bw_gpu ? static_cast<float>(0.95 * (1000.0 / peak_gb_s)) : 0.95f;
+    if (low_bw_gpu) {
+        std::printf("[BENCH]  GPU theoretical bandwidth: %.1f GB/s (<500 GB/s) -> gate: speedup>=2.00x (or <=%.3f ms)\n",
+                    peak_gb_s, bw_cap_ms);
+    } else if (peak_gb_s > 0.0) {
+        std::printf("[BENCH]  GPU theoretical bandwidth: %.1f GB/s (>=500 GB/s) -> gate: <=0.950 ms\n", peak_gb_s);
+    }
+
     std::printf("\n=== Full 248,320 x 2048 Draft Head Latency Benchmark (ncols=%d, iters=%d) ===\n", NCOLS, iters);
     const uint32_t types[] = {8u, 14u, 13u, 12u, 30u};  // Q8_0, Q6_K, Q5_K, Q4_K, BF16
 
@@ -609,16 +632,26 @@ bool bench_full_248k(bool quick) {
             mmvq_med = mtimes[(size_t) iters / 2];
         }
 
-        const bool ok = quick ? true : (screen_med <= 0.95f);
+        const float speedup = (mmvq_med > 0.0f && screen_med > 0.0f) ? (mmvq_med / screen_med) : 0.0f;
+        const bool ok = quick ? true
+                              : (!low_bw_gpu ? (screen_med <= 0.95f)
+                                             : (mmvq_med > 0.0f ? (speedup >= 2.0f) : (screen_med <= bw_cap_ms)));
         if (!ok) all_pass = false;
+        char fail_tag[48];
+        if (!low_bw_gpu) {
+            std::snprintf(fail_tag, sizeof(fail_tag), "FAIL (>0.950 ms)");
+        } else if (mmvq_med > 0.0f) {
+            std::snprintf(fail_tag, sizeof(fail_tag), "FAIL (<2.00x speedup)");
+        } else {
+            std::snprintf(fail_tag, sizeof(fail_tag), "FAIL (>%.3f ms)", bw_cap_ms);
+        }
         if (mmvq_med > 0.0f) {
             std::printf("[BENCH]  %-4s 248320x2048 ncols=%d: screen=%.3f ms vs full_mmvq=%.3f ms (%.2fx speedup) : %s\n",
-                        gguf_type_name(type), NCOLS, screen_med, mmvq_med, mmvq_med / screen_med,
-                        ok ? "PASS" : "FAIL (>0.95 ms)");
+                        gguf_type_name(type), NCOLS, screen_med, mmvq_med, speedup, ok ? "PASS" : fail_tag);
         } else {
             std::printf("[BENCH]  %-4s 248320x2048 ncols=%d: screen=%.3f ms (table=%.1f MiB) : %s\n",
                         gguf_type_name(type), NCOLS, screen_med,
-                        double(draft_head_screen_bytes(N_IN, N_VOCAB)) / 1048576.0, ok ? "PASS" : "FAIL (>0.95 ms)");
+                        double(draft_head_screen_bytes(N_IN, N_VOCAB)) / 1048576.0, ok ? "PASS" : fail_tag);
         }
         cudaFree(d_head);
     }
