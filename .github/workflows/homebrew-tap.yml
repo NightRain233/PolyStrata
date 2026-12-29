@@ -1,0 +1,235 @@
+name: Update Homebrew Tap
+
+# Updates Formula/polystrata.rb in https://github.com/simplexai-labs/homebrew-tap (branch: main)
+# when a stable release is published or when dispatched manually. On pull requests, dry runs,
+# prereleases targeting main, or whenever HOMEBREW_TAP_TOKEN is not configured, the workflow
+# validates the formula template and updater in dry-run mode and exits 0 cleanly.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish to Homebrew tap (for example v0.2.20)'
+        required: false
+        default: ''
+        type: string
+      tap_repo:
+        description: 'Target Homebrew tap repository (owner/name)'
+        required: false
+        default: 'simplexai-labs/homebrew-tap'
+        type: string
+      tap_branch:
+        description: 'Target branch in the Homebrew tap repository'
+        required: false
+        default: 'main'
+        type: string
+      dry_run:
+        description: 'Validate formula rendering without pushing to the tap repository'
+        required: false
+        default: true
+        type: boolean
+  pull_request:
+    paths:
+      - '.github/workflows/homebrew-tap.yml'
+      - 'tools/packaging/homebrew/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Validate Homebrew Formula template and updater
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Dry-run render Formula/polystrata.rb
+        run: |
+          set -eu
+          python3 tools/packaging/homebrew/update_formula.py \
+            --version 0.2.20 \
+            --sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            --dry-run > "$RUNNER_TEMP/polystrata.rb"
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c tools/packaging/homebrew/Formula/polystrata.rb
+            ruby -c "$RUNNER_TEMP/polystrata.rb"
+          else
+            echo "::notice::ruby is not installed on runner; skipped ruby -c syntax check."
+          fi
+      - name: Notice on pull_request
+        if: ${{ github.event_name == 'pull_request' }}
+        run: echo "::notice::Pull request validation complete; skipping Homebrew tap push."
+
+  publish:
+    name: Publish Formula update to Homebrew tap
+    needs: validate
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs, prerelease guard, and token availability
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG_EVENT: ${{ github.event.release.tag_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          INPUT_TAP: ${{ inputs.tap_repo }}
+          INPUT_TAP_BRANCH: ${{ inputs.tap_branch }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          set -eu
+          tag="${INPUT_TAG:-$RELEASE_TAG_EVENT}"
+          tap_repo="${INPUT_TAP:-simplexai-labs/homebrew-tap}"
+          tap_branch="${INPUT_TAP_BRANCH:-main}"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" = "true" ]; then
+            echo "::notice::dry_run is enabled; skipping Homebrew tap push."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$HAS_TAP_TOKEN" != "true" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap push."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$tag" ]; then
+            echo "::notice::No release tag provided; skipping Homebrew tap push."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Validate TAP_REPO, TAP_BRANCH, and TAG strictly BEFORE emitting any GITHUB_OUTPUT values.
+          if ! printf '%s\n' "$tap_repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || [ "${tap_repo#*..}" != "$tap_repo" ]; then
+            echo "::error::Invalid tap_repo format: $tap_repo"
+            exit 1
+          fi
+          if ! printf '%s\n' "$tap_branch" | grep -Eq '^[A-Za-z0-9._/-]+$' || [ "${tap_branch#*..}" != "$tap_branch" ] || [ "${tap_branch#-}" != "$tap_branch" ] || [ "${tap_branch#/}" != "$tap_branch" ] || [ "${tap_branch%/}" != "$tap_branch" ]; then
+            echo "::error::Invalid tap_branch format: $tap_branch"
+            exit 1
+          fi
+          if ! printf '%s\n' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' || [ "${tag#*..}" != "$tag" ]; then
+            echo "::error::Invalid release tag format: $tag"
+            exit 1
+          fi
+
+          # Never publish prerelease tags to the stable Homebrew tap main branch.
+          if [ "$EVENT_NAME" = "release" ] && { [ "$IS_PRERELEASE" = "true" ] || [ "${tag#*-}" != "$tag" ]; }; then
+            echo "::notice::Prerelease $tag detected; skipping stable Homebrew tap push."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$tap_branch" = "main" ] && [ "${tag#*-}" != "$tag" ]; then
+            echo "::notice::Prerelease $tag cannot be pushed to stable branch main; skipping Homebrew tap push."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "tap_repo=$tap_repo"
+            echo "tap_branch=$tap_branch"
+            echo "ready=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fetch release SHA-256 for polystrata-macos-arm64.tar.gz
+        id: sha
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-sha"
+          sha=""
+          if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "polystrata-macos-arm64.tar.gz.sha256" \
+              --dir "$RUNNER_TEMP/release-sha" 2>/dev/null; then
+            sha=$(awk 'NF { print tolower($1); exit }' "$RUNNER_TEMP/release-sha/polystrata-macos-arm64.tar.gz.sha256")
+          fi
+          if [ -z "$sha" ] && gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "SHA256SUMS.txt" \
+              --dir "$RUNNER_TEMP/release-sha" 2>/dev/null; then
+            sha=$(awk '{ sub(/\r$/, ""); f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "polystrata-macos-arm64.tar.gz") { print tolower($1); exit } }' "$RUNNER_TEMP/release-sha/SHA256SUMS.txt")
+          fi
+          if [ -z "$sha" ] && gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "polystrata-manifest.txt" \
+              --dir "$RUNNER_TEMP/release-sha" 2>/dev/null; then
+            sha=$(awk '{ sub(/\r$/, ""); if ($0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/) next; if ($1 == "macos-arm64") { print tolower($4); exit } }' "$RUNNER_TEMP/release-sha/polystrata-manifest.txt")
+          fi
+          if [ -z "$sha" ]; then
+            echo "::notice::Release $TAG does not contain polystrata-macos-arm64.tar.gz checksum; skipping Homebrew tap update."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::Invalid SHA-256 extracted for polystrata-macos-arm64.tar.gz: $sha"
+            exit 1
+          fi
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: Update and push Formula/polystrata.rb to tap repository
+        if: ${{ steps.gate.outputs.ready == 'true' && steps.sha.outputs.found == 'true' }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ steps.gate.outputs.tap_repo }}
+          TAP_BRANCH: ${{ steps.gate.outputs.tap_branch }}
+          TAG: ${{ steps.gate.outputs.tag }}
+          ARCHIVE_SHA256: ${{ steps.sha.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          remote_url="https://github.com/${TAP_REPO}.git"
+          auth_b64=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth_b64"
+
+          # Pass credentials exclusively via GIT_CONFIG_* env vars (clearing any inherited extraheader first)
+          # so the token never appears in .git/config or process argv.
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0=""
+          export GIT_CONFIG_KEY_1="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${auth_b64}"
+
+          if ! git ls-remote --heads --exit-code "$remote_url" "$TAP_BRANCH" >/dev/null 2>&1; then
+            echo "::notice::Tap repository $TAP_REPO (branch $TAP_BRANCH) is not reachable; skipping push."
+            exit 0
+          fi
+          tap_dir="$RUNNER_TEMP/homebrew-tap"
+          rm -rf "$tap_dir"
+          git clone --depth 1 --branch "$TAP_BRANCH" "$remote_url" "$tap_dir"
+          mkdir -p "$tap_dir/Formula"
+          python3 tools/packaging/homebrew/update_formula.py \
+            --formula tools/packaging/homebrew/Formula/polystrata.rb \
+            --out "$tap_dir/Formula/polystrata.rb" \
+            --version "$TAG" \
+            --tag "$TAG" \
+            --sha256 "$ARCHIVE_SHA256"
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "$tap_dir/Formula/polystrata.rb"
+          fi
+          cd "$tap_dir"
+          if git diff --quiet -- Formula/polystrata.rb && [ -n "$(git ls-files Formula/polystrata.rb)" ]; then
+            echo "::notice::Formula/polystrata.rb in $TAP_REPO ($TAP_BRANCH) is already up to date for $TAG."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/polystrata.rb
+          git commit -m "polystrata: update formula to $TAG"
+          git push origin "HEAD:$TAP_BRANCH"

@@ -1,0 +1,656 @@
+"""Tests for PolyStrata cross-platform installers, shell completions, Homebrew tap, and CI workflows."""
+from __future__ import annotations
+
+import functools
+import hashlib
+import http.server
+import io
+import os
+import re
+import shutil
+import socketserver
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PACKAGING = REPO_ROOT / "tools" / "packaging"
+COMPLETIONS = PACKAGING / "completions"
+HOMEBREW = PACKAGING / "homebrew"
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+
+INSTALL_SH = PACKAGING / "polystrata-install.sh"
+INSTALL_PS1 = PACKAGING / "polystrata-install.ps1"
+FORMULA_RB = HOMEBREW / "Formula" / "polystrata.rb"
+UPDATE_FORMULA = HOMEBREW / "update_formula.py"
+
+sys.path.insert(0, str(REPO_ROOT / "terminal" / "tools"))
+import polystrata_names  # noqa: E402
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_tar_gz(entries: list[tuple[str, bytes, int]], *, extra_members: list[tarfile.TarInfo] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content, mode in entries:
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(content)
+            ti.mode = mode
+            ti.mtime = 0
+            tf.addfile(ti, io.BytesIO(content))
+        for ti in (extra_members or []):
+            ti.mtime = 0
+            tf.addfile(ti)
+    return buf.getvalue()
+
+
+def _release_archive_bytes(version: str, *, use_py_fallback: bool = False) -> bytes:
+    top = f"polystrata-{version}-linux-x86_64"
+    if use_py_fallback:
+        entries = [
+            (f"{top}/VERSION", f"{version}\n".encode("utf-8"), 0o644),
+            (
+                f"{top}/polystrata.py",
+                b"#!/usr/bin/env python3\nimport sys\nprint('py-entry ' + ' '.join(sys.argv[1:]))\n",
+                0o755,
+            ),
+        ]
+    else:
+        launcher = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'self=$0\n'
+            'while [ -L "$self" ]; do dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P); '
+            't=$(readlink "$self"); case "$t" in /*) self=$t;; *) self=$dir/$t;; esac; done\n'
+            'root=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd -P)\n'
+            'if [ "${1:-}" = "--version" ]; then printf "PolyStrata %s\\n" "$(cat "$root/VERSION")"; exit 0; fi\n'
+            'printf "ok %s\\n" "$*"\n'
+        ).encode("utf-8")
+        entries = [
+            (f"{top}/bin/polystrata", launcher, 0o755),
+            (f"{top}/VERSION", f"{version}\n".encode("utf-8"), 0o644),
+        ]
+    return _make_tar_gz(entries)
+
+
+class PosixInstallerE2ETests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ps-inst-test-")
+        self.root = Path(self._tmp.name)
+        self.serve_dir = self.root / "release"
+        self.serve_dir.mkdir()
+        handler = functools.partial(_QuietHandler, directory=str(self.serve_dir))
+        self.server = _ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self._tmp.cleanup()
+
+    def _run_installer(
+        self,
+        home: Path,
+        install_dir: Path,
+        bin_dir: Path,
+        *,
+        extra_env: dict[str, str] | None = None,
+        shell_bin: str = "sh",
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "SHELL": "/bin/zsh",
+            "POLYSTRATA_RELEASE_URL": self.base_url,
+            "POLYSTRATA_INSTALL_DIR": str(install_dir),
+            "POLYSTRATA_BIN_DIR": str(bin_dir),
+            "POLYSTRATA_PLATFORM": "linux-x86_64",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [shell_bin, str(INSTALL_SH)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+
+    def _publish_manifest(self, version: str, filename: str, data: bytes, *, sha_override: str | None = None, crlf: bool = False) -> str:
+        (self.serve_dir / filename).write_bytes(data)
+        digest = sha_override or _sha256_bytes(data)
+        sep = "\r\n" if crlf else "\n"
+        manifest = f"# PolyStrata release manifest{sep}linux-x86_64 {version} {filename} {digest} {len(data)}{sep}"
+        (self.serve_dir / "polystrata-manifest.txt").write_bytes(manifest.encode("utf-8"))
+        return digest
+
+    def test_shell_syntax_posix_dash_bash(self) -> None:
+        for shell_name in ("sh", "dash", "bash"):
+            shell_path = shutil.which(shell_name)
+            if shell_path is None:
+                if shell_name == "sh":
+                    self.fail("sh not found")
+                continue
+            res = subprocess.run([shell_path, "-n", str(INSTALL_SH)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"{shell_name} -n failed: {res.stderr}")
+
+    def test_fresh_install_idempotent_reinstall_and_upgrade(self) -> None:
+        home = self.root / "home"
+        install_dir = home / ".local" / "share" / "polystrata"
+        bin_dir = home / ".local" / "bin"
+        models_dir = install_dir / "models"
+        cfg_dir = home / ".config" / "polystrata"
+        models_dir.mkdir(parents=True)
+        cfg_dir.mkdir(parents=True)
+        fake_model = models_dir / "fake.gguf"
+        fake_cfg = cfg_dir / "config.json"
+        fake_model.write_bytes(b"GGUF-USER-WEIGHTS")
+        fake_cfg.write_text('{"keep": true}\n', encoding="utf-8")
+
+        # 1. Fresh install v1.0.0 (CRLF manifest to verify CRLF handling)
+        v1_bytes = _release_archive_bytes("1.0.0")
+        self._publish_manifest("1.0.0", "polystrata-1.0.0-linux-x86_64.tar.gz", v1_bytes, crlf=True)
+        r1 = self._run_installer(home, install_dir, bin_dir)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertTrue((install_dir / "versions" / "1.0.0").is_dir())
+        self.assertTrue((install_dir / "current").is_symlink())
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/1.0.0")
+        self.assertTrue((bin_dir / "polystrata").is_symlink())
+        ver1 = subprocess.run([str(bin_dir / "polystrata"), "--version"], capture_output=True, text=True, check=True)
+        self.assertIn("1.0.0", ver1.stdout)
+        # User weights and config untouched; PATH hint printed without creating ~/.zshrc
+        self.assertEqual(fake_model.read_bytes(), b"GGUF-USER-WEIGHTS")
+        self.assertEqual(fake_cfg.read_text(encoding="utf-8"), '{"keep": true}\n')
+        self.assertIn("~/.zshrc", r1.stdout)
+        self.assertFalse((home / ".zshrc").exists())
+
+        # 2. Idempotent reinstall of v1.0.0
+        r2 = self._run_installer(home, install_dir, bin_dir)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/1.0.0")
+        leftovers = [p.name for p in (install_dir / "versions").iterdir() if p.name.startswith(".")]
+        self.assertEqual(leftovers, [])
+        self.assertEqual(fake_model.read_bytes(), b"GGUF-USER-WEIGHTS")
+
+        # 3. Upgrade to v1.1.0
+        v2_bytes = _release_archive_bytes("1.1.0")
+        self._publish_manifest("1.1.0", "polystrata-1.1.0-linux-x86_64.tar.gz", v2_bytes)
+        r3 = self._run_installer(home, install_dir, bin_dir)
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/1.1.0")
+        self.assertTrue((install_dir / "versions" / "1.0.0").is_dir())
+        ver2 = subprocess.run([str(bin_dir / "polystrata"), "--version"], capture_output=True, text=True, check=True)
+        self.assertIn("1.1.0", ver2.stdout)
+        self.assertEqual(fake_model.read_bytes(), b"GGUF-USER-WEIGHTS")
+        self.assertEqual(fake_cfg.read_text(encoding="utf-8"), '{"keep": true}\n')
+
+        # 4. SHA-256 mismatch fails and preserves current -> versions/1.1.0
+        bad_bytes = _release_archive_bytes("1.2.0")
+        self._publish_manifest(
+            "1.2.0",
+            "polystrata-1.2.0-linux-x86_64.tar.gz",
+            bad_bytes,
+            sha_override="0" * 64,
+        )
+        r4 = self._run_installer(home, install_dir, bin_dir)
+        self.assertNotEqual(r4.returncode, 0)
+        self.assertIn("SHA-256 mismatch", r4.stderr)
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/1.1.0")
+        self.assertFalse((install_dir / "versions" / "1.2.0").exists())
+
+    def test_tar_slip_rejected_before_extraction(self) -> None:
+        home = self.root / "home-slip"
+        install_dir = home / "polystrata"
+        bin_dir = home / "bin"
+        home.mkdir()
+
+        evil_tar = _make_tar_gz([
+            ("../escape.txt", b"owned\n", 0o644),
+            ("bin/polystrata", b"#!/bin/sh\necho evil\n", 0o755),
+        ])
+        self._publish_manifest("1.9.9", "polystrata-evil-linux-x86_64.tar.gz", evil_tar)
+        res = self._run_installer(home, install_dir, bin_dir)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe archive path", res.stderr)
+        self.assertFalse((install_dir / "versions" / "escape.txt").exists())
+        self.assertFalse((install_dir / "escape.txt").exists())
+        self.assertFalse((home / "escape.txt").exists())
+
+    def test_tar_escaping_symlinks_and_hardlinks_rejected_while_safe_symlink_allowed(self) -> None:
+        base_entries = [
+            ("polystrata-1.5.0-linux-x86_64/bin/polystrata", b"#!/bin/sh\necho PolyStrata 1.5.0\n", 0o755),
+            ("polystrata-1.5.0-linux-x86_64/VERSION", b"1.5.0\n", 0o644),
+            ("polystrata-1.5.0-linux-x86_64/python/bin/python3.12", b"#!/bin/sh\necho py\n", 0o755),
+        ]
+
+        # 1. Escaping relative symlink (..) rejected
+        rel_escape = tarfile.TarInfo(name="polystrata-1.5.0-linux-x86_64/bin/escape")
+        rel_escape.type = tarfile.SYMTYPE
+        rel_escape.linkname = "../../../etc/passwd"
+        # 2. Absolute symlink rejected
+        abs_link = tarfile.TarInfo(name="polystrata-1.5.0-linux-x86_64/bin/abs")
+        abs_link.type = tarfile.SYMTYPE
+        abs_link.linkname = "/etc/passwd"
+        # 3. Hardlink rejected
+        hard_link = tarfile.TarInfo(name="polystrata-1.5.0-linux-x86_64/bin/hard")
+        hard_link.type = tarfile.LNKTYPE
+        hard_link.linkname = "polystrata-1.5.0-linux-x86_64/bin/polystrata"
+
+        for label, bad_member in (("rel-escape", rel_escape), ("abs-link", abs_link), ("hardlink", hard_link)):
+            home = self.root / f"home-{label}"
+            install_dir = home / "polystrata"
+            bin_dir = home / "bin"
+            home.mkdir()
+            arc = _make_tar_gz(base_entries, extra_members=[bad_member])
+            self._publish_manifest("1.5.0", f"polystrata-{label}-linux-x86_64.tar.gz", arc)
+            res = self._run_installer(home, install_dir, bin_dir)
+            self.assertNotEqual(res.returncode, 0, f"{label} should have been rejected")
+            self.assertIn("unsafe archive link", res.stderr, f"{label}: {res.stderr}")
+            self.assertFalse((install_dir / "versions" / "1.5.0").exists())
+
+        # 4. Safe same-directory relative symlink (python3 -> python3.12) is allowed
+        safe_link = tarfile.TarInfo(name="polystrata-1.5.0-linux-x86_64/python/bin/python3")
+        safe_link.type = tarfile.SYMTYPE
+        safe_link.linkname = "python3.12"
+        home_ok = self.root / "home-safe-link"
+        install_ok = home_ok / "polystrata"
+        bin_ok = home_ok / "bin"
+        home_ok.mkdir()
+        good_arc = _make_tar_gz(base_entries, extra_members=[safe_link])
+        self._publish_manifest("1.5.0", "polystrata-safe-linux-x86_64.tar.gz", good_arc)
+        res_ok = self._run_installer(home_ok, install_ok, bin_ok)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        py_link = install_ok / "versions" / "1.5.0" / "python" / "bin" / "python3"
+        self.assertTrue(py_link.is_symlink())
+        self.assertEqual(os.readlink(py_link), "python3.12")
+
+    def test_tar_arrow_in_symlink_name_fifo_and_control_chars_rejected(self) -> None:
+        base_entries = [
+            ("pkg/bin/polystrata", b"#!/bin/sh\necho PolyStrata 1.6.0\n", 0o755),
+            ("pkg/VERSION", b"1.6.0\n", 0o644),
+        ]
+
+        # P0-1 regression: symlink whose own name embeds " -> " to spoof tar -tvzf parser
+        spoof_sym = tarfile.TarInfo(name="pkg/a -> safe")
+        spoof_sym.type = tarfile.SYMTYPE
+        spoof_sym.linkname = "/tmp/pwn-dir"
+
+        # Special node (FIFO) must be rejected by strict type whitelist (-, d, l only)
+        fifo_node = tarfile.TarInfo(name="pkg/evil-fifo")
+        fifo_node.type = tarfile.FIFOTYPE
+
+        # Control character in entry name must be rejected
+        ctrl_entry = ("pkg/bad\x07name.txt", b"x", 0o644)
+
+        cases = [
+            ("spoof-arrow", _make_tar_gz(base_entries, extra_members=[spoof_sym])),
+            ("fifo-node", _make_tar_gz(base_entries, extra_members=[fifo_node])),
+            ("ctrl-char", _make_tar_gz(base_entries + [ctrl_entry])),
+        ]
+        for label, arc in cases:
+            home = self.root / f"home-{label}"
+            install_dir = home / "polystrata"
+            bin_dir = home / "bin"
+            home.mkdir()
+            self._publish_manifest("1.6.0", f"polystrata-{label}-linux-x86_64.tar.gz", arc)
+            res = self._run_installer(home, install_dir, bin_dir)
+            self.assertNotEqual(res.returncode, 0, f"{label} should have been rejected")
+            self.assertFalse((install_dir / "versions" / "1.6.0").exists(), f"{label} must never unpack")
+
+    def test_relative_paths_with_trailing_slash_normalized(self) -> None:
+        home = self.root / "home-rel"
+        home.mkdir()
+        data = _release_archive_bytes("1.7.0")
+        self._publish_manifest("1.7.0", "polystrata-1.7.0-linux-x86_64.tar.gz", data)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "SHELL": "/bin/bash",
+            "POLYSTRATA_RELEASE_URL": self.base_url,
+            "POLYSTRATA_INSTALL_DIR": "rel-install/",
+            "POLYSTRATA_BIN_DIR": "rel-bin/",
+            "POLYSTRATA_PLATFORM": "linux-x86_64",
+        }
+        res = subprocess.run(
+            ["sh", str(INSTALL_SH)],
+            cwd=str(home),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        bin_link = home / "rel-bin" / "polystrata"
+        self.assertTrue(bin_link.is_symlink())
+        self.assertTrue(os.readlink(bin_link).startswith("/"), "bin symlink must be absolute")
+        ver = subprocess.run([str(bin_link), "--version"], capture_output=True, text=True, check=True)
+        self.assertIn("1.7.0", ver.stdout)
+
+    def test_sha256sums_fallback_and_py_wrapper_fallback(self) -> None:
+        home = self.root / "home-fallback"
+        install_dir = home / "polystrata"
+        bin_dir = home / "bin"
+        home.mkdir()
+
+        # No polystrata-manifest.txt -> triggers 404 fallback to SHA256SUMS.txt
+        manifest_file = self.serve_dir / "polystrata-manifest.txt"
+        if manifest_file.exists():
+            manifest_file.unlink()
+        arc_bytes = _release_archive_bytes("2.0.0", use_py_fallback=True)
+        arc_name = "polystrata-linux-x86_64.tar.gz"
+        (self.serve_dir / arc_name).write_bytes(arc_bytes)
+        digest = _sha256_bytes(arc_bytes)
+        (self.serve_dir / "SHA256SUMS.txt").write_text(f"{digest}  {arc_name}\n", encoding="utf-8")
+
+        res = self._run_installer(home, install_dir, bin_dir, extra_env={"SHELL": "/usr/bin/fish"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/2.0.0")
+        self.assertIn("fish_add_path", res.stdout)
+        ver = subprocess.run([str(bin_dir / "polystrata"), "--version"], capture_output=True, text=True, check=True)
+        self.assertIn("2.0.0", ver.stdout)
+
+    def test_refuses_non_symlink_current_directory(self) -> None:
+        home = self.root / "home-cur"
+        install_dir = home / "polystrata"
+        bin_dir = home / "bin"
+        cur_dir = install_dir / "current"
+        cur_dir.mkdir(parents=True)
+        sentinel = cur_dir / "user-data.txt"
+        sentinel.write_text("do not delete\n", encoding="utf-8")
+
+        data = _release_archive_bytes("1.0.0")
+        self._publish_manifest("1.0.0", "polystrata-1.0.0-linux-x86_64.tar.gz", data)
+        res = self._run_installer(home, install_dir, bin_dir)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("not a symlink", res.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "do not delete\n")
+
+
+    def test_rejects_unsafe_manifest_tokens(self) -> None:
+        home = self.root / "home-unsafe"
+        install_dir = home / "polystrata"
+        bin_dir = home / "bin"
+        home.mkdir()
+
+        data = _release_archive_bytes("1.0.0")
+        digest = _sha256_bytes(data)
+        for bad_line in (
+            f"linux-x86_64 ../evil polystrata.tar.gz {digest} {len(data)}\n",
+            f"linux-x86_64 1.0.0 ../evil.tar.gz {digest} {len(data)}\n",
+            f"linux-x86_64 1.0;id polystrata.tar.gz {digest} {len(data)}\n",
+        ):
+            (self.serve_dir / "polystrata-manifest.txt").write_text(bad_line, encoding="utf-8")
+            res = self._run_installer(home, install_dir, bin_dir)
+            self.assertNotEqual(res.returncode, 0, f"expected rejection for {bad_line!r}")
+            self.assertIn("unsafe", res.stderr)
+
+    def test_dash_runtime_execution(self) -> None:
+        dash = shutil.which("dash")
+        if dash is None:
+            self.skipTest("dash not installed")
+        home = self.root / "home-dash"
+        install_dir = home / "polystrata"
+        bin_dir = home / "bin"
+        home.mkdir()
+        data = _release_archive_bytes("1.0.0")
+        self._publish_manifest("1.0.0", "polystrata-1.0.0-linux-x86_64.tar.gz", data)
+        res = self._run_installer(home, install_dir, bin_dir, shell_bin=dash)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/1.0.0")
+
+
+class WindowsInstallerContractTests(unittest.TestCase):
+    def test_ps1_security_and_registry_contracts(self) -> None:
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        non_comment = [ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertTrue(non_comment[0].strip().startswith("& {"), "ps1 must run inside & { ... } child scope")
+        self.assertEqual(non_comment[-1].strip(), "}", "ps1 child scope must close cleanly")
+
+        self.assertIn("[Net.SecurityProtocolType]::Tls12", text)
+        self.assertIn("DefaultNetworkCredentials", text)
+        self.assertIn("Get-FileHash -Algorithm SHA256", text)
+        self.assertIn("[IO.Compression.ZipFile]::OpenRead", text)
+        self.assertIn("[IO.Path]::GetFullPath", text)
+        self.assertIn("[Microsoft.Win32.RegistryValueKind]::ExpandString", text)
+        self.assertIn("[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames", text)
+        self.assertIn("New-Item -ItemType Junction", text)
+        self.assertIn("[IO.Directory]::Delete($current, $false)", text)
+        self.assertIn("System.Text.UTF8Encoding $false", text)
+        self.assertIn("chcp 65001 >nul", text)
+        self.assertIn('call "', text)
+        self.assertIn("ConvertTo-LongPath", text)
+        self.assertIn("goto :show_ver", text)
+        self.assertNotIn("echo PolyStrata %PS_VER%\n", text)
+        self.assertNotIn("%ERRORLEVEL%", text)
+        self.assertNotIn("-Encoding Ascii", text)
+        self.assertNotIn("mklink /J", text)
+        self.assertIsNone(re.search(r"\bsetx\b", text, re.IGNORECASE), "setx must never be used in polystrata-install.ps1")
+
+    def test_upstream_installers_untouched(self) -> None:
+        for rel in ("tools/packaging/install.sh", "tools/packaging/install.ps1", "START-HERE.bat"):
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"missing upstream file: {rel}")
+        if (REPO_ROOT / ".git").exists():
+            res = subprocess.run(
+                [
+                    "git", "-C", str(REPO_ROOT), "diff", "--name-only", "origin/main", "--",
+                    "tools/packaging/install.sh", "tools/packaging/install.ps1", "START-HERE.bat",
+                ],
+                capture_output=True, text=True,
+            )
+            if res.returncode == 0:
+                self.assertEqual(res.stdout.strip(), "", f"upstream installer modified: {res.stdout}")
+
+
+class CompletionsTests(unittest.TestCase):
+    REQUIRED_CMDS = ("chat", "benchmark", "claude", "codex", "opencode", "doctor", "update")
+    REQUIRED_FLAGS = ("--list-models", "--model", "--port", "--url", "--api-key", "--version", "--json", "--dry-run", "--check", "--help")
+
+    def test_all_three_completions_present_and_cover_cli(self) -> None:
+        for fname in ("polystrata.bash", "_polystrata", "polystrata.fish"):
+            path = COMPLETIONS / fname
+            self.assertTrue(path.is_file(), f"missing completion: {path}")
+            text = path.read_text(encoding="utf-8")
+            for cmd in self.REQUIRED_CMDS:
+                self.assertIn(cmd, text, f"{fname} missing command {cmd}")
+            for flag in self.REQUIRED_FLAGS:
+                expected = f"-l {flag.lstrip('-')}" if fname.endswith(".fish") else flag
+                self.assertIn(expected, text, f"{fname} missing flag {flag}")
+        self.assertTrue((COMPLETIONS / "_polystrata").read_text(encoding="utf-8").startswith("#compdef polystrata"))
+        bash_text = (COMPLETIONS / "polystrata.bash").read_text(encoding="utf-8")
+        # --json is boolean for doctor/update/connect and only takes a file arg after benchmark
+        self.assertNotIn("--prompt-tokens|--json)", bash_text)
+        self.assertIn('if [ "$subcmd" = "benchmark" ]', bash_text)
+        bash = shutil.which("bash")
+        if bash:
+            res = subprocess.run([bash, "-n", str(COMPLETIONS / "polystrata.bash")], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class HomebrewFormulaTests(unittest.TestCase):
+    VALID_SHA = "a" * 64
+
+    def test_update_formula_render_write_and_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_rb = Path(td) / "polystrata.rb"
+            # Dry-run prints rendered formula without modifying template
+            dry = subprocess.run(
+                [
+                    sys.executable, str(UPDATE_FORMULA),
+                    "--version", "0.2.25",
+                    "--sha256", self.VALID_SHA,
+                    "--dry-run",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn('version "0.2.25"', dry.stdout)
+            self.assertIn('url "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.25/polystrata-macos-arm64.tar.gz"', dry.stdout)
+            self.assertIn(f'sha256 "{self.VALID_SHA}"', dry.stdout)
+
+            # Write to temp path, then --check passes for 0.2.25 and fails for 0.2.26
+            upd = subprocess.run(
+                [
+                    sys.executable, str(UPDATE_FORMULA),
+                    "--version", "v0.2.25",
+                    "--sha256", self.VALID_SHA.upper(),
+                    "--out", str(out_rb),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(upd.returncode, 0, upd.stderr)
+            chk_ok = subprocess.run(
+                [
+                    sys.executable, str(UPDATE_FORMULA),
+                    "--formula", str(out_rb),
+                    "--version", "0.2.25",
+                    "--sha256", self.VALID_SHA,
+                    "--check",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(chk_ok.returncode, 0, chk_ok.stderr)
+            chk_stale = subprocess.run(
+                [
+                    sys.executable, str(UPDATE_FORMULA),
+                    "--formula", str(out_rb),
+                    "--version", "0.2.26",
+                    "--sha256", self.VALID_SHA,
+                    "--check",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(chk_stale.returncode, 1)
+
+            ruby = shutil.which("ruby")
+            if ruby:
+                for target in (FORMULA_RB, out_rb):
+                    r = subprocess.run([ruby, "-c", str(target)], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, f"ruby -c {target}: {r.stderr}")
+
+    def test_update_formula_rejects_bad_inputs(self) -> None:
+        bad_cases = [
+            ["--version", "0.2.25", "--sha256", "not-a-sha", "--dry-run"],
+            ["--version", "0.2.25", "--sha256", "a" * 63, "--dry-run"],
+            ["--version", "0.2.25", "--sha256", self.VALID_SHA, "--url", "http://example.com/a.tar.gz", "--dry-run"],
+            ["--version", "0.2.25", "--sha256", self.VALID_SHA, "--url", 'https://example.com/"bad.tar.gz', "--dry-run"],
+            ["--version", "0.2.25", "--sha256", self.VALID_SHA, "--url", "https://example.com/#{system('id')}/a.tar.gz", "--dry-run"],
+            ["--version", "0.2.25", "--sha256", self.VALID_SHA, "--url", r"https://example.com/a\b.tar.gz", "--dry-run"],
+            ["--version", "../bad", "--sha256", self.VALID_SHA, "--dry-run"],
+        ]
+        for args in bad_cases:
+            res = subprocess.run([sys.executable, str(UPDATE_FORMULA), *args], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, f"expected rejection for args={args}")
+
+
+class WorkflowSecurityContractTests(unittest.TestCase):
+    def _load(self, name: str) -> tuple[dict, str]:
+        path = WORKFLOWS / name
+        self.assertTrue(path.is_file(), f"missing workflow: {path}")
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
+        self.assertIsInstance(data, dict)
+        # Ensure polystrata_names.py would not rewrite this workflow file.
+        self.assertEqual(polystrata_names.rename(text), text, f"{name} fails polystrata_names check")
+        return data, text
+
+    def test_sign_macos_workflow_contracts(self) -> None:
+        data, text = self._load("sign-macos-polystrata.yml")
+        self.assertEqual(data["env"]["APPLE_CODESIGN_VERSION"], "0.29.0")
+        self.assertEqual(
+            data["env"]["APPLE_CODESIGN_SHA256"],
+            "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002",
+        )
+        self.assertIn("sha256sum -c", text)
+        self.assertIn("MACOS_DEVELOPER_ID_P12_BASE64", text)
+        self.assertIn("MACOS_DEVELOPER_ID_PASSWORD", text)
+        self.assertIn("MACOS_NOTARY_KEY_JSON", text)
+        self.assertIn("tr -d '[:space:]'", text)
+        self.assertIn("notary-submit", text)
+        self.assertIn("zip -yqr", text)
+        self.assertIn("Failed to parse Apple notarization submission ID", text)
+        self.assertIn("polystrata-manifest.txt", text)
+        self.assertIn("SHA256SUMS.txt", text)
+        self.assertIn("umask 077", text)
+        self.assertIn("::notice::", text)
+        self.assertEqual(data["jobs"]["validate"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(data["jobs"]["sign"]["runs-on"], "ubuntu-24.04")
+        cleanup_steps = [
+            s for s in data["jobs"]["sign"]["steps"]
+            if s.get("if") == "always()" and "rm -rf" in str(s.get("run", "")) and "signing" in str(s.get("run", ""))
+        ]
+        self.assertTrue(cleanup_steps, "must always remove temporary signing keys")
+
+    def test_homebrew_tap_workflow_contracts(self) -> None:
+        data, text = self._load("homebrew-tap.yml")
+        triggers = data.get("on", data.get(True))
+        self.assertEqual(set(triggers), {"release", "workflow_dispatch", "pull_request"})
+        self.assertTrue(triggers["workflow_dispatch"]["inputs"]["dry_run"]["default"])
+        self.assertEqual(data["permissions"], {"contents": "read"})
+        self.assertEqual(triggers["workflow_dispatch"]["inputs"]["tap_repo"]["default"], "simplexai-labs/homebrew-tap")
+        self.assertEqual(triggers["workflow_dispatch"]["inputs"]["tap_branch"]["default"], "main")
+        self.assertIn("persist-credentials: false", text)
+        self.assertIn("HOMEBREW_TAP_TOKEN", text)
+        self.assertNotIn("x-access-token:${HOMEBREW_TAP_TOKEN}@", text, "token must never be embedded in git remote URL")
+        self.assertNotIn('-c "http.https://github.com/.extraheader=', text, "token must not be passed in git argv")
+        self.assertIn("GIT_CONFIG_COUNT=2", text)
+        self.assertIn('GIT_CONFIG_VALUE_0=""', text)
+        self.assertIn("ls-remote --heads --exit-code", text)
+        self.assertIn("github.event.release.prerelease", text)
+        self.assertIn('if [ -z "$sha" ] && gh release download', text)
+        self.assertIn("polystrata-manifest.txt", text)
+        self.assertIn('push origin "HEAD:$TAP_BRANCH"', text)
+        self.assertIn("::notice::", text)
+        self.assertIn("update_formula.py", text)
+
+    def test_docker_images_workflow_contracts(self) -> None:
+        data, text = self._load("docker-images.yml")
+        triggers = data.get("on", data.get(True))
+        self.assertEqual(set(triggers), {"push", "workflow_dispatch", "pull_request"})
+        self.assertEqual(data["env"]["IMAGE"], "ghcr.io/simplexai-labs/polystrata")
+        self.assertEqual(data["permissions"], {"contents": "read"})
+        self.assertEqual(data["jobs"]["validate"]["permissions"], {"contents": "read"})
+        self.assertEqual(data["jobs"]["image"]["permissions"], {"contents": "read", "packages": "write"})
+        self.assertIn("pull_request", data["jobs"]["plan"]["if"])
+        self.assertIn("simplexai-labs/PolyStrata", data["jobs"]["plan"]["if"])
+        self.assertIn("pull_request", data["jobs"]["image"]["if"])
+        self.assertIn("has_flavors", data["jobs"]["image"]["if"])
+        # Validate job must never docker login or push
+        validate_text = "\n".join(str(s.get("run", "")) for s in data["jobs"]["validate"]["steps"])
+        self.assertNotIn("docker login", validate_text)
+        self.assertNotIn("docker push", validate_text)
+        # Push guard, safe quoted fetch-engines args, and top-level version/latest tags present
+        self.assertIn("simplexai-labs/PolyStrata", text)
+        self.assertIn('python3 tools/docker/fetch-engines.py "$@"', text)
+        self.assertNotIn("fetch-engines.py $args", text)
+        self.assertIn("has_flavors=false", text)
+        self.assertIn('docker tag "$src_img" "$TARGET_IMAGE:$VERSION_TAG"', text)
+        self.assertIn('docker tag "$src_img" "$TARGET_IMAGE:latest"', text)
+        self.assertFalse(triggers["workflow_dispatch"]["inputs"]["push"]["default"])
+
+
+if __name__ == "__main__":
+    unittest.main()

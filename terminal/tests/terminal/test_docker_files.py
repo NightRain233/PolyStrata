@@ -294,14 +294,18 @@ class Publishing(unittest.TestCase):
     def test_workflow_is_manual_and_pushes_only_on_request(self):
         data = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
         triggers = data.get("on", data.get(True))            # YAML 1.1 reads a bare `on` as True
-        self.assertEqual(set(triggers), {"workflow_dispatch"})
+        self.assertEqual(set(triggers), {"push", "workflow_dispatch", "pull_request"})
+        self.assertIn("tags", triggers["push"])
         inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertIn("release_tag", inputs)
         self.assertFalse(inputs["push"]["default"])
         self.assertEqual(data["permissions"], {"contents": "read"})
+        self.assertEqual(data["jobs"]["validate"]["permissions"], {"contents": "read"})
         self.assertEqual(data["jobs"]["image"]["permissions"], {"contents": "read", "packages": "write"})
+        self.assertIn("pull_request", data["jobs"]["plan"]["if"])
+        self.assertIn("pull_request", data["jobs"]["image"]["if"])
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("ghcr.io/niko1221/strata", text)
+        self.assertIn("ghcr.io/simplexai-labs/polystrata", text)
         self.assertIn("docker/publish.sh", text)
         self.assertNotIn("${{ secrets.GITHUB_TOKEN }}\" |", text)   # the token goes through an env variable, not into the command line
 
