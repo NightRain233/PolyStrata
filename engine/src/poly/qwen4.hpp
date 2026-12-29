@@ -281,6 +281,7 @@ protected:
     bool supports_snap16() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    bool draft_guards_hr() const noexcept override { return true; }
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
                        float* out_h = nullptr, bool need_prob = true) override;
     bool try_draft_many_chain_graph(const int* active_idx, const int* active_seqs,

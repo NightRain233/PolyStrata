@@ -24,6 +24,7 @@
 #include "engine.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "metal_batch_df2_policy.hpp"
+#include "mtp_host_io_policy.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
@@ -2077,12 +2078,20 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
-        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
-        // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
-        // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
-        // the fast path and falls back to on-demand logits only on grammar violations.
-        const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits &&
-                                (!engine.drafts() || engine.guesses_at_once() || engine.has_bitplane_picks());
+        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not for
+        // all-cached small-vocab models with a token-at-a-time draft block (Qwen3.6 with its MTP block wrote 0.4%
+        // slower after a short prompt on RTX 5090, UD-Q3_K_M), while non-Metal partial-cache GPUs and large
+        // vocabularies (>= 200k) use GPU argmax to avoid full-vocab FP32 D2H copies.  Metal UMA uses zero-copy
+        // host logits and keeps the baseline gate.  With grammar active, optimistic try_accept_greedy() keeps GPU
+        // argmax on the fast path and falls back to on-demand logits only on violations.
+#if defined(STRATA_GPU_METAL)
+        constexpr bool kCardPicksMetal = true;
+#else
+        constexpr bool kCardPicksMetal = false;
+#endif
+        const bool card_picks = strata::poly::should_use_card_picks_for_greedy(
+            Sampler::greedy(s), follow != nullptr, reads_logits, engine.drafts(), engine.guesses_at_once(),
+            engine.has_bitplane_picks(), engine_all_cached(engine), engine.n_vocab(), kCardPicksMetal);
         const bool use_eval_topk = !reads_logits && !follow && strata::poly::gpu_topk_enabled();
         wide.start();
         int64_t decode_steps = 0;
@@ -2834,8 +2843,8 @@ struct Session {
                 // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
-                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && active_tree16 == nullptr &&
-                    !use_leviathan &&
+                if (chain_cascade_on && ask && engine.guesses_at_once() && !use.lookup && active_tree == nullptr &&
+                    active_tree16 == nullptr && !use_leviathan &&
                     s.temperature <= 0.0f && step_card_picks && tb_max_win > most && use.t == most && most >= 8 &&
                     engine.can_burst_window() && engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;

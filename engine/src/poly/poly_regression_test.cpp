@@ -1348,6 +1348,7 @@ struct StageNextTestAccess {
         if (!e.all_cached() || !e.slots_table_dirty_) return false;
         // Now card_moe(1) MUST refresh d_slots_ (non-null pointers) and eval() must match ref_logits bit-exact.
         if (!e.card_moe(1)) return false;
+        e.sync_st("test_async_loan_all_cached_dirty");
         std::vector<void*> dev_slots(ne, nullptr);
         if (cudaMemcpy(dev_slots.data(), e.d_slots_ + (size_t) il * ne, ne * sizeof(void*),
                        cudaMemcpyDeviceToHost) != cudaSuccess)
