@@ -545,6 +545,11 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.fast_topp = true;
         d.lazy_kv_compact = true;
         d.cuda_canon_wkey = true;
+        d.gpu_topk = true;
+        d.cuda_gr_planes_mma = true;
+        d.cuda_draft_graph = true;
+        d.cuda_gr_prefill_opt = true;
+        d.q8p_wide_tc = true;
         return d;
     }
 
