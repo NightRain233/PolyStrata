@@ -16,6 +16,7 @@
 #include "poly/nvfp4_x2.hpp"
 #include "poly/qwen4_kernels.hpp"
 #include "poly/qwen4_lm_head_sm120.hpp"
+#include "poly/swap_accept_accounting.hpp"
 
 [[noreturn]] static void strata_poly_sycl_unported(const char* what) {
     std::fprintf(stderr, "strata-poly sycl: no SYCL code for %s yet\n", what);
@@ -38,6 +39,8 @@ auto strata::poly::conv4_block_silu(float const*, float const*, float const*, fl
 auto strata::poly::conv4_silu_seqs(float const*, strata::poly::SeqStates const&, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::conv4_silu_seqs"); }
 auto strata::poly::coreset_mask(float*, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::coreset_mask"); }
 auto strata::poly::count_picks(int const*, int, int, int*, void*) -> void { strata_poly_sycl_unported("poly::count_picks"); }
+auto strata::poly::count_window_picks_accepted(int*, int, int, int, int, strata::poly::WinKeepRows, int*, void*) -> void { strata_poly_sycl_unported("poly::count_window_picks_accepted"); }
+auto strata::poly::record_window_picks(int const*, int, int*, void*) -> void { strata_poly_sycl_unported("poly::record_window_picks"); }
 auto strata::poly::dequant_int8_to_f16(signed char const*, unsigned short const*, unsigned short*, long, void*) -> void { strata_poly_sycl_unported("poly::dequant_int8_to_f16"); }
 auto strata::poly::dequant_q4_to_q8(strata::poly::block_q4_0 const*, signed char*, unsigned short*, int, int, void*, long long const*) -> void { strata_poly_sycl_unported("poly::dequant_q4_to_q8"); }
 auto strata::poly::ds_block_in(float*, float const*, int, int, strata::poly::DsPos const&, long long const*, float*, int, int*, float const*, int, float*, void*, bool) -> void { strata_poly_sycl_unported("poly::ds_block_in"); }

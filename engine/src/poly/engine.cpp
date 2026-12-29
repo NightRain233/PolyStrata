@@ -5487,6 +5487,7 @@ void Engine::shrink_cache(size_t bytes) {
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
     sync_st("the expert cache");
     drop_ring_next();
+    const DraftPrefillScale draft_scale = compute_engine_draft_prefill_scale();
     struct Held {
         float recent;
         int64_t prior;
@@ -5494,7 +5495,12 @@ void Engine::shrink_cache(size_t bytes) {
     };
     const auto held = [&](int il, int e) {
         const size_t i = (size_t) il * ne + (size_t) e;
-        return Held{recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e};
+        float rec = recent_.empty() ? 0.f : recent_[i];
+        int64_t pr = (prior_.empty() ? 0 : prior_[i]) + use_[i];
+        if (il == n_layer_)
+            draft_scale.apply_to_held(prior_.empty() ? 0.0 : (double) prior_[i], (double) use_[i], !recent_.empty(),
+                                      rec, pr);
+        return Held{rec, pr, il, e};
     };
     const auto more = [](const Held& a, const Held& b) {
         return a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior;
@@ -12628,6 +12634,7 @@ int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bo
     const bool fill_ranking = use_fill_ranking || (exact_reserve_margin > 0);
     const bool has_prior = !prior_.empty();
     const bool explicit_boost = opt_.draft_cache_boost_explicit || opt_.draft_cache_boost > 1.0f;
+    const DraftPrefillScale draft_scale = compute_engine_draft_prefill_scale();
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
@@ -12635,11 +12642,11 @@ int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bo
             for (int e = 0; e < n_expert_; ++e) {
                 const size_t i = (size_t) il * n_expert_ + e;
                 if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
-                double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
-                if (use_async_loan) {
-                    if (i < prompt_use_.size()) used += 10.0 * (double) prompt_use_[i];
-                    if (i < recent_.size()) used += (double) recent_[i];
-                }
+                const bool add_prompt = use_async_loan && i < prompt_use_.size();
+                const bool add_recent = use_async_loan && i < recent_.size();
+                const double used = draft_scale.grow_used(
+                    il == n_layer_, prior_.empty() ? 0.0 : (double) prior_[i], (double) use_[i], add_prompt,
+                    add_prompt ? (double) prompt_use_[i] : 0.0, add_recent, add_recent ? (double) recent_[i] : 0.0);
                 cands.push_back({il, e, used / (double) L.slot_bytes});
             }
             continue;
@@ -12694,8 +12701,9 @@ int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bo
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + (size_t) e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
-            double used = (double) ((has_prior ? prior_[i] : 0) + use_[i]);
-            if (i < recent_.size()) used += (double) recent_[i];
+            const double used = draft_scale.grow_used(il == n_layer_ && !draft_unprofiled,
+                                                      has_prior ? (double) prior_[i] : 0.0, (double) use_[i], false,
+                                                      0.0, i < recent_.size(), i < recent_.size() ? (double) recent_[i] : 0.0);
             const double val = compute_draft_candidate_value(used, L.slot_bytes, e, draft_boost, explicit_boost,
                                                              has_prior, draft_unprofiled, draft_seed_value);
             layer_cands.push_back({il, e, val});
@@ -17696,6 +17704,13 @@ void Engine::alloc() {
         zero_vram(d_use_, slots_pin_n * sizeof(int32_t));
         h_use_pin_ = (int32_t*) hmalloc(slots_pin_n * sizeof(int32_t), "pinned expert uses");
         h_use_pin_cap_ = slots_pin_n;
+        win_ids_max_rows_ = std::max(16, opt_.window);
+        win_ids_stride_ = (size_t) win_ids_max_rows_ * (size_t) n_used_;
+        win_ids_bytes_ = layers_.size() * win_ids_stride_ * sizeof(int32_t);
+        if (win_ids_bytes_ > 0) {
+            d_win_ids_ = (int32_t*) dmalloc(win_ids_bytes_, "scratch");
+            ck(cudaMemsetAsync(d_win_ids_, 0xFF, win_ids_bytes_, cs(st_)), "window picks");
+        }
         // the doorbell (bell_on()): every layer's experts by picks on the card, or none of them; STRATA_POLY_BELL=0: none
         const char* bell_env = std::getenv("STRATA_POLY_BELL");
         const char* lb_env = std::getenv("CUDA_LAUNCH_BLOCKING");
@@ -17929,6 +17944,7 @@ void Engine::reset() {
     full_graph_synced_ = false;
     if (!in_kv_reclaim_hook_) {
         async_rank_last_written_ = 0;
+        last_kept_tokens_ = 0;
 #if defined(STRATA_GPU_METAL)
         st_host_srcs_idle_ = false;
 #endif
@@ -17953,6 +17969,7 @@ void Engine::reset() {
         clear_fused_draft();
     }
     OnCard here(device_, split_);
+    if (!in_kv_reclaim_hook_) reset_win_deferred_picks();
 #if defined(STRATA_POLY_HAS_KV_COW)
     if (kv_cow_pfx_) {
         detach_bound_kv_cow_pfx();
@@ -20962,10 +20979,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 host_rel[n_host] = rel;
                 const size_t e = (size_t) id;
                 // a block's guesses are not the answer's tokens: the cache is not filled by them
-                if (!block_pass_) {
-                    ++use_[(size_t) il * n_expert_ + e];
-                    if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
-                }
+                record_host_moe_pick(il, at + t, e);
                 // NVFP4's down scale goes on the weight (ExpertScales)
                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
                 if (const uint8_t* s = L.slot[e]) {
@@ -21458,10 +21472,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
                 continue;
             }
             const size_t e = (size_t) id;
-            if (!block_pass_) {
-                ++use_[(size_t) il * n_expert_ + e];
-                if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
-            }
+            record_host_moe_pick(il, t, e);
             const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
             if (const uint8_t* s = L.slot[e]) {
                 cached.push_back({s, we, t, (int) e});
@@ -21988,7 +21999,7 @@ bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defe
     L.card = 1;
     const int rr = n * n_used_;
     const void* const* table = layer_d_slots(il);
-    if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
+    record_card_moe_picks(il, n, rr);
     const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
     const float* esc_dev = opt_.tail_renorm ? expert_route_scale_dev(il) : nullptr;
     if (defer_active) {
@@ -22144,7 +22155,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const bool rings = bell_ && n >= 1;
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
         if (!pre_rung) {
-            if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
+            record_card_moe_picks(il, n, rr);
             const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
             const float* esc_dev = opt_.tail_renorm ? expert_route_scale_dev(il) : nullptr;
             if (defer_active) {
@@ -22177,7 +22188,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         far_plan(table, d_far_ + (size_t) il * n_expert_, d_ids_, rr, n_expert_, stage_, ahead_stride_, d_tab_,
                  d_fetch_, d_nfetch_, st_);
         far_pull(d_fetch_, d_nfetch_, rr, (L.gu2() + L.d_bytes + 15) / 16 * 16, st_);
-        if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);   // follow()
+        record_card_moe_picks(il, n, rr);
         table = d_tab_;
     }
     const int32_t* const mmvq_ids = d_ids_;
@@ -24890,6 +24901,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // lock_loop()'s copies are not waited for: until one is the mirror's, its expert is read from the mapping, and a
     // card_far_ call that routes to it goes to the host.
     lock_settle();
+    const int follow_written =
+        keep_replaying_ ? 0 : compute_follow_decay_tokens(windowed_, n, moe_stage_min_rows(), last_kept_tokens_);
     if (n_swap_ > 0) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         const bool drain_loan =
@@ -24903,9 +24916,10 @@ void Engine::run(const int32_t* tokens, int n) {
         // d_use_, and retiring any swap_st_ arrivals). Defer new swap_st_ trade dispatches until
         // loan_ret_ completes so swap_st_ does not contend on PCIe or trigger mirror_give() up_ syncs.
         if (drain_loan || !loan_ret_.active()) {
-            follow(n < moe_stage_min_rows() ? n : 0);
+            follow(follow_written);
         }
     }
+    if (!keep_replaying_) last_kept_tokens_ = 0;
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
 #if defined(STRATA_GPU_METAL)
@@ -25078,6 +25092,11 @@ void Engine::run(const int32_t* tokens, int n) {
     // A half's launches are the ones its tokens have in a call of their own, at their rows of the buffers
     // (shift_rows()), so each token comes out as it would alone.
     if (halves) {
+        struct HalvesGuard {
+            bool& flag;
+            ~HalvesGuard() { flag = false; }
+        } halves_guard{in_halves_};
+        in_halves_ = true;
         const int first[3] = {0, (n + 1) / 2, n};   // half k is the tokens [first[k], first[k + 1])
         const unsigned bits = snap_bits_;           // the window's tokens that leave the recurrent state
         int at = 0;
@@ -25153,7 +25172,8 @@ void Engine::run(const int32_t* tokens, int n) {
     finish_async_loan_return(false);
     bell_ = bell_on(n);
     bell_chunk_rows_ = (bell_ && n * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
-    bell_counts_ |= bell_;
+    const bool defer_win_gpu = defer_gpu_window_picks(n);
+    if (!defer_win_gpu && !keep_replaying_) bell_counts_ |= bell_;
 #if !defined(STRATA_GPU_METAL)
     if (bell_ && pool_ && prompt_rows_ >= 4096 && !block_pass_ && !loan_ret_.active()) {
         rekeep();
@@ -25190,6 +25210,13 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
     const bool card = n < moe_stage_min_rows() && card_moe(n);
     if (!card && like_alone && opt_.cache_bias > 0.f) (void) card_moe(1);
+    const int pick_mode =
+#if !defined(STRATA_GPU_METAL)
+        (!all_cached() || bell_) ? (defer_win_gpu ? 1 : (keep_replaying_ ? 2 : 0)) : 0;
+    if (pick_mode == 1 && card) win_deferred_gpu_ = true;
+#else
+        0;
+#endif
     int prev_il = -1, prev_pass = 0;
     const auto on_card = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
@@ -25203,7 +25230,8 @@ void Engine::run(const int32_t* tokens, int n) {
         if (bell_defer_) {
             if (!moe_card(L, il, m, true, prev_il, prev_pass, can_defer_step(il))) return false;
         } else if (replay && L.card == 1) {
-            if (replayed(L.card_moe, rec, [&] { moe_card(L, il, m); }) && bell_) bell_pending_ = true;
+            const size_t cm_rec = pick_mode == 1 ? (2 * recs + rec) : (pick_mode == 2 ? (4 * recs + rec) : rec);
+            if (replayed(L.card_moe, cm_rec, [&] { moe_card(L, il, m); }) && bell_) bell_pending_ = true;
         } else if (!moe_card(L, il, m)) {
             return false;
         }
@@ -25265,6 +25293,8 @@ void Engine::run(const int32_t* tokens, int n) {
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) key.push_back(bell_chunk);
+#else
+        if (pick_mode != 0) key.push_back(pick_mode);
 #endif
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
@@ -25719,7 +25749,9 @@ void Engine::run(const int32_t* tokens, int n) {
                 else moe_shared(L, il, n);
                 ok_card = pre_rung && moe_card(L, il, n, true, prev_il, prev_pass, defer_cur, true);
             } else if (replay && L.card == 1) {
-                if (replayed(L.card_moe, recs + rec, [&] {
+                const size_t cm_rec =
+                    pick_mode == 1 ? (3 * recs + rec) : (pick_mode == 2 ? (5 * recs + rec) : (recs + rec));
+                if (replayed(L.card_moe, cm_rec, [&] {
                         moe_card_ring(L, il, n, false, false);
                         moe_shared(L, il, n);
                         moe_card(L, il, n, false, -1, 0, false, true);
@@ -33904,10 +33936,15 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     snap_at_ = use_ro ? nullptr : snap_;
     if (eff_want_fuse && block_guess_)
         cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
+    reset_win_deferred_picks();
     try {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + t);
         run(tokens, t);
     } catch (...) {
+        try {
+            reset_win_deferred_picks();
+        } catch (...) {
+        }
         for (Engine* e = next_.get(); e; e = e->next_.get()) {
             e->eval_picks_ = false;
             e->eval_picks_keep_logits_ = false;
@@ -33932,13 +33969,17 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     std::copy(tokens, tokens + t, win_tok_);
     if (next_) {   // a card's way is timed by its own layers
         hand_on(pos_, t, pass_rows_for(t, /*mtp_window=*/true));
-        if (split_elastic_) fold_stage_use_and_rank(t);
+        if (split_elastic_ && !win_deferred_gpu_ && h_win_picks_.empty()) fold_stage_use_and_rank(t);
         if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
         recorded_ = recorded_ || recorded;
         win_ = t;
         try {
             next_->window(tokens, t);
         } catch (...) {
+            try {
+                reset_win_deferred_picks();
+            } catch (...) {
+            }
             win_ = 0;
             win_ro_verify_ = false;
             win_tree_verify_ = false;
@@ -33997,12 +34038,15 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
                "logits");
         }
     }
-    const bool folded_use = queue_fold_use();
+    const bool deferred_picks = win_deferred_gpu_ || !h_win_picks_.empty();
+    const bool folded_use = !deferred_picks && queue_fold_use();
     sync_st("window");
     topk_active_ = use_topk;
     finish_fold_use(folded_use);
-    async_rank_last_written_ = t;
-    kick_async_rank(t);
+    if (!deferred_picks) {
+        async_rank_last_written_ = t;
+        kick_async_rank(t);
+    }
     if (fused_draft_ready_) on_fused_draft_synced();
 #if defined(STRATA_GPU_METAL)
     if (picks && metal_zero_blit_picks()) {
@@ -34049,6 +34093,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
+    const bool flushed_picks = flush_win_deferred_picks(n, path);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
     int32_t kept_tok[16] = {};
@@ -34082,26 +34127,35 @@ void Engine::keep(int n, const PolyCommitPath* path) {
         on_keep_truncate(pos_ + from, from, win_);
         if (from < n) {
             pos_ += from;
+            keep_replaying_ = true;
             on_keep_replay(true);
             try {
                 run(win_tok_ + from, n - from);
             } catch (...) {
+                keep_replaying_ = false;
                 on_keep_replay(false);
                 pos_ -= from;
                 throw;
             }
+            keep_replaying_ = false;
             on_keep_replay(false);
             pos_ -= from;
             replayed_run = true;
         }
     }
     check_snap_overflow_and_fallback();
+    last_kept_tokens_ = n;
+    async_rank_last_written_ = n;
     if (draft_) draft_rows(draft_tok_ptr, ahead_pos_ == pos_ && draft_tok_ptr[0] == ahead_tok_ ? 1 : 0, n);
-    if (replayed_run && async_rank_last_written_ > 0 && !needs_fold_use())
-        kick_async_rank(async_rank_last_written_);
+    if ((next_ != nullptr && split_elastic_) || (!draft_ && !block_guess_)) {
+        if (needs_fold_use()) fold_stage_use_and_rank(n);
+        else if (replayed_run || flushed_picks || !draft_) kick_async_rank(n);
+    } else if (!draft_has_moe() && (replayed_run || flushed_picks)) {
+        if (!needs_fold_use()) kick_async_rank(n);
+    }
     on_keep(pos_, n);
     on_after_keep(pos_ + n);
-    if (next_) next_->keep(n);
+    if (next_) next_->keep(n, path);
     pos_ += n;
     if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
@@ -34535,8 +34589,10 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (block_guess_) {
         if (i == 0) {
             guess_block(token);
-            if (draft_has_moe()) {
-                const int pred_written = std::max(1, std::min(1 + block_n_, std::max(1, opt_.window)));
+            if (draft_has_moe() || bell_counts_) {
+                const int pred_written =
+                    last_kept_tokens_ > 0 ? last_kept_tokens_
+                                          : std::max(1, std::min(1 + block_n_, std::max(1, opt_.window)));
                 const bool folded_use = queue_fold_use();
                 if (folded_use) {
                     sync_st("draft");
@@ -34586,8 +34642,13 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
 #endif
     const bool draft_moe = draft_has_moe();
-    const AsyncRankWindowPlan rank_plan = draft_async_rank_windows(i, opt_.window);
-    const bool folded_use = draft_moe ? queue_fold_use() : false;
+    const AsyncRankWindowPlan draft_plan = draft_async_rank_windows(i, opt_.window);
+    const AsyncRankWindowPlan rank_plan =
+        last_kept_tokens_ > 0
+            ? plan_async_rank_windows(compute_draft_pred_written(i, opt_.window, last_kept_tokens_),
+                                      draft_plan.written[0])
+            : draft_plan;
+    const bool folded_use = (draft_moe || bell_counts_) ? queue_fold_use() : false;
     if (draft_moe && !folded_use) kick_async_rank(rank_plan.written[0], rank_plan.written[1]);
     sync_st("draft");
     if (folded_use) {
