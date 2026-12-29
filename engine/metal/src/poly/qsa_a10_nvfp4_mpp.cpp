@@ -59,6 +59,7 @@ bool nvfp4_pfx_f16_flag_on() noexcept {
 bool nvfp4_mpp_hw_capable() noexcept {
     return gpu::metal::optimize() &&
            metal_detail::hw_topo().is_apple10 &&
+           !metal_detail::metal_force_m3_enabled() &&
            metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp;
 }
 
@@ -1795,7 +1796,7 @@ bool qsa_a10_nvfp4_pfx_f16_flag_on() noexcept {
 }
 
 bool qsa_a10_nvfp4_mpp_qdev_ready() noexcept {
-    if (!hw_topo().is_apple10 || mm_backend() != MmBackend::Metal4Mpp) return false;
+    if (!hw_topo().is_apple10 || metal_force_m3_enabled() || mm_backend() != MmBackend::Metal4Mpp) return false;
     static const bool ok = []() noexcept -> bool {
         try {
             const auto& src = mpp_qdev_source();
@@ -1815,7 +1816,7 @@ bool qsa_a10_nvfp4_mpp_qdev_ready() noexcept {
 }
 
 bool qsa_a10_nvfp4_mpp_pfx_f16_ready() noexcept {
-    if (!hw_topo().is_apple10 || mm_backend() != MmBackend::Metal4Mpp) return false;
+    if (!hw_topo().is_apple10 || metal_force_m3_enabled() || mm_backend() != MmBackend::Metal4Mpp) return false;
     static const bool ok = []() noexcept -> bool {
         try {
             if (!qsa_a10_nvfp4_mpp_qdev_ready()) return false;

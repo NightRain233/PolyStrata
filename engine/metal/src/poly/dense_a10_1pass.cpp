@@ -1,5 +1,5 @@
 // metal/src/poly/dense_a10_1pass.cpp - Host launcher & policy gate for Apple10 Metal 4
-// 1-pass TGSM-reduction kernels (STRATA_METAL_A10_1PASS_FUSE, default OFF on all tiers).
+// 1-pass TGSM-reduction kernels (STRATA_METAL_A10_1PASS_FUSE; default ON on apple10-ultra-96g+, OFF elsewhere).
 // Zero persistent scratch allocations (0 B).
 #include "dense_a10_1pass.hpp"
 #include "hw_topo.hpp"

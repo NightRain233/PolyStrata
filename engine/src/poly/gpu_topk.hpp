@@ -1,5 +1,5 @@
-// src/poly/gpu_topk.hpp - Opt-in GPU exact top-64 logits selection fast path
-// (STRATA_POLY_GPU_TOPK=1, default OFF on Metal and non-whitelisted tiers).
+// src/poly/gpu_topk.hpp - GPU exact top-64 logits selection fast path
+// (STRATA_POLY_GPU_TOPK: override > explicit env > hardware-tier default).
 //
 // Replaces full-vocab FP32 D2H transfers and CPU full-vocab scans with a 2-stage
 // graph-capturable pigeonhole top-64 kernel + compact D2H + O(64) CPU sampling
@@ -28,9 +28,9 @@ inline void gpu_topk_set_override(int) noexcept {}
 inline size_t gpu_topk_part_bytes(int) noexcept { return 0; }
 inline bool gpu_topk_rows(const float*, int, int, void*, TopKRow*, void*) { return false; }
 #else
-/// True when STRATA_POLY_GPU_TOPK=1 is set (default OFF on Metal) or overridden via gpu_topk_set_override().
+/// True when STRATA_POLY_GPU_TOPK is enabled (override > explicit env > hardware-tier default).
 bool gpu_topk_enabled() noexcept;
-/// Test override: -1 = read STRATA_POLY_GPU_TOPK env, 0 = force off, 1 = force on.
+/// Test override: -1 = follow env/tier default, 0 = force off, 1 = force on.
 void gpu_topk_set_override(int mode) noexcept;
 /// Device scratch bytes required for stage-1 partial top-64 buffers across `max_rows`.
 size_t gpu_topk_part_bytes(int max_rows) noexcept;

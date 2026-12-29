@@ -1,5 +1,5 @@
-// metal/src/poly/gpu_topk_metal.cpp - Opt-in Metal GPU exact top-64 logits selection launcher
-// (STRATA_POLY_GPU_TOPK=1, default OFF).
+// metal/src/poly/gpu_topk_metal.cpp - Metal GPU exact top-64 logits selection launcher
+// (STRATA_POLY_GPU_TOPK: override > explicit env > tier default; default ON on apple10-ultra-96g+, OFF elsewhere).
 #include "gpu_topk.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
@@ -43,8 +43,9 @@ std::atomic<int> g_gpu_topk_override{-1};
 bool gpu_topk_enabled() noexcept {
     const int ov = g_gpu_topk_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_POLY_GPU_TOPK") == 1);
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_GPU_TOPK");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gpu_topk;
 }
 
 void gpu_topk_set_override(int mode) noexcept {

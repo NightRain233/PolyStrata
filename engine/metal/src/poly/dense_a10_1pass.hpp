@@ -1,5 +1,5 @@
-// metal/src/poly/dense_a10_1pass.hpp - Opt-in Apple10 Metal 4 1-pass TGSM-reduction kernels
-// (STRATA_METAL_A10_1PASS_FUSE, default OFF on all tiers):
+// metal/src/poly/dense_a10_1pass.hpp - Apple10 Metal 4 1-pass TGSM-reduction kernels
+// (STRATA_METAL_A10_1PASS_FUSE; default ON on apple10-ultra-96g+, OFF elsewhere):
 //   - 2A: Lossless pure-FP16 direct-rw TileQ8_0_K8 narrow-N (ssm_beta_alpha 2048->64, 0 B scratch)
 //   - 2B: Lossless small-N BF16 & F32 direct-rw K_SG=8 (ffn_gate_inp & indexer.{k,q}_proj, 0 B scratch)
 //   - 2C: 1-pass INT8 K_SG=4 / K_SG=2 for nr <= 2048 inside existing R >= 128 INT8 path (0 B split-K partials)
@@ -11,7 +11,7 @@
 
 namespace strata::poly {
 
-/// Opt-in gate (STRATA_METAL_A10_1PASS_FUSE, tri-state -1=auto/0=off/1=on; default OFF on all tiers).
+/// Gate (STRATA_METAL_A10_1PASS_FUSE, tri-state -1=auto/0=off/1=on; default ON on apple10-ultra-96g+, OFF elsewhere).
 /// Returns true only when STRATA_METAL_AUTOTUNE != 0, flag/tier resolves on, optimize() is true,
 /// hardware is Apple10 with Metal4Mpp (!force_m3), and all 10 Metal 4 pipelines compile cleanly.
 /// When disabled or ineligible: compiles 0 pipelines and allocates 0 bytes.

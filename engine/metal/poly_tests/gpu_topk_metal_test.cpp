@@ -1,5 +1,5 @@
-// metal/poly_tests/gpu_topk_metal_test.cpp - Verification & Gate 0 micro-benchmark suite for opt-in
-// Metal GPU exact top-64 logits selection (STRATA_POLY_GPU_TOPK=1):
+// metal/poly_tests/gpu_topk_metal_test.cpp - Verification & Gate 0 micro-benchmark suite for
+// Metal GPU exact top-64 logits selection (STRATA_POLY_GPU_TOPK; default ON on apple10-ultra-96g+, OFF elsewhere):
 //   1. Bit-exact top-64 equality vs CPU full sort across n_vocab={1, 17, 64, 1024, 248320}
 //      and rows={1, 5, 64, 256}, sub-slice offset (r0 > 0) parity, invalid-arg & override checks.
 //   2. Exact tie-breaking (duplicate floats -> lowest token ID wins), including cross-slice,
@@ -15,6 +15,7 @@
 #define STRATA_POLY_SAMPLER_STANDALONE 1
 
 #include "gpu_topk.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "sampler.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
@@ -439,15 +440,58 @@ void test_gpu_exact_shapes() {
     check(!gpu_topk_rows(&dummy, 64, 1, nullptr, &dummy_out, nullptr), "null scratch returns false");
     check(!gpu_topk_rows(&dummy, 64, 1, &dummy, nullptr, nullptr), "null out returns false");
 
-    const char* raw_env = std::getenv("STRATA_POLY_GPU_TOPK");
-    if (!raw_env || !*raw_env) {
-        check(!gpu_topk_enabled(), "default OFF when STRATA_POLY_GPU_TOPK is unset");
+    // Synthetic topology-pinned policy checks (never depend on live host GPU/RAM).
+    {
+        namespace md = strata::poly::metal_detail;
+        constexpr uint64_t kGiB = uint64_t(1) << 30;
+        auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = a11;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * kGiB;
+            return t;
+        };
+        const md::MetalHwTopo a9_m4_16g      = make_topo(false, false, 16, 10,  16);
+        const md::MetalHwTopo a9_m3_24g      = make_topo(false, false, 15, 10,  24);
+        const md::MetalHwTopo a10_m5_16g     = make_topo(true,  false, 17,  8,  16);
+        const md::MetalHwTopo a10_pro_64g    = make_topo(true,  false, 17, 20,  64);
+        const md::MetalHwTopo a10_max_128g   = make_topo(true,  false, 17, 40, 128);
+        const md::MetalHwTopo a10_ultra_96g  = make_topo(true,  false, 17, 48,  96);
+        const md::MetalHwTopo a10_ultra_256g = make_topo(true,  false, 17, 64, 256);
+        const md::MetalHwTopo a11_256g       = make_topo(true,  true,  18, 64, 256);
+
+        if (md::parse_optional_bool_env("STRATA_POLY_GPU_TOPK") < 0) {
+            gpu_topk_set_override(-1);
+            md::set_metal_autotune_override_for_test(1);
+            for (const md::MetalHwTopo& t : {a9_m4_16g, a9_m3_24g, a10_m5_16g, a10_pro_64g, a10_max_128g, a11_256g}) {
+                md::set_hw_topo_override_for_test(&t);
+                check(!gpu_topk_enabled(), "non-Ultra tier default OFF when STRATA_POLY_GPU_TOPK is unset");
+            }
+            for (const md::MetalHwTopo& t : {a10_ultra_96g, a10_ultra_256g}) {
+                md::set_hw_topo_override_for_test(&t);
+                check(gpu_topk_enabled(), "apple10-ultra-96g+ default ON under autotune=1 when env is unset");
+                md::set_metal_autotune_override_for_test(0);
+                check(!gpu_topk_enabled(), "apple10-ultra-96g+ rolls back OFF under STRATA_METAL_AUTOTUNE=0");
+                md::set_metal_autotune_override_for_test(1);
+            }
+        }
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        gpu_topk_set_override(0);
+        check(!gpu_topk_enabled(), "override(0) disables gpu_topk even on apple10-ultra-96g+");
+        gpu_topk_set_override(1);
+        check(gpu_topk_enabled(), "override(1) enables gpu_topk");
+        md::set_hw_topo_override_for_test(&a9_m4_16g);
+        md::set_metal_autotune_override_for_test(0);
+        check(gpu_topk_enabled(), "override(1) enables gpu_topk on non-Ultra / autotune=0");
+        gpu_topk_set_override(0);
+        check(!gpu_topk_enabled(), "override(0) disables gpu_topk on non-Ultra");
+        gpu_topk_set_override(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
     }
-    gpu_topk_set_override(0);
-    check(!gpu_topk_enabled(), "override(0) disables gpu_topk");
-    gpu_topk_set_override(1);
-    check(gpu_topk_enabled(), "override(1) enables gpu_topk");
-    gpu_topk_set_override(-1);
 
     const int vocabs[] = {1, 17, 64, 1024, 248320};
     const int row_counts[] = {1, 5, 64, 256};

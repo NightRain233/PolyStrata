@@ -543,14 +543,69 @@ int test_policy_and_splits(bool is_a10, bool has_m4) {
         }
     };
 
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * kGiB;
+        return t;
+    };
+    const md::MetalHwTopo a9_m4_16g      = make_topo(false, false, 16, 10,  16);
+    const md::MetalHwTopo a10_m5_16g     = make_topo(true,  false, 17,  8,  16);
+    const md::MetalHwTopo a10_pro_64g    = make_topo(true,  false, 17, 20,  64);
+    const md::MetalHwTopo a10_max_128g   = make_topo(true,  false, 17, 40, 128);
+    const md::MetalHwTopo a10_ultra_256g = make_topo(true,  false, 17, 64, 256);
+    const md::MetalHwTopo a11_256g       = make_topo(true,  true,  18, 64, 256);
+
+    struct PolicyResetGuard {
+        ~PolicyResetGuard() {
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+            p::metal_qsa_a10_nvfp4_pfx_f16_set_override(-1);
+            p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+        }
+    } policy_guard;
+
     g::metal::set_optimize(true);
+    p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
     p::metal_qsa_a10_nvfp4_pfx_f16_set_override(-1);
-    if (md::parse_optional_bool_env("STRATA_METAL_QSA_NVFP4_PFX_F16") <= 0) {
-        expect(!md::metal_tier_defaults_now().qsa_nvfp4_pfx_f16, "tier default must be OFF on all tiers");
-        expect(!p::metal_qsa_a10_nvfp4_pfx_f16_enabled(), "QSA_NVFP4_PFX_F16 must be Default-OFF");
+
+    // Pure synthetic tier-default checks (independent of live host GPU/RAM).
+    for (const md::MetalHwTopo& t : {a9_m4_16g, a10_m5_16g, a10_pro_64g, a10_max_128g, a11_256g}) {
+        expect(!md::metal_tier_defaults(t, true).qsa_nvfp4_pfx_f16, "non-Ultra tier default must be OFF");
+        expect(!md::metal_tier_defaults(t, false).qsa_nvfp4_pfx_f16, "non-Ultra AUTOTUNE=0 default must be OFF");
+    }
+    expect(md::metal_tier_defaults(a10_ultra_256g, true).qsa_nvfp4_pfx_f16, "apple10-ultra-96g+ default must be ON");
+    expect(!md::metal_tier_defaults(a10_ultra_256g, false).qsa_nvfp4_pfx_f16, "apple10-ultra-96g+ AUTOTUNE=0 must be OFF");
+
+    if (md::parse_optional_bool_env("STRATA_METAL_QSA_NVFP4_PFX_F16") < 0) {
+        // Non-Ultra synthetic tiers stay OFF under autotune=1 (0 PSO compilation).
+        md::set_metal_autotune_override_for_test(1);
+        for (const md::MetalHwTopo& t : {a9_m4_16g, a10_m5_16g, a10_pro_64g, a10_max_128g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::qsa_a10_nvfp4_pfx_f16_flag_on(), "non-Ultra tier must keep QSA_NVFP4_PFX_F16 flag OFF");
+            expect(!p::metal_qsa_a10_nvfp4_pfx_f16_enabled(), "non-Ultra tier must keep QSA_NVFP4_PFX_F16 OFF");
+        }
+        // apple10-ultra-96g+ defaults ON under autotune=1 and rolls back cleanly under AUTOTUNE=0 / force_m3 / override=0.
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        expect(md::qsa_a10_nvfp4_pfx_f16_flag_on(), "apple10-ultra-96g+ must default QSA_NVFP4_PFX_F16 flag ON");
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_qsa_a10_nvfp4_pfx_f16_enabled(), "STRATA_METAL_FORCE_M3=1 must disable QSA_NVFP4_PFX_F16");
+        md::set_metal_force_m3_override_for_test(-1);
+        if (is_a10 && has_m4 && !md::metal_force_m3_enabled() &&
+            md::parse_optional_bool_env("STRATA_METAL_QSA_A10_NVFP4_MPP") != 0) {
+            expect(p::metal_qsa_a10_nvfp4_pfx_f16_enabled(),
+                   "apple10-ultra-96g+ must enable QSA_NVFP4_PFX_F16 by default on Apple10 Metal 4");
+        }
         md::set_metal_autotune_override_for_test(0);
-        expect(!p::metal_qsa_a10_nvfp4_pfx_f16_enabled(), "AUTOTUNE=0 must keep QSA_NVFP4_PFX_F16 OFF");
+        expect(!md::qsa_a10_nvfp4_pfx_f16_flag_on(), "AUTOTUNE=0 must keep QSA_NVFP4_PFX_F16 flag OFF on Ultra");
+        expect(!p::metal_qsa_a10_nvfp4_pfx_f16_enabled(), "AUTOTUNE=0 must keep QSA_NVFP4_PFX_F16 OFF on Ultra");
         md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
     }
 
     // Calibrated vs baseline split-K verification
