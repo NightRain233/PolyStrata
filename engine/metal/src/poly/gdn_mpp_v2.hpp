@@ -20,6 +20,10 @@ void metal_prefill_a10_gdn_set_override(int mode) noexcept;
 /// Compiles 0 pipelines and allocates 0 bytes when disabled or on non-Apple10.
 bool metal_prefill_a10_gdn_enabled() noexcept;
 
+/// True iff metal_prefill_a10_gdn_enabled() is true and the core gdn_mpp_v2.metal pipelines are ready.
+/// Compiles 0 pipelines and allocates 0 bytes when disabled or on non-Apple10.
+bool metal_gdn_mpp_v2_ready() noexcept;
+
 /// Test-only runtime override for STRATA_METAL_GDN_V2_FP16_OUT (-1 = env default, 0 = off, 1 = on).
 void metal_gdn_mpp_v2_fp16_out_set_override(int mode) noexcept;
 

@@ -681,8 +681,8 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
             self.assertEqual(Vision({**base, "elastic_mib": 2500}, lazy=True).elastic_mib, 2500)
             self.assertEqual(Vision({**base, "elastic_mib": 768}, lazy=True).elastic_mib, 768)
 
-            # > 24 GiB Macs and unknown RAM keep default toggle OFF.
-            for ram_bytes in (25 * (1 << 30), 32 * (1 << 30), 64 * (1 << 30), None):
+            # 25..32 GiB Macs and unknown RAM keep elastic, release, and fast_warmup OFF.
+            for ram_bytes in (25 * (1 << 30), 32 * (1 << 30), None):
                 with self.subTest(ram_bytes=ram_bytes), mock.patch.object(S, "_darwin_total_ram_bytes", return_value=ram_bytes):
                     self.assertFalse(S.vision_on_demand_by_default(mac_cfg))
                     self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "args": ["--max-context", "8192", "--vision"]}))
@@ -690,6 +690,67 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
                     self.assertNotIn("elastic", untouched["vision"])
                     self.assertNotIn("elastic_release_after_encode", untouched["vision"])
                     self.assertNotIn("fast_warmup", untouched["vision"])
+
+            # >= 64 GiB Macs stay non-elastic (elastic & elastic_release_after_encode absent)
+            # while auto-enabling fast_warmup=True for Metal GPU strata-vision, honoring explicit overrides.
+            for ram_bytes in (64 * (1 << 30), 128 * (1 << 30), 256 * (1 << 30)):
+                with self.subTest(ram_bytes=ram_bytes), mock.patch.object(S, "_darwin_total_ram_bytes", return_value=ram_bytes):
+                    self.assertFalse(S.vision_on_demand_by_default(mac_cfg))
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "args": ["--max-context", "8192", "--vision"]}))
+
+                    orig_vis = dict(mac_cfg["vision"])
+                    applied_hi = S.apply_vision_defaults({**mac_cfg, "vision": orig_vis})
+                    self.assertNotIn("fast_warmup", orig_vis)  # original dict is copied, not mutated in place
+                    self.assertNotIn("elastic", applied_hi["vision"])
+                    self.assertNotIn("elastic_release_after_encode", applied_hi["vision"])
+                    self.assertIs(applied_hi["vision"]["fast_warmup"], True)
+
+                    applied_none_be = S.apply_vision_defaults({**mac_cfg, "backend": None, "vision": dict(mac_cfg["vision"])})
+                    self.assertNotIn("elastic", applied_none_be["vision"])
+                    self.assertNotIn("elastic_release_after_encode", applied_none_be["vision"])
+                    self.assertIs(applied_none_be["vision"]["fast_warmup"], True)
+
+                    applied_comp = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "exe": "component:engine/strata-vision"},
+                    })
+                    self.assertIs(applied_comp["vision"]["fast_warmup"], True)
+
+                    opt_out_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": False},
+                    })
+                    self.assertNotIn("elastic", opt_out_fw["vision"])
+                    self.assertIs(opt_out_fw["vision"]["fast_warmup"], False)
+
+                    opt_none_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": None},
+                    })
+                    self.assertNotIn("elastic", opt_none_fw["vision"])
+                    self.assertIsNone(opt_none_fw["vision"]["fast_warmup"])
+
+                    cpu_reader = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "gpu": False},
+                    })
+                    self.assertNotIn("fast_warmup", cpu_reader["vision"])
+
+                    cuda_be = S.apply_vision_defaults({
+                        **mac_cfg, "backend": "cuda", "vision": dict(mac_cfg["vision"]),
+                    })
+                    self.assertNotIn("fast_warmup", cuda_be["vision"])
+
+                    hip_be = S.apply_vision_defaults({
+                        **mac_cfg, "backend": "hip", "vision": dict(mac_cfg["vision"]),
+                    })
+                    self.assertNotIn("fast_warmup", hip_be["vision"])
+
+                    pinned_dev = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "cuda_device": 0},
+                    })
+                    self.assertNotIn("fast_warmup", pinned_dev["vision"])
+
+                    non_sv_exe = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "exe": "/e/strata-vision-hip"},
+                    })
+                    self.assertNotIn("fast_warmup", non_sv_exe["vision"])
 
             # <= 24 GiB Macs (16 GiB, 24 GiB) auto-enable elastic + immediate post-encode release,
             # including with --batch 2 and --kv-grow, without injecting vram_elastic or --vram-reserve-mib.

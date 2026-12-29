@@ -8635,7 +8635,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // fall through to the safe fits-checked block below (lines 4295+) so >16 sequences are never silently truncated.
 #if defined(STRATA_GPU_METAL)
     const bool a10_gdn_wide =
-        opt_.metal_optimize && poly::metal_dense_a10_enabled() &&
+        opt_.metal_optimize && in_pass_mark_row_ == 0 && poly::metal_dense_a10_enabled() &&
         n >= 16 && n <= poly::metal_a10_max_decode_rows() && n < kStageRows;
     int rows_of_n_seqs = 0;
     if (rows_of_) {
@@ -9575,6 +9575,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // Opt-in Apple10 Metal 4 fused zero-split_2d GDN prefill (STRATA_METAL_PREFILL_A10_GDN, default 1 when
     // STRATA_METAL_PREFILL_A10=1 on Apple10; WY V3 via STRATA_METAL_GDN_WY_V3=1; FP16 out via
     // STRATA_METAL_GDN_V2_FP16_OUT=1). Falls back cleanly to STRATA_METAL_GDN_STRIDED / standard GDN when disabled.
+    const bool do_in_pass_mark = (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_ != nullptr);
     if (!rows_of_ && !recording_ && !snap_bits_ && !opt_.dump && opt_.metal_optimize &&
         poly::metal_prefill_a10_gdn_enabled() && n >= 16 && s_dim_ == 128 &&
         k_heads_ > 0 && v_heads_ > 0 && (v_heads_ % k_heads_) == 0) {
@@ -9586,6 +9587,22 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         const float* a_src = B.beta_alpha.p ? (beta_alpha_ + v_heads_) : alpha_;
         const float* b_src = B.beta_alpha.p ? beta_alpha_ : beta_;
         const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+        const auto run_tail_strided = [&](int m1, int m2) {
+            float* a_mut = B.beta_alpha.p ? (beta_alpha_ + v_heads_) : alpha_;
+            float* b_mut = B.beta_alpha.p ? beta_alpha_ : beta_;
+            const int x_stride = (qkv_str == conv_dim_) ? 0 : qkv_str;
+            const int z_stride = (z_str == d_inner_) ? 0 : z_str;
+            const int ab_stride = (ab_str == v_heads_) ? 0 : ab_str;
+            conv4_silu_strided(qkv_src + (size_t) m1 * (size_t) qkv_str, x_stride, S.past, fp(B.conv), qkv_,
+                               conv_dim_, m2, st_, nullptr, 0, 0, (int) snap_dtype_, nullptr);
+            gdn_step_sigmoid_strided(qkv_, a_mut + (size_t) m1 * (size_t) ab_str,
+                                     b_mut + (size_t) m1 * (size_t) ab_str, ab_stride,
+                                     fp(B.dt), fp(B.a), S.s,
+                                     z_src + (size_t) m1 * (size_t) z_str, z_stride,
+                                     fp(B.o_norm), gated_ + (size_t) m1 * (size_t) d_inner_, nullptr,
+                                     s_dim_, v_heads_, k_heads_, m2, rms_eps_, st_,
+                                     nullptr, 0, 0, (int) snap_dtype_, nullptr);
+        };
         if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows) {
             ensure_metal_mqx_buffer(n);
         }
@@ -9599,23 +9616,78 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             !(half_sum_guard_ && Mmq::half_sums((int) B.wo.type)) &&
             !prompt_lent_ && !work_lent_) {
             drop_held_x();
-            if (poly::metal_gdn_mpp_v2_prefill_h16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
-                                                   fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
-                                                   mqx_, s_dim_, v_heads_, k_heads_, n, rms_eps_,
-                                                   /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+            if (do_in_pass_mark) {
+                const int m1 = in_pass_mark_row_;
+                const int m2 = n - m1;
+                if (poly::metal_gdn_mpp_v2_prefill_h16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                                       fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                                       mqx_, s_dim_, v_heads_, k_heads_, m1, rms_eps_,
+                                                       /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+                    save_gdn_state_at(S, in_pass_mark_dst_);
+                    uint16_t* const mqx_tail = static_cast<uint16_t*>(mqx_) + (size_t) m1 * (size_t) d_inner_;
+                    if (m2 >= 16) {
+                        if (!poly::metal_gdn_mpp_v2_prefill_h16(
+                                qkv_src + (size_t) m1 * (size_t) qkv_str, qkv_str,
+                                z_src + (size_t) m1 * (size_t) z_str, z_str,
+                                a_src + (size_t) m1 * (size_t) ab_str, b_src + (size_t) m1 * (size_t) ab_str, ab_str,
+                                fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                mqx_tail, s_dim_, v_heads_, k_heads_, m2, rms_eps_,
+                                /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+                            throw std::logic_error("gdn: in-pass mark tail metal_gdn_mpp_v2_prefill_h16 failed");
+                        }
+                    } else {
+                        run_tail_strided(m1, m2);
+                        to_half(gated_ + (size_t) m1 * (size_t) d_inner_, mqx_tail, d_inner_, d_inner_, m2, st_);
+                    }
+                    same.reset();
+                    lin_half(B.wo, gated_, ao_, n, mqx_);
+                    return;
+                }
+            } else if (poly::metal_gdn_mpp_v2_prefill_h16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                                          fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                                          mqx_, s_dim_, v_heads_, k_heads_, n, rms_eps_,
+                                                          /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
                 same.reset();
                 lin_half(B.wo, gated_, ao_, n, mqx_);
                 return;
             }
         }
-        if (poly::metal_gdn_mpp_v2_prefill(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
-                                           fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
-                                           gated_, s_dim_, v_heads_, k_heads_, n, rms_eps_,
-                                           /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+        if (do_in_pass_mark) {
+            const int m1 = in_pass_mark_row_;
+            const int m2 = n - m1;
+            if (poly::metal_gdn_mpp_v2_prefill(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                               fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                               gated_, s_dim_, v_heads_, k_heads_, m1, rms_eps_,
+                                               /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+                save_gdn_state_at(S, in_pass_mark_dst_);
+                if (m2 >= 16) {
+                    if (!poly::metal_gdn_mpp_v2_prefill(
+                            qkv_src + (size_t) m1 * (size_t) qkv_str, qkv_str,
+                            z_src + (size_t) m1 * (size_t) z_str, z_str,
+                            a_src + (size_t) m1 * (size_t) ab_str, b_src + (size_t) m1 * (size_t) ab_str, ab_str,
+                            fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                            gated_ + (size_t) m1 * (size_t) d_inner_, s_dim_, v_heads_, k_heads_, m2, rms_eps_,
+                            /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+                        throw std::logic_error("gdn: in-pass mark tail metal_gdn_mpp_v2_prefill failed");
+                    }
+                } else {
+                    run_tail_strided(m1, m2);
+                }
+                same.reset();
+                lin(B.wo, gated_, ao_, n);
+                return;
+            }
+        } else if (poly::metal_gdn_mpp_v2_prefill(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                                  fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                                  gated_, s_dim_, v_heads_, k_heads_, n, rms_eps_,
+                                                  /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
             same.reset();
             lin(B.wo, gated_, ao_, n);
             return;
         }
+    }
+    if (do_in_pass_mark) {
+        throw std::logic_error("gdn: in-pass mark requires metal_gdn_mpp_v2_prefill");
     }
 #endif
 
@@ -12431,9 +12503,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     ck(cudaMemcpyAsync(dst, idx_kraw_, (size_t) n * (size_t) idx_dim_ * sizeof(float),
                                        cudaMemcpyDeviceToDevice, cs(st_)), "qsa tree kraw stash");
                     idx_pool_done = true;
-                } else if (n <= kIdxRawRing - B.idx_block) {
+                } else if (in_pass_mark_row_ == 0 && n <= kIdxRawRing - B.idx_block) {
                     // q4_idx_store_pool is single-dispatch only for n <= kIdxRawRing - idx_block (32 - idx_block);
-                    // larger n launches pool_only -> save_tail with a WAR hazard on idx_raw_ring, so defer outside ParallelScope.
+                    // larger n (or in-pass mark splits) launch multi-step updates with a WAR hazard on idx_raw_ring, so defer outside ParallelScope.
                     idx_store_pool(B, S, pos, n);
                     idx_pool_done = true;
                 }
@@ -24743,16 +24815,62 @@ void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
 
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     PleWarmer::PauseGuard ple_pause(ple_warmer_);
+    const int saved_mark_row = in_pass_mark_row_;
+    uint8_t* const saved_mark_dst = in_pass_mark_dst_;
+    struct InPassMarkRestore {
+        int& row;
+        uint8_t*& dst;
+        int prev_row;
+        uint8_t* prev_dst;
+        ~InPassMarkRestore() {
+            row = prev_row;
+            dst = prev_dst;
+        }
+    } mark_restore{in_pass_mark_row_, in_pass_mark_dst_, saved_mark_row, saved_mark_dst};
+    in_pass_mark_row_ = 0;
+    in_pass_mark_dst_ = nullptr;
+
+    const bool need_draft_mark = (saved_mark_row > 0 && saved_mark_row < n && saved_mark_dst != nullptr);
+    const auto save_draft_qsa_mark = [&](int64_t mark_pos) {
+        if ((size_t) n_layer_ < blocks_.size() && (size_t) n_layer_ < slots_.size()) {
+            const Block& DB = blocks_[(size_t) n_layer_];
+            const CacheSlot& DS = slots_[(size_t) n_layer_];
+            if (!DB.gdn && DB.idx_block > 0 && !basinkv_on() && DS.idx_raw_ring) {
+                save_qsa_idx_state_at(DB, DS, mark_pos, saved_mark_dst);
+            }
+        }
+    };
+
     const size_t dh = (size_t) hc_dim_;
     if (draft_pos_ < pos_) {
         zero_draft_gap(draft_pos_, pos_ + n);
+        if (need_draft_mark) save_draft_qsa_mark(pos_ + saved_mark_row);
     } else if (block_layer_ && first < n) {
+        bool saved_draft_mark = false;
+        if (need_draft_mark && saved_mark_row <= first) {
+            save_draft_qsa_mark(pos_ + saved_mark_row);
+            saved_draft_mark = true;
+        }
         const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)));
         for (int at = first; at < n; at += step_cap) {
             const int m = std::min(step_cap, n - at);
+            const bool mark_inside =
+                need_draft_mark && !saved_draft_mark && saved_mark_row > at && saved_mark_row < at + m;
+            in_pass_mark_row_ = mark_inside ? (saved_mark_row - at) : 0;
+            in_pass_mark_dst_ = mark_inside ? saved_mark_dst : nullptr;
             draft_input_q4(tokens + at, pos_ + at, hn_ + (size_t) at * dh, m);
             block_rows(pos_ + at, m);
+            in_pass_mark_row_ = 0;
+            in_pass_mark_dst_ = nullptr;
+            if (mark_inside) {
+                saved_draft_mark = true;
+            } else if (need_draft_mark && !saved_draft_mark && saved_mark_row == at + m) {
+                save_draft_qsa_mark(pos_ + saved_mark_row);
+                saved_draft_mark = true;
+            }
         }
+    } else if (need_draft_mark) {
+        save_draft_qsa_mark(pos_ + saved_mark_row);
     }
     copy2(hn_ + (size_t) n * dh, hn_, hc_dim_, nullptr, nullptr, 0, st_);
     draft_pos_ = pos_ + n;
@@ -26525,6 +26643,25 @@ bool Qwen4::supports_in_pass_mark(int call_rows, int mark_row) const noexcept {
             return false;
         }
     }
+    return true;
+#elif defined(STRATA_GPU_METAL)
+    static const bool in_pass_on = [] {
+        const char* v = std::getenv("STRATA_POLY_IN_PASS_MARK");
+        return !(v && v[0] == '0');
+    }();
+    if (!in_pass_on) return false;
+    const int rem = call_rows - mark_row;
+    if (loop_on() || recording_ || snap_bits_ || gdn_state_bf16_ || opt_.dump || !images_.empty() ||
+        prompt_lent_ || work_lent_ || !opt_.metal_optimize || !poly::metal_prefill_a10_gdn_enabled() ||
+        !poly::metal_gdn_mpp_v2_ready() || !metal_gdn_strided_enabled()) {
+        return false;
+    }
+    if (mark_row < 16 || rem < 1 || rem > 24 || call_rows > rows_ || call_rows > buf_rows_ || call_rows < 17) {
+        return false;
+    }
+    if (has_ple_ && (ple_ngram_ + rem > kPleRing)) return false;
+    if (s_dim_ != 128 || k_heads_ <= 0 || v_heads_ <= 0 || (v_heads_ % k_heads_) != 0) return false;
+    if (qkv_ == nullptr || gated_ == nullptr) return false;
     return true;
 #else
     (void) call_rows;

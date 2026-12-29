@@ -23922,7 +23922,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 Metal 4 pure-lossless FP16 TileQ8_0_K8 dense decode GEMM (register-direct cooperative rw, zero sB TGSM, sk=1, zero atomics; Engine dispatches rows in [17, 127] to eliminate the R=65..127 dead zone while preserving dense_i8_r256_opt at R >= 128, and direct kernel callers support rows <= 256; fails closed with 0 B scratch and 0 PSOs when disabled or on non-Apple10; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Apple10 Metal 4 pure-lossless FP16 TileQ8_0_K8 dense decode GEMM (register-direct cooperative rw, zero sB TGSM, sk=1, zero atomics; Engine dispatches rows in [17, 127] to eliminate the R=65..127 dead zone while preserving dense_i8_r256_opt at R >= 128, and direct kernel callers support rows <= 256; fails closed with 0 B scratch and 0 PSOs when disabled or on non-Apple10; default OFF / 0). Default ON on verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+) and Ultra >= 96 GiB (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, <= 48 GiB / unmeasured Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24374,7 +24374,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path (FP32-FMA simt_k8_h16 k4_r4/k1_r6/k4_r6/k1_r8 + pair-aligned pipelined pipe_16_k8_d for M=8..16; fails closed on non-Apple10). Default ON on Metal verified Apple10 high-RAM Ultra (>= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on <= 64 GiB / <= 40-core Apple10, other Metal tiers, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in (=1, default OFF) Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path (FP32-FMA simt_k8_h16 k4_r4/k1_r6/k4_r6/k1_r8 + pair-aligned pipelined pipe_16_k8_d for M=8..16; fails closed on non-Apple10). Default ON on Metal verified Apple10 Pro >= 64 GiB (16..24 GPU cores, >= 64 GiB RAM, apple10-64g+) and Ultra >= 96 GiB (>= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on Layer 1 apple10-base-64g+, unmeasured Apple10 tiers, other Metal tiers, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33537,7 +33537,7 @@
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Warm one-token graphs before serving. Follows autotune. Set to 0 to skip warmup.",
+   "note": "Warm one-token graphs (and extended draft + window 4/8 speculative graphs on apple10-64g+) before serving. Follows autotune. Set to 0 to skip warmup.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54795,13 +54795,20 @@
   {
    "name": "STRATA_POLY_IN_PASS_MARK",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 20273,
+     "line": 26620,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 26649,
+     "backend": "metal",
      "fn": "getenv"
     }
    ],
@@ -54821,7 +54828,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "hip/poly",
-   "note": "Merge trailing prompt marks (e.g. 5-token turn_at chat headers) into the final prefill pass via in-pass recurrent-state snapshots (default ON on HIP Qwen4; =0 splits into two passes).",
+   "note": "Merge trailing prompt marks (e.g. 5-token turn_at chat headers) into the final prefill pass via in-pass recurrent-state snapshots (default ON on HIP and Apple10 Metal Qwen4; =0 splits into two passes).",
    "retire_after": "",
    "retired_in": ""
   },

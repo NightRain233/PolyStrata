@@ -280,26 +280,29 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
         expect(!md::dense_a10_b64_pipelines_probed(), "autotune=0 warm must compile 0 pipelines");
         expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "autotune=0 warm must allocate 0 bytes");
 
-        // Synthetic tier matrix: Ultra+autotune=1 ON (flag_on only, keeping pipelines/scratch cold);
-        // Ultra+autotune=0 and all non-Ultra tiers strictly OFF with 0 pipelines and 0 bytes.
-        md::set_hw_topo_override_for_test(&ultra_256g);
-        md::set_metal_autotune_override_for_test(1);
-        expect(md::dense_a10_b64_flag_on(), "apple10-ultra-96g+ autotune=1 must enable flag");
-        md::set_metal_autotune_override_for_test(0);
-        expect(!md::dense_a10_b64_flag_on(), "apple10-ultra-96g+ autotune=0 must roll flag back to OFF");
-        expect(!p::metal_dense_a10_b64_enabled(), "apple10-ultra-96g+ autotune=0 must disable enabled()");
-        p::warm_dense_a10_b64_pipelines();
-        expect(!md::dense_a10_b64_pipelines_probed(), "Ultra autotune=0 warm must compile 0 pipelines");
-        expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "Ultra autotune=0 warm must allocate 0 bytes");
+        // Synthetic tier matrix: verified apple10-ultra-96g+ and apple10-64g+ under autotune=1 ON
+        // (flag_on only, keeping pipelines/scratch cold); autotune=0 and all unmeasured tiers strictly
+        // OFF with 0 pipelines and 0 bytes.
+        for (const auto& t : {ultra_256g, pro_64g}) {
+            md::set_hw_topo_override_for_test(&t);
+            md::set_metal_autotune_override_for_test(1);
+            expect(md::dense_a10_b64_flag_on(), "verified apple10-ultra-96g+/apple10-64g+ autotune=1 must enable flag");
+            md::set_metal_autotune_override_for_test(0);
+            expect(!md::dense_a10_b64_flag_on(), "verified tier autotune=0 must roll flag back to OFF");
+            expect(!p::metal_dense_a10_b64_enabled(), "verified tier autotune=0 must disable enabled()");
+            p::warm_dense_a10_b64_pipelines();
+            expect(!md::dense_a10_b64_pipelines_probed(), "verified tier autotune=0 warm must compile 0 pipelines");
+            expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "verified tier autotune=0 warm must allocate 0 bytes");
+        }
 
         md::set_metal_autotune_override_for_test(1);
-        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+        for (const auto& t : {max_40c_64g, m5_16g, m4_16g, a11_256g}) {
             md::set_hw_topo_override_for_test(&t);
-            expect(!md::dense_a10_b64_flag_on(), "non-Ultra tier must keep dense_a10_b64 flag OFF");
-            expect(!p::metal_dense_a10_b64_enabled(), "non-Ultra tier must keep dense_a10_b64 disabled");
+            expect(!md::dense_a10_b64_flag_on(), "unmeasured/non-verified tier must keep dense_a10_b64 flag OFF");
+            expect(!p::metal_dense_a10_b64_enabled(), "unmeasured/non-verified tier must keep dense_a10_b64 disabled");
             p::warm_dense_a10_b64_pipelines();
-            expect(!md::dense_a10_b64_pipelines_probed(), "non-Ultra warm must compile 0 pipelines");
-            expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "non-Ultra warm must allocate 0 bytes");
+            expect(!md::dense_a10_b64_pipelines_probed(), "unmeasured tier warm must compile 0 pipelines");
+            expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "unmeasured tier warm must allocate 0 bytes");
         }
     }
     if (!expect_on) {
