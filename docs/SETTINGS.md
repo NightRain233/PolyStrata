@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (589)
+## Switches you can turn on (594)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -421,6 +421,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_DRAFT_SCREEN` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_DRAW_TEMP` | number | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_EXTRA_VRAM_MIB` | number | NVIDIA and AMD | - |
+| `STRATA_POLY_FAIR_NO_PREEMPT_MS` | number | NVIDIA and AMD, Intel Arc, Mac | - |
 | `STRATA_POLY_GR_DOWN_MMA` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HC_FP8` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_HIP_NPU` | on / off | NVIDIA and AMD | - |
@@ -431,6 +432,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_HYBRID_DF2` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_INKLING_BELL_MULTI` | on / off | NVIDIA, Mac | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_KV_COW_MAX_TAIL` | text | NVIDIA and AMD | - |
+| `STRATA_POLY_LAZY_BATCH_KV_COMMIT` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_LEVIATHAN` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_LEVIATHAN_DCUT` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_LM_HEAD_SM120` | on / off | NVIDIA and AMD | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
@@ -449,9 +451,11 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_PREFILL_MAX_CHUNK` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PREFILL_MIN_CHUNK` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PREFILL_SLICE_MS` | number | NVIDIA and AMD | - |
+| `STRATA_POLY_PREFILL_UL_MIN_CHUNK` | number | NVIDIA and AMD, Intel Arc, Mac | - |
 | `STRATA_POLY_Q8_PREFILL_GRP` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_Q8_TMA_BK64_NARROW` | on / off | NVIDIA | - |
 | `STRATA_POLY_QWEN4_DF2_GPU_RING` | text | NVIDIA | - |
+| `STRATA_POLY_SHARED_HN_SCRATCH` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_SHARED_PREFIX_BIND` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_SME_MIN_ROWS` | text | Mac | - |
 | `STRATA_POLY_SME_PREFILL` | text | Mac | [DETAILS.md](DETAILS.md) |
@@ -608,7 +612,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (545)
+## Switches that go back to earlier behaviour (547)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -833,6 +837,7 @@ version made it the default.
 | `STRATA_METAL_QSA_NVFP4_FAST` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_PREFILL_V3` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_PREFILL_V3_FAST` | on / off | Mac | - | - |
+| `STRATA_METAL_QSA_SCORE_M3_U16` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_SCORE_R256` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_SCORE_R256_GROUPED` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_SCORE_SIMT_R` | on / off | Mac | - | - |
@@ -966,6 +971,7 @@ version made it the default.
 | `STRATA_POLY_CUDA_PINNED_PARK` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_PINNED_PARK_MIB` | number | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_STEP_R64` | on / off | NVIDIA | - | - |
+| `STRATA_POLY_CUDA_VMM_INPLACE_RESIZE` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_DEFER_GR` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_DEMOTE_RECLAIM` | on / off | NVIDIA and AMD, Mac | - | - |
 | `STRATA_POLY_DENSE_Q8_REQUANT` | on / off | NVIDIA and AMD | - | - |
