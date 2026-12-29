@@ -73,6 +73,8 @@ static_assert(noexcept(metal_m3_system_opt_enabled_for(hw_topo(), true, true)),
 static_assert(noexcept(metal_m3_system_opt_enabled()), "metal_m3_system_opt_enabled() must be noexcept");
 static_assert(noexcept(metal_kv_cold_interleave_policy(-1, true, hw_topo(), true)),
               "metal_kv_cold_interleave_policy() must be noexcept");
+static_assert(noexcept(metal_disk_kv_direct_mount_policy(-1, true, hw_topo(), false)),
+              "metal_disk_kv_direct_mount_policy() must be noexcept");
 static_assert(noexcept(is_apple9_base_tier(hw_topo())), "is_apple9_base_tier() must be noexcept");
 static_assert(noexcept(is_apple9_stream_base_tier(hw_topo())), "is_apple9_stream_base_tier() must be noexcept");
 static_assert(noexcept(is_apple9_stream_base_tier(hw_topo(), uint64_t(0))), "is_apple9_stream_base_tier(topo, ram) must be noexcept");
@@ -811,6 +813,8 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.hk_flat_prefill);
     CHECK(!d.bco_multi_wave);
     CHECK(!d.metal_agg_bco);
+    CHECK(!d.aimd_uma);
+    CHECK(!d.disk_kv_direct_mount);
     CHECK(d.moe_agg_window == 0);
     // Apple10 Phase 4B Verified Suite (23 shared Apple10 + 4 Pro-only + 14 Ultra-only; grow_fast_load checked above)
     CHECK(!d.dense_a10_widem);
@@ -985,6 +989,8 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(!d.hk_flat_prefill);
     CHECK(!d.bco_multi_wave);
     CHECK(!d.metal_agg_bco);
+    CHECK(!d.aimd_uma);
+    CHECK(!d.disk_kv_direct_mount);
     CHECK(d.moe_agg_window == 0);
     // Apple10 Phase 4B Verified Suite: 22 Layer-1 HighRAM fields ON + Layer-2 df2_batch_early_commit (verified_l2)
     CHECK(d.gr_a10_widem);
@@ -1223,6 +1229,8 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.hk_flat_prefill);
         CHECK(d.bco_multi_wave);
         CHECK(d.metal_agg_bco);
+        CHECK(d.aimd_uma);
+        CHECK(d.disk_kv_direct_mount);
         CHECK(d.m3_bf16_f16);
         CHECK(d.gdn_wy_m3);
         CHECK(d.prefill_gr_f16);
@@ -1257,6 +1265,8 @@ void test_gate1_tier_defaults_matrix() {
         d.hk_flat_prefill = false;
         d.bco_multi_wave = false;
         d.metal_agg_bco = false;
+        d.aimd_uma = false;
+        d.disk_kv_direct_mount = false;
         d.m3_bf16_f16 = false;
         d.gdn_wy_m3 = false;
         d.prefill_gr_f16 = false;
@@ -1520,6 +1530,8 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.hk_flat_prefill);
         CHECK(d.bco_multi_wave);
         CHECK(d.metal_agg_bco);
+        CHECK(d.aimd_uma);
+        CHECK(d.disk_kv_direct_mount);
         CHECK(d.m3_bf16_f16);
         CHECK(d.gdn_wy_m3);
         CHECK(d.prefill_gr_f16);
@@ -1685,6 +1697,8 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         CHECK(d.hk_flat_prefill);
         CHECK(d.bco_multi_wave);
         CHECK(d.metal_agg_bco);
+        CHECK(d.aimd_uma);
+        CHECK(d.disk_kv_direct_mount);
         CHECK(d.m3_bf16_f16);
         CHECK(d.gdn_wy_m3);
         CHECK(d.prefill_gr_f16);
@@ -1716,6 +1730,8 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         d.hk_flat_prefill = false;
         d.bco_multi_wave = false;
         d.metal_agg_bco = false;
+        d.aimd_uma = false;
+        d.disk_kv_direct_mount = false;
         d.m3_bf16_f16 = false;
         d.gdn_wy_m3 = false;
         d.prefill_gr_f16 = false;
@@ -1795,6 +1811,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
               d.batch_df2_max_rows == 6 && d.radix_tail_mark && d.df2_q4 && d.df2_cb_q4 &&
               d.fast_topp && d.bco_warm_resume && d.grow_fast_load &&
               d.hk_flat_prefill && d.bco_multi_wave && d.metal_agg_bco &&
+              d.aimd_uma && d.disk_kv_direct_mount &&
               d.m3_bf16_f16 && d.gdn_wy_m3 && d.prefill_gr_f16 &&
               d.qsa_score_v3 && d.qsa_score_v4 && d.qsa_score_v3_stream && d.qsa_score_m3_u16);
     }
@@ -2294,6 +2311,8 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.metal_agg_bco);
 
         // Explicit assertions for excluded flags before exhaustive baseline check.
+        CHECK(!d.aimd_uma);
+        CHECK(!d.disk_kv_direct_mount);
         CHECK(!d.df2_compact_head);
         CHECK(d.short_read_no_stage_max == 0);
         CHECK(!d.scratch_sized_regrow);
@@ -2385,6 +2404,7 @@ void test_apple10_m5_16g_tier_matrix() {
           metal_tier_defaults_now().qsa_a10_fast && metal_tier_defaults_now().prefill_a10_moe_mode == 2 &&
           metal_tier_defaults_now().bco_warm_resume && metal_tier_defaults_now().hk_flat_prefill &&
           metal_tier_defaults_now().bco_multi_wave && metal_tier_defaults_now().metal_agg_bco &&
+          !metal_tier_defaults_now().aimd_uma && !metal_tier_defaults_now().disk_kv_direct_mount &&
           !metal_tier_defaults_now().gr_a10_v5);
     set_metal_autotune_override_for_test(0);
     CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "off") == 0);
@@ -3885,6 +3905,12 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(d_on.hk_flat_prefill);
         CHECK(d_on.bco_multi_wave);
         CHECK(d_on.metal_agg_bco);
+        CHECK(d_on.aimd_uma);
+        CHECK(d_on.disk_kv_direct_mount);
+        CHECK(metal_disk_kv_direct_mount_policy(-1, true, t));
+        CHECK(!metal_disk_kv_direct_mount_policy(-1, false, t));
+        CHECK(!metal_disk_kv_direct_mount_policy(0, true, t));
+        CHECK(metal_disk_kv_direct_mount_policy(1, false, t));
         // Lossless flags must not alter format_metal_tier_precision_flags() beyond graduated df2_q4/cb_q4/qsa_score_{v3,m3}_u16/m3_bf16_f16.
         CHECK(format_metal_tier_precision_flags(d_on) == "df2_q4,df2_cb_q4,qsa_score_v3_u16,qsa_score_m3_u16,m3_bf16_f16");
 
@@ -3893,9 +3919,12 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(!d_off.hk_flat_prefill);
         CHECK(!d_off.bco_multi_wave);
         CHECK(!d_off.metal_agg_bco);
+        CHECK(!d_off.aimd_uma);
+        CHECK(!d_off.disk_kv_direct_mount);
     }
 
-    // Verified Layer 2 apple10-m5-16g (gen=17, apple10, !apple11, 8c, <= 18 GiB): ON iff autotune=true.
+    // Verified Layer 2 apple10-m5-16g (gen=17, apple10, !apple11, 8c, <= 18 GiB): flat-prefill/BCO ON iff autotune=true;
+    // aimd_uma and disk_kv_direct_mount remain opt-in default-OFF (explicit =1 still enables).
     const std::string kExpectedM5_16gPrec =
         "df2_q4,df2_cb_q4,qsa_a10_fexp,prefill_a10_i8,gr_prefill_i8,gdn_v2_fp16_out,qsa_score_v3_u16";
     for (const MetalHwTopo& t : {make_topo(17, true, false, 8, 16),
@@ -3906,6 +3935,13 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(d_on.hk_flat_prefill);
         CHECK(d_on.bco_multi_wave);
         CHECK(d_on.metal_agg_bco);
+        CHECK(!d_on.aimd_uma);
+        CHECK(!d_on.disk_kv_direct_mount);
+        CHECK(!metal_disk_kv_direct_mount_policy(-1, true, t));
+        CHECK(!metal_disk_kv_direct_mount_policy(-1, false, t));
+        CHECK(!metal_disk_kv_direct_mount_policy(0, true, t));
+        CHECK(metal_disk_kv_direct_mount_policy(1, true, t));
+        CHECK(metal_disk_kv_direct_mount_policy(1, false, t));
         // Lossless flags must not alter format_metal_tier_precision_flags() on apple10-m5-16g.
         CHECK(format_metal_tier_precision_flags(d_on) == kExpectedM5_16gPrec);
 
@@ -3914,6 +3950,8 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(!d_off.hk_flat_prefill);
         CHECK(!d_off.bco_multi_wave);
         CHECK(!d_off.metal_agg_bco);
+        CHECK(!d_off.aimd_uma);
+        CHECK(!d_off.disk_kv_direct_mount);
     }
 
     // All other Metal tiers MUST keep hk_flat_prefill, bco_multi_wave, and metal_agg_bco strictly false
@@ -3944,11 +3982,20 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
     };
     for (const MetalHwTopo& t : must_be_off) {
         for (bool at : {true, false}) {
-            const MetalTierDefaults d = metal_tier_defaults(t, at);
-            CHECK(!d.hk_flat_prefill);
-            CHECK(!d.bco_multi_wave);
-            CHECK(!d.metal_agg_bco);
-            CHECK(d.bco_warm_resume == (at && is_apple9_m3_24g_tier(t)));
+            for (bool broad : {false, true}) {
+                const MetalTierDefaults d = metal_tier_defaults(t, at, broad);
+                CHECK(!d.hk_flat_prefill);
+                CHECK(!d.bco_multi_wave);
+                CHECK(!d.metal_agg_bco);
+                CHECK(!d.aimd_uma);
+                CHECK(!d.disk_kv_direct_mount);
+                CHECK(!metal_disk_kv_direct_mount_policy(-1, at, t, broad));
+                CHECK(metal_disk_kv_direct_mount_policy(1, at, t, broad));
+                CHECK(!metal_disk_kv_direct_mount_policy(0, at, t, broad));
+                if (!broad) {
+                    CHECK(d.bco_warm_resume == (at && is_apple9_m3_24g_tier(t)));
+                }
+            }
         }
     }
 
@@ -3963,34 +4010,46 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
     CHECK(metal_tier_defaults_now().hk_flat_prefill);
     CHECK(metal_tier_defaults_now().bco_multi_wave);
     CHECK(metal_tier_defaults_now().metal_agg_bco);
+    CHECK(metal_tier_defaults_now().aimd_uma);
+    CHECK(metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(metal_tier_defaults_now().bco_warm_resume);
     set_metal_autotune_override_for_test(0);
     CHECK(!metal_tier_defaults_now().hk_flat_prefill);
     CHECK(!metal_tier_defaults_now().bco_multi_wave);
     CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().aimd_uma);
+    CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(!metal_tier_defaults_now().bco_warm_resume);
     set_hw_topo_override_for_test(&m3_24g);
     set_metal_autotune_override_for_test(1);
     CHECK(!metal_tier_defaults_now().hk_flat_prefill);
     CHECK(!metal_tier_defaults_now().bco_multi_wave);
     CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().aimd_uma);
+    CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(metal_tier_defaults_now().bco_warm_resume);
     set_hw_topo_override_for_test(&m5_8c_16g);
     set_metal_autotune_override_for_test(1);
     CHECK(metal_tier_defaults_now().hk_flat_prefill);
     CHECK(metal_tier_defaults_now().bco_multi_wave);
     CHECK(metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().aimd_uma);
+    CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(metal_tier_defaults_now().bco_warm_resume);
     set_metal_autotune_override_for_test(0);
     CHECK(!metal_tier_defaults_now().hk_flat_prefill);
     CHECK(!metal_tier_defaults_now().bco_multi_wave);
     CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().aimd_uma);
+    CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(!metal_tier_defaults_now().bco_warm_resume);
     set_hw_topo_override_for_test(&m5_10c_16g);
     set_metal_autotune_override_for_test(1);
     CHECK(!metal_tier_defaults_now().hk_flat_prefill);
     CHECK(!metal_tier_defaults_now().bco_multi_wave);
     CHECK(!metal_tier_defaults_now().metal_agg_bco);
+    CHECK(!metal_tier_defaults_now().aimd_uma);
+    CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(!metal_tier_defaults_now().bco_warm_resume);
     set_hw_topo_override_for_test(nullptr);
     set_metal_autotune_override_for_test(-1);

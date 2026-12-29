@@ -866,15 +866,20 @@ constexpr bool metal_dq_store_release_enabled_calc(uint64_t host_ram_bytes,
     return legacy_955_enabled;
 }
 
-// ---- Unified Closed-Loop AIMD UMA Memory Controller (STRATA_METAL_AIMD_UMA, opt-in default-OFF) ----
+// ---- Unified Closed-Loop AIMD UMA Memory Controller (STRATA_METAL_AIMD_UMA) ----
 
-// Strictly opt-in default-OFF and atomically disabled whenever STRATA_METAL_AUTOTUNE=0.
+// Default-ON on verified Layer 2 16 GiB tiers (tier_default = true), opt-in on all other tiers,
+// and atomically disabled whenever STRATA_METAL_AUTOTUNE=0.
 constexpr bool metal_aimd_uma_enabled_calc(bool metal_balanced,
                                            bool autotune_enabled,
-                                           int env_override) noexcept {
+                                           int env_override,
+                                           bool tier_default = false) noexcept {
     if (!metal_balanced || !autotune_enabled) return false;
-    return env_override > 0;
+    if (env_override >= 0) return env_override != 0;
+    return tier_default;
 }
+
+constexpr size_t kMetalAimdFlatPrefillExtraBytes = size_t(256) << 20;
 
 struct MetalAimdEnvelope {
     size_t calm_cap_bytes = SIZE_MAX;   // Clean-host ceiling on total eff_proc_fp
@@ -927,13 +932,15 @@ constexpr uint64_t metal_aimd_boot_os_wired_plus_comp_calc(const MetalVmSample& 
     return metal_sat_add_u64(os_wired, vm.compressor_bytes);
 }
 
-// Clamp the initial AIMD cap down to available boot-time host headroom and OS wired+compressor
-// budget so busy desktops or high-compressor OS configurations start safely below their swapout knee.
+// Clamp the initial AIMD cap down to available boot-time host headroom, OS wired+compressor
+// budget, and (on <= 18 GiB hosts with >= 4 GiB historical swap) the untrimmed 48% + 256 MiB
+// prefill envelope so busy desktops start safely below their swapout knee without boot-to-4K sawtooth.
 inline size_t metal_aimd_initial_cap_calc(const MetalAimdEnvelope& env,
                                           size_t boot_eff_proc_fp,
                                           std::optional<uint64_t> boot_avail_aimd,
                                           uint64_t total_ram_bytes = 0,
-                                          uint64_t boot_os_wired_plus_comp_bytes = 0) noexcept {
+                                          uint64_t boot_os_wired_plus_comp_bytes = 0,
+                                          uint64_t boot_swap_used_bytes = 0) noexcept {
     if (env.start_cap_bytes == SIZE_MAX) return SIZE_MAX;
     size_t cap = std::clamp(env.start_cap_bytes, env.safe_floor_bytes, env.calm_cap_bytes);
     if (boot_avail_aimd) {
@@ -947,6 +954,16 @@ inline size_t metal_aimd_initial_cap_calc(const MetalAimdEnvelope& env,
         const size_t boot_wc_bound = metal_clamp_u64_to_sz(
             metal_sat_sub_u64(metal_pct_u64(total_ram_bytes, 78), boot_os_wired_plus_comp_bytes));
         cap = std::min(cap, std::max(env.safe_floor_bytes, boot_wc_bound));
+    }
+    if (total_ram_bytes > 0 && total_ram_bytes <= kMetal16GbTierMaxBytes &&
+        boot_swap_used_bytes >= (uint64_t(4096) << 20)) {
+        const size_t base_small =
+            metal_small_ram_cap_for_calc(total_ram_bytes, /*swap_used_bytes=*/0, /*swap_growing=*/false,
+                                         kMetalVmPressureNormal);
+        if (base_small != SIZE_MAX) {
+            const size_t high_swap_bound = metal_sat_add_sz(base_small, kMetalAimdFlatPrefillExtraBytes);
+            cap = std::min(cap, std::max(env.safe_floor_bytes, high_swap_bound));
+        }
     }
     return std::clamp(cap, env.safe_floor_bytes, env.calm_cap_bytes);
 }
@@ -1467,6 +1484,19 @@ inline size_t metal_aimd_used_non_cache_calc(size_t eff_proc_fp_bytes,
     const size_t tracked_non_cache =
         metal_sat_add_sz(metal_sat_sub_sz(metal_allocated_bytes, held_cache_bytes), host_footprint_bytes);
     return std::max(tracked_non_cache, metal_sat_sub_sz(eff_proc_fp_bytes, held_cache_bytes));
+}
+
+// Temporary AIMD cap during active prompt prefill (in_read_ && metal_prompt_active_ or STRATA_METAL_HK_FLAT_PREFILL):
+// holds peak prefill working set (scratch + MMQ + flat KV + h_res + agg_*) near untrimmed 48% + 256 MiB
+// so 4K..200K prompts do not overshoot into XNU swapout spikes, then rebounds immediately to full
+// aimd_cap_bytes once prompt buffers release at end_read().
+constexpr size_t metal_aimd_effective_cap_calc(size_t aimd_cap_bytes,
+                                               size_t small_ram_cap_bytes,
+                                               bool prompt_prefill_active) noexcept {
+    if (!prompt_prefill_active || aimd_cap_bytes == SIZE_MAX || small_ram_cap_bytes == SIZE_MAX) {
+        return aimd_cap_bytes;
+    }
+    return std::min(aimd_cap_bytes, metal_sat_add_sz(small_ram_cap_bytes, kMetalAimdFlatPrefillExtraBytes));
 }
 
 // Two-layer KV admission cap under AIMD UMA: while expert cache is non-empty, enforce active

@@ -2327,11 +2327,13 @@ void Engine::refresh_metal_logits_host() noexcept {
 
 void Engine::metal_proactive_prompt_headroom(size_t need_bytes) {
     if (!opt_.metal_balanced || need_bytes == 0 || freeze_experts_ || metal_cache_bytes_ == 0) return;
+    if (in_read_) metal_prompt_active_ = true;
     const size_t cur = metal_current_allocated_bytes();
     size_t deficit = 0;
     if (metal_aimd_uma_enabled()) {
         metal_aimd_ensure_init();
-        const size_t eff_cap = metal_effective_small_cap(metal_aimd_.cap_bytes, metal_external_reserve_bytes());
+        const size_t eff_cap =
+            metal_effective_small_cap(metal_aimd_active_cap_bytes(), metal_external_reserve_bytes());
         if (eff_cap != SIZE_MAX) {
             const MetalVmStats vm = metal_vm_stats();
             const size_t host_own = metal_host_footprint_bytes();
@@ -2366,7 +2368,6 @@ void Engine::metal_proactive_prompt_headroom(size_t need_bytes) {
     const size_t target_cache = metal_cache_bytes_ > deficit ? metal_cache_bytes_ - deficit : 0;
     const size_t before_cache = metal_cache_bytes_;
     const size_t prev_shrunk = metal_prompt_shrunk_bytes_;
-    metal_prompt_active_ = true;
     if (!metal_slabs_.empty()) {
         metal_shrink_cache(target_cache);
     } else {
@@ -2709,7 +2710,11 @@ void Engine::free_h_res() noexcept {
 
 void Engine::alloc_h_res(int need_rows, size_t r_bytes) {
 #if defined(STRATA_GPU_METAL)
-    metal_prompt_active_ = true;
+    if (in_read_) metal_prompt_active_ = true;
+    const size_t delta_bytes = h_res_buf_.planned_growth_bytes(need_rows, read_rows_, r_bytes);
+    if (delta_bytes > 0) {
+        metal_proactive_prompt_headroom(delta_bytes);
+    }
 #endif
     h_res_buf_.ensure(
         need_rows, read_rows_, r_bytes,
@@ -2998,7 +3003,20 @@ size_t Engine::metal_small_ram_cap() const {
 
 bool Engine::metal_aimd_uma_enabled() const noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_AIMD_UMA");
-    return metal_aimd_uma_enabled_calc(opt_.metal_balanced, metal_detail::metal_autotune_enabled(), env);
+    return metal_aimd_uma_enabled_calc(
+        opt_.metal_balanced, metal_detail::metal_autotune_enabled(), env,
+        metal_detail::metal_tier_defaults_now().aimd_uma);
+}
+
+size_t Engine::metal_aimd_active_cap_bytes() const noexcept {
+    const bool prompt_prefill_active = (in_read_ && metal_prompt_active_) || metal_hk_flat_prefill_active_;
+    if (!prompt_prefill_active || metal_aimd_.cap_bytes == SIZE_MAX) {
+        return metal_aimd_.cap_bytes;
+    }
+    const size_t base_small_cap =
+        metal_small_ram_cap_for(metal_host_total_bytes(), /*swap_used_bytes=*/0, /*swap_growing=*/false,
+                                kMetalVmPressureNormal);
+    return metal_aimd_effective_cap_calc(metal_aimd_.cap_bytes, base_small_cap, prompt_prefill_active);
 }
 
 size_t Engine::metal_evictable_cache_bytes() const noexcept {
@@ -3122,8 +3140,8 @@ void Engine::metal_aimd_ensure_init() {
         (total_ram > 0 && boot_os_wc > 0)
             ? metal_clamp_u64_to_sz(metal_sat_sub_u64(metal_pct_u64(total_ram, 78), boot_os_wc))
             : SIZE_MAX;
-    const size_t init_cap =
-        metal_aimd_initial_cap_calc(metal_aimd_env_, boot_eff_fp, boot_avail, total_ram, boot_os_wc);
+    const size_t init_cap = metal_aimd_initial_cap_calc(
+        metal_aimd_env_, boot_eff_fp, boot_avail, total_ram, boot_os_wc, vm.valid ? vm.swap_used_bytes : 0);
     metal_aimd_.initialized = true;
     metal_aimd_.cap_bytes = init_cap;
     metal_aimd_.ssthresh_bytes = metal_aimd_env_.calm_cap_bytes;
@@ -3252,11 +3270,12 @@ Engine::MetalHeadroomBreakdown Engine::metal_host_headroom_breakdown(bool for_kv
             std::fprintf(stderr, "strata-poly: host memory is unavailable; balanced Metal uses the Metal budget only\n");
             metal_host_warning_ = true;
         }
+        const size_t active_cap = metal_aimd_active_cap_bytes();
         const size_t eff_cap =
             for_kv_admission
-                ? metal_aimd_kv_admission_cap_calc(metal_aimd_env_, metal_aimd_.cap_bytes, ext,
+                ? metal_aimd_kv_admission_cap_calc(metal_aimd_env_, active_cap, ext,
                                                    metal_evictable_cache_bytes())
-                : metal_effective_small_cap(metal_aimd_.cap_bytes, ext);
+                : metal_effective_small_cap(active_cap, ext);
         const size_t metal_used = metal_current_allocated_bytes();
         if (eff_cap != SIZE_MAX) {
             const size_t host_own = metal_host_footprint_bytes();
@@ -3426,7 +3445,8 @@ bool Engine::metal_predict_partial_cache() const {
             const size_t active_cap =
                 metal_aimd_.initialized
                     ? metal_aimd_.cap_bytes
-                    : metal_aimd_initial_cap_calc(env, eff_fp, host_mem, total_ram, boot_os_wc);
+                    : metal_aimd_initial_cap_calc(env, eff_fp, host_mem, total_ram, boot_os_wc,
+                                                  vm.valid ? vm.swap_used_bytes : 0);
             const size_t eff_cap = metal_effective_small_cap(active_cap, ext);
             if (eff_cap != SIZE_MAX) {
                 const size_t cap_room = eff_cap > eff_fp ? eff_cap - eff_fp : 0;
@@ -3799,7 +3819,7 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind,
     if (metal_aimd_uma_enabled()) {
         metal_aimd_ensure_init();
         const size_t host_reserve = metal_aimd_env_.host_reserve_bytes;
-        const size_t eff_cap = metal_effective_small_cap(metal_aimd_.cap_bytes, ext);
+        const size_t eff_cap = metal_effective_small_cap(metal_aimd_active_cap_bytes(), ext);
         const MetalVmStats vm = metal_vm_stats();
         const auto file_backed = metal_host_available();
         const std::optional<uint64_t> host = metal_aimd_host_avail_from(vm, file_backed);
@@ -9128,7 +9148,7 @@ void Engine::ensure_stage() {
                 if (metal_aimd_uma_enabled()) {
                     metal_aimd_ensure_init();
                     const size_t eff_cap =
-                        metal_effective_small_cap(metal_aimd_.cap_bytes, metal_external_reserve_bytes());
+                        metal_effective_small_cap(metal_aimd_active_cap_bytes(), metal_external_reserve_bytes());
                     if (eff_cap != SIZE_MAX) {
                         const MetalVmStats vm = metal_vm_stats();
                         const size_t host_own = metal_host_footprint_bytes();
@@ -30743,7 +30763,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 #if defined(STRATA_GPU_METAL)
-    metal_prompt_active_ = true;
+    if (!short_no_stage_read && (all >= kStageRows || n_co > 0)) {
+        metal_prompt_active_ = true;
+    }
 #endif
     if (n_co > 0 && opt_.basinkv_pool_mib != 0) {
         // Paged BasinKV: reserve all co-reads and the lead sequence together before mapping pages so a

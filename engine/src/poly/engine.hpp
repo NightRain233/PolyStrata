@@ -3272,6 +3272,7 @@ protected:
     size_t metal_host_headroom();
     size_t metal_flat_prefill_reclaimable_headroom_bytes();
     bool metal_aimd_uma_enabled() const noexcept;
+    size_t metal_aimd_active_cap_bytes() const noexcept;
     size_t metal_evictable_cache_bytes() const noexcept;
     uint64_t metal_rec_wset_bytes() const noexcept;
     void metal_aimd_ensure_init();

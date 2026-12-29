@@ -346,6 +346,40 @@ void test_host_registration_overlap_detection() {
     CHECK(!strata::poly::host_range_overlaps_registered(pieces, buf_b + 2048, 2048));
 }
 
+void test_planned_growth_bytes() {
+    strata::poly::HostResBuffer buf;
+    constexpr size_t kRowBytes = 4096;
+
+    // Invalid geometry or overflow returns 0 without requesting cache eviction.
+    CHECK(buf.planned_growth_bytes(0, 16384, kRowBytes) == 0);
+    CHECK(buf.planned_growth_bytes(-1, 16384, kRowBytes) == 0);
+    CHECK(buf.planned_growth_bytes(16385, 16384, kRowBytes) == 0);
+    CHECK(buf.planned_growth_bytes(1024, 16384, 0) == 0);
+    CHECK(buf.planned_growth_bytes(4096, 16384, std::numeric_limits<size_t>::max() / 2048) == 0);
+
+    // Fresh allocation rounds up to gran=4096, clamped by max_rows.
+    CHECK(buf.planned_growth_bytes(1000, 16384, kRowBytes) == size_t(4096) * kRowBytes);
+    CHECK(buf.planned_growth_bytes(1000, 2048, kRowBytes) == size_t(2048) * kRowBytes);
+    CHECK(buf.planned_growth_bytes(1, 16384, 1, /*gran=*/1) == size_t(256));
+
+    // Existing allocation: reuse yields 0 growth; larger request yields exact delta want - cur.
+    FakeAlloc fa;
+    float* p = buf.ensure(
+        1000, 16384, kRowBytes,
+        [&](void** out, size_t n) { return fa.alloc_pinned(out, n); },
+        [&](void* ptr) { fa.free_pinned(ptr); },
+        [&](size_t n) { return fa.alloc_pageable(n); },
+        [&](void* ptr) { fa.free_pageable(ptr); },
+        [&](size_t b, int e) { fa.on_fallback(b, e); });
+    CHECK(p != nullptr && buf.rows == 4096 && buf.bytes == size_t(4096) * kRowBytes);
+    CHECK(buf.planned_growth_bytes(1000, 16384, kRowBytes) == 0);
+    CHECK(buf.planned_growth_bytes(4096, 16384, kRowBytes) == 0);
+    CHECK(buf.planned_growth_bytes(5000, 16384, kRowBytes) == size_t(4096) * kRowBytes);
+    CHECK(buf.planned_growth_bytes(9000, 16384, kRowBytes) == size_t(8192) * kRowBytes);
+
+    buf.release([&](void* ptr) { fa.free_pinned(ptr); }, [&](void* ptr) { fa.free_pageable(ptr); });
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +390,7 @@ int main() {
     test_total_oom_exception_safety_leaves_clean_empty_state();
     test_lock_loop_headroom_policy();
     test_host_registration_overlap_detection();
+    test_planned_growth_bytes();
 
     if (failed) {
         std::fprintf(stderr, "poly_host_res_alloc_test: %d checks failed\n", failed);
