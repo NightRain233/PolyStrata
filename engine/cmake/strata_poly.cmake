@@ -693,10 +693,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(strata_poly_mmq PUBLIC strata_poly_qwen4_opt)
   endif()
 
+  set(STRATA_POLY_QWEN4_CU_SPLIT_SRCS
+      src/poly/qwen4_head2.cu
+      src/poly/qwen4_kv_nvfp4.cu)
   # Shared CUDA/HIP kernel static library for strata-poly and its full-engine tests:
   # avoids recompiling the heavy .cu units per binary and lets cuobjdump scan their
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
-  add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_qsa_idx_f16.cu
+  add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/qwen4_qsa_idx_f16.cu
                                          src/poly/qwen4_qsa_shared_pfx.cu
                                          src/poly/qwen4_hostkv.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/gpu_topk.cu src/poly/dense_tc.cu
@@ -798,6 +801,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_state_io.cpp
       src/poly/engine_dispatch_summary.cpp
       src/poly/engine_mirror_stage.cpp)
+  set(STRATA_POLY_QWEN4_SPLIT_SRCS
+      src/poly/qwen4_state_io.cpp)
   if(MSVC)
     set_source_files_properties(src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} PROPERTIES COMPILE_OPTIONS "/bigobj")
   endif()
@@ -823,7 +828,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
     add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                    src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
-                   src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
+                   src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                    src/core/conversation_memory.cpp)
     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
@@ -833,7 +838,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
   add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp src/poly/qwen35.cpp src/poly/qwen3next.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
-                            src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
+                            src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                             src/poly/spill.cpp src/core/conversation_memory.cpp)
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
@@ -859,7 +864,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]
   add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
-                                      src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
+                                      src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                       src/poly/cpu_experts.cpp
                                       src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -872,7 +877,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # so it is run by hand: poly_layer_split_picks_test MODEL.gguf [LAYER_SPLIT] [TOKENS]
   add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
-                                             src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
+                                             src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                              src/poly/cpu_experts.cpp
                                              src/core/conversation_memory.cpp)
   target_include_directories(poly_layer_split_picks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -885,7 +890,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # so it is run by hand: poly_logits_dump MODEL.gguf --tokens ID,ID,... (its usage says the rest)
   add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                   src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
-                                  src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
+                                  src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                   src/poly/cpu_experts.cpp
                                   src/core/conversation_memory.cpp)
   target_include_directories(poly_logits_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1132,7 +1137,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_inkling2_test COMMAND poly_inkling2_test)
   set_tests_properties(poly_inkling2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # Qwen4's kernels (qwen4.cu) and GDN sigmoid variant against FP64 host references; needs a card (77 without one)
-  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu src/poly/qwen4_hostkv.cu src/poly/kernels.cu)
+  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/qwen4_hostkv.cu src/poly/kernels.cu)
   target_include_directories(poly_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
   target_link_libraries(poly_qwen4_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
@@ -1143,7 +1148,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_qwen4_test COMMAND poly_qwen4_test)
   set_tests_properties(poly_qwen4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   if(STRATA_ENABLE_CUDA AND TARGET strata_poly_qwen4_opt)
-    add_executable(poly_qsa_gdn_opt_test src/poly/qsa_gdn_opt_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
+    add_executable(poly_qsa_gdn_opt_test src/poly/qsa_gdn_opt_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu)
     target_include_directories(poly_qsa_gdn_opt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                              ${_strata_gpu_include_directories})
@@ -1170,7 +1175,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_qsa_pair_q8_test COMMAND poly_qsa_pair_q8_test)
     set_tests_properties(poly_qsa_pair_q8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     # Opt-in single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 (STRATA_POLY_QSA_TOPK_V2=1): parity, graph, --bench
-    add_executable(poly_qsa_topk_v2_test src/poly/qsa_topk_v2_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
+    add_executable(poly_qsa_topk_v2_test src/poly/qsa_topk_v2_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu)
     target_include_directories(poly_qsa_topk_v2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                              ${_strata_gpu_include_directories})
@@ -1179,7 +1184,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_qsa_topk_v2_test COMMAND poly_qsa_topk_v2_test)
     set_tests_properties(poly_qsa_topk_v2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   elseif(STRATA_ENABLE_HIP AND TARGET strata_poly_qwen4_opt AND NOT STRATA_POLY_MMQ)
-    add_executable(poly_qwen4_hip_wmma_test src/poly/qwen4_hip_wmma_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
+    add_executable(poly_qwen4_hip_wmma_test src/poly/qwen4_hip_wmma_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu)
     target_include_directories(poly_qwen4_hip_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                                 ${_strata_gpu_include_directories})
@@ -1189,7 +1194,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_qwen4_hip_wmma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # Opt-in native FP16 QSA indexer idx_pool storage & scoring (STRATA_POLY_IDX_POOL_FP16=1): parity, Recall@512, --bench
-  add_executable(poly_qsa_idx_f16_test src/poly/qsa_idx_f16_test.cu src/poly/qwen4_qsa_idx_f16.cu src/poly/qwen4.cu src/poly/kernels.cu)
+  add_executable(poly_qsa_idx_f16_test src/poly/qsa_idx_f16_test.cu src/poly/qwen4_qsa_idx_f16.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu)
   target_include_directories(poly_qsa_idx_f16_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                            ${_strata_gpu_include_directories})
   target_link_libraries(poly_qsa_idx_f16_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
@@ -1200,7 +1205,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_qsa_idx_f16_test COMMAND poly_qsa_idx_f16_test)
   set_tests_properties(poly_qsa_idx_f16_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Opt-in grouped shared-prefix QSA indexer scoring (STRATA_POLY_QSA_SHARED_PFX=1): parity, graph replay, --bench
-  add_executable(poly_qsa_shared_pfx_test src/poly/qsa_shared_pfx_test.cu src/poly/qwen4_qsa_shared_pfx.cu src/poly/qwen4.cu src/poly/kernels.cu)
+  add_executable(poly_qsa_shared_pfx_test src/poly/qsa_shared_pfx_test.cu src/poly/qwen4_qsa_shared_pfx.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu)
   target_include_directories(poly_qsa_shared_pfx_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                               ${_strata_gpu_include_directories})
   target_link_libraries(poly_qsa_shared_pfx_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
@@ -1375,7 +1380,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                         src/poly/expert_card.cpp src/poly/glm5next.cpp
                                         src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                         src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
-                                        src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp
+                                        src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp
                                         src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                                         src/core/conversation_memory.cpp)
     target_include_directories(poly_regression_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1393,7 +1398,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp
                                              src/poly/kolibri1.cpp src/poly/laguna.cpp
-                                             src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
+                                             src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                              src/poly/cpu_experts.cpp src/core/conversation_memory.cpp)
     target_include_directories(poly_save_extra_only_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                  ${_strata_gpu_include_directories})
@@ -1411,7 +1416,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                        src/poly/nemochonk.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
                                        src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp
                                        src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
-                                       src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp
+                                       src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS}
                                        src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                                        src/core/conversation_memory.cpp)
     target_include_directories(poly_nemochonk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1429,7 +1434,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                              src/poly/expert_card.cpp src/poly/glm5next.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp
-                                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp
+                                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS}
                                              src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                                              src/core/conversation_memory.cpp)
     target_include_directories(poly_likeliest_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1447,7 +1452,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                  src/poly/expert_card.cpp src/poly/glm5next.cpp
                                                  src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                                  src/poly/lfm2moe.cpp src/poly/flint.cpp
-                                                 src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp
+                                                 src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS}
                                                  src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                                                  src/core/conversation_memory.cpp)
     target_include_directories(poly_cuda_kv_cow_promote_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1645,7 +1650,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                       src/poly/expert_card.cpp src/poly/glm5next.cpp
                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
-                                      src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp
+                                      src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp
                                       src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                                       src/core/conversation_memory.cpp)
     target_include_directories(split_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
