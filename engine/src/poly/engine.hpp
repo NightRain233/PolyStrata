@@ -1786,6 +1786,9 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// True when draft_step() guards its host staging buffers (h_r_, h_tok_ids_, h_tok_one_) with ev_hr_
+    /// on non-Metal backends, allowing Engine::draft() to skip the pre-draft sync_st() at i == 0.
+    virtual bool draft_guards_hr() const noexcept { return false; }
     /// After draft_step(): the guess and its probability into *out (mapped host memory) on the stream, true where the
     /// architecture picks them itself (and draft_step() left logits_ alone); false: likeliest() over logits_.
     virtual bool pick_guess(Likeliest* out) { (void) out; return false; }
@@ -4093,6 +4096,17 @@ protected:
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    void** h_slots_pin_ = nullptr;                ///< pinned host staging for d_slots_ H2D (non-Metal)
+    size_t h_slots_pin_cap_ = 0;                  ///< element capacity of h_slots_pin_
+    void** h_zslots_pin_ = nullptr;               ///< pinned host staging for d_zslots_ H2D (non-Metal)
+    size_t h_zslots_pin_cap_ = 0;                 ///< element capacity of h_zslots_pin_
+    void** h_far_pin_ = nullptr;                  ///< pinned host staging for d_far_ H2D (non-Metal)
+    size_t h_far_pin_cap_ = 0;                    ///< element capacity of h_far_pin_
+    int32_t* h_use_pin_ = nullptr;                ///< pinned host destination for d_use_ D2H (non-Metal)
+    size_t h_use_pin_cap_ = 0;                    ///< element capacity of h_use_pin_
+    void* ev_slots_h2d_ = nullptr;                ///< marks card's last read of pinned slot tables in card_moe()
+    bool ev_slots_h2d_pending_ = false;           ///< true while an async card_moe() H2D from pinned buffers is in flight
+    int32_t* use_d2h_buf(size_t count);
     const void* const* layer_d_slots(int il) const noexcept {
 #if defined(STRATA_GPU_METAL)
         if (il >= 0 && (size_t) il < layers_.size() && layers_[(size_t) il].metal_d_slots)
@@ -4623,7 +4637,7 @@ protected:
     int async_rank_last_written_ = 0;     ///< last decode step/window/eval written count for async ranker prediction
     void start_async_ranker();
     void stop_async_ranker();
-    void kick_async_rank(int predicted_written);
+    void kick_async_rank(int predicted_written, int alt_written = 0);
     bool take_async_rank(int written, int n_free, std::vector<SwapPair>& out);
     bool draft_has_moe() const noexcept;
     bool needs_fold_use() const noexcept;

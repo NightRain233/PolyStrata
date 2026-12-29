@@ -468,6 +468,109 @@ public:
             }
             require(async_rank_hits_ == 50 * 24 && async_rank_misses_ == 0,
                     "fuzz must achieve 1200 hits and 0 misses");
+
+            // Scenario C: Dual-window speculation (w_break, w_cont) hits BOTH outcomes bit-exact from one kick.
+            async_rank_hits_ = 0;
+            async_rank_misses_ = 0;
+            const std::vector<float> base_recent = recent_;
+            const std::vector<uint8_t> resident = build_resident();
+            const int dual_cases[3][2] = {{1, 2}, {2, 3}, {7, 8}};
+            int64_t dual_hits = 0;
+            int64_t dual_misses = 0;
+            for (const auto& dc : dual_cases) {
+                const int w_break = dc[0];
+                const int w_cont = dc[1];
+                recent_ = base_recent;
+                kick_async_rank(w_break, w_cont);
+
+                // Outcome 1: early break (written == w_break)
+                const float keep_break = std::exp2(-(float) w_break / (float) swap_half());
+                recent_.resize(base_recent.size());
+                for (size_t idx = 0; idx < base_recent.size(); ++idx) recent_[idx] = base_recent[idx] * keep_break;
+                for (int k : {1, 4, 16, 24}) {
+                    std::vector<SwapPair> async_out, ref_out;
+                    require(take_async_rank(w_break, k, async_out),
+                            "dual-window take_async_rank must hit for w_break");
+                    ++dual_hits;
+                    rank_swaps_fast(recent_, resident, coming_, k, ref_out);
+                    require(pairs_bit_equal(async_out, ref_out),
+                            "dual-window w_break must match rank_swaps_fast bit-for-bit");
+                }
+
+                // Outcome 2: continue (written == w_cont) from the exact same kick
+                const float keep_cont = std::exp2(-(float) w_cont / (float) swap_half());
+                for (size_t idx = 0; idx < base_recent.size(); ++idx) recent_[idx] = base_recent[idx] * keep_cont;
+                for (int k : {1, 4, 16, 24}) {
+                    std::vector<SwapPair> async_out, ref_out;
+                    require(take_async_rank(w_cont, k, async_out),
+                            "dual-window take_async_rank must hit for w_cont");
+                    ++dual_hits;
+                    rank_swaps_fast(recent_, resident, coming_, k, ref_out);
+                    require(pairs_bit_equal(async_out, ref_out),
+                            "dual-window w_cont must match rank_swaps_fast bit-for-bit");
+                }
+
+                // Unmatched window misses cleanly
+                std::vector<SwapPair> miss_out;
+                require(!take_async_rank(w_cont + 1, 4, miss_out),
+                        "dual-window unmatched written must miss");
+                ++dual_misses;
+            }
+            // Deduplicated single-slot case (w_break == w_cont == 8)
+            recent_ = base_recent;
+            kick_async_rank(8, 8);
+            const float keep8 = std::exp2(-8.0f / (float) swap_half());
+            for (size_t idx = 0; idx < base_recent.size(); ++idx) recent_[idx] = base_recent[idx] * keep8;
+            {
+                std::vector<SwapPair> async_out, ref_out;
+                require(take_async_rank(8, 24, async_out), "deduplicated (8,8) must hit written=8");
+                ++dual_hits;
+                rank_swaps_fast(recent_, resident, coming_, 24, ref_out);
+                require(pairs_bit_equal(async_out, ref_out),
+                        "deduplicated (8,8) must match rank_swaps_fast bit-for-bit");
+                require(!take_async_rank(7, 24, async_out), "deduplicated (8,8) must miss written=7");
+                ++dual_misses;
+            }
+            require(async_rank_hits_ == dual_hits && async_rank_misses_ == dual_misses,
+                    "dual-window hit/miss counters mismatch");
+
+            // Scenario D: Rapid back-to-back superseded kicks (non-blocking latest-wins + early abort of stale slot 1).
+            async_rank_hits_ = 0;
+            async_rank_misses_ = 0;
+            std::vector<float> final_recent = base_recent;
+            for (int iter = 0; iter < 64; ++iter) {
+                recent_ = base_recent;
+                recent_[(size_t) (iter % (int) recent_.size())] += 0.5f * (float) (iter + 1);
+                kick_async_rank(1, 2);
+                recent_[(size_t) ((iter + 7) % (int) recent_.size())] += 1.0f;
+                kick_async_rank(2, 3);
+                if (iter == 63) final_recent = recent_;
+            }
+            // Superseded window 1 (from (1,2)) must fast-miss against latest (2,3).
+            {
+                std::vector<SwapPair> miss_out;
+                require(!take_async_rank(1, 24, miss_out),
+                        "superseded kick window=1 must fast-miss against latest (2,3)");
+                require(async_rank_misses_ == 1, "superseded window=1 must record 1 miss");
+            }
+            // Latest (2,3) must hit BOTH slot 0 (written=2) and slot 1 (written=3) bit-exactly.
+            for (int w_final : {2, 3}) {
+                const float keep_f = std::exp2(-(float) w_final / (float) swap_half());
+                recent_.resize(final_recent.size());
+                for (size_t idx = 0; idx < final_recent.size(); ++idx) recent_[idx] = final_recent[idx] * keep_f;
+                std::vector<SwapPair> async_out, ref_out;
+                require(take_async_rank(w_final, 24, async_out),
+                        "latest superseded kick must hit take_async_rank without deadlock");
+                rank_swaps_fast(recent_, resident, coming_, 24, ref_out);
+                require(pairs_bit_equal(async_out, ref_out),
+                        "latest superseded kick must match rank_swaps_fast bit-for-bit");
+            }
+            require(async_rank_hits_ == 2 && async_rank_misses_ == 1,
+                    "rapid superseded kick counters mismatch");
+
+            // Shutdown with in-flight kick must join cleanly without deadlock.
+            recent_ = final_recent;
+            kick_async_rank(1, 2);
             stop_async_ranker();
             n_swap_ = 0;
         }

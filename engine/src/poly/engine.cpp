@@ -22,6 +22,7 @@
 #include "host_ram_guard_policy.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "mtp_bf16_q8.hpp"
+#include "mtp_host_io_policy.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "nvfp4_swiglu_fuse_policy.hpp"
 #include "phase_prof.hpp"
@@ -1659,16 +1660,48 @@ struct Engine::AsyncRank {
     std::condition_variable done_cv;
     std::thread worker;
     bool quit = false;
+    std::atomic<uint64_t> latest_req_seq{0};
+
+    // Latest-request scalar metadata (protected by mu; never cleared on swap so take_async_rank can fast-fail).
     uint64_t req_seq = 0;
+    int latest_slots = 0;
+    int latest_written[2] = {0, 0};
+    int latest_n_free = 0;
+    int latest_n_trade = 0;
+
+    // Mailbox payload (protected by mu; overwritten non-blockingly by kick_async_rank, swapped to work_* by worker).
+    int pending_slots = 0;
+    int pending_written[2] = {0, 0};
+    int pending_n_free = 0;
+    int pending_n_trade = 0;
+    std::vector<float> pending_recent_in;
+    std::vector<uint8_t> pending_resident;
+    std::vector<uint8_t> pending_coming;
+    std::vector<int> pending_trade;
+
+    // Worker-private buffers (touched only by worker thread outside mu; swapped under mu).
+    int work_slots = 0;
+    int work_written[2] = {0, 0};
+    int work_n_free = 0;
+    int work_n_trade = 0;
+    std::vector<float> work_recent_in;
+    std::vector<uint8_t> work_resident;
+    std::vector<uint8_t> work_coming;
+    std::vector<int> work_trade;
+    std::vector<float> work_done_recent[2];
+    std::vector<SwapPair> work_result[2];
+
+    // Published latest completed result (protected by mu; read by take_async_rank under mu).
     uint64_t done_seq = 0;
-    int req_written = 0;
-    int req_n_free = 0;
-    int req_n_trade = 0;
-    std::vector<float> req_recent;
-    std::vector<uint8_t> req_resident;
-    std::vector<uint8_t> req_coming;
-    std::vector<int> req_trade;
-    std::vector<SwapPair> result;
+    int done_slots = 0;
+    int done_written[2] = {0, 0};
+    int done_n_free = 0;
+    int done_n_trade = 0;
+    std::vector<uint8_t> done_resident;
+    std::vector<uint8_t> done_coming;
+    std::vector<float> done_recent[2];
+    std::vector<SwapPair> done_result[2];
+
     Scratch worker_scratch;
     Scratch main_scratch;
     std::vector<uint8_t> main_resident;
@@ -2020,7 +2053,7 @@ Engine::~Engine() {
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_wddm_kick_, ev_slot_free_[0], ev_slot_free_[1],
                     ev_slot_ready_[0], ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_,
-                    ev_hr_alt_, ev_saved_, ev_bell_, ev_side_fork_, ev_side_done_})
+                    ev_hr_alt_, ev_saved_, ev_bell_, ev_slots_h2d_, ev_side_fork_, ev_side_done_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void*& e : next_ev_) {
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -9231,16 +9264,31 @@ void Engine::start_async_ranker() {
             p->cv.wait(lk, [&] { return p->quit || p->req_seq != seen; });
             if (p->quit) return;
             const uint64_t my_seq = p->req_seq;
-            const int written = p->req_written;
-            const int n_free = p->req_n_free;
-            const int n_trade = p->req_n_trade;
+            p->work_slots = p->pending_slots;
+            p->work_written[0] = p->pending_written[0];
+            p->work_written[1] = p->pending_written[1];
+            p->work_n_free = p->pending_n_free;
+            p->work_n_trade = p->pending_n_trade;
+            p->work_recent_in.swap(p->pending_recent_in);
+            p->work_resident.swap(p->pending_resident);
+            p->work_coming.swap(p->pending_coming);
+            p->work_trade.swap(p->pending_trade);
             seen = my_seq;
             lk.unlock();
 
-            const float keep = std::exp2(-(float) written / (float) swap_half());
-            for (float& r : p->req_recent) r *= keep;
-            p->result.clear();
-            if (n_free > 0 && n_trade > 0) {
+            const int slots = p->work_slots;
+            const int written[2] = {p->work_written[0], p->work_written[1]};
+            const int n_free = p->work_n_free;
+            const int n_trade = p->work_n_trade;
+
+            const auto rank_slot = [&](int slot) {
+                const float keep = std::exp2(-(float) written[slot] / (float) swap_half());
+                auto& rec = p->work_done_recent[slot];
+                rec.resize(p->work_recent_in.size());
+                for (size_t i = 0; i < rec.size(); ++i) rec[i] = p->work_recent_in[i] * keep;
+                auto& out = p->work_result[slot];
+                out.clear();
+                if (n_free <= 0 || n_trade <= 0) return;
                 const size_t ne = (size_t) n_expert_;
                 auto& sc = p->worker_scratch;
                 sc.cand.resize((size_t) n_trade);
@@ -9268,10 +9316,10 @@ void Engine::start_async_ranker() {
                     if (mid != v.end()) std::nth_element(v.begin(), mid, v.end(), cmp);
                     std::sort(v.begin(), mid, cmp);
                 };
-                const int n_layers = (int) p->req_trade.size();
+                const int n_layers = (int) p->work_trade.size();
                 const float eff_draft_boost = effective_draft_cache_boost();
                 for (int il = 0; il < n_layers; ++il) {
-                    const int c = p->req_trade[(size_t) il];
+                    const int c = p->work_trade[(size_t) il];
                     if (c < 0 || c >= n_trade) continue;
                     const float draft_boost = (draft_ && il == n_layer_) ? eff_draft_boost : 1.0f;
                     auto& vc = sc.vict[(size_t) c];
@@ -9279,11 +9327,11 @@ void Engine::start_async_ranker() {
                     auto& oc = sc.once[(size_t) c];
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t i = (size_t) il * ne + (size_t) e;
-                        const float r = draft_boost > 1.0f ? p->req_recent[i] * draft_boost : p->req_recent[i];
+                        const float r = draft_boost > 1.0f ? rec[i] * draft_boost : rec[i];
                         const int64_t pr = prior_.empty() ? 0 : prior_[i];
-                        if (p->req_resident[i]) {
+                        if (p->work_resident[i]) {
                             vc.push_back({il, e, r, pr});
-                        } else if (!p->req_coming[i]) {
+                        } else if (!p->work_coming[i]) {
                             if (r >= kSwapMin) cc.push_back({il, e, r, pr});
                             else if (r >= 1.0f) oc.push_back({il, e, r, pr});
                         }
@@ -9309,9 +9357,9 @@ void Engine::start_async_ranker() {
                         const size_t vi = sc.vict_at[(size_t) c];
                         if (ci >= sc.cand[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
                         const auto& in = sc.cand[(size_t) c][ci];
-                        const auto& out = sc.vict[(size_t) c][vi];
-                        if (in.recent < 2.f * out.recent + kSwapMin) continue;
-                        const float g = in.recent - out.recent;
+                        const auto& victim = sc.vict[(size_t) c][vi];
+                        if (in.recent < 2.f * victim.recent + kSwapMin) continue;
+                        const float g = in.recent - victim.recent;
                         if (best < 0 || g > gain) {
                             best = c;
                             gain = g;
@@ -9319,12 +9367,12 @@ void Engine::start_async_ranker() {
                     }
                     if (best < 0) break;
                     const auto& in = sc.cand[(size_t) best][sc.trade_at[(size_t) best]++];
-                    const auto& out = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
-                    p->result.push_back({in.il, in.e, out.il, out.e, in.recent - out.recent});
+                    const auto& victim = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
+                    out.push_back({in.il, in.e, victim.il, victim.e, in.recent - victim.recent});
                 }
                 constexpr size_t kOnceCap = 16;
-                if (p->result.size() < cap) {
-                    const size_t once_room = std::min(cap - p->result.size(), kOnceCap);
+                if (out.size() < cap) {
+                    const size_t once_room = std::min(cap - out.size(), kOnceCap);
                     sc.once_at.assign((size_t) n_trade, 0);
                     for (int c = 0; c < n_trade; ++c) {
                         auto& oc = sc.once[(size_t) c];
@@ -9338,9 +9386,9 @@ void Engine::start_async_ranker() {
                             const size_t vi = sc.vict_at[(size_t) c];
                             if (oi >= sc.once[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
                             const auto& in = sc.once[(size_t) c][oi];
-                            const auto& out = sc.vict[(size_t) c][vi];
-                            if (!(out.recent < 0.5f) || in.recent < out.recent + 1.0f) continue;
-                            const float g = in.recent - out.recent;
+                            const auto& victim = sc.vict[(size_t) c][vi];
+                            if (!(victim.recent < 0.5f) || in.recent < victim.recent + 1.0f) continue;
+                            const float g = in.recent - victim.recent;
                             if (best < 0 || g > gain) {
                                 best = c;
                                 gain = g;
@@ -9348,15 +9396,37 @@ void Engine::start_async_ranker() {
                         }
                         if (best < 0) break;
                         const auto& in = sc.once[(size_t) best][sc.once_at[(size_t) best]++];
-                        const auto& out = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
-                        p->result.push_back({in.il, in.e, out.il, out.e, in.recent - out.recent});
+                        const auto& victim = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
+                        out.push_back({in.il, in.e, victim.il, victim.e, in.recent - victim.recent});
                     }
                 }
+            };
+            bool aborted = false;
+            for (int slot = 0; slot < slots && slot < 2; ++slot) {
+                if (p->latest_req_seq.load(std::memory_order_acquire) != my_seq) {
+                    aborted = true;
+                    break;
+                }
+                rank_slot(slot);
             }
 
             lk.lock();
-            p->done_seq = my_seq;
-            p->done_cv.notify_all();
+            if (p->quit) return;
+            if (!aborted && p->req_seq == my_seq) {
+                p->done_slots = p->work_slots;
+                p->done_written[0] = p->work_written[0];
+                p->done_written[1] = p->work_written[1];
+                p->done_n_free = p->work_n_free;
+                p->done_n_trade = p->work_n_trade;
+                p->done_resident.swap(p->work_resident);
+                p->done_coming.swap(p->work_coming);
+                for (int slot = 0; slot < p->work_slots && slot < 2; ++slot) {
+                    p->done_recent[slot].swap(p->work_done_recent[slot]);
+                    p->done_result[slot].swap(p->work_result[slot]);
+                }
+                p->done_seq = my_seq;
+                p->done_cv.notify_all();
+            }
         }
     });
     async_rank_ = std::move(ar);
@@ -9369,6 +9439,7 @@ void Engine::stop_async_ranker() {
         async_rank_->quit = true;
     }
     async_rank_->cv.notify_all();
+    async_rank_->done_cv.notify_all();
     if (async_rank_->worker.joinable()) async_rank_->worker.join();
     if (async_rank_hits_ + async_rank_misses_ > 0) {
         std::fprintf(stderr, "strata-poly: async swap ranker: %lld hits, %lld misses\n",
@@ -9494,9 +9565,10 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
     }
 }
 
-void Engine::kick_async_rank(int predicted_written) {
+void Engine::kick_async_rank(int predicted_written, int alt_written) {
+    const AsyncRankWindowPlan plan = plan_async_rank_windows(predicted_written, alt_written);
     if (!async_swap_ || !async_rank_ || n_swap_ == 0 || freeze_experts_ || all_cached() || n_trade_ <= 0 ||
-        recent_.empty() || !refill_.empty() || predicted_written <= 0 || loan_ret_.active())
+        recent_.empty() || !refill_.empty() || plan.count <= 0 || loan_ret_.active())
         return;
     int nf = n_swap_;
     if (card_far_) nf = std::max(0, std::min(nf, kFarTrades));
@@ -9505,21 +9577,21 @@ void Engine::kick_async_rank(int predicted_written) {
     const size_t ne = (size_t) n_expert_;
     const size_t total = layers_.size() * ne;
     std::unique_lock<std::mutex> lk(async_rank_->mu);
-    // Wait for any previous job to finish touching req_* before overwriting it.
-    async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
     if (async_rank_->quit) return;
-    async_rank_->req_written = predicted_written;
-    async_rank_->req_n_free = nf;
-    async_rank_->req_n_trade = n_trade_;
-    async_rank_->req_recent = recent_;
-    async_rank_->req_resident.assign(total, 0);
-    async_rank_->req_trade.resize(layers_.size());
+    async_rank_->latest_slots = async_rank_->pending_slots = plan.count;
+    async_rank_->latest_written[0] = async_rank_->pending_written[0] = plan.written[0];
+    async_rank_->latest_written[1] = async_rank_->pending_written[1] = plan.written[1];
+    async_rank_->latest_n_free = async_rank_->pending_n_free = nf;
+    async_rank_->latest_n_trade = async_rank_->pending_n_trade = n_trade_;
+    async_rank_->pending_recent_in = recent_;
+    async_rank_->pending_resident.assign(total, 0);
+    async_rank_->pending_trade.resize(layers_.size());
     for (size_t il = 0; il < layers_.size(); ++il) {
         const Layer& L = layers_[il];
-        async_rank_->req_trade[il] = L.trade;
+        async_rank_->pending_trade[il] = L.trade;
         if (L.trade < 0) continue;
         for (size_t e = 0; e < ne; ++e)
-            if (L.slot[e]) async_rank_->req_resident[il * ne + e] = 1;
+            if (L.slot[e]) async_rank_->pending_resident[il * ne + e] = 1;
     }
     // Predict settle_swaps() before the next follow(): every active swap lands into VRAM and clears coming_.
     if (swap_) {
@@ -9527,11 +9599,12 @@ void Engine::kick_async_rank(int predicted_written) {
             const Swap& s = swap_[(size_t) j];
             if (s.at.load() != Swap::kFree && s.il >= 0 && (size_t) s.il < layers_.size() && s.e >= 0 &&
                 s.e < n_expert_)
-                async_rank_->req_resident[(size_t) s.il * ne + (size_t) s.e] = 1;
+                async_rank_->pending_resident[(size_t) s.il * ne + (size_t) s.e] = 1;
         }
     }
-    async_rank_->req_coming.assign(total, 0);
-    ++async_rank_->req_seq;
+    async_rank_->pending_coming.assign(total, 0);
+    const uint64_t next_seq = ++async_rank_->req_seq;
+    async_rank_->latest_req_seq.store(next_seq, std::memory_order_release);
     lk.unlock();
     async_rank_->cv.notify_one();
 }
@@ -9541,13 +9614,21 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
     const size_t ne = (size_t) n_expert_;
     const size_t total = layers_.size() * ne;
     std::unique_lock<std::mutex> lk(async_rank_->mu);
-    if (async_rank_->req_seq == 0 || async_rank_->req_written != written || n_free <= 0 ||
-        n_free > async_rank_->req_n_free || async_rank_->req_n_trade != n_trade_) {
+    if (select_async_rank_slot(async_rank_->req_seq, async_rank_->latest_slots,
+                               async_rank_->latest_written, async_rank_->latest_n_free,
+                               async_rank_->latest_n_trade, written, n_free, n_trade_) < 0) {
         ++async_rank_misses_;
         return false;
     }
     async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
     if (async_rank_->quit) {
+        ++async_rank_misses_;
+        return false;
+    }
+    const int slot = select_async_rank_slot(async_rank_->done_seq, async_rank_->done_slots,
+                                            async_rank_->done_written, async_rank_->done_n_free,
+                                            async_rank_->done_n_trade, written, n_free, n_trade_);
+    if (slot < 0) {
         ++async_rank_misses_;
         return false;
     }
@@ -9558,24 +9639,25 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
         for (size_t e = 0; e < ne; ++e)
             if (L.slot[e]) async_rank_->main_resident[il * ne + e] = 1;
     }
-    const bool same = async_rank_->req_recent.size() == recent_.size() &&
-                      async_rank_->req_resident.size() == total && async_rank_->req_coming.size() == coming_.size() &&
+    const auto& slot_recent = async_rank_->done_recent[slot];
+    const bool same = slot_recent.size() == recent_.size() &&
+                      async_rank_->done_resident.size() == total && async_rank_->done_coming.size() == coming_.size() &&
                       (recent_.empty() ||
-                       std::memcmp(async_rank_->req_recent.data(), recent_.data(), recent_.size() * sizeof(float)) ==
-                           0) &&
+                       std::memcmp(slot_recent.data(), recent_.data(), recent_.size() * sizeof(float)) == 0) &&
                       (total == 0 ||
-                       std::memcmp(async_rank_->req_resident.data(), async_rank_->main_resident.data(), total) == 0) &&
+                       std::memcmp(async_rank_->done_resident.data(), async_rank_->main_resident.data(), total) == 0) &&
                       (coming_.empty() ||
-                       std::memcmp(async_rank_->req_coming.data(), coming_.data(), coming_.size()) == 0);
+                       std::memcmp(async_rank_->done_coming.data(), coming_.data(), coming_.size()) == 0);
     if (!same) {
         ++async_rank_misses_;
         return false;
     }
     // rank_swaps_fast() is strictly prefix-monotone in n_free (Phase 1 greedy cand pairs, then Phase 2 greedy once
-    // pairs up to min(cap - P1, kOnceCap)), so slicing the precomputed req_n_free >= n_free ranking to n_free yields
+    // pairs up to min(cap - P1, kOnceCap)), so slicing the precomputed done_n_free >= n_free ranking to n_free yields
     // the bit-exact output of rank_swaps_fast(..., n_free).
-    const size_t take = std::min<size_t>(async_rank_->result.size(), (size_t) n_free);
-    out.assign(async_rank_->result.begin(), async_rank_->result.begin() + (ptrdiff_t) take);
+    const auto& slot_result = async_rank_->done_result[slot];
+    const size_t take = std::min<size_t>(slot_result.size(), (size_t) n_free);
+    out.assign(slot_result.begin(), slot_result.begin() + (ptrdiff_t) take);
     ++async_rank_hits_;
     return true;
 }
@@ -14079,15 +14161,15 @@ void Engine::follow(int written) {
     if ((card_far_ || bell_counts_) && d_use_) {
         bell_counts_ = false;
         const size_t count = layers_.size() * ne;
-        h_use_.resize(count);
-        ck(cudaMemcpyAsync(h_use_.data(), d_use_, count * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+        int32_t* const dst = use_d2h_buf(count);
+        ck(cudaMemcpyAsync(dst, d_use_, count * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
            "expert uses");
         sync_st("expert uses");
         ck(cudaMemsetAsync(d_use_, 0, count * sizeof(int32_t), cs(st_)), "expert uses");
         for (size_t i = 0; i < count; ++i) {
-            if (!h_use_[i]) continue;
-            use_[i] += h_use_[i];
-            if (n_swap_ > 0 && i < recent_.size()) recent_[i] += (float) h_use_[i];
+            if (!dst[i]) continue;
+            use_[i] += dst[i];
+            if (n_swap_ > 0 && i < recent_.size()) recent_[i] += (float) dst[i];
         }
     }
 #endif
@@ -17456,12 +17538,20 @@ void Engine::alloc() {
         }
 #endif
 #if !defined(STRATA_GPU_METAL)
-        d_far_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
+        const size_t slots_pin_n = layers_.size() * (size_t) n_expert_;
+        const size_t far_pin_n = (size_t) n_layer_ * (size_t) n_expert_;
+        h_slots_pin_ = (void**) hmalloc(slots_pin_n * sizeof(void*), "pinned expert slots");
+        h_slots_pin_cap_ = slots_pin_n;
+        d_far_ = (void**) dmalloc(far_pin_n * sizeof(void*), "scratch");
+        h_far_pin_ = (void**) hmalloc(far_pin_n * sizeof(void*), "pinned far slots");
+        h_far_pin_cap_ = far_pin_n;
         d_tab_ = (void**) dmalloc((size_t) n_expert_ * sizeof(void*), "scratch");
         d_fetch_ = (FarFetch*) dmalloc((size_t) card_rows() * sizeof(FarFetch), "scratch");
         d_nfetch_ = (int*) dmalloc(sizeof(int), "scratch");
-        d_use_ = (int32_t*) dmalloc(layers_.size() * (size_t) n_expert_ * sizeof(int32_t), "scratch");
-        zero_vram(d_use_, layers_.size() * (size_t) n_expert_ * sizeof(int32_t));
+        d_use_ = (int32_t*) dmalloc(slots_pin_n * sizeof(int32_t), "scratch");
+        zero_vram(d_use_, slots_pin_n * sizeof(int32_t));
+        h_use_pin_ = (int32_t*) hmalloc(slots_pin_n * sizeof(int32_t), "pinned expert uses");
+        h_use_pin_cap_ = slots_pin_n;
         // the doorbell (bell_on()): every layer's experts by picks on the card, or none of them; STRATA_POLY_BELL=0: none
         const char* bell_env = std::getenv("STRATA_POLY_BELL");
         const char* lb_env = std::getenv("CUDA_LAUNCH_BLOCKING");
@@ -17489,7 +17579,10 @@ void Engine::alloc() {
                 d_bell_seq2_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
                 zero_vram(d_bell_seq2_, 4 * sizeof(uint32_t));
             }
-            d_zslots_ = (void**) dmalloc((layers_.size() * (size_t) n_expert_ + 1) * sizeof(void*), "scratch");
+            const size_t zslots_pin_n = slots_pin_n + 1;
+            d_zslots_ = (void**) dmalloc(zslots_pin_n * sizeof(void*), "scratch");
+            h_zslots_pin_ = (void**) hmalloc(zslots_pin_n * sizeof(void*), "pinned zero slots");
+            h_zslots_pin_cap_ = zslots_pin_n;
             most = (most + 4096 + kTail) / 256 * 256;   // past an expert's bytes, as far as a slot's padding goes
             zero_slot_ = (uint8_t*) dmalloc(most, "scratch");
             zero_vram(zero_slot_, most);
@@ -21653,26 +21746,66 @@ bool Engine::card_moe(int n) {
             const Layer& L = layers_[(size_t) n_layer_];
             std::copy(L.slot.begin(), L.slot.end(), h_slots_.begin() + (ptrdiff_t) n_layer_ * n_expert_);
         }
-        h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
-#if defined(STRATA_GPU_METAL)
-        upload_metal_layer_d_slots(include_draft);
+#if !defined(STRATA_GPU_METAL)
+        const size_t n_slots = h_slots_.size();
+        const size_t n_zslots = d_zslots_ ? (n_slots + 1) : 0;
+        const size_t n_far = mirrored ? h_far_.size() : 0;
+        const bool use_pinned_async =
+            h_slots_pin_ != nullptr && n_slots <= h_slots_pin_cap_ &&
+            (!d_zslots_ || (h_zslots_pin_ != nullptr && n_zslots <= h_zslots_pin_cap_)) &&
+            (!mirrored || (h_far_pin_ != nullptr && n_far <= h_far_pin_cap_));
+        if (use_pinned_async) {
+            if (ev_slots_h2d_pending_ && ev_slots_h2d_) {
+                ck(cudaEventSynchronize((cudaEvent_t) ev_slots_h2d_), "expert slots");
+                ev_slots_h2d_pending_ = false;
+            }
+            if (n_slots > 0) {
+                std::memcpy(h_slots_pin_, h_slots_.data(), n_slots * sizeof(void*));
+                h2d(d_slots_, h_slots_pin_, n_slots * sizeof(void*));
+            }
+            if (d_zslots_) {   // the doorbell's table: a miss reads the expert of zeros (+1 trailing sentinel slot)
+                for (size_t i = 0; i < n_slots; ++i)
+                    h_zslots_pin_[i] = h_slots_[i] ? h_slots_[i] : (void*) zero_slot_;
+                h_zslots_pin_[n_slots] = (void*) zero_slot_;
+                h2d(d_zslots_, h_zslots_pin_, n_zslots * sizeof(void*));
+            }
+            if (mirrored && n_far > 0) {
+                std::memcpy(h_far_pin_, h_far_.data(), n_far * sizeof(void*));
+                h2d(d_far_, h_far_pin_, n_far * sizeof(void*));
+            }
+            if (!ev_slots_h2d_) {
+                cudaEvent_t ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                ev_slots_h2d_ = ev;
+            }
+            ck(cudaEventRecord((cudaEvent_t) ev_slots_h2d_, cs(st_)), "expert slots");
+            ev_slots_h2d_pending_ = true;
+            invalidate_all_slot_at();
+            slots_moved();
+        } else
 #endif
-        std::vector<void*> z;
-        if (d_zslots_) {   // the doorbell's table: a miss reads the expert of zeros (+1 trailing sentinel slot)
-            z = h_slots_;
-            for (void*& p : z)
-                if (!p) p = zero_slot_;
-            z.push_back(zero_slot_);
-            h2d(d_zslots_, z.data(), z.size() * sizeof(void*));
+        {
+            h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
+#if defined(STRATA_GPU_METAL)
+            upload_metal_layer_d_slots(include_draft);
+#endif
+            std::vector<void*> z;
+            if (d_zslots_) {   // the doorbell's table: a miss reads the expert of zeros (+1 trailing sentinel slot)
+                z = h_slots_;
+                for (void*& p : z)
+                    if (!p) p = zero_slot_;
+                z.push_back(zero_slot_);
+                h2d(d_zslots_, z.data(), z.size() * sizeof(void*));
+            }
+            if (mirrored) h2d(d_far_, h_far_.data(), h_far_.size() * sizeof(void*));
+            sync_st("expert slots");
+            invalidate_all_slot_at();
+            slots_moved();
+#if defined(STRATA_GPU_METAL)
+            ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
+            register_metal_layer_d_slots(include_draft);
+#endif
         }
-        if (mirrored) h2d(d_far_, h_far_.data(), h_far_.size() * sizeof(void*));
-        sync_st("expert slots");
-        invalidate_all_slot_at();
-        slots_moved();
-#if defined(STRATA_GPU_METAL)
-        ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
-        register_metal_layer_d_slots(include_draft);
-#endif
         slots_table_dirty_ = false;
     } else if (all_cached()) {
         slots_table_dirty_ = false;
@@ -23007,7 +23140,10 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
 
 void Engine::sync_st(const char* what) {
     if (bell_pending_) bell_serve();
-    if (st_) ck(cudaStreamSynchronize(cs(st_)), what);
+    if (st_) {
+        ck(cudaStreamSynchronize(cs(st_)), what);
+        ev_slots_h2d_pending_ = false;
+    }
 }
 
 void Engine::mark_hr_copy() {
@@ -29524,12 +29660,18 @@ bool Engine::needs_fold_use() const noexcept {
 #endif
 }
 
+int32_t* Engine::use_d2h_buf(size_t count) {
+    if (h_use_pin_ && count <= h_use_pin_cap_) return h_use_pin_;
+    h_use_.resize(count);
+    return h_use_.data();
+}
+
 bool Engine::queue_fold_use() {
 #if !defined(STRATA_GPU_METAL)
     if (!needs_fold_use()) return false;
     const size_t count = layers_.size() * (size_t) n_expert_;
-    h_use_.resize(count);
-    ck(cudaMemcpyAsync(h_use_.data(), d_use_, count * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+    int32_t* const dst = use_d2h_buf(count);
+    ck(cudaMemcpyAsync(dst, d_use_, count * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
        "expert uses");
     ck(cudaMemsetAsync(d_use_, 0, count * sizeof(int32_t), cs(st_)), "expert uses");
     return true;
@@ -29543,10 +29685,11 @@ void Engine::finish_fold_use(bool queued) {
     if (!queued) return;
     bell_counts_ = false;
     const size_t count = layers_.size() * (size_t) n_expert_;
+    const int32_t* const src = (h_use_pin_ && count <= h_use_pin_cap_) ? h_use_pin_ : h_use_.data();
     for (size_t i = 0; i < count; ++i) {
-        if (!h_use_[i]) continue;
-        use_[i] += h_use_[i];
-        if (n_swap_ > 0 && i < recent_.size()) recent_[i] += (float) h_use_[i];
+        if (!src[i]) continue;
+        use_[i] += src[i];
+        if (n_swap_ > 0 && i < recent_.size()) recent_[i] += (float) src[i];
     }
 #else
     (void) queued;
@@ -34265,7 +34408,11 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
     const int64_t kv_before = kv_rows_;
     cover(pos_ + i + 1);
+#if defined(STRATA_GPU_METAL)
     if (i == 0 || kv_rows_ != kv_before) sync_st("draft");
+#else
+    if ((i == 0 && !draft_guards_hr()) || kv_rows_ != kv_before) sync_st("draft");
+#endif
 #if defined(STRATA_GPU_METAL)
     draft_bell_pending_ = false;
     struct DraftBellOff {
@@ -34293,13 +34440,13 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
 #endif
     const bool draft_moe = draft_has_moe();
-    const int pred_written = std::max(1, std::min(i + 2, std::max(1, opt_.window)));
+    const AsyncRankWindowPlan rank_plan = draft_async_rank_windows(i, opt_.window);
     const bool folded_use = draft_moe ? queue_fold_use() : false;
-    if (draft_moe && !folded_use) kick_async_rank(pred_written);
+    if (draft_moe && !folded_use) kick_async_rank(rank_plan.written[0], rank_plan.written[1]);
     sync_st("draft");
     if (folded_use) {
         finish_fold_use(true);
-        kick_async_rank(pred_written);
+        kick_async_rank(rank_plan.written[0], rank_plan.written[1]);
     }
     on_draft_picked(i);
     if (i == 0) {
