@@ -219,6 +219,9 @@ std::atomic<int> g_override_widem_verify{-1};
 std::atomic<int> g_override_step_r64{-1};
 std::atomic<int> g_override_step_r256{-1};
 std::atomic<int> g_override_widem{-1};
+std::atomic<int> g_override_pro_tail{-1};
+std::atomic<uint64_t> g_pro_tail_pipe16_r8_count{0};
+std::atomic<uint64_t> g_pro_tail_k2_shdown_count{0};
 std::atomic<int> g_override_kquant_min_rows{-1};
 std::atomic<bool> g_widem_ready_probed{false};
 std::atomic<bool> g_step_r64_ram_warned{false};
@@ -246,6 +249,15 @@ bool dense_a10_widem_flag_on_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().dense_a10_widem;
+}
+
+bool dense_a10_pro_tail_flag_on_impl() noexcept {
+    const int ov = g_override_pro_tail.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return strata::poly::env::env_tri("STRATA_METAL_DENSE_A10_PRO_TAIL") == 1;
+    }();
+    return env_on;
 }
 
 int clamp_kquant_min_rows(long v) noexcept {
@@ -1097,6 +1109,18 @@ bool dense_a10_widem_ready_probed() noexcept {
     return g_widem_ready_probed.load(std::memory_order_acquire);
 }
 
+bool dense_a10_pro_tail_flag_on() noexcept {
+    return dense_a10_pro_tail_flag_on_impl();
+}
+
+uint64_t dense_a10_pro_tail_pipe16_r8_count_for_test() noexcept {
+    return g_pro_tail_pipe16_r8_count.load(std::memory_order_relaxed);
+}
+
+uint64_t dense_a10_pro_tail_k2_shdown_count_for_test() noexcept {
+    return g_pro_tail_k2_shdown_count.load(std::memory_order_relaxed);
+}
+
 int parse_dense_a10_kquant_min_rows_str(const char* raw) noexcept {
     return parse_kquant_min_rows_str_impl(raw);
 }
@@ -1712,6 +1736,17 @@ void metal_dense_a10_widem_set_override(int v) noexcept {
     g_override_widem.store(v, std::memory_order_relaxed);
 }
 
+bool metal_dense_a10_pro_tail_enabled() noexcept {
+    if (!dense_a10_pro_tail_flag_on_impl()) return false;
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 || topo.gpu_gen < 17) return false;
+    return metal_dense_a10_enabled();
+}
+
+void metal_dense_a10_pro_tail_set_override(int v) noexcept {
+    g_override_pro_tail.store(v, std::memory_order_relaxed);
+}
+
 int metal_dense_a10_kquant_min_rows() noexcept {
     return dense_a10_kquant_min_rows_impl();
 }
@@ -1866,6 +1901,17 @@ void warm_dense_a10_pipelines() {
         const auto& src = metal_detail::dense_a10_source();
         std::string err;
         strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/true);
+    }
+    if (metal_dense_a10_pro_tail_enabled()) {
+        const auto& src = metal_detail::dense_a10_source();
+        std::string err;
+        const bool fm = dense_a10_fast_math_flag_on_impl();
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/false);
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_k8_16_k2_d", err, /*fast_math=*/false);
+        if (fm) {
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/true);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_k8_16_k2_d", err, /*fast_math=*/true);
+        }
     }
 }
 
@@ -2046,6 +2092,31 @@ bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x
             else if (fmt != PlanarPackFormat::None) return false;
         }
         if (n_k8 > 0 && n_k8 < count) return false;
+        if (n_k8 == count && rows >= 7 && rows <= 16 && metal_dense_a10_pro_tail_enabled() &&
+            ni >= 256 && (ni % 256) == 0 && (reinterpret_cast<uintptr_t>(x_h) & 7ULL) == 0ULL) {
+            int64_t total_no = 0;
+            bool ok_args = true;
+            for (int j = 0; j < count; ++j) {
+                if (!ys[j] || n_outs[j] <= 0 || (reinterpret_cast<uintptr_t>(ws[j]) & 15ULL) != 0ULL) {
+                    ok_args = false;
+                    break;
+                }
+                total_no += int64_t(n_outs[j]);
+            }
+            if (!ok_args) return false;
+            if (rows >= 8 && ni == 512 && total_no <= 2048) {
+                if (dispatch_many_cfg(8, ws, x_h, ys, n_outs, count, ni, rows, {16, 2, 1}, stream,
+                                      /*explicit_cfg=*/true)) {
+                    g_pro_tail_k2_shdown_count.fetch_add(1ULL, std::memory_order_relaxed);
+                    return true;
+                }
+            } else if ((rows == 7 || rows == 8) && total_no <= 1024 && ni >= 1024) {
+                if (metal_detail::dense_a10_mul_many_f16_pipe16_k8_d(ws, x_h, ys, n_outs, count, ni, rows, stream)) {
+                    g_pro_tail_pipe16_r8_count.fetch_add(1ULL, std::memory_order_relaxed);
+                    return true;
+                }
+            }
+        }
         if (n_k8 == count && rows >= 4 && rows <= 16 && metal_dense_a10_widem_enabled() &&
             ni >= 256 && (ni % 256) == 0 && (reinterpret_cast<uintptr_t>(x_h) & 7ULL) == 0ULL) {
             if (rows >= 9) {

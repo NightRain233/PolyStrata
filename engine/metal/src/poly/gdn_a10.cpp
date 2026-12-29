@@ -4,6 +4,7 @@
 #include "gr_a10_b32.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "moe_mpp.hpp"
 #include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "poly_tree.hpp"
@@ -28,6 +29,7 @@ constexpr const char* kLibNameCommitV2 = "poly_gdn_commit_v2";
 constexpr const char* kLibNameCommitV2Bf16 = "poly_gdn_commit_v2_bf16";
 constexpr const char* kLibNameAdjoint = "poly_gdn_adjoint";
 constexpr const char* kLibNameAdjointBf16 = "poly_gdn_adjoint_bf16";
+constexpr const char* kLibNameNax = "poly_gdn_a10_nax";
 constexpr const char* kLibNameAdjointSeqs = "poly_gdn_adjoint_seqs";
 constexpr const char* kLibNameAdjointSeqsBf16 = "poly_gdn_adjoint_seqs_bf16";
 constexpr const char* kLibNameRoSeqsP8 = "poly_gdn_ro_seqs_p8";
@@ -49,10 +51,13 @@ std::atomic<int> g_override_gdn_a10_seqs{-1};
 std::atomic<int> g_override_gdn_commit_v2{-1};
 std::atomic<int> g_override_gdn_a10_pad_head_done{-1};
 std::atomic<int> g_override_gdn_a10_tree_adjoint{-1};
+std::atomic<int> g_override_gdn_a10_nax_f32{-1};
+std::atomic<bool> g_nax_f32_ready_probed{false};
 std::atomic<int> g_override_gdn_a10_seqs_adjoint{-1};
 std::atomic<int> g_override_gdn_state_bf16{-1};
 std::atomic<int> g_override_gdn_ro_seqs_p8{-1};
 std::atomic<uint64_t> g_adjoint_dispatch_count{0};
+std::atomic<uint64_t> g_nax_f32_dispatch_count{0};
 std::atomic<uint64_t> g_adjoint_seqs_dispatch_count{0};
 std::atomic<uint64_t> g_ro_seqs_p8_dispatch_count{0};
 std::atomic<uint64_t> g_ro_seqs_to_half_dispatch_count{0};
@@ -496,6 +501,22 @@ bool gdn_a10_adjoint_seqs_ready(bool state_bf16 = false) noexcept {
     return ok;
 }
 
+bool gdn_a10_nax_f32_ready() noexcept {
+    static const bool ok = [] {
+        g_nax_f32_ready_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            const auto& src = metal_detail::gdn_a10_nax_source();
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibNameNax, src.c_str(), "poly_a10_gdn_adjoint_s2_nax_p4", err, /*fast_math=*/true);
+            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 bool gdn_ro_seqs_p8_ready() noexcept {
     static const bool ok = [] {
         try {
@@ -664,6 +685,11 @@ const std::string& gdn_a10_adjoint_source() {
     return src;
 }
 
+const std::string& gdn_a10_nax_source() {
+    static const std::string src = read_source(STRATA_POLY_GDN_A10_NAX_SOURCE);
+    return src;
+}
+
 const std::string& gdn_a10_bf16_source() {
     static const std::string src = std::string("#define STRATA_GDN_BF16 1\n") + gdn_a10_source();
     return src;
@@ -729,6 +755,19 @@ bool gdn_a10_tree_adjoint_flag_on() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_TREE_ADJOINT");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().gdn_a10_tree_adjoint;
+}
+
+bool gdn_a10_nax_f32_flag_on() noexcept {
+    const int ov = g_override_gdn_a10_nax_f32.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return strata::poly::env::env_tri("STRATA_METAL_GDN_A10_NAX_F32") == 1;
+    }();
+    return env_on;
+}
+
+bool gdn_a10_nax_f32_ready_probed() noexcept {
+    return g_nax_f32_ready_probed.load(std::memory_order_acquire);
 }
 
 bool gdn_a10_seqs_adjoint_flag_on() noexcept {
@@ -1524,8 +1563,14 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
              {uint32_t(conv_heads), 1u, 1u}, 128u,
              {s1_ptrs, d_tree ? 11u : 10u, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
 
-    // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue (P=16, MAX_M=16).
-    constexpr int kP = 16;
+    // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
+    // Opt-in FP32 NAX matmul2d<16,16,32> P=4 path (STRATA_METAL_GDN_A10_NAX_F32=1, rows in [4, 16], FP32 only).
+    const bool use_nax_f32 =
+        !state_bf16 && rows >= 4 && rows <= 16 && metal_gdn_a10_nax_f32_enabled();
+    const int kP = use_nax_f32 ? 4 : 16;
+    if (use_nax_f32) {
+        g_nax_f32_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+    }
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b +
                                (d_tree ? tree_b : 0ULL);
@@ -1540,7 +1585,10 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
         gpu::metal::Access::RW, gpu::metal::Access::R,
     };
     const size_t s2_sizes[10] = {qg_b, qkv_b, ab_b, ab_b, st_b, on_b, gated_b, xh_b, hd_b, tree_b};
-    dispatch(lib, src, s2_name, a, stream,
+    const char* s2_lib = use_nax_f32 ? kLibNameNax : lib;
+    const auto& s2_src = use_nax_f32 ? gdn_a10_nax_source() : src;
+    const char* s2_kname = use_nax_f32 ? "poly_a10_gdn_adjoint_s2_nax_p4" : s2_name;
+    dispatch(s2_lib, s2_src, s2_kname, a, stream,
              {uint32_t(v_heads * kP), 1u, 1u}, 128u,
              {s2_ptrs, d_tree ? 10u : 9u, true, nullptr, s2_modes, s2_sizes}, 0u, /*fast_math=*/true);
     return true;
@@ -1726,6 +1774,10 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
 
 uint64_t gdn_a10_adjoint_dispatch_count_for_test() noexcept {
     return g_adjoint_dispatch_count.load(std::memory_order_relaxed);
+}
+
+uint64_t gdn_a10_nax_f32_dispatch_count_for_test() noexcept {
+    return g_nax_f32_dispatch_count.load(std::memory_order_relaxed);
 }
 
 uint64_t gdn_a10_adjoint_seqs_dispatch_count_for_test() noexcept {
@@ -2007,6 +2059,22 @@ void metal_gdn_a10_set_tree_adjoint_override(int v) noexcept {
     g_override_gdn_a10_tree_adjoint.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gdn_a10_nax_f32_enabled() noexcept {
+    if (!metal_detail::gdn_a10_nax_f32_flag_on()) return false;
+    if (!metal_gdn_a10_enabled()) return false;
+    if (!metal_detail::hw_topo().is_apple10 ||
+        metal_detail::metal_force_m3_enabled() ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp ||
+        !metal_detail::coop_k4()) {
+        return false;
+    }
+    return gdn_a10_nax_f32_ready();
+}
+
+void metal_gdn_a10_nax_f32_set_override(int v) noexcept {
+    g_override_gdn_a10_nax_f32.store(v, std::memory_order_relaxed);
+}
+
 bool metal_gdn_state_bf16_hw_supported(const metal_detail::MetalHwTopo& topo) noexcept {
     return topo.is_apple10 || topo.gpu_gen >= 15;
 }
@@ -2105,6 +2173,9 @@ void warm_gdn_a10_pipelines() {
         if (metal_gdn_a10_tree_adjoint_enabled()) {
             (void) gdn_a10_adjoint_ready(false);
             if (warm_bf16) (void) gdn_a10_adjoint_ready(true);
+            if (metal_gdn_a10_nax_f32_enabled()) {
+                (void) gdn_a10_nax_f32_ready();
+            }
         }
         if (metal_gdn_a10_seqs_adjoint_enabled(false)) {
             (void) sc.ensure(nullptr);

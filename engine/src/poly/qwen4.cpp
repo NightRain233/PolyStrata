@@ -23426,7 +23426,8 @@ void Qwen4::maybe_repack_planar_q8_k8() {
         poly::metal_gr_a10_down_inj_simt_k8_enabled() ||
         poly::metal_gr_a10_widem_enabled() ||
         poly::metal_gr_simt_k8_standalone_enabled() ||
-        poly::metal_gr_a10_sk_fuse_enabled();
+        poly::metal_gr_a10_sk_fuse_enabled() ||
+        poly::metal_gr_a10_sk2_4sg_enabled();
     const bool want_hc_bf16_up = poly::metal_gr_a10_bf16_up_enabled();
     const bool want_dense_b64 = poly::metal_dense_a10_b64_enabled();
     const bool want_dense_row_i8 = poly::metal_dense_a10_row_i8_enabled();

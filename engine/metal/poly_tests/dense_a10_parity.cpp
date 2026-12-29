@@ -15,6 +15,7 @@
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/moe_mpp.hpp"
+#include "../src/poly/poly_env.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/repack.hpp"
 #include "strata/gpu/metal.hpp"
@@ -5188,6 +5189,324 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+int test_pro_tail_policy(bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL pro_tail policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    p::metal_dense_a10_pro_tail_set_override(-1);
+    const bool env_on = (p::env::env_tri("STRATA_METAL_DENSE_A10_PRO_TAIL") == 1);
+    expect(md::dense_a10_pro_tail_flag_on() == env_on, "default flag must match STRATA_METAL_DENSE_A10_PRO_TAIL (default OFF)");
+    if (!env_on) {
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "default OFF must keep metal_dense_a10_pro_tail_enabled() == false");
+    }
+
+    p::metal_dense_a10_pro_tail_set_override(0);
+    expect(!md::dense_a10_pro_tail_flag_on(), "override(0) -> false");
+    expect(!p::metal_dense_a10_pro_tail_enabled(), "override(0) -> disabled");
+
+    p::metal_dense_a10_pro_tail_set_override(1);
+    expect(md::dense_a10_pro_tail_flag_on(), "override(1) -> true");
+    if (!is_a10) {
+        p::metal_dense_a10_set_override(1);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "non-Apple10 must fail closed");
+        expect(md::dense_a10_scratch_allocated_bytes() == 0, "non-Apple10 must allocate 0 scratch bytes");
+        p::metal_dense_a10_set_override(-1);
+    } else {
+        p::metal_dense_a10_set_override(0);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "dense_a10=0 must disable pro_tail");
+        p::metal_dense_a10_set_override(-1);
+    }
+
+    p::metal_dense_a10_pro_tail_set_override(-1);
+    if (bad == 0) {
+        std::printf("PASS dense_a10_pro_tail policy checks (is_a10=%d)\n", int(is_a10));
+    }
+    return bad;
+}
+
+int test_pro_tail_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    struct ProTailGuard {
+        ProTailGuard() {
+            p::metal_dense_a10_set_override(1);
+            p::metal_dense_a10_widem_set_override(1);
+            p::metal_dense_a10_simt_k8_set_override(1);
+            p::metal_dense_a10_fast_math_set_override(0);
+            p::metal_dense_a10_no_sk2_set_override(0);
+        }
+        ~ProTailGuard() {
+            p::metal_dense_a10_pro_tail_set_override(-1);
+            p::metal_dense_a10_no_sk2_set_override(-1);
+            p::metal_dense_a10_fast_math_set_override(-1);
+            p::metal_dense_a10_simt_k8_set_override(-1);
+            p::metal_dense_a10_widem_set_override(-1);
+            p::metal_dense_a10_set_override(-1);
+        }
+    } guard;
+
+    p::metal_dense_a10_pro_tail_set_override(1);
+    if (!p::metal_dense_a10_pro_tail_enabled()) {
+        std::printf("FAIL Apple10: metal_dense_a10_pro_tail_enabled() returned false\n");
+        return 1;
+    }
+    p::warm_dense_a10_pipelines();
+
+    struct Shape {
+        const char* name;
+        int ni;
+        std::vector<int> n_outs;
+        bool is_shdown;
+    };
+    const Shape shapes[] = {
+        {"single_1024x2048",  2048, {1024},       false},
+        {"multi_512x2_2048",  2048, {512, 512},   false},
+        {"single_2048x512",    512, {2048},       true},
+        {"multi_1024x2_512",   512, {1024, 1024}, true},
+    };
+    const int test_rows[] = {7, 8, 10, 12, 16};
+    std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+    float worst_rel = 0.0f;
+    int checks = 0;
+
+    for (const auto& sh : shapes) {
+        const int cnt = int(sh.n_outs.size());
+        std::vector<std::vector<uint8_t>> raws(static_cast<size_t>(cnt));
+        std::vector<std::vector<float>> w_f32(static_cast<size_t>(cnt));
+        std::vector<std::unique_ptr<Buffer>> dw, dy0, dy1, dy_orac;
+        std::vector<std::unique_ptr<ScopedK8Reg>> regs;
+        const void* ws[8]{};
+        float* ys0[8]{};
+        float* ys1[8]{};
+        float* yso[8]{};
+
+        for (int j = 0; j < cnt; ++j) {
+            const int no = sh.n_outs[size_t(j)];
+            raws[size_t(j)] = l25_quant_q8(sh.ni, no, rng, 0.08f);
+            w_f32[size_t(j)].resize(size_t(no) * size_t(sh.ni));
+            ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(raws[size_t(j)].data(), w_f32[size_t(j)].data(),
+                                                           size_t(no) * size_t(sh.ni));
+            dw.push_back(std::make_unique<Buffer>(raws[size_t(j)].size()));
+            dw.back()->put(raws[size_t(j)].data(), raws[size_t(j)].size());
+            p::repack_q8_0_to_k8_inplace_gpu(dw.back()->ptr, sh.ni, no, s);
+            const size_t yb = 16ULL * size_t(no) * sizeof(float);
+            dy0.push_back(std::make_unique<Buffer>(yb));
+            dy1.push_back(std::make_unique<Buffer>(yb));
+            dy_orac.push_back(std::make_unique<Buffer>(yb));
+            ws[j] = dw.back()->ptr;
+            ys0[j] = dy0.back()->as();
+            ys1[j] = dy1.back()->as();
+            yso[j] = dy_orac.back()->as();
+        }
+        ck(g::stream_synchronize(s));
+        for (int j = 0; j < cnt; ++j) {
+            regs.push_back(std::make_unique<ScopedK8Reg>(dw[size_t(j)]->ptr, raws[size_t(j)].size(),
+                                                         sh.ni, sh.n_outs[size_t(j)]));
+        }
+
+        std::vector<uint16_t> x_h(16ULL * size_t(sh.ni));
+        std::vector<float> x_q(x_h.size());
+        for (size_t i = 0; i < x_h.size(); ++i) {
+            x_h[i] = ggml_fp32_to_fp16(xd(rng));
+            x_q[i] = ggml_fp16_to_fp32(x_h[i]);
+        }
+        Buffer d_x(x_h.size() * sizeof(uint16_t));
+        d_x.put(x_h.data(), x_h.size() * sizeof(uint16_t));
+
+        for (int rows : test_rows) {
+            for (int j = 0; j < cnt; ++j) {
+                const size_t nb = size_t(rows) * size_t(sh.n_outs[size_t(j)]) * sizeof(float);
+                ck(g::memset_async(dy0[size_t(j)]->ptr, 0xFF, nb, s));
+                ck(g::memset_async(dy1[size_t(j)]->ptr, 0xFF, nb, s));
+                ck(g::memset_async(dy_orac[size_t(j)]->ptr, 0xFF, nb, s));
+            }
+
+            // 1) PRO_TAIL=0 must not hit pro_tail counters and stays byte-identical to WIDEM=1 baseline.
+            const uint64_t p0_r8 = md::dense_a10_pro_tail_pipe16_r8_count_for_test();
+            const uint64_t p0_k2 = md::dense_a10_pro_tail_k2_shdown_count_for_test();
+            p::metal_dense_a10_pro_tail_set_override(0);
+            const bool ok0 = p::metal_dense_a10_mul_many_f16(8, ws, d_x.ptr, ys0, sh.n_outs.data(), cnt, sh.ni, rows, s);
+            const bool off_clean = (md::dense_a10_pro_tail_pipe16_r8_count_for_test() == p0_r8 &&
+                                    md::dense_a10_pro_tail_k2_shdown_count_for_test() == p0_k2);
+
+            // 2) PRO_TAIL=1 routing + counter verification + exact oracle kernel match.
+            p::metal_dense_a10_pro_tail_set_override(1);
+            const uint64_t p1_r8_before = md::dense_a10_pro_tail_pipe16_r8_count_for_test();
+            const uint64_t p1_k2_before = md::dense_a10_pro_tail_k2_shdown_count_for_test();
+            const bool ok1 = p::metal_dense_a10_mul_many_f16(8, ws, d_x.ptr, ys1, sh.n_outs.data(), cnt, sh.ni, rows, s);
+            const uint64_t r8_delta = md::dense_a10_pro_tail_pipe16_r8_count_for_test() - p1_r8_before;
+            const uint64_t k2_delta = md::dense_a10_pro_tail_k2_shdown_count_for_test() - p1_k2_before;
+
+            const bool expect_k2 = sh.is_shdown && rows >= 8;
+            const bool expect_r8 = !sh.is_shdown && (rows == 7 || rows == 8);
+            bool ok_orac = true;
+            if (expect_k2) {
+                ok_orac = md::dense_a10_mul_many_f16_cfg(8, ws, d_x.ptr, yso, sh.n_outs.data(), cnt, sh.ni, rows,
+                                                         16, 2, 1, s);
+            } else if (!sh.is_shdown) {
+                ok_orac = md::dense_a10_mul_many_f16_pipe16_k8_d(ws, d_x.ptr, yso, sh.n_outs.data(), cnt, sh.ni, rows, s);
+            }
+            ck(g::stream_synchronize(s));
+
+            const uint64_t want_k2 = expect_k2 ? 1ULL : 0ULL;
+            const uint64_t want_r8 = expect_r8 ? 1ULL : 0ULL;
+            if (!ok0 || !ok1 || !ok_orac || !off_clean || r8_delta != want_r8 || k2_delta != want_k2 ||
+                !md::dense_a10_tile_arrive_all_zero()) {
+                std::printf("FAIL pro_tail %s r%d: ok=(%d,%d,%d) off_clean=%d r8=%llu/%llu k2=%llu/%llu arr0=%d\n",
+                            sh.name, rows, int(ok0), int(ok1), int(ok_orac), int(off_clean),
+                            (unsigned long long) r8_delta, (unsigned long long) want_r8,
+                            (unsigned long long) k2_delta, (unsigned long long) want_k2,
+                            int(md::dense_a10_tile_arrive_all_zero()));
+                ++bad;
+                continue;
+            }
+
+            for (int j = 0; j < cnt; ++j) {
+                const int no = sh.n_outs[size_t(j)];
+                const size_t nel = size_t(rows) * size_t(no);
+                const auto g0 = dy0[size_t(j)]->read(nel);
+                const auto g1 = dy1[size_t(j)]->read(nel);
+                if (expect_k2 || !sh.is_shdown) {
+                    const auto go = dy_orac[size_t(j)]->read(nel);
+                    if (std::memcmp(g1.data(), go.data(), nel * sizeof(float)) != 0) {
+                        std::printf("FAIL pro_tail %s[%d] r%d: PRO_TAIL=1 not bitwise identical to oracle kernel\n",
+                                    sh.name, j, rows);
+                        ++bad;
+                    }
+                } else {
+                    // rows == 7 on shdown must fall through identically to PRO_TAIL=0
+                    if (std::memcmp(g1.data(), g0.data(), nel * sizeof(float)) != 0) {
+                        std::printf("FAIL pro_tail %s[%d] r%d: fallthrough not bitwise identical to PRO_TAIL=0\n",
+                                    sh.name, j, rows);
+                        ++bad;
+                    }
+                }
+                // FP64 reference check
+                double sq_diff = 0.0, sq_ref = 0.0;
+                bool finite = true;
+                for (int r = 0; r < rows; ++r) {
+                    for (int c = 0; c < no; c += 7) {
+                        double acc = 0.0;
+                        const float* wr = w_f32[size_t(j)].data() + size_t(c) * size_t(sh.ni);
+                        const float* xr = x_q.data() + size_t(r) * size_t(sh.ni);
+                        for (int i = 0; i < sh.ni; ++i) acc += double(wr[i]) * double(xr[i]);
+                        const float v = g1[size_t(r) * size_t(no) + size_t(c)];
+                        if (!std::isfinite(v)) { finite = false; break; }
+                        const double d = double(v) - acc;
+                        sq_diff += d * d;
+                        sq_ref += acc * acc;
+                    }
+                }
+                const float rel = float(std::sqrt(sq_diff) / (1e-12 + std::sqrt(sq_ref)));
+                worst_rel = std::max(worst_rel, rel);
+                if (!finite || rel > 1e-2f) {
+                    std::printf("FAIL pro_tail %s[%d] r%d ref: finite=%d rel=%.3e\n", sh.name, j, rows, int(finite), rel);
+                    ++bad;
+                }
+            }
+            ++checks;
+        }
+    }
+
+    // 3x bit-exact Metal ICB Graph capture & replay covering [1024, 2048] r8, [512+512, 2048] r8, [2048, 512] r8 & r12
+    {
+        p::metal_dense_a10_pro_tail_set_override(1);
+        auto w1024_raw = l25_quant_q8(2048, 1024, rng, 0.08f);
+        auto wg_raw = l25_quant_q8(2048, 512, rng, 0.08f);
+        auto wu_raw = l25_quant_q8(2048, 512, rng, 0.08f);
+        auto wd_raw = l25_quant_q8(512, 2048, rng, 0.08f);
+        Buffer dw1024(w1024_raw.size()), dwg(wg_raw.size()), dwu(wu_raw.size()), dwd(wd_raw.size());
+        dw1024.put(w1024_raw.data(), w1024_raw.size());
+        dwg.put(wg_raw.data(), wg_raw.size());
+        dwu.put(wu_raw.data(), wu_raw.size());
+        dwd.put(wd_raw.data(), wd_raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(dw1024.ptr, 2048, 1024, s);
+        p::repack_q8_0_to_k8_inplace_gpu(dwg.ptr, 2048, 512, s);
+        p::repack_q8_0_to_k8_inplace_gpu(dwu.ptr, 2048, 512, s);
+        p::repack_q8_0_to_k8_inplace_gpu(dwd.ptr, 512, 2048, s);
+        ck(g::stream_synchronize(s));
+        ScopedK8Reg r1024(dw1024.ptr, w1024_raw.size(), 2048, 1024);
+        ScopedK8Reg rg(dwg.ptr, wg_raw.size(), 2048, 512);
+        ScopedK8Reg ru(dwu.ptr, wu_raw.size(), 2048, 512);
+        ScopedK8Reg rd(dwd.ptr, wd_raw.size(), 512, 2048);
+
+        auto x2 = values(12ULL * 2048ULL, 0.75f);
+        auto x5 = values(12ULL * 512ULL, 0.75f);
+        Buffer dx2(x2), dx5(x5);
+        Buffer dy1024(8ULL * 1024ULL * 4ULL), dyg(8ULL * 512ULL * 4ULL), dyu(8ULL * 512ULL * 4ULL);
+        Buffer dyd8(8ULL * 2048ULL * 4ULL), dyd12(12ULL * 2048ULL * 4ULL);
+        const void* ws_gu[2] = {dwg.ptr, dwu.ptr};
+        float* ys_gu[2] = {dyg.as(), dyu.as()};
+        const int nos_gu[2] = {512, 512};
+
+        auto poison = [&]() {
+            ck(g::memset_async(dy1024.ptr, 0xFF, 8ULL * 1024ULL * 4ULL, s));
+            ck(g::memset_async(dyg.ptr,    0xFF, 8ULL * 512ULL * 4ULL, s));
+            ck(g::memset_async(dyu.ptr,    0xFF, 8ULL * 512ULL * 4ULL, s));
+            ck(g::memset_async(dyd8.ptr,   0xFF, 8ULL * 2048ULL * 4ULL, s));
+            ck(g::memset_async(dyd12.ptr,  0xFF, 12ULL * 2048ULL * 4ULL, s));
+        };
+        auto run_seq = [&]() -> bool {
+            void* xh2 = p::metal_dense_a10_to_half(dx2.as(), 2048, 8, s, false);
+            void* xh5 = p::metal_dense_a10_to_half(dx5.as(), 512, 12, s, true);
+            if (!xh2 || !xh5) return false;
+            if (!p::metal_dense_a10_mul_f16(8, dw1024.ptr, xh2, dy1024.as(), 2048, 1024, 8, s)) return false;
+            if (!p::metal_dense_a10_mul_many_f16(8, ws_gu, xh2, ys_gu, nos_gu, 2, 2048, 8, s)) return false;
+            if (!p::metal_dense_a10_mul_f16(8, dwd.ptr, xh5, dyd8.as(), 512, 2048, 8, s)) return false;
+            return p::metal_dense_a10_mul_f16(8, dwd.ptr, xh5, dyd12.as(), 512, 2048, 12, s);
+        };
+
+        poison();
+        const bool ok_e = run_seq();
+        ck(g::stream_synchronize(s));
+        auto r1024_e = dy1024.read(8ULL * 1024ULL);
+        auto rg_e = dyg.read(8ULL * 512ULL);
+        auto ru_e = dyu.read(8ULL * 512ULL);
+        auto rd8_e = dyd8.read(8ULL * 2048ULL);
+        auto rd12_e = dyd12.read(12ULL * 2048ULL);
+
+        ck(g::begin_capture(s));
+        const bool cap_ok = run_seq();
+        g::Graph gr{};
+        ck(g::end_capture(s, &gr));
+        if (!ok_e || !cap_ok) {
+            g::graph_destroy(gr);
+            std::printf("FAIL pro_tail ICB eager=%d capture=%d\n", int(ok_e), int(cap_ok));
+            ++bad;
+        } else {
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+            for (int rep = 0; rep < 3; ++rep) {
+                poison();
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+                if (!md::dense_a10_tile_arrive_all_zero() ||
+                    std::memcmp(dy1024.read(8ULL * 1024ULL).data(), r1024_e.data(), 8ULL * 1024ULL * 4ULL) != 0 ||
+                    std::memcmp(dyg.read(8ULL * 512ULL).data(), rg_e.data(), 8ULL * 512ULL * 4ULL) != 0 ||
+                    std::memcmp(dyu.read(8ULL * 512ULL).data(), ru_e.data(), 8ULL * 512ULL * 4ULL) != 0 ||
+                    std::memcmp(dyd8.read(8ULL * 2048ULL).data(), rd8_e.data(), 8ULL * 2048ULL * 4ULL) != 0 ||
+                    std::memcmp(dyd12.read(12ULL * 2048ULL).data(), rd12_e.data(), 12ULL * 2048ULL * 4ULL) != 0) {
+                    std::printf("FAIL pro_tail ICB replay rep=%d: diverged from eager\n", rep);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 dense_a10_pro_tail parity + Default-OFF byte-identity + 3x ICB replay "
+                    "(%d checks, worst_rel=%.3e)\n",
+                    checks, worst_rel);
+    }
+    return bad;
+}
+
 int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
@@ -5207,6 +5526,7 @@ int main() {
             ++bad;
         }
         p::warm_dense_a10_pipelines();
+        bad += test_pro_tail_policy(false);
         bad += test_widem_zero_compile_policy(false);
         if (md::dense_a10_scratch_allocated_bytes() != 0) {
             std::printf("FAIL non-Apple10: warm_dense_a10_pipelines allocated %zu bytes (expected 0)\n",
@@ -5264,6 +5584,7 @@ int main() {
         }
     } else {
         bad += test_apple10_policy();
+        bad += test_pro_tail_policy(true);
         bad += test_dense_a10_policy_flags(true);
         bad += test_kquant_min_rows_policy(true);
         if (!p::metal_dense_a10_enabled()) {
@@ -5317,7 +5638,10 @@ int main() {
             bad += test_a10_small_n_policy_and_parity(s, true);
             bad += test_l25_fmt6_tn32_hoist_parity(s, rng);
             bad += test_l31_dense_k8_large_rows_parity(s);
+            p::metal_dense_a10_pro_tail_set_override(0);
             bad += test_widem_parity(s, rng);
+            p::metal_dense_a10_pro_tail_set_override(-1);
+            bad += test_pro_tail_parity(s, rng);
         } else {
             std::printf("FAIL Apple10: metal_dense_a10_enabled() remained false\n");
             ++bad;

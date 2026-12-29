@@ -74,6 +74,16 @@ bool metal_gr_a10_sk_fuse_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_A10_SK_FUSE (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_sk_fuse_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_GR_A10_SK2_4SG, default 0):
+/// Atomic-free Split-K=2 (K_SG=8) Apple10 MPP TileQ8_0_K8 GR down+inject + 4-SG aliased-TGSM
+/// prologue-fused GR up for rows in [7, 16] (hc == 4, hc_lr == 256, (hc_dim % 2048) == 0).
+/// Compiled lazily into its own library "poly_gr_a10_sk2_4sg" ONLY when enabled (+0 B extra VRAM,
+/// 0 compile cost when OFF or on non-Apple10).
+bool metal_gr_a10_sk2_4sg_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_SK2_4SG (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_sk2_4sg_set_override(int v) noexcept;
+
 /// Opt-in gate (STRATA_METAL_GR_A10_BF16_UP, default 0):
 /// Apple10 Metal 4 Mixed Hyper-Connection GR (Q8_0 / TileQ8_0_K8 down + BF16 up) using hoisted
 /// MPP BF16 GR up (TM=16, TN=16, TK=32, 8 SGs). Automatically enables TileQ8_0_K8 repack of Q8_0
@@ -149,6 +159,9 @@ const std::string& gr_a10_source();
 /// Embedded/read pure-MSL source for gr_a10.metal without Metal 4 MPP headers (SIMT & utility kernels).
 const std::string& gr_a10_simt_source();
 
+/// Embedded/read Metal 4 MSL source for dedicated lazy gr_a10_sk2_4sg.metal (library "poly_gr_a10_sk2_4sg").
+const std::string& gr_a10_sk2_4sg_source();
+
 /// Bytes currently allocated in GrA10Scratch (guaranteed 0 on non-Apple10 or when disabled).
 size_t gr_a10_scratch_allocated_bytes() noexcept;
 
@@ -192,6 +205,15 @@ bool gr_a10_allow_xq_flag_on() noexcept;
 
 /// True iff gr_a10_sk_fuse_ready() has been probed/compiled in this process (guaranteed false when OFF or non-Apple10).
 bool gr_a10_sk_fuse_ready_probed() noexcept;
+
+/// Pure env/override check for STRATA_METAL_GR_A10_SK2_4SG (for policy tests on all Macs).
+bool gr_a10_sk2_4sg_flag_on() noexcept;
+
+/// True iff gr_a10_sk2_4sg_ready() has been probed/compiled in this process (guaranteed false when OFF or non-Apple10).
+bool gr_a10_sk2_4sg_ready_probed() noexcept;
+
+/// Test-only counter incremented once per validated gr_a10_sk2_4sg_raw launch.
+uint64_t gr_a10_sk2_4sg_dispatch_count_for_test() noexcept;
 
 /// Pure env/override check for STRATA_METAL_GR_A10_BF16_UP (for policy tests on all Macs).
 bool gr_a10_bf16_up_flag_on() noexcept;
@@ -242,6 +264,13 @@ void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
                          const void* w_up, const void* xn_h, void* down_part,
                          float* out_mixed, float* out_inj, void* out_xh,
                          int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Direct Apple10 atomic-free Split-K=2 (K_SG=8) TileQ8_0_K8 GR Down+Inject + 4-SG Aliased-TGSM Up launcher
+/// (rows in [1, 16], hc == 4, hc_lr == 256, (hc_dim % 2048) == 0).
+void gr_a10_sk2_4sg_raw(const void* w_down, const void* w_inj, bool has_inject,
+                        const void* w_up, const void* xn_h, void* down_part,
+                        float* out_mixed, float* out_inj, void* out_xh,
+                        int n_embd, int hc, int hc_lr, int rows, void* stream);
 
 /// Direct Apple10 Metal 4 MPP BF16 GR Up + gate-mean launcher into caller-supplied device buffers
 /// (rows in [1, 32], hc == 4, (hc_lr % 32) == 0, (n_embd % 16) == 0, w_up 8B-aligned BF16).
