@@ -50040,7 +50040,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "CUDA Graph capture for Qwen4::draft_rows_of() batched draft decode. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA Graph capture for Qwen4::draft_rows_of() batched draft decode. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50425,7 +50425,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "In-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (0 MiB extra VRAM). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "In-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (0 MiB extra VRAM). Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50453,7 +50453,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "CUDA GR prefill fast paths (skip unused Q8_1 quantization and vec4 gr_norm for n_embd==2048). Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA GR prefill fast paths (skip unused Q8_1 quantization and vec4 gr_norm for n_embd==2048). Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53555,7 +53555,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly",
-   "note": "2-stage exact pigeonhole GPU top-64 logits selection kernel on CUDA. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "2-stage exact pigeonhole GPU top-64 logits selection kernel on CUDA. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56821,7 +56821,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly",
-   "note": "Wide-N q8_planes INT8 Tensor Core decode/verify GEMM (ncols > 16). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Wide-N q8_planes INT8 Tensor Core decode/verify GEMM (ncols > 16). Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
