@@ -3,6 +3,7 @@
 #if defined(STRATA_HAS_METAL_SME)
 
 #include "cpu_experts_sme.hpp"
+#include "poly_env.hpp"
 
 #define GGML_COMMON_DECL_C
 #define GGML_COMMON_IMPL_C
@@ -788,12 +789,12 @@ bool eq_ci(const char* v, const char* lit) noexcept {
 
 #if defined(__APPLE__)
 int sme_fmopa_env_tri() noexcept {
-    static const int tri = parse_sme_fmopa_env(std::getenv("STRATA_POLY_SME_FMOPA"));
+    static const int tri = parse_sme_fmopa_env(strata::poly::env::env_str("STRATA_POLY_SME_FMOPA"));
     return tri;
 }
 
 bool sme_autotune_env_on() noexcept {
-    static const bool on = parse_sme_autotune_env(std::getenv("STRATA_METAL_AUTOTUNE"));
+    static const bool on = parse_sme_autotune_env(strata::poly::env::env_str("STRATA_METAL_AUTOTUNE"));
     return on;
 }
 #else

@@ -5,6 +5,7 @@
 // Zero CUDA/HIP/Windows headers so all backends and standalone host unit tests share the exact logic.
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -52,8 +53,8 @@ inline bool nvfp4_down_scatter_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     static const int env = []() noexcept {
-        const char* val = std::getenv("STRATA_POLY_NVFP4_DOWN_SCATTER");
-        if (!val || !*val) return -1;
+        const char* val = strata::poly::env::env_nonempty_str("STRATA_POLY_NVFP4_DOWN_SCATTER");
+        if (!val) return -1;
         return parse_nvfp4_down_scatter_env(val) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
@@ -80,7 +81,7 @@ inline bool nvfp4_scatter_strip_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     static const bool env_on = []() noexcept {
-        const char* val = std::getenv("STRATA_POLY_NVFP4_SCATTER_STRIP");
+        const char* val = strata::poly::env::env_str("STRATA_POLY_NVFP4_SCATTER_STRIP");
         return parse_nvfp4_scatter_strip_env(val);
     }();
     return env_on;

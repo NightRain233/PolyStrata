@@ -6,9 +6,7 @@
   2. Explicit --stage-mib N always overrides --stage-fit (and STRATA_METAL_STAGE_FIT=1).
   3. STRATA_METAL_ZERO_COPY_RES=1 with n_packs >= 4 (160 tokens, --prompt-batch 32) matches default
      bit-identically both with --no-draft and with draft enabled (exercising r_ = r0 before draft_rows()).
-  4. STRATA_METAL_MM_INDEXED=1 with --prompt-batch 32 (exercising TM=16 poly_mm_idx) runs cleanly and matches
-     default tokens/top-probs.
-  5. Invalid STRATA_METAL_STAGE_FIT=maybe and STRATA_METAL_ZERO_COPY_RES=maybe fail fast at startup.
+  4. Invalid STRATA_METAL_STAGE_FIT=maybe and STRATA_METAL_ZERO_COPY_RES=maybe fail fast at startup.
 """
 from __future__ import annotations
 
@@ -30,7 +28,6 @@ def main() -> int:
         "STRATA_METAL_STAGE_FIT",
         "STRATA_METAL_MOE_AGG",
         "STRATA_METAL_ZERO_COPY_RES",
-        "STRATA_METAL_MM_INDEXED",
     ):
         base_env.pop(k, None)
 
@@ -162,11 +159,7 @@ def main() -> int:
     assert "--stage-fit: Metal stage buffer" in err_comb, err_comb
     assert t_comb == t_draft_off and o_comb == o_draft_off, (t_comb, t_draft_off, o_comb, o_draft_off)
 
-    # 4. STRATA_METAL_MM_INDEXED=1 with --prompt-batch 32 --no-moe-agg (exercises TM=16 poly_mm_idx)
-    _, t_idx, o_idx, _ = run_cli(["--no-moe-agg"], {"STRATA_METAL_MM_INDEXED": "1"}, with_draft=False)
-    assert o_idx == o_off and t_idx == t_off, (o_idx, o_off, t_idx, t_off)
-
-    # 5. Invalid STRATA_METAL_STAGE_FIT=maybe, STRATA_METAL_ZERO_COPY_RES=maybe, and STRATA_METAL_AUTOTUNE=maybe fail fast
+    # 4. Invalid STRATA_METAL_STAGE_FIT=maybe, STRATA_METAL_ZERO_COPY_RES=maybe, and STRATA_METAL_AUTOTUNE=maybe fail fast
     rc_bad_sf, _, _, err_bad_sf = run_cli([], {"STRATA_METAL_STAGE_FIT": "maybe"}, expect_fail=True)
     assert rc_bad_sf != 0 and "STRATA_METAL_STAGE_FIT" in err_bad_sf, (rc_bad_sf, err_bad_sf)
 

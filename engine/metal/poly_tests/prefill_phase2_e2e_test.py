@@ -70,7 +70,6 @@ def main() -> int:
         "STRATA_METAL_AGG_DEFER_GR",
         "STRATA_METAL_STAGE_FIT",
         "STRATA_METAL_ZERO_COPY_RES",
-        "STRATA_METAL_MM_INDEXED",
         "STRATA_POLY_STAGE_RING",
         "STRATA_METAL_STAGE_RING",
         "STRATA_METAL_SME_LONG",

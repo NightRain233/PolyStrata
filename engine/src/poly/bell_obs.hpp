@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -90,8 +91,8 @@ constexpr bool parse_bell_spin_backoff_env(const char* raw) noexcept {
 /// Process-cached opt-in flag reading STRATA_POLY_BELL_SPIN_BACKOFF (default OFF; explicit env overrides CudaTierDefaults).
 inline bool bell_spin_backoff_enabled() noexcept {
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_BELL_SPIN_BACKOFF");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_BELL_SPIN_BACKOFF");
+        if (!v) return -1;
         return parse_bell_spin_backoff_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

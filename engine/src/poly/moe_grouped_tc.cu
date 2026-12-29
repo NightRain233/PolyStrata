@@ -16,6 +16,7 @@
     !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -2045,8 +2046,8 @@ bool device_sm80_ok(int dev) noexcept {
 bool poly_moe_hybrid_tc_enabled() noexcept {
     const int ov = g_hybrid_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_CUDA_MOE_HYBRID_TC");
-    if (v != nullptr && *v != '\0') return v[0] == '1' && v[1] == '\0';
+    if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_MOE_HYBRID_TC"))
+        return v[0] == '1' && v[1] == '\0';
 #if !defined(STRATA_HIP_GFX906)
     return cuda_detail::active_cuda_tier_defaults().cuda_moe_hybrid_tc;
 #else

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -34,8 +35,8 @@ inline bool cuda_canon_wkey_enabled() noexcept {
     return false;
 #else
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_CANON_WKEY");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_CANON_WKEY");
+        if (!v) return -1;
         return parse_cuda_canon_wkey_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
@@ -67,8 +68,8 @@ inline int cuda_indirect_graph_env_state() noexcept {
     return 0;
 #else
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_INDIRECT_GRAPH");
+        if (!v) return -1;
         return parse_cuda_indirect_graph_env(v) ? 1 : 0;
     }();
     return env;
@@ -109,9 +110,8 @@ inline bool cuda_draft_rows_graph_enabled() noexcept {
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
     return resolve_cuda_draft_rows_graph_enabled(
-        (v && *v) ? v : nullptr, cuda_indirect_graph_enabled(),
+        strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH"), cuda_indirect_graph_enabled(),
         cuda_detail::active_cuda_tier_defaults().cuda_draft_rows_graph);
 #endif
 }
@@ -254,7 +254,7 @@ inline bool cuda_gdn_zero_copy_snap_enabled() noexcept {
     const int ov = detail::cuda_gdn_zero_copy_snap_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool env = []() noexcept {
-        return parse_cuda_gdn_zero_copy_snap_env(std::getenv("STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP"));
+        return parse_cuda_gdn_zero_copy_snap_env(strata::poly::env::env_str("STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP"));
     }();
     return env;
 }

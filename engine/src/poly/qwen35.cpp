@@ -7,6 +7,7 @@
 
 #include "fattn.hpp"
 #include "mmq.hpp"
+#include "poly_env.hpp"
 
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -568,7 +569,7 @@ void Qwen35::assign_scratch() {
     // later, heads of 256): on unless STRATA_FATTN=0.  At 100K of context on an RTX PRO 6000 held to 12 GB, Qwen3.6
     // read 8,210 tokens/s instead of 5,837; the answers part from the old path's at near-ties.  A card it does not fit
     // keeps the old path without a word, unless STRATA_FATTN=1 asked for it.
-    const char* fa = std::getenv("STRATA_FATTN");
+    const char* fa = strata::poly::env::env_str("STRATA_FATTN");
     if (buf_rows_ >= kStageRows && !(fa && std::atoi(fa) == 0) && !fattn_) {   // assign_scratch() runs twice: say it once
         fattn_ = fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, (size_t) chunk_ * n_head_ * opt_.max_context);
         if (fattn_ || (fa && std::atoi(fa) == 1))
@@ -579,7 +580,7 @@ void Qwen35::assign_scratch() {
     // A few tokens' attention through fdec_q8() / fdec_f16(), in score_ (fattn.hpp), wherever it fits: on unless
     // STRATA_FDEC=0, from 4,096 positions of context, below which its kernel was the slower one (docs/DETAILS.md);
     // STRATA_FDEC=1 from the first position, as the opt-in was.  At 100K Qwen3.6 wrote 230 tokens/s instead of 106.
-    const char* fd = std::getenv("STRATA_FDEC");
+    const char* fd = strata::poly::env::env_str("STRATA_FDEC");
     if (!(fd && std::atoi(fd) == 0) && !fdec_) {
         fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, (size_t) chunk_ * n_head_ * opt_.max_context);
         fdec_from_ = ((fd && std::atoi(fd) == 1) || fdec_xor_enabled()) ? 0 : 4096;
@@ -592,7 +593,7 @@ void Qwen35::assign_scratch() {
     }
 #if defined(STRATA_USE_HIP)
     // STRATA_HIP_VALUE_SPLIT=1: split the long-context weighted-value reduction in HIP's attend().
-    if (hip_value_split::requested(std::getenv("STRATA_HIP_VALUE_SPLIT")) && !hip_value_split_logged_) {
+    if (hip_value_split::requested(strata::poly::env::env_str("STRATA_HIP_VALUE_SPLIT")) && !hip_value_split_logged_) {
         const bool ready = hip_value_split::fits(
             head_dim_, n_head_, n_kv_, opt_.max_context, chunk_, 0, 0, false,
             (size_t) chunk_ * n_head_ * opt_.max_context);

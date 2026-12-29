@@ -145,12 +145,6 @@ void test_live_iokit_probe() {
 }
 
 void test_closed_form_equations() {
-    int tm, tn, tk, sg;
-    CHECK(parse_mm_tile_str("16x32x64x2", tm, tn, tk, sg));
-    CHECK(tm == 16 && tn == 32 && tk == 64 && sg == 2);
-    CHECK(parse_mm_tile_str("32,64,64,2", tm, tn, tk, sg));
-    CHECK(parse_mm_tile_str("128,64,64,4", tm, tn, tk, sg));
-    CHECK(!parse_mm_tile_str("16,32,64,4", tm, tn, tk, sg));
     // 8c (M4), 10c (M5 Base), 16c/20c (Pro), 32c/40c (M4 Max), 64c/80c (M5 Ultra)
     struct Row {
         int cores;

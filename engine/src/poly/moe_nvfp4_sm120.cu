@@ -7,6 +7,7 @@
 #include "batch_df2_policy.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
+#include "poly_env.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -1350,7 +1351,7 @@ void run_tc_path(const MoeNvfp4Sm120Args& a, const ScratchSnapshot& sc, cudaStre
 bool moe_nvfp4_sm120_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = []() noexcept { const char* v = std::getenv("STRATA_POLY_CUDA_MOE_NVFP4"); return v != nullptr && batch_df2_env_truthy(v); }();
+    static const bool env_on = []() noexcept { const char* v = strata::poly::env::env_str("STRATA_POLY_CUDA_MOE_NVFP4"); return v != nullptr && batch_df2_env_truthy(v); }();
     return env_on;
 }
 

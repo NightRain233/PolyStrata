@@ -1,6 +1,8 @@
 // Common synthetic GGUF writer and temporary resources for the poly engine regression tests.
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -315,7 +317,7 @@ struct ScopedEnv {
     bool had = false;
     std::string old_val;
     ScopedEnv(const char* k, const char* v) : key(k) {
-        if (const char* cur = std::getenv(k)) {
+        if (const char* cur = strata::poly::env::env_str(k)) {
             had = true;
             old_val = cur;
         }

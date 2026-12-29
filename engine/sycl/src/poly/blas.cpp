@@ -1,6 +1,7 @@
 // engine/sycl/src/poly/blas.cpp - the F32 products of a prompt batch (gemm_f32) on oneMKL, and
 // bf16_to_f32 for the BF16 matrices it takes as floats.  The handle blas_create() gives is the stream itself.
 #include "dev.hpp"
+#include "poly_env.hpp"
 #include "xe.hpp"
 
 #include "strata/poly/kernels.hpp"
@@ -317,10 +318,9 @@ sycl::event fused_p(sycl::queue& q, const sycl::half* qh, const sycl::half* K, i
 bool attend_batch_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos, int rows, float* score,
                       size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads, float scale,
                       void* stream) {
-    static const bool on = [] {   // STRATA_SYCL_ATTN_MKL=0: attend()'s kernel for a prompt batch too
-        const char* v = std::getenv("STRATA_SYCL_ATTN_MKL");
-        return !(v && v[0] == '0');
-    }();
+    // STRATA_SYCL_ATTN_MKL=0: attend()'s kernel for a prompt batch too
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_SYCL_ATTN_MKL", true, strata::poly::env::BoolParse::NonZeroFirst);
     if (!on || !score || !work || rows <= 0 || n_head % kv_heads) return false;
     const int64_t most_keys = pos + rows;
     const auto fits = [&](int64_t tb, int64_t keys) { return size_t(n_head) * size_t(tb) * size_t(keys) * 3 / 2 + 64 <= score_floats; };
@@ -339,10 +339,10 @@ bool attend_batch_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, in
     // S and the softmax by the fused kernels above (the same P, no S in memory); STRATA_SYCL_ATTN_FUSED=0 takes oneMKL's
     // S and the softmax kernel instead.  Serve on the B390, TTFT with =0 -> default: a 4096-token prompt 2668 -> 2598
     // ms, 32768 tokens 46.4 -> 37.5 s; 512 tokens the same.  The 2D loads want the cache 64-byte aligned.
-    static const int64_t fused_min = [] {
-        const char* v = std::getenv("STRATA_SYCL_ATTN_FUSED");
-        return v && v[0] == '0' ? std::numeric_limits<int64_t>::max() : int64_t(0);
-    }();
+    static const int64_t fused_min =
+        strata::poly::env::env_flag_default("STRATA_SYCL_ATTN_FUSED", true, strata::poly::env::BoolParse::NonZeroFirst)
+            ? int64_t(0)
+            : std::numeric_limits<int64_t>::max();
     const bool fused_ok = fused_min != std::numeric_limits<int64_t>::max() &&
                           strata::poly::xe::has_2d_block_io(sq.get_device()) &&
                           dim == kFusedDim && int64_t(rows) * n_head >= 16 && reinterpret_cast<uintptr_t>(kh) % 64 == 0 && (ld_kv * 2) % 16 == 0 &&

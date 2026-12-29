@@ -1193,13 +1193,11 @@ int test_q8_decode_v2(std::mt19937& rng, g::Stream s) {
         p::metal_detail::set_hw_topo_override_for_test(nullptr);
     }
 
-    // Default fast mode when Q8_DECODE_V2 is active must be 2 (poly_mul_q8_0_fast4 <4,4>) unless env overrides.
-    if (std::getenv("STRATA_METAL_Q8_FAST_MODE") == nullptr || !*std::getenv("STRATA_METAL_Q8_FAST_MODE")) {
-        p::metal_detail::set_q8_decode_v2_for_test(1, -1);
-        if (p::metal_detail::metal_q8_fast_mode() != 2) {
-            std::printf("FAIL q8_decode_v2 default fast_mode=%d (want 2)\n", p::metal_detail::metal_q8_fast_mode());
-            ++bad;
-        }
+    // Default fast mode when Q8_DECODE_V2 is active must be 2 (poly_mul_q8_0_fast4 <4,4>).
+    p::metal_detail::set_q8_decode_v2_for_test(1, -1);
+    if (p::metal_detail::metal_q8_fast_mode() != 2) {
+        std::printf("FAIL q8_decode_v2 default fast_mode=%d (want 2)\n", p::metal_detail::metal_q8_fast_mode());
+        ++bad;
     }
 
     // Verify M5_DECODE=0 disables metal_m5_decode_enabled() even when Q8_DECODE_V2=1 is forced.

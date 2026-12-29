@@ -2,6 +2,7 @@
 #pragma once
 
 #include "xe_caps.hpp"
+#include "../../../src/poly/poly_env.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -35,7 +36,7 @@ inline xe_caps::IntelGpuGen detect_intel_gen(const sycl::device& d) {
 
     xe_caps::IntelGpuGen gen = xe_caps::IntelGpuGen::Unknown;
     if (d.is_gpu()) {
-        static const int override_gen = xe_caps::parse_intel_gen_override(std::getenv("STRATA_INTEL_GEN"));
+        static const int override_gen = xe_caps::parse_intel_gen_override(strata::poly::env::env_str("STRATA_INTEL_GEN"));
         if (override_gen >= 0) {
             gen = (xe_caps::IntelGpuGen) override_gen;
         } else {

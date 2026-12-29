@@ -10,6 +10,7 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_prof_bytes.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -38,8 +39,8 @@ std::atomic<int> g_override_gu_f16_tn16{-1};
 std::atomic<int> g_override_gu_f16_k256{-1};
 
 int parse_prefill_a10_moe_env() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PREFILL_A10_MOE");
-    if (!raw || !*raw) return -1;
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PREFILL_A10_MOE");
+    if (!raw) return -1;
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (s == "0" || s == "off" || s == "false" || s == "no") return 0;
@@ -56,11 +57,7 @@ int env_prefill_a10_moe_mode() noexcept {
 }
 
 bool parse_prefill_a10_moe_q3_env() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PREFILL_A10_MOE_Q3");
-    if (!raw || !*raw) return false;
-    std::string s(raw);
-    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return s == "1" || s == "on" || s == "true" || s == "yes";
+    return strata::poly::env::env_tri("STRATA_METAL_PREFILL_A10_MOE_Q3") == 1;
 }
 
 bool env_prefill_a10_moe_q3() noexcept {
@@ -740,11 +737,11 @@ SlcChunkCfg compute_slc4_plan(int n_expert, int n_used, int n_embd, int n_ff, in
     static const Slc4RawEnv raw_env = []() noexcept {
         Slc4RawEnv e{};
         try {
-            if (const char* r = std::getenv("STRATA_METAL_MOE_SLC4_ECHUNK")) {
+            if (const char* r = strata::poly::env::env_str("STRATA_METAL_MOE_SLC4_ECHUNK")) {
                 e.has_echunk = true;
                 e.echunk = r;
             }
-            if (const char* r = std::getenv("STRATA_METAL_MOE_SLC4_DN_K")) {
+            if (const char* r = strata::poly::env::env_str("STRATA_METAL_MOE_SLC4_DN_K")) {
                 e.has_dn_k = true;
                 e.dn_k = r;
             }

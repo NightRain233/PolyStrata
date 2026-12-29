@@ -5,6 +5,8 @@
 // Pure logic: no GPU needed (device_pick_test.cpp).
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -62,8 +64,7 @@ inline Pick pick(const std::vector<Dev>& devs, bool env_set) {
 
 inline bool env_selects_devices() {
     for (const char* v : {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"}) {
-        const char* s = std::getenv(v);
-        if (s && *s) return true;
+        if (strata::poly::env::env_nonempty_str(v)) return true;
     }
     return false;
 }

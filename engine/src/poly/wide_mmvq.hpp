@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -63,8 +64,8 @@ inline std::atomic<int>& wide_fast_n2_override_ref() noexcept {
 inline bool wide_fast_n64_enabled() noexcept {
     const int ov = detail::wide_fast_n64_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_WIDE_FAST_N64");
-    if (v != nullptr && *v != '\0') return v[0] != '0';
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_WIDE_FAST_N64");
+    if (v != nullptr) return v[0] != '0';
 #if !defined(STRATA_HIP_GFX906)
     return cuda_detail::active_cuda_tier_defaults().wide_fast_n64;
 #else
@@ -83,7 +84,7 @@ inline bool wide_q6k_r128_enabled() noexcept {
     const int ov = detail::wide_q6k_r128_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool env = []() noexcept {
-        return detail::parse_wide_exact_one_env(std::getenv("STRATA_POLY_CUDA_WIDE_Q6K_R128"));
+        return detail::parse_wide_exact_one_env(strata::poly::env::env_str("STRATA_POLY_CUDA_WIDE_Q6K_R128"));
     }();
     return env;
 }
@@ -99,7 +100,7 @@ inline bool wide_fast_n2_enabled() noexcept {
     const int ov = detail::wide_fast_n2_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool env = []() noexcept {
-        return detail::parse_wide_exact_one_env(std::getenv("STRATA_POLY_WIDE_MMA_FAST_N2"));
+        return detail::parse_wide_exact_one_env(strata::poly::env::env_str("STRATA_POLY_WIDE_MMA_FAST_N2"));
     }();
     return env;
 }

@@ -24,6 +24,7 @@ bool gpu_topk_rows(const float*, int, int, void*, TopKRow*, void*) { return fals
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -330,8 +331,8 @@ bool gpu_topk_enabled() noexcept {
     const int ov = g_gpu_topk_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_GPU_TOPK");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_GPU_TOPK");
+        if (!v) return -1;
         return cuda_detail::resolve_cuda_gpu_topk_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

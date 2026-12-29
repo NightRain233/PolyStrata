@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cstdlib>
 
@@ -31,8 +32,8 @@ inline bool gr_q8_down_inject_pair_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR");
+        if (!v) return -1;
         return parse_gr_q8_down_inject_pair_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

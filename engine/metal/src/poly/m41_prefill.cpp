@@ -4,6 +4,7 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "pipeline_cache.hpp"
+#include "poly_env.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
 #include "strata/quant/types.hpp"
@@ -73,8 +74,8 @@ thread_local bool g_suppress_m41_fp8 = false;
 
 int m41_mxfp4_env_mode() noexcept {
     static const int mode = []() noexcept -> int {
-        const char* raw = std::getenv("STRATA_METAL_M41_MXFP4");
-        if (!raw || !*raw) return 0;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_M41_MXFP4");
+        if (!raw) return 0;
         std::string s(raw);
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (s == "force") return 2;

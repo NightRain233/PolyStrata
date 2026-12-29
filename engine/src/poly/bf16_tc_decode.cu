@@ -4,6 +4,7 @@
 
 #include "bf16_tc_decode.hpp"
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -501,8 +502,8 @@ bool cuda_bf16_tc_decode_enabled() noexcept {
     if (ov == 0) return false;
     if (ov < 0) {
         static const int env = []() noexcept {
-            const char* v = std::getenv("STRATA_POLY_CUDA_BF16_TC_DECODE");
-            if (!v || !*v) return -1;
+            const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_BF16_TC_DECODE");
+            if (!v) return -1;
             return (v[0] == '1' && parse_cuda_bf16_tc_decode_env(v)) ? 1 : 0;
         }();
         const bool want =
@@ -564,7 +565,7 @@ bool cuda_bf16_tc_r128_enabled() noexcept {
     if (ov == 0) return false;
     if (ov < 0) {
         static const bool env = []() noexcept {
-            return parse_cuda_bf16_tc_r128_env(std::getenv("STRATA_POLY_CUDA_BF16_TC_R128"));
+            return parse_cuda_bf16_tc_r128_env(strata::poly::env::env_str("STRATA_POLY_CUDA_BF16_TC_R128"));
         }();
         if (!env) return false;
     }

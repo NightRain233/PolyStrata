@@ -6,6 +6,7 @@
 #include "host_ram_guard_policy.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "phase_prof.hpp"
+#include "poly_env.hpp"
 #include "runtime.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/platform/memory.hpp"
@@ -395,7 +396,7 @@ bool Engine::parse_cuda_opt_in_bool_env(const char* raw) noexcept {
 bool Engine::cuda_pinned_park_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    if (const char* v = std::getenv("STRATA_POLY_CUDA_PINNED_PARK"); v && *v) {
+    if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_PINNED_PARK")) {
         return parse_cuda_opt_in_bool_env(v);
     }
 #if !defined(STRATA_HIP_GFX906)
@@ -456,7 +457,7 @@ struct Engine::PinnedParkPool {
     }
 
     size_t budget_bytes() const noexcept {
-        const char* raw = std::getenv("STRATA_POLY_CUDA_PINNED_PARK_MIB");
+        const char* raw = strata::poly::env::env_str("STRATA_POLY_CUDA_PINNED_PARK_MIB");
         int64_t cap_mib = 0;
         const auto is_ws = [](char c) noexcept {
             return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -466,7 +467,7 @@ struct Engine::PinnedParkPool {
 #if !defined(STRATA_HIP_GFX906)
             static constexpr const char* kParkEnv = "STRATA_POLY_CUDA_PINNED_PARK";
             return cuda_detail::resolve_cuda_pinned_park_default_mib(
-                def, std::getenv(kParkEnv), cuda_detail::active_cuda_tier_defaults().cuda_pinned_park_mib);
+                def, strata::poly::env::env_str(kParkEnv), cuda_detail::active_cuda_tier_defaults().cuda_pinned_park_mib);
 #else
             return def > 0 ? std::min<int64_t>(def, 4096) : 0;
 #endif
@@ -662,7 +663,7 @@ void Engine::set_pinned_park_budget_mib(int64_t park_mib) noexcept {
         OnCard here(device_, split_);
         pool->ensure_arena(eligible ? pool->budget_bytes() : 0u, host_min_free_bytes_);
     }
-    if (!next_ && parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_COW_PINNED_RING"))) {
+    if (!next_ && parse_cuda_opt_in_bool_env(strata::poly::env::env_str("STRATA_POLY_CUDA_COW_PINNED_RING"))) {
         const size_t ring_bytes = pinned_row_ring_bytes();
         if (ring_bytes > 0) {
             OnCard here(device_, split_);
@@ -724,8 +725,7 @@ size_t Engine::parse_pinned_row_ring_env(const char* raw) noexcept {
 size_t Engine::pinned_row_ring_bytes() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    const char* raw = std::getenv("STRATA_POLY_PINNED_ROW_RING");
-    if (raw && *raw) return parse_pinned_row_ring_env(raw);
+    if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_PINNED_ROW_RING")) return parse_pinned_row_ring_env(raw);
     const int mib = cuda_detail::active_cuda_tier_defaults().pinned_row_ring_mib;
     if (mib >= 16) return static_cast<size_t>(std::clamp(mib, 16, 64)) << 20;
     if (mib == 1) return size_t(64) << 20;

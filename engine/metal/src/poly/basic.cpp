@@ -5,6 +5,7 @@
 #include "quantized.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include <algorithm>
 #include <atomic>
@@ -176,7 +177,7 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         return;
     }
     static const bool fast_gemv = [] {
-        const char* v = std::getenv("STRATA_METAL_FAST_GEMV");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_FAST_GEMV");
         return !(v && std::string_view(v) == "0");
     }();
     if (fast_gemv && (ni % 4) == 0 && ni >= 256 && aligned) {

@@ -20,6 +20,7 @@
 #include "gr_mpp_i8.hpp"
 #include "metal_balanced_budget.hpp"
 #include "mmq.hpp"
+#include "poly_env.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -49,8 +50,8 @@ std::string quant_source() { return block_source()+read_source(STRATA_POLY_QUANT
 enum class MmBackendPref : int { Auto = 0, M4 = 1, M3 = 2, Scalar = 3 };
 MmBackendPref mm_backend_env_pref() {
     static const MmBackendPref pref = [] {
-        const char* raw = std::getenv("STRATA_METAL_MM_BACKEND");
-        if (!raw || !*raw) return MmBackendPref::Auto;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_MM_BACKEND");
+        if (!raw) return MmBackendPref::Auto;
         std::string s(raw);
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (s == "auto") return MmBackendPref::Auto;
@@ -294,7 +295,7 @@ MetalM3OpsMode metal_m3_ops_opt_mode() noexcept {
         return (ov>=2) ? MetalM3OpsMode::Bandit : MetalM3OpsMode::Direct;
     }
     static const MetalM3OpsMode env_mode=[]() noexcept {
-        const char* raw=std::getenv("STRATA_METAL_M3_OPS_OPT");
+        const char* raw=strata::poly::env::env_str("STRATA_METAL_M3_OPS_OPT");
         return parse_m3_ops_opt_str(raw);
     }();
     return env_mode;
@@ -371,15 +372,6 @@ bool is_apple10() {
 }
 namespace {
 uint64_t nr4_min() {
-    static const uint64_t env_lim=[] {
-        if(const char* v=std::getenv("STRATA_METAL_NR4_MIN"); v && *v) {
-            char* end=nullptr;
-            const long long parsed=std::strtoll(v,&end,10);
-            if(end!=v && *end=='\0' && parsed>0) return uint64_t(parsed);
-        }
-        return 0ULL;
-    }();
-    if(env_lim>0) return env_lim;
     return topo_nr4_min(hw_topo().gpu_cores);
 }
 struct K1Config {
@@ -389,7 +381,7 @@ struct K1Config {
 const K1Config& k1_config() {
     static const K1Config cfg=[] {
         K1Config c;
-        const char* ek1=std::getenv("STRATA_METAL_K1");
+        const char* ek1=strata::poly::env::env_nonempty_str("STRATA_METAL_K1");
         if(ek1 && std::string_view(ek1)=="0") { c.disabled=true; return c; }
         if(ek1 && std::string_view(ek1)=="1") c.enabled=true;
         return c;
@@ -406,7 +398,7 @@ bool k1_supported(int t) {
 enum class K09Mode { Auto, Off, On };
 K09Mode k09_mode() {
     static const K09Mode mode=[] {
-        const char* v=std::getenv("STRATA_METAL_K09");
+        const char* v=strata::poly::env::env_nonempty_str("STRATA_METAL_K09");
         if(v && std::string_view(v)=="0") return K09Mode::Off;
         if(v && std::string_view(v)=="1") return K09Mode::On;
         return K09Mode::Auto;
@@ -773,7 +765,7 @@ uint64_t dq_host_ram_bytes() {
 }
 DqCacheCfg parse_dq_cache_env() {
     DqCacheCfg cfg{};
-    if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE"); raw && *raw) {
+    if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DQ_CACHE")) {
         std::string s(raw);
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (s == "1" || s == "true" || s == "on" || s == "yes") cfg.enabled = true;
@@ -782,7 +774,7 @@ DqCacheCfg parse_dq_cache_env() {
     } else {
         cfg.enabled = metal_autotune_enabled();
     }
-    if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE_I8"); raw && *raw) {
+    if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DQ_CACHE_I8")) {
         std::string s(raw);
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (s == "1" || s == "true" || s == "on" || s == "yes") cfg.i8_enabled = true;
@@ -793,7 +785,7 @@ DqCacheCfg parse_dq_cache_env() {
     size_t mib = (ram > 0 && ram <= (uint64_t(12) << 30)) ? 64u
                : (ram > 0 && ram <= (uint64_t(24) << 30)) ? 96u
                                                          : 128u;
-    if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE_MIB"); raw && *raw) {
+    if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DQ_CACHE_MIB")) {
         char* end = nullptr;
         errno = 0;
         const long v = std::strtol(raw, &end, 10);
@@ -996,7 +988,7 @@ size_t dense_i8_wcache_cap_bytes() noexcept {
         constexpr long long kMinMib = 64;
         constexpr long long kMaxMib = 8192;
         long long mib = kDefMib;
-        if (const char* raw = std::getenv("STRATA_METAL_DENSE_I8_WCACHE_MIB"); raw && *raw) {
+        if (const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_I8_WCACHE_MIB")) {
             char* end = nullptr;
             errno = 0;
             const long long v = std::strtoll(raw, &end, 10);
@@ -1299,7 +1291,6 @@ struct DenseI8Env {
     bool explicit_off = false;
     bool has_min_n = false;
     bool has_min_k = false;
-    bool force = false;
     int min_n = 1024;
     int min_k = 1024;
     int max_k = 0;
@@ -1307,17 +1298,14 @@ struct DenseI8Env {
 const DenseI8Env& dense_i8_env() {
     static const DenseI8Env cfg = [] {
         DenseI8Env c;
-        if (const char* v = std::getenv("STRATA_METAL_DENSE_I8"); v && *v) {
+        if (const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_I8")) {
             const std::string_view sv(v);
             if (sv == "1" || sv == "on" || sv == "true" || sv == "row" || sv == "fullk") c.mode = DenseI8Mode::Row;
             else if (sv == "k256") c.mode = DenseI8Mode::K256;
             else c.explicit_off = true;
         }
-        if (const char* f = std::getenv("STRATA_METAL_DENSE_I8_FORCE"); f && std::string_view(f) == "1") {
-            c.force = true;
-        }
         auto parse_env_nonneg = [](const char* name, int def, bool* was_set = nullptr) -> int {
-            if (const char* v = std::getenv(name); v && *v) {
+            if (const char* v = strata::poly::env::env_nonempty_str(name)) {
                 char* end = nullptr;
                 const long long parsed = std::strtoll(v, &end, 10);
                 if (end != v && *end == '\0' && parsed >= 0 && parsed <= INT32_MAX) {
@@ -1374,7 +1362,7 @@ DenseI8Config dense_i8_active_config() {
         force = true;  // metal_prefill_a10_dense_enabled() already checked is_apple10() || test force
     } else {
         m = env.mode;
-        force = env.force || prefill_a10_dense;
+        force = prefill_a10_dense;
     }
     if (m != DenseI8Mode::Off && (is_apple10() || force) && mm_backend() == MmBackend::Metal4Mpp) cfg.mode = m;
     return cfg;
@@ -1428,64 +1416,16 @@ bool metal_mm_16x32_enabled() {
 }
 }
 namespace {
-bool use_gemm_64() {
-    static const bool on=[] {
-        const char* v=std::getenv("STRATA_METAL_GEMM_64");
-        if(v && *v) return std::string(v)=="1";
-        return !is_apple10();
-    }();
-    return on;
-}
-bool is_valid_mm_tile(const MmTile& t) {
-    return (t.tm==128 && t.tn==64 && t.tk==64 && t.sg==4) ||
-           (t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4) ||
-           (t.tm==32 && t.tn==64 && t.tk==64 && t.sg==2) ||
-           (t.tm==32 && t.tn==64 && t.tk==64 && t.sg==4) ||
-           (t.tm==64 && t.tn==64 && t.tk==32 && t.sg==4) ||
-           (t.tm==32 && t.tn==64 && t.tk==32 && t.sg==2) ||
-           (t.tm==16 && t.tn==64 && t.tk==64 && t.sg==2) ||
-           (t.tm==16 && t.tn==32 && t.tk==64 && t.sg==2) ||
-           (t.tm==16 && t.tn==64 && t.tk==32 && t.sg==2);
-}
 bool mm_128_supported(int type) {
     // Only heavy LUT quants benefit from TM=128 (halving LUT dequant cost); K-quants/Q8_0
     // run faster on double-buffered 64x64x64 with 2x higher threadgroup occupancy across M5 cores.
     return type == 17 || type == 18 || type == 23;
 }
-bool parse_mm_tile(const char* s,MmTile& out) {
-    if(!s || !*s) return false;
-    MmTile t{};
-    char extra=0;
-    const bool ok=(std::sscanf(s,"%d,%d,%d,%d %c",&t.tm,&t.tn,&t.tk,&t.sg,&extra)==4) ||
-                  (std::sscanf(s,"%dx%dx%dx%d %c",&t.tm,&t.tn,&t.tk,&t.sg,&extra)==4);
-    if(!ok || !is_valid_mm_tile(t)) return false;
-    out=t;
-    return true;
-}
-struct OptMmTile { bool set=false; MmTile tile{}; };
-OptMmTile read_env_mm_tile(const char* env_name) {
-    OptMmTile r{};
-    r.set=parse_mm_tile(std::getenv(env_name),r.tile);
-    return r;
-}
-const OptMmTile& env_mm_tile() {
-    static const OptMmTile r=read_env_mm_tile("STRATA_METAL_MM_TILE");
-    return r;
-}
-const OptMmTile& env_mm_tile_32() {
-    static const OptMmTile r=read_env_mm_tile("STRATA_METAL_MM_TILE_32");
-    return r;
-}
-const OptMmTile& env_mm_tile_16() {
-    static const OptMmTile r=read_env_mm_tile("STRATA_METAL_MM_TILE_16");
-    return r;
-}
-MmTile default_mm_tile() {
-    const auto& e=env_mm_tile();
-    return e.set?e.tile:MmTile{};
-}
-bool mm_allowed=!(std::getenv("STRATA_METAL_MM") && std::string(std::getenv("STRATA_METAL_MM"))=="0");
-MmTile mm_tile=default_mm_tile();
+bool mm_allowed = [] {
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_MM");
+    return !(v && std::string_view(v) == "0");
+}();
+MmTile mm_tile{};
 bool mm_tile_forced=false;
 }
 void allow_mm_rows(bool on) { mm_allowed=on; }
@@ -1496,7 +1436,7 @@ void set_mm_tile(const char* tile) {
             std::sscanf(tile,"%dx%dx%dx%d",&mm_tile.tm,&mm_tile.tn,&mm_tile.tk,&mm_tile.sg);
         mm_tile_forced=true;
     } else {
-        mm_tile=default_mm_tile();
+        mm_tile=MmTile{};
         mm_tile_forced=false;
     }
 }
@@ -1789,12 +1729,6 @@ ScopedSuppressPersistentWCache::ScopedSuppressPersistentWCache(bool suppress) no
 }
 ScopedSuppressPersistentWCache::~ScopedSuppressPersistentWCache() noexcept {
     g_suppress_persistent_wcache = prev;
-}
-bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg) {
-    MmTile t{};
-    if (!parse_mm_tile(s, t)) return false;
-    tm = t.tm; tn = t.tn; tk = t.tk; sg = t.sg;
-    return true;
 }
 bool dense_i8_x_cache_active() noexcept {
     return dense_i8_active_config().mode != DenseI8Mode::Off && dense_i8_xcache_enabled();
@@ -2200,7 +2134,7 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         tm=16;tn=32;sg=1;
     } else if(n<=128) {
         tm=16;tn=64;sg=2;
-    } else if(m>=128 && n>=128 && (!use_gemm_64() || force_auto_tile) && metal_gemm_auto_tile_active()) {
+    } else if(m>=128 && n>=128 && (is_apple10() || force_auto_tile) && metal_gemm_auto_tile_active()) {
         const uint64_t min_tgs=topo_gemm_min_tgs(hw_topo().gpu_cores);
         const uint64_t tgs_128_64=((uint64_t(m)+127ULL)/128ULL)*((uint64_t(n)+63ULL)/64ULL);
         if(tgs_128_64<min_tgs) {
@@ -2226,7 +2160,7 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         } else {
             tm=128;tn=64;sg=4;
         }
-    } else if(!use_gemm_64() && gemm64_enabled() && coop_k4()) {
+    } else if(is_apple10() && gemm64_enabled() && coop_k4()) {
         if(n<=512 && m<=1024) {
             tm=64;tn=32;sg=is_apple10()?2:4;
         } else if(m<=1024 || n<=2048) {
@@ -2234,7 +2168,7 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         } else {
             tm=128;tn=64;sg=4;
         }
-    } else if(m>=128 && n>=128 && !use_gemm_64()) {
+    } else if(m>=128 && n>=128 && is_apple10()) {
         tm=128;tn=64;sg=4;
     }
     const char* pfx=prec==GemmPrec::F32?"poly_gemm_float_":
@@ -2310,8 +2244,8 @@ bool metal_q8_ks4_enabled() noexcept {
     if (metal_autotune_enabled() && is_apple10_gen17(topo)) return true;
     return metal_m3_ops_opt_enabled() && !topo.is_apple10 && topo.gpu_cores >= 16;
 }
-// Q8_0 decode GEMV V2: STRATA_METAL_Q8_DECODE_V2 (0=off, 1=on, unset=autotune && is_apple10_gen17)
-// and STRATA_METAL_Q8_FAST_MODE (0=fast2, 1=fast4_2 <4,2>, 2=fast4 <4,4>; default 2 when V2 active).
+// Q8_0 decode GEMV V2: STRATA_METAL_Q8_DECODE_V2 (0=off, 1=on, unset=autotune && is_apple10_gen17;
+// fast_mode defaults to 2=fast4 <4,4> when V2 is active, 0=fast2 otherwise; test hook selects 0/1/2).
 void set_q8_decode_v2_for_test(int mode, int fast_mode) noexcept {
     g_q8_decode_v2_override.store(mode, std::memory_order_release);
     g_q8_fast_mode_override.store(fast_mode, std::memory_order_release);
@@ -2326,13 +2260,6 @@ bool metal_q8_decode_v2_enabled() noexcept {
 int metal_q8_fast_mode() noexcept {
     const int ov = g_q8_fast_mode_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov;
-    static const int env_mode = [] {
-        const char* v = std::getenv("STRATA_METAL_Q8_FAST_MODE");
-        if (!v || !*v) return -1;
-        const int parsed = std::atoi(v);
-        return (parsed == 0 || parsed == 1 || parsed == 2) ? parsed : -1;
-    }();
-    if (env_mode >= 0) return env_mode;
     return metal_q8_decode_v2_enabled() ? 2 : 0;
 }
 // GPU expert deduplication table size: 256 on >=16 GPU cores on Apple9 (gen 15/16) or Apple10 (gen 17)
@@ -2356,8 +2283,8 @@ int metal_dedup_max_count() noexcept {
 //   grouped k1g is used for Q5_K/Q8_0 at count>=16 and for Q6_K at count>=32.
 int metal_q568_k1_mode() noexcept {
     static const int env_mode = [] {
-        const char* v = std::getenv("STRATA_METAL_Q568_K1");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_Q568_K1");
+        if (!v) return -1;
         if (std::string_view(v) == "0") return 0;
         if (std::string_view(v) == "2" || std::string_view(v) == "selective") return 2;
         return 1;
@@ -2386,8 +2313,8 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
     std::string kernel=(mul && a.kind==3 && !name.starts_with("poly_mul_f16_"))
         ? ("poly_mul_f16_"+name.substr(9)) : name;
     const uint64_t total_outputs=uint64_t(groups.x)*groups.y*groups.z;
-    // groups.x: the outputs. Use four per threadgroup above the core-count threshold
-    // (overridable via STRATA_METAL_NR4_MIN). Fewer outputs leave the GPU too few threadgroups
+    // groups.x: the outputs. Use four per threadgroup above the core-count threshold.
+    // Fewer outputs leave the GPU too few threadgroups
     // (a dense 2,304 x 4,096 matrix: 13% slower on the M5 Ultra), so there 1 (poly_mv_bench).  Q5_1 always 1: its
     // 4 were 8% slower on Qwen3.6's experts and no faster on Inkling 2's.
     const uint64_t nr4_thresh=nr4_min();
@@ -2690,8 +2617,8 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
 int mulr16_mode() {
     if(!gpu::metal::optimize()) return 0;
     static const int env=[] {
-        const char* v=std::getenv("STRATA_METAL_MULR16");
-        if(!v || !*v) return -1;
+        const char* v=strata::poly::env::env_nonempty_str("STRATA_METAL_MULR16");
+        if(!v) return -1;
         std::string s(v);
         for(char& ch:s) ch=static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if(s=="0" || s=="off" || s=="false" || s=="no") return 0;
@@ -3649,7 +3576,7 @@ Mmq::Mmq() {
                     strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),
                                          (std::string(pfx)+name+suffix).c_str(),error);
     }
-    if(!(std::getenv("STRATA_METAL_FUSED_GU_SITU") && std::string_view(std::getenv("STRATA_METAL_FUSED_GU_SITU"))=="0")) {
+    if(const char* v=strata::poly::env::env_nonempty_str("STRATA_METAL_FUSED_GU_SITU"); !(v && std::string_view(v)=="0")) {
         for(const char* name:{"q2_0","iq1_s","iq2_s","iq2_xxs","iq2_xs","iq3_s","iq3_xxs",
                               "iq4_nl","iq4_xs","nvfp4","q5_K","q4_K","q6_K","q8_0"})
             strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),
@@ -3781,11 +3708,7 @@ void Mmq::quantize(const float* x,const int32_t* ids,void* q,int,int64_t cols,in
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize,4ULL*uint64_t(cols)*rows+kernels::native_q8_1_bytes(int(cols),int(rows)),2ULL*uint64_t(cols)*rows);
     qrun("poly_quantize",a,s,{uint32_t(cols/32),uint32_t(rows),1});
 }
-bool Mmq::reads_by_index(int,int64_t cols) {
-    static const bool on = std::getenv("STRATA_METAL_MM_INDEXED") && std::string(std::getenv("STRATA_METAL_MM_INDEXED")) == "1";
-    const int align = (mm_backend() == MmBackend::Metal3Simdgroup) ? 32 : 64;
-    return on && mm_rows(cols) && cols % align == 0;
-}
+bool Mmq::reads_by_index(int,int64_t) { return false; }
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
 bool Mmq::nvfp4(int,int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
@@ -3954,22 +3877,14 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
             (mm_tile.tm==64 && mm_tile.sg==4)))
             t=mm_tile;
     } else if(!mm_tile_forced) {
-        const bool default_tile=!env_mm_tile().set && (t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4);
         if(rows<=16) {
-            const auto& e16=env_mm_tile_16();
-            if(e16.set && nc%e16.tile.tk==0) t=e16.tile;
-            else if(default_tile && nc%64==0)
+            if(nc%64==0)
                 t=metal_mm_16x32_enabled()?MmTile{16,32,64,2}:MmTile{16,64,64,2};
         } else if(rows<=32) {
-            const auto& e32=env_mm_tile_32();
-            if(e32.set && nc%e32.tile.tk==0) t=e32.tile;
-            else if(default_tile) {
-                t=(!is_apple10() && is_apple9_iq_sg2_type(type))?MmTile{32,64,64,2}:MmTile{32,64,64,4};
-            }
-        } else if(default_tile && bounds!=nullptr && !is_apple10() && is_apple9_iq_sg2_type(type)) {
+            t=(!is_apple10() && is_apple9_iq_sg2_type(type))?MmTile{32,64,64,2}:MmTile{32,64,64,4};
+        } else if(bounds!=nullptr && !is_apple10() && is_apple9_iq_sg2_type(type)) {
             t=MmTile{32,64,64,2};
-        } else if(rows>64 && is_apple10() && mm_128_supported(type) &&
-                  t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4 && nc%64==0) {
+        } else if(rows>64 && is_apple10() && mm_128_supported(type) && nc%64==0) {
             t.tm=128;
         }
     }

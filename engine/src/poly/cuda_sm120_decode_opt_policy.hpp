@@ -11,6 +11,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -112,7 +113,7 @@ namespace sm120_opt_detail {
 inline bool cached_env_flag(const char* env_name, std::atomic<int>& cache) noexcept {
     int v = cache.load(std::memory_order_relaxed);
     if (v < 0) {
-        v = parse_cuda_sm120_opt_flag(std::getenv(env_name)) ? 1 : 0;
+        v = parse_cuda_sm120_opt_flag(strata::poly::env::env_str(env_name)) ? 1 : 0;
         cache.store(v, std::memory_order_relaxed);
     }
     return v != 0;

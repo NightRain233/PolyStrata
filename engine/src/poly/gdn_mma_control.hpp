@@ -1,14 +1,15 @@
 // Per-engine GDN tensor-core prefill switch, independent of the CUDA kernel implementation: on where the card
 // and the shape allow it, unless STRATA_GDN_MMA=0.
 #pragma once
+#include "poly_env.hpp"
 #include <cstdlib>
 namespace strata::poly {
 class GdnMmaControl {
 public:
     void capture_request() {
         if (captured_) return;
-        const char* value = std::getenv("STRATA_GDN_MMA");
-        requested_ = !(value && *value && std::atoi(value) == 0);
+        const char* value = strata::poly::env::env_nonempty_str("STRATA_GDN_MMA");
+        requested_ = !(value && std::atoi(value) == 0);
         captured_ = true;
     }
     // True once when the caller should report its capability decision. The

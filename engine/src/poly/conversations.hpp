@@ -15,6 +15,8 @@
 //     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -458,10 +460,11 @@ public:
         slots_[0].gpu_seq = 0;
         seq_owner_[0] = 0;
         effective_park_vram_mib_ =
-            o_.park_vram_mib >= 0 ? o_.park_vram_mib : parse_park_vram_mib_env(std::getenv("STRATA_PARK_VRAM_MIB"));
+            o_.park_vram_mib >= 0 ? o_.park_vram_mib
+                                  : parse_park_vram_mib_env(strata::poly::env::env_str("STRATA_PARK_VRAM_MIB"));
         effective_kv_cow_max_tail_ =
             o_.kv_cow_max_tail >= 0 ? std::clamp<int64_t>(o_.kv_cow_max_tail, 4096, 131072)
-                                    : parse_kv_cow_max_tail_env(std::getenv("STRATA_POLY_KV_COW_MAX_TAIL"));
+                                    : parse_kv_cow_max_tail_env(strata::poly::env::env_str("STRATA_POLY_KV_COW_MAX_TAIL"));
         init_poly_env();
         init_disk_tier();
     }
@@ -9019,9 +9022,9 @@ private:
     }
 
     void init_poly_env() {
-        if (const char* v = std::getenv("STRATA_POLY_RADIX_TAIL_MARK"); v && v[0])
+        if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_RADIX_TAIL_MARK"))
             (void) parse_poly_env_flag(v, o_.radix_tail_mark);
-        if (const char* v = std::getenv("STRATA_POLY_PREFIX_ZERO_COPY"); v && v[0])
+        if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_PREFIX_ZERO_COPY"))
             (void) parse_poly_env_flag(v, o_.prefix_zero_copy);
     }
 
@@ -9029,14 +9032,14 @@ private:
 #if STRATA_POLY_HAVE_DISK_STORE
         if (o_.read_disk_env) {
             auto env_i64 = [](const char* name, int64_t& dst) {
-                if (const char* v = std::getenv(name); v && v[0]) {
+                if (const char* v = strata::poly::env::env_nonempty_str(name)) {
                     char* end = nullptr;
                     const long long parsed = std::strtoll(v, &end, 10);
                     if (end != v && *end == '\0' && parsed >= 0) dst = (int64_t) parsed;
                 }
             };
             if (o_.disk_dir.empty()) {
-                if (const char* d = std::getenv("STRATA_POLY_CONV_DISK_DIR"); d && d[0]) o_.disk_dir = d;
+                if (const char* d = strata::poly::env::env_nonempty_str("STRATA_POLY_CONV_DISK_DIR")) o_.disk_dir = d;
             }
             if (!o_.disk_dir.empty()) {
                 if (o_.disk_mib == 0) env_i64("STRATA_POLY_CONV_DISK_MIB", o_.disk_mib);

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -93,8 +94,8 @@ inline std::atomic<int>& cuda_step_rmax_override_ref() noexcept {
     return ov;
 }
 inline int parse_cuda_companion_env_tri(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return -1;
+    const char* v = strata::poly::env::env_nonempty_str(name);
+    if (!v) return -1;
     return parse_cuda_companion_env(v) ? 1 : 0;
 }
 }  // namespace detail
@@ -117,8 +118,8 @@ inline bool cuda_step_r64_enabled() noexcept {
     const int ov = detail::cuda_step_r64_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int step_env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_STEP_R64");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_STEP_R64");
+        if (!v) return -1;
         return parse_cuda_flag_env(v) ? 1 : 0;
     }();
     if (step_env >= 0) return step_env != 0;
@@ -142,8 +143,8 @@ inline bool cuda_gpu_embed_enabled() noexcept {
     const int ov = detail::cuda_gpu_embed_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_GPU_EMBED");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_GPU_EMBED");
+        if (!v) return -1;
         return parse_cuda_flag_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
@@ -173,7 +174,7 @@ inline int cuda_step_rmax_limit() noexcept {
         return ov <= kCudaStepR64MaxRows ? kCudaStepR64MaxRows
                                          : std::clamp(ov, kCudaStepR64MaxRows, kCudaStepWideMaxRows);
     }
-    static const int env_lim = parse_cuda_step_rmax_env(std::getenv("STRATA_POLY_CUDA_STEP_RMAX"));
+    static const int env_lim = parse_cuda_step_rmax_env(strata::poly::env::env_str("STRATA_POLY_CUDA_STEP_RMAX"));
     return env_lim;
 #else
     return kCudaStepR64MaxRows;

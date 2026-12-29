@@ -10,6 +10,7 @@
 // STRATA_POLY_GDN_PROMPT=0.
 #include "qwen4_kernels.hpp"
 #include "npu_xdna_linear.hpp"
+#include "poly_env.hpp"
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
@@ -63,10 +64,8 @@ int gdn_hip_wmma_arch() {
 bool gdn_hip_prompt_on() {
     const int ov = g_gdn_hip_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_GDN_PROMPT");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_POLY_GDN_PROMPT", true, strata::poly::env::BoolParse::NonZeroFirst);
     return env_on;
 }
 

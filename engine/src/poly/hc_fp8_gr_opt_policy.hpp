@@ -5,6 +5,7 @@
 
 #include "cuda_hw_topo.hpp"
 #include "hc_fp8.hpp"
+#include "poly_env.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -43,8 +44,8 @@ inline bool hc_fp8_gr_opt_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_HC_FP8_GR_OPT");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HC_FP8_GR_OPT");
+        if (!v) return -1;
         return parse_hc_fp8_gr_opt_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

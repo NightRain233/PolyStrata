@@ -7,6 +7,7 @@
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 #include "qwen4_lm_head_sm120.hpp"
+#include "poly_env.hpp"
 
 #include <cstdlib>
 
@@ -2175,10 +2176,8 @@ bool q4_lm_head_sm120_supported() {
 }
 
 bool q4_lm_head_sm120_enabled() {
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_LM_HEAD_SM120");
-        return v != nullptr && v[0] == '1';
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_POLY_LM_HEAD_SM120", false, strata::poly::env::BoolParse::OneFirst);
     return env_on && q4_lm_head_sm120_supported();
 }
 

@@ -1,4 +1,5 @@
 #include "spill.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -136,7 +137,7 @@ intptr_t make_file() {
     }
     return -1;
 #else
-    const char* dirs[] = {std::getenv("TMPDIR"), "/var/tmp", "/tmp"};
+    const char* dirs[] = {strata::poly::env::env_str("TMPDIR"), "/var/tmp", "/tmp"};
     for (const char* dir : dirs) {
         struct statfs fs;
         if (!dir || !dir[0] || statfs(dir, &fs) != 0 || fs.f_type == 0x01021994 /* tmpfs */ ||
@@ -336,10 +337,7 @@ bool Spill::has_heap() const {
 // STRATA_NO_SPILL keeps every blob on the heap instead (parking still works; RAM use grows accordingly).
 void Spill::write() const {
     if (externally_owned_) return;
-    if (const char* v = std::getenv("STRATA_NO_SPILL")) {
-        const int n = std::atoi(v);
-        if (n != 0) return;
-    }
+    if (strata::poly::env::env_int_atoi_clamped("STRATA_NO_SPILL", 0, INT_MIN, INT_MAX) != 0) return;
     const intptr_t f = make_file();
     const bool ok = f != -1 && write_all(f, heap_, n_);
     std::lock_guard<std::mutex> l(m_);

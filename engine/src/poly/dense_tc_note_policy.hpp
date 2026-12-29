@@ -4,6 +4,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -40,8 +41,8 @@ inline bool parse_dense_tc_skip_output_note_env(const char* val) noexcept {
 /// Process-level flag from STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE (explicit env overrides CudaTierDefaults).
 inline bool dense_tc_skip_output_note_enabled() noexcept {
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE");
+        if (!v) return -1;
         return parse_dense_tc_skip_output_note_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

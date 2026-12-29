@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #ifndef STRATA_POLY_SAMPLER_STANDALONE
 #include "engine.hpp"
@@ -235,12 +236,12 @@ public:
 
     static bool fast_topp_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SAMPLER_STANDALONE)
-        static const int env = metal_detail::parse_optional_bool_str(std::getenv("STRATA_POLY_FAST_TOPP"));
+        static const int env = metal_detail::parse_optional_bool_str(strata::poly::env::env_str("STRATA_POLY_FAST_TOPP"));
         return metal_detail::resolve_metal_bool_override(env, metal_detail::metal_tier_defaults_now().fast_topp);
 #else
         static const int env = []() noexcept {
-            const char* v = std::getenv("STRATA_POLY_FAST_TOPP");
-            if (!v || !*v) return -1;
+            const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_FAST_TOPP");
+            if (!v) return -1;
             return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
         }();
         if (env >= 0) return env != 0;

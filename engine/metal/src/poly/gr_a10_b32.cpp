@@ -3,6 +3,7 @@
 #include "gr_a10_b32.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "qwen4_kernels.hpp"
@@ -97,8 +98,8 @@ int parse_a10_serial_fuse_str_impl(const char* raw) noexcept {
 }
 
 int parse_a10_serial_fuse_env_opt() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_A10_SERIAL_FUSE");
-    if (!raw || !*raw) return -1;
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_A10_SERIAL_FUSE");
+    if (!raw) return -1;
     return parse_a10_serial_fuse_str_impl(raw);
 }
 

@@ -7,6 +7,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_hw_topo.hpp"
 #include "hc_fp8.hpp"
+#include "poly_env.hpp"
 
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -1752,7 +1753,7 @@ bool device_supported() noexcept {
 bool env_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_HC_FP8");
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HC_FP8");
     return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
 }
 
@@ -1764,8 +1765,8 @@ bool up_tc_enabled() noexcept {
     const int ov = g_up_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_HC_FP8_UP_TC");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HC_FP8_UP_TC");
+        if (!v) return -1;
         return parse_strict_flag(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;

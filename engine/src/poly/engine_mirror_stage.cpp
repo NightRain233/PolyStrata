@@ -3,6 +3,7 @@
 #include "engine_internal.hpp"
 #include "cold_lut_cache.hpp"
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 #include "runtime.hpp"
 #include "stage_lend_decode.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -623,8 +624,8 @@ void Engine::pin_cold_buffers() {
 void Engine::build_cold_lut(size_t budget_bytes, const std::vector<std::pair<int, int>>* only_experts) {
     if (!opt_.cold_lut && !opt_.cold_q2_lut) return;
     const Clock::time_point start = Clock::now();
-    const char* env = std::getenv("STRATA_COLD_LUT_CACHE");
-    const std::string option = opt_.cold_lut_cache.empty() ? (env && *env ? env : "auto") : opt_.cold_lut_cache;
+    const char* env = strata::poly::env::env_nonempty_str("STRATA_COLD_LUT_CACHE");
+    const std::string option = opt_.cold_lut_cache.empty() ? (env ? env : "auto") : opt_.cold_lut_cache;
     const size_t ne = size_t(n_expert_), count = layers_.size() * ne;
     ColdLutLayout layout{n_expert_, n_embd_, n_ff_exp_, opt_.cold_q2_lut, {}};
     std::unique_ptr<Shards> split_draft;
@@ -897,9 +898,9 @@ void Engine::build_mirror() {
             inputs.push_back(std::move(in));
         }
         {
-            const char* off = std::getenv("STRATA_POLY_MIRROR_LENT");
+            const bool lent_on = strata::poly::env::env_flag_default("STRATA_POLY_MIRROR_LENT", true, strata::poly::env::BoolParse::NonZeroFirst);
             const size_t lent =
-                !(off && off[0] == '0')
+                lent_on
                     ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) +
                           (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
                     : 0;
@@ -1106,8 +1107,8 @@ void Engine::build_mirror() {
         return;
     }
 #endif
-    const char* asked = std::getenv("STRATA_POLY_MIRROR");
-    const bool asked_set = (asked && *asked);
+    const char* asked = strata::poly::env::env_nonempty_str("STRATA_POLY_MIRROR");
+    const bool asked_set = (asked != nullptr);
     const bool mirror_off =
         (asked_set && asked[0] == '0')
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
@@ -1168,8 +1169,8 @@ void Engine::build_mirror() {
     // outside VRAM do, ranked as shrink_cache() ranks them; they keep it when they leave, with no copy from the card.
     // The RAM it takes is about the VRAM the prompt takes.  STRATA_POLY_MIRROR_LENT=0 leaves it out.
     {
-        const char* off = std::getenv("STRATA_POLY_MIRROR_LENT");
-        const size_t lent = !(off && off[0] == '0')
+        const bool lent_on = strata::poly::env::env_flag_default("STRATA_POLY_MIRROR_LENT", true, strata::poly::env::BoolParse::NonZeroFirst);
+        const size_t lent = lent_on
                                 ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) + (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
                                 : 0;
         if (lent > 0) {
@@ -1514,7 +1515,7 @@ void Engine::build_mirror() {
                 if (const uint8_t* m = !L.slot[(size_t) e] ? mirror(il, e) : nullptr)
                     fetch.push_back({m, stage_ + (fetch.size() % kPicks) * ahead_stride_});
         }
-        const char* cf = std::getenv("STRATA_POLY_CARD_FAR");
+        const char* cf = strata::poly::env::env_str("STRATA_POLY_CARD_FAR");
         const bool fits = d_far_ && opt_.batch == 0 && (size_t) fcap * ahead_stride_ <= stage_narrow_;
         const int groups = (int) fetch.size() / kPicks;
         if (fits && !cf && !prior_.empty() && groups >= 2) {
@@ -1575,7 +1576,7 @@ void Engine::build_mirror() {
     // Whether an upload has arrived decides where an expert is computed, so a cache asked to stay as it is
     // (--expert-swaps 0, the regression tests' way to get the same answer twice) gets none.  STRATA_POLY_AHEAD=0
     // turns it off.
-    const char* ahead = std::getenv("STRATA_POLY_AHEAD");
+    const char* ahead = strata::poly::env::env_str("STRATA_POLY_AHEAD");
 #ifdef _WIN32
     // On Windows WDDM, vram_ahead()'s per-layer cross-stream H2D + event syncs and loss of fuse_sh_gate()
     // measured ~15-20% slower on AR decode and ~6% slower on DFlash2 than keeping the pinned mirror for

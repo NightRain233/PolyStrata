@@ -6,6 +6,7 @@
 #endif
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include <algorithm>
@@ -82,8 +83,8 @@ const std::string& recurrent_bf16_source() {
     return src;
 }
 bool gdn_mpp_enabled() {
-    const char* v = std::getenv("STRATA_METAL_GDN_MPP");
-    const int mode = (v && *v) ? (std::string_view(v) != "0" ? 1 : 0) : -1;
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_GDN_MPP");
+    const int mode = v ? (std::string_view(v) != "0" ? 1 : 0) : -1;
     return metal_detail::gdn_mpp_enabled_for(
         metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo()), mode);
 }
@@ -566,7 +567,7 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
         return std::string();
     }();
     static const char* scan_128=[] {
-        if(const char* e=std::getenv("STRATA_METAL_POLY_GDN_TB")) {
+        if(const char* e=strata::poly::env::env_str("STRATA_METAL_POLY_GDN_TB")) {
             const int tb=std::atoi(e);
             if(tb==8) return "poly_gdn_scan_128_tb8";
             if(tb==4) return "poly_gdn_scan_128_tb4";
@@ -576,7 +577,7 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
         return "poly_gdn_scan_128";
     }();
     static const char* scan_128_bf16=[] {
-        if(const char* e=std::getenv("STRATA_METAL_POLY_GDN_TB")) {
+        if(const char* e=strata::poly::env::env_str("STRATA_METAL_POLY_GDN_TB")) {
             const int tb=std::atoi(e);
             if(tb==8) return "poly_gdn_scan_128_tb8_bf16";
             if(tb==4) return "poly_gdn_scan_128_tb4_bf16";
@@ -806,24 +807,9 @@ bool gdn_conv4_step_sigmoid_strided_try_impl(
 }
 }
 bool metal_gdn_strided_enabled() noexcept {
-    static const int env = []() -> int {
-        const char* v = std::getenv("STRATA_METAL_GDN_STRIDED");
-        if (!v || !*v) return -1;
-        char buf[16];
-        size_t len = 0;
-        while (v[len] && len < sizeof(buf) - 1) {
-            const unsigned char ch = static_cast<unsigned char>(v[len]);
-            buf[len] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : static_cast<char>(ch);
-            ++len;
-        }
-        buf[len] = '\0';
-        const std::string_view sv(buf, len);
-        if (sv == "0" || sv == "off" || sv == "false" || sv == "no") return 0;
-        if (sv == "1" || sv == "on" || sv == "true" || sv == "yes" || sv == "auto") return 1;
-        return -1;
-    }();
-    if (env == 0) return false;
-    return gpu::metal::optimize();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_METAL_GDN_STRIDED", true, strata::poly::env::BoolParse::WordBool);
+    return on && gpu::metal::optimize();
 }
 namespace metal_detail {
 bool metal_gdn_wy_m3_enabled() noexcept {

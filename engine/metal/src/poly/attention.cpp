@@ -2,6 +2,7 @@
 #include "attention_g3.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include <algorithm>
 #include <atomic>
@@ -262,7 +263,7 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     int64_t keys=at?std::max<int64_t>(room/2,rows):pos+rows;
     if(window>0) keys=std::min<int64_t>(keys,int64_t(window)+rows);
     static const bool attn256_fast=[] {
-        const char* e=std::getenv("STRATA_METAL_ATTN256_FAST");
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_ATTN256_FAST");
         return !(e && std::string_view(e)=="0");
     }();
     const int per=heads/kv;
@@ -432,8 +433,7 @@ bool flash_mpp_ready() {
     if(metal_detail::metal_force_m3_enabled()) return false;
     static const bool ready=[] {
         try {
-            const char* no_mpp=std::getenv("STRATA_METAL_FLASH_NO_MPP");
-            if(no_mpp && std::string(no_mpp)=="1") return false;
+            if(strata::poly::env::env_flag_default("STRATA_METAL_FLASH_NO_MPP",false,strata::poly::env::BoolParse::ExactOne)) return false;
             std::string error;
             return strata::poly::metal_detail::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
         } catch (...) {
@@ -594,8 +594,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         Tgq32x32=14, Tgq32x64=15, Tgq32x64Sg8=16
     };
     static const Flash256Mode flash256_mode=[] {
-        const char* e=std::getenv("STRATA_METAL_FLASH256_FAST");
-        if(!e || !*e || std::string_view(e)=="1" || std::string_view(e)=="auto") return Flash256Mode::Auto;
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH256_FAST");
+        if(!e || std::string_view(e)=="1" || std::string_view(e)=="auto") return Flash256Mode::Auto;
         const std::string_view v(e);
         if(v=="0") return Flash256Mode::Legacy;
         if(v=="32x32") return Flash256Mode::Dev32x32;
@@ -616,8 +616,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         return Flash256Mode::Auto;
     }();
     static const bool flash256_mma=[] {
-        const char* e=std::getenv("STRATA_METAL_FLASH256_MMA");
-        return !(e && std::string(e)=="0");
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH256_MMA");
+        return !(e && std::string_view(e)=="0");
     }();
     // A head of 512 (Gemma 4's global layers) has its own simdgroup-matrix kernel in flash_mma.metal (pure Metal 3, so
     // it runs with or without Metal 4 / MPP) for 1 to 8 query heads a KV head over an fp16 cache;
@@ -625,8 +625,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     // flash_mma.metal has the kernel's Q8_0 variant, but no Metal model reads a 512-wide head from a Q8_0 cache yet
     // (Gemma 4 has no int8 cache on Metal), so nothing has checked it end to end.
     static const bool flash512_mma=[] {
-        const char* e=std::getenv("STRATA_METAL_FLASH512_MMA");
-        return !(e && std::string(e)=="0");
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH512_MMA");
+        return !(e && std::string_view(e)=="0");
     }();
     const int per=heads/kv;
     const bool mma_ok=flash_mma_ready();
@@ -769,8 +769,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         if(dim==128) {
             enum class Flash128Mode : int { Legacy=0, Auto=1, Dev32x32=2, Dev64x64=3, Dev64x32=4, Tg32x64=5 };
             static const Flash128Mode flash128_mode=[] {
-                const char* e=std::getenv("STRATA_METAL_FLASH128_FAST");
-                if(!e || !*e || std::string(e)=="1") return Flash128Mode::Auto;
+                const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH128_FAST");
+                if(!e || std::string_view(e)=="1") return Flash128Mode::Auto;
                 const std::string v(e);
                 if(v=="0") return Flash128Mode::Legacy;
                 if(v=="32x32d") return Flash128Mode::Dev32x32;

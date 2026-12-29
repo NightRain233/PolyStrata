@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (591)
+## Switches you can turn on (589)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -243,7 +243,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_M5_DECODE` | on / off | Mac | - |
 | `STRATA_METAL_MAX_WIN_GRAPHS` | number | Mac | - |
 | `STRATA_METAL_MM_BACKEND` | on / off | Mac | - |
-| `STRATA_METAL_MM_INDEXED` | on / off | Mac | - |
 | `STRATA_METAL_MOE_A10_Q3` | on / off | Mac | - |
 | `STRATA_METAL_MOE_DQ_MIN_ROWS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MOE_I8` | on / off | Mac | [MAC.md](MAC.md) |
@@ -264,7 +263,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_Q8_FAST_MODE` | number | Mac | - |
 | `STRATA_METAL_QSA_A9_COW_FAST` | text | Mac | - |
 | `STRATA_METAL_QSA_NVFP4_PFX_F16` | on / off | Mac | - |
 | `STRATA_METAL_RELEASE_KV_ON_IDLE` | on / off | Mac | - |

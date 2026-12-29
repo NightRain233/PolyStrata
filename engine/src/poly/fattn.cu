@@ -4,6 +4,7 @@
 // (fattn_mma.cuh, change 2).  A build without llama.cpp (STRATA_POLY_OWN) has the same kernel cut down to this
 // launch, from fattn_mma_d256.cuh.  Both builds compile this file with --use_fast_math, as llama.cpp's kernels are.
 #include "fattn.hpp"
+#include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #if !defined(GGML_USE_HIP)
@@ -724,10 +725,8 @@ std::atomic<int> g_fdec_xor_override{-1};
 bool fdec_xor_is_on() {
     const int ov = g_fdec_xor_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = []() {
-        const char* s = std::getenv("STRATA_POLY_FDEC_XOR");
-        return !(s && s[0] == '0');
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_POLY_FDEC_XOR", true, strata::poly::env::BoolParse::NonZeroFirst);
     return env_on;
 }
 
