@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::poly {
 
@@ -119,6 +120,23 @@ public:
     /// Returns true if a static pre-transposed scale plane is registered for `w_planes`.
     bool has_pretransposed_scale(const void* w_planes) const noexcept;
 
+    /// Spec for building prefill-only grouped/per-row INT8 weight replicas (`build_prefill_grp_cache`).
+    struct PrefillGrpSpec {
+        const void* w_planes = nullptr;
+        int n_out = 0;
+        int n_in = 0;
+    };
+
+    /// Builds prefill-only grouped/per-row INT8 weight replicas in one contiguous GPU slab when
+    /// SM90+/SM120 warp-specialized BK=128 TMA INT8 prefill is enabled (original decode `q8_planes` untouched).
+    void build_prefill_grp_cache(const PrefillGrpSpec* specs, size_t count, void* stream);
+
+    /// Releases all prefill-only grouped/per-row INT8 weight slabs and clears the lookup table.
+    void clear_prefill_grp_weights() noexcept;
+
+    /// Returns true if a prefill-only grouped/per-row INT8 replica is cached for `w_planes`.
+    bool has_prefill_grp(const void* w_planes) const noexcept;
+
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
     /// Set `can_repack_q8_planes` to false for Q8_0 matrices that are never repacked to q8_planes (e.g. output.weight)
     /// so note() records activation width (`note_q8_in_`) without inflating transposed-scale scratch (`note_q8_sc_`).
@@ -133,9 +151,10 @@ public:
 
     /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
     bool has_scratch() const noexcept {
-        return (q8_req_w_ != nullptr || q8_req_sc_ != nullptr) ||
+        return (q8_req_w_ != nullptr || q8_req_sc_ != nullptr || q8_act_grp_ != nullptr) ||
                (q8_act_ != nullptr && q8_act_bytes_ > kept_q8_act_bytes_) ||
-               (!kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr || q8_wscale_ != nullptr));
+               (!kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr ||
+                           q8_wscale_ != nullptr));
     }
 
     /// Current allocated bytes of the Q8 activation plane and temporary requantized weight scratch (for tests).
@@ -150,6 +169,7 @@ private:
     bool ensure_x(size_t bytes, void* stream) noexcept;
     bool ensure_w(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
+    bool ensure_q8_act_grp(size_t bytes, void* stream) noexcept;
     bool ensure_q8_wscale(size_t bytes, void* stream) noexcept;
     bool can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept;
     bool ensure_q8_req(size_t w_bytes, size_t sc_bytes, void* stream) noexcept;
@@ -182,6 +202,22 @@ private:
     uint16_t* q8_req_sc_ = nullptr;
     size_t q8_req_sc_bytes_ = 0;
     std::unordered_map<const void*, const uint16_t*> pretransposed_scales_;
+
+    struct PrefillGrpEntry {
+        const int8_t* codes = nullptr;
+        const void* scales = nullptr;
+        int n_out = 0;
+        int n_in = 0;
+        int gsize = 0;
+    };
+    std::vector<void*> prefill_grp_slabs_;
+    std::unordered_map<const void*, PrefillGrpEntry> prefill_grp_map_;
+    void* q8_act_grp_ = nullptr;
+    size_t q8_act_grp_bytes_ = 0;
+    uint64_t q8_act_grp_epoch_ = 0;
+    int q8_act_grp_gsize_ = 0;
+    int q8_act_grp_rows_ = 0;
+    int q8_act_grp_cols_ = 0;
 };
 
 }  // namespace strata::poly

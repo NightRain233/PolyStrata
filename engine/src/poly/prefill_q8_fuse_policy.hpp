@@ -64,18 +64,20 @@ inline void prefill_q8_fuse_override(int mode) noexcept {
     detail::prefill_q8_fuse_override_slot().store(mode, std::memory_order_relaxed);
 }
 
-/// Process-level opt-in switch for CUDA prefill zero-roundtrip q8_planes fusions
-/// (STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1, default OFF). Compiles to false on Metal, SYCL, and HIP.
+/// Process-level switch for CUDA prefill zero-roundtrip q8_planes fusions
+/// (STRATA_POLY_CUDA_PREFILL_FUSE_Q8P; explicit env overrides CudaTierDefaults). Compiles to false on Metal, SYCL, and HIP.
 inline bool prefill_q8_fuse_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     const int ov = detail::prefill_q8_fuse_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = []() noexcept {
-        const char* val = std::getenv("STRATA_POLY_CUDA_PREFILL_FUSE_Q8P");
-        return parse_prefill_q8_fuse_env(val);
+    static const int env_state = []() noexcept {
+        const char* val = env::env_nonempty_str("STRATA_POLY_CUDA_PREFILL_FUSE_Q8P");
+        if (!val) return -1;
+        return parse_prefill_q8_fuse_env(val) ? 1 : 0;
     }();
-    return env_on;
+    if (env_state >= 0) return env_state != 0;
+    return cuda_detail::active_cuda_tier_defaults().prefill_q8_fuse;
 #else
     return false;
 #endif
@@ -102,8 +104,8 @@ inline void prefill_bf16_act_reset_env_cache_for_test() noexcept {
     detail::prefill_bf16_act_env_cache().store(-1, std::memory_order_relaxed);
 }
 
-/// Process-level opt-in switch for native BF16 prefill residual & activation intermediates
-/// (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1, default OFF; requires STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1;
+/// Process-level switch for native BF16 prefill residual & activation intermediates
+/// (STRATA_POLY_CUDA_PREFILL_BF16_ACT; explicit env overrides CudaTierDefaults; requires prefill_q8_fuse_enabled();
 /// forced OFF atomically when STRATA_CUDA_AUTOTUNE=0). Compiles to false on Metal, SYCL, and HIP.
 inline bool prefill_bf16_act_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
@@ -114,10 +116,13 @@ inline bool prefill_bf16_act_enabled() noexcept {
     if (!cuda_detail::cuda_autotune_enabled()) return false;
     int cached = detail::prefill_bf16_act_env_cache().load(std::memory_order_relaxed);
     if (cached < 0) {
-        cached = parse_prefill_bf16_act_env(env::env_str("STRATA_POLY_CUDA_PREFILL_BF16_ACT")) ? 1 : 0;
+        const char* raw = env::env_nonempty_str("STRATA_POLY_CUDA_PREFILL_BF16_ACT");
+        if (!raw) cached = 0;
+        else cached = parse_prefill_bf16_act_env(raw) ? 2 : 1;
         detail::prefill_bf16_act_env_cache().store(cached, std::memory_order_relaxed);
     }
-    return cached != 0;
+    if (cached != 0) return cached == 2;
+    return cuda_detail::active_cuda_tier_defaults().prefill_bf16_act;
 #else
     return false;
 #endif

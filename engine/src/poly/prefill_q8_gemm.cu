@@ -124,28 +124,54 @@ size_t scale_plane_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept {
     return ng * static_cast<size_t>(scale_plane_ld(rows)) * sizeof(uint16_t);
 }
 
-int q8_prefill_grp() noexcept {
-    const int ov = g_q8_prefill_grp_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return (ov == 128 || ov == 256) ? ov : 32;
+namespace {
+
+int q8_prefill_grp_env_cached() noexcept {
     static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_Q8_PREFILL_GRP");
         if (!v || !*v) return -1;
-        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "32") == 0) return 32;
-        if (std::strcmp(v, "128") == 0) return 128;
-        if (std::strcmp(v, "256") == 0) return 256;
+        auto eq_ci = [&](const char* lit) noexcept {
+            for (size_t i = 0;; ++i) {
+                unsigned char a = static_cast<unsigned char>(v[i]);
+                unsigned char b = static_cast<unsigned char>(lit[i]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                if (a != b) return false;
+                if (b == 0) return true;
+            }
+        };
+        if (eq_ci("0") || eq_ci("32")) return 32;
+        if (eq_ci("1") || eq_ci("row") || eq_ci("per_row") || eq_ci("per-row")) return 1;
+        if (eq_ci("128")) return 128;
+        if (eq_ci("256")) return 256;
         std::fprintf(stderr,
-                     "strata-poly: ignoring invalid STRATA_POLY_Q8_PREFILL_GRP='%s' (expected 0/32/128/256), using 32\n",
+                     "strata-poly: ignoring invalid STRATA_POLY_Q8_PREFILL_GRP='%s' (expected 0/1/row/32/128/256), using 32\n",
                      v);
         return 32;
     }();
+    return env;
+}
+
+}  // namespace
+
+int q8_prefill_grp() noexcept {
+    const int ov = g_q8_prefill_grp_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return (ov == 1 || ov == 128 || ov == 256) ? ov : 32;
+    const int env = q8_prefill_grp_env_cached();
     if (env >= 0) return env;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     const int td = cuda_detail::active_cuda_tier_defaults().q8_prefill_grp;
-    return (td == 128 || td == 256) ? td : 32;
+    return (td == 1 || td == 128 || td == 256) ? td : 32;
 #else
     return 32;
 #endif
+}
+
+bool q8_prefill_grp_explicit_ws() noexcept {
+    const int ov = g_q8_prefill_grp_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return (ov == 1 || ov == 128 || ov == 256);
+    const int env = q8_prefill_grp_env_cached();
+    return (env == 1 || env == 128 || env == 256);
 }
 
 void q8_prefill_grp_override(int gsize) noexcept {
