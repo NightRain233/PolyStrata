@@ -767,6 +767,8 @@ def _lcp_chars(a: str, b: str) -> int:
 
     Mirrors `strata_tokenizer.common_prefix_len` to avoid importing `regex` at top-level in `server.py`.
     """
+    if a is b:
+        return len(a)
     n = min(len(a), len(b))
     lo, step = 0, 4096
     while lo < n:
@@ -5334,6 +5336,15 @@ class StrataEngine:
         return raw.strip().lower() in ("1", "true", "on", "yes")
 
     @staticmethod
+    def _coalesce_wait_wake_enabled() -> bool:
+        """Opt-in STRATA_COALESCE_WAIT_WAKE toggle (default off; 1/true/on/yes replaces blocking
+        time.sleep in _coalesce() burst probe and gather windows with interruptible slot_cv.wait())."""
+        raw = os.environ.get("STRATA_COALESCE_WAIT_WAKE")
+        if raw is None or raw.strip() == "":
+            return False
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
+    @staticmethod
     def _co_ok_priority_ttl_for(eng) -> float:
         """Effective BCOK follower priority TTL for `eng` (honors explicit instance override)."""
         d = getattr(eng, "__dict__", None)
@@ -6613,14 +6624,21 @@ class StrataEngine:
                 return self.__dict__.get("_bg_arrivals") or ()
             return self.arrivals
 
+        def _fg_waiting_locked() -> bool:
+            fn = getattr(self, "_foreground_waiting_locked", None)
+            return fn() if fn is not None else StrataEngine._foreground_waiting_locked(self)
+
+        def _seen_locked(now_t: float) -> int:
+            compat = _compat_waiter_count_locked()
+            if compat == 0 and _has_incompat_waiter_locked():
+                return 1
+            arr = _prio_arrivals_locked()
+            return max(sum(1 for t in arr if now_t - t <= COALESCE_BURST_MS / 1000.0), 1 + compat)
+
         def seen() -> int:
             now = time.monotonic()
             with self.slot_cv:
-                compat = _compat_waiter_count_locked()
-                if compat == 0 and _has_incompat_waiter_locked():
-                    return 1
-                arr = _prio_arrivals_locked()
-                return max(sum(1 for t in arr if now - t <= COALESCE_BURST_MS / 1000.0), 1 + compat)
+                return _seen_locked(now)
 
         def has_shared_waiter() -> bool:
             if not shared_sp or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
@@ -6666,19 +6684,59 @@ class StrataEngine:
             skip_incompat_probe = (compat_now == 0) and (
                 _has_incompat_waiter_locked() or (incompat_bg_recent and fg_recent <= 1)
             )
+        wait_wake = StrataEngine._coalesce_wait_wake_enabled()
+        s1_carry_s = 0.0
         if not skip_wait and recent < co_min_reqs and co_wait_ms > 0 and not skip_incompat_probe:
-            time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
-            recent = seen()
+            if wait_wake:
+                probe_deadline = time.monotonic() + 0.010
+                with self.slot_cv:
+                    while not cancel.is_set():
+                        if lead_priority == PRIORITY_BACKGROUND and _fg_waiting_locked():
+                            return 0
+                        now_p = time.monotonic()
+                        recent = _seen_locked(now_p)
+                        if recent >= co_min_reqs:
+                            s1_carry_s = max(0.0, probe_deadline - now_p)
+                            break
+                        rem_p = probe_deadline - now_p
+                        if rem_p <= 0.0:
+                            break
+                        self.slot_cv.wait(timeout=rem_p)
+                if cancel.is_set():
+                    return 0
+            else:
+                time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
+                recent = seen()
         shared_only = False
         if recent < co_min_reqs:
             if not has_shared_waiter():
                 return 0                             # one or two requests on this engine: a plain read, at most 10 ms lost
             shared_only = True
         elif not skip_wait and co_wait_ms > 0:
-            with self.slot_cv:
-                need_wait = _compat_waiter_count_locked() < want_followers
-            if need_wait:
-                time.sleep(co_wait_ms / 1000.0)          # the requests of a burst reach the server a few ms apart
+            if wait_wake:
+                co_deadline = time.monotonic() + (co_wait_ms / 1000.0) + s1_carry_s
+                with self.slot_cv:
+                    while not cancel.is_set():
+                        if lead_priority == PRIORITY_BACKGROUND and _fg_waiting_locked():
+                            return 0
+                        if shared_sp and len(self.wait_lens) < want_followers:
+                            pass
+                        else:
+                            new_elig, retry_elig = eligible_waiters_locked()
+                            eff_want = want_followers if shared_sp else min(want_followers, avail_room_locked() + retry_elig)
+                            if new_elig + retry_elig >= eff_want:
+                                break
+                        rem_co = co_deadline - time.monotonic()
+                        if rem_co <= 0.0:
+                            break
+                        self.slot_cv.wait(timeout=min(rem_co, 0.010))
+                if cancel.is_set():
+                    return 0
+            else:
+                with self.slot_cv:
+                    need_wait = _compat_waiter_count_locked() < want_followers
+                if need_wait:
+                    time.sleep(co_wait_ms / 1000.0)          # the requests of a burst reach the server a few ms apart
         shared_min_lcp: int | None = None
         shared_followers_suffix = 0
         non_shared_followers = 0
@@ -15846,6 +15904,17 @@ class Service:
         best_entry: _SharedPrefixTokEntry | None = None
         best_lcp = 0
         best_indexed = False
+        lcp_memo: dict[int, tuple[str, int]] = {}
+
+        def _cached_lcp(other: str) -> int:
+            key_id = id(other)
+            cached = lcp_memo.get(key_id)
+            if cached is not None and cached[0] is other:
+                return cached[1]
+            val = _lcp_chars(other, prompt)
+            lcp_memo[key_id] = (other, val)
+            return val
+
         for key, entry in candidates:
             if (len(entry.text) == len(prompt)
                     and entry.plain == plain_t
@@ -15865,7 +15934,7 @@ class Service:
                 return list(entry.ids), (len(prompt), len(entry.text), entry.cum_bytes is not None)
             if best_entry is not None and best_indexed and (len(prompt) - best_lcp) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS:
                 continue
-            lcp = _lcp_chars(entry.text, prompt)
+            lcp = _cached_lcp(entry.text)
             safe_lcp = _plain_spans_agree_until(entry.plain, plain_t, lcp)
             if safe_lcp < _PREFIX_TOK_CACHE_MIN_CHARS:
                 continue
@@ -15886,14 +15955,19 @@ class Service:
                 with self.prompts.lock:
                     pe_entries = self.prompts.entries
                 pe_margin = max(int(getattr(tok, "max_special_len", 1) or 1) - 1, 0)
-                pe_best_c = 0
-                for pe_e in pe_entries:
-                    pe_same = _plain_spans_agree_until(pe_e[1], plain_t, _lcp_chars(pe_e[0], prompt))
-                    pe_k = bisect.bisect_right(pe_e[3], pe_same - pe_margin) - 1
-                    if pe_k >= 0 and pe_e[3][pe_k] > pe_best_c:
-                        pe_best_c = pe_e[3][pe_k]
-                if pe_best_c >= best_lcp - _PREFIX_TOK_CACHE_PE_GAP_CHARS:
+                pe_min_need = best_lcp - _PREFIX_TOK_CACHE_PE_GAP_CHARS
+                if pe_min_need <= 0:
                     return None, None
+                for pe_e in pe_entries:
+                    pe_text, pe_plain, pe_bounds = pe_e[0], pe_e[1], pe_e[3]
+                    if (not pe_bounds
+                            or pe_bounds[-1] < pe_min_need
+                            or (len(pe_text) - pe_margin) < pe_min_need):
+                        continue
+                    pe_same = _plain_spans_agree_until(pe_plain, plain_t, _cached_lcp(pe_text))
+                    pe_k = bisect.bisect_right(pe_bounds, pe_same - pe_margin) - 1
+                    if pe_k >= 0 and pe_bounds[pe_k] >= pe_min_need:
+                        return None, None
             except Exception:
                 pass
 
