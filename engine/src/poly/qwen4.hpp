@@ -610,6 +610,11 @@ private:
     void hk_init_state();
     /// Multi-sequence shared host-KV helpers (--batch > 0 + --kv-block-cache on CUDA/HIP)
     void hk_shared_planes(const CacheSlot& S, int seq, Q4HkSharedLayer& L) const;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    bool hk_batch_ready() const noexcept;
+    int hk_batch_rows_per_call() const noexcept { return hk_batch_max_rows_; }
+    void hk_batch_planes(const CacheSlot& S, Q4HkBatchLayer& L) const;
+#endif
     void ensure_hk_host_mirror(int seq, int64_t end_rows);
     void bump_hk_epoch(int seq);
     void store_hk_seq(CacheSlot& S, int seq, const long long* at, int64_t pos, int n, const float* ks, const float* vs);
@@ -1198,6 +1203,15 @@ private:
     HkChunkedMirror hk_mirror_;          ///< batch host-KV: lazy 8192-row chunked pinned host mirrors per (seq, slot, plane)
     HkEpochTable hk_epochs_;             ///< batch host-KV: monotonic per-sequence epoch tags (1..4095)
     uint32_t* d_seq_epoch_ = nullptr;    ///< batch host-KV: fixed-address device epoch array [n_seq] (graph-safe)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Opt-in batched multi-sequence shared host-KV (STRATA_POLY_BATCH_HK_SEG=1; 0 B when OFF).
+    uint8_t* const** d_hk_seq_chunks_ = nullptr;  ///< [n_mirror_slots * 4 * n_seq] fixed-address device chunk table ptrs
+    int hk_seq_chunks_slots_ = 0;
+    int hk_seq_chunks_n_seq_ = 0;
+    Q4HkBatchScratch hk_batch_scratch_{};
+    int32_t* hk_batch_ids_ = nullptr;             ///< [hk_batch_max_rows_ * qsa_sel_cap_] translated VRAM row ids
+    int hk_batch_max_rows_ = 0;
+#endif
     bool hk_ready_cur() const noexcept {
         return bound_ >= 0 && (size_t) bound_ < hk_ready_seq_.size() && hk_ready_seq_[(size_t) bound_] != 0;
     }

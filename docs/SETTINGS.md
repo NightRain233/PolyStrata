@@ -364,6 +364,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_AUTO_PLE_DIRECT` | text | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_DECODE_CAP_MS` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_DF2_CONF_CUT` | on / off | Mac | - |
+| `STRATA_POLY_BATCH_HK_SEG` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_INTERLEAVE_FAIR` | on / off | NVIDIA and AMD, Intel Arc, Mac | - |
 | `STRATA_POLY_BATCH_MINI_TREE_WIDTH` | number | Mac | - |
 | `STRATA_POLY_BATCH_MTP_CAP` | number | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |

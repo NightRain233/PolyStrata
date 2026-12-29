@@ -703,7 +703,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
   add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/qwen4_qsa_idx_f16.cu
                                          src/poly/qwen4_qsa_shared_pfx.cu
-                                         src/poly/qwen4_hostkv.cu
+                                         src/poly/qwen4_hostkv.cu src/poly/qwen4_batch_hostkv.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/gpu_topk.cu src/poly/dense_tc.cu
                                          src/poly/dense_q8_requant.cu src/poly/inkling2.cu src/poly/dflash2_poly.cu
                                          src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu
@@ -1141,7 +1141,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_inkling2_test COMMAND poly_inkling2_test)
   set_tests_properties(poly_inkling2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # Qwen4's kernels (qwen4.cu) and GDN sigmoid variant against FP64 host references; needs a card (77 without one)
-  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/qwen4_hostkv.cu src/poly/kernels.cu)
+  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS}
+                                 src/poly/qwen4_hostkv.cu src/poly/qwen4_batch_hostkv.cu src/poly/kernels.cu)
   target_include_directories(poly_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
   target_link_libraries(poly_qwen4_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
@@ -1677,6 +1678,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME multi_seg_batch_test COMMAND multi_seg_batch_test)
     set_tests_properties(multi_seg_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Batched multi-sequence shared host-KV store, translate, epoch invalidation & indirect graph parity test
+    add_executable(poly_batch_hostkv_test src/poly/qwen4_batch_hostkv_test.cu)
+    target_include_directories(poly_batch_hostkv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                              ${_strata_gpu_include_directories})
+    target_link_libraries(poly_batch_hostkv_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_quant
+                                                         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_batch_hostkv_test COMMAND poly_batch_hostkv_test)
+    set_tests_properties(poly_batch_hostkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # Opt-in CUDA/HIP Window-Outer 1x embed upload + 0-ULP GPU stream broadcast (STRATA_POLY_CUDA_AGG_EMBED_BCAST=1)
     add_executable(poly_cuda_agg_embed_bcast_test src/poly/cuda_agg_embed_bcast_test.cu)

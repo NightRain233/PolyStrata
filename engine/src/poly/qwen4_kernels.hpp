@@ -1828,7 +1828,8 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
                    int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                    size_t q8_rs, int rows, float scale, void* stream,
                    const float* qg = nullptr, void* q8_out = nullptr,
-                   const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
+                   const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false,
+                   bool sel_sorted = true);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// CUDA SM80+ Tensor Core / split-K fast path for multi-segment attention (`qwen4_qsa_tc.cu`).
@@ -2280,6 +2281,71 @@ void q4_hk_k8v4_store_chunked(const float* k, const float* v, const long long* a
 
 /// Updates one sequence's device-side epoch word in stream order (zero host lifetime hazard, graph-safe).
 void q4_hk_set_epoch(uint32_t* d_epoch, uint32_t val, void* stream);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// One plane of a batched multi-sequence shared host-KV layer (`STRATA_POLY_BATCH_HK_SEG=1`, CUDA/HIP).
+/// `dev` holds `[seq0_ring | ... | seqK_ring | shared_cache | bypass]` contiguously in VRAM, while
+/// `seq_host_chunks` is a fixed-address device array `[n_seq]` of per-sequence chunk tables `[max_chunks]`.
+struct Q4HkBatchPlane {
+    uint8_t* dev = nullptr;
+    uint8_t* const* const* seq_host_chunks = nullptr;
+    int row_bytes = 0;
+    int host_row_bytes = 0;
+    int conv = 0;
+    int _pad = 0;
+};
+
+/// One QSA attention layer's batched multi-sequence shared host-KV descriptor (CUDA Graph capturable).
+struct Q4HkBatchLayer {
+    uint64_t* ent = nullptr;
+    Q4HkBatchPlane plane[4];
+    int n_planes = 0;
+    int n_seq = 0;
+};
+
+/// Per-instance device scratch for `q4_hk_translate_shared_seqs()` (allocated only when `STRATA_POLY_BATCH_HK_SEG=1`).
+/// `mark` is laid out as `[n_seq, mark_stride]` ints (zero between calls) so distinct sequences never collide
+/// and multi-row same-sequence calls deduplicate cold block misses automatically.
+/// `counters` aliases `hk_scratch_.counters` so clock monotonicity and totals stay unified across prefill & decode.
+struct Q4HkBatchScratch {
+    int32_t* mark = nullptr;
+    int32_t* miss_blk = nullptr;
+    uint8_t* miss_seq = nullptr;
+    int32_t* miss_slot = nullptr;
+    int32_t* counters = nullptr;
+    size_t mark_stride = 0;
+    int miss_cap = 0;
+};
+
+/// Returns true when opt-in batched multi-sequence shared host-KV decode (`STRATA_POLY_BATCH_HK_SEG=1`) is enabled.
+/// Default OFF; respects `STRATA_CUDA_AUTOTUNE=0` (stays OFF unless explicitly enabled).
+bool q4_batch_hk_seg_enabled() noexcept;
+
+/// Test override for `STRATA_POLY_BATCH_HK_SEG`: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void q4_batch_hk_seg_override(int mode) noexcept;
+
+/// Single-launch multi-sequence fused KV store into per-sequence VRAM ring (`sid * ring + (cell % ring)`)
+/// and 8192-row chunked pinned host mirror across up to `kQsaSegMaxRows` heterogeneous rows.
+/// Supports `kQsaSegNvfp4`, `kQsaSegFp16`, `kQsaSegQ8_0`, `kQsaSegQ4_0`, and `kQsaSegK8V4`.
+void q4_hk_store_mirror_seqs(const float* k, const float* v, const Q4HkBatchLayer& L,
+                             QsaSegRowMap row_map, const long long* at, int kv_mode,
+                             int n_kv, int head_dim, int ring, int rows, void* stream,
+                             const QsaSegRowMap* d_row_map = nullptr, int row_off = 0);
+
+/// Batched multi-sequence shared block-cache translation across up to `kQsaSegMaxRows` heterogeneous rows
+/// (direct `row_map` or device-indirect `d_row_map + row_off`, 100% CUDA Graph capturable).
+/// Ring cells map to `sid * ring + (cell % ring)`; cold blocks hit or fill into
+/// `[cache_base, cache_base + 4 * (slots + bypass))` tagged by `d_seq_epoch[sid]`.
+void q4_hk_translate_shared_seqs(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                 int rows, int32_t* out_ids, const long long* at, int max_m_per_seq,
+                                 int slack, int ring, int cache_base, int slots, int bypass,
+                                 const uint32_t* d_seq_epoch, QsaSegRowMap row_map,
+                                 const QsaSegRowMap* d_row_map, int row_off,
+                                 const Q4HkBatchLayer& L, const Q4HkBatchScratch& S, void* stream);
+#else
+inline bool q4_batch_hk_seg_enabled() noexcept { return false; }
+inline void q4_batch_hk_seg_override(int) noexcept {}
+#endif
 
 #if defined(STRATA_GPU_METAL)
 /// Opt-in Metal host-KV block-cache claim v2 (1 TG per set, register-resident 32 ways, zero CAS;
