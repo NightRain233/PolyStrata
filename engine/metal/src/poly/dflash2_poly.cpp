@@ -7,6 +7,7 @@
 //   - Full single-stream Metal ICB graph capture for n_new = 0..8.
 #include "dflash2_poly.hpp"
 #include "batch_leviathan_ctx.hpp"
+#include "causal_waterfill.hpp"
 #include "dflash2_ctx_mpp_test.hpp"
 #include "dense_a10.hpp"
 #include "dense_a10_b64.hpp"
@@ -10841,6 +10842,49 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         bctx.stride_d = stride_drafts;
         bctx.top_k = kTopK;
         bctx.valid = true;
+        if (bctx.capture_unary) {
+            const bool bounds_ok =
+                bctx.chunk_off >= 0 && n_reqs >= 0 &&
+                (bctx.chunk_off + n_reqs) <= BatchDFlash2DrawContext::kMaxReqs &&
+                stride_drafts > 0 && stride_drafts <= BatchDFlash2DrawContext::kMaxDrafts &&
+                nd > 0;
+            const size_t n_topval = bounds_ok ? (size_t(D) * size_t(kTopK)) : 0u;
+            const float* h_topval = (bounds_ok && bw->topval)
+                                        ? static_cast<const float*>(gpu::host_view(bw->topval))
+                                        : nullptr;
+            std::vector<float> topval_host_copy;
+            bool topval_ok = (h_topval != nullptr);
+            if (bounds_ok && !topval_ok && bw->topval && n_topval > 0) {
+                topval_host_copy.resize(n_topval);
+                if (cudaMemcpy(topval_host_copy.data(), bw->topval, n_topval * sizeof(float),
+                               cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    h_topval = topval_host_copy.data();
+                    topval_ok = true;
+                }
+            }
+            if (bounds_ok && topval_ok && h_topval != nullptr) {
+                const int n_fill = std::min(nd, stride_drafts);
+                for (int i = 0; i < n_reqs; ++i) {
+                    const int dst_req = bctx.chunk_off + i;
+                    float* dst_u = bctx.unary_max + size_t(dst_req) * size_t(stride_drafts);
+                    const float dt = bctx.draw_temp[dst_req];
+                    if (std::isfinite(dt) && dt > 0.0f) {
+                        for (int s = 0; s < n_fill; ++s) {
+                            const float* tv = h_topval + (size_t(i) * size_t(nd) + size_t(s)) * size_t(kTopK);
+                            dst_u[s] = compute_f0_unary_max_prob(
+                                tv, kTopK, dt, C.output_multiplier, C.logit_softcap);
+                        }
+                        for (int s = n_fill; s < stride_drafts; ++s) dst_u[s] = 0.0f;
+                    } else {
+                        for (int s = 0; s < stride_drafts; ++s) dst_u[s] = 0.0f;
+                    }
+                }
+                if (!bctx.unary_failed) bctx.unary_valid = true;
+            } else {
+                bctx.unary_failed = true;
+                bctx.unary_valid = false;
+            }
+        }
     }
     self.ms_draft += ms_since(t0);
     self.rounds += n_reqs;

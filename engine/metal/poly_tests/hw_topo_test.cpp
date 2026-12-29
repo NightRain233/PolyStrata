@@ -836,6 +836,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.qsa_a10_nvfp4_seqs);
     CHECK(!d.qsa_a10_nvfp4_mpp);
     CHECK(!d.qsa_nvfp4_pfx_f16);
+    CHECK(!d.batch_lev_causal_wf);
     CHECK(!d.pack_head_nvfp4);
     CHECK(!d.pack_head_cow_par);
     CHECK(!d.copy_seq_df2_batch);
@@ -1012,6 +1013,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.qsa_a10_nvfp4_seqs);
     CHECK(d.qsa_a10_nvfp4_mpp);
     CHECK(!d.qsa_nvfp4_pfx_f16);
+    CHECK(!d.batch_lev_causal_wf);
     CHECK(d.pack_head_nvfp4);
     CHECK(d.pack_head_cow_par);
     CHECK(d.copy_seq_df2_batch);
@@ -3889,6 +3891,8 @@ void test_qsa_nvfp4_pfx_f16_policy_matrix() {
     for (const MetalHwTopo& t : tiers) {
         CHECK(!metal_tier_defaults(t, true).qsa_nvfp4_pfx_f16);
         CHECK(!metal_tier_defaults(t, false).qsa_nvfp4_pfx_f16);
+        CHECK(!metal_tier_defaults(t, true).batch_lev_causal_wf);
+        CHECK(!metal_tier_defaults(t, false).batch_lev_causal_wf);
         if (env_raw <= 0) {
             set_hw_topo_override_for_test(&t);
             for (int at : {0, 1}) {

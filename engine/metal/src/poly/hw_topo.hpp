@@ -477,6 +477,7 @@ struct MetalTierDefaults {
 
     // Opt-in Apple10 candidates (strictly false on all tiers until hardware-verified)
     bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
+    bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (opt-in causal pre-sampling waterfill)
 };
 
 /// Resolve tier defaults for a given hardware topology, autotune state, and broad Metal 3 opt-in.

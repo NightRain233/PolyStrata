@@ -53,6 +53,63 @@ inline int parse_batch_adapt_budget_env(const char* v) noexcept {
     return -1;
 }
 
+/// Quad-state parser for STRATA_POLY_BATCH_BUDGET_WATERFILL (trim whitespace, ASCII case-insensitive):
+/// - unset / empty / "auto" / unrecognized:  -1 (follow tier default)
+/// - "0" / "off" / "false" / "no":            0 (forced off / rollback)
+/// - "1" / "on" / "true" / "yes":             1 (standard waterfilling only)
+/// - "2" / "causal" / "leviathan" / "lev":    2 (waterfilling + opt-in F0-causal Leviathan mode)
+inline int parse_batch_budget_waterfill_env(const char* v) noexcept {
+    if (!v) return -1;
+    auto is_ascii_space = [](unsigned char c) noexcept -> bool {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    while (*v && is_ascii_space(static_cast<unsigned char>(*v))) ++v;
+    if (!*v) return -1;
+
+    char buf[16] = {};
+    size_t len = 0;
+    const char* p = v;
+    while (*p && !is_ascii_space(static_cast<unsigned char>(*p))) {
+        if (len + 1 >= sizeof(buf)) return -1;
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        buf[len++] = static_cast<char>(c);
+        ++p;
+    }
+    while (*p) {
+        if (!is_ascii_space(static_cast<unsigned char>(*p))) return -1;
+        ++p;
+    }
+    buf[len] = '\0';
+
+    const auto eq = [&](const char* lit) noexcept -> bool {
+        size_t i = 0;
+        while (i < len && lit[i] != '\0') {
+            if (buf[i] != lit[i]) return false;
+            ++i;
+        }
+        return i == len && lit[i] == '\0';
+    };
+
+    if (eq("0") || eq("off") || eq("false") || eq("no")) return 0;
+    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
+    if (eq("2") || eq("causal") || eq("leviathan") || eq("lev")) return 2;
+    return -1;
+}
+
+struct BatchBudgetWaterfillModes {
+    bool waterfill = false;
+    bool causal_leviathan = false;
+};
+
+constexpr BatchBudgetWaterfillModes resolve_batch_budget_waterfill_modes(
+    int env_mode, bool tier_waterfill, bool tier_causal_wf) noexcept {
+    if (env_mode >= 0) {
+        return {env_mode != 0, env_mode == 2};
+    }
+    return {tier_waterfill, tier_causal_wf};
+}
+
 /// Cap effective verification row budget at <= 64 for n_act <= 16 when STRATA_METAL_STEP_R256=1
 /// so <= 16-way concurrent decode stays inside Apple10 fast paths while preserving >= 4 rows/req.
 inline int metal_step_r256_effective_r_cap(bool step_r256_on, int n_act, int r_cap) noexcept {
@@ -242,7 +299,8 @@ public:
     /// In empirical mode, per-bucket EMA tracks verify_ms only and adds shared draft_ms (clamping
     /// transient draft_override_ms spikes to 1.5x fresh draft_ms() so cold draft spikes never
     /// distort bucket comparisons).
-    double total_ms(int R, double draft_override_ms = -1.0) const noexcept {
+    double total_ms(int R, double draft_override_ms = -1.0,
+                    bool clamp_draft_spike = false) const noexcept {
         if (empirical_mode_) {
             if (!has_observations_) return prior_curve_(R);
             const double ema_d = draft_ms();
@@ -253,9 +311,13 @@ public:
             return predict_empirical_verify_ms_(R) + d;
         }
         if (!has_observations_) return predict_ms(R);
-        const double d = (std::isfinite(draft_override_ms) && draft_override_ms >= 0.0)
-                             ? draft_override_ms
-                             : draft_ms();
+        const double ema_d = draft_ms();
+        double d = ema_d;
+        if (std::isfinite(draft_override_ms) && draft_override_ms >= 0.0) {
+            d = (clamp_draft_spike && ema_d > 0.0)
+                    ? std::min(draft_override_ms, 1.5 * ema_d)
+                    : draft_override_ms;
+        }
         return predict_ms(R) + d;
     }
 
@@ -857,7 +919,8 @@ public:
                         double draft_ms_override = -1.0,
                         bool snap_shapes = false,
                         bool waterfill_buckets = false,
-                        bool probe_force_max = false) const noexcept {
+                        bool probe_force_max = false,
+                        bool clamp_draft_spike = false) const noexcept {
         BudgetPlan plan{};
         if (!lanes || n_lanes <= 0) return plan;
 
@@ -868,7 +931,7 @@ public:
         }
 
         const auto safe_total_ms = [&](int rows) noexcept -> double {
-            const double ms = cost_model.total_ms(rows, draft_ms_override);
+            const double ms = cost_model.total_ms(rows, draft_ms_override, clamp_draft_spike);
             return (std::isfinite(ms) && ms > 1e-9) ? ms : 1e-9;
         };
 
