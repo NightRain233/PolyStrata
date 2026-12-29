@@ -5,6 +5,7 @@
 #include "dense_tc.hpp"
 #include "dense_q8_requant.hpp"
 #include "poly_env.hpp"
+#include "prefill_i8_ws_tma_sm120.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -30,6 +31,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace strata::poly {
 namespace {
@@ -337,6 +339,7 @@ DenseTc::DenseTc(bool keep_scratch) noexcept {
 }
 
 DenseTc::~DenseTc() {
+    clear_prefill_grp_weights();
     kept_ = false;
     kept_q8_act_bytes_ = 0;
     release();
@@ -510,6 +513,18 @@ bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
     return ok;
 }
 
+bool DenseTc::ensure_q8_act_grp(size_t bytes, void* stream) noexcept {
+    void* const prev = q8_act_grp_;
+    const bool ok = ensure_scratch_buf(q8_act_grp_, q8_act_grp_bytes_, bytes, /*kept=*/false, stream);
+    if (q8_act_grp_ != prev) {
+        q8_act_grp_epoch_ = 0;
+        q8_act_grp_gsize_ = 0;
+        q8_act_grp_rows_ = 0;
+        q8_act_grp_cols_ = 0;
+    }
+    return ok;
+}
+
 bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
     return ensure_scratch_buf(q8_wscale_, q8_wscale_bytes_, bytes, kept_, stream);
 }
@@ -629,6 +644,17 @@ void DenseTc::reserve(int max_rows) noexcept {
 }
 
 void DenseTc::release() noexcept {
+    q8_act_grp_epoch_ = 0;
+    q8_act_grp_gsize_ = 0;
+    q8_act_grp_rows_ = 0;
+    q8_act_grp_cols_ = 0;
+    // Temporary WS-TMA grouped activation scratch is ALWAYS released after prefill (0 B permanent Decode VRAM),
+    // even when reserve() kept the baseline activation/BF16 buffers (kept_ == true).
+    if (q8_act_grp_) {
+        cudaFree(q8_act_grp_);
+        q8_act_grp_ = nullptr;
+        q8_act_grp_bytes_ = 0;
+    }
     // Requantized weight tiles are ALWAYS temporary prefill scratch (0 bytes permanent Decode VRAM),
     // even when reserve() kept the small activation/BF16 buffers (kept_ == true).
     if (q8_req_w_) {
@@ -802,12 +828,145 @@ const uint16_t* DenseTc::find_pretransposed_scale(const void* w_planes) const no
     return it != pretransposed_scales_.end() ? it->second : nullptr;
 }
 
+void DenseTc::build_prefill_grp_cache(const PrefillGrpSpec* specs, size_t count, void* stream) {
+    if (!sm80_ || !enabled() || !prefill_q8::ws_tma_i8_enabled() || !specs || count == 0) return;
+    const int g = prefill_q8::q8_prefill_grp();
+    if (g != 1 && g != 128 && g != 256) return;
+
+    struct Pending {
+        PrefillGrpSpec spec;
+        int eff_g = 0;
+        size_t codes_off = 0;
+        size_t scales_off = 0;
+    };
+    std::vector<Pending> todo;
+    todo.reserve(count);
+    std::unordered_set<const void*> seen;
+    seen.reserve(count);
+    size_t total_bytes = 0;
+    const auto align16 = [](size_t v) noexcept { return (v + 15u) & ~size_t(15u); };
+
+    for (size_t i = 0; i < count; ++i) {
+        const PrefillGrpSpec& s = specs[i];
+        if (!s.w_planes || s.n_out < 32 || s.n_in < 128 || (s.n_in % 128) != 0) continue;
+        if ((reinterpret_cast<uintptr_t>(s.w_planes) & 15u) != 0u) continue;
+        if (prefill_grp_map_.find(s.w_planes) != prefill_grp_map_.end()) continue;
+        if (!seen.insert(s.w_planes).second) continue;
+        const int eff_g = (g == 1) ? 1 : ((g == 256 && (s.n_in % 256) == 0) ? 256 : 128);
+        const size_t c_bytes = static_cast<size_t>(s.n_out) * static_cast<size_t>(s.n_in);
+        const size_t sc_bytes = prefill_q8::weight_scales_bytes_ws_grp(s.n_out, s.n_in, eff_g);
+        if (c_bytes == 0 || sc_bytes == 0) continue;
+        total_bytes = align16(total_bytes);
+        const size_t c_off = total_bytes;
+        total_bytes = align16(total_bytes + c_bytes);
+        const size_t sc_off = total_bytes;
+        total_bytes += sc_bytes;
+        todo.push_back({s, eff_g, c_off, sc_off});
+    }
+    if (todo.empty() || total_bytes == 0) return;
+
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const size_t avail = effective_free_bytes(free_b, total_b);
+    constexpr size_t kReserveBytes = size_t(8) << 30;  // 8 GiB safety reserve
+    if (avail < total_bytes || (avail - total_bytes) < kReserveBytes) return;
+
+    void* slab = nullptr;
+    if (cudaMalloc(&slab, total_bytes) != cudaSuccess || !slab) {
+        (void) cudaGetLastError();
+        return;
+    }
+    uint8_t* base = static_cast<uint8_t*>(slab);
+    for (const Pending& p : todo) {
+        int8_t* dst_codes = reinterpret_cast<int8_t*>(base + p.codes_off);
+        void* dst_scales = static_cast<void*>(base + p.scales_off);
+        prefill_q8::repack_q8_planes_to_grp(p.spec.w_planes, p.spec.n_out, p.spec.n_in, p.eff_g,
+                                            dst_codes, dst_scales, stream);
+    }
+    if (cudaStreamSynchronize(cs(stream)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(slab);
+        return;
+    }
+    prefill_grp_slabs_.push_back(slab);
+    for (const Pending& p : todo) {
+        prefill_grp_map_[p.spec.w_planes] = {
+            reinterpret_cast<const int8_t*>(base + p.codes_off),
+            static_cast<const void*>(base + p.scales_off),
+            p.spec.n_out,
+            p.spec.n_in,
+            p.eff_g,
+        };
+    }
+    std::fprintf(stderr,
+                 "strata-poly: DenseTc: built %zu prefill-only INT8 (g=%d) weight replicas "
+                 "(%.1f MiB VRAM, decode q8_planes untouched)\n",
+                 todo.size(), g, static_cast<double>(total_bytes) / 1048576.0);
+}
+
+void DenseTc::clear_prefill_grp_weights() noexcept {
+    prefill_grp_map_.clear();
+    for (void* p : prefill_grp_slabs_) {
+        if (p) (void) cudaFree(p);
+    }
+    prefill_grp_slabs_.clear();
+}
+
+bool DenseTc::has_prefill_grp(const void* w_planes) const noexcept {
+    return w_planes != nullptr && prefill_grp_map_.find(w_planes) != prefill_grp_map_.end();
+}
+
 bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                                   int n_seg, int n_in, const float* x, int n, void* stream,
                                   const bool* seg_bf16) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
     if (!ws || !scales || !n_outs || !ys || !x || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
     if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
+
+    // Path A: SM90+/SM120 warp-specialized BK=128 TMA Dense INT8 (direct FP32 -> grouped/per-row act).
+    if (n >= 256 && (n_in % 128) == 0 && prefill_q8::ws_tma_i8_enabled() && !prefill_grp_map_.empty()) {
+        int g0 = 0;
+        int total_tiles_128 = 0;
+        bool all_hit = true;
+        prefill_q8::WsTmaSegment wsegs[prefill_q8::kMaxSegments];
+        for (int i = 0; i < n_seg; ++i) {
+            if (!ws[i] || !ys[i] || n_outs[i] < 32) {
+                all_hit = false;
+                break;
+            }
+            const auto it = prefill_grp_map_.find(ws[i]);
+            if (it == prefill_grp_map_.end() || it->second.n_out != n_outs[i] || it->second.n_in != n_in) {
+                all_hit = false;
+                break;
+            }
+            if (i == 0) g0 = it->second.gsize;
+            else if (it->second.gsize != g0) {
+                all_hit = false;
+                break;
+            }
+            total_tiles_128 += (n_outs[i] + 127) / 128;
+            const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
+            wsegs[i] = {it->second.codes, n_outs[i], it->second.scales, ys[i], n_outs[i], scales[i], nullptr, epi_ov};
+        }
+        if (all_hit && prefill_q8::ws_tma_i8_grid_eligible(n, total_tiles_128)) {
+            const size_t need_grp = prefill_q8::act_bytes_ws_grp(n, n_in, g0);
+            if (need_grp > 0 && ensure_q8_act_grp(need_grp, stream)) {
+                q8_act_grp_epoch_ = 0;
+                q8_act_grp_gsize_ = 0;
+                q8_act_grp_rows_ = 0;
+                q8_act_grp_cols_ = 0;
+                prefill_q8::quantize_f32_ws_grp(x, n, n_in, n_in, g0, q8_act_grp_, stream);
+                if (prefill_q8::ws_tma_i8_gemm_segmented(wsegs, n_seg, n_in, q8_act_grp_, n, g0,
+                                                         prefill_q8::Epilogue::Store, stream)) {
+                    ++q8_act_epoch_;
+                    return true;
+                }
+            }
+        }
+    }
 
     const uint16_t* pre_sc[prefill_q8::kMaxSegments] = {};
     size_t off[prefill_q8::kMaxSegments] = {};
@@ -850,6 +1009,55 @@ bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* s
     if (!ws || !scales || !n_outs || !ys || !q8_act_ || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
     if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
     if (q8_act_bytes_ < prefill_q8::act_bytes(n, n_in)) return false;
+
+    // Path B: SM90+/SM120 warp-specialized BK=128 TMA Dense INT8 (epoch-cached block-32 -> grouped/per-row repack).
+    if (n >= 256 && (n_in % 128) == 0 && prefill_q8::ws_tma_i8_enabled() && !prefill_grp_map_.empty()) {
+        int sum_n_out = 0;
+        int total_tiles_128 = 0;
+        int g0 = 0;
+        bool all_hit = true;
+        prefill_q8::WsTmaSegment wsegs[prefill_q8::kMaxSegments];
+        for (int i = 0; i < n_seg; ++i) {
+            if (!ws[i] || !ys[i] || n_outs[i] < 32 || (reinterpret_cast<uintptr_t>(ws[i]) & 15u) != 0u) {
+                all_hit = false;
+                break;
+            }
+            sum_n_out += n_outs[i];
+            total_tiles_128 += (n_outs[i] + 127) / 128;
+            const auto it = prefill_grp_map_.find(ws[i]);
+            if (it == prefill_grp_map_.end() || it->second.n_out != n_outs[i] || it->second.n_in != n_in) {
+                all_hit = false;
+                break;
+            }
+            if (i == 0) g0 = it->second.gsize;
+            else if (it->second.gsize != g0) {
+                all_hit = false;
+                break;
+            }
+            const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
+            wsegs[i] = {it->second.codes, n_outs[i], it->second.scales, ys[i], n_outs[i], scales[i], nullptr, epi_ov};
+        }
+        if (all_hit && sum_n_out >= 512 && prefill_q8::ws_tma_i8_grid_eligible(n, total_tiles_128)) {
+            bool act_ready = (q8_act_grp_ != nullptr && q8_act_grp_epoch_ != 0 &&
+                              q8_act_grp_epoch_ == q8_act_epoch_ &&
+                              q8_act_grp_gsize_ == g0 && q8_act_grp_rows_ == n && q8_act_grp_cols_ == n_in);
+            if (!act_ready) {
+                const size_t need_grp = prefill_q8::act_bytes_ws_grp(n, n_in, g0);
+                if (need_grp > 0 && ensure_q8_act_grp(need_grp, stream)) {
+                    prefill_q8::repack_act_b32_to_grp(q8_act_, n, n_in, g0, q8_act_grp_, stream);
+                    q8_act_grp_epoch_ = q8_act_epoch_;
+                    q8_act_grp_gsize_ = g0;
+                    q8_act_grp_rows_ = n;
+                    q8_act_grp_cols_ = n_in;
+                    act_ready = true;
+                }
+            }
+            if (act_ready && prefill_q8::ws_tma_i8_gemm_segmented(wsegs, n_seg, n_in, q8_act_grp_, n, g0,
+                                                                  prefill_q8::Epilogue::Store, stream)) {
+                return true;
+            }
+        }
+    }
 
     const uint16_t* pre_sc[prefill_q8::kMaxSegments] = {};
     size_t off[prefill_q8::kMaxSegments] = {};
@@ -905,6 +1113,37 @@ bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_i
     const prefill_q8::Epilogue epi = out_bf16 ? prefill_q8::Epilogue::StoreBF16 : prefill_q8::Epilogue::Store;
     if (ggml_type == kTypeQ8Planes_Id) {
         if (n_out < 32 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0u) return false;
+        // Path B (single matrix): SM90+/SM120 WS-TMA Dense INT8 (keeps narrow n_out < 512 e.g. hc_down on block-32).
+        const int tiles_128 = (n_out + 127) / 128;
+        if (n >= 256 && (n_in % 128) == 0 && n_out >= 512 &&
+            prefill_q8::ws_tma_i8_grid_eligible(n, tiles_128) &&
+            prefill_q8::ws_tma_i8_enabled() && !prefill_grp_map_.empty()) {
+            const auto it = prefill_grp_map_.find(w);
+            if (it != prefill_grp_map_.end() && it->second.n_out == n_out && it->second.n_in == n_in) {
+                const int g0 = it->second.gsize;
+                bool act_ready = (q8_act_grp_ != nullptr && q8_act_grp_epoch_ != 0 &&
+                                  q8_act_grp_epoch_ == q8_act_epoch_ &&
+                                  q8_act_grp_gsize_ == g0 && q8_act_grp_rows_ == n && q8_act_grp_cols_ == n_in);
+                if (!act_ready) {
+                    const size_t need_grp = prefill_q8::act_bytes_ws_grp(n, n_in, g0);
+                    if (need_grp > 0 && ensure_q8_act_grp(need_grp, stream)) {
+                        prefill_q8::repack_act_b32_to_grp(q8_act_, n, n_in, g0, q8_act_grp_, stream);
+                        q8_act_grp_epoch_ = q8_act_epoch_;
+                        q8_act_grp_gsize_ = g0;
+                        q8_act_grp_rows_ = n;
+                        q8_act_grp_cols_ = n_in;
+                        act_ready = true;
+                    }
+                }
+                if (act_ready) {
+                    const prefill_q8::WsTmaSegment seg{
+                        it->second.codes, n_out, it->second.scales, y, n_out, scale, row_gate, -1};
+                    if (prefill_q8::ws_tma_i8_gemm_segmented(&seg, 1, n_in, q8_act_grp_, n, g0, epi, stream)) {
+                        return true;
+                    }
+                }
+            }
+        }
         const uint16_t* sc_t = find_pretransposed_scale(w);
         if (!sc_t) {
             const size_t need_sc = (prefill_q8::scale_plane_bytes(n_out, n_in) + 15u) & ~size_t(15u);

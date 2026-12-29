@@ -56,11 +56,16 @@ size_t scale_plane_bytes(int64_t rows, int64_t cols) noexcept;
 /// Group-aware bytes of transposed fp16 weight block scales [cols / gsize][scale_plane_ld(rows)].
 size_t scale_plane_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept;
 
-/// Effective block-group size for q8_requant prefill GEMM: 32 (default), 128, or 256.
-/// Reads STRATA_POLY_Q8_PREFILL_GRP (0/32 -> 32, 128 -> 128, 256 -> 256; unset -> active tier default).
+/// Effective block-group size for q8 prefill GEMM: 32 (default), 1 (Per-Row), 128, or 256.
+/// Reads STRATA_POLY_Q8_PREFILL_GRP (0/32 -> 32, 1/row/per_row/per-row -> 1, 128 -> 128, 256 -> 256;
+/// unset -> active tier default).
 int q8_prefill_grp() noexcept;
 
-/// Test override for STRATA_POLY_Q8_PREFILL_GRP: -1 = read env/tier, 0/32 = force 32, 128 = force 128, 256 = force 256.
+/// True when STRATA_POLY_Q8_PREFILL_GRP (or test override) explicitly selects a grouped/per-row WS-TMA mode (1/128/256).
+bool q8_prefill_grp_explicit_ws() noexcept;
+
+/// Test override for STRATA_POLY_Q8_PREFILL_GRP: -1 = read env/tier, 0/32 = force 32, 1 = force Per-Row,
+/// 128 = force 128, 256 = force 256.
 void q8_prefill_grp_override(int gsize) noexcept;
 
 /// True when the active GPU is CUDA SM80+ and supports block-grouped G128/G256 q8_planes prefill GEMM.

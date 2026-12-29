@@ -294,6 +294,13 @@ struct CudaTierDefaults {
     bool cuda_shexp_side_overlap = false;   // High-priority side_st_ moe_shared // moe_card overlap (flags_hi bit 12 / logical bit 76)
     bool cuda_gdn_mid_chain = false;        // Persistent 1-kernel GDN mid-chain (flags_hi bit 13 / logical bit 77)
 
+    // Graduated sm120-96g-linux Blackwell Solo Prefill Rocket Bucket A boolean fields (flags_hi bits 14..18 / logical bits 78..82)
+    bool prefill_q8_fuse = false;           // STRATA_POLY_CUDA_PREFILL_FUSE_Q8P (flags_hi bit 14 / logical bit 78)
+    bool prefill_bf16_act = false;          // STRATA_POLY_CUDA_PREFILL_BF16_ACT (flags_hi bit 15 / logical bit 79)
+    bool nvfp4_scatter_strip = false;       // STRATA_POLY_NVFP4_SCATTER_STRIP (flags_hi bit 16 / logical bit 80)
+    bool nvfp4_x2_sm120 = false;            // SM120 128x128 planar x2 MoE prefill (flags_hi bit 17 / logical bit 81)
+    bool q8_ws_tma_bk128 = false;           // SM120 WS-TMA BK=128 Dense INT8 prefill (flags_hi bit 18 / logical bit 82)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -303,7 +310,8 @@ struct CudaTierDefaults {
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
     int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
-    int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 128, 256)
+    int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux when batch==0 and free VRAM headroom allows
+    int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 1=row, 128, 256)
     int mtp_draft_tier0_rows = 0;           // 0 = off; 40960 on sm120-8g-wddm-32g (2-tier curated MTP draft vocab)
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
 };
@@ -316,11 +324,22 @@ inline constexpr double resolve_cuda_default_dcut_min_slope(const CudaTierDefaul
 }
 
 /// Pure policy resolver for CUDA prompt_batch auto-promotion.
+/// `post_weight_free_bytes` is the post-weight, post-reserve free VRAM headroom (after NVML/UMA clamping).
 inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prompt_batch_explicit,
                                                      bool dump, int max_context, int auto_pb,
-                                                     bool autotune_on) noexcept {
+                                                     bool autotune_on,
+                                                     int batch = 0, int auto_solo_pb = 0,
+                                                     uint64_t post_weight_free_bytes = 0) noexcept {
     if (dump || prompt_batch_explicit || prompt_batch != 1024 || !autotune_on) {
         return prompt_batch;
+    }
+    if (batch == 0 && auto_solo_pb > auto_pb) {
+        if (auto_solo_pb >= 16384 && max_context >= 16384 && post_weight_free_bytes >= (uint64_t(30) << 30)) {
+            return 16384;
+        }
+        if (auto_solo_pb >= 8192 && max_context >= 8192 && post_weight_free_bytes >= (uint64_t(18) << 30)) {
+            return 8192;
+        }
     }
     if (auto_pb > prompt_batch && max_context >= auto_pb) {
         return auto_pb;
@@ -520,6 +539,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.q8_tma_bk64 = true;
         d.align_cache_every = true;
         d.default_prompt_batch = 4096;
+        d.default_solo_prompt_batch = 16384;
         d.nvfp4_swiglu_fuse = true;
         d.nvfp4_down_scatter = true;
         d.nvfp4_gpu_group = true;
@@ -529,6 +549,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_window_full_graph = true;
         d.cuda_shexp_side_overlap = true;
         d.cuda_gdn_mid_chain = true;
+        d.prefill_q8_fuse = true;
+        d.prefill_bf16_act = true;
+        d.nvfp4_scatter_strip = true;
+        d.nvfp4_x2_sm120 = true;
+        d.q8_ws_tma_bk128 = true;
+        d.q8_prefill_grp = 1;
         return d;
     }
 
@@ -645,6 +671,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.gr_norm_q8_fused = true;
         d.align_cache_every = true;
         d.default_prompt_batch = 4096;
+        d.default_solo_prompt_batch = 16384;
         return d;
     }
 
@@ -911,6 +938,9 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     static constexpr const char* kQ8TcEnv = "STRATA_POLY_Q8_TC";
     static constexpr const char* kDenseTcEnv = "STRATA_POLY_DENSE_TC";
     static constexpr const char* kQ8PrefillGrpEnv = "STRATA_POLY_Q8_PREFILL_GRP";
+    static constexpr const char* kQ8TmaBk64Env = "STRATA_POLY_Q8_TMA_BK64";
+    static constexpr const char* kPrefillFuseQ8pEnv = "STRATA_POLY_CUDA_PREFILL_FUSE_Q8P";
+    static constexpr const char* kPrefillBf16ActEnv = "STRATA_POLY_CUDA_PREFILL_BF16_ACT";
 
     enum class EnvParserKind : uint8_t {
         kNonZeroFirst,  // v[0] != '0'
@@ -1042,24 +1072,45 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
         }
         append(spec.label);
     }
-    if (d.q8_prefill_grp == 128 || d.q8_prefill_grp == 256) {
+    if (d.prefill_bf16_act) {
+        const char* fuse_v = env_lookup(kPrefillFuseQ8pEnv);
+        const bool fuse_ok = (fuse_v && *fuse_v) ? (parse_optional_bool_str(fuse_v) == 1) : d.prefill_q8_fuse;
+        const char* bf16_v = env_lookup(kPrefillBf16ActEnv);
+        const bool bf16_ok = !(bf16_v && *bf16_v) || (parse_optional_bool_str(bf16_v) == 1);
+        if (fuse_ok && bf16_ok) append("prefill_bf16_act");
+    }
+    if (d.q8_prefill_grp == 1 || d.q8_prefill_grp == 128 || d.q8_prefill_grp == 256) {
         const char* dq_env = env_lookup(kDenseQ8RequantEnv);
         const char* q8_tc_env = env_lookup(kQ8TcEnv);
         const char* dense_tc_env = env_lookup(kDenseTcEnv);
-        const bool dq_active = d.dense_q8_requant &&
-                               (!(dq_env && *dq_env) || (dq_env[0] == '1' && dq_env[1] == '\0')) &&
-                               !(q8_tc_env && q8_tc_env[0] == '0') &&
-                               !(dense_tc_env && dense_tc_env[0] == '0');
-        if (dq_active) {
+        const char* tma_env = env_lookup(kQ8TmaBk64Env);
+        const bool tc_ok = !(q8_tc_env && q8_tc_env[0] == '0') && !(dense_tc_env && dense_tc_env[0] == '0');
+        const bool dq_active =
+            d.dense_q8_requant && (!(dq_env && *dq_env) || (dq_env[0] == '1' && dq_env[1] == '\0')) && tc_ok;
+        const bool ws_active =
+            d.q8_ws_tma_bk128 && d.q8_tma_bk64 &&
+            (!(tma_env && *tma_env) || (parse_optional_bool_str(tma_env) == 1)) && tc_ok;
+        if (dq_active || ws_active) {
             const char* v = env_lookup(kQ8PrefillGrpEnv);
             int eff = d.q8_prefill_grp;
             if (v && *v) {
-                if (std::strcmp(v, "128") == 0) eff = 128;
+                auto eq_ci = [&](const char* lit) noexcept {
+                    for (size_t i = 0;; ++i) {
+                        unsigned char a = static_cast<unsigned char>(v[i]);
+                        unsigned char b = static_cast<unsigned char>(lit[i]);
+                        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                        if (a != b) return false;
+                        if (b == 0) return true;
+                    }
+                };
+                if (eq_ci("1") || eq_ci("row") || eq_ci("per_row") || eq_ci("per-row")) eff = 1;
+                else if (std::strcmp(v, "128") == 0) eff = 128;
                 else if (std::strcmp(v, "256") == 0) eff = 256;
                 else eff = 32;
             }
-            if (eff == 128) append("q8_prefill_grp=128");
-            else if (eff == 256) append("q8_prefill_grp=256");
+            if (ws_active && eff == 1) append("q8_prefill_grp=row");
+            else if ((ws_active || dq_active) && eff == 128) append("q8_prefill_grp=128");
+            else if ((ws_active || dq_active) && eff == 256) append("q8_prefill_grp=256");
         }
     }
     return out;
@@ -1154,6 +1205,11 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_window_full_graph != base.cuda_window_full_graph) ++n;
     if (d.cuda_shexp_side_overlap != base.cuda_shexp_side_overlap) ++n;
     if (d.cuda_gdn_mid_chain != base.cuda_gdn_mid_chain) ++n;
+    if (d.prefill_q8_fuse != base.prefill_q8_fuse) ++n;
+    if (d.prefill_bf16_act != base.prefill_bf16_act) ++n;
+    if (d.nvfp4_scatter_strip != base.nvfp4_scatter_strip) ++n;
+    if (d.nvfp4_x2_sm120 != base.nvfp4_x2_sm120) ++n;
+    if (d.q8_ws_tma_bk128 != base.q8_ws_tma_bk128) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1162,6 +1218,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_pinned_park_mib != base.cuda_pinned_park_mib) ++n;
     if (d.win_pvm_stage != base.win_pvm_stage) ++n;
     if (d.default_prompt_batch != base.default_prompt_batch) ++n;
+    if (d.default_solo_prompt_batch != base.default_solo_prompt_batch) ++n;
     if (d.q8_prefill_grp != base.q8_prefill_grp) ++n;
     if (d.mtp_draft_tier0_rows != base.mtp_draft_tier0_rows) ++n;
     if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
@@ -1258,6 +1315,11 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_window_full_graph) f |= (uint64_t(1) << 11);
     if (d.cuda_shexp_side_overlap) f |= (uint64_t(1) << 12);
     if (d.cuda_gdn_mid_chain) f |= (uint64_t(1) << 13);
+    if (d.prefill_q8_fuse) f |= (uint64_t(1) << 14);
+    if (d.prefill_bf16_act) f |= (uint64_t(1) << 15);
+    if (d.nvfp4_scatter_strip) f |= (uint64_t(1) << 16);
+    if (d.nvfp4_x2_sm120) f |= (uint64_t(1) << 17);
+    if (d.q8_ws_tma_bk128) f |= (uint64_t(1) << 18);
     return f;
 }
 
@@ -1342,6 +1404,11 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_window_full_graph = (f & (uint64_t(1) << 11)) != 0;
     d.cuda_shexp_side_overlap = (f & (uint64_t(1) << 12)) != 0;
     d.cuda_gdn_mid_chain = (f & (uint64_t(1) << 13)) != 0;
+    d.prefill_q8_fuse = (f & (uint64_t(1) << 14)) != 0;
+    d.prefill_bf16_act = (f & (uint64_t(1) << 15)) != 0;
+    d.nvfp4_scatter_strip = (f & (uint64_t(1) << 16)) != 0;
+    d.nvfp4_x2_sm120 = (f & (uint64_t(1) << 17)) != 0;
+    d.q8_ws_tma_bk128 = (f & (uint64_t(1) << 18)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -1384,6 +1451,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> cuda_pinned_park_mib{0};
     std::atomic<int32_t> win_pvm_stage{0};
     std::atomic<int32_t> default_prompt_batch{0};
+    std::atomic<int32_t> default_solo_prompt_batch{0};
     std::atomic<int32_t> q8_prefill_grp{0};
     std::atomic<int32_t> mtp_draft_tier0_rows{0};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
@@ -1427,6 +1495,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.cuda_pinned_park_mib.store(static_cast<int32_t>(d.cuda_pinned_park_mib), std::memory_order_relaxed);
     st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
     st.default_prompt_batch.store(static_cast<int32_t>(d.default_prompt_batch), std::memory_order_relaxed);
+    st.default_solo_prompt_batch.store(static_cast<int32_t>(d.default_solo_prompt_batch), std::memory_order_relaxed);
     st.q8_prefill_grp.store(static_cast<int32_t>(d.q8_prefill_grp), std::memory_order_relaxed);
     st.mtp_draft_tier0_rows.store(static_cast<int32_t>(d.mtp_draft_tier0_rows), std::memory_order_relaxed);
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
@@ -1453,6 +1522,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t cppm = st.cuda_pinned_park_mib.load(std::memory_order_relaxed);
         const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
         const int32_t dpb = st.default_prompt_batch.load(std::memory_order_relaxed);
+        const int32_t dspb = st.default_solo_prompt_batch.load(std::memory_order_relaxed);
         const int32_t qpg = st.q8_prefill_grp.load(std::memory_order_relaxed);
         const int32_t mdtr = st.mtp_draft_tier0_rows.load(std::memory_order_relaxed);
         const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
@@ -1474,6 +1544,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.cuda_pinned_park_mib = static_cast<int>(cppm);
             d.win_pvm_stage = static_cast<int>(wps);
             d.default_prompt_batch = static_cast<int>(dpb);
+            d.default_solo_prompt_batch = static_cast<int>(dspb);
             d.q8_prefill_grp = static_cast<int>(qpg);
             d.mtp_draft_tier0_rows = static_cast<int>(mdtr);
             d.solo_dcut_min_slope = detail::u64_to_double(sdms);

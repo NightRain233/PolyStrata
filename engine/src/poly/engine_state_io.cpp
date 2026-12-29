@@ -1754,9 +1754,11 @@ int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap)
 }
 #endif
 
-int Engine::resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on) noexcept {
+int Engine::resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on,
+                                      int auto_solo_pb, uint64_t post_weight_free_bytes) noexcept {
     return cuda_detail::resolve_cuda_prompt_batch_value(
-        opt.prompt_batch, opt.prompt_batch_explicit, opt.dump, opt.max_context, auto_pb, autotune_on);
+        opt.prompt_batch, opt.prompt_batch_explicit, opt.dump, opt.max_context, auto_pb, autotune_on,
+        opt.batch, auto_solo_pb, post_weight_free_bytes);
 }
 
 bool Engine::has_reclaimable_mapped_cold_experts() const {

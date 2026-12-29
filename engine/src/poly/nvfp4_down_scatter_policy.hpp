@@ -74,17 +74,19 @@ constexpr bool parse_nvfp4_scatter_strip_env(const char* val) noexcept {
            detail::nvfp4_down_scatter_ieq(val, "yes");
 }
 
-/// Process-level opt-in check for STRATA_POLY_NVFP4_SCATTER_STRIP (L2 column-strip swizzle +
-/// vectorized v4.f32 global atomic reduction on Blackwell sm_12x flat scatter; default OFF).
+/// Process-level check for STRATA_POLY_NVFP4_SCATTER_STRIP (L2 column-strip swizzle +
+/// vectorized v4.f32 global atomic reduction on Blackwell sm_12x flat scatter; explicit env overrides CudaTierDefaults).
 /// Compiles to false on Metal, SYCL, and HIP builds.
 inline bool nvfp4_scatter_strip_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    static const bool env_on = []() noexcept {
-        const char* val = strata::poly::env::env_str("STRATA_POLY_NVFP4_SCATTER_STRIP");
-        return parse_nvfp4_scatter_strip_env(val);
+    static const int env = []() noexcept {
+        const char* val = strata::poly::env::env_nonempty_str("STRATA_POLY_NVFP4_SCATTER_STRIP");
+        if (!val) return -1;
+        return parse_nvfp4_scatter_strip_env(val) ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().nvfp4_scatter_strip;
 #else
     return false;
 #endif

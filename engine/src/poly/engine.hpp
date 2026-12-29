@@ -1238,8 +1238,9 @@ public:
     /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
     static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
 #endif
-    /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch, and STRATA_CUDA_AUTOTUNE.
-    static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on) noexcept;
+    /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch / solo ceiling, and STRATA_CUDA_AUTOTUNE.
+    static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on,
+                                         int auto_solo_pb = 0, uint64_t post_weight_free_bytes = 0) noexcept;
     static constexpr int kBatchBlockRing = 1024;            ///< per-seq ring rows when --batch > 0 combines with --kv-block-cache
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
