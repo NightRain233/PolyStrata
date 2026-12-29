@@ -825,6 +825,10 @@ private:
     void flush_cuda_ao_bf16();
     void flush_cuda_xn_bf16();
     void flush_cuda_bf16_all();
+    void prepare_cuda_solo_decode_for_capture();
+    void release_cuda_solo_decode_scratch() noexcept;
+    bool try_cuda_shexp_side_overlap(const Layer& L, int il, int n);
+    bool try_cuda_gdn_mid_chain_ro(const Block& B, const CacheSlot& S, int n);
     void reset_cuda_bf16_flags_only() noexcept {
         cuda_r_bf16_live_ = false;
         cuda_r_bf16_rows_ = 0;
@@ -1572,6 +1576,11 @@ private:
     int cuda_ao_bf16_rows_ = 0;
     bool cuda_xn_bf16_live_ = false;
     int cuda_xn_bf16_rows_ = 0;
+    void* cuda_sh_q8_ = nullptr;
+    size_t cuda_sh_q8_bytes_ = 0;
+    uint32_t* d_gdn_mid_flags_ = nullptr;
+    size_t d_gdn_mid_flags_bytes_ = 0;
+    bool cuda_gdn_mid_flags_ready_ = false;
     std::vector<void*> q8_pretransposed_scale_bufs_;
 #elif !defined(STRATA_GPU_SYCL)
     bool step_multi_seg_max_room_ok(int R) const noexcept;

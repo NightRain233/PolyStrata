@@ -7,6 +7,7 @@
 #include "cuda_agg_defer_save.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_moe_agg.hpp"
+#include "cuda_sm120_solo_decode_policy.hpp"
 #include "cuda_step_r64.hpp"
 #include "cuda_vmm_inplace_resize.hpp"
 #include "dense_tc_note_policy.hpp"
@@ -164,6 +165,9 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_vmm_inplace_resize == b.cuda_vmm_inplace_resize &&
            a.cuda_moe_nvfp4_fused_aux == b.cuda_moe_nvfp4_fused_aux &&
            a.solo_leviathan_dcut == b.solo_leviathan_dcut &&
+           a.cuda_window_full_graph == b.cuda_window_full_graph &&
+           a.cuda_shexp_side_overlap == b.cuda_shexp_side_overlap &&
+           a.cuda_gdn_mid_chain == b.cuda_gdn_mid_chain &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -731,7 +735,10 @@ void test_tier_whitelist_matrix() {
         CHECK(d.cuda_moe_nvfp4_fused_aux);
         CHECK(d.solo_leviathan_dcut);
         CHECK(d.solo_dcut_min_slope == 0.02);
-        CHECK(count_active_cuda_tier_features(d) == 41);
+        CHECK(d.cuda_window_full_graph);
+        CHECK(d.cuda_shexp_side_overlap);
+        CHECK(d.cuda_gdn_mid_chain);
+        CHECK(count_active_cuda_tier_features(d) == 44);
 
         // Early defaults on sm120-96g-linux: vmm_big_pool, mtp_bf16_to_q8, cuda_kv_cow,
         // gr_norm_q8_fused, align_cache_every, and default_prompt_batch (before load_moe/alloc).
@@ -751,6 +758,9 @@ void test_tier_whitelist_matrix() {
         CHECK(!de96.bco_cold_prefix_split);
         CHECK(!de96.cuda_moe_nvfp4_fused_aux);
         CHECK(!de96.solo_leviathan_dcut);
+        CHECK(!de96.cuda_window_full_graph);
+        CHECK(!de96.cuda_shexp_side_overlap);
+        CHECK(!de96.cuda_gdn_mid_chain);
         CHECK(de96.solo_dcut_min_slope == 0.0);
         CHECK(count_active_cuda_tier_features(de96) == 6);
         // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping the other 5 early fields.
@@ -1387,8 +1397,11 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_vmm_inplace_resize,
         &CudaTierDefaults::cuda_moe_nvfp4_fused_aux,
         &CudaTierDefaults::solo_leviathan_dcut,
+        &CudaTierDefaults::cuda_window_full_graph,
+        &CudaTierDefaults::cuda_shexp_side_overlap,
+        &CudaTierDefaults::cuda_gdn_mid_chain,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 70, "all 70 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 73, "all 73 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -1490,6 +1503,21 @@ void test_active_defaults_roundtrip() {
         CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_ldc) == (uint64_t(1) << 11));
         CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_ldc) == (uint64_t(1) << 6));
 
+        CudaTierDefaults d_wfg{};
+        d_wfg.cuda_window_full_graph = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_wfg) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_wfg) == (uint64_t(1) << 7));
+
+        CudaTierDefaults d_shs{};
+        d_shs.cuda_shexp_side_overlap = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_shs) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_shs) == (uint64_t(1) << 8));
+
+        CudaTierDefaults d_gmc{};
+        d_gmc.cuda_gdn_mid_chain = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_gmc) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_gmc) == (uint64_t(1) << 9));
+
         CudaTierDefaults d_all_hi{};
         d_all_hi.nvfp4_gpu_group = true;
         d_all_hi.cuda_moe_kquant_tc = true;
@@ -1498,11 +1526,15 @@ void test_active_defaults_roundtrip() {
         d_all_hi.cuda_vmm_inplace_resize = true;
         d_all_hi.cuda_moe_nvfp4_fused_aux = true;
         d_all_hi.solo_leviathan_dcut = true;
+        d_all_hi.cuda_window_full_graph = true;
+        d_all_hi.cuda_shexp_side_overlap = true;
+        d_all_hi.cuda_gdn_mid_chain = true;
         const uint64_t packed_all_lo = cuda_detail::detail::pack_cuda_tier_flags(d_all_hi);
         const uint64_t packed_all_hi = cuda_detail::detail::pack_cuda_tier_flags_hi(d_all_hi);
         CHECK(packed_all_lo == (uint64_t(1) << 11));
         CHECK(packed_all_hi == ((uint64_t(1) << 0) | (uint64_t(1) << 1) | (uint64_t(1) << 2) | (uint64_t(1) << 3) |
-                                (uint64_t(1) << 4) | (uint64_t(1) << 5) | (uint64_t(1) << 6)));
+                                (uint64_t(1) << 4) | (uint64_t(1) << 5) | (uint64_t(1) << 6) | (uint64_t(1) << 7) |
+                                (uint64_t(1) << 8) | (uint64_t(1) << 9)));
         CudaTierDefaults unpacked_all{};
         cuda_detail::detail::unpack_cuda_tier_flags(packed_all_lo, unpacked_all);
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_all_hi, unpacked_all);
@@ -2769,6 +2801,9 @@ void test_active_defaults_seqlock_stress() {
                     (snap.cuda_pinned_park != (snap.cuda_pinned_park_mib == 1024)) ||
                     (snap.solo_leviathan_dcut != (snap.solo_dcut_min_slope == 0.02)) ||
                     (snap.cuda_moe_nvfp4_fused_aux != snap.solo_leviathan_dcut) ||
+                    (snap.cuda_window_full_graph != snap.solo_leviathan_dcut) ||
+                    (snap.cuda_shexp_side_overlap != snap.solo_leviathan_dcut) ||
+                    (snap.cuda_gdn_mid_chain != snap.solo_leviathan_dcut) ||
                     (snap.bulk_pin_mirror && (snap.win_pvm_stage == 1 || snap.win_low_ram_policy))) {
                     torn_reads.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -3458,10 +3493,171 @@ void test_resolve_cuda_default_dcut_min_slope() {
     for (const auto& td : non96_tiers) {
         CHECK(!td.cuda_moe_nvfp4_fused_aux);
         CHECK(!td.solo_leviathan_dcut);
+        CHECK(!td.cuda_window_full_graph);
+        CHECK(!td.cuda_shexp_side_overlap);
+        CHECK(!td.cuda_gdn_mid_chain);
         CHECK(td.solo_dcut_min_slope == 0.0);
         CHECK(resolve_cuda_default_dcut_min_slope(td, true) == 0.16);
         CHECK(resolve_cuda_default_dcut_min_slope(td, false) == 0.16);
     }
+}
+
+void test_sm120_solo_decode_policy() {
+    // 1. Pure parser & resolver truth table (zero new env names; reuses existing registered switches).
+    CHECK(parse_cuda_window_full_graph_env(nullptr) == -1);
+    CHECK(parse_cuda_window_full_graph_env("") == -1);
+    CHECK(parse_cuda_window_full_graph_env("1") == -1);
+    CHECK(parse_cuda_window_full_graph_env("0") == 0);
+    CHECK(parse_cuda_window_full_graph_env("2") == 1);
+    CHECK(parse_cuda_window_full_graph_env("window") == 1);
+    CHECK(parse_cuda_window_full_graph_env("WINDOW") == 1);
+    CHECK(resolve_cuda_window_full_graph("window", true, false));
+    CHECK(!resolve_cuda_window_full_graph("window", false, true));
+    CHECK(!resolve_cuda_window_full_graph("0", true, true));
+    CHECK(resolve_cuda_window_full_graph("1", true, true));
+    CHECK(!resolve_cuda_window_full_graph("1", true, false));
+
+    CHECK(parse_cuda_shexp_side_overlap_env(nullptr) == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("") == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("1") == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("2") == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("0") == 0);
+    CHECK(parse_cuda_shexp_side_overlap_env("3") == 1);
+    CHECK(parse_cuda_shexp_side_overlap_env("overlap") == 1);
+    CHECK(parse_cuda_shexp_side_overlap_env("OVERLAP") == 1);
+    CHECK(resolve_cuda_shexp_side_overlap("3", true, false));
+    CHECK(!resolve_cuda_shexp_side_overlap("3", false, true));
+    CHECK(!resolve_cuda_shexp_side_overlap("0", true, true));
+    CHECK(resolve_cuda_shexp_side_overlap("1", true, true));
+    CHECK(!resolve_cuda_shexp_side_overlap("2", true, false));
+
+    // STRATA_POLY_SHEXP_FUSED="overlap" must NOT degrade shexp_fused_mode to 0 via atoi("overlap").
+    CHECK(parse_shexp_fused_mode_env(nullptr) == 1);
+    CHECK(parse_shexp_fused_mode_env("") == 1);
+    CHECK(parse_shexp_fused_mode_env("0") == 0);
+    CHECK(parse_shexp_fused_mode_env("1") == 1);
+    CHECK(parse_shexp_fused_mode_env("2") == 2);
+    CHECK(parse_shexp_fused_mode_env("3") == 3);
+    CHECK(parse_shexp_fused_mode_env("overlap") == 1);
+    CHECK(parse_shexp_fused_mode_env("OVERLAP") == 1);
+    CHECK(parse_shexp_fused_mode_env(" -2") == -2);
+    CHECK(parse_shexp_fused_mode_env("bogus") == 0);
+
+    CHECK(parse_cuda_gdn_mid_chain_env(nullptr) == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("") == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("0") == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("1") == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("no_midchain") == 0);
+    CHECK(parse_cuda_gdn_mid_chain_env("NO_MIDCHAIN") == 0);
+    CHECK(parse_cuda_gdn_mid_chain_env("2") == 1);
+    CHECK(parse_cuda_gdn_mid_chain_env("midchain") == 1);
+    CHECK(parse_cuda_gdn_mid_chain_env("MidChain") == 1);
+    CHECK(resolve_cuda_gdn_mid_chain("midchain", true, false));
+    CHECK(!resolve_cuda_gdn_mid_chain("midchain", false, true));
+    CHECK(!resolve_cuda_gdn_mid_chain("no_midchain", true, true));
+    CHECK(resolve_cuda_gdn_mid_chain("0", true, true));
+    CHECK(!resolve_cuda_gdn_mid_chain("1", true, false));
+
+    // 2. Non-target tier isolation (split=true, !all_cached, Win8G, SM89).
+    {
+        CudaTierContext ctx_split{};
+        ctx_split.all_cached = true;
+        ctx_split.split = true;
+        const CudaTierDefaults d_split = cuda_tier_defaults(make_linux96g_topo(), ctx_split, true);
+        CHECK(!d_split.cuda_window_full_graph && !d_split.cuda_shexp_side_overlap && !d_split.cuda_gdn_mid_chain);
+
+        CudaTierContext ctx_partial{};
+        ctx_partial.all_cached = false;
+        ctx_partial.split = false;
+        const CudaTierDefaults d_part = cuda_tier_defaults(make_linux96g_topo(), ctx_partial, true);
+        CHECK(!d_part.cuda_window_full_graph && !d_part.cuda_shexp_side_overlap && !d_part.cuda_gdn_mid_chain);
+    }
+
+#if TEST_CUDA_POLICY_ACTIVE
+    {
+        ScopedEnv e_fg("STRATA_POLY_FULL_GRAPH");
+        ScopedEnv e_sh("STRATA_POLY_SHEXP_FUSED");
+        ScopedEnv e_gdn("STRATA_POLY_CUDA_GDN_RO_WIDE");
+        test_set_env("STRATA_POLY_FULL_GRAPH", nullptr);
+        test_set_env("STRATA_POLY_SHEXP_FUSED", nullptr);
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", nullptr);
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        cuda_window_full_graph_override(-1);
+        cuda_shexp_side_overlap_override(-1);
+        cuda_gdn_mid_chain_override(-1);
+
+        // Baseline / SM89 active defaults: all 3 OFF by default.
+        set_cuda_autotune_override_for_test(1);
+        CudaTierContext ctx_res{};
+        ctx_res.all_cached = true;
+        ctx_res.free_vram_bytes = 20 * kGiB;
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true));
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        // Existing registered env opt-ins work on SM89 when autotune is ON, and roll back when autotune=0.
+        test_set_env("STRATA_POLY_FULL_GRAPH", "window");
+        test_set_env("STRATA_POLY_SHEXP_FUSED", "3");
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", "midchain");
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        CHECK(cuda_window_full_graph_enabled());
+        CHECK(cuda_shexp_side_overlap_enabled());
+        CHECK(cuda_gdn_mid_chain_enabled());
+
+        set_cuda_autotune_override_for_test(0);
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        // Verified sm120-96g-linux tier defaults: all 3 ON with unset env, OFF under STRATA_CUDA_AUTOTUNE=0.
+        test_set_env("STRATA_POLY_FULL_GRAPH", nullptr);
+        test_set_env("STRATA_POLY_SHEXP_FUSED", nullptr);
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", nullptr);
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_res, true));
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+        set_cuda_autotune_override_for_test(1);
+        CHECK(cuda_window_full_graph_enabled());
+        CHECK(cuda_shexp_side_overlap_enabled());
+        CHECK(cuda_gdn_mid_chain_enabled());
+
+        // Explicit rollback env values disable even on sm120-96g-linux.
+        test_set_env("STRATA_POLY_FULL_GRAPH", "0");
+        test_set_env("STRATA_POLY_SHEXP_FUSED", "0");
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", "no_midchain");
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        // C++ override(0)/(1)/(-1) precedence.
+        cuda_window_full_graph_override(1);
+        cuda_shexp_side_overlap_override(1);
+        cuda_gdn_mid_chain_override(1);
+        CHECK(cuda_window_full_graph_enabled());
+        CHECK(cuda_shexp_side_overlap_enabled());
+        CHECK(cuda_gdn_mid_chain_enabled());
+        cuda_window_full_graph_override(0);
+        cuda_shexp_side_overlap_override(0);
+        cuda_gdn_mid_chain_override(0);
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        cuda_window_full_graph_override(-1);
+        cuda_shexp_side_overlap_override(-1);
+        cuda_gdn_mid_chain_override(-1);
+        test_set_env("STRATA_POLY_FULL_GRAPH", nullptr);
+        test_set_env("STRATA_POLY_SHEXP_FUSED", nullptr);
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", nullptr);
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        set_cuda_autotune_override_for_test(-1);
+        reset_active_cuda_tier_defaults();
+    }
+#endif
 }
 
 }  // namespace
@@ -3479,6 +3675,7 @@ int main() {
     test_log_cuda_hw_topo_diagnostics();
     test_resolve_cuda_prompt_batch();
     test_resolve_cuda_default_dcut_min_slope();
+    test_sm120_solo_decode_policy();
     test_wide_mmvq_type_supported();
     test_cuda_uma_effective_free_bytes();
     test_overrides_and_probe_safety();

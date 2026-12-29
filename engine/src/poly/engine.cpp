@@ -2088,7 +2088,12 @@ Engine::~Engine() {
         cudaGraphExecDestroy((cudaGraphExec_t) g);
     }
     blas_destroy(blas_);
-    if (side_st_) cudaStreamDestroy(cs(side_st_));
+    if (side_st_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        prefill_q8::release_shexp_splitk(side_st_);
+#endif
+        cudaStreamDestroy(cs(side_st_));
+    }
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (save_st_) {
@@ -15019,10 +15024,22 @@ void Engine::load(const Options& o) {
     cudaStream_t st = nullptr;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
     st_ = st;
-#if defined(STRATA_POLY_HIP_F16_WMMA)
+#if defined(STRATA_POLY_HIP_F16_WMMA) || \
+    (!defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
     {
         cudaStream_t sst = nullptr;
+#if !defined(STRATA_POLY_HIP_F16_WMMA)
+        int lo_p = 0, hi_p = 0;
+        if (cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p) == cudaSuccess && hi_p < lo_p) {
+            ck(cudaStreamCreateWithPriority(&sst, cudaStreamNonBlocking, hi_p), "cudaStreamCreateWithPriority side");
+        } else {
+            (void) cudaGetLastError();
+            ck(cudaStreamCreateWithFlags(&sst, cudaStreamNonBlocking), "cudaStreamCreate side");
+        }
+#else
         ck(cudaStreamCreateWithFlags(&sst, cudaStreamNonBlocking), "cudaStreamCreate side");
+#endif
         side_st_ = sst;
         cudaEvent_t ef = nullptr, ed = nullptr;
         ck(cudaEventCreateWithFlags(&ef, cudaEventDisableTiming), "cudaEventCreate side_fork");
@@ -20623,6 +20640,7 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
 // when experts were computed on the CPU: their sum waits in h_cpu_ for moe_add().  `first` is run once, by the
 // thread that hands the cached experts to the card and ahead of them.
 bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+    flush_hip_sh_side();
 #if defined(STRATA_GPU_METAL)
     ffn_xh_ = nullptr;
     ffn_xh_layer_ = -1;
@@ -21066,7 +21084,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
 }
 
 // The CPU's experts of n tokens into the routed experts' sum.
-void Engine::moe_add(int n) { axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_); }
+void Engine::moe_add(int n) {
+    flush_hip_sh_side();
+    axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_);
+}
 
 bool Engine::can_defer_step(int il) const {
     if (opt_.defer_rank < 0 || all_cached() || il < lo_ || il >= hi_) return false;
@@ -21908,9 +21929,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     bool fused_done = false;
     if (L.mxfp8_slots && !(situ_beta_ > 0) && n >= 1 && n <= 16 && mxfp8_dec_x_ && mxfp8_dec_h_) {
-#if defined(STRATA_POLY_HIP_F16_WMMA)
         flush_hip_sh_side();
-#endif
         moe_mxfp8::quantize_act_f32(xn_, n, n_embd_, n_embd_, mxfp8_dec_x_, st_);
         moe_mxfp8::DecodeArgs gu{};
         gu.table = table;
@@ -22106,7 +22125,9 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (!fused_done)
 #endif
     {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
     flush_hip_sh_side();
+#endif
     ProfNExpertScope prof_moe_scope(n_expert_, n_used_, n);
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if defined(STRATA_GPU_METAL)
@@ -24180,6 +24201,10 @@ void Engine::side_fork() {
 void Engine::side_join() {
     ck(cudaEventRecord((cudaEvent_t) ev_side_done_, cs(side_st_)), "side_join_rec");
     ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_side_done_, 0), "side_join_wait");
+}
+
+void* Engine::record_fn(const std::function<void()>& work, bool run_if_not) {
+    return record(work, run_if_not);
 }
 
 void Engine::side_join_nothrow() noexcept {
@@ -29905,6 +29930,10 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                                    const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16,
                                    bool topk) {
 #if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return try_cuda_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16, topk);
+#else
     (void) tokens;
     (void) t;
     (void) picks;
@@ -29914,6 +29943,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     (void) tree16;
     (void) topk;
     return false;
+#endif
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
     if (!full_graph_enabled() || next_ || pass_ || block_pass_ || !opt_.graphs || !can_record(t) || opt_.dump ||

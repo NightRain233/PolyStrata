@@ -2,6 +2,7 @@
 #include "engine.hpp"
 #include "bf16_tc_decode.hpp"
 #include "cuda_hw_topo.hpp"
+#include "cuda_sm120_solo_decode_policy.hpp"
 #include "gr_norm_q8_policy.hpp"
 #include "poly_env.hpp"
 #include "runtime.hpp"
@@ -264,7 +265,11 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 #elif defined(STRATA_GPU_SYCL)
         st.reason = "unsupported_backend";
 #else
+#if defined(STRATA_POLY_HIP_F16_WMMA)
         const bool has_side = (side_st_ != nullptr);
+#else
+        const bool has_side = (side_st_ != nullptr) && cuda_shexp_side_overlap_enabled();
+#endif
         const bool defer_save = cuda_agg_defer_save_enabled();
         if (has_side) join_detail(st.detail, "side_stream");
         if (defer_save) join_detail(st.detail, "agg_defer_save");

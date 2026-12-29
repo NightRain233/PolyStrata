@@ -6,6 +6,7 @@
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
+#include "cuda_sm120_solo_decode_policy.hpp"
 #include "decision.hpp"
 
 #include "draft_head_q4.hpp"
@@ -1056,9 +1057,11 @@ Qwen4::~Qwen4() {
                          calls, (double) missed / (double) calls, qsa_sel_cap_ / 4, (double) bypassed / (double) calls);
     }
     if (bell_pending_) bell_unwind();
+    if (side_st_) cudaStreamSynchronize(cs(side_st_));
     if (st_) cudaStreamSynchronize(cs(st_));
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    release_cuda_solo_decode_scratch();
     if (d_step_indirect_meta_) {
         cudaFree(d_step_indirect_meta_);
         d_step_indirect_meta_ = nullptr;
@@ -4874,6 +4877,7 @@ void Qwen4::reset_call() {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     reset_cuda_bf16_flags_only();
+    cuda_gdn_mid_flags_ready_ = false;
 #endif
     if (hip_sh_side_pending_) side_join_nothrow();
     ple_prepared_rows_ = 0;
@@ -5857,46 +5861,6 @@ bool Qwen4::can_use_prefill_bf16_act(int il, int n) const noexcept {
            gr_up_scratch_latched_ == 1 &&
            dense_tc_ != nullptr &&
            n <= buf_rows_;
-}
-
-void Qwen4::flush_cuda_r_bf16() {
-    if (!cuda_r_bf16_live_) return;
-    const int n = cuda_r_bf16_rows_;
-    float* r_dst = cuda_r_bf16_r_ptr_ ? cuda_r_bf16_r_ptr_ : r_;
-    cuda_r_bf16_live_ = false;
-    cuda_r_bf16_rows_ = 0;
-    cuda_r_bf16_r_ptr_ = nullptr;
-    if (n > 0 && r_dst && gr_gate_) {
-        q4_bf16_to_f32(gr_gate_, r_dst, (size_t) n * (size_t) hc_dim_, st_);
-    }
-}
-
-void Qwen4::flush_cuda_ao_bf16() {
-    if (!cuda_ao_bf16_live_) return;
-    const int n = cuda_ao_bf16_rows_;
-    cuda_ao_bf16_live_ = false;
-    cuda_ao_bf16_rows_ = 0;
-    if (n > 0 && ao_) {
-        void* scratch = (gr_xn_ != nullptr && n <= buf_rows_) ? static_cast<void*>(gr_xn_) : nullptr;
-        q4_bf16_to_f32_inplace(ao_, scratch, (size_t) n * (size_t) n_embd_, st_);
-    }
-}
-
-void Qwen4::flush_cuda_xn_bf16() {
-    if (!cuda_xn_bf16_live_) return;
-    const int n = cuda_xn_bf16_rows_;
-    cuda_xn_bf16_live_ = false;
-    cuda_xn_bf16_rows_ = 0;
-    if (n > 0 && xn_) {
-        void* scratch = (gr_xn_ != nullptr && n <= buf_rows_) ? static_cast<void*>(gr_xn_) : nullptr;
-        q4_bf16_to_f32_inplace(xn_, scratch, (size_t) n * (size_t) n_embd_, st_);
-    }
-}
-
-void Qwen4::flush_cuda_bf16_all() {
-    flush_cuda_r_bf16();
-    flush_cuda_ao_bf16();
-    flush_cuda_xn_bf16();
 }
 
 bool Qwen4::cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept {
@@ -7088,7 +7052,9 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             };
             const bool ple_warmed = !ple_warmer_.active() && ple_warmer_.completed();
             const bool try_inline_ple = !ple_direct_ && ple_table_ != nullptr && n <= 32 &&
-                                        all_cached() && poly::cuda_low_cta_occ_enabled() && ple_warmed;
+                                        all_cached() &&
+                                        (poly::cuda_low_cta_occ_enabled() || poly::cuda_window_full_graph_enabled()) &&
+                                        ple_warmed;
             if (try_inline_ple && ple_inline_cooldown_ == 0) {
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int t = 0; t < n; ++t) dequant_tok(t);
@@ -8613,6 +8579,9 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         (n < 16 || (!rows_of_ && wide_ro_gdn)) && (!rows_of_ || n <= SeqStates::kMax)
 #endif
     ) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (try_cuda_gdn_mid_chain_ro(B, S, n)) return;
+#endif
         const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
         float* ys[2] = {qkv_gate_, beta_alpha_};
         if (!lin_mixed(ws, ys, 2, n, attn_xh_)) {
@@ -11982,6 +11951,7 @@ void Qwen4::on_before_capture() {
     if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
     prefill_q8::warm_shexp_splitk(st_);
     if (poly::cuda_qsa_topk_split_enabled() && n_qsa_slots_ > 0) (void) q4_qsa_topk_split_prepare(st_);
+    prepare_cuda_solo_decode_for_capture();
 #endif
 #endif
     for (auto& p : basinkvs_) {
@@ -11992,6 +11962,10 @@ void Qwen4::on_before_capture() {
 }
 
 void Qwen4::on_end_capture() {
+    if (hip_sh_side_pending_) side_join_nothrow();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    cuda_gdn_mid_flags_ready_ = false;
+#endif
     for (auto& p : basinkvs_) if (p) p->join_bg_in_capture(st_);
 }
 
@@ -20685,6 +20659,9 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 
 void Qwen4::on_eval_abort() {
     invalidate_qsa_gather_epoch();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    cuda_gdn_mid_flags_ready_ = false;
+#endif
     if (hip_sh_side_pending_) side_join_nothrow();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
     prefetched_il_ = -1;
@@ -24314,6 +24291,9 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         (!recording_ && fused_layer == il && fused_rows == n && fused_xn == xn_);
 #endif
     const bool q_down = mat_uses_q8_1(L.sh_down, n) && (n_ff_shexp_ % 32 == 0);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (try_cuda_shexp_side_overlap(L, il, n)) return;
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     // HIP Wave32 fused SharedExpert Gate+Up+SwiGLU+clamp->Q8_1 + optional side_st_ overlap with routed MoE:
     // eliminates g_/u_ DRAM traffic and q4_swiglu_clamp_q8_1 launch; when overlapping on side_st_, stages Q8_1
@@ -24381,9 +24361,8 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     // Wave 2 Invention #2: Fused Gate+Up q8_planes INT8 TC + SwiGLU + clamp + Q8_1 single launch
     // (eliminates 40x/round g_/u_ HBM round-trips and q4_swiglu_clamp_q8_1 launches).
     static const int shexp_fused_mode = [] {
-        const char* v = std::getenv("STRATA_POLY_SHEXP_FUSED");
-        if (v && *v) return std::atoi(v);
-        return 1;  // 0=off, 1=default (ncols 4..16, or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1), 2=all ncols from 1
+        // 0=off, 1=default (ncols 4..16, or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1; "overlap" -> 1), 2=all ncols from 1
+        return poly::parse_shexp_fused_mode_env(strata::poly::env::env_str("STRATA_POLY_SHEXP_FUSED"));
     }();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     const int rmax_sh = poly::cuda_step_rmax_limit();
