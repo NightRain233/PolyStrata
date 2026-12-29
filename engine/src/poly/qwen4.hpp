@@ -122,6 +122,7 @@ protected:
     void load_drafter() override;
 #if !defined(STRATA_GPU_METAL)
     void curated_head(float* logits, int rows, bool fast_tc = false);
+    void curated_head_slice(int row_off, int row_count, float* logits);
 #endif
     void load_block_drafter() override;
     bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
@@ -1105,6 +1106,8 @@ private:
 #endif
     std::string draft_vocab_file_;   ///< opt-in curated draft vocabulary path (--draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE)
     std::vector<int32_t> draft_vocab_ids_;   ///< validated int32 token IDs from draft_vocab_file_ (empty = off)
+    int mtp_dvocab_base_prefix_ = 0; ///< length of initial strictly-ascending base prefix in draft_vocab_ids_
+    int mtp_tier0_active_rows_ = 0;  ///< active Tier-0 row slice scored by draft_step() awaiting pick_guess()
     bool draft_head_q4_ = false;     ///< opt-in 4-bit (Q4_0) draft LM head (--draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1)
     int32_t* mtp_dvocab_ = nullptr;  ///< device token-id remap table for curated MTP draft vocab
     void* mtp_head_q4_ = nullptr;    ///< planar Q4_0 copy of MTP draft head

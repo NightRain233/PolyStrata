@@ -291,6 +291,7 @@ struct CudaTierDefaults {
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
     int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
     int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 128, 256)
+    int mtp_draft_tier0_rows = 0;           // 0 = off; 40960 on sm120-8g-wddm-32g (2-tier curated MTP draft vocab)
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
 };
 
@@ -461,6 +462,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_agg_async_overlap = true;
             d.cuda_vmm_inplace_resize = true;
             d.bco_cold_prefix_split = true;
+            d.mtp_draft_tier0_rows = 40960;
         }
         return d;
     }
@@ -1129,6 +1131,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.win_pvm_stage != base.win_pvm_stage) ++n;
     if (d.default_prompt_batch != base.default_prompt_batch) ++n;
     if (d.q8_prefill_grp != base.q8_prefill_grp) ++n;
+    if (d.mtp_draft_tier0_rows != base.mtp_draft_tier0_rows) ++n;
     if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
     return n;
 }
@@ -1336,6 +1339,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> win_pvm_stage{0};
     std::atomic<int32_t> default_prompt_batch{0};
     std::atomic<int32_t> q8_prefill_grp{0};
+    std::atomic<int32_t> mtp_draft_tier0_rows{0};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
 };
 
@@ -1378,6 +1382,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
     st.default_prompt_batch.store(static_cast<int32_t>(d.default_prompt_batch), std::memory_order_relaxed);
     st.q8_prefill_grp.store(static_cast<int32_t>(d.q8_prefill_grp), std::memory_order_relaxed);
+    st.mtp_draft_tier0_rows.store(static_cast<int32_t>(d.mtp_draft_tier0_rows), std::memory_order_relaxed);
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
@@ -1403,6 +1408,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
         const int32_t dpb = st.default_prompt_batch.load(std::memory_order_relaxed);
         const int32_t qpg = st.q8_prefill_grp.load(std::memory_order_relaxed);
+        const int32_t mdtr = st.mtp_draft_tier0_rows.load(std::memory_order_relaxed);
         const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
@@ -1423,6 +1429,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.win_pvm_stage = static_cast<int>(wps);
             d.default_prompt_batch = static_cast<int>(dpb);
             d.q8_prefill_grp = static_cast<int>(qpg);
+            d.mtp_draft_tier0_rows = static_cast<int>(mdtr);
             d.solo_dcut_min_slope = detail::u64_to_double(sdms);
             return d;
         }

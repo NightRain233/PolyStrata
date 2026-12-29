@@ -180,6 +180,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_mtp_bf16_q8_test src/poly/mtp_bf16_q8_test.cpp)
   target_include_directories(poly_mtp_bf16_q8_test PRIVATE include src/poly)
   add_test(NAME poly_mtp_bf16_q8_test COMMAND poly_mtp_bf16_q8_test)
+  add_executable(poly_mtp_draft_tier0_test src/poly/mtp_draft_tier0_test.cpp)
+  target_include_directories(poly_mtp_draft_tier0_test PRIVATE src/poly)
+  add_test(NAME poly_mtp_draft_tier0_test COMMAND poly_mtp_draft_tier0_test)
   add_executable(poly_metal_balanced_budget_test src/poly/metal_balanced_budget_test.cpp)
   target_include_directories(poly_metal_balanced_budget_test PRIVATE src/poly)
   add_test(NAME poly_metal_balanced_budget_test COMMAND poly_metal_balanced_budget_test)
@@ -806,7 +809,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_vmm.cpp
       src/poly/engine_moe_prefill.cpp)
   set(STRATA_POLY_QWEN4_SPLIT_SRCS
-      src/poly/qwen4_state_io.cpp)
+      src/poly/qwen4_state_io.cpp
+      src/poly/qwen4_draft_head.cpp)
   if(MSVC)
     set_source_files_properties(src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} PROPERTIES COMPILE_OPTIONS "/bigobj")
   endif()
