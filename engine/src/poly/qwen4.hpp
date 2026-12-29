@@ -263,6 +263,11 @@ protected:
                !(dmtp_slice_rows_ > 0 && (dmtp_slice_rows_ % 8) != 0) &&
                !(df2_slice_rows_ > 0 && (df2_slice_rows_ % 8) != 0);
     }
+    bool head_slices_aligned_16() const override {
+        return !(mtp_head_rows_ > 0 && !mtp_dvocab_ && (mtp_head_rows_ % 16) != 0) &&
+               !(dmtp_slice_rows_ > 0 && (dmtp_slice_rows_ % 16) != 0) &&
+               !(df2_slice_rows_ > 0 && (df2_slice_rows_ % 16) != 0);
+    }
 #endif
     size_t shrink_arch_host_ram(size_t target_bytes) override;
     void on_foreground_decode(bool active) noexcept override {

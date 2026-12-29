@@ -2804,35 +2804,43 @@ struct DFlash2Drafter::Impl {
     bool graph_ring_cow = false;
     bool graph_causal_trim_blk = false;
     int graph_cow_pack2_chunks = 0;
-    bool graphs_head_planar_q6k = false;
+    poly::PlanarPackFormat graphs_head_planar_fmt = poly::PlanarPackFormat::None;
     bool graphs_head_tile_q6k_n8 = false;
     int64_t graphs_head_pad_rows = 0;
     bool graphs_planar_q6k_tm32_ft1 = false;
 
-    bool head_is_planar_q6k_live() const noexcept {
-        if (head_type != 14u || !poly::metal_planar_pack_registry_active()) return false;
+    poly::PlanarPackFormat head_planar_fmt_live() const noexcept {
+        if (head_type != 14u || !poly::metal_planar_pack_registry_active()) return poly::PlanarPackFormat::None;
         const void* check_w = (head_indexed || head_tile_q6k_n8) ? orig_head_w : head_w;
-        return check_w && poly::metal_planar_pack_query(check_w) == poly::PlanarPackFormat::Q6_K_N8;
+        if (!check_w) return poly::PlanarPackFormat::None;
+        const auto fmt = poly::metal_planar_pack_query(check_w);
+        return (fmt == poly::PlanarPackFormat::Q6_K_N8 || fmt == poly::PlanarPackFormat::Q6_K_N16)
+                   ? fmt
+                   : poly::PlanarPackFormat::None;
+    }
+
+    bool head_is_planar_q6k_live() const noexcept {
+        return head_planar_fmt_live() != poly::PlanarPackFormat::None;
     }
 
     void record_graphs_head_state() noexcept {
-        graphs_head_planar_q6k = head_is_planar_q6k_live();
+        graphs_head_planar_fmt = head_planar_fmt_live();
         graphs_head_tile_q6k_n8 = head_tile_q6k_n8;
         graphs_head_pad_rows = head_pad_rows;
         graphs_planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
     }
 
     void invalidate_graphs_if_head_changed() {
-        const bool live_planar = head_is_planar_q6k_live();
+        const auto live_planar = head_planar_fmt_live();
         const bool cur_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
-        if (graphs_head_planar_q6k != live_planar ||
+        if (graphs_head_planar_fmt != live_planar ||
             graphs_head_tile_q6k_n8 != head_tile_q6k_n8 ||
             graphs_head_pad_rows != head_pad_rows ||
             graphs_planar_q6k_tm32_ft1 != cur_ft1) {
             if (cs) (void) cudaStreamSynchronize(cs);
             if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
             drop_graphs();
-            graphs_head_planar_q6k = live_planar;
+            graphs_head_planar_fmt = live_planar;
             graphs_head_tile_q6k_n8 = head_tile_q6k_n8;
             graphs_head_pad_rows = head_pad_rows;
             graphs_planar_q6k_tm32_ft1 = cur_ft1;
@@ -2931,7 +2939,7 @@ struct DFlash2Drafter::Impl {
         bool head_tile_q6k_n8 = false;
         int64_t head_pad_rows = 0;
         bool planar_q6k_tm32_ft1 = false;
-        bool head_q6k_n8_reg = false;
+        poly::PlanarPackFormat head_planar_fmt = poly::PlanarPackFormat::None;
         bool df2_head_n8_wide = false;
         int64_t n_dvocab = 0;
         int embed_kind = 0;
@@ -2964,7 +2972,7 @@ struct DFlash2Drafter::Impl {
             if (n_reqs != o.n_reqs || nd != o.nd || blk_rows != o.blk_rows || head_type != o.head_type ||
                 head_indexed != o.head_indexed ||
                 head_tile_q6k_n8 != o.head_tile_q6k_n8 || head_pad_rows != o.head_pad_rows ||
-                planar_q6k_tm32_ft1 != o.planar_q6k_tm32_ft1 || head_q6k_n8_reg != o.head_q6k_n8_reg ||
+                planar_q6k_tm32_ft1 != o.planar_q6k_tm32_ft1 || head_planar_fmt != o.head_planar_fmt ||
                 df2_head_n8_wide != o.df2_head_n8_wide ||
                 n_dvocab != o.n_dvocab || embed_kind != o.embed_kind ||
                 kv_fp16 != o.kv_fp16 || df2_attn_batch != o.df2_attn_batch ||
@@ -3283,7 +3291,7 @@ struct DFlash2Drafter::Impl {
             cudaGraphExecDestroy(exec_chain);
             exec_chain = nullptr;
         }
-        graphs_head_planar_q6k = false;
+        graphs_head_planar_fmt = poly::PlanarPackFormat::None;
         graphs_head_tile_q6k_n8 = false;
         graphs_head_pad_rows = 0;
         graphs_planar_q6k_tm32_ft1 = false;
@@ -5348,22 +5356,34 @@ struct DFlash2Drafter::Impl {
                     bool planar_done = false;
                     if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
                         int64_t no_full = 0;
-                        if (head_indexed) {
-                            if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
-                                poly::PlanarPackFormat::Q6_K_N8) {
+                        const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                        if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
+                            if (head_indexed) {
                                 poly::planar_q6_n8_gemm_f32_indexed(
                                     head_w, dvocab, (int) n_dvocab, (int) no_full,
                                     mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
-                                planar_done = true;
+                            } else {
+                                if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                    poly::metal_planar_q6_n8_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                                }
+                                poly::planar_q6_n8_gemm_f32(
+                                    head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
+                                    poly::metal_fast_math_enabled());
                             }
-                        } else if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
-                                   poly::PlanarPackFormat::Q6_K_N8) {
-                            if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
-                                poly::metal_planar_q6_n8_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                            planar_done = true;
+                        } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                            if (head_indexed) {
+                                poly::planar_q6_n16_gemm_f32_indexed(
+                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
+                            } else {
+                                if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                                    poly::metal_planar_moe_n16_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                                }
+                                poly::planar_q6_n16_gemm_f32(
+                                    head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
+                                    poly::metal_fast_math_enabled());
                             }
-                            poly::planar_q6_n8_gemm_f32(
-                                head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
-                                poly::metal_fast_math_enabled());
                             planar_done = true;
                         }
                     }
@@ -6127,22 +6147,34 @@ struct DFlash2Drafter::Impl {
                     bool planar_done = false;
                     if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
                         int64_t no_full = 0;
-                        if (head_indexed) {
-                            if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
-                                poly::PlanarPackFormat::Q6_K_N8) {
+                        const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                        if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
+                            if (head_indexed) {
                                 poly::planar_q6_n8_gemm_f32_indexed(
                                     head_w, dvocab, (int) n_dvocab, (int) no_full,
                                     ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
-                                planar_done = true;
+                            } else {
+                                if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                    poly::metal_planar_q6_n8_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
+                                }
+                                poly::planar_q6_n8_gemm_f32(
+                                    head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
+                                    poly::metal_fast_math_enabled());
                             }
-                        } else if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
-                                   poly::PlanarPackFormat::Q6_K_N8) {
-                            if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
-                                poly::metal_planar_q6_n8_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
+                            planar_done = true;
+                        } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                            if (head_indexed) {
+                                poly::planar_q6_n16_gemm_f32_indexed(
+                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
+                            } else {
+                                if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                                    poly::metal_planar_moe_n16_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
+                                }
+                                poly::planar_q6_n16_gemm_f32(
+                                    head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
+                                    poly::metal_fast_math_enabled());
                             }
-                            poly::planar_q6_n8_gemm_f32(
-                                head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
-                                poly::metal_fast_math_enabled());
                             planar_done = true;
                         }
                     }
@@ -7102,7 +7134,8 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                     (draft_vocab.size() >= 4096u) &&
                     (N >= 256) && ((N % 256) == 0) &&
                     !(poly::metal_planar_pack_registry_active() &&
-                      poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N8);
+                      (poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N8 ||
+                       poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N16));
                 int64_t pad_rows = (int64_t) draft_vocab.size();
                 size_t dh_bytes = 0;
                 bool size_ok = true;
@@ -9828,21 +9861,27 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 return nc;
             };
             bool use_planar_n8_wide_head = false;
+            bool use_planar_n16_head = false;
             if (!head_tile_q6k_n8 && !head_indexed && head_type == 14u &&
-                df2_head_q6k_n8_wide_enabled_impl() &&
-                poly::metal_planar_pack_a10_available() &&
                 poly::metal_planar_pack_registry_active() &&
                 head_w != nullptr && (reinterpret_cast<uintptr_t>(head_w) & 15ULL) == 0ULL &&
                 bw->xh != nullptr && (reinterpret_cast<uintptr_t>(bw->xh) & 7ULL) == 0ULL &&
                 D > 0 && N > 0 && size_t(D) <= bw->xh_elems / size_t(N) &&
                 N >= 256 && (N % 256) == 0 &&
-                n_dvocab > 0 && n_dvocab <= std::numeric_limits<int32_t>::max() && (n_dvocab & 7) == 0) {
+                n_dvocab > 0 && n_dvocab <= std::numeric_limits<int32_t>::max()) {
                 int64_t n_in_reg = 0, n_out_reg = 0;
-                if (poly::metal_planar_pack_query_entry(head_w, &n_in_reg, &n_out_reg) ==
-                        poly::PlanarPackFormat::Q6_K_N8 &&
-                    n_out_reg > 0 && (n_out_reg & 7) == 0 &&
-                    n_dvocab == n_out_reg &&
-                    (n_in_reg <= 0 || n_in_reg == N)) {
+                const auto pfmt = poly::metal_planar_pack_query_entry(head_w, &n_in_reg, &n_out_reg);
+                if (pfmt == poly::PlanarPackFormat::Q6_K_N16 &&
+                    (n_dvocab & 15) == 0 && n_out_reg > 0 && (n_out_reg & 15) == 0 &&
+                    (n_in_reg <= 0 || n_in_reg == N) &&
+                    poly::metal_planar_pack_a10_available()) {
+                    use_planar_n16_head = true;
+                } else if (df2_head_q6k_n8_wide_enabled_impl() &&
+                           pfmt == poly::PlanarPackFormat::Q6_K_N8 &&
+                           (n_dvocab & 7) == 0 && n_out_reg > 0 && (n_out_reg & 7) == 0 &&
+                           n_dvocab == n_out_reg &&
+                           (n_in_reg <= 0 || n_in_reg == N) &&
+                           poly::metal_planar_pack_a10_available()) {
                     use_planar_n8_wide_head = true;
                 }
             }
@@ -9850,7 +9889,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             if (head_tile_q6k_n8) {
                 a10_head = (bw->xh != nullptr) && size_t(D) * size_t(N) <= bw->xh_elems &&
                            poly::metal_dense_a10_enabled();
-            } else if (use_planar_n8_wide_head) {
+            } else if (use_planar_n8_wide_head || use_planar_n16_head) {
                 a10_head = true;
             } else if (!head_indexed && head_type != 0u && head_type != 30u &&
                        poly::metal_dense_a10_enabled() && bw->xh != nullptr &&
@@ -9888,7 +9927,21 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         : (D <= 8 || (wquant == WeightQuant::kQ8_0 && gpu::metal::optimize() && (N & 63) == 0));
             const bool par_sel_head_en = allow_par_sel_head && sel_single_disp;
 
-            if (head_tile_q6k_n8 || use_planar_n8_wide_head) {
+            if (use_planar_n16_head) {
+                const bool head_single_disp = (D <= 32);
+                if (par_sel_head_en && head_single_disp) {
+                    gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
+                    run_sel_proj();
+                    poly::planar_q6_n16_gemm_f16(
+                        head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st,
+                        poly::metal_fast_math_enabled());
+                } else {
+                    run_sel_proj();
+                    poly::planar_q6_n16_gemm_f16(
+                        head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st,
+                        poly::metal_fast_math_enabled());
+                }
+            } else if (head_tile_q6k_n8 || use_planar_n8_wide_head) {
                 const int head_rows_out = head_tile_q6k_n8 ? (int) head_pad_rows : (int) n_dvocab;
                 if (a10_head) {
                     const bool head_single_disp = (D <= head_tile_step);
@@ -9960,9 +10013,9 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                     bool planar_done = false;
                     if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
                         int64_t no_full = 0;
-                        if (head_indexed) {
-                            if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
-                                poly::PlanarPackFormat::Q6_K_N8) {
+                        const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                        if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
+                            if (head_indexed) {
                                 if (!sel_done) {
                                     run_sel_proj();
                                     sel_done = true;
@@ -9970,20 +10023,40 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                                 poly::planar_q6_n8_gemm_f32_indexed(
                                     head_w, dvocab, (int) n_dvocab, (int) no_full,
                                     bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
-                                planar_done = true;
+                            } else {
+                                if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                    poly::metal_planar_q6_n8_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
+                                }
+                                if (!sel_done) {
+                                    run_sel_proj();
+                                    sel_done = true;
+                                }
+                                poly::planar_q6_n8_gemm_f32(
+                                    head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
+                                    poly::metal_fast_math_enabled());
                             }
-                        } else if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
-                                   poly::PlanarPackFormat::Q6_K_N8) {
-                            if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
-                                poly::metal_planar_q6_n8_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
+                            planar_done = true;
+                        } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                            if (head_indexed) {
+                                if (!sel_done) {
+                                    run_sel_proj();
+                                    sel_done = true;
+                                }
+                                poly::planar_q6_n16_gemm_f32_indexed(
+                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
+                            } else {
+                                if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                                    poly::metal_planar_moe_n16_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
+                                }
+                                if (!sel_done) {
+                                    run_sel_proj();
+                                    sel_done = true;
+                                }
+                                poly::planar_q6_n16_gemm_f32(
+                                    head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
+                                    poly::metal_fast_math_enabled());
                             }
-                            if (!sel_done) {
-                                run_sel_proj();
-                                sel_done = true;
-                            }
-                            poly::planar_q6_n8_gemm_f32(
-                                head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
-                                poly::metal_fast_math_enabled());
                             planar_done = true;
                         }
                     }
@@ -10132,7 +10205,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.head_tile_q6k_n8 = head_tile_q6k_n8;
             key.head_pad_rows = head_pad_rows;
             key.planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
-            key.head_q6k_n8_reg = head_is_planar_q6k_live();
+            key.head_planar_fmt = head_planar_fmt_live();
             key.df2_head_n8_wide = df2_head_q6k_n8_wide_enabled_impl();
             key.n_dvocab = n_dvocab;
             key.embed_kind = static_cast<int>(embed_kind);

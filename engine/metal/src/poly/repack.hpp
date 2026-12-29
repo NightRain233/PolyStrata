@@ -175,6 +175,23 @@ bool metal_planar_moe_n16_flag_on() noexcept;
 /// Test-only runtime override for STRATA_METAL_PLANAR_MOE_N16 (-1 = env default, 0 = off, 1 = on).
 void metal_planar_moe_n16_set_override(int v) noexcept;
 
+// ---- STRATA_METAL_HEAD_Q6K_N16 (0 B In-Place TileQ6K_N16 TK=64 Target LM Head) ----
+
+/// Opt-in Default-OFF switch (STRATA_METAL_HEAD_Q6K_N16=1).
+/// Strictly requires Apple10 + Metal 4 MPP backend + !metal_force_m3_enabled() +
+/// (metal_planar_q6k_mode() & kPlanarQ6KHead) != 0 (so STRATA_METAL_AUTOTUNE=0 cleanly disables it).
+bool metal_head_q6k_n16_enabled() noexcept;
+
+/// Pure env/override check for STRATA_METAL_HEAD_Q6K_N16 (for policy tests on all Macs).
+bool metal_head_q6k_n16_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_HEAD_Q6K_N16 (-1 = env default, 0 = off, 1 = on).
+void metal_head_q6k_n16_set_override(int v) noexcept;
+
+/// Lazy probe verifying pure-MSL Q6_K_N16 repack + Apple10 Q6_K_N16 LM head pipelines compile.
+/// Fail-closed (returns false on compilation failure); 0 compile overhead when OFF.
+bool metal_head_q6k_n16_ready() noexcept;
+
 /// Alignment (16B), ggml_type in {12, 13, 14}, and shape (n_in >= 256, n_in % 256 == 0, n_out >= 16, n_out % 16 == 0).
 bool metal_planar_moe_n16_eligible(const void* ptr, int ggml_type, int64_t n_in, int64_t n_out) noexcept;
 
@@ -264,6 +281,18 @@ void planar_q6_n8_gemm_f32_indexed(const void* w_n8, const int32_t* row_ids, int
                                    const float* x_f32, float* y_f32,
                                    int ni, int rows, void* stream, bool fast_math = false);
 
+/// Apple10 Metal 4 TileQ6K_N16 TK=64 LM head GEMM (FP16 and FP32 convenience wrappers; chunks rows > 32 by 32).
+void planar_q6_n16_gemm_f16(const void* w_n16, const void* x_f16, float* y_f32,
+                            int ni, int no, int rows, void* stream, bool fast_math = false);
+void planar_q6_n16_gemm_f16_indexed(const void* w_n16, const int32_t* row_ids, int n_sel, int no_full,
+                                    const void* x_f16, float* y_f32,
+                                    int ni, int rows, void* stream, bool fast_math = false);
+void planar_q6_n16_gemm_f32(const void* w_n16, const float* x_f32, float* y_f32,
+                            int ni, int no, int rows, void* stream, bool fast_math = false);
+void planar_q6_n16_gemm_f32_indexed(const void* w_n16, const int32_t* row_ids, int n_sel, int no_full,
+                                    const float* x_f32, float* y_f32,
+                                    int ni, int rows, void* stream, bool fast_math = false);
+
 /// CPU streaming repacks (0 extra bytes, bit-exact with GPU in-place repacks).
 void repack_q8_0_to_k8_cpu(const void* src_gguf, void* dst_k8, int64_t n_in, int64_t n_out);
 void repack_q8_0_to_k8_inplace_cpu(void* buf, int64_t n_in, int64_t n_out);
@@ -332,6 +361,9 @@ bool q6n8_wide_head_r256_flag_on() noexcept;
 /// Compile-only verification of all Apple10 MPP matmul2d planar pipelines (Safe + Fast).
 /// Used by unit tests on macOS 26+ (including non-Apple10 M1-M4); never called on production paths.
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out = nullptr);
+
+/// Test/bench-only M=1 kernel selector for planar_q6_n16_gemm_f16 (0 = default auto, 1 = m1_k2, 2 = m1_k4, 3 = gemm_k4).
+void planar_q6_n16_m1_mode_set_override(int mode) noexcept;
 }  // namespace metal_detail
 
 }  // namespace strata::poly

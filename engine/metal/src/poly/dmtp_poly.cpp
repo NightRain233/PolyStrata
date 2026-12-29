@@ -524,11 +524,20 @@ struct DmtpDrafter::Impl {
 
     // Captured Metal ICB graph
     cudaGraphExec_t draft_graph = nullptr;
-    bool draft_graph_head_planar_q6k = false;
+    poly::PlanarPackFormat draft_graph_head_planar_fmt = poly::PlanarPackFormat::None;
+
+    poly::PlanarPackFormat head_planar_fmt_live() const noexcept {
+        if (head_type != 14u || !head_w || !poly::metal_planar_pack_registry_active()) {
+            return poly::PlanarPackFormat::None;
+        }
+        const auto fmt = poly::metal_planar_pack_query(head_w);
+        return (fmt == poly::PlanarPackFormat::Q6_K_N8 || fmt == poly::PlanarPackFormat::Q6_K_N16)
+                   ? fmt
+                   : poly::PlanarPackFormat::None;
+    }
 
     bool head_planar_live() const noexcept {
-        return head_type == 14u && head_w && poly::metal_planar_pack_registry_active() &&
-               poly::metal_planar_pack_query(head_w) == poly::PlanarPackFormat::Q6_K_N8;
+        return head_planar_fmt_live() != poly::PlanarPackFormat::None;
     }
 
     ~Impl() {
@@ -552,7 +561,7 @@ struct DmtpDrafter::Impl {
             cudaGraphExecDestroy(draft_graph);
             draft_graph = nullptr;
         }
-        draft_graph_head_planar_q6k = false;
+        draft_graph_head_planar_fmt = poly::PlanarPackFormat::None;
     }
 
     void launch_copy_i32(int32_t* dst, const int32_t* src, int n, cudaStream_t st) const {
@@ -1219,8 +1228,8 @@ struct DmtpDrafter::Impl {
             bool planar_done = false;
             if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
                 int64_t no_full = 0;
-                if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
-                    poly::PlanarPackFormat::Q6_K_N8) {
+                const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
                     if (head_indexed) {
                         poly::planar_q6_n8_gemm_f32_indexed(
                             head_w, dvocab, (int) n_dvocab, (int) no_full,
@@ -1230,6 +1239,20 @@ struct DmtpDrafter::Impl {
                             poly::metal_planar_q6_n8_abort_unsupported("dmtp_head(unaligned head slice)", head_w);
                         }
                         poly::planar_q6_n8_gemm_f32(
+                            head_w, hidden, logits, N, (int) n_dvocab, Dn, st,
+                            poly::metal_fast_math_enabled());
+                    }
+                    planar_done = true;
+                } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                    if (head_indexed) {
+                        poly::planar_q6_n16_gemm_f32_indexed(
+                            head_w, dvocab, (int) n_dvocab, (int) no_full,
+                            hidden, logits, N, Dn, st, poly::metal_fast_math_enabled());
+                    } else {
+                        if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                            poly::metal_planar_moe_n16_abort_unsupported("dmtp_head(unaligned head slice)", head_w);
+                        }
+                        poly::planar_q6_n16_gemm_f32(
                             head_w, hidden, logits, N, (int) n_dvocab, Dn, st,
                             poly::metal_fast_math_enabled());
                     }
@@ -1414,11 +1437,11 @@ struct DmtpDrafter::Impl {
             err = "dmtp_poly: embeddings not bound before capture";
             return false;
         }
-        const bool live_head_planar = head_planar_live();
-        if (live_head_planar) {
+        const auto live_head_planar_fmt = head_planar_fmt_live();
+        if (live_head_planar_fmt != poly::PlanarPackFormat::None) {
             const int Dn = cfg.scored_last - cfg.scored_first + 1;
             if (!poly::metal_planar_q6_n8_ensure_f16_scratch(cs, size_t(std::max(32, Dn)) * size_t(cfg.hidden_size))) {
-                err = "dmtp_poly: failed to pre-allocate planar Q6_K_N8 FP16 scratch";
+                err = "dmtp_poly: failed to pre-allocate planar Q6_K FP16 scratch";
                 return false;
             }
         }
@@ -1444,7 +1467,7 @@ struct DmtpDrafter::Impl {
             err = std::string("dmtp_poly: draft graph capture failed: ") + cudaGetErrorString(ce);
             return false;
         }
-        draft_graph_head_planar_q6k = live_head_planar;
+        draft_graph_head_planar_fmt = live_head_planar_fmt;
         cudaGraphDestroy(graph);
         cudaGraphUpload(draft_graph, cs);
         cudaStreamSynchronize(cs);
@@ -2177,8 +2200,8 @@ bool DmtpDrafter::prepare(std::string& err) {
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
     const auto t0 = Clock::now();
     if (impl_->graphs_on && impl_->head_bound && impl_->t1_tok_src && impl_->t1_prob_src && impl_->h_mtp_src) {
-        const bool live_head_planar = impl_->head_planar_live();
-        if (impl_->draft_graph && impl_->draft_graph_head_planar_q6k != live_head_planar) {
+        const auto live_head_planar_fmt = impl_->head_planar_fmt_live();
+        if (impl_->draft_graph && impl_->draft_graph_head_planar_fmt != live_head_planar_fmt) {
             impl_->drop_graphs();
         }
         if (!impl_->capture_draft_graph(err)) return false;
@@ -2297,8 +2320,8 @@ bool DmtpDrafter::draft_launch(int64_t pos, int32_t anchor, int32_t t1_host_tok,
     }
 
     if (impl_->graphs_on) {
-        const bool live_head_planar = impl_->head_planar_live();
-        if (impl_->draft_graph && impl_->draft_graph_head_planar_q6k != live_head_planar) {
+        const auto live_head_planar_fmt = impl_->head_planar_fmt_live();
+        if (impl_->draft_graph && impl_->draft_graph_head_planar_fmt != live_head_planar_fmt) {
             impl_->drop_graphs();
         }
         if (!impl_->draft_graph && !impl_->capture_draft_graph(err)) return false;

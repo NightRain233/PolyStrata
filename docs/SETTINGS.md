@@ -225,6 +225,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_GR_A10_ALLOW_XQ` | text | Mac | - |
 | `STRATA_METAL_GR_A10_BF16_UP` | text | Mac | - |
 | `STRATA_METAL_GYRO_TILES` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_HEAD_Q6K_N16` | on / off | Mac | - |
 | `STRATA_METAL_HK_CLAIM_TX` | on / off | Mac | - |
 | `STRATA_METAL_HK_CLAIM_V2` | on / off | Mac | - |
 | `STRATA_METAL_HK_MERGE_KEYS` | on / off | Mac | - |

@@ -455,6 +455,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         const int q8k8 = poly::metal_planar_q8_k8_mode();
         const int q6k = poly::metal_planar_q6k_mode();
         const bool n16_req = poly::metal_planar_moe_n16_flag_on();
+        const bool head_n16_req = poly::metal_head_q6k_n16_flag_on();
         bool any_q6_moe = false;
         bool any_n16_moe = false;
         for (const Layer& L : layers_) {
@@ -462,8 +463,10 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             if (L.planar_moe_n16) any_n16_moe = true;
         }
         const bool q8k8_active = (q8k8 != kPlanarQ8K8Off) && opt_.metal_optimize && opt_.dense_requant.empty();
-        const bool any_active = output_planar_q6_n8_ || any_q6_moe || any_n16_moe || q8k8_active;
-        const bool any_requested = q8k8 != kPlanarQ8K8Off || q6k != kPlanarQ6KOff || n16_req;
+        const bool any_active =
+            output_planar_q6_n8_ || output_planar_q6_n16_ || any_q6_moe || any_n16_moe || q8k8_active;
+        const bool any_requested =
+            q8k8 != kPlanarQ8K8Off || q6k != kPlanarQ6KOff || n16_req || head_n16_req;
         if (q8k8 != kPlanarQ8K8Off) {
             const std::string s = "q8_k8=" + std::to_string(q8k8);
             join_detail(st.detail, s.c_str());
@@ -473,7 +476,9 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             join_detail(st.detail, s.c_str());
         }
         if (n16_req) join_detail(st.detail, "planar_moe_n16=1");
-        if (output_planar_q6_n8_) join_detail(st.detail, "out_q6");
+        if (head_n16_req) join_detail(st.detail, "head_q6k_n16=1");
+        if (output_planar_q6_n16_) join_detail(st.detail, "out_q6_n16");
+        else if (output_planar_q6_n8_) join_detail(st.detail, "out_q6");
         if (any_q6_moe) join_detail(st.detail, "moe_q6");
         if (any_n16_moe) join_detail(st.detail, "moe_n16");
         if (any_active) {

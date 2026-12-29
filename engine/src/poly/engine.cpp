@@ -1896,7 +1896,7 @@ Engine::~Engine() {
     if (dense_ && dense_bytes_ > 0) {
         metal_planar_pack_unregister_range(dense_, dense_bytes_);
     }
-    if (output_planar_q6_n8_ && output_.p && output_.type == 14u &&
+    if ((output_planar_q6_n8_ || output_planar_q6_n16_) && output_.p && output_.type == 14u &&
         output_.n_in > 0 && (output_.n_in % 256) == 0 && output_.n_out > 0) {
         const size_t head_bytes = size_t(output_.n_out) * size_t(output_.n_in / 256) * 210ULL;
         metal_planar_pack_unregister_range(output_.p, head_bytes);
@@ -16628,28 +16628,57 @@ void Engine::maybe_repack_planar_q6k(bool allow_head) {
     }
 
     if (allow_head && (mode & kPlanarQ6KHead) != 0 && hi_ == n_layer_ && output_.p && output_.type == 14u &&
-        !output_planar_q6_n8_) {
+        !output_planar_q6_n8_ && !output_planar_q6_n16_) {
         const int drows = draft_rows();
-        if (!metal_planar_q6_n8_eligible(output_.p, output_.n_in, output_.n_out) ||
-            (output_.n_in / 256) > 16) {
-            std::fprintf(stderr,
-                         "strata-poly: STRATA_METAL_PLANAR_Q6K skipping head (output.weight [%d, %d] ineligible for GPU in-place)\n",
-                         output_.n_out, output_.n_in);
-        } else if ((output_.n_out % 8) != 0 || (drows > 0 && (drows % 8) != 0) || !head_slices_aligned_8()) {
-            std::fprintf(stderr,
-                         "strata-poly: STRATA_METAL_PLANAR_Q6K skipping head (output.n_out=%d, draft_rows=%d, or head slice not divisible by 8)\n",
-                         output_.n_out, drows);
-        } else if (metal_planar_pack_query(output_.p) != PlanarPackFormat::None) {
-            std::fprintf(stderr,
-                         "strata-poly: STRATA_METAL_PLANAR_Q6K skipping head (output.weight already registered)\n");
-        } else {
-            const size_t head_bytes = (size_t) output_.n_out * (size_t) (output_.n_in / 256) * 210ULL;
-            repack_q6_k_to_n8_inplace_gpu(output_.p, output_.n_in, output_.n_out, st_, 1, 0);
-            metal_planar_pack_register(output_.p, head_bytes, PlanarPackFormat::Q6_K_N8,
-                                       output_.n_in, output_.n_out);
-            output_planar_q6_n8_ = true;
-            repacked_bytes += head_bytes;
-            head_repacked = true;
+        if (metal_head_q6k_n16_enabled()) {
+            const bool n16_gpu_or_hv =
+                !metal_planar_moe_n16_needs_host_view(14, output_.n_in) || gpu::host_view(output_.p) != nullptr;
+            if (!metal_planar_moe_n16_eligible(output_.p, 14, output_.n_in, output_.n_out) || !n16_gpu_or_hv) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_HEAD_Q6K_N16 skipping head (output.weight [%d, %d] ineligible), falling back to Q6_K_N8\n",
+                             output_.n_out, output_.n_in);
+            } else if ((output_.n_out % 16) != 0 || (drows > 0 && (drows % 16) != 0) || !head_slices_aligned_16()) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_HEAD_Q6K_N16 skipping head (output.n_out=%d, draft_rows=%d, or head slice not divisible by 16), falling back to Q6_K_N8\n",
+                             output_.n_out, drows);
+            } else if (metal_planar_pack_query(output_.p) != PlanarPackFormat::None) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_HEAD_Q6K_N16 skipping head (output.weight already registered)\n");
+            } else if (!metal_head_q6k_n16_ready()) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_HEAD_Q6K_N16 skipping head (pipeline probe failed), falling back to Q6_K_N8\n");
+            } else {
+                const size_t head_bytes = (size_t) output_.n_out * (size_t) (output_.n_in / 256) * 210ULL;
+                repack_q6_k_to_n16_inplace_gpu(output_.p, output_.n_in, output_.n_out, st_, 1, 0);
+                metal_planar_pack_register(output_.p, head_bytes, PlanarPackFormat::Q6_K_N16,
+                                           output_.n_in, output_.n_out);
+                output_planar_q6_n16_ = true;
+                repacked_bytes += head_bytes;
+                head_repacked = true;
+            }
+        }
+        if (!output_planar_q6_n16_) {
+            if (!metal_planar_q6_n8_eligible(output_.p, output_.n_in, output_.n_out) ||
+                (output_.n_in / 256) > 16) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_PLANAR_Q6K skipping head (output.weight [%d, %d] ineligible for GPU in-place)\n",
+                             output_.n_out, output_.n_in);
+            } else if ((output_.n_out % 8) != 0 || (drows > 0 && (drows % 8) != 0) || !head_slices_aligned_8()) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_PLANAR_Q6K skipping head (output.n_out=%d, draft_rows=%d, or head slice not divisible by 8)\n",
+                             output_.n_out, drows);
+            } else if (metal_planar_pack_query(output_.p) != PlanarPackFormat::None) {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_PLANAR_Q6K skipping head (output.weight already registered)\n");
+            } else {
+                const size_t head_bytes = (size_t) output_.n_out * (size_t) (output_.n_in / 256) * 210ULL;
+                repack_q6_k_to_n8_inplace_gpu(output_.p, output_.n_in, output_.n_out, st_, 1, 0);
+                metal_planar_pack_register(output_.p, head_bytes, PlanarPackFormat::Q6_K_N8,
+                                           output_.n_in, output_.n_out);
+                output_planar_q6_n8_ = true;
+                repacked_bytes += head_bytes;
+                head_repacked = true;
+            }
         }
     }
 
@@ -16678,7 +16707,7 @@ void Engine::maybe_repack_planar_q6k(bool allow_head) {
                  "strata-poly: STRATA_METAL_PLANAR_Q6K=%s active: moe=%d layers, head=%s, repacked=%.1f MiB in %.1f ms, "
                  "repack_live_delta=%lld B, head_f16_scratch=%lld B\n",
                  mode_label, repacked_moe_layers,
-                 (head_repacked || output_planar_q6_n8_) ? "on" : "off",
+                 output_planar_q6_n16_ ? "on(q6_k_n16)" : ((head_repacked || output_planar_q6_n8_) ? "on" : "off"),
                  (double) repacked_bytes / 1048576.0, ms, live_delta, scratch_delta);
 }
 #endif
@@ -19115,6 +19144,25 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         return;
     }
 #if defined(STRATA_GPU_METAL)
+    if (output_planar_q6_n16_ && w.p == output_.p && w.type == 14u &&
+        (n < kStageRows ||
+         (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
+                        (poly::metal_step_r64_enabled() && n <= 64)))) &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
+        const bool fm = poly::metal_fast_math_enabled();
+        for (int r0 = 0; r0 < n; r0 += 32) {
+            const int chunk = std::min(32, n - r0);
+            float* const yr = y + (size_t) r0 * (size_t) w.n_out;
+            if (xq_is_half && xq) {
+                const uint16_t* const xh = static_cast<const uint16_t*>(xq) + (size_t) r0 * (size_t) w.n_in;
+                poly::planar_q6_n16_gemm_f16(w.p, xh, yr, w.n_in, w.n_out, chunk, st_, fm);
+            } else {
+                const float* const xr = x + (size_t) r0 * (size_t) w.n_in;
+                poly::planar_q6_n16_gemm_f32(w.p, xr, yr, w.n_in, w.n_out, chunk, st_, fm);
+            }
+        }
+        return;
+    }
     if (output_planar_q6_n8_ && w.p == output_.p && w.type == 14u &&
         (n < kStageRows ||
          (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
