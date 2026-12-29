@@ -141,6 +141,10 @@ bool nvfp4_x2_built();
 /// format above; cols a multiple of x2::kK.
 void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
                        void* stream);
+/// Same as nvfp4_x2_quantize(), reading native BF16 rows (`ld` BF16 elements apart, `ld % 8 == 0`, 16-byte aligned).
+/// Bit-exact with bf16->f32 + nvfp4_x2_quantize().
+void nvfp4_x2_quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
+                            void* stream);
 /// Fused SwiGLU + clamp -> two-term NVFP4 activation quantization over interleaved [rows, 2 * n_ff] gate|up rows
 /// (16-byte aligned, n_ff a positive multiple of x2::kBlock), writing `xq` bit-for-bit identical to
 /// swiglu_clamp_rows() + nvfp4_x2_quantize().  Per-expert tables `g_scales` / `u_scales` index by `ex_ids[r]` when

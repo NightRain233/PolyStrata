@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -37,12 +38,22 @@ inline std::atomic<int>& gr_norm_q8_fused_override_slot() noexcept {
     return mode;
 }
 
+inline std::atomic<int>& gr_norm_q8_fused_env_cache_slot() noexcept {
+    static std::atomic<int> cached{-2};  // -2 = uninitialized, -1 = unset/empty, 0 = explicit off, 1 = explicit on
+    return cached;
+}
+
 }  // namespace detail
 
-/// Test-only override for gr_norm_q8_fused_enabled():
+/// Test-only override for gr_norm_q8_fused_enabled() / gr_norm_q8_fused_explicit_off():
 /// -1 = normal (env -> CudaTierDefaults), 0 = force off, 1 = force on, 2 = bypass cached env (follow CudaTierDefaults).
 inline void set_gr_norm_q8_fused_override_for_test(int mode) noexcept {
     detail::gr_norm_q8_fused_override_slot().store(mode, std::memory_order_release);
+}
+
+/// Resets cached STRATA_POLY_GR_NORM_Q8_FUSED env state for unit tests mutating process environment variables.
+inline void reset_gr_norm_q8_fused_env_cache_for_test() noexcept {
+    detail::gr_norm_q8_fused_env_cache_slot().store(-2, std::memory_order_release);
 }
 
 /// Strict ASCII case-insensitive env parser: accepts "1", "true", "on", "yes" only; default false.
@@ -50,6 +61,38 @@ constexpr bool parse_gr_norm_q8_fused_env(const char* val) noexcept {
     if (!val || *val == '\0') return false;
     return detail::gr_norm_q8_eq_ascii_ci(val, "1") || detail::gr_norm_q8_eq_ascii_ci(val, "true") ||
            detail::gr_norm_q8_eq_ascii_ci(val, "on") || detail::gr_norm_q8_eq_ascii_ci(val, "yes");
+}
+
+namespace detail {
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+inline int gr_norm_q8_fused_env_state() noexcept {
+    int cached = gr_norm_q8_fused_env_cache_slot().load(std::memory_order_acquire);
+    if (cached == -2) {
+        const char* v = env::env_nonempty_str("STRATA_POLY_GR_NORM_Q8_FUSED");
+        cached = !v ? -1 : (parse_gr_norm_q8_fused_env(v) ? 1 : 0);
+        gr_norm_q8_fused_env_cache_slot().store(cached, std::memory_order_release);
+    }
+    return cached;
+}
+#endif
+
+}  // namespace detail
+
+/// True when STRATA_POLY_GR_NORM_Q8_FUSED was explicitly set to a falsy value (e.g. "0")
+/// or forced OFF via set_gr_norm_q8_fused_override_for_test(0).
+/// Always false on Metal, SYCL, and HIP (where the feature is unconditionally off).
+inline bool gr_norm_q8_fused_explicit_off() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const int ov = detail::gr_norm_q8_fused_override_slot().load(std::memory_order_acquire);
+    if (ov == 0) return true;
+    if (ov == 1 || ov == 2) return false;
+    return detail::gr_norm_q8_fused_env_state() == 0;
+#else
+    return false;
+#endif
 }
 
 /// True when CUDA fused GR norm -> q8_planes activation quantization is enabled
@@ -61,12 +104,8 @@ inline bool gr_norm_q8_fused_enabled() noexcept {
     if (ov == 0) return false;
     if (ov == 1) return true;
     if (ov != 2) {
-        static const int env = []() noexcept {
-            const char* v = std::getenv("STRATA_POLY_GR_NORM_Q8_FUSED");
-            if (!v || !*v) return -1;
-            return parse_gr_norm_q8_fused_env(v) ? 1 : 0;
-        }();
-        if (env >= 0) return env != 0;
+        const int env_st = detail::gr_norm_q8_fused_env_state();
+        if (env_st >= 0) return env_st != 0;
     }
     return cuda_detail::active_cuda_tier_defaults().gr_norm_q8_fused;
 #else

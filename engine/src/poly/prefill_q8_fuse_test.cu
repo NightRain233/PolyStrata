@@ -189,6 +189,135 @@ void test_policy() {
     prefill_q8_fuse_override(0);
     if (prefill_q8_fuse_enabled()) fail("prefill_q8_fuse_override(0) did not disable");
     prefill_q8_fuse_override(-1);
+
+    // BF16 prefill activation policy checks
+    static_assert(kPrefillBf16ActMinTokens == 128, "BF16 prefill activation min token threshold must be 128");
+    static_assert(!parse_prefill_bf16_act_env(nullptr), "bf16 null -> false");
+    static_assert(!parse_prefill_bf16_act_env(""), "bf16 empty -> false");
+    static_assert(!parse_prefill_bf16_act_env("0"), "bf16 0 -> false");
+    static_assert(!parse_prefill_bf16_act_env("false"), "bf16 false -> false");
+    static_assert(!parse_prefill_bf16_act_env("2"), "bf16 2 -> false");
+    static_assert(parse_prefill_bf16_act_env("1"), "bf16 1 -> true");
+    static_assert(parse_prefill_bf16_act_env("TrUe"), "bf16 TrUe -> true");
+    static_assert(parse_prefill_bf16_act_env("ON"), "bf16 ON -> true");
+    static_assert(parse_prefill_bf16_act_env("yes"), "bf16 yes -> true");
+
+    // Atomic STRATA_CUDA_AUTOTUNE=0 rollback pure resolver checks
+    static_assert(resolve_prefill_bf16_act_env("1", true), "bf16 env=1, autotune=1 -> true");
+    static_assert(resolve_prefill_bf16_act_env("yes", true), "bf16 env=yes, autotune=1 -> true");
+    static_assert(!resolve_prefill_bf16_act_env("1", false), "bf16 env=1, autotune=0 -> false");
+    static_assert(!resolve_prefill_bf16_act_env("yes", false), "bf16 env=yes, autotune=0 -> false");
+    static_assert(!resolve_prefill_bf16_act_env(nullptr, true), "bf16 env=null, autotune=1 -> false");
+    static_assert(!resolve_prefill_bf16_act_env("0", true), "bf16 env=0, autotune=1 -> false");
+
+    // GR-norm rollback & n=32..127 non-spill pure helper checks
+    static_assert(prefill_bf16_act_implies_gr_norm(true, false), "bf16=1, gr_explicit_off=0 -> implies GR-norm");
+    static_assert(!prefill_bf16_act_implies_gr_norm(true, true), "bf16=1, gr_explicit_off=1 -> explicit rollback wins");
+    static_assert(!prefill_bf16_act_implies_gr_norm(false, false), "bf16=0 -> does not imply GR-norm");
+    static_assert(!effective_gr_norm_q8_opt_in(false, true, false, 32), "default-OFF tier n=32 unaffected by bf16=1");
+    static_assert(!effective_gr_norm_q8_opt_in(false, true, false, 127), "default-OFF tier n=127 unaffected by bf16=1");
+    static_assert(effective_gr_norm_q8_opt_in(false, true, false, 128), "default-OFF tier n=128 enabled by bf16=1");
+    static_assert(!effective_gr_norm_q8_opt_in(false, true, true, 128), "explicit GR_NORM=0 blocks n=128 even with bf16=1");
+    static_assert(effective_gr_norm_q8_opt_in(true, false, false, 32), "explicit GR_NORM=1 keeps n=32 enabled");
+
+    // Pure eligibility predicate should_use_prefill_bf16_act
+    static_assert(should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false, false,
+                                              false, 128, 4, 2048, 256, 8192),
+                  "valid Qwen4 prefill must be eligible");
+    static_assert(!should_use_prefill_bf16_act(false, true, false, false, false, false, false, false, false, false,
+                                               false, false, 128, 4, 2048, 256, 8192),
+                  "bf16_act_env=false must reject");
+    static_assert(!should_use_prefill_bf16_act(true, false, false, false, false, false, false, false, false, false,
+                                               false, false, 128, 4, 2048, 256, 8192),
+                  "fuse_q8p_env=false must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, true, false, false, false, false, false, false, false, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "recording=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, true, false, false, false, false, false, false, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "dump=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, true, false, false, false, false, false, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "split=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, true, false, false, false, false, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "loop_on=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, true, false, false, false, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "has_cvec=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, true, false, false, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "rows_of=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, true, false, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "halves=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, true, false,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "in_co_read=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false, true,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "layer_major_read=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false,
+                                               false, true, 128, 4, 2048, 256, 8192),
+                  "hc_fp8_active=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false,
+                                               false, false, 127, 4, 2048, 256, 8192),
+                  "n < 128 must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false,
+                                               false, false, 128, 2, 2048, 256, 8192),
+                  "hc != 4 must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false,
+                                               false, false, 128, 4, 1024, 256, 8192),
+                  "n_embd != 2048 must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false,
+                                               false, false, 128, 4, 2048, 128, 8192),
+                  "hc_lr != 256 must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false,
+                                               false, false, 128, 4, 2048, 256, 4096),
+                  "hc_dim != 8192 must reject");
+
+    const char* bf16_env_v = std::getenv("STRATA_POLY_CUDA_PREFILL_BF16_ACT");
+    if (!bf16_env_v || !bf16_env_v[0]) {
+        if (prefill_bf16_act_enabled()) fail("STRATA_POLY_CUDA_PREFILL_BF16_ACT must default OFF");
+    }
+    prefill_q8_fuse_override(0);
+    prefill_bf16_act_override(1);
+    if (prefill_bf16_act_enabled()) fail("prefill_bf16_act_enabled() must require prefill_q8_fuse_enabled()");
+    prefill_q8_fuse_override(1);
+    if (!prefill_bf16_act_enabled()) fail("prefill_bf16_act_override(1) did not enable when fuse_q8p=1");
+    prefill_bf16_act_override(0);
+    if (prefill_bf16_act_enabled()) fail("prefill_bf16_act_override(0) did not disable");
+
+    // Live STRATA_CUDA_AUTOTUNE=0 atomic rollback on cached STRATA_POLY_CUDA_PREFILL_BF16_ACT=1
+    {
+        const char* const kBf16ActVar = "STRATA_POLY_CUDA_PREFILL_BF16_ACT";
+        const bool had_prev = (bf16_env_v != nullptr);
+        const std::string prev_val = had_prev ? std::string(bf16_env_v) : std::string();
+        auto set_var = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
+        prefill_bf16_act_override(-1);
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        set_var(kBf16ActVar, "1");
+        prefill_bf16_act_reset_env_cache_for_test();
+        if (!prefill_bf16_act_enabled()) fail("STRATA_POLY_CUDA_PREFILL_BF16_ACT=1 did not enable when autotune=1");
+        cuda_detail::set_cuda_autotune_override_for_test(0);
+        if (prefill_bf16_act_enabled()) fail("STRATA_CUDA_AUTOTUNE=0 must roll back STRATA_POLY_CUDA_PREFILL_BF16_ACT=1 atomically");
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        if (!prefill_bf16_act_enabled()) fail("restoring autotune=1 did not restore cached STRATA_POLY_CUDA_PREFILL_BF16_ACT=1");
+        if (had_prev) set_var(kBf16ActVar, prev_val.c_str());
+        else set_var(kBf16ActVar, nullptr);
+        prefill_bf16_act_reset_env_cache_for_test();
+        cuda_detail::set_cuda_autotune_override_for_test(-1);
+    }
+
+    prefill_bf16_act_override(-1);
+    prefill_q8_fuse_override(-1);
     std::printf("[PASS] test_policy\n");
 }
 
@@ -1124,6 +1253,916 @@ void test_mul_bf16_with_shgate(std::mt19937& rng, cudaStream_t st) {
                 worst_abs, worst_rel_l2);
 }
 
+// ============================================================================
+// Test 9: BF16 prefill GR residual kernels + q4_bf16_to_f32_inplace
+//   - q4_gr_norm_rs_q8_planes_bf16 (INIT_FROM_F32_R, WRITE_PREV+FP32 bo, WRITE_PREV+BF16 bo)
+//   - q4_gr_up_mean_tc_q8p_bf16 (MIXED_MODE = 0, 1, 2 + fail-closed)
+//   - q4_gr_write_bf16_to_f32 (0-ULP vs bf16->f32 + q4_gr_write)
+//   - q4_bf16_to_f32_inplace (scratch != nullptr & scratch == nullptr)
+// ============================================================================
+void verify_u16_bit_exact(const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref, const char* tag) {
+    if (got.size() != ref.size()) fail("verify_u16_bit_exact: size mismatch");
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] != ref[i]) {
+            std::fprintf(stderr, "FAIL %s: u16 mismatch at idx %zu: got=0x%04x ref=0x%04x\n",
+                         tag, i, static_cast<unsigned>(got[i]), static_cast<unsigned>(ref[i]));
+            std::exit(1);
+        }
+    }
+}
+
+void verify_f32_ulp(const std::vector<float>& got, const std::vector<float>& ref,
+                    uint32_t max_ulp, const char* tag) {
+    if (got.size() != ref.size()) fail("verify_f32_ulp: size mismatch");
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            std::fprintf(stderr, "FAIL %s: non-finite at idx %zu: got=%g ref=%g\n", tag, i, got[i], ref[i]);
+            std::exit(1);
+        }
+        uint32_t gb = 0, rb = 0;
+        std::memcpy(&gb, &got[i], 4);
+        std::memcpy(&rb, &ref[i], 4);
+        const uint32_t ulp = (gb >= rb) ? (gb - rb) : (rb - gb);
+        if (ulp > max_ulp) {
+            std::fprintf(stderr, "FAIL %s: ULP mismatch at idx %zu: got=%.8g (0x%08x) ref=%.8g (0x%08x) ulp=%u\n",
+                         tag, i, got[i], gb, ref[i], rb, ulp);
+            std::exit(1);
+        }
+    }
+}
+
+void verify_q8_act_near_exact(const std::vector<uint8_t>& got, const std::vector<uint8_t>& ref,
+                              int64_t rows, int64_t cols, const char* tag) {
+    const size_t code_bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const size_t sc_off = (code_bytes + 15u) & ~size_t(15u);
+    const int64_t nb = cols >> 5;
+    const int64_t sc_ld = prefill_q8::act_scale_ld(rows);
+    const float* gs = reinterpret_cast<const float*>(got.data() + sc_off);
+    const float* rs = reinterpret_cast<const float*>(ref.data() + sc_off);
+    // Tail rows [rows, sc_ld) must be exact 0.0f bits.
+    for (int64_t kb = 0; kb < nb; ++kb) {
+        for (int64_t r = rows; r < sc_ld; ++r) {
+            uint32_t gb = 0;
+            std::memcpy(&gb, gs + static_cast<size_t>(kb * sc_ld + r), 4);
+            if (gb != 0u) {
+                std::fprintf(stderr, "FAIL %s: non-zero scale tail kb=%lld r=%lld (0x%08x)\n",
+                             tag, (long long) kb, (long long) r, gb);
+                std::exit(1);
+            }
+        }
+    }
+    double err_sq = 0.0, ref_sq = 0.0;
+    int max_code_diff = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t kb = 0; kb < nb; ++kb) {
+            const float g_sc = gs[static_cast<size_t>(kb * sc_ld + r)];
+            const float r_sc = rs[static_cast<size_t>(kb * sc_ld + r)];
+            for (int i = 0; i < 32; ++i) {
+                const size_t idx = static_cast<size_t>(r * cols + kb * 32 + i);
+                const int gc = static_cast<int>(static_cast<int8_t>(got[idx]));
+                const int rc = static_cast<int>(static_cast<int8_t>(ref[idx]));
+                max_code_diff = std::max(max_code_diff, std::abs(gc - rc));
+                const double gv = static_cast<double>(gc) * static_cast<double>(g_sc);
+                const double rv = static_cast<double>(rc) * static_cast<double>(r_sc);
+                const double d = gv - rv;
+                err_sq += d * d;
+                ref_sq += rv * rv;
+            }
+        }
+    }
+    const double rel_l2 = (ref_sq > 0.0) ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+    if (max_code_diff > 1 || rel_l2 > 1e-5) {
+        std::fprintf(stderr, "FAIL %s: q8_act mismatch max_code_diff=%d rel_l2=%.3e\n",
+                     tag, max_code_diff, rel_l2);
+        std::exit(1);
+    }
+}
+
+void test_gr_bf16_kernels(std::mt19937& rng, cudaStream_t st) {
+    constexpr int n_embd = 2048;
+    constexpr int hc = 4;
+    constexpr int hc_dim = n_embd * hc;
+    constexpr int k = 256;
+    constexpr float eps = 1e-6f;
+
+    const auto h_wnorm = make_randn(static_cast<size_t>(hc_dim), rng, 0.9f);
+    const auto h_wup_f = make_randn(static_cast<size_t>(hc_dim) * k, rng, 0.25f);
+    std::vector<uint16_t> h_wup(h_wup_f.size());
+    for (size_t i = 0; i < h_wup_f.size(); ++i) h_wup[i] = f32_to_bf16_rne(h_wup_f[i]);
+    float* d_wnorm = d_upload(h_wnorm);
+    uint16_t* d_wup = d_upload(h_wup);
+
+    // 9a: q4_gr_norm_rs_q8_planes_bf16 (all 3 template modes)
+    for (int rows : {1, 17, 129, 256}) {
+        const size_t r_elems = static_cast<size_t>(rows) * hc_dim;
+        const size_t bo_elems = static_cast<size_t>(rows) * n_embd;
+        const size_t rs_elems = static_cast<size_t>(rows) * hc;
+        const size_t act_b = prefill_q8::act_bytes(rows, hc_dim);
+
+        const auto h_r_f32 = make_randn(r_elems, rng, 0.9f);
+        std::vector<uint16_t> h_r_bf16(r_elems);
+        std::vector<float> h_r_from_bf16(r_elems);
+        for (size_t i = 0; i < r_elems; ++i) {
+            h_r_bf16[i] = f32_to_bf16_rne(h_r_f32[i]);
+            h_r_from_bf16[i] = bf16_to_f32_bits(h_r_bf16[i]);
+        }
+        const auto h_bo_f32 = make_randn(bo_elems, rng, 0.7f);
+        std::vector<uint16_t> h_bo_bf16(bo_elems);
+        std::vector<float> h_bo_from_bf16(bo_elems);
+        for (size_t i = 0; i < bo_elems; ++i) {
+            h_bo_bf16[i] = f32_to_bf16_rne(h_bo_f32[i]);
+            h_bo_from_bf16[i] = bf16_to_f32_bits(h_bo_bf16[i]);
+        }
+        const auto h_inj = make_randn(rs_elems, rng, 1.2f);
+
+        float* d_r_init = d_upload(h_r_f32);
+        float* d_r_ref = d_alloc<float>(r_elems);
+        uint16_t* d_r_bf16 = d_alloc<uint16_t>(r_elems);
+        float* d_bo_f32 = d_upload(h_bo_f32);
+        float* d_bo_from_bf16 = d_upload(h_bo_from_bf16);
+        uint16_t* d_bo_bf16 = d_upload(h_bo_bf16);
+        float* d_inj = d_upload(h_inj);
+        float* d_rs_ref = d_alloc<float>(rs_elems);
+        float* d_rs_got = d_alloc<float>(rs_elems);
+        uint8_t* d_act_ref = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_got = d_alloc<uint8_t>(act_b);
+
+        // Mode A: INIT_FROM_F32_R = true, WRITE_PREV = false
+        ck(cudaMemcpyAsync(d_r_ref, d_r_init, r_elems * sizeof(float), cudaMemcpyDeviceToDevice, st), "copy r_ref A");
+        ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison act_ref A");
+        ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison act_got A");
+        q4_gr_norm_rs_q8_planes(d_r_ref, nullptr, nullptr, d_wnorm, d_rs_ref, nullptr, d_act_ref,
+                                n_embd, hc, rows, eps, st);
+        q4_gr_norm_rs_q8_planes_bf16(d_r_bf16, d_r_init, nullptr, false, nullptr, d_wnorm, d_rs_got, d_act_got,
+                                     n_embd, hc, rows, eps, st);
+        ck(cudaStreamSynchronize(st), "sync norm_bf16 A");
+        char tag[128];
+        std::snprintf(tag, sizeof(tag), "gr_norm_bf16 INIT_F32 rows=%d", rows);
+        verify_u16_bit_exact(d_download(d_r_bf16, r_elems), h_r_bf16, tag);
+        verify_f32_ulp(d_download(d_rs_got, rs_elems), d_download(d_rs_ref, rs_elems), 4u, tag);
+        verify_q8_act_near_exact(d_download(d_act_got, act_b), d_download(d_act_ref, act_b), rows, hc_dim, tag);
+
+        // Mode B: WRITE_PREV = true, BO_BF16 = false (FP32 block_out)
+        ck(cudaMemcpyAsync(d_r_ref, h_r_from_bf16.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D B");
+        ck(cudaMemcpyAsync(d_r_bf16, h_r_bf16.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st), "H2D B16");
+        ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison act_ref B");
+        ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison act_got B");
+        q4_gr_norm_rs_q8_planes(d_r_ref, d_bo_f32, d_inj, d_wnorm, d_rs_ref, nullptr, d_act_ref,
+                                n_embd, hc, rows, eps, st);
+        q4_gr_norm_rs_q8_planes_bf16(d_r_bf16, nullptr, d_bo_f32, false, d_inj, d_wnorm, d_rs_got, d_act_got,
+                                     n_embd, hc, rows, eps, st);
+        ck(cudaStreamSynchronize(st), "sync norm_bf16 B");
+        const auto h_r_ref_b = d_download(d_r_ref, r_elems);
+        std::vector<uint16_t> h_r_ref_b16(r_elems);
+        for (size_t i = 0; i < r_elems; ++i) h_r_ref_b16[i] = f32_to_bf16_rne(h_r_ref_b[i]);
+        std::snprintf(tag, sizeof(tag), "gr_norm_bf16 WRITE_FP32_BO rows=%d", rows);
+        verify_u16_bit_exact(d_download(d_r_bf16, r_elems), h_r_ref_b16, tag);
+        verify_f32_ulp(d_download(d_rs_got, rs_elems), d_download(d_rs_ref, rs_elems), 4u, tag);
+        verify_q8_act_near_exact(d_download(d_act_got, act_b), d_download(d_act_ref, act_b), rows, hc_dim, tag);
+
+        // Mode C: WRITE_PREV = true, BO_BF16 = true (BF16 block_out)
+        ck(cudaMemcpyAsync(d_r_ref, h_r_from_bf16.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D C");
+        ck(cudaMemcpyAsync(d_r_bf16, h_r_bf16.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st), "H2D C16");
+        ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison act_ref C");
+        ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison act_got C");
+        q4_gr_norm_rs_q8_planes(d_r_ref, d_bo_from_bf16, d_inj, d_wnorm, d_rs_ref, nullptr, d_act_ref,
+                                n_embd, hc, rows, eps, st);
+        q4_gr_norm_rs_q8_planes_bf16(d_r_bf16, nullptr, d_bo_bf16, true, d_inj, d_wnorm, d_rs_got, d_act_got,
+                                     n_embd, hc, rows, eps, st);
+        ck(cudaStreamSynchronize(st), "sync norm_bf16 C");
+        const auto h_r_ref_c = d_download(d_r_ref, r_elems);
+        std::vector<uint16_t> h_r_ref_c16(r_elems);
+        for (size_t i = 0; i < r_elems; ++i) h_r_ref_c16[i] = f32_to_bf16_rne(h_r_ref_c[i]);
+        std::snprintf(tag, sizeof(tag), "gr_norm_bf16 WRITE_BF16_BO rows=%d", rows);
+        verify_u16_bit_exact(d_download(d_r_bf16, r_elems), h_r_ref_c16, tag);
+        verify_f32_ulp(d_download(d_rs_got, rs_elems), d_download(d_rs_ref, rs_elems), 4u, tag);
+        verify_q8_act_near_exact(d_download(d_act_got, act_b), d_download(d_act_ref, act_b), rows, hc_dim, tag);
+
+        // 9c: q4_gr_write_bf16_to_f32 vs bf16->f32 + q4_gr_write
+        float* d_r_wr_got = d_alloc<float>(r_elems);
+        ck(cudaMemcpyAsync(d_r_ref, h_r_from_bf16.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D wr");
+        ck(cudaMemcpyAsync(d_r_bf16, h_r_bf16.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st), "H2D wr16");
+        q4_gr_write(d_r_ref, d_bo_f32, d_inj, n_embd, hc, rows, st);
+        q4_gr_write_bf16_to_f32(d_r_bf16, d_bo_f32, d_inj, d_r_wr_got, n_embd, hc, rows, st);
+        ck(cudaStreamSynchronize(st), "sync gr_write_bf16_to_f32");
+        std::snprintf(tag, sizeof(tag), "gr_write_bf16_to_f32 rows=%d", rows);
+        verify_f32_bit_exact(d_download(d_r_wr_got, r_elems), d_download(d_r_ref, r_elems), tag);
+
+        cudaFree(d_r_wr_got);
+        cudaFree(d_r_init);
+        cudaFree(d_r_ref);
+        cudaFree(d_r_bf16);
+        cudaFree(d_bo_f32);
+        cudaFree(d_bo_from_bf16);
+        cudaFree(d_bo_bf16);
+        cudaFree(d_inj);
+        cudaFree(d_rs_ref);
+        cudaFree(d_rs_got);
+        cudaFree(d_act_ref);
+        cudaFree(d_act_got);
+    }
+
+    // 9b: q4_gr_up_mean_tc_q8p_bf16 (MIXED_MODE = 0, 1, 2) across rows = 1..512
+    for (int rows : {1, 17, 129, 256, 512}) {
+        const auto h_lo_f = make_randn(static_cast<size_t>(rows) * k, rng, 0.4f);
+        std::vector<uint16_t> h_lo(h_lo_f.size());
+        for (size_t i = 0; i < h_lo_f.size(); ++i) h_lo[i] = f32_to_bf16_rne(h_lo_f[i]);
+        auto h_r_raw = make_randn(static_cast<size_t>(rows) * hc_dim, rng, 0.8f);
+        for (int c = 0; c < hc; ++c) {
+            for (int d = 0; d < 32; ++d) h_r_raw[static_cast<size_t>(c) * n_embd + 64 + d] = 0.0f;
+        }
+        std::vector<uint16_t> h_r_bf16(h_r_raw.size());
+        std::vector<float> h_r_f32(h_r_raw.size());
+        for (size_t i = 0; i < h_r_raw.size(); ++i) {
+            h_r_bf16[i] = f32_to_bf16_rne(h_r_raw[i]);
+            h_r_f32[i] = bf16_to_f32_bits(h_r_bf16[i]);
+        }
+        auto h_rs = make_randn(static_cast<size_t>(rows) * hc, rng, 0.3f);
+        for (float& x : h_rs) x = std::fabs(x) + 0.1f;
+
+        uint16_t* d_lo = d_upload(h_lo);
+        uint16_t* d_r_bf16 = d_upload(h_r_bf16);
+        float* d_r_f32 = d_upload(h_r_f32);
+        float* d_rs = d_upload(h_rs);
+
+        const size_t mix_elems = static_cast<size_t>(rows) * n_embd;
+        const size_t act_b = prefill_q8::act_bytes(rows, n_embd);
+        float* d_mix_ref = d_alloc<float>(mix_elems);
+        float* d_mix_f32 = d_alloc<float>(mix_elems + 4u);
+        uint16_t* d_mix_bf16 = d_alloc<uint16_t>(mix_elems + 4u);
+        uint8_t* d_act_ref = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_m0 = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_m1 = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_m2 = d_alloc<uint8_t>(act_b);
+
+        ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison up_bf16 ref");
+        ck(cudaMemsetAsync(d_act_m0, 0x5A, act_b, st), "poison up_bf16 m0");
+        ck(cudaMemsetAsync(d_act_m1, 0x5A, act_b, st), "poison up_bf16 m1");
+        ck(cudaMemsetAsync(d_act_m2, 0x5A, act_b, st), "poison up_bf16 m2");
+
+        if (!q4_gr_up_mean_tc_q8p(d_lo, d_wup, d_r_f32, d_rs, d_wnorm, d_mix_ref, d_act_ref,
+                                 rows, n_embd, hc, k, st)) {
+            fail("q4_gr_up_mean_tc_q8p ref failed");
+        }
+        if (!q4_gr_up_mean_tc_q8p_bf16(d_lo, d_wup, d_r_bf16, d_rs, d_wnorm, nullptr, 0, d_act_m0,
+                                      rows, n_embd, hc, k, st)) {
+            fail("q4_gr_up_mean_tc_q8p_bf16(mode=0) failed");
+        }
+        if (!q4_gr_up_mean_tc_q8p_bf16(d_lo, d_wup, d_r_bf16, d_rs, d_wnorm, d_mix_f32, 1, d_act_m1,
+                                      rows, n_embd, hc, k, st)) {
+            fail("q4_gr_up_mean_tc_q8p_bf16(mode=1) failed");
+        }
+        if (!q4_gr_up_mean_tc_q8p_bf16(d_lo, d_wup, d_r_bf16, d_rs, d_wnorm, d_mix_bf16, 2, d_act_m2,
+                                      rows, n_embd, hc, k, st)) {
+            fail("q4_gr_up_mean_tc_q8p_bf16(mode=2) failed");
+        }
+        ck(cudaStreamSynchronize(st), "sync gr_up_mean_tc_q8p_bf16");
+
+        const auto h_mix_ref = d_download(d_mix_ref, mix_elems);
+        std::vector<uint16_t> h_mix_ref_bf16(mix_elems);
+        for (size_t i = 0; i < mix_elems; ++i) h_mix_ref_bf16[i] = f32_to_bf16_rne(h_mix_ref[i]);
+        const auto h_act_ref = d_download(d_act_ref, act_b);
+
+        char tag[128];
+        std::snprintf(tag, sizeof(tag), "gr_up_bf16 mode0 rows=%d", rows);
+        verify_q8_act_bit_exact(d_download(d_act_m0, act_b), h_act_ref, rows, n_embd, tag);
+        std::snprintf(tag, sizeof(tag), "gr_up_bf16 mode1 rows=%d", rows);
+        verify_q8_act_bit_exact(d_download(d_act_m1, act_b), h_act_ref, rows, n_embd, tag);
+        verify_f32_bit_exact(d_download(d_mix_f32, mix_elems), h_mix_ref, tag);
+        std::snprintf(tag, sizeof(tag), "gr_up_bf16 mode2 rows=%d", rows);
+        verify_q8_act_bit_exact(d_download(d_act_m2, act_b), h_act_ref, rows, n_embd, tag);
+        verify_u16_bit_exact(d_download(d_mix_bf16, mix_elems), h_mix_ref_bf16, tag);
+
+        // Fail-closed checks
+        if (q4_gr_up_mean_tc_q8p_bf16(d_lo, d_wup, d_r_bf16, d_rs, d_wnorm, nullptr, 1, d_act_m1,
+                                     rows, n_embd, hc, k, st)) {
+            fail("q4_gr_up_mean_tc_q8p_bf16 accepted mode=1 with nullptr mixed");
+        }
+        if (q4_gr_up_mean_tc_q8p_bf16(d_lo, d_wup, d_r_bf16, d_rs, d_wnorm, d_mix_bf16, 3, d_act_m2,
+                                     rows, n_embd, hc, k, st)) {
+            fail("q4_gr_up_mean_tc_q8p_bf16 accepted invalid mixed_mode=3");
+        }
+        if (q4_gr_up_mean_tc_q8p_bf16(d_lo, d_wup, d_r_bf16, d_rs, d_wnorm, d_mix_bf16 + 1, 2, d_act_m2,
+                                     rows, n_embd, hc, k, st)) {
+            fail("q4_gr_up_mean_tc_q8p_bf16 accepted misaligned BF16 mixed");
+        }
+
+        cudaFree(d_lo);
+        cudaFree(d_r_bf16);
+        cudaFree(d_r_f32);
+        cudaFree(d_rs);
+        cudaFree(d_mix_ref);
+        cudaFree(d_mix_f32);
+        cudaFree(d_mix_bf16);
+        cudaFree(d_act_ref);
+        cudaFree(d_act_m0);
+        cudaFree(d_act_m1);
+        cudaFree(d_act_m2);
+    }
+
+    // 9d: q4_bf16_to_f32_inplace (scratch != nullptr & scratch == nullptr)
+    for (size_t n : {size_t(1), size_t(7), size_t(15), size_t(257), size_t(4096), size_t(131073)}) {
+        const auto h_raw = make_randn(n, rng, 2.0f);
+        std::vector<uint16_t> h_b(n);
+        std::vector<float> h_ref(n);
+        for (size_t i = 0; i < n; ++i) {
+            h_b[i] = f32_to_bf16_rne(h_raw[i]);
+            h_ref[i] = bf16_to_f32_bits(h_b[i]);
+        }
+        float* d_buf = d_alloc<float>(n);
+        uint16_t* d_scratch = d_alloc<uint16_t>(n);
+        for (bool use_scratch : {true, false}) {
+            ck(cudaMemsetAsync(d_buf, 0xCC, n * sizeof(float), st), "poison inplace");
+            ck(cudaMemcpyAsync(d_buf, h_b.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice, st), "H2D inplace");
+            q4_bf16_to_f32_inplace(d_buf, use_scratch ? static_cast<void*>(d_scratch) : nullptr, n, st);
+            ck(cudaStreamSynchronize(st), "sync inplace");
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "bf16_to_f32_inplace n=%zu scratch=%d", n, (int) use_scratch);
+            verify_f32_bit_exact(d_download(d_buf, n), h_ref, tag);
+        }
+        cudaFree(d_buf);
+        cudaFree(d_scratch);
+    }
+
+    cudaFree(d_wnorm);
+    cudaFree(d_wup);
+    std::printf("[PASS] test_gr_bf16_kernels (0-ULP gr_norm_bf16 x3, gr_up_bf16 mode 0/1/2, gr_write_bf16, inplace)\n");
+}
+
+// ============================================================================
+// Test 10: DenseTc BF16 prefill activation paths
+//   - DenseTc::mul_bf16_with_shgate_bf16 (USE_U4=true & fallback, router 0-ULP, shgate <1e-6)
+//   - Per-segment epi_override (mixed StoreBF16 + Store) & mul_q8_prepared(..., out_bf16=true)
+// ============================================================================
+void test_dense_tc_bf16_prefill(std::mt19937& rng, cudaStream_t st) {
+    constexpr int kTypeBF16 = 30;
+    void* blas = blas_create(st);
+    if (!blas) fail("blas_create returned nullptr");
+    DenseTc dtc(false);
+
+    // 10a: mul_bf16_with_shgate_bf16 (aligned n_in%8==0 USE_U4 path + 8B-aligned non-16B USE_U4=false fallback)
+    struct RouterCase { int n_in; int n_out; int rows; bool offset_s_8b; };
+    const RouterCase rcases[] = {
+        {2048, 256, 129, false},
+        {2048, 256, 256, false},
+        {512,  64,  131, true},
+    };
+    double worst_rel_l2 = 0.0;
+    for (const RouterCase& c : rcases) {
+        const auto h_w_f = make_randn(static_cast<size_t>(c.n_out) * c.n_in, rng, 0.3f);
+        std::vector<uint16_t> h_w(h_w_f.size());
+        for (size_t i = 0; i < h_w_f.size(); ++i) h_w[i] = f32_to_bf16_rne(h_w_f[i]);
+        const size_t s_pad = c.offset_s_8b ? 4u : 0u;
+        const auto h_s_f = make_randn(static_cast<size_t>(c.n_in), rng, 0.5f);
+        std::vector<uint16_t> h_s(s_pad + h_s_f.size(), 0u);
+        for (size_t i = 0; i < h_s_f.size(); ++i) h_s[s_pad + i] = f32_to_bf16_rne(h_s_f[i]);
+        const auto h_x_raw = make_randn(static_cast<size_t>(c.rows) * c.n_in, rng, 0.9f);
+        std::vector<uint16_t> h_x_bf16(h_x_raw.size());
+        std::vector<float> h_x_f32(h_x_raw.size());
+        for (size_t i = 0; i < h_x_raw.size(); ++i) {
+            h_x_bf16[i] = f32_to_bf16_rne(h_x_raw[i]);
+            h_x_f32[i] = bf16_to_f32_bits(h_x_bf16[i]);
+        }
+
+        std::vector<double> h_sg_ref(static_cast<size_t>(c.rows), 0.0);
+        for (int t = 0; t < c.rows; ++t) {
+            double acc = 0.0;
+            for (int k = 0; k < c.n_in; ++k) {
+                acc += static_cast<double>(h_x_f32[static_cast<size_t>(t) * c.n_in + k]) *
+                       static_cast<double>(bf16_to_f32_bits(h_s[s_pad + static_cast<size_t>(k)]));
+            }
+            h_sg_ref[static_cast<size_t>(t)] = acc;
+        }
+
+        uint16_t* d_w = d_upload(h_w);
+        uint16_t* d_s_base = d_upload(h_s);
+        const uint16_t* d_s = d_s_base + s_pad;
+        uint16_t* d_x_bf16 = d_upload(h_x_bf16);
+        float* d_x_f32 = d_upload(h_x_f32);
+        float* d_y_ref = d_alloc<float>(static_cast<size_t>(c.rows) * c.n_out);
+        float* d_y_got = d_alloc<float>(static_cast<size_t>(c.rows) * c.n_out);
+        float* d_sg_got = d_alloc<float>(static_cast<size_t>(c.rows));
+
+        if (!dtc.mul(blas, kTypeBF16, d_w, c.n_in, c.n_out, d_x_f32, d_y_ref, c.rows, st)) {
+            fail("mul(BF16) ref failed in 10a");
+        }
+        if (!dtc.mul_bf16_with_shgate_bf16(blas, d_w, c.n_in, c.n_out, d_s, d_x_bf16,
+                                           d_y_got, d_sg_got, c.rows, st)) {
+            fail("mul_bf16_with_shgate_bf16 failed");
+        }
+        ck(cudaStreamSynchronize(st), "sync mul_bf16_with_shgate_bf16");
+        char tag[128];
+        std::snprintf(tag, sizeof(tag), "mul_bf16_with_shgate_bf16 router (%dx%d n=%d)", c.n_in, c.n_out, c.rows);
+        verify_f32_bit_exact(d_download(d_y_got, static_cast<size_t>(c.rows) * c.n_out),
+                             d_download(d_y_ref, static_cast<size_t>(c.rows) * c.n_out), tag);
+
+        const auto h_sg = d_download(d_sg_got, static_cast<size_t>(c.rows));
+        double err_sq = 0.0, ref_sq = 0.0, max_abs = 0.0;
+        for (int t = 0; t < c.rows; ++t) {
+            const double diff = static_cast<double>(h_sg[static_cast<size_t>(t)]) - h_sg_ref[static_cast<size_t>(t)];
+            max_abs = std::max(max_abs, std::fabs(diff));
+            err_sq += diff * diff;
+            ref_sq += h_sg_ref[static_cast<size_t>(t)] * h_sg_ref[static_cast<size_t>(t)];
+        }
+        const double rel_l2 = (ref_sq > 0.0) ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+        worst_rel_l2 = std::max(worst_rel_l2, rel_l2);
+        if (rel_l2 > 1e-6 || max_abs > 1e-3) {
+            std::fprintf(stderr, "FAIL mul_bf16_with_shgate_bf16 shgate: max_abs=%.3e rel_l2=%.3e\n", max_abs, rel_l2);
+            std::exit(1);
+        }
+        // Fail-closed checks
+        if (c.n_in == 2048 && c.rows == 129) {
+            if (dtc.mul_bf16_with_shgate_bf16(blas, d_w, c.n_in, c.n_out, d_s, d_x_bf16 + 1,
+                                              d_y_got, d_sg_got, c.rows - 1, st)) {
+                fail("mul_bf16_with_shgate_bf16 accepted misaligned x_bf16");
+            }
+            if (dtc.mul_bf16_with_shgate_bf16(blas, d_w, c.n_in, c.n_out, d_s, d_x_bf16,
+                                              d_y_got, d_sg_got, 16, st)) {
+                fail("mul_bf16_with_shgate_bf16 accepted n < 32");
+            }
+        }
+        cudaFree(d_w);
+        cudaFree(d_s_base);
+        cudaFree(d_x_bf16);
+        cudaFree(d_x_f32);
+        cudaFree(d_y_ref);
+        cudaFree(d_y_got);
+        cudaFree(d_sg_got);
+    }
+
+    // 10b: Per-segment epi_override (seg0=StoreBF16, seg1=Store FP32) + mul_q8_prepared(out_bf16=true)
+    {
+        constexpr int n_in = 512;
+        constexpr int n_out0 = 256;
+        constexpr int n_out1 = 64;
+        constexpr int ntok = 129;
+        std::vector<BlockQ8_0> h_q0, h_q1;
+        make_q8_0(make_randn(static_cast<size_t>(n_out0) * n_in, rng, 0.7f), n_out0, n_in, h_q0);
+        make_q8_0(make_randn(static_cast<size_t>(n_out1) * n_in, rng, 0.7f), n_out1, n_in, h_q1);
+        void* d_q0 = d_upload(h_q0);
+        void* d_q1 = d_upload(h_q1);
+        uint8_t* d_p0 = d_alloc<uint8_t>(prefill_q8::q8_planes_bytes(n_out0, n_in));
+        uint8_t* d_p1 = d_alloc<uint8_t>(prefill_q8::q8_planes_bytes(n_out1, n_in));
+        prefill_q8::repack_q8_0_to_planes(d_q0, n_out0, n_in, d_p0, st);
+        prefill_q8::repack_q8_0_to_planes(d_q1, n_out1, n_in, d_p1, st);
+        float* d_x = d_upload(make_randn(static_cast<size_t>(ntok) * n_in, rng, 0.9f));
+        float* d_y0_ref = d_alloc<float>(static_cast<size_t>(ntok) * n_out0);
+        float* d_y1_ref = d_alloc<float>(static_cast<size_t>(ntok) * n_out1);
+        float* d_y0_bf16 = d_alloc<float>(static_cast<size_t>(ntok) * n_out0);
+        float* d_y1_f32 = d_alloc<float>(static_cast<size_t>(ntok) * n_out1);
+
+        const void* ws[2] = {d_p0, d_p1};
+        const float scs[2] = {1.0f, 0.5f};
+        const int outs[2] = {n_out0, n_out1};
+        float* ys_ref[2] = {d_y0_ref, d_y1_ref};
+        float* ys_mix[2] = {d_y0_bf16, d_y1_f32};
+        const bool seg_bf16[2] = {true, false};
+
+        if (!dtc.mul_q8_planes_multi(ws, scs, outs, ys_ref, 2, n_in, d_x, ntok, st)) {
+            fail("mul_q8_planes_multi ref failed in 10b");
+        }
+        if (!dtc.mul_q8_planes_multi(ws, scs, outs, ys_mix, 2, n_in, d_x, ntok, st, seg_bf16)) {
+            fail("mul_q8_planes_multi mixed seg_bf16 failed");
+        }
+        ck(cudaStreamSynchronize(st), "sync multi seg_bf16");
+        const auto h_y0_ref = d_download(d_y0_ref, static_cast<size_t>(ntok) * n_out0);
+        std::vector<uint16_t> h_y0_ref_bf16(h_y0_ref.size());
+        for (size_t i = 0; i < h_y0_ref.size(); ++i) h_y0_ref_bf16[i] = f32_to_bf16_rne(h_y0_ref[i]);
+        verify_u16_bit_exact(d_download(reinterpret_cast<const uint16_t*>(d_y0_bf16), h_y0_ref.size()),
+                             h_y0_ref_bf16, "multi seg_bf16 seg0 (StoreBF16)");
+        verify_f32_bit_exact(d_download(d_y1_f32, static_cast<size_t>(ntok) * n_out1),
+                             d_download(d_y1_ref, static_cast<size_t>(ntok) * n_out1),
+                             "multi seg_bf16 seg1 (FP32 Store)");
+
+        // mul_q8_planes_multi_prepared with seg_bf16 + mul_q8_prepared(out_bf16=true)
+        void* act = dtc.prepare_q8_act(ntok, n_in, n_out0, st);
+        prefill_q8::quantize_f32(d_x, ntok, n_in, n_in, act, st);
+        ck(cudaMemsetAsync(d_y0_bf16, 0xA5, static_cast<size_t>(ntok) * n_out0 * sizeof(float), st), "poison y0");
+        ck(cudaMemsetAsync(d_y1_f32, 0xA5, static_cast<size_t>(ntok) * n_out1 * sizeof(float), st), "poison y1");
+        if (!dtc.mul_q8_planes_multi_prepared(ws, scs, outs, ys_mix, 2, n_in, ntok, st, seg_bf16)) {
+            fail("mul_q8_planes_multi_prepared mixed seg_bf16 failed");
+        }
+        ck(cudaStreamSynchronize(st), "sync multi_prepared seg_bf16");
+        verify_u16_bit_exact(d_download(reinterpret_cast<const uint16_t*>(d_y0_bf16), h_y0_ref.size()),
+                             h_y0_ref_bf16, "multi_prepared seg_bf16 seg0");
+        verify_f32_bit_exact(d_download(d_y1_f32, static_cast<size_t>(ntok) * n_out1),
+                             d_download(d_y1_ref, static_cast<size_t>(ntok) * n_out1),
+                             "multi_prepared seg_bf16 seg1");
+
+        ck(cudaMemsetAsync(d_y0_bf16, 0x5A, static_cast<size_t>(ntok) * n_out0 * sizeof(float), st), "poison y0 single");
+        if (!dtc.mul_q8_prepared(static_cast<int>(prefill_q8::kTypeQ8Planes), d_p0, 1.0f, n_in, n_out0,
+                                 d_y0_bf16, ntok, st, nullptr, /*out_bf16=*/true)) {
+            fail("mul_q8_prepared(out_bf16=true) failed");
+        }
+        ck(cudaStreamSynchronize(st), "sync mul_q8_prepared out_bf16");
+        verify_u16_bit_exact(d_download(reinterpret_cast<const uint16_t*>(d_y0_bf16), h_y0_ref.size()),
+                             h_y0_ref_bf16, "mul_q8_prepared out_bf16=true");
+
+        cudaFree(d_q0);
+        cudaFree(d_q1);
+        cudaFree(d_p0);
+        cudaFree(d_p1);
+        cudaFree(d_x);
+        cudaFree(d_y0_ref);
+        cudaFree(d_y1_ref);
+        cudaFree(d_y0_bf16);
+        cudaFree(d_y1_f32);
+    }
+
+    blas_destroy(blas);
+    std::printf("[PASS] test_dense_tc_bf16_prefill (mul_bf16_with_shgate_bf16 rel_l2=%.2e, per-seg StoreBF16+Store 0-ULP)\n",
+                worst_rel_l2);
+}
+
+// ============================================================================
+// Test 11: GDN prompt BF16 input (q4_gdn_prompt_fused[_q8p]_bf16)
+// ============================================================================
+void test_gdn_prompt_bf16(std::mt19937& rng, cudaStream_t st) {
+    constexpr int s_dim = 128;
+    constexpr int k_heads = 16;
+    constexpr float eps = 1e-6f;
+    q4_gdn_prompt_override(1);
+
+    for (int v_heads : {32, 48}) {
+        const int d_inner = v_heads * s_dim;
+        const int conv_dim = 2 * k_heads * s_dim + d_inner;
+        const int qkv_stride = conv_dim + d_inner;
+        const int ab_stride = 2 * v_heads;
+
+        const auto h_cw = make_randn(static_cast<size_t>(conv_dim) * 4u, rng, 0.3f);
+        const auto h_dt = make_randn(static_cast<size_t>(v_heads), rng, 0.4f);
+        auto h_a = make_randn(static_cast<size_t>(v_heads), rng, 0.25f);
+        for (float& x : h_a) x = -std::fabs(x) - 0.05f;
+        const auto h_on = make_randn(static_cast<size_t>(s_dim), rng, 0.8f);
+
+        float* d_cw = d_upload(h_cw);
+        float* d_dt = d_upload(h_dt);
+        float* d_a = d_upload(h_a);
+        float* d_on = d_upload(h_on);
+
+        for (bool sigmoid_gate : {true, false}) {
+            for (int rows : {16, 129, 256}) {
+                const auto h_qg_raw = make_randn(static_cast<size_t>(rows) * qkv_stride, rng, 0.45f);
+                std::vector<uint16_t> h_qg_bf16(h_qg_raw.size());
+                std::vector<float> h_qg_f32(h_qg_raw.size());
+                for (size_t i = 0; i < h_qg_raw.size(); ++i) {
+                    h_qg_bf16[i] = f32_to_bf16_rne(h_qg_raw[i]);
+                    h_qg_f32[i] = bf16_to_f32_bits(h_qg_bf16[i]);
+                }
+                const auto h_ba = make_randn(static_cast<size_t>(rows) * ab_stride, rng, 0.4f);
+                const auto h_hist0 = make_randn(static_cast<size_t>(conv_dim) * 3u, rng, 0.35f);
+                const auto h_state0 = make_randn(static_cast<size_t>(v_heads) * s_dim * s_dim, rng, 0.15f);
+
+                const size_t wbytes = q4_gdn_prompt_work_bytes(rows, v_heads);
+                const size_t act_b = prefill_q8::act_bytes(rows, d_inner);
+
+                float* d_qg_f32 = d_upload(h_qg_f32);
+                uint16_t* d_qg_bf16 = d_upload(h_qg_bf16);
+                float* d_ba = d_upload(h_ba);
+                float* d_hist_ref = d_upload(h_hist0);
+                float* d_state_ref = d_upload(h_state0);
+                float* d_hist_got = d_upload(h_hist0);
+                float* d_state_got = d_upload(h_state0);
+                float* d_hist_f32 = d_upload(h_hist0);
+                float* d_state_f32 = d_upload(h_state0);
+                float* d_gate_tmp = d_alloc<float>(static_cast<size_t>(rows) * v_heads);
+                float* d_beta_tmp = d_alloc<float>(static_cast<size_t>(rows) * v_heads);
+                float* d_work = d_alloc<float>((wbytes + sizeof(float) - 1u) / sizeof(float));
+                float* d_out_ref = d_alloc<float>(static_cast<size_t>(rows) * d_inner);
+                float* d_out_got = d_alloc<float>(static_cast<size_t>(rows) * d_inner);
+                uint8_t* d_act_ref = d_alloc<uint8_t>(act_b);
+                uint8_t* d_act_got = d_alloc<uint8_t>(act_b);
+
+                ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison gdn_bf16 ref");
+                ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison gdn_bf16 got");
+
+                if (!q4_gdn_prompt_fused(d_qg_f32, qkv_stride, d_qg_f32 + conv_dim, qkv_stride,
+                                         d_ba + v_heads, d_ba, ab_stride, d_cw, d_hist_ref, d_dt, d_a,
+                                         d_state_ref, d_on, d_out_ref, d_gate_tmp, d_beta_tmp, d_work, wbytes,
+                                         s_dim, v_heads, k_heads, rows, eps, sigmoid_gate, st)) {
+                    fail("q4_gdn_prompt_fused ref failed");
+                }
+                prefill_q8::quantize_f32(d_out_ref, rows, d_inner, d_inner, d_act_ref, st);
+
+                if (!q4_gdn_prompt_fused_q8p_bf16(d_qg_bf16, qkv_stride, d_qg_bf16 + conv_dim, qkv_stride,
+                                                  d_ba + v_heads, d_ba, ab_stride, d_cw, d_hist_got, d_dt, d_a,
+                                                  d_state_got, d_on, d_act_got, d_gate_tmp, d_beta_tmp, d_work, wbytes,
+                                                  s_dim, v_heads, k_heads, rows, eps, sigmoid_gate, st)) {
+                    fail("q4_gdn_prompt_fused_q8p_bf16 failed");
+                }
+                if (!q4_gdn_prompt_fused_bf16(d_qg_bf16, qkv_stride, d_qg_bf16 + conv_dim, qkv_stride,
+                                              d_ba + v_heads, d_ba, ab_stride, d_cw, d_hist_f32, d_dt, d_a,
+                                              d_state_f32, d_on, d_out_got, d_gate_tmp, d_beta_tmp, d_work, wbytes,
+                                              s_dim, v_heads, k_heads, rows, eps, sigmoid_gate, st)) {
+                    fail("q4_gdn_prompt_fused_bf16 failed");
+                }
+                ck(cudaStreamSynchronize(st), "sync gdn bf16");
+
+                char tag[128];
+                std::snprintf(tag, sizeof(tag), "gdn_bf16 hv=%d sig=%d rows=%d", v_heads, (int) sigmoid_gate, rows);
+                verify_q8_act_bit_exact(d_download(d_act_got, act_b), d_download(d_act_ref, act_b), rows, d_inner, tag);
+                verify_f32_bit_exact(d_download(d_out_got, static_cast<size_t>(rows) * d_inner),
+                                     d_download(d_out_ref, static_cast<size_t>(rows) * d_inner), tag);
+                verify_f32_bit_exact(d_download(d_hist_got, h_hist0.size()),
+                                     d_download(d_hist_ref, h_hist0.size()), tag);
+                verify_f32_bit_exact(d_download(d_state_got, h_state0.size()),
+                                     d_download(d_state_ref, h_state0.size()), tag);
+                verify_f32_bit_exact(d_download(d_hist_f32, h_hist0.size()),
+                                     d_download(d_hist_ref, h_hist0.size()), tag);
+                verify_f32_bit_exact(d_download(d_state_f32, h_state0.size()),
+                                     d_download(d_state_ref, h_state0.size()), tag);
+
+                cudaFree(d_qg_f32);
+                cudaFree(d_qg_bf16);
+                cudaFree(d_ba);
+                cudaFree(d_hist_ref);
+                cudaFree(d_state_ref);
+                cudaFree(d_hist_got);
+                cudaFree(d_state_got);
+                cudaFree(d_hist_f32);
+                cudaFree(d_state_f32);
+                cudaFree(d_gate_tmp);
+                cudaFree(d_beta_tmp);
+                cudaFree(d_work);
+                cudaFree(d_out_ref);
+                cudaFree(d_out_got);
+                cudaFree(d_act_ref);
+                cudaFree(d_act_got);
+            }
+        }
+        cudaFree(d_cw);
+        cudaFree(d_dt);
+        cudaFree(d_a);
+        cudaFree(d_on);
+    }
+    q4_gdn_prompt_override(-1);
+    std::printf("[PASS] test_gdn_prompt_bf16 (0-ULP bitwise q8p_bf16 + fused_bf16, HV=32/48, sigmoid+SiLU, conv_hist+state)\n");
+}
+
+// ============================================================================
+// Test 12: QSA BF16 prefill consumers
+//   - q4_head_norm_rope_bf16 vs bf16->f32 + head_norm_rope (0-ULP)
+//   - q4_mul_sigmoid_bf16_gate vs bf16->f32 + mul_sigmoid (0-ULP)
+//   - q4_qsa_attend_v3(..., qg_bf16=true) on Q8 & NVFP4 KV (direct q8p & FP32 out, chunked off > 0)
+// ============================================================================
+void test_qsa_bf16_consumers(std::mt19937& rng, cudaStream_t st) {
+    constexpr int dim = 256;
+    constexpr int n_rot = 64;
+    constexpr int n_kv = 2;
+    constexpr int n_head = 16;
+    constexpr int hq = n_head * dim;
+    constexpr float theta_scale = 0.70710678f;
+    constexpr float eps = 1e-6f;
+
+    // 12a: q4_head_norm_rope_bf16 (K stride=dim and QG stride=2*dim) + q4_mul_sigmoid_bf16_gate
+    {
+        const auto h_wn = make_randn(dim, rng, 0.9f);
+        float* d_wn = d_upload(h_wn);
+        for (int heads : {n_kv, n_head}) {
+            const int x_stride = (heads == n_head) ? (2 * dim) : dim;
+            for (int rows : {1, 17, 129, 256}) {
+                const size_t x_elems = static_cast<size_t>(rows) * heads * x_stride;
+                const size_t y_elems = static_cast<size_t>(rows) * heads * dim;
+                const auto h_x_raw = make_randn(x_elems, rng, 1.1f);
+                std::vector<uint16_t> h_x_bf16(x_elems);
+                std::vector<float> h_x_f32(x_elems);
+                for (size_t i = 0; i < x_elems; ++i) {
+                    h_x_bf16[i] = f32_to_bf16_rne(h_x_raw[i]);
+                    h_x_f32[i] = bf16_to_f32_bits(h_x_bf16[i]);
+                }
+                uint16_t* d_x_bf16 = d_upload(h_x_bf16);
+                float* d_x_f32 = d_upload(h_x_f32);
+                float* d_y_ref = d_alloc<float>(y_elems);
+                float* d_y_got = d_alloc<float>(y_elems);
+
+                const int64_t pos = (rows == 129) ? 4096 : 17;
+                head_norm_rope(d_x_f32, x_stride, d_wn, d_y_ref, dim, heads, n_rot, theta_scale, pos, rows, eps, st);
+                q4_head_norm_rope_bf16(d_x_bf16, x_stride, d_wn, d_y_got, dim, heads, n_rot, theta_scale, pos, rows, eps, st);
+                ck(cudaStreamSynchronize(st), "sync head_norm_rope_bf16");
+                char tag[128];
+                std::snprintf(tag, sizeof(tag), "head_norm_rope_bf16 heads=%d str=%d rows=%d", heads, x_stride, rows);
+                verify_f32_bit_exact(d_download(d_y_got, y_elems), d_download(d_y_ref, y_elems), tag);
+
+                if (heads == n_head) {
+                    const auto h_att = make_randn(y_elems, rng, 0.8f);
+                    float* d_a_ref = d_upload(h_att);
+                    float* d_a_got = d_upload(h_att);
+                    mul_sigmoid(d_a_ref, d_x_f32 + dim, dim, rows * heads, 2 * dim, false, st);
+                    q4_mul_sigmoid_bf16_gate(d_a_got, d_x_bf16 + dim, dim, rows * heads, 2 * dim, st);
+                    ck(cudaStreamSynchronize(st), "sync mul_sigmoid_bf16_gate");
+                    std::snprintf(tag, sizeof(tag), "mul_sigmoid_bf16_gate rows=%d", rows);
+                    verify_f32_bit_exact(d_download(d_a_got, y_elems), d_download(d_a_ref, y_elems), tag);
+                    cudaFree(d_a_ref);
+                    cudaFree(d_a_got);
+                }
+
+                cudaFree(d_x_bf16);
+                cudaFree(d_x_f32);
+                cudaFree(d_y_ref);
+                cudaFree(d_y_got);
+            }
+        }
+        cudaFree(d_wn);
+
+        // Regression test: rows > 65535 (CUDA grid.y hardware limit) must succeed with 0-ULP parity.
+        {
+            constexpr int big_rows = 65536;
+            constexpr int big_n = 16;
+            constexpr int big_g_stride = 32;
+            const size_t y_n = static_cast<size_t>(big_rows) * big_n;
+            const size_t g_n = static_cast<size_t>(big_rows) * big_g_stride;
+            std::vector<float> h_y(y_n);
+            std::vector<uint16_t> h_g_bf16(g_n);
+            std::vector<float> h_g_f32(g_n);
+            for (size_t i = 0; i < y_n; ++i) {
+                h_y[i] = static_cast<float>(static_cast<int>(i % 97u) - 48) * 0.05f;
+            }
+            for (size_t i = 0; i < g_n; ++i) {
+                const uint16_t b = f32_to_bf16_rne(static_cast<float>(static_cast<int>(i % 131u) - 65) * 0.04f);
+                h_g_bf16[i] = b;
+                h_g_f32[i] = bf16_to_f32_bits(b);
+            }
+            float* d_y_ref = d_upload(h_y);
+            float* d_y_got = d_upload(h_y);
+            float* d_g_f32 = d_upload(h_g_f32);
+            uint16_t* d_g_bf16 = d_upload(h_g_bf16);
+            mul_sigmoid(d_y_ref, d_g_f32 + big_n, big_n, big_rows, big_g_stride, false, st);
+            q4_mul_sigmoid_bf16_gate(d_y_got, d_g_bf16 + big_n, big_n, big_rows, big_g_stride, st);
+            ck(cudaStreamSynchronize(st), "sync mul_sigmoid_bf16_gate rows=65536");
+            verify_f32_bit_exact(d_download(d_y_got, y_n), d_download(d_y_ref, y_n),
+                                 "mul_sigmoid_bf16_gate rows=65536");
+            cudaFree(d_y_ref);
+            cudaFree(d_y_got);
+            cudaFree(d_g_f32);
+            cudaFree(d_g_bf16);
+        }
+    }
+
+    // 12b: q4_qsa_attend_v3(..., qg_bf16=true) on both Q8 and NVFP4 KV (direct q8p & FP32 out, chunked)
+    {
+        constexpr int kv_rows = 512;
+        constexpr int sel_cap = 128;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        const size_t kv_elems = static_cast<size_t>(kv_rows) * static_cast<size_t>(n_kv * dim);
+        float* d_kf = d_upload(make_randn(kv_elems, rng, 0.7f));
+        float* d_vf = d_upload(make_randn(kv_elems, rng, 0.6f));
+
+        const size_t rs_q8 = static_cast<size_t>(n_kv * dim);
+        int8_t* d_kq8_c = d_alloc<int8_t>(static_cast<size_t>(kv_rows) * rs_q8);
+        uint16_t* d_kq8_s = d_alloc<uint16_t>(static_cast<size_t>(kv_rows) * (rs_q8 >> 5));
+        int8_t* d_vq8_c = d_alloc<int8_t>(static_cast<size_t>(kv_rows) * rs_q8);
+        uint16_t* d_vq8_s = d_alloc<uint16_t>(static_cast<size_t>(kv_rows) * (rs_q8 >> 5));
+        store_q8(d_kf, d_kq8_c, d_kq8_s, static_cast<int>(rs_q8), 0, kv_rows, st);
+        store_q8(d_vf, d_vq8_c, d_vq8_s, static_cast<int>(rs_q8), 0, kv_rows, st);
+        const Kvq8 kq8{d_kq8_c, d_kq8_s, rs_q8};
+        const Kvq8 vq8{d_vq8_c, d_vq8_s, rs_q8};
+
+        const size_t nv4_row_b = kv_nvfp4_bytes_per_row(n_kv, dim);
+        uint8_t* d_knv4 = d_alloc<uint8_t>(static_cast<size_t>(kv_rows) * nv4_row_b);
+        uint8_t* d_vnv4 = d_alloc<uint8_t>(static_cast<size_t>(kv_rows) * nv4_row_b);
+        q4_kv_store_nvfp4(d_kf, d_vf, d_knv4, d_vnv4, n_kv, dim, 0, kv_rows, st, 0);
+        ck(cudaStreamSynchronize(st), "sync qsa bf16 kv");
+
+        q4_qsa_v3_override(1);
+        q4_qsa_union_override(0);
+        q4_qsa_pair_q8_override(1);
+        q4_qsa_pair_nvfp4_override(1);
+
+        const int total_rows = 130;   // chunked: 64 + 66
+        const int chunks[2] = {64, 66};
+        const auto h_q = make_randn(static_cast<size_t>(total_rows) * hq, rng, 0.8f);
+        const auto h_qg_raw = make_randn(static_cast<size_t>(total_rows) * (2 * hq), rng, 1.0f);
+        std::vector<uint16_t> h_qg_bf16(h_qg_raw.size());
+        std::vector<float> h_qg_f32(h_qg_raw.size());
+        for (size_t i = 0; i < h_qg_raw.size(); ++i) {
+            h_qg_bf16[i] = f32_to_bf16_rne(h_qg_raw[i]);
+            h_qg_f32[i] = bf16_to_f32_bits(h_qg_bf16[i]);
+        }
+        std::vector<int32_t> h_sel_ids(static_cast<size_t>(total_rows) * sel_cap, 0);
+        std::vector<int32_t> h_sel_cnt(static_cast<size_t>(total_rows), 0);
+        for (int r = 0; r < total_rows; ++r) {
+            const int cnt = 48 + (r % 64);
+            h_sel_cnt[r] = cnt;
+            std::vector<int32_t> pool(kv_rows);
+            std::iota(pool.begin(), pool.end(), 0);
+            std::shuffle(pool.begin(), pool.end(), rng);
+            pool.resize(static_cast<size_t>(cnt));
+            std::sort(pool.begin(), pool.end());
+            std::memcpy(&h_sel_ids[static_cast<size_t>(r) * sel_cap], pool.data(),
+                        static_cast<size_t>(cnt) * sizeof(int32_t));
+        }
+
+        float* d_q = d_upload(h_q);
+        float* d_qg_f32 = d_upload(h_qg_f32);
+        uint16_t* d_qg_bf16 = d_upload(h_qg_bf16);
+        int32_t* d_sel_ids = d_upload(h_sel_ids);
+        int32_t* d_sel_cnt = d_upload(h_sel_cnt);
+        float* d_part = d_alloc<float>(static_cast<size_t>(total_rows) * 1024u);
+        float* d_out_ref = d_alloc<float>(static_cast<size_t>(total_rows) * hq);
+        float* d_out_got = d_alloc<float>(static_cast<size_t>(total_rows) * hq);
+        const size_t act_b = prefill_q8::act_bytes(total_rows, hq);
+        uint8_t* d_act_ref = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_got = d_alloc<uint8_t>(act_b);
+
+        for (bool use_nvfp4 : {false, true}) {
+            ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison qsa_bf16 ref");
+            ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison qsa_bf16 got");
+            int off = 0;
+            for (int m : chunks) {
+                const float* qg_ref_sub = d_qg_f32 + static_cast<size_t>(off) * (2 * hq);
+                const float* qg_bf16_sub =
+                    reinterpret_cast<const float*>(d_qg_bf16 + static_cast<size_t>(off) * (2 * hq));
+                const bool ok_ref = use_nvfp4
+                    ? q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
+                                       d_knv4, d_vnv4, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                       d_sel_cnt + off, d_out_ref + static_cast<size_t>(off) * hq, d_part,
+                                       static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                       qg_ref_sub, nullptr, kv_rows)
+                    : q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, kq8, vq8,
+                                       nullptr, nullptr, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                       d_sel_cnt + off, d_out_ref + static_cast<size_t>(off) * hq, d_part,
+                                       static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                       qg_ref_sub, nullptr, kv_rows);
+                const bool ok_f32 = use_nvfp4
+                    ? q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
+                                       d_knv4, d_vnv4, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                       d_sel_cnt + off, d_out_got + static_cast<size_t>(off) * hq, d_part,
+                                       static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                       qg_bf16_sub, nullptr, kv_rows
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , nullptr
+#endif
+                                       , /*sel_sorted=*/true, nullptr, 0, 0, /*qg_bf16=*/true)
+                    : q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, kq8, vq8,
+                                       nullptr, nullptr, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                       d_sel_cnt + off, d_out_got + static_cast<size_t>(off) * hq, d_part,
+                                       static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                       qg_bf16_sub, nullptr, kv_rows
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , nullptr
+#endif
+                                       , /*sel_sorted=*/true, nullptr, 0, 0, /*qg_bf16=*/true);
+                const bool ok_q8p = use_nvfp4
+                    ? q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
+                                       d_knv4, d_vnv4, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                       d_sel_cnt + off, nullptr, d_part,
+                                       static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                       qg_bf16_sub, nullptr, kv_rows
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , nullptr
+#endif
+                                       , /*sel_sorted=*/true, d_act_got, total_rows, off, /*qg_bf16=*/true)
+                    : q4_qsa_attend_v3(d_q + static_cast<size_t>(off) * hq, nullptr, nullptr, kq8, vq8,
+                                       nullptr, nullptr, d_sel_ids + static_cast<size_t>(off) * sel_cap, sel_cap,
+                                       d_sel_cnt + off, nullptr, d_part,
+                                       static_cast<size_t>(total_rows) * 1024u, dim, n_head, n_kv, m, scale, 0, st,
+                                       qg_bf16_sub, nullptr, kv_rows
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , nullptr
+#endif
+                                       , /*sel_sorted=*/true, d_act_got, total_rows, off, /*qg_bf16=*/true);
+                if (!ok_ref || !ok_f32 || !ok_q8p) fail("q4_qsa_attend_v3 qg_bf16 returned false");
+                off += m;
+            }
+            prefill_q8::quantize_f32(d_out_ref, total_rows, hq, hq, d_act_ref, st);
+            prefill_q8::zero_act_scale_tail(d_act_got, total_rows, hq, st);
+            ck(cudaStreamSynchronize(st), "sync qsa qg_bf16");
+
+            char tag[128];
+            std::snprintf(tag, sizeof(tag), "qsa_v3 qg_bf16 fmt=%s", use_nvfp4 ? "nvfp4" : "q8");
+            verify_f32_bit_exact(d_download(d_out_got, static_cast<size_t>(total_rows) * hq),
+                                 d_download(d_out_ref, static_cast<size_t>(total_rows) * hq), tag);
+            verify_q8_act_bit_exact(d_download(d_act_got, act_b), d_download(d_act_ref, act_b), total_rows, hq, tag);
+        }
+
+        q4_qsa_v3_override(-1);
+        q4_qsa_union_override(-1);
+        q4_qsa_pair_q8_override(-1);
+        q4_qsa_pair_nvfp4_override(-1);
+
+        cudaFree(d_kf);
+        cudaFree(d_vf);
+        cudaFree(d_kq8_c);
+        cudaFree(d_kq8_s);
+        cudaFree(d_vq8_c);
+        cudaFree(d_vq8_s);
+        cudaFree(d_knv4);
+        cudaFree(d_vnv4);
+        cudaFree(d_q);
+        cudaFree(d_qg_f32);
+        cudaFree(d_qg_bf16);
+        cudaFree(d_sel_ids);
+        cudaFree(d_sel_cnt);
+        cudaFree(d_part);
+        cudaFree(d_out_ref);
+        cudaFree(d_out_got);
+        cudaFree(d_act_ref);
+        cudaFree(d_act_got);
+    }
+
+    std::printf("[PASS] test_qsa_bf16_consumers (0-ULP head_norm_rope_bf16, mul_sigmoid_bf16_gate, qsa_v3 qg_bf16 q8+nvfp4)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1152,6 +2191,10 @@ int main() {
     test_dense_tc_pretransposed_scales(rng, st);
     test_gr_up_mean_tc_q8p(rng, st);
     test_mul_bf16_with_shgate(rng, st);
+    test_gr_bf16_kernels(rng, st);
+    test_dense_tc_bf16_prefill(rng, st);
+    test_gdn_prompt_bf16(rng, st);
+    test_qsa_bf16_consumers(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL PASS\n");

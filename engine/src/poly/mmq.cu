@@ -139,6 +139,10 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int type, int64
     ck("mmq quantize");
 }
 
+bool Mmq::quantize_bf16(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+    return false;
+}
+
 bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
 
 void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t,

@@ -152,6 +152,34 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
 void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
                              float* rs, float* xn, void* q8_act, int n_embd, int hc, int rows, float eps,
                              void* stream);
+/// Native BF16 residual variant of q4_gr_norm_rs_q8_planes (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1):
+/// - When `r_f32_init != nullptr` (layer entry, `block_out == nullptr`): reads FP32 `r_f32_init`, stores BF16 into
+///   `r_bf16`, and computes `rs` + `q8_act` in one launch.
+/// - When `r_f32_init == nullptr`: reads/updates BF16 `r_bf16` (optionally adding FP32 or BF16 `block_out`), and
+///   computes `rs` + `q8_act` with 8 BF16/thread `uint4` memory access (STACK:0 LOCAL:0).
+void q4_gr_norm_rs_q8_planes_bf16(uint16_t* r_bf16, const float* r_f32_init, const void* block_out, bool bo_bf16,
+                                  const float* prev_inject, const float* w_norm, float* rs, void* q8_act,
+                                  int n_embd, int hc, int rows, float eps, void* stream);
+/// Fused HC up projection + gated stream mean + direct prefill_q8 emission reading BF16 residual `r_bf16`
+/// (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1, sm_80+ CUDA, hc == 4, cp.async.cg 2-barrier staging, STACK:0 LOCAL:0).
+/// `mixed_mode`: 0 = skip writing `mixed`, 1 = write FP32 `mixed`, 2 = write BF16 `mixed`.
+bool q4_gr_up_mean_tc_q8p_bf16(const uint16_t* lo, const uint16_t* wup, const uint16_t* r_bf16, const float* rs,
+                               const float* w_norm, void* mixed, int mixed_mode, void* q8p_out,
+                               int n, int n_embd, int hc, int k, void* stream);
+/// Fused BF16 residual + FP32 block_out -> FP32 residual write (materializes final FP32 `r_f32` at layer boundary
+/// in a single launch, STACK:0 LOCAL:0).
+void q4_gr_write_bf16_to_f32(const uint16_t* r_bf16, const float* block_out, const float* inject,
+                             float* r_f32, int n_embd, int hc, int rows, void* stream);
+/// Safe in-place BF16 -> FP32 expansion of `n` elements in `buf` (uses `scratch` >= n*2 bytes for fast out-of-place
+/// copy+convert when non-null, or a race-free single-CTA high-to-low reverse kernel when `scratch == nullptr`).
+void q4_bf16_to_f32_inplace(float* buf, void* scratch, size_t n, void* stream);
+/// BF16-input per-head RMSNorm + RoPE (matches head_norm_rope bit-for-bit on BF16 input rows, STACK:0 LOCAL:0).
+void q4_head_norm_rope_bf16(const uint16_t* x_bf16, int x_stride, const float* w, float* y, int dim, int heads,
+                            int n_rot, float theta_scale, int64_t pos, int rows, float eps, void* stream,
+                            const float* freq = nullptr, const int32_t* axes = nullptr, int sections = 1,
+                            const long long* at = nullptr);
+/// In-place `y[row, i] *= sigmoid(bf16_to_f32(gate_bf16[row * g_stride + i]))` (matches mul_sigmoid on BF16 gates).
+void q4_mul_sigmoid_bf16_gate(float* y, const uint16_t* gate_bf16, int n, int rows, int g_stride, void* stream);
 #endif
 /// The up projection (whole, BF16: wup [hc * n_embd][k]) and the gated stream mean (q4_gr_gate_mean_quant, with xn
 /// recomputed from r, rs and w_norm) in one kernel for a prompt batch (sm_80+ CUDA, hc 4): the gate is never written.
@@ -1442,7 +1470,8 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       , const QsaKv2Seg* pfx = nullptr
 #endif
                       , bool sel_sorted = true,
-                      void* q8p_act = nullptr, int64_t q8p_total_rows = 0, int q8p_row_off = 0);
+                      void* q8p_act = nullptr, int64_t q8p_total_rows = 0, int q8p_row_off = 0,
+                      bool qg_bf16 = false);
 #if defined(STRATA_POLY_HAS_KV_COW)
 inline bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
@@ -1499,6 +1528,22 @@ bool q4_gdn_prompt_fused_q8p(const float* qkv_in, int qkv_stride, const float* z
                              float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                              int s_dim, int v_heads, int k_heads, int rows, float eps,
                              bool sigmoid_gate, void* stream);
+/// Native BF16-input variants of q4_gdn_prompt_fused[_q8p] (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1):
+/// reads BF16 `qkv_in` and `z_in` (keeping `alpha_in`, `beta_in`, `hist`, `conv_w`, and `state` in FP32).
+bool q4_gdn_prompt_fused_bf16(const uint16_t* qkv_in, int qkv_stride, const uint16_t* z_in, int z_stride,
+                              const float* alpha_in, const float* beta_in, int ab_stride,
+                              const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                              float* state, const float* o_norm, float* out,
+                              float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                              int s_dim, int v_heads, int k_heads, int rows, float eps,
+                              bool sigmoid_gate, void* stream);
+bool q4_gdn_prompt_fused_q8p_bf16(const uint16_t* qkv_in, int qkv_stride, const uint16_t* z_in, int z_stride,
+                                  const float* alpha_in, const float* beta_in, int ab_stride,
+                                  const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                                  float* state, const float* o_norm, void* q8p_out,
+                                  float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                                  int s_dim, int v_heads, int k_heads, int rows, float eps,
+                                  bool sigmoid_gate, void* stream);
 
 // ---- 11. Opt-in CUDA SM80+ QSA Select V2 (TC Scoring, Partitioned Prompt Top-K, Cluster/Reg Decode Top-K) ----
 

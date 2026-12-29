@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::poly {
 namespace {
@@ -231,9 +232,9 @@ struct PrepareShared {
     float sumsq[NTH / 32][CK];
 };
 
-template <int HV>
+template <int HV, bool IN_BF16 = false>
 __global__ void __launch_bounds__(NTH, 2)
-gdn_prepare_kernel(const float* __restrict__ hist, const float* __restrict__ qkv, int qkv_stride,
+gdn_prepare_kernel(const float* __restrict__ hist, const void* __restrict__ qkv, int qkv_stride,
                    const float* __restrict__ conv_w, const float* __restrict__ gate,
                    const float* __restrict__ beta, float eps, int T,
                    QkChunk* __restrict__ qk_out, Control* __restrict__ ctl_out) {
@@ -247,11 +248,19 @@ gdn_prepare_kernel(const float* __restrict__ hist, const float* __restrict__ qkv
     const int col = tid & (S - 1), ch = (tid < S ? 0 : HK * S) + qh * S + col;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
     const float w[4] = {wv.x, wv.y, wv.z, wv.w};
-    auto input = [&](int t) { return t >= 0 ? qkv[(int64_t) t * qkv_stride + ch] : hist[ch * 3 + t + 3]; };
+    auto load_qkv = [&](int t) -> float {
+        const int64_t idx = (int64_t) t * qkv_stride + ch;
+        if constexpr (IN_BF16) {
+            return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(qkv)[idx]);
+        } else {
+            return reinterpret_cast<const float*>(qkv)[idx];
+        }
+    };
+    auto input = [&](int t) { return t >= 0 ? load_qkv(t) : hist[ch * 3 + t + 3]; };
     float x0 = input(start - 3), x1 = input(start - 2), x2 = input(start - 1), v[CK];
 #pragma unroll
     for (int r = 0; r < CK; ++r) {
-        const float x = r < length ? qkv[(int64_t) (start + r) * qkv_stride + ch] : 0.0f;
+        const float x = r < length ? load_qkv(start + r) : 0.0f;
         v[r] = r < length ? conv_silu_f32(x0, x1, x2, x, w) : 0.0f;
         x0 = x1;
         x1 = x2;
@@ -383,16 +392,17 @@ struct alignas(16) ControlTile {
 };
 static_assert(sizeof(QkTile) == sizeof(QkChunk) && sizeof(ControlTile) == 2176, "tile sizes");
 
-template <int DV>
+template <int DV, bool IN_BF16 = false>
 struct alignas(16) Stage {
+    using ValT = typename std::conditional<IN_BF16, __nv_bfloat16, float>::type;
     QkTile qk;
     ControlTile control;
-    float value[CK * DV];
+    ValT value[CK * DV];
 };
 
-template <int DV>
+template <int DV, bool IN_BF16 = false>
 struct ChunkShared {
-    Stage<DV> stage[ST];
+    Stage<DV, IN_BF16> stage[ST];
     uint64_t full[ST];
     uint64_t empty[ST];
 };
@@ -405,15 +415,16 @@ __device__ __forceinline__ int value_index(int row, int col) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-template <int HV, int DV>
-__device__ __forceinline__ void produce(ChunkShared<DV>& sm, const float* __restrict__ qkv, int qkv_stride,
+template <int HV, int DV, bool IN_BF16 = false>
+__device__ __forceinline__ void produce(ChunkShared<DV, IN_BF16>& sm, const void* __restrict__ qkv, int qkv_stride,
                                         const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
                                         int head, int vstart, int chunks, int T, int lane) {
-    constexpr int PER_ROW = (DV * (int) sizeof(float)) / 16;
-    constexpr int EL = 16 / (int) sizeof(float);
+    using ValT = typename std::conditional<IN_BF16, __nv_bfloat16, float>::type;
+    constexpr int PER_ROW = (DV * (int) sizeof(ValT)) / 16;
+    constexpr int EL = 16 / (int) sizeof(ValT);
     const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
     const Control* csrc = ctl + (int64_t) head * chunks;
-    const float* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    const ValT* vsrc = reinterpret_cast<const ValT*>(qkv) + 2 * HK * S + head * S + vstart;
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk % ST;
         if (chunk >= ST) {
@@ -421,7 +432,7 @@ __device__ __forceinline__ void produce(ChunkShared<DV>& sm, const float* __rest
             mbar_wait(&sm.empty[slot], prev_p);
             mbar_wait(&sm.full[slot], prev_p);   // already complete; satisfies per-thread arrive->wait order
         }
-        Stage<DV>& st = sm.stage[slot];
+        Stage<DV, IN_BF16>& st = sm.stage[slot];
         const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
         uint4* qd = reinterpret_cast<uint4*>(&st.qk);
 #pragma unroll
@@ -440,8 +451,9 @@ __device__ __forceinline__ void produce(ChunkShared<DV>& sm, const float* __rest
     }
 }
 
-template <int HV, int DV>
-__device__ __forceinline__ void consume(ChunkShared<DV>& sm, float* __restrict__ state, const float* __restrict__ hist,
+template <int HV, int DV, bool IN_BF16 = false>
+__device__ __forceinline__ void consume(ChunkShared<DV, IN_BF16>& sm, float* __restrict__ state,
+                                        const float* __restrict__ hist,
                                         const float* __restrict__ conv_w, __nv_bfloat16* __restrict__ y,
                                         int head, int vstart, int chunks, int T, int warp, int lane) {
     constexpr int MT = S / 16;
@@ -483,7 +495,7 @@ __device__ __forceinline__ void consume(ChunkShared<DV>& sm, float* __restrict__
         }
         mbar_wait(&sm.full[slot], (chunk / ST) & 1);
         if (lane == 0 && chunk >= ST) mbar_wait(&sm.empty[slot], ((chunk / ST) - 1) & 1);
-        const Stage<DV>& sg = sm.stage[slot];
+        const Stage<DV, IN_BF16>& sg = sm.stage[slot];
         const ControlTile& p = sg.control;
 
         float hist_acc[4] = {}, pred[4] = {};
@@ -498,13 +510,20 @@ __device__ __forceinline__ void consume(ChunkShared<DV>& sm, float* __restrict__
             mma_bf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
         }
 
+        auto load_v2 = [&](int row_idx) -> float2 {
+            if constexpr (IN_BF16) {
+                return __bfloat1622float2(
+                    *reinterpret_cast<const __nv_bfloat162*>(sg.value + value_index<DV>(row_idx, col)));
+            } else {
+                return *reinterpret_cast<const float2*>(sg.value + value_index<DV>(row_idx, col));
+            }
+        };
         float2 x[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int row = g - 3 + i;
-            x[i] = row >= 0 ? *reinterpret_cast<const float2*>(sg.value + value_index<DV>(row, col))
-                            : (row == -3 ? prev[0] : (row == -2 ? prev[1] : prev[2]));
-            x[4 + i] = *reinterpret_cast<const float2*>(sg.value + value_index<DV>(g + 5 + i, col));
+            x[i] = row >= 0 ? load_v2(row) : (row == -3 ? prev[0] : (row == -2 ? prev[1] : prev[2]));
+            x[4 + i] = load_v2(g + 5 + i);
         }
         last = x[7];
         const bool live0 = chunk * CK + g < T;
@@ -563,16 +582,16 @@ __device__ __forceinline__ void consume(ChunkShared<DV>& sm, float* __restrict__
 }
 #endif
 
-template <int HV, int DV>
+template <int HV, int DV, bool IN_BF16 = false>
 __global__ void __launch_bounds__((DV / 8 + 1) * 32)
 gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ hist,
-                 const float* __restrict__ qkv, int qkv_stride,
+                 const void* __restrict__ qkv, int qkv_stride,
                  const float* __restrict__ conv_w, const QkChunk* __restrict__ qk,
                  const Control* __restrict__ ctl, __nv_bfloat16* __restrict__ y, int T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NC = DV / 8;
     extern __shared__ __align__(16) unsigned char backing[];
-    auto& sm = *reinterpret_cast<ChunkShared<DV>*>(backing);
+    auto& sm = *reinterpret_cast<ChunkShared<DV, IN_BF16>*>(backing);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
     const int chunks = (T + CK - 1) / CK;
@@ -587,16 +606,16 @@ gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ hist,
 #endif
     }
     __syncthreads();
-    if (warp == NC) produce<HV, DV>(sm, qkv, qkv_stride, qk, ctl, head, vstart, chunks, T, lane);
-    else consume<HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
+    if (warp == NC) produce<HV, DV, IN_BF16>(sm, qkv, qkv_stride, qk, ctl, head, vstart, chunks, T, lane);
+    else consume<HV, DV, IN_BF16>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
     __syncthreads();
 #endif
 }
 
 // ---- 4. Conv history update + fused gated output RMSNorm (sigmoid for Qwen4, SiLU for Qwen3.5) ----
 
-template <int HV>
-__global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
+template <int HV, bool IN_BF16 = false>
+__global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const void* __restrict__ qkv,
                                      int qkv_stride, int64_t T) {
     constexpr int C = conv_channels<HV>();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -605,7 +624,16 @@ __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __re
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const int64_t t = T - 3 + k;
-        v[k] = t >= 0 ? qkv[t * qkv_stride + c] : hist[c * 3 + (int) (t + 3)];
+        if (t >= 0) {
+            const int64_t idx = t * qkv_stride + c;
+            if constexpr (IN_BF16) {
+                v[k] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(qkv)[idx]);
+            } else {
+                v[k] = reinterpret_cast<const float*>(qkv)[idx];
+            }
+        } else {
+            v[k] = hist[c * 3 + (int) (t + 3)];
+        }
     }
     hist[c * 3 + 0] = v[0];
     hist[c * 3 + 1] = v[1];
@@ -614,9 +642,9 @@ __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __re
 
 constexpr int kNormWarps = 16;
 
-template <int HV, bool SIGMOID_GATE>
+template <int HV, bool SIGMOID_GATE, bool Z_BF16 = false>
 __global__ void __launch_bounds__(kNormWarps * 32)
-gdn_out_norm_kernel(const float* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
+gdn_out_norm_kernel(const void* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
                     const __nv_bfloat16* __restrict__ y, float* __restrict__ out) {
     constexpr int kNormHeads = (HV + kNormWarps - 1) / kNormWarps;
     const int64_t t = blockIdx.x;
@@ -641,16 +669,17 @@ gdn_out_norm_kernel(const float* __restrict__ z, int z_stride, const float* __re
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int col = lane + 32 * k;
-            const float zv = z[z_base + col];
+            const float zv = Z_BF16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(z)[z_base + col])
+                                    : reinterpret_cast<const float*>(z)[z_base + col];
             const float g = SIGMOID_GATE ? sigm_fast(zv) : (zv * sigm_fast(zv));
             out[y_base + col] = oc[k] * inv * gamma[col] * g;
         }
     }
 }
 
-template <int HV, bool SIGMOID_GATE>
+template <int HV, bool SIGMOID_GATE, bool Z_BF16 = false>
 __global__ void __launch_bounds__(kNormWarps * 32)
-gdn_out_norm_q8p_kernel(const float* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
+gdn_out_norm_q8p_kernel(const void* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
                         const __nv_bfloat16* __restrict__ y, int8_t* __restrict__ codes,
                         float* __restrict__ scales, int rows, int64_t sc_ld) {
     constexpr int kNormHeads = (HV + kNormWarps - 1) / kNormWarps;
@@ -676,7 +705,8 @@ gdn_out_norm_q8p_kernel(const float* __restrict__ z, int z_stride, const float* 
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int col = lane + 32 * k;
-            const float zv = z[z_base + col];
+            const float zv = Z_BF16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(z)[z_base + col])
+                                    : reinterpret_cast<const float*>(z)[z_base + col];
             const float g = SIGMOID_GATE ? sigm_fast(zv) : (zv * sigm_fast(zv));
             const float val = oc[k] * inv * gamma[col] * g;
             float amax = fabsf(val);
@@ -723,36 +753,36 @@ int pick_stripe(int v_heads, int sms) {
     return best;
 }
 
-template <int HV, int DV>
-bool launch_chunk_dv(float* state, const float* hist, const float* qkv, int qkv_stride, const float* conv_w,
+template <int HV, int DV, bool IN_BF16 = false>
+bool launch_chunk_dv(float* state, const float* hist, const void* qkv, int qkv_stride, const float* conv_w,
                      const QkChunk* qk, const Control* ctl, __nv_bfloat16* y, int T, int dev, cudaStream_t s) {
     static std::atomic<int> attr[64];
-    constexpr size_t bytes = sizeof(ChunkShared<DV>);
+    constexpr size_t bytes = sizeof(ChunkShared<DV, IN_BF16>);
     int st = attr[dev].load(std::memory_order_acquire);
     if (st == 0) {
         if (bytes > 48 * 1024) {
-            if (cudaFuncSetAttribute(gdn_chunk_kernel<HV, DV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            if (cudaFuncSetAttribute(gdn_chunk_kernel<HV, DV, IN_BF16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      (int) bytes) != cudaSuccess) {
                 cudaGetLastError();
                 attr[dev].store(-1, std::memory_order_release);
                 return false;
             }
         }
-        cudaFuncSetAttribute(gdn_chunk_kernel<HV, DV>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(gdn_chunk_kernel<HV, DV, IN_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         attr[dev].store(1, std::memory_order_release);
         st = 1;
     }
     if (st < 0) return false;
-    gdn_chunk_kernel<HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, bytes, s>>>(
+    gdn_chunk_kernel<HV, DV, IN_BF16><<<HV * (S / DV), (DV / 8 + 1) * 32, bytes, s>>>(
         state, hist, qkv, qkv_stride, conv_w, qk, ctl, y, T);
     return true;
 }
 
 size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
-template <int HV>
-bool run_gdn_prompt(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+template <int HV, bool IN_BF16 = false>
+bool run_gdn_prompt(const void* qkv_in, int qkv_stride, const void* z_in, int z_stride,
                     const float* alpha_in, const float* beta_in, int ab_stride,
                     const float* conv_w, float* hist, const float* dt, const float* ssm_a,
                     float* state, const float* o_norm, float* out, void* q8p_out,
@@ -785,23 +815,23 @@ bool run_gdn_prompt(const float* qkv_in, int qkv_stride, const float* z_in, int 
     const int64_t total_gates = (int64_t) rows * HV;
     gdn_gates_prompt_kernel<HV><<<(unsigned) ((total_gates + 255) / 256), 256, 0, s>>>(
         alpha_in, beta_in, ab_stride, dt, ssm_a, gate_tmp, beta_tmp, rows);
-    gdn_prepare_kernel<HV><<<(unsigned) (HK * chunks), NTH, 0, s>>>(
+    gdn_prepare_kernel<HV, IN_BF16><<<(unsigned) (HK * chunks), NTH, 0, s>>>(
         hist, qkv_in, qkv_stride, conv_w, gate_tmp, beta_tmp, eps, rows, qk, ctl);
 
     bool ok = false;
     const int dv = pick_stripe(HV, sms);
-    if (dv == 8) ok = launch_chunk_dv<HV, 8>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
-    else if (dv == 16) ok = launch_chunk_dv<HV, 16>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
-    else if (dv == 32) ok = launch_chunk_dv<HV, 32>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
-    else ok = launch_chunk_dv<HV, 64>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
+    if (dv == 8) ok = launch_chunk_dv<HV, 8, IN_BF16>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
+    else if (dv == 16) ok = launch_chunk_dv<HV, 16, IN_BF16>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
+    else if (dv == 32) ok = launch_chunk_dv<HV, 32, IN_BF16>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
+    else ok = launch_chunk_dv<HV, 64, IN_BF16>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
     if (!ok) {
         // Fallback to DV=16 (45.6 KB SMEM) if a larger stripe exceeded device SMEM opt-in.
-        ok = launch_chunk_dv<HV, 16>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
+        ok = launch_chunk_dv<HV, 16, IN_BF16>(state, hist, qkv_in, qkv_stride, conv_w, qk, ctl, y, rows, dev, s);
         if (!ok) return false;
     }
 
     constexpr int C = conv_channels<HV>();
-    gdn_conv_hist_kernel<HV><<<C / 128, 128, 0, s>>>(hist, qkv_in, qkv_stride, rows);
+    gdn_conv_hist_kernel<HV, IN_BF16><<<C / 128, 128, 0, s>>>(hist, qkv_in, qkv_stride, rows);
 
     if (q8p_out != nullptr) {
         const int64_t cols = static_cast<int64_t>(HV) * S;
@@ -809,20 +839,22 @@ bool run_gdn_prompt(const float* qkv_in, int qkv_stride, const float* z_in, int 
         int8_t* codes = static_cast<int8_t*>(q8p_out);
         float* scales = q8p_fuse::act_scales(q8p_out, rows, cols);
         if (sigmoid_gate) {
-            gdn_out_norm_q8p_kernel<HV, true><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+            gdn_out_norm_q8p_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
                 z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
         } else {
-            gdn_out_norm_q8p_kernel<HV, false><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+            gdn_out_norm_q8p_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
                 z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
         }
-        checked_launch("q4_gdn_prompt_fused_q8p");
+        checked_launch(IN_BF16 ? "q4_gdn_prompt_fused_q8p_bf16" : "q4_gdn_prompt_fused_q8p");
     } else {
         if (sigmoid_gate) {
-            gdn_out_norm_kernel<HV, true><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+            gdn_out_norm_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                z_in, z_stride, o_norm, eps, y, out);
         } else {
-            gdn_out_norm_kernel<HV, false><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+            gdn_out_norm_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                z_in, z_stride, o_norm, eps, y, out);
         }
-        checked_launch("q4_gdn_prompt_fused");
+        checked_launch(IN_BF16 ? "q4_gdn_prompt_fused_bf16" : "q4_gdn_prompt_fused");
     }
     return true;
 }
@@ -898,6 +930,65 @@ bool q4_gdn_prompt_fused_q8p(const float* qkv_in, int qkv_stride, const float* z
     return run_gdn_prompt<48>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
                               conv_w, hist, dt, ssm_a, state, o_norm, nullptr, q8p_out, gate_tmp, beta_tmp,
                               work, work_bytes, rows, eps, sigmoid_gate, dev, s);
+}
+
+bool q4_gdn_prompt_fused_bf16(const uint16_t* qkv_in, int qkv_stride, const uint16_t* z_in, int z_stride,
+                              const float* alpha_in, const float* beta_in, int ab_stride,
+                              const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                              float* state, const float* o_norm, float* out,
+                              float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                              int s_dim, int v_heads, int k_heads, int rows, float eps,
+                              bool sigmoid_gate, void* stream) {
+    if (!gdn_prompt_is_on() || rows <= 0) return false;
+    int dev = 0;
+    if (!device_is_sm80(dev)) return false;
+    if (s_dim != S || k_heads != HK || (v_heads != 32 && v_heads != 48)) return false;
+    if (!qkv_in || !z_in || !alpha_in || !beta_in || !conv_w || !hist || !dt || !ssm_a || !state || !o_norm ||
+        !out || !gate_tmp || !beta_tmp || !work)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(qkv_in) & 15u) != 0 || (qkv_stride & 7) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) != 0) return false;
+    if (work_bytes < q4_gdn_prompt_work_bytes(rows, v_heads)) return false;
+
+    const cudaStream_t s = cs(stream);
+    if (v_heads == 32) {
+        return run_gdn_prompt<32, true>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+                                        conv_w, hist, dt, ssm_a, state, o_norm, out, nullptr, gate_tmp, beta_tmp,
+                                        work, work_bytes, rows, eps, sigmoid_gate, dev, s);
+    }
+    return run_gdn_prompt<48, true>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+                                    conv_w, hist, dt, ssm_a, state, o_norm, out, nullptr, gate_tmp, beta_tmp,
+                                    work, work_bytes, rows, eps, sigmoid_gate, dev, s);
+}
+
+bool q4_gdn_prompt_fused_q8p_bf16(const uint16_t* qkv_in, int qkv_stride, const uint16_t* z_in, int z_stride,
+                                  const float* alpha_in, const float* beta_in, int ab_stride,
+                                  const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                                  float* state, const float* o_norm, void* q8p_out,
+                                  float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                                  int s_dim, int v_heads, int k_heads, int rows, float eps,
+                                  bool sigmoid_gate, void* stream) {
+    if (!gdn_prompt_is_on() || rows <= 0) return false;
+    int dev = 0;
+    if (!device_is_sm80(dev)) return false;
+    if (s_dim != S || k_heads != HK || (v_heads != 32 && v_heads != 48)) return false;
+    if (!qkv_in || !z_in || !alpha_in || !beta_in || !conv_w || !hist || !dt || !ssm_a || !state || !o_norm ||
+        !q8p_out || !gate_tmp || !beta_tmp || !work)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(qkv_in) & 15u) != 0 || (qkv_stride & 7) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(q8p_out) & 15u) != 0) return false;
+    if (work_bytes < q4_gdn_prompt_work_bytes(rows, v_heads)) return false;
+
+    const cudaStream_t s = cs(stream);
+    if (v_heads == 32) {
+        return run_gdn_prompt<32, true>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+                                        conv_w, hist, dt, ssm_a, state, o_norm, nullptr, q8p_out, gate_tmp, beta_tmp,
+                                        work, work_bytes, rows, eps, sigmoid_gate, dev, s);
+    }
+    return run_gdn_prompt<48, true>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+                                    conv_w, hist, dt, ssm_a, state, o_norm, nullptr, q8p_out, gate_tmp, beta_tmp,
+                                    work, work_bytes, rows, eps, sigmoid_gate, dev, s);
 }
 
 }  // namespace strata::poly

@@ -694,6 +694,27 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, 
     ck(cudaGetLastError(), "the rows as halves");
 }
 
+bool Mmq::quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                        int64_t rows, void* stream) {
+    if (rows <= 0) return true;
+#if STRATA_POLY_X2
+    if (x && xq && cols > 0 && x2_rows(ggml_type, cols) && (cols % x2::kK) == 0 && (ld & 7) == 0 &&
+        ((uintptr_t) x & 15u) == 0u) {
+        nvfp4_x2_quantize_bf16(x, ids, xq, cols, ld, rows, stream);
+        return true;
+    }
+#else
+    (void) x;
+    (void) ids;
+    (void) xq;
+    (void) ggml_type;
+    (void) cols;
+    (void) ld;
+    (void) stream;
+#endif
+    return false;
+}
+
 bool Mmq::supports_quantize_slice(int ggml_type, int64_t cols) {
 #if STRATA_POLY_X2
     return x2_rows(ggml_type, cols);

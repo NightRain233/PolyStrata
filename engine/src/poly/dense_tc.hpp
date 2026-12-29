@@ -59,6 +59,13 @@ public:
                               const void* w_shgate_bf16, const float* x,
                               float* y_router, float* y_shgate, int n, void* stream);
 
+    /// Computes BF16 router GEMM y_router = x_bf16 * W_router^T directly from already-BF16 activations
+    /// (zero f32->bf16 conversion or x_bf16_ scratch) alongside y_shgate[t] = dot(x_bf16[t], w_shgate_bf16).
+    /// Returns false without modifying outputs if unsupported or unaligned.
+    bool mul_bf16_with_shgate_bf16(void* blas, const void* w_router, int n_in, int n_out,
+                                   const void* w_shgate_bf16, const uint16_t* x_bf16,
+                                   float* y_router, float* y_shgate, int n, void* stream);
+
     /// Computes y1 = s1 * (x * W1^T) and y2 = s2 * (x * W2^T), converting/quantizing `x` once.
     /// Returns false without modifying `y1`/`y2` if either matrix is ineligible or VRAM headroom is insufficient.
     bool mul_pair(void* blas,
@@ -74,13 +81,17 @@ public:
                        int n_in, const float* x, float* y1, float* y2, int n, void* stream);
 
     /// Fused 1..3 q8_planes prefill GEMM sharing one quantized activation plane (e.g. Q/K/V or QKV_gate + beta_alpha).
+    /// Optional `seg_bf16[0..n_seg-1]` selects Epilogue::StoreBF16 per segment (nullptr = all FP32 Store).
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
-                             int n_seg, int n_in, const float* x, int n, void* stream);
+                             int n_seg, int n_in, const float* x, int n, void* stream,
+                             const bool* seg_bf16 = nullptr);
 
     /// Fused 1..3 q8_planes prefill GEMM against an already-populated `q8_act_` plane (skips quantize_f32 and
     /// leaves `q8_act_epoch()` unchanged; lazily ensures `q8_wscale_` for any matrix without a pre-transposed scale).
+    /// Optional `seg_bf16[0..n_seg-1]` selects Epilogue::StoreBF16 per segment (nullptr = all FP32 Store).
     bool mul_q8_planes_multi_prepared(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
-                                      int n_seg, int n_in, int n, void* stream);
+                                      int n_seg, int n_in, int n, void* stream,
+                                      const bool* seg_bf16 = nullptr);
 
     /// Monotonic counter incremented on every mutation or invalidation of `q8_act_` (prepare, quantize, release).
     uint64_t q8_act_epoch() const noexcept { return q8_act_epoch_; }
@@ -91,9 +102,11 @@ public:
 
     /// Runs W8A8 INT8 Tensor Core GEMM against an already-populated `q8_act_` plane (no re-quantization).
     /// Supports `kTypeQ8Planes` (`n_out >= 32`, using pre-transposed scale if registered else `q8_wscale_`)
-    /// and `Q8_0` (`n_out >= 1`). Optional `row_gate` fuses per-token sigmoid scaling in the GEMM epilogue.
+    /// and `Q8_0` (`n_out >= 1`). Optional `row_gate` fuses per-token sigmoid scaling in the GEMM epilogue;
+    /// optional `out_bf16` writes BF16 output via Epilogue::StoreBF16.
     bool mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
-                         float* y, int n, void* stream, const float* row_gate = nullptr);
+                         float* y, int n, void* stream, const float* row_gate = nullptr,
+                         bool out_bf16 = false);
 
     /// Registers a caller-owned static pre-transposed FP16 scale plane [n_in / 32][scale_plane_ld(n_out)]
     /// (16-byte aligned) for a `kTypeQ8Planes` weight pointer so prefill GEMMs skip per-call transpose_scales().

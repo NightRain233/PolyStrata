@@ -514,6 +514,7 @@ struct CpSeg {
     int tile0;
     int align_mode;            // 2 = 16B aligned & k_blocks % 8 == 0 (272 B/row = 17 x 16B); 1 = 8B aligned & k_blocks % 4 == 0; 0 = edge
     const float* row_gate;     // optional per-token sigmoid multiplier
+    int epi;                   // per-segment Epilogue
 };
 
 struct CpArgs {
@@ -930,7 +931,7 @@ gemm_cpasync_kernel(const STRATA_GRID_CONST CpArgs p) {
                         v0 *= rg_mul;
                         v1 *= rg_mul;
                     }
-                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
+                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, seg.epi);
                 }
             }
         }
@@ -1150,7 +1151,7 @@ q8_grp_128x128_bk128_kernel(const STRATA_GRID_CONST CpArgs p) {
                         v0 *= rg_mul;
                         v1 *= rg_mul;
                     }
-                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
+                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, seg.epi);
                 }
             }
         }
@@ -1177,6 +1178,7 @@ struct TmaSeg {
     int w_sc_ld;
     int tile0;
     const float* row_gate;
+    int epi;
 };
 
 struct TmaArgs {
@@ -1386,7 +1388,7 @@ gemm_128x128_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
                         v0 *= rg_mul;
                         v1 *= rg_mul;
                     }
-                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
+                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, seg.epi);
                 }
             }
         }
@@ -1548,7 +1550,7 @@ gemm_128x128_bk64_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
                             v1 *= rg_mul;
                         }
                     }
-                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
+                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, seg.epi);
                 }
             }
         }
@@ -2234,9 +2236,11 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
             int tiles = 0;
             for (int i = 0; tma_ok && i < nseg; ++i) {
                 const Segment& s = seg[i];
+                const int seg_epi = (s.epi_override >= 0) ? s.epi_override : static_cast<int>(epi);
                 tma_ok = make_tmap(&tp.tm[1 + i], s.w, s.rows, w_cols, 128, BK64, CU_TENSOR_MAP_SWIZZLE_64B);
                 tp.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, s.out_scale,
-                             static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, s.row_gate};
+                             static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, s.row_gate,
+                             seg_epi};
                 tiles += static_cast<int>((s.rows + 127) / 128);
             }
             if (tma_ok) {
@@ -2267,9 +2271,11 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         int tiles = 0;
         for (int i = 0; tma_ok && i < nseg; ++i) {
             const Segment& s = seg[i];
+            const int seg_epi = (s.epi_override >= 0) ? s.epi_override : static_cast<int>(epi);
             tma_ok = make_tmap(&tp.tm[1 + i], s.w, s.rows, w_cols, 128);
             tp.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, s.out_scale,
-                         static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, s.row_gate};
+                         static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, s.row_gate,
+                         seg_epi};
             tiles += static_cast<int>((s.rows + 127) / 128);
         }
         if (tma_ok && opt_in_smem_once(dev, tma_done, gemm_128x128_tma_kernel, tma_smem_bytes<128, 128>())) {
@@ -2296,8 +2302,10 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
+        const int seg_epi = (s.epi_override >= 0) ? s.epi_override : static_cast<int>(epi);
         p.seg[i] = {s.w, s.w_scales_t, nullptr, s.dst, s.ld_dst, s.out_scale,
-                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0, s.row_gate};
+                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0, s.row_gate,
+                    seg_epi};
         tiles += static_cast<int>((s.rows + br - 1) / br);
     }
     p.act_codes = static_cast<const int8_t*>(act);
@@ -2356,8 +2364,10 @@ bool gemm_grp_segmented(const Segment* segs, int nseg, int64_t k_cols, const voi
         if (!s.w || !s.w_scales_t || !s.dst || s.rows <= 0 || s.ld_dst < s.rows) return false;
         if ((reinterpret_cast<uintptr_t>(s.w) & 15u) != 0u) return false;
         if ((reinterpret_cast<uintptr_t>(s.w_scales_t) & 15u) != 0u) return false;
+        const int seg_epi = (s.epi_override >= 0) ? s.epi_override : static_cast<int>(epi);
         p.seg[i] = {s.w, s.w_scales_t, nullptr, s.dst, s.ld_dst, s.out_scale,
-                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0, s.row_gate};
+                    static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles, 0, s.row_gate,
+                    seg_epi};
         tiles += static_cast<int>((s.rows + 127) / 128);
     }
     p.act_codes = static_cast<const int8_t*>(act);
@@ -2416,8 +2426,9 @@ bool gemm_q8_0_segmented(const Q80Segment* seg, int nseg, int64_t w_cols, const 
         const Q80Segment& s = seg[i];
         const uintptr_t addr = reinterpret_cast<uintptr_t>(s.blocks);
         const int al = all_aligned16 ? 2 : ((((addr & 7u) == 0u) && ((k_blocks & 3) == 0)) ? 1 : 0);
+        const int seg_epi = (s.epi_override >= 0) ? s.epi_override : static_cast<int>(epi);
         p.seg[i] = {nullptr, nullptr, static_cast<const uint8_t*>(s.blocks), s.dst, s.ld_dst, s.out_scale,
-                    static_cast<int>(s.rows), 0, tiles, al, s.row_gate};
+                    static_cast<int>(s.rows), 0, tiles, al, s.row_gate, seg_epi};
         tiles += static_cast<int>((s.rows + br - 1) / br);
     }
     p.act_codes = static_cast<const int8_t*>(act);

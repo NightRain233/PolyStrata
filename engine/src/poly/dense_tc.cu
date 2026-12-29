@@ -174,6 +174,73 @@ f32_to_bf16_shgate_kernel(const float4* __restrict__ src,
     }
 }
 
+// Standalone 1-row BF16 dot product (sh_gate_inp [1, K]) directly on already-BF16 activations (zero x_bf16_ write).
+// Grid: (rows), Block: 256. Each block reduces dot(x_bf16[row], w_shgate_bf16) in FP32 (STACK:0 LOCAL:0).
+template <bool USE_U4>
+__global__ void __launch_bounds__(256)
+bf16_shgate_only_kernel(const void* __restrict__ x_bf16,
+                        const void* __restrict__ w_shgate_bf16,
+                        float*      __restrict__ sg_out,
+                        int rows, int K_vecs) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const size_t base = static_cast<size_t>(row) * static_cast<size_t>(K_vecs);
+    float acc = 0.0f;
+    if constexpr (USE_U4) {
+        const uint4* xv = reinterpret_cast<const uint4*>(x_bf16) + base;
+        const uint4* wv = reinterpret_cast<const uint4*>(w_shgate_bf16);
+        for (int i = static_cast<int>(threadIdx.x); i < K_vecs; i += 256) {
+            const uint4 x = xv[i];
+            const uint4 w = wv[i];
+            acc = fmaf(__uint_as_float((x.x & 0xFFFFu) << 16), __uint_as_float((w.x & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.x & 0xFFFF0000u),     __uint_as_float(w.x & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.y & 0xFFFFu) << 16), __uint_as_float((w.y & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.y & 0xFFFF0000u),     __uint_as_float(w.y & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.z & 0xFFFFu) << 16), __uint_as_float((w.z & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.z & 0xFFFF0000u),     __uint_as_float(w.z & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.w & 0xFFFFu) << 16), __uint_as_float((w.w & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.w & 0xFFFF0000u),     __uint_as_float(w.w & 0xFFFF0000u),     acc);
+        }
+    } else {
+        const uint2* xv = reinterpret_cast<const uint2*>(x_bf16) + base;
+        const uint2* wv = reinterpret_cast<const uint2*>(w_shgate_bf16);
+        for (int i = static_cast<int>(threadIdx.x); i < K_vecs; i += 256) {
+            const uint2 x = xv[i];
+            const uint2 w = wv[i];
+            acc = fmaf(__uint_as_float((x.x & 0xFFFFu) << 16), __uint_as_float((w.x & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.x & 0xFFFF0000u),     __uint_as_float(w.x & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.y & 0xFFFFu) << 16), __uint_as_float((w.y & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.y & 0xFFFF0000u),     __uint_as_float(w.y & 0xFFFF0000u),     acc);
+        }
+    }
+    __shared__ float smem[8];
+    const int tid = static_cast<int>(threadIdx.x);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, warpSize);
+    }
+    const int lane = tid & (warpSize - 1);
+    const int wave = tid / warpSize;
+    const int nwaves = 256 / warpSize;
+#else
+    acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    constexpr int nwaves = 8;
+#endif
+    if (lane == 0) smem[wave] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < nwaves; ++w) sum += smem[w];
+        sg_out[row] = sum;
+    }
+}
+
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t count, void* stream) {
     if (count == 0) return;
     const bool aligned = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
@@ -736,7 +803,8 @@ const uint16_t* DenseTc::find_pretransposed_scale(const void* w_planes) const no
 }
 
 bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
-                                  int n_seg, int n_in, const float* x, int n, void* stream) {
+                                  int n_seg, int n_in, const float* x, int n, void* stream,
+                                  const bool* seg_bf16) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
     if (!ws || !scales || !n_outs || !ys || !x || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
     if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
@@ -769,13 +837,15 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
                                          n_outs[i], n_in, dst_sc, stream);
             sc_t = dst_sc;
         }
-        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i]};
+        const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
+        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i], nullptr, epi_ov};
     }
     return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
 
 bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* scales, const int* n_outs,
-                                           float* const* ys, int n_seg, int n_in, int n, void* stream) {
+                                           float* const* ys, int n_seg, int n_in, int n, void* stream,
+                                           const bool* seg_bf16) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
     if (!ws || !scales || !n_outs || !ys || !q8_act_ || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
     if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
@@ -805,7 +875,8 @@ bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* s
                                          n_outs[i], n_in, dst_sc, stream);
             sc_t = dst_sc;
         }
-        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i]};
+        const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
+        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i], nullptr, epi_ov};
     }
     return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
@@ -826,10 +897,12 @@ void* DenseTc::prepare_q8_act(int n, int n_in, int max_planes_n_out, void* strea
 }
 
 bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
-                              float* y, int n, void* stream, const float* row_gate) {
+                              float* y, int n, void* stream, const float* row_gate,
+                              bool out_bf16) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
     if (!w || !y || !q8_act_ || n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
     if (q8_act_bytes_ < prefill_q8::act_bytes(n, n_in)) return false;
+    const prefill_q8::Epilogue epi = out_bf16 ? prefill_q8::Epilogue::StoreBF16 : prefill_q8::Epilogue::Store;
     if (ggml_type == kTypeQ8Planes_Id) {
         if (n_out < 32 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0u) return false;
         const uint16_t* sc_t = find_pretransposed_scale(w);
@@ -841,13 +914,13 @@ bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_i
                                          n_out, n_in, q8_wscale_, stream);
             sc_t = q8_wscale_;
         }
-        const prefill_q8::Segment seg{static_cast<const int8_t*>(w), n_out, sc_t, y, n_out, scale, row_gate};
-        return prefill_q8::gemm_segmented(&seg, 1, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+        const prefill_q8::Segment seg{static_cast<const int8_t*>(w), n_out, sc_t, y, n_out, scale, row_gate, -1};
+        return prefill_q8::gemm_segmented(&seg, 1, n_in, q8_act_, n, epi, stream);
     }
     if (ggml_type == kTypeQ8_0_Id) {
         if (n_out < 1) return false;
         return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
-                                     prefill_q8::Epilogue::Store, stream, scale, row_gate);
+                                     epi, stream, scale, row_gate);
     }
     return false;
 }
@@ -908,6 +981,34 @@ bool DenseTc::mul_bf16_with_shgate(void* blas, const void* w_router, int n_in, i
         reinterpret_cast<const uint2*>(w_shgate_bf16),
         y_shgate, n, n_in >> 2);
     return mul_prepared(blas, kTypeBF16_Id, w_router, 1.0f, n_in, n_out, y_router, n, stream);
+}
+
+bool DenseTc::mul_bf16_with_shgate_bf16(void* blas, const void* w_router, int n_in, int n_out,
+                                        const void* w_shgate_bf16, const uint16_t* x_bf16,
+                                        float* y_router, float* y_shgate, int n, void* stream) {
+    if (!supported(kTypeBF16_Id, n_in, n_out, n) || !blas || !w_router || !w_shgate_bf16 ||
+        !x_bf16 || !y_router || !y_shgate || n <= 0 || n_in <= 0 || (n_in & 3) != 0) {
+        return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(x_bf16) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(w_shgate_bf16) & 7u) != 0u)) {
+        return false;
+    }
+    const bool use_u4 = ((n_in & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(w_shgate_bf16) & 15u) == 0u);
+    if (use_u4) {
+        bf16_shgate_only_kernel<true><<<static_cast<unsigned>(n), 256, 0, cs(stream)>>>(
+            x_bf16, w_shgate_bf16, y_shgate, n, n_in >> 3);
+    } else {
+        bf16_shgate_only_kernel<false><<<static_cast<unsigned>(n), 256, 0, cs(stream)>>>(
+            x_bf16, w_shgate_bf16, y_shgate, n, n_in >> 2);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        return false;
+    }
+    return gemm_bf16_f32(blas, static_cast<const uint16_t*>(w_router), x_bf16, y_router,
+                         n_out, n, n_in, n_out, 1.0f, stream);
 }
 
 bool DenseTc::mul_pair(void* blas,

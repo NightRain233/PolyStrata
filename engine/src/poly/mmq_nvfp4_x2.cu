@@ -101,6 +101,63 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
 #endif
 }
 
+__global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ ids,
+                                     uint8_t* __restrict__ xq, int cols, int64_t ld, int64_t rows,
+                                     int64_t row_offset, int64_t total_rows) {
+#ifdef STRATA_X2_FP4
+    const int lane = threadIdx.x % 32;
+    const int64_t r = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (r >= rows) return;
+    const uint16_t* xr = x + (int64_t) (ids ? ids[r] : r) * ld;
+    float m = 0.0f;
+    for (int i = lane; i < cols / 8; i += 32) {
+        const uint4 u = reinterpret_cast<const uint4*>(xr)[i];
+        const float f0 = __uint_as_float((u.x & 0xFFFFu) << 16);
+        const float f1 = __uint_as_float(u.x & 0xFFFF0000u);
+        const float f2 = __uint_as_float((u.y & 0xFFFFu) << 16);
+        const float f3 = __uint_as_float(u.y & 0xFFFF0000u);
+        const float f4 = __uint_as_float((u.z & 0xFFFFu) << 16);
+        const float f5 = __uint_as_float(u.z & 0xFFFF0000u);
+        const float f6 = __uint_as_float((u.w & 0xFFFFu) << 16);
+        const float f7 = __uint_as_float(u.w & 0xFFFF0000u);
+        m = max_abs(max_abs(max_abs(max_abs(m, f0), f1), f2), f3);
+        m = max_abs(max_abs(max_abs(max_abs(m, f4), f5), f6), f7);
+    }
+    for (int o = 16; o > 0; o /= 2) m = max_abs(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float g = row_scale(m);
+    const int64_t dst_r = row_offset + r;
+    uint8_t* row = xq + (size_t) dst_r * row_bytes(cols);
+    for (int s = lane; s < cols / 16; s += 32) {
+        float v[16];
+        const uint4* sp = reinterpret_cast<const uint4*>(xr + 16 * s);
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const uint4 u = sp[q];
+            v[8 * q + 0] = __uint_as_float((u.x & 0xFFFFu) << 16);
+            v[8 * q + 1] = __uint_as_float(u.x & 0xFFFF0000u);
+            v[8 * q + 2] = __uint_as_float((u.y & 0xFFFFu) << 16);
+            v[8 * q + 3] = __uint_as_float(u.y & 0xFFFF0000u);
+            v[8 * q + 4] = __uint_as_float((u.z & 0xFFFFu) << 16);
+            v[8 * q + 5] = __uint_as_float(u.z & 0xFFFF0000u);
+            v[8 * q + 6] = __uint_as_float((u.w & 0xFFFFu) << 16);
+            v[8 * q + 7] = __uint_as_float(u.w & 0xFFFF0000u);
+        }
+        uint8_t* pair = row + (size_t) (s / 4) * kPairBytes;
+        const int sub = s % 4;
+        for (int term = 0; term < 2; ++term) {
+            uint8_t d = 0;
+            uint32_t q[2] = {0, 0};
+            if (g > 0.0f) term16(v, g, d, (uint8_t*) q);
+            uint8_t* blk = pair + term * kBlockBytes;
+            blk[sub] = d;
+            ((uint32_t*) (blk + 4 + 8 * sub))[0] = q[0];
+            ((uint32_t*) (blk + 4 + 8 * sub))[1] = q[1];
+        }
+    }
+    if (lane == 0) ((float*) (xq + (size_t) total_rows * row_bytes(cols)))[dst_r] = g;
+#endif
+}
+
 #ifdef STRATA_X2_FP4
 __device__ __forceinline__ float swiglu_elem(float raw_g, float raw_u, float g_sc, float u_sc, float limit) {
     const float g = fminf(raw_g * g_sc, limit);
@@ -1128,6 +1185,18 @@ void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t col
     quantize_kernel<<<(unsigned) ((rows + kRowsPerBlock - 1) / kRowsPerBlock), 32 * kRowsPerBlock, 0,
                       (cudaStream_t) stream>>>(x, ids, (uint8_t*) xq, (int) cols, ld, rows, 0, rows);
     ck(cudaGetLastError(), "quantize");
+}
+
+void nvfp4_x2_quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
+                            void* stream) {
+    if (rows <= 0) return;
+    if (cols <= 0 || cols % kK != 0 || (ld & 7) != 0 || ((uintptr_t) x & 15u) != 0u) {
+        throw std::runtime_error("nvfp4 x2 bf16: invalid shape or alignment");
+    }
+    constexpr int kRowsPerBlock = 8;
+    quantize_bf16_kernel<<<(unsigned) ((rows + kRowsPerBlock - 1) / kRowsPerBlock), 32 * kRowsPerBlock, 0,
+                           (cudaStream_t) stream>>>(x, ids, (uint8_t*) xq, (int) cols, ld, rows, 0, rows);
+    ck(cudaGetLastError(), "quantize_bf16");
 }
 
 void nvfp4_x2_swiglu_quantize(const float* gu, uint8_t* xq, int n_ff, int64_t rows, float limit, float g_scale,

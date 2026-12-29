@@ -445,7 +445,38 @@ struct PromptV3Args {
     float* q8p_scales = nullptr;
     int64_t q8p_sc_ld = 0;
     int q8p_row_off = 0;
+    bool qg_bf16 = false;
 };
+
+__host__ __device__ __forceinline__ const float* qg_ptr_offset(const float* qg, size_t elems, bool bf16) {
+    if (!qg) return nullptr;
+    return bf16 ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(qg) + elems)
+                : (qg + elems);
+}
+
+__device__ __forceinline__ float load_qg1(const float* qg, size_t idx, bool bf16) {
+    if (bf16) {
+        return __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(qg)[idx]) << 16);
+    }
+    return qg[idx];
+}
+
+__device__ __forceinline__ float2 load_qg2(const float* qg, size_t idx, bool bf16) {
+    if (bf16) {
+        const uint32_t u = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(qg) + idx);
+        return make_float2(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+    }
+    return *reinterpret_cast<const float2*>(qg + idx);
+}
+
+__device__ __forceinline__ float4 load_qg4(const float* qg, size_t idx, bool bf16) {
+    if (bf16) {
+        const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(qg) + idx);
+        return make_float4(__uint_as_float((u.x & 0xFFFFu) << 16), __uint_as_float(u.x & 0xFFFF0000u),
+                           __uint_as_float((u.y & 0xFFFFu) << 16), __uint_as_float(u.y & 0xFFFF0000u));
+    }
+    return *reinterpret_cast<const float4*>(qg + idx);
+}
 
 template <int KIND, int G_MAX, bool GATE, bool DENSE, bool TWO_SEG = false>
 __global__ void __launch_bounds__(THREADS, KIND == KV3_FP16 ? 1 : 2)
@@ -465,7 +496,7 @@ prompt_attn_warp_kernel(PromptV3Args a) {
     const float* qf = nullptr;
     QB* q8_out = nullptr;
     if constexpr (GATE) {
-        qf = a.qg + ((size_t) qi * n_head + (size_t) kvh * G) * (2 * HD) + HD;
+        qf = qg_ptr_offset(a.qg, ((size_t) qi * n_head + (size_t) kvh * G) * (2 * HD) + HD, a.qg_bf16);
         if (a.q8_out) q8_out = a.q8_out + (((size_t) qi * n_head + (size_t) kvh * G) * HD) / 32;
     }
     const int32_t* ids = DENSE ? nullptr : (a.sel_ids + (size_t) qi * a.sel_cap);
@@ -985,7 +1016,7 @@ prompt_attn_warp_kernel(PromptV3Args a) {
                 const float inv = L > 0.0f ? 1.0f / L : 0.0f;
                 out_v = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
                 if constexpr (GATE) {
-                    const float4 g = *reinterpret_cast<const float4*>(qf + (size_t) r * (2 * HD) + d);
+                    const float4 g = load_qg4(qf, (size_t) r * (2 * HD) + d, a.qg_bf16);
                     out_v = make_float4(gate_fast(out_v.x, g.x), gate_fast(out_v.y, g.y),
                                         gate_fast(out_v.z, g.z), gate_fast(out_v.w, g.w));
                 }
@@ -1168,8 +1199,8 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
     QB* q8_out0 = nullptr;
     QB* q8_out1 = nullptr;
     if constexpr (GATE) {
-        qf0 = a.qg + ((size_t) q0 * n_head + (size_t) kvh * G) * (2 * HD) + HD;
-        if (has_q1) qf1 = a.qg + ((size_t) q1 * n_head + (size_t) kvh * G) * (2 * HD) + HD;
+        qf0 = qg_ptr_offset(a.qg, ((size_t) q0 * n_head + (size_t) kvh * G) * (2 * HD) + HD, a.qg_bf16);
+        if (has_q1) qf1 = qg_ptr_offset(a.qg, ((size_t) q1 * n_head + (size_t) kvh * G) * (2 * HD) + HD, a.qg_bf16);
         if (a.q8_out) {
             q8_out0 = a.q8_out + (((size_t) q0 * n_head + (size_t) kvh * G) * HD) / 32;
             if (has_q1) q8_out1 = a.q8_out + (((size_t) q1 * n_head + (size_t) kvh * G) * HD) / 32;
@@ -1540,7 +1571,7 @@ prompt_attn_pair_nvfp4_kernel(PromptV3Args a) {
             float4 out_v = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
             if constexpr (GATE) {
                 const float* const qf = is_q1 ? qf1 : qf0;
-                const float4 g = *reinterpret_cast<const float4*>(qf + (size_t) h * (2 * HD) + d);
+                const float4 g = load_qg4(qf, (size_t) h * (2 * HD) + d, a.qg_bf16);
                 out_v = make_float4(gate_fast(out_v.x, g.x), gate_fast(out_v.y, g.y),
                                     gate_fast(out_v.z, g.z), gate_fast(out_v.w, g.w));
             }
@@ -1643,8 +1674,8 @@ prompt_attn_pair_q8_kernel(PromptV3Args a) {
     QB* q8_out0 = nullptr;
     QB* q8_out1 = nullptr;
     if constexpr (GATE) {
-        qf0 = a.qg + ((size_t) q0 * n_head + (size_t) kvh * G) * (2 * HD) + HD;
-        if (has_q1) qf1 = a.qg + ((size_t) q1 * n_head + (size_t) kvh * G) * (2 * HD) + HD;
+        qf0 = qg_ptr_offset(a.qg, ((size_t) q0 * n_head + (size_t) kvh * G) * (2 * HD) + HD, a.qg_bf16);
+        if (has_q1) qf1 = qg_ptr_offset(a.qg, ((size_t) q1 * n_head + (size_t) kvh * G) * (2 * HD) + HD, a.qg_bf16);
         if (a.q8_out) {
             q8_out0 = a.q8_out + (((size_t) q0 * n_head + (size_t) kvh * G) * HD) / 32;
             if (has_q1) q8_out1 = a.q8_out + (((size_t) q1 * n_head + (size_t) kvh * G) * HD) / 32;
@@ -2003,7 +2034,7 @@ prompt_attn_pair_q8_kernel(PromptV3Args a) {
             float4 out_v = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
             if constexpr (GATE) {
                 const float* const qf = is_q1 ? qf1 : qf0;
-                const float4 g = *reinterpret_cast<const float4*>(qf + (size_t) h * (2 * HD) + d);
+                const float4 g = load_qg4(qf, (size_t) h * (2 * HD) + d, a.qg_bf16);
                 out_v = make_float4(gate_fast(out_v.x, g.x), gate_fast(out_v.y, g.y),
                                     gate_fast(out_v.z, g.z), gate_fast(out_v.w, g.w));
             }
@@ -2107,6 +2138,7 @@ struct DecV3Args {
     float* out;
     const float* qg;
     QB* q8_out;
+    bool qg_bf16 = false;
 };
 
 __device__ __forceinline__ float reduce8(const float (&part)[8], int lane) {
@@ -2479,7 +2511,7 @@ qsa_merge_v2_kernel(DecV3Args a, int span_cells) {
     const float o = L > 0.0f ? acc / L : 0.0f;
     const size_t out_idx = ((size_t) qi * a.n_head + h) * HD + d;
     if (a.qg != nullptr) {
-        const float raw = a.qg[((size_t) qi * a.n_head + h) * (2 * HD) + HD + d];
+        const float raw = load_qg1(a.qg, ((size_t) qi * a.n_head + h) * (2 * HD) + HD + d, a.qg_bf16);
         const float gv = gate_fast(o, raw);
         if (a.out != nullptr) a.out[out_idx] = gv;
         if (a.q8_out != nullptr)
@@ -3374,7 +3406,7 @@ q4_qsa_prompt_union_kernel(PromptV3Args a, const UnionTile* __restrict__ tiles, 
 #pragma unroll
                         for (int blk = 0; blk < HD / 32; ++blk) {
                             const int d = blk * 32 + lane;
-                            const float gv = gate_fast(wbuf[dh * HD + d], a.qg[base_qg + d]);
+                            const float gv = gate_fast(wbuf[dh * HD + d], load_qg1(a.qg, base_qg + d, a.qg_bf16));
                             if (a.out) a.out[base_out + d] = gv;
                             q8_put_warp(row_q, d, gv);
                         }
@@ -3400,7 +3432,7 @@ q4_qsa_prompt_union_kernel(PromptV3Args a, const UnionTile* __restrict__ tiles, 
                 float vx = x, vy = y;
                 if constexpr (GATE) {
                     const size_t gat = (static_cast<size_t>(qi) * n_head + h) * (2 * HD) + HD + d;
-                    const float2 g = *reinterpret_cast<const float2*>(a.qg + gat);
+                    const float2 g = load_qg2(a.qg, gat, a.qg_bf16);
                     vx = gate_fast(x, g.x);
                     vy = gate_fast(y, g.y);
                 }
@@ -3459,7 +3491,7 @@ bool launch_prompt_warp(PromptV3Args a, int rows, int dev, cudaStream_t st) {
         PromptV3Args sub = a;
         sub.q = a.q + (size_t) q0 * hq;
         if (a.out) sub.out = a.out + (size_t) q0 * hq;
-        if (a.qg) sub.qg = a.qg + (size_t) q0 * (2 * hq);
+        if (a.qg) sub.qg = qg_ptr_offset(a.qg, (size_t) q0 * (2 * hq), a.qg_bf16);
         if (a.q8_out) sub.q8_out = a.q8_out + (size_t) q0 * (hq / 32);
         if (!DENSE) {
             sub.sel_ids = a.sel_ids + (size_t) q0 * a.sel_cap;
@@ -3500,7 +3532,7 @@ bool launch_prompt_union_typed(PromptV3Args a, int rows, void* scratch, size_t s
         PromptV3Args sub = a;
         sub.q = a.q + static_cast<size_t>(q0) * hq;
         if (a.out) sub.out = a.out + static_cast<size_t>(q0) * hq;
-        if (a.qg) sub.qg = a.qg + static_cast<size_t>(q0) * (2 * hq);
+        if (a.qg) sub.qg = qg_ptr_offset(a.qg, static_cast<size_t>(q0) * (2 * hq), a.qg_bf16);
         if (a.q8_out) sub.q8_out = a.q8_out + static_cast<size_t>(q0) * (hq / 32);
         sub.sel_ids = a.sel_ids + static_cast<size_t>(q0) * a.sel_cap;
         sub.sel_count = a.sel_count + q0;
@@ -3550,7 +3582,7 @@ bool launch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st
         PromptV3Args sub = a;
         sub.q = a.q + (size_t) q0 * hq;
         if (a.out) sub.out = a.out + (size_t) q0 * hq;
-        if (a.qg) sub.qg = a.qg + (size_t) q0 * (2 * hq);
+        if (a.qg) sub.qg = qg_ptr_offset(a.qg, (size_t) q0 * (2 * hq), a.qg_bf16);
         if (a.q8_out) sub.q8_out = a.q8_out + (size_t) q0 * (hq / 32);
         sub.sel_ids = a.sel_ids + (size_t) q0 * a.sel_cap;
         sub.sel_count = a.sel_count + q0;
@@ -3582,7 +3614,7 @@ bool launch_prompt_pair_q8(PromptV3Args a, int rows, int dev, cudaStream_t st) {
         PromptV3Args sub = a;
         sub.q = a.q + (size_t) q0 * hq;
         if (a.out) sub.out = a.out + (size_t) q0 * hq;
-        if (a.qg) sub.qg = a.qg + (size_t) q0 * (2 * hq);
+        if (a.qg) sub.qg = qg_ptr_offset(a.qg, (size_t) q0 * (2 * hq), a.qg_bf16);
         if (a.q8_out) sub.q8_out = a.q8_out + (size_t) q0 * (hq / 32);
         sub.sel_ids = a.sel_ids + (size_t) q0 * a.sel_cap;
         sub.sel_count = a.sel_count + q0;
@@ -3726,7 +3758,8 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       , const QsaKv2Seg* pfx
 #endif
                       , bool sel_sorted,
-                      void* q8p_act, int64_t q8p_total_rows, int q8p_row_off) {
+                      void* q8p_act, int64_t q8p_total_rows, int q8p_row_off,
+                      bool qg_bf16) {
     const int mode = qsa_v3_mode();
     if (mode <= 0 || rows <= 0) return false;
     int dev = 0;
@@ -3814,6 +3847,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
         da.out = out;
         da.qg = qg;
         da.q8_out = reinterpret_cast<QB*>(q8_out);
+        da.qg_bf16 = qg_bf16;
 
         // Prefer TC verify_attn for G == 8 unless STRATA_QSA_V3=2 forces attn_chunk_v2.
         if (G == 8 && mode != 2) {
@@ -3881,6 +3915,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     pa.out = out;
     pa.qg = qg;
     pa.q8_out = reinterpret_cast<QB*>(q8_out);
+    pa.qg_bf16 = qg_bf16;
     pa.union_tiles = nullptr;
     if (q8p_act != nullptr) {
         const int64_t cols = static_cast<int64_t>(n_head) * HD;
@@ -3980,6 +4015,7 @@ bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_
     pa.out = out;
     pa.qg = qg;
     pa.q8_out = reinterpret_cast<QB*>(q8_out);
+    pa.qg_bf16 = false;
 
     if (has_pfx) return dispatch_prompt_warp<KV3_NVFP4, true, true>(pa, n, dev, cs(stream));
     return dispatch_prompt_warp<KV3_NVFP4, true, false>(pa, n, dev, cs(stream));

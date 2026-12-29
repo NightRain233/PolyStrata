@@ -49,6 +49,16 @@ public:
     /// call whole.
     static void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                          int64_t rows, void* stream);
+    /// Direct BF16-input quantization for NVFP4 x2 on CUDA SM120+ (returns false on unsupported paths so caller
+    /// converts BF16 -> FP32 and falls back to quantize()).
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    static bool quantize_bf16(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+        return false;
+    }
+#else
+    static bool quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                              int64_t rows, void* stream);
+#endif
     /// True when quantize_slice() can write pack slices directly into a pre-sized total_rows xq buffer (e.g. NVFP4 x2).
     static bool supports_quantize_slice(int ggml_type, int64_t cols);
     /// Quantize `pack_rows` rows of x directly into [row_offset, row_offset + pack_rows) of a `total_rows` xq buffer.

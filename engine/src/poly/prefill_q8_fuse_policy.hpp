@@ -8,6 +8,9 @@
 // Zero CUDA/HIP/OS headers so all backends and standalone host tests share the exact logic.
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
+
 #include <atomic>
 #include <cstdlib>
 
@@ -32,6 +35,16 @@ constexpr bool prefill_q8_fuse_ieq(const char* a, const char* b) noexcept {
 inline std::atomic<int>& prefill_q8_fuse_override_slot() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
+}
+
+inline std::atomic<int>& prefill_bf16_act_override_slot() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+
+inline std::atomic<int>& prefill_bf16_act_env_cache() noexcept {
+    static std::atomic<int> cached{-1};
+    return cached;
 }
 
 }  // namespace detail
@@ -66,6 +79,82 @@ inline bool prefill_q8_fuse_enabled() noexcept {
 #else
     return false;
 #endif
+}
+
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_PREFILL_BF16_ACT:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/other -> false.
+constexpr bool parse_prefill_bf16_act_env(const char* val) noexcept {
+    return parse_prefill_q8_fuse_env(val);
+}
+
+/// Pure resolver combining STRATA_POLY_CUDA_PREFILL_BF16_ACT with STRATA_CUDA_AUTOTUNE atomic rollback.
+constexpr bool resolve_prefill_bf16_act_env(const char* val, bool autotune_enabled) noexcept {
+    return autotune_enabled && parse_prefill_bf16_act_env(val);
+}
+
+/// Test override for STRATA_POLY_CUDA_PREFILL_BF16_ACT: -1 = follow env + autotune, 0 = force OFF, 1 = force ON.
+inline void prefill_bf16_act_override(int mode) noexcept {
+    detail::prefill_bf16_act_override_slot().store(mode, std::memory_order_relaxed);
+}
+
+/// Resets cached STRATA_POLY_CUDA_PREFILL_BF16_ACT env state for unit tests mutating process environment variables.
+inline void prefill_bf16_act_reset_env_cache_for_test() noexcept {
+    detail::prefill_bf16_act_env_cache().store(-1, std::memory_order_relaxed);
+}
+
+/// Process-level opt-in switch for native BF16 prefill residual & activation intermediates
+/// (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1, default OFF; requires STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1;
+/// forced OFF atomically when STRATA_CUDA_AUTOTUNE=0). Compiles to false on Metal, SYCL, and HIP.
+inline bool prefill_bf16_act_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (!prefill_q8_fuse_enabled()) return false;
+    const int ov = detail::prefill_bf16_act_override_slot().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (!cuda_detail::cuda_autotune_enabled()) return false;
+    int cached = detail::prefill_bf16_act_env_cache().load(std::memory_order_relaxed);
+    if (cached < 0) {
+        cached = parse_prefill_bf16_act_env(env::env_str("STRATA_POLY_CUDA_PREFILL_BF16_ACT")) ? 1 : 0;
+        detail::prefill_bf16_act_env_cache().store(cached, std::memory_order_relaxed);
+    }
+    return cached != 0;
+#else
+    return false;
+#endif
+}
+
+/// Minimum prompt batch size (tokens) for opt-in native BF16 prefill activations.
+constexpr int kPrefillBf16ActMinTokens = 128;
+
+/// Pure helper: true when opt-in BF16 prefill activation fusion implies GR-norm q8_planes enablement
+/// (requires BF16 prefill enabled and STRATA_POLY_GR_NORM_Q8_FUSED not explicitly disabled).
+constexpr bool prefill_bf16_act_implies_gr_norm(bool bf16_act_on, bool gr_norm_explicit_off) noexcept {
+    return bf16_act_on && !gr_norm_explicit_off;
+}
+
+/// Pure helper: effective GR-norm q8_planes opt-in for a prompt batch of `n` tokens.
+/// Prevents BF16-implied GR-norm enablement from spilling into n = 32..127 batches on tiers
+/// where STRATA_POLY_GR_NORM_Q8_FUSED defaults OFF.
+constexpr bool effective_gr_norm_q8_opt_in(bool gr_norm_on, bool bf16_act_on,
+                                           bool gr_norm_explicit_off, int n) noexcept {
+    return gr_norm_on ||
+           (prefill_bf16_act_implies_gr_norm(bf16_act_on, gr_norm_explicit_off) &&
+            n >= kPrefillBf16ActMinTokens);
+}
+
+/// Pure host eligibility predicate for native BF16 prefill residual & intermediate activations.
+/// Requires both opt-in flags, non-capturing single-GPU non-looped standard prefill (n >= kPrefillBf16ActMinTokens),
+/// and Qwen4 HC-4 (n_embd=2048, hc_lr=256, hc_dim=8192) geometry.
+constexpr bool should_use_prefill_bf16_act(bool bf16_act_env, bool fuse_q8p_env,
+                                           bool recording, bool dump, bool split, bool loop_on,
+                                           bool has_cvec, bool rows_of, bool halves, bool in_co_read,
+                                           bool layer_major_read, bool hc_fp8_active,
+                                           int n, int hc, int n_embd, int hc_lr, int hc_dim) noexcept {
+    return bf16_act_env && fuse_q8p_env &&
+           !recording && !dump && !split && !loop_on &&
+           !has_cvec && !rows_of && !halves && !in_co_read &&
+           !layer_major_read && !hc_fp8_active &&
+           n >= kPrefillBf16ActMinTokens && hc == 4 && n_embd == 2048 && hc_lr == 256 && hc_dim == 8192;
 }
 
 }  // namespace strata::poly
