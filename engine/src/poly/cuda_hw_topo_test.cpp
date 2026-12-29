@@ -8,6 +8,7 @@
 #include "cuda_hw_topo.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
+#include "cuda_vmm_inplace_resize.hpp"
 #include "dense_tc_note_policy.hpp"
 #include "gr_norm_q8_policy.hpp"
 #include "gr_q8_pair_policy.hpp"
@@ -160,6 +161,7 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_moe_kquant_tc == b.cuda_moe_kquant_tc &&
            a.win_read_cached_normal == b.win_read_cached_normal &&
            a.cuda_agg_async_overlap == b.cuda_agg_async_overlap &&
+           a.cuda_vmm_inplace_resize == b.cuda_vmm_inplace_resize &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -376,7 +378,12 @@ void test_tier_whitelist_matrix() {
         CHECK(d.gpu_topk);
         CHECK(d.win_read_cached_normal);
         CHECK(d.cuda_agg_async_overlap);
+        CHECK(d.cuda_vmm_inplace_resize);
         CHECK(d.bco_cold_prefix_split);
+        // Tri-state env resolution on sm120-8g-wddm-32g: unset -> ON, explicit =0 -> OFF, =1 -> ON.
+        CHECK(resolve_cuda_vmm_inplace_resize(nullptr, d.cuda_vmm_inplace_resize));
+        CHECK(!resolve_cuda_vmm_inplace_resize("0", d.cuda_vmm_inplace_resize));
+        CHECK(resolve_cuda_vmm_inplace_resize("1", d.cuda_vmm_inplace_resize));
 
         // Hard anti-traps / non-Win8G fields (and 16G-only fields) must remain strictly OFF on Win8G 32G.
         CHECK(d.win_pvm_stage == 0);
@@ -409,13 +416,14 @@ void test_tier_whitelist_matrix() {
         CHECK(d_no_vnni.qsa_gather_epoch_reuse);
         CHECK(d_no_vnni.win_read_cached_normal);
         CHECK(d_no_vnni.cuda_agg_async_overlap);
+        CHECK(d_no_vnni.cuda_vmm_inplace_resize);
         CHECK(d_no_vnni.bco_cold_prefix_split);
-        CHECK(count_active_cuda_tier_features(d) == 47);
-        CHECK(count_active_cuda_tier_features(d_no_vnni) == 45);
+        CHECK(count_active_cuda_tier_features(d) == 48);
+        CHECK(count_active_cuda_tier_features(d_no_vnni) == 46);
 
         CudaTierContext ctx_hc = ctx;
         ctx_hc.hc_fp8 = true;
-        CHECK(count_active_cuda_tier_features(cuda_tier_defaults(topo, ctx_hc, true)) == 49);
+        CHECK(count_active_cuda_tier_features(cuda_tier_defaults(topo, ctx_hc, true)) == 50);
 
         CudaTierContext ctx_full = ctx;
         ctx_full.ple_direct = true;
@@ -466,6 +474,7 @@ void test_tier_whitelist_matrix() {
         CHECK(!de.qsa_gather_epoch_reuse);
         CHECK(!de.win_read_cached_normal);
         CHECK(!de.cuda_agg_async_overlap);
+        CHECK(!de.cuda_vmm_inplace_resize);
         CHECK(!de.draft_graph);
         CHECK(!de.bell_prearm);
         CHECK(!de.cuda_moe_agg);
@@ -559,11 +568,13 @@ void test_tier_whitelist_matrix() {
         CHECK(!d16.bco_cold_prefix_split && !d16.coalesce_warm_unread && !d16.cuda_pinned_park &&
               d16.cuda_pinned_park_mib == 0);
         CHECK(!d16.align_cache_every && !d16.nvfp4_gpu_group && d16.default_prompt_batch == 0);
-        CHECK(!d16.win_read_cached_normal && !d16.cuda_agg_async_overlap);
+        CHECK(!d16.win_read_cached_normal && !d16.cuda_agg_async_overlap && !d16.cuda_vmm_inplace_resize);
+        CHECK(!resolve_cuda_vmm_inplace_resize(nullptr, d16.cuda_vmm_inplace_resize));
+        CHECK(resolve_cuda_vmm_inplace_resize("1", d16.cuda_vmm_inplace_resize));
 
-        // Exact delta vs sm120-8g-wddm-32g: bulk_pin_mirror + 4 harvested switches + cuda_moe_kquant_tc + 2 Cold-R1 switches + bco_cold_prefix_split OFF (-9),
-        // win_pvm_stage=1 & win_low_ram_policy ON (+2) => -7 net features (win_outer stays 17408 vs 18432).
-        CHECK(count_active_cuda_tier_features(d16) == count_active_cuda_tier_features(d) - 7);
+        // Exact delta vs sm120-8g-wddm-32g: bulk_pin_mirror + 4 harvested switches + cuda_moe_kquant_tc + 2 Cold-R1 switches + cuda_vmm_inplace_resize + bco_cold_prefix_split OFF (-10),
+        // win_pvm_stage=1 & win_low_ram_policy ON (+2) => -8 net features (win_outer stays 17408 vs 18432).
+        CHECK(count_active_cuda_tier_features(d16) == count_active_cuda_tier_features(d) - 8);
         CHECK(count_active_cuda_tier_features(d16) == 40);
 
         // AVX-512 VNNI gate applies to both cpu_nvfp4_avx512 and cpu_iq3_fast_vbmi.
@@ -794,6 +805,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d.win_pvm_stage == 0);
         CHECK(!d.win_read_cached_normal);
         CHECK(!d.cuda_agg_async_overlap);
+        CHECK(!d.cuda_vmm_inplace_resize);
 
         // Gate checks on dump and free_vram_bytes (> 512 MiB).
         CudaTierContext ctx_dump = ctx;
@@ -936,6 +948,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d.win_pvm_stage == 0);
         CHECK(!d.win_read_cached_normal);
         CHECK(!d.cuda_agg_async_overlap);
+        CHECK(!d.cuda_vmm_inplace_resize);
 
         // cuda_step_r64 gated on !ctx.dump
         CudaTierContext ctx_dump = ctx;
@@ -1025,6 +1038,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d.default_prompt_batch == 0);
         CHECK(!d.win_read_cached_normal);
         CHECK(!d.cuda_agg_async_overlap);
+        CHECK(!d.cuda_vmm_inplace_resize);
 
         // Early defaults on sm89-24g-linux partial: ONLY vmm_big_pool (NO dense_tc_skip_output_note, cuda_kv_cow, or gr_norm_q8_fused!).
         const CudaTierDefaults de_part = cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/true, true);
@@ -1361,8 +1375,9 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_moe_kquant_tc,
         &CudaTierDefaults::win_read_cached_normal,
         &CudaTierDefaults::cuda_agg_async_overlap,
+        &CudaTierDefaults::cuda_vmm_inplace_resize,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 67, "all 67 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 68, "all 68 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -1443,15 +1458,27 @@ void test_active_defaults_roundtrip() {
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_ovl_hi, unpacked_ovl);
         CHECK(defaults_equal(unpacked_ovl, d_ovl));
 
+        CudaTierDefaults d_vmm{};
+        d_vmm.cuda_vmm_inplace_resize = true;
+        const uint64_t packed_vmm_lo = cuda_detail::detail::pack_cuda_tier_flags(d_vmm);
+        const uint64_t packed_vmm_hi = cuda_detail::detail::pack_cuda_tier_flags_hi(d_vmm);
+        CHECK(packed_vmm_lo == (uint64_t(1) << 11));  // baseline nvfp4_fast only
+        CHECK(packed_vmm_hi == (uint64_t(1) << 4));
+        CudaTierDefaults unpacked_vmm{};
+        cuda_detail::detail::unpack_cuda_tier_flags(packed_vmm_lo, unpacked_vmm);
+        cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_vmm_hi, unpacked_vmm);
+        CHECK(defaults_equal(unpacked_vmm, d_vmm));
+
         CudaTierDefaults d_all_hi{};
         d_all_hi.nvfp4_gpu_group = true;
         d_all_hi.cuda_moe_kquant_tc = true;
         d_all_hi.win_read_cached_normal = true;
         d_all_hi.cuda_agg_async_overlap = true;
+        d_all_hi.cuda_vmm_inplace_resize = true;
         const uint64_t packed_all_lo = cuda_detail::detail::pack_cuda_tier_flags(d_all_hi);
         const uint64_t packed_all_hi = cuda_detail::detail::pack_cuda_tier_flags_hi(d_all_hi);
         CHECK(packed_all_lo == (uint64_t(1) << 11));
-        CHECK(packed_all_hi == ((uint64_t(1) << 0) | (uint64_t(1) << 1) | (uint64_t(1) << 2) | (uint64_t(1) << 3)));
+        CHECK(packed_all_hi == ((uint64_t(1) << 0) | (uint64_t(1) << 1) | (uint64_t(1) << 2) | (uint64_t(1) << 3) | (uint64_t(1) << 4)));
         CudaTierDefaults unpacked_all{};
         cuda_detail::detail::unpack_cuda_tier_flags(packed_all_lo, unpacked_all);
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_all_hi, unpacked_all);

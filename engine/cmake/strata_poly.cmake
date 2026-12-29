@@ -1792,6 +1792,9 @@ if(STRATA_BUILD_TESTS)
     target_compile_definitions(poly_cuda_cold_r1_policy_test PRIVATE STRATA_POLY_TEST_WITH_ASIDE=1)
   endif()
   add_test(NAME poly_cuda_cold_r1_policy_test COMMAND poly_cuda_cold_r1_policy_test)
+  add_executable(poly_cuda_vmm_inplace_resize_test src/poly/cuda_vmm_inplace_resize_test.cpp)
+  target_include_directories(poly_cuda_vmm_inplace_resize_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_cuda_vmm_inplace_resize_test COMMAND poly_cuda_vmm_inplace_resize_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).

@@ -6446,6 +6446,67 @@ class NvmlPcieTraffic(unittest.TestCase):
     def test_it_is_read_again_once(self):
         self.assertEqual(self.reads(self.WRAPPED, self.WRAPPED, 2048), (None, 1))
 
+    def test_read_mem_queries_only_memory_info_and_free_vram_fallback(self):
+        import ctypes
+        from serve import server, telemetry
+
+        calls = []
+
+        class MemOnlyLib:
+            def nvmlDeviceGetMemoryInfo(self, dev, ptr):
+                calls.append("mem")
+                obj = ctypes.cast(ptr, ctypes.POINTER(telemetry._Nvml.Mem)).contents
+                obj.total = 8 << 30
+                obj.used = 3 << 30
+                obj.free = 5 << 30
+                return 0
+
+            def __getattr__(self, name):
+                def _fail(*_a, **_kw):
+                    raise AssertionError(f"read_mem() must not call {name}")
+                return _fail
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.dev, nv.lib = ctypes.c_void_p(1), MemOnlyLib()
+        self.assertEqual(nv.read_mem(), {"mem_used": 3 << 30, "mem_total": 8 << 30})
+        self.assertEqual(calls, ["mem"])
+
+        # Error status / OSError returns {}.
+        class ErrLib:
+            def nvmlDeviceGetMemoryInfo(self, dev, ptr):
+                return 9
+
+        nv_err = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv_err.dev, nv_err.lib = ctypes.c_void_p(1), ErrLib()
+        self.assertEqual(nv_err.read_mem(), {})
+
+        # free_vram_mib and gpu_vram_mib prefer read_mem() when present, without calling read().
+        class FastStub:
+            def ok(self):
+                return True
+
+            def read_mem(self):
+                return {"mem_total": 8 << 30, "mem_used": 2 << 30}
+
+            def read(self):
+                raise AssertionError("read() must not be called when read_mem() exists")
+
+        with mock.patch.object(telemetry, "gpu_reader", return_value=FastStub()):
+            self.assertEqual(telemetry.free_vram_mib(0), 6 << 10)
+            self.assertEqual(server.gpu_vram_mib([0]), {0: 8 << 10})
+
+        # Legacy stub without read_mem() falls back cleanly to read().
+        class LegacyStub:
+            def ok(self):
+                return True
+
+            def read(self):
+                return {"mem_total": 12 << 30, "mem_used": 4 << 30}
+
+        with mock.patch.object(telemetry, "gpu_reader", return_value=LegacyStub()):
+            self.assertEqual(telemetry.free_vram_mib(0), 8 << 10)
+            self.assertEqual(server.gpu_vram_mib([0]), {0: 12 << 10})
+
 
 class AmdTelemetry(unittest.TestCase):
     """#301: the AMD backend's readings from a fake amdgpu sysfs tree: KFD node -> render node, as setup numbers the

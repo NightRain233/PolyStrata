@@ -76,6 +76,11 @@ inline double bf16_f16_abs_error(uint16_t b) {
 // counts of one BF16 matrix: weights F16 cannot hold exactly, of those the ones beyond its range (|w| > 65504, inf, nan), and the largest
 // absolute error of the others
 struct Bf16F16Count { long long not_exact = 0, overflow = 0; double max_abs_error = 0.0; };
+inline void bf16_count_merge(Bf16F16Count& dst, const Bf16F16Count& src) {
+    dst.not_exact += src.not_exact;
+    dst.overflow += src.overflow;
+    if (src.max_abs_error > dst.max_abs_error) dst.max_abs_error = src.max_abs_error;
+}
 inline Bf16F16Count bf16_count_f16(const uint16_t* w, long long n) {
     Bf16F16Count c;
     for (long long i = 0; i < n; ++i) {

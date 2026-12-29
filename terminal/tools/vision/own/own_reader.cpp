@@ -146,6 +146,8 @@ bool own_reader_inject_failure(const char* point) {
 int own_reader_run(const OwnReaderOptions& o) {
     using clock = std::chrono::steady_clock;
     const auto load_t0 = clock::now();
+    const char* vp_env = std::getenv("STRATA_VIT_PROF");
+    [[maybe_unused]] const bool vit_prof = vp_env && *vp_env && std::strcmp(vp_env, "0") != 0;
     // every return before READY goes through here: an "ERR ..." line (the server then starts the CPU reader where this was the GPU one)
     auto fail = [](const std::string& msg, int code) {
         std::printf("ERR %s\n", msg.c_str());
@@ -159,6 +161,7 @@ int own_reader_run(const OwnReaderOptions& o) {
     Gguf gg;
     VitGeometry geo;
     std::string err;
+    const auto gg_t0 = vit_prof ? clock::now() : clock::time_point{};
     if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     std::vector<float> seps;   // minicpmv4_7: the separator rows written between a picture's tiles
@@ -167,6 +170,8 @@ int own_reader_run(const OwnReaderOptions& o) {
         seps.resize((size_t) t->nelem());
         if (!gg.read_f32(*t, seps.data(), err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     }
+    [[maybe_unused]] const double gg_open_ms =
+        vit_prof ? std::chrono::duration<double, std::milli>(clock::now() - gg_t0).count() : 0.0;
     int threads = o.threads;
     std::unique_ptr<VitRef> cpu;
     std::unique_ptr<VitCpu> fast;
@@ -203,6 +208,7 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (own_reader_inject_failure("load")) return fail("cannot load the vision encoder " + o.mmproj + injected, 1);
         if (threads <= 0) threads = (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     }
+    gg.close();
     std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
                  std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
     auto encode = [&](const PreparedImage& prep, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
@@ -216,25 +222,48 @@ int own_reader_run(const OwnReaderOptions& o) {
     if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
         const char* fw = std::getenv("STRATA_VIT_FAST_WARMUP");
-        const bool fast_warmup = o.fast_warmup || (fw && *fw && std::strcmp(fw, "0") != 0);
+        const bool fast_warmup = (fw && *fw) ? (std::strcmp(fw, "0") != 0) : o.fast_warmup;
         ImageU8 gray;
         const int side = fast_warmup ? std::max(256, geo.align() * 4) : 2048;
         gray.w = gray.h = side;
         gray.rgb.assign((size_t) side * (size_t) side * 3, 128);
-        PreparedImage wp;
-        TiledImage wt;
         std::vector<float> rows;
         int nx = 0, ny = 0;
         err.clear();
         if (own_reader_inject_failure("warmup")) err = "out of GPU memory" + injected;
-        const bool prepared = err.empty() && (geo.minicpmv() ? prepare_tiles(gray, geo, wt, err) : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err));
-        if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
-        if (prepared && encode(wp, rows, nx, ny, err))
+        bool warmed = false;
+        if (err.empty()) {
+#ifdef STRATA_VIT_CUDA
+            if (gpu->supports_fast_u8() && !geo.minicpmv()) {
+                warmed = gpu->encode_u8(gray, o.min_tokens, o.max_tokens, rows, nx, ny, err);
+            } else
+#endif
+            {
+                PreparedImage wp;
+                TiledImage wt;
+                const bool prepared = geo.minicpmv() ? prepare_tiles(gray, geo, wt, err)
+                                                     : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err);
+                if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
+                warmed = prepared && encode(wp, rows, nx, ny, err);
+            }
+        }
+        if (warmed) {
+            const double warmup_s = std::chrono::duration<double>(clock::now() - w0).count();
             std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory%s\n", nx * ny,
-                         std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0,
+                         warmup_s, (double) gpu->device_bytes() / 1048576.0,
                          fast_warmup ? " (fast warmup)" : "");
-        else
+            if (vit_prof) {
+                const VitLoadProf& lp = gpu->load_prof();
+                std::fprintf(stderr,
+                             "vit-load-prof: gg_open_ms=%.2f cuda_init_ms=%.2f cublas_create_ms=%.2f "
+                             "weights_upload_ms=%.2f size_buffers_ms=%.2f warmup_ms=%.2f\n",
+                             gg_open_ms, lp.cuda_init_ms, lp.cublas_create_ms,
+                             lp.weights_upload_ms, lp.size_buffers_ms, warmup_s * 1000.0);
+                std::fflush(stderr);
+            }
+        } else {
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
+        }
     }
 #endif
     std::printf("READY %d own shm=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
@@ -419,6 +448,17 @@ int own_reader_run(const OwnReaderOptions& o) {
     }
     held_handles.clear();
     in_shm.close();
+#ifdef STRATA_VIT_GPU
+    if (gpu) {
+        const auto td0 = vit_prof ? clock::now() : clock::time_point{};
+        gpu.reset();
+        if (vit_prof) {
+            const double teardown_ms = std::chrono::duration<double, std::milli>(clock::now() - td0).count();
+            std::fprintf(stderr, "vit-load-prof: teardown_ms=%.2f\n", teardown_ms);
+            std::fflush(stderr);
+        }
+    }
+#endif
     return 0;
 }
 

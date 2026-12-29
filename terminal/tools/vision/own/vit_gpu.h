@@ -49,6 +49,13 @@ inline bool vit_gpu_retry_context(bool linux_cuda_build, bool integrated_gpu, bo
     return linux_cuda_build && integrated_gpu && out_of_memory && retries_done >= 0 && retries_done < kVitCtxRetries;
 }
 
+struct VitLoadProf {
+    double cuda_init_ms = 0.0;
+    double cublas_create_ms = 0.0;
+    double weights_upload_ms = 0.0;
+    double size_buffers_ms = 0.0;
+};
+
 class VitGpu {
 public:
     VitGpu();
@@ -81,8 +88,12 @@ public:
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 
+    // Per-phase load breakdown populated when STRATA_VIT_PROF is set (!= "0").
+    const VitLoadProf& load_prof() const { return load_prof_; }
+
 private:
     std::unique_ptr<VitGpuImpl> impl_;
+    VitLoadProf load_prof_{};
 };
 
 #ifdef STRATA_VIT_CUDA

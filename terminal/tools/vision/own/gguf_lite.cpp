@@ -3,10 +3,21 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #define STRATA_FSEEK _fseeki64
 #else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #define STRATA_FSEEK fseeko
 #endif
 
@@ -38,6 +49,7 @@ namespace {
 
 struct File {
     FILE* f = nullptr;
+    File() = default;
     explicit File(const std::string& p) { f = std::fopen(p.c_str(), "rb"); }
     ~File() { if (f) std::fclose(f); }
 };
@@ -113,25 +125,54 @@ uint64_t tensor_nbytes(uint32_t type, int64_t nelem, int64_t row) {
 
 }  // namespace
 
-Gguf::~Gguf() = default;
+void Gguf::close_backing() {
+#if defined(_WIN32)
+    if (win_file_) {
+        CloseHandle(static_cast<HANDLE>(win_file_));
+        win_file_ = nullptr;
+    }
+    win_pos_ = ~uint64_t(0);
+#else
+    if (mapped_) {
+        ::munmap(const_cast<uint8_t*>(mapped_), mapped_size_);
+        mapped_ = nullptr;
+    }
+#endif
+    mapped_size_ = 0;
+    if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+}
+
+void Gguf::close() { close_backing(); }
+
+Gguf::~Gguf() { close_backing(); }
 
 bool Gguf::open(const std::string& path, std::string& err) {
+    close_backing();
     kv_.clear(); tensors_.clear(); by_name_.clear();
+    file_size_ = 0; data_start_ = 0;
     path_ = path;
-    File file(path);
-    if (!file.f) { err = "cannot open " + path; return false; }
-    STRATA_FSEEK(file.f, 0, SEEK_END);
+    fp_ = std::fopen(path.c_str(), "rb");
+    if (!fp_) { err = "cannot open " + path; return false; }
+    struct OpenGuard {
+        Gguf* self;
+        bool committed = false;
+        ~OpenGuard() { if (!committed) self->close_backing(); }
+    } open_guard{this, false};
+    STRATA_FSEEK(fp_, 0, SEEK_END);
     const long long end = (long long) (
 #if defined(_WIN32)
-        _ftelli64(file.f)
+        _ftelli64(fp_)
 #else
-        ftello(file.f)
+        ftello(fp_)
 #endif
     );
-    STRATA_FSEEK(file.f, 0, SEEK_SET);
+    STRATA_FSEEK(fp_, 0, SEEK_SET);
     if (end < 24) { err = "not a GGUF file (too small)"; return false; }
     file_size_ = (uint64_t) end;
-    Cursor c{file.f, 0, file_size_, {}};
+    Cursor c{fp_, 0, file_size_, {}};
     char magic[4];
     uint32_t version = 0;
     uint64_t n_tensors = 0, n_kv = 0;
@@ -193,6 +234,51 @@ bool Gguf::open(const std::string& path, std::string& err) {
             return false;
         }
     }
+    // Fast sequential backing:
+    // - Windows: persistent Win32 HANDLE with FILE_FLAG_SEQUENTIAL_SCAN (avoids per-4KB MapViewOfFile
+    //   soft page faults while reading directly into caller/pinned buffers via ReadFile).
+    // - POSIX: read-only mmap + MADV_SEQUENTIAL for zero-syscall tensor reads.
+    if (file_size_ > 0 && file_size_ <= (uint64_t) std::numeric_limits<size_t>::max()) {
+#if defined(_WIN32)
+        HANDLE hf = INVALID_HANDLE_VALUE;
+        const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, nullptr, 0);
+        if (wlen > 0) {
+            std::vector<wchar_t> wpath(static_cast<size_t>(wlen));
+            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, wpath.data(), wlen) == wlen) {
+                hf = CreateFileW(wpath.data(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            }
+        }
+        if (hf == INVALID_HANDLE_VALUE) {
+            hf = CreateFileA(path.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        }
+        if (hf != INVALID_HANDLE_VALUE) {
+            win_file_ = static_cast<void*>(hf);
+            win_pos_ = 0;
+            std::fclose(fp_);
+            fp_ = nullptr;
+        }
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            void* view = ::mmap(nullptr, static_cast<size_t>(file_size_), PROT_READ, MAP_PRIVATE, fd, 0);
+            ::close(fd);
+            if (view != MAP_FAILED) {
+                (void) ::madvise(view, static_cast<size_t>(file_size_), MADV_SEQUENTIAL);
+                mapped_ = static_cast<const uint8_t*>(view);
+                mapped_size_ = static_cast<size_t>(file_size_);
+                std::fclose(fp_);
+                fp_ = nullptr;
+            }
+        }
+#endif
+    }
+    open_guard.committed = true;
     return true;
 }
 
@@ -245,14 +331,55 @@ const GgufTensorInfo* Gguf::tensor(const std::string& name) const {
 }
 
 bool Gguf::read_at(uint64_t pos, void* dst, uint64_t n, std::string& err) const {
-    File file(path_);
-    if (!file.f) { err = "cannot open " + path_; return false; }
-    if (STRATA_FSEEK(file.f, (long long) pos, SEEK_SET) != 0) { err = "cannot seek in " + path_; return false; }
+    if (pos > file_size_ || n > file_size_ - pos) { err = "the tensor data is cut short in " + path_; return false; }
+    if (n == 0) return true;
+    if (mapped_) {
+        std::memcpy(dst, mapped_ + pos, (size_t) n);
+        return true;
+    }
+#if defined(_WIN32)
+    if (win_file_) {
+        HANDLE hf = static_cast<HANDLE>(win_file_);
+        if (win_pos_ != pos) {
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(pos);
+            if (!SetFilePointerEx(hf, li, nullptr, FILE_BEGIN)) {
+                win_pos_ = ~uint64_t(0);
+                err = "cannot seek in " + path_;
+                return false;
+            }
+            win_pos_ = pos;
+        }
+        unsigned char* p = static_cast<unsigned char*>(dst);
+        uint64_t rem = n;
+        while (rem > 0) {
+            const DWORD step = static_cast<DWORD>(rem < (64ull << 20) ? rem : (64ull << 20));
+            DWORD got = 0;
+            if (!ReadFile(hf, p, step, &got, nullptr) || got == 0) {
+                win_pos_ = ~uint64_t(0);
+                err = "the tensor data is cut short in " + path_;
+                return false;
+            }
+            p += got;
+            rem -= got;
+            win_pos_ += got;
+        }
+        return true;
+    }
+#endif
+    FILE* f = fp_;
+    File fallback;
+    if (!f) {
+        fallback.f = std::fopen(path_.c_str(), "rb");
+        f = fallback.f;
+    }
+    if (!f) { err = "cannot open " + path_; return false; }
+    if (STRATA_FSEEK(f, (long long) pos, SEEK_SET) != 0) { err = "cannot seek in " + path_; return false; }
     // in steps, so one huge read cannot fail on a platform that limits it
     unsigned char* p = (unsigned char*) dst;
     while (n) {
         const size_t step = (size_t) (n < (64ull << 20) ? n : (64ull << 20));
-        if (std::fread(p, 1, step, file.f) != step) { err = "the tensor data is cut short in " + path_; return false; }
+        if (std::fread(p, 1, step, f) != step) { err = "the tensor data is cut short in " + path_; return false; }
         p += step;
         n -= step;
     }
@@ -264,21 +391,36 @@ bool Gguf::read_raw(const GgufTensorInfo& t, void* dst, std::string& err) const 
     return read_at(data_start_ + t.offset, dst, t.nbytes, err);
 }
 
+bool Gguf::read_raw_slice(const GgufTensorInfo& t, uint64_t byte_off, void* dst, uint64_t nbytes,
+                          std::string& err) const {
+    if (t.nbytes == 0) return read_raw(t, nullptr, err);
+    if (byte_off > t.nbytes || nbytes > t.nbytes - byte_off) {
+        err = "the tensor data is cut short in " + path_;
+        return false;
+    }
+    return read_at(data_start_ + t.offset + byte_off, dst, nbytes, err);
+}
+
 bool Gguf::read_f32(const GgufTensorInfo& t, float* dst, std::string& err) const {
     if (t.nbytes == 0) return read_raw(t, nullptr, err);
     const int64_t n = t.nelem();
     if (t.type == GT_F32) return read_raw(t, dst, err);
-    std::vector<unsigned char> raw((size_t) t.nbytes);
-    if (!read_raw(t, raw.data(), err)) return false;
+    const unsigned char* raw_ptr = tensor_ptr(t);
+    std::vector<unsigned char> raw;
+    if (!raw_ptr) {
+        raw.resize((size_t) t.nbytes);
+        if (!read_raw(t, raw.data(), err)) return false;
+        raw_ptr = raw.data();
+    }
     if (t.type == GT_F16) {
-        for (int64_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, raw.data() + 2 * i, 2); dst[i] = gguf_f16_to_f32(h); }
+        for (int64_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, raw_ptr + 2 * i, 2); dst[i] = gguf_f16_to_f32(h); }
     } else if (t.type == GT_BF16) {
-        for (int64_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, raw.data() + 2 * i, 2); dst[i] = gguf_bf16_to_f32(h); }
+        for (int64_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, raw_ptr + 2 * i, 2); dst[i] = gguf_bf16_to_f32(h); }
     } else {   // blocks of 32, as ggml's dequantize_row_q*: y = q * d (Q4_0 q - 8, Q5_0 q - 16), Q4_1 and Q5_1 y = q * d + m
         const uint64_t bytes = block32_bytes(t.type);
         auto half = [](const unsigned char* p) { uint16_t h; std::memcpy(&h, p, 2); return gguf_f16_to_f32(h); };
         for (int64_t b = 0; b < n / 32; ++b) {
-            const unsigned char* blk = raw.data() + bytes * b;
+            const unsigned char* blk = raw_ptr + bytes * b;
             float* y = dst + b * 32;
             const float d = half(blk);
             if (t.type == GT_Q8_0) {

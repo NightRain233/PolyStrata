@@ -46,6 +46,8 @@ public:
 
     // Reads the header and the tensor directory (never the tensor data).  False and `err` when the file is not a GGUF this reader handles.
     bool open(const std::string& path, std::string& err);
+    // Releases the open file handle and read-only memory mapping (safe to call multiple times).
+    void close();
 
     const std::string& path() const { return path_; }
     uint64_t file_size() const { return file_size_; }
@@ -62,10 +64,21 @@ public:
     const GgufTensorInfo* tensor(const std::string& name) const;
     const std::vector<GgufTensorInfo>& tensors() const { return tensors_; }
 
+    // Non-null when the file is mapped read-only in memory (zero-copy tensor reads).
+    const uint8_t* mapped_data() const { return mapped_; }
+    const uint8_t* tensor_ptr(const GgufTensorInfo& t) const {
+        if (!mapped_ || t.nbytes == 0) return nullptr;
+        const uint64_t off = data_start_ + t.offset;
+        if (off > file_size_ || t.nbytes > file_size_ - off) return nullptr;
+        return mapped_ + off;
+    }
+
     // the tensor's values as float32 (t.nelem() of them); false and `err` on a type this reader does not handle or a short file
     bool read_f32(const GgufTensorInfo& t, float* dst, std::string& err) const;
     // the tensor's bytes as stored (t.nbytes of them)
     bool read_raw(const GgufTensorInfo& t, void* dst, std::string& err) const;
+    // a byte sub-range of the tensor's raw bytes (zero-copy direct read into staging buffers)
+    bool read_raw_slice(const GgufTensorInfo& t, uint64_t byte_off, void* dst, uint64_t nbytes, std::string& err) const;
 
 private:
     struct Value {
@@ -78,9 +91,17 @@ private:
         std::vector<std::string> as;
         uint64_t n = 0;                    // array length
     };
+    void close_backing();
     bool read_at(uint64_t pos, void* dst, uint64_t n, std::string& err) const;
     std::string path_;
     uint64_t file_size_ = 0, data_start_ = 0;
+    mutable FILE* fp_ = nullptr;
+#if defined(_WIN32)
+    void* win_file_ = nullptr;
+    mutable uint64_t win_pos_ = ~uint64_t(0);
+#endif
+    const uint8_t* mapped_ = nullptr;
+    size_t mapped_size_ = 0;
     std::map<std::string, Value> kv_;
     std::vector<GgufTensorInfo> tensors_;
     std::map<std::string, size_t> by_name_;

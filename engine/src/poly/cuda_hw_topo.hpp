@@ -271,10 +271,11 @@ struct CudaTierDefaults {
     bool align_cache_every = false;         // STRATA_POLY_ALIGN_CACHE_EVERY (bit 63)
     bool nvfp4_gpu_group = false;           // STRATA_POLY_NVFP4_GPU_GROUP (flags_hi bit 0 / logical bit 64)
 
-    // Graduated sm120-8g-wddm-32g K-quant MoE prefill + Cold-R1 Bucket A boolean fields (flags_hi bits 1..3 / logical bits 65..67)
+    // Graduated sm120-8g-wddm-32g K-quant MoE prefill + Cold-R1 + VMM in-place resize Bucket A boolean fields (flags_hi bits 1..4 / logical bits 65..68)
     bool cuda_moe_kquant_tc = false;        // STRATA_POLY_CUDA_MOE_KQUANT_TC (flags_hi bit 1 / logical bit 65)
     bool win_read_cached_normal = false;    // STRATA_POLY_WIN_READ_CACHED_NORMAL (flags_hi bit 2 / logical bit 66)
     bool cuda_agg_async_overlap = false;    // STRATA_POLY_CUDA_AGG_ASYNC_OVERLAP (flags_hi bit 3 / logical bit 67)
+    bool cuda_vmm_inplace_resize = false;   // STRATA_POLY_CUDA_VMM_INPLACE_RESIZE (flags_hi bit 4 / logical bit 68)
 
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
@@ -446,6 +447,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_moe_kquant_tc = true;
             d.win_read_cached_normal = true;
             d.cuda_agg_async_overlap = true;
+            d.cuda_vmm_inplace_resize = true;
             d.bco_cold_prefix_split = true;
         }
         return d;
@@ -1100,6 +1102,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_moe_kquant_tc != base.cuda_moe_kquant_tc) ++n;
     if (d.win_read_cached_normal != base.win_read_cached_normal) ++n;
     if (d.cuda_agg_async_overlap != base.cuda_agg_async_overlap) ++n;
+    if (d.cuda_vmm_inplace_resize != base.cuda_vmm_inplace_resize) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1192,6 +1195,7 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_moe_kquant_tc) f |= (uint64_t(1) << 1);
     if (d.win_read_cached_normal) f |= (uint64_t(1) << 2);
     if (d.cuda_agg_async_overlap) f |= (uint64_t(1) << 3);
+    if (d.cuda_vmm_inplace_resize) f |= (uint64_t(1) << 4);
     return f;
 }
 
@@ -1266,6 +1270,7 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_moe_kquant_tc = (f & (uint64_t(1) << 1)) != 0;
     d.win_read_cached_normal = (f & (uint64_t(1) << 2)) != 0;
     d.cuda_agg_async_overlap = (f & (uint64_t(1) << 3)) != 0;
+    d.cuda_vmm_inplace_resize = (f & (uint64_t(1) << 4)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

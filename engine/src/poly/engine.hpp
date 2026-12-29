@@ -3076,7 +3076,8 @@ protected:
 #endif
     );
     void shrink_cache(size_t bytes);
-    int grow_cache(size_t bytes, bool later = false);
+    int grow_cache(size_t bytes, bool later = false, size_t exact_reserve_margin = 0,
+                   bool use_pinned_uploader = false, bool use_fill_ranking = false);
     /// Chunked hipMalloc expert slabs (in-place O(delta) shrink & delta grow without VMM readdress penalties)
     /// plus opt-in GPU-mapped zero-copy Shared UMA slabs and batched Win32 O_DIRECT pinned staging uploads.
     struct ExpSlab {
