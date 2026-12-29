@@ -46998,7 +46998,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_ADAPT_BUDGET=1 to use water-filling marginal gain allocation across active batch lanes. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_ADAPT_BUDGET=1 to use water-filling marginal gain allocation across active batch lanes, or =2/causal (aliases: leviathan, lev) to also enable opt-in lossless batched Leviathan budget deadlock fixes and F0-causal pre-sampling unary waterfilling (strictly OFF by default on all tiers and backends). Standard waterfilling (=1) is default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

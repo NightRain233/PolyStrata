@@ -12,6 +12,7 @@
 #include "batch_df2_buckets.hpp"
 #include "batch_df2_policy.hpp"
 #include "batch_leviathan_ctx.hpp"
+#include "causal_waterfill.hpp"
 #include "batch_step_policy.hpp"
 #include "bco_cold_split.hpp"
 #include "bco_fold_last.hpp"
@@ -4766,7 +4767,7 @@ int serve(Session& ss) {
     size_t batch_mtp_rr = 0;
     const int adapt_env = strata::poly::parse_batch_adapt_budget_env(strata::poly::env::env_str("STRATA_POLY_BATCH_ADAPT_BUDGET"));
     const int waterfill_env =
-        strata::poly::parse_batch_adapt_budget_env(strata::poly::env::env_str("STRATA_POLY_BATCH_BUDGET_WATERFILL"));
+        strata::poly::parse_batch_budget_waterfill_env(strata::poly::env::env_str("STRATA_POLY_BATCH_BUDGET_WATERFILL"));
     const int adapt_nd_env =
         strata::poly::parse_batch_adapt_budget_env(strata::poly::env::env_str("STRATA_POLY_BATCH_DF2_ADAPT_ND"));
     const bool empirical_budget_on =
@@ -4774,7 +4775,8 @@ int serve(Session& ss) {
 #if defined(STRATA_GPU_METAL)
     const auto batch_tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
     const bool adapt_budget_on = (adapt_env >= 0) ? (adapt_env != 0) : batch_tier_d.batch_adapt_budget;
-    const bool waterfill_budget_on = (waterfill_env >= 0) ? (waterfill_env != 0) : batch_tier_d.batch_budget_waterfill;
+    const auto wf_modes = strata::poly::resolve_batch_budget_waterfill_modes(
+        waterfill_env, batch_tier_d.batch_budget_waterfill, batch_tier_d.batch_lev_causal_wf);
     const bool adapt_nd_on = (adapt_nd_env >= 0) ? (adapt_nd_env != 0) : batch_tier_d.batch_df2_adapt_nd;
     static const int bco_fuse_first_step_env =
         strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_FUSE_FIRST_STEP");
@@ -4782,11 +4784,13 @@ int serve(Session& ss) {
         (bco_fuse_first_step_env >= 0) ? (bco_fuse_first_step_env != 0) : batch_tier_d.bco_fuse_first_step;
 #else
     const bool adapt_budget_on = (adapt_env == 1);
-    const bool waterfill_budget_on = (waterfill_env == 1);
+    const auto wf_modes = strata::poly::resolve_batch_budget_waterfill_modes(waterfill_env, false, false);
     const bool adapt_nd_on = (adapt_nd_env == 1);
     static const bool bco_fuse_first_step_en =
         strata::poly::env::env_flag_default("STRATA_POLY_BCO_FUSE_FIRST_STEP", false, strata::poly::env::BoolParse::OneFirst);
 #endif
+    const bool waterfill_budget_on = wf_modes.waterfill;
+    const bool batch_lev_causal_wf_on = wf_modes.causal_leviathan;
     const bool bco_warm_resume_en = bco_warm_resume_enabled();
     const bool bco_prefix_restore_en = env_flag_truthy("STRATA_POLY_BCO_PREFIX_RESTORE");
     const int batch_cost_max_rows = std::min(
@@ -4796,12 +4800,14 @@ int serve(Session& ss) {
         engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64);
     batch_cost_model.set_empirical_mode(empirical_budget_on);
     strata::poly::MultiLaneDepthCalibrator batch_depth_cal;
+    strata::poly::CausalUnaryBinCalibrator batch_unary_cal;
     strata::poly::BatchBudgetAllocator batch_budget_alloc;
     strata::poly::BatchDraftCapTracker batch_nd_tracker;
     int batch_first_obs_r = 0;
     bool batch_probed_alt_r = false;
     int batch_probe_attempts = 0;
     int batch_last_chosen_r = 0;
+    int cold_draft_spike_streak = 0;
     int empirical_probe_buckets_done = 0;
     int empirical_probe_cur_r = 0;
     int empirical_probe_cur_attempts = 0;
@@ -4810,6 +4816,9 @@ int serve(Session& ss) {
     bool empirical_warmup_pending = true;
     size_t batch_cost_last_n_act = 0;
     std::vector<strata::poly::LaneDraftInput> lane_inputs;
+    // Matches `lane_inputs` lifetime so pointers stay valid through `batch_nd_tracker.observe_plan`.
+    std::array<float, 16> sym_causal_probs{};
+    std::array<std::array<float, 16>, 64> causal_lane_probs{};
     std::vector<uint8_t> batch_ended_early;
     struct SoloDf2State {
         int slot = -1;
@@ -7022,6 +7031,7 @@ int serve(Session& ss) {
                     batch_probed_alt_r = false;
                     batch_probe_attempts = 0;
                     batch_last_chosen_r = 0;
+                    cold_draft_spike_streak = 0;
                     empirical_probe_buckets_done = 0;
                     empirical_probe_cur_r = 0;
                     empirical_probe_cur_attempts = 0;
@@ -7122,6 +7132,7 @@ int serve(Session& ss) {
                 }
 
                 int batch_nd_cap = max_d;
+                bool suppress_adapt_nd = false;
                 if (!use_trees) {
                     batch_drafts.assign(n_act * (size_t) max_d, -1);
                     batch_probs.assign(n_act * (size_t) max_d, 0.f);
@@ -7134,7 +7145,38 @@ int serve(Session& ss) {
                         if (r64_trim && free_slots <= 0) {
                             // Zero draft slots fit inside r_cap: skip wasted DF2 pass.
                         } else {
-                            if (adapt_nd_on && adapt_budget_on && Guesses::dcut_enabled()) {
+                            const auto is_slot_stoch = [&](const Slot& sl, float& dt_out) noexcept -> bool {
+                                if (!(sl.s.temperature > 0.f) || (sl.grammar && sl.grammar->active()) ||
+                                    (sl.think_budget && sl.think_budget->needs_host_sampling())) {
+                                    dt_out = 0.0f;
+                                    return false;
+                                }
+                                const float dt = sl.s.temperature * ss.draw_temp_scale;
+                                if (!std::isfinite(dt) || !(dt > 0.f)) {
+                                    dt_out = 0.0f;
+                                    return false;
+                                }
+                                dt_out = dt;
+                                return true;
+                            };
+                            bool any_stoch = false;
+                            if (ss.leviathan && !on_card && ss.draw_temp_scale > 0.f &&
+                                n_elig <= (size_t) strata::poly::BatchDFlash2DrawContext::kMaxReqs) {
+                                for (size_t k = 0; k < n_elig; ++k) {
+                                    float dt = 0.0f;
+                                    if (is_slot_stoch(slots[which[draft_idx[k]]], dt)) {
+                                        any_stoch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            const bool batch_lev_causal_est = any_stoch && !strata::poly::leviathan_dcut_enabled();
+                            const bool causal_wf_step_en =
+                                batch_lev_causal_wf_on && adapt_budget_on && Guesses::dcut_enabled() &&
+                                !strata::poly::leviathan_dcut_enabled();
+                            suppress_adapt_nd = strata::poly::should_suppress_adapt_nd_for_causal_lev(
+                                batch_lev_causal_wf_on, batch_lev_causal_est, (int) n_act);
+                            if (adapt_nd_on && !suppress_adapt_nd && adapt_budget_on && Guesses::dcut_enabled()) {
                                 const int probe_r_cap_est = std::min(r_cap, (int) n_act + (int) n_elig * max_d);
                                 const bool alt_probe_pending =
                                     empirical_budget_on
@@ -7152,8 +7194,12 @@ int serve(Session& ss) {
                                     batch_cost_model.has_fitted(), Guesses::dcut_force_max(), alt_probe_pending);
                             }
                             if (r64_trim) {
-                                const int budget_nd =
+                                int budget_nd =
                                     (free_slots >= (int) n_elig) ? (free_slots / (int) n_elig) : 1;
+                                budget_nd = strata::poly::causal_waterfill_r64_nd_cap(
+                                    causal_wf_step_en && !Guesses::dcut_force_max() &&
+                                        n_act >= 8 && n_act <= 16,
+                                    any_stoch, (int) n_elig, budget_nd, max_d);
                                 r64_did_trim = (budget_nd < max_d);
                                 if (r64_did_trim) {
                                     batch_nd_cap = std::min({batch_nd_cap, max_d, budget_nd});
@@ -7166,54 +7212,34 @@ int serve(Session& ss) {
                             for (size_t k = 0; k < n_elig; ++k) elig_of_lane[draft_idx[k]] = (int) k;
                             auto& bctx = strata::poly::batch_dflash2_draw_context();
                             bctx.clear();
-                            if (ss.leviathan && !on_card && ss.draw_temp_scale > 0.f &&
-                                n_elig <= (size_t) strata::poly::BatchDFlash2DrawContext::kMaxReqs) {
-                                const auto is_slot_stoch = [&](const Slot& sl, float& dt_out) noexcept -> bool {
-                                    if (!(sl.s.temperature > 0.f) || (sl.grammar && sl.grammar->active()) ||
-                                        (sl.think_budget && sl.think_budget->needs_host_sampling())) {
-                                        dt_out = 0.0f;
-                                        return false;
-                                    }
-                                    const float dt = sl.s.temperature * ss.draw_temp_scale;
-                                    if (!std::isfinite(dt) || !(dt > 0.f)) {
-                                        dt_out = 0.0f;
-                                        return false;
-                                    }
-                                    dt_out = dt;
-                                    return true;
-                                };
-                                bool any_stoch = false;
+                            if (any_stoch) {
+                                bctx.active = true;
+                                bctx.capture_unary = causal_wf_step_en;
+                                bctx.n_reqs = (int) n_elig;
+                                bctx.chunk_off = 0;
+                                bctx.valid = false;
+                                bctx.unary_valid = false;
+                                bctx.unary_failed = false;
                                 for (size_t k = 0; k < n_elig; ++k) {
+                                    Slot& sl = slots[which[draft_idx[k]]];
                                     float dt = 0.0f;
-                                    if (is_slot_stoch(slots[which[draft_idx[k]]], dt)) {
-                                        any_stoch = true;
-                                        break;
-                                    }
-                                }
-                                if (any_stoch) {
-                                    bctx.active = true;
-                                    bctx.n_reqs = (int) n_elig;
-                                    bctx.chunk_off = 0;
-                                    bctx.valid = false;
-                                    for (size_t k = 0; k < n_elig; ++k) {
-                                        Slot& sl = slots[which[draft_idx[k]]];
-                                        float dt = 0.0f;
-                                        if (is_slot_stoch(sl, dt)) {
-                                            bctx.draw_temp[k] = dt;
-                                            bctx.seed[k] = static_cast<uint64_t>(sl.rng());
-                                            bctx.counter[k] = static_cast<uint64_t>(sl.drafts_off);
-                                        } else {
-                                            bctx.draw_temp[k] = 0.0f;
-                                            bctx.seed[k] = 0;
-                                            bctx.counter[k] = 0;
-                                        }
+                                    if (is_slot_stoch(sl, dt)) {
+                                        bctx.draw_temp[k] = dt;
+                                        bctx.seed[k] = static_cast<uint64_t>(sl.rng());
+                                        bctx.counter[k] = static_cast<uint64_t>(sl.drafts_off);
+                                    } else {
+                                        bctx.draw_temp[k] = 0.0f;
+                                        bctx.seed[k] = 0;
+                                        bctx.counter[k] = 0;
                                     }
                                 }
                             }
                             const auto dt0 = Clock::now();
                             if (engine.draft_batch_blocks(draft_seqs.data(), draft_feed.data(), (int) n_elig,
                                                           elig_drafts.data(), elig_probs.data(), max_d, elig_cnt.data(),
-                                                          (adapt_nd_on || r64_did_trim) ? batch_nd_cap : 0)) {
+                                                          ((adapt_nd_on && !suppress_adapt_nd) || r64_did_trim)
+                                                              ? batch_nd_cap
+                                                              : 0)) {
                                 batch_draft_ms = ms_since(dt0);
                                 for (size_t k = 0; k < n_elig; ++k) {
                                     const size_t idx = draft_idx[k];
@@ -7237,6 +7263,10 @@ int serve(Session& ss) {
 
                 bool have_adapt_plan = false;
                 int adapt_plan_total_rows = 0;
+                static const strata::poly::MultiLaneDepthCalibrator kNeutralCal;
+                const bool use_causal_unary =
+                    batch_lev_causal_wf_on && batch_lev_causal_budget &&
+                    bctx_post.unary_valid && bctx_post.stride_d > 0;
                 static const bool batch_df2_conf_cut_on =
                     strata::poly::env::env_flag_default("STRATA_POLY_BATCH_DF2_CONF_CUT", false, strata::poly::env::BoolParse::ExactOne);
                 const float batch_win_conf_cut = [&]() noexcept {
@@ -7322,12 +7352,58 @@ int serve(Session& ss) {
                         sum_avail += avail;
                     }
 
+                    // Keep R < 32 shape-snapping cross-lane symmetric across all stochastic lanes
+                    // (1 canonical ICB tuple per bucket) while preserving batch-mean F0 E(R).
+                    if (use_causal_unary) {
+                        const size_t n_cap = std::min<size_t>(n_act, 64);
+                        std::array<strata::poly::LaneDraftInput, 64> raw_unary_lanes{};
+                        for (size_t i = 0; i < n_cap; ++i) {
+                            raw_unary_lanes[i] = lane_inputs[i];
+                            const int ek = (i < elig_of_lane.size()) ? elig_of_lane[i] : -1;
+                            const bool lane_stoch =
+                                ek >= 0 && ek < bctx_post.n_reqs &&
+                                std::isfinite(bctx_post.draw_temp[ek]) &&
+                                bctx_post.draw_temp[ek] > 0.f;
+                            const int fill_n = std::min(lane_inputs[i].avail, 16);
+                            if (lane_stoch && fill_n > 0 && bctx_post.stride_d >= fill_n) {
+                                raw_unary_lanes[i].probs =
+                                    bctx_post.unary_max + size_t(ek) * size_t(bctx_post.stride_d);
+                            } else {
+                                raw_unary_lanes[i].probs = nullptr;
+                            }
+                        }
+                        strata::poly::compute_symmetric_causal_probs(
+                            raw_unary_lanes.data(), (int) n_cap, batch_unary_cal, sym_causal_probs);
+                        for (size_t i = 0; i < n_cap; ++i) {
+                            const int avail_i = lane_inputs[i].avail;
+                            if (avail_i <= 0) continue;
+                            const int ek = (i < elig_of_lane.size()) ? elig_of_lane[i] : -1;
+                            const bool lane_stoch =
+                                ek >= 0 && ek < bctx_post.n_reqs &&
+                                std::isfinite(bctx_post.draw_temp[ek]) &&
+                                bctx_post.draw_temp[ek] > 0.f;
+                            if (lane_stoch) {
+                                lane_inputs[i].probs = sym_causal_probs.data();
+                            } else if (ek >= 0 && ek < bctx_post.n_reqs) {
+                                causal_lane_probs[i].fill(0.0f);
+                                const int fill_n = std::min(avail_i, 16);
+                                const float* gp = batch_probs.data() + i * (size_t) max_d;
+                                for (int d = 0; d < fill_n; ++d) {
+                                    causal_lane_probs[i][static_cast<size_t>(d)] =
+                                        static_cast<float>(batch_depth_cal.calibrated_prob(d, gp[d]));
+                                }
+                                lane_inputs[i].probs = causal_lane_probs[i].data();
+                            }
+                        }
+                    }
+
                     int eff_r_cap = r_cap;
                     if (batch_cost_model.fresh_distinct_count() == 0) {
                         batch_first_obs_r = 0;
                         batch_probed_alt_r = false;
                         batch_probe_attempts = 0;
                         batch_last_chosen_r = 0;
+                        cold_draft_spike_streak = 0;
                         empirical_probe_buckets_done = 0;
                         empirical_probe_cur_r = 0;
                         empirical_probe_cur_attempts = 0;
@@ -7374,15 +7450,17 @@ int serve(Session& ss) {
                     }
 
                     const bool probe_is_upward =
-                        empirical_budget_on && step_is_alt_probe &&
+                        (empirical_budget_on || batch_lev_causal_wf_on) && step_is_alt_probe &&
                         (eff_r_cap > (batch_last_chosen_r > 0 ? batch_last_chosen_r : batch_first_obs_r));
                     const strata::poly::BudgetPlan plan = batch_budget_alloc.allocate(
                         lane_inputs.data(), (int) n_act, eff_r_cap,
-                        batch_cost_model, batch_depth_cal,
+                        batch_cost_model,
+                        use_causal_unary ? kNeutralCal : batch_depth_cal,
                         Guesses::dcut_force_max(), batch_draft_ms,
                         /*snap_shapes=*/(n_act >= 2 && !Guesses::dcut_force_max()),
                         /*waterfill_buckets=*/waterfill_budget_on,
-                        /*probe_force_max=*/probe_is_upward);
+                        /*probe_force_max=*/probe_is_upward,
+                        /*clamp_draft_spike=*/batch_lev_causal_wf_on);
                     if (!step_is_alt_probe) {
                         batch_last_chosen_r = plan.total_rows;
                         empirical_need_eval_after_probe = false;
@@ -7393,6 +7471,47 @@ int serve(Session& ss) {
                     }
                     have_adapt_plan = true;
                     adapt_plan_total_rows = plan.total_rows;
+                    if (use_causal_unary && !Guesses::dcut_force_max() &&
+                        plan.total_rows >= 32 && n_act >= 8 && n_act <= 16) {
+                        std::array<strata::poly::LaneDraftInput, 64> wf_lanes{};
+                        for (size_t i = 0; i < n_act; ++i) {
+                            wf_lanes[i] = lane_inputs[i];
+                            const int avail_i = lane_inputs[i].avail;
+                            if (avail_i <= 0) continue;
+                            causal_lane_probs[i].fill(0.0f);
+                            const int fill_n = std::min(avail_i, 16);
+                            const int ek = (i < elig_of_lane.size()) ? elig_of_lane[i] : -1;
+                            const bool lane_stoch =
+                                ek >= 0 && ek < bctx_post.n_reqs &&
+                                std::isfinite(bctx_post.draw_temp[ek]) &&
+                                bctx_post.draw_temp[ek] > 0.f;
+                            if (lane_stoch && bctx_post.stride_d >= fill_n) {
+                                const float* up =
+                                    bctx_post.unary_max + size_t(ek) * size_t(bctx_post.stride_d);
+                                for (int d = 0; d < fill_n; ++d) {
+                                    causal_lane_probs[i][static_cast<size_t>(d)] =
+                                        static_cast<float>(batch_unary_cal.calibrated_prob(d, up[d]));
+                                }
+                            } else if (!lane_stoch && ek >= 0 && ek < bctx_post.n_reqs) {
+                                const float* gp = batch_probs.data() + i * (size_t) max_d;
+                                for (int d = 0; d < fill_n; ++d) {
+                                    causal_lane_probs[i][static_cast<size_t>(d)] =
+                                        static_cast<float>(batch_depth_cal.calibrated_prob(d, gp[d]));
+                                }
+                            } else {
+                                for (int d = 0; d < fill_n; ++d) {
+                                    causal_lane_probs[i][static_cast<size_t>(d)] = 0.75f;
+                                }
+                            }
+                            wf_lanes[i].probs = causal_lane_probs[i].data();
+                        }
+                        const auto wf_plan = strata::poly::plan_causal_waterfill_fixed_r_calibrated(
+                            wf_lanes.data(), (int) n_act, plan.total_rows, /*min_elig_win=*/2);
+                        for (size_t i = 0; i < n_act; ++i) {
+                            win_counts[i] = std::clamp(wf_plan.win_counts[i], 1, blk_cap);
+                        }
+                        adapt_plan_total_rows = wf_plan.total_rows;
+                    }
                 } else {
                     const bool use_prob_cut =
                         !batch_lev_causal_budget && Guesses::dcut_enabled() && !Guesses::dcut_force_max();
@@ -7460,11 +7579,12 @@ int serve(Session& ss) {
                 engine.step_windows(seqs.data(), win_toks.data(), win_counts.data(), (int) n_act,
                                     use_trees ? win_trees.data() : nullptr);
                 bstep_ms = ms_since(st0);
-                if (adapt_nd_on && have_adapt_plan) {
+                if (adapt_nd_on && !suppress_adapt_nd && have_adapt_plan) {
                     batch_nd_tracker.observe_plan(
                         lane_inputs.data(), (int) n_act, win_counts.data(), adapt_plan_total_rows,
                         batch_nd_cap, max_d, batch_cost_model.has_fitted(),
-                        Guesses::dcut_force_max(), step_is_alt_probe, batch_depth_cal);
+                        Guesses::dcut_force_max(), step_is_alt_probe,
+                        use_causal_unary ? kNeutralCal : batch_depth_cal);
                 }
             } else if (guessing) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
@@ -8014,7 +8134,12 @@ int serve(Session& ss) {
                 if (emp_warmup) empirical_warmup_pending = false;
                 const bool exclude_step = engine.last_step_recorded() || (rec_ms > 0.0) || emp_warmup;
                 const double clean_verify_ms = exclude_step ? verify_ms : std::max(0.1, verify_ms - rec_ms);
-                batch_cost_model.observe_step(total_rows, clean_verify_ms, batch_draft_ms, exclude_step);
+                const double obs_draft_ms =
+                    (!exclude_step && batch_lev_causal_wf_on && batch_lev_causal_budget)
+                        ? strata::poly::filter_cold_draft_spike(
+                              batch_draft_ms, batch_cost_model.draft_ms(), cold_draft_spike_streak)
+                        : batch_draft_ms;
+                batch_cost_model.observe_step(total_rows, clean_verify_ms, obs_draft_ms, exclude_step);
                 if (!exclude_step && batch_first_obs_r == 0 && batch_cost_model.fresh_distinct_count() == 1) {
                     batch_first_obs_r = total_rows;
                 }
@@ -8043,11 +8168,26 @@ int serve(Session& ss) {
                         batch_probed_alt_r = true;
                     }
                 }
+                const auto& bctx_obs = strata::poly::batch_dflash2_draw_context();
+                const bool obs_causal_unary =
+                    batch_lev_causal_wf_on && batch_lev_causal_budget &&
+                    bctx_obs.active && bctx_obs.valid && bctx_obs.unary_valid && bctx_obs.stride_d > 0;
                 for (size_t i = 0; i < which.size(); ++i) {
                     if (slot_nonfinite[i]) continue;
                     const int sent = win_counts[i] - 1;
                     if (sent > 0 && batch_max_d > 0) {
                         const int eval_cap = batch_ended_early[i] ? batch_acc_match[i] : sent;
+                        if (obs_causal_unary) {
+                            const int ek = (i < elig_of_lane.size()) ? elig_of_lane[i] : -1;
+                            if (ek >= 0 && ek < bctx_obs.n_reqs &&
+                                std::isfinite(bctx_obs.draw_temp[ek]) &&
+                                bctx_obs.draw_temp[ek] > 0.f &&
+                                sent <= bctx_obs.stride_d) {
+                                const float* unary_ptr =
+                                    bctx_obs.unary_max + size_t(ek) * size_t(bctx_obs.stride_d);
+                                batch_unary_cal.observe_lane(unary_ptr, sent, batch_acc_match[i], eval_cap);
+                            }
+                        }
                         const float* obs_probs =
                             batch_lev_causal_budget ? strata::poly::kBatchLeviathanCausalProbs
                                                     : (batch_probs.data() + i * (size_t) batch_max_d);

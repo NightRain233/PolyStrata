@@ -19,6 +19,7 @@ struct BatchDFlash2DrawContext {
 
     // Request inputs (written by caller before Engine::draft_batch_blocks):
     bool active = false;
+    bool capture_unary = false;       ///< opt-in: capture F0 pre-sampling unary max-prob per (req, draft)
     int n_reqs = 0;
     int chunk_off = 0;                ///< chunk offset set per chunk by Qwen4::draft_batch_blocks
     float draw_temp[kMaxReqs] = {};   ///< >0: stochastic top-16 draw; <=0: greedy argmax in mixed batch
@@ -27,10 +28,13 @@ struct BatchDFlash2DrawContext {
 
     // Draft outputs (populated by DFlash2Drafter::draft_batch when active):
     bool valid = false;
+    bool unary_valid = false;
+    bool unary_failed = false;
     int stride_d = 0;
     int top_k = kTopK;
     int32_t q_ids[kMaxReqs * kMaxDrafts * kTopK] = {};
     float q_p[kMaxReqs * kMaxDrafts * kTopK] = {};
+    float unary_max[kMaxReqs * kMaxDrafts] = {};
 
     void clear() noexcept {
         if (active || n_reqs > 0) {
@@ -41,10 +45,19 @@ struct BatchDFlash2DrawContext {
                 counter[i] = 0;
             }
         }
+        if (capture_unary || unary_valid || unary_failed) {
+            const int m = (n_reqs > 0 && n_reqs <= kMaxReqs) ? n_reqs : kMaxReqs;
+            const int sd = (stride_d > 0 && stride_d <= kMaxDrafts) ? stride_d : kMaxDrafts;
+            const size_t n_clear = size_t(m) * size_t(sd);
+            for (size_t j = 0; j < n_clear; ++j) unary_max[j] = 0.0f;
+        }
         active = false;
+        capture_unary = false;
         n_reqs = 0;
         chunk_off = 0;
         valid = false;
+        unary_valid = false;
+        unary_failed = false;
         stride_d = 0;
         top_k = kTopK;
     }
