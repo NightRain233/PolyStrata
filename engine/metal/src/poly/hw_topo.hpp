@@ -404,7 +404,7 @@ struct MetalTierDefaults {
     bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple10-m5-16g)
     bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
-    bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple10-m5-16g, non-Muse)
+    bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple9-m4-16g, apple10-m5-16g, non-Muse default-ON; opt-in on other tiers)
     bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple10-m5-16g)
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple10-m5-16g)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)

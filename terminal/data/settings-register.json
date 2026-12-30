@@ -48098,7 +48098,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Two-stage aligned shared-prefix BCO prefill split: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE, and on verified Layer 2 Apple10 M5 8-core <= 18 GiB (apple10-m5-16g, non-Muse models) under STRATA_METAL_AUTOTUNE (coexisting with bco_multi_wave_auto on Metal and CUDA); opt-in on other tiers, Muse-Glimmer on Metal, and HIP/SYCL. Set =0 or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Two-stage aligned shared-prefix BCO prefill split: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE, and on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) (non-Muse models) under STRATA_METAL_AUTOTUNE (coexisting with bco_multi_wave_auto on Metal and CUDA); opt-in on other tiers, Muse-Glimmer on Metal, and HIP/SYCL. Set =0 or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
