@@ -868,6 +868,17 @@ private:
     void release_cuda_solo_decode_scratch() noexcept;
     bool try_cuda_shexp_side_overlap(const Layer& L, int il, int n);
     bool try_cuda_gdn_mid_chain_ro(const Block& B, const CacheSlot& S, int n);
+#if !defined(__HIPCC__)
+    bool try_cuda_qsa_decoupled_attn(const Block& B, const CacheSlot& S,
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                     const QsaKv2Seg* pfx_p,
+#endif
+                                     const Kvq8& kq8, const Kvq8& vq8,
+                                     const uint16_t* kc, const uint16_t* vc,
+                                     int64_t pos, int n, int qsa_start,
+                                     int max_blocks, int top_blocks, bool q_wo, bool qsa_qk_bf16,
+                                     void*& qsa_q8p_act, bool& try_v3_fused, bool& all_v3_fused);
+#endif
     void reset_cuda_bf16_flags_only() noexcept {
         cuda_r_bf16_live_ = false;
         cuda_r_bf16_rows_ = 0;
@@ -952,6 +963,14 @@ private:
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
+    void run_cuda_qsa_pack_call(const Block& B, const CacheSlot& S,
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                const QsaKv2Seg* pfx_p,
+#endif
+                                const Kvq8& kq8, const Kvq8& vq8,
+                                const uint16_t* kc, const uint16_t* vc,
+                                const float* c_idx_q, const float* c_q, float* c_att,
+                                int64_t cpos, int m);
     void attn_rows(Block& B, CacheSlot& S, int il, int n, bool store_only = false);
     void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false, bool k_rope_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);

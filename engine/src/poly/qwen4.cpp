@@ -13137,9 +13137,22 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     : 0;
             qsa_q8p_act = dense_tc_->prepare_q8_act(n, (int) hq, wo_sc_n_out, st_);
         }
+        const bool decoupled_done =
+            !at && !hk_rec &&
+            try_cuda_qsa_decoupled_attn(B, S,
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                        pfx_p,
+#endif
+                                        kq8, vq8, kc, vc, pos, n, qsa_start,
+                                        max_blocks, top_blocks, q_wo, qsa_qk_bf16,
+                                        qsa_q8p_act, try_v3_fused, all_v3_fused);
 #endif
         int piece = 0;
-        for (int off = qsa_start; off < n; off += q_chunk, ++piece) {
+        for (int off = qsa_start;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+             !decoupled_done &&
+#endif
+             off < n; off += q_chunk, ++piece) {
             const int m = std::min(q_chunk, n - off);
             // (a recorded call's pieces after the first score from the card's position plus their offset)
             const long long* at_c = at;
@@ -17207,38 +17220,11 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
             if (use_qsa) {
                 head_norm_rope(c_idx_qraw, idx_dim_, fp(B.idx_q_norm), c_idx_q, idx_dim_, idx_heads_, n_rot_,
                                theta_scale_, cturn, m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
-                const int top_blocks = qsa_top_blocks(B.idx_block);
-                const int max_blocks = (int) ((cpos + m) / B.idx_block);
-                const int q_chunk = std::max(1, std::min(m, (int) (score_floats_ / std::max(1, max_blocks))));
-                for (int off = 0; off < m; off += q_chunk) {
-                    const int cm = std::min(q_chunk, m - off);
-                    qsa_score_pool(c_idx_q + (size_t) off * iq, idx_pool_ptr(S), score_, max_blocks, max_blocks,
-                                   B.idx_block, cpos + off, cm, nullptr
+                run_cuda_qsa_pack_call(B, S,
 #if defined(STRATA_POLY_HAS_KV_COW)
-                                   , pfx_p
+                                       pfx_p,
 #endif
-                                   );
-                    q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                                top_blocks, B.idx_block, cpos + off, cm, st_, nullptr);
-                    if (nvfp4_kv()) {
-                        q4_qsa_attend_nvfp4(c_q + (size_t) off * hq, S.k_nvfp4, S.v_nvfp4,
-                                            qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                                            c_att + (size_t) off * hq, score_, score_floats_,
-                                            head_dim_, n_head_, n_kv_, cm, attn_scale_, 0, st_
-#if defined(STRATA_POLY_HAS_KV_COW)
-                                            , pfx_p
-#endif
-                                            );
-                    } else {
-                        q4_qsa_attend(c_q + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_,
-                                      qsa_sel_count_, c_att + (size_t) off * hq, score_, score_floats_,
-                                      head_dim_, n_head_, n_kv_, cm, attn_scale_, 0, st_
-#if defined(STRATA_POLY_HAS_KV_COW)
-                                      , pfx_p
-#endif
-                                      );
-                    }
-                }
+                                       kq8, vq8, kc, vc, c_idx_q, c_q, c_att, cpos, m);
             } else if (nvfp4_kv()) {
                 throw std::logic_error("Qwen4::layer_head_pack: NVFP4 dense attention path reached");
             } else if (m >= kStageRows) {

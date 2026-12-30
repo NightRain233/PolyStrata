@@ -49,9 +49,10 @@ public:
         void* out_mixed = nullptr;                   ///< [n, 2048] FP32 (mode 1) or BF16 (mode 2), nullptr if 0
         int mixed_mode = 0;                          ///< 0=skip mixed, 1=FP32, 2=BF16
         void* q8_act_out = nullptr;                  ///< prefill_q8 block-32 act_bytes(n, 2048), 16B aligned
-        int n = 0;                                   ///< tokens: >= 8192 and multiple of 128
+        int n = 0;                                   ///< tokens: >= 8192 and multiple of 128, or 2048 when allow_single_tile
         float eps = 1e-6f;
         void* stream = nullptr;
+        bool allow_single_tile = false;              ///< opt-in single-tile n == kTileM (2048); keeps n == 4096 rejected
     };
 
     struct alignas(64) TmaDesc {

@@ -1281,7 +1281,8 @@ bool GrPrefillSm120Cache::has(const void* w_down_inject_planes) const noexcept {
 bool GrPrefillSm120Cache::can_run(const RunArgs& a) const noexcept {
     if (!device_supported() || !prefill_q8::ws_tma_i8_enabled()) return false;
     if (!tile_act_buf_ || !a.w_down_inject_planes) return false;
-    if (a.n < kMinRows || (a.n % 128) != 0) return false;
+    const bool rows_ok = (a.n >= kMinRows && (a.n % 128) == 0) || (a.allow_single_tile && a.n == kTileM);
+    if (!rows_ok) return false;
     if (a.mixed_mode < 0 || a.mixed_mode > 2) return false;
     const auto it = entries_.find(a.w_down_inject_planes);
     if (it == entries_.end()) return false;
