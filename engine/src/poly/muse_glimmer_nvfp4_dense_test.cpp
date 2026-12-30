@@ -5,13 +5,17 @@
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "muse_glimmer_test_common.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#include "batch_leviathan_ctx.hpp"
+#include "canon_wkey.hpp"
 #include "cuda_hw_topo.hpp"
 #include "draft_head_screen.hpp"
 #include "mmq_nvfp4_ada.hpp"
 #include "muse_kernels.hpp"
+#include "muse_nvfp4_d128.hpp"
 #include "muse_nvfp4_dense.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "solo_df2_leviathan.hpp"
 #endif
 
 #include <algorithm>
@@ -905,6 +909,354 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
             cudaFree(dy_s);
         }
 
+        // P1-C2: for_each_m_slice / matmul + swiglu_down parity across full M matrix
+        // {1, 7, 16, 17, 25, 33, 45, 63, 64, 65, 225, 513, 3297}, including wide N=4608 (>kStripN)
+        // d_y_pad strip staging (zero d_y_pad too small) + CUDA Graph capture/replay on unaligned M<=64.
+        {
+            constexpr int K_m = 256;
+            constexpr int N_w = 4608;  // > kStripN=4096 -> exercises need_ypad_strip at M=3297 (3072+225 -> mg=240)
+            constexpr int N_n = 256;
+            const auto w_wide = make_weights((size_t) N_w * K_m, 32001u, 0.22f);
+            const auto w_dn = make_weights((size_t) N_n * K_m, 32002u, 0.25f);
+            const float ws_w = 0.00147f, ws_d = 0.00159f;
+            std::vector<uint8_t> g_wide, g_dn;
+            std::vector<float> dq_wide, dq_dn;
+            pack_nvfp4(w_wide, N_w, K_m, ws_w, g_wide, tmp_f, tmp_s, dq_wide);
+            pack_nvfp4(w_dn, N_n, K_m, ws_d, g_dn, tmp_f, tmp_s, dq_dn);
+
+            Nvfp4LinearCtx ctx_m;
+            Nvfp4Matrix mat_w{}, mat_d{};
+            for (int pass = 0; pass < 2; ++pass) {
+                ctx_m.begin_pass(pass, 0);
+                mat_w = ctx_m.reserve_or_upload_ggml(pass, g_wide.data(), N_w, K_m, ws_w, 0.0f, false, st);
+                mat_d = ctx_m.reserve_or_upload_ggml(pass, g_dn.data(), N_n, K_m, ws_d, 0.0f, false, st);
+            }
+            ctx_m.end_upload(st);
+
+            const int nk_m[] = {N_w, K_m, N_n, K_m};
+            std::vector<int> mb_m = {15};
+            for (int m = 16; m <= 512; m += 16) mb_m.push_back(m);
+            for (int m = 1024; m <= 4096; m += 512) mb_m.push_back(m);
+            ctx_m.prewarm(4096, K_m, N_w, nk_m, 2, mb_m.data(), (int) mb_m.size(), st,
+                          /*with_bf16=*/false, /*n_slots=*/1);
+
+            const int test_ms[] = {1, 7, 16, 17, 25, 33, 45, 63, 64, 65, 225, 513, 3297};
+            constexpr int kMaxTestM = 3297;
+            const auto hx_all = make_weights((size_t) kMaxTestM * K_m, 32010u, 0.65f);
+            const auto hgu_all = make_weights((size_t) kMaxTestM * (2 * K_m), 32011u, 0.70f);
+            float *dx_m = nullptr, *dgu_m = nullptr, *dy_w = nullptr, *dy_d = nullptr;
+            CHECK(cudaMalloc(&dx_m, hx_all.size() * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dgu_m, hgu_all.size() * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dy_w, (size_t) kMaxTestM * N_w * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&dy_d, (size_t) kMaxTestM * N_n * sizeof(float)) == cudaSuccess &&
+                      cudaMemcpy(dx_m, hx_all.data(), hx_all.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess &&
+                      cudaMemcpy(dgu_m, hgu_all.data(), hgu_all.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                  "P1-C2 M-slice alloc/H2D");
+
+            for (int M : test_ms) {
+                ctx_m.matmul(mat_w, dx_m, dy_w, M, st, 0, false);
+                ctx_m.swiglu_down(mat_d, dgu_m, dy_d, nullptr, M, K_m, st, 0);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P1-C2 M-slice sync");
+
+                std::vector<int> check_rows = {0, M - 1};
+                if (M > 16) check_rows.push_back(16);
+                if (M > 64) check_rows.push_back(64);
+                if (M > 512) check_rows.push_back(512);
+                if (M > 3072) {
+                    check_rows.push_back(3071);
+                    check_rows.push_back(3072);
+                    check_rows.push_back(3295);
+                }
+                std::sort(check_rows.begin(), check_rows.end());
+                check_rows.erase(std::unique(check_rows.begin(), check_rows.end()), check_rows.end());
+
+                std::vector<float> got_w(N_w), got_d(N_n), sub_gw, sub_rw, sub_gd, sub_rd;
+                for (int r : check_rows) {
+                    CHECK(cudaMemcpy(got_w.data(), dy_w + (size_t) r * N_w, N_w * sizeof(float),
+                                     cudaMemcpyDeviceToHost) == cudaSuccess &&
+                              cudaMemcpy(got_d.data(), dy_d + (size_t) r * N_n, N_n * sizeof(float),
+                                         cudaMemcpyDeviceToHost) == cudaSuccess,
+                          "P1-C2 M-slice D2H");
+                    const float* xr = hx_all.data() + (size_t) r * K_m;
+                    for (int o = 0; o < N_w; o += 17) {
+                        double acc = 0.0;
+                        const float* wr = dq_wide.data() + (size_t) o * K_m;
+                        for (int k = 0; k < K_m; ++k) acc += (double) xr[k] * (double) wr[k];
+                        sub_gw.push_back(got_w[(size_t) o]);
+                        sub_rw.push_back((float) acc);
+                    }
+                    std::vector<float> sw_row(K_m);
+                    for (int k = 0; k < K_m; ++k) {
+                        const float gv = hgu_all[(size_t) r * (2 * K_m) + k];
+                        const float uv = hgu_all[(size_t) r * (2 * K_m) + K_m + k];
+                        sw_row[(size_t) k] = (gv / (1.0f + std::exp(-gv))) * uv;
+                    }
+                    for (int o = 0; o < N_n; ++o) {
+                        double acc = 0.0;
+                        const float* wr = dq_dn.data() + (size_t) o * K_m;
+                        for (int k = 0; k < K_m; ++k) acc += (double) sw_row[(size_t) k] * (double) wr[k];
+                        sub_gd.push_back(got_d[(size_t) o]);
+                        sub_rd.push_back((float) acc);
+                    }
+                }
+                float mxw = 0.0f, mxd = 0.0f;
+                double rrw = 0.0, rrd = 0.0;
+                const double cw = cos_and_stats(sub_gw, sub_rw, mxw, rrw);
+                const double cd = cos_and_stats(sub_gd, sub_rd, mxd, rrd);
+                CHECK(cw > 0.990 && rrw < 0.14, "P1-C2 matmul M-slice parity diverged");
+                CHECK(cd > 0.990 && rrd < 0.14, "P1-C2 swiglu_down M-slice parity diverged");
+            }
+
+            // Capture + bit-exact replay on unaligned M in {25, 45, 63} (single-pass mg in {32, 48, 64}).
+            for (int M_g : {25, 45, 63}) {
+                cudaGraph_t gr_u = nullptr;
+                cudaGraphExec_t gx_u = nullptr;
+                CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                      "P1-C2 unaligned begin capture");
+                ctx_m.matmul(mat_w, dx_m, dy_w, M_g, st, 0, false);
+                ctx_m.swiglu_down(mat_d, dgu_m, dy_d, nullptr, M_g, K_m, st, 0);
+                CHECK(cudaStreamEndCapture(st, &gr_u) == cudaSuccess &&
+                          cudaGraphInstantiate(&gx_u, gr_u, nullptr, nullptr, 0) == cudaSuccess,
+                      "P1-C2 unaligned end/inst capture");
+                cudaGraphDestroy(gr_u);
+                std::vector<float> gw_g((size_t) M_g * N_w), gw_e((size_t) M_g * N_w);
+                std::vector<float> gd_g((size_t) M_g * N_n), gd_e((size_t) M_g * N_n);
+                CHECK(cudaGraphLaunch(gx_u, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(gw_g.data(), dy_w, gw_g.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess &&
+                          cudaMemcpy(gd_g.data(), dy_d, gd_g.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                      "P1-C2 unaligned graph launch");
+                ctx_m.matmul(mat_w, dx_m, dy_w, M_g, st, 0, false);
+                ctx_m.swiglu_down(mat_d, dgu_m, dy_d, nullptr, M_g, K_m, st, 0);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(gw_e.data(), dy_w, gw_e.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess &&
+                          cudaMemcpy(gd_e.data(), dy_d, gd_e.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                      "P1-C2 unaligned eager");
+                CHECK(max_abs_diff_f32(gw_g, gw_e) == 0.0f && max_abs_diff_f32(gd_g, gd_e) == 0.0f,
+                      "P1-C2 unaligned M<=64 graph replay must be bit-exact");
+                cudaGraphExecDestroy(gx_u);
+            }
+            // P1-C2 rollback check: under STRATA_CUDA_AUTOTUNE=0 (sm120_plan==false), base d_y_pad stays
+            // strictly 16-row (0 extra VRAM vs origin/main) and M=25 splits 16+9 (0 mg=32 plan created).
+            {
+                ScopedCudaAutotuneOverride at_off(0);
+                Nvfp4LinearCtx ctx_off;
+                Nvfp4Matrix mat_w_off{};
+                for (int pass = 0; pass < 2; ++pass) {
+                    ctx_off.begin_pass(pass, 0);
+                    mat_w_off = ctx_off.reserve_or_upload_ggml(pass, g_wide.data(), N_w, K_m, ws_w, 0.0f, false, st);
+                }
+                ctx_off.end_upload(st);
+                CHECK(!ctx_off.sm120_plan_active(), "P1-C2 rollback: AUTOTUNE=0 must disable sm120_plan");
+                const int nk_off[] = {N_w, K_m};
+                const int mb_off[] = {16};
+                ctx_off.prewarm(64, K_m, N_w, nk_off, 1, mb_off, 1, st, false, 1, false);
+                const size_t expect_16_cap = ((static_cast<size_t>(16) * static_cast<size_t>(N_w) * sizeof(float) + 255u) &
+                                              ~static_cast<size_t>(255));
+                CHECK(ctx_off.y_pad_cap_for_test(0) == expect_16_cap,
+                      "P1-C2 rollback: !sm120_plan y_pad_cap must stay strictly 16-row (0 extra VRAM)");
+                const size_t plans_before = ctx_off.nv4_plan_count_for_test();
+                ctx_off.matmul(mat_w_off, dx_m, dy_w, 25, st, 0, false);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P1-C2 rollback M=25 sync");
+                CHECK(ctx_off.nv4_plan_count_for_test() == plans_before,
+                      "P1-C2 rollback: M=25 under !sm120_plan must split 16+9 without creating mg=32 plan");
+                std::vector<float> got_r((size_t) 25 * N_w);
+                CHECK(cudaMemcpy(got_r.data(), dy_w, got_r.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "P1-C2 rollback M=25 D2H");
+                std::vector<float> sub_g, sub_r;
+                for (int r : {0, 15, 16, 24}) {
+                    const float* xr = hx_all.data() + (size_t) r * K_m;
+                    for (int o = 0; o < N_w; o += 31) {
+                        double acc = 0.0;
+                        const float* wr = dq_wide.data() + (size_t) o * K_m;
+                        for (int k = 0; k < K_m; ++k) acc += (double) xr[k] * (double) wr[k];
+                        sub_g.push_back(got_r[(size_t) r * N_w + o]);
+                        sub_r.push_back((float) acc);
+                    }
+                }
+                float mxr = 0.0f;
+                double rrr = 0.0;
+                CHECK(cos_and_stats(sub_g, sub_r, mxr, rrr) > 0.990 && rrr < 0.14,
+                      "P1-C2 rollback M=25 parity diverged");
+            }
+
+            // P1-2 fixpoint check: a second prewarm() with smaller max_n_pad128 inherits existing y_pad_cap
+            // so full-width plans for unaligned M fitting in existing y_pad_cap are pre-cached (0 Graph miss).
+            if (ctx_m.sm120_plan_active()) {
+                Nvfp4LinearCtx ctx_fix;
+                Nvfp4Matrix mat_w_fix{};
+                for (int pass = 0; pass < 2; ++pass) {
+                    ctx_fix.begin_pass(pass, 0);
+                    mat_w_fix = ctx_fix.reserve_or_upload_ggml(pass, g_wide.data(), N_w, K_m, ws_w, 0.0f, false, st);
+                }
+                ctx_fix.end_upload(st);
+                const int nk_fix[] = {N_w, K_m};
+                const int mb_big[] = {512};
+                // First prewarm allocates y_pad_cap >= 512 * 4096 * 4 = 8 MiB (which > 240 * 4608 * 4 = 4.42 MiB).
+                ctx_fix.prewarm(512, K_m, N_w, nk_fix, 1, mb_big, 1, st, false, 1, false);
+                // Second prewarm passes smaller max_m=64, max_n=256 (base_ypad would be 64 KiB < 4.42 MiB)
+                // together with m_bucket=737 (512 + 225 -> mg=240). Inheriting y_pad_cap must prewarm full-width
+                // (not strip!) so runtime matmul(M=737) adds 0 new plans.
+                const int mb_tail[] = {737};
+                ctx_fix.prewarm(64, K_m, 256, nk_fix, 1, mb_tail, 1, st, false, 1, false);
+                const size_t plans_pre = ctx_fix.nv4_plan_count_for_test();
+                ctx_fix.matmul(mat_w_fix, dx_m, dy_w, 737, st, 0, false);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P1-2 fixpoint sync");
+                CHECK(ctx_fix.nv4_plan_count_for_test() == plans_pre,
+                      "P1-2 prewarm() failed to inherit y_pad_cap, causing runtime full-width plan cache miss");
+            }
+
+            cudaFree(dx_m);
+            cudaFree(dgu_m);
+            cudaFree(dy_w);
+            cudaFree(dy_d);
+            std::printf(
+                "  [P1-C2 for_each_m_slice M={1..3297} N=4608 strip-ypad + M={25,45,63} Graph + AUTOTUNE=0 rollback + prewarm y_pad inherit] PASS\n");
+        }
+
+        // P1-C4: BF16 cuBLASLt Split-K + allow_bench=true/false parity & Graph safety on skinny DFlash2 shapes
+        // (K=4096, N=256/512, M in {15, 16, 64}).
+        {
+            auto f32_to_bf16 = [](float f) -> uint16_t {
+                uint32_t u = 0;
+                std::memcpy(&u, &f, 4);
+                if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 64u);
+                return static_cast<uint16_t>((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+            };
+            auto bf16_to_f32 = [](uint16_t b) -> float {
+                uint32_t u = static_cast<uint32_t>(b) << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &u, 4);
+                return f;
+            };
+
+            constexpr int K_bf = 4096;
+            constexpr int N_max = 512;
+            constexpr int M_max = 64;
+            Nvfp4LinearCtx ctx_bf;
+            ctx_bf.begin_pass(0, 0);
+            ctx_bf.begin_pass(1, 0);
+            ctx_bf.end_upload(st);
+            const int nk_dummy[] = {256, 256};
+            const int mb_dummy[] = {16};
+            ctx_bf.prewarm(M_max, K_bf, N_max, nk_dummy, 1, mb_dummy, 1, st,
+                           /*with_bf16=*/true, /*n_slots=*/2, /*allow_bench=*/true);
+
+            const auto w_f32 = make_weights((size_t) N_max * K_bf, 32101u, 0.08f);
+            const auto x_f32 = make_weights((size_t) M_max * K_bf, 32102u, 0.25f);
+            std::vector<uint16_t> w_bf16(w_f32.size());
+            std::vector<float> w_ref(w_f32.size());
+            for (size_t i = 0; i < w_f32.size(); ++i) {
+                w_bf16[i] = f32_to_bf16(w_f32[i]);
+                w_ref[i] = bf16_to_f32(w_bf16[i]);
+            }
+            uint16_t* d_wbf = nullptr;
+            float *d_xbf = nullptr, *d_ybf = nullptr;
+            CHECK(cudaMalloc(&d_wbf, w_bf16.size() * sizeof(uint16_t)) == cudaSuccess &&
+                      cudaMalloc(&d_xbf, x_f32.size() * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&d_ybf, (size_t) M_max * N_max * sizeof(float)) == cudaSuccess &&
+                      cudaMemcpy(d_wbf, w_bf16.data(), w_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+                          cudaSuccess &&
+                      cudaMemcpy(d_xbf, x_f32.data(), x_f32.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                  "P1-C4 bf16 alloc/H2D");
+
+            struct BfShape { int M; int N; };
+            const BfShape shapes[] = {{15, 256}, {16, 512}, {64, 256}, {64, 512}};
+            float worst_bf = 0.0f;
+            int tried_15_256 = 0;
+            size_t ws_15_256 = 0;
+            for (const auto& sh : shapes) {
+                ctx_bf.ensure_bf16_plan(sh.M, sh.N, K_bf, st, /*allow_bench=*/true);
+                if (sh.M == 15 && sh.N == 256) {
+                    tried_15_256 = ctx_bf.bf16_last_bench_tried_for_test();
+                    ws_15_256 = ctx_bf.bf16_plan_ws_bytes_for_test(sh.M, sh.N, K_bf);
+                    if (ctx_bf.sm120_plan_active()) {
+                        CHECK(tried_15_256 > 1,
+                              "P1-C4 sm120_plan ensure_bf16_plan(15,256,4096, allow_bench=true) must benchmark Split-K pool");
+                    }
+                }
+                const auto ref_y = cpu_gemm(x_f32, w_ref, sh.M, sh.N, K_bf);
+                for (int sl = 0; sl < 2; ++sl) {
+                    CHECK(ctx_bf.bf16_matmul_f32(d_wbf, d_xbf, d_ybf, sh.M, sh.N, K_bf, st, sl),
+                          "P1-C4 bf16_matmul_f32 failed");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P1-C4 bf16 sync");
+                    std::vector<float> got_y((size_t) sh.M * sh.N);
+                    CHECK(cudaMemcpy(got_y.data(), d_ybf, got_y.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "P1-C4 bf16 D2H");
+                    const float diff = max_abs_diff_f32(got_y, ref_y);
+                    worst_bf = std::max(worst_bf, diff);
+                    CHECK(diff < 1e-2f, "P1-C4 bf16_matmul_f32 Split-K parity exceeded 1e-2");
+                }
+            }
+            // P2 guard: ensure_bf16_plan(allow_bench=true) before with_bf16=true (d_x_bf16==nullptr) must skip
+            // Bf16BenchScope cleanly (0 benchmark tries, no crash).
+            {
+                Nvfp4LinearCtx ctx_nobf;
+                ctx_nobf.begin_pass(0, 0);
+                ctx_nobf.begin_pass(1, 0);
+                ctx_nobf.end_upload(st);
+                ctx_nobf.ensure_bf16_plan(15, 256, K_bf, st, /*allow_bench=*/true);
+                CHECK(ctx_nobf.bf16_last_bench_tried_for_test() == 0,
+                      "P1-C4 ensure_bf16_plan must skip Bf16BenchScope when d_x_bf16 == nullptr");
+            }
+            // CUDA Graph capture + replay for Split-K BF16 matmul
+            {
+                cudaGraph_t gr_b = nullptr;
+                cudaGraphExec_t gx_b = nullptr;
+                CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                      "P1-C4 bf16 begin capture");
+                CHECK(ctx_bf.bf16_matmul_f32(d_wbf, d_xbf, d_ybf, 15, 256, K_bf, st, 0),
+                      "P1-C4 bf16 capture launch");
+                CHECK(cudaStreamEndCapture(st, &gr_b) == cudaSuccess &&
+                          cudaGraphInstantiate(&gx_b, gr_b, nullptr, nullptr, 0) == cudaSuccess,
+                      "P1-C4 bf16 end/inst capture");
+                cudaGraphDestroy(gr_b);
+                std::vector<float> g_y(15 * 256), e_y(15 * 256);
+                CHECK(cudaGraphLaunch(gx_b, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(g_y.data(), d_ybf, g_y.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                      "P1-C4 bf16 graph launch");
+                CHECK(ctx_bf.bf16_matmul_f32(d_wbf, d_xbf, d_ybf, 15, 256, K_bf, st, 0) &&
+                          cudaStreamSynchronize(st) == cudaSuccess &&
+                          cudaMemcpy(e_y.data(), d_ybf, e_y.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                      "P1-C4 bf16 eager");
+                CHECK(max_abs_diff_f32(g_y, e_y) == 0.0f, "P1-C4 bf16 Split-K graph replay must be bit-exact");
+                cudaGraphExecDestroy(gx_b);
+            }
+            // Hot-path allow_bench=false must build valid heuristic plans without BenchScope sync.
+            {
+                Nvfp4LinearCtx ctx_nb;
+                ctx_nb.begin_pass(0, 0);
+                ctx_nb.begin_pass(1, 0);
+                ctx_nb.end_upload(st);
+                ctx_nb.prewarm(M_max, K_bf, N_max, nk_dummy, 1, mb_dummy, 1, st,
+                               /*with_bf16=*/true, /*n_slots=*/1, /*allow_bench=*/false);
+                ctx_nb.ensure_bf16_plan(32, 256, K_bf, st, /*allow_bench=*/false);
+                CHECK(ctx_nb.bf16_matmul_f32(d_wbf, d_xbf, d_ybf, 32, 256, K_bf, st, 0) &&
+                          cudaStreamSynchronize(st) == cudaSuccess,
+                      "P1-C4 allow_bench=false bf16_matmul_f32 failed");
+                std::vector<float> got_nb(32 * 256);
+                CHECK(cudaMemcpy(got_nb.data(), d_ybf, got_nb.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "P1-C4 allow_bench=false D2H");
+                const auto ref_nb = cpu_gemm(x_f32, w_ref, 32, 256, K_bf);
+                CHECK(max_abs_diff_f32(got_nb, ref_nb) < 1e-2f, "P1-C4 allow_bench=false parity exceeded 1e-2");
+            }
+            cudaFree(d_wbf);
+            cudaFree(d_xbf);
+            cudaFree(d_ybf);
+            std::printf("  [P1-C4 bf16_matmul_f32 Split-K (15x256x4096 tried=%d ws=%zu B) + Graph + allow_bench=false] max_abs=%.3e PASS\n",
+                        tried_15_256, ws_15_256, worst_bf);
+        }
+
         cudaFree(d_x);
         cudaFree(d_y);
         cudaStreamDestroy(st);
@@ -1342,6 +1694,106 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                         bc.label, tok_match1, bc.C * bc.nd, mean_pr1, tok_match2, bc.C * bc.nd, mean_pr2, rep_max);
         }
 
+        // P1-C4 NVFP4 total_ctx 16-bucket gate: ON under sm120_plan (total_ctx=5 -> 7 hits same 16-bucket graph
+        // with 0 idle slot 2 pollution & exact ring tags), OFF under AUTOTUNE=0 (5 vs 7 capture distinct graphs).
+        {
+            const size_t tap_n = taps.size() * (size_t) H;
+            std::vector<float> h_ctx_ext(16u * tap_n);
+            {
+                const auto v = make_weights(h_ctx_ext.size(), 34901u, 0.25f);
+                h_ctx_ext = v;
+            }
+            float* d_ctx_ext = nullptr;
+            CHECK(cudaMalloc(&d_ctx_ext, h_ctx_ext.size() * sizeof(float)) == cudaSuccess &&
+                      h2d_sync(d_ctx_ext, h_ctx_ext.data(), h_ctx_ext.size() * sizeof(float)),
+                  "P1-C4 NVFP4 ctx16 alloc");
+
+            auto run_nv4_ctx16_mode = [&](bool autotune_on) {
+                ScopedCudaAutotuneOverride at_g(autotune_on ? 1 : 0);
+                DFlash2Drafter df_p, df_s;
+                DFlash2Drafter::LoadOptions lo;
+                lo.quant = DFlash2Drafter::WeightQuant::kNVFP4;
+                lo.target_n_layer = 2;
+                lo.target_n_embd = H;
+                lo.target_n_vocab = V;
+                std::string cerr;
+                auto bind_emb = [d_emb, emb_row_b, tok_sc, V, H](const int32_t* tok_dev, int n, float* out_dev,
+                                                                 void* stream) {
+                    cuda_embed_gather(d_emb, 40u, emb_row_b, (uint64_t) V, tok_dev, out_dev, H, 1, n, tok_sc, stream);
+                };
+                CHECK(df_p.load(df2_nv4_dir, 0, cerr, lo) && df_p.bind_embed_fn(bind_emb, cerr) &&
+                          df_p.bind_nvfp4_head(head_mat, cerr) && df_p.ensure_slot_rings(3, cerr) &&
+                          df_s.load(df2_nv4_dir, 0, cerr, lo) && df_s.bind_embed_fn(bind_emb, cerr) &&
+                          df_s.bind_nvfp4_head(head_mat, cerr) && df_s.ensure_slot_rings(3, cerr),
+                      "P1-C4 NVFP4 ctx16 load/bind");
+
+                const int pre3[3] = {10, 12, 14};
+                for (int s = 0; s < 3; ++s) {
+                    const auto hp = make_weights((size_t) pre3[s] * tap_n, 34910u + (uint32_t) s, 0.25f);
+                    float* dp = nullptr;
+                    CHECK(cudaMalloc(&dp, hp.size() * sizeof(float)) == cudaSuccess &&
+                              h2d_sync(dp, hp.data(), hp.size() * sizeof(float)),
+                          "P1-C4 NVFP4 ctx16 seed H2D");
+                    CHECK(df_p.context_slot(s, dp, pre3[s], 0, cerr) &&
+                              df_s.context_slot(s, dp, pre3[s], 0, cerr),
+                          "P1-C4 NVFP4 ctx16 seed");
+                    cudaFree(dp);
+                }
+
+                const size_t rbytes = df_p.slot_ring_bytes();
+                std::vector<uint8_t> idle0(rbytes), idle1(rbytes), sp_p(rbytes), sp_s(rbytes);
+                int32_t iep0 = 0, iep1 = 0, ep_p = 0, ep_s = 0;
+                CHECK(df_p.save_slot_ring_host(2, idle0.data(), iep0, cerr), "P1-C4 NVFP4 ctx16 idle0");
+
+                auto step_pair = [&](int n0, int n1, int p0, int p1, int32_t a0, int32_t a1,
+                                     int64_t& caps, int64_t& hits) {
+                    constexpr int kNd = 4;
+                    int32_t bt[2][DFlash2Drafter::kMaxBlockDrafts] = {};
+                    float bp[2][DFlash2Drafter::kMaxBlockDrafts] = {};
+                    DFlash2Drafter::BatchSlotItem items[2]{};
+                    items[0] = {0, d_ctx_ext, n0, p0, a0, bt[0], bp[0], false};
+                    items[1] = {1, d_ctx_ext + (size_t) n0 * tap_n, n1, p1, a1, bt[1], bp[1], false};
+                    CHECK(df_p.draft_slots(items, 2, kNd, cerr), ("P1-C4 NVFP4 ctx16 draft_slots: " + cerr).c_str());
+                    caps = df_p.batch_slot_graph_captures;
+                    hits = df_p.batch_slot_graph_hits;
+
+                    df_s.set_max_drafts(kNd);
+                    int32_t rt[2][DFlash2Drafter::kMaxBlockDrafts] = {};
+                    float rp[2][DFlash2Drafter::kMaxBlockDrafts] = {};
+                    CHECK(df_s.draft_slot(0, d_ctx_ext, n0, p0, a0, rt[0], rp[0], cerr) &&
+                              df_s.draft_slot(1, d_ctx_ext + (size_t) n0 * tap_n, n1, p1, a1, rt[1], rp[1], cerr),
+                          "P1-C4 NVFP4 ctx16 serial ref");
+                    const size_t tag_b = (size_t) DFlash2Drafter::kRing * sizeof(int64_t);
+                    for (int s = 0; s < 2; ++s) {
+                        CHECK(df_p.save_slot_ring_host(s, sp_p.data(), ep_p, cerr) &&
+                                  df_s.save_slot_ring_host(s, sp_s.data(), ep_s, cerr) && ep_p == ep_s &&
+                                  std::memcmp(sp_p.data() + (rbytes - tag_b), sp_s.data() + (rbytes - tag_b), tag_b) ==
+                                      0,
+                              "P1-C4 NVFP4 ctx16 ring tag mismatch");
+                    }
+                    CHECK(df_p.save_slot_ring_host(2, idle1.data(), iep1, cerr) && iep1 == iep0 && idle1 == idle0,
+                          "P1-C4 NVFP4 ctx16 idle slot 2 ring polluted by 0xFF padding");
+                };
+
+                int64_t cap_a = 0, hit_a = 0, cap_b = 0, hit_b = 0;
+                step_pair(2, 3, pre3[0], pre3[1], 7, 23, cap_a, hit_a);
+                step_pair(3, 4, pre3[0] + 2, pre3[1] + 3, 11, 29, cap_b, hit_b);
+                if (cap_a > 0) {
+                    if (autotune_on && head_ctx.sm120_plan_active()) {
+                        CHECK(cap_b == cap_a && hit_b == hit_a + 1,
+                              "P1-C4 NVFP4 sm120_plan must hit 16-bucket graph on total_ctx 5->7");
+                    } else {
+                        CHECK(cap_b == cap_a + 1 && hit_b == hit_a,
+                              "P1-C4 NVFP4 AUTOTUNE=0 must NOT 16-bucket total_ctx 5->7");
+                    }
+                }
+            };
+            run_nv4_ctx16_mode(true);
+            run_nv4_ctx16_mode(false);
+            cudaFree(d_ctx_ext);
+            std::printf("  [P1-C4 NVFP4 ctx16_bucket: sm120_plan=1 HIT(5->7) + 0xFF idle clean, AUTOTUNE=0 OFF] PASS\n");
+        }
+
         cudaFree(d_emb);
         cudaStreamDestroy(st);
     } else {
@@ -1602,13 +2054,26 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                     if (mg_nv4->nvfp4_sm120_plan_active()) {
                         CHECK(std::fabs(eng_nv4->default_dcut_min_slope() - 0.002) < 1e-9,
                               "Track3-5 sm120-96g NVFP4 must lower default_dcut_min_slope() to 0.002");
-                        CHECK(eng_nv4->default_solo_leviathan_dcut(),
-                              "Track3-5 sm120-96g NVFP4 must default_solo_leviathan_dcut() == true");
+                        CHECK(!eng_nv4->default_solo_leviathan_dcut(),
+                              "Track3-5 sm120-96g NVFP4 must disable default_solo_leviathan_dcut() (m_gemm=pad16)");
+                        {
+                            ScopedEnvVar ev_unset("STRATA_POLY_LEVIATHAN_DCUT", nullptr);
+                            leviathan_dcut_reset_env_cache_for_test();
+                            CHECK(!leviathan_dcut_enabled(eng_nv4->default_solo_leviathan_dcut()),
+                                  "Track3-5 sm120-96g NVFP4 leviathan_dcut_enabled() must evaluate false");
+                        }
+                        {
+                            ScopedEnvVar ev_on("STRATA_POLY_LEVIATHAN_DCUT", "1");
+                            leviathan_dcut_reset_env_cache_for_test();
+                            CHECK(leviathan_dcut_enabled(eng_nv4->default_solo_leviathan_dcut()),
+                                  "Track3-5 explicit STRATA_POLY_LEVIATHAN_DCUT=1 must still override");
+                        }
+                        leviathan_dcut_reset_env_cache_for_test();
                     } else {
                         CHECK(std::fabs(eng_nv4->default_dcut_min_slope() - 0.02) < 1e-9,
                               "Track3-5 non-sm120_plan must keep default_dcut_min_slope() == 0.02");
-                        CHECK(!eng_nv4->default_solo_leviathan_dcut(),
-                              "Track3-5 non-sm120_plan must keep default_solo_leviathan_dcut() == false");
+                        CHECK(eng_nv4->default_solo_leviathan_dcut(),
+                              "Track3-5 non-sm120_plan with muse_dcut_low_slope keeps legacy solo_leviathan_dcut");
                     }
 
                     muse_nvfp4_dense::set_enabled_for_test(0);
@@ -1620,8 +2085,15 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                           "Track3-5 sm120-96g nvfp4_only guard must disable supports_batch_df2() when !nvfp4_dense");
                     CHECK(std::fabs(eng_non_nv4->default_dcut_min_slope() - 0.02) < 1e-9,
                           "Track3-5 sm120-96g non-NVFP4 must keep default_dcut_min_slope() == 0.02");
-                    CHECK(!eng_non_nv4->default_solo_leviathan_dcut(),
-                          "Track3-5 sm120-96g non-NVFP4 must keep default_solo_leviathan_dcut() == false");
+                    CHECK(eng_non_nv4->default_solo_leviathan_dcut(),
+                          "Track3-5 sm120-96g non-NVFP4 (Q4_K) must preserve legacy solo_leviathan_dcut == true");
+                    {
+                        ScopedEnvVar ev_unset("STRATA_POLY_LEVIATHAN_DCUT", nullptr);
+                        leviathan_dcut_reset_env_cache_for_test();
+                        CHECK(leviathan_dcut_enabled(eng_non_nv4->default_solo_leviathan_dcut()),
+                              "Track3-5 sm120-96g non-NVFP4 leviathan_dcut_enabled() must stay true");
+                    }
+                    leviathan_dcut_reset_env_cache_for_test();
                 }
                 {
                     ScopedCudaAutotuneOverride at_off(0);
@@ -1634,8 +2106,10 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                           "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back default_dcut_min_slope() to 0.16");
                     CHECK(!eng_rb->default_solo_leviathan_dcut(),
                           "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back default_solo_leviathan_dcut() to false");
+                    CHECK(!leviathan_dcut_enabled(eng_rb->default_solo_leviathan_dcut()),
+                          "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back leviathan_dcut_enabled() to false");
                 }
-                std::printf("  [Track3-5 sm120-96g C-adaptive gearbox + solo dcut 0.002/lev (NVFP4 8/64, !NVFP4 OFF/0.02, AUTOTUNE=0 rollback)] PASS\n");
+                std::printf("  [Track3-5 sm120-96g C-adaptive gearbox + solo dcut (NVFP4 OFF/0.002 + env=1 override, Q4_K legacy ON/0.02, AUTOTUNE=0 rollback)] PASS\n");
             }
         } else {
             std::printf("  [Track3-5 cap policy] PASS (E2E SM120 NVFP4 skipped on non-SM120 device)\n");
@@ -3026,10 +3500,10 @@ void test_p3b_sm120_narrow_tc() {
     nk_pairs.push_back(kK128);
     nk_pairs.push_back(kN128);
     nk_pairs.push_back(kK64);
-    const int m_buckets[] = {16, 32};
+    const int m_buckets[] = {16, 32, 64};
     set_sm120_plan_for_test(1);
-    ctx.prewarm(32, max_k, max_n_pad128, nk_pairs.data(), static_cast<int>(nk_pairs.size() / 2),
-                m_buckets, 2, st, false, 1);
+    ctx.prewarm(64, max_k, max_n_pad128, nk_pairs.data(), static_cast<int>(nk_pairs.size() / 2),
+                m_buckets, 3, st, false, 1);
 
     constexpr int kMaxTestM = 32;
     constexpr int kExtraLdc = 133;  // deliberately non-multiple of 16
@@ -3283,31 +3757,51 @@ void test_p3b_sm120_narrow_tc() {
         CHECK(!ctx.replay_narrow_tc_strided_for_test(m_k64, d_y_str, 8, kN128, st, 0),
               "P3-B must reject K=64 (< 128)");
 
-        // M=17 (for_each_m_slice -> 16 + 1) parity vs cuBLASLt + M=32 clean cuBLASLt fallback (0 narrow_tc launches).
+        // M=17 single-pass (sm120_plan mc <= 64 -> 0 narrow_tc launches; static-scale parity vs 16+1 cuBLASLt),
+        // M=32 clean cuBLASLt fallback (0 narrow_tc launches), and
+        // M=65 (for_each_m_slice -> 64 + 1 on both paths -> +1 narrow_tc launch on tail slice 1 + dynamic parity).
         {
-            const auto hx32 = make_weights(32u * 128u, 56001u, 0.7f);
-            CHECK(cudaMemcpy(d_x, hx32.data(), hx32.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
-                  "P3-B H2D M32");
+            const auto hx65 = make_weights(65u * 128u, 56001u, 0.7f);
+            CHECK(cudaMemcpy(d_x, hx65.data(), hx65.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P3-B H2D M65");
 
+            // M=17 on static-scale mats[1]: sm120_plan executes single-pass mg=32 via cuBLASLt (0 narrow_tc launches).
             set_sm120_plan_for_test(0);
-            ctx.matmul(mats[0], d_x, d_y_lt, 17, st, 0, false);
+            ctx.matmul(mats[1], d_x, d_y_lt, 17, st, 0, false);
             set_sm120_plan_for_test(1);
             const uint64_t l_m17 = ctx.narrow_tc_launches_for_test();
-            ctx.matmul(mats[0], d_x, d_y_tc, 17, st, 0, false);
-            CHECK(ctx.narrow_tc_launches_for_test() == l_m17 + 2,
-                  "P3-B M=17 slices into (16, 1) and uses narrow_tc for both slices");
+            ctx.matmul(mats[1], d_x, d_y_tc, 17, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == l_m17,
+                  "P3-B M=17 under sm120_plan executes single-pass (mc<=64) via cuBLASLt with 0 narrow_tc launches");
             CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync M17");
             std::vector<float> y17_tc(17u * 512u), y17_lt(17u * 512u);
             CHECK(cudaMemcpy(y17_tc.data(), d_y_tc, y17_tc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                       cudaMemcpy(y17_lt.data(), d_y_lt, y17_lt.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
                   "P3-B D2H M17");
-            CHECK(max_abs_diff_f32(y17_tc, y17_lt) <= 1e-4f, "P3-B M=17 sliced output vs cuBLASLt exceeded 1e-4");
+            CHECK(max_abs_diff_f32(y17_tc, y17_lt) <= 1e-4f,
+                  "P3-B M=17 single-pass static-scale output vs cuBLASLt exceeded 1e-4");
 
             const uint64_t l_m32 = ctx.narrow_tc_launches_for_test();
             ctx.matmul(mats[0], d_x, d_y_tc, 32, st, 0, false);
             CHECK(ctx.narrow_tc_launches_for_test() == l_m32,
                   "P3-B M=32 must fall back to cuBLASLt with 0 narrow_tc launches");
             CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync M32");
+
+            // M=65 on dynamic-scale mats[0]: both sm120_plan=0 and sm120_plan=1 slice into (64, 1);
+            // sm120_plan=1 uses cuBLASLt for slice 64 and narrow_tc for tail slice 1 (+1 narrow_tc launch).
+            set_sm120_plan_for_test(0);
+            ctx.matmul(mats[0], d_x, d_y_lt, 65, st, 0, false);
+            set_sm120_plan_for_test(1);
+            const uint64_t l_m65 = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(mats[0], d_x, d_y_tc, 65, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == l_m65 + 1,
+                  "P3-B M=65 slices into (64, 1) and uses narrow_tc for tail slice 1");
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync M65");
+            std::vector<float> y65_tc(65u * 512u), y65_lt(65u * 512u);
+            CHECK(cudaMemcpy(y65_tc.data(), d_y_tc, y65_tc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(y65_lt.data(), d_y_lt, y65_lt.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "P3-B D2H M65");
+            CHECK(max_abs_diff_f32(y65_tc, y65_lt) <= 1e-4f, "P3-B M=65 sliced output vs cuBLASLt exceeded 1e-4");
         }
 
         // N=136 (non-16) and K=64 (< 128) must fall back to cuBLASLt cleanly and match CPU ref.
@@ -3365,7 +3859,7 @@ void test_p3b_sm120_narrow_tc() {
             }
             CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync rb");
         }
-        std::printf("  [P3-B fallback & boundary guards: M=17/32, N=136, K=64, y_ldc<N, SM120_PLAN=0, AUTOTUNE=0] PASS\n");
+        std::printf("  [P3-B fallback & boundary guards: M=17/32/65, N=136, K=64, y_ldc<N, SM120_PLAN=0, AUTOTUNE=0] PASS\n");
     }
 
     cudaFree(d_x);
@@ -3373,6 +3867,469 @@ void test_p3b_sm120_narrow_tc() {
     cudaFree(d_y_lt);
     cudaFree(d_y_str);
     cudaStreamDestroy(st);
+}
+
+void test_p1_step_wkey_max_room(const std::string& tmp) {
+    if (!muse_sm80_supported(0)) {
+        std::printf("[P1-C3 step_wkey_uses_max_room] SKIP (requires SM80+)\n");
+        return;
+    }
+    std::printf("[P1-C3] MuseGlimmer::step_wkey_uses_max_room() cross-room_key CUDA Graph replay parity (NVFP4 + Q8_0 KV)...\n");
+
+    struct WkeyGuards {
+        ~WkeyGuards() {
+            MuseGlimmer::set_cuda_batch_df2_for_test(-1);
+            MuseGlimmer::set_cuda_batch_df2_caps_for_test(-1, -1, -1);
+            set_muse_cascade_attn_for_test(-1);
+            muse_nvfp4_d128::set_enabled_for_test(-1);
+        }
+    } guards;
+
+    cuda_detail::CudaHwTopo topo96{};
+    topo96.sm_major = 12;
+    topo96.sm_minor = 0;
+    topo96.sm_count = 188;
+    topo96.total_vram_bytes = uint64_t(96) << 30;
+    topo96.host_ram_bytes = uint64_t(256) << 30;
+    topo96.is_windows = false;
+    topo96.is_wddm = false;
+    topo96.cpu_has_avx512_vnni = true;
+    topo96.device_name = "NVIDIA RTX PRO 6000 Blackwell";
+
+    ScopedCudaTopoOverride topo_g(&topo96);
+    ScopedCudaAutotuneOverride at_on(1);
+    MuseGlimmer::set_cuda_batch_df2_for_test(1);
+    MuseGlimmer::set_cuda_batch_df2_caps_for_test(4, 32, 7);
+    set_muse_cascade_attn_for_test(1);
+    muse_nvfp4_d128::set_enabled_for_test(1);
+
+    constexpr int H = 512;
+    constexpr int V = 256;
+    constexpr int B = 16;
+    const std::vector<int> taps = {0, 1};
+    const std::string df_dir = join_path(tmp, "p1_c3_wkey_df2_b16");
+    build_synthetic_df2_dir(df_dir, H, V, B, taps, 9801u, nullptr, /*num_heads=*/4, /*num_kv_heads=*/2,
+                            /*inter=*/512, /*grp=*/32, /*sliding_window=*/128);
+
+    MuseSpec sp;
+    sp.n_layer = 2;
+    sp.n_embd = H;
+    sp.n_ff = 512;
+    sp.n_head = 16;
+    sp.n_kv = 1;  // GQA 16:1, head_dim = 128 (matches MuseGlimmer G16 dynamic-at[0] kernels)
+    sp.head_dim = 128;
+    sp.n_rot = 128;
+    sp.n_vocab = V;
+    sp.window = 16;
+    sp.swa_pattern = {1, 0};  // Layer 0 SWA, Layer 1 Global
+    sp.q8_weights = false;
+    const MuseWeights w_f32 = generate_muse_weights(sp, 9811u);
+    const std::string gguf_f32 = join_path(tmp, "muse_p1_c3_wkey_f32.gguf");
+    write_muse_gguf(gguf_f32, w_f32);
+
+    // Deterministic token sequences (> 1400 tokens so slot 0 starts in room_key=1 [2048] while
+    // slot 1 starts in room_key=0 [1024] and then crosses 1024 into room_key=1 [2048]).
+    std::vector<int32_t> s0_toks(1400), s1_pre(950), s1_mid(150);
+    for (size_t i = 0; i < s0_toks.size(); ++i) s0_toks[i] = (int32_t) ((i * 17 + 3) % (V - 2) + 1);
+    for (size_t i = 0; i < s1_pre.size(); ++i) s1_pre[i] = (int32_t) ((i * 29 + 11) % (V - 2) + 1);
+    for (size_t i = 0; i < s1_mid.size(); ++i) s1_mid[i] = (int32_t) ((i * 41 + 23) % (V - 2) + 1);
+    std::vector<int32_t> dummy1300(1300, 7);
+
+    const int seqs2[2] = {0, 1};
+    const int cnts2[2] = {4, 4};
+    const int kept2[2] = {4, 4};
+    const int32_t wtoks_a[8] = {11, 22, 33, 44, 55, 66, 77, 88};
+    const int32_t wtoks_b[8] = {19, 29, 39, 49, 59, 69, 79, 89};
+
+    for (KvFmt kv_fmt : {KvFmt::kNvfp4, KvFmt::kQ8_0}) {
+        const char* tag = (kv_fmt == KvFmt::kNvfp4) ? "nvfp4_kv" : "q8_0_kv";
+        Options o_g;
+        o_g.model = gguf_f32;
+        o_g.max_context = 4096;
+        o_g.prompt_batch = 512;
+        o_g.batch = 4;
+        o_g.kv_format = kv_fmt;
+        o_g.draft = true;
+        o_g.window = 16;
+        o_g.draft_model = df_dir;
+        o_g.graphs = true;
+
+        Options o_r = o_g;
+        o_r.graphs = false;
+
+        auto eng_g = Engine::open(o_g);
+        auto eng_r = Engine::open(o_r);
+        auto* mg_g = dynamic_cast<MuseGlimmer*>(eng_g.get());
+        CHECK(mg_g != nullptr && eng_g->supports_batch_df2(), "P1-C3 expected MuseGlimmer with batch_df2");
+        CHECK(mg_g->step_wkey_uses_max_room(8), "P1-C3 step_wkey_uses_max_room(8) must be true under sm120-96g");
+
+        // Verify tier whitelist: GB10, sm_89, and AUTOTUNE=0 MUST all disable step_wkey_uses_max_room().
+        {
+            cuda_detail::CudaHwTopo topo_gb10{};
+            topo_gb10.sm_major = 12;
+            topo_gb10.sm_minor = 1;
+            topo_gb10.sm_count = 48;
+            topo_gb10.total_vram_bytes = uint64_t(128) << 30;
+            topo_gb10.host_ram_bytes = uint64_t(128) << 30;
+            topo_gb10.is_integrated = true;
+            topo_gb10.device_name = "NVIDIA GB10";
+            ScopedCudaTopoOverride gb_g(&topo_gb10);
+            Options o_gb = o_g;
+            o_gb.graphs = false;
+            auto eng_gb = Engine::open(o_gb);
+            auto* mg_gb = dynamic_cast<MuseGlimmer*>(eng_gb.get());
+            CHECK(mg_gb != nullptr && !mg_gb->step_wkey_uses_max_room(8),
+                  "P1-C3 GB10 tier must NOT enable step_wkey_uses_max_room() by default");
+        }
+        {
+            cuda_detail::CudaHwTopo topo_89{};
+            topo_89.sm_major = 8;
+            topo_89.sm_minor = 9;
+            topo_89.sm_count = 128;
+            topo_89.total_vram_bytes = uint64_t(24) << 30;
+            topo_89.host_ram_bytes = uint64_t(64) << 30;
+            topo_89.device_name = "NVIDIA GeForce RTX 4090";
+            ScopedCudaTopoOverride s89_g(&topo_89);
+            Options o_89 = o_g;
+            o_89.graphs = false;
+            auto eng_89 = Engine::open(o_89);
+            auto* mg_89 = dynamic_cast<MuseGlimmer*>(eng_89.get());
+            CHECK(mg_89 != nullptr && !mg_89->step_wkey_uses_max_room(8),
+                  "P1-C3 sm_89 tier must NOT enable step_wkey_uses_max_room() by default");
+        }
+        {
+            ScopedCudaAutotuneOverride at_off(0);
+            Options o_off = o_g;
+            o_off.graphs = false;
+            auto eng_off = Engine::open(o_off);
+            auto* mg_off = dynamic_cast<MuseGlimmer*>(eng_off.get());
+            CHECK(mg_off != nullptr && !mg_off->step_wkey_uses_max_room(8),
+                  "P1-C3 STRATA_CUDA_AUTOTUNE=0 must disable step_wkey_uses_max_room()");
+        }
+
+        // Pre-cover slot 1's KV pool to >= 1300 rows so crossing pos=1024 does NOT reallocate/drop graphs,
+        // then reset slot 1 to pos=0 and fill exact 950 tokens (room_key=0, room=1024).
+        auto seed_engine = [&](Engine& e) {
+            e.bind(1);
+            e.reset();
+            CHECK(e.read(dummy1300.data(), (int) dummy1300.size()), "P1-C3 pre-cover slot 1");
+            e.end_read();
+            e.reset();
+            CHECK(e.read(s1_pre.data(), (int) s1_pre.size()), "P1-C3 seed slot 1 (950)");
+            e.end_read();
+
+            e.bind(0);
+            e.reset();
+            CHECK(e.read(s0_toks.data(), (int) s0_toks.size()), "P1-C3 seed slot 0 (1400)");
+            e.end_read();
+        };
+        seed_engine(*eng_g);
+        seed_engine(*eng_r);
+
+        // Step A: Slot 0 @ pos=1400 (room_key=1, room=2048), Slot 1 @ pos=950 (room_key=0, room=1024).
+        // Captures graph with max_rk=1.
+        eng_g->step_windows(seqs2, wtoks_a, cnts2, 2, nullptr);
+        eng_r->step_windows(seqs2, wtoks_a, cnts2, 2, nullptr);
+        CHECK(eng_g->last_step_recorded(), "P1-C3 Step A should record initial step_windows graph");
+        float max_diff_a = 0.0f;
+        for (int r = 0; r < 8; ++r) {
+            const auto lg_g = read_logits_of(*eng_g, r);
+            const auto lg_r = read_logits_of(*eng_r, r);
+            max_diff_a = std::max(max_diff_a, max_abs_diff_f32(lg_g, lg_r));
+        }
+        CHECK(max_diff_a < 1e-3f, "P1-C3 Step A graph vs eager logits diverged");
+        eng_g->keep_step(kept2);
+        eng_r->keep_step(kept2);
+
+        // Advance Slot 1 across its room_key boundary (954 -> 1104 > 1024!) while Slot 0 stays at 1404 (room_key=1).
+        // Batch-wide max_rk stays 1, so Step B MUST replay the exact graph captured when Slot 1 had room=1024!
+        auto advance_s1 = [&](Engine& e) {
+            e.bind(1);
+            CHECK(e.read(s1_mid.data(), (int) s1_mid.size()), "P1-C3 advance slot 1 past 1024");
+            e.end_read();
+        };
+        advance_s1(*eng_g);
+        advance_s1(*eng_r);
+
+        // Step B: Slot 0 @ 1404, Slot 1 @ 1104 (> capture-time room=1024!).
+        eng_g->step_windows(seqs2, wtoks_b, cnts2, 2, nullptr);
+        eng_r->step_windows(seqs2, wtoks_b, cnts2, 2, nullptr);
+        CHECK(!eng_g->last_step_recorded(),
+              "P1-C3 Step B MUST replay cached max_rk=1 graph when slot 1 crosses room_key 0->1!");
+        float max_diff_b = 0.0f;
+        for (int r = 0; r < 8; ++r) {
+            const auto lg_g = read_logits_of(*eng_g, r);
+            const auto lg_r = read_logits_of(*eng_r, r);
+            max_diff_b = std::max(max_diff_b, max_abs_diff_f32(lg_g, lg_r));
+        }
+        CHECK(max_diff_b < 1e-3f,
+              "P1-C3 Step B cross-room_key replayed graph diverged from eager (truncation bug!)");
+        eng_g->keep_step(kept2);
+        eng_r->keep_step(kept2);
+
+        std::printf("  [P1-C3 %s] slot1 950->1104 (>1024) replayed max_rk=1 graph: diff_a=%.3e diff_b=%.3e PASS\n",
+                    tag, max_diff_a, max_diff_b);
+
+        // CoW + Cascade (pfx_len=512 >= 256) cross-room_key replay: shared prefix copied 0->1,
+        // slot 0 @ pos=1412 (rk=1), slot 1 @ pos=942 (rk=0) -> crosses 1024 to 1096 (rk=1) replaying max_rk=1 graph!
+        {
+            std::vector<int32_t> pfx512(512), s0_sfx(900), s1_sfx(430);
+            for (size_t i = 0; i < pfx512.size(); ++i) pfx512[i] = (int32_t) ((i * 13 + 5) % (V - 2) + 1);
+            for (size_t i = 0; i < s0_sfx.size(); ++i) s0_sfx[i] = (int32_t) ((i * 19 + 7) % (V - 2) + 1);
+            for (size_t i = 0; i < s1_sfx.size(); ++i) s1_sfx[i] = (int32_t) ((i * 31 + 9) % (V - 2) + 1);
+            auto seed_cow = [&](Engine& e) {
+                e.bind(1);
+                e.reset();
+                CHECK(e.read(dummy1300.data(), (int) dummy1300.size()), "P1-C3 CoW pre-cover slot 1");
+                e.end_read();
+                e.reset();
+
+                e.bind(0);
+                e.reset();
+                CHECK(e.read(pfx512.data(), (int) pfx512.size()), "P1-C3 CoW shared pfx 512");
+                e.end_read();
+                e.copy_seq(0, 1);
+
+                e.bind(0);
+                CHECK(e.read(s0_sfx.data(), (int) s0_sfx.size()), "P1-C3 CoW s0 sfx 900");
+                e.end_read();
+                e.bind(1);
+                CHECK(e.read(s1_sfx.data(), (int) s1_sfx.size()), "P1-C3 CoW s1 sfx 430");
+                e.end_read();
+            };
+            seed_cow(*eng_g);
+            seed_cow(*eng_r);
+            eng_g->step_windows(seqs2, wtoks_a, cnts2, 2, nullptr);
+            eng_r->step_windows(seqs2, wtoks_a, cnts2, 2, nullptr);
+            eng_g->keep_step(kept2);
+            eng_r->keep_step(kept2);
+
+            advance_s1(*eng_g);
+            advance_s1(*eng_r);
+            eng_g->step_windows(seqs2, wtoks_b, cnts2, 2, nullptr);
+            eng_r->step_windows(seqs2, wtoks_b, cnts2, 2, nullptr);
+            CHECK(!eng_g->last_step_recorded(),
+                  "P1-C3 CoW+Cascade Step B MUST replay cached max_rk=1 graph across room_key 0->1!");
+            float max_diff_cow = 0.0f;
+            for (int r = 0; r < 8; ++r) {
+                const auto lg_g = read_logits_of(*eng_g, r);
+                const auto lg_r = read_logits_of(*eng_r, r);
+                max_diff_cow = std::max(max_diff_cow, max_abs_diff_f32(lg_g, lg_r));
+            }
+            CHECK(max_diff_cow < 1e-3f,
+                  "P1-C3 CoW+Cascade cross-room_key replayed graph diverged from eager!");
+            eng_g->keep_step(kept2);
+            eng_r->keep_step(kept2);
+            std::printf("  [P1-C3 %s CoW+Cascade pfx=512] slot1 942->1096 replayed max_rk=1 graph: diff=%.3e PASS\n",
+                        tag, max_diff_cow);
+        }
+
+        // step() (step_impl) multi-seq AR replay parity across room_key 0->1 (draft=false so df2_step_capture_=false).
+        {
+            Options o_arg = o_g;
+            o_arg.draft = false;
+            o_arg.draft_model.clear();
+            Options o_arr = o_arg;
+            o_arr.graphs = false;
+            auto ear_g = Engine::open(o_arg);
+            auto ear_r = Engine::open(o_arr);
+            auto* mg_ar = dynamic_cast<MuseGlimmer*>(ear_g.get());
+            CHECK(mg_ar != nullptr && mg_ar->step_wkey_uses_max_room(2),
+                  "P1-C3 AR step_wkey_uses_max_room(2) must be true");
+            seed_engine(*ear_g);
+            seed_engine(*ear_r);
+            const int32_t ar_a[2] = {15, 25};
+            const int32_t ar_b[2] = {35, 45};
+            const int64_t rb0 = ear_g->stats().graph_rebuilds;
+            const int64_t gh0 = ear_g->stats().graph_hits;
+            ear_g->step(seqs2, ar_a, 2);
+            ear_r->step(seqs2, ar_a, 2);
+            CHECK(ear_g->stats().graph_rebuilds == rb0 + 1 && ear_g->stats().graph_hits == gh0 + 1,
+                  "P1-C3 AR Step A should record and launch initial step() graph");
+            advance_s1(*ear_g);
+            advance_s1(*ear_r);
+            ear_g->step(seqs2, ar_b, 2);
+            ear_r->step(seqs2, ar_b, 2);
+            CHECK(ear_g->stats().graph_rebuilds == rb0 + 1 && ear_g->stats().graph_hits == gh0 + 2,
+                  "P1-C3 AR Step B MUST replay cached max_rk=1 step() graph across room_key 0->1!");
+            float max_diff_ar = 0.0f;
+            for (int r = 0; r < 2; ++r) {
+                const auto lg_g = read_logits_of(*ear_g, r);
+                const auto lg_r = read_logits_of(*ear_r, r);
+                max_diff_ar = std::max(max_diff_ar, max_abs_diff_f32(lg_g, lg_r));
+            }
+            CHECK(max_diff_ar < 1e-3f, "P1-C3 AR step() cross-room_key replayed graph diverged from eager!");
+            std::printf("  [P1-C3 %s AR step_impl] slot1 951->1101 replayed max_rk=1 graph: diff=%.3e PASS\n",
+                        tag, max_diff_ar);
+        }
+    }
+
+    // P1-C1 MuseGlimmer::draft_batch_blocks() bridge + chunk_off>0 test:
+    //   (a) MuseGlimmer::draft_batch_blocks() with B=16 drafter, stale entry chunk_off=3 reset to 0,
+    //       capture_unary=true defensive guard (unary_valid=false, unary_failed=true), and valid q_ids/q_p;
+    //   (b) bctx.n_reqs != n mismatch invalidation (clears active=false, valid=false, falls back to greedy);
+    //   (c) Direct 2-chunk DFlash2Drafter::draft_batch (chunk_off=0 then chunk_off=2) bit-exact vs 1-chunk n=4.
+    {
+        Options o_br;
+        o_br.model = gguf_f32;
+        o_br.max_context = 512;
+        o_br.prompt_batch = 256;
+        o_br.batch = 4;
+        o_br.kv_format = KvFmt::kQ8_0;
+        o_br.draft = true;
+        o_br.window = 16;
+        o_br.draft_model = df_dir;
+        o_br.graphs = true;
+        auto eng_br = Engine::open(o_br);
+        CHECK(eng_br != nullptr && eng_br->supports_batch_df2(), "P1-C1 bridge expected batch_df2");
+
+        const int seqs4[4] = {0, 1, 2, 3};
+        const int32_t ancs4[4] = {9, 17, 25, 33};
+        for (int s = 0; s < 4; ++s) {
+            std::vector<int32_t> p(12);
+            for (int i = 0; i < 12; ++i) p[(size_t) i] = (int32_t) ((s * 31 + i * 7 + 3) % (V - 2) + 1);
+            eng_br->bind(s);
+            eng_br->reset();
+            CHECK(eng_br->read(p.data(), (int) p.size()), "P1-C1 bridge read");
+            eng_br->end_read();
+            eng_br->eval(&ancs4[s], 1, true);
+        }
+
+        constexpr int kStride = 7;
+        int32_t drafts[4 * kStride] = {};
+        float probs[4 * kStride] = {};
+        int counts[4] = {};
+
+        BatchDFlash2DrawGuard bguard;
+        auto& bctx = batch_dflash2_draw_context();
+        // (a): n=4 through MuseGlimmer::draft_batch_blocks() with capture_unary=true and stale chunk_off=3
+        bctx.clear();
+        bctx.active = true;
+        bctx.n_reqs = 4;
+        bctx.chunk_off = 3;  // stale entry value; draft_batch_blocks() must set off=0 and ChunkOffGuard restores 0
+        bctx.capture_unary = true;
+        for (int i = 0; i < 4; ++i) {
+            bctx.draw_temp[i] = 1.5f;
+            bctx.seed[i] = 0x1000000000000001ull + (uint64_t) i * 0x101ull;
+            bctx.counter[i] = 40u + (uint64_t) i * 11u;
+        }
+        CHECK(eng_br->draft_batch_blocks(seqs4, ancs4, 4, drafts, probs, kStride, counts, /*max_drafts_cap=*/5),
+              "P1-C1 bridge draft_batch_blocks failed");
+        CHECK(bctx.chunk_off == 0, "P1-C1 bridge ChunkOffGuard must restore chunk_off == 0");
+        CHECK(bctx.valid && bctx.stride_d == kStride && bctx.top_k == DFlash2Drafter::kTopK,
+              "P1-C1 bridge bctx meta invalid");
+        CHECK(!bctx.unary_valid && bctx.unary_failed,
+              "P1-C1 bridge capture_unary=true must set unary_valid=false and unary_failed=true");
+        for (int i = 0; i < 4; ++i) {
+            CHECK(counts[i] == 5, "P1-C1 bridge counts_out mismatch");
+            for (int d = 0; d < 5; ++d) {
+                const size_t base = ((size_t) i * kStride + (size_t) d) * DFlash2Drafter::kTopK;
+                float sp_sum = 0.0f;
+                bool found = false;
+                const int32_t pk = drafts[i * kStride + d];
+                for (int k = 0; k < DFlash2Drafter::kTopK; ++k) {
+                    sp_sum += bctx.q_p[base + k];
+                    if (bctx.q_ids[base + k] == pk && bctx.q_p[base + k] > 0.0f) found = true;
+                }
+                CHECK(std::fabs(sp_sum - 1.0f) < 1e-4f && found,
+                      "P1-C1 bridge slot missing normalized q_p or sampled token in q_ids");
+            }
+        }
+
+        // (b): bctx.n_reqs != n mismatch must clear active=false and valid=false and succeed cleanly (greedy)
+        bctx.clear();
+        bctx.active = true;
+        bctx.n_reqs = 2;  // mismatch vs n=4!
+        bctx.valid = true;
+        CHECK(eng_br->draft_batch_blocks(seqs4, ancs4, 4, drafts, probs, kStride, counts, 5),
+              "P1-C1 bridge mismatch draft_batch_blocks failed");
+        CHECK(!bctx.active && !bctx.valid && bctx.chunk_off == 0,
+              "P1-C1 bridge bctx.n_reqs!=n must clear active=false, valid=false, chunk_off=0");
+
+        // (c): Direct multi-chunk bctx.chunk_off > 0 test via DFlash2Drafter::draft_batch (2x2 chunks vs 1x4).
+        {
+            DFlash2Drafter df_ch;
+            DFlash2Drafter::LoadOptions lo;
+            lo.quant = DFlash2Drafter::WeightQuant::kBF16;
+            lo.target_n_layer = 2;
+            lo.target_n_embd = H;
+            lo.target_n_vocab = V;
+            std::string cerr;
+            const auto emb_h = make_weights((size_t) V * H, 9871u, 0.25f);
+            const auto hd_h = make_weights((size_t) V * H, 9872u, 0.25f);
+            float *d_em = nullptr, *d_hd = nullptr;
+            CHECK(cudaMalloc(&d_em, emb_h.size() * sizeof(float)) == cudaSuccess &&
+                      cudaMalloc(&d_hd, hd_h.size() * sizeof(float)) == cudaSuccess &&
+                      cudaMemcpy(d_em, emb_h.data(), emb_h.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess &&
+                      cudaMemcpy(d_hd, hd_h.data(), hd_h.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P1-C1 chunk_off alloc");
+            CHECK(df_ch.load(df_dir, 0, cerr, lo) && df_ch.bind_device_embed(d_em, 0u, V, cerr) &&
+                      df_ch.bind_head(d_hd, 0u, V, {}, cerr) && df_ch.ensure_slot_rings(4, cerr),
+                  "P1-C1 chunk_off df load/bind");
+            const size_t tap_n = taps.size() * (size_t) H;
+            for (int s = 0; s < 4; ++s) {
+                const auto hp = make_weights(8u * tap_n, 9880u + (uint32_t) s, 0.25f);
+                float* dp = nullptr;
+                CHECK(cudaMalloc(&dp, hp.size() * sizeof(float)) == cudaSuccess &&
+                          cudaMemcpy(dp, hp.data(), hp.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "P1-C1 chunk_off seed H2D");
+                CHECK(df_ch.context_slot(s, dp, 8, 0, cerr), "P1-C1 chunk_off seed");
+                cudaFree(dp);
+            }
+            DFlash2Drafter::BatchSlotReq reqs4[4]{};
+            for (int s = 0; s < 4; ++s) reqs4[s] = {s, 0, 0, 8, ancs4[s]};
+
+            // Reference: single 4-req call at chunk_off = 0
+            bctx.clear();
+            bctx.active = true;
+            bctx.n_reqs = 4;
+            bctx.chunk_off = 0;
+            for (int i = 0; i < 4; ++i) {
+                bctx.draw_temp[i] = (i == 1) ? 0.0f : 1.5f;  // mix greedy & stochastic across both chunks
+                bctx.seed[i] = 0x2000000000000001ull + (uint64_t) i * 0x333ull;
+                bctx.counter[i] = 60u + (uint64_t) i * 7u;
+            }
+            int32_t ref_t[4 * kStride] = {}, ch_t[4 * kStride] = {};
+            float ref_p[4 * kStride] = {}, ch_p[4 * kStride] = {};
+            CHECK(df_ch.draft_batch(nullptr, reqs4, 4, ref_t, ref_p, kStride, cerr, 5) && bctx.valid,
+                  "P1-C1 chunk_off 1x4 ref failed");
+            std::vector<int32_t> ref_qids(4 * kStride * DFlash2Drafter::kTopK);
+            std::vector<float> ref_qp(4 * kStride * DFlash2Drafter::kTopK);
+            std::memcpy(ref_qids.data(), bctx.q_ids, ref_qids.size() * sizeof(int32_t));
+            std::memcpy(ref_qp.data(), bctx.q_p, ref_qp.size() * sizeof(float));
+
+            // Split into 2 chunks: chunk_off = 0 (n=2) and chunk_off = 2 (n=2)
+            bctx.valid = false;
+            std::memset(bctx.q_ids, 0, ref_qids.size() * sizeof(int32_t));
+            std::memset(bctx.q_p, 0, ref_qp.size() * sizeof(float));
+            bctx.chunk_off = 0;
+            CHECK(df_ch.draft_batch(nullptr, reqs4, 2, ch_t, ch_p, kStride, cerr, 5) && bctx.valid,
+                  "P1-C1 chunk_off=0 failed");
+            bctx.chunk_off = 2;
+            CHECK(df_ch.draft_batch(nullptr, reqs4 + 2, 2, ch_t + 2 * kStride, ch_p + 2 * kStride, kStride, cerr, 5) &&
+                      bctx.valid,
+                  "P1-C1 chunk_off=2 failed");
+            bctx.chunk_off = 0;
+            for (int i = 0; i < 4; ++i) {
+                for (int d = 0; d < 5; ++d) {
+                    CHECK(ch_t[i * kStride + d] == ref_t[i * kStride + d],
+                          "P1-C1 chunk_off>0 sampled token diverged from 1x4 ref");
+                    if (bctx.draw_temp[i] > 0.0f) {
+                        const size_t base = ((size_t) i * kStride + (size_t) d) * DFlash2Drafter::kTopK;
+                        for (int k = 0; k < DFlash2Drafter::kTopK; ++k) {
+                            CHECK(bctx.q_ids[base + k] == ref_qids[base + k] &&
+                                      std::fabs(bctx.q_p[base + k] - ref_qp[base + k]) < 1e-4f,
+                                  "P1-C1 chunk_off>0 q_ids/q_p diverged from 1x4 ref");
+                        }
+                    }
+                }
+            }
+            cudaFree(d_em);
+            cudaFree(d_hd);
+        }
+        std::printf("  [P1-C1 MuseGlimmer::draft_batch_blocks() bridge + chunk_off>0 + capture_unary + n_reqs mismatch] PASS\n");
+    }
 }
 #endif
 
@@ -3382,6 +4339,7 @@ void run_all([[maybe_unused]] const std::string& tmp) {
     test_wave2_track4_step_df2_taps(tmp);
     test_ada_sm89_nvfp4_dense(tmp);
     test_p3b_sm120_narrow_tc();
+    test_p1_step_wkey_max_room(tmp);
 #else
     std::printf("[Wave 2 T3/T4 + Ada sm_89] SKIP (non-CUDA build)\n");
 #endif

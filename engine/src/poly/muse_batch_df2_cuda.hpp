@@ -9,6 +9,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 
+#include "batch_leviathan_ctx.hpp"
 #include "cuda_hw_topo.hpp"
 #include "muse_glimmer.hpp"
 #include "muse_state_fingerprint.hpp"
@@ -452,7 +453,19 @@ bool MuseGlimmer::draft_batch_blocks(const int* seqs, const int32_t* anchors, in
         ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "muse_glimmer df2 batch wait tap");
     }
 
-    constexpr int max_chunk = DFlash2Drafter::kMaxBatchSlots;
+    auto& bctx = batch_dflash2_draw_context();
+    if (bctx.active && (n > BatchDFlash2DrawContext::kMaxReqs || bctx.n_reqs != n)) {
+        bctx.active = false;
+        bctx.valid = false;
+    }
+    struct ChunkOffGuard {
+        BatchDFlash2DrawContext& ctx;
+        ~ChunkOffGuard() noexcept {
+            if (ctx.chunk_off != 0) ctx.chunk_off = 0;
+        }
+    } chunk_off_guard{bctx};
+
+    const int max_chunk = std::max(1, std::min(DFlash2Drafter::kMaxBatchReqs, df2_->max_batch_slots()));
     std::string err;
     for (int off = 0; off < n; off += max_chunk) {
         const int chunk = std::min(max_chunk, n - off);
@@ -476,10 +489,12 @@ bool MuseGlimmer::draft_batch_blocks(const int* seqs, const int32_t* anchors, in
                 reqs[i].pos0 = cur_pos;
             }
         }
+        if (bctx.active) bctx.chunk_off = off;
         // Always pass nd via max_drafts_override so solo guess_block()'s df2_->max_drafts() is untouched.
         if (!df2_->draft_batch(df2_batch_landing_, reqs, chunk,
                                drafts_out ? (drafts_out + off * stride) : nullptr,
                                probs_out ? (probs_out + off * stride) : nullptr, stride, err, nd)) {
+            if (bctx.active) bctx.valid = false;
             throw std::runtime_error("MuseGlimmer DFlash2 draft_batch failed: " + err);
         }
         if (counts_out) {

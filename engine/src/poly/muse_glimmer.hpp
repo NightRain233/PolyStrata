@@ -76,6 +76,7 @@ public:
     bool nvfp4_dense_active() const noexcept { return nvfp4_dense_on_; }
     bool nvfp4_ada_dense_active() const noexcept { return nvfp4_ada_on_; }
     bool nvfp4_sm120_plan_active() const noexcept { return nvfp4_dense_on_ && nvfp4_ctx_.sm120_plan_active(); }
+    bool nvfp4_sm121_prefill_active() const noexcept { return nvfp4_dense_on_ && nv4_sm121_pf_ready_; }
     bool nvfp4_wide_batch_df2_active() const noexcept {
         return nvfp4_dense_on_ && df2_ != nullptr &&
                df2_->weight_quant() == DFlash2Drafter::WeightQuant::kNVFP4;
@@ -100,6 +101,7 @@ public:
     int batch_df2_draft_stride() const noexcept override { return DFlash2Drafter::kMaxBlockDrafts; }
     double default_dcut_min_slope() const noexcept override;
     bool default_solo_leviathan_dcut() const noexcept override;
+    bool step_wkey_uses_max_room(int R) const override;
     bool use_cuda_solo_gpu_embed() const noexcept override { return true; }
     void set_prompt_end_hint(int64_t end_pos) override {
         prompt_end_hint_ = end_pos;
@@ -351,6 +353,7 @@ private:
 
     // Persistent native ModelOpt NVFP4 dense engine (0 duplicate dense_ bytes when active).
     bool nvfp4_dense_on_ = false;
+    bool nv4_sm121_pf_ready_ = false;
     int nvfp4_pass_ = 0;
     muse_nvfp4_dense::Nvfp4LinearCtx nvfp4_ctx_;
     muse_nvfp4_dense::Nvfp4Matrix nvfp4_head_;

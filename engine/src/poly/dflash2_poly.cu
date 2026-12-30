@@ -5,6 +5,7 @@
 // links only public headers (strata/kernels/dp4a.hpp, strata/kernels/native_mmvq.hpp, strata/kernels/gfx_arch.hpp,
 // strata/poly/kernels.hpp) plus hip_compat on HIP builds.
 #include "dflash2_poly.hpp"
+#include "batch_leviathan_ctx.hpp"
 #include "dflash2_poly_nvfp4.cuh"
 #include "draft_head_q4.hpp"
 #include "draft_head_screen.hpp"
@@ -1076,6 +1077,7 @@ __global__ void kv_ring_slots_indirect_kernel(const float* kin, const float* vin
     poly_pdl_trigger();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const int si = (int) row_slot[r];
+    if (si >= DFlash2Drafter::kMaxBatchSlots) return;
     const float gval = gk[d];
     __shared__ float red[4];
     __shared__ float y[kHd];
@@ -1119,6 +1121,7 @@ __global__ void kv_ring_slots_kernel(const float* kin, const float* vin, const f
     poly_pdl_trigger();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const int si = (int) row_slot[r];
+    if (si >= kLegacyBatchSlots) return;
     const float gval = gk[d];
     __shared__ float red[4];
     __shared__ float y[kHd];
@@ -3650,7 +3653,8 @@ template <bool Q4>
 __global__ void __launch_bounds__(256) select_batch_kernel(
     const float* hp_all, const float* unary_all, const int32_t* tok_all, const uint16_t* __restrict__ pred_cb,
     const uint16_t* __restrict__ succ_cb, int rank, int rows, int64_t vocab_size, float out_mult, float softcap,
-    const int32_t* anchor_tok_all, int32_t* out_tok_all, float* out_prob_all, int out_stride) {
+    const int32_t* anchor_tok_all, int32_t* out_tok_all, float* out_prob_all, int out_stride,
+    const int32_t* draw_meta_all = nullptr, int32_t* out_q_ids_all = nullptr, float* out_q_p_all = nullptr) {
     poly_pdl_wait();
     poly_pdl_trigger();
     __shared__ float vp[256];
@@ -3662,6 +3666,9 @@ __global__ void __launch_bounds__(256) select_batch_kernel(
     const int32_t* tok = tok_all + (size_t) item * (size_t) rows * (size_t) kTopK;
     int32_t* out_tok = out_tok_all + (size_t) item * (size_t) out_stride;
     float* out_prob = out_prob_all + (size_t) item * (size_t) out_stride;
+    const int32_t* draw_meta = draw_meta_all ? (draw_meta_all + (size_t) item * 8u) : nullptr;
+    int32_t* out_q_ids = out_q_ids_all ? (out_q_ids_all + (size_t) item * (size_t) rows * (size_t) kTopK) : nullptr;
+    float* out_q_p = out_q_p_all ? (out_q_p_all + (size_t) item * (size_t) rows * (size_t) kTopK) : nullptr;
     if (tid == 0) {
         int a = anchor_tok_all[item];
         if (a < 0 || (int64_t) a >= vocab_size) a = 0;
@@ -3714,7 +3721,46 @@ __global__ void __launch_bounds__(256) select_batch_kernel(
             }
             float z = 0.0f;
             for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : __expf(sc[j] - bv);
-            const int32_t tk = tok[i * kTopK + bj];
+            const float draw_temp = draw_meta ? __int_as_float(draw_meta[0]) : 0.0f;
+            int pick = bj;
+            if (draw_temp > 0.0f) {
+                const uint64_t seed =
+                    (uint64_t) (uint32_t) draw_meta[1] | ((uint64_t) (uint32_t) draw_meta[2] << 32);
+                const uint64_t counter =
+                    (uint64_t) (uint32_t) draw_meta[3] | ((uint64_t) (uint32_t) draw_meta[4] << 32);
+                const float inv_t = 1.0f / draw_temp;
+                float qw[kTopK];
+                float zt = 0.0f;
+                for (int j = 0; j < kTopK; ++j) {
+                    const float e = (sc[j] == -INFINITY) ? 0.0f : ((sc[j] == bv) ? 1.0f : __expf((sc[j] - bv) * inv_t));
+                    qw[j] = e;
+                    zt += e;
+                }
+                if (zt > 0.0f) {
+                    const float inv_zt = 1.0f / zt;
+                    const float u = df2_philox_uniform(seed, counter + (uint64_t) i);
+                    float cum = 0.0f;
+                    int chosen = -1;
+                    int last_pos = bj;
+                    for (int j = 0; j < kTopK; ++j) {
+                        const float pj = qw[j] * inv_zt;
+                        if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+                        if (out_q_p) out_q_p[i * kTopK + j] = pj;
+                        if (pj > 0.0f) {
+                            last_pos = j;
+                            cum += pj;
+                            if (chosen < 0 && u < cum) chosen = j;
+                        }
+                    }
+                    pick = (chosen >= 0) ? chosen : last_pos;
+                } else {
+                    for (int j = 0; j < kTopK; ++j) {
+                        if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+                        if (out_q_p) out_q_p[i * kTopK + j] = (j == bj) ? 1.0f : 0.0f;
+                    }
+                }
+            }
+            const int32_t tk = tok[i * kTopK + pick];
             out_tok[i] = tk;
             out_prob[i] = z > 0.0f ? 1.0f / z : 0.0f;
             prev = (tk >= 0 && (int64_t) tk < vocab_size) ? tk : 0;
@@ -4570,6 +4616,12 @@ struct DFlash2Drafter::Impl {
         int32_t* h_out = nullptr;
         int32_t* out_tok = nullptr;
         float* out_prob = nullptr;
+        // Lazily allocated mapped buffers for batch Leviathan stochastic sampling (0 B when unused).
+        int32_t* h_q_ids = nullptr;
+        int32_t* d_q_ids = nullptr;
+        float* h_q_p = nullptr;
+        float* d_q_p = nullptr;
+        size_t lev_q_elems = 0;
         float* h_anchor_embs = nullptr;   // mapped host [cap_slots][N] for kHostFn
         float* m_anchor_embs = nullptr;   // device alias
         Df2LayerDescPair* d_descs = nullptr;   // device [num_layers] (wide indirect mode only)
@@ -4621,11 +4673,14 @@ struct DFlash2Drafter::Impl {
             int nd = 0;
             int total_ctx = -1;
             bool indirect = false;
+            bool batch_leviathan = false;
             int slots[kMaxS] = {};
             cudaGraphExec_t exec = nullptr;
         };
         std::vector<GraphEntry> graphs;
     };
+
+    int batch_bctx_stride = 0;
 
     Config cfg;
     WeightQuant wquant = WeightQuant::kQ4_0;
@@ -4866,6 +4921,8 @@ struct DFlash2Drafter::Impl {
         fr(bw->d_meta);
         if (bw->h_meta) cudaFreeHost(bw->h_meta);
         if (bw->h_out) cudaFreeHost(bw->h_out);
+        if (bw->h_q_ids) cudaFreeHost(bw->h_q_ids);
+        if (bw->h_q_p) cudaFreeHost(bw->h_q_p);
         if (bw->h_anchor_embs) cudaFreeHost(bw->h_anchor_embs);
         fr(bw->d_descs);
         if (bw->h_descs) cudaFreeHost(bw->h_descs);
@@ -5139,20 +5196,8 @@ struct DFlash2Drafter::Impl {
         bw->head_chunk = nv4_head ? std::min(want_head, 256) : want_head;
         bw->wide_mode = wide_cfg;
 
-        const bool use_legacy_meta = !wide_cfg && !big_cfg && want_cap <= BatchSlotsWork::kLegacyS &&
-                                     want_ctx <= 64 && want_blk <= 64;
-        if (use_legacy_meta) {
-            // Exact legacy layout when Default-OFF on block_size <= 8 (cap_slots == 8, 256 words).
-            bw->off_ctx_pos = 0;
-            bw->off_blk_pos = 64;
-            bw->off_blk_tok = 128;
-            bw->off_anchor_tok = 192;
-            bw->off_anchor_pos = 200;
-            bw->off_epoch = 208;
-            bw->off_draw_meta = 224;
-            bw->off_row_slot = 232;
-            bw->meta_words = 256;
-        } else {
+        // Dynamic metadata layout: off_draw_meta always reserves want_cap * 8 words (per-slot Leviathan draw meta).
+        {
             auto align4 = [](int x) noexcept { return (x + 3) & ~3; };
             int off = 0;
             bw->off_ctx_pos = off;     off = align4(off + bw->max_ctx);
@@ -5161,7 +5206,7 @@ struct DFlash2Drafter::Impl {
             bw->off_anchor_tok = off;  off = align4(off + want_cap);
             bw->off_anchor_pos = off;  off = align4(off + want_cap);
             bw->off_epoch = off;       off = align4(off + want_cap);
-            bw->off_draw_meta = off;   off = align4(off + 8);
+            bw->off_draw_meta = off;   off = align4(off + want_cap * 8);
             bw->off_row_slot = off;    off = align4(off + (bw->max_ctx + 3) / 4);
             bw->meta_words = (off + 31) & ~31;
         }
@@ -5289,6 +5334,49 @@ struct DFlash2Drafter::Impl {
         bw->h_descs = static_cast<Df2LayerDescPair*>(hdesc);
         bw->vram_bytes = alloc_vram;
         batch_work = bw;
+        return true;
+    }
+
+    bool ensure_batch_leviathan(BatchSlotsWork* bw, size_t min_elems, std::string& err) {
+        if (!bw) {
+            err = "dflash2_poly: batch_leviathan requires batch_work";
+            return false;
+        }
+        const size_t want = std::max<size_t>((size_t) bw->max_head * (size_t) kTopK, min_elems);
+        if (bw->h_q_ids && bw->h_q_p && bw->lev_q_elems >= want) return true;
+        const OnDevice on_dev(device);
+        if (bw->h_q_ids || bw->h_q_p) {
+            if (cs) (void) cudaStreamSynchronize(cs);
+            for (auto& ge : bw->graphs) {
+                if (ge.exec) cudaGraphExecDestroy(ge.exec);
+            }
+            bw->graphs.clear();
+            if (bw->h_q_ids) {
+                cudaFreeHost(bw->h_q_ids);
+                bw->h_q_ids = nullptr;
+                bw->d_q_ids = nullptr;
+            }
+            if (bw->h_q_p) {
+                cudaFreeHost(bw->h_q_p);
+                bw->h_q_p = nullptr;
+                bw->d_q_p = nullptr;
+            }
+            bw->lev_q_elems = 0;
+        }
+        void *hq = nullptr, *dq = nullptr, *hp = nullptr, *dp = nullptr;
+        if (!alloc_mapped(want * sizeof(int32_t), &hq, &dq) ||
+            !alloc_mapped(want * sizeof(float), &hp, &dp)) {
+            (void) cudaGetLastError();
+            if (hq) cudaFreeHost(hq);
+            if (hp) cudaFreeHost(hp);
+            err = "dflash2_poly: batch_leviathan buffer allocation failed";
+            return false;
+        }
+        bw->h_q_ids = static_cast<int32_t*>(hq);
+        bw->d_q_ids = static_cast<int32_t*>(dq);
+        bw->h_q_p = static_cast<float*>(hp);
+        bw->d_q_p = static_cast<float*>(dp);
+        bw->lev_q_elems = want;
         return true;
     }
 
@@ -9294,6 +9382,12 @@ bool DFlash2Drafter::draft_batch(const float* batch_taps_dev, const BatchSlotReq
         items[i].out_probs = probs_out ? tmp_prob[i] : nullptr;
         items[i].taps_in_batch = false;
     }
+    struct BctxStrideGuard {
+        int& dst;
+        int prev;
+        BctxStrideGuard(int& d, int v) noexcept : dst(d), prev(d) { dst = v; }
+        ~BctxStrideGuard() noexcept { dst = prev; }
+    } bctx_stride_guard(impl_->batch_bctx_stride, stride_drafts);
     if (!draft_slots(items, n_reqs, max_drafts_override, err)) return false;
     const int B = impl_->cfg.block_size;
     const int nd = std::clamp(max_drafts_override > 0 ? std::min(B - 1, max_drafts_override) : impl_->ndraft, 1,
@@ -9386,17 +9480,40 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
             }
         }
     }
-    if (!impl_->ensure_batch_work(err, n_items, n_items * B_eff, n_items * nd, std::max(n_items * B, req_ctx),
-                                  preserve_taps)) {
+    const bool is_nv4 = (impl_->wquant == WeightQuant::kNVFP4 && df2_nvfp4_detail::nv4_has_ctx(impl_->nv4));
+    const bool is_nv4_sm120 = is_nv4 && df2_nvfp4_detail::nv4_sm120_plan_active(impl_->nv4);
+    const int req_ctx_pad = (is_nv4_sm120 && req_ctx > 0) ? ((req_ctx + 15) & ~15) : req_ctx;
+    if (!impl_->ensure_batch_work(err, n_items, n_items * B_eff, n_items * nd,
+                                  std::max(n_items * B, req_ctx_pad), preserve_taps)) {
         return false;
     }
     for (int i = 0; i < n_items; ++i) {
         if (!impl_->ensure_slot_ring(items[i].slot, err)) return false;
     }
 
+    const int bctx_stride_d = (impl_->batch_bctx_stride > 0) ? impl_->batch_bctx_stride : nd;
+    auto& bctx = batch_dflash2_draw_context();
+    const bool use_batch_lev = bctx.active && bctx.n_reqs > 0 && bctx.chunk_off >= 0 &&
+                               (bctx.chunk_off + n_items) <= bctx.n_reqs &&
+                               (bctx.chunk_off + n_items) <= BatchDFlash2DrawContext::kMaxReqs &&
+                               bctx_stride_d > 0 &&
+                               bctx_stride_d <= BatchDFlash2DrawContext::kMaxDrafts;
+    bool lev_committed = false;
+    struct LevFailGuard {
+        BatchDFlash2DrawContext& ctx;
+        bool active;
+        bool& committed;
+        ~LevFailGuard() noexcept {
+            if (active && !committed) ctx.valid = false;
+        }
+    } lev_fail_guard{bctx, use_batch_lev, lev_committed};
+
     const OnDevice on_dev(impl_->device);
     const Clock::time_point t0 = Clock::now();
     auto* bw = impl_->batch_work;
+    if (use_batch_lev && !impl_->ensure_batch_leviathan(bw, (size_t) n_items * (size_t) nd * kTopK, err)) {
+        return false;
+    }
     const bool use_indirect_wide = bw->wide_mode && impl_->attn_tc && bw->d_descs != nullptr && bw->h_descs != nullptr;
     const int N = impl_->cfg.hidden_size;
     const int I = impl_->cfg.intermediate_size;
@@ -9406,7 +9523,6 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
     const int dyn_stride = 2 * impl_->cfg.conv_kernel_size * (N / G);
     const int dyn_half = impl_->cfg.conv_kernel_size * (N / G);
     const size_t tap_n = impl_->cfg.tap_layers.size() * (size_t) N;
-    const bool is_nv4 = (impl_->wquant == WeightQuant::kNVFP4 && df2_nvfp4_detail::nv4_has_ctx(impl_->nv4));
     const bool bf16 = (impl_->wquant == WeightQuant::kBF16 || is_nv4);
 
     // 1. Gather context rows across all slots (flushing any wide > B commits directly first).
@@ -9445,11 +9561,50 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
             total_ctx += ctx_n[i];
         }
     }
+    // Bucket wide indirect context execution to multiples of 16 strictly on native NVFP4 sm120_plan
+    // (1..64 -> {16,32,48,64}, matching NVFP4 pad16 without inflating non-NVFP4 or 48-SM GB10 GEMMs).
+    // Zero padding taps outside graph so dynamic amax is 0-ULP invariant.
+    const int ctx_exec = (use_indirect_wide && is_nv4_sm120 && total_ctx > 0 && ((total_ctx + 15) & ~15) <= bw->max_ctx)
+                             ? ((total_ctx + 15) & ~15)
+                             : total_ctx;
+    if (ctx_exec > total_ctx) {
+        if (cudaMemsetAsync(bw->taps + (size_t) total_ctx * tap_n, 0,
+                            (size_t) (ctx_exec - total_ctx) * tap_n * sizeof(float), impl_->cs) != cudaSuccess) {
+            err = std::string("dflash2_poly: draft_slots taps pad zero: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
 
     // 2. Populate mapped metadata buffer for both context and block passes (and pinned layer descriptors in wide mode).
     int32_t* hm = bw->h_meta;
     uint8_t* hm_row_slot = reinterpret_cast<uint8_t*>(hm + bw->off_row_slot);
-    std::memset(hm + bw->off_draw_meta, 0, 8 * sizeof(int32_t));
+    if (use_batch_lev) {
+        for (int i = 0; i < n_items; ++i) {
+            const int src_req = bctx.chunk_off + i;
+            const float raw_dt = bctx.draw_temp[src_req];
+            const float dt = (std::isfinite(raw_dt) && raw_dt > 0.0f) ? raw_dt : 0.0f;
+            int32_t* dm = hm + bw->off_draw_meta + i * 8;
+            if (dt > 0.0f) {
+                int32_t dt_bits = 0;
+                std::memcpy(&dt_bits, &dt, sizeof(dt_bits));
+                const uint64_t seed = bctx.seed[src_req];
+                const uint64_t ctr = bctx.counter[src_req];
+                dm[0] = dt_bits;
+                dm[1] = static_cast<int32_t>(static_cast<uint32_t>(seed & 0xffffffffull));
+                dm[2] = static_cast<int32_t>(static_cast<uint32_t>(seed >> 32));
+                dm[3] = static_cast<int32_t>(static_cast<uint32_t>(ctr & 0xffffffffull));
+                dm[4] = static_cast<int32_t>(static_cast<uint32_t>(ctr >> 32));
+                dm[5] = 0;
+                dm[6] = 0;
+                dm[7] = 0;
+            } else {
+                std::memset(dm, 0, 8u * sizeof(int32_t));
+            }
+        }
+    } else {
+        std::memset(hm + bw->off_draw_meta, 0, (size_t) n_items * 8u * sizeof(int32_t));
+    }
     for (int i = 0; i < n_items; ++i) {
         const auto& sr = impl_->ring_of(items[i].slot);
         for (int r = 0; r < ctx_n[i]; ++r) {
@@ -9471,6 +9626,10 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
         if (impl_->embed_kind == Impl::EmbedKind::kHostFn) {
             impl_->host_embed_fn(items[i].anchor, bw->h_anchor_embs + (size_t) i * (size_t) N);
         }
+    }
+    for (int r = total_ctx; r < ctx_exec; ++r) {
+        hm[bw->off_ctx_pos + r] = 0;
+        hm_row_slot[r] = 0xFFu;
     }
     if (use_indirect_wide) {
         for (int l = 0; l < impl_->cfg.num_layers; ++l) {
@@ -9494,7 +9653,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
     }
 
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) &&
-        !impl_->prewarm_nv4_for_batch(n_items * B_eff, n_items * nd, total_ctx, err)) {
+        !impl_->prewarm_nv4_for_batch(n_items * B_eff, n_items * nd, ctx_exec, err)) {
         return false;
     }
 
@@ -9504,20 +9663,20 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
             if (emit_meta_copy) {
                 copy_i32_kernel<<<1, 256, 0, st>>>(bw->d_meta, bw->m_meta, bw->meta_words);
             }
-            poly_launch_pdl(rope_table_inv_kernel, dim3((unsigned) total_ctx), dim3(64), 0, st,
-                            bw->d_meta + bw->off_ctx_pos, total_ctx, impl_->rope_inv, bw->rt_ctx);
+            poly_launch_pdl(rope_table_inv_kernel, dim3((unsigned) ctx_exec), dim3(64), 0, st,
+                            bw->d_meta + bw->off_ctx_pos, ctx_exec, impl_->rope_inv, bw->rt_ctx);
             if (!bf16) {
-                poly_launch_pdl(quant_rows_kernel, dim3((unsigned) ((tap_n / 32 + 7) / 8), (unsigned) total_ctx),
+                poly_launch_pdl(quant_rows_kernel, dim3((unsigned) ((tap_n / 32 + 7) / 8), (unsigned) ctx_exec),
                                 dim3(256), 0, st, bw->taps, (int) tap_n, reinterpret_cast<int8_t*>(bw->xqc), bw->xdc);
             }
             if (is_nv4) {
-                df2_nvfp4_detail::nv4_matmul_fc(impl_->nv4, bw->taps, bw->fcy, total_ctx, st, 0);
+                df2_nvfp4_detail::nv4_matmul_fc(impl_->nv4, bw->taps, bw->fcy, ctx_exec, st, 0);
             } else {
                 const Impl::MatSlot* fcm[1] = {&impl_->fc_w};
                 float* fco[1] = {bw->fcy};
-                impl_->launch_gemm(fcm, fco, 1, bw->taps, bw->xqc, bw->xdc, total_ctx, st);
+                impl_->launch_gemm(fcm, fco, 1, bw->taps, bw->xqc, bw->xdc, ctx_exec, st);
             }
-            poly_launch_pdl(rms_quant_kernel, dim3((unsigned) total_ctx), dim3(256), 0, st, bw->fcy, impl_->hidden_norm,
+            poly_launch_pdl(rms_quant_kernel, dim3((unsigned) ctx_exec), dim3(256), 0, st, bw->fcy, impl_->hidden_norm,
                             bf16 ? bw->hctx : (float*) nullptr, N, impl_->cfg.rms_norm_eps,
                             bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(bw->xqc),
                             bf16 ? (float*) nullptr : bw->xdc);
@@ -9526,23 +9685,23 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 const auto& L = impl_->layers[(size_t) l];
                 if (is_nv4) {
                     df2_nvfp4_detail::nv4_matmul_kv(impl_->nv4, l, bw->hctx, bw->nv4_kv_tmp, bw->kc, bw->vc,
-                                                    total_ctx, KV, st, 0);
+                                                    ctx_exec, KV, st, 0);
                 } else {
                     const Impl::MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
                     float* os[2] = {bw->kc, bw->vc};
-                    impl_->launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st);
+                    impl_->launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, ctx_exec, st);
                 }
                 if (use_indirect_wide) {
                     const Df2KvSlotsDescDev* kv_desc_dev = &bw->d_descs[l].kv;
                     if (impl_->kv_bf16) {
                         poly_launch_pdl(kv_ring_slots_indirect_kernel<true>,
-                                        dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
+                                        dim3((unsigned) ctx_exec, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
                                         st, bw->kc, bw->vc, L.k_norm, bw->d_meta + bw->off_ctx_pos, bw->rt_ctx,
                                         kv_desc_dev, d_row_slot, kRing, impl_->cfg.num_kv_heads,
                                         impl_->cfg.rms_norm_eps, bw->d_meta + bw->off_epoch);
                     } else {
                         poly_launch_pdl(kv_ring_slots_indirect_kernel<false>,
-                                        dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
+                                        dim3((unsigned) ctx_exec, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
                                         st, bw->kc, bw->vc, L.k_norm, bw->d_meta + bw->off_ctx_pos, bw->rt_ctx,
                                         kv_desc_dev, d_row_slot, kRing, impl_->cfg.num_kv_heads,
                                         impl_->cfg.rms_norm_eps, bw->d_meta + bw->off_epoch);
@@ -9559,13 +9718,13 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                     }
                     if (impl_->kv_bf16) {
                         poly_launch_pdl(kv_ring_slots_kernel<true>,
-                                        dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
+                                        dim3((unsigned) ctx_exec, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
                                         st, bw->kc, bw->vc, L.k_norm, bw->d_meta + bw->off_ctx_pos, bw->rt_ctx,
                                         kv_desc, d_row_slot, kRing, impl_->cfg.num_kv_heads, impl_->cfg.rms_norm_eps,
                                         bw->d_meta + bw->off_epoch);
                     } else {
                         poly_launch_pdl(kv_ring_slots_kernel<false>,
-                                        dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
+                                        dim3((unsigned) ctx_exec, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
                                         st, bw->kc, bw->vc, L.k_norm, bw->d_meta + bw->off_ctx_pos, bw->rt_ctx,
                                         kv_desc, d_row_slot, kRing, impl_->cfg.num_kv_heads, impl_->cfg.rms_norm_eps,
                                         bw->d_meta + bw->off_epoch);
@@ -9905,18 +10064,21 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 float* y[1] = {bw->hsel};
                 impl_->launch_gemm(m, y, 1, bw->fn_draft, bw->xqp, bw->xdp, M_head, st);
             }
+            const int32_t* d_draw_meta = use_batch_lev ? (bw->d_meta + bw->off_draw_meta) : nullptr;
+            int32_t* d_q_ids = use_batch_lev ? bw->d_q_ids : nullptr;
+            float* d_q_p = use_batch_lev ? bw->d_q_p : nullptr;
             if (impl_->cb_q4) {
                 poly_launch_pdl(select_batch_kernel<true>, dim3((unsigned) n_items), dim3(256), 0, st, bw->hsel,
                                 bw->topval, bw->toptok, impl_->pred_cb, impl_->succ_cb, impl_->cfg.selector_rank, nd,
                                 impl_->cfg.vocab_size, impl_->cfg.output_multiplier, impl_->cfg.logit_softcap,
                                 bw->d_meta + bw->off_anchor_tok, bw->out_tok, bw->out_prob,
-                                Impl::BatchSlotsWork::kOutStride);
+                                Impl::BatchSlotsWork::kOutStride, d_draw_meta, d_q_ids, d_q_p);
             } else {
                 poly_launch_pdl(select_batch_kernel<false>, dim3((unsigned) n_items), dim3(256), 0, st, bw->hsel,
                                 bw->topval, bw->toptok, impl_->pred_cb, impl_->succ_cb, impl_->cfg.selector_rank, nd,
                                 impl_->cfg.vocab_size, impl_->cfg.output_multiplier, impl_->cfg.logit_softcap,
                                 bw->d_meta + bw->off_anchor_tok, bw->out_tok, bw->out_prob,
-                                Impl::BatchSlotsWork::kOutStride);
+                                Impl::BatchSlotsWork::kOutStride, d_draw_meta, d_q_ids, d_q_p);
             }
             check_kernel("draft_slots_block");
         } catch (const std::exception& e) {
@@ -9929,7 +10091,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
     if (use_indirect_wide) {
         auto record_fused = [&](cudaStream_t st) -> bool {
             copy_i32_kernel<<<1, 256, 0, st>>>(bw->d_meta, bw->m_meta, bw->meta_words);
-            if (total_ctx > 0 && !record_batch_ctx(st, /*emit_meta_copy=*/false)) return false;
+            if (ctx_exec > 0 && !record_batch_ctx(st, /*emit_meta_copy=*/false)) return false;
             return record_batch_block(st, /*emit_meta_copy=*/false);
         };
         const size_t desc_bytes = (size_t) impl_->cfg.num_layers * sizeof(Df2LayerDescPair);
@@ -9937,7 +10099,8 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
             cudaGraphExec_t exec = nullptr;
             for (size_t idx = 0; idx < bw->graphs.size(); ++idx) {
                 const auto& ge = bw->graphs[idx];
-                if (ge.indirect && ge.n_slots == n_items && ge.nd == nd && ge.total_ctx == total_ctx) {
+                if (ge.indirect && ge.n_slots == n_items && ge.nd == nd && ge.total_ctx == ctx_exec &&
+                    ge.batch_leviathan == use_batch_lev) {
                     exec = ge.exec;
                     if (idx + 1 < bw->graphs.size()) {
                         std::rotate(bw->graphs.begin() + (ptrdiff_t) idx, bw->graphs.begin() + (ptrdiff_t) idx + 1,
@@ -9981,8 +10144,9 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 Impl::BatchSlotsWork::GraphEntry ge{};
                 ge.n_slots = n_items;
                 ge.nd = nd;
-                ge.total_ctx = total_ctx;
+                ge.total_ctx = ctx_exec;
                 ge.indirect = true;
+                ge.batch_leviathan = use_batch_lev;
                 ge.exec = exec;
                 bw->graphs.push_back(ge);
                 ++batch_slot_graph_captures;
@@ -10012,12 +10176,13 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
             }
         }
     } else {
-        if (total_ctx > 0 && !record_batch_ctx(impl_->cs, /*emit_meta_copy=*/true)) return false;
+        if (ctx_exec > 0 && !record_batch_ctx(impl_->cs, /*emit_meta_copy=*/true)) return false;
 
         if (impl_->graphs_on) {
             cudaGraphExec_t exec = nullptr;
             for (const auto& ge : bw->graphs) {
-                if (!ge.indirect && ge.n_slots == n_items && ge.nd == nd) {
+                if (!ge.indirect && ge.n_slots == n_items && ge.nd == nd &&
+                    ge.batch_leviathan == use_batch_lev) {
                     bool same = true;
                     for (int i = 0; i < n_items; ++i) {
                         if (ge.slots[i] != items[i].slot) {
@@ -10033,7 +10198,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 }
             }
             if (exec == nullptr) {
-                if (total_ctx > 0 && cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+                if (ctx_exec > 0 && cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
                     err = std::string("dflash2_poly: draft_slots pre-capture sync: ") +
                           cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -10072,6 +10237,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 ge.nd = nd;
                 ge.total_ctx = -1;
                 ge.indirect = false;
+                ge.batch_leviathan = use_batch_lev;
                 for (int i = 0; i < n_items; ++i) ge.slots[i] = items[i].slot;
                 ge.exec = exec;
                 bw->graphs.push_back(ge);
@@ -10102,6 +10268,36 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 items[i].out_probs[j] = made ? hp[i * Impl::BatchSlotsWork::kOutStride + j] : 0.0f;
             }
         }
+    }
+    if (use_batch_lev) {
+        const size_t src_req_stride = size_t(nd) * size_t(kTopK);
+        const size_t dst_req_stride = size_t(bctx_stride_d) * size_t(kTopK);
+        const int n_copy = std::min(nd, bctx_stride_d);
+        const size_t copy_elems = size_t(n_copy) * size_t(kTopK);
+        for (int i = 0; i < n_items; ++i) {
+            const int dst_req = bctx.chunk_off + i;
+            if (std::isfinite(bctx.draw_temp[dst_req]) && bctx.draw_temp[dst_req] > 0.0f) {
+                const int32_t* sq_ids = bw->h_q_ids + size_t(i) * src_req_stride;
+                const float* sq_p = bw->h_q_p + size_t(i) * src_req_stride;
+                int32_t* dq_ids = bctx.q_ids + size_t(dst_req) * dst_req_stride;
+                float* dq_p = bctx.q_p + size_t(dst_req) * dst_req_stride;
+                std::memcpy(dq_ids, sq_ids, copy_elems * sizeof(int32_t));
+                std::memcpy(dq_p, sq_p, copy_elems * sizeof(float));
+                if (n_copy < bctx_stride_d) {
+                    const size_t tail = size_t(bctx_stride_d - n_copy) * size_t(kTopK);
+                    std::memset(dq_ids + copy_elems, 0, tail * sizeof(int32_t));
+                    std::memset(dq_p + copy_elems, 0, tail * sizeof(float));
+                }
+            }
+        }
+        bctx.stride_d = bctx_stride_d;
+        bctx.top_k = kTopK;
+        bctx.valid = true;
+        if (bctx.capture_unary) {
+            bctx.unary_valid = false;
+            bctx.unary_failed = true;
+        }
+        lev_committed = true;
     }
     ms_batch_slots += ms_since(t0);
     ++batch_slot_rounds;

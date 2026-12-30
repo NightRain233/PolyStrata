@@ -7,6 +7,10 @@
 //      Loads a real DFlash2 directory (e.g. RadixArk/Qwen4-35B-A3B-Dflash2), checks parity against a PyTorch/NumPy case
 //      file if provided, and benchmarks graph-captured draft latency (ms/round).
 #include "dflash2_poly.hpp"
+#include "batch_leviathan_ctx.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "batch_df2_policy.hpp"
+#endif
 #include "draft_head_q4.hpp"
 #include "runtime.hpp"
 #include "gguf_types.hpp"
@@ -2020,6 +2024,585 @@ bool run_synthetic_suite() {
                              "[PASS] batch_slots(causal=%d, S=4, nd=3): 12/12 exact token match vs serial "
                              "(max_pdiff=%.6f), graph replay + copy_slot_ring OK\n",
                              is_causal ? 1 : 0, max_pdiff);
+            }
+
+            // P1-C1: Mixed-batch Leviathan stochastic sampling + BatchDFlash2DrawContext + Captured Graph live RNG
+            // replay, plus P1-C4 total_ctx 16-bucket padding & 0xFF sentinel isolation.
+            if (is_causal) {
+                struct WideGuard {
+                    ~WideGuard() noexcept { strata::poly::cuda_batch_df2_wide_override(-1); }
+                } wide_guard;
+
+                for (int mode = 0; mode < 2; ++mode) {
+                    const bool wide_mode = (mode == 0);
+                    strata::poly::cuda_batch_df2_wide_override(wide_mode ? 16 : 0);
+
+                    DFlash2Drafter df_lev;
+                    std::string lerr;
+                    DFlash2Drafter::LoadOptions lopt;
+                    lopt.quant = DFlash2Drafter::WeightQuant::kBF16;
+                    lopt.target_n_layer = 4;
+                    lopt.target_n_embd = N;
+                    lopt.target_n_vocab = ref.V;
+                    if (!df_lev.load(tmpdir.string(), 0, lerr, lopt) ||
+                        !df_lev.bind_device_embed(d_emb, 0u, ref.V, lerr) ||
+                        !df_lev.bind_head(d_head, 0u, ref.V, {}, lerr) ||
+                        !df_lev.ensure_slot_rings(4, lerr)) {
+                        std::fprintf(stderr, "FAIL batch_lev(%s) setup: %s\n", wide_mode ? "wide" : "legacy",
+                                     lerr.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    const int pre_lens[4] = {10, 12, 14, 16};
+                    const int32_t anchors[4] = {5, 19, 37, 51};
+                    float* d_stmp = nullptr;
+                    cudaMalloc(&d_stmp, 24u * (size_t) TAP_N * sizeof(float));
+                    for (int s = 0; s < 4; ++s) {
+                        std::vector<float> sp((size_t) pre_lens[s] * TAP_N);
+                        for (float& x : sp) x = rng.uniform(-0.35f, 0.35f);
+                        cudaMemcpy(d_stmp, sp.data(), sp.size() * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaDeviceSynchronize();
+                        if (!df_lev.context_slot(s, d_stmp, pre_lens[s], 0, lerr)) {
+                            std::fprintf(stderr, "FAIL batch_lev context_slot %d: %s\n", s, lerr.c_str());
+                            cudaFree(d_stmp);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                    }
+                    cudaFree(d_stmp);
+
+                    constexpr int kStride = 7;
+                    constexpr int kNd = 5;
+                    DFlash2Drafter::BatchSlotReq reqs[4]{};
+                    for (int s = 0; s < 4; ++s) {
+                        reqs[s].slot = s;
+                        reqs[s].n_new = 0;
+                        reqs[s].row_off = 0;
+                        reqs[s].pos0 = pre_lens[s];
+                        reqs[s].anchor = anchors[s];
+                    }
+
+                    // 1. Greedy baseline with bctx.active == false
+                    strata::poly::BatchDFlash2DrawGuard bguard;
+                    auto& bctx = strata::poly::batch_dflash2_draw_context();
+                    bctx.clear();
+                    std::vector<int32_t> gr_tok(4 * kStride, -1);
+                    std::vector<float> gr_prob(4 * kStride, -1.0f);
+                    if (!df_lev.draft_batch(nullptr, reqs, 4, gr_tok.data(), gr_prob.data(), kStride, lerr, kNd)) {
+                        std::fprintf(stderr, "FAIL batch_lev(%s) greedy: %s\n", wide_mode ? "wide" : "legacy",
+                                     lerr.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    if (bctx.valid) {
+                        std::fprintf(stderr, "FAIL batch_lev(%s): bctx.valid set when active==false\n",
+                                     wide_mode ? "wide" : "legacy");
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    const int64_t cap_greedy = df_lev.batch_slot_graph_captures;
+
+                    // 2. Mixed batch: slots 0 & 2 stochastic (T=1.5, T=2.0), slots 1 & 3 greedy (T=0)
+                    auto setup_bctx = [&](uint64_t ctr0, uint64_t ctr2) {
+                        bctx.clear();
+                        bctx.active = true;
+                        bctx.n_reqs = 4;
+                        bctx.chunk_off = 0;
+                        bctx.draw_temp[0] = 1.5f;
+                        bctx.seed[0] = 0x1122334455667788ull;
+                        bctx.counter[0] = ctr0;
+                        bctx.draw_temp[1] = 0.0f;
+                        bctx.draw_temp[2] = 2.0f;
+                        bctx.seed[2] = 0x8877665544332211ull;
+                        bctx.counter[2] = ctr2;
+                        bctx.draw_temp[3] = 0.0f;
+                    };
+
+                    std::vector<int32_t> st_tok1(4 * kStride, -1), st_tok2(4 * kStride, -1);
+                    std::vector<float> st_prob1(4 * kStride, 0.0f), st_prob2(4 * kStride, 0.0f);
+                    setup_bctx(10u, 20u);
+                    if (!df_lev.draft_batch(nullptr, reqs, 4, st_tok1.data(), st_prob1.data(), kStride, lerr, kNd)) {
+                        std::fprintf(stderr, "FAIL batch_lev(%s) stoch r1: %s\n", wide_mode ? "wide" : "legacy",
+                                     lerr.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    const int64_t cap_stoch = df_lev.batch_slot_graph_captures;
+                    const int64_t hit_stoch0 = df_lev.batch_slot_graph_hits;
+                    if (cap_stoch != cap_greedy + 1 || !bctx.valid || bctx.stride_d != kStride ||
+                        bctx.top_k != DFlash2Drafter::kTopK) {
+                        std::fprintf(stderr,
+                                     "FAIL batch_lev(%s) r1 meta: cap=%lld(want %lld) valid=%d stride=%d topk=%d\n",
+                                     wide_mode ? "wide" : "legacy", (long long) cap_stoch, (long long) (cap_greedy + 1),
+                                     (int) bctx.valid, bctx.stride_d, bctx.top_k);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    // Verify greedy slots 1 & 3 match greedy baseline bit-for-bit, and stochastic slots 0 & 2 have
+                    // valid normalized q_p, sampled token in q_ids, and zeroed [kNd..kStride) tail.
+                    std::vector<int32_t> r1_qids(4 * kStride * DFlash2Drafter::kTopK);
+                    std::vector<float> r1_qp(4 * kStride * DFlash2Drafter::kTopK);
+                    std::memcpy(r1_qids.data(), bctx.q_ids, r1_qids.size() * sizeof(int32_t));
+                    std::memcpy(r1_qp.data(), bctx.q_p, r1_qp.size() * sizeof(float));
+                    for (int s : {1, 3}) {
+                        for (int d = 0; d < kNd; ++d) {
+                            if (st_tok1[(size_t) s * kStride + d] != gr_tok[(size_t) s * kStride + d] ||
+                                st_prob1[(size_t) s * kStride + d] != gr_prob[(size_t) s * kStride + d]) {
+                                std::fprintf(stderr, "FAIL batch_lev(%s) greedy slot %d d=%d diverged\n",
+                                             wide_mode ? "wide" : "legacy", s, d);
+                                cudaFree(d_emb);
+                                cudaFree(d_head);
+                                cudaFree(d_taps);
+                                return false;
+                            }
+                        }
+                    }
+                    for (int s : {0, 2}) {
+                        for (int d = 0; d < kNd; ++d) {
+                            const size_t base = ((size_t) s * kStride + (size_t) d) * DFlash2Drafter::kTopK;
+                            float sum_p = 0.0f;
+                            bool found = false;
+                            const int32_t picked = st_tok1[(size_t) s * kStride + d];
+                            for (int k = 0; k < DFlash2Drafter::kTopK; ++k) {
+                                const float pj = bctx.q_p[base + k];
+                                if (!std::isfinite(pj) || pj < 0.0f) {
+                                    std::fprintf(stderr, "FAIL batch_lev(%s) negative/nan q_p slot=%d d=%d k=%d\n",
+                                                 wide_mode ? "wide" : "legacy", s, d, k);
+                                    cudaFree(d_emb);
+                                    cudaFree(d_head);
+                                    cudaFree(d_taps);
+                                    return false;
+                                }
+                                sum_p += pj;
+                                if (bctx.q_ids[base + k] == picked && pj > 0.0f) found = true;
+                            }
+                            if (std::fabs(sum_p - 1.0f) > 1e-4f || !found) {
+                                std::fprintf(stderr,
+                                             "FAIL batch_lev(%s) slot=%d d=%d sum_p=%.6f found=%d picked=%d\n",
+                                             wide_mode ? "wide" : "legacy", s, d, sum_p, (int) found, picked);
+                                cudaFree(d_emb);
+                                cudaFree(d_head);
+                                cudaFree(d_taps);
+                                return false;
+                            }
+                        }
+                        for (int d = kNd; d < kStride; ++d) {
+                            const size_t base = ((size_t) s * kStride + (size_t) d) * DFlash2Drafter::kTopK;
+                            for (int k = 0; k < DFlash2Drafter::kTopK; ++k) {
+                                if (bctx.q_ids[base + k] != 0 || bctx.q_p[base + k] != 0.0f) {
+                                    std::fprintf(stderr, "FAIL batch_lev(%s) tail not zeroed slot=%d d=%d\n",
+                                                 wide_mode ? "wide" : "legacy", s, d);
+                                    cudaFree(d_emb);
+                                    cudaFree(d_head);
+                                    cudaFree(d_taps);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Graph replay with IDENTICAL seed/counter -> must replay cached graph & be bit-identical
+                    setup_bctx(10u, 20u);
+                    if (!df_lev.draft_batch(nullptr, reqs, 4, st_tok2.data(), st_prob2.data(), kStride, lerr, kNd) ||
+                        df_lev.batch_slot_graph_captures != cap_stoch ||
+                        df_lev.batch_slot_graph_hits != hit_stoch0 + 1) {
+                        std::fprintf(stderr, "FAIL batch_lev(%s) deterministic graph replay: %s\n",
+                                     wide_mode ? "wide" : "legacy", lerr.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    if (st_tok2 != st_tok1 ||
+                        std::memcmp(bctx.q_ids, r1_qids.data(), r1_qids.size() * sizeof(int32_t)) != 0 ||
+                        std::memcmp(bctx.q_p, r1_qp.data(), r1_qp.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "FAIL batch_lev(%s) same seed/counter not bit-identical\n",
+                                     wide_mode ? "wide" : "legacy");
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+
+                    // 4. Graph replay across 8 distinct counters -> MUST replay same graph and produce fresh draws
+                    bool diff_slot0 = false, diff_slot2 = false;
+                    for (int rep = 1; rep <= 8; ++rep) {
+                        setup_bctx(10u + (uint64_t) rep * 137u, 20u + (uint64_t) rep * 251u);
+                        std::vector<int32_t> rt(4 * kStride, -1);
+                        std::vector<float> rp(4 * kStride, 0.0f);
+                        if (!df_lev.draft_batch(nullptr, reqs, 4, rt.data(), rp.data(), kStride, lerr, kNd) ||
+                            df_lev.batch_slot_graph_captures != cap_stoch ||
+                            df_lev.batch_slot_graph_hits != hit_stoch0 + 1 + rep) {
+                            std::fprintf(stderr, "FAIL batch_lev(%s) live-RNG replay %d: %s\n",
+                                         wide_mode ? "wide" : "legacy", rep, lerr.c_str());
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        for (int d = 0; d < kNd; ++d) {
+                            if (rt[0 * kStride + d] != st_tok1[0 * kStride + d]) diff_slot0 = true;
+                            if (rt[2 * kStride + d] != st_tok1[2 * kStride + d]) diff_slot2 = true;
+                            if (rt[1 * kStride + d] != gr_tok[1 * kStride + d] ||
+                                rt[3 * kStride + d] != gr_tok[3 * kStride + d]) {
+                                std::fprintf(stderr, "FAIL batch_lev(%s) greedy slot drifted on rep %d\n",
+                                             wide_mode ? "wide" : "legacy", rep);
+                                cudaFree(d_emb);
+                                cudaFree(d_head);
+                                cudaFree(d_taps);
+                                return false;
+                            }
+                        }
+                    }
+                    if (!diff_slot0 || !diff_slot2) {
+                        std::fprintf(stderr,
+                                     "FAIL batch_lev(%s): captured graph replayed stale RNG (diff0=%d diff2=%d)\n",
+                                     wide_mode ? "wide" : "legacy", (int) diff_slot0, (int) diff_slot2);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+
+                    // 4.5. Solo vs Batch stochastic parity (slot 0: identical anchor/taps/temp/seed/counter ->
+                    // same sampled tokens, same top-16 q_ids, matching q_p).
+                    {
+                        DFlash2Drafter df_solo;
+                        std::string serr;
+                        if (!df_solo.load(tmpdir.string(), 0, serr, lopt) ||
+                            !df_solo.bind_device_embed(d_emb, 0u, ref.V, serr) ||
+                            !df_solo.bind_head(d_head, 0u, ref.V, {}, serr)) {
+                            std::fprintf(stderr, "FAIL batch_lev(%s) solo setup: %s\n",
+                                         wide_mode ? "wide" : "legacy", serr.c_str());
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        // Copy exact slot 0 KV ring from df_lev -> df_solo so both see identical history.
+                        std::vector<uint8_t> ring0(df_lev.slot_ring_bytes());
+                        int32_t ep0 = 0;
+                        if (!df_lev.save_slot_ring_host(0, ring0.data(), ep0, serr) ||
+                            !df_solo.load_slot_ring_host(0, ring0.data(), ep0, serr)) {
+                            std::fprintf(stderr, "FAIL batch_lev(%s) solo ring copy: %s\n",
+                                         wide_mode ? "wide" : "legacy", serr.c_str());
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        df_solo.set_max_drafts(kNd);
+                        auto& sctx = strata::poly::dflash2_draw_context();
+                        struct SoloDrawGuard {
+                            strata::poly::DFlash2DrawContext& c;
+                            ~SoloDrawGuard() noexcept { c.clear(); }
+                        } sguard{sctx};
+                        sctx.clear();
+                        sctx.temperature = 1.5f;
+                        sctx.seed = 0x1122334455667788ull;
+                        sctx.counter = 10u;
+                        std::vector<int32_t> solo_tok(DFlash2Drafter::kMaxBlockDrafts, -1);
+                        std::vector<float> solo_prob(DFlash2Drafter::kMaxBlockDrafts, 0.0f);
+                        if (!df_solo.draft(nullptr, 0, pre_lens[0], anchors[0], solo_tok.data(), solo_prob.data(), serr) ||
+                            !sctx.valid || sctx.n_drafts != kNd) {
+                            std::fprintf(stderr, "FAIL batch_lev(%s) solo draft: %s (valid=%d nd=%d)\n",
+                                         wide_mode ? "wide" : "legacy", serr.c_str(), (int) sctx.valid, sctx.n_drafts);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        float max_solo_qp = 0.0f;
+                        for (int d = 0; d < kNd; ++d) {
+                            if (solo_tok[d] != st_tok1[d]) {
+                                std::fprintf(stderr,
+                                             "FAIL batch_lev(%s) solo vs batch tok mismatch d=%d: solo=%d batch=%d\n",
+                                             wide_mode ? "wide" : "legacy", d, solo_tok[d], st_tok1[d]);
+                                cudaFree(d_emb);
+                                cudaFree(d_head);
+                                cudaFree(d_taps);
+                                return false;
+                            }
+                            const size_t sb = (size_t) d * DFlash2Drafter::kTopK;
+                            for (int k = 0; k < DFlash2Drafter::kTopK; ++k) {
+                                if (sctx.q_ids[sb + k] != r1_qids[sb + k]) {
+                                    std::fprintf(stderr,
+                                                 "FAIL batch_lev(%s) solo vs batch q_id mismatch d=%d k=%d: %d vs %d\n",
+                                                 wide_mode ? "wide" : "legacy", d, k, sctx.q_ids[sb + k],
+                                                 r1_qids[sb + k]);
+                                    cudaFree(d_emb);
+                                    cudaFree(d_head);
+                                    cudaFree(d_taps);
+                                    return false;
+                                }
+                                max_solo_qp = std::max(max_solo_qp, std::fabs(sctx.q_p[sb + k] - r1_qp[sb + k]));
+                            }
+                        }
+                        if (max_solo_qp > 1e-4f) {
+                            std::fprintf(stderr, "FAIL batch_lev(%s) solo vs batch q_p max_diff=%.6f > 1e-4\n",
+                                         wide_mode ? "wide" : "legacy", max_solo_qp);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                    }
+
+                    // 4.6. Same captured Graph role swap: slots 0/2 become greedy (T=0) and slots 1/3 become
+                    // stochastic (T=1.5/2.0) — MUST reuse exact same captured graph (0 recaptures).
+                    {
+                        bctx.clear();
+                        bctx.active = true;
+                        bctx.n_reqs = 4;
+                        bctx.chunk_off = 0;
+                        bctx.draw_temp[0] = 0.0f;
+                        bctx.draw_temp[1] = 1.5f;
+                        bctx.seed[1] = 0x554433221100ffeeull;
+                        bctx.counter[1] = 77u;
+                        bctx.draw_temp[2] = 0.0f;
+                        bctx.draw_temp[3] = 2.0f;
+                        bctx.seed[3] = 0x9988776655443322ull;
+                        bctx.counter[3] = 88u;
+                        std::vector<int32_t> sw_tok(4 * kStride, -1);
+                        std::vector<float> sw_prob(4 * kStride, 0.0f);
+                        const int64_t hits_before_swap = df_lev.batch_slot_graph_hits;
+                        if (!df_lev.draft_batch(nullptr, reqs, 4, sw_tok.data(), sw_prob.data(), kStride, lerr, kNd) ||
+                            !bctx.valid || df_lev.batch_slot_graph_captures != cap_stoch ||
+                            (cap_stoch > cap_greedy && df_lev.batch_slot_graph_hits != hits_before_swap + 1)) {
+                            std::fprintf(stderr, "FAIL batch_lev(%s) role-swap replay: %s\n",
+                                         wide_mode ? "wide" : "legacy", lerr.c_str());
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        for (int s : {0, 2}) {
+                            for (int d = 0; d < kNd; ++d) {
+                                if (sw_tok[(size_t) s * kStride + d] != gr_tok[(size_t) s * kStride + d] ||
+                                    sw_prob[(size_t) s * kStride + d] != gr_prob[(size_t) s * kStride + d]) {
+                                    std::fprintf(stderr,
+                                                 "FAIL batch_lev(%s) role-swap greedy slot %d d=%d diverged\n",
+                                                 wide_mode ? "wide" : "legacy", s, d);
+                                    cudaFree(d_emb);
+                                    cudaFree(d_head);
+                                    cudaFree(d_taps);
+                                    return false;
+                                }
+                            }
+                        }
+                        for (int s : {1, 3}) {
+                            for (int d = 0; d < kNd; ++d) {
+                                const size_t base = ((size_t) s * kStride + (size_t) d) * DFlash2Drafter::kTopK;
+                                float sp = 0.0f;
+                                bool found = false;
+                                const int32_t pk = sw_tok[(size_t) s * kStride + d];
+                                for (int k = 0; k < DFlash2Drafter::kTopK; ++k) {
+                                    sp += bctx.q_p[base + k];
+                                    if (bctx.q_ids[base + k] == pk && bctx.q_p[base + k] > 0.0f) found = true;
+                                }
+                                if (std::fabs(sp - 1.0f) > 1e-4f || !found) {
+                                    std::fprintf(stderr,
+                                                 "FAIL batch_lev(%s) role-swap stoch slot %d d=%d sp=%.5f found=%d\n",
+                                                 wide_mode ? "wide" : "legacy", s, d, sp, (int) found);
+                                    cudaFree(d_emb);
+                                    cudaFree(d_head);
+                                    cudaFree(d_taps);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Return to greedy (bctx.active == false) -> must hit original greedy graph, 0 recapture
+                    bctx.clear();
+                    std::vector<int32_t> gr_tok2(4 * kStride, -1);
+                    std::vector<float> gr_prob2(4 * kStride, -1.0f);
+                    if (!df_lev.draft_batch(nullptr, reqs, 4, gr_tok2.data(), gr_prob2.data(), kStride, lerr, kNd) ||
+                        df_lev.batch_slot_graph_captures != cap_stoch || gr_tok2 != gr_tok) {
+                        std::fprintf(stderr, "FAIL batch_lev(%s) return-to-greedy graph reuse failed\n",
+                                     wide_mode ? "wide" : "legacy");
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    std::fprintf(stderr,
+                                 "[PASS] batch_leviathan(%s, mixed 2 stoch + 2 greedy, stride=%d nd=%d): "
+                                 "valid/q_p/tail/solo-parity/role-swap/Philox-det/Graph-live-RNG-replay OK\n",
+                                 wide_mode ? "wide" : "legacy", kStride, kNd);
+                }
+
+                // P1-C4-ctx (non-NVFP4 guard): verify non-NVFP4 BF16 wide does NOT trigger 16-bucket padding
+                // (exact serial parity, 0 idle slot pollution, distinct graphs for total_ctx=5 vs 7; HIP/GRAPHS=0 safe).
+                {
+                    strata::poly::cuda_batch_df2_wide_override(16);
+                    DFlash2Drafter df_pad, df_ref;
+                    std::string perr;
+                    DFlash2Drafter::LoadOptions popt;
+                    popt.quant = DFlash2Drafter::WeightQuant::kBF16;
+                    popt.target_n_layer = 4;
+                    popt.target_n_embd = N;
+                    popt.target_n_vocab = ref.V;
+                    if (!df_pad.load(tmpdir.string(), 0, perr, popt) ||
+                        !df_pad.bind_device_embed(d_emb, 0u, ref.V, perr) ||
+                        !df_pad.bind_head(d_head, 0u, ref.V, {}, perr) ||
+                        !df_pad.ensure_slot_rings(3, perr) ||
+                        !df_ref.load(tmpdir.string(), 0, perr, popt) ||
+                        !df_ref.bind_device_embed(d_emb, 0u, ref.V, perr) ||
+                        !df_ref.bind_head(d_head, 0u, ref.V, {}, perr) ||
+                        !df_ref.ensure_slot_rings(3, perr)) {
+                        std::fprintf(stderr, "FAIL ctx16_non_nv4 setup: %s\n", perr.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    if (!df_pad.wide_batch_supported()) {
+                        std::fprintf(stderr, "[SKIP] ctx16_non_nv4: wide_batch_supported()==false\n");
+                    } else {
+                        const int pre3[3] = {10, 12, 14};
+                        std::vector<float> extra_taps(16u * (size_t) TAP_N);
+                        for (float& x : extra_taps) x = rng.uniform(-0.35f, 0.35f);
+                        float* d_ext = nullptr;
+                        cudaMalloc(&d_ext, extra_taps.size() * sizeof(float));
+                        cudaMemcpy(d_ext, extra_taps.data(), extra_taps.size() * sizeof(float), cudaMemcpyHostToDevice);
+                        for (int s = 0; s < 3; ++s) {
+                            std::vector<float> sp((size_t) pre3[s] * TAP_N);
+                            for (float& x : sp) x = rng.uniform(-0.35f, 0.35f);
+                            float* d_p = nullptr;
+                            cudaMalloc(&d_p, sp.size() * sizeof(float));
+                            cudaMemcpy(d_p, sp.data(), sp.size() * sizeof(float), cudaMemcpyHostToDevice);
+                            cudaDeviceSynchronize();
+                            const bool okp = df_pad.context_slot(s, d_p, pre3[s], 0, perr) &&
+                                             df_ref.context_slot(s, d_p, pre3[s], 0, perr);
+                            cudaFree(d_p);
+                            if (!okp) {
+                                std::fprintf(stderr, "FAIL ctx16_non_nv4 seed slot %d: %s\n", s, perr.c_str());
+                                cudaFree(d_ext);
+                                cudaFree(d_emb);
+                                cudaFree(d_head);
+                                cudaFree(d_taps);
+                                return false;
+                            }
+                        }
+
+                        const size_t rbytes = df_pad.slot_ring_bytes();
+                        std::vector<uint8_t> idle_before(rbytes), idle_after(rbytes);
+                        int32_t idle_ep0 = 0, idle_ep1 = 0;
+                        if (!df_pad.save_slot_ring_host(2, idle_before.data(), idle_ep0, perr)) {
+                            std::fprintf(stderr, "FAIL ctx16_non_nv4 save idle before: %s\n", perr.c_str());
+                            cudaFree(d_ext);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+
+                        auto run_ctx_round = [&](int n0, int n1, int pos0_s0, int pos0_s1, int32_t a0, int32_t a1,
+                                                 int64_t& caps_out, int64_t& hits_out) -> bool {
+                            constexpr int kNd = 4;
+                            int32_t bt[2][DFlash2Drafter::kMaxDrafts] = {};
+                            float bp[2][DFlash2Drafter::kMaxDrafts] = {};
+                            DFlash2Drafter::BatchSlotItem items[2]{};
+                            items[0] = {0, d_ext, n0, pos0_s0, a0, bt[0], bp[0], false};
+                            items[1] = {1, d_ext + (size_t) n0 * TAP_N, n1, pos0_s1, a1, bt[1], bp[1], false};
+                            if (!df_pad.draft_slots(items, 2, kNd, perr)) {
+                                std::fprintf(stderr, "FAIL ctx16_non_nv4 draft_slots(%d+%d): %s\n", n0, n1,
+                                             perr.c_str());
+                                return false;
+                            }
+                            caps_out = df_pad.batch_slot_graph_captures;
+                            hits_out = df_pad.batch_slot_graph_hits;
+
+                            df_ref.set_max_drafts(kNd);
+                            int32_t rt[2][DFlash2Drafter::kMaxDrafts] = {};
+                            float rp[2][DFlash2Drafter::kMaxDrafts] = {};
+                            if (!df_ref.draft_slot(0, d_ext, n0, pos0_s0, a0, rt[0], rp[0], perr) ||
+                                !df_ref.draft_slot(1, d_ext + (size_t) n0 * TAP_N, n1, pos0_s1, a1, rt[1], rp[1],
+                                                   perr)) {
+                                std::fprintf(stderr, "FAIL ctx16_non_nv4 serial ref(%d+%d): %s\n", n0, n1,
+                                             perr.c_str());
+                                return false;
+                            }
+                            for (int s = 0; s < 2; ++s) {
+                                for (int d = 0; d < kNd; ++d) {
+                                    if (bt[s][d] != rt[s][d] || std::fabs(bp[s][d] - rp[s][d]) > 1e-3f) {
+                                        std::fprintf(stderr,
+                                                     "FAIL ctx16_non_nv4(%d+%d) slot=%d d=%d: bat=(%d,%.5f) ref=(%d,%.5f)\n",
+                                                     n0, n1, s, d, bt[s][d], bp[s][d], rt[s][d], rp[s][d]);
+                                        return false;
+                                    }
+                                }
+                            }
+                            const size_t tag_bytes = (size_t) DFlash2Drafter::kRing * sizeof(int64_t);
+                            std::vector<uint8_t> sp_pad(rbytes), sp_ref(rbytes);
+                            int32_t ep_pad = 0, ep_ref = 0;
+                            for (int s = 0; s < 2; ++s) {
+                                if (!df_pad.save_slot_ring_host(s, sp_pad.data(), ep_pad, perr) ||
+                                    !df_ref.save_slot_ring_host(s, sp_ref.data(), ep_ref, perr)) {
+                                    std::fprintf(stderr, "FAIL ctx16_non_nv4 save slot %d: %s\n", s, perr.c_str());
+                                    return false;
+                                }
+                                if (ep_pad != ep_ref ||
+                                    std::memcmp(sp_pad.data() + (rbytes - tag_bytes),
+                                                sp_ref.data() + (rbytes - tag_bytes), tag_bytes) != 0) {
+                                    std::fprintf(stderr, "FAIL ctx16_non_nv4 tag mismatch on slot %d\n", s);
+                                    return false;
+                                }
+                            }
+                            if (!df_pad.save_slot_ring_host(2, idle_after.data(), idle_ep1, perr) ||
+                                idle_ep1 != idle_ep0 || idle_after != idle_before) {
+                                std::fprintf(stderr, "FAIL ctx16_non_nv4 idle slot 2 ring polluted!\n");
+                                return false;
+                            }
+                            return true;
+                        };
+
+                        int64_t cap_a = 0, hit_a = 0, cap_b = 0, hit_b = 0;
+                        // Round A: total_ctx = 5, Round B: total_ctx = 7 -> non-NVFP4 BF16 must NOT 16-bucket!
+                        if (!run_ctx_round(2, 3, pre3[0], pre3[1], 7, 23, cap_a, hit_a)) {
+                            cudaFree(d_ext);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        if (!run_ctx_round(3, 4, pre3[0] + 2, pre3[1] + 3, 11, 29, cap_b, hit_b)) {
+                            cudaFree(d_ext);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        if (cap_a > 0 && (cap_b != cap_a + 1 || hit_b != hit_a)) {
+                            std::fprintf(stderr,
+                                         "FAIL ctx16_non_nv4 unexpectedly bucketed non-NVFP4 BF16 (cap=%lld->%lld hit=%lld->%lld)\n",
+                                         (long long) cap_a, (long long) cap_b, (long long) hit_a, (long long) hit_b);
+                            cudaFree(d_ext);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                        cudaFree(d_ext);
+                        std::fprintf(stderr,
+                                     "[PASS] ctx16_non_nv4(BF16 total_ctx=5->7): exact parity, 0 idle pollution, "
+                                     "no 16-bucket inflation (cap=%lld->%lld)\n",
+                                     (long long) cap_a, (long long) cap_b);
+                    }
+                }
             }
 
             // Lazy per-slot ring allocation check (0 extra VRAM on ensure_slot_rings; on-demand alloc per slot).
