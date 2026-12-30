@@ -254,9 +254,24 @@ void test_policy() {
     static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, true, false,
                                                false, 128, 4, 2048, 256, 8192),
                   "in_co_read=true must reject");
-    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false, true,
+    static_assert(should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false, true,
+                                              false, 128, 4, 2048, 256, 8192),
+                  "layer_major_read=true without in_co_read must be eligible");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, true, true,
                                                false, 128, 4, 2048, 256, 8192),
-                  "layer_major_read=true must reject");
+                  "layer_major_read=true with in_co_read=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, true, false, false, false, false, false, false, true,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "layer_major_read=true with dump=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, true, false, false, false, false, false, false, false, true,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "layer_major_read=true with recording=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, true, false, false, false, false, false, true,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "layer_major_read=true with split=true must reject");
+    static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, true, false, false, false, true,
+                                               false, 128, 4, 2048, 256, 8192),
+                  "layer_major_read=true with has_cvec=true must reject");
     static_assert(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false,
                                                false, true, 128, 4, 2048, 256, 8192),
                   "hc_fp8_active=true must reject");

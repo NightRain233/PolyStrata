@@ -22,7 +22,8 @@ inline constexpr int kCudaAggTabSlots = 16;   // 16 device/host metadata ring sl
 inline constexpr int kCudaAggWinOuterDefault = 8192;
 inline constexpr int kCudaAggWinOuterMin = 2048;
 inline constexpr int kCudaAggWinOuterMax = 16384;
-inline constexpr int kCudaAggWinOuterRingMax = 20480;
+inline constexpr int kCudaAggWinOuterRingMax = 65536;
+inline constexpr int kCudaAggDxAliasRrCapMax = 32768;
 inline constexpr int kCudaAggRingStageMax = 4;
 inline constexpr int kCudaAggRingStageDefault = 3;
 inline constexpr int kCudaAggRingStageCapAutoMib = 192;
@@ -158,7 +159,7 @@ void broadcast_streams_f32(const float* src, float* dst, int rows, int n_embd, i
 /// Opt-in parser for STRATA_POLY_CUDA_AGG_WIN_OUTER:
 /// - nullptr, "", "0", or any non-numeric/negative/trailing-garbage string -> 0 (disabled)
 /// - "1" -> 8192 (default Window-Outer token budget)
-/// - positive decimal integer -> clamped to [2048, max_cap] (16384 by default; 20480 with ring staging)
+/// - positive decimal integer -> clamped to [2048, max_cap] (16384 by default; 65536 with ring staging)
 constexpr int parse_cuda_agg_win_outer(const char* v, int max_cap = kCudaAggWinOuterMax) noexcept {
     if (v == nullptr || v[0] == '\0') return 0;
     const int eff_max = max_cap >= kCudaAggWinOuterMin ? max_cap : kCudaAggWinOuterMax;
@@ -304,12 +305,138 @@ constexpr bool cuda_agg_ring_stage_eligible(bool has_pinned_mirror, bool async_s
 }
 
 /// True iff cuda_agg_ring_stage_cap_mib should cap wide stage_bytes_ for `n_wins` windows:
-/// single-window preserves existing behavior for all paths; multi-window (n_wins > 1) activates
-/// strictly for Window-Outer (`want_win_outer`) on the unpinned async-stage path so Case B
-/// (`!want_win_outer`) and 32G pinned-mirror multi-window remain unchanged.
+/// - n_wins == 1: preserves existing behavior for all paths.
+/// - n_wins > 1 && want_win_outer: activates for unpinned async-stage (existing behavior), and for
+///   pinned-mirror tiers ONLY when explicitly enabled by `pinned_multi_win_cap` (zero extrapolation
+///   on unmeasured WDDM tiers where `pinned_multi_win_cap == false`).
 constexpr bool cuda_agg_ring_cap_multi_window_eligible(bool has_pinned_mirror, bool async_stage_opt,
-                                                       size_t n_wins, bool want_win_outer = true) noexcept {
-    return n_wins == 1 || (n_wins > 1 && want_win_outer && !has_pinned_mirror && async_stage_opt);
+                                                       size_t n_wins, bool want_win_outer = true,
+                                                       bool pinned_multi_win_cap = false) noexcept {
+    return n_wins == 1 ||
+           (n_wins > 1 && want_win_outer &&
+            ((!has_pinned_mirror && async_stage_opt) || (has_pinned_mirror && pinned_multi_win_cap)));
+}
+
+/// Adaptive Window-Outer borrow budget for partial-cache CUDA prefill.
+struct CudaAggBorrowBudget {
+    int prompt_tokens = 0;
+    int base_win_outer_cap = 0;
+    int max_rows = 1024;
+    bool is_solo_no_active_decode = false;
+    bool has_pinned_mirror = false;
+    bool allow_bf16_r = false;  ///< Strictly false until RULER-KV 64K/128K 16/16 verified
+    size_t free_vram_bytes = 0;
+    size_t resident_cache_bytes = 0;
+    size_t bulk_pin_lent_bytes = 0;
+    double max_borrow_ratio = 0.08;  ///< Strictly protects Top-92% hot experts
+    size_t per_tok_bytes = 0;        ///< Marginal VRAM bytes per win_outer token
+    size_t fixed_overhead_bytes = 0; ///< Fixed cuda_agg_map_ overhead (d_tab_, save_snap, alignment)
+};
+
+struct CudaAggAdaptivePlan {
+    int win_outer_cap = 0;
+    bool use_bf16_r = false;
+    size_t projected_borrow_bytes = 0;
+};
+
+/// Marginal per-token VRAM bytes of cuda_agg_map_ (residual r_, fo_, tail_, d_ids_, d_wts_, xq_, optional xn_).
+inline size_t cuda_agg_win_outer_per_tok_bytes(int streams, int n_embd, int tail_floats, int n_used,
+                                               size_t xq_per_tok_bytes, bool direct_quant) noexcept {
+    if (n_embd <= 0) return 0u;
+    const size_t r_b = static_cast<size_t>(std::max(1, streams)) * static_cast<size_t>(n_embd) * sizeof(float);
+    const size_t fo_b = static_cast<size_t>(n_embd) * sizeof(float);
+    const size_t tail_b = static_cast<size_t>(std::max(0, tail_floats)) * sizeof(float);
+    const size_t idw_b = static_cast<size_t>(std::max(0, n_used)) * (sizeof(int32_t) + sizeof(float));
+    const size_t xn_b = direct_quant ? 0u : fo_b;
+    return r_b + fo_b + tail_b + idw_b + xq_per_tok_bytes + xn_b;
+}
+
+/// Plans effective Window-Outer token budget under strict hot-expert and concurrent-decode guards:
+/// - Concurrent decode (!is_solo_no_active_decode): borrow_cap = 0 (strictly zero borrowing on all tiers)
+///   and hard-capped <= 20480.
+/// - Without pinned lent coverage (!has_pinned_mirror || bulk_pin_lent_bytes == 0): borrow_cap = 0.
+/// - Solo with pinned lent coverage: borrows at most min(resident_cache_bytes * clamp(max_borrow_ratio, 0, 0.15),
+///   bulk_pin_lent_bytes) on top of free_vram_bytes, shrinking gracefully down to floor = min(hard_cap, 8192)
+///   or disabling Window-Outer (0) if even floor exceeds free_vram_bytes + borrow_cap.
+/// - Invariant: projected_borrow_bytes <= borrow_cap unconditionally; use_bf16_r stays strictly false.
+inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowBudget& b) noexcept {
+    CudaAggAdaptivePlan out{};
+    if (b.base_win_outer_cap <= 0) return out;
+    int hard_cap = std::min(b.base_win_outer_cap, kCudaAggWinOuterRingMax);
+    if (!b.is_solo_no_active_decode) {
+        hard_cap = std::min(hard_cap, 20480);
+    }
+    if (b.per_tok_bytes == 0) {
+        out.win_outer_cap = hard_cap;
+        return out;
+    }
+    const double ratio = (b.max_borrow_ratio > 0.0) ? std::min(b.max_borrow_ratio, 0.15) : 0.0;
+    const size_t hot_guard_cap = static_cast<size_t>(static_cast<double>(b.resident_cache_bytes) * ratio);
+    const size_t borrow_cap = (b.is_solo_no_active_decode && b.has_pinned_mirror && b.bulk_pin_lent_bytes > 0)
+                                  ? std::min(hot_guard_cap, b.bulk_pin_lent_bytes)
+                                  : 0u;
+    constexpr size_t kMaxSz = ~size_t(0);
+    const size_t total_budget =
+        (b.free_vram_bytes > kMaxSz - borrow_cap) ? kMaxSz : (b.free_vram_bytes + borrow_cap);
+    const size_t tok_budget =
+        (total_budget > b.fixed_overhead_bytes) ? (total_budget - b.fixed_overhead_bytes) : 0u;
+    const int align_rows = std::max(1, b.max_rows);
+    const size_t fit_raw = tok_budget / b.per_tok_bytes;
+    const size_t fit_aligned = (fit_raw / static_cast<size_t>(align_rows)) * static_cast<size_t>(align_rows);
+    const int fit_tok = fit_aligned > static_cast<size_t>(hard_cap) ? hard_cap : static_cast<int>(fit_aligned);
+    const int floor_cap = std::min(hard_cap, kCudaAggWinOuterDefault);
+    if (fit_tok < floor_cap) {
+        return out;  // Even minimum Window-Outer exceeds free_vram + borrow_cap -> fall back to 4K ring (0 borrow).
+    }
+    const int eff_cap = std::min(fit_tok, hard_cap);
+    const int planned_tok = (b.prompt_tokens > 0 && b.prompt_tokens < eff_cap) ? b.prompt_tokens : eff_cap;
+    const size_t tok_need = (static_cast<size_t>(planned_tok) > kMaxSz / b.per_tok_bytes)
+                                ? kMaxSz
+                                : (static_cast<size_t>(planned_tok) * b.per_tok_bytes);
+    const size_t need = (tok_need > kMaxSz - b.fixed_overhead_bytes) ? kMaxSz : (tok_need + b.fixed_overhead_bytes);
+    out.win_outer_cap = eff_cap;
+    out.use_bf16_r = false;
+    out.projected_borrow_bytes = need > b.free_vram_bytes ? (need - b.free_vram_bytes) : 0u;
+    return out;
+}
+
+/// Target rr_cap used to size cuda_agg metadata ring slots (tab_slot_bytes) so direct-quant Window-Outer
+/// layers can safely alias idle dx_ up to kCudaAggDxAliasRrCapMax without slot_off() overflow.
+constexpr int cuda_agg_tab_rr_cap(int base_rr_cap, bool win_outer, bool direct_quant) noexcept {
+    if (base_rr_cap <= 0) return 0;
+    return (win_outer && direct_quant) ? std::max(base_rr_cap, kCudaAggDxAliasRrCapMax) : base_rr_cap;
+}
+
+/// Max sub-batch rows that satisfy both GroupDesc scratch capacity and the 65535-tile grid ceiling
+/// (`m_sub + sub_rows / 64 <= min(scratch_cap_bytes / desc_bytes, 65535)` for any m_sub <= n_expert).
+constexpr int cuda_agg_tc_max_rr_cap(int n_expert, size_t scratch_cap_bytes, size_t desc_bytes,
+                                     int max_cap = kCudaAggDxAliasRrCapMax) noexcept {
+    if (n_expert <= 0 || scratch_cap_bytes == 0 || desc_bytes == 0 || max_cap <= 0) return 0;
+    const size_t max_descs = std::min<size_t>(scratch_cap_bytes / desc_bytes, 65535u);
+    if (max_descs <= static_cast<size_t>(n_expert)) return 0;
+    const size_t extra_tiles = max_descs - static_cast<size_t>(n_expert);
+    const size_t max_rows = (extra_tiles > static_cast<size_t>(max_cap) / 64u)
+                                ? static_cast<size_t>(max_cap)
+                                : (extra_tiles * 64u + 63u);
+    return static_cast<int>(std::min<size_t>(max_rows, static_cast<size_t>(max_cap)));
+}
+
+/// Idle solo partial-cache server prefill unlock: lifts kPiece=8 to ceil(win_outer_cap / max_rows)
+/// on verified >20480 Window-Outer tiers when idle (0 active decode slots, 0 queued/BCO waiters,
+/// non-bg, non-preempt, partial-cache MoE). Preserves base_piece_calls identically on all <=20480 tiers.
+/// Trade-off: a new request arriving mid-slice on an idle server waits for at most that single slice.
+constexpr int cuda_agg_idle_solo_piece_calls(int base_piece_calls, bool bg_slice,
+                                             bool preempt_writing, bool piece_was_no_preempt, bool is_dense,
+                                             bool all_cached, int active_decode_slots, int queued_waiters,
+                                             int win_outer_cap, int max_rows) noexcept {
+    if (bg_slice || preempt_writing || piece_was_no_preempt || is_dense || all_cached ||
+        active_decode_slots != 0 || queued_waiters != 0 || win_outer_cap <= 20480 || max_rows <= 0) {
+        return base_piece_calls;
+    }
+    const int64_t calls =
+        (static_cast<int64_t>(win_outer_cap) + static_cast<int64_t>(max_rows) - 1) / static_cast<int64_t>(max_rows);
+    const int capped = calls > static_cast<int64_t>(0x7fffffff) ? 0x7fffffff : static_cast<int>(calls);
+    return capped > base_piece_calls ? capped : base_piece_calls;
 }
 
 struct CudaAggWindow {
@@ -652,6 +779,80 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
     }
     L.total_bytes = sat_align_up(pos, 256u);
     return L;
+}
+
+/// Largest rr_cap in [0, max_cap] whose worst-case metadata layout fits within `tab_slot_bytes`.
+inline int cuda_agg_max_rr_cap_for_tab_slot(size_t tab_slot_bytes, int n_expert, int max_win_rows,
+                                            size_t ids_tail, int max_cap = kCudaAggDxAliasRrCapMax) noexcept {
+    if (tab_slot_bytes == 0 || n_expert <= 0 || max_win_rows <= 0 || max_cap <= 0) return 0;
+    auto fits = [&](int cand) noexcept -> bool {
+        const auto lay = compute_cuda_agg_vram_layout(max_win_rows, 1, 0, 1, n_expert, cand, ids_tail,
+                                                      0, true, 1, 0, false, false);
+        return lay.tab_slot_bytes > 0 && lay.tab_slot_bytes <= tab_slot_bytes;
+    };
+    if (fits(max_cap)) return max_cap;
+    int lo = 0, hi = max_cap;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid)) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+/// Binary-searches the largest row count in [0, cap_hi] whose `q8_bytes_fn(rows)` fits in `buf_bytes`.
+template <class Q8BytesFn>
+inline int cuda_agg_max_hq_rows_fit(size_t buf_bytes, int cap_hi, Q8BytesFn&& q8_bytes_fn) noexcept {
+    if (buf_bytes == 0 || cap_hi <= 0) return 0;
+    if (q8_bytes_fn(cap_hi) <= buf_bytes) return cap_hi;
+    int lo = 0, hi = cap_hi;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (q8_bytes_fn(mid) <= buf_bytes) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+/// Verifies all expert pointers in `entries` are non-null, 16-byte aligned, and within INT64_MAX of `slot0_out`.
+template <class EntryVec, class SlotPtrFn>
+inline bool cuda_agg_cached_slots_aligned16(const EntryVec& entries, size_t gu2, SlotPtrFn&& slot_ptr_fn,
+                                            const uint8_t*& slot0_out) noexcept {
+    slot0_out = nullptr;
+    for (const auto& item : entries) {
+        const uint8_t* p = slot_ptr_fn(item);
+        if (!slot0_out || reinterpret_cast<uintptr_t>(p) < reinterpret_cast<uintptr_t>(slot0_out)) slot0_out = p;
+    }
+    if (!slot0_out || ((reinterpret_cast<uintptr_t>(slot0_out) & 15u) != 0u) || ((gu2 & 15u) != 0u)) return false;
+    const uintptr_t s0 = reinterpret_cast<uintptr_t>(slot0_out);
+    for (const auto& item : entries) {
+        const uint8_t* p = slot_ptr_fn(item);
+        const uintptr_t pa = reinterpret_cast<uintptr_t>(p);
+        if (!p || pa < s0 || (pa - s0) > static_cast<uintptr_t>(INT64_MAX) || ((pa - s0) & 15u) != 0u) return false;
+    }
+    return true;
+}
+
+/// Result of zero-VRAM `dx_` alias planning in `cuda_moe_rows_agg()`:
+/// - mode == 0: baseline (`gu_` / `mq2_`, `rr_cap = base_rr_cap`)
+/// - mode == 1: K-quant / IQ3_S fused GU+DN scatter (`hq = dx_`, `eff_rr_cap <= 32768`)
+/// - mode == 2: NVFP4 fused SwiGLU+scatter (`gu = dx_`, `hq = gu_`, `gu_ids = nullptr`, `eff_rr_cap <= 16384`)
+struct CudaAggDxAliasPlan {
+    int eff_rr_cap = 0;
+    int mode = 0;
+};
+
+constexpr CudaAggDxAliasPlan resolve_cuda_agg_dx_alias_mode(int base_rr_cap, bool tc_ok, int tc_cap,
+                                                            bool nvfp4_ok, int nvfp4_cap) noexcept {
+    if (tc_ok && tc_cap > base_rr_cap) return {tc_cap, 1};
+    if (nvfp4_ok && nvfp4_cap > base_rr_cap) return {nvfp4_cap, 2};
+    return {base_rr_cap, 0};
+}
+
+/// Target `marks_wanted_` to pre-pin before `stage_marks()` on the first multi-mark `cuda_agg` read
+/// (capped at 4 extra slots; returns 0 when fewer than 2 marks carry state).
+constexpr size_t cuda_agg_prepin_marks_target(size_t marks_with_state) noexcept {
+    return marks_with_state >= 2 ? std::min<size_t>(marks_with_state - 1, 4u) : 0u;
 }
 
 }  // namespace strata::poly

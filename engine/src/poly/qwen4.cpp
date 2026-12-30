@@ -853,9 +853,10 @@ void Qwen4::collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) c
                     }
                     break;
                 }
-                if (cur->gr_up_scratch_latched_ == 0) {
-                    in.gr_scratch_ok = false;
-                } else if (cur->buf_rows_ < kStageRows && !cur->gr_inv_ && !cur->gr_lob_ && !cur->gr_wup_) {
+                const bool cur_scratch_deferred = (cur->gr_up_scratch_latched_ != 0 && cur->buf_rows_ < kStageRows &&
+                                                   !cur->gr_inv_ && !cur->gr_lob_ && !cur->gr_wup_);
+                if (cur->gr_up_scratch_latched_ == 0) in.gr_scratch_ok = false;
+                else if (cur_scratch_deferred) {
                     in.gr_scratch_deferred = true;
                     if (!cur->gr_lo_) in.gr_scratch_ok = false;
                 } else if (!cur->gr_inv_ || !cur->gr_lob_ || !cur->gr_wup_ || !cur->gr_lo_ ||
@@ -865,7 +866,7 @@ void Qwen4::collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) c
                 auto inspect_gr = [&](const GrWeights& w) {
                     if (!w.norm.p && !w.up.p && !w.down_inject.p && !w.down.p) return;
                     ++in.checked_gr_layers;
-                    if (!cur->gr_up_tc_ready(w, probe_n)) {
+                    if (!cur->gr_up_tc_ready(w, probe_n, cur_scratch_deferred)) {
                         if (!in.gr_up_tc_ineligible) {
                             in.gr_up_tc_ineligible = true;
                             in.bad_w_up_type = static_cast<int>(w.up.type);
@@ -5701,18 +5702,17 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 }
 
 // Hardware/buffer/shape readiness for gr_up_fused().
-bool Qwen4::gr_up_tc_ready(const GrWeights& w, int n) const {
+bool Qwen4::gr_up_tc_ready(const GrWeights& w, int n, bool allow_deferred_scratch) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     static_assert(kGrNormQ8TypeQ8Planes == static_cast<int>(prefill_q8::kTypeQ8Planes),
                   "kGrNormQ8TypeQ8Planes must match prefill_q8::kTypeQ8Planes");
     const auto a16 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
-    return !draft_graph_rec_ && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
-           w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
-           gr_up_bf16_dequant_ready((int) w.up.type,
-                                    strata::kernels::dequant_bf16_supported((int) w.up.type),
-                                    w.up.n_out, w.up.n_in, a16(w.up.p), a16(gr_wup_));
+    return !draft_graph_rec_ && n >= kStageRows && hc_ == 4 && (allow_deferred_scratch || (gr_inv_ && gr_lob_ && gr_wup_)) &&
+           w.norm.p && w.up.p && w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
+           gr_up_bf16_dequant_ready((int) w.up.type, strata::kernels::dequant_bf16_supported((int) w.up.type),
+                                    w.up.n_out, w.up.n_in, a16(w.up.p), allow_deferred_scratch || a16(gr_wup_));
 #else
-    (void) w; (void) n;
+    (void) w; (void) n; (void) allow_deferred_scratch;
     return false;
 #endif
 }
@@ -5838,7 +5838,7 @@ bool Qwen4::cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept 
 
 bool Qwen4::can_skip_attn_mixed_xn(const Block& B, int il, int n) const noexcept {
     if (!prefill_q8_fuse_enabled() || !dense_tc_ || recording_ || draft_graph_rec_ || opt_.dump ||
-        rows_of_ || in_step_ || in_co_read_ || halves_ || layer_major_read_ || n < 128) {
+        rows_of_ || in_step_ || in_co_read_ || halves_ || n < 128) {
         return false;
     }
     if (strata::kernels::cvec().covers(il)) return false;
@@ -16511,7 +16511,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 #endif
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (!L.moe && cuda_r_bf16_live_) flush_cuda_bf16_all();
+    if ((!L.moe || agg_layer_head_) && (cuda_r_bf16_live_ || cuda_ao_bf16_live_ || cuda_xn_bf16_live_)) flush_cuda_bf16_all();
 #endif
 #if defined(STRATA_GPU_METAL)
     else if (ffn_xh != nullptr && !layer_major_read_ && !agg_layer_head_) {

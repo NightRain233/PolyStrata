@@ -734,6 +734,14 @@ public:
         return rows_;
 #endif
     }
+    /// Active CUDA partial-cache Window-Outer token budget (0 when disabled, all_cached(), or non-CUDA/HIP).
+    int cuda_agg_win_outer_cap() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        return (cuda_moe_agg_enabled_ && !all_cached()) ? cuda_agg_win_outer_cap_ : 0;
+#else
+        return 0;
+#endif
+    }
     /// `turn`, when given, is asked each time the read's tokens are through one more layer (or, where the read
     /// is its calls one by one, through one more call), with how many of how many that is.  False gives the read
     /// up: read() returns false, and what the engine holds from pos() on is spoiled, its recurrent state and a
@@ -3016,6 +3024,13 @@ protected:
         return true;
 #endif
     }
+    size_t bulk_pin_lent_bytes() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.lent_bytes;
+#else
+        return 0;
+#endif
+    }
     bool bulk_pin_has(int il, int e) const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         return bulk_pin_.has(il, e);
@@ -4613,6 +4628,7 @@ protected:
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
+    int plan_cuda_agg_read_win_outer_cap(int prompt_tokens, int n_co, bool direct_quant) const;
     bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                  size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
                                  int64_t dx_cap, bool want_save_snap = false);
@@ -4622,7 +4638,12 @@ protected:
                            const std::vector<uint8_t>& pack_on_card, const std::vector<int>& pack_local_at,
                            const std::vector<int>& pack_m_win,
                            const std::function<bool()>& wait_cold_stage, int rr_cap,
-                           const CudaAggRingStageHooks* ring_hooks = nullptr);
+                           const CudaAggRingStageHooks* ring_hooks = nullptr, bool direct_quant = false);
+    bool has_other_active_seq() const noexcept {
+        for (int s = 0; s < (int) seqs_.size(); ++s)
+            if (s != bound_ && seqs_[(size_t) s].pos > 0) return true;
+        return false;
+    }
 #endif
     int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
                                                   ///< half (Options::stage_next), or -1

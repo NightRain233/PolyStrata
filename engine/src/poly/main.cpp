@@ -8962,7 +8962,7 @@ int serve(Session& ss) {
     const auto is_prefill_burst = [&]() -> bool {
         return engine.total_experts() > 0 && (req_co_wait || active_decode_slots() >= 2);
     };
-    const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0) {
+    const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0, bool has_co_set = false) {
         const bool is_writing = writing();
         const bool bg_slice = ss.prefill_slice.bg_slice_active(req_is_bg);
         const bool allow_no_preempt =
@@ -8991,26 +8991,24 @@ int serve(Session& ss) {
             const int64_t bg_cap = ss.prefill_slice.bg_chunk_tokens(engine.max_rows());
             if (bg_cap > 0) pmax = (pmax > 0) ? std::min(pmax, bg_cap) : bg_cap;
         }
+        const int queued_waiters = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
+        const int active_slots = active_decode_slots();
+        ss.piece_calls = strata::poly::cuda_agg_idle_solo_piece_calls(
+            ss.piece_calls, bg_slice, preempt_writing, piece_was_no_preempt, is_dense, cached, active_slots,
+            queued_waiters + ((has_co_set || !ss.co_read.empty()) ? 1 : 0), engine.cuda_agg_win_outer_cap(),
+            engine.max_rows());
 #if defined(STRATA_GPU_METAL)
         if (!bg_slice && !preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0 &&
             strata::poly::metal_detail::metal_fp16_slice_gemm_enabled()) {
             pmax = std::min<int64_t>(engine.max_rows(), int64_t(4096));
-        } else if (!bg_slice) {
-            const int queued_waiters = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
-            pmax = strata::poly::batch_dense_solo_piece_max(
-                pmax, preempt_writing, piece_was_no_preempt, is_dense,
-                slots.empty() ? 1 : engine.sequences(), engine.max_rows(),
-                active_decode_slots(), queued_waiters, strata::poly::dense_solo_full_piece_enabled());
-        }
-#else
-        if (!bg_slice) {
-            const int queued_waiters = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
-            pmax = strata::poly::batch_dense_solo_piece_max(
-                pmax, preempt_writing, piece_was_no_preempt, is_dense,
-                slots.empty() ? 1 : engine.sequences(), engine.max_rows(),
-                active_decode_slots(), queued_waiters, strata::poly::dense_solo_full_piece_enabled());
-        }
+        } else
 #endif
+        if (!bg_slice) {
+            pmax = strata::poly::batch_dense_solo_piece_max(
+                pmax, preempt_writing, piece_was_no_preempt, is_dense,
+                slots.empty() ? 1 : engine.sequences(), engine.max_rows(),
+                active_slots, queued_waiters, strata::poly::dense_solo_full_piece_enabled());
+        }
         ss.piece_max_tokens = pmax;
     };
     // The BSTOPs waiting: one for an active slot stops it.  One for the slot being admitted stays queued, and is
@@ -10557,7 +10555,7 @@ int serve(Session& ss) {
                     }
                     on_resumed = [&](int64_t lead_resumed) {
                         if (lead_resumed > 0 && ss.prefill_slice.config().ul_min_chunk > 0) {
-                            set_prefill_piece(0, lead_resumed);
+                            set_prefill_piece(0, lead_resumed, !co_set.empty());
                         }
                         if (!engine.basinkv_paged()) {
                             bco_split_planned_first_most = INT64_MAX;
@@ -10749,7 +10747,7 @@ int serve(Session& ss) {
                 }
                 maybe_emit_cache();
                 req_no_preempt_ms = 0.0;
-                set_prefill_piece(0);
+                set_prefill_piece(0, 0, !co_set.empty());
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
@@ -10853,7 +10851,8 @@ int serve(Session& ss) {
                             pp_prev_at = at;
                             piece_start_at = at;
                             piece_t0 = Clock::now();
-                            if (at > 0 && ss.prefill_slice.config().ul_min_chunk > 0) set_prefill_piece(0, at);
+                            if (at > 0 && ss.prefill_slice.config().ul_min_chunk > 0)
+                                set_prefill_piece(0, at, !co_set.empty());
                             if (ss.trace_events) {
                                 pp_prev_at = at;
                                 pp_prev_st = engine.stats();

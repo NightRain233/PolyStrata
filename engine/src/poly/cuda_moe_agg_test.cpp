@@ -35,10 +35,10 @@ void test_flag_parser() {
     check(!cuda_moe_agg_flag_on("true"), "flag 'true' -> false");
     check(!cuda_moe_agg_flag_on(" 1"), "flag ' 1' -> false");
 
-    // STRATA_POLY_CUDA_AGG_WIN_OUTER parser: default cap 16384 (RING_STAGE=0) and ring cap 20480 (RING_STAGE>0)
+    // STRATA_POLY_CUDA_AGG_WIN_OUTER parser: default cap 16384 (RING_STAGE=0) and ring cap 65536 (RING_STAGE>0)
     using strata::poly::kCudaAggWinOuterMax;
     using strata::poly::kCudaAggWinOuterRingMax;
-    check(kCudaAggWinOuterMax == 16384 && kCudaAggWinOuterRingMax == 20480, "win_outer cap constants");
+    check(kCudaAggWinOuterMax == 16384 && kCudaAggWinOuterRingMax == 65536, "win_outer cap constants");
     check(parse_cuda_agg_win_outer(nullptr) == 0, "win_outer nullptr -> 0");
     check(parse_cuda_agg_win_outer("") == 0, "win_outer empty -> 0");
     check(parse_cuda_agg_win_outer("0") == 0, "win_outer '0' -> 0");
@@ -57,12 +57,14 @@ void test_flag_parser() {
     check(parse_cuda_agg_win_outer("17408", kCudaAggWinOuterRingMax) == 17408, "win_outer ring '17408' -> 17408");
     check(parse_cuda_agg_win_outer("18432", kCudaAggWinOuterRingMax) == 18432, "win_outer ring '18432' -> 18432");
     check(parse_cuda_agg_win_outer("20480", kCudaAggWinOuterRingMax) == 20480, "win_outer ring '20480' -> 20480");
-    check(parse_cuda_agg_win_outer("20481", kCudaAggWinOuterRingMax) == 20480,
-          "win_outer ring '20481' clamped -> 20480");
-    check(parse_cuda_agg_win_outer("99999", kCudaAggWinOuterRingMax) == 20480,
-          "win_outer ring '99999' clamped -> 20480");
-    check(parse_cuda_agg_win_outer("999999999999999999999999", kCudaAggWinOuterRingMax) == 20480,
-          "win_outer ring huge digits clamped -> 20480");
+    check(parse_cuda_agg_win_outer("32768", kCudaAggWinOuterRingMax) == 32768, "win_outer ring '32768' -> 32768");
+    check(parse_cuda_agg_win_outer("65536", kCudaAggWinOuterRingMax) == 65536, "win_outer ring '65536' -> 65536");
+    check(parse_cuda_agg_win_outer("65537", kCudaAggWinOuterRingMax) == 65536,
+          "win_outer ring '65537' clamped -> 65536");
+    check(parse_cuda_agg_win_outer("99999", kCudaAggWinOuterRingMax) == 65536,
+          "win_outer ring '99999' clamped -> 65536");
+    check(parse_cuda_agg_win_outer("999999999999999999999999", kCudaAggWinOuterRingMax) == 65536,
+          "win_outer ring huge digits clamped -> 65536");
     check(parse_cuda_agg_win_outer("512") == 2048, "win_outer '512' clamped -> 2048");
     check(parse_cuda_agg_win_outer("2") == 2048, "win_outer '2' clamped -> 2048");
     check(parse_cuda_agg_win_outer("999999999999999999999999abc") == 0, "win_outer huge digits + garbage -> 0");
@@ -1556,27 +1558,268 @@ void test_ring_stage_unpinned_eligibility() {
         }
     }
 
-    // 2. Exhaustive truth table for cuda_agg_ring_cap_multi_window_eligible across n_wins in {0, 1, 2, 4, 8}
-    //    and want_win_outer in {false, true} (Case B !want_win_outer must never cap multi-window stage_bytes_).
+    // 2. Exhaustive truth table for cuda_agg_ring_cap_multi_window_eligible across n_wins in {0, 1, 2, 4, 8},
+    //    want_win_outer in {false, true}, and pinned_multi_win_cap in {false, true}:
+    //    - Default pinned_multi_win_cap=false preserves exact original behavior (pinned multi-window = false).
+    //    - pinned_multi_win_cap=true enables multi-window cap for pinned-mirror Window-Outer tiers only.
     static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, true, 0, true));
     static_assert(cuda_agg_ring_cap_multi_window_eligible(true, false, 1, false));
     static_assert(cuda_agg_ring_cap_multi_window_eligible(true, false, 1, true));
     static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, false, 4, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, false, 4, false));
     static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, true, 4, true));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(true, false, 4, true, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, false, 4, false, true));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(true, true, 4, true, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, false, 4, true, true));
     static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, false, 4, true));
     static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, true, 4, false));
     static_assert(cuda_agg_ring_cap_multi_window_eligible(false, true, 4, true));
     for (int pin = 0; pin <= 1; ++pin) {
         for (int async_opt = 0; async_opt <= 1; ++async_opt) {
             for (int wo = 0; wo <= 1; ++wo) {
-                for (size_t n_wins : {size_t(0), size_t(1), size_t(2), size_t(4), size_t(8)}) {
-                    const bool expected = (n_wins == 1) || (n_wins > 1 && wo != 0 && pin == 0 && async_opt != 0);
-                    check(cuda_agg_ring_cap_multi_window_eligible(pin != 0, async_opt != 0, n_wins, wo != 0) == expected,
-                          "cuda_agg_ring_cap_multi_window_eligible 4D truth table");
+                for (int pmw = 0; pmw <= 1; ++pmw) {
+                    for (size_t n_wins : {size_t(0), size_t(1), size_t(2), size_t(4), size_t(8)}) {
+                        const bool expected =
+                            (n_wins == 1) ||
+                            (n_wins > 1 && wo != 0 &&
+                             ((pin == 0 && async_opt != 0) || (pin != 0 && pmw != 0)));
+                        check(cuda_agg_ring_cap_multi_window_eligible(pin != 0, async_opt != 0, n_wins, wo != 0,
+                                                                      pmw != 0) == expected,
+                              "cuda_agg_ring_cap_multi_window_eligible 5D truth table");
+                    }
                 }
             }
         }
     }
+}
+
+void test_adaptive_win_outer_dx_alias_and_idle_solo() {
+    using namespace strata::poly;
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kGiB = size_t(1) << 30;
+    constexpr size_t kPerTok = 45140u;  // 4*2048*4 (r) + 2048*4 (fo) + 4*4 (tail) + 8*8 (ids/wts) + 4100 (xq)
+    constexpr size_t kFixed = 32u * kMiB;
+
+    check(cuda_agg_win_outer_per_tok_bytes(4, 2048, 4, 8, 4100u, true) == kPerTok,
+          "win_outer_per_tok_bytes: direct_quant=true matches r+fo+tail+idw+xq");
+    check(cuda_agg_win_outer_per_tok_bytes(4, 2048, 4, 8, 4100u, false) == kPerTok + 2048u * 4u,
+          "win_outer_per_tok_bytes: direct_quant=false adds xn_");
+
+    // 1. plan_cuda_agg_adaptive_win_outer()
+    {
+        CudaAggBorrowBudget b{};
+        b.base_win_outer_cap = 0;
+        const auto p0 = plan_cuda_agg_adaptive_win_outer(b);
+        check(p0.win_outer_cap == 0 && !p0.use_bf16_r && p0.projected_borrow_bytes == 0,
+              "adaptive win_outer: base<=0 -> {0, false, 0}");
+    }
+    // Solo 24 GiB partial-cache tier -> full 32768, use_bf16_r=false, fixed_overhead accounted
+    {
+        CudaAggBorrowBudget b{};
+        b.prompt_tokens = 65536;
+        b.base_win_outer_cap = 32768;
+        b.max_rows = 1024;
+        b.is_solo_no_active_decode = true;
+        b.has_pinned_mirror = true;
+        b.allow_bf16_r = false;
+        b.free_vram_bytes = 256u * kMiB;
+        b.resident_cache_bytes = 18u * kGiB;
+        b.bulk_pin_lent_bytes = 2u * kGiB;
+        b.max_borrow_ratio = 0.08;
+        b.per_tok_bytes = kPerTok;
+        b.fixed_overhead_bytes = kFixed;
+        const auto p = plan_cuda_agg_adaptive_win_outer(b);
+        check(p.win_outer_cap == 32768 && !p.use_bf16_r, "adaptive win_outer: solo 24G partial -> 32768, !use_bf16_r");
+        check(p.projected_borrow_bytes == kFixed + 32768u * kPerTok - 256u * kMiB,
+              "adaptive win_outer: solo 24G partial projected_borrow_bytes includes fixed_overhead");
+    }
+    // Concurrent decode (!is_solo_no_active_decode) -> strictly ZERO borrowing on ALL tiers (incl. <=20480)
+    {
+        CudaAggBorrowBudget b{};
+        b.prompt_tokens = 65536;
+        b.base_win_outer_cap = 32768;
+        b.max_rows = 1024;
+        b.is_solo_no_active_decode = false;
+        b.has_pinned_mirror = true;
+        b.free_vram_bytes = 4u * kGiB;
+        b.resident_cache_bytes = 18u * kGiB;
+        b.bulk_pin_lent_bytes = 12u * kGiB;
+        b.per_tok_bytes = kPerTok;
+        b.fixed_overhead_bytes = kFixed;
+        const auto p = plan_cuda_agg_adaptive_win_outer(b);
+        check(p.win_outer_cap == 20480 && !p.use_bf16_r && p.projected_borrow_bytes == 0,
+              "adaptive win_outer: concurrent decode capped <= 20480 with 0 borrow when VRAM ample");
+
+        // Concurrent decode with 0 free VRAM -> 0 borrowing (drops Window-Outer) even on <=20480 tier
+        b.base_win_outer_cap = 18432;
+        b.free_vram_bytes = 0;
+        const auto p_zero = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_zero.win_outer_cap == 0 && p_zero.projected_borrow_bytes == 0,
+              "adaptive win_outer: concurrent decode on <=20480 tier with 0 free VRAM -> 0 borrow");
+
+        // Concurrent decode with partial free VRAM (512 MiB) -> fits strictly in free VRAM, 0 borrow
+        b.free_vram_bytes = 512u * kMiB;
+        const auto p_fit = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_fit.win_outer_cap == 10240 && p_fit.projected_borrow_bytes == 0,
+              "adaptive win_outer: concurrent decode fits strictly within free VRAM (0 borrow)");
+
+        b.base_win_outer_cap = 32768;
+        b.per_tok_bytes = 0;
+        const auto p_nobytes = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_nobytes.win_outer_cap == 20480 && p_nobytes.projected_borrow_bytes == 0,
+              "adaptive win_outer: concurrent decode per_tok=0 still capped <= 20480");
+    }
+    // No pinned mirror OR bulk_pin_lent_bytes == 0 -> strictly ZERO borrowing (never falls back to hot_guard_cap)
+    {
+        CudaAggBorrowBudget b{};
+        b.prompt_tokens = 65536;
+        b.base_win_outer_cap = 32768;
+        b.max_rows = 1024;
+        b.is_solo_no_active_decode = true;
+        b.has_pinned_mirror = false;
+        b.free_vram_bytes = 0;
+        b.resident_cache_bytes = 18u * kGiB;
+        b.bulk_pin_lent_bytes = 4u * kGiB;
+        b.per_tok_bytes = kPerTok;
+        b.fixed_overhead_bytes = kFixed;
+        const auto p_nopin = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_nopin.win_outer_cap == 0 && p_nopin.projected_borrow_bytes == 0,
+              "adaptive win_outer: has_pinned_mirror=false forces 0 borrow");
+
+        b.has_pinned_mirror = true;
+        b.bulk_pin_lent_bytes = 0;
+        const auto p_nolent = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_nolent.win_outer_cap == 0 && p_nolent.projected_borrow_bytes == 0,
+              "adaptive win_outer: bulk_pin_lent_bytes=0 forces 0 borrow");
+
+        b.free_vram_bytes = 2u * kGiB;
+        const auto p_free = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_free.win_outer_cap == 32768 && p_free.projected_borrow_bytes == 0,
+              "adaptive win_outer: bulk_pin_lent_bytes=0 with ample free VRAM uses free VRAM (0 borrow)");
+    }
+    // Tight free_vram_bytes + small resident_cache (WDDM streaming tier) -> graceful shrink to 8192 or 0
+    {
+        CudaAggBorrowBudget b{};
+        b.prompt_tokens = 32768;
+        b.base_win_outer_cap = 32768;
+        b.max_rows = 1024;
+        b.is_solo_no_active_decode = true;
+        b.has_pinned_mirror = true;
+        b.free_vram_bytes = 256u * kMiB;
+        b.resident_cache_bytes = 2u * kGiB;  // 8% = 163.8 MiB; total = 419.8 MiB; tok_budget = 387.8 MiB -> 8192
+        b.bulk_pin_lent_bytes = 512u * kMiB;
+        b.max_borrow_ratio = 0.08;
+        b.per_tok_bytes = kPerTok;
+        b.fixed_overhead_bytes = kFixed;
+        const auto p = plan_cuda_agg_adaptive_win_outer(b);
+        check(p.win_outer_cap == kCudaAggWinOuterDefault && !p.use_bf16_r &&
+                  p.projected_borrow_bytes <= (size_t) ((double) (2u * kGiB) * 0.08),
+              "adaptive win_outer: tight WDDM streaming tier shrinks gracefully to 8192 within borrow cap");
+
+        // Even tighter: below minimum 8192 footprint -> disables Window-Outer (0) with 0 borrow
+        b.free_vram_bytes = 64u * kMiB;
+        const auto p_tight = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_tight.win_outer_cap == 0 && p_tight.projected_borrow_bytes == 0,
+              "adaptive win_outer: below-floor WDDM streaming tier disables Window-Outer without over-borrowing");
+    }
+    // Top-92% hot-expert guard (max_borrow_ratio=0.08) + bulk_pin_lent_bytes cap + ratio clamping
+    {
+        CudaAggBorrowBudget b{};
+        b.prompt_tokens = 65536;
+        b.base_win_outer_cap = 32768;
+        b.max_rows = 1024;
+        b.is_solo_no_active_decode = true;
+        b.has_pinned_mirror = true;
+        b.free_vram_bytes = 0;
+        b.resident_cache_bytes = 10u * kGiB;  // 8% = 819.2 MiB; minus 32 MiB fixed = 787.2 MiB -> 17,408
+        b.bulk_pin_lent_bytes = 10u * kGiB;
+        b.max_borrow_ratio = 0.08;
+        b.per_tok_bytes = kPerTok;
+        b.fixed_overhead_bytes = kFixed;
+        const auto p = plan_cuda_agg_adaptive_win_outer(b);
+        check(p.win_outer_cap == 17408 && (p.win_outer_cap % 1024) == 0 && !p.use_bf16_r &&
+                  p.projected_borrow_bytes <= (size_t) ((double) (10u * kGiB) * 0.08),
+              "adaptive win_outer: 8% hot-expert guard shrinks 32768 -> 17408 within cap");
+
+        // Tighter bulk_pin_lent_bytes caps further (512 MiB - 32 MiB fixed = 480 MiB -> 10,240)
+        b.bulk_pin_lent_bytes = 512u * kMiB;
+        const auto p_lent = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_lent.win_outer_cap == 10240 && p_lent.projected_borrow_bytes <= 512u * kMiB,
+              "adaptive win_outer: bulk_pin_lent_bytes caps borrow to 10240");
+
+        // Negative ratio clamps to 0 -> 0 borrow (Window-Outer off at 0 free VRAM)
+        b.bulk_pin_lent_bytes = 10u * kGiB;
+        b.max_borrow_ratio = -0.5;
+        const auto p_neg = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_neg.win_outer_cap == 0 && p_neg.projected_borrow_bytes == 0,
+              "adaptive win_outer: negative ratio clamps to 0 -> 0 borrow");
+        b.max_borrow_ratio = 0.99;  // clamps to 0.15 -> 1.5 GiB -> >= 32768
+        const auto p_hi = plan_cuda_agg_adaptive_win_outer(b);
+        check(p_hi.win_outer_cap == 32768 &&
+                  p_hi.projected_borrow_bytes <= (size_t) ((double) (10u * kGiB) * 0.15),
+              "adaptive win_outer: >0.15 ratio clamped to 0.15");
+    }
+
+    // 2. cuda_agg_idle_solo_piece_calls()
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 32768, 1024) == 32);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 20480, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 18432, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 1, 0, 32768, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 1, 32768, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, true, 0, 0, 32768, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, true, false, false, false, false, 0, 0, 32768, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, true, false, false, false, 0, 0, 32768, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, true, false, false, 0, 0, 32768, 1024) == 8);
+    static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, true, false, 0, 0, 32768, 1024) == 8);
+    check(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 32768, 1024) == 32,
+          "idle_solo_piece_calls: idle solo + 32768/1024 -> 32");
+    check(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 20480, 1024) == 8,
+          "idle_solo_piece_calls: win_outer==20480 preserves base=8");
+    check(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 18432, 1024) == 8,
+          "idle_solo_piece_calls: <=20480 WDDM tier preserves base=8");
+    check(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 1, 0, 32768, 1024) == 8,
+          "idle_solo_piece_calls: active_decode_slots>0 preserves base=8");
+    check(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 1, 32768, 1024) == 8,
+          "idle_solo_piece_calls: queued/BCO waiters>0 preserves base=8");
+    check(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 0, 1024) == 8,
+          "idle_solo_piece_calls: win_outer=0 preserves base=8");
+    check(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 32768, 0) == 8,
+          "idle_solo_piece_calls: max_rows=0 preserves base=8");
+
+    // 3. dx_ alias / tab_rr_cap / tc_max_rr_cap / prepin_marks helpers
+    static_assert(cuda_agg_tab_rr_cap(8192, true, true) == 32768);
+    static_assert(cuda_agg_tab_rr_cap(8192, true, false) == 8192);
+    static_assert(cuda_agg_tab_rr_cap(8192, false, true) == 8192);
+    static_assert(cuda_agg_prepin_marks_target(0) == 0);
+    static_assert(cuda_agg_prepin_marks_target(1) == 0);
+    static_assert(cuda_agg_prepin_marks_target(2) == 1);
+    static_assert(cuda_agg_prepin_marks_target(5) == 4);
+    static_assert(cuda_agg_prepin_marks_target(12) == 4);
+    check(cuda_agg_tc_max_rr_cap(256, 32u * kMiB, 12u) == 32768, "tc_max_rr_cap 32 MiB -> 32768");
+    check(cuda_agg_tc_max_rr_cap(256, 256u * 12u, 12u) == 0, "tc_max_rr_cap tiny scratch -> 0");
+    {
+        const auto lay32k = compute_cuda_agg_vram_layout(32768, 2048, 4, 8, 256, 32768, 128u, 32768u * 2304u,
+                                                         false, 32, 4u * 1024u * 2048u, true, false);
+        check(cuda_agg_max_rr_cap_for_tab_slot(lay32k.tab_slot_bytes, 256, 32768, 128u) == 32768,
+              "max_rr_cap_for_tab_slot exact round-trip at 32768");
+        const auto lay8k = compute_cuda_agg_vram_layout(32768, 2048, 4, 8, 256, 8192, 128u, 32768u * 2304u,
+                                                        false, 32, 4u * 1024u * 2048u, true, false);
+        const int cap8k = cuda_agg_max_rr_cap_for_tab_slot(lay8k.tab_slot_bytes, 256, 32768, 128u);
+        const auto lay_fit = compute_cuda_agg_vram_layout(32768, 2048, 4, 8, 256, cap8k, 128u, 32768u * 2304u,
+                                                          false, 32, 4u * 1024u * 2048u, true, false);
+        const auto lay_over = compute_cuda_agg_vram_layout(32768, 2048, 4, 8, 256, cap8k + 1, 128u, 32768u * 2304u,
+                                                           false, 32, 4u * 1024u * 2048u, true, false);
+        check(cap8k >= 8192 && cap8k <= 8192 + 16 && lay_fit.tab_slot_bytes <= lay8k.tab_slot_bytes &&
+                  lay_over.tab_slot_bytes > lay8k.tab_slot_bytes,
+              "max_rr_cap_for_tab_slot returns exact tight upper bound fitting tab_slot_bytes");
+    }
+    const auto ap_tc = resolve_cuda_agg_dx_alias_mode(8192, true, 32768, false, 0);
+    check(ap_tc.mode == 1 && ap_tc.eff_rr_cap == 32768, "dx_alias mode 1 TC -> 32768");
+    const auto ap_nv = resolve_cuda_agg_dx_alias_mode(8192, false, 0, true, 16384);
+    check(ap_nv.mode == 2 && ap_nv.eff_rr_cap == 16384, "dx_alias mode 2 NVFP4 -> 16384");
+    const auto ap_none = resolve_cuda_agg_dx_alias_mode(8192, true, 4096, true, 8192);
+    check(ap_none.mode == 0 && ap_none.eff_rr_cap == 8192, "dx_alias no benefit -> mode 0 baseline");
 }
 
 }  // namespace
@@ -1593,6 +1836,7 @@ int main() {
     test_ring_stage_cap_and_async_return_policy();
     test_residency_policy();
     test_ring_stage_unpinned_eligibility();
+    test_adaptive_win_outer_dx_alias_and_idle_solo();
     std::printf("poly_cuda_moe_agg_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

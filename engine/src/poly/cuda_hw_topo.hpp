@@ -429,9 +429,9 @@ struct CudaTierDefaults {
     bool q8_tma_bk64_narrow = false;        // STRATA_POLY_Q8_TMA_BK64_NARROW (flags_hi bit 54)
 
     // Phase 4b/4c graduated Bucket A integer/scalar fields
-    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
+    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
-    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 512 on sm89-24g-linux-partial)
+    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 128 on sm89-24g-linux-partial)
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
@@ -1006,8 +1006,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_moe_agg = true;
         d.cuda_moe_kquant_tc = true;
         d.cuda_agg_ring_stage = 3;
-        d.cuda_agg_ring_stage_cap_mib = 512;
-        d.cuda_agg_win_outer = 20480;
+        d.cuda_agg_ring_stage_cap_mib = 128;
+        d.cuda_agg_win_outer = 32768;
         d.cuda_agg_embed_bcast = true;
         d.cuda_agg_defer_save = true;
         d.bulk_pin_mirror = true;
@@ -1021,6 +1021,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.batch_partial_gdn_ro = true;
         d.bulk_pin_cuda_agg_loan = true;
         d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
+        if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.gr_norm_q8_fused = true;
+            d.gr_q8_down_inject_pair = true;
+        }
         // Kept strictly OFF on sm89-24g-linux-partial based on hardware measurements:
         // cuda_agg_async_stage / cuda_agg_async_overlap (regresses prefill with pinned bulk mirror),
         // coalesce_warm_unread (regresses multi-turn warm-prefix TTFT), and stage_lend_decode /
@@ -1233,8 +1239,13 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_muse_batch_df2 = (batch <= 8);
                 d.nvfp4_prefill_mode = 0;
             }
-        } else if (topo.host_ram_bytes >= (uint64_t(48) << 30)) {
-            d.vram_reserve_cap_mib = 768;
+        } else {
+            if (!is_muse_glimmer && !dump) {
+                d.gr_norm_q8_fused = true;
+            }
+            if (topo.host_ram_bytes >= (uint64_t(48) << 30)) {
+                d.vram_reserve_cap_mib = 768;
+            }
         }
         return d;
     }

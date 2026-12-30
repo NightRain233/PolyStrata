@@ -963,21 +963,21 @@ void Engine::build_mirror() {
                 cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg() && !all_cached() && !split_ &&
                 rows_ > 0 && buf_rows_ > 0 && n_embd_ > 0 && n_used_ > 0 && n_expert_ > 0) {
                 const bool agg_wo = (cuda_agg_win_outer_cap_ > 0);
-                const int agg_win_rows =
-                    agg_wo ? std::max(cuda_agg_win_outer_cap_, rows_) : std::max(kCudaAggMaxWindow, rows_);
-                const int agg_rr_cap = rows_ * n_used_;
-                const size_t agg_xq_bytes = Mmq::q8_bytes(agg_win_rows, n_embd_);
-                const size_t agg_part_floats =
-                    (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * (size_t) n_embd_;
-                const int eff_prompt_rows = prompt_lends_ ? prompt_cap_rows_ : rows_;
-                const int64_t dx_cap = (int64_t) eff_prompt_rows * (int64_t) n_used_;
+                const int agg_win_rows = agg_wo ? std::max(cuda_agg_win_outer_cap_, rows_) : std::max(kCudaAggMaxWindow, rows_);
                 const bool direct_quant = (cuda_agg_ring_stage_ > 0) && cuda_agg_direct_quant_ok();
+                const int agg_rr_cap = cuda_agg_tab_rr_cap(rows_ * n_used_, agg_wo, direct_quant);
+                const size_t agg_xq_bytes = Mmq::q8_bytes(agg_win_rows, n_embd_);
+                const size_t agg_part_floats = (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * (size_t) n_embd_;
+                const int64_t dx_cap = (int64_t) (prompt_lends_ ? prompt_cap_rows_ : rows_) * (int64_t) n_used_;
                 const bool need_xn = !direct_quant && agg_wo && ((int64_t) agg_win_rows > dx_cap);
                 const size_t agg_loan = bulk_pin_cuda_agg_loan_bytes(
                     cuda_moe_agg_enabled_, all_cached(), split_, cuda_agg_win_outer_cap_, rows_, n_embd_,
                     agg_tail_state_floats(), n_used_, n_expert_, agg_rr_cap, agg_xq_bytes, agg_part_floats,
                     cuda_agg_defer_save_enabled(), (size_t) Mmq::kIdsTail, need_xn);
-                lent = detail::bulk_pin_sat_add(lent, agg_loan);
+                const size_t kv_margin = bulk_pin_kv_growth_margin_bytes(
+                    true, cuda_moe_agg_enabled_, all_cached(), split_, (int) opt_.max_context, kv_step_bytes(),
+                    cuda_detail::cuda_host_total_ram_bytes(), kv_grow());
+                lent = detail::bulk_pin_sat_add(lent, detail::bulk_pin_sat_add(agg_loan, kv_margin));
             }
 #endif
             if (lent > 0) {
@@ -1122,11 +1122,9 @@ void Engine::build_mirror() {
         }
         const double pin_ms = ms_since(t_pin);
 
-        size_t kept_cold = 0;
-        size_t kept_lent = 0;
-        size_t used_slabs = 0;
+        size_t kept_cold = 0, kept_lent = 0, used_slabs = 0, kept_lent_bytes = 0;
         const size_t plan_kept_bytes =
-            plan_bulk_pin_keep_prefix(plan, n_registered, kept_cold, kept_lent, &used_slabs);
+            plan_bulk_pin_keep_prefix(plan, n_registered, kept_cold, kept_lent, &used_slabs, &kept_lent_bytes);
         if (plan_kept_bytes == 0 || (kept_cold + kept_lent) == 0 || used_slabs == 0) {
             free_bulk_pin_slabs(slabs);
             bulk_pin_.clear_metadata();
@@ -1168,6 +1166,7 @@ void Engine::build_mirror() {
         }
         bulk_pin_.slabs = std::move(slabs);
         bulk_pin_.total_bytes = kept_bytes;
+        bulk_pin_.lent_bytes = kept_lent_bytes;
         for (const BulkPinLayerPlan& lp : plan.layers) {
             if (!bulk_pin_layer_registered(lp, used_slabs)) continue;
             const Layer& L = layers_[(size_t) lp.il];

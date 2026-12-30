@@ -148,17 +148,19 @@ constexpr bool effective_gr_norm_q8_opt_in(bool gr_norm_on, bool bf16_act_on,
 }
 
 /// Pure host eligibility predicate for native BF16 prefill residual & intermediate activations.
-/// Requires both opt-in flags, non-capturing single-GPU non-looped standard prefill (n >= kPrefillBf16ActMinTokens),
-/// and Qwen4 HC-4 (n_embd=2048, hc_lr=256, hc_dim=8192) geometry.
+/// Requires both opt-in flags, non-capturing single-GPU non-looped prefill (n >= kPrefillBf16ActMinTokens),
+/// and Qwen4 HC-4 (n_embd=2048, hc_lr=256, hc_dim=8192) geometry. Permitted under layer_major_read when
+/// !in_co_read (pack exits flush live BF16 residual back to r_ before switching packs).
 constexpr bool should_use_prefill_bf16_act(bool bf16_act_env, bool fuse_q8p_env,
                                            bool recording, bool dump, bool split, bool loop_on,
                                            bool has_cvec, bool rows_of, bool halves, bool in_co_read,
                                            bool layer_major_read, bool hc_fp8_active,
                                            int n, int hc, int n_embd, int hc_lr, int hc_dim) noexcept {
+    (void) layer_major_read;
     return bf16_act_env && fuse_q8p_env &&
            !recording && !dump && !split && !loop_on &&
            !has_cvec && !rows_of && !halves && !in_co_read &&
-           !layer_major_read && !hc_fp8_active &&
+           !hc_fp8_active &&
            n >= kPrefillBf16ActMinTokens && hc == 4 && n_embd == 2048 && hc_lr == 256 && hc_dim == 8192;
 }
 
