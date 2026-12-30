@@ -30,6 +30,7 @@ struct QsaA10DenseNvfp4SplitArgs {
     device const void* pfx_k_nvfp4;
     device const void* pfx_v_nvfp4;
     device const void* at;
+    device const void* tree_masks;
     device void*       part_acc;
     device void*       part_m;
     device void*       part_l;
@@ -43,7 +44,7 @@ struct QsaA10DenseNvfp4SplitArgs {
     float              scale;
     int                pad;
 };
-static_assert(sizeof(QsaA10DenseNvfp4SplitArgs) == 112, "QsaA10DenseNvfp4SplitArgs size mismatch");
+static_assert(sizeof(QsaA10DenseNvfp4SplitArgs) == 120, "QsaA10DenseNvfp4SplitArgs size mismatch");
 
 struct QsaA10DenseNvfp4MergeArgs {
     device const void* part_acc;
@@ -57,11 +58,11 @@ struct QsaA10DenseNvfp4MergeArgs {
 };
 static_assert(sizeof(QsaA10DenseNvfp4MergeArgs) == 48, "QsaA10DenseNvfp4MergeArgs size mismatch");
 
-// 0-TGSM 0-barrier dense causal NVFP4-G16 split-K core for dim == 256, G in [1, 8].
+// 0-TGSM 0-barrier dense causal / Tree16 NVFP4-G16 split-K core for dim == 256, G in [1, 8].
 // Grid: {rows, n_kv, n_splits}, Threads: {32 * G, 1, 1} (1 SIMD group per Q head).
 // Each lane l in 0..31 owns 8 contiguous dims d0 = l * 8 .. l * 8 + 7 (16B packed nibbles -> 4B/lane).
 // All G warps in a TG read the same K/V rows for (kvh, c_start..c_end) via core-local L1 cache.
-template <bool HAS_RING, bool FAST_EXP, bool HAS_COW>
+template <bool HAS_RING, bool FAST_EXP, bool HAS_COW, bool HAS_TREE>
 inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
                                           uint3 group, uint tid) {
     const int  qi       = int(group.x);
@@ -80,7 +81,14 @@ inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
 
     device const long* at = static_cast<device const long*>(a.at);
     const long base_pos   = at ? *at : a.pos;
-    const long n_valid    = max(base_pos + long(qi) + 1l, 0l);
+    if (HAS_TREE && base_pos < 0l) {
+        if (lane == 0u) {
+            part_m[slot] = -INFINITY;
+            part_l[slot] = 0.0f;
+        }
+        return;
+    }
+    const long n_valid    = HAS_TREE ? max(base_pos + long(a.rows), 0l) : max(base_pos + long(qi) + 1l, 0l);
     const long c_start    = (n_valid * long(split_id)) / long(a.n_splits);
     const long c_end      = (n_valid * long(split_id + 1)) / long(a.n_splits);
 
@@ -91,6 +99,8 @@ inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
         }
         return;
     }
+
+    const ushort my_mask = HAS_TREE ? static_cast<device const ushort*>(a.tree_masks)[qi] : ushort(0u);
 
     const uint d0 = lane * 8u;
     device const float* qh = static_cast<device const float*>(a.q) +
@@ -122,12 +132,26 @@ inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
         uint  knv[4];
         uchar knvs[4];
         bool  in_pfx_arr[4];
+        bool  vis_arr[4];
         ulong row_arr[4];
 
         // 1. Issue all 4 K loads back-to-back.
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             const long key_idx = c + long(b);
+            bool vis = true;
+            if (HAS_TREE && key_idx >= base_pos) {
+                const uint rel = uint(key_idx - base_pos);
+                vis = (rel < 16u) && (((my_mask >> rel) & 1u) != 0u);
+            }
+            vis_arr[b] = vis;
+            if (HAS_TREE && !vis) {
+                knv[b]        = 0u;
+                knvs[b]       = uchar(0u);
+                in_pfx_arr[b] = false;
+                row_arr[b]    = 0ul;
+                continue;
+            }
             if (HAS_COW) {
                 const bool in_pfx = (pfx_len > 0l && key_idx < pfx_len);
                 long r_idx = in_pfx ? key_idx : (key_idx - pfx_len);
@@ -158,11 +182,15 @@ inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
         float s[4];
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
-            const float4 k0   = float4(dense_nvfp4_unpack4_half(knv[b] & 0xFFFFu));
-            const float4 k1   = float4(dense_nvfp4_unpack4_half(knv[b] >> 16u));
-            const float  ks_f = float(dense_nvfp4_ue4m3_to_half(knvs[b]));
-            const float  d    = (dot(q0, k0) + dot(q1, k1)) * ks_f;
-            s[b] = simd_sum(d) * scale_log2e;
+            if (HAS_TREE && !vis_arr[b]) {
+                s[b] = -INFINITY;
+            } else {
+                const float4 k0   = float4(dense_nvfp4_unpack4_half(knv[b] & 0xFFFFu));
+                const float4 k1   = float4(dense_nvfp4_unpack4_half(knv[b] >> 16u));
+                const float  ks_f = float(dense_nvfp4_ue4m3_to_half(knvs[b]));
+                const float  d    = (dot(q0, k0) + dot(q1, k1)) * ks_f;
+                s[b] = simd_sum(d) * scale_log2e;
+            }
         }
 
         // 3. Issue all 4 V loads BEFORE softmax exp2 to hide V load latency.
@@ -170,7 +198,10 @@ inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
         uchar vnvs[4];
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
-            if (HAS_COW) {
+            if (HAS_TREE && !vis_arr[b]) {
+                vnv[b]  = 0u;
+                vnvs[b] = uchar(0u);
+            } else if (HAS_COW) {
                 device const uchar* v_seg = in_pfx_arr[b] ? v_pfx : v_sfx;
                 if (v_seg != nullptr) {
                     device const uchar* vp = v_seg + row_arr[b] * row_stride + kv_head_off;
@@ -223,6 +254,10 @@ inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
 
     // Exact 1-key tail loop for remainder 0..3 keys.
     for (; c < c_end; ++c) {
+        if (HAS_TREE && c >= base_pos) {
+            const uint rel = uint(c - base_pos);
+            if (rel >= 16u || (((my_mask >> rel) & 1u) == 0u)) continue;
+        }
         uint  knv = 0u, vnv = 0u;
         uchar knvs = uchar(0u), vnvs = uchar(0u);
         if (HAS_COW) {
@@ -291,31 +326,43 @@ inline void q4_a10_dense_nvfp4_split_core(constant QsaA10DenseNvfp4SplitArgs& a,
     }
 }
 
-template <bool HAS_RING, bool FAST_EXP, bool HAS_COW>
+template <bool HAS_RING, bool FAST_EXP, bool HAS_COW, bool HAS_TREE>
 kernel void q4_a10_dense_nvfp4_split_kernel(constant QsaA10DenseNvfp4SplitArgs& a [[buffer(0)]],
                                             uint3 group [[threadgroup_position_in_grid]],
                                             uint tid [[thread_index_in_threadgroup]]) {
-    q4_a10_dense_nvfp4_split_core<HAS_RING, FAST_EXP, HAS_COW>(a, group, tid);
+    q4_a10_dense_nvfp4_split_core<HAS_RING, FAST_EXP, HAS_COW, HAS_TREE>(a, group, tid);
 }
 
 template [[host_name("q4_a10_dense_nvfp4_split")]]
-kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, false, false>)
-    q4_a10_dense_nvfp4_split_kernel<false, false, false>;
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, false, false, false>)
+    q4_a10_dense_nvfp4_split_kernel<false, false, false, false>;
 template [[host_name("q4_a10_dense_nvfp4_split_fexp")]]
-kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, true, false>)
-    q4_a10_dense_nvfp4_split_kernel<false, true, false>;
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, true, false, false>)
+    q4_a10_dense_nvfp4_split_kernel<false, true, false, false>;
 template [[host_name("q4_a10_dense_nvfp4_split_ring")]]
-kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, false, false>)
-    q4_a10_dense_nvfp4_split_kernel<true, false, false>;
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, false, false, false>)
+    q4_a10_dense_nvfp4_split_kernel<true, false, false, false>;
 template [[host_name("q4_a10_dense_nvfp4_split_ring_fexp")]]
-kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, true, false>)
-    q4_a10_dense_nvfp4_split_kernel<true, true, false>;
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, true, false, false>)
+    q4_a10_dense_nvfp4_split_kernel<true, true, false, false>;
 template [[host_name("q4_a10_dense_nvfp4_split_cow")]]
-kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, false, true>)
-    q4_a10_dense_nvfp4_split_kernel<true, false, true>;
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, false, true, false>)
+    q4_a10_dense_nvfp4_split_kernel<true, false, true, false>;
 template [[host_name("q4_a10_dense_nvfp4_split_cow_fexp")]]
-kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, true, true>)
-    q4_a10_dense_nvfp4_split_kernel<true, true, true>;
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<true, true, true, false>)
+    q4_a10_dense_nvfp4_split_kernel<true, true, true, false>;
+template [[host_name("q4_a10_dense_nvfp4_split_tree16")]]
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, false, false, true>)
+    q4_a10_dense_nvfp4_split_kernel<false, false, false, true>;
+template [[host_name("q4_a10_dense_nvfp4_split_tree16_fexp")]]
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, true, false, true>)
+    q4_a10_dense_nvfp4_split_kernel<false, true, false, true>;
+template [[host_name("q4_a10_dense_nvfp4_split_tree16_cow")]]
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, false, true, true>)
+    q4_a10_dense_nvfp4_split_kernel<false, false, true, true>;
+template [[host_name("q4_a10_dense_nvfp4_split_tree16_cow_fexp")]]
+kernel decltype(q4_a10_dense_nvfp4_split_kernel<false, true, true, true>)
+    q4_a10_dense_nvfp4_split_kernel<false, true, true, true>;
 
 // 1-warp 0-TGSM 0-barrier FP32 merge: Grid {n_head, rows, 1}, Threads 32, n_splits in [1, 64].
 // NaN/Inf safe: guards empty/all-masked splits (m_max == -INFINITY or l_sum == 0 -> outputs 0.0f).

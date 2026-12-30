@@ -11966,6 +11966,8 @@ void Qwen4::on_before_capture() {
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     q4_qsa_a10_nvfp4_mpp_warm_pipelines();
+    if (nvfp4_kv() && n_qsa_slots_ > 0 && opt_.batch > 1)
+        q4_qsa_a10_nvfp4_mpp_warm_stream(st_, std::min(std::max(buf_rows_, 32), 64), n_kv_);
     q4_qsa_a10_q8_mpp_warm_pipelines();
     q4_qsa_score_r256_warm_pipelines();
     poly::warm_gr_a10_b32_pipelines();
@@ -12995,16 +12997,12 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             }
         }
 #endif
+#if defined(STRATA_GPU_METAL)
+        ok_fdec = dispatch_qsa_dense_tree16_metal(S, pos, n, at, tree_pfx_p);
+#endif
         if (!ok_fdec) {
             const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
-#if defined(STRATA_GPU_METAL)
-            if (tree16_verify_ && d_tree16_) {
-                q4_tree16_build_dense_sel(d_tree16_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
-            } else
-#endif
-            {
-                q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
-            }
+            q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
             bool ok_v3 = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             if (q4_qsa_v3_enabled()) {
@@ -14690,8 +14688,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         const bool use_nvfp4_mpp_full =
             nv4 && any_sparse && !store_only &&
             n >= 1 && n <= metal_detail::QsaA10SeqsDevDesc::kMaxRows &&
-            metal_qsa_a10_nvfp4_mpp_enabled() &&
-            !gpu::stream_capturing(static_cast<gpu::Stream>(st_));
+            metal_qsa_a10_nvfp4_mpp_enabled();
         metal_detail::QsaA10SeqsDevDesc nvfp4_mpp_descs[metal_detail::QsaA10SeqsDevDesc::kMaxRows];
         bool nvfp4_mpp_any_pfx_kv = false;
         int nvfp4_mpp_max_room = 1;

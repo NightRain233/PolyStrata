@@ -35,6 +35,14 @@ bool q4_qsa_a10_dense_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const ui
                                 bool whole, const long long* at, int room, int ring, float* ml_out,
                                 const QsaKv2Seg* pfx);
 
+/// Gated Apple10 dense Tree16 NVFP4-G16 attention launcher (rows in [1, 16], ring == 0, live device `tree_masks[16]`).
+/// Reuses caller-provided part_buf (0 dynamic allocations, 100% Metal ICB Graph capture-safe with mutable `tree_masks`).
+bool q4_qsa_a10_dense_nvfp4_tree16_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                       int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
+                                       int dim, int n_head, int n_kv, float scale, void* stream,
+                                       const long long* at, int room, int ring,
+                                       const QsaKv2Seg* pfx, const uint16_t* tree_masks);
+
 namespace metal_detail {
 
 /// Embedded/read MSL source for qsa_a10_dense_nvfp4.metal (for compile-checks and parity tests).
@@ -46,18 +54,25 @@ bool qsa_a10_dense_nvfp4_ready() noexcept;
 /// Lazily compiles the 3 fast-exp (metal::fast::exp2) dense NVFP4 split pipelines + merge (0 B GPU alloc).
 bool qsa_a10_dense_nvfp4_fexp_ready() noexcept;
 
+/// Lazily compiles the 2 Tree16 exact-exp2 dense NVFP4 split pipelines + merge (0 B GPU alloc).
+bool qsa_a10_dense_nvfp4_tree16_ready() noexcept;
+
+/// Lazily compiles the 2 Tree16 fast-exp dense NVFP4 split pipelines + merge (0 B GPU alloc).
+bool qsa_a10_dense_nvfp4_tree16_fexp_ready() noexcept;
+
 /// Closed-form adaptive split count for dense NVFP4 attention (ICB-static, 0 extra VRAM).
 /// Returns 0 if geometry or part_floats is ineligible; otherwise clamped to [1, 32].
 int qsa_a10_dense_nvfp4_pick_splits(int rows, int n_head, int n_kv, int dim,
                                     int64_t max_keys, size_t part_floats, int gpu_cores) noexcept;
 
 /// Direct raw launcher for unit parity on BOTH non-Apple10 and Apple10, bypassing policy/topology gates
-/// while enforcing all shape, alignment, CoW, and part_buf bounds guards.
+/// while enforcing all shape, alignment, CoW, tree_masks, and part_buf bounds guards.
 bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                              int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
                              int dim, int n_head, int n_kv, float scale, void* stream,
                              bool whole, const long long* at, int room, int ring, float* ml_out,
-                             const QsaKv2Seg* pfx, bool fexp = false, int force_splits = 0);
+                             const QsaKv2Seg* pfx, bool fexp = false, int force_splits = 0,
+                             const uint16_t* tree_masks = nullptr);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

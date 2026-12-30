@@ -1497,6 +1497,8 @@ private:
     void dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, const Q4GdnRoSeqs& segs, int n, bool q_wo);
     void dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& S, bool use_qsa_sel,
                                             const long long* at, int n);
+    bool dispatch_qsa_dense_tree16_metal(const CacheSlot& S, int64_t pos, int n,
+                                         const long long* at, const QsaKv2Seg* tree_pfx_p);
     void dispatch_qsa_dense_sel_tree16(int blk_off, int n_blk, const long long* at);
     void dispatch_qsa_sparse_score_tree16(const Block& B, int blk_off, int off, int end, bool any_pfx,
                                           int max_blocks_all, int score_stride, size_t iq,
