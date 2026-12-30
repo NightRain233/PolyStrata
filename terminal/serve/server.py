@@ -17040,7 +17040,11 @@ class Service:
         fetched = (
             self._note_unreadable_tool_images(messages, cancel, release_after=False, telemetry=vision_telemetry)
             if has_uncached_non_tool_images
-            else self._note_unreadable_tool_images(messages, cancel, defer_grow=True)
+            else (
+                self._note_unreadable_tool_images(messages, cancel, defer_grow=True)
+                if has_tool_images
+                else self._note_unreadable_tool_images(messages, cancel)
+            )
         )
         if prefetched_images:
             fetched.update(prefetched_images)
