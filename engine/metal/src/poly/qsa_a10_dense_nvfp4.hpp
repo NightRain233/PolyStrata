@@ -1,6 +1,7 @@
-// metal/src/poly/qsa_a10_dense_nvfp4.hpp - Apple10 Ultra high-occupancy 0-TGSM 0-barrier Split-K
-// dense causal NVFP4-G16 attention fast path for q4_attend_nvfp4 (rows <= 16, dim == 256, G <= 8; e.g. QSA dense regime ctx <= 2048).
-// Gated behind existing metal_qsa_a10_fast_enabled() + is_apple10_ultra_96g_tier() + !metal_force_m3_enabled()
+// metal/src/poly/qsa_a10_dense_nvfp4.hpp - Apple10 Pro (>=64 GiB) & Ultra (>=96 GiB) high-occupancy
+// 0-TGSM 0-barrier Split-K dense causal NVFP4-G16 attention fast path for q4_attend_nvfp4
+// (rows <= 16, dim == 256, G <= 8; e.g. QSA dense regime ctx <= 2048).
+// Gated behind existing metal_qsa_a10_fast_enabled() + metal_tier_defaults_now().qsa_a10_dense_nvfp4 + !metal_force_m3_enabled()
 // (+0 new switches; allocates 0 GPU bytes and compiles 0 pipelines on all non-whitelisted tiers or when disabled).
 #pragma once
 
@@ -16,7 +17,7 @@
 
 namespace strata::poly {
 
-/// Runtime policy predicate: true iff Apple10 Ultra (>=96 GiB) dense NVFP4 fast path is enabled and ready.
+/// Runtime policy predicate: true iff verified Apple10 Pro (>=64 GiB) or Ultra (>=96 GiB) dense NVFP4 fast path is enabled and ready.
 /// Respects STRATA_METAL_AUTOTUNE=0, STRATA_METAL_QSA_A10_FAST=0, STRATA_METAL_FORCE_M3=1, and hardware-tier whitelist.
 bool metal_qsa_a10_dense_nvfp4_enabled() noexcept;
 

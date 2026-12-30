@@ -431,6 +431,7 @@ struct MetalTierDefaults {
     bool gdn_step_adjoint = false;        // STRATA_METAL_GDN_STEP_ADJOINT
     bool qsa_a10_nvfp4_seqs = false;      // STRATA_METAL_QSA_A10_NVFP4_SEQS
     bool qsa_a10_nvfp4_mpp = false;       // STRATA_METAL_QSA_A10_NVFP4_MPP
+    bool qsa_a10_dense_nvfp4 = false;     // Apple10 Split-K dense NVFP4 QSA attend (verified apple10-64g+ & apple10-ultra-96g+ default-ON; gated by STRATA_METAL_AUTOTUNE, STRATA_METAL_FORCE_M3=0, and STRATA_METAL_QSA_A10_FAST)
     bool pack_head_nvfp4 = false;         // STRATA_METAL_PACK_HEAD_NVFP4
     bool pack_head_cow_par = false;       // STRATA_METAL_PACK_HEAD_COW_PAR
     bool copy_seq_df2_batch = false;      // STRATA_METAL_COPY_SEQ_DF2_BATCH
@@ -479,7 +480,7 @@ struct MetalTierDefaults {
     bool a10_1pass_fuse = false;          // STRATA_METAL_A10_1PASS_FUSE
     bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
     bool gpu_topk = false;                // STRATA_POLY_GPU_TOPK
-    bool metal_kv_cow = false;            // STRATA_METAL_KV_COW
+    bool metal_kv_cow = false;            // STRATA_METAL_KV_COW (verified apple10-64g+ & apple10-ultra-96g+ default-ON)
     bool df2_causal_trim_blk = false;     // STRATA_METAL_DF2_CAUSAL_TRIM_BLK
     bool solo_tree16_residual = false;    // STRATA_METAL_TREE_VERIFY=2 (solo residual Tree16-Leviathan)
     bool want_leviathan = false;          // STRATA_POLY_LEVIATHAN

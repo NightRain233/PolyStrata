@@ -398,7 +398,7 @@ bool metal_qsa_a10_dense_nvfp4_enabled() noexcept {
     if (ov > 0) return metal_detail::qsa_a10_dense_nvfp4_ready();
     if (!gpu::metal::optimize()) return false;
     if (metal_detail::metal_force_m3_enabled()) return false;
-    if (!metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) return false;
+    if (!metal_detail::metal_tier_defaults_now().qsa_a10_dense_nvfp4) return false;
     if (!metal_qsa_a10_fast_enabled()) return false;
     return metal_detail::qsa_a10_dense_nvfp4_ready();
 }

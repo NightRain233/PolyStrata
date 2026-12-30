@@ -223,23 +223,47 @@ int test_synthetic_policy_and_guards(g::Stream s) {
     md::set_hw_topo_override_for_test(&a9_m3);
     expect(!p::metal_qsa_a10_dense_nvfp4_enabled(), "Apple9 M3 24G must stay OFF");
 
-    // 2b. Unmeasured Apple10 SKUs (apple10-m5-16g 10c/16G and apple10-64g+ 20c/64G):
-    // must stay OFF even when autotune=1 and qsa_a10_fast=1 (strict hardware-tier whitelist).
-    md::MetalHwTopo a10_m5_16g{};
-    a10_m5_16g.is_apple10 = true;
-    a10_m5_16g.is_apple11 = false;
-    a10_m5_16g.gpu_gen = 17;
-    a10_m5_16g.gpu_cores = 10;
-    a10_m5_16g.host_ram_bytes = uint64_t(16) << 30;
-    md::set_hw_topo_override_for_test(&a10_m5_16g);
+    // 2b. Excluded/unmeasured Apple10 SKUs (apple10-m5-16g 8c/16G, apple10-stream-base 10c/16G,
+    //     and unmeasured apple10-base-64g+ 32c/64G): must stay OFF even with autotune=1 & qsa_a10_fast=1.
+    md::MetalHwTopo a10_m5_8c_16g{};
+    a10_m5_8c_16g.is_apple10 = true;
+    a10_m5_8c_16g.is_apple11 = false;
+    a10_m5_8c_16g.gpu_gen = 17;
+    a10_m5_8c_16g.gpu_cores = 8;
+    a10_m5_8c_16g.host_ram_bytes = uint64_t(16) << 30;
+    md::set_hw_topo_override_for_test(&a10_m5_8c_16g);
     md::set_metal_autotune_override_for_test(1);
     md::set_metal_force_m3_override_for_test(0);
     p::metal_qsa_a10_dense_nvfp4_set_override(-1);
     p::metal_qsa_a10_fast_set_override(1);
     expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
-           "apple10-m5-16g (10c, 16 GiB) must stay OFF even with autotune=1 & qsa_a10_fast=1");
+           "apple10-m5-16g (8c, 16 GiB) must stay OFF even with autotune=1 & qsa_a10_fast=1");
     p::q4_qsa_a10_dense_nvfp4_warm_pipelines();
 
+    md::MetalHwTopo a10_10c_16g{};
+    a10_10c_16g.is_apple10 = true;
+    a10_10c_16g.is_apple11 = false;
+    a10_10c_16g.gpu_gen = 17;
+    a10_10c_16g.gpu_cores = 10;
+    a10_10c_16g.host_ram_bytes = uint64_t(16) << 30;
+    md::set_hw_topo_override_for_test(&a10_10c_16g);
+    expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
+           "apple10-stream-base (10c, 16 GiB) must stay OFF even with autotune=1 & qsa_a10_fast=1");
+    p::q4_qsa_a10_dense_nvfp4_warm_pipelines();
+
+    md::MetalHwTopo a10_base_32c_64g{};
+    a10_base_32c_64g.is_apple10 = true;
+    a10_base_32c_64g.is_apple11 = false;
+    a10_base_32c_64g.gpu_gen = 17;
+    a10_base_32c_64g.gpu_cores = 32;
+    a10_base_32c_64g.host_ram_bytes = uint64_t(64) << 30;
+    md::set_hw_topo_override_for_test(&a10_base_32c_64g);
+    expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
+           "apple10-base-64g+ (32c, 64 GiB) must stay OFF even with autotune=1 & qsa_a10_fast=1");
+    p::q4_qsa_a10_dense_nvfp4_warm_pipelines();
+
+    // 2c. Verified Apple10 Pro 20c / 64 GiB (apple10-64g+): turns ON matching optimize() under autotune=1 & force_m3=0,
+    //     and respects AUTOTUNE=0, FORCE_M3=1, QSA_A10_FAST=0, and override(0) rollback.
     md::MetalHwTopo a10_pro_64g{};
     a10_pro_64g.is_apple10 = true;
     a10_pro_64g.is_apple11 = false;
@@ -247,9 +271,42 @@ int test_synthetic_policy_and_guards(g::Stream s) {
     a10_pro_64g.gpu_cores = 20;
     a10_pro_64g.host_ram_bytes = uint64_t(64) << 30;
     md::set_hw_topo_override_for_test(&a10_pro_64g);
+    p::metal_qsa_a10_dense_nvfp4_set_override(-1);
+    p::metal_qsa_a10_fast_set_override(-1);
+
+    md::set_metal_autotune_override_for_test(0);
+    md::set_metal_force_m3_override_for_test(0);
     expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
-           "apple10-64g+ (20c, 64 GiB) must stay OFF even with autotune=1 & qsa_a10_fast=1");
-    p::q4_qsa_a10_dense_nvfp4_warm_pipelines();
+           "apple10-64g+ (20c, 64 GiB) with AUTOTUNE=0 must be OFF");
+    p::metal_qsa_a10_fast_set_override(1);
+    expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
+           "apple10-64g+ (20c, 64 GiB) with AUTOTUNE=0 must stay OFF even if QSA_A10_FAST=1");
+
+    md::set_metal_autotune_override_for_test(1);
+    md::set_metal_force_m3_override_for_test(0);
+    p::metal_qsa_a10_fast_set_override(-1);
+    if (!env_qsa_fast_set) {
+        expect(p::metal_qsa_a10_dense_nvfp4_enabled() == opt,
+               "apple10-64g+ (20c, 64 GiB) 0-env default (autotune=1, force_m3=0) must match optimize()");
+    }
+
+    md::set_metal_force_m3_override_for_test(1);
+    expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
+           "apple10-64g+ (20c, 64 GiB) with FORCE_M3=1 must be OFF");
+
+    md::set_metal_force_m3_override_for_test(0);
+    p::metal_qsa_a10_fast_set_override(0);
+    expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
+           "apple10-64g+ (20c, 64 GiB) with QSA_A10_FAST=0 must be OFF");
+
+    p::metal_qsa_a10_fast_set_override(1);
+    expect(p::metal_qsa_a10_dense_nvfp4_enabled() == opt,
+           "apple10-64g+ (20c, 64 GiB) with QSA_A10_FAST=1 must match optimize()");
+
+    p::metal_qsa_a10_dense_nvfp4_set_override(0);
+    expect(!p::metal_qsa_a10_dense_nvfp4_enabled(),
+           "apple10-64g+ (20c, 64 GiB) with override(0) must force OFF");
+    p::metal_qsa_a10_dense_nvfp4_set_override(-1);
 
     // 3. Synthetic Apple10 Ultra 128 GiB & 256 GiB: turns ON, and respects AUTOTUNE=0, FORCE_M3=1, QSA_A10_FAST=0, and override.
     md::MetalHwTopo a10_ultra{};
@@ -306,6 +363,8 @@ int test_synthetic_policy_and_guards(g::Stream s) {
 
     // 5. Split-K closed-form saturation checks.
     const size_t part_ok = size_t(16) * 16u * 32u * size_t(kDim + 2);
+    expect(md::qsa_a10_dense_nvfp4_pick_splits(4, 16, 2, 256, 680, part_ok, 20) == 5,
+           "solo_600 rows=4 20c Pro should pick 5 splits (target_tgs=40, base_tgs=8)");
     expect(md::qsa_a10_dense_nvfp4_pick_splits(4, 16, 2, 256, 680, part_ok, 64) == 16,
            "solo_600 rows=4 64c should pick 16 splits (128 TGs)");
     expect(md::qsa_a10_dense_nvfp4_pick_splits(8, 16, 2, 256, 680, part_ok, 64) == 8,

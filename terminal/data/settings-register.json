@@ -28990,9 +28990,9 @@
    "since": null,
    "last_commit": "e21026de14",
    "last_date": "2026-12-23",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default OFF (0); set =1 to enable Metal 2-segment Copy-on-Write KV prefix slabs on Qwen4 (--kv-grow --metal-memory balanced) for --kv q8_0 (uniform-QSA layers) and --kv nvfp4 (QSA and dense layers including blk.40 MTP draft; fails closed on fp16/q4_0/ring/BasinKV).",
+   "note": "Metal 2-segment Copy-on-Write KV prefix slabs on Qwen4 (--kv-grow --metal-memory balanced) for --kv q8_0 (uniform-QSA layers) and --kv nvfp4 (QSA and dense layers including blk.40 MTP draft; fails closed on fp16/q4_0/ring/BasinKV). Default ON on verified Layer 2 apple10-64g+ and apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE (set =0, STRATA_METAL_FORCE_M3=1, or STRATA_METAL_AUTOTUNE=0 to roll back); opt-in (=1, default OFF) on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },

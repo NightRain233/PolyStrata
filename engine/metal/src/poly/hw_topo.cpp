@@ -611,6 +611,8 @@ void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {
     d.gr_a10_down_inj_simt_k8 = true;
     d.batch_mini_tree_m = 4;
     d.df2_batch_early_commit = true;
+    d.metal_kv_cow = true;
+    d.qsa_a10_dense_nvfp4 = true;
 }
 
 void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) noexcept {
@@ -661,7 +663,6 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.a10_1pass_fuse = true;
     d.qsa_nvfp4_pfx_f16 = true;
     d.gpu_topk = true;
-    d.metal_kv_cow = true;
     d.planar_moe_n16 = true;
     d.planar_moe_n16_midbatch = true;
     d.df2_causal_trim_blk = true;

@@ -930,17 +930,19 @@ void run_suite3_auto_child(const std::string& model_path) {
                                 /*graphs=*/false, /*draft=*/false, /*batch_mtp=*/false);
     auto eng = Engine::open(o);
     require(eng->supports_kv_cow_prefix() == expect_cow,
-            "Suite 3 auto: supports_kv_cow_prefix() must match tier default (ON on apple10-ultra-96g+, OFF elsewhere)");
+            "Suite 3 auto: supports_kv_cow_prefix() must match tier default (ON on verified apple10-64g+/apple10-ultra-96g+, OFF elsewhere)");
     if (expect_cow) {
-        require(eng->kv_cow_idx_block() > 0, "Suite 3 auto: Ultra 0-env must return kv_cow_idx_block > 0");
+        require(eng->kv_cow_idx_block() > 0,
+                "Suite 3 auto: verified apple10-64g+/apple10-ultra-96g+ 0-env must return kv_cow_idx_block > 0");
         eng->bind(0);
         auto prompt = make_tokens(256, 19);
         eval_chunked(*eng, prompt, false);
         const uint64_t sid = eng->capture_kv_cow_prefix(256, 256, nullptr);
         require(sid != 0 && eng->kv_cow_bound_id() == sid && eng->kv_cow_bound_len() == 256,
-                "Suite 3 auto: Ultra 0-env capture_kv_cow_prefix must succeed");
+                "Suite 3 auto: verified apple10-64g+/apple10-ultra-96g+ 0-env capture_kv_cow_prefix must succeed");
     } else {
-        require(eng->kv_cow_idx_block() == 0, "Suite 3 auto: non-Ultra 0-env must return kv_cow_idx_block == 0");
+        require(eng->kv_cow_idx_block() == 0,
+                "Suite 3 auto: non-verified-tier 0-env must return kv_cow_idx_block == 0");
     }
 }
 
@@ -992,7 +994,7 @@ int main(int argc, char** argv) {
         require(spawn_self_with_env(argv[0], {"--child-suite2", f256.path}, "1") == 0,
                 "Suite 2 Conversations NVFP4 CoW child failed");
 
-        std::printf("[Suite 3] AUTOTUNE=0 / FORCE_M3=1 / explicit COW=0 rollback & Ultra 0-env graduation...\n");
+        std::printf("[Suite 3] AUTOTUNE=0 / FORCE_M3=1 / explicit COW=0 rollback & verified apple10-64g+/apple10-ultra-96g+ 0-env graduation...\n");
         require(spawn_self_with_env(argv[0], {"--child-suite3", f256.path}, nullptr,
                                     {{"STRATA_METAL_AUTOTUNE", "0"}}) == 0,
                 "Suite 3 AUTOTUNE=0 rollback child failed");
@@ -1004,7 +1006,7 @@ int main(int argc, char** argv) {
                 "Suite 3 explicit COW=0 child failed");
         require(spawn_self_with_env(argv[0], {"--child-suite3-auto", f256.path}, nullptr,
                                     {{"STRATA_METAL_AUTOTUNE", "1"}, {"STRATA_METAL_FORCE_M3", "0"}}) == 0,
-                "Suite 3 Ultra 0-env auto child failed");
+                "Suite 3 verified apple10-64g+/apple10-ultra-96g+ 0-env auto child failed");
 
         if (g_failures > 0) {
             std::fprintf(stderr, "qwen4_nvfp4_cow_test FAILED (%d failures)\n", g_failures);
