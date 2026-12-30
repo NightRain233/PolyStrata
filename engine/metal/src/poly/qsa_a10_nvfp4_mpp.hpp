@@ -25,6 +25,11 @@ void metal_qsa_a10_nvfp4_pfx_f16_set_override(int v) noexcept;
 /// Pre-compile enabled NVFP4 MPP QSA pipelines (no-op when disabled; 0 GPU bytes).
 void q4_qsa_a10_nvfp4_mpp_warm_pipelines();
 
+/// Pre-warm per-stream Q_h (and optional homogeneous <=4K FP16 prefix scratch when `max_pfx_len > 0`
+/// and pfx_f16 is enabled) outside Metal graph capture so `R <= 64` inline `setBytes` calls capture
+/// with zero allocations. No-op (0 GPU bytes) when disabled or while `stream` is capturing.
+void q4_qsa_a10_nvfp4_mpp_warm_stream(void* stream, int max_rows, int n_kv, int max_pfx_len = 0) noexcept;
+
 /// Release any lazy descriptor-ring / Q_h / scratch allocations owned by `stream` (no-op when unused).
 void q4_qsa_a10_nvfp4_mpp_release_stream(void* stream) noexcept;
 
@@ -64,6 +69,9 @@ bool qsa_a10_nvfp4_pfx_f16_flag_on() noexcept;
 
 /// Lazily compiles the 2 homogeneous-prefix FP16 pre-dequant + pipelined FP16 prefix gather Metal 4 MPP kernels (0 B GPU alloc).
 bool qsa_a10_nvfp4_mpp_pfx_f16_ready() noexcept;
+
+/// Maximum paired group count carried inline via Metal `setBytes` (<= 4096 B, 0 host syncs, ICB-safe).
+inline constexpr int kQsaMppInlineMaxGroups = 64;
 
 /// Maximum prefix length (tokens), minimum group count, and transient FP16 scratch cap (16 MiB).
 inline constexpr int kQsaNvfp4PfxF16MaxLen = 4096;
@@ -113,6 +121,31 @@ bool qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_pfx_f16_raw(
     void* pfx_f16_buf, size_t pfx_f16_bytes,
     const void* pfx_k_nv4, const void* pfx_v_nv4, int pfx_len,
     const QsaA10SeqsGroupDesc* d_groups, int n_groups,
+    const void* const* kv_refs, size_t n_kv_refs,
+    int rows,
+    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+    const float* qg, void* out_xh, float* out_f32, void* q8_out,
+    float* part_buf, size_t part_floats,
+    int dim, int n_head, int n_kv, float scale, void* stream,
+    int force_splits = 0, bool merge_v2 = true);
+
+/// Direct raw inline-setBytes launchers (`n_groups <= kQsaMppInlineMaxGroups`, 0 descriptor ring, ICB-safe).
+bool qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_inline_raw(
+    const float* q, void* q_h_buf, size_t q_h_bytes,
+    const QsaA10SeqsGroupDesc* h_groups, int n_groups,
+    const void* const* kv_refs, size_t n_kv_refs,
+    int rows, bool use_cow,
+    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+    const float* qg, void* out_xh, float* out_f32, void* q8_out,
+    float* part_buf, size_t part_floats,
+    int dim, int n_head, int n_kv, float scale, void* stream,
+    int force_splits = 0, bool merge_v2 = true);
+
+bool qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_pfx_f16_inline_raw(
+    const float* q, void* q_h_buf, size_t q_h_bytes,
+    void* pfx_f16_buf, size_t pfx_f16_bytes,
+    const void* pfx_k_nv4, const void* pfx_v_nv4, int pfx_len,
+    const QsaA10SeqsGroupDesc* h_groups, int n_groups,
     const void* const* kv_refs, size_t n_kv_refs,
     int rows,
     const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,

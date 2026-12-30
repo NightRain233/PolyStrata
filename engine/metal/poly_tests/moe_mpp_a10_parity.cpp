@@ -978,15 +978,25 @@ int test_policy_and_zero_vram(g::Stream s) {
                    "apple10-64g+ autotune=0 warm must compile +0 N16 pipelines");
 
             md::set_metal_autotune_override_for_test(1);
-            for (const auto& t : {ultra_256g, max_128g, m5_16g, m4_16g, a11_256g}) {
-                md::set_hw_topo_override_for_test(&t);
-                expect(!p::metal_planar_moe_n16_flag_on(), "non-apple10-64g+ tier must keep PLANAR_MOE_N16 flag OFF");
-                expect(!p::metal_planar_moe_n16_enabled(), "non-apple10-64g+ tier must keep PLANAR_MOE_N16 disabled");
-            }
+            // apple10-ultra-96g+ graduates PLANAR_MOE_N16=2 (midbatch); Pro keeps mode=1.
             md::set_hw_topo_override_for_test(&ultra_256g);
+            expect(p::metal_planar_moe_n16_mode() == (has_m4 ? 2 : 0),
+                   "apple10-ultra-96g+ autotune=1 must enable PLANAR_MOE_N16 mode=2 iff Metal 4 MPP available");
+            expect(p::metal_planar_moe_n16_midbatch_flag_on() == has_m4,
+                   "apple10-ultra-96g+ autotune=1 must enable midbatch flag iff Metal 4 MPP available");
+            expect(p::metal_planar_moe_n16_enabled() == has_m4,
+                   "apple10-ultra-96g+ autotune=1 must enable PLANAR_MOE_N16 iff Metal 4 MPP available");
+
+            for (const auto& t : {max_128g, m5_16g, m4_16g, a11_256g}) {
+                md::set_hw_topo_override_for_test(&t);
+                expect(p::metal_planar_moe_n16_mode() == 0, "unverified tier must keep PLANAR_MOE_N16 mode=0");
+                expect(!p::metal_planar_moe_n16_flag_on(), "unverified tier must keep PLANAR_MOE_N16 flag OFF");
+                expect(!p::metal_planar_moe_n16_enabled(), "unverified tier must keep PLANAR_MOE_N16 disabled");
+            }
+            md::set_hw_topo_override_for_test(&max_128g);
             p::warm_moe_mpp_a10_pipelines();
             expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_rb,
-                   "non-apple10-64g+ (Ultra) warm must compile +0 N16 pipelines");
+                   "unverified tier (Max 128G) warm must compile +0 N16 pipelines");
 
             md::set_metal_force_m3_override_for_test(-1);
             md::set_metal_autotune_override_for_test(-1);

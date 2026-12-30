@@ -712,6 +712,51 @@ class SharedPrefixPreindexTests(unittest.TestCase):
             self.assertTrue(_wait_until(lambda: entry2.offset_checked, timeout=5.0))
             self.assertIsNotNone(entry2.cum_bytes)
 
+    def test_info_auto_shared_prefix_preindex_and_env_override(self):
+        from types import SimpleNamespace
+        from serve.server_parts.coalesce_auto import RESTART_FRESH_COALESCE_INFO_KEYS
+
+        self.assertIn("shared_prefix_preindex_auto", RESTART_FRESH_COALESCE_INFO_KEYS)
+        self.assertIn("shared_prefix_preindex_auto", StrataEngine._RESTART_FRESH_INFO_KEYS)
+
+        eng_ultra = SimpleNamespace(info={"shared_prefix_preindex_auto": 1})
+        eng_pro_muse = SimpleNamespace(info={"coalesce_shared_prefix_auto": 1, "coalesce_warm_unread_auto": 1})
+        eng_base = SimpleNamespace(info={})
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_SHARED_PREFIX_PREINDEX", None)
+            self.assertTrue(_shared_prefix_preindex_enabled(eng_ultra))
+            self.assertTrue(_shared_prefix_preindex_enabled(SimpleNamespace(decode=eng_ultra)))
+            self.assertTrue(_shared_prefix_preindex_enabled(SimpleNamespace(engines=[eng_ultra, eng_ultra])))
+            self.assertFalse(_shared_prefix_preindex_enabled(SimpleNamespace(engines=[eng_ultra, eng_base])))
+            self.assertFalse(_shared_prefix_preindex_enabled(eng_pro_muse))
+            self.assertFalse(_shared_prefix_preindex_enabled(eng_base))
+            self.assertFalse(_shared_prefix_preindex_enabled(None))
+
+            # Explicit env=0 disables even when engine advertises shared_prefix_preindex_auto=1
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_PREINDEX": "0"}, clear=False):
+                self.assertFalse(_shared_prefix_preindex_enabled(eng_ultra))
+
+            # Service._shared_prefix_tok_cache_put triggers background preindex via engine INFO (0 env)
+            tok = _make_mini_bpe_tokenizer()
+            svc = _make_service(tok)
+            svc._SP_PREINDEX_IDLE_S = 0.2
+            svc.engine.info = {"shared_prefix_preindex_auto": 1}
+            text, ids = _make_long_prompt(tok, min_tokens=2100, tag="auto")
+            svc._shared_prefix_tok_cache_put(text, (), ids)
+            entry = next(iter(svc._shared_prefix_tok_cache.values()))
+            self.assertTrue(_wait_until(lambda: entry.offset_checked, timeout=5.0))
+            self.assertIsNotNone(entry.cum_bytes)
+
+            # Explicit env=0 suppresses background preindex even with shared_prefix_preindex_auto=1
+            svc2 = _make_service(tok)
+            svc2.engine.info = {"shared_prefix_preindex_auto": 1}
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_PREINDEX": "0"}, clear=False):
+                svc2._shared_prefix_tok_cache_put(text, (), ids)
+                self.assertIsNone(svc2._sp_preindex_thread)
+                entry2 = next(iter(svc2._shared_prefix_tok_cache.values()))
+                self.assertFalse(entry2.offset_checked)
+
 
 if __name__ == "__main__":
     unittest.main()

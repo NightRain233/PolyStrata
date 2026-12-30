@@ -1691,4 +1691,37 @@ bool q4_qsa_a10_attend_solo_cow_try(const float* q, Kvq8 kq8, Kvq8 vq8, const Qs
                                   dim, n_head, n_kv, scale, stream);
 }
 
+bool q4_qsa_a10_attend_solo_nvfp4_cow_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                          const QsaKv2Seg* pfx, const int32_t* sel_ids, int sel_cap,
+                                          const int32_t* sel_count, const float* qg, void* out_xh,
+                                          float* out_f32, void* q8_out, float* part_buf, size_t part_floats,
+                                          int dim, int n_head, int n_kv, int rows, float scale, int ring,
+                                          void* stream) {
+    if (!metal_qsa_a10_solo_cow_enabled() || !metal_qsa_a10_fast_enabled() ||
+        !metal_qsa_a10_nvfp4_seqs_enabled() || !metal_qsa_a10_cow_enabled()) {
+        return false;
+    }
+    if (ring != 0 || rows < 1 || rows > 16 || rows > Q4MetalKvSeqs::kMax) return false;
+    if (dim != 256 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    if (!pfx || pfx->pfx_len <= 0 || !pfx->k_nvfp4 || !pfx->v_nvfp4) return false;
+    if ((k_nvfp4 == nullptr) != (v_nvfp4 == nullptr)) return false;
+    if (((uintptr_t(pfx->k_nvfp4) | uintptr_t(pfx->v_nvfp4)) & 3u) != 0u) return false;
+    if (k_nvfp4 && (((uintptr_t(k_nvfp4) | uintptr_t(v_nvfp4)) & 3u) != 0u)) return false;
+
+    Q4MetalKvSeqs seqs{};
+    seqs.n_rows = rows;
+    seqs.is_nvfp4 = 1;
+    seqs.is_q8 = 0;
+    for (int r = 0; r < rows; ++r) {
+        seqs.k_data[r] = const_cast<uint8_t*>(k_nvfp4);
+        seqs.v_data[r] = const_cast<uint8_t*>(v_nvfp4);
+        seqs.pfx_k_data[r] = pfx->k_nvfp4;
+        seqs.pfx_v_data[r] = pfx->v_nvfp4;
+        seqs.pfx_len[r] = pfx->pfx_len;
+    }
+    return q4_qsa_a10_attend_seqs(q, seqs, sel_ids, sel_cap, sel_count,
+                                  qg, out_xh, out_f32, q8_out, part_buf, part_floats,
+                                  dim, n_head, n_kv, scale, stream);
+}
+
 }  // namespace strata::poly

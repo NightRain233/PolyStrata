@@ -14,6 +14,8 @@
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/qsa_a10_dense_nvfp4.hpp"
+#include "../../metal/src/poly/qsa_a10_nvfp4_mpp.hpp"
 #endif
 
 #include <algorithm>
@@ -43,9 +45,16 @@ int Qwen4::batch_mini_tree_m_env() noexcept {
 
 int Qwen4::batch_tree16_m_env() noexcept {
     static const int env_val = []() noexcept {
-        return parse_batch_tree16_m_override(env::env_str("STRATA_POLY_BATCH_MINI_TREE_M"));
+        const char* raw = env::env_nonempty_str("STRATA_POLY_BATCH_MINI_TREE_M");
+        if (!raw) return -1;
+        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n' || *raw == '\v' || *raw == '\f') {
+            ++raw;
+        }
+        if (*raw == '\0') return -1;
+        return parse_batch_tree16_m_override(raw);
     }();
-    return env_val;
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_force_m3_enabled() ? 0 : metal_detail::metal_tier_defaults_now().batch_tree16_m;
 }
 
 int Qwen4::batch_mini_tree_width_env() noexcept {
@@ -287,8 +296,12 @@ void Qwen4::ensure_ro_step_batch_tree16() {
     if (d_inner_ > 0) {
         warm_batch_tree16_scratch(64u * (size_t) d_inner_ * sizeof(uint16_t), st_);
     }
+    if (nvfp4_kv() && n_qsa_slots_ > 0) {
+        q4_qsa_a10_nvfp4_mpp_warm_stream(st_, 64, n_kv_);
+    }
     if (gdn_step_adjoint_enabled()) {
         poly::warm_gdn_a10_seqs_tree_pipelines(gdn_state_bf16_);
+        poly::warm_batch_tree16_adjoint_pipelines(gdn_state_bf16_);
     }
     if (grew) {
         metal_invalidate_graphs();
@@ -410,12 +423,14 @@ void Qwen4::dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, cons
         throw std::runtime_error("Qwen4::gdn tree16: missing d_batch_trees16_ or row limit exceeded");
     const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
     int tree_ids[Q4GdnRoSeqs::kMaxSeqs]{};
+    bool seqs_valid = true;
     bool branch_ok_1disp = true;
     bool all_le8 = (d_batch_trees_ != nullptr && n < kStageRows);
     for (int si = 0; si < segs.n; ++si) {
         const int s = rows_of_[segs.first[si]].seq;
         tree_ids[si] = s;
         if (s < 0 || (size_t) s >= batch_tree16_hosts_.size()) {
+            seqs_valid = false;
             branch_ok_1disp = false;
             all_le8 = false;
             continue;
@@ -446,6 +461,20 @@ void Qwen4::dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, cons
                 lin_half(B.wo, gated_, ao_, n, wo_xh);
                 return;
             }
+        }
+    }
+    if (seqs_valid && !q_wo && gdn_step_adjoint_enabled() && wo_accepts_a10_half(B.wo, n) &&
+        B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
+        poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_)) {
+        drop_held_x();
+        if (void* wo_xh = poly::metal_batch_tree16_gdn_adjoint_ro_seqs(
+                qkv_gate_, beta_alpha_, fp(B.conv), segs,
+                rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                fp(B.dt), fp(B.a), fp(B.o_norm), gated_,
+                d_batch_trees16_, tree_ids,
+                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_)) {
+            lin_half(B.wo, gated_, ao_, n, wo_xh);
+            return;
         }
     }
     if (branch_ok_1disp && !q_wo && wo_accepts_a10_half(B.wo, n) &&
@@ -496,6 +525,34 @@ void Qwen4::dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& 
     q4_tree16_idx_stash_pool_seqs(idx_kraw_, fp(B.idx_k_norm), raw_rings, dst_kraw,
                                   use_qsa_sel ? nullptr : qsa_tree_spec_pool_, tdesc,
                                   idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
+}
+
+bool Qwen4::dispatch_qsa_dense_tree16_metal(const CacheSlot& S, int64_t pos, int n,
+                                            const long long* at, const QsaKv2Seg* tree_pfx_p) {
+    if (!tree16_verify_ || !d_tree16_) return false;
+    if (nvfp4_kv() &&
+        q4_qsa_a10_dense_nvfp4_tree16_try(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_,
+                                          head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                                          at, at ? room(n) : 0, 0, tree_pfx_p, d_tree16_->mask)) {
+        return true;
+    }
+    const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
+    q4_tree16_build_dense_sel(d_tree16_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
+    if (nvfp4_kv()) {
+        q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
+                            att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_,
+                            tree_pfx_p);
+    } else {
+        const bool q8 = codes_read();
+        const Kvq8 kq8 = q8 ? Kvq8{S.k_codes, S.k_scales, kv_rs_} : Kvq8{};
+        const Kvq8 vq8 = q8 ? Kvq8{S.v_codes, S.v_scales, kv_rs_} : Kvq8{};
+        const uint16_t* kc = q8 ? nullptr : S.keys;
+        const uint16_t* vc = q8 ? nullptr : S.vals;
+        q4_qsa_attend(q_, kc, vc, kq8, vq8, qsa_sel_ids_, tree_cap, qsa_sel_count_,
+                      att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_,
+                      tree_pfx_p);
+    }
+    return true;
 }
 
 void Qwen4::dispatch_qsa_dense_sel_tree16(int blk_off, int n_blk, const long long* at) {

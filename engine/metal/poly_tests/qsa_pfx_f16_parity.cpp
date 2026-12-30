@@ -1574,13 +1574,142 @@ int test_extra_coverage(std::mt19937& rng) {
                             int(cap_ok), cap_pfx_b);
                 ++bad;
             }
+
+            // (d) Warmed stream ICB capture + 3x replay on f16pfx inline path (0 allocs inside capture).
+            auto h_ids_d = make_sorted_sel_ids(rows, 2, 64, sfx_len, sel_cap, rng);
+            std::vector<int32_t> h_cnt_d(static_cast<size_t>(rows), 0);
+            for (int r = 0; r < rows; ++r) {
+                int c = 0;
+                const int32_t* rids = h_ids_d.data() + size_t(r) * size_t(sel_cap);
+                while (c < sel_cap && rids[c] >= 0) ++c;
+                h_cnt_d[size_t(r)] = c;
+            }
+            d_ids.put(h_ids_d.data(), h_ids_d.size() * sizeof(int32_t));
+            d_cnt.put(h_cnt_d.data(), h_cnt_d.size() * sizeof(int32_t));
+            auto h_groups = build_groups(h_descs);
+            Buffer d_groups(h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            d_groups.put(h_groups.data(), h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            const size_t f16_b = md::qsa_a10_nvfp4_mpp_pfx_f16_bytes(64, kNKv);
+            Buffer d_f16(f16_b);
+            const void* kv_refs[4] = {dpfx.k_buf.ptr, dpfx.v_buf.ptr, dsfx.k_buf.ptr, dsfx.v_buf.ptr};
+            ck(g::memset_device(d_ref.ptr, 0xFF, out_n * sizeof(float)));
+            const bool ok_f16_ref = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_pfx_f16_raw(
+                d_q.as<float>(), d_qh.ptr, qh_b, d_f16.ptr, f16_b,
+                dpfx.k_buf.ptr, dpfx.v_buf.ptr, 64,
+                d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                kv_refs, 4u, rows,
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                nullptr, nullptr, d_ref.as<float>(), nullptr,
+                d_part.as<float>(), part_floats, kDim, kNHead, kNKv, scale, s,
+                /*force_splits=*/cal_splits, /*merge_v2=*/true);
+            ck(g::stream_synchronize(s));
+            auto v_ref = d_ref.read<float>(out_n);
+
+            p::q4_qsa_a10_nvfp4_mpp_warm_stream(s_cap, rows, kNKv, 64);
+            const size_t warm_pfx_b = md::qsa_a10_nvfp4_mpp_stream_pfx_f16_bytes_for_test(s_cap);
+            const size_t alloc_before = g::metal::current_allocated_bytes();
+            g::Graph graph2 = nullptr;
+            ck(g::begin_capture(s_cap));
+            const bool cap2_ok = p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                d_q.as<float>(), h_descs.data(), rows, /*use_cow=*/true,
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                nullptr, nullptr, d_got.as<float>(), nullptr,
+                d_part.as<float>(), part_floats, kDim, kNHead, kNKv, scale, s_cap);
+            ck(g::end_capture(s_cap, &graph2));
+            const size_t alloc_after = g::metal::current_allocated_bytes();
+            if (!ok_f16_ref || warm_pfx_b != f16_b || !cap2_ok || !graph2 || alloc_after != alloc_before) {
+                std::printf("FAIL warmed f16pfx ICB capture: ref=%d warm=%zu/%zu cap=%d alloc %zu->%zu\n",
+                            int(ok_f16_ref), warm_pfx_b, f16_b, int(cap2_ok), alloc_before, alloc_after);
+                ++bad;
+                if (graph2) (void) g::graph_destroy(graph2);
+            } else {
+                g::GraphExec exec2 = nullptr;
+                ck(g::graph_instantiate(&exec2, graph2));
+                ck(g::graph_destroy(graph2));
+                for (int rep = 0; rep < 3; ++rep) {
+                    ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+                    ck(g::graph_launch(exec2, s_cap));
+                    ck(g::stream_synchronize(s_cap));
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof lbl, "warmed_f16pfx_icb_rep%d", rep);
+                    bad += check_bit_exact_f32(d_got.read<float>(out_n), v_ref, lbl);
+                }
+                ck(g::graph_exec_destroy(exec2));
+            }
+        }
+
+        // (e) Inline setBytes bit-exact parity for qdev_cow_f16pfx_inline across n_groups in {16, 24, 32, 64}.
+        {
+            HostNvfp4Pool hpfx = make_nvfp4_pool(256, kNKv, rng, 0.55f, false);
+            DevNvfp4Pool dpfx(hpfx);
+            const size_t f16_b = md::qsa_a10_nvfp4_mpp_pfx_f16_bytes(256, kNKv);
+            Buffer d_f16(f16_b);
+            const void* kv_refs[4] = {dpfx.k_buf.ptr, dpfx.v_buf.ptr, dsfx.k_buf.ptr, dsfx.v_buf.ptr};
+            for (int ng : {16, 24, 32, 64}) {
+                const int r_n = ng * 2;
+                const size_t o_n = size_t(r_n) * size_t(kNHead * kDim);
+                std::vector<float> hq = rand_vec(o_n, rng, -0.5f, 0.5f);
+                std::vector<md::QsaA10SeqsDevDesc> hd(static_cast<size_t>(r_n));
+                auto hids = make_sorted_sel_ids(r_n, 2, 256, sfx_len, sel_cap, rng);
+                std::vector<int32_t> hcnt(static_cast<size_t>(r_n), 0);
+                for (int r = 0; r < r_n; ++r) {
+                    hd[size_t(r)].k_data = dsfx.k_buf.ptr;
+                    hd[size_t(r)].v_data = dsfx.v_buf.ptr;
+                    hd[size_t(r)].pfx_k_data = dpfx.k_buf.ptr;
+                    hd[size_t(r)].pfx_v_data = dpfx.v_buf.ptr;
+                    hd[size_t(r)].pfx_len = 256;
+                    int c = 0;
+                    const int32_t* rp = hids.data() + size_t(r) * size_t(sel_cap);
+                    while (c < sel_cap && rp[c] >= 0) ++c;
+                    hcnt[size_t(r)] = c;
+                }
+                auto hg = build_groups(hd);
+                Buffer dq(hq);
+                Buffer dids(hids.size() * sizeof(int32_t));
+                dids.put(hids.data(), hids.size() * sizeof(int32_t));
+                Buffer dcnt(hcnt.size() * sizeof(int32_t));
+                dcnt.put(hcnt.data(), hcnt.size() * sizeof(int32_t));
+                Buffer dgrp(hg.size() * sizeof(md::QsaA10SeqsGroupDesc));
+                dgrp.put(hg.data(), hg.size() * sizeof(md::QsaA10SeqsGroupDesc));
+                const size_t qhb = md::qsa_a10_nvfp4_mpp_qh_bytes(r_n, kNKv);
+                Buffer dqh(qhb);
+                const size_t pf = size_t(r_n) * size_t(kNHead) * 4u * size_t(kDim + 2);
+                Buffer dp(pf * sizeof(float));
+                Buffer dr(o_n * sizeof(float)), di(o_n * sizeof(float));
+                ck(g::memset_device(dr.ptr, 0xFF, o_n * sizeof(float)));
+                ck(g::memset_device(di.ptr, 0xFF, o_n * sizeof(float)));
+
+                const bool ok_r = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_pfx_f16_raw(
+                    dq.as<float>(), dqh.ptr, qhb, d_f16.ptr, f16_b,
+                    dpfx.k_buf.ptr, dpfx.v_buf.ptr, 256,
+                    dgrp.as<md::QsaA10SeqsGroupDesc>(), ng, kv_refs, 4u, r_n,
+                    dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                    nullptr, nullptr, dr.as<float>(), nullptr,
+                    dp.as<float>(), pf, kDim, kNHead, kNKv, scale, s, 4, true);
+                const bool ok_i = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_pfx_f16_inline_raw(
+                    dq.as<float>(), dqh.ptr, qhb, d_f16.ptr, f16_b,
+                    dpfx.k_buf.ptr, dpfx.v_buf.ptr, 256,
+                    hg.data(), ng, kv_refs, 4u, r_n,
+                    dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                    nullptr, nullptr, di.as<float>(), nullptr,
+                    dp.as<float>(), pf, kDim, kNHead, kNKv, scale, s, 4, true);
+                ck(g::stream_synchronize(s));
+                if (!ok_r || !ok_i) {
+                    std::printf("FAIL f16pfx inline_raw ng=%d: ok_r=%d ok_i=%d\n", ng, int(ok_r), int(ok_i));
+                    ++bad;
+                    continue;
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof lbl, "f16pfx_inline_ng%d", ng);
+                bad += check_bit_exact_f32(di.read<float>(o_n), dr.read<float>(o_n), lbl);
+            }
         }
 
         p::metal_qsa_a10_nvfp4_pfx_f16_set_override(-1);
         p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
     }
 
-    std::printf("extra_coverage (G=4 pfx=1/15, regrow/shrink 1024->4080->512, stream_capturing): %s\n",
+    std::printf("extra_coverage (G=4 pfx=1/15, regrow/shrink 1024->4080->512, stream_capturing, f16pfx inline<=64 + warmed ICB): %s\n",
                 bad ? "FAIL" : "OK");
     return bad;
 }

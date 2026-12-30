@@ -36,6 +36,38 @@ struct SoloResidualTree16Result {
     SoloTree16Proposal prop[PolyTreeSpec16::kMaxN]{}; ///< prop[v] = exact q_j from which tokens[v] was drawn (v >= 1)
 };
 
+/// Pure tri-state parser for STRATA_METAL_TREE_VERIFY:
+/// - nullptr / "" / whitespace-only -> -1 (unset; follow tier default)
+/// - "1" / "on" / "true" (case-insensitive, trimmed) -> static_cast<int>(SoloTree16Mode::kGreedyOnly)
+/// - "2" / "residual" / "leviathan" (case-insensitive, trimmed) -> static_cast<int>(SoloTree16Mode::kResidual)
+/// - any other non-empty token ("0", "off", "false", invalid) -> static_cast<int>(SoloTree16Mode::kOff)
+inline int parse_metal_tree_verify_tri_env(const char* raw) noexcept {
+    if (!raw) return -1;
+    auto is_sp = [](unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_sp(static_cast<unsigned char>(*raw))) ++raw;
+    const char* end = raw;
+    while (*end) ++end;
+    while (end > raw && is_sp(static_cast<unsigned char>(end[-1]))) --end;
+    const size_t len = static_cast<size_t>(end - raw);
+    if (len == 0) return -1;
+    if (len >= 16) return static_cast<int>(SoloTree16Mode::kOff);
+
+    auto ieq = [&](const char* lower_lit) noexcept {
+        for (size_t i = 0; i < len; ++i) {
+            if (lower_lit[i] == '\0') return false;
+            const char c = raw[i];
+            const char lo = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lo != lower_lit[i]) return false;
+        }
+        return lower_lit[len] == '\0';
+    };
+    if (ieq("1") || ieq("on") || ieq("true")) return static_cast<int>(SoloTree16Mode::kGreedyOnly);
+    if (ieq("2") || ieq("residual") || ieq("leviathan")) return static_cast<int>(SoloTree16Mode::kResidual);
+    return static_cast<int>(SoloTree16Mode::kOff);
+}
+
 /// Parse STRATA_METAL_TREE_VERIFY:
 /// - nullptr / "" / "0" / "off" / "false" -> kOff
 /// - "1" / "on" / "true" -> kGreedyOnly (byte-identical legacy greedy Tree16)
@@ -45,6 +77,12 @@ SoloTree16Mode parse_metal_tree_verify_env(const char* raw) noexcept;
 
 /// True when process env STRATA_METAL_TREE_VERIFY parses to SoloTree16Mode::kResidual.
 bool metal_tree_verify_residual_env_enabled() noexcept;
+
+/// Effective Metal solo Tree16 mode: explicit non-empty STRATA_METAL_TREE_VERIFY > Metal tier default.
+SoloTree16Mode resolve_metal_tree_verify_mode() noexcept;
+
+/// True iff resolve_metal_tree_verify_mode() == SoloTree16Mode::kResidual.
+bool metal_tree_verify_residual_active() noexcept;
 
 /// Resolve target Tree16 node cap in {8, 12, 16}:
 /// - explicit STRATA_METAL_TREE_MAX_N: >=14 -> 16, >=10 -> 12, else 8

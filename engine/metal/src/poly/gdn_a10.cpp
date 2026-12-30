@@ -253,8 +253,9 @@ struct GdnRoSeqsS3Args {
 };
 static_assert(sizeof(GdnRoSeqsS3Args) == 48);
 
-// Lazy process-lifetime 2.0 MiB FP16 scratch shared by Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096).
-// Strictly 0 bytes allocated when STRATA_METAL_A10_SERIAL_FUSE is OFF or on non-Apple10; never allocates inside capture.
+// Lazy process-lifetime 2.0 MiB FP16 scratch shared by Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096)
+// and multi-sequence RO adjoint GDN decode at total_rows in 33..64. Strictly 0 bytes allocated when both
+// STRATA_METAL_A10_SERIAL_FUSE and R=33..64 adjoint paths are unused or on non-Apple10; never allocates inside capture.
 struct GdnSerialXhScratch {
     static constexpr uint64_t kMaxElems = 1048576ULL;
     static constexpr size_t kBytes = 2097152ULL;
@@ -478,15 +479,19 @@ bool gdn_a10_adjoint_seqs_ready(bool state_bf16 = false) noexcept {
             const char* lib = bf16 ? kLibNameAdjointSeqsBf16 : kLibNameAdjointSeqs;
             const auto& src = bf16 ? metal_detail::gdn_a10_adjoint_seqs_bf16_source()
                                    : metal_detail::gdn_a10_adjoint_seqs_source();
+            const char* k1 = bf16 ? "poly_a10_gdn_adjoint_seqs_s2_p1_bf16"
+                                  : "poly_a10_gdn_adjoint_seqs_s2_p1";
             const char* k16 = bf16 ? "poly_a10_gdn_adjoint_seqs_s2_p16_bf16"
                                    : "poly_a10_gdn_adjoint_seqs_s2_p16";
             const char* k8 = bf16 ? "poly_a10_gdn_adjoint_seqs_s2_p8_bf16"
                                   : "poly_a10_gdn_adjoint_seqs_s2_p8";
-            auto* p1 = strata::poly::metal_detail::pipeline(lib, src.c_str(),
+            auto* ps1 = strata::poly::metal_detail::pipeline(lib, src.c_str(),
                                             "poly_a10_gdn_conv_l2_gates_ro_seqs_tree_tgsm", err, /*fast_math=*/true);
+            auto* p1 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k1, err, /*fast_math=*/true);
             auto* p16 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k16, err, /*fast_math=*/true);
             auto* p8 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k8, err, /*fast_math=*/true);
-            return p1 != nullptr && gpu::metal::max_threads(p1) >= 128u &&
+            return ps1 != nullptr && gpu::metal::max_threads(ps1) >= 128u &&
+                   p1 != nullptr && gpu::metal::max_threads(p1) >= 128u &&
                    p16 != nullptr && gpu::metal::max_threads(p16) >= 128u &&
                    p8 != nullptr && gpu::metal::max_threads(p8) >= 128u;
         } catch (...) {
@@ -1602,18 +1607,19 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
                               void* out_xh, uint32_t* head_done,
                               const PolyTreeSpec* d_trees, const int* seq_ids,
                               int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream) {
-    if (p_tiles != 8 && p_tiles != 16) return false;
+    if (p_tiles != 1 && p_tiles != 8 && p_tiles != 16) return false;
     if (!gdn_a10_seqs_shape_fits(s_dim, v_heads, k_heads, total_rows)) return false;
     if (segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs) return false;
-    if (size_t(segs.n) * size_t(v_heads) > kHeadDoneWideCount) return false;
+    if (p_tiles != 1 && size_t(segs.n) * size_t(v_heads) > kHeadDoneWideCount) return false;
     if (!qkv_gate || !beta_alpha || !conv_w || !ro_raw_qkv || !ro_qkv || !ro_alpha || !ro_beta ||
-        !dt || !a_vec || !o_norm || !gated_io || !out_xh || !head_done) {
+        !dt || !a_vec || !o_norm || !out_xh) {
         return false;
     }
-    if (!is_aligned16(qkv_gate) || !is_aligned16(ro_qkv) || !is_aligned16(o_norm) ||
-        !is_aligned16(gated_io) || !is_aligned16(out_xh)) {
+    if (p_tiles != 1 && (!gated_io || !head_done)) return false;
+    if (!is_aligned16(qkv_gate) || !is_aligned16(ro_qkv) || !is_aligned16(o_norm) || !is_aligned16(out_xh)) {
         return false;
     }
+    if (p_tiles != 1 && !is_aligned16(gated_io)) return false;
 
     void* dp_trees = nullptr;
     if (d_trees != nullptr) {
@@ -1685,6 +1691,7 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
 
     if (!gdn_a10_adjoint_seqs_ready(state_bf16)) return false;
     g_adjoint_seqs_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+    dense_i8_clear_prequant_for_x(out_xh);
 
     const size_t qg_b = 4ULL * size_t(total_rows) * size_t(conv_dim + d_inner);
     const size_t ba_b = 4ULL * size_t(total_rows) * size_t(2 * v_heads);
@@ -1703,10 +1710,12 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
     const char* lib = state_bf16 ? kLibNameAdjointSeqsBf16 : kLibNameAdjointSeqs;
     const auto& src = state_bf16 ? gdn_a10_adjoint_seqs_bf16_source() : gdn_a10_adjoint_seqs_source();
     const char* s2_name = state_bf16
-                              ? ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8_bf16"
-                                                : "poly_a10_gdn_adjoint_seqs_s2_p16_bf16")
-                              : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8"
-                                                : "poly_a10_gdn_adjoint_seqs_s2_p16");
+                              ? ((p_tiles == 1) ? "poly_a10_gdn_adjoint_seqs_s2_p1_bf16"
+                                                : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8_bf16"
+                                                                  : "poly_a10_gdn_adjoint_seqs_s2_p16_bf16"))
+                              : ((p_tiles == 1) ? "poly_a10_gdn_adjoint_seqs_s2_p1"
+                                                : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8"
+                                                                  : "poly_a10_gdn_adjoint_seqs_s2_p16"));
 
     // Dispatch 1: Stage-1 TGSM conv4 + SiLU + L2 + gates across all sequences.
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -1739,10 +1748,10 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
              {uint32_t(conv_heads), uint32_t(segs.n), 1u}, 128u,
              {s1_ptrs, s1_nr, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
 
-    // Dispatch 2: Stage-2 multi-sequence adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
+    // Dispatch 2: Stage-2 multi-sequence adjoint query back-propagation + register (P=1) or vec4 (P=8/16) epilogue.
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t bytes = st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b +
-                               xh_b + (d_trees ? trees_b : 0ULL);
+        const uint64_t bytes = st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + qg_b + on_b +
+                               (p_tiles == 1 ? 0ULL : 2ULL * gated_b) + xh_b + (d_trees ? trees_b : 0ULL);
         const uint64_t flops = 4ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
@@ -1757,9 +1766,11 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
     s2_ptrs[s2_nr] = ro_alpha;  s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = ab_b;
     s2_ptrs[s2_nr] = ro_beta;   s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = ab_b;
     s2_ptrs[s2_nr] = o_norm;    s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = on_b;
-    s2_ptrs[s2_nr] = gated_io;  s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = gated_b;
     s2_ptrs[s2_nr] = out_xh;    s2_modes[s2_nr] = gpu::metal::Access::W;  s2_sizes[s2_nr++] = xh_b;
-    s2_ptrs[s2_nr] = head_done; s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = hd_b;
+    if (p_tiles != 1) {
+        s2_ptrs[s2_nr] = gated_io;  s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = gated_b;
+        s2_ptrs[s2_nr] = head_done; s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = hd_b;
+    }
     if (d_trees) {
         s2_ptrs[s2_nr] = d_trees; s2_modes[s2_nr] = gpu::metal::Access::R; s2_sizes[s2_nr++] = trees_b;
     }
@@ -2241,6 +2252,7 @@ void warm_gdn_a10_seqs_tree_pipelines(bool state_bf16) {
     (void) gdn_a10_seqs_tree_ready(state_bf16);
     if (metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) {
         (void) gdn_a10_adjoint_seqs_ready(state_bf16);
+        (void) gdn_serial_xh_scratch().ensure(nullptr);
     }
 }
 
@@ -2391,24 +2403,36 @@ void* metal_gdn_a10_decode_ro_seqs_adjoint(const float* qkv_gate, const float* b
                                            int s_dim, int v_heads, int k_heads, int total_rows, float eps,
                                            void* stream, bool state_bf16) {
     if (!metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) return nullptr;
-    if (!gdn_a10_seqs_shape_fits(s_dim, v_heads, k_heads, total_rows)) return nullptr;
+    if (!gdn_a10_seqs_shape_fits(s_dim, v_heads, k_heads, total_rows) || total_rows > 64) return nullptr;
     if (segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs) return nullptr;
     if (size_t(segs.n) * size_t(v_heads) > kHeadDoneWideCount) return nullptr;
     for (int si = 0; si < segs.n; ++si) {
         if (segs.rows[si] < 1 || segs.rows[si] > 8) return nullptr;
     }
+    const bool use_p1 = (segs.n * v_heads >= 256) &&
+                        metal_detail::metal_autotune_enabled() &&
+                        metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
+    const int p_tiles = use_p1 ? 1 : ((metal_gdn_a10_mode() == 1) ? 8 : 16);
     if (!qkv_gate || !beta_alpha || !conv_w || !ro_raw_qkv || !ro_qkv || !ro_alpha || !ro_beta ||
-        !dt || !a_vec || !o_norm || !gated_io) {
+        !dt || !a_vec || !o_norm || (p_tiles != 1 && !gated_io)) {
         return nullptr;
     }
 
     const int d_inner = v_heads * s_dim;
-    void* out_xh = metal_dense_a10_xh_buf(d_inner, total_rows, /*use_sh_slot=*/false, stream);
+    void* out_xh = nullptr;
+    if (total_rows <= 32) {
+        out_xh = metal_dense_a10_xh_buf(d_inner, total_rows, /*use_sh_slot=*/false, stream);
+    } else {
+        if (uint64_t(total_rows) * uint64_t(d_inner) > GdnSerialXhScratch::kMaxElems) return nullptr;
+        out_xh = gdn_serial_xh_scratch().ensure(stream);
+        if (out_xh && (reinterpret_cast<uintptr_t>(out_xh) & 15ULL) != 0ULL) return nullptr;
+    }
     if (!out_xh) return nullptr;
-    uint32_t* head_done = gdn_a10_scratch().ensure_for(size_t(segs.n) * size_t(v_heads), stream);
-    if (!head_done) return nullptr;
+    metal_detail::dense_i8_clear_prequant_for_x(out_xh);
+    uint32_t* head_done = (p_tiles == 1) ? nullptr
+                                         : gdn_a10_scratch().ensure_for(size_t(segs.n) * size_t(v_heads), stream);
+    if (p_tiles != 1 && !head_done) return nullptr;
 
-    const int p_tiles = (metal_gdn_a10_mode() == 1) ? 8 : 16;
     if (!metal_detail::gdn_a10_adjoint_seqs_raw(p_tiles, state_bf16, qkv_gate, beta_alpha, conv_w, segs,
                                                 ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec,
                                                 o_norm, gated_io, out_xh, head_done, d_trees, seq_ids,

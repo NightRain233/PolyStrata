@@ -940,13 +940,16 @@ int metal_planar_moe_n16_mode() noexcept {
         return 0;
     }();
     if (env >= 0) return env;
-    if (!metal_detail::metal_tier_defaults_now().planar_moe_n16) return 0;
+    const auto td = metal_detail::metal_tier_defaults_now();
+    if (!td.planar_moe_n16) return 0;
     if (const char* q6k_raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q6K")) {
         if (planar_moe_ieq_ascii(q6k_raw, "moe")) return 0;
     }
     if (metal_detail::metal_force_m3_enabled()) return 0;
     try {
-        return metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp ? 1 : 0;
+        return metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp
+                   ? (td.planar_moe_n16_midbatch ? 2 : 1)
+                   : 0;
     } catch (...) {
         return 0;
     }

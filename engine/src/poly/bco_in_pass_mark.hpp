@@ -36,23 +36,38 @@ constexpr bool bco_in_pass_ieq_span(const char* beg, const char* end, const char
 
 }  // namespace detail
 
+/// Tri-state opt-in parser for BCO in-pass mark merging via STRATA_POLY_IN_PASS_MARK:
+/// - nullptr / "" / whitespace-only -> -1 (unset; follow backend tier default).
+/// - trimmed ASCII case-insensitive "2" or "bco" -> 1 (explicitly enabled).
+/// - any other non-empty value ("0", "1", "false", "off", etc.) -> 0 (explicitly disabled).
+constexpr int parse_bco_in_pass_mark_tri_env(const char* v) noexcept {
+    if (v == nullptr || *v == '\0') return -1;
+    const char* beg = v;
+    while (*beg != '\0' && detail::bco_in_pass_is_space(*beg)) ++beg;
+    if (*beg == '\0') return -1;
+    const char* end = beg;
+    while (*end != '\0') ++end;
+    while (end > beg && detail::bco_in_pass_is_space(*(end - 1))) --end;
+    return (detail::bco_in_pass_ieq_span(beg, end, "2") || detail::bco_in_pass_ieq_span(beg, end, "bco")) ? 1 : 0;
+}
+
 /// Opt-in parser for BCO in-pass mark merging via STRATA_POLY_IN_PASS_MARK:
 /// - unset / "" / "0" / "1" / "false" / "off" / "no" / "true" / "on" / "yes" / other -> false (default OFF).
 /// - trimmed ASCII case-insensitive "2" or "bco" -> true (enables both single-seq v[0] != '0' and BCO in-pass mark).
 constexpr bool parse_bco_in_pass_mark_env(const char* v) noexcept {
-    if (v == nullptr || *v == '\0') return false;
-    const char* beg = v;
-    while (*beg != '\0' && detail::bco_in_pass_is_space(*beg)) ++beg;
-    if (*beg == '\0') return false;
-    const char* end = beg;
-    while (*end != '\0') ++end;
-    while (end > beg && detail::bco_in_pass_is_space(*(end - 1))) --end;
-    return detail::bco_in_pass_ieq_span(beg, end, "2") || detail::bco_in_pass_ieq_span(beg, end, "bco");
+    return parse_bco_in_pass_mark_tri_env(v) == 1;
+}
+
+inline int bco_in_pass_mark_tri_env() noexcept {
+    return parse_bco_in_pass_mark_tri_env(env::env_nonempty_str("STRATA_POLY_IN_PASS_MARK"));
 }
 
 inline bool bco_in_pass_mark_enabled() noexcept {
-    return parse_bco_in_pass_mark_env(env::env_nonempty_str("STRATA_POLY_IN_PASS_MARK"));
+    return bco_in_pass_mark_tri_env() == 1;
 }
+
+/// Effective BCO in-pass mark switch: explicit STRATA_POLY_IN_PASS_MARK > Metal verified tier default.
+bool bco_in_pass_mark_active() noexcept;
 
 struct BcoInPassMarkInputs {
     bool enabled = false;

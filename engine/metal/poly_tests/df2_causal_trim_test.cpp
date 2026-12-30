@@ -41,6 +41,7 @@ struct ResetOverrides {
         p::metal_df2_attn_1pass_set_override(-1);
         p::metal_df2_ring_cow_set_override(-1);
         md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         g::metal::set_optimize(true);
     }
@@ -122,18 +123,44 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     };
     ResetOverrides guard;
 
-    // 1. Default OFF on ALL tiers (including apple10-ultra-96g+ with AUTOTUNE=1)
+    // 1. Strict Ultra-only graduation (ON on apple10-ultra-96g+ with AUTOTUNE=1 && !FORCE_M3; OFF everywhere else)
     if (md::parse_optional_bool_env("STRATA_METAL_DF2_CAUSAL_TRIM_BLK") < 0) {
-        expect(!p::metal_df2_causal_trim_blk_enabled(), "default must be OFF when env is unset");
         md::MetalHwTopo ultra{};
         ultra.gpu_cores = 80;
         ultra.gpu_gen = 17;
         ultra.is_apple10 = true;
         ultra.host_ram_bytes = uint64_t(256) << 30;
+        md::MetalHwTopo pro{};
+        pro.gpu_cores = 20;
+        pro.gpu_gen = 17;
+        pro.is_apple10 = true;
+        pro.host_ram_bytes = uint64_t(64) << 30;
+        md::MetalHwTopo a9{};
+        a9.gpu_cores = 10;
+        a9.gpu_gen = 16;
+        a9.is_apple10 = false;
+        a9.host_ram_bytes = uint64_t(16) << 30;
+
         md::set_hw_topo_override_for_test(&ultra);
         md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        expect(p::metal_df2_causal_trim_blk_enabled(),
+               "must default ON on apple10-ultra-96g+ with AUTOTUNE=1 && !FORCE_M3");
+        md::set_metal_force_m3_override_for_test(1);
         expect(!p::metal_df2_causal_trim_blk_enabled(),
-               "default must remain OFF even on apple10-ultra-96g+ with AUTOTUNE=1");
+               "FORCE_M3=1 must disable trim on apple10-ultra-96g+");
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_df2_causal_trim_blk_enabled(),
+               "AUTOTUNE=0 must disable trim on apple10-ultra-96g+");
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&pro);
+        expect(!p::metal_df2_causal_trim_blk_enabled(),
+               "apple10-64g+ (Pro) must keep trim OFF when env is unset");
+        md::set_hw_topo_override_for_test(&a9);
+        expect(!p::metal_df2_causal_trim_blk_enabled(),
+               "apple9-m4-16g must keep trim OFF when env is unset");
+        md::set_metal_force_m3_override_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);
     }

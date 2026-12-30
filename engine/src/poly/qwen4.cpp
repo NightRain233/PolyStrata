@@ -597,18 +597,17 @@ int Qwen4::kv_cow_env_state() noexcept {
     }
 #if defined(STRATA_GPU_METAL)
     const char* v = std::getenv("STRATA_METAL_KV_COW");
-    return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
 #else
     const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
+#endif
     if (!v || !*v) return -1;
     return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
-#endif
 }
 
 bool Qwen4::kv_cow_on() const noexcept {
     if (kv_cow_env_state_ >= 0) return kv_cow_env_state_ == 1;
 #if defined(STRATA_GPU_METAL)
-    return false;
+    return !metal_detail::metal_force_m3_enabled() && metal_detail::metal_tier_defaults_now().metal_kv_cow;
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
       !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
@@ -618,12 +617,11 @@ bool Qwen4::kv_cow_on() const noexcept {
 }
 
 bool Qwen4::kv_cow_eligible_at_alloc() const noexcept {
-#if defined(STRATA_GPU_METAL)
-    return kv_cow_env_state_ == 1 &&
-           opt_.metal_balanced && opt_.kv_grow &&
-#else
     const bool cow_on = (kv_cow_alloc_latched_ >= 0) ? (kv_cow_alloc_latched_ == 1) : kv_cow_on();
     return cow_on &&
+#if defined(STRATA_GPU_METAL)
+           opt_.metal_balanced && opt_.kv_grow &&
+#else
            // CUDA FP16 idx_pool supports 2-segment CoW addressing via q4_idx_store_pool_f16 / q4_qsa_score_f16
            // and QsaSegSlot multi-seq kernels (pool_f16=true).
            vmm_ && opt_.kv_grow &&
@@ -653,13 +651,9 @@ int64_t Qwen4::uniform_qsa_idx_block() const noexcept {
 }
 
 bool Qwen4::supports_kv_cow_prefix() const {
-#if defined(STRATA_GPU_METAL)
-    if (kv_cow_env_state_ != 1) return false;
-#else
     // Require both alloc-time eligibility latch (so k.kv_cow/b.kv_cow slabs match) and current effective
     // kv_cow_on() (so an early=true -> final=baseline transition safely disables KV CoW).
     if (kv_cow_alloc_latched_ != 1 || !kv_cow_on()) return false;
-#endif
 #if defined(STRATA_GPU_METAL)
     if (!opt_.metal_optimize || !gpu::metal::optimize()) return false;
     if (!opt_.kv_grow || !opt_.metal_balanced) return false;
@@ -1839,8 +1833,7 @@ void Qwen4::load_geometry() {
         if (has_tree_w_env) tree_width_ = std::atoi(tree_w_env);
 #if defined(STRATA_GPU_METAL)
         {
-            const SoloTree16Mode t16_mode =
-                parse_metal_tree_verify_env(strata::poly::env::env_str("STRATA_METAL_TREE_VERIFY"));
+            const SoloTree16Mode t16_mode = resolve_metal_tree_verify_mode();
             if (t16_mode != SoloTree16Mode::kOff && !opt_.draft_model.empty() && opt_.metal_optimize &&
                 metal_detail::hw_topo().is_apple10 && opt_.window != 1 && ro_verify_en_ &&
                 !basinkv_on() && kv_ring() == 0 && !loop_on() && !opt_.dump) {
@@ -3581,7 +3574,7 @@ void Qwen4::upload_loop_adapter() {
 }
 
 void Qwen4::alloc_caches() {
-#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
     // Latch effective KV CoW state once at allocation time so k.kv_cow / b.kv_cow slab metadata and
     // auto idx_pool_fp16 precision never disagree across subsequent alloc_caches() re-entries.
     if (kv_cow_alloc_latched_ < 0) {
@@ -8690,13 +8683,13 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     return;
                 }
                 if (gdn_step_adjoint_enabled()) {
-                    const bool wo_dense_fits =
-                        poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
-                        poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n);
+                    const bool wo_dense_fits = (n < kStageRows)
+                        ? (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+                           poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n))
+                        : wo_accepts_a10_half(B.wo, n);
                     if (gdn_step_adjoint_wo_eligible(
-                            opt_.metal_optimize, n < kStageRows, q_wo, opt_.dump, B.wo.p != nullptr, B.wo.scale,
-                            B.wo.n_in, B.wo.n_out, d_inner_, n_embd_,
-                            wo_dense_fits,
+                            opt_.metal_optimize, n <= 64, q_wo, opt_.dump, B.wo.p != nullptr, B.wo.scale,
+                            B.wo.n_in, B.wo.n_out, d_inner_, n_embd_, wo_dense_fits,
                             poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_))) {
                         int tree_ids[Q4GdnRoSeqs::kMaxSeqs]{};
                         if (ro_step_verify_tree_) {
@@ -12018,6 +12011,8 @@ void Qwen4::on_before_capture() {
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     q4_qsa_a10_nvfp4_mpp_warm_pipelines();
+    if (nvfp4_kv() && n_qsa_slots_ > 0 && opt_.batch > 1)
+        q4_qsa_a10_nvfp4_mpp_warm_stream(st_, std::min(std::max(buf_rows_, 32), 64), n_kv_);
     q4_qsa_a10_q8_mpp_warm_pipelines();
     q4_qsa_score_r256_warm_pipelines();
     poly::warm_gr_a10_b32_pipelines();
@@ -13047,16 +13042,12 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             }
         }
 #endif
+#if defined(STRATA_GPU_METAL)
+        ok_fdec = dispatch_qsa_dense_tree16_metal(S, pos, n, at, tree_pfx_p);
+#endif
         if (!ok_fdec) {
             const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
-#if defined(STRATA_GPU_METAL)
-            if (tree16_verify_ && d_tree16_) {
-                q4_tree16_build_dense_sel(d_tree16_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
-            } else
-#endif
-            {
-                q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
-            }
+            q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
             bool ok_v3 = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             if (q4_qsa_v3_enabled()) {
@@ -14742,8 +14733,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         const bool use_nvfp4_mpp_full =
             nv4 && any_sparse && !store_only &&
             n >= 1 && n <= metal_detail::QsaA10SeqsDevDesc::kMaxRows &&
-            metal_qsa_a10_nvfp4_mpp_enabled() &&
-            !gpu::stream_capturing(static_cast<gpu::Stream>(st_));
+            metal_qsa_a10_nvfp4_mpp_enabled();
         metal_detail::QsaA10SeqsDevDesc nvfp4_mpp_descs[metal_detail::QsaA10SeqsDevDesc::kMaxRows];
         bool nvfp4_mpp_any_pfx_kv = false;
         int nvfp4_mpp_max_room = 1;

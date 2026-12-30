@@ -68,6 +68,15 @@ bool q4_qsa_a10_attend_solo_cow_try(const float* q, Kvq8 kq8, Kvq8 vq8, const Qs
                                     float* part_buf, size_t part_floats,
                                     int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
+/// Opt-in Apple10 2-segment NVFP4-G16 KV CoW single-sequence QSA decode attend (rows in 1..16, ring == 0).
+/// Delegates to q4_qsa_a10_attend_seqs; returns true iff launched, false to fall back safely to existing paths.
+bool q4_qsa_a10_attend_solo_nvfp4_cow_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                          const QsaKv2Seg* pfx, const int32_t* sel_ids, int sel_cap,
+                                          const int32_t* sel_count, const float* qg, void* out_xh,
+                                          float* out_f32, void* q8_out, float* part_buf, size_t part_floats,
+                                          int dim, int n_head, int n_kv, int rows, float scale, int ring,
+                                          void* stream);
+
 /// Opt-in gated single-sequence NVFP4-G16 QSA attend (supports out_f32, out_xh, q8_out, q8_out+out_f32, out_xh+out_f32).
 /// Returns true iff launched; false to fall back safely to existing paths.
 bool q4_qsa_a10_attend_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,

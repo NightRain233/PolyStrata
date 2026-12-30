@@ -79,7 +79,8 @@ bool metal_df2_causal_trim_blk_enabled() noexcept {
     const int ov = g_override_df2_causal_trim_blk.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_CAUSAL_TRIM_BLK");
-    return env > 0;
+    if (env >= 0) return env != 0;
+    return !metal_detail::metal_force_m3_enabled() && metal_detail::metal_tier_defaults_now().df2_causal_trim_blk;
 }
 
 void metal_df2_attn_cow_pack2_chunks_override(int chunks) noexcept {

@@ -488,6 +488,12 @@ from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GE
                             MistralOutputParser, mistral_forced_call, parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
+from serve.server_parts.coalesce_auto import (  # noqa: E402
+    RESTART_FRESH_COALESCE_INFO_KEYS,
+    coalesce_wait_ms_effective,
+    coalesce_wait_wake_allowed,
+    shared_prefix_preindex_allowed,
+)
 from serve.server_parts.muse_glimmer import (  # noqa: E402
     MUSE_GLIMMER_ARCHS,
     coalesce_shared_prefix_allowed,
@@ -781,12 +787,9 @@ def _shared_prefix_lockfree_hit_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
-def _shared_prefix_preindex_enabled() -> bool:
-    """STRATA_SHARED_PREFIX_PREINDEX opt-in toggle (default off; 1/true/on/yes enables)."""
-    raw = os.environ.get("STRATA_SHARED_PREFIX_PREINDEX")
-    if raw is None:
-        return False
-    return raw.strip().lower() in ("1", "true", "on", "yes")
+def _shared_prefix_preindex_enabled(eng=None) -> bool:
+    """STRATA_SHARED_PREFIX_PREINDEX toggle (explicit env > engine shared_prefix_preindex_auto=1)."""
+    return shared_prefix_preindex_allowed(eng, os.environ.get("STRATA_SHARED_PREFIX_PREINDEX"))
 
 
 def _ensure_entry_byte_index(
@@ -3509,7 +3512,7 @@ class StrataEngine:
         "all_cached", "think_budget", "probe_prefix", "coalesce_warm_unread_auto",
         "coalesce_shared_prefix_auto", "arch", "bco_cold_prefix_split",
         "bco_multi_wave_auto", "bco_max_rows",
-    ))
+    )) | RESTART_FRESH_COALESCE_INFO_KEYS
 
     @staticmethod
     def _ready_pump(proc, out: queue.Queue) -> None:
@@ -5151,13 +5154,9 @@ class StrataEngine:
         return raw.strip().lower() in ("1", "true", "on", "yes")
 
     @staticmethod
-    def _coalesce_wait_wake_enabled() -> bool:
-        """Opt-in STRATA_COALESCE_WAIT_WAKE toggle (default off; 1/true/on/yes replaces blocking
-        time.sleep in _coalesce() burst probe and gather windows with interruptible slot_cv.wait())."""
-        raw = os.environ.get("STRATA_COALESCE_WAIT_WAKE")
-        if raw is None or raw.strip() == "":
-            return False
-        return raw.strip().lower() in ("1", "true", "on", "yes")
+    def _coalesce_wait_wake_enabled(eng=None) -> bool:
+        """STRATA_COALESCE_WAIT_WAKE toggle (explicit env > engine coalesce_wait_wake_auto=1)."""
+        return coalesce_wait_wake_allowed(eng, os.environ.get("STRATA_COALESCE_WAIT_WAKE"))
 
     @staticmethod
     def _co_ok_priority_ttl_for(eng) -> float:
@@ -5663,16 +5662,10 @@ class StrataEngine:
         return COALESCE_MIN_REQS
 
     def _coalesce_wait_ms(self) -> int:
-        """Effective coalescing wait window (ms): explicit STRATA_COALESCE_WAIT_MS > 50 (when auto) > COALESCE_WAIT_MS."""
-        raw = os.environ.get("STRATA_COALESCE_WAIT_MS")
-        if raw is not None and raw.strip() != "":
-            try:
-                return max(0, int(raw.strip()))
-            except ValueError:
-                return COALESCE_WAIT_MS
-        if self._bco_multi_wave_auto_enabled():
-            return 50
-        return COALESCE_WAIT_MS
+        """Effective coalescing wait window (ms): explicit env > 50 (multi-wave) > coalesce_wait_ms_auto > COALESCE_WAIT_MS."""
+        return coalesce_wait_ms_effective(
+            self, os.environ.get("STRATA_COALESCE_WAIT_MS"), COALESCE_WAIT_MS, self._bco_multi_wave_auto_enabled()
+        )
 
     def _coalesce_solo_wait_enabled(self) -> bool:
         """STRATA_COALESCE_SOLO_WAIT toggle (default off unless the engine advertises
@@ -6511,7 +6504,7 @@ class StrataEngine:
             skip_incompat_probe = (compat_now == 0) and (
                 _has_incompat_waiter_locked() or (incompat_bg_recent and fg_recent <= 1)
             )
-        wait_wake = StrataEngine._coalesce_wait_wake_enabled()
+        wait_wake = StrataEngine._coalesce_wait_wake_enabled(self)
         s1_carry_s = 0.0
         if not skip_wait and recent < co_min_reqs and co_wait_ms > 0 and not skip_incompat_probe:
             if wait_wake:
@@ -15815,7 +15808,7 @@ class Service:
                 self._shared_prefix_tok_bytes = sum(e.text_bytes for e in cache.values())
             kept = cache.get(key) is entry
         if (kept
-                and _shared_prefix_preindex_enabled()
+                and _shared_prefix_preindex_enabled(getattr(self, "engine", None))
                 and not entry.offset_checked
                 and len(ids) >= 2048
                 and tok is not None

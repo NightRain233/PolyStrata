@@ -183,6 +183,47 @@ const std::string& batch_tree16_bf16_source() {
     return src;
 }
 
+bool batch_tree16_adjoint_ready(bool state_bf16 = false) noexcept {
+    auto compile = [](bool bf16) -> bool {
+        try {
+            std::string err;
+            const char* lib = bf16 ? kLibNameBf16 : kLibName;
+            const auto& src = bf16 ? batch_tree16_bf16_source() : batch_tree16_source();
+            const char* k1 = bf16 ? "poly_a10_gdn_adjoint_seqs_tree16_s2_p1_bf16"
+                                  : "poly_a10_gdn_adjoint_seqs_tree16_s2_p1";
+            const char* k8 = bf16 ? "poly_a10_gdn_adjoint_seqs_tree16_s2_p8_bf16"
+                                  : "poly_a10_gdn_adjoint_seqs_tree16_s2_p8";
+            const char* k16 = bf16 ? "poly_a10_gdn_adjoint_seqs_tree16_s2_p16_bf16"
+                                   : "poly_a10_gdn_adjoint_seqs_tree16_s2_p16";
+            auto* ps1 = strata::poly::metal_detail::pipeline(
+                lib, src.c_str(), "poly_a10_gdn_conv_l2_gates_ro_seqs_tree16_tgsm", err, /*fast_math=*/true);
+            auto* p1 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k1, err, /*fast_math=*/true);
+            auto* p8 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k8, err, /*fast_math=*/true);
+            auto* p16 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k16, err, /*fast_math=*/true);
+            return ps1 != nullptr && gpu::metal::max_threads(ps1) >= 128u &&
+                   p1 != nullptr && gpu::metal::max_threads(p1) >= 128u &&
+                   p8 != nullptr && gpu::metal::max_threads(p8) >= 128u &&
+                   p16 != nullptr && gpu::metal::max_threads(p16) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    };
+    if (state_bf16) {
+        static const bool ok_bf16 = compile(true);
+        return ok_bf16;
+    }
+    static const bool ok = compile(false);
+    return ok;
+}
+
+inline bool is_aligned16(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
+}
+
+inline bool is_aligned8(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 7ULL) == 0ULL;
+}
+
 // Lazy process-lifetime scratch for 1-dispatch fused GDN Tree16 (0 B allocated when unused;
 // never allocates inside Metal graph capture).
 struct BatchTree16Scratch {
@@ -299,7 +340,8 @@ int metal_batch_mini_tree_mode() noexcept {
     static const int env_mode =
         parse_batch_mini_tree_env(strata::poly::env::env_str("STRATA_POLY_BATCH_MINI_TREE"));
     const auto td = metal_detail::metal_tier_defaults_now();
-    return resolve_batch_mini_tree_mode(env_mode, td.batch_mini_tree, td.batch_tree16_residual);
+    return resolve_batch_mini_tree_mode(
+        env_mode, td.batch_mini_tree, !metal_detail::metal_force_m3_enabled() && td.batch_tree16_residual);
 }
 
 void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept {
@@ -308,6 +350,15 @@ void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept {
         auto& sc = bt16_scratch();
         (void) sc.ensure_head_done(stream);
         if (max_xh_bytes > 0) (void) sc.ensure_out_xh(max_xh_bytes, stream);
+    } catch (...) {
+    }
+}
+
+void warm_batch_tree16_adjoint_pipelines(bool state_bf16) noexcept {
+    try {
+        if (!metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) return;
+        (void) bt16_scratch().ensure_head_done(nullptr);
+        (void) batch_tree16_adjoint_ready(state_bf16);
     } catch (...) {
     }
 }
@@ -436,7 +487,224 @@ bool batch_tree16_gdn_fused_ro_seqs_raw(int p_tiles, bool state_bf16,
     return true;
 }
 
+bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
+                                          const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                          const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                                          float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                          const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
+                                          const PolyTreeSpec16* d_trees, const int* tree_idx,
+                                          int s_dim, int v_heads, int k_heads, int total_rows,
+                                          float eps, void* stream) {
+    if (p_tiles != 1 && p_tiles != 8 && p_tiles != 16) return false;
+    if (s_dim != 128 || k_heads <= 0 || v_heads <= 0 || v_heads > kMaxVHeads || (v_heads % k_heads) != 0)
+        return false;
+    if (total_rows < 1 || total_rows > kMaxTotalRows || segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs)
+        return false;
+    if (p_tiles != 1 && size_t(segs.n) * size_t(v_heads) * kHeadDoneStride > kHeadDoneCount) return false;
+    if (!qkv_gate || !beta_alpha || !conv_w || !ro_raw_qkv || !ro_qkv || !ro_alpha || !ro_beta ||
+        !dt || !a_vec || !o_norm || !out_xh) {
+        return false;
+    }
+    if (p_tiles != 1 && (!gated_io || !head_done)) return false;
+    if (!is_aligned16(qkv_gate) || !is_aligned16(ro_qkv) || !is_aligned16(o_norm) || !is_aligned16(out_xh)) {
+        return false;
+    }
+    if (p_tiles != 1 && !is_aligned16(gated_io)) return false;
+
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+
+    BatchTree16GdnFusedArgs a{};
+    a.qkv_gate = static_cast<const float*>(map_metal_dev_ptr(qkv_gate));
+    a.beta_alpha = static_cast<const float*>(map_metal_dev_ptr(beta_alpha));
+    a.conv_w = static_cast<const float*>(map_metal_dev_ptr(conv_w));
+    a.ro_raw_qkv = static_cast<float*>(map_metal_dev_ptr(ro_raw_qkv));
+    a.ro_qkv = static_cast<float*>(map_metal_dev_ptr(ro_qkv));
+    a.ro_alpha = static_cast<float*>(map_metal_dev_ptr(ro_alpha));
+    a.ro_beta = static_cast<float*>(map_metal_dev_ptr(ro_beta));
+    a.dt = static_cast<const float*>(map_metal_dev_ptr(dt));
+    a.a_vec = static_cast<const float*>(map_metal_dev_ptr(a_vec));
+    a.o_norm = static_cast<const float*>(map_metal_dev_ptr(o_norm));
+    a.gated_io = gated_io ? static_cast<float*>(map_metal_dev_ptr(gated_io)) : nullptr;
+    a.out_xh = map_metal_dev_ptr(out_xh);
+    a.head_done = head_done ? static_cast<uint32_t*>(map_metal_dev_ptr(head_done)) : nullptr;
+    a.d_trees = d_trees ? static_cast<const PolyTreeSpec16*>(map_metal_dev_ptr(d_trees)) : nullptr;
+    a.v_heads = v_heads;
+    a.k_heads = k_heads;
+    a.total_rows = total_rows;
+    a.n_seqs = segs.n;
+    a.conv_dim = conv_dim;
+    a.eps = eps;
+
+    if (!is_aligned16(a.qkv_gate) || !is_aligned16(a.ro_qkv) || !is_aligned16(a.o_norm) || !is_aligned16(a.out_xh)) {
+        return false;
+    }
+    if (p_tiles != 1 && !is_aligned16(a.gated_io)) return false;
+
+    int max_tree_idx = 0;
+    for (int si = 0; si < segs.n; ++si) {
+        const int first = segs.first[si];
+        const int srows = segs.rows[si];
+        if (first < 0 || srows < 1 || srows > 16 || int64_t(first) + int64_t(srows) > int64_t(total_rows) ||
+            !segs.past[si] || !segs.state[si]) {
+            return false;
+        }
+        const int tidx = d_trees ? (tree_idx ? tree_idx[si] : si) : 0;
+        if (tidx < 0) return false;
+        if (tidx > max_tree_idx) max_tree_idx = tidx;
+
+        for (int sj = 0; sj < si; ++sj) {
+            const int end_i = first + srows;
+            const int end_j = segs.first[sj] + segs.rows[sj];
+            if (!(end_i <= segs.first[sj] || end_j <= first)) return false;
+        }
+
+        const void* dp = map_metal_dev_ptr(segs.past[si]);
+        const void* ds = map_metal_dev_ptr(segs.state[si]);
+        if (!dp || !ds) return false;
+        if (state_bf16 ? (!is_aligned8(segs.state[si]) || !is_aligned8(ds))
+                       : (!is_aligned16(segs.state[si]) || !is_aligned16(ds))) {
+            return false;
+        }
+        a.past[si] = dp;
+        a.state[si] = ds;
+        a.first[si] = first;
+        a.rows[si] = srows;
+        a.tree_idx[si] = tidx;
+    }
+
+    if (!batch_tree16_adjoint_ready(state_bf16)) return false;
+
+    const size_t qg_b = 4ULL * size_t(total_rows) * size_t(conv_dim + d_inner);
+    const size_t ba_b = 4ULL * size_t(total_rows) * size_t(2 * v_heads);
+    const size_t cw_b = 4ULL * size_t(conv_dim) * 4ULL;
+    const size_t past_b = 4ULL * size_t(conv_dim) * 3ULL;
+    const size_t qkv_b = 4ULL * size_t(total_rows) * size_t(conv_dim);
+    const size_t ab_b = 4ULL * size_t(total_rows) * size_t(v_heads);
+    const size_t vh_b = 4ULL * size_t(v_heads);
+    const size_t st_b = (state_bf16 ? 2ULL : 4ULL) * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+    const size_t on_b = 4ULL * size_t(s_dim);
+    const size_t gated_b = 4ULL * size_t(total_rows) * size_t(d_inner);
+    const size_t xh_b = 2ULL * size_t(total_rows) * size_t(d_inner);
+    const size_t hd_b = size_t(segs.n) * size_t(v_heads) * kHeadDoneStride * sizeof(uint32_t);
+    const size_t trees_b = size_t(max_tree_idx + 1) * sizeof(PolyTreeSpec16);
+
+    const char* lib = state_bf16 ? kLibNameBf16 : kLibName;
+    const std::string& src = state_bf16 ? batch_tree16_bf16_source() : batch_tree16_source();
+    const char* s2_name = state_bf16
+        ? ((p_tiles == 1) ? "poly_a10_gdn_adjoint_seqs_tree16_s2_p1_bf16"
+                          : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_tree16_s2_p8_bf16"
+                                            : "poly_a10_gdn_adjoint_seqs_tree16_s2_p16_bf16"))
+        : ((p_tiles == 1) ? "poly_a10_gdn_adjoint_seqs_tree16_s2_p1"
+                          : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_tree16_s2_p8"
+                                            : "poly_a10_gdn_adjoint_seqs_tree16_s2_p16"));
+
+    metal_detail::dense_i8_clear_prequant_for_x(out_xh);
+
+    // Stage 1: TGSM conv4 + SiLU + L2 + gates across all sequences.
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t bytes = qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b +
+                               2ULL * vh_b + (d_trees ? trees_b : 0ULL);
+        const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim);
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
+    }
+    constexpr size_t kMaxS1Res = 10 + Q4GdnRoSeqs::kMaxSeqs;
+    const void* s1_ptrs[kMaxS1Res]{};
+    gpu::metal::Access s1_modes[kMaxS1Res]{};
+    size_t s1_sizes[kMaxS1Res]{};
+    size_t s1_nr = 0;
+    s1_ptrs[s1_nr] = qkv_gate;   s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = qg_b;
+    s1_ptrs[s1_nr] = beta_alpha; s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = ba_b;
+    s1_ptrs[s1_nr] = conv_w;     s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = cw_b;
+    s1_ptrs[s1_nr] = ro_raw_qkv; s1_modes[s1_nr] = gpu::metal::Access::W; s1_sizes[s1_nr++] = qkv_b;
+    s1_ptrs[s1_nr] = ro_qkv;     s1_modes[s1_nr] = gpu::metal::Access::W; s1_sizes[s1_nr++] = qkv_b;
+    s1_ptrs[s1_nr] = ro_alpha;   s1_modes[s1_nr] = gpu::metal::Access::W; s1_sizes[s1_nr++] = ab_b;
+    s1_ptrs[s1_nr] = ro_beta;    s1_modes[s1_nr] = gpu::metal::Access::W; s1_sizes[s1_nr++] = ab_b;
+    s1_ptrs[s1_nr] = dt;         s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = vh_b;
+    s1_ptrs[s1_nr] = a_vec;      s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = vh_b;
+    if (d_trees) {
+        s1_ptrs[s1_nr] = d_trees; s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = trees_b;
+    }
+    for (int si = 0; si < segs.n; ++si) {
+        s1_ptrs[s1_nr] = segs.past[si]; s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = past_b;
+    }
+    dispatch(lib, src, "poly_a10_gdn_conv_l2_gates_ro_seqs_tree16_tgsm", a, stream,
+             {uint32_t(conv_heads), uint32_t(segs.n), 1u}, 128u,
+             {s1_ptrs, s1_nr, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
+
+    // Stage 2: multi-sequence Tree16 adjoint query back-propagation + register (P=1) or vec4 (P=8/16) epilogue.
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t bytes = st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + qg_b + on_b +
+                               (p_tiles == 1 ? 0ULL : 2ULL * gated_b) + xh_b + (d_trees ? trees_b : 0ULL);
+        const uint64_t flops = 4ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
+                               6ULL * uint64_t(total_rows) * uint64_t(d_inner);
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
+    }
+    constexpr size_t kMaxS2Res = 9 + Q4GdnRoSeqs::kMaxSeqs;
+    const void* s2_ptrs[kMaxS2Res]{};
+    gpu::metal::Access s2_modes[kMaxS2Res]{};
+    size_t s2_sizes[kMaxS2Res]{};
+    size_t s2_nr = 0;
+    s2_ptrs[s2_nr] = qkv_gate;  s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = qg_b;
+    s2_ptrs[s2_nr] = ro_qkv;    s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = qkv_b;
+    s2_ptrs[s2_nr] = ro_alpha;  s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = ab_b;
+    s2_ptrs[s2_nr] = ro_beta;   s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = ab_b;
+    s2_ptrs[s2_nr] = o_norm;    s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = on_b;
+    s2_ptrs[s2_nr] = out_xh;    s2_modes[s2_nr] = gpu::metal::Access::W;  s2_sizes[s2_nr++] = xh_b;
+    if (p_tiles != 1) {
+        s2_ptrs[s2_nr] = gated_io;  s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = gated_b;
+        s2_ptrs[s2_nr] = head_done; s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = hd_b;
+    }
+    if (d_trees) {
+        s2_ptrs[s2_nr] = d_trees; s2_modes[s2_nr] = gpu::metal::Access::R; s2_sizes[s2_nr++] = trees_b;
+    }
+    for (int si = 0; si < segs.n; ++si) {
+        s2_ptrs[s2_nr] = segs.state[si]; s2_modes[s2_nr] = gpu::metal::Access::R; s2_sizes[s2_nr++] = st_b;
+    }
+    dispatch(lib, src, s2_name, a, stream,
+             {uint32_t(v_heads * p_tiles), uint32_t(segs.n), 1u}, 128u,
+             {s2_ptrs, s2_nr, true, nullptr, s2_modes, s2_sizes}, 0u, /*fast_math=*/true);
+    return true;
+}
+
 }  // namespace metal_detail
+
+void* metal_batch_tree16_gdn_adjoint_ro_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                             const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                                             float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                             const float* o_norm, float* gated_io,
+                                             const PolyTreeSpec16* d_trees, const int* tree_idx,
+                                             int s_dim, int v_heads, int k_heads, int total_rows,
+                                             float eps, void* stream, bool state_bf16, int p_tiles) {
+    if (!metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) return nullptr;
+    if (s_dim != 128 || v_heads <= 0 || v_heads > kMaxVHeads || k_heads <= 0 || (v_heads % k_heads) != 0)
+        return nullptr;
+    if (total_rows < 1 || total_rows > kMaxTotalRows || segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs)
+        return nullptr;
+
+    const bool auto_p1 = (segs.n * v_heads >= 256) &&
+                         metal_detail::metal_autotune_enabled() &&
+                         metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
+    const int eff_p = (p_tiles == 1 || p_tiles == 8 || p_tiles == 16)
+        ? p_tiles
+        : (auto_p1 ? 1 : ((metal_gdn_a10_mode() == 1) ? 8 : 16));
+    const size_t d_inner = size_t(v_heads) * size_t(s_dim);
+    const size_t xh_bytes = 2ULL * size_t(total_rows) * d_inner;
+
+    uint32_t* head_done = (eff_p == 1) ? nullptr : bt16_scratch().ensure_head_done(stream);
+    if (eff_p != 1 && !head_done) return nullptr;
+    void* out_xh = bt16_scratch().ensure_out_xh(xh_bytes, stream);
+    if (!out_xh) return nullptr;
+
+    if (!metal_detail::batch_tree16_gdn_adjoint_ro_seqs_raw(
+            eff_p, state_bf16, qkv_gate, beta_alpha, conv_w, segs, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta,
+            dt, a_vec, o_norm, gated_io, out_xh, head_done, d_trees, tree_idx,
+            s_dim, v_heads, k_heads, total_rows, eps, stream)) {
+        return nullptr;
+    }
+    return out_xh;
+}
 
 void* metal_batch_tree16_gdn_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                            const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,

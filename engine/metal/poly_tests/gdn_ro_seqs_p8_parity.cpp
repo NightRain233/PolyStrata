@@ -292,7 +292,7 @@ int test_policy_and_compile() {
     p::metal_a10_serial_fuse_set_override(-1);
 
     // 5b) Range-gated A10_SERIAL_FUSE tier matrix when STRATA_METAL_A10_SERIAL_FUSE env is unset:
-    //     Ultra + autotune=1 sets mask=3, min_rows=64 (rows=63 stays OFF with 0 B scratch);
+    //     Ultra + autotune=1 sets mask=3, min_rows=32 (rows=31 stays OFF with 0 B scratch);
     //     Ultra + autotune=0 and all non-Ultra tiers stay OFF with 0 B scratch after warm.
     const char* sf_env_raw = std::getenv("STRATA_METAL_A10_SERIAL_FUSE");
     if (!sf_env_raw || !*sf_env_raw) {
@@ -302,14 +302,14 @@ int test_policy_and_compile() {
         md::set_hw_topo_override_for_test(&a10_ultra_256g);
         md::set_metal_autotune_override_for_test(1);
         expect(md::a10_serial_fuse_flag_mask() == 3, "Ultra autotune=1 serial fuse flag_mask == 3");
-        expect(md::a10_serial_fuse_flag_min_rows() == 64, "Ultra autotune=1 serial fuse flag_min_rows == 64");
-        expect(!p::metal_a10_serial_fuse_qsa_for_rows(63), "Ultra autotune=1 qsa_for_rows(63) == false");
-        expect(!p::metal_a10_serial_fuse_gdn_for_rows(63), "Ultra autotune=1 gdn_for_rows(63) == false");
+        expect(md::a10_serial_fuse_flag_min_rows() == 32, "Ultra autotune=1 serial fuse flag_min_rows == 32");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(31), "Ultra autotune=1 qsa_for_rows(31) == false");
+        expect(!p::metal_a10_serial_fuse_gdn_for_rows(31), "Ultra autotune=1 gdn_for_rows(31) == false");
         expect(!p::metal_a10_serial_fuse_gr_enabled(), "Ultra autotune=1 gr_enabled == false");
-        expect(p::metal_a10_serial_wo_xh_buf(4096, 63, nullptr) == nullptr,
-               "Ultra autotune=1 serial_wo_xh_buf(rows=63) must stay nullptr");
+        expect(p::metal_a10_serial_wo_xh_buf(4096, 31, nullptr) == nullptr,
+               "Ultra autotune=1 serial_wo_xh_buf(rows=31) must stay nullptr");
         expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
-               "rows=63 rejection must allocate 0 serial_xh scratch bytes");
+               "rows=31 rejection must allocate 0 serial_xh scratch bytes");
 
         md::set_metal_autotune_override_for_test(0);
         p::warm_gdn_a10_pipelines();

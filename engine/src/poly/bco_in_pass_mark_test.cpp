@@ -8,10 +8,12 @@
 
 using strata::poly::bco_in_pass_mark_eligible;
 using strata::poly::bco_in_pass_mark_enabled;
+using strata::poly::bco_in_pass_mark_tri_env;
 using strata::poly::BcoInPassMarkInputs;
 using strata::poly::BcoPlanResult;
 using strata::poly::kBcoInPassMarkMaxAllRows;
 using strata::poly::parse_bco_in_pass_mark_env;
+using strata::poly::parse_bco_in_pass_mark_tri_env;
 using strata::poly::plan_bco_read_packs;
 
 namespace {
@@ -72,21 +74,43 @@ void test_env_parsing() {
     static_assert(parse_bco_in_pass_mark_env("bco"));
     static_assert(parse_bco_in_pass_mark_env("BCO"));
     static_assert(parse_bco_in_pass_mark_env(" \tBco\n "));
+    // Tri-state constexpr checks: unset/empty/whitespace -> -1, "2"/"bco" -> 1, other non-empty -> 0.
+    static_assert(parse_bco_in_pass_mark_tri_env(nullptr) == -1);
+    static_assert(parse_bco_in_pass_mark_tri_env("") == -1);
+    static_assert(parse_bco_in_pass_mark_tri_env("   \t\r\n") == -1);
+    static_assert(parse_bco_in_pass_mark_tri_env("0") == 0);
+    static_assert(parse_bco_in_pass_mark_tri_env("1") == 0);
+    static_assert(parse_bco_in_pass_mark_tri_env("off") == 0);
+    static_assert(parse_bco_in_pass_mark_tri_env("false") == 0);
+    static_assert(parse_bco_in_pass_mark_tri_env("2") == 1);
+    static_assert(parse_bco_in_pass_mark_tri_env(" 2 ") == 1);
+    static_assert(parse_bco_in_pass_mark_tri_env("bco") == 1);
+    static_assert(parse_bco_in_pass_mark_tri_env("BCO") == 1);
+    static_assert(parse_bco_in_pass_mark_tri_env(" \tBco\n ") == 1);
 
     // Live process env checks via STRATA_POLY_IN_PASS_MARK.
     ScopedVar sv("STRATA_POLY_IN_PASS_MARK");
+    CHECK(bco_in_pass_mark_tri_env() == -1);
     CHECK(!bco_in_pass_mark_enabled());
 
-    for (const char* off_val : {"", " ", "0", "1", "false", "FALSE", "off", "OFF", "no", "NO",
+    for (const char* unset_val : {"", " ", "\t\r\n"}) {
+        sv.set(unset_val);
+        CHECK(bco_in_pass_mark_tri_env() == -1);
+        CHECK(!bco_in_pass_mark_enabled());
+    }
+    for (const char* off_val : {"0", "1", "false", "FALSE", "off", "OFF", "no", "NO",
                                 "true", "TRUE", "on", "ON", "yes", "YES", "3", "20", "bco1", "1bco", "2x"}) {
         sv.set(off_val);
+        CHECK(bco_in_pass_mark_tri_env() == 0);
         CHECK(!bco_in_pass_mark_enabled());
     }
     for (const char* on_val : {"2", " 2 ", "\t2\n", "bco", "BCO", "Bco", " bco ", "\tBCO\r\n"}) {
         sv.set(on_val);
+        CHECK(bco_in_pass_mark_tri_env() == 1);
         CHECK(bco_in_pass_mark_enabled());
     }
     sv.set(nullptr);
+    CHECK(bco_in_pass_mark_tri_env() == -1);
     CHECK(!bco_in_pass_mark_enabled());
 }
 
