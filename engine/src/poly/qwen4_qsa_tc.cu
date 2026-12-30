@@ -75,6 +75,7 @@ bool q4_seg_attend_tc(const float*, const QsaSegSlot*, QsaSegRowMap,
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "qwen4_qsa_pair_f16pv.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -4066,6 +4067,32 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     // supports both single-segment and 2-segment KV CoW (`has_pfx`) when `sel_ids` is strictly ascending
     // (all q4_qsa_topk / q4_qsa_topk_v2 prompt emitters satisfy this; host-KV translated hk_ids_ passes sel_sorted=false).
     if (!use_union && sel_sorted && kv_mode == KV3_NVFP4 && G == 8 && rows >= 2 && qsa_pair_nvfp4_enabled()) {
+        if (rows >= 32 && q4_qsa_pair_nvfp4_f16pv_enabled()) {
+            QsaPairNvfp4F16PvArgs f16_args{};
+            f16_args.q = pa.q;
+            f16_args.k_nv4 = pa.k_nv4;
+            f16_args.v_nv4 = pa.v_nv4;
+            f16_args.pfx_k_nv4 = pa.pfx_k_nv4;
+            f16_args.pfx_v_nv4 = pa.pfx_v_nv4;
+            f16_args.pfx_len = pa.pfx_len;
+            f16_args.sel_ids = pa.sel_ids;
+            f16_args.sel_count = pa.sel_count;
+            f16_args.sel_cap = pa.sel_cap;
+            f16_args.rows = rows;
+            f16_args.n_head = pa.n_head;
+            f16_args.n_kv = pa.n_kv;
+            f16_args.ring = pa.ring;
+            f16_args.scale_log2 = pa.scale_log2;
+            f16_args.out = pa.out;
+            f16_args.qg = pa.qg;
+            f16_args.q8_out = pa.q8_out;
+            f16_args.q8p_codes = pa.q8p_codes;
+            f16_args.q8p_scales = pa.q8p_scales;
+            f16_args.q8p_sc_ld = pa.q8p_sc_ld;
+            f16_args.q8p_row_off = pa.q8p_row_off;
+            f16_args.qg_bf16 = pa.qg_bf16;
+            if (q4_qsa_dispatch_pair_nvfp4_f16pv(f16_args, has_pfx, dev, st)) return true;
+        }
         if (dispatch_prompt_pair_nvfp4(pa, rows, has_pfx, dev, st)) return true;
     }
     if (!use_union && sel_sorted && kv_mode == KV3_Q8 && G == 8 && rows >= 2 && qsa_pair_q8_enabled()) {

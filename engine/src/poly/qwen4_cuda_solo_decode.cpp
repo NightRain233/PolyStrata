@@ -324,8 +324,11 @@ void Qwen4::build_gr_prefill_sm120_cache(const std::vector<const Dev*>& pre_list
 bool Qwen4::try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                                  float* out_mixed, float* out_inj, int n, bool skip_mixed, bool emit_xn_bf16) {
     const auto a16 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    const bool allow_single = cuda_detail::active_cuda_tier_defaults().cuda_qsa_decoupled_prefill;
+    const bool rows_ok = (n >= GrPrefillSm120Cache::kMinRows && (n % 128) == 0) ||
+                         (allow_single && n == GrPrefillSm120Cache::kTileM);
     if (!dense_tc_ || w.down_inject.p == nullptr || out_inj == nullptr || !a16(out_inj) ||
-        w.down_inject.scale != 1.0f || n < GrPrefillSm120Cache::kMinRows || (n % 128) != 0 ||
+        w.down_inject.scale != 1.0f || !rows_ok ||
         !prefill_q8::ws_tma_i8_enabled() || !gr_prefill_sm120_ || !gr_prefill_sm120_->has(w.down_inject.p)) {
         return false;
     }
@@ -339,6 +342,7 @@ bool Qwen4::try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* b
         w.down_inject.p, r_bf16, (!cuda_r_bf16_live_ && block_out == nullptr) ? r_io : nullptr,
         block_out, bo_bf16, prev_inj, fp(w.norm), gr_wup_, gr_inv_, gr_lob_, out_inj,
         mixed_mode == 0 ? nullptr : static_cast<void*>(out_mixed), mixed_mode, q8_act_out, n, rms_eps_, st_,
+        allow_single,
     };
     const bool wup_ok =
         gr_prefill_sm120_->can_run(ra) &&

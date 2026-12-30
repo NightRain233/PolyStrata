@@ -662,14 +662,18 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
         int n;
         int bo_mode;     // 0=r_f32_init, 1=bo_bf16, 2=bo_f32, 3=live r_bf16 no bo
         int mixed_mode;  // 0=skip, 1=FP32, 2=BF16
+        bool allow_single_tile = false;
     };
     const std::vector<CaseSpec> cases = {
-        {8192, 0, 0},
-        {8192, 1, 1},
-        {8192, 2, 2},
-        {8192, 3, 1},
-        {8320, 1, 0},   // 4 full 2048 tiles + 128 partial tail tile
-        {16384, 1, 2},  // full 16K prefill chunk (8 tiles of 2048)
+        {2048, 1, 0, true},   // single-tile M=2048 (allow_single_tile=true), MIX=0
+        {2048, 1, 1, true},   // single-tile M=2048 (allow_single_tile=true), MIX=1
+        {2048, 1, 2, true},   // single-tile M=2048 (allow_single_tile=true), MIX=2
+        {8192, 0, 0, false},
+        {8192, 1, 1, false},
+        {8192, 2, 2, false},
+        {8192, 3, 1, false},
+        {8320, 1, 0, false},  // 4 full 2048 tiles + 128 partial tail tile
+        {16384, 1, 2, false}, // full 16K prefill chunk (8 tiles of 2048)
     };
 
     for (int gsize : {1, 256}) {
@@ -738,6 +742,7 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             ra.n = n;
             ra.eps = eps;
             ra.stream = st;
+            ra.allow_single_tile = cs_item.allow_single_tile;
 
             if (!cache.run(ra)) {
                 std::fprintf(stderr, "FAIL A1v2 run() returned false (g=%d n=%d bo=%d mix=%d)\n",
@@ -842,6 +847,9 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             { auto b = base_ra; b.n = 2048; expect_reject(b, "n < 8192 (2048)"); }
             { auto b = base_ra; b.n = 4096; expect_reject(b, "n < 8192 (4096)"); }
             { auto b = base_ra; b.n = 8064; expect_reject(b, "n < 8192 (8064)"); }
+            { auto b = base_ra; b.allow_single_tile = true; b.n = 4096; expect_reject(b, "allow_single_tile n=4096"); }
+            { auto b = base_ra; b.allow_single_tile = true; b.n = 1920; expect_reject(b, "allow_single_tile n=1920"); }
+            { auto b = base_ra; b.allow_single_tile = true; b.n = 2176; expect_reject(b, "allow_single_tile n=2176"); }
             { auto b = base_ra; b.n = 8256; expect_reject(b, "n not multiple of 128 (8256)"); }
             { auto b = base_ra; b.out_inj = nullptr; expect_reject(b, "null out_inj"); }
             { auto b = base_ra; b.out_inj = d_inj_cand + 1; expect_reject(b, "unaligned out_inj"); }

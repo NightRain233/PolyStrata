@@ -428,6 +428,11 @@ struct CudaTierDefaults {
     // Graduated sm121-gb10-128g-uma Qwen4 narrow-M BK=64 TMA hook (flags_hi bit 54 / logical bit 118)
     bool q8_tma_bk64_narrow = false;        // STRATA_POLY_Q8_TMA_BK64_NARROW (flags_hi bit 54)
 
+    // Graduated sm120-96g-linux concurrent QSA prefill defaults (flags_hi bits 56..57 / logical bits 120..121;
+    // bit 55 intentionally reserved free for sibling prefill tracks)
+    bool cuda_qsa_decoupled_prefill = false; // Decoupled L2-resident QSA score+topk + 1-launch attend + single-tile M=2048 GR prefill (flags_hi bit 56)
+    bool cuda_qsa_pair_nvfp4_f16pv = false;  // 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention with overflow-safe re-anchoring (flags_hi bit 57)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -766,6 +771,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_batch_mtp_wide = true;
                 d.cuda_batch_mtp_k_mode = 2;
                 d.cuda_step_rmax = 256;
+                d.cuda_qsa_decoupled_prefill = true;
+                d.cuda_qsa_pair_nvfp4_f16pv = true;
             }
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
@@ -1508,6 +1515,8 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     static constexpr const char* kPrefillBf16ActEnv = "STRATA_POLY_CUDA_PREFILL_BF16_ACT";
     static constexpr const char* kNvfp4PrefillEnv = "STRATA_POLY_NVFP4_PREFILL";
     static constexpr const char* kFlash128V2Env = "STRATA_POLY_FLASH128_V2";
+    static constexpr const char* kQsaPairNvfp4Env = "STRATA_POLY_QSA_PAIR_NVFP4";
+    static constexpr const char* kQsaV3Env = "STRATA_QSA_V3";
 
     enum class EnvParserKind : uint8_t {
         kNonZeroFirst,  // v[0] != '0'
@@ -1696,6 +1705,13 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
             else if ((ws_active || dq_active) && eff == 256) append("q8_prefill_grp=256");
         }
     }
+    if (d.cuda_qsa_pair_nvfp4_f16pv) {
+        const char* pair_v = env_lookup(kQsaPairNvfp4Env);
+        const bool pair_ok = (pair_v && *pair_v) ? (pair_v[0] != '0') : d.qsa_pair_nvfp4;
+        const char* v3_v = env_lookup(kQsaV3Env);
+        const bool v3_ok = !(v3_v && *v3_v && v3_v[0] == '0');
+        if (pair_ok && v3_ok) append("qsa_pair_nvfp4_f16pv");
+    }
     return out;
 }
 
@@ -1829,6 +1845,8 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_bmtp_gdn_ro != base.cuda_bmtp_gdn_ro) ++n;
     if (d.win_persistent_mirror != base.win_persistent_mirror) ++n;
     if (d.q8_tma_bk64_narrow != base.q8_tma_bk64_narrow) ++n;
+    if (d.cuda_qsa_decoupled_prefill != base.cuda_qsa_decoupled_prefill) ++n;
+    if (d.cuda_qsa_pair_nvfp4_f16pv != base.cuda_qsa_pair_nvfp4_f16pv) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1985,6 +2003,8 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_bmtp_gdn_ro) f |= (uint64_t(1) << 52);
     if (d.win_persistent_mirror) f |= (uint64_t(1) << 53);
     if (d.q8_tma_bk64_narrow) f |= (uint64_t(1) << 54);
+    if (d.cuda_qsa_decoupled_prefill) f |= (uint64_t(1) << 56);
+    if (d.cuda_qsa_pair_nvfp4_f16pv) f |= (uint64_t(1) << 57);
     return f;
 }
 
@@ -2110,6 +2130,8 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_bmtp_gdn_ro = (f & (uint64_t(1) << 52)) != 0;
     d.win_persistent_mirror = (f & (uint64_t(1) << 53)) != 0;
     d.q8_tma_bk64_narrow = (f & (uint64_t(1) << 54)) != 0;
+    d.cuda_qsa_decoupled_prefill = (f & (uint64_t(1) << 56)) != 0;
+    d.cuda_qsa_pair_nvfp4_f16pv = (f & (uint64_t(1) << 57)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
