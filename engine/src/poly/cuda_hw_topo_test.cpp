@@ -969,8 +969,9 @@ void test_tier_whitelist_matrix() {
         CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx, true), "sm89-24g-linux-resident") == 0);
 
         const CudaTierDefaults d = cuda_tier_defaults(topo, ctx, true);
-        // Exact 21 verified lossless Bucket A boolean flags + bounded pinned park (bool + 1024 MiB cap on >=32 GiB RAM)
-        // ON (gr_norm_q8_fused held OFF on unmeasured sm89-24g-linux-resident; zero-extrapolation):
+        // Exact 26 verified Bucket A boolean flags (incl. Ada native NVFP4 MoE + solo decode graph/overlap when
+        // !is_muse_glimmer && !dump) + bounded pinned park (bool + 1024 MiB cap on >=32 GiB RAM) ON
+        // (gr_norm_q8_fused & cuda_gdn_mid_chain held OFF on sm89-24g-linux-resident; zero-extrapolation):
         CHECK(d.vmm_big_pool);
         CHECK(d.gpu_topk);
         CHECK(d.cuda_gr_planes_mma);
@@ -992,9 +993,14 @@ void test_tier_whitelist_matrix() {
         CHECK(d.cuda_moe_iq3s_tc);
         CHECK(d.coalesce_warm_unread);
         CHECK(d.bco_cold_prefix_split);
+        CHECK(d.nvfp4_gpu_group);
+        CHECK(d.nvfp4_down_scatter);
+        CHECK(d.nvfp4_swiglu_fuse);
+        CHECK(d.cuda_window_full_graph);
+        CHECK(d.cuda_shexp_side_overlap);
         CHECK(d.cuda_pinned_park);
         CHECK(d.cuda_pinned_park_mib == 1024);
-        CHECK(count_active_cuda_tier_features(d) == 23);
+        CHECK(count_active_cuda_tier_features(d) == 28);
 
         // Explicit tri-state env rollback checks for bco_cold_prefix_split on sm89-24g-linux-resident:
         CHECK(cuda_bco_cold_prefix_split_enabled_for_env(nullptr, d));
@@ -1011,9 +1017,14 @@ void test_tier_whitelist_matrix() {
             CHECK(d_16g.cuda_moe_iq3s_tc);
             CHECK(d_16g.coalesce_warm_unread);
             CHECK(d_16g.bco_cold_prefix_split);
+            CHECK(d_16g.nvfp4_gpu_group);
+            CHECK(d_16g.nvfp4_down_scatter);
+            CHECK(d_16g.nvfp4_swiglu_fuse);
+            CHECK(d_16g.cuda_window_full_graph);
+            CHECK(d_16g.cuda_shexp_side_overlap);
             CHECK(!d_16g.cuda_pinned_park);
             CHECK(d_16g.cuda_pinned_park_mib == 0);
-            CHECK(count_active_cuda_tier_features(d_16g) == 21);
+            CHECK(count_active_cuda_tier_features(d_16g) == 26);
 
             const CudaTierDefaults d_below32 =
                 cuda_tier_defaults(make_sm89_24g_linux_topo(24 * kGiB, 32 * kGiB - 1), ctx, true);
@@ -1021,7 +1032,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_below32.bco_cold_prefix_split);
             CHECK(!d_below32.cuda_pinned_park);
             CHECK(d_below32.cuda_pinned_park_mib == 0);
-            CHECK(count_active_cuda_tier_features(d_below32) == 21);
+            CHECK(count_active_cuda_tier_features(d_below32) == 26);
 
             const CudaTierDefaults d_at32 =
                 cuda_tier_defaults(make_sm89_24g_linux_topo(24 * kGiB, 32 * kGiB), ctx, true);
@@ -1029,7 +1040,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_at32.bco_cold_prefix_split);
             CHECK(d_at32.cuda_pinned_park);
             CHECK(d_at32.cuda_pinned_park_mib == 1024);
-            CHECK(count_active_cuda_tier_features(d_at32) == 23);
+            CHECK(count_active_cuda_tier_features(d_at32) == 28);
         }
 
         // Hard anti-traps / seam-held flags MUST stay strictly false!
@@ -1040,9 +1051,8 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.cuda_gpu_embed);
         CHECK(!d.cuda_moe_agg);
         CHECK(!d.q8_tma_bk64);
-        CHECK(!d.nvfp4_swiglu_fuse);
-        CHECK(!d.nvfp4_down_scatter);
-        CHECK(!d.nvfp4_gpu_group);
+        CHECK(!d.cuda_gdn_mid_chain);
+        CHECK(!d.cuda_moe_nvfp4_fused_aux);
         CHECK(!d.cuda_moe_kquant_tc);
         CHECK(!d.qsa_pair_nvfp4);
         CHECK(!d.qsa_pair_q8);
@@ -1077,10 +1087,16 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.bco_multi_wave);
         CHECK(d.mtp_draft_tier0_rows == 0);
 
-        // cuda_step_r64 gated on !ctx.dump
+        // cuda_step_r64, nvfp4_*, cuda_window_full_graph, cuda_shexp_side_overlap gated on !ctx.dump
         CudaTierContext ctx_dump = ctx;
         ctx_dump.dump = true;
-        CHECK(!cuda_tier_defaults(topo, ctx_dump, true).cuda_step_r64);
+        const CudaTierDefaults d_dump = cuda_tier_defaults(topo, ctx_dump, true);
+        CHECK(!d_dump.cuda_step_r64);
+        CHECK(!d_dump.nvfp4_gpu_group);
+        CHECK(!d_dump.nvfp4_down_scatter);
+        CHECK(!d_dump.nvfp4_swiglu_fuse);
+        CHECK(!d_dump.cuda_window_full_graph);
+        CHECK(!d_dump.cuda_shexp_side_overlap);
 
         // Early defaults on sm89-24g-linux: resident gets vmm_big_pool + dense_tc_skip_output_note + cuda_kv_cow
         // (gr_norm_q8_fused held OFF on unmeasured sm89-24g-linux-resident; zero-extrapolation).
@@ -3214,8 +3230,9 @@ void test_active_defaults_seqlock_stress() {
                     (snap.bulk_pin_hot_rank != snap.direct_bulk_swap) ||
                     (snap.bulk_pin_hot_rank != snap.bulk_pin_mirror) ||
                     (snap.cuda_agg_async_return && snap.bulk_pin_hot_rank) ||
-                    (snap.cuda_window_full_graph != snap.solo_leviathan_dcut) ||
-                    (snap.cuda_shexp_side_overlap != snap.solo_leviathan_dcut) ||
+                    (snap.cuda_window_full_graph != (snap.solo_leviathan_dcut || snap.cuda_pinned_park)) ||
+                    (snap.cuda_shexp_side_overlap != snap.cuda_window_full_graph) ||
+                    (snap.nvfp4_gpu_group != snap.cuda_window_full_graph) ||
                     (snap.cuda_gdn_mid_chain != snap.solo_leviathan_dcut) ||
                     (snap.bulk_pin_mirror && (snap.win_pvm_stage == 1 || snap.win_low_ram_policy))) {
                     torn_reads.fetch_add(1, std::memory_order_relaxed);
@@ -3374,11 +3391,17 @@ void test_format_cuda_tier_precision_switches() {
         ctx.all_cached = true;
         const CudaTierDefaults d89r = cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx, true);
         CHECK(format_cuda_tier_precision_switches(d89r, empty_env) ==
+              "nvfp4_swiglu_fuse,nvfp4_down_scatter,nvfp4_gpu_group,"
               "cuda_gr_planes_mma,q8p_wide_tc,dense_q8_requant,cuda_moe_iq3s_tc");
         CHECK(format_cuda_tier_precision_switches(d89r, lookup_from({{"STRATA_POLY_DENSE_Q8_REQUANT", "0"}})) ==
+              "nvfp4_swiglu_fuse,nvfp4_down_scatter,nvfp4_gpu_group,"
               "cuda_gr_planes_mma,q8p_wide_tc,cuda_moe_iq3s_tc");
         CHECK(format_cuda_tier_precision_switches(
-                  d89r, lookup_from({{"STRATA_POLY_DENSE_Q8_REQUANT", "0"}, {"STRATA_POLY_CUDA_MOE_IQ3S_TC", "0"}})) ==
+                  d89r, lookup_from({{"STRATA_POLY_NVFP4_SWIGLU_FUSE", "0"},
+                                     {"STRATA_POLY_NVFP4_DOWN_SCATTER", "0"},
+                                     {"STRATA_POLY_NVFP4_GPU_GROUP", "0"},
+                                     {"STRATA_POLY_DENSE_Q8_REQUANT", "0"},
+                                     {"STRATA_POLY_CUDA_MOE_IQ3S_TC", "0"}})) ==
               "cuda_gr_planes_mma,q8p_wide_tc");
     }
 
@@ -4422,7 +4445,7 @@ void test_muse_glimmer_sm89_24g_tier_graduation() {
     };
     const auto empty_env = lookup_from({});
 
-    // 1. sm89-24g-linux-resident non-Muse Qwen4 stays byte-identical (23 features, zero Muse fields).
+    // 1. sm89-24g-linux-resident non-Muse Qwen4 (28 features, zero Muse fields).
     {
         CudaTierContext ctx{};
         ctx.all_cached = true;
@@ -4433,7 +4456,9 @@ void test_muse_glimmer_sm89_24g_tier_graduation() {
         assert_all_muse_fields_off(d_qwen);
         assert_sm89_killed_fields_off(d_qwen);
         CHECK(d_qwen.bco_cold_prefix_split);
-        CHECK(count_active_cuda_tier_features(d_qwen) == 23);
+        CHECK(d_qwen.nvfp4_gpu_group && d_qwen.nvfp4_down_scatter && d_qwen.nvfp4_swiglu_fuse);
+        CHECK(d_qwen.cuda_window_full_graph && d_qwen.cuda_shexp_side_overlap && !d_qwen.cuda_gdn_mid_chain);
+        CHECK(count_active_cuda_tier_features(d_qwen) == 28);
         const CudaTierDefaults de_qwen = cuda_tier_defaults_early(
             topo89, false, false, true, false, /*low_ram_opt_in=*/false, /*is_muse_glimmer=*/false);
         assert_all_muse_fields_off(de_qwen);
@@ -4471,6 +4496,9 @@ void test_muse_glimmer_sm89_24g_tier_graduation() {
         CHECK(d.cuda_muse_batch_df2);
         CHECK(d.muse_prompt_batch == 2048);
         CHECK(d.q8_prefill_grp == 256);
+        // Non-Muse Ada NVFP4/decode flags MUST stay strictly OFF on Muse-Glimmer!
+        CHECK(!d.nvfp4_gpu_group && !d.nvfp4_down_scatter && !d.nvfp4_swiglu_fuse);
+        CHECK(!d.cuda_window_full_graph && !d.cuda_shexp_side_overlap && !d.cuda_gdn_mid_chain);
         assert_sm89_killed_fields_off(d);
         const std::string prec = format_cuda_tier_precision_switches(d, empty_env);
         CHECK(prec.find("q8_prefill_grp=256") != std::string::npos);
@@ -5384,7 +5412,6 @@ void test_resolve_cuda_default_dcut_min_slope() {
         CudaTierDefaults{},
         cuda_tier_defaults(make_win8g_topo(), ctx_part, true),
         cuda_tier_defaults(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part, true, true),
-        cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true),
         cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_part, true),
         cuda_tier_defaults(gb10, ctx_res, true),
     };
@@ -5397,6 +5424,17 @@ void test_resolve_cuda_default_dcut_min_slope() {
         CHECK(td.solo_dcut_min_slope == 0.0);
         CHECK(resolve_cuda_default_dcut_min_slope(td, true) == 0.16);
         CHECK(resolve_cuda_default_dcut_min_slope(td, false) == 0.16);
+    }
+    // sm89-24g-linux-resident enables only verified cuda_window_full_graph + cuda_shexp_side_overlap (NOT gdn_mid_chain/dcut/fused_aux).
+    {
+        const CudaTierDefaults d89_res = cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true);
+        CHECK(d89_res.cuda_window_full_graph);
+        CHECK(d89_res.cuda_shexp_side_overlap);
+        CHECK(!d89_res.cuda_gdn_mid_chain);
+        CHECK(!d89_res.cuda_moe_nvfp4_fused_aux);
+        CHECK(!d89_res.solo_leviathan_dcut);
+        CHECK(d89_res.solo_dcut_min_slope == 0.0);
+        CHECK(resolve_cuda_default_dcut_min_slope(d89_res, true) == 0.16);
     }
 }
 
@@ -5484,17 +5522,25 @@ void test_sm120_solo_decode_policy() {
         cuda_shexp_side_overlap_override(-1);
         cuda_gdn_mid_chain_override(-1);
 
-        // Baseline / SM89 active defaults: all 3 OFF by default.
+        // sm89-24g-linux-resident enables window_full_graph & shexp_side_overlap (gdn_mid_chain stays OFF).
         set_cuda_autotune_override_for_test(1);
         CudaTierContext ctx_res{};
         ctx_res.all_cached = true;
         ctx_res.free_vram_bytes = 20 * kGiB;
         set_active_cuda_tier_defaults(cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true));
+        CHECK(cuda_window_full_graph_enabled());
+        CHECK(cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        // sm89-24g-linux-partial stays all 3 OFF by default; existing registered env opt-ins work when autotune is ON
+        // and roll back when autotune=0.
+        CudaTierContext ctx_part{};
+        ctx_part.all_cached = false;
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_part, true));
         CHECK(!cuda_window_full_graph_enabled());
         CHECK(!cuda_shexp_side_overlap_enabled());
         CHECK(!cuda_gdn_mid_chain_enabled());
 
-        // Existing registered env opt-ins work on SM89 when autotune is ON, and roll back when autotune=0.
         test_set_env("STRATA_POLY_FULL_GRAPH", "window");
         test_set_env("STRATA_POLY_SHEXP_FUSED", "3");
         test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", "midchain");

@@ -763,6 +763,13 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_pinned_park = true;
             d.cuda_pinned_park_mib = 1024;
         }
+        if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.nvfp4_gpu_group = true;
+            d.nvfp4_down_scatter = true;
+            d.nvfp4_swiglu_fuse = true;
+            d.cuda_window_full_graph = true;
+            d.cuda_shexp_side_overlap = true;
+        }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
             const bool nv4_eff = !ctx.kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(

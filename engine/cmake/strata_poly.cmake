@@ -579,6 +579,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_compile_definitions(strata_poly_moe_nvfp4_sm120 PRIVATE STRATA_POLY_MOE_NVFP4_SM120=1)
       target_sources(strata_poly_mmq PRIVATE $<TARGET_OBJECTS:strata_poly_moe_nvfp4_sm120>)
       target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_MOE_NVFP4_SM120=1)
+
+      add_library(strata_poly_nvfp4_ada OBJECT src/poly/mmq_nvfp4_ada.cu)
+      target_include_directories(strata_poly_nvfp4_ada PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_compile_definitions(strata_poly_nvfp4_ada PRIVATE STRATA_POLY_NVFP4_ADA=1 STRATA_POLY_X2=1)
+      target_sources(strata_poly_mmq PRIVATE $<TARGET_OBJECTS:strata_poly_nvfp4_ada>)
+      target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_NVFP4_ADA=1)
     endif()
   endif()
 
@@ -1187,6 +1193,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_link_libraries(poly_nvfp4_x2_sm120_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
       add_test(NAME poly_nvfp4_x2_sm120_test COMMAND poly_nvfp4_x2_sm120_test)
       set_tests_properties(poly_nvfp4_x2_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+      add_executable(poly_nvfp4_ada_test src/poly/nvfp4_ada_test.cu)
+      target_include_directories(poly_nvfp4_ada_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                             ${_strata_gpu_include_directories})
+      target_link_libraries(poly_nvfp4_ada_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      add_test(NAME poly_nvfp4_ada_test COMMAND poly_nvfp4_ada_test)
+      set_tests_properties(poly_nvfp4_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
   endif()
   # a prompt product of each path (the card's, and the BLAS path with STRATA_POLY_PROMPT_BLAS=1) against a double-precision
@@ -1983,6 +1996,7 @@ set(_strata_poly_gpu_targets
   strata_poly_mmq_mxfp4
   strata_poly_nvfp4_x2
   strata_poly_moe_nvfp4_sm120
+  strata_poly_nvfp4_ada
   strata_poly_moe_grouped
   strata_poly_qwen4_opt
   strata_poly_qsa_tc_obj

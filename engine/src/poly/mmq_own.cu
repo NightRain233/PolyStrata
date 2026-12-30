@@ -40,6 +40,9 @@
 #include "mmq_nvfp4_x2_sm120.hpp"
 #include "nvfp4_x2.hpp"
 #endif
+#if STRATA_POLY_NVFP4_ADA
+#include "mmq_nvfp4_ada.hpp"
+#endif
 
 #include "strata/kernels/iq_kernels.hpp"
 #if defined(GGML_USE_HIP) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -308,6 +311,19 @@ bool int8_rows(int t, int64_t cols) {
     return !blas_only() && cols <= 0x7fffffff && (t != 40 || nv4) && kernels::gemm_iq_i8_takes(t, (int) cols);
 }
 
+// Ada Lovelace (sm_89) native open-source NVFP4 W4A16 TC path: active strictly when sm_120 x2 and int8 are not
+// taken, K is a multiple of 64, and nvfp4_ada::active() is enabled (sm_89 resident tier default or explicit w4a16).
+bool ada_nvfp4_rows(int t, int64_t cols) {
+#if STRATA_POLY_NVFP4_ADA
+    return !blas_only() && !x2_rows(t, cols) && !int8_rows(t, cols) && t == 40 &&
+           cols >= nvfp4_ada::kBlock && (cols % nvfp4_ada::kBlock) == 0 && nvfp4_ada::active();
+#else
+    (void) t;
+    (void) cols;
+    return false;
+#endif
+}
+
 // the rows' halves, then a float a row (back)
 size_t halves_bytes(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols * 2 + 3) / 4 * 4; }
 
@@ -382,6 +398,16 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
         return nvfp4_x2_mul_at(w, at, w_rows, w_cols, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
                                from);
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (ada_nvfp4_rows(ggml_type, w_cols)) {
+        if (!nvfp4_ada::mul_at(w, at, w_rows, w_cols, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
+                               from)) {
+            throw std::runtime_error("strata-poly prompt product: ada nvfp4 mul_at failed for tensor type " +
+                                     std::to_string(ggml_type));
+        }
+        return;
+    }
+#endif
     if (!int8_rows(ggml_type, w_cols))
         throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
                                  std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
@@ -403,30 +429,24 @@ bool Mmq::mul_scatter(const void* w, int ggml_type, int64_t w_rows, int64_t w_co
                       int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
                       const int32_t* from) const {
 #if STRATA_POLY_X2
-    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || !row_tok || !row_w || !dst || !xq) return false;
-    if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
-    nvfp4_x2_mul_scatter(w, w_rows, w_cols, stride, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst, ld_dst,
-                         stream, from);
-    return true;
-#else
-    (void) w;
-    (void) ggml_type;
-    (void) w_rows;
-    (void) w_cols;
-    (void) stride;
-    (void) n;
-    (void) xq;
-    (void) bounds;
-    (void) row_tok;
-    (void) row_w;
-    (void) total_rows;
-    (void) max_rows;
-    (void) dst;
-    (void) ld_dst;
-    (void) stream;
+    if (w_cols > 0 && x2_rows(ggml_type, w_cols)) {
+        if (!w || !row_tok || !row_w || !dst || !xq) return false;
+        if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
+        nvfp4_x2_mul_scatter(w, w_rows, w_cols, stride, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst,
+                             ld_dst, stream, from);
+        return true;
+    }
+#endif
+#if STRATA_POLY_NVFP4_ADA
+    if (w_cols > 0 && ada_nvfp4_rows(ggml_type, w_cols)) {
+        return nvfp4_ada::mul_scatter(w, w_rows, w_cols, stride, n, xq, bounds, row_tok, row_w, total_rows, max_rows,
+                                      dst, ld_dst, stream, from);
+    }
+#endif
+    (void) w; (void) ggml_type; (void) w_rows; (void) w_cols; (void) stride; (void) n; (void) xq; (void) bounds;
+    (void) row_tok; (void) row_w; (void) total_rows; (void) max_rows; (void) dst; (void) ld_dst; (void) stream;
     (void) from;
     return false;
-#endif
 }
 
 bool Mmq::mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n,
@@ -434,64 +454,53 @@ bool Mmq::mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_
                          int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
                          const int32_t* from) const {
 #if STRATA_POLY_X2
-    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || !at || !row_tok || !row_w || !dst || !xq) return false;
-    if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
-    nvfp4_x2_mul_at_scatter(w, at, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst, ld_dst,
-                            stream, from);
-    return true;
-#else
-    (void) w;
-    (void) at;
-    (void) ggml_type;
-    (void) w_rows;
-    (void) w_cols;
-    (void) n;
-    (void) xq;
-    (void) bounds;
-    (void) row_tok;
-    (void) row_w;
-    (void) total_rows;
-    (void) max_rows;
-    (void) dst;
-    (void) ld_dst;
-    (void) stream;
+    if (w_cols > 0 && x2_rows(ggml_type, w_cols)) {
+        if (!w || !at || !row_tok || !row_w || !dst || !xq) return false;
+        if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
+        nvfp4_x2_mul_at_scatter(w, at, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst,
+                                ld_dst, stream, from);
+        return true;
+    }
+#endif
+#if STRATA_POLY_NVFP4_ADA
+    if (w_cols > 0 && ada_nvfp4_rows(ggml_type, w_cols)) {
+        return nvfp4_ada::mul_at_scatter(w, at, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows, max_rows,
+                                         dst, ld_dst, stream, from);
+    }
+#endif
+    (void) w; (void) at; (void) ggml_type; (void) w_rows; (void) w_cols; (void) n; (void) xq; (void) bounds;
+    (void) row_tok; (void) row_w; (void) total_rows; (void) max_rows; (void) dst; (void) ld_dst; (void) stream;
     (void) from;
     return false;
-#endif
 }
 
 bool Mmq::nvfp4_group_route(const int32_t* d_ids, const float* d_wts, const float* d_s_down, int n_expert, int n_used,
                             int n_tok, int32_t* d_bounds, int32_t* d_offsets, int32_t* d_tok, float* d_row_w,
                             int32_t* d_ex, uint32_t* d_tiles, int32_t* d_num_tiles, int max_tiles, void* stream) {
 #if STRATA_POLY_X2
-    if (!nvfp4_x2_built() || n_expert < 1 || n_expert > 512 || n_used <= 0 || n_tok < 0 || max_tiles < 0 ||
-        max_tiles > 65535 || !d_bounds || !d_num_tiles)
-        return false;
-    const int64_t rr64 = (int64_t) n_tok * (int64_t) n_used;
-    if (rr64 > (int64_t) INT_MAX - 255) return false;
-    if (n_tok > 0 && (!d_ids || !d_wts || !d_offsets || !d_tok || !d_row_w || !d_tiles || max_tiles <= 0))
-        return false;
-    nvfp4_x2_group_route(d_ids, d_wts, d_s_down, n_expert, n_used, n_tok, d_bounds, d_offsets, d_tok, d_row_w, d_ex,
-                         d_tiles, d_num_tiles, max_tiles, stream);
-    return true;
-#else
-    (void) d_ids;
-    (void) d_wts;
-    (void) d_s_down;
-    (void) n_expert;
-    (void) n_used;
-    (void) n_tok;
-    (void) d_bounds;
-    (void) d_offsets;
-    (void) d_tok;
-    (void) d_row_w;
-    (void) d_ex;
-    (void) d_tiles;
-    (void) d_num_tiles;
-    (void) max_tiles;
-    (void) stream;
-    return false;
+    if (nvfp4_x2_built()) {
+        if (n_expert < 1 || n_expert > 512 || n_used <= 0 || n_tok < 0 || max_tiles < 0 || max_tiles > 65535 ||
+            !d_bounds || !d_num_tiles)
+            return false;
+        const int64_t rr64 = (int64_t) n_tok * (int64_t) n_used;
+        if (rr64 > (int64_t) INT_MAX - 255) return false;
+        if (n_tok > 0 && (!d_ids || !d_wts || !d_offsets || !d_tok || !d_row_w || !d_tiles || max_tiles <= 0))
+            return false;
+        nvfp4_x2_group_route(d_ids, d_wts, d_s_down, n_expert, n_used, n_tok, d_bounds, d_offsets, d_tok, d_row_w,
+                             d_ex, d_tiles, d_num_tiles, max_tiles, stream);
+        return true;
+    }
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (nvfp4_ada::active()) {
+        return nvfp4_ada::group_route(d_ids, d_wts, d_s_down, n_expert, n_used, n_tok, d_bounds, d_offsets, d_tok,
+                                      d_row_w, d_ex, d_tiles, d_num_tiles, max_tiles, stream);
+    }
+#endif
+    (void) d_ids; (void) d_wts; (void) d_s_down; (void) n_expert; (void) n_used; (void) n_tok; (void) d_bounds;
+    (void) d_offsets; (void) d_tok; (void) d_row_w; (void) d_ex; (void) d_tiles; (void) d_num_tiles;
+    (void) max_tiles; (void) stream;
+    return false;
 }
 
 bool Mmq::mul_at_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq,
@@ -499,32 +508,26 @@ bool Mmq::mul_at_flat(const void* w, const int64_t* at, int ggml_type, int64_t w
                       const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
                       const int32_t* from) const {
 #if STRATA_POLY_X2
-    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds ||
-        !tiles || !num_tiles || !dst || max_tiles < 0 || max_tiles > 65535 || (w_rows > 0 && ld_dst < w_rows))
-        return false;
-    if (max_tiles == 0 || total_rows <= 0 || w_rows <= 0) return true;
-    nvfp4_x2_mul_at_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, ids, total_rows, dst, ld_dst,
-                         stream, from);
-    return true;
-#else
-    (void) w;
-    (void) at;
-    (void) ggml_type;
-    (void) w_rows;
-    (void) w_cols;
-    (void) xq;
-    (void) bounds;
-    (void) tiles;
-    (void) num_tiles;
-    (void) max_tiles;
-    (void) ids;
-    (void) total_rows;
-    (void) dst;
-    (void) ld_dst;
-    (void) stream;
+    if (w_cols > 0 && x2_rows(ggml_type, w_cols)) {
+        if (!w || ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds || !tiles || !num_tiles || !dst ||
+            max_tiles < 0 || max_tiles > 65535 || (w_rows > 0 && ld_dst < w_rows))
+            return false;
+        if (max_tiles == 0 || total_rows <= 0 || w_rows <= 0) return true;
+        nvfp4_x2_mul_at_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, ids, total_rows, dst,
+                             ld_dst, stream, from);
+        return true;
+    }
+#endif
+#if STRATA_POLY_NVFP4_ADA
+    if (w_cols > 0 && ada_nvfp4_rows(ggml_type, w_cols)) {
+        return nvfp4_ada::mul_at_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, ids, total_rows,
+                                      dst, ld_dst, stream, from);
+    }
+#endif
+    (void) w; (void) at; (void) ggml_type; (void) w_rows; (void) w_cols; (void) xq; (void) bounds; (void) tiles;
+    (void) num_tiles; (void) max_tiles; (void) ids; (void) total_rows; (void) dst; (void) ld_dst; (void) stream;
     (void) from;
     return false;
-#endif
 }
 
 bool Mmq::mul_at_flat_swiglu(const void* w, const int64_t* at, int ggml_type, int64_t n_ff, int64_t w_cols,
@@ -533,37 +536,26 @@ bool Mmq::mul_at_flat_swiglu(const void* w, const int64_t* at, int ggml_type, in
                              float u_scale, const float* g_scales, const float* u_scales, void* stream,
                              const int32_t* from) const {
 #if STRATA_POLY_X2
-    if (w_cols <= 0 || n_ff <= 0 || (n_ff % 64) != 0 || ld_dst < n_ff || !x2_rows(ggml_type, w_cols) || !w ||
-        ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds || !tiles || !num_tiles || !dst || max_tiles < 0 ||
-        max_tiles > 65535)
-        return false;
-    if (max_tiles == 0 || total_rows <= 0) return true;
-    nvfp4_x2_mul_at_flat_swiglu(w, at, n_ff, w_cols, xq, bounds, tiles, num_tiles, max_tiles, total_rows, dst, ld_dst,
-                                limit, g_scale, u_scale, g_scales, u_scales, stream, from);
-    return true;
-#else
-    (void) w;
-    (void) at;
-    (void) ggml_type;
-    (void) n_ff;
-    (void) w_cols;
-    (void) xq;
-    (void) bounds;
-    (void) tiles;
-    (void) num_tiles;
-    (void) max_tiles;
-    (void) total_rows;
-    (void) dst;
-    (void) ld_dst;
-    (void) limit;
-    (void) g_scale;
-    (void) u_scale;
-    (void) g_scales;
-    (void) u_scales;
-    (void) stream;
-    (void) from;
-    return false;
+    if (w_cols > 0 && x2_rows(ggml_type, w_cols)) {
+        if (n_ff <= 0 || (n_ff % 64) != 0 || ld_dst < n_ff || !w || ((uintptr_t) w % 8) != 0 || !at || !xq ||
+            !bounds || !tiles || !num_tiles || !dst || max_tiles < 0 || max_tiles > 65535)
+            return false;
+        if (max_tiles == 0 || total_rows <= 0) return true;
+        nvfp4_x2_mul_at_flat_swiglu(w, at, n_ff, w_cols, xq, bounds, tiles, num_tiles, max_tiles, total_rows, dst,
+                                    ld_dst, limit, g_scale, u_scale, g_scales, u_scales, stream, from);
+        return true;
+    }
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (w_cols > 0 && ada_nvfp4_rows(ggml_type, w_cols)) {
+        return nvfp4_ada::mul_at_flat_swiglu(w, at, n_ff, w_cols, xq, bounds, tiles, num_tiles, max_tiles, total_rows,
+                                             dst, ld_dst, limit, g_scale, u_scale, g_scales, u_scales, stream, from);
+    }
+#endif
+    (void) w; (void) at; (void) ggml_type; (void) n_ff; (void) w_cols; (void) xq; (void) bounds; (void) tiles;
+    (void) num_tiles; (void) max_tiles; (void) total_rows; (void) dst; (void) ld_dst; (void) limit; (void) g_scale;
+    (void) u_scale; (void) g_scales; (void) u_scales; (void) stream; (void) from;
+    return false;
 }
 
 bool Mmq::mul_at_scatter_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
@@ -571,34 +563,26 @@ bool Mmq::mul_at_scatter_flat(const void* w, const int64_t* at, int ggml_type, i
                               int max_tiles, const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
                               int64_t ld_dst, void* stream, const int32_t* from) const {
 #if STRATA_POLY_X2
-    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds ||
-        !tiles || !num_tiles || !row_tok || !row_w || !dst || max_tiles < 0 || max_tiles > 65535 ||
-        (w_rows > 0 && ld_dst < w_rows))
-        return false;
-    if (max_tiles == 0 || total_rows <= 0 || w_rows <= 0) return true;
-    nvfp4_x2_mul_at_scatter_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, row_tok, row_w,
-                                 total_rows, dst, ld_dst, stream, from);
-    return true;
-#else
-    (void) w;
-    (void) at;
-    (void) ggml_type;
-    (void) w_rows;
-    (void) w_cols;
-    (void) xq;
-    (void) bounds;
-    (void) tiles;
-    (void) num_tiles;
-    (void) max_tiles;
-    (void) row_tok;
-    (void) row_w;
-    (void) total_rows;
-    (void) dst;
-    (void) ld_dst;
-    (void) stream;
-    (void) from;
-    return false;
+    if (w_cols > 0 && x2_rows(ggml_type, w_cols)) {
+        if (!w || ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds || !tiles || !num_tiles || !row_tok || !row_w ||
+            !dst || max_tiles < 0 || max_tiles > 65535 || (w_rows > 0 && ld_dst < w_rows))
+            return false;
+        if (max_tiles == 0 || total_rows <= 0 || w_rows <= 0) return true;
+        nvfp4_x2_mul_at_scatter_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, row_tok, row_w,
+                                     total_rows, dst, ld_dst, stream, from);
+        return true;
+    }
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (w_cols > 0 && ada_nvfp4_rows(ggml_type, w_cols)) {
+        return nvfp4_ada::mul_at_scatter_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, row_tok,
+                                              row_w, total_rows, dst, ld_dst, stream, from);
+    }
+#endif
+    (void) w; (void) at; (void) ggml_type; (void) w_rows; (void) w_cols; (void) xq; (void) bounds; (void) tiles;
+    (void) num_tiles; (void) max_tiles; (void) row_tok; (void) row_w; (void) total_rows; (void) dst; (void) ld_dst;
+    (void) stream; (void) from;
+    return false;
 }
 
 bool Mmq::nvfp4_sm120_active() {
@@ -733,8 +717,10 @@ bool Mmq::mul_at_scatter_flat_128(const void* w, const int64_t* at, int ggml_typ
 
 Mmq::Work Mmq::work(int ggml_type, int64_t w_rows, int64_t w_cols, int64_t rows, bool by_ids, int64_t ld_dst) {
     Work w;
-    // int8 and FP4: straight to dst's rows
-    if (!fits(ggml_type, w_rows, w_cols) || int8_rows(ggml_type, w_cols) || x2_rows(ggml_type, w_cols)) return w;
+    // int8 and FP4 (sm_120 x2 and Ada sm_89): straight to dst's rows
+    if (!fits(ggml_type, w_rows, w_cols) || int8_rows(ggml_type, w_cols) || x2_rows(ggml_type, w_cols) ||
+        ada_nvfp4_rows(ggml_type, w_cols))
+        return w;
     if (by_ids || ld_dst % 4 != 0) w.floats = (size_t) rows * (size_t) ((w_rows + 3) / 4 * 4);
     if (!grouped(ggml_type, w_rows, w_cols)) w.halves = (size_t) w_rows * (size_t) w_cols;
     return w;
@@ -754,8 +740,8 @@ void Mmq::give(float* y, size_t floats, void* dq, size_t halves, void* blas) {
 }
 
 bool Mmq::fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
-    return x2_rows(ggml_type, w_cols) || int8_rows(ggml_type, w_cols) || grouped(ggml_type, w_rows, w_cols) ||
-           by_blas(ggml_type, w_rows, w_cols);
+    return x2_rows(ggml_type, w_cols) || ada_nvfp4_rows(ggml_type, w_cols) || int8_rows(ggml_type, w_cols) ||
+           grouped(ggml_type, w_rows, w_cols) || by_blas(ggml_type, w_rows, w_cols);
 }
 
 size_t Mmq::q8_bytes(int64_t rows, int64_t cols) {
@@ -767,18 +753,24 @@ bool Mmq::half_sums(int) { return false; }
 bool Mmq::split_exact(int ggml_type, int64_t w_rows) {
     (void) w_rows;
     // (by the type: a call's rows are long)
-    return x2_rows(ggml_type, 256) || int8_rows(ggml_type, 256) || grouped(ggml_type, w_rows, 256);
+    return x2_rows(ggml_type, 256) || ada_nvfp4_rows(ggml_type, 256) || int8_rows(ggml_type, 256) ||
+           grouped(ggml_type, w_rows, 256);
 }
 
 bool Mmq::reads_by_index(int ggml_type, int64_t w_cols) {
-    return int8_rows(ggml_type, w_cols) || x2_rows(ggml_type, w_cols);
+    return int8_rows(ggml_type, w_cols) || x2_rows(ggml_type, w_cols) || ada_nvfp4_rows(ggml_type, w_cols);
 }
 
 bool Mmq::int8(int ggml_type, int64_t w_cols) { return int8_rows(ggml_type, w_cols); }
 
-bool Mmq::nvfp4(int ggml_type, int64_t w_cols) { return x2_rows(ggml_type, w_cols); }
+bool Mmq::nvfp4(int ggml_type, int64_t w_cols) {
+    return x2_rows(ggml_type, w_cols) || ada_nvfp4_rows(ggml_type, w_cols);
+}
 
 bool Mmq::nvfp4_fast() {
+#if STRATA_POLY_NVFP4_ADA
+    if (nvfp4_ada::device_supported()) return nvfp4_ada::active();
+#endif
 #if STRATA_POLY_X2
     return nvfp4_x2_fast_enabled();
 #else
@@ -790,27 +782,23 @@ bool Mmq::swiglu_nvfp4(const float* gu, void* xq, int ggml_type, int n_ff, int64
                        float g_scale, float u_scale, const int32_t* ex_ids, const float* g_scales,
                        const float* u_scales, void* stream) {
 #if STRATA_POLY_X2
-    if (n_ff <= 0 || rows <= 0 || !x2_rows(ggml_type, n_ff)) return false;
-    if (!gu || !xq || ((uintptr_t) gu % 16) != 0 || ((uintptr_t) xq % 4) != 0) return false;
-    if ((g_scales || u_scales) && !ex_ids) return false;
-    nvfp4_x2_swiglu_quantize(gu, static_cast<uint8_t*>(xq), n_ff, rows, limit, g_scale, u_scale,
-                             ex_ids, g_scales, u_scales, stream);
-    return true;
-#else
-    (void) gu;
-    (void) xq;
-    (void) ggml_type;
-    (void) n_ff;
-    (void) rows;
-    (void) limit;
-    (void) g_scale;
-    (void) u_scale;
-    (void) ex_ids;
-    (void) g_scales;
-    (void) u_scales;
-    (void) stream;
-    return false;
+    if (n_ff > 0 && rows > 0 && x2_rows(ggml_type, n_ff)) {
+        if (!gu || !xq || ((uintptr_t) gu % 16) != 0 || ((uintptr_t) xq % 4) != 0) return false;
+        if ((g_scales || u_scales) && !ex_ids) return false;
+        nvfp4_x2_swiglu_quantize(gu, static_cast<uint8_t*>(xq), n_ff, rows, limit, g_scale, u_scale,
+                                 ex_ids, g_scales, u_scales, stream);
+        return true;
+    }
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (n_ff > 0 && rows > 0 && ada_nvfp4_rows(ggml_type, n_ff)) {
+        return nvfp4_ada::swiglu_quantize(gu, xq, n_ff, rows, limit, g_scale, u_scale, ex_ids, g_scales, u_scales,
+                                          stream);
+    }
+#endif
+    (void) gu; (void) xq; (void) ggml_type; (void) n_ff; (void) rows; (void) limit; (void) g_scale; (void) u_scale;
+    (void) ex_ids; (void) g_scales; (void) u_scales; (void) stream;
+    return false;
 }
 
 void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
@@ -819,6 +807,13 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, 
     if (int8_rows(ggml_type, cols)) return kernels::gemm_iq_i8_quantize(x, ids, ld, rows, (int) cols, xq, stream);
 #if STRATA_POLY_X2
     if (x2_rows(ggml_type, cols)) return nvfp4_x2_quantize(x, ids, xq, cols, ld, rows, stream);   // (fewer bytes)
+#endif
+#if STRATA_POLY_NVFP4_ADA
+    if (ada_nvfp4_rows(ggml_type, cols)) {
+        if (!nvfp4_ada::quantize_f32(x, ids, xq, cols, ld, rows, stream))
+            throw std::runtime_error("strata-poly prompt product: ada nvfp4 quantize failed");
+        return;
+    }
 #endif
     float* back = (float*) ((char*) xq + halves_bytes(rows, cols));
     to_halves<<<rows_grid(rows), 256, 0, (cudaStream_t) stream>>>(x, ids, (__half*) xq, (int) cols, ld, rows, back);
@@ -834,26 +829,26 @@ bool Mmq::quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int ggm
         nvfp4_x2_quantize_bf16(x, ids, xq, cols, ld, rows, stream);
         return true;
     }
-#else
-    (void) x;
-    (void) ids;
-    (void) xq;
-    (void) ggml_type;
-    (void) cols;
-    (void) ld;
-    (void) stream;
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (x && xq && cols > 0 && ada_nvfp4_rows(ggml_type, cols) && (ld & 7) == 0 &&
+        ((uintptr_t) x & 15u) == 0u && ((uintptr_t) xq & 15u) == 0u) {
+        return nvfp4_ada::quantize_bf16(x, ids, xq, cols, ld, rows, stream);
+    }
+#endif
+    (void) x; (void) ids; (void) xq; (void) ggml_type; (void) cols; (void) ld; (void) stream;
     return false;
 }
 
 bool Mmq::supports_quantize_slice(int ggml_type, int64_t cols) {
 #if STRATA_POLY_X2
-    return x2_rows(ggml_type, cols);
-#else
-    (void) ggml_type;
-    (void) cols;
-    return false;
+    if (x2_rows(ggml_type, cols)) return true;
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (ada_nvfp4_rows(ggml_type, cols) && (cols % 128) == 0) return true;
+#endif
+    (void) ggml_type; (void) cols;
+    return false;
 }
 
 void Mmq::quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
@@ -864,17 +859,16 @@ void Mmq::quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_
         nvfp4_x2_quantize_slice(x, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream);
         return;
     }
-#else
-    (void) x;
-    (void) ids;
-    (void) xq;
-    (void) ggml_type;
-    (void) cols;
-    (void) ld;
-    (void) row_offset;
-    (void) total_rows;
-    (void) stream;
 #endif
+#if STRATA_POLY_NVFP4_ADA
+    if (ada_nvfp4_rows(ggml_type, cols) && (cols % 128) == 0) {
+        if (!nvfp4_ada::quantize_f32_slice(x, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream))
+            throw std::runtime_error("strata-poly prompt product: ada nvfp4 quantize_slice failed");
+        return;
+    }
+#endif
+    (void) x; (void) ids; (void) xq; (void) ggml_type; (void) cols; (void) ld; (void) row_offset; (void) total_rows;
+    (void) stream;
     throw std::logic_error("strata-poly prompt product: quantize_slice is not supported for this matrix");
 }
 
@@ -886,6 +880,16 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
     if (x2_rows(ggml_type, w_cols))
         return nvfp4_x2_mul(w, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
                             from);
+#endif
+#if STRATA_POLY_NVFP4_ADA
+    if (ada_nvfp4_rows(ggml_type, w_cols)) {
+        if (!nvfp4_ada::mul(w, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
+                            from)) {
+            throw std::runtime_error("strata-poly prompt product: ada nvfp4 mul failed for tensor type " +
+                                     std::to_string(ggml_type));
+        }
+        return;
+    }
 #endif
     Ctx& c = *(Ctx*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
