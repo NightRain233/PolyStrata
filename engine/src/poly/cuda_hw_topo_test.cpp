@@ -215,6 +215,7 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_bmtp_gdn_ro == b.cuda_bmtp_gdn_ro &&
            a.win_persistent_mirror == b.win_persistent_mirror &&
            a.q8_tma_bk64_narrow == b.q8_tma_bk64_narrow &&
+           a.cuda_batch_hk_seg == b.cuda_batch_hk_seg &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -872,6 +873,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d.cuda_batch_mtp_k_mode == 2);
         CHECK(d.cuda_step_rmax == 256);
         CHECK(d.q8_prefill_grp == 1);
+        CHECK(!d.cuda_batch_hk_seg);  // Requires kv_block_cache && batch > 0.
         CHECK(count_active_cuda_tier_features(d) == 59);
 
         // dump=true on sm120-96g-linux must keep all C64 final-mile defaults OFF/baseline (settled & early).
@@ -936,6 +938,7 @@ void test_tier_whitelist_matrix() {
         CHECK(!de96.q8_ws_tma_bk128);
         CHECK(de96.q8_prefill_grp == 0);
         CHECK(de96.solo_dcut_min_slope == 0.0);
+        CHECK(!de96.cuda_batch_hk_seg);
         CHECK(count_active_cuda_tier_features(de96) == 12);
         // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping the other 11 early fields.
         const CudaTierDefaults de96_no_mtp =
@@ -2073,7 +2076,7 @@ void test_active_defaults_roundtrip() {
         CHECK(defaults_equal(active_cuda_tier_defaults(), gb10_q4));
     }
 
-    // Exercise EVERY single one of the 118 boolean flags independently (no bit collision or missing pack/unpack).
+    // Exercise EVERY single one of the 119 boolean flags independently (no bit collision or missing pack/unpack).
     bool CudaTierDefaults::*const kBoolFields[] = {
         &CudaTierDefaults::bell_spin_backoff,
         &CudaTierDefaults::idx_pool_fp16,
@@ -2193,8 +2196,9 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_bmtp_gdn_ro,
         &CudaTierDefaults::win_persistent_mirror,
         &CudaTierDefaults::q8_tma_bk64_narrow,
+        &CudaTierDefaults::cuda_batch_hk_seg,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 118, "all 118 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 119, "all 119 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -2504,6 +2508,21 @@ void test_active_defaults_roundtrip() {
             CHECK(defaults_equal(unpacked_q8n, d_q8n));
         }
 
+        CudaTierDefaults d_bhk{};
+        d_bhk.cuda_batch_hk_seg = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_bhk) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_bhk) == (uint64_t(1) << 63));
+        CHECK((cuda_detail::detail::pack_cuda_tier_flags_hi(d_bhk) &
+               (((uint64_t(1) << 23) - 1u) << 40)) == 0);  // bits 40..62 untouched
+        {
+            CudaTierDefaults unpacked_bhk{};
+            cuda_detail::detail::unpack_cuda_tier_flags(cuda_detail::detail::pack_cuda_tier_flags(d_bhk),
+                                                        unpacked_bhk);
+            cuda_detail::detail::unpack_cuda_tier_flags_hi(cuda_detail::detail::pack_cuda_tier_flags_hi(d_bhk),
+                                                           unpacked_bhk);
+            CHECK(defaults_equal(unpacked_bhk, d_bhk));
+        }
+
         CudaTierDefaults d_all_hi{};
         d_all_hi.nvfp4_gpu_group = true;
         d_all_hi.cuda_moe_kquant_tc = true;
@@ -2560,10 +2579,11 @@ void test_active_defaults_roundtrip() {
         d_all_hi.cuda_bmtp_gdn_ro = true;
         d_all_hi.win_persistent_mirror = true;
         d_all_hi.q8_tma_bk64_narrow = true;
+        d_all_hi.cuda_batch_hk_seg = true;
         const uint64_t packed_all_lo = cuda_detail::detail::pack_cuda_tier_flags(d_all_hi);
         const uint64_t packed_all_hi = cuda_detail::detail::pack_cuda_tier_flags_hi(d_all_hi);
         CHECK(packed_all_lo == (uint64_t(1) << 11));
-        CHECK(packed_all_hi == ((uint64_t(1) << 55) - 1u));
+        CHECK(packed_all_hi == (((uint64_t(1) << 55) - 1u) | (uint64_t(1) << 63)));
         CudaTierDefaults unpacked_all{};
         cuda_detail::detail::unpack_cuda_tier_flags(packed_all_lo, unpacked_all);
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_all_hi, unpacked_all);
@@ -6877,6 +6897,138 @@ void test_sm89_partial_reserve_and_batch_gdn_ro() {
     }
 }
 
+void test_sm120_batch_hk_seg_graduation() {
+    const CudaTierDefaults baseline{};
+    const CudaHwTopo t96 = make_linux96g_topo();
+
+    // 1. Positive activation strictly on sm120-96g-linux && !is_muse_glimmer && !dump && kv_block_cache && batch > 0.
+    CudaTierContext ctx_on{};
+    ctx_on.all_cached = true;
+    ctx_on.split = false;
+    ctx_on.dump = false;
+    ctx_on.is_muse_glimmer = false;
+    ctx_on.kv_block_cache = true;
+    ctx_on.batch = 64;
+    ctx_on.free_vram_bytes = 20 * kGiB;
+
+    const CudaTierDefaults d_on = cuda_tier_defaults(t96, ctx_on, /*autotune=*/true);
+    CHECK(d_on.cuda_batch_hk_seg);
+    CHECK(count_active_cuda_tier_features(d_on) == 60);
+
+    // batch == 1 boundary also enables cuda_batch_hk_seg.
+    {
+        CudaTierContext ctx_b1 = ctx_on;
+        ctx_b1.batch = 1;
+        const CudaTierDefaults d_b1 = cuda_tier_defaults(t96, ctx_b1, true);
+        CHECK(d_b1.cuda_batch_hk_seg);
+        CHECK(count_active_cuda_tier_features(d_b1) == 60);
+    }
+
+    // flags_hi bit 63 set cleanly without altering bits 40..62 vs kv_block_cache == false.
+    CudaTierContext ctx_no_kvbc = ctx_on;
+    ctx_no_kvbc.kv_block_cache = false;
+    const CudaTierDefaults d_no_kvbc = cuda_tier_defaults(t96, ctx_no_kvbc, true);
+    CHECK(!d_no_kvbc.cuda_batch_hk_seg);
+    CHECK(count_active_cuda_tier_features(d_no_kvbc) == 59);
+    const uint64_t hi_on = cuda_detail::detail::pack_cuda_tier_flags_hi(d_on);
+    const uint64_t hi_off = cuda_detail::detail::pack_cuda_tier_flags_hi(d_no_kvbc);
+    CHECK((hi_on & (uint64_t(1) << 63)) != 0);
+    CHECK((hi_off & (uint64_t(1) << 63)) == 0);
+    CHECK((hi_on ^ hi_off) == (uint64_t(1) << 63));
+    constexpr uint64_t kBits40To62Mask = ((uint64_t(1) << 23) - 1u) << 40;
+    CHECK((hi_on & kBits40To62Mask) == (hi_off & kBits40To62Mask));
+
+    // Active runtime defaults round-trip and reset.
+    set_active_cuda_tier_defaults(d_on);
+    const CudaTierDefaults active_got = active_cuda_tier_defaults();
+    CHECK(active_got.cuda_batch_hk_seg);
+    CHECK(defaults_equal(active_got, d_on));
+    reset_active_cuda_tier_defaults();
+    CHECK(!active_cuda_tier_defaults().cuda_batch_hk_seg);
+
+    // 2. Gating negatives on sm120-96g-linux.
+    {
+        CudaTierContext ctx_b0 = ctx_on;
+        ctx_b0.batch = 0;
+        const CudaTierDefaults d_b0 = cuda_tier_defaults(t96, ctx_b0, true);
+        CHECK(!d_b0.cuda_batch_hk_seg);
+        CHECK(count_active_cuda_tier_features(d_b0) == 59);
+
+        CudaTierContext ctx_bneg = ctx_on;
+        ctx_bneg.batch = -1;
+        CHECK(!cuda_tier_defaults(t96, ctx_bneg, true).cuda_batch_hk_seg);
+
+        CudaTierContext ctx_muse = ctx_on;
+        ctx_muse.is_muse_glimmer = true;
+        CHECK(!cuda_tier_defaults(t96, ctx_muse, true).cuda_batch_hk_seg);
+
+        CudaTierContext ctx_dump = ctx_on;
+        ctx_dump.dump = true;
+        CHECK(!cuda_tier_defaults(t96, ctx_dump, true).cuda_batch_hk_seg);
+
+        const CudaTierDefaults d_auto_off = cuda_tier_defaults(t96, ctx_on, /*autotune=*/false);
+        CHECK(!d_auto_off.cuda_batch_hk_seg);
+        CHECK(defaults_equal(d_auto_off, baseline));
+
+        CudaTierContext ctx_split = ctx_on;
+        ctx_split.split = true;
+        CHECK(!cuda_tier_defaults(t96, ctx_split, true).cuda_batch_hk_seg);
+
+        CudaTierContext ctx_part = ctx_on;
+        ctx_part.all_cached = false;
+        CHECK(!cuda_tier_defaults(t96, ctx_part, true).cuda_batch_hk_seg);
+
+        const CudaTierDefaults d_early =
+            cuda_tier_defaults_early(t96, false, false, true, true, false, false, false, false, -1, -1, /*batch=*/64);
+        CHECK(!d_early.cuda_batch_hk_seg);
+    }
+
+    // 3. Cross-tier isolation: every other verified & unmeasured tier stays false even with kv_block_cache=true, batch=64.
+    {
+        CudaTierContext ctx_part_on = ctx_on;
+        ctx_part_on.all_cached = false;
+
+        // sm89-24g-linux (resident & partial)
+        CHECK(!cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_on, true).cuda_batch_hk_seg);
+        CHECK(!cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_part_on, true).cuda_batch_hk_seg);
+        // sm89-16g-wddm-32g
+        CHECK(!cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_part_on, true).cuda_batch_hk_seg);
+        // sm120-8g-wddm-32g & sm120-8g-wddm-16g
+        CHECK(!cuda_tier_defaults(make_win8g_topo(), ctx_part_on, true).cuda_batch_hk_seg);
+        CHECK(!cuda_tier_defaults(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part_on, true, /*low_ram_opt_in=*/true)
+                   .cuda_batch_hk_seg);
+        // sm121-gb10-128g-uma (Qwen4 & Muse)
+        CHECK(!cuda_tier_defaults(make_sm121_gb10_topo(), ctx_on, true).cuda_batch_hk_seg);
+        CudaTierContext ctx_gb10_muse = ctx_on;
+        ctx_gb10_muse.is_muse_glimmer = true;
+        CHECK(!cuda_tier_defaults(make_sm121_gb10_topo(), ctx_gb10_muse, true).cuda_batch_hk_seg);
+        // Unmeasured sm_90 and sm_100 (resident & partial)
+        for (auto [maj, min, vram] : std::vector<std::tuple<int, int, uint64_t>>{
+                 {9, 0, 80 * kGiB}, {10, 0, 96 * kGiB}}) {
+            CudaHwTopo tu = make_linux96g_topo(vram);
+            tu.sm_major = maj;
+            tu.sm_minor = min;
+            CHECK(!cuda_tier_defaults(tu, ctx_on, true).cuda_batch_hk_seg);
+            CHECK(!cuda_tier_defaults(tu, ctx_part_on, true).cuda_batch_hk_seg);
+        }
+    }
+
+    // 4. Full 18-case truth table for resolve_cuda_batch_hk_seg_enabled(ov, env_tri, tier_def).
+    {
+        int cases = 0;
+        for (int ov : {-1, 0, 1}) {
+            for (int env_tri : {-1, 0, 1}) {
+                for (bool tier_def : {false, true}) {
+                    const bool expected = (ov >= 0) ? (ov != 0) : ((env_tri >= 0) ? (env_tri != 0) : tier_def);
+                    CHECK(resolve_cuda_batch_hk_seg_enabled(ov, env_tri, tier_def) == expected);
+                    ++cases;
+                }
+            }
+        }
+        CHECK(cases == 18);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6897,6 +7049,7 @@ int main() {
     test_resolve_cuda_default_dcut_min_slope();
     test_sm120_solo_decode_policy();
     test_sm89_partial_reserve_and_batch_gdn_ro();
+    test_sm120_batch_hk_seg_graduation();
     test_wide_mmvq_type_supported();
     test_cuda_uma_effective_free_bytes();
     test_overrides_and_probe_safety();

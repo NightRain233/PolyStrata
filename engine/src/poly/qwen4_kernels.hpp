@@ -2313,7 +2313,7 @@ struct Q4HkBatchLayer {
     int n_seq = 0;
 };
 
-/// Per-instance device scratch for `q4_hk_translate_shared_seqs()` (allocated only when `STRATA_POLY_BATCH_HK_SEG=1`).
+/// Per-instance device scratch for `q4_hk_translate_shared_seqs()` (allocated only when `q4_batch_hk_seg_enabled()`).
 /// `mark` is laid out as `[n_seq, mark_stride]` ints (zero between calls) so distinct sequences never collide
 /// and multi-row same-sequence calls deduplicate cold block misses automatically.
 /// `counters` aliases `hk_scratch_.counters` so clock monotonicity and totals stay unified across prefill & decode.
@@ -2327,11 +2327,13 @@ struct Q4HkBatchScratch {
     int miss_cap = 0;
 };
 
-/// Returns true when opt-in batched multi-sequence shared host-KV decode (`STRATA_POLY_BATCH_HK_SEG=1`) is enabled.
-/// Default OFF; respects `STRATA_CUDA_AUTOTUNE=0` (stays OFF unless explicitly enabled).
+/// Returns true when batched multi-sequence shared host-KV decode (`STRATA_POLY_BATCH_HK_SEG`) is enabled.
+/// Auto-active on verified Linux 96 GiB Blackwell hosts (`sm120-96g-linux` under `--kv-block-cache` + `--batch > 0`)
+/// when `STRATA_CUDA_AUTOTUNE` is enabled; explicit `STRATA_POLY_BATCH_HK_SEG=0/1` always overrides, and all
+/// other tiers/HIP stay OFF unless opted in.
 bool q4_batch_hk_seg_enabled() noexcept;
 
-/// Test override for `STRATA_POLY_BATCH_HK_SEG`: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+/// Test override for `STRATA_POLY_BATCH_HK_SEG`: -1 = read env / tier default, 0 = force OFF, 1 = force ON.
 void q4_batch_hk_seg_override(int mode) noexcept;
 
 /// Single-launch multi-sequence fused KV store into per-sequence VRAM ring (`sid * ring + (cell % ring)`)
