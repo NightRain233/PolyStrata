@@ -285,13 +285,13 @@ inline bool is_apple9_verified_tier(const MetalHwTopo& topo) noexcept {
 }
 
 /// Shared backend eligibility predicate for graduated Metal 3 (MSL 3.1) `gdn_wy_m3`:
-/// eligible on Metal3Simdgroup and on Metal4Mpp strictly on verified `apple9-m4-16g`
-/// (where Apple10 Metal 4 `gdn_mpp` is OFF). Strictly false on Apple10 under Metal4Mpp
-/// and on scalar (`MmBackend::None`).
+/// eligible on Metal3Simdgroup and on Metal4Mpp strictly on verified Apple9 tiers
+/// (`apple9-m4-16g` and `apple9-m3-24g`, where Apple10 Metal 4 `gdn_mpp` is OFF).
+/// Strictly false on unmeasured Apple9 tiers, Apple10 under Metal4Mpp, and scalar (`MmBackend::None`).
 inline bool metal_gdn_wy_m3_backend_eligible(const MetalHwTopo& topo,
                                              bool m3_backend,
                                              bool m4_backend) noexcept {
-    return m3_backend || (m4_backend && is_apple9_m4_tier(topo));
+    return m3_backend || (m4_backend && is_apple9_verified_tier(topo));
 }
 
 /// Tri-state policy resolution for STRATA_METAL_KV_COLD_INTERLEAVE (-1=auto, 0=off, 1=on).
@@ -373,7 +373,7 @@ struct MetalTierDefaults {
     bool qsa_prefill_v3_fast = false;
     bool qsa_score_v3 = false;
     bool qsa_score_v4 = false;
-    bool qsa_score_v3_stream = false;    // Metal 4 uint16 QSA score V3/V4 in attn_stream_qsa (apple9-m4-16g only)
+    bool qsa_score_v3_stream = false;    // Metal 4 uint16 QSA score V3/V4 in attn_stream_qsa (apple9-m4-16g, apple9-m3-24g)
     bool dense_i8_splitk_small_n = false;
     bool df2_ctx_mpp = false;
     bool align_cache_every = false;
@@ -422,7 +422,7 @@ struct MetalTierDefaults {
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
     bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple9-m4-16g, apple10-m5-16g, non-Muse default-ON; opt-in on other tiers)
     bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple10-m5-16g)
-    bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple10-m5-16g)
+    bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool pool_uncached_512 = false;       // auto --pool-uncached --ram-experts-mib 512 (apple10-m5-16g non-Muse only)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
 
@@ -514,7 +514,7 @@ struct MetalTierDefaults {
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
     bool gdn_wy_m3 = false;               // STRATA_METAL_GDN_WY_M3 (pure MSL 3.1 simdgroup_half8x8 chunkwise WY GDN prefill)
-    bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g only)
+    bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g, apple9-m3-24g)
     // Apple10 Ultra verified causal pre-sampling waterfill (strictly apple10-ultra-96g+ only)
     bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (causal pre-sampling waterfill)
 
@@ -577,7 +577,7 @@ MetalTierDefaults metal_tier_defaults_now() noexcept;
 
 /// Tri-state policy resolution for STRATA_METAL_DISK_KV_DIRECT_MOUNT (-1=auto, 0=off, 1=on).
 /// Explicit env overrides tier default; autotune=false forces OFF when env is unset; otherwise
-/// follows MetalTierDefaults::disk_kv_direct_mount (apple9-m4-16g, apple10-m5-16g).
+/// follows MetalTierDefaults::disk_kv_direct_mount (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g).
 bool metal_disk_kv_direct_mount_policy(int env_override, bool autotune_enabled,
                                        const MetalHwTopo& topo, bool m3_broad_opt = false) noexcept;
 

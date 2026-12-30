@@ -19151,6 +19151,7 @@ bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
     in.total_kv_row_bytes = total_row_bytes;
     in.current_kv_bytes = current_kv_bytes;
     in.reclaimable_headroom_bytes = std::numeric_limits<size_t>::max();
+    in.host_ram_bytes = strata::poly::metal_detail::hw_topo().host_ram_bytes;
 
     MetalHkFlatPrefillEligibilityResult res = metal_hk_flat_prefill_eligible(in);
     if (res.eligible && res.projected_bytes > in.current_kv_bytes) {
@@ -19211,7 +19212,7 @@ bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
         "will demote layer-by-layer to cold store + ring=%d at end_read\n",
         (long long) res.target_rows,
         double(res.projected_bytes) / 1048576.0,
-        (long long) metal_hk_flat_prefill_max_rows(in.kv_fmt),
+        (long long) metal_hk_flat_prefill_max_rows(in.kv_fmt, in.host_ram_bytes),
         in.has_images ? "elastic-released" : "none",
         in.kv_ring_base);
     return true;
