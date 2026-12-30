@@ -1108,14 +1108,26 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                   !es.gate && !es.up && !es.ids && rc > 0 && gt == 21 && ut == 21;
     const bool iq3s_tc_dn_layer = iq3s_tc_on && !L.mixed() && fused && rc > 0 && dt == 21;
     const bool iq3s_tc_layer = iq3s_tc_gu_layer || iq3s_tc_dn_layer;
+    const bool kquant_tc_on = moe_kquant_tc::enabled() && moe_kquant_tc::device_supported();
+    const bool kquant_tc_gu_layer = kquant_tc_on && !L.mixed() && L.u_bytes == L.gu_bytes && gu2 == 2 * L.gu_bytes &&
+                                    fused && by_token && Mmq::int8(gt, n_embd_) && !L.ungated && !L.sqrelu &&
+                                    !es.gate && !es.up && !es.ids && rc > 0 &&
+                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13));
+    const bool kquant_tc_dn_layer = kquant_tc_on && !L.mixed() && fused && n_cpu == 0 && prefill_pruned == 0 &&
+                                    rg == rc && rc > 0 && !guard && !moe_sum_later(n) && fo_ != nullptr &&
+                                    (dt == 13 || dt == 14);
+    const bool kquant_tc_layer = kquant_tc_gu_layer || kquant_tc_dn_layer;
 #else
     constexpr bool iq3s_tc_gu_layer = false;
     constexpr bool iq3s_tc_dn_layer = false;
     constexpr bool iq3s_tc_layer = false;
+    constexpr bool kquant_tc_gu_layer = false;
+    constexpr bool kquant_tc_dn_layer = false;
+    constexpr bool kquant_tc_layer = false;
 #endif
     const bool nv4_at = Mmq::nvfp4_fast();
     const auto takes_at = [&](int t, int64_t cols) { return Mmq::int8(t, cols) || (nv4_at && Mmq::nvfp4(t, cols)); };
-    bool by_at = d_slot_at_ && (expert_tiles_ || iq3s_tc_layer) && n_cached > 0 && !L.mixed() &&
+    bool by_at = d_slot_at_ && (expert_tiles_ || iq3s_tc_layer || kquant_tc_layer) && n_cached > 0 && !L.mixed() &&
                  takes_at(gt, n_embd_) && takes_at(dt, ff);
 #endif
     if (by_at) {
@@ -1226,6 +1238,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         nvfp4_down_scatter_enabled(), by_at, guard, n_cpu, prefill_pruned, rg, rc, L.mixed(),
         moe_sum_later(n), Mmq::nvfp4(dt, ff), fo_ != nullptr);
     [[maybe_unused]] bool nvfp4_scatter_done = false;
+    [[maybe_unused]] bool kquant_scatter_done = false;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
@@ -1400,12 +1413,44 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             iq3s_tc_args.clamp_limit = limit;
             if (iq3s_tc_gu_layer) iq3s_tc_gu_done = moe_iq3s_tc::run_gu(iq3s_tc_args, st_, /*plan_groups=*/true);
         }
+        bool kquant_tc_gu_done = false;
+        moe_kquant_tc::Args kquant_tc_args{};
+        if (by_at && kquant_tc_layer) {
+            kquant_tc_args.slot0 = slot0;
+            kquant_tc_args.slot_at = d_slot_at_;
+            kquant_tc_args.bounds = d_bounds;
+            kquant_tc_args.tok_ids = d_tok;
+            kquant_tc_args.row_w = d_row_w;
+            kquant_tc_args.xq = mq_;
+            kquant_tc_args.hq = mq2_;
+            kquant_tc_args.out = fo_;
+            kquant_tc_args.scratch = gu_;
+            kquant_tc_args.scratch_bytes = gu_ ? (size_t) rr * (size_t) ff2 * sizeof(float) : 0;
+            kquant_tc_args.gu_bytes = L.gu_bytes;
+            kquant_tc_args.d_bytes = L.d_bytes;
+            kquant_tc_args.down_off = gu2;
+            kquant_tc_args.n_cached = n_cached;
+            kquant_tc_args.rc = rc;
+            kquant_tc_args.q_rows = q_rows;
+            kquant_tc_args.acc_rows = n;
+            kquant_tc_args.n_embd = n_embd_;
+            kquant_tc_args.n_ff = (int) ff;
+            kquant_tc_args.gu_type = gt;
+            kquant_tc_args.u_type = ut;
+            kquant_tc_args.d_type = dt;
+            kquant_tc_args.clamp_limit = limit;
+            if (!iq3s_tc_gu_done && kquant_tc_gu_layer && gu_ != nullptr && mq_ != nullptr && mq2_ != nullptr &&
+                kquant_tc_args.scratch_bytes >= moe_kquant_tc::required_scratch_bytes(n_cached, rc)) {
+                kquant_tc_gu_done = moe_kquant_tc::run_gu(kquant_tc_args, st_, /*plan_groups=*/true);
+            }
+        }
 #else
         constexpr bool iq3s_tc_gu_done = false;
         constexpr bool iq3s_tc_dn_done = false;
+        constexpr bool kquant_tc_gu_done = false;
 #endif
         if (by_at) {
-            if (!iq3s_tc_gu_done) each_class_at([&](int g0, int m, int most) {
+            if (!iq3s_tc_gu_done && !kquant_tc_gu_done) each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
                 const uint8_t* w_gu_at = metal_slab_at ? nullptr : slot0;
 #else
@@ -1427,7 +1472,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
             }
         }
-        if (!iq3s_tc_gu_done && rc > 0 && !swi) {
+        if (!iq3s_tc_gu_done && !kquant_tc_gu_done && rc > 0 && !swi) {
             if (fused) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
             } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, rc, gelu_, situ_beta_) &&
@@ -1456,8 +1501,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 // Reuse GroupDesc left in gu_ when run_gu succeeded; otherwise gu_ is dead after swiglu_clamp_i8_rows.
                 iq3s_tc_dn_done = moe_iq3s_tc::run_dn(iq3s_tc_args, st_, /*plan_groups=*/!iq3s_tc_gu_done);
             }
+            if (!iq3s_tc_dn_done && !use_nvfp4_scatter && kquant_tc_dn_layer && d_tok != nullptr &&
+                d_row_w != nullptr && moe_kquant_tc::dn_scatter_ok(kquant_tc_args)) {
+                const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(n_cached, rc);
+                kquant_scatter_done = moe_kquant_tc::run_dn_scatter(kquant_tc_args, st_, dn_plan_groups);
+            }
 #endif
-            if (!iq3s_tc_dn_done) {
+            if (!iq3s_tc_dn_done && !kquant_scatter_done) {
                 if (use_nvfp4_scatter) {
                     each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
@@ -2005,7 +2055,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     }
 #else
-    if (!nvfp4_scatter_done) moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+    if (!nvfp4_scatter_done && !kquant_scatter_done) moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
 #endif
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
@@ -4208,9 +4258,10 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
     const size_t exp_dn = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0)
                               ? (size_t) n_embd_ * (size_t) (ff / 256) * 110u
                               : 0u;
-    const size_t exp_gu_q4k = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0)
-                                  ? (size_t) ff * (size_t) (n_embd_ / 256) * 144u
-                                  : 0u;
+    const size_t exp_gu_kquant = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0 &&
+                                  ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)))
+                                     ? (size_t) ff * (size_t) (n_embd_ / 256) * (gt == 12 ? 144u : 176u)
+                                     : 0u;
     const size_t exp_dn_kquant = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0 && (dt == 13 || dt == 14))
                                      ? (size_t) n_embd_ * (size_t) (ff / 256) * (dt == 13 ? 176u : 210u)
                                      : 0u;
@@ -4316,7 +4367,8 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             const bool kquant_gu_sub_ok =
                 kquant_tc_on && kquant_grid_ok && gu_at_ok && !L.mixed() && !need_ex && !guard &&
                 !gelu_ && !(situ_beta_ > 0.f) && !L.ungated && !L.sqrelu &&
-                gt_i8 && dt_i8 && gt == 12 && ut == 12 && L.gu_bytes == exp_gu_q4k && L.u_bytes == exp_gu_q4k &&
+                gt_i8 && dt_i8 && ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)) &&
+                exp_gu_kquant > 0 && L.gu_bytes == exp_gu_kquant && L.u_bytes == exp_gu_kquant &&
                 (L.gu_bytes & 15u) == 0 &&
                 (is_cached ? (gu2 == 2 * L.gu_bytes) : (stage_gu_step == 2 * L.gu_bytes)) &&
                 (n_embd_ % 256) == 0 && (ff % 256) == 0 && cuda_agg_xq_ != nullptr && mq2_ != nullptr &&

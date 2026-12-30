@@ -15434,7 +15434,7 @@ void Engine::load(const Options& o) {
         ensure_gpu_topk_buffers();
         ensure_nvfp4_grp_buffers();
         if (!d_slot_at_ && !h_slot_at_ && n_moe_ > 0 && moe_tiles_ && n_expert_ > 0 &&
-            moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported()) {
+            ((moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported()) || (moe_kquant_tc::enabled() && moe_kquant_tc::device_supported()))) {
             const size_t slot_at_n = (size_t) n_expert_;
             int64_t* dev = (int64_t*) dmalloc(slot_at_n * sizeof(int64_t), "scratch");
             int64_t* host = (int64_t*) hmalloc(slot_at_n * sizeof(int64_t), "pinned memory");
@@ -17464,7 +17464,7 @@ void Engine::alloc() {
         }
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        const bool iq3s_tc_slot_at = moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported();
+        const bool iq3s_tc_slot_at = (moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported()) || (moe_kquant_tc::enabled() && moe_kquant_tc::device_supported());
 #else
         const bool iq3s_tc_slot_at = false;
 #endif

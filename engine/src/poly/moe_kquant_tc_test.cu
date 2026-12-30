@@ -5,14 +5,15 @@
 //     sm89-8g-wddm OFF, autotune=0 OFF) + live env + set_override.
 //   - Fail-closed negative checks for flag off, wrong types, misaligned pointers/offsets, insufficient scratch,
 //     max_groups > 65535, n_embd/n_ff % 256 != 0, gu_bytes/d_bytes mismatch, n_cached == 0, rc == 0, acc_rows <= 0.
-//   - Strict 0-ULP memcmp parity for run_gu(Q4_K) vs gemm_iq_i8_grouped + swiglu_clamp_i8_rows across
+//   - Strict 0-ULP memcmp parity for run_gu(Q4_K & Q5_K) vs gemm_iq_i8_grouped + swiglu_clamp_i8_rows across
 //     cn in {0, 1, 7, 8, 16, 31, 32, 33, 63, 64, 65, 127, 128, 195}, shuffled slot_at, limit=7.0f and +inf,
-//     all-zero activation row, multi-iter n_cached=260, and generic N_SB_FIXED=0 (512 x 256).
+//     all-zero activation row, multi-iter n_cached=260, and generic N_SB_FIXED=0 (512 x 256), plus independent
+//     host FP64 Q5_K mathematical reference check (cos >= 0.99999).
 //   - High-precision parity (cos >= 0.99999, rel_l2 < 1e-5, sentinel intact, out-of-range tok_id ignored) for
 //     run_dn_scatter(Q5_K & Q6_K) in BOTH 64-tile (avg_rows <= 64) and 128-tile (avg_rows > 64, cn up to 257)
 //     modes, generic N_SB_FIXED=0 (512 x 256), sparse staged mode (down_off=0), and run_gu -> run_dn_scatter E2E
-//     (including automatic 128-tile replanning when caller passes plan_groups=false).
-//   - CUDA Graph capture + 2x replay byte-identical for run_gu(Q4_K) and run_dn_scatter(Q5_K & Q6_K, 64 & 128 tiles).
+//     (both Q4_K and Q5_K GU, including automatic 128-tile replanning when caller passes plan_groups=false).
+//   - CUDA Graph capture + 2x replay byte-identical for run_gu(Q4_K & Q5_K) and run_dn_scatter(Q5_K & Q6_K, 64 & 128 tiles).
 #include "cuda_hw_topo.hpp"
 #include "moe_kquant_tc.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -140,6 +141,15 @@ void fill_q6k(uint8_t* dst, size_t n_blk, std::mt19937& rng) {
     }
 }
 
+void fill_gu_type(int gu_type, uint8_t* dst, size_t n_blk, std::mt19937& rng) {
+    if (gu_type == kTypeQ4K) fill_q4k(dst, n_blk, rng);
+    else fill_q5k(dst, n_blk, rng);
+}
+
+size_t gu_blk_bytes(int gu_type) {
+    return (gu_type == kTypeQ4K) ? kQ4kBlkBytes : kQ5kBlkBytes;
+}
+
 void fill_dn_type(int d_type, uint8_t* dst, size_t n_blk, std::mt19937& rng) {
     if (d_type == kTypeQ5K) fill_q5k(dst, n_blk, rng);
     else fill_q6k(dst, n_blk, rng);
@@ -147,6 +157,46 @@ void fill_dn_type(int d_type, uint8_t* dst, size_t n_blk, std::mt19937& rng) {
 
 size_t dn_blk_bytes(int d_type) {
     return (d_type == kTypeQ5K) ? kQ5kBlkBytes : kQ6kBlkBytes;
+}
+
+double f16_bits_to_f64(uint16_t u) {
+    __half h;
+    std::memcpy(&h, &u, sizeof(h));
+    return static_cast<double>(__half2float(h));
+}
+
+double dot_q5k_row_fp64(const uint8_t* row_ptr, const int8_t* xq_row, const float* xd_row, int n_embd) {
+    const int n_sb = n_embd / 256;
+    double acc = 0.0;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        RawQ5kBlk b{};
+        std::memcpy(&b, row_ptr + static_cast<size_t>(sb) * kQ5kBlkBytes, kQ5kBlkBytes);
+        const double d = f16_bits_to_f64(b.d);
+        const double dmin = f16_bits_to_f64(b.dmin);
+        for (int ib = 0; ib < 8; ++ib) {
+            uint32_t sc, m;
+            if (ib < 4) {
+                sc = b.scales[ib] & 63u;
+                m = b.scales[ib + 4] & 63u;
+            } else {
+                sc = (b.scales[ib + 4] & 15u) | ((b.scales[ib - 4] >> 6) << 4);
+                m = (b.scales[ib + 4] >> 4) | ((b.scales[ib] >> 6) << 4);
+            }
+            const double ws = d * static_cast<double>(sc);
+            const double wm = -dmin * static_cast<double>(m);
+            const double xd = static_cast<double>(xd_row[sb * 8 + ib]);
+            const uint8_t* qs_base = b.qs + 32 * (ib >> 1);
+            const int qsh = 4 * (ib & 1);
+            const int8_t* x_sub = xq_row + sb * 256 + ib * 32;
+            for (int l = 0; l < 32; ++l) {
+                const uint32_t lo = (qs_base[l] >> qsh) & 0xFu;
+                const uint32_t hi = ((b.qh[l] >> ib) & 1u) << 4;
+                const double wv = ws * static_cast<double>(lo | hi) + wm;
+                acc += wv * (static_cast<double>(x_sub[l]) * xd);
+            }
+        }
+    }
+    return acc;
 }
 
 const char* type_name(int t) {
@@ -374,7 +424,7 @@ void test_negative_guards() {
     float dummy_f32[4] = {};
     auto* aligned = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(dummy_buf) + 15u) & ~uintptr_t(15u));
 
-    auto make_valid_gu = [&]() {
+    auto make_valid_gu = [&](int gu_type = kTypeQ4K) {
         tc::Args a{};
         a.slot0 = aligned;
         a.slot_at = dummy_at;
@@ -385,12 +435,12 @@ void test_negative_guards() {
         a.scratch = aligned;
         a.n_embd = 2048;
         a.n_ff = 512;
-        a.gu_bytes = static_cast<size_t>(512) * 8u * kQ4kBlkBytes;
+        a.gu_bytes = static_cast<size_t>(512) * 8u * gu_blk_bytes(gu_type);
         a.n_cached = 4;
         a.rc = 128;
         a.q_rows = 16;
-        a.gu_type = kTypeQ4K;
-        a.u_type = kTypeQ4K;
+        a.gu_type = gu_type;
+        a.u_type = gu_type;
         a.d_type = 18;  // independent of down type
         a.clamp_limit = 7.0f;
         a.scratch_bytes = tc::required_scratch_bytes(a.n_cached, a.rc);
@@ -446,19 +496,30 @@ void test_negative_guards() {
     };
 
     tc::set_override(0);
-    assert_gu("flag_off", make_valid_gu(), false);
+    assert_gu("flag_off_q4k", make_valid_gu(kTypeQ4K), false);
+    assert_gu("flag_off_q5k", make_valid_gu(kTypeQ5K), false);
     assert_dn("flag_off_q5k", make_valid_dn(kTypeQ5K), false);
     assert_dn("flag_off_q6k", make_valid_dn(kTypeQ6K), false);
 
     tc::set_override(1);
-    assert_gu("valid_gu", make_valid_gu(), true);
+    assert_gu("valid_gu_q4k", make_valid_gu(kTypeQ4K), true);
+    assert_gu("valid_gu_q5k", make_valid_gu(kTypeQ5K), true);
     assert_dn("valid_dn_q5k", make_valid_dn(kTypeQ5K), true);
     assert_dn("valid_dn_q6k", make_valid_dn(kTypeQ6K), true);
 
-    // GU negative guards
-    { auto a = make_valid_gu(); a.gu_type = kTypeQ5K; assert_gu("gu_type=13", a, false); }
-    { auto a = make_valid_gu(); a.gu_type = 21; assert_gu("gu_type=21", a, false); }
-    { auto a = make_valid_gu(); a.u_type = kTypeQ5K; assert_gu("u_type=13", a, false); }
+    // GU negative guards (Q4_K & Q5_K + mismatches)
+    { auto a = make_valid_gu(kTypeQ4K); a.gu_type = kTypeQ5K; assert_gu("gu13_u12_mismatch", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.u_type = kTypeQ4K; assert_gu("gu13_u12_q5k_bytes", a, false); }
+    { auto a = make_valid_gu(kTypeQ4K); a.u_type = kTypeQ5K; assert_gu("gu12_u13_mismatch", a, false); }
+    { auto a = make_valid_gu(kTypeQ4K); a.gu_type = kTypeQ5K; a.u_type = kTypeQ5K; assert_gu("q5k_with_q4k_bytes", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.gu_type = kTypeQ4K; a.u_type = kTypeQ4K; assert_gu("q4k_with_q5k_bytes", a, false); }
+    { auto a = make_valid_gu(kTypeQ4K); a.gu_type = 21; a.u_type = 21; assert_gu("gu_type=21", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.gu_type = kTypeQ6K; a.u_type = kTypeQ6K; assert_gu("gu_type=14", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.gu_bytes += kQ5kBlkBytes; assert_gu("q5k_gu_bytes_mismatch", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.slot0 = aligned + 2; assert_gu("q5k_misaligned_slot0", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.xq = aligned + 4; assert_gu("q5k_misaligned_xq", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.hq = aligned + 4; assert_gu("q5k_misaligned_hq", a, false); }
+    { auto a = make_valid_gu(kTypeQ5K); a.scratch = aligned + 2; assert_gu("q5k_misaligned_scratch", a, false); }
     { auto a = make_valid_gu(); a.slot0 = nullptr; assert_gu("null_slot0", a, false); }
     { auto a = make_valid_gu(); a.slot_at = nullptr; assert_gu("null_slot_at", a, false); }
     { auto a = make_valid_gu(); a.bounds = nullptr; assert_gu("null_bounds", a, false); }
@@ -527,20 +588,22 @@ void test_negative_guards() {
     std::printf("[PASS] negative fail-closed guards (%d/%d)\n", n_checks, n_checks);
 }
 
-void test_parity_gu_q4k(int n_embd, int n_ff, float limit, const std::vector<int>& cn_cases, const char* label) {
+void test_parity_gu(int gu_type, int n_embd, int n_ff, float limit, const std::vector<int>& cn_cases,
+                    const char* label, bool check_fp64_ref = false) {
     const int n_cached = static_cast<int>(cn_cases.size());
     std::vector<int32_t> bounds(n_cached + 1, 0);
     for (int g = 0; g < n_cached; ++g) bounds[g + 1] = bounds[g] + cn_cases[g];
     const int rc = bounds.back();
     const int64_t q_rows = 256;
 
-    const size_t gu_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 256) * kQ4kBlkBytes;
+    const size_t blk_b = gu_blk_bytes(gu_type);
+    const size_t gu_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 256) * blk_b;
     size_t slot_stride = (2u * gu_bytes + 15u) & ~size_t(15u);
     if ((slot_stride & 255u) == 0) slot_stride += 16u;
     const int n_slots = n_cached + 4;
 
-    std::mt19937 rng(20261230u + static_cast<uint32_t>(n_embd) + static_cast<uint32_t>(n_ff) +
-                     static_cast<uint32_t>(std::isfinite(limit)));
+    std::mt19937 rng(20261230u + static_cast<uint32_t>(gu_type * 4099) + static_cast<uint32_t>(n_embd) +
+                     static_cast<uint32_t>(n_ff) + static_cast<uint32_t>(std::isfinite(limit)));
     std::vector<int> perm(n_slots);
     std::iota(perm.begin(), perm.end(), 0);
     std::shuffle(perm.begin(), perm.end(), rng);
@@ -549,7 +612,7 @@ void test_parity_gu_q4k(int n_embd, int n_ff, float limit, const std::vector<int
 
     std::vector<uint8_t> h_slots(static_cast<size_t>(n_slots) * slot_stride, 0xCC);
     for (int g = 0; g < n_cached; ++g) {
-        fill_q4k(h_slots.data() + static_cast<size_t>(slot_at[g]), (2u * gu_bytes) / kQ4kBlkBytes, rng);
+        fill_gu_type(gu_type, h_slots.data() + static_cast<size_t>(slot_at[g]), (2u * gu_bytes) / blk_b, rng);
     }
 
     std::vector<uint8_t> h_xq;
@@ -587,7 +650,7 @@ void test_parity_gu_q4k(int n_embd, int n_ff, float limit, const std::vector<int
     cudaStream_t stream = nullptr;
     CK(cudaStreamCreate(&stream));
 
-    run_ref_grouped(kTypeQ4K, d_slots, d_slot_at, bounds, d_bounds, d_tok, nullptr,
+    run_ref_grouped(gu_type, d_slots, d_slot_at, bounds, d_bounds, d_tok, nullptr,
                     d_xq, q_rows, d_gu, 2 * n_ff, n_embd, slot_stride, stream);
     p::swiglu_clamp_i8_rows(d_gu, d_hq_ref, n_ff, rc, limit, stream, nullptr);
     CK(cudaStreamSynchronize(stream));
@@ -608,13 +671,13 @@ void test_parity_gu_q4k(int n_embd, int n_ff, float limit, const std::vector<int
     args.q_rows = q_rows;
     args.n_embd = n_embd;
     args.n_ff = n_ff;
-    args.gu_type = kTypeQ4K;
-    args.u_type = kTypeQ4K;
+    args.gu_type = gu_type;
+    args.u_type = gu_type;
     args.d_type = kTypeQ5K;
     args.clamp_limit = limit;
 
     if (!tc::run_gu(args, stream, /*plan_groups=*/true)) {
-        std::fprintf(stderr, "FAIL [gu:%s]: tc::run_gu returned false\n", label);
+        std::fprintf(stderr, "FAIL [gu:%s:%s]: tc::run_gu returned false\n", type_name(gu_type), label);
         std::exit(1);
     }
     CK(cudaStreamSynchronize(stream));
@@ -634,14 +697,51 @@ void test_parity_gu_q4k(int n_embd, int n_ff, float limit, const std::vector<int
         for (size_t i = 0; i < q_bytes; ++i) {
             if (hq_ref[i] != hq_got[i]) ++q8_diff;
         }
-        std::fprintf(stderr, "FAIL [gu:%s]: q_cmp=%d (diff=%d) d_cmp=%d ds_cmp=%d\n",
-                     label, q_cmp, q8_diff, d_cmp, ds_cmp);
+        std::fprintf(stderr, "FAIL [gu:%s:%s]: q_cmp=%d (diff=%d) d_cmp=%d ds_cmp=%d\n",
+                     type_name(gu_type), label, q_cmp, q8_diff, d_cmp, ds_cmp);
         std::exit(1);
     }
 
+    if (check_fp64_ref && gu_type == kTypeQ5K) {
+        const auto* const xq_i8 = reinterpret_cast<const int8_t*>(h_xq.data());
+        const auto* const xd_f32 =
+            reinterpret_cast<const float*>(h_xq.data() + static_cast<size_t>(q_rows) * static_cast<size_t>(n_embd));
+        const auto* const hq_i8 = reinterpret_cast<const int8_t*>(hq_got.data());
+        const auto* const hd_f32 = reinterpret_cast<const float*>(hq_got.data() + d_off);
+        const size_t row_bytes = static_cast<size_t>(n_embd / 256) * kQ5kBlkBytes;
+        const int h_nb = n_ff / 32;
+        std::vector<float> fp64_ref(static_cast<size_t>(rc) * static_cast<size_t>(n_ff));
+        std::vector<float> deq_got(static_cast<size_t>(rc) * static_cast<size_t>(n_ff));
+        for (int g = 0; g < n_cached; ++g) {
+            const uint8_t* const gate_base = h_slots.data() + static_cast<size_t>(slot_at[g]);
+            const uint8_t* const up_base = gate_base + gu_bytes;
+            for (int r = bounds[g]; r < bounds[g + 1]; ++r) {
+                const int tok = tok_ids[r];
+                const int8_t* const xr = xq_i8 + static_cast<size_t>(tok) * static_cast<size_t>(n_embd);
+                const float* const xdr = xd_f32 + static_cast<size_t>(tok) * static_cast<size_t>(n_embd / 32);
+                for (int f = 0; f < n_ff; ++f) {
+                    double gv = dot_q5k_row_fp64(gate_base + static_cast<size_t>(f) * row_bytes, xr, xdr, n_embd);
+                    double uv = dot_q5k_row_fp64(up_base + static_cast<size_t>(f) * row_bytes, xr, xdr, n_embd);
+                    gv = std::min(gv, static_cast<double>(limit));
+                    uv = std::min(std::max(uv, -static_cast<double>(limit)), static_cast<double>(limit));
+                    const double v = (gv / (1.0 + std::exp(-gv))) * uv;
+                    const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(n_ff) + static_cast<size_t>(f);
+                    fp64_ref[idx] = static_cast<float>(v);
+                    deq_got[idx] = static_cast<float>(hq_i8[idx]) * hd_f32[static_cast<size_t>(r) * h_nb + (f / 32)];
+                }
+            }
+        }
+        const Fp32Stats st = compare_fp32(fp64_ref.data(), deq_got.data(), fp64_ref.size());
+        if (st.nan_cnt != 0 || !(st.cos >= 0.9999)) {
+            std::fprintf(stderr, "FAIL [gu:%s:%s fp64]: cos=%.8f rel_l2=%.3e nan=%d\n",
+                         type_name(gu_type), label, st.cos, st.rel_l2, st.nan_cnt);
+            std::exit(1);
+        }
+    }
+
     tc::set_override(-1);
-    std::printf("[PASS] gu:%-24s (n_embd=%d n_ff=%d n_cached=%d rc=%d lim=%.1f) 0-ULP hq/hd/hds\n",
-                label, n_embd, n_ff, n_cached, rc, static_cast<double>(limit));
+    std::printf("[PASS] gu:%-4s:%-19s (n_embd=%d n_ff=%d n_cached=%d rc=%d lim=%.1f) 0-ULP hq/hd/hds\n",
+                type_name(gu_type), label, n_embd, n_ff, n_cached, rc, static_cast<double>(limit));
 
     CK(cudaStreamDestroy(stream));
     CK(cudaFree(d_gu));
@@ -856,7 +956,7 @@ void test_parity_dn_scatter(int d_type, int n_embd, int n_ff, const std::vector<
     CK(cudaFree(d_slots));
 }
 
-void test_gu_then_dn_scatter_e2e(int d_type, int n_embd, int n_ff, float limit,
+void test_gu_then_dn_scatter_e2e(int gu_type, int d_type, int n_embd, int n_ff, float limit,
                                  const std::vector<int>& cn_cases, bool expect_128, const char* label) {
     const int n_cached = static_cast<int>(cn_cases.size());
     std::vector<int32_t> bounds(n_cached + 1, 0);
@@ -867,14 +967,16 @@ void test_gu_then_dn_scatter_e2e(int d_type, int n_embd, int n_ff, float limit,
     const size_t kGuard = 256;
     constexpr float kSentinel = 123456.75f;
 
+    const size_t gu_blk_b = gu_blk_bytes(gu_type);
     const size_t blk_b = dn_blk_bytes(d_type);
-    const size_t gu_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 256) * kQ4kBlkBytes;
+    const size_t gu_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 256) * gu_blk_b;
     const size_t d_bytes = static_cast<size_t>(n_embd) * static_cast<size_t>(n_ff / 256) * blk_b;
     size_t slot_stride = ((2u * gu_bytes + d_bytes) + 15u) & ~size_t(15u);
     if ((slot_stride & 255u) == 0) slot_stride += 16u;
     const int n_slots = n_cached + 4;
 
-    std::mt19937 rng(20261232u + static_cast<uint32_t>(d_type * 509) + static_cast<uint32_t>(rc));
+    std::mt19937 rng(20261232u + static_cast<uint32_t>(gu_type * 1009) + static_cast<uint32_t>(d_type * 509) +
+                     static_cast<uint32_t>(rc));
     std::vector<int> perm(n_slots);
     std::iota(perm.begin(), perm.end(), 0);
     std::shuffle(perm.begin(), perm.end(), rng);
@@ -884,7 +986,7 @@ void test_gu_then_dn_scatter_e2e(int d_type, int n_embd, int n_ff, float limit,
     std::vector<uint8_t> h_slots(static_cast<size_t>(n_slots) * slot_stride, 0);
     for (int g = 0; g < n_cached; ++g) {
         uint8_t* const base = h_slots.data() + static_cast<size_t>(slot_at[g]);
-        fill_q4k(base, (2u * gu_bytes) / kQ4kBlkBytes, rng);
+        fill_gu_type(gu_type, base, (2u * gu_bytes) / gu_blk_b, rng);
         fill_dn_type(d_type, base + 2u * gu_bytes, d_bytes / blk_b, rng);
     }
 
@@ -976,7 +1078,7 @@ void test_gu_then_dn_scatter_e2e(int d_type, int n_embd, int n_ff, float limit,
     cudaStream_t stream = nullptr;
     CK(cudaStreamCreate(&stream));
 
-    run_ref_grouped(kTypeQ4K, d_slots, d_slot_at, bounds, d_bounds, d_tok, nullptr,
+    run_ref_grouped(gu_type, d_slots, d_slot_at, bounds, d_bounds, d_tok, nullptr,
                     d_xq, q_rows, d_gu, 2 * n_ff, n_embd, slot_stride, stream);
     p::swiglu_clamp_i8_rows(d_gu, d_hq_ref, n_ff, rc, limit, stream, nullptr);
     run_ref_grouped(d_type, d_slots + 2u * gu_bytes, d_slot_at, bounds, d_bounds, nullptr, d_place,
@@ -1005,8 +1107,8 @@ void test_gu_then_dn_scatter_e2e(int d_type, int n_embd, int n_ff, float limit,
     args.acc_rows = acc_rows;
     args.n_embd = n_embd;
     args.n_ff = n_ff;
-    args.gu_type = kTypeQ4K;
-    args.u_type = kTypeQ4K;
+    args.gu_type = gu_type;
+    args.u_type = gu_type;
     args.d_type = d_type;
     args.clamp_limit = limit;
 
@@ -1046,8 +1148,8 @@ void test_gu_then_dn_scatter_e2e(int d_type, int n_embd, int n_ff, float limit,
     }
 
     tc::set_override(-1);
-    std::printf("[PASS] e2e:%-23s (Q4_K+%s tile=%3d rc=%d) 0-ULP hq + cos=%.7f rel_l2=%.2e\n",
-                label, type_name(d_type), expect_128 ? 128 : 64, rc, st.cos, st.rel_l2);
+    std::printf("[PASS] e2e:%-23s (%s+%s tile=%3d rc=%d) 0-ULP hq + cos=%.7f rel_l2=%.2e\n",
+                label, type_name(gu_type), type_name(d_type), expect_128 ? 128 : 64, rc, st.cos, st.rel_l2);
 
     CK(cudaStreamDestroy(stream));
     CK(cudaFree(d_out_got));
@@ -1069,7 +1171,8 @@ void test_gu_then_dn_scatter_e2e(int d_type, int n_embd, int n_ff, float limit,
     CK(cudaFree(d_slots));
 }
 
-void test_cuda_graph_replay_case(int d_type, const std::vector<int>& cn_cases, bool expect_128, const char* label) {
+void test_cuda_graph_replay_case(int gu_type, int d_type, const std::vector<int>& cn_cases,
+                                 bool expect_128, const char* label) {
     constexpr int n_embd = 2048;
     constexpr int n_ff = 512;
     const int n_cached = static_cast<int>(cn_cases.size());
@@ -1083,20 +1186,22 @@ void test_cuda_graph_replay_case(int d_type, const std::vector<int>& cn_cases, b
     const int64_t q_rows = std::max(rc, 64);
     const int acc_rows = static_cast<int>(q_rows);
 
+    const size_t gu_blk_b = gu_blk_bytes(gu_type);
     const size_t blk_b = dn_blk_bytes(d_type);
-    const size_t gu_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 256) * kQ4kBlkBytes;
+    const size_t gu_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 256) * gu_blk_b;
     const size_t d_bytes = static_cast<size_t>(n_embd) * static_cast<size_t>(n_ff / 256) * blk_b;
     size_t slot_stride = ((2u * gu_bytes + d_bytes) + 15u) & ~size_t(15u);
     if ((slot_stride & 255u) == 0) slot_stride += 16u;
 
-    std::mt19937 rng(20261233u + static_cast<uint32_t>(d_type * 131) + static_cast<uint32_t>(rc));
+    std::mt19937 rng(20261233u + static_cast<uint32_t>(gu_type * 997) + static_cast<uint32_t>(d_type * 131) +
+                     static_cast<uint32_t>(rc));
     std::vector<int64_t> slot_at(n_cached);
     for (int g = 0; g < n_cached; ++g) slot_at[g] = static_cast<int64_t>(g) * static_cast<int64_t>(slot_stride);
 
     std::vector<uint8_t> h_slots(static_cast<size_t>(n_cached) * slot_stride, 0);
     for (int g = 0; g < n_cached; ++g) {
         uint8_t* const base = h_slots.data() + static_cast<size_t>(slot_at[g]);
-        fill_q4k(base, (2u * gu_bytes) / kQ4kBlkBytes, rng);
+        fill_gu_type(gu_type, base, (2u * gu_bytes) / gu_blk_b, rng);
         fill_dn_type(d_type, base + 2u * gu_bytes, d_bytes / blk_b, rng);
     }
 
@@ -1161,8 +1266,8 @@ void test_cuda_graph_replay_case(int d_type, const std::vector<int>& cn_cases, b
     args.acc_rows = acc_rows;
     args.n_embd = n_embd;
     args.n_ff = n_ff;
-    args.gu_type = kTypeQ4K;
-    args.u_type = kTypeQ4K;
+    args.gu_type = gu_type;
+    args.u_type = gu_type;
     args.d_type = d_type;
     args.clamp_limit = 7.0f;
 
@@ -1221,8 +1326,8 @@ void test_cuda_graph_replay_case(int d_type, const std::vector<int>& cn_cases, b
     CK(cudaGraphDestroy(graph));
     tc::set_override(-1);
 
-    std::printf("[PASS] graph:%-21s (Q4_K+%s tile=%3d rc=%d) 2x CUDA Graph replay byte-identical\n",
-                label, type_name(d_type), expect_128 ? 128 : 64, rc);
+    std::printf("[PASS] graph:%-21s (%s+%s tile=%3d rc=%d) 2x CUDA Graph replay byte-identical\n",
+                label, type_name(gu_type), type_name(d_type), expect_128 ? 128 : 64, rc);
 
     CK(cudaStreamDestroy(stream));
     CK(cudaFree(d_out));
@@ -1239,10 +1344,14 @@ void test_cuda_graph_replay_case(int d_type, const std::vector<int>& cn_cases, b
 void test_cuda_graph_replay() {
     const std::vector<int> cn_64 = {0, 1, 7, 16, 32, 63, 64, 65, 31, 0};          // avg < 64 -> 64-tile
     const std::vector<int> cn_128 = {0, 129, 257, 65, 128, 1, 195, 256};          // avg > 64 -> 128-tile
-    test_cuda_graph_replay_case(kTypeQ5K, cn_64, false, "q5k_tile64");
-    test_cuda_graph_replay_case(kTypeQ5K, cn_128, true, "q5k_tile128");
-    test_cuda_graph_replay_case(kTypeQ6K, cn_64, false, "q6k_tile64");
-    test_cuda_graph_replay_case(kTypeQ6K, cn_128, true, "q6k_tile128");
+    test_cuda_graph_replay_case(kTypeQ4K, kTypeQ5K, cn_64, false, "q4k_q5k_tile64");
+    test_cuda_graph_replay_case(kTypeQ4K, kTypeQ5K, cn_128, true, "q4k_q5k_tile128");
+    test_cuda_graph_replay_case(kTypeQ4K, kTypeQ6K, cn_64, false, "q4k_q6k_tile64");
+    test_cuda_graph_replay_case(kTypeQ4K, kTypeQ6K, cn_128, true, "q4k_q6k_tile128");
+    test_cuda_graph_replay_case(kTypeQ5K, kTypeQ5K, cn_64, false, "q5k_q5k_tile64");
+    test_cuda_graph_replay_case(kTypeQ5K, kTypeQ5K, cn_128, true, "q5k_q5k_tile128");
+    test_cuda_graph_replay_case(kTypeQ5K, kTypeQ6K, cn_64, false, "q5k_q6k_tile64");
+    test_cuda_graph_replay_case(kTypeQ5K, kTypeQ6K, cn_128, true, "q5k_q6k_tile128");
 }
 
 }  // namespace
@@ -1265,21 +1374,21 @@ int main() {
     test_enabled_precedence();
     test_negative_guards();
 
-    // Q4_K GU 0-ULP parity suite
+    // Q4_K & Q5_K GU 0-ULP parity suite
     const std::vector<int> cn_gu = {0, 1, 7, 8, 16, 31, 32, 0, 33, 63, 64, 65, 127, 128, 195, 0};
-    test_parity_gu_q4k(2048, 512, 7.0f, cn_gu, "qwen4_lim7");
-    test_parity_gu_q4k(2048, 512, std::numeric_limits<float>::infinity(), cn_gu, "qwen4_inf");
-    test_parity_gu_q4k(512, 256, 7.0f, cn_gu, "generic_512x256");
-    test_parity_gu_q4k(256, 768, 7.0f, cn_gu, "generic_256x768");
-    {
-        std::vector<int> cn_260(260, 0);
-        cn_260[0] = 1;
-        cn_260[127] = 65;
-        cn_260[255] = 7;
-        cn_260[256] = 1;
-        cn_260[257] = 64;
-        cn_260[259] = 33;
-        test_parity_gu_q4k(512, 256, 7.0f, cn_260, "multi_iter_260");
+    std::vector<int> cn_260(260, 0);
+    cn_260[0] = 1;
+    cn_260[127] = 65;
+    cn_260[255] = 7;
+    cn_260[256] = 1;
+    cn_260[257] = 64;
+    cn_260[259] = 33;
+    for (int gt : {kTypeQ4K, kTypeQ5K}) {
+        test_parity_gu(gt, 2048, 512, 7.0f, cn_gu, "qwen4_lim7");
+        test_parity_gu(gt, 2048, 512, std::numeric_limits<float>::infinity(), cn_gu, "qwen4_inf");
+        test_parity_gu(gt, 512, 256, 7.0f, cn_gu, "generic_512x256", /*check_fp64_ref=*/(gt == kTypeQ5K));
+        test_parity_gu(gt, 256, 768, 7.0f, cn_gu, "generic_256x768");
+        test_parity_gu(gt, 512, 256, 7.0f, cn_260, "multi_iter_260");
     }
 
     // Q5_K & Q6_K Down scatter parity suite (both 64-tile & 128-tile, N_SB_FIXED=2 & generic N_SB_FIXED=0)
@@ -1305,8 +1414,10 @@ int main() {
         test_parity_dn_scatter(dt, 256, 256, cn_260_t128, false, true, "multi_iter_260_t128");
         test_parity_dn_scatter(dt, 2048, 512, {0, 3, 17, 64, 65, 9, 128, 0}, true, false, "staged_t64");
         test_parity_dn_scatter(dt, 2048, 512, {0, 129, 257, 64, 128, 0}, true, true, "staged_t128");
-        test_gu_then_dn_scatter_e2e(dt, 2048, 512, 7.0f, cn_dn64, false, "qwen4_t64");
-        test_gu_then_dn_scatter_e2e(dt, 2048, 512, 7.0f, cn_dn128, true, "qwen4_t128");
+        test_gu_then_dn_scatter_e2e(kTypeQ4K, dt, 2048, 512, 7.0f, cn_dn64, false, "q4k_qwen4_t64");
+        test_gu_then_dn_scatter_e2e(kTypeQ4K, dt, 2048, 512, 7.0f, cn_dn128, true, "q4k_qwen4_t128");
+        test_gu_then_dn_scatter_e2e(kTypeQ5K, dt, 2048, 512, 7.0f, cn_dn64, false, "q5k_qwen4_t64");
+        test_gu_then_dn_scatter_e2e(kTypeQ5K, dt, 2048, 512, 7.0f, cn_dn128, true, "q5k_qwen4_t128");
     }
 
     test_cuda_graph_replay();

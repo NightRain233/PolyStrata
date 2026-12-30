@@ -3,6 +3,7 @@
 // Strictly SM80+ portable PTX (cp.async, ldmatrix.m8n8.{x2,x4}, mma.sync.m16n8k32, mma.sync.m16n8k16),
 // static SMEM <= 48 KiB (2 CTA/SM, zero opt-in SMEM), zero host sync, zero hot-path cudaMalloc (CUDA Graph safe):
 //   - gu_q4k_tc_64_k<N_SB_FIXED>         (128T, TILE_CN=64, 30,016 B SMEM, exact 0-ULP expf SwiGLU+clamp+Q8_1)
+//   - gu_q5k_tc_64_k<N_SB_FIXED>         (128T, TILE_CN=64, 34,112 B SMEM, exact 0-ULP expf SwiGLU+clamp+Q8_1)
 //   - dn_q5k_scatter_64_k<N_SB_FIXED>    (128T, TILE_CN=64, 33,856 B SMEM, used when avg rows/expert <= 64)
 //   - dn_q6k_scatter_64_k<N_SB_FIXED>    (128T, TILE_CN=64, 40,992 B SMEM, used when avg rows/expert <= 64)
 //   - dn_q5k_scatter_128_k<N_SB_FIXED>   (256T, TILE_CN=128, 46,144 B SMEM, used when avg rows/expert > 64)
@@ -89,6 +90,8 @@ union DnQ6kSmem128 {
 
 constexpr size_t kSmemGuQ4k64 = 2u * 64u * kQ4kRawStride + kTileCn64 * kXLd * sizeof(uint32_t) +
                                 kXSubs * kXdStr64 * sizeof(float4) + kTileCn64 * sizeof(int);
+constexpr size_t kSmemGuQ5k64 = 2u * 64u * kQ5kRawStride + kTileCn64 * kXLd * sizeof(uint32_t) +
+                                kXSubs * kXdStr64 * sizeof(float4) + kTileCn64 * sizeof(int);
 constexpr size_t kSmemDnQ5k64 = 2u * 64u * kQ5kRawStride + kTileCn64 * kXLd * sizeof(uint32_t) +
                                 kXSubs * kXdStr64 * sizeof(float4);
 constexpr size_t kSmemDnQ6k64 = 2u * 64u * kQ6kRawStride64 + kTileCn64 * kXLd * sizeof(uint32_t) +
@@ -101,12 +104,14 @@ static_assert(sizeof(block_q5_K) == kQ5kSbBytes, "block_q5_K must be 176 bytes")
 static_assert(sizeof(block_q6_K) == kQ6kSbBytes, "block_q6_K must be 210 bytes");
 
 static_assert(kSmemGuQ4k64 == 30016u && kSmemGuQ4k64 <= 49152u, "gu_q4k_64 SMEM must be <= 48 KiB");
+static_assert(kSmemGuQ5k64 == 34112u && kSmemGuQ5k64 <= 49152u, "gu_q5k_64 SMEM must be <= 48 KiB");
 static_assert(kSmemDnQ5k64 == 33856u && kSmemDnQ5k64 <= 49152u, "dn_q5k_64 SMEM must be <= 48 KiB");
 static_assert(kSmemDnQ6k64 == 40992u && kSmemDnQ6k64 <= 49152u, "dn_q6k_64 SMEM must be <= 48 KiB");
 static_assert(kSmemDnQ5k128 == 46144u && kSmemDnQ5k128 <= 49152u, "dn_q5k_128 SMEM must be <= 48 KiB");
 static_assert(kSmemDnQ6k128 == 47136u && kSmemDnQ6k128 <= 49152u, "dn_q6k_128 SMEM must be <= 48 KiB");
 
 static_assert(kTileCn64 * kEpStr64 * sizeof(float) <= 64u * kQ4kRawStride, "gu_q4k epilogue must fit s_raw[0]");
+static_assert(kTileCn64 * kEpStr64 * sizeof(float) <= 64u * kQ5kRawStride, "gu_q5k epilogue must fit s_raw[0]");
 static_assert(kTileCn64 * kDnEpStr64 * sizeof(float) <= 2u * 64u * kQ5kRawStride, "dn_q5k_64 epilogue must fit s_raw");
 static_assert(kTileCn64 * kDnEpStr64 * sizeof(float) <= 2u * 64u * kQ6kRawStride64, "dn_q6k_64 epilogue must fit s_raw");
 
@@ -1226,6 +1231,146 @@ __global__ void __launch_bounds__(128, 2) gu_q4k_tc_64_k(
 }
 
 // ============================================================================================================
+// Kernel 1b: gu_q5k_tc_64_k<N_SB_FIXED> (128T, TILE_CN=64, 34,112 B SMEM, 2 CTA/SM, exact 0-ULP expf)
+// ============================================================================================================
+template <int N_SB_FIXED>
+__global__ void __launch_bounds__(128, 2) gu_q5k_tc_64_k(
+    const uint8_t* __restrict__ slot0,
+    const int64_t* __restrict__ slot_at,
+    const GroupDesc* __restrict__ groups,
+    const int32_t* __restrict__ tok_ids,
+    const uint8_t* __restrict__ X,
+    const float* __restrict__ XD,
+    const float* __restrict__ XDS,
+    uint8_t* __restrict__ hq,
+    float* __restrict__ hd,
+    float* __restrict__ hds,
+    int n_embd,
+    int n_ff,
+    float limit) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint8_t s_raw[2][64][kQ5kRawStride];
+    __shared__ __align__(16) uint32_t s_x[kTileCn64 * kXLd];
+    __shared__ __align__(16) float4 s_xq[kXSubs * kXdStr64];
+    __shared__ int s_tok[kTileCn64];
+
+    const GroupDesc gd = groups[blockIdx.y];
+    const int cn = gd.count;
+    if (cn <= 0) return;
+
+    const int e = gd.g;
+    const int c0 = gd.start;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r_g = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 32;
+    const int is_up = warp >> 1;
+    const int mw = warp & 1;
+
+    const int n_sb = (N_SB_FIXED > 0) ? N_SB_FIXED : (n_embd >> 8);
+    const int row_bytes = n_sb * kQ5kSbBytes;
+    const int xd_cols = n_embd >> 5;
+    const int h_xd_cols = n_ff >> 5;
+    const size_t up_off = static_cast<size_t>(n_ff) * static_cast<size_t>(row_bytes);
+
+    const uint8_t* const gate_base = slot0 + static_cast<size_t>(slot_at[e]);
+    const uint8_t* const up_base = gate_base + up_off;
+
+    stage_gu_aligned_sb_64<kQ5kSbBytes, kQ5kRawStride, false>(s_raw[0], gate_base, up_base, r0, row_bytes, 0, tid);
+    cp_commit();
+    if (tid < kTileCn64) s_tok[tid] = tok_ids[c0 + (tid < cn ? tid : (cn - 1))];
+
+    float acc[kTileCn64 / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < kTileCn64 / 8; ++nt)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[nt][k] = 0.0f;
+
+    const int ld_b_lane_off = (lane & 7) * kXLd + (lane >> 4) * 8 + ((lane >> 3) & 1) * 4;
+    const int row_local = mw * 16 + r_g;
+    const int row_base = is_up * 32 + row_local;
+
+#pragma unroll 1
+    for (int kbx = 0; kbx < n_sb; ++kbx) {
+        if (kbx + 1 < n_sb) {
+            stage_gu_aligned_sb_64<kQ5kSbBytes, kQ5kRawStride, false>(
+                s_raw[(kbx + 1) & 1], gate_base, up_base, r0, row_bytes, kbx + 1, tid);
+            cp_commit();
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+
+        const uint8_t* const p0 = s_raw[kbx & 1][row_base];
+        const uint8_t* const p1 = s_raw[kbx & 1][row_base + 8];
+        const K4RowPairHdr hdr = load_k4_hdr_pair(p0, p1);
+        const uint32_t qh0_lo = ld_u32_smem(p0 + 16 + 4 * t);
+        const uint32_t qh0_hi = ld_u32_smem(p0 + 32 + 4 * t);
+        const uint32_t qh1_lo = ld_u32_smem(p1 + 16 + 4 * t);
+        const uint32_t qh1_hi = ld_u32_smem(p1 + 32 + 4 * t);
+
+#pragma unroll
+        for (int xh = 0; xh < 2; ++xh) {
+            stage_x_and_xd_xds_64(s_x, s_xq, X, XD, XDS, s_tok, c0, cn, n_embd, xd_cols, kbx, xh, tid);
+            __syncthreads();
+
+#pragma unroll
+            for (int kb_l = 0; kb_l < kXSubs; kb_l += 2) {
+                const int ib0 = xh * kXSubs + kb_l;
+                uint32_t A0[4], A1[4];
+                float ws0_0, wm0_0, ws1_0, wm1_0;
+                float ws0_1, wm0_1, ws1_1, wm1_1;
+                decode_q5k_a_pair(p0, p1, hdr, qh0_lo, qh0_hi, qh1_lo, qh1_hi,
+                                  ib0, t, A0[0], A0[1], A0[2], A0[3], ws0_0, wm0_0, ws1_0, wm1_0);
+                decode_q5k_a_pair(p0, p1, hdr, qh0_lo, qh0_hi, qh1_lo, qh1_hi,
+                                  ib0 + 1, t, A1[0], A1[1], A1[2], A1[3], ws0_1, wm0_1, ws1_1, wm1_1);
+#pragma unroll
+                for (int nt = 0; nt < kTileCn64 / 8; ++nt) {
+                    const int cb = nt * 8;
+                    if (cb < cn) {
+                        uint32_t B[4];
+                        ldmatrix_x4(B, s_x + cb * kXLd + kb_l * 8 + ld_b_lane_off);
+                        const float4 q0 = s_xq[kb_l * kXdStr64 + (cb >> 1) + t];
+                        const float4 q1 = s_xq[(kb_l + 1) * kXdStr64 + (cb >> 1) + t];
+                        int c0i[4], c1i[4];
+                        mma_s8_k32_zero(c0i, A0[0], A0[1], A0[2], A0[3], B[0], B[1]);
+                        mma_s8_k32_zero(c1i, A1[0], A1[1], A1[2], A1[3], B[2], B[3]);
+                        acc[nt][0] = fmaf(static_cast<float>(c0i[0]), ws0_0 * q0.x, acc[nt][0]);
+                        acc[nt][1] = fmaf(static_cast<float>(c0i[1]), ws0_0 * q0.y, acc[nt][1]);
+                        acc[nt][2] = fmaf(static_cast<float>(c0i[2]), ws1_0 * q0.x, acc[nt][2]);
+                        acc[nt][3] = fmaf(static_cast<float>(c0i[3]), ws1_0 * q0.y, acc[nt][3]);
+                        acc[nt][0] = fmaf(wm0_0, q0.z, acc[nt][0]);
+                        acc[nt][1] = fmaf(wm0_0, q0.w, acc[nt][1]);
+                        acc[nt][2] = fmaf(wm1_0, q0.z, acc[nt][2]);
+                        acc[nt][3] = fmaf(wm1_0, q0.w, acc[nt][3]);
+                        acc[nt][0] = fmaf(static_cast<float>(c1i[0]), ws0_1 * q1.x, acc[nt][0]);
+                        acc[nt][1] = fmaf(static_cast<float>(c1i[1]), ws0_1 * q1.y, acc[nt][1]);
+                        acc[nt][2] = fmaf(static_cast<float>(c1i[2]), ws1_1 * q1.x, acc[nt][2]);
+                        acc[nt][3] = fmaf(static_cast<float>(c1i[3]), ws1_1 * q1.y, acc[nt][3]);
+                        acc[nt][0] = fmaf(wm0_1, q1.z, acc[nt][0]);
+                        acc[nt][1] = fmaf(wm0_1, q1.w, acc[nt][1]);
+                        acc[nt][2] = fmaf(wm1_1, q1.z, acc[nt][2]);
+                        acc[nt][3] = fmaf(wm1_1, q1.w, acc[nt][3]);
+                    }
+                }
+            }
+            if (xh == 0) __syncthreads();
+        }
+        __syncthreads();
+    }
+
+    gu_epilogue_swiglu_q8_64(s_raw, acc, is_up, row_local, warp, lane, t,
+                             c0, cn, r0, n_ff, h_xd_cols, limit, hq, hd, hds);
+#else
+    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)X; (void)XD; (void)XDS;
+    (void)hq; (void)hd; (void)hds; (void)n_embd; (void)n_ff; (void)limit;
+#endif
+}
+
+// ============================================================================================================
 // Kernel 2: dn_q5k_scatter_64_k<N_SB_FIXED> (128T, TILE_CN=64, 33,856 B SMEM, 2 CTA/SM)
 // ============================================================================================================
 template <int N_SB_FIXED>
@@ -1773,7 +1918,21 @@ bool device_supported() noexcept {
         }
         return false;
     }
-    const bool ok = (fa.ptxVersion >= 80 && fa.binaryVersion >= 80);
+    cudaFuncAttributes fa5{};
+    const cudaError_t fa5_err = cudaFuncGetAttributes(&fa5, gu_q5k_tc_64_k<8>);
+    if (fa5_err == cudaErrorStreamCaptureUnsupported) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (fa5_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (fa5_err == cudaErrorNoKernelImageForDevice || fa5_err == cudaErrorInvalidDeviceFunction) {
+            g_dev_supported[dev].store(1, std::memory_order_release);
+        }
+        return false;
+    }
+    const bool ok = (fa.ptxVersion >= 80 && fa.binaryVersion >= 80 &&
+                     fa5.ptxVersion >= 80 && fa5.binaryVersion >= 80);
     g_dev_supported[dev].store(ok ? 2 : 1, std::memory_order_release);
     return ok;
 }
@@ -1781,8 +1940,11 @@ bool device_supported() noexcept {
 bool gu_ok(const Args& a) noexcept {
     if (!check_common(a)) return false;
     if (!a.tok_ids || !a.xq || a.q_rows <= 0) return false;
-    if (a.gu_type != kTypeQ4K || a.u_type != kTypeQ4K) return false;
-    const size_t exp_gu = static_cast<size_t>(a.n_ff) * static_cast<size_t>(a.n_embd / 256) * kQ4kSbBytes;
+    const bool is_q4k = (a.gu_type == kTypeQ4K && a.u_type == kTypeQ4K);
+    const bool is_q5k = (a.gu_type == kTypeQ5K && a.u_type == kTypeQ5K);
+    if (!is_q4k && !is_q5k) return false;
+    const size_t sb_bytes = is_q4k ? kQ4kSbBytes : kQ5kSbBytes;
+    const size_t exp_gu = static_cast<size_t>(a.n_ff) * static_cast<size_t>(a.n_embd / 256) * sb_bytes;
     if (a.gu_bytes != exp_gu || (a.gu_bytes & 15u) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(a.xq) & 15u) != 0) return false;
     return true;
@@ -1818,6 +1980,18 @@ bool run_gu(const Args& a, void* stream, bool plan_groups) noexcept {
     }
 
     const dim3 gu_grid(static_cast<unsigned>(a.n_ff / 32), static_cast<unsigned>(max_groups));
+    if (a.gu_type == kTypeQ5K) {
+        if (a.n_embd == 2048) {
+            gu_q5k_tc_64_k<8><<<gu_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, a.tok_ids, x_q, x_d, x_ds,
+                h_q, h_d, h_ds, a.n_embd, a.n_ff, a.clamp_limit);
+        } else {
+            gu_q5k_tc_64_k<0><<<gu_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, a.tok_ids, x_q, x_d, x_ds,
+                h_q, h_d, h_ds, a.n_embd, a.n_ff, a.clamp_limit);
+        }
+        return report_cuda_err("gu_q5k_tc_64_k");
+    }
     if (a.n_embd == 2048) {
         gu_q4k_tc_64_k<8><<<gu_grid, 128, 0, s>>>(
             a.slot0, a.slot_at, groups, a.tok_ids, x_q, x_d, x_ds,

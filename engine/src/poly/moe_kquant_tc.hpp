@@ -2,9 +2,9 @@
 //
 // Opt-in (STRATA_POLY_CUDA_MOE_KQUANT_TC=1); auto-promoted on verified sm120-8g-wddm-32g tier under
 // STRATA_CUDA_AUTOTUNE (set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back). Zero edits to upstream Strata core.
-// Fuses Q4_K (type 12) gate + up + SwiGLU + clamp + Q8_1 (exact 0-ULP expf) and Q5_K/Q6_K (types 13/14)
-// down projection with fused weighted atomicAdd scatter in cuda_moe_rows_agg(), using adaptive 64-row /
-// 128-row tiling with strictly SM80+ PTX and <= 48 KiB static SMEM (2 CTA/SM, zero opt-in SMEM).
+// Fuses Q4_K/Q5_K (types 12/13) gate + up + SwiGLU + clamp + Q8_1 (exact 0-ULP expf) and Q5_K/Q6_K (types 13/14)
+// down projection with fused weighted atomicAdd scatter in both Engine::moe_rows() and cuda_moe_rows_agg(),
+// using adaptive 64-row / 128-row tiling with strictly SM80+ PTX and <= 48 KiB static SMEM (2 CTA/SM, zero opt-in SMEM).
 #pragma once
 
 #include <cstddef>
@@ -29,7 +29,7 @@ struct Args {
     float* out = nullptr;               ///< device FP32 down outputs (weighted atomicAdd via tok_ids)
     void* scratch = nullptr;            ///< device scratch for GroupDesc table (>= required_scratch_bytes)
     size_t scratch_bytes = 0;           ///< capacity of scratch in bytes
-    size_t gu_bytes = 0;                ///< bytes of one gate (or up) matrix: n_ff * (n_embd / 256) * 144
+    size_t gu_bytes = 0;                ///< bytes of one gate (or up) matrix: n_ff * (n_embd / 256) * (144 for Q4_K, 176 for Q5_K)
     size_t d_bytes = 0;                 ///< bytes of one down matrix: n_embd * (n_ff / 256) * (176 for Q5_K, 210 for Q6_K)
     size_t down_off = 0;                ///< byte offset of down matrix inside expert slot (must be % 16 == 0)
     int n_cached = 0;                   ///< number of active experts in sub-batch
@@ -38,21 +38,11 @@ struct Args {
     int acc_rows = 0;                   ///< row count of out for run_dn_scatter
     int n_embd = 0;                     ///< hidden width (multiple of 256)
     int n_ff = 0;                       ///< expert intermediate width (multiple of 256)
-    int gu_type = -1;                   ///< ggml type of gate (must be 12 = Q4_K for run_gu)
-    int u_type = -1;                    ///< ggml type of up (must be 12 = Q4_K for run_gu)
+    int gu_type = -1;                   ///< ggml type of gate (must be 12 = Q4_K or 13 = Q5_K for run_gu, matching u_type)
+    int u_type = -1;                    ///< ggml type of up (must match gu_type: 12 = Q4_K or 13 = Q5_K for run_gu)
     int d_type = -1;                    ///< ggml type of down (must be 13 = Q5_K or 14 = Q6_K for run_dn_scatter)
     float clamp_limit = 0.0f;           ///< SwiGLU clamp limit (+inf for unclamped)
 };
-
-/// True when STRATA_POLY_CUDA_MOE_KQUANT_TC is enabled ("1", "true", "on", case-insensitive), or auto-promoted
-/// on verified sm120-8g-wddm-32g tier when unset (STRATA_CUDA_AUTOTUNE=0 or =0 rolls back; default false elsewhere).
-bool enabled() noexcept;
-
-/// Test override: -1 = read env/tier, 0 = force OFF, 1 = force ON.
-void set_override(int mode) noexcept;
-
-/// True when the active CUDA device is SM80+ (returns false safely on error or cc < 8).
-bool device_supported() noexcept;
 
 /// True when down-scatter should select the 128-row 256-thread 2-CTA/SM kernel (average rows/expert > 64).
 inline constexpr bool uses_128_tile(int n_cached, int rc) noexcept {
@@ -65,13 +55,43 @@ inline size_t required_scratch_bytes(int n_cached, int rc) noexcept {
     return (static_cast<size_t>(n_cached) + static_cast<size_t>(rc / 64)) * sizeof(GroupDesc);
 }
 
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
+    defined(STRATA_HIP_GFX906) || defined(GGML_USE_HIP) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+inline bool enabled() noexcept { return false; }
+inline void set_override(int mode) noexcept { (void) mode; }
+inline bool device_supported() noexcept { return false; }
+inline bool gu_ok(const Args& args) noexcept { (void) args; return false; }
+inline bool dn_scatter_ok(const Args& args) noexcept { (void) args; return false; }
+inline bool run_gu(const Args& args, void* stream, bool plan_groups = true) noexcept {
+    (void) args;
+    (void) stream;
+    (void) plan_groups;
+    return false;
+}
+inline bool run_dn_scatter(const Args& args, void* stream, bool plan_groups = true) noexcept {
+    (void) args;
+    (void) stream;
+    (void) plan_groups;
+    return false;
+}
+#else
+/// True when STRATA_POLY_CUDA_MOE_KQUANT_TC is enabled ("1", "true", "on", case-insensitive), or auto-promoted
+/// on verified sm120-8g-wddm-32g tier when unset (STRATA_CUDA_AUTOTUNE=0 or =0 rolls back; default false elsewhere).
+bool enabled() noexcept;
+
+/// Test override: -1 = read env/tier, 0 = force OFF, 1 = force ON.
+void set_override(int mode) noexcept;
+
+/// True when the active CUDA device is SM80+ (returns false safely on error or cc < 8).
+bool device_supported() noexcept;
+
 /// True when `args` satisfies all run_gu preconditions (including enabled() && device_supported()).
 bool gu_ok(const Args& args) noexcept;
 
 /// True when `args` satisfies all run_dn_scatter preconditions (including enabled() && device_supported()).
 bool dn_scatter_ok(const Args& args) noexcept;
 
-/// Launches optional plan_groups_k<64> + gu_q4k_tc_64_k on `stream`.
+/// Launches optional plan_groups_k<64> + gu_{q4k,q5k}_tc_64_k on `stream`.
 /// Returns false without launching or modifying memory if any GU precondition fails.
 bool run_gu(const Args& args, void* stream, bool plan_groups = true) noexcept;
 
@@ -79,5 +99,6 @@ bool run_gu(const Args& args, void* stream, bool plan_groups = true) noexcept;
 /// Always plans 128-row tiles when uses_128_tile(args.n_cached, args.rc) is true; otherwise honors `plan_groups`.
 /// Returns false without launching or modifying memory unless dn_scatter_ok(args).
 bool run_dn_scatter(const Args& args, void* stream, bool plan_groups = true) noexcept;
+#endif
 
 }  // namespace strata::poly::moe_kquant_tc
