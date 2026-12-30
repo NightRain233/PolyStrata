@@ -4902,6 +4902,7 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
         CHECK(d_muse.cuda_muse_batch_df2_max_c == 8);
         CHECK(d_muse.cuda_muse_batch_df2_max_r == 64);
         // Rejected / sm121-only & Qwen4-only C64 switches stay strictly OFF/0/64 on sm120-96g-linux Muse.
+        CHECK(!d_muse.solo_leviathan_dcut);
         CHECK(!d_muse.cuda_bf16_tc_r128);
         CHECK(!d_muse.shared_hn_scratch);
         CHECK(!d_muse.cuda_q80_wide_tc);
@@ -4914,7 +4915,7 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
         CHECK(d_muse.nvfp4_gu_tile_n == 0);
         CHECK(!d_muse.wide_fast_n64_gt32);
         CHECK(!d_muse.cuda_uma_drop);
-        CHECK(count_active_cuda_tier_features(d_muse) == 65);
+        CHECK(count_active_cuda_tier_features(d_muse) == 64);
         // STRATA_CUDA_AUTOTUNE=0 rolls back ALL sm120-96g-linux Muse gearbox fields atomically.
         CHECK(defaults_equal(cuda_tier_defaults(topo96, ctx, false), baseline));
 
@@ -5096,11 +5097,12 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
         CHECK(d_nv4.cuda_muse_batch_df2_nvfp4_only);
         CHECK(d_nv4.cuda_muse_batch_df2_max_c == 8);
         CHECK(d_nv4.cuda_muse_batch_df2_max_r == 64);
+        CHECK(!d_nv4.solo_leviathan_dcut);
         CHECK(!d_nv4.nvfp4_no_streamk);
         CHECK(d_nv4.nvfp4_gu_tile_n == 0);
         CHECK(!d_nv4.wide_fast_n64_gt32);
         CHECK(!d_nv4.cuda_uma_drop);
-        CHECK(count_active_cuda_tier_features(d_nv4) == 65);
+        CHECK(count_active_cuda_tier_features(d_nv4) == 64);
 
         const CudaTierDefaults d_nv4_off = cuda_tier_defaults(topo96, ctx, true, false, -1, 0);
         CHECK(d_nv4_off.muse_nvfp4_d128);

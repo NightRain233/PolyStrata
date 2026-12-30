@@ -28,6 +28,7 @@
 #elif !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP)
 #include "attn_flash128_v2.hpp"
+#include "canon_wkey.hpp"
 #include "cuda_hw_topo.hpp"
 #include "dense_tc.hpp"
 #include "draft_head_screen.hpp"
@@ -1763,8 +1764,39 @@ bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept {
            metal_detail::is_apple10_verified_tier(metal_detail::hw_topo());
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().muse_dcut_low_slope && nvfp4_sm120_plan_active();
+    // Native NVFP4 sm120_plan runs m_gemm = pad16(t) = 16 for every t in [1, 16], so cutting t < 16
+    // saves 0 GEMM work while triggering 15x cudaGraphInstantiateWithFlags (~153 ms) + 209x copy_rows_2d/step.
+    // Non-NVFP4 (e.g. Q4_K) keeps legacy solo_leviathan_dcut behavior via muse_dcut_low_slope;
+    // explicit STRATA_POLY_LEVIATHAN_DCUT=1 still overrides via leviathan_dcut_enabled().
+    return cuda_detail::active_cuda_tier_defaults().muse_dcut_low_slope && !nvfp4_sm120_plan_active();
 #else
+    return false;
+#endif
+}
+
+bool MuseGlimmer::step_wkey_uses_max_room(int R) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Whitelist strictly to the measured sm120-96g-linux Muse-Glimmer autotune tier
+    // (muse_dcut_low_slope == true only on sm120-96g-linux Muse, false on GB10 / sm_89 / AUTOTUNE=0).
+    if (!poly::cuda_canon_wkey_enabled() || !cuda_detail::active_cuda_tier_defaults().muse_dcut_low_slope) {
+        return false;
+    }
+#if defined(STRATA_POLY_MUSE_CO_DF2)
+    if (df2_step_capture_) return false;
+#endif
+    if (R < 1 || head_dim_ != 128 || n_kv_ <= 0 || n_head_ != n_kv_ * 16 ||
+        ro_step_verify_tree_ || ro_step_verify_tree16_ ||
+        q_ == nullptr || att_ == nullptr || score_ == nullptr || at_ == nullptr ||
+        !muse_sm80_supported(device_)) {
+        return false;
+    }
+    // Global layers in attn_rows() must take SM80+ dynamic-at[0] 2-segment / Cascade paths where `sized`
+    // only chooses the captured Split-K count and kernels iterate live [0, at[0] + rows) without truncation.
+    if (nvfp4_kv()) return muse_nvfp4_d128::enabled();
+    return muse_cascade_attn_enabled();
+#else
+    (void) R;
     return false;
 #endif
 }

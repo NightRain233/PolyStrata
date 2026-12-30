@@ -82,6 +82,10 @@ public:
     size_t scratch_bytes() const noexcept { return 0; }
     int sm_count() const noexcept { return 0; }
     bool sm120_plan_active() const noexcept { return false; }
+    size_t y_pad_cap_for_test(int = 0) const noexcept { return 0; }
+    size_t nv4_plan_count_for_test() const noexcept { return 0; }
+    int bf16_last_bench_tried_for_test() const noexcept { return 0; }
+    size_t bf16_plan_ws_bytes_for_test(int, int, int) const noexcept { return 0; }
 
     Nvfp4Matrix reserve_or_upload_ggml(int, const void*, int, int, float, float, bool, void*) { return {}; }
     Nvfp4Matrix reserve_or_upload_ggml_fused(int, const void* const*, const int*, int, int, float, float, bool, void*) {
@@ -91,8 +95,8 @@ public:
                                            void*) {
         return {};
     }
-    void prewarm(int, int, int, const int*, int, const int*, int, void*, bool = false, int = 1) {}
-    void ensure_bf16_plan(int, int, int) {}
+    void prewarm(int, int, int, const int*, int, const int*, int, void*, bool = false, int = 1, bool = true) {}
+    void ensure_bf16_plan(int, int, int, void* = nullptr, bool = false) {}
     void matmul(const Nvfp4Matrix&, const float*, float*, int, void*, int = 0, bool = false) {}
     void swiglu_down(const Nvfp4Matrix&, const float*, float*, float*, int, int, void*, int = 0) {}
     bool bf16_matmul_f32(const void*, const float*, float*, int, int, int, void*, int = 0) { return false; }
@@ -159,6 +163,10 @@ public:
     size_t scratch_bytes() const noexcept;
     int sm_count() const noexcept;
     bool sm120_plan_active() const noexcept;
+    size_t y_pad_cap_for_test(int slot = 0) const noexcept;
+    size_t nv4_plan_count_for_test() const noexcept;
+    int bf16_last_bench_tried_for_test() const noexcept;
+    size_t bf16_plan_ws_bytes_for_test(int M, int N, int K) const noexcept;
 
     /// Reserve (pass 0) or repack & upload (pass 1) a single ggml kTypeNVFP4 (40) host matrix.
     Nvfp4Matrix reserve_or_upload_ggml(int pass, const void* host_ggml, int n_out, int n_in,
@@ -176,11 +184,13 @@ public:
 
     /// Pre-allocate scratch for `n_slots` (1 or 2) and pre-cache cuBLASLt NVFP4 algos BEFORE CUDA Graph capture.
     /// `nk_pairs` is `[n_out_0, n_in_0, n_out_1, n_in_1, ...]`.
+    /// When `allow_bench == false` (hot-path calls), misses use heuristic selection without synchronous benchmarking.
     void prewarm(int max_m, int max_k, int max_n_pad128, const int* nk_pairs, int n_shapes,
-                 const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16 = false, int n_slots = 1);
+                 const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16 = false, int n_slots = 1,
+                 bool allow_bench = true);
 
     /// Pre-cache a cuBLASLt BF16 -> FP32 plan for `(M, N, K)` before CUDA Graph capture.
-    void ensure_bf16_plan(int M, int N, int K);
+    void ensure_bf16_plan(int M, int N, int K, void* stream = nullptr, bool allow_bench = false);
 
     /// Execute `Y[M, N] = X[M, K] @ W[N, K]^T` on `stream` (CUDA Graph safe when prewarmed).
     /// `slot` selects independent scratch (`0` for primary stream, `1` for concurrent auxiliary stream).

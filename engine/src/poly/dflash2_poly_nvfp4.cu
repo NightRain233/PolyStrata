@@ -453,6 +453,15 @@ bool nv4_has_ctx(const Df2Nvfp4State* s) noexcept {
 #endif
 }
 
+bool nv4_sm120_plan_active(const Df2Nvfp4State* s) noexcept {
+#if STRATA_DF2_NV4_CUDA
+    return s != nullptr && s->ctx != nullptr && s->ctx->sm120_plan_active();
+#else
+    (void) s;
+    return false;
+#endif
+}
+
 bool nv4_has_head(const Df2Nvfp4State* s) noexcept {
 #if STRATA_DF2_NV4_CUDA
     return s != nullptr && s->head_bound && s->ctx != nullptr;
@@ -770,15 +779,23 @@ bool nv4_prewarm_solo(Df2Nvfp4State* s, bool wq_nv4, int N, int I, int HQ, int T
         if (s->head_bound && s->head.valid()) {
             add_mat(s->head);
         }
-        const int mb[] = {15, 16, 64, 256, 512};
+        const int mb[] = {15, 16, 32, 48, 64, 96, 128, 256, 512};
+        constexpr int n_mb = static_cast<int>(sizeof(mb) / sizeof(mb[0]));
         const int max_m = wq_nv4 ? 1024 : 256;
         const size_t prev_sb = s->ctx->scratch_bytes();
-        s->ctx->prewarm(max_m, max_k, max_n_pad, nk.data(), static_cast<int>(nk.size() / 2), mb, 5, stream,
-                        /*with_bf16=*/wq_nv4, /*n_slots=*/2);
+        s->ctx->prewarm(max_m, max_k, max_n_pad, nk.data(), static_cast<int>(nk.size() / 2), mb, n_mb, stream,
+                        /*with_bf16=*/wq_nv4, /*n_slots=*/2, /*allow_bench=*/true);
         if (wq_nv4) {
-            if (B >= 8) s->ctx->ensure_bf16_plan(B, DYN_R, N);
+            const int dyn_ms[] = {B, 16, 32, 48, 64, 96, 128};
+            for (int m : dyn_ms) {
+                if (m >= 8) s->ctx->ensure_bf16_plan(m, DYN_R, N, stream, /*allow_bench=*/true);
+            }
             for (int m = 8; m <= B - 1; ++m) {
-                s->ctx->ensure_bf16_plan(m, R, N);
+                s->ctx->ensure_bf16_plan(m, R, N, stream, /*allow_bench=*/true);
+            }
+            const int sel_ms[] = {16, 24, 28, 30, 32, 48, 56, 60, 64, 96, 120, 128};
+            for (int m : sel_ms) {
+                if (m >= 8) s->ctx->ensure_bf16_plan(m, R, N, stream, /*allow_bench=*/true);
             }
         }
         scratch_resized_out = (prev_sb != 0 && s->ctx->scratch_bytes() != prev_sb);
@@ -853,10 +870,11 @@ bool nv4_prewarm_batch(Df2Nvfp4State* s, bool wq_nv4, int N, int I, int HQ, int 
         const int max_m = std::max({B_all, std::min(M_head, 256), total_ctx, 1024});
         const size_t prev_sb = s->ctx->scratch_bytes();
         s->ctx->prewarm(max_m, max_k, max_n_pad, nk.data(), static_cast<int>(nk.size() / 2),
-                        mb.data(), static_cast<int>(mb.size()), stream, /*with_bf16=*/wq_nv4, /*n_slots=*/2);
+                        mb.data(), static_cast<int>(mb.size()), stream, /*with_bf16=*/wq_nv4, /*n_slots=*/2,
+                        /*allow_bench=*/false);
         if (wq_nv4) {
-            if (B_all >= 8) s->ctx->ensure_bf16_plan(B_all, DYN_R, N);
-            if (M_head >= 8) s->ctx->ensure_bf16_plan(M_head, R, N);
+            if (B_all >= 8) s->ctx->ensure_bf16_plan(B_all, DYN_R, N, stream, /*allow_bench=*/false);
+            if (M_head >= 8) s->ctx->ensure_bf16_plan(M_head, R, N, stream, /*allow_bench=*/false);
         }
         scratch_resized_out = (prev_sb != 0 && s->ctx->scratch_bytes() != prev_sb);
         return true;

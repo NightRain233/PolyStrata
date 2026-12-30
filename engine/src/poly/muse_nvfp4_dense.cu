@@ -132,6 +132,10 @@ size_t Nvfp4LinearCtx::arena_bytes() const noexcept { return 0; }
 size_t Nvfp4LinearCtx::scratch_bytes() const noexcept { return 0; }
 int Nvfp4LinearCtx::sm_count() const noexcept { return 0; }
 bool Nvfp4LinearCtx::sm120_plan_active() const noexcept { return false; }
+size_t Nvfp4LinearCtx::y_pad_cap_for_test(int) const noexcept { return 0; }
+size_t Nvfp4LinearCtx::nv4_plan_count_for_test() const noexcept { return 0; }
+int Nvfp4LinearCtx::bf16_last_bench_tried_for_test() const noexcept { return 0; }
+size_t Nvfp4LinearCtx::bf16_plan_ws_bytes_for_test(int, int, int) const noexcept { return 0; }
 
 Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml(int, const void*, int, int, float, float, bool, void*) {
     return {};
@@ -144,8 +148,8 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_modelopt(int, const void* const*, 
                                                        int, float, void*) {
     return {};
 }
-void Nvfp4LinearCtx::prewarm(int, int, int, const int*, int, const int*, int, void*, bool, int) {}
-void Nvfp4LinearCtx::ensure_bf16_plan(int, int, int) {}
+void Nvfp4LinearCtx::prewarm(int, int, int, const int*, int, const int*, int, void*, bool, int, bool) {}
+void Nvfp4LinearCtx::ensure_bf16_plan(int, int, int, void*, bool) {}
 void Nvfp4LinearCtx::matmul(const Nvfp4Matrix&, const float*, float*, int, void*, int, bool) {}
 void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix&, const float*, float*, float*, int, int, void*, int) {}
 bool Nvfp4LinearCtx::bf16_matmul_f32(const void*, const float*, float*, int, int, int, void*, int) { return false; }
@@ -964,9 +968,21 @@ void split_2way(const float* src, float* a, float* b, int M, int n_a, int n_b, v
 }
 
 // Shared M-slice decomposition used identically by prewarm(), matmul(), and swiglu_down()
-// so every sub-slice executed inside CUDA Graph capture is guaranteed pre-cached.
+// so every sub-slice executed inside CUDA Graph capture is guaranteed pre-cached:
+//   - mc > 512 && (mc & 511) != 0: emit 512-aligned prefix, leaving tail mc in [1, 511].
+//   - !sm120_plan (48-SM GB10 / AUTOTUNE=0): byte-identical to origin/main — split any mc > 16 && (mc & 15) != 0
+//     into (mc & ~15) + (mc & 15) so d_y_pad stays 16-row and zero extra plans/VRAM are created.
+//   - sm120_plan (188-SM sm_120):
+//       * mc <= 64: single-pass (mg = pad16(mc) in {16, 32, 48, 64}) — eliminates 2x weight reads
+//         on non-16-aligned decode/batch/tail shapes (M in [17, 63]).
+//       * 64 < mc <= 512 && (mc & 15) != 0:
+//           - M > 512 (prefill tail, e.g. M=3297 -> 3072 + 225): single-pass (mg = pad16(mc) <= 512),
+//             reducing 3 weight reads to 2 (d_y_pad strips by kStripN if mg*n_out_pad128*4 > y_pad_cap).
+//           - M <= 512 (possible CUDA Graph step_windows): split (mc & ~15) + (mc & 15) so captured
+//             graphs stay strictly on prewarmed 16-aligned buckets.
 template <class Fn>
-inline void for_each_m_slice(int M, Fn&& fn) {
+inline void for_each_m_slice(int M, bool sm120_plan, Fn&& fn) {
+    const bool is_prefill_tail = sm120_plan && (M > 512);
     for (int m0 = 0; m0 < M; m0 += kMaxMChunk) {
         int mc = std::min(kMaxMChunk, M - m0);
         int cur = m0;
@@ -976,12 +992,22 @@ inline void for_each_m_slice(int M, Fn&& fn) {
             cur += m_hi;
             mc -= m_hi;
         }
-        if (mc > 16 && (mc & 15) != 0) {
-            const int m_full = mc & ~15;
-            fn(cur, m_full);
-            fn(cur + m_full, mc - m_full);
+        if (sm120_plan) {
+            if (mc > 64 && (mc & 15) != 0 && !is_prefill_tail) {
+                const int m_full = mc & ~15;
+                fn(cur, m_full);
+                fn(cur + m_full, mc - m_full);
+            } else {
+                fn(cur, mc);
+            }
         } else {
-            fn(cur, mc);
+            if (mc > 16 && (mc & 15) != 0) {
+                const int m_full = mc & ~15;
+                fn(cur, m_full);
+                fn(cur + m_full, mc - m_full);
+            } else {
+                fn(cur, mc);
+            }
         }
     }
 }
@@ -1014,6 +1040,7 @@ struct Nvfp4LinearCtx::Impl {
 
     int active_slots = 1;
     size_t max_plan_ws_bytes = 0;
+    int last_bf16_bench_tried = 0;
     ScratchSlot slots[kNumSlots];
 
     std::unordered_map<LtKey, LtPlan, LtKeyHash> nv4_plans;
@@ -1030,6 +1057,7 @@ struct Nvfp4LinearCtx::Impl {
         for (int s = 0; s < kNumSlots; ++s) slots[s].free_all();
         active_slots = 1;
         max_plan_ws_bytes = 0;
+        last_bf16_bench_tried = 0;
         if (d_bench_y) { (void) cudaFree(d_bench_y); d_bench_y = nullptr; bench_y_cap = 0; }
         bench_st = nullptr;
         bench_ev0 = nullptr;
@@ -1121,7 +1149,20 @@ struct Nvfp4LinearCtx::Impl {
         for (int s = 0; s < active_slots; ++s) ensure_slot_ws(s, max_plan_ws_bytes);
     }
 
+    size_t base_ypad_bytes(int max_m, int max_n_pad128, bool sm120_plan) const noexcept {
+        if (!sm120_plan) {
+            // Byte-identical to origin/main on 48-SM GB10 / AUTOTUNE=0: 16 padded rows only.
+            return static_cast<size_t>(16) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+        }
+        const int mp16 = pad16(std::min(std::max(max_m, 16), kMaxMChunk));
+        const size_t by_full = static_cast<size_t>(std::min(64, mp16)) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+        const size_t by_strip = static_cast<size_t>(std::min(512, mp16)) *
+                                static_cast<size_t>(std::min(kStripN, max_n_pad128)) * sizeof(float);
+        return std::max(by_full, by_strip);
+    }
+
     void ensure_slot_scratch(int s, int max_m, int max_k, int max_n_pad128, bool with_bf16) {
+        ensure_sm_count();
         ensure_lt_and_consts();
         ensure_slot_base(s);
         ScratchSlot& sl = slots[s];
@@ -1132,9 +1173,9 @@ struct Nvfp4LinearCtx::Impl {
 
         const size_t need_fp4 = align256(static_cast<size_t>(mp16) * static_cast<size_t>(max_k >> 1));
         const size_t need_sf = align256(static_cast<size_t>(mp128) * static_cast<size_t>(ksp));
-        // Base d_y_pad covers 16 padded rows of max_n_pad128 (m_tail < 16); prewarm() grows dynamically
-        // for any plan whose direct output layout requires staging through d_y_pad.
-        const size_t need_ypad = static_cast<size_t>(16) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+        // Base d_y_pad covers 64 rows (+ 512*kStripN prefill-tail floor) on sm120_plan and strictly
+        // 16 rows on legacy tiers (0 extra VRAM vs origin/main).
+        const size_t need_ypad = base_ypad_bytes(max_m, max_n_pad128, sm120_plan_enabled(sm_count));
 
         if (need_fp4 > sl.x_fp4_cap) {
             if (sl.d_x_fp4) (void) cudaFree(sl.d_x_fp4);
@@ -1366,7 +1407,7 @@ struct Nvfp4LinearCtx::Impl {
         return nv4_plans.emplace(key, plan).first->second;
     }
 
-    const LtPlan& get_or_build_bf16_plan(int M, int N, int K, int slot_hint) {
+    const LtPlan& get_or_build_bf16_plan(int M, int N, int K, int slot_hint, bool allow_bench = false) {
         const LtKey key{M, N, K, N};
         auto it = bf16_plans.find(key);
         if (it != bf16_plans.end()) return it->second;
@@ -1391,38 +1432,229 @@ struct Nvfp4LinearCtx::Impl {
         const size_t max_ws = kMaxLtWorkspaceBytes;
         (void) cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
                                                     sizeof(max_ws));
-        constexpr int kMaxCand = 8;
+        const bool use_sm120 = sm120_plan_enabled(sm_count);
+        constexpr int kMaxCand = 16;
+        const int req_cand = use_sm120 ? kMaxCand : 8;
         cublasLtMatmulHeuristicResult_t cand[kMaxCand];
         int returned = 0;
         const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
-            lt, slots[slot_hint].lt_desc_bf16, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc, pref, kMaxCand, cand,
+            lt, slots[slot_hint].lt_desc_bf16, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc, pref, req_cand, cand,
             &returned);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hst != CUBLAS_STATUS_SUCCESS || returned <= 0) {
             plan.destroy();
             return bf16_plans.emplace(key, plan).first->second;
         }
-        int pick = -1;
-        for (int i = 0; i < returned; ++i) {
-            if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize == 0u) {
-                pick = i;
-                break;
-            }
-        }
-        if (pick < 0) {
+
+        cublasLtMatmulAlgo_t picked_algo{};
+        size_t picked_ws = 0u;
+        bool has_pick = false;
+
+        if (!use_sm120) {
+            // Legacy 48-SM GB10 / rollback path: strictly prefer workspaceSize == 0 (sk == 1).
+            int pick = -1;
             for (int i = 0; i < returned; ++i) {
-                if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize <= kMaxLtWorkspaceBytes) {
+                if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize == 0u) {
                     pick = i;
                     break;
                 }
             }
+            if (pick < 0) {
+                for (int i = 0; i < returned; ++i) {
+                    if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize <= kMaxLtWorkspaceBytes) {
+                        pick = i;
+                        break;
+                    }
+                }
+            }
+            if (pick >= 0) {
+                picked_algo = cand[pick].algo;
+                picked_ws = cand[pick].workspaceSize;
+                has_pick = true;
+            }
+        } else {
+            // High-SM sm_120 path: allow Split-K / Stream-K candidates up to kMaxLtWorkspaceBytes to
+            // overcome 16-CTA under-occupancy on skinny DFlash2 BF16 shapes (N=256/512, K=4096).
+            // Fixed stack array avoids heap alloc and an NVCC 13 C++20 EDG ICE in std::vector::destroy
+            // on unnamed C typedef struct cublasLtMatmulHeuristicResult_t.
+            constexpr int kMaxPool = 24;
+            cublasLtMatmulHeuristicResult_t pool[kMaxPool];
+            int pool_n = 0;
+            for (int i = 0; i < returned && pool_n < kMaxPool; ++i) {
+                if (cand[i].state == CUBLAS_STATUS_SUCCESS && cand[i].workspaceSize <= kMaxLtWorkspaceBytes) {
+                    pool[pool_n++] = cand[i];
+                }
+            }
+            if (pool_n > 0) {
+                picked_algo = pool[0].algo;
+                picked_ws = pool[0].workspaceSize;
+                has_pick = true;
+
+                if (allow_bench && bench_st != nullptr && bench_ev0 != nullptr && bench_ev1 != nullptr &&
+                    d_consts != nullptr) {
+                    // Explicitly augment pool with Split-K variants on the first Split-K-capable base algo
+                    // in case heuristic enumeration only returned sk=1 tiles for small M/N.
+                    if (K >= 1024) {
+                        const int base_n = pool_n;
+                        for (int bi = 0; bi < base_n; ++bi) {
+                            int32_t sk_sup = 0;
+                            size_t sz_out = 0;
+                            if (cublasLtMatmulAlgoCapGetAttribute(&pool[bi].algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,
+                                                                  &sk_sup, sizeof(sk_sup),
+                                                                  &sz_out) == CUBLAS_STATUS_SUCCESS &&
+                                sk_sup != 0) {
+                                const int32_t try_sk[] = {2, 4, 8, 16};
+                                for (int32_t sk : try_sk) {
+                                    if (pool_n >= kMaxPool) break;
+                                    cublasLtMatmulAlgo_t try_algo = pool[bi].algo;
+                                    const uint32_t red = static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+                                    if (cublasLtMatmulAlgoConfigSetAttribute(
+                                            &try_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) !=
+                                        CUBLAS_STATUS_SUCCESS) {
+                                        continue;
+                                    }
+                                    (void) cublasLtMatmulAlgoConfigSetAttribute(
+                                        &try_algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                                    cublasLtMatmulHeuristicResult_t chk{};
+                                    if (cublasLtMatmulAlgoCheck(lt, slots[slot_hint].lt_desc_bf16, plan.a_desc,
+                                                                plan.b_desc, plan.c_desc, plan.c_desc, &try_algo,
+                                                                &chk) == CUBLAS_STATUS_SUCCESS &&
+                                        chk.state == CUBLAS_STATUS_SUCCESS &&
+                                        chk.workspaceSize <= kMaxLtWorkspaceBytes) {
+                                        chk.algo = try_algo;
+                                        pool[pool_n++] = chk;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if (pool_n > 1) {
+                        ensure_slot_ws(slot_hint, kMaxLtWorkspaceBytes);
+                        ScratchSlot& sl = slots[slot_hint];
+                        const size_t a_need =
+                            align256(static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__nv_bfloat16));
+                        const size_t b_need =
+                            align256(static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(__nv_bfloat16));
+                        const size_t c_need = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+
+                        const void* a_ptr = nullptr;
+                        const void* b_ptr = nullptr;
+                        void* tmp_a = nullptr;
+                        if (sl.d_x_bf16 != nullptr && sl.x_bf16_cap >= a_need + b_need) {
+                            a_ptr = sl.d_x_bf16;
+                            b_ptr = reinterpret_cast<const uint8_t*>(sl.d_x_bf16) + a_need;
+                        } else if (sl.d_x_bf16 != nullptr && sl.x_bf16_cap >= b_need) {
+                            b_ptr = sl.d_x_bf16;
+                            if (cudaMalloc(&tmp_a, a_need) == cudaSuccess) {
+                                (void) cudaMemsetAsync(tmp_a, 0, a_need, bench_st);
+                                a_ptr = tmp_a;
+                            } else {
+                                (void) cudaGetLastError();
+                                if (sl.x_bf16_cap >= a_need) a_ptr = sl.d_x_bf16;
+                            }
+                        }
+
+                        float* bench_y = nullptr;
+                        if (a_ptr != nullptr && b_ptr != nullptr) {
+                            if (sl.d_y_pad != nullptr && sl.y_pad_cap >= c_need) {
+                                bench_y = sl.d_y_pad;
+                            } else if (d_bench_y != nullptr && bench_y_cap >= c_need) {
+                                bench_y = d_bench_y;
+                            } else {
+                                const size_t alloc_b = align256(c_need);
+                                if (d_bench_y) {
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    (void) cudaFree(d_bench_y);
+                                    d_bench_y = nullptr;
+                                    bench_y_cap = 0;
+                                }
+                                if (cudaMalloc(&d_bench_y, alloc_b) == cudaSuccess) {
+                                    bench_y_cap = alloc_b;
+                                    bench_y = d_bench_y;
+                                } else {
+                                    (void) cudaGetLastError();
+                                }
+                            }
+                        }
+
+                        if (a_ptr != nullptr && b_ptr != nullptr && bench_y != nullptr) {
+                            const int n_try = std::min(pool_n, kMaxPool);
+                            last_bf16_bench_tried = n_try;
+                            float best_ms = 1e30f;
+                            bool any_ok = false;
+                            for (int ci = 0; ci < n_try; ++ci) {
+                                const size_t ws_sz = pool[ci].workspaceSize;
+                                void* ws_p = (ws_sz > 0u) ? sl.d_ws : nullptr;
+                                if (ws_sz > sl.ws_cap) continue;
+                                bool cand_ok = true;
+                                for (int w = 0; w < 2; ++w) {
+                                    if (cublasLtMatmul(lt, sl.lt_desc_bf16, d_consts + 1,
+                                                       a_ptr, plan.a_desc, b_ptr, plan.b_desc,
+                                                       d_consts, bench_y, plan.c_desc, bench_y, plan.c_desc,
+                                                       &pool[ci].algo, ws_p, ws_sz, bench_st) != CUBLAS_STATUS_SUCCESS) {
+                                        cand_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!cand_ok) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                if (cudaEventRecord(bench_ev0, bench_st) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                for (int it_r = 0; it_r < 4; ++it_r) {
+                                    if (cublasLtMatmul(lt, sl.lt_desc_bf16, d_consts + 1,
+                                                       a_ptr, plan.a_desc, b_ptr, plan.b_desc,
+                                                       d_consts, bench_y, plan.c_desc, bench_y, plan.c_desc,
+                                                       &pool[ci].algo, ws_p, ws_sz, bench_st) != CUBLAS_STATUS_SUCCESS) {
+                                        cand_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!cand_ok) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                if (cudaEventRecord(bench_ev1, bench_st) != cudaSuccess ||
+                                    cudaEventSynchronize(bench_ev1) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    (void) cudaStreamSynchronize(bench_st);
+                                    continue;
+                                }
+                                float ms = 0.0f;
+                                if (cudaEventElapsedTime(&ms, bench_ev0, bench_ev1) == cudaSuccess &&
+                                    ms >= 0.0f) {
+                                    any_ok = true;
+                                    if (ms < best_ms) {
+                                        best_ms = ms;
+                                        picked_algo = pool[ci].algo;
+                                        picked_ws = ws_sz;
+                                    }
+                                }
+                            }
+                            if (!any_ok) has_pick = false;
+                        }
+                        if (tmp_a) {
+                            (void) cudaStreamSynchronize(bench_st);
+                            (void) cudaFree(tmp_a);
+                        }
+                    }
+                }
+            }
         }
-        if (pick < 0) {
+        if (!has_pick) {
             plan.destroy();
             return bf16_plans.emplace(key, plan).first->second;
         }
-        plan.algo = cand[pick].algo;
-        plan.ws_bytes = cand[pick].workspaceSize;
+        plan.algo = picked_algo;
+        plan.ws_bytes = picked_ws;
         plan.ok = true;
         if (slot_hint + 1 > active_slots) active_slots = std::min(kNumSlots, slot_hint + 1);
         if (plan.ws_bytes > 0) ensure_all_active_slots_ws(plan.ws_bytes);
@@ -1492,8 +1724,12 @@ struct Nvfp4LinearCtx::Impl {
             ck_cuda(cudaGetLastError(), "copy_rows_2d");
         };
 
-        const int strip_thresh_n = sm120_plan_enabled(sm_count) ? 16384 : 8192;
-        if (m_gemm >= 1024 && w.n_out > strip_thresh_n) {
+        const bool use_sm120 = sm120_plan_enabled(sm_count);
+        const int strip_thresh_n = use_sm120 ? 16384 : 8192;
+        const bool need_ypad_strip =
+            use_sm120 && (m_slice != m_gemm) && (w.n_out > kStripN) &&
+            (static_cast<size_t>(m_gemm) * static_cast<size_t>(w.n_out_pad128) * sizeof(float) > sl.y_pad_cap);
+        if ((m_gemm >= 1024 && w.n_out > strip_thresh_n) || need_ypad_strip) {
             for (int n0 = 0; n0 < w.n_out; n0 += kStripN) {
                 const int n_cur = std::min(kStripN, w.n_out - n0);
                 const Nvfp4Matrix sub = slice_rows(w, n0, n_cur);
@@ -1531,6 +1767,26 @@ int Nvfp4LinearCtx::sm_count() const noexcept {
 
 bool Nvfp4LinearCtx::sm120_plan_active() const noexcept {
     return impl_ && sm120_plan_enabled(impl_->sm_count);
+}
+
+size_t Nvfp4LinearCtx::y_pad_cap_for_test(int slot) const noexcept {
+    if (!impl_ || slot < 0 || slot >= kNumSlots) return 0;
+    return impl_->slots[slot].y_pad_cap;
+}
+
+size_t Nvfp4LinearCtx::nv4_plan_count_for_test() const noexcept {
+    return impl_ ? impl_->nv4_plans.size() : 0;
+}
+
+int Nvfp4LinearCtx::bf16_last_bench_tried_for_test() const noexcept {
+    return impl_ ? impl_->last_bf16_bench_tried : 0;
+}
+
+size_t Nvfp4LinearCtx::bf16_plan_ws_bytes_for_test(int M, int N, int K) const noexcept {
+    if (!impl_) return 0;
+    const LtKey key{M, N, K, N};
+    auto it = impl_->bf16_plans.find(key);
+    return (it != impl_->bf16_plans.end() && it->second.ok) ? it->second.ws_bytes : 0;
 }
 
 void Nvfp4LinearCtx::begin_pass(int pass, int device) {
@@ -1734,9 +1990,11 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_modelopt(int pass, const void* con
 }
 
 void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* nk_pairs, int n_shapes,
-                             const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16, int n_slots) {
+                             const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16, int n_slots,
+                             bool allow_bench) {
     if (!impl_) return;
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
+    impl_->ensure_sm_count();
     const int ns = std::clamp(n_slots, 1, kNumSlots);
     impl_->active_slots = std::max(impl_->active_slots, ns);
     for (int s = 0; s < impl_->active_slots; ++s) {
@@ -1821,9 +2079,12 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
         }
     };
 
-    size_t need_ypad = static_cast<size_t>(16) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+    size_t need_ypad = align256(impl_->base_ypad_bytes(max_m, max_n_pad128, use_sm120));
+    for (int s = 0; s < impl_->active_slots; ++s) {
+        need_ypad = std::max(need_ypad, impl_->slots[s].y_pad_cap);
+    }
     {
-        BenchScope bs{impl_.get(), as_stream(stream), use_sm120};
+        BenchScope bs{impl_.get(), as_stream(stream), use_sm120 && allow_bench};
 
         auto fetch_plan = [&](int mg, int n_cur, int k_in, int ldc) -> const LtPlan& {
             const LtKey key{mg, n_cur, k_in, ldc};
@@ -1846,29 +2107,39 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
                 pl = &fetch_plan(mg, n_gemm, k_in, n_gemm);
             }
             if (pl->ok) {
-                need_ypad = std::max(need_ypad, static_cast<size_t>(mg) * static_cast<size_t>(n_gemm) * sizeof(float));
+                need_ypad = std::max(need_ypad,
+                                     align256(static_cast<size_t>(mg) * static_cast<size_t>(n_gemm) * sizeof(float)));
             }
         };
 
         const int strip_thresh_n = use_sm120 ? 16384 : 8192;
-        for (int si = 0; si < n_shapes; ++si) {
-            const int n_out = nk_pairs[2 * si + 0];
-            const int k_in = nk_pairs[2 * si + 1];
-            for (int mi = 0; mi < n_m_buckets; ++mi) {
-                if (m_buckets[mi] <= 0) continue;
-                for_each_m_slice(m_buckets[mi], [&](int, int m_cur) {
-                    const int mg = pad16(m_cur);
-                    if (mg >= 1024 && n_out > strip_thresh_n) {
-                        const int full_strip = std::min(kStripN, n_out);
-                        prewarm_one(mg, m_cur, full_strip, k_in, n_out);
-                        const int rem = n_out % kStripN;
-                        if (rem > 0) prewarm_one(mg, m_cur, rem, k_in, n_out);
-                    } else {
-                        prewarm_one(mg, m_cur, n_out, k_in, n_out);
-                    }
-                });
+        // Fixpoint pass: if need_ypad grows during prewarm, shapes that initially took ypad_strip may fit
+        // full-width in the grown sl.y_pad_cap at runtime; re-visiting guarantees 0 Graph capture cache misses.
+        size_t prev_ypad = 0;
+        do {
+            prev_ypad = need_ypad;
+            for (int si = 0; si < n_shapes; ++si) {
+                const int n_out = nk_pairs[2 * si + 0];
+                const int k_in = nk_pairs[2 * si + 1];
+                for (int mi = 0; mi < n_m_buckets; ++mi) {
+                    if (m_buckets[mi] <= 0) continue;
+                    for_each_m_slice(m_buckets[mi], use_sm120, [&](int, int m_cur) {
+                        const int mg = pad16(m_cur);
+                        const bool ypad_strip =
+                            use_sm120 && (m_cur != mg) && (n_out > kStripN) &&
+                            (static_cast<size_t>(mg) * static_cast<size_t>(pad128(n_out)) * sizeof(float) > need_ypad);
+                        if ((mg >= 1024 && n_out > strip_thresh_n) || ypad_strip) {
+                            const int full_strip = std::min(kStripN, n_out);
+                            prewarm_one(mg, m_cur, full_strip, k_in, n_out);
+                            const int rem = n_out % kStripN;
+                            if (rem > 0) prewarm_one(mg, m_cur, rem, k_in, n_out);
+                        } else {
+                            prewarm_one(mg, m_cur, n_out, k_in, n_out);
+                        }
+                    });
+                }
             }
-        }
+        } while (use_sm120 && need_ypad > prev_ypad);
     }
 
     for (int s = 0; s < impl_->active_slots; ++s) {
@@ -1877,9 +2148,10 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
     impl_->ensure_all_active_slots_ws(impl_->max_plan_ws_bytes);
 }
 
-void Nvfp4LinearCtx::ensure_bf16_plan(int M, int N, int K) {
+void Nvfp4LinearCtx::ensure_bf16_plan(int M, int N, int K, void* stream, bool allow_bench) {
     if (!impl_ || M <= 0 || N <= 0 || K <= 0) return;
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
+    impl_->ensure_sm_count();
     for (int s = 0; s < kNumSlots; ++s) {
         if (impl_->slots[s].d_x_bf16) {
             const size_t need = align256(static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(__nv_bfloat16));
@@ -1890,7 +2162,75 @@ void Nvfp4LinearCtx::ensure_bf16_plan(int M, int N, int K) {
             }
         }
     }
-    (void) impl_->get_or_build_bf16_plan(M, N, K, 0);
+    const LtKey key{M, N, K, N};
+    if (impl_->bf16_plans.find(key) != impl_->bf16_plans.end()) return;
+
+    const bool use_sm120 = sm120_plan_enabled(impl_->sm_count);
+    if (use_sm120) {
+        impl_->ensure_all_active_slots_ws(kMaxLtWorkspaceBytes);
+    }
+    if (use_sm120 && allow_bench && impl_->slots[0].d_x_bf16 != nullptr) {
+        cudaStream_t caller_st = as_stream(stream);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool can_bench =
+            cudaStreamIsCapturing(caller_st, &cap_st) == cudaSuccess &&
+            cap_st == cudaStreamCaptureStatusNone &&
+            cudaStreamSynchronize(caller_st) == cudaSuccess;
+        if (can_bench) {
+            struct Bf16BenchScope {
+                Impl* impl = nullptr;
+                cudaStream_t st = nullptr;
+                cudaEvent_t ev0 = nullptr;
+                cudaEvent_t ev1 = nullptr;
+                bool ready = false;
+                Bf16BenchScope(Impl* im, int M_in, int N_in, int K_in) : impl(im) {
+                    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+                        cudaEventCreate(&ev0) == cudaSuccess &&
+                        cudaEventCreate(&ev1) == cudaSuccess) {
+                        impl->bench_st = st;
+                        impl->bench_ev0 = ev0;
+                        impl->bench_ev1 = ev1;
+                        if (impl->slots[0].d_x_bf16 && impl->slots[0].x_bf16_cap > 0) {
+                            const size_t a_need = align256(static_cast<size_t>(N_in) * static_cast<size_t>(K_in) *
+                                                           sizeof(__nv_bfloat16));
+                            const size_t b_need = align256(static_cast<size_t>(M_in) * static_cast<size_t>(K_in) *
+                                                           sizeof(__nv_bfloat16));
+                            const size_t clr = std::min(impl->slots[0].x_bf16_cap, a_need + b_need);
+                            (void) cudaMemsetAsync(impl->slots[0].d_x_bf16, 0, clr, st);
+                        }
+                        ready = true;
+                    } else {
+                        (void) cudaGetLastError();
+                        if (st) { (void) cudaStreamDestroy(st); st = nullptr; }
+                        if (ev1) { (void) cudaEventDestroy(ev1); ev1 = nullptr; }
+                        if (ev0) { (void) cudaEventDestroy(ev0); ev0 = nullptr; }
+                    }
+                }
+                ~Bf16BenchScope() {
+                    if (st) {
+                        (void) cudaStreamSynchronize(st);
+                        (void) cudaStreamDestroy(st);
+                    }
+                    if (ev1) (void) cudaEventDestroy(ev1);
+                    if (ev0) (void) cudaEventDestroy(ev0);
+                    if (impl) {
+                        if (impl->d_bench_y) {
+                            (void) cudaFree(impl->d_bench_y);
+                            impl->d_bench_y = nullptr;
+                            impl->bench_y_cap = 0;
+                        }
+                        impl->bench_st = nullptr;
+                        impl->bench_ev0 = nullptr;
+                        impl->bench_ev1 = nullptr;
+                    }
+                }
+            } bbs(impl_.get(), M, N, K);
+            (void) impl_->get_or_build_bf16_plan(M, N, K, 0, bbs.ready);
+            return;
+        }
+        (void) cudaGetLastError();
+    }
+    (void) impl_->get_or_build_bf16_plan(M, N, K, 0, /*allow_bench=*/false);
 }
 
 void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, int M, void* stream,
@@ -1967,7 +2307,7 @@ void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, 
         impl_->exec_quantized_matmul(w, d_alpha_ptr, y_dst, m_cur, mg, s, st);
     };
 
-    for_each_m_slice(M, run_slice);
+    for_each_m_slice(M, sm120_plan_enabled(impl_->sm_count), run_slice);
 }
 
 void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_up, float* d_y, float* d_h_m1,
@@ -2036,7 +2376,7 @@ void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_
         impl_->exec_quantized_matmul(w_down, d_alpha_ptr, y_dst, m_cur, mg, s, st);
     };
 
-    for_each_m_slice(M, run_slice);
+    for_each_m_slice(M, sm120_plan_enabled(impl_->sm_count), run_slice);
 }
 
 bool Nvfp4LinearCtx::bf16_matmul_f32(const void* d_w_bf16, const float* d_x_f32, float* d_y_f32,
@@ -2048,7 +2388,7 @@ bool Nvfp4LinearCtx::bf16_matmul_f32(const void* d_w_bf16, const float* d_x_f32,
     if (!impl_->lt || !impl_->d_consts || !sl.lt_desc_bf16 || !sl.d_x_bf16 || need_bf16 > sl.x_bf16_cap) return false;
 
     const LtPlan& pl = impl_->get_or_build_bf16_plan(M, N, K, s);
-    if (!pl.ok) return false;
+    if (!pl.ok || pl.ws_bytes > sl.ws_cap) return false;
 
     cudaStream_t st = as_stream(stream);
     const size_t n_f4 = (static_cast<size_t>(M) * static_cast<size_t>(K)) >> 2;
