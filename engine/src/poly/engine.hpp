@@ -31,6 +31,7 @@
 #include "host_res_alloc.hpp"
 #include "kv_cold_layout.hpp"
 #include "metal_balanced_budget.hpp"
+#include "metal_uma_reclaim.hpp"
 #include "mirror_swap_policy.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
@@ -800,6 +801,26 @@ public:
         return false;
 #endif
     }
+#if defined(STRATA_GPU_METAL)
+    bool metal_uma_active_kv_reclaim_on() const noexcept;
+    size_t metal_uma_post_finish_reclaim_need(bool* early_warn_out = nullptr);
+    void metal_uma_note_reclaim(size_t freed_bytes = 0, bool sync_mem = true) {
+        if (!metal_uma_active_kv_reclaim_on()) return;
+        if (sync_mem) metal_sync_memory();
+        if (freed_bytes > 0) {
+            metal_uma_pending_free_ = metal_compose_pending_free_snapshot(
+                metal_uma_pending_free_, freed_bytes, 0, metal_uma_last_pre_avail_, metal_uma_last_pre_vm_);
+        }
+        metal_uma_baseline_reset(metal_uma_reclaim_base_, metal_vm_stats());
+    }
+#else
+    bool metal_uma_active_kv_reclaim_on() const noexcept { return false; }
+    size_t metal_uma_post_finish_reclaim_need(bool* early_warn_out = nullptr) {
+        if (early_warn_out) *early_warn_out = false;
+        return 0;
+    }
+    void metal_uma_note_reclaim(size_t = 0, bool = true) noexcept {}
+#endif
     bool moe_agg() const {
 #if defined(STRATA_GPU_METAL)
         return opt_.moe_agg;
@@ -3364,13 +3385,21 @@ protected:
     /// Additional external reserve requested above the startup reserve via VRAM <mib>.
     /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
     /// without double-deducting an already-resident external process on system-wide host availability.
-    static size_t metal_external_reserve_bytes(int vram_reserve_mib, int asked_reserve_mib) noexcept;
-    static size_t metal_effective_small_cap(size_t small_cap, size_t external_reserve_bytes) noexcept;
+    static size_t metal_external_reserve_bytes(int vram_reserve_mib, int asked_reserve_mib) noexcept {
+        return metal_external_reserve_bytes_calc(vram_reserve_mib, asked_reserve_mib);
+    }
+    static size_t metal_effective_small_cap(size_t small_cap, size_t external_reserve_bytes) noexcept {
+        return metal_effective_small_cap_calc(small_cap, external_reserve_bytes);
+    }
     static size_t metal_effective_host_reserve(size_t base_host_reserve,
                                                size_t external_reserve_bytes,
                                                size_t small_cap = SIZE_MAX,
-                                               bool for_runtime_mind = false) noexcept;
-    size_t metal_external_reserve_bytes() const noexcept;
+                                               bool for_runtime_mind = false) noexcept {
+        return metal_effective_host_reserve_calc(base_host_reserve, external_reserve_bytes, small_cap, for_runtime_mind);
+    }
+    size_t metal_external_reserve_bytes() const noexcept {
+        return metal_external_reserve_bytes(opt_.vram_reserve_mib, asked_reserve_mib_);
+    }
 #if defined(STRATA_GPU_METAL)
     using MetalVmStats = MetalVmSample;
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(
@@ -3380,14 +3409,21 @@ protected:
         uint64_t reclaimable_bytes,
         uint64_t compressor_bytes = 0,
         uint64_t swap_used_bytes = 0,
-        uint32_t pressure_level = 0);
+        uint32_t pressure_level = 0) {
+        return metal_small_ram_avail_from_vm_calc(file_backed_avail, total_ram, wired_bytes, reclaimable_bytes,
+                                                  compressor_bytes, swap_used_bytes, pressure_level);
+    }
     static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes,
                                           bool swap_growing = false,
                                           uint32_t pressure_level = 0,
-                                          bool severe_swap_thrash = false) noexcept;
+                                          bool severe_swap_thrash = false) noexcept {
+        return metal_small_ram_cap_for_calc(total_ram, swap_used_bytes, swap_growing, pressure_level, severe_swap_thrash);
+    }
     static bool metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
                                       uint64_t low_swap_bytes,
-                                      uint64_t prev_swapout_bytes = UINT64_MAX) noexcept;
+                                      uint64_t prev_swapout_bytes = UINT64_MAX) noexcept {
+        return metal_swap_is_growing_calc(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes);
+    }
     static bool metal_pool_reseed_allowed(
         bool rekeep_backed_off,
         size_t avail_bytes,
@@ -3409,7 +3445,7 @@ protected:
     std::optional<uint64_t> metal_host_avail_for_budget(size_t small_cap) const;
     virtual uint64_t metal_host_total_bytes() const;
     virtual size_t metal_current_allocated_bytes() const;
-    size_t metal_host_reserve() const;
+    size_t metal_host_reserve(bool for_kv_admission = false) const;
     size_t metal_small_ram_cap() const;
     size_t metal_host_footprint_bytes() const;
     size_t metal_planned_pool_bytes() const;
@@ -3423,6 +3459,8 @@ protected:
         size_t cap_room = SIZE_MAX;
     };
     MetalHeadroomBreakdown metal_host_headroom_breakdown(bool for_kv_admission = false);
+    size_t metal_uma_pressure_reclaim_need(const MetalHeadroomBreakdown& hb, size_t peak,
+                                           bool* early_warn_out = nullptr);
     size_t metal_host_headroom();
     size_t metal_flat_prefill_reclaimable_headroom_bytes();
     bool metal_aimd_uma_enabled() const noexcept;
@@ -3498,6 +3536,10 @@ protected:
     uint64_t metal_last_idle_poll_ms_ = UINT64_MAX;
     uint64_t metal_last_growth_sample_ms_ = UINT64_MAX;
     MetalPendingFreeSnapshot metal_pending_free_{};
+    MetalUmaReclaimBaseline metal_uma_reclaim_base_{};
+    MetalPendingFreeSnapshot metal_uma_pending_free_{};
+    std::optional<uint64_t> metal_uma_last_pre_avail_;
+    MetalVmStats metal_uma_last_pre_vm_{};
     MetalVmStats metal_pre_vision_vm_{};
     bool metal_has_pre_vision_vm_ = false;
     bool metal_host_warning_ = false;

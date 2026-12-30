@@ -1,0 +1,522 @@
+#include "metal_uma_reclaim.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <vector>
+
+using namespace strata::poly;
+
+namespace {
+
+int g_checks = 0;
+int g_failed = 0;
+
+#define CHECK(expr)                                                                     \
+    do {                                                                                \
+        ++g_checks;                                                                     \
+        if (!(expr)) {                                                                  \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);        \
+            ++g_failed;                                                                 \
+        }                                                                               \
+    } while (0)
+
+constexpr uint64_t MiB = uint64_t(1) << 20;
+constexpr uint64_t GiB = uint64_t(1) << 30;
+
+static_assert(noexcept(metal_uma_highram_host_reserve_bytes(0, false)),
+              "metal_uma_highram_host_reserve_bytes must be noexcept");
+static_assert(noexcept(metal_uma_pressure_early_warning(MetalUmaReclaimInput{})),
+              "metal_uma_pressure_early_warning must be noexcept");
+static_assert(noexcept(metal_uma_pressure_reclaim_need_bytes(MetalUmaReclaimInput{})),
+              "metal_uma_pressure_reclaim_need_bytes must be noexcept");
+static_assert(noexcept(metal_uma_post_finish_reclaim_need_bytes(MetalUmaReclaimInput{})),
+              "metal_uma_post_finish_reclaim_need_bytes must be noexcept");
+
+void test_highram_host_reserve_whitelist() {
+    // Disabled (!active_reclaim_on): 100% byte-identical to metal_host_reserve_for_ram_calc across all RAM tiers.
+    for (uint64_t ram : {uint64_t(0), 16 * GiB, 24 * GiB, 36 * GiB, 64 * GiB, 96 * GiB, 192 * GiB, 256 * GiB}) {
+        CHECK(metal_uma_highram_host_reserve_bytes(ram, /*active_reclaim_on=*/false) ==
+              metal_host_reserve_for_ram_calc(ram));
+    }
+
+    // Enabled (apple10-ultra-96g+): max(16 GiB, 8% RAM).
+    CHECK(metal_uma_highram_host_reserve_bytes(96 * GiB, true) == size_t(16) * GiB);
+    CHECK(metal_uma_highram_host_reserve_bytes(128 * GiB, true) == size_t(16) * GiB);
+    CHECK(metal_uma_highram_host_reserve_bytes(192 * GiB, true) == size_t(16) * GiB);
+    CHECK(metal_uma_highram_host_reserve_bytes(256 * GiB, true) == size_t(metal_pct_u64(256 * GiB, 8)));
+    CHECK((metal_uma_highram_host_reserve_bytes(256 * GiB, true) >> 20) == 20971u);  // 20.48 GiB
+    CHECK(metal_uma_highram_host_reserve_bytes(512 * GiB, true) == size_t(metal_pct_u64(512 * GiB, 8)));
+}
+
+void test_disabled_always_returns_zero() {
+    MetalUmaReclaimInput in{};
+    in.total_ram_bytes = 256 * GiB;
+    in.avail_bytes = 1 * GiB;
+    in.host_reserve_bytes = metal_uma_highram_host_reserve_bytes(256 * GiB, true);
+    in.peak_alloc_bytes = size_t(2) * GiB;
+    in.swap_used_bytes = 30 * GiB;
+    in.prev_swap_used_bytes = 24 * GiB;
+    in.swapout_bytes = 10 * GiB;
+    in.prev_swapout_bytes = 0;
+    in.compressor_bytes = 80 * GiB;
+    in.prev_compressor_bytes = 60 * GiB;
+    in.pressure_level = kMetalVmPressureCritical;
+    in.vm_valid = true;
+    in.active_reclaim_on = false;
+
+    CHECK(!metal_uma_pressure_early_warning(in));
+    CHECK(metal_uma_pressure_reclaim_need_bytes(in) == 0);
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(in) == 0);
+}
+
+void test_static_historical_swap_no_false_eviction() {
+    // Shared 256 GiB host with 24.77 GiB pre-existing static swap, swapout_delta == 0,
+    // NORMAL pressure, and plenty of free RAM (> 30 GiB) -> 0 evictions (warm multi-turn cache preserved).
+    constexpr uint64_t ram = 256 * GiB;
+    const size_t reserve = metal_uma_highram_host_reserve_bytes(ram, true);
+    const uint64_t static_swap = 25364 * MiB;  // ~24.77 GiB
+
+    MetalVmSample vm{};
+    vm.valid = true;
+    vm.swap_used_bytes = static_swap;
+    vm.swapout_bytes = 40 * GiB;
+    vm.compressor_bytes = 60 * GiB;  // > 20% RAM, but constant (delta == 0)
+    vm.pressure_level = kMetalVmPressureNormal;
+
+    MetalUmaReclaimBaseline base{};
+    metal_uma_baseline_observe(base, vm);
+
+    // First check after baseline seed + repeated calm checks with 90 GiB free RAM.
+    for (int turn = 0; turn < 5; ++turn) {
+        const MetalUmaReclaimInput cover_in =
+            make_metal_uma_reclaim_input(ram, 90 * GiB, reserve, size_t(2170) * MiB, vm, base, true);
+        const MetalUmaReclaimInput finish_in =
+            make_metal_uma_reclaim_input(ram, 90 * GiB, reserve, 0, vm, base, true);
+        CHECK(!metal_uma_pressure_early_warning(cover_in));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(cover_in) == 0);
+        CHECK(metal_uma_post_finish_reclaim_need_bytes(finish_in) == 0);
+    }
+
+    // Even with uninitialized UINT64_MAX prev_* baselines (before seed), unsigned wraparound must never trigger.
+    MetalUmaReclaimInput uninit{};
+    uninit.total_ram_bytes = ram;
+    uninit.avail_bytes = 90 * GiB;
+    uninit.host_reserve_bytes = reserve;
+    uninit.peak_alloc_bytes = size_t(2) * GiB;
+    uninit.swap_used_bytes = static_swap;
+    uninit.swapout_bytes = 40 * GiB;
+    uninit.compressor_bytes = 60 * GiB;
+    uninit.pressure_level = kMetalVmPressureNormal;
+    uninit.vm_valid = true;
+    uninit.active_reclaim_on = true;
+    CHECK(!metal_uma_pressure_early_warning(uninit));
+    CHECK(metal_uma_pressure_reclaim_need_bytes(uninit) == 0);
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(uninit) == 0);
+}
+
+void test_pressure_and_headroom_reclaim_triggers() {
+    constexpr uint64_t ram = 256 * GiB;
+    const size_t reserve = metal_uma_highram_host_reserve_bytes(ram, true);  // 20.48 GiB
+    const size_t peak = size_t(2170) * MiB;                                 // ~2.12 GiB (1x 256K slot)
+
+    MetalUmaReclaimInput calm{};
+    calm.total_ram_bytes = ram;
+    calm.avail_bytes = 90 * GiB;
+    calm.host_reserve_bytes = reserve;
+    calm.peak_alloc_bytes = peak;
+    calm.swap_used_bytes = 25 * GiB;
+    calm.prev_swap_used_bytes = 25 * GiB;
+    calm.swapout_bytes = 40 * GiB;
+    calm.prev_swapout_bytes = 40 * GiB;
+    calm.compressor_bytes = 60 * GiB;
+    calm.prev_compressor_bytes = 60 * GiB;
+    calm.pressure_level = kMetalVmPressureNormal;
+    calm.vm_valid = true;
+    calm.active_reclaim_on = true;
+
+    // 1. Headroom deficit when avail < reserve + peak (including unclamped avail < reserve shortfall).
+    {
+        MetalUmaReclaimInput low = calm;
+        low.avail_bytes = reserve + peak - 600 * MiB;
+        CHECK(!metal_uma_pressure_early_warning(low));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(low) == size_t(600) * MiB);
+
+        MetalUmaReclaimInput below_res = calm;
+        below_res.avail_bytes = reserve - 2 * GiB;
+        CHECK(metal_uma_pressure_reclaim_need_bytes(below_res) == size_t(2) * GiB + peak);
+    }
+
+    // 2. XNU WARN (2) and CRITICAL (4) trigger >= max(peak, 4 GiB) on cover and >= 2 GiB on post-finish.
+    for (uint32_t lvl : {kMetalVmPressureWarn, kMetalVmPressureCritical}) {
+        MetalUmaReclaimInput p = calm;
+        p.pressure_level = lvl;
+        CHECK(metal_uma_pressure_early_warning(p));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(p) == kMetalUmaPressureMinReclaimBytes);
+        CHECK(metal_uma_post_finish_reclaim_need_bytes(p) == kMetalUmaPostFinishMinReclaimBytes);
+    }
+
+    // 3. Positive swapout delta: exact 16 MiB boundary does not trigger; 16 MiB + 1 byte triggers.
+    {
+        MetalUmaReclaimInput eq = calm;
+        eq.swapout_bytes = eq.prev_swapout_bytes + kMetalUmaSwapDeltaTriggerBytes;
+        CHECK(!metal_uma_pressure_early_warning(eq));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(eq) == 0);
+
+        MetalUmaReclaimInput gt = calm;
+        gt.swapout_bytes = gt.prev_swapout_bytes + kMetalUmaSwapDeltaTriggerBytes + 1;
+        CHECK(metal_uma_pressure_early_warning(gt));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(gt) == kMetalUmaPressureMinReclaimBytes);
+        CHECK(metal_uma_post_finish_reclaim_need_bytes(gt) == kMetalUmaPostFinishMinReclaimBytes);
+    }
+
+    // 4. Positive swap_used delta: > 16 MiB triggers; <= 16 MiB does not.
+    {
+        MetalUmaReclaimInput eq = calm;
+        eq.swap_used_bytes = eq.prev_swap_used_bytes + kMetalUmaSwapDeltaTriggerBytes;
+        CHECK(!metal_uma_pressure_early_warning(eq));
+
+        MetalUmaReclaimInput gt = calm;
+        gt.swap_used_bytes = gt.prev_swap_used_bytes + kMetalUmaSwapDeltaTriggerBytes + 1;
+        CHECK(metal_uma_pressure_early_warning(gt));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(gt) == kMetalUmaPressureMinReclaimBytes);
+    }
+
+    // 5. Compressor spike: requires BOTH delta > 512 MiB AND total compressor > 20% RAM (51.2 GiB on 256 GiB).
+    {
+        MetalUmaReclaimInput low_pool = calm;
+        low_pool.prev_compressor_bytes = 40 * GiB;
+        low_pool.compressor_bytes = 42 * GiB;  // +2 GiB jump, but <= 20% RAM (51.2 GiB)
+        CHECK(!metal_uma_pressure_early_warning(low_pool));
+
+        MetalUmaReclaimInput small_jump = calm;
+        small_jump.prev_compressor_bytes = 60 * GiB;
+        small_jump.compressor_bytes = 60 * GiB + kMetalUmaCompDeltaTriggerBytes;  // exact 512 MiB
+        CHECK(!metal_uma_pressure_early_warning(small_jump));
+
+        MetalUmaReclaimInput spike = calm;
+        spike.prev_compressor_bytes = 60 * GiB;
+        spike.compressor_bytes = 60 * GiB + kMetalUmaCompDeltaTriggerBytes + 1;
+        CHECK(metal_uma_pressure_early_warning(spike));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(spike) == kMetalUmaPressureMinReclaimBytes);
+    }
+
+    // 6. Larger peak > 4 GiB raises the early-warning floor to peak.
+    {
+        MetalUmaReclaimInput huge = calm;
+        huge.peak_alloc_bytes = size_t(6) * GiB;
+        huge.pressure_level = kMetalVmPressureWarn;
+        CHECK(metal_uma_pressure_reclaim_need_bytes(huge) == size_t(6) * GiB);
+    }
+
+    // 7. Invalid VM stats suppress delta checks while still respecting XNU pressure and avail deficit.
+    {
+        MetalUmaReclaimInput bad_vm = calm;
+        bad_vm.vm_valid = false;
+        bad_vm.swapout_bytes = bad_vm.prev_swapout_bytes + GiB;
+        bad_vm.swap_used_bytes = bad_vm.prev_swap_used_bytes + GiB;
+        CHECK(!metal_uma_pressure_early_warning(bad_vm));
+        bad_vm.pressure_level = kMetalVmPressureWarn;
+        CHECK(metal_uma_pressure_early_warning(bad_vm));
+    }
+
+    // 8. Missing avail_bytes (std::nullopt): 0 when calm, early-warning floor when pressure/swapout fires.
+    {
+        MetalUmaReclaimInput no_avail = calm;
+        no_avail.avail_bytes = std::nullopt;
+        CHECK(metal_uma_pressure_reclaim_need_bytes(no_avail) == 0);
+        CHECK(metal_uma_post_finish_reclaim_need_bytes(no_avail) == 0);
+        no_avail.pressure_level = kMetalVmPressureWarn;
+        CHECK(metal_uma_pressure_reclaim_need_bytes(no_avail) == kMetalUmaPressureMinReclaimBytes);
+        CHECK(metal_uma_post_finish_reclaim_need_bytes(no_avail) == kMetalUmaPostFinishMinReclaimBytes);
+    }
+}
+
+void test_post_finish_watermark_and_xnu_lag_credit() {
+    constexpr uint64_t ram = 256 * GiB;
+    const size_t reserve = metal_uma_highram_host_reserve_bytes(ram, true);  // 20.48 GiB
+    const uint64_t high_wm = uint64_t(reserve) + uint64_t(kMetalUmaPostFinishHeadroomMarginBytes);  // 28.48 GiB
+
+    MetalUmaReclaimInput in{};
+    in.total_ram_bytes = ram;
+    in.host_reserve_bytes = reserve;
+    in.pressure_level = kMetalVmPressureNormal;
+    in.vm_valid = true;
+    in.active_reclaim_on = true;
+
+    // At or above high watermark (28.48 GiB): 0 reclaim.
+    in.avail_bytes = high_wm;
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(in) == 0);
+    in.avail_bytes = high_wm + 10 * GiB;
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(in) == 0);
+
+    // Small dip (500 MiB below watermark): returns 2 GiB minimum floor (releases >= 1 finished 256K slot).
+    in.avail_bytes = high_wm - 500 * MiB;
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(in) == kMetalUmaPostFinishMinReclaimBytes);
+
+    // Large dip (5 GiB below watermark): returns exact 5 GiB deficit.
+    in.avail_bytes = high_wm - 5 * GiB;
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(in) == size_t(5) * GiB);
+
+    // Pending-free XNU counter lag: back-to-back slot finish credits just-freed 2.12 GiB so slot 2 does not
+    // over-evict, and auto-clears once XNU reclaims the freed bytes.
+    MetalVmSample pre_vm{};
+    pre_vm.valid = true;
+    pre_vm.wired_bytes = 120 * GiB;
+    pre_vm.reclaimable_bytes = 27 * GiB;
+    const uint64_t raw_pre = high_wm - 1500 * MiB;  // ~27.0 GiB
+    MetalPendingFreeSnapshot pending = metal_compose_pending_free_snapshot(
+        {}, size_t(2170) * MiB, 0, raw_pre, pre_vm);
+
+    // XNU still lagging -> eff_avail = raw_pre + 2170 MiB > high_wm -> pending stays armed, 0 extra reclaim.
+    const auto lag_avail = metal_uma_resolve_post_finish_avail(raw_pre, ram, 0, pre_vm, pending);
+    CHECK(lag_avail.has_value() && *lag_avail == raw_pre + 2170 * MiB);
+    CHECK(pending.has_pending());
+    in.avail_bytes = lag_avail;
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(in) == 0);
+
+    // XNU catches up (wired dropped by 2170 MiB, raw_avail rose by 2170 MiB) -> pending auto-clears!
+    MetalVmSample post_vm = pre_vm;
+    post_vm.wired_bytes -= 2170 * MiB;
+    post_vm.reclaimable_bytes += 2170 * MiB;
+    const auto caught_up = metal_uma_resolve_post_finish_avail(raw_pre + 2170 * MiB, ram, 0, post_vm, pending);
+    CHECK(caught_up.has_value() && *caught_up == raw_pre + 2170 * MiB);
+    CHECK(!pending.has_pending());
+}
+
+void test_baseline_slow_creep_and_reset() {
+    constexpr uint64_t ram = 256 * GiB;
+    const size_t reserve = metal_uma_highram_host_reserve_bytes(ram, true);
+    MetalUmaReclaimBaseline base{};
+    MetalVmSample vm{};
+    vm.valid = true;
+    vm.swap_used_bytes = 24 * GiB;
+    vm.swapout_bytes = 10 * GiB;
+    vm.compressor_bytes = 30 * GiB;
+    vm.pressure_level = kMetalVmPressureNormal;
+    metal_uma_baseline_observe(base, vm);
+
+    // Downward movement tightens the low-water baseline.
+    vm.swap_used_bytes = 23 * GiB;
+    metal_uma_baseline_observe(base, vm);
+    CHECK(base.swap_used_bytes == 23 * GiB);
+
+    // Slow +5 MiB/step swapout creep accumulates across calls until crossing > 16 MiB on step 4 (+20 MiB).
+    for (int step = 1; step <= 3; ++step) {
+        vm.swapout_bytes += 5 * MiB;
+        metal_uma_baseline_observe(base, vm);
+        const MetalUmaReclaimInput in = make_metal_uma_reclaim_input(ram, 90 * GiB, reserve, 0, vm, base, true);
+        CHECK(!metal_uma_pressure_early_warning(in));
+    }
+    vm.swapout_bytes += 5 * MiB;  // +20 MiB total > 16 MiB
+    metal_uma_baseline_observe(base, vm);
+    const MetalUmaReclaimInput fired = make_metal_uma_reclaim_input(ram, 90 * GiB, reserve, 0, vm, base, true);
+    CHECK(metal_uma_pressure_early_warning(fired));
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(fired) == kMetalUmaPostFinishMinReclaimBytes);
+
+    // Reset after reclaim clears warning until another > 16 MiB jump occurs.
+    metal_uma_baseline_reset(base, vm);
+    const MetalUmaReclaimInput after = make_metal_uma_reclaim_input(ram, 90 * GiB, reserve, 0, vm, base, true);
+    CHECK(!metal_uma_pressure_early_warning(after));
+    CHECK(metal_uma_post_finish_reclaim_need_bytes(after) == 0);
+}
+
+void test_post_finish_orchestration_helper() {
+    struct MockSlot {
+        int seq = -1;
+        bool active = false;
+        uint64_t bco_lock_gen = 0;
+    };
+    struct MockEngine {
+        bool active_on = true;
+        size_t need = 0;
+        bool early_warn = false;
+        int note_calls = 0;
+        size_t last_noted_freed = 0;
+        bool last_noted_sync = false;
+        bool metal_uma_active_kv_reclaim_on() const noexcept { return active_on; }
+        size_t metal_uma_post_finish_reclaim_need(bool* ew) {
+            if (ew) *ew = early_warn;
+            return need;
+        }
+        void metal_uma_note_reclaim(size_t freed, bool sync_mem) {
+            ++note_calls;
+            last_noted_freed = freed;
+            last_noted_sync = sync_mem;
+        }
+    };
+    struct MockConvs {
+        bool multi_gpu = true;
+        size_t return_freed = 0;
+        bool throw_err = false;
+        int evict_calls = 0;
+        size_t last_need = 0;
+        int last_protect = -1;
+        bool last_release_kv = false;
+        bool last_allow_park = true;
+        std::vector<int> last_extra;
+        bool multi_gpu_enabled() const noexcept { return multi_gpu; }
+        size_t evict_idle_gpu_for_vram(size_t need, int protect_seq, bool release_kv, bool allow_park,
+                                       const int* extra, int n_extra) {
+            ++evict_calls;
+            last_need = need;
+            last_protect = protect_seq;
+            last_release_kv = release_kv;
+            last_allow_park = allow_park;
+            last_extra.assign(extra, extra + n_extra);
+            if (throw_err) throw std::runtime_error("mock error");
+            return return_freed;
+        }
+    };
+
+    std::vector<MockSlot> slots = {
+        {1, true, 0},    // active decode slot -> protected
+        {2, false, 7},   // pending bcok slot -> protected
+        {3, false, 0},   // idle finished slot -> NOT in extra_protect
+        {-1, true, 0},   // invalid seq -> ignored
+    };
+    int err_calls = 0;
+    auto on_err = [&](const std::exception&) { ++err_calls; };
+
+    // 1. Disabled engine -> zero calls.
+    {
+        MockEngine eng;
+        eng.active_on = false;
+        eng.need = size_t(2) * GiB;
+        MockConvs convs;
+        CHECK(metal_uma_try_post_finish_reclaim(eng, convs, 5, slots, on_err) == 0);
+        CHECK(convs.evict_calls == 0 && eng.note_calls == 0);
+    }
+    // 2. Warm RAM (need == 0) -> zero eviction, zero note_reclaim.
+    {
+        MockEngine eng;
+        eng.need = 0;
+        MockConvs convs;
+        CHECK(metal_uma_try_post_finish_reclaim(eng, convs, 5, slots, on_err) == 0);
+        CHECK(convs.evict_calls == 0 && eng.note_calls == 0);
+    }
+    // 3. Pressure active -> evicts with release_kv=true, allow_park_to_ram=false, protects prefill_seq + active/bcok.
+    {
+        MockEngine eng;
+        eng.need = size_t(2) * GiB;
+        MockConvs convs;
+        convs.return_freed = size_t(2170) * MiB;
+        const size_t freed = metal_uma_try_post_finish_reclaim(eng, convs, /*protect_seq=*/5, slots, on_err);
+        CHECK(freed == size_t(2170) * MiB);
+        CHECK(convs.evict_calls == 1 && convs.last_need == size_t(2) * GiB && convs.last_protect == 5);
+        CHECK(convs.last_release_kv && !convs.last_allow_park);
+        CHECK(convs.last_extra.size() == 2 && convs.last_extra[0] == 1 && convs.last_extra[1] == 2);
+        CHECK(eng.note_calls == 1 && eng.last_noted_freed == size_t(2170) * MiB && eng.last_noted_sync);
+    }
+    // 4. Early warning with 0 victims freed still resets baseline (without sync) so stale spike cannot linger.
+    {
+        MockEngine eng;
+        eng.need = size_t(2) * GiB;
+        eng.early_warn = true;
+        MockConvs convs;
+        convs.return_freed = 0;
+        CHECK(metal_uma_try_post_finish_reclaim(eng, convs, -1, slots, on_err) == 0);
+        CHECK(eng.note_calls == 1 && eng.last_noted_freed == 0 && !eng.last_noted_sync);
+    }
+    // 5. Non-fatal exception in evict is routed to on_error cleanly.
+    {
+        MockEngine eng;
+        eng.need = size_t(2) * GiB;
+        MockConvs convs;
+        convs.throw_err = true;
+        err_calls = 0;
+        CHECK(metal_uma_try_post_finish_reclaim(eng, convs, -1, slots, on_err) == 0);
+        CHECK(err_calls == 1 && eng.note_calls == 0);
+    }
+}
+
+void test_64x256k_s0_and_warm_multiturn_simulations() {
+    // Simulation A: Shared 256 GiB host (126 GiB free after bystanders, 22 GiB model -> 104 GiB free for KV),
+    // 64 requests x 256K S0 (2.12 GiB/slot) at C=16 concurrent slots.
+    // Must complete 64/64 while keeping available RAM strictly >= 20.48 GiB reserve (zero XNU swap).
+    constexpr uint64_t ram = 256 * GiB;
+    const size_t reserve = metal_uma_highram_host_reserve_bytes(ram, true);  // 20.48 GiB
+    constexpr uint64_t slot_kv = 2170 * MiB;                                 // ~2.12 GiB
+    uint64_t avail = 104 * GiB;
+    uint64_t min_avail = avail;
+    int active_slots = 0;
+    int idle_slots = 0;
+    int evicted_total = 0;
+    MetalVmSample vm{};
+    vm.valid = true;
+    vm.swap_used_bytes = 25364 * MiB;
+    vm.pressure_level = kMetalVmPressureNormal;
+    MetalUmaReclaimBaseline base{};
+    metal_uma_baseline_observe(base, vm);
+
+    for (int req = 0; req < 64; ++req) {
+        // Pre-growth admission in metal_cover(): reclaim idle slots if needed before dmalloc().
+        const MetalUmaReclaimInput cover_in =
+            make_metal_uma_reclaim_input(ram, avail, reserve, size_t(slot_kv), vm, base, true);
+        const size_t cover_need = metal_uma_pressure_reclaim_need_bytes(cover_in);
+        size_t cover_freed = 0;
+        while (cover_freed < cover_need && idle_slots > 0) {
+            --idle_slots;
+            avail += slot_kv;
+            cover_freed += size_t(slot_kv);
+            ++evicted_total;
+        }
+        CHECK(avail >= uint64_t(reserve) + slot_kv);
+        avail -= slot_kv;
+        ++active_slots;
+        if (avail < min_avail) min_avail = avail;
+
+        // Maintain concurrency C=16: finish oldest active slot once wave reaches 16.
+        if (active_slots >= 16 || req == 63) {
+            --active_slots;
+            ++idle_slots;
+            const MetalUmaReclaimInput fin_in =
+                make_metal_uma_reclaim_input(ram, avail, reserve, 0, vm, base, true);
+            const size_t fin_need = metal_uma_post_finish_reclaim_need_bytes(fin_in);
+            size_t fin_freed = 0;
+            while (fin_freed < fin_need && idle_slots > 0) {
+                --idle_slots;
+                avail += slot_kv;
+                fin_freed += size_t(slot_kv);
+                ++evicted_total;
+            }
+        }
+    }
+    CHECK(min_avail >= uint64_t(reserve));
+    CHECK(evicted_total > 0);
+
+    // Simulation B: 16x32K warm multi-turn workload on the same 256 GiB shared host (~270 MiB/slot):
+    // avail stays ~99 GiB >> 28.48 GiB -> strictly 0 evictions across all 16 conversations!
+    uint64_t warm_avail = 104 * GiB;
+    int warm_evictions = 0;
+    for (int req = 0; req < 16; ++req) {
+        const size_t s32 = size_t(270) * MiB;
+        const MetalUmaReclaimInput cin = make_metal_uma_reclaim_input(ram, warm_avail, reserve, s32, vm, base, true);
+        if (metal_uma_pressure_reclaim_need_bytes(cin) > 0) ++warm_evictions;
+        warm_avail -= s32;
+        const MetalUmaReclaimInput fin = make_metal_uma_reclaim_input(ram, warm_avail, reserve, 0, vm, base, true);
+        if (metal_uma_post_finish_reclaim_need_bytes(fin) > 0) ++warm_evictions;
+    }
+    CHECK(warm_evictions == 0);
+}
+
+}  // namespace
+
+int main() {
+    test_highram_host_reserve_whitelist();
+    test_disabled_always_returns_zero();
+    test_static_historical_swap_no_false_eviction();
+    test_pressure_and_headroom_reclaim_triggers();
+    test_post_finish_watermark_and_xnu_lag_credit();
+    test_baseline_slow_creep_and_reset();
+    test_post_finish_orchestration_helper();
+    test_64x256k_s0_and_warm_multiturn_simulations();
+    if (g_failed != 0) {
+        std::fprintf(stderr, "metal_uma_reclaim_test: %d/%d checks failed\n", g_failed, g_checks);
+        return 1;
+    }
+    std::printf("metal_uma_reclaim_test: OK (%d checks)\n", g_checks);
+    return 0;
+}

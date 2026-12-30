@@ -21773,6 +21773,79 @@ void bco_pass1_prefix_restore_tests() {
         check(kept.resume(q_next) == (int64_t) q_trunc.size() && kept.cur_gpu_seq() == dst_seq,
               "bco-pfx-5c: unlocked stateless-KV BCO seq resumes seamlessly on next turn");
     }
+
+    // 5d. High-RAM Metal UMA active reclaim invariant: evict_idle_gpu_for_vram(..., release_kv=true,
+    //     allow_park_to_ram=false, extra_protect) frees ONLY idle finished conversations' suffix / non-shared
+    //     KV buffers while preserving auto_prefixes_ shared cow2 slabs (cache_refs > 0), active batch_locked slots,
+    //     and protect_seq/extra_protect slots.
+    {
+        BcoPrefixKvCowFakeEngine eng(5);
+        CacheOptions o = options(64, 8);
+        o.every = 128;
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 5;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3120, 256);
+        // 1. Conversation A pins shared cow2 prefix P in auto_prefixes_ and stays batch_locked.
+        std::vector<int32_t> conv_a = P + text(3121, 144);
+        ask_pfx(eng, kept, conv_a, 2, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-5d: captured kv_cow auto_prefix P");
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        check(slab_id != 0 && eng.has_kv_cow_prefix(slab_id), "bco-pfx-5d: shared cow2 slab active");
+        const int seq_a = kept.lock_cur_for_batch();
+
+        // 2. Non-shared S0 conversation finishes unlocked with full grown KV on its own seq.
+        std::vector<int32_t> conv_s0 = text(3122, 320);
+        ask_pfx(eng, kept, conv_s0, 2);
+        const int seq_s0 = kept.lock_cur_for_batch();
+        kept.unlock_from_batch(seq_s0, conv_s0, /*incomplete=*/false);
+
+        // 3. Conversation E mounts shared cow2 prefix P onto its own GPU seq (since seq_a is batch_locked)
+        //    and finishes unlocked with suffix KV bound to slab_id!
+        std::vector<int32_t> conv_e = P + text(3126, 96);
+        check(ask_pfx(eng, kept, conv_e, 2) == 256, "bco-pfx-5d: conv_e mounted shared cow2 prefix P");
+        const int seq_e = kept.lock_cur_for_batch();
+        kept.unlock_from_batch(seq_e, conv_e, /*incomplete=*/false);
+        check(seq_e != seq_a && seq_e != seq_s0 && eng.seq_cow_id[(size_t) seq_e] == slab_id,
+              "bco-pfx-5d: idle seq_e holds distinct GPU seq with shared cow2 slab");
+
+        // 4. Protected conversation D (not locked, protected by protect_seq) + seq_a (batch_locked & extra_protect).
+        std::vector<int32_t> conv_d = text(3124, 200);
+        ask_pfx(eng, kept, conv_d, 0);
+        const int seq_d = kept.cur_gpu_seq();
+        check(seq_d != seq_a && seq_d != seq_s0 && seq_d != seq_e, "bco-pfx-5d: conv_d holds distinct GPU seq");
+
+        const size_t expected_freed = eng.seqs[(size_t) seq_e].kv_bytes + eng.seqs[(size_t) seq_s0].kv_bytes;
+        const size_t slab_bytes = eng.kv_cow_prefix_bytes(slab_id);
+        check(expected_freed > 0 && eng.seqs[(size_t) seq_e].kv_bytes > 0 &&
+                  eng.seqs[(size_t) seq_s0].kv_bytes > 0 && slab_bytes > 0,
+              "bco-pfx-5d: idle CoW seq_e and S0 seq_s0 hold non-zero KV bytes");
+
+        const int extra_prot[1] = {seq_a};
+        const size_t freed = kept.evict_idle_gpu_for_vram(
+            SIZE_MAX, /*protect_seq=*/seq_d, /*release_kv=*/true, /*allow_park_to_ram=*/false, extra_prot, 1);
+        check(freed == expected_freed,
+              "bco-pfx-5d: reclaimed ONLY idle victims' suffix + non-shared KV bytes (shared cow2 slab untouched)");
+        check(eng.seqs[(size_t) seq_e].kv_bytes == 0 && eng.seqs[(size_t) seq_s0].kv_bytes == 0,
+              "bco-pfx-5d: idle finished CoW seq_e and S0 seq_s0 KV buffers shrunk to 0");
+        check(eng.live_slabs() == 1 && eng.has_kv_cow_prefix(slab_id) &&
+                  eng.kv_cow_total_prefix_bytes() == slab_bytes && eng.slabs[slab_id].cache_refs >= 1,
+              "bco-pfx-5d: auto_prefixes_ shared cow2 slab stays 100% resident");
+        check(eng.holds_seq(seq_a, conv_a) && eng.holds_seq(seq_d, conv_d),
+              "bco-pfx-5d: batch_locked seq_a and protect_seq seq_d completely untouched");
+
+        // 5. Subsequent conversation C sharing P still hits auto_prefixes_ cow2 slab cleanly.
+        std::vector<int32_t> conv_c = P + text(3125, 96);
+        const int64_t mount0 = eng.mount_calls;
+        check(ask_pfx(eng, kept, conv_c, 0) == 256 && eng.mount_calls > mount0 && eng.kv_cow_bound_id() == slab_id,
+              "bco-pfx-5d: follow-up conv_c mounts preserved shared cow2 prefix P with zero prefix recompute");
+        kept.unlock_from_batch(seq_a, conv_a, /*incomplete=*/false);
+    }
 }
 
 void cached_logits_exact_resume_cases() {

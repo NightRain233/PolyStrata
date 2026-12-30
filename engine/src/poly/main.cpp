@@ -5158,34 +5158,31 @@ int serve(Session& ss) {
     const auto any_active_slot = [&]() -> bool {
         return std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.active; });
     };
+    const auto maybe_uma_reclaim_idle_kv = [&]() {
+#if defined(STRATA_GPU_METAL)
+        (void) strata::poly::metal_uma_try_post_finish_reclaim(
+            engine, ss.kept, writing() ? ss.kept.cur_gpu_seq() : -1, slots,
+            [&](const std::exception& e) { if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what()); });
+#endif
+    };
     const auto release_idle_slots_kv = [&]() {
-        if (!release_kv_on_idle() || any_active_slot() || writing()) return;
-        if (ss.kept.multi_gpu_enabled()) {
-            const int cur_seq = ss.kept.cur_gpu_seq();
-            for (int s : ss.kept.free_pad_seqs({cur_seq})) {
-                try {
-                    engine.bind(s);
-                    if (engine.pos() == 0) (void) engine.release_kv();
-                } catch (const std::exception& e) {
-                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
-                }
+        if (any_active_slot() || writing()) return;
+        if (release_kv_on_idle()) {
+            const auto release_empty = [&](int s) {
+                try { engine.bind(s); if (engine.pos() == 0) (void) engine.release_kv(); }
+                catch (const std::exception& e) { if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what()); }
+            };
+            if (ss.kept.multi_gpu_enabled()) {
+                for (int s : ss.kept.free_pad_seqs({ss.kept.cur_gpu_seq()})) release_empty(s);
+            } else {
+                for (size_t b = 0; b < slots.size(); ++b)
+                    if (!slots[b].active && slots[b].held.empty()) release_empty((int) b + 1);
             }
             bind_cur();
-            return;
         }
-        for (size_t b = 0; b < slots.size(); ++b) {
-            if (slots[b].active || !slots[b].held.empty()) continue;
-            try {
-                engine.bind((int) b + 1);
-                if (engine.pos() == 0) (void) engine.release_kv();
-            } catch (const std::exception& e) {
-                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
-            }
-        }
-        bind_cur();
+        maybe_uma_reclaim_idle_kv();
     };
-    // Return a normally-finished batch slot back into the multi-resident GPU pool (deferred until keep_step/drain_lost).
-    const auto finish_slot_to_pool = [&](size_t b) {
+    const auto clear_slot_hybrid_state = [&](size_t b) {
         if (solo_df2.slot == (int) b) {
             solo_df2.prefetched = false;
             solo_df2.slot = -1;
@@ -5196,6 +5193,10 @@ int serve(Session& ss) {
             hybrid_lone_streak = 0;
             hybrid_in_solo_df2 = false;
         }
+    };
+    // Return a normally-finished batch slot back into the multi-resident GPU pool (deferred until keep_step/drain_lost).
+    const auto finish_slot_to_pool = [&](size_t b) {
+        clear_slot_hybrid_state(b);
         if (!ss.kept.multi_gpu_enabled()) return;
         Slot& sl = slots[b];
         if (!sl.active && sl.seq >= 0) {
@@ -5205,6 +5206,7 @@ int serve(Session& ss) {
             sl.held.clear();
             sl.images.clear();
             ss.bco_logits_pool.recycle(sl.first);
+            maybe_uma_reclaim_idle_kv();
         }
     };
     const auto validate_bcok_slot = [&](size_t b) {
@@ -5243,16 +5245,7 @@ int serve(Session& ss) {
         const int seq = slot_seq(b);
         if (sl.active) emit_bdone(b, sl, fin);
         reset_slot(sl);
-        if (solo_df2.slot == (int) b) {
-            solo_df2.prefetched = false;
-            solo_df2.slot = -1;
-            hybrid_in_solo_df2 = false;
-        }
-        if (!writing()) {
-            hybrid_saw_multi = false;
-            hybrid_lone_streak = 0;
-            hybrid_in_solo_df2 = false;
-        }
+        clear_slot_hybrid_state(b);
         if (seq >= 0) {
             if (ss.kept.multi_gpu_enabled()) ss.kept.drop_gpu_seq(seq);
             try {
