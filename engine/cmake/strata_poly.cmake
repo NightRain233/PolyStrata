@@ -2263,6 +2263,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_cuda_vmm_inplace_resize_test src/poly/cuda_vmm_inplace_resize_test.cpp)
   target_include_directories(poly_cuda_vmm_inplace_resize_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_cuda_vmm_inplace_resize_test COMMAND poly_cuda_vmm_inplace_resize_test)
+  add_executable(poly_settled_mmq_policy_test src/poly/settled_mmq_policy_test.cpp)
+  target_include_directories(poly_settled_mmq_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_settled_mmq_policy_test COMMAND poly_settled_mmq_policy_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).
