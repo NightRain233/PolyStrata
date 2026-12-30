@@ -588,7 +588,7 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.moe_agg_window = 12288;
 }
 
-void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {
+void apply_exact_apple10_m5_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
     // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; Gate 0 verified -2.45 s 4K / -2.4 s 64K,
     // swap_delta <= 0 MiB on 16 GiB M5 Air.
     d.fast_load_auto = true;
@@ -600,6 +600,7 @@ void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {
     d.hk_flat_prefill = true;
     d.bco_multi_wave = true;
     d.metal_agg_bco = true;
+    d.bco_cold_prefix_split = !is_muse_glimmer;
     d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
 }
@@ -725,7 +726,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         apply_common_zero_vram(d);
         apply_stream_zero_vram_base(d, /*is_non_a10_stream=*/false, topo.host_ram_bytes);
         apply_apple10_stream_compute(d);
-        if (is_apple10_m5_16g_tier(topo)) apply_exact_apple10_m5_16g(d);
+        if (is_apple10_m5_16g_tier(topo)) apply_exact_apple10_m5_16g(d, is_muse_glimmer);
     } else if (is_apple9_base_tier(topo)) {
         apply_common_zero_vram(d);
         if (is_apple9_stream_base_tier(topo)) {

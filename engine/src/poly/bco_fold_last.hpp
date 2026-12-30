@@ -163,11 +163,12 @@ struct BcoMultiWaveAutoInfoGate {
     int64_t max_read = 0;
 };
 
-/// Returns the advertised `bco_max_rows` (> 0) when CUDA `INFO` should emit
+/// Returns the advertised `bco_max_rows` (> 0) when CUDA or Metal `INFO` should emit
 /// `bco_multi_wave_auto=1 bco_max_rows=<N>`, or `0` when it must not be advertised.
-/// Intentionally does not gate on `!bco_cold_prefix_split_enabled()` so verified CUDA tiers
-/// (e.g. sm120-8g-wddm-32g) can run two-stage cold-prefix split on shared prompts while
-/// falling through to multi-wave `cuda_agg_bco` on disjoint prompts.
+/// Intentionally does not gate on `!bco_cold_prefix_split_enabled()` so verified CUDA
+/// (e.g. sm120-8g-wddm-32g) and Metal (e.g. apple10-m5-16g, or any Mac with explicit
+/// STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1) tiers can run two-stage cold-prefix split on shared
+/// prompts while falling through to multi-wave BCO overlap on disjoint prompts.
 constexpr int64_t bco_multi_wave_auto_info_max_rows(const BcoMultiWaveAutoInfoGate& g) noexcept {
     if (g.batch_slots <= 1 || !g.co_reads || g.basinkv_paged || !g.tier_bco_multi_wave ||
         !g.bco_multi_wave_on || g.max_read <= 0) {

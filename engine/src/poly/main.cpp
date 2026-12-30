@@ -245,13 +245,15 @@ bool bco_warm_resume_enabled() {
 }
 
 bool bco_cold_prefix_split_enabled() {
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_BCO_COLD_PREFIX_SPLIT");
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_BCO_COLD_PREFIX_SPLIT");
     return strata::poly::cuda_detail::cuda_bco_cold_prefix_split_enabled_for_env(
         raw, strata::poly::cuda_detail::active_cuda_tier_defaults());
+#elif defined(STRATA_GPU_METAL)
+    return strata::poly::metal_detail::metal_bco_cold_prefix_split_enabled_for_env(
+        raw, strata::poly::metal_detail::metal_tier_defaults_now());
 #else
-    const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_BCO_COLD_PREFIX_SPLIT");
     return raw && strata::poly::parse_bco_cold_prefix_split_env(raw);
 #endif
 }
@@ -4752,25 +4754,18 @@ int serve(Session& ss) {
         std::printf(" coalesce_warm_unread_auto=1");
     }
 #endif
-#if defined(STRATA_GPU_METAL)
-    if (slots.size() > 1 && engine.co_reads() &&
-        !engine.basinkv_paged() && !bco_cold_prefix_split_enabled() &&
-        strata::poly::metal_detail::metal_tier_defaults_now().bco_multi_wave &&
-        bco_multi_wave_enabled() && engine.max_read() > 0) {
-        const int64_t mw_rows = strata::poly::bco_multi_wave_max_total_rows(
-            engine.max_read(), strata::poly::bco_multi_wave_effective_waves(engine.max_read()));
-        if (mw_rows > 0) {
-            std::printf(" bco_multi_wave_auto=1 bco_max_rows=%lld", (long long) mw_rows);
-        }
-    }
-#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
-    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
     {
         strata::poly::BcoMultiWaveAutoInfoGate mw_info{};
         mw_info.batch_slots = slots.size();
         mw_info.co_reads = engine.co_reads();
         mw_info.basinkv_paged = engine.basinkv_paged();
+#if defined(STRATA_GPU_METAL)
+        mw_info.tier_bco_multi_wave = strata::poly::metal_detail::metal_tier_defaults_now().bco_multi_wave;
+#else
         mw_info.tier_bco_multi_wave = strata::poly::cuda_detail::active_cuda_tier_defaults().bco_multi_wave;
+#endif
         mw_info.bco_multi_wave_on = bco_multi_wave_enabled();
         mw_info.max_read = engine.max_read();
         const int64_t mw_rows = strata::poly::bco_multi_wave_auto_info_max_rows(mw_info);

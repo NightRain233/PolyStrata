@@ -358,9 +358,10 @@ void test_bco_multi_wave_env_and_budget() {
         CHECK(!bco_multi_wave_admissible(p_shared_only_split_at));
     }
 
-    // CUDA `INFO` emission gate (`bco_multi_wave_auto=1 bco_max_rows=<N>`):
+    // CUDA + Metal `INFO` emission gate (`bco_multi_wave_auto=1 bco_max_rows=<N>`):
     // constexpr + runtime checks covering coexistence with bco_cold_prefix_split=true,
-    // STRATA_CUDA_AUTOTUNE=0 and STRATA_POLY_BCO_MULTI_WAVE=0 rollbacks, and every blocker.
+    // STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0 and STRATA_POLY_BCO_MULTI_WAVE=0 rollbacks,
+    // and every blocker.
     {
         constexpr BcoMultiWaveAutoInfoGate kInfoOff{};
         static_assert(bco_multi_wave_auto_info_max_rows(kInfoOff) == 0);
@@ -375,29 +376,40 @@ void test_bco_multi_wave_env_and_budget() {
         static_assert(bco_multi_wave_auto_info_max_rows(kInfoWin8g) == 163840);
         CHECK(bco_multi_wave_auto_info_max_rows(kInfoWin8g) == 163840);
 
-        // Coexistence with bco_cold_prefix_split=true: gate intentionally omits any cold-prefix-split blocker,
-        // and supports larger batch sizes and scaled max_read budgets.
+        // Coexistence with bco_cold_prefix_split=true (both CUDA sm120-8g-wddm-32g and Metal
+        // apple10-m5-16g / apple9-m4-16g + STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1): gate intentionally
+        // omits any cold-prefix-split blocker, and supports batch_slots=2/4 and Metal max_read tiers
+        // (8192 / 16384 / 32768 -> 131072 rows each).
+        for (size_t slots : {size_t{2}, size_t{4}}) {
+            for (int64_t mr : {int64_t{8192}, int64_t{16384}, int64_t{32768}}) {
+                BcoMultiWaveAutoInfoGate g{};
+                g.batch_slots = slots;
+                g.co_reads = true;
+                g.basinkv_paged = false;
+                g.tier_bco_multi_wave = true;
+                g.bco_multi_wave_on = resolve_bco_multi_wave_env(nullptr, /*tier_default=*/true);
+                g.max_read = mr;
+                CHECK(bco_multi_wave_auto_info_max_rows(g) == 131072);
+            }
+        }
         {
             auto g = kInfoWin8g;
             g.batch_slots = 4;
             CHECK(bco_multi_wave_auto_info_max_rows(g) == 163840);
-            g.max_read = 32768;
-            CHECK(bco_multi_wave_auto_info_max_rows(g) == 131072);
-            g.max_read = 16384;
-            CHECK(bco_multi_wave_auto_info_max_rows(g) == 131072);
-            g.max_read = 8192;
-            CHECK(bco_multi_wave_auto_info_max_rows(g) == 131072);
         }
-        // Rollback under STRATA_CUDA_AUTOTUNE=0 (tier_bco_multi_wave == false, even with explicit env=1).
-        {
+        // Rollback under STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0
+        // (tier_bco_multi_wave == false, even with explicit STRATA_POLY_BCO_MULTI_WAVE=1).
+        for (int64_t mr : {int64_t{8192}, int64_t{16384}, int64_t{32768}, int64_t{40960}}) {
             auto g = kInfoWin8g;
+            g.max_read = mr;
             g.tier_bco_multi_wave = false;
             g.bco_multi_wave_on = resolve_bco_multi_wave_env("1", /*tier_default=*/false);
             CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
         }
         // Rollback under STRATA_POLY_BCO_MULTI_WAVE=0 (tier_bco_multi_wave == true, env overrides OFF).
-        {
+        for (int64_t mr : {int64_t{8192}, int64_t{16384}, int64_t{32768}, int64_t{40960}}) {
             auto g = kInfoWin8g;
+            g.max_read = mr;
             g.bco_multi_wave_on = resolve_bco_multi_wave_env("0", /*tier_default=*/true);
             CHECK(bco_multi_wave_auto_info_max_rows(g) == 0);
         }

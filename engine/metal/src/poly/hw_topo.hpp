@@ -404,6 +404,7 @@ struct MetalTierDefaults {
     bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple10-m5-16g)
     bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
+    bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple10-m5-16g, non-Muse)
     bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple10-m5-16g)
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple10-m5-16g)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
@@ -558,6 +559,38 @@ bool metal_disk_kv_direct_mount_policy(int env_override, bool autotune_enabled,
 /// Resolve Metal STRATA_POLY_BCO_WARM_RESUME for a raw env value: explicit env > metal_tier_defaults_now().bco_warm_resume.
 inline bool metal_bco_warm_resume_enabled_for_env(const char* raw) noexcept {
     return resolve_metal_bool_override(parse_optional_bool_str(raw), metal_tier_defaults_now().bco_warm_resume);
+}
+
+/// Pure tri-state resolver for STRATA_POLY_BCO_COLD_PREFIX_SPLIT:
+/// Trims ASCII whitespace (matching parse_bco_cold_prefix_split_env); explicit ASCII case-insensitive
+/// "1"/"true"/"yes"/"on" -> true, "0"/"false"/"no"/"off" -> false; unset, empty/whitespace-only,
+/// or unrecognized tokens fall back to `defaults.bco_cold_prefix_split`.
+inline bool metal_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
+                                                        const MetalTierDefaults& defaults) noexcept {
+    if (!env_raw) return defaults.bco_cold_prefix_split;
+    auto is_ws = [](unsigned char ch) noexcept {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+    };
+    const char* p = env_raw;
+    while (*p && is_ws(static_cast<unsigned char>(*p))) ++p;
+    const char* end = p;
+    while (*end) ++end;
+    while (end > p && is_ws(static_cast<unsigned char>(end[-1]))) --end;
+    const size_t n = static_cast<size_t>(end - p);
+    if (n == 0 || n > 5) return defaults.bco_cold_prefix_split;
+    auto eq = [&](const char* lit) noexcept {
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char a = static_cast<unsigned char>(p[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (b == 0) return false;
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return lit[n] == 0;
+    };
+    if (eq("1") || eq("true") || eq("yes") || eq("on")) return true;
+    if (eq("0") || eq("false") || eq("no") || eq("off")) return false;
+    return defaults.bco_cold_prefix_split;
 }
 
 /// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple10-base-64g+",
