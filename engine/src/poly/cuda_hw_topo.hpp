@@ -1226,9 +1226,17 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.partial_writing_chunk = (ctx.batch >= 2 && ctx.kv_block_cache) ? 4096 : 0;
         d.batch_partial_gdn_ro = true;
         d.mtp_draft_tier0_rows = 40960;
+        // Native Ada sm_89 NVFP4 W4A16 Tensor Core prefill defaults activate strictly when
+        // !ctx.is_muse_glimmer && !ctx.dump (Muse-Glimmer stays opt-in-only; --dump stays reference).
+        if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.nvfp4_gpu_group = true;
+            d.nvfp4_down_scatter = true;
+            d.nvfp4_swiglu_fuse = true;
+        }
         // Kept strictly OFF/legacy on sm89-16g-wddm-32g based on hardware measurements:
         // win_mirror_default=-1 and bulk_pin_mirror=false (cache-less Direct I/O mirror covers all cold experts
         // without triggering Windows 32 GiB host-RAM trim; bulk_pin_mirror regressed cold decode and triggered trim),
+        // cuda_window_full_graph and cuda_shexp_side_overlap (resident-only on sm89-24g-linux),
         // cuda_agg_async_stage/overlap/return, stage_lend_decode, demote_reclaim, wide_fast_n32, idx_pool_fp16/tc,
         // draft_cache_boost, q8_prefill_grp, qsa_pair_q8/nvfp4, q8_tma_bk64, bell_prearm, vram_reserve_cap_mib.
         return d;
