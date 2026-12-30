@@ -3155,6 +3155,36 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s,int 
                  {q.p,6,true,q.p[0],modes,sizes,true},0,poly::metal_fast_math_enabled());
         return true;
     }
+    const bool iq4q2_k1_fast = !k1_force && !k1.disabled &&
+                               (!grouped || (count == a.x_every)) &&
+                               metal_m5_decode_enabled() &&
+                               (t==10 || t==23) && ni>0 && (ni%256)==0 && no>0 && gpu::metal::optimize();
+    if(iq4q2_k1_fast) {
+        static const auto source=quant_source();
+        const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                           gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
+        const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),0,0};
+        const char* kname = (t==23) ? "poly_mul_iq4_xs_k1_fast" : "poly_mul_q2_K_k1_fast";
+        dispatch("poly_quantized",source,kname,q,s,
+                 {uint32_t((uint32_t(no)+7u)/8u),uint32_t(count),1},128u,
+                 {q.p,6,true,q.p[0],modes,sizes,true},0,poly::metal_fast_math_enabled());
+        return true;
+    }
+    const bool iq4q2_k1g_mma = !k1_force && !k1.disabled && grouped && metal_m5_decode_enabled() &&
+                               (t==10 || t==23) && ni>0 && (ni%256)==0 && no>0 && gpu::metal::optimize();
+    if(iq4q2_k1g_mma) {
+        static const auto source=quant_source();
+        q.p[4]=a.group_buf;
+        const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                           gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
+        const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),
+                               kernels::kMmvqIdsGroupBytes,0};
+        const char* kname = (t==23) ? "poly_mul_iq4_xs_k1g_mma" : "poly_mul_q2_K_k1g_mma";
+        dispatch("poly_quantized",source,kname,q,s,
+                 {uint32_t((uint32_t(no)+63u)/64u),uint32_t(count),1},128u,
+                 {q.p,6,true,q.p[0],modes,sizes,true},0,poly::metal_fast_math_enabled());
+        return true;
+    }
     const bool k56_k1g_mma = !k1_force && grouped &&
                              (metal_m5_decode_enabled() || (metal_m3_ops_opt_enabled() && q568_mode > 0)) &&
                              (t==13 || t==14) && (ni%256)==0 && (no%8)==0 &&
@@ -3599,6 +3629,8 @@ Mmq::Mmq() {
                            "poly_mul_q4_K_k1g_gu_swiglu_q8_mma","poly_mul_q5_K_k1g_gu_swiglu_q8_mma",
                            "poly_mul_q8_0_k1g_gu_swiglu_q8_mma","poly_mul_q6_K_k1g_gu_swiglu_q8_mma",
                            "poly_mul_q5_K_k1g_mma","poly_mul_q6_K_k1g_mma",
+                           "poly_mul_iq4_xs_k1_fast","poly_mul_q2_K_k1_fast",
+                           "poly_mul_iq4_xs_k1g_mma","poly_mul_q2_K_k1g_mma",
                            "poly_mul_iq2_xs_k1c_gu_swiglu_q8","poly_mul_iq2_s_k1c_gu_swiglu_q8",
                            "poly_mulr2_q8_0_mma256_32","poly_mulr2_q4_K_mma256_32",
                            "poly_mulr2_q5_K_mma256_32","poly_mulr2_q6_K_mma256_32",
