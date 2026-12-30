@@ -483,7 +483,7 @@ void test_tier_gating_and_guards(g::Stream st) {
     check_cond(!p::metal_gdn_decode_a10_try(
         d_proj.as(), d_conv_w.as(), d_qkv.as(), d_alpha.as(), d_beta.as(),
         d_dt.as(), d_a.as(), seqs, d_z.as(), d_onorm.as(),
-        nullptr, d_q8.ptr, kDim, vh, kh, 1, 1e-6f, false, false, st), "reject null gated_io on P=8");
+        nullptr, nullptr, kDim, vh, kh, 1, 1e-6f, false, false, st), "reject null gated_io and q8_out");
     check_cond(!p::metal_gdn_decode_a10_try(
         d_proj.as(), d_conv_w.as(), d_qkv.as() + 1, d_alpha.as(), d_beta.as(),
         d_dt.as(), d_a.as(), seqs, d_z.as(), d_onorm.as(),
@@ -599,6 +599,201 @@ void test_graph_capture_replay(std::mt19937& rng, g::Stream st) {
     std::printf("PASS [graph_capture_replay_2x_p8]\n");
 }
 
+// Verify per-stream head_done isolation under concurrent/interleaved dual-stream P=8 execution.
+void test_dual_stream_p8_isolation(std::mt19937& rng) {
+    const int vh = 32, kh = 16, conv_dim = (2 * kh + vh) * kDim, d_inner = vh * kDim;
+    const size_t past_n = size_t(conv_dim) * 3u;
+    const size_t state_n = size_t(vh) * kDim * kDim;
+    const float eps = 1e-6f;
+    constexpr int kSteps = 4;
+
+    struct StreamJob {
+        g::Stream stream = nullptr;
+        std::vector<float> h_cw, h_dt, h_a, h_onorm, h_p, h_s;
+        std::vector<std::vector<float>> h_proj, h_al, h_be, h_z;
+        std::unique_ptr<Buffer> d_cw, d_dt, d_a, d_onorm, d_p, d_s;
+        std::vector<std::unique_ptr<Buffer>> d_proj, d_qkv, d_al, d_be, d_z, d_g;
+        std::vector<std::vector<float>> ref_g;
+        std::vector<float> ref_p, ref_s;
+    };
+
+    StreamJob jobs[2];
+    for (int ji = 0; ji < 2; ++ji) {
+        auto& J = jobs[ji];
+        ck(g::stream_create(&J.stream));
+        J.h_cw = rand_vec(size_t(conv_dim) * 4u, rng, -0.5f, 0.5f);
+        J.h_dt = rand_vec(vh, rng, -0.4f, 0.4f);
+        J.h_a = rand_vec(vh, rng, -0.7f, -0.05f);
+        J.h_onorm = rand_vec(kDim, rng, 0.6f, 1.4f);
+        J.h_p = rand_vec(past_n, rng, -0.5f, 0.5f);
+        J.h_s = rand_vec(state_n, rng, -0.2f, 0.2f);
+        J.d_cw = std::make_unique<Buffer>(J.h_cw);
+        J.d_dt = std::make_unique<Buffer>(J.h_dt);
+        J.d_a = std::make_unique<Buffer>(J.h_a);
+        J.d_onorm = std::make_unique<Buffer>(J.h_onorm);
+        J.d_p = std::make_unique<Buffer>(J.h_p);
+        J.d_s = std::make_unique<Buffer>(J.h_s);
+
+        std::vector<std::vector<float>> cur_p = {J.h_p}, cur_s = {J.h_s}, sp(1), ss(1);
+        for (int step = 0; step < kSteps; ++step) {
+            J.h_proj.push_back(rand_vec(conv_dim, rng, -0.6f, 0.6f));
+            J.h_al.push_back(rand_vec(vh, rng, -1.0f, 1.0f));
+            J.h_be.push_back(rand_vec(vh, rng, -1.0f, 1.0f));
+            J.h_z.push_back(rand_vec(d_inner, rng, -1.5f, 1.5f));
+            J.d_proj.push_back(std::make_unique<Buffer>(J.h_proj.back()));
+            J.d_qkv.push_back(std::make_unique<Buffer>(size_t(conv_dim) * 4u));
+            J.d_al.push_back(std::make_unique<Buffer>(J.h_al.back()));
+            J.d_be.push_back(std::make_unique<Buffer>(J.h_be.back()));
+            J.d_z.push_back(std::make_unique<Buffer>(J.h_z.back()));
+            J.d_g.push_back(std::make_unique<Buffer>(size_t(d_inner) * 4u));
+
+            std::vector<float> rq, ra, rb, rg;
+            cpu_gdn_decode_ref(J.h_proj.back(), J.h_cw, J.h_al.back(), J.h_be.back(), J.h_dt, J.h_a,
+                               J.h_z.back(), J.h_onorm, {0}, {1}, {0u}, 0, vh, kh, 1, eps, false, false,
+                               cur_p, sp, cur_s, ss, rq, ra, rb, rg);
+            J.ref_g.push_back(std::move(rg));
+        }
+        J.ref_p = std::move(cur_p[0]);
+        J.ref_s = std::move(cur_s[0]);
+    }
+
+    // Interleave multi-step P=8 dispatches across both streams BEFORE syncing either stream.
+    for (int step = 0; step < kSteps; ++step) {
+        for (int ji = 0; ji < 2; ++ji) {
+            auto& J = jobs[ji];
+            p::GdnDecodeA10Seqs seq{};
+            seq.n_seqs = 1;
+            seq.past[0] = J.d_p->as();
+            seq.state[0] = J.d_s->as();
+            seq.first[0] = 0;
+            seq.rows[0] = 1;
+            const bool ok = p::metal_gdn_decode_a10_try(
+                J.d_proj[step]->as(), J.d_cw->as(), J.d_qkv[step]->as(),
+                J.d_al[step]->as(), J.d_be[step]->as(), J.d_dt->as(), J.d_a->as(), seq,
+                J.d_z[step]->as(), J.d_onorm->as(), J.d_g[step]->as(), nullptr,
+                kDim, vh, kh, 1, eps, false, false, J.stream);
+            check_cond(ok, "dual_stream_p8_isolation launch");
+        }
+    }
+    ck(g::stream_synchronize(jobs[0].stream));
+    ck(g::stream_synchronize(jobs[1].stream));
+
+    for (int ji = 0; ji < 2; ++ji) {
+        auto& J = jobs[ji];
+        for (int step = 0; step < kSteps; ++step) {
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "dual_stream_s%d_step%d_gated", ji, step);
+            check_max_abs(J.d_g[step]->read<float>(d_inner), J.ref_g[step], 1e-4, lbl);
+        }
+        char lp[64], ls[64];
+        std::snprintf(lp, sizeof(lp), "dual_stream_s%d_past", ji);
+        std::snprintf(ls, sizeof(ls), "dual_stream_s%d_state", ji);
+        check_max_abs(J.d_p->read<float>(past_n), J.ref_p, 1e-4, lp);
+        check_max_abs(J.d_s->read<float>(state_n), J.ref_s, 1e-4, ls);
+        p::metal_gdn_decode_a10_release_stream(J.stream);
+        ck(g::stream_destroy(J.stream));
+    }
+    std::printf("PASS [dual_stream_p8_isolation]\n");
+}
+
+// Verify unwarmed Metal graph capture seamlessly degrades P=8 -> P=1 (returns true, exact parity).
+void test_unwarmed_capture_p1_fallback(std::mt19937& rng) {
+    const int vh = 32, kh = 16, conv_dim = (2 * kh + vh) * kDim, d_inner = vh * kDim;
+    const size_t past_n = size_t(conv_dim) * 3u;
+    const size_t state_n = size_t(vh) * kDim * kDim;
+    const float eps = 1e-6f;
+
+    g::Stream s_unwarmed = nullptr;
+    ck(g::stream_create(&s_unwarmed));  // Intentionally NOT warmed via metal_gdn_decode_a10_warm.
+
+    const auto h_cw    = rand_vec(size_t(conv_dim) * 4u, rng, -0.5f, 0.5f);
+    const auto h_dt    = rand_vec(vh, rng, -0.4f, 0.4f);
+    const auto h_a     = rand_vec(vh, rng, -0.7f, -0.05f);
+    const auto h_onorm = rand_vec(kDim, rng, 0.6f, 1.4f);
+
+    // Layer 0: C=1, rows=1, f32 output (would choose P=8, degrades to P=1 during unwarmed capture).
+    const auto h_proj0 = rand_vec(conv_dim, rng, -0.6f, 0.6f);
+    const auto h_al0   = rand_vec(vh, rng, -1.0f, 1.0f);
+    const auto h_be0   = rand_vec(vh, rng, -1.0f, 1.0f);
+    const auto h_z0    = rand_vec(d_inner, rng, -1.5f, 1.5f);
+    const auto h_p0    = rand_vec(past_n, rng, -0.5f, 0.5f);
+    const auto h_s0    = rand_vec(state_n, rng, -0.2f, 0.2f);
+
+    // Layer 1: C=1, rows=2, Q8_1 output with gated_io == nullptr (P=1 path).
+    const auto h_proj1 = rand_vec(size_t(2) * conv_dim, rng, -0.6f, 0.6f);
+    const auto h_al1   = rand_vec(size_t(2) * vh, rng, -1.0f, 1.0f);
+    const auto h_be1   = rand_vec(size_t(2) * vh, rng, -1.0f, 1.0f);
+    const auto h_z1    = rand_vec(size_t(2) * d_inner, rng, -1.5f, 1.5f);
+    const auto h_p1    = rand_vec(past_n, rng, -0.5f, 0.5f);
+    const auto h_s1    = rand_vec(state_n, rng, -0.2f, 0.2f);
+
+    Buffer d_cw(h_cw), d_dt(h_dt), d_a(h_a), d_onorm(h_onorm);
+    Buffer d_proj0(h_proj0), d_qkv0(size_t(conv_dim) * 4u), d_al0(h_al0), d_be0(h_be0), d_z0(h_z0);
+    Buffer d_p0(h_p0), d_s0(h_s0), d_g0(size_t(d_inner) * 4u);
+    const size_t q8_b1 = k::native_q8_1_bytes(d_inner, 2);
+    Buffer d_proj1(h_proj1), d_qkv1(size_t(2) * conv_dim * 4u), d_al1(h_al1), d_be1(h_be1), d_z1(h_z1);
+    Buffer d_p1(h_p1), d_s1(h_s1), d_q8_1(q8_b1);
+
+    p::GdnDecodeA10Seqs seq0{}, seq1{};
+    seq0.n_seqs = 1; seq0.past[0] = d_p0.as(); seq0.state[0] = d_s0.as(); seq0.first[0] = 0; seq0.rows[0] = 1;
+    seq1.n_seqs = 1; seq1.past[0] = d_p1.as(); seq1.state[0] = d_s1.as(); seq1.first[0] = 0; seq1.rows[0] = 2;
+
+    g::Graph graph = nullptr;
+    g::GraphExec exec = nullptr;
+    ck(g::begin_capture(s_unwarmed));
+    const bool ok0 = p::metal_gdn_decode_a10_try(
+        d_proj0.as(), d_cw.as(), d_qkv0.as(), d_al0.as(), d_be0.as(), d_dt.as(), d_a.as(), seq0,
+        d_z0.as(), d_onorm.as(), d_g0.as(), nullptr, kDim, vh, kh, 1, eps, false, false, s_unwarmed);
+    const bool ok1 = p::metal_gdn_decode_a10_try(
+        d_proj1.as(), d_cw.as(), d_qkv1.as(), d_al1.as(), d_be1.as(), d_dt.as(), d_a.as(), seq1,
+        d_z1.as(), d_onorm.as(), nullptr, d_q8_1.ptr, kDim, vh, kh, 2, eps, false, false, s_unwarmed);
+    ck(g::end_capture(s_unwarmed, &graph));
+    check_cond(ok0 && ok1, "unwarmed capture P=8 -> P=1 fallback returned true");
+    ck(g::graph_instantiate(&exec, graph));
+
+    std::vector<std::vector<float>> ref_p0 = {h_p0}, ref_s0 = {h_s0}, ref_p1 = {h_p1}, ref_s1 = {h_s1};
+    std::vector<std::vector<float>> sp(1), ss(1);
+    std::vector<float> rq0, ra0, rb0, rg0, rq1, ra1, rb1, rg1;
+    cpu_gdn_decode_ref(h_proj0, h_cw, h_al0, h_be0, h_dt, h_a, h_z0, h_onorm, {0}, {1}, {0u}, 0,
+                       vh, kh, 1, eps, false, false, ref_p0, sp, ref_s0, ss, rq0, ra0, rb0, rg0);
+    cpu_gdn_decode_ref(h_proj1, h_cw, h_al1, h_be1, h_dt, h_a, h_z1, h_onorm, {0}, {2}, {0u}, 0,
+                       vh, kh, 2, eps, false, false, ref_p1, sp, ref_s1, ss, rq1, ra1, rb1, rg1);
+
+    d_al0.put(h_al0.data(), h_al0.size() * 4u);
+    d_be0.put(h_be0.data(), h_be0.size() * 4u);
+    d_p0.put(h_p0.data(), h_p0.size() * 4u);
+    d_s0.put(h_s0.data(), h_s0.size() * 4u);
+    d_al1.put(h_al1.data(), h_al1.size() * 4u);
+    d_be1.put(h_be1.data(), h_be1.size() * 4u);
+    d_p1.put(h_p1.data(), h_p1.size() * 4u);
+    d_s1.put(h_s1.data(), h_s1.size() * 4u);
+
+    ck(g::graph_launch(exec, s_unwarmed));
+    ck(g::stream_synchronize(s_unwarmed));
+
+    check_max_abs(d_g0.read<float>(d_inner), rg0, 1e-4, "unwarmed_cap_l0_gated");
+    check_max_abs(d_p0.read<float>(past_n), ref_p0[0], 1e-4, "unwarmed_cap_l0_past");
+    check_max_abs(d_s0.read<float>(state_n), ref_s0[0], 1e-4, "unwarmed_cap_l0_state");
+    check_max_abs(d_p1.read<float>(past_n), ref_p1[0], 1e-4, "unwarmed_cap_l1_past");
+    check_max_abs(d_s1.read<float>(state_n), ref_s1[0], 1e-4, "unwarmed_cap_l1_state");
+
+    const auto got_q8 = d_q8_1.read<uint8_t>(q8_b1);
+    Buffer d_rg1(rg1), d_q8_ref(q8_b1);
+    k::native_quantize_q8_1(d_rg1.as(), d_q8_ref.ptr, d_inner, 2, s_unwarmed);
+    ck(g::stream_synchronize(s_unwarmed));
+    std::vector<float> got_vals, got_sums, ref_vals, ref_sums;
+    dequant_q8_1(got_q8, d_inner, 2, got_vals, got_sums);
+    dequant_q8_1(d_q8_ref.read<uint8_t>(q8_b1), d_inner, 2, ref_vals, ref_sums);
+    check_max_abs(got_vals, ref_vals, 2e-3, "unwarmed_cap_l1_q8_vals");
+    check_max_abs(got_sums, ref_sums, 2e-3, "unwarmed_cap_l1_q8_sums");
+
+    ck(g::graph_exec_destroy(exec));
+    ck(g::graph_destroy(graph));
+    p::metal_gdn_decode_a10_release_stream(s_unwarmed);
+    ck(g::stream_destroy(s_unwarmed));
+    std::printf("PASS [unwarmed_capture_p1_fallback]\n");
+}
+
 }  // namespace
 
 int main() {
@@ -625,9 +820,10 @@ int main() {
     md::set_metal_autotune_override_for_test(1);
 
     const std::vector<CaseSpec> cases = {
-        // C=1 (P=8: 1*32 = 32 < 128)
+        // C=1 (P=8: 1*32 = 32 < 128; plus null gated_io -> P=1 fallback)
         {"c1_r1_f32_mod_silu",       32, 16, {1},       {0u},      false, false, false, false},
         {"c1_r1_q8_mod_silu",        32, 16, {1},       {0u},      false, false, true,  false},
+        {"c1_r1_q8_null_gated_p1",   32, 16, {1},       {0u},      false, false, true,  true},
         {"c1_r2_snap1_f32",          32, 16, {2},       {0x1u},    false, false, false, false},
         {"c1_r2_snap1_q8",           32, 16, {2},       {0x1u},    false, false, true,  false},
         {"c1_r4_snap5_f32",          32, 16, {4},       {0x5u},    false, false, false, false},
@@ -658,12 +854,15 @@ int main() {
     }
 
     test_graph_capture_replay(rng, st);
+    test_dual_stream_p8_isolation(rng);
+    test_unwarmed_capture_p1_fallback(rng);
 
     // Spot-check apple10-ultra-96g+ tier also executes both P=8 and P=1 cleanly.
     md::set_hw_topo_override_for_test(&a10_ultra_256g);
     run_parity_case({"ultra_c1_r2_q8", 32, 16, {2}, {1u}, false, false, true, false}, rng, st);
     run_parity_case({"ultra_c4_p1_f32", 32, 16, {1, 2, 1, 2}, {0u, 1u, 0u, 1u}, false, false, false, false}, rng, st);
 
+    p::metal_gdn_decode_a10_release_stream(st);
     ck(g::stream_destroy(st));
 
     if (g_fail > 0) {

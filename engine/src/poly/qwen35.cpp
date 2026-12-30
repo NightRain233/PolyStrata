@@ -85,6 +85,9 @@ void Qwen35::begin_pass() {
 }
 
 Qwen35::~Qwen35() {
+#if defined(STRATA_GPU_METAL)
+    if (st_ != nullptr) metal_gdn_decode_a10_release_stream(st_);
+#endif
     for (auto& p : basinkvs_) if (p) p->destroy();
     basinkvs_.clear();
     basin_store_.reset();
@@ -913,7 +916,8 @@ void Qwen35::gdn(Block& B, int n) {
     {
         SameX same(*this);
 #if defined(STRATA_GPU_METAL)
-        if (metal_detail::metal_apple10_64g_fast_enabled() && n >= 1 && n <= 3 && xq_ != nullptr &&
+        if (opt_.metal_optimize && metal_detail::metal_apple10_64g_fast_enabled() && n >= 1 && n <= 3 &&
+            xq_ != nullptr &&
             B.wqkv.type != B.wz.type && B.wz.p && B.alpha.p && B.beta.p &&
             B.wz.type == B.alpha.type && B.wz.type == B.beta.type &&
             B.wz.type != kTypeF32 && B.wz.type != kTypeBF16 &&
@@ -939,7 +943,7 @@ void Qwen35::gdn(Block& B, int n) {
         }
     }
 #if defined(STRATA_GPU_METAL)
-    {
+    if (opt_.metal_optimize && metal_detail::metal_apple10_64g_fast_enabled()) {
         // Only emit Q8_1 directly when Engine::lin(B.wo, ...) will consume q8_ via native_mmvq
         // (n < kStageRows and not routed to Apple10 FP16 dense_a10 / simt_k8 / 1pass_q8k8).
         const bool wo_takes_fp16 =
@@ -1631,7 +1635,9 @@ void Qwen35::on_before_capture() {
     pending_ffn_add_ = false;
     for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
 #if defined(STRATA_GPU_METAL)
-    if (n_gdn_ > 0 && s_dim_ == 128) metal_gdn_decode_a10_warm(st_);
+    if (opt_.metal_optimize && n_gdn_ > 0 && s_dim_ == 128 && metal_detail::metal_apple10_64g_fast_enabled()) {
+        metal_gdn_decode_a10_warm(st_);
+    }
 #endif
 }
 
@@ -2370,7 +2376,8 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
             lin(L.sh_down, h_, fo_, n);
         }
     }
-    if (metal_detail::metal_apple10_64g_fast_enabled() && blocks_[(size_t) il].sh_gate_inp.p != nullptr &&
+    if (opt_.metal_optimize && metal_detail::metal_apple10_64g_fast_enabled() &&
+        blocks_[(size_t) il].sh_gate_inp.p != nullptr &&
         blocks_[(size_t) il].sh_gate_inp.type == kTypeF32 &&
         blocks_[(size_t) il].sh_gate_inp.scale == 1.0f &&
         (n_embd_ & 3) == 0 && !opt_.dump) {

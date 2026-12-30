@@ -2,6 +2,7 @@
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 #include "attention_g3.hpp"
+#include "attn_q8_mpp.hpp"
 #include "hw_topo.hpp"
 #include "quantized.hpp"
 #include <Foundation/Foundation.hpp>
@@ -448,6 +449,27 @@ int main(int argc,char** argv){
                 for(int rows:{128,129})for(bool quant:{false,true})for(bool whole:{false,true}){
                     test_ml(128,12,2,rows,rows+67,quant,whole);
                 }
+            }
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+        // D=256 Q8_0 (quant=true, ring=0, rows>=128) Apple10-64G+ dequant-once flash prefill parity
+        // (poly_dequant_q8_kv_256_f16 -> poly_flash_256_tgq_32x64_sg4) vs Apple9 fallback, with ml_out & release.
+        {
+            const p::metal_detail::MetalHwTopo base_topo=p::metal_detail::hw_topo();
+            p::metal_detail::MetalHwTopo sim_a9=base_topo;
+            sim_a9.is_apple10=false; sim_a9.is_apple11=false; sim_a9.gpu_gen=16; sim_a9.gpu_cores=10;
+            sim_a9.host_ram_bytes=uint64_t(16)<<30;
+            p::metal_detail::MetalHwTopo sim_a10=base_topo;
+            sim_a10.is_apple10=true; sim_a10.is_apple11=false; sim_a10.gpu_gen=17; sim_a10.gpu_cores=20;
+            sim_a10.host_ram_bytes=uint64_t(64)<<30;
+            for(const auto* sim:{&sim_a9,&sim_a10}){
+                p::metal_detail::set_hw_topo_override_for_test(sim);
+                for(int pos:{0,64})for(int rows:{128,135})for(bool whole:{false,true})for(int win:{0,64}){
+                    attention(256,true,win,0,whole,16,2,rows,pos+rows,false,0,true);
+                }
+                test_ml(256,16,2,129,193,true,false);
+                test_ml(256,16,2,129,193,true,true);
+                p::metal_flash_kv16_release_stream(s);
             }
             p::metal_detail::set_hw_topo_override_for_test(nullptr);
         }

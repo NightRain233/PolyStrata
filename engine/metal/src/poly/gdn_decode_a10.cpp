@@ -7,12 +7,12 @@
 #include "strata/gpu/runtime.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace strata::poly {
 namespace {
@@ -120,39 +120,60 @@ const GdnDecA10Pipelines& gdn_dec_a10_pipelines() noexcept {
     return pipes;
 }
 
-// Process-lifetime lazy zero-initialized head_done scratch (0 B when unused; never allocates inside capture).
+// Per-stream lazy zero-initialized head_done scratch (16 KiB/stream; 0 B when unused; never allocates inside capture).
 struct GdnDecA10Scratch {
     std::mutex mu;
-    std::atomic<void*> head_done{nullptr};
-    bool failed = false;
+    std::unordered_map<void*, uint32_t*> slots;
 
     ~GdnDecA10Scratch() {
-        if (void* hd = head_done.load(std::memory_order_relaxed)) {
-            gpu::device_synchronize();
-            gpu::free_device(hd);
+        bool any = false;
+        for (const auto& kv : slots) {
+            if (kv.second) any = true;
         }
+        if (any) {
+            gpu::device_synchronize();
+            for (const auto& kv : slots) {
+                if (kv.second) gpu::free_device(kv.second);
+            }
+        }
+        slots.clear();
     }
 
     uint32_t* ensure_head_done(void* stream) noexcept {
-        if (void* p = head_done.load(std::memory_order_acquire)) return static_cast<uint32_t*>(p);
-        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return nullptr;
         std::lock_guard<std::mutex> lk(mu);
-        if (void* p = head_done.load(std::memory_order_relaxed)) return static_cast<uint32_t*>(p);
-        if (failed || gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return nullptr;
+        auto it = slots.find(stream);
+        if (it != slots.end() && it->second != nullptr) return it->second;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return nullptr;
         void* p = nullptr;
         if (gpu::malloc_device_raw(&p, kHeadDoneBytes) != gpu::kSuccess || !p) {
             (void) gpu::get_last_error();
-            failed = true;
             return nullptr;
         }
         if (gpu::memset_device(p, 0, kHeadDoneBytes) != gpu::kSuccess) {
             (void) gpu::get_last_error();
             gpu::free_device(p);
-            failed = true;
             return nullptr;
         }
-        head_done.store(p, std::memory_order_release);
-        return static_cast<uint32_t*>(p);
+        auto* hd = static_cast<uint32_t*>(p);
+        try {
+            slots[stream] = hd;
+        } catch (...) {
+            gpu::free_device(p);
+            return nullptr;
+        }
+        return hd;
+    }
+
+    void release_stream(void* stream) noexcept {
+        if (stream == nullptr || gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = slots.find(stream);
+        if (it == slots.end()) return;
+        if (it->second) {
+            gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
+            gpu::free_device(it->second);
+        }
+        slots.erase(it);
     }
 };
 
@@ -170,6 +191,10 @@ void metal_gdn_decode_a10_warm(void* stream) noexcept {
     (void) gdn_dec_a10_scratch().ensure_head_done(stream);
 }
 
+void metal_gdn_decode_a10_release_stream(void* stream) noexcept {
+    gdn_dec_a10_scratch().release_stream(stream);
+}
+
 bool metal_gdn_decode_a10_try(
     const float* proj, const float* conv_w, float* qkv,
     float* alpha, float* beta, const float* dt, const float* a_vec,
@@ -184,8 +209,8 @@ bool metal_gdn_decode_a10_try(
     if (!proj || !conv_w || !qkv || !alpha || !beta || !dt || !a_vec || !z || !o_norm) return false;
 
     const bool quant_q8 = (q8_out != nullptr);
-    const bool use_p8 = (seqs.n_seqs * v_heads < 128);
-    if (!gated_io && (use_p8 || !quant_q8)) return false;
+    if (!gated_io && !quant_q8) return false;
+    bool use_p8 = (seqs.n_seqs * v_heads < 128) && (gated_io != nullptr);
 
     if ((reinterpret_cast<uintptr_t>(qkv) & 15ULL) != 0ULL) return false;
     if (quant_q8 && (reinterpret_cast<uintptr_t>(q8_out) & 15ULL) != 0ULL) return false;
@@ -239,8 +264,12 @@ bool metal_gdn_decode_a10_try(
     uint32_t* head_done = nullptr;
     if (use_p8) {
         head_done = gdn_dec_a10_scratch().ensure_head_done(stream);
-        if (!head_done) return false;
-        a.head_done = head_done;
+        if (head_done) {
+            a.head_done = head_done;
+        } else {
+            // Seamless degradation to zero-atomic P=1 (e.g., unwarmed capture or transient OOM).
+            use_p8 = false;
+        }
     }
 
     const bool prof_on = __builtin_expect(strata::poly::metal_prof_any_active(), 0);

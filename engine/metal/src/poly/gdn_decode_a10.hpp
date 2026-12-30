@@ -18,9 +18,13 @@ struct GdnDecodeA10Seqs {
     uint64_t snap_stride = 0;
 };
 
-/// Pre-compile pipelines and pre-allocate the 16 KiB head_done buffer before Metal graph capture.
+/// Pre-compile pipelines and pre-allocate the per-stream 16 KiB head_done buffer before Metal graph capture.
 /// Instant no-op (0 B allocated, 0 compiles) when metal_apple10_64g_fast_enabled() is false.
 void metal_gdn_decode_a10_warm(void* stream) noexcept;
+
+/// Release the per-stream 16 KiB head_done scratch buffer (synchronizing only `stream`).
+/// Safe no-op when `stream == nullptr`, unallocated, or capturing.
+void metal_gdn_decode_a10_release_stream(void* stream) noexcept;
 
 /// 2-dispatch coalesced float4 fused Conv4+SiLU + Q/K L2-norm + alpha/beta gates + GDN state
 /// recurrence + RMSNorm*o_norm*gate(z) (optional direct Q8_1 emission for B.wo).
