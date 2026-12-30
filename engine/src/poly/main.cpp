@@ -616,12 +616,9 @@ public:
     bool has_short_waiter(int64_t short_threshold) {
         std::lock_guard<std::mutex> l(m_);
         check_signal_locked();
-        for (const Item& it : q_) {
-            if (strata::poly::queued_line_is_short_waiter(
-                    it.line.data(), it.line.size(), it.ids.size(), short_threshold)) {
+        for (const Item& it : q_)
+            if (strata::poly::queued_line_is_short_waiter(it.line.data(), it.line.size(), it.ids.size(), short_threshold))
                 return true;
-            }
-        }
         return false;
     }
     /// The next line when there is one.
@@ -8896,6 +8893,8 @@ int serve(Session& ss) {
         std::vector<int32_t> ids;
     };
     std::vector<CoReq> co_pending;
+    const std::vector<CoReq>* active_co_set = nullptr;
+    strata::poly::UlReqDrainUsage req_ul_drain{};
     size_t co_due = 0;   // the BGENs still to come of the slots the last BCOK named (kCoWaitMs)
     const auto count_pending_bcok = [&]() -> size_t {
         size_t n_pending = 0;
@@ -8968,7 +8967,8 @@ int serve(Session& ss) {
         auto any_short = [&](const std::vector<CoReq>& v) {
             return thr > 0 && std::any_of(v.begin(), v.end(), [&](const CoReq& c) { return (int64_t) c.ids.size() < thr; });
         };
-        return any_short(co_pending) || (extra_co && any_short(*extra_co)) || lines.has_short_waiter(thr);
+        return any_short(co_pending) || (active_co_set && any_short(*active_co_set)) ||
+               (extra_co && any_short(*extra_co)) || lines.has_short_waiter(thr);
     };
     // The BSTOPs waiting: one for an active slot stops it.  One for the slot being admitted stays queued, and is
     // applied once its admission ends (after BADM): it stops the request if it goes on in the slot.  The rest (a
@@ -9059,8 +9059,8 @@ int serve(Session& ss) {
             ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached, at);
         }
         const Clock::time_point t0 = Clock::now();
-        bool traced_between = false;
-        bool ul_drain_engaged = false;
+        const strata::poly::UlReqDrainUsage ul_entry = req_ul_drain;
+        bool traced_between = false, ul_drain_engaged = false;
         int burst_steps = 0;
         double last_step_ms = 0.0;
         const int64_t rem_unread = std::max<int64_t>(0, ids_n - at);
@@ -9075,21 +9075,19 @@ int serve(Session& ss) {
                                                           req_no_preempt_ms)) {
             const bool cached_now = (burst_steps == 0) ? cached : all_cached_now();
             const bool short_w = ss.prefill_slice.ul_drain_enabled() && has_short_waiter_for(ids_n);
-            const bool ul_now = ss.prefill_slice.ul_drain_active_between(
-                cached_now, rem_unread, piece_ms, short_w, req_is_bg);
+            const bool ul_now = ss.prefill_slice.ul_drain_extends_between(
+                piece_ms, cached_now, writing_chunk, ids_n, rem_unread, short_w, req_is_bg,
+                ul_entry.ms_used, ul_entry.steps_used);
             if (ul_now && (lines.stop.load() || g_sig_quit != 0)) break;
             if (!ss.prefill_slice.decode_burst_continue_between(
                     burst_steps, ms_since(t0), piece_ms, cached_now, writing_chunk, last_step_ms,
-                    rem_unread, short_w, req_is_bg)) {
+                    ids_n, rem_unread, short_w, req_is_bg, ul_entry.ms_used, ul_entry.steps_used)) {
                 break;
             }
             if (ul_now) ul_drain_engaged = true;
             if (burst_steps > 0) drain_bstop_active();
             if (ss.trace_events && !traced_between) {
-                if (at > pp_prev_at) {
-                    trace_prefill_chunk(at, ids_n);
-                    std::fflush(stdout);
-                }
+                if (at > pp_prev_at) { trace_prefill_chunk(at, ids_n); std::fflush(stdout); }
                 traced_between = true;
             }
             const Clock::time_point step_t0 = Clock::now();
@@ -9097,6 +9095,10 @@ int serve(Session& ss) {
             last_step_ms = ms_since(step_t0);
             ++burst_steps;
             ss.maybe_shrink_host_ram(false);
+            if (ul_now) {
+                req_ul_drain.ms_used = ul_entry.ms_used + ms_since(t0);
+                ++req_ul_drain.steps_used;
+            }
         }
         ss.maybe_shrink_host_ram(false);
         set_prefill_piece(done_total, at);
@@ -9107,12 +9109,8 @@ int serve(Session& ss) {
         } else if (trace_step && burst_steps > 0) {
             flush_dec_wins();
         }
-        if (ul_drain_engaged && burst_steps > 0) {
-            if (const int to_post = take_valid_byield(); to_post >= 0) {
-                gives_to = to_post;
-                return false;
-            }
-        }
+        if (ul_drain_engaged && burst_steps > 0)
+            if (const int to_post = take_valid_byield(); to_post >= 0) { gives_to = to_post; return false; }
         piece_start_at = at;
         piece_t0 = Clock::now();
         return true;
@@ -10074,28 +10072,28 @@ int serve(Session& ss) {
         if (admit >= 0 && !ahead && ss.kept.multi_gpu_enabled() && slots[(size_t) admit].seq >= 0) {
             end_slot((size_t) admit);
         }
-        if (!ahead && !req_prefill_only && admit >= 0 && ss.prefill_slice.ul_drain_enabled() &&
+        req_ul_drain.reset();
+        strata::poly::ScopedPtrBind<const std::vector<CoReq>> bind_active_co_set{active_co_set, &co_set};
+        if (const auto& ucfg = ss.prefill_slice.ul_drain_config();
+            !ahead && !req_prefill_only && admit >= 0 && ucfg.enabled &&
             writing() && all_cached_now() && !lines.stop.load() && g_sig_quit == 0 &&
-            n >= ss.prefill_slice.ul_drain_config().min_ul_unread_tokens) {
-            const int64_t pred_resume = probe_reach(ids, /*allow_exact=*/false, /*include_slots=*/!req_ephemeral);
-            const int64_t incoming_unread = std::max<int64_t>(0, n - pred_resume);
+            n >= ucfg.min_ul_prompt_tokens && n >= ucfg.min_ul_unread_tokens) {
+            const int64_t incoming_unread =
+                std::max<int64_t>(0, n - probe_reach(ids, /*allow_exact=*/false, /*include_slots=*/!req_ephemeral));
             if (ss.prefill_slice.should_drain_before_ul_prefill(
-                    writing(), all_cached_now(), incoming_unread, has_short_waiter_for(n, &co_set), req_is_bg)) {
+                    writing(), all_cached_now(), n, incoming_unread, has_short_waiter_for(n, &co_set), req_is_bg)) {
                 const Clock::time_point drain_t0 = Clock::now();
                 const auto dr = strata::poly::run_ul_decode_drain(
-                    ss.prefill_slice.ul_drain_config(), ss.prefill_slice.ul_drain_config().drain_budget_ms,
-                    [&]() { return ms_since(drain_t0); },
+                    ucfg, ucfg.drain_budget_ms, [&]() { return ms_since(drain_t0); },
                     [&]() {
                         return writing() && all_cached_now() && !lines.stop.load() && g_sig_quit == 0 &&
                                !has_short_waiter_for(n, &co_set);
                     },
-                    drain_bstop_active,
-                    [&]() { return step_and_stamp(/*prefill_seq=*/-1); },
+                    drain_bstop_active, [&]() { return step_and_stamp(/*prefill_seq=*/-1); },
                     [&]() { ss.maybe_shrink_host_ram(false); });
-                if (dr.step_failed) {
-                    pictures.release_views();
-                    return 1;
-                }
+                req_ul_drain.ms_used += dr.elapsed_ms;
+                req_ul_drain.steps_used += dr.steps;
+                if (dr.step_failed) { pictures.release_views(); return 1; }
                 if (trace_step && dr.steps > 0) flush_dec_wins();
             }
         }

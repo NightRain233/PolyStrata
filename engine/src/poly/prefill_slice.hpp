@@ -508,34 +508,55 @@ public:
     bool ul_drain_enabled() const noexcept { return cfg_.ul_drain.enabled; }
     const UlPrefillDrainConfig& ul_drain_config() const noexcept { return cfg_.ul_drain; }
 
-    bool should_drain_before_ul_prefill(bool writing, bool all_cached, int64_t incoming_unread_tokens,
-                                        bool has_short_waiter, bool is_bg) const noexcept {
+    bool should_drain_before_ul_prefill(bool writing, bool all_cached, int64_t incoming_prompt_tokens,
+                                        int64_t incoming_unread_tokens, bool has_short_waiter,
+                                        bool is_bg) const noexcept {
         return strata::poly::should_drain_before_ul_prefill(
-            cfg_.ul_drain, writing, all_cached, incoming_unread_tokens, has_short_waiter, is_bg);
+            cfg_.ul_drain, writing, all_cached, incoming_prompt_tokens, incoming_unread_tokens,
+            has_short_waiter, is_bg);
     }
 
-    bool ul_drain_active_between(bool all_cached, int64_t remaining_unread_tokens, double piece_ms,
-                                 bool has_short_waiter, bool is_bg) const noexcept {
+    bool ul_drain_active_between(bool all_cached, int64_t total_prompt_tokens, int64_t remaining_unread_tokens,
+                                 double piece_ms, bool has_short_waiter, bool is_bg,
+                                 double req_drain_ms_used = 0.0, int req_drain_steps_used = 0) const noexcept {
         return ul_prefill_drain_between_active(
-            cfg_.ul_drain, all_cached, remaining_unread_tokens, piece_ms, has_short_waiter, is_bg);
+            cfg_.ul_drain, all_cached, total_prompt_tokens, remaining_unread_tokens, piece_ms,
+            has_short_waiter, is_bg, req_drain_ms_used, req_drain_steps_used);
+    }
+
+    bool ul_drain_extends_between(double piece_ms, bool all_cached, int64_t writing_chunk,
+                                  int64_t total_prompt_tokens, int64_t remaining_unread_tokens,
+                                  bool has_short_waiter, bool is_bg,
+                                  double req_drain_ms_used = 0.0, int req_drain_steps_used = 0) const noexcept {
+        const double base = decode_budget_ms(piece_ms, all_cached, writing_chunk);
+        return ul_prefill_drain_between_extends(
+            cfg_.ul_drain, base, all_cached, total_prompt_tokens, remaining_unread_tokens, piece_ms,
+            has_short_waiter, is_bg, req_drain_ms_used, req_drain_steps_used);
     }
 
     double decode_budget_ms_between(double piece_ms, bool all_cached, int64_t writing_chunk,
-                                    int64_t remaining_unread_tokens, bool has_short_waiter,
-                                    bool is_bg) const noexcept {
+                                    int64_t total_prompt_tokens, int64_t remaining_unread_tokens,
+                                    bool has_short_waiter, bool is_bg,
+                                    double req_drain_ms_used = 0.0, int req_drain_steps_used = 0) const noexcept {
         const double base = decode_budget_ms(piece_ms, all_cached, writing_chunk);
         return effective_between_decode_budget_ms(
-            cfg_.ul_drain, base, all_cached, remaining_unread_tokens, piece_ms, has_short_waiter, is_bg);
+            cfg_.ul_drain, base, all_cached, total_prompt_tokens, remaining_unread_tokens, piece_ms,
+            has_short_waiter, is_bg, req_drain_ms_used, req_drain_steps_used);
     }
 
     bool decode_burst_continue_between(int steps_done, double elapsed_ms, double piece_ms, bool all_cached,
                                        int64_t writing_chunk, double last_step_ms,
-                                       int64_t remaining_unread_tokens, bool has_short_waiter,
-                                       bool is_bg) const noexcept {
-        if (ul_drain_active_between(all_cached, remaining_unread_tokens, piece_ms, has_short_waiter, is_bg)) {
-            const double budget = decode_budget_ms_between(
-                piece_ms, all_cached, writing_chunk, remaining_unread_tokens, has_short_waiter, is_bg);
-            return drain_continue(cfg_.ul_drain, steps_done, elapsed_ms, budget, last_step_ms);
+                                       int64_t total_prompt_tokens, int64_t remaining_unread_tokens,
+                                       bool has_short_waiter, bool is_bg,
+                                       double req_drain_ms_used = 0.0, int req_drain_steps_used = 0) const noexcept {
+        const double base = decode_budget_ms(piece_ms, all_cached, writing_chunk);
+        if (ul_prefill_drain_between_extends(
+                cfg_.ul_drain, base, all_cached, total_prompt_tokens, remaining_unread_tokens, piece_ms,
+                has_short_waiter, is_bg, req_drain_ms_used, req_drain_steps_used)) {
+            const double budget = effective_between_decode_budget_ms(
+                cfg_.ul_drain, base, all_cached, total_prompt_tokens, remaining_unread_tokens, piece_ms,
+                has_short_waiter, is_bg, req_drain_ms_used, req_drain_steps_used);
+            return drain_continue(cfg_.ul_drain, steps_done, elapsed_ms, budget, last_step_ms, req_drain_steps_used);
         }
         return decode_burst_continue(steps_done, elapsed_ms, piece_ms, all_cached, writing_chunk, last_step_ms);
     }

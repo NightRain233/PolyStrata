@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -14,17 +16,22 @@ using strata::poly::PrefillPieceDecision;
 using strata::poly::PrefillPieceInput;
 using strata::poly::PrefillSliceConfig;
 using strata::poly::PrefillSliceController;
+using strata::poly::ScopedPtrBind;
 using strata::poly::UlDrainRunResult;
 using strata::poly::UlPrefillDrainConfig;
+using strata::poly::UlReqDrainUsage;
 using strata::poly::compute_prefill_piece;
 using strata::poly::drain_continue;
 using strata::poly::effective_between_decode_budget_ms;
 using strata::poly::format_prefill_chunk_trace_head;
 using strata::poly::queued_line_is_short_waiter;
+using strata::poly::remaining_ul_drain_budget_ms;
+using strata::poly::remaining_ul_drain_steps;
 using strata::poly::resolve_ul_prefill_drain_enabled;
 using strata::poly::run_ul_decode_drain;
 using strata::poly::should_drain_before_ul_prefill;
 using strata::poly::ul_prefill_drain_between_active;
+using strata::poly::ul_prefill_drain_between_extends;
 
 void require(bool ok, const char* msg) {
     if (!ok) {
@@ -42,17 +49,19 @@ UlPrefillDrainConfig make_enabled_cfg() {
 void test_default_disabled_and_non_ultra_byte_identical() {
     UlPrefillDrainConfig def{};
     require(!def.enabled, "default UlPrefillDrainConfig must be disabled");
-    require(def.min_ul_unread_tokens == 16384, "default min_ul_unread_tokens == 16384");
+    require(def.min_ul_prompt_tokens == 65536, "default min_ul_prompt_tokens == 65536");
+    require(def.min_ul_unread_tokens == 32768, "default min_ul_unread_tokens == 32768");
     require(std::fabs(def.min_ul_piece_ms - 120.0) < 1e-9, "default min_ul_piece_ms == 120.0");
     require(def.short_waiter_threshold == 8192, "default short_waiter_threshold == 8192");
     require(std::fabs(def.drain_budget_ms - 2000.0) < 1e-9, "default drain_budget_ms == 2000.0");
     require(def.max_drain_steps == 256, "default max_drain_steps == 256");
 
-    require(!should_drain_before_ul_prefill(def, true, true, 262144, false, false),
+    require(!should_drain_before_ul_prefill(def, true, true, 262144, 262144, false, false),
             "disabled config never drains before prefill");
-    require(!ul_prefill_drain_between_active(def, true, 262144, 350.0, false, false),
+    require(!ul_prefill_drain_between_active(def, true, 262144, 200000, 350.0, false, false),
             "disabled config never activates in between()");
-    require(std::fabs(effective_between_decode_budget_ms(def, 40.0, true, 262144, 350.0, false, false) - 40.0) < 1e-9,
+    require(std::fabs(effective_between_decode_budget_ms(def, 40.0, true, 262144, 200000, 350.0, false, false) -
+                      40.0) < 1e-9,
             "disabled config returns exact base_budget_ms");
 
     // Non-Metal host build keeps PrefillSliceConfig::from_env().ul_drain.enabled == false.
@@ -61,90 +70,299 @@ void test_default_disabled_and_non_ultra_byte_identical() {
     cfg.auto_large_writing_chunk = true;
     PrefillSliceController ctl(cfg);
     require(!ctl.ul_drain_enabled(), "controller keeps ul_drain disabled");
-    require(!ctl.should_drain_before_ul_prefill(true, true, 262144, false, false),
+    require(!ctl.should_drain_before_ul_prefill(true, true, 262144, 262144, false, false),
             "disabled controller never pre-drains");
-    require(std::fabs(ctl.decode_budget_ms_between(350.0, true, 2048, 262144, false, false) - 40.0) < 1e-9,
+    require(std::fabs(ctl.decode_budget_ms_between(350.0, true, 2048, 262144, 200000, false, false) - 40.0) < 1e-9,
             "disabled controller keeps exact 40 ms cap");
-    require(!ctl.decode_burst_continue_between(1, 40.0, 350.0, true, 2048, 0.0, 262144, false, false),
+    require(!ctl.decode_burst_continue_between(1, 40.0, 350.0, true, 2048, 0.0, 262144, 200000, false, false),
             "disabled controller stops at exact 40 ms cap");
     // Legacy <=512 writing chunk keeps strict < 0.5*piece_ms (steps_done==0 with piece_ms==0 returns false).
-    require(!ctl.decode_burst_continue_between(0, 0.0, 0.0, true, 512, 0.0, 262144, false, false),
+    require(!ctl.decode_burst_continue_between(0, 0.0, 0.0, true, 512, 0.0, 262144, 200000, false, false),
             "disabled controller preserves strict legacy writing_chunk=512 behavior");
     std::printf("PASS prefill_drain_policy_test (default disabled / non-Ultra byte-identical)\n");
 }
 
-void test_short_interactive_zero_starvation() {
+void test_strict_ul_thresholds_and_zero_false_triggers() {
     const UlPrefillDrainConfig cfg = make_enabled_cfg();
 
-    // Pre-read drain: short and medium unread prompts (< 16384) never engage.
-    for (int64_t unread : {int64_t(0), int64_t(512), int64_t(2048), int64_t(4096), int64_t(8191),
-                           int64_t(8192), int64_t(16383)}) {
-        require(!should_drain_before_ul_prefill(cfg, true, true, unread, false, false),
-                "unread < 16384 must not trigger pre-read drain");
-    }
-    // Exact threshold 16384 and 256K engage when writing && all_cached && !has_short_waiter && !is_bg.
-    require(should_drain_before_ul_prefill(cfg, true, true, 16384, false, false),
-            "unread == 16384 triggers pre-read drain");
-    require(should_drain_before_ul_prefill(cfg, true, true, 262144, false, false),
-            "unread == 256K triggers pre-read drain");
-    require(!should_drain_before_ul_prefill(cfg, false, true, 262144, false, false),
-            "!writing must not trigger pre-read drain");
-    require(!should_drain_before_ul_prefill(cfg, true, true, 262144, true, false),
-            "has_short_waiter blocks pre-read drain");
+    // 1) Explicit regression matrix (Major #2):
+    //    - 16x32K S0 (prompt=32K, unread=32K) -> FALSE
+    require(!should_drain_before_ul_prefill(cfg, true, true, 32768, 32768, false, false),
+            "16x32K S0 pre-read must NOT trigger");
+    require(!ul_prefill_drain_between_active(cfg, true, 32768, 32768, 200.0, false, false),
+            "16x32K S0 between() must NOT trigger");
 
-    // between(): short interactive requests (512, 4096) stay at exact 40 ms cap.
+    //    - 16x32K S75 (prompt=32K, unread=8K, piece=200ms) -> FALSE
+    require(!should_drain_before_ul_prefill(cfg, true, true, 32768, 8192, false, false),
+            "16x32K S75 pre-read must NOT trigger");
+    require(!ul_prefill_drain_between_active(cfg, true, 32768, 8192, 200.0, false, false),
+            "16x32K S75 between() must NOT trigger even on 200ms piece");
+
+    //    - 64x4K (prompt=4K, unread=4K) -> FALSE
+    require(!should_drain_before_ul_prefill(cfg, true, true, 4096, 4096, false, false),
+            "64x4K pre-read must NOT trigger");
+    require(!ul_prefill_drain_between_active(cfg, true, 4096, 4096, 200.0, false, false),
+            "64x4K between() must NOT trigger");
+
+    //    - warm 8x64K (prompt=64K, unread=15) -> FALSE
+    require(!should_drain_before_ul_prefill(cfg, true, true, 65536, 15, false, false),
+            "warm 8x64K pre-read must NOT trigger");
+    require(!ul_prefill_drain_between_active(cfg, true, 65536, 15, 200.0, false, false),
+            "warm 8x64K between() must NOT trigger");
+
+    //    - warm 4x128K (prompt=128K, unread=16K) -> FALSE
+    require(!should_drain_before_ul_prefill(cfg, true, true, 131072, 16384, false, false),
+            "warm 4x128K pre-read must NOT trigger");
+    require(!ul_prefill_drain_between_active(cfg, true, 131072, 16384, 250.0, false, false),
+            "warm 4x128K between() must NOT trigger");
+
+    //    - early low-latency chunk on 256K (prompt=256K, unread=240K, piece=50ms) -> between() MUST be FALSE (&&)
+    require(should_drain_before_ul_prefill(cfg, true, true, 262144, 240000, false, false),
+            "256K cold pre-read triggers");
+    require(!ul_prefill_drain_between_active(cfg, true, 262144, 240000, 50.0, false, false),
+            "early low-latency 50ms chunk on 256K must NOT trigger between() UL drain (strict &&)");
+    require(!ul_prefill_drain_between_active(cfg, true, 262144, 240000, 119.99, false, false),
+            "piece_ms=119.99 < 120.0 must NOT trigger between() UL drain");
+
+    //    - exact off-by-one boundaries
+    require(!should_drain_before_ul_prefill(cfg, true, true, 65535, 32768, false, false),
+            "prompt=65535 < 65536 must NOT trigger pre-read");
+    require(!should_drain_before_ul_prefill(cfg, true, true, 65536, 32767, false, false),
+            "unread=32767 < 32768 must NOT trigger pre-read");
+    require(!ul_prefill_drain_between_active(cfg, true, 65535, 32768, 120.0, false, false),
+            "prompt=65535 < 65536 must NOT trigger between()");
+    require(!ul_prefill_drain_between_active(cfg, true, 65536, 32767, 250.0, false, false),
+            "remaining_unread=32767 < 32768 must NOT trigger between()");
+
+    //    - exact positive boundary & 16x256K S75 (prompt=207K, unread=52K, piece=250ms) -> TRUE
+    require(should_drain_before_ul_prefill(cfg, true, true, 65536, 32768, false, false),
+            "exact 64K prompt + 32K unread triggers pre-read");
+    require(ul_prefill_drain_between_active(cfg, true, 65536, 32768, 120.0, false, false),
+            "exact 64K prompt + 32K unread + 120ms piece triggers between()");
+    require(should_drain_before_ul_prefill(cfg, true, true, 207000, 52000, false, false),
+            "16x256K S75 (207K prompt, 52K unread) triggers pre-read");
+    require(ul_prefill_drain_between_active(cfg, true, 207000, 52000, 250.0, false, false),
+            "16x256K S75 (207K prompt, 52K unread, 250ms piece) triggers between()");
+    require(!should_drain_before_ul_prefill(cfg, false, true, 207000, 52000, false, false),
+            "!writing must not trigger pre-read");
+    require(!should_drain_before_ul_prefill(cfg, true, true, 207000, 52000, true, false),
+            "has_short_waiter blocks pre-read");
+
+    // 2) Short interactive prompts stay at exact 40 ms cap.
     PrefillSliceConfig sc{};
     sc.auto_large_writing_chunk = true;
     sc.ul_drain.enabled = true;
     PrefillSliceController ctl(sc);
     require(ctl.ul_drain_enabled(), "enabled Ultra config activates ul_drain");
 
-    // 4096-tok request with normal 35 ms piece -> base min(17.5, 40) = 17.5 ms.
-    require(!ctl.ul_drain_active_between(true, 4096, 35.0, false, false),
-            "4096 unread + 35 ms piece must not engage UL drain");
-    require(std::fabs(ctl.decode_budget_ms_between(35.0, true, 2048, 4096, false, false) - 17.5) < 1e-9,
-            "4096 unread + 35 ms piece keeps base 17.5 ms budget");
-    // Short 4096 prompt with OS hiccup piece_ms=200 ms: caller sets has_short_waiter=true (ids_n < 8192) -> exact 40 ms!
-    require(!ctl.ul_drain_active_between(true, 2048, 200.0, /*has_short_waiter=*/true, false),
-            "short prompt (has_short_waiter=true) blocks UL drain even on 200 ms hiccup");
-    require(std::fabs(ctl.decode_budget_ms_between(200.0, true, 2048, 2048, true, false) - 40.0) < 1e-9,
-            "short prompt stays capped at 40 ms");
-    require(!ctl.decode_burst_continue_between(2, 40.0, 200.0, true, 2048, 12.0, 2048, true, false),
-            "short prompt stops at 40 ms");
-
-    // Boundary checks: 16383 + 119.99 ms -> off; 16384 + 50 ms -> on; 4096 (tail of 256K, !short_waiter) + 120.0 ms -> on.
-    require(!ul_prefill_drain_between_active(cfg, true, 16383, 119.99, false, false),
-            "below both 16384 tok and 120 ms thresholds stays off");
-    require(ul_prefill_drain_between_active(cfg, true, 16384, 50.0, false, false),
-            "exact 16384 unread engages UL drain");
-    require(ul_prefill_drain_between_active(cfg, true, 4096, 120.0, false, false),
-            "tail of 256K (!short_waiter) with exact 120.0 ms piece engages UL drain");
-    require(std::fabs(effective_between_decode_budget_ms(cfg, 40.0, true, 4096, 120.0, false, false) - 2000.0) < 1e-9,
+    require(!ctl.ul_drain_active_between(true, 4096, 4096, 35.0, false, false),
+            "4096 prompt must not engage UL drain");
+    require(std::fabs(ctl.decode_budget_ms_between(35.0, true, 2048, 4096, 4096, false, false) - 17.5) < 1e-9,
+            "4096 prompt + 35 ms piece keeps base 17.5 ms budget");
+    require(std::fabs(ctl.decode_budget_ms_between(200.0, true, 2048, 4096, 4096, true, false) - 40.0) < 1e-9,
+            "short prompt stays capped at 40 ms even on 200 ms hiccup");
+    require(std::fabs(effective_between_decode_budget_ms(cfg, 40.0, true, 207000, 52000, 250.0, false, false) -
+                      2000.0) < 1e-9,
             "engaged UL drain lifts budget to 2000 ms");
-    require(std::fabs(effective_between_decode_budget_ms(cfg, 2500.0, true, 200000, 300.0, false, false) - 2500.0) < 1e-9,
+    require(std::fabs(effective_between_decode_budget_ms(cfg, 2500.0, true, 207000, 52000, 250.0, false, false) -
+                      2500.0) < 1e-9,
             "UL drain never shrinks base_budget_ms when base > drain_budget_ms");
-    std::printf("PASS prefill_drain_policy_test (short interactive zero starvation)\n");
+    std::printf("PASS prefill_drain_policy_test (strict UL thresholds & zero false triggers)\n");
 }
 
-void test_mixed_load_short_waiter_aborts_immediately() {
+void test_cumulative_per_request_budget_across_128_chunks() {
+    const UlPrefillDrainConfig cfg = make_enabled_cfg();
+
+    // Pure remaining budget helpers (normal, clamped, exhausted, non-finite fail-closed).
+    require(std::fabs(remaining_ul_drain_budget_ms(cfg, 0.0) - 2000.0) < 1e-9, "0 used -> 2000 remaining");
+    require(std::fabs(remaining_ul_drain_budget_ms(cfg, -50.0) - 2000.0) < 1e-9, "negative used clamps to 0");
+    require(std::fabs(remaining_ul_drain_budget_ms(cfg, 1250.5) - 749.5) < 1e-9, "partial used subtracts");
+    require(remaining_ul_drain_budget_ms(cfg, 2000.0) == 0.0, "exact 2000 used -> 0 remaining");
+    require(remaining_ul_drain_budget_ms(cfg, 3500.0) == 0.0, "over 2000 used -> 0 remaining");
+    require(remaining_ul_drain_budget_ms(cfg, std::nan("")) == 0.0, "NaN used fail-closed to 0");
+    require(remaining_ul_drain_steps(cfg, 0) == 256, "0 steps used -> 256 remaining");
+    require(remaining_ul_drain_steps(cfg, -5) == 256, "negative steps clamps to 0");
+    require(remaining_ul_drain_steps(cfg, 100) == 156, "100 steps used -> 156 remaining");
+    require(remaining_ul_drain_steps(cfg, 256) == 0, "256 steps used -> 0 remaining");
+    require(remaining_ul_drain_steps(cfg, 500) == 0, "500 steps used -> 0 remaining");
+
+    // Exhausted budget forces ul_prefill_drain_between_active == false and base_budget_ms == 40.0.
+    require(!ul_prefill_drain_between_active(cfg, true, 262144, 200000, 250.0, false, false, 2000.0, 100),
+            "ms exhausted -> between_active strictly false");
+    require(!ul_prefill_drain_between_active(cfg, true, 262144, 200000, 250.0, false, false, 500.0, 256),
+            "steps exhausted -> between_active strictly false");
+    require(std::fabs(effective_between_decode_budget_ms(cfg, 40.0, true, 262144, 200000, 250.0, false, false,
+                                                         2000.0, 100) - 40.0) < 1e-9,
+            "ms exhausted -> exact base 40 ms");
+    require(std::fabs(effective_between_decode_budget_ms(cfg, 40.0, true, 262144, 200000, 250.0, false, false,
+                                                         1995.0, 133) - 40.0) < 1e-9,
+            "5 ms left <= base 40 ms -> stays 40 ms without shrinking below baseline");
+    require(!ul_prefill_drain_between_extends(cfg, 40.0, true, 262144, 200000, 250.0, false, false, 1995.0, 133),
+            "5 ms left <= base 40 ms -> does not extend beyond baseline");
+    require(ul_prefill_drain_between_extends(cfg, 40.0, true, 262144, 200000, 250.0, false, false, 1500.0, 100),
+            "500 ms left > base 40 ms -> extends up to 500 ms");
+    require(std::fabs(effective_between_decode_budget_ms(cfg, 40.0, true, 262144, 200000, 250.0, false, false,
+                                                         1500.0, 100) - 500.0) < 1e-9,
+            "1500 ms used -> between() budget strictly capped at remaining 500 ms");
+
+    PrefillSliceConfig sc{};
+    sc.auto_large_writing_chunk = true;
+    sc.ul_drain.enabled = true;
+    PrefillSliceController ctl(sc);
+
+    // Helper simulating one 256K request (pre-read + 128 chunks of 2048 tokens) against an active
+    // max_tokens=4096 decode slot, mirroring serve() + between() cumulative accounting.
+    auto run_128_chunk_sim = [&](double step_ms, int pre_read_abort_after_steps) {
+        UlReqDrainUsage usage{};
+        double sim_clock_ms = 0.0;
+        int baseline_between_steps = 0;
+        int ul_chunks_engaged = 0;
+
+        // 1) Pre-read drain before chunk 0.
+        if (ctl.should_drain_before_ul_prefill(true, true, 262144, 262144, false, false)) {
+            int pre_steps = 0;
+            const double t0 = sim_clock_ms;
+            const UlDrainRunResult dr = run_ul_decode_drain(
+                ctl.ul_drain_config(), ctl.ul_drain_config().drain_budget_ms,
+                [&]() { return sim_clock_ms - t0; },
+                [&]() { return pre_read_abort_after_steps < 0 || pre_steps < pre_read_abort_after_steps; },
+                []() {},
+                [&]() {
+                    sim_clock_ms += step_ms;
+                    ++pre_steps;
+                    return true;
+                },
+                []() {});
+            require(!dr.step_failed, "sim pre-read step succeeded");
+            usage.ms_used += dr.elapsed_ms;
+            usage.steps_used += dr.steps;
+        }
+
+        // 2) 128 prefill chunks of 2048 tokens each (piece_ms = 250 ms).
+        for (int chunk = 0; chunk < 128; ++chunk) {
+            const int64_t at = int64_t(chunk + 1) * 2048;
+            const int64_t rem_unread = std::max<int64_t>(0, 262144 - at);
+            const double piece_ms = 250.0;
+            const double bt0 = sim_clock_ms;
+            const UlReqDrainUsage entry = usage;
+            int burst_steps = 0;
+            double last_step_ms = 0.0;
+            bool engaged_here = false;
+            while (true) {
+                const bool ul_now = ctl.ul_drain_extends_between(
+                    piece_ms, true, 2048, 262144, rem_unread, false, false, entry.ms_used, entry.steps_used);
+                if (!ctl.decode_burst_continue_between(
+                        burst_steps, sim_clock_ms - bt0, piece_ms, true, 2048, last_step_ms,
+                        262144, rem_unread, false, false, entry.ms_used, entry.steps_used)) {
+                    break;
+                }
+                if (ul_now) engaged_here = true;
+                sim_clock_ms += step_ms;
+                last_step_ms = step_ms;
+                ++burst_steps;
+                if (ul_now) {
+                    usage.ms_used = entry.ms_used + (sim_clock_ms - bt0);
+                    ++usage.steps_used;
+                } else {
+                    ++baseline_between_steps;
+                }
+            }
+            if (engaged_here) ++ul_chunks_engaged;
+            require(burst_steps >= 1, "every between() chunk guarantees >= 1 decode step");
+        }
+        return std::make_pair(usage, std::make_pair(ul_chunks_engaged, baseline_between_steps));
+    };
+
+    // Case A: Full pre-read at 15 ms/step -> 133 steps = 1995 ms; all 128 between() chunks stay on baseline 40 ms!
+    {
+        const auto [u, stats] = run_128_chunk_sim(15.0, -1);
+        require(u.ms_used <= 2000.0 && u.ms_used == 1995.0,
+                "Case A: total cumulative UL drain strictly <= 2000.0 ms across pre-read + 128 chunks");
+        require(u.steps_used <= 256 && u.steps_used == 133, "Case A: total UL steps == 133 <= 256");
+        require(stats.first == 0, "Case A: 0 chunks engage extra UL drain after pre-read exhausted ms budget");
+        require(stats.second > 0, "Case A: remaining 128 chunks fell back to baseline 40 ms bursts");
+    }
+
+    // Case B: Pre-read interrupted early after 20 steps (240 ms at 12 ms/step), then between() drains remaining
+    //         budget (~1752 ms across chunk 0), and chunks 1..127 fall back to baseline 40 ms!
+    {
+        const auto [u, stats] = run_128_chunk_sim(12.0, 20);
+        require(u.ms_used <= 2000.0 && u.ms_used == 1992.0,
+                "Case B: cumulative pre-read + between() UL drain strictly <= 2000.0 ms (166 * 12 = 1992 ms)");
+        require(u.steps_used <= 256 && u.steps_used == 166, "Case B: total UL steps == 166 <= 256");
+        require(stats.first == 1, "Case B: only chunk 0 consumes remaining UL budget; chunks 1..127 stay baseline");
+    }
+
+    // Case C: Fast 2 ms/step hits exact 256-step cumulative cap across pre-read (100 steps) + chunk 0 (156 steps),
+    //         and chunks 1..127 strictly revert to baseline 40 ms!
+    {
+        const auto [u, stats] = run_128_chunk_sim(2.0, 100);
+        require(u.steps_used == 256, "Case C: total cumulative UL steps hits exact 256 cap");
+        require(u.ms_used == 512.0 && u.ms_used <= 2000.0, "Case C: total UL ms == 512.0 <= 2000.0");
+        require(stats.first == 1, "Case C: chunks 1..127 do not engage UL drain once 256 steps used");
+    }
+    std::printf("PASS prefill_drain_policy_test (cumulative 2000ms / 256-step cap across 128 chunks)\n");
+}
+
+void test_mixed_load_short_waiter_and_active_co_set_abort() {
     PrefillSliceConfig sc{};
     sc.auto_large_writing_chunk = true;
     sc.ul_drain.enabled = true;
     PrefillSliceController ctl(sc);
 
     // Simulate between() on a 256K prefill (piece_ms = 320 ms, remaining = 200K):
-    // Steps 0..4 drain freely under 2000 ms budget; at step 5 (elapsed = 60 ms > 40 ms),
-    // a short 2K interactive request arrives -> has_short_waiter flips true -> aborts immediately!
+    // Steps 0..4 drain freely; at step 5 (elapsed = 60 ms > 40 ms), short 2K waiter arrives -> aborts immediately!
     double elapsed_ms = 0.0;
     int steps = 0;
     for (; steps < 5; ++steps) {
-        require(ctl.decode_burst_continue_between(steps, elapsed_ms, 320.0, true, 2048, 12.0, 200000, false, false),
+        require(ctl.decode_burst_continue_between(
+                    steps, elapsed_ms, 320.0, true, 2048, 12.0, 262144, 200000, false, false),
                 "UL drain continues before short waiter arrives");
         elapsed_ms += 12.0;
     }
     require(elapsed_ms == 60.0, "5 steps * 12 ms == 60 ms");
-    require(!ctl.decode_burst_continue_between(steps, elapsed_ms, 320.0, true, 2048, 12.0, 200000, true, false),
+    require(!ctl.decode_burst_continue_between(
+                steps, elapsed_ms, 320.0, true, 2048, 12.0, 262144, 200000, true, false),
             "short waiter arrival mid-drain immediately aborts and returns to 40 ms cap");
+
+    // Simulate Major #3: ScopedPtrBind binds active_co_set during generate() (including exception unwind),
+    // so between() detects a short (<8192) BCO follower inside co_set and disables UL drain.
+    {
+        struct MockCoReq {
+            int slot;
+            int64_t len;
+        };
+        const std::vector<MockCoReq>* active_co_set = nullptr;
+        auto has_short_co = [&]() {
+            if (!active_co_set) return false;
+            const int64_t thr = ctl.ul_drain_config().short_waiter_threshold;
+            for (const auto& c : *active_co_set) {
+                if (c.len < thr) return true;
+            }
+            return false;
+        };
+        std::vector<MockCoReq> short_co{{1, 2048}};
+        std::vector<MockCoReq> long_co{{1, 131072}};
+        {
+            ScopedPtrBind<const std::vector<MockCoReq>> bind_short{active_co_set, &short_co};
+            require(active_co_set == &short_co && has_short_co(), "active_co_set detects 2048-tok short BCO follower");
+            require(!ctl.ul_drain_active_between(true, 262144, 200000, 300.0, has_short_co(), false),
+                    "short BCO follower in active_co_set disables between() UL drain");
+        }
+        require(active_co_set == nullptr && !has_short_co(), "ScopedPtrBind resets active_co_set on normal exit");
+
+        bool caught = false;
+        try {
+            ScopedPtrBind<const std::vector<MockCoReq>> bind_long{active_co_set, &long_co};
+            require(active_co_set == &long_co && !has_short_co(), "128K BCO follower is not short");
+            require(ctl.ul_drain_active_between(true, 262144, 200000, 300.0, has_short_co(), false),
+                    "128K BCO follower allows between() UL drain");
+            throw std::runtime_error("simulated generate failure");
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        require(caught && active_co_set == nullptr, "ScopedPtrBind resets active_co_set on exception exit");
+    }
 
     // Simulate pre-read drain with run_ul_decode_drain(): short waiter arrives after step 3.
     double sim_ms = 0.0;
@@ -160,7 +378,8 @@ void test_mixed_load_short_waiter_aborts_immediately() {
             return true;
         },
         []() {});
-    require(!res.step_failed && res.steps == 3, "pre-read drain aborts immediately at step 3 on short waiter");
+    require(!res.step_failed && res.steps == 3 && std::fabs(res.elapsed_ms - 45.0) < 1e-9,
+            "pre-read drain aborts immediately at step 3 on short waiter and records elapsed_ms");
 
     // queued_line_is_short_waiter protocol parsing matrix.
     auto qcheck = [](const std::string& line, size_t bin_n, int64_t thr = 8192) {
@@ -201,7 +420,7 @@ void test_mixed_load_short_waiter_aborts_immediately() {
     require(qcheck("BCO 1 10,20,30", 0), "text comma BCO 3 toks -> short waiter");
     require(qcheck("BCO 1 10 20 30", 0), "text space BCO 3 toks -> short waiter");
     require(!qcheck("BCO 1 " + long_toks, 0), "text BCO 8192 toks -> not short");
-    std::printf("PASS prefill_drain_policy_test (mixed load short-waiter abort & line parser)\n");
+    std::printf("PASS prefill_drain_policy_test (mixed load short-waiter, active_co_set & line parser)\n");
 }
 
 void test_bounded_drain_caps_long_stream_and_simulated_64x256k() {
@@ -218,8 +437,8 @@ void test_bounded_drain_caps_long_stream_and_simulated_64x256k() {
             [&]() { sim_ms += 15.0; return true; },
             []() {});
         require(!r.step_failed, "time-capped drain succeeds");
-        require(r.steps == 133, "133 steps * 15 ms = 1995 ms; 1995 + 7.5 >= 2000 stops cleanly");
-        require(sim_ms <= 2000.0, "never overshoots 2000 ms budget");
+        require(r.steps == 133, "133 steps * 15 ms = 1995 ms; 1995 + 15 >= 2000 stops cleanly");
+        require(sim_ms <= 2000.0 && r.elapsed_ms == 1995.0, "never overshoots 2000 ms budget");
     }
 
     // 2) Fast long streaming output at 2 ms/step: bounded by exact max_drain_steps = 256.
@@ -233,14 +452,16 @@ void test_bounded_drain_caps_long_stream_and_simulated_64x256k() {
             [&]() { sim_ms += 2.0; return true; },
             []() {});
         require(!r.step_failed && r.steps == 256, "fast stream stops at exact max_drain_steps=256");
-        require(sim_ms < 2000.0, "step cap tripped before time cap");
+        require(sim_ms < 2000.0 && r.elapsed_ms == 512.0, "step cap tripped before time cap");
     }
 
-    // 3) Predictive pad and non-finite fail-closed behavior in drain_continue().
+    // 3) Full-step predictive pad and non-finite fail-closed behavior in drain_continue().
     require(drain_continue(cfg, 0, 0.0, 2000.0, 0.0), "step 0 always runs when bounds valid");
-    require(drain_continue(cfg, 10, 1990.0, 2000.0, 15.0), "1990 + 7.5 < 2000 continues");
-    require(!drain_continue(cfg, 10, 1995.0, 2000.0, 15.0), "1995 + 7.5 >= 2000 stops");
+    require(drain_continue(cfg, 10, 1984.0, 2000.0, 15.0), "1984 + 15 < 2000 continues");
+    require(!drain_continue(cfg, 10, 1985.0, 2000.0, 15.0), "1985 + 15 >= 2000 stops cleanly without overshoot");
     require(!drain_continue(cfg, 256, 100.0, 2000.0, 1.0), "steps_done == 256 stops");
+    require(!drain_continue(cfg, 10, 100.0, 2000.0, 1.0, 246), "10 + 246 == 256 cumulative steps stops");
+    require(drain_continue(cfg, 9, 100.0, 2000.0, 1.0, 246), "9 + 246 < 256 cumulative steps continues");
     require(!drain_continue(cfg, -1, 0.0, 2000.0, 0.0), "negative steps_done fail-closed");
     require(!drain_continue(cfg, 1, std::nan(""), 2000.0, 10.0), "NaN elapsed fail-closed");
     require(!drain_continue(cfg, 1, 100.0, std::nan(""), 10.0), "NaN budget fail-closed");
@@ -248,8 +469,7 @@ void test_bounded_drain_caps_long_stream_and_simulated_64x256k() {
     require(drain_continue(cfg, 1, 100.0, 2000.0, std::nan("")), "NaN last_step_ms clamps pad to 0");
     require(drain_continue(cfg, 1, 100.0, 2000.0, -50.0), "negative last_step_ms clamps pad to 0");
 
-    // 4) Simulated 64x256K handoff: Slot 0 generates 128 tokens (32 steps * 15 ms = 480 ms)
-    //    during pre-read drain before Slot 1 chunk 0 -> 0 prefill stalls (max ITL == 15 ms),
+    // 4) Simulated 64x256K handoff: Slot 0 finishes 128 tokens inside pre-read drain -> 0 stalls,
     //    then Slot 1 enters prefill with writing==false -> full unfragmented 4096-tok chunks!
     {
         PrefillSliceConfig sc{};
@@ -260,7 +480,7 @@ void test_bounded_drain_caps_long_stream_and_simulated_64x256k() {
         int slot0_rem = 127;
         double sim_ms = 0.0;
         double max_itl_ms = 0.0;
-        require(ctl.should_drain_before_ul_prefill(slot0_rem > 0, true, 262144, false, false),
+        require(ctl.should_drain_before_ul_prefill(slot0_rem > 0, true, 262144, 262144, false, false),
                 "incoming 256K triggers pre-read drain while Slot 0 is active");
         const UlDrainRunResult r = run_ul_decode_drain(
             ctl.ul_drain_config(), ctl.ul_drain_config().drain_budget_ms,
@@ -277,7 +497,7 @@ void test_bounded_drain_caps_long_stream_and_simulated_64x256k() {
             []() {});
         require(!r.step_failed && slot0_rem == 0 && r.steps == 32,
                 "Slot 0 finishes all 128 tokens inside pre-read drain");
-        require(max_itl_ms <= 15.0 && sim_ms == 480.0, "Slot 0 suffers zero 356 ms stalls");
+        require(max_itl_ms <= 15.0 && sim_ms == 480.0 && r.elapsed_ms == 480.0, "Slot 0 suffers zero 356 ms stalls");
 
         PrefillPieceInput pin{};
         pin.is_writing = (slot0_rem > 0);
@@ -316,9 +536,9 @@ void test_mid_drain_bstop_and_step_failure() {
         [&]() {
             sim_ms += 12.0;
             if (slot_stop) {
-                slot_active = false;  // step() ends the cancelled slot on this very step
+                slot_active = false;
             } else if (sim_ms >= 48.0) {
-                bstop_queued = true;  // BSTOP arrives after step 4
+                bstop_queued = true;
             }
             return true;
         },
@@ -340,14 +560,12 @@ void test_mid_drain_bstop_and_step_failure() {
 }
 
 void test_explicit_env_overrides_win_unconditionally() {
-    // Direct resolver checks.
     require(resolve_ul_prefill_drain_enabled(true, false, 0.0, false), "tier default true with no overrides -> true");
     require(!resolve_ul_prefill_drain_enabled(false, false, 0.0, false), "tier default false -> false");
     require(!resolve_ul_prefill_drain_enabled(true, true, 0.0, false), "MIXED_BATCH=1 overrides to false");
     require(!resolve_ul_prefill_drain_enabled(true, false, 200.0, false), "decode_gap_ms>0 overrides to false");
     require(!resolve_ul_prefill_drain_enabled(true, false, 0.0, true), "explicit BATCH_DECODE_CAP_MS overrides to false");
 
-    // PrefillSliceController constructor enforces override precedence even if caller flips ul_drain.enabled=true.
     {
         PrefillSliceConfig c1{};
         c1.enabled = true;
@@ -367,7 +585,6 @@ void test_explicit_env_overrides_win_unconditionally() {
     }
 
 #if !defined(_WIN32)
-    // Env round-trip for batch_decode_cap_explicit (zero new getenv() calls; reuses STRATA_POLY_BATCH_DECODE_CAP_MS).
     auto save_env = [](const char* k, bool& had, std::string& val) {
         if (const char* v = std::getenv(k)) {
             had = true;
@@ -452,21 +669,21 @@ void test_partial_cache_and_bg_guards() {
     PrefillSliceController ctl(sc);
 
     // !all_cached (partial-cache streaming): strictly disabled!
-    require(!ctl.should_drain_before_ul_prefill(true, /*all_cached=*/false, 262144, false, false),
+    require(!ctl.should_drain_before_ul_prefill(true, /*all_cached=*/false, 262144, 262144, false, false),
             "!all_cached must never pre-drain");
-    require(!ctl.ul_drain_active_between(/*all_cached=*/false, 262144, 500.0, false, false),
+    require(!ctl.ul_drain_active_between(/*all_cached=*/false, 262144, 200000, 500.0, false, false),
             "!all_cached must never engage UL drain in between()");
-    require(std::fabs(ctl.decode_budget_ms_between(500.0, false, 2048, 262144, false, false) - 250.0) < 1e-9,
+    require(std::fabs(ctl.decode_budget_ms_between(500.0, false, 2048, 262144, 200000, false, false) - 250.0) < 1e-9,
             "!all_cached keeps exact legacy 0.5*piece_ms budget");
-    require(!ctl.decode_burst_continue_between(0, 0.0, 0.0, false, 2048, 0.0, 262144, false, false),
+    require(!ctl.decode_burst_continue_between(0, 0.0, 0.0, false, 2048, 0.0, 262144, 200000, false, false),
             "!all_cached keeps strict legacy < 0.5*piece_ms");
 
     // is_bg=true keeps explicit bg_prefill_chunk scheduling undisturbed.
-    require(!ctl.should_drain_before_ul_prefill(true, true, 262144, false, /*is_bg=*/true),
+    require(!ctl.should_drain_before_ul_prefill(true, true, 262144, 262144, false, /*is_bg=*/true),
             "is_bg=true skips pre-read UL drain");
-    require(!ctl.ul_drain_active_between(true, 262144, 350.0, false, /*is_bg=*/true),
+    require(!ctl.ul_drain_active_between(true, 262144, 200000, 350.0, false, /*is_bg=*/true),
             "is_bg=true skips between() UL drain");
-    require(std::fabs(ctl.decode_budget_ms_between(350.0, true, 2048, 262144, false, true) - 40.0) < 1e-9,
+    require(std::fabs(ctl.decode_budget_ms_between(350.0, true, 2048, 262144, 200000, false, true) - 40.0) < 1e-9,
             "is_bg=true keeps base budget");
 
     // Trace head helper smoke check.
@@ -482,8 +699,9 @@ void test_partial_cache_and_bg_guards() {
 
 int main() {
     test_default_disabled_and_non_ultra_byte_identical();
-    test_short_interactive_zero_starvation();
-    test_mixed_load_short_waiter_aborts_immediately();
+    test_strict_ul_thresholds_and_zero_false_triggers();
+    test_cumulative_per_request_budget_across_128_chunks();
+    test_mixed_load_short_waiter_and_active_co_set_abort();
     test_bounded_drain_caps_long_stream_and_simulated_64x256k();
     test_mid_drain_bstop_and_step_failure();
     test_explicit_env_overrides_win_unconditionally();

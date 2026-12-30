@@ -18,15 +18,37 @@ namespace strata::poly {
 
 struct UlPrefillDrainConfig {
     bool enabled = false;
-    int64_t min_ul_unread_tokens = 16384;
+    int64_t min_ul_prompt_tokens = 65536;
+    int64_t min_ul_unread_tokens = 32768;
     double min_ul_piece_ms = 120.0;
     int64_t short_waiter_threshold = 8192;
     double drain_budget_ms = 2000.0;
     int max_drain_steps = 256;
 };
 
+struct UlReqDrainUsage {
+    double ms_used = 0.0;
+    int steps_used = 0;
+
+    void reset() noexcept {
+        ms_used = 0.0;
+        steps_used = 0;
+    }
+};
+
+template <class T>
+struct ScopedPtrBind {
+    T*& slot;
+    T* prev;
+    ScopedPtrBind(T*& target, T* value) noexcept : slot(target), prev(target) { slot = value; }
+    ~ScopedPtrBind() { slot = prev; }
+    ScopedPtrBind(const ScopedPtrBind&) = delete;
+    ScopedPtrBind& operator=(const ScopedPtrBind&) = delete;
+};
+
 struct UlDrainRunResult {
     int steps = 0;
+    double elapsed_ms = 0.0;
     bool step_failed = false;
 };
 
@@ -47,6 +69,7 @@ inline UlPrefillDrainConfig sanitize_ul_prefill_drain_config(UlPrefillDrainConfi
                                                              bool batch_decode_cap_explicit) noexcept {
     cfg.enabled = resolve_ul_prefill_drain_enabled(
         cfg.enabled, mixed_batch_enabled, decode_gap_ms, batch_decode_cap_explicit);
+    if (cfg.min_ul_prompt_tokens < 0) cfg.min_ul_prompt_tokens = 0;
     if (cfg.min_ul_unread_tokens < 0) cfg.min_ul_unread_tokens = 0;
     if (!std::isfinite(cfg.min_ul_piece_ms) || cfg.min_ul_piece_ms < 0.0) cfg.min_ul_piece_ms = 0.0;
     if (cfg.short_waiter_threshold < 0) cfg.short_waiter_threshold = 0;
@@ -55,12 +78,34 @@ inline UlPrefillDrainConfig sanitize_ul_prefill_drain_config(UlPrefillDrainConfi
     return cfg;
 }
 
+/// Remaining per-request cumulative UL drain wall-clock budget (ms). Fail-closed (0.0) on non-finite inputs.
+inline double remaining_ul_drain_budget_ms(const UlPrefillDrainConfig& cfg,
+                                           double req_drain_ms_used) noexcept {
+    if (!std::isfinite(cfg.drain_budget_ms) || cfg.drain_budget_ms <= 0.0 ||
+        !std::isfinite(req_drain_ms_used)) {
+        return 0.0;
+    }
+    const double used = std::max(0.0, req_drain_ms_used);
+    return std::max(0.0, cfg.drain_budget_ms - used);
+}
+
+/// Remaining per-request cumulative UL drain step budget.
+inline int remaining_ul_drain_steps(const UlPrefillDrainConfig& cfg,
+                                    int req_drain_steps_used) noexcept {
+    if (cfg.max_drain_steps <= 0) return 0;
+    const int used = std::max(0, req_drain_steps_used);
+    return std::max(0, cfg.max_drain_steps - used);
+}
+
 /// Whether serve() should run a bounded decode drain BEFORE chunk 0 of an incoming ultra-long BGEN
 /// so active decode slots finish cleanly without taking a ~240-360 ms chunk-0 ITL stall, freeing
 /// their KV and letting the incoming ultra-long prompt prefill at full unfragmented chunk speed.
+/// Requires BOTH incoming_prompt_tokens >= min_ul_prompt_tokens (64K) AND
+/// incoming_unread_tokens >= min_ul_unread_tokens (32K).
 inline bool should_drain_before_ul_prefill(const UlPrefillDrainConfig& cfg,
                                            bool writing,
                                            bool all_cached,
+                                           int64_t incoming_prompt_tokens,
                                            int64_t incoming_unread_tokens,
                                            bool has_short_waiter,
                                            bool is_bg) noexcept {
@@ -68,54 +113,93 @@ inline bool should_drain_before_ul_prefill(const UlPrefillDrainConfig& cfg,
     if (!std::isfinite(cfg.drain_budget_ms) || cfg.drain_budget_ms <= 0.0 || cfg.max_drain_steps <= 0) {
         return false;
     }
-    return cfg.min_ul_unread_tokens > 0 && incoming_unread_tokens >= cfg.min_ul_unread_tokens;
+    return cfg.min_ul_prompt_tokens > 0 && incoming_prompt_tokens >= cfg.min_ul_prompt_tokens &&
+           cfg.min_ul_unread_tokens > 0 && incoming_unread_tokens >= cfg.min_ul_unread_tokens;
 }
 
 /// Whether bounded UL decode drain should engage on a between() prefill chunk boundary.
+/// Requires ALL conditions simultaneously (&&):
+///   - total_prompt_tokens >= min_ul_prompt_tokens (64K)
+///   - remaining_unread_tokens >= min_ul_unread_tokens (32K)
+///   - piece_ms >= min_ul_piece_ms (120 ms)
+///   - remaining per-request cumulative UL drain budget > 0 ms and > 0 steps.
 inline bool ul_prefill_drain_between_active(const UlPrefillDrainConfig& cfg,
                                             bool all_cached,
+                                            int64_t total_prompt_tokens,
                                             int64_t remaining_unread_tokens,
                                             double piece_ms,
                                             bool has_short_waiter,
-                                            bool is_bg) noexcept {
+                                            bool is_bg,
+                                            double req_drain_ms_used = 0.0,
+                                            int req_drain_steps_used = 0) noexcept {
     if (!cfg.enabled || !all_cached || has_short_waiter || is_bg) return false;
-    if (!std::isfinite(cfg.drain_budget_ms) || cfg.drain_budget_ms <= 0.0 || cfg.max_drain_steps <= 0) {
+    if (remaining_ul_drain_budget_ms(cfg, req_drain_ms_used) <= 0.0 ||
+        remaining_ul_drain_steps(cfg, req_drain_steps_used) <= 0) {
         return false;
     }
+    const bool ul_prompt = cfg.min_ul_prompt_tokens > 0 && total_prompt_tokens >= cfg.min_ul_prompt_tokens;
     const bool ul_tokens = cfg.min_ul_unread_tokens > 0 && remaining_unread_tokens >= cfg.min_ul_unread_tokens;
     const bool ul_piece = std::isfinite(piece_ms) && std::isfinite(cfg.min_ul_piece_ms) &&
                           cfg.min_ul_piece_ms > 0.0 && piece_ms >= cfg.min_ul_piece_ms;
-    return ul_tokens || ul_piece;
+    return ul_prompt && ul_tokens && ul_piece;
+}
+
+/// True when UL drain is active in between() AND its remaining per-request ms budget strictly
+/// exceeds base_budget_ms (so UL drain actually extends this between() burst beyond baseline).
+inline bool ul_prefill_drain_between_extends(const UlPrefillDrainConfig& cfg,
+                                             double base_budget_ms,
+                                             bool all_cached,
+                                             int64_t total_prompt_tokens,
+                                             int64_t remaining_unread_tokens,
+                                             double piece_ms,
+                                             bool has_short_waiter,
+                                             bool is_bg,
+                                             double req_drain_ms_used = 0.0,
+                                             int req_drain_steps_used = 0) noexcept {
+    if (!ul_prefill_drain_between_active(
+            cfg, all_cached, total_prompt_tokens, remaining_unread_tokens, piece_ms,
+            has_short_waiter, is_bg, req_drain_ms_used, req_drain_steps_used)) {
+        return false;
+    }
+    const double rem_ms = remaining_ul_drain_budget_ms(cfg, req_drain_ms_used);
+    return !std::isfinite(base_budget_ms) || rem_ms > base_budget_ms;
 }
 
 /// Effective decode burst budget (ms) inside between(): returns exact base_budget_ms whenever UL drain
-/// is inactive, or max(base_budget_ms, cfg.drain_budget_ms) when engaged on an ultra-long prefill.
+/// is inactive or exhausted, or max(base_budget_ms, remaining_ul_drain_budget_ms) when engaged.
 inline double effective_between_decode_budget_ms(const UlPrefillDrainConfig& cfg,
                                                  double base_budget_ms,
                                                  bool all_cached,
+                                                 int64_t total_prompt_tokens,
                                                  int64_t remaining_unread_tokens,
                                                  double piece_ms,
                                                  bool has_short_waiter,
-                                                 bool is_bg) noexcept {
+                                                 bool is_bg,
+                                                 double req_drain_ms_used = 0.0,
+                                                 int req_drain_steps_used = 0) noexcept {
     if (!ul_prefill_drain_between_active(
-            cfg, all_cached, remaining_unread_tokens, piece_ms, has_short_waiter, is_bg)) {
+            cfg, all_cached, total_prompt_tokens, remaining_unread_tokens, piece_ms,
+            has_short_waiter, is_bg, req_drain_ms_used, req_drain_steps_used)) {
         return base_budget_ms;
     }
-    return std::isfinite(base_budget_ms) ? std::max(base_budget_ms, cfg.drain_budget_ms) : cfg.drain_budget_ms;
+    const double rem_ms = remaining_ul_drain_budget_ms(cfg, req_drain_ms_used);
+    return std::isfinite(base_budget_ms) ? std::max(base_budget_ms, rem_ms) : rem_ms;
 }
 
 /// Whether an active UL decode drain should execute another decode step.
-/// Enforces BOTH max_drain_steps and predictive wall-clock budget (elapsed_ms + 0.5 * last_step_ms < budget_ms),
-/// while guaranteeing >= 1 step when steps_done == 0 and bounds are valid.
+/// Enforces BOTH remaining per-request step budget and full-step predictive wall-clock budget
+/// (elapsed_ms + last_step_ms < budget_ms), guaranteeing >= 1 step when steps_done == 0 and bounds are valid.
 inline bool drain_continue(const UlPrefillDrainConfig& cfg,
                            int steps_done,
                            double elapsed_ms,
                            double budget_ms,
-                           double last_step_ms) noexcept {
-    if (steps_done < 0 || cfg.max_drain_steps <= 0 || steps_done >= cfg.max_drain_steps) return false;
+                           double last_step_ms,
+                           int req_drain_steps_used = 0) noexcept {
+    const int rem_steps = remaining_ul_drain_steps(cfg, req_drain_steps_used);
+    if (steps_done < 0 || rem_steps <= 0 || steps_done >= rem_steps) return false;
     if (!std::isfinite(elapsed_ms) || !std::isfinite(budget_ms) || budget_ms <= 0.0) return false;
     if (steps_done == 0) return true;
-    const double pad = (last_step_ms > 0.0 && std::isfinite(last_step_ms)) ? 0.5 * last_step_ms : 0.0;
+    const double pad = (last_step_ms > 0.0 && std::isfinite(last_step_ms)) ? last_step_ms : 0.0;
     return elapsed_ms + pad < budget_ms;
 }
 
@@ -189,16 +273,18 @@ inline UlDrainRunResult run_ul_decode_drain(const UlPrefillDrainConfig& cfg,
                                             CanContinueFn&& can_continue,
                                             DrainBstopFn&& drain_bstop,
                                             StepFn&& do_step,
-                                            AfterStepFn&& after_step) {
+                                            AfterStepFn&& after_step,
+                                            int req_drain_steps_used = 0) {
     UlDrainRunResult res{};
     const double t0 = now_ms();
     double last_step_ms = 0.0;
     while (can_continue() &&
-           drain_continue(cfg, res.steps, now_ms() - t0, budget_ms, last_step_ms)) {
+           drain_continue(cfg, res.steps, now_ms() - t0, budget_ms, last_step_ms, req_drain_steps_used)) {
         drain_bstop();
         if (!can_continue()) break;
         const double st0 = now_ms();
         if (!do_step()) {
+            res.elapsed_ms = std::max(0.0, now_ms() - t0);
             res.step_failed = true;
             return res;
         }
@@ -206,6 +292,7 @@ inline UlDrainRunResult run_ul_decode_drain(const UlPrefillDrainConfig& cfg,
         ++res.steps;
         after_step();
     }
+    if (res.steps > 0) res.elapsed_ms = std::max(0.0, now_ms() - t0);
     return res;
 }
 
