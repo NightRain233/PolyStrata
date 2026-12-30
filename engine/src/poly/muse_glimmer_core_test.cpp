@@ -1888,16 +1888,19 @@ void test_flash128_v2_cuda_parity() {
         }
     };
 
-    // Odd rows=300 (non-multiple-of-8) Global + SWA (ring wraparound) + +-1000 outlier scaling + sink->normal ov drop
+    // Odd rows=300/257 (non-multiple-of-8) Global + SWA (ring wraparound) + +-1000 outlier scaling + sink->normal ov drop
     run_case("GLOB_r300", 300, 512, 0, 0, CaseKind::Normal, 0);
+    run_case("GLOB_r257_p513", 257, 513, 0, 0, CaseKind::Normal, 0);
     run_case("SWA_r300_ring512", 300, 512, 256, 512, CaseKind::Normal, 0);
+    run_case("SWA_r257_ring320", 257, 513, 192, 320, CaseKind::Normal, 0);
     run_case("OUTLIER_1000_r300", 300, 512, 0, 0, CaseKind::Outlier1000, 0);
     run_case("SINK_THEN_NORMAL_r300", 300, 512, 0, 0, CaseKind::SinkThenNormal, 0);
 
-    // Split-K forced sk=2 + natural Global Split-K (pos=16384, rows=512) + release_scratch() lifecycle
+    // Split-K forced sk=2 & sk=4 + natural Global Split-K (pos=16384, rows=512) + release_scratch() lifecycle
     attn_flash128_v2::release_scratch();
     CHECK(attn_flash128_v2::scratch_bytes() == 0, "7I scratch_bytes must be 0 before Split-K");
     run_case("SPLITK_FORCED2_r300", 300, 512, 0, 0, CaseKind::Normal, 2);
+    run_case("SPLITK_FORCED4_r257", 257, 513, 0, 0, CaseKind::Normal, 4);
     CHECK(attn_flash128_v2::scratch_bytes() > 0, "7I Split-K must allocate reusable scratch");
     attn_flash128_v2::release_scratch();
     CHECK(attn_flash128_v2::scratch_bytes() == 0, "7I release_scratch must drop scratch to 0 B");
@@ -1907,9 +1910,12 @@ void test_flash128_v2_cuda_parity() {
     attn_flash128_v2::release_scratch();
     CHECK(attn_flash128_v2::scratch_bytes() == 0, "7I release_scratch after 16K must drop scratch to 0 B");
 
-    // Safety guard checks: rows < 256, sinks != nullptr, softcap > 0 must decline cleanly.
+    // Safety guard checks: rows < 256 (incl. rows=13), sinks != nullptr, softcap > 0 must decline cleanly.
     attn_flash128_v2::set_mode_for_test(2);
     const float dummy_sink = 0.0f;
+    CHECK(!attn_flash128_v2::try_launch(nullptr, nullptr, nullptr, nullptr, 13, 32, 2, 0, kScale, 0, 0, nullptr, 0.0f,
+                                        nullptr, nullptr, 0, 0, nullptr, nullptr, 0, 0, st),
+          "7I rows=13 must decline");
     CHECK(!attn_flash128_v2::try_launch(nullptr, nullptr, nullptr, nullptr, 128, 32, 2, 0, kScale, 0, 0, nullptr, 0.0f,
                                         nullptr, nullptr, 0, 0, nullptr, nullptr, 0, 0, st),
           "7I rows < 256 must decline");
