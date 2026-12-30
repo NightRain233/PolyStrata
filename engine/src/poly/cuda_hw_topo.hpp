@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -445,6 +446,7 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers)
     bool cuda_bell_fast = false;            // Vectorized 16B float4 / ld.global.cv.v4.f32 + 1-fence CUDA doorbell
     bool win_tiered_cold_cache = false;     // Win11 8G/32G >10 GiB DirectIO 10 GiB bulk_pin + skip cold mapper
+    bool coalesce_shared_prefix_bco_auto = false;  // Auto shared-prefix BCO split coalescing on verified sm89-24g-linux-resident
 
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
@@ -1135,6 +1137,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.gr_q8_down_inject_pair = true;
             d.default_solo_prompt_batch = 2048;
             d.shared_hn_scratch = true;
+            d.coalesce_shared_prefix_bco_auto = true;
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -2060,6 +2063,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.bco_fuse_first_step != base.bco_fuse_first_step) ++n;
     if (d.cuda_bell_fast != base.cuda_bell_fast) ++n;
     if (d.win_tiered_cold_cache != base.win_tiered_cold_cache) ++n;
+    if (d.coalesce_shared_prefix_bco_auto != base.coalesce_shared_prefix_bco_auto) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2220,7 +2224,8 @@ namespace detail {
     FLAG(pack_head_batch)                           \
     FLAG(bco_fuse_first_step)                       \
     FLAG(cuda_bell_fast)                            \
-    FLAG(win_tiered_cold_cache)
+    FLAG(win_tiered_cold_cache)                     \
+    FLAG(coalesce_shared_prefix_bco_auto)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
@@ -2647,6 +2652,23 @@ inline void set_cuda_autotune_override_for_test(int mode) noexcept {
 
 /// Test-only runtime override for cuda_win8g_low_ram_enabled(): -1 = env, 0 = off, 1 = on.
 void set_cuda_win8g_low_ram_override_for_test(int mode);
+
+/// Format active CUDA tier auto-coalesce INFO flags (empty when none are active or STRATA_CUDA_AUTOTUNE=0).
+inline std::string format_cuda_info_auto_flags(const CudaTierDefaults& d) {
+    std::string out;
+    if (d.coalesce_warm_unread) out += " coalesce_warm_unread_auto=1";
+    if (d.coalesce_shared_prefix_bco_auto) out += " coalesce_shared_prefix_bco_auto=1";
+    return out;
+}
+
+/// Emit active CUDA tier auto-coalesce INFO flags to stdout.
+inline void print_cuda_info_auto_flags() noexcept {
+    try {
+        const std::string flags = format_cuda_info_auto_flags(active_cuda_tier_defaults());
+        if (!flags.empty()) std::fputs(flags.c_str(), stdout);
+    } catch (...) {
+    }
+}
 
 /// Print one concise startup CUDA topology summary line to stderr.
 void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc = false);

@@ -4751,9 +4751,7 @@ int serve(Session& ss) {
     strata::poly::metal_detail::print_metal_info_auto_flags();
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    if (strata::poly::cuda_detail::active_cuda_tier_defaults().coalesce_warm_unread) {
-        std::printf(" coalesce_warm_unread_auto=1");
-    }
+    strata::poly::cuda_detail::print_cuda_info_auto_flags();
 #endif
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))

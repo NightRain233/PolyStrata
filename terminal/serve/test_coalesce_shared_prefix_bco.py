@@ -1,5 +1,5 @@
-"""Unit tests for automatic shared-prefix BCO coalescing on resident CUDA tiers
-(`bco_cold_prefix_split=1` + `coalesce_warm_unread_auto=1`) and `4x8K_unsh` non-regression.
+"""Unit tests for automatic shared-prefix BCO coalescing on hardware-verified CUDA tiers
+(`coalesce_shared_prefix_bco_auto=1` + `bco_cold_prefix_split=1`) and `4x8K_unsh` non-regression.
 
 Run:
     PYTHONPATH=terminal python3 -m unittest -v serve.test_coalesce_shared_prefix_bco
@@ -40,6 +40,7 @@ class SharedPrefixBcoAutoTests(unittest.TestCase):
             "ctx": ctx,
             "bco_cold_prefix_split": 1,
             "coalesce_warm_unread_auto": 1,
+            "coalesce_shared_prefix_bco_auto": 1,
         })
         return eng
 
@@ -68,14 +69,25 @@ class SharedPrefixBcoAutoTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
                 self.assertEqual(eng._coalesce_shared_prefix_mode(), (True, False))
 
-        # Missing either bco_cold_prefix_split or coalesce_warm_unread_auto stays OFF.
+        # Restart-fresh hygiene: engine restart must never carry over stale coalesce_shared_prefix_bco_auto.
+        self.assertIn("coalesce_shared_prefix_bco_auto", server.StrataEngine._RESTART_FRESH_INFO_KEYS)
+
+        # Unmeasured tiers (e.g. sm120-96g-linux / sm121-gb10-128g-uma) advertise bco_cold_prefix_split=1 +
+        # coalesce_warm_unread_auto=1 WITHOUT coalesce_shared_prefix_bco_auto=1 -> MUST stay strictly OFF.
+        no_bco_auto = dict(eng.info)
+        no_bco_auto.pop("coalesce_shared_prefix_bco_auto")
+        self.assertFalse(coalesce_shared_prefix_bco_auto(no_bco_auto))
+        self.assertEqual(coalesce_shared_prefix_mode(eng, no_bco_auto, None), (False, False))
+
+        # Missing bco_cold_prefix_split or radix/shared-prefix caching also stays OFF.
         no_split = dict(eng.info)
         no_split.pop("bco_cold_prefix_split")
         self.assertEqual(coalesce_shared_prefix_mode(eng, no_split, None), (False, False))
 
-        no_warm = dict(eng.info)
-        no_warm.pop("coalesce_warm_unread_auto")
-        self.assertEqual(coalesce_shared_prefix_mode(eng, no_warm, None), (False, False))
+        no_prefix_cache = dict(eng.info)
+        no_prefix_cache["radix_prefix"] = 0
+        no_prefix_cache["shared_prefix_mib"] = 0
+        self.assertEqual(coalesce_shared_prefix_mode(eng, no_prefix_cache, None), (False, False))
 
     def test_nvfp4_8x32k_coalesces_all_7_followers_in_one_bco_split_wave(self):
         """NVFP4 8x32K (28,638 shared prefix + 4,229 unique suffix = 32,867 tokens, batch=8, ctx=65536)

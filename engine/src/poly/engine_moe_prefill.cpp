@@ -4047,7 +4047,7 @@ int Engine::plan_cuda_agg_read_win_outer_cap(int prompt_tokens, int n_co, bool d
                 free_b = 0;
             }
         }
-        b.free_vram_bytes = detail::bulk_pin_sat_add(free_b, cuda_agg_map_.mapped);
+        b.free_vram_bytes = saturating_add_sz(free_b, cuda_agg_map_.mapped);
         const int tail_f = agg_tail_state_floats(), rr_ref = std::max(1, rows_);
         const int tab_rr = cuda_agg_tab_rr_cap(rows_ * n_used_, /*win_outer=*/true, direct_quant);
         const size_t xq_tok = (Mmq::q8_bytes(rr_ref, n_embd_) + (size_t) rr_ref - 1u) / (size_t) rr_ref;
@@ -4056,7 +4056,7 @@ int Engine::plan_cuda_agg_read_win_outer_cap(int prompt_tokens, int n_co, bool d
             cuda_agg_win_outer_cap_, n_embd_, tail_f, n_used_, n_expert_, tab_rr, (size_t) Mmq::kIdsTail, 0u,
             /*single_window=*/false, (cuda_agg_win_outer_cap_ + 255) / 256, 0u, /*win_outer=*/true, false);
         const size_t snap_b = cuda_agg_defer_save_enabled() ? kCudaAggSaveSnapTotalBytes : 0u;
-        b.fixed_overhead_bytes = detail::bulk_pin_sat_add(ref_lay.bytes_d_tab, snap_b);
+        b.fixed_overhead_bytes = saturating_add_sz(ref_lay.bytes_d_tab, snap_b);
     }
     return plan_cuda_agg_adaptive_win_outer(b).win_outer_cap;
 }

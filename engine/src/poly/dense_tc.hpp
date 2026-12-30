@@ -208,7 +208,7 @@ private:
     const uint16_t* find_pretransposed_scale(const void* w_planes) const noexcept;
 
     bool sm80_ = false;
-    bool sm89_ = false;
+    [[maybe_unused]] bool sm89_ = false;
     bool keep_ = false;     // reserve() may keep the scratch (constructor)
     bool kept_ = false;     // it has: release() leaves it
     int note_bf16_in_ = 0;      // the widest matrix noted for the BF16 path (its activation rows)

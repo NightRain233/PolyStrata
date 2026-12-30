@@ -10,6 +10,7 @@ from serve.server_parts.engines import PRIORITY_BACKGROUND, PRIORITY_FOREGROUND
 from serve.server_parts.muse_glimmer import coalesce_shared_prefix_allowed
 
 RESTART_FRESH_COALESCE_INFO_KEYS = frozenset((
+    "coalesce_shared_prefix_bco_auto",
     "coalesce_wait_wake_auto",
     "coalesce_wait_ms_auto",
     "shared_prefix_preindex_auto",
@@ -21,11 +22,12 @@ _BCO_AUTO_SHARED_PREFIX_SUFFIX_CAP = 36864
 
 
 def coalesce_shared_prefix_bco_auto(info: dict) -> bool:
-    """True when the engine advertises BOTH `bco_cold_prefix_split=1` and `coalesce_warm_unread_auto=1`
-    alongside radix/shared-prefix caching (e.g. `sm89-24g-linux-resident` / `sm120-96g-linux`)."""
-    if info.get("bco_cold_prefix_split") not in (1, "1", True):
+    """True when the engine explicitly advertises `coalesce_shared_prefix_bco_auto=1`
+    alongside `bco_cold_prefix_split=1` and radix/shared-prefix caching
+    (strictly hardware-verified tiers such as `sm89-24g-linux-resident`)."""
+    if info.get("coalesce_shared_prefix_bco_auto") not in (1, "1", True):
         return False
-    if info.get("coalesce_warm_unread_auto") not in (1, "1", True):
+    if info.get("bco_cold_prefix_split") not in (1, "1", True):
         return False
     return int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1
 
@@ -34,8 +36,8 @@ def coalesce_shared_prefix_mode(eng, info: dict, raw_env: str | None) -> tuple[b
     """Resolve shared-prefix coalescing `(enabled, bco_auto_only)`:
     - Explicit env, engine `coalesce_shared_prefix_auto=1`, or Muse Glimmer BCO split -> `(True, False)`
     - Explicit env falsy -> `(False, False)`
-    - Engine `bco_cold_prefix_split=1` + `coalesce_warm_unread_auto=1` -> `(True, True)` (shared-only tokenizing wait
-      so 0%-shared bursts like 4x8K_unsh never stall or force unshared BCO).
+    - Engine `coalesce_shared_prefix_bco_auto=1` + `bco_cold_prefix_split=1` -> `(True, True)`
+      (shared-only tokenizing wait so 0%-shared bursts like 4x8K_unsh never stall or force unshared BCO).
     """
     if coalesce_shared_prefix_allowed(eng, info, raw_env):
         return True, False
