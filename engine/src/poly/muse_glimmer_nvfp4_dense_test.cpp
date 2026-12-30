@@ -2898,6 +2898,482 @@ void test_ada_sm89_nvfp4_dense(const std::string& tmp) {
         std::printf("  [Ada non-NVFP4 Q4_K safety] !nvfp4_ada_dense_active() PASS\n");
     }
 }
+
+void test_p3b_sm120_narrow_tc() {
+    std::printf("[Track P3-B] Native sm_120a NVFP4 narrow-M (M <= 16) TC GEMM parity, Graph, & fallback guards...\n");
+    using namespace muse_nvfp4_dense;
+
+    struct Sm120PlanGuard {
+        ~Sm120PlanGuard() { set_sm120_plan_for_test(-1); }
+    } plan_guard;
+
+    // Host-level tier whitelist check (zero extrapolation to unmeasured 48-SM GB10 tier).
+    if (!std::getenv("STRATA_CUDA_MUSE_NVFP4_SM120_PLAN")) {
+        set_sm120_plan_for_test(-1);
+        ScopedCudaAutotuneOverride at_on(1);
+        CHECK(!sm120_plan_enabled(48), "P3-B 48-SM tier must keep sm120_plan_enabled() == false");
+        CHECK(sm120_plan_enabled(188), "P3-B 188-SM tier must enable sm120_plan_enabled() when autotune=1");
+        ScopedCudaAutotuneOverride at_off(0);
+        CHECK(!sm120_plan_enabled(188), "P3-B STRATA_CUDA_AUTOTUNE=0 must disable sm120_plan_enabled(188)");
+    }
+
+    int cc_major = 0;
+    const bool has_sm120 = device_supported(0) &&
+                           cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+                           cc_major == 12;
+    if (!has_sm120) {
+        std::printf("  [P3-B sm_120a narrow-M TC] SKIP GPU kernels (non-SM120 device)\n");
+        return;
+    }
+
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreate(&st) == cudaSuccess, "P3-B stream");
+
+    // Fast deterministic generator for valid ggml kTypeNVFP4 (36 B / 64 elems) matrices.
+    auto make_ggml_nvfp4 = [](int n_out, int n_in, uint32_t seed) {
+        CHECK((n_in & 63) == 0, "P3-B make_ggml_nvfp4 n_in multiple of 64");
+        static constexpr uint8_t kScLut[4] = {0x28u, 0x30u, 0x38u, 0x40u};  // 0.25, 0.5, 1.0, 2.0 in UE4M3
+        const int bpr = n_in / 64;
+        const size_t n_blk = static_cast<size_t>(n_out) * static_cast<size_t>(bpr);
+        std::vector<uint8_t> out(n_blk * 36u);
+        uint32_t s = seed ? seed : 1u;
+        auto next_u32 = [&]() noexcept {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            return s;
+        };
+        for (size_t b = 0; b < n_blk; ++b) {
+            uint8_t* p = out.data() + b * 36u;
+            const uint32_t sc_r = next_u32();
+            p[0] = kScLut[sc_r & 3u];
+            p[1] = kScLut[(sc_r >> 2) & 3u];
+            p[2] = kScLut[(sc_r >> 4) & 3u];
+            p[3] = kScLut[(sc_r >> 6) & 3u];
+            uint32_t* w32 = reinterpret_cast<uint32_t*>(p + 4);
+            for (int j = 0; j < 8; ++j) w32[j] = next_u32();
+        }
+        return out;
+    };
+
+    // (a) Bit-exact / <= 1e-4 parity vs cuBLASLt across M in {1, 2, 5, 8, 9, 13, 15, 16}
+    //     and shapes covering all 4 kernel instantiations (<1,1,8>, <1,1,16>, <2,1,8>, <2,2,8>),
+    //     including odd-16-tile N=65552 (BN=32 non-multiple), static & dynamic scales,
+    //     matmul & swiglu_down, and strided y_ldc > N.
+    struct ShapeCfg {
+        const char* name;
+        int N;
+        int K;
+        bool has_static;
+        bool test_swiglu;
+    };
+    const ShapeCfg shapes[] = {
+        {"small_dyn",   512,   128,   false, true},
+        {"small_stat",  512,   128,   true,  true},
+        {"wo_dyn",      4096,  4096,  false, false},
+        {"wo_stat",     4096,  4096,  true,  false},
+        {"qkvg_dyn",    8704,  4096,  false, false},
+        {"down_dyn",    4096,  19968, false, true},
+        {"down_stat",   4096,  19968, true,  true},
+        {"gu_wide_k16", 39936, 128,   false, false},  // hits <1,1,16> for M <= 8
+        {"lm_bn32_odd", 65552, 128,   false, false},  // hits <2,2,8> for 9 <= M <= 16 with N % 32 == 16
+    };
+    constexpr int kNumShapes = static_cast<int>(sizeof(shapes) / sizeof(shapes[0]));
+
+    std::vector<std::vector<uint8_t>> host_mats(kNumShapes);
+    for (int i = 0; i < kNumShapes; ++i) {
+        host_mats[i] = make_ggml_nvfp4(shapes[i].N, shapes[i].K, 51001u + static_cast<uint32_t>(i) * 97u);
+    }
+
+    // Fallback shapes: N not multiple of 16 (136) and K = 64 (< 128).
+    constexpr int kNNon16 = 136;
+    constexpr int kK128 = 128;
+    constexpr int kN128 = 128;
+    constexpr int kK64 = 64;
+    std::vector<uint8_t> g_non16, g_k64, tmp_f, tmp_s;
+    std::vector<float> dq_non16, dq_k64;
+    const auto hw_non16 = make_weights(static_cast<size_t>(kNNon16) * kK128, 52001u, 0.25f);
+    const auto hw_k64 = make_weights(static_cast<size_t>(kN128) * kK64, 52002u, 0.25f);
+    pack_nvfp4(hw_non16, kNNon16, kK128, 0.00163f, g_non16, tmp_f, tmp_s, dq_non16);
+    pack_nvfp4(hw_k64, kN128, kK64, 0.00179f, g_k64, tmp_f, tmp_s, dq_k64);
+
+    Nvfp4LinearCtx ctx;
+    std::vector<Nvfp4Matrix> mats(kNumShapes);
+    Nvfp4Matrix m_non16{}, m_k64{};
+    for (int pass = 0; pass < 2; ++pass) {
+        ctx.begin_pass(pass, 0);
+        for (int i = 0; i < kNumShapes; ++i) {
+            const float ws = 0.00131f + 0.00011f * static_cast<float>(i);
+            const float isc = shapes[i].has_static ? 0.00047f : 0.0f;
+            mats[i] = ctx.reserve_or_upload_ggml(pass, host_mats[i].data(), shapes[i].N, shapes[i].K,
+                                                 ws, isc, shapes[i].has_static, st);
+        }
+        m_non16 = ctx.reserve_or_upload_ggml(pass, g_non16.data(), kNNon16, kK128, 0.00163f, 0.0f, false, st);
+        m_k64 = ctx.reserve_or_upload_ggml(pass, g_k64.data(), kN128, kK64, 0.00179f, 0.0f, false, st);
+    }
+    ctx.end_upload(st);
+
+    std::vector<int> nk_pairs;
+    int max_k = 0;
+    int max_n_pad128 = 0;
+    for (int i = 0; i < kNumShapes; ++i) {
+        nk_pairs.push_back(shapes[i].N);
+        nk_pairs.push_back(shapes[i].K);
+        max_k = std::max(max_k, shapes[i].K);
+        max_n_pad128 = std::max(max_n_pad128, (shapes[i].N + 127) & ~127);
+    }
+    nk_pairs.push_back(kNNon16);
+    nk_pairs.push_back(kK128);
+    nk_pairs.push_back(kN128);
+    nk_pairs.push_back(kK64);
+    const int m_buckets[] = {16, 32};
+    set_sm120_plan_for_test(1);
+    ctx.prewarm(32, max_k, max_n_pad128, nk_pairs.data(), static_cast<int>(nk_pairs.size() / 2),
+                m_buckets, 2, st, false, 1);
+
+    constexpr int kMaxTestM = 32;
+    constexpr int kExtraLdc = 133;  // deliberately non-multiple of 16
+    const size_t max_x_elems = static_cast<size_t>(kMaxTestM) * static_cast<size_t>(2 * max_k);
+    const size_t max_y_elems = static_cast<size_t>(kMaxTestM) * static_cast<size_t>(max_n_pad128 + kExtraLdc);
+    float *d_x = nullptr, *d_y_tc = nullptr, *d_y_lt = nullptr, *d_y_str = nullptr;
+    CHECK(cudaMalloc(&d_x, max_x_elems * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_y_tc, max_y_elems * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_y_lt, max_y_elems * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_y_str, max_y_elems * sizeof(float)) == cudaSuccess,
+          "P3-B cudaMalloc IO");
+
+    const int narrow_ms[] = {1, 2, 5, 8, 9, 13, 15, 16};
+    float worst_abs_mm = 0.0f;
+    float worst_abs_sw = 0.0f;
+
+    for (int si = 0; si < kNumShapes; ++si) {
+        const auto& sc = shapes[si];
+        const auto& mat = mats[si];
+        const auto h_x16 = make_weights(static_cast<size_t>(16) * static_cast<size_t>(sc.K),
+                                        53000u + static_cast<uint32_t>(si) * 31u, 0.75f);
+        std::vector<float> h_gu16;
+        if (sc.test_swiglu) {
+            h_gu16 = make_weights(static_cast<size_t>(16) * static_cast<size_t>(2 * sc.K),
+                                  54000u + static_cast<uint32_t>(si) * 31u, 0.75f);
+        }
+
+        for (int M : narrow_ms) {
+            // Prepare input: for M == 1, duplicate row 0 into row 1 so cuBLASLt at M == 2 quantizes
+            // row 0 with the exact same static/dynamic amax and g_x as M == 1.
+            if (M == 1) {
+                std::vector<float> h_x2(static_cast<size_t>(2) * sc.K);
+                std::memcpy(h_x2.data(), h_x16.data(), static_cast<size_t>(sc.K) * sizeof(float));
+                std::memcpy(h_x2.data() + sc.K, h_x16.data(), static_cast<size_t>(sc.K) * sizeof(float));
+                CHECK(cudaMemcpy(d_x, h_x2.data(), h_x2.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "P3-B H2D x2");
+            } else {
+                CHECK(cudaMemcpy(d_x, h_x16.data(), static_cast<size_t>(M) * sc.K * sizeof(float),
+                                 cudaMemcpyHostToDevice) == cudaSuccess,
+                      "P3-B H2D x");
+            }
+
+            // Reference: cuBLASLt (sm120_plan OFF).
+            set_sm120_plan_for_test(0);
+            const uint64_t before_lt = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(mat, d_x, d_y_lt, (M == 1) ? 2 : M, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == before_lt,
+                  "P3-B cuBLASLt reference must not launch narrow_tc when sm120_plan=0");
+
+            // Subject: native sm_120a narrow-M TC (sm120_plan ON).
+            set_sm120_plan_for_test(1);
+            const uint64_t before_tc = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(mat, d_x, d_y_tc, M, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == before_tc + 1,
+                  "P3-B matmul(M<=16) on sm_120 must launch narrow_tc");
+
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync matmul");
+            std::vector<float> got_tc(static_cast<size_t>(M) * sc.N);
+            std::vector<float> got_lt(static_cast<size_t>(M) * sc.N);
+            CHECK(cudaMemcpy(got_tc.data(), d_y_tc, got_tc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(got_lt.data(), d_y_lt, got_lt.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "P3-B D2H matmul");
+            const float diff = max_abs_diff_f32(got_tc, got_lt);
+            worst_abs_mm = std::max(worst_abs_mm, diff);
+            if (!(diff <= 1e-4f)) {
+                std::fprintf(stderr, "P3-B matmul mismatch shape=%s M=%d N=%d K=%d max_abs=%.3e\n",
+                             sc.name, M, sc.N, sc.K, diff);
+            }
+            CHECK(diff <= 1e-4f, "P3-B narrow_tc matmul vs cuBLASLt exceeded 1e-4");
+
+            // Strided y_ldc > N check (verify exact values in [0, N) and untouched canary in [N, y_ldc)).
+            if ((si == 0 || si == 2 || si == 8) && (M == 1 || M == 5 || M == 8 || M == 13 || M == 16)) {
+                const int y_ldc = sc.N + kExtraLdc;
+                constexpr float kCanary = -9876.25f;
+                std::vector<float> init_str(static_cast<size_t>(M) * y_ldc, kCanary);
+                CHECK(cudaMemcpy(d_y_str, init_str.data(), init_str.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                      "P3-B strided H2D canary");
+                CHECK(ctx.replay_narrow_tc_strided_for_test(mat, d_y_str, M, y_ldc, st, 0),
+                      "P3-B replay_narrow_tc_strided_for_test must succeed for valid y_ldc > N");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B strided sync");
+                std::vector<float> got_str(init_str.size());
+                CHECK(cudaMemcpy(got_str.data(), d_y_str, got_str.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "P3-B strided D2H");
+                for (int r = 0; r < M; ++r) {
+                    for (int c = 0; c < sc.N; ++c) {
+                        CHECK(got_str[static_cast<size_t>(r) * y_ldc + c] ==
+                                  got_tc[static_cast<size_t>(r) * sc.N + c],
+                              "P3-B strided narrow_tc must be bit-exact vs tight output");
+                    }
+                    for (int c = sc.N; c < y_ldc; ++c) {
+                        CHECK(got_str[static_cast<size_t>(r) * y_ldc + c] == kCanary,
+                              "P3-B strided narrow_tc overwrote canary columns [N, y_ldc)");
+                    }
+                }
+            }
+
+            // swiglu_down parity vs cuBLASLt.
+            if (sc.test_swiglu) {
+                const size_t row_gu = static_cast<size_t>(2 * sc.K);
+                if (M == 1) {
+                    std::vector<float> h_gu2(2u * row_gu);
+                    std::memcpy(h_gu2.data(), h_gu16.data(), row_gu * sizeof(float));
+                    std::memcpy(h_gu2.data() + row_gu, h_gu16.data(), row_gu * sizeof(float));
+                    CHECK(cudaMemcpy(d_x, h_gu2.data(), h_gu2.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                              cudaSuccess,
+                          "P3-B H2D gu2");
+                } else {
+                    CHECK(cudaMemcpy(d_x, h_gu16.data(), static_cast<size_t>(M) * row_gu * sizeof(float),
+                                     cudaMemcpyHostToDevice) == cudaSuccess,
+                          "P3-B H2D gu");
+                }
+                set_sm120_plan_for_test(0);
+                const uint64_t sw_lt0 = ctx.narrow_tc_launches_for_test();
+                ctx.swiglu_down(mat, d_x, d_y_lt, nullptr, (M == 1) ? 2 : M, sc.K, st, 0);
+                CHECK(ctx.narrow_tc_launches_for_test() == sw_lt0,
+                      "P3-B swiglu_down cuBLASLt reference must not launch narrow_tc");
+
+                set_sm120_plan_for_test(1);
+                const uint64_t sw_tc0 = ctx.narrow_tc_launches_for_test();
+                ctx.swiglu_down(mat, d_x, d_y_tc, nullptr, M, sc.K, st, 0);
+                CHECK(ctx.narrow_tc_launches_for_test() == sw_tc0 + 1,
+                      "P3-B swiglu_down(M<=16) on sm_120 must launch narrow_tc");
+
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync swiglu");
+                CHECK(cudaMemcpy(got_tc.data(), d_y_tc, got_tc.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess &&
+                          cudaMemcpy(got_lt.data(), d_y_lt, got_lt.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                      "P3-B D2H swiglu");
+                const float sw_diff = max_abs_diff_f32(got_tc, got_lt);
+                worst_abs_sw = std::max(worst_abs_sw, sw_diff);
+                if (!(sw_diff <= 1e-4f)) {
+                    std::fprintf(stderr, "P3-B swiglu_down mismatch shape=%s M=%d N=%d K=%d max_abs=%.3e\n",
+                                 sc.name, M, sc.N, sc.K, sw_diff);
+                }
+                CHECK(sw_diff <= 1e-4f, "P3-B narrow_tc swiglu_down vs cuBLASLt exceeded 1e-4");
+            }
+        }
+    }
+    std::printf("  [P3-B parity vs cuBLASLt: 9 shapes x 8 Ms, static+dyn, strided y_ldc] max_abs_mm=%.3e max_abs_sw=%.3e PASS\n",
+                worst_abs_mm, worst_abs_sw);
+
+    // (b) CUDA Graph capture + 3-round input-mutating replay across all 4 kernel variants & swiglu_down.
+    {
+        set_sm120_plan_for_test(1);
+        float *dx_128 = nullptr, *dx_4k = nullptr, *dgu_128 = nullptr;
+        float *dy_m1 = nullptr, *dy_m5 = nullptr, *dy_m8w = nullptr, *dy_m13 = nullptr, *dy_m16w = nullptr, *dy_sw7 = nullptr;
+        CHECK(cudaMalloc(&dx_128, static_cast<size_t>(16) * 128u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dx_4k, static_cast<size_t>(16) * 4096u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dgu_128, static_cast<size_t>(7) * 256u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dy_m1, static_cast<size_t>(1) * 4096u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dy_m5, static_cast<size_t>(5) * 4096u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dy_m8w, static_cast<size_t>(8) * 39936u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dy_m13, static_cast<size_t>(13) * 8704u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dy_m16w, static_cast<size_t>(16) * 65552u * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dy_sw7, static_cast<size_t>(7) * 512u * sizeof(float)) == cudaSuccess,
+              "P3-B graph alloc");
+
+        auto run_graph_ops = [&]() {
+            ctx.matmul(mats[2], dx_4k, dy_m1, 1, st, 0, false);        // <1,1,8> M=1 dyn
+            ctx.matmul(mats[3], dx_4k, dy_m5, 5, st, 0, false);        // <1,1,8> M=5 stat
+            ctx.matmul(mats[7], dx_128, dy_m8w, 8, st, 0, false);      // <1,1,16> M=8 wide dyn
+            ctx.matmul(mats[4], dx_4k, dy_m13, 13, st, 0, false);      // <2,1,8> M=13 dyn
+            ctx.matmul(mats[8], dx_128, dy_m16w, 16, st, 0, false);    // <2,2,8> M=16 odd-32 wide dyn
+            ctx.swiglu_down(mats[0], dgu_128, dy_sw7, nullptr, 7, 128, st, 0);  // <1,1,8> M=7 swiglu dyn
+        };
+        const size_t n1 = 4096u, n2 = 5u * 4096u, n3 = 8u * 39936u, n4 = 13u * 8704u, n5 = 16u * 65552u, n6 = 7u * 512u;
+        auto read_graph_out = [&]() {
+            std::vector<float> out(n1 + n2 + n3 + n4 + n5 + n6);
+            size_t off = 0;
+            CHECK(cudaMemcpy(out.data() + off, dy_m1, n1 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "g1");
+            off += n1;
+            CHECK(cudaMemcpy(out.data() + off, dy_m5, n2 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "g2");
+            off += n2;
+            CHECK(cudaMemcpy(out.data() + off, dy_m8w, n3 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "g3");
+            off += n3;
+            CHECK(cudaMemcpy(out.data() + off, dy_m13, n4 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "g4");
+            off += n4;
+            CHECK(cudaMemcpy(out.data() + off, dy_m16w, n5 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "g5");
+            off += n5;
+            CHECK(cudaMemcpy(out.data() + off, dy_sw7, n6 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "g6");
+            return out;
+        };
+
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        const uint64_t cap_before = ctx.narrow_tc_launches_for_test();
+        CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "P3-B begin capture");
+        run_graph_ops();
+        CHECK(cudaStreamEndCapture(st, &gr) == cudaSuccess &&
+                  cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0) == cudaSuccess,
+              "P3-B end/instantiate capture");
+        cudaGraphDestroy(gr);
+        CHECK(ctx.narrow_tc_launches_for_test() == cap_before + 6,
+              "P3-B CUDA Graph capture must record all 6 narrow_tc launches");
+
+        for (int round = 0; round < 3; ++round) {
+            const float amp = 0.45f + 0.55f * static_cast<float>(round);
+            const auto hx128 = make_weights(16u * 128u, 55000u + static_cast<uint32_t>(round) * 41u, amp);
+            const auto hx4k = make_weights(16u * 4096u, 55100u + static_cast<uint32_t>(round) * 41u, amp);
+            const auto hgu = make_weights(7u * 256u, 55200u + static_cast<uint32_t>(round) * 41u, amp);
+            CHECK(cudaMemcpy(dx_128, hx128.data(), hx128.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(dx_4k, hx4k.data(), hx4k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(dgu_128, hgu.data(), hgu.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P3-B graph round H2D");
+            CHECK(cudaGraphLaunch(gx, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess,
+                  "P3-B graph replay");
+            const auto got_graph = read_graph_out();
+            run_graph_ops();
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B graph eager");
+            const auto got_eager = read_graph_out();
+            CHECK(max_abs_diff_f32(got_graph, got_eager) == 0.0f,
+                  "P3-B CUDA Graph replay must be bit-exact vs eager across all 3 rounds");
+        }
+        cudaGraphExecDestroy(gx);
+        cudaFree(dx_128); cudaFree(dx_4k); cudaFree(dgu_128);
+        cudaFree(dy_m1); cudaFree(dy_m5); cudaFree(dy_m8w); cudaFree(dy_m13); cudaFree(dy_m16w); cudaFree(dy_sw7);
+        std::printf("  [P3-B CUDA Graph capture + 3-round replay (all 4 kernel variants + swiglu_down)] max_abs=0.0 PASS\n");
+    }
+
+    // (c) Fallback & boundary guards: M=17 / M=32 / N%16!=0 / K=64 / y_ldc<N / SM120_PLAN=0 / AUTOTUNE=0.
+    {
+        auto cpu_gemm_ref = [](const std::vector<float>& X, const std::vector<float>& W, int M, int N, int Kin) {
+            std::vector<float> Y(static_cast<size_t>(M) * N, 0.0f);
+            for (int r = 0; r < M; ++r) {
+                for (int o = 0; o < N; ++o) {
+                    double s = 0.0;
+                    for (int k = 0; k < Kin; ++k) {
+                        s += static_cast<double>(X[static_cast<size_t>(r) * Kin + k]) *
+                             static_cast<double>(W[static_cast<size_t>(o) * Kin + k]);
+                    }
+                    Y[static_cast<size_t>(r) * N + o] = static_cast<float>(s);
+                }
+            }
+            return Y;
+        };
+
+        set_sm120_plan_for_test(1);
+
+        // Direct guard rejection on out-of-contract arguments (M=0, M=17, y_ldc < N, N%16!=0, K=64).
+        CHECK(!ctx.replay_narrow_tc_strided_for_test(mats[0], d_y_str, 0, shapes[0].N, st, 0),
+              "P3-B must reject M=0");
+        CHECK(!ctx.replay_narrow_tc_strided_for_test(mats[0], d_y_str, 17, shapes[0].N, st, 0),
+              "P3-B must reject M=17");
+        CHECK(!ctx.replay_narrow_tc_strided_for_test(mats[0], d_y_str, 8, shapes[0].N - 1, st, 0),
+              "P3-B must reject y_ldc < N");
+        CHECK(!ctx.replay_narrow_tc_strided_for_test(m_non16, d_y_str, 8, kNNon16, st, 0),
+              "P3-B must reject N not multiple of 16");
+        CHECK(!ctx.replay_narrow_tc_strided_for_test(m_k64, d_y_str, 8, kN128, st, 0),
+              "P3-B must reject K=64 (< 128)");
+
+        // M=17 (for_each_m_slice -> 16 + 1) parity vs cuBLASLt + M=32 clean cuBLASLt fallback (0 narrow_tc launches).
+        {
+            const auto hx32 = make_weights(32u * 128u, 56001u, 0.7f);
+            CHECK(cudaMemcpy(d_x, hx32.data(), hx32.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P3-B H2D M32");
+
+            set_sm120_plan_for_test(0);
+            ctx.matmul(mats[0], d_x, d_y_lt, 17, st, 0, false);
+            set_sm120_plan_for_test(1);
+            const uint64_t l_m17 = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(mats[0], d_x, d_y_tc, 17, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == l_m17 + 2,
+                  "P3-B M=17 slices into (16, 1) and uses narrow_tc for both slices");
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync M17");
+            std::vector<float> y17_tc(17u * 512u), y17_lt(17u * 512u);
+            CHECK(cudaMemcpy(y17_tc.data(), d_y_tc, y17_tc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(y17_lt.data(), d_y_lt, y17_lt.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "P3-B D2H M17");
+            CHECK(max_abs_diff_f32(y17_tc, y17_lt) <= 1e-4f, "P3-B M=17 sliced output vs cuBLASLt exceeded 1e-4");
+
+            const uint64_t l_m32 = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(mats[0], d_x, d_y_tc, 32, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == l_m32,
+                  "P3-B M=32 must fall back to cuBLASLt with 0 narrow_tc launches");
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync M32");
+        }
+
+        // N=136 (non-16) and K=64 (< 128) must fall back to cuBLASLt cleanly and match CPU ref.
+        for (int M : {8, 16}) {
+            const auto hx_n16 = make_weights(static_cast<size_t>(M) * kK128, 56100u + static_cast<uint32_t>(M), 0.7f);
+            CHECK(cudaMemcpy(d_x, hx_n16.data(), hx_n16.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P3-B H2D non16");
+            const uint64_t l0 = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(m_non16, d_x, d_y_tc, M, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == l0,
+                  "P3-B N=136 must fall back to cuBLASLt with 0 narrow_tc launches");
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync non16");
+            std::vector<float> got(static_cast<size_t>(M) * kNNon16);
+            CHECK(cudaMemcpy(got.data(), d_y_tc, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "P3-B D2H non16");
+            float mx = 0.0f;
+            double rr = 0.0;
+            CHECK(cos_and_stats(got, cpu_gemm_ref(hx_n16, dq_non16, M, kNNon16, kK128), mx, rr) > 0.990 && rr < 0.14,
+                  "P3-B N=136 cuBLASLt fallback parity diverged");
+
+            const auto hx_k64 = make_weights(static_cast<size_t>(M) * kK64, 56200u + static_cast<uint32_t>(M), 0.7f);
+            CHECK(cudaMemcpy(d_x, hx_k64.data(), hx_k64.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P3-B H2D k64");
+            const uint64_t l1 = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(m_k64, d_x, d_y_tc, M, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == l1,
+                  "P3-B K=64 must fall back to cuBLASLt with 0 narrow_tc launches");
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync k64");
+            std::vector<float> got64(static_cast<size_t>(M) * kN128);
+            CHECK(cudaMemcpy(got64.data(), d_y_tc, got64.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "P3-B D2H k64");
+            CHECK(cos_and_stats(got64, cpu_gemm_ref(hx_k64, dq_k64, M, kN128, kK64), mx, rr) > 0.990 && rr < 0.14,
+                  "P3-B K=64 cuBLASLt fallback parity diverged");
+        }
+
+        // STRATA_CUDA_MUSE_NVFP4_SM120_PLAN=0 (override=0) & STRATA_CUDA_AUTOTUNE=0 rollback to cuBLASLt.
+        {
+            const auto hx8 = make_weights(8u * 128u, 56301u, 0.7f);
+            CHECK(cudaMemcpy(d_x, hx8.data(), hx8.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P3-B H2D rb");
+
+            set_sm120_plan_for_test(0);
+            const uint64_t l_p0 = ctx.narrow_tc_launches_for_test();
+            ctx.matmul(mats[0], d_x, d_y_tc, 8, st, 0, false);
+            CHECK(ctx.narrow_tc_launches_for_test() == l_p0,
+                  "P3-B SM120_PLAN=0 must roll back to cuBLASLt");
+
+            if (!std::getenv("STRATA_CUDA_MUSE_NVFP4_SM120_PLAN")) {
+                set_sm120_plan_for_test(-1);
+                ScopedCudaAutotuneOverride at_off(0);
+                const uint64_t l_at0 = ctx.narrow_tc_launches_for_test();
+                ctx.matmul(mats[0], d_x, d_y_tc, 8, st, 0, false);
+                CHECK(ctx.narrow_tc_launches_for_test() == l_at0,
+                      "P3-B STRATA_CUDA_AUTOTUNE=0 must roll back to cuBLASLt");
+            }
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync rb");
+        }
+        std::printf("  [P3-B fallback & boundary guards: M=17/32, N=136, K=64, y_ldc<N, SM120_PLAN=0, AUTOTUNE=0] PASS\n");
+    }
+
+    cudaFree(d_x);
+    cudaFree(d_y_tc);
+    cudaFree(d_y_lt);
+    cudaFree(d_y_str);
+    cudaStreamDestroy(st);
+}
 #endif
 
 void run_all([[maybe_unused]] const std::string& tmp) {
@@ -2905,6 +3381,7 @@ void run_all([[maybe_unused]] const std::string& tmp) {
     test_wave2_track3_native_nvfp4(tmp);
     test_wave2_track4_step_df2_taps(tmp);
     test_ada_sm89_nvfp4_dense(tmp);
+    test_p3b_sm120_narrow_tc();
 #else
     std::printf("[Wave 2 T3/T4 + Ada sm_89] SKIP (non-CUDA build)\n");
 #endif

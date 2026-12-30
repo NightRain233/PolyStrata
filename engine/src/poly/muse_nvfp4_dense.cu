@@ -42,6 +42,10 @@
 #  define STRATA_MUSE_NVFP4_DENSE_ENABLED 0
 #endif
 
+#if STRATA_MUSE_NVFP4_DENSE_ENABLED
+#  include "muse_nvfp4_narrow_tc.cuh"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -57,6 +61,7 @@ namespace {
 
 std::atomic<int> g_enabled_override{-1};
 std::atomic<int> g_head_f32_override{-1};
+std::atomic<int> g_sm120_plan_override{-1};
 
 }  // namespace
 
@@ -98,8 +103,14 @@ bool head_f32_enabled() noexcept {
     return ov > 0;
 }
 
+void set_sm120_plan_for_test(int mode) noexcept {
+    g_sm120_plan_override.store(mode, std::memory_order_relaxed);
+}
+
 bool sm120_plan_enabled(int sm_count) noexcept {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    const int ov = g_sm120_plan_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
     static const int env = strata::poly::env::env_tri("STRATA_CUDA_MUSE_NVFP4_SM120_PLAN");
     if (env == 0) return false;
     if (env > 0) return true;
@@ -132,6 +143,10 @@ size_t Nvfp4LinearCtx::arena_bytes() const noexcept { return 0; }
 size_t Nvfp4LinearCtx::scratch_bytes() const noexcept { return 0; }
 int Nvfp4LinearCtx::sm_count() const noexcept { return 0; }
 bool Nvfp4LinearCtx::sm120_plan_active() const noexcept { return false; }
+uint64_t Nvfp4LinearCtx::narrow_tc_launches_for_test() const noexcept { return 0; }
+bool Nvfp4LinearCtx::replay_narrow_tc_strided_for_test(const Nvfp4Matrix&, float*, int, int, void*, int) {
+    return false;
+}
 
 Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml(int, const void*, int, int, float, float, bool, void*) {
     return {};
@@ -991,6 +1006,9 @@ inline void for_each_m_slice(int M, Fn&& fn) {
 struct Nvfp4LinearCtx::Impl {
     int device = 0;
     int sm_count = 0;
+    int cc_major = 0;
+    int narrow_tc_ok = -1;
+    uint64_t narrow_tc_launches = 0;
     cublasLtHandle_t lt = nullptr;
 
     uint8_t* d_arena = nullptr;
@@ -1041,6 +1059,9 @@ struct Nvfp4LinearCtx::Impl {
         arena_at = 0;
         static_alpha_at = 0;
         sm_count = 0;
+        cc_major = 0;
+        narrow_tc_ok = -1;
+        narrow_tc_launches = 0;
         if (lt) { cublasLtDestroy(lt); lt = nullptr; }
     }
 
@@ -1052,6 +1073,17 @@ struct Nvfp4LinearCtx::Impl {
             } else {
                 (void) cudaGetLastError();
             }
+        }
+        if (cc_major <= 0) {
+            int maj = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && maj > 0) {
+                cc_major = maj;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (narrow_tc_ok < 0 && cc_major > 0) {
+            narrow_tc_ok = (cc_major == 12 && muse_nvfp4_narrow_tc::kernels_available()) ? 1 : 0;
         }
     }
 
@@ -1438,6 +1470,16 @@ struct Nvfp4LinearCtx::Impl {
         const float* d_beta = d_consts;  // 0.0f
 
         auto run_one = [&](const Nvfp4Matrix& mat, float* y_dst, int y_ldc) {
+            if (sm120_plan_enabled(sm_count) && cc_major == 12 && narrow_tc_ok == 1 &&
+                m_slice >= 1 && m_slice <= 16 &&
+                muse_nvfp4_narrow_tc::try_launch(mat.d_fp4, mat.d_sf, sl.d_x_fp4, sl.d_x_sf,
+                                                 y_dst, d_alpha_ptr, m_slice, mat.n_out, mat.n_in,
+                                                 mat.k_sc_pad16, y_ldc, st)) {
+                ck_cuda(cudaGetLastError(), "nvfp4_narrow_tc");
+                ++narrow_tc_launches;
+                return;
+            }
+
             const bool can_direct = (m_slice == m_gemm) && ((y_ldc & 3) == 0);
             if (can_direct) {
                 const LtPlan& pl = get_or_build_nv4_plan(m_gemm, mat.n_out, mat.n_in, y_ldc, s);
@@ -1531,6 +1573,28 @@ int Nvfp4LinearCtx::sm_count() const noexcept {
 
 bool Nvfp4LinearCtx::sm120_plan_active() const noexcept {
     return impl_ && sm120_plan_enabled(impl_->sm_count);
+}
+
+uint64_t Nvfp4LinearCtx::narrow_tc_launches_for_test() const noexcept {
+    return impl_ ? impl_->narrow_tc_launches : 0;
+}
+
+bool Nvfp4LinearCtx::replay_narrow_tc_strided_for_test(const Nvfp4Matrix& w, float* d_y, int M, int y_ldc,
+                                                       void* stream, int slot) {
+    if (!impl_ || !w.valid()) return false;
+    impl_->ensure_sm_count();
+    if (!sm120_plan_enabled(impl_->sm_count) || impl_->cc_major != 12 || impl_->narrow_tc_ok != 1) return false;
+    const int s = (slot == 1) ? 1 : 0;
+    ScratchSlot& sl = impl_->slots[s];
+    const float* d_alpha_ptr = (w.has_in_scale && w.d_static_alpha) ? w.d_static_alpha : sl.d_dyn_alpha;
+    if (!muse_nvfp4_narrow_tc::try_launch(w.d_fp4, w.d_sf, sl.d_x_fp4, sl.d_x_sf,
+                                          d_y, d_alpha_ptr, M, w.n_out, w.n_in,
+                                          w.k_sc_pad16, y_ldc, as_stream(stream))) {
+        return false;
+    }
+    ck_cuda(cudaGetLastError(), "nvfp4_narrow_tc_strided");
+    ++impl_->narrow_tc_launches;
+    return true;
 }
 
 void Nvfp4LinearCtx::begin_pass(int pass, int device) {
