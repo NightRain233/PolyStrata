@@ -297,6 +297,7 @@ std::string take_pictures_impl(const std::string& path, int32_t pad, int n_embd,
         int rec_cnt = 0;
         std::string ferr = read_sve_file(path, 0, rec_cnt);
         if (!ferr.empty()) return ferr;
+        if (rec_cnt == 0) return "empty embeddings file " + path;
     }
 
     size_t i = 0;
@@ -348,16 +349,17 @@ std::vector<ImageT> clip_images_to_prefix(const std::vector<ImageT>& images, int
     return out;
 }
 
-// Parses `PROBE_PREFIX [image_pad=<pad>] [img_meta=<n>:<nx>:<key16>[,...]] (<id,id,...> | bin=<N>)`.
+// Parses `PROBE_PREFIX [image_pad=<pad>] [img_meta=<n>:<nx>:<key16>[,...]] [pos3d=<spec>] (<id,id,...> | bin=<N>)`.
 // When binary tokens were read (`bin_ids` non-empty), `Lines::read()` strips `" bin=<N>"`, so a text-only
 // binary probe arrives as bare `"PROBE_PREFIX"`.
 template<class ParseIdsFn>
 std::string parse_probe_prefix_impl(const std::string& line, int32_t& pad, std::vector<ImageMeta>& metas,
                                     std::vector<int32_t>& ids, const std::vector<int32_t>* bin_ids,
-                                    ParseIdsFn&& parse_ids_fn) {
+                                    ParseIdsFn&& parse_ids_fn, std::string* pos3d_spec = nullptr) {
     pad = -1;
     metas.clear();
     ids.clear();
+    if (pos3d_spec) pos3d_spec->clear();
     const bool has_bin = (bin_ids != nullptr && !bin_ids->empty());
     if (line == "PROBE_PREFIX") {
         if (!has_bin) return "expected PROBE_PREFIX arguments";
@@ -388,6 +390,9 @@ std::string parse_probe_prefix_impl(const std::string& line, int32_t& pad, std::
         } else if (key == "img_meta") {
             saw_meta = true;
             if (!parse_img_meta(v, metas)) return "bad img_meta";
+        } else if (key == "pos3d") {
+            if (*v == '\0') return "bad pos3d";
+            if (pos3d_spec) *pos3d_spec = v;
         } else {
             return "unknown option " + key;
         }

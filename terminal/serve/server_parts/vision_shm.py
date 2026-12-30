@@ -630,6 +630,62 @@ class VisionShmEntry:
             finally:
                 mm.close()
 
+    def read_sve1_records(self) -> list[tuple[int, int, int]]:
+        """Read all SVE1 record `(n, nx, ny)` headers without copying float payloads."""
+        total = int(self.nbytes)
+        if total < 20:
+            raise ValueError(f"truncated SVE1 shm {self.name}")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"VisionShmEntry {self.name} already closed")
+            handle = self._handle
+        recs: list[tuple[int, int, int]] = []
+        if os.name == "nt":
+            ptr = _MapViewOfFile(handle, _FILE_MAP_READ, 0, 0, total)
+            if not ptr:
+                err = ctypes.get_last_error()
+                raise OSError(f"MapViewOfFile({self.name}) failed ({err})")
+            try:
+                off = 0
+                while off < total:
+                    if total - off < 20:
+                        raise ValueError(f"truncated SVE1 header in shm {self.name}")
+                    magic, n, nx, ny, n_embd = struct.unpack("<5i", ctypes.string_at(ptr + off, 20))
+                    if magic != _SVE1_MAGIC or n < 1 or nx < 1 or ny < 1 or nx * ny != n or n_embd < 1:
+                        raise ValueError(f"bad SVE1 header in shm {self.name}")
+                    payload = n * n_embd * 4
+                    if total - off - 20 < payload:
+                        raise ValueError(f"short SVE1 payload in shm {self.name}")
+                    recs.append((int(n), int(nx), int(ny)))
+                    off += 20 + payload
+            finally:
+                _UnmapViewOfFile(ptr)
+        else:
+            fd = _posix_lib.shm_open(self.name.encode("utf-8"), os.O_RDONLY)
+            if fd < 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), self.name)
+            try:
+                mm = mmap.mmap(fd, total, mmap.MAP_SHARED, mmap.PROT_READ)
+            finally:
+                os.close(fd)
+            try:
+                off = 0
+                while off < total:
+                    if total - off < 20:
+                        raise ValueError(f"truncated SVE1 header in shm {self.name}")
+                    magic, n, nx, ny, n_embd = struct.unpack("<5i", mm[off:off + 20])
+                    if magic != _SVE1_MAGIC or n < 1 or nx < 1 or ny < 1 or nx * ny != n or n_embd < 1:
+                        raise ValueError(f"bad SVE1 header in shm {self.name}")
+                    payload = n * n_embd * 4
+                    if total - off - 20 < payload:
+                        raise ValueError(f"short SVE1 payload in shm {self.name}")
+                    recs.append((int(n), int(nx), int(ny)))
+                    off += 20 + payload
+            finally:
+                mm.close()
+        return recs
+
     def read_bytes(self) -> bytes:
         with self._lock:
             if self._closed:

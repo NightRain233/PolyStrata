@@ -808,12 +808,14 @@ bool VitCpu::Impl::load_minicpmv(const Gguf& gg, std::string& err) {
         !read_f(gg, "mm.input_norm.bias", mmn_b, err) || !read_m(gg, "mm.up.weight", mm_up, err) || !read_f(gg, "mm.up.bias", mm_up_b, err) ||
         !read_m(gg, "mm.down.weight", mm_down, err) || !read_f(gg, "mm.down.bias", mm_down_b, err))
         return false;
+    const char* fc1 = g.swapped_ffn_names ? "ffn_down" : "ffn_up";
+    const char* fc2 = g.swapped_ffn_names ? "ffn_up" : "ffn_down";
     mlayers.assign((size_t) g.layers, MiniLayer{});
     for (int il = 0; il < g.layers; ++il) {
         MiniLayer& L = mlayers[(size_t) il];
         const std::string p = "v.blk." + std::to_string(il) + ".";
-        if (!attn(p, L) || !read_f(gg, p + "ln2.weight", L.ln2_w, err) || !read_f(gg, p + "ln2.bias", L.ln2_b, err) || !read_m(gg, p + "ffn_up.weight", L.up, err) ||
-            !read_f(gg, p + "ffn_up.bias", L.up_b, err) || !read_m(gg, p + "ffn_down.weight", L.down, err) || !read_f(gg, p + "ffn_down.bias", L.down_b, err))
+        if (!attn(p, L) || !read_f(gg, p + "ln2.weight", L.ln2_w, err) || !read_f(gg, p + "ln2.bias", L.ln2_b, err) || !read_m(gg, p + fc1 + ".weight", L.up, err) ||
+            !read_f(gg, p + fc1 + ".bias", L.up_b, err) || !read_m(gg, p + fc2 + ".weight", L.down, err) || !read_f(gg, p + fc2 + ".bias", L.down_b, err))
             return false;
     }
     return true;
