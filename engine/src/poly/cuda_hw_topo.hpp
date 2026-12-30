@@ -446,9 +446,9 @@ struct CudaTierDefaults {
     bool win_tiered_cold_cache = false;     // Win11 8G/32G >10 GiB DirectIO 10 GiB bulk_pin + skip cold mapper
 
     // Phase 4b/4c graduated Bucket A integer/scalar fields
-    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
+    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
-    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 512 on sm89-24g-linux-partial)
+    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 128 on sm89-24g-linux-partial)
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
@@ -1191,8 +1191,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_moe_agg = true;
         d.cuda_moe_kquant_tc = true;
         d.cuda_agg_ring_stage = 3;
-        d.cuda_agg_ring_stage_cap_mib = 512;
-        d.cuda_agg_win_outer = 20480;
+        d.cuda_agg_ring_stage_cap_mib = 128;
+        d.cuda_agg_win_outer = 32768;
         d.cuda_agg_embed_bcast = true;
         d.cuda_agg_defer_save = true;
         d.bulk_pin_mirror = true;

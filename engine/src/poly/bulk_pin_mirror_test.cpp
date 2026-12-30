@@ -1170,6 +1170,69 @@ void test_win_tiered_cold_cache_cap_and_mapper_policy() {
     expect(!should_skip_bulk_pin_cold_mapper(true, true), "skip_cold_mapper(true, true) -> false (--lock-experts preserved)");
 }
 
+void test_bulk_pin_kv_growth_margin_bytes() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr size_t kCap = 640 * kMiB;
+
+    // Disabled / all_cached / split / RAM < 48 GiB / invalid dims -> 0.
+    expect(bulk_pin_kv_growth_margin_bytes(false, true, false, false, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: !bulk_pin_cuda_agg_loan -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, false, false, false, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: !cuda_moe_agg_on -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, true, false, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: all_cached -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, true, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: split -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 40 * kMiB, 48 * kGiB - 1) == 0,
+           "kv_margin: RAM 48G-1 -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 40 * kMiB, 32 * kGiB) == 0,
+           "kv_margin: RAM 32G -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 0, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: max_context=0 -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 0, 64 * kGiB) == 0,
+           "kv_margin: kv_step_b=0 -> 0");
+
+    // Exact 48 GiB boundary and scaling up to min(max_context, 65536), capped at 640 MiB.
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 16384, 40 * kMiB, 48 * kGiB) == 160 * kMiB,
+           "kv_margin: 16K ctx @ 40 MiB/4K step -> 160 MiB");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 40 * kMiB, 48 * kGiB) == kCap,
+           "kv_margin: 64K ctx @ 40 MiB/4K step -> 640 MiB cap");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 262144, 24 * kMiB, 64 * kGiB) == 384 * kMiB,
+           "kv_margin: 256K ctx clamps token horizon to 65536 (16 * 24 = 384 MiB)");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 131072, 64 * kMiB, 64 * kGiB) == kCap,
+           "kv_margin: 128K ctx @ 64 MiB/4K step capped at 640 MiB");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 20 * kMiB, 64 * kGiB, 1024) == kCap,
+           "kv_margin: batch kv_grow=1024 capped at 640 MiB");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, std::numeric_limits<size_t>::max(),
+                                           64 * kGiB) == kCap,
+           "kv_margin: SIZE_MAX kv_step_b saturates cleanly to 640 MiB");
+
+    // Verify kept_lent_bytes_out tracks exact pinned lent-expert bytes (excluding cold bytes) and clears on reset.
+    {
+        BulkPinLayerInput l0{};
+        l0.il = 0;
+        l0.gu_step = 2 * kMiB;
+        l0.d_bytes = 1 * kMiB;
+        for (int e = 0; e < 5; ++e) l0.cold_experts.push_back(e);
+        for (int e = 5; e < 9; ++e) l0.lent_experts.push_back(e);  // 4 lent * 3 MiB = 12 MiB
+        const BulkPinPlan p = plan_bulk_pin_mirror({l0}, 1 * kGiB, 8, 4096);
+        size_t kc = 0, kl = 0, us = 0, kl_bytes = 0;
+        plan_bulk_pin_keep_prefix(p, p.slabs.size(), kc, kl, &us, &kl_bytes);
+        expect(kc == 5 && kl == 4 && kl_bytes == 12 * kMiB,
+               "keep_prefix kept_lent_bytes_out counts exact lent bytes (excluding cold bytes)");
+        size_t kc0 = 0, kl0 = 0, us0 = 0, kl_bytes0 = 999;
+        plan_bulk_pin_keep_prefix(p, 0, kc0, kl0, &us0, &kl_bytes0);
+        expect(kl_bytes0 == 0, "keep_prefix with 0 slabs resets kept_lent_bytes_out to 0");
+
+        BulkPinMirror m{};
+        m.total_bytes = 27 * kMiB;
+        m.lent_bytes = kl_bytes;
+        m.clear_metadata();
+        expect(m.total_bytes == 0 && m.lent_bytes == 0, "BulkPinMirror::clear_metadata resets lent_bytes");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -1186,6 +1249,7 @@ int main() {
     test_resolve_swap_rank_thresholds();
     test_cuda_agg_loan_bytes_and_mirror_plan();
     test_win_tiered_cold_cache_cap_and_mapper_policy();
+    test_bulk_pin_kv_growth_margin_bytes();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;

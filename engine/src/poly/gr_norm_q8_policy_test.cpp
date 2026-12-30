@@ -334,6 +334,44 @@ int main() {
     }
 #endif
 
+    // Pure should_use_prefill_bf16_act() checks including layer_major_read=true (!in_co_read allowed; guards still block).
+    {
+        using strata::poly::should_use_prefill_bf16_act;
+        check(should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false, true,
+                                          false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & !in_co_read -> ON");
+        check(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, true, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & in_co_read=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, false, true, false, false, false, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & dump=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, true, false, false, false, false, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & recording=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, false, false, true, false, false, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & split=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, false, false, false, false, true, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & has_cvec=true -> OFF");
+    }
+
+    // Deferred-scratch TTRACE contract: when gr_up_tc_ready(..., allow_deferred_scratch=true) treats
+    // not-yet-mapped gr_wup_ as aligned, valid q8_planes w.up passes while misaligned/bad w.up still fails.
+    {
+        constexpr bool kAllowDeferredScratch = true;
+        check(gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, /*w_up_aligned16=*/true,
+                                       /*gr_wup_aligned16=*/kAllowDeferredScratch),
+              "deferred-scratch TTRACE: valid q8_planes w.up passes without false gr_up_tc_ineligible");
+        check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, /*w_up_aligned16=*/false,
+                                        /*gr_wup_aligned16=*/kAllowDeferredScratch),
+              "deferred-scratch TTRACE: misaligned q8_planes w.up still reports gr_up_tc_ineligible");
+        check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 48, /*w_up_aligned16=*/true,
+                                        /*gr_wup_aligned16=*/kAllowDeferredScratch),
+              "deferred-scratch TTRACE: invalid q8_planes w.up shape still reports gr_up_tc_ineligible");
+    }
+
     std::printf("poly_gr_norm_q8_policy_test: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

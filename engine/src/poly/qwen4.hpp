@@ -834,7 +834,7 @@ private:
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
                      const float* rs = nullptr, const float* w_norm = nullptr,
                      bool emit_xn_q8p = false, bool skip_mixed = false, bool emit_xn_bf16 = false);
-    bool gr_up_tc_ready(const GrWeights& w, int n) const;
+    bool gr_up_tc_ready(const GrWeights& w, int n, bool allow_deferred_scratch = false) const;
     bool gr_up_fusable(const GrWeights& w, int n) const;
     bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
     bool gr_planes_mma_active_for(const GrWeights& w, int n) const noexcept;

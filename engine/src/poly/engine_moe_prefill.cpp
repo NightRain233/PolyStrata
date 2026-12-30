@@ -4019,6 +4019,48 @@ void Engine::cuda_agg_give() {
     }
 }
 
+int Engine::plan_cuda_agg_read_win_outer_cap(int prompt_tokens, int n_co, bool direct_quant) const {
+    if (cuda_agg_win_outer_cap_ <= 0) return 0;
+    CudaAggBorrowBudget b{};
+    b.prompt_tokens = prompt_tokens;
+    b.base_win_outer_cap = cuda_agg_win_outer_cap_;
+    b.max_rows = rows_;
+    b.is_solo_no_active_decode = (n_co == 0) && !has_other_active_seq();
+    b.has_pinned_mirror = !mirror_of_.empty() || !bulk_pin_empty();
+    b.resident_cache_bytes = expert_cache_bytes();
+    b.bulk_pin_lent_bytes = bulk_pin_lent_bytes();
+    if (cuda_agg_win_outer_cap_ > 20480) {
+        size_t free_b = 0, total_b = 0;
+        if (pool_on_) free_b = vpool_bytes();
+        else {
+            const bool had_err = (cudaPeekAtLastError() != cudaSuccess);
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                free_b = linux_hip_uma_clamp_free(
+                    cuda_uma_clamp_free(vram_physical_ ? sizing_free_bytes(wddm_clamp_free_bytes(free_b))
+                                                       : wddm_clamp_free_bytes(free_b),
+                                        total_b),
+                    false);
+                const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+                free_b = free_b > quarter ? free_b - quarter : 0u;
+            } else {
+                if (!had_err) (void) cudaGetLastError();
+                free_b = 0;
+            }
+        }
+        b.free_vram_bytes = detail::bulk_pin_sat_add(free_b, cuda_agg_map_.mapped);
+        const int tail_f = agg_tail_state_floats(), rr_ref = std::max(1, rows_);
+        const int tab_rr = cuda_agg_tab_rr_cap(rows_ * n_used_, /*win_outer=*/true, direct_quant);
+        const size_t xq_tok = (Mmq::q8_bytes(rr_ref, n_embd_) + (size_t) rr_ref - 1u) / (size_t) rr_ref;
+        b.per_tok_bytes = cuda_agg_win_outer_per_tok_bytes(streams(), n_embd_, tail_f, n_used_, xq_tok, direct_quant);
+        const CudaAggVramLayout ref_lay = compute_cuda_agg_vram_layout(
+            cuda_agg_win_outer_cap_, n_embd_, tail_f, n_used_, n_expert_, tab_rr, (size_t) Mmq::kIdsTail, 0u,
+            /*single_window=*/false, (cuda_agg_win_outer_cap_ + 255) / 256, 0u, /*win_outer=*/true, false);
+        const size_t snap_b = cuda_agg_defer_save_enabled() ? kCudaAggSaveSnapTotalBytes : 0u;
+        b.fixed_overhead_bytes = detail::bulk_pin_sat_add(ref_lay.bytes_d_tab, snap_b);
+    }
+    return plan_cuda_agg_adaptive_win_outer(b).win_outer_cap;
+}
+
 bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                      size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
                                      int64_t dx_cap, bool want_save_snap) {
@@ -4027,14 +4069,18 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
         max_win_rows, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail, xq_bytes,
         single_window, max_win_packs, part_floats, win_outer, need_xn_buf);
     if (lay.total_bytes == 0) return false;
-    const int most_win_wo =
-        std::max({max_win_rows, kCudaAggMaxWindow, win_outer ? cuda_agg_win_outer_cap_ : 0, rows_});
+    // Always size VA reservation (0 physical VRAM) from static cuda_agg_win_outer_cap_ so an early concurrent
+    // or tight-VRAM read never permanently truncates cuda_agg_map_.reserved for later solo reads.
+    const bool reserve_wo = win_outer || (cuda_agg_win_outer_cap_ > 0);
+    const int most_win_wo = std::max({max_win_rows, kCudaAggMaxWindow, reserve_wo ? cuda_agg_win_outer_cap_ : 0, rows_});
     const int most_packs = std::max(
-        {max_win_packs, win_outer ? (cuda_agg_win_outer_cap_ + 255) / 256 : kCudaAggMaxPacksPerWin, kCudaAggRingSlots});
-    const bool most_need_xn = need_xn_buf || (win_outer && (int64_t) most_win_wo > dx_cap);
+        {max_win_packs, reserve_wo ? (cuda_agg_win_outer_cap_ + 255) / 256 : kCudaAggMaxPacksPerWin, kCudaAggRingSlots});
+    const int most_rr_cap = std::max(
+        rr_cap, cuda_agg_tab_rr_cap(rows_ * n_used_, reserve_wo, cuda_agg_ring_stage_ > 0 && cuda_agg_direct_quant_ok()));
+    const bool most_need_xn = need_xn_buf || (reserve_wo && (int64_t) most_win_wo > dx_cap);
     const CudaAggVramLayout most_lay_wo = compute_cuda_agg_vram_layout(
-        most_win_wo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
-        Mmq::q8_bytes(most_win_wo, n_embd_), /*single_window=*/false, most_packs, part_floats, win_outer, most_need_xn);
+        most_win_wo, n_embd_, tail_floats, n_used_, n_expert_, most_rr_cap, (size_t) Mmq::kIdsTail,
+        Mmq::q8_bytes(most_win_wo, n_embd_), /*single_window=*/false, most_packs, part_floats, reserve_wo, most_need_xn);
     const int most_win_lo = std::max({max_win_rows, kCudaAggMaxWindow, rows_});
     const CudaAggVramLayout most_lay_lo = compute_cuda_agg_vram_layout(
         most_win_lo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
@@ -4151,7 +4197,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                                const std::vector<uint8_t>& pack_on_card, const std::vector<int>& pack_local_at,
                                const std::vector<int>& pack_m_win,
                                const std::function<bool()>& wait_cold_stage, int rr_cap,
-                               const CudaAggRingStageHooks* ring_hooks) {
+                               const CudaAggRingStageHooks* ring_hooks, bool direct_quant) {
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("cuda_moe_rows_agg: prompt buffers lent to expert cache");
     const Clock::time_point t0 = Clock::now();
@@ -4279,15 +4325,67 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         agg_tok_pos_.assign((size_t) win_tokens, 0);
         agg_tok_epoch_ = 0u;
     }
-    const size_t gu2 = L.gu2();
-    const size_t step = L.gu_step;
+    const size_t gu2 = L.gu2(), step = L.gu_step, tab_slot_bytes = cuda_agg_layout_.tab_slot_bytes;
     const ExpertScales es = expert_scales(L, nullptr);
     const bool need_ex = (es.gate != nullptr || es.up != nullptr);
-    const size_t tab_slot_bytes = cuda_agg_layout_.tab_slot_bytes;
+    const size_t gu_cap_rows_all = prompt_lends_ ? (size_t) std::max(0, prompt_cap_rows_) : (size_t) std::max(0, rows_);
+    const size_t dx_cap_bytes = (!custom_moe_in_head() && dx_ && gu_cap_rows_all > 0 && n_used_ > 0 && n_embd_ > 0)
+                                    ? gu_cap_rows_all * (size_t) n_used_ * (size_t) n_embd_ * sizeof(float)
+                                    : 0u;
+    const int tab_rr_cap = cuda_agg_max_rr_cap_for_tab_slot(tab_slot_bytes, n_expert_, win_tokens, (size_t) Mmq::kIdsTail);
+    const auto q8_ff = [&](int r) noexcept { return Mmq::q8_bytes(r, ff); };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const bool tc_common_ok = !guard && dt_i8 && (n_embd_ % 256) == 0 && (ff % 256) == 0 &&
+                              gu_ && ((uintptr_t) gu_ & 3u) == 0 && win_tokens > 0;
+    const bool iq3s_gu_layer_ok = iq3s_tc_on && tc_common_ok && !L.mixed() && !need_ex && gt_i8 && gt == 21 &&
+                                  ut == 21 && L.gu_bytes == exp_gu && L.u_bytes == exp_gu && (L.gu_bytes & 15u) == 0 &&
+                                  cuda_agg_xq_ && ((uintptr_t) cuda_agg_xq_ & 15u) == 0;
+    const bool iq3s_dn_layer_ok =
+        iq3s_tc_on && tc_common_ok && !L.mixed() && dt == 21 && L.d_bytes == exp_dn && (L.d_bytes & 15u) == 0;
+    const bool kquant_gu_layer_ok = kquant_tc_on && tc_common_ok && !L.mixed() && !need_ex && !gelu_ &&
+                                    !(situ_beta_ > 0.f) && !L.ungated && !L.sqrelu && gt_i8 &&
+                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)) && exp_gu_kquant > 0 &&
+                                    L.gu_bytes == exp_gu_kquant && L.u_bytes == exp_gu_kquant &&
+                                    (L.gu_bytes & 15u) == 0 && cuda_agg_xq_ && ((uintptr_t) cuda_agg_xq_ & 15u) == 0;
+    const bool kquant_dn_layer_ok = kquant_tc_on && tc_common_ok && (dt == 13 || dt == 14) && exp_dn_kquant > 0 &&
+                                    L.d_bytes == exp_dn_kquant && (L.d_bytes & 15u) == 0;
+    const bool fo_scatter_ok = win_tokens > 0 && cuda_agg_fo_ && ((uintptr_t) cuda_agg_fo_ & 3u) == 0;
+    const bool tc_dx_alias_layer_ok =
+        direct_quant && dx_cap_bytes > 0 && ((uintptr_t) dx_ & 15u) == 0 && fo_scatter_ok && !use_nvfp4_scatter &&
+        ((iq3s_gu_layer_ok && iq3s_dn_layer_ok) || (kquant_gu_layer_ok && kquant_dn_layer_ok));
+    static_assert(sizeof(moe_kquant_tc::GroupDesc) == sizeof(moe_iq3s_tc::GroupDesc),
+                  "GroupDesc size mismatch between moe_kquant_tc and moe_iq3s_tc");
+    const int tc_dx_rr_cap =
+        tc_dx_alias_layer_ok
+            ? std::min({kCudaAggDxAliasRrCapMax, cuda_agg_max_hq_rows_fit(dx_cap_bytes, kCudaAggDxAliasRrCapMax, q8_ff),
+                        cuda_agg_tc_max_rr_cap(n_expert_, scratch_cap_bytes, sizeof(moe_kquant_tc::GroupDesc)), tab_rr_cap})
+            : 0;
+    const bool nvfp4_dx_alias_layer_ok =
+        direct_quant && dx_cap_bytes > 0 && scratch_cap_bytes > 0 && ((uintptr_t) dx_ & 15u) == 0 &&
+        ((uintptr_t) gu_ & 15u) == 0 && use_nvfp4_scatter && Mmq::nvfp4(gt, n_embd_) &&
+        nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, 1, gelu_, situ_beta_) && ff2 > 0;
+    const int nvfp4_dx_gu_cap =
+        nvfp4_dx_alias_layer_ok
+            ? (int) std::min<size_t>(dx_cap_bytes / ((size_t) ff2 * sizeof(float)), (size_t) kCudaAggDxAliasRrCapMax)
+            : 0;
+    const int nvfp4_dx_rr_cap =
+        nvfp4_dx_alias_layer_ok
+            ? std::min({nvfp4_dx_gu_cap, cuda_agg_max_hq_rows_fit(scratch_cap_bytes, nvfp4_dx_gu_cap, q8_ff), tab_rr_cap})
+            : 0;
+#else
+    (void) direct_quant; (void) dx_cap_bytes; (void) tab_rr_cap; (void) q8_ff;
+    constexpr bool tc_dx_alias_layer_ok = false, nvfp4_dx_alias_layer_ok = false;
+    constexpr int tc_dx_rr_cap = 0, nvfp4_dx_rr_cap = 0;
+#endif
 
     const auto run_subbatches = [&](const std::vector<CudaAggSubbatch>& sbs, bool is_cached,
                                     const uint8_t* stage_gu, const uint8_t* stage_dn,
-                                    size_t stage_gu_step, size_t stage_dn_step) {
+                                    size_t stage_gu_step, size_t stage_dn_step, int alias_mode) {
+        float* const agg_gu_buf = (alias_mode == 2) ? dx_ : gu_;
+        uint8_t* const agg_hq_buf =
+            (alias_mode == 1) ? reinterpret_cast<uint8_t*>(dx_)
+                              : ((alias_mode == 2) ? reinterpret_cast<uint8_t*>(gu_) : static_cast<uint8_t*>(mq2_));
+        const int32_t* const gu_ids = (alias_mode == 2) ? nullptr : iota_;
         for (const CudaAggSubbatch& sb : sbs) {
             const int m_sub = (int) sb.slices.size();
             const int sub_rows = sb.total_rows;
@@ -4306,24 +4404,9 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             bool dn_at_ok = false;
             if (is_cached) {
                 const uint8_t* slot0 = nullptr;
-                for (int j = 0; j < m_sub; ++j) {
-                    const uint8_t* p = L.slot[(size_t) sb.slices[(size_t) j].expert_id];
-                    if (!slot0 || (uintptr_t) p < (uintptr_t) slot0) slot0 = p;
-                }
-                bool ok = (slot0 != nullptr) && (((uintptr_t) slot0 % 16) == 0) && ((gu2 % 16) == 0);
-                if (ok) {
-                    const uintptr_t s0 = (uintptr_t) slot0;
-                    for (int j = 0; j < m_sub; ++j) {
-                        const uint8_t* p = L.slot[(size_t) sb.slices[(size_t) j].expert_id];
-                        const uintptr_t pa = (uintptr_t) p;
-                        if (!p || pa < s0 || (pa - s0) > (uintptr_t) INT64_MAX || ((pa - s0) % 16) != 0) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                gu_at_ok = ok;
-                dn_at_ok = ok;
+                const bool ok = cuda_agg_cached_slots_aligned16(
+                    sb.slices, gu2, [&](const CudaAggExpertSlice& sl) { return L.slot[(size_t) sl.expert_id]; }, slot0);
+                gu_at_ok = dn_at_ok = ok;
                 w_gu = slot0;
                 w_dn = slot0 ? (slot0 + gu2) : nullptr;
             } else {
@@ -4334,60 +4417,27 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (alias_mode == 1 && cudaPeekAtLastError() != cudaSuccess) ck(cudaGetLastError(), "cuda_moe_rows_agg");
+            const bool hq_a16 = agg_hq_buf != nullptr && ((uintptr_t) agg_hq_buf & 15u) == 0;
+            const bool tc_grid_ok = ((size_t) m_sub + (size_t) (sub_rows / 64)) <= 65535u;
+            const bool cuda_ok = (cudaPeekAtLastError() == cudaSuccess);
+            const bool gu_step_eq = (is_cached ? (gu2 == 2 * L.gu_bytes) : (stage_gu_step == 2 * L.gu_bytes));
+            const bool dn_ptr_a16 =
+                is_cached ? ((gu2 & 15u) == 0 && ((uintptr_t) w_gu & 15u) == 0) : (((uintptr_t) w_dn & 15u) == 0);
             const size_t iq3s_need_scratch =
                 iq3s_tc_on ? moe_iq3s_tc::required_scratch_bytes(m_sub, sub_rows) : 0u;
-            const bool iq3s_grid_ok =
-                ((size_t) m_sub + (size_t) (sub_rows / 64)) <= 65535u;
-            const bool iq3s_gu_sub_ok =
-                iq3s_tc_on && iq3s_grid_ok && gu_at_ok && !L.mixed() && !need_ex && !guard &&
-                gt_i8 && dt_i8 && gt == 21 && ut == 21 && L.gu_bytes == exp_gu && L.u_bytes == exp_gu &&
-                (L.gu_bytes & 15u) == 0 &&
-                (is_cached ? (gu2 == 2 * L.gu_bytes) : (stage_gu_step == 2 * L.gu_bytes)) &&
-                (n_embd_ % 256) == 0 && (ff % 256) == 0 && cuda_agg_xq_ != nullptr && mq2_ != nullptr &&
-                gu_ != nullptr && ((uintptr_t) gu_ & 3u) == 0 && win_tokens > 0 &&
-                ((uintptr_t) cuda_agg_xq_ & 15u) == 0 && ((uintptr_t) mq2_ & 15u) == 0 &&
-                scratch_cap_bytes >= iq3s_need_scratch && ((uintptr_t) w_gu & 15u) == 0 &&
-                cudaPeekAtLastError() == cudaSuccess;
-            const bool iq3s_dn_sub_ok =
-                iq3s_tc_on && iq3s_grid_ok && dn_at_ok && !L.mixed() && !guard && dt_i8 && dt == 21 &&
-                L.d_bytes == exp_dn && (L.d_bytes & 15u) == 0 &&
-                (is_cached ? ((gu2 & 15u) == 0 && ((uintptr_t) w_gu & 15u) == 0)
-                           : (((uintptr_t) w_dn & 15u) == 0)) &&
-                (n_embd_ % 256) == 0 && (ff % 256) == 0 && mq2_ != nullptr && gu_ != nullptr &&
-                ((uintptr_t) gu_ & 3u) == 0 && win_tokens > 0 &&
-                ((uintptr_t) mq2_ & 15u) == 0 && scratch_cap_bytes >= iq3s_need_scratch &&
-                cudaPeekAtLastError() == cudaSuccess;
-            const bool sub_use_iq3s_scatter = !use_nvfp4_scatter && iq3s_dn_sub_ok &&
-                                              win_tokens > 0 && cuda_agg_fo_ != nullptr &&
-                                              ((uintptr_t) cuda_agg_fo_ & 3u) == 0;
+            const bool iq3s_gu_sub_ok = iq3s_gu_layer_ok && tc_grid_ok && gu_at_ok && gu_step_eq && hq_a16 &&
+                                        scratch_cap_bytes >= iq3s_need_scratch && ((uintptr_t) w_gu & 15u) == 0 && cuda_ok;
+            const bool iq3s_dn_sub_ok = iq3s_dn_layer_ok && tc_grid_ok && dn_at_ok && dn_ptr_a16 && hq_a16 &&
+                                        scratch_cap_bytes >= iq3s_need_scratch && cuda_ok;
+            const bool sub_use_iq3s_scatter = !use_nvfp4_scatter && iq3s_dn_sub_ok && fo_scatter_ok;
             const size_t kquant_need_scratch =
                 kquant_tc_on ? moe_kquant_tc::required_scratch_bytes(m_sub, sub_rows) : 0u;
-            const bool kquant_grid_ok =
-                ((size_t) m_sub + (size_t) (sub_rows / 64)) <= 65535u;
-            const bool kquant_gu_sub_ok =
-                kquant_tc_on && kquant_grid_ok && gu_at_ok && !L.mixed() && !need_ex && !guard &&
-                !gelu_ && !(situ_beta_ > 0.f) && !L.ungated && !L.sqrelu &&
-                gt_i8 && dt_i8 && ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)) &&
-                exp_gu_kquant > 0 && L.gu_bytes == exp_gu_kquant && L.u_bytes == exp_gu_kquant &&
-                (L.gu_bytes & 15u) == 0 &&
-                (is_cached ? (gu2 == 2 * L.gu_bytes) : (stage_gu_step == 2 * L.gu_bytes)) &&
-                (n_embd_ % 256) == 0 && (ff % 256) == 0 && cuda_agg_xq_ != nullptr && mq2_ != nullptr &&
-                gu_ != nullptr && ((uintptr_t) gu_ & 3u) == 0 && win_tokens > 0 &&
-                ((uintptr_t) cuda_agg_xq_ & 15u) == 0 && ((uintptr_t) mq2_ & 15u) == 0 &&
-                scratch_cap_bytes >= kquant_need_scratch && ((uintptr_t) w_gu & 15u) == 0 &&
-                cudaPeekAtLastError() == cudaSuccess;
-            const bool kquant_dn_sub_ok =
-                kquant_tc_on && kquant_grid_ok && dn_at_ok && !guard && dt_i8 && (dt == 13 || dt == 14) &&
-                exp_dn_kquant > 0 && L.d_bytes == exp_dn_kquant && (L.d_bytes & 15u) == 0 &&
-                (is_cached ? ((gu2 & 15u) == 0 && ((uintptr_t) w_gu & 15u) == 0)
-                           : (((uintptr_t) w_dn & 15u) == 0)) &&
-                (n_embd_ % 256) == 0 && (ff % 256) == 0 && mq2_ != nullptr && gu_ != nullptr &&
-                ((uintptr_t) gu_ & 3u) == 0 && win_tokens > 0 &&
-                ((uintptr_t) mq2_ & 15u) == 0 && scratch_cap_bytes >= kquant_need_scratch &&
-                cudaPeekAtLastError() == cudaSuccess;
-            const bool sub_use_kquant_scatter =
-                !use_nvfp4_scatter && !sub_use_iq3s_scatter && kquant_dn_sub_ok &&
-                win_tokens > 0 && cuda_agg_fo_ != nullptr && ((uintptr_t) cuda_agg_fo_ & 3u) == 0;
+            const bool kquant_gu_sub_ok = kquant_gu_layer_ok && tc_grid_ok && gu_at_ok && gu_step_eq && hq_a16 &&
+                                          scratch_cap_bytes >= kquant_need_scratch && ((uintptr_t) w_gu & 15u) == 0 && cuda_ok;
+            const bool kquant_dn_sub_ok = kquant_dn_layer_ok && tc_grid_ok && dn_at_ok && dn_ptr_a16 && hq_a16 &&
+                                          scratch_cap_bytes >= kquant_need_scratch && cuda_ok;
+            const bool sub_use_kquant_scatter = !use_nvfp4_scatter && !sub_use_iq3s_scatter && kquant_dn_sub_ok && fo_scatter_ok;
 #else
             constexpr bool sub_use_iq3s_scatter = false;
             constexpr bool sub_use_kquant_scatter = false;
@@ -4550,91 +4600,66 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            bool iq3s_tc_gu_done = false;
+            auto fill_tc_args = [&](auto& a, bool is_dn) {
+                a.slot0 = (is_dn && !is_cached) ? w_dn : w_gu;
+                a.slot_at = (is_dn && !is_cached) ? d_sub_at_dn : d_sub_at_gu;
+                a.bounds = d_sub_bounds; a.tok_ids = d_sub_tok; a.hq = agg_hq_buf;
+                a.scratch = gu_; a.scratch_bytes = scratch_cap_bytes;
+                a.gu_bytes = L.gu_bytes; a.d_bytes = L.d_bytes; a.down_off = is_cached ? gu2 : 0;
+                a.n_cached = m_sub; a.rc = sub_rows; a.q_rows = win_tokens;
+                a.n_embd = n_embd_; a.n_ff = (int) ff;
+                a.gu_type = gt; a.u_type = ut; a.d_type = dt; a.clamp_limit = limit;
+                if (is_dn) { a.row_w = d_sub_w; a.out = cuda_agg_fo_; a.acc_rows = win_tokens; }
+                else { a.xq = cuda_agg_xq_; }
+            };
+            bool iq3s_tc_gu_done = false, kquant_tc_gu_done = false;
             if (iq3s_gu_sub_ok) {
-                moe_iq3s_tc::Args iq3s_args{};
-                iq3s_args.slot0 = w_gu;
-                iq3s_args.slot_at = d_sub_at_gu;
-                iq3s_args.bounds = d_sub_bounds;
-                iq3s_args.tok_ids = d_sub_tok;
-                iq3s_args.xq = cuda_agg_xq_;
-                iq3s_args.hq = mq2_;
-                iq3s_args.scratch = gu_;
-                iq3s_args.scratch_bytes = scratch_cap_bytes;
-                iq3s_args.gu_bytes = L.gu_bytes;
-                iq3s_args.d_bytes = L.d_bytes;
-                iq3s_args.down_off = is_cached ? gu2 : 0;
-                iq3s_args.n_cached = m_sub;
-                iq3s_args.rc = sub_rows;
-                iq3s_args.q_rows = win_tokens;
-                iq3s_args.n_embd = n_embd_;
-                iq3s_args.n_ff = (int) ff;
-                iq3s_args.gu_type = gt;
-                iq3s_args.u_type = ut;
-                iq3s_args.d_type = dt;
-                iq3s_args.clamp_limit = limit;
-                iq3s_tc_gu_done = moe_iq3s_tc::run_gu(iq3s_args, st_, /*plan_groups=*/true);
+                moe_iq3s_tc::Args a{}; fill_tc_args(a, false);
+                iq3s_tc_gu_done = moe_iq3s_tc::run_gu(a, st_, /*plan_groups=*/true);
             }
-            bool kquant_tc_gu_done = false;
             if (!iq3s_tc_gu_done && kquant_gu_sub_ok) {
-                moe_kquant_tc::Args kquant_args{};
-                kquant_args.slot0 = w_gu;
-                kquant_args.slot_at = d_sub_at_gu;
-                kquant_args.bounds = d_sub_bounds;
-                kquant_args.tok_ids = d_sub_tok;
-                kquant_args.xq = cuda_agg_xq_;
-                kquant_args.hq = mq2_;
-                kquant_args.scratch = gu_;
-                kquant_args.scratch_bytes = scratch_cap_bytes;
-                kquant_args.gu_bytes = L.gu_bytes;
-                kquant_args.d_bytes = L.d_bytes;
-                kquant_args.down_off = is_cached ? gu2 : 0;
-                kquant_args.n_cached = m_sub;
-                kquant_args.rc = sub_rows;
-                kquant_args.q_rows = win_tokens;
-                kquant_args.n_embd = n_embd_;
-                kquant_args.n_ff = (int) ff;
-                kquant_args.gu_type = gt;
-                kquant_args.u_type = ut;
-                kquant_args.d_type = dt;
-                kquant_args.clamp_limit = limit;
-                kquant_tc_gu_done = moe_kquant_tc::run_gu(kquant_args, st_, /*plan_groups=*/true);
+                moe_kquant_tc::Args a{}; fill_tc_args(a, false);
+                kquant_tc_gu_done = moe_kquant_tc::run_gu(a, st_, /*plan_groups=*/true);
             }
 #else
             constexpr bool iq3s_tc_gu_done = false;
             constexpr bool kquant_tc_gu_done = false;
 #endif
             if (!iq3s_tc_gu_done && !kquant_tc_gu_done) {
+                if (alias_mode == 1 && sub_rows > rr_cap)
+                    throw std::logic_error("cuda_moe_rows_agg: aliased TC GU unexpectedly fell back");
                 if (gu_at_ok) {
-                    mmq_->mul_at(w_gu, d_sub_at_gu, gt, ff2, n_embd_, m_sub, cuda_agg_xq_, d_sub_bounds, iota_,
-                                 win_tokens, most_sub, gu_, ff2, st_, d_sub_tok);
+                    mmq_->mul_at(w_gu, d_sub_at_gu, gt, ff2, n_embd_, m_sub, cuda_agg_xq_, d_sub_bounds, gu_ids,
+                                 win_tokens, most_sub, agg_gu_buf, ff2, st_, d_sub_tok);
                 } else {
                     for (int j = 0; j < m_sub; ++j) {
                         const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
                         const uint8_t* wj = is_cached ? L.slot[(size_t) sl.expert_id]
                                                       : (stage_gu + (size_t) sl.aux_idx * stage_gu_step);
-                        mmq_->mul(wj, gt, ff2, n_embd_, 0, 1, cuda_agg_xq_, d_sub_bounds + j, iota_,
-                                  win_tokens, sl.len, gu_, ff2, st_, d_sub_tok);
+                        mmq_->mul(wj, gt, ff2, n_embd_, 0, 1, cuda_agg_xq_, d_sub_bounds + j, gu_ids,
+                                  win_tokens, sl.len, agg_gu_buf, ff2, st_, d_sub_tok);
                     }
                 }
 
                 ExpertScales er = es;
                 er.ids = need_ex ? d_sub_ex : nullptr;
                 if (dt_i8) {
-                    swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+                    swiglu_clamp_i8_rows(agg_gu_buf, agg_hq_buf, n_ff_exp_, sub_rows, limit, st_, &er);
                 } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, sub_rows, gelu_, situ_beta_) &&
-                           Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, sub_rows, limit, 1.0f, 1.0f, er.ids, er.gate, er.up,
-                                             st_)) {
-                    // Fused SwiGLU + clamp -> NVFP4-x2 activation quantization directly into mq2_.
+                           Mmq::swiglu_nvfp4(agg_gu_buf, agg_hq_buf, dt, n_ff_exp_, sub_rows, limit, 1.0f, 1.0f, er.ids,
+                                             er.gate, er.up, st_)) {
+                    // Fused SwiGLU + clamp -> NVFP4 activation quantization directly into agg_hq_buf.
                 } else {
-                    swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
-                    Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
+                    if (alias_mode != 0 && sub_rows > rr_cap)
+                        throw std::logic_error("cuda_moe_rows_agg: aliased SwiGLU unexpectedly fell back");
+                    swiglu_clamp_rows(agg_gu_buf, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
+                    Mmq::quantize(hx_, nullptr, agg_hq_buf, dt, ff, ff, sub_rows, st_);
                 }
             }
 
             if (use_nvfp4_scatter) {
                 if (dn_at_ok) {
-                    if (!mmq_->mul_at_scatter(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds,
+                    if (!mmq_->mul_at_scatter(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, agg_hq_buf, d_sub_bounds,
                                               d_sub_tok, d_sub_w, sub_rows, most_sub, cuda_agg_fo_, n_embd_, st_,
                                               nullptr)) {
                         throw std::logic_error("cuda_moe_rows_agg: mul_at_scatter rejected eligible NVFP4 down");
@@ -4644,81 +4669,39 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                         const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
                         const uint8_t* wj = is_cached ? (L.slot[(size_t) sl.expert_id] + gu2)
                                                       : (stage_dn + (size_t) sl.aux_idx * stage_dn_step);
-                        if (!mmq_->mul_scatter(wj, dt, n_embd_, ff, 0, 1, mq2_, d_sub_bounds + j, d_sub_tok, d_sub_w,
-                                               sub_rows, sl.len, cuda_agg_fo_, n_embd_, st_, nullptr)) {
+                        if (!mmq_->mul_scatter(wj, dt, n_embd_, ff, 0, 1, agg_hq_buf, d_sub_bounds + j, d_sub_tok,
+                                               d_sub_w, sub_rows, sl.len, cuda_agg_fo_, n_embd_, st_, nullptr)) {
                             throw std::logic_error("cuda_moe_rows_agg: mul_scatter rejected eligible NVFP4 down");
                         }
                     }
                 }
             } else if (sub_use_iq3s_scatter) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                moe_iq3s_tc::Args dn_args{};
-                dn_args.slot0 = is_cached ? w_gu : w_dn;
-                dn_args.slot_at = is_cached ? d_sub_at_gu : d_sub_at_dn;
-                dn_args.bounds = d_sub_bounds;
-                dn_args.tok_ids = d_sub_tok;
-                dn_args.row_w = d_sub_w;
-                dn_args.hq = mq2_;
-                dn_args.out = cuda_agg_fo_;
-                dn_args.scratch = gu_;
-                dn_args.scratch_bytes = scratch_cap_bytes;
-                dn_args.gu_bytes = L.gu_bytes;
-                dn_args.d_bytes = L.d_bytes;
-                dn_args.down_off = is_cached ? gu2 : 0;
-                dn_args.n_cached = m_sub;
-                dn_args.rc = sub_rows;
-                dn_args.q_rows = win_tokens;
-                dn_args.acc_rows = win_tokens;
-                dn_args.n_embd = n_embd_;
-                dn_args.n_ff = (int) ff;
-                dn_args.gu_type = gt;
-                dn_args.u_type = ut;
-                dn_args.d_type = dt;
-                dn_args.clamp_limit = limit;
+                moe_iq3s_tc::Args dn_args{}; fill_tc_args(dn_args, true);
                 if (!moe_iq3s_tc::run_dn_scatter(dn_args, st_, /*plan_groups=*/!iq3s_tc_gu_done)) {
                     throw std::logic_error("cuda_moe_rows_agg: run_dn_scatter rejected eligible IQ3_S down");
                 }
 #endif
             } else if (sub_use_kquant_scatter) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                moe_kquant_tc::Args dn_args{};
-                dn_args.slot0 = is_cached ? w_gu : w_dn;
-                dn_args.slot_at = is_cached ? d_sub_at_gu : d_sub_at_dn;
-                dn_args.bounds = d_sub_bounds;
-                dn_args.tok_ids = d_sub_tok;
-                dn_args.row_w = d_sub_w;
-                dn_args.hq = mq2_;
-                dn_args.out = cuda_agg_fo_;
-                dn_args.scratch = gu_;
-                dn_args.scratch_bytes = scratch_cap_bytes;
-                dn_args.gu_bytes = L.gu_bytes;
-                dn_args.d_bytes = L.d_bytes;
-                dn_args.down_off = is_cached ? gu2 : 0;
-                dn_args.n_cached = m_sub;
-                dn_args.rc = sub_rows;
-                dn_args.q_rows = win_tokens;
-                dn_args.acc_rows = win_tokens;
-                dn_args.n_embd = n_embd_;
-                dn_args.n_ff = (int) ff;
-                dn_args.gu_type = gt;
-                dn_args.u_type = ut;
-                dn_args.d_type = dt;
-                dn_args.clamp_limit = limit;
+                moe_kquant_tc::Args dn_args{}; fill_tc_args(dn_args, true);
                 const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(m_sub, sub_rows);
                 if (!moe_kquant_tc::run_dn_scatter(dn_args, st_, dn_plan_groups)) {
                     throw std::logic_error("cuda_moe_rows_agg: run_dn_scatter rejected eligible K-quant down");
                 }
 #endif
             } else {
+                if (alias_mode == 1 || (alias_mode != 0 && sub_rows > rr_cap))
+                    throw std::logic_error("cuda_moe_rows_agg: aliased down unexpectedly fell back to dx_");
                 if (dn_at_ok) {
-                    mmq_->mul_at(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_,
+                    mmq_->mul_at(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, agg_hq_buf, d_sub_bounds, iota_,
                                  sub_rows, most_sub, dx_, n_embd_, st_, nullptr);
                 } else {
                     for (int j = 0; j < m_sub; ++j) {
                         const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
                         const uint8_t* wj = is_cached ? (L.slot[(size_t) sl.expert_id] + gu2)
                                                       : (stage_dn + (size_t) sl.aux_idx * stage_dn_step);
-                        mmq_->mul(wj, dt, n_embd_, ff, 0, 1, mq2_, d_sub_bounds + j, iota_,
+                        mmq_->mul(wj, dt, n_embd_, ff, 0, 1, agg_hq_buf, d_sub_bounds + j, iota_,
                                   sub_rows, sl.len, dx_, n_embd_, st_, nullptr);
                     }
                 }
@@ -4728,6 +4711,30 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             }
             ck(cudaEventRecord((cudaEvent_t) ev_agg_tab_[tab_slot], cs(st_)), "cuda_agg tab");
         }
+    };
+
+    const auto run_entries = [&](const std::vector<CudaAggExpertEntry>& entries, bool is_cached,
+                                 const uint8_t* stage_gu, const uint8_t* stage_dn,
+                                 size_t stage_gu_step, size_t stage_dn_step) {
+        if (entries.empty()) return;
+        bool tc_ptrs_ok = false;
+        if (tc_dx_alias_layer_ok && tc_dx_rr_cap > rr_cap) {
+            if (is_cached) {
+                const uint8_t* slot0 = nullptr;
+                tc_ptrs_ok = (gu2 == 2 * L.gu_bytes) &&
+                             cuda_agg_cached_slots_aligned16(
+                                 entries, gu2, [&](const CudaAggExpertEntry& e) { return L.slot[(size_t) e.expert_id]; },
+                                 slot0);
+            } else {
+                tc_ptrs_ok = stage_gu && stage_dn && (((uintptr_t) stage_gu & 15u) == 0) &&
+                             (((uintptr_t) stage_dn & 15u) == 0) && ((stage_gu_step & 15u) == 0) &&
+                             ((stage_dn_step & 15u) == 0) && (stage_gu_step == 2 * L.gu_bytes);
+            }
+        }
+        const CudaAggDxAliasPlan ap = resolve_cuda_agg_dx_alias_mode(
+            rr_cap, tc_ptrs_ok, tc_dx_rr_cap, nvfp4_dx_alias_layer_ok, nvfp4_dx_rr_cap);
+        run_subbatches(plan_cuda_agg_subbatches(entries, ap.eff_rr_cap), is_cached, stage_gu, stage_dn, stage_gu_step,
+                       stage_dn_step, ap.mode);
     };
 
     const auto run_overflow = [&](const std::vector<CudaAggExpertEntry>& overflow) {
@@ -4748,8 +4755,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             stage(L, round_exp.data(), m, st_, /*alone=*/false);
             staged_.clear();
             const size_t down_at = pad((size_t) m * step);
-            run_subbatches(plan_cuda_agg_subbatches(round_entries, rr_cap), /*is_cached=*/false,
-                           stage_, stage_ + down_at, step, L.d_bytes);
+            run_entries(round_entries, /*is_cached=*/false, stage_, stage_ + down_at, step, L.d_bytes);
         }
     };
 
@@ -4774,9 +4780,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         }
         const bool has_overflow = !overflow.empty();
         if (ring_hooks->before_cached) ring_hooks->before_cached(has_overflow);
-        if (!cached_entries.empty()) {
-            run_subbatches(plan_cuda_agg_subbatches(cached_entries, rr_cap), /*is_cached=*/true, nullptr, nullptr, 0, 0);
-        }
+        run_entries(cached_entries, /*is_cached=*/true, nullptr, nullptr, 0, 0);
         std::vector<CudaAggExpertEntry> chunk_entries;
         for (int ci = 0; ci < ring_hooks->num_chunks; ++ci) {
             const CudaAggRingSlotChunk cur = ring_hooks->acquire_chunk(ci, has_overflow);
@@ -4792,8 +4796,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             if (!chunk_entries.empty()) {
                 uint8_t* const sb = stage_ + (size_t) cur.slot * ring_hooks->slot_stride;
                 const size_t down_at = pad((size_t) cur.count * step);
-                run_subbatches(plan_cuda_agg_subbatches(chunk_entries, rr_cap), /*is_cached=*/false,
-                               sb, sb + down_at, step, L.d_bytes);
+                run_entries(chunk_entries, /*is_cached=*/false, sb, sb + down_at, step, L.d_bytes);
             }
             ck(cudaEventRecord((cudaEvent_t) ev_agg_ring_free_[cur.slot], cs(st_)), "cuda_agg ring free");
             if (ring_hooks->release_chunk) ring_hooks->release_chunk(cur.slot, has_overflow);
@@ -4808,9 +4811,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         return;
     }
 
-    if (!cached_entries.empty()) {
-        run_subbatches(plan_cuda_agg_subbatches(cached_entries, rr_cap), /*is_cached=*/true, nullptr, nullptr, 0, 0);
-    }
+    run_entries(cached_entries, /*is_cached=*/true, nullptr, nullptr, 0, 0);
 
     // 2. Cold experts: wait on async up_ staging if launched, run L.ahead hits, then overflow rounds.
     const bool staged_on_up = wait_cold_stage ? wait_cold_stage() : false;
@@ -4834,8 +4835,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         }
         if (!in_ahead.empty()) {
             const size_t down_at = pad((size_t) n_ahead * step);
-            run_subbatches(plan_cuda_agg_subbatches(in_ahead, rr_cap), /*is_cached=*/false,
-                           stage_, stage_ + down_at, step, L.d_bytes);
+            run_entries(in_ahead, /*is_cached=*/false, stage_, stage_ + down_at, step, L.d_bytes);
         }
         run_overflow(overflow);
         if (!in_ahead.empty() || !overflow.empty() || staged_on_up) {

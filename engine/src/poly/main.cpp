@@ -8961,25 +8961,28 @@ int serve(Session& ss) {
     const auto is_prefill_burst = [&]() -> bool {
         return engine.total_experts() > 0 && (req_co_wait || active_decode_slots() >= 2);
     };
-    const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0) {
-        const bool is_dense = engine.total_experts() == 0;
+    const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0, bool has_co_set = false) {
+        const bool is_writing = writing(), cached = all_cached_now(), is_dense = engine.total_experts() == 0;
         const bool has_slots = !slots.empty();
 #if defined(STRATA_GPU_METAL)
         const bool fp16_slice = is_dense && has_slots && strata::poly::metal_detail::metal_fp16_slice_gemm_enabled();
 #else
         constexpr bool fp16_slice = false;
 #endif
-        const int qwait = (is_dense && has_slots)
-                              ? ((int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0))
-                              : 0;
+        const int qwait = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
+        const int active_slots = active_decode_slots();
         const auto dec = strata::poly::compute_prefill_piece(
             ss.prefill_slice,
-            {writing(), req_is_bg, req_no_preempt, done_unread, req_no_preempt_ms, all_cached_now(), is_dense,
+            {is_writing, req_is_bg, req_no_preempt, done_unread, req_no_preempt_ms, cached, is_dense,
              engine.max_rows(), engine.max_read(), kPiece, is_prefill_burst(), ctx_pos, has_slots,
-             has_slots ? engine.sequences() : 1, is_dense ? active_decode_slots() : 0, qwait, fp16_slice,
-             is_dense && strata::poly::dense_solo_full_piece_enabled()});
+             has_slots ? engine.sequences() : 1, is_dense ? active_slots : 0, (is_dense && has_slots) ? qwait : 0,
+             fp16_slice, is_dense && strata::poly::dense_solo_full_piece_enabled()});
         piece_was_no_preempt = dec.piece_was_no_preempt;
-        ss.piece_calls = dec.piece_calls;
+        ss.piece_calls = strata::poly::cuda_agg_idle_solo_piece_calls(
+            dec.piece_calls, ss.prefill_slice.bg_slice_active(req_is_bg), is_writing && !dec.piece_was_no_preempt,
+            dec.piece_was_no_preempt, is_dense, cached, active_slots,
+            qwait + ((has_co_set || (active_co_set && !active_co_set->empty()) || !ss.co_read.empty()) ? 1 : 0),
+            engine.cuda_agg_win_outer_cap(), engine.max_rows());
         ss.piece_max_tokens = dec.piece_max_tokens;
     };
     const auto flush_dec_wins = [&]() {
@@ -10548,7 +10551,7 @@ int serve(Session& ss) {
                     }
                     on_resumed = [&](int64_t lead_resumed) {
                         if (lead_resumed > 0 && ss.prefill_slice.config().ul_min_chunk > 0) {
-                            set_prefill_piece(0, lead_resumed);
+                            set_prefill_piece(0, lead_resumed, !co_set.empty());
                         }
                         if (!engine.basinkv_paged()) {
                             bco_split_planned_first_most = INT64_MAX;
@@ -10740,7 +10743,7 @@ int serve(Session& ss) {
                 }
                 maybe_emit_cache();
                 req_no_preempt_ms = 0.0;
-                set_prefill_piece(0);
+                set_prefill_piece(0, 0, !co_set.empty());
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
@@ -10844,7 +10847,8 @@ int serve(Session& ss) {
                             pp_prev_at = at;
                             piece_start_at = at;
                             piece_t0 = Clock::now();
-                            if (at > 0 && ss.prefill_slice.config().ul_min_chunk > 0) set_prefill_piece(0, at);
+                            if (at > 0 && ss.prefill_slice.config().ul_min_chunk > 0)
+                                set_prefill_piece(0, at, !co_set.empty());
                             if (ss.trace_events) {
                                 pp_prev_at = at;
                                 pp_prev_st = engine.stats();

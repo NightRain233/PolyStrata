@@ -69,6 +69,7 @@ struct BulkPinMirror {
     std::vector<const uint8_t*> gu_of;
     std::vector<const uint8_t*> d_of;
     size_t total_bytes = 0;
+    size_t lent_bytes = 0;
 
     bool empty() const noexcept { return slabs.empty() || gu_of.empty(); }
 
@@ -101,6 +102,7 @@ struct BulkPinMirror {
         n_layer = 0;
         n_expert = 0;
         total_bytes = 0;
+        lent_bytes = 0;
     }
 };
 
@@ -339,10 +341,12 @@ inline bool bulk_pin_layer_registered(const BulkPinLayerPlan& lp, size_t registe
 
 inline size_t plan_bulk_pin_keep_prefix(const BulkPinPlan& plan, size_t registered_slabs,
                                         size_t& kept_cold_out, size_t& kept_lent_out,
-                                        size_t* used_slabs_out = nullptr) noexcept {
+                                        size_t* used_slabs_out = nullptr,
+                                        size_t* kept_lent_bytes_out = nullptr) noexcept {
     kept_cold_out = 0;
     kept_lent_out = 0;
     if (used_slabs_out) *used_slabs_out = 0;
+    if (kept_lent_bytes_out) *kept_lent_bytes_out = 0;
     const size_t n_slabs = std::min<size_t>(registered_slabs, plan.slabs.size());
     if (n_slabs == 0) return 0;
 
@@ -351,8 +355,14 @@ inline size_t plan_bulk_pin_keep_prefix(const BulkPinPlan& plan, size_t register
     for (const BulkPinLayerPlan& lp : plan.layers) {
         if (lp.experts.empty() || !bulk_pin_layer_registered(lp, n_slabs)) continue;
         const size_t nc = std::min<size_t>(lp.n_cold, lp.experts.size());
+        const size_t nl = lp.experts.size() - nc;
         kept_cold_out += nc;
-        kept_lent_out += lp.experts.size() - nc;
+        kept_lent_out += nl;
+        if (kept_lent_bytes_out && nl > 0) {
+            const size_t per_exp = detail::bulk_pin_sat_add(lp.gu_step, lp.d_bytes);
+            *kept_lent_bytes_out =
+                detail::bulk_pin_sat_add(*kept_lent_bytes_out, detail::bulk_pin_sat_mul(nl, per_exp));
+        }
         const size_t max_slab = (size_t) std::max(lp.gu_slab, lp.d_slab);
         if (max_slab + 1 > used_slabs) used_slabs = max_slab + 1;
         ++kept_layers;
@@ -631,6 +641,21 @@ inline size_t bulk_pin_cuda_agg_loan_bytes(bool cuda_moe_agg_on, bool all_cached
         /*single_window=*/false, max_win_packs, part_floats, win_outer, need_xn_buf);
     if (lay.total_bytes == 0) return 0;
     return defer_save ? detail::bulk_pin_sat_add(lay.total_bytes, kCudaAggSaveSnapTotalBytes) : lay.total_bytes;
+}
+
+/// Estimates KV-growth eviction margin (up to min(max_context, 65536) tokens, capped at 640 MiB) to include
+/// in bulk_pin_mirror lent-expert coverage on high-RAM (>=48 GiB) partial-cache tiers with cuda_agg_loan.
+inline size_t bulk_pin_kv_growth_margin_bytes(bool bulk_pin_cuda_agg_loan, bool cuda_moe_agg_on,
+                                              bool all_cached, bool split, int max_context,
+                                              size_t kv_step_b, uint64_t total_ram_bytes,
+                                              int64_t kv_grow_tokens = 4096) noexcept {
+    if (!bulk_pin_cuda_agg_loan || !cuda_moe_agg_on || all_cached || split) return 0;
+    if (total_ram_bytes < (uint64_t(48) << 30) || max_context <= 0 || kv_step_b == 0 || kv_grow_tokens <= 0) return 0;
+    const int64_t target_tok = std::min<int64_t>(static_cast<int64_t>(max_context), int64_t(65536));
+    const int64_t steps = (target_tok + kv_grow_tokens - 1) / kv_grow_tokens;
+    constexpr size_t kCap = size_t(640) << 20;
+    const size_t raw = detail::bulk_pin_sat_mul(static_cast<size_t>(steps), kv_step_b);
+    return std::min<size_t>(raw, kCap);
 }
 
 inline bool direct_bulk_swap_enabled() noexcept {

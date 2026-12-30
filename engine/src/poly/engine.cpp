@@ -31015,20 +31015,20 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         gu_ != nullptr && hx_ != nullptr && mq2_ != nullptr && iota_ != nullptr && !gelu_ && situ_beta_ <= 0.f &&
         n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
     std::vector<CudaAggWindow> cuda_agg_wins;
-    int cuda_agg_max_win = 0;
-    int cuda_agg_max_win_packs = 0;
-    bool cuda_agg_has_win = false;
-    bool want_win_outer = (cuda_agg_win_outer_cap_ > 0);
     std::vector<int> cuda_agg_pack_m;
+    const bool cuda_agg_direct_quant = cuda_agg_shape_ok && cuda_agg_ring_stage_ > 0 && cuda_agg_direct_quant_ok();
+    int cuda_agg_max_win = 0, cuda_agg_max_win_packs = 0;
+    const int eff_win_outer_cap = (cuda_agg_shape_ok && cuda_agg_win_outer_cap_ > 0)
+                                      ? plan_cuda_agg_read_win_outer_cap(all, n_co, cuda_agg_direct_quant)
+                                      : cuda_agg_win_outer_cap_;
+    bool cuda_agg_has_win = false, want_win_outer = (eff_win_outer_cap > 0);
     const auto plan_cuda_agg = [&](bool use_win_outer) {
         cuda_agg_wins.clear();
-        cuda_agg_max_win = 0;
-        cuda_agg_max_win_packs = 0;
+        cuda_agg_max_win = cuda_agg_max_win_packs = 0;
         cuda_agg_has_win = false;
-        const int max_w = use_win_outer ? cuda_agg_win_outer_cap_ : kCudaAggMaxWindow;
-        const int max_p = use_win_outer
-                              ? std::max(kCudaAggMaxPacksPerWin, (cuda_agg_win_outer_cap_ + 255) / 256)
-                              : kCudaAggMaxPacksPerWin;
+        const int max_w = use_win_outer ? eff_win_outer_cap : kCudaAggMaxWindow;
+        const int max_p = use_win_outer ? std::max(kCudaAggMaxPacksPerWin, (eff_win_outer_cap + 255) / 256)
+                                        : kCudaAggMaxPacksPerWin;
         cuda_agg_wins = (cuda_agg_ring_stage_ > 0 && use_win_outer)
                             ? partition_cuda_agg_windows_balanced(cuda_agg_pack_m.data(), n_packs, max_w, max_p)
                             : partition_cuda_agg_windows(cuda_agg_pack_m.data(), n_packs, max_w, max_p);
@@ -31038,7 +31038,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             if (w.p1 - w.p0 >= 2 && w.tokens >= kStageRows) cuda_agg_has_win = true;
         }
     };
-    const bool cuda_agg_direct_quant = cuda_agg_shape_ok && cuda_agg_ring_stage_ > 0 && cuda_agg_direct_quant_ok();
     if (cuda_agg_shape_ok) {
         cuda_agg_pack_m.resize((size_t) n_packs);
         for (int p = 0; p < n_packs; ++p) cuda_agg_pack_m[(size_t) p] = packs_[(size_t) p].m;
@@ -31227,7 +31226,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (cuda_agg_ring_stage_ >= 2 && cuda_agg_ring_stage_cap_mib_ > 0 && cuda_agg_plan_ok && !all_cached() &&
         cuda_agg_ring_cap_multi_window_eligible(!mirror_of_.empty() || !bulk_pin_empty(),
                                                 resolve_cuda_agg_async_stage(), cuda_agg_wins.size(),
-                                                want_win_outer) &&
+                                                want_win_outer, cuda_agg_win_outer_cap_ > 20480) &&
         up_ != nullptr && cuda_agg_ring_nonblocking_stage()) {
         size_t max_exp_bytes = 0;
         const int lim = std::min(hi_, n_layer_);
@@ -31328,49 +31327,32 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!all_cached() && !stage_) {
             cuda_agg_ok = false;
         } else {
-            const bool any_mark_state = [&]() {
-                for (int m = 0; m < n_marks; ++m) {
-                    if (marks[m].state) return true;
-                }
-                return false;
-            }();
+            bool any_mark_state = false;
+            for (int m = 0; m < n_marks && !any_mark_state; ++m) any_mark_state = (marks[m].state != nullptr);
             const auto try_alloc_agg = [&]() -> bool {
-                const bool single_win = (cuda_agg_wins.size() == 1);
-                const bool need_xn =
-                    !cuda_agg_direct_quant && want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
-                return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, single_win,
-                                               cuda_agg_max_win_packs, part, cuda_agg_rr_cap, want_win_outer,
-                                               need_xn, cuda_agg_dx_cap, any_mark_state);
+                const bool need_xn = !cuda_agg_direct_quant && want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
+                return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, cuda_agg_wins.size() == 1,
+                                               cuda_agg_max_win_packs, part,
+                                               cuda_agg_tab_rr_cap(cuda_agg_rr_cap, want_win_outer, cuda_agg_direct_quant),
+                                               want_win_outer, need_xn, cuda_agg_dx_cap, any_mark_state);
             };
             if (!try_alloc_agg()) {
                 if (want_win_outer) {
-                    // Tight VRAM fallback: drop Window-Outer and retry default 4096 / 6-slot ring layout.
                     want_win_outer = false;
                     plan_cuda_agg(false);
-                    if (!cuda_agg_plan_valid(false) || !try_alloc_agg()) {
-                        cuda_agg_ok = false;
-                    }
-                } else {
-                    cuda_agg_ok = false;
-                }
+                    if (!cuda_agg_plan_valid(false) || !try_alloc_agg()) cuda_agg_ok = false;
+                } else cuda_agg_ok = false;
             }
-            if (cuda_agg_ok) {
-                if (!all_cached() && moe_tiles_) ensure_stage();
-                if (!all_cached() && !stage_) {
-                    cuda_agg_give();
-                    cuda_agg_ok = false;
-                }
+            if (cuda_agg_ok && !all_cached()) {
+                if (moe_tiles_) ensure_stage();
+                if (!stage_) { cuda_agg_give(); cuda_agg_ok = false; }
             }
         }
     }
-    if (cuda_agg_ok) {
-        cuda_agg_last_wins_ += (int) cuda_agg_wins.size();
-    }
+    if (cuda_agg_ok) cuda_agg_last_wins_ += (int) cuda_agg_wins.size();
     const bool cuda_agg_win_outer = cuda_agg_ok && (cuda_agg_wins.size() == 1 || want_win_outer);
     const bool cuda_agg_host_res = cuda_agg_ok && !cuda_agg_win_outer;
-    if ((!cuda_agg_ok && host) || cuda_agg_host_res) {
-        if (!h_res_buf_.ptr || h_res_buf_.rows < all) alloc_h_res(all, r_bytes);
-    }
+    if (((!cuda_agg_ok && host) || cuda_agg_host_res) && (!h_res_buf_.ptr || h_res_buf_.rows < all)) alloc_h_res(all, r_bytes);
     float* const d_h_res = nullptr;
 #else
     if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
@@ -31429,6 +31411,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // A checkpoint's layers are copied in the stream, behind the call before it and ahead of the next one's turn
     // at the layer, so the card goes on.  They go to pinned memory, at the card's speed, and to their states after
     // the read (stage_marks()).
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (cuda_agg_ok && n_marks >= 2 && cuda_agg_defer_save_enabled()) {
+        size_t ws = 0; for (int m = 0; m < n_marks; ++m) ws += (marks[m].state != nullptr);
+        if (const size_t want = cuda_agg_prepin_marks_target(ws); want > 0) {
+            marks_wanted_ = std::max(marks_wanted_, want); if (h_marks_.size() < marks_wanted_) mark_buffers();
+        }
+    }
+#endif
     const std::vector<uint8_t*> staged = stage_marks(marks, n_marks);
     const bool cross_layer_prefetch = read_cross_layer_prefetch(all);
     shared_ahead_ = all >= opt_.stage_ahead;   // (co-reads of fewer tokens: one pack, its own experts)
@@ -32062,7 +32052,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     L, il, win_tokens, all_on_card, pack_on_card, pack_local_at, pack_m_win,
                     ring_hooks ? std::function<bool()>{}
                                : std::function<bool()>{[&]() -> bool { return async_stage.wait_and_sync_st(); }},
-                    cuda_agg_rr_cap, ring_hooks);
+                    cuda_agg_rr_cap, ring_hooks, cuda_agg_direct_quant);
 
                 // Phase C: defer residual write into next layer's layer_head when allowed & safe, else materialize
                 const bool defer_this =
