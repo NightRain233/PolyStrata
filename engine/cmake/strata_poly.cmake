@@ -835,6 +835,19 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_include_directories(strata_poly_muse_nvfp4_dense_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
     endif()
+    # Fused SM121 GB10 UMA L2-hot N-paired FFN & non-GEMM prefill kernels for Muse-Glimmer NVFP4.
+    if(_strata_poly_sm120_archs)
+      add_library(strata_poly_muse_prefill_fuse_obj OBJECT src/poly/muse_prefill_fuse.cu)
+      set_target_properties(strata_poly_muse_prefill_fuse_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm120_archs}")
+      target_include_directories(strata_poly_muse_prefill_fuse_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                           ${_strata_gpu_include_directories})
+    else()
+      _strata_poly_write_stub_cpp(_muse_prefill_fuse_stub muse_prefill_fuse STRATA_MUSE_NVFP4_DENSE_ENABLED 0 muse_prefill_fuse.cu)
+      add_library(strata_poly_muse_prefill_fuse_obj OBJECT "${_muse_prefill_fuse_stub}")
+      target_include_directories(strata_poly_muse_prefill_fuse_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    endif()
     # 4-bit bit-plane LM head: runs on SM80+ (RTX 30/40/A100/RTX 50), disabled on sm_75.
     if(_strata_poly_sm80_archs)
       add_library(strata_poly_lm_head_sm80_obj OBJECT src/poly/qwen4_lm_head_sm120.cu)
@@ -964,6 +977,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                $<TARGET_OBJECTS:strata_poly_attn_flash128_v2_obj>
                                                $<TARGET_OBJECTS:strata_poly_muse_nvfp4_d128_obj>
                                                $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>
+                                               $<TARGET_OBJECTS:strata_poly_muse_prefill_fuse_obj>
                                                $<TARGET_OBJECTS:strata_poly_lm_head_sm80_obj>
                                                $<TARGET_OBJECTS:strata_poly_gr_prefill_sm100_obj>)
     if(TARGET strata_poly_ws_tma_i8_obj)
@@ -981,7 +995,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu
                                                src/poly/prefill_nvfp4_kernels.cu src/poly/prefill_nvfp4_gemm.cu
                                                src/poly/attn_flash128_v2.cu src/poly/muse_nvfp4_d128.cu
-                                               src/poly/muse_nvfp4_dense.cu)
+                                               src/poly/muse_nvfp4_dense.cu src/poly/muse_prefill_fuse.cu)
   endif()
   target_include_directories(strata_poly_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
@@ -1527,9 +1541,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_dflash2_test src/poly/dflash2_poly_test.cu src/poly/dflash2_poly.cu src/poly/dflash2_poly_nvfp4.cu
                                    src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS} src/poly/wide_mmvq.cu)
   if(TARGET strata_poly_muse_nvfp4_dense_obj)
-    target_sources(poly_dflash2_test PRIVATE $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>)
+    target_sources(poly_dflash2_test PRIVATE $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>
+                                             $<TARGET_OBJECTS:strata_poly_muse_prefill_fuse_obj>)
   else()
-    target_sources(poly_dflash2_test PRIVATE src/poly/attn_flash128_v2.cu src/poly/muse_nvfp4_dense.cu)
+    target_sources(poly_dflash2_test PRIVATE src/poly/attn_flash128_v2.cu src/poly/muse_nvfp4_dense.cu
+                                             src/poly/muse_prefill_fuse.cu)
   endif()
   target_include_directories(poly_dflash2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${_strata_gpu_include_directories})
@@ -1832,6 +1848,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       add_test(NAME ${_tgt} COMMAND ${_tgt})
       set_tests_properties(${_tgt} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endforeach()
+    if(STRATA_ENABLE_CUDA AND _strata_poly_sm120_archs)
+      add_executable(poly_muse_prefill_fuse_test src/poly/muse_prefill_fuse_test.cu)
+      target_include_directories(poly_muse_prefill_fuse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                     ${_strata_gpu_include_directories})
+      target_link_libraries(poly_muse_prefill_fuse_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                                ${_strata_gpu_blas_target}
+                                                                ${_strata_gpu_runtime_target}
+                                                                Threads::Threads)
+      add_test(NAME poly_muse_prefill_fuse_test COMMAND poly_muse_prefill_fuse_test)
+      set_tests_properties(poly_muse_prefill_fuse_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
   endif()
   # --kv int8/int8k's kernels (store_int8 / attend_int8) against ggml's own quantizer and against attend() over the
   # same numbers in fp16.  The reference is ggml-cpu's quantize_row_q8_0_ref, hence the ggml links; under HIP the
@@ -2239,6 +2267,7 @@ set(_strata_poly_gpu_targets
   strata_poly_attn_flash128_v2_obj
   strata_poly_muse_nvfp4_d128_obj
   strata_poly_muse_nvfp4_dense_obj
+  strata_poly_muse_prefill_fuse_obj
   strata_poly_lm_head_sm80_obj
   strata_poly_ws_tma_i8_obj
   strata_poly_gr_prefill_sm100_obj

@@ -76,6 +76,7 @@ public:
     bool nvfp4_dense_active() const noexcept { return nvfp4_dense_on_; }
     bool nvfp4_ada_dense_active() const noexcept { return nvfp4_ada_on_; }
     bool nvfp4_sm120_plan_active() const noexcept { return nvfp4_dense_on_ && nvfp4_ctx_.sm120_plan_active(); }
+    bool nvfp4_sm121_prefill_active() const noexcept { return nvfp4_dense_on_ && nv4_sm121_pf_ready_; }
     bool nvfp4_wide_batch_df2_active() const noexcept {
         return nvfp4_dense_on_ && df2_ != nullptr &&
                df2_->weight_quant() == DFlash2Drafter::WeightQuant::kNVFP4;
@@ -350,6 +351,7 @@ private:
 
     // Persistent native ModelOpt NVFP4 dense engine (0 duplicate dense_ bytes when active).
     bool nvfp4_dense_on_ = false;
+    bool nv4_sm121_pf_ready_ = false;
     int nvfp4_pass_ = 0;
     muse_nvfp4_dense::Nvfp4LinearCtx nvfp4_ctx_;
     muse_nvfp4_dense::Nvfp4Matrix nvfp4_head_;

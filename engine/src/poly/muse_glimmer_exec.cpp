@@ -7,6 +7,7 @@
 #include "gguf_types.hpp"
 #include "mmq_nvfp4_ada.hpp"
 #include "muse_nvfp4_d128.hpp"
+#include "muse_prefill_fuse.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "runtime.hpp"
@@ -365,8 +366,12 @@ void MuseGlimmer::project_ffn(const Block& B, int n, const void* ffn_xq, bool ff
         (void) ffn_half;
         (void) ffn_q8_g;
         if (B.nv4_gate_up.valid() && nv4_gu_buf_ != nullptr) {
-            nvfp4_ctx_.matmul(B.nv4_gate_up, xn_, nv4_gu_buf_, n, st_);
-            nvfp4_ctx_.swiglu_down(B.nv4_ffn_down, nv4_gu_buf_, fo_, h_, n, n_ff_, st_);
+            if (B.nv4_gate_up.pair_n > 0) {
+                nvfp4_ctx_.ffn_paired_decode(B.nv4_gate_up, B.nv4_ffn_down, xn_, nv4_gu_buf_, fo_, h_, n, n_ff_, st_);
+            } else {
+                nvfp4_ctx_.matmul(B.nv4_gate_up, xn_, nv4_gu_buf_, n, st_);
+                nvfp4_ctx_.swiglu_down(B.nv4_ffn_down, nv4_gu_buf_, fo_, h_, n, n_ff_, st_);
+            }
             return;
         }
         nvfp4_ctx_.matmul(B.nv4_ffn_gate, xn_, g_, n, st_);
@@ -1580,6 +1585,62 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         dbg("embd_norm", -1, r_, n_embd_);
     }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool sm121_pf_fast =
+        nv4_sm121_pf_ready_ && !recording_ && !rows_of_ && !opt_.dump && n > 256 &&
+        nv4_qkvg_buf_ != nullptr && nv4_gu_buf_ != nullptr && qraw_ != nullptr;
+    if (sm121_pf_fast) {
+        const int q_dim = n_head_ * head_dim_;
+        const int kv_dim = n_kv_ * head_dim_;
+        const int qkvg_stride = 2 * q_dim + 2 * kv_dim;
+        const bool prev_deferred = (il > lo_ && can_defer_post_ffn(il - 1));
+        uint32_t* const amax_slot = nvfp4_ctx_.slot_amax_u32(0);
+
+        // 1. Pre-Attn Norm (+ deferred Post-FFN Norm + FP32 residual add) -> BF16 xn_ (+ amax) -> BF16 qkvg
+        const bool qkvg_dyn = !B.nv4_qkv_gate.has_in_scale;
+        if (prev_deferred) {
+            muse_prefill_fuse::muse_post_add_pre_norm_amax_bf16(
+                fo_, /*y_is_bf16=*/true, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
+                r_, fp(L.attn_norm), rms_eps_, xn_, qkvg_dyn ? amax_slot : nullptr, n_embd_, n, st_);
+        } else {
+            muse_prefill_fuse::muse_pre_norm_amax_bf16(
+                r_, fp(L.attn_norm), rms_eps_, xn_, qkvg_dyn ? amax_slot : nullptr, n_embd_, n, st_);
+        }
+        nvfp4_ctx_.matmul_from_bf16(B.nv4_qkv_gate, xn_, /*amax_already_in_slot=*/qkvg_dyn,
+                                    nv4_qkvg_buf_, /*y_is_bf16=*/true, n, st_);
+
+        // 2. Strided BF16 QK-RMSNorm + RoPE/NoPE + V extract -> KV store -> Attention
+        const int rot = B.swa ? -n_rot_ : 0;
+        const float* const freq = B.swa ? fp(B.rope_freqs) : nullptr;
+        muse_prefill_fuse::muse_qk_norm_rope_v_extract_bf16_strided(
+            nv4_qkvg_buf_, qkvg_stride, fp(B.q_norm), fp(B.k_norm), q_, k_, v_,
+            n_head_, n_kv_, head_dim_, rot, theta_scale_, freq, pos_, n, rms_eps_, st_);
+        store_kv_pair(k_, v_, B, pos_, n);
+        run_single_attn(B, q_, att_, pos_, n);
+
+        // 3. Fused att * sigmoid(BF16 strided gate) -> BF16 qraw_ (+ amax) -> BF16 ao_
+        const bool wo_dyn = !B.nv4_wo.has_in_scale;
+        muse_prefill_fuse::muse_mul_sigmoid_bf16_gate_to_bf16_amax(
+            att_, nv4_qkvg_buf_, qkvg_stride, q_dim + 2 * kv_dim, qraw_,
+            wo_dyn ? amax_slot : nullptr, q_dim, n, st_);
+        nvfp4_ctx_.matmul_from_bf16(B.nv4_wo, qraw_, /*amax_already_in_slot=*/wo_dyn,
+                                    ao_, /*y_is_bf16=*/true, n, st_);
+
+        // 4. L2-Hot N-Paired FFN (fused Post-Attn Norm + FP32 residual add + Pre-FFN Norm -> NVFP4 ->
+        // paired BF16 gate/up -> streaming SwiGLU NVFP4 -> BF16 fo_)
+        nvfp4_ctx_.ffn_paired_l2_prefill(
+            B.nv4_gate_up, B.nv4_ffn_down, ao_, /*ao_is_bf16=*/true,
+            fp(B.post_attn), post_norm_eps_, r_, fp(L.ffn_norm), rms_eps_,
+            fo_, /*fo_is_bf16=*/true, n, n_ff_, st_);
+
+        // 5. Materialize Post-FFN Norm + FP32 residual add on DF2 tap / final / co-read layers
+        if (!can_defer_post_ffn(il)) {
+            muse_prefill_fuse::muse_post_norm_add_r_bf16(
+                fo_, fp(B.post_ffn), post_norm_eps_, r_, n_embd_, n, st_);
+        }
+    } else
+#endif
+    {
 #if defined(STRATA_GPU_METAL)
     const bool fuse_norm = fuse_norm_enabled();
     constexpr bool fuse_post_pre = false;
@@ -1816,6 +1877,7 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         if (!defer_this) {
             axpy(cur_, 1.f, r_, all, true, st_);
         }
+    }
     }
 
     if (df2_ && !rows_of_ && !in_step_ && !in_co_read_ && !block_pass_ && il < (int) df2_tap_slot_.size()) {

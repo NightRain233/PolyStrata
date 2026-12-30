@@ -203,6 +203,7 @@ void MuseGlimmer::begin_pass() {
     nvfp4_pass_ = pass;
     if (pass == 0) {
         nvfp4_dense_on_ = check_nvfp4_dense_eligible();
+        nv4_sm121_pf_ready_ = false;
         nvfp4_head_ = {};
         nvfp4_ctx_.reset();
     }
@@ -905,13 +906,24 @@ void MuseGlimmer::load_layer(int il) {
         bool hfg = false, hfu = false;
         const float ifg = input_scale(*fg, hfg), ifu = input_scale(*fu, hfu);
         if (sfg == sfu && hfg == hfu && (!hfg || ifg == ifu)) {
-            const void* parts[2] = {
-                (pass == 1) ? static_cast<const void*>(home(*fg).data(*fg)) : nullptr,
-                (pass == 1) ? static_cast<const void*>(home(*fu).data(*fu)) : nullptr,
-            };
-            const int rows_p[2] = {(int) n_ff_, (int) n_ff_};
-            B.nv4_gate_up = nvfp4_ctx_.reserve_or_upload_ggml_fused(
-                pass, parts, rows_p, 2, (int) n_embd_, sfg, ifg, hfg, st_);
+            const bool use_paired =
+                nvfp4_ctx_.sm121_l2_prefill_active() && (n_ff_ & 127) == 0 && n_ff_ >= 128;
+            if (use_paired) {
+                const int pair_n = (n_ff_ >= 768) ? 768 : (int) n_ff_;
+                B.nv4_gate_up = nvfp4_ctx_.reserve_or_upload_ggml_paired(
+                    pass,
+                    (pass == 1) ? static_cast<const void*>(home(*fg).data(*fg)) : nullptr,
+                    (pass == 1) ? static_cast<const void*>(home(*fu).data(*fu)) : nullptr,
+                    (int) n_ff_, pair_n, (int) n_embd_, sfg, ifg, hfg, st_);
+            } else {
+                const void* parts[2] = {
+                    (pass == 1) ? static_cast<const void*>(home(*fg).data(*fg)) : nullptr,
+                    (pass == 1) ? static_cast<const void*>(home(*fu).data(*fu)) : nullptr,
+                };
+                const int rows_p[2] = {(int) n_ff_, (int) n_ff_};
+                B.nv4_gate_up = nvfp4_ctx_.reserve_or_upload_ggml_fused(
+                    pass, parts, rows_p, 2, (int) n_embd_, sfg, ifg, hfg, st_);
+            }
             if (pass == 1) {
                 record_uma_uploaded(*fg);
                 record_uma_uploaded(*fu);
@@ -1467,6 +1479,45 @@ void MuseGlimmer::on_loaded() {
                      "buckets=%zu (%.1f ms)\n",
                      nvfp4_ctx_.sm_count(), nvfp4_ctx_.sm120_plan_active() ? 1 : 0,
                      max_m, nk.size() / 2, mb.size(), pw_ms);
+        nv4_sm121_pf_ready_ = false;
+        if (nvfp4_ctx_.sm121_l2_prefill_active() && !blocks_.empty()) {
+            bool any_paired = false;
+            bool any_dyn_gu = false;
+            int pair_n_used = 0;
+            bool all_ok = (n_embd_ <= 8192 && (n_embd_ & 63) == 0 &&
+                           head_dim_ == 128 && (n_rot_ == 128 || n_rot_ == 0));
+            for (const auto& b : blocks_) {
+                if (b.nv4_gate_up.valid() && b.nv4_gate_up.pair_n > 0) {
+                    any_paired = true;
+                    pair_n_used = b.nv4_gate_up.pair_n;
+                    if (!b.nv4_gate_up.has_in_scale) any_dyn_gu = true;
+                }
+                if (!b.nv4_qkv_gate.valid() || !b.nv4_wo.valid() ||
+                    !b.nv4_gate_up.valid() || b.nv4_gate_up.pair_n <= 0 ||
+                    !b.nv4_ffn_down.valid() || !b.nv4_ffn_down.has_in_scale) {
+                    all_ok = false;
+                }
+            }
+            if (any_paired && pair_n_used > 0) {
+                const int q_dim = n_head_ * head_dim_;
+                const int kv_dim = n_kv_ * head_dim_;
+                const int qkvg_n = 2 * q_dim + 2 * kv_dim;
+                std::vector<int> dec_mb;
+                for (int m : mb) {
+                    if (m <= 512) dec_mb.push_back(m);
+                }
+                const auto t_s2 = std::chrono::steady_clock::now();
+                nvfp4_ctx_.prewarm_sm121_prefill(max_m, n_embd_, all_ok ? q_dim : 0, all_ok ? qkvg_n : 0,
+                                                 n_ff_, pair_n_used, dec_mb.data(), (int) dec_mb.size(), st_,
+                                                 /*need_dyn_gu_bf16=*/all_ok && any_dyn_gu);
+                nv4_sm121_pf_ready_ = all_ok;
+                const double s2_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_s2).count();
+                std::fprintf(stderr,
+                             "strata-poly: MuseGlimmer SM121 L2-paired prefill prewarm: ready=%d pair_n=%d max_m=%d (%.1f ms)\n",
+                             nv4_sm121_pf_ready_ ? 1 : 0, pair_n_used, max_m, s2_ms);
+            }
+        }
     }
     init_df2_tap_ring();
     if (df2_) {
@@ -1629,6 +1680,7 @@ void MuseGlimmer::on_loaded() {
         if (supports_batch_df2()) add_flag("muse_batch_df2");
 #endif
         if (nvfp4_dense_on_) add_flag("muse_nvfp4_dense");
+        if (nv4_sm121_pf_ready_) add_flag("muse_sm121_l2_prefill");
         if (nvfp4_ada_dense_active()) add_flag("muse_nvfp4_ada");
 #endif
         if (nv4_d128) add_flag("nvfp4_d128");
