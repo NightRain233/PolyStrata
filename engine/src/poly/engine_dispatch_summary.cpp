@@ -631,8 +631,16 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.fuse_first_step_active =
             (fuse_env >= 0) ? (fuse_env != 0) : metal_detail::metal_tier_defaults_now().bco_fuse_first_step;
 #else
-        in.fuse_first_step_req = strata::poly::env::env_flag_default("STRATA_POLY_BCO_FUSE_FIRST_STEP", false, strata::poly::env::BoolParse::OneFirst);
+        const char* fuse_raw = strata::poly::env::env_nonempty_str("STRATA_POLY_BCO_FUSE_FIRST_STEP");
+        const bool fuse_env_set = (fuse_raw != nullptr);
+        in.fuse_first_step_req = fuse_env_set && (fuse_raw[0] == '1');
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        in.fuse_first_step_active =
+            fuse_env_set ? in.fuse_first_step_req : cuda_detail::active_cuda_tier_defaults().bco_fuse_first_step;
+#else
         in.fuse_first_step_active = in.fuse_first_step_req;
+#endif
 #endif
         ds.paths.push_back(evaluate_bco_dispatch(in));
     }

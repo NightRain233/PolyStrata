@@ -634,6 +634,10 @@ bool test_default_off_and_override() {
         ctx_res.free_vram_bytes = 20 * kGiB;
 
         cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults(t96, ctx_res, true));
+        if ((!env || !*env) && moe_nvfp4_sm120_enabled()) {
+            std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() must stay OFF on sm120-96g-linux when env unset\n");
+            ok = false;
+        }
         // L2-stream is strictly opt-in (default OFF on ALL tiers including sm120-96g-linux).
         if (moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 6) {
             std::fprintf(stderr, "FAIL: L2-stream must stay OFF (tc_min=6) on sm120-96g-linux when env unset\n");
@@ -691,6 +695,35 @@ bool test_default_off_and_override() {
             if (!moe_nvfp4_l2_stream_enabled() || moe_nvfp4_sm120_tc_min_tokens() != 9) {
                 std::fprintf(stderr, "FAIL: explicit L2_STREAM=1 did not enable on non-96g tier\n");
                 ok = false;
+            }
+        }
+        // sm121-gb10 Qwen4 high-concurrency defaults: moe_nvfp4_sm120_enabled() activates ONLY on
+        // sm121-gb10-128g-uma non-Muse when env unset, stays OFF on Muse/sm89/sm120-8g, and rolls back on AUTOTUNE=0.
+        if (!env || !*env) {
+            cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults(tgb10, ctx_res, true));
+            if (!moe_nvfp4_sm120_enabled()) {
+                std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() must be ON on sm121-gb10 non-Muse\n");
+                ok = false;
+            }
+            cuda_detail::set_cuda_autotune_override_for_test(0);
+            if (moe_nvfp4_sm120_enabled()) {
+                std::fprintf(stderr, "FAIL: STRATA_CUDA_AUTOTUNE=0 did not roll back sm121-gb10 moe_nvfp4\n");
+                ok = false;
+            }
+            cuda_detail::set_cuda_autotune_override_for_test(1);
+            cuda_detail::CudaTierContext ctx_muse = ctx_res;
+            ctx_muse.is_muse_glimmer = true;
+            const cuda_detail::CudaTierDefaults nv4_off[] = {
+                cuda_detail::cuda_tier_defaults(tgb10, ctx_muse, true),
+                cuda_detail::cuda_tier_defaults(t89, ctx_res, true),
+                cuda_detail::cuda_tier_defaults(tw8, ctx_part, true),
+            };
+            for (const auto& d_off : nv4_off) {
+                cuda_detail::set_active_cuda_tier_defaults(d_off);
+                if (moe_nvfp4_sm120_enabled()) {
+                    std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() leaked ON onto non-target tier\n");
+                    ok = false;
+                }
             }
         }
     }

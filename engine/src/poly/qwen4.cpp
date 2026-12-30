@@ -16541,10 +16541,10 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                                         ? (pack_head_batch_env != 0)
                                         : metal_detail::metal_tier_defaults_now().pack_head_batch;
 #else
-    static const bool pack_head_batch_en = [] {
-        const char* v = std::getenv("STRATA_POLY_PACK_HEAD_BATCH");
-        return v && v[0] == '1';
-    }();
+    static const int pack_head_batch_env = [](const char* v) noexcept { return v ? (v[0] == '1' ? 1 : 0) : -1; }(
+        env::env_nonempty_str("STRATA_POLY_PACK_HEAD_BATCH"));
+    const bool pack_head_batch_en =
+        pack_head_batch_env >= 0 ? (pack_head_batch_env != 0) : cuda_detail::active_cuda_tier_defaults().pack_head_batch;
 #endif
     if (!pack_head_batch_en && !(nvfp4_kv() && pack_head_nvfp4_enabled())) return false;
     if (pk.n < 2 || pk.m <= 0 || pk.m > buf_rows_ || pk.m > rows_) return false;
