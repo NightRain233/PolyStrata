@@ -60,6 +60,7 @@ inline int env_value() noexcept { return -1; }
 inline bool head_f32_enabled() noexcept { return false; }
 inline void set_head_f32_for_test(int) noexcept {}
 inline bool sm120_plan_enabled(int = 0) noexcept { return false; }
+inline void set_sm120_plan_for_test(int) noexcept {}
 inline bool device_supported(int = 0) noexcept { return false; }
 
 inline void split_qkv_gate(const float*, float*, float*, float*, float*, int, int, int, void*) {}
@@ -82,6 +83,8 @@ public:
     size_t scratch_bytes() const noexcept { return 0; }
     int sm_count() const noexcept { return 0; }
     bool sm120_plan_active() const noexcept { return false; }
+    uint64_t narrow_tc_launches_for_test() const noexcept { return 0; }
+    bool replay_narrow_tc_strided_for_test(const Nvfp4Matrix&, float*, int, int, void*, int = 0) { return false; }
 
     Nvfp4Matrix reserve_or_upload_ggml(int, const void*, int, int, float, float, bool, void*) { return {}; }
     Nvfp4Matrix reserve_or_upload_ggml_fused(int, const void* const*, const int*, int, int, float, float, bool, void*) {
@@ -121,6 +124,9 @@ void set_head_f32_for_test(int mode) noexcept;
 /// (STRATA_CUDA_MUSE_NVFP4_SM120_PLAN=0|1; default cuda_autotune_enabled() && cuda_muse_nvfp4_high_sm_device()).
 bool sm120_plan_enabled(int sm_count) noexcept;
 
+/// Test override for STRATA_CUDA_MUSE_NVFP4_SM120_PLAN: -1 = read env/default, 0 = force OFF, 1 = force ON.
+void set_sm120_plan_for_test(int mode) noexcept;
+
 /// True when compiled with cuBLASLt NVFP4 (CUDA >= 12.8, non-HIP) and `device` is SM 12.0+.
 bool device_supported(int device = 0) noexcept;
 
@@ -159,6 +165,11 @@ public:
     size_t scratch_bytes() const noexcept;
     int sm_count() const noexcept;
     bool sm120_plan_active() const noexcept;
+    uint64_t narrow_tc_launches_for_test() const noexcept;
+    /// Test-only helper: replays the native sm_120a narrow-M TC kernel with an explicit `y_ldc`
+    /// using the already-quantized activation slot from the immediately preceding `matmul()` call.
+    bool replay_narrow_tc_strided_for_test(const Nvfp4Matrix& w, float* d_y, int M, int y_ldc,
+                                           void* stream, int slot = 0);
 
     /// Reserve (pass 0) or repack & upload (pass 1) a single ggml kTypeNVFP4 (40) host matrix.
     Nvfp4Matrix reserve_or_upload_ggml(int pass, const void* host_ggml, int n_out, int n_in,
