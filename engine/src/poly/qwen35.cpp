@@ -15,6 +15,10 @@
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #endif
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "qwen4_kernels.hpp"
+#endif
 #if defined(STRATA_USE_HIP)
 #include "hip_value_split_policy.hpp"
 #endif
@@ -1923,6 +1927,61 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
                         rms_eps_, st_, sections_, at + 1);
     head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n,
                         rms_eps_, st_, sections_, at + 1);
+    if (!basinkv_on() && ring == 0 && kv_rs_ == 0 && (q8 || !codes) && head_dim_ == 256 && n >= 2 &&
+        metal_detail::metal_apple10_attn256_fast_enabled()) {
+        bool all_chunks_ok = true;
+        for (int blk_off = 0; blk_off < n;) {
+            int blk_end = (n <= Q4MetalKvSeqs::kMax) ? n : blk_off;
+            if (blk_end == blk_off) {
+                while (blk_end < n) {
+                    int seg = 1;
+                    while (blk_end + seg < n && rows_of_[blk_end + seg].seq == rows_of_[blk_end].seq) ++seg;
+                    if (blk_end - blk_off + seg > Q4MetalKvSeqs::kMax) break;
+                    blk_end += seg;
+                }
+                if (blk_end == blk_off) blk_end = std::min(n, blk_off + Q4MetalKvSeqs::kMax);
+            }
+            const int n_blk = blk_end - blk_off;
+            Q4MetalKvSeqs kv_seqs{};
+            kv_seqs.n_rows = n_blk;
+            kv_seqs.is_q8 = q8 ? 1 : 0;
+            kv_seqs.is_nvfp4 = 0;
+            int max_room = 1;
+            for (int j = 0; j < n_blk; ++j) {
+                const Row& r = rows_of_[blk_off + j];
+                if (q8) {
+                    kv_seqs.k_data[j] = seq_buf(r.seq, B.k_codes);
+                    kv_seqs.k_scales[j] = seq_buf(r.seq, B.k_scales);
+                    kv_seqs.v_data[j] = seq_buf(r.seq, B.v_codes);
+                    kv_seqs.v_scales[j] = seq_buf(r.seq, B.v_scales);
+                } else {
+                    kv_seqs.k_data[j] = seq_buf(r.seq, B.keys);
+                    kv_seqs.v_data[j] = seq_buf(r.seq, B.vals);
+                }
+                kv_seqs.pfx_len[j] = 0;
+                const int64_t keep = pos_;
+                pos_ = r.pos;
+                max_room = std::max(max_room, room(1));
+                pos_ = keep;
+            }
+            q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
+                                   at + 2 * blk_off, (int) kv, st_, head_dim_);
+            if (!q4_attend_seqs_256_metal(q_ + (size_t) blk_off * hq, kv_seqs, at + 2 * blk_off, max_room,
+                                          att_ + (size_t) blk_off * hq, qg_ + (size_t) blk_off * 2 * hq, nullptr,
+                                          n_head_, n_kv_, scale, st_)) {
+                if (blk_off == 0) {
+                    all_chunks_ok = false;
+                    break;
+                }
+                throw std::runtime_error("Qwen35::attn_rows: chunked Metal dense attend failed");
+            }
+            blk_off = blk_end;
+        }
+        if (all_chunks_ok) {
+            lin(B.wo, att_, ao_, n);
+            return;
+        }
+    }
 #endif
     for (int i = 0, m; i < n; i += m) {
         const Row& r = rows_of_[i];

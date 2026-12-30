@@ -465,15 +465,15 @@ void test_gpu_exact_shapes() {
         if (md::parse_optional_bool_env("STRATA_POLY_GPU_TOPK") < 0) {
             gpu_topk_set_override(-1);
             md::set_metal_autotune_override_for_test(1);
-            for (const md::MetalHwTopo& t : {a9_m4_16g, a9_m3_24g, a10_m5_16g, a10_pro_64g, a10_max_128g, a11_256g}) {
+            for (const md::MetalHwTopo& t : {a9_m4_16g, a9_m3_24g, a10_m5_16g, a10_max_128g, a11_256g}) {
                 md::set_hw_topo_override_for_test(&t);
-                check(!gpu_topk_enabled(), "non-Ultra tier default OFF when STRATA_POLY_GPU_TOPK is unset");
+                check(!gpu_topk_enabled(), "unverified tier default OFF when STRATA_POLY_GPU_TOPK is unset");
             }
-            for (const md::MetalHwTopo& t : {a10_ultra_96g, a10_ultra_256g}) {
+            for (const md::MetalHwTopo& t : {a10_pro_64g, a10_ultra_96g, a10_ultra_256g}) {
                 md::set_hw_topo_override_for_test(&t);
-                check(gpu_topk_enabled(), "apple10-ultra-96g+ default ON under autotune=1 when env is unset");
+                check(gpu_topk_enabled(), "verified apple10-64g+/ultra-96g+ default ON under autotune=1 when env is unset");
                 md::set_metal_autotune_override_for_test(0);
-                check(!gpu_topk_enabled(), "apple10-ultra-96g+ rolls back OFF under STRATA_METAL_AUTOTUNE=0");
+                check(!gpu_topk_enabled(), "verified apple10-64g+/ultra-96g+ rolls back OFF under STRATA_METAL_AUTOTUNE=0");
                 md::set_metal_autotune_override_for_test(1);
             }
         }
