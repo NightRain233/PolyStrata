@@ -111,6 +111,8 @@ struct MetalPendingFreeSnapshot {
     MetalVmSample pre_vm{};
     size_t pageable_freed_bytes = 0;        // self-process pageable host heap freed; never lowers wired_bytes
     size_t external_wired_freed_bytes = 0;  // external-process wired GPU memory freed; never lowers self ri_phys_footprint
+    bool prompt_owned = false;              // true iff owned by read() prompt shrink/alloc net-accounting (TTL-bounded)
+    uint64_t prompt_ts_ms = UINT64_MAX;     // timestamp when prompt_owned snapshot was last added/refreshed
 
     bool has_pending() const noexcept {
         return freed_bytes > 0 || pageable_freed_bytes > 0 || external_wired_freed_bytes > 0;
@@ -120,6 +122,8 @@ struct MetalPendingFreeSnapshot {
 // Compose a newly reclaimed free snapshot with any already-active pending-free snapshot:
 // when an outer snapshot is already active, preserve its pre-free baseline and saturating-add
 // self wired, self pageable, and external wired freed bytes independently; otherwise install the fresh snapshot.
+// Non-prompt callers transfer ownership to their RAII MetalPendingFreeGuard (prompt_owned = false);
+// prompt net-accounting explicitly re-tags prompt_owned / prompt_ts_ms after composing.
 inline MetalPendingFreeSnapshot metal_compose_pending_free_snapshot(
     const MetalPendingFreeSnapshot& existing,
     size_t wired_freed_bytes,
@@ -137,10 +141,13 @@ inline MetalPendingFreeSnapshot metal_compose_pending_free_snapshot(
         merged.pageable_freed_bytes = sat_add(merged.pageable_freed_bytes, pageable_freed_bytes);
         merged.external_wired_freed_bytes =
             sat_add(merged.external_wired_freed_bytes, external_wired_freed_bytes);
+        merged.prompt_owned = false;
+        merged.prompt_ts_ms = UINT64_MAX;
         return merged;
     }
     return MetalPendingFreeSnapshot{
-        wired_freed_bytes, pre_file_backed, pre_vm, pageable_freed_bytes, external_wired_freed_bytes};
+        wired_freed_bytes, pre_file_backed, pre_vm, pageable_freed_bytes, external_wired_freed_bytes,
+        /*prompt_owned=*/false, /*prompt_ts_ms=*/UINT64_MAX};
 }
 
 struct MetalKvGrowthReclaimPlan {
@@ -1497,6 +1504,166 @@ constexpr size_t metal_aimd_effective_cap_calc(size_t aimd_cap_bytes,
         return aimd_cap_bytes;
     }
     return std::min(aimd_cap_bytes, metal_sat_add_sz(small_ram_cap_bytes, kMetalAimdFlatPrefillExtraBytes));
+}
+
+// RAM-tier-aware AIMD cap during active prompt prefill:
+// - <= 18 GiB (and unknown total_ram_bytes == 0): preserve exact 48% + 256 MiB prefill clamp.
+// - > 18 GiB (e.g. 24 GiB UMA): non-flat prompts follow live aimd_cap_bytes (respecting MD retreats
+//   without a 2.0..3.6 GiB cliff against start_cap/calm_cap), while heavy flat prefill smoothly caps
+//   at min(aimd_cap_bytes, start_cap_bytes).
+constexpr size_t metal_aimd_effective_cap_calc(size_t aimd_cap_bytes,
+                                               size_t small_ram_cap_bytes,
+                                               bool prompt_prefill_active,
+                                               uint64_t total_ram_bytes,
+                                               size_t start_cap_bytes,
+                                               bool flat_prefill_active) noexcept {
+    if (!prompt_prefill_active || aimd_cap_bytes == SIZE_MAX || small_ram_cap_bytes == SIZE_MAX) {
+        return aimd_cap_bytes;
+    }
+    if (total_ram_bytes == 0 || total_ram_bytes <= kMetal16GbTierMaxBytes) {
+        return std::min(aimd_cap_bytes, metal_sat_add_sz(small_ram_cap_bytes, kMetalAimdFlatPrefillExtraBytes));
+    }
+    if (flat_prefill_active && start_cap_bytes != SIZE_MAX) {
+        return std::min(aimd_cap_bytes, start_cap_bytes);
+    }
+    return aimd_cap_bytes;
+}
+
+// Conservative unallocated runtime buffer reserves for AIMD partial-cache prediction during load_shape():
+// prevents over-estimating available expert-cache room before scratch_, stage_, KV, and draft weights allocate.
+constexpr size_t kMetalPredictPendingScratchKvBytes = size_t(768) << 20;
+constexpr size_t kMetalPredictPendingStageFallbackBytes = size_t(330) << 20;
+constexpr size_t kMetalPredictPendingDrafterBytes = size_t(256) << 20;
+
+constexpr size_t metal_predict_partial_cache_pending_bytes_calc(bool scratch_alloc,
+                                                                bool stage_alloc,
+                                                                size_t stage_bytes,
+                                                                bool drafter_pending) noexcept {
+    size_t pending = 0;
+    if (!scratch_alloc) pending = metal_sat_add_sz(pending, kMetalPredictPendingScratchKvBytes);
+    if (!stage_alloc) {
+        pending = metal_sat_add_sz(
+            pending, stage_bytes > 0 ? stage_bytes : kMetalPredictPendingStageFallbackBytes);
+    }
+    if (drafter_pending) pending = metal_sat_add_sz(pending, kMetalPredictPendingDrafterBytes);
+    return pending;
+}
+
+// Compute AIMD cap-room for partial-cache prediction without double-deducting reserve or external
+// reserve (free_b - reserve already enforces --vram-reserve-mib, and eff_cap = active_cap - ext
+// already enforces external reserve). Subtracts held_cache_bytes from eff_fp so post-fill queries
+// never double-count resident expert slabs.
+constexpr size_t metal_predict_partial_cache_cap_room_calc(size_t eff_cap,
+                                                           size_t eff_fp,
+                                                           size_t held_cache_bytes,
+                                                           size_t pending_runtime_bytes) noexcept {
+    if (eff_cap == SIZE_MAX) return SIZE_MAX;
+    const size_t non_cache_fp = metal_sat_sub_sz(eff_fp, held_cache_bytes);
+    const size_t committed = metal_sat_add_sz(non_cache_fp, pending_runtime_bytes);
+    return metal_sat_sub_sz(eff_cap, committed);
+}
+
+// Compute available expert-cache bytes for AIMD metal_predict_partial_cache():
+// - <= 18 GiB (and unknown total_ram_bytes == 0): byte-identical to baseline (no post-fill addback or pending_rt).
+// - > 18 GiB (e.g. 24 GiB / 64 GiB UMA): adds held_cache_bytes back to free_b and host_mem on post-fill
+//   calls (matching metal_compute_target_cache_bytes()), and deducts unallocated runtime buffers from eff_cap.
+inline size_t metal_predict_partial_cache_aimd_avail_calc(size_t free_b,
+                                                          size_t reserve,
+                                                          std::optional<uint64_t> host_mem,
+                                                          size_t host_reserve,
+                                                          size_t eff_cap,
+                                                          size_t eff_fp,
+                                                          size_t held_cache_bytes,
+                                                          uint64_t total_ram_bytes,
+                                                          size_t pending_runtime_bytes) noexcept {
+    const bool gt_18g = total_ram_bytes > kMetal16GbTierMaxBytes;
+    const size_t avail_vram = gt_18g ? metal_sat_add_sz(free_b, held_cache_bytes) : free_b;
+    size_t avail = metal_sat_sub_sz(avail_vram, reserve);
+    if (host_mem) {
+        const uint64_t host_total = gt_18g ? metal_sat_add_u64(*host_mem, uint64_t(held_cache_bytes)) : *host_mem;
+        const size_t host_room = metal_clamp_u64_to_sz(metal_sat_sub_u64(host_total, uint64_t(host_reserve)));
+        avail = std::min(avail, host_room);
+    }
+    if (eff_cap != SIZE_MAX) {
+        const size_t cap_room =
+            gt_18g ? metal_predict_partial_cache_cap_room_calc(eff_cap, eff_fp, held_cache_bytes, pending_runtime_bytes)
+                   : metal_sat_sub_sz(eff_cap, eff_fp);
+        avail = std::min(avail, cap_room);
+    }
+    return avail;
+}
+
+// TTL (ms) for prompt-owned pending-free snapshots under AIMD UMA: bounds XNU ri_phys_footprint
+// settlement lag so long multi-minute prefills cannot blind metal_mind_memory() pressure detection.
+constexpr uint64_t kMetalPromptPendingFreeTtlMs = 2000;
+
+// Read-side effective pending-free view: hides prompt-owned snapshots once !in_read or TTL has elapsed,
+// while passing through all non-prompt MetalPendingFreeGuard snapshots unchanged.
+inline MetalPendingFreeSnapshot metal_pending_free_effective_calc(const MetalPendingFreeSnapshot& pending,
+                                                                  bool in_read,
+                                                                  uint64_t now_ms) noexcept {
+    if (!pending.has_pending()) return {};
+    if (pending.prompt_owned &&
+        (!in_read || now_ms < pending.prompt_ts_ms ||
+         (now_ms - pending.prompt_ts_ms) >= kMetalPromptPendingFreeTtlMs)) {
+        return {};
+    }
+    return pending;
+}
+
+// Expire or force-clear a prompt-owned pending-free snapshot without touching any snapshot owned
+// by an outer MetalPendingFreeGuard (where prompt_owned == false).
+inline void metal_prompt_pending_free_expire_calc(MetalPendingFreeSnapshot& pending,
+                                                  uint64_t now_ms,
+                                                  bool force_clear) noexcept {
+    if (!pending.prompt_owned) return;
+    if (force_clear || now_ms < pending.prompt_ts_ms ||
+        (now_ms - pending.prompt_ts_ms) >= kMetalPromptPendingFreeTtlMs) {
+        pending = {};
+    }
+}
+
+// Net-accounting update for prompt-owned pending-free snapshots inside read():
+// maintains the invariant `stale_fp - pending.freed_bytes == tracked` across consecutive shrink + alloc
+// operations by adding only excess freed bytes (`actual_freed > allocated_need`) and deducting net
+// consumption (`allocated_need > actual_freed`, including `actual_freed == 0`), while never hijacking
+// an outer MetalPendingFreeGuard snapshot (`pending.has_pending() && !pending.prompt_owned`).
+inline void metal_prompt_pending_free_apply_calc(MetalPendingFreeSnapshot& pending,
+                                                 size_t actual_freed_bytes,
+                                                 size_t allocated_need_bytes,
+                                                 const std::optional<uint64_t>& pre_fb,
+                                                 const MetalVmSample& pre_vm,
+                                                 uint64_t now_ms) noexcept {
+    if (pending.has_pending() && !pending.prompt_owned) return;
+    metal_prompt_pending_free_expire_calc(pending, now_ms, /*force_clear=*/false);
+    if (actual_freed_bytes > allocated_need_bytes) {
+        const size_t net_add = actual_freed_bytes - allocated_need_bytes;
+        pending = metal_compose_pending_free_snapshot(
+            pending, net_add, /*pageable_freed_bytes=*/0, pre_fb, pre_vm);
+        pending.prompt_owned = true;
+        pending.prompt_ts_ms = now_ms;
+        return;
+    }
+    const size_t net_consume = allocated_need_bytes - actual_freed_bytes;
+    if (pending.prompt_owned && net_consume > 0) {
+        pending.freed_bytes = metal_sat_sub_sz(pending.freed_bytes, net_consume);
+        if (!pending.has_pending()) {
+            pending = {};
+        }
+    }
+}
+
+// Deduct newly-pinned allocations from an active MetalPendingFreeSnapshot, consuming self wired
+// `freed_bytes` first and then `pageable_freed_bytes`, clearing the snapshot once exhausted.
+inline void metal_pending_free_deduct_bytes(MetalPendingFreeSnapshot& pending,
+                                            size_t consumed_bytes) noexcept {
+    if (!pending.has_pending() || consumed_bytes == 0) return;
+    const size_t use_wired = std::min(pending.freed_bytes, consumed_bytes);
+    pending.freed_bytes -= use_wired;
+    const size_t rem = consumed_bytes - use_wired;
+    const size_t use_pageable = std::min(pending.pageable_freed_bytes, rem);
+    pending.pageable_freed_bytes -= use_pageable;
+    if (!pending.has_pending()) pending = {};
 }
 
 // Two-layer KV admission cap under AIMD UMA: while expert cache is non-empty, enforce active
