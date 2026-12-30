@@ -11,7 +11,7 @@
 
 #include <cstdlib>
 
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_POLY_NO_LM_HEAD_SM80)
 
 namespace strata::poly {
 struct Q4BitplaneHead {};

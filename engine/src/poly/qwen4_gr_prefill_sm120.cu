@@ -10,6 +10,24 @@
 //
 // All SM120/SM100+ device code is strictly guarded by `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000`
 // (`#else __trap(); #endif`) so sm_89 builds compile cleanly with STACK:0 LOCAL:0 UBLKCP=0.
+#if defined(STRATA_POLY_NO_GR_PREFILL_SM100)
+
+#include "qwen4_gr_prefill_sm120.hpp"
+
+namespace strata::poly {
+
+GrPrefillSm120Cache::~GrPrefillSm120Cache() noexcept = default;
+bool GrPrefillSm120Cache::device_supported() noexcept { return false; }
+size_t GrPrefillSm120Cache::build(const Spec*, size_t, void*, int) noexcept { return 0; }
+void GrPrefillSm120Cache::clear() noexcept {}
+bool GrPrefillSm120Cache::has(const void*) const noexcept { return false; }
+bool GrPrefillSm120Cache::can_run(const RunArgs&) const noexcept { return false; }
+bool GrPrefillSm120Cache::run(const RunArgs&) const { return false; }
+
+}  // namespace strata::poly
+
+#else  // !STRATA_POLY_NO_GR_PREFILL_SM100
+
 #include "qwen4_gr_prefill_sm120.hpp"
 #include "cuda_hw_topo.hpp"
 #include "prefill_i8_ws_tma_sm120.hpp"
@@ -1367,3 +1385,5 @@ bool GrPrefillSm120Cache::run(const RunArgs& a) const {
 }
 
 }  // namespace strata::poly
+
+#endif  // !STRATA_POLY_NO_GR_PREFILL_SM100

@@ -90,7 +90,7 @@ inline bool cuda_bf16_tc_r128_fit(const void* w1, const void* w2, const float* x
 }
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
-    defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_POLY_NO_SM80_CUDA)
 
 inline bool cuda_bf16_tc_decode_enabled() noexcept { return false; }
 

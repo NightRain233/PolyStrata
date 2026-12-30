@@ -6,6 +6,7 @@ Runs offline without a GPU, C++ compiler, or network:
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -672,6 +673,332 @@ class G0AttestationAndSourceArchiveTests(unittest.TestCase):
             sums_text = sums.read_text(encoding="utf-8")
             self.assertIn(f"{doc['archive']['sha256']}  {tarball.name}", sums_text)
             self.assertIn("source-archive.sha256.json", sums_text)
+
+
+class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
+    @staticmethod
+    def _tree_sha256(root: Path) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        return out
+
+    def test_gzip_flag_validation_and_backend_resolution(self):
+        self.assertEqual(mpr.validate_gzip_level(1), 1)
+        self.assertEqual(mpr.validate_gzip_level(9), 9)
+        for bad in (0, 10, -1, True):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                mpr.validate_gzip_level(bad)
+
+        self.assertEqual(mpr.validate_gzip_threads(1), 1)
+        self.assertEqual(mpr.validate_gzip_threads(8), 8)
+        with mock.patch("os.cpu_count", return_value=32):
+            self.assertEqual(mpr.validate_gzip_threads(None), 16)
+        with mock.patch("os.cpu_count", return_value=4):
+            self.assertEqual(mpr.validate_gzip_threads(None), 4)
+        for bad in (0, -1, True):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                mpr.validate_gzip_threads(bad)
+
+        self.assertEqual(
+            mpr.resolve_gzip_backend("auto", 4, which=lambda n: "/usr/bin/pigz" if n == "pigz" else None),
+            ("pigz", "/usr/bin/pigz"),
+        )
+        self.assertEqual(
+            mpr.resolve_gzip_backend("auto", 4, which=lambda _: None),
+            ("zlib", None),
+        )
+        self.assertEqual(
+            mpr.resolve_gzip_backend("auto", 1, which=lambda n: "/usr/bin/pigz"),
+            ("tarfile", None),
+        )
+        self.assertEqual(
+            mpr.resolve_gzip_backend("zlib", 4, which=lambda n: "/usr/bin/pigz"),
+            ("zlib", None),
+        )
+        self.assertEqual(
+            mpr.resolve_gzip_backend("zlib", 1, which=lambda n: "/usr/bin/pigz"),
+            ("tarfile", None),
+        )
+        with self.assertRaises(SystemExit):
+            mpr.resolve_gzip_backend("pigz", 4, which=lambda _: None)
+
+    def test_pack_archive_parallel_gzip_byte_identical_across_extractors_and_atomic_cleanup(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            stage = root / "stage"
+            (stage / "profiles").mkdir(parents=True)
+            # > 4 MiB payload guarantees multiple RFC 1952 gzip members in _ParallelGzipWriter
+            (stage / "strata-poly").write_bytes(b"\x7fELF" + (b"PolyStrata-bin-block-" * 250_000))
+            (stage / "strata-vision").write_bytes(b"\x7fELF" + bytes(range(256)) * 512)
+            (stage / "BUILD.json").write_text('{"source":"release"}\n', encoding="utf-8")
+            (stage / "profiles" / "sample.prof").write_text("k=v\n", encoding="utf-8")
+
+            # Legacy single-threaded baseline archive
+            legacy_arc = root / "legacy.tar.gz"
+            with tarfile.open(legacy_arc, "w:gz") as tf:
+                for p in sorted(stage.rglob("*")):
+                    if p.is_file():
+                        tf.add(p, arcname=p.relative_to(stage).as_posix())
+            legacy_dir = root / "extract-legacy"
+            with tarfile.open(legacy_arc, "r:gz") as tf:
+                if hasattr(tarfile, "data_filter"):
+                    tf.extractall(legacy_dir, filter="data")
+                else:
+                    tf.extractall(legacy_dir)
+            expected_hashes = self._tree_sha256(legacy_dir)
+            self.assertEqual(len(expected_hashes), 4)
+
+            variants: list[tuple[str, dict]] = [
+                ("zlib_t4_l1", {"gzip_backend": "zlib", "gzip_threads": 4, "gzip_level": 1}),
+                ("zlib_t4_l3", {"gzip_backend": "zlib", "gzip_threads": 4, "gzip_level": 3}),
+                ("zlib_t1_l1", {"gzip_backend": "zlib", "gzip_threads": 1, "gzip_level": 1}),
+            ]
+            if shutil.which("pigz"):
+                variants.append(("pigz_t4_l1", {"gzip_backend": "pigz", "gzip_threads": 4, "gzip_level": 1}))
+
+            tar_bin = shutil.which("tar")
+            bsdtar_bin = shutil.which("bsdtar")
+
+            for label, kw in variants:
+                with self.subTest(label):
+                    arc = root / f"{label}.tar.gz"
+                    info = mpr._pack_archive(stage, arc, "linux-x64", **kw)
+                    self.assertTrue(arc.is_file())
+                    self.assertFalse(arc.with_name(arc.name + ".tmp").exists())
+                    self.assertEqual(info["level"], kw["gzip_level"])
+
+                    py_out = root / f"ext-py-{label}"
+                    with tarfile.open(arc, "r:gz") as tf:
+                        if hasattr(tarfile, "data_filter"):
+                            tf.extractall(py_out, filter="data")
+                        else:
+                            tf.extractall(py_out)
+                    self.assertEqual(self._tree_sha256(py_out), expected_hashes)
+
+                    if tar_bin:
+                        tar_out = root / f"ext-tar-{label}"
+                        tar_out.mkdir()
+                        cp = subprocess.run([tar_bin, "-xzf", str(arc), "-C", str(tar_out)],
+                                            capture_output=True, text=True, check=False)
+                        self.assertEqual(cp.returncode, 0, cp.stderr)
+                        self.assertEqual(self._tree_sha256(tar_out), expected_hashes)
+
+                    if bsdtar_bin:
+                        bsd_out = root / f"ext-bsdtar-{label}"
+                        bsd_out.mkdir()
+                        cp = subprocess.run([bsdtar_bin, "-xzf", str(arc), "-C", str(bsd_out)],
+                                            capture_output=True, text=True, check=False)
+                        self.assertEqual(cp.returncode, 0, cp.stderr)
+                        self.assertEqual(self._tree_sha256(bsd_out), expected_hashes)
+
+            # Mocked pigz failure: fails closed and cleans up .tmp without creating corrupt archive
+            fail_arc = root / "fail-pigz.tar.gz"
+            fake_pigz = root / "fake-pigz.py"
+            fake_pigz.write_text(
+                f"#!{sys.executable}\nimport sys\nsys.stderr.write('simulated pigz crash\\n')\nsys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_pigz.chmod(0o755)
+            with mock.patch.object(mpr.shutil, "which", side_effect=lambda n: str(fake_pigz) if n == "pigz" else None):
+                with self.assertRaises(RuntimeError) as cm:
+                    mpr._pack_archive(stage, fail_arc, "linux-x64", gzip_backend="pigz", gzip_threads=2, gzip_level=1)
+            self.assertIn("pigz failed", str(cm.exception))
+            self.assertFalse(fail_arc.exists())
+            self.assertFalse(fail_arc.with_name(fail_arc.name + ".tmp").exists())
+
+            # Atomic failure cleanup on zlib writer error leaves neither .tmp nor corrupt archive
+            fail_zlib = root / "fail-zlib.tar.gz"
+            with mock.patch.object(mpr._ParallelGzipWriter, "write", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    mpr._pack_archive(stage, fail_zlib, "linux-x64", gzip_backend="zlib", gzip_threads=2, gzip_level=1)
+            self.assertFalse(fail_zlib.exists())
+            self.assertFalse(fail_zlib.with_name(fail_zlib.name + ".tmp").exists())
+
+            # 0-byte _ParallelGzipWriter still emits a valid empty RFC 1952 gzip stream
+            empty_buf = io.BytesIO()
+            with mpr._ParallelGzipWriter(empty_buf, level=1, threads=2):
+                pass
+            self.assertGreater(len(empty_buf.getvalue()), 0)
+            self.assertEqual(gzip.decompress(empty_buf.getvalue()), b"")
+
+    def test_hardened_reuse_vision_from_checks_vision_archs_portability_and_standalone(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base_meta = mpr.build_release_metadata(
+                platform_key="linux-x64", version="0.1.66", engine_src=SRC_ENGINE,
+                vision_src=SRC_VISION, commit=COMMIT_40, tag="v0.2.20-poly.17",
+            )
+
+            # Accepts matching vision_archs (list and semicolon string) even if archs differs
+            for label, va in (("list", [75, 80, 86, 89, 120]), ("str", "75;80;86;89;120")):
+                meta = {**base_meta, "archs": [75], "vision_archs": va, "portable": True}
+                tar = _write_linux_tarball(root / f"ok_va_{label}.tar.gz", meta)
+                hit = mpr.resolve_reuse_candidate(
+                    tar, root / f"w_ok_{label}", component="vision", expected_hash=SRC_VISION,
+                    platform_key="linux-x64", backend="cuda",
+                )
+                self.assertEqual(hit["binary"].name, "strata-vision")
+
+            # Rejects vision_archs missing 120, non-ASCII digits, portable=false, and non-release sources
+            no_source_meta = {k: v for k, v in base_meta.items() if k != "source"}
+            bad_cases = [
+                ("missing_120_list", {**base_meta, "vision_archs": [75, 80, 86, 89]}, "vision_archs"),
+                ("missing_120_str", {**base_meta, "vision_archs": "75;80;86;89"}, "vision_archs"),
+                ("non_ascii_digit", {**base_meta, "vision_archs": "75;\u00b2"}, "vision_archs"),
+                ("portable_false", {**base_meta, "portable": False}, "portable"),
+                ("source_local", {**base_meta, "source": "local"}, "portable release required"),
+                ("source_dev", {**base_meta, "source": "dev"}, "portable release required"),
+                ("source_local_hip", {**base_meta, "source": "local-hip"}, "portable release required"),
+                ("source_omitted", no_source_meta, "portable release required"),
+            ]
+            for label, bad_meta, needle in bad_cases:
+                with self.subTest(label):
+                    tar = _write_linux_tarball(root / f"bad_{label}.tar.gz", bad_meta)
+                    with self.assertRaises(mpr.ReuseMismatchError) as cm:
+                        mpr.resolve_reuse_candidate(
+                            tar, root / f"w_bad_{label}", component="vision", expected_hash=SRC_VISION,
+                            platform_key="linux-x64", backend="cuda",
+                        )
+                    self.assertIn(needle, str(cm.exception))
+
+            # Standalone --reuse-vision-from <tar> --reuse-strict while engine compiles
+            out = root / "out-standalone-vision-reuse"
+            prev_vis_meta = {**base_meta, "src": "9999999999999999", "engine_source_hash": "9999999999999999",
+                             "vision_archs": [75, 80, 86, 89, 120], "portable": True}
+            prev_vis_tar = _write_linux_tarball(root / "prev-vis.tar.gz", prev_vis_meta)
+            built_targets: list[str] = []
+
+            def fake_cmake(src, bdir, target, defs, vcvars, bat, *, jobs=None):
+                built_targets.append(target)
+                Path(bdir).mkdir(parents=True, exist_ok=True)
+                (Path(bdir) / "strata-poly").write_bytes(b"\x7fELFcompiledpoly")
+
+            def fake_hash(parts):
+                if tuple(parts) == setup.ENGINE_SOURCES:
+                    return SRC_ENGINE
+                if tuple(parts) == setup.VISION_SOURCES:
+                    return SRC_VISION
+                return "aabbccddeeff0011"
+
+            orig_which = shutil.which
+            with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(setup, "source_hash", side_effect=fake_hash), \
+                    mock.patch.object(setup, "source_version", return_value="0.1.66"), \
+                    mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
+                    mock.patch.object(mpr, "check_cuda13_toolchain_wheels", return_value=[]), \
+                    mock.patch.object(mpr, "_probe_nvcc_version", return_value="13.0.88"), \
+                    mock.patch.object(mpr, "_probe_cmd_first_line", return_value="g++-12"), \
+                    mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
+                    mock.patch.object(shutil, "which", side_effect=lambda n: None if n in ("strip", "pigz") else orig_which(n)), \
+                    mock.patch.object(mpr, "run_smoke_tests", return_value=True), \
+                    mock.patch.object(mpr, "inspect_linux_elf", return_value={
+                        "max_glibc": "2.34",
+                        "max_glibcxx": "3.4.30",
+                        "cuobjdump_sm_arches": ["sm_75", "sm_80", "sm_86", "sm_89", "sm_120"],
+                        "cuobjdump_ptx_arches": [],
+                        "needed_libs": ["libc.so.6"],
+                        "bundled_libs": [],
+                        "binaries": ["strata-poly", "strata-vision"],
+                    }):
+                rc = mpr.main([
+                    str(out),
+                    "--skip-clean-check",
+                    "--compiler-launcher", "none",
+                    "--tag", "v0.2.20-poly.17",
+                    "--commit", COMMIT_40,
+                    "--reuse-vision-from", str(prev_vis_tar),
+                    "--reuse-strict",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(built_targets, ["strata-poly"])
+
+    def test_ccache_dir_sets_and_restores_env_cleanly(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / "out"
+            ccache_dir = root / "my-ccache"
+            seen_ccache_dirs: list[str | None] = []
+
+            def fake_cmake(src, bdir, target, defs, vcvars, bat, *, jobs=None):
+                seen_ccache_dirs.append(os.environ.get("CCACHE_DIR"))
+                Path(bdir).mkdir(parents=True, exist_ok=True)
+                if target == "strata-poly":
+                    (Path(bdir) / "strata-poly").write_bytes(b"\x7fELFpoly")
+                else:
+                    (Path(bdir) / "bin").mkdir(parents=True, exist_ok=True)
+                    (Path(bdir) / "bin" / "strata-vision").write_bytes(b"\x7fELFvis")
+
+            stats_seq = iter([
+                {"direct_cache_hit": 0, "preprocessed_cache_hit": 0, "cache_miss": 0},
+                {"direct_cache_hit": 18, "preprocessed_cache_hit": 2, "cache_miss": 1},
+            ])
+            orig_env = os.environ.get("CCACHE_DIR")
+            try:
+                os.environ["CCACHE_DIR"] = "/original/ccache"
+                with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                        mock.patch.object(mpr, "resolve_compiler_launcher", return_value=("/usr/bin/ccache", "ccache")), \
+                        mock.patch.object(mpr.pbc, "query_ccache_stats", side_effect=lambda *a, **kw: next(stats_seq)), \
+                        mock.patch.object(setup, "source_hash", return_value=SRC_ENGINE), \
+                        mock.patch.object(setup, "source_version", return_value="0.1.66"), \
+                        mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
+                        mock.patch.object(mpr, "check_cuda13_toolchain_wheels", return_value=[]), \
+                        mock.patch.object(mpr, "_probe_nvcc_version", return_value="13.0.88"), \
+                        mock.patch.object(mpr, "_probe_cmd_first_line", return_value="g++-12"), \
+                        mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
+                        mock.patch.object(mpr.shutil, "which", return_value=None), \
+                        mock.patch.object(mpr, "run_smoke_tests", return_value=True):
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        rc = mpr.main([
+                            str(out),
+                            "--skip-clean-check",
+                            "--no-parallel-targets",
+                            "--no-emit-attestation",
+                            "--ccache-dir", str(ccache_dir),
+                            "--tag", "v0.2.20-poly.17",
+                            "--commit", COMMIT_40,
+                        ])
+                self.assertEqual(rc, 0)
+                self.assertTrue(ccache_dir.is_dir())
+                self.assertEqual(seen_ccache_dirs, [str(ccache_dir.resolve()), str(ccache_dir.resolve())])
+                self.assertEqual(os.environ.get("CCACHE_DIR"), "/original/ccache")
+                self.assertIn("ccache stats: hits=20", buf.getvalue())
+                self.assertIn("Timings: build_poly=", buf.getvalue())
+
+                # Also verify clean unset restoration when CCACHE_DIR was absent beforehand
+                os.environ.pop("CCACHE_DIR", None)
+                stats_seq2 = iter([None, None])
+                with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                        mock.patch.object(mpr, "resolve_compiler_launcher", return_value=("/usr/bin/ccache", "ccache")), \
+                        mock.patch.object(mpr.pbc, "query_ccache_stats", side_effect=lambda *a, **kw: next(stats_seq2)), \
+                        mock.patch.object(setup, "source_hash", return_value=SRC_ENGINE), \
+                        mock.patch.object(setup, "source_version", return_value="0.1.66"), \
+                        mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
+                        mock.patch.object(mpr, "check_cuda13_toolchain_wheels", return_value=[]), \
+                        mock.patch.object(mpr, "_probe_nvcc_version", return_value="13.0.88"), \
+                        mock.patch.object(mpr, "_probe_cmd_first_line", return_value="g++-12"), \
+                        mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
+                        mock.patch.object(mpr.shutil, "which", return_value=None), \
+                        mock.patch.object(mpr, "run_smoke_tests", return_value=True), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    rc2 = mpr.main([
+                        str(out),
+                        "--skip-clean-check",
+                        "--no-parallel-targets",
+                        "--no-emit-attestation",
+                        "--ccache-dir", str(ccache_dir),
+                        "--tag", "v0.2.20-poly.17",
+                        "--commit", COMMIT_40,
+                    ])
+                self.assertEqual(rc2, 0)
+                self.assertNotIn("CCACHE_DIR", os.environ)
+            finally:
+                if orig_env is None:
+                    os.environ.pop("CCACHE_DIR", None)
+                else:
+                    os.environ["CCACHE_DIR"] = orig_env
 
 
 if __name__ == "__main__":

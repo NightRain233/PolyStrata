@@ -12,7 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_POLY_NO_SM80_CUDA)
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>

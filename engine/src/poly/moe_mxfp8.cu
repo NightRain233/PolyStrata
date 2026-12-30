@@ -7,10 +7,16 @@
 #include "hc_fp8.hpp"
 #include "poly_env.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(STRATA_POLY_NO_SM89_CUDA)
+#define STRATA_MOE_MXFP8_HOST_ONLY 1
+#else
+#define STRATA_MOE_MXFP8_HOST_ONLY 0
+#endif
+
+#if !STRATA_MOE_MXFP8_HOST_ONLY
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
 #include <cuda_fp8.h>
+#include <cuda_runtime.h>
 #endif
 
 #include <algorithm>
@@ -68,7 +74,7 @@ inline size_t scale_off(int64_t rows, int64_t cols) noexcept {
     return ((static_cast<size_t>(rows) * static_cast<size_t>(cols)) + 15u) & ~size_t(15);
 }
 
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#if !STRATA_MOE_MXFP8_HOST_ONLY
 
 constexpr int kTileTokens = 64;
 constexpr int kBlockTiles = 2;
@@ -886,7 +892,7 @@ bool enabled() noexcept {
 void set_override(int mode) noexcept { g_override.store(mode, std::memory_order_relaxed); }
 
 bool device_supported() noexcept {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_MOE_MXFP8_HOST_ONLY
     return false;
 #else
     return query_sm120a_ready() != 0;
@@ -894,13 +900,13 @@ bool device_supported() noexcept {
 }
 
 void warm() noexcept {
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#if !STRATA_MOE_MXFP8_HOST_ONLY
     (void) query_sm120a_ready();
 #endif
 }
 
 void convert_q8_0_gpu(const void* d_src_q8_0, void* d_dst_mxfp8, int64_t n_rows, int64_t n_cols, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_MOE_MXFP8_HOST_ONLY
     (void) d_src_q8_0; (void) d_dst_mxfp8; (void) n_rows; (void) n_cols; (void) stream;
     throw std::runtime_error("moe_mxfp8 is CUDA Blackwell sm_120a+ only");
 #else
@@ -915,7 +921,7 @@ void convert_q8_0_gpu(const void* d_src_q8_0, void* d_dst_mxfp8, int64_t n_rows,
 }
 
 void quantize_act_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_MOE_MXFP8_HOST_ONLY
     (void) x; (void) rows; (void) cols; (void) ld; (void) act; (void) stream;
     throw std::runtime_error("moe_mxfp8 is CUDA Blackwell sm_120a+ only");
 #else
@@ -932,7 +938,7 @@ void quantize_act_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, vo
 }
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_MOE_MXFP8_HOST_ONLY
     (void) bounds; (void) n; (void) blk_off; (void) stream;
     throw std::runtime_error("moe_mxfp8 is CUDA Blackwell sm_120a+ only");
 #else
@@ -945,7 +951,7 @@ void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
 }
 
 bool run_prefill(const PrefillArgs& p, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_MOE_MXFP8_HOST_ONLY
     (void) p; (void) stream;
     return false;
 #else
@@ -984,7 +990,7 @@ bool run_prefill(const PrefillArgs& p, void* stream) {
 }
 
 bool run_decode(const DecodeArgs& p, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_MOE_MXFP8_HOST_ONLY
     (void) p; (void) stream;
     return false;
 #else

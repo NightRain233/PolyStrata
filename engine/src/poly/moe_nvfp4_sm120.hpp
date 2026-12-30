@@ -75,6 +75,7 @@ inline bool moe_nvfp4_l2_stream_enabled() noexcept { return false; }
 inline void moe_nvfp4_l2_stream_override(int) noexcept {}
 inline void moe_nvfp4_l2_stream_reset_env_cache_for_test() noexcept {}
 inline int moe_nvfp4_sm120_tc_min_tokens() noexcept { return 6; }
+inline bool moe_nvfp4_sm120_run_gemv_nostream_for_test(const MoeNvfp4Sm120Args&, void*) { return false; }
 inline bool moe_nvfp4_sm120_built(void* = nullptr) noexcept { return false; }
 inline bool moe_nvfp4_sm120_supported(int, int, int, int, int, int, void* = nullptr) noexcept { return false; }
 inline void moe_nvfp4_sm120_prepare(int, int, int, int, void*) {}

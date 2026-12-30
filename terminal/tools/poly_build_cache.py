@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import zipfile
@@ -599,3 +600,77 @@ def try_reuse_binary(
 
     _atomic_write_bytes(dest, bin_bytes, executable=True)
     return True, f"reused {kind} binary {binary_name} from {source}"
+
+
+def parse_ccache_stats(text: str) -> dict[str, int]:
+    """Parse tab-separated `key\\tvalue` integer counters from `ccache --print-stats` (ccache 4.x)."""
+    stats: dict[str, int] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or "\t" not in line:
+            continue
+        key, val = line.split("\t", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        try:
+            stats[key] = int(val)
+        except ValueError:
+            continue
+    return stats
+
+
+def query_ccache_stats(
+    launcher_path: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, int] | None:
+    """Query `ccache --print-stats` with a short timeout; returns None gracefully on error or older ccache."""
+    if not launcher_path:
+        return None
+    try:
+        cp = subprocess.run(
+            [str(launcher_path), "--print-stats"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=None if env is None else dict(env),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if cp.returncode != 0:
+        return None
+    parsed = parse_ccache_stats(cp.stdout)
+    return parsed if parsed else None
+
+
+def format_ccache_delta(
+    before: Mapping[str, int] | None,
+    after: Mapping[str, int] | None,
+    *,
+    cache_dir: str | None = None,
+) -> str | None:
+    """Format ccache hit/miss delta summary between two `query_ccache_stats` snapshots."""
+    if before is None or after is None:
+        return None
+    d_direct = max(0, int(after.get("direct_cache_hit", 0)) - int(before.get("direct_cache_hit", 0)))
+    d_preproc = max(0, int(after.get("preprocessed_cache_hit", 0)) - int(before.get("preprocessed_cache_hit", 0)))
+    hits = d_direct + d_preproc
+    misses = max(0, int(after.get("cache_miss", 0)) - int(before.get("cache_miss", 0)))
+    total = hits + misses
+    rate_s = f"{(100.0 * hits / total):.1f}%" if total > 0 else "n/a"
+    parts = [
+        f"hits={hits} (direct={d_direct}, preprocessed={d_preproc})",
+        f"misses={misses}",
+        f"hit_rate={rate_s}",
+    ]
+    if "files_in_cache" in after:
+        parts.append(f"files={int(after['files_in_cache'])}")
+    if "cache_size_kibibyte" in after:
+        mib = int(after["cache_size_kibibyte"]) / 1024.0
+        parts.append(f"size={mib:.1f} MiB")
+    if cache_dir:
+        parts.append(f"dir={cache_dir}")
+    return ", ".join(parts)

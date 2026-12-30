@@ -147,6 +147,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--clean", action="store_true", help="wipe family build folders before compiling")
     ap.add_argument("--minimal-upstream", action=argparse.BooleanOptionalAction, default=True,
                     help="build strata-poly against minimal upstream kernels (default: on)")
+    ap.add_argument("--hip-offload-compress", action=argparse.BooleanOptionalAction, default=True,
+                    help="enable -DSTRATA_POLY_HIP_OFFLOAD_COMPRESS=ON for HIP builds (default: on; compiler auto-probes support)")
     ap.add_argument("--jobs", type=int, default=None, help="Ninja parallel build jobs (-j); defaults to logical CPU count")
     ap.add_argument("--hip-parallel-jobs", type=int, default=None,
                     help="clang++ -parallel-jobs=N for multi-arch HIP targets (0 disables; default: auto)")
@@ -183,6 +185,7 @@ def build_family_cmake_defs(
     rocm_root: Path,
     *,
     minimal_upstream: bool = True,
+    hip_offload_compress: bool = True,
     hip_parallel_jobs: int = 0,
     gpu_job_pool: int = 0,
     launcher_defs: Sequence[str] = (),
@@ -207,6 +210,7 @@ def build_family_cmake_defs(
     ]
     defs.extend([
         f"-DSTRATA_POLY_MINIMAL_UPSTREAM={'ON' if minimal_upstream else 'OFF'}",
+        f"-DSTRATA_POLY_HIP_OFFLOAD_COMPRESS={'ON' if hip_offload_compress else 'OFF'}",
         f"-DSTRATA_POLY_HIP_PARALLEL_JOBS={max(0, int(hip_parallel_jobs))}",
         f"-DSTRATA_POLY_GPU_JOB_POOL={max(0, int(gpu_job_pool))}",
     ])
@@ -258,6 +262,7 @@ def build_family(
     rocm_ver: str = "",
     clean: bool = False,
     minimal_upstream: bool = True,
+    hip_offload_compress: bool = True,
     jobs: int | None = None,
     hip_parallel_jobs: int = 0,
     gpu_job_pool: int = 0,
@@ -275,6 +280,7 @@ def build_family(
         archs,
         rocm_root,
         minimal_upstream=minimal_upstream,
+        hip_offload_compress=hip_offload_compress,
         hip_parallel_jobs=hip_parallel_jobs,
         gpu_job_pool=gpu_job_pool,
         launcher_defs=launcher_defs,
@@ -538,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
                 rocm_ver=rocm_ver,
                 clean=a.clean,
                 minimal_upstream=a.minimal_upstream,
+                hip_offload_compress=a.hip_offload_compress,
                 jobs=jobs,
                 hip_parallel_jobs=hip_parallel_jobs,
                 gpu_job_pool=gpu_job_pool,

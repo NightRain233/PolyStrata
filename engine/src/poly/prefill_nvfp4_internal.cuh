@@ -7,6 +7,7 @@
 
 // Upstream engine/cmake/backends/cuda.cmake defines STRATA_CUBLASLT_MXFP8=1 when linking CUDA::cublasLt
 // on CUDA >= 12.8; gate cuBLASLt + <cuda_fp4.h> NVFP4 compilation on that exact build capability.
+#ifndef STRATA_CUBLASLT_NVFP4
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && defined(STRATA_CUBLASLT_MXFP8)
 
 #include <cublasLt.h>
@@ -24,6 +25,7 @@
 #endif
 
 #endif  // !__HIPCC__ && !STRATA_USE_HIP && STRATA_CUBLASLT_MXFP8
+#endif  // !STRATA_CUBLASLT_NVFP4
 
 #ifndef STRATA_CUBLASLT_NVFP4
 #  define STRATA_CUBLASLT_NVFP4 0

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdlib>
 
+#ifndef STRATA_MUSE_NVFP4_DENSE_ENABLED
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && defined(STRATA_CUBLASLT_MXFP8)
 
 #include <cublasLt.h>
@@ -35,6 +36,7 @@
 #endif
 
 #endif  // !HIP && STRATA_CUBLASLT_MXFP8
+#endif  // !STRATA_MUSE_NVFP4_DENSE_ENABLED
 
 #ifndef STRATA_MUSE_NVFP4_DENSE_ENABLED
 #  define STRATA_MUSE_NVFP4_DENSE_ENABLED 0

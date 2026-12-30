@@ -25,7 +25,7 @@ inline constexpr bool q4_gr_planes_mma_use_for_rows(int n, int cap, bool recordi
 }
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || \
-    defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_POLY_NO_SM80_CUDA)
 
 inline bool q4_gr_planes_mma_enabled() noexcept { return false; }
 inline void q4_gr_planes_mma_override(int) noexcept {}

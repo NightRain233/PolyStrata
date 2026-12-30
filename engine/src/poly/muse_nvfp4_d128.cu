@@ -11,7 +11,8 @@
 #include "muse_nvfp4_d128.hpp"
 
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
-    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_NO_GPU)
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_NO_GPU) && \
+    !defined(STRATA_POLY_NO_SM80_CUDA)
 
 #include "cuda_hw_topo.hpp"
 #include "poly_env.hpp"

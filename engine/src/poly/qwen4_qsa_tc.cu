@@ -7,6 +7,67 @@
 // Unlike rotated NVFP4 KV caches, PolyStrata's Qwen4 NVFP4-G16 cache is unrotated (128 packed contiguous-pair E2M1
 // bytes + 16 UE4M3 scales = 144 B/head at HD=256), so both prompt_attn_warp_kernel and verify_attn execute directly
 // on NVFP4-G16 with zero FWHT-256 overhead and full fused output sigmoid gating + optional Q8_1 quantization.
+#if defined(STRATA_POLY_NO_SM80_CUDA)
+
+#include "prefill_q8_gemm.hpp"
+#include "qwen4_kernels.hpp"
+
+namespace strata::poly {
+
+bool q4_qsa_v3_enabled() { return false; }
+void q4_qsa_v3_warmup(int) {}
+void q4_qsa_v3_override(int) {}
+bool q4_qsa_pair_nvfp4_enabled() noexcept { return false; }
+void q4_qsa_pair_nvfp4_override(int) noexcept {}
+bool q4_qsa_pair_q8_enabled() noexcept { return false; }
+void q4_qsa_pair_q8_override(int) noexcept {}
+bool q4_qsa_union_enabled() noexcept { return false; }
+void q4_qsa_union_override(int) noexcept {}
+int q4_qsa_union_cap() noexcept { return 0; }
+void q4_qsa_union_set_cap(int) noexcept {}
+
+bool q4_qsa_attend_v3(const float*, const uint16_t*, const uint16_t*, Kvq8, Kvq8,
+                      const uint8_t*, const uint8_t*,
+                      const int32_t*, int, const int32_t*,
+                      float*, float*, size_t,
+                      int, int, int, int, float, int, void*,
+                      const float*, void*, int
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , const QsaKv2Seg*
+#endif
+                      , bool,
+                      void*, int64_t, int,
+                      bool) {
+    return false;
+}
+
+bool q4_fattn_nvfp4_v3(const float*, const uint8_t*, const uint8_t*, int64_t, int,
+                       float*, int, int, int, float, void*,
+                       const float*, void*
+#if defined(STRATA_POLY_HAS_KV_COW)
+                       , const QsaKv2Seg*
+#endif
+                       ) {
+    return false;
+}
+
+bool q4_multi_seg_attn_enabled() { return false; }
+void q4_multi_seg_attn_override(int) {}
+void q4_seg_attn_warmup(int) {}
+
+bool q4_seg_attend_tc(const float*, const QsaSegSlot*, QsaSegRowMap,
+                      const long long*, const int32_t*, int, const int32_t*,
+                      float*, float*, size_t,
+                      int, bool, int, int, int, int,
+                      size_t, int, float, void*,
+                      const float*, void*, const QsaSegRowMap*, bool) {
+    return false;
+}
+
+}  // namespace strata::poly
+
+#else  // !STRATA_POLY_NO_SM80_CUDA
+
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_hw_topo.hpp"
 #include "poly_env.hpp"
@@ -5060,3 +5121,5 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
 }
 
 }  // namespace strata::poly
+
+#endif  // !STRATA_POLY_NO_SM80_CUDA

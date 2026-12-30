@@ -50,7 +50,8 @@ struct GdnMidChainArgs {
 };
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
-    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || \
+    defined(STRATA_POLY_NO_SM80_CUDA)
 
 inline bool gdn_mid_chain_supported(int, int, int, int, int) noexcept { return false; }
 inline bool gdn_mid_chain_warm(int = -1) noexcept { return false; }

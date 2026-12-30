@@ -60,7 +60,8 @@ inline constexpr bool ws_tma_i8_grid_eligible(int64_t ntok, int total_tiles_128)
 }
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
-    defined(GGML_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+    defined(GGML_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || \
+    defined(__HIP_PLATFORM_AMD__) || defined(STRATA_POLY_NO_WS_TMA_I8)
 inline bool ws_tma_i8_device_supported() noexcept { return false; }
 inline bool ws_tma_i8_enabled() noexcept { return false; }
 inline void repack_q8_planes_to_grp(const void*, int64_t, int64_t, int, int8_t*, void*, void*) {}

@@ -53,7 +53,8 @@ inline bool cuda_q80_indexed_wide_tc_fit(const void* w, const int32_t* ids, cons
 }
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
-    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || \
+    defined(STRATA_POLY_NO_SM80_CUDA)
 
 inline bool cuda_q80_wide_tc_enabled() noexcept { return false; }
 
