@@ -597,6 +597,8 @@ void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {
     d.hk_flat_prefill = true;
     d.bco_multi_wave = true;
     d.metal_agg_bco = true;
+    d.aimd_uma = true;
+    d.disk_kv_direct_mount = true;
 }
 
 void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {

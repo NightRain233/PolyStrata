@@ -403,8 +403,8 @@ struct MetalTierDefaults {
     bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple10-m5-16g)
     bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
-    bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g only)
-    bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g only)
+    bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple10-m5-16g)
+    bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple10-m5-16g)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
@@ -539,7 +539,7 @@ MetalTierDefaults metal_tier_defaults_now() noexcept;
 
 /// Tri-state policy resolution for STRATA_METAL_DISK_KV_DIRECT_MOUNT (-1=auto, 0=off, 1=on).
 /// Explicit env overrides tier default; autotune=false forces OFF when env is unset; otherwise
-/// follows MetalTierDefaults::disk_kv_direct_mount (apple9-m4-16g only).
+/// follows MetalTierDefaults::disk_kv_direct_mount (apple9-m4-16g, apple10-m5-16g).
 bool metal_disk_kv_direct_mount_policy(int env_override, bool autotune_enabled,
                                        const MetalHwTopo& topo, bool m3_broad_opt = false) noexcept;
 

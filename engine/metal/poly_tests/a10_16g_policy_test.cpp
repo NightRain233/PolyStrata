@@ -224,21 +224,24 @@ void test_disk_kv_direct_mount_policy() {
         make_topo(false, false, 16,  8, 16 * kGiB),  // apple9-m4-16g (8c)
         make_topo(false, false, 16, 10, 16 * kGiB),  // apple9-m4-16g (10c)
         make_topo(false, false, 16, 16, 18 * kGiB),  // apple9-m4-16g (16c <= 18G)
+        make_topo(true,  false, 17,  8, 16 * kGiB),  // apple10-m5-16g (8c 16G)
+        make_topo(true,  false, 17,  8, 18 * kGiB),  // apple10-m5-16g (8c 18G)
     };
     const MetalHwTopo excluded_tiers[] = {
-        make_topo(true,  false, 17,  8, 16 * kGiB),  // apple10-m5-16g (8c 16G, opt-in)
-        make_topo(true,  false, 17,  8, 18 * kGiB),  // apple10-m5-16g (8c 18G, opt-in)
-        make_topo(false, false, 15, 10, 24 * kGiB),  // apple9-m3-24g
-        make_topo(false, false, 15, 10, 16 * kGiB),  // apple9-stream-base (M3 16G)
-        make_topo(false, false, 16, 10, 24 * kGiB),  // apple9-stream-base (M4 24G)
-        make_topo(true,  false, 17,  8, 24 * kGiB),  // apple10-stream-base (8c 24G)
-        make_topo(true,  false, 17, 10, 16 * kGiB),  // apple10-stream-base (10c 16G)
-        make_topo(true,  false, 17, 20, 64 * kGiB),  // apple10-64g+
-        make_topo(true,  false, 17, 64, 256 * kGiB), // apple10-ultra-96g+
-        make_topo(false, false, 13,  8, 16 * kGiB),  // Apple7 M1 16G
-        make_topo(false, false, 14, 10, 24 * kGiB),  // Apple8 M2 24G
-        make_topo(true,  true,  17,  8, 16 * kGiB),  // Apple11
-        make_topo(true,  false, 18,  8, 16 * kGiB),  // Apple11 gen=18
+        make_topo(false, false, 15, 10, 24 * kGiB),      // apple9-m3-24g
+        make_topo(false, false, 15, 10, 16 * kGiB),      // apple9-stream-base (M3 16G)
+        make_topo(false, false, 16, 10, 24 * kGiB),      // apple9-stream-base (M4 24G)
+        make_topo(true,  false, 17,  8, 18 * kGiB + 1),  // apple10-stream-base (8c > 18 GiB)
+        make_topo(true,  false, 17,  8, 24 * kGiB),      // apple10-stream-base (8c 24G)
+        make_topo(true,  false, 17,  7, 16 * kGiB),      // baseline (7c 16G)
+        make_topo(true,  false, 17,  9, 16 * kGiB),      // apple10-stream-base (9c 16G)
+        make_topo(true,  false, 17, 10, 16 * kGiB),      // apple10-stream-base (10c 16G)
+        make_topo(true,  false, 17, 20, 64 * kGiB),      // apple10-64g+
+        make_topo(true,  false, 17, 64, 256 * kGiB),     // apple10-ultra-96g+
+        make_topo(false, false, 13,  8, 16 * kGiB),      // Apple7 M1 16G
+        make_topo(false, false, 14, 10, 24 * kGiB),      // Apple8 M2 24G
+        make_topo(true,  true,  17,  8, 16 * kGiB),      // Apple11
+        make_topo(true,  false, 18,  8, 16 * kGiB),      // Apple11 gen=18
     };
 
     for (const MetalHwTopo& t : enabled_tiers) {
@@ -256,6 +259,7 @@ void test_disk_kv_direct_mount_policy() {
             CHECK(!metal_disk_kv_direct_mount_policy(-1, true,  t, broad));
             CHECK(!metal_disk_kv_direct_mount_policy(-1, false, t, broad));
             CHECK(!metal_disk_kv_direct_mount_policy(0,  true,  t, broad));
+            CHECK(!metal_disk_kv_direct_mount_policy(0,  false, t, broad));
             CHECK(metal_disk_kv_direct_mount_policy(1,   true,  t, broad));
             CHECK(metal_disk_kv_direct_mount_policy(1,   false, t, broad));
         }

@@ -2490,7 +2490,7 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.qsa_a10_fast);
         CHECK(d.qsa_a10_fexp);
         CHECK(d.qsa_a10_merge_v2);
-        // Verified Apple10 M5 16 GiB parallel fast-load, elastic-vision refill, row-bell, flat-prefill & BCO defaults
+        // Verified Apple10 M5 16 GiB parallel fast-load, elastic-vision refill, row-bell, flat-prefill, BCO, AIMD & direct-mount defaults
         CHECK(d.fast_load_auto);
         CHECK(d.bell_card_rows);
         CHECK(d.bco_warm_resume);
@@ -2498,10 +2498,10 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.hk_flat_prefill);
         CHECK(d.bco_multi_wave);
         CHECK(d.metal_agg_bco);
+        CHECK(d.aimd_uma);
+        CHECK(d.disk_kv_direct_mount);
 
         // Explicit assertions for excluded flags before exhaustive baseline check.
-        CHECK(!d.aimd_uma);
-        CHECK(!d.disk_kv_direct_mount);
         CHECK(!d.df2_compact_head);
         CHECK(d.short_read_no_stage_max == 0);
         CHECK(!d.scratch_sized_regrow);
@@ -2518,7 +2518,7 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.prefill_a10_moe_mode == 2);
         CHECK(d.batch_df2_max_rows == 0);
 
-        // Clear the exact 44 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
+        // Clear the exact 46 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
@@ -2563,6 +2563,8 @@ void test_apple10_m5_16g_tier_matrix() {
         d.hk_flat_prefill = false;
         d.bco_multi_wave = false;
         d.metal_agg_bco = false;
+        d.aimd_uma = false;
+        d.disk_kv_direct_mount = false;
         check_all_tier_defaults_baseline(d);
     }
 
@@ -2593,7 +2595,7 @@ void test_apple10_m5_16g_tier_matrix() {
           metal_tier_defaults_now().qsa_a10_fast && metal_tier_defaults_now().prefill_a10_moe_mode == 2 &&
           metal_tier_defaults_now().bco_warm_resume && metal_tier_defaults_now().hk_flat_prefill &&
           metal_tier_defaults_now().bco_multi_wave && metal_tier_defaults_now().metal_agg_bco &&
-          !metal_tier_defaults_now().aimd_uma && !metal_tier_defaults_now().disk_kv_direct_mount &&
+          metal_tier_defaults_now().aimd_uma && metal_tier_defaults_now().disk_kv_direct_mount &&
           !metal_tier_defaults_now().gr_a10_v5);
     set_metal_autotune_override_for_test(0);
     CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "off") == 0);
@@ -4218,9 +4220,10 @@ void test_qsa_nvfp4_pfx_f16_policy_matrix() {
 void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
     ScopedBroadOptOverride broad_off(0);
     // Explicit synthetic MetalHwTopo fixtures (zero live-host dependence) verifying
-    // hk_flat_prefill, bco_multi_wave, and metal_agg_bco activate strictly on the verified
-    // Layer 2 16 GiB streaming tiers (apple9-m4-16g and apple10-m5-16g) with autotune=true
-    // and remain strictly false on every other tier and when autotune=false.
+    // hk_flat_prefill, bco_multi_wave, metal_agg_bco, aimd_uma, and disk_kv_direct_mount
+    // activate strictly on the verified Layer 2 16 GiB streaming tiers (apple9-m4-16g and
+    // apple10-m5-16g) with autotune=true and remain strictly false on every other tier and
+    // when autotune=false.
     constexpr uint64_t GiB = uint64_t(1) << 30;
     auto make_topo_bytes = [&](int gpu_gen, bool is_apple10, bool is_apple11, int gpu_cores, uint64_t ram_bytes) {
         MetalHwTopo t{};
@@ -4263,8 +4266,8 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(!d_off.disk_kv_direct_mount);
     }
 
-    // Verified Layer 2 apple10-m5-16g (gen=17, apple10, !apple11, 8c, <= 18 GiB): flat-prefill/BCO ON iff autotune=true;
-    // aimd_uma and disk_kv_direct_mount remain opt-in default-OFF (explicit =1 still enables).
+    // Verified Layer 2 apple10-m5-16g (gen=17, apple10, !apple11, 8c, <= 18 GiB): flat-prefill/BCO,
+    // aimd_uma, and disk_kv_direct_mount ON iff autotune=true.
     const std::string kExpectedM5_16gPrec =
         "df2_q4,df2_cb_q4,qsa_a10_fexp,prefill_a10_i8,gr_prefill_i8,gdn_v2_fp16_out,qsa_score_v3_u16";
     for (const MetalHwTopo& t : {make_topo(17, true, false, 8, 16),
@@ -4275,13 +4278,16 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
         CHECK(d_on.hk_flat_prefill);
         CHECK(d_on.bco_multi_wave);
         CHECK(d_on.metal_agg_bco);
-        CHECK(!d_on.aimd_uma);
-        CHECK(!d_on.disk_kv_direct_mount);
-        CHECK(!metal_disk_kv_direct_mount_policy(-1, true, t));
-        CHECK(!metal_disk_kv_direct_mount_policy(-1, false, t));
-        CHECK(!metal_disk_kv_direct_mount_policy(0, true, t));
-        CHECK(metal_disk_kv_direct_mount_policy(1, true, t));
-        CHECK(metal_disk_kv_direct_mount_policy(1, false, t));
+        CHECK(d_on.aimd_uma);
+        CHECK(d_on.disk_kv_direct_mount);
+        for (bool broad : {false, true}) {
+            CHECK(metal_disk_kv_direct_mount_policy(-1, true, t, broad));
+            CHECK(!metal_disk_kv_direct_mount_policy(-1, false, t, broad));
+            CHECK(!metal_disk_kv_direct_mount_policy(0, true, t, broad));
+            CHECK(!metal_disk_kv_direct_mount_policy(0, false, t, broad));
+            CHECK(metal_disk_kv_direct_mount_policy(1, true, t, broad));
+            CHECK(metal_disk_kv_direct_mount_policy(1, false, t, broad));
+        }
         // Lossless flags must not alter format_metal_tier_precision_flags() on apple10-m5-16g.
         CHECK(format_metal_tier_precision_flags(d_on) == kExpectedM5_16gPrec);
 
@@ -4373,8 +4379,8 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
     CHECK(metal_tier_defaults_now().hk_flat_prefill);
     CHECK(metal_tier_defaults_now().bco_multi_wave);
     CHECK(metal_tier_defaults_now().metal_agg_bco);
-    CHECK(!metal_tier_defaults_now().aimd_uma);
-    CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
+    CHECK(metal_tier_defaults_now().aimd_uma);
+    CHECK(metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(metal_tier_defaults_now().bco_warm_resume);
     set_metal_autotune_override_for_test(0);
     CHECK(!metal_tier_defaults_now().hk_flat_prefill);
@@ -4391,6 +4397,9 @@ void test_apple9_m4_16g_flat_prefill_bco_grad_matrix() {
     CHECK(!metal_tier_defaults_now().aimd_uma);
     CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
     CHECK(!metal_tier_defaults_now().bco_warm_resume);
+    set_metal_autotune_override_for_test(0);
+    CHECK(!metal_tier_defaults_now().aimd_uma);
+    CHECK(!metal_tier_defaults_now().disk_kv_direct_mount);
     set_hw_topo_override_for_test(nullptr);
     set_metal_autotune_override_for_test(-1);
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
