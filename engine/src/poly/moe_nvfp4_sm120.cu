@@ -4,7 +4,6 @@
 // than CUDA 12.8, the kernels compile empty and moe_nvfp4_sm120_built() returns false.
 #include "moe_nvfp4_sm120.hpp"
 
-#include "batch_df2_policy.hpp"
 #include "cuda_hw_topo.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
@@ -1422,11 +1421,10 @@ bool moe_nvfp4_sm120_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    static const bool env_on = []() noexcept {
-        const char* v = strata::poly::env::env_str("STRATA_POLY_CUDA_MOE_NVFP4");
-        return v != nullptr && batch_df2_env_truthy(v);
-    }();
-    return env_on;
+    static const int env = cuda_detail::parse_optional_bool_str(
+        strata::poly::env::env_str("STRATA_POLY_CUDA_MOE_NVFP4"));
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_moe_nvfp4;
 }
 
 void moe_nvfp4_sm120_set_override(int mode) noexcept {

@@ -4970,8 +4970,8 @@ int serve(Session& ss) {
     const bool adapt_budget_on = (adapt_env == 1);
     const auto wf_modes = strata::poly::resolve_batch_budget_waterfill_modes(waterfill_env, false, false);
     const bool adapt_nd_on = (adapt_nd_env == 1);
-    static const bool bco_fuse_first_step_en =
-        strata::poly::env::env_flag_default("STRATA_POLY_BCO_FUSE_FIRST_STEP", false, strata::poly::env::BoolParse::OneFirst);
+    const bool bco_fuse_first_step_en = strata::poly::env::env_flag_default("STRATA_POLY_BCO_FUSE_FIRST_STEP",
+        strata::poly::cuda_detail::active_cuda_tier_defaults().bco_fuse_first_step, strata::poly::env::BoolParse::OneFirst);
     const bool bco_prefix_restore_en = env_flag_truthy("STRATA_POLY_BCO_PREFIX_RESTORE");
     constexpr bool muse_a10_dense_budget = false;
     constexpr bool muse_a10_ultra_solo_opt = false;

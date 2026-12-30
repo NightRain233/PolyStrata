@@ -260,11 +260,39 @@ void test_tier_defaults_pinned() {
     cuda_sm120_opt_reset_env_cache_for_test();
     CHECK(!cuda_low_cta_occ_enabled());
 
-    // 2. Non-96g tiers (sm89-24g, sm120-8g-wddm, sm121-gb10): default OFF when env unset, opt-in via env=1.
+    // 2. sm121-gb10-128g-uma non-Muse: fused_aux and draft_chain_graph default ON; low_cta_occ and qsa_topk_split OFF.
+    set_active_cuda_tier_defaults(cuda_tier_defaults(tgb10, ctx_res, true));
+    set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+    set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", nullptr);
+    set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
+    cuda_sm120_opt_reset_env_cache_for_test();
+    CHECK(cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(cuda_draft_chain_graph_enabled());
+    CHECK(!cuda_low_cta_occ_enabled());
+    CHECK(!cuda_qsa_topk_split_enabled());
+    set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", "0");
+    set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", "0");
+    cuda_sm120_opt_reset_env_cache_for_test();
+    CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(!cuda_draft_chain_graph_enabled());
+    set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+    set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", nullptr);
+    cuda_sm120_opt_reset_env_cache_for_test();
+    set_cuda_autotune_override_for_test(0);
+    CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(!cuda_draft_chain_graph_enabled());
+    set_cuda_autotune_override_for_test(1);
+
+    // 3. Other tiers (sm89-24g, sm120-8g-wddm, sm121-gb10 Muse & dump): default OFF when env unset, opt-in via env=1.
+    CudaTierContext ctx_muse = ctx_res;
+    ctx_muse.is_muse_glimmer = true;
+    CudaTierContext ctx_dump = ctx_res;
+    ctx_dump.dump = true;
     const CudaTierDefaults others[] = {
         cuda_tier_defaults(t89, ctx_res, true),
         cuda_tier_defaults(tw8, ctx_part, true),
-        cuda_tier_defaults(tgb10, ctx_res, true),
+        cuda_tier_defaults(tgb10, ctx_muse, true),
+        cuda_tier_defaults(tgb10, ctx_dump, true),
     };
     for (const auto& d : others) {
         set_active_cuda_tier_defaults(d);
