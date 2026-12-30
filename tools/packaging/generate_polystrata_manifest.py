@@ -101,10 +101,13 @@ def _read_embedded_version(archive_path: Path, platform: str) -> str | None:
                 for info in zf.infolist():
                     if info.is_dir():
                         continue
-                    norm = info.filename.replace("\\", "/").lstrip("./").rstrip("/")
+                    norm = pb._norm_member(info.filename)
+                    if not norm:
+                        continue
                     parts = norm.split("/")
                     if parts[-1] == "VERSION" and len(parts) <= 2:
-                        raw = zf.read(info)[:256].decode("utf-8", errors="replace")
+                        with zf.open(info, "r") as fh:
+                            raw = fh.read(256).decode("utf-8", errors="replace")
                         first = raw.splitlines()[0].strip().lstrip("v") if raw.splitlines() else ""
                         if first and _VERSION_RE.match(first) and ".." not in first:
                             return first
@@ -113,7 +116,9 @@ def _read_embedded_version(archive_path: Path, platform: str) -> str | None:
                 for member in tf.getmembers():
                     if not member.isfile():
                         continue
-                    norm = member.name.replace("\\", "/").lstrip("./").rstrip("/")
+                    norm = pb._norm_member(member.name)
+                    if not norm:
+                        continue
                     parts = norm.split("/")
                     if parts[-1] == "VERSION" and len(parts) <= 2:
                         fh = tf.extractfile(member)
@@ -145,6 +150,7 @@ def _write_text_atomic(path: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     finally:
         if tmp_path.exists():

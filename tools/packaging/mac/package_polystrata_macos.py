@@ -214,29 +214,7 @@ _serve_ignore = pb.serve_ignore
 
 
 def _extract_tar_safely(archive_path: Path, dest_dir: Path) -> None:
-    dest_resolved = dest_dir.resolve()
-    with tarfile.open(archive_path, "r:*") as tf:
-        members = tf.getmembers()
-        for member in members:
-            raw = member.name.replace("\\", "/")
-            if raw.startswith("/") or ".." in [s for s in raw.split("/") if s]:
-                raise ValueError(f"unsafe member path in {archive_path}: {member.name}")
-            if member.islnk():
-                raise ValueError(f"hardlink not allowed in {archive_path}: {member.name}")
-            if member.issym():
-                if member.linkname.startswith("/") or "\\" in member.linkname:
-                    raise ValueError(f"unsafe symlink in {archive_path}: {member.name} -> {member.linkname}")
-                parent = posixpath.dirname(raw.lstrip("./"))
-                resolved = posixpath.normpath(posixpath.join(parent, member.linkname))
-                if resolved == ".." or resolved.startswith("../"):
-                    raise ValueError(f"escaping symlink in {archive_path}: {member.name} -> {member.linkname}")
-            target = (dest_resolved / raw).resolve()
-            if target != dest_resolved and dest_resolved not in target.parents:
-                raise ValueError(f"member escapes extraction root: {member.name}")
-        for member in members:
-            if any(_is_ignored_name(part) for part in member.name.replace("\\", "/").split("/") if part):
-                continue
-            tf.extract(member, path=dest_dir, set_attrs=True)
+    pb._extract_tar_safely(archive_path, dest_dir, allow_symlinks=True)
 
 
 def _stage_python(
@@ -494,27 +472,30 @@ def build_polystrata_macos_archive(
             json.dumps(build_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n",
         )
 
-        # 7. Deterministic tar.gz + .sha256 + manifest
-        out_dir.mkdir(parents=True, exist_ok=True)
-        archive_path = out_dir / ARCHIVE_NAME
+        # 7. Deterministic tar.gz staged and strictly verified BEFORE publishing to out_dir
+        staged_archive = staging_parent / ARCHIVE_NAME
         top_prefix = "" if flat else f"polystrata-{ver}-{PLATFORM}"
-        _write_deterministic_tar_gz(stage, archive_path, top_prefix)
+        _write_deterministic_tar_gz(stage, staged_archive, top_prefix)
 
-    digest = sha256_file(archive_path)
-    size_bytes = archive_path.stat().st_size
+        ok, errors, verify_info = verify_polystrata_macos_archive(
+            staged_archive, repo_root, require_python=python_bundled,
+        )
+        if not ok:
+            raise RuntimeError(f"built archive failed strict verification: {errors}")
+
+        digest = sha256_file(staged_archive)
+        size_bytes = staged_archive.stat().st_size
+        archive_path = out_dir / ARCHIVE_NAME
+        pb._publish_file_atomic_0644(staged_archive, archive_path)
+        verify_info["archive"] = str(archive_path)
+
     sha_path = out_dir / f"{ARCHIVE_NAME}.sha256"
-    sha_path.write_text(f"{digest}  {ARCHIVE_NAME}\n", encoding="utf-8", newline="\n")
+    pb._write_text_atomic_0644(sha_path, f"{digest}  {ARCHIVE_NAME}\n")
     manifest_line = f"{PLATFORM} {ver} {ARCHIVE_NAME} {digest} {size_bytes}\n"
     manifest_path: Path | None = None
     if write_manifest:
         manifest_path = out_dir / "polystrata-manifest.txt"
-        manifest_path.write_text(manifest_line, encoding="utf-8", newline="\n")
-
-    ok, errors, verify_info = verify_polystrata_macos_archive(
-        archive_path, repo_root, require_python=python_bundled,
-    )
-    if not ok:
-        raise RuntimeError(f"built archive failed strict verification: {errors}")
+        pb._write_text_atomic_0644(manifest_path, manifest_line)
 
     return {
         "archive": str(archive_path),
@@ -531,12 +512,7 @@ def build_polystrata_macos_archive(
     }
 
 
-def _has_traversal(raw_name: str) -> bool:
-    if not raw_name:
-        return False
-    if raw_name.startswith("/") or "\\" in raw_name:
-        return True
-    return ".." in [p for p in raw_name.split("/") if p]
+_has_traversal = pb._has_traversal
 
 
 def _resolve_symlink_inside(rel_member: str, linkname: str) -> str | None:

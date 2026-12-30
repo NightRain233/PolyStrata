@@ -161,8 +161,9 @@ jobs:
           # Apple Notary API accepts .zip/.dmg/.pkg (not .tar.gz); stage signed bundle preserving symlinks (-y).
           notary_stage="$RUNNER_TEMP/notary-stage"
           notary_zip="$RUNNER_TEMP/polystrata-notary.zip"
-          trap 'rm -rf "$notary_stage" "$notary_zip"' EXIT
-          rm -rf "$notary_stage" "$notary_zip"
+          log_err="$RUNNER_TEMP/notary-log.stderr"
+          trap 'rm -rf "$notary_stage" "$notary_zip" "$log_err"' EXIT
+          rm -rf "$notary_stage" "$notary_zip" "$log_err"
           mkdir -p "$notary_stage"
           tar -xzf "$RUNNER_TEMP/assets/$ARCHIVE_NAME" -C "$notary_stage"
           (cd "$notary_stage" && zip -yqr "$notary_zip" .)
@@ -180,9 +181,12 @@ jobs:
           fi
 
           set +e
-          log_json=$("$RCODESIGN" notary-log --api-key-file "$keys/notary-key.json" "$submission_id" 2>&1)
+          log_json=$("$RCODESIGN" notary-log --api-key-file "$keys/notary-key.json" "$submission_id" 2>"$log_err")
           log_rc=$?
           set -e
+          if [ -s "$log_err" ]; then
+            cat "$log_err" >&2
+          fi
           printf '%s\n' "$log_json"
 
           if [ "$log_rc" -ne 0 ]; then
@@ -191,8 +195,23 @@ jobs:
           fi
           python3 - "$log_json" "$submit_rc" <<'PY'
           import json, sys
-          payload = json.loads(sys.argv[1])
+          raw = sys.argv[1]
           submit_rc = int(sys.argv[2])
+          payload = None
+          try:
+              payload = json.loads(raw)
+          except json.JSONDecodeError:
+              dec = json.JSONDecoder()
+              pos = raw.find("{")
+              while pos != -1:
+                  try:
+                      obj, _ = dec.raw_decode(raw, pos)
+                      if isinstance(obj, dict):
+                          payload = obj
+                          break
+                  except json.JSONDecodeError:
+                      pass
+                  pos = raw.find("{", pos + 1)
           status = payload.get("status") if isinstance(payload, dict) else None
           if status != "Accepted" or submit_rc != 0:
               raise SystemExit(

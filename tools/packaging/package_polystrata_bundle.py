@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import inspect
 import json
 import os
 import posixpath
@@ -112,8 +113,11 @@ TERMINAL_SEED_TOOLS = (
 )
 
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
-_VERSIONED_SO_RE = re.compile(r"\.so\.[0-9]+(?:\.[0-9]+)*$")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_TAR_HAS_FILTER = "filter" in inspect.signature(tarfile.TarFile.extract).parameters
+_NON_SO_LIB_SUFFIXES = (
+    ".o", ".a", ".pyc", ".pyo", ".sha256", ".txt", ".json", ".md", ".py", ".h", ".hpp", ".c", ".cpp",
+)
 
 DEV_CACHE_DIRS = frozenset({
     "__pycache__",
@@ -224,7 +228,7 @@ WINDOWS_CMD_LAUNCHER = "\r\n".join([
     "@echo off",
     "rem Self-contained PolyStrata launcher for Windows x86_64.",
     "setlocal",
-    "chcp 65001 >nul",
+    "chcp 65001 >nul 2>nul",
     'set "PYTHONUTF8=1"',
     'set "HERE=%~dp0"',
     'for %%I in ("%HERE%..") do set "ROOT=%%~fI"',
@@ -404,7 +408,7 @@ def is_repo_dev_artifact(name: str) -> bool:
     low = name.lower()
     if low.endswith(DEV_ARTIFACT_SUFFIXES):
         return True
-    if ".so." in low and _VERSIONED_SO_RE.search(low):
+    if ".so." in low and not low.endswith(_NON_SO_LIB_SUFFIXES):
         return True
     return False
 
@@ -430,10 +434,16 @@ def serve_ignore(_directory: str, names: list[str]) -> set[str]:
 
 
 def _is_shared_lib_name(name: str, platform: str) -> bool:
+    if is_ignored_name(name):
+        return False
     low = name.lower()
     if platform == "windows-x86_64":
         return low.endswith(".dll")
-    return low.endswith(".so") or (".so." in low and bool(_VERSIONED_SO_RE.search(low)))
+    if low.endswith(".so"):
+        return True
+    if ".so." in low and not low.endswith(_NON_SO_LIB_SUFFIXES):
+        return True
+    return False
 
 
 def _has_traversal(raw_name: str) -> bool:
@@ -442,6 +452,8 @@ def _has_traversal(raw_name: str) -> bool:
     if _CTRL_CHAR_RE.search(raw_name):
         return True
     if raw_name.startswith("/") or "\\" in raw_name:
+        return True
+    if " -> " in raw_name or " link to " in raw_name:
         return True
     if re.match(r"^[A-Za-z]:", raw_name):
         return True
@@ -555,26 +567,31 @@ def _extract_tar_safely(archive_path: Path, dest_dir: Path, *, allow_symlinks: b
     with tarfile.open(archive_path, "r:*") as tf:
         members = tf.getmembers()
         for member in members:
-            raw = member.name.replace("\\", "/")
+            raw = member.name
             if _has_traversal(raw):
                 raise ValueError(f"unsafe member path in {archive_path}: {member.name}")
             if member.islnk():
                 raise ValueError(f"hardlink not allowed in {archive_path}: {member.name}")
+            norm = _norm_member(raw)
             if member.issym():
                 if not allow_symlinks:
                     raise ValueError(f"symlink not allowed in {archive_path}: {member.name}")
-                norm = _norm_member(raw)
                 if not _is_safe_tar_symlink(norm, member.linkname):
                     raise ValueError(f"unsafe symlink in {archive_path}: {member.name} -> {member.linkname}")
             elif not (member.isfile() or member.isdir()):
                 raise ValueError(f"disallowed special tar node in {archive_path}: {member.name}")
-            target = (dest_resolved / raw).resolve()
-            if target != dest_resolved and dest_resolved not in target.parents:
-                raise ValueError(f"member escapes extraction root: {member.name}")
+            if norm:
+                target = (dest_resolved / norm).resolve()
+                if target != dest_resolved and dest_resolved not in target.parents:
+                    raise ValueError(f"member escapes extraction root: {member.name}")
         for member in members:
-            if any(is_ignored_name(part) for part in member.name.replace("\\", "/").split("/") if part):
+            norm = _norm_member(member.name)
+            if not norm or any(is_ignored_name(part) for part in norm.split("/") if part):
                 continue
-            tf.extract(member, path=dest_dir, set_attrs=True)
+            if _TAR_HAS_FILTER:
+                tf.extract(member, path=dest_dir, set_attrs=True, filter="data")
+            else:
+                tf.extract(member, path=dest_dir, set_attrs=True)
 
 
 def _extract_zip_safely(archive_path: Path, dest_dir: Path) -> None:
@@ -585,29 +602,27 @@ def _extract_zip_safely(archive_path: Path, dest_dir: Path) -> None:
             raise ValueError(f"zip archive is empty: {archive_path}")
         for info in infos:
             raw = info.filename
-            if _has_traversal(raw.replace("\\", "/")):
-                raise ValueError(f"unsafe member path in {archive_path}: {raw}")
-            if raw.startswith("\\") or re.match(r"^[A-Za-z]:", raw):
+            if _has_traversal(raw):
                 raise ValueError(f"unsafe member path in {archive_path}: {raw}")
             if stat.S_ISLNK(info.external_attr >> 16):
                 raise ValueError(f"symlink not allowed in zip archive {archive_path}: {raw}")
-            rel = raw.replace("\\", "/").lstrip("./")
+            rel = _norm_member(raw)
             if not rel:
                 continue
             target = (dest_resolved / rel).resolve()
             if target != dest_resolved and dest_resolved not in target.parents:
                 raise ValueError(f"member escapes extraction root: {raw}")
         for info in infos:
-            rel = info.filename.replace("\\", "/").lstrip("./")
+            rel = _norm_member(info.filename)
             if not rel or any(is_ignored_name(part) for part in rel.split("/") if part):
                 continue
             target = dest_resolved / rel
-            if info.is_dir() or rel.endswith("/"):
+            if info.is_dir() or info.filename.endswith("/"):
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src_fh, target.open("wb") as dst_fh:
-                    shutil.copyfileobj(src_fh, dst_fh)
+                    shutil.copyfileobj(src_fh, dst_fh, 1 << 20)
 
 
 def _locate_python_root(base_dir: Path, is_windows: bool) -> Path | None:
@@ -889,6 +904,39 @@ def stage_engine_dir(
                         dst.chmod(0o644)
                     staged_rels.append(dst.relative_to(stage_root).as_posix())
 
+    # Post-stage integrity check: every symlink inside eng_out must resolve to a real staged member inside eng_out.
+    eng_out_resolved = eng_out.resolve()
+    for dirpath, _dirnames, filenames in os.walk(eng_out, followlinks=False):
+        cur_dir = Path(dirpath)
+        for fname in filenames:
+            p = cur_dir / fname
+            if not p.is_symlink():
+                continue
+            linkname = os.readlink(p)
+            rel_p = p.relative_to(eng_out).as_posix()
+            hop_cur = p
+            seen: set[Path] = set()
+            for _ in range(16):
+                if hop_cur in seen:
+                    raise ValueError(f"cyclic symlink in staged engine/: {rel_p} -> {linkname}")
+                seen.add(hop_cur)
+                if not hop_cur.is_symlink():
+                    break
+                nxt = os.readlink(hop_cur)
+                if not _is_safe_tar_symlink(f"engine/{hop_cur.relative_to(eng_out).as_posix()}", nxt):
+                    raise ValueError(f"unsafe symlink in staged engine/: {rel_p} -> {nxt}")
+                hop_cur = hop_cur.parent / nxt
+            else:
+                raise ValueError(f"symlink chain too deep in staged engine/: {rel_p} -> {linkname}")
+            final_target = hop_cur.resolve()
+            if (
+                not hop_cur.exists()
+                or (final_target != eng_out_resolved and eng_out_resolved not in final_target.parents)
+            ):
+                raise ValueError(
+                    f"dangling engine symlink in staged bundle (target was not staged into engine/): {rel_p} -> {linkname}"
+                )
+
     return sorted(set(staged_rels))
 
 
@@ -965,6 +1013,7 @@ def write_deterministic_tar_gz(source_root: Path, out_path: Path, top_prefix: st
                         tf.addfile(ti, fh)
                 else:
                     raise ValueError(f"unsupported file type in staging dir: {fspath}")
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, out_path)
     finally:
         if tmp_path.exists():
@@ -1001,7 +1050,9 @@ def write_deterministic_zip(source_root: Path, out_path: Path, top_prefix: str) 
                 zi.create_system = 3  # Unix permissions normalized deterministically across all build hosts
                 mode = 0o100755 if (st.st_mode & 0o111) else 0o100644
                 zi.external_attr = (mode & 0xFFFF) << 16
-                zf.writestr(zi, fspath.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                with fspath.open("rb") as src_fh, zf.open(zi, "w") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, 1 << 20)
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, out_path)
     finally:
         if tmp_path.exists():
@@ -1018,6 +1069,34 @@ def _infer_platform_from_filename(archive_path: Path) -> str | None:
         if name.startswith("polystrata-") and name.endswith(f"-{plat}{ext}"):
             return plat
     return None
+
+
+def _write_text_atomic_0644(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _publish_file_atomic_0644(src_path: Path, dst_path: Path) -> None:
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_path.name}.", suffix=".tmp", dir=str(dst_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as dst_fh, src_path.open("rb") as src_fh:
+            shutil.copyfileobj(src_fh, dst_fh, 1 << 20)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dst_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def build_polystrata_bundle(
@@ -1043,6 +1122,35 @@ def build_polystrata_bundle(
 
     if platform == "macos-arm64":
         import package_polystrata_macos as mac_pkg  # noqa: PLC0415
+
+        if python_dir is not None and python_dir.resolve().is_file():
+            src_arc = python_dir.resolve()
+            low = src_arc.name.lower()
+            with tempfile.TemporaryDirectory(prefix="polystrata-macos-pyarc-") as py_td:
+                unpack_tmp = Path(py_td)
+                if low.endswith(".zip"):
+                    _extract_zip_safely(src_arc, unpack_tmp)
+                elif low.endswith((".tar.gz", ".tgz", ".tar")):
+                    _extract_tar_safely(src_arc, unpack_tmp, allow_symlinks=True)
+                else:
+                    raise ValueError(f"unsupported --python-runtime archive format: {src_arc.name}")
+                py_root = _locate_python_root(unpack_tmp, is_windows=False)
+                if py_root is None:
+                    raise FileNotFoundError(f"--python-runtime archive does not contain bin/python3: {src_arc}")
+                return mac_pkg.build_polystrata_macos_archive(
+                    engine_dir,
+                    out_dir,
+                    repo_root,
+                    version=version,
+                    python_dir=py_root,
+                    python_cache=python_cache,
+                    skip_python=skip_python,
+                    skip_deps=skip_deps,
+                    wheelhouse=wheelhouse,
+                    flat=flat,
+                    write_manifest=write_manifest,
+                    commit=commit,
+                )
 
         return mac_pkg.build_polystrata_macos_archive(
             engine_dir,
@@ -1137,34 +1245,37 @@ def build_polystrata_bundle(
             json.dumps(build_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n",
         )
 
-        # 7. Deterministic archive (.tar.gz for Linux, .zip for Windows)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        archive_path = out_dir / archive_name
+        # 7. Deterministic archive staged in temp dir and verified BEFORE publishing to out_dir
+        staged_archive = staging_parent / archive_name
         top_prefix = "" if flat else f"polystrata-{ver}-{platform}"
         if is_windows:
-            write_deterministic_zip(stage, archive_path, top_prefix)
+            write_deterministic_zip(stage, staged_archive, top_prefix)
         else:
-            write_deterministic_tar_gz(stage, archive_path, top_prefix)
+            write_deterministic_tar_gz(stage, staged_archive, top_prefix)
 
-    digest = sha256_file(archive_path)
-    size_bytes = archive_path.stat().st_size
+        ok, errors, verify_info = verify_polystrata_bundle(
+            staged_archive,
+            repo_root,
+            platform=platform,
+            require_python=python_bundled,
+            check_binary_format=check_binary_format,
+        )
+        if not ok:
+            raise RuntimeError(f"built {platform} archive failed strict verification: {errors}")
+
+        digest = sha256_file(staged_archive)
+        size_bytes = staged_archive.stat().st_size
+        archive_path = out_dir / archive_name
+        _publish_file_atomic_0644(staged_archive, archive_path)
+        verify_info["archive"] = str(archive_path)
+
     sha_path = out_dir / f"{archive_name}.sha256"
-    sha_path.write_text(f"{digest}  {archive_name}\n", encoding="utf-8", newline="\n")
+    _write_text_atomic_0644(sha_path, f"{digest}  {archive_name}\n")
     manifest_line = f"{platform} {ver} {archive_name} {digest} {size_bytes}\n"
     manifest_path: Path | None = None
     if write_manifest:
         manifest_path = out_dir / "polystrata-manifest.txt"
-        manifest_path.write_text(manifest_line, encoding="utf-8", newline="\n")
-
-    ok, errors, verify_info = verify_polystrata_bundle(
-        archive_path,
-        repo_root,
-        platform=platform,
-        require_python=python_bundled,
-        check_binary_format=check_binary_format,
-    )
-    if not ok:
-        raise RuntimeError(f"built {platform} archive failed strict verification: {errors}")
+        _write_text_atomic_0644(manifest_path, manifest_line)
 
     return {
         "archive": str(archive_path),
@@ -1261,6 +1372,7 @@ def _verify_linux_tar(
         info["top_prefix"] = prefix.rstrip("/")
 
         files_in_tar: dict[str, tarfile.TarInfo] = {}
+        dirs_in_tar: set[str] = set()
         symlinks_in_tar: dict[str, str] = {}
         escaping_symlinks: list[str] = []
 
@@ -1270,6 +1382,8 @@ def _verify_linux_tar(
                 continue
             if member.isfile():
                 files_in_tar[rel] = member
+            elif member.isdir():
+                dirs_in_tar.add(rel)
             elif member.issym():
                 if not _is_safe_tar_symlink(norm, member.linkname) or not _is_safe_tar_symlink(rel, member.linkname):
                     escaping_symlinks.append(f"{norm} -> {member.linkname}")
@@ -1287,6 +1401,36 @@ def _verify_linux_tar(
 
         if escaping_symlinks:
             errors.append(f"escaping or unsafe symlink entries found ({len(escaping_symlinks)}): {escaping_symlinks[:5]}")
+
+        # Verify every engine/* symlink resolves to an actual member inside the tar archive (no dangling/cyclic links).
+        dangling_engine_symlinks: list[str] = []
+        for rel_link, link_target in sorted(symlinks_in_tar.items()):
+            if not rel_link.startswith("engine/"):
+                continue
+            cur = rel_link
+            visited: set[str] = set()
+            resolved_ok = False
+            for _ in range(16):
+                if cur in visited:
+                    break
+                visited.add(cur)
+                nxt = _resolve_symlink_inside(cur, symlinks_in_tar[cur])
+                if nxt is None:
+                    break
+                if nxt in files_in_tar or nxt in dirs_in_tar:
+                    resolved_ok = True
+                    break
+                if nxt in symlinks_in_tar:
+                    cur = nxt
+                    continue
+                break
+            if not resolved_ok:
+                dangling_engine_symlinks.append(f"{rel_link} -> {link_target}")
+        if dangling_engine_symlinks:
+            errors.append(
+                f"dangling or cyclic engine symlink entries found ({len(dangling_engine_symlinks)}): "
+                f"{dangling_engine_symlinks[:5]}"
+            )
 
         required_files = (
             "bin/polystrata",
@@ -1481,7 +1625,8 @@ def _verify_windows_zip(
                 errors.append(f"missing required archive entry: {req}")
 
         if "bin/polystrata.cmd" in files_in_zip:
-            cmd_bytes = zf.read(files_in_zip["bin/polystrata.cmd"])
+            with zf.open(files_in_zip["bin/polystrata.cmd"], "r") as fh:
+                cmd_bytes = fh.read(1 << 20)
             if cmd_bytes.startswith(b"\xef\xbb\xbf"):
                 errors.append("bin/polystrata.cmd must be UTF-8 without BOM")
             cmd_text = cmd_bytes.decode("utf-8", errors="replace")
@@ -1492,7 +1637,8 @@ def _verify_windows_zip(
             for bin_rel in ("engine/strata-poly.exe", "engine/strata-vision.exe", "engine/strata-vision-hip.exe"):
                 zi = files_in_zip.get(bin_rel)
                 if zi is not None:
-                    head = zf.read(zi)[:4096]
+                    with zf.open(zi, "r") as fh:
+                        head = fh.read(4096)
                     err = validate_binary_bytes(head, platform, bin_rel)
                     if err:
                         errors.append(err)
@@ -1512,7 +1658,8 @@ def _verify_windows_zip(
         bj_info = files_in_zip.get("BUILD.json")
         if bj_info is not None:
             try:
-                parsed = json.loads(zf.read(bj_info).decode("utf-8"))
+                with zf.open(bj_info, "r") as fh:
+                    parsed = json.loads(fh.read(4 << 20).decode("utf-8"))
                 if not isinstance(parsed, dict):
                     errors.append("BUILD.json root must be a JSON object")
                 else:

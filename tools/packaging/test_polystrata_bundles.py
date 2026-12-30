@@ -20,6 +20,8 @@ import tempfile
 import textwrap
 import threading
 import unittest
+from unittest import mock
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -202,7 +204,7 @@ class LinuxAndWindowsBundleTests(unittest.TestCase):
                 spaced_root = base / f"my spaced dir {plat}"
                 spaced_root.mkdir()
                 with tarfile.open(arc1, "r:gz") as tf:
-                    tf.extractall(spaced_root)
+                    tf.extractall(spaced_root, **({"filter": "data"} if pb._TAR_HAS_FILTER else {}))
                 bundle_dir = spaced_root / f"polystrata-0.2.20-{plat}"
                 launcher = bundle_dir / "bin" / "polystrata"
 
@@ -243,7 +245,7 @@ class LinuxAndWindowsBundleTests(unittest.TestCase):
             unpack_skip = base / "dir with spaces fallback"
             unpack_skip.mkdir()
             with tarfile.open(arc_skip, "r:gz") as tf:
-                tf.extractall(unpack_skip)
+                tf.extractall(unpack_skip, **({"filter": "data"} if pb._TAR_HAS_FILTER else {}))
             env_fallback = {"PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")}
             help_fallback = subprocess.run(
                 [str(unpack_skip / "bin" / "polystrata"), "--help"],
@@ -308,7 +310,7 @@ class LinuxAndWindowsBundleTests(unittest.TestCase):
                 self.assertFalse(cmd_bytes.startswith(b"\xef\xbb\xbf"), "polystrata.cmd must not have UTF-8 BOM")
                 self.assertIn(b"\r\n", cmd_bytes, "polystrata.cmd must use CRLF line endings")
                 cmd_text = cmd_bytes.decode("utf-8")
-                self.assertIn("chcp 65001 >nul", cmd_text)
+                self.assertIn("chcp 65001 >nul 2>nul", cmd_text)
                 self.assertIn('set "HERE=%~dp0"', cmd_text)
                 self.assertIn('"%ROOT%\\python\\python.exe" "%ROOT%\\terminal\\polystrata.py" %*', cmd_text)
                 self.assertIn('py -3 "%ROOT%\\terminal\\polystrata.py" %*', cmd_text)
@@ -756,6 +758,310 @@ class UnifiedManifestAndInstallerRoundTripTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Targeted regression coverage for P0 notary-log JSON bug and R1 review P1/P2 findings."""
+
+    def test_p0_sign_macos_workflow_notary_log_stderr_separation_and_json_fallback(self) -> None:
+        wf_text = SIGN_WORKFLOW.read_text(encoding="utf-8")
+        # P0: notary-log must NOT redirect stderr (2>&1) into log_json; must isolate stderr into $log_err and clean it in trap.
+        self.assertNotRegex(wf_text, r'log_json=\$\([^)\n]*notary-log[^)\n]*2>&1')
+        self.assertIn('log_err="$RUNNER_TEMP/notary-log.stderr"', wf_text)
+        self.assertIn('trap \'rm -rf "$notary_stage" "$notary_zip" "$log_err"\' EXIT', wf_text)
+        self.assertIn('2>"$log_err")', wf_text)
+        self.assertIn('cat "$log_err" >&2', wf_text)
+
+        # Extract the exact embedded notary-log Python verdict parser from sign-macos-polystrata.yml and test it live.
+        py_snippets = re.findall(r"python3 - .*?<<'PY'\n(.*?)\n[ \t]*PY", wf_text, re.DOTALL)
+        notary_snippet = next(textwrap.dedent(s) for s in py_snippets if "Apple notarization verdict" in s)
+
+        # 1. Pure Accepted JSON + submit_rc=0 -> pass
+        ok_pure = subprocess.run(
+            [sys.executable, "-c", notary_snippet, '{"logFormatVersion": 1, "status": "Accepted"}', "0"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(ok_pure.returncode, 0, ok_pure.stderr)
+        self.assertIn("Apple notarization verdict: Accepted", ok_pure.stdout)
+
+        # 2. Prefixed stderr/stdout diagnostic noise before JSON + submit_rc=0 -> fallback raw_decode succeeds
+        noisy = (
+            "fetching notarization log for 12345678-1234-1234-1234-123456789abc\n"
+            '{"logFormatVersion": 1, "status": "Accepted", "issues": null}\n'
+        )
+        ok_noisy = subprocess.run(
+            [sys.executable, "-c", notary_snippet, noisy, "0"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(ok_noisy.returncode, 0, ok_noisy.stderr)
+        self.assertIn("Apple notarization verdict: Accepted", ok_noisy.stdout)
+
+        # 3. Non-Accepted statuses, non-zero submit_rc, or unparseable garbage MUST fail!
+        for bad_raw, bad_rc in (
+            ('{"status": "Invalid"}', "0"),
+            ('{"status": "Rejected"}', "0"),
+            ('{"status": "Accepted"}', "1"),
+            ("fetching notarization log for uuid\nno json here", "0"),
+            ("", "0"),
+        ):
+            res = subprocess.run(
+                [sys.executable, "-c", notary_snippet, bad_raw, bad_rc],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, f"expected failure for raw={bad_raw!r}, rc={bad_rc}")
+
+    def test_p1_linux_non_numeric_so_libs_and_dangling_engine_symlink_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-so-links-") as td:
+            base = Path(td)
+            eng = base / "eng"
+            eng.mkdir()
+            (eng / "strata-poly").write_bytes(_make_elf64(62))
+            (eng / "strata-poly").chmod(0o755)
+            # Real-world non-numeric .so.* suffixes (SYCL / LLVM / ROCm) + multi-hop symlinks.
+            (eng / "libsycl.so.8.0.0-0").write_bytes(_make_elf64(62))
+            os.symlink("libsycl.so.8.0.0-0", eng / "libsycl.so.8")
+            os.symlink("libsycl.so.8", eng / "libsycl.so")
+            (eng / "libLLVM.so.19.0git").write_bytes(_make_elf64(62))
+            os.symlink("libLLVM.so.19.0git", eng / "libLLVM.so")
+
+            out_dir = base / "out"
+            res = pb.build_polystrata_bundle(
+                "linux-x86_64", eng, out_dir, REPO_ROOT, version="0.2.20", skip_python=True,
+            )
+            arc = Path(res["archive"])
+            ok, errs, info = pb.verify_polystrata_bundle(arc, REPO_ROOT, require_python=False)
+            self.assertTrue(ok, errs)
+            for want in ("engine/libsycl.so.8.0.0-0", "engine/libsycl.so.8", "engine/libsycl.so", "engine/libLLVM.so.19.0git", "engine/libLLVM.so"):
+                self.assertIn(want, info["build_json"]["engine_files"])
+
+            # Dangling symlink pointing to an unstaged subdir file in default engine_tree=False MUST fail in stage_engine_dir!
+            eng_bad = base / "eng-dangling"
+            eng_bad.mkdir()
+            (eng_bad / "strata-poly").write_bytes(_make_elf64(62))
+            (eng_bad / "strata-poly").chmod(0o755)
+            (eng_bad / "sub").mkdir()
+            (eng_bad / "sub" / "libhidden.so.1").write_bytes(_make_elf64(62))
+            os.symlink("sub/libhidden.so.1", eng_bad / "libhidden.so")
+            with self.assertRaises(ValueError) as ctx_dang:
+                pb.build_polystrata_bundle(
+                    "linux-x86_64", eng_bad, base / "out-bad", REPO_ROOT, version="0.2.20", skip_python=True,
+                )
+            self.assertIn("dangling engine symlink", str(ctx_dang.exception))
+            self.assertFalse((base / "out-bad").exists())
+
+            # Manually injected dangling & cyclic engine symlinks in a tar.gz MUST be rejected by --verify!
+            tampered = base / "dangling-in-tar.tar.gz"
+
+            def _inject_dangling(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+                d1 = tarfile.TarInfo(name="polystrata-0.2.20-linux-x86_64/engine/libbroken.so")
+                d1.type = tarfile.SYMTYPE
+                d1.linkname = "libmissing.so.9"
+                tf_out.addfile(d1)
+                c1 = tarfile.TarInfo(name="polystrata-0.2.20-linux-x86_64/engine/libcyc1.so")
+                c1.type = tarfile.SYMTYPE
+                c1.linkname = "libcyc2.so"
+                tf_out.addfile(c1)
+                c2 = tarfile.TarInfo(name="polystrata-0.2.20-linux-x86_64/engine/libcyc2.so")
+                c2.type = tarfile.SYMTYPE
+                c2.linkname = "libcyc1.so"
+                tf_out.addfile(c2)
+
+            _rewrite_tar_gz(arc, tampered, _inject_dangling)
+            ok_bad, errs_bad, _ = pb.verify_polystrata_bundle(tampered, REPO_ROOT, platform="linux-x86_64", require_python=False)
+            self.assertFalse(ok_bad)
+            self.assertTrue(any("dangling or cyclic engine symlink" in e for e in errs_bad), errs_bad)
+
+    def test_p1_dotfiles_not_mangled_by_lstrip_in_zip_and_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-dotfile-") as td:
+            base = Path(td)
+            eng = base / "win-eng"
+            eng.mkdir()
+            (eng / "strata-poly.exe").write_bytes(_make_pe64())
+
+            # Build a macOS-created Windows python runtime zip containing .DS_Store and ._python.exe dotfiles.
+            py_zip = base / "macos-created-win-python.zip"
+            with zipfile.ZipFile(py_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("./.DS_Store", b"finder-junk")
+                zf.writestr(".DS_Store", b"finder-junk2")
+                zf.writestr("./._python.exe", b"appledouble-junk")
+                zf.writestr("._python.exe", b"appledouble-junk2")
+                zf.writestr("./python.exe", _make_pe64())
+                zf.writestr("./python312.dll", _make_pe64())
+
+            out_dir = base / "out"
+            res = pb.build_polystrata_bundle(
+                "windows-x86_64", eng, out_dir, REPO_ROOT, version="0.2.20", python_dir=py_zip, skip_deps=True,
+            )
+            arc = Path(res["archive"])
+            ok, errs, _ = pb.verify_polystrata_bundle(arc, REPO_ROOT, require_python=True)
+            self.assertTrue(ok, errs)
+
+            with zipfile.ZipFile(arc, "r") as zf:
+                names = zf.namelist()
+            # Must NEVER leak mangled DS_Store or _python.exe (from broken str.lstrip('./'))!
+            for forbidden in ("DS_Store", "_python.exe"):
+                self.assertFalse(any(forbidden in n for n in names), f"leaked {forbidden!r} into zip: {names}")
+            self.assertTrue(any(n.endswith("/python/python.exe") for n in names))
+
+            # Manifest version detector must NEVER mistake `.VERSION` for `VERSION` in tar.gz or zip!
+            dot_tar = base / "polystrata-linux-x86_64.tar.gz"
+            with tarfile.open(dot_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="./.VERSION")
+                data = b"9.9.9\n"
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            self.assertIsNone(gen_manifest._read_embedded_version(dot_tar, "linux-x86_64"))
+
+            dot_zip = base / "polystrata-windows-x86_64.zip"
+            with zipfile.ZipFile(dot_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(".VERSION", "9.9.9\n")
+                zf.writestr("polystrata-0.2.20-windows-x86_64/.VERSION", "8.8.8\n")
+            self.assertIsNone(gen_manifest._read_embedded_version(dot_zip, "windows-x86_64"))
+
+    def test_p1_streaming_windows_zip_determinism_with_multimegabyte_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-stream-zip-") as td:
+            base = Path(td)
+            eng = base / "win-eng"
+            eng.mkdir()
+            # 2.5 MiB PE64 binary (> 1 MiB streaming buffer chunk) to exercise multi-chunk copyfileobj.
+            big_pe = _make_pe64() + (b"POLYPAYLOAD12345" * (160 * 1024))
+            (eng / "strata-poly.exe").write_bytes(big_pe)
+
+            r1 = pb.build_polystrata_bundle(
+                "windows-x86_64", eng, base / "o1", REPO_ROOT, version="0.2.20", skip_python=True, commit="112233",
+            )
+            r2 = pb.build_polystrata_bundle(
+                "windows-x86_64", eng, base / "o2", REPO_ROOT, version="0.2.20", skip_python=True, commit="112233",
+            )
+            self.assertEqual(r1["sha256"], r2["sha256"])
+            self.assertEqual(Path(r1["archive"]).read_bytes(), Path(r2["archive"]).read_bytes())
+
+    def test_p2_backslash_rejected_in_extractors_and_no_tar_deprecation_warning(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-bslash-") as td:
+            base = Path(td)
+
+            # 1. Tar with raw backslash member MUST be rejected before normalization.
+            bs_tar = base / "backslash.tar.gz"
+            with tarfile.open(bs_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name=r"python\bin\python3")
+                ti.size = 3
+                tf.addfile(ti, io.BytesIO(b"bin"))
+            with self.assertRaises(ValueError) as ctx_t:
+                pb._extract_tar_safely(bs_tar, base / "out-t")
+            self.assertIn("unsafe member path", str(ctx_t.exception))
+
+            # 2. Zip with raw backslash member MUST be rejected before normalization.
+            bs_zip = base / "backslash.zip"
+            with zipfile.ZipFile(bs_zip, "w") as zf:
+                zf.writestr(r"python\python.exe", b"exe")
+            with self.assertRaises(ValueError) as ctx_z:
+                pb._extract_zip_safely(bs_zip, base / "out-z")
+            self.assertIn("unsafe member path", str(ctx_z.exception))
+
+            # 3. Clean tar extraction must emit zero DeprecationWarning on Python 3.12+.
+            ok_tar = base / "clean.tar.gz"
+            with tarfile.open(ok_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="python/bin/python3")
+                ti.mode = 0o755
+                ti.size = 4
+                tf.addfile(ti, io.BytesIO(b"data"))
+            out_ok = base / "out-ok"
+            out_ok.mkdir()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                pb._extract_tar_safely(ok_tar, out_ok)
+            dep_warns = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+            self.assertEqual(dep_warns, [], f"unexpected DeprecationWarning: {dep_warns}")
+
+    def test_p2_macos_delegation_accepts_python_runtime_archive(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-mac-pyarc-") as td:
+            base = Path(td)
+            mac_eng = base / "mac-eng"
+            mac_eng.mkdir()
+            for name in ("strata-poly", "strata-vision"):
+                (mac_eng / name).write_bytes(_make_thin_macho())
+                (mac_eng / name).chmod(0o755)
+
+            py_src = base / "mac-py"
+            (py_src / "bin").mkdir(parents=True)
+            (py_src / "bin" / "python3.12").write_bytes(_make_thin_macho())
+            (py_src / "bin" / "python3.12").chmod(0o755)
+            os.symlink("python3.12", py_src / "bin" / "python3")
+
+            py_tar = base / "cpython-macos.tar.gz"
+            pb.write_deterministic_tar_gz(py_src, py_tar, "python")
+
+            out_dir = base / "out"
+            res = pb.build_polystrata_bundle(
+                "macos-arm64", mac_eng, out_dir, REPO_ROOT, version="0.2.20", python_dir=py_tar, skip_deps=True,
+            )
+            self.assertTrue(res["python_bundled"])
+            ok, errs, _ = pb.verify_polystrata_bundle(Path(res["archive"]), REPO_ROOT, platform="macos-arm64", require_python=True)
+            self.assertTrue(ok, errs)
+
+    def test_p2_manifest_and_bundle_outputs_have_0644_permissions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-perms-") as td:
+            base = Path(td)
+            eng = base / "eng"
+            eng.mkdir()
+            (eng / "strata-poly").write_bytes(_make_elf64(62))
+            (eng / "strata-poly").chmod(0o755)
+
+            dist = base / "dist"
+            res = pb.build_polystrata_bundle(
+                "linux-x86_64", eng, dist, REPO_ROOT, version="0.2.20", skip_python=True, write_manifest=False,
+            )
+            gen_manifest.generate_manifests(dist)
+            for p in (
+                Path(res["archive"]),
+                Path(res["sha256_file"]),
+                dist / "polystrata-manifest.txt",
+                dist / "SHA256SUMS.txt",
+            ):
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644, f"{p.name} mode was {oct(p.stat().st_mode)}")
+
+    def test_p2_arrow_link_to_paths_rejected_and_verify_failure_leaves_zero_dirty_outputs(self) -> None:
+        self.assertTrue(pb._has_traversal("pkg/a -> b"))
+        self.assertTrue(pb._has_traversal("pkg/a link to b"))
+
+        with tempfile.TemporaryDirectory(prefix="ps-dirty-") as td:
+            base = Path(td)
+            eng = base / "eng"
+            eng.mkdir()
+            (eng / "strata-poly").write_bytes(_make_elf64(62))
+            (eng / "strata-poly").chmod(0o755)
+
+            # 1. Verify failure during build_polystrata_bundle leaves ZERO dirty artifacts in out_dir.
+            out_fail = base / "out-fail"
+            with mock.patch.object(pb, "verify_polystrata_bundle", return_value=(False, ["forced failure"], {})):
+                with self.assertRaises(RuntimeError):
+                    pb.build_polystrata_bundle(
+                        "linux-x86_64", eng, out_fail, REPO_ROOT, version="0.2.20", skip_python=True,
+                    )
+            self.assertFalse((out_fail / "polystrata-linux-x86_64.tar.gz").exists())
+            self.assertFalse((out_fail / "polystrata-linux-x86_64.tar.gz.sha256").exists())
+            self.assertFalse((out_fail / "polystrata-manifest.txt").exists())
+
+            # 2. Tampered tar with " -> " / " link to " in regular member name MUST fail verifier.
+            out_good = base / "out-good"
+            res = pb.build_polystrata_bundle(
+                "linux-x86_64", eng, out_good, REPO_ROOT, version="0.2.20", skip_python=True,
+            )
+            bad_arrow = base / "bad-arrow.tar.gz"
+
+            def _inject_arrow(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+                ti = tarfile.TarInfo(name="polystrata-0.2.20-linux-x86_64/bin/spoof -> target")
+                ti.size = 1
+                tf_out.addfile(ti, io.BytesIO(b"x"))
+
+            _rewrite_tar_gz(Path(res["archive"]), bad_arrow, _inject_arrow)
+            ok_a, errs_a, _ = pb.verify_polystrata_bundle(bad_arrow, REPO_ROOT, platform="linux-x86_64", require_python=False)
+            self.assertFalse(ok_a)
+            self.assertTrue(any("path traversal" in e for e in errs_a), errs_a)
 
 
 if __name__ == "__main__":
