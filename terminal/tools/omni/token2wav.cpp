@@ -12,6 +12,16 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace strata_omni {
 
 namespace {
@@ -26,6 +36,36 @@ constexpr size_t kFirstChunkLeadZeros = 3840;
 
 double elapsed_ms(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+#if defined(_WIN32)
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), -1, &w[0], n) <= 0) return {};
+    return w;
+}
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string s(static_cast<size_t>(n - 1), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr) <= 0) return {};
+    return s;
+}
+#endif
+
+std::FILE* open_file_wb(const std::string& path) {
+#if defined(_WIN32)
+    const std::wstring wp = utf8_to_wide(path);
+    if (!wp.empty()) {
+        if (std::FILE* f = _wfopen(wp.c_str(), L"wb")) return f;
+    }
+#endif
+    return std::fopen(path.c_str(), "wb");
 }
 
 void f32_to_pcm16(const std::vector<float>& pcm_f32, std::vector<int16_t>& out) {
@@ -51,7 +91,7 @@ bool write_pcm16_file(const std::string& path,
                       const std::vector<float>& pcm_f32,
                       std::string& err) {
     err.clear();
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+    std::FILE* f = open_file_wb(path);
     if (!f) {
         err = "cannot open output PCM16 file: " + path;
         return false;
@@ -91,7 +131,7 @@ bool write_wav_24k_mono_i16(const std::string& path,
     const uint16_t block_align = channels * (bits_per_sample / 8u);
     const uint32_t byte_rate = sample_rate * block_align;
 
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+    std::FILE* f = open_file_wb(path);
     if (!f) {
         err = "cannot open output WAV file: " + path;
         return false;
@@ -123,12 +163,26 @@ bool Token2Wav::load(const std::string& t2w_dir, bool use_metal, std::string& er
         err = "Token2Wav: empty t2w_dir";
         return false;
     }
+#if defined(_WIN32)
+    const std::wstring wdir = utf8_to_wide(t2w_dir);
+    const std::filesystem::path dir = wdir.empty() ? std::filesystem::path(t2w_dir)
+                                                   : std::filesystem::path(wdir);
+    auto join_utf8 = [&](const char* leaf) -> std::string {
+        const std::filesystem::path p = dir / leaf;
+        const std::string u8 = wide_to_utf8(p.wstring());
+        return u8.empty() ? p.string() : u8;
+    };
+#else
     const std::filesystem::path dir(t2w_dir);
-    const std::string enc_path   = (dir / "encoder.gguf").string();
-    const std::string extra_path = (dir / "flow_extra.gguf").string();
-    const std::string cache_path = (dir / "prompt_cache.gguf").string();
-    const std::string dit_path   = (dir / "flow_matching.gguf").string();
-    const std::string hift_path  = (dir / "causal_hift.gguf").string();
+    auto join_utf8 = [&](const char* leaf) -> std::string {
+        return (dir / leaf).string();
+    };
+#endif
+    const std::string enc_path   = join_utf8("encoder.gguf");
+    const std::string extra_path = join_utf8("flow_extra.gguf");
+    const std::string cache_path = join_utf8("prompt_cache.gguf");
+    const std::string dit_path   = join_utf8("flow_matching.gguf");
+    const std::string hift_path  = join_utf8("causal_hift.gguf");
 
     if (!conformer_.load(enc_path, extra_path, cache_path, err)) {
         return false;
@@ -222,6 +276,10 @@ bool Token2Wav::feed_unit(const int32_t* tokens,
     pcm_out.clear();
     if (stats) *stats = StepStats{};
 
+    if (!std::isfinite(temperature) || temperature < 0.0f) {
+        err = "token2wav: invalid temperature";
+        return false;
+    }
     if (!loaded_) {
         err = "Token2Wav: model not loaded";
         return false;

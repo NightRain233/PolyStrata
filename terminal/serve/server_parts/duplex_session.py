@@ -1590,7 +1590,13 @@ class DuplexSessionRunner:
         })
 
     def _trigger_barge_in_immediate(self, played_ms: float) -> None:
-        """Immediate Thread-1 barge-in path (< 50 ms): set cancel, STOP engine, flag atomic TTS/T2W reset, wake worker."""
+        """Immediate Thread-1 barge-in path (< 50 ms): flag atomic TTS/T2W reset before waking worker, then STOP engine."""
+        req_tts = getattr(self._omni, "request_tts_reset", None)
+        if callable(req_tts):
+            req_tts()
+        req_t2w = getattr(self._omni, "request_t2w_reset", None)
+        if callable(req_t2w):
+            req_t2w()
         with self._work_cond:
             self._barge_in_played_ms = max(0.0, float(played_ms))
             self._barge_in_event.set()
@@ -1598,12 +1604,6 @@ class DuplexSessionRunner:
             self._tts_reset_pending = True
             self._work_cond.notify_all()
         self._bridge.stop()
-        req_tts = getattr(self._omni, "request_tts_reset", None)
-        if callable(req_tts):
-            req_tts()
-        req_t2w = getattr(self._omni, "request_t2w_reset", None)
-        if callable(req_t2w):
-            req_t2w()
 
     def _handle_json_message(self, raw_text: str) -> None:
         try:
@@ -2069,7 +2069,12 @@ class DuplexSessionRunner:
             )
             self._tts_turn_started = True
             tts_ms += step_ms
-            if tts_codes or tts_eos:
+            if (
+                (tts_codes or tts_eos)
+                and not self._barge_in_event.is_set()
+                and not self._unit_cancel.is_set()
+                and not self._stop_event.is_set()
+            ):
                 self._safe_send_json({
                     "type": "tts.codes",
                     "unit_index": unit_idx,
@@ -2108,6 +2113,12 @@ class DuplexSessionRunner:
                     "eos": t2w_final,
                 })
                 self._safe_send_binary(struct.pack("<BII", BIN_TAG_AUDIO_OUT, unit_idx, seq) + pcm16_out)
+
+        if self._barge_in_event.is_set():
+            self._execute_barge_in_worker()
+            return
+        if self._stop_event.is_set():
+            return
 
         if saw_turn_eos:
             self._tts_turn_started = False

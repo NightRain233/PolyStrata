@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <set>
 #include <string>
@@ -883,13 +884,21 @@ bool test_t2w_malformed_rejection() {
               "T2wHift::load must reject malformed causal_hift gguf");
     }
 
-    // 4. Token2Wav::load on incomplete / missing directory
+    // 4. Token2Wav::load on incomplete / missing directory + invalid temperature guard
     {
         strata_omni::Token2Wav t2w;
         std::string err;
         const std::string missing_dir = (tmp_dir / ("strata_omni_nonexistent_" + pid)).string();
         CHECK(!t2w.load(missing_dir, false, err) && !err.empty(),
               "Token2Wav::load must reject nonexistent directory");
+        std::vector<float> dummy_pcm;
+        CHECK(!t2w.feed_unit(nullptr, 0, true, false, dummy_pcm, err, nullptr, -0.5f) &&
+                  err.find("temperature") != std::string::npos,
+              "Token2Wav::feed_unit must reject negative temperature");
+        CHECK(!t2w.feed_unit(nullptr, 0, true, false, dummy_pcm, err, nullptr,
+                             std::numeric_limits<float>::quiet_NaN()) &&
+                  err.find("temperature") != std::string::npos,
+              "Token2Wav::feed_unit must reject NaN temperature");
     }
 
     // 5. write_pcm16_file empty (0 bytes) + clipping + NaN->0 round-trip

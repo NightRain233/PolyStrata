@@ -851,18 +851,28 @@ struct T2wDit::Impl {
                 }
                 return true;
             };
-            return make_pso("dit_build_in_cat_f32", pso_in_cat) &&
-                   make_pso("dit_add_bias_f32", pso_add_bias) &&
-                   make_pso("dit_ln_mod_f32", pso_ln_mod) &&
-                   make_pso("dit_qkv_bias_norm_f32", pso_qkv_bn) &&
-                   make_pso("dit_attn_f32", pso_attn) &&
-                   make_pso("dit_update_att_cache_f32", pso_att_up) &&
-                   make_pso("dit_gated_res_f32", pso_gated_res) &&
-                   make_pso("dit_conv_im2col_f32", pso_im2col) &&
-                   make_pso("dit_conv_update_cache_f32", pso_conv_up) &&
-                   make_pso("dit_bias_ln_mish_f32", pso_ln_mish) &&
-                   make_pso("dit_bias_gelu_f32", pso_gelu) &&
-                   make_pso("dit_cfg_euler_f32", pso_euler);
+            if (!(make_pso("dit_build_in_cat_f32", pso_in_cat) &&
+                  make_pso("dit_add_bias_f32", pso_add_bias) &&
+                  make_pso("dit_ln_mod_f32", pso_ln_mod) &&
+                  make_pso("dit_qkv_bias_norm_f32", pso_qkv_bn) &&
+                  make_pso("dit_attn_f32", pso_attn) &&
+                  make_pso("dit_update_att_cache_f32", pso_att_up) &&
+                  make_pso("dit_gated_res_f32", pso_gated_res) &&
+                  make_pso("dit_conv_im2col_f32", pso_im2col) &&
+                  make_pso("dit_conv_update_cache_f32", pso_conv_up) &&
+                  make_pso("dit_bias_ln_mish_f32", pso_ln_mish) &&
+                  make_pso("dit_bias_gelu_f32", pso_gelu) &&
+                  make_pso("dit_cfg_euler_f32", pso_euler))) {
+                return false;
+            }
+            if (pso_qkv_bn.threadExecutionWidth != 32 || pso_attn.threadExecutionWidth != 32) {
+                err = "T2wDit: Metal GPU requires 32-wide SIMD execution (got qkv_bn=" +
+                      std::to_string(static_cast<unsigned long>(pso_qkv_bn.threadExecutionWidth)) +
+                      ", attn=" +
+                      std::to_string(static_cast<unsigned long>(pso_attn.threadExecutionWidth)) + ")";
+                return false;
+            }
+            return true;
         }
     }
 

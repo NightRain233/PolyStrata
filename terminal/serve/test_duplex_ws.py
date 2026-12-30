@@ -2168,6 +2168,121 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             cli.close()
         self._wait_duplex_idle()
 
+    def test_p3b_bargein_during_t2w_step_thinking_mode_restores_and_no_spurious_reset(self):
+        T = resolve_duplex_tokens(self.tok)
+        W = self.tok.words
+
+        t2w_entered = threading.Event()
+        t2w_release = threading.Event()
+
+        class BlockingT2wOmni(MockOmniSidecar):
+            def __init__(self):
+                super().__init__(has_audio=False, has_tts=True, has_t2w=True)
+                self._ctrl_lock = threading.Lock()
+                self._tts_req = False
+                self._t2w_req = False
+                self.reset_seen_in_flush: list[tuple[bool, bool]] = []
+
+            def request_tts_reset(self) -> None:
+                with self._ctrl_lock:
+                    self._tts_req = True
+
+            def request_t2w_reset(self) -> None:
+                with self._ctrl_lock:
+                    self._t2w_req = True
+
+            def flush_pending_tts_reset(self) -> None:
+                with self._ctrl_lock:
+                    r_tts, r_t2w = self._tts_req, self._t2w_req
+                    self._tts_req = False
+                    self._t2w_req = False
+                self.reset_seen_in_flush.append((r_tts, r_t2w))
+                if r_tts:
+                    self.tts_resets += 1
+                if r_t2w:
+                    self.t2w_resets += 1
+
+            def t2w_step(self, codes, *, final: bool = False, flush: bool = True, reset: bool = False):
+                if len(self.t2w_calls) == 0:
+                    t2w_entered.set()
+                    t2w_release.wait(timeout=3.0)
+                return super().t2w_step(codes, final=final, flush=flush, reset=reset)
+
+        # Unit 0: spoken emits <|turn_eos|> (enable_thinking=True -> would enter non-spoken slot if not early-exited!)
+        # Unit 1: fresh turn spoken + non-spoken <|no_action|>
+        script = [
+            {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (W[" world"], 2), (T["<|turn_eos|>"], 3)]},
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (T["<|turn_eos|>"], 2)]},
+            {"tokens": [(T["<|no_action|>"], None)]},
+        ]
+        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        omni = BlockingT2wOmni()
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli.upgrade("/v1/realtime")[0], 101)
+            cli.send_json({
+                "type": "session.start",
+                "input_mode": "text",
+                "enable_thinking": True,
+                "unit_interval_ms": 5000,
+            })
+            self.assertEqual(cli.recv_json()["type"], "session.ready")
+
+            # Unit 0 blocks inside t2w_step(); send barge-in while blocked, then release t2w_step().
+            cli.send_json({"type": "input.text", "text": "speak now"})
+            self.assertTrue(t2w_entered.wait(timeout=2.0))
+            cli.send_json({"type": "control.barge_in", "played_ms": 0})
+            time.sleep(0.03)
+            t2w_release.set()
+
+            u0_events: list[tuple[str, object]] = []
+            while True:
+                kind, val = cli.recv_any()
+                u0_events.append((kind, val))
+                if kind == "json" and val["type"] == "barge_in.ack":  # type: ignore[index]
+                    self.assertTrue(val["restored"])  # type: ignore[index]
+                    self.assertEqual(val["replayed_tokens"], 0)  # type: ignore[index]
+                    break
+
+            # Must NOT emit tts.audio, binary 0x11, spurious turn.eos, or spurious unit.state for interrupted Unit 0!
+            self.assertEqual([k for k, _ in u0_events if k == "binary"], [])
+            u0_types = [v["type"] for k, v in u0_events if k == "json"]  # type: ignore[index]
+            for forbidden in ("tts.audio", "turn.eos", "unit.state"):
+                self.assertNotIn(forbidden, u0_types)
+            self.assertEqual(len(bridge.restored_positions), 1)
+            self.assertEqual(bridge.restored_positions[0][0], "pre_speak")
+            self.assertEqual(omni.reset_seen_in_flush, [(True, True)])
+            self.assertEqual(omni.t2w_resets, 1)
+
+            # Next turn synthesizes completely with NO late spurious extra reset.
+            cli.send_json({"type": "input.text", "text": "next turn"})
+            u1_json: list[dict] = []
+            u1_bin: list[bytes] = []
+            while True:
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    u1_bin.append(val)  # type: ignore[arg-type]
+                else:
+                    ev = val  # type: ignore[assignment]
+                    u1_json.append(ev)
+                    if ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                        break
+            self.assertEqual(len([e for e in u1_json if e["type"] == "tts.audio"]), 1)
+            self.assertEqual(len([e for e in u1_json if e["type"] == "turn.eos"]), 1)
+            self.assertEqual(len(u1_bin), 1)
+            self.assertEqual(struct.unpack_from("<BII", u1_bin[0], 0), (BIN_TAG_AUDIO_OUT, 1, 0))
+            self.assertEqual(omni.t2w_resets, 1)
+            self.assertFalse(omni._t2w_req)
+
+            cli.send_json({"type": "session.close"})
+            self.assertEqual(cli.recv_json()["type"], "session.closed")
+        finally:
+            cli.close()
+        self._wait_duplex_idle()
+
 
 if __name__ == "__main__":
     unittest.main()
