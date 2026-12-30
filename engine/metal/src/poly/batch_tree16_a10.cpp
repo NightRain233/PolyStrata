@@ -299,7 +299,8 @@ int metal_batch_mini_tree_mode() noexcept {
     static const int env_mode =
         parse_batch_mini_tree_env(strata::poly::env::env_str("STRATA_POLY_BATCH_MINI_TREE"));
     const auto td = metal_detail::metal_tier_defaults_now();
-    return resolve_batch_mini_tree_mode(env_mode, td.batch_mini_tree, td.batch_tree16_residual);
+    return resolve_batch_mini_tree_mode(
+        env_mode, td.batch_mini_tree, !metal_detail::metal_force_m3_enabled() && td.batch_tree16_residual);
 }
 
 void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept {

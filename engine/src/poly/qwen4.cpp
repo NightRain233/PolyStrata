@@ -596,18 +596,17 @@ int Qwen4::kv_cow_env_state() noexcept {
     }
 #if defined(STRATA_GPU_METAL)
     const char* v = std::getenv("STRATA_METAL_KV_COW");
-    return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
 #else
     const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
+#endif
     if (!v || !*v) return -1;
     return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
-#endif
 }
 
 bool Qwen4::kv_cow_on() const noexcept {
     if (kv_cow_env_state_ >= 0) return kv_cow_env_state_ == 1;
 #if defined(STRATA_GPU_METAL)
-    return false;
+    return !metal_detail::metal_force_m3_enabled() && metal_detail::metal_tier_defaults_now().metal_kv_cow;
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
       !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
@@ -617,12 +616,11 @@ bool Qwen4::kv_cow_on() const noexcept {
 }
 
 bool Qwen4::kv_cow_eligible_at_alloc() const noexcept {
-#if defined(STRATA_GPU_METAL)
-    return kv_cow_env_state_ == 1 &&
-           opt_.metal_balanced && opt_.kv_grow &&
-#else
     const bool cow_on = (kv_cow_alloc_latched_ >= 0) ? (kv_cow_alloc_latched_ == 1) : kv_cow_on();
     return cow_on &&
+#if defined(STRATA_GPU_METAL)
+           opt_.metal_balanced && opt_.kv_grow &&
+#else
            // CUDA FP16 idx_pool supports 2-segment CoW addressing via q4_idx_store_pool_f16 / q4_qsa_score_f16
            // and QsaSegSlot multi-seq kernels (pool_f16=true).
            vmm_ && opt_.kv_grow &&
@@ -652,13 +650,9 @@ int64_t Qwen4::uniform_qsa_idx_block() const noexcept {
 }
 
 bool Qwen4::supports_kv_cow_prefix() const {
-#if defined(STRATA_GPU_METAL)
-    if (kv_cow_env_state_ != 1) return false;
-#else
     // Require both alloc-time eligibility latch (so k.kv_cow/b.kv_cow slabs match) and current effective
     // kv_cow_on() (so an early=true -> final=baseline transition safely disables KV CoW).
     if (kv_cow_alloc_latched_ != 1 || !kv_cow_on()) return false;
-#endif
 #if defined(STRATA_GPU_METAL)
     if (!opt_.metal_optimize || !gpu::metal::optimize()) return false;
     if (!opt_.kv_grow || !opt_.metal_balanced) return false;
@@ -1825,8 +1819,7 @@ void Qwen4::load_geometry() {
         if (has_tree_w_env) tree_width_ = std::atoi(tree_w_env);
 #if defined(STRATA_GPU_METAL)
         {
-            const SoloTree16Mode t16_mode =
-                parse_metal_tree_verify_env(strata::poly::env::env_str("STRATA_METAL_TREE_VERIFY"));
+            const SoloTree16Mode t16_mode = resolve_metal_tree_verify_mode();
             if (t16_mode != SoloTree16Mode::kOff && !opt_.draft_model.empty() && opt_.metal_optimize &&
                 metal_detail::hw_topo().is_apple10 && opt_.window != 1 && ro_verify_en_ &&
                 !basinkv_on() && kv_ring() == 0 && !loop_on() && !opt_.dump) {
@@ -3567,7 +3560,7 @@ void Qwen4::upload_loop_adapter() {
 }
 
 void Qwen4::alloc_caches() {
-#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
     // Latch effective KV CoW state once at allocation time so k.kv_cow / b.kv_cow slab metadata and
     // auto idx_pool_fp16 precision never disagree across subsequent alloc_caches() re-entries.
     if (kv_cow_alloc_latched_ < 0) {

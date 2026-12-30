@@ -13,6 +13,7 @@
 #include "engine.hpp"
 #include "ggml.h"
 #include "gguf.h"
+#include "../src/poly/hw_topo.hpp"
 #include "qwen4.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
@@ -909,8 +910,8 @@ void run_suite3_child(const std::string& model_path) {
     Options o = make_qwen4_opts(model_path, /*max_ctx=*/1024, /*batch=*/2,
                                 /*graphs=*/false, /*draft=*/false, /*batch_mtp=*/false);
     auto eng = Engine::open(o);
-    require(!eng->supports_kv_cow_prefix(), "Suite 3: default-OFF / COW=0 must disable supports_kv_cow_prefix()");
-    require(eng->kv_cow_idx_block() == 0, "Suite 3: default-OFF / COW=0 must return kv_cow_idx_block == 0");
+    require(!eng->supports_kv_cow_prefix(), "Suite 3: AUTOTUNE=0 / FORCE_M3=1 / COW=0 must disable supports_kv_cow_prefix()");
+    require(eng->kv_cow_idx_block() == 0, "Suite 3: disabled KV CoW must return kv_cow_idx_block == 0");
     eng->bind(0);
     auto prompt = make_tokens(256, 19);
     eval_chunked(*eng, prompt, false);
@@ -920,6 +921,27 @@ void run_suite3_child(const std::string& model_path) {
     eng->bind(1);
     require(eng->kv_cow_bound_id() == 0 && eng->kv_cow_bound_len() == 0,
             "Suite 3: physical copy_seq must keep kv_cow_bound_id == 0");
+}
+
+void run_suite3_auto_child(const std::string& model_path) {
+    const bool expect_cow = !metal_detail::metal_force_m3_enabled() &&
+                            metal_detail::metal_tier_defaults_now().metal_kv_cow;
+    Options o = make_qwen4_opts(model_path, /*max_ctx=*/1024, /*batch=*/2,
+                                /*graphs=*/false, /*draft=*/false, /*batch_mtp=*/false);
+    auto eng = Engine::open(o);
+    require(eng->supports_kv_cow_prefix() == expect_cow,
+            "Suite 3 auto: supports_kv_cow_prefix() must match tier default (ON on apple10-ultra-96g+, OFF elsewhere)");
+    if (expect_cow) {
+        require(eng->kv_cow_idx_block() > 0, "Suite 3 auto: Ultra 0-env must return kv_cow_idx_block > 0");
+        eng->bind(0);
+        auto prompt = make_tokens(256, 19);
+        eval_chunked(*eng, prompt, false);
+        const uint64_t sid = eng->capture_kv_cow_prefix(256, 256, nullptr);
+        require(sid != 0 && eng->kv_cow_bound_id() == sid && eng->kv_cow_bound_len() == 256,
+                "Suite 3 auto: Ultra 0-env capture_kv_cow_prefix must succeed");
+    } else {
+        require(eng->kv_cow_idx_block() == 0, "Suite 3 auto: non-Ultra 0-env must return kv_cow_idx_block == 0");
+    }
 }
 
 }  // namespace
@@ -952,6 +974,11 @@ int main(int argc, char** argv) {
             run_suite3_child(argv[2]);
             return g_failures == 0 ? 0 : 1;
         }
+        if (argc >= 2 && std::strcmp(argv[1], "--child-suite3-auto") == 0) {
+            require_fatal(argc == 3, "bad --child-suite3-auto args");
+            run_suite3_auto_child(argv[2]);
+            return g_failures == 0 ? 0 : 1;
+        }
 
         const std::string pid = std::to_string(getpid());
         TempFile f256("/tmp/strata_qwen4_nv4_cow_hd256_" + pid + ".gguf");
@@ -965,11 +992,19 @@ int main(int argc, char** argv) {
         require(spawn_self_with_env(argv[0], {"--child-suite2", f256.path}, "1") == 0,
                 "Suite 2 Conversations NVFP4 CoW child failed");
 
-        std::printf("[Suite 3] Default-OFF (unset) and explicit STRATA_METAL_KV_COW=0 rollback...\n");
-        require(spawn_self_with_env(argv[0], {"--child-suite3", f256.path}, nullptr) == 0,
-                "Suite 3 default-OFF child failed");
-        require(spawn_self_with_env(argv[0], {"--child-suite3", f256.path}, "0") == 0,
+        std::printf("[Suite 3] AUTOTUNE=0 / FORCE_M3=1 / explicit COW=0 rollback & Ultra 0-env graduation...\n");
+        require(spawn_self_with_env(argv[0], {"--child-suite3", f256.path}, nullptr,
+                                    {{"STRATA_METAL_AUTOTUNE", "0"}}) == 0,
+                "Suite 3 AUTOTUNE=0 rollback child failed");
+        require(spawn_self_with_env(argv[0], {"--child-suite3", f256.path}, nullptr,
+                                    {{"STRATA_METAL_AUTOTUNE", "1"}, {"STRATA_METAL_FORCE_M3", "1"}}) == 0,
+                "Suite 3 FORCE_M3=1 rollback child failed");
+        require(spawn_self_with_env(argv[0], {"--child-suite3", f256.path}, "0",
+                                    {{"STRATA_METAL_AUTOTUNE", "1"}, {"STRATA_METAL_FORCE_M3", "0"}}) == 0,
                 "Suite 3 explicit COW=0 child failed");
+        require(spawn_self_with_env(argv[0], {"--child-suite3-auto", f256.path}, nullptr,
+                                    {{"STRATA_METAL_AUTOTUNE", "1"}, {"STRATA_METAL_FORCE_M3", "0"}}) == 0,
+                "Suite 3 Ultra 0-env auto child failed");
 
         if (g_failures > 0) {
             std::fprintf(stderr, "qwen4_nvfp4_cow_test FAILED (%d failures)\n", g_failures);

@@ -20,10 +20,6 @@ namespace {
 constexpr int kDf2TopK = 16;
 constexpr int kMaxSelectorRank = 1024;
 
-inline bool is_ascii_space(unsigned char c) noexcept {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
-
 inline float bf16_to_f32(uint16_t u) noexcept {
     const uint32_t bits = static_cast<uint32_t>(u) << 16;
     float f = 0.0f;
@@ -80,34 +76,25 @@ inline double philox_uniform_f64(uint64_t seed, uint64_t counter, uint32_t step)
 }  // namespace
 
 SoloTree16Mode parse_metal_tree_verify_env(const char* raw) noexcept {
-    if (!raw) return SoloTree16Mode::kOff;
-    while (*raw && is_ascii_space(static_cast<unsigned char>(*raw))) ++raw;
-    const char* end = raw;
-    while (*end) ++end;
-    while (end > raw && is_ascii_space(static_cast<unsigned char>(end[-1]))) --end;
-    const size_t len = static_cast<size_t>(end - raw);
-    if (len == 0 || len >= 16) return SoloTree16Mode::kOff;
-
-    char buf[16];
-    for (size_t i = 0; i < len; ++i) {
-        const char c = raw[i];
-        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    }
-    buf[len] = '\0';
-
-    if (std::strcmp(buf, "1") == 0 || std::strcmp(buf, "on") == 0 || std::strcmp(buf, "true") == 0) {
-        return SoloTree16Mode::kGreedyOnly;
-    }
-    if (std::strcmp(buf, "2") == 0 || std::strcmp(buf, "residual") == 0 || std::strcmp(buf, "leviathan") == 0) {
-        return SoloTree16Mode::kResidual;
-    }
-    return SoloTree16Mode::kOff;
+    const int tri = parse_metal_tree_verify_tri_env(raw);
+    return (tri >= 0) ? static_cast<SoloTree16Mode>(tri) : SoloTree16Mode::kOff;
 }
 
 bool metal_tree_verify_residual_env_enabled() noexcept {
     return parse_metal_tree_verify_env(strata::poly::env::env_str("STRATA_METAL_TREE_VERIFY")) ==
            SoloTree16Mode::kResidual;
 }
+
+#if !defined(STRATA_GPU_METAL) || defined(STRATA_POLY_SOLO_TREE16_STANDALONE)
+SoloTree16Mode resolve_metal_tree_verify_mode() noexcept {
+    const int tri = parse_metal_tree_verify_tri_env(strata::poly::env::env_str("STRATA_METAL_TREE_VERIFY"));
+    return (tri >= 0) ? static_cast<SoloTree16Mode>(tri) : SoloTree16Mode::kOff;
+}
+
+bool metal_tree_verify_residual_active() noexcept {
+    return resolve_metal_tree_verify_mode() == SoloTree16Mode::kResidual;
+}
+#endif
 
 int resolve_solo_tree16_max_nodes(SoloTree16Mode mode, const char* max_n_raw) noexcept {
     (void) mode;

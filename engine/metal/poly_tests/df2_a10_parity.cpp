@@ -1900,10 +1900,40 @@ int test_df2_planar_q8_k8_parity_and_e2e(g::Stream s, std::mt19937& rng, bool is
         }
     };
 
-    // 1) Policy gating: strictly Default-OFF, FORCE_M3=1 fails closed, non-Apple10 fails closed.
+    // 1) Policy gating: strict Ultra-only graduation (ON on apple10-ultra-96g+ with AUTOTUNE=1 && !FORCE_M3;
+    //    OFF everywhere else), FORCE_M3=1 fails closed, non-Apple10 fails closed.
     if (std::getenv("STRATA_METAL_DF2_PLANAR_Q8_K8") == nullptr) {
-        expect(!p::metal_df2_planar_q8_k8_flag_on(), "must default OFF when unset");
-        expect(!p::metal_df2_planar_q8_k8_enabled(), "enabled() must default OFF when unset");
+        const bool want_flag = !md::metal_force_m3_enabled() && md::metal_tier_defaults_now().df2_planar_q8_k8;
+        expect(p::metal_df2_planar_q8_k8_flag_on() == want_flag, "unset flag_on must match tier default");
+        const bool want_en = want_flag && md::hw_topo().is_apple10 &&
+                             md::mm_backend() == md::MmBackend::Metal4Mpp &&
+                             p::metal_dense_a10_enabled();
+        expect(p::metal_df2_planar_q8_k8_enabled() == want_en, "unset enabled() must match tier default");
+
+        md::MetalHwTopo ultra{};
+        ultra.gpu_cores = 64; ultra.gpu_gen = 17; ultra.is_apple10 = true; ultra.host_ram_bytes = uint64_t(256) << 30;
+        md::MetalHwTopo pro{};
+        pro.gpu_cores = 20; pro.gpu_gen = 17; pro.is_apple10 = true; pro.host_ram_bytes = uint64_t(64) << 30;
+        md::MetalHwTopo a9{};
+        a9.gpu_cores = 10; a9.gpu_gen = 16; a9.is_apple10 = false; a9.host_ram_bytes = uint64_t(16) << 30;
+
+        md::set_hw_topo_override_for_test(&ultra);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        expect(p::metal_df2_planar_q8_k8_flag_on(), "Ultra + AUTOTUNE=1 must enable flag_on");
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_df2_planar_q8_k8_flag_on(), "FORCE_M3=1 must disable flag_on on Ultra");
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_df2_planar_q8_k8_flag_on(), "AUTOTUNE=0 must disable flag_on on Ultra");
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&pro);
+        expect(!p::metal_df2_planar_q8_k8_flag_on(), "Pro must keep flag_on OFF when unset");
+        md::set_hw_topo_override_for_test(&a9);
+        expect(!p::metal_df2_planar_q8_k8_flag_on(), "Apple9 must keep flag_on OFF when unset");
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
     }
     p::metal_df2_planar_q8_k8_set_override(0);
     expect(!p::metal_df2_planar_q8_k8_flag_on(), "override=0 must disable flag_on");

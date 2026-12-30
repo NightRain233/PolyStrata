@@ -43,9 +43,16 @@ int Qwen4::batch_mini_tree_m_env() noexcept {
 
 int Qwen4::batch_tree16_m_env() noexcept {
     static const int env_val = []() noexcept {
-        return parse_batch_tree16_m_override(env::env_str("STRATA_POLY_BATCH_MINI_TREE_M"));
+        const char* raw = env::env_nonempty_str("STRATA_POLY_BATCH_MINI_TREE_M");
+        if (!raw) return -1;
+        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n' || *raw == '\v' || *raw == '\f') {
+            ++raw;
+        }
+        if (*raw == '\0') return -1;
+        return parse_batch_tree16_m_override(raw);
     }();
-    return env_val;
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_force_m3_enabled() ? 0 : metal_detail::metal_tier_defaults_now().batch_tree16_m;
 }
 
 int Qwen4::batch_mini_tree_width_env() noexcept {

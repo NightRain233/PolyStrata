@@ -359,19 +359,34 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             if (bkv) join_detail(st.detail, "basinkv_cow");
         } else {
 #if defined(STRATA_GPU_METAL)
+            const char* park = strata::poly::env::env_str("STRATA_PARK_VRAM_MIB");
+            const bool park_zero = (park != nullptr && park[0] == '0' && park[1] == '\0');
             const MetaValue* cow_arch = gg_ ? gg_->get("general.architecture") : nullptr;
             const bool is_muse_glimmer =
                 cow_arch && (cow_arch->s == "muse-glimmer" || cow_arch->s == "muse_glimmer");
-            const bool metal_cow_req =
-                is_muse_glimmer
-                    ? poly::metal_muse_kv_cow_flag_on()
-                    : strata::poly::env::env_flag_default("STRATA_METAL_KV_COW", false,
-                                                          strata::poly::env::BoolParse::ExactOne);
-            if (metal_cow_req) {
-                st.reason = "ineligible";
-                st.is_downgrade = true;
+            if (is_muse_glimmer) {
+                if (!park_zero && poly::metal_muse_kv_cow_flag_on()) {
+                    st.reason = "ineligible";
+                    st.is_downgrade = true;
+                } else {
+                    st.reason = "disabled_by_env";
+                }
             } else {
-                st.reason = "disabled_by_env";
+                const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_KV_COW");
+                const bool env_set = (v != nullptr);
+                const bool env_on = !park_zero && env_set && std::strcmp(v, "1") == 0;
+                const bool tier_on = !park_zero && !env_set &&
+                                     !metal_detail::metal_force_m3_enabled() &&
+                                     metal_detail::metal_tier_defaults_now().metal_kv_cow;
+                if (env_on) {
+                    st.reason = "ineligible";
+                    st.is_downgrade = true;
+                } else if (tier_on) {
+                    st.reason = "ineligible";
+                    st.is_downgrade = false;
+                } else {
+                    st.reason = "disabled_by_env";
+                }
             }
 #elif defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
             st.reason = "unsupported_backend";
@@ -730,5 +745,11 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 
     return ds;
 }
+
+#if !defined(STRATA_GPU_METAL)
+bool bco_in_pass_mark_active() noexcept {
+    return bco_in_pass_mark_tri_env() == 1;
+}
+#endif
 
 }  // namespace strata::poly

@@ -4744,11 +4744,7 @@ int serve(Session& ss) {
     if (const std::string arch = engine.model_arch(); !arch.empty()) std::printf(" arch=%s", arch.c_str());
     if (bco_cold_prefix_split_enabled()) std::printf(" bco_cold_prefix_split=1");
 #if defined(STRATA_GPU_METAL)
-    if (!strata::poly::metal_detail::metal_force_m3_enabled()) {
-        const auto md = strata::poly::metal_detail::metal_tier_defaults_now();
-        if (md.coalesce_warm_unread) std::printf(" coalesce_warm_unread_auto=1");
-        if (md.coalesce_shared_prefix) std::printf(" coalesce_shared_prefix_auto=1");
-    }
+    strata::poly::metal_detail::print_metal_info_auto_flags();
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (strata::poly::cuda_detail::active_cuda_tier_defaults().coalesce_warm_unread) {
@@ -4955,7 +4951,8 @@ int serve(Session& ss) {
     const auto batch_tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
     const bool adapt_budget_on = (adapt_env >= 0) ? (adapt_env != 0) : batch_tier_d.batch_adapt_budget;
     const auto wf_modes = strata::poly::resolve_batch_budget_waterfill_modes(
-        waterfill_env, batch_tier_d.batch_budget_waterfill, batch_tier_d.batch_lev_causal_wf);
+        waterfill_env, batch_tier_d.batch_budget_waterfill,
+        !strata::poly::metal_detail::metal_force_m3_enabled() && batch_tier_d.batch_lev_causal_wf);
     const bool adapt_nd_on = (adapt_nd_env >= 0) ? (adapt_nd_env != 0) : batch_tier_d.batch_df2_adapt_nd;
     static const int bco_fuse_first_step_env =
         strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_FUSE_FIRST_STEP");

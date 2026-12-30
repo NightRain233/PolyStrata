@@ -30866,7 +30866,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // time (read_groups()), where the staging buffer can grow for the read.
     const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
     const bool allow_bco_in_pass_merge = bco_in_pass_mark_eligible(BcoInPassMarkInputs{
-        /*enabled=*/bco_in_pass_mark_enabled(),
+        /*enabled=*/bco_in_pass_mark_active(),
         /*n_co=*/n_co,
         /*n_marks=*/n_marks,
         /*all_rows=*/all,

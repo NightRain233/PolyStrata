@@ -1,7 +1,10 @@
 // metal/src/poly/hw_topo.cpp - IOKit AGXAccelerator topology probe and STRATA_METAL_AUTOTUNE policy.
 #include "hw_topo.hpp"
+#include "bco_in_pass_mark.hpp"
 #include "pipeline_cache.hpp"
+#include "poly_env.hpp"
 #include "quantized.hpp"
+#include "solo_tree16_leviathan.hpp"
 #include "strata/gpu/metal.hpp"
 
 #include <atomic>
@@ -654,6 +657,22 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.a10_1pass_fuse = true;
     d.qsa_nvfp4_pfx_f16 = true;
     d.gpu_topk = true;
+    d.metal_kv_cow = true;
+    d.planar_moe_n16 = true;
+    d.planar_moe_n16_midbatch = true;
+    d.df2_causal_trim_blk = true;
+    d.solo_tree16_residual = true;
+    d.want_leviathan = true;
+    d.batch_draw_temp_scale = 0.7f;
+    d.batch_lev_causal_wf = true;
+    d.batch_tree16_residual = true;
+    d.batch_tree16_m = 6;
+    d.bco_in_pass_mark = true;
+    d.coalesce_shared_prefix = true;
+    d.coalesce_wait_wake = true;
+    d.coalesce_wait_ms_auto = 60;
+    d.shared_prefix_preindex = true;
+    d.df2_planar_q8_k8 = true;
 }
 
 }  // namespace
@@ -839,6 +858,28 @@ int metal_batch_prefill_chunk_burst() noexcept {
     return metal_force_m3_enabled() ? 0 : metal_tier_defaults_now().batch_prefill_chunk_burst;
 }
 
+std::string format_metal_info_auto_flags() {
+    if (metal_force_m3_enabled()) return {};
+    const MetalTierDefaults md = metal_tier_defaults_now();
+    std::string out;
+    if (md.coalesce_warm_unread) out += " coalesce_warm_unread_auto=1";
+    if (md.coalesce_shared_prefix) out += " coalesce_shared_prefix_auto=1";
+    if (md.coalesce_wait_wake) out += " coalesce_wait_wake_auto=1";
+    if (md.coalesce_wait_ms_auto > 0) {
+        out += " coalesce_wait_ms_auto=" + std::to_string(md.coalesce_wait_ms_auto);
+    }
+    if (md.shared_prefix_preindex) out += " shared_prefix_preindex_auto=1";
+    return out;
+}
+
+void print_metal_info_auto_flags() noexcept {
+    try {
+        const std::string flags = format_metal_info_auto_flags();
+        if (!flags.empty()) std::fputs(flags.c_str(), stdout);
+    } catch (...) {
+    }
+}
+
 void log_metal_hw_topo(bool metal_optimize) {
     const MetalHwTopo& t = hw_topo();
     gpu::DeviceProp prop{};
@@ -875,3 +916,25 @@ void log_metal_hw_topo(bool metal_optimize) {
 }
 
 }  // namespace strata::poly::metal_detail
+
+namespace strata::poly {
+
+bool bco_in_pass_mark_active() noexcept {
+    const int tri = bco_in_pass_mark_tri_env();
+    if (tri >= 0) return tri == 1;
+    return !metal_detail::metal_force_m3_enabled() && metal_detail::metal_tier_defaults_now().bco_in_pass_mark;
+}
+
+SoloTree16Mode resolve_metal_tree_verify_mode() noexcept {
+    const int tri = parse_metal_tree_verify_tri_env(strata::poly::env::env_str("STRATA_METAL_TREE_VERIFY"));
+    if (tri >= 0) return static_cast<SoloTree16Mode>(tri);
+    return (!metal_detail::metal_force_m3_enabled() && metal_detail::metal_tier_defaults_now().solo_tree16_residual)
+               ? SoloTree16Mode::kResidual
+               : SoloTree16Mode::kOff;
+}
+
+bool metal_tree_verify_residual_active() noexcept {
+    return resolve_metal_tree_verify_mode() == SoloTree16Mode::kResidual;
+}
+
+}  // namespace strata::poly

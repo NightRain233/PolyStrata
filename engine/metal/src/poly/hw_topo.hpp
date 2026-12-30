@@ -378,6 +378,7 @@ struct MetalTierDefaults {
     bool batch_overlap = false;
     bool batch_mini_tree = false;
     bool batch_tree16_residual = false;
+    int batch_tree16_m = 0;              // STRATA_POLY_BATCH_MINI_TREE_M for mode==2 (0 = fallback clamp(16/n_act, 4, 8))
     int batch_mini_tree_m = 5;           // pre-Phase-4 default 5; apple10-64g+ = 4
     bool batch_idx_seqs = false;
 
@@ -440,7 +441,8 @@ struct MetalTierDefaults {
     bool bco_no_split_mark = false;       // STRATA_POLY_BCO_NO_SPLIT_MARK
     bool gr_a10_down_inj_simt_k8_cap8 = false; // cap gr_a10_down_inj_simt_k8 to rows <= 8 on apple10-64g+
     bool serve_warmup_spec = false;       // extended serve warmup (draft + window 4/8) on apple10-64g+
-    bool planar_moe_n16 = false;          // STRATA_METAL_PLANAR_MOE_N16 (apple10-64g+ only)
+    bool planar_moe_n16 = false;          // STRATA_METAL_PLANAR_MOE_N16 (apple10-64g+ mode=1; apple10-ultra-96g+ mode=2)
+    bool planar_moe_n16_midbatch = false; // STRATA_METAL_PLANAR_MOE_N16=2 mid-batch dispatch (apple10-ultra-96g+ only)
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
     bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
@@ -472,13 +474,23 @@ struct MetalTierDefaults {
     bool a10_1pass_fuse = false;          // STRATA_METAL_A10_1PASS_FUSE
     bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
     bool gpu_topk = false;                // STRATA_POLY_GPU_TOPK
+    bool metal_kv_cow = false;            // STRATA_METAL_KV_COW
+    bool df2_causal_trim_blk = false;     // STRATA_METAL_DF2_CAUSAL_TRIM_BLK
+    bool solo_tree16_residual = false;    // STRATA_METAL_TREE_VERIFY=2 (solo residual Tree16-Leviathan)
+    bool want_leviathan = false;          // STRATA_POLY_LEVIATHAN
+    float batch_draw_temp_scale = 0.0f;   // default draw_temp_scale for batch Leviathan/Tree16 (0.0f = baseline 0.4f)
+    bool bco_in_pass_mark = false;        // STRATA_POLY_IN_PASS_MARK=2 (BCO in-pass mark single-pack merge)
+    bool coalesce_wait_wake = false;      // STRATA_COALESCE_WAIT_WAKE (via INFO coalesce_wait_wake_auto=1)
+    int coalesce_wait_ms_auto = 0;        // STRATA_COALESCE_WAIT_MS auto default (via INFO coalesce_wait_ms_auto=<ms>)
+    bool shared_prefix_preindex = false;  // STRATA_SHARED_PREFIX_PREINDEX (via INFO shared_prefix_preindex_auto=1)
+    bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
     bool gdn_wy_m3 = false;               // STRATA_METAL_GDN_WY_M3 (pure MSL 3.1 simdgroup_half8x8 chunkwise WY GDN prefill)
     bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g only)
-    // Opt-in Apple10 candidates (strictly false on all tiers until hardware-verified)
-    bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (opt-in causal pre-sampling waterfill)
+    // Apple10 Ultra verified causal pre-sampling waterfill (strictly apple10-ultra-96g+ only)
+    bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (causal pre-sampling waterfill)
 
     // Muse-Glimmer-1.5-30B verified Metal defaults (strictly is_muse_glimmer only:
     // all 15 Muse defaults ON + prefill_a10=false on verified apple10-64g+ and apple10-ultra-96g+;
@@ -572,6 +584,46 @@ bool metal_batch_df2_enabled() noexcept;
 
 /// Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = unchanged).
 int metal_batch_prefill_chunk_burst() noexcept;
+
+/// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
+struct MetalCliSpecDefaults {
+    bool want_leviathan = false;
+    float draw_temp_scale = 0.4f;
+    bool draw_temp_explicit = false;
+};
+
+/// Pure precedence resolver for Metal CLI Leviathan and draw_temp_scale:
+/// - `lev_env`: tri-state (-1 unset, 0 explicit off, 1 explicit on)
+/// - `stoch_mtp_forces_lev`: true when STRATA_POLY_STOCHASTIC_MTP was explicitly set & truthy
+/// - `tree_verify_residual_active`: true when resolve_metal_tree_verify_mode() == kResidual
+/// - `draw_temp_env_present`: true when STRATA_POLY_DRAW_TEMP was set non-empty
+/// - `draw_temp_env_valid`: true when STRATA_POLY_DRAW_TEMP parsed to finite >= 0 (value in `draw_temp_env_val`)
+/// - `force_m3`: metal_force_m3_enabled()
+/// - `td`: metal_tier_defaults_now()
+inline MetalCliSpecDefaults resolve_metal_cli_spec_defaults(
+    int lev_env, bool stoch_mtp_forces_lev, bool tree_verify_residual_active,
+    bool draw_temp_env_present, bool draw_temp_env_valid, float draw_temp_env_val,
+    bool force_m3, const MetalTierDefaults& td) noexcept {
+    MetalCliSpecDefaults r{};
+    r.want_leviathan = (lev_env == 1) || stoch_mtp_forces_lev;
+    if (lev_env != 0 && (tree_verify_residual_active || (!force_m3 && td.want_leviathan))) {
+        r.want_leviathan = true;
+    }
+    if (draw_temp_env_valid) {
+        r.draw_temp_scale = draw_temp_env_val;
+        r.draw_temp_explicit = true;
+    } else if (!draw_temp_env_present && !force_m3 && td.batch_draw_temp_scale > 0.0f) {
+        r.draw_temp_scale = td.batch_draw_temp_scale;
+        r.draw_temp_explicit = false;
+    }
+    return r;
+}
+
+/// Format active Metal tier auto-coalesce / preindex INFO flags (empty when STRATA_METAL_FORCE_M3=1).
+std::string format_metal_info_auto_flags();
+
+/// Emit active Metal tier auto-coalesce / preindex INFO flags to stdout (no-op when STRATA_METAL_FORCE_M3=1).
+void print_metal_info_auto_flags() noexcept;
 
 /// Print one concise startup topology summary line (and active autotune precision flags) to stderr.
 void log_metal_hw_topo(bool metal_optimize = true);

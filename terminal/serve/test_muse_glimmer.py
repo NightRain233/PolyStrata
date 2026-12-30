@@ -1021,7 +1021,14 @@ class MuseServerPartsAndBcoGateTests(unittest.TestCase):
         from serve import server
 
         self.assertTrue(
-            {"coalesce_shared_prefix_auto", "arch", "bco_cold_prefix_split"}.issubset(
+            {
+                "coalesce_shared_prefix_auto",
+                "coalesce_wait_wake_auto",
+                "coalesce_wait_ms_auto",
+                "shared_prefix_preindex_auto",
+                "arch",
+                "bco_cold_prefix_split",
+            }.issubset(
                 server.StrataEngine._RESTART_FRESH_INFO_KEYS
             )
         )
@@ -1082,6 +1089,23 @@ class MuseServerPartsAndBcoGateTests(unittest.TestCase):
             self.assertEqual(server.StrataEngine._coalesce_wave_size_for(qwen_ns), 0)
             with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "0"}):
                 self.assertEqual(server.StrataEngine._coalesce_wave_size_for(muse_ns), 0)
+
+            # Pro Muse-Glimmer (coalesce_shared_prefix_auto=1 only) keeps Ultra-only wait_wake / wait_ms_auto / preindex OFF
+            pro_muse_ns = types.SimpleNamespace(
+                batch=4,
+                info={
+                    "co_read": 1,
+                    "shared_prefix_mib": 64,
+                    "radix_prefix": 1,
+                    "arch": "muse-glimmer",
+                    "coalesce_warm_unread_auto": 1,
+                    "coalesce_shared_prefix_auto": 1,
+                },
+            )
+            os.environ.pop("STRATA_COALESCE_WAIT_WAKE", None)
+            os.environ.pop("STRATA_SHARED_PREFIX_PREINDEX", None)
+            self.assertFalse(server.StrataEngine._coalesce_wait_wake_enabled(pro_muse_ns))
+            self.assertFalse(server._shared_prefix_preindex_enabled(pro_muse_ns))
 
 
 if __name__ == "__main__":

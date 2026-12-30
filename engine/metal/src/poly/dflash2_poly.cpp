@@ -12707,7 +12707,8 @@ bool metal_df2_planar_q8_k8_flag_on() noexcept {
     const int ov = g_override_df2_planar_q8_k8.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = strata::poly::env::env_tri("STRATA_METAL_DF2_PLANAR_Q8_K8");
-    return env == 1;
+    if (env >= 0) return env == 1;
+    return !metal_detail::metal_force_m3_enabled() && metal_detail::metal_tier_defaults_now().df2_planar_q8_k8;
 }
 
 void metal_df2_planar_q8_k8_set_override(int v) noexcept {

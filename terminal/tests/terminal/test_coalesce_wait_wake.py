@@ -176,6 +176,107 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
                     f"expected ON for {on_val!r}",
                 )
 
+    def test_info_auto_wait_wake_wait_ms_and_restart_fresh_keys(self):
+        from types import SimpleNamespace
+        from serve.server_parts.coalesce_auto import RESTART_FRESH_COALESCE_INFO_KEYS
+
+        self.assertTrue(RESTART_FRESH_COALESCE_INFO_KEYS.issubset(StrataEngine._RESTART_FRESH_INFO_KEYS))
+
+        e_ultra = _make_engine(n=4, co_read=1)
+        e_ultra.info["coalesce_wait_wake_auto"] = 1
+        e_ultra.info["coalesce_wait_ms_auto"] = 60
+
+        e_pro_muse = _make_engine(n=4, co_read=1)
+        e_pro_muse.info["coalesce_shared_prefix_auto"] = 1
+        e_pro_muse.info["coalesce_warm_unread_auto"] = 1
+
+        e_base = _make_engine(n=4, co_read=1)
+
+        with mock.patch.dict(os.environ, self._clean_env(), clear=True), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 25):
+            # Direct StrataEngine, SplitEngine (.decode), and homogeneous MultiEngine (.engines)
+            self.assertTrue(StrataEngine._coalesce_wait_wake_enabled(e_ultra))
+            self.assertTrue(StrataEngine._coalesce_wait_wake_enabled(SimpleNamespace(decode=e_ultra)))
+            self.assertTrue(StrataEngine._coalesce_wait_wake_enabled(SimpleNamespace(engines=[e_ultra, e_ultra])))
+            self.assertFalse(StrataEngine._coalesce_wait_wake_enabled(SimpleNamespace(engines=[e_ultra, e_base])))
+            self.assertEqual(e_ultra._coalesce_wait_ms(), 60)
+
+            # Pro Muse (only coalesce_shared_prefix_auto + warm_unread_auto) and baseline stay 100% OFF / COALESCE_WAIT_MS
+            self.assertFalse(StrataEngine._coalesce_wait_wake_enabled(e_pro_muse))
+            self.assertEqual(e_pro_muse._coalesce_wait_ms(), 25)
+            self.assertFalse(StrataEngine._coalesce_wait_wake_enabled(e_base))
+            self.assertEqual(e_base._coalesce_wait_ms(), 25)
+            self.assertFalse(StrataEngine._coalesce_wait_wake_enabled(None))
+
+            # Single-slot (batch<=1) or non-co_read (co_read!=1) engines do not auto-promote coalesce_wait_ms_auto
+            e_single = _make_engine(n=1, co_read=1)
+            e_single.info["coalesce_wait_ms_auto"] = 60
+            e_noco = _make_engine(n=4, co_read=0)
+            e_noco.info["coalesce_wait_ms_auto"] = 60
+            self.assertEqual(e_single._coalesce_wait_ms(), 25)
+            self.assertEqual(e_noco._coalesce_wait_ms(), 25)
+
+            # Explicit env=0 cleanly overrides engine INFO keys (atomic opt-out)
+            with mock.patch.dict(
+                os.environ,
+                {"STRATA_COALESCE_WAIT_WAKE": "0", "STRATA_COALESCE_WAIT_MS": "0"},
+                clear=False,
+            ):
+                self.assertFalse(StrataEngine._coalesce_wait_wake_enabled(e_ultra))
+                self.assertEqual(e_ultra._coalesce_wait_ms(), 0)
+
+            # Explicit STRATA_COALESCE_WAIT_MS=15 overrides coalesce_wait_ms_auto=60
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_WAIT_MS": "15"}, clear=False):
+                self.assertEqual(e_ultra._coalesce_wait_ms(), 15)
+
+            # String "1" / "60" values also accepted
+            e_str = _make_engine(n=4, co_read=1)
+            e_str.info["coalesce_wait_wake_auto"] = "1"
+            e_str.info["coalesce_wait_ms_auto"] = "60"
+            self.assertTrue(StrataEngine._coalesce_wait_wake_enabled(e_str))
+            self.assertEqual(e_str._coalesce_wait_ms(), 60)
+
+            # _coalesce() uses wait_wake from engine INFO without any env var set (uses slot_cv.wait, 0 time.sleep)
+            e_ultra.slot_busy[0] = True
+            e_ultra.slot_claims.add(0)
+            e_ultra.active_decode_slots.add(0)
+            now = time.monotonic()
+            e_ultra.arrivals.extend([now, now, now])
+            p0, p1, p2 = _prompt(0), _prompt(1), _prompt(2)
+            e_ultra.wait_lens = [
+                [len(p1), now, True, p1, threading.Event()],
+                [len(p2), now, True, p2, threading.Event()],
+            ]
+            sent: list[int] = []
+            e_ultra._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
+            orig_cv = e_ultra.slot_cv
+            waits = 0
+
+            class _SpyCV:
+                def __enter__(self):
+                    return orig_cv.__enter__()
+
+                def __exit__(self, *a):
+                    return orig_cv.__exit__(*a)
+
+                def wait(self, timeout=None):
+                    nonlocal waits
+                    waits += 1
+                    return orig_cv.wait(timeout=timeout)
+
+                def notify_all(self):
+                    return orig_cv.notify_all()
+
+            e_ultra.slot_cv = _SpyCV()
+            sleeps: list[float] = []
+            with mock.patch.object(server, "COALESCE_MIN_REQS", 3), \
+                 mock.patch.object(server.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+                picked = e_ultra._coalesce(threading.Event(), p0, skip_wait=False)
+            self.assertEqual(picked, 2)
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sleeps, [])
+            self.assertGreaterEqual(waits, 1)
+
     def test_default_off_byte_identical_uses_sleep_and_zero_cv_wait(self):
         for off_val in (None, "0"):
             with self.subTest(env=off_val):

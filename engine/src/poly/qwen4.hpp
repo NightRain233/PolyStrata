@@ -1020,9 +1020,9 @@ private:
                                          int idx_block, int64_t pos, int m, const char* caller) const;
 #endif
 #if defined(STRATA_POLY_HAS_KV_COW)
-    static int kv_cow_env_state() noexcept;  // -1 = unset/empty (CUDA), 0 = explicit off, 1 = explicit on
+    static int kv_cow_env_state() noexcept;  // -1 = unset/empty (CUDA/Metal), 0 = explicit off, 1 = explicit on
     int kv_cow_env_state_ = kv_cow_env_state();
-    int8_t kv_cow_alloc_latched_ = -1;       // -1 = unlatched, 0 = off, 1 = allocated with KV CoW enabled (CUDA)
+    int8_t kv_cow_alloc_latched_ = -1;       // -1 = unlatched, 0 = off, 1 = allocated with KV CoW enabled (CUDA/Metal)
     bool kv_cow_on() const noexcept;
     bool kv_cow_eligible_at_alloc() const noexcept;
     int64_t uniform_qsa_idx_block() const noexcept;

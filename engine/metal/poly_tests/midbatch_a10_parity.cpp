@@ -183,12 +183,51 @@ ErrStats compare_f32(const std::vector<float>& got, const std::vector<float>& re
 // ---- Part 1: Default-OFF, Zero-Compile, Zero-Warmup, Policy & Tier Whitelist Tests ----
 
 void test_default_off_and_zero_compile() {
-    std::printf("--- [1] Default-OFF & zero-compile / zero-warmup checks ---\n");
-    const bool env_unset = (p::metal_planar_moe_n16_mode() == 0);
-    if (env_unset) {
-        check_cond(!p::metal_planar_moe_n16_flag_on(), "default planar_moe_n16_flag_on == false");
-        check_cond(!p::metal_planar_moe_n16_midbatch_flag_on(), "default midbatch_flag_on == false");
-        check_cond(!p::metal_midbatch_a10_enabled(), "default metal_midbatch_a10_enabled == false");
+    std::printf("--- [1] Default/tier-policy & zero-compile / zero-warmup checks ---\n");
+    const bool host_m4 = [&]() {
+        ScopedForceM3Override fm3(0);
+        try {
+            return md::mm_backend() == md::MmBackend::Metal4Mpp;
+        } catch (...) {
+            return false;
+        }
+    }();
+    if (md::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16") < 0 &&
+        !std::getenv("STRATA_METAL_PLANAR_Q6K")) {
+        // Atomic rollback under AUTOTUNE=0 (mode == 0 everywhere, zero midbatch active).
+        {
+            ScopedAutotuneOverride auto_off(0);
+            check_cond(p::metal_planar_moe_n16_mode() == 0, "AUTOTUNE=0 planar_moe_n16_mode == 0");
+            check_cond(!p::metal_planar_moe_n16_flag_on(), "AUTOTUNE=0 planar_moe_n16_flag_on == false");
+            check_cond(!p::metal_planar_moe_n16_midbatch_flag_on(), "AUTOTUNE=0 midbatch_flag_on == false");
+            check_cond(!p::metal_midbatch_a10_enabled(), "AUTOTUNE=0 metal_midbatch_a10_enabled == false");
+        }
+        // Synthetic tier graduation check: Ultra -> mode 2, Pro -> mode 1, non-verified -> mode 0.
+        {
+            ScopedAutotuneOverride auto_on(1);
+            ScopedForceM3Override fm3_off(0);
+            const auto ultra256 = make_topo(17, 64, 256, true, false);
+            const auto pro64    = make_topo(17, 20,  64, true, false);
+            const auto m4_16g   = make_topo(16, 10,  16, false, false);
+            {
+                ScopedTopoOverride t(&ultra256);
+                check_cond(p::metal_planar_moe_n16_mode() == (host_m4 ? 2 : 0),
+                           "Ultra + AUTOTUNE=1 unset env yields mode==2 (when Metal4Mpp)");
+                check_cond(p::metal_planar_moe_n16_midbatch_flag_on() == host_m4,
+                           "Ultra + AUTOTUNE=1 unset env enables midbatch_flag_on (when Metal4Mpp)");
+            }
+            {
+                ScopedTopoOverride t(&pro64);
+                check_cond(p::metal_planar_moe_n16_mode() == (host_m4 ? 1 : 0),
+                           "Pro + AUTOTUNE=1 unset env yields mode==1 (when Metal4Mpp)");
+                check_cond(!p::metal_planar_moe_n16_midbatch_flag_on(),
+                           "Pro + AUTOTUNE=1 unset env keeps midbatch_flag_on == false");
+            }
+            {
+                ScopedTopoOverride t(&m4_16g);
+                check_cond(p::metal_planar_moe_n16_mode() == 0, "Apple9 unset env yields mode==0");
+            }
+        }
     }
     check_cond(!md::midbatch_a10_moe_pipelines_probed_for_test(), "default moe_probed == false");
     check_cond(!md::midbatch_a10_dense_r48_pipelines_probed_for_test(), "default dense_r48_probed == false");
@@ -196,9 +235,25 @@ void test_default_off_and_zero_compile() {
     check_cond(md::midbatch_a10_warmed_dense_r48_pipelines_for_test() == 0, "default warmed_dense_r48 == 0");
     check_cond(md::moe_a10_warmed_n16_opt_pipelines_for_test() == 0, "default warmed_n16_opt == 0");
 
-    // Verify override=0 and override=1 (with adaptive=0) NEVER probe or warm kMidbatchMoeLibName,
+    // Verify AUTOTUNE=0 (rollback) and override=0/1 (with adaptive=0) NEVER probe or warm kMidbatchMoeLibName,
     // kMidbatchDenseR48LibName, or kN16OptLibName. Run on real host topo so non-Apple10 Macs do not
     // try to compile unrelated Apple10 base libraries while Apple10 Macs execute all base warmers.
+    {
+        ScopedAutotuneOverride auto_off(0);
+        ScopedPlanarN16Override n16_unset(-1);
+        ScopedAdaptiveOverride adapt_off(0);
+        std::string err;
+        md::warm_midbatch_a10_moe_pipelines(err);
+        md::warm_midbatch_a10_dense_r48_pipelines(err);
+        p::warm_moe_mpp_a10_pipelines();
+        p::warm_dense_a10_b64_pipelines();
+        p::warm_moe_a10_pipelines();
+        check_cond(!md::midbatch_a10_moe_pipelines_probed_for_test(), "AUTOTUNE=0 moe_probed == false");
+        check_cond(!md::midbatch_a10_dense_r48_pipelines_probed_for_test(), "AUTOTUNE=0 dense_r48_probed == false");
+        check_cond(md::midbatch_a10_warmed_moe_pipelines_for_test() == 0, "AUTOTUNE=0 warmed_moe == 0");
+        check_cond(md::midbatch_a10_warmed_dense_r48_pipelines_for_test() == 0, "AUTOTUNE=0 warmed_dense_r48 == 0");
+        check_cond(md::moe_a10_warmed_n16_opt_pipelines_for_test() == 0, "AUTOTUNE=0 warmed_n16_opt == 0");
+    }
     ScopedAutotuneOverride auto_ov(1);
     ScopedForceM3Override fm3_ov(0);
     ScopedAdaptiveOverride adapt_off(0);

@@ -724,26 +724,51 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
     want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     want_slow_step_ms = strata::poly::parse_trace_slow_step_ms(strata::poly::env::env_str("STRATA_TRACE_SLOW_STEP_MS"));
     want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
-    want_leviathan = env_flag_truthy("STRATA_POLY_LEVIATHAN");
+    const int lev_env = strata::poly::env::env_tri("STRATA_POLY_LEVIATHAN");
+    want_leviathan = (lev_env == 1);
     want_stochastic_mtp = true;
+    bool stoch_mtp_forces_lev = false;
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_STOCHASTIC_MTP")) {
         want_stochastic_mtp = !(v[0] == '0' && v[1] == '\0') && std::strcmp(v, "false") != 0 &&
                               std::strcmp(v, "off") != 0;
-        if (want_stochastic_mtp) want_leviathan = true;
+        if (want_stochastic_mtp) {
+            want_leviathan = true;
+            stoch_mtp_forces_lev = true;
+        }
     }
-#if defined(STRATA_GPU_METAL)
-    if (strata::poly::metal_tree_verify_residual_env_enabled()) want_leviathan = true;
-#endif
     req_mtp_window = strata::poly::env::env_int_atoi_clamped("STRATA_POLY_MTP_WINDOW", -1, INT_MIN, INT_MAX);
     draw_temp_scale = 0.4f;
     draw_temp_explicit = false;
+    bool draw_temp_env_present = false;
+    bool draw_temp_env_valid = false;
+    float draw_temp_env_val = 0.4f;
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_DRAW_TEMP")) {
+        draw_temp_env_present = true;
         const float x = std::strtof(v, nullptr);
         if (std::isfinite(x) && x >= 0.f) {
             draw_temp_scale = x;
             draw_temp_explicit = true;
+            draw_temp_env_valid = true;
+            draw_temp_env_val = x;
         }
     }
+#if defined(STRATA_GPU_METAL)
+    {
+        const auto mspec = strata::poly::metal_detail::resolve_metal_cli_spec_defaults(
+            lev_env, stoch_mtp_forces_lev, strata::poly::metal_tree_verify_residual_active(),
+            draw_temp_env_present, draw_temp_env_valid, draw_temp_env_val,
+            strata::poly::metal_detail::metal_force_m3_enabled(),
+            strata::poly::metal_detail::metal_tier_defaults_now());
+        want_leviathan = mspec.want_leviathan;
+        draw_temp_scale = mspec.draw_temp_scale;
+        draw_temp_explicit = mspec.draw_temp_explicit;
+    }
+#else
+    (void) stoch_mtp_forces_lev;
+    (void) draw_temp_env_present;
+    (void) draw_temp_env_valid;
+    (void) draw_temp_env_val;
+#endif
     mtp_draw_temp_scale = -1.f;
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_MTP_DRAW_TEMP")) {
         const float x = std::strtof(v, nullptr);
