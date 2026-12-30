@@ -1462,7 +1462,7 @@ void test_tier_whitelist_matrix() {
         CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx, true), "sm89-16g-wddm-32g") == 0);
 
         const CudaTierDefaults d = cuda_tier_defaults(topo, ctx, true);
-        // Exact 33 active fields at batch=0 (partial_writing_chunk stays 0 until batch >= 2 && kv_block_cache):
+        // Exact 34 active fields at batch=0 (partial_writing_chunk stays 0 until batch >= 2 && kv_block_cache):
         CHECK(d.win_read_ahead_default == 0);
         CHECK(d.vmm_big_pool);
         CHECK(d.bell_spin_backoff);
@@ -1484,6 +1484,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d.host_ram_guard_opt);
         CHECK(d.cuda_vmm_inplace_resize);
         CHECK(d.win_read_cached_normal);
+        CHECK(d.win_persistent_mirror);
         CHECK(d.cuda_moe_agg);
         CHECK(d.cuda_moe_kquant_tc);
         CHECK(d.cuda_agg_ring_stage == 3);
@@ -1498,7 +1499,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d.batch_partial_gdn_ro);
         CHECK(d.mtp_draft_tier0_rows == 40960);
         CHECK(d.nvfp4_fast);
-        CHECK(count_active_cuda_tier_features(d) == 33);
+        CHECK(count_active_cuda_tier_features(d) == 34);
 
         // Explicit negative checks on EVERY held-OFF / regressive field:
         CHECK(d.win_mirror_default == -1);
@@ -1563,32 +1564,41 @@ void test_tier_whitelist_matrix() {
             ctx_b0_kv.kv_block_cache = true;
             const CudaTierDefaults d_b0 = cuda_tier_defaults(topo, ctx_b0_kv, true);
             CHECK(d_b0.partial_writing_chunk == 0);
-            CHECK(count_active_cuda_tier_features(d_b0) == 33);
+            CHECK(d_b0.win_persistent_mirror);
+            CHECK(!d_b0.direct_bulk_swap);
+            CHECK(count_active_cuda_tier_features(d_b0) == 34);
 
             CudaTierContext ctx_b1_kv = ctx;
             ctx_b1_kv.batch = 1;
             ctx_b1_kv.kv_block_cache = true;
             const CudaTierDefaults d_b1 = cuda_tier_defaults(topo, ctx_b1_kv, true);
             CHECK(d_b1.partial_writing_chunk == 0);
-            CHECK(count_active_cuda_tier_features(d_b1) == 33);
+            CHECK(d_b1.win_persistent_mirror);
+            CHECK(!d_b1.direct_bulk_swap);
+            CHECK(count_active_cuda_tier_features(d_b1) == 34);
 
             CudaTierContext ctx_b2_nokv = ctx;
             ctx_b2_nokv.batch = 2;
             ctx_b2_nokv.kv_block_cache = false;
             const CudaTierDefaults d_b2_nokv = cuda_tier_defaults(topo, ctx_b2_nokv, true);
             CHECK(d_b2_nokv.partial_writing_chunk == 0);
-            CHECK(count_active_cuda_tier_features(d_b2_nokv) == 33);
+            CHECK(d_b2_nokv.win_persistent_mirror);
+            CHECK(!d_b2_nokv.direct_bulk_swap);
+            CHECK(count_active_cuda_tier_features(d_b2_nokv) == 34);
 
             CudaTierContext ctx_b2_kv = ctx;
             ctx_b2_kv.batch = 2;
             ctx_b2_kv.kv_block_cache = true;
             const CudaTierDefaults d_b2 = cuda_tier_defaults(topo, ctx_b2_kv, true);
             CHECK(d_b2.partial_writing_chunk == 4096);
-            CHECK(count_active_cuda_tier_features(d_b2) == 34);
+            CHECK(d_b2.win_persistent_mirror);
+            CHECK(!d_b2.direct_bulk_swap);
+            CHECK(count_active_cuda_tier_features(d_b2) == 35);
 
             // Atomic rollback via autotune=false at full batch context.
             CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx_b2_kv, false), "off") == 0);
             const CudaTierDefaults d_b2_off = cuda_tier_defaults(topo, ctx_b2_kv, false);
+            CHECK(!d_b2_off.win_persistent_mirror && !d_b2_off.direct_bulk_swap);
             CHECK(count_active_cuda_tier_features(d_b2_off) == 0);
             CHECK(defaults_equal(d_b2_off, baseline));
         }
@@ -1648,6 +1658,7 @@ void test_tier_whitelist_matrix() {
             CHECK(!de.cuda_moe_agg && !de.cuda_moe_kquant_tc);
             CHECK(de.cuda_agg_ring_stage == 0 && de.cuda_agg_ring_stage_cap_mib == 0 && de.cuda_agg_win_outer == 0);
             CHECK(!de.bulk_pin_mirror && !de.cuda_vmm_inplace_resize && !de.win_read_cached_normal);
+            CHECK(!de.win_persistent_mirror && !de.direct_bulk_swap);
             CHECK(!de.bco_cold_prefix_split && !de.cuda_agg_bco && !de.bco_multi_wave);
             CHECK(!de.batch_partial_gdn_ro && de.partial_writing_chunk == 0 && de.mtp_draft_tier0_rows == 0);
             CHECK(de.vram_reserve_cap_mib == 0);
@@ -1665,6 +1676,7 @@ void test_tier_whitelist_matrix() {
         {
             CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx, false), "off") == 0);
             const CudaTierDefaults d_off = cuda_tier_defaults(topo, ctx, false);
+            CHECK(!d_off.win_persistent_mirror && !d_off.direct_bulk_swap);
             CHECK(count_active_cuda_tier_features(d_off) == 0);
             CHECK(defaults_equal(d_off, baseline));
 
@@ -1701,9 +1713,13 @@ void test_tier_whitelist_matrix() {
                                                          bool early_partial, bool low_ram = false) {
                 CHECK(!is_cuda_sm89_16g_wddm_tier(bad_t, bad_ctx));
                 CHECK(std::strcmp(cuda_tier_profile_name(bad_t, bad_ctx, true, low_ram), "baseline") == 0);
-                CHECK(defaults_equal(cuda_tier_defaults(bad_t, bad_ctx, true, low_ram), baseline));
-                CHECK(defaults_equal(cuda_tier_defaults_early(bad_t, bad_ctx.split, early_partial, true, true, low_ram),
-                                     baseline));
+                const CudaTierDefaults d_bad = cuda_tier_defaults(bad_t, bad_ctx, true, low_ram);
+                CHECK(!d_bad.win_persistent_mirror && !d_bad.direct_bulk_swap);
+                CHECK(defaults_equal(d_bad, baseline));
+                const CudaTierDefaults de_bad =
+                    cuda_tier_defaults_early(bad_t, bad_ctx.split, early_partial, true, true, low_ram);
+                CHECK(!de_bad.win_persistent_mirror && !de_bad.direct_bulk_swap);
+                CHECK(defaults_equal(de_bad, baseline));
             };
 
             // all_cached = true -> baseline (both settled & early with partial_cache_expected=false)
@@ -2057,12 +2073,18 @@ void test_active_defaults_roundtrip() {
         const CudaTierDefaults s89_16w = cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx, true);
         set_active_cuda_tier_defaults(s89_16w);
         CHECK(defaults_equal(active_cuda_tier_defaults(), s89_16w));
+        CHECK(active_cuda_tier_defaults().win_persistent_mirror);
+        CHECK(!active_cuda_tier_defaults().direct_bulk_swap);
+        CHECK(!active_cuda_tier_defaults().bulk_pin_mirror);
+        CHECK(active_cuda_tier_defaults().win_mirror_default == -1);
 
         ctx.batch = 2;
         ctx.kv_block_cache = true;
         const CudaTierDefaults s89_16w_b2 = cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx, true);
         set_active_cuda_tier_defaults(s89_16w_b2);
         CHECK(defaults_equal(active_cuda_tier_defaults(), s89_16w_b2));
+        CHECK(active_cuda_tier_defaults().win_persistent_mirror);
+        CHECK(!active_cuda_tier_defaults().direct_bulk_swap);
     }
     {
         CudaTierContext ctx{};
@@ -3627,6 +3649,20 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!active_cuda_tier_defaults().cuda_pinned_park);
         CHECK(active_cuda_tier_defaults().cuda_pinned_park_mib == 0);
 
+        // Switch live to sm89-16g-wddm-32g: win_persistent_mirror ON, bulk_pin_mirror/direct_bulk_swap OFF.
+        CudaTierContext ctx_89_16w{};
+        ctx_89_16w.all_cached = false;
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_89_16w, true));
+        CHECK(active_cuda_tier_defaults().win_persistent_mirror);
+        CHECK(active_cuda_tier_defaults().win_mirror_default == -1);
+        CHECK(!bulk_pin_mirror_enabled());
+        CHECK(!active_cuda_tier_defaults().bulk_pin_hot_rank);
+        CHECK(!active_cuda_tier_defaults().direct_bulk_swap);
+        CHECK(!direct_bulk_swap_enabled());
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_89_16w, /*autotune=*/false));
+        CHECK(!active_cuda_tier_defaults().win_persistent_mirror);
+        CHECK(!direct_bulk_swap_enabled());
+
         reset_active_cuda_tier_defaults();
     }
 #else
@@ -4599,14 +4635,14 @@ void test_log_cuda_hw_topo_diagnostics() {
         const std::string s_on = capture_stderr([&]() { log_cuda_hw_topo(0, ctx_w16); });
         CHECK(s_on.find("win-wddm") != std::string::npos);
         CHECK(s_on.find("profile=sm89-16g-wddm-32g") != std::string::npos);
-        CHECK(s_on.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 33 features active, "
+        CHECK(s_on.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 34 features active, "
                         "precision=[cuda_gr_planes_mma,q8p_wide_tc,dense_q8_requant,gr_norm_q8_fused,"
                         "gr_q8_down_inject_pair,cuda_moe_kquant_tc]") != std::string::npos);
 
         ctx_w16.batch = 2;
         ctx_w16.kv_block_cache = true;
         const std::string s_b2 = capture_stderr([&]() { log_cuda_hw_topo(0, ctx_w16); });
-        CHECK(s_b2.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 34 features active") != std::string::npos);
+        CHECK(s_b2.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 35 features active") != std::string::npos);
 
         set_cuda_autotune_override_for_test(0);
         const std::string s_off = capture_stderr([&]() { log_cuda_hw_topo(0, ctx_w16); });
@@ -6849,7 +6885,10 @@ void test_sm89_partial_reserve_and_batch_gdn_ro() {
         CHECK(!d_w8_16.win_persistent_mirror);
         const CudaTierDefaults d_89_16w = cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_part, true);
         CHECK(d_89_16w.batch_partial_gdn_ro && !d_89_16w.bulk_pin_cuda_agg_loan && d_89_16w.vram_reserve_cap_mib == 0);
-        CHECK(!d_89_16w.win_persistent_mirror);
+        CHECK(d_89_16w.win_persistent_mirror);
+        CHECK(!d_89_16w.direct_bulk_swap && !d_89_16w.bulk_pin_mirror && !d_89_16w.bulk_pin_hot_rank &&
+              d_89_16w.win_mirror_default == -1);
+        CHECK(!cuda_tier_defaults_early(make_sm89_16g_wddm_topo(), false, true, true).win_persistent_mirror);
 
         CudaTierContext ctx_res{};
         ctx_res.all_cached = true;
