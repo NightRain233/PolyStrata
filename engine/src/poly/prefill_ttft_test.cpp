@@ -1693,6 +1693,35 @@ public:
     size_t test_aimd_cap_bytes() const { return metal_aimd_.cap_bytes; }
     size_t test_aimd_ssthresh_bytes() const { return metal_aimd_.ssthresh_bytes; }
     size_t test_aimd_calm_cap_bytes() const { return metal_aimd_env_.calm_cap_bytes; }
+    size_t test_aimd_start_cap_bytes() const { return metal_aimd_env_.start_cap_bytes; }
+    bool test_aimd_24g_fixes_enabled() const { return metal_aimd_24g_fixes_enabled(); }
+    strata::poly::MetalPendingFreeSnapshot test_effective_pending_free() const {
+        return metal_effective_pending_free();
+    }
+    strata::poly::MetalPendingFreeSnapshot test_raw_pending_free() const { return metal_pending_free_; }
+    size_t test_aimd_eff_proc_fp(const MetalVmStats& vm, size_t alloc, size_t host) const {
+        return metal_aimd_eff_proc_fp(vm, alloc, host);
+    }
+    void set_mock_cache_bytes_direct(size_t b) { metal_cache_bytes_ = b; }
+    size_t test_stage_alloc_bytes() const { return metal_stage_alloc_bytes(); }
+    void set_mock_stage_for_test(uint8_t* p, size_t bytes) { stage_ = p; stage_bytes_ = bytes; }
+    void set_mock_scratch_for_test(float* p) { scratch_ = p; }
+    bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
+    void setup_predict_moe_layer_for_test(int n_exp, int n_cached, size_t gu_b, size_t u_b, size_t d_b) {
+        constexpr uint32_t kTypeQ8_0 = 8;
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        cached_ = n_cached;
+        layers_.resize(1);
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.moe_cache = true;
+        L.gu_type = L.u_type = L.d_type = kTypeQ8_0;
+        L.gu_bytes = gu_b;
+        L.u_bytes = u_b;
+        L.d_bytes = d_b;
+    }
     size_t test_aimd_safe_floor_bytes() const { return metal_aimd_env_.safe_floor_bytes; }
     size_t test_aimd_active_cap_bytes() const { return metal_aimd_active_cap_bytes(); }
     void set_aimd_cap_for_test(size_t cap) { metal_aimd_.cap_bytes = cap; }
@@ -3960,6 +3989,121 @@ void test_metal_aimd_uma_engine() {
                     "AIMD-9: 16 GiB boot with 7 GiB swap must clamp initial AIMD cap to min(clean_start_cap, 8120 MiB)");
         }
     }
+
+    // 10. 24 GiB (> 18 GiB) AIMD UMA wiring:
+    //     - 6-arg metal_aimd_active_cap_bytes(): 24 GiB non-flat preserves live cap; flat caps at start_cap.
+    //     - Prompt pending-free net-accounting, read-side !in_read_ + 2000 ms TTL gating, cross-TTL
+    //       baseline capture during shrink, end_read() force-clear, and outer guard protection.
+    //     - 16 GiB (<= 18 GiB) stays strictly byte-identical (metal_aimd_24g_fixes_enabled() == false).
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 24 * GiB;
+        eng.mock_now_ms = 900000;
+        eng.mock_host = 10000 * MiB;
+        eng.mock_vm = make_aimd_vm(9000 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 0, 12000 * MiB, 0, 0);
+        eng.test_aimd_ensure_init();
+        require(eng.test_aimd_24g_fixes_enabled(), "AIMD-10: 24 GiB with AIMD must enable >18 GiB fixes");
+
+        const size_t start_cap = eng.test_aimd_start_cap_bytes();
+        const size_t calm_cap = eng.test_aimd_calm_cap_bytes();
+        require(start_cap != SIZE_MAX && start_cap >= 1900 * MiB && calm_cap > start_cap,
+                "AIMD-10: 24 GiB envelope must have start_cap < calm_cap");
+        eng.set_aimd_cap_for_test(calm_cap);
+
+        // (a) 24 GiB metal_aimd_active_cap_bytes(): non-flat prompt keeps calm_cap; flat prompt caps at start_cap.
+        eng.set_in_read_for_test(true);
+        eng.set_prompt_active_for_test(true);
+        eng.set_hk_flat_prefill_active_for_test(false);
+        require(eng.test_aimd_active_cap_bytes() == calm_cap,
+                "AIMD-10: 24 GiB non-flat prompt must preserve live calm_cap (no 48%+256 MiB cliff)");
+        eng.set_hk_flat_prefill_active_for_test(true);
+        require(eng.test_aimd_active_cap_bytes() == start_cap,
+                "AIMD-10: 24 GiB flat prefill must cap calm_cap smoothly to start_cap");
+        eng.set_hk_flat_prefill_active_for_test(false);
+
+        // (b) 24 GiB proactive prompt shrink with whole-slab over-eviction (800 MiB freed for 500 MiB need):
+        //     net_add = 300 MiB, prompt_owned=true; read-side effective view enforces !in_read_ and 2000 ms TTL.
+        eng.set_aimd_cap_for_test(start_cap);
+        constexpr size_t kCache0 = 1500 * MiB;
+        eng.attach_mock_exp(kCache0);
+        eng.mock_non_cache_metal = start_cap - kCache0 - 200 * MiB; // tracked = start_cap - 200 MiB
+        eng.mock_vm.proc_phys_footprint_bytes = uint64_t(start_cap - 200 * MiB);
+        eng.on_resize = [&](size_t /*limit*/) {
+            eng.set_mock_cache_bytes_direct(kCache0 - 800 * MiB); // 700 MiB left
+        };
+        eng.test_proactive_prompt_headroom(500 * MiB); // projected = start_cap + 300M -> deficit 300M
+        const auto raw1 = eng.test_raw_pending_free();
+        require(raw1.prompt_owned && raw1.prompt_ts_ms == 900000 && raw1.freed_bytes == 300 * MiB,
+                "AIMD-10: 24 GiB whole-slab over-eviction must record net 300 MiB prompt-owned pending free");
+        require(eng.test_effective_pending_free().freed_bytes == 300 * MiB,
+                "AIMD-10: effective pending free must return 300 MiB while in_read && < 2000 ms");
+        const size_t tracked_after_1 = eng.mock_non_cache_metal + (kCache0 - 800 * MiB) + 500 * MiB;
+        require(eng.test_aimd_eff_proc_fp(eng.mock_vm, tracked_after_1, 0) == tracked_after_1,
+                "AIMD-10: metal_aimd_eff_proc_fp must reconcile stale proc_fp using prompt pending free");
+
+        // Flipping in_read_ to false (e.g. InReadGuard exit before end_read()) immediately hides prompt pending free!
+        eng.set_in_read_for_test(false);
+        require(!eng.test_effective_pending_free().has_pending(),
+                "AIMD-10: !in_read_ must hide prompt-owned pending free even before end_read()");
+        require(eng.test_aimd_eff_proc_fp(eng.mock_vm, tracked_after_1, 0) ==
+                    size_t(eng.mock_vm.proc_phys_footprint_bytes),
+                "AIMD-10: !in_read_ must stop applying prompt pending free in metal_aimd_eff_proc_fp()");
+        eng.set_in_read_for_test(true);
+
+        // (c) Cross-TTL-boundary shrink: old snapshot installed at 900000, shrink #2 starts at 901990 (< 2000 ms)
+        //     and finishes at 902015 (>= 2000 ms); newly installed snapshot MUST carry valid pre_file_backed & pre_vm!
+        eng.mock_now_ms = 901990;
+        eng.mock_host = 8888 * MiB;
+        eng.mock_non_cache_metal = start_cap - (kCache0 - 800 * MiB) - 100 * MiB;
+        eng.mock_vm.proc_phys_footprint_bytes = uint64_t(start_cap - 100 * MiB);
+        eng.on_resize = [&](size_t /*limit*/) {
+            eng.mock_now_ms = 902015; // crosses 2000 ms TTL during metal_resize_cache()
+            eng.set_mock_cache_bytes_direct((kCache0 - 800 * MiB) - 600 * MiB); // 100 MiB left
+        };
+        eng.test_proactive_prompt_headroom(400 * MiB); // projected = start_cap + 300M -> deficit 300M
+        const auto raw2 = eng.test_raw_pending_free();
+        require(raw2.prompt_owned && raw2.prompt_ts_ms == 902015 && raw2.freed_bytes == 200 * MiB,
+                "AIMD-10: cross-TTL shrink must expire old 300 MiB and record fresh 200 MiB");
+        require(raw2.pre_file_backed && *raw2.pre_file_backed == 8888 * MiB && raw2.pre_vm.valid &&
+                    raw2.pre_vm.proc_phys_footprint_bytes == uint64_t(start_cap - 100 * MiB),
+                "AIMD-10: cross-TTL shrink must preserve valid pre_file_backed and pre_vm baseline");
+
+        // (d) end_read() clears prompt-owned pending free while preserving outer non-prompt snapshots.
+        eng.on_resize = {};
+        eng.set_in_read_for_test(false);
+        eng.end_read(/*allow_refill=*/false);
+        require(!eng.test_raw_pending_free().has_pending() && !eng.test_raw_pending_free().prompt_owned,
+                "AIMD-10: end_read() must clear prompt-owned pending free");
+
+        strata::poly::MetalPendingFreeSnapshot outer{};
+        outer.freed_bytes = 333 * MiB;
+        outer.pre_file_backed = 5000 * MiB;
+        outer.pre_vm = eng.mock_vm;
+        eng.set_pending_free(outer);
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.test_raw_pending_free().freed_bytes == 333 * MiB && !eng.test_raw_pending_free().prompt_owned,
+                "AIMD-10: end_read() must NOT clear outer non-prompt pending free snapshot");
+        eng.set_pending_free({});
+
+        // (e) 16 GiB (<= 18 GiB) stays strictly byte-identical (no prompt pending-free recording).
+        MetalCoverBudgetTestEngine eng16;
+        eng16.mock_total_ram = 16 * GiB;
+        eng16.mock_now_ms = 900000;
+        eng16.mock_host = 6000 * MiB;
+        eng16.mock_vm = make_aimd_vm(5000 * MiB, 500 * MiB, 8000 * MiB, 0,
+                                     strata::poly::kMetalVmPressureNormal, 0, 8000 * MiB, 0, 0);
+        eng16.test_aimd_ensure_init();
+        require(!eng16.test_aimd_24g_fixes_enabled(),
+                "AIMD-10: 16 GiB must keep >18 GiB AIMD fixes disabled (byte-identical)");
+        eng16.attach_mock_exp(2000 * MiB);
+        eng16.mock_non_cache_metal = 6000 * MiB;
+        eng16.set_in_read_for_test(true);
+        eng16.on_resize = [&](size_t /*limit*/) { eng16.set_mock_cache_bytes_direct(2000 * MiB - 1024 * MiB); };
+        eng16.test_proactive_prompt_headroom(500 * MiB);
+        require(!eng16.test_raw_pending_free().has_pending() && !eng16.test_raw_pending_free().prompt_owned,
+                "AIMD-10: 16 GiB whole-slab shrink must leave metal_pending_free_ untouched");
+    }
 #endif
     std::printf("  [PASS] test_metal_aimd_uma_engine\n");
 }
@@ -4266,6 +4410,21 @@ public:
     }
     size_t slab_count() const { return metal_slabs_.size(); }
     size_t cache_bytes() const { return metal_cache_bytes_; }
+    bool test_all_cached() const { return all_cached(); }
+    void test_aimd_ensure_init() { metal_aimd_ensure_init(); }
+    size_t test_aimd_start_cap_bytes() const { return metal_aimd_env_.start_cap_bytes; }
+    void set_aimd_cap_for_test(size_t cap) { metal_aimd_.cap_bytes = cap; }
+    void set_stage_fit_for_test(bool on) { opt_.stage_fit = on; }
+    void set_stage_temp_released_for_test(bool on) { metal_stage_temp_released_ = on; }
+    void set_chunk_bytes_for_test(size_t b) { chunk_bytes_ = b; }
+    size_t test_stage_alloc_bytes() const { return metal_stage_alloc_bytes(); }
+    strata::poly::MetalPendingFreeSnapshot test_raw_pending_free() const { return metal_pending_free_; }
+    void set_pending_free(const strata::poly::MetalPendingFreeSnapshot& snap) { metal_pending_free_ = snap; }
+    void test_proactive_prompt_headroom(size_t need_bytes) { metal_proactive_prompt_headroom(need_bytes); }
+    void test_consume_prompt_pending_free(size_t need_bytes) { metal_consume_prompt_pending_free(need_bytes); }
+    void test_shrink_cache_for_prompt(size_t target, size_t alloc_need) {
+        metal_shrink_cache_for_prompt(target, alloc_need);
+    }
     bool slots_dirty() const { return slots_table_dirty_; }
     void clear_slots_dirty() { slots_table_dirty_ = false; }
     int64_t pool_prompt_rows() const { return prompt_rows_; }
@@ -6461,6 +6620,334 @@ void test_metal_temp_stage_reclaim_and_reseed() {
 
     std::printf("  [PASS] test_metal_temp_stage_reclaim_and_reseed\n");
 }
+
+void test_metal_aimd_24g_reentrant_and_refill_fixes() {
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    constexpr const char* kAimdEnv = "STRATA_METAL_AIMD_UMA";
+
+    const char* orig_env = std::getenv(kAimdEnv);
+    struct AimdEnvGuard {
+        const char* key;
+        bool had;
+        std::string val;
+        ~AimdEnvGuard() {
+            if (had) setenv(key, val.c_str(), 1);
+            else unsetenv(key);
+        }
+    } env_guard{kAimdEnv, orig_env != nullptr, orig_env ? std::string(orig_env) : std::string()};
+    setenv(kAimdEnv, "1", 1);
+
+    auto make_aimd_vm = [](uint64_t wired, uint64_t comp_pool, uint64_t reclaim, uint64_t swap_used,
+                           uint32_t pressure, uint64_t swapout, uint64_t fp) {
+        strata::poly::MetalVmSample vm{};
+        vm.wired_bytes = wired;
+        vm.compressor_bytes = comp_pool;
+        vm.reclaimable_bytes = reclaim;
+        vm.swap_used_bytes = swap_used;
+        vm.valid = true;
+        vm.pressure_level = pressure;
+        vm.swapout_bytes = swapout;
+        vm.proc_phys_footprint_bytes = fp;
+        vm.proc_phys_footprint_valid = true;
+        return vm;
+    };
+
+    // Fix #1a: Re-entrant metal_proactive_prompt_headroom() -> metal_shrink_cache() (all_cached -> partial)
+    //          -> ensure_stage() sees the retired slab via MetalPendingFreeGuard, keeps Slab #2, and deducts stage_alloc.
+    {
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 24 * GiB;
+        eng.mock_now_ms = 950000;
+        eng.mock_host = 10000 * MiB;
+        eng.mock_vm = make_aimd_vm(9000 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 0, 12000 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t start_cap = eng.test_aimd_start_cap_bytes();
+        eng.set_aimd_cap_for_test(start_cap);
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        eng.populate_slab(0, {4, 5});
+        constexpr size_t kSlabCap = 2 * 16384 + strata::poly::kTail;
+        require(eng.slab_count() == 3 && eng.cache_bytes() == 3 * kSlabCap && eng.test_all_cached(),
+                "Fix #1a: setup must start all_cached across 3 real slabs");
+
+        constexpr size_t kStageBytes = 8192;
+        constexpr size_t kStageAlloc = kStageBytes + 256 + strata::poly::kTail;
+        eng.set_stage_sizes(kStageBytes);
+        eng.set_chunk_bytes_for_test(4096);
+        eng.set_stage_fit_for_test(false);
+        eng.set_stage_temp_released_for_test(true);
+        eng.set_in_read_for_test(true);
+        eng.mock_non_cache_metal = start_cap - eng.cache_bytes() - 4000;
+        eng.mock_vm.proc_phys_footprint_bytes = uint64_t(start_cap - 4000);
+
+        constexpr size_t kNeed = 10000;
+        eng.test_proactive_prompt_headroom(kNeed);
+        require(eng.slab_count() == 2 && eng.cache_bytes() == 2 * kSlabCap,
+                "Fix #1a: shrink_stage_guard must stop ensure_stage() from falsely evicting Slab #2");
+        require(eng.stage_ptr() != nullptr && eng.test_stage_alloc_bytes() == kStageAlloc,
+                "Fix #1a: ensure_stage() must materialize stage_ cleanly");
+        const auto raw = eng.test_raw_pending_free();
+        require(raw.prompt_owned && raw.freed_bytes == kSlabCap - (kNeed + kStageAlloc),
+                "Fix #1a: outer pending free must deduct both need_bytes and newly allocated stage_alloc");
+        require(eng.prompt_shrunk_bytes_val() == kSlabCap,
+                "Fix #1a: metal_prompt_shrunk_bytes_ must still track actual retired cache bytes");
+    }
+
+    // Fix #1b: When ensure_stage() genuinely needs a 2nd slab even after Slab #3 credit,
+    //          shrink_stage_guard restores outer state so outer counts Slabs #3 + #2 once (zero double-count).
+    {
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 24 * GiB;
+        eng.mock_now_ms = 951000;
+        eng.mock_host = 10000 * MiB;
+        eng.mock_vm = make_aimd_vm(9000 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 0, 12000 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t start_cap = eng.test_aimd_start_cap_bytes();
+        eng.set_aimd_cap_for_test(start_cap);
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        eng.populate_slab(0, {4, 5});
+        constexpr size_t kSlabCap = 2 * 16384 + strata::poly::kTail;
+
+        constexpr size_t kStageBytes = 40000;
+        constexpr size_t kStageAlloc = kStageBytes + 256 + strata::poly::kTail;  // 40512 > kSlabCap (33024)
+        eng.set_stage_sizes(kStageBytes);
+        eng.set_chunk_bytes_for_test(4096);
+        eng.set_stage_fit_for_test(false);
+        eng.set_stage_temp_released_for_test(true);
+        eng.set_in_read_for_test(true);
+        eng.mock_non_cache_metal = start_cap - eng.cache_bytes() - 4000;
+        eng.mock_vm.proc_phys_footprint_bytes = uint64_t(start_cap - 4000);
+
+        constexpr size_t kNeed = 10000;
+        eng.test_proactive_prompt_headroom(kNeed);
+        require(eng.slab_count() == 1 && eng.cache_bytes() == kSlabCap,
+                "Fix #1b: ensure_stage() must legitimately retire Slab #2 when stage_alloc exceeds Slab #3");
+        const auto raw = eng.test_raw_pending_free();
+        require(raw.prompt_owned && raw.freed_bytes == (2 * kSlabCap) - (kNeed + kStageAlloc),
+                "Fix #1b: outer must count Slabs #3 + #2 exactly once with zero double-count");
+        require(eng.prompt_shrunk_bytes_val() == 2 * kSlabCap,
+                "Fix #1b: metal_prompt_shrunk_bytes_ must track exact 2 retired slabs");
+    }
+
+    // Fix #1c + Fix #2: metal_cover() post-cover refill deducts (refilled_bytes - net_wired_freed)
+    //                   from outer prompt_owned pending free, and accounts stage_alloc in wired pending + refill.
+    {
+        using Spec = MetalCoverBudgetTestEngine::KvBufSpec;
+        constexpr size_t kRowBytes = 132 * KiB;
+        const std::vector<Spec> specs = {{kRowBytes, 1, false}};
+
+        // (2a) stage_alloc == 0: refill grows 750 MiB against net_wired_freed = 600 MiB - 132 KiB
+        //      -> deducts 150 MiB + 132 KiB from outer 500 MiB prompt_owned pending free.
+        {
+            MetalCoverBudgetTestEngine cov(specs, /*max_ctx=*/4097);
+            cov.mock_total_ram = 24 * GiB;
+            cov.mock_now_ms = 960000;
+            cov.mock_host = 10000 * MiB;
+            cov.mock_vm = make_aimd_vm(9000 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                       strata::poly::kMetalVmPressureNormal, 0, 12000 * MiB);
+            cov.test_aimd_ensure_init();
+            const size_t start_cap = cov.test_aimd_start_cap_bytes();
+            cov.set_aimd_cap_for_test(start_cap);
+            cov.set_in_read_for_test(true);
+            cov.attach_mock_exp(2000 * MiB);
+            cov.mock_non_cache_metal = start_cap - 2000 * MiB - 100 * MiB;
+            cov.mock_vm.proc_phys_footprint_bytes = uint64_t(start_cap - 100 * MiB + 500 * MiB);
+
+            strata::poly::MetalPendingFreeSnapshot outer{};
+            outer.freed_bytes = 500 * MiB;
+            outer.prompt_owned = true;
+            outer.prompt_ts_ms = 960000;
+            outer.pre_file_backed = cov.mock_host;
+            outer.pre_vm = cov.mock_vm;
+            cov.set_pending_free(outer);
+
+            cov.mock_resize_noop = true;
+            cov.on_resize = [&](size_t /*limit*/) {
+                if (cov.resizes == 1) cov.set_mock_cache_bytes_direct(1400 * MiB);
+                else if (cov.resizes == 2) cov.set_mock_cache_bytes_direct(2150 * MiB);
+            };
+            cov.grow(4097);
+            require(cov.covered() == 4097 && cov.resizes == 2,
+                    "Fix #2a: metal_cover() must complete shrink + post-cover refill");
+            const auto after = cov.test_raw_pending_free();
+            require(after.prompt_owned && after.prompt_ts_ms == 960000 &&
+                        after.freed_bytes == 500 * MiB - (150 * MiB + kRowBytes),
+                    "Fix #2a: post-cover refill must deduct (refilled - net_wired_freed) from outer prompt_owned");
+        }
+
+        // (2b) stage_alloc == 200 MiB during shrink: net_wired_freed subtracts (net_delta + stage_alloc),
+        //      and post-cover refill deducts the exact outer excess.
+        {
+            MetalCoverBudgetTestEngine cov(specs, /*max_ctx=*/4097);
+            uint8_t dummy_stage = 0;
+            struct StageReset {
+                MetalCoverBudgetTestEngine& e;
+                ~StageReset() { e.set_mock_stage_for_test(nullptr, 0); }
+            } stage_reset{cov};
+
+            cov.mock_total_ram = 24 * GiB;
+            cov.mock_now_ms = 961000;
+            cov.mock_host = 10000 * MiB;
+            cov.mock_vm = make_aimd_vm(9000 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                       strata::poly::kMetalVmPressureNormal, 0, 12000 * MiB);
+            cov.test_aimd_ensure_init();
+            const size_t start_cap = cov.test_aimd_start_cap_bytes();
+            cov.set_aimd_cap_for_test(start_cap);
+            cov.set_in_read_for_test(true);
+            cov.attach_mock_exp(2000 * MiB);
+            cov.mock_non_cache_metal = start_cap - 2000 * MiB - 100 * MiB;
+            cov.mock_vm.proc_phys_footprint_bytes = uint64_t(start_cap - 100 * MiB + 500 * MiB);
+
+            strata::poly::MetalPendingFreeSnapshot outer{};
+            outer.freed_bytes = 500 * MiB;
+            outer.prompt_owned = true;
+            outer.prompt_ts_ms = 961000;
+            outer.pre_file_backed = cov.mock_host;
+            outer.pre_vm = cov.mock_vm;
+            cov.set_pending_free(outer);
+
+            size_t refill_guard_freed = 0;
+            cov.mock_resize_noop = true;
+            cov.on_resize = [&](size_t /*limit*/) {
+                if (cov.resizes == 1) {
+                    // Shrink 800 MiB while allocating 200 MiB stage_ -> net_cache_freed = 600 MiB.
+                    cov.set_mock_cache_bytes_direct(1200 * MiB);
+                    cov.set_mock_stage_for_test(&dummy_stage, 200 * MiB - 512);
+                    cov.mock_non_cache_metal += 200 * MiB;
+                } else if (cov.resizes == 2) {
+                    refill_guard_freed = cov.test_raw_pending_free().freed_bytes;
+                    cov.set_mock_cache_bytes_direct(1950 * MiB);  // refilled_bytes = 750 MiB
+                }
+            };
+            cov.grow(4097);
+            require(cov.covered() == 4097 && cov.resizes == 2,
+                    "Fix #2b: metal_cover() with stage_alloc must shrink + refill cleanly");
+            require(refill_guard_freed == 500 * MiB + (600 * MiB - kRowBytes),
+                    "Fix #2b: kv_free_guard net_wired_freed must subtract both net_delta and stage_alloc");
+            const auto after = cov.test_raw_pending_free();
+            require(after.prompt_owned && after.prompt_ts_ms == 961000 &&
+                        after.freed_bytes == 500 * MiB - (150 * MiB + kRowBytes),
+                    "Fix #2b: post-cover refill with stage_alloc must deduct exact outer excess");
+        }
+    }
+
+    // Fix #3: ensure_stage() shrinks pass alloc_need=0 and post-try deducts alloc_need once on success,
+    //         keeping exact net accounting for P0 == 0, 0 < P0 < alloc_need, and P0 > alloc_need (plus
+    //         real call_ensure_stage() first-try success with excess > 0).
+    {
+        constexpr size_t kSlabCap = 2 * 16384 + strata::poly::kTail;
+        constexpr size_t kStageBytes = 8192;
+        constexpr size_t kAllocNeed = kStageBytes + 256 + strata::poly::kTail;  // 8704
+
+        auto run_retry_case = [&](size_t p0, size_t expected_after, const char* label) {
+            MetalEndReadTestEngine eng;
+            eng.mock_total_ram = 24 * GiB;
+            eng.mock_now_ms = 965000;
+            eng.mock_host = 10000 * MiB;
+            eng.mock_vm = make_aimd_vm(9000 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                       strata::poly::kMetalVmPressureNormal, 0, 12000 * MiB);
+            eng.test_aimd_ensure_init();
+            eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+            eng.populate_slab(0, {0, 1});
+            eng.populate_slab(0, {2, 3});
+            eng.set_in_read_for_test(true);
+
+            if (p0 > 0) {
+                strata::poly::MetalPendingFreeSnapshot seed{};
+                seed.freed_bytes = p0;
+                seed.prompt_owned = true;
+                seed.prompt_ts_ms = eng.mock_now_ms;
+                seed.pre_file_backed = eng.mock_host;
+                seed.pre_vm = eng.mock_vm;
+                eng.set_pending_free(seed);
+            }
+            // Catch shrink passes alloc_need=0; post-try deducts kAllocNeed once after dmalloc succeeds.
+            eng.test_shrink_cache_for_prompt(kSlabCap, /*alloc_need=*/0);
+            eng.test_consume_prompt_pending_free(kAllocNeed);
+            require(eng.slab_count() == 1 && eng.test_raw_pending_free().prompt_owned &&
+                        eng.test_raw_pending_free().freed_bytes == expected_after,
+                    label);
+        };
+
+        run_retry_case(/*p0=*/0, kSlabCap - kAllocNeed,
+                       "Fix #3: P0==0 OOM-retry must leave kSlabCap - alloc_need (no +alloc_need over-credit)");
+        run_retry_case(/*p0=*/3000, 3000 + kSlabCap - kAllocNeed,
+                       "Fix #3: 0<P0<alloc_need OOM-retry must leave P0 + kSlabCap - alloc_need");
+        run_retry_case(/*p0=*/15000, 15000 + kSlabCap - kAllocNeed,
+                       "Fix #3: P0>alloc_need OOM-retry must leave P0 + kSlabCap - alloc_need");
+
+        // Real ensure_stage() first-try success with excess > 0 and P0 == 0: pre-try shrinks with alloc_need=0,
+        // dmalloc allocates stage_, and post-try deducts kAllocNeed once -> kSlabCap - kAllocNeed.
+        MetalEndReadTestEngine live;
+        live.mock_total_ram = 24 * GiB;
+        live.mock_now_ms = 966000;
+        live.mock_host = 10000 * MiB;
+        live.mock_vm = make_aimd_vm(9000 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                    strata::poly::kMetalVmPressureNormal, 0, 12000 * MiB);
+        live.test_aimd_ensure_init();
+        const size_t start_cap = live.test_aimd_start_cap_bytes();
+        live.set_aimd_cap_for_test(start_cap);
+        live.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        live.populate_slab(0, {0, 1});
+        live.populate_slab(0, {2, 3});  // partial cache (4 of 6)
+        live.set_stage_sizes(kStageBytes);
+        live.set_stage_temp_released_for_test(true);
+        live.set_in_read_for_test(true);
+        live.mock_non_cache_metal = start_cap - live.cache_bytes() - 2000;  // projected = start_cap + 6704 > start_cap
+        live.mock_vm.proc_phys_footprint_bytes = uint64_t(start_cap - 2000);
+        live.call_ensure_stage();
+        require(live.stage_ptr() != nullptr && live.slab_count() == 1 &&
+                    live.test_raw_pending_free().prompt_owned &&
+                    live.test_raw_pending_free().freed_bytes == kSlabCap - kAllocNeed,
+                "Fix #3: real ensure_stage() pre-try shrink + post-try consume must leave kSlabCap - alloc_need");
+    }
+
+    // Fix #4: post-fill metal_predict_partial_cache() with n_moe_ > 0 && all_cached() && stage_ == nullptr
+    //         must NOT deduct stage_bytes_, whereas !all_cached() && stage_ == nullptr still deducts it.
+    {
+        MetalCoverBudgetTestEngine eng;
+        float dummy_scratch = 0.f;
+        uint8_t dummy_stage = 0;
+        struct PtrReset {
+            MetalCoverBudgetTestEngine& e;
+            ~PtrReset() {
+                e.set_mock_scratch_for_test(nullptr);
+                e.set_mock_stage_for_test(nullptr, 0);
+            }
+        } ptr_reset{eng};
+
+        eng.mock_total_ram = 24 * GiB;
+        eng.mock_now_ms = 970000;
+        eng.mock_host = 10000 * MiB;
+        eng.mock_vm = make_aimd_vm(2000 * MiB, 0, 10000 * MiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 0, 756 * MiB);
+        eng.test_aimd_ensure_init();
+        eng.setup_predict_moe_layer_for_test(/*n_exp=*/4, /*n_cached=*/4, 16 * MiB, 16 * MiB, 32 * MiB);
+        eng.set_mock_scratch_for_test(&dummy_scratch);
+        eng.set_mock_stage_for_test(nullptr, 330 * MiB);
+        eng.set_mock_cache_bytes_direct(256 * MiB);
+        eng.mock_non_cache_metal = 500 * MiB;
+        eng.set_aimd_cap_for_test(500 * MiB + 256 * MiB + 100 * MiB);  // +100 MiB margin; -230 MiB if stage deducted
+
+        require(!eng.test_predict_partial_cache(),
+                "Fix #4: post-fill n_moe_>0 && all_cached() && stage_==nullptr must not falsely deduct stage_bytes_");
+        eng.set_all_cached_mock(false);
+        require(eng.test_predict_partial_cache(),
+                "Fix #4: partial-cache (!all_cached()) && stage_==nullptr must still deduct stage_bytes_");
+        eng.set_mock_stage_for_test(&dummy_stage, 330 * MiB);
+        require(!eng.test_predict_partial_cache(),
+                "Fix #4: partial-cache with stage_!=nullptr must not double-deduct stage_bytes_");
+    }
+
+    std::printf("  [PASS] test_metal_aimd_24g_reentrant_and_refill_fixes\n");
+}
 #endif
 
 }  // namespace
@@ -7337,6 +7824,7 @@ int main() {
 
 #if defined(STRATA_GPU_METAL)
     test_metal_temp_stage_reclaim_and_reseed();
+    test_metal_aimd_24g_reentrant_and_refill_fixes();
 #endif
 
     // 10. TempMmapBuf: anonymous mmap backing for >= 256 KiB staging buffers on Apple (avoids XZone malloc retention)

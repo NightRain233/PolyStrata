@@ -3585,7 +3585,7 @@ protected:
                                                            const std::optional<uint64_t>& pre_avail,
                                                            const MetalVmSample& pre_vm) const noexcept {
         return metal_uma_compose_scoped_kv_free_pending(
-            metal_pending_free_, metal_uma_pending_free_, metal_uma_active_kv_reclaim_on(),
+            metal_effective_pending_free(), metal_uma_pending_free_, metal_uma_active_kv_reclaim_on(),
             metal_now_ms(), kv_freed, pre_avail, pre_vm);
     }
     size_t metal_host_headroom();
@@ -3610,6 +3610,58 @@ protected:
     size_t metal_aimd_eff_proc_fp(const MetalVmStats& vm,
                                   size_t metal_allocated_bytes,
                                   size_t host_footprint_bytes) const noexcept;
+    static constexpr size_t kMetalStageTailGuardBytes = 256;  ///< matches runtime.hpp's kTail
+    size_t metal_stage_alloc_bytes() const noexcept {
+        return stage_ ? (stage_bytes_ + 256 + kMetalStageTailGuardBytes) : 0;
+    }
+    bool metal_aimd_24g_fixes_enabled() const noexcept {
+        return metal_aimd_uma_enabled() && metal_host_total_bytes() > kMetal16GbTierMaxBytes;
+    }
+    MetalPendingFreeSnapshot metal_effective_pending_free() const noexcept {
+        if (!metal_pending_free_.has_pending()) return {};
+        if (!metal_pending_free_.prompt_owned) return metal_pending_free_;
+        return metal_pending_free_effective_calc(metal_pending_free_, in_read_, in_read_ ? metal_now_ms() : 0);
+    }
+    void metal_clear_prompt_pending_free(bool force_clear = true, uint64_t now_ms = 0) noexcept {
+        metal_prompt_pending_free_expire_calc(metal_pending_free_, now_ms, force_clear);
+    }
+    void metal_expire_prompt_pending_free() {
+        if (metal_pending_free_.prompt_owned) {
+            metal_clear_prompt_pending_free(/*force_clear=*/!in_read_, !in_read_ ? 0 : metal_now_ms());
+        }
+    }
+    void metal_capture_prompt_pending_base(std::optional<uint64_t>& pre_fb, MetalVmStats& pre_vm) {
+        if (!in_read_ || !metal_aimd_24g_fixes_enabled() ||
+            (metal_pending_free_.has_pending() && !metal_pending_free_.prompt_owned)) {
+            return;
+        }
+        pre_fb = metal_host_available();
+        if (!pre_vm.valid) pre_vm = metal_vm_stats();
+    }
+    void metal_record_prompt_pending_free(size_t freed_bytes,
+                                          size_t need_bytes,
+                                          const std::optional<uint64_t>& pre_fb,
+                                          const MetalVmStats& pre_vm) {
+        if (!in_read_ || !metal_aimd_24g_fixes_enabled()) return;
+        metal_prompt_pending_free_apply_calc(
+            metal_pending_free_, freed_bytes, need_bytes, pre_fb, pre_vm, metal_now_ms());
+    }
+    void metal_consume_prompt_pending_free(size_t need_bytes) {
+        if (metal_pending_free_.prompt_owned) {
+            metal_record_prompt_pending_free(/*freed_bytes=*/0, need_bytes, std::nullopt, MetalVmStats{});
+        }
+    }
+    void metal_shrink_cache_for_prompt(size_t target_bytes, size_t alloc_need, MetalVmStats pre_vm = {}) {
+        std::optional<uint64_t> pre_fb;
+        metal_capture_prompt_pending_base(pre_fb, pre_vm);
+        const size_t before_cache = metal_cache_bytes_;
+        const size_t before_stage = metal_stage_alloc_bytes();
+        metal_shrink_cache(target_bytes);
+        const size_t stage_alloc = metal_sat_sub_sz(metal_stage_alloc_bytes(), before_stage);
+        metal_record_prompt_pending_free(
+            metal_sat_sub_sz(before_cache, metal_cache_bytes_),
+            metal_sat_add_sz(alloc_need, stage_alloc), pre_fb, pre_vm);
+    }
     void metal_invalidate_graphs();
     void metal_sync_memory();
     void metal_release_dev_ptr(void* p, bool nothrow = false);

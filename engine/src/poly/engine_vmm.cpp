@@ -969,7 +969,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
 #endif
     if (more == 0) {
 #if defined(STRATA_GPU_METAL)
-        if (persist_pending != nullptr) *persist_pending = metal_pending_free_;
+        if (persist_pending != nullptr) *persist_pending = metal_effective_pending_free();
 #endif
         return true;
     }
@@ -995,7 +995,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         MetalVmStats kv_pre_vm{};
         size_t kv_freed_total = 0;
         const auto finish = [&](bool ok) -> bool {
-            if (persist_pending != nullptr) *persist_pending = metal_pending_free_;
+            if (persist_pending != nullptr) *persist_pending = metal_effective_pending_free();
             if (kv_freed_total > 0) {
                 metal_uma_account_kv_alloc(kv_freed_total, /*alloc_bytes=*/0, kv_pre_avail, kv_pre_vm);
             }
@@ -1041,7 +1041,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         if (exp_ && !freeze_experts_ && metal_cache_bytes_ > 0) {
             const std::optional<uint64_t> pre_file_backed = metal_host_available();
             const MetalVmStats pre_vm = metal_vm_stats();
-            const MetalPendingFreeSnapshot base_pending = metal_pending_free_;
+            const MetalPendingFreeSnapshot base_pending = metal_effective_pending_free();
             const size_t before_cache = metal_cache_bytes_;
             const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresisBytes ? kMetalShrinkHysteresisBytes : 0;
             const size_t budget_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/true);
@@ -1089,7 +1089,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
 #endif
                 if (host_cache_freed > 0) {
                     record_pending(metal_compose_pending_free_snapshot(
-                        metal_pending_free_, /*wired_freed_bytes=*/0, host_cache_freed, pre_file_backed, pre_vm));
+                        metal_effective_pending_free(), /*wired_freed_bytes=*/0, host_cache_freed, pre_file_backed, pre_vm));
                 }
                 hb = query_headroom();
             }
