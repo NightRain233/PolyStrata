@@ -19,6 +19,8 @@
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dense_a10_1pass.hpp"
 #include "../../metal/src/poly/gdn_decode_a10.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "qwen4_kernels.hpp"
 #endif
 #if defined(STRATA_USE_HIP)
 #include "hip_value_split_policy.hpp"
@@ -910,8 +912,31 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
 void Qwen35::gdn(Block& B, int n) {
     {
         SameX same(*this);
-        lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
-        lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+#if defined(STRATA_GPU_METAL)
+        if (metal_detail::metal_apple10_64g_fast_enabled() && n >= 1 && n <= 3 && xq_ != nullptr &&
+            B.wqkv.type != B.wz.type && B.wz.p && B.alpha.p && B.beta.p &&
+            B.wz.type == B.alpha.type && B.wz.type == B.beta.type &&
+            B.wz.type != kTypeF32 && B.wz.type != kTypeBF16 &&
+            B.wz.n_in == n_embd_ && B.wz.n_in == B.alpha.n_in && B.wz.n_in == B.beta.n_in &&
+            B.wz.scale == 1.0f && B.alpha.scale == 1.0f && B.beta.scale == 1.0f) {
+            lin(B.wqkv, xn_, proj_, n, xq_);
+            kernels::NativeMmvqMany many{};
+            many.w[0] = B.wz.p;    many.x_q8_1[0] = xq_; many.y[0] = z_;     many.n_out[0] = B.wz.n_out;
+            many.w[1] = B.alpha.p; many.x_q8_1[1] = xq_; many.y[1] = alpha_; many.n_out[1] = B.alpha.n_out;
+            many.w[2] = B.beta.p;  many.x_q8_1[2] = xq_; many.y[2] = beta_;  many.n_out[2] = B.beta.n_out;
+            many.count = 3;
+            if (kernels::native_mmvq_many_rows_fits((int) B.wz.type, many, B.wz.n_in, n)) {
+                kernels::native_mmvq_many_rows((int) B.wz.type, many, B.wz.n_in, n, st_);
+            } else {
+                lin(B.wz, xn_, z_, n, xq_);
+                lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+            }
+        } else
+#endif
+        {
+            lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+            lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+        }
     }
 #if defined(STRATA_GPU_METAL)
     {
@@ -2345,12 +2370,21 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
             lin(L.sh_down, h_, fo_, n);
         }
     }
+    if (metal_detail::metal_apple10_64g_fast_enabled() && blocks_[(size_t) il].sh_gate_inp.p != nullptr &&
+        blocks_[(size_t) il].sh_gate_inp.type == kTypeF32 &&
+        blocks_[(size_t) il].sh_gate_inp.scale == 1.0f &&
+        (n_embd_ & 3) == 0 && !opt_.dump) {
+        q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
+    } else {
+        lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+        mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+    }
 #else
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
-#endif
     lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+#endif
 }
 
 // The draft block is one more attention layer.
