@@ -131,16 +131,43 @@ class Qwen4CatalogAndPins(unittest.TestCase):
         self.assertEqual(fam["arch"], "qwen4exp")
         self.assertEqual(fam["tag"], "qwen4-")
 
-        for m in ("UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"):
+        expected_menu = ("UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL")
+        self.assertEqual(tuple(fam["models"]), expected_menu)
+        for m in expected_menu:
             self.assertIn(m, fam["models"])
+            sizes = []
             for i in (1, 2):
                 fname = fam["file"].format(q=m, i=i)
                 self.assertIn(fname, fam["sha256"])
                 sz, sha = fam["sha256"][fname]
+                sizes.append(sz)
                 self.assertGreater(sz, 10_000_000_000)
                 self.assertRegex(sha, HEX64)
                 url = fam["hf"].format(q=m) + fname
                 self.assertEqual(setup.file_pin(url), (sz, sha))
+            self.assertAlmostEqual(fam["models"][m]["download_gb"], sum(sizes) / 1e9, places=1)
+
+        # Unsloth Dynamic v3.5 (e1bd2361e1) updated 5 shard-1 files (3 size+SHA, 2 same-size SHA)
+        self.assertEqual(
+            fam["sha256"]["Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf"],
+            (12999819360, "b8c795d710b3c5c52a2546948237c2816d2b968ac1555ff6e357e85b265fbbad"),
+        )
+        self.assertEqual(
+            fam["sha256"]["Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"],
+            (16161538144, "ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70"),
+        )
+        self.assertEqual(
+            fam["sha256"]["Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"],
+            (19360743520, "00a6fed8ad4548162940ba7e112ab9150f416fd452da5b78394bfc043aa9b5be"),
+        )
+        self.assertEqual(
+            fam["sha256"]["Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"],
+            (25096552544, "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"),
+        )
+        self.assertEqual(
+            fam["sha256"]["Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"],
+            (41651081312, "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de"),
+        )
 
         # Shared 11.52 GB IQ4_NL PLE shard across UD-IQ2_XS..UD-Q4_K_XL
         iq4_ple = {fam["sha256"][fam["file"].format(q=m, i=2)]
@@ -204,7 +231,7 @@ class Qwen4CatalogAndPins(unittest.TestCase):
 
         self.assertEqual(
             setup.HF_REVISIONS["unsloth/Qwen4-35B-A3B-GGUF"],
-            "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+            "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
         )
         self.assertEqual(
             setup.HF_REVISIONS[setup.QWEN4_GSQ_REPO],
@@ -240,6 +267,7 @@ class Qwen4CatalogAndPins(unittest.TestCase):
         self.assertIn(setup.HF_REVISIONS[setup.QWEN4_GSQ_REPO], qwen4_doc)
         self.assertNotIn("742bc191ff171a5678cc369d5d82436612426e23", qwen4_doc)
         self.assertNotIn("85a51187d937d87d799be9a10fa30732ee31432c", qwen4_doc)
+        self.assertNotIn("3260a77d6f04ad2a5b227b1915b6a1d148140fad", qwen4_doc)
         self.assertNotIn("59927ab1c064e8e822557d052bc92023ec7e26c3", qwen4_doc)
 
     @unittest.skipUnless(
@@ -804,6 +832,116 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             for s in shards:
                 self.assertTrue(setup.done(s))
                 self.assertIn("whole", s.with_name(s.name + ".done").read_text(encoding="utf-8"))
+
+    def test_existing_3260a77d6f_shard1_on_disk_upgrade_behavior(self):
+        """Existing-user compatibility when older 3260a77d6f (2026-12-09) Shard 1 files remain on disk
+        after upgrading pins to Unsloth Dynamic v3.5 (e1bd2361e1)."""
+        fam = setup.QWEN4_FAMILIES["qwen4"]
+        iq4_ple_sha = setup.QWEN4_FILES["Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"][1]
+
+        # 1) Managed models/ dir, size-changed quant (UD-Q4_K_XL: 24,719,106,144 -> 25,096,552,544):
+        #    verify_sha256 fails cleanly without deleting the existing shard, telling the user to delete & rerun.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            folder = t / "models" / "qwen4-UD-Q4_K_XL"
+            folder.mkdir(parents=True)
+            s1 = folder / fam["file"].format(q="UD-Q4_K_XL", i=1)
+            s2 = folder / fam["file"].format(q="UD-Q4_K_XL", i=2)
+            s1.write_bytes(b"old-3260a77d6f-ud-q4-k-xl-shard1")
+            s2.write_bytes(b"unchanged-ple-shard2")
+            setup.mark(s1, "sha256 df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")
+            setup.mark(s2, f"sha256 {iq4_ple_sha}")
+            a = self._base_args(t, family="qwen4", model="UD-Q4_K_XL", vision="no")
+            lines: list[str] = []
+            with mock.patch.object(setup, "say", lambda msg="": lines.append(str(msg))), \
+                    self.assertRaises(SystemExit) as cm:
+                self._run_install(t, a, verify=setup.verify_sha256)
+            self.assertEqual(cm.exception.code, 1)
+            out = "\n".join(lines)
+            self.assertIn("not 25,096,552,544", out)
+            self.assertIn("delete it and run setup again", out)
+            self.assertTrue(s1.is_file(), "managed size-mismatch shard must not be deleted automatically")
+            self.assertTrue(s2.is_file())
+
+        # 2) Managed models/ dir, same-size / SHA-changed quant (UD-Q2_K_XL: 16,161,538,144 unchanged, SHA updated):
+        #    verify_sha256 hashes the file, preserves it non-destructively via keep_bad (.bad), clears .done, and fails;
+        #    a subsequent setup run downloads only shard 1 while reusing the unchanged shard 2.
+        q2_s1_name = fam["file"].format(q="UD-Q2_K_XL", i=1)
+        q2_new_size, q2_new_sha = setup.QWEN4_FILES[q2_s1_name]
+        self.assertEqual(q2_new_size, 16161538144)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            folder = t / "models" / "qwen4-UD-Q2_K_XL"
+            folder.mkdir(parents=True)
+            s1 = folder / q2_s1_name
+            s2 = folder / fam["file"].format(q="UD-Q2_K_XL", i=2)
+            old_bytes = b"old-3260a77d6f-ud-q2-k-xl-shard1"
+            old_sha = hashlib.sha256(old_bytes).hexdigest()
+            s1.write_bytes(old_bytes)
+            s2.write_bytes(b"unchanged-ple-shard2")
+            setup.mark(s1, f"sha256 {old_sha}")
+            setup.mark(s2, f"sha256 {iq4_ple_sha}")
+            a = self._base_args(t, family="qwen4", model="UD-Q2_K_XL", vision="no")
+            lines = []
+            with mock.patch.dict(setup.QWEN4_FILES, {q2_s1_name: (len(old_bytes), q2_new_sha)}), \
+                    mock.patch.object(setup, "say", lambda msg="": lines.append(str(msg))), \
+                    self.assertRaises(SystemExit) as cm:
+                self._run_install(t, a, verify=setup.verify_sha256)
+            self.assertEqual(cm.exception.code, 1)
+            out = "\n".join(lines)
+            self.assertIn("does not match the pinned SHA-256", out)
+            self.assertIn(q2_new_sha, out)
+            self.assertFalse(s1.exists())
+            self.assertFalse(setup.done(s1))
+            bad = s1.with_name(s1.name + ".bad")
+            self.assertTrue(bad.is_file(), "old same-size shard must be preserved as .bad")
+            self.assertEqual(bad.read_bytes(), old_bytes)
+            # Re-running setup fetches only shard 1; unchanged shard 2 is kept without re-download
+            rc2, out2, _, _, dl2 = self._run_install(t, a)
+            self.assertEqual(rc2, 0, out2)
+            self.assertEqual([dst.name for _, dst in dl2], [q2_s1_name])
+
+        # 3) --gguf-dir (own=True) with complete older 3260a77d6f GGUFs (both size-changed and same-size):
+        #    verify_sha256 warns and keeps using the user's complete files as-is with zero downloads.
+        for model, match_size in (("UD-Q4_K_XL", False), ("UD-Q2_K_XL", True)):
+            with self.subTest(gguf_dir_model=model), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                folder = t / f"own-{model}"
+                folder.mkdir()
+                s1 = folder / fam["file"].format(q=model, i=1)
+                s2 = folder / fam["file"].format(q=model, i=2)
+                _write_synthetic_gguf(s1, embd=2048, blocks=41, nextn=1, experts=256, pre="qwen4")
+                _write_synthetic_gguf(s2, embd=2048, blocks=41, nextn=1, experts=256, pre="qwen4")
+                setup.mark(s2, f"sha256 {iq4_ple_sha}")
+                a = self._base_args(t, family="qwen4", model=model, gguf_dir=str(folder), vision="no")
+                patch_ctx = (
+                    mock.patch.dict(setup.QWEN4_FILES, {s1.name: (s1.stat().st_size, setup.QWEN4_FILES[s1.name][1])})
+                    if match_size else contextlib.nullcontext()
+                )
+                with patch_ctx:
+                    rc, out, _, _, dl = self._run_install(t, a, verify=setup.verify_sha256)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(dl, [])
+                self.assertIn("complete GGUF file, so PolyStrata uses it as it is", out)
+                self.assertTrue(s1.is_file())
+                self.assertFalse(s1.with_name(s1.name + ".bad").exists())
+
+        # 4) Managed models/ dir, unchanged quants (UD-IQ4_XS, UD-Q6_K_XL):
+        #    existing 3260a77d6f .done marks match v3.5 pins immediately with zero re-hashing or re-download.
+        for model in ("UD-IQ4_XS", "UD-Q6_K_XL"):
+            with self.subTest(unchanged_model=model), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                folder = t / "models" / f"qwen4-{model}"
+                folder.mkdir(parents=True)
+                for i in (1, 2):
+                    s = folder / fam["file"].format(q=model, i=i)
+                    s.write_bytes(b"unchanged-shard")
+                    setup.mark(s, f"sha256 {setup.QWEN4_FILES[s.name][1]}")
+                a = self._base_args(t, family="qwen4", model=model, vision="no")
+                with mock.patch.object(setup, "_hash_file", side_effect=AssertionError("must not re-hash")):
+                    rc, out, _, _, dl = self._run_install(t, a, verify=setup.verify_sha256)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(dl, [])
 
     def _swift_install(self, t: Path, model: str = "IQ3_XXS", **overrides):
         """The install_qwen4 answers for UkisAI's Swift GSQ-RCO family (`_run_install` passes the family name itself)."""

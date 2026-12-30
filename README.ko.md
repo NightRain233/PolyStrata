@@ -56,7 +56,7 @@ PolyStrata는 보통 서버가 필요한 대형 AI 모델을 일반 PC에서 실
 - **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)**: Tencent의 220B-A12B 모델로 [Strata](https://github.com/Niko1221/Strata) 프로젝트의 자체 엔진(`strata-hy4`)에서 동작합니다.
   파일 크기는 130~181 GB이며 8 GB 카드와 64 GB RAM부터 실행할 수 있습니다. 이미지도 읽을 수 있습니다.
 - **[Qwen4-35B-A3B](docs/models/qwen4.md)**: Qwen의 35B-A3B 모델(40개 레이어 + PLE n-gram 테이블)로 `strata-poly`(`--family qwen4`, Windows/Linux CUDA 및 HIP, macOS Apple Silicon Metal)에서 동작합니다.
-  Unsloth의 Dynamic GGUF 기준 파일 크기는 24.5~62.3 GB(RAM 16~48 GB)이며, 간결한 추론(compact thinking), 도구 호출, 비전, 내장 MTP, DFlash2를 지원합니다(RTX PRO 6000 Blackwell `UD-Q4_K_XL`에서 최대 305 tokens/s, RTX 4090 D `UD-IQ2_XS`에서 314 tokens/s, RTX 5060 Laptop 8 GB에서 72 tokens/s, Apple M5 Ultra Metal에서 158 tokens/s 측정; AMD HIP은 소스 이식 완료, 하드웨어 실행 확인 대기 중).
+  Unsloth의 Dynamic GGUF 기준 파일 크기는 24.5~63.4 GB(RAM 16~48 GB)이며, 간결한 추론(compact thinking), 도구 호출, 비전, 내장 MTP, DFlash2를 지원합니다(RTX PRO 6000 Blackwell `UD-Q4_K_XL`에서 최대 305 tokens/s, RTX 4090 D `UD-IQ2_XS`에서 314 tokens/s, RTX 5060 Laptop 8 GB에서 72 tokens/s, Apple M5 Ultra Metal에서 158 tokens/s 측정; AMD HIP은 소스 이식 완료, 하드웨어 실행 확인 대기 중).
   같은 모델의 ISTA-DASLab 2~3비트 GSQ-RCO 빌드는 `--family qwen4-gsq`(IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S)입니다(크기는 고정된 헤더에서 읽은 값이며 프로젝트 하드웨어에서는 아직 측정하지 않았습니다).
   같은 모델의 UkisAI Swift 파인튜닝 버전(동일한 2~3비트 빌드)은 `--family qwen4-gsq-swift`(IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S)입니다(크기는 고정된 헤더에서 읽은 값이며 프로젝트 하드웨어에서는 아직 측정하지 않았습니다).
 

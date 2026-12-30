@@ -151,7 +151,7 @@ HF_REVISIONS = {
     "ornith-ai/Ornith-1.5-122B": "dfa07bab90e90746ffbfc0b0cba3126eb9265de2",                              # 2026-10-20
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": "1ada08422e404aca51ab9df665f089f34c419c6b",           # 2026-10-13
     "bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF": "0025df0d03fb385344394f4e5afd73ce47da0680",
-    "unsloth/Qwen4-35B-A3B-GGUF": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",                         # 2026-12-09 (2026-12-07 MTP update)
+    "unsloth/Qwen4-35B-A3B-GGUF": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",                         # 2026-12-29 (Unsloth Dynamic v3.5 update)
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
@@ -1526,15 +1526,15 @@ QWEN4_DFLASH2_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
 QWEN4_DBLAZE_REPO = "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B"
 QWEN4_FILES = {
     "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf":
-        (12954108000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"),
+        (12999819360, "b8c795d710b3c5c52a2546948237c2816d2b968ac1555ff6e357e85b265fbbad"),
     "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf":
-        (16161538144, "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"),
+        (16161538144, "ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70"),
     "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf":
-        (19360743520, "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"),
+        (19360743520, "00a6fed8ad4548162940ba7e112ab9150f416fd452da5b78394bfc043aa9b5be"),
     "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf":
@@ -1542,7 +1542,7 @@ QWEN4_FILES = {
     "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf":
-        (24719106144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
+        (25096552544, "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"),
     "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf":
@@ -1550,7 +1550,7 @@ QWEN4_FILES = {
     "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf":
-        (40530169952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"),
+        (41651081312, "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de"),
     "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "mtp-Qwen4-35B-A3B-Q8_0.gguf":
@@ -1653,7 +1653,7 @@ QWEN4_FAMILIES = {
         "custom_sizes": True,
         "models": {
             "UD-IQ2_XS": {"about": "~2-bit i-quant (Unsloth Dynamic), smallest; fits 16 GB RAM PCs",
-                          "download_gb": 24.5, "arena_gb": 10.18, "dense_gb": 2.27, "ple_gb": 11.52,
+                          "download_gb": 24.5, "arena_gb": 10.18, "dense_gb": 2.32, "ple_gb": 11.52,
                           "vram_beside_gb": 4.0, "ram_gb": 16},
             "UD-Q2_K_XL": {"about": "2-3-bit i-quant (Unsloth Dynamic), good balance for 20-24 GB RAM",
                            "download_gb": 27.7, "arena_gb": 13.27, "dense_gb": 2.39, "ple_gb": 11.52,
@@ -1665,13 +1665,13 @@ QWEN4_FAMILIES = {
                           "download_gb": 32.0, "arena_gb": 17.45, "dense_gb": 2.46, "ple_gb": 11.52,
                           "vram_beside_gb": 4.5, "ram_gb": 24},
             "UD-Q4_K_XL": {"about": "4-6-bit K-quant (Unsloth Dynamic), recommended for 32+ GB RAM",
-                           "download_gb": 36.2, "arena_gb": 21.39, "dense_gb": 2.72, "ple_gb": 11.52,
+                           "download_gb": 36.6, "arena_gb": 21.39, "dense_gb": 3.10, "ple_gb": 11.52,
                            "vram_beside_gb": 4.8, "ram_gb": 32},
             "UD-Q6_K_XL": {"about": "6-bit K-quant experts with Q8_0 PLE table, near-lossless",
                            "download_gb": 52.2, "arena_gb": 26.42, "dense_gb": 3.10, "ple_gb": 21.76,
                            "vram_beside_gb": 5.2, "ram_gb": 40},
             "UD-Q8_K_XL": {"about": "8-bit reference quality (Q8_0 experts + Q8_0 PLE table)",
-                           "download_gb": 62.3, "arena_gb": 34.23, "dense_gb": 4.58, "ple_gb": 21.76,
+                           "download_gb": 63.4, "arena_gb": 34.23, "dense_gb": 5.70, "ple_gb": 21.76,
                            "vram_beside_gb": 6.5, "ram_gb": 48},
         },
     },

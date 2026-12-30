@@ -84,7 +84,7 @@ Useful options:
 ## Quantization choices
 
 All downloads come from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) pinned to commit
-`3260a77d6f04ad2a5b227b1915b6a1d148140fad` and checked by SHA-256. Each tier is a 2-shard GGUF: shard 1 holds the trunk
+`e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda` (Unsloth Dynamic v3.5) and checked by SHA-256. Each tier is a 2-shard GGUF: shard 1 holds the trunk
 and embedded MTP weights, and shard 2 holds the PLE n-gram table (shared by hardlink across tiers that use the same PLE
 table). `strata-poly` opens shard 1 via `--model` and maps shard 2 automatically.
 
@@ -107,13 +107,13 @@ at 1,012.8 tokens/s against 977.8 with 16 on that SSD.
 
 | Size | Download (GB) | Routed experts (GB) | Dense weights (GB) | PLE table (GB) | Estimated RAM floor (GB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **UD-IQ2_XS** | 24.5 | 10.18 | 2.27 | 11.52 (IQ4_NL) | 16 |
+| **UD-IQ2_XS** | 24.5 | 10.18 | 2.32 | 11.52 (IQ4_NL) | 16 |
 | **UD-Q2_K_XL** | 27.7 | 13.27 | 2.39 | 11.52 (IQ4_NL) | 20 |
 | **UD-Q3_K_XL** | 30.9 | 16.14 | 2.72 | 11.52 (IQ4_NL) | 24 |
 | **UD-IQ4_XS** | 32.0 | 17.45 | 2.46 | 11.52 (IQ4_NL) | 24 |
-| **UD-Q4_K_XL** (recommended for 32+ GB RAM) | 36.2 | 21.39 | 2.72 | 11.52 (IQ4_NL) | 32 |
+| **UD-Q4_K_XL** (recommended for 32+ GB RAM) | 36.6 | 21.39 | 3.10 | 11.52 (IQ4_NL) | 32 |
 | **UD-Q6_K_XL** | 52.2 | 26.42 | 3.10 | 21.76 (Q8_0) | 40 |
-| **UD-Q8_K_XL** | 62.3 | 34.23 | 4.58 | 21.76 (Q8_0) | 48 |
+| **UD-Q8_K_XL** | 63.4 | 34.23 | 5.70 | 21.76 (Q8_0) | 48 |
 
 Sizes above are read directly from the pinned GGUF file headers. The estimated RAM floor is a sizing guide, not a
 measured peak RAM number.
