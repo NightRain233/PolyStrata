@@ -428,6 +428,10 @@ struct CudaTierDefaults {
     // Graduated sm121-gb10-128g-uma Qwen4 narrow-M BK=64 TMA hook (flags_hi bit 54 / logical bit 118)
     bool q8_tma_bk64_narrow = false;        // STRATA_POLY_Q8_TMA_BK64_NARROW (flags_hi bit 54)
 
+    // Graduated sm120-8g-wddm-32g cache-less DirectIO 10 GiB bulk_pin_mirror + on-demand OS Standby policy
+    // for oversize (>10 GiB) checkpoints (flags_hi bit 62)
+    bool win_tiered_cold_cache = false;     // Win11 8G/32G >10 GiB DirectIO 10 GiB bulk_pin + skip cold mapper (flags_hi bit 62)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -687,6 +691,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.bulk_pin_hot_rank = true;
             d.direct_bulk_swap = true;
             d.win_persistent_mirror = true;
+            d.win_tiered_cold_cache = true;
             d.cuda_gr_planes_mma = true;
             d.wide_fast_n32 = true;
             d.cuda_draft_graph = true;
@@ -1829,6 +1834,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_bmtp_gdn_ro != base.cuda_bmtp_gdn_ro) ++n;
     if (d.win_persistent_mirror != base.win_persistent_mirror) ++n;
     if (d.q8_tma_bk64_narrow != base.q8_tma_bk64_narrow) ++n;
+    if (d.win_tiered_cold_cache != base.win_tiered_cold_cache) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1985,6 +1991,7 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_bmtp_gdn_ro) f |= (uint64_t(1) << 52);
     if (d.win_persistent_mirror) f |= (uint64_t(1) << 53);
     if (d.q8_tma_bk64_narrow) f |= (uint64_t(1) << 54);
+    if (d.win_tiered_cold_cache) f |= (uint64_t(1) << 62);
     return f;
 }
 
@@ -2110,6 +2117,7 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_bmtp_gdn_ro = (f & (uint64_t(1) << 52)) != 0;
     d.win_persistent_mirror = (f & (uint64_t(1) << 53)) != 0;
     d.q8_tma_bk64_narrow = (f & (uint64_t(1) << 54)) != 0;
+    d.win_tiered_cold_cache = (f & (uint64_t(1) << 62)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

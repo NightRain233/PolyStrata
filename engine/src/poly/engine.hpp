@@ -3053,6 +3053,14 @@ protected:
         (void) last;
 #endif
     }
+    bool skip_bulk_pin_cold_mapper() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return should_skip_bulk_pin_cold_mapper(bulk_pin_direct_active_, opt_.lock_experts != 0);
+#else
+        return false;
+#endif
+    }
+    void clear_bulk_pin_mirror() noexcept;
     uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, or null
     void lock_queue(int il, int e);           ///< Options::lock_experts: for lock_loop() to copy into the mirror
     void lock_loop();
@@ -3667,6 +3675,7 @@ protected:
     std::vector<BulkPinDmaRun> bulk_pin_gu_runs_;   ///< reusable coalesced [gu] DMA runs for stage()
     std::vector<BulkPinDmaRun> bulk_pin_d_runs_;    ///< reusable coalesced [d] DMA runs for stage()
 #endif
+    bool bulk_pin_direct_active_ = false;           ///< bulk_pin_ filled via cache-less DirectIO (skip cold mapper)
     // Options::lock_experts: lock_loop()'s thread, the experts asked of it (layer * n_expert + expert) and the copies
     // it has made, with their slots, under lock_m_; lock_done_n_ is lock_done_'s size, for lock_settle() to look at
     // without the lock.  lock_blocks_ are the thread's pinned pieces, freed once it is joined.  lock_idle_: no request

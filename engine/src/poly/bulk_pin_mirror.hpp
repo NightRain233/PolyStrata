@@ -488,11 +488,22 @@ inline void coalesce_bulk_pin_runs(const int32_t* experts, int m, size_t stride,
     }
 }
 
+inline bool is_win_tiered_oversize_bulk_pin(bool win_tiered_cold_cache, bool ple_direct,
+                                            uint64_t outside_bytes, uint64_t total_ram_bytes) noexcept {
+    return win_tiered_cold_cache && !ple_direct && outside_bytes > (uint64_t(10) << 30) &&
+           total_ram_bytes >= (uint64_t(28) << 30);
+}
+
+inline bool should_skip_bulk_pin_cold_mapper(bool bulk_pin_direct_active, bool lock_experts) noexcept {
+    return bulk_pin_direct_active && !lock_experts;
+}
+
 inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
                                             bool ple_direct, bool is_windows,
                                             uint64_t override_mib = 0,
                                             uint64_t host_min_free_bytes = 0,
-                                            uint64_t outside_bytes = 0) noexcept {
+                                            uint64_t outside_bytes = 0,
+                                            bool win_tiered_cold_cache = false) noexcept {
     constexpr uint64_t kMaxSizeT = (uint64_t) std::numeric_limits<size_t>::max();
     if (override_mib > 0) {
         const uint64_t max_mib = kMaxSizeT >> 20;
@@ -500,9 +511,16 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
     }
     if (is_windows) {
         if (total_ram_bytes == 0) return 0;
-        constexpr uint64_t kWinHardCap = uint64_t(8704) << 20;   // 8.5 GiB: keep >= 1.5 GiB headroom below 10 GiB WDDM cliff
-        const uint64_t pct27 = (total_ram_bytes / 100) * 27 + ((total_ram_bytes % 100) * 27) / 100;
-        uint64_t cap = std::min<uint64_t>(kWinHardCap, pct27);
+        const bool tiered_oversize =
+            is_win_tiered_oversize_bulk_pin(win_tiered_cold_cache, ple_direct, outside_bytes, total_ram_bytes);
+        const uint64_t win_hard_cap =
+            tiered_oversize
+                ? (uint64_t(10240) << 20)   // 10.0 GiB: oversize (>10 GiB) cache-less DirectIO bulk_pin cap on 32 GiB Win11
+                : (uint64_t(8704) << 20);   // 8.5 GiB: keep >= 1.5 GiB headroom below 10 GiB WDDM cliff
+        const uint64_t pct_num = tiered_oversize ? 34u : 27u;
+        const uint64_t pct_cap =
+            (total_ram_bytes / 100) * pct_num + ((total_ram_bytes % 100) * pct_num) / 100;
+        uint64_t cap = std::min<uint64_t>(win_hard_cap, pct_cap);
         const uint64_t base_reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
         constexpr uint64_t kWinConvVisionReserve = uint64_t(3584) << 20;   // 3.5 GiB: conv/prefix + Vision/transient
         const uint64_t floor_reserve =
@@ -571,14 +589,24 @@ inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
 
 inline size_t bulk_pin_mirror_cap_bytes(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
                                         bool ple_direct, uint64_t host_min_free_bytes = 0,
-                                        uint64_t outside_bytes = 0) noexcept {
+                                        uint64_t outside_bytes = 0,
+                                        bool allow_tiered_cold = true) noexcept {
 #ifdef _WIN32
     constexpr bool kIsWin = true;
 #else
     constexpr bool kIsWin = false;
 #endif
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool win_tiered_cold_cache =
+        allow_tiered_cold && cuda_detail::cuda_autotune_enabled() &&
+        cuda_detail::active_cuda_tier_defaults().win_tiered_cold_cache;
+#else
+    (void) allow_tiered_cold;
+    const bool win_tiered_cold_cache = false;
+#endif
     return bulk_pin_mirror_cap_bytes_for(total_ram_bytes, avail_ram_bytes, ple_direct, kIsWin,
-                                         bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes);
+                                         bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes,
+                                         win_tiered_cold_cache);
 }
 #endif
 

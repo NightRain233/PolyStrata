@@ -1944,10 +1944,7 @@ Engine::~Engine() {
     drain_retiring_mirrors();
     free_pieces(mirror_blocks_);
     free_pieces(lock_blocks_);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    free_bulk_pin_slabs(bulk_pin_.slabs);
-    bulk_pin_.clear_metadata();
-#endif
+    clear_bulk_pin_mirror();
     for (const auto& r : pinned_host_ranges_)
         strata::platform::unlock_resident(r.first, r.second);
     pinned_host_ranges_.clear();
@@ -15996,7 +15993,7 @@ void Engine::load(const Options& o) {
         }
     }
 #endif
-    for (size_t il = 0; il < layers_.size(); ++il) {
+    for (size_t il = 0; !skip_bulk_pin_cold_mapper() && il < layers_.size(); ++il) {
         const Layer& L = layers_[il];
         if (!L.moe_cache || L.exp_owned_mem) continue;
         const uint8_t* k = keep.data() + il * (size_t) n_expert_;

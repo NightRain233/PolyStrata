@@ -69,7 +69,25 @@ std::string memlock_note() {
 }
 #endif
 
+[[maybe_unused]] bool win_tiered_cold_cache_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::cuda_autotune_enabled() &&
+           cuda_detail::active_cuda_tier_defaults().win_tiered_cold_cache;
+#else
+    return false;
+#endif
+}
+
 }  // namespace
+
+void Engine::clear_bulk_pin_mirror() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    free_bulk_pin_slabs(bulk_pin_.slabs);
+    bulk_pin_.clear_metadata();
+#endif
+    bulk_pin_direct_active_ = false;
+}
 
 #if defined(STRATA_GPU_METAL)
 void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool,
@@ -865,6 +883,7 @@ bool Engine::attach_cold_lut(int il, int e, CpuExpert& ce) {
 void Engine::build_mirror() {
     mirror_persistent_keep_ = false;
     mirror_mapped_ = false;
+    bulk_pin_direct_active_ = false;
     mirror_base_spares_.clear();
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     return;
@@ -906,6 +925,7 @@ void Engine::build_mirror() {
 #endif
 #if !defined(STRATA_GPU_SYCL)
     const auto build_bulk_pin_mirror = [&]() {
+        bulk_pin_direct_active_ = false;
         int unified = 0;
         cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
         const bool bounded_pool_ram =
@@ -1020,8 +1040,8 @@ void Engine::build_mirror() {
 #else
         total_ram = strata::platform::total_physical_memory();
 #endif
-        const size_t cap_bytes =
-            bulk_pin_mirror_cap_bytes(total_ram, avail_ram, opt_.ple_direct != 0, host_min_free_bytes_, outside_bytes_);
+        const size_t cap_bytes = bulk_pin_mirror_cap_bytes(
+            total_ram, avail_ram, opt_.ple_direct != 0, host_min_free_bytes_, outside_bytes_, win_direct_enabled());
         const size_t slab_align = std::max<size_t>(4096, page_bytes());
         const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 8, slab_align);
         if (plan.total_bytes == 0 || plan.slabs.empty()) {
@@ -1066,31 +1086,149 @@ void Engine::build_mirror() {
                          (double) plan.total_bytes / (double) (size_t(1) << 30), plan.slabs.size());
             return;
         }
-        struct FillTask {
-            size_t lp_idx;
-            size_t pos;
-        };
-        std::vector<FillTask> tasks;
-        tasks.reserve(plan.n_cold_included + plan.n_lent_included);
-        for (size_t lp_idx = 0; lp_idx < plan.layers.size(); ++lp_idx) {
-            const size_t cnt = plan.layers[lp_idx].experts.size();
-            for (size_t pos = 0; pos < cnt; ++pos) tasks.push_back({lp_idx, pos});
+        bool filled_by_direct_branch = false;
+        bool used_direct_bulk = false;
+        bool direct_bulk_clean = false;
+        DirectReadStats bulk_dir_stats{};
+#ifdef _WIN32
+        if (is_win_tiered_oversize_bulk_pin(win_tiered_cold_cache_enabled(), opt_.ple_direct != 0,
+                                            (uint64_t) outside_bytes_, total_ram) &&
+            win_direct_enabled()) {
+            if (views_.empty()) {
+                for (const Shards* sh : {gg_.get(), dg_.get()}) {
+                    if (!sh) continue;
+                    const auto v = sh->views();
+                    for (size_t i = 0; i < v.size(); ++i)
+                        if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
+                }
+            }
+            if (!views_.empty()) {
+                filled_by_direct_branch = true;
+                // 1) Pre-fault all VirtualAlloc slab pages across workers_ before DirectIO scatter.
+                const int n_w = workers_ ? std::max(1, workers_->threads()) : 1;
+                for (size_t s = 0; s < slabs.size(); ++s) {
+                    uint8_t* const base = slabs[s].base;
+                    const size_t bytes = slabs[s].bytes;
+                    const size_t n_pages = (bytes + 4095) / 4096;
+                    if (!base || n_pages == 0) continue;
+                    const int n_chunks = (int) std::min<size_t>((size_t) n_w, n_pages);
+                    const auto fault_slice = [&](int tid) {
+                        volatile uint8_t* const vb = base;
+                        const size_t p0 = (n_pages * (size_t) tid) / (size_t) n_chunks;
+                        const size_t p1 = (n_pages * (size_t) (tid + 1)) / (size_t) n_chunks;
+                        for (size_t pg = p0; pg < p1; ++pg) vb[pg * 4096] = 0;
+                    };
+                    if (workers_ && n_chunks > 1) workers_->run(n_chunks, fault_slice);
+                    else fault_slice(0);
+                }
+                // 2) Gather per-shard gate/up (fused when contiguous) and down spans; zero-fill gu_pad.
+                struct SpanItem {
+                    DirectReadSpan span;
+                    const uint8_t* src;
+                };
+                std::vector<std::vector<SpanItem>> per_file(views_.size());
+                std::vector<std::pair<uint8_t*, std::pair<const uint8_t*, size_t>>> fallback_copies;
+                const auto add_span = [&](uint8_t* dst, const uint8_t* src, size_t len) {
+                    if (len == 0) return;
+                    for (size_t fi = 0; fi < views_.size(); ++fi) {
+                        const uint8_t* const vbase = views_[fi].base;
+                        const uint8_t* const vend = vbase + views_[fi].bytes;
+                        if (src >= vbase && src <= vend && len <= (size_t) (vend - src)) {
+                            per_file[fi].push_back({{(uint64_t) (src - vbase), (uint64_t) len, dst}, src});
+                            return;
+                        }
+                    }
+                    fallback_copies.push_back({dst, {src, len}});
+                };
+                for (const BulkPinLayerPlan& lp : plan.layers) {
+                    const Layer& L = layers_[(size_t) lp.il];
+                    const bool fused_gu = L.fused_gate_up();
+                    for (size_t pos = 0; pos < lp.experts.size(); ++pos) {
+                        const size_t e = (size_t) lp.experts[pos];
+                        uint8_t* gu_dst = slabs[(size_t) lp.gu_slab].base + lp.gu_off + pos * lp.gu_step;
+                        uint8_t* d_dst = slabs[(size_t) lp.d_slab].base + lp.d_off + pos * lp.d_bytes;
+                        if (fused_gu) {
+                            add_span(gu_dst, L.exp_gate + e * L.gu_stride, L.gu2());
+                        } else {
+                            add_span(gu_dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                            add_span(gu_dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                        }
+                        if (lp.gu_step > L.gu2()) std::memset(gu_dst + L.gu2(), 0, lp.gu_step - L.gu2());
+                        add_span(d_dst, L.exp_down + e * L.d_bytes, L.d_bytes);
+                    }
+                }
+                // 3) Read each shard sequentially via cache-less coalesced DirectIO; fallback cleanly on error.
+                bool any_file_failed = false;
+                bool all_unbuffered = true;
+                for (size_t fi = 0; fi < views_.size(); ++fi) {
+                    const auto& items = per_file[fi];
+                    if (items.empty()) continue;
+                    std::vector<DirectReadSpan> spans;
+                    spans.reserve(items.size());
+                    for (const SpanItem& it : items) spans.push_back(it.span);
+                    DirectIoReader reader;
+                    std::string err;
+                    DirectReadStats st{};
+                    if (reader.open(views_[fi].path, err, /*workers=*/0, /*mapped_elsewhere=*/false,
+                                    DirectAccessHint::kSequential) &&
+                        reader.read_batch_coalesced(spans.data(), spans.size(), err, &st)) {
+                        bulk_dir_stats.total_bytes += st.total_bytes;
+                        bulk_dir_stats.direct_bytes += st.direct_bytes;
+                        bulk_dir_stats.bounce_bytes += st.bounce_bytes;
+                        bulk_dir_stats.fallback_bytes += st.fallback_bytes;
+                        bulk_dir_stats.direct_pieces += st.direct_pieces;
+                        bulk_dir_stats.bounce_pieces += st.bounce_pieces;
+                        all_unbuffered = all_unbuffered && st.unbuffered;
+                        used_direct_bulk = true;
+                    } else {
+                        any_file_failed = true;
+                        all_unbuffered = false;
+                        for (const SpanItem& it : items)
+                            fallback_copies.push_back({it.span.dst, {it.src, (size_t) it.span.length}});
+                    }
+                }
+                bulk_dir_stats.unbuffered = used_direct_bulk && all_unbuffered;
+                if (!fallback_copies.empty()) {
+                    const auto copy_fb = [&](int idx) {
+                        const auto& c = fallback_copies[(size_t) idx];
+                        std::memcpy(c.first, c.second.first, c.second.second);
+                    };
+                    if (workers_) workers_->run((int) fallback_copies.size(), copy_fb);
+                    else
+                        for (int i = 0; i < (int) fallback_copies.size(); ++i) copy_fb(i);
+                }
+                direct_bulk_clean = used_direct_bulk && !any_file_failed && fallback_copies.empty() &&
+                                    bulk_dir_stats.unbuffered && bulk_dir_stats.fallback_bytes == 0;
+            }
         }
-        const auto copy_one = [&](int idx) {
-            const FillTask& t = tasks[(size_t) idx];
-            const BulkPinLayerPlan& lp = plan.layers[t.lp_idx];
-            const Layer& L = layers_[(size_t) lp.il];
-            const size_t e = (size_t) lp.experts[t.pos];
-            uint8_t* gu_dst = slabs[(size_t) lp.gu_slab].base + lp.gu_off + t.pos * lp.gu_step;
-            uint8_t* d_dst = slabs[(size_t) lp.d_slab].base + lp.d_off + t.pos * lp.d_bytes;
-            std::memcpy(gu_dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            std::memcpy(gu_dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-            if (lp.gu_step > L.gu2()) std::memset(gu_dst + L.gu2(), 0, lp.gu_step - L.gu2());
-            std::memcpy(d_dst, L.exp_down + e * L.d_bytes, L.d_bytes);
-        };
-        if (workers_) workers_->run((int) tasks.size(), copy_one);
-        else
-            for (int i = 0; i < (int) tasks.size(); ++i) copy_one(i);
+#endif
+        if (!filled_by_direct_branch) {
+            struct FillTask {
+                size_t lp_idx;
+                size_t pos;
+            };
+            std::vector<FillTask> tasks;
+            tasks.reserve(plan.n_cold_included + plan.n_lent_included);
+            for (size_t lp_idx = 0; lp_idx < plan.layers.size(); ++lp_idx) {
+                const size_t cnt = plan.layers[lp_idx].experts.size();
+                for (size_t pos = 0; pos < cnt; ++pos) tasks.push_back({lp_idx, pos});
+            }
+            const auto copy_one = [&](int idx) {
+                const FillTask& t = tasks[(size_t) idx];
+                const BulkPinLayerPlan& lp = plan.layers[t.lp_idx];
+                const Layer& L = layers_[(size_t) lp.il];
+                const size_t e = (size_t) lp.experts[t.pos];
+                uint8_t* gu_dst = slabs[(size_t) lp.gu_slab].base + lp.gu_off + t.pos * lp.gu_step;
+                uint8_t* d_dst = slabs[(size_t) lp.d_slab].base + lp.d_off + t.pos * lp.d_bytes;
+                std::memcpy(gu_dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                std::memcpy(gu_dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                if (lp.gu_step > L.gu2()) std::memset(gu_dst + L.gu2(), 0, lp.gu_step - L.gu2());
+                std::memcpy(d_dst, L.exp_down + e * L.d_bytes, L.d_bytes);
+            };
+            if (workers_) workers_->run((int) tasks.size(), copy_one);
+            else
+                for (int i = 0; i < (int) tasks.size(); ++i) copy_one(i);
+        }
         const double fill_ms = ms_since(t0);
         const Clock::time_point t_pin = Clock::now();
         const size_t planned_slabs = slabs.size();
@@ -1131,6 +1269,7 @@ void Engine::build_mirror() {
         if (plan_kept_bytes == 0 || (kept_cold + kept_lent) == 0 || used_slabs == 0) {
             free_bulk_pin_slabs(slabs);
             bulk_pin_.clear_metadata();
+            bulk_pin_direct_active_ = false;
             std::fprintf(stderr,
                          "strata-poly: bulk pinned mirror: slab %zu (%.2f GiB) cudaHostRegister failed (%s); "
                          "0 layers complete in %zu/%zu slabs; falling back to staged copy\n",
@@ -1169,18 +1308,29 @@ void Engine::build_mirror() {
         }
         bulk_pin_.slabs = std::move(slabs);
         bulk_pin_.total_bytes = kept_bytes;
+        bulk_pin_direct_active_ = direct_bulk_clean && bulk_pin_.total_bytes > 0;
         for (const BulkPinLayerPlan& lp : plan.layers) {
             if (!bulk_pin_layer_registered(lp, used_slabs)) continue;
             const Layer& L = layers_[(size_t) lp.il];
             if (!L.exp_owned_mem) expert_runs(L, n_expert_, [&](int e) { return bulk_pin_.has(lp.il, e); }, drop_pages);
         }
         const size_t n_total = kept_cold + kept_lent;
-        std::fprintf(stderr,
-                     "strata-poly: bulk pinned mirror: %zu experts (%zu cold + %zu lent) in %.2f GiB across %zu "
-                     "slab(s) in %.0f ms (fill %.0f ms, pin %.0f ms)\n",
-                     n_total, kept_cold, kept_lent,
-                     (double) bulk_pin_.total_bytes / (double) (size_t(1) << 30), bulk_pin_.slabs.size(), ms_since(t0),
-                     fill_ms, pin_ms);
+        if (used_direct_bulk) {
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror: %zu experts (%zu cold + %zu lent) in %.2f GiB across %zu "
+                         "slab(s) in %.0f ms (direct I/O %s, fill %.0f ms, pin %.0f ms, coalesced_chunks=%llu)\n",
+                         n_total, kept_cold, kept_lent,
+                         (double) bulk_pin_.total_bytes / (double) (size_t(1) << 30), bulk_pin_.slabs.size(),
+                         ms_since(t0), bulk_dir_stats.unbuffered ? "cache-less" : "buffered", fill_ms, pin_ms,
+                         (unsigned long long) bulk_dir_stats.direct_pieces);
+        } else {
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror: %zu experts (%zu cold + %zu lent) in %.2f GiB across %zu "
+                         "slab(s) in %.0f ms (fill %.0f ms, pin %.0f ms)\n",
+                         n_total, kept_cold, kept_lent,
+                         (double) bulk_pin_.total_bytes / (double) (size_t(1) << 30), bulk_pin_.slabs.size(),
+                         ms_since(t0), fill_ms, pin_ms);
+        }
     };
     if (!auto_win_persist && bulk_pin_mirror_enabled()) {
         build_bulk_pin_mirror();
