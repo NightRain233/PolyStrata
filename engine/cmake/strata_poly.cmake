@@ -131,6 +131,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_cuda_step_r64_test src/poly/cuda_step_r64_test.cpp)
   target_include_directories(poly_cuda_step_r64_test PRIVATE include src/poly)
   add_test(NAME poly_cuda_step_r64_test COMMAND poly_cuda_step_r64_test)
+  add_executable(poly_cuda_uma_test src/poly/cuda_uma_test.cpp)
+  target_include_directories(poly_cuda_uma_test PRIVATE src/poly)
+  add_test(NAME poly_cuda_uma_test COMMAND poly_cuda_uma_test)
+  add_executable(poly_cuda_cpasync_ca_test src/poly/cuda_cpasync_ca_test.cpp)
+  target_include_directories(poly_cuda_cpasync_ca_test PRIVATE src/poly)
+  add_test(NAME poly_cuda_cpasync_ca_test COMMAND poly_cuda_cpasync_ca_test)
   add_executable(poly_kv_restore_clear_test src/poly/kv_restore_clear_test.cpp)
   add_test(NAME poly_kv_restore_clear_test COMMAND poly_kv_restore_clear_test)
   add_executable(kv_compact_refresh_test src/poly/kv_compact_refresh_test.cpp)
@@ -889,6 +895,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/qwen4_state_io.cpp
       src/poly/qwen4_draft_head.cpp
       src/poly/qwen4_cuda_solo_decode.cpp
+      src/poly/qwen4_cuda_bmtp_ro.cpp
       src/poly/qwen4_batch_tree16.cpp
       src/poly/tree_leviathan.cpp
       src/poly/solo_tree16_leviathan.cpp

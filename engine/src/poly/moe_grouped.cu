@@ -56,6 +56,7 @@ std::atomic<int> g_nt512_override{-1};
 std::atomic<int> g_force_group_override{-1};
 std::atomic<int> g_tiled_override{-1};
 std::atomic<int> g_q3_opt_override{-1};
+std::atomic<int> g_kquant_nt512_override{-1};
 
 inline cudaStream_t cs(void* s) { return static_cast<cudaStream_t>(s); }
 
@@ -1962,6 +1963,10 @@ size_t fmt_row_bytes(int t, int n_in) noexcept {
     }
 }
 
+constexpr bool is_moe_kquant_or_q8(int t) noexcept {
+    return t == 8 || t == 12 || t == 13 || t == 14;
+}
+
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 // Cached per-device SM tier for NT=512 dispatch: 1 = other, 2 = SM89 (mp >= 64), 3 = SM120 (mp >= 64).
 int sm_nt512_tier() noexcept {
@@ -2090,18 +2095,35 @@ bool poly_moe_fused_enabled() noexcept {
     return on;
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+static const char* cuda_moe_tiled_env_raw() noexcept {
+    static const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_MOE_TILED");
+    return v;
+}
+#endif
+
 bool poly_moe_fused_tiled_enabled() noexcept {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     const int ov = g_tiled_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int env = []() noexcept {
-        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_MOE_TILED");
-        if (!v) return -1;
-        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
-    }();
+    static const int env = parse_cuda_moe_tiled_env(cuda_moe_tiled_env_raw());
     if (env >= 0) return env != 0;
     return cuda_detail::active_cuda_tier_defaults().cuda_moe_tiled;
+#else
+    return false;
+#endif
+}
+
+bool poly_moe_fused_kquant_nt512_enabled() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const int ov = g_kquant_nt512_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_cuda_moe_kquant_nt512_env(cuda_moe_tiled_env_raw());
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_moe_kquant_nt512;
 #else
     return false;
 #endif
@@ -2148,6 +2170,10 @@ void poly_moe_fused_set_tiled(int mode) noexcept {
 
 void poly_moe_fused_set_q3_opt(int mode) noexcept {
     g_q3_opt_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+void poly_moe_fused_set_kquant_nt512(int mode) noexcept {
+    g_kquant_nt512_override.store(mode, std::memory_order_relaxed);
 }
 
 void poly_moe_group_run(const int32_t* ids, int rr, int n_used, void* grp_buf, void* stream) {
@@ -2238,7 +2264,9 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     if (poly_moe_fused_q3_opt_enabled()) {
         const int nt512_ov = g_nt512_override.load(std::memory_order_relaxed);
         const int tier = (nt512_ov < 0 && a.n_embd == 2048 && a.n_ff == 512) ? sm_nt512_tier() : 1;
-        auto want_nt512 = [&](int ty) -> bool {
+        const bool kq_shape_ok =
+            (nt512_ov < 0) && (a.n_embd == 2048 && a.n_ff == 512) && poly_moe_fused_kquant_nt512_enabled();
+        auto want_nt512 = [&](int ty, bool is_gu) -> bool {
             if (nt512_ov >= 0) return nt512_ov == 1;
             if (tier == 3) return true;  // SM120 keeps NT=512 across all n_tok >= 1
             if (tier == 2) {
@@ -2248,10 +2276,11 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
                 if (!tiled && a.n_tok >= 12 && (ty == 12 || ty == 18 || ty == 21)) return true;
                 return false;
             }
+            if (kq_shape_ok && is_moe_kquant_or_q8(ty)) return is_gu ? (a.n_tok < 48 || use_tile8) : (a.n_tok < 48);
             return false;
         };
-        const bool nt512_gu = want_nt512(gu_type);
-        const bool nt512_dn = want_nt512(d_type);
+        const bool nt512_gu = want_nt512(gu_type, true);
+        const bool nt512_dn = want_nt512(d_type, false);
         if (use_tile8) {
             if (nt512_gu) {
                 launch_gu_q3<512, 8>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
@@ -2308,10 +2337,15 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     }
 #endif
 
-    const bool nt512 = use_nt512_now(a.n_embd, a.n_ff);
+    const int nt512_ov = g_nt512_override.load(std::memory_order_relaxed);
+    const bool base_nt512 = use_nt512_now(a.n_embd, a.n_ff);
+    const bool kq_shape_ok =
+        (nt512_ov < 0) && (a.n_embd == 2048 && a.n_ff == 512) && poly_moe_fused_kquant_nt512_enabled();
+    const bool gu_nt512 = base_nt512 || (kq_shape_ok && is_moe_kquant_or_q8(gu_type) && (a.n_tok < 48 || use_tile8));
+    const bool dn_nt512 = base_nt512 || (kq_shape_ok && is_moe_kquant_or_q8(d_type) && a.n_tok < 48);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (use_tile8) {
-        if (nt512) {
+        if (gu_nt512) {
             launch_gu<512, 8>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
                               static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
                               a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
@@ -2322,7 +2356,7 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
                               a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
             check_launch("poly_gu_fused_kernel<256,8>");
         }
-        if (nt512 && a.n_tok < 48) {
+        if (dn_nt512 && a.n_tok < 48) {
             launch_down<512, 8>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
                                 static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
             check_launch("poly_down_lds_kernel<512,8>");
@@ -2333,53 +2367,71 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
         }
         return true;
     }
+#else
+    (void) gu_nt512;
+    (void) dn_nt512;
 #endif
-#if !defined(__HIPCC__)
-    if (nt512) {
+    bool gu_launched = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (gu_nt512) {
         launch_gu<512, kLdsNt>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
                                static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
                                a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
         check_launch("poly_gu_fused_kernel<512>");
+        gu_launched = true;
+    }
+#endif
+    if (!gu_launched) {
+        if (chunk_nt == 1) {
+            launch_gu<256, 1>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                              static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                              a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+            check_launch("poly_gu_fused_kernel<256,1>");
+        } else if (chunk_nt == 2) {
+            launch_gu<256, 2>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                              static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                              a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+            check_launch("poly_gu_fused_kernel<256,2>");
+        } else if (chunk_nt == 4) {
+            launch_gu<256, 4>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                              static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                              a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+            check_launch("poly_gu_fused_kernel<256,4>");
+        } else {
+            launch_gu<256, kLdsNt>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                                   static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                                   a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+            check_launch("poly_gu_fused_kernel<256,8>");
+        }
+    }
+
+    bool dn_launched = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (dn_nt512) {
         launch_down<512, kLdsNt>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
                                  static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
         check_launch("poly_down_lds_kernel<512>");
-        return true;
+        dn_launched = true;
     }
-#else
-    (void) nt512;
 #endif
-    if (chunk_nt == 1) {
-        launch_gu<256, 1>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
-                          static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
-                          a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
-        check_launch("poly_gu_fused_kernel<256,1>");
-        launch_down<256, 1>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
-                            static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
-        check_launch("poly_down_lds_kernel<256,1>");
-    } else if (chunk_nt == 2) {
-        launch_gu<256, 2>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
-                          static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
-                          a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
-        check_launch("poly_gu_fused_kernel<256,2>");
-        launch_down<256, 2>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
-                            static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
-        check_launch("poly_down_lds_kernel<256,2>");
-    } else if (chunk_nt == 4) {
-        launch_gu<256, 4>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
-                          static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
-                          a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
-        check_launch("poly_gu_fused_kernel<256,4>");
-        launch_down<256, 4>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
-                            static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
-        check_launch("poly_down_lds_kernel<256,4>");
-    } else {
-        launch_gu<256, kLdsNt>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
-                               static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
-                               a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
-        check_launch("poly_gu_fused_kernel<256,8>");
-        launch_down<256, kLdsNt>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
-                                 static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
-        check_launch("poly_down_lds_kernel<256,8>");
+    if (!dn_launched) {
+        if (chunk_nt == 1) {
+            launch_down<256, 1>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+            check_launch("poly_down_lds_kernel<256,1>");
+        } else if (chunk_nt == 2) {
+            launch_down<256, 2>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+            check_launch("poly_down_lds_kernel<256,2>");
+        } else if (chunk_nt == 4) {
+            launch_down<256, 4>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+            check_launch("poly_down_lds_kernel<256,4>");
+        } else {
+            launch_down<256, kLdsNt>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                     static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+            check_launch("poly_down_lds_kernel<256,8>");
+        }
     }
     return true;
 }

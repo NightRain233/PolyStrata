@@ -356,6 +356,7 @@ if(STRATA_METAL_POLY)
     ${S}/poly/qwen4_state_io.cpp
     ${S}/poly/qwen4_draft_head.cpp
     ${S}/poly/qwen4_cuda_solo_decode.cpp
+    ${S}/poly/qwen4_cuda_bmtp_ro.cpp
     ${S}/poly/qwen4_batch_tree16.cpp
     ${S}/poly/tree_leviathan.cpp
     ${S}/poly/solo_tree16_leviathan.cpp

@@ -50486,9 +50486,9 @@
    "reads": [
     {
      "file": "engine/src/poly/gdn_ro_wide_cuda.cuh",
-     "line": 65,
+     "line": 93,
      "backend": "cuda",
-     "fn": "getenv"
+     "fn": "env_nonempty_str"
     }
    ],
    "parse": "flag",
@@ -50502,7 +50502,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "poly",
-   "note": "1: opt-in 256-thread float4 streaming GDN RO indirect & multi-layer Commit kernels plus bucketed indirect max_segs grid and CUDA Graph mode-key isolation on CUDA (default OFF; forced OFF when STRATA_CUDA_AUTOTUNE=0; inactive on HIP/Metal/SYCL).",
+   "note": "1: opt-in 256-thread float4 streaming GDN RO indirect & multi-layer Commit kernels plus bucketed indirect max_segs grid on CUDA (default OFF; forced OFF when STRATA_CUDA_AUTOTUNE=0). bmtp|3: opt-in 1-step Batch-MTP read-only GDN/PLE verify stash (keeps wide=1 OFF); nobmtp|0 forces BMTP RO OFF. Inactive on HIP/Metal/SYCL.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51070,13 +51070,13 @@
    "reads": [
     {
      "file": "engine/src/poly/moe_grouped.cu",
-     "line": 2098,
+     "line": 2101,
      "backend": "cuda",
-     "fn": "getenv"
+     "fn": "env_nonempty_str"
     },
     {
      "file": "engine/src/poly/moe_grouped_test.cu",
-     "line": 421,
+     "line": 422,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51092,7 +51092,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly",
-   "note": "Tiled grouped MoE decode GEMM on CUDA. Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Tiled grouped MoE decode GEMM on CUDA (1/nt512/2/nont512 enable tiled; nt512/2 enable K-quant/Q8_0 NT=512 dispatch; 0,nt512/nt512_only enable K-quant/Q8_0 NT=512 without tiled; nont512 forces K-quant NT=512 OFF). Default ON for tiled on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; K-quant NT=512 default OFF on all tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51287,9 +51287,9 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_step_r64.hpp",
-     "line": 104,
+     "line": 136,
      "backend": "cuda",
-     "fn": "getenv"
+     "fn": "env_nonempty_str"
     }
    ],
    "parse": "flag",
@@ -51333,7 +51333,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "CUDA R=32..64 all-cached single-GPU step() decode scaling (requires wide-row companion kernels; auto-excluded if any partner env is explicitly 0 or --dump is active). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA R=32..64 all-cached single-GPU step() decode scaling (requires wide-row companion kernels; auto-excluded if any partner env is explicitly 0 or --dump is active). Tokens bmtp|2 also lift the 32-row 1-step Batch-MTP cap up to 64 (0,bmtp enables BMTP cap token alone; nobmtp forces BMTP R64 OFF while keeping step-R64 ON; default OFF for BMTP R64 on all tiers). Default ON for step-R64 on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51378,7 +51378,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_hw_topo.cpp",
-     "line": 405,
+     "line": 373,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -51394,7 +51394,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in Linux integrated CUDA UMA (cudaDevAttrIntegrated != 0) tri-state memory guard: 0 (default OFF); 1 (clamp free memory to /proc/meminfo MemAvailable, skip eager full-context KV pre-map under --kv-grow, drop dense page cache when MemAvailable < 16 GiB); 2 (same as 1 plus always force posix_fadvise eviction including cached experts). Strictly a no-op on discrete GPUs and non-Linux hosts.",
+   "note": "Opt-in Linux integrated CUDA UMA (cudaDevAttrIntegrated != 0) tri-state memory guard: 0 (explicit OFF, disables UMA clamping and eviction); 1 (clamp free memory to /proc/meminfo MemAvailable, skip eager full-context KV pre-map under --kv-grow, and merge-and-inward-align posix_fadvise eviction of both uploaded dense weights and cached experts while protecting tok_embd_); 2 (equivalent alias to 1 on Linux CUDA UMA). Strictly a no-op on discrete GPUs and non-Linux hosts.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -57119,14 +57119,20 @@
    ],
    "reads": [
     {
+     "file": "engine/src/poly/cuda_cpasync_ca.hpp",
+     "line": 53,
+     "backend": "cuda",
+     "fn": "env_nonempty_str"
+    },
+    {
      "file": "engine/src/poly/prefill_q8_gemm.cu",
-     "line": 149,
+     "line": 229,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/prefill_q8_wide_tc_test.cu",
-     "line": 169,
+     "line": 175,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57164,7 +57170,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly",
-   "note": "Wide-N q8_planes INT8 Tensor Core decode/verify GEMM (ncols > 16). Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Wide-N q8_planes INT8 Tensor Core decode/verify GEMM (ncols > 16). Tokens ca|2 also enable opt-in cp.async.ca + 2-barrier q8_planes/GR/Q8_0 kernels (0,ca enables cpasync_ca alone; noca keeps wide TC ON while forcing cpasync_ca OFF; default OFF for cpasync_ca on all tiers). Default ON for wide TC on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59409,13 +59415,13 @@
    "reads": [
     {
      "file": "engine/src/poly/wide_mmvq.cu",
-     "line": 1184,
+     "line": 1536,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "env_nonempty_str"
     },
     {
      "file": "engine/src/poly/wide_mmvq_test.cu",
-     "line": 121,
+     "line": 154,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59436,7 +59442,7 @@
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "",
-   "note": "Fast unmasked m16n8k32 INT8 TC kernels for Q4_K/Q5_K/Q6_K at ncols=3..8 (default on when WIDE_MMA active; =0 rolls back).",
+   "note": "Fast unmasked m16n8k32 INT8 TC kernels for Q4_K/Q5_K/Q6_K at ncols=3..8 (default on when WIDE_MMA active; =0 rolls back). Tokens ca|2 also enable opt-in 3-stage aligned 16B cp.async.ca Q6_K staging (noca forces Q6_K cp.async OFF while keeping fast K-quant ON; default OFF on all tiers).",
    "retire_after": "",
    "retired_in": ""
   },

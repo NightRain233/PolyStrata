@@ -1,7 +1,11 @@
 // src/poly/cuda_step_r64_test.cpp - Unit tests for opt-in CUDA R=32..64 decode scaling
-// (STRATA_POLY_CUDA_STEP_R64, STRATA_POLY_CUDA_GPU_EMBED), Q4GdnSegs::kMax == 64, and PolyMoeGroups 512-slot layout.
+// (STRATA_POLY_CUDA_STEP_R64 incl. bmtp/2/nobmtp, STRATA_POLY_CUDA_GPU_EMBED,
+// STRATA_POLY_CUDA_GDN_RO_WIDE bmtp/3/nobmtp), Q4GdnSegs::kMax == 64, Q4BatchCommitSegs::kMax == 32,
+// Q4StepIndirectMeta 256-row layout, and PolyMoeGroups 512-slot layout.
 #include "cuda_step_r64.hpp"
+#include "gdn_ro_wide_cuda.cuh"
 #include "moe_grouped.hpp"
+#include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cstddef>
@@ -12,9 +16,11 @@
 
 namespace {
 
+int g_checks = 0;
 int g_fails = 0;
 
 void check(bool cond, const char* msg) {
+    ++g_checks;
     if (!cond) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         ++g_fails;
@@ -351,6 +357,201 @@ void test_step_rmax_env_and_wide_cap() {
 #endif
 }
 
+void test_bmtp_r64_tokens_and_budget() {
+    using namespace strata::poly;
+
+    // STRATA_POLY_CUDA_STEP_R64 token matrix for step-R64 and batch-MTP R64 cap lift.
+    check(parse_cuda_step_r64_env(nullptr) == -1, "parse_cuda_step_r64_env(nullptr) == -1");
+    check(parse_cuda_step_r64_env("") == -1, "parse_cuda_step_r64_env(\"\") == -1");
+    check(parse_cuda_step_r64_env("1") == 1, "parse_cuda_step_r64_env(\"1\") == 1");
+    check(parse_cuda_step_r64_env("2") == 1, "parse_cuda_step_r64_env(\"2\") == 1");
+    check(parse_cuda_step_r64_env("bmtp") == 1, "parse_cuda_step_r64_env(\"bmtp\") == 1");
+    check(parse_cuda_step_r64_env("BMTP") == 1, "parse_cuda_step_r64_env(\"BMTP\") == 1");
+    check(parse_cuda_step_r64_env("nobmtp") == 1, "parse_cuda_step_r64_env(\"nobmtp\") == 1");
+    check(parse_cuda_step_r64_env("0") == 0, "parse_cuda_step_r64_env(\"0\") == 0");
+    check(parse_cuda_step_r64_env("0,bmtp") == 0, "parse_cuda_step_r64_env(\"0,bmtp\") == 0");
+    check(parse_cuda_step_r64_env("false") == 0, "parse_cuda_step_r64_env(\"false\") == 0");
+
+    check(parse_cuda_bmtp_r64_env(nullptr) == -1, "parse_cuda_bmtp_r64_env(nullptr) == -1");
+    check(parse_cuda_bmtp_r64_env("") == -1, "parse_cuda_bmtp_r64_env(\"\") == -1");
+    check(parse_cuda_bmtp_r64_env("1") == -1, "parse_cuda_bmtp_r64_env(\"1\") == -1 (defer to tier)");
+    check(parse_cuda_bmtp_r64_env("2") == 1, "parse_cuda_bmtp_r64_env(\"2\") == 1");
+    check(parse_cuda_bmtp_r64_env("bmtp") == 1, "parse_cuda_bmtp_r64_env(\"bmtp\") == 1");
+    check(parse_cuda_bmtp_r64_env("BMTP") == 1, "parse_cuda_bmtp_r64_env(\"BMTP\") == 1");
+    check(parse_cuda_bmtp_r64_env("0,bmtp") == 1, "parse_cuda_bmtp_r64_env(\"0,bmtp\") == 1");
+    check(parse_cuda_bmtp_r64_env("0") == 0, "parse_cuda_bmtp_r64_env(\"0\") == 0");
+    check(parse_cuda_bmtp_r64_env("nobmtp") == 0, "parse_cuda_bmtp_r64_env(\"nobmtp\") == 0");
+    check(parse_cuda_bmtp_r64_env("NoBmTp") == 0, "parse_cuda_bmtp_r64_env(\"NoBmTp\") == 0");
+    check(parse_cuda_bmtp_r64_env("other") == -1, "parse_cuda_bmtp_r64_env(\"other\") == -1");
+
+    const char* raw_step = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_STEP_R64");
+    if (raw_step == nullptr) {
+        check(!cuda_bmtp_r64_enabled(), "cuda_bmtp_r64_enabled() defaults false when unset");
+    }
+
+    cuda_bmtp_r64_override(1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(cuda_bmtp_r64_enabled(), "cuda_bmtp_r64_override(1) enables on CUDA");
+#else
+    check(!cuda_bmtp_r64_enabled(), "cuda_bmtp_r64_enabled() always false on HIP/Metal/SYCL");
+#endif
+    cuda_bmtp_r64_override(0);
+    check(!cuda_bmtp_r64_enabled(), "cuda_bmtp_r64_override(0) disables");
+    cuda_bmtp_r64_override(-1);
+
+    // Default-OFF (cuda_bmtp_r64_active == false, rmax == 64): capped at 32.
+    check(compute_bmtp_step_cap(64, false, 64) == 32, "default-OFF step cap == 32 for step_rows_alone=64");
+    check(compute_bmtp_step_cap(31, false, 64) == 31, "default-OFF step cap == 31 for step_rows_alone=31");
+    check(compute_bmtp_row_budget(64, 32, false) == 0, "default-OFF budget == 0 at active_seqs=32");
+    check(compute_bmtp_row_budget(64, 16, false) == 16, "default-OFF budget == 16 at active_seqs=16");
+    check(compute_bmtp_row_budget(31, 16, false) == 15, "default-OFF budget == 15 for step_rows_alone=31");
+
+    // Opt-in BMTP R64 (cuda_bmtp_r64_active == true, rmax == 64): lifted up to min(step_rows_alone, 64).
+    check(compute_bmtp_step_cap(64, true, 64) == 64, "opt-in step cap == 64 for step_rows_alone=64");
+    check(compute_bmtp_step_cap(128, true, 64) == 64, "opt-in step cap clamps to 64 when rmax == 64");
+    check(compute_bmtp_row_budget(64, 32, true) == 32, "opt-in budget == 32 for C=32 BMTP (R=64)");
+    check(compute_bmtp_row_budget(48, 32, true) == 16, "opt-in budget == 16 for step_rows_alone=48, C=32");
+    check(compute_bmtp_row_budget(64, 64, true) == 0, "opt-in budget == 0 for active_seqs=64");
+    check(compute_bmtp_row_budget(64, 65, true) == 0, "opt-in budget == 0 for active_seqs=65");
+
+    // Wide RMAX (> 64) precedence: always preserves full step_rows_alone regardless of cuda_bmtp_r64_active.
+    check(compute_bmtp_step_cap(128, false, 128) == 128, "rmax=128 preserves step_rows_alone=128 even when BMTP_R64=0");
+    check(compute_bmtp_step_cap(128, true, 128) == 128, "rmax=128 preserves step_rows_alone=128 when BMTP_R64=1");
+    check(compute_bmtp_row_budget(128, 32, false, 128) == 96, "rmax=128 budget == 96 at active_seqs=32");
+
+    // Combined gating: BMTP R64 requires both cuda_bmtp_r64_enabled() AND cuda_step_r64_active().
+    const auto eval_bmtp_active = []() {
+        const bool step_active = compute_cuda_step_r64_active(
+            cuda_step_r64_enabled(), true, false, false, false, 32, 512, 512, 8, 528,
+            kPolyMoeMaxGroupSlots, 66, 66, cuda_step_r64_companions_ready());
+        return cuda_bmtp_r64_enabled() && step_active;
+    };
+    cuda_step_r64_override(1);
+    cuda_step_r64_companions_override(1);
+    cuda_bmtp_r64_override(0);
+    check(!eval_bmtp_active(), "STEP_R64=1 without BMTP_R64 keeps BMTP R64 inactive");
+    cuda_step_r64_override(0);
+    cuda_bmtp_r64_override(1);
+    check(!eval_bmtp_active(), "BMTP_R64=1 without STEP_R64 keeps BMTP R64 inactive");
+    cuda_step_r64_override(1);
+    cuda_step_r64_companions_override(0);
+    check(!eval_bmtp_active(), "BMTP_R64=1 + STEP_R64=1 without companions keeps BMTP R64 inactive");
+    cuda_step_r64_companions_override(1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(eval_bmtp_active(), "BMTP_R64=1 + STEP_R64=1 + companions active on CUDA");
+    check(compute_bmtp_row_budget(64, 32, eval_bmtp_active()) == 32, "unlocks C=32 BMTP budget=32 on CUDA");
+#else
+    check(!eval_bmtp_active(), "BMTP_R64 stays inactive on HIP/Metal/SYCL");
+#endif
+    cuda_bmtp_r64_override(-1);
+    cuda_step_r64_companions_override(-1);
+    cuda_step_r64_override(-1);
+}
+
+void test_bmtp_gdn_ro_tokens_and_step_active() {
+    using namespace strata::poly;
+    static_assert(SeqStates::kMax == 32, "SeqStates::kMax must be 32");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    static_assert(Q4BatchCommitSegs::kMax == 32, "Q4BatchCommitSegs::kMax must be 32");
+#endif
+
+    // STRATA_POLY_CUDA_GDN_RO_WIDE token matrix for bmtp GDN RO verify (isolated from wide=1).
+    check(parse_cuda_bmtp_gdn_ro_env(nullptr) == -1, "parse_cuda_bmtp_gdn_ro_env(nullptr) == -1");
+    check(parse_cuda_bmtp_gdn_ro_env("") == -1, "parse_cuda_bmtp_gdn_ro_env(\"\") == -1");
+    check(parse_cuda_bmtp_gdn_ro_env("1") == -1, "parse_cuda_bmtp_gdn_ro_env(\"1\") == -1 (defer to tier)");
+    check(parse_cuda_bmtp_gdn_ro_env("bmtp") == 1, "parse_cuda_bmtp_gdn_ro_env(\"bmtp\") == 1");
+    check(parse_cuda_bmtp_gdn_ro_env("BMTP") == 1, "parse_cuda_bmtp_gdn_ro_env(\"BMTP\") == 1");
+    check(parse_cuda_bmtp_gdn_ro_env("3") == 1, "parse_cuda_bmtp_gdn_ro_env(\"3\") == 1");
+    check(parse_cuda_bmtp_gdn_ro_env("nobmtp") == 0, "parse_cuda_bmtp_gdn_ro_env(\"nobmtp\") == 0");
+    check(parse_cuda_bmtp_gdn_ro_env("0") == 0, "parse_cuda_bmtp_gdn_ro_env(\"0\") == 0");
+    check(parse_cuda_bmtp_gdn_ro_env("other") == -1, "parse_cuda_bmtp_gdn_ro_env(\"other\") == -1");
+    // Isolation: "bmtp" and "3" must NOT enable cuda_gdn_ro_wide (which requires exact "1").
+    check(!parse_cuda_gdn_ro_wide_env("bmtp"), "bmtp token keeps gdn_ro_wide false");
+    check(!parse_cuda_gdn_ro_wide_env("3"), "3 token keeps gdn_ro_wide false");
+    check(parse_cuda_gdn_ro_wide_env("1"), "1 token keeps gdn_ro_wide true");
+
+    if (strata::poly::env::env_str("STRATA_POLY_CUDA_GDN_RO_WIDE") == nullptr) {
+        check(!cuda_bmtp_gdn_ro_enabled(), "cuda_bmtp_gdn_ro_enabled() defaults false when unset");
+    }
+
+    // Positive step eligibility cases.
+    check(compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                               1, 1, 32, 64),
+          "bmtp_gdn_ro active at n_seqs=1, total_rows=1");
+    check(compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                               16, 24, 32, 64),
+          "bmtp_gdn_ro active at mixed n_seqs=16, total_rows=24");
+    check(compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                               32, 64, 32, 64),
+          "bmtp_gdn_ro active at full C=32 BMTP R=64 boundary");
+
+    // Negative boolean gates (fail closed).
+    check(!compute_cuda_bmtp_gdn_ro_step_active(false, true, true, true, false, false, false, false, false,
+                                                32, 64, 32, 64),
+          "bmtp_gdn_ro inactive when flag_on == false");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, false, true, true, false, false, false, false, false,
+                                                32, 64, 32, 64),
+          "bmtp_gdn_ro inactive when stash_ready == false");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, false, true, false, false, false, false, false,
+                                                32, 64, 32, 64),
+          "bmtp_gdn_ro inactive when has_guesses == false");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, false, false, false, false, false, false,
+                                                32, 32, 32, 64),
+          "bmtp_gdn_ro inactive when any_guess == false");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, true, false, false, false, false,
+                                                16, 32, 32, 64),
+          "bmtp_gdn_ro inactive when is_multi == true");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, true, false, false, false,
+                                                16, 32, 32, 64),
+          "bmtp_gdn_ro inactive when split == true");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, true, false, false,
+                                                16, 32, 32, 64),
+          "bmtp_gdn_ro inactive when has_next == true");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, true, false,
+                                                16, 32, 32, 64),
+          "bmtp_gdn_ro inactive when has_pass == true");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, true,
+                                                16, 32, 32, 64),
+          "bmtp_gdn_ro inactive when any_image == true");
+
+    // Sequence & row bounds.
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                                0, 2, 32, 64),
+          "bmtp_gdn_ro inactive when n_seqs == 0");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                                33, 64, 32, 64),
+          "bmtp_gdn_ro inactive when n_seqs == 33 (> max_seqs 32)");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                                1, 0, 32, 64),
+          "bmtp_gdn_ro inactive when total_rows == 0");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                                32, 65, 32, 64),
+          "bmtp_gdn_ro inactive when total_rows == 65 (> max_rows 64)");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                                1, 2, 0, 64),
+          "bmtp_gdn_ro inactive when max_seqs == 0");
+    check(!compute_cuda_bmtp_gdn_ro_step_active(true, true, true, true, false, false, false, false, false,
+                                                1, 2, 32, 0),
+          "bmtp_gdn_ro inactive when max_rows == 0");
+
+    // Override checks respecting CUDA vs non-CUDA compilation.
+    cuda_bmtp_gdn_ro_override(0);
+    check(!compute_cuda_bmtp_gdn_ro_step_active(cuda_bmtp_gdn_ro_enabled(), true, true, true, false, false,
+                                                false, false, false, 32, 64, 32, 64),
+          "bmtp_gdn_ro inactive with override(0)");
+    cuda_bmtp_gdn_ro_override(1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(compute_cuda_bmtp_gdn_ro_step_active(cuda_bmtp_gdn_ro_enabled(), true, true, true, false, false,
+                                               false, false, false, 32, 64, 32, 64),
+          "bmtp_gdn_ro active on CUDA with override(1)");
+#else
+    check(!compute_cuda_bmtp_gdn_ro_step_active(cuda_bmtp_gdn_ro_enabled(), true, true, true, false, false,
+                                                false, false, false, 32, 64, 32, 64),
+          "bmtp_gdn_ro stays inactive on HIP/Metal/SYCL even with override(1)");
+#endif
+    cuda_bmtp_gdn_ro_override(-1);
+}
+
 }  // namespace
 
 int main() {
@@ -359,10 +560,12 @@ int main() {
     test_moe_groups_512_slots();
     test_step_r64_active_and_cap();
     test_step_rmax_env_and_wide_cap();
+    test_bmtp_r64_tokens_and_budget();
+    test_bmtp_gdn_ro_tokens_and_step_active();
     if (g_fails != 0) {
-        std::fprintf(stderr, "poly_cuda_step_r64_test: %d failure(s)\n", g_fails);
+        std::fprintf(stderr, "poly_cuda_step_r64_test: %d/%d failure(s)\n", g_fails, g_checks);
         return 1;
     }
-    std::printf("poly_cuda_step_r64_test: PASS\n");
+    std::printf("poly_cuda_step_r64_test: PASS (%d checks)\n", g_checks);
     return 0;
 }

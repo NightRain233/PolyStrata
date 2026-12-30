@@ -208,6 +208,11 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_batch_mtp_wide == b.cuda_batch_mtp_wide &&
            a.batch_partial_gdn_ro == b.batch_partial_gdn_ro &&
            a.bulk_pin_cuda_agg_loan == b.bulk_pin_cuda_agg_loan &&
+           a.cuda_cpasync_ca == b.cuda_cpasync_ca &&
+           a.wide_q6k_cpasync == b.wide_q6k_cpasync &&
+           a.cuda_moe_kquant_nt512 == b.cuda_moe_kquant_nt512 &&
+           a.cuda_bmtp_r64 == b.cuda_bmtp_r64 &&
+           a.cuda_bmtp_gdn_ro == b.cuda_bmtp_gdn_ro &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -1759,8 +1764,13 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_batch_mtp_wide,
         &CudaTierDefaults::batch_partial_gdn_ro,
         &CudaTierDefaults::bulk_pin_cuda_agg_loan,
+        &CudaTierDefaults::cuda_cpasync_ca,
+        &CudaTierDefaults::wide_q6k_cpasync,
+        &CudaTierDefaults::cuda_moe_kquant_nt512,
+        &CudaTierDefaults::cuda_bmtp_r64,
+        &CudaTierDefaults::cuda_bmtp_gdn_ro,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 111, "all 111 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 116, "all 116 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -2020,6 +2030,31 @@ void test_active_defaults_roundtrip() {
             CHECK(defaults_equal(unpacked_bpcal, d_bpcal));
         }
 
+        CudaTierDefaults d_cpca{};
+        d_cpca.cuda_cpasync_ca = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_cpca) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_cpca) == (uint64_t(1) << 48));
+
+        CudaTierDefaults d_q6ca{};
+        d_q6ca.wide_q6k_cpasync = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_q6ca) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_q6ca) == (uint64_t(1) << 49));
+
+        CudaTierDefaults d_kq512{};
+        d_kq512.cuda_moe_kquant_nt512 = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_kq512) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_kq512) == (uint64_t(1) << 50));
+
+        CudaTierDefaults d_br64{};
+        d_br64.cuda_bmtp_r64 = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_br64) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_br64) == (uint64_t(1) << 51));
+
+        CudaTierDefaults d_bgro{};
+        d_bgro.cuda_bmtp_gdn_ro = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_bgro) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_bgro) == (uint64_t(1) << 52));
+
         CudaTierDefaults d_all_hi{};
         d_all_hi.nvfp4_gpu_group = true;
         d_all_hi.cuda_moe_kquant_tc = true;
@@ -2069,10 +2104,15 @@ void test_active_defaults_roundtrip() {
         d_all_hi.cuda_batch_mtp_wide = true;
         d_all_hi.batch_partial_gdn_ro = true;
         d_all_hi.bulk_pin_cuda_agg_loan = true;
+        d_all_hi.cuda_cpasync_ca = true;
+        d_all_hi.wide_q6k_cpasync = true;
+        d_all_hi.cuda_moe_kquant_nt512 = true;
+        d_all_hi.cuda_bmtp_r64 = true;
+        d_all_hi.cuda_bmtp_gdn_ro = true;
         const uint64_t packed_all_lo = cuda_detail::detail::pack_cuda_tier_flags(d_all_hi);
         const uint64_t packed_all_hi = cuda_detail::detail::pack_cuda_tier_flags_hi(d_all_hi);
         CHECK(packed_all_lo == (uint64_t(1) << 11));
-        CHECK(packed_all_hi == ((uint64_t(1) << 48) - 1u));
+        CHECK(packed_all_hi == ((uint64_t(1) << 53) - 1u));
         CudaTierDefaults unpacked_all{};
         cuda_detail::detail::unpack_cuda_tier_flags(packed_all_lo, unpacked_all);
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_all_hi, unpacked_all);
@@ -5635,6 +5675,59 @@ void test_cuda_uma_effective_free_bytes() {
     CHECK(parse_cuda_uma_drop_mode("-1") == 0);
     CHECK(parse_cuda_uma_drop_mode("auto") == 0);
     CHECK(parse_cuda_uma_drop_mode("1 ") == 0);
+
+    // 7) resolve_cuda_uma_clamp_active: explicit env=0 ALWAYS disables clamping even when force_when_env_unset=true.
+    CHECK(!resolve_cuda_uma_clamp_active(0, false, false));
+    CHECK(!resolve_cuda_uma_clamp_active(0, true, false));
+    CHECK(!resolve_cuda_uma_clamp_active(0, false, true));
+    CHECK(!resolve_cuda_uma_clamp_active(0, true, true));
+    CHECK(resolve_cuda_uma_clamp_active(1, false, false));
+    CHECK(resolve_cuda_uma_clamp_active(2, false, false));
+    CHECK(!resolve_cuda_uma_clamp_active(-1, false, false));
+    CHECK(resolve_cuda_uma_clamp_active(-1, true, false));
+    CHECK(resolve_cuda_uma_clamp_active(-1, false, true));
+    CHECK(resolve_cuda_uma_clamp_active(-1, true, true));
+
+    // 8) Verify bits 48..52 (GB10 opt-in hooks) stay strictly default-OFF across ALL tiers and baseline.
+    {
+        CudaTierContext ctx_res{};
+        ctx_res.all_cached = true;
+        ctx_res.free_vram_bytes = 24 * kGiB;
+        CudaTierContext ctx_muse = ctx_res;
+        ctx_muse.is_muse_glimmer = true;
+        CudaTierContext ctx_part{};
+        ctx_part.all_cached = false;
+        CudaHwTopo gb10{};
+        gb10.sm_major = 12;
+        gb10.sm_minor = 1;
+        gb10.sm_count = 48;
+        gb10.total_vram_bytes = 128 * kGiB;
+        gb10.host_ram_bytes = 128 * kGiB;
+        gb10.device_name = "NVIDIA GB10";
+
+        const CudaTierDefaults all_tiers[] = {
+            CudaTierDefaults{},
+            cuda_tier_defaults(make_win8g_topo(), ctx_part, true),
+            cuda_tier_defaults(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part, true, true),
+            cuda_tier_defaults(make_linux96g_topo(), ctx_res, true),
+            cuda_tier_defaults(make_linux96g_topo(), ctx_muse, true),
+            cuda_tier_defaults(gb10, ctx_res, true),
+            cuda_tier_defaults(gb10, ctx_muse, true),
+            cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true),
+            cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_muse, true),
+            cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_part, true),
+            cuda_tier_defaults_early(gb10, false, false, true, true, false, true),
+            cuda_tier_defaults_early(make_linux96g_topo(), false, false, true, true, false, false),
+        };
+        for (const auto& td : all_tiers) {
+            CHECK(!td.cuda_cpasync_ca);
+            CHECK(!td.wide_q6k_cpasync);
+            CHECK(!td.cuda_moe_kquant_nt512);
+            CHECK(!td.cuda_bmtp_r64);
+            CHECK(!td.cuda_bmtp_gdn_ro);
+        }
+        CHECK(count_active_cuda_tier_features(CudaTierDefaults{}) == 0);
+    }
 }
 
 void test_resolve_cuda_default_dcut_min_slope() {

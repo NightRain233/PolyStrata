@@ -1,6 +1,7 @@
 // src/poly/gdn_ro_wide_cuda.cuh - Opt-in (STRATA_POLY_CUDA_GDN_RO_WIDE=1) CUDA float4 + streaming
-// (__ldcs / __stcs) 256-thread GDN read-only verify & multi-layer commit kernels, plus bucketed
-// indirect segment-grid policy for CUDA Graph replay safety.
+// (__ldcs / __stcs) 256-thread GDN read-only verify & multi-layer commit kernels, bucketed
+// indirect segment-grid policy for CUDA Graph replay safety, and opt-in 1-step Batch-MTP read-only
+// GDN/PLE verify switch (STRATA_POLY_CUDA_GDN_RO_WIDE=bmtp|3).
 #pragma once
 
 #include "cuda_hw_topo.hpp"
@@ -26,6 +27,33 @@ inline constexpr bool resolve_cuda_gdn_ro_wide_env(const char* raw, bool autotun
     return tier_default;
 }
 
+/// Pure parser for STRATA_POLY_CUDA_GDN_RO_WIDE 1-step Batch-MTP read-only GDN/PLE verify token:
+///   nullptr / "" / "1" / other -> -1 (defer to active_cuda_tier_defaults().cuda_bmtp_gdn_ro)
+///   "bmtp" / "3" (ASCII case-insensitive) -> 1 (explicit ON; keeps cuda_gdn_ro_wide_enabled() false)
+///   "nobmtp" / "0" (ASCII case-insensitive) -> 0 (explicit OFF)
+inline int parse_cuda_bmtp_gdn_ro_env(const char* raw) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return -1;
+    using strata::poly::env::detail::ieq_literal;
+    if (ieq_literal(raw, "bmtp") || ieq_literal(raw, "3")) return 1;
+    if (ieq_literal(raw, "nobmtp") || ieq_literal(raw, "0")) return 0;
+    return -1;
+}
+
+/// Pure eligibility predicate for CUDA 1-step Batch-MTP read-only GDN/PLE verify in Engine::step() + Engine::keep_step().
+/// Requires `any_guess` so all-1-row steps stay on the cheaper direct-write path (1R+1W, 0 snapshots, 0 restores).
+inline constexpr bool compute_cuda_bmtp_gdn_ro_step_active(bool flag_on, bool stash_ready, bool has_guesses,
+                                                           bool any_guess, bool is_multi, bool split,
+                                                           bool has_next, bool has_pass, bool any_image,
+                                                           int n_seqs, int total_rows, int max_seqs,
+                                                           int max_rows) noexcept {
+    if (!flag_on || !stash_ready || !has_guesses || !any_guess || is_multi || split || has_next ||
+        has_pass || any_image) {
+        return false;
+    }
+    if (max_seqs < 1 || max_rows < 1) return false;
+    return n_seqs >= 1 && n_seqs <= max_seqs && total_rows >= 1 && total_rows <= max_rows;
+}
+
 /// Rounds `n_segs` up to the smallest bucket in {4, 8, 16, 32, 48, 64, 128, 256},
 /// clamped to min(total_rows, 256). Returns `total_rows` if `n_segs <= 0 || n_segs > total_rows`.
 inline constexpr int cuda_gdn_ro_wide_segs_bucket(int n_segs, int total_rows) noexcept {
@@ -46,12 +74,24 @@ inline void cuda_gdn_ro_wide_override(int mode) noexcept { (void) mode; }
 
 inline bool cuda_gdn_ro_wide_enabled() noexcept { return false; }
 
+inline void cuda_bmtp_gdn_ro_override(int mode) noexcept { (void) mode; }
+
+inline bool cuda_bmtp_gdn_ro_enabled() noexcept { return false; }
+
 #else
 
 namespace detail {
 inline std::atomic<int>& cuda_gdn_ro_wide_override_ref() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
+}
+inline std::atomic<int>& cuda_bmtp_gdn_ro_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+inline const char* cuda_gdn_ro_wide_env_raw() noexcept {
+    static const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_GDN_RO_WIDE");
+    return raw;
 }
 }  // namespace detail
 
@@ -67,12 +107,29 @@ inline bool cuda_gdn_ro_wide_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
     static const int env = []() noexcept {
-        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_GDN_RO_WIDE");
+        const char* v = detail::cuda_gdn_ro_wide_env_raw();
         if (!v) return -1;
         return parse_cuda_gdn_ro_wide_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
     return cuda_detail::active_cuda_tier_defaults().cuda_gdn_ro_wide;
+}
+
+/// Test override for 1-step Batch-MTP read-only GDN/PLE verify: -1 = read env / active tier default,
+/// 0 = force OFF, 1 = force ON on CUDA.
+inline void cuda_bmtp_gdn_ro_override(int mode) noexcept {
+    detail::cuda_bmtp_gdn_ro_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// True on CUDA when STRATA_POLY_CUDA_GDN_RO_WIDE=bmtp|3, or auto-promoted by
+/// active_cuda_tier_defaults().cuda_bmtp_gdn_ro when unset/"1" (default OFF on all tiers;
+/// always false on HIP/Metal/SYCL).
+inline bool cuda_bmtp_gdn_ro_enabled() noexcept {
+    const int ov = detail::cuda_bmtp_gdn_ro_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env_mode = parse_cuda_bmtp_gdn_ro_env(detail::cuda_gdn_ro_wide_env_raw());
+    if (env_mode >= 0) return env_mode != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_bmtp_gdn_ro;
 }
 
 #endif

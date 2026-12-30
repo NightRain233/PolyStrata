@@ -1536,6 +1536,10 @@ public:
     /// The most rows a step() takes as decode rows: from kStageRows on a call goes the way of a prompt batch, whose
     /// kernels round otherwise, and a sequence's tokens would no longer be the ones it gets alone.
     int step_rows_alone() const;
+    /// True when cuda_bmtp_r64_enabled() and cuda_step_r64_active() hold on CUDA (default OFF; false on HIP/Metal/SYCL).
+    bool cuda_bmtp_r64_active() const noexcept;
+    /// Effective batch-MTP verify step row cap (respecting wide RMAX > 64, opt-in BMTP R64 up to 64, or default 32).
+    int bmtp_step_row_cap() const;
     /// Maximum total rows accepted by step_multi() (clamped to multi-seq RO verify and logits/picks buffers).
     virtual int step_multi_max_rows() const { return step_rows_alone(); }
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
@@ -2324,6 +2328,7 @@ protected:
     virtual bool rows_snaps() const { return false; }
     virtual bool step_ro_verify_supported() const { return false; }
     virtual void alloc_step_ro_verify() {}
+    virtual int step_bmtp_gdn_ro_max_rows() const noexcept { return 0; }
     virtual void commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
                                        const int64_t* pos0, int n) {
         (void) seqs;
@@ -3071,6 +3076,8 @@ protected:
     void* dmalloc(size_t bytes, const char* what);
     /// Non-throwing VRAM allocation tracked in dev_allocs_; clears CUDA error and returns nullptr on OOM.
     void* try_dmalloc(size_t bytes);
+    /// Frees a buffer allocated by dmalloc()/try_dmalloc(), removes tracking, and nulls `p`.
+    void dfree_tracked(void*& p);
     /// `live`: memory that the card and the host read and write while a kernel runs (the doorbell): on HIP
     /// coherent (hipHostMallocCoherent), so the card never reads it from a cache; on CUDA all pinned memory is.
     void* hmalloc(size_t bytes, const char* what, bool live = false);
@@ -3306,7 +3313,6 @@ protected:
     size_t metal_moe_mmq_at_[7] = {};
     int metal_mmq_sized_alloc_env_ = -1;
     std::mutex metal_moe_mmq_mu_;
-    void dfree_tracked(void*& p);
     static int metal_sized_row_bucket(int need_rows, int rows) noexcept;
     bool metal_mmq_sized_alloc_enabled() const noexcept;
     int metal_mmq_target_rows(int need_rows) const noexcept;
@@ -4039,7 +4045,7 @@ protected:
     bool last_step_recorded_ = false;   ///< most recent step_windows() recorded a new graph
     double last_step_record_ms_ = 0.0;  ///< graph-recording CPU ms spent inside most recent step_windows()
     double last_record_call_ms_ = 0.0;  ///< CPU ms spent inside the latest record() / record_step() instantiation
-    bool step_ro_verify_ = false;    ///< the call under way is a multi-slot RO verify step_batch()
+    bool step_ro_verify_ = false;    ///< the call under way is a multi-slot RO verify step_batch() or CUDA BMTP RO step()
     bool in_step_batch_df2_ = false; ///< active during step_batch() so Qwen4 records DFlash2 taps into step buffer
     std::vector<int> step_batch_seqs_, step_batch_rows_, step_batch_first_;
     std::vector<int32_t> step_batch_tok_;
@@ -4095,6 +4101,8 @@ protected:
     std::vector<int64_t> step_pos0_;                           ///< start pos per sequence in step_multi()
     bool step_multi_ro_verify_ = false;                        ///< pending step_multi() awaits keep_step_multi()
     bool step_multi_has_mtp_ = false;                          ///< pending step_multi() captured native MTP hn_ / step_tok_
+    bool step_bmtp_ro_verify_ = false;                         ///< pending step(..., guesses) used CUDA BMTP GDN/PLE RO verify
+    std::vector<int32_t> step_bmtp_ro_tok_;                    ///< packed flat tokens [R] indexed by step_first_[i] + j for commit_step_ro_verify()
     int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
     float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
     poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)

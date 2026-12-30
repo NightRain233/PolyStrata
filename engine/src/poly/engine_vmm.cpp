@@ -2,6 +2,7 @@
 // KV headroom budgeting/reclaim hooks, WDDM/UMA VRAM guards, and VMM mapping/unmapping.
 #include "engine_internal.hpp"
 #include "cuda_hw_topo.hpp"
+#include "cuda_uma.hpp"
 #include "demote_reclaim.hpp"
 #include "runtime.hpp"
 #include "vmm_big_pool.hpp"
@@ -41,6 +42,11 @@
 #endif
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
+#endif
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace strata::poly {
@@ -1687,6 +1693,119 @@ size_t Engine::cuda_uma_clamp_free(size_t free_b, size_t total_b) const {
     return free_b;
 }
 
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// On Linux UMA GPUs (AMD iGPU or Linux CUDA UMA), release OS page-cache duplicates of tensors already uploaded
+// into VRAM/GTT. Only touches exact uploaded byte ranges (never touches tok_embd_, PLE tables, or cold uncached CPU experts).
+void Engine::drop_uma_uploaded_pages(bool include_cached_experts) {
+#if defined(STRATA_USE_HIP)
+    const int mode = hip_uma_drop_mode();
+    const bool active = is_hip_igpu(device_) && mode != 0 && !opt_.lock_experts;
+    const char* const label = "AMD iGPU UMA";
+#else
+    const int mode = cuda_detail::cuda_uma_drop_mode();
+    const bool active = cuda_detail::is_cuda_uma(device_) && mode != 0 && !opt_.lock_experts;
+    const char* const label = "CUDA UMA";
+#endif
+    if (!active) {
+        uma_uploaded_.clear();
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    const size_t avail = ram_available();
+    const bool evict_cache = (mode == 2) || (avail > 0 && avail < (size_t(16) << 30));
+#else
+    const bool evict_cache = true;
+    const uintptr_t tok_lo = reinterpret_cast<uintptr_t>(tok_embd_);
+    const size_t tok_bytes = (tok_embd_ && n_vocab_ > 0 && tok_row_ > 0)
+                                 ? static_cast<size_t>(n_vocab_) * tok_row_
+                                 : size_t(0);
+    const uintptr_t tok_hi = tok_bytes > 0 ? (tok_lo + tok_bytes) : uintptr_t(0);
+#endif
+    std::vector<std::pair<const uint8_t*, size_t>> spans;
+    spans.swap(uma_uploaded_);
+    if (include_cached_experts) {
+        for (const Layer& L : layers_) {
+            if (!L.moe_cache || L.exp_owned_mem) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                if (!L.slot[(size_t) e]) continue;
+                if (L.exp_gate && L.gu_bytes) spans.emplace_back(L.exp_gate + (size_t) e * L.gu_stride, L.gu_bytes);
+                if (L.exp_up && L.u_bytes) spans.emplace_back(L.exp_up + (size_t) e * L.u_stride, L.u_bytes);
+                if (L.exp_down && L.d_bytes) spans.emplace_back(L.exp_down + (size_t) e * L.d_bytes, L.d_bytes);
+            }
+        }
+    }
+    if (spans.empty()) return;
+    sync_st("uma drop");
+    size_t dropped_bytes = 0;
+    const size_t page = (size_t) std::max<long>(sysconf(_SC_PAGESIZE), 4096L);
+    for (const Shards* sh : {gg_.get(), dg_.get()}) {
+        if (!sh) continue;
+        const auto views = sh->views();
+        const auto& paths = sh->paths();
+        for (size_t vi = 0; vi < views.size(); ++vi) {
+            const uint8_t* base = (const uint8_t*) views[vi].first;
+            const size_t vlen = views[vi].second;
+            if (!base || vlen == 0) continue;
+#if defined(STRATA_USE_HIP)
+            std::vector<std::pair<size_t, size_t>> ivs;
+            for (const auto& sp : spans) {
+                if (sp.first >= base && sp.first + sp.second <= base + vlen) {
+                    const size_t a = (((size_t) (sp.first - base)) + page - 1) / page * page;
+                    const size_t b = ((size_t) (sp.first - base) + sp.second) / page * page;
+                    if (b > a) ivs.emplace_back(a, b);
+                }
+            }
+            if (ivs.empty()) continue;
+            std::sort(ivs.begin(), ivs.end());
+            std::vector<std::pair<size_t, size_t>> aligned;
+            for (const auto& iv : ivs) {
+                if (!aligned.empty() && iv.first <= aligned.back().second) {
+                    aligned.back().second = std::max(aligned.back().second, iv.second);
+                } else {
+                    aligned.push_back(iv);
+                }
+            }
+#else
+            std::vector<std::pair<size_t, size_t>> raw_ivs;
+            for (const auto& sp : spans) {
+                if (sp.first >= base && sp.first <= base + vlen &&
+                    sp.second <= static_cast<size_t>((base + vlen) - sp.first)) {
+                    const size_t raw_a = static_cast<size_t>(sp.first - base);
+                    const size_t raw_b = raw_a + sp.second;
+                    if (raw_b > raw_a) raw_ivs.emplace_back(raw_a, raw_b);
+                }
+            }
+            std::vector<std::pair<size_t, size_t>> protected_ivs;
+            if (tok_hi > tok_lo) {
+                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+                const uintptr_t view_end = base_addr + vlen;
+                if (tok_lo < view_end && tok_hi > base_addr) {
+                    const size_t p_lo = tok_lo > base_addr ? static_cast<size_t>(tok_lo - base_addr) : size_t(0);
+                    const size_t p_hi = tok_hi < view_end ? static_cast<size_t>(tok_hi - base_addr) : vlen;
+                    if (p_hi > p_lo) protected_ivs.emplace_back(p_lo, p_hi);
+                }
+            }
+            const auto aligned = poly::merge_and_page_align_inward(
+                std::move(raw_ivs), page, std::move(protected_ivs));
+            if (aligned.empty()) continue;
+#endif
+            const int fd = (evict_cache && vi < paths.size()) ? ::open(paths[vi].c_str(), O_RDONLY | O_CLOEXEC) : -1;
+            for (const auto& iv : aligned) {
+                const size_t len = iv.second - iv.first;
+                (void) madvise((void*) (base + iv.first), len, MADV_DONTNEED);
+                if (fd >= 0) (void) posix_fadvise(fd, (off_t) iv.first, (off_t) len, POSIX_FADV_DONTNEED);
+                dropped_bytes += len;
+            }
+            if (fd >= 0) ::close(fd);
+        }
+    }
+    if (evict_cache && dropped_bytes >= (size_t(64) << 20)) {
+        std::fprintf(stderr, "strata-poly: %s: evicted %.2f GiB of duplicate GGUF page cache\n",
+                     label, (double) dropped_bytes / double(1ull << 30));
+    }
+}
+#endif
+
 size_t Engine::hip_uma_guard_free_bytes(size_t free_b, bool log) const {
     const size_t shared_tax = wddm_shared_guard_tax_bytes();
     free_b = free_b > shared_tax ? free_b - shared_tax : 0;
@@ -2221,6 +2340,18 @@ int Engine::slab_grow_to(size_t target_bytes) {
     refresh_stage_uncached();
     if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
     return (int) uploads.size();
+}
+
+bool Engine::cuda_bmtp_r64_active() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return poly::cuda_bmtp_r64_enabled() && cuda_step_r64_active();
+#else
+    return false;
+#endif
+}
+
+int Engine::bmtp_step_row_cap() const {
+    return poly::compute_bmtp_step_cap(step_rows_alone(), cuda_bmtp_r64_active(), cuda_step_rmax_limit());
 }
 
 }  // namespace strata::poly

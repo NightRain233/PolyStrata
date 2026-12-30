@@ -183,6 +183,7 @@ protected:
                          const int* step_first = nullptr) override;
     bool step_ro_verify_supported() const override;
     void alloc_step_ro_verify() override;
+    int step_bmtp_gdn_ro_max_rows() const noexcept override;
     void commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
                                const int64_t* pos0, int n) override;
 #if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet (its kernels have no SYCL code)
@@ -1827,9 +1828,13 @@ private:
 #endif
     }
     int batch_ro_alloc_rows_ = 0;
+    int batch_df2_tap_rows_ = 0;
     bool batch_df2_on_ = false;
     float* batch_gdn_ro_buf_ = nullptr;
+    void maybe_alloc_bmtp_gdn_ro_post_cache();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    bool bmtp_gdn_ro_layout_ok() const noexcept;
+    bool alloc_batch_gdn_ple_ro_stash(int max_rows, bool check_vram_headroom, size_t* out_bytes = nullptr);
     std::vector<Q4BatchGdnRoLayer> h_batch_gdn_ro_;
     Q4BatchGdnRoLayer* d_batch_gdn_ro_ = nullptr;
 #if !defined(STRATA_USE_HIP)

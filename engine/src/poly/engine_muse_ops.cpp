@@ -76,8 +76,10 @@ void Engine::record_uma_uploaded(const TensorInfo& t) {
     if (engine_detail::is_hip_igpu(device_) && engine_detail::hip_uma_drop_mode() != 0)
         uma_uploaded_.emplace_back((const uint8_t*) home(t).data(t), bytes);
 #elif defined(__linux__) && !defined(STRATA_GPU_SYCL)
-    if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0)
-        uma_uploaded_.emplace_back((const uint8_t*) home(t).data(t), bytes);
+    if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0) {
+        const auto* src = (const uint8_t*) home(t).data(t);
+        if (src != tok_embd_) uma_uploaded_.emplace_back(src, bytes);
+    }
 #else
     (void) t;
 #endif

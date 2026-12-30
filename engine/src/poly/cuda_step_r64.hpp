@@ -1,5 +1,5 @@
 // src/poly/cuda_step_r64.hpp - CUDA high-concurrency decode scaling switches
-// (STRATA_POLY_CUDA_STEP_R64, STRATA_POLY_CUDA_GPU_EMBED; always false on HIP/Metal/SYCL).
+// (STRATA_POLY_CUDA_STEP_R64 including bmtp/2/nobmtp tokens, STRATA_POLY_CUDA_GPU_EMBED; always false on HIP/Metal/SYCL).
 #pragma once
 
 #include "cuda_hw_topo.hpp"
@@ -38,6 +38,29 @@ inline bool parse_cuda_flag_env(const char* v) noexcept {
     return v != nullptr && v[0] == '1';
 }
 
+/// Pure parser for STRATA_POLY_CUDA_STEP_R64 step-R64 flag (preserving backward compatibility with "1"/"0"):
+///   nullptr / "" -> -1 (defer to active_cuda_tier_defaults().cuda_step_r64)
+///   "1" / "2" / "bmtp" / "nobmtp" (ASCII case-insensitive) -> 1 (explicit ON)
+///   "0" / "0,bmtp" / other -> 0 (explicit OFF)
+inline int parse_cuda_step_r64_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return -1;
+    using strata::poly::env::detail::ieq_literal;
+    if (ieq_literal(v, "1") || ieq_literal(v, "2") || ieq_literal(v, "bmtp") || ieq_literal(v, "nobmtp")) return 1;
+    return 0;
+}
+
+/// Pure parser for STRATA_POLY_CUDA_STEP_R64 batch-MTP R64 cap-lift token:
+///   nullptr / "" / "1" / other -> -1 (defer to active_cuda_tier_defaults().cuda_bmtp_r64)
+///   "2" / "bmtp" / "0,bmtp" (ASCII case-insensitive) -> 1 (explicit ON)
+///   "0" / "nobmtp" (ASCII case-insensitive) -> 0 (explicit OFF)
+inline int parse_cuda_bmtp_r64_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return -1;
+    using strata::poly::env::detail::ieq_literal;
+    if (ieq_literal(v, "2") || ieq_literal(v, "bmtp") || ieq_literal(v, "0,bmtp")) return 1;
+    if (ieq_literal(v, "0") || ieq_literal(v, "nobmtp")) return 0;
+    return -1;
+}
+
 /// Companion wide-R CUDA kernel switches required for R=32..64 step scaling to beat the baseline 31-row cap.
 /// Kept as a name table so this change does not register companion flags owned by separate PRs.
 inline constexpr const char* kCudaStepR64CompanionEnvs[3] = {
@@ -64,7 +87,7 @@ inline bool parse_cuda_companion_env(const char* v) noexcept {
 inline bool resolve_cuda_step_r64_enabled(const char* step_env, const char* gr_planes_mma,
                                           const char* q8p_wide_tc, const char* bf16_wide_gemv,
                                           bool tier_default) noexcept {
-    if (step_env && *step_env) return parse_cuda_flag_env(step_env);
+    if (step_env && *step_env) return parse_cuda_step_r64_env(step_env) > 0;
     if (!tier_default) return false;
     if (cuda_detail::cuda_step_r64_excluded_by_companions(step_env, gr_planes_mma, q8p_wide_tc, bf16_wide_gemv,
                                                           tier_default)) {
@@ -105,6 +128,14 @@ inline std::atomic<int>& cuda_step_rmax_env_cache_ref() noexcept {
     static std::atomic<int> c{-2};  // -2 = uninit, -1 = unset/empty, >=64 = parsed explicit limit
     return c;
 }
+inline std::atomic<int>& cuda_bmtp_r64_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+inline const char* cuda_step_r64_env_raw() noexcept {
+    static const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_STEP_R64");
+    return v;
+}
 inline int parse_cuda_companion_env_tri(const char* name) noexcept {
     const char* v = strata::poly::env::env_nonempty_str(name);
     if (!v) return -1;
@@ -129,11 +160,7 @@ inline bool cuda_step_r64_enabled() noexcept {
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int ov = detail::cuda_step_r64_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int step_env = []() noexcept {
-        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_STEP_R64");
-        if (!v) return -1;
-        return parse_cuda_flag_env(v) ? 1 : 0;
-    }();
+    static const int step_env = parse_cuda_step_r64_env(detail::cuda_step_r64_env_raw());
     if (step_env >= 0) return step_env != 0;
     if (!cuda_detail::active_cuda_tier_defaults().cuda_step_r64) return false;
     static const bool any_partner_env_off = []() noexcept {
@@ -274,6 +301,42 @@ inline bool compute_cuda_step_r64_active(bool flag_enabled, bool all_cached, boo
     }
     return compute_cuda_step_r64_cap(rows, buf_rows, n_used, card_rows, max_group_slots,
                                      wlogits_rows, d_picks_rows) >= 32;
+}
+
+/// Test override for batch-MTP R64 cap lift (-1 = read env / active tier default, 0 = force off, 1 = force on on CUDA).
+inline void cuda_bmtp_r64_override(int mode) noexcept {
+    detail::cuda_bmtp_r64_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// True when STRATA_POLY_CUDA_STEP_R64=bmtp|2|0,bmtp on CUDA, or auto-promoted by
+/// active_cuda_tier_defaults().cuda_bmtp_r64 when unset/"1" (default OFF on all tiers; always false on HIP/Metal/SYCL).
+inline bool cuda_bmtp_r64_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int ov = detail::cuda_bmtp_r64_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env_mode = parse_cuda_bmtp_r64_env(detail::cuda_step_r64_env_raw());
+    if (env_mode >= 0) return env_mode != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_bmtp_r64;
+#else
+    return false;
+#endif
+}
+
+/// Pure batch-MTP verify step row cap:
+///   - When rmax_limit > kCudaStepR64MaxRows (wide RMAX mode): preserves full step_rows_alone.
+///   - Else when cuda_bmtp_r64_active is true: lifts the default 32-row cap up to min(step_rows_alone, 64).
+///   - Else (default OFF): caps at min(step_rows_alone, 32).
+inline int compute_bmtp_step_cap(int step_rows_alone, bool cuda_bmtp_r64_active,
+                                 int rmax_limit = kCudaStepR64MaxRows) noexcept {
+    if (rmax_limit > kCudaStepR64MaxRows) return step_rows_alone;
+    return cuda_bmtp_r64_active ? std::min(step_rows_alone, kCudaStepR64MaxRows) : std::min(step_rows_alone, 32);
+}
+
+/// Pure batch-MTP draft row budget for a verify step of `active_seqs` concurrent sequences.
+inline int compute_bmtp_row_budget(int step_rows_alone, int active_seqs, bool cuda_bmtp_r64_active,
+                                   int rmax_limit = kCudaStepR64MaxRows) noexcept {
+    return std::max(0, compute_bmtp_step_cap(step_rows_alone, cuda_bmtp_r64_active, rmax_limit) - active_seqs);
 }
 
 }  // namespace strata::poly

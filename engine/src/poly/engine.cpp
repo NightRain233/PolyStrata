@@ -20,6 +20,7 @@
 #include "demote_reclaim.hpp"
 #include "device_pick.hpp"
 #include "draft_graph_policy.hpp"
+#include "gdn_ro_wide_cuda.cuh"
 #include "gr_norm_q8_policy.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "host_ram_reclaim_policy.hpp"
@@ -2151,6 +2152,20 @@ void* Engine::try_dmalloc(size_t bytes) {
     return p;
 }
 
+void Engine::dfree_tracked(void*& p) {
+    if (!p) return;
+    void* ptr = p;
+    p = nullptr;
+#if defined(STRATA_GPU_METAL)
+    if (const auto it_sz = dev_alloc_sizes_.find(ptr); it_sz != dev_alloc_sizes_.end() && it_sz->second > 0)
+        metal_detail::metal_dense_i8_wcache_invalidate_range(ptr, it_sz->second);
+#endif
+    if (const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), ptr); it != dev_allocs_.end())
+        dev_allocs_.erase(it);
+    untrack_dev_alloc(ptr);
+    ck(cudaFree(ptr), "freeing device buffer");
+}
+
 void Engine::track_dev_alloc(void* ptr, size_t bytes) {
     if (!ptr || bytes == 0) return;
     auto [it, inserted] = dev_alloc_sizes_.emplace(ptr, bytes);
@@ -2316,18 +2331,6 @@ size_t Engine::metal_moe_mmq_bytes_for_rows(int cap_rows) const noexcept {
         cap_rows, n_used_, n_embd_, n_ff_exp_, prompt_q_max_,
         metal_moe_mmq_custom_moe_, metal_moe_mmq_mixed_, metal_moe_mmq_has_mqx_);
     return layout.total > 0 ? layout.total : metal_moe_mmq_total_;
-}
-
-void Engine::dfree_tracked(void*& p) {
-    if (!p) return;
-    if (const auto it_sz = dev_alloc_sizes_.find(p); it_sz != dev_alloc_sizes_.end() && it_sz->second > 0) {
-        metal_detail::metal_dense_i8_wcache_invalidate_range(p, it_sz->second);
-    }
-    const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
-    if (it != dev_allocs_.end()) dev_allocs_.erase(it);
-    untrack_dev_alloc(p);
-    ck(cudaFree(p), "freeing device buffer");
-    p = nullptr;
 }
 
 void Engine::refresh_metal_logits_host() noexcept {
@@ -6578,6 +6581,9 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
                     drop_file_pages(src, bytes);
                 }
             }
+#elif defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0 && src != tok_embd_)
+                uma_uploaded_.emplace_back(src, bytes);
 #endif
             return d;
         }
@@ -6617,6 +6623,10 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
                 });
             }
             h2d(d.p, packed.data(), out);
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+            if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0 && src != tok_embd_)
+                uma_uploaded_.emplace_back(src, bytes);
+#endif
             ++hc_fp8_count_;
             hc_fp8_orig_bytes_ += bytes;
             hc_fp8_packed_bytes_ += out;
@@ -6660,8 +6670,8 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
         if (is_hip_igpu(device_) && hip_uma_drop_mode() != 0)
             uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
 #elif defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0)
-            uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
+        if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0 && drop.p != tok_embd_)
+            uma_uploaded_.emplace_back(drop.p, bytes);
 #endif
         return d;
     }
@@ -6688,8 +6698,8 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
         if (is_hip_igpu(device_) && hip_uma_drop_mode() != 0)
             uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
 #elif defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0)
-            uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
+        if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0 && drop.p != tok_embd_)
+            uma_uploaded_.emplace_back(drop.p, bytes);
 #endif
         return d;
     }
@@ -6700,8 +6710,8 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     if (is_hip_igpu(device_) && hip_uma_drop_mode() != 0)
         uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
 #elif defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0)
-        uma_uploaded_.emplace_back((const uint8_t*) home(*t).data(*t), bytes);
+    if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0 && drop.p != tok_embd_)
+        uma_uploaded_.emplace_back(drop.p, bytes);
 #endif
     return d;
 }
@@ -6777,89 +6787,16 @@ Dev Engine::upload_hc_fp8_pair(const TensorInfo* t1, const std::string& name1, i
     quantize_into(t2, n_out2, bytes2, dst_codes + (size_t) n_out1 * (size_t) n_in, dst_scales + (size_t) n_out1);
 
     h2d(d.p, packed.data(), out);
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+    if (cuda_detail::is_cuda_uma(device_) && cuda_detail::cuda_uma_drop_mode() != 0) {
+        if (drop1.p && drop1.p != tok_embd_) uma_uploaded_.emplace_back(drop1.p, bytes1);
+        if (drop2.p && drop2.p != tok_embd_) uma_uploaded_.emplace_back(drop2.p, bytes2);
+    }
+#endif
     hc_fp8_count_ += 2;
     hc_fp8_orig_bytes_ += bytes1 + bytes2;
     hc_fp8_packed_bytes_ += out;
     return d;
-}
-#endif
-
-#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-// On Linux UMA GPUs (AMD iGPU or Linux CUDA UMA), release OS page-cache duplicates of tensors already uploaded
-// into VRAM/GTT. Only touches exact uploaded byte ranges (never touches tok_embd_, PLE tables, or cold uncached CPU experts).
-void Engine::drop_uma_uploaded_pages(bool include_cached_experts) {
-#if defined(STRATA_USE_HIP)
-    const int mode = hip_uma_drop_mode();
-    const bool active = is_hip_igpu(device_) && mode != 0 && !opt_.lock_experts;
-    const char* const label = "AMD iGPU UMA";
-#else
-    const int mode = cuda_detail::cuda_uma_drop_mode();
-    const bool active = cuda_detail::is_cuda_uma(device_) && mode != 0 && !opt_.lock_experts;
-    const char* const label = "CUDA UMA";
-#endif
-    if (!active) {
-        uma_uploaded_.clear();
-        return;
-    }
-    const size_t avail = ram_available();
-    const bool evict_cache = (mode == 2) || (avail > 0 && avail < (size_t(16) << 30));
-    std::vector<std::pair<const uint8_t*, size_t>> spans;
-    spans.swap(uma_uploaded_);
-    if (include_cached_experts) {
-        for (const Layer& L : layers_) {
-            if (!L.moe_cache || L.exp_owned_mem) continue;
-            for (int e = 0; e < n_expert_; ++e) {
-                if (!L.slot[(size_t) e]) continue;
-                if (L.exp_gate && L.gu_bytes) spans.emplace_back(L.exp_gate + (size_t) e * L.gu_stride, L.gu_bytes);
-                if (L.exp_up && L.u_bytes) spans.emplace_back(L.exp_up + (size_t) e * L.u_stride, L.u_bytes);
-                if (L.exp_down && L.d_bytes) spans.emplace_back(L.exp_down + (size_t) e * L.d_bytes, L.d_bytes);
-            }
-        }
-    }
-    if (spans.empty()) return;
-    sync_st("uma drop");
-    size_t dropped_bytes = 0;
-    const size_t page = (size_t) std::max<long>(sysconf(_SC_PAGESIZE), 4096L);
-    for (const Shards* sh : {gg_.get(), dg_.get()}) {
-        if (!sh) continue;
-        const auto views = sh->views();
-        const auto& paths = sh->paths();
-        for (size_t vi = 0; vi < views.size(); ++vi) {
-            const uint8_t* base = (const uint8_t*) views[vi].first;
-            const size_t vlen = views[vi].second;
-            if (!base || vlen == 0) continue;
-            std::vector<std::pair<size_t, size_t>> ivs;
-            for (const auto& sp : spans) {
-                if (sp.first >= base && sp.first + sp.second <= base + vlen) {
-                    const size_t a = (((size_t) (sp.first - base)) + page - 1) / page * page;
-                    const size_t b = ((size_t) (sp.first - base) + sp.second) / page * page;
-                    if (b > a) ivs.emplace_back(a, b);
-                }
-            }
-            if (ivs.empty()) continue;
-            std::sort(ivs.begin(), ivs.end());
-            std::vector<std::pair<size_t, size_t>> merged;
-            for (const auto& iv : ivs) {
-                if (!merged.empty() && iv.first <= merged.back().second) {
-                    merged.back().second = std::max(merged.back().second, iv.second);
-                } else {
-                    merged.push_back(iv);
-                }
-            }
-            const int fd = (evict_cache && vi < paths.size()) ? ::open(paths[vi].c_str(), O_RDONLY | O_CLOEXEC) : -1;
-            for (const auto& iv : merged) {
-                const size_t len = iv.second - iv.first;
-                (void) madvise((void*) (base + iv.first), len, MADV_DONTNEED);
-                if (fd >= 0) (void) posix_fadvise(fd, (off_t) iv.first, (off_t) len, POSIX_FADV_DONTNEED);
-                dropped_bytes += len;
-            }
-            if (fd >= 0) ::close(fd);
-        }
-    }
-    if (evict_cache && dropped_bytes >= (size_t(64) << 20)) {
-        std::fprintf(stderr, "strata-poly: %s: evicted %.2f GiB of duplicate GGUF page cache\n",
-                     label, (double) dropped_bytes / double(1ull << 30));
-    }
 }
 #endif
 
@@ -10305,6 +10242,9 @@ void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
     }
 #else
     fill_expert_cache();
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    drop_uma_uploaded_pages(true);
+#endif
 #endif
     invalidate_midgen_vram_poll_cache();
     trim_stage();
@@ -14434,6 +14374,10 @@ void Engine::load(const Options& o) {
         }
         const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(cur_dev);
         const bool autotune = cuda_detail::cuda_autotune_enabled();
+        const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
+        const MetaValue* early_arch = gg_->get("general.architecture");
+        const bool is_muse_glimmer =
+            early_arch && (early_arch->s == "muse-glimmer" || early_arch->s == "muse_glimmer");
         bool partial_cache_expected = false;
         bool has_expert_count = false;
         size_t early_free = 0, early_total = 0;
@@ -14443,7 +14387,9 @@ void Engine::load(const Options& o) {
             early_total = 0;
         } else {
             early_free = sizing_free_bytes(early_free);
-            early_free = cuda_detail::cuda_uma_clamp_free_current_device(early_free, early_total);
+            const bool early_uma_force = autotune && cuda_detail::is_cuda_sm121_gb10_128g_uma_early(
+                                                         topo, is_multi_gpu, false, is_muse_glimmer);
+            early_free = cuda_detail::cuda_uma_clamp_free_current_device(early_free, early_total, early_uma_force);
         }
         uint64_t gpu_weight_bytes = 0;
         uint64_t moe_layers = 0;
@@ -14487,9 +14433,6 @@ void Engine::load(const Options& o) {
             (avail_early > need_weight_plus_res) ? (avail_early - need_weight_plus_res) : 0u;
         const bool has_expert_cap = (expert_cap_ >= 0);
         const bool allow_early_mtp_q8 = opt_.gpu_experts && !opt_.dump && !has_expert_cap && has_expert_count;
-        const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
-        const MetaValue* early_arch = gg_->get("general.architecture");
-        const bool is_muse_glimmer = early_arch && (early_arch->s == "muse-glimmer" || early_arch->s == "muse_glimmer");
         const auto early_d = cuda_detail::cuda_tier_defaults_early(
             topo, is_multi_gpu, partial_cache_expected, autotune, allow_early_mtp_q8,
             cuda_detail::cuda_win8g_low_ram_enabled(), is_muse_glimmer, opt_.kv_format == KvFmt::kNvfp4, opt_.dump,
@@ -17686,6 +17629,8 @@ void Engine::reset() {
         if (step_seqs_.empty()) {
             step_win_ro_verify_tree_ = false;
             step_win_ro_verify_tree16_ = false;
+            step_bmtp_ro_verify_ = false;
+            step_bmtp_ro_tok_.clear();
             step_trees_.clear();
             step_trees16_.clear();
         }
@@ -26578,6 +26523,8 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     step_win_pos0_ = std::move(pos0);
     step_win_ro_verify_ = true;
     step_win_ro_verify_tree_ = ro_step_verify_tree_;
+    step_bmtp_ro_verify_ = false;
+    step_bmtp_ro_tok_.clear();
     if (ro_step_verify_tree_) step_trees_.assign(trees, trees + n);
     else step_trees_.clear();
     step_win_ro_verify_tree16_ = ro_step_verify_tree16_;
@@ -26865,6 +26812,26 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     std::vector<int> multi_first((size_t) n, 0);
     std::vector<int> multi_rows((size_t) n, 1);
     std::vector<int64_t> multi_pos0((size_t) n, 0);
+    bool any_image = false;
+    const int bmtp_gdn_ro_max_rows = step_bmtp_gdn_ro_max_rows();
+    if (poly::cuda_bmtp_gdn_ro_enabled() && bmtp_gdn_ro_max_rows > 0 && guesses && any_guess && !is_multi &&
+        !split_ && !next_ && !pass_) {
+        for (int i = 0; i < n && !any_image; ++i) {
+            use(seqs[i]);
+            const int m = guesses[i] >= 0 ? 2 : 1;
+            for (int j = 0; j < m; ++j) {
+                if (image_at(pos_ + j)) {
+                    any_image = true;
+                    break;
+                }
+            }
+        }
+    }
+    const bool use_bmtp_ro = poly::compute_cuda_bmtp_gdn_ro_step_active(
+        poly::cuda_bmtp_gdn_ro_enabled(), bmtp_gdn_ro_max_rows > 0, guesses != nullptr, any_guess, is_multi,
+        split_, next_ != nullptr, pass_ != nullptr, any_image, n, total_rows_check, SeqStates::kMax,
+        bmtp_gdn_ro_max_rows);
+    if (use_bmtp_ro) step_ro_verify_ = true;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Per-row KV CoW presence mask for canonical wkeys; CoW slab binding/prefix-length transitions
     // are invalidated via drop_all_recordings().
@@ -26879,14 +26846,14 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         const int m = is_multi ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
         if (pos_ + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
-        if (!is_multi && m == 2 && rec_dev_n_ > 0 && step_snap_ && next_snap_slot >= step_snap_slots_)
+        if (!is_multi && !use_bmtp_ro && m == 2 && rec_dev_n_ > 0 && step_snap_ && next_snap_slot >= step_snap_slots_)
             throw std::logic_error("step: more speculating sequences than allocated rollback snapshot slots");
         cover(pos_ + m);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         const uint8_t seq_cow = (kv_cow_bound_len() > 0) ? uint8_t{1} : uint8_t{0};
         if (seq_cow) any_cow = true;
 #endif
-        const int slot = (!is_multi && m == 2 && rec_dev_n_ > 0 && step_snap_) ? next_snap_slot++ : -1;
+        const int slot = (!is_multi && !use_bmtp_ro && m == 2 && rec_dev_n_ > 0 && step_snap_) ? next_snap_slot++ : -1;
         snap_idx[(size_t) i] = slot;
         multi_first[(size_t) i] = (int) rseq.size();
         multi_rows[(size_t) i] = m;
@@ -27184,6 +27151,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                               bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
         if (step_captures_taps()) wkey.push_back(100);
         if (is_multi || ro_verify_) wkey.push_back((is_multi ? 2 : 0) | (ro_verify_ ? 1 : 0));
+        if (step_ro_verify_) wkey.push_back(200);
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) wkey.push_back(bell_chunk);
@@ -27216,9 +27184,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 if (i == 0 || rk > max_rk) max_rk = rk;
             }
             pos_ = keep;
-            const int row_mode = is_multi ? (is_multi_mtp ? 11 : 10)
-                                          : (guesses ? (any_guess ? (1 + (int) snap_dtype_) : (5 + (int) snap_dtype_))
-                                                     : 0);
+            const int row_mode = is_multi
+                                     ? (is_multi_mtp ? 11 : 10)
+                                     : (use_bmtp_ro
+                                            ? 12
+                                            : (guesses ? (any_guess ? (1 + (int) snap_dtype_) : (5 + (int) snap_dtype_))
+                                                       : 0));
             poly::append_indirect_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), row_mode, any_cow ? 1 : 0);
         } else if (use_canon_wkey && (int) rcow.size() == R && step_wkey_uses_max_room(R)) {
             int max_rk = 0;
@@ -27228,7 +27199,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 if (i == 0 || rk > max_rk) max_rk = rk;
             }
             pos_ = keep;
-            const int row_mode = is_multi ? (is_multi_mtp ? 11 : 10) : (guesses ? (1 + (int) snap_dtype_) : 0);
+            const int row_mode =
+                is_multi ? (is_multi_mtp ? 11 : 10) : (use_bmtp_ro ? 12 : (guesses ? (1 + (int) snap_dtype_) : 0));
             poly::append_canon_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), R,
                                          rseq.data(), rsnap_slot.data(), row_mode, rcow.data());
         } else
@@ -27238,7 +27210,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 pos_ = at[(size_t) i];
                 wkey.push_back(rseq[(size_t) i]);
                 wkey.push_back(rsnap_slot[(size_t) i]);
-                wkey.push_back(is_multi ? (is_multi_mtp ? 11 : 10) : (guesses ? (1 + (int) snap_dtype_) : 0));
+                wkey.push_back(is_multi ? (is_multi_mtp ? 11 : 10)
+                                        : (use_bmtp_ro ? 12 : (guesses ? (1 + (int) snap_dtype_) : 0)));
                 for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
             }
             pos_ = keep;
@@ -27836,6 +27809,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             const int64_t keep = pos_;
             key.assign(1, R);
             if (is_multi || ro_verify_) key.push_back(-1000 - ((is_multi ? 2 : 0) | (ro_verify_ ? 1 : 0)));
+            if (step_ro_verify_) key.push_back(-2000);
             for (int i = 0; i < R; ++i) {
                 pos_ = at[(size_t) i];
                 key.push_back(rseq[(size_t) i]);
@@ -28058,6 +28032,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         step_tok_ = std::move(rtok);
         step_multi_has_mtp_ = is_multi_mtp;
         step_multi_ro_verify_ = true;
+        step_bmtp_ro_verify_ = false;
+        step_bmtp_ro_tok_.clear();
         use(home);
         step_tap_abort.settled = true;
         return;
@@ -28065,7 +28041,18 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     if (guesses) {   // keep_step() settles the positions
         step_seqs_.assign(seqs, seqs + n);
         step_rows_.assign((size_t) n, 1);
-        step_snap_idx_ = std::move(snap_idx);
+        step_bmtp_ro_verify_ = use_bmtp_ro;
+        if (use_bmtp_ro) {
+            step_first_ = std::move(multi_first);
+            step_pos0_ = std::move(multi_pos0);
+            step_bmtp_ro_tok_ = std::move(rtok);
+            step_snap_idx_.clear();
+        } else {
+            step_first_.clear();
+            step_pos0_.clear();
+            step_bmtp_ro_tok_.clear();
+            step_snap_idx_ = std::move(snap_idx);
+        }
         step_tok_.assign((size_t) 2 * n, 0);
         for (int i = 0; i < n; ++i) {
             step_rows_[(size_t) i] = guesses[i] >= 0 ? 2 : 1;
@@ -28253,6 +28240,8 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         step_win_ro_verify_ = false;
         step_win_ro_verify_tree_ = false;
         step_win_ro_verify_tree16_ = false;
+        step_bmtp_ro_verify_ = false;
+        step_bmtp_ro_tok_.clear();
         step_trees_.clear();
         step_trees16_.clear();
         hold(home);
@@ -28273,7 +28262,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
             for (size_t i = 0; i < n_seq; ++i) {
                 const int k = kept[i], m = e->step_rows_[i];
                 if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
-                if (k < m && e->rec_dev_n_ > 0) {
+                if (!e->step_bmtp_ro_verify_ && k < m && e->rec_dev_n_ > 0) {
                     const int slot = i < e->step_snap_idx_.size() ? e->step_snap_idx_[i] : -1;
                     if (slot < 0) throw std::logic_error("keep_step: missing rollback snapshot slot");
                 }
@@ -28284,6 +28273,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         // abandon_pending() cleanup.
         next_->keep_step(kept, paths);
     }
+    const bool was_bmtp_ro = step_bmtp_ro_verify_;
     const size_t dh = (size_t) draft_h_floats();
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
@@ -28337,6 +28327,10 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     }
 #endif
     if (!rows.empty()) draft_rows_of(rows.data(), toks.data(), (int) rows.size(), nullptr);
+    if (was_bmtp_ro) {
+        commit_step_ro_verify(step_seqs_.data(), step_first_.data(), kept, step_bmtp_ro_tok_.data(),
+                              step_pos0_.data(), (int) step_seqs_.size());
+    }
     int gate_offered = 0, gate_accepted = 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     const bool fuse_hn_shift =
@@ -28361,7 +28355,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         hold(step_seqs_[i]);
         float* const old_state = state_;
         // a guess that was wrong: the state after the sequence's first row, which that row left
-        if (k < m && rec_dev_n_ > 0) {
+        if (!was_bmtp_ro && k < m && rec_dev_n_ > 0) {
             const int slot = i < step_snap_idx_.size() ? step_snap_idx_[i] : -1;
             if (slot < 0) throw std::logic_error("keep_step: missing rollback snapshot slot");
             if (zero_copy_swap_active) {
@@ -28412,10 +28406,14 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     if (any_zero_copy_swapped) drop_state_baking_recordings();
     step_seqs_.clear();
     step_snap_idx_.clear();
+    step_first_.clear();
+    step_pos0_.clear();
+    step_bmtp_ro_tok_.clear();
+    step_bmtp_ro_verify_ = false;
     if (!next_ && !split_ && effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {
         record_gate_accept(gate_offered, gate_accepted);
     }
-    check_snap_overflow_and_fallback();
+    if (!was_bmtp_ro) check_snap_overflow_and_fallback();
     hold(home);
 }
 
@@ -28570,6 +28568,8 @@ void Engine::keep_step_multi(const int* kept) {
     step_tok_.clear();
     step_multi_ro_verify_ = false;
     step_multi_has_mtp_ = false;
+    step_bmtp_ro_verify_ = false;
+    step_bmtp_ro_tok_.clear();
     if (has_mtp && effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {
         record_gate_accept(gate_offered, gate_accepted);
     }

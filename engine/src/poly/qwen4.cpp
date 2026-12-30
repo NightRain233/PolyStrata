@@ -8037,6 +8037,7 @@ void Qwen4::on_loaded() {
         alloc_ro_verify();
         if (d_gdn_ro_ != nullptr) sync_st("ro_verify post-cache");
     }
+    maybe_alloc_bmtp_gdn_ro_post_cache();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Auto-enable 4-bit bit-plane LM head AFTER fill_expert_cache() when all experts are resident and >=512 MiB
@@ -16238,7 +16239,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }
 #endif
     if (in_step_batch_df2_ && df2_ && df2_tap_block_input_ && d_batch_df2_step_taps_ &&
-        il < (int) df2_tap_slot_.size() && n <= batch_ro_alloc_rows_) {
+        il < (int) df2_tap_slot_.size() && n <= batch_df2_tap_rows_) {
         const int slot = df2_tap_slot_[(size_t) il];
         if (slot >= 0) {
             const int nt = df2_->n_taps();
@@ -17633,7 +17634,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
 #endif
     dbg("l_last", il, r_, hc_dim_);
     if (in_step_batch_df2_ && df2_ && !df2_tap_block_input_ && d_batch_df2_step_taps_ &&
-        il < (int) df2_tap_slot_.size() && n <= batch_ro_alloc_rows_) {
+        il < (int) df2_tap_slot_.size() && n <= batch_df2_tap_rows_) {
         const int slot = df2_tap_slot_[(size_t) il];
         if (slot >= 0) {
             const int nt = df2_->n_taps();
@@ -21993,7 +21994,7 @@ int Qwen4::batch_df2_max_slots() const {
 int Qwen4::batch_df2_max_rows() const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (!supports_batch_df2()) return 0;
-    int lim = batch_ro_alloc_rows_ > 0 ? batch_ro_alloc_rows_ : batch_ro_max_rows();
+    int lim = batch_df2_tap_rows_ > 0 ? batch_df2_tap_rows_ : batch_ro_max_rows();
     if (scratch_ != nullptr && !two_scratch_ && buf_rows_ > 0) lim = std::min(lim, buf_rows_);
     if (wlogits_rows_ > 0) lim = std::min(lim, wlogits_rows_);
     if (d_picks_rows_ > 0) lim = std::min(lim, d_picks_rows_);
@@ -22016,226 +22017,6 @@ bool Qwen4::batch_df2_slot_ready(int seq) const {
     if (!supports_batch_df2() || seq < 0 || (size_t) seq >= df2_slot_synced_pos_.size()) return false;
     const int64_t s_pos = (seq == bound_) ? pos_ : seqs_[(size_t) seq].pos;
     return df2_slot_synced_pos_[(size_t) seq] == s_pos && df2_slot_warm_tokens_[(size_t) seq] > 0;
-#endif
-}
-
-bool Qwen4::step_ro_verify_supported() const {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-#if defined(STRATA_USE_HIP)
-    if (!supports_batch_df2()) return false;
-#else
-    if (!supports_batch_df2() && !cuda_chain_mtp_ro_needed()) return false;
-#endif
-    for (const CacheSlot& S : slots_) {
-        if (!runs(S.il)) continue;
-        const Block& B = blocks_[(size_t) S.il];
-        if (B.gdn && (!B.wqkv_gate.p || !B.beta_alpha.p)) return false;
-    }
-    return true;
-#else
-    return false;
-#endif
-}
-
-void Qwen4::alloc_step_ro_verify() {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (!step_ro_verify_supported() || d_batch_gdn_ro_ != nullptr) return;
-    const bool for_df2 = supports_batch_df2();
-#if defined(STRATA_USE_HIP)
-    if (!for_df2) return;
-#else
-    if (!for_df2 && !cuda_chain_mtp_ro_needed()) return;
-#endif
-    if (for_df2) {
-        std::string err;
-        if (!df2_->ensure_slot_rings(sequences(), err)) {
-            std::fprintf(stderr, "strata-poly: qwen4: batch DFlash2 disabled (%s)\n", err.c_str());
-            batch_df2_on_ = false;
-            return;
-        }
-        df2_slot_synced_pos_.assign((size_t) sequences(), 0);
-        df2_slot_warm_tokens_.assign((size_t) sequences(), 0);
-    }
-
-    const int ro_max = batch_ro_max_rows();
-    int count = 0;
-    for (CacheSlot& S : slots_) {
-        if (runs(S.il) && blocks_[(size_t) S.il].gdn) ++count;
-    }
-    if (count <= 0) return;
-
-    batch_gdn_ro_count_ = count;
-    const auto lay = compute_gdn_ro_pingpong_layout(ro_max, conv_dim_, v_heads_, count);
-    const size_t total_bytes = lay.one_slot_bytes;
-    batch_gdn_ro_buf_ = (float*) dmalloc(total_bytes, "batch GDN RO verify stash");
-
-    h_batch_gdn_ro_.clear();
-    h_batch_gdn_ro_.reserve((size_t) count);
-    float* cur = batch_gdn_ro_buf_;
-    for (CacheSlot& S : slots_) {
-        if (!runs(S.il) || !blocks_[(size_t) S.il].gdn) continue;
-        S.gdn_ro_idx = (int) h_batch_gdn_ro_.size();
-        Q4BatchGdnRoLayer rl{};
-        rl.past_off = (size_t) (S.past - state_);
-        rl.state_off = (size_t) (S.s - state_);
-        rl.raw_qkv = cur;
-        rl.qkv = cur + lay.raw_f;
-        rl.alpha = cur + lay.raw_f + lay.qkv_f;
-        rl.beta = cur + lay.raw_f + lay.qkv_f + lay.ab_f;
-        cur += lay.per_layer_f;
-        h_batch_gdn_ro_.push_back(rl);
-    }
-    d_batch_gdn_ro_ =
-        (Q4BatchGdnRoLayer*) dmalloc(h_batch_gdn_ro_.size() * sizeof(Q4BatchGdnRoLayer), "batch GDN RO layer table");
-    h2d(d_batch_gdn_ro_, h_batch_gdn_ro_.data(), h_batch_gdn_ro_.size() * sizeof(Q4BatchGdnRoLayer));
-
-    size_t extra_bytes = 0;
-    if (has_ple_ && runs(ple_layer_)) {
-        const size_t ple_bytes = (size_t) ro_max * (size_t) hc_dim_ * sizeof(float);
-        batch_ple_ro_in_ = (float*) dmalloc(ple_bytes, "batch PLE RO verify stash");
-        extra_bytes += ple_bytes;
-    }
-    if (for_df2) {
-        const size_t tap_bytes = (size_t) ro_max * (size_t) df2_->n_taps() * (size_t) n_embd_ * sizeof(float);
-        d_batch_df2_step_taps_ = (float*) dmalloc(tap_bytes, "batch DFlash2 step taps");
-        extra_bytes += tap_bytes;
-    }
-    batch_ro_alloc_rows_ = ro_max;
-#if !defined(STRATA_USE_HIP)
-    upgrade_step_ro_verify_pingpong();
-#endif
-
-    if (for_df2) {
-        std::fprintf(stderr,
-                     "strata-poly: qwen4: native batch DFlash2 active (%d slot rings, max_rows=%d, %.1f MiB RO stash)\n",
-                     df2_->num_slot_rings(), ro_max, (double) (total_bytes + extra_bytes) / 1048576.0);
-    } else {
-        const char* mode_str =
-            (cuda_batch_mtp_cfg_.mode == poly::CudaBatchMtpMode::kAuto)
-                ? "auto"
-                : (cuda_batch_mtp_cfg_.fixed_k == 3 ? "k=3" : "k=2");
-        std::fprintf(stderr,
-                     "strata-poly: qwen4: CUDA chained batch MTP RO-GDN/PLE verify active (mode=%s, max_rows=%d, %.1f MiB RO stash)\n",
-                     mode_str, ro_max, (double) (total_bytes + extra_bytes) / 1048576.0);
-    }
-#endif
-}
-
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-bool Qwen4::step_ro_lazy_pingpong_ready() const noexcept {
-    return d_batch_gdn_ro_ && d_batch_gdn_ro_slot1_ && batch_gdn_ro_slot_stride_f_ > 0u &&
-           ((batch_gdn_ro_slot_stride_f_ & 3u) == 0u) && !gdn_state_bf16_ && s_dim_ == 128 &&
-           !opt_.dump && poly::cuda_gdn_ro_wide_enabled();
-}
-
-void Qwen4::upgrade_step_ro_verify_pingpong() {
-    if (!d_batch_gdn_ro_ || !batch_gdn_ro_buf_ || batch_gdn_ro_slot_stride_f_ > 0 || batch_gdn_ro_count_ <= 0 ||
-        batch_ro_alloc_rows_ <= 0 || gdn_state_bf16_ || s_dim_ != 128 || opt_.dump || !poly::cuda_gdn_ro_wide_enabled())
-        return;
-    const auto lay = compute_gdn_ro_pingpong_layout(batch_ro_alloc_rows_, conv_dim_, v_heads_, batch_gdn_ro_count_);
-    size_t free_b = 0, total_b = 0;
-    if (lay.stride_f == 0 || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        free_b < 2 * lay.one_slot_bytes + (size_t(4) << 30)) {
-        (void) cudaGetLastError();
-        return;
-    }
-    for (const Q4BatchGdnRoLayer& rl : h_batch_gdn_ro_) if ((rl.state_off & 3u) != 0u) return;
-    float* new_buf = (float*) dmalloc(2 * lay.one_slot_bytes, "batch GDN RO verify ping-pong stash");
-    auto* slot1_tbl =
-        (Q4BatchGdnRoLayer*) dmalloc(h_batch_gdn_ro_.size() * sizeof(Q4BatchGdnRoLayer), "batch GDN RO slot1 table");
-    std::vector<Q4BatchGdnRoLayer> h_slot0, h_slot1;
-    build_gdn_ro_pingpong_tables(h_batch_gdn_ro_, new_buf, lay, h_slot0, h_slot1);
-    h2d(d_batch_gdn_ro_, h_slot0.data(), h_slot0.size() * sizeof(Q4BatchGdnRoLayer));
-    h2d(slot1_tbl, h_slot1.data(), h_slot1.size() * sizeof(Q4BatchGdnRoLayer));
-    h_batch_gdn_ro_ = std::move(h_slot0);
-    void* old_buf = batch_gdn_ro_buf_;
-    batch_gdn_ro_buf_ = new_buf;
-    d_batch_gdn_ro_slot1_ = slot1_tbl;
-    batch_gdn_ro_slot_stride_f_ = lay.stride_f;
-    if (const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), old_buf); it != dev_allocs_.end()) {
-        dev_allocs_.erase(it);
-    }
-    untrack_dev_alloc(old_buf);
-    (void) cudaFree(old_buf);
-}
-
-void Qwen4::flush_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot) {
-    if (entries.empty() || !d_batch_gdn_ro_ || batch_gdn_ro_count_ <= 0) return;
-    const Q4BatchGdnRoLayer* d_ro = (slot && d_batch_gdn_ro_slot1_) ? d_batch_gdn_ro_slot1_ : d_batch_gdn_ro_;
-    for (size_t base = 0; base < entries.size(); base += (size_t) Q4BatchCommitSegs::kMax) {
-        Q4BatchCommitSegs segs{};
-        pack_gdn_lazy_commit_chunk(entries, base, (size_t) Q4BatchCommitSegs::kMax, segs);
-        q4_gdn_commit_segs_all_layers(d_ro, batch_gdn_ro_count_, segs, s_dim_, v_heads_, k_heads_, st_,
-                                      /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/false);
-    }
-}
-
-void Qwen4::flush_pending_lazy_gdn_commit() {
-    last_ro_verify_slot_ = 0;
-    if (!lazy_gdn_commit_.has_pending()) return;
-    std::vector<GdnLazyCommitState::PendingSeq> pending;
-    int slot = 0;
-    if (lazy_gdn_commit_.take_all_pending(pending, slot)) flush_lazy_gdn_entries(pending, slot);
-}
-#endif
-
-void Qwen4::commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
-                                  const int64_t* pos0, int n) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (n <= 0 || !d_batch_gdn_ro_ || batch_gdn_ro_count_ <= 0) return;
-#if !defined(STRATA_USE_HIP)
-    const uint8_t cur_slot = last_ro_verify_slot_;
-    if (lazy_gdn_commit_.has_pending()) flush_pending_lazy_gdn_commit();
-    const Q4BatchGdnRoLayer* d_ro = (cur_slot && d_batch_gdn_ro_slot1_) ? d_batch_gdn_ro_slot1_ : d_batch_gdn_ro_;
-    float* state_bases[GdnLazyCommitState::kMaxSeqs] = {};
-    const bool can_lazy = step_ro_lazy_pingpong_ready() && n <= GdnLazyCommitState::kMaxSeqs && [&]() {
-        for (int i = 0; i < n; ++i) {
-            const int s = seqs[i];
-            state_bases[i] = (s == bound_) ? state_ : ((s >= 0 && s < (int) seqs_.size()) ? seqs_[(size_t) s].state : nullptr);
-        }
-        return GdnLazyCommitState::can_arm(seqs, first, kept, state_bases, n);
-    }();
-#else
-    const Q4BatchGdnRoLayer* d_ro = d_batch_gdn_ro_;
-    constexpr bool can_lazy = false;
-#endif
-    for (int base = 0; base < n; base += Q4BatchCommitSegs::kMax) {
-        Q4BatchCommitSegs segs{};
-        bool any_keep = false;
-        const int end = std::min(n, base + Q4BatchCommitSegs::kMax);
-        for (int i = base; i < end; ++i) {
-            const int s = seqs[i];
-            const int k = kept[i];
-            if (k > 0) any_keep = true;
-            const int idx = segs.n_segs++;
-            segs.first[idx] = first[i];
-            segs.keep[idx] = k;
-            segs.state_base[idx] = (s == bound_) ? state_ : seqs_[(size_t) s].state;
-        }
-        if (!any_keep) continue;
-        q4_gdn_commit_segs_all_layers(d_ro, batch_gdn_ro_count_, segs, s_dim_, v_heads_, k_heads_, st_,
-                                      gdn_state_bf16_, /*do_state=*/!can_lazy, /*do_conv=*/true);
-        if (has_ple_ && runs(ple_layer_) && batch_ple_ro_in_) {
-            const size_t ple_off = (size_t) (blocks_[(size_t) ple_layer_].ple_hist - state_);
-            q4_ple_hist_commit_segs(batch_ple_ro_in_, ple_off, segs, hc_dim_, ple_conv_k_, ple_dil_, st_);
-        }
-    }
-#if !defined(STRATA_USE_HIP)
-    if (can_lazy) (void) lazy_gdn_commit_.arm(cur_slot, seqs, first, kept, state_bases, n);
-#endif
-    if (has_ple_ && runs(ple_layer_) && batch_ple_ro_in_ && tokens != nullptr && pos0 != nullptr) {
-        for (int i = 0; i < n; ++i) {
-            const int s = seqs[i];
-            const int k = kept[i];
-            if (k <= 0 || s < 0 || (size_t) s >= ple_ring_.size()) continue;
-            auto& rg = ple_ring_[(size_t) s];
-            for (int j = 0; j < k; ++j) {
-                rg[(size_t) ((pos0[i] + j) & (kPleRing - 1))] = tokens[first[i] + j];
-            }
-        }
-    }
-#else
-    (void) seqs; (void) first; (void) kept; (void) tokens; (void) pos0; (void) n;
 #endif
 }
 

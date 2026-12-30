@@ -6,6 +6,10 @@
 //   (3) mmvq_swiglu_q8_1 parity (n_in=2048/256, n_out=512, clamp=7.0, unit & non-unit scales;
 //       ncols = 1, 8, 16, 17, 31, 32, 33, 63, 64) vs default chunked-16 reference
 //   (4) CUDA Graph capture & replay safety after warmup_wide_tc(dev)
+//   (5) Split-K=4 mmvq_swiglu_q8_1 (LOW_CTA_OCC=1) parity & CUDA Graph
+//   (6) Opt-in cuda_cpasync_ca (STRATA_POLY_Q8P_WIDE_TC=ca, cp.async.ca + 2-barrier) 0-ULP bit-exact parity vs
+//       default cg across q8p_multi_tc, q8p_swiglu_q8_1_tc, gemm_cpasync (64x64 & 128x128), and CUDA Graph capture
+#include "cuda_cpasync_ca.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -639,6 +643,310 @@ void test_swiglu_fsk4_parity(int dev, std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] (5) W2-2b Split-K=4 mmvq_swiglu_q8_1 (ncols=4..32, clamps, scales, CUDA Graph)\n");
 }
 
+void check_bit_exact_f32(const std::vector<float>& got, const std::vector<float>& ref, const char* label) {
+    if (got.size() != ref.size()) fail("check_bit_exact_f32: size mismatch");
+    size_t nans = 0;
+    const float err = max_abs_diff(got, ref, nans);
+    const bool bytes_eq = got.empty() || std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0;
+    if (nans != 0 || err != 0.0f || !bytes_eq) {
+        size_t first_idx = 0;
+        for (; first_idx < got.size(); ++first_idx) {
+            uint32_t ga = 0, ra = 0;
+            std::memcpy(&ga, &got[first_idx], sizeof(ga));
+            std::memcpy(&ra, &ref[first_idx], sizeof(ra));
+            if (ga != ra) break;
+        }
+        std::fprintf(stderr, "FAIL bit-exact %s: nans=%zu max_abs=%.3e first_diff_idx=%zu\n",
+                     label, nans, err, first_idx);
+        std::exit(1);
+    }
+}
+
+void check_bit_exact_q8_1(const std::vector<BlockQ8_1>& got, const std::vector<BlockQ8_1>& ref, const char* label) {
+    if (got.size() != ref.size()) fail("check_bit_exact_q8_1: size mismatch");
+    size_t nans = 0, byte_diffs = 0;
+    float sum_err = 0.0f;
+    const float err = max_dequant_q8_1_diff(got, ref, nans, byte_diffs, sum_err);
+    const bool bytes_eq = got.empty() || std::memcmp(got.data(), ref.data(), got.size() * sizeof(BlockQ8_1)) == 0;
+    if (nans != 0 || err != 0.0f || sum_err != 0.0f || byte_diffs != 0 || !bytes_eq) {
+        std::fprintf(stderr, "FAIL bit-exact %s: nans=%zu err=%.3e sum_err=%.3e byte_diffs=%zu\n",
+                     label, nans, err, sum_err, byte_diffs);
+        std::exit(1);
+    }
+}
+
+void test_cpasync_ca_bit_exact(int dev, std::mt19937& rng, cudaStream_t st) {
+    strata::poly::cuda_low_cta_occ_override(0);
+    // (a) q8p_multi_tc (single/multi-matrix, K=2048 & short K=256, M=1..64)
+    {
+        const int k = 2048;
+        const int ns[3] = {2048, 260, 512};
+        const float scs[3] = {1.0f, 0.75f, 1.25f};
+        const int max_c = 64;
+        uint8_t* d_w[3] = {
+            make_device_q8_planes(ns[0], k, rng, st),
+            make_device_q8_planes(ns[1], k, rng, st),
+            make_device_q8_planes(ns[2], k, rng, st),
+        };
+        float* d_x = d_upload(make_randn(static_cast<size_t>(max_c) * k, rng, 0.7f));
+        void* d_xq = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(k, 1) * static_cast<size_t>(max_c) + 4096);
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, k * max_c, 1, st);
+        ck(cudaStreamSynchronize(st), "cpasync_ca quantize x");
+
+        float* d_ref[3];
+        float* d_got[3];
+        for (int i = 0; i < 3; ++i) {
+            d_ref[i] = d_alloc<float>(static_cast<size_t>(max_c) * ns[i]);
+            d_got[i] = d_alloc<float>(static_cast<size_t>(max_c) * ns[i]);
+        }
+
+        q8::q8p_wide_tc_override(1);
+        const int ncols_list[] = {1, 4, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64};
+        for (int nc : ncols_list) {
+            q8::DecodeMat m_ref[3], m_got[3];
+            for (int i = 0; i < 3; ++i) {
+                const size_t n_el = static_cast<size_t>(nc) * ns[i];
+                ck(cudaMemsetAsync(d_ref[i], 0, n_el * sizeof(float), st), "zero ref");
+                ck(cudaMemsetAsync(d_got[i], 0, n_el * sizeof(float), st), "zero got");
+                m_ref[i] = {d_w[i], d_ref[i], ns[i], scs[i]};
+                m_got[i] = {d_w[i], d_got[i], ns[i], scs[i]};
+            }
+            strata::poly::cuda_cpasync_ca_override(0);
+            q8::mmvq_multi(m_ref, 3, d_xq, k, nc, st);
+            strata::poly::cuda_cpasync_ca_override(1);
+            q8::mmvq_multi(m_got, 3, d_xq, k, nc, st);
+            ck(cudaStreamSynchronize(st), "sync cpasync_ca mmvq_multi");
+
+            for (int i = 0; i < 3; ++i) {
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q8p_multi_tc mat=%d nc=%d", i, nc);
+                check_bit_exact_f32(d_download(d_got[i], static_cast<size_t>(nc) * ns[i]),
+                                    d_download(d_ref[i], static_cast<size_t>(nc) * ns[i]), lbl);
+            }
+        }
+
+        // Short-K (K=256 -> steps=2 < NS=3,4,8)
+        {
+            const int ks = 256, no = 260;
+            uint8_t* d_ws = make_device_q8_planes(no, ks, rng, st);
+            float* d_xs = d_upload(make_randn(static_cast<size_t>(max_c) * ks, rng, 0.7f));
+            void* d_xqs = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(ks, 1) * static_cast<size_t>(max_c) + 4096);
+            strata::kernels::native_quantize_q8_1(d_xs, d_xqs, ks * max_c, 1, st);
+            float* d_yr = d_alloc<float>(static_cast<size_t>(max_c) * no);
+            float* d_yg = d_alloc<float>(static_cast<size_t>(max_c) * no);
+            for (int nc : {4, 8, 16, 32, 64}) {
+                ck(cudaMemsetAsync(d_yr, 0, static_cast<size_t>(nc) * no * sizeof(float), st), "z yr");
+                ck(cudaMemsetAsync(d_yg, 0, static_cast<size_t>(nc) * no * sizeof(float), st), "z yg");
+                strata::poly::cuda_cpasync_ca_override(0);
+                q8::mmvq(d_ws, d_xqs, d_yr, ks, no, nc, st, 1.0f);
+                strata::poly::cuda_cpasync_ca_override(1);
+                q8::mmvq(d_ws, d_xqs, d_yg, ks, no, nc, st, 1.0f);
+                ck(cudaStreamSynchronize(st), "sync cpasync_ca short-K");
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q8p_multi_tc short-K=256 nc=%d", nc);
+                check_bit_exact_f32(d_download(d_yg, static_cast<size_t>(nc) * no),
+                                    d_download(d_yr, static_cast<size_t>(nc) * no), lbl);
+            }
+            cudaFree(d_ws);
+            cudaFree(d_xs);
+            cudaFree(d_xqs);
+            cudaFree(d_yr);
+            cudaFree(d_yg);
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            cudaFree(d_w[i]);
+            cudaFree(d_ref[i]);
+            cudaFree(d_got[i]);
+        }
+        cudaFree(d_x);
+        cudaFree(d_xq);
+    }
+
+    // (b) q8p_swiglu_q8_1_tc (K=2048 & K=256, unit & non-unit scales, M=1..64)
+    {
+        const int n_out = 512;
+        const int max_c = 64;
+        const float clamp_limit = 7.0f;
+        const int ncols_list[] = {1, 4, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64};
+        q8::q8p_wide_tc_override(1);
+        for (int n_in : {2048, 256}) {
+            uint8_t* d_gate = make_device_q8_planes(n_out, n_in, rng, st);
+            uint8_t* d_up = make_device_q8_planes(n_out, n_in, rng, st);
+            float* d_x = d_upload(make_randn(static_cast<size_t>(max_c) * n_in, rng, 0.7f));
+            void* d_xq = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(n_in, 1) * static_cast<size_t>(max_c) + 4096);
+            strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * max_c, 1, st);
+            BlockQ8_1* d_ref = d_alloc<BlockQ8_1>(static_cast<size_t>(max_c) * (n_out / 32));
+            BlockQ8_1* d_got = d_alloc<BlockQ8_1>(static_cast<size_t>(max_c) * (n_out / 32));
+            const float g_sc = (n_in == 2048) ? 1.0f : 0.85f;
+            const float u_sc = (n_in == 2048) ? 1.0f : 1.15f;
+            for (int nc : ncols_list) {
+                const size_t n_blk = static_cast<size_t>(nc) * static_cast<size_t>(n_out / 32);
+                ck(cudaMemsetAsync(d_ref, 0, n_blk * sizeof(BlockQ8_1), st), "z sw ref");
+                ck(cudaMemsetAsync(d_got, 0, n_blk * sizeof(BlockQ8_1), st), "z sw got");
+                strata::poly::cuda_cpasync_ca_override(0);
+                if (!q8::mmvq_swiglu_q8_1(d_gate, g_sc, d_up, u_sc, d_xq, d_ref, n_in, n_out, nc, clamp_limit, st)) {
+                    fail("cpasync_ca=0 mmvq_swiglu_q8_1 returned false");
+                }
+                strata::poly::cuda_cpasync_ca_override(1);
+                if (!q8::mmvq_swiglu_q8_1(d_gate, g_sc, d_up, u_sc, d_xq, d_got, n_in, n_out, nc, clamp_limit, st)) {
+                    fail("cpasync_ca=1 mmvq_swiglu_q8_1 returned false");
+                }
+                ck(cudaStreamSynchronize(st), "sync cpasync_ca swiglu");
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q8p_swiglu_q8_1_tc K=%d nc=%d", n_in, nc);
+                check_bit_exact_q8_1(d_download(d_got, n_blk), d_download(d_ref, n_blk), lbl);
+            }
+            cudaFree(d_gate);
+            cudaFree(d_up);
+            cudaFree(d_x);
+            cudaFree(d_xq);
+            cudaFree(d_ref);
+            cudaFree(d_got);
+        }
+    }
+
+    // (c) gemm_cpasync (RAW_MODE == 1 direct Q8_0 prefill GEMM, both 64x64 and 128x128 tiles)
+    {
+        const int n0 = 512, n1 = 260;
+        const int max_m = 130;
+        for (int w_cols : {256, 2048}) {
+            std::vector<BlockQ8_0> wb0, wb1;
+            make_q8_0(make_randn(static_cast<size_t>(n0) * w_cols, rng, 0.5f), n0, w_cols, wb0);
+            make_q8_0(make_randn(static_cast<size_t>(n1) * w_cols, rng, 0.5f), n1, w_cols, wb1);
+            BlockQ8_0* d_wb0 = d_upload(wb0);
+            BlockQ8_0* d_wb1 = d_upload(wb1);
+            float* d_x = d_upload(make_randn(static_cast<size_t>(max_m) * w_cols, rng, 0.7f));
+            void* d_act = d_alloc<uint8_t>(q8::act_bytes(max_m, w_cols));
+            float* d_ref0 = d_alloc<float>(static_cast<size_t>(max_m) * n0);
+            float* d_got0 = d_alloc<float>(static_cast<size_t>(max_m) * n0);
+            float* d_ref1 = d_alloc<float>(static_cast<size_t>(max_m) * n1);
+            float* d_got1 = d_alloc<float>(static_cast<size_t>(max_m) * n1);
+
+            for (q8::TileHint hint : {q8::TileHint::Tile64, q8::TileHint::Tile128}) {
+                q8::set_tile_hint(hint);
+                for (int m : {1, 7, 16, 32, 64, 130}) {
+                    q8::quantize_f32(d_x, m, w_cols, w_cols, d_act, st);
+                    ck(cudaMemsetAsync(d_ref0, 0, static_cast<size_t>(m) * n0 * sizeof(float), st), "z g ref0");
+                    ck(cudaMemsetAsync(d_got0, 0, static_cast<size_t>(m) * n0 * sizeof(float), st), "z g got0");
+                    ck(cudaMemsetAsync(d_ref1, 0, static_cast<size_t>(m) * n1 * sizeof(float), st), "z g ref1");
+                    ck(cudaMemsetAsync(d_got1, 0, static_cast<size_t>(m) * n1 * sizeof(float), st), "z g got1");
+
+                    const q8::Q80Segment s_ref[2] = {
+                        {d_wb0, n0, d_ref0, n0, 1.0f},
+                        {d_wb1, n1, d_ref1, n1, 0.85f},
+                    };
+                    const q8::Q80Segment s_got[2] = {
+                        {d_wb0, n0, d_got0, n0, 1.0f},
+                        {d_wb1, n1, d_got1, n1, 0.85f},
+                    };
+                    strata::poly::cuda_cpasync_ca_override(0);
+                    if (!q8::gemm_q8_0_segmented(s_ref, 2, w_cols, d_act, m, q8::Epilogue::Store, st)) {
+                        fail("cpasync_ca=0 gemm_q8_0_segmented returned false");
+                    }
+                    strata::poly::cuda_cpasync_ca_override(1);
+                    if (!q8::gemm_q8_0_segmented(s_got, 2, w_cols, d_act, m, q8::Epilogue::Store, st)) {
+                        fail("cpasync_ca=1 gemm_q8_0_segmented returned false");
+                    }
+                    ck(cudaStreamSynchronize(st), "sync cpasync_ca gemm_q8_0");
+
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "gemm_cpasync seg0 K=%d M=%d tile=%d", w_cols, m,
+                                  hint == q8::TileHint::Tile128 ? 128 : 64);
+                    check_bit_exact_f32(d_download(d_got0, static_cast<size_t>(m) * n0),
+                                        d_download(d_ref0, static_cast<size_t>(m) * n0), lbl);
+                    std::snprintf(lbl, sizeof(lbl), "gemm_cpasync seg1 K=%d M=%d tile=%d", w_cols, m,
+                                  hint == q8::TileHint::Tile128 ? 128 : 64);
+                    check_bit_exact_f32(d_download(d_got1, static_cast<size_t>(m) * n1),
+                                        d_download(d_ref1, static_cast<size_t>(m) * n1), lbl);
+                }
+            }
+            q8::set_tile_hint(q8::TileHint::Auto);
+            cudaFree(d_wb0);
+            cudaFree(d_wb1);
+            cudaFree(d_x);
+            cudaFree(d_act);
+            cudaFree(d_ref0);
+            cudaFree(d_got0);
+            cudaFree(d_ref1);
+            cudaFree(d_got1);
+        }
+    }
+
+    // (d) Warmup + CUDA Graph capture & replay with cpasync_ca=1 across all 4 bucket sizes (8/16/32/64)
+    {
+        const int k = 2048, n_mm = 1024, n_swi = 512;
+        uint8_t* d_w = make_device_q8_planes(n_mm, k, rng, st);
+        uint8_t* d_gate = make_device_q8_planes(n_swi, k, rng, st);
+        uint8_t* d_up = make_device_q8_planes(n_swi, k, rng, st);
+        float* d_x = d_upload(make_randn(static_cast<size_t>(64) * k, rng, 0.7f));
+        void* d_xq = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(k, 1) * 64u + 4096);
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, k * 64, 1, st);
+        float* d_y_ref = d_alloc<float>(static_cast<size_t>(64) * n_mm);
+        float* d_y_grp = d_alloc<float>(static_cast<size_t>(64) * n_mm);
+        BlockQ8_1* d_q_ref = d_alloc<BlockQ8_1>(static_cast<size_t>(64) * (n_swi / 32));
+        BlockQ8_1* d_q_grp = d_alloc<BlockQ8_1>(static_cast<size_t>(64) * (n_swi / 32));
+        ck(cudaStreamSynchronize(st), "cpasync_ca graph prep");
+
+        q8::q8p_wide_tc_override(1);
+        strata::poly::cuda_cpasync_ca_override(1);
+        q8::warm_mmvq();
+        q8::warmup_wide_tc(dev);
+
+        for (int nc : {8, 16, 32, 64}) {
+            q8::mmvq(d_w, d_xq, d_y_ref, k, n_mm, nc, st, 1.0f);
+            if (!q8::mmvq_swiglu_q8_1(d_gate, 1.0f, d_up, 1.0f, d_xq, d_q_ref, k, n_swi, nc, 7.0f, st)) {
+                fail("eager cpasync_ca=1 swiglu failed in graph test");
+            }
+            ck(cudaStreamSynchronize(st), "cpasync_ca graph eager");
+
+            ck(cudaMemsetAsync(d_y_grp, 0, static_cast<size_t>(nc) * n_mm * sizeof(float), st), "z y_grp");
+            ck(cudaMemsetAsync(d_q_grp, 0, static_cast<size_t>(nc) * (n_swi / 32) * sizeof(BlockQ8_1), st), "z q_grp");
+            ck(cudaStreamSynchronize(st), "z graph sync");
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "cpasync_ca begin capture");
+            q8::mmvq(d_w, d_xq, d_y_grp, k, n_mm, nc, st, 1.0f);
+            if (!q8::mmvq_swiglu_q8_1(d_gate, 1.0f, d_up, 1.0f, d_xq, d_q_grp, k, n_swi, nc, 7.0f, st)) {
+                fail("captured cpasync_ca=1 swiglu returned false");
+            }
+            ck(cudaStreamEndCapture(st, &graph), "cpasync_ca end capture");
+            ck(cudaGraphInstantiateWithFlags(&exec, graph, 0), "cpasync_ca inst graph");
+            ck(cudaGraphDestroy(graph), "cpasync_ca destroy graph");
+            ck(cudaGraphLaunch(exec, st), "cpasync_ca launch graph");
+            ck(cudaStreamSynchronize(st), "cpasync_ca sync graph");
+            ck(cudaGraphExecDestroy(exec), "cpasync_ca destroy exec");
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "cpasync_ca=1 graph mmvq nc=%d", nc);
+            check_bit_exact_f32(d_download(d_y_grp, static_cast<size_t>(nc) * n_mm),
+                                d_download(d_y_ref, static_cast<size_t>(nc) * n_mm), lbl);
+            std::snprintf(lbl, sizeof(lbl), "cpasync_ca=1 graph swiglu nc=%d", nc);
+            check_bit_exact_q8_1(d_download(d_q_grp, static_cast<size_t>(nc) * (n_swi / 32)),
+                                 d_download(d_q_ref, static_cast<size_t>(nc) * (n_swi / 32)), lbl);
+        }
+
+        cudaFree(d_w);
+        cudaFree(d_gate);
+        cudaFree(d_up);
+        cudaFree(d_x);
+        cudaFree(d_xq);
+        cudaFree(d_y_ref);
+        cudaFree(d_y_grp);
+        cudaFree(d_q_ref);
+        cudaFree(d_q_grp);
+    }
+
+    strata::poly::cuda_cpasync_ca_override(-1);
+    strata::poly::cuda_low_cta_occ_override(-1);
+    q8::q8p_wide_tc_override(-1);
+    q8::set_tile_hint(q8::TileHint::Auto);
+    std::printf(
+        "[PASS] (6) cuda_cpasync_ca (STRATA_POLY_Q8P_WIDE_TC=ca) 0-ULP bit-exact parity "
+        "(q8p_multi_tc, q8p_swiglu_q8_1_tc, gemm_cpasync 64/128, graph replay)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -667,6 +975,7 @@ int main() {
     test_swiglu_wide(rng, st);
     test_cuda_graph_capture(dev, rng, st);
     test_swiglu_fsk4_parity(dev, rng, st);
+    test_cpasync_ca_bit_exact(dev, rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL prefill_q8_wide_tc_test CHECKS PASSED\n");

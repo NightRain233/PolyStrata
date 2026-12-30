@@ -366,13 +366,22 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
     }
 }
 
-int cuda_uma_drop_mode() noexcept {
+namespace {
 #if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+int cuda_uma_drop_env_mode() noexcept {
     static const int env_mode = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_UMA_DROP");
         if (!v || !*v) return -1;
         return parse_cuda_uma_drop_mode(v);
     }();
+    return env_mode;
+}
+#endif
+}  // namespace
+
+int cuda_uma_drop_mode() noexcept {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+    const int env_mode = cuda_uma_drop_env_mode();
     if (env_mode >= 0) return env_mode;
     return active_cuda_tier_defaults().cuda_uma_drop ? 1 : 0;
 #else
@@ -404,9 +413,13 @@ bool is_cuda_uma(int dev) noexcept {
 #endif
 }
 
-size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b) noexcept {
+size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b, bool force_when_env_unset) noexcept {
 #if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
-    if (cuda_uma_drop_mode() == 0 || strata::poly::vram_physical_on()) return free_b;
+    if (strata::poly::vram_physical_on()) return free_b;
+    if (!resolve_cuda_uma_clamp_active(cuda_uma_drop_env_mode(), active_cuda_tier_defaults().cuda_uma_drop,
+                                       force_when_env_unset)) {
+        return free_b;
+    }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -430,6 +443,7 @@ size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b) noexcep
     return cuda_uma_effective_free_bytes(free_b, total_b, avail_b, true);
 #else
     (void) total_b;
+    (void) force_when_env_unset;
     return free_b;
 #endif
 }

@@ -4,6 +4,7 @@
 // Zero register spills, PDL-compatible, and CUDA-Graph capturable.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_batch_mtp_policy.hpp"
+#include "cuda_cpasync_ca.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "poly_env.hpp"
@@ -58,10 +59,16 @@ __device__ __forceinline__ float f4_at(float4 v, int i) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <bool USE_CA = false>
 __device__ __forceinline__ void cp16(void* smem, const void* gmem, bool pred = true) {
     const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"(sa), "l"(gmem), "r"(pred ? 16 : 0) : "memory");
+    if constexpr (USE_CA) {
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(sa), "l"(gmem), "r"(pred ? 16 : 0) : "memory");
+    } else {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(sa), "l"(gmem), "r"(pred ? 16 : 0) : "memory");
+    }
 }
 
 __device__ __forceinline__ void cp8(void* smem, const void* gmem, bool pred = true) {
@@ -106,7 +113,7 @@ constexpr int kDownSmemBytes() {
     return NS * SB + (4 * COLS + 64) * static_cast<int>(sizeof(float));
 }
 
-template <int CT, int CG, int NS, bool COL_X_MAJOR = false>
+template <int CT, int CG, int NS, bool COL_X_MAJOR = false, bool USE_CA = false>
 __global__ void __launch_bounds__(32 * CG, 2)
 q4_gr_down_q8p_splitk_kernel(const int8_t* __restrict__ w_codes, const __half* __restrict__ w_scales,
                              const Q81B* x_, float* part_,
@@ -167,12 +174,12 @@ q4_gr_down_q8p_splitk_kernel(const int8_t* __restrict__ w_codes, const __half* _
         uint8_t* sm = smem + slot * SB;
 #pragma unroll
         for (int i = tid; i < 128; i += NT) {
-            cp16(sm + (i >> 3) * STR + (i & 7) * 16, s_wc[i >> 3] + st * 128 + (i & 7) * 16);
+            cp16<USE_CA>(sm + (i >> 3) * STR + (i & 7) * 16, s_wc[i >> 3] + st * 128 + (i & 7) * 16);
         }
         if (tid < 16) cp8(sm + (16 + COLS) * STR + tid * 8, s_ws[tid] + st * 4);
 #pragma unroll
         for (int j = 0; j < AP; ++j) {
-            if (aoff[j] >= 0) cp16(sm + adst[j], xb + aoff[j] + st * 144);
+            if (aoff[j] >= 0) cp16<USE_CA>(sm + adst[j], xb + aoff[j] + st * 144);
         }
         cp_commit();
     };
@@ -321,7 +328,7 @@ constexpr int kUpSmemBytes() {
     return 2 * W_SB + COLS * 288 + 8 * COLS * static_cast<int>(sizeof(float));
 }
 
-template <int CT>
+template <int CT, bool USE_CA = false>
 __global__ void __launch_bounds__(256, 2)
 q4_gr_up_q8p_32row_q8_kernel(const int8_t* __restrict__ w_codes, const __half* __restrict__ w_scales,
                              const Q81B* lo_xq_, const float* xn_,
@@ -360,7 +367,7 @@ q4_gr_up_q8p_32row_q8_kernel(const int8_t* __restrict__ w_codes, const __half* _
 
     const uint8_t* xb = reinterpret_cast<const uint8_t*>(lo_xq + (size_t) c0 * 8u);
     const int x_chunks = nc * 18;
-    for (int i = tid; i < x_chunks; i += 256) cp16(x_buf + i * 16, xb + i * 16);
+    for (int i = tid; i < x_chunks; i += 256) cp16<USE_CA>(x_buf + i * 16, xb + i * 16);
 
     auto issue_w = [&](int kh, int slot) {
         uint8_t* dst = w_buf[slot];
@@ -372,7 +379,7 @@ q4_gr_up_q8p_32row_q8_kernel(const int8_t* __restrict__ w_codes, const __half* _
             const int sc = rw >> 5;
             const int dr = rw & 31;
             const size_t row_id = (size_t) sc * (size_t) n_embd + (size_t) (d0 + dr);
-            cp16(dst + rw * STR + ch * 16, w_codes + row_id * 256u + (size_t) kh * 128u + (size_t) ch * 16u);
+            cp16<USE_CA>(dst + rw * STR + ch * 16, w_codes + row_id * 256u + (size_t) kh * 128u + (size_t) ch * 16u);
         }
         if (tid < 128) {
             const int sc = tid >> 5;
@@ -483,14 +490,15 @@ std::atomic<int> g_override{-1};
 std::atomic<int> g_dev_supported[64] = {};
 
 // 3-state per-device SMEM opt-in cache: 0 = untested, 1 = ok, -1 = failed (never retries inside graph capture).
-std::atomic<int8_t> g_dn8_ready[64] = {};
-std::atomic<int8_t> g_dn16_ready[64] = {};
-std::atomic<int8_t> g_dn32_ready[64] = {};
-std::atomic<int8_t> g_dn64_ready[64] = {};
-std::atomic<int8_t> g_dn64_xmajor_ready[64] = {};
-std::atomic<int8_t> g_up8_ready[64] = {};
-std::atomic<int8_t> g_up16_ready[64] = {};
-std::atomic<int8_t> g_up32_ready[64] = {};
+// Index 0 = USE_CA=false (default cg), index 1 = USE_CA=true (opt-in STRATA_POLY_Q8P_WIDE_TC=ca).
+std::atomic<int8_t> g_dn8_ready[2][64] = {};
+std::atomic<int8_t> g_dn16_ready[2][64] = {};
+std::atomic<int8_t> g_dn32_ready[2][64] = {};
+std::atomic<int8_t> g_dn64_ready[2][64] = {};
+std::atomic<int8_t> g_dn64_xmajor_ready[2][64] = {};
+std::atomic<int8_t> g_up8_ready[2][64] = {};
+std::atomic<int8_t> g_up16_ready[2][64] = {};
+std::atomic<int8_t> g_up32_ready[2][64] = {};
 
 template <typename Fn>
 bool opt_in_smem_once(int dev, std::atomic<int8_t> (&state)[64], Fn kernel, int bytes) noexcept {
@@ -508,23 +516,92 @@ bool opt_in_smem_once(int dev, std::atomic<int8_t> (&state)[64], Fn kernel, int 
     return true;
 }
 
-bool ensure_down_smem(int dev, int tier) noexcept {
+template <bool USE_CA>
+bool ensure_down_smem_t(int dev, int tier) noexcept {
+    constexpr int idx = USE_CA ? 1 : 0;
     switch (tier) {
-    case 0: return opt_in_smem_once(dev, g_dn8_ready, q4_gr_down_q8p_splitk_kernel<1, 1, 3>, kDownSmemBytes<1, 1, 3>());
-    case 1: return opt_in_smem_once(dev, g_dn16_ready, q4_gr_down_q8p_splitk_kernel<1, 2, 3>, kDownSmemBytes<1, 2, 3>());
-    case 2: return opt_in_smem_once(dev, g_dn32_ready, q4_gr_down_q8p_splitk_kernel<2, 2, 3>, kDownSmemBytes<2, 2, 3>());
+    case 0:
+        return opt_in_smem_once(dev, g_dn8_ready[idx], q4_gr_down_q8p_splitk_kernel<1, 1, 3, false, USE_CA>,
+                                kDownSmemBytes<1, 1, 3>());
+    case 1:
+        return opt_in_smem_once(dev, g_dn16_ready[idx], q4_gr_down_q8p_splitk_kernel<1, 2, 3, false, USE_CA>,
+                                kDownSmemBytes<1, 2, 3>());
+    case 2:
+        return opt_in_smem_once(dev, g_dn32_ready[idx], q4_gr_down_q8p_splitk_kernel<2, 2, 3, false, USE_CA>,
+                                kDownSmemBytes<2, 2, 3>());
     case 4:
-        return opt_in_smem_once(dev, g_dn64_xmajor_ready, q4_gr_down_q8p_splitk_kernel<2, 4, 3, true>,
+        return opt_in_smem_once(dev, g_dn64_xmajor_ready[idx], q4_gr_down_q8p_splitk_kernel<2, 4, 3, true, USE_CA>,
                                 kDownSmemBytes<2, 4, 3>());
-    default: return opt_in_smem_once(dev, g_dn64_ready, q4_gr_down_q8p_splitk_kernel<2, 4, 3>, kDownSmemBytes<2, 4, 3>());
+    default:
+        return opt_in_smem_once(dev, g_dn64_ready[idx], q4_gr_down_q8p_splitk_kernel<2, 4, 3, false, USE_CA>,
+                                kDownSmemBytes<2, 4, 3>());
     }
 }
 
-bool ensure_up_smem(int dev, int tier) noexcept {
+bool ensure_down_smem(int dev, int tier, bool use_ca) noexcept {
+    return use_ca ? ensure_down_smem_t<true>(dev, tier) : ensure_down_smem_t<false>(dev, tier);
+}
+
+template <bool USE_CA>
+bool ensure_up_smem_t(int dev, int tier) noexcept {
+    constexpr int idx = USE_CA ? 1 : 0;
     switch (tier) {
-    case 0: return opt_in_smem_once(dev, g_up8_ready, q4_gr_up_q8p_32row_q8_kernel<1>, kUpSmemBytes<1>());
-    case 1: return opt_in_smem_once(dev, g_up16_ready, q4_gr_up_q8p_32row_q8_kernel<2>, kUpSmemBytes<2>());
-    default: return opt_in_smem_once(dev, g_up32_ready, q4_gr_up_q8p_32row_q8_kernel<4>, kUpSmemBytes<4>());
+    case 0: return opt_in_smem_once(dev, g_up8_ready[idx], q4_gr_up_q8p_32row_q8_kernel<1, USE_CA>, kUpSmemBytes<1>());
+    case 1: return opt_in_smem_once(dev, g_up16_ready[idx], q4_gr_up_q8p_32row_q8_kernel<2, USE_CA>, kUpSmemBytes<2>());
+    default: return opt_in_smem_once(dev, g_up32_ready[idx], q4_gr_up_q8p_32row_q8_kernel<4, USE_CA>, kUpSmemBytes<4>());
+    }
+}
+
+bool ensure_up_smem(int dev, int tier, bool use_ca) noexcept {
+    return use_ca ? ensure_up_smem_t<true>(dev, tier) : ensure_up_smem_t<false>(dev, tier);
+}
+
+template <bool USE_CA>
+void launch_down_splitk_t(int tier, dim3 grid_dn, cudaStream_t stream,
+                          const int8_t* w_codes, const __half* w_scales,
+                          const Q81B* x_c, float* scratch,
+                          int n_out, int hc_dim, int chunk, int split_k) {
+    if (tier == 0) {
+        launch_pdl(q4_gr_down_q8p_splitk_kernel<1, 1, 3, false, USE_CA>, grid_dn, dim3(32),
+                   static_cast<size_t>(kDownSmemBytes<1, 1, 3>()), stream,
+                   w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
+    } else if (tier == 1) {
+        launch_pdl(q4_gr_down_q8p_splitk_kernel<1, 2, 3, false, USE_CA>, grid_dn, dim3(64),
+                   static_cast<size_t>(kDownSmemBytes<1, 2, 3>()), stream,
+                   w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
+    } else if (tier == 2) {
+        launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 2, 3, false, USE_CA>, grid_dn, dim3(64),
+                   static_cast<size_t>(kDownSmemBytes<2, 2, 3>()), stream,
+                   w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
+    } else {
+        launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 4, 3, false, USE_CA>, grid_dn, dim3(128),
+                   static_cast<size_t>(kDownSmemBytes<2, 4, 3>()), stream,
+                   w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
+    }
+}
+
+template <bool USE_CA>
+void launch_up_32row_t(int tier, bool use_low_cta_occ_up, unsigned grid_x, cudaStream_t stream,
+                       const int8_t* w_codes, const __half* w_scales,
+                       const Q81B* lo_q, const float* xn, float* mixed, Q81B* mix_q,
+                       int n_embd, int rows) {
+    if (use_low_cta_occ_up) {
+        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<1, USE_CA>, dim3(grid_x, 2u), dim3(256),
+                   static_cast<size_t>(kUpSmemBytes<1>()), stream,
+                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
+    } else if (tier == 0) {
+        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<1, USE_CA>, dim3(grid_x, 1u), dim3(256),
+                   static_cast<size_t>(kUpSmemBytes<1>()), stream,
+                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
+    } else if (tier == 1) {
+        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<2, USE_CA>, dim3(grid_x, 1u), dim3(256),
+                   static_cast<size_t>(kUpSmemBytes<2>()), stream,
+                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
+    } else {
+        const unsigned grid_y = static_cast<unsigned>((rows + 31) / 32);
+        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<4, USE_CA>, dim3(grid_x, grid_y), dim3(256),
+                   static_cast<size_t>(kUpSmemBytes<4>()), stream,
+                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
     }
 }
 
@@ -628,14 +705,24 @@ bool q4_gr_planes_mma_warmup(int dev) {
         restore = true;
     }
     bool ok = true;
-    ok = ensure_down_smem(dev, 0) && ok;
-    ok = ensure_down_smem(dev, 1) && ok;
-    ok = ensure_down_smem(dev, 2) && ok;
-    ok = ensure_down_smem(dev, 3) && ok;
-    ok = ensure_down_smem(dev, 4) && ok;
-    ok = ensure_up_smem(dev, 0) && ok;
-    ok = ensure_up_smem(dev, 1) && ok;
-    ok = ensure_up_smem(dev, 2) && ok;
+    ok = ensure_down_smem(dev, 0, false) && ok;
+    ok = ensure_down_smem(dev, 1, false) && ok;
+    ok = ensure_down_smem(dev, 2, false) && ok;
+    ok = ensure_down_smem(dev, 3, false) && ok;
+    ok = ensure_down_smem(dev, 4, false) && ok;
+    ok = ensure_up_smem(dev, 0, false) && ok;
+    ok = ensure_up_smem(dev, 1, false) && ok;
+    ok = ensure_up_smem(dev, 2, false) && ok;
+    if (cuda_cpasync_ca_enabled()) {
+        ok = ensure_down_smem(dev, 0, true) && ok;
+        ok = ensure_down_smem(dev, 1, true) && ok;
+        ok = ensure_down_smem(dev, 2, true) && ok;
+        ok = ensure_down_smem(dev, 3, true) && ok;
+        ok = ensure_down_smem(dev, 4, true) && ok;
+        ok = ensure_up_smem(dev, 0, true) && ok;
+        ok = ensure_up_smem(dev, 1, true) && ok;
+        ok = ensure_up_smem(dev, 2, true) && ok;
+    }
     if (restore) {
         (void) cudaSetDevice(prev);
         (void) cudaGetLastError();
@@ -668,13 +755,14 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
     if (static_cast<size_t>(first_chunk) * static_cast<size_t>(n_out) > scratch_floats) return false;
 
     // Validate dynamic SMEM readiness for all chunk tiers needed by `rows` before launching anything.
+    const bool use_ca = cuda_cpasync_ca_enabled();
     const int first_tier = down_tier_for_chunk(first_chunk);
-    if (!ensure_down_smem(dev, first_tier)) return false;
+    if (!ensure_down_smem(dev, first_tier, use_ca)) return false;
     if (rows > 64) {
         const int tail = rows % 64;
         if (tail > 0) {
             const int tail_tier = down_tier_for_chunk(tail);
-            if (tail_tier != first_tier && !ensure_down_smem(dev, tail_tier)) return false;
+            if (tail_tier != first_tier && !ensure_down_smem(dev, tail_tier, use_ca)) return false;
         }
     }
 
@@ -689,7 +777,7 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
     // n_col_chunks CTAs of each (tile, sk) concurrently so w_codes/w_scales stay 1x-read in L2.
     if (rows > 64 && rows <= 256 && cuda_batch_mtp_wide_enabled() &&
         static_cast<size_t>(rows) * static_cast<size_t>(n_out) <= scratch_floats &&
-        ensure_down_smem(dev, 4)) {
+        ensure_down_smem(dev, 4, use_ca)) {
         int split_k = 16;
         while (split_k > 1 &&
                ((steps_total % split_k) != 0 ||
@@ -700,9 +788,15 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
         const int n_col_chunks = (rows + 63) >> 6;
         const dim3 grid_dn(static_cast<unsigned>(n_col_chunks), static_cast<unsigned>(n_tiles16),
                            static_cast<unsigned>(split_k));
-        launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 4, 3, true>, grid_dn, dim3(128),
-                   static_cast<size_t>(kDownSmemBytes<2, 4, 3>()), cs(stream),
-                   w_codes, w_scales, x_base, scratch, n_out, hc_dim, rows, split_k);
+        if (use_ca) {
+            launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 4, 3, true, true>, grid_dn, dim3(128),
+                       static_cast<size_t>(kDownSmemBytes<2, 4, 3>()), cs(stream),
+                       w_codes, w_scales, x_base, scratch, n_out, hc_dim, rows, split_k);
+        } else {
+            launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 4, 3, true, false>, grid_dn, dim3(128),
+                       static_cast<size_t>(kDownSmemBytes<2, 4, 3>()), cs(stream),
+                       w_codes, w_scales, x_base, scratch, n_out, hc_dim, rows, split_k);
+        }
         launched("q4_gr_down_q8p_splitk_wide");
 
         float* inj_base = (has_inject && inject != nullptr) ? inject : nullptr;
@@ -735,22 +829,12 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
 
         const dim3 grid_dn(static_cast<unsigned>(n_tiles16), static_cast<unsigned>(split_k), 1u);
         const int tier = down_tier_for_chunk(chunk);
-        if (tier == 0) {
-            launch_pdl(q4_gr_down_q8p_splitk_kernel<1, 1, 3>, grid_dn, dim3(32),
-                       static_cast<size_t>(kDownSmemBytes<1, 1, 3>()), cs(stream),
-                       w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
-        } else if (tier == 1) {
-            launch_pdl(q4_gr_down_q8p_splitk_kernel<1, 2, 3>, grid_dn, dim3(64),
-                       static_cast<size_t>(kDownSmemBytes<1, 2, 3>()), cs(stream),
-                       w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
-        } else if (tier == 2) {
-            launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 2, 3>, grid_dn, dim3(64),
-                       static_cast<size_t>(kDownSmemBytes<2, 2, 3>()), cs(stream),
-                       w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
+        if (use_ca) {
+            launch_down_splitk_t<true>(tier, grid_dn, cs(stream), w_codes, w_scales, x_c, scratch,
+                                       n_out, hc_dim, chunk, split_k);
         } else {
-            launch_pdl(q4_gr_down_q8p_splitk_kernel<2, 4, 3>, grid_dn, dim3(128),
-                       static_cast<size_t>(kDownSmemBytes<2, 4, 3>()), cs(stream),
-                       w_codes, w_scales, x_c, scratch, n_out, hc_dim, chunk, split_k);
+            launch_down_splitk_t<false>(tier, grid_dn, cs(stream), w_codes, w_scales, x_c, scratch,
+                                        n_out, hc_dim, chunk, split_k);
         }
         launched("q4_gr_down_q8p_splitk");
 
@@ -785,10 +869,11 @@ bool q4_gr_planes_up_gate_mean_q8(const void* w_planes, const void* lo_xq, const
         return false;
     }
 
+    const bool use_ca = cuda_cpasync_ca_enabled();
     const bool use_low_cta_occ_up =
-        cuda_low_cta_occ_enabled() && rows > 8 && rows <= 16 && ensure_up_smem(dev, 0);
+        cuda_low_cta_occ_enabled() && rows > 8 && rows <= 16 && ensure_up_smem(dev, 0, use_ca);
     const int tier = use_low_cta_occ_up ? 0 : up_tier_for_rows(rows);
-    if (!use_low_cta_occ_up && !ensure_up_smem(dev, tier)) return false;
+    if (!use_low_cta_occ_up && !ensure_up_smem(dev, tier, use_ca)) return false;
 
     const int8_t* w_codes = static_cast<const int8_t*>(w_planes);
     const __half* w_scales = reinterpret_cast<const __half*>(
@@ -797,23 +882,12 @@ bool q4_gr_planes_up_gate_mean_q8(const void* w_planes, const void* lo_xq, const
     Q81B* mix_q = static_cast<Q81B*>(mixed_xq);
     const unsigned grid_x = static_cast<unsigned>(n_embd >> 5);
 
-    if (use_low_cta_occ_up) {
-        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<1>, dim3(grid_x, 2u), dim3(256),
-                   static_cast<size_t>(kUpSmemBytes<1>()), cs(stream),
-                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
-    } else if (tier == 0) {
-        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<1>, dim3(grid_x, 1u), dim3(256),
-                   static_cast<size_t>(kUpSmemBytes<1>()), cs(stream),
-                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
-    } else if (tier == 1) {
-        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<2>, dim3(grid_x, 1u), dim3(256),
-                   static_cast<size_t>(kUpSmemBytes<2>()), cs(stream),
-                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
+    if (use_ca) {
+        launch_up_32row_t<true>(tier, use_low_cta_occ_up, grid_x, cs(stream), w_codes, w_scales, lo_q, xn, mixed,
+                                mix_q, n_embd, rows);
     } else {
-        const unsigned grid_y = static_cast<unsigned>((rows + 31) / 32);
-        launch_pdl(q4_gr_up_q8p_32row_q8_kernel<4>, dim3(grid_x, grid_y), dim3(256),
-                   static_cast<size_t>(kUpSmemBytes<4>()), cs(stream),
-                   w_codes, w_scales, lo_q, xn, mixed, mix_q, n_embd, rows);
+        launch_up_32row_t<false>(tier, use_low_cta_occ_up, grid_x, cs(stream), w_codes, w_scales, lo_q, xn, mixed,
+                                 mix_q, n_embd, rows);
     }
     launched("q4_gr_up_q8p_32row_q8");
     return true;

@@ -9,6 +9,7 @@
 //
 // Usage: poly_moe_grouped_test [--bench] [--bench-q3] [--bench-only]   (exit 0: pass; 77: no GPU; 1: failure)
 #include "moe_grouped.hpp"
+#include "poly_env.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -419,10 +420,10 @@ void run_bench(const FormatCase& fc, int n_tok, std::mt19937& rng, cudaStream_t 
 void test_tiled_default_off() {
     p::poly_moe_fused_set_tiled(-1);
     const char* env = std::getenv("STRATA_POLY_CUDA_MOE_TILED");
-    const bool env_is_one = (env != nullptr && std::strcmp(env, "1") == 0);
+    const int parsed = p::parse_cuda_moe_tiled_env(env);
     const bool got_default = p::poly_moe_fused_tiled_enabled();
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    const bool want_default = env_is_one;
+    const bool want_default = (parsed >= 0) ? (parsed != 0) : false;
     if (got_default != want_default) {
         std::printf("%-58s got=%d want=%d  FAIL\n", "tiled default-off env check", got_default ? 1 : 0, want_default ? 1 : 0);
         ++g_failures;
@@ -443,12 +444,82 @@ void test_tiled_default_off() {
         std::printf("%-58s on=1 off=0 restored=%d  ok\n", "tiled override api (-1/0/1)", got_restored ? 1 : 0);
     }
 #else
-    (void) env_is_one;
+    (void) parsed;
     if (got_default) {
         std::printf("%-58s got=1 want=0 (non-CUDA)  FAIL\n", "tiled default-off non-CUDA check");
         ++g_failures;
     } else {
         std::printf("%-58s got=0 (non-CUDA)  ok\n", "tiled default-off non-CUDA check");
+    }
+#endif
+}
+
+void test_kquant_nt512_default_off() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("%-58s FAIL\n", msg);
+            ++g_failures;
+        }
+    };
+    chk(p::parse_cuda_moe_tiled_env(nullptr) == -1, "parse_cuda_moe_tiled_env(nullptr) == -1");
+    chk(p::parse_cuda_moe_tiled_env("") == -1, "parse_cuda_moe_tiled_env(\"\") == -1");
+    chk(p::parse_cuda_moe_tiled_env("1") == 1, "parse_cuda_moe_tiled_env(\"1\") == 1");
+    chk(p::parse_cuda_moe_tiled_env("nt512") == 1, "parse_cuda_moe_tiled_env(\"nt512\") == 1");
+    chk(p::parse_cuda_moe_tiled_env("2") == 1, "parse_cuda_moe_tiled_env(\"2\") == 1");
+    chk(p::parse_cuda_moe_tiled_env("nont512") == 1, "parse_cuda_moe_tiled_env(\"nont512\") == 1");
+    chk(p::parse_cuda_moe_tiled_env("0,nt512") == 0, "parse_cuda_moe_tiled_env(\"0,nt512\") == 0");
+    chk(p::parse_cuda_moe_tiled_env("nt512_only") == 0, "parse_cuda_moe_tiled_env(\"nt512_only\") == 0");
+    chk(p::parse_cuda_moe_tiled_env("0") == 0, "parse_cuda_moe_tiled_env(\"0\") == 0");
+
+    chk(p::parse_cuda_moe_kquant_nt512_env(nullptr) == -1, "parse_cuda_moe_kquant_nt512_env(nullptr) == -1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("") == -1, "parse_cuda_moe_kquant_nt512_env(\"\") == -1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("1") == -1, "parse_cuda_moe_kquant_nt512_env(\"1\") == -1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("nt512") == 1, "parse_cuda_moe_kquant_nt512_env(\"nt512\") == 1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("NT512") == 1, "parse_cuda_moe_kquant_nt512_env(\"NT512\") == 1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("2") == 1, "parse_cuda_moe_kquant_nt512_env(\"2\") == 1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("0,nt512") == 1, "parse_cuda_moe_kquant_nt512_env(\"0,nt512\") == 1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("nt512_only") == 1, "parse_cuda_moe_kquant_nt512_env(\"nt512_only\") == 1");
+    chk(p::parse_cuda_moe_kquant_nt512_env("nont512") == 0, "parse_cuda_moe_kquant_nt512_env(\"nont512\") == 0");
+    chk(p::parse_cuda_moe_kquant_nt512_env("0") == 0, "parse_cuda_moe_kquant_nt512_env(\"0\") == 0");
+
+    p::poly_moe_fused_set_kquant_nt512(-1);
+    const bool got_default = p::poly_moe_fused_kquant_nt512_enabled();
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    const char* env = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_MOE_TILED");
+    const int parsed = p::parse_cuda_moe_kquant_nt512_env(env);
+    const bool want_default = (parsed >= 0) ? (parsed != 0) : false;
+    if (got_default != want_default) {
+        std::printf("%-58s got=%d want=%d  FAIL\n", "kquant_nt512 default-off env check",
+                    got_default ? 1 : 0, want_default ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=%d (env=%s)  ok\n", "kquant_nt512 default-off env check",
+                    got_default ? 1 : 0, env ? env : "<unset>");
+    }
+    p::poly_moe_fused_set_kquant_nt512(1);
+    const bool got_on = p::poly_moe_fused_kquant_nt512_enabled();
+    p::poly_moe_fused_set_kquant_nt512(0);
+    const bool got_off = p::poly_moe_fused_kquant_nt512_enabled();
+    p::poly_moe_fused_set_kquant_nt512(-1);
+    const bool got_restored = p::poly_moe_fused_kquant_nt512_enabled();
+    if (!got_on || got_off || got_restored != want_default) {
+        std::printf("%-58s on=%d off=%d restored=%d  FAIL\n", "kquant_nt512 override api (-1/0/1)",
+                    got_on ? 1 : 0, got_off ? 1 : 0, got_restored ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s on=1 off=0 restored=%d  ok\n", "kquant_nt512 override api (-1/0/1)",
+                    got_restored ? 1 : 0);
+    }
+#else
+    p::poly_moe_fused_set_kquant_nt512(1);
+    const bool got_forced = p::poly_moe_fused_kquant_nt512_enabled();
+    p::poly_moe_fused_set_kquant_nt512(-1);
+    if (got_default || got_forced) {
+        std::printf("%-58s default=%d forced=%d want=0 (non-CUDA)  FAIL\n",
+                    "kquant_nt512 default-off non-CUDA check", got_default ? 1 : 0, got_forced ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=0 (non-CUDA)  ok\n", "kquant_nt512 default-off non-CUDA check");
     }
 #endif
 }
@@ -2522,6 +2593,128 @@ void run_hybrid_tc_stream_release_loop_test(std::mt19937& rng) {
     for (void* b : blobs) cudaFree(b);
     cudaFree(d_x); cudaFree(d_ids); cudaFree(d_xq); cudaFree(d_hq); cudaFree(d_grp); cudaFree(d_out);
 }
+
+void run_kquant_nt512_parity_suite(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 512, n_pool = 16;
+    const int max_n = 64;
+    const int max_rr = max_n * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const int kNs[] = {1, 4, 8, 32, 64};
+    const FormatCase kFmts[] = {
+        {8,  8,  "Q8_0"},
+        {12, 14, "Q4_K+Q6_K"},
+        {13, 13, "Q5_K"},
+        {14, 14, "Q6_K"},
+        {21, 21, "IQ3_S"},
+        {12, 21, "Q4_K+IQ3_S"},
+        {21, 14, "IQ3_S+Q6_K"},
+    };
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_got = nullptr;
+    float *d_out_ref = nullptr, *d_out_got = nullptr;
+    int32_t* d_ids = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "kq512 xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "kq512 hq");
+    ck(cudaMalloc(&d_grp_ref, grp_cap), "kq512 grp_ref");
+    ck(cudaMalloc(&d_grp_got, grp_cap), "kq512 grp_got");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "kq512 out_ref");
+    ck(cudaMalloc(&d_out_got, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "kq512 out_got");
+    ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "kq512 ids");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+    p::poly_moe_fused_set_q3_opt(0);
+    for (const FormatCase& fc : kFmts) {
+        const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+        const size_t gu2 = 2 * gu_bytes;
+        const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+        std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+        for (int b = 0; b < n_pool; ++b) {
+            auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(gu2 + d_bytes);
+            std::memcpy(blob.data(), wg.data(), gu_bytes);
+            std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+            std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+            d_blobs[static_cast<size_t>(b)] = upload(blob);
+        }
+        std::vector<void*> h_table(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+        const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+        for (int n_tok : kNs) {
+            const int rr = n_tok * n_used;
+            const auto h_ids = make_skew_ids(n_tok, n_used, rng);
+            ck(cudaMemcpyAsync(d_ids, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st),
+               "h2d kq512 ids");
+            p::PolyMoeFusedArgs fa;
+            fa.table = d_table;
+            fa.ids = d_ids;
+            fa.up_off = gu_bytes;
+            fa.down_off = gu2;
+            fa.xq = d_xq;
+            fa.hq = d_hq;
+            fa.grp_bytes = grp_cap;
+            fa.clamp_limit = inf;
+            fa.n_tok = n_tok;
+            fa.n_used = n_used;
+            fa.n_embd = n_embd;
+            fa.n_ff = n_ff;
+
+            for (int tiled_mode : {0, 1}) {
+                p::poly_moe_fused_set_nt512(-1);
+                p::poly_moe_fused_set_force_group(-1);
+                p::poly_moe_fused_set_tiled(tiled_mode);
+
+                p::poly_moe_fused_set_kquant_nt512(0);
+                fa.out = d_out_ref;
+                fa.grp_buf = d_grp_ref;
+                ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "kq512 zero ref");
+                if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                    std::fprintf(stderr, "poly_moe_fused_run(kq_nt512=0) returned false for %s\n", fc.name);
+                    ++g_failures;
+                    continue;
+                }
+                const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+                p::poly_moe_fused_set_kquant_nt512(1);
+                fa.out = d_out_got;
+                fa.grp_buf = d_grp_got;
+                ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "kq512 zero got");
+                if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                    std::fprintf(stderr, "poly_moe_fused_run(kq_nt512=1) returned false for %s\n", fc.name);
+                    ++g_failures;
+                    continue;
+                }
+                const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+                const std::string tag = std::string("KQ_NT512 ") + fc.name + " n=" + std::to_string(n_tok) +
+                                        " tiled=" + std::to_string(tiled_mode) + " (0-ULP)";
+                check_compare(tag, ref, got, true);
+            }
+        }
+
+        cudaFree(const_cast<void**>(d_table));
+        for (void* b : d_blobs) cudaFree(b);
+    }
+
+    p::poly_moe_fused_set_q3_opt(-1);
+    p::poly_moe_fused_set_kquant_nt512(-1);
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_ref); cudaFree(d_grp_got);
+    cudaFree(d_out_ref); cudaFree(d_out_got); cudaFree(d_ids);
+}
 #endif
 
 }  // namespace
@@ -2547,6 +2740,7 @@ int main(int argc, char** argv) {
     const float inf = std::numeric_limits<float>::infinity();
 
     test_tiled_default_off();
+    test_kquant_nt512_default_off();
     test_q3_opt_default_off();
     test_hybrid_tc_default_off();
 
@@ -2682,6 +2876,7 @@ int main(int argc, char** argv) {
         run_tiled_wide4096_test(rng, st);
         run_tiled_max_smem_sgrid_test(rng, st);
         run_q3_opt_parity_suite(rng, st);
+        run_kquant_nt512_parity_suite(rng, st);
 #endif
     }
 

@@ -2154,8 +2154,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         if (guessing) {
             // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
             guess.assign(live.size(), -1);
-            const int step_cap = (engine.cuda_step_rmax_limit() > 64) ? engine.step_rows_alone()
-                                                                      : std::min(engine.step_rows_alone(), 32);
+            const int step_cap = engine.bmtp_step_row_cap();
             const int row_budget = std::max(0, step_cap - (int) live.size());
             const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
             if (cap > 0 && !live.empty()) {

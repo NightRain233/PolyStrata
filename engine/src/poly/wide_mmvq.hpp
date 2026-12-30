@@ -1,6 +1,7 @@
 // src/poly/wide_mmvq.hpp - Zero-spill 8-block cp.async.ca Q8_0 MMA (4a0b1317), fast unmasked K-quant MMA
 // (ncols=3..8, opt-in NTILES=2/4 via STRATA_POLY_WIDE_FAST_N32=1, opt-in 1-pass NTILES=8 64-col via
-// STRATA_POLY_WIDE_FAST_N64=1), and wide (ncols > 8) exact masked-MMA MMVQ kernels for Q8_0, Q6_K, Q5_K, and Q4_K (48ccd3a5).
+// STRATA_POLY_WIDE_FAST_N64=1, opt-in 3-stage cp.async.ca Q6_K via STRATA_POLY_WIDE_MMA_FAST=ca|2), and wide
+// (ncols > 8) exact masked-MMA MMVQ kernels for Q8_0, Q6_K, Q5_K, and Q4_K (48ccd3a5).
 // Default ON on CUDA SM80+ (set STRATA_POLY_WIDE_MMA=0 to roll back to stock native_mmvq).
 //
 // Works on CUDA SM80+ (Ada sm_89 and Blackwell sm_120+); cleanly no-ops on < sm_80, HIP, Metal, and SYCL.
@@ -166,6 +167,32 @@ inline void wide_fast_n2_override(int mode) noexcept {
 inline void wide_fast_n2_reset_env_cache_for_test() noexcept {
     detail::wide_fast_n2_env_cache_ref().store(-1, std::memory_order_relaxed);
 }
+#endif
+
+/// Pure parser for STRATA_POLY_WIDE_MMA_FAST opt-in 3-stage cp.async.ca Q6_K token:
+///   nullptr / "" / "1" / other -> -1 (defer to active_cuda_tier_defaults().wide_q6k_cpasync)
+///   "ca" / "2" (ASCII case-insensitive) -> 1 (explicit ON; keeps fast_kq ON since v[0] != '0')
+///   "0" / "noca" (ASCII case-insensitive) -> 0 (explicit OFF)
+inline int parse_wide_q6k_cpasync_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return -1;
+    using strata::poly::env::detail::ieq_literal;
+    if (ieq_literal(v, "ca") || ieq_literal(v, "2")) return 1;
+    if (ieq_literal(v, "0") || ieq_literal(v, "noca")) return 0;
+    return -1;
+}
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+inline bool q6k_cpasync_enabled() noexcept { return false; }
+inline void set_q6k_cpasync_override(int) noexcept {}
+#else
+/// True when STRATA_POLY_WIDE_MMA_FAST=ca|2 on CUDA, or auto-promoted by
+/// active_cuda_tier_defaults().wide_q6k_cpasync when unset/"1" (or overridden via set_q6k_cpasync_override).
+/// Enables 3-stage aligned 16-byte cp.async.ca SMEM staging in poly_q6k_mma_fast_cpasync_kernel
+/// (default OFF on all tiers; always false on HIP/Metal/SYCL).
+bool q6k_cpasync_enabled() noexcept;
+
+/// Test override for wide Q6_K cp.async.ca: -1 = read env / active tier default, 0 = force OFF, 1 = force ON.
+void set_q6k_cpasync_override(int mode) noexcept;
 #endif
 
 /// True iff `ggml_type` is supported by wide_mmvq's wide MMA kernels: Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14).

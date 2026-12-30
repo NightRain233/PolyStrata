@@ -105,6 +105,15 @@ inline int parse_cuda_uma_drop_mode(const char* v) noexcept {
     return 0;
 }
 
+/// Pure resolver for whether Linux CUDA UMA free-memory clamping is active:
+/// - Explicit env (`env_mode >= 0`): `env_mode != 0` wins (explicit `0` always disables clamping).
+/// - Unset env (`env_mode < 0`): active iff `force_when_env_unset || tier_default`.
+inline constexpr bool resolve_cuda_uma_clamp_active(int env_mode, bool tier_default,
+                                                    bool force_when_env_unset = false) noexcept {
+    if (env_mode >= 0) return env_mode != 0;
+    return force_when_env_unset || tier_default;
+}
+
 /// Process-cached STRATA_POLY_CUDA_UMA_DROP mode (0 = off default, 1 = on, 2 = force drop).
 /// Always returns 0 on non-Linux or non-CUDA builds.
 int cuda_uma_drop_mode() noexcept;
@@ -113,9 +122,11 @@ int cuda_uma_drop_mode() noexcept;
 /// Always returns false on non-Linux or non-CUDA builds, and on discrete NVIDIA GPUs.
 bool is_cuda_uma(int dev) noexcept;
 
-/// Clamps `free_b` using Linux `MemAvailable` for the active CUDA device when STRATA_POLY_CUDA_UMA_DROP != 0,
-/// `is_cuda_uma(cur_dev)` is true, and `--vram-physical` is inactive. Strict no-op otherwise.
-size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b) noexcept;
+/// Clamps `free_b` using Linux `MemAvailable` for the active CUDA device when UMA clamping is active
+/// (explicit STRATA_POLY_CUDA_UMA_DROP != 0, or unset with `force_when_env_unset || active_cuda_tier_defaults().cuda_uma_drop`),
+/// `is_cuda_uma(cur_dev)` is true, and `--vram-physical` is inactive. Strict no-op otherwise (explicit `0` always wins).
+size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b,
+                                          bool force_when_env_unset = false) noexcept;
 
 // ---- Strict verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
 
@@ -379,6 +390,14 @@ struct CudaTierDefaults {
     // Graduated sm89-24g-linux-partial boolean fields (flags_hi bits 46..47 / logical bits 110..111)
     bool batch_partial_gdn_ro = false;      // Restore 29.6 MiB GDN read-only verify under --batch > 0 on partial cache (flags_hi bit 46)
     bool bulk_pin_cuda_agg_loan = false;    // Include cuda_agg_take() temporary VRAM loan in bulk_pin_mirror lent budget (flags_hi bit 47)
+
+    // Opt-in NVIDIA GB10 / sm_121a kernel & batch-MTP tier hooks (flags_hi bits 48..52 / logical bits 112..116;
+    // all default OFF across every tier until separately hardware-graduated)
+    bool cuda_cpasync_ca = false;           // cp.async.ca + 2-barrier Q8_0/q8_planes (STRATA_POLY_Q8P_WIDE_TC=ca) (flags_hi bit 48)
+    bool wide_q6k_cpasync = false;          // 3-stage 224B cp.async.ca Q6_K MMA (STRATA_POLY_WIDE_MMA_FAST=ca) (flags_hi bit 49)
+    bool cuda_moe_kquant_nt512 = false;     // K-quant/Q8_0 NT=512 MoE dispatch (STRATA_POLY_CUDA_MOE_TILED=nt512) (flags_hi bit 50)
+    bool cuda_bmtp_r64 = false;             // 1-step Batch-MTP R64 row cap (STRATA_POLY_CUDA_STEP_R64=bmtp) (flags_hi bit 51)
+    bool cuda_bmtp_gdn_ro = false;          // 1-step Batch-MTP read-only GDN/PLE verify (STRATA_POLY_CUDA_GDN_RO_WIDE=bmtp) (flags_hi bit 52)
 
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
@@ -1646,6 +1665,11 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_batch_mtp_wide != base.cuda_batch_mtp_wide) ++n;
     if (d.batch_partial_gdn_ro != base.batch_partial_gdn_ro) ++n;
     if (d.bulk_pin_cuda_agg_loan != base.bulk_pin_cuda_agg_loan) ++n;
+    if (d.cuda_cpasync_ca != base.cuda_cpasync_ca) ++n;
+    if (d.wide_q6k_cpasync != base.wide_q6k_cpasync) ++n;
+    if (d.cuda_moe_kquant_nt512 != base.cuda_moe_kquant_nt512) ++n;
+    if (d.cuda_bmtp_r64 != base.cuda_bmtp_r64) ++n;
+    if (d.cuda_bmtp_gdn_ro != base.cuda_bmtp_gdn_ro) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1795,6 +1819,11 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_batch_mtp_wide) f |= (uint64_t(1) << 45);
     if (d.batch_partial_gdn_ro) f |= (uint64_t(1) << 46);
     if (d.bulk_pin_cuda_agg_loan) f |= (uint64_t(1) << 47);
+    if (d.cuda_cpasync_ca) f |= (uint64_t(1) << 48);
+    if (d.wide_q6k_cpasync) f |= (uint64_t(1) << 49);
+    if (d.cuda_moe_kquant_nt512) f |= (uint64_t(1) << 50);
+    if (d.cuda_bmtp_r64) f |= (uint64_t(1) << 51);
+    if (d.cuda_bmtp_gdn_ro) f |= (uint64_t(1) << 52);
     return f;
 }
 
@@ -1913,6 +1942,11 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_batch_mtp_wide = (f & (uint64_t(1) << 45)) != 0;
     d.batch_partial_gdn_ro = (f & (uint64_t(1) << 46)) != 0;
     d.bulk_pin_cuda_agg_loan = (f & (uint64_t(1) << 47)) != 0;
+    d.cuda_cpasync_ca = (f & (uint64_t(1) << 48)) != 0;
+    d.wide_q6k_cpasync = (f & (uint64_t(1) << 49)) != 0;
+    d.cuda_moe_kquant_nt512 = (f & (uint64_t(1) << 50)) != 0;
+    d.cuda_bmtp_r64 = (f & (uint64_t(1) << 51)) != 0;
+    d.cuda_bmtp_gdn_ro = (f & (uint64_t(1) << 52)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

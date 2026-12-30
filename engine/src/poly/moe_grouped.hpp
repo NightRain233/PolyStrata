@@ -6,6 +6,8 @@
 // (NT=512) specialization for Qwen4 2048x512 on sm_89 and sm_120.
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -49,11 +51,48 @@ struct PolyMoeFusedArgs {
 /// True when STRATA_POLY_MOE_FUSED=1 (default false).
 bool poly_moe_fused_enabled() noexcept;
 
-/// True when STRATA_POLY_CUDA_MOE_TILED=1 on CUDA (default false; always false on HIP/Metal/SYCL).
+/// Pure parser for STRATA_POLY_CUDA_MOE_TILED tiled-grouping flag:
+///   nullptr / "" -> -1 (defer to active_cuda_tier_defaults().cuda_moe_tiled)
+///   "1" / "nt512" / "2" / "nont512" (ASCII case-insensitive) -> 1 (explicit ON)
+///   "0" / "0,nt512" / "nt512_only" / other -> 0 (explicit OFF)
+inline int parse_cuda_moe_tiled_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return -1;
+    using strata::poly::env::detail::ieq_literal;
+    if (ieq_literal(v, "1") || ieq_literal(v, "nt512") || ieq_literal(v, "2") || ieq_literal(v, "nont512")) return 1;
+    return 0;
+}
+
+/// Pure parser for STRATA_POLY_CUDA_MOE_TILED K-quant/Q8_0 NT=512 dispatch token:
+///   nullptr / "" / "1" / other -> -1 (defer to active_cuda_tier_defaults().cuda_moe_kquant_nt512)
+///   "nt512" / "2" / "0,nt512" / "nt512_only" (ASCII case-insensitive) -> 1 (explicit ON)
+///   "0" / "nont512" (ASCII case-insensitive) -> 0 (explicit OFF)
+inline int parse_cuda_moe_kquant_nt512_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return -1;
+    using strata::poly::env::detail::ieq_literal;
+    if (ieq_literal(v, "nt512") || ieq_literal(v, "2") || ieq_literal(v, "0,nt512") || ieq_literal(v, "nt512_only")) {
+        return 1;
+    }
+    if (ieq_literal(v, "0") || ieq_literal(v, "nont512")) return 0;
+    return -1;
+}
+
+/// True when STRATA_POLY_CUDA_MOE_TILED enables tiled grouping on CUDA (default false on ungraduated tiers; always false on HIP/Metal/SYCL).
 bool poly_moe_fused_tiled_enabled() noexcept;
 
 /// True when STRATA_POLY_CUDA_MOE_Q3_OPT=1 on CUDA (default false; always false on HIP/Metal/SYCL).
 bool poly_moe_fused_q3_opt_enabled() noexcept;
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+inline bool poly_moe_fused_kquant_nt512_enabled() noexcept { return false; }
+inline void poly_moe_fused_set_kquant_nt512(int) noexcept {}
+#else
+/// True when STRATA_POLY_CUDA_MOE_TILED=nt512|2|0,nt512|nt512_only on CUDA, or auto-promoted by
+/// active_cuda_tier_defaults().cuda_moe_kquant_nt512 when unset/"1" (default false on all tiers; always false on HIP/Metal/SYCL).
+bool poly_moe_fused_kquant_nt512_enabled() noexcept;
+
+/// Test override for CUDA K-quant/Q8_0 NT=512 dispatch: -1 = env / active tier default, 0 = off, 1 = on.
+void poly_moe_fused_set_kquant_nt512(int mode) noexcept;
+#endif
 
 /// True when the fused 2-launch MoE path supports these quant formats and dimensions.
 bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept;

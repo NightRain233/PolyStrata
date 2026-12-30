@@ -2003,6 +2003,8 @@ void Engine::abandon_pending() {
     step_pos0_.clear();
     step_multi_ro_verify_ = false;
     step_multi_has_mtp_ = false;
+    step_bmtp_ro_verify_ = false;
+    step_bmtp_ro_tok_.clear();
     step_tok_.clear();
     step_win_tok_off_.clear();
     step_win_pos0_.clear();
