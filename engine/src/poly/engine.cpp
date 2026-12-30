@@ -2973,7 +2973,7 @@ size_t Engine::metal_host_reserve(bool for_kv_admission) const {
 }
 
 bool Engine::metal_uma_active_kv_reclaim_on() const noexcept {
-    return opt_.metal_balanced && opt_.kv_grow &&
+    return opt_.metal_balanced && opt_.kv_grow && !metal_aimd_uma_enabled() &&
            metal_detail::metal_uma_active_kv_reclaim_enabled_for_ram(metal_host_total_bytes());
 }
 
@@ -2997,8 +2997,8 @@ size_t Engine::metal_uma_post_finish_reclaim_need(bool* early_warn_out) {
     const std::optional<uint64_t> raw_avail = metal_host_available();
     metal_uma_last_pre_avail_ = raw_avail;
     metal_uma_last_pre_vm_ = vm;
-    const std::optional<uint64_t> eff_avail = metal_uma_resolve_post_finish_avail(
-        raw_avail, total_ram, strata::core::memory_limit_bytes(), vm, metal_uma_pending_free_);
+    const std::optional<uint64_t> eff_avail = metal_uma_pending_resolve_avail(
+        raw_avail, total_ram, strata::core::memory_limit_bytes(), vm, metal_uma_pending_free_, metal_now_ms());
     metal_uma_baseline_observe(metal_uma_reclaim_base_, vm);
     const size_t host_reserve = metal_effective_host_reserve(
         metal_host_reserve(/*for_kv_admission=*/true), metal_external_reserve_bytes(), SIZE_MAX, false);
@@ -3262,6 +3262,11 @@ std::optional<uint64_t> Engine::metal_host_avail_for_budget(size_t small_cap) co
         return metal_avail_with_pending_free_calc(
             metal_host_available(), total_ram, cap_ram, post_vm,
             small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
+    }
+    if (small_cap == SIZE_MAX && metal_uma_active_kv_reclaim_on() && metal_uma_pending_free_.has_pending()) {
+        return metal_uma_pending_resolve_avail(
+            metal_host_available(), metal_host_total_bytes(), strata::core::memory_limit_bytes(),
+            metal_vm_stats(), metal_uma_pending_free_, metal_now_ms());
     }
     return small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
 }
@@ -4597,7 +4602,7 @@ void Engine::metal_refresh_vm_baseline(const MetalVmStats* fallback) {
         metal_comp_pool_prev_bytes_ = vm.compressor_bytes;
         metal_uma_baseline_reset(metal_uma_reclaim_base_, vm);
     }
-    metal_uma_pending_free_ = {};
+    metal_uma_pending_free_.clear();
     if (metal_aimd_uma_enabled()) {
         const uint64_t refresh_ms = metal_now_ms();
         metal_aimd_rate_anchor_ms_ = refresh_ms;
@@ -5131,25 +5136,23 @@ void Engine::metal_cover(int64_t end) {
         hb = query_headroom();
     }
     bool uma_early_warn = false;
-    const size_t uma_pressure_need = metal_uma_pressure_reclaim_need(hb, peak, &uma_early_warn);
-    const size_t kv_reclaim_need = std::max(hb.room < peak ? (peak - hb.room) : size_t(0), uma_pressure_need);
+    const size_t kv_reclaim_need = metal_kv_admission_reclaim_need(hb, peak, &uma_early_warn);
     bool reduced = false;
-    std::optional<uint64_t> cover_pre_file_backed;
-    MetalVmStats cover_pre_vm{};
-    size_t cache_freed = 0;
+    std::optional<uint64_t> cover_pre_file_backed, kv_pre_file_backed;
+    MetalVmStats cover_pre_vm{}, kv_pre_vm{};
+    size_t cache_freed = 0, kv_freed = 0;
     std::optional<MetalPendingFreeGuard> kv_free_guard;
     if (kv_reclaim_need > 0 && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
         pipeline_root().win_ == 0 && seqs_.size() > 1) {
-        const std::optional<uint64_t> kv_pre_file_backed = metal_host_available();
-        const MetalVmStats kv_pre_vm = metal_vm_stats();
-        const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
-        const size_t kv_freed = invoke_kv_reclaim_hook(kv_reclaim_need, bound_);
+        kv_pre_file_backed = metal_host_available();
+        kv_pre_vm = metal_vm_stats();
+        kv_freed = invoke_kv_reclaim_hook(kv_reclaim_need, bound_);
         if (kv_freed > 0) {
             metal_sync_memory();
             metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
-            const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
-                kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_file_backed, kv_pre_vm);
-            kv_free_guard.emplace(metal_pending_free_, snap);
+            kv_free_guard.emplace(metal_pending_free_,
+                                  metal_compose_pending_free_snapshot(
+                                      metal_pending_free_, kv_freed, 0, kv_pre_file_backed, kv_pre_vm));
             hb = query_headroom();
         } else if (uma_early_warn) {
             metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
@@ -5232,12 +5235,13 @@ void Engine::metal_cover(int64_t end) {
     wired_free_guard.reset();
     kv_free_guard.reset();
     if (hb.room < peak) {
+        if (kv_freed > 0) metal_uma_account_kv_alloc(kv_freed, 0, kv_pre_file_backed, kv_pre_vm);
         if (exp_ && freeze_experts_)
             throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
         throw KvFull("not enough unified memory to grow the Metal attention cache; existing rows are preserved");
     }
     bool graphs_invalidated = false;
-    bool any_migrated = false;
+    size_t migrated_delta = 0;
     try {
         for (const Replacement& r : next) {
             void* const old_p = bufs_[r.index].p;
@@ -5262,17 +5266,17 @@ void Engine::metal_cover(int64_t end) {
             }
             bufs_[r.index].p = p;
             bufs_[r.index].capacity = r.capacity;
-            any_migrated = true;
+            if (r.capacity > old_cap) migrated_delta = metal_sat_add_sz(migrated_delta, r.capacity - old_cap);
             metal_release_dev_ptr(old_p);
         }
         again_ = 0;
         alloc_caches();
         again_ = SIZE_MAX;
     } catch (...) {
+        metal_uma_account_kv_alloc(kv_freed, migrated_delta, kv_pre_file_backed, kv_pre_vm);
         // Already-migrated buffers hold an exact copy of 0..old_cap and their old pointers were retired;
         // rebind live bufs_ pointers while leaving kv_rows_ unchanged so existing rows remain valid.
-        if (any_migrated) {
-            metal_uma_pending_free_ = {};
+        if (migrated_delta > 0) {
             again_ = 0;
             try { alloc_caches(); } catch (...) { again_ = SIZE_MAX; std::terminate(); }
             again_ = SIZE_MAX;
@@ -5281,7 +5285,7 @@ void Engine::metal_cover(int64_t end) {
         }
         throw;
     }
-    if (any_migrated) metal_uma_pending_free_ = {};
+    metal_uma_account_kv_alloc(kv_freed, net_delta, kv_pre_file_backed, kv_pre_vm);
     kv_rows_ = new_kv_rows;
     kv_reach_ = std::max(kv_reach_, end);
     if (metal_pending_free_.has_pending() && net_delta > 0) {

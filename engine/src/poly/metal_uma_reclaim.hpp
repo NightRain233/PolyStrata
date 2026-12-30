@@ -21,6 +21,81 @@ constexpr size_t kMetalUmaPostFinishMinReclaimBytes = size_t(2) << 30;        //
 constexpr uint64_t kMetalUmaSwapDeltaTriggerBytes = uint64_t(16) << 20;       // > 16 MiB swapout/swap_used growth
 constexpr uint64_t kMetalUmaCompDeltaTriggerBytes = uint64_t(512) << 20;      // > 512 MiB compressor jump
 constexpr uint64_t kMetalUmaCompFloorPct = 20;                                // only if compressor > 20% of RAM
+constexpr uint64_t kMetalUmaPendingFreeTtlMs = 2500;                          // XNU counter lag window (0.5-2 s)
+
+struct MetalUmaPendingFree {
+    MetalPendingFreeSnapshot snap{};
+    uint64_t recorded_ms = 0;
+
+    bool has_pending() const noexcept { return snap.has_pending(); }
+    void clear() noexcept {
+        snap = {};
+        recorded_ms = 0;
+    }
+};
+
+inline bool metal_uma_pending_is_expired(const MetalUmaPendingFree& p, uint64_t now_ms) noexcept {
+    return !p.snap.has_pending() || now_ms < p.recorded_ms ||
+           (now_ms - p.recorded_ms) >= kMetalUmaPendingFreeTtlMs;
+}
+
+// Resolve effective available host RAM while XNU counters lag after UMA KV frees.
+// Automatically clears `p` on TTL expiry (>= 2500 ms) or once XNU has accounted for all freed bytes.
+inline std::optional<uint64_t> metal_uma_pending_resolve_avail(
+    std::optional<uint64_t> raw_avail,
+    uint64_t total_ram_bytes,
+    uint64_t memory_limit_bytes,
+    const MetalVmSample& vm,
+    MetalUmaPendingFree& p,
+    uint64_t now_ms) noexcept {
+    if (metal_uma_pending_is_expired(p, now_ms)) {
+        p.clear();
+        return raw_avail;
+    }
+    if (metal_unreclaimed_free_bytes_calc(p.snap, raw_avail, vm) == 0) {
+        p.clear();
+        return raw_avail;
+    }
+    const uint64_t cap_ram = memory_limit_bytes > 0 ? memory_limit_bytes : total_ram_bytes;
+    return metal_avail_with_pending_free_calc(
+        raw_avail, total_ram_bytes, cap_ram, vm, /*use_small_ram_vm=*/false, p.snap);
+}
+
+// Record newly freed wired UMA KV bytes with a fresh `(pre_avail, pre_vm, now_ms)` anchor.
+// Preserves only the non-expired, still-unreclaimed remainder from `p` before re-anchoring so
+// concurrent allocations on a shared host cannot ratchet stale phantom credits.
+inline void metal_uma_pending_record(MetalUmaPendingFree& p,
+                                     uint64_t now_ms,
+                                     size_t freed_bytes,
+                                     std::optional<uint64_t> pre_avail,
+                                     const MetalVmSample& pre_vm) noexcept {
+    size_t rem = 0;
+    if (!metal_uma_pending_is_expired(p, now_ms)) {
+        const uint64_t unrec = metal_unreclaimed_free_bytes_calc(p.snap, pre_avail, pre_vm);
+        rem = std::min<size_t>(p.snap.freed_bytes, metal_clamp_u64_to_sz(unrec));
+    }
+    const size_t total = metal_sat_add_sz(rem, freed_bytes);
+    if (total == 0) {
+        p.clear();
+        return;
+    }
+    p.snap = MetalPendingFreeSnapshot{total, pre_avail, pre_vm, /*pageable_freed_bytes=*/0,
+                                      /*external_wired_freed_bytes=*/0};
+    p.recorded_ms = now_ms;
+}
+
+// Saturatingly deduct `alloc_bytes` of newly pinned UMA allocations from `p` (clearing on TTL expiry or 0).
+inline void metal_uma_pending_consume(MetalUmaPendingFree& p,
+                                      uint64_t now_ms,
+                                      size_t alloc_bytes) noexcept {
+    if (metal_uma_pending_is_expired(p, now_ms)) {
+        p.clear();
+        return;
+    }
+    if (alloc_bytes == 0) return;
+    p.snap.freed_bytes = metal_sat_sub_sz(p.snap.freed_bytes, alloc_bytes);
+    if (!p.snap.has_pending()) p.clear();
+}
 
 struct MetalUmaReclaimInput {
     uint64_t total_ram_bytes = 0;
@@ -153,24 +228,6 @@ inline size_t metal_uma_post_finish_reclaim_need_bytes(const MetalUmaReclaimInpu
     }
     if (deficit == 0 && !metal_uma_pressure_early_warning(in)) return 0;
     return std::max<size_t>(deficit, kMetalUmaPostFinishMinReclaimBytes);
-}
-
-// Resolve effective available host RAM for post-finish UMA reclaim while XNU counters lag,
-// automatically clearing `pending` once all freed bytes have been accounted for by XNU.
-inline std::optional<uint64_t> metal_uma_resolve_post_finish_avail(
-    std::optional<uint64_t> raw_avail,
-    uint64_t total_ram_bytes,
-    uint64_t memory_limit_bytes,
-    const MetalVmSample& vm,
-    MetalPendingFreeSnapshot& pending) noexcept {
-    if (!pending.has_pending()) return raw_avail;
-    if (metal_unreclaimed_free_bytes_calc(pending, raw_avail, vm) == 0) {
-        pending = {};
-        return raw_avail;
-    }
-    const uint64_t cap_ram = memory_limit_bytes > 0 ? memory_limit_bytes : total_ram_bytes;
-    return metal_avail_with_pending_free_calc(
-        raw_avail, total_ram_bytes, cap_ram, vm, /*use_small_ram_vm=*/false, pending);
 }
 
 // Shared post-finish / idle UMA reclaim orchestration used by main.cpp and host unit tests.

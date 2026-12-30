@@ -808,10 +808,21 @@ public:
         if (!metal_uma_active_kv_reclaim_on()) return;
         if (sync_mem) metal_sync_memory();
         if (freed_bytes > 0) {
-            metal_uma_pending_free_ = metal_compose_pending_free_snapshot(
-                metal_uma_pending_free_, freed_bytes, 0, metal_uma_last_pre_avail_, metal_uma_last_pre_vm_);
+            metal_uma_pending_record(metal_uma_pending_free_, metal_now_ms(), freed_bytes,
+                                     metal_uma_last_pre_avail_, metal_uma_last_pre_vm_);
         }
         metal_uma_baseline_reset(metal_uma_reclaim_base_, metal_vm_stats());
+    }
+    void metal_uma_account_kv_alloc(size_t kv_freed, size_t alloc_bytes,
+                                    const std::optional<uint64_t>& pre_avail,
+                                    const MetalVmSample& pre_vm) {
+        if (!metal_uma_active_kv_reclaim_on()) return;
+        const uint64_t now_ms = metal_now_ms();
+        if (kv_freed > alloc_bytes) {
+            metal_uma_pending_record(metal_uma_pending_free_, now_ms, kv_freed - alloc_bytes, pre_avail, pre_vm);
+        } else if (alloc_bytes > kv_freed) {
+            metal_uma_pending_consume(metal_uma_pending_free_, now_ms, alloc_bytes - kv_freed);
+        }
     }
 #else
     bool metal_uma_active_kv_reclaim_on() const noexcept { return false; }
@@ -3461,6 +3472,15 @@ protected:
     MetalHeadroomBreakdown metal_host_headroom_breakdown(bool for_kv_admission = false);
     size_t metal_uma_pressure_reclaim_need(const MetalHeadroomBreakdown& hb, size_t peak,
                                            bool* early_warn_out = nullptr);
+    size_t metal_kv_admission_reclaim_need(const MetalHeadroomBreakdown& hb, size_t need_bytes,
+                                           bool* early_warn_out = nullptr) {
+        const size_t base = hb.room < need_bytes ? (need_bytes - hb.room) : size_t(0);
+        if (!metal_uma_active_kv_reclaim_on()) {
+            if (early_warn_out) *early_warn_out = false;
+            return base;
+        }
+        return std::max(base, metal_uma_pressure_reclaim_need(hb, need_bytes, early_warn_out));
+    }
     size_t metal_host_headroom();
     size_t metal_flat_prefill_reclaimable_headroom_bytes();
     bool metal_aimd_uma_enabled() const noexcept;
@@ -3537,7 +3557,7 @@ protected:
     uint64_t metal_last_growth_sample_ms_ = UINT64_MAX;
     MetalPendingFreeSnapshot metal_pending_free_{};
     MetalUmaReclaimBaseline metal_uma_reclaim_base_{};
-    MetalPendingFreeSnapshot metal_uma_pending_free_{};
+    mutable MetalUmaPendingFree metal_uma_pending_free_{};
     std::optional<uint64_t> metal_uma_last_pre_avail_;
     MetalVmStats metal_uma_last_pre_vm_{};
     MetalVmStats metal_pre_vision_vm_{};

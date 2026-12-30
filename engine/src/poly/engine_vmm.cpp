@@ -990,14 +990,25 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             if (!local_free_guard) local_free_guard.emplace(metal_pending_free_, snap);
             else metal_pending_free_ = snap;
         };
+        std::optional<uint64_t> kv_pre_avail;
+        MetalVmStats kv_pre_vm{};
+        size_t kv_freed_total = 0;
         const auto finish = [&](bool ok) -> bool {
             if (persist_pending != nullptr) *persist_pending = metal_pending_free_;
+            if (kv_freed_total > 0) {
+                metal_uma_account_kv_alloc(kv_freed_total, ok ? more : size_t(0), kv_pre_avail, kv_pre_vm);
+            } else if (ok && persist_pending == nullptr) {
+                metal_uma_account_kv_alloc(0, more, kv_pre_avail, kv_pre_vm);
+            }
             return ok;
         };
         MetalHeadroomBreakdown hb = query_headroom();
-        if (hb.room >= more) return finish(true);
+        bool uma_early_warn = false;
+        const size_t initial_reclaim_need =
+            allow_reclaim ? metal_kv_admission_reclaim_need(hb, more, &uma_early_warn) : size_t(0);
+        if (hb.room >= more && initial_reclaim_need == 0) return finish(true);
         if (!allow_reclaim) return finish(false);
-        if (agg_work_ != nullptr) {
+        if (hb.room < more && agg_work_ != nullptr) {
             const std::optional<uint64_t> agg_pre_avail = metal_host_available();
             const MetalVmStats agg_pre_vm = metal_vm_stats();
             const size_t before_alloc = metal_current_allocated_bytes();
@@ -1009,22 +1020,28 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                     metal_pending_free_, agg_freed, /*pageable_freed_bytes=*/0, agg_pre_avail, agg_pre_vm));
             }
             hb = query_headroom();
-            if (hb.room >= more) return finish(true);
+            if (hb.room >= more && metal_kv_admission_reclaim_need(hb, more, &uma_early_warn) == 0) return finish(true);
         }
-        if (hb.room < more && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
+        const size_t kv_reclaim_need = metal_kv_admission_reclaim_need(hb, more, &uma_early_warn);
+        if (kv_reclaim_need > 0 && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
             pipeline_root().win_ == 0 && seqs_.size() > 1) {
-            const std::optional<uint64_t> kv_pre_avail = metal_host_available();
-            const MetalVmStats kv_pre_vm = metal_vm_stats();
+            kv_pre_avail = metal_host_available();
+            kv_pre_vm = metal_vm_stats();
             const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
-            const size_t kv_freed = invoke_kv_reclaim_hook(more - hb.room, effective_protect);
+            const size_t kv_freed = invoke_kv_reclaim_hook(kv_reclaim_need, effective_protect);
             if (kv_freed > 0) {
+                kv_freed_total = kv_freed;
                 metal_sync_memory();
+                metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
                 record_pending(metal_compose_pending_free_snapshot(
                     kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_avail, kv_pre_vm));
                 hb = query_headroom();
                 if (hb.room >= more) return finish(true);
+            } else if (uma_early_warn) {
+                metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
             }
         }
+        if (hb.room >= more) return finish(true);
         if (exp_ && !freeze_experts_ && metal_cache_bytes_ > 0) {
             const std::optional<uint64_t> pre_file_backed = metal_host_available();
             const MetalVmStats pre_vm = metal_vm_stats();

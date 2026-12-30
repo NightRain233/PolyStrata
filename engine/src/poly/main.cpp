@@ -5225,6 +5225,7 @@ int serve(Session& ss) {
             std::vector<int32_t> held = std::move(sl.held);
             reset_slot(sl);
             ss.kept.unlock_from_batch(seq, std::move(held), /*incomplete=*/false);
+            maybe_uma_reclaim_idle_kv();
         }
     };
     const auto reclaim_stale_bcok_slots = [&]() {
@@ -11352,6 +11353,7 @@ int serve(Session& ss) {
                     const int fused_seq = sl.seq;
                     reset_slot(sl);
                     ss.kept.unlock_from_batch(fused_seq, ids, /*incomplete=*/false);
+                    maybe_uma_reclaim_idle_kv();
                 }
             } else if (ss.kept.multi_gpu_enabled()) {
                 if (ahead) {
@@ -11367,6 +11369,7 @@ int serve(Session& ss) {
                         sl.seq = bco_seq;
                     } else if (bco_seq >= 0) {
                         ss.kept.unlock_from_batch(bco_seq, ids, /*incomplete=*/false);
+                        maybe_uma_reclaim_idle_kv();
                     }
                 } else {
                     reset_slot(sl);

@@ -34,6 +34,12 @@ static_assert(noexcept(metal_uma_pressure_reclaim_need_bytes(MetalUmaReclaimInpu
               "metal_uma_pressure_reclaim_need_bytes must be noexcept");
 static_assert(noexcept(metal_uma_post_finish_reclaim_need_bytes(MetalUmaReclaimInput{})),
               "metal_uma_post_finish_reclaim_need_bytes must be noexcept");
+static_assert(noexcept(metal_uma_pending_is_expired(MetalUmaPendingFree{}, 0)),
+              "metal_uma_pending_is_expired must be noexcept");
+static_assert(noexcept(metal_uma_pending_record(std::declval<MetalUmaPendingFree&>(), 0, 0, std::nullopt, MetalVmSample{})),
+              "metal_uma_pending_record must be noexcept");
+static_assert(noexcept(metal_uma_pending_consume(std::declval<MetalUmaPendingFree&>(), 0, 0)),
+              "metal_uma_pending_consume must be noexcept");
 
 void test_highram_host_reserve_whitelist() {
     // Disabled (!active_reclaim_on): 100% byte-identical to metal_host_reserve_for_ram_calc across all RAM tiers.
@@ -267,11 +273,11 @@ void test_post_finish_watermark_and_xnu_lag_credit() {
     pre_vm.wired_bytes = 120 * GiB;
     pre_vm.reclaimable_bytes = 27 * GiB;
     const uint64_t raw_pre = high_wm - 1500 * MiB;  // ~27.0 GiB
-    MetalPendingFreeSnapshot pending = metal_compose_pending_free_snapshot(
-        {}, size_t(2170) * MiB, 0, raw_pre, pre_vm);
+    MetalUmaPendingFree pending{};
+    metal_uma_pending_record(pending, /*now_ms=*/1000, size_t(2170) * MiB, raw_pre, pre_vm);
 
-    // XNU still lagging -> eff_avail = raw_pre + 2170 MiB > high_wm -> pending stays armed, 0 extra reclaim.
-    const auto lag_avail = metal_uma_resolve_post_finish_avail(raw_pre, ram, 0, pre_vm, pending);
+    // XNU still lagging within TTL -> eff_avail = raw_pre + 2170 MiB > high_wm -> pending stays armed, 0 extra reclaim.
+    const auto lag_avail = metal_uma_pending_resolve_avail(raw_pre, ram, 0, pre_vm, pending, /*now_ms=*/1500);
     CHECK(lag_avail.has_value() && *lag_avail == raw_pre + 2170 * MiB);
     CHECK(pending.has_pending());
     in.avail_bytes = lag_avail;
@@ -281,9 +287,140 @@ void test_post_finish_watermark_and_xnu_lag_credit() {
     MetalVmSample post_vm = pre_vm;
     post_vm.wired_bytes -= 2170 * MiB;
     post_vm.reclaimable_bytes += 2170 * MiB;
-    const auto caught_up = metal_uma_resolve_post_finish_avail(raw_pre + 2170 * MiB, ram, 0, post_vm, pending);
+    const auto caught_up =
+        metal_uma_pending_resolve_avail(raw_pre + 2170 * MiB, ram, 0, post_vm, pending, /*now_ms=*/1800);
     CHECK(caught_up.has_value() && *caught_up == raw_pre + 2170 * MiB);
     CHECK(!pending.has_pending());
+}
+
+void test_closed_loop_pending_free_ttl_reanchor_and_unclamped_admission() {
+    constexpr uint64_t ram = 256 * GiB;
+    const size_t reserve = metal_uma_highram_host_reserve_bytes(ram, true);  // 20.48 GiB (20971 MiB)
+    const uint64_t raw_base = 18 * GiB;                                      // < 20.48 GiB reserve
+
+    MetalVmSample vm{};
+    vm.valid = true;
+    vm.wired_bytes = 130 * GiB;
+    vm.reclaimable_bytes = 18 * GiB;
+    vm.pressure_level = kMetalVmPressureNormal;
+    MetalUmaReclaimBaseline base{};
+    metal_uma_baseline_observe(base, vm);
+
+    // (a) Post-finish frees 6.36 GiB (~3x 256K slots) while XNU counters lag completely ->
+    //     immediate KV admission query sees full 18 + 6.36 = 24.36 GiB (> 20.48 + 2.12 GiB),
+    //     yielding 0 extra eviction and 0 KvFull!
+    {
+        MetalUmaPendingFree pf{};
+        constexpr size_t freed_3slots = size_t(6510) * MiB;  // ~6.36 GiB
+        metal_uma_pending_record(pf, /*now_ms=*/10000, freed_3slots, raw_base, vm);
+
+        const auto eff_avail = metal_uma_pending_resolve_avail(raw_base, ram, 0, vm, pf, /*now_ms=*/10200);
+        CHECK(eff_avail.has_value() && *eff_avail == raw_base + freed_3slots);
+        const size_t room = *eff_avail > reserve ? size_t(*eff_avail - reserve) : 0;
+        constexpr size_t peak_256k = size_t(2170) * MiB;
+        CHECK(room >= peak_256k);  // 0 KvFull
+
+        const MetalUmaReclaimInput adm_in =
+            make_metal_uma_reclaim_input(ram, eff_avail, reserve, peak_256k, vm, base, true);
+        CHECK(metal_uma_pressure_reclaim_need_bytes(adm_in) == 0);  // 0 extra eviction!
+    }
+
+    // (b) 256K incremental kKvGrow: after reclaiming 2.12 GiB (2170 MiB), 3 consecutive 66 MiB growths
+    //     proportionally deduct from pending free instead of wiping it to 0 on the first migration,
+    //     so all 3 steps stay admitted with 0 repeated evictions!
+    {
+        MetalUmaPendingFree pf{};
+        constexpr size_t freed_1slot = size_t(2170) * MiB;
+        constexpr size_t step_alloc = size_t(66) * MiB;
+        // Raw avail right at reserve + 200 MiB (no pending -> room 200 MiB); after 2170 MiB free -> 2370 MiB.
+        const uint64_t tight_raw = uint64_t(reserve) - 100 * MiB;  // below reserve without pending!
+        metal_uma_pending_record(pf, /*now_ms=*/20000, freed_1slot, tight_raw, vm);
+
+        for (int step = 0; step < 3; ++step) {
+            const uint64_t t = 20100 + uint64_t(step) * 100;
+            const auto eff = metal_uma_pending_resolve_avail(tight_raw, ram, 0, vm, pf, t);
+            CHECK(eff.has_value());
+            const size_t expected_rem = freed_1slot - size_t(step) * step_alloc;
+            CHECK(*eff == tight_raw + expected_rem);
+            const MetalUmaReclaimInput in =
+                make_metal_uma_reclaim_input(ram, eff, reserve, step_alloc, vm, base, true);
+            CHECK(metal_uma_pressure_reclaim_need_bytes(in) == 0);
+            const size_t room = *eff > reserve ? size_t(*eff - reserve) : 0;
+            CHECK(room >= step_alloc);
+            metal_uma_pending_consume(pf, t, step_alloc);
+            CHECK(pf.has_pending() && pf.snap.freed_bytes == expected_rem - step_alloc);
+        }
+        // Exhausting remaining credit clears pending cleanly.
+        metal_uma_pending_consume(pf, /*now_ms=*/20500, size_t(4) * GiB);
+        CHECK(!pf.has_pending());
+    }
+
+    // (c) Unclamped admission shortfall when raw avail = 18.0 GiB < 20.48 GiB reserve:
+    //     both ensure_vram_for_kv(128 MiB) and capture_kv_cow_prefix_keep_live(128 MiB) MUST compute
+    //     the full unclamped (20.48 GiB + 128 MiB) - 18.0 GiB = ~2.60 GiB shortfall, NOT 128 MiB!
+    {
+        constexpr size_t small_req = size_t(128) * MiB;
+        const size_t clamped_room = raw_base > reserve ? size_t(raw_base - reserve) : 0;
+        CHECK(clamped_room == 0);
+        const size_t legacy_clamped_need = small_req - clamped_room;
+        CHECK(legacy_clamped_need == small_req);
+
+        const MetalUmaReclaimInput adm_in =
+            make_metal_uma_reclaim_input(ram, raw_base, reserve, small_req, vm, base, true);
+        const size_t unclamped_need = metal_uma_pressure_reclaim_need_bytes(adm_in);
+        const size_t expected_need = size_t((uint64_t(reserve) + small_req) - raw_base);
+        CHECK(unclamped_need == expected_need);
+        CHECK((unclamped_need >> 20) == 2667u);  // (20971 - 18432) + 128 = 2667 MiB (~2.60 GiB)
+        CHECK(unclamped_need > legacy_clamped_need * 20);
+    }
+
+    // (d) TTL expiry (>= 2500 ms) AND fresh re-anchoring under concurrent external allocations on a shared host:
+    //     zero phantom credit ratcheting!
+    {
+        MetalUmaPendingFree pf{};
+        // 1. TTL boundary: active at +2499 ms, auto-expired at +2500 ms (and on backward clock jump).
+        metal_uma_pending_record(pf, /*now_ms=*/30000, size_t(2) * GiB, raw_base, vm);
+        CHECK(!metal_uma_pending_is_expired(pf, 32499));
+        CHECK(metal_uma_pending_is_expired(pf, 32500));
+        CHECK(metal_uma_pending_is_expired(pf, 29999));
+        const auto exp_avail = metal_uma_pending_resolve_avail(raw_base, ram, 0, vm, pf, /*now_ms=*/32500);
+        CHECK(exp_avail.has_value() && *exp_avail == raw_base);
+        CHECK(!pf.has_pending());
+
+        // 2. Concurrent bystander allocates 4 GiB between two frees (raw_avail drops 22 -> 18 GiB, wired rises +4 GiB,
+        //    meanwhile XNU already reclaimed 1.5 GiB of our first 2 GiB free -> only 0.5 GiB unreclaimed).
+        //    Fresh re-anchoring must NOT keep the stale 22 GiB pre_avail or ratchet phantom 4 GiB credit!
+        const uint64_t t0 = 40000;
+        MetalVmSample vm0 = vm;
+        vm0.wired_bytes = 120 * GiB;
+        vm0.reclaimable_bytes = 22 * GiB;
+        metal_uma_pending_record(pf, t0, size_t(2) * GiB, 22 * GiB, vm0);
+
+        // Next event at t0 + 300 ms: XNU has reclaimed 1.5 GiB (wired dropped 1.5 GiB before bystander wired +0,
+        // or reclaimable rose by 1.5 GiB), then second free releases 1 GiB at current raw_avail = 18 GiB.
+        MetalVmSample vm1 = vm0;
+        vm1.wired_bytes = vm0.wired_bytes - 1536 * MiB;
+        vm1.reclaimable_bytes = 18 * GiB;
+        metal_uma_pending_record(pf, t0 + 300, size_t(1) * GiB, 18 * GiB, vm1);
+        // Only 512 MiB remained unreclaimed from the first 2 GiB free -> new total = 512 MiB + 1024 MiB = 1536 MiB,
+        // anchored freshly at (18 GiB, vm1, t0 + 300)!
+        CHECK(pf.recorded_ms == t0 + 300);
+        CHECK(pf.snap.pre_file_backed.has_value() && *pf.snap.pre_file_backed == 18 * GiB);
+        CHECK(pf.snap.pre_vm.wired_bytes == vm1.wired_bytes);
+        CHECK(pf.snap.freed_bytes == size_t(1536) * MiB);
+
+        // Even if raw_avail later rises by 2 GiB (bystander exits), credit is strictly bounded to <= 1536 MiB and
+        // immediately drops to 0 once raw_avail reaches 18 GiB + 1536 MiB (no stale pre_avail ratchet!).
+        const auto after_bystander_exit =
+            metal_uma_pending_resolve_avail(20 * GiB, ram, 0, vm1, pf, t0 + 500);
+        CHECK(after_bystander_exit.has_value() && *after_bystander_exit == 20 * GiB);
+        CHECK(!pf.has_pending());
+
+        // 3. Expired previous snapshot contributes 0 remainder when recording a new free.
+        metal_uma_pending_record(pf, 50000, size_t(4) * GiB, raw_base, vm);
+        metal_uma_pending_record(pf, 53000, size_t(1) * GiB, raw_base, vm);  // +3000 ms >= 2500 ms TTL
+        CHECK(pf.recorded_ms == 53000 && pf.snap.freed_bytes == size_t(1) * GiB);
+    }
 }
 
 void test_baseline_slow_creep_and_reset() {
@@ -510,6 +647,7 @@ int main() {
     test_static_historical_swap_no_false_eviction();
     test_pressure_and_headroom_reclaim_triggers();
     test_post_finish_watermark_and_xnu_lag_credit();
+    test_closed_loop_pending_free_ttl_reanchor_and_unclamped_admission();
     test_baseline_slow_creep_and_reset();
     test_post_finish_orchestration_helper();
     test_64x256k_s0_and_warm_multiturn_simulations();

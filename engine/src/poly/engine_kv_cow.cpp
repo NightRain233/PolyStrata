@@ -1245,6 +1245,10 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
     std::shared_ptr<PfxSlab> slab;
     std::vector<void*> old_ptrs;
     std::vector<size_t> old_caps;
+    std::optional<uint64_t> kv_pre_file_backed;
+    MetalVmStats kv_pre_vm{};
+    size_t kv_freed = 0;
+    size_t peak_bytes = 0;
     try {
         if (draft_ && draft_pos_ < pos_) {
             zero_draft_gap(draft_pos_, pos_);
@@ -1288,7 +1292,6 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             next.push_back(r);
         }
 
-        size_t peak_bytes = 0;
         for (const Replacement& r : next) {
             const size_t add = (r.new_pfx_cap > SIZE_MAX - r.cap) ? SIZE_MAX : (r.new_pfx_cap + r.cap);
             peak_bytes = (add > SIZE_MAX - peak_bytes) ? SIZE_MAX : (peak_bytes + add);
@@ -1308,19 +1311,24 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
                 free_agg_work();
                 hb = query_headroom();
             }
+            bool uma_early_warn = false;
+            const size_t kv_reclaim_need = metal_kv_admission_reclaim_need(hb, peak_bytes, &uma_early_warn);
             std::optional<MetalPendingFreeGuard> kv_free_guard;
-            if (hb.room < peak_bytes && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
+            if (kv_reclaim_need > 0 && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
                 pipeline_root().win_ == 0 && seqs_.size() > 1) {
-                const std::optional<uint64_t> kv_pre_file_backed = metal_host_available();
-                const MetalVmStats kv_pre_vm = metal_vm_stats();
+                kv_pre_file_backed = metal_host_available();
+                kv_pre_vm = metal_vm_stats();
                 const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
-                const size_t kv_freed = invoke_kv_reclaim_hook(peak_bytes - hb.room, bound_);
+                kv_freed = invoke_kv_reclaim_hook(kv_reclaim_need, bound_);
                 if (kv_freed > 0) {
                     metal_sync_memory();
+                    metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
                     const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
                         kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_file_backed, kv_pre_vm);
                     kv_free_guard.emplace(metal_pending_free_, snap);
                     hb = query_headroom();
+                } else if (uma_early_warn) {
+                    metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
                 }
             }
             std::optional<MetalPendingFreeGuard> wired_free_guard;
@@ -1363,7 +1371,10 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             }
             wired_free_guard.reset();
             kv_free_guard.reset();
-            if (hb.room < peak_bytes) return 0;
+            if (hb.room < peak_bytes) {
+                if (kv_freed > 0) metal_uma_account_kv_alloc(kv_freed, 0, kv_pre_file_backed, kv_pre_vm);
+                return 0;
+            }
         }
 
         slab = init_kv_cow_slab(at, idx_blk, promoting ? at : saved_pos);
@@ -1407,6 +1418,7 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             release_raw(r.p);
             release_raw(r.new_pfx_p);
         }
+        if (kv_freed > 0) metal_uma_account_kv_alloc(kv_freed, 0, kv_pre_file_backed, kv_pre_vm);
         kv_rows_ = saved_kv_rows;
         kv_reach_ = saved_kv_reach;
         pos_ = saved_pos;
@@ -1459,17 +1471,25 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         kv_cow_live_bytes_ += slab->bytes;
         bytes_added = true;
         on_kv_cow_changed();
+        size_t net_cow_alloc = peak_bytes;
         if (promoting) {
+            size_t retired_bytes = 0;
             if (old_pfx) {
                 if (old_pfx->seq_refs > 0) --old_pfx->seq_refs;
                 if (old_pfx->seq_refs == 0 && old_pfx->cache_refs == 0) {
+                    retired_bytes = metal_sat_add_sz(retired_bytes, old_pfx->bytes);
                     const auto it = kv_cow_slabs_.find(old_pfx->id);
                     if (it != kv_cow_slabs_.end() && it->second.get() == old_pfx.get()) kv_cow_slabs_.erase(it);
                     free_kv_cow_slab(*old_pfx);
                 }
             }
-            for (void* p : old_ptrs) release_raw(p);
+            for (size_t k = 0; k < old_ptrs.size(); ++k) {
+                retired_bytes = metal_sat_add_sz(retired_bytes, old_caps[k]);
+                release_raw(old_ptrs[k]);
+            }
+            net_cow_alloc = metal_sat_sub_sz(peak_bytes, retired_bytes);
         }
+        metal_uma_account_kv_alloc(kv_freed, net_cow_alloc, kv_pre_file_backed, kv_pre_vm);
         return slab_id;
     } catch (const std::exception&) {
         kv_cow_slabs_.erase(slab_id);
@@ -1509,6 +1529,7 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             release_raw(r.p);
             release_raw(r.new_pfx_p);
         }
+        if (kv_freed > 0) metal_uma_account_kv_alloc(kv_freed, 0, kv_pre_file_backed, kv_pre_vm);
         return 0;
     }
 #else
