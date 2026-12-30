@@ -1007,6 +1007,10 @@ void Qwen35::gdn_block_pass(Block& B, int n) {
 // their line to it on the second and their column on the third; the text after a picture goes on as many
 // positions later as the picture has lines or columns, whichever is more.
 void Qwen35::turn_of(int64_t row, int32_t* thw) const {
+    if (!pos3d_map_.empty()) {
+        pos3d_map_.turn_of(row, thw);
+        return;
+    }
     int64_t skipped = 0;   // the rows before this one that took no position of their own
     for (const Image& im : images_) {
         if (row < im.at) break;
@@ -1028,11 +1032,16 @@ const int32_t* Qwen35::turns(int64_t pos, int n, int64_t* first) {
     int32_t thw[3];
     turn_of(pos, thw);
     *first = thw[0];
-    const bool pictures = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
-        return im.at < pos + n && im.at + im.n > pos;
-    });
-    if (!pictures) return nullptr;
-    if (axes_pos_ != pos || axes_n_ != n || axes_set_ != images_set_) {
+    const bool need_axes = !pos3d_map_.empty()
+        ? pos3d_map_.overlaps(pos, n)
+        : std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+              return im.at < pos + n && im.at + im.n > pos;
+          });
+    if (!need_axes) return nullptr;
+    if ((size_t) n * 3 > h_axes_.size())
+        throw std::logic_error("turns: n exceeds axes scratch capacity");
+    if (axes_pos_ != pos || axes_n_ != n || axes_set_ != images_set_ ||
+        axes_pos3d_ver_ != pos3d_map_.version() || axes_pos3d_set_ != pos3d_set_) {
         for (int t = 0; t < n; ++t) turn_of(pos + t, h_axes_.data() + (size_t) t * 3);
         // the launches that read the positions of the call before this one have to be through
         ck(cudaStreamSynchronize(cs(st_)), "rotary positions");
@@ -1041,6 +1050,8 @@ const int32_t* Qwen35::turns(int64_t pos, int n, int64_t* first) {
         axes_pos_ = pos;
         axes_n_ = n;
         axes_set_ = images_set_;
+        axes_pos3d_ver_ = pos3d_map_.version();
+        axes_pos3d_set_ = pos3d_set_;
     }
     return axes_;
 }
@@ -1508,6 +1519,7 @@ void Qwen35::on_after_keep(int64_t new_pos) {
 }
 
 bool Qwen35::can_record(int n) const {
+    if (pos3d_map_.overlaps(pos_, n)) return false;
     if (!basinkv_on()) return true;
     const BasinKvPool* pool = basinkv_of(0);
     return n == 1 && !block_pass_ && pool && pool->is_using_uva();

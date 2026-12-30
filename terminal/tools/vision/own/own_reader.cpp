@@ -76,17 +76,21 @@ struct SveRec {
 // slices of a row, </slice>\n<slice> at the end of a row), each a row of v.tok_embd_sep.  No token limit applies: the tiling bounds a picture.
 template <class Enc>
 bool encode_tiles_recs(const ImageU8& src, const VitGeometry& g, const std::vector<float>& seps, Enc& encode, std::vector<SveRec>& recs, int& n_all,
-                       int& nx0, int& ny0, std::string& err) {
+                       int& nx0, int& ny0, std::string& err, int* grid_x_out = nullptr, int* grid_y_out = nullptr) {
     TiledImage ti;
     if (!prepare_tiles(src, g, ti, err)) { err = "the image could not be preprocessed (" + err + ")"; return false; }
+    if (grid_x_out) *grid_x_out = ti.grid_x;
+    if (grid_y_out) *grid_y_out = ti.grid_y;
     recs.clear();
     auto sep = [&](const std::vector<int>& idx) {
         for (int i : idx) recs.push_back({1, 1, std::vector<float>(seps.begin() + (ptrdiff_t) i * g.out_dim, seps.begin() + (ptrdiff_t) (i + 1) * g.out_dim)});
     };
     const int tiles = 1 + (int) ti.slices.size();
     for (int k = 0; k < tiles; ++k) {
-        if (k == 1) sep({0, 1});
-        else if (k > 1) sep((k - 2) % ti.grid_x == ti.grid_x - 1 ? std::vector<int>{2, 3, 1} : std::vector<int>{2, 1});
+        if (g.has_sep_tokens) {
+            if (k == 1) sep({0, 1});
+            else if (k > 1) sep((k - 2) % ti.grid_x == ti.grid_x - 1 ? std::vector<int>{2, 3, 1} : std::vector<int>{2, 1});
+        }
         SveRec r;
         if (!encode(k == 0 ? ti.overview : ti.slices[(size_t) k - 1], r.rows, r.nx, r.ny, err)) { err = "the vision encoder failed (" + err + ")"; return false; }
         recs.push_back(std::move(r));
@@ -165,7 +169,7 @@ int own_reader_run(const OwnReaderOptions& o) {
     if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     std::vector<float> seps;   // minicpmv4_7: the separator rows written between a picture's tiles
-    if (geo.minicpmv()) {
+    if (geo.minicpmv() && geo.has_sep_tokens) {
         const GgufTensorInfo* t = gg.tensor("v.tok_embd_sep");
         seps.resize((size_t) t->nelem());
         if (!gg.read_f32(*t, seps.data(), err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
@@ -355,8 +359,8 @@ int own_reader_run(const OwnReaderOptions& o) {
         const std::string out_target = out_is_shm ? out.substr(4) : out;
         if (geo.minicpmv()) {
             std::vector<SveRec> recs;
-            int n = 0, nx0 = 0, ny0 = 0;
-            if (!encode_tiles_recs(src, geo, seps, encode, recs, n, nx0, ny0, err)) {
+            int n = 0, nx0 = 0, ny0 = 0, grid_x = 0, grid_y = 0;
+            if (!encode_tiles_recs(src, geo, seps, encode, recs, n, nx0, ny0, err, &grid_x, &grid_y)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
@@ -371,8 +375,13 @@ int own_reader_run(const OwnReaderOptions& o) {
                 continue;
             }
             const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
-            if (is_encs) std::printf("OK %d %d %d %.0f %zu\n", n, nx0, ny0, ms, total_bytes);
-            else std::printf("OK %d %d %d %.0f\n", n, nx0, ny0, ms);
+            if (!geo.has_sep_tokens) {
+                if (is_encs) std::printf("OK %d %d %d %.0f %zu grid=%dx%d\n", n, nx0, ny0, ms, total_bytes, grid_x, grid_y);
+                else std::printf("OK %d %d %d %.0f grid=%dx%d\n", n, nx0, ny0, ms, grid_x, grid_y);
+            } else {
+                if (is_encs) std::printf("OK %d %d %d %.0f %zu\n", n, nx0, ny0, ms, total_bytes);
+                else std::printf("OK %d %d %d %.0f\n", n, nx0, ny0, ms);
+            }
             std::fflush(stdout);
             continue;
         }
