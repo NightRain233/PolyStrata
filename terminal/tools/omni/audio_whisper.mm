@@ -219,6 +219,24 @@ bool get_u32_any(const strata_vit::Gguf& gg, const std::vector<std::string>& key
     return false;
 }
 
+bool read_u32_bounded(const strata_vit::Gguf& gg,
+                      const std::vector<std::string>& keys,
+                      uint32_t min_v,
+                      uint32_t max_v,
+                      const char* label,
+                      int& out,
+                      std::string& err) {
+    uint32_t u = 0;
+    if (!get_u32_any(gg, keys, u)) return true;
+    if (u < min_v || u > max_v) {
+        err = std::string("audio gguf invalid ") + label + "=" + std::to_string(u) +
+              " (expected [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "])";
+        return false;
+    }
+    out = static_cast<int>(u);
+    return true;
+}
+
 bool get_f32_array_any(const strata_vit::Gguf& gg, const std::vector<std::string>& keys, std::vector<float>& out) {
     for (const auto& k : keys) {
         if (gg.get_f32_array(k, out)) return true;
@@ -1448,30 +1466,35 @@ bool AudioWhisper::load(const std::string& gguf_path, bool use_metal, std::strin
     if (!gg.open(gguf_path, err)) return false;
 
     AudioWhisperConfig cfg;
-    uint32_t u = 0;
-    if (get_u32_any(gg, {"d_model", "audio.d_model", "whisper.d_model"}, u)) cfg.d_model = static_cast<int>(u);
-    if (get_u32_any(gg, {"encoder_layers", "audio.encoder_layers", "whisper.encoder_layers"}, u)) {
-        cfg.n_layers = static_cast<int>(u);
+    if (!read_u32_bounded(gg, {"d_model", "audio.d_model", "whisper.d_model"}, 1u, 16384u, "d_model", cfg.d_model, err)) return false;
+    uint32_t u_layers = 0;
+    if (get_u32_any(gg, {"encoder_layers", "audio.encoder_layers", "whisper.encoder_layers"}, u_layers)) {
+        if (u_layers < 1u || u_layers > 128u) {
+            err = "audio gguf invalid encoder_layers=" + std::to_string(u_layers) + " (expected [1, 128])";
+            return false;
+        }
+        cfg.n_layers = static_cast<int>(u_layers);
     } else {
         int counted = 0;
-        while (find_block_tensor(gg, counted, {"attn_ln.weight", "self_attn_layer_norm.weight"}) != nullptr) {
+        while (counted < 129 && find_block_tensor(gg, counted, {"attn_ln.weight", "self_attn_layer_norm.weight"}) != nullptr) {
             ++counted;
         }
         if (counted > 0) cfg.n_layers = counted;
     }
-    if (get_u32_any(gg, {"encoder_attention_heads", "audio.encoder_attention_heads", "whisper.encoder_attention_heads"}, u)) cfg.n_heads = static_cast<int>(u);
-    if (get_u32_any(gg, {"encoder_ffn_dim", "audio.encoder_ffn_dim", "whisper.encoder_ffn_dim"}, u)) cfg.ffn_dim = static_cast<int>(u);
-    if (get_u32_any(gg, {"n_mel", "audio.n_mel", "whisper.n_mel"}, u)) cfg.n_mel = static_cast<int>(u);
-    if (get_u32_any(gg, {"n_fft", "audio.n_fft", "whisper.n_fft"}, u)) cfg.n_fft = static_cast<int>(u);
-    if (get_u32_any(gg, {"audio_pool_step", "audio.pool_step", "pool_step"}, u)) cfg.pool_step = static_cast<int>(u);
+    if (cfg.n_layers < 1 || cfg.n_layers > 128) {
+        err = "audio gguf invalid encoder_layers=" + std::to_string(cfg.n_layers) + " (expected [1, 128])";
+        return false;
+    }
+    if (!read_u32_bounded(gg, {"encoder_attention_heads", "audio.encoder_attention_heads", "whisper.encoder_attention_heads"},
+                          1u, 256u, "encoder_attention_heads", cfg.n_heads, err)) return false;
+    if (!read_u32_bounded(gg, {"encoder_ffn_dim", "audio.encoder_ffn_dim", "whisper.encoder_ffn_dim"},
+                          1u, 65536u, "encoder_ffn_dim", cfg.ffn_dim, err)) return false;
+    if (!read_u32_bounded(gg, {"n_mel", "audio.n_mel", "whisper.n_mel"}, 1u, 1024u, "n_mel", cfg.n_mel, err)) return false;
+    if (!read_u32_bounded(gg, {"n_fft", "audio.n_fft", "whisper.n_fft"}, 1u, 4096u, "n_fft", cfg.n_fft, err)) return false;
+    if (!read_u32_bounded(gg, {"audio_pool_step", "audio.pool_step", "pool_step"}, 1u, 64u, "audio_pool_step", cfg.pool_step, err)) return false;
 
     if (!get_f32_array_any(gg, {"filters", "audio.filters", "whisper.filters"}, impl_->filters)) {
         err = "audio gguf missing metadata key 'filters'";
-        return false;
-    }
-    if (static_cast<int64_t>(impl_->filters.size()) != static_cast<int64_t>(cfg.n_mel) * cfg.n_fft) {
-        err = "audio gguf 'filters' size mismatch (got " + std::to_string(impl_->filters.size()) +
-              ", expected " + std::to_string(cfg.n_mel * cfg.n_fft) + ")";
         return false;
     }
 
@@ -1487,28 +1510,42 @@ bool AudioWhisper::load(const std::string& gguf_path, bool use_metal, std::strin
     const auto* t_p2_w    = find_tensor_any(gg, {"audio_projector.linear2.weight", "audio_projection.linear2.weight", "audio_projector.2.weight"});
     const auto* t_p2_b    = find_tensor_any(gg, {"audio_projector.linear2.bias", "audio_projection.linear2.bias", "audio_projector.2.bias"});
 
-    if (!t_conv1_w || t_conv1_w->ne.size() != 3 || t_conv1_w->ne[0] != 3) {
+    if (!t_conv1_w || t_conv1_w->ne.size() != 3 || t_conv1_w->ne[0] != 3 ||
+        t_conv1_w->ne[1] < 1 || t_conv1_w->ne[1] > 1024 ||
+        t_conv1_w->ne[2] < 1 || t_conv1_w->ne[2] > 16384) {
         err = "audio gguf missing or invalid encoder.conv1.weight";
         return false;
     }
     cfg.n_mel = static_cast<int>(t_conv1_w->ne[1]);
     cfg.d_model = static_cast<int>(t_conv1_w->ne[2]);
-    if (cfg.d_model % cfg.n_heads != 0) {
-        err = "audio gguf d_model not divisible by encoder_attention_heads";
+
+    // Validate filters size AFTER cfg.n_mel is finalized from encoder.conv1.weight
+    if (impl_->filters.size() != static_cast<size_t>(cfg.n_mel) * static_cast<size_t>(cfg.n_fft)) {
+        err = "audio gguf 'filters' size mismatch (got " + std::to_string(impl_->filters.size()) +
+              ", expected " + std::to_string(static_cast<size_t>(cfg.n_mel) * static_cast<size_t>(cfg.n_fft)) + ")";
+        return false;
+    }
+    if (cfg.d_model < 1 || cfg.d_model > 16384 || cfg.n_heads < 1 || cfg.n_heads > 256 ||
+        (cfg.d_model % cfg.n_heads) != 0) {
+        err = "audio gguf invalid d_model / encoder_attention_heads (" +
+              std::to_string(cfg.d_model) + " / " + std::to_string(cfg.n_heads) + ")";
         return false;
     }
     cfg.head_dim = cfg.d_model / cfg.n_heads;
-    if (cfg.head_dim > 128) {
-        err = "audio gguf head_dim > 128 is unsupported";
+    if (cfg.head_dim < 1 || cfg.head_dim > 128) {
+        err = "audio gguf head_dim out of supported range [1, 128]: " + std::to_string(cfg.head_dim);
         return false;
     }
-    if (!t_pos || t_pos->ne.size() != 2 || t_pos->ne[0] != cfg.d_model) {
+    if (!t_pos || t_pos->ne.size() != 2 || t_pos->ne[0] != cfg.d_model ||
+        t_pos->ne[1] < 1 || t_pos->ne[1] > 65536) {
         err = "audio gguf missing or invalid encoder.positional_embedding";
         return false;
     }
     cfg.n_audio_ctx = static_cast<int>(t_pos->ne[1]);
-    if (!t_p1_w || t_p1_w->ne.size() != 2 || !t_p2_w || t_p2_w->ne.size() != 2) {
-        err = "audio gguf missing audio_projector.linear{1,2}.weight";
+    if (!t_p1_w || t_p1_w->ne.size() != 2 || !t_p2_w || t_p2_w->ne.size() != 2 ||
+        t_p1_w->ne[0] != cfg.d_model || t_p1_w->ne[1] < 1 || t_p1_w->ne[1] > 65536 ||
+        t_p2_w->ne[0] != t_p1_w->ne[1] || t_p2_w->ne[1] < 1 || t_p2_w->ne[1] > 65536) {
+        err = "audio gguf missing or invalid audio_projector.linear{1,2}.weight";
         return false;
     }
     cfg.proj_hidden = static_cast<int>(t_p1_w->ne[1]);

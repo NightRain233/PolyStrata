@@ -9239,6 +9239,19 @@ int serve(Session& ss) {
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (strata::poly::DuplexSession::is_duplex_command(line)) {
+            lines.clear_stale_stop(line);
+            try { duplex.handle_command(line); } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                std::printf("SERR %s\n", sanitize_proto_err(e.what()).c_str()); std::fflush(stdout);
+            }
+            continue;
+        }
+        if (duplex.active()) {
+            std::printf("ERR duplex session active\n");
+            std::fflush(stdout);
+            continue;
+        }
         // GSTOP <id1>,<id2>,... : configure stop token IDs for the grammar compiler.
         if (line == "GSTOP" || line.rfind("GSTOP ", 0) == 0) {
             if (!ss.grammar_engine) {
@@ -9358,13 +9371,6 @@ int serve(Session& ss) {
             continue;
         }
         lines.clear_stale_stop(line);   // a STOP that came between requests is stale unless for a queued GEN (#8275)
-        if (strata::poly::DuplexSession::is_duplex_command(line)) {
-            try { duplex.handle_command(line); } catch (const std::exception& e) {
-                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
-                std::printf("SERR %s\n", sanitize_proto_err(e.what()).c_str()); std::fflush(stdout);
-            }
-            continue;
-        }
         // BGEN <slot> <max_new> ... reads the prompt and picks its first token as GEN 1 does, then the request goes
         // on in that slot (BADM <slot> 1), or ends there (BADM <slot> 0)
         admit = -1;

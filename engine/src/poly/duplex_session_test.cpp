@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 namespace {
 
 using namespace strata::poly;
@@ -88,6 +92,7 @@ public:
     int max_eval_rows = 128;
     size_t state_sz = 32;
     bool supports_sees = true;
+    bool isolate_images_in_whole = false;
     std::string detach_err;
     bool stopped = false;
     int stop_after_evals = -1;
@@ -119,6 +124,16 @@ public:
     int n_embd() const override { return embd; }
     int max_context() const override { return ctx; }
     int max_rows() const override { return max_eval_rows; }
+    int64_t whole(int64_t at, int64_t m) const override {
+        if (!isolate_images_in_whole) return m;
+        for (const auto& im : cur_images) {
+            if (at >= im.at + im.n) continue;
+            if (at < im.at) return std::min<int64_t>(m, im.at - at);
+            if (at != im.at) throw std::logic_error("whole: mid-image start");
+            return im.n;
+        }
+        return m;
+    }
     int64_t pos() const override { return cur_pos; }
     size_t state_bytes() const override { return state_sz; }
     bool sees() const override { return supports_sees; }
@@ -147,6 +162,7 @@ public:
         cap_hidden = on;
         if (!on) hidden_ok = false;
     }
+    bool capture_last_hidden() const noexcept override { return cap_hidden; }
     bool last_hidden_valid() const noexcept override { return hidden_ok; }
     const float* last_hidden() const noexcept override { return hidden_ok ? hidden_vec.data() : nullptr; }
     void invalidate_last_hidden() noexcept override { hidden_ok = false; }
@@ -463,7 +479,7 @@ void test_shm_ring_wraparound_and_sgen(const std::filesystem::path& tmpdir) {
         h.backend.scripted_argmax_seq.clear();
         for (int i = 0; i < 80; ++i) h.backend.scripted_argmax_seq.push_back(20 + (i % 50));
 
-        auto open_r = h.send("SOPEN hidden=1 snap_slots=2 hidden_shm=" + ring_path.string());
+        auto open_r = h.send("SOPEN hidden=1 snap_slots=2 hidden_shm=" + percent_encode_path(ring_path.string()));
         check(open_r.size() == 1 && open_r[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=64",
               "SOPEN with hidden_shm reports ring=64");
         check(h.backend.detach_calls == 1 && h.backend.cap_hidden, "SOPEN detaches conversations and enables capture");
@@ -534,18 +550,138 @@ void test_shm_ring_wraparound_and_sgen(const std::filesystem::path& tmpdir) {
         check(std::filesystem::exists(ring_path), "SCLOSE does not unlink caller's hidden_shm file");
     }
 
-    // SGEN with hidden=1 when NO SHM is mapped -> ST <tok> -1
+    // P2-3: SGEN hidden=1 must explicitly fail with SERR when hidden capture or hidden_shm is not active
     {
         WireHarness h;
         h.backend.scripted_next_tok = 9;
-        auto r0 = h.send("SOPEN hidden=1 snap_slots=1");
+        auto r0 = h.send("SOPEN hidden=0 snap_slots=1");
         check(r0.size() == 1 && r0[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0",
+              "SOPEN hidden=0 reports ring=0");
+        (void) h.send("SFEED want_logits=1 1,2");
+        auto g_err0 = h.send("SGEN 2 hidden=1");
+        check(g_err0.size() == 1 &&
+                  g_err0[0] == "SERR hidden capture not enabled; pass hidden=1 hidden_shm=... on SOPEN",
+              "SOPEN hidden=0 -> SGEN hidden=1 returns explicit SERR");
+        // SGEN hidden=0 (and omitted hidden) still succeeds cleanly with slot=-1
+        auto g_ok0 = h.send("SGEN 2 hidden=0");
+        check(g_ok0.size() == 3 && g_ok0[0] == "ST 9 -1" && g_ok0[1] == "ST 9 -1",
+              "SOPEN hidden=0 -> SGEN hidden=0 emits ST <tok> -1");
+
+        auto r1 = h.send("SOPEN hidden=1 snap_slots=1");
+        check(r1.size() == 1 && r1[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0",
               "SOPEN hidden=1 without hidden_shm reports ring=0");
         (void) h.send("SFEED want_logits=1 1,2");
-        auto g = h.send("SGEN 2 hidden=1");
-        check(g.size() == 3 && g[0] == "ST 9 -1" && g[1] == "ST 9 -1",
-              "SGEN hidden=1 without SHM emits ST <tok> -1");
+        auto g_err1 = h.send("SGEN 2 hidden=1");
+        check(g_err1.size() == 1 &&
+                  g_err1[0] == "SERR hidden capture not enabled; pass hidden=1 hidden_shm=... on SOPEN",
+              "SOPEN hidden=1 without hidden_shm -> SGEN hidden=1 returns explicit SERR");
     }
+
+    // P1-4: percent-encoded hidden_shm path containing spaces
+    {
+        const std::filesystem::path space_dir = tmpdir / "dir with space";
+        std::error_code ec;
+        std::filesystem::create_directories(space_dir, ec);
+        const std::filesystem::path space_ring = space_dir / "hidden ring.bin";
+        const std::string encoded_ring = percent_encode_path(space_ring.string());
+        check(encoded_ring.find("%20") != std::string::npos, "encoded hidden_shm contains %20");
+
+        WireHarness h;
+        h.backend.embd = 16;
+        h.backend.scripted_next_tok = 15;
+        auto ro = h.send("SOPEN hidden=1 snap_slots=1 hidden_shm=" + encoded_ring);
+        check(ro.size() == 1 && ro[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=64",
+              "SOPEN decodes percent-encoded hidden_shm path with spaces");
+        (void) h.send("SFEED want_logits=1 1,2");
+        auto rg = h.send("SGEN 1 hidden=1");
+        check(rg.size() == 2 && rg[0] == "ST 15 0", "SGEN writes ring slot 0 into space-containing path");
+        check(std::filesystem::exists(space_ring), "decoded space-containing hidden_shm file exists");
+        (void) h.send("SCLOSE");
+    }
+
+#ifndef _WIN32
+    // P2-1: POSIX O_NOFOLLOW rejects symlink target and never truncates its target file
+    {
+        const std::filesystem::path target = tmpdir / "protected_target.txt";
+        const std::string sentinel = "DO_NOT_TRUNCATE_SENTINEL";
+        {
+            std::FILE* tf = std::fopen(target.string().c_str(), "wb");
+            check(tf != nullptr, "create symlink sentinel target");
+            if (tf) {
+                std::fwrite(sentinel.data(), 1, sentinel.size(), tf);
+                std::fclose(tf);
+            }
+        }
+        const std::filesystem::path link = tmpdir / "ring_symlink.bin";
+        std::error_code ec;
+        std::filesystem::remove(link, ec);
+        std::filesystem::create_symlink(target, link, ec);
+        check(!ec, "create symlink for O_NOFOLLOW test");
+
+        WireHarness h;
+        auto ro = h.send("SOPEN hidden=1 hidden_shm=" + percent_encode_path(link.string()));
+        check(ro.size() == 1 && ro[0].rfind("SERR ", 0) == 0 && !h.sess->active(),
+              "SOPEN rejects symlink hidden_shm via O_NOFOLLOW");
+
+        std::string after(sentinel.size(), '\0');
+        std::FILE* rf = std::fopen(target.string().c_str(), "rb");
+        check(rf != nullptr, "open sentinel target after rejected symlink SOPEN");
+        if (rf) {
+            const size_t got = std::fread(after.data(), 1, after.size(), rf);
+            std::fclose(rf);
+            check(got == sentinel.size() && after == sentinel, "symlink target untouched and not truncated");
+        }
+    }
+
+    // P2-2: emb=shm:<name>:<nbytes> exact length AND omitted :<nbytes> with 16 KiB page-aligned zero tail
+    {
+        constexpr int kEmbd = 16;
+        constexpr int32_t kPad = 200;
+        const std::string shm_name = "/psdup_" + std::to_string(static_cast<long>(::getpid()));
+        const size_t rec0_bytes = 20u + 4u * kEmbd * sizeof(float);
+        const size_t rec1_bytes = 20u + 2u * kEmbd * sizeof(float);
+        const size_t exact_bytes = rec0_bytes + rec1_bytes;
+        const size_t padded_bytes = 16384u;   // simulates macOS 16 KiB page-rounded shm_open object
+
+        strata::vision_shm::ShmRegion reg;
+        std::string serr;
+        if (reg.create(shm_name, padded_bytes, /*unlink_when_closed=*/true, serr)) {
+            std::memset(reg.ptr, 0, padded_bytes);
+            uint8_t* p = static_cast<uint8_t*>(reg.ptr);
+            const int32_t h0[5] = {0x31455653, 4, 2, 2, kEmbd};
+            std::memcpy(p, h0, sizeof h0);
+            std::vector<float> v0(4u * kEmbd, 3.5f);
+            std::memcpy(p + 20, v0.data(), v0.size() * sizeof(float));
+
+            const int32_t h1[5] = {0x31455653, 2, 2, 1, kEmbd};
+            std::memcpy(p + rec0_bytes, h1, sizeof h1);
+            std::vector<float> v1(2u * kEmbd, 7.25f);
+            std::memcpy(p + rec0_bytes + 20, v1.data(), v1.size() * sizeof(float));
+
+            const std::vector<int32_t> delta = {1, kPad, kPad, kPad, kPad, 2, kPad, kPad, 3};
+            DuplexEmbeddings emb_exact;
+            const std::string e_exact = load_duplex_sve1(
+                "shm:" + shm_name + ":" + std::to_string(exact_bytes), kPad, kEmbd, 40, delta, emb_exact);
+            check(e_exact.empty() && emb_exact.spans.size() == 2 &&
+                      emb_exact.spans[0].at == 41 && emb_exact.spans[0].n == 4 && emb_exact.spans[0].rows[0] == 3.5f &&
+                      emb_exact.spans[1].at == 46 && emb_exact.spans[1].n == 2 && emb_exact.spans[1].rows[0] == 7.25f,
+                  "emb=shm:<name>:<nbytes> parses exact SVE1 payload length");
+
+            DuplexEmbeddings emb_auto;
+            const std::string e_auto = load_duplex_sve1("shm:" + shm_name, kPad, kEmbd, 40, delta, emb_auto);
+            check(e_auto.empty() && emb_auto.spans.size() == 2 &&
+                      emb_auto.spans[0].at == 41 && emb_auto.spans[1].at == 46 &&
+                      emb_auto.spans[1].rows[0] == 7.25f,
+                  "emb=shm:<name> handles 16 KiB zero-padded page tail cleanly");
+
+            // Corrupt a byte in the zero-padded tail -> must be rejected even in auto-sized mode
+            p[exact_bytes + 32] = 0x5Au;
+            DuplexEmbeddings emb_bad;
+            const std::string e_bad = load_duplex_sve1("shm:" + shm_name, kPad, kEmbd, 40, delta, emb_bad);
+            check(!e_bad.empty(), "emb=shm:<name> rejects non-zero corruption in trailing bytes");
+        }
+    }
+#endif
 }
 
 void test_multimodal_duplex_pos3d_snap_restore_and_rollback(const std::filesystem::path& tmpdir) {
@@ -614,7 +750,8 @@ void test_multimodal_duplex_pos3d_snap_restore_and_rollback(const std::filesyste
     for (int i = 0; i < 10; ++i) push_id(200);
     for (int i = 0; i < 6; ++i) push_id(10 + i);
 
-    auto f1 = h.send("SFEED pos3d=" + sp1_spec + " emb=" + u1_sve.string() + " pad=200 want_logits=1 " + u1_ids);
+    const std::string u1_emb_spec = "file:" + percent_encode_path(u1_sve.string());
+    auto f1 = h.send("SFEED pos3d=" + sp1_spec + " emb=" + u1_emb_spec + " pad=200 want_logits=1 " + u1_ids);
     check(f1.size() == 1 && f1[0].rfind("SFEED_DONE pos=185 ", 0) == 0, "Unit 1 SFEED pos=185");
     check(h.backend.eval_chunk_sizes.size() == 2 && h.backend.eval_chunk_sizes[1] == 85 &&
               h.backend.eval_want_logits[1],
@@ -675,7 +812,7 @@ void test_multimodal_duplex_pos3d_snap_restore_and_rollback(const std::filesyste
 
     // Throwing eval() must still clear images and roll back appended pos3d span
     h.backend.throw_on_eval_call = static_cast<int>(h.backend.eval_chunk_sizes.size());
-    auto err_eval = h.send("SFEED pos3d=" + sp1_spec + " emb=" + u1_sve.string() + " pad=200 want_logits=1 " + u1_ids);
+    auto err_eval = h.send("SFEED pos3d=" + sp1_spec + " emb=" + u1_emb_spec + " pad=200 want_logits=1 " + u1_ids);
     check(err_eval.size() == 1 && err_eval[0] == "SERR simulated eval failure", "throwing eval returns SERR");
     check(h.backend.cur_images.empty(), "images cleared even when eval throws");
     check(h.backend.p3d.hash() == pos3d_hash_at_u0, "pos3d rolled back when eval throws");
@@ -699,6 +836,21 @@ void test_multimodal_duplex_pos3d_snap_restore_and_rollback(const std::filesyste
               !h.backend.eval_want_logits[calls_before + 1] &&
               h.backend.eval_want_logits[calls_before + 2],
           "chunked SFEED splits only at max_rows and passes want_logits=true on last chunk only");
+
+    // 8. P1-7: DuplexBackend::whole() image-isolation chunking (Gemma4 / Inkling2 compatibility)
+    {
+        WireHarness hi;
+        hi.backend.embd = 16;
+        hi.backend.max_eval_rows = 128;
+        hi.backend.isolate_images_in_whole = true;
+        (void) hi.send("SOPEN hidden=0 snap_slots=1");
+        auto fi = hi.send("SFEED emb=" + u1_emb_spec + " pad=200 want_logits=1 " + u1_ids);
+        check(fi.size() == 1 && fi[0].rfind("SFEED_DONE pos=85 ", 0) == 0,
+              "SFEED with whole() image isolation completes pos=85");
+        check(hi.backend.eval_chunk_sizes == std::vector<int>({2, 64, 3, 10, 6}) &&
+                  hi.backend.eval_want_logits == std::vector<bool>({false, false, false, false, true}),
+              "SFEED honors backend.whole() chunk boundaries and passes want_logits only on final chunk");
+    }
 }
 
 }   // namespace

@@ -78,6 +78,35 @@ std::vector<std::string> split_ws(const std::string& line) {
     return toks;
 }
 
+// Decodes percent-encoded file paths (%XX) so paths containing spaces (e.g. Windows / TMPDIR)
+// round-trip safely through the whitespace-delimited wire protocol while keeping plain paths unchanged.
+bool percent_decode_path(const std::string& in, std::string& out) {
+    out.clear();
+    if (in.empty()) return false;
+    out.reserve(in.size());
+    auto hex = [](unsigned char c) -> int {
+        if (c >= '0' && c <= '9') return static_cast<int>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<int>(10 + (c - 'a'));
+        if (c >= 'A' && c <= 'F') return static_cast<int>(10 + (c - 'A'));
+        return -1;
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%') {
+            if (i + 2 >= in.size()) return false;
+            const int hi = hex(static_cast<unsigned char>(in[i + 1]));
+            const int lo = hex(static_cast<unsigned char>(in[i + 2]));
+            if (hi < 0 || lo < 0) return false;
+            const unsigned char b = static_cast<unsigned char>((hi << 4) | lo);
+            if (b == 0) return false;
+            out.push_back(static_cast<char>(b));
+            i += 2;
+        } else {
+            out.push_back(in[i]);
+        }
+    }
+    return !out.empty();
+}
+
 bool parse_i64_strict(const std::string& s, int64_t& out) {
     if (s.empty()) return false;
     errno = 0;
@@ -149,9 +178,9 @@ bool parse_i32_csv(const std::string& s, std::vector<int32_t>& out) {
 bool read_pcm_input(const std::string& spec, int64_t n_samples, std::vector<float>& pcm, std::string& err) {
     pcm.clear();
     if (spec.rfind("wav:", 0) == 0) {
-        const std::string wpath = spec.substr(4);
-        if (wpath.empty()) {
-            err = "empty wav: path";
+        std::string wpath;
+        if (!percent_decode_path(spec.substr(4), wpath)) {
+            err = "bad wav: path encoding";
             return false;
         }
         if (!strata_omni::read_wav_16k_mono(wpath, pcm, err)) return false;
@@ -174,16 +203,21 @@ bool read_pcm_input(const std::string& spec, int64_t n_samples, std::vector<floa
         err = "invalid n_samples for raw float32 PCM (need >= 1600)";
         return false;
     }
-    std::FILE* f = std::fopen(spec.c_str(), "rb");
+    std::string fpath;
+    if (!percent_decode_path(spec, fpath)) {
+        err = "bad PCM path encoding";
+        return false;
+    }
+    std::FILE* f = std::fopen(fpath.c_str(), "rb");
     if (!f) {
-        err = "cannot open PCM file: " + spec;
+        err = "cannot open PCM file: " + fpath;
         return false;
     }
     pcm.resize(static_cast<size_t>(n_samples));
     const size_t got = std::fread(pcm.data(), sizeof(float), static_cast<size_t>(n_samples), f);
     std::fclose(f);
     if (got != static_cast<size_t>(n_samples)) {
-        err = "short read on PCM file " + spec + " (got " + std::to_string(got) +
+        err = "short read on PCM file " + fpath + " (got " + std::to_string(got) +
               " floats, expected " + std::to_string(n_samples) + ")";
         return false;
     }
@@ -387,6 +421,11 @@ int main(int argc, char** argv) {
             }
             if (!opt_ok) continue;
 
+            std::string out_sve_path;
+            if (!percent_decode_path(toks[3], out_sve_path)) {
+                reply_err("bad out_sve1_path encoding");
+                continue;
+            }
             const auto t0 = Clock::now();
             std::vector<float> pcm;
             if (!read_pcm_input(toks[1], n_samples, pcm, err)) {
@@ -401,7 +440,7 @@ int main(int argc, char** argv) {
                 reply_err(err);
                 continue;
             }
-            if (!strata_omni::write_sve1_file(toks[3], n_audio_toks, n_audio_toks, 1,
+            if (!strata_omni::write_sve1_file(out_sve_path, n_audio_toks, n_audio_toks, 1,
                                               audio.config().out_dim, embd.data(), err)) {
                 reply_err(err);
                 continue;
@@ -524,9 +563,14 @@ int main(int argc, char** argv) {
             }
             if (!opt_ok) continue;
 
+            std::string hidden_path;
+            if (!percent_decode_path(toks[2], hidden_path)) {
+                reply_err("bad hidden_f32_path encoding");
+                continue;
+            }
             const auto t0 = Clock::now();
             std::vector<float> hidden;
-            if (!read_hidden_slots(toks[2], slots, n_tok, tts.config().llm_hidden_dim, hidden, err)) {
+            if (!read_hidden_slots(hidden_path, slots, n_tok, tts.config().llm_hidden_dim, hidden, err)) {
                 reply_err(err);
                 continue;
             }

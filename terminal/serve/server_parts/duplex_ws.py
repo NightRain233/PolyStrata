@@ -23,7 +23,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from serve.server_parts.http_api import key_matches
+from serve.server_parts.http_api import key_matches, origin_allowed
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_SUBPROTOCOL = "polystrata.v1"
@@ -47,6 +47,7 @@ _VALID_OPCODES = frozenset({
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_CONTROL_PAYLOAD = 125
 DEFAULT_KEEPALIVE_S = 10.0
+DEFAULT_WRITE_TIMEOUT_S = 5.0
 _RX_CHUNK_BYTES = 65536
 _RX_COMPACT_THRESHOLD = 65536
 
@@ -143,8 +144,8 @@ def is_websocket_upgrade(handler: Any) -> bool:
     return True
 
 
-def is_ws_origin_allowed(origin: str) -> bool:
-    """CSWSH guard when no API key is set: allow only loopback HTTP(S) or local desktop schemes."""
+def is_ws_origin_allowed(origin: str, svc: Any = None, host: str | None = None) -> bool:
+    """CSWSH guard when no API key is set: allow loopback, local desktop schemes, and configured trusted origins."""
     raw = (origin or "").strip()
     if not raw or raw.lower() == "null":
         return False
@@ -162,20 +163,27 @@ def is_ws_origin_allowed(origin: str) -> bool:
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
-    host = (parsed.hostname or "").lower().rstrip(".")
-    return bool(host) and (host in _LOOPBACK_HOSTS or host.endswith(".localhost"))
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if hostname and (hostname in _LOOPBACK_HOSTS or hostname.endswith(".localhost")):
+        return True
+    if svc is not None:
+        host_names = getattr(svc, "host_names", ()) or ()
+        trusted = getattr(svc, "trusted_origins", ()) or ()
+        cors = getattr(svc, "cors_origins", ()) or ()
+        return origin_allowed(raw, host, host_names, [*trusted, *cors])
+    return False
 
 
 def _check_ws_auth(handler: Any, svc: Any) -> tuple[bool, int, str, str, str | None]:
     """Validate API-key auth or CSWSH Origin policy.
 
     Returns ``(ok, http_status, error_type, message, selected_subprotocol)``.
-    Never accepts credentials from URL query parameters and never echoes ``bearer.<key>``.
+    Never accepts credentials from URL query parameters and never echoes ``bearer.<key>``
+    or an unoffered subprotocol (strict RFC 6455 §4.1).
     """
     headers = getattr(handler, "headers", None)
     proto_tokens = _header_tokens(headers, "Sec-WebSocket-Protocol")
-    has_bearer_proto = any(t.startswith("bearer.") for t in proto_tokens)
-    selected_proto = WS_SUBPROTOCOL if (WS_SUBPROTOCOL in proto_tokens or has_bearer_proto) else None
+    selected_proto = WS_SUBPROTOCOL if (WS_SUBPROTOCOL in proto_tokens) else None
 
     api_key = getattr(svc, "api_key", "") if svc is not None else ""
     if api_key:
@@ -199,15 +207,19 @@ def _check_ws_auth(handler: Any, svc: Any) -> tuple[bool, int, str, str, str | N
             return (False, 401, "authentication_error", "missing or wrong API key", None)
         return (True, 101, "", "", selected_proto)
 
-    origin = headers.get("Origin") if headers is not None else None
-    if origin is not None and not is_ws_origin_allowed(origin):
-        return (
-            False,
-            403,
-            "forbidden",
-            f"WebSocket origin {origin!r} is not allowed without an API key",
-            None,
-        )
+    origins = _header_values(headers, "Origin")
+    if len(origins) > 1:
+        return (False, 403, "forbidden", "multiple Origin headers are not allowed", None)
+    if len(origins) == 1:
+        host = headers.get("Host") if headers is not None else None
+        if not is_ws_origin_allowed(origins[0], svc=svc, host=host):
+            return (
+                False,
+                403,
+                "forbidden",
+                f"WebSocket origin {origins[0]!r} is not allowed without an API key",
+                None,
+            )
     return (True, 101, "", "", selected_proto)
 
 
@@ -312,11 +324,13 @@ class WsConnection:
         require_mask: bool = True,
         max_message_bytes: int = MAX_MESSAGE_BYTES,
         keepalive_s: float = DEFAULT_KEEPALIVE_S,
+        write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
     ):
         self._sock = sock
         self._require_mask = bool(require_mask)
         self._max_message_bytes = int(max_message_bytes)
         self._keepalive_s = float(keepalive_s)
+        self._write_timeout_s = max(0.05, float(write_timeout_s))
 
         self._rx_buf = bytearray(initial_buf)
         self._rx_pos = 0
@@ -326,6 +340,11 @@ class WsConnection:
 
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._fd_lock = threading.Lock()
+        self._fd_users = 0
+        self._closing_requested = False
+        self._sock_closed = False
+
         self._closed = False
         self._close_sent = False
         self._close_code = 1000
@@ -333,11 +352,16 @@ class WsConnection:
         self._closed_event = threading.Event()
         self._last_rx_at = time.monotonic()
 
+        try:
+            self._sock.setblocking(False)
+        except OSError:
+            pass
+
         self._selector: selectors.BaseSelector | None = selectors.DefaultSelector()
         try:
             self._selector.register(self._sock, selectors.EVENT_READ)
         except (OSError, ValueError):
-            self._close_selector()
+            self._close_selector_and_sock_locked()
             self._closed = True
             self._closed_event.set()
 
@@ -354,7 +378,11 @@ class WsConnection:
     def closed(self) -> bool:
         return self._closed
 
-    def _close_selector(self) -> None:
+    def _close_selector_and_sock_locked(self) -> None:
+        """Close selector and socket once no thread holds an active fd reference (caller holds `_fd_lock`)."""
+        if self._sock_closed:
+            return
+        self._sock_closed = True
         sel = self._selector
         self._selector = None
         if sel is not None:
@@ -362,6 +390,29 @@ class WsConnection:
                 sel.close()
             except OSError:
                 pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _acquire_fd(self) -> bool:
+        with self._fd_lock:
+            if self._sock_closed or self._closing_requested:
+                return False
+            self._fd_users += 1
+            return True
+
+    def _release_fd(self) -> None:
+        with self._fd_lock:
+            self._fd_users = max(0, self._fd_users - 1)
+            if self._fd_users == 0 and self._closing_requested and not self._sock_closed:
+                self._close_selector_and_sock_locked()
+
+    def _shutdown_sock_best_effort(self) -> None:
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _keepalive_loop(self) -> None:
         miss_limit = max(self._keepalive_s * 3.5, 5.0)
@@ -377,16 +428,70 @@ class WsConnection:
                 self.close(1006, "keepalive send failed")
                 return
 
+    def _write_all_bounded(self, data: bytes, timeout_s: float, *, allow_closed: bool = False) -> None:
+        """Non-blocking chunked write with bounded selector timeout so slow peers can never deadlock `_send_lock`."""
+        if not data:
+            return
+        if not self._acquire_fd():
+            raise WsClosed(self._close_code, self._close_reason)
+        wsel: selectors.BaseSelector | None = None
+        try:
+            view = memoryview(data)
+            sent = 0
+            total = len(data)
+            deadline = time.monotonic() + max(0.05, float(timeout_s))
+            while sent < total:
+                if not allow_closed and self._closed:
+                    raise WsClosed(self._close_code, self._close_reason)
+                wait_event = selectors.EVENT_WRITE
+                try:
+                    n = self._sock.send(view[sent:])
+                    if n <= 0:
+                        raise OSError("socket send returned 0")
+                    sent += n
+                    continue
+                except (BlockingIOError, ssl.SSLWantWriteError):
+                    wait_event = selectors.EVENT_WRITE
+                except ssl.SSLWantReadError:
+                    wait_event = selectors.EVENT_READ
+                except OSError as exc:
+                    self._mark_closed(1006, str(exc))
+                    self._shutdown_sock_best_effort()
+                    raise WsClosed(1006, str(exc)) from None
+
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    self._mark_closed(1006, "write timeout")
+                    self._shutdown_sock_best_effort()
+                    raise WsClosed(1006, "write timeout")
+                if wsel is None:
+                    wsel = selectors.DefaultSelector()
+                    wsel.register(self._sock, wait_event)
+                else:
+                    try:
+                        wsel.modify(self._sock, wait_event)
+                    except (KeyError, ValueError):
+                        wsel.register(self._sock, wait_event)
+                try:
+                    wsel.select(min(0.1, rem))
+                except (OSError, ValueError) as exc:
+                    self._mark_closed(1006, str(exc))
+                    self._shutdown_sock_best_effort()
+                    raise WsClosed(1006, str(exc)) from None
+        finally:
+            if wsel is not None:
+                try:
+                    wsel.close()
+                except OSError:
+                    pass
+            self._release_fd()
+
     def _send_raw_frame(self, opcode: int, payload: bytes = b"", *, fin: bool = True) -> None:
         frame = encode_frame(opcode, payload, fin=fin, mask_key=None)
         with self._send_lock:
             if self._closed:
                 raise WsClosed(self._close_code, self._close_reason)
-            try:
-                self._sock.sendall(frame)
-            except OSError as exc:
-                self._mark_closed(1006, str(exc))
-                raise WsClosed(1006, str(exc)) from None
+            self._write_all_bounded(frame, self._write_timeout_s, allow_closed=False)
 
     def send_text(self, text: str) -> None:
         self._send_raw_frame(OP_TEXT, text.encode("utf-8"))
@@ -412,26 +517,34 @@ class WsConnection:
                 self._closed_event.set()
 
     def close(self, code: int = 1000, reason: str = "") -> None:
-        """Send an RFC 6455 Close frame once and tear down the socket idempotently."""
+        """Atomically close connection without ever deadlocking on a blocked writer or racing `select()`."""
+        # 1. Mark closed first so no new data frames can follow OP_CLOSE.
+        self._mark_closed(code, reason)
+
+        # 2. Best-effort non-blocking Close frame: never stall if a writer is blocked on a slow peer.
         reason_bytes = reason.encode("utf-8")[: MAX_CONTROL_PAYLOAD - 2].decode("utf-8", "ignore").encode("utf-8")
         payload = struct.pack("!H", int(code)) + reason_bytes
-        with self._send_lock:
-            if not self._close_sent:
-                self._close_sent = True
-                try:
-                    self._sock.sendall(encode_frame(OP_CLOSE, payload, fin=True, mask_key=None))
-                except OSError:
-                    pass
-        self._mark_closed(code, reason)
-        try:
-            self._sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-        self._close_selector()
+        if self._send_lock.acquire(blocking=False):
+            try:
+                if not self._close_sent:
+                    self._close_sent = True
+                    try:
+                        self._write_all_bounded(
+                            encode_frame(OP_CLOSE, payload, fin=True, mask_key=None),
+                            min(0.5, self._write_timeout_s),
+                            allow_closed=True,
+                        )
+                    except (WsError, OSError):
+                        pass
+            finally:
+                self._send_lock.release()
+
+        # 3. Lock-free shutdown wakes any blocked reader/writer immediately; actual fd/selector close runs once refcount hits 0.
+        self._shutdown_sock_best_effort()
+        with self._fd_lock:
+            self._closing_requested = True
+            if self._fd_users == 0 and not self._sock_closed:
+                self._close_selector_and_sock_locked()
 
     def _fail_protocol(self, code: int, message: str) -> None:
         self.close(code, message)
@@ -515,39 +628,43 @@ class WsConnection:
         """Read more bytes from the socket up to ``deadline``. Returns False on timeout."""
         if self._closed:
             raise WsClosed(self._close_code, self._close_reason)
-
-        has_tls_pending = isinstance(self._sock, ssl.SSLSocket) and self._sock.pending() > 0
-        if not has_tls_pending:
-            sel = self._selector
-            if sel is None:
-                raise WsClosed(self._close_code, self._close_reason)
-            wait = None if deadline is None else max(0.0, deadline - time.monotonic())
-            if wait is not None and wait <= 0.0:
-                ready = sel.select(0.0)
-                if not ready:
-                    return False
-            else:
-                try:
-                    ready = sel.select(wait)
-                except (OSError, ValueError):
-                    self._mark_closed(1006, "selector closed")
-                    raise WsClosed(self._close_code, self._close_reason) from None
-                if not ready:
-                    return False
-
+        if not self._acquire_fd():
+            raise WsClosed(self._close_code, self._close_reason)
         try:
-            chunk = self._sock.recv(_RX_CHUNK_BYTES)
-        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
-            return False
-        except OSError as exc:
-            self._mark_closed(1006, str(exc))
-            raise WsClosed(1006, str(exc)) from None
+            has_tls_pending = isinstance(self._sock, ssl.SSLSocket) and self._sock.pending() > 0
+            if not has_tls_pending:
+                sel = self._selector
+                if sel is None:
+                    raise WsClosed(self._close_code, self._close_reason)
+                wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if wait is not None and wait <= 0.0:
+                    ready = sel.select(0.0)
+                    if not ready:
+                        return False
+                else:
+                    try:
+                        ready = sel.select(wait)
+                    except (OSError, ValueError):
+                        self._mark_closed(1006, "selector closed")
+                        raise WsClosed(self._close_code, self._close_reason) from None
+                    if not ready:
+                        return False
 
-        if not chunk:
-            self._mark_closed(1006, "peer disconnected")
-            raise WsClosed(1006, "peer disconnected")
-        self._rx_buf.extend(chunk)
-        return True
+            try:
+                chunk = self._sock.recv(_RX_CHUNK_BYTES)
+            except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                return False
+            except OSError as exc:
+                self._mark_closed(1006, str(exc))
+                raise WsClosed(1006, str(exc)) from None
+
+            if not chunk:
+                self._mark_closed(1006, "peer disconnected")
+                raise WsClosed(1006, "peer disconnected")
+            self._rx_buf.extend(chunk)
+            return True
+        finally:
+            self._release_fd()
 
     def recv_frame(self, timeout: float | None = 0.5) -> WsMessage | None:
         """Receive one complete data message (Text/Binary), handling Ping/Pong/Close/Continuation.
@@ -633,6 +750,7 @@ def accept_websocket(
     *,
     keepalive_s: float = DEFAULT_KEEPALIVE_S,
     max_message_bytes: int = MAX_MESSAGE_BYTES,
+    write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
 ) -> WsConnection | None:
     """Perform RFC 6455 handshake on a ``BaseHTTPRequestHandler`` and return a ``WsConnection``.
 
@@ -679,4 +797,5 @@ def accept_websocket(
         require_mask=True,
         max_message_bytes=max_message_bytes,
         keepalive_s=keepalive_s,
+        write_timeout_s=write_timeout_s,
     )

@@ -138,6 +138,10 @@ public:
     virtual int n_embd() const = 0;
     virtual int max_context() const = 0;
     virtual int max_rows() const = 0;
+    virtual int64_t whole(int64_t at, int64_t m) const {
+        (void) at;
+        return m;
+    }
     virtual int64_t pos() const = 0;
     virtual size_t state_bytes() const = 0;
     virtual bool sees() const = 0;
@@ -150,6 +154,7 @@ public:
     virtual void set_images(const DuplexImageSpan* spans, int n) = 0;
 
     virtual void set_capture_last_hidden(bool on) noexcept = 0;
+    virtual bool capture_last_hidden() const noexcept = 0;
     virtual bool last_hidden_valid() const noexcept = 0;
     virtual const float* last_hidden() const noexcept = 0;
     virtual void invalidate_last_hidden() noexcept = 0;
@@ -191,6 +196,7 @@ public:
     int n_embd() const override { return engine_.n_embd(); }
     int max_context() const override { return engine_.max_context(); }
     int max_rows() const override { return engine_.max_rows(); }
+    int64_t whole(int64_t at, int64_t m) const override { return engine_.whole(at, m); }
     int64_t pos() const override { return engine_.pos(); }
     size_t state_bytes() const override { return engine_.state_bytes(); }
     bool sees() const override { return engine_.sees(); }
@@ -213,6 +219,7 @@ public:
     }
 
     void set_capture_last_hidden(bool on) noexcept override { engine_.set_capture_last_hidden(on); }
+    bool capture_last_hidden() const noexcept override { return engine_.capture_last_hidden(); }
     bool last_hidden_valid() const noexcept override { return engine_.last_hidden_valid(); }
     const float* last_hidden() const noexcept override { return engine_.last_hidden(); }
     void invalidate_last_hidden() noexcept override { engine_.invalidate_last_hidden(); }

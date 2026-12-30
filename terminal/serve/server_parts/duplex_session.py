@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import array
 import collections
+import contextlib
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import queue
+import selectors
 import shutil
 import struct
 import subprocess
@@ -111,11 +113,36 @@ class DuplexProtocolError(DuplexError):
     """Raised when `strata-poly` or `strata-omni` returns an error or disconnects."""
 
 
+class DuplexTimeoutError(DuplexProtocolError):
+    """Raised on transient read timeout while waiting on `strata-poly` or `strata-omni`."""
+
+
 class DuplexBusyError(DuplexError):
     """Raised when the engine or duplex slot cannot be acquired."""
 
 
 # ------------------------------------------------------------------ non-blocking duplex lease on Service
+
+_DUPLEX_BLOCKED_POST_PATHS = frozenset({
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/responses",
+    "/unload",
+    "/load",
+    "/v1/unload",
+    "/v1/load",
+    "/v1/vram",
+    "/v1/cache/flush",
+})
+
+
+def is_duplex_blocked_post_path(path: str) -> bool:
+    """Return True for HTTP POST routes that mutate or use the engine pipe/lifecycle."""
+    return (
+        path in _DUPLEX_BLOCKED_POST_PATHS
+        or path.startswith("/slots/")
+        or path.startswith("/api/models/")
+    )
 
 
 def _ensure_duplex_attrs(svc: Any) -> threading.Lock:
@@ -129,29 +156,89 @@ def _ensure_duplex_attrs(svc: Any) -> threading.Lock:
             setattr(svc, "_duplex_lock", lock)
             if not hasattr(svc, "_duplex_active"):
                 setattr(svc, "_duplex_active", False)
+            if not hasattr(svc, "_duplex_http_inflight"):
+                setattr(svc, "_duplex_http_inflight", 0)
     return lock
 
 
 def is_duplex_active(svc: Any) -> bool:
-    """Fast lock-free check used by `http_handler.py` to fail concurrent HTTP inference with 503."""
+    """Fast lock-free check used by `http_handler.py` to fail concurrent HTTP inference/control with 503."""
     return bool(getattr(svc, "_duplex_active", False))
 
 
-def acquire_duplex_lease(svc: Any) -> bool:
-    """Atomically claim the single full-duplex lease on `svc` without holding `svc.fifo`."""
+def enter_http_admission(svc: Any) -> bool:
+    """Atomically admit an HTTP engine/control request iff no full-duplex session is active (prevents TOCTOU)."""
     lock = _ensure_duplex_attrs(svc)
     with lock:
         if getattr(svc, "_duplex_active", False):
             return False
-        setattr(svc, "_duplex_active", True)
+        setattr(svc, "_duplex_http_inflight", int(getattr(svc, "_duplex_http_inflight", 0)) + 1)
         return True
 
 
-def release_duplex_lease(svc: Any) -> None:
-    """Release the full-duplex lease on `svc`."""
+def leave_http_admission(svc: Any) -> None:
+    """Release an HTTP engine/control admission slot."""
     lock = _ensure_duplex_attrs(svc)
     with lock:
+        cur = int(getattr(svc, "_duplex_http_inflight", 0))
+        setattr(svc, "_duplex_http_inflight", max(0, cur - 1))
+
+
+def touch_duplex_activity(svc: Any) -> None:
+    """Refresh `svc.last_request_at` so `Service.unload(idle_for=...)` never kills an active duplex engine."""
+    if svc is not None and hasattr(svc, "last_request_at"):
+        svc.last_request_at = time.time()
+
+
+def acquire_duplex_lease(svc: Any) -> bool:
+    """Atomically claim the single full-duplex lease on `svc` iff no duplex or HTTP engine request is inflight."""
+    lock = _ensure_duplex_attrs(svc)
+    with lock:
+        if getattr(svc, "_duplex_active", False) or int(getattr(svc, "_duplex_http_inflight", 0)) > 0:
+            return False
+        setattr(svc, "_duplex_active", True)
+
+    now = time.time()
+    status_lock = getattr(svc, "status_lock", None)
+    status = getattr(svc, "status", None)
+    with (status_lock if status_lock is not None else contextlib.nullcontext()):
+        if isinstance(status, dict):
+            cur = status.get("busy", 0)
+            status["busy"] = (int(cur) if isinstance(cur, (bool, int)) else 0) + 1
+            if not status.get("started"):
+                status["started"] = now
+                setattr(svc, "_duplex_owned_started", True)
+            if not status.get("phase"):
+                status["phase"] = "duplex"
+                setattr(svc, "_duplex_owned_phase", True)
+        touch_duplex_activity(svc)
+    return True
+
+
+def release_duplex_lease(svc: Any) -> None:
+    """Release the full-duplex lease on `svc` and restore `svc.status['busy']`."""
+    lock = _ensure_duplex_attrs(svc)
+    was_active = False
+    with lock:
+        was_active = bool(getattr(svc, "_duplex_active", False))
         setattr(svc, "_duplex_active", False)
+
+    if was_active:
+        status_lock = getattr(svc, "status_lock", None)
+        status = getattr(svc, "status", None)
+        with (status_lock if status_lock is not None else contextlib.nullcontext()):
+            if isinstance(status, dict):
+                cur = status.get("busy", 0)
+                nxt = max(0, (int(cur) if isinstance(cur, (bool, int)) else 0) - 1)
+                status["busy"] = False if nxt == 0 else nxt
+                if nxt == 0:
+                    if getattr(svc, "_duplex_owned_started", False):
+                        status.pop("started", None)
+                        setattr(svc, "_duplex_owned_started", False)
+                    if getattr(svc, "_duplex_owned_phase", False):
+                        status.pop("phase", None)
+                        setattr(svc, "_duplex_owned_phase", False)
+            touch_duplex_activity(svc)
 
 
 def _with_brief_fifo(svc: Any, fn: Callable[[], Any], *, timeout_s: float = 5.0) -> Any:
@@ -533,14 +620,22 @@ def _parse_kv_fields(parts: Sequence[str]) -> dict[str, str]:
     return out
 
 
+def _quote_wire_path(path: Path | str) -> str:
+    """Percent-encode wire file paths (preserving `/` and Windows drive `:`) so spaces/special chars never split tokens."""
+    return urllib.parse.quote(str(path), safe="/:")
+
+
 class PolyDuplexBridge:
     """Wire bridge for `strata-poly` session commands (`SOPEN`/`SFEED`/`SGEN`/`SSNAP`/`SRESTORE`/`SCLOSE`/`STOP`)."""
+
+    DEFAULT_RING_SLOTS = 64
 
     def __init__(self, engine: Any, *, timeout_s: float = 30.0):
         self._engine = _unwrap_strata_engine(engine)
         self._timeout_s = float(timeout_s)
         self._temp_dir: Path | None = None
         self.hidden_shm_path: Path | None = None
+        self.ring_slots: int = self.DEFAULT_RING_SLOTS
         self._opened = False
         self._io_lock = threading.Lock()
         self._send_lock = threading.Lock()
@@ -578,7 +673,7 @@ class PolyDuplexBridge:
             try:
                 line = lines_q.get(timeout=timeout_s)
             except queue.Empty:
-                raise DuplexProtocolError("timed out waiting for strata-poly response") from None
+                raise DuplexTimeoutError("timed out waiting for strata-poly response") from None
             if line is None:
                 raise DuplexProtocolError("strata-poly process exited")
             return str(line).strip()
@@ -591,11 +686,13 @@ class PolyDuplexBridge:
             raise DuplexProtocolError("strata-poly process exited")
         return str(raw).strip()
 
-    def _expect_ok(self, prefixes: tuple[str, ...]) -> dict[str, str]:
-        deadline = time.monotonic() + self._timeout_s
+    def _expect_ok(self, prefixes: tuple[str, ...], *, timeout_s: float | None = None) -> dict[str, str]:
+        deadline = time.monotonic() + (self._timeout_s if timeout_s is None else float(timeout_s))
         while True:
-            left = max(0.05, deadline - time.monotonic())
-            line = self._readline(left)
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                raise DuplexTimeoutError("timed out waiting for strata-poly response")
+            line = self._readline(max(0.05, left))
             if not line or line.startswith("PP "):
                 continue
             if line.startswith(("SERR ", "ERR ", "SOPEN_ERR", "SFEED_ERR", "SGEN_ERR", "SSNAP_ERR", "SRESTORE_ERR", "SCLOSE_ERR")):
@@ -608,9 +705,14 @@ class PolyDuplexBridge:
             self.hidden_shm_path = self._ensure_temp_dir() / "hidden.bin" if hidden else None
             parts = ["SOPEN", f"hidden={1 if hidden else 0}", f"snap_slots={int(snap_slots)}"]
             if self.hidden_shm_path is not None:
-                parts.append(f"hidden_shm={self.hidden_shm_path}")
+                parts.append(f"hidden_shm={_quote_wire_path(self.hidden_shm_path)}")
             self._send_line(" ".join(parts))
             info = self._expect_ok(("SOPENED", "SOPEN_OK", "OK"))
+            raw_ring = info.get("ring")
+            if raw_ring is not None and raw_ring.isdigit() and int(raw_ring) > 0:
+                self.ring_slots = int(raw_ring)
+            else:
+                self.ring_slots = self.DEFAULT_RING_SLOTS
             self._opened = True
             return info
 
@@ -631,7 +733,7 @@ class PolyDuplexBridge:
             if embeddings is not None:
                 emb_str = str(embeddings)
                 if not emb_str.startswith(("file:", "shm:", "mix:")):
-                    emb_str = "file:" + urllib.parse.quote(emb_str, safe="/\\.-_~")
+                    emb_str = "file:" + _quote_wire_path(emb_str)
                 parts.append(f"emb={emb_str}")
             if image_pad is not None:
                 parts.append(f"pad={int(image_pad)}")
@@ -684,10 +786,13 @@ class PolyDuplexBridge:
                         self._send_line("STOP")
                     except DuplexProtocolError:
                         pass
-                left = max(0.05, min(0.25, deadline - time.monotonic()))
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise DuplexTimeoutError("timed out waiting for strata-poly SGEN response")
+                left = max(0.05, min(0.25, rem))
                 try:
                     line = self._readline(left)
-                except DuplexProtocolError:
+                except DuplexTimeoutError:
                     if time.monotonic() < deadline:
                         continue
                     raise
@@ -743,26 +848,30 @@ class PolyDuplexBridge:
         except Exception:
             pass
 
-    def sclose(self) -> None:
+    def sclose(self, *, timeout_s: float = 3.0) -> bool:
+        """Close the active engine session; returns False if `SCLOSE` failed or timed out."""
         with self._io_lock:
             if not self._opened:
-                return
+                return True
             self._opened = False
             try:
                 self._send_line("SCLOSE")
-                self._expect_ok(("SCLOSED", "SCLOSE_OK", "OK"))
+                self._expect_ok(("SCLOSED", "SCLOSE_OK", "OK"), timeout_s=timeout_s)
+                return True
             except Exception:
-                pass
+                return False
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        ok = True
         try:
-            self.sclose()
+            ok = self.sclose()
         finally:
             self.hidden_shm_path = None
             tmp = self._temp_dir
             self._temp_dir = None
             if tmp is not None:
                 shutil.rmtree(tmp, ignore_errors=True)
+        return ok
 
 
 # ------------------------------------------------------------------ strata-omni sidecar client
@@ -831,7 +940,7 @@ def discover_omni_paths(svc: Any) -> tuple[Path | None, Path | None, Path | None
 
 
 class OmniSidecarClient:
-    """On-demand resident `strata-omni --serve` client with graceful degradation when GGUFs are absent."""
+    """On-demand resident `strata-omni --serve` client with strict timeouts and lock-free `close()`."""
 
     def __init__(
         self,
@@ -846,10 +955,13 @@ class OmniSidecarClient:
         self._audio_gguf = Path(audio_gguf) if audio_gguf else None
         self._tts_gguf = Path(tts_gguf) if tts_gguf else None
         self._projector_gguf = Path(projector_gguf) if projector_gguf else None
-        self._timeout_s = float(timeout_s)
-        self._proc: subprocess.Popen[str] | None = None
+        self._timeout_s = max(0.05, float(timeout_s))
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._rx_buf = bytearray()
         self._work_dir: Path | None = None
         self._lock = threading.Lock()
+        self._ctrl_lock = threading.Lock()
+        self._tts_reset_needed = False
         self._closed = False
 
     @classmethod
@@ -870,11 +982,42 @@ class OmniSidecarClient:
             self._work_dir = Path(tempfile.mkdtemp(prefix="strata-omni-"))
         return self._work_dir
 
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes], *, send_quit: bool = False) -> None:
+        if send_quit:
+            try:
+                if proc.stdin is not None and proc.poll() is None:
+                    proc.stdin.write(b"QUIT\n")
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def _ensure_started_locked(self) -> bool:
         if self._closed or not (self.has_audio or self.has_tts):
             return False
         if self._proc is not None and self._proc.poll() is None:
             return True
+        self._rx_buf.clear()
         cmd = [str(self._exe), "--serve"]
         if self._audio_gguf is not None:
             cmd += ["--audio", str(self._audio_gguf)]
@@ -887,33 +1030,103 @@ class OmniSidecarClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             cwd=str(self._ensure_work_dir()),
         )
         line = self._readline_locked()
         if not line.startswith("READY"):
-            self._terminate_locked()
+            proc = self._proc
+            self._proc = None
+            if proc is not None:
+                self._terminate_proc(proc)
             raise DuplexProtocolError(f"strata-omni failed to start: {line!r}")
         return True
 
     def _readline_locked(self) -> str:
-        if self._proc is None or self._proc.stdout is None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
             raise DuplexProtocolError("strata-omni stdout unavailable")
-        line = self._proc.stdout.readline()
-        if not line:
-            raise DuplexProtocolError("strata-omni exited unexpectedly")
-        return line.strip()
+        nl = self._rx_buf.find(b"\n")
+        if nl >= 0:
+            line = bytes(self._rx_buf[:nl]).decode("utf-8", "replace").strip()
+            del self._rx_buf[: nl + 1]
+            return line
+
+        if os.name == "nt":
+            raw = proc.stdout.readline()
+            if not raw:
+                raise DuplexProtocolError("strata-omni exited unexpectedly")
+            return raw.decode("utf-8", "replace").strip()
+
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + self._timeout_s
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                if self._closed:
+                    raise DuplexProtocolError("strata-omni closed")
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    self._proc = None
+                    self._terminate_proc(proc)
+                    raise DuplexTimeoutError("strata-omni timed out")
+                ready = sel.select(min(0.1, rem))
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    raise DuplexProtocolError("strata-omni exited unexpectedly")
+                self._rx_buf.extend(chunk)
+                nl = self._rx_buf.find(b"\n")
+                if nl >= 0:
+                    line = bytes(self._rx_buf[:nl]).decode("utf-8", "replace").strip()
+                    del self._rx_buf[: nl + 1]
+                    return line
+        finally:
+            try:
+                sel.close()
+            except OSError:
+                pass
 
     def _send_locked(self, line: str) -> str:
-        if self._proc is None or self._proc.stdin is None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
             raise DuplexProtocolError("strata-omni stdin unavailable")
-        self._proc.stdin.write(line + "\n")
-        self._proc.stdin.flush()
+        try:
+            proc.stdin.write((line + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except OSError as exc:
+            raise DuplexProtocolError(f"strata-omni write failed: {exc}") from None
         resp = self._readline_locked()
         if resp.startswith("ERR"):
             raise DuplexProtocolError(resp)
         return resp
+
+    def request_tts_reset(self) -> None:
+        """Lock-free atomic flag callable from Thread-1 on barge-in (zero TOCTOU against `self._lock`)."""
+        with self._ctrl_lock:
+            self._tts_reset_needed = True
+
+    def _consume_pending_tts_reset_locked(self) -> bool:
+        with self._ctrl_lock:
+            needed = self._tts_reset_needed
+            self._tts_reset_needed = False
+        if needed and self._proc is not None and self._proc.poll() is None and self.has_tts:
+            try:
+                self._send_locked("TTS_RESET")
+            except Exception:
+                pass
+        return needed
+
+    def flush_pending_tts_reset(self) -> None:
+        if not self.has_tts:
+            return
+        with self._lock:
+            self._consume_pending_tts_reset_locked()
 
     def audio_encode(self, pcm_f32_bytes: bytes, *, reset: bool = False) -> Path | None:
         """Encode 16 kHz mono float32 PCM bytes into an SVE1 embeddings file, or None when audio is unavailable."""
@@ -937,7 +1150,10 @@ class OmniSidecarClient:
             out_path = wd / f"a-{uid}.sve"
             in_path.write_bytes(raw)
             try:
-                self._send_locked(f"AUDIO_ENCODE {in_path} {n_samples} {out_path} reset={1 if reset else 0}")
+                self._send_locked(
+                    f"AUDIO_ENCODE {_quote_wire_path(in_path)} {n_samples} {_quote_wire_path(out_path)} "
+                    f"reset={1 if reset else 0}"
+                )
             finally:
                 in_path.unlink(missing_ok=True)
             return out_path
@@ -958,12 +1174,14 @@ class OmniSidecarClient:
         with self._lock:
             if not self._ensure_started_locked():
                 return ([], False, 0.0)
+            was_pending = self._consume_pending_tts_reset_locked()
+            eff_reset = bool(reset or was_pending)
             n_tok = len(token_ids)
             s_arg = ",".join(str(int(s)) for s in slots)
             t_arg = ",".join(str(int(t)) for t in token_ids)
             resp = self._send_locked(
-                f"TTS_STEP {n_tok} {hidden_path} {s_arg} {t_arg} {int(max_audio_toks)} "
-                f"reset={1 if reset else 0}"
+                f"TTS_STEP {n_tok} {_quote_wire_path(hidden_path)} {s_arg} {t_arg} {int(max_audio_toks)} "
+                f"reset={1 if eff_reset else 0}"
             )
         kv = _parse_kv_fields(resp.split()[1:])
         raw_codes = kv.get("codes", "")
@@ -976,6 +1194,8 @@ class OmniSidecarClient:
         if not self.has_tts:
             return
         with self._lock:
+            with self._ctrl_lock:
+                self._tts_reset_needed = False
             if self._proc is not None and self._proc.poll() is None:
                 try:
                     self._send_locked("TTS_RESET")
@@ -992,42 +1212,25 @@ class OmniSidecarClient:
                 except Exception:
                     pass
 
-    def _terminate_locked(self) -> None:
+    def close(self) -> None:
+        """Lock-free shutdown: marks closed and kills child first so any blocked `_readline_locked` unblocks immediately."""
+        self._closed = True
         proc = self._proc
         self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None and proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
+        if proc is not None:
+            got_lock = self._lock.acquire(blocking=False)
             try:
-                proc.terminate()
-                proc.wait(timeout=1.0)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-        for stream in (proc.stdin, proc.stdout):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            self._terminate_locked()
+                self._terminate_proc(proc, send_quit=got_lock)
+            finally:
+                if got_lock:
+                    self._lock.release()
+        got_wd = self._lock.acquire(timeout=0.5)
+        try:
             wd = self._work_dir
             self._work_dir = None
+        finally:
+            if got_wd:
+                self._lock.release()
         if wd is not None:
             shutil.rmtree(wd, ignore_errors=True)
 
@@ -1111,6 +1314,8 @@ class DuplexSessionRunner:
         self._tts_turn_started = False
         self._is_speaking = False
         self._has_pre_speak_snap = False
+        self._open_slot_state = "closed"
+        self._unit_emitted_speak_tag = False
         self._spoken_tokens: list[tuple[int, float]] = []
         self._speak_start_mono = 0.0
         self._unit_index = 0
@@ -1188,7 +1393,7 @@ class DuplexSessionRunner:
         self._fc_duplex = bool(msg.get("fc_duplex", False))
         self._use_non_spoken_slot = self._enable_thinking or self._has_tools or self._fc_duplex
         self._tts_turn_started = False
-        self._max_spoken = max(1, min(256, int(msg.get("max_spoken_tokens_per_unit", DEFAULT_MAX_SPOKEN_TOKENS))))
+        requested_max_spoken = max(1, int(msg.get("max_spoken_tokens_per_unit", DEFAULT_MAX_SPOKEN_TOKENS)))
         self._max_non_spoken = max(1, min(256, int(msg.get("max_non_spoken_tokens_per_unit", DEFAULT_MAX_NON_SPOKEN_TOKENS))))
         self._unit_samples = max(160, min(64000, int(msg.get("unit_samples", DEFAULT_UNIT_SAMPLES))))
         self._unit_interval_s = max(0.05, min(10.0, float(msg.get("unit_interval_ms", 1000)) / 1000.0))
@@ -1211,6 +1416,10 @@ class DuplexSessionRunner:
             self._safe_send_json({"type": "error", "code": "engine_error", "message": str(exc)})
             self._stop_event.set()
             return
+
+        # Clamp max spoken tokens per unit to the engine's hidden ring capacity (default 64) to prevent slot wraparound.
+        ring_cap = max(1, int(getattr(self._bridge, "ring_slots", PolyDuplexBridge.DEFAULT_RING_SLOTS) or PolyDuplexBridge.DEFAULT_RING_SLOTS))
+        self._max_spoken = min(requested_max_spoken, ring_cap)
 
         sys_prompt = str(msg.get("system_prompt") or "")
         sys_parts: list[str] = []
@@ -1248,7 +1457,7 @@ class DuplexSessionRunner:
         })
 
     def _trigger_barge_in_immediate(self, played_ms: float) -> None:
-        """Immediate Thread-1 barge-in path (< 50 ms): set cancel, STOP engine, reset TTS, wake worker."""
+        """Immediate Thread-1 barge-in path (< 50 ms): set cancel, STOP engine, flag atomic TTS reset, wake worker."""
         with self._work_cond:
             self._barge_in_played_ms = max(0.0, float(played_ms))
             self._barge_in_event.set()
@@ -1256,23 +1465,9 @@ class DuplexSessionRunner:
             self._tts_reset_pending = True
             self._work_cond.notify_all()
         self._bridge.stop()
-        # Reset TTS immediately if sidecar lock is free; otherwise Thread-2 completes it right after tts_step.
-        omni_lock = getattr(self._omni, "_lock", None)
-        if omni_lock is None:
-            try:
-                self._omni.tts_reset()
-                with self._work_cond:
-                    self._tts_reset_pending = False
-            except Exception:
-                pass
-        elif omni_lock.acquire(blocking=False):
-            omni_lock.release()
-            try:
-                self._omni.tts_reset()
-                with self._work_cond:
-                    self._tts_reset_pending = False
-            except Exception:
-                pass
+        req_reset = getattr(self._omni, "request_tts_reset", None)
+        if callable(req_reset):
+            req_reset()
 
     def _handle_json_message(self, raw_text: str) -> None:
         try:
@@ -1347,7 +1542,27 @@ class DuplexSessionRunner:
             return
         self._safe_send_json({"type": "error", "code": "invalid_binary_tag", "message": f"unknown binary tag 0x{tag:02x}"})
 
-    def _execute_barge_in_worker(self) -> None:
+    def _non_spoken_close_ids(self, last_ns_tid: int | None) -> list[int]:
+        tok = self._tokens
+        if last_ns_tid == tok["</unit>"]:
+            return []
+        if last_ns_tid == tok["</ai_non_spoken_slot>"]:
+            return [tok["</unit>"]]
+        return [tok["</ai_non_spoken_slot>"], tok["</unit>"]]
+
+    def _spoken_slot_close_suffix(self) -> list[int]:
+        tok = self._tokens
+        if self._use_non_spoken_slot:
+            return [
+                tok["</ai_spoken_slot>"],
+                tok["<ai_non_spoken_slot>"],
+                tok["<|no_action|>"],
+                tok["</ai_non_spoken_slot>"],
+                tok["</unit>"],
+            ]
+        return [tok["</ai_spoken_slot>"], tok["</unit>"]]
+
+    def _execute_barge_in_worker(self, *, last_ns_tid: int | None = None) -> None:
         with self._work_cond:
             played_ms = self._barge_in_played_ms if self._barge_in_played_ms is not None else 0.0
             self._barge_in_played_ms = None
@@ -1357,13 +1572,23 @@ class DuplexSessionRunner:
 
         if need_tts_reset:
             try:
-                self._omni.tts_reset()
+                flush_fn = getattr(self._omni, "flush_pending_tts_reset", None)
+                if callable(flush_fn):
+                    flush_fn()
+                else:
+                    self._omni.tts_reset()
             except Exception:
                 pass
 
         restored = False
         replayed = 0
-        if self._is_speaking and self._has_pre_speak_snap:
+        tok = self._tokens
+        can_restore_spoken = (
+            self._open_slot_state in ("spoken", "closed")
+            and self._has_pre_speak_snap
+            and bool(self._spoken_tokens)
+        )
+        if can_restore_spoken:
             self._bridge.srestore("pre_speak")
             self._canvas.restore("pre_speak")
             restored = True
@@ -1375,31 +1600,35 @@ class DuplexSessionRunner:
                 total_ms = max(last_ts, n_spoken * est_ms_per_tok)
                 ratio = max(0.0, min(1.0, played_ms / total_ms))
                 replayed = int(round(n_spoken * ratio))
-            prefix = ([self._tokens["<|speak|>"]] + [tid for tid, _ in spoken[:replayed]]) if replayed > 0 else []
-            if self._use_non_spoken_slot:
-                suffix = [
-                    self._tokens["<|turn_eos|>"],
-                    self._tokens["</ai_spoken_slot>"],
-                    self._tokens["<ai_non_spoken_slot>"],
-                    self._tokens["<|no_action|>"],
-                    self._tokens["</ai_non_spoken_slot>"],
-                    self._tokens["</unit>"],
-                ]
+            if replayed > 0:
+                prefix = ([tok["<|speak|>"]] if self._unit_emitted_speak_tag else []) + [tid for tid, _ in spoken[:replayed]]
             else:
-                suffix = [
-                    self._tokens["<|turn_eos|>"],
-                    self._tokens["</ai_spoken_slot>"],
-                    self._tokens["</unit>"],
-                ]
-            replay_ids = prefix + suffix
+                prefix = []
+            replay_ids = prefix + [tok["<|turn_eos|>"]] + self._spoken_slot_close_suffix()
             self._bridge.sfeed(replay_ids, want_logits=False)
             self._canvas.advance_linear(len(replay_ids))
-            self._is_speaking = False
-            self._has_pre_speak_snap = False
-            self._spoken_tokens.clear()
+            self._open_slot_state = "closed"
+        elif self._open_slot_state == "spoken":
+            # Interrupted before emitting spoken text in this unit: close the open <ai_spoken_slot> cleanly.
+            end_tok = tok["<|turn_eos|>"] if self._is_speaking else tok["<|listen|>"]
+            replay_ids = [end_tok] + self._spoken_slot_close_suffix()
+            self._bridge.sfeed(replay_ids, want_logits=False)
+            self._canvas.advance_linear(len(replay_ids))
+            self._open_slot_state = "closed"
+        elif self._open_slot_state == "non_spoken":
+            close_ids = self._non_spoken_close_ids(last_ns_tid)
+            if close_ids:
+                self._bridge.sfeed(close_ids, want_logits=False)
+                self._canvas.advance_linear(len(close_ids))
+            self._open_slot_state = "closed"
 
+        self._is_speaking = False
+        self._has_pre_speak_snap = False
+        self._unit_emitted_speak_tag = False
+        self._spoken_tokens.clear()
         self._tts_turn_started = False
         self._unit_cancel.clear()
+        touch_duplex_activity(self._svc)
         self._safe_send_json({
             "type": "barge_in.ack",
             "played_ms": played_ms,
@@ -1445,6 +1674,11 @@ class DuplexSessionRunner:
 
         if not self._is_speaking and not events and not pcm16 and jpeg is None:
             return
+
+        # New unit begins: invalidate any previous unit's pre_speak snapshot before feeding new user inputs.
+        self._has_pre_speak_snap = False
+        self._unit_emitted_speak_tag = False
+        self._spoken_tokens.clear()
 
         unit_idx = self._unit_index
         self._unit_index += 1
@@ -1550,6 +1784,7 @@ class DuplexSessionRunner:
                 want_logits=True,
             )
             feed_ms = (time.monotonic() - t_f0) * 1000.0
+            self._open_slot_state = "spoken"
         finally:
             for fp in temp_files:
                 try:
@@ -1563,16 +1798,18 @@ class DuplexSessionRunner:
         if self._stop_event.is_set():
             return
 
-        if not self._is_speaking:
-            self._bridge.ssnap("pre_speak")
-            self._canvas.snapshot("pre_speak")
-            self._has_pre_speak_snap = True
-            self._spoken_tokens.clear()
-            self._speak_start_mono = time.monotonic()
+        # Unconditionally refresh per-unit `pre_speak` snapshot so barge-in never erases prior units or current user input.
+        self._bridge.ssnap("pre_speak")
+        self._canvas.snapshot("pre_speak")
+        self._has_pre_speak_snap = True
+        self._unit_emitted_speak_tag = False
+        self._spoken_tokens.clear()
+        self._speak_start_mono = time.monotonic()
 
         # Spoken slot SGEN (hidden=True): strictly filter control tokens, <think>, and <tool_call> from TTS.
         action = "speak" if self._is_speaking else "listen"
         saw_turn_eos = False
+        emitted_tool_call = False
         in_spoken_think = False
         in_spoken_tool = False
         spoken_tool_ids: list[int] = []
@@ -1581,7 +1818,7 @@ class DuplexSessionRunner:
         think_dec = _IncrementalDecoder(self._tok)
 
         def _on_spoken_token(st: SgenToken) -> None:
-            nonlocal action, saw_turn_eos, in_spoken_think, in_spoken_tool
+            nonlocal action, saw_turn_eos, emitted_tool_call, in_spoken_think, in_spoken_tool
             self._canvas.advance_linear(1)
             tid = st.token_id
             if tid == tok["<|listen|>"]:
@@ -1590,6 +1827,7 @@ class DuplexSessionRunner:
             if tid == tok["<|speak|>"]:
                 action = "speak"
                 self._is_speaking = True
+                self._unit_emitted_speak_tag = True
                 return
             if tid == tok["<|turn_eos|>"]:
                 saw_turn_eos = True
@@ -1617,6 +1855,7 @@ class DuplexSessionRunner:
                 spoken_tool_ids.clear()
                 parsed = _parse_tool_call_payload(raw_tool)
                 if parsed is not None:
+                    emitted_tool_call = True
                     self._safe_send_json({"type": "tool.call", "unit_index": unit_idx, **parsed})
                 return
             if tid in tok.control_ids:
@@ -1696,9 +1935,7 @@ class DuplexSessionRunner:
                 })
 
         if saw_turn_eos:
-            self._has_pre_speak_snap = False
             self._tts_turn_started = False
-            self._spoken_tokens.clear()
             self._safe_send_json({"type": "turn.eos", "unit_index": unit_idx})
 
         if self._use_non_spoken_slot:
@@ -1708,6 +1945,7 @@ class DuplexSessionRunner:
             self._bridge.sfeed(non_spoken_open, want_logits=True)
             feed_ms += (time.monotonic() - t_f1) * 1000.0
             self._canvas.advance_linear(len(non_spoken_open))
+            self._open_slot_state = "non_spoken"
 
             in_think = False
             in_tool = False
@@ -1715,7 +1953,7 @@ class DuplexSessionRunner:
             ns_tool_ids: list[int] = []
 
             def _on_non_spoken_token(st: SgenToken) -> None:
-                nonlocal in_think, in_tool
+                nonlocal in_think, in_tool, emitted_tool_call
                 self._canvas.advance_linear(1)
                 tid = st.token_id
                 if tid in (tok["<|no_action|>"], tok["<|non_spoken_eos|>"], tok["</ai_non_spoken_slot>"], tok["</unit>"]):
@@ -1740,6 +1978,7 @@ class DuplexSessionRunner:
                     ns_tool_ids.clear()
                     parsed = _parse_tool_call_payload(raw)
                     if parsed is not None:
+                        emitted_tool_call = True
                         self._safe_send_json({"type": "tool.call", "unit_index": unit_idx, **parsed})
                     return
                 if tid in tok.control_ids:
@@ -1766,21 +2005,31 @@ class DuplexSessionRunner:
                 cancel=self._unit_cancel,
             )
             llm_ms += sgen_ns.elapsed_ms
+            last_ns_tid = sgen_ns.tokens[-1].token_id if sgen_ns.tokens else None
 
             if self._barge_in_event.is_set():
-                self._execute_barge_in_worker()
+                self._execute_barge_in_worker(last_ns_tid=last_ns_tid)
                 return
             if self._stop_event.is_set():
                 return
 
-            unit_close = [tok["</ai_non_spoken_slot>"], tok["</unit>"]]
+            unit_close = self._non_spoken_close_ids(last_ns_tid)
         else:
             unit_close = [tok["</ai_spoken_slot>"], tok["</unit>"]]
 
-        t_f2 = time.monotonic()
-        self._bridge.sfeed(unit_close, want_logits=False)
-        feed_ms += (time.monotonic() - t_f2) * 1000.0
-        self._canvas.advance_linear(len(unit_close))
+        if unit_close:
+            t_f2 = time.monotonic()
+            self._bridge.sfeed(unit_close, want_logits=False)
+            feed_ms += (time.monotonic() - t_f2) * 1000.0
+            self._canvas.advance_linear(len(unit_close))
+        self._open_slot_state = "closed"
+        # Preserve this unit's pre_speak snapshot across the post-unit playback window unless it emitted a <tool_call>
+        # or produced no spoken tokens (next unit clears it before feeding new user inputs).
+        if emitted_tool_call or not self._spoken_tokens:
+            self._has_pre_speak_snap = False
+            self._unit_emitted_speak_tag = False
+            self._spoken_tokens.clear()
+        touch_duplex_activity(self._svc)
 
         total_ms = (time.monotonic() - t_unit0) * 1000.0
         self._safe_send_json({
@@ -1832,6 +2081,25 @@ class DuplexSessionRunner:
                 self._stop_event.set()
                 self._unit_cancel.set()
 
+    def _reset_engine_on_close_failure(self) -> None:
+        """Reset/unload the underlying engine if `SCLOSE` failed so stale duplex state never poisons HTTP."""
+        print("[strata] duplex SCLOSE failed or timed out; resetting engine to protect subsequent HTTP requests", flush=True)
+        raw_eng = getattr(self._svc, "engine", None)
+        unwrapped = _unwrap_strata_engine(raw_eng)
+        candidates: list[Any] = []
+        for obj in (raw_eng, unwrapped):
+            if obj is not None and obj not in candidates:
+                candidates.append(obj)
+        for method_name in ("unload", "close"):
+            for obj in candidates:
+                fn = getattr(obj, method_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        return
+                    except Exception:
+                        pass
+
     def run(self) -> None:
         """Run Thread-1 (WS Reader) until session closes or peer disconnects; clean up 100% in `finally`."""
         try:
@@ -1856,22 +2124,32 @@ class DuplexSessionRunner:
         finally:
             self._stop_event.set()
             self._unit_cancel.set()
+            # Unblock worker first: stop engine AND kill/close omni lock-free before joining Thread-2.
             self._bridge.stop()
-            with self._work_cond:
-                self._work_cond.notify_all()
-            if self._worker_thread is not None and self._worker_thread.is_alive():
-                self._worker_thread.join(timeout=5.0)
-            try:
-                _with_brief_fifo(self._svc, self._bridge.close, timeout_s=2.0)
-            except Exception:
-                try:
-                    self._bridge.close()
-                except Exception:
-                    pass
             try:
                 self._omni.close()
             except Exception:
                 pass
+            with self._work_cond:
+                self._work_cond.notify_all()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                self._worker_thread.join(timeout=5.0)
+            worker_stuck = self._worker_thread is not None and self._worker_thread.is_alive()
+            sclose_ok = False
+            if worker_stuck:
+                self._reset_engine_on_close_failure()
+            else:
+                try:
+                    res = _with_brief_fifo(self._svc, self._bridge.close, timeout_s=2.0)
+                    sclose_ok = (res is not False)
+                except Exception:
+                    try:
+                        res = self._bridge.close()
+                        sclose_ok = (res is not False)
+                    except Exception:
+                        sclose_ok = False
+                if not sclose_ok:
+                    self._reset_engine_on_close_failure()
             if not self._ws.closed and self._close_reason == "client_request":
                 self._safe_send_json({"type": "session.closed", "reason": self._close_reason})
             self._ws.close(1000, self._close_reason)

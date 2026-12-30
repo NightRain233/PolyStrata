@@ -212,11 +212,12 @@ bool parse_sopen(const std::string& line, SopenReq& out, std::string& err) {
             }
             out.snap_slots = static_cast<int>(v);
         } else if (key == "hidden_shm") {
-            if (val.empty()) {
-                err = "bad hidden_shm (empty path)";
+            std::string decoded;
+            if (!percent_decode_path(val, decoded)) {
+                err = "bad hidden_shm path";
                 return false;
             }
-            out.hidden_shm = val;
+            out.hidden_shm = std::move(decoded);
         } else {
             err = "unknown SOPEN option: " + key;
             return false;
@@ -412,7 +413,12 @@ std::string load_duplex_sve1(const std::string& spec, int32_t pad, int n_embd, i
     std::vector<Record> records;
 
     const auto read_sve_file = [&](const std::string& fpath) -> std::string {
+#ifdef _WIN32
+        const std::wstring wfpath = strata::vision_shm::utf8_to_wide(fpath);
+        std::FILE* f = wfpath.empty() ? nullptr : _wfopen(wfpath.c_str(), L"rb");
+#else
         std::FILE* f = std::fopen(fpath.c_str(), "rb");
+#endif
         if (!f) return "cannot open " + fpath;
         std::string err;
         int rec_cnt = 0;
@@ -446,6 +452,8 @@ std::string load_duplex_sve1(const std::string& spec, int32_t pad, int n_embd, i
         std::string verr;
         const size_t col = shm_seg.rfind(':');
         std::string name;
+        size_t nbytes = 0;
+        bool auto_sized = false;
         if (col != std::string::npos) {
             if (col == 0 || col + 1 >= shm_seg.size()) return "bad shm emb segment: " + shm_seg;
             name = shm_seg.substr(0, col);
@@ -454,23 +462,37 @@ std::string load_duplex_sve1(const std::string& spec, int32_t pad, int n_embd, i
             if (!parse_u64_strict(bstr, nbytes_u64) || nbytes_u64 < 20 || nbytes_u64 > (1ULL << 31)) {
                 return "bad shm emb byte count: " + shm_seg;
             }
-            if (!strata::vision_shm::ShmView::open(name, static_cast<size_t>(nbytes_u64), view, verr)) return verr;
+            nbytes = static_cast<size_t>(nbytes_u64);
+            if (!strata::vision_shm::ShmView::open(name, nbytes, view, verr)) return verr;
+            nbytes = std::min(nbytes, view.size);
         } else {
 #ifdef _WIN32
             return "shm emb segment requires :<nbytes> on Windows: " + shm_seg;
 #else
             name = shm_seg;
             if (!open_shm_view_auto_size(name, view, verr)) return verr;
+            nbytes = view.size;
+            auto_sized = true;
 #endif
         }
         const uint8_t* base = static_cast<const uint8_t*>(view.ptr);
-        const size_t nbytes = view.size;
+        const auto tail_all_zero = [&](size_t from) noexcept {
+            for (size_t k = from; k < nbytes; ++k) {
+                if (base[k] != 0u) return false;
+            }
+            return true;
+        };
         int rec_cnt = 0;
         size_t off = 0;
         while (off < nbytes) {
-            if (nbytes - off < 20) return "truncated SVE1 header in shm " + name;
+            if (nbytes - off < 20) {
+                // macOS shm_open rounds fstat().st_size up to 16 KiB pages, zero-padding the tail.
+                if (auto_sized && rec_cnt > 0 && tail_all_zero(off)) break;
+                return "truncated SVE1 header in shm " + name;
+            }
             int32_t hdr[5] = {0, 0, 0, 0, 0};
             std::memcpy(hdr, base + off, sizeof hdr);
+            if (auto_sized && rec_cnt > 0 && hdr[0] == 0 && tail_all_zero(off)) break;
             if (hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[1] > (1 << 20) || hdr[2] < 1 || hdr[3] < 1 ||
                 static_cast<int64_t>(hdr[2]) * static_cast<int64_t>(hdr[3]) != hdr[1] || hdr[4] != n_embd) {
                 return "bad SVE1 embeddings shm (expected width " + std::to_string(n_embd) + ")";
@@ -527,7 +549,9 @@ std::string load_duplex_sve1(const std::string& spec, int32_t pad, int n_embd, i
             pos = comma + 1;
         }
     } else {
-        if (std::string err = read_sve_file(spec); !err.empty()) {
+        std::string fpath;
+        if (!percent_decode_path(spec, fpath)) return "bad file emb path";
+        if (std::string err = read_sve_file(fpath); !err.empty()) {
             out.release();
             return err;
         }
@@ -575,10 +599,15 @@ bool HiddenRingShm::open(const std::string& path, int n_embd, std::string& err) 
     const size_t total = static_cast<size_t>(kRingSlots) * slot_floats * sizeof(float);
 
 #ifdef _WIN32
-    HANDLE hf = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    const std::wstring wpath = strata::vision_shm::utf8_to_wide(path);
+    if (wpath.empty()) {
+        err = "hidden_shm: cannot convert path to UTF-16";
+        return false;
+    }
+    HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) {
-        err = "hidden_shm: CreateFileA failed (error " + std::to_string(GetLastError()) + ")";
+        err = "hidden_shm: CreateFileW failed (error " + std::to_string(GetLastError()) + ")";
         return false;
     }
     LARGE_INTEGER li{};
@@ -589,12 +618,12 @@ bool HiddenRingShm::open(const std::string& path, int n_embd, std::string& err) 
         err = "hidden_shm: resize failed (error " + std::to_string(gle) + ")";
         return false;
     }
-    HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(total) >> 32),
+    HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(total) >> 32),
                                    static_cast<DWORD>(total & 0xFFFFFFFFu), nullptr);
     if (!hm) {
         const DWORD gle = GetLastError();
         CloseHandle(hf);
-        err = "hidden_shm: CreateFileMappingA failed (error " + std::to_string(gle) + ")";
+        err = "hidden_shm: CreateFileMappingW failed (error " + std::to_string(gle) + ")";
         return false;
     }
     void* p = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, total);
@@ -617,12 +646,27 @@ bool HiddenRingShm::open(const std::string& path, int n_embd, std::string& err) 
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
     int fd = -1;
     do {
         fd = ::open(path.c_str(), flags, 0600);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         err = "hidden_shm: open(" + path + ") failed (" + std::string(std::strerror(errno)) + ")";
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int e = errno;
+        ::close(fd);
+        err = "hidden_shm: fstat failed (" + std::string(std::strerror(e)) + ")";
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        err = "hidden_shm: target is not a regular file";
         return false;
     }
     int tr = -1;
@@ -924,12 +968,17 @@ void DuplexSession::handle_sfeed(const std::string& line) {
         } else {
             backend_.set_images(nullptr, 0);
         }
-        const int max_rows = std::max(1, backend_.max_rows());
+        const int64_t max_rows = std::max(1, backend_.max_rows());
         for (int64_t off = 0; off < delta_n;) {
-            const int chunk = static_cast<int>(std::min<int64_t>(delta_n - off, max_rows));
-            const bool last_chunk = (off + chunk == delta_n);
+            const int64_t rem = delta_n - off;
+            const int64_t chunk64 = backend_.whole(backend_.pos(), std::min<int64_t>(rem, max_rows));
+            if (chunk64 < 1 || chunk64 > rem) {
+                throw std::runtime_error("invalid SFEED eval chunk size from backend whole()");
+            }
+            const int chunk = static_cast<int>(chunk64);
+            const bool last_chunk = (off + chunk64 == delta_n);
             backend_.eval(req.ids.data() + off, chunk, req.want_logits && last_chunk);
-            off += chunk;
+            off += chunk64;
         }
         backend_.set_images(nullptr, 0);
         img_guard.armed = false;
@@ -1039,10 +1088,14 @@ void DuplexSession::handle_sgen(const std::string& line) {
         emit_serr("logits not ready");
         return;
     }
+    if (req.has_hidden && req.hidden && (!ring_shm_.mapped() || !backend_.capture_last_hidden())) {
+        emit_serr("hidden capture not enabled; pass hidden=1 hidden_shm=... on SOPEN");
+        return;
+    }
     if (req.has_seed && req.seed != 0) rng_.seed(req.seed);
 
     const int n_vocab = backend_.n_vocab();
-    const bool want_hidden = req.has_hidden ? req.hidden : capture_hidden_;
+    const bool want_hidden = req.has_hidden ? req.hidden : (capture_hidden_ && ring_shm_.mapped());
     const DuplexSampleParams sp{req.temperature, req.top_p, req.top_k};
 
     const auto is_stop_tok = [&](int32_t tok) noexcept {

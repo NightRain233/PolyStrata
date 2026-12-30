@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <set>
 #include <string>
@@ -177,8 +178,9 @@ bool test_mel_stft() {
 
 bool test_sve1_and_wav_roundtrip() {
     const std::string pid = std::to_string(OMNI_GETPID());
-    const std::string sve_path = "/tmp/strata_omni_test_" + pid + ".sve1";
-    const std::string wav_path = "/tmp/strata_omni_test_" + pid + ".wav";
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::string sve_path = (tmp_dir / ("strata_omni_test_" + pid + ".sve1")).string();
+    const std::string wav_path = (tmp_dir / ("strata_omni_test_" + pid + ".wav")).string();
 
     const int n_tok = 10, n_embd = 2048;
     std::vector<float> data(static_cast<size_t>(n_tok) * n_embd);
@@ -634,6 +636,206 @@ bool test_real_tts_parity(const std::string& tts_gguf, const std::string& proj_g
     return true;
 }
 
+struct MiniGgufKvU32 {
+    std::string key;
+    uint32_t val;
+};
+
+struct MiniGgufKvF32Arr {
+    std::string key;
+    std::vector<float> vals;
+};
+
+struct MiniGgufTensor {
+    std::string name;
+    std::vector<uint64_t> ne;
+    uint32_t type = 0;  // 0 = F32, 1 = F16
+};
+
+bool write_minimal_gguf(const std::string& path,
+                        const std::vector<MiniGgufKvU32>& u32s,
+                        const std::vector<MiniGgufKvF32Arr>& arrs,
+                        const std::vector<MiniGgufTensor>& tensors) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto w = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+    auto w_u32 = [&](uint32_t v) { return w(&v, 4); };
+    auto w_u64 = [&](uint64_t v) { return w(&v, 8); };
+    auto w_str = [&](const std::string& s) {
+        return w_u64(static_cast<uint64_t>(s.size())) && (s.empty() || w(s.data(), s.size()));
+    };
+
+    bool ok = w("GGUF", 4) && w_u32(3u) &&
+              w_u64(static_cast<uint64_t>(tensors.size())) &&
+              w_u64(static_cast<uint64_t>(u32s.size() + arrs.size()));
+    for (const auto& kv : u32s) {
+        ok = ok && w_str(kv.key) && w_u32(4u) && w_u32(kv.val);  // GV_UINT32 = 4
+    }
+    for (const auto& kv : arrs) {
+        ok = ok && w_str(kv.key) && w_u32(9u) && w_u32(6u) &&  // GV_ARRAY = 9, GV_FLOAT32 = 6
+             w_u64(static_cast<uint64_t>(kv.vals.size())) &&
+             (kv.vals.empty() || w(kv.vals.data(), kv.vals.size() * sizeof(float)));
+    }
+    uint64_t data_off = 0;
+    for (const auto& t : tensors) {
+        ok = ok && w_str(t.name) && w_u32(static_cast<uint32_t>(t.ne.size()));
+        uint64_t nelem = 1;
+        for (uint64_t d : t.ne) {
+            ok = ok && w_u64(d);
+            nelem *= d;
+        }
+        const uint64_t elem_sz = (t.type == 1u) ? 2ull : 4ull;
+        const uint64_t nbytes = nelem * elem_sz;
+        ok = ok && w_u32(t.type) && w_u64(data_off);
+        data_off = (data_off + nbytes + 31ull) & ~31ull;
+    }
+    const long pos = std::ftell(f);
+    if (pos < 0) ok = false;
+    if (ok) {
+        const size_t pad = (32u - (static_cast<size_t>(pos) % 32u)) % 32u;
+        const std::vector<uint8_t> zeros(pad + static_cast<size_t>(data_off), 0u);
+        if (!zeros.empty()) ok = w(zeros.data(), zeros.size());
+    }
+    const int rc = std::fclose(f);
+    return ok && rc == 0;
+}
+
+bool test_malformed_gguf_rejection() {
+    const std::string pid = std::to_string(OMNI_GETPID());
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::string p = (tmp_dir / ("strata_omni_malformed_" + pid + ".gguf")).string();
+    struct RemoveGuard {
+        std::string path;
+        ~RemoveGuard() { std::remove(path.c_str()); }
+    } guard{p};
+
+    const std::vector<float> filters_80x201(80u * 201u, 0.0f);
+    const std::vector<MiniGgufTensor> audio_base_tensors = {
+        {"encoder.conv1.weight", {3, 80, 64}, 1},
+        {"encoder.conv1.bias", {64}, 0},
+        {"encoder.conv2.weight", {3, 64, 64}, 1},
+        {"encoder.conv2.bias", {64}, 0},
+        {"encoder.positional_embedding", {64, 1500}, 0},
+        {"audio_projector.linear1.weight", {64, 64}, 1},
+        {"audio_projector.linear1.bias", {64}, 0},
+        {"audio_projector.linear2.weight", {64, 64}, 1},
+        {"audio_projector.linear2.bias", {64}, 0},
+    };
+
+    // 1. Audio GGUF with n_heads = 0 (must not divide-by-zero)
+    {
+        CHECK(write_minimal_gguf(p,
+                                 {{"d_model", 64}, {"encoder_layers", 1}, {"encoder_attention_heads", 0},
+                                  {"encoder_ffn_dim", 128}, {"n_mel", 80}, {"n_fft", 201}, {"audio_pool_step", 5}},
+                                 {{"filters", filters_80x201}}, audio_base_tensors),
+              "failed writing malformed audio gguf (n_heads=0)");
+        strata_omni::AudioWhisper aw;
+        std::string err;
+        CHECK(!aw.load(p, false, err) && !err.empty(), "AudioWhisper::load must reject n_heads=0");
+    }
+
+    // 2. Audio GGUF with pool_step = 0 (must not divide-by-zero)
+    {
+        CHECK(write_minimal_gguf(p,
+                                 {{"d_model", 64}, {"encoder_layers", 1}, {"encoder_attention_heads", 4},
+                                  {"encoder_ffn_dim", 128}, {"n_mel", 80}, {"n_fft", 201}, {"audio_pool_step", 0}},
+                                 {{"filters", filters_80x201}}, audio_base_tensors),
+              "failed writing malformed audio gguf (pool_step=0)");
+        strata_omni::AudioWhisper aw;
+        std::string err;
+        CHECK(!aw.load(p, false, err) && !err.empty(), "AudioWhisper::load must reject pool_step=0");
+    }
+
+    // 3. Audio GGUF where metadata n_mel=80 matches filters(80*201), but conv1.weight has ne[1]=160 (OOB guard)
+    {
+        std::vector<MiniGgufTensor> bad_conv = audio_base_tensors;
+        bad_conv[0].ne = {3, 160, 64};
+        CHECK(write_minimal_gguf(p,
+                                 {{"d_model", 64}, {"encoder_layers", 1}, {"encoder_attention_heads", 4},
+                                  {"encoder_ffn_dim", 128}, {"n_mel", 80}, {"n_fft", 201}, {"audio_pool_step", 5}},
+                                 {{"filters", filters_80x201}}, bad_conv),
+              "failed writing malformed audio gguf (filters vs conv1 n_mel mismatch)");
+        strata_omni::AudioWhisper aw;
+        std::string err;
+        CHECK(!aw.load(p, false, err) && !err.empty(),
+              "AudioWhisper::load must reject filters vs conv1.weight n_mel mismatch");
+    }
+
+    // 4. Audio GGUF with uint32 overflow (>= 2^31) in encoder_layers
+    {
+        CHECK(write_minimal_gguf(p,
+                                 {{"d_model", 64}, {"encoder_layers", 0xFFFFFFFFu}, {"encoder_attention_heads", 4},
+                                  {"encoder_ffn_dim", 128}, {"n_mel", 80}, {"n_fft", 201}, {"audio_pool_step", 5}},
+                                 {{"filters", filters_80x201}}, audio_base_tensors),
+              "failed writing malformed audio gguf (layers overflow)");
+        strata_omni::AudioWhisper aw;
+        std::string err;
+        CHECK(!aw.load(p, false, err) && !err.empty(), "AudioWhisper::load must reject uint32 layers overflow");
+    }
+
+    const std::vector<MiniGgufTensor> tts_base_tensors = {
+        {"emb_text.weight", {64, 256}, 1},
+        {"emb_code.0.weight", {64, 128}, 1},
+        {"head_code.0.weight", {64, 128}, 1},
+        {"output_norm.weight", {64}, 0},
+        {"blk.0.attn_k.weight", {64, 64}, 1},
+        {"blk.0.ffn_gate.weight", {64, 128}, 1},
+    };
+
+    // 5. TTS GGUF with n_ctx = 0
+    {
+        CHECK(write_minimal_gguf(p,
+                                 {{"llama.block_count", 1}, {"llama.embedding_length", 64},
+                                  {"llama.feed_forward_length", 128}, {"llama.attention.head_count", 4},
+                                  {"llama.attention.head_count_kv", 4}, {"llama.context_length", 0}},
+                                 {}, tts_base_tensors),
+              "failed writing malformed tts gguf (n_ctx=0)");
+        strata_omni::TtsLlama tl;
+        std::string err;
+        CHECK(!tl.load(p, "", false, err) && !err.empty(), "TtsLlama::load must reject n_ctx=0");
+    }
+
+    // 6. TTS GGUF with n_kv_head = 0
+    {
+        CHECK(write_minimal_gguf(p,
+                                 {{"llama.block_count", 1}, {"llama.embedding_length", 64},
+                                  {"llama.feed_forward_length", 128}, {"llama.attention.head_count", 4},
+                                  {"llama.attention.head_count_kv", 0}, {"llama.context_length", 256}},
+                                 {}, tts_base_tensors),
+              "failed writing malformed tts gguf (n_kv_head=0)");
+        strata_omni::TtsLlama tl;
+        std::string err;
+        CHECK(!tl.load(p, "", false, err) && !err.empty(), "TtsLlama::load must reject n_kv_head=0");
+    }
+
+    // 7. TTS GGUF with n_head = 0 and uint32 block_count overflow
+    {
+        CHECK(write_minimal_gguf(p,
+                                 {{"llama.block_count", 1}, {"llama.embedding_length", 64},
+                                  {"llama.feed_forward_length", 128}, {"llama.attention.head_count", 0},
+                                  {"llama.attention.head_count_kv", 4}, {"llama.context_length", 256}},
+                                 {}, tts_base_tensors),
+              "failed writing malformed tts gguf (n_head=0)");
+        strata_omni::TtsLlama tl;
+        std::string err;
+        CHECK(!tl.load(p, "", false, err) && !err.empty(), "TtsLlama::load must reject n_head=0");
+    }
+    {
+        CHECK(write_minimal_gguf(p,
+                                 {{"llama.block_count", 0xFFFFFFFFu}, {"llama.embedding_length", 64},
+                                  {"llama.feed_forward_length", 128}, {"llama.attention.head_count", 4},
+                                  {"llama.attention.head_count_kv", 4}, {"llama.context_length", 256}},
+                                 {}, tts_base_tensors),
+              "failed writing malformed tts gguf (block_count overflow)");
+        strata_omni::TtsLlama tl;
+        std::string err;
+        CHECK(!tl.load(p, "", false, err) && !err.empty(), "TtsLlama::load must reject uint32 block_count overflow");
+    }
+
+    std::printf("[PASS] test_malformed_gguf_rejection (8 malformed audio/tts GGUF cases cleanly rejected)\n");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -666,6 +868,7 @@ int main(int argc, char** argv) {
     test_projector_l2norm_relu();
     test_whisper_kv_wrap_and_parity();
     test_tts_sampler_and_synthetic_parity();
+    test_malformed_gguf_rejection();
 
     if (!audio_gguf.empty()) {
         test_real_audio_parity(audio_gguf, wav_path);

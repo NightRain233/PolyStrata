@@ -142,6 +142,26 @@ bool get_u32_any(const strata_vit::Gguf& gg, const std::vector<std::string>& key
     return false;
 }
 
+bool read_u32_bounded(const strata_vit::Gguf& gg,
+                      const std::vector<std::string>& keys,
+                      uint32_t min_v,
+                      uint32_t max_v,
+                      const char* label,
+                      int& out,
+                      bool& found,
+                      std::string& err) {
+    uint32_t u = 0;
+    found = get_u32_any(gg, keys, u);
+    if (!found) return true;
+    if (u < min_v || u > max_v) {
+        err = std::string("tts gguf invalid ") + label + "=" + std::to_string(u) +
+              " (expected [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "])";
+        return false;
+    }
+    out = static_cast<int>(u);
+    return true;
+}
+
 bool get_f32_any(const strata_vit::Gguf& gg, const std::vector<std::string>& keys, float& out) {
     for (const auto& k : keys) {
         if (gg.get_f32(k, out)) return true;
@@ -1126,67 +1146,119 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
     const strata_vit::Gguf& gg = impl_->tts_gguf;
 
     TtsLlamaConfig cfg;
-    uint32_t u = 0;
+    bool has_layers = false, has_embd = false, has_ff = false, has_head = false, has_kv_head = false, has_ctx = false;
+    if (!read_u32_bounded(gg, {"llama.block_count", "tts.block_count", "block_count"},
+                          1u, 128u, "block_count", cfg.n_layers, has_layers, err)) return false;
+    if (!read_u32_bounded(gg, {"llama.embedding_length", "tts.embedding_length"},
+                          1u, 16384u, "embedding_length", cfg.n_embd, has_embd, err)) return false;
+    if (!read_u32_bounded(gg, {"llama.feed_forward_length", "tts.feed_forward_length"},
+                          1u, 65536u, "feed_forward_length", cfg.n_ff, has_ff, err)) return false;
+    if (!read_u32_bounded(gg, {"llama.attention.head_count", "tts.attention.head_count"},
+                          1u, 256u, "attention.head_count", cfg.n_head, has_head, err)) return false;
+    if (!read_u32_bounded(gg, {"llama.attention.head_count_kv", "tts.attention.head_count_kv"},
+                          1u, 256u, "attention.head_count_kv", cfg.n_kv_head, has_kv_head, err)) return false;
+    if (!has_kv_head) cfg.n_kv_head = cfg.n_head;
+    if (!read_u32_bounded(gg, {"llama.context_length", "tts.context_length"},
+                          1u, 65536u, "context_length", cfg.n_ctx, has_ctx, err)) return false;
+    if (has_ctx && cfg.n_ctx > 4096) cfg.n_ctx = 4096;
     float fv = 0.0f;
-    if (get_u32_any(gg, {"llama.block_count", "tts.block_count", "block_count"}, u)) cfg.n_layers = static_cast<int>(u);
-    if (get_u32_any(gg, {"llama.embedding_length", "tts.embedding_length"}, u)) cfg.n_embd = static_cast<int>(u);
-    if (get_u32_any(gg, {"llama.feed_forward_length", "tts.feed_forward_length"}, u)) cfg.n_ff = static_cast<int>(u);
-    if (get_u32_any(gg, {"llama.attention.head_count", "tts.attention.head_count"}, u)) cfg.n_head = static_cast<int>(u);
-    if (get_u32_any(gg, {"llama.attention.head_count_kv", "tts.attention.head_count_kv"}, u)) {
-        cfg.n_kv_head = static_cast<int>(u);
-    } else {
-        cfg.n_kv_head = cfg.n_head;
+    if (get_f32_any(gg, {"llama.rope.freq_base", "tts.rope.freq_base", "rope.freq_base"}, fv)) {
+        if (!std::isfinite(fv) || fv <= 0.0f) {
+            err = "tts gguf invalid rope.freq_base";
+            return false;
+        }
+        cfg.rope_theta = fv;
     }
-    if (get_u32_any(gg, {"llama.context_length", "tts.context_length"}, u)) {
-        cfg.n_ctx = std::min<int>(static_cast<int>(u), 4096);
+    if (get_f32_any(gg, {"llama.attention.layer_norm_rms_epsilon", "tts.attention.layer_norm_rms_epsilon"}, fv)) {
+        if (!std::isfinite(fv) || fv <= 0.0f) {
+            err = "tts gguf invalid rms_epsilon";
+            return false;
+        }
+        cfg.rms_eps = fv;
     }
-    if (get_f32_any(gg, {"llama.rope.freq_base", "tts.rope.freq_base", "rope.freq_base"}, fv)) cfg.rope_theta = fv;
-    if (get_f32_any(gg, {"llama.attention.layer_norm_rms_epsilon", "tts.attention.layer_norm_rms_epsilon"}, fv)) cfg.rms_eps = fv;
+    (void) has_embd;
+    (void) has_ff;
+    (void) has_head;
 
     const auto* t_emb_text = find_tensor_any(gg, {"emb_text.weight", "token_embd.weight"});
     const auto* t_emb_code = find_tensor_any(gg, {"emb_code.0.weight", "emb_code.weight"});
     const auto* t_head     = find_tensor_any(gg, {"head_code.0.weight", "head_code.weight", "output.weight"});
     const auto* t_out_norm = find_tensor_any(gg, {"output_norm.weight", "norm.weight"});
 
-    if (!t_emb_text || t_emb_text->ne.size() != 2) {
-        err = "tts gguf missing emb_text.weight";
+    if (!t_emb_text || t_emb_text->ne.size() != 2 ||
+        t_emb_text->ne[0] < 1 || t_emb_text->ne[0] > 16384 ||
+        t_emb_text->ne[1] < 1 || t_emb_text->ne[1] > (1LL << 24)) {
+        err = "tts gguf missing or invalid emb_text.weight";
         return false;
     }
     if (!t_emb_code || t_emb_code->ne.size() != 2) {
         err = "tts gguf missing emb_code.0.weight";
         return false;
     }
-    if (!t_head || t_head->ne.size() != 2) {
-        err = "tts gguf missing head_code.0.weight";
+    if (!t_head || t_head->ne.size() != 2 ||
+        t_head->ne[0] != t_emb_text->ne[0] ||
+        t_head->ne[1] <= 1 || t_head->ne[1] > 262144) {
+        err = "tts gguf missing or invalid head_code.0.weight";
         return false;
     }
     cfg.n_embd = static_cast<int>(t_emb_text->ne[0]);
     cfg.text_vocab = static_cast<int>(t_emb_text->ne[1]);
     cfg.audio_vocab = static_cast<int>(t_head->ne[1]);
     cfg.audio_eos_token_id = cfg.audio_vocab - 1;
-    if (cfg.n_head <= 0 || cfg.n_embd % cfg.n_head != 0) {
-        err = "tts gguf n_embd not divisible by n_head";
+    if (cfg.n_head < 1 || cfg.n_head > 256 || (cfg.n_embd % cfg.n_head) != 0) {
+        err = "tts gguf invalid n_embd / n_head (" +
+              std::to_string(cfg.n_embd) + " / " + std::to_string(cfg.n_head) + ")";
         return false;
     }
     cfg.head_dim = cfg.n_embd / cfg.n_head;
-    if (cfg.head_dim > 128 || (cfg.head_dim & 1) != 0) {
-        err = "tts gguf head_dim must be even and <= 128";
+    if (cfg.head_dim < 2 || cfg.head_dim > 128 || (cfg.head_dim & 1) != 0) {
+        err = "tts gguf head_dim must be even and in [2, 128]";
         return false;
     }
 
     // Infer n_layers, n_kv_head, and n_ff from actual blk.* tensors when metadata omits them
-    if (const auto* t_k0 = gg.tensor("blk.0.attn_k.weight")) {
-        if (t_k0->ne.size() == 2 && t_k0->ne[1] % cfg.head_dim == 0) {
-            cfg.n_kv_head = static_cast<int>(t_k0->ne[1]) / cfg.head_dim;
+    if (!has_kv_head) {
+        if (const auto* t_k0 = gg.tensor("blk.0.attn_k.weight")) {
+            if (t_k0->ne.size() == 2 && t_k0->ne[1] > 0 && t_k0->ne[1] % cfg.head_dim == 0) {
+                const int64_t inferred_kv = t_k0->ne[1] / cfg.head_dim;
+                if (inferred_kv < 1 || inferred_kv > cfg.n_head) {
+                    err = "tts gguf invalid inferred n_kv_head=" + std::to_string(inferred_kv);
+                    return false;
+                }
+                cfg.n_kv_head = static_cast<int>(inferred_kv);
+            }
         }
     }
-    if (const auto* t_g0 = gg.tensor("blk.0.ffn_gate.weight")) {
-        if (t_g0->ne.size() == 2) cfg.n_ff = static_cast<int>(t_g0->ne[1]);
+    if (cfg.n_kv_head < 1 || cfg.n_kv_head > cfg.n_head || (cfg.n_head % cfg.n_kv_head) != 0) {
+        err = "tts gguf invalid n_kv_head=" + std::to_string(cfg.n_kv_head) +
+              " for n_head=" + std::to_string(cfg.n_head);
+        return false;
     }
-    if (!gg.has("llama.block_count") && !gg.has("tts.block_count") && !gg.has("block_count")) {
+    if (const auto* t_g0 = gg.tensor("blk.0.ffn_gate.weight")) {
+        if (t_g0->ne.size() != 2 || t_g0->ne[1] < 1 || t_g0->ne[1] > 65536) {
+            err = "tts gguf invalid blk.0.ffn_gate.weight shape";
+            return false;
+        }
+        cfg.n_ff = static_cast<int>(t_g0->ne[1]);
+    }
+    if (cfg.n_ff < 1 || cfg.n_ff > 65536) {
+        err = "tts gguf invalid n_ff=" + std::to_string(cfg.n_ff);
+        return false;
+    }
+    if (!has_layers) {
         int counted = 0;
-        while (gg.tensor("blk." + std::to_string(counted) + ".attn_norm.weight") != nullptr) ++counted;
+        while (counted < 129 && gg.tensor("blk." + std::to_string(counted) + ".attn_norm.weight") != nullptr) {
+            ++counted;
+        }
         if (counted > 0) cfg.n_layers = counted;
+    }
+    if (cfg.n_layers < 1 || cfg.n_layers > 128) {
+        err = "tts gguf invalid n_layers=" + std::to_string(cfg.n_layers);
+        return false;
+    }
+    if (cfg.n_ctx < 1 || cfg.n_ctx > 65536) {
+        err = "tts gguf invalid n_ctx=" + std::to_string(cfg.n_ctx);
+        return false;
     }
 
     if (cfg.audio_bos_token_id >= cfg.text_vocab) {
@@ -1213,8 +1285,10 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
     const auto* t_p2_b = find_tensor_any(*proj_gg, {
         "linear2.bias", "projector.linear2.bias", "projector_semantic.linear2.bias",
         "semantic_projector.linear2.bias", "llm_to_tts.linear2.bias", "2.bias"});
-    if (!t_p1_w || t_p1_w->ne.size() != 2 || !t_p2_w || t_p2_w->ne.size() != 2) {
-        err = "projector gguf missing linear1.weight or linear2.weight (sample tensors: " +
+    if (!t_p1_w || t_p1_w->ne.size() != 2 || !t_p2_w || t_p2_w->ne.size() != 2 ||
+        t_p1_w->ne[0] < 1 || t_p1_w->ne[0] > 16384 ||
+        t_p1_w->ne[1] < 1 || t_p1_w->ne[1] > 65536) {
+        err = "projector gguf missing or invalid linear1.weight / linear2.weight (sample tensors: " +
               sample_tensor_names(*proj_gg) + ")";
         return false;
     }
