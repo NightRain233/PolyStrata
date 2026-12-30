@@ -1,5 +1,5 @@
 # terminal/tools/omni - Standalone native companion daemon for MiniCPM-o 5.5
-# (Audio Whisper encoder + 20L Llama TTS semantic-to-S3 code generator).
+# (Audio Whisper encoder + 20L Llama TTS semantic-to-S3 + O5 Token2Wav Conformer/DiT/HiFT).
 #
 # Zero external ML dependencies, zero ggml, zero Strata core modifications:
 #   - Reuses ../vision/own/gguf_lite.{h,cpp} and ../vision/own/vit_f16.h read-only.
@@ -9,7 +9,7 @@
 # Standalone build:
 #   cmake -S terminal/tools/omni -B build-omni -DCMAKE_BUILD_TYPE=Release && cmake --build build-omni -j
 #   build-omni/test_omni
-#   build-omni/strata-omni --audio <audio.gguf> --tts <tts.gguf> --projector <proj.gguf> --serve
+#   build-omni/strata-omni --audio <audio.gguf> --tts <tts.gguf> --projector <proj.gguf> --t2w-dir <t2w-dir> --serve
 cmake_minimum_required(VERSION 3.21)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   project(strata_omni C CXX)
@@ -24,6 +24,10 @@ endif()
 add_library(strata_omni_core STATIC
   audio_whisper.mm
   tts_llama.mm
+  t2w_conformer.cpp
+  t2w_dit.mm
+  t2w_hift.cpp
+  token2wav.cpp
   "${STRATA_VISION_OWN_DIR}/gguf_lite.cpp"
 )
 
@@ -37,9 +41,12 @@ find_package(Threads REQUIRED)
 target_link_libraries(strata_omni_core PUBLIC Threads::Threads)
 
 if(APPLE)
-  set_source_files_properties(audio_whisper.mm tts_llama.mm PROPERTIES
+  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc;-O3"
+  )
+  set_source_files_properties(t2w_conformer.cpp t2w_hift.cpp token2wav.cpp PROPERTIES
+    COMPILE_OPTIONS "-O3"
   )
   target_compile_definitions(strata_omni_core PUBLIC
     STRATA_OMNI_APPLE=1
@@ -52,14 +59,17 @@ if(APPLE)
     "-framework Foundation"
   )
 elseif(MSVC)
-  set_source_files_properties(audio_whisper.mm tts_llama.mm PROPERTIES
+  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "/TP;/O2"
   )
 else()
-  set_source_files_properties(audio_whisper.mm tts_llama.mm PROPERTIES
+  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "-x;c++;-O3"
+  )
+  set_source_files_properties(t2w_conformer.cpp t2w_hift.cpp token2wav.cpp PROPERTIES
+    COMPILE_OPTIONS "-O3"
   )
 endif()
 

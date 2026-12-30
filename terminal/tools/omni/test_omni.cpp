@@ -5,6 +5,10 @@
 //   test_omni --audio <audio.gguf> [--wav <16k.wav>] \
 //             --tts <tts.gguf> [--projector <proj.gguf>]        # synthetic + real-model CPU vs Metal parity
 #include "audio_whisper.hpp"
+#include "t2w_conformer.hpp"
+#include "t2w_dit.hpp"
+#include "t2w_hift.hpp"
+#include "token2wav.hpp"
 #include "tts_llama.hpp"
 
 #include <algorithm>
@@ -836,6 +840,283 @@ bool test_malformed_gguf_rejection() {
     return true;
 }
 
+bool test_t2w_malformed_rejection() {
+    const std::string pid = std::to_string(OMNI_GETPID());
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::string p_bad = (tmp_dir / ("strata_omni_t2w_bad_" + pid + ".gguf")).string();
+    const std::string p_pcm = (tmp_dir / ("strata_omni_t2w_pcm_" + pid + ".pcm16")).string();
+    const std::string p_empty = (tmp_dir / ("strata_omni_t2w_empty_" + pid + ".pcm16")).string();
+    struct RemoveGuard {
+        std::vector<std::string> paths;
+        ~RemoveGuard() {
+            for (const auto& s : paths) std::remove(s.c_str());
+        }
+    } guard{{p_bad, p_pcm, p_empty}};
+
+    // 1. Malformed encoder.gguf (bad embed.weight shape / missing tensors)
+    {
+        CHECK(write_minimal_gguf(p_bad, {{"vocab_size", 6561}}, {}, {{"embed.weight", {16, 16}, 0}}),
+              "failed writing malformed t2w encoder gguf");
+        strata_omni::T2wConformer conf;
+        std::string err;
+        CHECK(!conf.load(p_bad, p_bad, p_bad, err) && !err.empty(),
+              "T2wConformer::load must reject malformed encoder gguf");
+    }
+
+    // 2. Malformed flow_matching.gguf (missing DiT weights / wrong dims)
+    {
+        CHECK(write_minimal_gguf(p_bad, {}, {}, {{"input_embed.proj.weight", {16, 16}, 0}}),
+              "failed writing malformed t2w dit gguf");
+        strata_omni::T2wDit dit;
+        std::string err;
+        CHECK(!dit.load(p_bad, false, err) && !err.empty(),
+              "T2wDit::load must reject malformed flow_matching gguf");
+    }
+
+    // 3. Malformed causal_hift.gguf (missing metadata / invalid conv_pre.weight dims)
+    {
+        CHECK(write_minimal_gguf(p_bad, {}, {}, {{"conv_pre.weight", {3, 16, 16}, 0}}),
+              "failed writing malformed t2w hift gguf");
+        strata_omni::T2wHift hift;
+        std::string err;
+        CHECK(!hift.load(p_bad, err) && !err.empty(),
+              "T2wHift::load must reject malformed causal_hift gguf");
+    }
+
+    // 4. Token2Wav::load on incomplete / missing directory
+    {
+        strata_omni::Token2Wav t2w;
+        std::string err;
+        const std::string missing_dir = (tmp_dir / ("strata_omni_nonexistent_" + pid)).string();
+        CHECK(!t2w.load(missing_dir, false, err) && !err.empty(),
+              "Token2Wav::load must reject nonexistent directory");
+    }
+
+    // 5. write_pcm16_file empty (0 bytes) + clipping + NaN->0 round-trip
+    {
+        std::string err;
+        const std::vector<float> empty_pcm;
+        CHECK(strata_omni::write_pcm16_file(p_empty, empty_pcm, err),
+              ("write_pcm16_file empty failed: " + err).c_str());
+        std::FILE* ef = std::fopen(p_empty.c_str(), "rb");
+        CHECK(ef != nullptr, "empty pcm16 file was not created");
+        std::fseek(ef, 0, SEEK_END);
+        const long esz = std::ftell(ef);
+        std::fclose(ef);
+        CHECK(esz == 0, "empty pcm16 file must be 0 bytes");
+
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const std::vector<float> vals = {0.0f, 1.5f, -1.5f, nan_v, 0.5f};
+        CHECK(strata_omni::write_pcm16_file(p_pcm, vals, err),
+              ("write_pcm16_file failed: " + err).c_str());
+        std::FILE* pf = std::fopen(p_pcm.c_str(), "rb");
+        CHECK(pf != nullptr, "cannot reopen pcm16 file");
+        int16_t out[5] = {};
+        CHECK(std::fread(out, sizeof(int16_t), 5, pf) == 5, "short read on pcm16 file");
+        std::fclose(pf);
+        CHECK(out[0] == 0 && out[1] == 32767 && out[2] == -32767 && out[3] == 0 &&
+                  std::abs(static_cast<int>(out[4]) - 16384) <= 1,
+              "write_pcm16_file values/clipping/NaN mismatch");
+    }
+
+    std::printf("[PASS] test_t2w_malformed_rejection (encoder/dit/hift/dir rejection + pcm16 roundtrip)\n");
+    return true;
+}
+
+static constexpr int32_t kOfficialT2wTokens[94] = {
+    1493, 4299, 4218, 2049, 528,  2752, 4850, 4569, 4575, 6372, 2127, 4068, 2312, 4993, 4769, 2300,
+    226,  2175, 2160, 2152, 6311, 6065, 4859, 5102, 4615, 6534, 6426, 1763, 2249, 2209, 5938, 1725,
+    6048, 3816, 6058, 958,  63,   4460, 5914, 2379, 735,  5319, 4593, 2328, 890,  35,   751,  1483,
+    1484, 1483, 2112, 303,  4753, 2301, 5507, 5588, 5261, 5744, 5501, 2341, 2001, 2252, 2344, 1860,
+    2031, 414,  4366, 4366, 6059, 5300, 4814, 5092, 5100, 1923, 3054, 4320, 4296, 2148, 4371, 5831,
+    5084, 5027, 4946, 4946, 2678, 575,  575,  521,  518,  638,  1367, 2804, 3402, 4299,
+};
+
+bool test_real_t2w_dit_parity(const std::string& t2w_dir) {
+    const std::filesystem::path dir(t2w_dir);
+    std::string err;
+
+    strata_omni::T2wConformer conf;
+    CHECK(conf.load((dir / "encoder.gguf").string(),
+                    (dir / "flow_extra.gguf").string(),
+                    (dir / "prompt_cache.gguf").string(), err),
+          ("T2wConformer load failed: " + err).c_str());
+
+    std::vector<float> mu_tc;
+    int T = 0;
+    CHECK(conf.encode_chunk(kOfficialT2wTokens, 28, /*is_final=*/false, mu_tc, T, err),
+          ("T2wConformer encode_chunk failed: " + err).c_str());
+    CHECK(T == 50, "expected 50 mel frames for 28 non-final tokens");
+
+    // Fixed deterministic noise in GGML [C=80, T] layout
+    std::vector<float> noise(static_cast<size_t>(T) * 80u);
+    std::mt19937 nrng(12345u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& v : noise) v = nd(nrng);
+
+    const auto& pinfo = conf.prompt_info();
+    const std::string dit_path = (dir / "flow_matching.gguf").string();
+
+    strata_omni::T2wDit cpu_dit;
+    CHECK(cpu_dit.load(dit_path, false, err), ("T2wDit CPU load failed: " + err).c_str());
+    CHECK(cpu_dit.init_prompt_cache(pinfo.est_cnn_cache.data(), pinfo.est_cnn_cache.size(),
+                                    pinfo.est_att_cache.data(), pinfo.est_att_cache.size(),
+                                    pinfo.prompt_frames, pinfo.n_timesteps, err),
+          ("T2wDit CPU init_prompt_cache failed: " + err).c_str());
+
+    std::vector<float> cpu_mel_ct;
+    const auto t_c0 = Clock::now();
+    CHECK(cpu_dit.run_chunk(mu_tc.data(), T, pinfo.spk_proj.data(), 1.0f,
+                            cpu_mel_ct, err, noise.data()),
+          ("T2wDit CPU run_chunk failed: " + err).c_str());
+    const double cpu_ms = elapsed_ms(t_c0);
+    CHECK(cpu_mel_ct.size() == static_cast<size_t>(T) * 80u, "T2wDit CPU output size mismatch");
+    for (float v : cpu_mel_ct) CHECK(std::isfinite(v), "T2wDit CPU output contains NaN/Inf");
+
+    if (!strata_omni::T2wDit::metal_available()) {
+        std::printf("[PASS] test_real_t2w_dit_parity (CPU only: T=%d, %.2f ms)\n", T, cpu_ms);
+        return true;
+    }
+
+    strata_omni::T2wDit mtl_dit;
+    CHECK(mtl_dit.load(dit_path, true, err), ("T2wDit Metal load failed: " + err).c_str());
+    CHECK(mtl_dit.init_prompt_cache(pinfo.est_cnn_cache.data(), pinfo.est_cnn_cache.size(),
+                                    pinfo.est_att_cache.data(), pinfo.est_att_cache.size(),
+                                    pinfo.prompt_frames, pinfo.n_timesteps, err),
+          ("T2wDit Metal init_prompt_cache failed: " + err).c_str());
+
+    // Warmup + reset for steady-state timing
+    std::vector<float> mtl_mel_ct;
+    CHECK(mtl_dit.run_chunk(mu_tc.data(), T, pinfo.spk_proj.data(), 1.0f,
+                            mtl_mel_ct, err, noise.data()),
+          ("T2wDit Metal warmup failed: " + err).c_str());
+    mtl_dit.reset_to_prompt(42u);
+
+    const auto t_m0 = Clock::now();
+    CHECK(mtl_dit.run_chunk(mu_tc.data(), T, pinfo.spk_proj.data(), 1.0f,
+                            mtl_mel_ct, err, noise.data()),
+          ("T2wDit Metal run_chunk failed: " + err).c_str());
+    const double mtl_ms = elapsed_ms(t_m0);
+
+    CHECK(mtl_mel_ct.size() == cpu_mel_ct.size(), "T2wDit Metal output size mismatch");
+    for (float v : mtl_mel_ct) CHECK(std::isfinite(v), "T2wDit Metal output contains NaN/Inf");
+
+    // Per-frame cosine over all T frames (mel_ct is [80, T] channel-major: [c * T + t])
+    double min_cos = 1.0, sum_cos = 0.0;
+    std::vector<float> fc(80), fm(80);
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < 80; ++c) {
+            fc[static_cast<size_t>(c)] = cpu_mel_ct[static_cast<size_t>(c) * T + t];
+            fm[static_cast<size_t>(c)] = mtl_mel_ct[static_cast<size_t>(c) * T + t];
+        }
+        const double cs = cosine_sim(fc.data(), fm.data(), 80u);
+        if (cs < min_cos) min_cos = cs;
+        sum_cos += cs;
+    }
+    const double mean_cos = sum_cos / T;
+    const float mad = max_abs_diff(cpu_mel_ct.data(), mtl_mel_ct.data(), cpu_mel_ct.size());
+    std::printf("[INFO] real_t2w_dit: T=%d cpu=%.2f ms metal=%.2f ms min_cos=%.6f mean_cos=%.6f max_abs=%.5f\n",
+                T, cpu_ms, mtl_ms, min_cos, mean_cos, mad);
+
+    CHECK(min_cos >= 0.999, "T2wDit CPU vs Metal min_cos < 0.999");
+    CHECK(mean_cos >= 0.9995, "T2wDit CPU vs Metal mean_cos < 0.9995");
+    std::printf("[PASS] test_real_t2w_dit_parity\n");
+    return true;
+}
+
+bool test_real_t2w_end_to_end(const std::string& t2w_dir, const std::string& out_wav) {
+    strata_omni::Token2Wav t2w;
+    std::string err;
+    const bool use_metal = strata_omni::T2wDit::metal_available();
+    CHECK(t2w.load(t2w_dir, use_metal, err), ("Token2Wav load failed: " + err).c_str());
+
+    auto run_stream = [&](std::vector<float>& pcm_all,
+                          strata_omni::Token2Wav::StepStats& total_st,
+                          double& total_ms) -> bool {
+        pcm_all.clear();
+        total_st = strata_omni::Token2Wav::StepStats{};
+        const auto t0 = Clock::now();
+        constexpr int kTotal = 94;
+        constexpr int kUnit = 25;
+        for (int pos = 0; pos < kTotal; pos += kUnit) {
+            const int cnt = std::min(kUnit, kTotal - pos);
+            const bool is_final = (pos + cnt >= kTotal);
+            std::vector<float> chunk;
+            strata_omni::Token2Wav::StepStats st;
+            if (!t2w.feed_unit(kOfficialT2wTokens + pos, cnt, /*force_flush=*/true, is_final,
+                               chunk, err, &st)) {
+                return false;
+            }
+            pcm_all.insert(pcm_all.end(), chunk.begin(), chunk.end());
+            total_st.conformer_ms += st.conformer_ms;
+            total_st.dit_ms += st.dit_ms;
+            total_st.hift_ms += st.hift_ms;
+            total_st.mel_frames += st.mel_frames;
+            total_st.pcm_samples += st.pcm_samples;
+        }
+        total_ms = elapsed_ms(t0);
+        return true;
+    };
+
+    // Warmup + reset for steady-state latency and deterministic seed=42
+    std::vector<float> pcm_warm, pcm1, pcm2;
+    strata_omni::Token2Wav::StepStats st_warm, st1, st2;
+    double ms_warm = 0.0, ms1 = 0.0, ms2 = 0.0;
+    CHECK(run_stream(pcm_warm, st_warm, ms_warm), ("Token2Wav warmup failed: " + err).c_str());
+
+    t2w.reset(42u);
+    CHECK(run_stream(pcm1, st1, ms1), ("Token2Wav run 1 failed: " + err).c_str());
+
+    auto compute_rms_peak = [](const std::vector<float>& v, float& rms_out, float& peak_out, bool& all_fin) {
+        double sq = 0.0;
+        float pk = 0.0f;
+        all_fin = true;
+        for (float x : v) {
+            if (!std::isfinite(x)) { all_fin = false; continue; }
+            sq += static_cast<double>(x) * x;
+            const float ax = std::fabs(x);
+            if (ax > pk) pk = ax;
+        }
+        rms_out = v.empty() ? 0.0f : static_cast<float>(std::sqrt(sq / static_cast<double>(v.size())));
+        peak_out = pk;
+    };
+
+    float rms1 = 0.0f, peak1 = 0.0f;
+    bool fin1 = false;
+    compute_rms_peak(pcm1, rms1, peak1, fin1);
+    const double audio_s = static_cast<double>(pcm1.size()) / static_cast<double>(t2w.sample_rate());
+    const double rtf = (audio_s > 0.0) ? ((ms1 / 1000.0) / audio_s) : 0.0;
+    std::printf("[INFO] real_t2w_e2e (%s): samples=%zu audio_s=%.3f conf=%.2f ms dit=%.2f ms hift=%.2f ms total=%.2f ms RTF=%.4f rms=%.5f peak=%.5f\n",
+                t2w.using_metal() ? "metal" : "cpu",
+                pcm1.size(), audio_s, st1.conformer_ms, st1.dit_ms, st1.hift_ms, ms1, rtf, rms1, peak1);
+
+    CHECK(pcm1.size() >= 48000u, "Token2Wav synthesized audio shorter than 2.0s (< 48000 samples)");
+    CHECK(fin1, "Token2Wav output contains NaN/Inf");
+    CHECK(rms1 > 0.02f, "Token2Wav output RMS <= 0.02 (near silence)");
+    CHECK(peak1 > 0.1f && peak1 <= 1.0f, "Token2Wav output peak outside (0.1, 1.0]");
+
+    // Deterministic reset reproducibility check
+    t2w.reset(42u);
+    CHECK(run_stream(pcm2, st2, ms2), ("Token2Wav post-reset run 2 failed: " + err).c_str());
+    float rms2 = 0.0f, peak2 = 0.0f;
+    bool fin2 = false;
+    compute_rms_peak(pcm2, rms2, peak2, fin2);
+    CHECK(fin2 && pcm2.size() == pcm1.size(), "Token2Wav reset sample count mismatch");
+    const float diff = max_abs_diff(pcm1.data(), pcm2.data(), pcm1.size());
+    std::printf("[INFO] real_t2w_e2e reset check: rms1=%.5f rms2=%.5f max_diff=%.6f\n", rms1, rms2, diff);
+    CHECK(std::fabs(rms1 - rms2) < 1e-5f, "Token2Wav reset RMS mismatch");
+    CHECK(diff < 1e-4f, "Token2Wav reset max_diff >= 1e-4");
+
+    if (!out_wav.empty()) {
+        CHECK(strata_omni::write_wav_24k_mono_i16(out_wav, pcm1, err),
+              ("write_wav_24k_mono_i16 failed: " + err).c_str());
+        std::printf("[INFO] real_t2w_e2e wrote WAV: %s\n", out_wav.c_str());
+    }
+
+    std::printf("[PASS] test_real_t2w_end_to_end\n");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -843,6 +1124,8 @@ int main(int argc, char** argv) {
     std::string wav_path;
     std::string tts_gguf;
     std::string proj_gguf;
+    std::string t2w_dir;
+    std::string out_wav;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -857,6 +1140,8 @@ int main(int argc, char** argv) {
         else if (a == "--wav") wav_path = next("--wav");
         else if (a == "--tts") tts_gguf = next("--tts");
         else if (a == "--projector") proj_gguf = next("--projector");
+        else if (a == "--t2w-dir") t2w_dir = next("--t2w-dir");
+        else if (a == "--out-wav") out_wav = next("--out-wav");
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             return 2;
@@ -869,12 +1154,17 @@ int main(int argc, char** argv) {
     test_whisper_kv_wrap_and_parity();
     test_tts_sampler_and_synthetic_parity();
     test_malformed_gguf_rejection();
+    test_t2w_malformed_rejection();
 
     if (!audio_gguf.empty()) {
         test_real_audio_parity(audio_gguf, wav_path);
     }
     if (!tts_gguf.empty()) {
         test_real_tts_parity(tts_gguf, proj_gguf);
+    }
+    if (!t2w_dir.empty()) {
+        test_real_t2w_dit_parity(t2w_dir);
+        test_real_t2w_end_to_end(t2w_dir, out_wav);
     }
 
     if (g_failures != 0) {

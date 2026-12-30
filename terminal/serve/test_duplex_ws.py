@@ -22,18 +22,22 @@ if str(ROOT) not in sys.path:
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 from serve.server_parts.duplex_session import (  # noqa: E402
+    BIN_TAG_AUDIO_OUT,
     BIN_TAG_AUDIO_PCM16,
     BIN_TAG_VIDEO_JPEG,
     DuplexCanvasTracker,
     DuplexProtocolError,
     DuplexTimeoutError,
     MINICPMO55_DUPLEX_TOKENS,
+    OUTPUT_SAMPLE_RATE,
     OmniSidecarClient,
     PcmRingBuffer,
     PolyDuplexBridge,
     SgenResult,
     SgenToken,
     acquire_duplex_lease,
+    discover_omni_paths,
+    discover_t2w_dir,
     enter_http_admission,
     is_duplex_active,
     leave_http_admission,
@@ -160,7 +164,7 @@ class _RawWsClient:
         payload = self._recv_exact(length, timeout=timeout) if length else b""
         return fin, opcode, payload
 
-    def recv_json(self, timeout: float = 5.0) -> dict:
+    def recv_any(self, timeout: float = 5.0) -> tuple[str, object]:
         while True:
             _fin, op, payload = self.recv_raw_frame(timeout=timeout)
             if op == OP_PING:
@@ -168,9 +172,17 @@ class _RawWsClient:
                 continue
             if op == OP_PONG:
                 continue
-            if op != OP_TEXT:
-                raise AssertionError(f"expected text JSON frame, got opcode 0x{op:x} payload={payload!r}")
-            return json.loads(payload.decode("utf-8"))
+            if op == OP_TEXT:
+                return ("json", json.loads(payload.decode("utf-8")))
+            if op == OP_BINARY:
+                return ("binary", payload)
+            raise AssertionError(f"unexpected opcode 0x{op:x} payload={payload!r}")
+
+    def recv_json(self, timeout: float = 5.0) -> dict:
+        kind, val = self.recv_any(timeout=timeout)
+        if kind != "json":
+            raise AssertionError(f"expected text JSON frame, got {kind}")
+        return val  # type: ignore[return-value]
 
     def close(self) -> None:
         try:
@@ -337,15 +349,18 @@ class MockPolyDuplexBridge:
 
 
 class MockOmniSidecar:
-    """Mock `OmniSidecarClient` tracking every audio_encode, tts_step, tts_reset, and close call."""
+    """Mock `OmniSidecarClient` tracking audio_encode, tts_step, t2w_step, resets, and close calls."""
 
-    def __init__(self, *, has_audio: bool = True, has_tts: bool = True):
+    def __init__(self, *, has_audio: bool = True, has_tts: bool = True, has_t2w: bool = False):
         self.has_audio = has_audio
         self.has_tts = has_tts
+        self.has_t2w = has_t2w
         self._dir = Path(tempfile.mkdtemp(prefix="test-omni-mock-"))
         self.audio_calls: list[dict] = []
         self.tts_calls: list[dict] = []
+        self.t2w_calls: list[dict] = []
         self.tts_resets = 0
+        self.t2w_resets = 0
         self.closed = False
 
     def audio_encode(self, pcm_f32_bytes: bytes, *, reset: bool = False) -> Path | None:
@@ -369,8 +384,19 @@ class MockOmniSidecar:
         codes = [100 + int(token_ids[0]) % 50, 200 + int(slots[0])]
         return (codes, False, 2.5)
 
+    def t2w_step(self, codes, *, final: bool = False, flush: bool = True, reset: bool = False):
+        if not self.has_t2w:
+            return (b"", 0, 0.0)
+        self.t2w_calls.append({"codes": list(codes), "final": final, "flush": flush, "reset": reset})
+        n_samples = max(480, len(codes) * 960)
+        pcm16 = struct.pack("<h", 1234) * n_samples
+        return (pcm16, n_samples, 3.2)
+
     def tts_reset(self) -> None:
         self.tts_resets += 1
+
+    def t2w_reset(self) -> None:
+        self.t2w_resets += 1
 
     def audio_reset(self) -> None:
         pass
@@ -1478,6 +1504,204 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             cli2.close()
         self._wait_duplex_idle()
 
+    # ---- Phase 3B Token2Wav 24 kHz streaming regressions ----
+
+    def test_p3b_discover_t2w_dir_complete_and_partial(self):
+        required = ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf")
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td)
+            llm_gguf = model_dir / "minicpmo.gguf"
+            llm_gguf.write_bytes(b"GGUF")
+            fake_svc = SimpleNamespace(engine=SimpleNamespace(exe=None, args=[str(llm_gguf)]), config_path=None)
+
+            # Backward-compat 4-tuple check + missing t2w dir returns None.
+            self.assertEqual(len(discover_omni_paths(fake_svc)), 4)
+            self.assertIsNone(discover_t2w_dir(fake_svc))
+
+            # Partial dir (4 of 5 files) must degrade to None.
+            t2w_dir = model_dir / "token2wav-gguf"
+            t2w_dir.mkdir()
+            for fn in required[:-1]:
+                (t2w_dir / fn).write_bytes(b"GGUF")
+            self.assertIsNone(discover_t2w_dir(fake_svc))
+
+            # Complete 5-file dir is discovered cleanly.
+            (t2w_dir / required[-1]).write_bytes(b"GGUF")
+            self.assertEqual(discover_t2w_dir(fake_svc), t2w_dir)
+
+    def test_p3b_omni_sidecar_t2w_step_percent_encode_and_atomic_reset(self):
+        import os
+
+        with tempfile.TemporaryDirectory(prefix="t2w dir ") as td:
+            td_path = Path(td)
+            t2w_dir = td_path / "token2wav-gguf"
+            t2w_dir.mkdir()
+            seen_cmds = td_path / "t2w_cmds.txt"
+            fake_omni = td_path / "strata-omni"
+            fake_omni.write_text(
+                f"#!{sys.executable}\n"
+                "import struct, sys, urllib.parse\n"
+                "assert '--t2w-dir' in sys.argv, sys.argv\n"
+                "t2w_flag = '0' if 'degrade' in sys.argv[sys.argv.index('--t2w-dir') + 1] else '1'\n"
+                "print(f'READY audio=0 tts=0 t2w={t2w_flag} backend=cpu', flush=True)\n"
+                "for raw in sys.stdin:\n"
+                "    s = raw.strip()\n"
+                "    if not s: continue\n"
+                f"    with open({str(seen_cmds)!r}, 'a', encoding='utf-8') as f: f.write(s + '\\n')\n"
+                "    toks = s.split()\n"
+                "    if toks[0] == 'T2W_STEP':\n"
+                "        out_p = urllib.parse.unquote(toks[2])\n"
+                "        n_samp = 480 if toks[1] == '-' else 960\n"
+                "        open(out_p, 'wb').write(struct.pack('<h', 77) * n_samp)\n"
+                "        print(f'T2W_OK samples={n_samp} sr=24000 ms=2.10', flush=True)\n"
+                "    elif toks[0] == 'T2W_RESET':\n"
+                "        print('T2W_RESET_OK', flush=True)\n"
+                "    elif toks[0] == 'QUIT':\n"
+                "        print('BYE', flush=True); break\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_omni, 0o755)
+
+            omni = OmniSidecarClient(fake_omni, t2w_dir=t2w_dir)
+            work_sub = td_path / "work space"
+            work_sub.mkdir()
+            omni._work_dir = work_sub
+            try:
+                self.assertTrue(omni.has_t2w)
+                pcm, n_samp, ms = omni.t2w_step([10, -1, 20], final=False, flush=True, reset=True)
+                self.assertEqual(n_samp, 960)
+                self.assertEqual(len(pcm), 960 * 2)
+                self.assertAlmostEqual(ms, 2.1, places=1)
+                self.assertEqual(list(work_sub.glob("*.pcm16")), [])
+
+                # Atomic barge-in reset + flush_pending_tts_reset sends T2W_RESET; final=1 empty codes uses '-'.
+                omni.request_t2w_reset()
+                omni.flush_pending_tts_reset()
+                pcm2, n_samp2, _ = omni.t2w_step([], final=True, flush=True, reset=False)
+                self.assertEqual(n_samp2, 480)
+                self.assertEqual(len(pcm2), 480 * 2)
+            finally:
+                omni.close()
+
+            logged = seen_cmds.read_text(encoding="utf-8").splitlines()
+            self.assertIn("T2W_RESET", logged)
+            step1 = next(l for l in logged if l.startswith("T2W_STEP 10,20 "))
+            step2 = next(l for l in logged if l.startswith("T2W_STEP - "))
+            self.assertIn("%20", step1)
+            self.assertIn("final=0 flush=1 reset=1", step1)
+            self.assertIn("final=1 flush=1 reset=0", step2)
+
+            # Sidecar returning READY t2w=0 degrades has_t2w cleanly to False.
+            deg_dir = td_path / "degrade"
+            deg_dir.mkdir()
+            omni_deg = OmniSidecarClient(fake_omni, t2w_dir=deg_dir)
+            try:
+                self.assertEqual(omni_deg.t2w_step([1, 2]), (b"", 0, 0.0))
+                self.assertFalse(omni_deg.has_t2w)
+            finally:
+                omni_deg.close()
+
+    def test_p3b_e2e_realtime_t2w_binary_audio_and_bargein_reset(self):
+        T = resolve_duplex_tokens(self.tok)
+        W = self.tok.words
+        script = [
+            # Unit 0: speaks 2 words -> emits tts.codes + tts.audio + binary 0x11
+            {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (W[" world"], 2), (T["<|chunk_eos|>"], 3)]},
+            # Unit 1: mid-flight barge-in -> must call t2w_reset and emit ZERO residual audio frames!
+            {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2)], "wait_cancel_at": 2},
+            # Unit 2: fresh turn -> t2w_step(reset=True, final=True) with monotonic seq=1
+            {"tokens": [(T["<|speak|>"], 0), (W[" four"], 1), (T["<|turn_eos|>"], 2)]},
+        ]
+        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        omni = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli.upgrade("/v1/realtime")[0], 101)
+            cli.send_json({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000})
+            ready = cli.recv_json()
+            self.assertEqual(ready["type"], "session.ready")
+            self.assertTrue(ready["has_t2w"])
+            self.assertEqual(ready["output_sample_rate"], OUTPUT_SAMPLE_RATE)
+
+            # ---- Unit 0: verify tts.codes + tts.audio + binary 0x11 ----
+            cli.send_json({"type": "input.text", "text": "hello"})
+            u0_json: list[dict] = []
+            u0_bin: list[bytes] = []
+            while True:
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    u0_bin.append(val)  # type: ignore[arg-type]
+                else:
+                    ev = val  # type: ignore[assignment]
+                    u0_json.append(ev)
+                    if ev["type"] == "unit.state" and ev["unit_index"] == 0:
+                        self.assertIn("t2w", ev["timings_ms"])
+                        break
+
+            self.assertEqual(len([e for e in u0_json if e["type"] == "tts.codes"]), 1)
+            aud0 = [e for e in u0_json if e["type"] == "tts.audio"]
+            self.assertEqual(len(aud0), 1)
+            self.assertEqual(aud0[0]["unit_index"], 0)
+            self.assertEqual(aud0[0]["seq"], 0)
+            self.assertEqual(aud0[0]["sample_rate"], 24000)
+            self.assertEqual(aud0[0]["channels"], 1)
+            self.assertFalse(aud0[0]["eos"])
+            self.assertEqual(len(u0_bin), 1)
+            tag, u_idx, seq = struct.unpack_from("<BII", u0_bin[0], 0)
+            self.assertEqual((tag, u_idx, seq), (BIN_TAG_AUDIO_OUT, 0, 0))
+            self.assertEqual(len(u0_bin[0]) - 9, aud0[0]["samples"] * 2)
+            self.assertTrue(omni.t2w_calls[0]["reset"])
+            self.assertFalse(omni.t2w_calls[0]["final"])
+
+            # ---- Unit 1: mid-flight barge-in triggers t2w_reset and emits ZERO audio frames ----
+            cli.send_json({"type": "input.text", "text": "more"})
+            seen_u1_deltas = 0
+            while seen_u1_deltas < 2:
+                kind, val = cli.recv_any()
+                self.assertEqual(kind, "json")
+                if val["type"] == "text.delta" and val["unit_index"] == 1:  # type: ignore[index]
+                    seen_u1_deltas += 1
+            cli.send_json({"type": "control.barge_in", "played_ms": 100})
+            while True:
+                kind, val = cli.recv_any()
+                self.assertEqual(kind, "json", "barge-in must not emit residual binary 0x11 audio")
+                if val["type"] == "barge_in.ack":  # type: ignore[index]
+                    self.assertTrue(val["restored"])  # type: ignore[index]
+                    break
+            self.assertGreaterEqual(omni.t2w_resets, 1)
+            self.assertEqual(len(omni.t2w_calls), 1)
+
+            # ---- Unit 2: fresh turn resets T2W and increments seq monotonically to 1 ----
+            cli.send_json({"type": "input.text", "text": "next"})
+            u2_json: list[dict] = []
+            u2_bin: list[bytes] = []
+            while True:
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    u2_bin.append(val)  # type: ignore[arg-type]
+                else:
+                    ev = val  # type: ignore[assignment]
+                    u2_json.append(ev)
+                    if ev["type"] == "unit.state" and ev["unit_index"] == 2:
+                        break
+            aud2 = [e for e in u2_json if e["type"] == "tts.audio"]
+            self.assertEqual(len(aud2), 1)
+            self.assertEqual(aud2[0]["seq"], 1)
+            self.assertTrue(aud2[0]["eos"])
+            self.assertEqual(len(u2_bin), 1)
+            self.assertEqual(struct.unpack_from("<BII", u2_bin[0], 0), (BIN_TAG_AUDIO_OUT, 2, 1))
+            self.assertTrue(omni.t2w_calls[1]["reset"])
+            self.assertTrue(omni.t2w_calls[1]["final"])
+
+            cli.send_json({"type": "session.close"})
+            self.assertEqual(cli.recv_json()["type"], "session.closed")
+        finally:
+            cli.close()
+        self._wait_duplex_idle()
+
     def test_p1_2_and_p1_3_non_spoken_dedup_close_and_ring_clamp(self):
         T = resolve_duplex_tokens(self.tok)
         script = [
@@ -1744,6 +1968,204 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertEqual(cli2.recv_json()["type"], "session.closed")
         finally:
             cli2.close()
+        self._wait_duplex_idle()
+
+    # ---- Phase 3B Token2Wav 24 kHz streaming regressions ----
+
+    def test_p3b_discover_t2w_dir_complete_and_partial(self):
+        required = ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf")
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td)
+            llm_gguf = model_dir / "minicpmo.gguf"
+            llm_gguf.write_bytes(b"GGUF")
+            fake_svc = SimpleNamespace(engine=SimpleNamespace(exe=None, args=[str(llm_gguf)]), config_path=None)
+
+            # Backward-compat 4-tuple check + missing t2w dir returns None.
+            self.assertEqual(len(discover_omni_paths(fake_svc)), 4)
+            self.assertIsNone(discover_t2w_dir(fake_svc))
+
+            # Partial dir (4 of 5 files) must degrade to None.
+            t2w_dir = model_dir / "token2wav-gguf"
+            t2w_dir.mkdir()
+            for fn in required[:-1]:
+                (t2w_dir / fn).write_bytes(b"GGUF")
+            self.assertIsNone(discover_t2w_dir(fake_svc))
+
+            # Complete 5-file dir is discovered cleanly.
+            (t2w_dir / required[-1]).write_bytes(b"GGUF")
+            self.assertEqual(discover_t2w_dir(fake_svc), t2w_dir)
+
+    def test_p3b_omni_sidecar_t2w_step_percent_encode_and_atomic_reset(self):
+        import os
+
+        with tempfile.TemporaryDirectory(prefix="t2w dir ") as td:
+            td_path = Path(td)
+            t2w_dir = td_path / "token2wav-gguf"
+            t2w_dir.mkdir()
+            seen_cmds = td_path / "t2w_cmds.txt"
+            fake_omni = td_path / "strata-omni"
+            fake_omni.write_text(
+                f"#!{sys.executable}\n"
+                "import struct, sys, urllib.parse\n"
+                "assert '--t2w-dir' in sys.argv, sys.argv\n"
+                "t2w_flag = '0' if 'degrade' in sys.argv[sys.argv.index('--t2w-dir') + 1] else '1'\n"
+                "print(f'READY audio=0 tts=0 t2w={t2w_flag} backend=cpu', flush=True)\n"
+                "for raw in sys.stdin:\n"
+                "    s = raw.strip()\n"
+                "    if not s: continue\n"
+                f"    with open({str(seen_cmds)!r}, 'a', encoding='utf-8') as f: f.write(s + '\\n')\n"
+                "    toks = s.split()\n"
+                "    if toks[0] == 'T2W_STEP':\n"
+                "        out_p = urllib.parse.unquote(toks[2])\n"
+                "        n_samp = 480 if toks[1] == '-' else 960\n"
+                "        open(out_p, 'wb').write(struct.pack('<h', 77) * n_samp)\n"
+                "        print(f'T2W_OK samples={n_samp} sr=24000 ms=2.10', flush=True)\n"
+                "    elif toks[0] == 'T2W_RESET':\n"
+                "        print('T2W_RESET_OK', flush=True)\n"
+                "    elif toks[0] == 'QUIT':\n"
+                "        print('BYE', flush=True); break\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_omni, 0o755)
+
+            omni = OmniSidecarClient(fake_omni, t2w_dir=t2w_dir)
+            work_sub = td_path / "work space"
+            work_sub.mkdir()
+            omni._work_dir = work_sub
+            try:
+                self.assertTrue(omni.has_t2w)
+                pcm, n_samp, ms = omni.t2w_step([10, -1, 20], final=False, flush=True, reset=True)
+                self.assertEqual(n_samp, 960)
+                self.assertEqual(len(pcm), 960 * 2)
+                self.assertAlmostEqual(ms, 2.1, places=1)
+                self.assertEqual(list(work_sub.glob("*.pcm16")), [])
+
+                # Atomic barge-in reset + flush_pending_tts_reset sends T2W_RESET; final=1 empty codes uses '-'.
+                omni.request_t2w_reset()
+                omni.flush_pending_tts_reset()
+                pcm2, n_samp2, _ = omni.t2w_step([], final=True, flush=True, reset=False)
+                self.assertEqual(n_samp2, 480)
+                self.assertEqual(len(pcm2), 480 * 2)
+            finally:
+                omni.close()
+
+            logged = seen_cmds.read_text(encoding="utf-8").splitlines()
+            self.assertIn("T2W_RESET", logged)
+            step1 = next(l for l in logged if l.startswith("T2W_STEP 10,20 "))
+            step2 = next(l for l in logged if l.startswith("T2W_STEP - "))
+            self.assertIn("%20", step1)
+            self.assertIn("final=0 flush=1 reset=1", step1)
+            self.assertIn("final=1 flush=1 reset=0", step2)
+
+            # Sidecar returning READY t2w=0 degrades has_t2w cleanly to False.
+            deg_dir = td_path / "degrade"
+            deg_dir.mkdir()
+            omni_deg = OmniSidecarClient(fake_omni, t2w_dir=deg_dir)
+            try:
+                self.assertEqual(omni_deg.t2w_step([1, 2]), (b"", 0, 0.0))
+                self.assertFalse(omni_deg.has_t2w)
+            finally:
+                omni_deg.close()
+
+    def test_p3b_e2e_realtime_t2w_binary_audio_and_bargein_reset(self):
+        T = resolve_duplex_tokens(self.tok)
+        W = self.tok.words
+        script = [
+            # Unit 0: speaks 2 words -> emits tts.codes + tts.audio + binary 0x11
+            {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (W[" world"], 2), (T["<|chunk_eos|>"], 3)]},
+            # Unit 1: mid-flight barge-in -> must call t2w_reset and emit ZERO residual audio frames!
+            {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2)], "wait_cancel_at": 2},
+            # Unit 2: fresh turn -> t2w_step(reset=True, final=True) with monotonic seq=1
+            {"tokens": [(T["<|speak|>"], 0), (W[" four"], 1), (T["<|turn_eos|>"], 2)]},
+        ]
+        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        omni = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli.upgrade("/v1/realtime")[0], 101)
+            cli.send_json({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000})
+            ready = cli.recv_json()
+            self.assertEqual(ready["type"], "session.ready")
+            self.assertTrue(ready["has_t2w"])
+            self.assertEqual(ready["output_sample_rate"], OUTPUT_SAMPLE_RATE)
+
+            # ---- Unit 0: verify tts.codes + tts.audio + binary 0x11 ----
+            cli.send_json({"type": "input.text", "text": "hello"})
+            u0_json: list[dict] = []
+            u0_bin: list[bytes] = []
+            while True:
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    u0_bin.append(val)  # type: ignore[arg-type]
+                else:
+                    ev = val  # type: ignore[assignment]
+                    u0_json.append(ev)
+                    if ev["type"] == "unit.state" and ev["unit_index"] == 0:
+                        self.assertIn("t2w", ev["timings_ms"])
+                        break
+
+            self.assertEqual(len([e for e in u0_json if e["type"] == "tts.codes"]), 1)
+            aud0 = [e for e in u0_json if e["type"] == "tts.audio"]
+            self.assertEqual(len(aud0), 1)
+            self.assertEqual(aud0[0]["unit_index"], 0)
+            self.assertEqual(aud0[0]["seq"], 0)
+            self.assertEqual(aud0[0]["sample_rate"], 24000)
+            self.assertEqual(aud0[0]["channels"], 1)
+            self.assertFalse(aud0[0]["eos"])
+            self.assertEqual(len(u0_bin), 1)
+            tag, u_idx, seq = struct.unpack_from("<BII", u0_bin[0], 0)
+            self.assertEqual((tag, u_idx, seq), (BIN_TAG_AUDIO_OUT, 0, 0))
+            self.assertEqual(len(u0_bin[0]) - 9, aud0[0]["samples"] * 2)
+            self.assertTrue(omni.t2w_calls[0]["reset"])
+            self.assertFalse(omni.t2w_calls[0]["final"])
+
+            # ---- Unit 1: mid-flight barge-in triggers t2w_reset and emits ZERO audio frames ----
+            cli.send_json({"type": "input.text", "text": "more"})
+            seen_u1_deltas = 0
+            while seen_u1_deltas < 2:
+                kind, val = cli.recv_any()
+                self.assertEqual(kind, "json")
+                if val["type"] == "text.delta" and val["unit_index"] == 1:  # type: ignore[index]
+                    seen_u1_deltas += 1
+            cli.send_json({"type": "control.barge_in", "played_ms": 100})
+            while True:
+                kind, val = cli.recv_any()
+                self.assertEqual(kind, "json", "barge-in must not emit residual binary 0x11 audio")
+                if val["type"] == "barge_in.ack":  # type: ignore[index]
+                    self.assertTrue(val["restored"])  # type: ignore[index]
+                    break
+            self.assertGreaterEqual(omni.t2w_resets, 1)
+            self.assertEqual(len(omni.t2w_calls), 1)
+
+            # ---- Unit 2: fresh turn resets T2W and increments seq monotonically to 1 ----
+            cli.send_json({"type": "input.text", "text": "next"})
+            u2_json: list[dict] = []
+            u2_bin: list[bytes] = []
+            while True:
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    u2_bin.append(val)  # type: ignore[arg-type]
+                else:
+                    ev = val  # type: ignore[assignment]
+                    u2_json.append(ev)
+                    if ev["type"] == "unit.state" and ev["unit_index"] == 2:
+                        break
+            aud2 = [e for e in u2_json if e["type"] == "tts.audio"]
+            self.assertEqual(len(aud2), 1)
+            self.assertEqual(aud2[0]["seq"], 1)
+            self.assertTrue(aud2[0]["eos"])
+            self.assertEqual(len(u2_bin), 1)
+            self.assertEqual(struct.unpack_from("<BII", u2_bin[0], 0), (BIN_TAG_AUDIO_OUT, 2, 1))
+            self.assertTrue(omni.t2w_calls[1]["reset"])
+            self.assertTrue(omni.t2w_calls[1]["final"])
+
+            cli.send_json({"type": "session.close"})
+            self.assertEqual(cli.recv_json()["type"], "session.closed")
+        finally:
+            cli.close()
         self._wait_duplex_idle()
 
 

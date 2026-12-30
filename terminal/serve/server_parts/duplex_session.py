@@ -93,7 +93,17 @@ _SLOT_BOUNDARY_KEYS: tuple[str, ...] = (
 
 BIN_TAG_AUDIO_PCM16 = 0x01
 BIN_TAG_VIDEO_JPEG = 0x02
-BIN_TAG_TTS_PCM24K = 0x11
+BIN_TAG_AUDIO_OUT = 0x11
+BIN_TAG_TTS_PCM24K = BIN_TAG_AUDIO_OUT
+OUTPUT_SAMPLE_RATE = 24000
+
+_T2W_REQUIRED_FILES: tuple[str, ...] = (
+    "encoder.gguf",
+    "flow_matching.gguf",
+    "flow_extra.gguf",
+    "causal_hift.gguf",
+    "prompt_cache.gguf",
+)
 
 DEFAULT_UNIT_SAMPLES = 16000
 DEFAULT_AUDIO_RING_SECONDS = 4
@@ -861,16 +871,20 @@ class PolyDuplexBridge:
             except Exception:
                 return False
 
+    def cleanup_temp_dir(self) -> None:
+        """Delete per-session temp directory (`hidden.bin` and scratch `.sve` files) idempotently."""
+        self.hidden_shm_path = None
+        tmp = self._temp_dir
+        self._temp_dir = None
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def close(self) -> bool:
         ok = True
         try:
             ok = self.sclose()
         finally:
-            self.hidden_shm_path = None
-            tmp = self._temp_dir
-            self._temp_dir = None
-            if tmp is not None:
-                shutil.rmtree(tmp, ignore_errors=True)
+            self.cleanup_temp_dir()
         return ok
 
 
@@ -897,6 +911,24 @@ def _discover_tts_and_projector(folder: Path) -> tuple[Path | None, Path | None]
     return (tts, proj if proj != tts else None)
 
 
+def _candidate_model_dirs(svc: Any) -> list[Path]:
+    eng = _unwrap_strata_engine(getattr(svc, "engine", None))
+    dirs: list[Path] = []
+    for arg in getattr(eng, "args", None) or ():
+        if isinstance(arg, str) and arg.lower().endswith(".gguf"):
+            p = Path(arg)
+            for cand in (p.parent, p.parent.parent):
+                if cand not in dirs:
+                    dirs.append(cand)
+            break
+    cfg_path = getattr(svc, "config_path", None)
+    if cfg_path:
+        p = Path(str(cfg_path)).parent
+        if p not in dirs:
+            dirs.append(p)
+    return dirs
+
+
 def discover_omni_paths(svc: Any) -> tuple[Path | None, Path | None, Path | None, Path | None]:
     """Auto-discover `(strata_omni_exe, audio_gguf, tts_gguf, projector_gguf)` beside engine and model dir."""
     eng = _unwrap_strata_engine(getattr(svc, "engine", None))
@@ -912,31 +944,28 @@ def discover_omni_paths(svc: Any) -> tuple[Path | None, Path | None, Path | None
         if found:
             omni_exe = Path(found)
 
-    model_dirs: list[Path] = []
-    args = getattr(eng, "args", None) or ()
-    for arg in args:
-        if isinstance(arg, str) and arg.lower().endswith(".gguf"):
-            p = Path(arg)
-            if p.parent not in model_dirs:
-                model_dirs.append(p.parent)
-                if p.parent.parent not in model_dirs:
-                    model_dirs.append(p.parent.parent)
-            break
-    cfg_path = getattr(svc, "config_path", None)
-    if cfg_path:
-        p = Path(str(cfg_path)).parent
-        if p not in model_dirs:
-            model_dirs.append(p)
-
     audio_gguf: Path | None = None
     tts_gguf: Path | None = None
     projector_gguf: Path | None = None
-    for base in model_dirs:
+    for base in _candidate_model_dirs(svc):
         if audio_gguf is None:
             audio_gguf = _first_gguf(base / "audio")
         if tts_gguf is None:
             tts_gguf, projector_gguf = _discover_tts_and_projector(base / "tts")
     return (omni_exe, audio_gguf, tts_gguf, projector_gguf)
+
+
+def discover_t2w_dir(svc: Any) -> Path | None:
+    """Auto-discover a `token2wav-gguf` directory containing all 5 required Token2Wav GGUF files."""
+    seen: set[Path] = set()
+    for base in _candidate_model_dirs(svc):
+        for cand in (base / "token2wav-gguf", base / "token2wav", base, base.parent / "token2wav-gguf"):
+            if cand in seen:
+                continue
+            seen.add(cand)
+            if cand.is_dir() and all((cand / fn).is_file() for fn in _T2W_REQUIRED_FILES):
+                return cand
+    return None
 
 
 class OmniSidecarClient:
@@ -949,12 +978,15 @@ class OmniSidecarClient:
         tts_gguf: Path | str | None = None,
         projector_gguf: Path | str | None = None,
         *,
+        t2w_dir: Path | str | None = None,
         timeout_s: float = 15.0,
     ):
         self._exe = Path(omni_exe) if omni_exe else None
         self._audio_gguf = Path(audio_gguf) if audio_gguf else None
         self._tts_gguf = Path(tts_gguf) if tts_gguf else None
         self._projector_gguf = Path(projector_gguf) if projector_gguf else None
+        self._t2w_dir = Path(t2w_dir) if t2w_dir else None
+        self._t2w_ready: bool | None = None
         self._timeout_s = max(0.05, float(timeout_s))
         self._proc: subprocess.Popen[bytes] | None = None
         self._rx_buf = bytearray()
@@ -962,12 +994,19 @@ class OmniSidecarClient:
         self._lock = threading.Lock()
         self._ctrl_lock = threading.Lock()
         self._tts_reset_needed = False
+        self._t2w_reset_needed = False
         self._closed = False
 
     @classmethod
     def from_service(cls, svc: Any) -> OmniSidecarClient:
         exe, audio_gguf, tts_gguf, projector_gguf = discover_omni_paths(svc)
-        return cls(omni_exe=exe, audio_gguf=audio_gguf, tts_gguf=tts_gguf, projector_gguf=projector_gguf)
+        return cls(
+            omni_exe=exe,
+            audio_gguf=audio_gguf,
+            tts_gguf=tts_gguf,
+            projector_gguf=projector_gguf,
+            t2w_dir=discover_t2w_dir(svc),
+        )
 
     @property
     def has_audio(self) -> bool:
@@ -977,13 +1016,32 @@ class OmniSidecarClient:
     def has_tts(self) -> bool:
         return self._exe is not None and self._tts_gguf is not None
 
+    @property
+    def has_t2w(self) -> bool:
+        return bool(self._exe and self._t2w_dir) and (self._t2w_ready is not False)
+
     def _ensure_work_dir(self) -> Path:
         if self._work_dir is None:
             self._work_dir = Path(tempfile.mkdtemp(prefix="strata-omni-"))
         return self._work_dir
 
     @staticmethod
-    def _terminate_proc(proc: subprocess.Popen[bytes], *, send_quit: bool = False) -> None:
+    def _close_proc_streams(proc: subprocess.Popen[bytes]) -> None:
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    @classmethod
+    def _terminate_proc(
+        cls,
+        proc: subprocess.Popen[bytes],
+        *,
+        send_quit: bool = False,
+        close_streams: bool = True,
+    ) -> None:
         if send_quit:
             try:
                 if proc.stdin is not None and proc.poll() is None:
@@ -1005,15 +1063,11 @@ class OmniSidecarClient:
                     proc.wait(timeout=0.5)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-        for stream in (proc.stdin, proc.stdout):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        if close_streams:
+            cls._close_proc_streams(proc)
 
     def _ensure_started_locked(self) -> bool:
-        if self._closed or not (self.has_audio or self.has_tts):
+        if self._closed or not (self.has_audio or self.has_tts or self.has_t2w):
             return False
         if self._proc is not None and self._proc.poll() is None:
             return True
@@ -1025,6 +1079,8 @@ class OmniSidecarClient:
             cmd += ["--tts", str(self._tts_gguf)]
         if self._projector_gguf is not None:
             cmd += ["--projector", str(self._projector_gguf)]
+        if self._t2w_dir is not None:
+            cmd += ["--t2w-dir", str(self._t2w_dir)]
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -1040,6 +1096,9 @@ class OmniSidecarClient:
             if proc is not None:
                 self._terminate_proc(proc)
             raise DuplexProtocolError(f"strata-omni failed to start: {line!r}")
+        kv = _parse_kv_fields(line.split()[1:])
+        if "t2w" in kv:
+            self._t2w_ready = kv["t2w"] == "1"
         return True
 
     def _readline_locked(self) -> str:
@@ -1111,6 +1170,11 @@ class OmniSidecarClient:
         with self._ctrl_lock:
             self._tts_reset_needed = True
 
+    def request_t2w_reset(self) -> None:
+        """Lock-free atomic Token2Wav reset flag callable from Thread-1 on barge-in."""
+        with self._ctrl_lock:
+            self._t2w_reset_needed = True
+
     def _consume_pending_tts_reset_locked(self) -> bool:
         with self._ctrl_lock:
             needed = self._tts_reset_needed
@@ -1122,11 +1186,23 @@ class OmniSidecarClient:
                 pass
         return needed
 
+    def _consume_pending_t2w_reset_locked(self) -> bool:
+        with self._ctrl_lock:
+            needed = self._t2w_reset_needed
+            self._t2w_reset_needed = False
+        if needed and self._proc is not None and self._proc.poll() is None and self.has_t2w:
+            try:
+                self._send_locked("T2W_RESET")
+            except Exception:
+                pass
+        return needed
+
     def flush_pending_tts_reset(self) -> None:
-        if not self.has_tts:
+        if not (self.has_tts or self.has_t2w):
             return
         with self._lock:
             self._consume_pending_tts_reset_locked()
+            self._consume_pending_t2w_reset_locked()
 
     def audio_encode(self, pcm_f32_bytes: bytes, *, reset: bool = False) -> Path | None:
         """Encode 16 kHz mono float32 PCM bytes into an SVE1 embeddings file, or None when audio is unavailable."""
@@ -1190,6 +1266,51 @@ class OmniSidecarClient:
         ms = float(kv["ms"]) if "ms" in kv else (time.monotonic() - t0) * 1000.0
         return (codes, eos, ms)
 
+    def t2w_step(
+        self,
+        codes: Sequence[int],
+        *,
+        final: bool = False,
+        flush: bool = True,
+        reset: bool = False,
+    ) -> tuple[bytes, int, float]:
+        """Synthesize 24 kHz mono PCM16 audio from S3 codes -> `(pcm16_bytes, n_samples, elapsed_ms)`."""
+        valid = [int(c) for c in codes if isinstance(c, int) and not isinstance(c, bool) and c >= 0]
+        if not self.has_t2w or (not valid and not final):
+            return (b"", 0, 0.0)
+        t0 = time.monotonic()
+        with self._lock:
+            if not self._ensure_started_locked() or not self.has_t2w:
+                return (b"", 0, 0.0)
+            was_pending = self._consume_pending_t2w_reset_locked()
+            eff_reset = bool(reset or was_pending)
+            codes_arg = ",".join(str(c) for c in valid) if valid else "-"
+            out_path = self._ensure_work_dir() / f"w-{uuid.uuid4().hex[:12]}.pcm16"
+            try:
+                resp = self._send_locked(
+                    f"T2W_STEP {codes_arg} {_quote_wire_path(out_path)} "
+                    f"final={1 if final else 0} flush={1 if flush else 0} reset={1 if eff_reset else 0}"
+                )
+                pcm16 = out_path.read_bytes() if out_path.is_file() else b""
+            finally:
+                out_path.unlink(missing_ok=True)
+        kv = _parse_kv_fields(resp.split()[1:])
+        n_samples = int(kv["samples"]) if kv.get("samples", "").isdigit() else (len(pcm16) // 2)
+        ms = float(kv["ms"]) if "ms" in kv else (time.monotonic() - t0) * 1000.0
+        return (pcm16, n_samples, ms)
+
+    def t2w_reset(self) -> None:
+        if not self.has_t2w:
+            return
+        with self._lock:
+            with self._ctrl_lock:
+                self._t2w_reset_needed = False
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._send_locked("T2W_RESET")
+                except Exception:
+                    pass
+
     def tts_reset(self) -> None:
         if not self.has_tts:
             return
@@ -1213,19 +1334,21 @@ class OmniSidecarClient:
                     pass
 
     def close(self) -> None:
-        """Lock-free shutdown: marks closed and kills child first so any blocked `_readline_locked` unblocks immediately."""
+        """Lock-free shutdown: kills child first, then closes pipe fds and work_dir after draining `_lock`."""
         self._closed = True
         proc = self._proc
         self._proc = None
         if proc is not None:
             got_lock = self._lock.acquire(blocking=False)
             try:
-                self._terminate_proc(proc, send_quit=got_lock)
+                self._terminate_proc(proc, send_quit=got_lock, close_streams=False)
             finally:
                 if got_lock:
                     self._lock.release()
         got_wd = self._lock.acquire(timeout=0.5)
         try:
+            if proc is not None:
+                self._close_proc_streams(proc)
             wd = self._work_dir
             self._work_dir = None
         finally:
@@ -1312,6 +1435,8 @@ class DuplexSessionRunner:
         self._barge_in_played_ms: float | None = None
         self._tts_reset_pending = False
         self._tts_turn_started = False
+        self._t2w_turn_started = False
+        self._audio_out_seq = 0
         self._is_speaking = False
         self._has_pre_speak_snap = False
         self._open_slot_state = "closed"
@@ -1352,16 +1477,20 @@ class DuplexSessionRunner:
             self._stop_event.set()
             self._unit_cancel.set()
 
-    def send_tts_pcm(self, unit_index: int, seq: int, pcm16_24k: bytes) -> None:
-        """Phase 3B binary audio downlink helper: `0x11 + u32(unit_idx) + u32(seq) + PCM16@24kHz`."""
-        if self._ws.closed or not pcm16_24k:
+    def _safe_send_binary(self, data: bytes) -> None:
+        if self._ws.closed or not data:
             return
-        header = struct.pack("<BII", BIN_TAG_TTS_PCM24K, int(unit_index), int(seq))
         try:
-            self._ws.send_binary(header + pcm16_24k)
+            self._ws.send_binary(data)
         except WsError:
             self._stop_event.set()
             self._unit_cancel.set()
+
+    def send_tts_pcm(self, unit_index: int, seq: int, pcm16_24k: bytes) -> None:
+        """Phase 3B binary audio downlink helper: `0x11 + u32(unit_idx) + u32(seq) + PCM16@24kHz`."""
+        if not pcm16_24k:
+            return
+        self._safe_send_binary(struct.pack("<BII", BIN_TAG_AUDIO_OUT, int(unit_index), int(seq)) + pcm16_24k)
 
     def _encode_vision_frame(self, jpeg_bytes: bytes) -> tuple[Any, float] | None:
         if self._vision is None or not jpeg_bytes:
@@ -1393,6 +1522,8 @@ class DuplexSessionRunner:
         self._fc_duplex = bool(msg.get("fc_duplex", False))
         self._use_non_spoken_slot = self._enable_thinking or self._has_tools or self._fc_duplex
         self._tts_turn_started = False
+        self._t2w_turn_started = False
+        self._audio_out_seq = 0
         requested_max_spoken = max(1, int(msg.get("max_spoken_tokens_per_unit", DEFAULT_MAX_SPOKEN_TOKENS)))
         self._max_non_spoken = max(1, min(256, int(msg.get("max_non_spoken_tokens_per_unit", DEFAULT_MAX_NON_SPOKEN_TOKENS))))
         self._unit_samples = max(160, min(64000, int(msg.get("unit_samples", DEFAULT_UNIT_SAMPLES))))
@@ -1452,12 +1583,14 @@ class DuplexSessionRunner:
             "input_mode": self._input_mode,
             "has_audio": bool(getattr(self._omni, "has_audio", False)),
             "has_tts": bool(getattr(self._omni, "has_tts", False)),
+            "has_t2w": bool(getattr(self._omni, "has_t2w", False)),
             "has_vision": self._vision is not None,
             "unit_samples": self._unit_samples,
+            "output_sample_rate": OUTPUT_SAMPLE_RATE,
         })
 
     def _trigger_barge_in_immediate(self, played_ms: float) -> None:
-        """Immediate Thread-1 barge-in path (< 50 ms): set cancel, STOP engine, flag atomic TTS reset, wake worker."""
+        """Immediate Thread-1 barge-in path (< 50 ms): set cancel, STOP engine, flag atomic TTS/T2W reset, wake worker."""
         with self._work_cond:
             self._barge_in_played_ms = max(0.0, float(played_ms))
             self._barge_in_event.set()
@@ -1465,9 +1598,12 @@ class DuplexSessionRunner:
             self._tts_reset_pending = True
             self._work_cond.notify_all()
         self._bridge.stop()
-        req_reset = getattr(self._omni, "request_tts_reset", None)
-        if callable(req_reset):
-            req_reset()
+        req_tts = getattr(self._omni, "request_tts_reset", None)
+        if callable(req_tts):
+            req_tts()
+        req_t2w = getattr(self._omni, "request_t2w_reset", None)
+        if callable(req_t2w):
+            req_t2w()
 
     def _handle_json_message(self, raw_text: str) -> None:
         try:
@@ -1577,6 +1713,9 @@ class DuplexSessionRunner:
                     flush_fn()
                 else:
                     self._omni.tts_reset()
+                    t2w_rst = getattr(self._omni, "t2w_reset", None)
+                    if callable(t2w_rst):
+                        t2w_rst()
             except Exception:
                 pass
 
@@ -1627,6 +1766,7 @@ class DuplexSessionRunner:
         self._unit_emitted_speak_tag = False
         self._spoken_tokens.clear()
         self._tts_turn_started = False
+        self._t2w_turn_started = False
         self._unit_cancel.clear()
         touch_duplex_activity(self._svc)
         self._safe_send_json({
@@ -1688,6 +1828,7 @@ class DuplexSessionRunner:
         feed_ms = 0.0
         llm_ms = 0.0
         tts_ms = 0.0
+        t2w_ms = 0.0
 
         temp_files: list[Path] = []
         try:
@@ -1907,6 +2048,8 @@ class DuplexSessionRunner:
             return
 
         # Single unit-batched TTS call (first chunk of a spoken turn: 28 codes + reset; continuation chunks: 25 codes).
+        tts_codes: list[int] = []
+        tts_eos = False
         if (
             unit_tts_pairs
             and getattr(self._omni, "has_tts", False)
@@ -1917,7 +2060,7 @@ class DuplexSessionRunner:
             tts_tids = [tid for tid, _slot in unit_tts_pairs]
             tts_slots = [slot for _tid, slot in unit_tts_pairs]
             max_audio = DEFAULT_TTS_FIRST_AUDIO_TOKS if is_first_tts_chunk else DEFAULT_TTS_MAX_AUDIO_TOKS
-            codes, tts_eos, step_ms = self._omni.tts_step(
+            tts_codes, tts_eos, step_ms = self._omni.tts_step(
                 getattr(self._bridge, "hidden_shm_path", None),
                 tts_slots,
                 tts_tids,
@@ -1926,16 +2069,49 @@ class DuplexSessionRunner:
             )
             self._tts_turn_started = True
             tts_ms += step_ms
-            if codes or tts_eos:
+            if tts_codes or tts_eos:
                 self._safe_send_json({
                     "type": "tts.codes",
                     "unit_index": unit_idx,
-                    "codes": codes,
+                    "codes": tts_codes,
                     "eos": bool(tts_eos),
                 })
 
+        # Streaming Token2Wav 24 kHz PCM16 synthesis (keeps tts.codes JSON intact for backward compatibility).
+        # Finalize Token2Wav ONLY on LLM <|turn_eos|>, never on per-unit TTS chunk eos, to keep seamless audio across units.
+        t2w_final = bool(saw_turn_eos)
+        if (
+            getattr(self._omni, "has_t2w", False)
+            and (tts_codes or (saw_turn_eos and self._t2w_turn_started))
+            and not self._unit_cancel.is_set()
+            and not self._barge_in_event.is_set()
+            and not self._stop_event.is_set()
+        ):
+            pcm16_out, n_samples, step_t2w_ms = self._omni.t2w_step(
+                tts_codes,
+                final=t2w_final,
+                flush=True,
+                reset=not self._t2w_turn_started,
+            )
+            self._t2w_turn_started = not t2w_final
+            t2w_ms += step_t2w_ms
+            if pcm16_out and not self._barge_in_event.is_set() and not self._unit_cancel.is_set() and not self._stop_event.is_set():
+                seq = self._audio_out_seq
+                self._audio_out_seq += 1
+                self._safe_send_json({
+                    "type": "tts.audio",
+                    "unit_index": unit_idx,
+                    "seq": seq,
+                    "sample_rate": OUTPUT_SAMPLE_RATE,
+                    "channels": 1,
+                    "samples": n_samples,
+                    "eos": t2w_final,
+                })
+                self._safe_send_binary(struct.pack("<BII", BIN_TAG_AUDIO_OUT, unit_idx, seq) + pcm16_out)
+
         if saw_turn_eos:
             self._tts_turn_started = False
+            self._t2w_turn_started = False
             self._safe_send_json({"type": "turn.eos", "unit_index": unit_idx})
 
         if self._use_non_spoken_slot:
@@ -2042,6 +2218,7 @@ class DuplexSessionRunner:
                 "feed": round(feed_ms, 2),
                 "llm": round(llm_ms, 2),
                 "tts": round(tts_ms, 2),
+                "t2w": round(t2w_ms, 2),
                 "total": round(total_ms, 2),
             },
         })
@@ -2138,6 +2315,9 @@ class DuplexSessionRunner:
             sclose_ok = False
             if worker_stuck:
                 self._reset_engine_on_close_failure()
+                cleanup_tmp = getattr(self._bridge, "cleanup_temp_dir", None)
+                if callable(cleanup_tmp):
+                    cleanup_tmp()
             else:
                 try:
                     res = _with_brief_fifo(self._svc, self._bridge.close, timeout_s=2.0)

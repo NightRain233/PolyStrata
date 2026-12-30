@@ -1,12 +1,13 @@
 // terminal/tools/omni/omni_main.cpp - strata-omni: standalone native companion daemon for MiniCPM-o 5.5
-// (Audio Whisper encoder + 20L Llama TTS semantic-to-S3 code generator).
+// (Audio Whisper encoder + 20L Llama TTS semantic-to-S3 + O5 Token2Wav Conformer/DiT/HiFT).
 //
 // Usage:
-//   strata-omni [--audio <audio-gguf>] [--tts <tts-gguf>] [--projector <proj-gguf>] [--cpu] [--serve]
+//   strata-omni [--audio <audio-gguf>] [--tts <tts-gguf>] [--projector <proj-gguf>]
+//               [--t2w-dir <t2w-gguf-dir>] [--cpu] [--serve]
 //
 // Line protocol (stdin -> stdout, errors return "ERR <msg>"):
 //   Startup:
-//     READY audio=<0|1> tts=<0|1> t2w=0 backend=<metal|cpu>
+//     READY audio=<0|1> tts=<0|1> t2w=<0|1> backend=<metal|cpu>
 //   Commands:
 //     AUDIO_ENCODE <pcm_f32_path|wav:path> <n_samples> <out_sve1_path> [reset=0|1] [fixed_floor=0|1]
 //       -> AUDIO_OK tokens=<N> kv_len=<kv_len> ms=<elapsed_ms>
@@ -17,9 +18,14 @@
 //       -> TTS_OK count=<k> eos=<0|1> ms=<elapsed_ms> codes=<c0,c1,...>
 //     TTS_RESET
 //       -> TTS_RESET_OK
+//     T2W_STEP <codes_csv|-> <out_pcm16_path> [final=0|1] [flush=0|1] [reset=0|1]
+//       -> T2W_OK samples=<N> sr=24000 ms=<total_ms> conf_ms=<c> dit_ms=<d> hift_ms=<h>
+//     T2W_RESET
+//       -> T2W_RESET_OK
 //     QUIT
 //       -> BYE
 #include "audio_whisper.hpp"
+#include "token2wav.hpp"
 #include "tts_llama.hpp"
 
 #include <cerrno>
@@ -289,7 +295,7 @@ bool read_hidden_slots(const std::string& path,
 void print_usage() {
     std::fprintf(stderr,
                  "usage: strata-omni [--audio <audio-gguf>] [--tts <tts-gguf>] "
-                 "[--projector <proj-gguf>] [--cpu] [--serve]\n");
+                 "[--projector <proj-gguf>] [--t2w-dir <t2w-gguf-dir>] [--cpu] [--serve]\n");
 }
 
 }  // namespace
@@ -298,6 +304,7 @@ int main(int argc, char** argv) {
     std::string audio_path;
     std::string tts_path;
     std::string proj_path;
+    std::string t2w_dir;
     bool force_cpu = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -312,6 +319,7 @@ int main(int argc, char** argv) {
         if (a == "--audio") audio_path = next("--audio");
         else if (a == "--tts") tts_path = next("--tts");
         else if (a == "--projector") proj_path = next("--projector");
+        else if (a == "--t2w-dir") t2w_dir = next("--t2w-dir");
         else if (a == "--cpu") force_cpu = true;
         else if (a == "--serve") { /* default daemon loop */ }
         else if (a == "--version") {
@@ -330,6 +338,7 @@ int main(int argc, char** argv) {
     const bool use_metal = !force_cpu && strata_omni::AudioWhisper::metal_available();
     strata_omni::AudioWhisper audio;
     strata_omni::TtsLlama tts;
+    strata_omni::Token2Wav t2w;
     std::string err;
 
     if (!audio_path.empty()) {
@@ -344,12 +353,19 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (!t2w_dir.empty()) {
+        if (!t2w.load(t2w_dir, use_metal, err)) {
+            reply_err("t2w load failed: " + err);
+            return 1;
+        }
+    }
 
     {
         char ready[128];
-        std::snprintf(ready, sizeof(ready), "READY audio=%d tts=%d t2w=0 backend=%s",
+        std::snprintf(ready, sizeof(ready), "READY audio=%d tts=%d t2w=%d backend=%s",
                       audio.is_loaded() ? 1 : 0,
                       tts.is_loaded() ? 1 : 0,
+                      t2w.is_loaded() ? 1 : 0,
                       use_metal ? "metal" : "cpu");
         reply_line(ready);
     }
@@ -592,6 +608,100 @@ int main(int argc, char** argv) {
             std::snprintf(hdr, sizeof(hdr), "TTS_OK count=%zu eos=%d ms=%.2f codes=",
                           res.codes.size(), res.hit_eos ? 1 : 0, elapsed_ms(t0));
             reply_line(std::string(hdr) + codes_str);
+            continue;
+        }
+
+        if (cmd == "T2W_RESET") {
+            if (!t2w.is_loaded()) {
+                reply_err("t2w not loaded");
+                continue;
+            }
+            t2w.reset();
+            reply_line("T2W_RESET_OK");
+            continue;
+        }
+
+        if (cmd == "T2W_STEP") {
+            if (!t2w.is_loaded()) {
+                reply_err("t2w not loaded");
+                continue;
+            }
+            if (toks.size() < 3) {
+                reply_err("usage: T2W_STEP <codes_csv|-> <out_pcm16_path> [final=0|1] [flush=0|1] [reset=0|1]");
+                continue;
+            }
+            std::vector<int32_t> codes;
+            if (toks[1] != "-") {
+                if (!parse_i32_csv(toks[1], codes)) {
+                    reply_err("bad T2W_STEP codes_csv: " + toks[1]);
+                    continue;
+                }
+            }
+            std::string out_pcm_path;
+            if (!percent_decode_path(toks[2], out_pcm_path)) {
+                reply_err("bad out_pcm16_path encoding");
+                continue;
+            }
+            bool is_final = false;
+            bool do_flush = true;
+            bool do_reset = false;
+            bool opt_ok = true;
+            for (size_t i = 3; i < toks.size(); ++i) {
+                const size_t eq = toks[i].find('=');
+                if (eq == std::string::npos) {
+                    reply_err("bad T2W_STEP option: " + toks[i]);
+                    opt_ok = false;
+                    break;
+                }
+                const std::string k = toks[i].substr(0, eq);
+                const std::string v = toks[i].substr(eq + 1);
+                if (k == "final") {
+                    if (!parse_bool01(v, is_final)) {
+                        reply_err("bad final value: " + v);
+                        opt_ok = false;
+                        break;
+                    }
+                } else if (k == "flush") {
+                    if (!parse_bool01(v, do_flush)) {
+                        reply_err("bad flush value: " + v);
+                        opt_ok = false;
+                        break;
+                    }
+                } else if (k == "reset") {
+                    if (!parse_bool01(v, do_reset)) {
+                        reply_err("bad reset value: " + v);
+                        opt_ok = false;
+                        break;
+                    }
+                } else {
+                    reply_err("unknown T2W_STEP option: " + k);
+                    opt_ok = false;
+                    break;
+                }
+            }
+            if (!opt_ok) continue;
+
+            const auto t0 = Clock::now();
+            if (do_reset) t2w.reset();
+
+            std::vector<float> pcm_f32;
+            strata_omni::Token2Wav::StepStats stats;
+            if (!t2w.feed_unit(codes.empty() ? nullptr : codes.data(),
+                               static_cast<int>(codes.size()),
+                               do_flush, is_final, pcm_f32, err, &stats)) {
+                reply_err(err);
+                continue;
+            }
+            if (!strata_omni::write_pcm16_file(out_pcm_path, pcm_f32, err)) {
+                reply_err(err);
+                continue;
+            }
+            char resp[256];
+            std::snprintf(resp, sizeof(resp),
+                          "T2W_OK samples=%zu sr=%d ms=%.2f conf_ms=%.2f dit_ms=%.2f hift_ms=%.2f",
+                          pcm_f32.size(), t2w.sample_rate(), elapsed_ms(t0),
+                          stats.conformer_ms, stats.dit_ms, stats.hift_ms);
+            reply_line(resp);
             continue;
         }
 
