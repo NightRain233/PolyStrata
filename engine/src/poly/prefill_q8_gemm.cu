@@ -7,6 +7,7 @@
 #include "cuda_hw_topo.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "cuda_step_r64.hpp"
+#include "poly_env.hpp"
 #include "prefill_q8_gemm.hpp"
 
 #include <algorithm>
@@ -267,11 +268,13 @@ bool q8_tma_bk64_narrow_enabled() noexcept {
     if (!q8_tc_device_supported()) return false;
     const int ov = g_q8_tma_bk64_narrow_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool env_on = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_Q8_TMA_BK64_NARROW");
-        return parse_q8_tma_bk64_narrow_env(v);
+    static const int env = []() noexcept {
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_Q8_TMA_BK64_NARROW");
+        if (!v) return -1;
+        return parse_q8_tma_bk64_narrow_env(v) ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().q8_tma_bk64_narrow;
 #else
     return false;
 #endif

@@ -10,7 +10,9 @@
 //   (6) Opt-in cuda_cpasync_ca (STRATA_POLY_Q8P_WIDE_TC=ca, cp.async.ca + 2-barrier) 0-ULP bit-exact parity vs
 //       default cg across q8p_multi_tc, q8p_swiglu_q8_1_tc, gemm_cpasync (64x64 & 128x128), and CUDA Graph capture
 #include "cuda_cpasync_ca.hpp"
+#include "cuda_hw_topo.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
+#include "poly_env.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -181,6 +183,43 @@ void test_default_off_and_override() {
     q8::q8p_wide_tc_override(1);
     if (!q8::q8p_wide_tc_enabled()) fail("q8p_wide_tc_override(1) did not enable wide TC on SM80+");
     q8::q8p_wide_tc_override(-1);
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    {
+        namespace cd = strata::poly::cuda_detail;
+        q8::q8_tma_bk64_narrow_override(-1);
+        cd::reset_active_cuda_tier_defaults();
+        const char* narrow_env = strata::poly::env::env_nonempty_str("STRATA_POLY_Q8_TMA_BK64_NARROW");
+        if (!narrow_env) {
+            if (q8::q8_tma_bk64_narrow_enabled()) {
+                fail("q8_tma_bk64_narrow_enabled() must be false on baseline when unset");
+            }
+            cd::CudaHwTopo gb10{};
+            gb10.sm_major = 12;
+            gb10.sm_minor = 1;
+            gb10.sm_count = 48;
+            gb10.total_vram_bytes = uint64_t(128) << 30;
+            gb10.host_ram_bytes = uint64_t(128) << 30;
+            cd::CudaTierContext ctx{};
+            ctx.all_cached = true;
+            ctx.free_vram_bytes = uint64_t(64) << 30;
+            const cd::CudaTierDefaults gb10_q4 = cd::cuda_tier_defaults(gb10, ctx, /*autotune=*/true);
+            cd::set_active_cuda_tier_defaults(gb10_q4);
+            if (!q8::q8_tma_bk64_narrow_enabled()) {
+                fail("q8_tma_bk64_narrow_enabled() must be true under sm121-gb10-128g-uma Qwen4 tier defaults");
+            }
+            cd::reset_active_cuda_tier_defaults();
+            if (q8::q8_tma_bk64_narrow_enabled()) {
+                fail("q8_tma_bk64_narrow_enabled() must return to false after reset_active_cuda_tier_defaults()");
+            }
+        }
+        q8::q8_tma_bk64_narrow_override(0);
+        if (q8::q8_tma_bk64_narrow_enabled()) fail("q8_tma_bk64_narrow_override(0) did not disable");
+        q8::q8_tma_bk64_narrow_override(1);
+        if (!q8::q8_tma_bk64_narrow_enabled()) fail("q8_tma_bk64_narrow_override(1) did not enable");
+        q8::q8_tma_bk64_narrow_override(-1);
+    }
+#endif
     std::printf("[PASS] (1) Default-OFF and override toggle\n");
 }
 

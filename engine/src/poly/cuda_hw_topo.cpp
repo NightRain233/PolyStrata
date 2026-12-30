@@ -155,6 +155,7 @@ CudaHwTopo probe_cuda_hw_topo(int device) noexcept {
             topo.sm_minor = prop.minor;
             topo.sm_count = prop.multiProcessorCount;
             topo.total_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+            topo.is_integrated = (prop.integrated != 0);
             topo.device_name = prop.name;
 #if defined(_WIN32)
             int tcc = 0;
@@ -310,7 +311,8 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
     const bool at = cuda_autotune_enabled();
     const bool low_ram = cuda_win8g_low_ram_enabled();
     const char* name = !t.device_name.empty() ? t.device_name.c_str() : "CUDA GPU";
-    const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc") : (t.is_wddm ? "wsl2-dxg" : "linux");
+    const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc")
+                                      : (t.is_wddm ? "wsl2-dxg" : (t.is_integrated ? "linux-uma" : "linux"));
     const char* profile = cuda_tier_profile_name(t, ctx, at, low_ram);
     std::fprintf(stderr,
                  "strata-poly: CUDA topology: %s (sm_%d%d, %d SMs, VRAM=%.1f GiB, RAM=%.1f GiB, %s, "

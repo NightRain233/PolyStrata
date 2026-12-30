@@ -134,8 +134,9 @@ inline constexpr bool parse_q8_tma_bk64_narrow_env(const char* val) noexcept {
            detail::q8_tma_bk64_ascii_ieq(val, "yes");
 }
 
-/// True when STRATA_POLY_Q8_TMA_BK64_NARROW opt-in small-SM (sm_count <= 64) narrow-M BK=64 TMA
-/// promotion is enabled (default OFF; always false on HIP/Metal/SYCL).
+/// True when STRATA_POLY_Q8_TMA_BK64_NARROW small-SM (sm_count <= 64) narrow-M BK=64 TMA
+/// promotion is enabled (tier default on sm121-gb10-128g-uma Qwen4, opt-in on other CUDA tiers,
+/// always false on HIP/Metal/SYCL).
 bool q8_tma_bk64_narrow_enabled() noexcept;
 
 /// Test override for STRATA_POLY_Q8_TMA_BK64_NARROW: -1 = read env, 0 = force OFF, 1 = force ON.

@@ -15384,7 +15384,7 @@ void Engine::load(const Options& o) {
         const MetaValue* settled_arch = gg_ ? gg_->get("general.architecture") : nullptr;
         ctx.is_muse_glimmer = settled_arch && (settled_arch->s == "muse-glimmer" || settled_arch->s == "muse_glimmer");
         ctx.batch = opt_.batch;
-        ctx.free_vram_bytes = static_cast<uint64_t>(cur_free);
+        ctx.free_vram_bytes = static_cast<uint64_t>(cur_total > 0 ? cuda_uma_clamp_free(sizing_free_bytes(cur_free), cur_total) : cur_free);
         const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(device_);
         const bool autotune = cuda_detail::cuda_autotune_enabled();
         const bool low_ram = cuda_detail::cuda_win8g_low_ram_enabled();
