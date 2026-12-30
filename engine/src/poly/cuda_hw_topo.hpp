@@ -439,6 +439,12 @@ struct CudaTierDefaults {
     bool pack_head_batch = false;           // STRATA_POLY_PACK_HEAD_BATCH
     bool bco_fuse_first_step = false;       // STRATA_POLY_BCO_FUSE_FIRST_STEP
 
+    // Graduated sm120-8g-wddm-32g vectorized 16B float4 + 1-fence CUDA doorbell fast path and
+    // cache-less DirectIO 10 GiB bulk_pin_mirror + on-demand OS Standby policy for oversize (>10 GiB) checkpoints
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers)
+    bool cuda_bell_fast = false;            // Vectorized 16B float4 / ld.global.cv.v4.f32 + 1-fence CUDA doorbell
+    bool win_tiered_cold_cache = false;     // Win11 8G/32G >10 GiB DirectIO 10 GiB bulk_pin + skip cold mapper
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -845,6 +851,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.bulk_pin_hot_rank = true;
             d.direct_bulk_swap = true;
             d.win_persistent_mirror = true;
+            d.win_tiered_cold_cache = true;
             d.cuda_gr_planes_mma = true;
             d.wide_fast_n32 = true;
             d.cuda_draft_graph = true;
@@ -858,6 +865,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_agg_bco = true;
             d.bco_multi_wave = true;
             d.mtp_draft_tier0_rows = 40960;
+            d.cuda_bell_fast = true;
         }
         return d;
     }
@@ -2041,6 +2049,8 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_moe_nvfp4 != base.cuda_moe_nvfp4) ++n;
     if (d.pack_head_batch != base.pack_head_batch) ++n;
     if (d.bco_fuse_first_step != base.bco_fuse_first_step) ++n;
+    if (d.cuda_bell_fast != base.cuda_bell_fast) ++n;
+    if (d.win_tiered_cold_cache != base.win_tiered_cold_cache) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2199,7 +2209,9 @@ namespace detail {
     FLAG(q8_tma_bk64_narrow)                        \
     FLAG(cuda_moe_nvfp4)                            \
     FLAG(pack_head_batch)                           \
-    FLAG(bco_fuse_first_step)
+    FLAG(bco_fuse_first_step)                       \
+    FLAG(cuda_bell_fast)                            \
+    FLAG(win_tiered_cold_cache)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

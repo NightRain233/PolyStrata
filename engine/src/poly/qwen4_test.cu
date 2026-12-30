@@ -1,4 +1,8 @@
 // src/poly/qwen4_test.cu - unit tests for Qwen4 kernels (qwen4.cu) and GDN sigmoid gate vs FP64 host references.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "bell_fast_policy.hpp"
+#endif
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "draft_head_q4.hpp"
 #include "gdn_state_bf16.hpp"
@@ -5457,6 +5461,47 @@ void test_bell_add_q4_defer(std::mt19937& rng, cudaStream_t st) {
 
         check_case(7u, 2u, 4u);  // even ping-pong slot -> hy_def0 + immediate hy_imm -> fo_
         check_case(0u, 5u, 0u);  // odd ping-pong slot -> hy_def1, immediate skipped -> fo_ untouched
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        // Verify qwen4.cu bell_add_q4_defer dispatch (cuda_bell_fast_override 0 vs 1) is 0-ULP bit-exact.
+        {
+            struct ScopedBellFastOverride {
+                explicit ScopedBellFastOverride(int m) { cuda_bell_fast_override(m); }
+                ~ScopedBellFastOverride() { cuda_bell_fast_override(-1); }
+            };
+            auto check_fast_parity = [&](uint32_t s_imm, uint32_t s_def, uint32_t s_next) {
+                std::vector<float> r_res[2], fo_res[2];
+                uint32_t seq_res[2][4] = {};
+                for (int mode = 0; mode < 2; ++mode) {
+                    ScopedBellFastOverride ov(mode);
+                    bell->abort = 0;
+                    bell->ack = s_imm;
+                    bell->ack_def = s_def;
+                    const uint32_t seq_in[4] = {std::max(s_imm, s_def), s_imm, s_def, s_next};
+                    ck(cudaMemcpy(d_seq, seq_in, sizeof(seq_in), cudaMemcpyHostToDevice), "c");
+                    ck(cudaMemcpy(d_r, r0.data(), n_r * sizeof(float), cudaMemcpyHostToDevice), "c");
+                    ck(cudaMemcpy(d_fo, fo0.data(), n_fo * sizeof(float), cudaMemcpyHostToDevice), "c");
+                    bell_add_q4_defer(bell, d_seq, hy_imm, d_fo, hy_def0, hy_def1, d_r, d_prev_inj, n_embd, hc, rows,
+                                      st);
+                    ck(cudaStreamSynchronize(st), "sync");
+                    r_res[mode].resize(n_r);
+                    fo_res[mode].resize(n_fo);
+                    ck(cudaMemcpy(r_res[mode].data(), d_r, n_r * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(fo_res[mode].data(), d_fo, n_fo * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(seq_res[mode], d_seq, sizeof(seq_res[mode]), cudaMemcpyDeviceToHost), "c");
+                }
+                if (std::memcmp(fo_res[0].data(), fo_res[1].data(), n_fo * sizeof(float)) != 0 ||
+                    std::memcmp(r_res[0].data(), r_res[1].data(), n_r * sizeof(float)) != 0 ||
+                    std::memcmp(seq_res[0], seq_res[1], sizeof(seq_res[0])) != 0) {
+                    std::fprintf(stderr, "FAIL bell_add_q4_defer fast-path 0-ULP parity (rows=%d s_imm=%u s_def=%u)\n",
+                                 rows, s_imm, s_def);
+                    std::exit(1);
+                }
+            };
+            check_fast_parity(7u, 2u, 4u);
+            check_fast_parity(0u, 5u, 0u);
+        }
+#endif
 
         cudaFree(d_seq);
         cudaFree(d_r);

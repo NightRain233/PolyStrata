@@ -9,6 +9,9 @@
 //
 // usage: poly_bell_test   (exit 0: every check passed; 77: no card)
 #include "strata/poly/kernels.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "bell_fast_policy.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -682,6 +685,403 @@ int main() {
         expect(hits_ok && jobs_scaled, "tail_renorm=true: GPU hits and CPU jobs scaled identically with escale");
         cudaFree(d_esc);
     }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // 7. CUDA fast doorbell path (bell_ring_fast / bell_add_fast) bit-exact parity vs baseline:
+    //    rows=1/3/5, aligned n=2048, unaligned pointers (hx+1, hy+1, acc+1), odd tails (n=1,3,5,2051),
+    //    jobs==0, bell->abort==1, tail_renorm==true, seq wraparound (0xFFFFFFFE->0xFFFFFFFF->1),
+    //    and real CUDA Graph capture + replay (>= 32 launches).
+    {
+        struct ScopedBellFastOverride {
+            explicit ScopedBellFastOverride(int m) { cuda_bell_fast_override(m); }
+            ~ScopedBellFastOverride() { cuda_bell_fast_override(-1); }
+        };
+
+        constexpr int kMaxRows = 5;
+        constexpr int kMaxN = 2051;
+        constexpr int kPad = 8;
+        constexpr size_t kBufFloats = (size_t) kMaxRows * kMaxN + 2 * kPad;
+
+        ExpertBell* pbell = (ExpertBell*) host_live(sizeof(ExpertBell));
+        float* hx_buf = (float*) host_live(kBufFloats * sizeof(float));
+        float* hy_buf = (float*) host_live(kBufFloats * sizeof(float));
+        uint32_t* pseq = nullptr;
+        void** pslots = nullptr;
+        int32_t* pids = nullptr;
+        float *pw = nullptr, *px_buf = nullptr, *pacc_buf = nullptr, *pesc = nullptr;
+        ck(cudaMalloc(&pseq, 2 * sizeof(uint32_t)));
+        ck(cudaMalloc(&pslots, kExperts * sizeof(void*)));
+        ck(cudaMalloc(&pids, (size_t) kMaxRows * kUsed * sizeof(int32_t)));
+        ck(cudaMalloc(&pw, (size_t) kMaxRows * kUsed * sizeof(float)));
+        ck(cudaMalloc(&px_buf, kBufFloats * sizeof(float)));
+        ck(cudaMalloc(&pacc_buf, kBufFloats * sizeof(float)));
+        ck(cudaMalloc(&pesc, kExperts * sizeof(float)));
+
+        struct BellCase {
+            int rows, n, x_off, hx_off, hy_off, acc_off;
+            const char* name;
+        };
+        const BellCase cases[] = {
+            {1, 2048, 0, 0, 0, 0, "rows=1 n=2048 aligned"},
+            {3, 2048, 0, 0, 0, 0, "rows=3 n=2048 aligned"},
+            {5, 2048, 0, 0, 0, 0, "rows=5 n=2048 aligned"},
+            {1, 2048, 0, 0, 1, 1, "rows=1 n=2048 hy+1 acc+1"},
+            {3, 2048, 1, 1, 1, 0, "rows=3 n=2048 x+1 hx+1 hy+1"},
+            {1, 2048, 0, 1, 0, 1, "rows=1 n=2048 hx+1 acc+1"},
+            {1, 1, 0, 0, 0, 0, "rows=1 n=1 odd"},
+            {1, 3, 0, 0, 0, 0, "rows=1 n=3 odd"},
+            {1, 5, 0, 0, 0, 0, "rows=1 n=5 odd"},
+            {3, 5, 0, 0, 0, 0, "rows=3 n=5 odd"},
+            {5, 2051, 0, 0, 0, 0, "rows=5 n=2051 odd"},
+        };
+
+        auto serve_single = [&](ExpertBell* b, uint32_t& seen, float* hx_ptr, float* hy_ptr, int total,
+                                std::vector<float>& got_hx, int* got_layer, int* got_n, int* got_rows,
+                                std::vector<int32_t>& got_e, std::vector<int32_t>& got_row,
+                                std::vector<float>& got_w, int round_tag) -> bool {
+            ck(cudaEventRecord(g.done, g.st));
+            (void) cudaStreamQuery(g.st);
+            const Clock::time_point t0 = Clock::now();
+            while (Clock::now() - t0 < std::chrono::seconds(10)) {
+                const uint32_t r = b->ring;
+                if (r != seen) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    seen = r;
+                    *got_layer = b->layer;
+                    *got_n = b->n;
+                    *got_rows = b->rows;
+                    got_e.assign(b->e, b->e + b->n);
+                    got_row.assign(b->row, b->row + b->n);
+                    got_w.assign(b->w, b->w + b->n);
+                    got_hx.assign(hx_ptr, hx_ptr + total);
+                    for (int i = 0; i < total; ++i)
+                        hy_ptr[i] = (float) (((i * 19 + round_tag * 37) % 101) - 50) * 0.125f;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    b->ack = r;
+                }
+                const cudaError_t q = cudaEventQuery(g.done);
+                if (q == cudaSuccess) return true;
+                if (q != cudaErrorNotReady) return false;
+            }
+            b->abort = 1;
+            ck(cudaStreamSynchronize(g.st));
+            b->abort = 0;
+            return false;
+        };
+
+        // 7a. Shape / alignment / odd-tail bit-exact parity
+        {
+            std::vector<void*> h_slots(kExperts);
+            for (int e = 0; e < kExperts; ++e)
+                h_slots[e] = (e % 3 == 0) ? nullptr : (void*) (uintptr_t) (0x3000 + e);
+            ck(cudaMemcpy(pslots, h_slots.data(), h_slots.size() * sizeof(void*), cudaMemcpyHostToDevice));
+            std::vector<int32_t> h_ids((size_t) kMaxRows * kUsed);
+            std::vector<float> h_w(h_ids.size());
+            std::uniform_real_distribution<float> u(0.05f, 1.f);
+            for (int t = 0; t < kMaxRows; ++t) {
+                for (int k = 0; k < kUsed; ++k) {
+                    h_ids[(size_t) t * kUsed + k] = (t * 7 + k * 3) % kExperts;
+                    h_w[(size_t) t * kUsed + k] = u(rng);
+                }
+            }
+            ck(cudaMemcpy(pids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            bool all_cases_ok = true;
+            for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+                const BellCase& tc = cases[ci];
+                const int total = tc.rows * tc.n;
+                std::vector<float> x_init(kBufFloats, 777.25f), acc_init(kBufFloats, -333.5f);
+                for (int i = 0; i < total; ++i) {
+                    x_init[(size_t) tc.x_off + i] = nd(rng);
+                    acc_init[(size_t) tc.acc_off + i] = nd(rng);
+                }
+
+                std::vector<float> hx_res[2], acc_res[2], w_res[2];
+                std::vector<int32_t> e_res[2], row_res[2];
+                int layer_res[2] = {-1, -1}, n_res[2] = {-1, -1}, rows_res[2] = {-1, -1};
+                uint32_t seq_res[2][2] = {};
+                bool fin[2] = {false, false};
+
+                for (int mode = 0; mode < 2; ++mode) {
+                    ScopedBellFastOverride ov(mode);
+                    std::memset(pbell, 0, sizeof(ExpertBell));
+                    std::fill(hx_buf, hx_buf + kBufFloats, 999.5f);
+                    std::fill(hy_buf, hy_buf + kBufFloats, -888.5f);
+                    ck(cudaMemset(pseq, 0, 2 * sizeof(uint32_t)));
+                    ck(cudaMemcpy(pw, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+                    ck(cudaMemcpy(px_buf, x_init.data(), kBufFloats * sizeof(float), cudaMemcpyHostToDevice));
+                    ck(cudaMemcpy(pacc_buf, acc_init.data(), kBufFloats * sizeof(float), cudaMemcpyHostToDevice));
+                    uint32_t seen = 0;
+                    bell_ring(pslots, pids, pw, kExperts, kUsed, kUsed, (int) ci, px_buf + tc.x_off,
+                              hx_buf + tc.hx_off, tc.n, pbell, pseq, g.st, tc.rows);
+                    bell_add(pbell, pseq, hy_buf + tc.hy_off, pacc_buf + tc.acc_off, total, g.st);
+                    fin[mode] = serve_single(pbell, seen, hx_buf + tc.hx_off, hy_buf + tc.hy_off, total, hx_res[mode],
+                                             &layer_res[mode], &n_res[mode], &rows_res[mode], e_res[mode],
+                                             row_res[mode], w_res[mode], (int) ci + 1);
+                    acc_res[mode] = down(pacc_buf, kBufFloats);
+                    ck(cudaMemcpy(seq_res[mode], pseq, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                }
+                const bool ok = fin[0] && fin[1] && layer_res[0] == layer_res[1] && n_res[0] == n_res[1] &&
+                                n_res[0] > 0 && rows_res[0] == rows_res[1] && e_res[0] == e_res[1] &&
+                                row_res[0] == row_res[1] &&
+                                std::memcmp(w_res[0].data(), w_res[1].data(), w_res[0].size() * sizeof(float)) == 0 &&
+                                std::memcmp(hx_res[0].data(), hx_res[1].data(), hx_res[0].size() * sizeof(float)) == 0 &&
+                                std::memcmp(acc_res[0].data(), acc_res[1].data(), kBufFloats * sizeof(float)) == 0 &&
+                                seq_res[0][0] == seq_res[1][0] && seq_res[0][1] == seq_res[1][1];
+                if (!ok) {
+                    std::printf("  bell_fast parity mismatch on case: %s\n", tc.name);
+                    all_cases_ok = false;
+                }
+            }
+            expect(all_cases_ok,
+                   "cuda bell_fast: bit-exact parity across rows=1/3/5, aligned/unaligned, and odd tails (1,3,5,2051)");
+        }
+
+        // 7b. Edge cases: jobs==0, bell->abort==1, tail_renorm==true with escale, seq wraparound
+        {
+            // jobs == 0
+            {
+                ScopedBellFastOverride ov(1);
+                std::vector<void*> all_hit(kExperts, (void*) (uintptr_t) 0x4000);
+                std::vector<float> acc_init(2048);
+                for (float& v : acc_init) v = nd(rng);
+                std::memset(pbell, 0, sizeof(ExpertBell));
+                ck(cudaMemset(pseq, 0, 2 * sizeof(uint32_t)));
+                ck(cudaMemcpy(pslots, all_hit.data(), all_hit.size() * sizeof(void*), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(pacc_buf, acc_init.data(), acc_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+                bell_ring(pslots, pids, pw, kExperts, kUsed, kUsed, 7, px_buf, hx_buf, 2048, pbell, pseq, g.st, 1);
+                bell_add(pbell, pseq, hy_buf, pacc_buf, 2048, g.st);
+                ck(cudaStreamSynchronize(g.st));
+                uint32_t sh[2] = {99, 99};
+                ck(cudaMemcpy(sh, pseq, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                const auto got = down(pacc_buf, 2048);
+                expect(pbell->ring == 0 && sh[0] == 0 && sh[1] == 0 &&
+                           std::memcmp(got.data(), acc_init.data(), 2048 * sizeof(float)) == 0,
+                       "cuda bell_fast: jobs==0 does not ring and leaves acc untouched");
+            }
+
+            // bell->abort == 1
+            {
+                ScopedBellFastOverride ov(1);
+                std::vector<void*> all_miss(kExperts, nullptr);
+                std::vector<float> acc_init(2048);
+                for (float& v : acc_init) v = nd(rng);
+                std::memset(pbell, 0, sizeof(ExpertBell));
+                pbell->abort = 1;
+                std::atomic_thread_fence(std::memory_order_release);
+                ck(cudaMemset(pseq, 0, 2 * sizeof(uint32_t)));
+                ck(cudaMemcpy(pslots, all_miss.data(), all_miss.size() * sizeof(void*), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(pacc_buf, acc_init.data(), acc_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+                bell_ring(pslots, pids, pw, kExperts, kUsed, kUsed, 8, px_buf, hx_buf, 2048, pbell, pseq, g.st, 1);
+                bell_add(pbell, pseq, hy_buf, pacc_buf, 2048, g.st);
+                ck(cudaStreamSynchronize(g.st));
+                uint32_t sh[2] = {99, 99};
+                ck(cudaMemcpy(sh, pseq, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                const auto got = down(pacc_buf, 2048);
+                expect(pbell->ring == 0 && sh[0] == 0 && sh[1] == 0 &&
+                           std::memcmp(got.data(), acc_init.data(), 2048 * sizeof(float)) == 0,
+                       "cuda bell_fast: bell->abort==1 exits immediately with 0 rings");
+            }
+
+            // tail_renorm == true with escale (bit-exact vs baseline)
+            {
+                std::vector<void*> h_slots(kExperts, nullptr);
+                h_slots[0] = (void*) (uintptr_t) 0x5000;
+                h_slots[2] = (void*) (uintptr_t) 0x5002;
+                std::vector<int32_t> h_ids(3 * kUsed);
+                std::vector<float> h_esc(kExperts, 1.f), h_w0(3 * kUsed);
+                for (int e = 0; e < kExperts; ++e) h_esc[e] = (e % 2 ? -0.5f : 1.5f) * (1.f + 0.05f * (e % 7));
+                for (int t = 0; t < 3; ++t) {
+                    for (int k = 0; k < kUsed; ++k) {
+                        const int e = (k + t * 2) % kExperts;
+                        h_ids[(size_t) t * kUsed + k] = e;
+                        h_w0[(size_t) t * kUsed + k] = (0.30f - 0.03f * k) * h_esc[e];
+                    }
+                }
+                ck(cudaMemcpy(pslots, h_slots.data(), h_slots.size() * sizeof(void*), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(pids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(pesc, h_esc.data(), h_esc.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                std::vector<float> w_out[2], bw_out[2];
+                int bn[2] = {-1, -1};
+                for (int mode = 0; mode < 2; ++mode) {
+                    ScopedBellFastOverride ov(mode);
+                    std::memset(pbell, 0, sizeof(ExpertBell));
+                    ck(cudaMemset(pseq, 0, 2 * sizeof(uint32_t)));
+                    ck(cudaMemcpy(pw, h_w0.data(), h_w0.size() * sizeof(float), cudaMemcpyHostToDevice));
+                    bell_ring(pslots, pids, pw, kExperts, kUsed, /*skip_from=*/4, 3, px_buf, hx_buf, 2048, pbell, pseq,
+                              g.st, 3, /*tail_renorm=*/true, pesc);
+                    ck(cudaStreamSynchronize(g.st));
+                    w_out[mode] = down(pw, h_w0.size());
+                    bn[mode] = pbell->n;
+                    bw_out[mode].assign(pbell->w, pbell->w + pbell->n);
+                }
+                expect(bn[0] == bn[1] && bn[0] > 0 &&
+                           std::memcmp(w_out[0].data(), w_out[1].data(), w_out[0].size() * sizeof(float)) == 0 &&
+                           std::memcmp(bw_out[0].data(), bw_out[1].data(), bw_out[0].size() * sizeof(float)) == 0,
+                       "cuda bell_fast: tail_renorm=true + escale bit-exact vs baseline");
+            }
+
+            // seq wraparound: 0xFFFFFFFEu -> 0xFFFFFFFFu -> 1u -> 2u -> 3u
+            {
+                std::vector<void*> all_miss(kExperts, nullptr);
+                std::vector<int32_t> h_ids(kUsed);
+                std::vector<float> h_w(kUsed, 0.125f), x_init(2048), acc_init(2048);
+                for (int k = 0; k < kUsed; ++k) h_ids[k] = k;
+                for (float& v : x_init) v = nd(rng);
+                for (float& v : acc_init) v = nd(rng);
+                ck(cudaMemcpy(pslots, all_miss.data(), all_miss.size() * sizeof(void*), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(pids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(pw, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(px_buf, x_init.data(), x_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                std::vector<uint32_t> rings_seen[2];
+                std::vector<float> acc_out[2];
+                uint32_t seq_end[2][2] = {};
+                bool wrap_fin[2] = {true, true};
+                for (int mode = 0; mode < 2; ++mode) {
+                    ScopedBellFastOverride ov(mode);
+                    std::memset(pbell, 0, sizeof(ExpertBell));
+                    pbell->ring = 0xFFFFFFFEu;
+                    pbell->ack = 0xFFFFFFFEu;
+                    uint32_t init_seq[2] = {0xFFFFFFFEu, 0u};
+                    ck(cudaMemcpy(pseq, init_seq, sizeof(init_seq), cudaMemcpyHostToDevice));
+                    ck(cudaMemcpy(pacc_buf, acc_init.data(), acc_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+                    uint32_t seen = 0xFFFFFFFEu;
+                    for (int step = 0; step < 4; ++step) {
+                        bell_ring(pslots, pids, pw, kExperts, kUsed, kUsed, step, px_buf, hx_buf, 2048, pbell, pseq,
+                                  g.st, 1);
+                        bell_add(pbell, pseq, hy_buf, pacc_buf, 2048, g.st);
+                        std::vector<float> hx_tmp, w_tmp;
+                        std::vector<int32_t> e_tmp, row_tmp;
+                        int l_tmp = 0, n_tmp = 0, r_tmp = 0;
+                        if (!serve_single(pbell, seen, hx_buf, hy_buf, 2048, hx_tmp, &l_tmp, &n_tmp, &r_tmp, e_tmp,
+                                          row_tmp, w_tmp, 100 + step)) {
+                            wrap_fin[mode] = false;
+                            break;
+                        }
+                        rings_seen[mode].push_back(seen);
+                    }
+                    acc_out[mode] = down(pacc_buf, 2048);
+                    ck(cudaMemcpy(seq_end[mode], pseq, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                }
+                const std::vector<uint32_t> want_rings = {0xFFFFFFFFu, 1u, 2u, 3u};
+                expect(wrap_fin[0] && wrap_fin[1] && rings_seen[0] == want_rings && rings_seen[1] == want_rings &&
+                           seq_end[0][0] == 3u && seq_end[1][0] == 3u && seq_end[0][1] == 3u && seq_end[1][1] == 3u &&
+                           std::memcmp(acc_out[0].data(), acc_out[1].data(), 2048 * sizeof(float)) == 0,
+                       "cuda bell_fast: seq wraparound (0xFFFFFFFE->0xFFFFFFFF->1->2->3) bit-exact vs baseline");
+            }
+        }
+
+        // 7c. Real CUDA Graph capture + replay (>= 32 launches: 36 launches x 8 layers, rows=3, n=2048)
+        {
+            constexpr int kGLayers = 8, kGRows = 3, kGN = 2048, kGLaunches = 36;
+            void** g_slots = nullptr;
+            int32_t* g_ids = nullptr;
+            float *g_w = nullptr, *g_x = nullptr;
+            ck(cudaMalloc(&g_slots, (size_t) kGLayers * kExperts * sizeof(void*)));
+            ck(cudaMalloc(&g_ids, (size_t) kGLayers * kGRows * kUsed * sizeof(int32_t)));
+            ck(cudaMalloc(&g_w, (size_t) kGLayers * kGRows * kUsed * sizeof(float)));
+            ck(cudaMalloc(&g_x, (size_t) kGLayers * kGRows * kGN * sizeof(float)));
+
+            std::vector<void*> hs((size_t) kGLayers * kExperts);
+            std::vector<int32_t> hi((size_t) kGLayers * kGRows * kUsed);
+            std::vector<float> hw(hi.size()), hx_all((size_t) kGLayers * kGRows * kGN), acc0((size_t) kGRows * kGN);
+            std::uniform_real_distribution<float> u(0.05f, 1.f);
+            for (int il = 0; il < kGLayers; ++il) {
+                for (int e = 0; e < kExperts; ++e)
+                    hs[(size_t) il * kExperts + e] = (il != 3 && (e + il) % 3 == 0) ? nullptr : (void*) (uintptr_t) (0x6000 + e);
+                for (int t = 0; t < kGRows; ++t)
+                    for (int k = 0; k < kUsed; ++k) {
+                        hi[((size_t) il * kGRows + t) * kUsed + k] = (il * 5 + t * 11 + k * 3) % kExperts;
+                        hw[((size_t) il * kGRows + t) * kUsed + k] = u(rng);
+                    }
+            }
+            for (float& v : hx_all) v = nd(rng);
+            for (float& v : acc0) v = nd(rng);
+            ck(cudaMemcpy(g_slots, hs.data(), hs.size() * sizeof(void*), cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(g_ids, hi.data(), hi.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(g_w, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(g_x, hx_all.data(), hx_all.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            std::vector<float> acc_graph[2];
+            int total_rings[2] = {0, 0};
+            bool graph_ok[2] = {true, true};
+            for (int mode = 0; mode < 2; ++mode) {
+                ScopedBellFastOverride ov(mode);
+                std::memset(pbell, 0, sizeof(ExpertBell));
+                ck(cudaMemset(pseq, 0, 2 * sizeof(uint32_t)));
+                ck(cudaMemcpy(pacc_buf, acc0.data(), acc0.size() * sizeof(float), cudaMemcpyHostToDevice));
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ex = nullptr;
+                bool rec = cudaStreamBeginCapture(g.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+                for (int il = 0; il < kGLayers && rec; ++il) {
+                    bell_ring(g_slots + (size_t) il * kExperts, g_ids + (size_t) il * kGRows * kUsed,
+                              g_w + (size_t) il * kGRows * kUsed, kExperts, kUsed, kUsed, il,
+                              g_x + (size_t) il * kGRows * kGN, hx_buf, kGN, pbell, pseq, g.st, kGRows);
+                    bell_add(pbell, pseq, hy_buf, pacc_buf, kGRows * kGN, g.st);
+                }
+                rec = rec && cudaStreamEndCapture(g.st, &gr) == cudaSuccess &&
+                      cudaGraphInstantiateWithFlags(&ex, gr, 0) == cudaSuccess;
+                graph_ok[mode] = rec;
+                uint32_t seen = 0;
+                for (int launch = 0; launch < kGLaunches && graph_ok[mode]; ++launch) {
+                    ck(cudaGraphLaunch(ex, g.st));
+                    ck(cudaEventRecord(g.done, g.st));
+                    (void) cudaStreamQuery(g.st);
+                    const Clock::time_point t0 = Clock::now();
+                    for (;;) {
+                        const uint32_t r = pbell->ring;
+                        if (r != seen) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            seen = r;
+                            const int il = pbell->layer;
+                            const int tot = kGRows * kGN;
+                            for (int i = 0; i < tot; ++i)
+                                hy_buf[i] = hx_buf[i] * 0.25f + (float) (((il * 7 + launch * 13 + i) % 89) - 44) * 0.125f;
+                            std::atomic_thread_fence(std::memory_order_release);
+                            pbell->ack = r;
+                            ++total_rings[mode];
+                            continue;
+                        }
+                        const cudaError_t q = cudaEventQuery(g.done);
+                        if (q == cudaSuccess) break;
+                        if (q != cudaErrorNotReady || Clock::now() - t0 > std::chrono::seconds(10)) {
+                            pbell->abort = 1;
+                            ck(cudaStreamSynchronize(g.st));
+                            pbell->abort = 0;
+                            graph_ok[mode] = false;
+                            break;
+                        }
+                    }
+                }
+                acc_graph[mode] = down(pacc_buf, acc0.size());
+                if (ex) cudaGraphExecDestroy(ex);
+                if (gr) cudaGraphDestroy(gr);
+            }
+            expect(graph_ok[0] && graph_ok[1] && total_rings[0] == total_rings[1] &&
+                       total_rings[0] == kGLaunches * (kGLayers - 1) &&
+                       std::memcmp(acc_graph[0].data(), acc_graph[1].data(), acc0.size() * sizeof(float)) == 0,
+                   "cuda bell_fast: CUDA Graph capture + 36 replays bit-exact vs baseline");
+
+            cudaFree(g_slots);
+            cudaFree(g_ids);
+            cudaFree(g_w);
+            cudaFree(g_x);
+        }
+
+        cudaFree(pseq);
+        cudaFree(pslots);
+        cudaFree(pids);
+        cudaFree(pw);
+        cudaFree(px_buf);
+        cudaFree(pacc_buf);
+        cudaFree(pesc);
+        cudaFreeHost(pbell);
+        cudaFreeHost(hx_buf);
+        cudaFreeHost(hy_buf);
+    }
+#endif
 
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess && e != cudaErrorNotReady) {
         std::printf("CUDA: %s\n", cudaGetErrorString(e));

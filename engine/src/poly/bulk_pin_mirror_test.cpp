@@ -1070,6 +1070,106 @@ void test_cuda_agg_loan_bytes_and_mirror_plan() {
     }
 }
 
+void test_win_tiered_cold_cache_cap_and_mapper_policy() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin31_3G = uint64_t(32051) * kMiB;    // 31.3 GiB Windows host (32 GiB class)
+    constexpr uint64_t kAvail21G = uint64_t(21) * kGiB;       // plenty of headroom above 8.5 GiB partial reserve
+    constexpr uint64_t kOutside10G = uint64_t(10) * kGiB;     // exact 10 GiB threshold (does NOT trigger)
+    constexpr uint64_t kOutside10G1 = kOutside10G + 1;        // 10 GiB + 1 B (triggers 10.0 GiB cap)
+    constexpr uint64_t kOutsideUDQ4 = uint64_t(17408) * kMiB; // ~17.0 GiB outside VRAM (UD-Q4_K_XL)
+    const uint64_t pct27_31_3 = (kWin31_3G / 100) * 27 + ((kWin31_3G % 100) * 27) / 100;
+
+    // 1. Exact 10 GiB boundary: outside_bytes == 10 GiB stays at baseline 27% (~8.45 GiB),
+    //    while outside_bytes == 10 GiB + 1 lifts cap to 10.0 GiB (10240 MiB).
+    const size_t at_10g = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB, kOutside10G,
+                                                        /*win_tiered_cold_cache=*/true);
+    expect(at_10g == (size_t) pct27_31_3, "tiered_cold: outside == 10 GiB stays at baseline 27% (~8.45 GiB)");
+    const size_t over_10g = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB, kOutside10G1,
+                                                          /*win_tiered_cold_cache=*/true);
+    expect(over_10g == 10240 * kMiB, "tiered_cold: outside == 10 GiB + 1 lifts 31.3 GiB Win cap to 10.0 GiB");
+    const size_t udq4_31_3 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB, kOutsideUDQ4,
+                                                           /*win_tiered_cold_cache=*/true);
+    expect(udq4_31_3 == 10240 * kMiB, "tiered_cold: 31.3 GiB Win + UD-Q4_K_XL (17 GiB outside) -> 10.0 GiB");
+
+    // 2. Host RAM threshold: 16 GiB (and 27.9 GiB) do NOT trigger; 28 GiB triggers 34% (9.52 GiB < 10 GiB).
+    const uint64_t pct27_16g = (16 * kGiB / 100) * 27 + ((16 * kGiB % 100) * 27) / 100;
+    const size_t win16_tiered = bulk_pin_mirror_cap_bytes_for(16 * kGiB, 14 * kGiB, false, true, 0, 3 * kGiB,
+                                                              kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(win16_tiered == (size_t) pct27_16g, "tiered_cold: 16 GiB Win does NOT trigger (stays at 27%)");
+    const uint64_t ram_27_9 = (uint64_t(28) << 30) - 1;
+    const uint64_t pct27_27_9 = (ram_27_9 / 100) * 27 + ((ram_27_9 % 100) * 27) / 100;
+    const size_t win27_9 = bulk_pin_mirror_cap_bytes_for(ram_27_9, 22 * kGiB, false, true, 0, 3 * kGiB, kOutsideUDQ4,
+                                                         /*win_tiered_cold_cache=*/true);
+    expect(win27_9 == (size_t) pct27_27_9, "tiered_cold: < 28 GiB RAM does NOT trigger (stays at 27%)");
+    const uint64_t pct34_28g = (28 * kGiB / 100) * 34 + ((28 * kGiB % 100) * 34) / 100;
+    const size_t win28 = bulk_pin_mirror_cap_bytes_for(28 * kGiB, 22 * kGiB, false, true, 0, 3 * kGiB, kOutsideUDQ4,
+                                                       /*win_tiered_cold_cache=*/true);
+    expect(win28 == (size_t) pct34_28g && win28 > 8704 * kMiB && win28 < 10240 * kMiB,
+           "tiered_cold: exact 28 GiB RAM triggers 34% (~9.52 GiB < 10.0 GiB hard cap)");
+
+    // 3. ple_direct == true stays byte-identical to baseline 27% / 8.5 GiB.
+    const size_t ple_on = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, /*ple_direct=*/true, true, 0, 3 * kGiB,
+                                                        kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(ple_on == (size_t) pct27_31_3, "tiered_cold: ple_direct == true does NOT trigger (stays at 27%)");
+
+    // 4. win_tiered_cold_cache == false (STRATA_CUDA_AUTOTUNE=0 / STRATA_POLY_WIN_DIRECT=0) rolls back cleanly.
+    const size_t autotune_off = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB,
+                                                              kOutsideUDQ4, /*win_tiered_cold_cache=*/false);
+    expect(autotune_off == (size_t) pct27_31_3, "tiered_cold=false: strictly rolls back to baseline 27% (~8.45 GiB)");
+    const size_t win32_off = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, false, true, 0, 3 * kGiB,
+                                                           kOutsideUDQ4, /*win_tiered_cold_cache=*/false);
+    expect(win32_off == 8704 * kMiB, "tiered_cold=false on 32 GiB Win: strictly rolls back to 8.5 GiB");
+
+    // 5. Tight avail_ram_bytes / Pole 4 clamping preserves reserve + partial_reserve safety.
+    //    floor=3.0 GiB -> reserve=6.5 GiB, partial_reserve=8.5 GiB.
+    const size_t tight_16_3 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, uint64_t(16691) * kMiB, false, true, 0, 3 * kGiB,
+                                                            kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(tight_16_3 == (size_t) (uint64_t(16691) * kMiB - uint64_t(8704) * kMiB),
+           "tiered_cold Pole 4 (16.3 GiB avail, 3G floor): clamps to avail - 8.5 GiB (~7.8 GiB)");
+    const size_t tight_14 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, 14 * kGiB, false, true, 0, 3 * kGiB,
+                                                          kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(tight_14 == (size_t) (14 * kGiB - uint64_t(8704) * kMiB),
+           "tiered_cold tight (14 GiB avail, 3G floor): clamps to 5.5 GiB");
+    const size_t tight_8 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, 8 * kGiB, false, true, 0, 3 * kGiB,
+                                                         kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(tight_8 == 0, "tiered_cold starved (8 GiB avail <= 8.5 GiB partial reserve): clamps to 0");
+    // avail_headroom clamp before partial_reserve (floor=0 -> reserve=6.0 GiB, partial_reserve=8.0 GiB).
+    const size_t tight_no_floor = bulk_pin_mirror_cap_bytes_for(kWin31_3G, 16 * kGiB, false, true, 0, 0, kOutsideUDQ4,
+                                                                /*win_tiered_cold_cache=*/true);
+    expect(tight_no_floor == 8 * kGiB, "tiered_cold (16 GiB avail, floor=0): clamps to avail - 8.0 GiB = 8.0 GiB");
+
+    // 6. Non-Windows (Linux) and explicit override_mib stay completely unaffected.
+    const size_t linux_cap = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 30 * kGiB, false, false, 0, 3 * kGiB,
+                                                           kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(linux_cap == 15 * kGiB, "tiered_cold: Linux cap ignores Windows tiered_cold flag");
+    const size_t override_cap = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 6144, 3 * kGiB,
+                                                              kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(override_cap == 6144 * kMiB, "tiered_cold: explicit override_mib wins");
+
+    // 7. is_win_tiered_oversize_bulk_pin: direct unit tests on single-source-of-truth predicate.
+    expect(!is_win_tiered_oversize_bulk_pin(true, false, kOutside10G, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: outside == 10 GiB -> false");
+    expect(is_win_tiered_oversize_bulk_pin(true, false, kOutside10G1, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: outside == 10 GiB + 1 -> true");
+    expect(is_win_tiered_oversize_bulk_pin(true, false, kOutsideUDQ4, 28 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: total_ram == 28 GiB -> true");
+    expect(!is_win_tiered_oversize_bulk_pin(true, false, kOutsideUDQ4, (uint64_t(28) << 30) - 1),
+           "is_win_tiered_oversize_bulk_pin: total_ram < 28 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(true, false, kOutsideUDQ4, 16 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: total_ram == 16 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(false, false, kOutsideUDQ4, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: win_tiered_cold_cache == false -> false");
+
+    // 8. should_skip_bulk_pin_cold_mapper: all 4 boolean combinations.
+    expect(!should_skip_bulk_pin_cold_mapper(false, false), "skip_cold_mapper(false, false) -> false");
+    expect(!should_skip_bulk_pin_cold_mapper(false, true), "skip_cold_mapper(false, true) -> false");
+    expect(should_skip_bulk_pin_cold_mapper(true, false), "skip_cold_mapper(true, false) -> true");
+    expect(!should_skip_bulk_pin_cold_mapper(true, true), "skip_cold_mapper(true, true) -> false (--lock-experts preserved)");
+}
+
 }   // namespace
 
 int main() {
@@ -1085,6 +1185,7 @@ int main() {
     test_direct_bulk_swap_budget_and_unpinned_cap();
     test_resolve_swap_rank_thresholds();
     test_cuda_agg_loan_bytes_and_mirror_plan();
+    test_win_tiered_cold_cache_cap_and_mapper_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;
