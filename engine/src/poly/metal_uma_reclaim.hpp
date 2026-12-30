@@ -21,6 +21,7 @@ constexpr size_t kMetalUmaPostFinishMinReclaimBytes = size_t(2) << 30;        //
 constexpr uint64_t kMetalUmaSwapDeltaTriggerBytes = uint64_t(16) << 20;       // > 16 MiB swapout/swap_used growth
 constexpr uint64_t kMetalUmaCompDeltaTriggerBytes = uint64_t(512) << 20;      // > 512 MiB compressor jump
 constexpr uint64_t kMetalUmaCompFloorPct = 20;                                // only if compressor > 20% of RAM
+constexpr uint64_t kMetalUmaCompHeadroomMarginBytes = uint64_t(16) << 30;     // comp trigger requires avail < reserve + 16 GiB
 constexpr uint64_t kMetalUmaPendingFreeTtlMs = 2500;                          // XNU counter lag window (0.5-2 s)
 
 struct MetalUmaPendingFree {
@@ -208,7 +209,11 @@ inline bool metal_uma_pressure_early_warning(const MetalUmaReclaimInput& in) noe
         (in.swap_used_bytes - in.prev_swap_used_bytes) > kMetalUmaSwapDeltaTriggerBytes) {
         return true;
     }
-    if (in.prev_compressor_bytes != UINT64_MAX && in.compressor_bytes > in.prev_compressor_bytes &&
+    const bool avail_low_for_comp =
+        !in.avail_bytes ||
+        *in.avail_bytes < metal_sat_add_u64(uint64_t(in.host_reserve_bytes), kMetalUmaCompHeadroomMarginBytes);
+    if (avail_low_for_comp && in.prev_compressor_bytes != UINT64_MAX &&
+        in.compressor_bytes > in.prev_compressor_bytes &&
         (in.compressor_bytes - in.prev_compressor_bytes) > kMetalUmaCompDeltaTriggerBytes &&
         in.total_ram_bytes > 0 &&
         in.compressor_bytes > metal_pct_u64(in.total_ram_bytes, kMetalUmaCompFloorPct)) {

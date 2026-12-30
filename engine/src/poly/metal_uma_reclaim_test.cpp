@@ -190,23 +190,46 @@ void test_pressure_and_headroom_reclaim_triggers() {
         CHECK(metal_uma_pressure_reclaim_need_bytes(gt) == kMetalUmaPressureMinReclaimBytes);
     }
 
-    // 5. Compressor spike: requires BOTH delta > 512 MiB AND total compressor > 20% RAM (51.2 GiB on 256 GiB).
+    // 5. Compressor spike: requires delta > 512 MiB, total compressor > 20% RAM (51.2 GiB on 256 GiB),
+    //    AND low headroom (avail < reserve + 16 GiB = 36.48 GiB on 256 GiB, or !avail_bytes).
     {
         MetalUmaReclaimInput low_pool = calm;
+        low_pool.avail_bytes = 30 * GiB;
         low_pool.prev_compressor_bytes = 40 * GiB;
         low_pool.compressor_bytes = 42 * GiB;  // +2 GiB jump, but <= 20% RAM (51.2 GiB)
         CHECK(!metal_uma_pressure_early_warning(low_pool));
 
         MetalUmaReclaimInput small_jump = calm;
+        small_jump.avail_bytes = 30 * GiB;
         small_jump.prev_compressor_bytes = 60 * GiB;
         small_jump.compressor_bytes = 60 * GiB + kMetalUmaCompDeltaTriggerBytes;  // exact 512 MiB
         CHECK(!metal_uma_pressure_early_warning(small_jump));
 
-        MetalUmaReclaimInput spike = calm;
-        spike.prev_compressor_bytes = 60 * GiB;
-        spike.compressor_bytes = 60 * GiB + kMetalUmaCompDeltaTriggerBytes + 1;
+        // High headroom (100 GiB >> 36.48 GiB): bystander compressor jitter (+600 MiB above 55 GiB / 21.5% RAM)
+        // with swap_delta == 0 & pressure == NORMAL MUST NOT evict warm prefixes!
+        MetalUmaReclaimInput high_headroom_comp = calm;
+        high_headroom_comp.avail_bytes = 100 * GiB;
+        high_headroom_comp.prev_compressor_bytes = 55 * GiB;
+        high_headroom_comp.compressor_bytes = 55 * GiB + 600 * MiB;
+        CHECK(!metal_uma_pressure_early_warning(high_headroom_comp));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(high_headroom_comp) == 0);
+        CHECK(metal_uma_post_finish_reclaim_need_bytes(high_headroom_comp) == 0);
+
+        // Exact boundary avail == reserve + 16 GiB does not trigger; below 36.48 GiB (30 GiB) or !avail_bytes triggers.
+        MetalUmaReclaimInput at_boundary = high_headroom_comp;
+        at_boundary.avail_bytes = uint64_t(reserve) + kMetalUmaCompHeadroomMarginBytes;
+        CHECK(!metal_uma_pressure_early_warning(at_boundary));
+
+        MetalUmaReclaimInput spike = high_headroom_comp;
+        spike.avail_bytes = 30 * GiB;  // < 36.48 GiB
         CHECK(metal_uma_pressure_early_warning(spike));
         CHECK(metal_uma_pressure_reclaim_need_bytes(spike) == kMetalUmaPressureMinReclaimBytes);
+        CHECK(metal_uma_post_finish_reclaim_need_bytes(spike) == kMetalUmaPostFinishMinReclaimBytes);
+
+        MetalUmaReclaimInput spike_no_avail = high_headroom_comp;
+        spike_no_avail.avail_bytes = std::nullopt;
+        CHECK(metal_uma_pressure_early_warning(spike_no_avail));
+        CHECK(metal_uma_pressure_reclaim_need_bytes(spike_no_avail) == kMetalUmaPressureMinReclaimBytes);
     }
 
     // 6. Larger peak > 4 GiB raises the early-warning floor to peak.
