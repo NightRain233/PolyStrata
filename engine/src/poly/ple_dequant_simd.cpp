@@ -3,10 +3,11 @@
 
 #include <cstring>
 
-#if (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || \
-    (defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__))
+#if !defined(__SYCL_DEVICE_ONLY__) && \
+    ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || \
+     (defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)))
 #include <immintrin.h>
-#elif defined(__aarch64__)
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
@@ -23,7 +24,7 @@ alignas(16) constexpr int8_t kValuesIq4Nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 };
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 
 bool cpu_has_avx2_f16c() noexcept {
     static const bool supported = []() noexcept -> bool {
@@ -99,7 +100,7 @@ void gather_dequant_iq4_nl_avx2_f16c(const uint8_t* table, size_t table_rows, si
     }
 }
 
-#elif defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
 
 inline void dequant_row_avx2_f16c_impl(const uint8_t* __restrict src, float* __restrict dst, int nb,
                                        __m128i lut, __m128i mask0f) noexcept {
@@ -158,7 +159,7 @@ void gather_dequant_iq4_nl_msvc(const uint8_t* table, size_t table_rows, size_t 
     }
 }
 
-#elif defined(__aarch64__)
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
 
 inline void dequant_row_neon_impl(const uint8_t* __restrict src, float* __restrict dst, int nb,
                                   int8x16_t lut, uint8x16_t mask0f) noexcept {
@@ -232,16 +233,16 @@ void gather_dequant_iq4_nl_neon(const uint8_t* table, size_t table_rows, size_t 
 bool ple_dequant_iq4_nl_row(uint32_t ple_type, const uint8_t* src, float* dst, int head_dim) noexcept {
     if (ple_type != kTypeIQ4NL || !src || !dst || head_dim <= 0 || (head_dim % kQk4Nl) != 0) return false;
     const int nb = head_dim / kQk4Nl;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (!cpu_has_avx2_f16c()) return false;
     dequant_iq4_nl_row_avx2_f16c(src, dst, nb);
     return true;
-#elif defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
     const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     dequant_row_avx2_f16c_impl(src, dst, nb, lut, mask0f);
     return true;
-#elif defined(__aarch64__)
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
     const int8x16_t lut = vld1q_s8(kValuesIq4Nl);
     const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
     dequant_row_neon_impl(src, dst, nb, lut, mask0f);
@@ -265,19 +266,20 @@ bool ple_gather_dequant_iq4_nl_inline(uint32_t ple_type, const uint8_t* table, s
     const int nb = head_dim / kQk4Nl;
     if (row_bytes != static_cast<size_t>(nb) * kBlockBytes) return false;
     const size_t total_rows = static_cast<size_t>(n_tok) * static_cast<size_t>(n_heads);
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (!cpu_has_avx2_f16c()) return false;
     gather_dequant_iq4_nl_avx2_f16c(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
     return true;
-#elif defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
     gather_dequant_iq4_nl_msvc(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
     return true;
-#elif defined(__aarch64__)
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
     gather_dequant_iq4_nl_neon(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
     return true;
 #else
     (void) table_rows;
     (void) total_rows;
+    (void) nb;
     return false;
 #endif
 }
