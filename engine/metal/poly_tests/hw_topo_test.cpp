@@ -2315,7 +2315,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         if (parse_optional_bool_env("STRATA_POLY_GPU_TOPK") < 0) {
             CHECK(strata::poly::gpu_topk_enabled() == (expect_pro || expect_ultra));
         }
-        CHECK(metal_apple10_attn256_fast_enabled() == (expect_pro || expect_ultra));
+        CHECK(metal_apple10_64g_fast_enabled() == (expect_pro || expect_ultra));
         const MetalTierDefaults d_now = metal_tier_defaults_now();
         CHECK(d_now.df2_batch_early_commit == expect_verified_l2);
         CHECK(d_now.moe_slc4_echunk_auto == expect_pro_slc);
@@ -5184,7 +5184,7 @@ void test_apple10_ultra_harvest_3switch_defaults() {
                 CHECK(!d.a10_1pass_fuse);
                 CHECK(!d.qsa_nvfp4_pfx_f16);
                 CHECK(d.gpu_topk == (at && is_apple10_pro_64g_tier(t)));
-                CHECK(metal_apple10_attn256_fast_enabled(t, at) == (at && is_apple10_pro_64g_tier(t)));
+                CHECK(metal_apple10_64g_fast_enabled(t, at) == (at && is_apple10_pro_64g_tier(t)));
             }
         }
     }
@@ -5199,10 +5199,10 @@ void test_apple10_ultra_harvest_3switch_defaults() {
             set_metal_autotune_override_for_test(1);
             set_hw_topo_override_for_test(&t_on);
             CHECK(strata::poly::gpu_topk_enabled());
-            CHECK(metal_apple10_attn256_fast_enabled());
+            CHECK(metal_apple10_64g_fast_enabled());
             set_metal_autotune_override_for_test(0);
             CHECK(!strata::poly::gpu_topk_enabled());
-            CHECK(!metal_apple10_attn256_fast_enabled());
+            CHECK(!metal_apple10_64g_fast_enabled());
         }
         set_metal_autotune_override_for_test(1);
 
@@ -5212,7 +5212,7 @@ void test_apple10_ultra_harvest_3switch_defaults() {
                                      make_topo(true, true, 18, 64, 256)}) {
             set_hw_topo_override_for_test(&t);
             CHECK(!strata::poly::gpu_topk_enabled());
-            CHECK(!metal_apple10_attn256_fast_enabled());
+            CHECK(!metal_apple10_64g_fast_enabled());
         }
     }
     set_hw_topo_override_for_test(&a10_ultra);

@@ -16,8 +16,9 @@
 #include "gdn_mma.hpp"
 #endif
 #if defined(STRATA_GPU_METAL)
-#include "../../metal/src/poly/hw_topo.hpp"
-#include "qwen4_kernels.hpp"
+#include "../../metal/src/poly/dense_a10.hpp"
+#include "../../metal/src/poly/dense_a10_1pass.hpp"
+#include "../../metal/src/poly/gdn_decode_a10.hpp"
 #endif
 #if defined(STRATA_USE_HIP)
 #include "hip_value_split_policy.hpp"
@@ -912,6 +913,90 @@ void Qwen35::gdn(Block& B, int n) {
         lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
         lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
     }
+#if defined(STRATA_GPU_METAL)
+    {
+        // Only emit Q8_1 directly when Engine::lin(B.wo, ...) will consume q8_ via native_mmvq
+        // (n < kStageRows and not routed to Apple10 FP16 dense_a10 / simt_k8 / 1pass_q8k8).
+        const bool wo_takes_fp16 =
+            (n >= kStageRows) ||
+            (opt_.metal_optimize && B.wo.scale == 1.0f && B.wo.p != nullptr &&
+             ((metal_dense_a10_enabled() &&
+               metal_dense_a10_fits((int) B.wo.type, B.wo.n_in, B.wo.n_out, n)) ||
+              metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n) ||
+              metal_a10_1pass_q8k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n)));
+        const bool wo_q8 = !opt_.dump && !wo_takes_fp16 && B.wo.p != nullptr &&
+                           B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+                           kernels::native_mmvq_supported((int) B.wo.type) &&
+                           (d_inner_ % 32 == 0) && q8_ != nullptr &&
+                           kernels::native_q8_1_bytes(d_inner_, n) <= q8_bytes_;
+        const bool map_repeat = (gdn_map_ == GdnHeadMap::interleave);
+        if (rows_of_) {
+            bool all_chunks_ok = true;
+            for (int chunk_row0 = 0; chunk_row0 < n;) {
+                GdnDecodeA10Seqs seqs{};
+                seqs.snap_stride = rec_n_;
+                int chunk_rows = 0;
+                int i = chunk_row0;
+                while (i < n && seqs.n_seqs < GdnDecodeA10Seqs::kMaxSeqs) {
+                    const int s = rows_of_[i].seq;
+                    const int m = (i + 1 < n && rows_of_[i + 1].seq == s) ? 2 : 1;
+                    if (chunk_rows + m > 64) break;
+                    float* snap = rows_of_[i].snap;
+                    const int si = seqs.n_seqs++;
+                    seqs.past[si] = seq_state(s, B.past);
+                    seqs.snap_past[si] = snap ? snap + (B.past - state_) : nullptr;
+                    seqs.state[si] = seq_state(s, B.s);
+                    seqs.snap_state[si] = snap ? snap + (B.s - state_) : nullptr;
+                    seqs.first[si] = chunk_rows;
+                    seqs.rows[si] = m;
+                    seqs.snap_bits[si] = snap ? 1u : 0u;
+                    chunk_rows += m;
+                    i += m;
+                }
+                const size_t c_off = (size_t) chunk_row0 * conv_dim_;
+                const size_t h_off = (size_t) chunk_row0 * v_heads_;
+                const size_t d_off = (size_t) chunk_row0 * d_inner_;
+                void* q8_sub = wo_q8
+                    ? (static_cast<uint8_t*>(q8_) + (size_t) chunk_row0 * (size_t) (d_inner_ >> 5) * 36ULL)
+                    : nullptr;
+                if (!metal_gdn_decode_a10_try(proj_ + c_off, fp(B.conv), qkv_ + c_off,
+                                              alpha_ + h_off, beta_ + h_off, fp(B.dt), fp(B.a), seqs,
+                                              z_ + d_off, fp(B.o_norm), gated_ + d_off, q8_sub,
+                                              s_dim_, v_heads_, k_heads_, chunk_rows, rms_eps_,
+                                              map_repeat, /*sigmoid_gate=*/false, st_)) {
+                    if (chunk_row0 == 0) {
+                        all_chunks_ok = false;
+                        break;
+                    }
+                    throw std::runtime_error("Qwen35::gdn: chunked Metal gdn_decode_a10 failed");
+                }
+                chunk_row0 = i;
+            }
+            if (all_chunks_ok) {
+                lin(B.wo, gated_, ao_, n, wo_q8 ? q8_ : nullptr);
+                return;
+            }
+        } else if (n >= 1 && n <= 4) {
+            GdnDecodeA10Seqs seqs{};
+            seqs.n_seqs = 1;
+            seqs.past[0] = B.past;
+            seqs.snap_past[0] = snap_bits_ ? snap_at_ + (B.past - state_) : nullptr;
+            seqs.state[0] = B.s;
+            seqs.snap_state[0] = snap_bits_ ? snap_at_ + (B.s - state_) : nullptr;
+            seqs.first[0] = 0;
+            seqs.rows[0] = n;
+            seqs.snap_bits[0] = snap_bits_;
+            seqs.snap_stride = rec_n_;
+            if (metal_gdn_decode_a10_try(proj_, fp(B.conv), qkv_, alpha_, beta_, fp(B.dt), fp(B.a), seqs,
+                                         z_, fp(B.o_norm), gated_, wo_q8 ? q8_ : nullptr,
+                                         s_dim_, v_heads_, k_heads_, n, rms_eps_,
+                                         map_repeat, /*sigmoid_gate=*/false, st_)) {
+                lin(B.wo, gated_, ao_, n, wo_q8 ? q8_ : nullptr);
+                return;
+            }
+        }
+    }
+#endif
 #if !defined(STRATA_GPU_METAL)
     if (rows_of_) {   // step(): each sequence's rows with its own convolution and state, all sequences a launch
         // a token and its guess (step() with guesses) are a sequence's two rows, leaving the state after the first
@@ -1520,6 +1605,9 @@ bool Qwen35::can_record(int n) const {
 void Qwen35::on_before_capture() {
     pending_ffn_add_ = false;
     for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
+#if defined(STRATA_GPU_METAL)
+    if (n_gdn_ > 0 && s_dim_ == 128) metal_gdn_decode_a10_warm(st_);
+#endif
 }
 
 void Qwen35::on_end_capture() {
@@ -1927,61 +2015,6 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
                         rms_eps_, st_, sections_, at + 1);
     head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n,
                         rms_eps_, st_, sections_, at + 1);
-    if (!basinkv_on() && ring == 0 && kv_rs_ == 0 && (q8 || !codes) && head_dim_ == 256 && n >= 2 &&
-        metal_detail::metal_apple10_attn256_fast_enabled()) {
-        bool all_chunks_ok = true;
-        for (int blk_off = 0; blk_off < n;) {
-            int blk_end = (n <= Q4MetalKvSeqs::kMax) ? n : blk_off;
-            if (blk_end == blk_off) {
-                while (blk_end < n) {
-                    int seg = 1;
-                    while (blk_end + seg < n && rows_of_[blk_end + seg].seq == rows_of_[blk_end].seq) ++seg;
-                    if (blk_end - blk_off + seg > Q4MetalKvSeqs::kMax) break;
-                    blk_end += seg;
-                }
-                if (blk_end == blk_off) blk_end = std::min(n, blk_off + Q4MetalKvSeqs::kMax);
-            }
-            const int n_blk = blk_end - blk_off;
-            Q4MetalKvSeqs kv_seqs{};
-            kv_seqs.n_rows = n_blk;
-            kv_seqs.is_q8 = q8 ? 1 : 0;
-            kv_seqs.is_nvfp4 = 0;
-            int max_room = 1;
-            for (int j = 0; j < n_blk; ++j) {
-                const Row& r = rows_of_[blk_off + j];
-                if (q8) {
-                    kv_seqs.k_data[j] = seq_buf(r.seq, B.k_codes);
-                    kv_seqs.k_scales[j] = seq_buf(r.seq, B.k_scales);
-                    kv_seqs.v_data[j] = seq_buf(r.seq, B.v_codes);
-                    kv_seqs.v_scales[j] = seq_buf(r.seq, B.v_scales);
-                } else {
-                    kv_seqs.k_data[j] = seq_buf(r.seq, B.keys);
-                    kv_seqs.v_data[j] = seq_buf(r.seq, B.vals);
-                }
-                kv_seqs.pfx_len[j] = 0;
-                const int64_t keep = pos_;
-                pos_ = r.pos;
-                max_room = std::max(max_room, room(1));
-                pos_ = keep;
-            }
-            q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
-                                   at + 2 * blk_off, (int) kv, st_, head_dim_);
-            if (!q4_attend_seqs_256_metal(q_ + (size_t) blk_off * hq, kv_seqs, at + 2 * blk_off, max_room,
-                                          att_ + (size_t) blk_off * hq, qg_ + (size_t) blk_off * 2 * hq, nullptr,
-                                          n_head_, n_kv_, scale, st_)) {
-                if (blk_off == 0) {
-                    all_chunks_ok = false;
-                    break;
-                }
-                throw std::runtime_error("Qwen35::attn_rows: chunked Metal dense attend failed");
-            }
-            blk_off = blk_end;
-        }
-        if (all_chunks_ok) {
-            lin(B.wo, att_, ao_, n);
-            return;
-        }
-    }
 #endif
     for (int i = 0, m; i < n; i += m) {
         const Row& r = rows_of_[i];

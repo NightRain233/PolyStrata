@@ -981,57 +981,6 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     const bool use_128_f16=(dim==128 && is_f16 && opt && metal_detail::attn128_f16_fast_enabled());
     const bool use_128_vec=(use_128_q8 || use_128_f16);
     const bool use_256_fast=(dim==256 && (is_q8 || is_f16) && opt && attn256_fast);
-    const bool use_256_q8_g8=(use_256_fast && is_q8 && rows==1 && ring==0 && per>=8 && (per%8==0) &&
-                              metal_detail::metal_apple10_attn256_fast_enabled());
-    if(use_256_q8_g8) {
-        void* scratch=nullptr;
-        int splits=1;
-        const int base_tgs=kv*(per/8);
-        if(keys>=64) {
-            const int cores=std::max(metal_detail::hw_topo().gpu_cores,1);
-            const int max_splits=std::clamp((cores*4+base_tgs-1)/base_tgs,8,64);
-            const int64_t key_splits=(keys>=256 && base_tgs<cores*2)?((keys+63)/64):((keys+127)/128);
-            int desired=int(std::min<int64_t>(key_splits,int64_t(max_splits)));
-            desired=int(std::min<size_t>(size_t(desired),kAttnSplitFloats/(size_t(heads)*258u)));
-            if(desired>1) {
-                scratch=attn_split_scratch();
-                if(scratch) splits=desired;
-            }
-        }
-        if(splits>1) { a.stride=splits; a.p[9]=scratch; }
-        if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
-            const uint64_t kv_bytes=uint64_t(keys)*uint64_t(kv)*(256ULL+256ULL/16ULL)*2ULL;
-            const uint64_t b=8ULL*uint64_t(heads)*256ULL+kv_bytes;
-            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,b,4ULL*uint64_t(heads)*uint64_t(keys)*256ULL);
-        }
-        const size_t q_b=4ULL*size_t(heads)*256ULL;
-        const size_t at_b=at?16ULL:0ULL;
-        const size_t scr_b=splits>1?4ULL*size_t(splits)*size_t(heads)*258ULL:0ULL;
-        const size_t ml_b=ml_out?8ULL*size_t(heads):0ULL;
-        if(splits>1) {
-            const void* refs1[10]={q,k,v,nullptr,at,kq.codes,kq.scales,vq.codes,vq.scales,scratch};
-            const gpu::metal::Access m1[10]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
-                                              gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
-                                              gpu::metal::Access::R,gpu::metal::Access::W};
-            const size_t s1[10]={q_b,0,0,0,at_b,0,0,0,0,scr_b};
-            run("poly_attention_256_q8_g8",a,s,{uint32_t(base_tgs),1u,uint32_t(splits)},
-                {refs1,10,true,nullptr,m1,s1},128u,0);
-            const void* refs2[11]={nullptr,nullptr,nullptr,out,nullptr,nullptr,nullptr,nullptr,nullptr,scratch,ml_out};
-            const gpu::metal::Access m2[11]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
-                                              gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
-                                              gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
-            const size_t s2[11]={0,0,0,q_b,0,0,0,0,0,scr_b,ml_b};
-            run("poly_attention_join",a,s,{uint32_t(heads),1u,1u},{refs2,11,true,nullptr,m2,s2});
-        } else {
-            const gpu::metal::Access m1[11]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
-                                              gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
-                                              gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
-            const size_t s1[11]={q_b,0,0,q_b,at_b,0,0,0,0,0,ml_b};
-            run("poly_attention_256_q8_g8",a,s,{uint32_t(base_tgs),1u,1u},
-                {a.p,11,true,nullptr,m1,s1},128u,0);
-        }
-        return;
-    }
     const bool use_256_q8_g4_legacy=(!use_256_fast && dim==256 && is_q8 && per>=4 && opt);
     int g_max=1,r_max=1;
     const char* kname=nullptr;
@@ -1508,7 +1457,7 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         // poly_flash_256_tgq_32x64_sg4 directly.
         if(is_q8 && ring==0 && rows>=128 &&
            flash256_mode==Flash256Mode::Auto &&
-           metal_detail::metal_apple10_attn256_fast_enabled() &&
+           metal_detail::metal_apple10_64g_fast_enabled() &&
            !gpu::stream_capturing(static_cast<gpu::Stream>(s)) &&
            kq.scales && vq.codes && vq.scales &&
            ((uintptr_t(kq.codes)|uintptr_t(vq.codes))&15ULL)==0ULL &&
