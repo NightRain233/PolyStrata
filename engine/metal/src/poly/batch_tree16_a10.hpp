@@ -14,6 +14,9 @@ struct PolyTreeSpec16;
 /// 2 = residual PolyTreeSpec16 Tree-Leviathan). Respects STRATA_METAL_AUTOTUNE=0 rollback.
 int metal_batch_mini_tree_mode() noexcept;
 
+/// Test override for STRATA_POLY_BATCH_MINI_TREE: -1 = env/tier default, >= 0 = force mode.
+void metal_batch_mini_tree_set_override(int mode) noexcept;
+
 /// Tree16-aware multi-sequence read-only GDN verify descriptor (srows <= 16, total_rows <= 64, n_seqs <= 64).
 struct Q4GdnRoSeqsTree16 {
     Q4GdnRoSeqs base{};

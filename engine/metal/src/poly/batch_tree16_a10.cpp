@@ -334,9 +334,17 @@ int fill_qsa_tree16_args(BatchTree16QsaArgs& a, const Q4Tree16SeqsDesc& desc, in
     return max_tree_idx;
 }
 
+std::atomic<int> g_override_batch_mini_tree{-1};
+
 }  // namespace
 
+void metal_batch_mini_tree_set_override(int mode) noexcept {
+    g_override_batch_mini_tree.store(mode, std::memory_order_relaxed);
+}
+
 int metal_batch_mini_tree_mode() noexcept {
+    const int ov = g_override_batch_mini_tree.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov;
     static const int env_mode =
         parse_batch_mini_tree_env(strata::poly::env::env_str("STRATA_POLY_BATCH_MINI_TREE"));
     const auto td = metal_detail::metal_tier_defaults_now();

@@ -23,7 +23,9 @@
 //      non-Apple10 fail-closed 0-alloc check, and live Metal GPU parity (linear & branching mini-tree, FP32 & BF16,
 //      including commit staging outputs and subsequent q4_gdn_commit_all_layers_seqs[_path] parity)
 #include "batch_budget.hpp"
+#include "batch_tree16_a10.hpp"
 #include "dense_a10.hpp"
+#include "df2_attn_cow_pack2.hpp"
 #include "dflash2_a10_test.hpp"
 #include "dflash2_poly.hpp"
 #include "gdn_a10.hpp"
@@ -1916,6 +1918,10 @@ int test_dflash2_context_slot_async_parity(const std::string& model_dir) {
 
 int test_dflash2_dynamic_nd_override_no_thrash(const std::string& model_dir) {
     using p::DFlash2Drafter;
+    struct TrimGuard {
+        TrimGuard() { p::metal_df2_causal_trim_blk_set_override(0); }
+        ~TrimGuard() { p::metal_df2_causal_trim_blk_set_override(-1); }
+    } trim_guard;
     int bad = 0;
     const int N = 512, V = 256, B = 8, max_d = B - 1, TAP_N = 2 * N;
     constexpr int n_slots = 4;
@@ -2685,6 +2691,8 @@ int test_dflash2_batch_q6k_compact_head_a10() {
     struct RestoreGuard {
         bool prev_opt;
         ~RestoreGuard() {
+            p::metal_df2_causal_trim_blk_set_override(-1);
+            p::metal_df2_planar_q8_k8_set_override(-1);
             p::metal_dense_a10_set_override(-1);
             md::df2_a10_set_override(-1);
             md::df2_q8_v2_set_override(-1);
@@ -2789,6 +2797,8 @@ int test_dflash2_batch_q6k_compact_head_a10() {
         ScopedEnv e_tile("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8", enable_tile_q6k_n8 ? "1" : "0");
         ScopedEnv e_kv16("STRATA_POLY_DF2_KV_FP16", "1");
         ScopedEnv e_ab("STRATA_METAL_DF2_ATTN_BATCH", "1");
+        p::metal_df2_causal_trim_blk_set_override(0);
+        p::metal_df2_planar_q8_k8_set_override(0);
         p::metal_dense_a10_set_override(enable_dense_a10 ? 1 : 0);
         md::df2_a10_set_override(enable_df2_a10 ? 1 : 0);
         md::df2_q8_v2_set_override(enable_df2_a10 ? 1 : 0);
@@ -3052,8 +3062,10 @@ int test_dflash2_step_r64_batch16(const std::string& model_dir) {
         OverrideGuard() {
             p::metal_step_r64_set_override(0);
             p::metal_step_r256_set_override(0);
+            p::metal_batch_mini_tree_set_override(0);
         }
         ~OverrideGuard() {
+            p::metal_batch_mini_tree_set_override(-1);
             p::metal_step_r256_set_override(-1);
             p::metal_step_r64_set_override(-1);
         }
@@ -3226,8 +3238,12 @@ int test_dflash2_step_r256_batch64(g::Stream s, const std::string& model_dir) {
         OverrideGuard() {
             p::metal_step_r64_set_override(0);
             p::metal_step_r256_set_override(0);
+            p::metal_batch_mini_tree_set_override(0);
+            p::metal_df2_causal_trim_blk_set_override(0);
         }
         ~OverrideGuard() {
+            p::metal_df2_causal_trim_blk_set_override(-1);
+            p::metal_batch_mini_tree_set_override(-1);
             p::metal_step_r256_set_override(-1);
             p::metal_step_r64_set_override(-1);
         }
