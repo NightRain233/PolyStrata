@@ -29,6 +29,22 @@ static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kNvfp4) == 270336
 static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0) == 135168);
 static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kFp16) == 69632);
 static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kOther) == 0);
+static_assert(kMetalHkFlatPrefill24GRamMinBytes == (uint64_t(18) << 30));
+static_assert(kMetalHkFlatPrefillMaxRowsQ8_24G == 212992);
+static_assert(kMetalHkFlatPrefillMaxBytes_24G == (size_t(2560) << 20));
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0, 0) == 135168);
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0, uint64_t(16) << 30) == 135168);
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0, uint64_t(18) << 30) == 135168);
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0, (uint64_t(18) << 30) + 1) == 212992);
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0, uint64_t(24) << 30) == 212992);
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kNvfp4, uint64_t(24) << 30) == 270336);
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kFp16, uint64_t(24) << 30) == 69632);
+static_assert(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kOther, uint64_t(24) << 30) == 0);
+static_assert(metal_hk_flat_prefill_max_bytes(0) == kMetalHkFlatPrefillMaxBytes);
+static_assert(metal_hk_flat_prefill_max_bytes(uint64_t(16) << 30) == kMetalHkFlatPrefillMaxBytes);
+static_assert(metal_hk_flat_prefill_max_bytes(uint64_t(18) << 30) == kMetalHkFlatPrefillMaxBytes);
+static_assert(metal_hk_flat_prefill_max_bytes((uint64_t(18) << 30) + 1) == kMetalHkFlatPrefillMaxBytes_24G);
+static_assert(metal_hk_flat_prefill_max_bytes(uint64_t(24) << 30) == kMetalHkFlatPrefillMaxBytes_24G);
 static_assert(metal_hk_flat_prefill_target_rows(262041, 4096, 262144) == 262144);
 static_assert(metal_hk_plan_ring_seed(262041, 4096).count == 2);
 static_assert(kMetalHkFlatPrefillHeadroomMarginBytes == (size_t(64) << 20));
@@ -971,6 +987,138 @@ void test_elastic_vision_and_headroom_eligibility() {
     }
 }
 
+void test_24g_q8_200k_ram_tier_boundaries() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    auto make_q8 = [](int64_t end, uint64_t host_ram_bytes) {
+        auto in = make_valid_nvfp4(end);
+        in.kv_fmt = MetalHkFlatKvFmt::kQ8_0;
+        in.total_kv_row_bytes = kQwen4Q8RowBytes;
+        in.max_context = 262144;
+        in.host_ram_bytes = host_ram_bytes;
+        return in;
+    };
+
+    // 1. <= 18 GiB (0, 16 GiB, exact 18 GiB boundary): q8_0 stays strictly at 135168 rows / 1,700 MiB.
+    for (uint64_t ram : {uint64_t(0), uint64_t(16) * kGiB, uint64_t(18) * kGiB}) {
+        CHECK(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0, ram) == kMetalHkFlatPrefillMaxRowsQ8);
+        CHECK(metal_hk_flat_prefill_max_bytes(ram) == kMetalHkFlatPrefillMaxBytes);
+
+        const auto ok_135k = metal_hk_flat_prefill_eligible(make_q8(135168, ram));
+        CHECK(ok_135k.eligible);
+        CHECK(ok_135k.target_rows == 135168);
+        CHECK(ok_135k.projected_bytes == size_t(135168) * kQwen4Q8RowBytes);
+        CHECK_STR(ok_135k.reason, "ok");
+
+        for (int64_t over_end : {int64_t(135169), int64_t(201052)}) {
+            const auto rej = metal_hk_flat_prefill_eligible(make_q8(over_end, ram));
+            CHECK(!rej.eligible);
+            CHECK_STR(rej.reason, "exceeds-fmt-cap");
+        }
+
+        // 1,700 MiB byte cap boundary at 131072 rows: 131072 * 13600 == 1,700 MiB exact.
+        auto in_byte = make_q8(131072, ram);
+        in_byte.total_kv_row_bytes = 13600;
+        CHECK(metal_hk_flat_prefill_eligible(in_byte).eligible);
+        in_byte.total_kv_row_bytes = 13601;
+        const auto rej_byte = metal_hk_flat_prefill_eligible(in_byte);
+        CHECK(!rej_byte.eligible);
+        CHECK_STR(rej_byte.reason, "exceeds-byte-cap");
+    }
+
+    // 2. > 18 GiB (exact 18 GiB + 1 byte and 24 GiB): q8_0 unlocks 212992 rows / 2,560 MiB;
+    //    256K stays rejected; kFp16 is NOT extrapolated; byte cap and VRAM headroom remain enforced.
+    for (uint64_t ram : {uint64_t(18) * kGiB + 1, uint64_t(24) * kGiB}) {
+        CHECK(metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt::kQ8_0, ram) == kMetalHkFlatPrefillMaxRowsQ8_24G);
+        CHECK(metal_hk_flat_prefill_max_bytes(ram) == kMetalHkFlatPrefillMaxBytes_24G);
+
+        // 200K q8_0 (end=201052 -> target_rows=204800, projected=204800*11968 = 2337.5 MiB <= 2560 MiB).
+        const auto r200k = metal_hk_flat_prefill_eligible(make_q8(201052, ram));
+        CHECK(r200k.eligible);
+        CHECK(r200k.target_rows == 204800);
+        CHECK(r200k.projected_bytes == size_t(204800) * kQwen4Q8RowBytes);
+        CHECK(r200k.projected_bytes <= kMetalHkFlatPrefillMaxBytes_24G);
+        CHECK_STR(r200k.reason, "ok");
+
+        // Exact 24G q8_0 ceiling (end=212992 -> target_rows=212992, projected=212992*11968 = 2431 MiB <= 2560 MiB).
+        const auto r212k = metal_hk_flat_prefill_eligible(make_q8(212992, ram));
+        CHECK(r212k.eligible);
+        CHECK(r212k.target_rows == 212992);
+        CHECK(r212k.projected_bytes == size_t(212992) * kQwen4Q8RowBytes);
+        CHECK(r212k.projected_bytes <= kMetalHkFlatPrefillMaxBytes_24G);
+        CHECK_STR(r212k.reason, "ok");
+
+        // Above 212992 (including 256K): rejected with exceeds-fmt-cap.
+        for (int64_t over_end : {int64_t(212993), int64_t(262144)}) {
+            const auto rej = metal_hk_flat_prefill_eligible(make_q8(over_end, ram));
+            CHECK(!rej.eligible);
+            CHECK_STR(rej.reason, "exceeds-fmt-cap");
+        }
+
+        // Large row bytes > 2,560 MiB ceiling rejected with exceeds-byte-cap.
+        {
+            auto in_big = make_q8(204800, ram);
+            in_big.total_kv_row_bytes = 13107;   // 204800 * 13107 = 2,684,313,600 <= 2,684,354,560 (2560 MiB)
+            CHECK(metal_hk_flat_prefill_eligible(in_big).eligible);
+            in_big.total_kv_row_bytes = 13108;   // 204800 * 13108 = 2,684,518,400 > 2560 MiB
+            const auto rej = metal_hk_flat_prefill_eligible(in_big);
+            CHECK(!rej.eligible);
+            CHECK(rej.target_rows == 204800);
+            CHECK(rej.projected_bytes == size_t(204800) * 13108);
+            CHECK_STR(rej.reason, "exceeds-byte-cap");
+        }
+
+        // kFp16 keeps exact 69632 cap on 24 GiB (zero extrapolation).
+        {
+            auto in_fp16 = make_valid_nvfp4(69632);
+            in_fp16.kv_fmt = MetalHkFlatKvFmt::kFp16;
+            in_fp16.total_kv_row_bytes = kQwen4Fp16RowBytes;
+            in_fp16.host_ram_bytes = ram;
+            CHECK(metal_hk_flat_prefill_eligible(in_fp16).eligible);
+
+            in_fp16.end = 69633;
+            const auto rej = metal_hk_flat_prefill_eligible(in_fp16);
+            CHECK(!rej.eligible);
+            CHECK_STR(rej.reason, "exceeds-fmt-cap");
+        }
+
+        // kNvfp4 keeps exact 270336 cap on 24 GiB.
+        {
+            auto in_nv = make_valid_nvfp4(270336);
+            in_nv.max_context = 524288;
+            in_nv.host_ram_bytes = ram;
+            CHECK(metal_hk_flat_prefill_eligible(in_nv).eligible);
+
+            in_nv.end = 270337;
+            const auto rej = metal_hk_flat_prefill_eligible(in_nv);
+            CHECK(!rej.eligible);
+            CHECK_STR(rej.reason, "exceeds-fmt-cap");
+        }
+
+        // Insufficient reclaimable_headroom_bytes on 24 GiB 200K q8_0 still fails closed.
+        {
+            auto in_hr = make_q8(201052, ram);
+            in_hr.current_kv_bytes = size_t(22528) * kQwen4Q8RowBytes;
+            const size_t projected = size_t(204800) * kQwen4Q8RowBytes;
+            const size_t additional = projected - in_hr.current_kv_bytes;
+            const size_t required = additional + kMetalHkFlatPrefillHeadroomMarginBytes;
+
+            in_hr.reclaimable_headroom_bytes = required - 1;
+            const auto rej = metal_hk_flat_prefill_eligible(in_hr);
+            CHECK(!rej.eligible);
+            CHECK(rej.target_rows == 204800);
+            CHECK(rej.projected_bytes == projected);
+            CHECK_STR(rej.reason, "insufficient-vram-headroom");
+
+            in_hr.reclaimable_headroom_bytes = required;
+            const auto ok = metal_hk_flat_prefill_eligible(in_hr);
+            CHECK(ok.eligible);
+            CHECK(ok.target_rows == 204800);
+            CHECK(ok.projected_bytes == projected);
+            CHECK_STR(ok.reason, "ok");
+        }
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -980,6 +1128,7 @@ int main() {
     test_target_rows();
     test_eligibility_valid_cases();
     test_eligibility_fail_closed_guards();
+    test_24g_q8_200k_ram_tier_boundaries();
     test_vision_released_state_transitions();
     test_elastic_vision_and_headroom_eligibility();
     test_reclaimable_headroom_calculator();

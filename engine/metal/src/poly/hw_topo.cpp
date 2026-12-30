@@ -579,6 +579,9 @@ void apply_exact_apple9_m4_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexc
 }
 
 void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
+    // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; verified -27.5% startup (-4.6..-4.8 s)
+    // with 0.0 MiB swap on 24 GiB Apple M3.
+    d.fast_load_auto = true;
     d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
     d.batch_df2_max_rows = 6;
@@ -586,7 +589,17 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.end_read_unclamp = true;
     d.bco_warm_resume = true;
     d.grow_fast_load = true;
+    // Independent of aimd_uma (aimd_uma stays default false on apple9-m3-24g).
+    d.disk_kv_direct_mount = true;
     d.moe_agg_window = 12288;
+    // Hardware-verified prefill compute kernels on 24 GiB Apple M3 (0.0 MiB swap):
+    // - gdn_wy_m3 (2.19x microbench, +1.9% 64K / +2.0% 16.5K; m3_bf16_f16 & prefill_gr_f16 stay false)
+    // - qsa_score_v3 + v4 + v3_stream + pure Metal 3 fallback qsa_score_m3_u16 (+2.5% 64K / +2.0..2.1% 16.5K)
+    d.gdn_wy_m3 = true;
+    d.qsa_score_v3 = true;
+    d.qsa_score_v4 = true;
+    d.qsa_score_v3_stream = true;
+    d.qsa_score_m3_u16 = true;
 }
 
 void apply_exact_apple10_m5_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {

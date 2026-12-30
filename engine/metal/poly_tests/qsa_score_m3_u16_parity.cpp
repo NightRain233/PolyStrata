@@ -179,49 +179,57 @@ int test_policy_and_guards(g::Stream s) {
     };
 
     const md::MetalHwTopo m4_16g = make_topo(false, false, 16, 10, 16);
-    const md::MetalHwTopo m3_24g = make_topo(false, false, 15, 10, 24);
+    const md::MetalHwTopo m3_8c_24g = make_topo(false, false, 15, 8, 24);
+    const md::MetalHwTopo m3_10c_24g = make_topo(false, false, 15, 10, 24);
+    const md::MetalHwTopo m3_16g = make_topo(false, false, 15, 10, 16);
+    const md::MetalHwTopo m4_24g = make_topo(false, false, 16, 10, 24);
     const md::MetalHwTopo m5_pro_64g = make_topo(true, false, 17, 20, 64);
     const md::MetalHwTopo m5_ult_256g = make_topo(true, false, 17, 64, 256);
     const md::MetalHwTopo a11_64g = make_topo(true, true, 18, 20, 64);
 
     const bool env_unset = (md::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_M3_U16") < 0);
 
-    // 1) Tier whitelist: strictly ON only on apple9-m4-16g with autotune=1; OFF on autotune=0 and all other tiers.
-    {
-        ScopedHwTopo tg(m4_16g);
+    // 1) Tier whitelist: strictly ON on verified apple9-m4-16g and apple9-m3-24g (8c/10c) with autotune=1;
+    //    OFF on autotune=0 and all other tiers.
+    for (const md::MetalHwTopo& verified : {m4_16g, m3_8c_24g, m3_10c_24g}) {
+        ScopedHwTopo tg(verified);
         md::set_metal_autotune_override_for_test(1);
         md::set_metal_m3_broad_opt_override_for_test(0);
         p::set_qsa_score_m3_u16_for_test(-1);
         if (env_unset && !p::q4_metal_qsa_score_m3_u16_enabled()) {
-            std::printf("[FAIL] policy: expected ON on apple9-m4-16g with autotune=1\n");
+            std::printf("[FAIL] policy: expected ON on verified Apple9 tier (gen=%d cores=%d) with autotune=1\n",
+                        verified.gpu_gen, verified.gpu_cores);
             ++bad;
         }
         p::set_qsa_score_m3_u16_for_test(0);
         if (p::q4_metal_qsa_score_m3_u16_enabled()) {
-            std::printf("[FAIL] policy: override=0 failed to disable\n");
+            std::printf("[FAIL] policy: override=0 failed to disable (gen=%d cores=%d)\n",
+                        verified.gpu_gen, verified.gpu_cores);
             ++bad;
         }
         p::set_qsa_score_m3_u16_for_test(1);
         if (!p::q4_metal_qsa_score_m3_u16_enabled()) {
-            std::printf("[FAIL] policy: override=1 failed to enable\n");
+            std::printf("[FAIL] policy: override=1 failed to enable (gen=%d cores=%d)\n",
+                        verified.gpu_gen, verified.gpu_cores);
             ++bad;
         }
         p::set_qsa_score_m3_u16_for_test(-1);
         md::set_metal_autotune_override_for_test(0);
         if (env_unset && p::q4_metal_qsa_score_m3_u16_enabled()) {
-            std::printf("[FAIL] policy: AUTOTUNE=0 failed to roll back apple9-m4-16g\n");
+            std::printf("[FAIL] policy: AUTOTUNE=0 failed to roll back verified Apple9 tier (gen=%d cores=%d)\n",
+                        verified.gpu_gen, verified.gpu_cores);
             ++bad;
         }
     }
 
-    for (const md::MetalHwTopo& non_m4 : {m3_24g, m5_pro_64g, m5_ult_256g, a11_64g}) {
-        ScopedHwTopo tg(non_m4);
+    for (const md::MetalHwTopo& excluded : {m3_16g, m4_24g, m5_pro_64g, m5_ult_256g, a11_64g}) {
+        ScopedHwTopo tg(excluded);
         md::set_metal_autotune_override_for_test(1);
         md::set_metal_m3_broad_opt_override_for_test(1);
         p::set_qsa_score_m3_u16_for_test(-1);
         if (env_unset && p::q4_metal_qsa_score_m3_u16_enabled()) {
-            std::printf("[FAIL] policy: leaked ON to non-apple9-m4-16g tier (gen=%d cores=%d)\n",
-                        non_m4.gpu_gen, non_m4.gpu_cores);
+            std::printf("[FAIL] policy: leaked ON to unverified tier (gen=%d cores=%d)\n",
+                        excluded.gpu_gen, excluded.gpu_cores);
             ++bad;
         }
     }
