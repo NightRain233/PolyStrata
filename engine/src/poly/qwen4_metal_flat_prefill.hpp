@@ -17,6 +17,9 @@ constexpr int64_t kMetalHkFlatPrefillMaxRowsNvfp4 = 270336;   // covers 256K + m
 constexpr int64_t kMetalHkFlatPrefillMaxRowsQ8 = 135168;      // covers 128K + margin
 constexpr int64_t kMetalHkFlatPrefillMaxRowsFp16 = 69632;     // covers 64K + margin
 constexpr size_t kMetalHkFlatPrefillMaxBytes = size_t(1700) << 20;   // 1,700 MiB hard ceiling on projected flat KV
+constexpr uint64_t kMetalHkFlatPrefill24GRamMinBytes = uint64_t(18) << 30;
+constexpr int64_t kMetalHkFlatPrefillMaxRowsQ8_24G = 212992;         // covers 200K + 4096 alignment margin on > 18 GiB Macs
+constexpr size_t kMetalHkFlatPrefillMaxBytes_24G = size_t(2560) << 20;   // 2,560 MiB hard ceiling on > 18 GiB Macs
 constexpr size_t kMetalHkFlatPrefillHeadroomMarginBytes = size_t(64) << 20;   // 64 MiB headroom safety margin
 
 // Tracks whether the most recent external VRAM reserve release completed an elastic strata-vision cycle.
@@ -165,6 +168,18 @@ constexpr int64_t metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt fmt) noexcept 
     return 0;
 }
 
+constexpr int64_t metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt fmt, uint64_t host_ram_bytes) noexcept {
+    if (host_ram_bytes > kMetalHkFlatPrefill24GRamMinBytes && fmt == MetalHkFlatKvFmt::kQ8_0) {
+        return kMetalHkFlatPrefillMaxRowsQ8_24G;
+    }
+    return metal_hk_flat_prefill_max_rows(fmt);
+}
+
+constexpr size_t metal_hk_flat_prefill_max_bytes(uint64_t host_ram_bytes) noexcept {
+    return host_ram_bytes > kMetalHkFlatPrefill24GRamMinBytes ? kMetalHkFlatPrefillMaxBytes_24G
+                                                              : kMetalHkFlatPrefillMaxBytes;
+}
+
 // Exact prompt rounding without kv_ahead() padding (decode never runs on the ephemeral flat buffer).
 constexpr int64_t metal_hk_flat_prefill_target_rows(int64_t end, int64_t kv_grow, int64_t max_context) noexcept {
     if (end <= 0 || kv_grow <= 0 || max_context <= 0) return 0;
@@ -205,6 +220,7 @@ struct MetalHkFlatPrefillEligibilityInput {
     size_t external_reserve_bytes = 0;
     size_t current_kv_bytes = 0;
     size_t reclaimable_headroom_bytes = std::numeric_limits<size_t>::max();
+    uint64_t host_ram_bytes = 0;
 };
 
 struct MetalHkFlatPrefillEligibilityResult {
@@ -250,7 +266,7 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
     if (in.max_context <= 0 || in.end > in.max_context) {
         return {false, 0, 0, "exceeds-max-context"};
     }
-    if (in.end > metal_hk_flat_prefill_max_rows(in.kv_fmt)) {
+    if (in.end > metal_hk_flat_prefill_max_rows(in.kv_fmt, in.host_ram_bytes)) {
         return {false, 0, 0, "exceeds-fmt-cap"};
     }
     if (in.total_kv_row_bytes == 0 || in.kv_grow_step <= 0) {
@@ -268,7 +284,7 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
         return {false, target_rows, std::numeric_limits<size_t>::max(), "exceeds-byte-cap"};
     }
     const size_t projected_bytes = static_cast<size_t>(target_u) * in.total_kv_row_bytes;
-    if (projected_bytes > kMetalHkFlatPrefillMaxBytes) {
+    if (projected_bytes > metal_hk_flat_prefill_max_bytes(in.host_ram_bytes)) {
         return {false, target_rows, projected_bytes, "exceeds-byte-cap"};
     }
     const size_t additional_kv_bytes =

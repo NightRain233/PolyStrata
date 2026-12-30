@@ -25740,7 +25740,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Direct-mount read-only .bcs interleaved cold KV blocks + compact FP16 QSA idx_pool + zero-copy detached kv_cold_fd_ async disk park on Apple Silicon Metal (requires interleaved kv_cold_fd_, FP16 idx_pool, !basinkv, single-GPU, non-split/non-loop). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 to opt in on other Metal tiers.",
+   "note": "Direct-mount read-only .bcs interleaved cold KV blocks + compact FP16 QSA idx_pool + zero-copy detached kv_cold_fd_ async disk park on Apple Silicon Metal (requires interleaved kv_cold_fd_, FP16 idx_pool, !basinkv, single-GPU, non-split/non-loop). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g), Apple9 M3 24 GiB (apple9-m3-24g; independent of STRATA_METAL_AIMD_UMA which stays default OFF), and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26241,7 +26241,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Opt-in parallel Metal expert cache slab loading with per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF). Also controls balanced Metal dense-weight upload batched page-drop rollback (0/off/false reverts to per-tensor drop_file_pages(); msync/strict forces PerSlabMsync; >=96 GiB with autotune ON uses PerSlabMadvise when headroom >=2x+16 GiB). Default auto on verified Apple9 M4 16 GiB (apple9-m4-16g, PerSlabMsync), Apple10 M5 16 GiB (apple10-m5-16g, PerSlabMsync), and Apple10 >= 64 GiB (apple10-base-64g+, apple10-64g+, apple10-ultra-96g+; PerSlabMsync on 64 GiB, PerSlabMadvise on >= 96 GiB) under STRATA_METAL_AUTOTUNE; OFF on apple9-m3-24g and other unmeasured tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in parallel Metal expert cache slab loading with per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF). Also controls balanced Metal dense-weight upload batched page-drop rollback (0/off/false reverts to per-tensor drop_file_pages(); msync/strict forces PerSlabMsync; >=96 GiB with autotune ON uses PerSlabMadvise when headroom >=2x+16 GiB). Default auto on verified Apple9 M4 16 GiB (apple9-m4-16g, PerSlabMsync), Apple9 M3 24 GiB (apple9-m3-24g, PerSlabMsync), Apple10 M5 16 GiB (apple10-m5-16g, PerSlabMsync), and Apple10 >= 64 GiB (apple10-base-64g+, apple10-64g+, apple10-ultra-96g+; PerSlabMsync on 64 GiB, PerSlabMadvise on >= 96 GiB) under STRATA_METAL_AUTOTUNE; OFF on other unmeasured tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27269,7 +27269,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill (dim == 128, chunk == 64, FP32 and BF16 state, leased DqStore scratch with zero persistent decode VRAM; prioritized below Metal 4 gdn_mpp). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g, under both Metal3Simdgroup and Metal4Mpp) and Apple10 Pro >= 64 GiB (apple10-64g+, strictly under Metal3Simdgroup) when STRATA_METAL_AUTOTUNE is enabled; strictly OFF on Apple10 Metal 4 (Metal4Mpp), scalar, and all unmeasured Metal tiers unless STRATA_METAL_M3_BROAD_OPT=1 or explicit =1 with --metal-optimize. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill (dim == 128, chunk == 64, FP32 and BF16 state, leased DqStore scratch with zero persistent decode VRAM; prioritized below Metal 4 gdn_mpp). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g, under both Metal3Simdgroup and Metal4Mpp), Apple9 M3 24 GiB (apple9-m3-24g, under both Metal3Simdgroup and Metal4Mpp), and Apple10 Pro >= 64 GiB (apple10-64g+, strictly under Metal3Simdgroup) when STRATA_METAL_AUTOTUNE is enabled; strictly OFF on Apple10 Metal 4 (Metal4Mpp), scalar, and all unmeasured Metal tiers unless STRATA_METAL_M3_BROAD_OPT=1 or explicit =1 with --metal-optimize. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28359,7 +28359,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "engine",
-   "note": "Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read(). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/on/true/auto to opt in on other Metal tiers.",
+   "note": "Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0 on <= 18 GiB or up to 212992 rows / 2560 MiB on > 18 GiB hosts, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read(). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers (including apple9-m3-24g) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/on/true/auto to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32925,7 +32925,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Pure-MSL-3.1 32x32 simdgroup_half8x8 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (0 B extra VRAM, prioritized below Apple10 Metal 4 STRATA_METAL_QSA_SCORE_V3); default OFF. Default ON strictly on Metal verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Pure-MSL-3.1 32x32 simdgroup_half8x8 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (0 B extra VRAM, prioritized below Apple10 Metal 4 STRATA_METAL_QSA_SCORE_V3); default OFF. Default ON strictly on Metal verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple9 M3 24 GiB (apple9-m3-24g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33057,7 +33057,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (compatible with FP16/Q8_0/NVFP4 KV); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (compatible with FP16/Q8_0/NVFP4 KV); default OFF. Default ON on Metal verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33090,7 +33090,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in QSA Score V4 64x64 uint16 indexer kernel variant (used when STRATA_METAL_QSA_SCORE_V3=1); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in QSA Score V4 64x64 uint16 indexer kernel variant (used when STRATA_METAL_QSA_SCORE_V3=1); default OFF. Default ON on Metal verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

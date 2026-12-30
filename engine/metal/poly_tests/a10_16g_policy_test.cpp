@@ -224,12 +224,15 @@ void test_disk_kv_direct_mount_policy() {
         make_topo(false, false, 16,  8, 16 * kGiB),  // apple9-m4-16g (8c)
         make_topo(false, false, 16, 10, 16 * kGiB),  // apple9-m4-16g (10c)
         make_topo(false, false, 16, 16, 18 * kGiB),  // apple9-m4-16g (16c <= 18G)
+        make_topo(false, false, 15,  8, 24 * kGiB),  // apple9-m3-24g (8c 24G)
+        make_topo(false, false, 15, 10, 24 * kGiB),  // apple9-m3-24g (10c 24G)
         make_topo(true,  false, 17,  8, 16 * kGiB),  // apple10-m5-16g (8c 16G)
         make_topo(true,  false, 17,  8, 18 * kGiB),  // apple10-m5-16g (8c 18G)
     };
     const MetalHwTopo excluded_tiers[] = {
-        make_topo(false, false, 15, 10, 24 * kGiB),      // apple9-m3-24g
         make_topo(false, false, 15, 10, 16 * kGiB),      // apple9-stream-base (M3 16G)
+        make_topo(false, false, 15, 10, 18 * kGiB),      // apple9-stream-base (M3 18G boundary)
+        make_topo(false, false, 15, 14, 24 * kGiB),      // apple9-stream-base (M3 Pro 14c 24G)
         make_topo(false, false, 16, 10, 24 * kGiB),      // apple9-stream-base (M4 24G)
         make_topo(true,  false, 17,  8, 18 * kGiB + 1),  // apple10-stream-base (8c > 18 GiB)
         make_topo(true,  false, 17,  8, 24 * kGiB),      // apple10-stream-base (8c 24G)
