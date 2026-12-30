@@ -460,6 +460,37 @@ void test_closed_loop_pending_free_ttl_reanchor_and_unclamped_admission() {
             empty_scoped, uma_pf, /*active_reclaim_on=*/false, /*now_ms=*/60070, slot_256k, raw_base, vm);
         CHECK(disabled_scoped.freed_bytes == slot_256k);
     }
+
+    // (f) ensure_vram_for_kv() -> N x metal_cover(): ensure_vram_for_kv(1024 MiB) does NOT pre-deduct `more`
+    //     (it performs admission/reclaim only, zero allocation); 8 subsequent metal_cover(net_delta=66 MiB)
+    //     calls deduct exactly 8 * 66 = 528 MiB with zero false KvFull during XNU counter lag.
+    {
+        constexpr size_t ensure_more = size_t(1024) * MiB;
+        constexpr size_t slot_delta = size_t(66) * MiB;
+        constexpr size_t reclaimed_1slot = size_t(2170) * MiB;  // ~2.12 GiB
+        // Raw avail is 500 MiB below reserve; after 2170 MiB reclaim -> 1670 MiB above reserve (> 1024 MiB).
+        const uint64_t tight_raw = uint64_t(reserve) - 500 * MiB;
+        MetalUmaPendingFree pf{};
+
+        // 1. ensure_vram_for_kv(1024 MiB) frees 2170 MiB and records alloc_bytes = 0 (no pre-deduction!).
+        metal_uma_pending_record(pf, /*now_ms=*/70000, reclaimed_1slot, tight_raw, vm);
+        CHECK(pf.snap.freed_bytes == reclaimed_1slot);
+        const auto after_ensure = metal_uma_pending_resolve_avail(tight_raw, ram, 0, vm, pf, /*now_ms=*/70010);
+        CHECK(after_ensure.has_value() && *after_ensure >= uint64_t(reserve) + ensure_more);
+
+        // 2. 8 consecutive per-slot metal_cover() calls each migrate net_delta = 66 MiB (528 MiB total):
+        //    every slot stays admitted above reserve + 66 MiB (0 KvFull), leaving exact 2170 - 528 = 1642 MiB credit.
+        for (int slot = 0; slot < 8; ++slot) {
+            const uint64_t t = 70020 + uint64_t(slot) * 10;
+            const auto eff = metal_uma_pending_resolve_avail(tight_raw, ram, 0, vm, pf, t);
+            CHECK(eff.has_value());
+            const size_t room = *eff > reserve ? size_t(*eff - reserve) : 0;
+            CHECK(room >= slot_delta);  // 0 KvFull!
+            metal_uma_pending_consume(pf, t, slot_delta);
+        }
+        CHECK(pf.has_pending());
+        CHECK(pf.snap.freed_bytes == reclaimed_1slot - 8 * slot_delta);  // 2170 - 528 = 1642 MiB exact
+    }
 }
 
 void test_baseline_slow_creep_and_reset() {

@@ -996,9 +996,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         const auto finish = [&](bool ok) -> bool {
             if (persist_pending != nullptr) *persist_pending = metal_pending_free_;
             if (kv_freed_total > 0) {
-                metal_uma_account_kv_alloc(kv_freed_total, ok ? more : size_t(0), kv_pre_avail, kv_pre_vm);
-            } else if (ok && persist_pending == nullptr) {
-                metal_uma_account_kv_alloc(0, more, kv_pre_avail, kv_pre_vm);
+                metal_uma_account_kv_alloc(kv_freed_total, /*alloc_bytes=*/0, kv_pre_avail, kv_pre_vm);
             }
             return ok;
         };
