@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -408,6 +409,93 @@ class MacosBundleAndSigningTests(unittest.TestCase):
             self.assertEqual(called_skip, [])
             self.assertEqual(resign_skip["signed_now_count"], 0)
             self.assertEqual(resign_skip["already_signed_count"], 3)
+
+    def test_staging_strips_repo_dev_binary_artifacts_but_keeps_bundled_runtime_libs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-mac-devfilter-") as td:
+            base = Path(td)
+            eng_dir, py_dir = self._create_mock_inputs(base)
+
+            # Add legitimate native runtime libraries inside the bundled Python runtime: MUST be preserved.
+            py_lib = py_dir / "lib"
+            py_dyn = py_lib / "python3.12" / "lib-dynload"
+            py_dyn.mkdir(parents=True)
+            (py_lib / "libpython3.12.dylib").write_bytes(_make_thin_macho(signed=False, filetype=6))
+            (py_dyn / "_ssl.cpython-312-darwin.so").write_bytes(_make_thin_macho(signed=False, filetype=8))
+
+            # Build an isolated temporary repo checkout with compiled/cache dev leftovers under terminal/.
+            fake_repo = base / "repo"
+            fake_repo.mkdir()
+            for rel in ("engine", "tools", "LICENSE", "AGENTS.md"):
+                os.symlink(REPO_ROOT / rel, fake_repo / rel)
+            fake_term = fake_repo / "terminal"
+            fake_term.mkdir()
+            for name in ("polystrata.py", "requirements.txt", "tools", "data", "strata_cli"):
+                src = REPO_ROOT / "terminal" / name
+                if src.exists():
+                    os.symlink(src, fake_term / name)
+            for name in ("serve", "polystrata_cli", "strata_control"):
+                shutil.copytree(REPO_ROOT / "terminal" / name, fake_term / name)
+
+            # Plant developer-checkout artifacts that must NEVER ship inside terminal/.
+            (fake_term / "serve" / "_fast_stream.cpython-311-darwin.so").write_bytes(_make_thin_macho(signed=False, filetype=8))
+            (fake_term / "serve" / "foo.pyd").write_bytes(b"MZ-fake-pyd")
+            (fake_term / "serve" / "bar.dylib").write_bytes(_make_thin_macho(signed=False, filetype=6))
+            (fake_term / "serve" / "baz.dll").write_bytes(b"MZ-fake-dll")
+            (fake_term / "serve" / "libstale.so.1").write_bytes(b"\x7fELF-stale")
+            (fake_term / "serve" / "temp.o").write_bytes(b"obj")
+            (fake_term / "serve" / "libtemp.a").write_bytes(b"!<arch>\n")
+            (fake_term / "serve" / ".pytest_cache").mkdir()
+            (fake_term / "serve" / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
+            (fake_term / "polystrata_cli" / "dev.egg-info").mkdir()
+            (fake_term / "polystrata_cli" / "dev.egg-info" / "PKG-INFO").write_text("Name: dev\n", encoding="utf-8")
+            (fake_term / "strata_control" / "__pycache__").mkdir(exist_ok=True)
+            (fake_term / "strata_control" / "__pycache__" / "x.cpython-312.pyc").write_bytes(b"pyc")
+
+            out_dir = base / "out"
+            result = pkg.build_polystrata_macos_archive(
+                eng_dir, out_dir, fake_repo, version="0.2.20", python_dir=py_dir, skip_deps=True,
+            )
+            archive = Path(result["archive"])
+            ok, errs, _ = pkg.verify_polystrata_macos_archive(archive, REPO_ROOT, require_python=True)
+            self.assertTrue(ok, errs)
+
+            with tarfile.open(archive, "r:gz") as tf:
+                names = [m.name for m in tf.getmembers()]
+
+            # Bundled Python runtime native libs MUST survive intact.
+            self.assertTrue(any(n.endswith("/python/lib/libpython3.12.dylib") for n in names), names)
+            self.assertTrue(any(n.endswith("/python/lib/python3.12/lib-dynload/_ssl.cpython-312-darwin.so") for n in names), names)
+
+            # Repo dev leftovers under terminal/ MUST be stripped completely.
+            for leaked in (
+                "_fast_stream.cpython-311-darwin.so",
+                "foo.pyd",
+                "bar.dylib",
+                "baz.dll",
+                "libstale.so.1",
+                "temp.o",
+                "libtemp.a",
+                ".pytest_cache",
+                "dev.egg-info",
+                "__pycache__",
+            ):
+                self.assertFalse(any(leaked in n for n in names), f"leaked dev artifact {leaked!r} found in archive")
+
+            # Verifier must also catch manually injected compiled dev artifacts under terminal/.
+            tampered = base / "leaked-terminal-so.tar.gz"
+
+            def _inject_dev_so(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+                ti = tarfile.TarInfo(name="polystrata-0.2.20-macos-arm64/terminal/serve/_fast_stream.cpython-311-darwin.so")
+                payload = _make_thin_macho(signed=False, filetype=8)
+                ti.size = len(payload)
+                tf_out.addfile(ti, io.BytesIO(payload))
+
+            _rewrite_tar_gz(archive, tampered, _inject_dev_so)
+            ok_bad, errs_bad, _ = pkg.verify_polystrata_macos_archive(tampered, REPO_ROOT, require_python=True)
+            self.assertFalse(ok_bad)
+            self.assertTrue(any("compiled/dev artifacts under terminal/" in e for e in errs_bad), errs_bad)
 
 
 if __name__ == "__main__":

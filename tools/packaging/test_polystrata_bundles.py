@@ -1,0 +1,762 @@
+"""Unit and end-to-end tests for Linux/Windows PolyStrata bundles and unified manifest generation."""
+from __future__ import annotations
+
+import functools
+import gzip
+import hashlib
+import http.server
+import io
+import json
+import os
+import re
+import shutil
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import textwrap
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PACKAGING_DIR = REPO_ROOT / "tools" / "packaging"
+MAC_DIR = PACKAGING_DIR / "mac"
+INSTALL_SH = PACKAGING_DIR / "polystrata-install.sh"
+SIGN_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "sign-macos-polystrata.yml"
+
+for _p in (str(PACKAGING_DIR), str(MAC_DIR), str(REPO_ROOT / "terminal")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import generate_polystrata_manifest as gen_manifest  # noqa: E402
+import package_polystrata_bundle as pb  # noqa: E402
+from polystrata_cli import updater as cli_updater  # noqa: E402
+
+
+def _make_elf64(e_machine: int) -> bytes:
+    """Build a minimal 64-bit little-endian ELF header for unit tests."""
+    e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+    header_rest = struct.pack("<HHIQQQIHHHHHH", 2, e_machine, 1, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0)
+    return e_ident + header_rest
+
+
+def _make_pe64(machine: int = 0x8664) -> bytes:
+    """Build a minimal Windows PE header with DOS stub (`MZ`) and `PE\\0\\0` + Machine."""
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+    pe = b"PE\x00\x00" + struct.pack("<H", machine) + b"\x00" * 18
+    return bytes(dos) + pe
+
+
+def _make_thin_macho() -> bytes:
+    return b"\xcf\xfa\xed\xfe" + struct.pack("<IIIIIII", 0x0100000C, 0, 2, 0, 0, 0, 0)
+
+
+def _rewrite_tar_gz(src: Path, dst: Path, mutate) -> None:
+    with tarfile.open(src, "r:gz") as tf_in, \
+            dst.open("wb") as raw_out, \
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out, \
+            tarfile.open(fileobj=gz_out, mode="w", format=tarfile.PAX_FORMAT) as tf_out:
+        mutate(tf_in, tf_out)
+
+
+def _rewrite_zip(src: Path, dst: Path, mutate) -> None:
+    with zipfile.ZipFile(src, "r") as zf_in, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf_out:
+        mutate(zf_in, zf_out)
+
+
+def _make_fake_repo_with_dev_artifacts(base: Path) -> Path:
+    fake_repo = base / "repo"
+    fake_repo.mkdir()
+    for rel in ("engine", "tools", "LICENSE", "AGENTS.md"):
+        os.symlink(REPO_ROOT / rel, fake_repo / rel)
+    fake_term = fake_repo / "terminal"
+    fake_term.mkdir()
+    for name in ("polystrata.py", "requirements.txt", "tools", "data", "strata_cli"):
+        src = REPO_ROOT / "terminal" / name
+        if src.exists():
+            os.symlink(src, fake_term / name)
+    for name in ("serve", "polystrata_cli", "strata_control"):
+        shutil.copytree(REPO_ROOT / "terminal" / name, fake_term / name)
+
+    # Plant dev leftovers under terminal/ that MUST be stripped.
+    (fake_term / "serve" / "_fast_stream.cpython-311-darwin.so").write_bytes(_make_elf64(62))
+    (fake_term / "serve" / "foo.pyd").write_bytes(_make_pe64())
+    (fake_term / "serve" / "bar.dylib").write_bytes(_make_thin_macho())
+    (fake_term / "serve" / "baz.dll").write_bytes(_make_pe64())
+    (fake_term / "serve" / "libstale.so.1.2").write_bytes(_make_elf64(62))
+    (fake_term / "serve" / "tmp.o").write_bytes(b"obj")
+    (fake_term / "serve" / "libtmp.a").write_bytes(b"!<arch>\n")
+    (fake_term / "serve" / ".pytest_cache").mkdir()
+    (fake_term / "serve" / ".pytest_cache" / "CACHEDIR.TAG").write_text("tag\n", encoding="utf-8")
+    (fake_term / "polystrata_cli" / "demo.egg-info").mkdir()
+    (fake_term / "polystrata_cli" / "demo.egg-info" / "PKG-INFO").write_text("Name: demo\n", encoding="utf-8")
+    (fake_term / "strata_control" / "__pycache__").mkdir(exist_ok=True)
+    (fake_term / "strata_control" / "__pycache__" / "x.cpython-312.pyc").write_bytes(b"pyc")
+    return fake_repo
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class LinuxAndWindowsBundleTests(unittest.TestCase):
+    def _mock_linux_inputs(self, base: Path, *, machine: int = 62, tag: str = "x86_64") -> tuple[Path, Path]:
+        eng = base / f"linux-engine-{tag}"
+        eng.mkdir()
+        (eng / "strata-poly").write_bytes(_make_elf64(machine))
+        (eng / "strata-poly").chmod(0o755)
+        (eng / "strata-vision").write_bytes(_make_elf64(machine))
+        (eng / "strata-vision").chmod(0o755)
+        (eng / "libcudart.so.13").write_bytes(_make_elf64(machine))
+        (eng / "libcudart.so.13").chmod(0o755)
+        os.symlink("libcudart.so.13", eng / "libcudart.so")
+        (eng / "tuning").mkdir()
+        (eng / "tuning" / "gfx1201.txt").write_text("tuning-data\n", encoding="utf-8")
+        (eng / "BUILD.json").write_text('{"backend": "cuda"}\n', encoding="utf-8")
+
+        py_dir = base / f"linux-python-{tag}"
+        (py_dir / "bin").mkdir(parents=True)
+        (py_dir / "bin" / "python3.12").write_bytes(_make_elf64(machine))
+        (py_dir / "bin" / "python3.12").chmod(0o755)
+        os.symlink("python3.12", py_dir / "bin" / "python3")
+        (py_dir / "lib" / "python3.12" / "lib-dynload").mkdir(parents=True)
+        (py_dir / "lib" / "libpython3.12.so.1.0").write_bytes(_make_elf64(machine))
+        (py_dir / "lib" / "python3.12" / "lib-dynload" / "_ssl.cpython-312-x86_64-linux-gnu.so").write_bytes(
+            _make_elf64(machine)
+        )
+        return eng, py_dir
+
+    def _mock_windows_inputs(self, base: Path) -> tuple[Path, Path]:
+        eng = base / "win-engine"
+        eng.mkdir()
+        (eng / "strata-poly.exe").write_bytes(_make_pe64())
+        (eng / "strata-vision.exe").write_bytes(_make_pe64())
+        (eng / "cudart64_13.dll").write_bytes(_make_pe64())
+        (eng / "BUILD.json").write_text('{"backend": "cuda"}\n', encoding="utf-8")
+
+        py_dir = base / "win-python"
+        (py_dir / "DLLs").mkdir(parents=True)
+        (py_dir / "python.exe").write_bytes(_make_pe64())
+        (py_dir / "python312.dll").write_bytes(_make_pe64())
+        (py_dir / "DLLs" / "_ssl.pyd").write_bytes(_make_pe64())
+        return eng, py_dir
+
+    def test_linux_x86_64_and_aarch64_bundles_determinism_dev_filter_and_spaced_execution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-linux-bundles-") as td:
+            base = Path(td)
+            fake_repo = _make_fake_repo_with_dev_artifacts(base)
+
+            for plat, machine in (("linux-x86_64", 62), ("linux-aarch64", 183)):
+                eng, py_dir = self._mock_linux_inputs(base, machine=machine, tag=plat)
+                out1 = base / f"out1-{plat}"
+                out2 = base / f"out2-{plat}"
+
+                r1 = pb.build_polystrata_bundle(
+                    plat, eng, out1, fake_repo, version="0.2.20", python_dir=py_dir, skip_deps=True, commit="abc1234",
+                )
+                r2 = pb.build_polystrata_bundle(
+                    plat, eng, out2, fake_repo, version="0.2.20", python_dir=py_dir, skip_deps=True, commit="abc1234",
+                )
+                arc1, arc2 = Path(r1["archive"]), Path(r2["archive"])
+                self.assertEqual(arc1.name, f"polystrata-{plat}.tar.gz")
+                self.assertEqual(arc1.read_bytes(), arc2.read_bytes(), f"{plat} tarball is not deterministic")
+                self.assertEqual(r1["sha256"], r2["sha256"])
+
+                sha_text = Path(r1["sha256_file"]).read_text(encoding="utf-8").strip()
+                self.assertEqual(sha_text, f"{r1['sha256']}  {arc1.name}")
+                manifest_text = Path(r1["manifest_file"]).read_text(encoding="utf-8").strip()
+                self.assertEqual(manifest_text, f"{plat} 0.2.20 {arc1.name} {r1['sha256']} {r1['bytes']}")
+
+                ok, errs, info = pb.verify_polystrata_bundle(arc1, REPO_ROOT, require_python=True)
+                self.assertTrue(ok, errs)
+                self.assertEqual(info["platform"], plat)
+                self.assertIn("engine/strata-poly", info["build_json"]["engine_files"])
+                self.assertIn("engine/libcudart.so.13", info["build_json"]["engine_files"])
+                self.assertIn("engine/libcudart.so", info["build_json"]["engine_files"])
+                self.assertIn("engine/tuning/gfx1201.txt", info["build_json"]["engine_files"])
+
+                with tarfile.open(arc1, "r:gz") as tf:
+                    names = [m.name for m in tf.getmembers()]
+                # Runtime .so libs in python/ and engine/ MUST remain intact.
+                self.assertTrue(any(n.endswith("/python/lib/libpython3.12.so.1.0") for n in names))
+                self.assertTrue(any(n.endswith("/python/lib/python3.12/lib-dynload/_ssl.cpython-312-x86_64-linux-gnu.so") for n in names))
+                self.assertTrue(any(n.endswith("/engine/libcudart.so.13") for n in names))
+                # Repo dev artifacts under terminal/ MUST be stripped.
+                for bad in ("_fast_stream.cpython-311-darwin.so", "foo.pyd", "bar.dylib", "baz.dll", "libstale.so.1.2", ".pytest_cache", "demo.egg-info"):
+                    self.assertFalse(any(bad in n for n in names), f"{plat}: leaked {bad}")
+
+                # Unpack into a directory with SPACES and execute the POSIX launcher directly.
+                spaced_root = base / f"my spaced dir {plat}"
+                spaced_root.mkdir()
+                with tarfile.open(arc1, "r:gz") as tf:
+                    tf.extractall(spaced_root)
+                bundle_dir = spaced_root / f"polystrata-0.2.20-{plat}"
+                launcher = bundle_dir / "bin" / "polystrata"
+
+                for shell_name in ("sh", "dash", "bash"):
+                    shell_bin = shutil.which(shell_name)
+                    if shell_bin is None:
+                        continue
+                    syn = subprocess.run([shell_bin, "-n", str(launcher)], capture_output=True, text=True)
+                    self.assertEqual(syn.returncode, 0, f"{shell_name} -n failed: {syn.stderr}")
+
+                ver_res = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, check=True)
+                self.assertEqual(ver_res.stdout.strip(), "PolyStrata 0.2.20")
+
+                env = {**os.environ, "POLYSTRATA_PYTHON": sys.executable}
+                env.pop("PYTHONPATH", None)
+                help_res = subprocess.run([str(launcher), "--help"], cwd=str(spaced_root), capture_output=True, text=True, env=env)
+                self.assertEqual(help_res.returncode, 0, help_res.stdout + help_res.stderr)
+                self.assertNotIn("ModuleNotFoundError", help_res.stderr)
+                self.assertIn("--list-models", help_res.stdout)
+
+    def test_linux_skip_python_and_python_runtime_tar_archive(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-linux-pyarc-") as td:
+            base = Path(td)
+            eng, py_dir = self._mock_linux_inputs(base, machine=62, tag="pyarc")
+
+            # 1. --skip-python falls back to system Python 3.10+ on PATH when executed.
+            out_skip = base / "out-skip"
+            res_skip = pb.build_polystrata_bundle(
+                "linux-x86_64", eng, out_skip, REPO_ROOT, version="0.2.20", skip_python=True, flat=True,
+            )
+            arc_skip = Path(res_skip["archive"])
+            ok_no_py, errs_no_py, _ = pb.verify_polystrata_bundle(arc_skip, REPO_ROOT, require_python=False)
+            self.assertTrue(ok_no_py, errs_no_py)
+            ok_req_py, errs_req_py, _ = pb.verify_polystrata_bundle(arc_skip, REPO_ROOT, require_python=True)
+            self.assertFalse(ok_req_py)
+            self.assertTrue(any("python/bin/python3" in e for e in errs_req_py), errs_req_py)
+
+            unpack_skip = base / "dir with spaces fallback"
+            unpack_skip.mkdir()
+            with tarfile.open(arc_skip, "r:gz") as tf:
+                tf.extractall(unpack_skip)
+            env_fallback = {"PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")}
+            help_fallback = subprocess.run(
+                [str(unpack_skip / "bin" / "polystrata"), "--help"],
+                capture_output=True, text=True, env=env_fallback,
+            )
+            self.assertEqual(help_fallback.returncode, 0, help_fallback.stdout + help_fallback.stderr)
+            self.assertIn("--list-models", help_fallback.stdout)
+
+            # 2. --python-runtime passed as a .tar.gz archive works cleanly.
+            py_tar = base / "python-runtime.tar.gz"
+            pb.write_deterministic_tar_gz(py_dir, py_tar, "python")
+            out_arc = base / "out-arc"
+            res_arc = pb.build_polystrata_bundle(
+                "linux-x86_64", eng, out_arc, REPO_ROOT, version="0.2.20", python_dir=py_tar, skip_deps=True,
+            )
+            ok_arc, errs_arc, _ = pb.verify_polystrata_bundle(Path(res_arc["archive"]), REPO_ROOT, require_python=True)
+            self.assertTrue(ok_arc, errs_arc)
+
+    def test_windows_x86_64_bundle_determinism_cmd_contracts_dev_filter_and_zip_python(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-win-bundle-") as td:
+            base = Path(td)
+            fake_repo = _make_fake_repo_with_dev_artifacts(base)
+            eng, py_dir = self._mock_windows_inputs(base)
+
+            # Also pack py_dir into a flat embeddable-style .zip to test --python-runtime <zip>.
+            py_zip = base / "python-3.12-embed-amd64.zip"
+            pb.write_deterministic_zip(py_dir, py_zip, "")
+
+            out1 = base / "out1"
+            out2 = base / "out2"
+            r1 = pb.build_polystrata_bundle(
+                "windows-x86_64", eng, out1, fake_repo, version="0.2.20", python_dir=py_dir, skip_deps=True, commit="feedface",
+            )
+            r2 = pb.build_polystrata_bundle(
+                "windows-x86_64", eng, out2, fake_repo, version="0.2.20", python_dir=py_zip, skip_deps=True, commit="feedface",
+            )
+            arc1, arc2 = Path(r1["archive"]), Path(r2["archive"])
+            self.assertEqual(arc1.name, "polystrata-windows-x86_64.zip")
+            self.assertEqual(arc1.read_bytes(), arc2.read_bytes(), "Windows zip is not deterministic across dir vs zip python")
+
+            ok, errs, info = pb.verify_polystrata_bundle(arc1, REPO_ROOT, require_python=True)
+            self.assertTrue(ok, errs)
+            self.assertEqual(info["platform"], "windows-x86_64")
+
+            with zipfile.ZipFile(arc1, "r") as zf:
+                names = zf.namelist()
+                self.assertTrue(all("\\" not in n for n in names), "zip must use POSIX / separators only")
+                self.assertFalse(any(n.endswith("/bin/polystrata.ps1") or n == "bin/polystrata.ps1" for n in names))
+                self.assertTrue(any(n.endswith("/bin/polystrata.cmd") for n in names))
+                self.assertTrue(any(n.endswith("/bin/polystrata-direct.ps1") for n in names))
+                self.assertTrue(any(n.endswith("/engine/strata-poly.exe") for n in names))
+                self.assertTrue(any(n.endswith("/engine/cudart64_13.dll") for n in names))
+                self.assertTrue(any(n.endswith("/python/python.exe") for n in names))
+                self.assertTrue(any(n.endswith("/python/python312.dll") for n in names))
+                self.assertTrue(any(n.endswith("/python/DLLs/_ssl.pyd") for n in names))
+                self.assertTrue(any(n.endswith("/share/completions/polystrata.ps1") for n in names))
+
+                for bad in ("_fast_stream.cpython-311-darwin.so", "foo.pyd", "bar.dylib", "baz.dll", ".pytest_cache", "demo.egg-info"):
+                    self.assertFalse(any(bad in n for n in names), f"windows zip leaked repo dev artifact {bad}")
+
+                cmd_bytes = zf.read("polystrata-0.2.20-windows-x86_64/bin/polystrata.cmd")
+                self.assertFalse(cmd_bytes.startswith(b"\xef\xbb\xbf"), "polystrata.cmd must not have UTF-8 BOM")
+                self.assertIn(b"\r\n", cmd_bytes, "polystrata.cmd must use CRLF line endings")
+                cmd_text = cmd_bytes.decode("utf-8")
+                self.assertIn("chcp 65001 >nul", cmd_text)
+                self.assertIn('set "HERE=%~dp0"', cmd_text)
+                self.assertIn('"%ROOT%\\python\\python.exe" "%ROOT%\\terminal\\polystrata.py" %*', cmd_text)
+                self.assertIn('py -3 "%ROOT%\\terminal\\polystrata.py" %*', cmd_text)
+                self.assertIn('python "%ROOT%\\terminal\\polystrata.py" %*', cmd_text)
+                self.assertIn("exit /b %ERRORLEVEL%", cmd_text)
+                self.assertIsNone(re.search(r"if\s+[^\n]*\([^)]*%(?:ERRORLEVEL|PS_VER)%", cmd_text, re.IGNORECASE))
+
+                ps_comp = zf.read("polystrata-0.2.20-windows-x86_64/share/completions/polystrata.ps1").decode("utf-8")
+                self.assertIn("Register-ArgumentCompleter", ps_comp)
+                for cmd in ("chat", "benchmark", "claude", "codex", "opencode", "doctor", "update"):
+                    self.assertIn(cmd, ps_comp)
+
+    def test_binary_magic_validation_and_skip_override(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-magic-") as td:
+            base = Path(td)
+
+            # 1. Missing required engine binary fails fast.
+            empty_eng = base / "empty-eng"
+            empty_eng.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                pb.build_polystrata_bundle("linux-x86_64", empty_eng, base / "o1", REPO_ROOT, skip_python=True)
+            with self.assertRaises(FileNotFoundError):
+                pb.build_polystrata_bundle("windows-x86_64", empty_eng, base / "o2", REPO_ROOT, skip_python=True)
+
+            # 2. Wrong binary formats fail fast.
+            pe_in_linux = base / "pe-in-linux"
+            pe_in_linux.mkdir()
+            (pe_in_linux / "strata-poly").write_bytes(_make_pe64())
+            with self.assertRaises(ValueError) as ctx:
+                pb.build_polystrata_bundle("linux-x86_64", pe_in_linux, base / "o3", REPO_ROOT, skip_python=True)
+            self.assertIn("PE/MZ", str(ctx.exception))
+
+            x86_in_arm = base / "x86-in-arm"
+            x86_in_arm.mkdir()
+            (x86_in_arm / "strata-poly").write_bytes(_make_elf64(62))
+            with self.assertRaises(ValueError) as ctx2:
+                pb.build_polystrata_bundle("linux-aarch64", x86_in_arm, base / "o4", REPO_ROOT, skip_python=True)
+            self.assertIn("aarch64", str(ctx2.exception))
+
+            elf_in_win = base / "elf-in-win"
+            elf_in_win.mkdir()
+            (elf_in_win / "strata-poly.exe").write_bytes(_make_elf64(62))
+            with self.assertRaises(ValueError) as ctx3:
+                pb.build_polystrata_bundle("windows-x86_64", elf_in_win, base / "o5", REPO_ROOT, skip_python=True)
+            self.assertIn("Linux ELF", str(ctx3.exception))
+
+            x86_32_pe = base / "x86-32-pe"
+            x86_32_pe.mkdir()
+            (x86_32_pe / "strata-poly.exe").write_bytes(_make_pe64(machine=0x014C))
+            with self.assertRaises(ValueError) as ctx4:
+                pb.build_polystrata_bundle("windows-x86_64", x86_32_pe, base / "o6", REPO_ROOT, skip_python=True)
+            self.assertIn("AMD64", str(ctx4.exception))
+
+            # 3. Synthetic stub allowed when check_binary_format=False (--skip-binary-check).
+            stub_eng = base / "stub-eng"
+            stub_eng.mkdir()
+            (stub_eng / "strata-poly").write_bytes(b"#!/bin/sh\necho stub\n")
+            (stub_eng / "strata-poly").chmod(0o755)
+            res = pb.build_polystrata_bundle(
+                "linux-x86_64", stub_eng, base / "o7", REPO_ROOT, skip_python=True, check_binary_format=False,
+            )
+            self.assertTrue(Path(res["archive"]).is_file())
+
+    def test_verifiers_catch_tampered_linux_and_windows_archives(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-tamper-") as td:
+            base = Path(td)
+            eng_l, py_l = self._mock_linux_inputs(base, machine=62, tag="tamp")
+            lin = pb.build_polystrata_bundle(
+                "linux-x86_64", eng_l, base / "out-l", REPO_ROOT, version="0.2.20", python_dir=py_l, skip_deps=True,
+            )
+            lin_arc = Path(lin["archive"])
+
+            # Linux tampering: escaping symlink + leaked terminal/*.so
+            bad_lin = base / "bad-linux.tar.gz"
+            def _mut_lin(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+                sl = tarfile.TarInfo(name="polystrata-0.2.20-linux-x86_64/bin/badlink")
+                sl.type = tarfile.SYMTYPE
+                sl.linkname = "../engine/strata-poly"
+                tf_out.addfile(sl)
+                leak = tarfile.TarInfo(name="polystrata-0.2.20-linux-x86_64/terminal/serve/_fast_stream.cpython-312-x86_64-linux-gnu.so")
+                payload = _make_elf64(62)
+                leak.size = len(payload)
+                tf_out.addfile(leak, io.BytesIO(payload))
+            _rewrite_tar_gz(lin_arc, bad_lin, _mut_lin)
+            ok_l, errs_l, _ = pb.verify_polystrata_bundle(bad_lin, REPO_ROOT, platform="linux-x86_64", require_python=True)
+            self.assertFalse(ok_l)
+            self.assertTrue(any("symlink" in e for e in errs_l), errs_l)
+            self.assertTrue(any("compiled/dev artifacts under terminal/" in e for e in errs_l), errs_l)
+
+            # Windows tampering: forbidden bin/polystrata.ps1 + leaked terminal/serve/foo.pyd + traversal + backslash
+            eng_w, py_w = self._mock_windows_inputs(base)
+            win = pb.build_polystrata_bundle(
+                "windows-x86_64", eng_w, base / "out-w", REPO_ROOT, version="0.2.20", python_dir=py_w, skip_deps=True,
+            )
+            win_arc = Path(win["archive"])
+            bad_win = base / "bad-win.zip"
+            def _mut_win(zf_in, zf_out):
+                for zi in zf_in.infolist():
+                    zf_out.writestr(zi, zf_in.read(zi))
+                zf_out.writestr("polystrata-0.2.20-windows-x86_64/bin/polystrata.ps1", "Write-Host bad\n")
+                zf_out.writestr("polystrata-0.2.20-windows-x86_64/terminal/serve/foo.pyd", _make_pe64())
+                zf_out.writestr("polystrata-0.2.20-windows-x86_64/engine\\bad.dll", _make_pe64())
+                zf_out.writestr("../escape.txt", "evil")
+            _rewrite_zip(win_arc, bad_win, _mut_win)
+            ok_w, errs_w, _ = pb.verify_polystrata_bundle(bad_win, REPO_ROOT, platform="windows-x86_64", require_python=True)
+            self.assertFalse(ok_w)
+            self.assertTrue(any("bin/polystrata.ps1" in e for e in errs_w), errs_w)
+            self.assertTrue(any("compiled/dev artifacts under terminal/" in e for e in errs_w), errs_w)
+            self.assertTrue(any("non-POSIX backslash" in e for e in errs_w), errs_w)
+            self.assertTrue(any("path traversal" in e for e in errs_w), errs_w)
+
+    def test_bundle_and_manifest_cli_json_entrypoints(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-cli-json-") as td:
+            base = Path(td)
+            eng_l, _ = self._mock_linux_inputs(base, machine=62, tag="cli")
+            dist = base / "dist"
+
+            cp_build = subprocess.run(
+                [
+                    sys.executable, str(PACKAGING_DIR / "package_polystrata_bundle.py"),
+                    "--platform", "linux-x86_64",
+                    "--engine-dir", str(eng_l),
+                    "--out", str(dist),
+                    "--version", "0.2.20",
+                    "--skip-python",
+                    "--no-manifest",
+                    "--json",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            build_json = json.loads(cp_build.stdout)
+            self.assertEqual(build_json["platform"], "linux-x86_64")
+            self.assertIsNone(build_json["manifest_file"])
+            self.assertFalse((dist / "polystrata-manifest.txt").exists())
+
+            cp_verify = subprocess.run(
+                [
+                    sys.executable, str(PACKAGING_DIR / "package_polystrata_bundle.py"),
+                    "--verify", build_json["archive"],
+                    "--no-require-python",
+                    "--json",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            verify_json = json.loads(cp_verify.stdout)
+            self.assertTrue(verify_json["ok"], verify_json["errors"])
+
+            cp_man = subprocess.run(
+                [
+                    sys.executable, str(PACKAGING_DIR / "generate_polystrata_manifest.py"),
+                    "--dir", str(dist),
+                    "--base-url", "https://example.com/releases/v0.2.20/",
+                    "--json",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            man_json = json.loads(cp_man.stdout)
+            self.assertEqual(man_json["version"], "0.2.20")
+            self.assertEqual(man_json["platforms"], ["linux-x86_64"])
+            self.assertEqual(man_json["assets"][0]["url"], "https://example.com/releases/v0.2.20/polystrata-linux-x86_64.tar.gz")
+            # polystrata-manifest.txt column 3 MUST still be bare filename (never full URL).
+            m_line = (dist / "polystrata-manifest.txt").read_text(encoding="utf-8").strip()
+            self.assertEqual(m_line.split()[2], "polystrata-linux-x86_64.tar.gz")
+
+
+class UnifiedManifestAndInstallerRoundTripTests(unittest.TestCase):
+    def _build_all_four_bundles(self, base: Path, dist_dir: Path, version: str = "0.2.20") -> dict[str, dict]:
+        results: dict[str, dict] = {}
+        # macOS arm64 via package_polystrata_bundle delegation
+        mac_eng = base / "mac-eng"
+        mac_eng.mkdir()
+        for name in ("strata-poly", "strata-vision"):
+            (mac_eng / name).write_bytes(_make_thin_macho())
+            (mac_eng / name).chmod(0o755)
+        results["macos-arm64"] = pb.build_polystrata_bundle(
+            "macos-arm64", mac_eng, dist_dir, REPO_ROOT, version=version, skip_python=True, write_manifest=False,
+        )
+
+        # Linux x86_64 & aarch64
+        for plat, machine in (("linux-x86_64", 62), ("linux-aarch64", 183)):
+            eng = base / f"eng-{plat}"
+            eng.mkdir()
+            (eng / "strata-poly").write_bytes(_make_elf64(machine))
+            (eng / "strata-poly").chmod(0o755)
+            results[plat] = pb.build_polystrata_bundle(
+                plat, eng, dist_dir, REPO_ROOT, version=version, skip_python=True, write_manifest=False,
+            )
+
+        # Windows x86_64
+        win_eng = base / "win-eng"
+        win_eng.mkdir()
+        (win_eng / "strata-poly.exe").write_bytes(_make_pe64())
+        results["windows-x86_64"] = pb.build_polystrata_bundle(
+            "windows-x86_64", win_eng, dist_dir, REPO_ROOT, version=version, skip_python=True, write_manifest=False,
+        )
+        return results
+
+    def test_manifest_generation_idempotency_partial_and_error_guards(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-manifest-") as td:
+            base = Path(td)
+            dist = base / "dist"
+            built = self._build_all_four_bundles(base, dist, version="0.2.20")
+
+            # Copy installer scripts into dist to verify they are cleanly ignored.
+            shutil.copy2(INSTALL_SH, dist / "polystrata-install.sh")
+            shutil.copy2(PACKAGING_DIR / "polystrata-install.ps1", dist / "polystrata-install.ps1")
+
+            # Run 1 (auto-detects version 0.2.20 from archive VERSION files!)
+            res1 = gen_manifest.generate_manifests(
+                dist,
+                base_url="https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20",
+                require_all=True,
+            )
+            self.assertEqual(res1["version"], "0.2.20")
+            self.assertEqual(res1["platforms"], list(gen_manifest.PLATFORM_ORDER))
+
+            manifest_path = dist / "polystrata-manifest.txt"
+            sums_path = dist / "SHA256SUMS.txt"
+            m1 = manifest_path.read_bytes()
+            s1 = sums_path.read_bytes()
+
+            # Run 2 over the SAME dir (now containing polystrata-manifest.txt, SHA256SUMS.txt, *.sha256):
+            # MUST be 100% byte-identical and never include checksum/manifest files in SHA256SUMS.txt!
+            res2 = gen_manifest.generate_manifests(dist, require_all=True)
+            self.assertEqual(manifest_path.read_bytes(), m1)
+            self.assertEqual(sums_path.read_bytes(), s1)
+            self.assertEqual(res2["platforms"], list(gen_manifest.PLATFORM_ORDER))
+
+            sums_lines = s1.decode("utf-8").splitlines()
+            self.assertEqual(len(sums_lines), 4)
+            for ln in sums_lines:
+                self.assertNotIn(".sha256", ln)
+                self.assertNotIn("polystrata-manifest.txt", ln)
+                self.assertNotIn("SHA256SUMS.txt", ln)
+                self.assertNotIn("polystrata-install.", ln)
+
+            # Verify exact 5-column manifest lines and 2-column SHA256SUMS lines.
+            m_lines = m1.decode("utf-8").splitlines()
+            self.assertEqual(len(m_lines), 4)
+            for idx, plat in enumerate(gen_manifest.PLATFORM_ORDER):
+                parts = m_lines[idx].split()
+                self.assertEqual(len(parts), 5)
+                self.assertEqual(parts[0], plat)
+                self.assertEqual(parts[1], "0.2.20")
+                self.assertEqual(parts[2], gen_manifest.CANONICAL_ARCHIVE_NAME[plat])
+                self.assertEqual(parts[3], built[plat]["sha256"])
+                self.assertEqual(int(parts[4]), built[plat]["bytes"])
+
+            # Verify partial platform set works by default, fails with --require-all.
+            partial = base / "partial"
+            partial.mkdir()
+            shutil.copy2(dist / "polystrata-linux-x86_64.tar.gz", partial / "polystrata-linux-x86_64.tar.gz")
+            shutil.copy2(dist / "polystrata-windows-x86_64.zip", partial / "polystrata-windows-x86_64.zip")
+            res_p = gen_manifest.generate_manifests(partial)
+            self.assertEqual(res_p["platforms"], ["linux-x86_64", "windows-x86_64"])
+            with self.assertRaises(ValueError) as ctx_req:
+                gen_manifest.generate_manifests(partial, require_all=True)
+            self.assertIn("missing required platform", str(ctx_req.exception))
+
+            # Version mismatch rejected cleanly.
+            with self.assertRaises(ValueError) as ctx_ver:
+                gen_manifest.generate_manifests(partial, version="0.2.99")
+            self.assertIn("version mismatch", str(ctx_ver.exception))
+
+            # Unknown platform archive rejected via CLI with non-zero exit.
+            unknown_dir = base / "unknown"
+            unknown_dir.mkdir()
+            shutil.copy2(dist / "polystrata-linux-x86_64.tar.gz", unknown_dir / "polystrata-linux-x86_64.tar.gz")
+            (unknown_dir / "polystrata-freebsd-x86_64.tar.gz").write_bytes(b"fake")
+            cp_unk = subprocess.run(
+                [sys.executable, str(PACKAGING_DIR / "generate_polystrata_manifest.py"), "--dir", str(unknown_dir)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(cp_unk.returncode, 0)
+            self.assertIn("unknown or unsupported platform archive", cp_unk.stderr)
+
+            # Duplicate platform archive rejected via CLI with non-zero exit.
+            dup_dir = base / "dup"
+            dup_dir.mkdir()
+            shutil.copy2(dist / "polystrata-linux-x86_64.tar.gz", dup_dir / "polystrata-linux-x86_64.tar.gz")
+            shutil.copy2(dist / "polystrata-linux-x86_64.tar.gz", dup_dir / "polystrata-0.2.20-linux-x86_64.tar.gz")
+            cp_dup = subprocess.run(
+                [sys.executable, str(PACKAGING_DIR / "generate_polystrata_manifest.py"), "--dir", str(dup_dir)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(cp_dup.returncode, 0)
+            self.assertIn("duplicate archive for platform linux-x86_64", cp_dup.stderr)
+
+            # Empty directory rejected.
+            empty_dir = base / "empty"
+            empty_dir.mkdir()
+            with self.assertRaises(ValueError):
+                gen_manifest.generate_manifests(empty_dir)
+
+    def test_exact_roundtrip_with_install_sh_ps1_sign_workflow_homebrew_and_updater(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-roundtrip-") as td:
+            base = Path(td)
+            dist = base / "dist"
+            built = self._build_all_four_bundles(base, dist, version="0.2.20")
+            gen_manifest.generate_manifests(dist, require_all=True)
+
+            manifest_path = dist / "polystrata-manifest.txt"
+            sums_path = dist / "SHA256SUMS.txt"
+            manifest_text = manifest_path.read_text(encoding="utf-8")
+            sums_text = sums_path.read_text(encoding="utf-8")
+
+            # 1. Round-trip with terminal/polystrata_cli/updater.py parsers.
+            rows = cli_updater._parse_manifest_rows(manifest_text)
+            self.assertEqual(len(rows), 4)
+            by_plat = {plat: (ver, fname, digest) for plat, ver, fname, digest in rows}
+            for plat in gen_manifest.PLATFORM_ORDER:
+                self.assertEqual(by_plat[plat], ("0.2.20", gen_manifest.CANONICAL_ARCHIVE_NAME[plat], built[plat]["sha256"]))
+            checksum_map = cli_updater._parse_checksums(sums_text)
+            for plat in gen_manifest.PLATFORM_ORDER:
+                self.assertEqual(checksum_map[gen_manifest.CANONICAL_ARCHIVE_NAME[plat]], built[plat]["sha256"])
+
+            # 2. Round-trip with EXACT polystrata-install.ps1 manifest & SHA256SUMS.txt matching logic.
+            ps_manifest_lines = [
+                ln.strip() for ln in manifest_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#") and re.match(r"^windows-x86_64\s+", ln.strip())
+            ]
+            self.assertEqual(len(ps_manifest_lines), 1)
+            ps_parts = ps_manifest_lines[0].split()
+            self.assertEqual(ps_parts[0], "windows-x86_64")
+            self.assertEqual(ps_parts[1], "0.2.20")
+            self.assertEqual(ps_parts[2], "polystrata-windows-x86_64.zip")
+            self.assertEqual(ps_parts[3], built["windows-x86_64"]["sha256"])
+            self.assertEqual(int(ps_parts[4]), built["windows-x86_64"]["bytes"])
+
+            ps_sum_hit = None
+            for raw in sums_text.splitlines():
+                t = raw.strip()
+                if not t or t.startswith("#"):
+                    continue
+                sp = t.split()
+                f = sp[1].lstrip("*")
+                if f.startswith("./"):
+                    f = f[2:]
+                if f == "polystrata-windows-x86_64.zip":
+                    ps_sum_hit = (sp[0].lower(), f)
+                    break
+            self.assertEqual(ps_sum_hit, (built["windows-x86_64"]["sha256"], "polystrata-windows-x86_64.zip"))
+
+            # 3. Round-trip with EXACT embedded Python updater scripts from .github/workflows/sign-macos-polystrata.yml!
+            wf_text = SIGN_WORKFLOW.read_text(encoding="utf-8")
+            py_snippets = re.findall(r"python3 - .*?<<'PY'\n(.*?)\n[ \t]*PY", wf_text, re.DOTALL)
+            manifest_snippet = next(textwrap.dedent(s) for s in py_snippets if "macos-arm64" in s and "new_bytes" in s)
+            sums_snippet = next(textwrap.dedent(s) for s in py_snippets if "removeprefix" in s)
+
+            m_copy = base / "sign-manifest.txt"
+            s_copy = base / "sign-SHA256SUMS.txt"
+            m_copy.write_text(manifest_text, encoding="utf-8")
+            s_copy.write_text(sums_text, encoding="utf-8")
+
+            new_mac_sha = "f" * 64
+            new_mac_bytes = "12345678"
+            subprocess.run(
+                [sys.executable, "-c", manifest_snippet, str(m_copy), "polystrata-macos-arm64.tar.gz", new_mac_sha, new_mac_bytes],
+                check=True,
+            )
+            subprocess.run(
+                [sys.executable, "-c", sums_snippet, str(s_copy), "polystrata-macos-arm64.tar.gz", new_mac_sha],
+                check=True,
+            )
+
+            updated_m = m_copy.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(updated_m[0], f"macos-arm64 0.2.20 polystrata-macos-arm64.tar.gz {new_mac_sha} {new_mac_bytes}")
+            self.assertEqual(updated_m[1:], manifest_text.splitlines()[1:], "non-macOS manifest rows must remain untouched")
+
+            updated_s = s_copy.read_text(encoding="utf-8").splitlines()
+            self.assertIn(f"{new_mac_sha}  polystrata-macos-arm64.tar.gz", updated_s)
+            for plat in ("linux-x86_64", "linux-aarch64", "windows-x86_64"):
+                self.assertIn(f"{built[plat]['sha256']}  {gen_manifest.CANONICAL_ARCHIVE_NAME[plat]}", updated_s)
+
+            # 4. Round-trip with EXACT awk pipelines from .github/workflows/homebrew-tap.yml.
+            awk_bin = shutil.which("awk")
+            if awk_bin:
+                hb_sums = subprocess.run(
+                    [awk_bin, '{ sub(/\\r$/, ""); f=$2; sub(/^\\*/, "", f); sub(/^\\.\\//, "", f); if (f == "polystrata-macos-arm64.tar.gz") { print tolower($1); exit } }', str(sums_path)],
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                self.assertEqual(hb_sums, built["macos-arm64"]["sha256"])
+
+                hb_manifest = subprocess.run(
+                    [awk_bin, '{ sub(/\\r$/, ""); if ($0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/) next; if ($1 == "macos-arm64") { print tolower($4); exit } }', str(manifest_path)],
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                self.assertEqual(hb_manifest, built["macos-arm64"]["sha256"])
+
+            # 5. Live E2E execution of tools/packaging/polystrata-install.sh over loopback HTTP
+            #    (both primary polystrata-manifest.txt AND SHA256SUMS.txt fallback, installing into paths with spaces!).
+            handler = functools.partial(_QuietHandler, directory=str(dist))
+            server = _ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                home_dir = base / "home with spaces"
+                install_dir = home_dir / "install root"
+                bin_dir = home_dir / "bin dir"
+                home_dir.mkdir(parents=True)
+
+                env = {
+                    "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": str(home_dir),
+                    "SHELL": "/bin/bash",
+                    "POLYSTRATA_RELEASE_URL": base_url,
+                    "POLYSTRATA_INSTALL_DIR": str(install_dir),
+                    "POLYSTRATA_BIN_DIR": str(bin_dir),
+                    "POLYSTRATA_PLATFORM": "linux-x86_64",
+                }
+                r_manifest = subprocess.run(["sh", str(INSTALL_SH)], capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(r_manifest.returncode, 0, r_manifest.stdout + r_manifest.stderr)
+                self.assertEqual(os.readlink(install_dir / "current"), "versions/0.2.20")
+                installed_bin = bin_dir / "polystrata"
+                v_out = subprocess.run([str(installed_bin), "--version"], capture_output=True, text=True, check=True)
+                self.assertEqual(v_out.stdout.strip(), "PolyStrata 0.2.20")
+                h_out = subprocess.run(
+                    [str(installed_bin), "--help"],
+                    capture_output=True, text=True,
+                    env={**env, "POLYSTRATA_PYTHON": sys.executable},
+                )
+                self.assertEqual(h_out.returncode, 0, h_out.stdout + h_out.stderr)
+                self.assertIn("--list-models", h_out.stdout)
+
+                # Now delete polystrata-manifest.txt to verify SHA256SUMS.txt fallback end-to-end!
+                manifest_path.unlink()
+                install_dir2 = home_dir / "install fallback"
+                bin_dir2 = home_dir / "bin fallback"
+                env2 = {
+                    **env,
+                    "POLYSTRATA_INSTALL_DIR": str(install_dir2),
+                    "POLYSTRATA_BIN_DIR": str(bin_dir2),
+                    "POLYSTRATA_PLATFORM": "linux-aarch64",
+                }
+                r_fallback = subprocess.run(["sh", str(INSTALL_SH)], capture_output=True, text=True, env=env2, timeout=60)
+                self.assertEqual(r_fallback.returncode, 0, r_fallback.stdout + r_fallback.stderr)
+                self.assertEqual(os.readlink(install_dir2 / "current"), "versions/0.2.20")
+                v_out2 = subprocess.run([str(bin_dir2 / "polystrata"), "--version"], capture_output=True, text=True, check=True)
+                self.assertEqual(v_out2.stdout.strip(), "PolyStrata 0.2.20")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

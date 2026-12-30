@@ -34,6 +34,7 @@ for _p in (str(MAC_DIR), str(PACKAGING_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import package_polystrata_bundle as pb  # noqa: E402
 import package_terminal as pt  # noqa: E402
 import verify_poly_archive as vpa  # noqa: E402
 
@@ -204,28 +205,12 @@ def detect_commit(repo_root: Path, explicit: str | None = None) -> str:
     return "unknown"
 
 
-def _is_ignored_name(name: str) -> bool:
-    return (
-        name in ("__pycache__", ".DS_Store", "__MACOSX")
-        or name.startswith("._")
-        or name.endswith((".pyc", ".pyo"))
-    )
-
-
-def _copy_ignore(_directory: str, names: list[str]) -> set[str]:
-    return {n for n in names if _is_ignored_name(n)}
-
-
-def _is_serve_test_name(name: str) -> bool:
-    return (
-        name == "tests"
-        or name.startswith("test_")
-        or name.endswith(("_test.py", "_test.js", "_test.mjs", ".test.js", ".test.mjs"))
-    )
-
-
-def _serve_ignore(_directory: str, names: list[str]) -> set[str]:
-    return {n for n in names if _is_ignored_name(n) or _is_serve_test_name(n)}
+_is_ignored_name = pb.is_ignored_name
+_is_repo_dev_artifact = pb.is_repo_dev_artifact
+_copy_ignore = pb.copy_ignore
+_terminal_ignore = pb.terminal_ignore
+_is_serve_test_name = pb.is_serve_test_name
+_serve_ignore = pb.serve_ignore
 
 
 def _extract_tar_safely(archive_path: Path, dest_dir: Path) -> None:
@@ -404,6 +389,7 @@ def build_polystrata_macos_archive(
     skip_deps: bool = False,
     wheelhouse: Path | None = None,
     flat: bool = False,
+    write_manifest: bool = True,
     commit: str | None = None,
 ) -> dict:
     repo_root = repo_root.resolve()
@@ -477,31 +463,8 @@ def build_polystrata_macos_archive(
         qh_dst.write_bytes(quant_bytes)
         qh_dst.chmod(0o644)
 
-        # 4. terminal code (with transitive local tools imports such as highlight.py, terminal/data, and no serve tests)
-        term_out = stage / "terminal"
-        term_out.mkdir(parents=True)
-        shutil.copy2(term_src / "polystrata.py", term_out / "polystrata.py")
-        shutil.copy2(term_src / "requirements.txt", term_out / "requirements.txt")
-        if (term_src / "polystrata_cli").is_dir():
-            shutil.copytree(term_src / "polystrata_cli", term_out / "polystrata_cli", ignore=_copy_ignore)
-        for sub in TERMINAL_CORE_DIRS:
-            src_sub = term_src / sub
-            if not src_sub.is_dir():
-                raise FileNotFoundError(f"missing terminal directory: {src_sub}")
-            ign = _serve_ignore if sub == "serve" else _copy_ignore
-            shutil.copytree(src_sub, term_out / sub, ignore=ign)
-        if (term_src / "data").is_dir():
-            shutil.copytree(term_src / "data", term_out / "data", ignore=_copy_ignore)
-
-        seed_tools = tuple(name for name in TERMINAL_SEED_TOOLS if (term_src / "tools" / f"{name}.py").is_file())
-        resolved_tools = pt.local_imports(term_src, seed_tools)
-        tools_out = term_out / "tools"
-        tools_out.mkdir(parents=True)
-        for mod_name in resolved_tools:
-            src_tool = term_src / "tools" / f"{mod_name}.py"
-            dst_tool = tools_out / f"{mod_name}.py"
-            dst_tool.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_tool, dst_tool)
+        # 4. terminal code (filtered of compiled/dev artifacts such as *.so/*.pyd/*.dylib/*.dll and serve tests)
+        resolved_tools = pb.stage_terminal_tree(repo_root, stage)
 
         # 5. shell completions
         comp_out = stage / "share" / "completions"
@@ -542,8 +505,10 @@ def build_polystrata_macos_archive(
     sha_path = out_dir / f"{ARCHIVE_NAME}.sha256"
     sha_path.write_text(f"{digest}  {ARCHIVE_NAME}\n", encoding="utf-8", newline="\n")
     manifest_line = f"{PLATFORM} {ver} {ARCHIVE_NAME} {digest} {size_bytes}\n"
-    manifest_path = out_dir / "polystrata-manifest.txt"
-    manifest_path.write_text(manifest_line, encoding="utf-8", newline="\n")
+    manifest_path: Path | None = None
+    if write_manifest:
+        manifest_path = out_dir / "polystrata-manifest.txt"
+        manifest_path.write_text(manifest_line, encoding="utf-8", newline="\n")
 
     ok, errors, verify_info = verify_polystrata_macos_archive(
         archive_path, repo_root, require_python=python_bundled,
@@ -554,7 +519,7 @@ def build_polystrata_macos_archive(
     return {
         "archive": str(archive_path),
         "sha256_file": str(sha_path),
-        "manifest_file": str(manifest_path),
+        "manifest_file": str(manifest_path) if manifest_path is not None else None,
         "manifest_line": manifest_line.strip(),
         "version": ver,
         "platform": PLATFORM,
@@ -640,7 +605,12 @@ def verify_polystrata_macos_archive(
             base = parts[-1]
             if base.startswith("._") or "__MACOSX" in parts:
                 appledouble.append(norm)
-            elif base == ".DS_Store" or "__pycache__" in parts or base.endswith((".pyc", ".pyo")):
+            elif (
+                base in (".DS_Store", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+                or "__pycache__" in parts
+                or any(p in (".pytest_cache", ".mypy_cache", ".ruff_cache") for p in parts)
+                or base.lower().endswith((".pyc", ".pyo"))
+            ):
                 junk_files.append(norm)
             if member.islnk():
                 hardlinks.append(norm)
@@ -706,6 +676,10 @@ def verify_polystrata_macos_archive(
         ]
         if serve_tests:
             errors.append(f"unexpected test files under terminal/serve/: {serve_tests[:5]}")
+
+        dev_leaks = pb._find_terminal_dev_artifacts(sorted(files_in_tar))
+        if dev_leaks:
+            errors.append(f"disallowed compiled/dev artifacts under terminal/: {dev_leaks[:5]}")
 
         bundled_metals = sorted(
             k.split("/", 2)[2]
@@ -779,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-deps", action="store_true", help="Skip locked wheel installation into bundled Python (layout/cross-platform tests only)")
     ap.add_argument("--no-require-python", action="store_true", help="With --verify: do not require python/bin/python3")
     ap.add_argument("--flat", action="store_true", help="Do not wrap archive entries in a top-level polystrata-<ver>-macos-arm64/ directory")
+    ap.add_argument("--no-manifest", action="store_true", help="Do not write a single-platform polystrata-manifest.txt next to the archive")
     ap.add_argument("--commit", default=None, help="Build commit SHA recorded in BUILD.json")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
@@ -814,6 +789,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_deps=args.skip_deps,
         wheelhouse=args.wheelhouse,
         flat=args.flat,
+        write_manifest=not args.no_manifest,
         commit=args.commit,
     )
     if args.json:

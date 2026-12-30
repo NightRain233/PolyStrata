@@ -1,0 +1,1683 @@
+#!/usr/bin/env python3
+"""Build and strictly verify self-contained PolyStrata release bundles.
+
+Supports Linux (`linux-x86_64`, `linux-aarch64`), Windows (`windows-x86_64`), and delegates
+macOS (`macos-arm64`) to `tools/packaging/mac/package_polystrata_macos.py` so all four
+platforms share one consistent layout, dev-artifact filter, and deterministic archive format.
+
+Build mode (default):
+    python3 tools/packaging/package_polystrata_bundle.py \\
+        --platform linux-x86_64 --engine-dir /path/to/engine-bins --out /path/to/dist \\
+        [--version 0.2.20] [--python-runtime /path/to/python | --skip-python] \\
+        [--skip-deps] [--engine-tree] [--flat] [--no-manifest] [--json]
+
+Verify mode:
+    python3 tools/packaging/package_polystrata_bundle.py \\
+        --verify /path/to/polystrata-linux-x86_64.tar.gz [--platform linux-x86_64] \\
+        [--no-require-python] [--skip-binary-check] [--json]
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+PACKAGING_DIR = Path(__file__).resolve().parent
+MAC_DIR = PACKAGING_DIR / "mac"
+REPO_ROOT_DEFAULT = PACKAGING_DIR.parents[1]
+for _p in (str(PACKAGING_DIR), str(MAC_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import package_terminal as pt  # noqa: E402
+
+PLATFORM_ORDER: tuple[str, ...] = (
+    "macos-arm64",
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+)
+
+PLATFORM_SPECS: dict[str, dict[str, Any]] = {
+    "macos-arm64": {
+        "archive_name": "polystrata-macos-arm64.tar.gz",
+        "archive_ext": ".tar.gz",
+        "archive_format": "tar.gz",
+        "python_target": "darwin-arm64",
+        "engine_bin": "strata-poly",
+        "optional_bins": ("strata-vision",),
+    },
+    "linux-x86_64": {
+        "archive_name": "polystrata-linux-x86_64.tar.gz",
+        "archive_ext": ".tar.gz",
+        "archive_format": "tar.gz",
+        "python_target": "linux-x86_64",
+        "engine_bin": "strata-poly",
+        "optional_bins": ("strata-vision", "strata-vision-hip"),
+        "elf_machine": 62,  # EM_X86_64
+    },
+    "linux-aarch64": {
+        "archive_name": "polystrata-linux-aarch64.tar.gz",
+        "archive_ext": ".tar.gz",
+        "archive_format": "tar.gz",
+        "python_target": "linux-aarch64",
+        "engine_bin": "strata-poly",
+        "optional_bins": ("strata-vision", "strata-vision-hip"),
+        "elf_machine": 183,  # EM_AARCH64
+    },
+    "windows-x86_64": {
+        "archive_name": "polystrata-windows-x86_64.zip",
+        "archive_ext": ".zip",
+        "archive_format": "zip",
+        "python_target": "windows-x86_64",
+        "engine_bin": "strata-poly.exe",
+        "optional_bins": ("strata-vision.exe", "strata-vision-hip.exe"),
+        "pe_machine": 0x8664,  # IMAGE_FILE_MACHINE_AMD64
+    },
+}
+
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+COMPLETIONS_REL = Path("tools/packaging/completions")
+POSIX_COMPLETION_FILES = ("polystrata.bash", "_polystrata", "polystrata.fish")
+WINDOWS_COMPLETION_FILES = ("polystrata.ps1",)
+
+TERMINAL_CORE_DIRS = ("serve", "strata_control", "strata_cli")
+TERMINAL_SEED_TOOLS = (
+    "chat",
+    "strata_tokenizer",
+    "gguf_reader",
+    "dflash2_pack",
+    "strata_mcp",
+    "iq_pack",
+    "strata_pack",
+    "pack_index",
+    "mtp_fetch",
+    "mtp_pack",
+    "mtp_rt",
+    "draft_vocab",
+    "calibrate",
+)
+
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_VERSIONED_SO_RE = re.compile(r"\.so\.[0-9]+(?:\.[0-9]+)*$")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+DEV_CACHE_DIRS = frozenset({
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".DS_Store",
+    "__MACOSX",
+})
+
+DEV_ARTIFACT_SUFFIXES = (
+    ".so",
+    ".pyd",
+    ".dylib",
+    ".dll",
+    ".o",
+    ".a",
+    ".pyc",
+    ".pyo",
+    ".egg-info",
+)
+
+LINUX_LAUNCHER_SCRIPT = """#!/bin/sh
+# Self-contained PolyStrata launcher for Linux.
+set -eu
+
+self=$0
+while [ -L "$self" ]; do
+  dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
+  target=$(readlink "$self")
+  case "$target" in
+    /*) self=$target ;;
+    *) self=$dir/$target ;;
+  esac
+done
+HERE=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
+ROOT=$(CDPATH= cd -- "$HERE/.." && pwd -P)
+
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+  if [ -f "$ROOT/VERSION" ]; then
+    ver=$(tr -d '\\r\\n' < "$ROOT/VERSION")
+  else
+    ver="unknown"
+  fi
+  printf 'PolyStrata %s\\n' "$ver"
+  exit 0
+fi
+
+is_runnable() {
+  [ -f "$1" ] || return 1
+  [ -x "$1" ] && return 0
+  "$1" -c 'pass' 2>/dev/null
+}
+
+pick_python() {
+  if [ -n "${POLYSTRATA_PYTHON:-}" ]; then
+    if is_runnable "$POLYSTRATA_PYTHON"; then
+      printf '%s\\n' "$POLYSTRATA_PYTHON"
+      return 0
+    fi
+    printf 'polystrata: POLYSTRATA_PYTHON=%s is not executable\\n' "$POLYSTRATA_PYTHON" >&2
+    return 1
+  fi
+
+  for candidate in "$ROOT/python/bin/python3" "$ROOT/python/bin/python"; do
+    if is_runnable "$candidate"; then
+      printf '%s\\n' "$candidate"
+      return 0
+    fi
+  done
+
+  for candidate in \\
+      "$(command -v python3 2>/dev/null || true)" \\
+      "$(command -v python 2>/dev/null || true)" \\
+      /usr/local/bin/python3 \\
+      /usr/bin/python3; do
+    [ -n "$candidate" ] || continue
+    is_runnable "$candidate" || continue
+    if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= (3, 10) else 1)' 2>/dev/null; then
+      printf '%s\\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! PY=$(pick_python); then
+  printf 'polystrata: no usable Python 3.10+ found (bundled runtime missing and no system Python 3.10+ on PATH)\\n' >&2
+  exit 5
+fi
+
+case "$PY" in
+  "$ROOT"/python/*)
+    PYTHONNOUSERSITE=1
+    export PYTHONNOUSERSITE
+    unset PYTHONHOME PYTHONPATH
+    ;;
+esac
+
+POLYSTRATA_BUNDLE_ROOT="$ROOT"
+POLYSTRATA_ENGINE_DIR="$ROOT/engine"
+export POLYSTRATA_BUNDLE_ROOT POLYSTRATA_ENGINE_DIR
+
+exec "$PY" "$ROOT/terminal/polystrata.py" "$@"
+"""
+
+WINDOWS_CMD_LAUNCHER = "\r\n".join([
+    "@echo off",
+    "rem Self-contained PolyStrata launcher for Windows x86_64.",
+    "setlocal",
+    "chcp 65001 >nul",
+    'set "PYTHONUTF8=1"',
+    'set "HERE=%~dp0"',
+    'for %%I in ("%HERE%..") do set "ROOT=%%~fI"',
+    'set "POLYSTRATA_BUNDLE_ROOT=%ROOT%"',
+    'set "POLYSTRATA_ENGINE_DIR=%ROOT%\\engine"',
+    'if "%~1"=="--version" goto :show_ver',
+    'if "%~1"=="-V" goto :show_ver',
+    'if not exist "%ROOT%\\terminal\\polystrata.py" goto :incomplete',
+    "if defined POLYSTRATA_PYTHON goto :run_env",
+    'if exist "%ROOT%\\python\\python.exe" goto :run_bundled',
+    'py -3 -c "import sys; raise SystemExit(0 if sys.version_info[:2] >= (3, 10) else 1)" >nul 2>nul',
+    "if not errorlevel 1 goto :run_py",
+    'python -c "import sys; raise SystemExit(0 if sys.version_info[:2] >= (3, 10) else 1)" >nul 2>nul',
+    "if not errorlevel 1 goto :run_python",
+    "echo polystrata: no usable Python 3.10+ found (bundled runtime missing and no system Python 3.10+ on PATH). 1>&2",
+    "exit /b 5",
+    "",
+    ":run_env",
+    'if not exist "%POLYSTRATA_PYTHON%" goto :bad_env',
+    '"%POLYSTRATA_PYTHON%" "%ROOT%\\terminal\\polystrata.py" %*',
+    "exit /b %ERRORLEVEL%",
+    "",
+    ":run_bundled",
+    'set "PYTHONNOUSERSITE=1"',
+    'set "PYTHONHOME="',
+    'set "PYTHONPATH="',
+    '"%ROOT%\\python\\python.exe" "%ROOT%\\terminal\\polystrata.py" %*',
+    "exit /b %ERRORLEVEL%",
+    "",
+    ":run_py",
+    'py -3 "%ROOT%\\terminal\\polystrata.py" %*',
+    "exit /b %ERRORLEVEL%",
+    "",
+    ":run_python",
+    'python "%ROOT%\\terminal\\polystrata.py" %*',
+    "exit /b %ERRORLEVEL%",
+    "",
+    ":show_ver",
+    'if not exist "%ROOT%\\VERSION" goto :show_ver_unknown',
+    'set "PS_VER="',
+    'set /p PS_VER=<"%ROOT%\\VERSION"',
+    "if not defined PS_VER goto :show_ver_unknown",
+    "echo PolyStrata %PS_VER%",
+    "exit /b 0",
+    "",
+    ":show_ver_unknown",
+    "echo PolyStrata unknown",
+    "exit /b 0",
+    "",
+    ":bad_env",
+    "echo polystrata: POLYSTRATA_PYTHON=%POLYSTRATA_PYTHON% does not exist 1>&2",
+    "exit /b 5",
+    "",
+    ":incomplete",
+    'echo polystrata: cannot find terminal\\polystrata.py under "%ROOT%"; installation looks incomplete 1>&2',
+    "exit /b 5",
+]) + "\r\n"
+
+WINDOWS_DIRECT_PS1_LAUNCHER = "\r\n".join([
+    "# Self-contained PolyStrata direct PowerShell launcher for Windows x86_64.",
+    "# Intentionally named polystrata-direct.ps1 (NEVER polystrata.ps1) so PowerShell resolves",
+    "# polystrata.cmd on PATH and is not blocked by Windows' default Restricted execution policy.",
+    "# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File bin\\polystrata-direct.ps1 ...",
+    "$ErrorActionPreference = 'Stop'",
+    "$here = Split-Path -Parent $MyInvocation.MyCommand.Path",
+    "$root = Split-Path -Parent $here",
+    "$app = Join-Path $root 'terminal\\polystrata.py'",
+    "$env:POLYSTRATA_BUNDLE_ROOT = $root",
+    "$env:POLYSTRATA_ENGINE_DIR = Join-Path $root 'engine'",
+    "",
+    "if ($args.Count -ge 1 -and ($args[0] -eq '--version' -or $args[0] -eq '-V')) {",
+    "    $verFile = Join-Path $root 'VERSION'",
+    "    $ver = 'unknown'",
+    "    if (Test-Path -LiteralPath $verFile) {",
+    "        $raw = (Get-Content -LiteralPath $verFile -TotalCount 1 -ErrorAction SilentlyContinue)",
+    "        if ($raw) { $ver = ([string]$raw).Trim() }",
+    "    }",
+    '    Write-Output "PolyStrata $ver"',
+    "    exit 0",
+    "}",
+    "",
+    "if (-not (Test-Path -LiteralPath $app)) {",
+    '    [Console]::Error.WriteLine("polystrata: cannot find terminal\\polystrata.py under $root")',
+    "    exit 5",
+    "}",
+    "",
+    "function Test-Python([string[]]$cmd) {",
+    "    try {",
+    "        $rest = @($cmd | Select-Object -Skip 1) + @('-c', 'import sys; raise SystemExit(0 if sys.version_info[:2] >= (3, 10) else 1)')",
+    "        & $cmd[0] @rest *> $null",
+    "        return ($LASTEXITCODE -eq 0)",
+    "    } catch { return $false }",
+    "}",
+    "",
+    "$py = $null",
+    "$bundled = Join-Path $root 'python\\python.exe'",
+    "if ($env:POLYSTRATA_PYTHON) {",
+    "    if (-not (Test-Path -LiteralPath $env:POLYSTRATA_PYTHON)) {",
+    '        [Console]::Error.WriteLine("polystrata: POLYSTRATA_PYTHON=$($env:POLYSTRATA_PYTHON) does not exist")',
+    "        exit 5",
+    "    }",
+    "    $py = @($env:POLYSTRATA_PYTHON)",
+    "} elseif (Test-Path -LiteralPath $bundled) {",
+    "    $env:PYTHONNOUSERSITE = '1'",
+    "    Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue",
+    "    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue",
+    "    $py = @($bundled)",
+    "} elseif (Test-Python @('py', '-3')) {",
+    "    $py = @('py', '-3')",
+    "} elseif (Test-Python @('python')) {",
+    "    $py = @('python')",
+    "}",
+    "if (-not $py) {",
+    "    [Console]::Error.WriteLine('polystrata: no usable Python 3.10+ found (bundled runtime missing and no system Python 3.10+ on PATH).')",
+    "    exit 5",
+    "}",
+    "$env:PYTHONUTF8 = '1'",
+    "$rest = @($py | Select-Object -Skip 1)",
+    "& $py[0] @rest $app @args",
+    "exit $LASTEXITCODE",
+]) + "\r\n"
+
+
+def sha256_file(path: Path) -> str:
+    return pt.sha256(path)
+
+
+def detect_version(repo_root: Path) -> str:
+    agents = repo_root / "AGENTS.md"
+    if agents.is_file():
+        m = re.search(
+            r"Version\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9._-]+)?)",
+            agents.read_text(encoding="utf-8", errors="replace"),
+        )
+        if m:
+            return m.group(1)
+    return pt._source_version()
+
+
+def detect_commit(repo_root: Path, explicit: str | None = None) -> str:
+    if explicit:
+        return explicit.strip()
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        if out:
+            return out
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return "unknown"
+
+
+def is_ignored_name(name: str) -> bool:
+    """Return True for universal OS/bytecode junk stripped across all staged trees.
+
+    Never strips native runtime libraries (.so, .dylib, .pyd, .dll) so bundled CPython
+    runtimes and engine libraries remain intact.
+    """
+    low = name.lower()
+    return (
+        name in ("__pycache__", ".DS_Store", "__MACOSX")
+        or name.startswith("._")
+        or low.endswith((".pyc", ".pyo"))
+    )
+
+
+def is_repo_dev_artifact(name: str) -> bool:
+    """Return True for compiled/dev/cache leftovers that must never be copied from repo source trees.
+
+    MUST ONLY be applied to staged repository source trees (e.g. `terminal/`), NEVER to
+    bundled Python runtimes (`python/`) or engine binary directories (`engine/`).
+    """
+    if is_ignored_name(name) or name in DEV_CACHE_DIRS:
+        return True
+    low = name.lower()
+    if low.endswith(DEV_ARTIFACT_SUFFIXES):
+        return True
+    if ".so." in low and _VERSIONED_SO_RE.search(low):
+        return True
+    return False
+
+
+def copy_ignore(_directory: str, names: list[str]) -> set[str]:
+    return {n for n in names if is_ignored_name(n)}
+
+
+def terminal_ignore(_directory: str, names: list[str]) -> set[str]:
+    return {n for n in names if is_repo_dev_artifact(n)}
+
+
+def is_serve_test_name(name: str) -> bool:
+    return (
+        name == "tests"
+        or name.startswith("test_")
+        or name.endswith(("_test.py", "_test.js", "_test.mjs", ".test.js", ".test.mjs"))
+    )
+
+
+def serve_ignore(_directory: str, names: list[str]) -> set[str]:
+    return {n for n in names if is_repo_dev_artifact(n) or is_serve_test_name(n)}
+
+
+def _is_shared_lib_name(name: str, platform: str) -> bool:
+    low = name.lower()
+    if platform == "windows-x86_64":
+        return low.endswith(".dll")
+    return low.endswith(".so") or (".so." in low and bool(_VERSIONED_SO_RE.search(low)))
+
+
+def _has_traversal(raw_name: str) -> bool:
+    if not raw_name:
+        return False
+    if _CTRL_CHAR_RE.search(raw_name):
+        return True
+    if raw_name.startswith("/") or "\\" in raw_name:
+        return True
+    if re.match(r"^[A-Za-z]:", raw_name):
+        return True
+    return ".." in [p for p in raw_name.split("/") if p]
+
+
+def _norm_member(name: str) -> str:
+    n = name.replace("\\", "/")
+    while n.startswith("./"):
+        n = n[2:]
+    return n.rstrip("/")
+
+
+def _is_safe_tar_symlink(rel_member: str, linkname: str) -> bool:
+    """Match polystrata-install.sh's strict check_tar_links() contract."""
+    if not linkname or _CTRL_CHAR_RE.search(linkname):
+        return False
+    if linkname.startswith("/") or "\\" in linkname:
+        return False
+    if " -> " in linkname or " link to " in linkname:
+        return False
+    if ".." in [seg for seg in linkname.split("/") if seg]:
+        return False
+    parent = posixpath.dirname(rel_member)
+    resolved = posixpath.normpath(posixpath.join(parent, linkname) if parent else linkname)
+    if resolved in (".", "..") or resolved.startswith("../") or resolved.startswith("/"):
+        return False
+    return True
+
+
+def _resolve_symlink_inside(rel_member: str, linkname: str) -> str | None:
+    if not _is_safe_tar_symlink(rel_member, linkname):
+        return None
+    parent = posixpath.dirname(rel_member)
+    return posixpath.normpath(posixpath.join(parent, linkname) if parent else linkname)
+
+
+def validate_binary_bytes(data: bytes, platform: str, label: str) -> str | None:
+    """Validate ELF64 / PE64 binary magic and machine architecture for the target platform."""
+    spec = PLATFORM_SPECS.get(platform)
+    if spec is None:
+        return f"unsupported platform: {platform!r}"
+
+    if platform in ("linux-x86_64", "linux-aarch64"):
+        want_machine = spec["elf_machine"]
+        want_arch = "x86_64" if want_machine == 62 else "aarch64"
+        if len(data) < 20 or data[:4] != b"\x7fELF":
+            if data[:2] == b"MZ":
+                kind = "Windows PE/MZ executable"
+            elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                kind = "macOS Mach-O binary"
+            elif data[:2] == b"#!":
+                kind = "script (#!)"
+            else:
+                kind = f"magic={data[:4]!r}"
+            return f"{label}: expected 64-bit ELF {want_arch} binary for {platform}, got {kind}"
+        ei_class = data[4]
+        ei_data = data[5]
+        if ei_class != 2 or ei_data != 1:
+            return (
+                f"{label}: expected ELF64 little-endian binary for {platform}, "
+                f"got EI_CLASS={ei_class}, EI_DATA={ei_data}"
+            )
+        e_machine = int.from_bytes(data[18:20], "little")
+        if e_machine != want_machine:
+            arch_names = {62: "x86_64", 183: "aarch64", 3: "x86"}
+            got_name = arch_names.get(e_machine, f"e_machine={e_machine}")
+            return (
+                f"{label}: wrong ELF architecture for {platform}: "
+                f"got {got_name} (e_machine={e_machine}), expected {want_arch} (e_machine={want_machine})"
+            )
+        return None
+
+    if platform == "windows-x86_64":
+        want_machine = spec["pe_machine"]
+        if len(data) < 64 or data[:2] != b"MZ":
+            if data[:4] == b"\x7fELF":
+                kind = "Linux ELF binary"
+            elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                kind = "macOS Mach-O binary"
+            else:
+                kind = f"magic={data[:4]!r}"
+            return f"{label}: expected Windows PE64 AMD64 binary for {platform}, got {kind}"
+        pe_off = int.from_bytes(data[60:64], "little")
+        if pe_off + 6 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+            return f"{label}: invalid PE header (missing PE\\0\\0 signature at offset {pe_off})"
+        machine = int.from_bytes(data[pe_off + 4:pe_off + 6], "little")
+        if machine != want_machine:
+            arch_names = {0x8664: "AMD64", 0x014C: "x86 (32-bit)", 0xAA64: "ARM64"}
+            got_name = arch_names.get(machine, f"0x{machine:04x}")
+            return (
+                f"{label}: wrong PE architecture for {platform}: "
+                f"got {got_name} (0x{machine:04x}), expected AMD64 (0x{want_machine:04x})"
+            )
+        return None
+
+    return None
+
+
+def validate_engine_binary_file(path: Path, platform: str) -> str | None:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+    except OSError as exc:
+        return f"{path}: unreadable engine binary: {exc}"
+    return validate_binary_bytes(head, platform, str(path.name))
+
+
+def _extract_tar_safely(archive_path: Path, dest_dir: Path, *, allow_symlinks: bool = True) -> None:
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:*") as tf:
+        members = tf.getmembers()
+        for member in members:
+            raw = member.name.replace("\\", "/")
+            if _has_traversal(raw):
+                raise ValueError(f"unsafe member path in {archive_path}: {member.name}")
+            if member.islnk():
+                raise ValueError(f"hardlink not allowed in {archive_path}: {member.name}")
+            if member.issym():
+                if not allow_symlinks:
+                    raise ValueError(f"symlink not allowed in {archive_path}: {member.name}")
+                norm = _norm_member(raw)
+                if not _is_safe_tar_symlink(norm, member.linkname):
+                    raise ValueError(f"unsafe symlink in {archive_path}: {member.name} -> {member.linkname}")
+            elif not (member.isfile() or member.isdir()):
+                raise ValueError(f"disallowed special tar node in {archive_path}: {member.name}")
+            target = (dest_resolved / raw).resolve()
+            if target != dest_resolved and dest_resolved not in target.parents:
+                raise ValueError(f"member escapes extraction root: {member.name}")
+        for member in members:
+            if any(is_ignored_name(part) for part in member.name.replace("\\", "/").split("/") if part):
+                continue
+            tf.extract(member, path=dest_dir, set_attrs=True)
+
+
+def _extract_zip_safely(archive_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        infos = zf.infolist()
+        if not infos:
+            raise ValueError(f"zip archive is empty: {archive_path}")
+        for info in infos:
+            raw = info.filename
+            if _has_traversal(raw.replace("\\", "/")):
+                raise ValueError(f"unsafe member path in {archive_path}: {raw}")
+            if raw.startswith("\\") or re.match(r"^[A-Za-z]:", raw):
+                raise ValueError(f"unsafe member path in {archive_path}: {raw}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise ValueError(f"symlink not allowed in zip archive {archive_path}: {raw}")
+            rel = raw.replace("\\", "/").lstrip("./")
+            if not rel:
+                continue
+            target = (dest_resolved / rel).resolve()
+            if target != dest_resolved and dest_resolved not in target.parents:
+                raise ValueError(f"member escapes extraction root: {raw}")
+        for info in infos:
+            rel = info.filename.replace("\\", "/").lstrip("./")
+            if not rel or any(is_ignored_name(part) for part in rel.split("/") if part):
+                continue
+            target = dest_resolved / rel
+            if info.is_dir() or rel.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_fh, target.open("wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+
+
+def _locate_python_root(base_dir: Path, is_windows: bool) -> Path | None:
+    rel_exe = Path("python.exe") if is_windows else Path("bin/python3")
+    if (base_dir / rel_exe).exists() or (base_dir / rel_exe).is_symlink():
+        return base_dir
+    if (base_dir / "python" / rel_exe).exists() or (base_dir / "python" / rel_exe).is_symlink():
+        return base_dir / "python"
+    return None
+
+
+def stage_python_runtime(
+    stage_root: Path,
+    staging_parent: Path,
+    platform: str,
+    *,
+    python_dir: Path | None,
+    python_cache: Path | None,
+    skip_python: bool,
+    skip_deps: bool,
+    wheelhouse: Path | None = None,
+) -> tuple[bool, bool, dict[str, Any]]:
+    spec = PLATFORM_SPECS[platform]
+    python_target = spec["python_target"]
+    is_windows = platform == "windows-x86_64"
+    pin = dict(pt.PYTHON_PINS[python_target])
+
+    if skip_python:
+        return (
+            False,
+            False,
+            {
+                "version": pt.PYTHON_VERSION,
+                "build": pt.PBS_RELEASE,
+                "sha256": pin["sha256"],
+                "bundled": False,
+                "deps_installed": False,
+            },
+        )
+
+    dest_py = stage_root / "python"
+    if python_dir is not None:
+        src = python_dir.resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"--python-runtime does not exist: {src}")
+        if src.is_dir():
+            copy_src = _locate_python_root(src, is_windows)
+            if copy_src is None:
+                want = "python.exe" if is_windows else "bin/python3"
+                raise FileNotFoundError(f"--python-runtime directory does not contain {want}: {src}")
+            shutil.copytree(copy_src, dest_py, symlinks=not is_windows, ignore=copy_ignore)
+        elif src.is_file():
+            unpack_tmp = staging_parent / "py-unpack"
+            unpack_tmp.mkdir(parents=True, exist_ok=True)
+            low = src.name.lower()
+            if low.endswith(".zip"):
+                _extract_zip_safely(src, unpack_tmp)
+            elif low.endswith((".tar.gz", ".tgz", ".tar")):
+                _extract_tar_safely(src, unpack_tmp, allow_symlinks=not is_windows)
+            else:
+                raise ValueError(f"unsupported --python-runtime archive format: {src.name}")
+            copy_src = _locate_python_root(unpack_tmp, is_windows)
+            if copy_src is None:
+                want = "python.exe" if is_windows else "bin/python3"
+                raise FileNotFoundError(f"--python-runtime archive does not contain {want}: {src}")
+            shutil.copytree(copy_src, dest_py, symlinks=not is_windows, ignore=copy_ignore)
+        else:
+            raise FileNotFoundError(f"--python-runtime is neither a directory nor a file: {src}")
+    else:
+        cache = python_cache.resolve() if python_cache else Path(tempfile.gettempdir()) / "polystrata-packaging-cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        py_archive = pt.fetch_python(python_target, cache)
+        _extract_tar_safely(py_archive, stage_root, allow_symlinks=not is_windows)
+
+    py_bin = dest_py / ("python.exe" if is_windows else "bin/python3")
+    if not (py_bin.exists() or py_bin.is_symlink()):
+        raise FileNotFoundError(f"staged python runtime missing expected interpreter at {py_bin}")
+    if not is_windows and py_bin.is_file() and not py_bin.is_symlink():
+        py_bin.chmod(py_bin.stat().st_mode | 0o755)
+
+    deps_installed = False
+    if not skip_deps:
+        try:
+            current_target = pt.host_target()
+        except SystemExit:
+            current_target = sys.platform
+        if current_target != python_target:
+            raise RuntimeError(
+                f"installing locked {python_target} wheels requires a {python_target} host "
+                f"(current host: {current_target}); pass --skip-deps for cross-platform layout checks"
+            )
+        lock_file = pt.lock_for(python_target)
+        pt.install_locked(py_bin, lock_file, stage_root, wheelhouse.resolve() if wheelhouse else None)
+        pt.drop_build_path_launchers(stage_root, staging_parent, python_target)
+        pt.drop_pip(stage_root, python_target)
+        pt.add_sitecustomize(stage_root, python_target)
+        for cache_dir in list(stage_root.rglob("__pycache__")):
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        probe = pt.run_probe(py_bin, stage_root)
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout).strip()[:300]
+            raise RuntimeError(f"bundled interpreter failed runtime dependency probe: {detail}")
+        deps_installed = True
+
+    return (
+        True,
+        deps_installed,
+        {
+            "version": pt.PYTHON_VERSION,
+            "build": pt.PBS_RELEASE,
+            "sha256": pin["sha256"],
+            "bundled": True,
+            "deps_installed": deps_installed,
+        },
+    )
+
+
+def stage_terminal_tree(repo_root: Path, stage_root: Path) -> list[str]:
+    """Copy PolyStrata terminal source tree into `stage_root/terminal/`, stripping dev binary artifacts."""
+    term_src = repo_root / "terminal"
+    for req_term in ("polystrata.py", "requirements.txt"):
+        if not (term_src / req_term).is_file():
+            raise FileNotFoundError(f"missing terminal file: {term_src / req_term}")
+
+    term_out = stage_root / "terminal"
+    term_out.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(term_src / "polystrata.py", term_out / "polystrata.py")
+    shutil.copy2(term_src / "requirements.txt", term_out / "requirements.txt")
+    if (term_src / "polystrata_cli").is_dir():
+        shutil.copytree(term_src / "polystrata_cli", term_out / "polystrata_cli", ignore=terminal_ignore)
+    for sub in TERMINAL_CORE_DIRS:
+        src_sub = term_src / sub
+        if not src_sub.is_dir():
+            raise FileNotFoundError(f"missing terminal directory: {src_sub}")
+        ign = serve_ignore if sub == "serve" else terminal_ignore
+        shutil.copytree(src_sub, term_out / sub, ignore=ign)
+    if (term_src / "data").is_dir():
+        shutil.copytree(term_src / "data", term_out / "data", ignore=terminal_ignore)
+
+    seed_tools = tuple(name for name in TERMINAL_SEED_TOOLS if (term_src / "tools" / f"{name}.py").is_file())
+    resolved_tools = pt.local_imports(term_src, seed_tools)
+    tools_out = term_out / "tools"
+    tools_out.mkdir(parents=True, exist_ok=True)
+    for mod_name in resolved_tools:
+        src_tool = term_src / "tools" / f"{mod_name}.py"
+        dst_tool = tools_out / f"{mod_name}.py"
+        dst_tool.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_tool, dst_tool)
+
+    return resolved_tools
+
+
+def stage_engine_dir(
+    engine_dir: Path,
+    stage_root: Path,
+    platform: str,
+    *,
+    engine_tree: bool = False,
+    check_binary_format: bool = True,
+) -> list[str]:
+    """Validate and copy engine binaries and runtime libraries into `stage_root/engine/`."""
+    spec = PLATFORM_SPECS[platform]
+    is_windows = platform == "windows-x86_64"
+    engine_bin = spec["engine_bin"]
+    optional_bins: tuple[str, ...] = spec["optional_bins"]
+
+    engine_dir = engine_dir.resolve()
+    if not engine_dir.is_dir():
+        raise FileNotFoundError(f"--engine-dir does not exist or is not a directory: {engine_dir}")
+
+    req_bin = engine_dir / engine_bin
+    if req_bin.is_symlink():
+        resolved = req_bin.resolve()
+        if resolved != engine_dir and engine_dir not in resolved.parents:
+            raise ValueError(f"engine binary symlink escapes --engine-dir: {req_bin}")
+    if not req_bin.is_file():
+        raise FileNotFoundError(f"missing required engine binary for {platform}: {req_bin}")
+
+    if check_binary_format:
+        err = validate_engine_binary_file(req_bin, platform)
+        if err:
+            raise ValueError(err)
+
+    eng_out = stage_root / "engine"
+    eng_out.mkdir(parents=True, exist_ok=True)
+    staged_rels: list[str] = []
+
+    def _copy_exec(src: Path, dst: Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        if not is_windows:
+            dst.chmod(0o755)
+        staged_rels.append(dst.relative_to(stage_root).as_posix())
+
+    _copy_exec(req_bin, eng_out / engine_bin)
+
+    for opt_name in optional_bins:
+        opt_path = engine_dir / opt_name
+        if not opt_path.exists():
+            continue
+        if opt_path.is_symlink():
+            resolved = opt_path.resolve()
+            if resolved != engine_dir and engine_dir not in resolved.parents:
+                raise ValueError(f"optional engine binary symlink escapes --engine-dir: {opt_path}")
+        if not opt_path.is_file():
+            continue
+        if check_binary_format:
+            err = validate_engine_binary_file(opt_path, platform)
+            if err:
+                raise ValueError(err)
+        _copy_exec(opt_path, eng_out / opt_name)
+
+    already_names = {engine_bin, *optional_bins}
+
+    if engine_tree:
+        for dirpath, dirnames, filenames in os.walk(engine_dir, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if not is_ignored_name(d))
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                if is_ignored_name(fname):
+                    continue
+                src = cur / fname
+                rel = src.relative_to(engine_dir)
+                if rel.as_posix() in already_names:
+                    continue
+                dst = eng_out / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_symlink():
+                    if is_windows:
+                        raise ValueError(f"symlink not allowed in Windows --engine-dir: {rel.as_posix()}")
+                    linkname = os.readlink(src)
+                    if not _is_safe_tar_symlink(f"engine/{rel.as_posix()}", linkname):
+                        raise ValueError(f"unsafe symlink in --engine-dir: {rel.as_posix()} -> {linkname}")
+                    target = (src.parent / linkname).resolve()
+                    if not target.exists() or (target != engine_dir and engine_dir not in target.parents):
+                        raise ValueError(f"dangling or escaping symlink in --engine-dir: {rel.as_posix()} -> {linkname}")
+                    os.symlink(linkname, dst)
+                elif src.is_file():
+                    shutil.copy2(src, dst)
+                staged_rels.append(dst.relative_to(stage_root).as_posix())
+    else:
+        for item in sorted(engine_dir.iterdir(), key=lambda p: p.name):
+            name = item.name
+            if name in already_names or is_ignored_name(name):
+                continue
+            low = name.lower()
+            is_lib = _is_shared_lib_name(name, platform)
+            is_meta = low == "build.json" or low.startswith("license")
+            if not (is_lib or is_meta):
+                continue
+            dst = eng_out / name
+            if item.is_symlink():
+                if is_windows:
+                    raise ValueError(f"symlink not allowed in Windows --engine-dir: {name}")
+                linkname = os.readlink(item)
+                if not _is_safe_tar_symlink(f"engine/{name}", linkname):
+                    raise ValueError(f"unsafe symlink in --engine-dir: {name} -> {linkname}")
+                target = (engine_dir / linkname).resolve()
+                if not target.exists() or (target != engine_dir and engine_dir not in target.parents):
+                    raise ValueError(f"dangling or escaping symlink in --engine-dir: {name} -> {linkname}")
+                os.symlink(linkname, dst)
+                staged_rels.append(dst.relative_to(stage_root).as_posix())
+            elif item.is_file():
+                shutil.copy2(item, dst)
+                if is_lib and not is_windows:
+                    dst.chmod(0o755)
+                elif is_meta and not is_windows:
+                    dst.chmod(0o644)
+                staged_rels.append(dst.relative_to(stage_root).as_posix())
+
+        tuning_src = engine_dir / "tuning"
+        if tuning_src.is_dir() and not tuning_src.is_symlink():
+            for tf in sorted(tuning_src.glob("*.txt")):
+                if tf.is_file() and not tf.is_symlink():
+                    dst = eng_out / "tuning" / tf.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(tf, dst)
+                    if not is_windows:
+                        dst.chmod(0o644)
+                    staged_rels.append(dst.relative_to(stage_root).as_posix())
+
+    return sorted(set(staged_rels))
+
+
+def stage_completions(repo_root: Path, stage_root: Path, platform: str) -> list[str]:
+    comp_dir = repo_root / COMPLETIONS_REL
+    files = WINDOWS_COMPLETION_FILES if platform == "windows-x86_64" else POSIX_COMPLETION_FILES
+    comp_out = stage_root / "share" / "completions"
+    comp_out.mkdir(parents=True, exist_ok=True)
+    for cname in files:
+        src = comp_dir / cname
+        if not src.is_file():
+            raise FileNotFoundError(f"missing shell completion file: {src}")
+        dst = comp_out / cname
+        shutil.copy2(src, dst)
+        if platform != "windows-x86_64":
+            dst.chmod(0o644)
+    return list(files)
+
+
+def write_deterministic_tar_gz(source_root: Path, out_path: Path, top_prefix: str) -> None:
+    entries: list[tuple[str, Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not is_ignored_name(d))
+        filenames = sorted(f for f in filenames if not is_ignored_name(f))
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(source_root).as_posix()
+        if rel_dir != ".":
+            arc = f"{top_prefix}/{rel_dir}" if top_prefix else rel_dir
+            entries.append((arc, cur, rel_dir))
+        elif top_prefix:
+            entries.append((top_prefix, cur, ""))
+        for fname in filenames:
+            fpath = cur / fname
+            rel_file = fpath.relative_to(source_root).as_posix()
+            arc = f"{top_prefix}/{rel_file}" if top_prefix else rel_file
+            entries.append((arc, fpath, rel_file))
+
+    entries.sort(key=lambda item: item[0])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    try:
+        with tmp_path.open("wb") as raw, \
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, \
+                tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for arcname, fspath, rel_inner in entries:
+                if _has_traversal(arcname):
+                    raise ValueError(f"unsafe archive entry path: {arcname}")
+                st = os.lstat(fspath)
+                ti = tarfile.TarInfo(name=arcname)
+                ti.mtime = 0
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                if stat.S_ISLNK(st.st_mode):
+                    linkname = os.readlink(fspath)
+                    if not _is_safe_tar_symlink(arcname, linkname) or not _is_safe_tar_symlink(rel_inner, linkname):
+                        raise ValueError(f"unsafe symlink refused in archive: {arcname} -> {linkname}")
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = linkname
+                    ti.mode = 0o777
+                    ti.size = 0
+                    tf.addfile(ti)
+                elif stat.S_ISDIR(st.st_mode):
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = 0o755
+                    ti.size = 0
+                    tf.addfile(ti)
+                elif stat.S_ISREG(st.st_mode):
+                    ti.type = tarfile.REGTYPE
+                    ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                    ti.size = st.st_size
+                    with fspath.open("rb") as fh:
+                        tf.addfile(ti, fh)
+                else:
+                    raise ValueError(f"unsupported file type in staging dir: {fspath}")
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def write_deterministic_zip(source_root: Path, out_path: Path, top_prefix: str) -> None:
+    entries: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not is_ignored_name(d))
+        filenames = sorted(f for f in filenames if not is_ignored_name(f))
+        cur = Path(dirpath)
+        for fname in filenames:
+            fpath = cur / fname
+            rel_file = fpath.relative_to(source_root).as_posix()
+            arc = f"{top_prefix}/{rel_file}" if top_prefix else rel_file
+            entries.append((arc, fpath))
+
+    entries.sort(key=lambda item: item[0])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for arcname, fspath in entries:
+                if _has_traversal(arcname):
+                    raise ValueError(f"unsafe zip archive entry path: {arcname}")
+                st = os.lstat(fspath)
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"symlink not allowed in Windows zip archive: {arcname}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"unsupported file type in Windows zip archive: {fspath}")
+                zi = zipfile.ZipInfo(filename=arcname, date_time=(1980, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.create_system = 3  # Unix permissions normalized deterministically across all build hosts
+                mode = 0o100755 if (st.st_mode & 0o111) else 0o100644
+                zi.external_attr = (mode & 0xFFFF) << 16
+                zf.writestr(zi, fspath.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _infer_platform_from_filename(archive_path: Path) -> str | None:
+    name = archive_path.name
+    for plat in PLATFORM_ORDER:
+        spec = PLATFORM_SPECS[plat]
+        ext = spec["archive_ext"]
+        if name == spec["archive_name"]:
+            return plat
+        if name.startswith("polystrata-") and name.endswith(f"-{plat}{ext}"):
+            return plat
+    return None
+
+
+def build_polystrata_bundle(
+    platform: str,
+    engine_dir: Path,
+    out_dir: Path,
+    repo_root: Path = REPO_ROOT_DEFAULT,
+    *,
+    version: str | None = None,
+    python_dir: Path | None = None,
+    python_cache: Path | None = None,
+    skip_python: bool = False,
+    skip_deps: bool = False,
+    wheelhouse: Path | None = None,
+    engine_tree: bool = False,
+    check_binary_format: bool = True,
+    flat: bool = False,
+    write_manifest: bool = True,
+    commit: str | None = None,
+) -> dict[str, Any]:
+    if platform not in PLATFORM_SPECS:
+        raise ValueError(f"unsupported platform {platform!r}; expected one of {', '.join(PLATFORM_ORDER)}")
+
+    if platform == "macos-arm64":
+        import package_polystrata_macos as mac_pkg  # noqa: PLC0415
+
+        return mac_pkg.build_polystrata_macos_archive(
+            engine_dir,
+            out_dir,
+            repo_root,
+            version=version,
+            python_dir=python_dir,
+            python_cache=python_cache,
+            skip_python=skip_python,
+            skip_deps=skip_deps,
+            wheelhouse=wheelhouse,
+            flat=flat,
+            write_manifest=write_manifest,
+            commit=commit,
+        )
+
+    spec = PLATFORM_SPECS[platform]
+    archive_name: str = spec["archive_name"]
+    is_windows = platform == "windows-x86_64"
+
+    repo_root = repo_root.resolve()
+    engine_dir = engine_dir.resolve()
+    out_dir = out_dir.resolve()
+
+    ver = (version or detect_version(repo_root)).strip().lstrip("v")
+    if not _VERSION_RE.match(ver) or ".." in ver:
+        raise ValueError(f"invalid version string: {ver!r}")
+
+    license_src = repo_root / "LICENSE"
+    if not license_src.is_file():
+        raise FileNotFoundError(f"missing LICENSE at {license_src}")
+
+    with tempfile.TemporaryDirectory(prefix=f"polystrata-{platform}-stage-") as td:
+        staging_parent = Path(td)
+        stage = staging_parent / "bundle"
+        stage.mkdir(parents=True)
+
+        # 1. Python runtime (+ optional locked wheel install)
+        python_bundled, deps_installed, python_meta = stage_python_runtime(
+            stage,
+            staging_parent,
+            platform,
+            python_dir=python_dir,
+            python_cache=python_cache,
+            skip_python=skip_python,
+            skip_deps=skip_deps,
+            wheelhouse=wheelhouse,
+        )
+
+        # 2. Launchers under bin/
+        bin_dir = stage / "bin"
+        bin_dir.mkdir(parents=True)
+        if is_windows:
+            (bin_dir / "polystrata.cmd").write_bytes(WINDOWS_CMD_LAUNCHER.encode("utf-8"))
+            (bin_dir / "polystrata-direct.ps1").write_bytes(WINDOWS_DIRECT_PS1_LAUNCHER.encode("utf-8"))
+        else:
+            launcher = bin_dir / "polystrata"
+            launcher.write_text(LINUX_LAUNCHER_SCRIPT, encoding="utf-8", newline="\n")
+            launcher.chmod(0o755)
+
+        # 3. Engine binaries + runtime shared libraries
+        engine_files = stage_engine_dir(
+            engine_dir,
+            stage,
+            platform,
+            engine_tree=engine_tree,
+            check_binary_format=check_binary_format,
+        )
+
+        # 4. Terminal source tree (filtered of compiled/dev binary leftovers and serve tests)
+        resolved_tools = stage_terminal_tree(repo_root, stage)
+
+        # 5. Shell completions under share/completions/
+        completions = stage_completions(repo_root, stage, platform)
+
+        # 6. VERSION, LICENSE, BUILD.json
+        (stage / "VERSION").write_text(f"{ver}\n", encoding="utf-8", newline="\n")
+        shutil.copy2(license_src, stage / "LICENSE")
+        build_meta = {
+            "name": "polystrata",
+            "version": ver,
+            "platform": platform,
+            "commit": detect_commit(repo_root, commit),
+            "python_bundled": python_bundled,
+            "deps_installed": deps_installed,
+            "python": python_meta,
+            "engine_files": engine_files,
+            "terminal_tools": resolved_tools,
+            "completions": completions,
+        }
+        (stage / "BUILD.json").write_text(
+            json.dumps(build_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n",
+        )
+
+        # 7. Deterministic archive (.tar.gz for Linux, .zip for Windows)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = out_dir / archive_name
+        top_prefix = "" if flat else f"polystrata-{ver}-{platform}"
+        if is_windows:
+            write_deterministic_zip(stage, archive_path, top_prefix)
+        else:
+            write_deterministic_tar_gz(stage, archive_path, top_prefix)
+
+    digest = sha256_file(archive_path)
+    size_bytes = archive_path.stat().st_size
+    sha_path = out_dir / f"{archive_name}.sha256"
+    sha_path.write_text(f"{digest}  {archive_name}\n", encoding="utf-8", newline="\n")
+    manifest_line = f"{platform} {ver} {archive_name} {digest} {size_bytes}\n"
+    manifest_path: Path | None = None
+    if write_manifest:
+        manifest_path = out_dir / "polystrata-manifest.txt"
+        manifest_path.write_text(manifest_line, encoding="utf-8", newline="\n")
+
+    ok, errors, verify_info = verify_polystrata_bundle(
+        archive_path,
+        repo_root,
+        platform=platform,
+        require_python=python_bundled,
+        check_binary_format=check_binary_format,
+    )
+    if not ok:
+        raise RuntimeError(f"built {platform} archive failed strict verification: {errors}")
+
+    return {
+        "archive": str(archive_path),
+        "sha256_file": str(sha_path),
+        "manifest_file": str(manifest_path) if manifest_path is not None else None,
+        "manifest_line": manifest_line.strip(),
+        "version": ver,
+        "platform": platform,
+        "sha256": digest,
+        "bytes": size_bytes,
+        "python_bundled": python_bundled,
+        "deps_installed": deps_installed,
+        "verify": verify_info,
+    }
+
+
+def _find_terminal_dev_artifacts(rel_paths: list[str]) -> list[str]:
+    bad: list[str] = []
+    for rel in rel_paths:
+        if not rel.startswith("terminal/"):
+            continue
+        sub_parts = rel[len("terminal/"):].split("/")
+        if any(is_repo_dev_artifact(part) for part in sub_parts):
+            bad.append(rel)
+    return bad
+
+
+def _verify_linux_tar(
+    archive_path: Path,
+    platform: str,
+    *,
+    require_python: bool,
+    check_binary_format: bool,
+    info: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    raw_members: list[tuple[str, tarfile.TarInfo]] = []
+    traversal: list[str] = []
+    appledouble: list[str] = []
+    junk_files: list[str] = []
+    hardlinks: list[str] = []
+    special_nodes: list[str] = []
+
+    try:
+        tf_ctx = tarfile.open(archive_path, "r:gz")
+    except (OSError, tarfile.TarError) as exc:
+        return [f"cannot open archive as tar.gz: {exc}"]
+
+    with tf_ctx as tf:
+        for member in tf.getmembers():
+            if _has_traversal(member.name):
+                traversal.append(member.name)
+            norm = _norm_member(member.name)
+            if not norm:
+                continue
+            parts = norm.split("/")
+            base = parts[-1]
+            if base.startswith("._") or "__MACOSX" in parts:
+                appledouble.append(norm)
+            elif (
+                base in (".DS_Store", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+                or "__pycache__" in parts
+                or any(p in (".pytest_cache", ".mypy_cache", ".ruff_cache") for p in parts)
+                or base.lower().endswith((".pyc", ".pyo"))
+            ):
+                junk_files.append(norm)
+            if member.islnk():
+                hardlinks.append(norm)
+            elif not (member.isfile() or member.isdir() or member.issym()):
+                special_nodes.append(norm)
+            raw_members.append((norm, member))
+
+        if traversal:
+            errors.append(f"path traversal entries found ({len(traversal)}): {traversal[:5]}")
+        if appledouble:
+            errors.append(f"AppleDouble entries found ({len(appledouble)}): {appledouble[:5]}")
+        if junk_files:
+            errors.append(f"disallowed cache/metadata entries found ({len(junk_files)}): {junk_files[:5]}")
+        if hardlinks:
+            errors.append(f"hardlink entries found ({len(hardlinks)}): {hardlinks[:5]}")
+        if special_nodes:
+            errors.append(f"disallowed special node entries found ({len(special_nodes)}): {special_nodes[:5]}")
+
+        top_segments = {
+            norm.split("/", 1)[0]
+            for norm, member in raw_members
+            if not _has_traversal(member.name)
+        }
+        prefix = ""
+        if len(top_segments) == 1:
+            candidate = next(iter(top_segments))
+            if any("/" in norm for norm, member in raw_members if not _has_traversal(member.name)) and candidate not in ("bin", "engine", "terminal", "python", "share"):
+                prefix = candidate + "/"
+        info["top_prefix"] = prefix.rstrip("/")
+
+        files_in_tar: dict[str, tarfile.TarInfo] = {}
+        symlinks_in_tar: dict[str, str] = {}
+        escaping_symlinks: list[str] = []
+
+        for norm, member in raw_members:
+            rel = norm[len(prefix):] if prefix and norm.startswith(prefix) else ("" if prefix and norm == prefix.rstrip("/") else norm)
+            if not rel:
+                continue
+            if member.isfile():
+                files_in_tar[rel] = member
+            elif member.issym():
+                if not _is_safe_tar_symlink(norm, member.linkname) or not _is_safe_tar_symlink(rel, member.linkname):
+                    escaping_symlinks.append(f"{norm} -> {member.linkname}")
+                else:
+                    symlinks_in_tar[rel] = member.linkname
+
+        info.update(
+            file_count=len(files_in_tar),
+            symlink_count=len(symlinks_in_tar),
+            escaping_symlink_count=len(escaping_symlinks),
+            hardlink_count=len(hardlinks),
+            appledouble_count=len(appledouble),
+            traversal_count=len(traversal),
+        )
+
+        if escaping_symlinks:
+            errors.append(f"escaping or unsafe symlink entries found ({len(escaping_symlinks)}): {escaping_symlinks[:5]}")
+
+        required_files = (
+            "bin/polystrata",
+            "engine/strata-poly",
+            "terminal/polystrata.py",
+            "terminal/requirements.txt",
+            "terminal/tools/chat.py",
+            "terminal/tools/highlight.py",
+            "share/completions/polystrata.bash",
+            "share/completions/_polystrata",
+            "share/completions/polystrata.fish",
+            "VERSION",
+            "BUILD.json",
+            "LICENSE",
+        )
+        for req in required_files:
+            if req not in files_in_tar:
+                errors.append(f"missing required archive entry: {req}")
+
+        for exe in ("bin/polystrata", "engine/strata-poly"):
+            m = files_in_tar.get(exe)
+            if m is not None and (m.mode & 0o111) == 0:
+                errors.append(f"required executable missing +x permission bit: {exe} (mode={oct(m.mode)})")
+
+        if check_binary_format:
+            for bin_rel in ("engine/strata-poly", "engine/strata-vision", "engine/strata-vision-hip"):
+                m = files_in_tar.get(bin_rel)
+                if m is not None:
+                    fh = tf.extractfile(m)
+                    head = fh.read(4096) if fh is not None else b""
+                    err = validate_binary_bytes(head, platform, bin_rel)
+                    if err:
+                        errors.append(err)
+
+        serve_tests = [
+            k for k in files_in_tar
+            if k.startswith("terminal/serve/") and is_serve_test_name(k.rsplit("/", 1)[-1])
+        ]
+        if serve_tests:
+            errors.append(f"unexpected test files under terminal/serve/: {serve_tests[:5]}")
+
+        dev_leaks = _find_terminal_dev_artifacts(sorted(files_in_tar))
+        if dev_leaks:
+            errors.append(f"disallowed compiled/dev artifacts under terminal/: {dev_leaks[:5]}")
+
+        build_json: dict[str, Any] | None = None
+        bj_member = files_in_tar.get("BUILD.json")
+        if bj_member is not None:
+            fh = tf.extractfile(bj_member)
+            try:
+                parsed = json.loads((fh.read() if fh is not None else b"").decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    errors.append("BUILD.json root must be a JSON object")
+                else:
+                    build_json = parsed
+                    info["build_json"] = build_json
+                    if build_json.get("platform") != platform:
+                        errors.append(
+                            f"BUILD.json platform mismatch: got {build_json.get('platform')!r}, expected {platform!r}"
+                        )
+            except Exception as exc:
+                errors.append(f"invalid BUILD.json: {exc}")
+
+        if require_python:
+            py_target: tarfile.TarInfo | None = None
+            if "python/bin/python3" in files_in_tar:
+                py_target = files_in_tar["python/bin/python3"]
+            elif "python/bin/python3" in symlinks_in_tar:
+                resolved = _resolve_symlink_inside("python/bin/python3", symlinks_in_tar["python/bin/python3"])
+                if resolved and resolved in files_in_tar:
+                    py_target = files_in_tar[resolved]
+            if py_target is None:
+                errors.append("missing bundled Python runtime entry: python/bin/python3")
+            elif (py_target.mode & 0o111) == 0:
+                errors.append("bundled python/bin/python3 is not executable")
+            if build_json is not None and build_json.get("python_bundled") is not True:
+                errors.append("BUILD.json reports python_bundled != true while require_python=True")
+
+    return errors
+
+
+def _verify_windows_zip(
+    archive_path: Path,
+    *,
+    require_python: bool,
+    check_binary_format: bool,
+    info: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    platform = "windows-x86_64"
+    traversal: list[str] = []
+    backslash_entries: list[str] = []
+    symlinks: list[str] = []
+    appledouble: list[str] = []
+    junk_files: list[str] = []
+    raw_entries: list[tuple[str, zipfile.ZipInfo]] = []
+
+    try:
+        zf_ctx = zipfile.ZipFile(archive_path, "r")
+    except (OSError, zipfile.BadZipFile) as exc:
+        return [f"cannot open archive as zip: {exc}"]
+
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if not infos:
+            return ["zip archive is empty"]
+
+        for zi in infos:
+            raw = zi.filename
+            if "\\" in raw:
+                backslash_entries.append(raw)
+            if _has_traversal(raw):
+                traversal.append(raw)
+            if stat.S_ISLNK(zi.external_attr >> 16):
+                symlinks.append(raw)
+            norm = _norm_member(raw)
+            if not norm:
+                continue
+            parts = norm.split("/")
+            base = parts[-1]
+            if base.startswith("._") or "__MACOSX" in parts:
+                appledouble.append(norm)
+            elif (
+                base in (".DS_Store", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+                or "__pycache__" in parts
+                or any(p in (".pytest_cache", ".mypy_cache", ".ruff_cache") for p in parts)
+                or base.lower().endswith((".pyc", ".pyo"))
+            ):
+                junk_files.append(norm)
+            raw_entries.append((norm, zi))
+
+        if traversal:
+            errors.append(f"path traversal entries found ({len(traversal)}): {traversal[:5]}")
+        if backslash_entries:
+            errors.append(f"non-POSIX backslash paths in zip ({len(backslash_entries)}): {backslash_entries[:5]}")
+        if symlinks:
+            errors.append(f"symlink entries disallowed in Windows zip ({len(symlinks)}): {symlinks[:5]}")
+        if appledouble:
+            errors.append(f"AppleDouble entries found ({len(appledouble)}): {appledouble[:5]}")
+        if junk_files:
+            errors.append(f"disallowed cache/metadata entries found ({len(junk_files)}): {junk_files[:5]}")
+
+        top_segments = {
+            norm.split("/", 1)[0]
+            for norm, zi in raw_entries
+            if not _has_traversal(zi.filename)
+        }
+        prefix = ""
+        if len(top_segments) == 1:
+            candidate = next(iter(top_segments))
+            if any("/" in norm for norm, zi in raw_entries if not _has_traversal(zi.filename)) and candidate not in ("bin", "engine", "terminal", "python", "share"):
+                prefix = candidate + "/"
+        info["top_prefix"] = prefix.rstrip("/")
+
+        files_in_zip: dict[str, zipfile.ZipInfo] = {}
+        for norm, zi in raw_entries:
+            if zi.is_dir():
+                continue
+            rel = norm[len(prefix):] if prefix and norm.startswith(prefix) else ("" if prefix and norm == prefix.rstrip("/") else norm)
+            if not rel:
+                continue
+            files_in_zip[rel] = zi
+
+        info.update(
+            file_count=len(files_in_zip),
+            symlink_count=len(symlinks),
+            appledouble_count=len(appledouble),
+            traversal_count=len(traversal),
+        )
+
+        if "bin/polystrata.ps1" in files_in_zip:
+            errors.append(
+                "forbidden entry bin/polystrata.ps1 found (PowerShell would execute it ahead of bin/polystrata.cmd "
+                "and fail under Restricted execution policy; use bin/polystrata-direct.ps1 instead)"
+            )
+
+        required_files = (
+            "bin/polystrata.cmd",
+            "bin/polystrata-direct.ps1",
+            "engine/strata-poly.exe",
+            "terminal/polystrata.py",
+            "terminal/requirements.txt",
+            "terminal/tools/chat.py",
+            "terminal/tools/highlight.py",
+            "share/completions/polystrata.ps1",
+            "VERSION",
+            "BUILD.json",
+            "LICENSE",
+        )
+        for req in required_files:
+            if req not in files_in_zip:
+                errors.append(f"missing required archive entry: {req}")
+
+        if "bin/polystrata.cmd" in files_in_zip:
+            cmd_bytes = zf.read(files_in_zip["bin/polystrata.cmd"])
+            if cmd_bytes.startswith(b"\xef\xbb\xbf"):
+                errors.append("bin/polystrata.cmd must be UTF-8 without BOM")
+            cmd_text = cmd_bytes.decode("utf-8", errors="replace")
+            if "chcp 65001" not in cmd_text or "%ERRORLEVEL%" not in cmd_text:
+                errors.append("bin/polystrata.cmd missing required UTF-8 (chcp 65001) or %ERRORLEVEL% propagation")
+
+        if check_binary_format:
+            for bin_rel in ("engine/strata-poly.exe", "engine/strata-vision.exe", "engine/strata-vision-hip.exe"):
+                zi = files_in_zip.get(bin_rel)
+                if zi is not None:
+                    head = zf.read(zi)[:4096]
+                    err = validate_binary_bytes(head, platform, bin_rel)
+                    if err:
+                        errors.append(err)
+
+        serve_tests = [
+            k for k in files_in_zip
+            if k.startswith("terminal/serve/") and is_serve_test_name(k.rsplit("/", 1)[-1])
+        ]
+        if serve_tests:
+            errors.append(f"unexpected test files under terminal/serve/: {serve_tests[:5]}")
+
+        dev_leaks = _find_terminal_dev_artifacts(sorted(files_in_zip))
+        if dev_leaks:
+            errors.append(f"disallowed compiled/dev artifacts under terminal/: {dev_leaks[:5]}")
+
+        build_json: dict[str, Any] | None = None
+        bj_info = files_in_zip.get("BUILD.json")
+        if bj_info is not None:
+            try:
+                parsed = json.loads(zf.read(bj_info).decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    errors.append("BUILD.json root must be a JSON object")
+                else:
+                    build_json = parsed
+                    info["build_json"] = build_json
+                    if build_json.get("platform") != platform:
+                        errors.append(
+                            f"BUILD.json platform mismatch: got {build_json.get('platform')!r}, expected {platform!r}"
+                        )
+            except Exception as exc:
+                errors.append(f"invalid BUILD.json: {exc}")
+
+        if require_python:
+            if "python/python.exe" not in files_in_zip:
+                errors.append("missing bundled Python runtime entry: python/python.exe")
+            if build_json is not None and build_json.get("python_bundled") is not True:
+                errors.append("BUILD.json reports python_bundled != true while require_python=True")
+
+    return errors
+
+
+def verify_polystrata_bundle(
+    archive_path: Path,
+    repo_root: Path = REPO_ROOT_DEFAULT,
+    *,
+    platform: str | None = None,
+    require_python: bool = True,
+    check_binary_format: bool = True,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Strictly verify a built PolyStrata bundle archive (.tar.gz or .zip)."""
+    archive_path = Path(archive_path)
+    repo_root = Path(repo_root)
+    plat = platform or _infer_platform_from_filename(archive_path)
+    if plat is None:
+        return (
+            False,
+            [f"cannot infer platform from archive filename {archive_path.name!r}; pass --platform"],
+            {"archive": str(archive_path)},
+        )
+    if plat not in PLATFORM_SPECS:
+        return False, [f"unsupported platform: {plat!r}"], {"archive": str(archive_path), "platform": plat}
+
+    if plat == "macos-arm64":
+        import package_polystrata_macos as mac_pkg  # noqa: PLC0415
+
+        return mac_pkg.verify_polystrata_macos_archive(archive_path, repo_root, require_python=require_python)
+
+    info: dict[str, Any] = {
+        "archive": str(archive_path),
+        "platform": plat,
+        "require_python": require_python,
+    }
+    if not archive_path.is_file():
+        return False, [f"archive not found: {archive_path}"], info
+
+    size_bytes = archive_path.stat().st_size
+    info["bytes"] = size_bytes
+    errors: list[str] = []
+    if size_bytes == 0:
+        errors.append("archive is empty (0 bytes)")
+    elif size_bytes >= MAX_ARCHIVE_BYTES:
+        errors.append(f"archive exceeds 2 GiB limit ({size_bytes} bytes)")
+
+    if plat == "windows-x86_64":
+        errors.extend(
+            _verify_windows_zip(
+                archive_path,
+                require_python=require_python,
+                check_binary_format=check_binary_format,
+                info=info,
+            )
+        )
+    else:
+        errors.extend(
+            _verify_linux_tar(
+                archive_path,
+                plat,
+                require_python=require_python,
+                check_binary_format=check_binary_format,
+                info=info,
+            )
+        )
+
+    return len(errors) == 0, errors, info
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Build or strictly verify self-contained PolyStrata release bundles (Linux, Windows, macOS).",
+    )
+    ap.add_argument("--verify", type=Path, default=None, help="Verify an existing PolyStrata bundle archive")
+    ap.add_argument(
+        "--platform",
+        choices=list(PLATFORM_ORDER),
+        default=None,
+        help="Target platform (required for build; inferred from filename for --verify if omitted)",
+    )
+    ap.add_argument("--engine-dir", type=Path, default=None, help="Directory holding engine binary (strata-poly[.exe]) and runtime libs")
+    ap.add_argument("--out", type=Path, default=None, help="Output directory for archive, .sha256, and optional manifest")
+    ap.add_argument("--repo", type=Path, default=REPO_ROOT_DEFAULT, help="PolyStrata repository root")
+    ap.add_argument("--version", default=None, help="Release version string (default: inferred from repo)")
+    ap.add_argument(
+        "--python-runtime", "--python-dir", dest="python_dir", type=Path, default=None,
+        help="Existing standalone/embeddable CPython directory or archive (.tar.gz / .zip) to bundle",
+    )
+    ap.add_argument("--python-cache", type=Path, default=None, help="Cache directory for pinned CPython download")
+    ap.add_argument("--wheelhouse", type=Path, default=None, help="Offline wheelhouse for locked runtime deps")
+    ap.add_argument("--skip-python", action="store_true", help="Omit bundled Python runtime (launcher falls back to system Python 3.10+)")
+    ap.add_argument("--skip-deps", action="store_true", help="Skip locked wheel installation into bundled Python (layout/cross-platform tests only)")
+    ap.add_argument("--engine-tree", action="store_true", help="Recursively include all regular files under --engine-dir (e.g. ROCm device trees)")
+    ap.add_argument("--skip-binary-check", action="store_true", help="Skip ELF/PE binary magic check on engine executables (test stubs only)")
+    ap.add_argument("--no-require-python", action="store_true", help="With --verify: do not require bundled Python inside the archive")
+    ap.add_argument("--flat", action="store_true", help="Do not wrap archive entries in a top-level polystrata-<ver>-<platform>/ directory")
+    ap.add_argument("--no-manifest", action="store_true", help="Do not write a single-platform polystrata-manifest.txt next to the archive")
+    ap.add_argument("--commit", default=None, help="Build commit SHA recorded in BUILD.json")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    if args.verify is not None:
+        ok, errors, info = verify_polystrata_bundle(
+            args.verify,
+            args.repo,
+            platform=args.platform,
+            require_python=not args.no_require_python,
+            check_binary_format=not args.skip_binary_check,
+        )
+        if args.json:
+            print(json.dumps({"ok": ok, "errors": errors, "info": info}, indent=2))
+        else:
+            status = "PASS" if ok else "FAIL"
+            print(
+                f"[{status}] {args.verify.name}: platform={info.get('platform', 'unknown')} "
+                f"files={info.get('file_count', 0)}"
+            )
+            for err in errors:
+                print(f"  ERROR: {err}", file=sys.stderr)
+        return 0 if ok else 1
+
+    if args.platform is None or args.engine_dir is None or args.out is None:
+        ap.error("--platform, --engine-dir, and --out are required unless --verify is passed")
+
+    result = build_polystrata_bundle(
+        args.platform,
+        args.engine_dir,
+        args.out,
+        args.repo,
+        version=args.version,
+        python_dir=args.python_dir,
+        python_cache=args.python_cache,
+        skip_python=args.skip_python,
+        skip_deps=args.skip_deps,
+        wheelhouse=args.wheelhouse,
+        engine_tree=args.engine_tree,
+        check_binary_format=not args.skip_binary_check,
+        flat=args.flat,
+        write_manifest=not args.no_manifest,
+        commit=args.commit,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Built {result['archive']} ({result['bytes']} bytes, sha256={result['sha256']})")
+        print(f"Manifest: {result['manifest_line']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
