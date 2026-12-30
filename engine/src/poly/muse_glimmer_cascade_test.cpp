@@ -700,6 +700,9 @@ void test_p15_pack_prefill_and_flash128_v2_2seg(const std::string& tmp) {
         }
     };
 
+    run_2seg_case("2SEG_pfx137_r65_sk1", 65, 137, 137, 0);
+    run_2seg_case("2SEG_pfx137_r65_sk4", 65, 137, 200, 4);
+    run_2seg_case("2SEG_pfx137_r257_sk4", 257, 137, 4120, 4);
     run_2seg_case("2SEG_pfx256_r85_sk4", 85, 256, 256, 4);
     run_2seg_case("2SEG_pfx4096_r85_sk8", 85, 4096, 4120, 8);
     run_2seg_case("1SEG_pos4096_r85_autoSK", 85, 0, 4096, 0);

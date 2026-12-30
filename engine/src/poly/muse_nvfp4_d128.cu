@@ -6,7 +6,7 @@
 //   - Row stride = kv_heads * 72 bytes. Head 1 starts at offset 72 (8-byte aligned, NOT 16-byte aligned).
 //   - All global->shared copies for NVFP4 K/V use 8-byte `cp.async.ca.shared.global [%0], [%1], 8, %2`.
 //   - Zero-spill branchless `__byte_perm` E2M1 + `__nv_cvt_fp8x2_to_halfraw2` UE4M3 exact FP16 dequant.
-//   - Static SMEM = 26,624 B (26 KiB) per CTA -> zero cudaFuncSetAttribute -> 100% CUDA Graph capture safe.
+//   - Static SMEM <= 41,984 B (41 KiB prefill / 26 KiB decode & cascade) per CTA -> zero cudaFuncSetAttribute -> 100% CUDA Graph capture safe.
 //   - Compiles cleanly on sm_75+ (graceful runtime skip < sm_80) and HIP (clean no-op stubs).
 #include "muse_nvfp4_d128.hpp"
 
@@ -46,6 +46,7 @@ constexpr int kWarp = 32;
 constexpr int kThreads = kWarps * kWarp;   // 256
 constexpr int kDim = 128;
 constexpr int kKeys = 32;
+constexpr int kPrefillKeys = 64;
 constexpr int kRow = kDim + 8;             // 136 halves = 272 B (16B aligned, bank-conflict-free ldmatrix)
 constexpr size_t kNv4HeadBytes = 72u;      // 64 packed E2M1 bytes + 8 UE4M3 scale bytes
 constexpr float kLog2e = 1.4426950408889634f;
@@ -94,6 +95,20 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], 
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma16816_f16_2(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+        : "+r"(c[0]), "+r"(c[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ float fast_exp2(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
@@ -501,10 +516,12 @@ nvfp4_d128_2seg_body(
 }
 
 // ============================================================================
-// Kernel 2: Prefill 2-Segment NVFP4-G16 (Tail-First Tile Order, Adaptive Split-K)
+// Kernel 2: Prefill 2-Segment NVFP4-G16 (Arm 1: kKeys=64, FP16-acc PV, fast_exp2, swz16 SMEM)
+//   Static SMEM = 41,984 B (41 KiB < 48 KiB -> zero cudaFuncSetAttribute, SM80+ & Graph safe).
+//   Tail-first row-tile ordering + Adaptive Split-K + 2-segment CoW.
 // ============================================================================
 
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads, 1)
 fattn_nvfp4_d128_2seg_kernel(
     const float* __restrict__ q,
     const uint8_t* __restrict__ pfx_k, const uint8_t* __restrict__ pfx_v,
@@ -512,9 +529,267 @@ fattn_nvfp4_d128_2seg_kernel(
     float* __restrict__ part, float* __restrict__ out,
     int rows, int n_head, int kv_heads, long long pos, float scale_log2,
     int n_splits, int row_tiles, long long pfx_len) {
+#if MUSE_NVFP4_SM80
+    const int split_idx = int(blockIdx.x);
+    const int g = int(blockIdx.y);
     const int rt = (row_tiles - 1) - int(blockIdx.z);
-    nvfp4_d128_2seg_body<true>(q, pfx_k, pfx_v, sfx_k, sfx_v, part, out, rows, n_head, kv_heads, pos, scale_log2,
-                               nullptr, n_splits, int(blockIdx.x), int(blockIdx.y), rt * 8, pfx_len);
+    const int tok_off = rt * kWarps;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, w = tid >> 5;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int tok = tok_off + w;
+    const int head[2] = {g * 16 + gid, g * 16 + gid + 8};
+
+    const long long hi = pos + min(rows, tok_off + kWarps);
+    const long long total_blks = max(0LL, (hi + kPrefillKeys - 1) / kPrefillKeys);
+    const long long blk_lo = (total_blks * split_idx) / n_splits;
+    const long long blk_hi = (total_blks * (split_idx + 1)) / n_splits;
+
+    if (blk_lo >= blk_hi && n_splits > 1) {
+        if (tok < rows && tig == 0) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float* pb = part + ((size_t(tok) * size_t(n_head) + size_t(head[i])) * size_t(n_splits) +
+                                    size_t(split_idx)) *
+                                       130u;
+                pb[128] = -INFINITY;
+                pb[129] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int hi2 = 0; hi2 < 2; ++hi2) {
+                float2 x = make_float2(0.0f, 0.0f);
+                if (tok < rows) {
+                    x = *reinterpret_cast<const float2*>(
+                        q + (size_t(tok) * size_t(n_head) + size_t(head[i])) * kDim + 16 * k + 8 * hi2 + 2 * tig);
+                }
+                qa[k][i + 2 * hi2] = half2_bits(x.x * scale_log2, x.y * scale_log2);
+            }
+        }
+    }
+
+    float o[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        o[n][0] = 0.0f;
+        o[n][1] = 0.0f;
+        o[n][2] = 0.0f;
+        o[n][3] = 0.0f;
+    }
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+
+    // Static SMEM = 4096 + 4096 + 512 + 512 + 16384 + 16384 = 41,984 B (41.0 KiB)
+    __shared__ __align__(16) uint8_t raw_k[kPrefillKeys][64];
+    __shared__ __align__(16) uint8_t raw_v[kPrefillKeys][64];
+    __shared__ __align__(16) uint8_t raw_ks[kPrefillKeys][8];
+    __shared__ __align__(16) uint8_t raw_vs[kPrefillKeys][8];
+    __shared__ __align__(16) uint8_t ks_h[kPrefillKeys * 256];
+    __shared__ __align__(16) uint8_t vs_h[kPrefillKeys * 256];
+
+    const long long k_lo = blk_lo * kPrefillKeys;
+    const long long k_hi = min(hi, blk_hi * kPrefillKeys);
+    const long long own = pos + tok;
+    const long long eff_hi = (tok < rows) ? min(own, k_hi - 1) : -1LL;
+
+    const auto fetch_raw = [&](long long k0) {
+#pragma unroll 1
+        for (int i = tid; i < kPrefillKeys * 8; i += kThreads) {
+            const int r = i >> 3;
+            const size_t off = size_t(i & 7) * 8u;
+            const long long key = k0 + r;
+            const bool ok = (key >= 0 && key < k_hi);
+            const bool in_pfx = ok && (pfx_len > 0) && (key < pfx_len);
+            const size_t row_idx = ok ? size_t(in_pfx ? key : (key - pfx_len)) : 0u;
+            const size_t head_off = (row_idx * size_t(kv_heads) + size_t(g)) * kNv4HeadBytes;
+            const uint8_t* k_base = in_pfx ? pfx_k : sfx_k;
+            const uint8_t* v_base = in_pfx ? pfx_v : sfx_v;
+            cp_async_ca_8(&raw_k[r][off], k_base + (ok ? head_off + off : 0u), ok);
+            cp_async_ca_8(&raw_v[r][off], v_base + (ok ? head_off + off : 0u), ok);
+        }
+        if (tid < kPrefillKeys) {
+            const long long skey = k0 + tid;
+            const bool kok = (skey >= 0 && skey < k_hi);
+            const bool kin_pfx = kok && (pfx_len > 0) && (skey < pfx_len);
+            const size_t krow = kok ? size_t(kin_pfx ? skey : (skey - pfx_len)) : 0u;
+            const size_t s_off = (krow * size_t(kv_heads) + size_t(g)) * kNv4HeadBytes + 64u;
+            const uint8_t* ks_base = kin_pfx ? pfx_k : sfx_k;
+            const uint8_t* vs_base = kin_pfx ? pfx_v : sfx_v;
+            cp_async_ca_8(&raw_ks[tid][0], ks_base + (kok ? s_off : 0u), kok);
+            cp_async_ca_8(&raw_vs[tid][0], vs_base + (kok ? s_off : 0u), kok);
+        }
+        cp_async_commit();
+    };
+
+    if (k_lo < k_hi) {
+        fetch_raw(k_lo);
+        cp_async_wait<0>();
+        __syncthreads();
+        for (long long k0 = k_lo; k0 < k_hi; k0 += kPrefillKeys) {
+            // CTA-cooperative NVFP4 -> swizzled FP16 SMEM unpack; after sync, raw_* buffers are free for next fetch.
+#pragma unroll 1
+            for (int i = tid; i < kPrefillKeys * 16; i += kThreads) {
+                const int r = i >> 4, ch16 = i & 15;
+                const int dst_off = r * 256 + ((ch16 ^ (r & 7)) << 4);
+                const uint32_t kp = *reinterpret_cast<const uint32_t*>(&raw_k[r][ch16 << 2]);
+                *reinterpret_cast<uint4*>(ks_h + dst_off) = dequant_nvfp4x8_to_h2x4(kp, raw_ks[r][ch16 >> 1]);
+                const uint32_t vp = *reinterpret_cast<const uint32_t*>(&raw_v[r][ch16 << 2]);
+                *reinterpret_cast<uint4*>(vs_h + dst_off) = dequant_nvfp4x8_to_h2x4(vp, raw_vs[r][ch16 >> 1]);
+            }
+            __syncthreads();
+
+            const bool more = (k0 + kPrefillKeys < k_hi);
+            if (more) fetch_raw(k0 + kPrefillKeys);
+
+            if (k0 <= eff_hi) {
+                float s[8][4];
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    s[n][0] = 0.0f;
+                    s[n][1] = 0.0f;
+                    s[n][2] = 0.0f;
+                    s[n][3] = 0.0f;
+                    const int k_row = 8 * n + (lane & 7);
+#pragma unroll
+                    for (int k = 0; k < 8; k += 2) {
+                        const int ch16 = 2 * k + (lane >> 3);
+                        uint32_t b0, b1, b2, b3;
+                        ldmatrix_x4(b0, b1, b2, b3,
+                                    reinterpret_cast<const half*>(ks_h + k_row * 256 + ((ch16 ^ (k_row & 7)) << 4)),
+                                    false);
+                        mma16816(s[n], qa[k], b0, b1);
+                        mma16816(s[n], qa[k + 1], b2, b3);
+                    }
+                }
+                const bool interior = (k0 + kPrefillKeys - 1 <= eff_hi);
+                const int vhi = interior ? (kPrefillKeys - 1) : int(eff_hi - k0);
+                float f_scale[2];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    float mx = -INFINITY;
+#pragma unroll
+                    for (int n = 0; n < 8; ++n) {
+                        if (!interior) {
+                            const int c0 = 8 * n + 2 * tig;
+                            if (c0 > vhi) s[n][2 * i] = -INFINITY;
+                            if (c0 + 1 > vhi) s[n][2 * i + 1] = -INFINITY;
+                        }
+                        mx = fmaxf(mx, s[n][2 * i]);
+                        mx = fmaxf(mx, s[n][2 * i + 1]);
+                    }
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                    const float now = fmaxf(m[i], mx);
+                    const float base = (now == -INFINITY) ? 0.0f : now;
+                    f_scale[i] = (m[i] == -INFINITY) ? 0.0f : fast_exp2(m[i] - base);
+                    m[i] = now;
+                    l[i] *= f_scale[i];
+#pragma unroll
+                    for (int n = 0; n < 8; ++n) {
+                        const float e0 = (s[n][2 * i] == -INFINITY) ? 0.0f : fast_exp2(s[n][2 * i] - base);
+                        const float e1 = (s[n][2 * i + 1] == -INFINITY) ? 0.0f : fast_exp2(s[n][2 * i + 1] - base);
+                        s[n][2 * i] = e0;
+                        s[n][2 * i + 1] = e1;
+                        l[i] += e0 + e1;
+                    }
+                }
+                if (!__all_sync(0xffffffffu, f_scale[0] == 1.0f && f_scale[1] == 1.0f)) {
+#pragma unroll
+                    for (int n = 0; n < 16; ++n) {
+                        o[n][0] *= f_scale[0];
+                        o[n][1] *= f_scale[0];
+                        o[n][2] *= f_scale[1];
+                        o[n][3] *= f_scale[1];
+                    }
+                }
+                uint32_t pa[4][4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    pa[k][0] = half2_bits(s[2 * k][0], s[2 * k][1]);
+                    pa[k][1] = half2_bits(s[2 * k][2], s[2 * k][3]);
+                    pa[k][2] = half2_bits(s[2 * k + 1][0], s[2 * k + 1][1]);
+                    pa[k][3] = half2_bits(s[2 * k + 1][2], s[2 * k + 1][3]);
+                }
+#pragma unroll
+                for (int nb = 0; nb < 16; nb += 2) {
+                    uint32_t acc0[2] = {0u, 0u}, acc1[2] = {0u, 0u};
+                    const int ch16 = nb + (lane >> 4);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int v_row = 16 * k + (lane & 7) + (((lane >> 3) & 1) << 3);
+                        uint32_t b0, b1, b2, b3;
+                        ldmatrix_x4(b0, b1, b2, b3,
+                                    reinterpret_cast<const half*>(vs_h + v_row * 256 + ((ch16 ^ (v_row & 7)) << 4)),
+                                    true);
+                        mma16816_f16_2(acc0, pa[k], b0, b1);
+                        mma16816_f16_2(acc1, pa[k], b2, b3);
+                    }
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&acc0[0]));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&acc0[1]));
+                    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&acc1[0]));
+                    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&acc1[1]));
+                    o[nb][0] += f0.x;
+                    o[nb][1] += f0.y;
+                    o[nb][2] += f1.x;
+                    o[nb][3] += f1.y;
+                    o[nb + 1][0] += f2.x;
+                    o[nb + 1][1] += f2.y;
+                    o[nb + 1][2] += f3.x;
+                    o[nb + 1][3] += f3.y;
+                }
+            }
+
+            if (more) {
+                cp_async_wait<0>();
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tok < rows) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+            if (n_splits == 1) {
+                const float inv_l = (l[i] > 0.0f) ? (1.0f / l[i]) : 0.0f;
+                float* y = out + (size_t(tok) * size_t(n_head) + size_t(head[i])) * kDim + 2 * tig;
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    *reinterpret_cast<float2*>(y + 8 * n) =
+                        make_float2(o[n][2 * i] * inv_l, o[n][2 * i + 1] * inv_l);
+                }
+            } else {
+                float* pb = part + ((size_t(tok) * size_t(n_head) + size_t(head[i])) * size_t(n_splits) +
+                                    size_t(split_idx)) *
+                                       130u;
+                if (m[i] != -INFINITY) {
+                    float* py = pb + 2 * tig;
+#pragma unroll
+                    for (int n = 0; n < 16; ++n) {
+                        *reinterpret_cast<float2*>(py + 8 * n) = make_float2(o[n][2 * i], o[n][2 * i + 1]);
+                    }
+                }
+                if (tig == 0) {
+                    pb[128] = m[i];
+                    pb[129] = l[i];
+                }
+            }
+        }
+    }
+#else
+    (void) q; (void) pfx_k; (void) pfx_v; (void) sfx_k; (void) sfx_v; (void) part; (void) out;
+    (void) rows; (void) n_head; (void) kv_heads; (void) pos; (void) scale_log2;
+    (void) n_splits; (void) row_tiles; (void) pfx_len;
+#endif
 }
 
 // ============================================================================

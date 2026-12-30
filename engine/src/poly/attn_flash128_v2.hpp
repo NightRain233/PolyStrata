@@ -5,8 +5,8 @@
 //   0 = OFF (default; caller runs unmodified baseline attn_flash128_kernel)
 //   1 = safe:
 //         FP16 KV: V1_FASTEXP_EDGE_F16 (8W, 68 KiB dbl-buf cp.async, fast_exp2 + hoisted interior/edge mask; sm_80+)
-//         Q8_0 KV: V7A_Q8_INT8_QK_F16ACC_PV_8W (8W, 34 KiB 2-stage raw int8+scales cp.async, INT8 m16n8k32 QK^T +
-//                  __byte_perm V unpack + FP16-acc m16n8k16 PV -> FP32 O + Global Split-K; sm_80+)
+//         Q8_0 KV: V7A_V2_Q8_INT8_QK_F16ACC_PV_8W (8W, 42.5 KiB 2-stage K + CTA-coop V->FP16 swz16 SMEM `vh_f16` +
+//                  ks->FP32, INT8 m16n8k32 QK^T + FP16-acc m16n8k16 PV -> FP32 O + Global Split-K; sm_80+)
 //   2 = fp8 (Blackwell/Ada sm_89+; cleanly falls back to mode 1 on sm_80..sm_86):
 //         FP16 KV: V5_FP8_F32ACC_8W (8W, 48 KiB overlapped cp.async + dynamic per-tile K/V scaling -> E4M3 SMEM,
 //                  m16n8k32.f32.e4m3.e4m3.f32 for both QK^T and PV + Global Split-K)

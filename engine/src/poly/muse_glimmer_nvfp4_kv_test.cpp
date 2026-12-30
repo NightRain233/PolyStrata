@@ -82,8 +82,8 @@ void test_cuda_nvfp4_d128_parity(const std::string& tmp) {
     constexpr int kD = 128;
     constexpr int kNH = 32;
     constexpr int kNKV = 2;
-    constexpr int kMaxRows = 192;
-    constexpr int kMaxKeys = 512 + kMaxRows;  // 704
+    constexpr int kMaxRows = 456;
+    constexpr int kMaxKeys = 4096 + kMaxRows;  // 4552 (covers 4096-context prefill + Split-K empty-split rows=456)
     constexpr size_t kRowBytes = kv_nvfp4_bytes_per_row(kNKV, kD);  // 144 B
     constexpr size_t kScoreFloats = size_t(4) << 20;                // 16 MiB
     const float kScale = 1.0f / std::sqrt(float(kD));
@@ -143,12 +143,12 @@ void test_cuda_nvfp4_d128_parity(const std::string& tmp) {
               "M1C h2d sfx_v");
     };
 
-    // ---- 1. fattn_2seg direct parity (1-seg & 2-seg CoW, sk=1 & Split-K sk>1) ----
+    // ---- 1. fattn_2seg direct parity (1-seg & 2-seg CoW incl. non-64-aligned pfx=137, sk=1 & Split-K sk>1) ----
     float worst_fattn = 0.0f;
     {
-        const int fattn_rows[] = {1, 7, 16, 64, 192};
-        const int64_t fattn_pos[] = {0, 37, 256, 512};
-        const int64_t pfx_lens[] = {0, 37, 128};
+        const int fattn_rows[] = {1, 7, 16, 17, 64, 129, 192};
+        const int64_t fattn_pos[] = {0, 37, 63, 64, 256, 513, 4096};
+        const int64_t pfx_lens[] = {0, 37, 128, 137};
         for (int64_t pfx_len : pfx_lens) {
             prepare_2seg(pfx_len);
             const uint8_t* pk = pfx_len > 0 ? static_cast<const uint8_t*>(d_pfx_k.p) : nullptr;
@@ -182,20 +182,299 @@ void test_cuda_nvfp4_d128_parity(const std::string& tmp) {
                         CHECK(cudaMemcpy(h_got.data(), d_out_got.p, n_floats * sizeof(float),
                                          cudaMemcpyDeviceToHost) == cudaSuccess,
                               "M1C fattn d2h got");
+                        bool all_finite = true;
+                        for (float v : h_got) {
+                            if (!std::isfinite(v)) {
+                                all_finite = false;
+                                break;
+                            }
+                        }
+                        CHECK(all_finite, "M1C fattn_2seg produced NaN/Inf");
                         const float diff = max_abs_diff_f32(h_got, h_ref);
                         worst_fattn = std::max(worst_fattn, diff);
-                        if (!(diff < 2e-2f)) {
+                        if (!(diff <= 2e-3f)) {
                             std::fprintf(stderr,
                                          "DIAG M1C fattn pfx=%lld pos=%lld rows=%d scratch=%d diff=%.6e\n",
                                          (long long) pfx_len, (long long) pos, rows, (int) use_scratch, diff);
                         }
-                        CHECK(diff < 2e-2f, "M1C fattn_2seg FP32 parity exceeded 2e-2");
+                        CHECK(diff <= 2e-3f, "M1C fattn_2seg FP32 parity exceeded 2e-3");
                     }
                 }
             }
         }
-        std::printf("  [M1C-1] fattn_2seg (1-seg + 2-seg pfx=37,128; sk=1 & Split-K) max_abs=%.3e PASS\n",
+        std::printf("  [M1C-1] fattn_2seg (1-seg + 2-seg pfx=37,128,137; pos<=4096; sk=1 & Split-K) max_abs=%.3e PASS\n",
                     worst_fattn);
+
+        // ---- 1b. High-risk Split-K boundary branches (within kScoreFloats=4M, base_ctas=114 < sm_count):
+        //   pos=56, rows=456 -> total_keys=512, sk=2, rt=0 hi=64 -> total_blks=1 < sk (empty split early return)
+        //   pos=58, rows=456 -> total_keys=514, sk=2, rt=0 hi=66 -> total_blks=2, split=1 k_lo=64, w=0..5 own<64
+        //                       (n_splits > 1 with m[i] == -INFINITY epilogue path)
+        float worst_splitk_edge = 0.0f;
+        const int64_t edge_pos_list[] = {56, 58};
+        const int64_t edge_pfx_list[] = {0, 137};
+        constexpr int kEdgeRows = 456;
+        for (int64_t pfx_len : edge_pfx_list) {
+            prepare_2seg(pfx_len);
+            const uint8_t* pk = pfx_len > 0 ? static_cast<const uint8_t*>(d_pfx_k.p) : nullptr;
+            const uint8_t* pv = pfx_len > 0 ? static_cast<const uint8_t*>(d_pfx_v.p) : nullptr;
+            const uint8_t* sk = static_cast<const uint8_t*>(pfx_len > 0 ? d_sfx_k.p : d_k_full.p);
+            const uint8_t* sv = static_cast<const uint8_t*>(pfx_len > 0 ? d_sfx_v.p : d_v_full.p);
+            for (int64_t pos : edge_pos_list) {
+                const size_t n_floats = size_t(kEdgeRows) * kNH * kD;
+                q4_attend_nvfp4(static_cast<const float*>(d_q.p), static_cast<const uint8_t*>(d_k_full.p),
+                                static_cast<const uint8_t*>(d_v_full.p), pos, kEdgeRows,
+                                static_cast<float*>(d_out_ref.p), static_cast<float*>(d_score.p), kScoreFloats, kD,
+                                kNH, kNKV, kScale, st, false, nullptr, 0, 0, nullptr);
+                std::vector<float> h_ref(n_floats), h_got(n_floats);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1b ref sync");
+                CHECK(cudaMemcpy(h_ref.data(), d_out_ref.p, n_floats * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "M1C-1b d2h ref");
+
+                for (bool use_scratch : {true, false}) {
+                    CHECK(cudaMemsetAsync(d_out_got.p, 0x7F, n_floats * sizeof(float), st) == cudaSuccess,
+                          "M1C-1b memset");
+                    CHECK(muse_nvfp4_d128::fattn_2seg(
+                              static_cast<const float*>(d_q.p), pk, pv, sk, sv, pfx_len, pos, kEdgeRows,
+                              use_scratch ? static_cast<float*>(d_score.p) : nullptr,
+                              use_scratch ? kScoreFloats : 0u, static_cast<float*>(d_out_got.p), kD, kNH, kNKV, kScale,
+                              st),
+                          "M1C-1b fattn_2seg unexpectedly declined");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1b sync");
+                    CHECK(cudaGetLastError() == cudaSuccess, "M1C-1b cuda error");
+                    CHECK(cudaMemcpy(h_got.data(), d_out_got.p, n_floats * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "M1C-1b d2h got");
+                    bool all_finite = true;
+                    for (float v : h_got) {
+                        if (!std::isfinite(v)) {
+                            all_finite = false;
+                            break;
+                        }
+                    }
+                    CHECK(all_finite, "M1C-1b fattn_2seg Split-K edge produced NaN/Inf");
+                    const float diff = max_abs_diff_f32(h_got, h_ref);
+                    worst_splitk_edge = std::max(worst_splitk_edge, diff);
+                    if (!(diff <= 2e-3f)) {
+                        std::fprintf(stderr, "DIAG M1C-1b pfx=%lld pos=%lld rows=%d scratch=%d diff=%.6e\n",
+                                     (long long) pfx_len, (long long) pos, kEdgeRows, (int) use_scratch, diff);
+                    }
+                    CHECK(diff <= 2e-3f, "M1C-1b fattn_2seg Split-K edge parity exceeded 2e-3");
+                }
+            }
+        }
+        std::printf("  [M1C-1b] fattn_2seg Split-K empty-split (pos=56) & -INF epilogue (pos=58), rows=456, pfx=0/137 max_abs=%.3e PASS\n",
+                    worst_splitk_edge);
+
+        // ---- 1c. Robustness & numerical edge cases: Outlier1000, SinkThenNormal, Q=0, corrupted UE4M3 (0x7F/0xFF) ----
+        {
+            constexpr int kRobRows = 129;
+            constexpr int64_t kRobPos = 513;
+            constexpr int64_t kRobPfx = 137;
+            constexpr int kRobKeys = int(kRobPos) + kRobRows;  // 642
+            const size_t n_floats = size_t(kRobRows) * kNH * kD;
+
+            auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    dot += double(a[i]) * double(b[i]);
+                    na += double(a[i]) * double(a[i]);
+                    nb += double(b[i]) * double(b[i]);
+                }
+                return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+            };
+
+            auto run_robust_case = [&](const char* tag, const std::vector<float>& q_case,
+                                       const std::vector<uint8_t>& k_case, const std::vector<uint8_t>& v_case,
+                                       float max_abs_tol, double min_cos, float min_peak_mag) {
+                DevPtr dq_c(d_alloc(q_case.size() * sizeof(float)));
+                DevPtr dk_c(d_alloc(k_case.size()));
+                DevPtr dv_c(d_alloc(v_case.size()));
+                const size_t pfx_b = size_t(kRobPfx) * kRowBytes;
+                const size_t sfx_b = k_case.size() - pfx_b;
+                DevPtr dpk_c(d_alloc(pfx_b)), dpv_c(d_alloc(pfx_b));
+                DevPtr dsk_c(d_alloc(sfx_b)), dsv_c(d_alloc(sfx_b));
+
+                CHECK(cudaMemcpy(dq_c.p, q_case.data(), q_case.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                      "M1C-1c h2d q");
+                CHECK(cudaMemcpy(dk_c.p, k_case.data(), k_case.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1c h2d k");
+                CHECK(cudaMemcpy(dv_c.p, v_case.data(), v_case.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1c h2d v");
+                CHECK(cudaMemcpy(dpk_c.p, k_case.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1c h2d pfx_k");
+                CHECK(cudaMemcpy(dpv_c.p, v_case.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1c h2d pfx_v");
+                CHECK(cudaMemcpy(dsk_c.p, k_case.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1c h2d sfx_k");
+                CHECK(cudaMemcpy(dsv_c.p, v_case.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1c h2d sfx_v");
+
+                q4_attend_nvfp4(static_cast<const float*>(dq_c.p), static_cast<const uint8_t*>(dk_c.p),
+                                static_cast<const uint8_t*>(dv_c.p), kRobPos, kRobRows,
+                                static_cast<float*>(d_out_ref.p), static_cast<float*>(d_score.p), kScoreFloats, kD,
+                                kNH, kNKV, kScale, st, false, nullptr, 0, 0, nullptr);
+                std::vector<float> h_ref(n_floats), h_got(n_floats);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1c ref sync");
+                CHECK(cudaMemcpy(h_ref.data(), d_out_ref.p, n_floats * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "M1C-1c d2h ref");
+
+                float worst_d = 0.0f;
+                double worst_c = 1.0;
+                for (bool use_scratch : {true, false}) {
+                    CHECK(cudaMemsetAsync(d_out_got.p, 0x7F, n_floats * sizeof(float), st) == cudaSuccess,
+                          "M1C-1c memset");
+                    CHECK(muse_nvfp4_d128::fattn_2seg(
+                              static_cast<const float*>(dq_c.p), static_cast<const uint8_t*>(dpk_c.p),
+                              static_cast<const uint8_t*>(dpv_c.p), static_cast<const uint8_t*>(dsk_c.p),
+                              static_cast<const uint8_t*>(dsv_c.p), kRobPfx, kRobPos, kRobRows,
+                              use_scratch ? static_cast<float*>(d_score.p) : nullptr,
+                              use_scratch ? kScoreFloats : 0u, static_cast<float*>(d_out_got.p), kD, kNH, kNKV, kScale,
+                              st),
+                          "M1C-1c fattn_2seg unexpectedly declined");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1c sync");
+                    CHECK(cudaGetLastError() == cudaSuccess, "M1C-1c cuda error");
+                    CHECK(cudaMemcpy(h_got.data(), d_out_got.p, n_floats * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "M1C-1c d2h got");
+
+                    bool all_finite = true;
+                    float peak_mag = 0.0f;
+                    for (float v : h_got) {
+                        if (!std::isfinite(v)) {
+                            all_finite = false;
+                            break;
+                        }
+                        peak_mag = std::max(peak_mag, std::fabs(v));
+                    }
+                    CHECK(all_finite, "M1C-1c produced NaN/Inf");
+                    if (min_peak_mag > 0.0f) {
+                        CHECK(peak_mag >= min_peak_mag, "M1C-1c Outlier1000 peak magnitude clipped");
+                    }
+                    const float diff = max_abs_diff_f32(h_got, h_ref);
+                    const double cs = cos_sim(h_got, h_ref);
+                    worst_d = std::max(worst_d, diff);
+                    worst_c = std::min(worst_c, cs);
+                    if (!(diff <= max_abs_tol) || !(cs >= min_cos)) {
+                        std::fprintf(stderr, "DIAG M1C-1c %s scratch=%d diff=%.6e cos=%.8f peak=%.3f\n", tag,
+                                     (int) use_scratch, diff, cs, peak_mag);
+                    }
+                    CHECK(diff <= max_abs_tol, "M1C-1c max_abs exceeded tolerance");
+                    CHECK(cs >= min_cos, "M1C-1c cosine similarity below threshold");
+                }
+                std::printf("  [M1C-1c %s] max_abs=%.3e cos=%.8f PASS\n", tag, worst_d, worst_c);
+            };
+
+            auto encode_kv_f32 = [&](const std::vector<float>& kf, const std::vector<float>& vf,
+                                     std::vector<uint8_t>& kn, std::vector<uint8_t>& vn) {
+                kn.resize(size_t(kRobKeys) * kRowBytes);
+                vn.resize(size_t(kRobKeys) * kRowBytes);
+                for (int r = 0; r < kRobKeys; ++r) {
+                    for (int h = 0; h < kNKV; ++h) {
+                        const size_t f_off = (size_t(r) * kNKV + size_t(h)) * kD;
+                        const size_t b_off = (size_t(r) * kNKV + size_t(h)) * kv_nvfp4_bytes_per_head(kD);
+                        kv_nvfp4_quantize_head_host(kf.data() + f_off, kD, kn.data() + b_off);
+                        kv_nvfp4_quantize_head_host(vf.data() + f_off, kD, vn.data() + b_off);
+                    }
+                }
+            };
+
+            // (i) Outlier1000: sparse +-1000 K/V outliers across pfx & sfx tiles (no FP16-acc overflow / clipping)
+            {
+                std::vector<float> q_o(h_q.begin(), h_q.begin() + ptrdiff_t(n_floats));
+                std::vector<float> kf(size_t(kRobKeys) * kNKV * kD), vf(size_t(kRobKeys) * kNKV * kD);
+                for (float& x : kf) x = rf();
+                for (float& x : vf) x = rf();
+                for (int r : {0, 1, 128, 129, 200}) {
+                    for (int g = 0; g < kNKV; ++g) {
+                        const size_t base = (size_t(r) * kNKV + size_t(g)) * kD;
+                        const float sgn = (r & 1) ? -1.0f : 1.0f;
+                        kf[base + 0] = sgn * (r >= 128 ? 950.0f : 600.0f);
+                        kf[base + 7] = -sgn * (r >= 128 ? 900.0f : 550.0f);
+                        vf[base + 3] = sgn * (r >= 128 ? 1000.0f : 600.0f);
+                        vf[base + 19] = -sgn * (r >= 128 ? 980.0f : 550.0f);
+                    }
+                }
+                for (int r = 0; r < kRobRows; ++r) {
+                    for (int h = 0; h < kNH; ++h) {
+                        const size_t base = (size_t(r) * kNH + size_t(h)) * kD;
+                        q_o[base + 0] = 0.25f;
+                        q_o[base + 7] = -0.25f;
+                    }
+                }
+                std::vector<uint8_t> kn, vn;
+                encode_kv_f32(kf, vf, kn, vn);
+                run_robust_case("Outlier1000", q_o, kn, vn, /*max_abs_tol=*/1.0f, /*min_cos=*/0.9999,
+                                /*min_peak_mag=*/400.0f);
+            }
+
+            // (ii) SinkThenNormal: early tile |V|~1000 followed by +12.7-nat boosted normal |V|<=0.5 keys
+            {
+                std::vector<float> q_s(h_q.begin(), h_q.begin() + ptrdiff_t(n_floats));
+                std::vector<float> kf(size_t(kRobKeys) * kNKV * kD), vf(size_t(kRobKeys) * kNKV * kD);
+                for (float& x : kf) x = rf();
+                for (float& x : vf) x = rf() * 0.4f;
+                for (int r = 0; r < kRobKeys; ++r) {
+                    for (int g = 0; g < kNKV; ++g) {
+                        const size_t base = (size_t(r) * kNKV + size_t(g)) * kD;
+                        if (r < 64) {
+                            kf[base + 0] = 0.0f;
+                            if (r < 8) {
+                                const float sgn = (r & 1) ? -1.0f : 1.0f;
+                                vf[base + 3] = sgn * 1000.0f;
+                                vf[base + 19] = -sgn * 960.0f;
+                            }
+                        } else {
+                            kf[base + 0] = 36.0f;
+                        }
+                    }
+                }
+                for (int r = 0; r < kRobRows; ++r) {
+                    for (int h = 0; h < kNH; ++h) {
+                        q_s[(size_t(r) * kNH + size_t(h)) * kD + 0] = 4.0f;
+                    }
+                }
+                std::vector<uint8_t> kn, vn;
+                encode_kv_f32(kf, vf, kn, vn);
+                run_robust_case("SinkThenNormal", q_s, kn, vn, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999, 0.0f);
+            }
+
+            // (iii) Q = 0: uniform softmax over all causal keys (checks zero-input stability & exact V mean)
+            {
+                std::vector<float> q_zero(n_floats, 0.0f);
+                std::vector<uint8_t> kn(h_knv.begin(), h_knv.begin() + ptrdiff_t(size_t(kRobKeys) * kRowBytes));
+                std::vector<uint8_t> vn(h_vnv.begin(), h_vnv.begin() + ptrdiff_t(size_t(kRobKeys) * kRowBytes));
+                run_robust_case("Q_zero", q_zero, kn, vn, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999, 0.0f);
+            }
+
+            // (iv) Corrupted / non-finite UE4M3 scales (0x7F E4M3 NaN & 0xFF sign-set NaN) in both pfx & sfx
+            {
+                std::vector<float> q_c(h_q.begin(), h_q.begin() + ptrdiff_t(n_floats));
+                std::vector<uint8_t> kn(h_knv.begin(), h_knv.begin() + ptrdiff_t(size_t(kRobKeys) * kRowBytes));
+                std::vector<uint8_t> vn(h_vnv.begin(), h_vnv.begin() + ptrdiff_t(size_t(kRobKeys) * kRowBytes));
+                const size_t hb = kv_nvfp4_bytes_per_head(kD);  // 72 B
+                for (int r : {0, 7, 63, 64, 136, 137, 255, 512, 640}) {
+                    for (int g = 0; g < kNKV; ++g) {
+                        const size_t off = (size_t(r) * kNKV + size_t(g)) * hb + 64u;
+                        if (r == 64 || r == 137) {
+                            // Entire head's scale bytes corrupted with alternating 0x7F / 0xFF
+                            for (size_t s = 0; s < 8; ++s) {
+                                kn[off + s] = (s & 1u) ? 0xFFu : 0x7Fu;
+                                vn[off + s] = (s & 1u) ? 0x7Fu : 0xFFu;
+                            }
+                        } else {
+                            kn[off + (size_t(r) & 7u)] = 0x7Fu;
+                            kn[off + ((size_t(r) + 3u) & 7u)] = 0xFFu;
+                            vn[off + ((size_t(r) + 1u) & 7u)] = 0xFFu;
+                            vn[off + ((size_t(r) + 5u) & 7u)] = 0x7Fu;
+                        }
+                    }
+                }
+                run_robust_case("NonFiniteUE4M3_7F_FF", q_c, kn, vn, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999, 0.0f);
+            }
+        }
     }
 
     // ---- 2. fdec_2seg direct parity (static pos, dynamic at, Split-K, CUDA Graph capture/replay) ----
