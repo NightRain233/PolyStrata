@@ -6,6 +6,7 @@
 #include "muse_kernels.hpp"
 #include "qwen4_kernels.hpp"
 #include "bell.cuh"
+#include "bell_fast_policy.hpp"
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
@@ -5746,6 +5747,13 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
 void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
                int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows,
                bool tail_renorm, const float* escale) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_ring_fast(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, bell, seq, stream, rows,
+                       tail_renorm, escale);
+        return;
+    }
+#endif
     bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
                                                seq, tail_renorm, escale);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -5758,6 +5766,12 @@ __global__ void bell_ack_kernel(ExpertBell* bell, uint32_t seq) {
 }
 
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_add_fast(bell, seq, hy, acc, n, stream);
+        return;
+    }
+#endif
     bell_add_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy, acc, n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_add: ") + cudaGetErrorString(e));
@@ -5902,6 +5916,13 @@ void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int
                      int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
                      ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
                      const float* escale) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_ring_defer_fast(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x, hx0, hx1, n, bell, seq,
+                             stream, rows, tail_renorm, escale);
+        return;
+    }
+#endif
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
                                                       hx0, hx1, n, rows, bell, seq, tail_renorm, escale, false);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -5912,6 +5933,13 @@ void bell_ring_defer_rows(const void* const* slots, const int32_t* ids, float* w
                           int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
                           ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
                           const float* escale) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_ring_defer_rows_fast(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x, hx0, hx1, n, bell,
+                                  seq, stream, rows, tail_renorm, escale);
+        return;
+    }
+#endif
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
                                                       hx0, hx1, n, rows, bell, seq, tail_renorm, escale, true);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -5920,6 +5948,12 @@ void bell_ring_defer_rows(const void* const* slots, const int32_t* ids, float* w
 
 void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* imm_acc,
                     const float* hy_def0, const float* hy_def1, float* def_acc, int n, void* stream) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_add_defer_fast(bell, seq, hy_imm, imm_acc, hy_def0, hy_def1, def_acc, n, stream);
+        return;
+    }
+#endif
     bell_add_defer_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy_imm, imm_acc, hy_def0, hy_def1, def_acc, n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_add_defer: ") + cudaGetErrorString(e));

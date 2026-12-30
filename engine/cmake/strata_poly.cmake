@@ -942,6 +942,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(TARGET strata_poly_attn_flash128_v2_obj)
     list(APPEND STRATA_POLY_KERNELS_DEPS_OBJS $<TARGET_OBJECTS:strata_poly_attn_flash128_v2_obj>)
   endif()
+  if(STRATA_ENABLE_CUDA)
+    # Vectorized 16B float4 / ld.global.cv.v4.f32 + 1-fence CUDA doorbell fast path (sm120-8g-wddm-32g).
+    add_library(strata_poly_bell_fast_obj OBJECT src/poly/bell_fast_cuda.cu)
+    target_include_directories(strata_poly_bell_fast_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                 ${_strata_gpu_include_directories})
+    target_link_libraries(strata_poly_bell_fast_obj PRIVATE ${_strata_gpu_runtime_target})
+    list(APPEND STRATA_POLY_KERNELS_DEPS_OBJS $<TARGET_OBJECTS:strata_poly_bell_fast_obj>)
+  endif()
 
   set(STRATA_POLY_QWEN4_CU_SPLIT_SRCS
       src/poly/qwen4_head2.cu
@@ -962,6 +971,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>
                                                $<TARGET_OBJECTS:strata_poly_prefill_nvfp4_obj>
                                                $<TARGET_OBJECTS:strata_poly_attn_flash128_v2_obj>
+                                               $<TARGET_OBJECTS:strata_poly_bell_fast_obj>
                                                $<TARGET_OBJECTS:strata_poly_muse_nvfp4_d128_obj>
                                                $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>
                                                $<TARGET_OBJECTS:strata_poly_lm_head_sm80_obj>
@@ -1192,7 +1202,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_bell_test src/poly/bell_test.cu src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS})
   target_include_directories(poly_bell_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                    ${_strata_gpu_include_directories})
-  target_link_libraries(poly_bell_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  target_link_libraries(poly_bell_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   add_test(NAME poly_bell_test COMMAND poly_bell_test)
   set_tests_properties(poly_bell_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Expert Deferral: doorbell ping-pong deferral, disabled parity, window min_rank and Inkling 2 linear f_conv
@@ -1449,6 +1459,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                 ${_strata_gpu_runtime_target})
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(poly_qwen4_test PRIVATE strata_poly_qwen4_opt)
+  endif()
+  if(TARGET strata_poly_sm80_kernels_obj)
+    target_sources(poly_qwen4_test PRIVATE $<TARGET_OBJECTS:strata_poly_sm80_kernels_obj>)
   endif()
   add_test(NAME poly_qwen4_test COMMAND poly_qwen4_test)
   set_tests_properties(poly_qwen4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -2237,6 +2250,7 @@ set(_strata_poly_gpu_targets
   strata_poly_muse_kernels_obj
   strata_poly_prefill_nvfp4_obj
   strata_poly_attn_flash128_v2_obj
+  strata_poly_bell_fast_obj
   strata_poly_muse_nvfp4_d128_obj
   strata_poly_muse_nvfp4_dense_obj
   strata_poly_lm_head_sm80_obj
