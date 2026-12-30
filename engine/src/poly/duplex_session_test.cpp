@@ -1,0 +1,726 @@
+// src/poly/duplex_session_test.cpp - host-only unit tests for duplex_session.{hpp,cpp} and omni_wire.hpp.
+#include "duplex_session.hpp"
+#include "omni_wire.hpp"
+#include "pos3d_map.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace strata::poly;
+
+int g_fails = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_fails;
+    }
+}
+
+std::string percent_encode_path(const std::string& p) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : p) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '/' || c == '\\' || c == '.' || c == '-' || c == '_' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+struct SveRecordSpec {
+    int32_t n = 0;
+    int32_t nx = 0;
+    int32_t ny = 0;
+    std::vector<float> payload;
+};
+
+bool write_sve1_file(const std::filesystem::path& path, int32_t n_embd, const std::vector<SveRecordSpec>& recs) {
+    std::FILE* f = std::fopen(path.string().c_str(), "wb");
+    if (!f) return false;
+    bool ok = true;
+    for (const auto& r : recs) {
+        const int32_t hdr[5] = {0x31455653, r.n, r.nx, r.ny, n_embd};
+        if (std::fwrite(hdr, sizeof(int32_t), 5, f) != 5) ok = false;
+        if (!r.payload.empty() && std::fwrite(r.payload.data(), sizeof(float), r.payload.size(), f) != r.payload.size()) {
+            ok = false;
+        }
+    }
+    if (std::fclose(f) != 0) ok = false;
+    return ok;
+}
+
+std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+/// Deterministic host-only mock backend exercising the exact `DuplexSession` <-> `Engine` contract.
+class MockDuplexBackend final : public DuplexBackend {
+public:
+    int vocab = 256;
+    int embd = 16;
+    int ctx = 512;
+    int max_eval_rows = 128;
+    size_t state_sz = 32;
+    bool supports_sees = true;
+    std::string detach_err;
+    bool stopped = false;
+    int stop_after_evals = -1;
+    int throw_on_eval_call = -1;
+
+    int64_t cur_pos = 0;
+    Pos3dMap p3d;
+    std::vector<DuplexImageSpan> cur_images;
+    std::vector<std::vector<DuplexImageSpan>> seen_images_during_eval;
+    std::vector<std::vector<float>> seen_img_first_vals;
+    std::vector<int> eval_chunk_sizes;
+    std::vector<bool> eval_want_logits;
+    std::vector<int32_t> all_fed_tokens;
+    int reset_calls = 0;
+    int detach_calls = 0;
+
+    bool cap_hidden = false;
+    bool hidden_ok = false;
+    std::vector<float> hidden_vec;
+    std::vector<float> cur_logits;
+    std::vector<uint8_t> gdn_state;
+    int32_t scripted_next_tok = 7;
+    std::vector<int32_t> scripted_argmax_seq;
+    size_t scripted_idx = 0;
+
+    MockDuplexBackend() : cur_logits(static_cast<size_t>(vocab), 0.0f), gdn_state(state_sz, 0u) {}
+
+    int n_vocab() const override { return vocab; }
+    int n_embd() const override { return embd; }
+    int max_context() const override { return ctx; }
+    int max_rows() const override { return max_eval_rows; }
+    int64_t pos() const override { return cur_pos; }
+    size_t state_bytes() const override { return state_sz; }
+    bool sees() const override { return supports_sees; }
+
+    void reset() override {
+        ++reset_calls;
+        cur_pos = 0;
+        hidden_ok = false;
+        gdn_state.assign(state_sz, 0u);
+    }
+
+    void clear_pos3d() override { p3d.clear(); }
+    void append_pos3d(Pos3dSpan span) override { p3d.append(std::move(span)); }
+    void truncate_pos3d(int64_t new_pos) override { p3d.truncate(new_pos); }
+    const Pos3dMap& pos3d_map() const override { return p3d; }
+
+    void set_images(const DuplexImageSpan* spans, int n) override {
+        if (!spans || n <= 0) {
+            cur_images.clear();
+        } else {
+            cur_images.assign(spans, spans + n);
+        }
+    }
+
+    void set_capture_last_hidden(bool on) noexcept override {
+        cap_hidden = on;
+        if (!on) hidden_ok = false;
+    }
+    bool last_hidden_valid() const noexcept override { return hidden_ok; }
+    const float* last_hidden() const noexcept override { return hidden_ok ? hidden_vec.data() : nullptr; }
+    void invalidate_last_hidden() noexcept override { hidden_ok = false; }
+
+    void eval(const int32_t* tokens, int n, bool want_logits) override {
+        hidden_ok = false;
+        const int call_no = static_cast<int>(eval_chunk_sizes.size());
+        if (throw_on_eval_call >= 0 && call_no == throw_on_eval_call) {
+            throw std::runtime_error("simulated eval failure");
+        }
+        eval_chunk_sizes.push_back(n);
+        eval_want_logits.push_back(want_logits);
+        seen_images_during_eval.push_back(cur_images);
+        std::vector<float> first_vals;
+        for (const auto& sp : cur_images) {
+            first_vals.push_back(sp.rows ? sp.rows[0] : -999.0f);
+        }
+        seen_img_first_vals.push_back(std::move(first_vals));
+
+        for (int i = 0; i < n; ++i) {
+            all_fed_tokens.push_back(tokens[i]);
+            // Update mock GDN state deterministically from (pos, token)
+            const uint8_t mix = static_cast<uint8_t>((cur_pos * 13 + tokens[i] * 7 + 1) & 0xFF);
+            for (size_t b = 0; b < gdn_state.size(); ++b) {
+                gdn_state[b] = static_cast<uint8_t>(gdn_state[b] ^ static_cast<uint8_t>(mix + b));
+            }
+            ++cur_pos;
+        }
+        if (want_logits) {
+            cur_logits.assign(static_cast<size_t>(vocab), 0.0f);
+            int32_t fav = scripted_next_tok;
+            if (scripted_idx < scripted_argmax_seq.size()) fav = scripted_argmax_seq[scripted_idx++];
+            fav = std::clamp(fav, 0, vocab - 1);
+            cur_logits[static_cast<size_t>(fav)] = 10.0f;
+            cur_logits[static_cast<size_t>((fav + 1) % vocab)] = 5.0f;
+
+            if (cap_hidden) {
+                hidden_vec.resize(static_cast<size_t>(embd));
+                const int32_t last_tok = tokens[n - 1];
+                for (int d = 0; d < embd; ++d) {
+                    hidden_vec[static_cast<size_t>(d)] =
+                        static_cast<float>(last_tok) * 100.0f + static_cast<float>(cur_pos) + static_cast<float>(d) * 0.25f;
+                }
+                hidden_ok = true;
+            }
+        }
+        if (stop_after_evals > 0) {
+            --stop_after_evals;
+            if (stop_after_evals == 0) stopped = true;
+        }
+    }
+
+    const float* logits() const override { return cur_logits.data(); }
+
+    void save_state(uint8_t* dst) override {
+        if (state_sz > 0) std::memcpy(dst, gdn_state.data(), state_sz);
+    }
+
+    void load_state(const uint8_t* src, int64_t pos) override {
+        hidden_ok = false;
+        if (src && state_sz > 0) std::memcpy(gdn_state.data(), src, state_sz);
+        cur_pos = pos;
+        p3d.truncate(pos);
+    }
+
+    int32_t sample_token(const float* lg, int nv, const DuplexSampleParams& params, std::mt19937_64& rng) override {
+        (void) params;
+        (void) rng;
+        int best = 0;
+        float best_v = -INFINITY;
+        for (int i = 0; i < nv; ++i) {
+            if (lg[i] > best_v) {
+                best_v = lg[i];
+                best = i;
+            }
+        }
+        return static_cast<int32_t>(best);
+    }
+
+    std::string detach_conversations() override {
+        ++detach_calls;
+        return detach_err;
+    }
+
+    bool is_stopped() const noexcept override { return stopped; }
+};
+
+struct WireHarness {
+    MockDuplexBackend backend;
+    std::mt19937_64 rng{12345u};
+    std::FILE* fp = nullptr;
+    long read_off = 0;
+    std::unique_ptr<DuplexSession> sess;
+
+    WireHarness() {
+        fp = std::tmpfile();
+        sess = std::make_unique<DuplexSession>(backend, rng, fp);
+    }
+    ~WireHarness() {
+        sess.reset();
+        if (fp) std::fclose(fp);
+    }
+
+    std::vector<std::string> send(const std::string& cmd) {
+        const bool handled = sess->handle_command(cmd);
+        check(handled, ("handle_command returned true for: " + cmd).c_str());
+        std::fflush(fp);
+        std::fseek(fp, 0, SEEK_END);
+        const long end = std::ftell(fp);
+        std::string chunk;
+        if (end > read_off) {
+            chunk.resize(static_cast<size_t>(end - read_off));
+            std::fseek(fp, read_off, SEEK_SET);
+            const size_t got = std::fread(chunk.data(), 1, chunk.size(), fp);
+            chunk.resize(got);
+            read_off = end;
+        }
+        return split_lines(chunk);
+    }
+};
+
+void test_parsers_and_error_boundaries() {
+    // Wire verb recognition
+    check(DuplexSession::is_duplex_command("SOPEN"), "verb SOPEN");
+    check(DuplexSession::is_duplex_command("SOPEN hidden=1"), "verb SOPEN with args");
+    check(DuplexSession::is_duplex_command("SFEED 1,2,3"), "verb SFEED");
+    check(DuplexSession::is_duplex_command("SSNAP u0"), "verb SSNAP");
+    check(DuplexSession::is_duplex_command("SRESTORE u0"), "verb SRESTORE");
+    check(DuplexSession::is_duplex_command("SGEN 16"), "verb SGEN");
+    check(DuplexSession::is_duplex_command("SCLOSE"), "verb SCLOSE");
+    check(!DuplexSession::is_duplex_command("SAVE /tmp/a"), "SAVE is not duplex");
+    check(!DuplexSession::is_duplex_command("STOP"), "STOP is not duplex");
+    check(!DuplexSession::is_duplex_command("SOPENX"), "SOPENX is not duplex");
+
+    // SOPEN parser
+    {
+        SopenReq r;
+        std::string err;
+        check(parse_sopen("SOPEN", r, err) && !r.hidden && r.snap_slots == 2 && r.hidden_shm.empty(), "parse_sopen defaults");
+        check(parse_sopen("SOPEN hidden=1 snap_slots=4 hidden_shm=/tmp/h.bin", r, err) &&
+                  r.hidden && r.snap_slots == 4 && r.hidden_shm == "/tmp/h.bin",
+              "parse_sopen full");
+        check(!parse_sopen("SOPEN snap_slots=-1", r, err), "reject snap_slots=-1");
+        check(!parse_sopen("SOPEN snap_slots=5", r, err), "reject snap_slots=5");
+        check(!parse_sopen("SOPEN hidden=2", r, err), "reject hidden=2");
+        check(!parse_sopen("SOPEN hidden_shm=", r, err), "reject empty hidden_shm");
+        check(!parse_sopen("SOPEN bogus=1", r, err), "reject unknown SOPEN opt");
+        check(!parse_sopen("SOPEN extra", r, err), "reject positional SOPEN arg");
+    }
+
+    // SFEED parser
+    {
+        SfeedReq r;
+        std::string err;
+        check(parse_sfeed("SFEED 1,2,3", 256, r, err) && r.ids.size() == 3 && !r.want_logits && r.pad == -1,
+              "parse_sfeed bare ids");
+        check(parse_sfeed("SFEED pos3d=inline:AAAA== emb=file:/tmp/a=b.sve pad=99 want_logits=1 snap=u0 1,99,2", 256, r, err) &&
+                  r.pos3d == "inline:AAAA==" && r.emb == "file:/tmp/a=b.sve" && r.pad == 99 && r.want_logits &&
+                  r.snap == "u0" && r.ids.size() == 3,
+              "parse_sfeed full options with = inside values");
+        check(!parse_sfeed("SFEED", 256, r, err), "reject empty SFEED");
+        check(!parse_sfeed("SFEED want_logits=1", 256, r, err), "reject SFEED without ids");
+        check(!parse_sfeed("SFEED emb=/tmp/x.sve 1,2", 256, r, err), "reject SFEED emb without pad");
+        check(!parse_sfeed("SFEED 1,256", 256, r, err), "reject out-of-vocab id");
+        check(!parse_sfeed("SFEED 1,-1", 256, r, err), "reject negative id");
+        check(!parse_sfeed("SFEED 1,2,", 256, r, err), "reject trailing comma");
+        check(!parse_sfeed("SFEED 1,2 want_logits=1", 256, r, err), "reject trailing tokens after ids");
+        check(!parse_sfeed("SFEED want_logits=yes 1,2", 256, r, err), "reject non-01 want_logits");
+    }
+
+    // SSNAP / SRESTORE parsers
+    {
+        SsnapReq sn;
+        SrestoreReq sr;
+        std::string err;
+        check(parse_ssnap("SSNAP unit_1", sn, err) && sn.tag == "unit_1", "parse_ssnap valid");
+        check(!parse_ssnap("SSNAP", sn, err), "reject empty SSNAP");
+        check(!parse_ssnap("SSNAP a b", sn, err), "reject multi-arg SSNAP");
+        check(parse_srestore("SRESTORE unit_1", sr, err) && sr.tag == "unit_1", "parse_srestore valid");
+        check(!parse_srestore("SRESTORE", sr, err), "reject empty SRESTORE");
+        check(!parse_srestore("SRESTORE a b", sr, err), "reject multi-arg SRESTORE");
+    }
+
+    // SGEN parser
+    {
+        SgenReq g;
+        std::string err;
+        check(parse_sgen("SGEN 16 temperature=0.7 top_p=0.9 top_k=40 seed=42 stop=1,2 ban=3,4 hidden=1", 256, g, err) &&
+                  g.max_new == 16 && std::fabs(g.temperature - 0.7f) < 1e-5f && std::fabs(g.top_p - 0.9f) < 1e-5f &&
+                  g.top_k == 40 && g.has_seed && g.seed == 42u && g.stop == std::vector<int32_t>({1, 2}) &&
+                  g.ban == std::vector<int32_t>({3, 4}) && g.has_hidden && g.hidden,
+              "parse_sgen full");
+        check(!parse_sgen("SGEN", 256, g, err), "reject empty SGEN");
+        check(!parse_sgen("SGEN 0", 256, g, err), "reject max_new=0");
+        check(!parse_sgen("SGEN -5", 256, g, err), "reject negative max_new");
+        check(!parse_sgen("SGEN 4 temperature=-0.1", 256, g, err), "reject negative temperature");
+        check(!parse_sgen("SGEN 4 top_p=0", 256, g, err), "reject top_p=0");
+        check(!parse_sgen("SGEN 4 top_p=1.2", 256, g, err), "reject top_p>1");
+        check(!parse_sgen("SGEN 4 top_k=-1", 256, g, err), "reject negative top_k");
+        check(!parse_sgen("SGEN 4 stop=", 256, g, err), "reject empty stop");
+        check(!parse_sgen("SGEN 4 ban=999", 256, g, err), "reject out-of-vocab ban");
+        check(!parse_sgen("SGEN 4 hidden=2", 256, g, err), "reject hidden=2");
+    }
+
+    // Moved omni_wire.hpp serve helpers
+    {
+        check(is_valid_pin_name("sys_v1-a.b"), "is_valid_pin_name valid");
+        check(!is_valid_pin_name(".."), "is_valid_pin_name rejects ..");
+        check(!is_valid_pin_name("a/b"), "is_valid_pin_name rejects slash");
+        unsigned long pid = 0;
+        check(is_prefix_bin_name("prefix-abcdef.bin"), "is_prefix_bin_name valid");
+        check(parse_prefix_part_pid("prefix-abcdef.bin.4242.part", pid) && pid == 4242ul, "parse_prefix_part_pid valid");
+        check(!parse_prefix_part_pid("prefix-abcdef.bin.0.part", pid), "parse_prefix_part_pid rejects 0");
+        long long res = -1;
+        bool vr = false, dg = false;
+        check(parse_vram_cmd("VRAM 2048 vision-return defer-grow", res, vr, dg) && res == 2048 && vr && dg,
+              "parse_vram_cmd full");
+        check(parse_vram_cmd("VRAM vision-return", res, vr, dg) && res == -1 && vr && !dg, "parse_vram_cmd vision-return");
+        check(!parse_vram_cmd("VRAM -5", res, vr, dg), "parse_vram_cmd rejects negative");
+    }
+
+    // Inactive session error boundaries
+    {
+        WireHarness h;
+        auto r1 = h.send("SFEED 1,2,3");
+        check(r1.size() == 1 && r1[0].rfind("SERR ", 0) == 0, "SFEED before SOPEN returns SERR");
+        auto r2 = h.send("SSNAP t0");
+        check(r2.size() == 1 && r2[0].rfind("SERR ", 0) == 0, "SSNAP before SOPEN returns SERR");
+        auto r3 = h.send("SRESTORE t0");
+        check(r3.size() == 1 && r3[0].rfind("SERR ", 0) == 0, "SRESTORE before SOPEN returns SERR");
+        auto r4 = h.send("SGEN 4");
+        check(r4.size() == 1 && r4[0].rfind("SERR ", 0) == 0, "SGEN before SOPEN returns SERR");
+        auto r5 = h.send("SCLOSE");
+        check(r5.size() == 1 && r5[0] == "SCLOSED" && h.backend.reset_calls == 0,
+              "SCLOSE while inactive returns SCLOSED without resetting engine");
+    }
+}
+
+void test_sve1_multispan_and_base_pos(const std::filesystem::path& tmpdir) {
+    constexpr int kEmbd = 16;
+    constexpr int32_t kPad = 200;
+    const std::filesystem::path sve_path = tmpdir / "unit 1_vision_audio.sve";
+
+    // Span 0: 64 vision embeddings (8x8); Span 1: 10 audio embeddings (10x1 -> nx=10, skipped=0)
+    SveRecordSpec vis{64, 8, 8, std::vector<float>(64u * kEmbd)};
+    for (size_t i = 0; i < vis.payload.size(); ++i) vis.payload[i] = 10.0f + static_cast<float>(i) * 0.01f;
+    SveRecordSpec aud{10, 10, 1, std::vector<float>(10u * kEmbd)};
+    for (size_t i = 0; i < aud.payload.size(); ++i) aud.payload[i] = 500.0f + static_cast<float>(i) * 0.01f;
+    check(write_sve1_file(sve_path, kEmbd, {vis, aud}), "write multi-span SVE1 file");
+
+    // Delta: [10, 11, <64 pad>, 12, 13, 14, <10 pad>, 15] -> 80 tokens starting at base_pos = 100
+    std::vector<int32_t> delta;
+    delta.push_back(10);
+    delta.push_back(11);
+    delta.insert(delta.end(), 64, kPad);
+    delta.push_back(12);
+    delta.push_back(13);
+    delta.push_back(14);
+    delta.insert(delta.end(), 10, kPad);
+    delta.push_back(15);
+    const std::vector<int32_t> orig_delta = delta;
+
+    DuplexEmbeddings emb;
+    const std::string file_spec = "file:" + percent_encode_path(sve_path.string());
+    const std::string err = load_duplex_sve1(file_spec, kPad, kEmbd, /*base_pos=*/100, delta, emb);
+    check(err.empty(), "load_duplex_sve1 succeeds on file:<percent_encoded>");
+    check(delta == orig_delta, "load_duplex_sve1 does not mutate delta ids");
+    check(emb.spans.size() == 2, "two SVE1 spans parsed");
+    if (emb.spans.size() == 2) {
+        check(emb.spans[0].at == 102 && emb.spans[0].n == 64 && emb.spans[0].nx == 8,
+              "vision span absolute offset base_pos+2, 64x(8)");
+        check(emb.spans[1].at == 169 && emb.spans[1].n == 10 && emb.spans[1].nx == 10,
+              "audio span absolute offset base_pos+69, 10x(10)");
+        check(std::memcmp(emb.spans[0].rows, vis.payload.data(), vis.payload.size() * sizeof(float)) == 0,
+              "vision payload byte-exact");
+        check(std::memcmp(emb.spans[1].rows, aud.payload.data(), aud.payload.size() * sizeof(float)) == 0,
+              "audio payload byte-exact");
+        // Verify skipped == 0 for 1D audio span (nx == n)
+        const int64_t skipped = emb.spans[1].n - std::max(emb.spans[1].nx, emb.spans[1].n / emb.spans[1].nx);
+        check(skipped == 0, "audio span nx=n has skipped=0");
+    }
+
+    // Delta ending directly on an embedding span (no trailing text token) must also succeed
+    std::vector<int32_t> tail_pad_delta = {10};
+    tail_pad_delta.insert(tail_pad_delta.end(), 64, kPad);
+    tail_pad_delta.insert(tail_pad_delta.end(), 10, kPad);
+    DuplexEmbeddings emb_adj;
+    const std::string err_adj = load_duplex_sve1(sve_path.string(), kPad, kEmbd, 50, tail_pad_delta, emb_adj);
+    check(err_adj.empty() && emb_adj.spans.size() == 2 && emb_adj.spans[0].at == 51 && emb_adj.spans[1].at == 115,
+          "bare path + adjacent trailing pad spans succeed");
+
+    // Error cases: extra pad, too few pads, wrong embd, empty file
+    std::vector<int32_t> extra_pad = delta;
+    extra_pad.push_back(kPad);
+    check(!load_duplex_sve1(sve_path.string(), kPad, kEmbd, 0, extra_pad, emb).empty(), "reject extra pad runs");
+    std::vector<int32_t> short_pad = {10, kPad, kPad, 11};
+    check(!load_duplex_sve1(sve_path.string(), kPad, kEmbd, 0, short_pad, emb).empty(), "reject too few pad slots");
+    check(!load_duplex_sve1(sve_path.string(), kPad, kEmbd * 2, 0, delta, emb).empty(), "reject mismatched n_embd");
+
+    const std::filesystem::path empty_sve = tmpdir / "empty.sve";
+    {
+        std::FILE* f = std::fopen(empty_sve.string().c_str(), "wb");
+        if (f) std::fclose(f);
+    }
+    check(!load_duplex_sve1(empty_sve.string(), kPad, kEmbd, 0, delta, emb).empty(), "reject 0-byte SVE1");
+}
+
+void test_shm_ring_wraparound_and_sgen(const std::filesystem::path& tmpdir) {
+    const std::filesystem::path ring_path = tmpdir / "hidden_ring.bin";
+    {
+        WireHarness h;
+        h.backend.embd = 16;
+        h.backend.ctx = 512;
+        h.backend.scripted_argmax_seq.clear();
+        for (int i = 0; i < 80; ++i) h.backend.scripted_argmax_seq.push_back(20 + (i % 50));
+
+        auto open_r = h.send("SOPEN hidden=1 snap_slots=2 hidden_shm=" + ring_path.string());
+        check(open_r.size() == 1 && open_r[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=64",
+              "SOPEN with hidden_shm reports ring=64");
+        check(h.backend.detach_calls == 1 && h.backend.cap_hidden, "SOPEN detaches conversations and enables capture");
+
+        // SGEN before SFEED want_logits=1 must fail
+        auto no_lg = h.send("SGEN 4");
+        check(no_lg.size() == 1 && no_lg[0] == "SERR logits not ready", "SGEN before want_logits=1 fails");
+
+        // SFEED with want_logits=1
+        auto feed_r = h.send("SFEED want_logits=1 1,2,3,4");
+        check(feed_r.size() == 1 && feed_r[0].rfind("SFEED_DONE pos=4 ", 0) == 0, "SFEED want_logits=1 succeeds");
+
+        // SGEN 75 steps (> 64 ring wraparound!)
+        auto gen_r = h.send("SGEN 75 temperature=0 hidden=1");
+        check(gen_r.size() == 76, "SGEN 75 emits 75 ST lines + 1 SDONE");
+        if (gen_r.size() == 76) {
+            for (int k = 0; k < 75; ++k) {
+                const int expected_tok = 20 + (k % 50);
+                const int expected_slot = k % 64;
+                const std::string want = "ST " + std::to_string(expected_tok) + " " + std::to_string(expected_slot);
+                check(gen_r[static_cast<size_t>(k)] == want, "ST line token and wrapped ring slot match");
+            }
+            check(gen_r[75].rfind("SDONE produced=75 pos=79 finish=length ", 0) == 0, "SDONE produced=75 pos=79 length");
+        }
+
+        // Verify exact bytes in backing ring file after wraparound (slots 0..10 hold steps 64..74; 11..63 hold steps 11..63)
+        std::vector<float> file_ring(64u * 16u, 0.0f);
+        {
+            std::FILE* rf = std::fopen(ring_path.string().c_str(), "rb");
+            check(rf != nullptr, "open backing hidden_shm file for verification");
+            if (rf) {
+                const size_t got = std::fread(file_ring.data(), sizeof(float), file_ring.size(), rf);
+                check(got == file_ring.size(), "read full 64-slot ring from backing file");
+                std::fclose(rf);
+            }
+        }
+        for (int slot = 0; slot < 64; ++slot) {
+            const int step_k = (slot < 11) ? (64 + slot) : slot;
+            const int tok = 20 + (step_k % 50);
+            const int64_t pos_after = 4 + step_k + 1;
+            for (int d = 0; d < 16; ++d) {
+                const float want_v = static_cast<float>(tok) * 100.0f + static_cast<float>(pos_after) +
+                                     static_cast<float>(d) * 0.25f;
+                const float got_v = file_ring[static_cast<size_t>(slot) * 16u + static_cast<size_t>(d)];
+                check(got_v == want_v, "ring slot float exact byte match after wraparound");
+            }
+        }
+
+        // SGEN with ban: scripted next token is 20+(75%50)=45, ban=45 -> must pick 46 (logit 5.0)!
+        // Stop on 46 -> emits ST 46 <slot> and finish=stop!
+        auto ban_r = h.send("SGEN 5 ban=45 stop=46 hidden=1");
+        check(ban_r.size() == 2 && ban_r[0] == "ST 46 11" &&
+                  ban_r[1].rfind("SDONE produced=1 pos=80 finish=stop ", 0) == 0,
+              "SGEN ban masks banned token and stop terminates after committing stop token");
+
+        // SGEN with STOP async cancellation after 2 evals
+        h.backend.stop_after_evals = 2;
+        auto cancel_r = h.send("SGEN 10 hidden=1");
+        check(cancel_r.size() == 3 && cancel_r[2].rfind("SDONE produced=2 pos=82 finish=cancelled ", 0) == 0,
+              "SGEN async STOP terminates with finish=cancelled");
+        h.backend.stopped = false;
+
+        // SCLOSE unmaps cleanly without unlinking caller file
+        auto close_r = h.send("SCLOSE");
+        check(close_r.size() == 1 && close_r[0] == "SCLOSED", "SCLOSE emits SCLOSED");
+        check(!h.sess->active() && !h.sess->ring_shm().mapped() && !h.backend.cap_hidden,
+              "SCLOSE clears active, unmaps ring, disables capture");
+        check(std::filesystem::exists(ring_path), "SCLOSE does not unlink caller's hidden_shm file");
+    }
+
+    // SGEN with hidden=1 when NO SHM is mapped -> ST <tok> -1
+    {
+        WireHarness h;
+        h.backend.scripted_next_tok = 9;
+        auto r0 = h.send("SOPEN hidden=1 snap_slots=1");
+        check(r0.size() == 1 && r0[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0",
+              "SOPEN hidden=1 without hidden_shm reports ring=0");
+        (void) h.send("SFEED want_logits=1 1,2");
+        auto g = h.send("SGEN 2 hidden=1");
+        check(g.size() == 3 && g[0] == "ST 9 -1" && g[1] == "ST 9 -1",
+              "SGEN hidden=1 without SHM emits ST <tok> -1");
+    }
+}
+
+void test_multimodal_duplex_pos3d_snap_restore_and_rollback(const std::filesystem::path& tmpdir) {
+    WireHarness h;
+    h.backend.embd = 16;
+    h.backend.max_eval_rows = 128;
+    h.backend.scripted_next_tok = 33;
+
+    // 1. SOPEN with 2 snapshot slots
+    auto open_r = h.send("SOPEN hidden=1 snap_slots=2");
+    check(open_r.size() == 1 && open_r[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0", "SOPEN 2 slots");
+
+    // 2. Unit 0: 100 tokens with Pos3dSpan sp0 at [10, 16), after_pos = 14, snap=u0
+    Pos3dSpan sp0;
+    sp0.at = 10;
+    sp0.n = 6;
+    sp0.after_pos = 14;
+    sp0.thw = {10, 9, 9, 10, 10, 10, 10, 10, 11, 10, 11, 10, 10, 11, 11, 10, 12, 12};
+    const std::vector<uint8_t> sp0_raw = encode_sp3d_bytes({sp0});
+    const std::string sp0_spec = "inline:" + base64_encode(sp0_raw.data(), sp0_raw.size());
+
+    std::string u0_ids;
+    for (int i = 0; i < 100; ++i) {
+        if (i) u0_ids.push_back(',');
+        u0_ids += std::to_string(1 + (i % 50));
+    }
+    auto f0 = h.send("SFEED pos3d=" + sp0_spec + " want_logits=0 snap=u0 " + u0_ids);
+    check(f0.size() == 1 && f0[0].rfind("SFEED_DONE pos=100 ", 0) == 0, "Unit 0 SFEED pos=100");
+    check(h.backend.eval_chunk_sizes.size() == 1 && h.backend.eval_chunk_sizes[0] == 100,
+          "Unit 0 runs in ONE coalesced eval() call (no pos3d split)");
+    check(h.backend.cur_images.empty(), "images cleared after Unit 0 SFEED");
+    const std::vector<uint8_t> gdn_at_u0 = h.backend.gdn_state;
+    const uint64_t pos3d_hash_at_u0 = h.backend.p3d.hash();
+
+    // 3. Unit 1: 85 tokens (2 text + 64 vision + 3 text + 10 audio + 6 text) at base_pos=100
+    //    with BOTH multi-span SVE1 emb= AND delta pos3d sp1 at [101, 167), after_pos = 110
+    const std::filesystem::path u1_sve = tmpdir / "u1_vis_aud.sve";
+    SveRecordSpec vis{64, 8, 8, std::vector<float>(64u * 16u, 77.5f)};
+    SveRecordSpec aud{10, 10, 1, std::vector<float>(10u * 16u, 88.25f)};
+    check(write_sve1_file(u1_sve, 16, {vis, aud}), "write Unit 1 SVE1");
+
+    Pos3dSpan sp1;
+    sp1.at = 101;
+    sp1.n = 66;
+    sp1.after_pos = 110;
+    sp1.thw.resize(66u * 3u);
+    for (int j = 0; j < 66; ++j) {
+        sp1.thw[static_cast<size_t>(j) * 3u + 0] = 101;
+        sp1.thw[static_cast<size_t>(j) * 3u + 1] = 100 + (j / 8);
+        sp1.thw[static_cast<size_t>(j) * 3u + 2] = 100 + (j % 8);
+    }
+    const std::vector<uint8_t> sp1_raw = encode_sp3d_bytes({sp1});
+    const std::string sp1_spec = "inline:" + base64_encode(sp1_raw.data(), sp1_raw.size());
+
+    std::string u1_ids;
+    auto push_id = [&](int32_t id) {
+        if (!u1_ids.empty()) u1_ids.push_back(',');
+        u1_ids += std::to_string(id);
+    };
+    push_id(5);
+    push_id(6);
+    for (int i = 0; i < 64; ++i) push_id(200);
+    push_id(7);
+    push_id(8);
+    push_id(9);
+    for (int i = 0; i < 10; ++i) push_id(200);
+    for (int i = 0; i < 6; ++i) push_id(10 + i);
+
+    auto f1 = h.send("SFEED pos3d=" + sp1_spec + " emb=" + u1_sve.string() + " pad=200 want_logits=1 " + u1_ids);
+    check(f1.size() == 1 && f1[0].rfind("SFEED_DONE pos=185 ", 0) == 0, "Unit 1 SFEED pos=185");
+    check(h.backend.eval_chunk_sizes.size() == 2 && h.backend.eval_chunk_sizes[1] == 85 &&
+              h.backend.eval_want_logits[1],
+          "Unit 1 runs in ONE coalesced eval() call with want_logits=1");
+    check(h.backend.seen_images_during_eval[1].size() == 2 &&
+              h.backend.seen_images_during_eval[1][0].at == 102 &&
+              h.backend.seen_images_during_eval[1][1].at == 169 &&
+              h.backend.seen_img_first_vals[1][0] == 77.5f &&
+              h.backend.seen_img_first_vals[1][1] == 88.25f,
+          "Unit 1 eval saw absolute-offset vision+audio spans with live buffers");
+    check(h.backend.cur_images.empty(), "images immediately cleared after Unit 1 eval");
+    check(h.backend.p3d.spans().size() == 2, "Pos3dMap now holds 2 spans");
+
+    // Verify 3D rotary position continuation after sp1
+    int32_t thw[3] = {0, 0, 0};
+    h.backend.p3d.turn_of(185, thw);
+    const int32_t want_185 = static_cast<int32_t>(110 + (185 - 167));
+    check(thw[0] == want_185 && thw[1] == want_185 && thw[2] == want_185, "post-Unit-1 1D rotary continues from sp1.after_pos");
+
+    // 4. SGEN 3 tokens + SSNAP u1 + verify 3rd tag fails (snap_slots=2) + overwrite u1 succeeds
+    auto g1 = h.send("SGEN 3");
+    check(g1.size() == 4 && g1[3].rfind("SDONE produced=3 pos=188 finish=length ", 0) == 0, "SGEN 3 advances to 188");
+    auto sn1 = h.send("SSNAP u1");
+    check(sn1.size() == 1 && sn1[0].rfind("SSNAP_DONE tag=u1 pos=188 ", 0) == 0, "SSNAP u1 succeeds");
+    auto sn_full = h.send("SSNAP u2");
+    check(sn_full.size() == 1 && sn_full[0] == "SERR snap slots full", "3rd distinct tag fails when snap_slots=2");
+    auto sn_ov = h.send("SSNAP u1");
+    check(sn_ov.size() == 1 && sn_ov[0].rfind("SSNAP_DONE tag=u1 pos=188 ", 0) == 0, "overwrite existing tag succeeds");
+
+    // 5. SRESTORE unknown tag fails; SRESTORE u0 atomically rolls back pos, GDN, pos3d, logits, last_hidden
+    auto bad_res = h.send("SRESTORE nonexistent");
+    check(bad_res.size() == 1 && bad_res[0] == "SERR unknown snap tag", "SRESTORE unknown tag fails");
+
+    auto res0 = h.send("SRESTORE u0");
+    check(res0.size() == 1 && res0[0].rfind("SRESTORE_DONE tag=u0 pos=100 ", 0) == 0, "SRESTORE u0 returns pos=100");
+    check(h.backend.cur_pos == 100, "engine pos rolled back to 100");
+    check(h.backend.gdn_state == gdn_at_u0, "GDN state restored byte-for-byte");
+    check(h.backend.p3d.spans().size() == 1 && h.backend.p3d.hash() == pos3d_hash_at_u0,
+          "Pos3dMap truncated back to exact u0 state");
+    h.backend.p3d.turn_of(100, thw);
+    const int32_t want_100 = static_cast<int32_t>(14 + (100 - 16));
+    check(thw[0] == want_100 && thw[1] == want_100 && thw[2] == want_100,
+          "post-SRESTORE rotary pos continues cleanly from sp0.after_pos");
+    check(!h.backend.last_hidden_valid() && !h.sess->has_logits(), "SRESTORE invalidates last_hidden and logits");
+
+    auto gen_after_restore = h.send("SGEN 2");
+    check(gen_after_restore.size() == 1 && gen_after_restore[0] == "SERR logits not ready",
+          "SGEN right after SRESTORE rejected until SFEED want_logits=1");
+
+    // 6. Error rollback on malformed/overlapping pos3d and throwing eval()
+    //    sp_past starts at row 50 (< cur_pos 100) -> rejected before touching pos3d_map
+    Pos3dSpan sp_past{50, 2, 60, {50, 50, 50, 50, 50, 51}};
+    const std::vector<uint8_t> sp_past_raw = encode_sp3d_bytes({sp_past});
+    const std::string sp_past_spec = "inline:" + base64_encode(sp_past_raw.data(), sp_past_raw.size());
+    auto err_past = h.send("SFEED pos3d=" + sp_past_spec + " 1,2,3");
+    check(err_past.size() == 1 && err_past[0].rfind("SERR ", 0) == 0, "reject pos3d span before current pos");
+    check(h.backend.p3d.hash() == pos3d_hash_at_u0 && h.backend.cur_pos == 100, "rejected SFEED leaves state intact");
+
+    // Throwing eval() must still clear images and roll back appended pos3d span
+    h.backend.throw_on_eval_call = static_cast<int>(h.backend.eval_chunk_sizes.size());
+    auto err_eval = h.send("SFEED pos3d=" + sp1_spec + " emb=" + u1_sve.string() + " pad=200 want_logits=1 " + u1_ids);
+    check(err_eval.size() == 1 && err_eval[0] == "SERR simulated eval failure", "throwing eval returns SERR");
+    check(h.backend.cur_images.empty(), "images cleared even when eval throws");
+    check(h.backend.p3d.hash() == pos3d_hash_at_u0, "pos3d rolled back when eval throws");
+    h.backend.throw_on_eval_call = -1;
+
+    // 7. Chunked SFEED when delta > max_rows (e.g., max_rows = 40, delta = 95 -> chunks 40, 40, 15; want_logits only on last!)
+    h.backend.max_eval_rows = 40;
+    const size_t calls_before = h.backend.eval_chunk_sizes.size();
+    std::string big_ids;
+    for (int i = 0; i < 95; ++i) {
+        if (i) big_ids.push_back(',');
+        big_ids += std::to_string(1 + (i % 30));
+    }
+    auto f_big = h.send("SFEED want_logits=1 " + big_ids);
+    check(f_big.size() == 1 && f_big[0].rfind("SFEED_DONE pos=195 ", 0) == 0, "chunked SFEED pos=195");
+    check(h.backend.eval_chunk_sizes.size() == calls_before + 3 &&
+              h.backend.eval_chunk_sizes[calls_before + 0] == 40 &&
+              h.backend.eval_chunk_sizes[calls_before + 1] == 40 &&
+              h.backend.eval_chunk_sizes[calls_before + 2] == 15 &&
+              !h.backend.eval_want_logits[calls_before + 0] &&
+              !h.backend.eval_want_logits[calls_before + 1] &&
+              h.backend.eval_want_logits[calls_before + 2],
+          "chunked SFEED splits only at max_rows and passes want_logits=true on last chunk only");
+}
+
+}   // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const fs::path tmpdir = fs::temp_directory_path() / "poly_duplex_session_test";
+    std::error_code ec;
+    fs::remove_all(tmpdir, ec);
+    fs::create_directories(tmpdir, ec);
+
+    test_parsers_and_error_boundaries();
+    test_sve1_multispan_and_base_pos(tmpdir);
+    test_shm_ring_wraparound_and_sgen(tmpdir);
+    test_multimodal_duplex_pos3d_snap_restore_and_rollback(tmpdir);
+
+    fs::remove_all(tmpdir, ec);
+
+    if (g_fails > 0) {
+        std::fprintf(stderr, "poly_duplex_session_test: %d failure(s)\n", g_fails);
+        return 1;
+    }
+    std::printf("poly_duplex_session_test: OK\n");
+    return 0;
+}
