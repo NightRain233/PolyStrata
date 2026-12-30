@@ -604,12 +604,7 @@ public:
             if (!q_.empty()) break;
             cv_.wait_for(l, std::chrono::milliseconds(50), [this] { return !q_.empty() || g_sig_quit != 0; });
         }
-        Item it = std::move(q_.front());
-        q_.pop_front();
-        last_queue_wait_ms = (it.enqueued != Clock::time_point{}) ? std::max(0.0, ms_since(it.enqueued)) : 0.0;
-        last_ids_ = std::move(it.ids);
-        last_grammar_ = std::move(it.grammar);
-        return std::move(it.line);
+        return pop_front_locked();
     }
     /// True when at least one command line is already queued from stdin (non-blocking).
     bool has_waiting() {
@@ -617,17 +612,24 @@ public:
         check_signal_locked();
         return !q_.empty();
     }
+    /// True when a BYIELD, QUIT, or short interactive prompt (< short_threshold tokens) waits in q_.
+    bool has_short_waiter(int64_t short_threshold) {
+        std::lock_guard<std::mutex> l(m_);
+        check_signal_locked();
+        for (const Item& it : q_) {
+            if (strata::poly::queued_line_is_short_waiter(
+                    it.line.data(), it.line.size(), it.ids.size(), short_threshold)) {
+                return true;
+            }
+        }
+        return false;
+    }
     /// The next line when there is one.
     bool try_pop(std::string& line) {
         std::lock_guard<std::mutex> l(m_);
         check_signal_locked();
         if (q_.empty()) return false;
-        Item it = std::move(q_.front());
-        q_.pop_front();
-        last_queue_wait_ms = (it.enqueued != Clock::time_point{}) ? std::max(0.0, ms_since(it.enqueued)) : 0.0;
-        last_ids_ = std::move(it.ids);
-        last_grammar_ = std::move(it.grammar);
-        line = std::move(it.line);
+        line = pop_front_locked();
         return true;
     }
     /// The next line when one comes within `ms`.
@@ -644,12 +646,7 @@ public:
                 rem, std::chrono::duration<double, std::milli>(50.0));
             cv_.wait_for(l, slice, [this] { return !q_.empty() || g_sig_quit != 0; });
         }
-        Item it = std::move(q_.front());
-        q_.pop_front();
-        last_queue_wait_ms = (it.enqueued != Clock::time_point{}) ? std::max(0.0, ms_since(it.enqueued)) : 0.0;
-        last_ids_ = std::move(it.ids);
-        last_grammar_ = std::move(it.grammar);
-        line = std::move(it.line);
+        line = pop_front_locked();
         return true;
     }
     std::vector<int32_t> take_last_ids() {
@@ -813,6 +810,15 @@ private:
             q_.push_back(std::move(it));
         }
         cv_.notify_one();
+    }
+
+    std::string pop_front_locked() {
+        Item it = std::move(q_.front());
+        q_.pop_front();
+        last_queue_wait_ms = (it.enqueued != Clock::time_point{}) ? std::max(0.0, ms_since(it.enqueued)) : 0.0;
+        last_ids_ = std::move(it.ids);
+        last_grammar_ = std::move(it.grammar);
+        return std::move(it.line);
     }
 
     void check_signal_locked() {
@@ -8932,55 +8938,37 @@ int serve(Session& ss) {
         return engine.total_experts() > 0 && (req_co_wait || active_decode_slots() >= 2);
     };
     const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0) {
-        const bool is_writing = writing();
-        const bool bg_slice = ss.prefill_slice.bg_slice_active(req_is_bg);
-        const bool allow_no_preempt =
-            !bg_slice && ss.prefill_slice.allow_no_preempt_piece(req_no_preempt, done_unread, req_no_preempt_ms);
-        piece_was_no_preempt = is_writing && allow_no_preempt;
-        const bool preempt_writing = is_writing && !allow_no_preempt;
-        const bool cached = all_cached_now();
         const bool is_dense = engine.total_experts() == 0;
-        const bool partial_writing = preempt_writing && ss.prefill_slice.partial_writing_active(cached, is_dense);
-        ss.piece_calls = bg_slice
-                             ? 1
-                             : (partial_writing
-                                    ? (int) ss.prefill_slice.partial_piece_calls(engine.max_rows(), kPiece,
-                                                                                 engine.max_read())
-                                    : ((preempt_writing || is_dense ||
-                                        (piece_was_no_preempt && ss.prefill_slice.interleave_fair_enabled()))
-                                           ? 1
-                                           : kPiece));
-        int64_t pmax = piece_was_no_preempt
-                           ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows(), cached)
-                           : (partial_writing
-                                  ? ss.prefill_slice.partial_writing_tokens(engine.max_rows(), engine.max_read(), kPiece)
-                                  : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached,
-                                                                is_prefill_burst(), ctx_pos));
-        if (bg_slice) {
-            const int64_t bg_cap = ss.prefill_slice.bg_chunk_tokens(engine.max_rows());
-            if (bg_cap > 0) pmax = (pmax > 0) ? std::min(pmax, bg_cap) : bg_cap;
-        }
+        const bool has_slots = !slots.empty();
 #if defined(STRATA_GPU_METAL)
-        if (!bg_slice && !preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0 &&
-            strata::poly::metal_detail::metal_fp16_slice_gemm_enabled()) {
-            pmax = std::min<int64_t>(engine.max_rows(), int64_t(4096));
-        } else if (!bg_slice) {
-            const int queued_waiters = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
-            pmax = strata::poly::batch_dense_solo_piece_max(
-                pmax, preempt_writing, piece_was_no_preempt, is_dense,
-                slots.empty() ? 1 : engine.sequences(), engine.max_rows(),
-                active_decode_slots(), queued_waiters, strata::poly::dense_solo_full_piece_enabled());
-        }
+        const bool fp16_slice = is_dense && has_slots && strata::poly::metal_detail::metal_fp16_slice_gemm_enabled();
 #else
-        if (!bg_slice) {
-            const int queued_waiters = (int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0);
-            pmax = strata::poly::batch_dense_solo_piece_max(
-                pmax, preempt_writing, piece_was_no_preempt, is_dense,
-                slots.empty() ? 1 : engine.sequences(), engine.max_rows(),
-                active_decode_slots(), queued_waiters, strata::poly::dense_solo_full_piece_enabled());
-        }
+        constexpr bool fp16_slice = false;
 #endif
-        ss.piece_max_tokens = pmax;
+        const int qwait = (is_dense && has_slots)
+                              ? ((int) co_pending.size() + (int) co_due + (lines.has_waiting() ? 1 : 0))
+                              : 0;
+        const auto dec = strata::poly::compute_prefill_piece(
+            ss.prefill_slice,
+            {writing(), req_is_bg, req_no_preempt, done_unread, req_no_preempt_ms, all_cached_now(), is_dense,
+             engine.max_rows(), engine.max_read(), kPiece, is_prefill_burst(), ctx_pos, has_slots,
+             has_slots ? engine.sequences() : 1, is_dense ? active_decode_slots() : 0, qwait, fp16_slice,
+             is_dense && strata::poly::dense_solo_full_piece_enabled()});
+        piece_was_no_preempt = dec.piece_was_no_preempt;
+        ss.piece_calls = dec.piece_calls;
+        ss.piece_max_tokens = dec.piece_max_tokens;
+    };
+    const auto flush_dec_wins = [&]() {
+        flush_batch_decode_window(true);
+        flush_solo_df2_decode_window(true);
+    };
+    const auto has_short_waiter_for = [&](int64_t prompt_len, const std::vector<CoReq>* extra_co = nullptr) -> bool {
+        const int64_t thr = ss.prefill_slice.ul_drain_config().short_waiter_threshold;
+        if (req_no_preempt || (thr > 0 && prompt_len < thr)) return true;
+        auto any_short = [&](const std::vector<CoReq>& v) {
+            return thr > 0 && std::any_of(v.begin(), v.end(), [&](const CoReq& c) { return (int64_t) c.ids.size() < thr; });
+        };
+        return any_short(co_pending) || (extra_co && any_short(*extra_co)) || lines.has_short_waiter(thr);
     };
     // The BSTOPs waiting: one for an active slot stops it.  One for the slot being admitted stays queued, and is
     // applied once its admission ends (after BADM): it stops the request if it goes on in the slot.  The rest (a
@@ -9003,25 +8991,8 @@ int serve(Session& ss) {
         const double dms = ms_since(pp_chunk_t0);
         const int64_t dtok = std::max<int64_t>(0, at - pp_prev_at);
         char head[256];
-        if (ss.prefill_slice.enabled()) {
-            std::snprintf(head, sizeof(head),
-                          "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld,"
-                          "\"slice_chunk\":%lld,\"slice_target_ms\":%.1f,\"slice_ewma_ms\":%.2f",
-                          (long long) at, (long long) total, (long long) dtok, (long long) resume,
-                          (long long) ss.piece_max_tokens, ss.prefill_slice.config().target_slice_ms,
-                          ss.prefill_slice.ewma_chunk_ms());
-        } else if (ss.prefill_slice.config().decode_gap_ms > 0.0) {
-            std::snprintf(head, sizeof(head),
-                          "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld,"
-                          "\"slice_chunk\":%lld,\"decode_gap_ms\":%.1f,\"slice_ewma_ms\":%.2f",
-                          (long long) at, (long long) total, (long long) dtok, (long long) resume,
-                          (long long) ss.piece_max_tokens, ss.prefill_slice.config().decode_gap_ms,
-                          ss.prefill_slice.ewma_chunk_ms());
-        } else {
-            std::snprintf(head, sizeof(head),
-                          "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld",
-                          (long long) at, (long long) total, (long long) dtok, (long long) resume);
-        }
+        strata::poly::format_prefill_chunk_trace_head(
+            head, sizeof(head), ss.prefill_slice, at, total, dtok, resume, ss.piece_max_tokens);
         std::string extra(head);
         const std::string rid = strata::poly::format_req_id_fields(current_req_id);
         if (!rid.empty()) {
@@ -9039,13 +9010,27 @@ int serve(Session& ss) {
     const std::function<bool(int64_t)> between = [&](int64_t at) {
         drain_bstop_active();
         const bool cached = all_cached_now();
-        int to = -1;
-        for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
         const int64_t yield_min = strata::poly::batch_byield_min_remaining(
             ss.prefill_slice, ss.piece_max_tokens, (int64_t) engine.max_rows(),
             engine.total_experts() == 0, !slots.empty(), cached);
-        if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
-            at < ids_n - 1 && ids_n - at >= yield_min) {
+        const auto take_valid_byield = [&]() -> int {
+            int to = -1;
+            for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
+            return (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active &&
+                    (admit < 0 || to == admit) && text && at < ids_n - 1 && ids_n - at >= yield_min) ? to : -1;
+        };
+        const auto run_between_step = [&](int pseq) {
+            if (!step_and_stamp(pseq)) {
+                failed = true;
+                throw std::runtime_error("a batch step failed");
+            }
+            if (prefill_seq_lost) {
+                flush_dec_wins();
+                prefill_seq_lost = false;
+                throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
+            }
+        };
+        if (const int to = take_valid_byield(); to >= 0) {
             const double yield_piece_ms = ms_since(piece_t0);
             if (ss.prefill_slice.need_step_before_byield(writing(), yield_piece_ms)) {
                 const int prefill_seq = ss.kept.cur_gpu_seq();
@@ -9054,20 +9039,8 @@ int serve(Session& ss) {
                     trace_prefill_chunk(at, ids_n);
                     std::fflush(stdout);
                 }
-                if (!step_and_stamp(prefill_seq)) {
-                    failed = true;
-                    throw std::runtime_error("a batch step failed");
-                }
-                if (prefill_seq_lost) {
-                    flush_batch_decode_window(true);
-                    flush_solo_df2_decode_window(true);
-                    prefill_seq_lost = false;
-                    throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
-                }
-                if (ss.trace_events) {
-                    flush_batch_decode_window(true);
-                    flush_solo_df2_decode_window(true);
-                }
+                run_between_step(prefill_seq);
+                if (ss.trace_events) flush_dec_wins();
                 ss.maybe_shrink_host_ram(false);
             }
             gives_to = to;
@@ -9087,8 +9060,10 @@ int serve(Session& ss) {
         }
         const Clock::time_point t0 = Clock::now();
         bool traced_between = false;
+        bool ul_drain_engaged = false;
         int burst_steps = 0;
         double last_step_ms = 0.0;
+        const int64_t rem_unread = std::max<int64_t>(0, ids_n - at);
         const int64_t writing_chunk = ss.piece_max_tokens > 0
                                           ? ss.piece_max_tokens
                                           : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached,
@@ -9097,12 +9072,20 @@ int serve(Session& ss) {
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
         while (writing() &&
                ss.prefill_slice.should_run_between_decode(req_no_preempt && !bg_slice_now, done_total,
-                                                          req_no_preempt_ms) &&
-               ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached, writing_chunk,
-                                                      last_step_ms)) {
+                                                          req_no_preempt_ms)) {
+            const bool cached_now = (burst_steps == 0) ? cached : all_cached_now();
+            const bool short_w = ss.prefill_slice.ul_drain_enabled() && has_short_waiter_for(ids_n);
+            const bool ul_now = ss.prefill_slice.ul_drain_active_between(
+                cached_now, rem_unread, piece_ms, short_w, req_is_bg);
+            if (ul_now && (lines.stop.load() || g_sig_quit != 0)) break;
+            if (!ss.prefill_slice.decode_burst_continue_between(
+                    burst_steps, ms_since(t0), piece_ms, cached_now, writing_chunk, last_step_ms,
+                    rem_unread, short_w, req_is_bg)) {
+                break;
+            }
+            if (ul_now) ul_drain_engaged = true;
             if (burst_steps > 0) drain_bstop_active();
             if (ss.trace_events && !traced_between) {
-                // Close the prompt segment before decoding. PP may have just traced this same boundary.
                 if (at > pp_prev_at) {
                     trace_prefill_chunk(at, ids_n);
                     std::fflush(stdout);
@@ -9110,31 +9093,25 @@ int serve(Session& ss) {
                 traced_between = true;
             }
             const Clock::time_point step_t0 = Clock::now();
-            if (!step_and_stamp(prefill_seq)) {
-                failed = true;
-                throw std::runtime_error("a batch step failed");
-            }
+            run_between_step(prefill_seq);
             last_step_ms = ms_since(step_t0);
-            if (prefill_seq_lost) {   // the paged cold pool lost a block of the read's own sequence: the read fails
-                flush_batch_decode_window(true);
-                flush_solo_df2_decode_window(true);
-                prefill_seq_lost = false;
-                throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
-            }
             ++burst_steps;
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
         set_prefill_piece(done_total, at);
         if (traced_between) {
-            flush_batch_decode_window(true);
-            flush_solo_df2_decode_window(true);
-            // The next prompt segment starts after the decode burst, with fresh counters and time.
+            flush_dec_wins();
             pp_prev_st = engine.stats();
             pp_chunk_t0 = Clock::now();
         } else if (trace_step && burst_steps > 0) {
-            flush_batch_decode_window(true);
-            flush_solo_df2_decode_window(true);
+            flush_dec_wins();
+        }
+        if (ul_drain_engaged && burst_steps > 0) {
+            if (const int to_post = take_valid_byield(); to_post >= 0) {
+                gives_to = to_post;
+                return false;
+            }
         }
         piece_start_at = at;
         piece_t0 = Clock::now();
@@ -9278,10 +9255,7 @@ int serve(Session& ss) {
             continue;
         }
         // a command can read a prompt or wait: the batch steps' trace window ends before it
-        if (trace_step && !line.empty()) {
-            flush_batch_decode_window(true);
-            flush_solo_df2_decode_window(true);
-        }
+        if (trace_step && !line.empty()) flush_dec_wins();
         const double req_queue_wait_ms = lines.last_queue_wait_ms;
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         if (line == "QUIT") break;
@@ -10056,7 +10030,6 @@ int serve(Session& ss) {
             }
         }
 #endif
-        const strata::poly::Stats before = engine.stats();
         resume = 0;
         Session::Result r;
         std::function<void()> capture_prefix;
@@ -10101,6 +10074,32 @@ int serve(Session& ss) {
         if (admit >= 0 && !ahead && ss.kept.multi_gpu_enabled() && slots[(size_t) admit].seq >= 0) {
             end_slot((size_t) admit);
         }
+        if (!ahead && !req_prefill_only && admit >= 0 && ss.prefill_slice.ul_drain_enabled() &&
+            writing() && all_cached_now() && !lines.stop.load() && g_sig_quit == 0 &&
+            n >= ss.prefill_slice.ul_drain_config().min_ul_unread_tokens) {
+            const int64_t pred_resume = probe_reach(ids, /*allow_exact=*/false, /*include_slots=*/!req_ephemeral);
+            const int64_t incoming_unread = std::max<int64_t>(0, n - pred_resume);
+            if (ss.prefill_slice.should_drain_before_ul_prefill(
+                    writing(), all_cached_now(), incoming_unread, has_short_waiter_for(n, &co_set), req_is_bg)) {
+                const Clock::time_point drain_t0 = Clock::now();
+                const auto dr = strata::poly::run_ul_decode_drain(
+                    ss.prefill_slice.ul_drain_config(), ss.prefill_slice.ul_drain_config().drain_budget_ms,
+                    [&]() { return ms_since(drain_t0); },
+                    [&]() {
+                        return writing() && all_cached_now() && !lines.stop.load() && g_sig_quit == 0 &&
+                               !has_short_waiter_for(n, &co_set);
+                    },
+                    drain_bstop_active,
+                    [&]() { return step_and_stamp(/*prefill_seq=*/-1); },
+                    [&]() { ss.maybe_shrink_host_ram(false); });
+                if (dr.step_failed) {
+                    pictures.release_views();
+                    return 1;
+                }
+                if (trace_step && dr.steps > 0) flush_dec_wins();
+            }
+        }
+        const strata::poly::Stats before = engine.stats();
         const bool was_bgen = admit >= 0;
         const bool was_writing_at_bgen_start = was_bgen && writing();
         const auto note_bgen_fair_step = [&]() {

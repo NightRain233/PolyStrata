@@ -13,11 +13,13 @@
 
 #include "cuda_hw_topo.hpp"
 #include "poly_env.hpp"
+#include "prefill_drain_policy.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +30,7 @@ namespace strata::poly {
 namespace metal_detail {
 bool metal_prefill_a10_enabled() noexcept;
 int metal_batch_prefill_chunk_burst() noexcept;
+bool metal_ul_prefill_drain_decode_enabled() noexcept;
 }  // namespace metal_detail
 #endif
 
@@ -103,6 +106,7 @@ struct PrefillSliceConfig {
     double decode_share = 0.5;              // STRATA_POLY_DECODE_SHARE (clamped [0.1, 2.0])
     int64_t batch_prefill_chunk = -1;       // STRATA_POLY_BATCH_PREFILL_CHUNK (-1=auto, 0=legacy 512, >0=mult of 64)
     double batch_decode_cap_ms = 40.0;      // STRATA_POLY_BATCH_DECODE_CAP_MS (cap inside between() when chunk > 512)
+    bool batch_decode_cap_explicit = false; // true when STRATA_POLY_BATCH_DECODE_CAP_MS was explicitly parsed from env
     double decode_gap_ms = 0.0;             // STRATA_POLY_PREFILL_DECODE_GAP_MS (0=off; >0 clamped [20, 10000])
     int64_t partial_writing_chunk = 0;      // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; >0 clamped [1024, 8192] mult of 64)
     bool interleave_fair = false;           // STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 (default 0: opt-in)
@@ -111,6 +115,7 @@ struct PrefillSliceConfig {
     int64_t auto_burst_writing_chunk = 0;   // Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = off)
     int64_t bg_prefill_chunk = 0;           // STRATA_POLY_BG_PREFILL_CHUNK (0=off; >0 clamped [128, 4096] mult of 64)
     int64_t ul_min_chunk = 0;               // STRATA_POLY_PREFILL_UL_MIN_CHUNK (0=off; >0 clamped [128, 2048] mult of 64 for ctx_pos >= 64K)
+    UlPrefillDrainConfig ul_drain{};        // Bounded drain-decode-first interleave (apple10-ultra-96g+ default only)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 
@@ -170,7 +175,10 @@ struct PrefillSliceConfig {
         if (const char* v = env::env_nonempty_str("STRATA_POLY_BATCH_DECODE_CAP_MS")) {
             char* end = nullptr;
             const double x = std::strtod(v, &end);
-            if (end != v && std::isfinite(x)) c.batch_decode_cap_ms = std::clamp(x, 0.0, 10000.0);
+            if (end != v && std::isfinite(x)) {
+                c.batch_decode_cap_ms = std::clamp(x, 0.0, 10000.0);
+                c.batch_decode_cap_explicit = true;
+            }
         }
         if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_DECODE_GAP_MS")) {
             char* end = nullptr;
@@ -221,6 +229,9 @@ struct PrefillSliceConfig {
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
         c.auto_burst_writing_chunk =
             c.auto_large_writing_chunk ? metal_detail::metal_batch_prefill_chunk_burst() : 0;
+        c.ul_drain.enabled = resolve_ul_prefill_drain_enabled(
+            metal_detail::metal_ul_prefill_drain_decode_enabled(),
+            c.enabled, c.decode_gap_ms, c.batch_decode_cap_explicit);
 #endif
         return c;
     }
@@ -271,6 +282,8 @@ public:
             (cfg_.ul_min_chunk > 0)
                 ? PrefillSliceConfig::clamp_chunk_64(cfg_.ul_min_chunk, 128, 2048)
                 : 0;
+        cfg_.ul_drain = sanitize_ul_prefill_drain_config(
+            cfg_.ul_drain, cfg_.enabled, cfg_.decode_gap_ms, cfg_.batch_decode_cap_explicit);
         cur_chunk_ = PrefillSliceConfig::clamp_chunk_64(128, cfg_.min_chunk, cfg_.max_chunk);
     }
 
@@ -492,6 +505,41 @@ public:
         return elapsed_ms + pad < decode_budget_ms(piece_ms, all_cached);
     }
 
+    bool ul_drain_enabled() const noexcept { return cfg_.ul_drain.enabled; }
+    const UlPrefillDrainConfig& ul_drain_config() const noexcept { return cfg_.ul_drain; }
+
+    bool should_drain_before_ul_prefill(bool writing, bool all_cached, int64_t incoming_unread_tokens,
+                                        bool has_short_waiter, bool is_bg) const noexcept {
+        return strata::poly::should_drain_before_ul_prefill(
+            cfg_.ul_drain, writing, all_cached, incoming_unread_tokens, has_short_waiter, is_bg);
+    }
+
+    bool ul_drain_active_between(bool all_cached, int64_t remaining_unread_tokens, double piece_ms,
+                                 bool has_short_waiter, bool is_bg) const noexcept {
+        return ul_prefill_drain_between_active(
+            cfg_.ul_drain, all_cached, remaining_unread_tokens, piece_ms, has_short_waiter, is_bg);
+    }
+
+    double decode_budget_ms_between(double piece_ms, bool all_cached, int64_t writing_chunk,
+                                    int64_t remaining_unread_tokens, bool has_short_waiter,
+                                    bool is_bg) const noexcept {
+        const double base = decode_budget_ms(piece_ms, all_cached, writing_chunk);
+        return effective_between_decode_budget_ms(
+            cfg_.ul_drain, base, all_cached, remaining_unread_tokens, piece_ms, has_short_waiter, is_bg);
+    }
+
+    bool decode_burst_continue_between(int steps_done, double elapsed_ms, double piece_ms, bool all_cached,
+                                       int64_t writing_chunk, double last_step_ms,
+                                       int64_t remaining_unread_tokens, bool has_short_waiter,
+                                       bool is_bg) const noexcept {
+        if (ul_drain_active_between(all_cached, remaining_unread_tokens, piece_ms, has_short_waiter, is_bg)) {
+            const double budget = decode_budget_ms_between(
+                piece_ms, all_cached, writing_chunk, remaining_unread_tokens, has_short_waiter, is_bg);
+            return drain_continue(cfg_.ul_drain, steps_done, elapsed_ms, budget, last_step_ms);
+        }
+        return decode_burst_continue(steps_done, elapsed_ms, piece_ms, all_cached, writing_chunk, last_step_ms);
+    }
+
     bool interleave_fair_enabled() const noexcept { return cfg_.interleave_fair; }
     bool bg_slice_active(bool is_bg) const noexcept { return is_bg && cfg_.bg_prefill_chunk > 0; }
     int64_t bg_chunk_tokens(int64_t max_rows) const noexcept {
@@ -605,6 +653,94 @@ inline int64_t batch_byield_min_remaining(const PrefillSliceController& ctrl, in
                                  ? std::min<int64_t>(piece_lim, kBatchDenseSoloPieceMax)
                                  : piece_lim;
     return ctrl.byield_min_remaining(base_lim, all_cached);
+}
+
+inline void format_prefill_chunk_trace_head(char* buf, size_t buf_sz, const PrefillSliceController& ctrl,
+                                            int64_t at, int64_t total, int64_t dtok, int64_t resume,
+                                            int64_t piece_max_tokens) noexcept {
+    if (ctrl.enabled()) {
+        std::snprintf(buf, buf_sz,
+                      "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld,"
+                      "\"slice_chunk\":%lld,\"slice_target_ms\":%.1f,\"slice_ewma_ms\":%.2f",
+                      (long long) at, (long long) total, (long long) dtok, (long long) resume,
+                      (long long) piece_max_tokens, ctrl.config().target_slice_ms, ctrl.ewma_chunk_ms());
+    } else if (ctrl.config().decode_gap_ms > 0.0) {
+        std::snprintf(buf, buf_sz,
+                      "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld,"
+                      "\"slice_chunk\":%lld,\"decode_gap_ms\":%.1f,\"slice_ewma_ms\":%.2f",
+                      (long long) at, (long long) total, (long long) dtok, (long long) resume,
+                      (long long) piece_max_tokens, ctrl.config().decode_gap_ms, ctrl.ewma_chunk_ms());
+    } else {
+        std::snprintf(buf, buf_sz,
+                      "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld",
+                      (long long) at, (long long) total, (long long) dtok, (long long) resume);
+    }
+}
+
+struct PrefillPieceDecision {
+    int piece_calls = 1;
+    int64_t piece_max_tokens = 0;
+    bool piece_was_no_preempt = false;
+};
+
+struct PrefillPieceInput {
+    bool is_writing = false;
+    bool req_is_bg = false;
+    bool req_no_preempt = false;
+    int64_t done_unread = 0;
+    double req_no_preempt_ms = 0.0;
+    bool cached = false;
+    bool is_dense = false;
+    int64_t max_rows = 0;
+    int64_t max_read = 0;
+    int default_piece_calls = 8;
+    bool prefill_burst = false;
+    int64_t ctx_pos = 0;
+    bool has_batch_slots = false;
+    int sequences = 1;
+    int active_writers = 0;
+    int queued_waiters = 0;
+    bool metal_fp16_slice_gemm = false;
+    bool allow_dense_solo_full_piece = false;
+};
+
+inline PrefillPieceDecision compute_prefill_piece(const PrefillSliceController& ctrl,
+                                                  const PrefillPieceInput& in) noexcept {
+    PrefillPieceDecision out{};
+    const bool bg_slice = ctrl.bg_slice_active(in.req_is_bg);
+    const bool allow_no_preempt =
+        !bg_slice && ctrl.allow_no_preempt_piece(in.req_no_preempt, in.done_unread, in.req_no_preempt_ms);
+    out.piece_was_no_preempt = in.is_writing && allow_no_preempt;
+    const bool preempt_writing = in.is_writing && !allow_no_preempt;
+    const bool partial_writing = preempt_writing && ctrl.partial_writing_active(in.cached, in.is_dense);
+    out.piece_calls = bg_slice
+                          ? 1
+                          : (partial_writing
+                                 ? static_cast<int>(ctrl.partial_piece_calls(in.max_rows, in.default_piece_calls,
+                                                                             in.max_read))
+                                 : ((preempt_writing || in.is_dense ||
+                                     (out.piece_was_no_preempt && ctrl.interleave_fair_enabled()))
+                                        ? 1
+                                        : in.default_piece_calls));
+    int64_t pmax = out.piece_was_no_preempt
+                       ? ctrl.no_preempt_piece_tokens(in.done_unread, in.max_rows, in.cached)
+                       : (partial_writing
+                              ? ctrl.partial_writing_tokens(in.max_rows, in.max_read, in.default_piece_calls)
+                              : ctrl.next_chunk(in.max_rows, preempt_writing, in.cached, in.prefill_burst, in.ctx_pos));
+    if (bg_slice) {
+        const int64_t bg_cap = ctrl.bg_chunk_tokens(in.max_rows);
+        if (bg_cap > 0) pmax = (pmax > 0) ? std::min(pmax, bg_cap) : bg_cap;
+    } else if (!preempt_writing && !out.piece_was_no_preempt && in.is_dense && in.has_batch_slots && pmax == 0 &&
+               in.metal_fp16_slice_gemm) {
+        pmax = std::min<int64_t>(in.max_rows, int64_t(4096));
+    } else {
+        pmax = batch_dense_solo_piece_max(
+            pmax, preempt_writing, out.piece_was_no_preempt, in.is_dense,
+            in.has_batch_slots ? in.sequences : 1, in.max_rows,
+            in.active_writers, in.queued_waiters, in.allow_dense_solo_full_piece);
+    }
+    out.piece_max_tokens = pmax;
+    return out;
 }
 
 }  // namespace strata::poly

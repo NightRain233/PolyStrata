@@ -676,6 +676,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.coalesce_wait_ms_auto = 60;
     d.shared_prefix_preindex = true;
     d.df2_planar_q8_k8 = true;
+    d.ul_prefill_drain_decode = true;
 }
 
 }  // namespace
@@ -857,6 +858,10 @@ bool metal_batch_df2_enabled() noexcept {
 
 int metal_batch_prefill_chunk_burst() noexcept {
     return metal_force_m3_enabled() ? 0 : metal_tier_defaults_now().batch_prefill_chunk_burst;
+}
+
+bool metal_ul_prefill_drain_decode_enabled() noexcept {
+    return !metal_force_m3_enabled() && metal_tier_defaults_now().ul_prefill_drain_decode;
 }
 
 std::string format_metal_info_auto_flags() {
