@@ -2992,6 +2992,26 @@ struct DFlash2Drafter::Impl {
     cudaGraphExec_t fused_exec[kMaxBlockRows + 1] = {};
     const float* fused_taps = nullptr;
     cudaGraphExec_t exec_chain = nullptr;
+    struct SlotSoloGraphKey {
+        int slot = -1;
+        int n_new = 0;
+        const float* taps = nullptr;
+        const uint8_t* kring0 = nullptr;
+        const uint8_t* vring0 = nullptr;
+        const int64_t* tag = nullptr;
+        bool operator==(const SlotSoloGraphKey& o) const noexcept {
+            return slot == o.slot && n_new == o.n_new && taps == o.taps &&
+                   kring0 == o.kring0 && vring0 == o.vring0 && tag == o.tag;
+        }
+    };
+    static constexpr size_t kMaxSlotGraphs = 32;
+    struct SlotSoloGraphEntry {
+        SlotSoloGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+        uint64_t last_use = 0;
+    };
+    SlotSoloGraphEntry slot_graphs[kMaxSlotGraphs]{};
+    uint64_t slot_graph_clock = 0;
     int graph_ctx_mpp = 0;
     RuntimeModeKey graph_mode{};
     bool graph_mode_valid = false;
@@ -3121,6 +3141,33 @@ struct DFlash2Drafter::Impl {
     bool last_draw_active = false;
     int64_t last_draw_pos = -1;
     int32_t last_draw_anchor = -1;
+
+    bool prepare_solo_draw_meta(int64_t s, int32_t anchor) noexcept {
+        const int draw_off = meta_draw_off();
+        auto& dctx = dflash2_draw_context();
+        const float dt = (std::isfinite(dctx.temperature) && dctx.temperature > 0.0f) ? dctx.temperature : 0.0f;
+        const bool draw_active = (dt > 0.0f);
+        if (draw_active) {
+            int32_t dt_bits = 0;
+            std::memcpy(&dt_bits, &dt, sizeof(dt_bits));
+            h_meta[draw_off + 0] = dt_bits;
+            h_meta[draw_off + 1] = (int32_t) (uint32_t) (dctx.seed & 0xffffffffull);
+            h_meta[draw_off + 2] = (int32_t) (uint32_t) (dctx.seed >> 32);
+            h_meta[draw_off + 3] = (int32_t) (uint32_t) (dctx.counter & 0xffffffffull);
+            h_meta[draw_off + 4] = (int32_t) (uint32_t) (dctx.counter >> 32);
+        } else {
+            h_meta[draw_off + 0] = 0;
+            h_meta[draw_off + 1] = 0;
+            h_meta[draw_off + 2] = 0;
+            h_meta[draw_off + 3] = 0;
+            h_meta[draw_off + 4] = 0;
+        }
+        last_draw_active = false;
+        last_draw_pos = s;
+        last_draw_anchor = anchor;
+        dctx.valid = false;
+        return draw_active;
+    }
     int32_t* h_acc = nullptr;
     int32_t* d_acc = nullptr;
     bool tree_on = false;
@@ -3530,9 +3577,22 @@ struct DFlash2Drafter::Impl {
         batch_work->commit_graph_clock = 0;
     }
 
+    void drop_slot_graphs() {
+        for (auto& g : slot_graphs) {
+            if (g.exec) {
+                cudaGraphExecDestroy(g.exec);
+                g.exec = nullptr;
+            }
+            g.key = SlotSoloGraphKey{};
+            g.last_use = 0;
+        }
+        slot_graph_clock = 0;
+    }
+
     void drop_graphs() {
         drop_batch_graphs();
         drop_ms_graphs();
+        drop_slot_graphs();
         for (auto& e : exec) {
             if (e) {
                 cudaGraphExecDestroy(e);
@@ -5809,9 +5869,9 @@ struct DFlash2Drafter::Impl {
                 const int draw_off = meta_draw_off();
                 if (tree16_on && d_tree16 && cfg.block_size <= kMaxBlockRows) {
                     a.p[8] = d_tree16;
-                    a.p[9] = (slot == 0) ? (d_meta + draw_off) : nullptr;
-                    a.p[10] = (slot == 0) ? out_q_ids : nullptr;
-                    a.p[11] = (slot == 0) ? out_q_p : nullptr;
+                    a.p[9] = d_meta + draw_off;
+                    a.p[10] = out_q_ids;
+                    a.p[11] = out_q_p;
                     a.n[2] = tree16_max_width;
                     a.n[3] = tree16_max_nodes;
                     a.n[4] = tree16_width_d0;
@@ -5833,12 +5893,12 @@ struct DFlash2Drafter::Impl {
                         20u, q_bytes, q_bytes};
                     const char* sel_kname = df2_select_tree16_kernel_name_impl(cb_q4, a);
                     run_df2(sel_kname, a, st, {1, 1, 1}, 256,
-                            {a.p, slot == 0 ? 12u : 9u, true, nullptr, modes, sizes});
+                            {a.p, 12u, true, nullptr, modes, sizes});
                 } else if (tree_on && d_tree && cfg.block_size <= 8) {
                     a.p[8] = d_tree;
-                    a.p[9] = (slot == 0) ? (d_meta + draw_off) : nullptr;
-                    a.p[10] = (slot == 0) ? out_q_ids : nullptr;
-                    a.p[11] = (slot == 0) ? out_q_p : nullptr;
+                    a.p[9] = d_meta + draw_off;
+                    a.p[10] = out_q_ids;
+                    a.p[11] = out_q_p;
                     a.n[2] = tree_max_width;
                     a.f[2] = tree_temp;
                     a.f[3] = tree_decay;
@@ -5854,11 +5914,11 @@ struct DFlash2Drafter::Impl {
                         cb_b, cb_b, 4u, 64u, 64u, sizeof(PolyTreeSpec),
                         20u, q_bytes, q_bytes};
                     run_df2(cb_q4 ? "df2_select_tree_q4" : "df2_select_tree_bf16", a, st, {1, 1, 1}, 256,
-                            {a.p, slot == 0 ? 12u : 9u, true, nullptr, modes, sizes});
+                            {a.p, 12u, true, nullptr, modes, sizes});
                 } else {
-                    a.p[8] = (slot == 0) ? (d_meta + draw_off) : nullptr;
-                    a.p[9] = (slot == 0) ? out_q_ids : nullptr;
-                    a.p[10] = (slot == 0) ? out_q_p : nullptr;
+                    a.p[8] = d_meta + draw_off;
+                    a.p[9] = out_q_ids;
+                    a.p[10] = out_q_p;
                     const gpu::metal::Access modes[11] = {
                         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
                         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -5871,7 +5931,7 @@ struct DFlash2Drafter::Impl {
                         cb_b, cb_b, 4u, 64u, 64u,
                         20u, q_bytes, q_bytes};
                     run_df2(cb_q4 ? "df2_select_q4" : "df2_select_bf16", a, st, {1, 1, 1}, 256,
-                            {a.p, slot == 0 ? 11u : 8u, true, nullptr, modes, sizes});
+                            {a.p, 11u, true, nullptr, modes, sizes});
                 }
             }
         } catch (const std::exception& e) {
@@ -5966,6 +6026,38 @@ struct DFlash2Drafter::Impl {
         cudaGraphDestroy(graph);
         cudaGraphUpload(exec[n_new], cs);
         cudaStreamSynchronize(cs);
+        return true;
+    }
+
+    bool capture_slot_graph(int slot, int n_new, const float* taps, cudaGraphExec_t* out_exec, std::string& err) {
+        if (!out_exec) return false;
+        if (!ensure_planar_q6_n8_head_scratch(cs, cfg.block_size)) {
+            err = "dflash2_poly: failed to pre-allocate planar Q6_K_N8 FP16 scratch";
+            return false;
+        }
+        if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "dflash2_poly: cudaStreamBeginCapture(slot) failed";
+            return false;
+        }
+        const bool ok = record_round(taps, n_new, cs, err, slot);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+        if (!ok) {
+            if (graph) cudaGraphDestroy(graph);
+            return false;
+        }
+        cudaGraphExec_t inst = nullptr;
+        const cudaError_t ie = (ce == cudaSuccess) ? cudaGraphInstantiate(&inst, graph, 0) : ce;
+        if (ie != cudaSuccess) {
+            if (graph) cudaGraphDestroy(graph);
+            err = std::string("dflash2_poly: slot graph capture failed: ") + cudaGetErrorString(ie);
+            return false;
+        }
+        record_graphs_head_state();
+        cudaGraphDestroy(graph);
+        cudaGraphUpload(inst, cs);
+        cudaStreamSynchronize(cs);
+        *out_exec = inst;
         return true;
     }
 
@@ -8281,7 +8373,6 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
     impl_->launch_t0 = Clock::now();
     const int B = impl_->cfg.block_size;
     const int blk_off = impl_->meta_blk_off();
-    const int draw_off = impl_->meta_draw_off();
     const int tok_off = impl_->meta_tok_off();
 
     for (int i = 0; i < mh; ++i) impl_->h_meta[i] = (int32_t) (i < n_new ? (pos0 + i) : pos0);
@@ -8289,31 +8380,7 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
     impl_->h_meta[impl_->meta_anc_off()] = anchor;
     impl_->h_meta[impl_->meta_s_off()] = (int32_t) s;
     impl_->h_meta[impl_->meta_ep_off()] = impl_->epoch;
-    bool draw_active = false;
-    {
-        auto& dctx = dflash2_draw_context();
-        const float dt = (dctx.temperature > 0.0f) ? dctx.temperature : 0.0f;
-        draw_active = (dt > 0.0f);
-        if (draw_active) {
-            int32_t dt_bits = 0;
-            std::memcpy(&dt_bits, &dt, sizeof(dt_bits));
-            impl_->h_meta[draw_off + 0] = dt_bits;
-            impl_->h_meta[draw_off + 1] = (int32_t) (uint32_t) (dctx.seed & 0xffffffffull);
-            impl_->h_meta[draw_off + 2] = (int32_t) (uint32_t) (dctx.seed >> 32);
-            impl_->h_meta[draw_off + 3] = (int32_t) (uint32_t) (dctx.counter & 0xffffffffull);
-            impl_->h_meta[draw_off + 4] = (int32_t) (uint32_t) (dctx.counter >> 32);
-        } else {
-            impl_->h_meta[draw_off + 0] = 0;
-            impl_->h_meta[draw_off + 1] = 0;
-            impl_->h_meta[draw_off + 2] = 0;
-            impl_->h_meta[draw_off + 3] = 0;
-            impl_->h_meta[draw_off + 4] = 0;
-        }
-        impl_->last_draw_active = false;
-        impl_->last_draw_pos = s;
-        impl_->last_draw_anchor = anchor;
-        dctx.valid = false;
-    }
+    const bool draw_active = impl_->prepare_solo_draw_meta(s, anchor);
     impl_->h_meta[tok_off] = anchor;
     for (int i = 1; i < mh; ++i) impl_->h_meta[tok_off + i] = impl_->cfg.mask_token_id;
     (void) B;
@@ -9724,26 +9791,82 @@ bool DFlash2Drafter::draft_slot(int slot, const float* taps_dev, int n_new, int6
     impl_->solo_selector_fresh = false;
     impl_->launch_t0 = Clock::now();
     const int blk_off = impl_->meta_blk_off();
-    const int draw_off = impl_->meta_draw_off();
     const int tok_off = impl_->meta_tok_off();
     for (int i = 0; i < mh; ++i) impl_->h_meta[i] = (int32_t) (i < n_new ? (pos0 + i) : pos0);
     for (int i = 0; i < mh; ++i) impl_->h_meta[blk_off + i] = (int32_t) (s + i);
     impl_->h_meta[impl_->meta_anc_off()] = anchor;
     impl_->h_meta[impl_->meta_s_off()] = (int32_t) s;
     impl_->h_meta[impl_->meta_ep_off()] = impl_->slot_epoch(slot);
-    impl_->h_meta[draw_off + 0] = 0;
-    impl_->h_meta[draw_off + 1] = 0;
-    impl_->h_meta[draw_off + 2] = 0;
-    impl_->h_meta[draw_off + 3] = 0;
-    impl_->h_meta[draw_off + 4] = 0;
-    impl_->last_draw_active = false;
+    const bool draw_active = impl_->prepare_solo_draw_meta(s, anchor);
     impl_->h_meta[tok_off] = anchor;
     for (int i = 1; i < mh; ++i) impl_->h_meta[tok_off + i] = impl_->cfg.mask_token_id;
     if (impl_->embed_kind == Impl::EmbedKind::kHostFn) {
         impl_->host_embed_fn(anchor, impl_->h_anchor_emb);
     }
 
-    if (!impl_->record_round(taps_dev, n_new, impl_->cs, err, slot)) return false;
+    const bool use_graph = impl_->graphs_on && (n_new == 0 || taps_dev != nullptr);
+    if (use_graph) {
+        impl_->sync_graph_ctx_mpp();
+        impl_->invalidate_graphs_if_head_changed();
+        const Impl::SlotSoloGraphKey key{
+            slot,
+            n_new,
+            (n_new > 0) ? taps_dev : nullptr,
+            impl_->slot_kring(slot, 0),
+            impl_->slot_vring(slot, 0),
+            impl_->slot_tag(slot),
+        };
+        Impl::SlotSoloGraphEntry* entry = nullptr;
+        for (auto& g : impl_->slot_graphs) {
+            if (g.exec && g.key == key) {
+                entry = &g;
+                break;
+            }
+        }
+        if (!entry) {
+            Impl::SlotSoloGraphEntry* victim = &impl_->slot_graphs[0];
+            for (auto& g : impl_->slot_graphs) {
+                if (!g.exec) {
+                    victim = &g;
+                    break;
+                }
+                if (g.last_use < victim->last_use) {
+                    victim = &g;
+                }
+            }
+            if (victim->exec) {
+                (void) cudaStreamSynchronize(impl_->cs);
+                cudaGraphExecDestroy(victim->exec);
+                victim->exec = nullptr;
+                victim->key = Impl::SlotSoloGraphKey{};
+                victim->last_use = 0;
+            }
+            const Clock::time_point tc = Clock::now();
+            if (!impl_->capture_slot_graph(slot, n_new, key.taps, &victim->exec, err)) {
+                victim->exec = nullptr;
+                victim->key = Impl::SlotSoloGraphKey{};
+                victim->last_use = 0;
+                return false;
+            }
+            ms_capture += ms_since(tc);
+            victim->key = key;
+            entry = victim;
+        }
+        entry->last_use = ++impl_->slot_graph_clock;
+        if (impl_->timing) cudaEventRecord(impl_->ev_a, impl_->cs);
+        const cudaError_t le = cudaGraphLaunch(entry->exec, impl_->cs);
+        if (le != cudaSuccess) {
+            err = std::string("dflash2_poly: slot cudaGraphLaunch: ") + cudaGetErrorString(le);
+            return false;
+        }
+        if (impl_->timing) cudaEventRecord(impl_->ev_b, impl_->cs);
+    } else {
+        if (impl_->timing) cudaEventRecord(impl_->ev_a, impl_->cs);
+        if (!impl_->record_round(taps_dev, n_new, impl_->cs, err, slot)) return false;
+        if (impl_->timing) cudaEventRecord(impl_->ev_b, impl_->cs);
+    }
+
+    impl_->last_draw_active = draw_active;
     impl_->launched = true;
     return draft_finish(drafts, probs, err);
 }
@@ -9765,6 +9888,7 @@ float* DFlash2Drafter::batch_landing(std::string& err) {
                 impl_->early_inflight = false;
             }
             if (impl_->cs) (void) cudaStreamSynchronize(impl_->cs);
+            impl_->drop_slot_graphs();
             cudaFree(impl_->batch_landing_buf);
             const size_t tap_n = std::max<size_t>(impl_->cfg.tap_layers.size(), 1) * size_t(impl_->cfg.hidden_size);
             const size_t old_bytes = impl_->batch_landing_cap_rows * tap_n * sizeof(float);
