@@ -1223,7 +1223,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const auto mul_at = [&](const uint8_t* w, int at_off, int g0, int t, int64_t w_rows, int64_t w_cols, int m,
                             const void* xq, const int32_t* ids, int64_t total, int most, float* dst, int64_t ld,
                             const int32_t* from) {
-        mmq_->mul_at(w, d_slot_at_ + at_off, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from);
+        mmq_->mul_at(w, d_slot_at_ + at_off, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from, /*at_aligned16=*/true);
     };
     const auto each_class_at = [&](auto&& launch) {
         for (int g0 = 0; g0 < n_cached;) {
@@ -1518,7 +1518,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                         const int dn_at_off = g0;
 #endif
                         if (!mmq_->mul_at_scatter(w_dn_at, d_slot_at_ + dn_at_off, dt, n_embd_, ff, m, mq2_,
-                                                  d_bounds + g0, d_tok, d_row_w, rc, most, fo_, n_embd_, st_, nullptr))
+                                                  d_bounds + g0, d_tok, d_row_w, rc, most, fo_, n_embd_, st_, nullptr, /*at_aligned16=*/true))
                             throw std::logic_error(
                                 "moe_rows: mul_at_scatter failed for eligible NVFP4 down projection");
                     });
@@ -4630,7 +4630,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                     throw std::logic_error("cuda_moe_rows_agg: aliased TC GU unexpectedly fell back");
                 if (gu_at_ok) {
                     mmq_->mul_at(w_gu, d_sub_at_gu, gt, ff2, n_embd_, m_sub, cuda_agg_xq_, d_sub_bounds, gu_ids,
-                                 win_tokens, most_sub, agg_gu_buf, ff2, st_, d_sub_tok);
+                                 win_tokens, most_sub, agg_gu_buf, ff2, st_, d_sub_tok, /*at_aligned16=*/true);
                 } else {
                     for (int j = 0; j < m_sub; ++j) {
                         const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
@@ -4661,7 +4661,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 if (dn_at_ok) {
                     if (!mmq_->mul_at_scatter(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, agg_hq_buf, d_sub_bounds,
                                               d_sub_tok, d_sub_w, sub_rows, most_sub, cuda_agg_fo_, n_embd_, st_,
-                                              nullptr)) {
+                                              nullptr, /*at_aligned16=*/true)) {
                         throw std::logic_error("cuda_moe_rows_agg: mul_at_scatter rejected eligible NVFP4 down");
                     }
                 } else {
@@ -4695,7 +4695,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                     throw std::logic_error("cuda_moe_rows_agg: aliased down unexpectedly fell back to dx_");
                 if (dn_at_ok) {
                     mmq_->mul_at(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, agg_hq_buf, d_sub_bounds, iota_,
-                                 sub_rows, most_sub, dx_, n_embd_, st_, nullptr);
+                                 sub_rows, most_sub, dx_, n_embd_, st_, nullptr, /*at_aligned16=*/true);
                 } else {
                     for (int j = 0; j < m_sub; ++j) {
                         const CudaAggExpertSlice& sl = sb.slices[(size_t) j];

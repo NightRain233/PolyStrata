@@ -250,6 +250,7 @@ __device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_r
 struct AdaV2MoEArgs {
     const uint8_t* w;
     const int64_t* at;
+    size_t stride = 0;
     int w_rows;
     int k_cols;
     const __half* x_f16;
@@ -286,22 +287,32 @@ struct AdaV2SwigluArgs {
     bool vec2;
 };
 
-template <bool SCATTER>
+template <bool FLAT, bool SCATTER>
 __global__ void __launch_bounds__(kThreads, 2)
-ada_v2_moe_flat_kernel(const AdaV2MoEArgs a) {
+ada_v2_moe_kernel(const AdaV2MoEArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) uint8_t smem[kSmemBytes];
-    const int tile_idx = static_cast<int>(blockIdx.y);
-    if (tile_idx >= *a.num_tiles) return;
-    const uint32_t td = a.tiles[tile_idx];
-    const int e = static_cast<int>(td >> 16);
-    const int b0 = a.bounds[e], b1 = a.bounds[e + 1];
-    const int t0 = b0 + static_cast<int>(td & 0xFFFFu) * kCtaM;
+    int e, b0, b1, t0;
+    if constexpr (FLAT) {
+        const int tile_idx = static_cast<int>(blockIdx.y);
+        if (tile_idx >= *a.num_tiles) return;
+        const uint32_t td = a.tiles[tile_idx];
+        e = static_cast<int>(td >> 16);
+        b0 = a.bounds[e];
+        b1 = a.bounds[e + 1];
+        t0 = b0 + static_cast<int>(td & 0xFFFFu) * kCtaM;
+    } else {
+        e = static_cast<int>(blockIdx.z);
+        b0 = a.bounds[e];
+        b1 = a.bounds[e + 1];
+        t0 = b0 + static_cast<int>(blockIdx.y) * kCtaM;
+    }
     if (t0 >= b1) return;
     const int r0 = static_cast<int>(blockIdx.x) * kCtaN;
     if (r0 >= a.w_rows) return;
 
-    ada_v2_tile_to_smem<false>(smem, a.w + a.at[e], a.w_rows, a.k_cols, a.x_f16, a.from, r0, t0, b1);
+    const uint8_t* const w_e = a.at ? (a.w + a.at[e]) : (a.w + static_cast<size_t>(e) * a.stride);
+    ada_v2_tile_to_smem<false>(smem, w_e, a.w_rows, a.k_cols, a.x_f16, a.from, r0, t0, b1);
 
     const float* out = reinterpret_cast<const float*>(smem);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
@@ -402,11 +413,76 @@ bool launch_v2_moe(const void* w, const int64_t* at, int64_t w_rows, int64_t w_c
     a.ld_dst = ld_dst;
     a.vec4 = ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) && ((ld_dst & 3) == 0);
     const dim3 grid(static_cast<unsigned>((w_rows + kCtaN - 1) / kCtaN), static_cast<unsigned>(max_tiles), 1);
-    ada_v2_moe_flat_kernel<SCATTER><<<grid, kThreads, 0, to_stream(stream)>>>(a);
+    ada_v2_moe_kernel<true, SCATTER><<<grid, kThreads, 0, to_stream(stream)>>>(a);
+    return launch_ok();
+}
+
+template <bool SCATTER>
+bool launch_v2_moe_grouped(const void* w, const int64_t* at, size_t stride, int64_t w_rows, int64_t w_cols, int n,
+                           const void* xq, const int32_t* bounds, const int32_t* ids, const float* row_w,
+                           int64_t total_rows, int64_t most, float* dst, int64_t ld_dst, void* stream,
+                           const int32_t* from, bool at_aligned16) {
+    static_assert(kCtaM == 64 && kCtaN == 128, "CTA tile dimensions must match nvfp4_ada_v2_grouped_eligible limits");
+    if (!nvfp4_ada_v2_grouped_eligible(w, at, stride, w_rows, w_cols, n, xq, bounds, ids, row_w, most, dst, ld_dst,
+                                       at_aligned16, SCATTER)) {
+        return false;
+    }
+    if (n == 0 || most == 0 || total_rows <= 0 || w_rows == 0) return true;
+    if (most > static_cast<int64_t>(65535) * kCtaM || w_rows > static_cast<int64_t>(65535) * kCtaN) return false;
+    const int64_t m_tiles = (most + kCtaM - 1) / kCtaM;
+    const int64_t n_tiles = (w_rows + kCtaN - 1) / kCtaN;
+    if (m_tiles > 65535 || n_tiles > 65535) return false;
+    AdaV2MoEArgs a{};
+    a.w = static_cast<const uint8_t*>(w);
+    a.at = at;
+    a.stride = stride;
+    a.w_rows = static_cast<int>(w_rows);
+    a.k_cols = static_cast<int>(w_cols);
+    a.x_f16 = static_cast<const __half*>(xq);
+    a.back = reinterpret_cast<const float*>(static_cast<const uint8_t*>(xq) + halves_bytes(total_rows, w_cols));
+    a.bounds = bounds;
+    a.ids = ids;
+    a.row_w = row_w;
+    a.from = from;
+    a.dst = dst;
+    a.ld_dst = ld_dst;
+    a.vec4 = ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) && ((ld_dst & 3) == 0);
+    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles), static_cast<unsigned>(n));
+    ada_v2_moe_kernel<false, SCATTER><<<grid, kThreads, 0, to_stream(stream)>>>(a);
     return launch_ok();
 }
 
 }  // namespace
+
+bool mul_v2(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq, const int32_t* bounds,
+            const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+            const int32_t* from) {
+    return launch_v2_moe_grouped<false>(w, nullptr, stride, w_rows, w_cols, n, xq, bounds, ids, nullptr, total_rows,
+                                        max_rows, dst, ld_dst, stream, from, false);
+}
+
+bool mul_at_v2(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
+               int64_t ld_dst, void* stream, const int32_t* from) {
+    if (!at) return false;
+    return launch_v2_moe_grouped<false>(w, at, 0, w_rows, w_cols, n, xq, bounds, ids, nullptr, total_rows, max_rows,
+                                        dst, ld_dst, stream, from, true);
+}
+
+bool mul_scatter_v2(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                    const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                    int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from) {
+    return launch_v2_moe_grouped<true>(w, nullptr, stride, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows,
+                                       max_rows, dst, ld_dst, stream, from, false);
+}
+
+bool mul_at_scatter_v2(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+                       const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                       int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from) {
+    if (!at) return false;
+    return launch_v2_moe_grouped<true>(w, at, 0, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows, max_rows,
+                                       dst, ld_dst, stream, from, true);
+}
 
 bool mul_at_flat_v2(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
                     const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,

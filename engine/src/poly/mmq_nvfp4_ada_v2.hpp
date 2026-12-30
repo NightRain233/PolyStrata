@@ -1,5 +1,5 @@
 // src/poly/mmq_nvfp4_ada_v2.hpp - Dedicated Ada Lovelace (sm_89) V4_128x64_16B_W1 (2-CTA/SM)
-// native open-source block_nvfp4 (type 40) flattened-tile MoE prefill kernels.
+// native open-source block_nvfp4 (type 40) grouped & flattened-tile MoE prefill kernels.
 //
 // Architecture (tuned for Ada Lovelace sm_89):
 //   - CTA_N = 128, CTA_M = 64, WARPS_N = 4, WARPS_M = 2 (256 threads, __launch_bounds__(256, 2)).
@@ -8,16 +8,38 @@
 //     (+ 256 B s_xr[64] = 37,120 B <= 48 KiB -> guaranteed 2 CTAs/SM without opt-in).
 //   - K_flush = 256: flush FP16 mma accumulators to FP32 once per 4-block group:
 //     worst-case 256 * (448 * 6 / 16) * 1.0 = 43,008 < 65,504 (FP16 max) -> mathematically zero overflow.
-//   - Requires K >= 256, K % 256 == 0, 16-byte aligned w, xq, and every at[e] offset (nvfp4_ada_v2_eligible()).
+//   - Requires K >= 256, K % 256 == 0, 16-byte aligned w, xq, and stride/at[e] offsets (nvfp4_ada_v2_eligible()).
 //   - Compiles to zero-overhead inline stubs on Metal, HIP, SYCL, and non-CUDA builds.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::poly::nvfp4_ada_v2 {
 
 #if !defined(STRATA_POLY_NVFP4_ADA) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || \
     defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+
+inline bool mul_v2(const void*, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*, int64_t,
+                   int64_t, float*, int64_t, void*, const int32_t* = nullptr) {
+    return false;
+}
+
+inline bool mul_at_v2(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*,
+                      int64_t, int64_t, float*, int64_t, void*, const int32_t* = nullptr) {
+    return false;
+}
+
+inline bool mul_scatter_v2(const void*, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*,
+                           const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t* = nullptr) {
+    return false;
+}
+
+inline bool mul_at_scatter_v2(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*,
+                              const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
+                              const int32_t* = nullptr) {
+    return false;
+}
 
 inline bool mul_at_flat_v2(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
                            const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
@@ -38,6 +60,26 @@ inline bool mul_at_scatter_flat_v2(const void*, const int64_t*, int64_t, int64_t
 }
 
 #else
+
+/// Grouped strided NVFP4 GEMM (2-CTA/SM, 16B cp.async.cg, K_flush=256).
+bool mul_v2(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq, const int32_t* bounds,
+            const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+            const int32_t* from = nullptr);
+
+/// Grouped offset-table NVFP4 GEMM (2-CTA/SM, 16B cp.async.cg, K_flush=256; requires 16B-aligned at[e]).
+bool mul_at_v2(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
+               int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+
+/// Grouped strided NVFP4 GEMM + fused weighted FP32 atomic scatter-add (2-CTA/SM, 16B cp.async.cg, K_flush=256).
+bool mul_scatter_v2(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                    const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                    int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+
+/// Grouped offset-table NVFP4 GEMM + fused weighted FP32 atomic scatter-add (2-CTA/SM, 16B cp.async.cg, K_flush=256).
+bool mul_at_scatter_v2(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+                       const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                       int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr);
 
 /// Single-launch flattened-tile non-scatter NVFP4 GEMM (2-CTA/SM, 16B cp.async.cg, K_flush=256).
 bool mul_at_flat_v2(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
