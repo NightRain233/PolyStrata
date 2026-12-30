@@ -2125,4 +2125,102 @@ void Engine::carry_give() {
     }
 }
 
+int Engine::slab_grow_to(size_t target_bytes) {
+    if (freeze_experts_) return 0;
+    const bool was_all_cached = all_cached();
+    settle_swaps();
+    sync_st("slab grow");
+    if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "slab grow");
+
+    struct Cand {
+        int il, e;
+        size_t bytes;
+        double value;
+    };
+    std::vector<Cand> cands;
+    size_t missing_bytes = 0;
+    for (int il = 0; il < (int) layers_.size(); ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.trade < 0) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) il * n_expert_ + (size_t) e;
+            if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
+            const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            cands.push_back({il, e, L.slot_bytes, used / (double) L.slot_bytes});
+            missing_bytes += L.slot_bytes;
+        }
+    }
+    if (cands.empty()) return 0;
+    const size_t cur_cap = slab_total_cap();
+    const size_t budget_add = target_bytes > cur_cap ? target_bytes - cur_cap : 0;
+    const size_t want_add = std::min(missing_bytes, budget_add);
+    if (want_add < slot_max_) return 0;
+
+    std::stable_sort(cands.begin(), cands.end(),
+                     [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+    std::vector<Cand> taken;
+    size_t room = want_add;
+    for (const Cand& c : cands) {
+        if (c.bytes > room) continue;
+        room -= c.bytes;
+        taken.push_back(c);
+    }
+    if (taken.empty()) return 0;
+    std::sort(taken.begin(), taken.end(),
+              [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+
+    // Partition `taken` into <=512 MiB slabs so every expert fits completely inside one slab
+    // while halving WDDM hipFree count on full shrink (~0.29s for 20.5 GiB).
+    constexpr size_t kSlabBytes = 512ULL << 20;
+    std::vector<ExpertUploadItem> uploads;
+    uploads.reserve(taken.size());
+    size_t i = 0;
+    while (i < taken.size()) {
+        size_t chunk_bytes = 0;
+        size_t j = i;
+        while (j < taken.size() && (chunk_bytes == 0 || chunk_bytes + taken[j].bytes <= kSlabBytes)) {
+            chunk_bytes += taken[j].bytes;
+            ++j;
+        }
+        const size_t alloc_bytes = chunk_bytes + 256;
+        uint8_t* ptr = nullptr;
+        if (cudaMalloc((void**) &ptr, alloc_bytes) != cudaSuccess || ptr == nullptr) {
+            (void) cudaGetLastError();
+            break;
+        }
+        zero_vram(ptr + chunk_bytes, 256);
+        ExpSlab slab{};
+        slab.ptr = ptr;
+        slab.cap = chunk_bytes;
+        slab.alloc = alloc_bytes;
+        slab.used = chunk_bytes;
+        size_t off = 0;
+        for (size_t k = i; k < j; ++k) {
+            const Cand& c = taken[k];
+            uint8_t* dst = ptr + off;
+            off += c.bytes;
+            uploads.push_back({c.il, c.e, dst, c.bytes});
+        }
+        exp_slabs_.push_back(slab);
+        i = j;
+    }
+    if (uploads.empty()) return 0;
+    upload_experts_batched(uploads, true);
+    for (const ExpertUploadItem& u : uploads) {
+        layers_[(size_t) u.il].slot[(size_t) u.e] = u.dst;
+        invalidate_trim_dropped(u.il, u.e);
+        ++cached_;
+    }
+    slots_table_dirty_ = true;
+    exp_ = exp_slabs_.empty() ? nullptr : exp_slabs_.front().ptr;
+    exp_at_ = slab_total_used() + shared_slab_total_used();
+    staged_il_ = -1;
+    ring_il_ = -1;
+    drop_ring_next();
+    recompute_outside_bytes();
+    refresh_stage_uncached();
+    if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
+    return (int) uploads.size();
+}
+
 }  // namespace strata::poly
