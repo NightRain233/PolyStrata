@@ -352,14 +352,14 @@ int test_default_off_contract(g::Stream s) {
                         int(p::muse_attn_batch_devq_pipelines_probed()));
             ++bad;
         }
-        // Non-Ultra tiers with Muse + autotune=1 -> OFF, 0 pipelines probed
+        // Unmeasured tiers with Muse + autotune=1 -> OFF, 0 pipelines probed
         md::set_metal_muse_glimmer_override_for_test(1);
-        for (const auto& t : {pro_64g, max_36c, m5_16g, m4_16g}) {
+        for (const auto& t : {max_36c, m5_16g, m4_16g}) {
             md::set_hw_topo_override_for_test(&t);
             if (p::metal_muse_attn_batch_devq_flag_on() ||
                 p::metal_muse_attn_batch_devq_enabled() ||
                 p::muse_attn_batch_devq_pipelines_probed()) {
-                std::printf("FAIL default_off(devq non-Ultra %dc/%lluG): flag=%d enabled=%d probed=%d\n",
+                std::printf("FAIL default_off(devq unmeasured %dc/%lluG): flag=%d enabled=%d probed=%d\n",
                             t.gpu_cores, (unsigned long long) (t.host_ram_bytes >> 30),
                             int(p::metal_muse_attn_batch_devq_flag_on()),
                             int(p::metal_muse_attn_batch_devq_enabled()),
@@ -367,22 +367,29 @@ int test_default_off_contract(g::Stream s) {
                 ++bad;
             }
         }
-        // Ultra + Muse + autotune=1 -> flag_on() == true (without probing pipelines yet), override=0 -> false
-        md::set_hw_topo_override_for_test(&ultra_256g);
-        if (!p::metal_muse_attn_batch_devq_flag_on() || p::muse_attn_batch_devq_pipelines_probed()) {
-            std::printf("FAIL tier_on(devq Ultra+Muse): flag=%d probed=%d\n",
-                        int(p::metal_muse_attn_batch_devq_flag_on()),
-                        int(p::muse_attn_batch_devq_pipelines_probed()));
-            ++bad;
+        // Verified Apple10 (Pro 64G & Ultra 256G) + Muse + autotune=1 -> flag_on() == true (without probing yet),
+        // override=0 -> false, autotune=0 -> false, non-Muse -> false
+        for (const auto& t_ver : {pro_64g, ultra_256g}) {
+            md::set_hw_topo_override_for_test(&t_ver);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_muse_glimmer_override_for_test(1);
+            if (!p::metal_muse_attn_batch_devq_flag_on() || p::muse_attn_batch_devq_pipelines_probed()) {
+                std::printf("FAIL tier_on(devq VerifiedA10+Muse %dc): flag=%d probed=%d\n",
+                            t_ver.gpu_cores,
+                            int(p::metal_muse_attn_batch_devq_flag_on()),
+                            int(p::muse_attn_batch_devq_pipelines_probed()));
+                ++bad;
+            }
+            p::metal_muse_attn_batch_devq_set_override(0);
+            if (p::metal_muse_attn_batch_devq_flag_on() || p::muse_attn_batch_devq_pipelines_probed()) {
+                std::printf("FAIL override_off(devq VerifiedA10+Muse %dc): flag=%d probed=%d\n",
+                            t_ver.gpu_cores,
+                            int(p::metal_muse_attn_batch_devq_flag_on()),
+                            int(p::muse_attn_batch_devq_pipelines_probed()));
+                ++bad;
+            }
+            p::metal_muse_attn_batch_devq_set_override(-1);
         }
-        p::metal_muse_attn_batch_devq_set_override(0);
-        if (p::metal_muse_attn_batch_devq_flag_on() || p::muse_attn_batch_devq_pipelines_probed()) {
-            std::printf("FAIL override_off(devq Ultra+Muse): flag=%d probed=%d\n",
-                        int(p::metal_muse_attn_batch_devq_flag_on()),
-                        int(p::muse_attn_batch_devq_pipelines_probed()));
-            ++bad;
-        }
-        p::metal_muse_attn_batch_devq_set_override(-1);
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);
         md::set_metal_muse_glimmer_override_for_test(-1);
@@ -1291,21 +1298,24 @@ int test_devq_attention_parity(g::Stream s, std::mt19937& rng) {
         ++bad;
     }
 
-    // Verify Ultra + Muse + autotune=1 auto-enables DEVQ on Apple10.
+    // Verify both Pro 64G and Ultra 256G + Muse + autotune=1 auto-enable DEVQ on Apple10.
     {
-        md::MetalHwTopo fake_ultra = md::hw_topo();
-        fake_ultra.is_apple10 = true;
-        fake_ultra.is_apple11 = false;
-        fake_ultra.gpu_gen = 17;
-        fake_ultra.gpu_cores = 64;
-        fake_ultra.host_ram_bytes = uint64_t(256) << 30;
-        md::set_hw_topo_override_for_test(&fake_ultra);
-        md::set_metal_autotune_override_for_test(1);
-        md::set_metal_muse_glimmer_override_for_test(1);
-        p::metal_muse_attn_batch_devq_set_override(-1);
-        if (!p::metal_muse_attn_batch_devq_enabled()) {
-            std::printf("FAIL devq_parity: expected Ultra+Muse+autotune=1 to auto-enable DEVQ\n");
-            ++bad;
+        for (int cores : {20, 64}) {
+            md::MetalHwTopo fake_ver = md::hw_topo();
+            fake_ver.is_apple10 = true;
+            fake_ver.is_apple11 = false;
+            fake_ver.gpu_gen = 17;
+            fake_ver.gpu_cores = cores;
+            fake_ver.host_ram_bytes = uint64_t(cores == 64 ? 256 : 64) << 30;
+            md::set_hw_topo_override_for_test(&fake_ver);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_muse_glimmer_override_for_test(1);
+            p::metal_muse_attn_batch_devq_set_override(-1);
+            if (!p::metal_muse_attn_batch_devq_enabled()) {
+                std::printf("FAIL devq_parity: expected VerifiedA10(%dc)+Muse+autotune=1 to auto-enable DEVQ\n",
+                            cores);
+                ++bad;
+            }
         }
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);

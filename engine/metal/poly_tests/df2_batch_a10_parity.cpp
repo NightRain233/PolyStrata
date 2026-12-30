@@ -249,7 +249,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);
     }
-    // Ultra-only MuseGlimmer Wave 3 DF2 tier-matrix & rollback checks
+    // Verified Apple10 (apple10-64g+ and apple10-ultra-96g+) MuseGlimmer Wave 3 DF2 tier-matrix & rollback checks
     {
         auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
             md::MetalHwTopo t{};
@@ -267,53 +267,55 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         const auto m3_36g       = make_topo(false, 15, 18,  36);
         const auto a11_256g     = make_topo(true,  18, 64, 256);
 
-        // Ultra + Muse + autotune=1 -> ON
-        md::set_hw_topo_override_for_test(&ultra_256g);
+        // Verified Apple10 (Pro 64G & Ultra 256G) + Muse + autotune=1 -> ON, with full rollback checks
+        for (const auto& t_ver : {pro_64g, ultra_256g}) {
+            md::set_hw_topo_override_for_test(&t_ver);
+            md::set_metal_muse_glimmer_override_for_test(1);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            expect(md::df2_b16_adapt_flag_on(), "VerifiedA10+Muse autotune=1 must enable df2_b16_adapt");
+            expect(md::df2_batch_b_eff_flag_on(), "VerifiedA10+Muse autotune=1 must enable df2_batch_b_eff");
+            expect(md::df2_q4_occ_route_mode() == 2, "VerifiedA10+Muse autotune=1 must set df2_q4_occ_route=2");
+
+            // Explicit overrides = 0 roll back even on VerifiedA10+Muse
+            p::metal_df2_b16_adapt_set_override(0);
+            p::metal_df2_batch_b_eff_set_override(0);
+            md::df2_q4_occ_route_set_override(0);
+            expect(!md::df2_b16_adapt_flag_on(), "VerifiedA10+Muse override=0 must disable df2_b16_adapt");
+            expect(!md::df2_batch_b_eff_flag_on(), "VerifiedA10+Muse override=0 must disable df2_batch_b_eff");
+            expect(md::df2_q4_occ_route_mode() == 0, "VerifiedA10+Muse override=0 must set df2_q4_occ_route=0");
+            p::metal_df2_b16_adapt_set_override(-1);
+            p::metal_df2_batch_b_eff_set_override(-1);
+            md::df2_q4_occ_route_set_override(-1);
+
+            // autotune=0 -> ALL OFF
+            md::set_metal_autotune_override_for_test(0);
+            expect(!md::df2_b16_adapt_flag_on(), "VerifiedA10+Muse autotune=0 must disable df2_b16_adapt");
+            expect(!md::df2_batch_b_eff_flag_on(), "VerifiedA10+Muse autotune=0 must disable df2_batch_b_eff");
+            expect(md::df2_q4_occ_route_mode() == 0, "VerifiedA10+Muse autotune=0 must disable df2_q4_occ_route");
+
+            // FORCE_M3=1 -> ALL OFF
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(1);
+            expect(!md::df2_b16_adapt_flag_on(), "VerifiedA10+Muse FORCE_M3=1 must disable df2_b16_adapt");
+            expect(!md::df2_batch_b_eff_flag_on(), "VerifiedA10+Muse FORCE_M3=1 must disable df2_batch_b_eff");
+            expect(md::df2_q4_occ_route_mode() == 0, "VerifiedA10+Muse FORCE_M3=1 must disable df2_q4_occ_route");
+            md::set_metal_force_m3_override_for_test(0);
+
+            // Non-Muse -> ALL OFF
+            md::set_metal_muse_glimmer_override_for_test(0);
+            expect(!md::df2_b16_adapt_flag_on(), "VerifiedA10 non-Muse must keep df2_b16_adapt OFF");
+            expect(!md::df2_batch_b_eff_flag_on(), "VerifiedA10 non-Muse must keep df2_batch_b_eff OFF");
+            expect(md::df2_q4_occ_route_mode() == 0, "VerifiedA10 non-Muse must keep df2_q4_occ_route=0");
+        }
+
+        // Unmeasured tiers + Muse -> ALL OFF
         md::set_metal_muse_glimmer_override_for_test(1);
-        md::set_metal_autotune_override_for_test(1);
-        md::set_metal_force_m3_override_for_test(0);
-        expect(md::df2_b16_adapt_flag_on(), "Ultra+Muse autotune=1 must enable df2_b16_adapt");
-        expect(md::df2_batch_b_eff_flag_on(), "Ultra+Muse autotune=1 must enable df2_batch_b_eff");
-        expect(md::df2_q4_occ_route_mode() == 2, "Ultra+Muse autotune=1 must set df2_q4_occ_route=2");
-
-        // Explicit overrides = 0 roll back even on Ultra+Muse
-        p::metal_df2_b16_adapt_set_override(0);
-        p::metal_df2_batch_b_eff_set_override(0);
-        md::df2_q4_occ_route_set_override(0);
-        expect(!md::df2_b16_adapt_flag_on(), "Ultra+Muse override=0 must disable df2_b16_adapt");
-        expect(!md::df2_batch_b_eff_flag_on(), "Ultra+Muse override=0 must disable df2_batch_b_eff");
-        expect(md::df2_q4_occ_route_mode() == 0, "Ultra+Muse override=0 must set df2_q4_occ_route=0");
-        p::metal_df2_b16_adapt_set_override(-1);
-        p::metal_df2_batch_b_eff_set_override(-1);
-        md::df2_q4_occ_route_set_override(-1);
-
-        // autotune=0 -> ALL OFF
-        md::set_metal_autotune_override_for_test(0);
-        expect(!md::df2_b16_adapt_flag_on(), "Ultra+Muse autotune=0 must disable df2_b16_adapt");
-        expect(!md::df2_batch_b_eff_flag_on(), "Ultra+Muse autotune=0 must disable df2_batch_b_eff");
-        expect(md::df2_q4_occ_route_mode() == 0, "Ultra+Muse autotune=0 must disable df2_q4_occ_route");
-
-        // FORCE_M3=1 -> ALL OFF
-        md::set_metal_autotune_override_for_test(1);
-        md::set_metal_force_m3_override_for_test(1);
-        expect(!md::df2_b16_adapt_flag_on(), "Ultra+Muse FORCE_M3=1 must disable df2_b16_adapt");
-        expect(!md::df2_batch_b_eff_flag_on(), "Ultra+Muse FORCE_M3=1 must disable df2_batch_b_eff");
-        expect(md::df2_q4_occ_route_mode() == 0, "Ultra+Muse FORCE_M3=1 must disable df2_q4_occ_route");
-        md::set_metal_force_m3_override_for_test(0);
-
-        // Ultra non-Muse -> ALL OFF
-        md::set_metal_muse_glimmer_override_for_test(0);
-        expect(!md::df2_b16_adapt_flag_on(), "Ultra non-Muse must keep df2_b16_adapt OFF");
-        expect(!md::df2_batch_b_eff_flag_on(), "Ultra non-Muse must keep df2_batch_b_eff OFF");
-        expect(md::df2_q4_occ_route_mode() == 0, "Ultra non-Muse must keep df2_q4_occ_route=0");
-
-        // Non-Ultra tiers + Muse -> ALL OFF
-        md::set_metal_muse_glimmer_override_for_test(1);
-        for (const auto& t : {pro_64g, max_36c_128g, m5_16g, m4_16g, m3_36g, a11_256g}) {
+        for (const auto& t : {max_36c_128g, m5_16g, m4_16g, m3_36g, a11_256g}) {
             md::set_hw_topo_override_for_test(&t);
-            expect(!md::df2_b16_adapt_flag_on(), "non-Ultra+Muse must keep df2_b16_adapt OFF");
-            expect(!md::df2_batch_b_eff_flag_on(), "non-Ultra+Muse must keep df2_batch_b_eff OFF");
-            expect(md::df2_q4_occ_route_mode() == 0, "non-Ultra+Muse must keep df2_q4_occ_route=0");
+            expect(!md::df2_b16_adapt_flag_on(), "unmeasured+Muse must keep df2_b16_adapt OFF");
+            expect(!md::df2_batch_b_eff_flag_on(), "unmeasured+Muse must keep df2_batch_b_eff OFF");
+            expect(md::df2_q4_occ_route_mode() == 0, "unmeasured+Muse must keep df2_q4_occ_route=0");
         }
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_muse_glimmer_override_for_test(-1);

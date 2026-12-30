@@ -160,7 +160,7 @@ int test_q4k_n16_cpu_repack() {
         expect(!p::metal_muse_planar_q4k_n16_enabled(),
                "metal_muse_planar_q4k_n16_enabled() must default OFF when non-Muse");
         // Strict two-layer hardware tier graduation matrix for muse_planar_q4k_n16 & muse_planar_q4k_n16_head:
-        // ON strictly on apple10-ultra-96g+ && is_muse_glimmer && autotune=1; OFF everywhere else.
+        // ON strictly on verified apple10-64g+ and apple10-ultra-96g+ && is_muse_glimmer && autotune=1; OFF elsewhere.
         {
             struct ScopedN16TierReset {
                 ~ScopedN16TierReset() {
@@ -188,36 +188,38 @@ int test_q4k_n16_cpu_repack() {
 
             p::set_muse_planar_q4k_n16_for_test(-1);
             p::set_muse_planar_q4k_n16_head_for_test(-1);
-            // Ultra + Muse + autotune=0 -> OFF
-            md::set_hw_topo_override_for_test(&ultra_256g);
-            md::set_metal_autotune_override_for_test(0);
-            md::set_metal_muse_glimmer_override_for_test(1);
-            expect(!p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_head_flag_on(),
-                   "Q4K_N16 + HEAD must be OFF under autotune=0");
-            // Ultra + non-Muse + autotune=1 -> OFF
+            // Verified Apple10 (Pro 64G & Ultra 256G): ON for Muse+autotune=1; OFF for autotune=0, non-Muse, override=0
+            for (const auto& t_ver : {pro_64g, ultra_256g}) {
+                md::set_hw_topo_override_for_test(&t_ver);
+                md::set_metal_autotune_override_for_test(0);
+                md::set_metal_muse_glimmer_override_for_test(1);
+                expect(!p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_head_flag_on(),
+                       "Q4K_N16 + HEAD must be OFF under autotune=0");
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_muse_glimmer_override_for_test(0);
+                expect(!p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_head_flag_on(),
+                       "Q4K_N16 + HEAD must be OFF for non-Muse on verified Apple10");
+                md::set_metal_muse_glimmer_override_for_test(1);
+                expect(p::metal_muse_planar_q4k_n16_flag_on() && p::metal_muse_planar_q4k_n16_head_flag_on(),
+                       "Q4K_N16 + HEAD must default ON on verified Apple10 + Muse + autotune=1");
+                p::set_muse_planar_q4k_n16_for_test(0);
+                expect(!p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_enabled() &&
+                       !p::metal_muse_planar_q4k_n16_head_enabled(),
+                       "Q4K_N16 override=0 must disable base and head on verified Apple10 + Muse");
+                p::set_muse_planar_q4k_n16_for_test(-1);
+                p::set_muse_planar_q4k_n16_head_for_test(0);
+                expect(p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_head_flag_on(),
+                       "Q4K_N16_HEAD override=0 must disable head independently on verified Apple10 + Muse");
+                p::set_muse_planar_q4k_n16_head_for_test(-1);
+            }
+            // Unmeasured tiers (Max 36c / M5 16G / M4 16G) + Muse + autotune=1 -> OFF
             md::set_metal_autotune_override_for_test(1);
-            md::set_metal_muse_glimmer_override_for_test(0);
-            expect(!p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_head_flag_on(),
-                   "Q4K_N16 + HEAD must be OFF for non-Muse on Ultra");
-            // Pro / Max / M5 16G / M4 16G + Muse + autotune=1 -> OFF
             md::set_metal_muse_glimmer_override_for_test(1);
-            for (const auto& t : {pro_64g, max_36c, m5_16g, m4_16g}) {
+            for (const auto& t : {max_36c, m5_16g, m4_16g}) {
                 md::set_hw_topo_override_for_test(&t);
                 expect(!p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_head_flag_on(),
-                       "Q4K_N16 + HEAD must stay OFF on non-Ultra tiers even for Muse");
+                       "Q4K_N16 + HEAD must stay OFF on unmeasured tiers even for Muse");
             }
-            // Ultra + Muse + autotune=1 -> ON; explicit override=0 rolls back to OFF
-            md::set_hw_topo_override_for_test(&ultra_256g);
-            expect(p::metal_muse_planar_q4k_n16_flag_on() && p::metal_muse_planar_q4k_n16_head_flag_on(),
-                   "Q4K_N16 + HEAD must default ON on Ultra + Muse + autotune=1");
-            p::set_muse_planar_q4k_n16_for_test(0);
-            expect(!p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_enabled() &&
-                   !p::metal_muse_planar_q4k_n16_head_enabled(),
-                   "Q4K_N16 override=0 must disable base and head on Ultra + Muse");
-            p::set_muse_planar_q4k_n16_for_test(-1);
-            p::set_muse_planar_q4k_n16_head_for_test(0);
-            expect(p::metal_muse_planar_q4k_n16_flag_on() && !p::metal_muse_planar_q4k_n16_head_flag_on(),
-                   "Q4K_N16_HEAD override=0 must disable head independently on Ultra + Muse");
         }
         p::set_muse_planar_q4k_n16_for_test(0);
         expect(!p::metal_muse_planar_q4k_n16_enabled(),
@@ -1198,11 +1200,28 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
     }
 
     // 7C-4. Production auto-router coverage with STRATA_METAL_MUSE_Q4K_W4=1 across all routing branches
+    //       (both Pro 20c !is_ultra up to R=64 and Ultra 64c is_ultra unchanged), plus multi-m_tile (tg.z > 0)
+    //       OOB canary checks for kid=12 (rw_32x16_k64_k2) and gu kid=5 (gu_32x16_k64_kh3) at R={48, 49, 64}.
     {
-        const int route_r[] = {1, 8, 12, 13, 16, 17, 24, 32, 48};
+        struct ScopedAutoTopoReset {
+            ~ScopedAutoTopoReset() { md::set_hw_topo_override_for_test(nullptr); }
+        } auto_topo_guard;
+
+        md::MetalHwTopo pro_64g = md::hw_topo();
+        pro_64g.is_apple10 = true;
+        pro_64g.is_apple11 = false;
+        pro_64g.gpu_gen = 17;
+        pro_64g.gpu_cores = 20;
+        pro_64g.host_ram_bytes = uint64_t(64) << 30;
+        md::MetalHwTopo ultra_256g = pro_64g;
+        ultra_256g.gpu_cores = 64;
+        ultra_256g.host_ram_bytes = uint64_t(256) << 30;
+
+        const int route_r[] = {1, 8, 12, 13, 16, 17, 24, 32, 48, 64};
         struct AutoShape { const char* name; int ni; int no; int max_u; };
         const AutoShape shapes[] = {
             {"auto_wo_4096x6656",    4096,  6656, 512},
+            {"auto_qkv_6656x4096",   6656,  4096, 512},
             {"auto_down_19968x6656",19968,  6656, 512},
             {"auto_head_256x65536",   256, 65536, 512},
         };
@@ -1210,60 +1229,140 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
             QuantMatrixQ4kN16 w;
             w.init(sh.ni, sh.no, sh.max_u, rng);
             const float xlim = (sh.ni >= 16384) ? 0.15f : 0.25f;
-            auto h_x_f16 = f32_to_f16_vec(rand_f32(48u * size_t(sh.ni), rng, -xlim, xlim));
+            auto h_x_f16 = f32_to_f16_vec(rand_f32(64u * size_t(sh.ni), rng, -xlim, xlim));
             auto h_x_ref = f16_to_f32_vec(h_x_f16);
             Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
             d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
-            Buffer d_y(48u * size_t(sh.no) * sizeof(float));
-            for (int R : route_r) {
-                ck(g::memset_async(d_y.ptr, 0xFF, size_t(R) * size_t(sh.no) * sizeof(float), s));
-                if (!p::metal_dense_a10_q4k_n16_mul_f16(
-                        w.d_n16->ptr, d_xh.ptr, d_y.as<float>(), sh.ni, sh.no, R, 1.0f, s)) {
-                    std::printf("FAIL 7C-4 auto launch %s R=%d\n", sh.name, R);
+            Buffer d_y(64u * size_t(sh.no) * sizeof(float));
+            for (const md::MetalHwTopo* tp : {&pro_64g, &ultra_256g}) {
+                md::set_hw_topo_override_for_test(tp);
+                for (int R : route_r) {
+                    ck(g::memset_async(d_y.ptr, 0xFF, size_t(R) * size_t(sh.no) * sizeof(float), s));
+                    if (!p::metal_dense_a10_q4k_n16_mul_f16(
+                            w.d_n16->ptr, d_xh.ptr, d_y.as<float>(), sh.ni, sh.no, R, 1.0f, s)) {
+                        std::printf("FAIL 7C-4 auto launch %s (%dc) R=%d\n", sh.name, tp->gpu_cores, R);
+                        ++bad;
+                        continue;
+                    }
+                    ck(g::stream_synchronize(s));
+                    auto ref = w.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                    auto got = d_y.read<float>(ref.size());
+                    auto st = compute_stats(got.data(), ref.data(), ref.size());
+                    if (st.nonfin != 0 || st.rel_l2 > 1e-3 || st.cos_sim < 0.99999) {
+                        std::printf("FAIL 7C-4 %s (%dc) R=%d: rel=%.4g cos=%.7f\n",
+                                    sh.name, tp->gpu_cores, R, st.rel_l2, st.cos_sim);
+                        ++bad;
+                    }
+                }
+            }
+        }
+        // Auto-router fused GU SwiGLU across R={1, 8, 13, 16, 17, 24, 32, 48, 64} on both Pro & Ultra
+        QuantMatrixQ4kN16 wg, wu;
+        wg.init(6656, 1024, 512, rng);
+        wu.init(6656, 1024, 512, rng);
+        auto h_x_f16 = f32_to_f16_vec(rand_f32(64u * 6656u, rng, -0.15f, 0.15f));
+        auto h_x_ref = f16_to_f32_vec(h_x_f16);
+        Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
+        d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
+        Buffer d_out(64u * 1024u * sizeof(uint16_t));
+        for (const md::MetalHwTopo* tp : {&pro_64g, &ultra_256g}) {
+            md::set_hw_topo_override_for_test(tp);
+            for (int R : {1, 8, 13, 16, 17, 24, 32, 48, 64}) {
+                ck(g::memset_async(d_out.ptr, 0xFF, size_t(R) * 1024u * sizeof(uint16_t), s));
+                if (!p::metal_dense_a10_q4k_n16_gu_swiglu_f16(
+                        wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, 6656, 1024, R, s)) {
+                    std::printf("FAIL 7C-4 auto gu launch (%dc) R=%d\n", tp->gpu_cores, R);
                     ++bad;
                     continue;
                 }
                 ck(g::stream_synchronize(s));
-                auto ref = w.base.ref_gemm_f64(h_x_ref, R, 1.0f);
-                auto got = d_y.read<float>(ref.size());
-                auto st = compute_stats(got.data(), ref.data(), ref.size());
-                if (st.nonfin != 0 || st.rel_l2 > 1e-3 || st.cos_sim < 0.99999) {
-                    std::printf("FAIL 7C-4 %s R=%d: rel=%.4g cos=%.7f\n", sh.name, R, st.rel_l2, st.cos_sim);
+                auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                std::vector<double> ref_swi(size_t(R) * 1024u);
+                for (size_t i = 0; i < ref_swi.size(); ++i) {
+                    const double gv = rg[i];
+                    const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
+                    ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+                }
+                auto got = f16_to_f32_vec(d_out.read<uint16_t>(ref_swi.size()));
+                auto st = compute_stats(got.data(), ref_swi.data(), ref_swi.size());
+                if (st.nonfin != 0 || st.rel_l2 > 2e-3 || st.cos_sim < 0.99999) {
+                    std::printf("FAIL 7C-4 auto gu (%dc) R=%d: rel=%.4g cos=%.7f\n",
+                                tp->gpu_cores, R, st.rel_l2, st.cos_sim);
                     ++bad;
                 }
             }
         }
-        // Auto-router fused GU SwiGLU across R={1, 8, 13, 16, 17, 24, 32, 48}
-        QuantMatrixQ4kN16 wg, wu;
-        wg.init(6656, 1024, 512, rng);
-        wu.init(6656, 1024, 512, rng);
-        auto h_x_f16 = f32_to_f16_vec(rand_f32(48u * 6656u, rng, -0.15f, 0.15f));
-        auto h_x_ref = f16_to_f32_vec(h_x_f16);
-        Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
-        d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
-        Buffer d_out(48u * 1024u * sizeof(uint16_t));
-        for (int R : {1, 8, 13, 16, 17, 24, 32, 48}) {
-            ck(g::memset_async(d_out.ptr, 0xFF, size_t(R) * 1024u * sizeof(uint16_t), s));
-            if (!p::metal_dense_a10_q4k_n16_gu_swiglu_f16(
-                    wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, 6656, 1024, R, s)) {
-                std::printf("FAIL 7C-4 auto gu launch R=%d\n", R);
-                ++bad;
-                continue;
-            }
-            ck(g::stream_synchronize(s));
-            auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
-            auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
-            std::vector<double> ref_swi(size_t(R) * 1024u);
-            for (size_t i = 0; i < ref_swi.size(); ++i) {
-                const double gv = rg[i];
-                const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
-                ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
-            }
-            auto got = f16_to_f32_vec(d_out.read<uint16_t>(ref_swi.size()));
-            auto st = compute_stats(got.data(), ref_swi.data(), ref_swi.size());
-            if (st.nonfin != 0 || st.rel_l2 > 2e-3 || st.cos_sim < 0.99999) {
-                std::printf("FAIL 7C-4 auto gu R=%d: rel=%.4g cos=%.7f\n", R, st.rel_l2, st.cos_sim);
-                ++bad;
+        md::set_hw_topo_override_for_test(nullptr);
+
+        // Multi-m_tile (tg.z > 0) OOB canary checks for kid=12 (rw_32x16_k64_k2) and gu kid=5 (gu_32x16_k64_kh3)
+        // at R={48, 49, 64} with 4 guard rows past R.
+        constexpr int kGuardRows = 4;
+        constexpr float kF32Canary = -12345.25f;
+        constexpr uint16_t kF16Canary = 0x5A5Au;
+        {
+            const int ni = 6656, no = 1024;
+            Buffer d_y_can(size_t(64 + kGuardRows) * size_t(no) * sizeof(float));
+            Buffer d_gu_can(size_t(64 + kGuardRows) * size_t(no) * sizeof(uint16_t));
+            std::vector<float> f32_fill(size_t(64 + kGuardRows) * size_t(no), kF32Canary);
+            std::vector<uint16_t> f16_fill(size_t(64 + kGuardRows) * size_t(no), kF16Canary);
+            for (int R : {48, 49, 64}) {
+                const size_t active_el = size_t(R) * size_t(no);
+                const size_t total_el = size_t(R + kGuardRows) * size_t(no);
+
+                d_y_can.put(f32_fill.data(), total_el * sizeof(float));
+                const void* ws[1] = {wg.d_n16->ptr};
+                float* ys[1] = {d_y_can.as<float>()};
+                const int nos[1] = {no};
+                if (!md::dense_a10_q4k_n16_mul_many_f16_explicit(
+                        ws, d_xh.ptr, ys, nos, 1, ni, R, 1.0f, /*kernel_id=*/12, s)) {
+                    std::printf("FAIL 7C-4 canary launch kid=12 R=%d\n", R);
+                    ++bad;
+                } else {
+                    ck(g::stream_synchronize(s));
+                    auto got_all = d_y_can.read<float>(total_el);
+                    auto ref = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                    auto st = compute_stats(got_all.data(), ref.data(), active_el);
+                    int oob = 0;
+                    for (size_t i = active_el; i < total_el; ++i) {
+                        if (got_all[i] != kF32Canary) ++oob;
+                    }
+                    if (st.nonfin != 0 || st.rel_l2 > 1e-3 || st.cos_sim < 0.99999 || oob != 0) {
+                        std::printf("FAIL 7C-4 canary kid=12 R=%d: rel=%.4g cos=%.7f oob=%d\n",
+                                    R, st.rel_l2, st.cos_sim, oob);
+                        ++bad;
+                    }
+                }
+
+                d_gu_can.put(f16_fill.data(), total_el * sizeof(uint16_t));
+                if (!md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                        wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_gu_can.ptr, ni, no, R, /*kernel_id=*/5, s)) {
+                    std::printf("FAIL 7C-4 canary launch gu kid=5 R=%d\n", R);
+                    ++bad;
+                } else {
+                    ck(g::stream_synchronize(s));
+                    auto raw_all = d_gu_can.read<uint16_t>(total_el);
+                    int oob = 0;
+                    for (size_t i = active_el; i < total_el; ++i) {
+                        if (raw_all[i] != kF16Canary) ++oob;
+                    }
+                    std::vector<uint16_t> raw_act(raw_all.begin(), raw_all.begin() + ptrdiff_t(active_el));
+                    auto got = f16_to_f32_vec(raw_act);
+                    auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                    auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                    std::vector<double> ref_swi(active_el);
+                    for (size_t i = 0; i < active_el; ++i) {
+                        const double gv = rg[i];
+                        const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
+                        ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+                    }
+                    auto st = compute_stats(got.data(), ref_swi.data(), active_el);
+                    if (st.nonfin != 0 || st.rel_l2 > 2e-3 || st.cos_sim < 0.99999 || oob != 0) {
+                        std::printf("FAIL 7C-4 canary gu kid=5 R=%d: rel=%.4g cos=%.7f oob=%d\n",
+                                    R, st.rel_l2, st.cos_sim, oob);
+                        ++bad;
+                    }
+                }
             }
         }
     }

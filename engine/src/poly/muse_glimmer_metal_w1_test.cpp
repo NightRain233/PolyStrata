@@ -7,8 +7,10 @@
 //
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "muse_glimmer_test_common.hpp"
+#include "solo_df2_leviathan.hpp"
 #include "strata/quant/fp16.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/attn_q8_mpp.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dflash2_a10_test.hpp"
@@ -881,6 +883,155 @@ void test_metal_w1_w2_w3([[maybe_unused]] const std::string& tmp) {
                             "r_max=%.2e xn_max=%.2e xh_max=%.2e PASS\n",
                             worst_r, worst_xn, worst_xh);
             }
+        }
+
+        // 7H. Track 1 topology-pinned default_dcut_min_slope() & default_solo_leviathan_dcut() matrix
+        //     + Track 2a Q4_K_N16 prefill (n > 64) swiglu_clamp_half parity.
+        {
+            struct Track12Guard {
+                ~Track12Guard() {
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                    md::set_metal_force_m3_override_for_test(-1);
+                    set_muse_planar_q4k_n16_for_test(-1);
+                }
+            } t12_guard;
+
+            auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+                md::MetalHwTopo t{};
+                t.is_apple10 = a10;
+                t.is_apple11 = (gen >= 18);
+                t.gpu_gen = gen;
+                t.gpu_cores = cores;
+                t.host_ram_bytes = ram_gib << 30;
+                return t;
+            };
+            const auto pro_64g    = make_topo(true,  17, 20,  64);
+            const auto ultra_256g = make_topo(true,  17, 64, 256);
+            const auto max_36c    = make_topo(true,  17, 36, 128);
+            const auto m5_16g     = make_topo(true,  17,  8,  16);
+            const auto m4_16g     = make_topo(false, 16, 10,  16);
+
+            Options o_opt;
+            o_opt.model = gguf;
+            o_opt.max_context = 96;
+            o_opt.prompt_batch = 32;
+            o_opt.kv_format = KvFmt::kFp16;
+            o_opt.draft = false;
+            o_opt.window = 1;
+            o_opt.metal_optimize = true;
+            auto eng_opt = Engine::open(o_opt);
+
+            Options o_noopt = o_opt;
+            o_noopt.metal_optimize = false;
+            auto eng_noopt = Engine::open(o_noopt);
+
+            // Verified Apple10 tiers (apple10-64g+ and apple10-ultra-96g+) with autotune=1 && !force_m3:
+            for (const auto& t_ver : {pro_64g, ultra_256g}) {
+                md::set_hw_topo_override_for_test(&t_ver);
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_force_m3_override_for_test(0);
+                CHECK(std::fabs(eng_opt->default_dcut_min_slope() - 0.002) < 1e-9,
+                      "Track1 verified Apple10 Muse must return default_dcut_min_slope() == 0.002");
+                CHECK(eng_opt->default_solo_leviathan_dcut(),
+                      "Track1 verified Apple10 Muse must return default_solo_leviathan_dcut() == true");
+                // Non-Muse base Engine virtual defaults stay untouched (0.16 / false).
+                CHECK(std::fabs(eng_opt->Engine::default_dcut_min_slope() - 0.16) < 1e-9,
+                      "Track1 base Engine::default_dcut_min_slope() must remain 0.16");
+                CHECK(!eng_opt->Engine::default_solo_leviathan_dcut(),
+                      "Track1 base Engine::default_solo_leviathan_dcut() must remain false");
+                // metal_optimize=false rolls back to 0.16 / false.
+                CHECK(std::fabs(eng_noopt->default_dcut_min_slope() - 0.16) < 1e-9,
+                      "Track1 metal_optimize=false must fall back to 0.16");
+                CHECK(!eng_noopt->default_solo_leviathan_dcut(),
+                      "Track1 metal_optimize=false must fall back to false");
+                // Explicit STRATA_POLY_LEVIATHAN_DCUT=0 overrides model_default; unset follows true.
+                {
+                    ScopedEnvVar env_unset("STRATA_POLY_LEVIATHAN_DCUT", nullptr);
+                    CHECK(leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
+                          "Track1 unset STRATA_POLY_LEVIATHAN_DCUT must follow model_default=true");
+                }
+                {
+                    ScopedEnvVar env_off("STRATA_POLY_LEVIATHAN_DCUT", "0");
+                    CHECK(!leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
+                          "Track1 explicit STRATA_POLY_LEVIATHAN_DCUT=0 must override model_default=true");
+                }
+                // STRATA_METAL_AUTOTUNE=0 rollback -> 0.16 / false.
+                md::set_metal_autotune_override_for_test(0);
+                CHECK(std::fabs(eng_opt->default_dcut_min_slope() - 0.16) < 1e-9,
+                      "Track1 autotune=0 must roll back default_dcut_min_slope() to 0.16");
+                CHECK(!eng_opt->default_solo_leviathan_dcut(),
+                      "Track1 autotune=0 must roll back default_solo_leviathan_dcut() to false");
+                {
+                    ScopedEnvVar env_unset("STRATA_POLY_LEVIATHAN_DCUT", nullptr);
+                    CHECK(!leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
+                          "Track1 autotune=0 must roll back leviathan_dcut_enabled to false");
+                }
+                // FORCE_M3=1 rollback -> 0.16 / false.
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_force_m3_override_for_test(1);
+                CHECK(std::fabs(eng_opt->default_dcut_min_slope() - 0.16) < 1e-9,
+                      "Track1 FORCE_M3=1 must roll back default_dcut_min_slope() to 0.16");
+                CHECK(!eng_opt->default_solo_leviathan_dcut(),
+                      "Track1 FORCE_M3=1 must roll back default_solo_leviathan_dcut() to false");
+            }
+            // Non-verified / unmeasured tiers -> 0.16 / false even with autotune=1.
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            for (const auto& t_other : {max_36c, m5_16g, m4_16g}) {
+                md::set_hw_topo_override_for_test(&t_other);
+                CHECK(std::fabs(eng_opt->default_dcut_min_slope() - 0.16) < 1e-9,
+                      "Track1 non-verified tier must stay at default_dcut_min_slope() == 0.16");
+                CHECK(!eng_opt->default_solo_leviathan_dcut(),
+                      "Track1 non-verified tier must stay at default_solo_leviathan_dcut() == false");
+            }
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+
+            // Track 2a: Q4_K_N16 prefill (n > 64 -> n=80) exercises down_n16 -> down_takes_half ->
+            // swiglu_clamp_half(..., mqx_, ...) -> lin_half(down, h_, y, n, mqx_) vs baseline non-N16 Q4_K.
+            MuseSpec sp2a;
+            sp2a.n_layer = 2;
+            sp2a.n_embd = 256;
+            sp2a.n_ff = 512;
+            sp2a.n_head = 32;
+            sp2a.n_kv = 2;
+            sp2a.head_dim = 128;
+            sp2a.n_rot = 128;
+            sp2a.n_vocab = 64;
+            sp2a.window = 32;
+            sp2a.swa_pattern = {1, 0};
+            sp2a.q4_k_weights = true;
+            const auto w2a = generate_muse_weights(sp2a, 2468u);
+            const std::string gguf_2a = join_path(tmp, "muse_track2a_n16_prefill.gguf");
+            write_muse_gguf(gguf_2a, w2a);
+
+            std::vector<int32_t> p80(80);
+            for (int i = 0; i < 80; ++i) p80[(size_t) i] = (i * 7 + 3) % sp2a.n_vocab;
+            auto run_prefill80 = [&](int n16_ov) -> std::vector<float> {
+                set_muse_planar_q4k_n16_for_test(n16_ov);
+                Options o;
+                o.model = gguf_2a;
+                o.max_context = 128;
+                o.prompt_batch = 96;
+                o.window = 16;
+                o.kv_format = KvFmt::kFp16;
+                o.draft = false;
+                auto e = Engine::open(o);
+                e->read(p80.data(), 79);
+                e->end_read();
+                e->eval(&p80.back(), 1, true);
+                return read_logits(*e);
+            };
+            const auto ref_p80 = run_prefill80(0);
+            const auto got_p80 = run_prefill80(1);
+            CHECK(ref_p80.size() == got_p80.size() && !ref_p80.empty(), "Track2a logit count mismatch");
+            for (float v : got_p80) CHECK(std::isfinite(v), "Track2a produced non-finite logit");
+            const float diff_2a = max_abs_diff_f32(got_p80, ref_p80);
+            CHECK(diff_2a < 0.05f, "Track2a Q4_K_N16 prefill(n=80) swiglu_clamp_half logits diverged > 0.05");
+            std::printf("  [Metal 7H Track1 dcut/leviathan tier matrix + Track2a Q4K_N16 prefill(80)] max_abs=%.5f PASS\n",
+                        diff_2a);
         }
     }
 #else

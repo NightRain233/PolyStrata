@@ -1100,8 +1100,8 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.gdn_wy_m3 == pro_64g);
     CHECK(!d.qsa_score_m3_u16);
     // Muse-Glimmer-1.5-30B verified Metal defaults: strictly scoped to is_muse_glimmer
-    // (all 15 Muse defaults ON on verified apple10-64g+ and apple10-ultra-96g+;
-    // all 15 OFF when !is_muse_glimmer or !verified_l2).
+    // (all 23 Muse defaults ON on verified apple10-64g+ and apple10-ultra-96g+;
+    // all 23 OFF when !is_muse_glimmer or !verified_l2).
     const bool muse_l2 = is_muse_glimmer && verified_l2;
     CHECK(d.muse_q4k_mpp == muse_l2);
     CHECK(d.df2_a10_q4 == muse_l2);
@@ -1118,16 +1118,14 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.coalesce_warm_unread == muse_l2);
     CHECK(d.coalesce_shared_prefix == muse_l2);
     CHECK(d.muse_pack_prefill == muse_l2);
-    // Muse-Glimmer-1.5-30B Ultra-only defaults (8 switches): ON iff is_muse_glimmer && ultra_96g
-    const bool muse_ultra = is_muse_glimmer && ultra_96g;
-    CHECK(d.muse_planar_q4k_n16 == muse_ultra);
-    CHECK(d.muse_planar_q4k_n16_head == muse_ultra);
-    CHECK(d.muse_attn_batch_devq == muse_ultra);
-    CHECK(d.muse_q4k_w4 == muse_ultra);
-    CHECK(d.df2_b16_adapt == muse_ultra);
-    CHECK(d.df2_q4_occ_route == (muse_ultra ? 2 : 0));
-    CHECK(d.df2_batch_b_eff == muse_ultra);
-    CHECK(d.muse_co_df2 == muse_ultra);
+    CHECK(d.muse_planar_q4k_n16 == muse_l2);
+    CHECK(d.muse_planar_q4k_n16_head == muse_l2);
+    CHECK(d.muse_attn_batch_devq == muse_l2);
+    CHECK(d.muse_q4k_w4 == muse_l2);
+    CHECK(d.df2_b16_adapt == muse_l2);
+    CHECK(d.df2_q4_occ_route == (muse_l2 ? 2 : 0));
+    CHECK(d.df2_batch_b_eff == muse_l2);
+    CHECK(d.muse_co_df2 == muse_l2);
 }
 
 void test_gate1_tier_defaults_matrix() {

@@ -434,8 +434,34 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
         }
     }
     if (down_n16) {
-        // Planar Q4_K_N16 down weights cannot use native Q8_1 MMVQ; run generic path via lin_raw(Q4_K_N16).
+        // Planar Q4_K_N16 down weights cannot use native Q8_1 MMVQ; run generic path via lin_raw(Q4_K_N16),
+        // fusing SwiGLU/GeGLU directly to FP16 mqx_ for prefill (n >= kStageRows) to avoid FP32 h_ round-trip.
         lin_pair(gate, up, x, g_, u_, n, xq, xq_is_half);
+        if (!opt_.dump && !in_step_ && !recording_ && n >= kStageRows && mmq_ != nullptr &&
+            !prompt_lent_ && !work_lent_ && mm_rows_active(n_ff)) {
+            ensure_metal_mqx_buffer(n);
+        }
+        const bool down_takes_half =
+            !opt_.dump && !in_step_ && !recording_ && n >= kStageRows &&
+            mmq_ != nullptr && mqx_ != nullptr && !prompt_lent_ && !work_lent_ &&
+            mm_rows_active(n_ff) &&
+            (size_t) n * (size_t) n_ff * sizeof(uint16_t) <= mqx_bytes_ &&
+            (int64_t) n * (int64_t) n_ff <= (int64_t) INT32_MAX &&
+            down.p != nullptr && down.type != kTypeF32 && down.type != kTypeBF16 &&
+            Mmq::fits((int) down.type, down.n_out, down.n_in) &&
+            !(half_sum_guard_ && Mmq::half_sums((int) down.type));
+        if (down_takes_half) {
+            drop_held_x();
+            if (gelu) {
+                metal_detail::geglu_half(g_, u_, static_cast<uint16_t*>(mqx_), (int64_t) n * (int64_t) n_ff, st_);
+                lin_half(down, h_, y, n, mqx_);
+                return true;
+            }
+            if (swiglu_clamp_half(g_, u_, mqx_, n * n_ff, eff_clamp, st_)) {
+                lin_half(down, h_, y, n, mqx_);
+                return true;
+            }
+        }
         if (gelu) geglu(g_, u_, h_, n * n_ff, st_);
         else swiglu_clamp(g_, u_, h_, n * n_ff, eff_clamp, st_);
         lin(down, h_, y, n);

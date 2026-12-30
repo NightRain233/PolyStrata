@@ -669,7 +669,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         if (is_apple10_verified_tier(topo)) {
             apply_exact_apple10_verified_64g(d);
             // Muse-Glimmer-1.5-30B verified defaults on apple10-64g+ (20c 64 GiB) and apple10-ultra-96g+ (64c 256 GiB),
-            // strictly scoped to is_muse_glimmer (all 15 Muse defaults ON + prefill_a10=false for lossless FP16 prefill;
+            // strictly scoped to is_muse_glimmer (all 23 Muse defaults ON + prefill_a10=false for lossless FP16 prefill;
             // non-Muse models and unmeasured tiers remain untouched).
             if (is_muse_glimmer) {
                 d.muse_q4k_mpp = true;
@@ -688,16 +688,14 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
                 d.coalesce_warm_unread = true;
                 d.coalesce_shared_prefix = true;
                 d.muse_pack_prefill = true;
-                if (is_apple10_ultra_96g_tier(topo)) {
-                    d.muse_planar_q4k_n16 = true;
-                    d.muse_planar_q4k_n16_head = true;
-                    d.muse_attn_batch_devq = true;
-                    d.muse_q4k_w4 = true;
-                    d.df2_b16_adapt = true;
-                    d.df2_q4_occ_route = 2;
-                    d.df2_batch_b_eff = true;
-                    d.muse_co_df2 = true;
-                }
+                d.muse_planar_q4k_n16 = true;
+                d.muse_planar_q4k_n16_head = true;
+                d.muse_attn_batch_devq = true;
+                d.muse_q4k_w4 = true;
+                d.df2_b16_adapt = true;
+                d.df2_q4_occ_route = 2;
+                d.df2_batch_b_eff = true;
+                d.muse_co_df2 = true;
             }
         }
         if (is_apple10_pro_64g_tier(topo)) apply_exact_apple10_pro_64g(d, topo.host_ram_bytes);

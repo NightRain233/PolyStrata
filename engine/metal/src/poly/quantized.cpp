@@ -4874,21 +4874,26 @@ bool try_fp16_slice_mul(const void* w, int type, int64_t nr, int64_t nc,
 
     int64_t nr_slice = 0;
     const bool is_ultra = is_apple10_ultra_96g_tier(hw_topo());
+    const bool is_pro_muse = !is_ultra && metal_autotune_enabled() && !metal_force_m3_enabled() &&
+                             metal_muse_glimmer_active() && is_apple10_pro_64g_tier(hw_topo());
     if (nr_slice_override > 0) {
         nr_slice = std::clamp<int64_t>((nr_slice_override / 128) * 128, 128, max_slice);
     } else if (nc <= 8192) {
         // SLC-sized N-slice for K <= 8192 paired with M-chunk = 2048:
-        //   - Apple10 Ultra (>= 48c, >= 96 GiB): ~52 MiB slice (<= kDqMax).
+        //   - Apple10 Ultra (>= 48c, >= 96 GiB) & Apple10 Pro Muse: ~52 MiB slice (<= kDqMax).
         //   - Other Apple10 tiers: ~16 MiB slice (e.g. K=6656 -> 1280 rows = 16.25 MiB, K=4096 -> 2048 rows).
-        const size_t target_mib = is_ultra ? size_t(52) : size_t(16);
+        const size_t target_mib = (is_ultra || is_pro_muse) ? size_t(52) : size_t(16);
         const int64_t target_rows = int64_t((target_mib << 20) / (2ULL * uint64_t(nc)));
         const int64_t rounded = ((target_rows + 64) / 128) * 128;
         nr_slice = std::clamp<int64_t>(rounded, 128, max_slice);
     } else if (is_ultra && total >= 2048) {
         // Tall-K on Apple10 Ultra (M >= 2048): 1280-row slice fits per-die SLC with M-chunk = 4096.
         nr_slice = std::clamp<int64_t>(1280, 128, max_slice);
+    } else if (is_pro_muse && total < 2048) {
+        // Tall-K on Apple10 Pro Muse (M < 2048): 1024-row slice avoids both tiny-slice overhead and max_slice SLC spill.
+        nr_slice = std::clamp<int64_t>(1024, 128, max_slice);
     } else {
-        // Tall-K (K > 8192): full bounded slice (up to kDqMax) with M-chunk = 4096 and 64x128 tile.
+        // Tall-K (K > 8192): full bounded slice (up to kDqMax) with M-chunk = 4096 (2048 on Pro Muse) and 64x128 tile.
         nr_slice = max_slice;
     }
     if (is_q4k_n16 && (nr_slice % 16) != 0) return false;
@@ -4900,7 +4905,9 @@ bool try_fp16_slice_mul(const void* w, int type, int64_t nr, int64_t nc,
     const int64_t max_dim = std::max<int64_t>(nr, nc);
     const int64_t max_m_i32 = int64_t(INT32_MAX) / max_dim;
     if (max_m_i32 < 1) return false;
-    int64_t m_chunk = (m_chunk_override > 0) ? m_chunk_override : ((nc <= 8192) ? int64_t(2048) : int64_t(4096));
+    int64_t m_chunk = (m_chunk_override > 0)
+                          ? m_chunk_override
+                          : ((nc <= 8192 || is_pro_muse) ? int64_t(2048) : int64_t(4096));
     if (m_chunk > max_m_i32) {
         m_chunk = (max_m_i32 >= 128) ? ((max_m_i32 / 128) * 128) : max_m_i32;
     }

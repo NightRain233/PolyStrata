@@ -2183,7 +2183,15 @@ struct Session {
                 strata::poly::env::env_flag_default("STRATA_POLY_CHAIN_CASCADE", true);
             static const float chain_thresh_env =
                 strata::poly::env::env_float_atof_clamped("STRATA_POLY_CHAIN_THRESH", -1.0f, -1e9f, 1e9f);
-            const bool all_cached_now = engine.total_experts() > 0 && engine.cached_experts() >= engine.total_experts();
+#if defined(STRATA_GPU_METAL)
+            const bool muse_a10_solo_opt = !strata::poly::metal_detail::metal_force_m3_enabled() &&
+                strata::poly::metal_detail::metal_autotune_enabled() &&
+                strata::poly::metal_detail::metal_muse_glimmer_active() &&
+                strata::poly::metal_detail::is_apple10_verified_tier(strata::poly::metal_detail::hw_topo());
+#else
+            constexpr bool muse_a10_solo_opt = false;
+#endif
+            const bool all_cached_now = (engine.total_experts() > 0 && engine.cached_experts() >= engine.total_experts()) || muse_a10_solo_opt;
             const float cache_frac_now = engine.total_experts() > 0
                                              ? (float) engine.cached_experts() / (float) engine.total_experts()
                                              : 1.0f;
@@ -2214,16 +2222,9 @@ struct Session {
                 ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
             } draw_ctx_guard;
             strata::poly::dflash2_draw_context().clear();
+            policy.set_all_cached(all_cached_now && !engine.is_pre_sm80());
             guesses.set_default_min_slope(engine.default_dcut_min_slope());
-#if defined(STRATA_GPU_METAL)
-            guesses.set_flat_step1_prior(
-                !strata::poly::metal_detail::metal_force_m3_enabled() &&
-                strata::poly::metal_detail::metal_autotune_enabled() &&
-                strata::poly::metal_detail::metal_muse_glimmer_active() &&
-                strata::poly::metal_detail::is_apple10_ultra_96g_tier(strata::poly::metal_detail::hw_topo()));
-#else
-            guesses.set_flat_step1_prior(false);
-#endif
+            guesses.set_flat_step1_prior(muse_a10_solo_opt);
             guesses.reset_mtp_request();
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
@@ -4972,9 +4973,7 @@ int serve(Session& ss) {
         strata::poly::metal_detail::metal_autotune_enabled() &&
         strata::poly::metal_detail::metal_muse_glimmer_active() &&
         strata::poly::metal_detail::is_apple10_verified_tier(strata::poly::metal_detail::hw_topo());
-    const bool muse_a10_ultra_solo_opt =
-        muse_a10_dense_budget &&
-        strata::poly::metal_detail::is_apple10_ultra_96g_tier(strata::poly::metal_detail::hw_topo());
+    const bool muse_a10_ultra_solo_opt = muse_a10_dense_budget;
 #else
     const bool adapt_budget_on = (adapt_env == 1);
     const auto wf_modes = strata::poly::resolve_batch_budget_waterfill_modes(waterfill_env, false, false);

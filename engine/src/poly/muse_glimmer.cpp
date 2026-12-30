@@ -1537,7 +1537,7 @@ double MuseGlimmer::default_dcut_min_slope() const noexcept {
     if (opt_.metal_optimize && metal_detail::metal_autotune_enabled() &&
         !metal_detail::metal_force_m3_enabled() &&
         metal_detail::is_apple10_verified_tier(metal_detail::hw_topo())) {
-        return 0.02;
+        return 0.002;
     }
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -1549,7 +1549,11 @@ double MuseGlimmer::default_dcut_min_slope() const noexcept {
 }
 
 bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+#if defined(STRATA_GPU_METAL)
+    return opt_.metal_optimize && metal_detail::metal_autotune_enabled() &&
+           !metal_detail::metal_force_m3_enabled() &&
+           metal_detail::is_apple10_verified_tier(metal_detail::hw_topo());
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().muse_dcut_low_slope && nvfp4_sm120_plan_active();
 #else

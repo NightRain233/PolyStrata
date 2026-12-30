@@ -600,6 +600,45 @@ int main() {
     // 2. Tall-K FFN down (253.5 MiB, Q4_K, K > 8192, 64_128_4 tile).
     bad += verify_case("tallk_ffn_down_q4k_mmq", mmq, s, kQ4kType, 128, 6656, 19968, 257,
                        /*use_mmq_mul=*/true, 0, 0, rng, /*check_rollback_mmq=*/false);
+    // 2b. Wave 5A: Apple10 Pro Muse policy (nc<=8192 -> 52 MiB slice, nc>8192 M<2048 -> nr_slice=1024,
+    //     nc>8192 M>=2048 -> nr_slice=max_slice, m_chunk=2048) + autotune=0 rollback.
+    {
+        md::MetalHwTopo pro_64g = md::hw_topo();
+        pro_64g.is_apple10 = true;
+        pro_64g.is_apple11 = false;
+        pro_64g.gpu_gen = 17;
+        pro_64g.gpu_cores = 20;
+        pro_64g.host_ram_bytes = uint64_t(64) << 30;
+        md::set_hw_topo_override_for_test(&pro_64g);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(1);
+        // M=128 < 2048 tall-K -> nr_slice=1024, m_chunk=2048
+        bad += verify_case("tallk_ffn_down_q4k_pro64g_muse_m128", mmq, s, kQ4kType, 128, 6656, 19968, 257,
+                           /*use_mmq_mul=*/true, 0, 0, rng, /*check_rollback_mmq=*/false);
+        // M=2048 >= 2048 tall-K -> nr_slice=max_slice, m_chunk=2048
+        bad += verify_case("tallk_m2048_q4k_pro64g_muse", mmq, s, kQ4kType, 2048, 4096, 8448, 257,
+                           /*use_mmq_mul=*/true, 0, 0, rng, /*check_rollback_mmq=*/false);
+        // Wide K <= 8192 -> target_mib=52 (nr_slice=4096 for K=6656), m_chunk=2048
+        bad += verify_case("wide_ffn_gu_q4k_pro64g_muse", mmq, s, kQ4kType, 128, 19968, 6656, 257,
+                           /*use_mmq_mul=*/true, 0, 0, rng, /*check_rollback_mmq=*/false);
+        // autotune=0 rollback: disables is_pro_muse sizing (falls back to max_slice / m_chunk=4096) & default flag OFF
+        md::set_metal_autotune_override_for_test(0);
+        if (md::parse_optional_bool_env("STRATA_METAL_FP16_SLICE_GEMM") < 0) {
+            md::set_fp16_slice_gemm_for_test(-1);
+            if (md::metal_fp16_slice_gemm_flag_on()) {
+                std::printf("FAIL: pro64g Muse autotune=0 must disable default fp16_slice_gemm\n");
+                ++bad;
+            }
+            md::set_fp16_slice_gemm_for_test(1);
+        }
+        bad += verify_case("tallk_ffn_down_q4k_pro64g_autotune0", mmq, s, kQ4kType, 128, 6656, 19968, 257,
+                           /*use_mmq_mul=*/true, 0, 0, rng, /*check_rollback_mmq=*/false);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
+    }
     // 3. Tall-K M=2048 (66.0 MiB, Q4_K, K > 8192, M >= 2048: exercises Pro max_slice and Ultra 1280-row uneven tail).
     bad += verify_case("tallk_m2048_q4k_mmq", mmq, s, kQ4kType, 2048, 4096, 8448, 257,
                        /*use_mmq_mul=*/true, 0, 0, rng, /*check_rollback_mmq=*/true);

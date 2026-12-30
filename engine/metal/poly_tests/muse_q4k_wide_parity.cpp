@@ -108,12 +108,20 @@ int test_default_off_contract(g::Stream s) {
             expect(!p::metal_muse_q4k_w4_enabled(), "unmeasured M5 Max must keep muse_q4k_w4 disabled");
             expect(!md::dense_a10_q4k_n16_w4_pipelines_probed(), "unmeasured M5 Max must probe 0 W4 pipelines");
         }
-        // apple10-64g+ (Pro 20c) must also keep muse_q4k_w4 OFF even for MuseGlimmer.
+        // apple10-64g+ (Pro 20c) graduates muse_q4k_w4 ON strictly for MuseGlimmer (flag check only, 0 probed),
+        // and stays OFF when non-Muse or autotune=0.
         md::set_hw_topo_override_for_test(&fake_64g);
         if (!std::getenv("STRATA_METAL_MUSE_Q4K_W4")) {
-            expect(!p::metal_muse_q4k_w4_flag_on(), "apple10-64g+ must keep muse_q4k_w4 OFF");
-            expect(!p::metal_muse_q4k_w4_enabled(), "apple10-64g+ must keep muse_q4k_w4 disabled");
-            expect(!md::dense_a10_q4k_n16_w4_pipelines_probed(), "apple10-64g+ must probe 0 W4 pipelines");
+            expect(p::metal_muse_q4k_w4_flag_on(), "apple10-64g+ MuseGlimmer must enable muse_q4k_w4");
+            expect(!md::dense_a10_q4k_n16_w4_pipelines_probed(), "flag_on check must probe 0 W4 pipelines");
+            md::set_metal_muse_glimmer_override_for_test(0);
+            expect(!p::metal_muse_q4k_w4_flag_on(), "apple10-64g+ non-Muse must keep muse_q4k_w4 OFF");
+            expect(!p::metal_muse_q4k_w4_enabled(), "apple10-64g+ non-Muse must keep muse_q4k_w4 disabled");
+            md::set_metal_muse_glimmer_override_for_test(1);
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::metal_muse_q4k_w4_flag_on(), "apple10-64g+ autotune=0 must keep muse_q4k_w4 OFF");
+            expect(!p::metal_muse_q4k_w4_enabled(), "apple10-64g+ autotune=0 must keep muse_q4k_w4 disabled");
+            md::set_metal_autotune_override_for_test(1);
         }
         md::set_hw_topo_override_for_test(nullptr);
     }

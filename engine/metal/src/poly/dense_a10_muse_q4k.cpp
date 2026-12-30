@@ -1584,34 +1584,79 @@ bool metal_dense_a10_q4k_n16_mul_many_f16(const void* const* ws, const void* x_h
         base_kid = (total_no < 2048) ? 5 : 7;  // kRw32x16K4 vs kRw64x16K4
     }
 
+    const bool is_ultra = metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
     int kernel_id = base_kid;
-    if (rows >= 2 && rows <= 32 && metal_muse_q4k_w4_enabled()) {
-        // Wave 4 validated Apple10 Ultra fast-path table (8..14); fails closed to base_kid on compile error.
-        if (rows <= 12) {
-            if (total_no >= 65536) {
-                kernel_id = 10;  // rw_16x16_k64_k6_fast (lm_head R=8)
-            } else if (n_in >= 16384) {
-                kernel_id = 11;  // rw_16x16_k64_k8_fast (ffn_down R=8)
-            } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
-                kernel_id = 9;   // rw_16x16_k64_k4_fast (wo R=8)
+    if (rows >= 2 && metal_muse_q4k_w4_enabled()) {
+        if (is_ultra) {
+            if (rows <= 32) {
+                // Wave 4 validated Apple10 Ultra fast-path table (8..14); fails closed to base_kid on compile error.
+                if (rows <= 12) {
+                    if (total_no >= 65536) {
+                        kernel_id = 10;  // rw_16x16_k64_k6_fast (lm_head R=8)
+                    } else if (n_in >= 16384) {
+                        kernel_id = 11;  // rw_16x16_k64_k8_fast (ffn_down R=8)
+                    } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
+                        kernel_id = 9;   // rw_16x16_k64_k4_fast (wo R=8)
+                    }
+                } else if (rows <= 16) {
+                    if (total_no >= 65536) {
+                        kernel_id = 8;   // rw_16x16_k64_k2 (lm_head R=16)
+                    } else if (n_in >= 16384) {
+                        kernel_id = 10;  // rw_16x16_k64_k6_fast (ffn_down R=16)
+                    } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
+                        kernel_id = 9;   // rw_16x16_k64_k4_fast (wo R=16)
+                    }
+                } else {
+                    if (total_no >= 65536) {
+                        kernel_id = 12;  // rw_32x16_k64_k2 (lm_head R=24,32)
+                    } else if (total_no <= 1024) {
+                        kernel_id = 6;   // unchanged baseline rw_32x16_k64_k8
+                    } else if (count == 1 && n_in <= 4096 && rows <= 24) {
+                        kernel_id = 14;  // rw_32x16_k64_k6_fast (wo R=24)
+                    } else {
+                        kernel_id = 13;  // rw_32x16_k64_k4_fast (qkvg/wo/ffn_down R=24,32)
+                    }
+                }
             }
-        } else if (rows <= 16) {
-            if (total_no >= 65536) {
-                kernel_id = 8;   // rw_16x16_k64_k2 (lm_head R=16)
-            } else if (n_in >= 16384) {
-                kernel_id = 10;  // rw_16x16_k64_k6_fast (ffn_down R=16)
-            } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
-                kernel_id = 9;   // rw_16x16_k64_k4_fast (wo R=16)
-            }
-        } else {
-            if (total_no >= 65536) {
-                kernel_id = 12;  // rw_32x16_k64_k2 (lm_head R=24,32)
-            } else if (total_no <= 1024) {
-                kernel_id = 6;   // unchanged baseline rw_32x16_k64_k8
-            } else if (count == 1 && n_in <= 4096 && rows <= 24) {
-                kernel_id = 14;  // rw_32x16_k64_k6_fast (wo R=24)
+        } else if (rows <= 64) {
+            // Wave 5A hardware-calibrated Apple10 Pro fast-path table (8..14); fails closed to base_kid.
+            if (rows <= 12) {
+                if (total_no >= 65536) {
+                    kernel_id = 9;   // rw_16x16_k64_k4_fast (lm_head)
+                } else if (n_in >= 16384) {
+                    kernel_id = 10;  // rw_16x16_k64_k6_fast (ffn_down)
+                } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
+                    kernel_id = 11;  // rw_16x16_k64_k8_fast (wo)
+                }
+            } else if (rows <= 16) {
+                if (total_no >= 65536) {
+                    kernel_id = 9;   // rw_16x16_k64_k4_fast (lm_head)
+                } else if (n_in >= 16384) {
+                    kernel_id = 10;  // rw_16x16_k64_k6_fast (ffn_down)
+                } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
+                    kernel_id = 11;  // rw_16x16_k64_k8_fast (wo)
+                } else if (total_no >= 4096 && n_in <= 8192) {
+                    kernel_id = 10;  // rw_16x16_k64_k6_fast (qkvg)
+                }
+            } else if (rows <= 32) {
+                if (total_no >= 65536) {
+                    kernel_id = 12;  // rw_32x16_k64_k2 (lm_head)
+                } else if (total_no <= 1024) {
+                    kernel_id = 6;   // unchanged baseline rw_32x16_k64_k8
+                } else if (rows <= 24) {
+                    kernel_id = 14;  // rw_32x16_k64_k6_fast (qkvg/wo/ffn_down R=17..24)
+                } else {
+                    kernel_id = 13;  // rw_32x16_k64_k4_fast (qkvg/wo/ffn_down R=25..32)
+                }
             } else {
-                kernel_id = 13;  // rw_32x16_k64_k4_fast (qkvg/wo/ffn_down R=24,32)
+                // rows in 33..64 (multi m_tiles = 2 for TM=32):
+                if (total_no >= 65536) {
+                    kernel_id = 12;  // rw_32x16_k64_k2 (lm_head R=33..64)
+                } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
+                    kernel_id = 12;  // rw_32x16_k64_k2 (wo R=33..64)
+                } else if (rows <= 48 && total_no >= 4096 && n_in <= 8192) {
+                    kernel_id = 12;  // rw_32x16_k64_k2 (qkvg R=33..48)
+                }
             }
         }
     }
@@ -1640,10 +1685,12 @@ bool metal_dense_a10_q4k_n16_gu_swiglu_f16(const void* w_gate, const void* w_up,
     if (!w_gate || !w_up || !x_half || !out_half) return false;
     if (rows < 1 || rows > 64 || n_in < 256 || (n_in % 256) != 0 || n_in > kQ4kHoistMaxNi) return false;
     if (n_ff < 16 || (n_ff % 16) != 0) return false;
+    const bool is_ultra = metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
     const int base_kid = (rows == 1) ? 1 : ((rows <= 16) ? 2 : 3);
     int kernel_id = base_kid;
-    if (rows >= 13 && rows <= 32 && metal_muse_q4k_w4_enabled()) {
-        kernel_id = (rows <= 16) ? 4 : 5;  // gu_16x16_k64_kh2 (R=13..16), gu_32x16_k64_kh3 (R=17..32)
+    const int w4_gu_max_rows = is_ultra ? 32 : 64;
+    if (rows >= 13 && rows <= w4_gu_max_rows && metal_muse_q4k_w4_enabled()) {
+        kernel_id = (rows <= 16) ? 4 : 5;  // gu_16x16_k64_kh2 (R=13..16), gu_32x16_k64_kh3 (R=17..32/64)
     }
     if (kernel_id != base_kid) {
         if (metal_detail::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
