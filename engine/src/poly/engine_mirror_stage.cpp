@@ -8,6 +8,7 @@
 #include "cold_lut_cache.hpp"
 #include "cuda_hw_topo.hpp"
 #include "mirror_swap_policy.hpp"
+#include "mmq.hpp"
 #include "poly_env.hpp"
 #include "runtime.hpp"
 #include "stage_lend_decode.hpp"
@@ -916,11 +917,34 @@ void Engine::build_mirror() {
         }
         {
             const bool lent_on = strata::poly::env::env_flag_default("STRATA_POLY_MIRROR_LENT", true, strata::poly::env::BoolParse::NonZeroFirst);
-            const size_t lent =
+            size_t lent =
                 lent_on
                     ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) +
                           (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
                     : 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            if (lent_on && cuda_detail::active_cuda_tier_defaults().bulk_pin_cuda_agg_loan &&
+                cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg() && !all_cached() && !split_ &&
+                rows_ > 0 && buf_rows_ > 0 && n_embd_ > 0 && n_used_ > 0 && n_expert_ > 0) {
+                const bool agg_wo = (cuda_agg_win_outer_cap_ > 0);
+                const int agg_win_rows =
+                    agg_wo ? std::max(cuda_agg_win_outer_cap_, rows_) : std::max(kCudaAggMaxWindow, rows_);
+                const int agg_rr_cap = rows_ * n_used_;
+                const size_t agg_xq_bytes = Mmq::q8_bytes(agg_win_rows, n_embd_);
+                const size_t agg_part_floats =
+                    (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * (size_t) n_embd_;
+                const int eff_prompt_rows = prompt_lends_ ? prompt_cap_rows_ : rows_;
+                const int64_t dx_cap = (int64_t) eff_prompt_rows * (int64_t) n_used_;
+                const bool direct_quant = (cuda_agg_ring_stage_ > 0) && cuda_agg_direct_quant_ok();
+                const bool need_xn = !direct_quant && agg_wo && ((int64_t) agg_win_rows > dx_cap);
+                const size_t agg_loan = bulk_pin_cuda_agg_loan_bytes(
+                    cuda_moe_agg_enabled_, all_cached(), split_, cuda_agg_win_outer_cap_, rows_, n_embd_,
+                    agg_tail_state_floats(), n_used_, n_expert_, agg_rr_cap, agg_xq_bytes, agg_part_floats,
+                    cuda_agg_defer_save_enabled(), (size_t) Mmq::kIdsTail, need_xn);
+                lent = detail::bulk_pin_sat_add(lent, agg_loan);
+            }
+#endif
             if (lent > 0) {
                 struct Low {
                     float recent;
@@ -941,7 +965,7 @@ void Engine::build_mirror() {
                 std::sort(low.begin(), low.end(), [](const Low& a, const Low& b) {
                     return a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior;
                 });
-                const size_t need = lent + lent / 4;
+                const size_t need = detail::bulk_pin_sat_add(lent, lent / 4);
                 size_t bytes = 0;
                 for (const Low& x : low) {
                     if (bytes >= need) break;

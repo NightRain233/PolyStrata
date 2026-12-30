@@ -589,51 +589,68 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
     CudaAggVramLayout L{};
     if (max_win_rows <= 0 || n_embd <= 0 || n_used <= 0 || n_expert <= 0 || rr_cap <= 0) return L;
 
+    constexpr size_t kMaxSz = ~size_t(0);
+    const auto sat_add = [](size_t a, size_t b) noexcept -> size_t {
+        return a > kMaxSz - b ? kMaxSz : (a + b);
+    };
+    const auto sat_mul = [](size_t a, size_t b) noexcept -> size_t {
+        if (a == 0 || b == 0) return 0;
+        return a > kMaxSz / b ? kMaxSz : (a * b);
+    };
+    const auto sat_align_up = [&](size_t n, size_t align) noexcept -> size_t {
+        if (n == 0 || align <= 1) return n;
+        const size_t rem = n % align;
+        return rem == 0 ? n : sat_add(n, align - rem);
+    };
+
     // Worst-case 16-byte aligned per-slot metadata capacity for dynamic packing within a slot:
     // sub_tok[rr_cap + ids_tail], sub_bounds[n_expert + 1], sub_at_gu[n_expert], sub_at_dn[n_expert],
     // sub_ex[rr_cap], tok_ids[max_win_rows], tok_off[max_win_rows + 1], gather_row[rr_cap], gather_w[rr_cap].
     size_t tpos = 0;
     const auto t_add = [&](size_t bytes) noexcept {
-        tpos = cuda_agg_align_up(tpos, 16u) + bytes;
+        tpos = sat_add(sat_align_up(tpos, 16u), bytes);
     };
-    t_add((static_cast<size_t>(rr_cap) + ids_tail) * sizeof(int32_t));
-    t_add((static_cast<size_t>(n_expert) + 1u) * sizeof(int32_t));
-    t_add(static_cast<size_t>(n_expert) * sizeof(int64_t));
-    t_add(static_cast<size_t>(n_expert) * sizeof(int64_t));
-    t_add(static_cast<size_t>(rr_cap) * sizeof(int32_t));
-    t_add(static_cast<size_t>(max_win_rows) * sizeof(int32_t));
-    t_add((static_cast<size_t>(max_win_rows) + 1u) * sizeof(int32_t));
-    t_add(static_cast<size_t>(rr_cap) * sizeof(int32_t));
-    t_add(static_cast<size_t>(rr_cap) * sizeof(float));
-    L.tab_slot_bytes = cuda_agg_align_up(tpos, 256u);
+    t_add(sat_mul(sat_add(static_cast<size_t>(rr_cap), ids_tail), sizeof(int32_t)));
+    t_add(sat_mul(sat_add(static_cast<size_t>(n_expert), 1u), sizeof(int32_t)));
+    t_add(sat_mul(static_cast<size_t>(n_expert), sizeof(int64_t)));
+    t_add(sat_mul(static_cast<size_t>(n_expert), sizeof(int64_t)));
+    t_add(sat_mul(static_cast<size_t>(rr_cap), sizeof(int32_t)));
+    t_add(sat_mul(static_cast<size_t>(max_win_rows), sizeof(int32_t)));
+    t_add(sat_mul(sat_add(static_cast<size_t>(max_win_rows), 1u), sizeof(int32_t)));
+    t_add(sat_mul(static_cast<size_t>(rr_cap), sizeof(int32_t)));
+    t_add(sat_mul(static_cast<size_t>(rr_cap), sizeof(float)));
+    L.tab_slot_bytes = sat_align_up(tpos, 256u);
 
     size_t pos = 0;
     const auto v_alloc = [&](size_t bytes, size_t& out_off, size_t& out_bytes) noexcept {
-        pos = cuda_agg_align_up(pos, 256u);
+        pos = sat_align_up(pos, 256u);
         out_off = pos;
         out_bytes = bytes;
-        pos += bytes;
+        pos = sat_add(pos, bytes);
     };
 
     L.extra_r_slots = (single_window || win_outer) ? std::max(0, max_win_packs - 2) : (kCudaAggRingSlots - 2);
-    v_alloc(static_cast<size_t>(L.extra_r_slots) * part_floats * sizeof(float), L.off_r, L.bytes_r);
+    v_alloc(sat_mul(sat_mul(static_cast<size_t>(L.extra_r_slots), part_floats), sizeof(float)), L.off_r, L.bytes_r);
     v_alloc(xq_bytes, L.off_xq, L.bytes_xq);
-    v_alloc(static_cast<size_t>(max_win_rows) * static_cast<size_t>(n_embd) * sizeof(float), L.off_fo, L.bytes_fo);
-    v_alloc(tail_floats > 0 ? static_cast<size_t>(max_win_rows) * static_cast<size_t>(tail_floats) * sizeof(float)
-                            : 0u,
+    const size_t win_embd_bytes =
+        sat_mul(sat_mul(static_cast<size_t>(max_win_rows), static_cast<size_t>(n_embd)), sizeof(float));
+    v_alloc(win_embd_bytes, L.off_fo, L.bytes_fo);
+    v_alloc(tail_floats > 0
+                ? sat_mul(sat_mul(static_cast<size_t>(max_win_rows), static_cast<size_t>(tail_floats)), sizeof(float))
+                : 0u,
             L.off_tail, L.bytes_tail);
-    v_alloc(static_cast<size_t>(max_win_rows) * static_cast<size_t>(n_used) * sizeof(int32_t), L.off_d_ids,
-            L.bytes_d_ids);
-    v_alloc(static_cast<size_t>(max_win_rows) * static_cast<size_t>(n_used) * sizeof(float), L.off_d_wts,
-            L.bytes_d_wts);
-    v_alloc(static_cast<size_t>(kCudaAggTabSlots) * L.tab_slot_bytes, L.off_d_tab, L.bytes_d_tab);
+    v_alloc(sat_mul(sat_mul(static_cast<size_t>(max_win_rows), static_cast<size_t>(n_used)), sizeof(int32_t)),
+            L.off_d_ids, L.bytes_d_ids);
+    v_alloc(sat_mul(sat_mul(static_cast<size_t>(max_win_rows), static_cast<size_t>(n_used)), sizeof(float)),
+            L.off_d_wts, L.bytes_d_wts);
+    v_alloc(sat_mul(static_cast<size_t>(kCudaAggTabSlots), L.tab_slot_bytes), L.off_d_tab, L.bytes_d_tab);
     if (need_xn_buf) {
-        v_alloc(static_cast<size_t>(max_win_rows) * static_cast<size_t>(n_embd) * sizeof(float), L.off_xn, L.bytes_xn);
+        v_alloc(win_embd_bytes, L.off_xn, L.bytes_xn);
     } else {
         L.off_xn = 0;
         L.bytes_xn = 0;
     }
-    L.total_bytes = cuda_agg_align_up(pos, 256u);
+    L.total_bytes = sat_align_up(pos, 256u);
     return L;
 }
 

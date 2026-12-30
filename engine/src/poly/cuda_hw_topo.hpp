@@ -376,12 +376,16 @@ struct CudaTierDefaults {
     bool cuda_draft_chain_graph = false;    // STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH (flags_hi bit 44)
     bool cuda_batch_mtp_wide = false;       // STRATA_CUDA_BATCH_MTP_WIDE (flags_hi bit 45)
 
+    // Graduated sm89-24g-linux-partial boolean fields (flags_hi bits 46..47 / logical bits 110..111)
+    bool batch_partial_gdn_ro = false;      // Restore 29.6 MiB GDN read-only verify under --batch > 0 on partial cache (flags_hi bit 46)
+    bool bulk_pin_cuda_agg_loan = false;    // Include cuda_agg_take() temporary VRAM loan in bulk_pin_mirror lent budget (flags_hi bit 47)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
-    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
-    int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
-    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192=auto on sm120-8g-wddm-32g)
+    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
+    int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g & sm89-24g-linux-partial)
+    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g, 512 on sm89-24g-linux-partial)
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
-    int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g when batch>=2 && kv_block_cache)
+    int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g & sm89-24g-linux-partial when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
     int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
@@ -397,8 +401,58 @@ struct CudaTierDefaults {
     int cuda_muse_batch_df2_max_r = 0;      // 0=legacy (nvfp4_wide ? 256 : 64); 64 on sm120-96g-linux (bounds C=2..8 ITL)
     int cuda_batch_mtp_k_mode = 0;          // STRATA_CUDA_BATCH_MTP_K default mode (0=kOff, 2=kAuto on sm120-96g-linux)
     int cuda_step_rmax = 64;                // STRATA_POLY_CUDA_STEP_RMAX default ceiling (64 baseline, 256 on sm120-96g-linux)
+    int vram_reserve_cap_mib = 0;           // 0=legacy default_reserve_mib(); 768 on >=48 GiB Linux sm89-24g-linux-partial
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
 };
+
+/// Pure policy resolver for capping default_reserve_mib() on verified high-RAM partial-cache tiers:
+/// returns `tier_cap_mib` iff `!explicit_reserve && autotune_on && partial_expected && tier_cap_mib >= 256 &&
+/// default_mib > tier_cap_mib`, otherwise returns `default_mib` unchanged.
+inline constexpr int resolve_cuda_default_reserve_mib(int default_mib, int tier_cap_mib,
+                                                      bool explicit_reserve, bool autotune_on,
+                                                      bool partial_expected = true) noexcept {
+    if (!explicit_reserve && autotune_on && partial_expected && tier_cap_mib >= 256 &&
+        default_mib > tier_cap_mib) {
+        return tier_cap_mib;
+    }
+    return default_mib;
+}
+
+/// Pure post-settle rollback resolver for `reserve_mib_` once `fill_expert_cache()` settles `all_cached()` and
+/// `final_d` is registered: when an early partial-cache reserve cap (`early_tier_cap_mib >= 256`) was applied
+/// (`cur_reserve_mib == early_tier_cap_mib`), `all_cached && !explicit_reserve && final_tier_cap_mib == 0 &&
+/// base_default_mib >= 256`, restores `base_default_mib` so resident tiers never retain an early cap and other
+/// auto-reserve overrides (e.g. WDDM small-GPU floor) are never clobbered.
+inline constexpr int reconcile_cuda_settled_reserve_mib(int cur_reserve_mib, int base_default_mib,
+                                                        int early_tier_cap_mib, int final_tier_cap_mib,
+                                                        bool all_cached, bool explicit_reserve) noexcept {
+    if (all_cached && !explicit_reserve && early_tier_cap_mib >= 256 && final_tier_cap_mib == 0 &&
+        base_default_mib >= 256 && cur_reserve_mib == early_tier_cap_mib) {
+        return base_default_mib;
+    }
+    return cur_reserve_mib;
+}
+
+/// Pure policy resolver for deferred --batch > 0 GDN read-only verify reserve margin in Qwen4::alloc_ro_verify():
+/// - Baseline / all_cached / explicit --vram-reserve-mib / tier-off / AUTOTUNE=0:
+///   `max(min_margin, res_bytes) + post_cache` (byte-identical to legacy).
+/// - Strictly when `!all_cached && !explicit_reserve && batch_partial_gdn_ro` (verified `sm89-24g-linux-partial` tier only):
+///   `fill_expert_cache()` has already filled VRAM up to `res_bytes + post_cache`, so allow up to 64 MiB from
+///   `res_bytes` headroom while keeping `>= min_margin + post_cache` (e.g. 768 MiB reserve + 144 MiB post-cache ->
+///   704 + 144 = 848 MiB floor, admitting 29.6 MiB GDN RO verify with zero expert eviction).
+inline constexpr size_t resolve_cuda_batch_ro_verify_reserve_margin(size_t min_margin, size_t res_bytes,
+                                                                    size_t post_cache, bool all_cached,
+                                                                    bool explicit_reserve,
+                                                                    bool batch_partial_gdn_ro) noexcept {
+    constexpr size_t kMaxSlop = size_t(64) << 20;
+    constexpr size_t kMaxSz = ~size_t(0);
+    size_t eff_res = res_bytes;
+    if (!all_cached && !explicit_reserve && batch_partial_gdn_ro) {
+        eff_res = eff_res > kMaxSlop ? (eff_res - kMaxSlop) : 0u;
+    }
+    const size_t base = min_margin > eff_res ? min_margin : eff_res;
+    return base > kMaxSz - post_cache ? kMaxSz : (base + post_cache);
+}
 
 /// Pure policy resolver for CUDA default AngelSpec D-cut min_slope:
 /// returns `d.solo_dcut_min_slope` when `autotune_on && d.solo_dcut_min_slope > 0.0`, else legacy `0.16`.
@@ -837,6 +891,28 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_draft_graph = true;
         d.cuda_gr_prefill_opt = true;
         d.q8p_wide_tc = true;
+        d.cuda_moe_agg = true;
+        d.cuda_moe_kquant_tc = true;
+        d.cuda_agg_ring_stage = 3;
+        d.cuda_agg_ring_stage_cap_mib = 512;
+        d.cuda_agg_win_outer = 20480;
+        d.cuda_agg_embed_bcast = true;
+        d.cuda_agg_defer_save = true;
+        d.bulk_pin_mirror = true;
+        d.bulk_pin_hot_rank = true;
+        d.direct_bulk_swap = true;
+        d.stage_rest_coalesce = true;
+        d.partial_writing_chunk = (ctx.batch >= 2 && ctx.kv_block_cache) ? 4096 : 0;
+        d.bco_cold_prefix_split = true;
+        d.cuda_agg_bco = true;
+        d.bco_multi_wave = true;
+        d.batch_partial_gdn_ro = true;
+        d.bulk_pin_cuda_agg_loan = true;
+        d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
+        // Kept strictly OFF on sm89-24g-linux-partial based on hardware measurements:
+        // cuda_agg_async_stage / cuda_agg_async_overlap (regresses prefill with pinned bulk mirror),
+        // coalesce_warm_unread (regresses multi-turn warm-prefix TTFT), and stage_lend_decode /
+        // demote_reclaim / wide_fast_n32 / idx_pool_fp16 / cuda_gpu_embed (unverified or regressive on 24 GiB Ada).
         return d;
     }
 
@@ -990,6 +1066,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_muse_batch_df2 = (batch <= 8);
                 d.nvfp4_prefill_mode = 0;
             }
+        } else if (topo.host_ram_bytes >= (uint64_t(48) << 30)) {
+            d.vram_reserve_cap_mib = 768;
         }
         return d;
     }
@@ -1566,6 +1644,8 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_gdn_ro_wide != base.cuda_gdn_ro_wide) ++n;
     if (d.cuda_draft_chain_graph != base.cuda_draft_chain_graph) ++n;
     if (d.cuda_batch_mtp_wide != base.cuda_batch_mtp_wide) ++n;
+    if (d.batch_partial_gdn_ro != base.batch_partial_gdn_ro) ++n;
+    if (d.bulk_pin_cuda_agg_loan != base.bulk_pin_cuda_agg_loan) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1586,6 +1666,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_muse_batch_df2_max_r != base.cuda_muse_batch_df2_max_r) ++n;
     if (d.cuda_batch_mtp_k_mode != base.cuda_batch_mtp_k_mode) ++n;
     if (d.cuda_step_rmax != base.cuda_step_rmax) ++n;
+    if (d.vram_reserve_cap_mib != base.vram_reserve_cap_mib) ++n;
     if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
     return n;
 }
@@ -1712,6 +1793,8 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_gdn_ro_wide) f |= (uint64_t(1) << 43);
     if (d.cuda_draft_chain_graph) f |= (uint64_t(1) << 44);
     if (d.cuda_batch_mtp_wide) f |= (uint64_t(1) << 45);
+    if (d.batch_partial_gdn_ro) f |= (uint64_t(1) << 46);
+    if (d.bulk_pin_cuda_agg_loan) f |= (uint64_t(1) << 47);
     return f;
 }
 
@@ -1828,6 +1911,8 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_gdn_ro_wide = (f & (uint64_t(1) << 43)) != 0;
     d.cuda_draft_chain_graph = (f & (uint64_t(1) << 44)) != 0;
     d.cuda_batch_mtp_wide = (f & (uint64_t(1) << 45)) != 0;
+    d.batch_partial_gdn_ro = (f & (uint64_t(1) << 46)) != 0;
+    d.bulk_pin_cuda_agg_loan = (f & (uint64_t(1) << 47)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -1882,6 +1967,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> cuda_muse_batch_df2_max_r{0};
     std::atomic<int32_t> cuda_batch_mtp_k_mode{0};
     std::atomic<int32_t> cuda_step_rmax{64};
+    std::atomic<int32_t> vram_reserve_cap_mib{0};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
 };
 
@@ -1935,6 +2021,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.cuda_muse_batch_df2_max_r.store(static_cast<int32_t>(d.cuda_muse_batch_df2_max_r), std::memory_order_relaxed);
     st.cuda_batch_mtp_k_mode.store(static_cast<int32_t>(d.cuda_batch_mtp_k_mode), std::memory_order_relaxed);
     st.cuda_step_rmax.store(static_cast<int32_t>(d.cuda_step_rmax), std::memory_order_relaxed);
+    st.vram_reserve_cap_mib.store(static_cast<int32_t>(d.vram_reserve_cap_mib), std::memory_order_relaxed);
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
@@ -1971,6 +2058,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t bdf2_mr = st.cuda_muse_batch_df2_max_r.load(std::memory_order_relaxed);
         const int32_t bmtp_km = st.cuda_batch_mtp_k_mode.load(std::memory_order_relaxed);
         const int32_t s_rmax = st.cuda_step_rmax.load(std::memory_order_relaxed);
+        const int32_t vrc = st.vram_reserve_cap_mib.load(std::memory_order_relaxed);
         const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
@@ -2002,10 +2090,55 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.cuda_muse_batch_df2_max_r = static_cast<int>(bdf2_mr);
             d.cuda_batch_mtp_k_mode = static_cast<int>(bmtp_km);
             d.cuda_step_rmax = static_cast<int>(s_rmax);
+            d.vram_reserve_cap_mib = static_cast<int>(vrc);
             d.solo_dcut_min_slope = detail::u64_to_double(sdms);
             return d;
         }
     }
+}
+
+/// Cross-backend runtime helper applying the active CUDA tier's vram_reserve_cap_mib to default_reserve_mib().
+/// Compiles to an identity no-op on non-CUDA builds (Metal, HIP, SYCL).
+inline int resolve_cuda_auto_reserve_mib(int default_mib, bool explicit_reserve,
+                                         bool partial_expected = true) noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return resolve_cuda_default_reserve_mib(default_mib, active_cuda_tier_defaults().vram_reserve_cap_mib,
+                                            explicit_reserve, cuda_autotune_enabled(), partial_expected);
+#else
+    (void) explicit_reserve;
+    (void) partial_expected;
+    return default_mib;
+#endif
+}
+
+/// Cross-backend runtime helper for tier-enabled GDN read-only verify under --batch > 0 on partial cache.
+/// Always returns false on non-CUDA builds (Metal, HIP, SYCL).
+inline bool cuda_batch_partial_gdn_ro_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return active_cuda_tier_defaults().batch_partial_gdn_ro;
+#else
+    return false;
+#endif
+}
+
+/// Cross-backend runtime helper for deferred --batch > 0 GDN read-only verify reserve margin.
+/// Preserves legacy `max(min_margin, res_bytes) + post_cache` identically on non-CUDA builds, unmeasured tiers,
+/// and whenever `--vram-reserve-mib` is explicitly set.
+inline size_t cuda_batch_ro_verify_reserve_margin(size_t min_margin, size_t res_bytes,
+                                                  size_t post_cache, bool all_cached,
+                                                  bool explicit_reserve) noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return resolve_cuda_batch_ro_verify_reserve_margin(min_margin, res_bytes, post_cache, all_cached,
+                                                       explicit_reserve, cuda_batch_partial_gdn_ro_enabled());
+#else
+    (void) all_cached;
+    (void) explicit_reserve;
+    const size_t base = min_margin > res_bytes ? min_margin : res_bytes;
+    return base > (~size_t(0)) - post_cache ? (~size_t(0)) : (base + post_cache);
+#endif
 }
 
 /// Reset the active runtime CUDA tier defaults snapshot to the exact pre-Phase-4 baseline.

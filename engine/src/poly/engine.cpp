@@ -7971,6 +7971,28 @@ void Engine::fill_expert_cache() {
 #endif
     size_t reserve = size_t(reserve_mib_) << 20;
     PostCacheVramBreakdown pc_bd = expert_cap_ < 0 ? post_cache_vram_breakdown() : PostCacheVramBreakdown{};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (opt_.vram_reserve_mib < 0 && cuda_detail::active_cuda_tier_defaults().vram_reserve_cap_mib >= 256) {
+        size_t est_all = 0, est_cnt = 0;
+        for (const Layer& L : layers_) {
+            if (!L.moe_cache || !kernels::native_mmvq_supported((int) L.gu_type) ||
+                !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))
+                continue;
+            const size_t u = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
+                                               type_block_bytes(L.d_type)),
+                                      size_t(16));
+            est_all += ((L.gu2() + L.d_bytes + kTail + u - 1) / u * u) * (size_t) n_expert_;
+            est_cnt += (size_t) n_expert_;
+        }
+        const size_t base_res = reserve + pc_bd.total();
+        const bool partial_fit =
+            (expert_cap_ >= 0 && (size_t) expert_cap_ < est_cnt) ||
+            (est_all > 0 && (free_b <= base_res || est_all > free_b - base_res));
+        reserve_mib_ = cuda_detail::resolve_cuda_auto_reserve_mib(reserve_mib_, false, partial_fit);
+        reserve = size_t(reserve_mib_) << 20;
+    }
+#endif
 #if defined(STRATA_GPU_METAL)
     if (metal_aimd_uma_enabled()) {
         metal_aimd_ensure_init();
@@ -9832,6 +9854,7 @@ void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
         free_b = linux_hip_uma_clamp_free(free_b, true);
         reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) :
                        default_reserve_mib(total_b, ram_tight_);
+        reserve_mib_ = cuda_detail::resolve_cuda_auto_reserve_mib(reserve_mib_, opt_.vram_reserve_mib >= 0, !was_all_cached);
         const size_t post_cache = expert_cap_ < 0 ? post_cache_vram_bytes() : 0;
         const size_t reserve = (size_t(reserve_mib_) << 20) + post_cache;
         size_t all_bytes = 0;
@@ -9937,6 +9960,7 @@ void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
                 const VramBudgetSnapshot pre_snap = query_vram_snapshot(0, /*force=*/true);
                 int new_reserve_mib = new_reserve_opt >= 0 ? std::max(new_reserve_opt, 256)
                                                            : default_reserve_mib(total_b, ram_tight_);
+                new_reserve_mib = cuda_detail::resolve_cuda_auto_reserve_mib(new_reserve_mib, new_reserve_opt >= 0, !was_all_cached);
 #if defined(_WIN32)
                 wddm_small_gpu_ = total_b <= (size_t(10) << 30);
                 if (post_cache_budget_ && new_reserve_opt < 0 && expert_cap_ < 0 && wddm_small_gpu_) {
@@ -10253,6 +10277,7 @@ void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         int new_reserve_mib = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256)
                                                          : default_reserve_mib(total_b, ram_tight_);
+        new_reserve_mib = cuda_detail::resolve_cuda_auto_reserve_mib(new_reserve_mib, opt_.vram_reserve_mib >= 0, !was_all_cached);
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         if (post_cache_budget_ && opt_.vram_reserve_mib < 0 && expert_cap_ < 0 && total_b <= (size_t(10) << 30))
             new_reserve_mib = std::max(new_reserve_mib, 512);
@@ -14329,6 +14354,7 @@ void Engine::load(const Options& o) {
     // RAII guard rolls back this owner's registration if Engine::load() throws before completing.
     const bool cuda_tier_is_root = !(split_ && (workers_ != nullptr || lo_ > 0));
     bool early_pb_promoted = false;
+    int early_vram_reserve_cap_mib = 0;
     struct CudaTierRollbackGuard {
         const void* owner = nullptr;
         bool armed = false;
@@ -14573,6 +14599,7 @@ void Engine::load(const Options& o) {
             opt_, early_d.default_prompt_batch, autotune, early_d.default_solo_prompt_batch,
             post_weight_free);
         early_pb_promoted = (opt_.prompt_batch != prev_pb);
+        early_vram_reserve_cap_mib = early_d.vram_reserve_cap_mib;
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
 #endif
@@ -15521,6 +15548,11 @@ void Engine::load(const Options& o) {
         if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, final_d);
+        if (cur_total > 0) {
+            reserve_mib_ = cuda_detail::reconcile_cuda_settled_reserve_mib(
+                reserve_mib_, default_reserve_mib(cur_total, ram_tight_), early_vram_reserve_cap_mib,
+                final_d.vram_reserve_cap_mib, all_cached(), opt_.vram_reserve_mib >= 0);
+        }
         if (cuda_tier_is_root && early_pb_promoted && final_d.default_prompt_batch == 0) {
             std::fprintf(stderr,
                          "strata-poly: CUDA autotune note: early-latched prompt_batch=%d retained after falling back to baseline\n",

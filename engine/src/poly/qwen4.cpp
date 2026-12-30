@@ -20760,7 +20760,7 @@ void Qwen4::alloc_ro_verify() {
     }
 #if !defined(STRATA_GPU_METAL)
     const bool deferred_batch = (opt_.batch > 0);
-    if (deferred_batch && !all_cached() && !ro_verify_explicit_) {
+    if (deferred_batch && !all_cached() && !ro_verify_explicit_ && !cuda_detail::cuda_batch_partial_gdn_ro_enabled()) {
         std::fprintf(stderr,
                      "strata-poly: qwen4: GDN read-only verify skipped under --batch > 0 "
                      "(partial expert cache; set STRATA_POLY_GDN_RO_VERIFY=1 to force)\n");
@@ -20829,7 +20829,7 @@ void Qwen4::alloc_ro_verify() {
         const size_t min_margin = ro_verify_explicit_ ? (size_t(128) << 20) : (size_t(256) << 20);
         const size_t res_bytes = reserve_mib_ > 0 ? (size_t(reserve_mib_) << 20) : 0u;
         const size_t post_cache = post_cache_vram_breakdown().total();
-        const size_t reserve_margin = std::max(min_margin, res_bytes) + post_cache;
+        const size_t reserve_margin = cuda_detail::cuda_batch_ro_verify_reserve_margin(min_margin, res_bytes, post_cache, all_cached(), opt_.vram_reserve_mib >= 0);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             (void) cudaGetLastError();

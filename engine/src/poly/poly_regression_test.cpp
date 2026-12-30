@@ -11144,15 +11144,25 @@ int main(int argc, char** argv) {
 
 #if !defined(STRATA_GPU_METAL)
         // 25c. Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) under --batch 2:
-        //      default skips RO verify on all slots (0 experts evicted, baseline snap_places_ preserved even with
-        //      --batch-mtp off); STRATA_POLY_GDN_RO_VERIFY=1 forces on all slots when headroom clears reserve_mib_
-        //      + post_cache_vram_breakdown().
+        //      - baseline / STRATA_CUDA_AUTOTUNE=0 skips RO verify on all slots (0 experts evicted, baseline
+        //        snap_places_ preserved even with --batch-mtp off);
+        //      - explicit STRATA_POLY_GDN_RO_VERIFY=0 skips RO verify on all slots even on tiers that auto-promote
+        //        batch_partial_gdn_ro (e.g. sm89-24g-linux-partial);
+        //      - STRATA_POLY_GDN_RO_VERIFY=1 forces on all slots when headroom clears reserve_mib_
+        //        + post_cache_vram_breakdown().
         {
             bool ok_skip = false;
+            bool ok_explicit_off = false;
             bool ok_force = false;
             try {
                 ScopedEnv cap("STRATA_GPU_EXPERTS", "2");
                 {
+                    // Pin autotune OFF around baseline default-skip check so this test is deterministic on
+                    // sm89-24g-linux-partial (which auto-promotes batch_partial_gdn_ro).
+                    struct ScopedAutotuneOff {
+                        ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                        ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+                    } at_off;
                     ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
                     Options o;
                     o.model = q4_batch_ro_path.string();
@@ -11179,6 +11189,39 @@ int main(int argc, char** argv) {
                         if (!ok_skip) {
                             std::fprintf(stderr,
                                          "  Qwen4 --batch 2 partial skip failed: cached=%d gdn_ro=%d b0_off=%d b1_off=%d snap_places=%d\n",
+                                         (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
+                                         (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
+                                         (int) b0_off, (int) b1_off, sp);
+                        }
+                    }
+                }
+                {
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", "0");
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    o.batch_mtp_mode = BatchMtpMode::kOff;
+                    o.batch_mtp = false;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (q4) {
+                        eng->bind(0);
+                        const bool b0_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        eng->bind(1);
+                        const bool b1_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        const int sp = Qwen4RoVerifyTestAccess::snap_places(*q4);
+                        ok_explicit_off = !Qwen4RoVerifyTestAccess::all_cached(*q4) &&
+                                          !Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
+                                          b0_off && b1_off && sp == kSnapPlaces;
+                        if (!ok_explicit_off) {
+                            std::fprintf(stderr,
+                                         "  Qwen4 --batch 2 partial explicit-off failed: cached=%d gdn_ro=%d b0_off=%d b1_off=%d snap_places=%d\n",
                                          (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
                                          (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
                                          (int) b0_off, (int) b1_off, sp);
@@ -11216,6 +11259,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "  Qwen4 --batch 2 partial-VRAM admission threw: %s\n", e.what());
             }
             expect(ok_skip, "Qwen4 --batch 2: !all_cached() skips post-cache RO verify on all slots and keeps baseline snap_places_");
+            expect(ok_explicit_off, "Qwen4 --batch 2: !all_cached() honors STRATA_POLY_GDN_RO_VERIFY=0 rollback on all slots");
             expect(ok_force, "Qwen4 --batch 2: !all_cached() honors STRATA_POLY_GDN_RO_VERIFY=1 across seq 0 and seq 1");
         }
 #endif
@@ -11492,8 +11536,12 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // D2: !all_cached() + STRATA_POLY_TREE=1 + --batch 2 -> post-cache skip turns off tree_verify & df2 tree_mode
+                // D2: !all_cached() + STRATA_POLY_TREE=1 + --batch 2 (baseline / autotune=0) -> post-cache skip turns off tree_verify & df2 tree_mode
                 {
+                    struct ScopedAutotuneOff {
+                        ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                        ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+                    } at_off;
                     ScopedEnv cap("STRATA_GPU_EXPERTS", "2");
                     ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
                     ScopedEnv env_tree("STRATA_POLY_TREE", "1");

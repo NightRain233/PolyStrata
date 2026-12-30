@@ -937,6 +937,139 @@ void test_resolve_swap_rank_thresholds() {
     }
 }
 
+void test_cuda_agg_loan_bytes_and_mirror_plan() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kGiB = size_t(1) << 30;
+    constexpr int kWinOuter = 20480;
+    constexpr int kMaxRows = 1024;
+    constexpr int kNEmbd = 2048;
+    constexpr int kTailFloats = 4;
+    constexpr int kNUsed = 8;
+    constexpr int kNExpert = 256;
+    constexpr int kRrCap = kMaxRows * kNUsed;
+    constexpr size_t kXqRowBytes = (kNEmbd / 32) * 36;   // Q8_1 block size = 36 B per 32 floats
+    constexpr size_t kXqBytes20k = static_cast<size_t>(kWinOuter) * kXqRowBytes;
+    constexpr size_t kPartFloats = static_cast<size_t>(4) * kMaxRows * kNEmbd;  // 4 streams * 1024 * 2048 (32 MiB)
+
+    // 1. Disabled / all_cached / split / invalid dims return strictly 0 (zero behavior change).
+    expect(bulk_pin_cuda_agg_loan_bytes(false, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan OFF -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, true, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan all_cached -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, true, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan split -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, 0, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan max_rows=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, 0, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan n_embd=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, 0,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan n_used=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        0, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan n_expert=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, 0, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan rr_cap=0 -> 0");
+
+    // 2. Exact parity with compute_cuda_agg_vram_layout() (+ optional save_snap) on Qwen4 UD-Q4_K_XL geometry.
+    const CudaAggVramLayout ref_wo_no_xn = compute_cuda_agg_vram_layout(
+        kWinOuter, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes20k,
+        /*single_window=*/false, /*max_win_packs=*/20, kPartFloats, /*win_outer=*/true, /*need_xn_buf=*/false);
+    const size_t got_wo_no_snap = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/false);
+    const size_t got_wo_snap = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/true);
+    expect(got_wo_no_snap == ref_wo_no_xn.total_bytes,
+           "agg_loan win_outer=20480 (!defer_save, !xn) matches compute_cuda_agg_vram_layout");
+    expect(got_wo_snap == ref_wo_no_xn.total_bytes + kCudaAggSaveSnapTotalBytes,
+           "agg_loan win_outer=20480 (defer_save) adds exact kCudaAggSaveSnapTotalBytes");
+    expect(got_wo_snap > 750 * kMiB && got_wo_snap < 860 * kMiB,
+           "agg_loan win_outer=20480 (!xn, defer_save) sits in ~750-860 MiB range");
+
+    // With need_xn_buf=true (non-direct-quant K-quant models like UD-Q4_K_XL): adds +160 MiB xn buffer.
+    const CudaAggVramLayout ref_wo_xn = compute_cuda_agg_vram_layout(
+        kWinOuter, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes20k,
+        /*single_window=*/false, /*max_win_packs=*/20, kPartFloats, /*win_outer=*/true, /*need_xn_buf=*/true);
+    const size_t got_wo_xn_snap = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/true, 128u, /*need_xn_buf=*/true);
+    expect(got_wo_xn_snap == ref_wo_xn.total_bytes + kCudaAggSaveSnapTotalBytes,
+           "agg_loan win_outer=20480 (need_xn_buf=true, defer_save) matches compute_cuda_agg_vram_layout + snap");
+    expect(got_wo_xn_snap - got_wo_snap == static_cast<size_t>(kWinOuter) * kNEmbd * sizeof(float),
+           "agg_loan need_xn_buf adds exact win_outer * n_embd * 4 bytes");
+
+    // Non-win_outer (win_outer_cap=0): falls back to 4096-token 6-slot ring layout.
+    constexpr size_t kXqBytes4k = static_cast<size_t>(kCudaAggMaxWindow) * kXqRowBytes;
+    const CudaAggVramLayout ref_ring = compute_cuda_agg_vram_layout(
+        kCudaAggMaxWindow, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes4k,
+        /*single_window=*/false, kCudaAggMaxPacksPerWin, kPartFloats, /*win_outer=*/false, /*need_xn_buf=*/false);
+    const size_t got_ring = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, /*win_outer_cap=*/0, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes4k, kPartFloats, /*defer_save=*/false);
+    expect(got_ring == ref_ring.total_bytes, "agg_loan win_outer_cap=0 matches 4096-token 6-slot ring layout");
+
+    // Small win_outer_cap=2048 (2 packs -> 0 extra_r_slots).
+    constexpr size_t kXqBytes2k = static_cast<size_t>(2048) * kXqRowBytes;
+    const CudaAggVramLayout ref_2k = compute_cuda_agg_vram_layout(
+        2048, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes2k,
+        /*single_window=*/false, /*max_win_packs=*/2, kPartFloats, /*win_outer=*/true, /*need_xn_buf=*/false);
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, 2048, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes2k, kPartFloats, false) == ref_2k.total_bytes,
+           "agg_loan win_outer_cap=2048 matches 2-pack layout (0 extra_r_slots)");
+
+    // 3. Overflow safety: adversarial SIZE_MAX inputs saturate cleanly without wrapping.
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kMaxSz, kPartFloats, true) == kMaxSz,
+           "agg_loan overflow xq_bytes=SIZE_MAX saturates cleanly");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kMaxSz, true) == kMaxSz,
+           "agg_loan overflow part_floats=SIZE_MAX saturates cleanly");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true, kMaxSz, true) == kMaxSz,
+           "agg_loan overflow ids_tail=SIZE_MAX saturates cleanly");
+
+    // 4. Tight host RAM cap_bytes truncation: adding cuda_agg lent experts NEVER exceeds cap_bytes.
+    {
+        constexpr int kLayers = 40;
+        constexpr size_t kGuStep = 1310720;   // 1.25 MiB
+        constexpr size_t kDBytes = 655360;    // 0.625 MiB (1.875 MiB/expert)
+        // Cold: 20/layer = 800 experts (~1.5 GiB). Lent (stage + agg loan): 20/layer = 800 experts (~1.5 GiB).
+        std::vector<BulkPinLayerInput> inputs;
+        inputs.reserve(kLayers);
+        for (int il = 0; il < kLayers; ++il) {
+            BulkPinLayerInput in{};
+            in.il = il;
+            in.gu_step = kGuStep;
+            in.d_bytes = kDBytes;
+            for (int e = 0; e < 20; ++e) in.cold_experts.push_back(e);
+            for (int e = 20; e < 40; ++e) in.lent_experts.push_back(e);
+            inputs.push_back(std::move(in));
+        }
+        // High-RAM Linux cap (8 GiB): includes 100% cold + 100% lent (incl. cuda_agg loan experts).
+        const BulkPinPlan hi_plan = plan_bulk_pin_mirror(inputs, 8 * kGiB, 8, 4096);
+        verify_plan_invariants(hi_plan, 8 * kGiB, 8, 4096, "agg_loan high-RAM plan invariants");
+        expect(hi_plan.n_cold_included == 800 && hi_plan.n_lent_included == 800,
+               "agg_loan high-RAM: includes all cold + all lent experts");
+
+        // Tight-RAM cap (2 GiB): keeps 100% cold (~1.5 GiB) and safely truncates lent to remaining ~0.5 GiB.
+        const BulkPinPlan tight_plan = plan_bulk_pin_mirror(inputs, 2 * kGiB, 8, 4096);
+        verify_plan_invariants(tight_plan, 2 * kGiB, 8, 4096, "agg_loan tight-RAM plan invariants");
+        expect(tight_plan.total_bytes <= 2 * kGiB, "agg_loan tight-RAM: strictly <= cap_bytes");
+        expect(tight_plan.n_cold_included == 800, "agg_loan tight-RAM: 100% cold preserved before lent");
+        expect(tight_plan.n_lent_included > 0 && tight_plan.n_lent_included < 800,
+               "agg_loan tight-RAM: lent experts truncated safely within headroom");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -951,6 +1084,7 @@ int main() {
     test_hot_rank_cold_experts_and_plan_truncation();
     test_direct_bulk_swap_budget_and_unpinned_cap();
     test_resolve_swap_rank_thresholds();
+    test_cuda_agg_loan_bytes_and_mirror_plan();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;

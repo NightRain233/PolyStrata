@@ -1,6 +1,8 @@
 #pragma once
 
+#include "cuda_agg_defer_save.hpp"
 #include "cuda_hw_topo.hpp"
+#include "cuda_moe_agg.hpp"
 #include "poly_env.hpp"
 
 #include <algorithm>
@@ -579,6 +581,29 @@ inline size_t bulk_pin_mirror_cap_bytes(uint64_t total_ram_bytes, uint64_t avail
                                          bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes);
 }
 #endif
+
+inline size_t bulk_pin_cuda_agg_loan_bytes(bool cuda_moe_agg_on, bool all_cached, bool split,
+                                           int win_outer_cap, int max_rows, int n_embd,
+                                           int tail_floats, int n_used, int n_expert,
+                                           int rr_cap, size_t xq_bytes, size_t part_floats,
+                                           bool defer_save, size_t ids_tail = 128,
+                                           bool need_xn_buf = false) noexcept {
+    if (!cuda_moe_agg_on || all_cached || split) return 0;
+    if (max_rows <= 0 || n_embd <= 0 || n_used <= 0 || n_expert <= 0 || rr_cap <= 0) return 0;
+    const bool win_outer = (win_outer_cap > 0);
+    const int eff_win_rows =
+        win_outer ? std::max(win_outer_cap, max_rows) : std::max(kCudaAggMaxWindow, max_rows);
+    const int64_t packs64 =
+        (static_cast<int64_t>(eff_win_rows) + static_cast<int64_t>(max_rows) - 1) / static_cast<int64_t>(max_rows);
+    const int max_win_packs =
+        win_outer ? static_cast<int>(std::clamp<int64_t>(packs64, 2, std::numeric_limits<int>::max()))
+                  : kCudaAggMaxPacksPerWin;
+    const CudaAggVramLayout lay = compute_cuda_agg_vram_layout(
+        eff_win_rows, n_embd, tail_floats, n_used, n_expert, rr_cap, ids_tail, xq_bytes,
+        /*single_window=*/false, max_win_packs, part_floats, win_outer, need_xn_buf);
+    if (lay.total_bytes == 0) return 0;
+    return defer_save ? detail::bulk_pin_sat_add(lay.total_bytes, kCudaAggSaveSnapTotalBytes) : lay.total_bytes;
+}
 
 inline bool direct_bulk_swap_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
