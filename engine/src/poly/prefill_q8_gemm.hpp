@@ -61,6 +61,9 @@ size_t scale_plane_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept;
 /// unset -> active tier default).
 int q8_prefill_grp() noexcept;
 
+/// Explicit STRATA_POLY_Q8_PREFILL_GRP override/env value (-1 when unset, else 1/32/128/256).
+int q8_prefill_grp_explicit_mode() noexcept;
+
 /// True when STRATA_POLY_Q8_PREFILL_GRP (or test override) explicitly selects a grouped/per-row WS-TMA mode (1/128/256).
 bool q8_prefill_grp_explicit_ws() noexcept;
 
@@ -318,6 +321,16 @@ struct Q80Segment {
 /// `w_cols` must be a multiple of 32; `rows` (ntok) >= 1; each segment's `rows >= 1`, `ld_dst >= rows`.
 bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows,
                     Epilogue epi, void* stream);
+
+/// SM80+-compiled on-the-fly repack of q8_planes [rows x cols] into block-grouped (`gsize` in {128, 256})
+/// INT8 codes [rows][cols] + transposed zero-padded FP16 scales [cols / gsize][scale_plane_ld(rows)].
+bool repack_q8_planes_to_grp_sm80(const void* src_planes, int64_t rows, int64_t cols, int gsize,
+                                  int8_t* dst_codes, uint16_t* dst_scales_t, void* stream);
+
+/// SM80+-compiled on-the-fly repack of per-32 prefill_q8 activation buffer `src_act_b32` into block-grouped
+/// (`gsize` in {128, 256}) activation buffer `dst_act_grp` (`act_bytes_grp(rows, cols, gsize)` bytes).
+bool repack_act_b32_to_grp_sm80(const void* src_act_b32, int64_t rows, int64_t cols, int gsize,
+                                void* dst_act_grp, void* stream);
 
 /// Runs 1..3 block-grouped (`gsize` in {32, 128, 256}) q8_planes weight segments against one quantized activation
 /// plane in a single launch. For `gsize == 32` delegates to gemm_segmented(); for `128`/`256` runs in-place

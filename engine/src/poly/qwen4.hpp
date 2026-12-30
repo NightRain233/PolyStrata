@@ -122,6 +122,7 @@ protected:
 
     void load_geometry() override;
     void load_layer(int il) override;
+    uint64_t estimate_solo_kv_vram_bytes(int max_ctx) const override;
     Want shexp_want() const override { return dense_type_ ? kGuessMat : kAnyMat; }
     Want head_want() const override { return (dense_type_ && dense_requant_head_) ? kGuessMat : kAnyMat; }
     void begin_pass() override;

@@ -7,6 +7,7 @@
 #include "cuda_hw_topo.hpp"
 #include "dflash2_poly.hpp"
 #include "host_ram_reclaim_policy.hpp"
+#include "mmq_nvfp4_ada.hpp"
 #include "poly_env.hpp"
 #include "poly_memory_defaults.hpp"
 #include "prefill_nvfp4_gemm.hpp"
@@ -1748,7 +1749,8 @@ void finalize_post_load_config(const Engine& engine, CliConfig& cfg) {
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const bool align_cache_every_default =
         strata::poly::cuda_detail::active_cuda_tier_defaults().align_cache_every ||
-        (strata::poly::nvfp4_prefill::enabled() && (o.prompt_batch > 2048 || engine.max_rows() > 2048));
+        ((strata::poly::nvfp4_prefill::enabled() || strata::poly::nvfp4_ada::active()) &&
+         (o.prompt_batch > 2048 || engine.max_rows() > 2048));
 #else
     const bool align_cache_every_default = false;
 #endif

@@ -170,12 +170,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         int32_t* const d_rel_w = d_bounds_w ? (d_bounds_w + n_expert_ + 1) : nullptr;
         float* const d_w_w = d_rel_w ? (float*) (d_rel_w + 2 * n_expert_ + 2) : nullptr;
         float* const d_row_w_w = d_w_w ? (d_w_w + cap) : nullptr;
+        const bool gu_or_hx_ok = (gu_ != nullptr && ((uintptr_t) gu_ % 16 == 0)) ||
+                                 (ff > 0 && (ff % 64) == 0 && hx_ != nullptr && ((uintptr_t) hx_ % 16 == 0));
         const bool has_tab_ptrs = (tab_ != nullptr && d_bounds_w != nullptr && d_tok_w != nullptr &&
-                                   d_row_w_w != nullptr && gu_ != nullptr && ((uintptr_t) gu_ % 16 == 0) &&
-                                   mq_ != nullptr && mq2_ != nullptr && ((uintptr_t) mq2_ % 4 == 0) &&
-                                   (!needs_ex || d_ex_ != nullptr) &&
-                                   (L.h_s_down.empty() || L.s_down.p != nullptr) &&
-                                   d_ids_ != nullptr && d_wts_ != nullptr && n_ff_exp_ > 0);
+                                   d_row_w_w != nullptr && gu_or_hx_ok && mq_ != nullptr && mq2_ != nullptr &&
+                                   ((uintptr_t) mq2_ % 4 == 0) && (!needs_ex || d_ex_ != nullptr) &&
+                                   (L.h_s_down.empty() || L.s_down.p != nullptr) && d_ids_ != nullptr &&
+                                   d_wts_ != nullptr && n_ff_exp_ > 0);
         const bool grp_pre = nvfp4_gpu_group_eligible(
             nvfp4_gpu_group_enabled(), nvfp4_down_scatter_enabled(), nvfp4_swiglu_fuse_enabled(), Mmq::nvfp4_fast(),
             all_cached(), on_card, opt_.dump, pool_ != nullptr, L.mixed(), gelu_, situ_beta_, pbias, L.mxfp8_slots,
@@ -361,17 +362,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                             Mmq::quantize(xn_, nullptr, mq_, gt, n_embd_, n_embd_, n, st_);
                         }
                         if (use_flat_swiglu) {
-                            if (!mmq_->mul_at_flat_swiglu(L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_,
-                                                          d_bounds_w, d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, n,
-                                                          hx_, ff, limit, 1.0f, 1.0f, es.gate, es.up, st_, d_tok_w)) {
-                                throw std::logic_error(
-                                    "moe_rows: mul_at_flat_swiglu failed for eligible NVFP4 GU+SwiGLU projection");
+                            if (!mmq_->mul_at_flat_swiglu(L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_, d_bounds_w,
+                                                          d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, n, hx_, ff,
+                                                          limit, 1.0f, 1.0f, es.gate, es.up, st_, d_tok_w, true)) {
+                                throw std::logic_error("moe_rows: mul_at_flat_swiglu failed for eligible NVFP4 layer");
                             }
                             Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, rr, st_);
                         } else {
                             if (!mmq_->mul_at_flat(L.all_slot0, L.d_all_slot_at, gt, ff2, n_embd_, mq_, d_bounds_w,
                                                    d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, nullptr, n, gu_, ff2,
-                                                   st_, d_tok_w)) {
+                                                   st_, d_tok_w, true)) {
                                 throw std::logic_error("moe_rows: mul_at_flat failed for eligible NVFP4 GU projection");
                             }
                             if (!Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, rr, limit, 1.0f, 1.0f,
@@ -381,9 +381,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                         }
                         if (!mmq_->mul_at_scatter_flat(L.all_slot0 + L.gu2(), L.d_all_slot_at, dt, n_embd_, ff, mq2_,
                                                        d_bounds_w, d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles,
-                                                       d_tok_w, d_row_w_w, rr, fo_, n_embd_, st_, nullptr)) {
-                            throw std::logic_error(
-                                "moe_rows: mul_at_scatter_flat failed for eligible NVFP4 down projection");
+                                                       d_tok_w, d_row_w_w, rr, fo_, n_embd_, st_, nullptr, true)) {
+                            throw std::logic_error("moe_rows: mul_at_scatter_flat failed for eligible NVFP4 layer");
                         }
                     }
                     stats_.batch_cached += rr;
@@ -397,6 +396,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 }
             }
         }
+        if (prompt_layout_trimmed_) ensure_untrimmed_prompt_buffers();
     }
 #endif
 #if defined(STRATA_GPU_METAL)

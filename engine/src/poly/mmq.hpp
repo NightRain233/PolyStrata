@@ -126,7 +126,7 @@ public:
     }
     bool mul_at_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
                      const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
-                     const int32_t* = nullptr) const {
+                     const int32_t* = nullptr, bool = false) const {
         return false;
     }
     bool mul_at_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
@@ -136,7 +136,7 @@ public:
     }
     bool mul_at_flat_swiglu(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                             const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
-                            const float*, const float*, void*, const int32_t* = nullptr) const {
+                            const float*, const float*, void*, const int32_t* = nullptr, bool = false) const {
         return false;
     }
     bool mul_at_flat_swiglu_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
@@ -146,7 +146,7 @@ public:
     }
     bool mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                              const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
-                             int64_t, void*, const int32_t* = nullptr) const {
+                             int64_t, void*, const int32_t* = nullptr, bool = false) const {
         return false;
     }
     bool mul_at_scatter_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
@@ -172,11 +172,12 @@ public:
                                      int64_t ld, int64_t rows, void* stream);
 
     /// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` indexed by expert ID `e` in `tiles`.
+    /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
     /// Returns false when unsupported on this backend, tensor type, shape, or arguments.
     bool mul_at_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq,
                      const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                      const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
-                     const int32_t* from = nullptr) const;
+                     const int32_t* from = nullptr, bool at_aligned16 = false) const;
 
     /// Blackwell sm_120a 128x128 planar-activation flattened-tile NVFP4 product at 64-bit byte offsets `at[e]`.
     /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
@@ -191,7 +192,7 @@ public:
                             const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
                             int max_tiles, int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale,
                             float u_scale, const float* g_scales, const float* u_scales, void* stream,
-                            const int32_t* from = nullptr) const;
+                            const int32_t* from = nullptr, bool at_aligned16 = false) const;
 
     /// Blackwell sm_120a 128x128 planar-activation paired Gate+Up product with fused FP32 SwiGLU + clamp epilogue.
     /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
@@ -207,7 +208,8 @@ public:
     bool mul_at_scatter_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
                              const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
                              int max_tiles, const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
-                             int64_t ld_dst, void* stream, const int32_t* from = nullptr) const;
+                             int64_t ld_dst, void* stream, const int32_t* from = nullptr,
+                             bool at_aligned16 = false) const;
 
     /// Blackwell sm_120a 128x128 planar-activation row_tile-major scatter-add NVFP4 Down projection.
     /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.

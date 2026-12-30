@@ -14,6 +14,16 @@
 
 namespace strata::poly {
 
+/// Pure policy gate for zero-permanent-VRAM on-the-fly `q8_planes -> G256` INT8 TC prefill on Ada `sm_89`.
+/// Strictly opt-in via `STRATA_POLY_Q8_PREFILL_GRP=256` (default OFF to preserve Q8_0 G32 accuracy on NVFP4 MoE
+/// models); also requires `STRATA_CUDA_AUTOTUNE != 0`, Ada `sm_89`, and non-capturing stream.
+inline constexpr bool dense_tc_sm89_onthefly_g256_eligible(bool is_sm89, bool autotune_on, int grp_env_mode,
+                                                           bool gemm_grp256_ok, int n, int n_in, int sum_n_out,
+                                                           bool recording) noexcept {
+    return is_sm89 && autotune_on && (grp_env_mode == 256) && gemm_grp256_ok && !recording &&
+           n >= 2048 && n_in >= 256 && (n_in % 256) == 0 && sum_n_out >= 1024;
+}
+
 class DenseTc {
 public:
     /// `keep_scratch`: reserve() may allocate the prompt scratch once and keep it (Qwen4, STRATA_POLY_DENSE_TC_KEEP=1;
@@ -164,7 +174,8 @@ public:
 
     /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
     bool has_scratch() const noexcept {
-        return (q8_req_w_ != nullptr || q8_req_sc_ != nullptr || q8_act_grp_ != nullptr) ||
+        return (q8_req_w_ != nullptr || q8_req_sc_ != nullptr || q8_act_grp_ != nullptr ||
+                q8_wgrp_scratch_ != nullptr) ||
                (q8_act_ != nullptr && q8_act_bytes_ > kept_q8_act_bytes_) ||
                (!kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr ||
                            q8_wscale_ != nullptr));
@@ -183,7 +194,11 @@ private:
     bool ensure_w(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act_grp(size_t bytes, void* stream) noexcept;
+    bool ensure_q8_wgrp(size_t bytes, void* stream) noexcept;
     bool ensure_q8_wscale(size_t bytes, void* stream) noexcept;
+    bool try_mul_q8_planes_sm89_g256(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                     int n_seg, int n_in, const float* x_or_null, int n, void* stream,
+                                     const bool* seg_bf16, const float* row_gate, bool single_out_bf16);
     bool can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept;
     bool ensure_q8_req(size_t w_bytes, size_t sc_bytes, void* stream) noexcept;
     bool mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
@@ -193,6 +208,7 @@ private:
     const uint16_t* find_pretransposed_scale(const void* w_planes) const noexcept;
 
     bool sm80_ = false;
+    bool sm89_ = false;
     bool keep_ = false;     // reserve() may keep the scratch (constructor)
     bool kept_ = false;     // it has: release() leaves it
     int note_bf16_in_ = 0;      // the widest matrix noted for the BF16 path (its activation rows)
@@ -231,6 +247,8 @@ private:
     int q8_act_grp_gsize_ = 0;
     int q8_act_grp_rows_ = 0;
     int q8_act_grp_cols_ = 0;
+    void* q8_wgrp_scratch_ = nullptr;
+    size_t q8_wgrp_scratch_bytes_ = 0;
 };
 
 }  // namespace strata::poly

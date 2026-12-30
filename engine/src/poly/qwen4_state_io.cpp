@@ -5248,4 +5248,39 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
     }
 }
 
+uint64_t Qwen4::estimate_solo_kv_vram_bytes(int max_ctx) const {
+    if (max_ctx <= 0 || n_kv_ <= 0 || head_dim_ <= 0) return 0;
+    const size_t ring = (opt_.kv_resident > 0 && opt_.kv_resident < max_ctx) ? (size_t) opt_.kv_resident : 0u;
+    const size_t kv_rows = ring > 0 ? ring : (size_t) max_ctx;
+    const size_t row_fp16 = (size_t) n_kv_ * (size_t) head_dim_ * sizeof(uint16_t);
+    const size_t codes_row = (size_t) n_kv_ * (size_t) head_dim_;
+    const size_t scales_row = (size_t) n_kv_ * (size_t) (head_dim_ / 32) * sizeof(uint16_t);
+    const size_t q4_row = (size_t) n_kv_ * (size_t) (head_dim_ / 32) * sizeof(block_q4_0);
+    const size_t nvfp4_row = nvfp4_kv() ? nvfp4_row_bytes() : 0u;
+    const size_t idx_row_b = idx_pool_block_bytes();
+    uint64_t total = 0;
+    for (const CacheSlot& S : slots_) {
+        if (S.il < 0 || (size_t) S.il >= blocks_.size() || !runs(S.il)) continue;
+        const Block& B = blocks_[(size_t) S.il];
+        if (B.gdn) continue;
+        if (nvfp4_kv()) {
+            total += static_cast<uint64_t>(kv_rows) * 2u * static_cast<uint64_t>(nvfp4_row);
+        } else if (opt_.kv_format == KvFmt::kQ4_0) {
+            total += static_cast<uint64_t>(kv_rows) * 2u * static_cast<uint64_t>(codes_row + scales_row);
+            if (ring == 0 || kv_staged_) {
+                total += static_cast<uint64_t>(kv_rows) * 2u * static_cast<uint64_t>(q4_row);
+            }
+        } else if (opt_.kv_format == KvFmt::kQ8_0 || k8v4_kv()) {
+            total += static_cast<uint64_t>(kv_rows) * 2u * static_cast<uint64_t>(codes_row + scales_row);
+        } else {
+            total += static_cast<uint64_t>(kv_rows) * 2u * static_cast<uint64_t>(row_fp16);
+        }
+        if (B.idx_block > 0) {
+            const size_t n_blocks = ((size_t) max_ctx + (size_t) B.idx_block - 1u) / (size_t) B.idx_block;
+            total += static_cast<uint64_t>(n_blocks) * static_cast<uint64_t>(idx_row_b);
+        }
+    }
+    return total;
+}
+
 }  // namespace strata::poly

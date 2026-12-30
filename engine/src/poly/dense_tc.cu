@@ -304,11 +304,13 @@ bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, f
 
 DenseTc::DenseTc(bool keep_scratch) noexcept {
 #if !defined(STRATA_USE_HIP)
-    int dev = 0, major = 0;
+    int dev = 0, major = 0, minor = 0;
     if (cudaGetDevice(&dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
         major >= 8) {
         sm80_ = true;
+        sm89_ = (major == 8 && minor == 9);
         keep_ = keep_scratch;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(16) << 30)) {
@@ -525,6 +527,95 @@ bool DenseTc::ensure_q8_act_grp(size_t bytes, void* stream) noexcept {
     return ok;
 }
 
+bool DenseTc::ensure_q8_wgrp(size_t bytes, void* stream) noexcept {
+    constexpr size_t kQ8WGrpCapBytes = size_t(32) << 20;  // 32 MiB transient cap (0 B permanent / Decode VRAM)
+    if (bytes == 0 || bytes > kQ8WGrpCapBytes) return false;
+    return ensure_scratch_buf(q8_wgrp_scratch_, q8_wgrp_scratch_bytes_, bytes, /*kept=*/false, stream);
+}
+
+bool DenseTc::try_mul_q8_planes_sm89_g256(const void* const* ws, const float* scales, const int* n_outs,
+                                          float* const* ys, int n_seg, int n_in, const float* x_or_null, int n,
+                                          void* stream, const bool* seg_bf16, const float* row_gate,
+                                          bool single_out_bf16) {
+#if !defined(STRATA_USE_HIP)
+    if (!sm89_ || !prefill_grp_map_.empty()) return false;
+    int sum_n_out = 0;
+    for (int i = 0; i < n_seg; ++i) {
+        if (!ws[i] || !ys[i] || n_outs[i] < 32 || (reinterpret_cast<uintptr_t>(ws[i]) & 15u) != 0u) return false;
+        sum_n_out += n_outs[i];
+    }
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool recording = (cudaStreamIsCapturing(cs(stream), &cap_st) != cudaSuccess) ||
+                           (cap_st != cudaStreamCaptureStatusNone);
+    if (!dense_tc_sm89_onthefly_g256_eligible(sm89_, cuda_detail::cuda_autotune_enabled(),
+                                              prefill_q8::q8_prefill_grp_explicit_mode(),
+                                              prefill_q8::gemm_grp_supported(256), n, n_in, sum_n_out, recording)) {
+        return false;
+    }
+
+    constexpr size_t kQ8WGrpCapBytes = size_t(32) << 20;
+    const auto align16 = [](size_t v) noexcept { return (v + 15u) & ~size_t(15u); };
+    size_t c_off[prefill_q8::kMaxSegments] = {};
+    size_t sc_off[prefill_q8::kMaxSegments] = {};
+    size_t total_w = 0;
+    for (int i = 0; i < n_seg; ++i) {
+        const size_t cb = static_cast<size_t>(n_outs[i]) * static_cast<size_t>(n_in);
+        const size_t scb = prefill_q8::scale_plane_bytes_grp(n_outs[i], n_in, 256);
+        if (cb == 0 || scb == 0) return false;
+        total_w = align16(total_w);
+        c_off[i] = total_w;
+        total_w = align16(total_w + cb);
+        sc_off[i] = total_w;
+        total_w = align16(total_w + scb);
+        if (total_w > kQ8WGrpCapBytes) return false;
+    }
+    const size_t need_act = prefill_q8::act_bytes_grp(n, n_in, 256);
+    if (need_act == 0 || !ensure_q8_wgrp(total_w, stream)) return false;
+
+    if (x_or_null != nullptr) {
+        if (!ensure_q8_act_grp(need_act, stream)) return false;
+        q8_act_grp_epoch_ = 0;
+        q8_act_grp_gsize_ = 0;
+        q8_act_grp_rows_ = 0;
+        q8_act_grp_cols_ = 0;
+        prefill_q8::quantize_f32_grp(x_or_null, n, n_in, n_in, 256, q8_act_grp_, stream);
+    } else {
+        const bool act_ready = (q8_act_grp_ != nullptr && q8_act_grp_epoch_ != 0 &&
+                                q8_act_grp_epoch_ == q8_act_epoch_ && q8_act_grp_gsize_ == 256 &&
+                                q8_act_grp_rows_ == n && q8_act_grp_cols_ == n_in);
+        if (!act_ready) {
+            if (!ensure_q8_act_grp(need_act, stream)) return false;
+            if (!prefill_q8::repack_act_b32_to_grp_sm80(q8_act_, n, n_in, 256, q8_act_grp_, stream)) return false;
+            q8_act_grp_epoch_ = q8_act_epoch_;
+            q8_act_grp_gsize_ = 256;
+            q8_act_grp_rows_ = n;
+            q8_act_grp_cols_ = n_in;
+        }
+    }
+
+    uint8_t* wbase = static_cast<uint8_t*>(q8_wgrp_scratch_);
+    prefill_q8::Segment segs[prefill_q8::kMaxSegments];
+    for (int i = 0; i < n_seg; ++i) {
+        int8_t* dst_c = reinterpret_cast<int8_t*>(wbase + c_off[i]);
+        uint16_t* dst_sc = reinterpret_cast<uint16_t*>(wbase + sc_off[i]);
+        if (!prefill_q8::repack_q8_planes_to_grp_sm80(ws[i], n_outs[i], n_in, 256, dst_c, dst_sc, stream)) {
+            return false;
+        }
+        const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
+        segs[i] = {dst_c, n_outs[i], dst_sc, ys[i], n_outs[i], scales[i], (n_seg == 1 ? row_gate : nullptr), epi_ov};
+    }
+    const prefill_q8::Epilogue epi =
+        (n_seg == 1 && single_out_bf16) ? prefill_q8::Epilogue::StoreBF16 : prefill_q8::Epilogue::Store;
+    if (!prefill_q8::gemm_grp_segmented(segs, n_seg, n_in, q8_act_grp_, n, 256, epi, stream)) return false;
+    if (x_or_null != nullptr) ++q8_act_epoch_;
+    return true;
+#else
+    (void) ws; (void) scales; (void) n_outs; (void) ys; (void) n_seg; (void) n_in; (void) x_or_null; (void) n;
+    (void) stream; (void) seg_bf16; (void) row_gate; (void) single_out_bf16;
+    return false;
+#endif
+}
+
 bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
     return ensure_scratch_buf(q8_wscale_, q8_wscale_bytes_, bytes, kept_, stream);
 }
@@ -654,6 +745,11 @@ void DenseTc::release() noexcept {
         cudaFree(q8_act_grp_);
         q8_act_grp_ = nullptr;
         q8_act_grp_bytes_ = 0;
+    }
+    if (q8_wgrp_scratch_) {
+        cudaFree(q8_wgrp_scratch_);
+        q8_wgrp_scratch_ = nullptr;
+        q8_wgrp_scratch_bytes_ = 0;
     }
     // Requantized weight tiles are ALWAYS temporary prefill scratch (0 bytes permanent Decode VRAM),
     // even when reserve() kept the small activation/BF16 buffers (kept_ == true).
@@ -968,6 +1064,11 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
         }
     }
 
+    // Path A2: Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 INT8 TC prefill (n >= 2048).
+    if (try_mul_q8_planes_sm89_g256(ws, scales, n_outs, ys, n_seg, n_in, x, n, stream, seg_bf16, nullptr, false)) {
+        return true;
+    }
+
     const uint16_t* pre_sc[prefill_q8::kMaxSegments] = {};
     size_t off[prefill_q8::kMaxSegments] = {};
     size_t total_sc = 0;
@@ -1059,6 +1160,11 @@ bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* s
         }
     }
 
+    // Path B2: Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 (epoch-cached q8_act_grp_, n >= 2048).
+    if (try_mul_q8_planes_sm89_g256(ws, scales, n_outs, ys, n_seg, n_in, nullptr, n, stream, seg_bf16, nullptr, false)) {
+        return true;
+    }
+
     const uint16_t* pre_sc[prefill_q8::kMaxSegments] = {};
     size_t off[prefill_q8::kMaxSegments] = {};
     size_t total_sc = 0;
@@ -1143,6 +1249,11 @@ bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_i
                     }
                 }
             }
+        }
+        // Path B2 (single wide matrix): Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 (n >= 2048).
+        if (try_mul_q8_planes_sm89_g256(&w, &scale, &n_out, &y, 1, n_in, nullptr, n, stream, nullptr, row_gate,
+                                        out_bf16)) {
+            return true;
         }
         const uint16_t* sc_t = find_pretransposed_scale(w);
         if (!sc_t) {
@@ -1406,6 +1517,10 @@ bool DenseTc::mul_pair(void* blas,
         prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
         auto run_q8_native = [&](int ty, const void* w, float sc, int n_out, float* y) -> bool {
             if (ty == kTypeQ8Planes_Id) {
+                if (try_mul_q8_planes_sm89_g256(&w, &sc, &n_out, &y, 1, n_in, nullptr, n, stream, nullptr, nullptr,
+                                                false)) {
+                    return true;
+                }
                 const uint16_t* sc_t = find_pretransposed_scale(w);
                 if (!sc_t) {
                     prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),

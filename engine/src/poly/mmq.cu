@@ -189,19 +189,19 @@ bool Mmq::nvfp4_group_route(const int32_t*, const float*, const float*, int, int
 }
 
 bool Mmq::mul_at_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
-                      const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*, const int32_t*) const {
+                      const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*, const int32_t*, bool) const {
     return false;
 }
 
 bool Mmq::mul_at_flat_swiglu(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                              const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
-                             const float*, const float*, void*, const int32_t*) const {
+                             const float*, const float*, void*, const int32_t*, bool) const {
     return false;
 }
 
 bool Mmq::mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                               const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
-                              int64_t, void*, const int32_t*) const {
+                              int64_t, void*, const int32_t*, bool) const {
     return false;
 }
 

@@ -10833,68 +10833,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
 // expert cache gives up (its least used experts) when the card has not that much free; narrow_stage() gives it
 // back.  VRAM the card does not give leaves the buffer as it was.
 // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
-// the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
-// the start, so the first prompt takes it here.
-size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
-    cap_rows = std::clamp(cap_rows, std::min(rows_, kStageRows), std::max(rows_, 1));
-    size_t cap_batch_floats = 0;
-    if (two_scratch_) {
-        float* const prev_scratch = scratch_;
-        const int prev_buf_rows = buf_rows_;
-        const size_t prev_at = scratch_at_;
-        const bool was_batch = prompt_scratch_;
-        scratch_ = nullptr;
-        buf_rows_ = cap_rows;
-        scratch_at_ = 0;
-        shared_scratch();
-        assign_scratch();
-        cap_batch_floats = scratch_at_;
-        scratch_ = prev_scratch;
-        buf_rows_ = prev_buf_rows;
-        scratch_at_ = prev_at;
-        if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
-    }
-    const size_t rr = (size_t) cap_rows * (size_t) n_used_;
-    const bool custom_moe = custom_moe_in_head();
-    const size_t rr_buf = custom_moe ? 0 : rr;
-    const size_t extra_b = prompt_extra_bytes(true);
-    const size_t sizes[] = {
-        rr_buf * 2 * (size_t) n_ff_exp_ * sizeof(float),
-        rr_buf * (size_t) n_ff_exp_ * sizeof(float),
-        rr_buf * (size_t) n_embd_ * sizeof(float),
-        rr * sizeof(float),
-        custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_embd_),
-        custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
-        prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
-        Mmq::q8_bytes(cap_rows, prompt_q_max_),
-        two_scratch_ ? cap_batch_floats * sizeof(float) : 0,
-        extra_b,
-    };
-    size_t at[10], total = 0;
-    for (int i = 0; i < 10; ++i) {
-        at[i] = total;
-        total += (sizes[i] + 255) / 256 * 256;
-    }
-    if (assign && prompt_map_.base) {
-        uint8_t* const base = (uint8_t*) prompt_map_.base;
-        gu_ = (float*) (base + at[0]);
-        hx_ = (float*) (base + at[1]);
-        dx_ = (float*) (base + at[2]);
-        hf_ = (float*) (base + at[3]);
-        mq_ = base + at[4];
-        mq2_ = base + at[5];
-        mqu_ = prompt_mixed_tiles_ ? base + at[6] : nullptr;
-        mqx_ = base + at[7];
-        mqx_bytes_ = sizes[7];
-        prompt_cap_rows_ = cap_rows;
-        if (two_scratch_) {
-            scratch_batch_ = (float*) (base + at[8]);
-            use_scratch(prompt_scratch_);
-        }
-        if (extra_b > 0) set_prompt_extra(base + at[9], extra_b);
-    }
-    return total;
-}
+// Engine::layout_prompt_buffers() is defined in engine_state_io.cpp.
 
 size_t Engine::reclaimable_cache_headroom() {
     const size_t slack = std::max(kArenaPiece, 2 * kv_step_bytes());
@@ -10954,20 +10893,46 @@ void Engine::take_prompt(int need_rows) {
             want_rows = std::clamp((need_rows + 255) / 256 * 256, std::min(rows_, 256), rows_);
         if (!prompt_lent_ && prompt_cap_rows_ > want_rows) want_rows = prompt_cap_rows_;
     }
-    const size_t want_bytes = prompt_lends_ ? layout_prompt_buffers(want_rows, false) : prompt_bytes_;
-    const bool need_prompt = prompt_lends_ && (prompt_lent_ || prompt_map_.mapped < want_bytes);
+    bool want_trimmed = prompt_lends_ && nvfp4_ada_prompt_trim_eligible();
+    size_t want_bytes = prompt_lends_ ? layout_prompt_buffers(want_rows, false) : prompt_bytes_;
+    bool need_prompt = prompt_lends_ && (prompt_lent_ || prompt_map_.mapped < want_bytes);
+    bool need_relayout =
+        prompt_lends_ && (prompt_cap_rows_ != want_rows || prompt_layout_trimmed_ != want_trimmed);
     if (!need_prompt && !work_lent_) {
-        if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
+        if (need_relayout) {
+            if (want_trimmed && !prompt_layout_trimmed_) reclaim_nvfp4_ada_trimmed_prompt_vram(want_rows);
+            else layout_prompt_buffers(want_rows, true);
+        }
         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
         return;
     }
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "a prompt's buffers");
     sync_st("a prompt's buffers");
     const size_t grain = pool_on_ ? pg_ : grain_;
-    const size_t target_prompt = up_to(want_bytes, grain);
+    size_t target_prompt = up_to(want_bytes, grain);
     const size_t cur_prompt = prompt_lent_ ? 0 : prompt_map_.mapped;
     const size_t mine = need_prompt && target_prompt > cur_prompt ? target_prompt - cur_prompt : 0;
-    const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
+    size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
+    const auto recheck_untrimmed_after_shrink = [&] {
+        if (!want_trimmed || nvfp4_ada_prompt_trim_eligible()) return;
+        want_trimmed = false;
+        want_bytes = layout_prompt_buffers(want_rows, false, /*force_untrimmed=*/true);
+        const size_t new_target_prompt = up_to(want_bytes, grain);
+        if (new_target_prompt > target_prompt) {
+            const size_t extra = new_target_prompt - target_prompt;
+            target_prompt = new_target_prompt;
+            want += extra;
+            if (exp_ && !freeze_experts_) {
+                const size_t had_e = expert_cache_bytes();
+                shrink_cache(extra);
+                held_is_budget();
+                const size_t now_e = expert_cache_bytes();
+                prompt_cut_ += had_e > now_e ? had_e - now_e : 0;
+            }
+        }
+        need_prompt = prompt_lends_ && (prompt_lent_ || prompt_map_.mapped < want_bytes);
+        need_relayout = true;
+    };
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
@@ -10983,6 +10948,7 @@ void Engine::take_prompt(int need_rows) {
         held_is_budget();
         const size_t now = expert_cache_bytes();
         prompt_cut_ += had > now ? had - now : 0;
+        recheck_untrimmed_after_shrink();
     }
     if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
         size_t claimed = 0;
@@ -11011,7 +10977,7 @@ void Engine::take_prompt(int need_rows) {
             prompt_lent_ = false;
             on_prompt_mapped();
         }
-        if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
+        if (need_relayout) layout_prompt_buffers(want_rows, true);
         if (work_lent_) {
             if (work_map_.mapped < work_bytes_)
                 vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
@@ -11042,6 +11008,7 @@ void Engine::take_prompt(int need_rows) {
             note_mapped();
             throw;
         }
+        recheck_untrimmed_after_shrink();
         std::fprintf(stderr, "strata-poly: %s with %zu MiB free by cudaMemGetInfo: the expert cache %d -> %d experts\n",
                      e.what(), free_now >> 20, had, cached_);
         try {
@@ -15325,6 +15292,7 @@ void Engine::load(const Options& o) {
         if (sprof) sprof_df2_load_ms = sprof_ms(t_df2, std::chrono::steady_clock::now());
     }
     maybe_promote_muse_prompt_batch();
+    maybe_promote_nvfp4_ada_solo_prompt_batch();
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
@@ -15447,6 +15415,7 @@ void Engine::load(const Options& o) {
                 reserve_mib_, default_reserve_mib(cur_total, ram_tight_), early_vram_reserve_cap_mib,
                 final_d.vram_reserve_cap_mib, all_cached(), opt_.vram_reserve_mib >= 0);
         }
+        reclaim_nvfp4_ada_trimmed_prompt_vram();
         if (cuda_tier_is_root && early_pb_promoted && final_d.default_prompt_batch == 0 &&
             final_d.default_solo_prompt_batch == 0) {
             std::fprintf(stderr,
@@ -24632,11 +24601,12 @@ void Engine::run(const int32_t* tokens, int n) {
     // or h_at_ (replay == false && !tree_verify_), and begin_step()/prepare_ple() synchronizes h_ple_emb_ via
     // ev_ple_/ev_ple_used_. Waiting only on ev_hr_ before overwriting h_tok_ids_ overlaps CPU setup with the
     // previous chunk's tail GPU layers with zero numerical change.
+    const bool cuda_1s_pp_embed = !gpu_embed_eligible && check_run_cuda_1s_pingpong_embed(tokens, n);
     const bool skipped_muse_sync = check_run_muse_skip_sync(tokens, n);
     const bool skip_run_sync =
         in_read_ && all_cached() && !pass_ && !next_ && !split_ && !opt_.dump && n_swap_ == 0 &&
         !block_pass_ && n >= kStageRows && !windowed_ && !ro_verify_ && !tree_verify_ && !tree16_verify_ &&
-        in_pass_mark_row_ == 0 && gpu_embed_eligible;
+        in_pass_mark_row_ == 0 && (gpu_embed_eligible || cuda_1s_pp_embed);
     if (!skip_run_sync && !skipped_muse_sync) sync_st("eval");
 #else
     const bool skipped_muse_sync = check_run_muse_skip_sync(tokens, n);
@@ -24725,6 +24695,7 @@ void Engine::run(const int32_t* tokens, int n) {
         mark_hr_copy();
         engine_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_,
                             streams(), n, embed_scale(), st_);
+    } else if (cuda_1s_pp_embed && try_run_cuda_1s_pingpong_embed(tokens, n)) {
     } else {
 #elif !defined(STRATA_GPU_SYCL)
     if (!try_run_muse_gpu_embed(tokens, n, skipped_muse_sync)) {

@@ -3356,6 +3356,8 @@ protected:
     bool prompt_mixed_tiles_ = false;
     bool prompt_init_mapped_ = false;
     bool prompt_lends_ = false, prompt_lent_ = false;
+    bool prompt_layout_trimmed_ = false;
+    bool prompt_trim_disabled_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
     Mapped work_map_;
@@ -3368,7 +3370,16 @@ protected:
     bool mmq_work_wide_steps_ = false;
     int mmq_work_output_rows_ = 0;
 #endif
-    size_t layout_prompt_buffers(int cap_rows, bool assign);
+    size_t layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed = false);
+    bool nvfp4_ada_moe_layers_ok() const noexcept;
+    bool nvfp4_ada_prompt_trim_eligible() const noexcept;
+    void ensure_untrimmed_prompt_buffers();
+    void reclaim_nvfp4_ada_trimmed_prompt_vram(int cap_rows = 0);
+    void maybe_promote_nvfp4_ada_solo_prompt_batch();
+    virtual uint64_t estimate_solo_kv_vram_bytes(int max_ctx) const;
+    float* acquire_hr_pingpong_slot(int n, void*& out_ev);
+    bool check_run_cuda_1s_pingpong_embed(const int32_t* tokens, int n) const;
+    bool try_run_cuda_1s_pingpong_embed(const int32_t* tokens, int n);
     size_t reclaimable_cache_headroom();
     void take_prompt(int need_rows = 0);
     void lend_prompt();
