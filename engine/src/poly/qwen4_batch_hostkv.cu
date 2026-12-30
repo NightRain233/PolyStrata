@@ -1,10 +1,12 @@
-// src/poly/qwen4_batch_hostkv.cu - Opt-in batched multi-sequence shared host-KV store & translation
-// (STRATA_POLY_BATCH_HK_SEG=1, default OFF, 100% lossless bit-exact parity with per-sequence host-KV).
+// src/poly/qwen4_batch_hostkv.cu - Batched multi-sequence shared host-KV store & translation
+// (STRATA_POLY_BATCH_HK_SEG; auto-active on verified Linux 96 GiB Blackwell hosts, opt-in elsewhere,
+// 100% lossless bit-exact parity with per-sequence host-KV).
 //
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build the same sources.
 // Every kernel is engineered for zero local-memory spills and zero stack frame usage, and reads all
 // per-step sequence/position metadata from device buffers (`at`, optional `d_row_map`, `d_seq_epoch`,
 // fixed-address `seq_host_chunks`) so the entire decode step stays CUDA Graph capturable.
+#include "cuda_hw_topo.hpp"
 #include "hk_chunked_mirror.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
@@ -571,9 +573,13 @@ hk_unmark_seqs_kernel(Q4HkBatchScratch S, int rows) {
 
 bool q4_batch_hk_seg_enabled() noexcept {
     const int ov = g_batch_hk_seg_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov > 0;
-    static const bool env_on = (env::env_tri("STRATA_POLY_BATCH_HK_SEG") == 1);
-    return env_on;
+    static const int env_v = env::env_tri("STRATA_POLY_BATCH_HK_SEG");
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const bool tier_def = cuda_detail::active_cuda_tier_defaults().cuda_batch_hk_seg;
+#else
+    const bool tier_def = false;
+#endif
+    return cuda_detail::resolve_cuda_batch_hk_seg_enabled(ov, env_v, tier_def);
 }
 
 void q4_batch_hk_seg_override(int mode) noexcept {

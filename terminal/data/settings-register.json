@@ -47752,8 +47752,14 @@
    ],
    "reads": [
     {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 7899,
+     "backend": "cuda-hip",
+     "fn": "env_tri"
+    },
+    {
      "file": "engine/src/poly/qwen4_batch_hostkv.cu",
-     "line": 579,
+     "line": 576,
      "backend": "cuda-hip",
      "fn": "env_tri"
     }
@@ -47772,9 +47778,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly/qwen4",
-   "note": "Default OFF (0); set =1 to enable batched multi-sequence shared host-KV store, translation, multi-seg attention, and indirect CUDA graph capture for Qwen4 (--batch > 0 + --kv-block-cache). Unset or =0 keeps the byte-identical per-sequence host-KV path with 0 extra allocation.",
+   "note": "Default ON on verified Linux 96 GiB Blackwell hosts (sm120-96g-linux under --batch > 0 + --kv-block-cache, !is_muse_glimmer && !dump) when STRATA_CUDA_AUTOTUNE is enabled; set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back to the byte-identical per-sequence host-KV path (0 extra allocation). Opt-in (=1) on other CUDA tiers and HIP.",
    "retire_after": "",
    "retired_in": ""
   },

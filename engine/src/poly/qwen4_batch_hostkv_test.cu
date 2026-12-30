@@ -2,7 +2,7 @@
 // opt-in batched multi-sequence shared host-KV (STRATA_POLY_BATCH_HK_SEG=1; qwen4_batch_hostkv.cu).
 //
 // Verifies:
-//  1) Default-OFF env/override lifecycle (q4_batch_hk_seg_enabled / q4_batch_hk_seg_override).
+//  1) Env/override/tier-default lifecycle (q4_batch_hk_seg_enabled / q4_batch_hk_seg_override / cuda_batch_hk_seg).
 //  2) Bit-exact parity of q4_hk_store_mirror_seqs() vs per-sequence store + chunked mirror across ALL 5 KV
 //     formats (nvfp4, fp16, q8_0, q4_0, k8v4), chunk-8192 boundaries, ring wraparound, 32 & 64 sequences,
 //     and direct vs indirect d_row_map + row_off.
@@ -16,6 +16,7 @@
 //     - single-sequence epoch invalidation (q4_hk_set_epoch) preserving other sequences' cache hits,
 //     - direct & d_row_map indirect CUDA/HIP Graph capture + multi-step replay with changing d_row_map,
 //       changing `at`, and lazy 8192-row chunk growth between replays.
+#include "cuda_hw_topo.hpp"
 #include "hk_chunked_mirror.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
@@ -536,7 +537,8 @@ struct SharedKvArena {
 
 void test_env_override_lifecycle() {
     q4_batch_hk_seg_override(-1);
-    const bool expect_env = (env::env_tri("STRATA_POLY_BATCH_HK_SEG") == 1);
+    const int env_v = env::env_tri("STRATA_POLY_BATCH_HK_SEG");
+    const bool expect_env = (env_v == 1);
     REQUIRE(q4_batch_hk_seg_enabled() == expect_env, "env default check failed");
     q4_batch_hk_seg_override(1);
     REQUIRE(q4_batch_hk_seg_enabled(), "override(1) must enable");
@@ -544,7 +546,22 @@ void test_env_override_lifecycle() {
     REQUIRE(!q4_batch_hk_seg_enabled(), "override(0) must disable");
     q4_batch_hk_seg_override(-1);
     REQUIRE(q4_batch_hk_seg_enabled() == expect_env, "override(-1) must restore env");
-    std::printf("[PASS] env & override lifecycle (default OFF verified)\n");
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    cuda_detail::reset_active_cuda_tier_defaults();
+    REQUIRE(q4_batch_hk_seg_enabled() == expect_env, "baseline tier default mismatch");
+    cuda_detail::CudaTierDefaults d{};
+    d.cuda_batch_hk_seg = true;
+    cuda_detail::set_active_cuda_tier_defaults(d);
+    const bool expect_with_tier = (env_v >= 0) ? (env_v != 0) : true;
+    REQUIRE(q4_batch_hk_seg_enabled() == expect_with_tier, "tier default activation / env precedence mismatch");
+    q4_batch_hk_seg_override(0);
+    REQUIRE(!q4_batch_hk_seg_enabled(), "override(0) must disable even when tier default is ON");
+    q4_batch_hk_seg_override(-1);
+    REQUIRE(q4_batch_hk_seg_enabled() == expect_with_tier, "override(-1) must restore tier/env state");
+    cuda_detail::reset_active_cuda_tier_defaults();
+    REQUIRE(q4_batch_hk_seg_enabled() == expect_env, "reset_active_cuda_tier_defaults() must restore baseline");
+#endif
+    std::printf("[PASS] env, override & tier-default lifecycle\n");
 }
 
 void test_store_mirror_all_formats(cudaStream_t st) {

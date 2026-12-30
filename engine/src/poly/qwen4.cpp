@@ -7894,9 +7894,10 @@ void Qwen4::on_loaded() {
                "batch host-KV mark");
             sync_st("batch host-KV init");
             std::fprintf(stderr,
-                         "strata-poly: Qwen4 batch host-KV seg: active (max_chunk=%d, mark=%.1f MiB, "
-                         "STRATA_POLY_BATCH_HK_SEG=1)\n",
-                         hk_batch_max_rows_, (double) (mark_elems * sizeof(int32_t)) / 1048576.0);
+                         "strata-poly: Qwen4 batch host-KV seg: active (max_chunk=%d, mark=%.1f MiB, %s)\n",
+                         hk_batch_max_rows_, (double) (mark_elems * sizeof(int32_t)) / 1048576.0,
+                         (env::env_tri("STRATA_POLY_BATCH_HK_SEG") == 1) ? "STRATA_POLY_BATCH_HK_SEG=1"
+                                                                         : "CUDA tier default");
         }
     }
 #endif
@@ -14099,7 +14100,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         return;
     }
 
-    // Opt-in batched multi-sequence shared host-KV path (STRATA_POLY_BATCH_HK_SEG=1, default OFF):
+    // Batched multi-sequence shared host-KV path (STRATA_POLY_BATCH_HK_SEG; auto-active on verified 96 GiB Blackwell):
     // replaces the serial per-sequence host-KV loop with batched store+mirror, batched QSA score/top-k,
     // batched shared block-cache translation, and batched multi-seg attention (+ fused gate & Q8_1 quant).
     if (!basinkv_on() && batch_hostkv_on() && q4_batch_hk_seg_enabled() && B.idx_block > 0 &&
@@ -14160,35 +14161,25 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 for (int r = 0; r < cm; ++r) out_map.slot[r] = (uint8_t) rows_of_[c0 + r].seq;
             };
 
-            // Stage 1: QSA indexer projections + batched pool update.
-            if (store_only) {
-                lin(B.idx_k_proj, xn_, idx_kraw_, n);
-            } else {
-                lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
-            }
-            for (int c0 = 0; c0 < n; c0 += kQsaSegMaxRows) {
-                const int cm = std::min(kQsaSegMaxRows, n - c0);
-                QsaSegRowMap chunk_map{};
-                const QsaSegRowMap* d_rm_c = nullptr;
-                prepare_chunk_map(c0, cm, chunk_map, d_rm_c);
-                q4_idx_store_pool_seg(idx_kraw_ + (size_t) c0 * (size_t) idx_dim_, fp(B.idx_k_norm), layer_slots,
-                                      chunk_map, at + 2 * c0, idx_dim_, B.idx_block, n_rot_, theta_scale_,
-                                      sections_, cm, rms_eps_, st_, d_rm_c, idx_pool_fp16());
-            }
-
-            // Stage 2: Q/K/V projections + RoPE + fused multi-seq VRAM ring & chunked host mirror store.
+            // Stage 1/2: 5-way Q/K/V + indexer projections, RoPE, and fused batched idx-pool + host-KV mirror store.
             const void* const seg_attn_xq = attn_xq_skipped_ ? nullptr : xq_;
-            if (!store_only) {
-                const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
-                float* ys3[3] = {qg_, kraw_, v_};
-                if (!lin_mixed(ws3, ys3, 3, n)) {
-                    lin(B.wq, xn_, qg_, n, seg_attn_xq);
-                    lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, seg_attn_xq);
+            if (store_only) {
+                lin(B.idx_k_proj, xn_, idx_kraw_, n, seg_attn_xq);
+                lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, seg_attn_xq);
+            } else {
+                const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
+                float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
+                if (!lin_mixed(ws5, ys5, 5, n)) {
+                    const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+                    float* ys3[3] = {qg_, kraw_, v_};
+                    if (!lin_mixed(ws3, ys3, 3, n)) {
+                        lin(B.wq, xn_, qg_, n, seg_attn_xq);
+                        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, seg_attn_xq);
+                    }
+                    lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, seg_attn_xq);
                 }
                 head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_,
                                     theta_scale_, n, rms_eps_, st_, sections_, at + 1);
-            } else {
-                lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, seg_attn_xq);
             }
             head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_,
                                 theta_scale_, n, rms_eps_, st_, sections_, at + 1);
@@ -14205,6 +14196,9 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 QsaSegRowMap chunk_map{};
                 const QsaSegRowMap* d_rm_c = nullptr;
                 prepare_chunk_map(c0, cm, chunk_map, d_rm_c);
+                q4_idx_store_pool_seg(idx_kraw_ + (size_t) c0 * (size_t) idx_dim_, fp(B.idx_k_norm), layer_slots,
+                                      chunk_map, at + 2 * c0, idx_dim_, B.idx_block, n_rot_, theta_scale_,
+                                      sections_, cm, rms_eps_, st_, d_rm_c, idx_pool_fp16());
                 q4_hk_store_mirror_seqs(k_ + (size_t) c0 * kv, v_ + (size_t) c0 * kv, hk_layer_desc, chunk_map,
                                         at + 2 * c0, store_kv_mode, n_kv_, head_dim_, ring, cm, st_, d_rm_c, 0);
             }

@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (597)
+## Switches you can turn on (596)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -367,7 +367,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_AUTO_PLE_DIRECT` | text | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_DECODE_CAP_MS` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_DF2_CONF_CUT` | on / off | Mac | - |
-| `STRATA_POLY_BATCH_HK_SEG` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_INTERLEAVE_FAIR` | on / off | NVIDIA and AMD, Intel Arc, Mac | - |
 | `STRATA_POLY_BATCH_MINI_TREE_WIDTH` | number | Mac | - |
 | `STRATA_POLY_BATCH_MTP_CAP` | number | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
@@ -615,7 +614,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (563)
+## Switches that go back to earlier behaviour (564)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -934,6 +933,7 @@ version made it the default.
 | `STRATA_POLY_BATCH_DF2_IN_PREFILL` | text | NVIDIA and AMD, Mac | - | - |
 | `STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL` | text | NVIDIA and AMD, Mac | - | - |
 | `STRATA_POLY_BATCH_FIXED_GRAPH` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_POLY_BATCH_HK_SEG` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_BATCH_KV_F16` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_BATCH_MINI_TREE` | on / off | Mac | - | - |
 | `STRATA_POLY_BATCH_MINI_TREE_M` | number | Mac | - | - |
