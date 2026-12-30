@@ -1758,10 +1758,141 @@ int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap)
 #endif
 
 int Engine::resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on,
-                                      int auto_solo_pb, uint64_t post_weight_free_bytes) noexcept {
+                                      int auto_solo_pb, uint64_t post_weight_free_bytes,
+                                      uint64_t est_kv_bytes) noexcept {
     return cuda_detail::resolve_cuda_prompt_batch_value(
         opt.prompt_batch, opt.prompt_batch_explicit, opt.dump, opt.max_context, auto_pb, autotune_on,
-        opt.batch, auto_solo_pb, post_weight_free_bytes);
+        opt.batch, auto_solo_pb, post_weight_free_bytes, est_kv_bytes);
+}
+
+int Engine::resolve_cuda_prompt_batch_for_load(uint64_t gpu_weight_bytes, uint64_t early_free_bytes,
+                                               uint64_t early_total_bytes, int auto_pb, bool autotune_on,
+                                               int auto_solo_pb, bool idx_pool_fp16) const noexcept {
+    const uint64_t draft_weight_bytes = static_cast<uint64_t>(dg_ ? dg_->bytes() : 0u);
+    bool ram_tight_pred = false;
+    if (opt_.vram_reserve_mib < 0) {
+        const uint64_t ram = static_cast<uint64_t>(ram_available());
+        const uint64_t files = cuda_detail::detail::sat_add_u64(
+            static_cast<uint64_t>(gg_ ? gg_->bytes() : 0u), draft_weight_bytes);
+        ram_tight_pred = ram > 0u && cuda_detail::detail::sat_add_u64(files, uint64_t(5) << 30) > ram;
+    }
+    const uint64_t post_weight_free = cuda_detail::compute_cuda_early_post_weight_free_bytes(
+        early_free_bytes, early_total_bytes, gpu_weight_bytes, draft_weight_bytes,
+        opt_.vram_reserve_mib, opt_.max_vram_mib, ram_tight_pred);
+
+    uint64_t est_kv_bytes = 0u;
+    if (cuda_detail::has_cuda_early_external_drafter(
+            !opt_.draft_model.empty(), dg_ != nullptr, opt_.draft, opt_.window, !opt_.dmtp_dir.empty(),
+            strata::poly::env::env_nonempty_str("STRATA_POLY_DMTP_DIR") != nullptr)) {
+        est_kv_bytes = ~uint64_t(0);
+    } else if (gg_) {
+        try {
+            const MetaValue* blk_v = meta_in(*gg_, "block_count");
+            if (blk_v && blk_v->u > 0u && blk_v->u <= static_cast<uint64_t>(INT_MAX)) {
+                const int block_count = static_cast<int>(blk_v->u);
+                const MetaValue* nextn_v = meta_in(*gg_, "nextn_predict_layers");
+                const int nextn = (nextn_v && nextn_v->u <= static_cast<uint64_t>(block_count))
+                                      ? static_cast<int>(nextn_v->u)
+                                      : 0;
+                const int trunk = block_count - nextn;
+                int n_attn_layers = 0;
+                if (const MetaValue* rec = meta_in(*gg_, "attention.recurrent_layers");
+                    rec && rec->type == MetaType::ARRAY) {
+                    for (int i = 0; i < block_count; ++i) {
+                        if (static_cast<size_t>(i) >= rec->items.size() ||
+                            rec->items[static_cast<size_t>(i)].u == 0u) {
+                            ++n_attn_layers;
+                        }
+                    }
+                } else if (const MetaValue* iv_v = meta_in(*gg_, "full_attention_interval"); iv_v && iv_v->u > 0u) {
+                    const int iv = static_cast<int>(std::min<uint64_t>(iv_v->u, static_cast<uint64_t>(INT_MAX)));
+                    for (int i = 0; i < trunk; ++i) {
+                        if ((i + 1) % iv == 0) ++n_attn_layers;
+                    }
+                    n_attn_layers += nextn;
+                } else {
+                    n_attn_layers = block_count;
+                }
+
+                const MetaValue* kv_v = meta_in(*gg_, "attention.head_count_kv");
+                if (!kv_v) kv_v = meta_in(*gg_, "attention.head_count");
+                int n_kv = 0;
+                if (kv_v && kv_v->type == MetaType::ARRAY) {
+                    uint64_t sum_kv = 0u;
+                    const size_t n = std::min<size_t>(kv_v->items.size(), static_cast<size_t>(block_count));
+                    for (size_t i = 0; i < n; ++i) sum_kv = cuda_detail::detail::sat_add_u64(sum_kv, kv_v->items[i].u);
+                    if (sum_kv > 0u) {
+                        n_attn_layers = 1;
+                        n_kv = static_cast<int>(std::min<uint64_t>(sum_kv, static_cast<uint64_t>(INT_MAX)));
+                    }
+                } else if (kv_v && kv_v->u > 0u && kv_v->u <= static_cast<uint64_t>(INT_MAX)) {
+                    n_kv = static_cast<int>(kv_v->u);
+                }
+                const MetaValue* kd_v = meta_in(*gg_, "attention.key_length");
+                int k_dim = (kd_v && kd_v->u > 0u && kd_v->u <= static_cast<uint64_t>(INT_MAX))
+                                ? static_cast<int>(kd_v->u)
+                                : 0;
+                if (k_dim == 0) {
+                    const MetaValue* emb_v = meta_in(*gg_, "embedding_length");
+                    const MetaValue* hc_v = meta_in(*gg_, "attention.head_count");
+                    if (emb_v && hc_v && emb_v->u > 0u && hc_v->u > 0u) {
+                        const uint64_t d = emb_v->u / hc_v->u;
+                        if (d <= static_cast<uint64_t>(INT_MAX)) k_dim = static_cast<int>(d);
+                    }
+                }
+                const MetaValue* vd_v = meta_in(*gg_, "attention.value_length");
+                const int v_dim = (vd_v && vd_v->u > 0u && vd_v->u <= static_cast<uint64_t>(INT_MAX))
+                                      ? static_cast<int>(vd_v->u)
+                                      : k_dim;
+                // Only --kv-resident caps VRAM KV rows; --kv-block-cache elastic-KV still grows to full prefill
+                // length before end_read() cuts to the ring.
+                const int kv_rows = (opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context)
+                                        ? opt_.kv_resident
+                                        : opt_.max_context;
+
+                cuda_detail::EarlyKvFmtKind fmt = cuda_detail::EarlyKvFmtKind::kFp16;
+                switch (opt_.kv_format) {
+                    case KvFmt::kQ8_0: fmt = cuda_detail::EarlyKvFmtKind::kQ8_0; break;
+                    case KvFmt::kK8V4: fmt = cuda_detail::EarlyKvFmtKind::kK8V4; break;
+                    case KvFmt::kQ4_0: fmt = cuda_detail::EarlyKvFmtKind::kQ4_0; break;
+                    case KvFmt::kNvfp4: fmt = cuda_detail::EarlyKvFmtKind::kNvfp4; break;
+                    default: fmt = cuda_detail::EarlyKvFmtKind::kFp16; break;
+                }
+
+                int idx_layers = 0;
+                int idx_dim = 0;
+                int idx_block = 0;
+                if (const MetaValue* id_v = meta_in(*gg_, "attention.indexer.key_length")) {
+                    if (id_v->u > 0u && id_v->u <= static_cast<uint64_t>(INT_MAX)) {
+                        idx_dim = static_cast<int>(id_v->u);
+                    }
+                }
+                if (idx_dim > 0) {
+                    if (const MetaValue* cr_v = meta_in(*gg_, "attention.compress_ratios");
+                        cr_v && cr_v->type == MetaType::ARRAY) {
+                        const size_t n = std::min<size_t>(cr_v->items.size(), static_cast<size_t>(block_count));
+                        for (size_t i = 0; i < n; ++i) {
+                            const uint64_t r = cr_v->items[i].u;
+                            if (r > 0u && r <= static_cast<uint64_t>(INT_MAX)) {
+                                ++idx_layers;
+                                const int ri = static_cast<int>(r);
+                                if (idx_block == 0 || ri < idx_block) idx_block = ri;
+                            }
+                        }
+                    }
+                }
+
+                est_kv_bytes = cuda_detail::estimate_cuda_early_kv_bytes(
+                    n_attn_layers, n_kv, k_dim, v_dim, kv_rows, fmt,
+                    idx_layers, idx_dim, idx_block, opt_.max_context, idx_pool_fp16);
+            }
+        } catch (...) {
+            est_kv_bytes = ~uint64_t(0);
+        }
+        if (est_kv_bytes == 0u && opt_.max_context > 0) est_kv_bytes = ~uint64_t(0);
+    }
+
+    return resolve_cuda_prompt_batch(opt_, auto_pb, autotune_on, auto_solo_pb, post_weight_free, est_kv_bytes);
 }
 
 bool Engine::has_reclaimable_mapped_cold_experts() const {

@@ -14426,11 +14426,6 @@ void Engine::load(const Options& o) {
                     total_moe_experts);
             }
         }
-        const uint64_t avail_early = static_cast<uint64_t>(early_free);
-        const uint64_t need_weight_plus_res =
-            (gpu_weight_bytes <= (~uint64_t(0)) - reserve_bytes) ? (gpu_weight_bytes + reserve_bytes) : (~uint64_t(0));
-        const uint64_t post_weight_free =
-            (avail_early > need_weight_plus_res) ? (avail_early - need_weight_plus_res) : 0u;
         const bool has_expert_cap = (expert_cap_ >= 0);
         const bool allow_early_mtp_q8 = opt_.gpu_experts && !opt_.dump && !has_expert_cap && has_expert_count;
         const auto early_d = cuda_detail::cuda_tier_defaults_early(
@@ -14440,9 +14435,9 @@ void Engine::load(const Options& o) {
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, early_d);
         const int prev_pb = opt_.prompt_batch;
-        opt_.prompt_batch = resolve_cuda_prompt_batch(
-            opt_, early_d.default_prompt_batch, autotune, early_d.default_solo_prompt_batch,
-            post_weight_free);
+        opt_.prompt_batch = resolve_cuda_prompt_batch_for_load(
+            gpu_weight_bytes, static_cast<uint64_t>(early_free), static_cast<uint64_t>(early_total),
+            early_d.default_prompt_batch, autotune, early_d.default_solo_prompt_batch, early_d.idx_pool_fp16);
         early_pb_promoted = (opt_.prompt_batch != prev_pb);
         early_vram_reserve_cap_mib = early_d.vram_reserve_cap_mib;
         demote_reclaim_ = resolve_demote_reclaim_enabled();
@@ -15398,7 +15393,8 @@ void Engine::load(const Options& o) {
                 reserve_mib_, default_reserve_mib(cur_total, ram_tight_), early_vram_reserve_cap_mib,
                 final_d.vram_reserve_cap_mib, all_cached(), opt_.vram_reserve_mib >= 0);
         }
-        if (cuda_tier_is_root && early_pb_promoted && final_d.default_prompt_batch == 0) {
+        if (cuda_tier_is_root && early_pb_promoted && final_d.default_prompt_batch == 0 &&
+            final_d.default_solo_prompt_batch == 0) {
             std::fprintf(stderr,
                          "strata-poly: CUDA autotune note: early-latched prompt_batch=%d retained after falling back to baseline\n",
                          opt_.prompt_batch);
