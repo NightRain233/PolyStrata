@@ -1146,6 +1146,7 @@ Qwen4::~Qwen4() {
         d_gdn_mma_f32_s_elems_ = 0;
     }
 #endif
+    hk_flat_.clear(device_, split_);
     hk_mirror_.clear();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     drop_draft_graphs();
@@ -4012,65 +4013,20 @@ void Qwen4::alloc_caches() {
         } else {
             host_rb = {row, row};
         }
-        HkChunkOps ops;
-        const int dev = device_;
-        const bool spl = split_;
-        ops.alloc_chunk = [dev, spl](size_t bytes) -> HkChunkHandle {
-            OnCard here(dev, spl);
-            void* hp = nullptr;
-            const size_t alloc_b = std::max<size_t>(bytes, 256);
-#if defined(STRATA_USE_HIP)
-            const cudaError_t e = hipHostMalloc(&hp, alloc_b,
-                                                hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent);
-#else
-            const cudaError_t e = cudaHostAlloc(&hp, alloc_b, cudaHostAllocPortable | cudaHostAllocMapped);
-#endif
-            if (e != cudaSuccess || !hp) {
-                (void) cudaGetLastError();
-                return {nullptr, nullptr};
-            }
-            void* dp = nullptr;
-            if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
-                (void) cudaGetLastError();
-                (void) cudaFreeHost(hp);
-                return {nullptr, nullptr};
-            }
-            return {static_cast<uint8_t*>(hp), static_cast<uint8_t*>(dp)};
-        };
-        ops.free_chunk = [dev, spl](HkChunkHandle h) {
-            OnCard here(dev, spl);
-            if (h.host) (void) cudaFreeHost(h.host);
-        };
-        ops.alloc_table = [dev, spl](size_t max_chunks) -> uint8_t** {
-            OnCard here(dev, spl);
-            void* p = nullptr;
-            if (cudaMalloc(&p, max_chunks * sizeof(uint8_t*)) != cudaSuccess || !p) {
-                (void) cudaGetLastError();
-                return nullptr;
-            }
-            return static_cast<uint8_t**>(p);
-        };
-        ops.free_table = [dev, spl](uint8_t** tbl) {
-            OnCard here(dev, spl);
-            if (tbl) (void) cudaFree(tbl);
-        };
-        ops.upload_table = [this, dev, spl](uint8_t** dst_table, uint8_t* const* src, size_t count) {
-            if (count == 0) return;
-            OnCard here(dev, spl);
-            if (st_) {
-                ck(cudaMemcpyAsync(dst_table, src, count * sizeof(uint8_t*), cudaMemcpyHostToDevice, cs(st_)),
-                   "host-KV chunk table");
-            } else {
-                ck(cudaMemcpy(dst_table, src, count * sizeof(uint8_t*), cudaMemcpyHostToDevice),
-                   "host-KV chunk table");
-            }
-        };
-        ops.sync_tables = [this, dev, spl]() {
-            OnCard here(dev, spl);
-            if (st_) sync_st("host-KV chunk table");
-        };
         const int n_seq = hk_n_seq();
+        const size_t max_chunks = (size_t) ((opt_.max_context + kHkChunkRows - 1) / kHkChunkRows);
+        const size_t total_tables = (size_t) n_seq * (size_t) hk_mirror_slot_idx * host_rb.size();
+        HkChunkOps ops = make_cuda_hk_chunk_ops(
+            device_, split_, &st_, [this](const char* what) { sync_st(what); }, total_tables, max_chunks);
         hk_mirror_.init(n_seq, hk_mirror_slot_idx, host_rb, opt_.max_context, std::move(ops));
+        std::vector<int> flat_slot_map((size_t) hk_mirror_slot_idx, -1);
+        int n_qsa_flat = 0;
+        for (const CacheSlot& S : slots_) {
+            if (S.il < n_layer_ && S.hk_mirror_slot >= 0 && S.hk_mirror_slot < hk_mirror_slot_idx &&
+                blocks_[(size_t) S.il].idx_block > 0)
+                flat_slot_map[(size_t) S.hk_mirror_slot] = n_qsa_flat++;
+        }
+        hk_flat_.configure(device_, split_, n_qsa_flat, opt_.max_context, nvfp4_row, std::move(flat_slot_map));
         d_seq_epoch_ = (uint32_t*) dmalloc((size_t) n_seq * sizeof(uint32_t), "host-KV sequence epochs");
         hk_epochs_.init(n_seq);
         h2d(d_seq_epoch_, hk_epochs_.all().data(), (size_t) n_seq * sizeof(uint32_t));
@@ -4870,6 +4826,7 @@ void Qwen4::reset_call() {
 
 void Qwen4::on_copy_seq(int from, int to) {
     invalidate_qsa_gather_epoch();
+    hk_flat_.invalidate_seq(to);
 #if defined(STRATA_GPU_METAL)
     if (to == mtp_chain_bound_) {
         mtp_chain_n_ = 0;
@@ -10356,6 +10313,9 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
     if (kv_ring() > 0) {
         if (batch_hostkv_on()) {
             const bool rec_at = recording_ && hk_recordable(B, n) && at != nullptr && n <= kv_ring();
+            if (!rec_at && hk_flat_.store_nvfp4(B.idx_block > 0, nvfp4_kv(), recording_, at != nullptr, S.hk_mirror_slot,
+                                                bound_, pos, n, kv_ring(), n_kv_, head_dim_, k_, v_, S.k_nvfp4,
+                                                S.v_nvfp4, hk_mirror_, st_)) return;
             store_hk_seq(S, bound_, rec_at ? at : nullptr, pos, n, k_, v_);
         } else if (recording_ && hk_recordable(B, n)) store_hk(S, n);   // the rows by kernels, reading the position the card holds
         else store_ring(S, pos, n, k_, v_);
@@ -11519,7 +11479,8 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
                 } else {
                     head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
                                    theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
-                    attn_stream_qsa_batch(B, S, bound_, pos, n, q_, att_);
+                    attn_stream_qsa_batch(B, S, bound_, pos, n, q_, att_, nullptr, nullptr, qg_,
+                                          q_wo ? q8_ : nullptr, &attn_gated_done);
                 }
             } else {
                 attn_stream_dense(S, slot_idx, pos, n, q_, att_, bound_);
@@ -11534,7 +11495,7 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
         }
     }
     if (attn_gated_done) {
-        lin(B.wo, att_, ao_, n, q8_);
+        lin(B.wo, att_, ao_, n, q_wo ? q8_ : nullptr);
     } else if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
@@ -11808,6 +11769,7 @@ bool Qwen4::scatter_step_draft_h_indirect(const float* src, int r0, int m) {
 }
 
 void Qwen4::hk_clear_all() {
+    hk_flat_.invalidate_all();
 #if !defined(STRATA_GPU_SYCL)
     bool cleared = false;
     for (const CacheSlot& S : slots_) {
@@ -11837,6 +11799,7 @@ void Qwen4::hk_clear_all() {
 
 void Qwen4::on_keep_truncate(int64_t new_pos, int kept, int win) {
     invalidate_qsa_gather_epoch();
+    hk_flat_.invalidate_seq(bound_);
     if (new_pos < qsa_mc_hi_) qsa_mc_clear();
     bool hk_cleared = false;
 #if defined(STRATA_GPU_METAL)
@@ -14223,6 +14186,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 nv4 ? kQsaSegNvfp4 : (k8v4 ? kQsaSegK8V4 : (q4 ? kQsaSegQ4_0 : (q8 ? kQsaSegQ8_0 : kQsaSegFp16)));
             // Under batch_hostkv_on(), q4_0 and k8v4 store unpacked Q8_0 in the shared VRAM ring+cache.
             const int attend_kv_mode = codes ? kQsaSegQ8_0 : store_kv_mode;
+            hk_flat_.invalidate_all();
             for (int c0 = 0; c0 < n; c0 += kQsaSegMaxRows) {
                 const int cm = std::min(kQsaSegMaxRows, n - c0);
                 QsaSegRowMap chunk_map{};
@@ -19858,6 +19822,7 @@ void Qwen4::ensure_hk_host_mirror(int seq, int64_t end_rows) {
 }
 
 void Qwen4::bump_hk_epoch(int seq) {
+    hk_flat_.invalidate_seq(seq);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (!batch_hostkv_on() || !d_seq_epoch_ || seq < 0 || seq >= hk_epochs_.size()) return;
     const HkEpochBumpResult res = hk_epochs_.bump(seq);
@@ -19987,6 +19952,7 @@ void Qwen4::hk_batch_planes(const CacheSlot& S, Q4HkBatchLayer& L) const {
 void Qwen4::store_hk_seq(CacheSlot& S, int seq, const long long* at, int64_t pos, int n, const float* ks,
                          const float* vs) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    hk_flat_.invalidate_slot(S.hk_mirror_slot, seq);
     if (n <= 0) return;
     const int ring = kv_ring();
     const bool is_qsa = blocks_[(size_t) S.il].idx_block > 0;
@@ -20205,8 +20171,10 @@ void Qwen4::start_kv_stage_dma_seq(const CacheSlot& B, int seq, int buf, int64_t
 }
 
 void Qwen4::attn_stream_qsa_batch(Block& B, CacheSlot& CS, int seq, int64_t pos, int n, const float* q, float* out,
-                                  const float* idx_q, const void* idx_pool) {
+                                  const float* idx_q, const void* idx_pool,
+                                  const float* qg, void* q8_out, bool* gated_done) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (gated_done) *gated_done = false;
     const int top_blocks = qsa_top_blocks(B.idx_block);
     const int max_blocks = (int) ((pos + n) / B.idx_block);
     const size_t hq = (size_t) n_head_ * head_dim_;
@@ -20215,6 +20183,21 @@ void Qwen4::attn_stream_qsa_batch(Block& B, CacheSlot& CS, int seq, int64_t pos,
     const void* pool_base = idx_pool ? idx_pool : (seq == bound_ ? idx_pool_ptr(CS) : seq_buf(seq, idx_pool_ptr(CS)));
     const int score_chunk = std::max(
         1, std::min({n, buf_rows_, (int) (score_floats_ / (size_t) std::max(1, max_blocks))}));
+    if (qsa_sel_ids_ && qsa_sel_count_ && qsa_sel_cap_ > 0 &&
+        hk_flat_.can_attend(CS.hk_mirror_slot, seq, pos + n, n, buf_rows_)) {
+        for (int off = 0; off < n; off += score_chunk) {
+            const int m = std::min(score_chunk, n - off);
+            qsa_score_pool(iq_base + (size_t) off * iq, pool_base, score_, std::max(1, max_blocks), max_blocks,
+                           B.idx_block, pos + off, m, nullptr);
+            q4_qsa_topk(score_, std::max(1, max_blocks), qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
+                        qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, pos + off, m, st_, nullptr);
+        }
+        const int kv_hint = (int) std::min<int64_t>(pos + n, INT_MAX);
+        hk_flat_.attend_nvfp4(CS.hk_mirror_slot, q, out, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, score_,
+                              score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, kv_hint, st_, qg, q8_out,
+                              gated_done);
+        return;
+    }
     const int hk_step = hk_rows_per_call();
     for (int off = 0; off < n; off += score_chunk) {
         const int m = std::min(score_chunk, n - off);
@@ -20230,6 +20213,7 @@ void Qwen4::attn_stream_qsa_batch(Block& B, CacheSlot& CS, int seq, int64_t pos,
     }
 #else
     (void) B; (void) CS; (void) seq; (void) pos; (void) n; (void) q; (void) out; (void) idx_q; (void) idx_pool;
+    (void) qg; (void) q8_out; (void) gated_done;
 #endif
 }
 
@@ -20408,6 +20392,7 @@ void Qwen4::hk_init_state() {
 
 void Qwen4::kv_layout_changed() {
     invalidate_qsa_gather_epoch();
+    hk_flat_.invalidate_all();
     // The attention layers are recorded with the others while the cache is whole in VRAM, and run one layer at a time
     // (streamed) while it is cut to a ring: the plan and the recordings follow.
     for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il)
@@ -20479,6 +20464,7 @@ void Qwen4::kv_to_host(int64_t pos) {
 
 void Qwen4::on_eval_abort() {
     invalidate_qsa_gather_epoch();
+    hk_flat_.invalidate_all();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     cuda_gdn_mid_flags_ready_ = false;
 #endif
@@ -20493,6 +20479,7 @@ void Qwen4::on_eval_abort() {
 
 void Qwen4::on_reset() {
     invalidate_qsa_gather_epoch();
+    hk_flat_.invalidate_seq(bound_);
 #if defined(STRATA_GPU_METAL)
     if (metal_hk_flat_prefill_active_) {
         abort_metal_hk_flat_prefill();

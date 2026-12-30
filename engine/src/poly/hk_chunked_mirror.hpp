@@ -115,6 +115,10 @@ struct HkChunkOps {
     /// Optional barrier called once after a batch of `upload_table` calls completes so the GPU sees all
     /// updated tables before host shadow tables are mutated or detached chunks are freed.
     std::function<void()> sync_tables;
+    /// If true (default), `ensure_rows()` calls `sync_tables()` after uploading grown device tables.
+    /// Set to false when `upload_table` stages modified slots into disjoint pinned host memory so monotonic
+    /// chunk growth requires zero stream synchronization (`init()`, `release_excess()`, and rollback still sync).
+    bool sync_on_grow = true;
 };
 
 /// Lazy 8192-row chunked pinned host mirror for (seq, slot, plane) with fixed device chunk tables
@@ -197,6 +201,7 @@ public:
         live_chunks_ = 0;
         live_bytes_ = 0;
         initialized_ = false;
+        ops_ = HkChunkOps{};
     }
 
     bool initialized() const noexcept { return initialized_; }
@@ -303,7 +308,7 @@ public:
                     uploaded.push_back(&t);
                 }
             }
-            if (ops_.sync_tables) ops_.sync_tables();
+            if (ops_.sync_tables && ops_.sync_on_grow) ops_.sync_tables();
         } catch (...) {
             for (const Staged& st : staged) {
                 PlaneTable& t = table(seq, st.slot, st.plane);
@@ -312,6 +317,8 @@ public:
             }
             try {
                 for (PlaneTable* t : uploaded) ops_.upload_table(t->d_table, t->d_shadow.data(), (size_t) need);
+            } catch (...) {}
+            try {
                 if (!uploaded.empty() && ops_.sync_tables) ops_.sync_tables();
             } catch (...) {}
             rollback();
@@ -378,6 +385,8 @@ public:
             }
             try {
                 for (PlaneTable* t : uploaded) ops_.upload_table(t->d_table, t->d_shadow.data(), (size_t) max_chunks_);
+            } catch (...) {}
+            try {
                 if (!uploaded.empty() && ops_.sync_tables) ops_.sync_tables();
             } catch (...) {}
             throw;
