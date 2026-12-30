@@ -3481,6 +3481,13 @@ protected:
         }
         return std::max(base, metal_uma_pressure_reclaim_need(hb, need_bytes, early_warn_out));
     }
+    MetalPendingFreeSnapshot metal_compose_kv_free_pending(size_t kv_freed,
+                                                           const std::optional<uint64_t>& pre_avail,
+                                                           const MetalVmSample& pre_vm) const noexcept {
+        return metal_uma_compose_scoped_kv_free_pending(
+            metal_pending_free_, metal_uma_pending_free_, metal_uma_active_kv_reclaim_on(),
+            metal_now_ms(), kv_freed, pre_avail, pre_vm);
+    }
     size_t metal_host_headroom();
     size_t metal_flat_prefill_reclaimable_headroom_bytes();
     bool metal_aimd_uma_enabled() const noexcept;

@@ -5151,8 +5151,7 @@ void Engine::metal_cover(int64_t end) {
             metal_sync_memory();
             metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
             kv_free_guard.emplace(metal_pending_free_,
-                                  metal_compose_pending_free_snapshot(
-                                      metal_pending_free_, kv_freed, 0, kv_pre_file_backed, kv_pre_vm));
+                                  metal_compose_kv_free_pending(kv_freed, kv_pre_file_backed, kv_pre_vm));
             hb = query_headroom();
         } else if (uma_early_warn) {
             metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);

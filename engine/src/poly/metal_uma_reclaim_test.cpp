@@ -421,6 +421,45 @@ void test_closed_loop_pending_free_ttl_reanchor_and_unclamped_admission() {
         metal_uma_pending_record(pf, 53000, size_t(1) * GiB, raw_base, vm);  // +3000 ms >= 2500 ms TTL
         CHECK(pf.recorded_ms == 53000 && pf.snap.freed_bytes == size_t(1) * GiB);
     }
+
+    // (e) Scoped kv_free_guard composition preserves prior non-expired UMA pending-free credit (zero short-circuit loss)
+    //     and never double-counts once metal_uma_pending_record accounts for net (kv_freed - alloc) afterward:
+    //     raw_avail = 18.0 GiB + 2.12 GiB (prior post-finish, 50 ms ago) + 2.12 GiB (new kv_freed) = 22.24 GiB >= 21.48 GiB.
+    {
+        constexpr size_t slot_256k = size_t(2170) * MiB;  // ~2.12 GiB
+        constexpr size_t peak_req = size_t(1024) * MiB;   // 1.00 GiB -> want 20.48 + 1.00 = 21.48 GiB
+        MetalUmaPendingFree uma_pf{};
+        metal_uma_pending_record(uma_pf, /*now_ms=*/60000, slot_256k, raw_base, vm);
+
+        // Before invoke_kv_reclaim_hook: effective avail is 18.0 + 2.12 = 20.12 GiB (< 21.48 GiB).
+        const auto pre_eff = metal_uma_pending_resolve_avail(raw_base, ram, 0, vm, uma_pf, /*now_ms=*/60050);
+        CHECK(pre_eff.has_value() && *pre_eff == raw_base + slot_256k);
+
+        // invoke_kv_reclaim_hook frees another 2.12 GiB -> scoped snapshot must carry 2.12 + 2.12 = 4.24 GiB!
+        const MetalPendingFreeSnapshot empty_scoped{};
+        const MetalPendingFreeSnapshot scoped = metal_uma_compose_scoped_kv_free_pending(
+            empty_scoped, uma_pf, /*active_reclaim_on=*/true, /*now_ms=*/60050, slot_256k, raw_base, vm);
+        CHECK(scoped.freed_bytes == 2 * slot_256k);
+        const auto post_scoped_avail = metal_avail_with_pending_free_calc(
+            raw_base, ram, ram, vm, /*use_small_ram_vm=*/false, scoped);
+        CHECK(post_scoped_avail.has_value() && *post_scoped_avail == raw_base + 2 * slot_256k);
+        CHECK(*post_scoped_avail >= uint64_t(reserve) + peak_req);  // 22.24 GiB >= 21.48 GiB -> 0 KvFull!
+
+        // After exiting scoped guard and allocating peak_req (1.00 GiB), net persistent credit must be
+        // 2.12 (prior) + (2.12 - 1.00) = 3.24 GiB (exact, zero double-counting of prior 2.12 GiB!).
+        metal_uma_pending_record(uma_pf, /*now_ms=*/60060, slot_256k - peak_req, raw_base, vm);
+        CHECK(uma_pf.snap.freed_bytes == 2 * slot_256k - peak_req);
+
+        // When an outer scoped snapshot already exists, keep composing against scoped_base (never double-add uma_pf).
+        const MetalPendingFreeSnapshot already_merged = metal_uma_compose_scoped_kv_free_pending(
+            scoped, uma_pf, /*active_reclaim_on=*/true, /*now_ms=*/60070, size_t(512) * MiB, raw_base, vm);
+        CHECK(already_merged.freed_bytes == 2 * slot_256k + size_t(512) * MiB);
+
+        // When disabled (!active_reclaim_on), never pulls from uma_pf.
+        const MetalPendingFreeSnapshot disabled_scoped = metal_uma_compose_scoped_kv_free_pending(
+            empty_scoped, uma_pf, /*active_reclaim_on=*/false, /*now_ms=*/60070, slot_256k, raw_base, vm);
+        CHECK(disabled_scoped.freed_bytes == slot_256k);
+    }
 }
 
 void test_baseline_slow_creep_and_reset() {

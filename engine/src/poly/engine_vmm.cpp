@@ -1016,8 +1016,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             const size_t after_alloc = metal_current_allocated_bytes();
             const size_t agg_freed = before_alloc > after_alloc ? before_alloc - after_alloc : 0;
             if (agg_freed > 0) {
-                record_pending(metal_compose_pending_free_snapshot(
-                    metal_pending_free_, agg_freed, /*pageable_freed_bytes=*/0, agg_pre_avail, agg_pre_vm));
+                record_pending(metal_compose_kv_free_pending(agg_freed, agg_pre_avail, agg_pre_vm));
             }
             hb = query_headroom();
             if (hb.room >= more && metal_kv_admission_reclaim_need(hb, more, &uma_early_warn) == 0) return finish(true);
@@ -1027,14 +1026,12 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             pipeline_root().win_ == 0 && seqs_.size() > 1) {
             kv_pre_avail = metal_host_available();
             kv_pre_vm = metal_vm_stats();
-            const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
             const size_t kv_freed = invoke_kv_reclaim_hook(kv_reclaim_need, effective_protect);
             if (kv_freed > 0) {
                 kv_freed_total = kv_freed;
                 metal_sync_memory();
                 metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
-                record_pending(metal_compose_pending_free_snapshot(
-                    kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_avail, kv_pre_vm));
+                record_pending(metal_compose_kv_free_pending(kv_freed, kv_pre_avail, kv_pre_vm));
                 hb = query_headroom();
                 if (hb.room >= more) return finish(true);
             } else if (uma_early_warn) {

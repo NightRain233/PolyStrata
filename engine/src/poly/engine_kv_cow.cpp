@@ -1318,13 +1318,12 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
                 pipeline_root().win_ == 0 && seqs_.size() > 1) {
                 kv_pre_file_backed = metal_host_available();
                 kv_pre_vm = metal_vm_stats();
-                const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
                 kv_freed = invoke_kv_reclaim_hook(kv_reclaim_need, bound_);
                 if (kv_freed > 0) {
                     metal_sync_memory();
                     metal_uma_note_reclaim(/*freed_bytes=*/0, /*sync_mem=*/false);
-                    const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
-                        kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_file_backed, kv_pre_vm);
+                    const MetalPendingFreeSnapshot snap =
+                        metal_compose_kv_free_pending(kv_freed, kv_pre_file_backed, kv_pre_vm);
                     kv_free_guard.emplace(metal_pending_free_, snap);
                     hb = query_headroom();
                 } else if (uma_early_warn) {

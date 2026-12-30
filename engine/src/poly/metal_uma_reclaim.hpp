@@ -97,6 +97,26 @@ inline void metal_uma_pending_consume(MetalUmaPendingFree& p,
     if (!p.snap.has_pending()) p.clear();
 }
 
+// Compose a scoped MetalPendingFreeSnapshot when a KV-admission reclaim frees `kv_freed` bytes.
+// When no outer scoped snapshot is active and persistent UMA pending-free holds non-expired credit,
+// folds the still-unreclaimed remainder (`rem + kv_freed`) freshly anchored at `(pre_avail, pre_vm)`
+// so `metal_host_avail_for_budget()` never loses prior post-finish credit when the scoped guard activates.
+inline MetalPendingFreeSnapshot metal_uma_compose_scoped_kv_free_pending(
+    const MetalPendingFreeSnapshot& scoped_base,
+    const MetalUmaPendingFree& uma_pending,
+    bool active_reclaim_on,
+    uint64_t now_ms,
+    size_t kv_freed,
+    std::optional<uint64_t> pre_avail,
+    const MetalVmSample& pre_vm) noexcept {
+    if (!scoped_base.has_pending() && active_reclaim_on && uma_pending.has_pending()) {
+        MetalUmaPendingFree tmp = uma_pending;
+        metal_uma_pending_record(tmp, now_ms, kv_freed, pre_avail, pre_vm);
+        return tmp.snap;
+    }
+    return metal_compose_pending_free_snapshot(scoped_base, kv_freed, /*pageable_freed_bytes=*/0, pre_avail, pre_vm);
+}
+
 struct MetalUmaReclaimInput {
     uint64_t total_ram_bytes = 0;
     std::optional<uint64_t> avail_bytes;
