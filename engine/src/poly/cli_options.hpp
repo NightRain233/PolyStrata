@@ -74,5 +74,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out);
 bool load_control_vectors(const Options& o, std::string& err);
 void log_loaded_summary(const Engine& engine, const Options& o, double load_ms);
 void finalize_post_load_config(const Engine& engine, CliConfig& cfg);
+int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger,
+                int batch_mtp_cap = 0);
 
 }  // namespace strata::poly::cli

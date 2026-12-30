@@ -2,7 +2,10 @@
 // usage text, control-vector loading, and post-load startup summary/config finalization.
 #include "cli_options.hpp"
 #include "basinkv.hpp"
+#include "batch_df2_buckets.hpp"
+#include "canon_wkey.hpp"
 #include "cuda_hw_topo.hpp"
+#include "dflash2_poly.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "poly_env.hpp"
 #include "poly_memory_defaults.hpp"
@@ -19,8 +22,10 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -1768,6 +1773,440 @@ void finalize_post_load_config(const Engine& engine, CliConfig& cfg) {
         if (tier_d.prefix_zero_copy) cache.o.prefix_zero_copy = true;
     }
 #endif
+}
+
+// --check-batch K: K prompts, the --tokens one without its first 0, 1, ... K-1 tokens, each answered greedily on
+// its own and then all of them together in their own sequences (Engine::step()).  With --check-stagger the
+// sequences differ in all but the model: sequence j's prompt is the first n >> 3 (K - 1 - j) tokens of --tokens' n
+// (at least 16), it is read once the others have taken j * max_new / (2K) steps, and it writes max_new - j * max_new
+// / K tokens, so that the last steps are the first sequence's alone.  Returns 1 when a token differs.
+int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger,
+                int batch_mtp_cap) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms_since = [](Clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    };
+    const auto read = [&](const std::vector<int32_t>& p) {
+        engine.reset();
+        for (size_t i = 0; i < p.size(); i += (size_t) engine.max_rows()) {
+            const int m = (int) std::min(p.size() - i, (size_t) engine.max_rows());
+            engine.eval(p.data() + i, m, i + (size_t) m == p.size());
+        }
+        return (int32_t) strata::poly::most_likely(engine.logits(), engine.n_vocab());
+    };
+    std::vector<std::vector<int32_t>> want((size_t) k), got((size_t) k), prompt((size_t) k);
+    std::vector<long long> wants((size_t) k, max_new), joins((size_t) k, 0);
+    for (int j = 0; j < k; ++j) {
+        if (!stagger) {
+            prompt[(size_t) j].assign(ids.begin() + j, ids.end());
+            continue;
+        }
+        const int shift = std::min(3 * (k - 1 - j), 63);   // (k of 23 or more would shift by 64 or more)
+        const size_t n = std::min(ids.size(), std::max<size_t>(16, ids.size() >> shift));
+        prompt[(size_t) j].assign(ids.begin(), ids.begin() + (std::ptrdiff_t) n);
+        wants[(size_t) j] = max_new - j * max_new / k;
+        joins[(size_t) j] = j * max_new / (2 * k);
+    }
+    std::vector<int32_t> next((size_t) k);
+    for (int j = 0; j < k; ++j) {
+        engine.bind(0);
+        int32_t t = read(prompt[(size_t) j]);
+        for (long long n = 0; n < wants[(size_t) j]; ++n) {
+            want[(size_t) j].push_back(t);
+            engine.eval(&t, 1, true);
+            t = (int32_t) strata::poly::most_likely(engine.logits(), engine.n_vocab());
+        }
+    }
+    // a sequence's prompt is read on its own sequence when it joins: before the first step, or between two steps of
+    // the others
+    double read_ms = 0;
+    std::vector<bool> joined((size_t) k, false);
+    const auto join = [&](long long step) {
+        const Clock::time_point t0 = Clock::now();
+        for (int j = 0; j < k; ++j)
+            if (!joined[(size_t) j] && joins[(size_t) j] <= step) {
+                engine.bind(j + 1);
+                next[(size_t) j] = read(prompt[(size_t) j]);
+                joined[(size_t) j] = true;
+            }
+        engine.bind(0);
+        read_ms += ms_since(t0);
+    };
+    join(0);
+    const Clock::time_point t1 = Clock::now();
+    // --batch-mtp: each sequence guesses the token after its next one, a step checks the guesses, and a sequence
+    // that has its max_new tokens leaves the steps.
+    // Native batched DFlash2: multi-slot draft_slots() + fixed-graph {2,4,6,8} bucketing + RO verify.
+    const bool guessing = engine.steps_guesses();
+    const bool use_batch_df2 = !guessing && engine.batch_df2_active();
+    const strata::poly::PolyDf2BucketConfig df2_cfg = [&] {
+        const char* env_v = strata::poly::env::env_nonempty_str("STRATA_POLY_BATCH_DF2_BUCKETS");
+#if defined(STRATA_USE_HIP)
+        if (!env_v) env_v = "7,7,5,4,3,3,2,2";
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (!env_v && engine.batch_df2_max_rows() > 31) env_v = "5,5,4,4,3,3,3,3";
+#endif
+        return strata::poly::parse_poly_df2_buckets(env_v, /*default_on=*/true);
+    }();
+    const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
+    long long steps = 0, offered = 0, right = 0;
+    std::vector<int> live, kept, draft_live;
+    std::vector<int32_t> feed, guess, draft_feed, draft_out;
+    std::vector<size_t> draft_idx;
+    std::vector<std::array<int32_t, strata::poly::DFlash2Drafter::kMaxDrafts>> slot_df2_d((size_t) k);
+    std::vector<int> slot_df2_n((size_t) k, 0);
+    std::vector<int64_t> slot_pos((size_t) k, 0);
+    for (int j = 0; j < k; ++j) slot_pos[(size_t) j] = (int64_t) prompt[(size_t) j].size();
+    size_t rr = 0;
+    long long tokens = 0;
+    while (true) {
+        if (stagger) join(steps);
+        live.clear();
+        feed.clear();
+        guess.clear();
+        for (int j = 0; j < k; ++j)
+            if (joined[(size_t) j] && (long long) got[(size_t) j].size() < wants[(size_t) j]) {
+                live.push_back(j + 1);
+                feed.push_back(next[(size_t) j]);
+            }
+        if (live.empty()) break;
+        const int max_batch_slots = engine.batch_df2_max_slots();
+        if (use_batch_df2 && (int) live.size() >= 2 &&
+            (int) live.size() <= max_batch_slots) {
+            const int n_live = (int) live.size();
+            const int total_slots = std::max(k, engine.sequences() - 1);
+            std::vector<int> pad_seqs;
+            if (use_fixed_graph) {
+                for (int s = 1; s <= total_slots; ++s) {
+                    const int j = s - 1;
+                    if (j >= k || !joined[(size_t) j]) pad_seqs.push_back(s);
+                }
+            }
+            const int target_p =
+                use_fixed_graph
+                    ? strata::poly::poly_df2_prefix_bucket(n_live - 1, total_slots, n_live, /*min_active=*/2, 1)
+                    : 0;
+            const int P = (target_p > n_live && (target_p - n_live) <= (int) pad_seqs.size() &&
+                           target_p <= max_batch_slots)
+                              ? target_p
+                              : n_live;
+            const int block_cap = std::max(0, engine.batch_df2_block_size() - 1);
+            const int max_rows = engine.batch_df2_max_rows();
+            const int W = strata::poly::poly_df2_bucket_extra(df2_cfg, P, block_cap, block_cap, block_cap, max_rows);
+            if (W > 0) {
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_s{};
+                std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_a{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_p0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_nn{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_j{};
+                int n_pre = 0;
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    if (slot_df2_n[(size_t) j] < W && engine.batch_df2_slot_ready(live[(size_t) i])) {
+                        pre_s[(size_t) n_pre] = live[(size_t) i];
+                        pre_a[(size_t) n_pre] = next[(size_t) j];
+                        pre_p0[(size_t) n_pre] = slot_pos[(size_t) j];
+                        pre_nn[(size_t) n_pre] = 0;
+                        pre_j[(size_t) n_pre] = j;
+                        ++n_pre;
+                    }
+                }
+                if (n_pre > 0) {
+                    std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
+                                            strata::poly::DFlash2Drafter::kMaxDrafts>
+                        pre_d{};
+                    if (engine.draft_batch_df2(pre_s.data(), pre_a.data(), pre_p0.data(), pre_nn.data(), n_pre, W,
+                                               pre_d.data(), nullptr, false, nullptr)) {
+                        for (int m = 0; m < n_pre; ++m) {
+                            const int j = pre_j[(size_t) m];
+                            for (int d = 0; d < W; ++d)
+                                slot_df2_d[(size_t) j][(size_t) d] =
+                                    pre_d[(size_t) m * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                            slot_df2_n[(size_t) j] = W;
+                        }
+                    }
+                }
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_seqs{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_counts{};
+                std::array<uint8_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_pad{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_first{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_pos0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_eff_w{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_kept{};
+                std::vector<int32_t> b_toks((size_t) P * (size_t) (1 + W), 0);
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    const int eff_w = std::min(W, slot_df2_n[(size_t) j]);
+                    b_seqs[(size_t) i] = live[(size_t) i];
+                    b_counts[(size_t) i] = 1 + W;
+                    b_pad[(size_t) i] = 0;
+                    b_first[(size_t) i] = i * (1 + W);
+                    b_pos0[(size_t) i] = slot_pos[(size_t) j];
+                    b_eff_w[(size_t) i] = eff_w;
+                    b_toks[(size_t) b_first[(size_t) i]] = next[(size_t) j];
+                    for (int d = 0; d < W; ++d) {
+                        b_toks[(size_t) (b_first[(size_t) i] + 1 + d)] =
+                            (d < eff_w) ? slot_df2_d[(size_t) j][(size_t) d] : 0;
+                    }
+                }
+                for (int i = n_live; i < P; ++i) {
+                    b_seqs[(size_t) i] = pad_seqs[(size_t) (i - n_live)];
+                    b_counts[(size_t) i] = 1 + W;
+                    b_pad[(size_t) i] = 1;
+                    b_first[(size_t) i] = i * (1 + W);
+                    b_pos0[(size_t) i] = 0;
+                    b_eff_w[(size_t) i] = 0;
+                    b_kept[(size_t) i] = 0;
+                }
+                engine.step_picks();
+                engine.step_batch(b_seqs.data(), b_toks.data(), b_counts.data(), P, b_pad.data());
+                ++steps;
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    const int row0 = b_first[(size_t) i];
+                    const int eff_w = b_eff_w[(size_t) i];
+                    got[(size_t) j].push_back(next[(size_t) j]);
+                    ++tokens;
+                    int kept_n = 1;
+                    int32_t t = engine.picked(row0);
+                    offered += eff_w;
+                    for (int d = 0; d < eff_w; ++d) {
+                        if ((long long) got[(size_t) j].size() >= wants[(size_t) j]) {
+                            if (t == b_toks[(size_t) (row0 + 1 + d)]) ++right;
+                            break;
+                        }
+                        if (t != b_toks[(size_t) (row0 + 1 + d)]) break;
+                        got[(size_t) j].push_back(t);
+                        ++tokens;
+                        ++right;
+                        ++kept_n;
+                        t = engine.picked(row0 + 1 + d);
+                    }
+                    next[(size_t) j] = t;
+                    b_kept[(size_t) i] = kept_n;
+                    slot_pos[(size_t) j] += kept_n;
+                    slot_df2_n[(size_t) j] = 0;
+                }
+                engine.keep_step_batch(b_kept.data());
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_s{};
+                std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_a{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_p0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_nn{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_f{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_j{};
+                int n_post = 0;
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    if ((long long) got[(size_t) j].size() < wants[(size_t) j]) {
+                        post_s[(size_t) n_post] = b_seqs[(size_t) i];
+                        post_a[(size_t) n_post] = next[(size_t) j];
+                        post_p0[(size_t) n_post] = b_pos0[(size_t) i];
+                        post_nn[(size_t) n_post] = b_kept[(size_t) i];
+                        post_f[(size_t) n_post] = b_first[(size_t) i];
+                        post_j[(size_t) n_post] = j;
+                        ++n_post;
+                    }
+                }
+                if (n_post > 0) {
+                    const int next_tp =
+                        use_fixed_graph ? strata::poly::poly_df2_prefix_bucket(n_post - 1, total_slots, n_post, 2, 1)
+                                        : 0;
+                    const int next_p = (next_tp > n_post && next_tp <= max_batch_slots) ? next_tp : n_post;
+                    const int next_w =
+                        (n_post >= 2)
+                            ? strata::poly::poly_df2_bucket_extra(df2_cfg, next_p, block_cap, block_cap, block_cap,
+                                                                  max_rows)
+                            : 1;
+                    if (next_w > 0) {
+                        std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
+                                                strata::poly::DFlash2Drafter::kMaxDrafts>
+                            post_d{};
+                        if (engine.draft_batch_df2(post_s.data(), post_a.data(), post_p0.data(), post_nn.data(), n_post,
+                                                   next_w, post_d.data(), nullptr, true, post_f.data())) {
+                            for (int m = 0; m < n_post; ++m) {
+                                const int j = post_j[(size_t) m];
+                                for (int d = 0; d < next_w; ++d)
+                                    slot_df2_d[(size_t) j][(size_t) d] =
+                                        post_d[(size_t) m * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                slot_df2_n[(size_t) j] = next_w;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+#if defined(STRATA_GPU_METAL)
+        const int chain_row_budget = std::min(engine.step_rows_alone(), 32);
+#else
+        const int chain_row_budget = std::min(engine.step_rows_alone(), engine.step_multi_max_rows());
+#endif
+        const int per_seq_k =
+            (guessing && !use_batch_df2 && !engine.supports_batch_df2() && !engine.steps_windows())
+                ? engine.batch_mtp_chain_k_for((int) live.size(), chain_row_budget)
+                : 0;
+        if (per_seq_k >= 2) {
+            constexpr int kStride = 3;
+            std::vector<int> multi_n_drafts(live.size(), 0);
+            std::vector<int> want_k(live.size(), 0);
+            std::vector<int32_t> multi_drafts(live.size() * (size_t) kStride, 0);
+            draft_live.clear();
+            draft_feed.clear();
+            draft_idx.clear();
+            const size_t n_live = live.size();
+            const int slot_cap = batch_mtp_cap > 0 ? std::min((int) n_live, batch_mtp_cap) : (int) n_live;
+            const bool keep_rr_fixed =
+                strata::poly::cuda_indirect_graph_enabled() && slot_cap >= (int) n_live;
+            const size_t start = keep_rr_fixed ? 0 : (rr % n_live);
+            int max_req_k = 0;
+            for (size_t m = 0; m < n_live && (int) draft_live.size() < slot_cap; ++m) {
+                const size_t idx = (start + m) % n_live;
+                const size_t j = (size_t) live[idx] - 1;
+                const long long rem_after_feed = wants[j] - (long long) got[j].size() - 1;
+                const int64_t rem_ctx = (int64_t) engine.max_context() - slot_pos[j] - 1;
+                const int sk = (int) std::min<int64_t>({(int64_t) per_seq_k, (int64_t) rem_after_feed, rem_ctx});
+                if (sk < 1) continue;
+                want_k[idx] = sk;
+                draft_live.push_back(live[idx]);
+                draft_feed.push_back(feed[idx]);
+                draft_idx.push_back(idx);
+                if (sk > max_req_k) max_req_k = sk;
+            }
+            if (max_req_k >= 1 && !draft_live.empty()) {
+                std::vector<int32_t> chain_out(draft_live.size() * (size_t) max_req_k, 0);
+                std::vector<int> chain_n(draft_live.size(), 0);
+                engine.draft_many_chain(draft_live.data(), draft_feed.data(), (int) draft_live.size(), max_req_k,
+                                        chain_out.data(), chain_n.data(), max_req_k,
+                                        engine.batch_mtp_chain_min_prob());
+                for (size_t m = 0; m < draft_idx.size(); ++m) {
+                    const size_t idx = draft_idx[m];
+                    const int nd = std::min(chain_n[m], want_k[idx]);
+                    if (nd > 0) {
+                        std::memcpy(multi_drafts.data() + idx * (size_t) kStride,
+                                    chain_out.data() + m * (size_t) max_req_k, (size_t) nd * sizeof(int32_t));
+                    }
+                    multi_n_drafts[idx] = nd;
+                    offered += nd;
+                }
+                if (batch_mtp_cap > 0 && !keep_rr_fixed) rr = (start + 1) % n_live;
+            }
+            engine.step_picks();
+            engine.step_multi(live.data(), feed.data(), (int) live.size(), multi_drafts.data(),
+                              multi_n_drafts.data(), kStride);
+            ++steps;
+            kept.assign(live.size(), 1);
+            for (size_t i = 0, row = 0; i < live.size(); ++i) {
+                const size_t j = (size_t) live[i] - 1;
+                const int nd = multi_n_drafts[i];
+                const int32_t* dr = multi_drafts.data() + i * (size_t) kStride;
+                got[j].push_back(feed[i]);
+                ++tokens;
+                int kept_n = 1;
+                int32_t t = engine.picked((int) row);
+                for (int d = 0; d < nd; ++d) {
+                    if (t != dr[d]) break;
+                    if ((long long) got[j].size() >= wants[j]) {
+                        ++right;
+                        break;
+                    }
+                    got[j].push_back(t);
+                    ++tokens;
+                    ++right;
+                    ++kept_n;
+                    t = engine.picked((int) row + 1 + d);
+                }
+                next[j] = t;
+                kept[i] = kept_n;
+                slot_pos[j] += kept_n;
+                slot_df2_n[j] = 0;
+                row += (size_t) (1 + nd);
+            }
+            engine.keep_step_multi(kept.data());
+            continue;
+        }
+        for (size_t i = 0; i < live.size(); ++i) got[(size_t) live[i] - 1].push_back(feed[i]);
+        if (guessing) {
+            // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
+            guess.assign(live.size(), -1);
+            const int step_cap = (engine.cuda_step_rmax_limit() > 64) ? engine.step_rows_alone()
+                                                                      : std::min(engine.step_rows_alone(), 32);
+            const int row_budget = std::max(0, step_cap - (int) live.size());
+            const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
+            if (cap > 0 && !live.empty()) {
+                draft_live.clear();
+                draft_feed.clear();
+                draft_idx.clear();
+                const size_t n_live = live.size();
+                const bool keep_rr_fixed =
+                    strata::poly::cuda_indirect_graph_enabled() && cap >= (int) n_live;
+                const size_t start = keep_rr_fixed ? 0 : (rr % n_live);
+                for (size_t m = 0; m < n_live && (int) draft_live.size() < cap; ++m) {
+                    const size_t idx = (start + m) % n_live;
+                    if ((long long) got[(size_t) live[idx] - 1].size() >= wants[(size_t) live[idx] - 1]) continue;
+                    draft_live.push_back(live[idx]);
+                    draft_feed.push_back(feed[idx]);
+                    draft_idx.push_back(idx);
+                }
+                if (!draft_live.empty()) {
+                    draft_out.resize(draft_live.size());
+                    engine.draft_many(draft_live.data(), draft_feed.data(), (int) draft_live.size(), draft_out.data());
+                    for (size_t m = 0; m < draft_idx.size(); ++m) {
+                        guess[draft_idx[m]] = draft_out[m];
+                        offered += draft_out[m] >= 0;
+                    }
+                    if (!keep_rr_fixed) rr = (start + 1) % n_live;
+                }
+            }
+            engine.step_picks();
+            engine.step(live.data(), feed.data(), (int) live.size(), guess.data());
+        } else {
+            engine.step_picks();
+            engine.step(live.data(), feed.data(), (int) live.size());
+        }
+        ++steps;
+        tokens += (long long) live.size();
+        kept.assign(live.size(), 1);
+        for (size_t i = 0, row = 0; i < live.size(); ++i) {
+            const size_t j = (size_t) live[i] - 1;
+            int32_t t = engine.picked((int) row);
+            const bool guessed = guessing && guess[i] >= 0;
+            if (guessed && t == guess[i]) {
+                got[j].push_back(t);
+                kept[i] = 2;
+                ++right;
+                t = engine.picked((int) row + 1);
+            }
+            next[j] = t;
+            slot_pos[j] += kept[i];
+            slot_df2_n[j] = 0;
+            row += guessed ? 2 : 1;
+        }
+        if (guessing) engine.keep_step(kept.data());
+    }
+    for (int j = 0; j < k; ++j) got[(size_t) j].resize((size_t) wants[(size_t) j]);
+    const double step_ms = ms_since(t1);
+    if (guessing)
+        std::fprintf(stderr, "check-batch: --batch-mtp: %lld steps, %lld of %lld guesses right\n", steps, right,
+                     offered);
+    else if (use_batch_df2 && offered > 0)
+        std::fprintf(stderr, "check-batch: batch-df2: %lld steps, %lld of %lld drafts right (%.1f%%)\n", steps, right,
+                     offered, 100.0 * (double) right / (double) offered);
+    int rc = 0;
+    for (int j = 0; j < k; ++j) {
+        size_t same = 0;
+        while (same < want[(size_t) j].size() && want[(size_t) j][same] == got[(size_t) j][same]) ++same;
+        std::fprintf(stderr, "check-batch: sequence %d: the first %zu of %lld tokens as on its own\n", j + 1, same,
+                     wants[(size_t) j]);
+        if (same < want[(size_t) j].size()) rc = 1;
+    }
+    if (stagger)   // the steps' time with the prompts read between them
+        std::fprintf(stderr, "check-batch: %d prompts read in %.0f ms, %lld steps of %lld tokens in all in %.0f ms\n",
+                     k, read_ms, steps, tokens, step_ms);
+    else
+        std::fprintf(stderr, "check-batch: %d prompts read in %.0f ms, %lld steps of %lld tokens in %.0f ms (%.1f tok/s "
+                             "together)\n",
+                     k, read_ms, steps, tokens, step_ms, step_ms > 0 ? 1000.0 * (double) tokens / step_ms : 0.0);
+    return rc;
 }
 
 }  // namespace strata::poly::cli

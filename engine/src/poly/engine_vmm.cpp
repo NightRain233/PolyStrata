@@ -1987,4 +1987,142 @@ void Engine::vmm_free(Mapped& m) {
     m.base = 0;
 }
 
+// read_groups()'s rows: `bytes` of VRAM at carry_map_ (addresses for `most`), out of the expert cache where the card
+// has not that much free, until end_read() gives it back (carry_give()).  Null where it cannot be mapped.
+float* Engine::carry_take(size_t bytes, size_t most) {
+    if (!carry_map_.base) vmm_reserve(carry_map_, most);
+    if (bytes > carry_map_.reserved) return nullptr;
+    if (carry_map_.mapped >= bytes) return (float*) carry_map_.base;
+    finish_async_loan_return(true);
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+    sync_st("a read's rows");
+    const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = wddm_clamp_free_bytes(free_b);
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = cuda_uma_clamp_free(free_b, total_b);
+    free_b = linux_hip_uma_clamp_free(free_b, false);
+    if (pool_on_) free_b = vpool_bytes();
+    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    if (exp_ && free_b < want + quarter) {
+        const size_t had = expert_cache_bytes();
+        shrink_cache(want + quarter - free_b);
+        held_is_budget();
+        const size_t now = expert_cache_bytes();
+        carry_cut_ += had > now ? had - now : 0;
+    }
+    const size_t prev_carry = carry_map_.mapped;
+    carry_lent_ = true;   // carry_give() gives back what was cut even if the map below fails
+    try {
+        vmm_map(carry_map_, bytes, SIZE_MAX, "a read's rows");
+    } catch (const std::runtime_error&) {
+        carry_give();
+        return nullptr;
+    }
+    if ((!pool_on_ || !pool_claimed_) && carry_map_.mapped > prev_carry)
+        dxgi_reclaim_.note_alloc(carry_map_.mapped - prev_carry);
+    return (float*) carry_map_.base;
+}
+
+bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
+#if defined(STRATA_GPU_METAL)
+    (void) m, (void) bytes, (void) most, (void) what;
+    return false;
+#else
+    if (!vmm_ || split_ || bytes == 0) return false;
+    if (!m.base) vmm_reserve(m, std::max(bytes, most));
+    if (bytes > m.reserved) return false;
+    if (m.mapped >= bytes) return true;
+    finish_async_loan_return(true);
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), what);
+    sync_st(what);
+    const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - m.mapped;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = wddm_clamp_free_bytes(free_b);
+    free_b = cuda_uma_clamp_free(free_b, total_b);
+    free_b = linux_hip_uma_clamp_free(free_b, false);
+    if (pool_on_) free_b = vpool_bytes();
+    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    if (exp_ && free_b < want + quarter) {
+        const size_t had = expert_cache_bytes();
+        shrink_cache(want + quarter - free_b);
+        held_is_budget();
+        const size_t now = expert_cache_bytes();
+        lend_cut_ += had > now ? had - now : 0;
+    }
+    if (std::find(lent_maps_.begin(), lent_maps_.end(), &m) == lent_maps_.end()) lent_maps_.push_back(&m);
+    try {
+        vmm_map(m, bytes, SIZE_MAX, what);
+    } catch (const std::runtime_error&) {
+        return false;   // what was cut goes back at end_read()
+    }
+    return true;
+#endif
+}
+
+void Engine::lend_give() {
+#if !defined(STRATA_GPU_METAL)
+    on_lend_give();
+    if (lent_maps_.empty() && lend_cut_ == 0) return;
+    if (!lent_maps_.empty()) {
+        finish_async_loan_return(true);
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's lent buffers");
+        if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's lent buffers");
+        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's lent buffers");
+        sync_st("a read's lent buffers");
+        for (Mapped* m : lent_maps_) vmm_unmap(*m, 0);
+        lent_maps_.clear();
+    }
+    if ((exp_ || slab_experts_enabled()) && lend_cut_ > 0) {
+        const size_t grow = std::min(lend_cut_, reclaimable_cache_headroom());
+        if (grow > 0) {
+            const size_t before_grow = expert_cache_bytes();
+            grow_cache(grow, true);
+            const size_t after_grow = expert_cache_bytes();
+            if (after_grow > before_grow) {
+                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                invalidate_midgen_vram_poll_cache();
+            }
+        } else {
+            held_is_budget();
+        }
+        lend_cut_ -= grow;
+        if (lend_cut_ > 0) reset_vram_poll_state();
+    } else {
+        lend_cut_ = 0;
+    }
+#endif
+}
+
+void Engine::carry_give() {
+    finish_async_loan_return(true);
+    if (!carry_lent_ && carry_cut_ == 0) return;
+    if (carry_lent_) {
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+        if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's rows");
+        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's rows");
+        sync_st("a read's rows");
+        vmm_unmap(carry_map_, 0);
+        carry_lent_ = false;
+    }
+    if ((exp_ || slab_experts_enabled()) && carry_cut_ > 0) {
+        const size_t grow = std::min(carry_cut_, reclaimable_cache_headroom());
+        if (grow > 0) {
+            const size_t before_grow = expert_cache_bytes();
+            grow_cache(grow, true);
+            const size_t after_grow = expert_cache_bytes();
+            if (after_grow > before_grow) {
+                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                invalidate_midgen_vram_poll_cache();
+            }
+        } else held_is_budget();
+        carry_cut_ -= grow;
+        if (carry_cut_ > 0) reset_vram_poll_state();
+    } else {
+        carry_cut_ = 0;
+    }
+}
+
 }  // namespace strata::poly

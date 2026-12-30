@@ -5,8 +5,11 @@ setting is provided.
 """
 from __future__ import annotations
 
+import array
 import os
 import re
+import threading
+import unicodedata
 from collections.abc import Mapping
 
 _STRICT_INT_RE = re.compile(r"[+-]?[0-9]+")
@@ -157,3 +160,223 @@ def effective_shared_prefix_slots(cfg: dict, args: list[str] | None = None) -> i
             )
         return val
     return None
+
+
+def _lcp_chars(a: str, b: str) -> int:
+    """Longest common character prefix length via doubling 4 KiB slices + bisect.
+
+    Mirrors `strata_tokenizer.common_prefix_len` to avoid importing `regex` at top-level in `server.py`.
+    """
+    if a is b:
+        return len(a)
+    n = min(len(a), len(b))
+    lo, step = 0, 4096
+    while lo < n:
+        hi = min(n, lo + step)
+        if a[lo:hi] != b[lo:hi]:
+            break
+        lo, step = hi, min(step * 2, 1 << 20)
+    else:
+        return n
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _plain_spans_agree_until(a, b, limit: int) -> int:
+    """First position below `limit` where two sorted disjoint `plain` span tuples differ, or `limit`.
+
+    Mirrors `strata_tokenizer.plain_agree_until` to avoid importing `regex` at top-level in `server.py`.
+    """
+    if not a and not b:
+        return limit
+    ca = [(x, min(y, limit)) for x, y in a if x < limit and y > x]
+    cb = [(x, min(y, limit)) for x, y in b if x < limit and y > x]
+    for (xa, ya), (xb, yb) in zip(ca, cb):
+        if (xa, ya) != (xb, yb):
+            return min(xa, xb) if xa != xb else min(ya, yb)
+    if len(ca) != len(cb):
+        longer = ca if len(ca) > len(cb) else cb
+        return longer[min(len(ca), len(cb))][0]
+    return limit
+
+
+def _is_safe_tok_split_boundary(prompt: str, pos: int, is_raw: bool) -> bool:
+    """True when `pos` is a provable pre-tokenizer barrier so no regex piece or BPE merge crosses it."""
+    if pos <= 0 or pos >= len(prompt):
+        return False
+    prev = prompt[pos - 1]
+    nxt = prompt[pos]
+    # 1) Universal newline barrier (for raw SentencePiece / Gemma 4, GEMMA4_PATTERN = r"[^\n]+|\n+" splits
+    #    strictly on `\n` after replacing spaces with `▁`, so indented lines starting with space/tab are exact).
+    if prev == "\n":
+        if is_raw:
+            return nxt not in ("\r", "\n") and not unicodedata.category(nxt).startswith("M")
+        return (nxt not in ("\r", "\n", " ", "\t", "/")
+                and not nxt.isspace()
+                and not unicodedata.category(nxt).startswith("M"))
+    if is_raw:
+        return False
+    # 2) Non-raw word-to-space-word barrier: "<alnum> <alpha>".
+    if prev.isascii() and prev.isalnum() and nxt == " " and pos + 1 < len(prompt):
+        n2 = prompt[pos + 1]
+        if n2.isascii() and n2.isalpha():
+            return True
+    # 3) Non-raw digit-to-punctuation barrier (e.g. minified JSON): "<digit>[,}];:]".
+    if prev.isascii() and prev.isdigit() and nxt in (",", "}", "]", ";", ":"):
+        return True
+    # 4) Non-raw letter-to-digit barrier: "<letter><digit>".
+    if prev.isalpha() and not unicodedata.category(prev).startswith("M") and nxt.isascii() and nxt.isdigit():
+        return True
+    # 5) Non-raw letter-to-CJK-punctuation barrier (no apostrophe contractions).
+    if prev.isalpha() and not unicodedata.category(prev).startswith("M") and nxt in ("，", "。", "！", "？", "；", "：", "、"):
+        return True
+    return False
+
+
+def _find_tok_split_candidates(prompt: str, lo: int, hi: int, is_raw: bool, limit: int = 16) -> list[int]:
+    """Candidate split positions in `(lo, hi]`, preferring `\\n\\n`, then `\\n`, then non-raw piece barriers."""
+    if hi <= lo:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    p = hi
+    while len(out) < limit and p > lo:
+        idx = prompt.rfind("\n\n", lo, p)
+        if idx < 0:
+            break
+        cand = idx + 2
+        if cand <= hi and cand not in seen and _is_safe_tok_split_boundary(prompt, cand, is_raw):
+            out.append(cand)
+            seen.add(cand)
+        p = idx
+    p = hi
+    while len(out) < limit and p > lo:
+        idx = prompt.rfind("\n", lo, p)
+        if idx < 0:
+            break
+        cand = idx + 1
+        if cand <= hi and cand not in seen and _is_safe_tok_split_boundary(prompt, cand, is_raw):
+            out.append(cand)
+            seen.add(cand)
+        p = idx
+    if is_raw or len(out) >= limit:
+        return out
+    for pos in range(hi, lo, -1):
+        if pos not in seen and _is_safe_tok_split_boundary(prompt, pos, is_raw):
+            out.append(pos)
+            seen.add(pos)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _safe_tok_decode(tok, ids: list[int]) -> str | None:
+    """Decode `ids` rejecting split UTF-8 byte sequences (never returning a silent replacement char)."""
+    try:
+        return tok.decode(ids, errors="strict")
+    except TypeError:
+        try:
+            s = tok.decode(ids)
+        except Exception:
+            return None
+        return None if "\ufffd" in s else s
+    except Exception:
+        return None
+
+
+def _tok_has_special_near(tok, prompt: str, lo: int, hi: int) -> bool:
+    """True if any special token overlaps `prompt[lo:hi]`."""
+    lo = max(0, lo)
+    hi = min(len(prompt), hi)
+    if lo >= hi:
+        return False
+    has_sp = getattr(tok, "has_special_in_range", None)
+    if has_sp is not None:
+        return has_sp(prompt, lo, hi)
+    sp_re = getattr(tok, "_special_re", None)
+    if sp_re is not None:
+        return sp_re.search(prompt, lo, hi) is not None
+    specials = getattr(tok, "special_tokens", None)
+    if isinstance(specials, dict) and specials:
+        sub = prompt[lo:hi]
+        return any(s in sub for s in specials)
+    specials_seq = getattr(tok, "SPECIALS", None) or getattr(tok, "control_tokens", None)
+    if specials_seq:
+        sub = prompt[lo:hi]
+        return any(s in sub for s in specials_seq)
+    sub = prompt[lo:hi]
+    return ("<|" in sub) or ("|>" in sub) or ("<think>" in sub) or ("</think>" in sub)
+
+
+def _decode_prefix_near(tok, ids: list[int], idx: int, lo_k: int, hi_k: int) -> tuple[int, str] | None:
+    for delta in (0, -1, -2, -3, 1, 2, 3):
+        k = idx + delta
+        if lo_k <= k <= hi_k:
+            d = _safe_tok_decode(tok, ids[:k])
+            if d is not None:
+                return k, d
+    return None
+
+
+def _find_generic_cut_index(tok, cached_str: str, cached_ids: list[int], prompt: str,
+                            target_chars: int, max_k: int) -> tuple[int, str] | None:
+    """Safeguarded interpolated search for exact token index `k` with `decode(cached_ids[:k]) == prompt[:target_chars]`."""
+    if max_k < 1 or target_chars <= 0:
+        return None
+    lo_k, hi_k = 1, max_k
+    lo_len, hi_len = 0, len(cached_str)
+    mid = max(lo_k, min(hi_k, int(len(cached_ids) * target_chars / max(1, len(cached_str)))))
+    visited: set[int] = set()
+    for _ in range(20):
+        if lo_k > hi_k:
+            break
+        if mid in visited:
+            mid = (lo_k + hi_k) // 2
+            if mid in visited:
+                break
+        res = _decode_prefix_near(tok, cached_ids, mid, lo_k, hi_k)
+        if res is None:
+            break
+        k, d = res
+        visited.add(mid)
+        visited.add(k)
+        dlen = len(d)
+        if dlen == target_chars:
+            return (k, d) if prompt.startswith(d) else None
+        if dlen < target_chars:
+            lo_k = k + 1
+            lo_len = dlen
+        else:
+            hi_k = k - 1
+            hi_len = dlen
+        if lo_k > hi_k:
+            break
+        if hi_len > lo_len and lo_len < target_chars < hi_len:
+            est = lo_k + int((hi_k - lo_k) * (target_chars - lo_len) / (hi_len - lo_len))
+        else:
+            est = (lo_k + hi_k) // 2
+        mid = max(lo_k, min(hi_k, est))
+    return None
+
+
+class _SharedPrefixTokEntry:
+    __slots__ = ("scope", "head_hash", "text", "plain", "ids", "text_bytes",
+                 "cum_bytes", "utf8_bytes", "is_ascii", "offset_checked", "index_lock")
+
+    def __init__(self, scope: tuple, head_hash: int, text: str, plain: tuple, ids: list[int], text_bytes: int):
+        self.scope = scope
+        self.head_hash = head_hash
+        self.text = text
+        self.plain = plain
+        self.ids = ids
+        self.text_bytes = text_bytes
+        self.cum_bytes: array.array | None = None
+        self.utf8_bytes: bytes | None = None
+        self.is_ascii: bool = False
+        self.offset_checked: bool = False
+        self.index_lock = threading.Lock()
