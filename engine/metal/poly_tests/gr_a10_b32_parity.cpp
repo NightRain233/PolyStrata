@@ -2273,19 +2273,19 @@ int test_serial_fuse_policy_gates(bool is_a10, bool has_m4) {
         const auto m3_24g      = make_topo(false, 15, 10,  24);
         const auto a11_256g    = make_topo(true,  18, 64, 256);
 
-        // Ultra + autotune=1: mask=3 (qsa|gdn, never gr), min_rows=64 -> for_rows(63)==false, for_rows(64)==true.
+        // Ultra + autotune=1: mask=3 (qsa|gdn, never gr), min_rows=32 -> for_rows(31)==false, for_rows(32)==true.
         md::set_hw_topo_override_for_test(&ultra_256g);
         md::set_metal_autotune_override_for_test(1);
         expect(md::a10_serial_fuse_flag_mask() == 3, "Ultra autotune=1 flag_mask must be 3 (qsa|gdn)");
-        expect(md::a10_serial_fuse_flag_min_rows() == 64, "Ultra autotune=1 flag_min_rows must be 64");
+        expect(md::a10_serial_fuse_flag_min_rows() == 32, "Ultra autotune=1 flag_min_rows must be 32");
         const bool hw_ok = has_m4 && g::metal::optimize() && !md::metal_force_m3_enabled();
         expect(p::metal_a10_serial_fuse_mask() == (hw_ok ? 3 : 0), "Ultra autotune=1 effective mask");
-        expect(p::metal_a10_serial_fuse_min_rows() == (hw_ok ? 64 : 0), "Ultra autotune=1 effective min_rows");
+        expect(p::metal_a10_serial_fuse_min_rows() == (hw_ok ? 32 : 0), "Ultra autotune=1 effective min_rows");
         expect(!p::metal_a10_serial_fuse_gr_enabled(), "Ultra autotune=1 must never auto-enable gr");
-        expect(!p::metal_a10_serial_fuse_qsa_for_rows(63), "Ultra autotune=1 qsa_for_rows(63) must be false");
-        expect(p::metal_a10_serial_fuse_qsa_for_rows(64) == hw_ok, "Ultra autotune=1 qsa_for_rows(64) must match hw_ok");
-        expect(!p::metal_a10_serial_fuse_gdn_for_rows(63), "Ultra autotune=1 gdn_for_rows(63) must be false");
-        expect(p::metal_a10_serial_fuse_gdn_for_rows(64) == hw_ok, "Ultra autotune=1 gdn_for_rows(64) must match hw_ok");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(31), "Ultra autotune=1 qsa_for_rows(31) must be false");
+        expect(p::metal_a10_serial_fuse_qsa_for_rows(32) == hw_ok, "Ultra autotune=1 qsa_for_rows(32) must match hw_ok");
+        expect(!p::metal_a10_serial_fuse_gdn_for_rows(31), "Ultra autotune=1 gdn_for_rows(31) must be false");
+        expect(p::metal_a10_serial_fuse_gdn_for_rows(32) == hw_ok, "Ultra autotune=1 gdn_for_rows(32) must match hw_ok");
 
         // Ultra + autotune=0 -> rollback to OFF.
         md::set_metal_autotune_override_for_test(0);

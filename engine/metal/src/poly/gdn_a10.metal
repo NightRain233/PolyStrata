@@ -1935,13 +1935,164 @@ kernel void poly_a10_gdn_adjoint_seqs_s2(constant GdnA10RoSeqsTreeArgs& a [[buff
     gdn_a10_epilogue_half_seqs_vec4<P>(a, si, h, first, srows, n_valid, tid, sg, lane, s_is_last);
 }
 
+// Stage 2 (P=1): MAX_M=8, N_SG=4 (128 threads), 1 TG owns all 128 columns of (seq, head).
+// Zero gated_io HBM traffic, zero seq_cst fences, zero head_done atomics, zero coherent(device).
+// TGSM: s_z4 (4 KiB) + s_c (256 B) + s_ss (128 B) + s_dc/s_sh/s_par (~72 B) = ~4.5 KiB.
+// Grid: {v_heads, n_seqs, 1}, Threads: 128.
+template <bool STATE_BF16>
+kernel void poly_a10_gdn_adjoint_seqs_s2_p1_t(constant GdnA10RoSeqsTreeArgs& a [[buffer(0)]],
+                                              uint2 tg [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]],
+                                              uint sg [[simdgroup_index_in_threadgroup]],
+                                              uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int DIM = 128;
+    constexpr int N_SG = 4;
+    constexpr int MAX_M = 8;
+
+    threadgroup float4 s_z4[MAX_M * 32];
+    threadgroup float s_c[MAX_M * MAX_M];
+    threadgroup float s_ss[MAX_M][N_SG];
+    threadgroup float s_dc[MAX_M];
+    threadgroup float s_sh[MAX_M];
+    threadgroup char s_par[MAX_M];
+
+    const int si = int(tg.y);
+    if (si >= a.n_seqs) return;
+    const int first = a.first[si];
+    const int srows = a.rows[si];
+    if (srows <= 0 || srows > MAX_M) return;
+
+    const int v_heads = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int h = int(tg.x);
+    if (h >= v_heads) return;
+    const int hk = h % k_heads;
+
+    const ulong keys = ulong(DIM) * ulong(k_heads);
+    const ulong d_inner = ulong(DIM) * ulong(v_heads);
+    const ulong row_n = 2ul * keys + d_inner;
+
+    device const GdnA10PolyTreeSpec* dt_spec = a.d_trees ? (a.d_trees + a.tree_idx[si]) : nullptr;
+    const bool is_tree = (dt_spec != nullptr && dt_spec->is_linear == 0);
+    const int n_valid = (dt_spec != nullptr) ? min(srows, int(dt_spec->n)) : srows;
+
+    if (tid < uint(n_valid)) {
+        const int idx = int(tid);
+        const int t = first + idx;
+        s_dc[idx] = a.ro_alpha[ulong(t) * ulong(v_heads) + ulong(h)];
+        s_sh[idx] = a.ro_beta[ulong(t) * ulong(v_heads) + ulong(h)];
+        s_par[idx] = is_tree ? dt_spec->parent[idx] : char(idx - 1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 1: adjoint query back-propagation reading k4 directly from L1-cached ro_qkv.
+    for (int m = int(sg); m < n_valid; m += N_SG) {
+        if (lane < uint(MAX_M)) s_c[m * MAX_M + int(lane)] = 0.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float4 u4 = reinterpret_cast<device const float4*>(
+            a.ro_qkv + ulong(first + m) * row_n + ulong(hk) * 128ul)[lane];
+        int cur = m;
+        for (int steps = 0; cur >= 0 && cur < n_valid && steps < n_valid; ++steps) {
+            const float4 k4 = reinterpret_cast<device const float4*>(
+                a.ro_qkv + ulong(first + cur) * row_n + keys + ulong(hk) * 128ul)[lane];
+            const float c = s_sh[cur] * simd_sum(dot(k4, u4));
+            if (lane == 0u) s_c[m * MAX_M + cur] = c;
+            u4 = s_dc[cur] * fma(float4(-c), k4, u4);
+            cur = int(s_par[cur]);
+        }
+        s_z4[m * 32 + int(lane)] = u4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 2: each SG owns 32 contiguous columns j = sg*32 + jj; lane == jj captures o[m, j] in registers.
+    float my_o[MAX_M];
+#pragma clang loop unroll(full)
+    for (int m = 0; m < MAX_M; ++m) my_o[m] = 0.0f;
+
+    device const float* seq_state = a.state[si];
+    for (int jj = 0; jj < 32; ++jj) {
+        const int j = int(sg) * 32 + jj;
+        const float4 s4 = gdn_state_load4<STATE_BF16>(seq_state, (ulong(h) * 128ul + ulong(j)) * 128ul, lane);
+        const float v_val = (lane < uint(n_valid))
+                                ? a.ro_qkv[ulong(first + int(lane)) * row_n + 2ul * keys + ulong(h) * 128ul + ulong(j)]
+                                : 0.0f;
+        const bool take = (lane == uint(jj));
+#pragma clang loop unroll(full)
+        for (int mb = 0; mb < MAX_M; mb += 4) {
+            if (mb + 3 < n_valid) {
+                const float c0 = (lane < uint(n_valid)) ? s_c[(mb + 0) * MAX_M + int(lane)] : 0.0f;
+                const float c1 = (lane < uint(n_valid)) ? s_c[(mb + 1) * MAX_M + int(lane)] : 0.0f;
+                const float c2 = (lane < uint(n_valid)) ? s_c[(mb + 2) * MAX_M + int(lane)] : 0.0f;
+                const float c3 = (lane < uint(n_valid)) ? s_c[(mb + 3) * MAX_M + int(lane)] : 0.0f;
+                const float o0 = simd_sum(fma(c0, v_val, dot(s4, s_z4[(mb + 0) * 32 + int(lane)])));
+                const float o1 = simd_sum(fma(c1, v_val, dot(s4, s_z4[(mb + 1) * 32 + int(lane)])));
+                const float o2 = simd_sum(fma(c2, v_val, dot(s4, s_z4[(mb + 2) * 32 + int(lane)])));
+                const float o3 = simd_sum(fma(c3, v_val, dot(s4, s_z4[(mb + 3) * 32 + int(lane)])));
+                if (take) {
+                    my_o[mb + 0] = o0;
+                    my_o[mb + 1] = o1;
+                    my_o[mb + 2] = o2;
+                    my_o[mb + 3] = o3;
+                }
+            } else if (mb < n_valid) {
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 4; ++k) {
+                    if (mb + k < n_valid) {
+                        const float cm = (lane < uint(n_valid)) ? s_c[(mb + k) * MAX_M + int(lane)] : 0.0f;
+                        const float o = simd_sum(fma(cm, v_val, dot(s4, s_z4[(mb + k) * 32 + int(lane)])));
+                        if (take) my_o[mb + k] = o;
+                    }
+                }
+            }
+        }
+    }
+
+    // In-TG register RMSNorm + sigmoid(z) -> coalesced FP16 out_xh write (0 device fences, 0 atomics).
+#pragma clang loop unroll(full)
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < n_valid) {
+            const float sg_ss = simd_sum(my_o[m] * my_o[m]);
+            if (lane == 0u) s_ss[m][sg] = sg_ss;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int col = int(sg) * 32 + int(lane);
+    const float ow = a.o_norm[col];
+    const ulong conv_dim = ulong(a.conv_dim);
+    const ulong qg_stride = conv_dim + d_inner;
+    const float eps = a.eps;
+
+#pragma clang loop unroll(full)
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= srows) break;
+        const int t = first + m;
+        const ulong out_idx = ulong(t) * d_inner + ulong(h) * 128ul + ulong(col);
+        if (m >= n_valid) {
+            a.out_xh[out_idx] = half(0.0f);
+        } else {
+            const float ss = (s_ss[m][0] + s_ss[m][1]) + (s_ss[m][2] + s_ss[m][3]);
+            const float inv_rms = rsqrt(ss / 128.0f + eps);
+            const float z = a.qkv_gate[ulong(t) * qg_stride + conv_dim + ulong(h) * 128ul + ulong(col)];
+            const float y = my_o[m] * inv_rms * ow * (1.0f / (1.0f + exp(-z)));
+            a.out_xh[out_idx] = half(clamp(y, -65504.0f, 65504.0f));
+        }
+    }
+}
+
 #ifdef STRATA_GDN_BF16
+template [[host_name("poly_a10_gdn_adjoint_seqs_s2_p1_bf16")]]
+kernel decltype(poly_a10_gdn_adjoint_seqs_s2_p1_t<true>) poly_a10_gdn_adjoint_seqs_s2_p1_t<true>;
+
 template [[host_name("poly_a10_gdn_adjoint_seqs_s2_p16_bf16")]]
 kernel decltype(poly_a10_gdn_adjoint_seqs_s2<16, true>) poly_a10_gdn_adjoint_seqs_s2<16, true>;
 
 template [[host_name("poly_a10_gdn_adjoint_seqs_s2_p8_bf16")]]
 kernel decltype(poly_a10_gdn_adjoint_seqs_s2<8, true>) poly_a10_gdn_adjoint_seqs_s2<8, true>;
 #else
+template [[host_name("poly_a10_gdn_adjoint_seqs_s2_p1")]]
+kernel decltype(poly_a10_gdn_adjoint_seqs_s2_p1_t<false>) poly_a10_gdn_adjoint_seqs_s2_p1_t<false>;
+
 template [[host_name("poly_a10_gdn_adjoint_seqs_s2_p16")]]
 kernel decltype(poly_a10_gdn_adjoint_seqs_s2<16, false>) poly_a10_gdn_adjoint_seqs_s2<16, false>;
 

@@ -142,9 +142,11 @@ void* metal_gdn_a10_decode_ro_seqs(const float* qkv_gate, const float* beta_alph
                                    int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream,
                                    bool state_bf16 = false);
 
-/// 2-dispatch multi-sequence read-only Adjoint Query Back-Propagation GDN decode (rows[si] <= 8, arbitrary
-/// tree branching or linear when d_trees == nullptr / is_linear != 0; supports FP32 and BF16 S.s).
-/// Returns device half* (xh_main) on success, or nullptr on disabled/ineligible/misaligned.
+/// 2-dispatch multi-sequence read-only Adjoint Query Back-Propagation GDN decode (rows[si] <= 8,
+/// total_rows <= 64, arbitrary tree branching or linear when d_trees == nullptr / is_linear != 0;
+/// supports FP32 and BF16 S.s). Auto-selects zero-seq_cst P=1 on apple10-ultra-96g+ (autotune=1)
+/// for segs.n * v_heads >= 256 and P=8/16 otherwise; uses DenseA10Scratch::xh_main for total_rows <= 32
+/// and GdnSerialXhScratch for total_rows in 33..64. Returns device half* on success, or nullptr.
 void* metal_gdn_a10_decode_ro_seqs_adjoint(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                            const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
                                            float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
@@ -177,9 +179,9 @@ void* metal_gdn_a10_decode_mutable(const float* qkv_gate, const float* beta_alph
                                    float* gated_io, int s_dim, int v_heads, int k_heads, int rows,
                                    float eps, void* stream, bool state_bf16 = false);
 
-/// Shared 16B-aligned FP16 scratch buffer for Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096 half = 2 MiB).
-/// Reuses DenseA10Scratch::xh_main at rows <= 32 when available (0 extra VRAM); lazily allocates GdnSerialXhScratch
-/// only when STRATA_METAL_A10_SERIAL_FUSE QSA or GDN bit is active on Apple10 Metal 4. Never allocates inside capture.
+/// Shared 16B-aligned FP16 scratch buffer for Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096 half = 2 MiB)
+/// and multi-seq RO adjoint GDN at total_rows in 33..64. Reuses DenseA10Scratch::xh_main at rows <= 32 when available
+/// (0 extra VRAM); lazily allocates GdnSerialXhScratch only when active on Apple10. Never allocates inside capture.
 void* metal_a10_serial_wo_xh_buf(int cols, int rows, void* stream);
 
 /// Multi-sequence RO GDN decode (Stage 1 conv/L2/gates + Stage 2 P=8 float4 strict scan +
@@ -357,7 +359,7 @@ uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept;
 /// (dedicated lazy library poly_gdn_ro_seqs_half).
 const std::string& gdn_ro_seqs_half_source();
 
-/// Bytes currently allocated in GdnSerialXhScratch (guaranteed 0 when STRATA_METAL_A10_SERIAL_FUSE is OFF or non-Apple10).
+/// Bytes currently allocated in GdnSerialXhScratch (guaranteed 0 when serial fuse & R=33..64 adjoint are unused or non-Apple10).
 size_t gdn_serial_xh_scratch_allocated_bytes() noexcept;
 
 /// Direct raw launcher for Stage 1 (conv/L2/gates) + Stage 2 (P=8 float4 strict scan) + Stage 3 (out_sigmoid -> FP16 out_xh).
@@ -384,8 +386,9 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
                                 uint32_t head_done_stride = 1u, bool state_bf16 = false);
 
-/// Direct raw launcher for 2-dispatch multi-sequence read-only adjoint GDN (p_tiles = 8 or 16, FP32 or BF16 S.s).
-/// d_trees may be nullptr (linear multi-seq); seq_ids may be nullptr (defaults to si).
+/// Direct raw launcher for 2-dispatch multi-sequence read-only Adjoint Query Back-Propagation GDN
+/// (rows[si] <= 8, p_tiles in {1, 8, 16}, FP32 or BF16 S.s; d_trees may be nullptr for linear multi-seq,
+/// seq_ids may be nullptr to default to si; p_tiles == 1 uses zero-seq_cst register epilogue and ignores gated_io/head_done).
 bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
                               const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                               const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,

@@ -55,7 +55,8 @@ inline bool gdn_step_adjoint_enabled() noexcept {
 }
 
 /// Pure B.wo eligibility predicate matching the Metal RO-GDN direct-FP16 output guard contract in Qwen4::gdn()
-/// and Engine::lin_raw()'s n < kStageRows gate so lin_half(B.wo, ..., wo_xh) never falls back to pre-RMSNorm gated_.
+/// so lin_half(B.wo, ..., wo_xh) never falls back to pre-RMSNorm gated_. On Metal, `rows_lt_stage` (rows_ok)
+/// allows up to n <= 64 when the caller concurrently verifies `wo_accepts_a10_half(B.wo, n)` for n >= kStageRows.
 inline constexpr bool gdn_step_adjoint_wo_eligible(bool metal_optimize, bool rows_lt_stage, bool q_wo, bool dump,
                                                    bool wo_valid, float wo_scale,
                                                    int wo_n_in, int wo_n_out,

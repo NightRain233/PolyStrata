@@ -44,6 +44,24 @@ struct Q4Tree16SeqsDesc {
 /// outside Metal graph capture so whole-step ICB graphs capture the 1-dispatch path on step 1.
 void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept;
 
+/// Pre-compile the 2-stage Adjoint RO GDN Tree16 pipelines (Stage 1 TGSM + Stage 2 P=1/P=8/P=16)
+/// and ensure head_done scratch outside Metal graph capture when seqs adjoint is enabled.
+void warm_batch_tree16_adjoint_pipelines(bool state_bf16 = false) noexcept;
+
+/// 2-stage Adjoint multi-seq RO GDN Tree16 -> direct 16B-aligned FP16 out_xh for B.wo.
+/// Supports arbitrary PolyTreeSpec16 topologies (max_branch_slot <= 7, srows in [1..16],
+/// total_rows in [1..64], n_seqs in [1..64], s_dim == 128) and FP32/BF16 state.
+/// When p_tiles == 0 (auto), selects zero-seq_cst P=1 on apple10-ultra-96g+ (autotune=1) for
+/// segs.n * v_heads >= 256 and P=8/16 otherwise.
+/// Returns device half* out_xh on success, or nullptr to fall back cleanly.
+void* metal_batch_tree16_gdn_adjoint_ro_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                             const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                                             float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                             const float* o_norm, float* gated_io,
+                                             const PolyTreeSpec16* d_trees, const int* tree_idx,
+                                             int s_dim, int v_heads, int k_heads, int total_rows,
+                                             float eps, void* stream, bool state_bf16 = false, int p_tiles = 0);
+
 /// 1-dispatch fused multi-seq RO GDN Tree16 -> direct 16B-aligned FP16 out_xh for B.wo.
 /// Precondition: every sequence's tree has max_branch_slot <= 2, s_dim == 128, srows in [1..16],
 /// total_rows in [1..64]. Returns device half* out_xh on success, or nullptr to fall back cleanly
@@ -101,6 +119,17 @@ bool batch_tree16_gdn_fused_ro_seqs_raw(int p_tiles, bool state_bf16,
                                         const PolyTreeSpec16* d_trees, const int* tree_idx,
                                         int s_dim, int v_heads, int k_heads, int total_rows,
                                         float eps, void* stream);
+
+/// Direct raw launcher for 2-stage Adjoint RO GDN Tree16 into caller-supplied out_xh & head_done
+/// (used by L1 Metal parity tests). p_tiles must be 1, 8, or 16 (p_tiles == 1 ignores gated_io & head_done).
+bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
+                                          const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                          const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                                          float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                          const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
+                                          const PolyTreeSpec16* d_trees, const int* tree_idx,
+                                          int s_dim, int v_heads, int k_heads, int total_rows,
+                                          float eps, void* stream);
 
 }  // namespace metal_detail
 

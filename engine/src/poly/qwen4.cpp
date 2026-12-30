@@ -8657,13 +8657,13 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     return;
                 }
                 if (gdn_step_adjoint_enabled()) {
-                    const bool wo_dense_fits =
-                        poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
-                        poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n);
+                    const bool wo_dense_fits = (n < kStageRows)
+                        ? (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+                           poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n))
+                        : wo_accepts_a10_half(B.wo, n);
                     if (gdn_step_adjoint_wo_eligible(
-                            opt_.metal_optimize, n < kStageRows, q_wo, opt_.dump, B.wo.p != nullptr, B.wo.scale,
-                            B.wo.n_in, B.wo.n_out, d_inner_, n_embd_,
-                            wo_dense_fits,
+                            opt_.metal_optimize, n <= 64, q_wo, opt_.dump, B.wo.p != nullptr, B.wo.scale,
+                            B.wo.n_in, B.wo.n_out, d_inner_, n_embd_, wo_dense_fits,
                             poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_))) {
                         int tree_ids[Q4GdnRoSeqs::kMaxSeqs]{};
                         if (ro_step_verify_tree_) {

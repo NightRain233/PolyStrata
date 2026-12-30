@@ -289,6 +289,7 @@ void Qwen4::ensure_ro_step_batch_tree16() {
     }
     if (gdn_step_adjoint_enabled()) {
         poly::warm_gdn_a10_seqs_tree_pipelines(gdn_state_bf16_);
+        poly::warm_batch_tree16_adjoint_pipelines(gdn_state_bf16_);
     }
     if (grew) {
         metal_invalidate_graphs();
@@ -410,12 +411,14 @@ void Qwen4::dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, cons
         throw std::runtime_error("Qwen4::gdn tree16: missing d_batch_trees16_ or row limit exceeded");
     const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
     int tree_ids[Q4GdnRoSeqs::kMaxSeqs]{};
+    bool seqs_valid = true;
     bool branch_ok_1disp = true;
     bool all_le8 = (d_batch_trees_ != nullptr && n < kStageRows);
     for (int si = 0; si < segs.n; ++si) {
         const int s = rows_of_[segs.first[si]].seq;
         tree_ids[si] = s;
         if (s < 0 || (size_t) s >= batch_tree16_hosts_.size()) {
+            seqs_valid = false;
             branch_ok_1disp = false;
             all_le8 = false;
             continue;
@@ -446,6 +449,20 @@ void Qwen4::dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, cons
                 lin_half(B.wo, gated_, ao_, n, wo_xh);
                 return;
             }
+        }
+    }
+    if (seqs_valid && !q_wo && gdn_step_adjoint_enabled() && wo_accepts_a10_half(B.wo, n) &&
+        B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
+        poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_)) {
+        drop_held_x();
+        if (void* wo_xh = poly::metal_batch_tree16_gdn_adjoint_ro_seqs(
+                qkv_gate_, beta_alpha_, fp(B.conv), segs,
+                rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                fp(B.dt), fp(B.a), fp(B.o_norm), gated_,
+                d_batch_trees16_, tree_ids,
+                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_)) {
+            lin_half(B.wo, gated_, ao_, n, wo_xh);
+            return;
         }
     }
     if (branch_ok_1disp && !q_wo && wo_accepts_a10_half(B.wo, n) &&

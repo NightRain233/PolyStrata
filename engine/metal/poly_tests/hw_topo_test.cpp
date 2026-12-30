@@ -1092,7 +1092,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.df2_large_m_sk == ultra_96g);
     CHECK(d.df2_topk_vec4 == ultra_96g);
     CHECK(d.a10_serial_fuse_auto_mask == (ultra_96g ? 3 : 0));
-    CHECK(d.a10_serial_fuse_auto_min_rows == (ultra_96g ? 64 : 0));
+    CHECK(d.a10_serial_fuse_auto_min_rows == (ultra_96g ? 32 : 0));
     CHECK(d.a10_1pass_fuse == ultra_96g);
     CHECK(d.gpu_topk == ultra_96g);
     // Pure Metal 3 (MSL 3.1) Wave 1 Compute Graduation: apple10-64g+ only (runtime-gated to Metal3Simdgroup)
@@ -1482,7 +1482,7 @@ void test_gate1_tier_defaults_matrix() {
     if (parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4") < 0) CHECK(df2_topk_vec4_enabled());
     if (!std::getenv("STRATA_METAL_A10_SERIAL_FUSE") || !*std::getenv("STRATA_METAL_A10_SERIAL_FUSE")) {
         CHECK(a10_serial_fuse_flag_mask() == 3);
-        CHECK(a10_serial_fuse_flag_min_rows() == 64);
+        CHECK(a10_serial_fuse_flag_min_rows() == 32);
     }
     if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
         CHECK(a10_1pass_fuse_flag_on());
@@ -2262,7 +2262,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
             CHECK(df2_topk_vec4_enabled() == expect_ultra);
         if (!std::getenv("STRATA_METAL_A10_SERIAL_FUSE") || !*std::getenv("STRATA_METAL_A10_SERIAL_FUSE")) {
             CHECK(a10_serial_fuse_flag_mask() == (expect_ultra ? 3 : 0));
-            CHECK(a10_serial_fuse_flag_min_rows() == (expect_ultra ? 64 : 0));
+            CHECK(a10_serial_fuse_flag_min_rows() == (expect_ultra ? 32 : 0));
         }
         if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
             CHECK(a10_1pass_fuse_flag_on() == expect_ultra);
@@ -2304,7 +2304,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(d_now.df2_large_m_sk == expect_ultra);
         CHECK(d_now.df2_topk_vec4 == expect_ultra);
         CHECK(d_now.a10_serial_fuse_auto_mask == (expect_ultra ? 3 : 0));
-        CHECK(d_now.a10_serial_fuse_auto_min_rows == (expect_ultra ? 64 : 0));
+        CHECK(d_now.a10_serial_fuse_auto_min_rows == (expect_ultra ? 32 : 0));
         CHECK(d_now.a10_1pass_fuse == expect_ultra);
         CHECK(d_now.qsa_nvfp4_pfx_f16 == expect_ultra);
         CHECK(d_now.gpu_topk == expect_ultra);
