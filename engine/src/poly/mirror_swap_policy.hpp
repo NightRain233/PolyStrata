@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace strata::poly {
 
@@ -41,6 +42,10 @@ inline constexpr size_t kPersistentMirrorMaxPreMirror = 1024;
 inline constexpr size_t kPersistentMirrorMaxExtraSpares = 256;
 inline constexpr size_t kPersistentMirrorPreBudgetPct = 60;
 inline constexpr size_t kPersistentMirrorSpareBudgetPct = 20;
+
+inline constexpr size_t kWinAutoPersistentMaxOutsideBytes = size_t(10) << 30;  // 10.0 GiB: full-fit IQ3_S (excl. NVFP4/UD-Q4)
+inline constexpr size_t kWinAutoPersistentMinHeadroomBytes = size_t(8) << 30;  // 8.0 GiB above outside_bytes for pre-mirror/spares/OS
+inline constexpr size_t kWinAutoPersistentMaxTotalBytes = size_t(12) << 30;    // 12.0 GiB ceiling strictly below 13 GiB WDDM cliff
 
 namespace detail {
 
@@ -102,6 +107,53 @@ inline constexpr bool mirror_env_wants_persistent(MirrorEnvMode mode) noexcept {
 inline constexpr bool should_keep_persistent_mirror_for_trade(bool persistent_keep, size_t spares_available,
                                                               size_t base_spares) noexcept {
     return persistent_keep && base_spares > 0 && spares_available >= base_spares;
+}
+
+/// True iff verified sm120-8g-wddm-32g should auto-promote the cache-less direct-I/O persistent
+/// host mirror (`mirror_of_`) in place of `bulk_pin_mirror` for a full-fit checkpoint (`outside_bytes <= 10 GiB`).
+/// Yields immediately to any explicit STRATA_POLY_MIRROR / STRATA_POLY_BULK_PIN_* override, RAM cap/pool,
+/// oversize checkpoints (`outside_bytes > 10 GiB`), or insufficient host RAM headroom.
+inline bool should_auto_win_persistent_mirror(bool tier_default, MirrorEnvMode mirror_mode,
+                                              bool bulk_pin_env_explicit, bool ram_pool_or_cap_active,
+                                              size_t outside_bytes, size_t avail_bytes,
+                                              size_t host_min_free_bytes) noexcept {
+    if (!tier_default || mirror_mode != MirrorEnvMode::kAuto || bulk_pin_env_explicit || ram_pool_or_cap_active ||
+        outside_bytes == 0 || outside_bytes > kWinAutoPersistentMaxOutsideBytes || avail_bytes <= outside_bytes) {
+        return false;
+    }
+    constexpr size_t kFloorExtra = size_t(4) << 30;
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    const size_t floor_plus_4g =
+        (host_min_free_bytes > kMaxSz - kFloorExtra) ? kMaxSz : (host_min_free_bytes + kFloorExtra);
+    const size_t min_headroom = std::max(kWinAutoPersistentMinHeadroomBytes, floor_plus_4g);
+    return (avail_bytes - outside_bytes) >= min_headroom;
+}
+
+/// Clamp auto-promoted Windows persistent mirror extra budget so `base_total_bytes + extra` stays
+/// strictly <= `kWinAutoPersistentMaxTotalBytes` (12.0 GiB < 13 GiB WDDM cliff). Explicit
+/// `STRATA_POLY_MIRROR=persistent` (`auto_win_persist == false`) passes through unchanged.
+inline constexpr size_t clamp_win_auto_persistent_budget(size_t persist_budget, size_t base_total_bytes,
+                                                         bool auto_win_persist) noexcept {
+    if (!auto_win_persist) return persist_budget;
+    if (base_total_bytes >= kWinAutoPersistentMaxTotalBytes) return 0;
+    const size_t room = kWinAutoPersistentMaxTotalBytes - base_total_bytes;
+    return persist_budget < room ? persist_budget : room;
+}
+
+/// True iff auto-promoted Windows persistent mirror should drop optional `lent` experts so at least
+/// `kPersistentMirrorMinSpareBytes` (256 MiB) remains below `kWinAutoPersistentMaxTotalBytes` (12.0 GiB)
+/// for `compute_persistent_mirror_plan()` (which selects pre-mirrored residents from `low[]` + extra spares).
+inline constexpr bool win_auto_persistent_should_drop_lent(size_t total_with_lent,
+                                                           bool auto_win_persist) noexcept {
+    static_assert(kWinAutoPersistentMaxTotalBytes > kPersistentMirrorMinSpareBytes,
+                  "auto persistent ceiling must exceed minimum persistent spare threshold");
+    return auto_win_persist && (total_with_lent > kWinAutoPersistentMaxTotalBytes - kPersistentMirrorMinSpareBytes);
+}
+
+/// True iff `base_total_bytes` still exceeds the `kWinAutoPersistentMaxTotalBytes` (12.0 GiB) auto ceiling.
+inline constexpr bool win_auto_persistent_exceeds_ceiling(size_t base_total_bytes,
+                                                          bool auto_win_persist) noexcept {
+    return auto_win_persist && (base_total_bytes > kWinAutoPersistentMaxTotalBytes);
 }
 
 /// Compute the opt-in persistent read-only host mirror plan during Engine::build_mirror().
