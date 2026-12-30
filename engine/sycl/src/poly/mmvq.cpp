@@ -2776,7 +2776,8 @@ void Mmq::mul_half(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols,
 
 void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst,
-                 void* stream, const int32_t* from) {
+                 void* stream, const int32_t* from, bool at_aligned16) {
+    (void) at_aligned16;
     if (from) throw std::runtime_error("Mmq::mul_at: rows read by index are not taken on SYCL");
     if (n <= 0 || max_rows <= 0) return;
     const auto* xh = reinterpret_cast<const sycl::half*>(static_cast<const uint8_t*>(xq) + xq_halves_at(total_rows, w_cols));
@@ -2800,8 +2801,8 @@ bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const voi
 }
 
 bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
-                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
-                         const int32_t*) const {
+                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*,
+                         bool) const {
     return false;
 }
 

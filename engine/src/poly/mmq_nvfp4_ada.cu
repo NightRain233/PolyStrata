@@ -1206,14 +1206,24 @@ bool group_route(const int32_t* d_ids, const float* d_wts, const float* d_s_down
 bool mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq, const int32_t* bounds,
          const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
          const int32_t* from) {
+    if (nvfp4_ada_v2_grouped_eligible(w, nullptr, stride, w_rows, w_cols, n, xq, bounds, ids, nullptr, max_rows, dst,
+                                      ld_dst, /*at_aligned16=*/false, /*scatter=*/false)) {
+        return nvfp4_ada_v2::mul_v2(w, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst,
+                                    stream, from);
+    }
     return launch_moe_tc<false, false>(w, nullptr, w_rows, w_cols, stride, n, xq, bounds, nullptr, nullptr, 0, ids,
                                        nullptr, total_rows, max_rows, dst, ld_dst, stream, from);
 }
 
 bool mul_at(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
             const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-            int64_t ld_dst, void* stream, const int32_t* from) {
+            int64_t ld_dst, void* stream, const int32_t* from, bool at_aligned16) {
     if (!at && n > 0) return false;
+    if (at && nvfp4_ada_v2_grouped_eligible(w, at, 0, w_rows, w_cols, n, xq, bounds, ids, nullptr, max_rows, dst,
+                                            ld_dst, at_aligned16, /*scatter=*/false)) {
+        return nvfp4_ada_v2::mul_at_v2(w, at, w_rows, w_cols, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst,
+                                       stream, from);
+    }
     return launch_moe_tc<false, false>(w, at, w_rows, w_cols, 0, n, xq, bounds, nullptr, nullptr, 0, ids, nullptr,
                                        total_rows, max_rows, dst, ld_dst, stream, from);
 }
@@ -1221,14 +1231,25 @@ bool mul_at(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, in
 bool mul_scatter(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
                  const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
                  int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from) {
+    if (nvfp4_ada_v2_grouped_eligible(w, nullptr, stride, w_rows, w_cols, n, xq, bounds, row_tok, row_w, max_rows, dst,
+                                      ld_dst, /*at_aligned16=*/false, /*scatter=*/true)) {
+        return nvfp4_ada_v2::mul_scatter_v2(w, w_rows, w_cols, stride, n, xq, bounds, row_tok, row_w, total_rows,
+                                            max_rows, dst, ld_dst, stream, from);
+    }
     return launch_moe_tc<false, true>(w, nullptr, w_rows, w_cols, stride, n, xq, bounds, nullptr, nullptr, 0, row_tok,
                                       row_w, total_rows, max_rows, dst, ld_dst, stream, from);
 }
 
 bool mul_at_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                     const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
-                    int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from) {
+                    int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from,
+                    bool at_aligned16) {
     if (!at && n > 0) return false;
+    if (at && nvfp4_ada_v2_grouped_eligible(w, at, 0, w_rows, w_cols, n, xq, bounds, row_tok, row_w, max_rows, dst,
+                                            ld_dst, at_aligned16, /*scatter=*/true)) {
+        return nvfp4_ada_v2::mul_at_scatter_v2(w, at, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows,
+                                               max_rows, dst, ld_dst, stream, from);
+    }
     return launch_moe_tc<false, true>(w, at, w_rows, w_cols, 0, n, xq, bounds, nullptr, nullptr, 0, row_tok, row_w,
                                       total_rows, max_rows, dst, ld_dst, stream, from);
 }

@@ -783,6 +783,48 @@ void test_phase2_pure_policies() {
     CHECK(!nvfp4_ada::nvfp4_ada_v2_eligible(2048, 0x1000u, 0x2004u, true));
     CHECK(!nvfp4_ada::nvfp4_ada_v2_eligible(2048, 0x1000u, 0x2000u, false));
 
+    // 1b) nvfp4_ada_v2_grouped_eligible: host precondition & grid/overflow boundary checks.
+    {
+        alignas(16) uint8_t dw[16] = {};
+        alignas(16) uint8_t dxq[16] = {};
+        int64_t dat = 0;
+        int32_t dbnd[2] = {0, 1};
+        int32_t dids = 0;
+        float drw = 1.0f;
+        float ddst = 0.0f;
+        constexpr int64_t kMaxMost = static_cast<int64_t>(65535) * 64;
+        constexpr int64_t kMaxWRows = static_cast<int64_t>(65535) * 128;
+        constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+        CHECK(nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, 1024, 2048, 8, dxq, dbnd, nullptr, nullptr,
+                                                       130, &ddst, 1024, false, false));
+        CHECK(nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 4u, 1024, 2048, 1, dxq, dbnd, nullptr, nullptr,
+                                                       130, &ddst, 1024, false, false));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 4u, 1024, 2048, 2, dxq, dbnd, nullptr, nullptr,
+                                                        130, &ddst, 1024, false, false));
+        CHECK(nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, &dat, 0u, 1024, 2048, 8, dxq, dbnd, &dids, &drw, 130,
+                                                       &ddst, 1024, true, true));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, &dat, 0u, 1024, 2048, 8, dxq, dbnd, &dids, &drw, 130,
+                                                        &ddst, 1024, false, true));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, &dat, 0u, 1024, 2048, 8, dxq, dbnd, nullptr, &drw, 130,
+                                                        &ddst, 1024, true, true));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, &dat, 0u, 1024, 2048, 8, dxq, dbnd, &dids, nullptr, 130,
+                                                        &ddst, 1024, true, true));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, 1024, 2048, 1, dxq, nullptr, nullptr,
+                                                        nullptr, 130, &ddst, 1024, false, false));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, 1024, 2048, 65536, dxq, dbnd, nullptr,
+                                                        nullptr, 130, &ddst, 1024, false, false));
+        CHECK(nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, kMaxWRows, 2048, 65535, dxq, dbnd, nullptr,
+                                                       nullptr, kMaxMost, &ddst, kMaxWRows, false, false));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, 1024, 2048, 1, dxq, dbnd, nullptr, nullptr,
+                                                        kMaxMost + 1, &ddst, 1024, false, false));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, 1024, 2048, 1, dxq, dbnd, nullptr, nullptr,
+                                                        kI64Max, &ddst, 1024, false, false));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, kMaxWRows + 1, 2048, 1, dxq, dbnd, nullptr,
+                                                        nullptr, 64, &ddst, kMaxWRows + 1, false, false));
+        CHECK(!nvfp4_ada::nvfp4_ada_v2_grouped_eligible(dw, nullptr, 256u, kI64Max, 2048, 1, dxq, dbnd, nullptr,
+                                                        nullptr, 64, &ddst, kI64Max, false, false));
+    }
+
     // 2) nvfp4_ada_prompt_trim_eligible matrix.
     nvfp4_ada::Nvfp4AdaPromptTrimInputs trim{};
     trim.custom_moe = false;
@@ -1171,6 +1213,571 @@ void test_v2_2cta_parity_and_determinism(cudaStream_t st) {
     std::printf("[PASS] v2_2cta_parity_and_determinism (K=512,2048; M_e=1,17,63,64,65,193; rel_l2<1e-3; 3/3 det; K_flush=256 adv)\n");
 }
 
+void test_v2_grouped_parity_and_guards(cudaStream_t st) {
+    std::mt19937 rng(20261231u);
+    const std::vector<int> expert_counts = {0, 1, 17, 64, 65, 130, 0, 33};
+    const int n_expert = static_cast<int>(expert_counts.size());  // 8 experts (empty, odd, multi-tile)
+    const int most = 130;                                         // 3 M-tiles (ceil(130/64) == 3)
+    int rr = 0;
+    std::vector<int32_t> h_bounds(n_expert + 1, 0);
+    for (int e = 0; e < n_expert; ++e) {
+        rr += expert_counts[e];
+        h_bounds[e + 1] = rr;
+    }
+    const int n_tok = 96;
+
+    struct ShapeCase {
+        const char* name;
+        int w_rows;
+        int w_cols;
+        bool use_from;
+    };
+    const ShapeCase cases[] = {
+        {"qwen4_gu", 1024, 2048, true},
+        {"qwen4_dn", 2048, 512, false},
+    };
+
+    for (const ShapeCase& sc : cases) {
+        const int W = sc.w_rows;
+        const int K = sc.w_cols;
+        const int x_rows = sc.use_from ? n_tok : rr;
+
+        std::uniform_int_distribution<int> tok_dist(0, n_tok - 1);
+        std::uniform_real_distribution<float> rw_dist(0.05f, 0.95f);
+        std::vector<int32_t> h_from(rr), h_ids(rr), h_row_tok(rr);
+        std::vector<float> h_row_w(rr);
+        for (int r = 0; r < rr; ++r) {
+            h_from[r] = tok_dist(rng);
+            h_ids[r] = rr - 1 - r;  // reversed output permutation to verify ids[] mapping
+            h_row_tok[r] = tok_dist(rng);
+            h_row_w[r] = rw_dist(rng);
+        }
+
+        std::vector<float> hx;
+        fill_activations(rng, hx, x_rows, K, "normal");
+        const int kb = K / kBlock;
+        const size_t exp_bytes = static_cast<size_t>(W) * kb * kBlockBytes;
+        const size_t stride = ((exp_bytes + 255u) / 256u) * 256u;
+
+        // Pack experts both contiguously (stride) and with non-trivial shuffled 16B-aligned offsets (at[]).
+        std::normal_distribution<float> wdist(0.0f, 1.0f);
+        std::vector<uint8_t> h_w_strided(static_cast<size_t>(n_expert) * stride, 0);
+        std::vector<uint8_t> h_w_at(static_cast<size_t>(n_expert) * (stride + 16u), 0);
+        std::vector<int64_t> h_at(n_expert, 0);
+        const int perm[8] = {5, 2, 7, 0, 4, 1, 6, 3};
+        std::vector<std::vector<double>> w_deq(n_expert);
+        for (int e = 0; e < n_expert; ++e) {
+            std::vector<float> raw_w(static_cast<size_t>(W) * K);
+            for (float& v : raw_w) v = wdist(rng);
+            std::vector<BlockNvfp4> blk_w;
+            quantize_weights_nvfp4(raw_w, W, K, 1.0f, blk_w, w_deq[e]);
+            std::memcpy(h_w_strided.data() + static_cast<size_t>(e) * stride, blk_w.data(), exp_bytes);
+            const int64_t off = static_cast<int64_t>(static_cast<size_t>(perm[e]) * (stride + 16u));
+            h_at[e] = off;
+            std::memcpy(h_w_at.data() + off, blk_w.data(), exp_bytes);
+        }
+
+        // FP64 reference for grouped non-scatter (with ids[]) and grouped scatter-add.
+        std::vector<double> ref_mul(static_cast<size_t>(rr) * W, 0.0);
+        std::vector<double> ref_scat(static_cast<size_t>(n_tok) * W, 0.0);
+        for (int e = 0; e < n_expert; ++e) {
+            for (int r = h_bounds[e]; r < h_bounds[e + 1]; ++r) {
+                const int xr = sc.use_from ? h_from[r] : r;
+                const int dst_r = h_ids[r];
+                const int scat_r = h_row_tok[r];
+                const double rw = static_cast<double>(h_row_w[r]);
+                for (int c = 0; c < W; ++c) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        acc += static_cast<double>(hx[static_cast<size_t>(xr) * K + k]) *
+                               w_deq[e][static_cast<size_t>(c) * K + k];
+                    }
+                    ref_mul[static_cast<size_t>(dst_r) * W + c] = acc;
+                    ref_scat[static_cast<size_t>(scat_r) * W + c] += acc * rw;
+                }
+            }
+        }
+
+        uint8_t *d_ws = nullptr, *d_wa = nullptr;
+        int64_t* d_at = nullptr;
+        int32_t *d_bounds = nullptr, *d_from = nullptr, *d_ids = nullptr, *d_row_tok = nullptr;
+        float *d_x = nullptr, *d_row_w = nullptr;
+        float *d_mul_v1 = nullptr, *d_mul_v2 = nullptr, *d_mul_disp = nullptr;
+        float *d_mulat_v2 = nullptr, *d_mulat_disp = nullptr;
+        float *d_sc_v1 = nullptr, *d_sc_v2 = nullptr, *d_sc_disp = nullptr;
+        float *d_scat_v2 = nullptr, *d_scat_disp = nullptr;
+        void* d_xq = nullptr;
+
+        ck(cudaMalloc(&d_ws, h_w_strided.size()), "v2g ws");
+        ck(cudaMalloc(&d_wa, h_w_at.size()), "v2g wa");
+        ck(cudaMalloc(&d_at, h_at.size() * sizeof(int64_t)), "v2g at");
+        ck(cudaMalloc(&d_bounds, h_bounds.size() * sizeof(int32_t)), "v2g bnd");
+        ck(cudaMalloc(&d_from, h_from.size() * sizeof(int32_t)), "v2g from");
+        ck(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "v2g ids");
+        ck(cudaMalloc(&d_row_tok, h_row_tok.size() * sizeof(int32_t)), "v2g rtok");
+        ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "v2g x");
+        ck(cudaMalloc(&d_xq, nvfp4_ada::dense_xq_bytes(x_rows, K)), "v2g xq");
+        ck(cudaMalloc(&d_row_w, h_row_w.size() * sizeof(float)), "v2g rw");
+        ck(cudaMalloc(&d_mul_v1, ref_mul.size() * sizeof(float)), "v2g mv1");
+        ck(cudaMalloc(&d_mul_v2, ref_mul.size() * sizeof(float)), "v2g mv2");
+        ck(cudaMalloc(&d_mul_disp, ref_mul.size() * sizeof(float)), "v2g md");
+        ck(cudaMalloc(&d_mulat_v2, ref_mul.size() * sizeof(float)), "v2g mav2");
+        ck(cudaMalloc(&d_mulat_disp, ref_mul.size() * sizeof(float)), "v2g mad");
+        ck(cudaMalloc(&d_sc_v1, ref_scat.size() * sizeof(float)), "v2g sv1");
+        ck(cudaMalloc(&d_sc_v2, ref_scat.size() * sizeof(float)), "v2g sv2");
+        ck(cudaMalloc(&d_sc_disp, ref_scat.size() * sizeof(float)), "v2g sd");
+        ck(cudaMalloc(&d_scat_v2, ref_scat.size() * sizeof(float)), "v2g sav2");
+        ck(cudaMalloc(&d_scat_disp, ref_scat.size() * sizeof(float)), "v2g sad");
+
+        ck(cudaMemcpy(d_ws, h_w_strided.data(), h_w_strided.size(), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_wa, h_w_at.data(), h_w_at.size(), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_at, h_at.data(), h_at.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_bounds, h_bounds.data(), h_bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_from, h_from.data(), h_from.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_row_tok, h_row_tok.data(), h_row_tok.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_row_w, h_row_w.data(), h_row_w.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+
+        const int32_t* const from_arg = sc.use_from ? d_from : nullptr;
+        CHECK(nvfp4_ada::quantize_f32(d_x, nullptr, d_xq, K, K, x_rows, st));
+
+        // 1) Non-scatter: v1 (mul_at at_aligned16=false), direct v2 (mul_v2, mul_at_v2), dispatched (mul, mul_at true)
+        CHECK(nvfp4_ada::mul_at(d_wa, d_at, W, K, n_expert, d_xq, d_bounds, d_ids, x_rows, most, d_mul_v1, W, st,
+                                from_arg, false));
+        CHECK(nvfp4_ada_v2::mul_v2(d_ws, W, K, stride, n_expert, d_xq, d_bounds, d_ids, x_rows, most, d_mul_v2, W, st,
+                                   from_arg));
+        CHECK(nvfp4_ada::mul(d_ws, W, K, stride, n_expert, d_xq, d_bounds, d_ids, x_rows, most, d_mul_disp, W, st,
+                             from_arg));
+        CHECK(nvfp4_ada_v2::mul_at_v2(d_wa, d_at, W, K, n_expert, d_xq, d_bounds, d_ids, x_rows, most, d_mulat_v2, W,
+                                      st, from_arg));
+        CHECK(nvfp4_ada::mul_at(d_wa, d_at, W, K, n_expert, d_xq, d_bounds, d_ids, x_rows, most, d_mulat_disp, W, st,
+                                from_arg, true));
+
+        // 2) Scatter: v1 (mul_at_scatter false), direct v2 (mul_scatter_v2, mul_at_scatter_v2), dispatched (mul_scatter, mul_at_scatter true)
+        ck(cudaMemsetAsync(d_sc_v1, 0, ref_scat.size() * sizeof(float), st), "z");
+        ck(cudaMemsetAsync(d_sc_v2, 0, ref_scat.size() * sizeof(float), st), "z");
+        ck(cudaMemsetAsync(d_sc_disp, 0, ref_scat.size() * sizeof(float), st), "z");
+        ck(cudaMemsetAsync(d_scat_v2, 0, ref_scat.size() * sizeof(float), st), "z");
+        ck(cudaMemsetAsync(d_scat_disp, 0, ref_scat.size() * sizeof(float), st), "z");
+        CHECK(nvfp4_ada::mul_at_scatter(d_wa, d_at, W, K, n_expert, d_xq, d_bounds, d_row_tok, d_row_w, x_rows, most,
+                                        d_sc_v1, W, st, from_arg, false));
+        CHECK(nvfp4_ada_v2::mul_scatter_v2(d_ws, W, K, stride, n_expert, d_xq, d_bounds, d_row_tok, d_row_w, x_rows,
+                                           most, d_sc_v2, W, st, from_arg));
+        CHECK(nvfp4_ada::mul_scatter(d_ws, W, K, stride, n_expert, d_xq, d_bounds, d_row_tok, d_row_w, x_rows, most,
+                                     d_sc_disp, W, st, from_arg));
+        CHECK(nvfp4_ada_v2::mul_at_scatter_v2(d_wa, d_at, W, K, n_expert, d_xq, d_bounds, d_row_tok, d_row_w, x_rows,
+                                              most, d_scat_v2, W, st, from_arg));
+        CHECK(nvfp4_ada::mul_at_scatter(d_wa, d_at, W, K, n_expert, d_xq, d_bounds, d_row_tok, d_row_w, x_rows, most,
+                                        d_scat_disp, W, st, from_arg, true));
+        ck(cudaStreamSynchronize(st), "v2g sync");
+
+        std::vector<float> mv1(ref_mul.size()), mv2(ref_mul.size()), md(ref_mul.size());
+        std::vector<float> mav2(ref_mul.size()), mad(ref_mul.size());
+        std::vector<float> sv1(ref_scat.size()), sv2(ref_scat.size()), sd(ref_scat.size());
+        std::vector<float> sav2(ref_scat.size()), sad(ref_scat.size());
+        ck(cudaMemcpy(mv1.data(), d_mul_v1, mv1.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(mv2.data(), d_mul_v2, mv2.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(md.data(), d_mul_disp, md.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(mav2.data(), d_mulat_v2, mav2.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(mad.data(), d_mulat_disp, mad.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(sv1.data(), d_sc_v1, sv1.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(sv2.data(), d_sc_v2, sv2.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(sd.data(), d_sc_disp, sd.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(sav2.data(), d_scat_v2, sav2.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(sad.data(), d_scat_disp, sad.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+
+        auto check_pair = [&](const std::vector<float>& got, const std::vector<double>& ref, const char* tag) {
+            const ErrMetrics em = compare_f64(got, ref);
+            std::printf("  v2g %-9s %-20s: nan=%d rel_l2=%.3e cos=%.8f\n",
+                        sc.name, tag, em.non_finite, em.rel_l2, em.cos_sim);
+            if (em.non_finite != 0 || em.rel_l2 >= 1e-3 || em.cos_sim < 0.999999) {
+                std::fprintf(stderr, "FAIL v2g %s %s: nan=%d rel_l2=%.3e cos=%.8f\n",
+                             sc.name, tag, em.non_finite, em.rel_l2, em.cos_sim);
+                ++g_fails;
+            }
+        };
+        const std::vector<double> mv1_d(mv1.begin(), mv1.end());
+        const std::vector<double> sv1_d(sv1.begin(), sv1.end());
+        check_pair(mv2, ref_mul, "mul_v2_vs_fp64");
+        check_pair(mv2, mv1_d, "mul_v2_vs_v1");
+        check_pair(mav2, ref_mul, "mul_at_v2_vs_fp64");
+        check_pair(mav2, mv1_d, "mul_at_v2_vs_v1");
+        check_pair(sv2, ref_scat, "mul_scat_v2_vs_fp64");
+        check_pair(sv2, sv1_d, "mul_scat_v2_vs_v1");
+        check_pair(sav2, ref_scat, "mul_at_sc_v2_vs_fp64");
+        check_pair(sav2, sv1_d, "mul_at_sc_v2_vs_v1");
+        check_pair(sd, ref_scat, "mul_scat_disp_vs_fp64");
+        check_pair(sad, ref_scat, "mul_at_sc_disp_vs_fp64");
+
+        // v1 (K_flush=128) and v2 (K_flush=256) differ at ULP level, so memcmp(dispatched, v2) == 0 strictly
+        // proves nvfp4_ada::mul / mul_at dispatched the v2 kernel rather than falling back to v1.
+        CHECK(std::memcmp(mv1.data(), mv2.data(), mv2.size() * sizeof(float)) != 0);
+        // Non-scatter dispatch MUST be bit-identical to direct v2 (proving v2 dispatch + determinism).
+        CHECK(std::memcmp(md.data(), mv2.data(), mv2.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(mad.data(), mav2.data(), mav2.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(mv2.data(), mav2.data(), mv2.size() * sizeof(float)) == 0);
+
+        // 3/3 bit-identical determinism for grouped non-scatter mul_at_v2.
+        for (int rep = 0; rep < 2; ++rep) {
+            ck(cudaMemsetAsync(d_mulat_v2, 0, mav2.size() * sizeof(float), st), "zero det");
+            CHECK(nvfp4_ada_v2::mul_at_v2(d_wa, d_at, W, K, n_expert, d_xq, d_bounds, d_ids, x_rows, most, d_mulat_v2,
+                                          W, st, from_arg));
+            ck(cudaStreamSynchronize(st), "det sync");
+            std::vector<float> rep_buf(mav2.size());
+            ck(cudaMemcpy(rep_buf.data(), d_mulat_v2, rep_buf.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+            CHECK(std::memcmp(rep_buf.data(), mav2.data(), mav2.size() * sizeof(float)) == 0);
+        }
+
+        ck(cudaFree(d_scat_disp), "f"); ck(cudaFree(d_scat_v2), "f"); ck(cudaFree(d_sc_disp), "f");
+        ck(cudaFree(d_sc_v2), "f"); ck(cudaFree(d_sc_v1), "f"); ck(cudaFree(d_mulat_disp), "f");
+        ck(cudaFree(d_mulat_v2), "f"); ck(cudaFree(d_mul_disp), "f"); ck(cudaFree(d_mul_v2), "f");
+        ck(cudaFree(d_mul_v1), "f"); ck(cudaFree(d_row_w), "f"); ck(cudaFree(d_xq), "f"); ck(cudaFree(d_x), "f");
+        ck(cudaFree(d_row_tok), "f"); ck(cudaFree(d_ids), "f"); ck(cudaFree(d_from), "f");
+        ck(cudaFree(d_bounds), "f"); ck(cudaFree(d_at), "f"); ck(cudaFree(d_wa), "f"); ck(cudaFree(d_ws), "f");
+    }
+
+    // 3) Fail-closed fallback & guardrail tests: stride % 16 != 0, at_aligned16 == false, null at/bounds, no-ops.
+    {
+        constexpr int W = 128, K = 512, n_exp = 2, m0 = 19, m1 = 67, rr_fb = m0 + m1, n_tok_fb = 32;
+        const int kb = K / kBlock;
+        const size_t exp_bytes = static_cast<size_t>(W) * kb * kBlockBytes;  // 36,864 B (16B aligned)
+        const size_t unaligned_stride = exp_bytes + 4u;                      // 4B aligned, NOT 16B aligned!
+        const int32_t h_bounds_fb[3] = {0, m0, rr_fb};
+        const int64_t h_at_unaligned[2] = {0, static_cast<int64_t>(unaligned_stride)};
+
+        std::vector<float> hx_fb;
+        fill_activations(rng, hx_fb, rr_fb, K, "normal");
+        std::uniform_int_distribution<int> tok_d(0, n_tok_fb - 1);
+        std::uniform_real_distribution<float> rw_d(0.1f, 0.9f);
+        std::vector<int32_t> h_rtok_fb(rr_fb);
+        std::vector<float> h_rw_fb(rr_fb);
+        for (int r = 0; r < rr_fb; ++r) {
+            h_rtok_fb[r] = tok_d(rng);
+            h_rw_fb[r] = rw_d(rng);
+        }
+
+        std::normal_distribution<float> wdist(0.0f, 1.0f);
+        std::vector<uint8_t> h_w_unaligned(unaligned_stride + exp_bytes, 0);
+        std::vector<std::vector<double>> w_deq(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            std::vector<float> raw_w(static_cast<size_t>(W) * K);
+            for (float& v : raw_w) v = wdist(rng);
+            std::vector<BlockNvfp4> blk_w;
+            quantize_weights_nvfp4(raw_w, W, K, 1.0f, blk_w, w_deq[e]);
+            std::memcpy(h_w_unaligned.data() + static_cast<size_t>(e) * unaligned_stride, blk_w.data(), exp_bytes);
+        }
+
+        std::vector<double> ref_m(static_cast<size_t>(rr_fb) * W, 0.0);
+        std::vector<double> ref_s(static_cast<size_t>(n_tok_fb) * W, 0.0);
+        std::vector<double> ref_single(static_cast<size_t>(rr_fb) * W, 0.0);
+        for (int e = 0; e < n_exp; ++e) {
+            for (int r = h_bounds_fb[e]; r < h_bounds_fb[e + 1]; ++r) {
+                for (int c = 0; c < W; ++c) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        acc += static_cast<double>(hx_fb[static_cast<size_t>(r) * K + k]) *
+                               w_deq[e][static_cast<size_t>(c) * K + k];
+                    }
+                    ref_m[static_cast<size_t>(r) * W + c] = acc;
+                    ref_s[static_cast<size_t>(h_rtok_fb[r]) * W + c] += acc * static_cast<double>(h_rw_fb[r]);
+                }
+            }
+        }
+        for (int r = 0; r < rr_fb; ++r) {
+            for (int c = 0; c < W; ++c) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(hx_fb[static_cast<size_t>(r) * K + k]) *
+                           w_deq[0][static_cast<size_t>(c) * K + k];
+                }
+                ref_single[static_cast<size_t>(r) * W + c] = acc;
+            }
+        }
+
+        uint8_t* d_wu = nullptr;
+        int64_t* d_atu = nullptr;
+        int32_t *d_bnd = nullptr, *d_rtok = nullptr;
+        float *d_x = nullptr, *d_rw = nullptr, *d_om = nullptr, *d_os = nullptr;
+        void* d_xq = nullptr;
+        ck(cudaMalloc(&d_wu, h_w_unaligned.size()), "fb wu");
+        ck(cudaMalloc(&d_atu, sizeof(h_at_unaligned)), "fb atu");
+        ck(cudaMalloc(&d_bnd, sizeof(h_bounds_fb)), "fb bnd");
+        ck(cudaMalloc(&d_rtok, h_rtok_fb.size() * sizeof(int32_t)), "fb rtok");
+        ck(cudaMalloc(&d_x, hx_fb.size() * sizeof(float)), "fb x");
+        ck(cudaMalloc(&d_xq, nvfp4_ada::dense_xq_bytes(rr_fb, K)), "fb xq");
+        ck(cudaMalloc(&d_rw, h_rw_fb.size() * sizeof(float)), "fb rw");
+        ck(cudaMalloc(&d_om, ref_m.size() * sizeof(float)), "fb om");
+        ck(cudaMalloc(&d_os, ref_s.size() * sizeof(float)), "fb os");
+        ck(cudaMemcpy(d_wu, h_w_unaligned.data(), h_w_unaligned.size(), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_atu, h_at_unaligned, sizeof(h_at_unaligned), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_bnd, h_bounds_fb, sizeof(h_bounds_fb), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_rtok, h_rtok_fb.data(), h_rtok_fb.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_x, hx_fb.data(), hx_fb.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_rw, h_rw_fb.data(), h_rw_fb.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+        CHECK(nvfp4_ada::quantize_f32(d_x, nullptr, d_xq, K, K, rr_fb, st));
+
+        // Direct v2 MUST fail closed on stride % 16 != 0, null at, null bounds, and INT64_MAX/grid overflow.
+        constexpr int64_t kMaxMost = static_cast<int64_t>(65535) * 64;
+        constexpr int64_t kMaxWRows = static_cast<int64_t>(65535) * 128;
+        constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+        CHECK(!nvfp4_ada_v2::mul_v2(d_wu, W, K, unaligned_stride, n_exp, d_xq, d_bnd, nullptr, rr_fb, m1, d_om, W, st,
+                                    nullptr));
+        CHECK(!nvfp4_ada_v2::mul_scatter_v2(d_wu, W, K, unaligned_stride, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_fb, m1,
+                                            d_os, W, st, nullptr));
+        CHECK(!nvfp4_ada_v2::mul_at_v2(d_wu, nullptr, W, K, n_exp, d_xq, d_bnd, nullptr, rr_fb, m1, d_om, W, st,
+                                       nullptr));
+        CHECK(!nvfp4_ada_v2::mul_at_scatter_v2(d_wu, nullptr, W, K, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_fb, m1, d_os,
+                                               W, st, nullptr));
+        CHECK(!nvfp4_ada_v2::mul_v2(d_wu, W, K, 0, 1, d_xq, nullptr, nullptr, rr_fb, rr_fb, d_om, W, st, nullptr));
+        CHECK(!nvfp4_ada_v2::mul_v2(d_wu, W, K, 0, 1, d_xq, d_bnd, nullptr, rr_fb, kI64Max, d_om, W, st, nullptr));
+        CHECK(!nvfp4_ada_v2::mul_at_v2(d_wu, d_atu, W, K, 1, d_xq, d_bnd, nullptr, rr_fb, kMaxMost + 1, d_om, W, st,
+                                       nullptr));
+        CHECK(!nvfp4_ada_v2::mul_scatter_v2(d_wu, kI64Max, K, 0, 1, d_xq, d_bnd, d_rtok, d_rw, rr_fb, m1, d_os,
+                                            kI64Max, st, nullptr));
+        CHECK(!nvfp4_ada_v2::mul_at_scatter_v2(d_wu, d_atu, kMaxWRows + 1, K, 1, d_xq, d_bnd, d_rtok, d_rw, rr_fb, m1,
+                                               d_os, kMaxWRows + 1, st, nullptr));
+
+        // No-op parity for direct v2 grouped entrypoints.
+        CHECK(nvfp4_ada_v2::mul_v2(d_wu, W, K, 0, 0, d_xq, d_bnd, nullptr, rr_fb, m1, d_om, W, st, nullptr));
+        CHECK(nvfp4_ada_v2::mul_at_v2(d_wu, d_atu, W, K, n_exp, d_xq, d_bnd, nullptr, rr_fb, 0, d_om, W, st, nullptr));
+        CHECK(nvfp4_ada_v2::mul_scatter_v2(d_wu, 0, K, 0, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_fb, m1, d_os, 0, st,
+                                           nullptr));
+        CHECK(nvfp4_ada_v2::mul_at_scatter_v2(d_wu, d_atu, W, K, n_exp, d_xq, d_bnd, d_rtok, d_rw, 0, m1, d_os, W, st,
+                                              nullptr));
+
+        // Gated nvfp4_ada::mul / mul_scatter with stride % 16 != 0 MUST fall back cleanly to v1 and match FP64 ref.
+        CHECK(nvfp4_ada::mul(d_wu, W, K, unaligned_stride, n_exp, d_xq, d_bnd, nullptr, rr_fb, m1, d_om, W, st,
+                             nullptr));
+        ck(cudaMemsetAsync(d_os, 0, ref_s.size() * sizeof(float), st), "z");
+        CHECK(nvfp4_ada::mul_scatter(d_wu, W, K, unaligned_stride, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_fb, m1, d_os,
+                                     W, st, nullptr));
+        ck(cudaStreamSynchronize(st), "fb stride sync");
+        std::vector<float> got_m(ref_m.size()), got_s(ref_s.size());
+        ck(cudaMemcpy(got_m.data(), d_om, got_m.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(got_s.data(), d_os, got_s.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        CHECK(compare_f64(got_m, ref_m).rel_l2 < 1e-3);
+        CHECK(compare_f64(got_s, ref_s).rel_l2 < 1e-3);
+
+        // Gated nvfp4_ada::mul_at / mul_at_scatter with at_aligned16 == false MUST stay on v1 even with unaligned at[].
+        ck(cudaMemsetAsync(d_om, 0, ref_m.size() * sizeof(float), st), "z");
+        ck(cudaMemsetAsync(d_os, 0, ref_s.size() * sizeof(float), st), "z");
+        CHECK(nvfp4_ada::mul_at(d_wu, d_atu, W, K, n_exp, d_xq, d_bnd, nullptr, rr_fb, m1, d_om, W, st, nullptr,
+                                /*at_aligned16=*/false));
+        CHECK(nvfp4_ada::mul_at_scatter(d_wu, d_atu, W, K, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_fb, m1, d_os, W, st,
+                                        nullptr, /*at_aligned16=*/false));
+        ck(cudaStreamSynchronize(st), "fb at sync");
+        ck(cudaMemcpy(got_m.data(), d_om, got_m.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(got_s.data(), d_os, got_s.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        CHECK(compare_f64(got_m, ref_m).rel_l2 < 1e-3);
+        CHECK(compare_f64(got_s, ref_s).rel_l2 < 1e-3);
+
+        // Single-expert null bounds fallback on nvfp4_ada::mul (v2 returns false -> v1 handles bounds==nullptr).
+        ck(cudaMemsetAsync(d_om, 0, ref_single.size() * sizeof(float), st), "z");
+        CHECK(nvfp4_ada::mul(d_wu, W, K, 0, 1, d_xq, nullptr, nullptr, rr_fb, rr_fb, d_om, W, st, nullptr));
+        ck(cudaStreamSynchronize(st), "fb single sync");
+        ck(cudaMemcpy(got_m.data(), d_om, got_m.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        CHECK(compare_f64(got_m, ref_single).rel_l2 < 1e-3);
+
+        ck(cudaFree(d_os), "f"); ck(cudaFree(d_om), "f"); ck(cudaFree(d_rw), "f"); ck(cudaFree(d_xq), "f");
+        ck(cudaFree(d_x), "f"); ck(cudaFree(d_rtok), "f"); ck(cudaFree(d_bnd), "f"); ck(cudaFree(d_atu), "f");
+        ck(cudaFree(d_wu), "f");
+    }
+
+    // 4) Non-128-multiple w_rows=192, ld_dst=195 (vec4==false scalar epilogue + cols<kCtaN tail + r>=w_rows zero-fill),
+    //    n=1 with bounds[0]>0 (d_bounds+j slice pattern), and non-sticky CUDA error non-swallowing / no double-scatter.
+    {
+        constexpr int W = 192, K = 512, ld_dst = 195, n_exp = 3, n_tok_t = 48;
+        const int32_t h_bnd[4] = {0, 17, 41, 108};  // expert 2 slice: b0=41, b1=108, len=67 (2 M-tiles)
+        constexpr int rr_t = 108, most_t = 67;
+        constexpr float kSentinel = -1234.5f;
+
+        std::vector<float> hx_t;
+        fill_activations(rng, hx_t, rr_t, K, "normal");
+        std::uniform_int_distribution<int> tok_d(0, n_tok_t - 1);
+        std::uniform_real_distribution<float> rw_d(0.1f, 0.9f);
+        std::vector<int32_t> h_rtok(rr_t);
+        std::vector<float> h_rw(rr_t);
+        for (int r = 0; r < rr_t; ++r) {
+            h_rtok[r] = tok_d(rng);
+            h_rw[r] = rw_d(rng);
+        }
+
+        const int kb = K / kBlock;
+        const size_t exp_bytes = static_cast<size_t>(W) * kb * kBlockBytes;
+        const size_t stride = ((exp_bytes + 255u) / 256u) * 256u;
+        std::normal_distribution<float> wdist(0.0f, 1.0f);
+        std::vector<uint8_t> h_w(static_cast<size_t>(n_exp) * stride, 0);
+        std::vector<int64_t> h_at(n_exp, 0);
+        std::vector<std::vector<double>> w_deq(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            h_at[e] = static_cast<int64_t>(static_cast<size_t>(e) * stride);
+            std::vector<float> raw_w(static_cast<size_t>(W) * K);
+            for (float& v : raw_w) v = wdist(rng);
+            std::vector<BlockNvfp4> blk_w;
+            quantize_weights_nvfp4(raw_w, W, K, 1.0f, blk_w, w_deq[e]);
+            std::memcpy(h_w.data() + h_at[e], blk_w.data(), exp_bytes);
+        }
+
+        std::vector<double> ref_m_all(static_cast<size_t>(rr_t) * W, 0.0);
+        std::vector<double> ref_s_all(static_cast<size_t>(n_tok_t) * W, 0.0);
+        std::vector<double> ref_s_e2(static_cast<size_t>(n_tok_t) * W, 0.0);
+        for (int e = 0; e < n_exp; ++e) {
+            for (int r = h_bnd[e]; r < h_bnd[e + 1]; ++r) {
+                for (int c = 0; c < W; ++c) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        acc += static_cast<double>(hx_t[static_cast<size_t>(r) * K + k]) *
+                               w_deq[e][static_cast<size_t>(c) * K + k];
+                    }
+                    ref_m_all[static_cast<size_t>(r) * W + c] = acc;
+                    ref_s_all[static_cast<size_t>(h_rtok[r]) * W + c] += acc * static_cast<double>(h_rw[r]);
+                    if (e == 2) ref_s_e2[static_cast<size_t>(h_rtok[r]) * W + c] += acc * static_cast<double>(h_rw[r]);
+                }
+            }
+        }
+
+        uint8_t* d_w = nullptr;
+        int64_t* d_at = nullptr;
+        int32_t *d_bnd = nullptr, *d_rtok = nullptr;
+        float *d_x = nullptr, *d_rw = nullptr, *d_om = nullptr, *d_os = nullptr;
+        void* d_xq = nullptr;
+        const size_t om_elems = static_cast<size_t>(rr_t) * ld_dst;
+        const size_t os_elems = static_cast<size_t>(n_tok_t) * ld_dst;
+        ck(cudaMalloc(&d_w, h_w.size()), "tail w");
+        ck(cudaMalloc(&d_at, h_at.size() * sizeof(int64_t)), "tail at");
+        ck(cudaMalloc(&d_bnd, sizeof(h_bnd)), "tail bnd");
+        ck(cudaMalloc(&d_rtok, h_rtok.size() * sizeof(int32_t)), "tail rtok");
+        ck(cudaMalloc(&d_x, hx_t.size() * sizeof(float)), "tail x");
+        ck(cudaMalloc(&d_xq, nvfp4_ada::dense_xq_bytes(rr_t, K)), "tail xq");
+        ck(cudaMalloc(&d_rw, h_rw.size() * sizeof(float)), "tail rw");
+        ck(cudaMalloc(&d_om, om_elems * sizeof(float)), "tail om");
+        ck(cudaMalloc(&d_os, os_elems * sizeof(float)), "tail os");
+        ck(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_at, h_at.data(), h_at.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_bnd, h_bnd, sizeof(h_bnd), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_rtok, h_rtok.data(), h_rtok.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_x, hx_t.data(), hx_t.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+        ck(cudaMemcpy(d_rw, h_rw.data(), h_rw.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+        CHECK(nvfp4_ada::quantize_f32(d_x, nullptr, d_xq, K, K, rr_t, st));
+
+        std::vector<float> h_om_init(om_elems, kSentinel);
+        std::vector<float> h_os_init(os_elems, 0.0f);
+        for (int r = 0; r < n_tok_t; ++r) {
+            for (int c = W; c < ld_dst; ++c) h_os_init[static_cast<size_t>(r) * ld_dst + c] = kSentinel;
+        }
+        std::vector<float> got_om(om_elems), got_os(os_elems);
+
+        auto verify_strided_rows = [&](const std::vector<float>& buf, const std::vector<double>& ref, int row_begin,
+                                       int row_end, int total_r, bool untouched_prefix) {
+            std::vector<float> active;
+            std::vector<double> active_ref;
+            active.reserve(static_cast<size_t>(row_end - row_begin) * W);
+            active_ref.reserve(static_cast<size_t>(row_end - row_begin) * W);
+            for (int r = 0; r < total_r; ++r) {
+                for (int c = W; c < ld_dst; ++c) {
+                    CHECK(buf[static_cast<size_t>(r) * ld_dst + c] == kSentinel);
+                }
+                if (r < row_begin) {
+                    if (untouched_prefix) {
+                        for (int c = 0; c < W; ++c) CHECK(buf[static_cast<size_t>(r) * ld_dst + c] == kSentinel);
+                    }
+                } else if (r < row_end) {
+                    for (int c = 0; c < W; ++c) {
+                        active.push_back(buf[static_cast<size_t>(r) * ld_dst + c]);
+                        active_ref.push_back(ref[static_cast<size_t>(r) * W + c]);
+                    }
+                }
+            }
+            const ErrMetrics em = compare_f64(active, active_ref);
+            CHECK(em.non_finite == 0);
+            CHECK(em.rel_l2 < 1e-3);
+            CHECK(em.cos_sim >= 0.999999);
+        };
+
+        // 4a) Multi-expert w_rows=192, ld_dst=195 (vec4==false) via mul / mul_at / mul_scatter / mul_at_scatter.
+        ck(cudaMemcpyAsync(d_om, h_om_init.data(), om_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init om");
+        CHECK(nvfp4_ada::mul(d_w, W, K, stride, n_exp, d_xq, d_bnd, nullptr, rr_t, most_t, d_om, ld_dst, st, nullptr));
+        ck(cudaStreamSynchronize(st), "tail mul sync");
+        ck(cudaMemcpy(got_om.data(), d_om, om_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_om, ref_m_all, 0, rr_t, rr_t, false);
+
+        ck(cudaMemcpyAsync(d_om, h_om_init.data(), om_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init om");
+        CHECK(nvfp4_ada::mul_at(d_w, d_at, W, K, n_exp, d_xq, d_bnd, nullptr, rr_t, most_t, d_om, ld_dst, st, nullptr,
+                                /*at_aligned16=*/true));
+        ck(cudaStreamSynchronize(st), "tail mul_at sync");
+        ck(cudaMemcpy(got_om.data(), d_om, om_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_om, ref_m_all, 0, rr_t, rr_t, false);
+
+        ck(cudaMemcpyAsync(d_os, h_os_init.data(), os_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init os");
+        CHECK(nvfp4_ada::mul_scatter(d_w, W, K, stride, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_t, most_t, d_os, ld_dst,
+                                     st, nullptr));
+        ck(cudaStreamSynchronize(st), "tail mul_scat sync");
+        ck(cudaMemcpy(got_os.data(), d_os, os_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_os, ref_s_all, 0, n_tok_t, n_tok_t, false);
+
+        ck(cudaMemcpyAsync(d_os, h_os_init.data(), os_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init os");
+        CHECK(nvfp4_ada::mul_at_scatter(d_w, d_at, W, K, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_t, most_t, d_os, ld_dst,
+                                        st, nullptr, /*at_aligned16=*/true));
+        ck(cudaStreamSynchronize(st), "tail mul_at_scat sync");
+        ck(cudaMemcpy(got_os.data(), d_os, os_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_os, ref_s_all, 0, n_tok_t, n_tok_t, false);
+
+        // 4b) Single-expert slice n=1 with bounds[0] > 0 (d_bnd + 2 -> rows [41, 108)), verifying rows [0, 41) stay untouched.
+        ck(cudaMemcpyAsync(d_om, h_om_init.data(), om_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init om");
+        CHECK(nvfp4_ada_v2::mul_v2(d_w + 2 * stride, W, K, stride, 1, d_xq, d_bnd + 2, nullptr, rr_t, most_t, d_om,
+                                   ld_dst, st, nullptr));
+        ck(cudaStreamSynchronize(st), "slice mul sync");
+        ck(cudaMemcpy(got_om.data(), d_om, om_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_om, ref_m_all, h_bnd[2], h_bnd[3], rr_t, true);
+
+        ck(cudaMemcpyAsync(d_om, h_om_init.data(), om_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init om");
+        CHECK(nvfp4_ada_v2::mul_at_v2(d_w, d_at + 2, W, K, 1, d_xq, d_bnd + 2, nullptr, rr_t, most_t, d_om, ld_dst,
+                                      st, nullptr));
+        ck(cudaStreamSynchronize(st), "slice mul_at sync");
+        ck(cudaMemcpy(got_om.data(), d_om, om_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_om, ref_m_all, h_bnd[2], h_bnd[3], rr_t, true);
+
+        ck(cudaMemcpyAsync(d_os, h_os_init.data(), os_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init os");
+        CHECK(nvfp4_ada_v2::mul_scatter_v2(d_w + 2 * stride, W, K, stride, 1, d_xq, d_bnd + 2, d_rtok, d_rw, rr_t,
+                                           most_t, d_os, ld_dst, st, nullptr));
+        ck(cudaStreamSynchronize(st), "slice sc sync");
+        ck(cudaMemcpy(got_os.data(), d_os, os_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_os, ref_s_e2, 0, n_tok_t, n_tok_t, false);
+
+        ck(cudaMemcpyAsync(d_os, h_os_init.data(), os_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init os");
+        CHECK(nvfp4_ada_v2::mul_at_scatter_v2(d_w, d_at + 2, W, K, 1, d_xq, d_bnd + 2, d_rtok, d_rw, rr_t, most_t,
+                                              d_os, ld_dst, st, nullptr));
+        ck(cudaStreamSynchronize(st), "slice at_sc sync");
+        ck(cudaMemcpy(got_os.data(), d_os, os_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+        verify_strided_rows(got_os, ref_s_e2, 0, n_tok_t, n_tok_t, false);
+
+        // 4c) Regression test: pre-existing harmless non-sticky CUDA error must NOT be swallowed by falling through
+        //     from v2 to v1, and dst must NOT be double-accumulated (1x reference, never 2x).
+        for (int use_at = 0; use_at < 2; ++use_at) {
+            ck(cudaMemcpyAsync(d_os, h_os_init.data(), os_elems * sizeof(float), cudaMemcpyHostToDevice, st), "init err");
+            ck(cudaStreamSynchronize(st), "pre-err sync");
+            CHECK(cudaSetDevice(-1) == cudaErrorInvalidDevice);
+            CHECK(cudaPeekAtLastError() == cudaErrorInvalidDevice);
+            const bool ok_call =
+                use_at ? nvfp4_ada::mul_at_scatter(d_w, d_at, W, K, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_t, most_t,
+                                                   d_os, ld_dst, st, nullptr, /*at_aligned16=*/true)
+                       : nvfp4_ada::mul_scatter(d_w, W, K, stride, n_exp, d_xq, d_bnd, d_rtok, d_rw, rr_t, most_t,
+                                                d_os, ld_dst, st, nullptr);
+            CHECK(!ok_call);                         // error MUST propagate as false (never swallowed!)
+            CHECK(cudaGetLastError() == cudaSuccess); // consumed by launch_ok(), context remains clean
+            ck(cudaStreamSynchronize(st), "post-err sync");
+            ck(cudaMemcpy(got_os.data(), d_os, os_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h");
+            verify_strided_rows(got_os, ref_s_all, 0, n_tok_t, n_tok_t, false);  // 1x ref (strictly NOT 2x!)
+        }
+
+        ck(cudaFree(d_os), "f"); ck(cudaFree(d_om), "f"); ck(cudaFree(d_rw), "f"); ck(cudaFree(d_xq), "f");
+        ck(cudaFree(d_x), "f"); ck(cudaFree(d_rtok), "f"); ck(cudaFree(d_bnd), "f"); ck(cudaFree(d_at), "f");
+        ck(cudaFree(d_w), "f");
+    }
+    std::printf("[PASS] v2_grouped_parity_and_guards (Qwen4 GU 1024x2048 & DN 2048x512, n=8 M_e={0,1,17,64,65,130,0,33}, w_rows=192 ld_dst=195, bounds[0]>0 slice, no-double-scatter & overflow guards)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1193,6 +1800,7 @@ int main() {
     test_dense_gemm(st);
     test_moe_prefill(st);
     test_v2_2cta_parity_and_determinism(st);
+    test_v2_grouped_parity_and_guards(st);
     test_dense_and_prefill_graph_capture(st);
     ck(cudaStreamDestroy(st), "destroy stream");
 

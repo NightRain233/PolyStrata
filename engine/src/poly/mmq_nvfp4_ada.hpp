@@ -15,6 +15,7 @@
 
 #include "cuda_hw_topo.hpp"
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -61,6 +62,24 @@ inline bool resolve_active(int override_mode, const char* prefill_env, const cha
 inline constexpr bool nvfp4_ada_v2_eligible(int64_t k_cols, uintptr_t w_addr, uintptr_t xq_addr,
                                             bool at_aligned16) noexcept {
     return k_cols >= 256 && (k_cols % 256) == 0 && (w_addr & 15u) == 0u && (xq_addr & 15u) == 0u && at_aligned16;
+}
+
+/// Pure host precondition check for Ada sm_89 V4_128x64_16B_W1 grouped kernels (`mul_v2`, `mul_at_v2`,
+/// `mul_scatter_v2`, `mul_at_scatter_v2`). Shared 1-to-1 by `nvfp4_ada::mul*` dispatchers and
+/// `nvfp4_ada_v2::launch_v2_moe_grouped()` so a dispatched v2 call never falls through to v1 after launch.
+inline bool nvfp4_ada_v2_grouped_eligible(const void* w, const int64_t* at, size_t stride, int64_t w_rows,
+                                          int64_t w_cols, int n, const void* xq, const int32_t* bounds,
+                                          const int32_t* ids, const float* row_w, int64_t max_rows, const float* dst,
+                                          int64_t ld_dst, bool at_aligned16, bool scatter) noexcept {
+    if (!w || !xq || !bounds || !dst || n < 0 || n > 65535 || max_rows < 0 || w_rows < 0 || w_rows > INT_MAX ||
+        w_cols > INT_MAX || (w_rows > 0 && ld_dst < w_rows)) {
+        return false;
+    }
+    if (scatter && (!ids || !row_w)) return false;
+    if (max_rows > static_cast<int64_t>(65535) * 64 || w_rows > static_cast<int64_t>(65535) * 128) return false;
+    const bool ptr_aligned16 = (at != nullptr) ? at_aligned16 : ((n <= 1) || ((stride & 15u) == 0u));
+    return nvfp4_ada_v2_eligible(w_cols, reinterpret_cast<uintptr_t>(w), reinterpret_cast<uintptr_t>(xq),
+                                 ptr_aligned16);
 }
 
 /// Pure prefill-only layer descriptor & eligibility check for Ada NVFP4 prompt trimming.
@@ -262,7 +281,7 @@ inline bool mul(const void*, int64_t, int64_t, size_t, int, const void*, const i
     return false;
 }
 inline bool mul_at(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*,
-                   int64_t, int64_t, float*, int64_t, void*, const int32_t* = nullptr) {
+                   int64_t, int64_t, float*, int64_t, void*, const int32_t* = nullptr, bool = false) {
     return false;
 }
 inline bool mul_scatter(const void*, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*,
@@ -271,7 +290,7 @@ inline bool mul_scatter(const void*, int64_t, int64_t, size_t, int, const void*,
 }
 inline bool mul_at_scatter(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*,
                            const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
-                           const int32_t* = nullptr) {
+                           const int32_t* = nullptr, bool = false) {
     return false;
 }
 inline bool mul_at_flat(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
@@ -347,9 +366,10 @@ bool mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, co
          const int32_t* from = nullptr);
 
 /// Grouped offset-table NVFP4 GEMM matching Mmq::mul_at().
+/// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
 bool mul_at(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
             const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-            int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+            int64_t ld_dst, void* stream, const int32_t* from = nullptr, bool at_aligned16 = false);
 
 /// Grouped strided NVFP4 GEMM + weighted atomic scatter-add matching Mmq::mul_scatter().
 bool mul_scatter(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
@@ -357,9 +377,11 @@ bool mul_scatter(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, i
                  int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr);
 
 /// Grouped offset-table NVFP4 GEMM + weighted atomic scatter-add matching Mmq::mul_at_scatter().
+/// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
 bool mul_at_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                     const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
-                    int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+                    int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr,
+                    bool at_aligned16 = false);
 
 /// Single-launch flattened-tile NVFP4 GEMM at 64-bit byte offsets `at[e]` matching Mmq::mul_at_flat().
 bool mul_at_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,

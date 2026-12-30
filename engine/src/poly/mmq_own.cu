@@ -391,7 +391,7 @@ Mmq::~Mmq() {
 
 void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-                 int64_t ld_dst, void* stream, const int32_t* from) {
+                 int64_t ld_dst, void* stream, const int32_t* from, bool at_aligned16) {
     if (n <= 0 || total_rows <= 0) return;
 #if STRATA_POLY_X2
     if (x2_rows(ggml_type, w_cols))
@@ -401,13 +401,14 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
 #if STRATA_POLY_NVFP4_ADA
     if (ada_nvfp4_rows(ggml_type, w_cols)) {
         if (!nvfp4_ada::mul_at(w, at, w_rows, w_cols, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
-                               from)) {
+                               from, at_aligned16)) {
             throw std::runtime_error("strata-poly prompt product: ada nvfp4 mul_at failed for tensor type " +
                                      std::to_string(ggml_type));
         }
         return;
     }
 #endif
+    (void) at_aligned16;
     if (!int8_rows(ggml_type, w_cols))
         throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
                                  std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
@@ -452,7 +453,7 @@ bool Mmq::mul_scatter(const void* w, int ggml_type, int64_t w_rows, int64_t w_co
 bool Mmq::mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n,
                          const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
                          int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
-                         const int32_t* from) const {
+                         const int32_t* from, bool at_aligned16) const {
 #if STRATA_POLY_X2
     if (w_cols > 0 && x2_rows(ggml_type, w_cols)) {
         if (!w || !at || !row_tok || !row_w || !dst || !xq) return false;
@@ -465,12 +466,12 @@ bool Mmq::mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_
 #if STRATA_POLY_NVFP4_ADA
     if (w_cols > 0 && ada_nvfp4_rows(ggml_type, w_cols)) {
         return nvfp4_ada::mul_at_scatter(w, at, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows, max_rows,
-                                         dst, ld_dst, stream, from);
+                                         dst, ld_dst, stream, from, at_aligned16);
     }
 #endif
     (void) w; (void) at; (void) ggml_type; (void) w_rows; (void) w_cols; (void) n; (void) xq; (void) bounds;
     (void) row_tok; (void) row_w; (void) total_rows; (void) max_rows; (void) dst; (void) ld_dst; (void) stream;
-    (void) from;
+    (void) from; (void) at_aligned16;
     return false;
 }
 

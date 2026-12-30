@@ -280,7 +280,8 @@ int main(int argc, char** argv) {
                 if (!drev || !dat) return 1;
                 std::vector<float> y_at(y.size());
                 cudaMemset(dy, 0, y.size() * sizeof(float));
-                mmq.mul_at(drev, dat, t, kOut, kIn, kExperts, xq, dbounds, dperm, kTokens, 149, dy, kOut, nullptr);
+                mmq.mul_at(drev, dat, t, kOut, kIn, kExperts, xq, dbounds, dperm, kTokens, 149, dy, kOut, nullptr,
+                           /*from=*/nullptr, /*at_aligned16=*/(mat % 16 == 0));
                 if (!ok(cudaMemcpy(y_at.data(), dy, y_at.size() * sizeof(float), cudaMemcpyDeviceToHost), "offsets' product"))
                     return 1;
                 at_same = std::memcmp(y_at.data(), y.data(), y.size() * sizeof(float)) == 0;

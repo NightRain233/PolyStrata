@@ -168,7 +168,7 @@ bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, flo
 Mmq::Work Mmq::work(int, int64_t, int64_t, int64_t, bool, int64_t) { return {}; }
 
 void Mmq::mul_at(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*,
-                 int64_t, int64_t, float*, int64_t, void*, const int32_t*) {
+                 int64_t, int64_t, float*, int64_t, void*, const int32_t*, bool) {
     throw std::logic_error("strata-poly prompt product: matrices at offsets need int8() (mmq_own.cu)");
 }
 
@@ -178,8 +178,8 @@ bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const voi
 }
 
 bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
-                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
-                         const int32_t*) const {
+                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*,
+                         bool) const {
     return false;
 }
 

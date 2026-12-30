@@ -5503,7 +5503,8 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
 }
 void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,int n,const void* x,
                  const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,void* s,
-                 const int32_t* from) {
+                 const int32_t* from,bool at_aligned16) {
+    (void) at_aligned16;
     if(n<=0 || total<=0 || max_rows<=0) return;
     if(w) {
         poly::metal_planar_q8_k8_guard("Mmq::mul_at",type,w);
@@ -5524,7 +5525,7 @@ bool Mmq::mul_scatter(const void*,int,int64_t,int64_t,size_t,int,const void*,con
     return false;
 }
 bool Mmq::mul_at_scatter(const void*,const int64_t*,int,int64_t,int64_t,int,const void*,const int32_t*,const int32_t*,
-                         const float*,int64_t,int64_t,float*,int64_t,void*,const int32_t*) const {
+                         const float*,int64_t,int64_t,float*,int64_t,void*,const int32_t*,bool) const {
     return false;
 }
 }
