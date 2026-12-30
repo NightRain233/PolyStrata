@@ -24255,12 +24255,9 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
         if (direct_cur) {
             for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
         } else {
-            wait_ev_hr("embed");
-            const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
-            if (ev_hr_alt_ && (size_t) n > half_hr_rows) {
-                ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
-            }
-            const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
+            void* ev_slot = nullptr;
+            float* const hr_dst = acquire_hr_pingpong_slot(n, ev_slot);
+            const auto one = [&](int t) { input(tokens[t], row + t, hr_dst + (size_t) t * e); };
             if (n >= 64 && workers_) {
                 check_image_rows(row, n);
                 for (int t = 0; t < n; ++t)
@@ -24270,10 +24267,9 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
             } else {
                 for (int t = 0; t < n; ++t) one(t);
             }
-            if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
-            else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
-            ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
-            if ((size_t) n > half_hr_rows) hr_slot_ = 0;
+            if (n < kStageRows) copy2(hr_dst, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
+            else ck(cudaMemcpyAsync(cur_, hr_dst, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+            ck(cudaEventRecord((cudaEvent_t) ev_slot, cs(st_)), "embed");
         }
     }
 

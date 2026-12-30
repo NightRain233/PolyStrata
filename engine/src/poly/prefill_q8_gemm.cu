@@ -169,11 +169,15 @@ int q8_prefill_grp() noexcept {
 #endif
 }
 
-bool q8_prefill_grp_explicit_ws() noexcept {
+int q8_prefill_grp_explicit_mode() noexcept {
     const int ov = g_q8_prefill_grp_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return (ov == 1 || ov == 128 || ov == 256);
-    const int env = q8_prefill_grp_env_cached();
-    return (env == 1 || env == 128 || env == 256);
+    if (ov >= 0) return (ov == 1 || ov == 128 || ov == 256) ? ov : 32;
+    return q8_prefill_grp_env_cached();
+}
+
+bool q8_prefill_grp_explicit_ws() noexcept {
+    const int m = q8_prefill_grp_explicit_mode();
+    return (m == 1 || m == 128 || m == 256);
 }
 
 void q8_prefill_grp_override(int gsize) noexcept {
@@ -386,6 +390,8 @@ void quantize_h16(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*
 void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
 void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) {}
 bool gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { return false; }
+bool repack_q8_planes_to_grp_sm80(const void*, int64_t, int64_t, int, int8_t*, uint16_t*, void*) { return false; }
+bool repack_act_b32_to_grp_sm80(const void*, int64_t, int64_t, int, void*, void*) { return false; }
 bool gemm_grp_segmented(const Segment*, int, int64_t, const void*, int64_t, int, Epilogue, void*) { return false; }
 bool gemm(const int8_t*, const uint16_t*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*,
           float, const float*) {
@@ -2880,6 +2886,152 @@ bool gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w
           Epilogue epi, void* stream, float out_scale, const float* row_gate) {
     const Segment s{w, w_rows, w_scales_t, dst, ld_dst, out_scale, row_gate};
     return gemm_segmented(&s, 1, w_cols, act, rows, epi, stream);
+}
+
+template <int GSIZE>
+__global__ void __launch_bounds__(128)
+repack_q8_planes_to_grp_sm80_kernel(const int8_t* __restrict__ src_codes, const uint16_t* __restrict__ src_scales,
+                                    int8_t* __restrict__ dst_codes, uint16_t* __restrict__ dst_scales_t,
+                                    int rows, int cols, int w_sc_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kNSub = GSIZE / 32;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int g = static_cast<int>(blockIdx.y);
+    if (row >= w_sc_ld) return;
+    if (row >= rows) {
+        if (lane == 0) dst_scales_t[static_cast<size_t>(g) * static_cast<size_t>(w_sc_ld) + static_cast<size_t>(row)] = 0u;
+        return;
+    }
+    const int8_t* s_row = src_codes + static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(g) * GSIZE;
+    const uint16_t* s_sc = src_scales + static_cast<size_t>(row) * static_cast<size_t>(cols >> 5) + static_cast<size_t>(g) * kNSub;
+    float vals[kNSub];
+    float amax = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kNSub; ++s) {
+        const float d = __half2float(__ushort_as_half(s_sc[s]));
+        const float v = static_cast<float>(s_row[s * 32 + lane]) * d;
+        vals[s] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const __half d_h = __float2half_rn(amax * (1.0f / 127.0f));
+    const float d_f = __half2float(d_h);
+    const float inv = (d_f > 0.0f) ? (1.0f / d_f) : 0.0f;
+    int8_t* d_row = dst_codes + static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(g) * GSIZE;
+#pragma unroll
+    for (int s = 0; s < kNSub; ++s) {
+        int q = __float2int_rn(vals[s] * inv);
+        q = max(-127, min(127, q));
+        d_row[s * 32 + lane] = static_cast<int8_t>(q);
+    }
+    if (lane == 0) {
+        dst_scales_t[static_cast<size_t>(g) * static_cast<size_t>(w_sc_ld) + static_cast<size_t>(row)] = __half_as_ushort(d_h);
+    }
+#else
+    (void) src_codes; (void) src_scales; (void) dst_codes; (void) dst_scales_t; (void) rows; (void) cols; (void) w_sc_ld;
+#endif
+}
+
+template <int GSIZE>
+__global__ void __launch_bounds__(128)
+repack_act_b32_to_grp_sm80_kernel(const int8_t* __restrict__ src_codes, const float* __restrict__ src_scales,
+                                  int8_t* __restrict__ dst_codes, float* __restrict__ dst_scales,
+                                  int rows, int cols, int a_sc_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kNSub = GSIZE / 32;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int g = static_cast<int>(blockIdx.y);
+    if (row >= a_sc_ld) return;
+    if (row >= rows) {
+        if (lane == 0) dst_scales[static_cast<size_t>(g) * static_cast<size_t>(a_sc_ld) + static_cast<size_t>(row)] = 0.0f;
+        return;
+    }
+    const int8_t* s_row = src_codes + static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(g) * GSIZE;
+    float vals[kNSub];
+    float amax = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kNSub; ++s) {
+        const float d = src_scales[static_cast<size_t>(g * kNSub + s) * static_cast<size_t>(a_sc_ld) + static_cast<size_t>(row)];
+        const float v = static_cast<float>(s_row[s * 32 + lane]) * d;
+        vals[s] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float d_f = amax * (1.0f / 127.0f);
+    const float inv = (d_f > 0.0f) ? (1.0f / d_f) : 0.0f;
+    int8_t* d_row = dst_codes + static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(g) * GSIZE;
+#pragma unroll
+    for (int s = 0; s < kNSub; ++s) {
+        int q = __float2int_rn(vals[s] * inv);
+        q = max(-127, min(127, q));
+        d_row[s * 32 + lane] = static_cast<int8_t>(q);
+    }
+    if (lane == 0) {
+        dst_scales[static_cast<size_t>(g) * static_cast<size_t>(a_sc_ld) + static_cast<size_t>(row)] = d_f;
+    }
+#else
+    (void) src_codes; (void) src_scales; (void) dst_codes; (void) dst_scales; (void) rows; (void) cols; (void) a_sc_ld;
+#endif
+}
+
+bool repack_q8_planes_to_grp_sm80(const void* src_planes, int64_t rows, int64_t cols, int gsize,
+                                  int8_t* dst_codes, uint16_t* dst_scales_t, void* stream) {
+    if (!src_planes || !dst_codes || !dst_scales_t || rows <= 0 || cols <= 0 ||
+        (gsize != 128 && gsize != 256) || (cols % gsize) != 0) {
+        return false;
+    }
+    int dev = 0;
+    DevCaps caps{};
+    if (!get_dev_caps(dev, caps)) return false;
+    const int w_sc_ld = static_cast<int>(scale_plane_ld(rows));
+    const dim3 grid(static_cast<unsigned>((w_sc_ld + 3) / 4), static_cast<unsigned>(cols / gsize), 1);
+    const int8_t* src_c = static_cast<const int8_t*>(src_planes);
+    const uint16_t* src_s = q8_planes_scales(src_planes, rows, cols);
+    if (gsize == 128) {
+        repack_q8_planes_to_grp_sm80_kernel<128><<<grid, 128, 0, cs(stream)>>>(
+            src_c, src_s, dst_codes, dst_scales_t, static_cast<int>(rows), static_cast<int>(cols), w_sc_ld);
+    } else {
+        repack_q8_planes_to_grp_sm80_kernel<256><<<grid, 128, 0, cs(stream)>>>(
+            src_c, src_s, dst_codes, dst_scales_t, static_cast<int>(rows), static_cast<int>(cols), w_sc_ld);
+    }
+    ck("repack_q8_planes_to_grp_sm80");
+    return true;
+}
+
+bool repack_act_b32_to_grp_sm80(const void* src_act_b32, int64_t rows, int64_t cols, int gsize,
+                                void* dst_act_grp, void* stream) {
+    if (!src_act_b32 || !dst_act_grp || rows <= 0 || cols <= 0 ||
+        (gsize != 128 && gsize != 256) || (cols % gsize) != 0) {
+        return false;
+    }
+    int dev = 0;
+    DevCaps caps{};
+    if (!get_dev_caps(dev, caps)) return false;
+    const int a_sc_ld = static_cast<int>(act_scale_ld(rows));
+    const dim3 grid(static_cast<unsigned>((a_sc_ld + 3) / 4), static_cast<unsigned>(cols / gsize), 1);
+    const int8_t* src_c = static_cast<const int8_t*>(src_act_b32);
+    const float* src_s = reinterpret_cast<const float*>(static_cast<const uint8_t*>(src_act_b32) + scale_off(rows, cols));
+    int8_t* dst_c = static_cast<int8_t*>(dst_act_grp);
+    float* dst_s = reinterpret_cast<float*>(static_cast<uint8_t*>(dst_act_grp) + scale_off(rows, cols));
+    if (gsize == 128) {
+        repack_act_b32_to_grp_sm80_kernel<128><<<grid, 128, 0, cs(stream)>>>(
+            src_c, src_s, dst_c, dst_s, static_cast<int>(rows), static_cast<int>(cols), a_sc_ld);
+    } else {
+        repack_act_b32_to_grp_sm80_kernel<256><<<grid, 128, 0, cs(stream)>>>(
+            src_c, src_s, dst_c, dst_s, static_cast<int>(rows), static_cast<int>(cols), a_sc_ld);
+    }
+    ck("repack_act_b32_to_grp_sm80");
+    return true;
 }
 
 bool gemm_grp_segmented(const Segment* segs, int nseg, int64_t k_cols, const void* act, int64_t ntok,

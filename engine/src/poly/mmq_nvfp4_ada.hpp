@@ -56,11 +56,183 @@ inline bool resolve_active(int override_mode, const char* prefill_env, const cha
     return autotune_on && d.nvfp4_gpu_group && d.nvfp4_fast;
 }
 
+/// Pure eligibility check for Ada sm_89 V4_128x64_16B_W1 (2-CTA/SM, 16B cp.async.cg, K_flush=256) kernels.
+/// Requires K >= 256 (multiple of 256 so each 4-block row is 144 B = 9 * 16 B) and 16-byte aligned w, xq, and at[].
+inline constexpr bool nvfp4_ada_v2_eligible(int64_t k_cols, uintptr_t w_addr, uintptr_t xq_addr,
+                                            bool at_aligned16) noexcept {
+    return k_cols >= 256 && (k_cols % 256) == 0 && (w_addr & 15u) == 0u && (xq_addr & 15u) == 0u && at_aligned16;
+}
+
+/// Pure prefill-only layer descriptor & eligibility check for Ada NVFP4 prompt trimming.
+/// Checks MoE layers in `[lo, hi)` only, tolerating a non-NVFP4 MTP draft layer (e.g. Qwen4 blk.40 Q5_K).
+struct Nvfp4AdaMoeLayerDesc {
+    bool moe = false;
+    uint32_t gu_type = 0;
+    uint32_t u_type = 0;
+    uint32_t d_type = 0;
+    bool mixed = false;
+    bool ungated = false;
+    bool sqrelu = false;
+    bool mxfp8_slots = false;
+};
+
+inline constexpr bool nvfp4_ada_prefill_moe_layers_ok(const Nvfp4AdaMoeLayerDesc* layers, int n_layers,
+                                                      int lo, int hi) noexcept {
+    if (!layers || n_layers <= 0) return false;
+    const int begin = lo > 0 ? lo : 0;
+    const int end = hi < n_layers ? hi : n_layers;
+    bool any_moe = false;
+    for (int il = begin; il < end; ++il) {
+        const Nvfp4AdaMoeLayerDesc& L = layers[il];
+        if (!L.moe) continue;
+        any_moe = true;
+        if (L.gu_type != 40u || L.u_type != 40u || L.d_type != 40u || L.mixed || L.ungated || L.sqrelu ||
+            L.mxfp8_slots) {
+            return false;
+        }
+    }
+    return any_moe;
+}
+
+/// Pure policy inputs for dead prompt-buffer VRAM trimming (`gu_`, `mq_`, `dx_`) when Ada sm_89 NVFP4 flat path owns
+/// all resident prefill MoE layers (mirrors `nvfp4_gpu_group_eligible()`; saves 447 MiB @ pb=4096).
+struct Nvfp4AdaPromptTrimInputs {
+    bool custom_moe = false;
+    bool all_cached = false;
+    bool dump = false;
+    bool ada_active = false;
+    bool gpu_group_enabled = false;
+    bool down_scatter_enabled = false;
+    bool swiglu_fuse_enabled = false;
+    bool card_route_ok = true;
+    bool has_pool = false;
+    bool gpu_pruned = false;
+    bool trim_disabled = false;
+    int n_ff_exp = 0;
+    int n_embd = 0;
+    int n_expert = 0;
+    bool gelu = false;
+    float situ_beta = 0.0f;
+    bool all_moe_layers_nvfp4_ok = false;
+};
+
+inline constexpr bool nvfp4_ada_prompt_trim_eligible(const Nvfp4AdaPromptTrimInputs& in) noexcept {
+    return !in.custom_moe && in.all_cached && !in.dump && in.ada_active && in.gpu_group_enabled &&
+           in.down_scatter_enabled && in.swiglu_fuse_enabled && in.card_route_ok && !in.has_pool &&
+           !in.gpu_pruned && !in.trim_disabled && in.n_ff_exp > 0 && (in.n_ff_exp % 64) == 0 && in.n_embd > 0 &&
+           (in.n_embd % 64) == 0 && in.n_expert > 0 && in.n_expert <= 512 && !in.gelu && in.situ_beta <= 0.0f &&
+           in.all_moe_layers_nvfp4_ok;
+}
+
+/// Pure fixed-head / expandable-tail layout for `Engine::prompt_map_`.
+/// Fixed-offset always-live buffers `[0..6]` (`scratch_batch`, `extra`, `hx`, `hf`, `mq2`, `mqu`, `mqx`) come first
+/// (`scratch_batch` at offset 0), so expanding trimmed -> untrimmed mid-layer inside `moe_rows()` only maps physical
+/// tail pages `[trimmed, full)` without shifting `scratch_batch_` (where `r_`/`cur_`/`xn_`/`ao_`/`fo_` live) or
+/// invalidating any fixed buffer offset.
+struct PromptBufferLayoutSpec {
+    size_t scratch_batch_bytes = 0;  // [0] fixed (offset 0)
+    size_t extra_bytes = 0;          // [1] fixed
+    size_t hx_bytes = 0;             // [2] fixed
+    size_t hf_bytes = 0;             // [3] fixed
+    size_t mq2_bytes = 0;            // [4] fixed
+    size_t mqu_bytes = 0;            // [5] fixed
+    size_t mqx_bytes = 0;            // [6] fixed
+    size_t mq_full_bytes = 0;        // [7] tail (untrimmed: rr rows)
+    size_t mq_trim_bytes = 0;        // [7] tail (trimmed: cap_rows rows)
+    size_t gu_bytes = 0;             // [8] tail (0 when trimmed)
+    size_t dx_bytes = 0;             // [9] tail (0 when trimmed && scatter_on)
+};
+
+struct PromptBufferLayout {
+    size_t sizes[10] = {};
+    size_t at[10] = {};
+    size_t total = 0;
+};
+
+inline constexpr PromptBufferLayout compute_prompt_buffer_layout(const PromptBufferLayoutSpec& s, bool trim_ada,
+                                                                 bool scatter_on) noexcept {
+    PromptBufferLayout out{};
+    out.sizes[0] = s.scratch_batch_bytes;
+    out.sizes[1] = s.extra_bytes;
+    out.sizes[2] = s.hx_bytes;
+    out.sizes[3] = s.hf_bytes;
+    out.sizes[4] = s.mq2_bytes;
+    out.sizes[5] = s.mqu_bytes;
+    out.sizes[6] = s.mqx_bytes;
+    out.sizes[7] = trim_ada ? s.mq_trim_bytes : s.mq_full_bytes;
+    out.sizes[8] = trim_ada ? 0u : s.gu_bytes;
+    out.sizes[9] = (trim_ada && scatter_on) ? 0u : s.dx_bytes;
+    size_t off = 0;
+    for (int i = 0; i < 10; ++i) {
+        out.at[i] = off;
+        off += ((out.sizes[i] + 255u) / 256u) * 256u;
+    }
+    out.total = off;
+    return out;
+}
+
+/// Pure KV-aware solo prompt-batch promotion policy (2-tier 4096 -> 2048 -> current ladder) for
+/// `sm89-24g-linux-resident` native NVFP4. Promotes strictly when solo, unexplicit, non-Muse, no external drafter,
+/// NVFP4-trim-eligible, and post-expert/post-KV/post-pb headroom >= `min_headroom_bytes` (default 384 MiB on top of
+/// `eff_reserve` + post-cache LM-head allowance).
+struct Nvfp4AdaSoloPbInputs {
+    bool is_sm89_24g_linux_resident_tier = false;
+    bool autotune_on = false;
+    bool prompt_batch_explicit = false;
+    int current_prompt_batch = 0;
+    int max_context = 0;
+    int batch = 0;
+    bool dump = false;
+    bool split = false;
+    bool is_muse_glimmer = false;
+    bool has_external_drafter = false;
+    bool ada_nvfp4_will_be_active = false;
+    bool all_moe_layers_trim_eligible = false;
+    uint64_t free_vram_bytes = 0;
+    uint64_t reserve_bytes = 0;
+    uint64_t expert_vram_bytes = 0;
+    uint64_t est_kv_total_bytes = 0;
+    uint64_t est_pb4096_overhead_bytes = 0;
+    uint64_t est_pb2048_overhead_bytes = 0;
+    uint64_t min_headroom_bytes = uint64_t(384) << 20;
+};
+
+inline constexpr int resolve_nvfp4_ada_solo_prompt_batch(const Nvfp4AdaSoloPbInputs& in) noexcept {
+    if (!in.is_sm89_24g_linux_resident_tier || !in.autotune_on || in.prompt_batch_explicit ||
+        in.current_prompt_batch >= 4096 || in.max_context < 2048 || in.batch != 0 || in.dump || in.split ||
+        in.is_muse_glimmer || in.has_external_drafter || !in.ada_nvfp4_will_be_active ||
+        !in.all_moe_layers_trim_eligible || in.est_kv_total_bytes == 0u) {
+        return in.current_prompt_batch;
+    }
+    const uint64_t floor_reserve = uint64_t(256) << 20;
+    const uint64_t eff_reserve = in.reserve_bytes > floor_reserve ? in.reserve_bytes : floor_reserve;
+    const auto fits = [&](uint64_t pb_overhead) noexcept -> bool {
+        const uint64_t sum0 = eff_reserve + in.expert_vram_bytes;
+        if (sum0 < eff_reserve) return false;
+        const uint64_t sum1 = sum0 + in.est_kv_total_bytes;
+        if (sum1 < sum0) return false;
+        const uint64_t sum2 = sum1 + pb_overhead;
+        if (sum2 < sum1) return false;
+        const uint64_t need = sum2 + in.min_headroom_bytes;
+        if (need < sum2) return false;
+        return in.free_vram_bytes >= need;
+    };
+    if (in.max_context >= 4096 && in.est_pb4096_overhead_bytes > 0 && fits(in.est_pb4096_overhead_bytes)) {
+        return 4096;
+    }
+    if (in.current_prompt_batch < 2048 && in.max_context >= 2048 && in.est_pb2048_overhead_bytes > 0 &&
+        fits(in.est_pb2048_overhead_bytes)) {
+        return 2048;
+    }
+    return in.current_prompt_batch;
+}
+
 #if !defined(STRATA_POLY_NVFP4_ADA) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || \
     defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 
 inline bool device_supported(int = -1) noexcept { return false; }
 inline bool active() noexcept { return false; }
+inline bool active_for_defaults(const cuda_detail::CudaTierDefaults&) noexcept { return false; }
 inline void set_override(int) noexcept {}
 inline void release_scratch(void* = nullptr) noexcept {}
 
@@ -104,17 +276,17 @@ inline bool mul_at_scatter(const void*, const int64_t*, int64_t, int64_t, int, c
 }
 inline bool mul_at_flat(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
                         const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
-                        const int32_t* = nullptr) {
+                        const int32_t* = nullptr, bool = false) {
     return false;
 }
 inline bool mul_at_flat_swiglu(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
                                const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
-                               const float*, const float*, void*, const int32_t* = nullptr) {
+                               const float*, const float*, void*, const int32_t* = nullptr, bool = false) {
     return false;
 }
 inline bool mul_at_scatter_flat(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
                                 const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
-                                int64_t, void*, const int32_t* = nullptr) {
+                                int64_t, void*, const int32_t* = nullptr, bool = false) {
     return false;
 }
 
@@ -126,6 +298,10 @@ bool device_supported(int device = -1) noexcept;
 
 /// True iff the Ada sm_89 native NVFP4 path is currently active (see resolve_active()).
 bool active() noexcept;
+
+/// True iff the Ada sm_89 native NVFP4 path would be active under the given tier defaults `d`
+/// (used pre-alloc when active_cuda_tier_defaults() still holds early pre-cache defaults).
+bool active_for_defaults(const cuda_detail::CudaTierDefaults& d) noexcept;
 
 /// Test override: -1 = follow env / CudaTierDefaults, 0 = force off, 1 = force on (still gated on device_supported()).
 void set_override(int mode) noexcept;
@@ -189,19 +365,20 @@ bool mul_at_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_
 bool mul_at_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
                  const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                  const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
-                 const int32_t* from = nullptr);
+                 const int32_t* from = nullptr, bool at_aligned16 = false);
 
 /// Single-launch flattened-tile paired Gate+Up NVFP4 GEMM with fused FP32 SwiGLU + clamp epilogue (`n_ff % 64 == 0`).
 bool mul_at_flat_swiglu(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols, const void* xq,
                         const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                         int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale, float u_scale,
-                        const float* g_scales, const float* u_scales, void* stream, const int32_t* from = nullptr);
+                        const float* g_scales, const float* u_scales, void* stream, const int32_t* from = nullptr,
+                        bool at_aligned16 = false);
 
 /// Single-launch flattened-tile NVFP4 GEMM + fused weighted atomic scatter-add into `dst[row_tok[r], :]`.
 bool mul_at_scatter_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
                          const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                          const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst, int64_t ld_dst,
-                         void* stream, const int32_t* from = nullptr);
+                         void* stream, const int32_t* from = nullptr, bool at_aligned16 = false);
 
 #endif
 

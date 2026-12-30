@@ -10,6 +10,7 @@
 #include "cuda_sm120_solo_decode_policy.hpp"
 #include "cuda_step_r64.hpp"
 #include "cuda_vmm_inplace_resize.hpp"
+#include "dense_tc.hpp"
 #include "dense_tc_note_policy.hpp"
 #include "draft_head_screen.hpp"
 #include "gr_norm_q8_policy.hpp"
@@ -17,6 +18,7 @@
 #include "hc_fp8_gr_opt_policy.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "kv_compact_helper.hpp"
+#include "mmq_nvfp4_ada.hpp"
 #include "mtp_draft_tier0.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "prefill_slice.hpp"
@@ -1084,9 +1086,10 @@ void test_tier_whitelist_matrix() {
         CHECK(d.nvfp4_swiglu_fuse);
         CHECK(d.cuda_window_full_graph);
         CHECK(d.cuda_shexp_side_overlap);
+        CHECK(d.shared_hn_scratch);
         CHECK(d.cuda_pinned_park);
         CHECK(d.cuda_pinned_park_mib == 1024);
-        CHECK(count_active_cuda_tier_features(d) == 28);
+        CHECK(count_active_cuda_tier_features(d) == 29);
 
         // Explicit tri-state env rollback checks for bco_cold_prefix_split on sm89-24g-linux-resident:
         CHECK(cuda_bco_cold_prefix_split_enabled_for_env(nullptr, d));
@@ -1108,25 +1111,28 @@ void test_tier_whitelist_matrix() {
             CHECK(d_16g.nvfp4_swiglu_fuse);
             CHECK(d_16g.cuda_window_full_graph);
             CHECK(d_16g.cuda_shexp_side_overlap);
+            CHECK(d_16g.shared_hn_scratch);
             CHECK(!d_16g.cuda_pinned_park);
             CHECK(d_16g.cuda_pinned_park_mib == 0);
-            CHECK(count_active_cuda_tier_features(d_16g) == 26);
+            CHECK(count_active_cuda_tier_features(d_16g) == 27);
 
             const CudaTierDefaults d_below32 =
                 cuda_tier_defaults(make_sm89_24g_linux_topo(24 * kGiB, 32 * kGiB - 1), ctx, true);
             CHECK(d_below32.coalesce_warm_unread);
             CHECK(d_below32.bco_cold_prefix_split);
+            CHECK(d_below32.shared_hn_scratch);
             CHECK(!d_below32.cuda_pinned_park);
             CHECK(d_below32.cuda_pinned_park_mib == 0);
-            CHECK(count_active_cuda_tier_features(d_below32) == 26);
+            CHECK(count_active_cuda_tier_features(d_below32) == 27);
 
             const CudaTierDefaults d_at32 =
                 cuda_tier_defaults(make_sm89_24g_linux_topo(24 * kGiB, 32 * kGiB), ctx, true);
             CHECK(d_at32.coalesce_warm_unread);
             CHECK(d_at32.bco_cold_prefix_split);
+            CHECK(d_at32.shared_hn_scratch);
             CHECK(d_at32.cuda_pinned_park);
             CHECK(d_at32.cuda_pinned_park_mib == 1024);
-            CHECK(count_active_cuda_tier_features(d_at32) == 28);
+            CHECK(count_active_cuda_tier_features(d_at32) == 29);
         }
 
         // Hard anti-traps / seam-held flags MUST stay strictly false!
@@ -1184,13 +1190,15 @@ void test_tier_whitelist_matrix() {
         CHECK(!d_dump.nvfp4_swiglu_fuse);
         CHECK(!d_dump.cuda_window_full_graph);
         CHECK(!d_dump.cuda_shexp_side_overlap);
+        CHECK(!d_dump.shared_hn_scratch);
 
-        // Early defaults on sm89-24g-linux: resident gets vmm_big_pool + dense_tc_skip_output_note + cuda_kv_cow
+        // Early defaults on sm89-24g-linux: resident gets vmm_big_pool + dense_tc_skip_output_note + cuda_kv_cow + shared_hn_scratch
         // (gr_norm_q8_fused held OFF on unmeasured sm89-24g-linux-resident; zero-extrapolation).
         const CudaTierDefaults de_res = cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, true);
         CHECK(de_res.vmm_big_pool);
         CHECK(de_res.dense_tc_skip_output_note);
         CHECK(de_res.cuda_kv_cow);
+        CHECK(de_res.shared_hn_scratch);
         CHECK(!de_res.cuda_bf16_tc_r128);
         CHECK(!de_res.coalesce_warm_unread);
         CHECK(!de_res.bco_cold_prefix_split);
@@ -1201,7 +1209,7 @@ void test_tier_whitelist_matrix() {
         CHECK(de_res.cuda_pinned_park_mib == 0);
         CHECK(!de_res.align_cache_every);
         CHECK(de_res.default_prompt_batch == 0);
-        CHECK(count_active_cuda_tier_features(de_res) == 3);
+        CHECK(count_active_cuda_tier_features(de_res) == 4);
         CHECK(defaults_equal(cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, false), baseline));
 
         // VRAM bounds check: [20 GiB, 28 GiB] inclusive accepted; autotune=false rolls back to baseline.
@@ -2235,8 +2243,18 @@ void test_active_defaults_roundtrip() {
         tgb10.sm_count = 48;
         tgb10.total_vram_bytes = 128 * kGiB;
         tgb10.host_ram_bytes = 128 * kGiB;
+        // sm89-24g-linux-resident graduates shared_hn_scratch ONLY (other 5 C64 fields stay strictly OFF).
+        {
+            const CudaTierDefaults d89r = cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true);
+            CHECK(d89r.shared_hn_scratch);
+            for (auto f : kC64Fields) {
+                if (f != &CudaTierDefaults::shared_hn_scratch) CHECK(!(d89r.*f));
+            }
+            CHECK(d89r.cuda_batch_mtp_k_mode == 0);
+            CHECK(d89r.cuda_step_rmax == 64);
+        }
         const CudaTierDefaults non96[] = {
-            cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true),
+            cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_part, true),
             cuda_tier_defaults(make_win8g_topo(), ctx_part, true),
             cuda_tier_defaults(tgb10, ctx_res, true),
             cuda_tier_defaults(make_linux96g_topo(), ctx_res, false),
@@ -5322,7 +5340,7 @@ void test_muse_glimmer_sm89_24g_tier_graduation() {
     };
     const auto empty_env = lookup_from({});
 
-    // 1. sm89-24g-linux-resident non-Muse Qwen4 (28 features, zero Muse fields).
+    // 1. sm89-24g-linux-resident non-Muse Qwen4 (29 features, zero Muse fields).
     {
         CudaTierContext ctx{};
         ctx.all_cached = true;
@@ -5334,14 +5352,16 @@ void test_muse_glimmer_sm89_24g_tier_graduation() {
         assert_sm89_killed_fields_off(d_qwen);
         CHECK(d_qwen.bco_cold_prefix_split);
         CHECK(d_qwen.nvfp4_gpu_group && d_qwen.nvfp4_down_scatter && d_qwen.nvfp4_swiglu_fuse);
-        CHECK(d_qwen.cuda_window_full_graph && d_qwen.cuda_shexp_side_overlap && !d_qwen.cuda_gdn_mid_chain);
-        CHECK(count_active_cuda_tier_features(d_qwen) == 28);
+        CHECK(d_qwen.cuda_window_full_graph && d_qwen.cuda_shexp_side_overlap && d_qwen.shared_hn_scratch &&
+              !d_qwen.cuda_gdn_mid_chain);
+        CHECK(count_active_cuda_tier_features(d_qwen) == 29);
         const CudaTierDefaults de_qwen = cuda_tier_defaults_early(
             topo89, false, false, true, false, /*low_ram_opt_in=*/false, /*is_muse_glimmer=*/false);
         assert_all_muse_fields_off(de_qwen);
         assert_sm89_killed_fields_off(de_qwen);
-        CHECK(de_qwen.vmm_big_pool && de_qwen.dense_tc_skip_output_note && de_qwen.cuda_kv_cow);
-        CHECK(count_active_cuda_tier_features(de_qwen) == 3);
+        CHECK(de_qwen.vmm_big_pool && de_qwen.dense_tc_skip_output_note && de_qwen.cuda_kv_cow &&
+              de_qwen.shared_hn_scratch);
+        CHECK(count_active_cuda_tier_features(de_qwen) == 4);
     }
 
     // 2. sm89-24g-linux-resident Muse q8_0 (kv_nvfp4=false, solo batch<=1, >3.5 GiB free VRAM).
@@ -6877,6 +6897,192 @@ void test_sm89_partial_reserve_and_batch_gdn_ro() {
     }
 }
 
+void test_sm89_nvfp4_solo_pb_ladder_and_draft_tolerance() {
+    using namespace strata::poly::nvfp4_ada;
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+
+    // 1. Non-NVFP4 MTP draft layer tolerance: Qwen4-35B-A3B-MoE-NVFP4 has blk.0..39 type=40 (NVFP4)
+    //    and blk.40 (MTP draft) type=13 (Q5_K). Checking prefill layers [0, 40) MUST pass!
+    Nvfp4AdaMoeLayerDesc qwen4_layers[41]{};
+    for (int il = 0; il < 40; ++il) {
+        qwen4_layers[il] = Nvfp4AdaMoeLayerDesc{true, 40u, 40u, 40u, false, false, false, false};
+    }
+    qwen4_layers[40] = Nvfp4AdaMoeLayerDesc{true, 13u, 13u, 13u, false, false, false, false};  // Q5_K MTP draft
+    CHECK(nvfp4_ada_prefill_moe_layers_ok(qwen4_layers, 41, 0, 40));
+    // A non-NVFP4 / mixed / mxfp8_slots layer inside prefill range [0, 40) MUST fail.
+    qwen4_layers[19].d_type = 13u;
+    CHECK(!nvfp4_ada_prefill_moe_layers_ok(qwen4_layers, 41, 0, 40));
+    qwen4_layers[19].d_type = 40u;
+    qwen4_layers[19].mixed = true;
+    CHECK(!nvfp4_ada_prefill_moe_layers_ok(qwen4_layers, 41, 0, 40));
+    qwen4_layers[19].mixed = false;
+    qwen4_layers[19].mxfp8_slots = true;
+    CHECK(!nvfp4_ada_prefill_moe_layers_ok(qwen4_layers, 41, 0, 40));
+
+    // 1b. nvfp4_ada_prompt_trim_eligible mirrors nvfp4_gpu_group_eligible (incl. down_scatter, pool, pruned, sticky latch).
+    {
+        Nvfp4AdaPromptTrimInputs t{};
+        t.all_cached = true;
+        t.ada_active = true;
+        t.gpu_group_enabled = true;
+        t.down_scatter_enabled = true;
+        t.swiglu_fuse_enabled = true;
+        t.card_route_ok = true;
+        t.n_ff_exp = 512;
+        t.n_embd = 2048;
+        t.n_expert = 256;
+        t.all_moe_layers_nvfp4_ok = true;
+        CHECK(nvfp4_ada_prompt_trim_eligible(t));
+        { auto x = t; x.down_scatter_enabled = false; CHECK(!nvfp4_ada_prompt_trim_eligible(x)); }
+        { auto x = t; x.card_route_ok = false; CHECK(!nvfp4_ada_prompt_trim_eligible(x)); }
+        { auto x = t; x.has_pool = true; CHECK(!nvfp4_ada_prompt_trim_eligible(x)); }
+        { auto x = t; x.gpu_pruned = true; CHECK(!nvfp4_ada_prompt_trim_eligible(x)); }
+        { auto x = t; x.trim_disabled = true; CHECK(!nvfp4_ada_prompt_trim_eligible(x)); }
+    }
+
+    // 2. Calibrated 2-tier 4096 -> 2048 -> 1024 solo prompt-batch ladder on RTX 4090D (24 GiB, Qwen4-35B NVFP4).
+    //    Measured actual overhead (trimmed prompt_map + work + DenseTc + 278 MiB LM head + base):
+    //      pb=4096: ~2,177 MiB (scatter=1); pb=2048: ~1,296 MiB (scatter=1).
+    Nvfp4AdaSoloPbInputs pb{};
+    CHECK(pb.min_headroom_bytes == (uint64_t(384) << 20));
+    pb.is_sm89_24g_linux_resident_tier = true;
+    pb.autotune_on = true;
+    pb.prompt_batch_explicit = false;
+    pb.current_prompt_batch = 1024;
+    pb.max_context = 65536;
+    pb.batch = 0;
+    pb.dump = false;
+    pb.split = false;
+    pb.is_muse_glimmer = false;
+    pb.has_external_drafter = false;
+    pb.ada_nvfp4_will_be_active = true;
+    pb.all_moe_layers_trim_eligible = true;
+    pb.free_vram_bytes = 21376u * kMiB;           // observed post-dense free VRAM on 24G RTX 4090D
+    pb.reserve_bytes = 832u * kMiB;               // default_reserve_mib(24G)=752 + 80 MiB post-cache audit
+    pb.expert_vram_bytes = 17812u * kMiB;         // 10,496/10,496 resident experts
+    pb.est_pb4096_overhead_bytes = 2177u * kMiB;  // calibrated 1,572 prompt_map + 130 work + 57 DenseTc + 278 LM + 140 base
+    pb.est_pb2048_overhead_bytes = 1296u * kMiB;  // calibrated 822 prompt_map + 65 work + 31 DenseTc + 278 LM + 100 base
+
+    // Available for kv + pb_oh = 21376 - 17812 - 832 - 384 = 2,348 MiB.
+    // 16K q8_0 (209 MiB): 4096 needs 2386 > 2348 (avoids 9-expert eviction!), 2048 needs 1505 <= 2348 -> 2048!
+    {
+        auto p = pb;
+        p.max_context = 16384;
+        p.est_kv_total_bytes = 209u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
+    }
+    // 64K --kv q8_0 (849 MiB): 1296 + 849 = 2145 <= 2348 -> 2048 (0 evictions)
+    pb.est_kv_total_bytes = 849u * kMiB;
+    CHECK(resolve_nvfp4_ada_solo_prompt_batch(pb) == 2048);
+
+    // 128K --kv nvfp4 (976 MiB): 1296 + 976 = 2272 <= 2348 -> 2048 (0 evictions)
+    {
+        auto p = pb;
+        p.max_context = 131072;
+        p.est_kv_total_bytes = 976u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
+    }
+    // 256K --kv nvfp4 (1860 MiB): 1296 + 1860 = 3156 > 2348 -> stays 1024 (0 evictions)
+    {
+        auto p = pb;
+        p.max_context = 262144;
+        p.est_kv_total_bytes = 1860u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024);
+    }
+    // Smaller model / larger headroom (free >= 2177 + kv + res + 384): promotes cleanly to 4096!
+    {
+        auto p = pb;
+        p.expert_vram_bytes = 16500u * kMiB;
+        p.est_kv_total_bytes = 849u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 4096);
+    }
+    // Exact min_headroom_bytes boundary: 1 byte below 4096 drops to 2048; 1 byte below 2048 drops to 1024.
+    {
+        auto p = pb;
+        const uint64_t need4096 = p.reserve_bytes + p.expert_vram_bytes + p.est_kv_total_bytes +
+                                  p.est_pb4096_overhead_bytes + p.min_headroom_bytes;
+        const uint64_t need2048 = p.reserve_bytes + p.expert_vram_bytes + p.est_kv_total_bytes +
+                                  p.est_pb2048_overhead_bytes + p.min_headroom_bytes;
+        p.free_vram_bytes = need4096;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 4096);
+        p.free_vram_bytes = need4096 - 1u;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
+        p.free_vram_bytes = need2048;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
+        p.free_vram_bytes = need2048 - 1u;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024);
+    }
+    // max_context == 2048 promotes 1024 -> 2048 (never 4096); max_context == 1024 stays 1024.
+    {
+        auto p = pb;
+        p.max_context = 2048;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
+        p.max_context = 1024;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024);
+    }
+    // Guards: batch > 0, explicit, autotune=0, external drafter, Muse, max-vram-mib 16384, est_kv==0 -> stay 1024.
+    { auto p = pb; p.batch = 4; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
+    { auto p = pb; p.prompt_batch_explicit = true; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
+    { auto p = pb; p.autotune_on = false; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
+    { auto p = pb; p.has_external_drafter = true; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
+    { auto p = pb; p.is_muse_glimmer = true; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
+    { auto p = pb; p.free_vram_bytes = 13584u * kMiB; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
+    { auto p = pb; p.est_kv_total_bytes = 0u; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
+
+    // 2b. DenseTc on-the-fly G256 policy is strictly opt-in via GRP=256 (default unset -1 stays OFF for G32 accuracy).
+    CHECK(!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, -1, true, 2048, 2048, 2048, false));
+    CHECK(strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 2048, false));
+    CHECK(!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 32, true, 2048, 2048, 2048, false));
+    CHECK(!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 128, true, 2048, 2048, 2048, false));
+    CHECK(!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 1, true, 2048, 2048, 2048, false));
+
+    // 3. Fixed-head / expandable-tail prompt buffer layout invariance (prevents mid-layer scratch_batch_ shift
+    //    when ensure_untrimmed_prompt_buffers() expands prompt_map_ after elastic-KV expert eviction).
+    {
+        constexpr size_t kCap = 4096u, kUsed = 8u, kRr = kCap * kUsed;
+        constexpr size_t kEmbd = 2048u, kFfExp = 512u;
+        const auto align256 = [](size_t x) noexcept { return ((x + 255u) / 256u) * 256u; };
+        PromptBufferLayoutSpec spec{};
+        spec.scratch_batch_bytes = 420u * kMiB + 128u;  // non-256B multiple to verify alignment
+        spec.extra_bytes = 16u * kMiB;
+        spec.hx_bytes = kRr * kFfExp * sizeof(float);   // 64 MiB
+        spec.hf_bytes = kRr * sizeof(float);            // 128 KiB
+        spec.mq2_bytes = dense_xq_bytes((int) kRr, (int) kFfExp);
+        spec.mqu_bytes = 0;
+        spec.mqx_bytes = dense_xq_bytes((int) kCap, 6144);
+        spec.mq_full_bytes = dense_xq_bytes((int) kRr, (int) kEmbd);   // ~64.1 MiB
+        spec.mq_trim_bytes = dense_xq_bytes((int) kCap, (int) kEmbd);  // ~8.0 MiB
+        spec.gu_bytes = kRr * 2u * kFfExp * sizeof(float);             // 128 MiB
+        spec.dx_bytes = kRr * kEmbd * sizeof(float);                   // 256 MiB
+
+        const PromptBufferLayout full = compute_prompt_buffer_layout(spec, /*trim_ada=*/false, /*scatter_on=*/true);
+        const PromptBufferLayout trim_sc = compute_prompt_buffer_layout(spec, /*trim_ada=*/true, /*scatter_on=*/true);
+        const PromptBufferLayout trim_nosc = compute_prompt_buffer_layout(spec, /*trim_ada=*/true, /*scatter_on=*/false);
+
+        CHECK(full.at[0] == 0u && trim_sc.at[0] == 0u && trim_nosc.at[0] == 0u);
+        for (int i = 0; i <= 6; ++i) {
+            CHECK(trim_sc.at[i] == full.at[i]);
+            CHECK(trim_sc.sizes[i] == full.sizes[i]);
+            CHECK(trim_nosc.at[i] == full.at[i]);
+            CHECK(trim_nosc.sizes[i] == full.sizes[i]);
+        }
+        // mq_ start offset [7] is also invariant; only its tail grows in place, followed by gu_ [8] and dx_ [9].
+        CHECK(trim_sc.at[7] == full.at[7]);
+        CHECK(trim_nosc.at[7] == full.at[7]);
+        CHECK(trim_sc.sizes[8] == 0u && trim_sc.sizes[9] == 0u);
+        CHECK(trim_nosc.sizes[8] == 0u && trim_nosc.sizes[9] == spec.dx_bytes);
+
+        const size_t saved_sc =
+            align256(spec.gu_bytes) + align256(spec.dx_bytes) +
+            (align256(spec.mq_full_bytes) - align256(spec.mq_trim_bytes));
+        const size_t saved_nosc =
+            align256(spec.gu_bytes) + (align256(spec.mq_full_bytes) - align256(spec.mq_trim_bytes));
+        CHECK(trim_sc.total + saved_sc == full.total);
+        CHECK(trim_nosc.total + saved_nosc == full.total);
+        CHECK(saved_sc >= 440u * kMiB);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6897,6 +7103,7 @@ int main() {
     test_resolve_cuda_default_dcut_min_slope();
     test_sm120_solo_decode_policy();
     test_sm89_partial_reserve_and_batch_gdn_ro();
+    test_sm89_nvfp4_solo_pb_ladder_and_draft_tolerance();
     test_wide_mmvq_type_supported();
     test_cuda_uma_effective_free_bytes();
     test_overrides_and_probe_safety();

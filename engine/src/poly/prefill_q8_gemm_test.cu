@@ -2571,6 +2571,175 @@ void run_microbench(std::mt19937& rng, cudaStream_t st) {
     cudaEventDestroy(e1);
 }
 
+// Test (h): Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 repack + DenseTc dispatch + rollback.
+void test_sm89_onthefly_g256(std::mt19937& rng, cudaStream_t st) {
+    // 1) Pure eligibility policy checks (all platforms / SM80+): strictly opt-in via GRP=256 (default unset -1 OFF).
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, -1, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted unset GRP=-1 (must default OFF)");
+    if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy rejected opt-in GRP=256 n=2048");
+    if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 4096, 2048, 1024, false))
+        fail("sm89 on-the-fly G256 policy rejected opt-in GRP=256 n=4096");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(false, true, 256, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted non-sm89");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, false, 256, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted autotune=0");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 32, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted explicit GRP=32");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 128, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted explicit GRP=128");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 1, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted explicit GRP=1");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 1024, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted n=1024 < 2048");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 128, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted n_in % 256 != 0");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 512, false))
+        fail("sm89 on-the-fly G256 policy accepted sum_n_out < 1024");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 2048, true))
+        fail("sm89 on-the-fly G256 policy accepted recording=true");
+
+    if (!q8::gemm_grp_supported(256)) {
+        std::printf("[SKIP] (h) sm89 on-the-fly G256 GPU parity (gemm_grp_supported(256) == false)\n");
+        return;
+    }
+
+    constexpr int kCols = 2048;
+    constexpr int kOut0 = 1024;
+    constexpr int kOut1 = 1024;
+    const auto h_w0_f = make_randn(static_cast<size_t>(kOut0) * kCols, rng, 0.05f);
+    const auto h_w1_f = make_randn(static_cast<size_t>(kOut1) * kCols, rng, 0.05f);
+    std::vector<BlockQ8_0> wb0, wb1;
+    make_q8_0(h_w0_f, kOut0, kCols, wb0);
+    make_q8_0(h_w1_f, kOut1, kCols, wb1);
+
+    BlockQ8_0* d_w0_raw = d_upload(wb0);
+    BlockQ8_0* d_w1_raw = d_upload(wb1);
+    uint8_t* d_w0_planes = d_alloc<uint8_t>(q8::q8_planes_bytes(kOut0, kCols));
+    uint8_t* d_w1_planes = d_alloc<uint8_t>(q8::q8_planes_bytes(kOut1, kCols));
+    q8::repack_q8_0_to_planes(d_w0_raw, kOut0, kCols, d_w0_planes, st);
+    q8::repack_q8_0_to_planes(d_w1_raw, kOut1, kCols, d_w1_planes, st);
+    ck(cudaStreamSynchronize(st), "repack planes");
+
+    strata::poly::DenseTc tc(/*keep_scratch=*/false);
+    q8::q8_tc_override(1);
+
+    for (const int n : {2048, 4096}) {
+        const auto h_x = make_randn(static_cast<size_t>(n) * kCols, rng, 0.5f);
+        const auto h_rg = make_randn(static_cast<size_t>(n), rng, 1.0f);
+        float* d_x = d_upload(h_x);
+        float* d_rg = d_upload(h_rg);
+        float* d_y0_g32 = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_g32 = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        float* d_y0_g256 = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_g256 = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        uint16_t* d_y0_bf16_g32 = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut0);
+        uint16_t* d_y0_bf16_g256 = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut0);
+
+        // A) Direct repack_q8_planes_to_grp_sm80 + repack_act_b32_to_grp_sm80 + gemm_grp_segmented (runs on all SM80+).
+        uint8_t* d_act32 = d_alloc<uint8_t>(q8::act_bytes(n, kCols));
+        uint8_t* d_act256 = d_alloc<uint8_t>(q8::act_bytes_grp(n, kCols, 256));
+        int8_t* d_wc0 = d_alloc<int8_t>(static_cast<size_t>(kOut0) * kCols);
+        uint16_t* d_ws0 = d_alloc<uint16_t>(q8::scale_plane_bytes_grp(kOut0, kCols, 256) / sizeof(uint16_t));
+        uint16_t* d_ws0_32 = d_alloc<uint16_t>(q8::scale_plane_bytes(kOut0, kCols) / sizeof(uint16_t));
+        q8::quantize_f32(d_x, n, kCols, kCols, d_act32, st);
+        q8::transpose_scales(q8::q8_planes_scales(d_w0_planes, kOut0, kCols), kOut0, kCols, d_ws0_32, st);
+        if (!q8::repack_act_b32_to_grp_sm80(d_act32, n, kCols, 256, d_act256, st))
+            fail("repack_act_b32_to_grp_sm80 failed");
+        if (!q8::repack_q8_planes_to_grp_sm80(d_w0_planes, kOut0, kCols, 256, d_wc0, d_ws0, st))
+            fail("repack_q8_planes_to_grp_sm80 failed");
+        const q8::Segment s32{reinterpret_cast<const int8_t*>(d_w0_planes), kOut0, d_ws0_32, d_y0_g32, kOut0, 1.0f, d_rg};
+        const q8::Segment s256{d_wc0, kOut0, d_ws0, d_y0_g256, kOut0, 1.0f, d_rg};
+        if (!q8::gemm_segmented(&s32, 1, kCols, d_act32, n, q8::Epilogue::Store, st))
+            fail("g32 ref gemm_segmented failed");
+        if (!q8::gemm_grp_segmented(&s256, 1, kCols, d_act256, n, 256, q8::Epilogue::Store, st))
+            fail("g256 gemm_grp_segmented failed");
+        // StoreBF16 parity
+        const q8::Segment s32_b{reinterpret_cast<const int8_t*>(d_w0_planes), kOut0, d_ws0_32,
+                                reinterpret_cast<float*>(d_y0_bf16_g32), kOut0, 1.0f, nullptr};
+        const q8::Segment s256_b{d_wc0, kOut0, d_ws0, reinterpret_cast<float*>(d_y0_bf16_g256), kOut0, 1.0f, nullptr};
+        if (!q8::gemm_segmented(&s32_b, 1, kCols, d_act32, n, q8::Epilogue::StoreBF16, st))
+            fail("g32 ref StoreBF16 failed");
+        if (!q8::gemm_grp_segmented(&s256_b, 1, kCols, d_act256, n, 256, q8::Epilogue::StoreBF16, st))
+            fail("g256 StoreBF16 failed");
+        ck(cudaStreamSynchronize(st), "sync direct g256");
+
+        auto check_rel_l2 = [&](const std::vector<float>& got, const std::vector<float>& ref, const char* tag) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) {
+                    std::fprintf(stderr, "FAIL %s n=%d: non-finite output\n", tag, n);
+                    std::exit(1);
+                }
+                const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                num += d * d;
+                den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-12));
+            if (rel >= 1e-2) {
+                std::fprintf(stderr, "FAIL %s n=%d: rel_l2=%.4e >= 1e-2\n", tag, n, rel);
+                std::exit(1);
+            }
+        };
+        check_rel_l2(d_download(d_y0_g256, static_cast<size_t>(n) * kOut0),
+                     d_download(d_y0_g32, static_cast<size_t>(n) * kOut0), "direct_g256_store_rowgate");
+        {
+            const auto b32 = d_download(d_y0_bf16_g32, static_cast<size_t>(n) * kOut0);
+            const auto b256 = d_download(d_y0_bf16_g256, static_cast<size_t>(n) * kOut0);
+            std::vector<float> f32(b32.size()), f256(b256.size());
+            for (size_t i = 0; i < b32.size(); ++i) {
+                uint32_t u0 = static_cast<uint32_t>(b32[i]) << 16;
+                uint32_t u1 = static_cast<uint32_t>(b256[i]) << 16;
+                std::memcpy(&f32[i], &u0, 4);
+                std::memcpy(&f256[i], &u1, 4);
+            }
+            check_rel_l2(f256, f32, "direct_g256_store_bf16");
+        }
+
+        // B) DenseTc::mul_q8_planes_multi_prepared: default unset (-1) runs G32, explicit GRP=256 opts into
+        //    on-the-fly G256 (2 segments + epoch reuse + StoreBF16) + release() 0 B Decode VRAM.
+        const void* ws[2] = {d_w0_planes, d_w1_planes};
+        const float scs[2] = {1.0f, 1.0f};
+        const int outs[2] = {kOut0, kOut1};
+        float* ys32[2] = {d_y0_g32, d_y1_g32};
+        float* ys256[2] = {d_y0_g256, d_y1_g256};
+
+        q8::q8_prefill_grp_override(-1);  // default unset stays G32
+        void* act_p = tc.prepare_q8_act(n, kCols, kOut0, st);
+        if (!act_p) fail("tc.prepare_q8_act failed");
+        q8::quantize_f32(d_x, n, kCols, kCols, act_p, st);
+        if (!tc.mul_q8_planes_multi_prepared(ws, scs, outs, ys32, 2, kCols, n, st))
+            fail("DenseTc mul_q8_planes_multi_prepared default G32 failed");
+        ck(cudaStreamSynchronize(st), "sync tc g32");
+
+        q8::q8_prefill_grp_override(256);  // explicit opt-in on-the-fly G256 on sm_89
+        if (!tc.mul_q8_planes_multi_prepared(ws, scs, outs, ys256, 2, kCols, n, st))
+            fail("DenseTc mul_q8_planes_multi_prepared opt-in GRP=256 failed");
+        // Second call sharing same q8_act_epoch_ exercises epoch-cached q8_act_grp_ reuse.
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 1.0f, kCols, kOut0,
+                                reinterpret_cast<float*>(d_y0_bf16_g256), n, st, nullptr, true))
+            fail("DenseTc mul_q8_prepared StoreBF16 failed");
+        ck(cudaStreamSynchronize(st), "sync tc opt-in g256");
+
+        check_rel_l2(d_download(d_y0_g256, static_cast<size_t>(n) * kOut0),
+                     d_download(d_y0_g32, static_cast<size_t>(n) * kOut0), "dense_tc_prepared_seg0");
+        check_rel_l2(d_download(d_y1_g256, static_cast<size_t>(n) * kOut1),
+                     d_download(d_y1_g32, static_cast<size_t>(n) * kOut1), "dense_tc_prepared_seg1");
+
+        tc.release();
+        if (tc.has_scratch()) fail("DenseTc::release() left transient scratch allocated (must be 0 B Decode VRAM)");
+
+        cudaFree(d_act32); cudaFree(d_act256); cudaFree(d_wc0); cudaFree(d_ws0); cudaFree(d_ws0_32);
+        cudaFree(d_x); cudaFree(d_rg); cudaFree(d_y0_g32); cudaFree(d_y1_g32);
+        cudaFree(d_y0_g256); cudaFree(d_y1_g256); cudaFree(d_y0_bf16_g32); cudaFree(d_y0_bf16_g256);
+    }
+
+    q8::q8_prefill_grp_override(-1);
+    q8::q8_tc_override(-1);
+    cudaFree(d_w0_raw); cudaFree(d_w1_raw); cudaFree(d_w0_planes); cudaFree(d_w1_planes);
+    std::printf("[PASS] (h) sm89 on-the-fly q8_planes -> G256 (n=2048/4096, Store+StoreBF16+row_gate, GRP=32 rollback, 0 B release)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2600,6 +2769,7 @@ int main(int argc, char** argv) {
     test_kv_q8_finite_scale_guard(rng, st);
     test_gr_norm_rs_q8_planes_and_prepared(rng, st);
     test_grp_gemm_g128_g256(rng, st);
+    test_sm89_onthefly_g256(rng, st);
     if (do_bench) run_microbench(rng, st);
 
     ck(cudaStreamDestroy(st), "destroy stream");

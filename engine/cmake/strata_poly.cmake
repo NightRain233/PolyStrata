@@ -679,7 +679,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
         target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_MOE_NVFP4_SM120=1)
       endif()
 
-      add_library(strata_poly_nvfp4_ada OBJECT src/poly/mmq_nvfp4_ada.cu)
+      add_library(strata_poly_nvfp4_ada OBJECT src/poly/mmq_nvfp4_ada.cu src/poly/mmq_nvfp4_ada_v2.cu)
       target_include_directories(strata_poly_nvfp4_ada PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
       target_compile_definitions(strata_poly_nvfp4_ada PRIVATE STRATA_POLY_NVFP4_ADA=1)
       if(TARGET strata_poly_nvfp4_x2)

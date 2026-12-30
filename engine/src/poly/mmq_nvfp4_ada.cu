@@ -1,6 +1,7 @@
 // src/poly/mmq_nvfp4_ada.cu - Native Ada Lovelace (sm_89) open-source block_nvfp4 (type 40)
 // W4A16 Tensor Core GEMM & GPU-grouped MoE prefill operators.
 #include "mmq_nvfp4_ada.hpp"
+#include "mmq_nvfp4_ada_v2.hpp"
 
 #include "cuda_hw_topo.hpp"
 #include "nvfp4_ada_dev.cuh"
@@ -973,7 +974,7 @@ bool device_supported(int device) noexcept {
     return ok;
 }
 
-bool active() noexcept {
+bool active_for_defaults(const cuda_detail::CudaTierDefaults& d) noexcept {
     const int ov = g_override.load(std::memory_order_acquire);
     const bool dev_ok = device_supported();
 #if defined(STRATA_POLY_X2)
@@ -983,8 +984,10 @@ bool active() noexcept {
 #endif
     return resolve_active(ov, env::env_nonempty_str("STRATA_PREFILL_NVFP4"),
                           env::env_nonempty_str("STRATA_POLY_NVFP4_FAST"), cuda_detail::cuda_autotune_enabled(),
-                          dev_ok, x2_ok, cuda_detail::active_cuda_tier_defaults());
+                          dev_ok, x2_ok, d);
 }
+
+bool active() noexcept { return active_for_defaults(cuda_detail::active_cuda_tier_defaults()); }
 
 void set_override(int mode) noexcept { g_override.store(mode, std::memory_order_release); }
 
@@ -1233,7 +1236,11 @@ bool mul_at_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_
 bool mul_at_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
                  const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                  const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
-                 const int32_t* from) {
+                 const int32_t* from, bool at_aligned16) {
+    if (nvfp4_ada_v2_eligible(w_cols, reinterpret_cast<uintptr_t>(w), reinterpret_cast<uintptr_t>(xq), at_aligned16)) {
+        return nvfp4_ada_v2::mul_at_flat_v2(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, ids,
+                                            total_rows, dst, ld_dst, stream, from);
+    }
     return launch_moe_tc<true, false>(w, at, w_rows, w_cols, 0, 0, xq, bounds, tiles, num_tiles, max_tiles, ids,
                                       nullptr, total_rows, 0, dst, ld_dst, stream, from);
 }
@@ -1241,7 +1248,13 @@ bool mul_at_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_col
 bool mul_at_flat_swiglu(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols, const void* xq,
                         const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                         int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale, float u_scale,
-                        const float* g_scales, const float* u_scales, void* stream, const int32_t* from) {
+                        const float* g_scales, const float* u_scales, void* stream, const int32_t* from,
+                        bool at_aligned16) {
+    if (nvfp4_ada_v2_eligible(w_cols, reinterpret_cast<uintptr_t>(w), reinterpret_cast<uintptr_t>(xq), at_aligned16)) {
+        return nvfp4_ada_v2::mul_at_flat_swiglu_v2(w, at, n_ff, w_cols, xq, bounds, tiles, num_tiles, max_tiles,
+                                                   total_rows, dst, ld_dst, limit, g_scale, u_scale, g_scales, u_scales,
+                                                   stream, from);
+    }
     if (!w || !at || !xq || !bounds || !tiles || !num_tiles || !dst || n_ff <= 0 || (n_ff % 64) != 0 ||
         w_cols < kBlock || (w_cols % kBlock) != 0 || w_cols > INT_MAX || n_ff > INT_MAX / 2 || ld_dst < n_ff ||
         max_tiles < 0 || max_tiles > 65535 || ((reinterpret_cast<uintptr_t>(w) & 3u) != 0u) ||
@@ -1276,7 +1289,11 @@ bool mul_at_flat_swiglu(const void* w, const int64_t* at, int64_t n_ff, int64_t 
 bool mul_at_scatter_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
                          const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                          const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst, int64_t ld_dst,
-                         void* stream, const int32_t* from) {
+                         void* stream, const int32_t* from, bool at_aligned16) {
+    if (nvfp4_ada_v2_eligible(w_cols, reinterpret_cast<uintptr_t>(w), reinterpret_cast<uintptr_t>(xq), at_aligned16)) {
+        return nvfp4_ada_v2::mul_at_scatter_flat_v2(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles,
+                                                    row_tok, row_w, total_rows, dst, ld_dst, stream, from);
+    }
     return launch_moe_tc<true, true>(w, at, w_rows, w_cols, 0, 0, xq, bounds, tiles, num_tiles, max_tiles, row_tok,
                                      row_w, total_rows, 0, dst, ld_dst, stream, from);
 }

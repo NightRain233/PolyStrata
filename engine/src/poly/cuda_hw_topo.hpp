@@ -948,6 +948,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.nvfp4_swiglu_fuse = true;
             d.cuda_window_full_graph = true;
             d.cuda_shexp_side_overlap = true;
+            d.shared_hn_scratch = true;
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -1218,6 +1219,9 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         if (!partial_cache_expected) {
             d.dense_tc_skip_output_note = true;
             d.cuda_kv_cow = true;
+            if (!is_muse_glimmer && !dump) {
+                d.shared_hn_scratch = true;
+            }
             if (is_muse_glimmer && !dump) {
                 d.muse_nvfp4_d128 = true;
                 const bool nv4_eff = !kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(

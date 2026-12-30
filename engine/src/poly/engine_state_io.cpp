@@ -5,7 +5,12 @@
 #include "cuda_hw_topo.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "host_ram_reclaim_policy.hpp"
+#include "mmq.hpp"
+#include "mmq_nvfp4_ada.hpp"
+#include "nvfp4_down_scatter_policy.hpp"
+#include "nvfp4_swiglu_fuse_policy.hpp"
 #include "phase_prof.hpp"
+#include "vram_physical.hpp"
 #include "poly_env.hpp"
 #include "runtime.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -2447,6 +2452,462 @@ void Engine::check_snap_overflow_and_fallback() {
 #else
     ++rec_call_;   // also drop graphs captured during the triggering step()/window()
     drop_recordings();
+#endif
+}
+
+bool Engine::nvfp4_ada_moe_layers_ok() const noexcept {
+    if (layers_.empty() || n_expert_ <= 0 || n_expert_ > 512) return false;
+    const int lo = std::max(0, lo_);
+    const int hi = std::min(hi_, (int) layers_.size());
+    bool any_moe = false;
+    for (int il = lo; il < hi; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.moe) continue;
+        any_moe = true;
+        if (L.gu_type != 40u || L.u_type != 40u || L.d_type != 40u || L.mixed() || L.ungated || L.sqrelu ||
+            L.mxfp8_slots) {
+            return false;
+        }
+    }
+    return any_moe;
+}
+
+bool Engine::nvfp4_ada_prompt_trim_eligible() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    nvfp4_ada::Nvfp4AdaPromptTrimInputs in{};
+    in.custom_moe = custom_moe_in_head();
+    in.all_cached = all_cached();
+    in.dump = opt_.dump;
+    in.ada_active = nvfp4_ada::active() && Mmq::nvfp4_fast();
+    in.gpu_group_enabled = nvfp4_gpu_group_enabled();
+    in.down_scatter_enabled = nvfp4_down_scatter_enabled();
+    in.swiglu_fuse_enabled = nvfp4_swiglu_fuse_enabled();
+    in.card_route_ok = card_route_supported();
+    in.has_pool = (pool_ != nullptr);
+    in.gpu_pruned = (opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f);
+    in.trim_disabled = prompt_trim_disabled_;
+    in.n_ff_exp = n_ff_exp_;
+    in.n_embd = n_embd_;
+    in.n_expert = n_expert_;
+    in.gelu = gelu_;
+    in.situ_beta = situ_beta_;
+    in.all_moe_layers_nvfp4_ok = nvfp4_ada_moe_layers_ok();
+    return nvfp4_ada::nvfp4_ada_prompt_trim_eligible(in);
+#else
+    return false;
+#endif
+}
+
+size_t Engine::layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed) {
+    cap_rows = std::clamp(cap_rows, std::min(rows_, kStageRows), std::max(rows_, 1));
+    size_t cap_batch_floats = 0;
+    bool scratch_clobbered = false;
+    if (two_scratch_) {
+        if (prompt_scratch_ && buf_rows_ == cap_rows && scratch_ != nullptr && scratch_ == scratch_batch_ &&
+            scratch_at_ > 0) {
+            // Live mid-layer fast path: reuse scratch_at_ without calling shared_scratch()/assign_scratch(),
+            // preserving any live mid-layer shifted pointers (e.g. double-buffered r_ / fo_).
+            cap_batch_floats = scratch_at_;
+        } else {
+            float* const prev_scratch = scratch_;
+            const int prev_buf_rows = buf_rows_;
+            const size_t prev_at = scratch_at_;
+            const bool was_batch = prompt_scratch_;
+            scratch_ = nullptr;
+            buf_rows_ = cap_rows;
+            scratch_at_ = 0;
+            shared_scratch();
+            assign_scratch();
+            cap_batch_floats = scratch_at_;
+            scratch_ = prev_scratch;
+            buf_rows_ = prev_buf_rows;
+            scratch_at_ = prev_at;
+            scratch_clobbered = true;
+            if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
+        }
+    }
+    const size_t rr = (size_t) cap_rows * (size_t) n_used_;
+    const bool custom_moe = custom_moe_in_head();
+    const bool trim_ada = !force_untrimmed && !custom_moe && nvfp4_ada_prompt_trim_eligible();
+    const bool scatter_on = nvfp4_down_scatter_enabled();
+    const size_t rr_buf = custom_moe ? 0 : rr;
+    const size_t extra_b = prompt_extra_bytes(true);
+    nvfp4_ada::PromptBufferLayoutSpec spec{};
+    spec.scratch_batch_bytes = two_scratch_ ? cap_batch_floats * sizeof(float) : 0;
+    spec.extra_bytes = extra_b;
+    spec.hx_bytes = rr_buf * (size_t) n_ff_exp_ * sizeof(float);
+    spec.hf_bytes = rr * sizeof(float);
+    spec.mq2_bytes = custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_ff_exp_);
+    spec.mqu_bytes = prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0;
+    spec.mqx_bytes = Mmq::q8_bytes(cap_rows, prompt_q_max_);
+    spec.mq_full_bytes = custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_embd_);
+    spec.mq_trim_bytes = custom_moe ? 0 : Mmq::q8_bytes((int64_t) cap_rows, n_embd_);
+    spec.gu_bytes = rr_buf * 2 * (size_t) n_ff_exp_ * sizeof(float);
+    spec.dx_bytes = rr_buf * (size_t) n_embd_ * sizeof(float);
+    const nvfp4_ada::PromptBufferLayout lay =
+        nvfp4_ada::compute_prompt_buffer_layout(spec, trim_ada, scatter_on);
+    if (assign && prompt_map_.base) {
+        if (!prompt_lent_ && prompt_map_.mapped < lay.total) {
+            throw std::logic_error("layout_prompt_buffers: mapped prompt_map_ smaller than assigned layout");
+        }
+        const bool first_trim = trim_ada && !prompt_layout_trimmed_;
+        const bool same_head = (prompt_cap_rows_ == cap_rows && scratch_batch_ == (float*) (prompt_map_.base));
+        uint8_t* const base = (uint8_t*) prompt_map_.base;
+        hx_ = (float*) (base + lay.at[2]);
+        hf_ = (float*) (base + lay.at[3]);
+        mq2_ = lay.sizes[4] ? (base + lay.at[4]) : nullptr;
+        mqu_ = prompt_mixed_tiles_ ? base + lay.at[5] : nullptr;
+        mqx_ = base + lay.at[6];
+        mqx_bytes_ = lay.sizes[6];
+        mq_ = lay.sizes[7] ? (base + lay.at[7]) : nullptr;
+        gu_ = lay.sizes[8] ? (float*) (base + lay.at[8]) : nullptr;
+        dx_ = lay.sizes[9] ? (float*) (base + lay.at[9]) : nullptr;
+        prompt_cap_rows_ = cap_rows;
+        prompt_layout_trimmed_ = trim_ada;
+        if (two_scratch_) {
+            float* const new_sb = (float*) (base + lay.at[0]);
+            const bool moved = (new_sb != scratch_batch_);
+            scratch_batch_ = new_sb;
+            if (moved || scratch_clobbered) use_scratch(prompt_scratch_);
+        }
+        if (extra_b > 0 && (!force_untrimmed || !same_head)) set_prompt_extra(base + lay.at[1], extra_b);
+        if (first_trim) {
+            const nvfp4_ada::PromptBufferLayout full_lay =
+                nvfp4_ada::compute_prompt_buffer_layout(spec, /*trim_ada=*/false, scatter_on);
+            std::fprintf(stderr,
+                         "strata-poly: sm89 NVFP4 prompt trim: mapped %.1f MiB (saved %.1f MiB dead gu/dx/mq VRAM)\n",
+                         (double) prompt_map_.mapped / 1048576.0,
+                         (double) (full_lay.total > lay.total ? full_lay.total - lay.total : 0u) / 1048576.0);
+        }
+    }
+    return lay.total;
+}
+
+void Engine::ensure_untrimmed_prompt_buffers() {
+    if (!prompt_layout_trimmed_ || !prompt_lends_ || !prompt_map_.base) return;
+    // Sticky disable: once any fallback triggers untrimmed expansion, never re-trim on later chunks
+    // (eliminates per-chunk VMM unmap/remap thrash).
+    prompt_trim_disabled_ = true;
+    const int cap = prompt_cap_rows_ > 0 ? prompt_cap_rows_ : rows_;
+    const size_t full_bytes = layout_prompt_buffers(cap, false, /*force_untrimmed=*/true);
+    if (prompt_map_.mapped < full_bytes) {
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "a prompt's buffers");
+        sync_st("a prompt's buffers");
+        const size_t grain = pool_on_ ? pg_ : grain_;
+        const size_t target_prompt = up_to(full_bytes, grain);
+        const size_t cur_prompt = prompt_lent_ ? 0 : prompt_map_.mapped;
+        const size_t want = target_prompt > cur_prompt ? target_prompt - cur_prompt : 0;
+        if (want > 0) {
+            size_t free_b = 0, total_b = 0;
+            ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+            free_b = wddm_clamp_free_bytes(free_b);
+            if (vram_physical_) free_b = sizing_free_bytes(free_b);
+            free_b = cuda_uma_clamp_free(free_b, total_b);
+            free_b = linux_hip_uma_clamp_free(free_b, false);
+            if (pool_on_) free_b = vpool_bytes();
+            const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+            if (exp_ && free_b < want + quarter) {
+                const size_t need = want + quarter - free_b;
+                const size_t had = expert_cache_bytes();
+                shrink_cache(need);
+                held_is_budget();
+                const size_t now = expert_cache_bytes();
+                prompt_cut_ += had > now ? had - now : 0;
+            }
+            if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
+                size_t claimed = 0;
+                const VramBudgetConfig cfg = vram_budget_config();
+                const VramBudgetSnapshot snap = query_vram_snapshot(want - vpool_bytes(), /*force=*/true);
+                const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+                size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
+                if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
+                vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
+                dxgi_reclaim_.note_alloc(claimed);
+            }
+        }
+        const size_t prev_prompt = prompt_map_.mapped;
+        vmm_map(prompt_map_, full_bytes, SIZE_MAX, "a prompt's buffers");
+        prompt_lent_ = false;
+        on_prompt_mapped();
+        if (!pool_on_ || !pool_claimed_) {
+            const size_t added = prompt_map_.mapped > prev_prompt ? prompt_map_.mapped - prev_prompt : 0;
+            dxgi_reclaim_.note_alloc(added);
+        }
+    }
+    float* const prev_sb = scratch_batch_;
+    layout_prompt_buffers(cap, true, /*force_untrimmed=*/true);
+    if (two_scratch_ && prev_sb != nullptr && scratch_batch_ != prev_sb) {
+        throw std::logic_error("ensure_untrimmed_prompt_buffers: scratch_batch_ shifted mid-layer");
+    }
+}
+
+void Engine::reclaim_nvfp4_ada_trimmed_prompt_vram(int cap_rows) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (!prompt_lends_ || prompt_lent_ || !prompt_map_.base || !nvfp4_ada_prompt_trim_eligible()) return;
+    const int cap = cap_rows > 0 ? cap_rows : (prompt_cap_rows_ > 0 ? prompt_cap_rows_ : rows_);
+    const size_t want_bytes = layout_prompt_buffers(cap, false);
+    const size_t unit = pool_on_ ? pg_ : grain_;
+    const size_t want_mapped = up_to(want_bytes, unit);
+    if (prompt_layout_trimmed_ && prompt_cap_rows_ == cap && prompt_map_.mapped <= want_mapped) return;
+    const size_t prev_mapped = prompt_map_.mapped;
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "trim prompt");
+    sync_st("trim prompt");
+    vmm_unmap(prompt_map_, 0);
+    prompt_lent_ = true;  // exception-safe: if vmm_map() throws below, take_prompt() will remap cleanly
+    vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
+    prompt_lent_ = false;
+    on_prompt_mapped();
+    prompt_layout_trimmed_ = true;  // silence duplicate first-trim log; reclaim log below reports exact delta
+    layout_prompt_buffers(cap, true);
+    if (two_scratch_) use_scratch(false);
+    prompt_cut_ = prompt_map_.mapped + (work_map_.base && !work_lent_ ? work_map_.mapped : 0);
+    if (prev_mapped > prompt_map_.mapped) {
+        std::fprintf(stderr,
+                     "strata-poly: sm89 NVFP4 prompt trim: reclaimed %.1f MiB dead VRAM "
+                     "(gu/dx/mq; mapped %.1f -> %.1f MiB)\n",
+                     (double) (prev_mapped - prompt_map_.mapped) / 1048576.0,
+                     (double) prev_mapped / 1048576.0, (double) prompt_map_.mapped / 1048576.0);
+    }
+#else
+    (void) cap_rows;
+#endif
+}
+
+uint64_t Engine::estimate_solo_kv_vram_bytes(int max_ctx) const {
+    if (max_ctx <= 0 || !gg_ || n_layer_ <= 0) return 0;
+    const MetaValue* kv_mv = meta_in(*gg_, "attention.head_count_kv");
+    if (!kv_mv) return 0;
+    const int lo = std::max(0, lo_);
+    const int hi = std::min(hi_ > lo ? hi_ : n_layer_, n_layer_);
+    uint64_t total_kv_heads = 0;
+    if (kv_mv->is_num()) {
+        const double v = kv_mv->num();
+        if (v > 0.0) total_kv_heads = static_cast<uint64_t>(v) * static_cast<uint64_t>(hi - lo);
+    } else if (kv_mv->type == MetaType::ARRAY) {
+        for (int il = lo; il < hi && (size_t) il < kv_mv->items.size(); ++il) {
+            if (kv_mv->items[(size_t) il].is_num() && kv_mv->items[(size_t) il].num() > 0.0) {
+                total_kv_heads += static_cast<uint64_t>(kv_mv->items[(size_t) il].num());
+            }
+        }
+    }
+    if (total_kv_heads == 0) return 0;
+    uint64_t key_dim = 0, val_dim = 0;
+    if (const MetaValue* kl = meta_in(*gg_, "attention.key_length"); kl && kl->is_num() && kl->num() > 0.0) {
+        key_dim = static_cast<uint64_t>(kl->num());
+    } else if (const MetaValue* hc = meta_in(*gg_, "attention.head_count");
+               hc && hc->is_num() && hc->num() > 0.0 && n_embd_ > 0) {
+        key_dim = static_cast<uint64_t>(n_embd_) / static_cast<uint64_t>(hc->num());
+    }
+    if (key_dim == 0) return 0;
+    if (const MetaValue* vl = meta_in(*gg_, "attention.value_length"); vl && vl->is_num() && vl->num() > 0.0) {
+        val_dim = static_cast<uint64_t>(vl->num());
+    } else {
+        val_dim = key_dim;
+    }
+    const uint64_t kv_rows =
+        (opt_.kv_resident > 0 && opt_.kv_resident < max_ctx) ? (uint64_t) opt_.kv_resident : (uint64_t) max_ctx;
+    const uint64_t dim_sum = key_dim + val_dim;
+    uint64_t per_head_pair = dim_sum * 2u;  // conservative FP16 default
+    if (opt_.kv_format == KvFmt::kNvfp4) {
+        per_head_pair = ((dim_sum + 63u) / 64u) * 36u;
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
+        per_head_pair = dim_sum + ((dim_sum + 31u) / 32u) * (2u + 18u);  // Q8 shadow + Q4_0
+    } else if (opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kK8V4 ||
+               opt_.kv_format == KvFmt::kInt8 || opt_.kv_format == KvFmt::kInt8K) {
+        per_head_pair = dim_sum + ((dim_sum + 31u) / 32u) * 2u;
+    }
+    return kv_rows * total_kv_heads * per_head_pair;
+}
+
+void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (opt_.dump || opt_.prompt_batch_explicit || opt_.prompt_batch >= 4096 || opt_.max_context < 2048 ||
+        opt_.batch != 0 || split_ || custom_moe_in_head() || gelu_ || situ_beta_ > 0.f || prompt_trim_disabled_ ||
+        pool_ != nullptr || !card_route_supported() || opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f ||
+        n_ff_exp_ <= 0 || (n_ff_exp_ % 64) != 0 || n_embd_ <= 0 || (n_embd_ % 64) != 0) {
+        return;
+    }
+    const bool autotune_on = cuda_detail::cuda_autotune_enabled();
+    if (!autotune_on) return;
+    const std::string arch = model_arch();
+    const bool is_muse = (arch == "museglimmer" || arch == "muse-glimmer");
+    if (is_muse) return;
+    const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(device_);
+    cuda_detail::CudaTierContext rctx{};
+    rctx.all_cached = true;
+    rctx.is_muse_glimmer = false;
+    rctx.dump = opt_.dump;
+    rctx.split = split_;
+    rctx.batch = opt_.batch;
+    if (!cuda_detail::is_cuda_sm89_24g_linux_resident_tier(topo, rctx)) return;
+    const cuda_detail::CudaTierDefaults rd = cuda_detail::cuda_tier_defaults(topo, rctx, true);
+    const bool ada_will_be_active = nvfp4_ada::active_for_defaults(rd);
+    const int grp_env = cuda_detail::parse_optional_bool_env("STRATA_POLY_NVFP4_GPU_GROUP");
+    const int scat_env = cuda_detail::parse_optional_bool_env("STRATA_POLY_NVFP4_DOWN_SCATTER");
+    const int fuse_env = cuda_detail::parse_optional_bool_env("STRATA_POLY_NVFP4_SWIGLU_FUSE");
+    const bool grp_on = (grp_env >= 0) ? (grp_env != 0) : rd.nvfp4_gpu_group;
+    const bool scat_on = (scat_env >= 0) ? (scat_env != 0) : rd.nvfp4_down_scatter;
+    const bool fuse_on = (fuse_env >= 0) ? (fuse_env != 0) : rd.nvfp4_swiglu_fuse;
+    const bool trim_ok = grp_on && scat_on && fuse_on && nvfp4_ada_moe_layers_ok();
+    if (!ada_will_be_active || !trim_ok) return;
+
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);
+    uint64_t eff_free = static_cast<uint64_t>(free_b);
+    const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (max_vram_bytes > 0) {
+        const uint64_t used_b = total_b > free_b ? static_cast<uint64_t>(total_b - free_b) : 0u;
+        const uint64_t cap_free = max_vram_bytes > used_b ? (max_vram_bytes - used_b) : 0u;
+        eff_free = std::min(eff_free, cap_free);
+    }
+
+    uint64_t expert_vram = 0;
+    const size_t unit = std::max<size_t>(256u, grain_);
+    const int lo = std::max(0, lo_), hi = std::min(hi_, (int) layers_.size());
+    for (int il = lo; il < hi; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.moe_cache) continue;
+        expert_vram += static_cast<uint64_t>(n_expert_) * static_cast<uint64_t>(up_to(L.gu2() + L.d_bytes + 256u, 256u));
+    }
+    if (draft_ && n_layer_ >= 0 && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe_cache) {
+        const Layer& L = layers_[(size_t) n_layer_];
+        expert_vram += static_cast<uint64_t>(n_expert_) * static_cast<uint64_t>(up_to(L.gu2() + L.d_bytes + 256u, 256u));
+    }
+    expert_vram = up_to(expert_vram, unit);
+
+    // Estimate trimmed prompt_map + work_map + DenseTc + scratch_batch + base_alloc + post-cache LM-head allowance.
+    const bool scatter_on = scat_on;
+    const size_t q_max = (size_t) std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), d_proj_.n_in, 256});
+    const auto est_pb_overhead = [&](size_t kPb) -> uint64_t {
+        const size_t rr = kPb * (size_t) std::max(1, n_used_);
+        const size_t prompt_trimmed =
+            rr * (size_t) n_ff_exp_ * sizeof(float) +                                   // hx_
+            (scatter_on ? 0u : rr * (size_t) n_embd_ * sizeof(float)) +                 // dx_
+            rr * sizeof(float) +                                                        // hf_
+            Mmq::q8_bytes((int64_t) kPb, n_embd_) +                                     // mq_ (trimmed)
+            Mmq::q8_bytes((int64_t) rr, n_ff_exp_) +                                    // mq2_
+            Mmq::q8_bytes((int64_t) kPb, (int64_t) q_max);                              // mqx_
+        const size_t ff_sc = kPb * (size_t) std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
+        const size_t shared_sc =
+            ((size_t) std::max(streams(), draft_ ? 3 : 1) * 2u + 4u) * kPb * (size_t) n_embd_ * sizeof(float) +
+            4u * ff_sc * sizeof(float) +
+            kPb * (size_t) n_expert_ * sizeof(float);
+        // Qwen4::assign_scratch() GR/PLE/GDN/Attn scratch arena averages ~360 KiB/row on Qwen4-35B
+        // (measured prompt_map_ = 1,572 MiB @ 4096, 822 MiB @ 2048 with scatter=1).
+        const size_t scratch_est = std::max(shared_sc, kPb * (size_t(360) << 10));
+        const size_t work_est = kPb * std::max<size_t>(q_max, 8192u) * sizeof(float);   // ~128 MiB @ 4096, ~64 MiB @ 2048
+        const size_t dense_tc_est = kPb * q_max * 2u + (size_t(8) << 20);               // ~56 MiB @ 4096, ~32 MiB @ 2048
+        const size_t base_alloc =
+            (size_t) std::max(opt_.window, 2) * (size_t) n_vocab_ * sizeof(float) +
+            (size_t(100) << 20) + kPb * (size_t(10) << 10);                             // ~142 MiB @ 4096, ~122 MiB @ 2048
+        constexpr size_t kLmHeadAllowance = size_t(278) << 20;                          // post-cache bit-plane LM head
+        return static_cast<uint64_t>(prompt_trimmed + scratch_est + work_est + dense_tc_est + base_alloc +
+                                     kLmHeadAllowance);
+    };
+
+    const uint64_t def_res_mib =
+        ram_tight_ ? std::clamp<uint64_t>(total_b >> 24, 512u, 1024u)
+                   : std::clamp<uint64_t>(total_b >> 25, 256u, 768u);
+    const uint64_t card_res_mib =
+        (opt_.vram_reserve_mib >= 0) ? static_cast<uint64_t>(std::max(opt_.vram_reserve_mib, 256)) : def_res_mib;
+    const uint64_t res_b = (card_res_mib + 80u) << 20;                                  // +80 MiB post-cache graph audit
+
+    nvfp4_ada::Nvfp4AdaSoloPbInputs in{};
+    in.is_sm89_24g_linux_resident_tier = true;
+    in.autotune_on = autotune_on;
+    in.prompt_batch_explicit = opt_.prompt_batch_explicit;
+    in.current_prompt_batch = opt_.prompt_batch;
+    in.max_context = opt_.max_context;
+    in.batch = opt_.batch;
+    in.dump = opt_.dump;
+    in.split = split_;
+    in.is_muse_glimmer = is_muse;
+    in.has_external_drafter =
+        own_blocks() || is_dmtp_active() || !opt_.draft_model.empty() || !opt_.dmtp_dir.empty() ||
+        pre_alloc_dmtp_bytes_ > 0;
+    in.ada_nvfp4_will_be_active = ada_will_be_active;
+    in.all_moe_layers_trim_eligible = trim_ok;
+    in.free_vram_bytes = eff_free;
+    in.reserve_bytes = res_b;
+    in.expert_vram_bytes = expert_vram;
+    in.est_kv_total_bytes = estimate_solo_kv_vram_bytes(opt_.max_context);
+    in.est_pb4096_overhead_bytes = est_pb_overhead(4096u);
+    in.est_pb2048_overhead_bytes = est_pb_overhead(2048u);
+
+    const int next_pb = nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(in);
+    if (next_pb > opt_.prompt_batch) {
+        opt_.prompt_batch = next_pb;
+        opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
+        const uint64_t chosen_oh = (next_pb >= 4096) ? in.est_pb4096_overhead_bytes : in.est_pb2048_overhead_bytes;
+        std::fprintf(stderr,
+                     "strata-poly: sm89-24g-linux-resident native NVFP4: solo auto --prompt-batch %d "
+                     "(free=%.0f MiB, experts=%.0f MiB, kv=%.0f MiB, pb_oh=%.0f MiB, res=%.0f MiB, headroom>=%.0f MiB)\n",
+                     opt_.prompt_batch, (double) in.free_vram_bytes / 1048576.0,
+                     (double) in.expert_vram_bytes / 1048576.0, (double) in.est_kv_total_bytes / 1048576.0,
+                     (double) chosen_oh / 1048576.0, (double) in.reserve_bytes / 1048576.0,
+                     (double) in.min_headroom_bytes / 1048576.0);
+    }
+#endif
+}
+
+float* Engine::acquire_hr_pingpong_slot(int n, void*& out_ev) {
+    const size_t e = (size_t) n_embd_;
+    const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2u;
+    const bool can_pp = (streams() >= 2 && (size_t) n <= half_hr_rows);
+    const int slot = can_pp ? (hr_slot_ & 1) : 0;
+    hr_slot_ = can_pp ? (slot ^ 1) : 0;
+    void*& ev_slot = (slot == 0) ? ev_hr_ : ev_hr_alt_;
+    if (!ev_slot) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "embed");
+        ev_slot = ev;
+    } else {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_slot), "embed");
+    }
+    if (!can_pp && ev_hr_alt_) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
+    out_ev = ev_slot;
+    return h_r_ + (slot ? half_hr_rows * e : 0u);
+}
+
+bool Engine::check_run_cuda_1s_pingpong_embed(const int32_t* tokens, int n) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (pass_ || streams() < 2 || n < kStageRows || n > rows_ || n > buf_rows_ || !cur_ || !h_r_) return false;
+    for (int t = 0; t < n; ++t) {
+        if (image_at(pos_ + t)) return false;
+        if (tokens[t] < 0 || tokens[t] >= n_vocab_)
+            throw std::runtime_error("a token id is outside the vocabulary");
+    }
+    return true;
+#else
+    (void) tokens;
+    (void) n;
+    return false;
+#endif
+}
+
+bool Engine::try_run_cuda_1s_pingpong_embed(const int32_t* tokens, int n) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    void* ev_slot = nullptr;
+    float* const h_slot = acquire_hr_pingpong_slot(n, ev_slot);
+    embed_rows_single(tokens, pos_, n, h_slot);
+    ck(cudaMemcpyAsync(cur_, h_slot, (size_t) n * (size_t) n_embd_ * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+       "embed");
+    ck(cudaEventRecord((cudaEvent_t) ev_slot, cs(st_)), "embed");
+    broadcast_streams_f32(cur_, r_, n, n_embd_, streams(), st_);
+    return true;
+#else
+    (void) tokens;
+    (void) n;
+    return false;
 #endif
 }
 

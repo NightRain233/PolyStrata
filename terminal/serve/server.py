@@ -507,6 +507,11 @@ from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GE
                             tool_choice_of, unmark_think_literals)
 from serve.server_parts.coalesce_auto import (  # noqa: E402
     RESTART_FRESH_COALESCE_INFO_KEYS,
+    coalesce_shared_prefix_mode,
+    coalesce_shared_prefix_tokens_limit,
+    coalesce_should_wait_tokenizing_locked,
+    coalesce_solo_tok_inflight,
+    coalesce_tok_wait_budgets,
     coalesce_wait_ms_effective,
     coalesce_wait_wake_allowed,
     shared_prefix_preindex_allowed,
@@ -5652,12 +5657,15 @@ class StrataEngine:
     _is_muse_glimmer_arch = staticmethod(is_muse_glimmer_arch)
     _muse_glimmer_bco_split_auto = staticmethod(muse_glimmer_bco_split_auto)
 
-    def _coalesce_shared_prefix_enabled(self) -> bool:
-        """STRATA_COALESCE_SHARED_PREFIX toggle (honors explicit env, coalesce_shared_prefix_auto, and Muse BCO split)."""
+    def _coalesce_shared_prefix_mode(self) -> tuple[bool, bool]:
         info = self.info or {}
         if self.batch <= 1 or info.get("co_read") != 1:
-            return False
-        return coalesce_shared_prefix_allowed(self, info, os.environ.get("STRATA_COALESCE_SHARED_PREFIX"))
+            return False, False
+        return coalesce_shared_prefix_mode(self, info, os.environ.get("STRATA_COALESCE_SHARED_PREFIX"))
+
+    def _coalesce_shared_prefix_enabled(self) -> bool:
+        """STRATA_COALESCE_SHARED_PREFIX toggle (honors explicit env, coalesce_shared_prefix_auto, Muse/BCO split)."""
+        return StrataEngine._coalesce_shared_prefix_mode(self)[0]
 
     def _bco_multi_wave_auto_enabled(self) -> bool:
         """True when the engine advertises bco_multi_wave_auto=1 with multi-slot co_read=1."""
@@ -6221,6 +6229,7 @@ class StrataEngine:
         co_tok_lim = self._coalesce_tokens_limit()
         co_wait_ms = self._coalesce_wait_ms()
         co_min_reqs = self._coalesce_min_reqs()
+        has_active_decode = False
         if COALESCE_DECODE_CAP > 0:
             with self.slot_cv:
                 has_active_decode = any(self.slot_busy)
@@ -6229,6 +6238,11 @@ class StrataEngine:
                 if (lead_eff if warm_unread else len(lead_prompt)) >= COALESCE_DECODE_CAP // 2:
                     return 0
         shared_sp = self._coalesce_shared_prefix_enabled()
+        bco_sp_only = shared_sp and StrataEngine._coalesce_shared_prefix_mode(self)[1]
+        shared_tok_lim = coalesce_shared_prefix_tokens_limit(
+            self.info or {}, os.environ.get("STRATA_COALESCE_TOKENS"), co_tok_lim, bco_sp_only,
+            decode_cap=COALESCE_DECODE_CAP, has_active_decode=has_active_decode,
+        )
         solo_wait = self._coalesce_solo_wait_enabled()
         wave_n = StrataEngine._coalesce_wave_size_for(self) if shared_sp else 0
         want_followers = min(co_n - 1, wave_n - 1) if wave_n >= 2 else (co_n - 1)
@@ -6350,17 +6364,12 @@ class StrataEngine:
             )
             tok_until = time.monotonic() + tok_wait_s
             allow_sp_tok = shared_sp or (warm_tok_wait and lead_warm_prefix >= COALESCE_SHARED_PREFIX_MIN_LCP)
-            if solo_wait:
-                non_shared_budget = max(0, co_tok_lim - (lead_eff if warm_unread else len(lead_prompt)))
-            elif warm_tok_wait:
-                non_shared_budget = (
-                    0
-                    if lead_nonshared_radix_branch
-                    else min(max(0, co_tok_lim - lead_eff), self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH)
-                )
-            else:
-                non_shared_budget = None
-            strict_tok_budget = warm_tok_wait and not solo_wait
+            non_shared_budget, strict_tok_budget = coalesce_tok_wait_budgets(
+                solo_wait=solo_wait, warm_tok_wait=warm_tok_wait, bco_sp_only=bco_sp_only,
+                co_tok_lim=co_tok_lim, warm_unread=warm_unread, lead_len=len(lead_prompt),
+                lead_eff=lead_eff, lead_nonshared_radix_branch=lead_nonshared_radix_branch,
+                max_nonshared_radix=self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH,
+            )
             settle_idle_s = float(getattr(self, "COALESCE_WARM_SETTLE_IDLE_S", StrataEngine.COALESCE_WARM_SETTLE_IDLE_S))
             settle_budget_left = float(getattr(self, "COALESCE_WARM_SETTLE_MAX_S", StrataEngine.COALESCE_WARM_SETTLE_MAX_S))
             can_warm_settle = (
@@ -6416,12 +6425,11 @@ class StrataEngine:
                     rem_tok = tok_until - now_t
                     if rem_tok <= 0:
                         break
-                    if self._tokenizing_should_wait_locked(
-                        cancel, lead_prefix_sig,
-                        allow_shared_prefix=allow_sp_tok,
-                        non_shared_budget=non_shared_budget,
-                        strict_budget=strict_tok_budget,
-                        lead_priority=lead_priority,
+                    if coalesce_should_wait_tokenizing_locked(
+                        self, cancel, lead_prefix_sig,
+                        bco_sp_only=bco_sp_only, solo_wait=solo_wait, warm_tok_wait=warm_tok_wait,
+                        allow_shared_prefix=allow_sp_tok, non_shared_budget=non_shared_budget,
+                        strict_budget=strict_tok_budget, lead_priority=lead_priority,
                     ):
                         settle_seen = -1
                         self.slot_cv.wait(timeout=rem_tok)
@@ -6822,7 +6830,7 @@ class StrataEngine:
                     else:
                         eff_lead = max(0, len(lead_prompt) - cand_min_lcp)
                         eff_follower = max(1, len(prompt) - lcp)
-                    if eff_lead + shared_followers_suffix + eff_follower + non_shared_followers > co_tok_lim:
+                    if eff_lead + shared_followers_suffix + eff_follower + non_shared_followers > shared_tok_lim:
                         continue
                 else:
                     if warm_unread:
@@ -7946,38 +7954,19 @@ class StrataEngine:
                         co_tok_lim = self._coalesce_tokens_limit()
                         co_wait_ms = self._coalesce_wait_ms()
                         no_decision_field = getattr(getattr(cancel, "_strata_decision", None), "field", None) is None
-                        shared_sp_on = (not out and not embeddings and slot is None
-                                        and self._co_n() > 1 and self._coalesce_shared_prefix_enabled()
-                                        and no_decision_field)
-                        solo_wait_on = (not out and not embeddings and slot is None
-                                        and self._co_n() > 1 and self._coalesce_solo_wait_enabled()
-                                        and no_decision_field
-                                        and len(prompt) + 32 <= co_tok_lim)
-                        warm_unread_on = (not out and not embeddings and slot is None
-                                          and self._co_n() > 1 and self._coalesce_warm_unread_enabled()
-                                          and no_decision_field)
-                        co_wait_on = shared_sp_on or solo_wait_on
-                        if co_wait_on:
-                            tok_inflight = self._tokenizing_active_locked(lead_priority=my_priority)
-                        elif warm_unread_on:
-                            if self._has_warm_prefix_hint_locked(prompt, cvec=my_cvec):
-                                non_shared_solo_budget = (
-                                    min(co_tok_lim, self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH)
-                                    if len(prompt) <= self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH
-                                    else 0
-                                )
-                                tok_inflight = 1 if self._tokenizing_should_wait_locked(
-                                    cancel,
-                                    getattr(cancel, "_strata_prefix_sig", None),
-                                    allow_shared_prefix=(len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP),
-                                    non_shared_budget=non_shared_solo_budget,
-                                    strict_budget=True,
-                                    lead_priority=my_priority,
-                                ) else 0
-                            else:
-                                tok_inflight = 0
-                        else:
-                            tok_inflight = 0
+                        can_co = not out and not embeddings and slot is None and self._co_n() > 1 and no_decision_field
+                        shared_sp_on = can_co and self._coalesce_shared_prefix_enabled()
+                        bco_sp_only = shared_sp_on and StrataEngine._coalesce_shared_prefix_mode(self)[1]
+                        solo_wait_on = can_co and self._coalesce_solo_wait_enabled() and len(prompt) + 32 <= co_tok_lim
+                        warm_unread_on = can_co and self._coalesce_warm_unread_enabled()
+                        co_wait_on = (shared_sp_on and not bco_sp_only) or solo_wait_on
+                        tok_inflight = coalesce_solo_tok_inflight(
+                            self, cancel, prompt, co_wait_on=co_wait_on, bco_sp_only=bco_sp_only,
+                            warm_unread_on=warm_unread_on, co_tok_lim=co_tok_lim,
+                            min_shared_lcp=COALESCE_SHARED_PREFIX_MIN_LCP,
+                            max_nonshared_radix=self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH,
+                            my_cvec=my_cvec, my_priority=my_priority,
+                        )
                         alone = (not any(self.slot_busy) and self.waiting == 0
                                  and not getattr(self, "wait_lens", ())
                                  and getattr(self, "ctl_waiters", 0) == 0
