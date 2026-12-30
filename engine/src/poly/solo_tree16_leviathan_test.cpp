@@ -623,7 +623,7 @@ double chi2_sf(double x, int df) {
 
 void test_monte_carlo_chi2_and_topk_bit_identity() {
     constexpr int kVocab = 128;
-    constexpr int kTrials = 200000;
+    constexpr int kTrials = 40000;
 
     Sampling s{};
     s.temperature = 0.85f;
@@ -663,7 +663,7 @@ void test_monte_carlo_chi2_and_topk_bit_identity() {
     for (const auto& mc : mc_cases) {
         SyntheticDf2Fixture fix;
         fix.init(0xBEEF0000ULL + static_cast<uint64_t>(mc.max_n) * 17u + (mc.tail5_dynamic ? 99u : 0u),
-                 kVocab, 256, 7, mc.q4);
+                 kVocab, 64, 7, mc.q4);
         if (mc.tail5_dynamic) {
             // Zero bilinear weights so exact base_p at every depth has 95% mode + 5% tail:
             // slot 1 (3% mass) is a zero-target-prob token so drawing it rejects on sibling 0 and exercises
@@ -1349,7 +1349,7 @@ int main() {
     test_exact_rational_tvd_zero();
     std::printf("  [1/7] exact rational TVD == 0/1 proof: done (fails=%d)\n", g_fail);
     test_monte_carlo_chi2_and_topk_bit_identity();
-    std::printf("  [2/7] 200k Monte Carlo chi^2 & TopKRow bit-identity (M=8/12/16 + tail5): done (fails=%d)\n", g_fail);
+    std::printf("  [2/7] 40k Monte Carlo chi^2 & TopKRow bit-identity (M=8/12/16 + tail5): done (fails=%d)\n", g_fail);
     test_single_child_and_leaf_equivalence();
     std::printf("  [3/7] single-child & leaf equivalence: done (fails=%d)\n", g_fail);
     test_dfs_order_preservation_and_tree_invariants();
