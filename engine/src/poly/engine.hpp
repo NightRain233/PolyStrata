@@ -32,6 +32,7 @@
 #include "kv_cold_layout.hpp"
 #include "metal_balanced_budget.hpp"
 #include "mirror_swap_policy.hpp"
+#include "mmq.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "metal_fast_load.hpp"
@@ -2511,6 +2512,13 @@ protected:
     void alloc();
     void ensure_gpu_topk_buffers();
     void ensure_nvfp4_grp_buffers();
+#if !defined(STRATA_GPU_METAL)
+    Mmq::Work compute_mmq_work_need() const;
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    void reconcile_settled_cuda_mmq();
+#endif
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     float* hn_write_tail(int n);
@@ -3294,6 +3302,11 @@ protected:
     /// What take_prompt()'s cut of the expert cache gave up beyond the work memory's share (whole pieces).
     size_t work_over_ = 0;
     bool work_lent_ = false;
+#if !defined(STRATA_GPU_METAL)
+    size_t mmq_work_rr_ = 0;
+    bool mmq_work_wide_steps_ = false;
+    int mmq_work_output_rows_ = 0;
+#endif
     size_t layout_prompt_buffers(int cap_rows, bool assign);
     size_t reclaimable_cache_headroom();
     void take_prompt(int need_rows = 0);

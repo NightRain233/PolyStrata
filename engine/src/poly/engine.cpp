@@ -15531,6 +15531,7 @@ void Engine::load(const Options& o) {
         bell_prearm_ = resolve_bell_prearm_enabled();
         ensure_gpu_topk_buffers();
         ensure_nvfp4_grp_buffers();
+        reconcile_settled_cuda_mmq();
         if (!d_slot_at_ && !h_slot_at_ && n_moe_ > 0 && moe_tiles_ && n_expert_ > 0 &&
             ((moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported()) || (moe_kquant_tc::enabled() && moe_kquant_tc::device_supported()))) {
             const size_t slot_at_n = (size_t) n_expert_;
@@ -17248,35 +17249,19 @@ void Engine::alloc() {
         // Where the prompt's buffers are lent, it has addresses of its own (work_map_), mapped only while a prompt
         // is read (take_prompt()), as those buffers are: the expert cache has it until the first prompt and between
         // prompts.  Elsewhere it is one of those buffers, for good.
+        prompt_q_max_ = q_max;
         Mmq::Work need;
 #if !defined(STRATA_GPU_METAL)
-        const auto take = [&](uint32_t type, int64_t w_rows, int64_t w_cols, int64_t rows, bool by_ids, int64_t ld) {
-            const Mmq::Work w = Mmq::work((int) type, w_rows, w_cols, rows, by_ids, ld);
-            need.floats = std::max(need.floats, w.floats);
-            need.halves = std::max(need.halves, w.halves);
-        };
-        for (const Layer& L : layers_) {
-            if (!L.mmq) continue;
-            if (L.mixed()) {
-                take(L.gu_type, n_ff_exp_, n_embd_, (int64_t) rr, true, 2 * n_ff_exp_);
-                take(L.u_type, n_ff_exp_, n_embd_, (int64_t) rr, true, 2 * n_ff_exp_);
-            } else {
-                take(L.gu_type, 2 * n_ff_exp_, n_embd_, (int64_t) rr, true, 2 * n_ff_exp_);
-            }
-            take(L.d_type, n_embd_, n_ff_exp_, (int64_t) rr, true, n_embd_);
-        }
+        mmq_work_rr_ = rr;
         const int bw_work_rows = bw_cap > 0 ? std::min(rows_, bw_cap) : 0;
         const int max_step_rows = std::max({opt_.window, most_step, bw_work_rows, bdf2_rows, cuda_chain_mtp_rows});
-        const bool wide_steps =
+        mmq_work_wide_steps_ =
             max_step_rows >= kStageRows || (opt_.all_logits && min_logit_rows >= kStageRows);
-        for (const Dev& d : mats_)
-            if (d.n_in <= q_max && (d.p != output_.p || wide_steps)) {
-                const int output_work_rows =
-                    d.p == output_.p && std::max(opt_.window, most_step) < kStageRows
-                        ? std::max({opt_.all_logits ? min_logit_rows : 0, bw_work_rows, bdf2_rows, cuda_chain_mtp_rows})
-                        : rows_;
-                take(d.type, d.n_out, d.n_in, output_work_rows, false, d.n_out);
-            }
+        mmq_work_output_rows_ =
+            std::max(opt_.window, most_step) < kStageRows
+                ? std::max({opt_.all_logits ? min_logit_rows : 0, bw_work_rows, bdf2_rows, cuda_chain_mtp_rows})
+                : rows_;
+        need = compute_mmq_work_need();
 #endif
         const size_t floats_bytes = (need.floats * sizeof(float) + 255) / 256 * 256,
                      work = floats_bytes + (need.halves * 2 + 255) / 256 * 256;
@@ -17289,7 +17274,6 @@ void Engine::alloc() {
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
         prompt_lends_ = moe_tiles_ && lends;
         prompt_mixed_tiles_ = mixed_tiles;
-        prompt_q_max_ = q_max;
         const bool custom_moe = custom_moe_in_head();
         const size_t rr_buf = (moe_tiles_ && !custom_moe) ? rr : 0;   // the base MoE prompt buffers are unused by custom_moe_in_head()
         const size_t extra_b = prompt_extra_bytes(prompt_lends_);

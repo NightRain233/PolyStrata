@@ -5,6 +5,7 @@
 #include "cuda_uma.hpp"
 #include "demote_reclaim.hpp"
 #include "runtime.hpp"
+#include "settled_mmq_policy.hpp"
 #include "vmm_big_pool.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
@@ -2105,6 +2106,66 @@ void Engine::vmm_free(Mapped& m) {
     if (m.base) cuMemAddressFree(m.base, m.reserved);
     m.base = 0;
 }
+
+#if !defined(STRATA_GPU_METAL)
+Mmq::Work Engine::compute_mmq_work_need() const {
+    Mmq::Work need;
+    const auto take = [&](uint32_t type, int64_t w_rows, int64_t w_cols, int64_t rows, bool by_ids, int64_t ld) {
+        const Mmq::Work w = Mmq::work((int) type, w_rows, w_cols, rows, by_ids, ld);
+        need.floats = std::max(need.floats, w.floats);
+        need.halves = std::max(need.halves, w.halves);
+    };
+    for (const Layer& L : layers_) {
+        if (!L.mmq) continue;
+        if (L.mixed()) {
+            take(L.gu_type, n_ff_exp_, n_embd_, (int64_t) mmq_work_rr_, true, 2 * n_ff_exp_);
+            take(L.u_type, n_ff_exp_, n_embd_, (int64_t) mmq_work_rr_, true, 2 * n_ff_exp_);
+        } else {
+            take(L.gu_type, 2 * n_ff_exp_, n_embd_, (int64_t) mmq_work_rr_, true, 2 * n_ff_exp_);
+        }
+        take(L.d_type, n_embd_, n_ff_exp_, (int64_t) mmq_work_rr_, true, n_embd_);
+    }
+    for (const Dev& d : mats_) {
+        if (d.n_in <= prompt_q_max_ && (d.p != output_.p || mmq_work_wide_steps_)) {
+            const int work_rows = (d.p == output_.p) ? mmq_work_output_rows_ : rows_;
+            take(d.type, d.n_out, d.n_in, work_rows, false, d.n_out);
+        }
+    }
+    return need;
+}
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+void Engine::reconcile_settled_cuda_mmq() {
+    // Sole call site in Engine::load() runs after settled CUDA tier defaults and before
+    // take_prompt(rows_) / build_mirror(), so work_map_ is always an unmapped VMM reservation.
+    // Guard strictly on work_map_.mapped == 0 so prompt_cut_ and DXGI accounting cannot be touched.
+    if (!prompt_lends_ || !work_map_.base || work_bytes_ == 0 || work_map_.mapped != 0 || !mmq_) return;
+    const Mmq::Work settled_need = compute_mmq_work_need();
+    const size_t work_grain = (pool_on_ && pg_ > grain_) ? pg_ : grain_;
+    const SettledMmqWorkPlan plan =
+        plan_settled_mmq_work_reconcile(work_bytes_, settled_need.floats, settled_need.halves, work_grain);
+    if (!plan.release_all && !plan.shrink_reserve) return;
+    const size_t old_bytes = work_bytes_;
+    vmm_free(work_map_);
+    work_map_.reserved = 0;
+    work_over_ = 0;
+    mmq_->give(nullptr, 0, nullptr, 0, blas_);
+    work_bytes_ = 0;
+    work_lent_ = false;
+    if (plan.shrink_reserve) {
+        vmm_reserve(work_map_, plan.aligned_work_bytes);
+        work_bytes_ = plan.aligned_work_bytes;
+        work_lent_ = true;
+        uint8_t* w = (uint8_t*) work_map_.base;
+        mmq_->give(settled_need.floats ? (float*) w : nullptr, settled_need.floats,
+                   settled_need.halves ? w + plan.floats_bytes : nullptr, settled_need.halves, blas_);
+    }
+    std::fprintf(stderr, "strata-poly: settled CUDA tier reconciled MMQ work reservation %.1f -> %.1f MiB\n",
+                 (double) old_bytes / 1048576.0, (double) work_bytes_ / 1048576.0);
+}
+#endif
 
 // read_groups()'s rows: `bytes` of VRAM at carry_map_ (addresses for `most`), out of the expert cache where the card
 // has not that much free, until end_read() gives it back (carry_give()).  Null where it cannot be mapped.
