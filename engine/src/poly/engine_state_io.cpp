@@ -23,6 +23,7 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2341,6 +2342,111 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
     }
 #endif
     return true;
+}
+
+void Engine::save_snap(void* dst, const float* src, size_t n) {
+    if (n == 0) return;
+    if (snap_dtype_ == SnapDtype::kF32) {
+        ck(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "snapshot save");
+        return;
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (snap_dtype_ == SnapDtype::kFP16) {
+        f32_to_f16_snap(src, static_cast<uint16_t*>(dst), n, d_snap_ovf_, st_);
+    } else {
+        f32_to_bf16(src, static_cast<uint16_t*>(dst), n, st_);
+    }
+#else
+    std::vector<float> tmp(n);
+    ck(cudaMemcpyAsync(tmp.data(), src, n * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "snapshot save");
+    sync_st("snapshot save");
+    std::vector<uint16_t> packed(n);
+    if (snap_dtype_ == SnapDtype::kFP16) {
+        bool ovf = false;
+        for (size_t i = 0; i < n; ++i) {
+            float v = tmp[i];
+            if (!(v >= -65504.0f && v <= 65504.0f)) {
+                ovf = true;
+                v = std::isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+            }
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            const uint32_t sign = (u >> 16) & 0x8000u;
+            const int exp = int((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = u & 0x007FFFFFu;
+            if (exp <= 0) {
+                if (exp < -10) {
+                    packed[i] = static_cast<uint16_t>(sign);
+                } else {
+                    mant |= 0x00800000u;
+                    const int shift = 14 - exp;
+                    uint32_t half_mant = mant >> shift;
+                    const uint32_t rem = mant & ((1u << shift) - 1u);
+                    const uint32_t halfway = 1u << (shift - 1);
+                    if (rem > halfway || (rem == halfway && (half_mant & 1u))) ++half_mant;
+                    packed[i] = static_cast<uint16_t>(sign | half_mant);
+                }
+            } else if (exp >= 31) {
+                packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
+            } else {
+                uint32_t round_m = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+                int e_out = exp;
+                if (round_m & 0x00800000u) {
+                    round_m = 0;
+                    ++e_out;
+                }
+                if (e_out >= 31) packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
+                else packed[i] = static_cast<uint16_t>(sign | (uint32_t(e_out) << 10) | (round_m >> 13));
+            }
+        }
+        if (ovf && h_snap_ovf_) *h_snap_ovf_ = 1u;
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &tmp[i], sizeof(u));
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+                packed[i] = 0x7FC0u;
+            } else {
+                u += 0x7FFFu + ((u >> 16u) & 1u);
+                packed[i] = static_cast<uint16_t>(u >> 16u);
+            }
+        }
+    }
+    h2d(dst, packed.data(), n * sizeof(uint16_t));
+    sync_st("snapshot save");
+#endif
+}
+
+void Engine::restore_snap(float* dst, const void* src, size_t n) {
+    if (n == 0) return;
+    if (snap_dtype_ == SnapDtype::kF32) {
+        ck(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "snapshot restore");
+    } else if (snap_dtype_ == SnapDtype::kFP16) {
+        f16_to_f32(static_cast<const uint16_t*>(src), dst, n, st_);
+    } else {
+        bf16_to_f32(static_cast<const uint16_t*>(src), dst, n, st_);
+    }
+}
+
+void Engine::check_snap_overflow_and_fallback() {
+    if (snap_dtype_ != SnapDtype::kFP16 || !h_snap_ovf_) return;
+    // step() and window() already synchronized st_ before keep_step() / keep() ran, so any GPU atomic
+    // write to d_snap_ovf_ during the speculative forward pass is already visible here without extra sync.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (*h_snap_ovf_ == 0u) return;
+    sync_st("snapshot overflow fallback");
+    *h_snap_ovf_ = 0u;
+    snap_dtype_ = SnapDtype::kBF16;
+    ++snap_ovf_fallbacks_;
+    std::fprintf(stderr,
+                 "strata-poly: --snap-dtype fp16 detected value > 65504 or non-finite in recurrent state snapshot; "
+                 "permanently switching to bf16 (zero reallocation)\n");
+#if defined(STRATA_GPU_METAL)
+    metal_invalidate_graphs();
+#else
+    ++rec_call_;   // also drop graphs captured during the triggering step()/window()
+    drop_recordings();
+#endif
 }
 
 }  // namespace strata::poly
