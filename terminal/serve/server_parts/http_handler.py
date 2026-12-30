@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.server_parts.base import _srv
+from serve.server_parts import duplex_session as _duplex_session, duplex_ws as _duplex_ws
 
 _CLIENT_WATCH_INTERVAL_S = 0.2
 _CLIENT_DISCONNECT_ERRNOS = frozenset({
@@ -829,6 +830,9 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path in ("/v1/realtime", "/v1/duplex/ws") and _duplex_ws.is_websocket_upgrade(self):
+                _duplex_session.handle_duplex_websocket(self, svc)
+                return
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
             if path.startswith("/tool-media/"):
@@ -1344,6 +1348,9 @@ def make_handler(svc: Service):
             reserved = False
             try:
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                    if _duplex_session.is_duplex_active(svc):
+                        self._json(503, {"error": {"message": "full-duplex session active", "type": "server_busy"}}, retry_after=1)
+                        return
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",

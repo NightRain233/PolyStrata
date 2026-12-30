@@ -1,0 +1,1179 @@
+"""Unit and loopback end-to-end tests for pure-stdlib RFC 6455 WebSocket and MiniCPM-o 5.5 full-duplex TDM."""
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+from pathlib import Path
+import queue
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server_parts.duplex_session import (  # noqa: E402
+    BIN_TAG_AUDIO_PCM16,
+    BIN_TAG_VIDEO_JPEG,
+    DuplexCanvasTracker,
+    MINICPMO55_DUPLEX_TOKENS,
+    OmniSidecarClient,
+    PcmRingBuffer,
+    PolyDuplexBridge,
+    SgenResult,
+    SgenToken,
+    is_duplex_active,
+    merge_sve1_sources,
+    pcm16le_to_f32le,
+    resolve_duplex_tokens,
+)
+from serve.server_parts.duplex_ws import (  # noqa: E402
+    OP_BINARY,
+    OP_CLOSE,
+    OP_CONTINUATION,
+    OP_PING,
+    OP_PONG,
+    OP_TEXT,
+    WsClosed,
+    WsConnection,
+    WsProtocolError,
+    compute_accept_key,
+    drain_rfile_buffer,
+    encode_frame,
+    is_ws_origin_allowed,
+)
+from serve.server_parts.minicpmo import decode_sp3d, read_sve1_records  # noqa: E402
+
+
+def _make_sve1_bytes(records: list[tuple[int, int, int]], n_embd: int = 8) -> bytes:
+    parts: list[bytes] = []
+    for n, nx, ny in records:
+        assert nx * ny == n
+        parts.append(struct.pack("<5i", 0x31455653, n, nx, ny, n_embd))
+        parts.append(struct.pack(f"<{n * n_embd}f", *([0.25] * (n * n_embd))))
+    return b"".join(parts)
+
+
+class _RawWsClient:
+    """Minimal pure-stdlib RFC 6455 client for real loopback socket tests."""
+
+    def __init__(self, host: str, port: int):
+        self.sock = socket.create_connection((host, port), timeout=5.0)
+        self.buf = bytearray()
+
+    def upgrade(
+        self,
+        path: str = "/v1/realtime",
+        *,
+        headers: dict[str, str] | None = None,
+        ws_key: str = "dGhlIHNhbXBsZSBub25jZQ==",
+        pipelined: bytes = b"",
+    ) -> tuple[int, dict[str, str], bytes]:
+        hdrs = {
+            "Host": f"127.0.0.1:{self.sock.getpeername()[1]}",
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": ws_key,
+            "Sec-WebSocket-Version": "13",
+        }
+        if headers:
+            hdrs.update(headers)
+        lines = [f"GET {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in hdrs.items()] + ["", ""]
+        self.sock.sendall("\r\n".join(lines).encode("ascii") + pipelined)
+
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                break
+            self.buf.extend(chunk)
+        sep = self.buf.find(b"\r\n\r\n")
+        if sep < 0:
+            raise AssertionError(f"incomplete HTTP response: {bytes(self.buf)!r}")
+        head = bytes(self.buf[:sep]).decode("latin-1")
+        del self.buf[: sep + 4]
+        head_lines = head.split("\r\n")
+        status = int(head_lines[0].split()[1])
+        resp_headers: dict[str, str] = {}
+        for ln in head_lines[1:]:
+            if ":" in ln:
+                k, _, v = ln.partition(":")
+                resp_headers[k.strip().lower()] = v.strip()
+        body = b""
+        if status != 101:
+            cl = int(resp_headers.get("content-length", "0") or "0")
+            while len(self.buf) < cl:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    break
+                self.buf.extend(chunk)
+            body = bytes(self.buf[:cl])
+            del self.buf[:cl]
+        return status, resp_headers, body
+
+    def send_frame(self, opcode: int, payload: bytes = b"", *, fin: bool = True, mask: bytes | None = b"\x12\x34\x56\x78") -> None:
+        self.sock.sendall(encode_frame(opcode, payload, fin=fin, mask_key=mask))
+
+    def send_json(self, obj: dict) -> None:
+        self.send_frame(OP_TEXT, json.dumps(obj).encode("utf-8"))
+
+    def send_binary(self, data: bytes) -> None:
+        self.send_frame(OP_BINARY, data)
+
+    def _recv_exact(self, n: int, timeout: float = 5.0) -> bytes:
+        self.sock.settimeout(timeout)
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("socket closed by server")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def recv_raw_frame(self, timeout: float = 5.0) -> tuple[bool, int, bytes]:
+        b0, b1 = self._recv_exact(2, timeout=timeout)
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._recv_exact(2, timeout=timeout))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_exact(8, timeout=timeout))[0]
+        if masked:
+            raise AssertionError("server frame must NOT be masked")
+        payload = self._recv_exact(length, timeout=timeout) if length else b""
+        return fin, opcode, payload
+
+    def recv_json(self, timeout: float = 5.0) -> dict:
+        while True:
+            _fin, op, payload = self.recv_raw_frame(timeout=timeout)
+            if op == OP_PING:
+                self.send_frame(OP_PONG, payload)
+                continue
+            if op == OP_PONG:
+                continue
+            if op != OP_TEXT:
+                raise AssertionError(f"expected text JSON frame, got opcode 0x{op:x} payload={payload!r}")
+            return json.loads(payload.decode("utf-8"))
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class DuplexFakeTokenizer:
+    """Tokenizer supporting all MiniCPM-o 5.5 duplex special tokens plus deterministic word tokens."""
+
+    def __init__(self) -> None:
+        self.specials = dict(MINICPMO55_DUPLEX_TOKENS)
+        self.specials["<|im_start|>"] = 248000
+        self.specials["<|im_end|>"] = 248001
+        self.words: dict[str, int] = {
+            "Hello": 5001,
+            " world": 5002,
+            "secret": 5003,
+            "check weather": 5004,
+            '{"name":"get_weather","arguments":{"city":"Tokyo"}}': 5005,
+            "one": 5011,
+            " two": 5012,
+            " three": 5013,
+            " four": 5014,
+            " five": 5015,
+            " six": 5016,
+        }
+        self._rev: dict[int, str] = {v: k for k, v in self.specials.items()}
+        for text, tid in self.words.items():
+            self._rev[tid] = text
+        self.control_tokens = tuple(self.specials.keys())
+
+    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+        if parse_special and text in self.specials:
+            return [self.specials[text]]
+        if text in self.words:
+            return [self.words[text]]
+        return [ord(ch) for ch in text]
+
+    def decode(self, ids) -> str:
+        parts: list[str] = []
+        for tid in ids:
+            tid_i = int(tid)
+            if tid_i in self._rev:
+                parts.append(self._rev[tid_i])
+            elif 0 <= tid_i < 256:
+                parts.append(chr(tid_i))
+        return "".join(parts)
+
+
+class MockPolyDuplexBridge:
+    """Deterministic scripted mock of `PolyDuplexBridge` verifying SOPEN/SFEED/SGEN/SSNAP/SRESTORE/STOP/SCLOSE."""
+
+    def __init__(self, script: list[dict], *, tok: DuplexFakeTokenizer):
+        self._script = list(script)
+        self._tok = tok
+        self._temp_dir = Path(tempfile.mkdtemp(prefix="test-duplex-mock-"))
+        self.hidden_shm_path: Path | None = self._temp_dir / "hidden.bin"
+        self.hidden_shm_path.write_bytes(b"\x00" * 64)
+        self.calls: list[tuple[str, dict]] = []
+        self.sfeeds: list[dict] = []
+        self.stop_event = threading.Event()
+        self.stop_calls = 0
+        self.closed = False
+        self._sgen_idx = 0
+
+    def alloc_temp_file(self, suffix: str) -> Path:
+        return self._temp_dir / f"m-{len(self.calls)}-{time.monotonic_ns()}{suffix}"
+
+    def sopen(self, *, hidden: bool = True, snap_slots: int = 2) -> dict[str, str]:
+        self.calls.append(("SOPEN", {"hidden": hidden, "snap_slots": snap_slots}))
+        return {"pos": "0", "ring": "64"}
+
+    def sfeed(self, ids, *, embeddings=None, image_pad=None, pos3d=None, want_logits=True) -> dict[str, str]:
+        sve_records = read_sve1_records(embeddings) if embeddings is not None else []
+        sp3d_spans = []
+        if pos3d and pos3d.startswith("inline:"):
+            sp3d_spans = decode_sp3d(base64.b64decode(pos3d[len("inline:") :]))
+        rec = {
+            "ids": list(ids),
+            "has_embeddings": embeddings is not None,
+            "sve_records": sve_records,
+            "image_pad": image_pad,
+            "pos3d": pos3d,
+            "sp3d_spans": sp3d_spans,
+            "want_logits": want_logits,
+        }
+        self.sfeeds.append(rec)
+        self.calls.append(("SFEED", rec))
+        return {"ok": "1"}
+
+    def sgen(self, max_new, *, stop=(), ban=(), hidden=False, on_token=None, cancel=None, **_kw) -> SgenResult:
+        self.calls.append(("SGEN", {"max_new": max_new, "stop": tuple(stop), "ban": tuple(ban), "hidden": hidden}))
+        step = self._script[self._sgen_idx] if self._sgen_idx < len(self._script) else {"tokens": []}
+        self._sgen_idx += 1
+        out: list[SgenToken] = []
+        delay_at = step.get("wait_cancel_at")
+        for idx, item in enumerate(step.get("tokens", [])):
+            if delay_at is not None and idx == delay_at:
+                # Wait up to 3 s for barge-in STOP/cancel during live mid-flight generation.
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if (cancel is not None and cancel.is_set()) or self.stop_event.is_set():
+                        return SgenResult(tokens=out, stop_reason="cancel", elapsed_ms=1.0)
+                    time.sleep(0.005)
+            if (cancel is not None and cancel.is_set()) or self.stop_event.is_set():
+                return SgenResult(tokens=out, stop_reason="cancel", elapsed_ms=1.0)
+            tid, hslot = item if isinstance(item, tuple) else (item, idx if hidden else None)
+            st = SgenToken(token_id=int(tid), hidden_slot=hslot if hidden else None)
+            out.append(st)
+            if on_token is not None:
+                on_token(st)
+        return SgenResult(tokens=out, stop_reason="stop", elapsed_ms=1.0)
+
+    def ssnap(self, tag: str) -> dict[str, str]:
+        self.calls.append(("SSNAP", {"tag": tag}))
+        return {"tag": tag}
+
+    def srestore(self, tag: str) -> dict[str, str]:
+        self.stop_event.clear()
+        self.calls.append(("SRESTORE", {"tag": tag}))
+        return {"tag": tag}
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self.stop_event.set()
+        self.calls.append(("STOP", {}))
+
+    def sclose(self) -> None:
+        self.calls.append(("SCLOSE", {}))
+
+    def close(self) -> None:
+        self.sclose()
+        self.closed = True
+        if self._temp_dir.exists():
+            import shutil
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+        self.hidden_shm_path = None
+
+
+class MockOmniSidecar:
+    """Mock `OmniSidecarClient` tracking every audio_encode, tts_step, tts_reset, and close call."""
+
+    def __init__(self, *, has_audio: bool = True, has_tts: bool = True):
+        self.has_audio = has_audio
+        self.has_tts = has_tts
+        self._dir = Path(tempfile.mkdtemp(prefix="test-omni-mock-"))
+        self.audio_calls: list[dict] = []
+        self.tts_calls: list[dict] = []
+        self.tts_resets = 0
+        self.closed = False
+
+    def audio_encode(self, pcm_f32_bytes: bytes, *, reset: bool = False) -> Path | None:
+        if not self.has_audio:
+            return None
+        self.audio_calls.append({"nbytes": len(pcm_f32_bytes), "reset": reset})
+        out = self._dir / f"aud-{len(self.audio_calls)}.sve"
+        out.write_bytes(_make_sve1_bytes([(10, 10, 1)], n_embd=8))
+        return out
+
+    def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=25, reset=False):
+        if not self.has_tts:
+            return ([], False, 0.0)
+        self.tts_calls.append({
+            "hidden_path": str(hidden_path),
+            "slots": list(slots),
+            "token_ids": list(token_ids),
+            "max_audio_toks": max_audio_toks,
+            "reset": reset,
+        })
+        codes = [100 + int(token_ids[0]) % 50, 200 + int(slots[0])]
+        return (codes, False, 2.5)
+
+    def tts_reset(self) -> None:
+        self.tts_resets += 1
+
+    def audio_reset(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+        if self._dir.exists():
+            import shutil
+            shutil.rmtree(self._dir, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ 1. RFC 6455 unit tests
+
+
+class TestRfc6455Framing(unittest.TestCase):
+    def test_accept_key_rfc_vector(self):
+        self.assertEqual(
+            compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        )
+
+    def test_masked_text_binary_and_extended_lengths(self):
+        s_srv, s_cli = socket.socketpair()
+        try:
+            ws = WsConnection(s_srv, keepalive_s=0)
+            for payload in (b"hello", b"x" * 300, b"y" * 70000):
+                frame = encode_frame(OP_BINARY, payload, mask_key=b"\xaa\xbb\xcc\xdd")
+                t = threading.Thread(target=s_cli.sendall, args=(frame,), daemon=True)
+                t.start()
+                msg = ws.recv_frame(timeout=2.0)
+                t.join(timeout=2.0)
+                self.assertIsNotNone(msg)
+                self.assertTrue(msg.is_binary)
+                self.assertEqual(msg.payload, payload)
+            ws.close()
+        finally:
+            s_srv.close()
+            s_cli.close()
+
+    def test_unmasked_client_frame_rejected_with_1002(self):
+        s_srv, s_cli = socket.socketpair()
+        try:
+            ws = WsConnection(s_srv, keepalive_s=0)
+            s_cli.sendall(encode_frame(OP_TEXT, b"unmasked", mask_key=None))
+            with self.assertRaises(WsProtocolError) as ctx:
+                ws.recv_frame(timeout=2.0)
+            self.assertEqual(ctx.exception.code, 1002)
+            # Server must have sent a Close frame with code 1002.
+            raw = s_cli.recv(64)
+            self.assertGreaterEqual(len(raw), 4)
+            self.assertEqual(raw[0] & 0x0F, OP_CLOSE)
+            self.assertEqual(struct.unpack_from("!H", raw, 2)[0], 1002)
+        finally:
+            s_srv.close()
+            s_cli.close()
+
+    def test_fragmented_continuation_with_interleaved_ping_pong(self):
+        s_srv, s_cli = socket.socketpair()
+        try:
+            ws = WsConnection(s_srv, keepalive_s=0)
+            mask = b"\x01\x02\x03\x04"
+            s_cli.sendall(
+                encode_frame(OP_TEXT, b"part1-", fin=False, mask_key=mask)
+                + encode_frame(OP_PING, b"ping-mid", fin=True, mask_key=mask)
+                + encode_frame(OP_CONTINUATION, b"part2-", fin=False, mask_key=mask)
+                + encode_frame(OP_CONTINUATION, b"part3", fin=True, mask_key=mask)
+            )
+            msg = ws.recv_frame(timeout=2.0)
+            self.assertIsNotNone(msg)
+            self.assertEqual(msg.text, "part1-part2-part3")
+
+            # Verify automatic Pong frame for interleaved Ping.
+            pong_raw = s_cli.recv(64)
+            self.assertEqual(pong_raw[0] & 0x0F, OP_PONG)
+            self.assertEqual(pong_raw[2 : 2 + pong_raw[1]], b"ping-mid")
+            ws.close()
+        finally:
+            s_srv.close()
+            s_cli.close()
+
+    def test_oversized_single_and_fragmented_messages_rejected_1009(self):
+        s_srv, s_cli = socket.socketpair()
+        try:
+            ws = WsConnection(s_srv, max_message_bytes=128, keepalive_s=0)
+            s_cli.sendall(encode_frame(OP_BINARY, b"A" * 129, mask_key=b"\x01\x01\x01\x01"))
+            with self.assertRaises(WsProtocolError) as ctx:
+                ws.recv_frame(timeout=2.0)
+            self.assertEqual(ctx.exception.code, 1009)
+        finally:
+            s_srv.close()
+            s_cli.close()
+
+        s_srv2, s_cli2 = socket.socketpair()
+        try:
+            ws2 = WsConnection(s_srv2, max_message_bytes=128, keepalive_s=0)
+            mask = b"\x02\x02\x02\x02"
+            s_cli2.sendall(
+                encode_frame(OP_BINARY, b"A" * 80, fin=False, mask_key=mask)
+                + encode_frame(OP_CONTINUATION, b"B" * 60, fin=True, mask_key=mask)
+            )
+            with self.assertRaises(WsProtocolError) as ctx2:
+                ws2.recv_frame(timeout=2.0)
+            self.assertEqual(ctx2.exception.code, 1009)
+        finally:
+            s_srv2.close()
+            s_cli2.close()
+
+    def test_close_handshake_and_rfile_drain_no_block_no_loss(self):
+        # 1. Clean Close handshake
+        s_srv, s_cli = socket.socketpair()
+        try:
+            ws = WsConnection(s_srv, keepalive_s=0)
+            s_cli.sendall(encode_frame(OP_CLOSE, struct.pack("!H", 1000) + b"bye", mask_key=b"\x09\x08\x07\x06"))
+            with self.assertRaises(WsClosed) as ctx:
+                ws.recv_frame(timeout=2.0)
+            self.assertEqual(ctx.exception.code, 1000)
+            self.assertEqual(ctx.exception.reason, "bye")
+            echo = s_cli.recv(64)
+            self.assertEqual(echo[0] & 0x0F, OP_CLOSE)
+            self.assertEqual(struct.unpack_from("!H", echo, 2)[0], 1000)
+        finally:
+            s_srv.close()
+            s_cli.close()
+
+        # 2. rfile pre-buffer drain: pipelined bytes preserved AND empty buffer returns immediately
+        s1, s2 = socket.socketpair()
+        try:
+            rf = s1.makefile("rb", -1)
+            pipelined = encode_frame(OP_TEXT, b"pipelined-first", mask_key=b"\x11\x22\x33\x44")
+            s2.sendall(b"GET /v1/realtime HTTP/1.1\r\n\r\n" + pipelined)
+            self.assertEqual(rf.readline(), b"GET /v1/realtime HTTP/1.1\r\n")
+            self.assertEqual(rf.readline(), b"\r\n")
+            drained = drain_rfile_buffer(rf, s1)
+            self.assertEqual(drained, pipelined)
+            # Second drain on empty socket must NOT block.
+            t0 = time.monotonic()
+            self.assertEqual(drain_rfile_buffer(rf, s1), b"")
+            self.assertLess(time.monotonic() - t0, 0.2)
+            ws = WsConnection(s1, initial_buf=drained, keepalive_s=0)
+            msg = ws.recv_frame(timeout=1.0)
+            self.assertIsNotNone(msg)
+            self.assertEqual(msg.text, "pipelined-first")
+            ws.close()
+            rf.close()
+        finally:
+            s1.close()
+            s2.close()
+
+
+# ------------------------------------------------------------------ 2. Canvas M-RoPE, SVE1, Omni & Bridge unit tests
+
+
+class TestDuplexPrimitives(unittest.TestCase):
+    def test_canvas_tracker_8x8_and_snapshot_restore(self):
+        tracker = DuplexCanvasTracker()
+        tracker.advance_linear(10)  # system prompt
+        tracker.snapshot("pre_unit")
+        tracker.advance_linear(2)  # <unit>, <user_video_slot>
+        span = tracker.add_vision_frame(8, 8)
+        self.assertEqual(span.at, 12)
+        self.assertEqual(span.n, 66)
+        self.assertEqual(span.after_pos, 12 + 9)
+        self.assertEqual(span.thw[:3], (12, 11, 11))  # <image> halo
+        self.assertEqual(span.thw[3:6], (12, 12, 12))  # (0, 0)
+        self.assertEqual(span.thw[-6:-3], (12, 19, 19))  # (7, 7)
+        self.assertEqual(span.thw[-3:], (12, 20, 20))  # </image>
+        self.assertEqual(tracker.row_index, 12 + 66)
+        self.assertEqual(tracker.cursor, 21)
+
+        raw = tracker.encode_spans([span])
+        self.assertEqual(decode_sp3d(raw), [span])
+
+        tracker.advance_linear(14)  # </user_video_slot> + audio + <ai_spoken_slot>
+        tracker.snapshot("pre_speak")
+        tracker.advance_linear(6)
+        self.assertEqual(tracker.row_index, 98)
+        self.assertEqual(tracker.cursor, 41)
+        tracker.restore("pre_speak")
+        self.assertEqual(tracker.row_index, 92)
+        self.assertEqual(tracker.cursor, 35)
+        self.assertEqual(len(tracker.spans), 1)
+
+        tracker.restore("pre_unit")
+        self.assertEqual(tracker.row_index, 10)
+        self.assertEqual(tracker.cursor, 10)
+        self.assertEqual(tracker.spans, [])
+
+    def test_merge_sve1_extracts_single_8x8_thumbnail_plus_audio(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Vision file with 1 thumbnail (8x8=64) + 2 extra slices (must keep ONLY thumbnail!).
+            vis_path = Path(td) / "vis.sve"
+            vis_path.write_bytes(_make_sve1_bytes([(64, 8, 8), (64, 8, 8), (64, 8, 8)], n_embd=8))
+            aud_path = Path(td) / "aud.sve"
+            aud_path.write_bytes(_make_sve1_bytes([(10, 10, 1)], n_embd=8))
+            merged = Path(td) / "merged.sve"
+            out_path, recs = merge_sve1_sources([(vis_path, True), (aud_path, False)], merged)
+            self.assertEqual(out_path, merged)
+            self.assertEqual(recs, [(64, 8, 8), (10, 10, 1)])
+            self.assertEqual(read_sve1_records(merged), [(64, 8, 8), (10, 10, 1)])
+
+    def test_pcm_ring_buffer_and_f32_conversion(self):
+        ring = PcmRingBuffer(max_samples=8)
+        ring.push(struct.pack("<6h", 1, 2, 3, 4, 5, 6))
+        ring.push(struct.pack("<4h", 7, 8, 9, 10))
+        self.assertEqual(ring.available_samples(), 8)
+        self.assertEqual(ring.dropped_bytes, 4)
+        got = struct.unpack("<8h", ring.pop_samples(8))
+        self.assertEqual(got, (3, 4, 5, 6, 7, 8, 9, 10))
+
+        f32 = struct.unpack("<3f", pcm16le_to_f32le(struct.pack("<3h", 0, 16384, -32768)))
+        self.assertAlmostEqual(f32[0], 0.0, places=5)
+        self.assertAlmostEqual(f32[1], 0.5, places=5)
+        self.assertAlmostEqual(f32[2], -1.0, places=5)
+
+    def test_omni_sidecar_graceful_fallback_without_ggufs(self):
+        omni = OmniSidecarClient(omni_exe=None, audio_gguf=None, tts_gguf=None)
+        self.assertFalse(omni.has_audio)
+        self.assertFalse(omni.has_tts)
+        self.assertIsNone(omni.audio_encode(b"\x00" * 64, reset=True))
+        self.assertEqual(omni.tts_step("/tmp/h.bin", [0], [42]), ([], False, 0.0))
+        omni.tts_reset()
+        omni.audio_reset()
+        omni.close()
+
+    def test_omni_sidecar_wire_protocol_matches_strata_omni(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_exe = td_path / "strata-omni"
+            fake_audio = td_path / "audio.gguf"
+            fake_tts = td_path / "tts.gguf"
+            fake_proj = td_path / "projector.gguf"
+            hidden_bin = td_path / "hidden.bin"
+            for p in (fake_audio, fake_tts, fake_proj, hidden_bin):
+                p.write_bytes(b"\x00" * 32)
+            script = (
+                f"#!{sys.executable}\n"
+                "import struct, sys\n"
+                "print('READY audio=1 tts=1 t2w=0 backend=cpu', flush=True)\n"
+                "for raw in sys.stdin:\n"
+                "    toks = raw.strip().split()\n"
+                "    if not toks:\n"
+                "        continue\n"
+                "    cmd = toks[0]\n"
+                "    if cmd == 'AUDIO_ENCODE':\n"
+                "        assert len(toks) >= 4 and int(toks[2]) >= 1600, toks\n"
+                "        with open(toks[3], 'wb') as f:\n"
+                "            f.write(struct.pack('<5i', 0x31455653, 10, 10, 1, 8))\n"
+                "            f.write(b'\\x00' * (10 * 8 * 4))\n"
+                "        print('AUDIO_OK tokens=10 kv_len=50 ms=3.50', flush=True)\n"
+                "    elif cmd == 'AUDIO_RESET':\n"
+                "        print('AUDIO_RESET_OK', flush=True)\n"
+                "    elif cmd == 'TTS_STEP':\n"
+                "        assert len(toks) >= 6 and int(toks[1]) == 2, toks\n"
+                "        assert toks[3] == '0,1' and toks[4] == '5001,5002' and toks[5] == '25', toks\n"
+                "        print('TTS_OK count=3 eos=1 ms=4.20 codes=11,22,33', flush=True)\n"
+                "    elif cmd == 'TTS_RESET':\n"
+                "        print('TTS_RESET_OK', flush=True)\n"
+                "    elif cmd == 'QUIT':\n"
+                "        print('BYE', flush=True)\n"
+                "        break\n"
+                "    else:\n"
+                "        print('ERR unknown ' + cmd, flush=True)\n"
+            )
+            fake_exe.write_text(script, encoding="utf-8")
+            os.chmod(fake_exe, 0o755)
+
+            omni = OmniSidecarClient(fake_exe, fake_audio, fake_tts, fake_proj)
+            try:
+                self.assertTrue(omni.has_audio)
+                self.assertTrue(omni.has_tts)
+                sve = omni.audio_encode(b"\x00" * 400, reset=True)
+                self.assertIsNotNone(sve)
+                self.assertEqual(read_sve1_records(sve), [(10, 10, 1)])
+                codes, eos, ms = omni.tts_step(hidden_bin, [0, 1], [5001, 5002], max_audio_toks=25, reset=True)
+                self.assertEqual(codes, [11, 22, 33])
+                self.assertTrue(eos)
+                self.assertAlmostEqual(ms, 4.2, places=2)
+                omni.tts_reset()
+                omni.audio_reset()
+            finally:
+                omni.close()
+
+    def test_poly_duplex_bridge_wire_protocol_and_cleanup(self):
+        sent: list[str] = []
+        lines_q: queue.Queue[str] = queue.Queue()
+
+        def fake_send(line: str) -> None:
+            sent.append(line)
+            if line.startswith("SOPEN "):
+                lines_q.put("SOPENED pos=0 embd=2048 state_bytes=1024 ring=64")
+            elif line.startswith("SSNAP "):
+                lines_q.put("SSNAP_DONE tag=pre_unit pos=0 ms=0.20")
+            elif line.startswith("SFEED "):
+                lines_q.put("SFEED_DONE pos=2 ms=1.10")
+            elif line.startswith("SGEN "):
+                lines_q.put("ST 5001 0")
+                lines_q.put("ST 248114 1")
+                lines_q.put("SDONE produced=2 pos=4 finish=stop ms=2.50")
+            elif line.startswith("SRESTORE "):
+                lines_q.put("SRESTORE_DONE tag=pre_unit pos=0 ms=0.15")
+            elif line == "SCLOSE":
+                lines_q.put("SCLOSED")
+
+        fake_eng = SimpleNamespace(_send=fake_send, lines=lines_q)
+        bridge = PolyDuplexBridge(fake_eng, timeout_s=5.0)
+        opened = bridge.sopen(hidden=True, snap_slots=2)
+        self.assertEqual(opened.get("ring"), "64")
+        tmp_dir = bridge._temp_dir
+        self.assertIsNotNone(tmp_dir)
+        self.assertTrue(tmp_dir.is_dir())
+        bridge.ssnap("pre_unit")
+        bridge.sfeed([248094, 248159], embeddings="/tmp/unit.sve", image_pad=248077, want_logits=True)
+        seen: list[SgenToken] = []
+        res = bridge.sgen(8, stop=(248114,), ban=(248117,), hidden=True, temperature=0.6, on_token=seen.append)
+        self.assertEqual([(t.token_id, t.hidden_slot) for t in seen], [(5001, 0), (248114, 1)])
+        self.assertEqual(res.stop_reason, "stop")
+        self.assertEqual(res.stopped_by_token, 248114)
+        bridge.srestore("pre_unit")
+        bridge.close()
+        self.assertFalse(tmp_dir.exists())
+        self.assertTrue(any(c.startswith("SOPEN hidden=1 snap_slots=2 hidden_shm=") for c in sent))
+        self.assertTrue(any("emb=file:/tmp/unit.sve" in c and "pad=248077" in c for c in sent))
+        self.assertTrue(any("temperature=0.6" in c and c.startswith("SGEN 8 ") for c in sent))
+        self.assertIn("SCLOSE", sent)
+
+
+# ------------------------------------------------------------------ 3. Security, Concurrency & Loopback E2E tests
+
+
+class TestDuplexHttpAndE2E(unittest.TestCase):
+    def setUp(self):
+        self.tok = DuplexFakeTokenizer()
+        self.svc = Service(
+            MockEngine(ByteTokenizer(), "</think>\n\nok", max_context=4096),
+            self.tok,
+            ChatTemplate(ROOT / "serve/chat_template.jinja"),
+        )
+        self.httpd = serve(self.svc, port=0)
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def _http_call(self, method: str, path: str, *, headers: dict[str, str] | None = None, body: dict | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            hdrs = {"Host": f"127.0.0.1:{self.port}", **(headers or {})}
+            raw = None
+            if body is not None:
+                raw = json.dumps(body).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=raw, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read().decode("utf-8", "replace")
+            return resp.status, dict(resp.getheaders()), data
+        finally:
+            conn.close()
+
+    def test_origin_cswsh_guard_without_api_key(self):
+        self.assertTrue(is_ws_origin_allowed("http://localhost:3000"))
+        self.assertTrue(is_ws_origin_allowed("http://127.0.0.1:8080"))
+        self.assertTrue(is_ws_origin_allowed("http://[::1]:5173"))
+        self.assertTrue(is_ws_origin_allowed("app://linger"))
+        self.assertTrue(is_ws_origin_allowed("tauri://localhost"))
+        self.assertTrue(is_ws_origin_allowed("file://"))
+        self.assertFalse(is_ws_origin_allowed("https://evil.example"))
+        self.assertFalse(is_ws_origin_allowed("http://192.168.1.9:8000"))
+        self.assertFalse(is_ws_origin_allowed("null"))
+        self.assertFalse(is_ws_origin_allowed(""))
+
+        for bad_origin in ("https://evil.example", "null", "http://192.168.1.9"):
+            cli = _RawWsClient("127.0.0.1", self.port)
+            try:
+                status, _hdrs, _body = cli.upgrade("/v1/realtime", headers={"Origin": bad_origin})
+                self.assertEqual(status, 403, f"expected 403 for Origin={bad_origin!r}")
+            finally:
+                cli.close()
+
+        for ok_origin in ("http://localhost:3000", "http://127.0.0.1:9999", "tauri://localhost", "app://desktop"):
+            cli = _RawWsClient("127.0.0.1", self.port)
+            try:
+                status, hdrs, _body = cli.upgrade("/v1/realtime", headers={"Origin": ok_origin})
+                self.assertEqual(status, 101, f"expected 101 for Origin={ok_origin!r}")
+                self.assertEqual(hdrs.get("sec-websocket-accept"), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                cli.send_json({"type": "session.close"})
+                closed = cli.recv_json()
+                self.assertEqual(closed["type"], "session.closed")
+            finally:
+                cli.close()
+            self._wait_duplex_idle()
+
+    def test_api_key_auth_bearer_subprotocol_and_no_query_key(self):
+        self.svc.api_key = "sk-duplex-secret-42"
+
+        # 1. Missing key -> 401
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            status, _, _ = cli.upgrade("/v1/realtime")
+            self.assertEqual(status, 401)
+        finally:
+            cli.close()
+
+        # 2. Query string key MUST be rejected -> 401
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            status, _, _ = cli.upgrade("/v1/realtime?api_key=sk-duplex-secret-42")
+            self.assertEqual(status, 401)
+        finally:
+            cli.close()
+
+        # 3. Wrong bearer subprotocol -> 401
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            status, _, _ = cli.upgrade(
+                "/v1/duplex/ws",
+                headers={"Sec-WebSocket-Protocol": "polystrata.v1, bearer.sk-wrong"},
+            )
+            self.assertEqual(status, 401)
+        finally:
+            cli.close()
+
+        # 4. Valid Sec-WebSocket-Protocol: polystrata.v1, bearer.<k> -> 101 echoing ONLY polystrata.v1
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            status, hdrs, _ = cli.upgrade(
+                "/v1/duplex/ws",
+                headers={"Sec-WebSocket-Protocol": "polystrata.v1, bearer.sk-duplex-secret-42"},
+            )
+            self.assertEqual(status, 101)
+            self.assertEqual(hdrs.get("sec-websocket-protocol"), "polystrata.v1")
+            self.assertNotIn("sk-duplex-secret-42", json.dumps(hdrs))
+            cli.send_json({"type": "session.close"})
+            self.assertEqual(cli.recv_json()["type"], "session.closed")
+        finally:
+            cli.close()
+        self._wait_duplex_idle()
+
+        # 5. Valid Authorization: Bearer <k> -> 101
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            status, _, _ = cli.upgrade(
+                "/v1/realtime",
+                headers={"Authorization": "Bearer sk-duplex-secret-42", "Origin": "https://remote.example"},
+            )
+            self.assertEqual(status, 101)
+            cli.send_json({"type": "session.close"})
+            self.assertEqual(cli.recv_json()["type"], "session.closed")
+        finally:
+            cli.close()
+        self._wait_duplex_idle()
+
+    def _wait_duplex_idle(self, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while is_duplex_active(self.svc) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(is_duplex_active(self.svc))
+
+    def test_e2e_loopback_full_duplex_listen_speak_tool_bargein_and_concurrency(self):
+        T = resolve_duplex_tokens(self.tok)
+        W = self.tok.words
+
+        script = [
+            # Unit 0 spoken: <|listen|>
+            {"tokens": [(T["<|listen|>"], 0)]},
+            # Unit 0 non-spoken: <|no_action|>
+            {"tokens": [(T["<|no_action|>"], None)]},
+            # Unit 1 spoken: <|speak|> + adversarial <think>secret</think> (must NEVER enter TTS!) + Hello world + <|chunk_eos|>
+            {
+                "tokens": [
+                    (T["<|speak|>"], 0),
+                    (T["<think>"], 1),
+                    (W["secret"], 2),
+                    (T["</think>"], 3),
+                    (W["Hello"], 4),
+                    (W[" world"], 5),
+                    (T["<|chunk_eos|>"], 6),
+                ]
+            },
+            # Unit 1 non-spoken: <think>check weather</think><tool_call>{...}</tool_call><|non_spoken_eos|>
+            {
+                "tokens": [
+                    (T["<think>"], None),
+                    (W["check weather"], None),
+                    (T["</think>"], None),
+                    (T["<tool_call>"], None),
+                    (W['{"name":"get_weather","arguments":{"city":"Tokyo"}}'], None),
+                    (T["</tool_call>"], None),
+                    (T["<|non_spoken_eos|>"], None),
+                ]
+            },
+            # Unit 2 spoken: streams 4 tokens then pauses for mid-flight barge-in STOP/cancel
+            {
+                "tokens": [
+                    (W["one"], 0),
+                    (W[" two"], 1),
+                    (W[" three"], 2),
+                    (W[" four"], 3),
+                    (W[" five"], 4),
+                    (W[" six"], 5),
+                ],
+                "wait_cancel_at": 4,
+            },
+        ]
+
+        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        omni = MockOmniSidecar(has_audio=True, has_tts=True)
+        vision_calls: list[int] = []
+
+        def mock_vision_encode(jpeg_bytes: bytes) -> tuple[bytes, int]:
+            vision_calls.append(len(jpeg_bytes))
+            # Return multi-record SVE1 to verify single 8x8 thumbnail extraction.
+            return (_make_sve1_bytes([(64, 8, 8), (64, 8, 8)], n_embd=8), 64)
+
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+        self.svc._duplex_vision_encoder = mock_vision_encode
+
+        # Pipeline `session.start` right behind HTTP Upgrade headers to test rfile pre-buffer handoff end-to-end!
+        start_payload = json.dumps({
+            "type": "session.start",
+            "system_prompt": "You are MiniCPM-o.",
+            "tools": [{"name": "get_weather", "parameters": {"type": "object"}}],
+            "enable_thinking": True,
+            "input_mode": "omni",
+            "max_spoken_tokens_per_unit": 12,
+            "max_non_spoken_tokens_per_unit": 24,
+            "unit_samples": 16000,
+            "unit_interval_ms": 5000,
+        }).encode("utf-8")
+        pipelined_start = encode_frame(OP_TEXT, start_payload, mask_key=b"\x31\x41\x59\x26")
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            status, hdrs, _ = cli.upgrade("/v1/realtime", pipelined=pipelined_start)
+            self.assertEqual(status, 101)
+            self.assertEqual(hdrs.get("sec-websocket-accept"), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+            ready = cli.recv_json()
+            self.assertEqual(ready["type"], "session.ready")
+            self.assertTrue(ready["has_audio"])
+            self.assertTrue(ready["has_tts"])
+            self.assertTrue(ready["has_vision"])
+            self.assertTrue(is_duplex_active(self.svc))
+
+            # Verify initial system prompt SFEED carries exact <|im_start|>system\n...<|im_end|>\n framing.
+            self.assertGreaterEqual(len(bridge.sfeeds), 1)
+            sys_ids = bridge.sfeeds[0]["ids"]
+            self.assertEqual(sys_ids[0], self.tok.specials["<|im_start|>"])
+            self.assertEqual(sys_ids[-2:], [self.tok.specials["<|im_end|>"], ord("\n")])
+
+            # Concurrency check while duplex session is active:
+            # 1) POST /v1/chat/completions, /v1/responses, /v1/messages return 503 + Retry-After: 1 immediately
+            for ep in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+                t0 = time.monotonic()
+                st_code, st_hdrs, st_body = self._http_call(
+                    "POST", ep, body={"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+                )
+                self.assertEqual(st_code, 503, f"{ep}: {st_body}")
+                self.assertLess(time.monotonic() - t0, 1.0)
+                lower_hdrs = {k.lower(): v for k, v in st_hdrs.items()}
+                self.assertEqual(lower_hdrs.get("retry-after"), "1")
+                parsed_err = json.loads(st_body)
+                self.assertEqual(parsed_err["error"]["message"], "full-duplex session active")
+
+            # 2) GET /status and GET /v1/models remain 200 OK without blocking
+            st_code, _, _ = self._http_call("GET", "/status")
+            self.assertEqual(st_code, 200)
+            st_code, _, _ = self._http_call("GET", "/v1/models")
+            self.assertEqual(st_code, 200)
+
+            # 3) Second concurrent WS session receives session_busy error + Close 1013
+            cli2 = _RawWsClient("127.0.0.1", self.port)
+            try:
+                st2, _, _ = cli2.upgrade("/v1/duplex/ws")
+                self.assertEqual(st2, 101)
+                err2 = cli2.recv_json()
+                self.assertEqual(err2["type"], "error")
+                self.assertEqual(err2["code"], "session_busy")
+            finally:
+                cli2.close()
+
+            # ---- Unit 0: 1s PCM16@16kHz + JPEG -> listen ----
+            pcm_1s = b"\x00\x01" * 16000
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8OLD_DROPPED\xff\xd9")
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8FRESH_JPEG_0\xff\xd9")
+            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
+
+            u0 = cli.recv_json()
+            self.assertEqual(u0["type"], "unit.state")
+            self.assertEqual(u0["unit_index"], 0)
+            self.assertEqual(u0["action"], "listen")
+            for k in ("vision", "audio", "feed", "llm", "tts", "total"):
+                self.assertIn(k, u0["timings_ms"])
+            self.assertEqual(len(vision_calls), 1)
+            self.assertEqual(len(omni.tts_calls), 0)
+
+            # Verify Unit 0 used single merged 2-span SVE1 [(64,8,8), (10,10,1)] + Canvas M-RoPE SP3D
+            unit0_feeds = [f for f in bridge.sfeeds if f["has_embeddings"]]
+            self.assertEqual(len(unit0_feeds), 1)
+            self.assertEqual(unit0_feeds[0]["sve_records"], [(64, 8, 8), (10, 10, 1)])
+            self.assertEqual(len(unit0_feeds[0]["sp3d_spans"]), 1)
+            sp0 = unit0_feeds[0]["sp3d_spans"][0]
+            self.assertEqual(sp0.n, 66)
+            self.assertEqual(sp0.after_pos, sp0.thw[0] + 9)
+
+            # ---- Unit 1: 1s PCM16 + JPEG -> speak + adversarial TTS filter + tool.call ----
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8FRESH_JPEG_1\xff\xd9")
+            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
+
+            u1_events: list[dict] = []
+            while True:
+                ev = cli.recv_json()
+                u1_events.append(ev)
+                if ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+
+            speak_deltas = [e["text"] for e in u1_events if e["type"] == "text.delta" and e["channel"] == "speak"]
+            think_deltas = [e["text"] for e in u1_events if e["type"] == "text.delta" and e["channel"] == "think"]
+            tts_events = [e for e in u1_events if e["type"] == "tts.codes"]
+            tool_events = [e for e in u1_events if e["type"] == "tool.call"]
+
+            self.assertEqual(speak_deltas, ["Hello", " world"])
+            self.assertEqual(think_deltas, ["secret", "check weather"])
+            self.assertEqual(len(tts_events), 1)
+            self.assertEqual(len(tool_events), 1)
+            self.assertEqual(tool_events[0]["name"], "get_weather")
+            self.assertEqual(tool_events[0]["arguments"], {"city": "Tokyo"})
+
+            # CRITICAL INVARIANT: single unit-batched TTS call with ONLY ordinary spoken tokens ("Hello", " world"),
+            # first chunk max_audio_toks=28 & reset=True; NEVER <|speak|>, <think>, "secret", </think>, <|chunk_eos|>,
+            # "check weather", or <tool_call>!
+            self.assertEqual(len(omni.tts_calls), 1)
+            self.assertEqual(omni.tts_calls[0]["token_ids"], [W["Hello"], W[" world"]])
+            self.assertEqual(omni.tts_calls[0]["slots"], [4, 5])
+            self.assertEqual(omni.tts_calls[0]["max_audio_toks"], 28)
+            self.assertTrue(omni.tts_calls[0]["reset"])
+
+            # ---- Unit 2: input.tool_result -> mid-flight control.barge_in ----
+            cli.send_json({
+                "type": "input.tool_result",
+                "tool_call_id": tool_events[0]["tool_call_id"],
+                "content": {"temp_c": 22},
+            })
+
+            # Wait for the 4th spoken token (" four") to arrive while mock SGEN pauses at wait_cancel_at=4
+            seen_u2_speak: list[str] = []
+            while len(seen_u2_speak) < 4:
+                ev = cli.recv_json()
+                if ev["type"] == "text.delta" and ev["unit_index"] == 2 and ev["channel"] == "speak":
+                    seen_u2_speak.append(ev["text"])
+
+            t_barge = time.monotonic()
+            cli.send_json({"type": "control.barge_in", "played_ms": 250})
+            ack = None
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "barge_in.ack":
+                    ack = ev
+                    break
+            barge_ms = (time.monotonic() - t_barge) * 1000.0
+            self.assertIsNotNone(ack)
+            self.assertTrue(ack["restored"])
+            self.assertGreater(ack["replayed_tokens"], 0)
+            self.assertLess(ack["replayed_tokens"], 6)
+            self.assertLess(barge_ms, 500.0)
+            self.assertGreaterEqual(bridge.stop_calls, 1)
+            self.assertGreaterEqual(omni.tts_resets, 1)
+            self.assertTrue(any(name == "SRESTORE" and arg["tag"] == "pre_speak" for name, arg in bridge.calls))
+            # Verify replay SFEED contained <|turn_eos|>
+            self.assertIn(T["<|turn_eos|>"], bridge.sfeeds[-1]["ids"])
+
+            # ---- Clean close ----
+            cli.send_json({"type": "session.close"})
+            closed = cli.recv_json()
+            self.assertEqual(closed["type"], "session.closed")
+        finally:
+            cli.close()
+
+        self._wait_duplex_idle()
+        self.assertTrue(bridge.closed)
+        self.assertTrue(omni.closed)
+        self.assertFalse(bridge._temp_dir.exists())
+
+    def test_abrupt_disconnect_releases_lease_and_cleans_resources(self):
+        bridge = MockPolyDuplexBridge([], tok=self.tok)
+        omni = MockOmniSidecar(has_audio=False, has_tts=False)
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        status, _, _ = cli.upgrade("/v1/realtime")
+        self.assertEqual(status, 101)
+        cli.send_json({"type": "session.start", "input_mode": "text"})
+        self.assertEqual(cli.recv_json()["type"], "session.ready")
+        self.assertTrue(is_duplex_active(self.svc))
+
+        # Abruptly drop TCP socket without sending WS Close or session.close.
+        cli.close()
+
+        self._wait_duplex_idle()
+        self.assertTrue(bridge.closed)
+        self.assertTrue(omni.closed)
+        self.assertFalse(bridge._temp_dir.exists())
+
+        # Verify HTTP inference works again immediately after lease release.
+        st_code, _, body = self._http_call(
+            "POST",
+            "/v1/chat/completions",
+            body={"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(st_code, 200, body)
+
+    def test_audio_only_batch_tts_28_then_25_no_empty_video_slot_no_non_spoken_and_no_ghost_commit(self):
+        T = resolve_duplex_tokens(self.tok)
+        W = self.tok.words
+
+        # Plain audio duplex (no tools, enable_thinking=False): only 2 spoken SGENs (no non-spoken SGEN!).
+        script = [
+            # Unit 0 spoken (first chunk of turn -> TTS batch max_audio_toks=28, reset=True)
+            {
+                "tokens": [
+                    (T["<|speak|>"], 0),
+                    (W["one"], 1),
+                    (W[" two"], 2),
+                    (W[" three"], 3),
+                    (T["<|chunk_eos|>"], 4),
+                ]
+            },
+            # Unit 1 spoken (continuation chunk -> TTS batch max_audio_toks=25, reset=False)
+            {
+                "tokens": [
+                    (W[" four"], 0),
+                    (W[" five"], 1),
+                    (T["<|turn_eos|>"], 2),
+                ]
+            },
+        ]
+
+        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        omni = MockOmniSidecar(has_audio=True, has_tts=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            status, _, _ = cli.upgrade("/v1/realtime")
+            self.assertEqual(status, 101)
+            cli.send_json({
+                "type": "session.start",
+                "system_prompt": "You are a voice assistant.",
+                "input_mode": "audio",
+                "enable_thinking": False,
+                "unit_samples": 16000,
+                "unit_interval_ms": 5000,
+            })
+            self.assertEqual(cli.recv_json()["type"], "session.ready")
+
+            # Verify system prompt framing ends with <|im_end|>\n.
+            sys_ids = bridge.sfeeds[0]["ids"]
+            self.assertEqual(sys_ids[0], self.tok.specials["<|im_start|>"])
+            self.assertEqual(sys_ids[-2:], [self.tok.specials["<|im_end|>"], ord("\n")])
+
+            # Send 16000 samples PCM16 AND immediately send unit.commit (must NOT spawn a ghost empty unit!).
+            pcm_1s = b"\x00\x01" * 16000
+            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
+            cli.send_json({"type": "unit.commit"})
+
+            u0_events: list[dict] = []
+            while True:
+                ev = cli.recv_json()
+                u0_events.append(ev)
+                if ev["type"] == "unit.state" and ev["unit_index"] == 0:
+                    break
+
+            # Verify Unit 0 audio-only SFEED has NO empty <user_video_slot>/<user_video_slot> tags.
+            u0_feed = [f for f in bridge.sfeeds if f["has_embeddings"]][0]
+            self.assertNotIn(T["<user_video_slot>"], u0_feed["ids"])
+            self.assertNotIn(T["</user_video_slot>"], u0_feed["ids"])
+            self.assertIn(T["<user_audio_slot>"], u0_feed["ids"])
+            self.assertIn(T["</user_audio_slot>"], u0_feed["ids"])
+            self.assertEqual(u0_feed["sve_records"], [(10, 10, 1)])
+
+            # Verify Unit 0 closed directly with </ai_spoken_slot></unit> (no <ai_non_spoken_slot>!).
+            u0_close = bridge.sfeeds[-1]["ids"]
+            self.assertEqual(u0_close, [T["</ai_spoken_slot>"], T["</unit>"]])
+            self.assertNotIn(T["<ai_non_spoken_slot>"], u0_close)
+
+            # Verify single batched TTS call for Unit 0: 3 spoken tokens, max_audio_toks=28, reset=True.
+            self.assertEqual(len(omni.tts_calls), 1)
+            self.assertEqual(omni.tts_calls[0]["token_ids"], [W["one"], W[" two"], W[" three"]])
+            self.assertEqual(omni.tts_calls[0]["slots"], [1, 2, 3])
+            self.assertEqual(omni.tts_calls[0]["max_audio_toks"], 28)
+            self.assertTrue(omni.tts_calls[0]["reset"])
+
+            # Send redundant unit.commit while audio buffer is empty, then send Unit 1 audio.
+            cli.send_json({"type": "unit.commit"})
+            time.sleep(0.05)
+            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
+            cli.send_json({"type": "unit.commit"})
+
+            u1_events: list[dict] = []
+            while True:
+                ev = cli.recv_json()
+                u1_events.append(ev)
+                if ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+
+            # Verify Unit 1 continuation TTS batch: 2 spoken tokens, max_audio_toks=25, reset=False.
+            self.assertEqual(len(omni.tts_calls), 2)
+            self.assertEqual(omni.tts_calls[1]["token_ids"], [W[" four"], W[" five"]])
+            self.assertEqual(omni.tts_calls[1]["slots"], [0, 1])
+            self.assertEqual(omni.tts_calls[1]["max_audio_toks"], 25)
+            self.assertFalse(omni.tts_calls[1]["reset"])
+            self.assertTrue(any(e["type"] == "turn.eos" and e["unit_index"] == 1 for e in u1_events))
+
+            # Trailing empty unit.commit must not spawn a ghost Unit 2 before session.close.
+            cli.send_json({"type": "unit.commit"})
+            time.sleep(0.05)
+            cli.send_json({"type": "session.close"})
+            closed = cli.recv_json()
+            self.assertEqual(closed["type"], "session.closed")
+        finally:
+            cli.close()
+
+        self._wait_duplex_idle()
+        # Exactly 2 SGEN calls (Unit 0 spoken + Unit 1 spoken), 0 non-spoken SGENs, 0 ghost units!
+        sgen_calls = [c for c in bridge.calls if c[0] == "SGEN"]
+        self.assertEqual(len(sgen_calls), 2)
+        self.assertEqual(len(omni.audio_calls), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
