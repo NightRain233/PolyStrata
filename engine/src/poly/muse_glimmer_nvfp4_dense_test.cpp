@@ -6,6 +6,8 @@
 #include "muse_glimmer_test_common.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
 #include "cuda_hw_topo.hpp"
+#include "draft_head_screen.hpp"
+#include "mmq_nvfp4_ada.hpp"
 #include "muse_kernels.hpp"
 #include "muse_nvfp4_dense.hpp"
 #include "qwen4_kernels.hpp"
@@ -34,119 +36,209 @@ using namespace strata::poly;
 using namespace strata::poly::muse_test;
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-void test_wave2_track3_native_nvfp4(const std::string& tmp) {
-    std::printf("[Wave 2 Track 3] Native ModelOpt QAT NVFP4 dense + embed_gather + NVFP4 DFlash-2 + caps...\n");
+float ue4m3_to_f32(uint8_t x) {
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    const uint32_t e = (x >> 3) & 0x0Fu;
+    const uint32_t m = x & 0x07u;
+    if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
+    uint32_t bits = ((e + 120u) << 23) | (m << 20);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
 
-    auto ue4m3_to_f32 = [](uint8_t x) -> float {
-        if (x == 0u || x == 0x7Fu) return 0.0f;
-        const uint32_t e = (x >> 3) & 0x0Fu;
-        const uint32_t m = x & 0x07u;
-        if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
-        uint32_t bits = ((e + 120u) << 23) | (m << 20);
-        float f = 0.0f;
-        std::memcpy(&f, &bits, 4);
-        return f;
-    };
-
-    auto f32_to_ue4m3 = [&](float v) -> uint8_t {
-        if (!(v > 0.0f)) return 0u;
-        // Exact nearest UE4M3 in 0x01..0x7E (positive only, no sign bit, no NaN 0x7F).
-        uint8_t best = 1u;
-        float best_err = std::fabs(v - ue4m3_to_f32(1u));
-        for (uint32_t c = 2u; c <= 0x7Eu; ++c) {
-            const float d = std::fabs(v - ue4m3_to_f32((uint8_t) c));
-            if (d < best_err) {
-                best_err = d;
-                best = (uint8_t) c;
-            }
+uint8_t f32_to_ue4m3(float v) {
+    if (!(v > 0.0f)) return 0u;
+    // Exact nearest UE4M3 in 0x01..0x7E (positive only, no sign bit, no NaN 0x7F).
+    uint8_t best = 1u;
+    float best_err = std::fabs(v - ue4m3_to_f32(1u));
+    for (uint32_t c = 2u; c <= 0x7Eu; ++c) {
+        const float d = std::fabs(v - ue4m3_to_f32((uint8_t) c));
+        if (d < best_err) {
+            best_err = d;
+            best = (uint8_t) c;
         }
-        return best;
-    };
+    }
+    return best;
+}
 
+uint8_t f32_to_e2m1(float v) {
+    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const float a = std::fabs(v);
+    static constexpr float kPos[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    uint8_t best = 0u;
+    float best_err = std::fabs(a - kPos[0]);
+    for (uint8_t i = 1u; i < 8u; ++i) {
+        const float d = std::fabs(a - kPos[i]);
+        if (d < best_err) {
+            best_err = d;
+            best = i;
+        }
+    }
+    return static_cast<uint8_t>(sign | best);
+}
+
+// Pack FP32 [n_out, n_in] -> ggml kTypeNVFP4 (40) split-half blocks + ModelOpt adjacent-nibble bytes + exact dequant.
+void pack_nvfp4(const std::vector<float>& vals, int n_out, int n_in, float w_scale,
+                std::vector<uint8_t>& ggml_out, std::vector<uint8_t>& mo_fp4_out,
+                std::vector<uint8_t>& mo_sf_out, std::vector<float>& deq_out) {
     static constexpr float kE2M1[16] = {
         0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
     };
-    auto f32_to_e2m1 = [](float v) -> uint8_t {
-        const uint8_t sign = (v < 0.0f) ? 8u : 0u;
-        const float a = std::fabs(v);
-        static constexpr float kPos[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-        uint8_t best = 0u;
-        float best_err = std::fabs(a - kPos[0]);
-        for (uint8_t i = 1u; i < 8u; ++i) {
-            const float d = std::fabs(a - kPos[i]);
-            if (d < best_err) {
-                best_err = d;
-                best = i;
-            }
-        }
-        return static_cast<uint8_t>(sign | best);
-    };
+    CHECK((n_in & 63) == 0, "pack_nvfp4: n_in must be a multiple of 64");
+    const int bpr = n_in / 64;
+    ggml_out.assign((size_t) n_out * (size_t) bpr * 36u, 0u);
+    mo_fp4_out.assign((size_t) n_out * (size_t) (n_in / 2), 0u);
+    mo_sf_out.assign((size_t) n_out * (size_t) (n_in / 16), 0u);
+    deq_out.assign((size_t) n_out * (size_t) n_in, 0.0f);
 
-    // Pack FP32 [n_out, n_in] -> ggml kTypeNVFP4 (40) split-half blocks + ModelOpt adjacent-nibble bytes + exact dequant.
-    auto pack_nvfp4 = [&](const std::vector<float>& vals, int n_out, int n_in, float w_scale,
-                          std::vector<uint8_t>& ggml_out, std::vector<uint8_t>& mo_fp4_out,
-                          std::vector<uint8_t>& mo_sf_out, std::vector<float>& deq_out) {
-        CHECK((n_in & 63) == 0, "pack_nvfp4: n_in must be a multiple of 64");
-        const int bpr = n_in / 64;
-        ggml_out.assign((size_t) n_out * (size_t) bpr * 36u, 0u);
-        mo_fp4_out.assign((size_t) n_out * (size_t) (n_in / 2), 0u);
-        mo_sf_out.assign((size_t) n_out * (size_t) (n_in / 16), 0u);
-        deq_out.assign((size_t) n_out * (size_t) n_in, 0.0f);
+    for (int r = 0; r < n_out; ++r) {
+        for (int g = 0; g < bpr; ++g) {
+            uint8_t* blk = ggml_out.data() + ((size_t) r * bpr + g) * 36u;
+            for (int sb = 0; sb < 4; ++sb) {
+                const float* src = vals.data() + (size_t) r * n_in + (size_t) g * 64u + (size_t) sb * 16u;
+                float amax = 0.0f;
+                for (int k = 0; k < 16; ++k) amax = std::max(amax, std::fabs(src[k]));
+                const float raw_sc = (w_scale > 0.0f) ? (amax / (6.0f * w_scale)) : 0.0f;
+                const uint8_t sc_byte = f32_to_ue4m3(raw_sc);
+                const float sc_val = ue4m3_to_f32(sc_byte);
+                const float denom = sc_val * w_scale;
+                const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                blk[sb] = sc_byte;
+                mo_sf_out[(size_t) r * (n_in / 16) + g * 4 + sb] = sc_byte;
 
-        for (int r = 0; r < n_out; ++r) {
-            for (int g = 0; g < bpr; ++g) {
-                uint8_t* blk = ggml_out.data() + ((size_t) r * bpr + g) * 36u;
-                for (int sb = 0; sb < 4; ++sb) {
-                    const float* src = vals.data() + (size_t) r * n_in + (size_t) g * 64u + (size_t) sb * 16u;
-                    float amax = 0.0f;
-                    for (int k = 0; k < 16; ++k) amax = std::max(amax, std::fabs(src[k]));
-                    const float raw_sc = (w_scale > 0.0f) ? (amax / (6.0f * w_scale)) : 0.0f;
-                    const uint8_t sc_byte = f32_to_ue4m3(raw_sc);
-                    const float sc_val = ue4m3_to_f32(sc_byte);
-                    const float denom = sc_val * w_scale;
-                    const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-                    blk[sb] = sc_byte;
-                    mo_sf_out[(size_t) r * (n_in / 16) + g * 4 + sb] = sc_byte;
-
-                    uint8_t nib[16];
-                    for (int k = 0; k < 16; ++k) {
-                        nib[k] = f32_to_e2m1(src[k] * inv);
-                        deq_out[(size_t) r * n_in + (size_t) g * 64u + (size_t) sb * 16u + k] =
-                            kE2M1[nib[k]] * sc_val * w_scale;
-                    }
-                    // ggml split-half: out[j] = lo(elem j) | hi(elem 8+j)
-                    for (int j = 0; j < 8; ++j) {
-                        blk[4 + sb * 8 + j] = (uint8_t) ((nib[j] & 0x0Fu) | ((nib[8 + j] & 0x0Fu) << 4));
-                    }
-                    // ModelOpt adjacent: out[j] = lo(elem 2j) | hi(elem 2j+1)
-                    uint8_t* mo_p = mo_fp4_out.data() + (size_t) r * (n_in / 2) + (size_t) g * 32u + (size_t) sb * 8u;
-                    for (int j = 0; j < 8; ++j) {
-                        mo_p[j] = (uint8_t) ((nib[2 * j] & 0x0Fu) | ((nib[2 * j + 1] & 0x0Fu) << 4));
-                    }
+                uint8_t nib[16];
+                for (int k = 0; k < 16; ++k) {
+                    nib[k] = f32_to_e2m1(src[k] * inv);
+                    deq_out[(size_t) r * n_in + (size_t) g * 64u + (size_t) sb * 16u + k] =
+                        kE2M1[nib[k]] * sc_val * w_scale;
+                }
+                // ggml split-half: out[j] = lo(elem j) | hi(elem 8+j)
+                for (int j = 0; j < 8; ++j) {
+                    blk[4 + sb * 8 + j] = (uint8_t) ((nib[j] & 0x0Fu) | ((nib[8 + j] & 0x0Fu) << 4));
+                }
+                // ModelOpt adjacent: out[j] = lo(elem 2j) | hi(elem 2j+1)
+                uint8_t* mo_p = mo_fp4_out.data() + (size_t) r * (n_in / 2) + (size_t) g * 32u + (size_t) sb * 8u;
+                for (int j = 0; j < 8; ++j) {
+                    mo_p[j] = (uint8_t) ((nib[2 * j] & 0x0Fu) | ((nib[2 * j + 1] & 0x0Fu) << 4));
                 }
             }
         }
+    }
+}
+
+double cos_and_stats(const std::vector<float>& a, const std::vector<float>& b,
+                     float& out_max, double& out_rel_rmse) {
+    CHECK(a.size() == b.size() && !a.empty(), "cos_and_stats size mismatch");
+    double dot = 0.0, na = 0.0, nb = 0.0, sse = 0.0;
+    float mx = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]), "non-finite value in NVFP4 comparison");
+        dot += (double) a[i] * (double) b[i];
+        na += (double) a[i] * (double) a[i];
+        nb += (double) b[i] * (double) b[i];
+        const double d = (double) a[i] - (double) b[i];
+        sse += d * d;
+        mx = std::max(mx, std::fabs(a[i] - b[i]));
+    }
+    out_max = mx;
+    out_rel_rmse = (nb > 0.0) ? std::sqrt(sse / nb) : std::sqrt(sse);
+    return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+}
+
+void write_synthetic_nvfp4_muse_gguf(const std::string& path, const MuseSpec& sp, const MuseWeights& w,
+                                     float tok_sc, float out_sc, bool with_ffn_in_scale = true,
+                                     MuseWeights* out_deq_w = nullptr) {
+    if (out_deq_w != nullptr) {
+        *out_deq_w = w;
+        out_deq_w->sp.q4_k_weights = false;
+        out_deq_w->sp.q8_weights = false;
+    }
+    const std::string pre = sp.arch + ".";
+    MiniGguf g;
+    g.add_str("general.architecture", sp.arch);
+    g.add_u32(pre + "block_count", (uint32_t) sp.n_layer);
+    g.add_u32(pre + "context_length", 512u);
+    g.add_u32(pre + "embedding_length", (uint32_t) sp.n_embd);
+    g.add_u32(pre + "feed_forward_length", (uint32_t) sp.n_ff);
+    g.add_u32(pre + "vocab_size", (uint32_t) sp.n_vocab);
+    g.add_u32(pre + "attention.head_count", (uint32_t) sp.n_head);
+    g.add_u32(pre + "attention.head_count_kv", (uint32_t) sp.n_kv);
+    g.add_u32(pre + "attention.key_length", (uint32_t) sp.head_dim);
+    g.add_u32(pre + "attention.value_length", (uint32_t) sp.head_dim);
+    g.add_f32(pre + "attention.layer_norm_rms_epsilon", sp.rms_eps);
+    g.add_u32(pre + "attention.sliding_window", (uint32_t) sp.window);
+    g.add_bool_arr(pre + "attention.sliding_window_pattern", sp.swa_pattern);
+    g.add_u32(pre + "rope.dimension_count", (uint32_t) sp.n_rot);
+    g.add_f32(pre + "rope.freq_base", sp.freq_base);
+    g.add_f32(pre + "logit_scale", sp.logit_scale);
+    g.add_f32(pre + "final_logit_softcapping", sp.softcap);
+
+    auto add_nv4_gguf = [&](const std::string& base, int n_in, int n_out, const std::vector<float>& vals,
+                            float ws, float in_sc = 0.0f, std::vector<float>* deq_dst = nullptr) {
+        std::vector<uint8_t> raw, tf, ts;
+        std::vector<float> dq;
+        pack_nvfp4(vals, n_out, n_in, ws, raw, tf, ts, dq);
+        g.add_raw_tensor(base + ".weight", {(uint64_t) n_in, (uint64_t) n_out}, 40u, std::move(raw));
+        g.add_f32_tensor(base + ".scale", {1u}, {ws});
+        if (in_sc > 0.0f) g.add_f32_tensor(base + ".in_scale", {1u}, {in_sc});
+        if (deq_dst != nullptr) *deq_dst = std::move(dq);
     };
 
-    auto cos_and_stats = [](const std::vector<float>& a, const std::vector<float>& b,
-                            float& out_max, double& out_rel_rmse) -> double {
-        CHECK(a.size() == b.size() && !a.empty(), "cos_and_stats size mismatch");
-        double dot = 0.0, na = 0.0, nb = 0.0, sse = 0.0;
-        float mx = 0.0f;
-        for (size_t i = 0; i < a.size(); ++i) {
-            CHECK(std::isfinite(a[i]) && std::isfinite(b[i]), "non-finite value in Track 3 comparison");
-            dot += (double) a[i] * (double) b[i];
-            na += (double) a[i] * (double) a[i];
-            nb += (double) b[i] * (double) b[i];
-            const double d = (double) a[i] - (double) b[i];
-            sse += d * d;
-            mx = std::max(mx, std::fabs(a[i] - b[i]));
+    add_nv4_gguf("token_embd", sp.n_embd, sp.n_vocab, w.tok_embd, tok_sc, 0.0f,
+                 out_deq_w ? &out_deq_w->tok_embd : nullptr);
+    g.add_f32_tensor("output_norm.weight", {(uint64_t) sp.n_embd}, w.out_norm);
+    add_nv4_gguf("output", sp.n_embd, sp.n_vocab, w.output, out_sc, 0.0f,
+                 out_deq_w ? &out_deq_w->output : nullptr);
+
+    const int q_dim = sp.n_head * sp.head_dim;
+    const int kv_dim = sp.n_kv * sp.head_dim;
+    const float ffn_isc = with_ffn_in_scale ? 0.0020f : 0.0f;
+    for (int il = 0; il < sp.n_layer; ++il) {
+        const auto& L = w.layers[(size_t) il];
+        auto* DL = out_deq_w ? &out_deq_w->layers[(size_t) il] : nullptr;
+        const std::string p = "blk." + std::to_string(il) + ".";
+        g.add_f32_tensor(p + "attn_norm.weight", {(uint64_t) sp.n_embd}, L.attn_norm);
+        g.add_f32_tensor(p + "post_attention_norm.weight", {(uint64_t) sp.n_embd}, L.post_attn);
+        g.add_f32_tensor(p + "ffn_norm.weight", {(uint64_t) sp.n_embd}, L.ffn_norm);
+        g.add_f32_tensor(p + "post_ffw_norm.weight", {(uint64_t) sp.n_embd}, L.post_ffn);
+        g.add_f32_tensor(p + "attn_q_norm.weight", {(uint64_t) sp.head_dim}, L.q_norm);
+        g.add_f32_tensor(p + "attn_k_norm.weight", {(uint64_t) sp.head_dim}, L.k_norm);
+        const float ws_qkvg = 0.00121f + 0.0001f * (float) il;
+        const float ws_gu = 0.00151f + 0.0001f * (float) il;
+        if (sp.fused_qkv) {
+            std::vector<float> qkv;
+            qkv.reserve(L.wq.size() + L.wk.size() + L.wv.size());
+            qkv.insert(qkv.end(), L.wq.begin(), L.wq.end());
+            qkv.insert(qkv.end(), L.wk.begin(), L.wk.end());
+            qkv.insert(qkv.end(), L.wv.begin(), L.wv.end());
+            std::vector<float> dq_qkv;
+            add_nv4_gguf(p + "attn_qkv", sp.n_embd, q_dim + 2 * kv_dim, qkv, ws_qkvg, 0.0f,
+                         DL ? &dq_qkv : nullptr);
+            if (DL != nullptr) {
+                const size_t qn = L.wq.size();
+                const size_t kvn = L.wk.size();
+                DL->wq.assign(dq_qkv.begin(), dq_qkv.begin() + (ptrdiff_t) qn);
+                DL->wk.assign(dq_qkv.begin() + (ptrdiff_t) qn, dq_qkv.begin() + (ptrdiff_t) (qn + kvn));
+                DL->wv.assign(dq_qkv.begin() + (ptrdiff_t) (qn + kvn), dq_qkv.end());
+            }
+        } else {
+            add_nv4_gguf(p + "attn_q", sp.n_embd, q_dim, L.wq, ws_qkvg, 0.0f, DL ? &DL->wq : nullptr);
+            add_nv4_gguf(p + "attn_k", sp.n_embd, kv_dim, L.wk, ws_qkvg, 0.0f, DL ? &DL->wk : nullptr);
+            add_nv4_gguf(p + "attn_v", sp.n_embd, kv_dim, L.wv, ws_qkvg, 0.0f, DL ? &DL->wv : nullptr);
         }
-        out_max = mx;
-        out_rel_rmse = (nb > 0.0) ? std::sqrt(sse / nb) : std::sqrt(sse);
-        return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
-    };
+        add_nv4_gguf(p + "attn_gate", sp.n_embd, q_dim, L.wgate, ws_qkvg, 0.0f, DL ? &DL->wgate : nullptr);
+        add_nv4_gguf(p + "attn_output", q_dim, sp.n_embd, L.wo, 0.00131f, 0.0f, DL ? &DL->wo : nullptr);
+        add_nv4_gguf(p + "ffn_gate", sp.n_embd, sp.n_ff, L.ffn_gate, ws_gu, ffn_isc, DL ? &DL->ffn_gate : nullptr);
+        add_nv4_gguf(p + "ffn_up", sp.n_embd, sp.n_ff, L.ffn_up, ws_gu, ffn_isc, DL ? &DL->ffn_up : nullptr);
+        add_nv4_gguf(p + "ffn_down", sp.n_ff, sp.n_embd, L.ffn_down, 0.00141f, ffn_isc, DL ? &DL->ffn_down : nullptr);
+    }
+    g.write(path);
+}
+
+void test_wave2_track3_native_nvfp4(const std::string& tmp) {
+    std::printf("[Wave 2 Track 3] Native ModelOpt QAT NVFP4 dense + embed_gather + NVFP4 DFlash-2 + caps...\n");
 
     // ---- Track3-2: kTypeNVFP4 (40) GPU embed_gather (cuda_embed_gather in muse_kernels_norm.cu) with scale != 1 ----
     // Note: q4_embed_gather lives in qwen4.cu (held at 0-byte diff vs origin/main); Engine routes tok_type == 40u to
@@ -1305,65 +1397,7 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
         const float tok_sc = 0.00109f;
         const float out_sc = 0.00137f;
         const std::string gguf_nv4 = join_path(tmp, "muse_wave2_track3_nvfp4.gguf");
-        {
-            const std::string pre = sp.arch + ".";
-            MiniGguf g;
-            g.add_str("general.architecture", sp.arch);
-            g.add_u32(pre + "block_count", (uint32_t) sp.n_layer);
-            g.add_u32(pre + "context_length", 512u);
-            g.add_u32(pre + "embedding_length", (uint32_t) sp.n_embd);
-            g.add_u32(pre + "feed_forward_length", (uint32_t) sp.n_ff);
-            g.add_u32(pre + "vocab_size", (uint32_t) sp.n_vocab);
-            g.add_u32(pre + "attention.head_count", (uint32_t) sp.n_head);
-            g.add_u32(pre + "attention.head_count_kv", (uint32_t) sp.n_kv);
-            g.add_u32(pre + "attention.key_length", (uint32_t) sp.head_dim);
-            g.add_u32(pre + "attention.value_length", (uint32_t) sp.head_dim);
-            g.add_f32(pre + "attention.layer_norm_rms_epsilon", sp.rms_eps);
-            g.add_u32(pre + "attention.sliding_window", (uint32_t) sp.window);
-            g.add_bool_arr(pre + "attention.sliding_window_pattern", sp.swa_pattern);
-            g.add_u32(pre + "rope.dimension_count", (uint32_t) sp.n_rot);
-            g.add_f32(pre + "rope.freq_base", sp.freq_base);
-            g.add_f32(pre + "logit_scale", sp.logit_scale);
-            g.add_f32(pre + "final_logit_softcapping", sp.softcap);
-
-            auto add_nv4_gguf = [&](const std::string& base, int n_in, int n_out, const std::vector<float>& vals,
-                                    float ws, float in_sc = 0.0f) {
-                std::vector<uint8_t> raw, tf, ts;
-                std::vector<float> dq;
-                pack_nvfp4(vals, n_out, n_in, ws, raw, tf, ts, dq);
-                g.add_raw_tensor(base + ".weight", {(uint64_t) n_in, (uint64_t) n_out}, 40u, std::move(raw));
-                g.add_f32_tensor(base + ".scale", {1u}, {ws});
-                if (in_sc > 0.0f) g.add_f32_tensor(base + ".in_scale", {1u}, {in_sc});
-            };
-
-            add_nv4_gguf("token_embd", sp.n_embd, sp.n_vocab, w.tok_embd, tok_sc);
-            g.add_f32_tensor("output_norm.weight", {(uint64_t) sp.n_embd}, w.out_norm);
-            add_nv4_gguf("output", sp.n_embd, sp.n_vocab, w.output, out_sc);
-
-            const int q_dim = sp.n_head * sp.head_dim;
-            const int kv_dim = sp.n_kv * sp.head_dim;
-            for (int il = 0; il < sp.n_layer; ++il) {
-                const auto& L = w.layers[(size_t) il];
-                const std::string p = "blk." + std::to_string(il) + ".";
-                g.add_f32_tensor(p + "attn_norm.weight", {(uint64_t) sp.n_embd}, L.attn_norm);
-                g.add_f32_tensor(p + "post_attention_norm.weight", {(uint64_t) sp.n_embd}, L.post_attn);
-                g.add_f32_tensor(p + "ffn_norm.weight", {(uint64_t) sp.n_embd}, L.ffn_norm);
-                g.add_f32_tensor(p + "post_ffw_norm.weight", {(uint64_t) sp.n_embd}, L.post_ffn);
-                g.add_f32_tensor(p + "attn_q_norm.weight", {(uint64_t) sp.head_dim}, L.q_norm);
-                g.add_f32_tensor(p + "attn_k_norm.weight", {(uint64_t) sp.head_dim}, L.k_norm);
-                const float ws_qkvg = 0.00121f + 0.0001f * (float) il;
-                const float ws_gu = 0.00151f + 0.0001f * (float) il;
-                add_nv4_gguf(p + "attn_q", sp.n_embd, q_dim, L.wq, ws_qkvg);
-                add_nv4_gguf(p + "attn_k", sp.n_embd, kv_dim, L.wk, ws_qkvg);
-                add_nv4_gguf(p + "attn_v", sp.n_embd, kv_dim, L.wv, ws_qkvg);
-                add_nv4_gguf(p + "attn_gate", sp.n_embd, q_dim, L.wgate, ws_qkvg);
-                add_nv4_gguf(p + "attn_output", q_dim, sp.n_embd, L.wo, 0.00131f);
-                add_nv4_gguf(p + "ffn_gate", sp.n_embd, sp.n_ff, L.ffn_gate, ws_gu, 0.0020f);
-                add_nv4_gguf(p + "ffn_up", sp.n_embd, sp.n_ff, L.ffn_up, ws_gu, 0.0020f);
-                add_nv4_gguf(p + "ffn_down", sp.n_ff, sp.n_embd, L.ffn_down, 0.00141f, 0.0020f);
-            }
-            g.write(gguf_nv4);
-        }
+        write_synthetic_nvfp4_muse_gguf(gguf_nv4, sp, w, tok_sc, out_sc, /*with_ffn_in_scale=*/true);
 
         if (muse_nvfp4_dense::device_supported(0)) {
             MuseGlimmer::set_cuda_batch_df2_for_test(1);
@@ -1898,14 +1932,981 @@ void test_wave2_track4_step_df2_taps(const std::string& tmp) {
     std::printf("  [Track4 step() DF2 tap preservation + co_df2 partial-cap + oversized flush/abort trim] seq0_vs_seq1_prob=%.3e replay2_prob=%.3e partial_keep_prob=%.3e fallback_ok PASS\n",
                 max_seq01_prob_diff, worst_replay_diff, max_partial_prob_diff);
 }
+
+void test_ada_sm89_nvfp4_dense(const std::string& tmp) {
+    std::printf("[Ada sm_89 NVFP4 dense] Policy rollback + exact FP32 ref + mixed-quant + fused-QKV + pack + DF2...\n");
+
+    struct AdaGuard {
+        ~AdaGuard() {
+            nvfp4_ada::set_override(-1);
+            muse_nvfp4_dense::set_enabled_for_test(-1);
+            MuseGlimmer::set_cuda_batch_df2_for_test(-1);
+            MuseGlimmer::set_cuda_batch_df2_caps_for_test(-1, -1, -1);
+            MuseGlimmer::set_pack_prefill_for_test(-1);
+        }
+    } guard;
+
+    // 1. Policy rollback checks via nvfp4_ada::resolve_active() (pure; runs on every GPU).
+    {
+        cuda_detail::CudaTierDefaults d_on{};
+        d_on.nvfp4_gpu_group = true;
+        d_on.nvfp4_fast = true;
+        cuda_detail::CudaTierDefaults d_off{};
+        d_off.nvfp4_gpu_group = false;
+        d_off.nvfp4_fast = false;
+
+        CHECK(!nvfp4_ada::resolve_active(-1, "w4a16", "0", true, true, false, d_on),
+              "Ada resolve_active: fast_env=0 must roll back even with prefill_env=w4a16");
+        CHECK(!nvfp4_ada::resolve_active(-1, "", "0", true, true, false, d_on),
+              "Ada resolve_active: fast_env=0 must roll back with blank prefill_env");
+        CHECK(!nvfp4_ada::resolve_active(-1, "", "", false, true, false, d_on),
+              "Ada resolve_active: autotune_on=false with blank prefill_env must return false");
+        CHECK(!nvfp4_ada::resolve_active(-1, nullptr, nullptr, false, true, false, d_on),
+              "Ada resolve_active: autotune_on=false with null prefill_env must return false");
+        CHECK(nvfp4_ada::resolve_active(-1, "w4a16", nullptr, false, true, false, d_off),
+              "Ada resolve_active: prefill_env=w4a16 must return true when device_ok && !x2_built");
+        CHECK(!nvfp4_ada::resolve_active(-1, "w4a16", nullptr, true, false, false, d_on),
+              "Ada resolve_active: must fail closed when !device_ok");
+        CHECK(!nvfp4_ada::resolve_active(-1, "w4a16", nullptr, true, true, true, d_on),
+              "Ada resolve_active: must fail closed when x2_built");
+        CHECK(!nvfp4_ada::resolve_active(-1, "off", nullptr, true, true, false, d_on),
+              "Ada resolve_active: non-w4a16 prefill_env must return false");
+        CHECK(nvfp4_ada::resolve_active(1, nullptr, "0", false, true, false, d_off),
+              "Ada resolve_active: override=1 must activate on supported Ada");
+        CHECK(!nvfp4_ada::resolve_active(0, "w4a16", nullptr, true, true, false, d_on),
+              "Ada resolve_active: override=0 must force off");
+        CHECK(!nvfp4_ada::resolve_active(1, nullptr, nullptr, true, false, false, d_on),
+              "Ada resolve_active: override=1 must fail closed when !device_ok");
+    }
+
+    // Build synthetic all-kTypeNVFP4 MuseGlimmer GGUF (n_layer=2 SWA+Global, n_embd=256, n_head=2, n_kv=1,
+    // head_dim=128, n_ff=512, n_vocab=256, non-trivial w_scale != 1.0f on ALL weights including output & token_embd)
+    // alongside an exact-dequantized FP32 reference GGUF.
+    MuseSpec sp;
+    sp.n_layer = 2;
+    sp.n_embd = 256;
+    sp.n_ff = 512;
+    sp.n_head = 2;
+    sp.n_kv = 1;
+    sp.head_dim = 128;
+    sp.n_rot = 128;
+    sp.n_vocab = 256;
+    sp.window = 16;
+    sp.swa_pattern = {1, 0};
+    const MuseWeights w = generate_muse_weights(sp, 41001u);
+    MuseWeights deq_w;
+    const std::string gguf_nv4 = join_path(tmp, "muse_ada_sm89_nvfp4.gguf");
+    const std::string gguf_fp32_ref = join_path(tmp, "muse_ada_sm89_fp32_ref.gguf");
+    write_synthetic_nvfp4_muse_gguf(gguf_nv4, sp, w, /*tok_sc=*/0.00113f, /*out_sc=*/0.00137f,
+                                    /*with_ffn_in_scale=*/false, &deq_w);
+    write_muse_gguf(gguf_fp32_ref, deq_w);
+
+    if (!nvfp4_ada::device_supported(0)) {
+        std::printf("[Ada sm_89 NVFP4 dense] SKIP (not sm_89)\n");
+        nvfp4_ada::set_override(1);
+        muse_nvfp4_dense::set_enabled_for_test(0);
+        Options opt;
+        opt.model = gguf_nv4;
+        opt.max_context = 256;
+        opt.prompt_batch = 64;
+        opt.batch = 0;
+        opt.kv_format = KvFmt::kFp16;
+        opt.graphs = false;
+        auto eng = Engine::open(opt);
+        auto* mg = dynamic_cast<MuseGlimmer*>(eng.get());
+        CHECK(mg != nullptr, "Ada skip check: expected MuseGlimmer");
+        CHECK(!mg->nvfp4_ada_dense_active(),
+              "Ada fail-closed: non-sm_89 GPU must report !nvfp4_ada_dense_active()");
+        return;
+    }
+
+    // 2. Live default-OFF, --dump-layers, and cross-engine latch isolation checks on sm_89.
+    {
+        Options opt_gate;
+        opt_gate.model = gguf_nv4;
+        opt_gate.max_context = 256;
+        opt_gate.prompt_batch = 64;
+        opt_gate.batch = 0;
+        opt_gate.kv_format = KvFmt::kFp16;
+        opt_gate.graphs = false;
+
+        const char* pf_env = std::getenv("STRATA_PREFILL_NVFP4");
+        if (!pf_env || std::strcmp(pf_env, "w4a16") != 0) {
+            nvfp4_ada::set_override(-1);
+            auto eng_def = Engine::open(opt_gate);
+            auto* mg_def = dynamic_cast<MuseGlimmer*>(eng_def.get());
+            CHECK(mg_def != nullptr && !mg_def->nvfp4_ada_dense_active(),
+                  "Ada live default-OFF: unset/non-w4a16 must keep nvfp4_ada_dense_active() == false");
+        }
+
+        nvfp4_ada::set_override(1);
+        Options opt_dump = opt_gate;
+        opt_dump.dump = true;
+        auto eng_dump = Engine::open(opt_dump);
+        auto* mg_dump = dynamic_cast<MuseGlimmer*>(eng_dump.get());
+        CHECK(mg_dump != nullptr && !mg_dump->nvfp4_ada_dense_active(),
+              "Ada --dump-layers: opt.dump=true must keep nvfp4_ada_dense_active() == false");
+
+        auto eng_latch = Engine::open(opt_gate);
+        auto* mg_latch = dynamic_cast<MuseGlimmer*>(eng_latch.get());
+        CHECK(mg_latch != nullptr && mg_latch->nvfp4_ada_dense_active(),
+              "Ada latch: override(1) engine must open with nvfp4_ada_dense_active() == true");
+        nvfp4_ada::set_override(0);
+        CHECK(mg_latch->nvfp4_ada_dense_active(),
+              "Ada latch: post-open override(0) mutation must not flip latched nvfp4_ada_dense_active()");
+        std::printf("  [Ada sm_89 default-OFF + --dump-layers + cross-engine latch] PASS\n");
+    }
+
+    auto check_logits = [](const std::vector<float>& got, const std::vector<float>& ref,
+                           int n_rows, int n_vocab, double min_cos, double max_rel_rmse, float max_abs_lim,
+                           const char* tag, bool require_top1 = true) {
+        CHECK(got.size() == (size_t) n_rows * (size_t) n_vocab && ref.size() == got.size(),
+              "Ada check_logits size mismatch");
+        float worst_max = 0.0f;
+        double worst_cos = 1.0;
+        double worst_rr = 0.0;
+        int top1_ok = 0;
+        for (int r = 0; r < n_rows; ++r) {
+            const size_t off = (size_t) r * (size_t) n_vocab;
+            std::vector<float> gr(got.begin() + (ptrdiff_t) off, got.begin() + (ptrdiff_t) (off + (size_t) n_vocab));
+            std::vector<float> rr(ref.begin() + (ptrdiff_t) off, ref.begin() + (ptrdiff_t) (off + (size_t) n_vocab));
+            float mx = 0.0f;
+            double rel_rmse = 0.0;
+            const double c = cos_and_stats(gr, rr, mx, rel_rmse);
+            worst_max = std::max(worst_max, mx);
+            worst_cos = std::min(worst_cos, c);
+            worst_rr = std::max(worst_rr, rel_rmse);
+            const int32_t gt = argmax_of(gr);
+            const int32_t rt = argmax_of(rr);
+            if (gt == rt) ++top1_ok;
+            if (!(c > min_cos && rel_rmse < max_rel_rmse && mx < max_abs_lim && (!require_top1 || gt == rt))) {
+                std::fprintf(stderr,
+                             "Ada sm_89 parity FAIL [%s row=%d]: cos=%.7f (min=%.5f) rel_rmse=%.5f (max=%.4f) "
+                             "max_abs=%.6e (lim=%.3e) top1=%d vs %d\n",
+                             tag, r, c, min_cos, rel_rmse, max_rel_rmse, mx, max_abs_lim, (int) gt, (int) rt);
+            }
+            CHECK(c > min_cos, "Ada sm_89 logit cosine below threshold");
+            CHECK(rel_rmse < max_rel_rmse, "Ada sm_89 logit rel_rmse exceeded threshold");
+            CHECK(mx < max_abs_lim, "Ada sm_89 logit max_abs exceeded threshold");
+            if (require_top1) CHECK(gt == rt, "Ada sm_89 top-1 token mismatch");
+        }
+        std::printf("  [Ada %s] rows=%d cos=%.7f rel_rmse=%.4e max_abs=%.3e top1=%d/%d PASS\n",
+                    tag, n_rows, worst_cos, worst_rr, worst_max, top1_ok, n_rows);
+    };
+
+    std::vector<int32_t> prompt64(64), prompt128(128), prompt20(20);
+    for (int i = 0; i < 64; ++i) prompt64[(size_t) i] = (int32_t) ((i * 17 + 3) % (sp.n_vocab - 2) + 1);
+    for (int i = 0; i < 128; ++i) prompt128[(size_t) i] = (int32_t) ((i * 19 + 5) % (sp.n_vocab - 2) + 1);
+    for (int i = 0; i < 20; ++i) prompt20[(size_t) i] = (int32_t) ((i * 13 + 7) % (sp.n_vocab - 2) + 1);
+    const int32_t dec_t1 = 41, dec_t2 = 73, dec_t3 = 109;
+    int32_t win16_a[16], win16_b[16];
+    for (int i = 0; i < 16; ++i) {
+        win16_a[i] = (int32_t) ((i * 11 + 29) % (sp.n_vocab - 2) + 1);
+        win16_b[i] = (int32_t) ((i * 23 + 61) % (sp.n_vocab - 2) + 1);
+    }
+    const int seqs2[2] = {0, 1};
+    const int seqs4[4] = {0, 1, 2, 3};
+    const int32_t st2_a[2] = {15, 57};
+    const int32_t st2_b[2] = {89, 131};
+    const int32_t st4_a[4] = {21, 63, 105, 147};
+    const int32_t st4_b[4] = {33, 75, 117, 159};
+
+    struct MuseAdaRun {
+        std::vector<float> m1_eager, m1_det_eager, m1_det_g1;
+        std::vector<float> m1_g1, m1_g2, m1_g3;
+        std::vector<float> prefill128;
+        std::vector<float> w4_r1, w4_r2, w8_r1, w8_r2, w16_r1, w16_r2;
+        std::vector<float> step2_a, step2_b, step4_a, step4_b;
+        int64_t graph_hits_m1 = 0;
+        int64_t graph_hits_win = 0;
+    };
+
+    auto run_muse = [&](const std::string& model_path, bool expect_ada, int ov, MuseAdaRun& out) {
+        nvfp4_ada::set_override(ov);
+
+        Options opt;
+        opt.model = model_path;
+        opt.max_context = 512;
+        opt.prompt_batch = 128;
+        opt.batch = 4;
+        opt.kv_format = KvFmt::kFp16;
+        opt.window = 16;
+        opt.draft = false;
+        opt.graphs = true;
+
+        auto eng = Engine::open(opt);
+        auto* mg = dynamic_cast<MuseGlimmer*>(eng.get());
+        CHECK(mg != nullptr, "Ada MuseGlimmer open failed");
+        CHECK(mg->nvfp4_ada_dense_active() == expect_ada, "Ada nvfp4_ada_dense_active() state mismatch");
+
+        // Prefill M=64 (read) + Decode M=1 CUDA Graph capture & replay
+        eng->bind(0);
+        eng->reset();
+        CHECK(eng->read(prompt64.data(), 64), "Ada read(64) failed");
+        eng->end_read();
+        eng->eval(&dec_t1, 1, true);
+        out.m1_g1 = read_logits(*eng);
+        eng->eval(&dec_t2, 1, true);
+        out.m1_g2 = read_logits(*eng);
+        eng->eval(&dec_t3, 1, true);
+        out.m1_g3 = read_logits(*eng);
+        out.graph_hits_m1 = eng->stats().graph_hits;
+
+        // Prefill M=128 (read, triggers 128x64 Ada TC tile)
+        eng->bind(0);
+        eng->reset();
+        CHECK(eng->read(prompt128.data(), 128), "Ada read(128) failed");
+        eng->end_read();
+        eng->eval(&dec_t1, 1, true);
+        out.prefill128 = read_logits(*eng);
+
+        // Window verify M=4 (GEMV boundary), M=8 & M=16 (64x16 TC tile), capture + replay
+        auto run_win = [&](int t, std::vector<float>& r1, std::vector<float>& r2) {
+            eng->bind(0);
+            eng->reset();
+            CHECK(eng->read(prompt20.data(), 20), "Ada win read(20) failed");
+            eng->end_read();
+            eng->window(win16_a, t);
+            r1.clear();
+            for (int i = 0; i < t; ++i) {
+                const auto li = read_logits_of(*eng, i);
+                r1.insert(r1.end(), li.begin(), li.end());
+            }
+            eng->keep(2);
+            eng->window(win16_b, t);
+            r2.clear();
+            for (int i = 0; i < t; ++i) {
+                const auto li = read_logits_of(*eng, i);
+                r2.insert(r2.end(), li.begin(), li.end());
+            }
+            eng->keep(1);
+        };
+        run_win(4, out.w4_r1, out.w4_r2);
+        run_win(8, out.w8_r1, out.w8_r2);
+        run_win(16, out.w16_r1, out.w16_r2);
+        out.graph_hits_win = eng->stats().graph_hits;
+
+        // Batch step() across 2 sequences (M=2) and 4 sequences (M=4), capture + replay
+        eng->bind(0);
+        eng->reset();
+        CHECK(eng->read(prompt20.data(), 20), "Ada step read(20) failed");
+        eng->end_read();
+        eng->copy_seq_many(0, {1, 2, 3});
+        auto collect_step = [&](const int* sq, const int32_t* tk, int m, std::vector<float>& dst) {
+            eng->step(sq, tk, m);
+            dst.clear();
+            for (int i = 0; i < m; ++i) {
+                const auto li = read_logits_of(*eng, i);
+                dst.insert(dst.end(), li.begin(), li.end());
+            }
+        };
+        collect_step(seqs2, st2_a, 2, out.step2_a);
+        collect_step(seqs2, st2_b, 2, out.step2_b);
+        collect_step(seqs4, st4_a, 4, out.step4_a);
+        collect_step(seqs4, st4_b, 4, out.step4_b);
+
+        // Deterministic M=4 prefill (zero split-K atomicAdd) -> M=1 CUDA Graph vs eager must be 0-ULP (<1e-6).
+        eng->bind(0);
+        eng->reset();
+        CHECK(eng->read(prompt64.data(), 4), "Ada det read(4) failed");
+        eng->end_read();
+        eng->eval(&dec_t1, 1, true);
+        out.m1_det_g1 = read_logits(*eng);
+
+        // Eager M=1 decode (opt.graphs = false)
+        Options opt_e = opt;
+        opt_e.graphs = false;
+        opt_e.batch = 0;
+        auto eng_e = Engine::open(opt_e);
+        auto* mg_e = dynamic_cast<MuseGlimmer*>(eng_e.get());
+        CHECK(mg_e != nullptr && mg_e->nvfp4_ada_dense_active() == expect_ada,
+              "Ada eager MuseGlimmer state mismatch");
+        eng_e->bind(0);
+        eng_e->reset();
+        CHECK(eng_e->read(prompt64.data(), 64), "Ada eager read(64) failed");
+        eng_e->end_read();
+        eng_e->eval(&dec_t1, 1, true);
+        out.m1_eager = read_logits(*eng_e);
+        eng_e->bind(0);
+        eng_e->reset();
+        CHECK(eng_e->read(prompt64.data(), 4), "Ada det eager read(4) failed");
+        eng_e->end_read();
+        eng_e->eval(&dec_t1, 1, true);
+        out.m1_det_eager = read_logits(*eng_e);
+    };
+
+    // 3. Three-way parity: Exact FP32 ref vs NVFP4 override(0) (Q8_1) vs NVFP4 override(1) (Ada W4A16 TC).
+    MuseAdaRun ref_run, base_run, ada_run;
+    run_muse(gguf_fp32_ref, /*expect_ada=*/false, /*ov=*/0, ref_run);
+    run_muse(gguf_nv4, /*expect_ada=*/false, /*ov=*/0, base_run);
+    run_muse(gguf_nv4, /*expect_ada=*/true, /*ov=*/1, ada_run);
+
+    CHECK(ada_run.graph_hits_m1 > 0, "Ada M=1 decode must hit captured CUDA Graph (graph_hits > 0)");
+    CHECK(ada_run.graph_hits_win > ada_run.graph_hits_m1,
+          "Ada window verify must hit captured CUDA Graph");
+    const float d_ada_det_ge = max_abs_diff_f32(ada_run.m1_det_eager, ada_run.m1_det_g1);
+    const float d_ada_ge = max_abs_diff_f32(ada_run.m1_eager, ada_run.m1_g1);
+    CHECK(d_ada_det_ge < 1e-6f, "Ada M=1 CUDA Graph must match Ada M=1 eager bit-tight after deterministic read(4)");
+    // read(64) uses split-K FP32 atomicAdd before FP16 KV store (up to 1 FP16 KV ULP tie flip).
+    CHECK(d_ada_ge < 2e-3f, "Ada M=1 CUDA Graph after split-K read(64) diverged from eager");
+    std::printf("  [Ada M=1 Graph vs eager] det_read4_diff=%.3e splitk_read64_diff=%.3e PASS\n",
+                d_ada_det_ge, d_ada_ge);
+
+    auto check_pair = [&](const std::vector<float>& got, const std::vector<float>& ref_fp32,
+                          const std::vector<float>& base_q8, int rows, const char* name) {
+        const std::string tag_fp32 = std::string(name) + " vs FP32_ref";
+        const std::string tag_q8 = std::string(name) + " vs Q8_1_base";
+        check_logits(got, ref_fp32, rows, sp.n_vocab, 0.99995, 0.015, 5e-3f, tag_fp32.c_str(), /*require_top1=*/true);
+        check_logits(got, base_q8, rows, sp.n_vocab, 0.999, 0.025, 5e-2f, tag_q8.c_str(), /*require_top1=*/false);
+    };
+    check_pair(ada_run.m1_eager, ref_run.m1_eager, base_run.m1_eager, 1, "prefill64+M1_eager");
+    check_pair(ada_run.m1_g1, ref_run.m1_g1, base_run.m1_g1, 1, "prefill64+M1_graph1");
+    check_pair(ada_run.m1_g2, ref_run.m1_g2, base_run.m1_g2, 1, "prefill64+M1_graph2");
+    check_pair(ada_run.m1_g3, ref_run.m1_g3, base_run.m1_g3, 1, "prefill64+M1_graph3");
+    check_pair(ada_run.prefill128, ref_run.prefill128, base_run.prefill128, 1, "prefill128_tc128x64");
+    check_pair(ada_run.w4_r1, ref_run.w4_r1, base_run.w4_r1, 4, "window_M4_r1");
+    check_pair(ada_run.w4_r2, ref_run.w4_r2, base_run.w4_r2, 4, "window_M4_r2_graph");
+    check_pair(ada_run.w8_r1, ref_run.w8_r1, base_run.w8_r1, 8, "window_M8_r1");
+    check_pair(ada_run.w8_r2, ref_run.w8_r2, base_run.w8_r2, 8, "window_M8_r2_graph");
+    check_pair(ada_run.w16_r1, ref_run.w16_r1, base_run.w16_r1, 16, "window_M16_r1");
+    check_pair(ada_run.w16_r2, ref_run.w16_r2, base_run.w16_r2, 16, "window_M16_r2_graph");
+    check_pair(ada_run.step2_a, ref_run.step2_a, base_run.step2_a, 2, "step_M2_r1");
+    check_pair(ada_run.step2_b, ref_run.step2_b, base_run.step2_b, 2, "step_M2_r2_graph");
+    check_pair(ada_run.step4_a, ref_run.step4_a, base_run.step4_a, 4, "step_M4_r1");
+    check_pair(ada_run.step4_b, ref_run.step4_b, base_run.step4_b, 4, "step_M4_r2_graph");
+
+    // 4. DFlash2 bind_head(type=40) + non-tautological bind_head_gemm_fn (solo + batch_slots CUDA Graph,
+    //    hit-count checks, false-return fallback bit-exactness, rebind clearing, and E2E MuseGlimmer::on_loaded).
+    {
+        constexpr int H = 512;
+        constexpr int V = 256;
+        constexpr int B = 16;
+        constexpr int ND = B - 1;
+        const std::vector<int> taps = {0, 1};
+        const int tap_n = (int) taps.size() * H;
+        const std::string df2_dir = join_path(tmp, "ada_sm89_df2_bf16");
+        build_synthetic_df2_dir(df2_dir, H, V, B, taps, 44001u, nullptr,
+                                /*num_heads=*/4, /*num_kv_heads=*/2, /*inter=*/512, /*grp=*/32,
+                                /*sliding_window=*/128);
+
+        const float tok_sc = 0.00111f;
+        const float head_sc = 0.00137f;
+        const auto h_emb = make_weights((size_t) V * H, 44101u, 0.30f);
+        const auto h_hd = make_weights((size_t) V * H, 44102u, 0.12f);
+        std::vector<uint8_t> g_emb, g_hd, tf, ts;
+        std::vector<float> dq_emb, dq_hd;
+        pack_nvfp4(h_emb, V, H, tok_sc, g_emb, tf, ts, dq_emb);
+        pack_nvfp4(h_hd, V, H, head_sc, g_hd, tf, ts, dq_hd);
+
+        void *d_emb = nullptr, *d_head = nullptr, *d_head_f32 = nullptr;
+        float *d_pfx = nullptr, *d_s0 = nullptr, *d_s1 = nullptr;
+        const auto h_pfx = make_weights((size_t) 16 * tap_n, 44201u, 0.2f);
+        const auto h_n1 = make_weights((size_t) 4 * tap_n, 44202u, 0.2f);
+        const auto h_n2 = make_weights((size_t) 2 * tap_n, 44203u, 0.2f);
+        const auto h_s0 = make_weights((size_t) 4 * tap_n, 44204u, 0.2f);
+        const auto h_s1 = make_weights((size_t) 4 * tap_n, 44205u, 0.2f);
+        const size_t emb_row_b = (size_t) (H / 64) * 36u;
+
+        CHECK(cudaMalloc(&d_emb, g_emb.size()) == cudaSuccess &&
+                  cudaMalloc(&d_head, g_hd.size()) == cudaSuccess &&
+                  cudaMalloc(&d_head_f32, dq_hd.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&d_pfx, h_pfx.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&d_s0, h_s0.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&d_s1, h_s1.size() * sizeof(float)) == cudaSuccess,
+              "Ada DF2 cudaMalloc");
+        CHECK(h2d_sync(d_emb, g_emb.data(), g_emb.size()) &&
+                  h2d_sync(d_head, g_hd.data(), g_hd.size()) &&
+                  h2d_sync(d_head_f32, dq_hd.data(), dq_hd.size() * sizeof(float)) &&
+                  h2d_sync(d_pfx, h_pfx.data(), h_pfx.size() * sizeof(float)) &&
+                  h2d_sync(d_s0, h_s0.data(), h_s0.size() * sizeof(float)) &&
+                  h2d_sync(d_s1, h_s1.data(), h_s1.size() * sizeof(float)),
+              "Ada DF2 H2D");
+
+        struct Df2AdaRun {
+            int32_t solo_tok1[ND] = {}, solo_tok2[ND] = {};
+            float solo_pr1[ND] = {}, solo_pr2[ND] = {};
+            std::vector<int32_t> top_tok1;
+            std::vector<float> top_val1;
+            int32_t batch_tok1[2][ND] = {}, batch_tok2[2][ND] = {};
+            float batch_pr1[2][ND] = {}, batch_pr2[2][ND] = {};
+            size_t batch_graphs_r1 = 0;
+            size_t batch_graphs_r2 = 0;
+            int64_t batch_hits = 0;
+            int solo_cb_calls = 0;
+            int solo_cb_hits = 0;
+            int batch_cb_calls = 0;
+            int batch_cb_hits = 0;
+        };
+
+        enum class Df2Mode { kFp32Ref, kNv4NoCb, kNv4AdaCb, kNv4FalseCb };
+        auto run_df2 = [&](Df2Mode mode, Df2AdaRun& out, bool test_rebind_clear = false) {
+            nvfp4_ada::set_override(mode == Df2Mode::kNv4AdaCb ? 1 : 0);
+            DFlash2Drafter df;
+            DFlash2Drafter::LoadOptions lopt;
+            lopt.quant = DFlash2Drafter::WeightQuant::kBF16;
+            lopt.target_n_layer = 2;
+            lopt.target_n_embd = H;
+            lopt.target_n_vocab = V;
+            std::string err;
+            CHECK(df.load(df2_dir, 0, err, lopt), ("Ada DF2 load failed: " + err).c_str());
+            CHECK(df.bind_embed_fn(
+                      [d_emb, emb_row_b, tok_sc, V, H](const int32_t* tok_dev, int n, float* out_dev, void* stream) {
+                          cuda_embed_gather(d_emb, 40u, emb_row_b, (uint64_t) V, tok_dev, out_dev, H, 1, n, tok_sc,
+                                            stream);
+                      },
+                      err),
+                  ("Ada DF2 bind_embed_fn failed: " + err).c_str());
+            if (mode == Df2Mode::kFp32Ref) {
+                CHECK(df.bind_head(d_head_f32, 0u, V, {}, err, 1.0f),
+                      ("Ada DF2 bind_head(F32) failed: " + err).c_str());
+            } else {
+                CHECK(df.bind_head(d_head, 40u, V, {}, err, head_sc),
+                      ("Ada DF2 bind_head(40) failed: " + err).c_str());
+            }
+
+            int calls = 0;
+            int hits = 0;
+            if (mode == Df2Mode::kNv4AdaCb) {
+                df.bind_head_gemm_fn([&calls, &hits](const void* hw, float hs, const float* x, float* y,
+                                                     int M, int N, int K, void* st, void* scratch,
+                                                     size_t scratch_bytes) -> bool {
+                    ++calls;
+                    const bool ok = nvfp4_ada::dense_gemm_f32(hw, hs, x, y, M, N, K, st, scratch, scratch_bytes);
+                    if (ok) ++hits;
+                    return ok;
+                });
+            } else if (mode == Df2Mode::kNv4FalseCb) {
+                df.bind_head_gemm_fn([&calls](const void*, float, const float*, float*,
+                                              int, int, int, void*, void*, size_t) -> bool {
+                    ++calls;
+                    return false;
+                });
+            }
+
+            // Solo CUDA Graph capture & replay
+            calls = 0;
+            hits = 0;
+            CHECK(df.prepare(df.landing(), err), ("Ada DF2 prepare failed: " + err).c_str());
+            out.solo_cb_calls = calls;
+            out.solo_cb_hits = hits;
+
+            CHECK(df.context(d_pfx, 16, 0, err), ("Ada DF2 solo context failed: " + err).c_str());
+            CHECK(h2d_sync(df.landing(), h_n1.data(), h_n1.size() * sizeof(float)), "Ada DF2 landing1");
+            CHECK(df.draft(df.landing(), 4, 16, 17, out.solo_tok1, out.solo_pr1, err),
+                  ("Ada DF2 solo draft1 failed: " + err).c_str());
+            CHECK(df.debug_topk(out.top_tok1, out.top_val1, err), ("Ada DF2 debug_topk failed: " + err).c_str());
+            CHECK(h2d_sync(df.landing(), h_n2.data(), h_n2.size() * sizeof(float)), "Ada DF2 landing2");
+            CHECK(df.draft(df.landing(), 2, 20, 23, out.solo_tok2, out.solo_pr2, err),
+                  ("Ada DF2 solo draft2 failed: " + err).c_str());
+
+            // Batch draft_slots() CUDA Graph capture + replay (same total_ctx=4 across both rounds)
+            calls = 0;
+            hits = 0;
+            df.reset_slot(0);
+            df.reset_slot(1);
+            CHECK(df.context_slot(0, d_pfx, 16, 0, err) && df.context_slot(1, d_pfx, 16, 0, err),
+                  "Ada DF2 batch context_slot");
+            DFlash2Drafter::BatchSlotItem items[2];
+            items[0] = {0, d_s0, 2, 16, 31, out.batch_tok1[0], out.batch_pr1[0], false};
+            items[1] = {1, d_s1, 2, 16, 47, out.batch_tok1[1], out.batch_pr1[1], false};
+            CHECK(df.draft_slots(items, 2, ND, err), ("Ada DF2 draft_slots r1 failed: " + err).c_str());
+            out.batch_cb_calls = calls;
+            out.batch_cb_hits = hits;
+            out.batch_graphs_r1 = df.debug_batch_slot_graph_count();
+
+            items[0] = {0, d_s0 + (size_t) 2 * tap_n, 2, 18, 53, out.batch_tok2[0], out.batch_pr2[0], false};
+            items[1] = {1, d_s1 + (size_t) 2 * tap_n, 2, 18, 67, out.batch_tok2[1], out.batch_pr2[1], false};
+            CHECK(df.draft_slots(items, 2, ND, err), ("Ada DF2 draft_slots r2 failed: " + err).c_str());
+            out.batch_graphs_r2 = df.debug_batch_slot_graph_count();
+            out.batch_hits = df.batch_slot_graph_hits;
+
+            // Verify subsequent bind_head() clears head_gemm_fn cleanly.
+            if (test_rebind_clear) {
+                CHECK(df.bind_head(d_head, 40u, V, {}, err, head_sc),
+                      ("Ada DF2 rebind bind_head(40) failed: " + err).c_str());
+                const int calls_before = calls;
+                CHECK(df.prepare(df.landing(), err), "Ada DF2 rebind prepare failed");
+                df.reset();
+                CHECK(df.context(d_pfx, 16, 0, err), "Ada DF2 rebind context failed");
+                CHECK(h2d_sync(df.landing(), h_n1.data(), h_n1.size() * sizeof(float)), "Ada DF2 rebind landing");
+                int32_t tmp_tok[ND] = {};
+                float tmp_pr[ND] = {};
+                CHECK(df.draft(df.landing(), 4, 16, 17, tmp_tok, tmp_pr, err), "Ada DF2 rebind draft failed");
+                df.reset_slot(0);
+                df.reset_slot(1);
+                CHECK(df.context_slot(0, d_pfx, 16, 0, err) && df.context_slot(1, d_pfx, 16, 0, err),
+                      "Ada DF2 rebind context_slot");
+                int32_t bt[2][ND] = {};
+                float bp[2][ND] = {};
+                items[0] = {0, d_s0, 2, 16, 31, bt[0], bp[0], false};
+                items[1] = {1, d_s1, 2, 16, 47, bt[1], bp[1], false};
+                CHECK(df.draft_slots(items, 2, ND, err), "Ada DF2 rebind draft_slots failed");
+                CHECK(calls == calls_before,
+                      "Ada DF2 subsequent bind_head() must clear head_gemm_fn so old callback is never called");
+            }
+        };
+
+        Df2AdaRun ref_df2, base_df2, ada_df2, fb_df2;
+        run_df2(Df2Mode::kFp32Ref, ref_df2);
+        run_df2(Df2Mode::kNv4NoCb, base_df2);
+        run_df2(Df2Mode::kNv4AdaCb, ada_df2);
+        run_df2(Df2Mode::kNv4FalseCb, fb_df2, /*test_rebind_clear=*/true);
+
+        CHECK(ada_df2.solo_cb_hits >= 1 && ada_df2.batch_cb_hits >= 1,
+              "Ada DF2 head_gemm_fn must report hits >= 1 for both solo and batch graph captures");
+        CHECK(ada_df2.batch_graphs_r1 >= 1 && ada_df2.batch_graphs_r2 == ada_df2.batch_graphs_r1 &&
+                  ada_df2.batch_hits >= 1,
+              "Ada DF2 draft_slots() must capture and replay cached CUDA Graph");
+        CHECK(fb_df2.solo_cb_calls >= 1 && fb_df2.batch_cb_calls >= 1,
+              "Ada DF2 false-returning head_gemm_fn must be invoked during solo and batch captures");
+
+        // False-returning callback must match no-callback baseline bit-for-bit (head_scale applied once).
+        float fb_max = max_abs_diff_f32(fb_df2.top_val1, base_df2.top_val1);
+        CHECK(fb_df2.top_tok1 == base_df2.top_tok1, "Ada DF2 fallback top_tok mismatch vs no-callback baseline");
+        for (int j = 0; j < ND; ++j) {
+            CHECK(fb_df2.solo_tok1[j] == base_df2.solo_tok1[j] && fb_df2.solo_tok2[j] == base_df2.solo_tok2[j],
+                  "Ada DF2 fallback solo draft token mismatch vs no-callback baseline");
+            fb_max = std::max(fb_max, std::fabs(fb_df2.solo_pr1[j] - base_df2.solo_pr1[j]));
+            fb_max = std::max(fb_max, std::fabs(fb_df2.solo_pr2[j] - base_df2.solo_pr2[j]));
+            for (int s = 0; s < 2; ++s) {
+                CHECK(fb_df2.batch_tok1[s][j] == base_df2.batch_tok1[s][j] &&
+                          fb_df2.batch_tok2[s][j] == base_df2.batch_tok2[s][j],
+                      "Ada DF2 fallback batch draft token mismatch vs no-callback baseline");
+                fb_max = std::max(fb_max, std::fabs(fb_df2.batch_pr1[s][j] - base_df2.batch_pr1[s][j]));
+                fb_max = std::max(fb_max, std::fabs(fb_df2.batch_pr2[s][j] - base_df2.batch_pr2[s][j]));
+            }
+        }
+        CHECK(fb_max == 0.0f, "Ada DF2 false-returning head_gemm_fn must match no-callback baseline bit-exact (0.0)");
+
+        // Compare Ada DF2 vs exact FP32 head ref AND vs Q8_1 no-callback baseline.
+        std::vector<float> ada_top1_v(ND), ref_top1_v(ND), base_top1_v(ND);
+        float max_pr_ref = 0.0f, max_pr_base = 0.0f;
+        for (int j = 0; j < ND; ++j) {
+            CHECK(ada_df2.solo_tok1[j] == ref_df2.solo_tok1[j] && ada_df2.solo_tok2[j] == ref_df2.solo_tok2[j],
+                  "Ada DF2 solo draft token mismatch vs FP32 head ref");
+            CHECK(ada_df2.solo_tok1[j] == base_df2.solo_tok1[j] && ada_df2.solo_tok2[j] == base_df2.solo_tok2[j],
+                  "Ada DF2 solo draft token mismatch vs Q8_1 base");
+            CHECK(ada_df2.top_tok1[(size_t) j * DFlash2Drafter::kTopK] ==
+                      ref_df2.top_tok1[(size_t) j * DFlash2Drafter::kTopK],
+                  "Ada DF2 solo top-1 head token mismatch vs FP32 head ref");
+            ada_top1_v[(size_t) j] = ada_df2.top_val1[(size_t) j * DFlash2Drafter::kTopK];
+            ref_top1_v[(size_t) j] = ref_df2.top_val1[(size_t) j * DFlash2Drafter::kTopK];
+            base_top1_v[(size_t) j] = base_df2.top_val1[(size_t) j * DFlash2Drafter::kTopK];
+            max_pr_ref = std::max(max_pr_ref, std::fabs(ada_df2.solo_pr1[j] - ref_df2.solo_pr1[j]));
+            max_pr_ref = std::max(max_pr_ref, std::fabs(ada_df2.solo_pr2[j] - ref_df2.solo_pr2[j]));
+            max_pr_base = std::max(max_pr_base, std::fabs(ada_df2.solo_pr1[j] - base_df2.solo_pr1[j]));
+            max_pr_base = std::max(max_pr_base, std::fabs(ada_df2.solo_pr2[j] - base_df2.solo_pr2[j]));
+            for (int s = 0; s < 2; ++s) {
+                CHECK(ada_df2.batch_tok1[s][j] == ref_df2.batch_tok1[s][j] &&
+                          ada_df2.batch_tok2[s][j] == ref_df2.batch_tok2[s][j],
+                      "Ada DF2 batch draft token mismatch vs FP32 head ref");
+                CHECK(ada_df2.batch_tok1[s][j] == base_df2.batch_tok1[s][j] &&
+                          ada_df2.batch_tok2[s][j] == base_df2.batch_tok2[s][j],
+                      "Ada DF2 batch draft token mismatch vs Q8_1 base");
+                max_pr_ref = std::max(max_pr_ref, std::fabs(ada_df2.batch_pr1[s][j] - ref_df2.batch_pr1[s][j]));
+                max_pr_ref = std::max(max_pr_ref, std::fabs(ada_df2.batch_pr2[s][j] - ref_df2.batch_pr2[s][j]));
+                max_pr_base = std::max(max_pr_base, std::fabs(ada_df2.batch_pr1[s][j] - base_df2.batch_pr1[s][j]));
+                max_pr_base = std::max(max_pr_base, std::fabs(ada_df2.batch_pr2[s][j] - base_df2.batch_pr2[s][j]));
+            }
+        }
+        float top1_mx_ref = 0.0f, top1_mx_base = 0.0f;
+        double top1_rr_ref = 0.0, top1_rr_base = 0.0;
+        const double top1_cos_ref = cos_and_stats(ada_top1_v, ref_top1_v, top1_mx_ref, top1_rr_ref);
+        const double top1_cos_base = cos_and_stats(ada_top1_v, base_top1_v, top1_mx_base, top1_rr_base);
+        CHECK(top1_cos_ref > 0.99995 && top1_mx_ref < 5e-3f && max_pr_ref < 5e-3f,
+              "Ada DF2 solo/batch parity vs exact FP32 head ref diverged");
+        CHECK(top1_cos_base > 0.999 && top1_mx_base < 5e-2f && max_pr_base < 5e-2f,
+              "Ada DF2 solo/batch parity vs Q8_1 head base diverged");
+        std::printf("  [Ada DF2 head_gemm_fn solo+batch Graph + fallback+rebind] cb_hits=(%d,%d) "
+                    "vs_fp32=(cos=%.7f mx=%.3e pr=%.3e) vs_q8=(cos=%.6f mx=%.3e) fb_diff=%.1e PASS\n",
+                    ada_df2.solo_cb_hits, ada_df2.batch_cb_hits, top1_cos_ref, top1_mx_ref, max_pr_ref,
+                    top1_cos_base, top1_mx_base, fb_max);
+
+        cudaFree(d_emb);
+        cudaFree(d_head);
+        cudaFree(d_head_f32);
+        cudaFree(d_pfx);
+        cudaFree(d_s0);
+        cudaFree(d_s1);
+
+        // End-to-end MuseGlimmer::on_loaded() Ada NVFP4 DFlash2 wiring with H=512 NVFP4 GGUF + FP32 ref.
+        MuseSpec sp512;
+        sp512.n_layer = 2;
+        sp512.n_embd = H;
+        sp512.n_ff = 512;
+        sp512.n_head = 4;
+        sp512.n_kv = 2;
+        sp512.head_dim = 128;
+        sp512.n_rot = 128;
+        sp512.n_vocab = V;
+        sp512.window = 16;
+        sp512.swa_pattern = {1, 0};
+        const MuseWeights w512 = generate_muse_weights(sp512, 44501u);
+        MuseWeights deq_w512;
+        const std::string gguf512 = join_path(tmp, "muse_ada_sm89_h512_nvfp4.gguf");
+        const std::string gguf512_ref = join_path(tmp, "muse_ada_sm89_h512_fp32_ref.gguf");
+        write_synthetic_nvfp4_muse_gguf(gguf512, sp512, w512, tok_sc, head_sc, /*with_ffn_in_scale=*/false, &deq_w512);
+        write_muse_gguf(gguf512_ref, deq_w512);
+
+        auto run_e2e_df2 = [&](const std::string& path, bool expect_ada, int ov,
+                               std::vector<int32_t>& out_toks, std::vector<float>& out_probs,
+                               bool mutate_override_after_open = false) {
+            nvfp4_ada::set_override(ov);
+            Options o;
+            o.model = path;
+            o.max_context = 512;
+            o.prompt_batch = 128;
+            o.batch = 0;
+            o.kv_format = KvFmt::kFp16;
+            o.draft = true;
+            o.window = 16;
+            o.draft_model = df2_dir;
+            o.graphs = true;
+            auto e = Engine::open(o);
+            auto* mg = dynamic_cast<MuseGlimmer*>(e.get());
+            CHECK(mg != nullptr && mg->nvfp4_ada_dense_active() == expect_ada && mg->dflash2_drafter() != nullptr,
+                  "Ada E2E Muse+DF2 open mismatch");
+            if (mutate_override_after_open) {
+                nvfp4_ada::set_override(0);
+                CHECK(mg->nvfp4_ada_dense_active(),
+                      "Ada E2E Muse+DF2 must stay latched after post-open override(0)");
+            }
+            e->bind(0);
+            e->reset();
+            CHECK(e->read(prompt20.data(), 20), "Ada E2E Muse+DF2 read failed");
+            e->end_read();
+            e->eval(&dec_t1, 1, true);
+            float p0 = 0.0f;
+            const int32_t d0 = e->draft(dec_t2, 0, &p0);
+            const int nb = e->block_drafts();
+            CHECK(nb >= 1, "Ada E2E Muse+DF2 produced no drafts");
+            out_toks.resize((size_t) nb);
+            out_probs.resize((size_t) nb);
+            out_toks[0] = d0;
+            out_probs[0] = p0;
+            for (int j = 1; j < nb; ++j) {
+                out_toks[(size_t) j] = e->block_token(j);
+                out_probs[(size_t) j] = e->block_prob(j);
+            }
+        };
+        std::vector<int32_t> e2e_ref_t, e2e_base_t, e2e_ada_t;
+        std::vector<float> e2e_ref_p, e2e_base_p, e2e_ada_p;
+        // Disable 2-bit shortlist head screen on the FP32 (type=0) exact ref so all 3 arms compute exact full-vocab top-16.
+        struct ScreenGuard {
+            ScreenGuard() { set_draft_head_screen_for_test(0); }
+            ~ScreenGuard() { set_draft_head_screen_for_test(-1); }
+        } screen_guard;
+        run_e2e_df2(gguf512_ref, /*expect_ada=*/false, /*ov=*/0, e2e_ref_t, e2e_ref_p);
+        run_e2e_df2(gguf512, /*expect_ada=*/false, /*ov=*/0, e2e_base_t, e2e_base_p);
+        run_e2e_df2(gguf512, /*expect_ada=*/true, /*ov=*/1, e2e_ada_t, e2e_ada_p, /*mutate_override_after_open=*/true);
+        const float pr_vs_fp32 = max_abs_diff_f32(e2e_ada_p, e2e_ref_p);
+        const float pr_vs_q8 = max_abs_diff_f32(e2e_ada_p, e2e_base_p);
+        std::printf("  [Ada E2E MuseGlimmer + DFlash2 on_loaded latched] drafts=%zu pr_vs_fp32=%.3e pr_vs_q8=%.3e\n",
+                    e2e_ada_t.size(), pr_vs_fp32, pr_vs_q8);
+        CHECK(e2e_ada_t == e2e_ref_t, "Ada E2E Muse+DF2 draft token mismatch vs exact FP32 ref");
+        // DFlash2 itself runs Q4_0 weights + INT8 activation quantization on the tapped hidden states.
+        CHECK(pr_vs_fp32 < 2.5e-2f, "Ada E2E Muse+DF2 draft prob diverged vs exact FP32 ref");
+        CHECK(pr_vs_q8 < 5e-2f, "Ada E2E Muse+DF2 draft prob diverged vs Q8_1 base");
+    }
+
+    // 5a. Mixed-quant FFN + Attn regression test (P0: guards against try_dense_ffn_fused_muse stale h_ corruption).
+    //     Layer 0: Q4_K (wq, wk, ffn_gate, ffn_up) + NVFP4 (wv, wgate, wo, ffn_down with w_scale != 1).
+    //     Layer 1: NVFP4 (wq, wk, wv, wgate, wo, ffn_gate) + Q4_K (ffn_up, ffn_down).
+    {
+        const std::string gguf_mixed = join_path(tmp, "muse_ada_sm89_mixed_q4k_nvfp4.gguf");
+        const MuseWeights wm = generate_muse_weights(sp, 46001u);
+        {
+            const std::string pre = sp.arch + ".";
+            MiniGguf g;
+            g.add_str("general.architecture", sp.arch);
+            g.add_u32(pre + "block_count", (uint32_t) sp.n_layer);
+            g.add_u32(pre + "context_length", 512u);
+            g.add_u32(pre + "embedding_length", (uint32_t) sp.n_embd);
+            g.add_u32(pre + "feed_forward_length", (uint32_t) sp.n_ff);
+            g.add_u32(pre + "vocab_size", (uint32_t) sp.n_vocab);
+            g.add_u32(pre + "attention.head_count", (uint32_t) sp.n_head);
+            g.add_u32(pre + "attention.head_count_kv", (uint32_t) sp.n_kv);
+            g.add_u32(pre + "attention.key_length", (uint32_t) sp.head_dim);
+            g.add_u32(pre + "attention.value_length", (uint32_t) sp.head_dim);
+            g.add_f32(pre + "attention.layer_norm_rms_epsilon", sp.rms_eps);
+            g.add_u32(pre + "attention.sliding_window", (uint32_t) sp.window);
+            g.add_bool_arr(pre + "attention.sliding_window_pattern", sp.swa_pattern);
+            g.add_u32(pre + "rope.dimension_count", (uint32_t) sp.n_rot);
+            g.add_f32(pre + "rope.freq_base", sp.freq_base);
+            g.add_f32(pre + "logit_scale", sp.logit_scale);
+            g.add_f32(pre + "final_logit_softcapping", sp.softcap);
+
+            auto add_nv4 = [&](const std::string& base, int n_in, int n_out, const std::vector<float>& vals,
+                               float ws) {
+                std::vector<uint8_t> raw, tf, ts;
+                std::vector<float> dq;
+                pack_nvfp4(vals, n_out, n_in, ws, raw, tf, ts, dq);
+                g.add_raw_tensor(base + ".weight", {(uint64_t) n_in, (uint64_t) n_out}, 40u, std::move(raw));
+                g.add_f32_tensor(base + ".scale", {1u}, {ws});
+            };
+            auto add_q4k = [&](const std::string& base, int n_in, int n_out, const std::vector<float>& vals) {
+                g.add_q4_k_tensor(base + ".weight", {(uint64_t) n_in, (uint64_t) n_out}, vals);
+            };
+
+            g.add_f32_tensor("token_embd.weight", {(uint64_t) sp.n_embd, (uint64_t) sp.n_vocab}, wm.tok_embd);
+            g.add_f32_tensor("output_norm.weight", {(uint64_t) sp.n_embd}, wm.out_norm);
+            add_nv4("output", sp.n_embd, sp.n_vocab, wm.output, 0.00137f);
+
+            const int q_dim = sp.n_head * sp.head_dim;
+            const int kv_dim = sp.n_kv * sp.head_dim;
+            for (int il = 0; il < sp.n_layer; ++il) {
+                const auto& L = wm.layers[(size_t) il];
+                const std::string p = "blk." + std::to_string(il) + ".";
+                g.add_f32_tensor(p + "attn_norm.weight", {(uint64_t) sp.n_embd}, L.attn_norm);
+                g.add_f32_tensor(p + "post_attention_norm.weight", {(uint64_t) sp.n_embd}, L.post_attn);
+                g.add_f32_tensor(p + "ffn_norm.weight", {(uint64_t) sp.n_embd}, L.ffn_norm);
+                g.add_f32_tensor(p + "post_ffw_norm.weight", {(uint64_t) sp.n_embd}, L.post_ffn);
+                g.add_f32_tensor(p + "attn_q_norm.weight", {(uint64_t) sp.head_dim}, L.q_norm);
+                g.add_f32_tensor(p + "attn_k_norm.weight", {(uint64_t) sp.head_dim}, L.k_norm);
+                if (il == 0) {
+                    add_q4k(p + "attn_q", sp.n_embd, q_dim, L.wq);
+                    add_q4k(p + "attn_k", sp.n_embd, kv_dim, L.wk);
+                    add_nv4(p + "attn_v", sp.n_embd, kv_dim, L.wv, 0.00127f);
+                    add_nv4(p + "attn_gate", sp.n_embd, q_dim, L.wgate, 0.00129f);
+                    add_nv4(p + "attn_output", q_dim, sp.n_embd, L.wo, 0.00133f);
+                    add_q4k(p + "ffn_gate", sp.n_embd, sp.n_ff, L.ffn_gate);
+                    add_q4k(p + "ffn_up", sp.n_embd, sp.n_ff, L.ffn_up);
+                    add_nv4(p + "ffn_down", sp.n_ff, sp.n_embd, L.ffn_down, 0.00143f);
+                } else {
+                    add_nv4(p + "attn_q", sp.n_embd, q_dim, L.wq, 0.00123f);
+                    add_nv4(p + "attn_k", sp.n_embd, kv_dim, L.wk, 0.00125f);
+                    add_nv4(p + "attn_v", sp.n_embd, kv_dim, L.wv, 0.00127f);
+                    add_nv4(p + "attn_gate", sp.n_embd, q_dim, L.wgate, 0.00129f);
+                    add_nv4(p + "attn_output", q_dim, sp.n_embd, L.wo, 0.00131f);
+                    add_nv4(p + "ffn_gate", sp.n_embd, sp.n_ff, L.ffn_gate, 0.00157f);
+                    add_q4k(p + "ffn_up", sp.n_embd, sp.n_ff, L.ffn_up);
+                    add_q4k(p + "ffn_down", sp.n_ff, sp.n_embd, L.ffn_down);
+                }
+            }
+            g.write(gguf_mixed);
+        }
+
+        auto run_mixed = [&](bool ada_on, std::vector<float>& out_m1, std::vector<float>& out_m1_b,
+                             std::vector<float>& out_w8, std::vector<float>& out_p64) {
+            nvfp4_ada::set_override(ada_on ? 1 : 0);
+            Options o;
+            o.model = gguf_mixed;
+            o.max_context = 512;
+            o.prompt_batch = 128;
+            o.batch = 0;
+            o.kv_format = KvFmt::kFp16;
+            o.window = 16;
+            o.draft = false;
+            o.graphs = true;
+            auto e = Engine::open(o);
+            auto* mg = dynamic_cast<MuseGlimmer*>(e.get());
+            CHECK(mg != nullptr && mg->nvfp4_ada_dense_active() == ada_on,
+                  "Ada mixed-quant nvfp4_ada_dense_active mismatch");
+
+            // n=1 decode (triggers try_dense_ffn_fused_muse path + graph replay)
+            e->bind(0);
+            e->reset();
+            CHECK(e->read(prompt20.data(), 20), "Ada mixed read(20)");
+            e->end_read();
+            e->eval(&dec_t1, 1, true);
+            out_m1 = read_logits(*e);
+            e->eval(&dec_t2, 1, true);
+            out_m1_b = read_logits(*e);
+
+            // n=8 window
+            e->bind(0);
+            e->reset();
+            CHECK(e->read(prompt20.data(), 20), "Ada mixed win read(20)");
+            e->end_read();
+            e->window(win16_a, 8);
+            out_w8.clear();
+            for (int i = 0; i < 8; ++i) {
+                const auto li = read_logits_of(*e, i);
+                out_w8.insert(out_w8.end(), li.begin(), li.end());
+            }
+            e->keep(1);
+
+            // n=64 prefill
+            e->bind(0);
+            e->reset();
+            CHECK(e->read(prompt64.data(), 64), "Ada mixed read(64)");
+            e->end_read();
+            e->eval(&dec_t1, 1, true);
+            out_p64 = read_logits(*e);
+        };
+
+        std::vector<float> mb_m1, mb_m1b, mb_w8, mb_p64;
+        std::vector<float> ma_m1, ma_m1b, ma_w8, ma_p64;
+        run_mixed(/*ada_on=*/false, mb_m1, mb_m1b, mb_w8, mb_p64);
+        run_mixed(/*ada_on=*/true, ma_m1, ma_m1b, ma_w8, ma_p64);
+        // Mixed-quant baseline uses Q8_1 activations (~0.02 logit noise); require_top1=false avoids Q8_1 near-tie flakes.
+        check_logits(ma_m1, mb_m1, 1, sp.n_vocab, 0.999, 0.03, 5e-2f, "mixed_q4k_nvfp4_M1_r1", /*require_top1=*/false);
+        check_logits(ma_m1b, mb_m1b, 1, sp.n_vocab, 0.999, 0.03, 5e-2f, "mixed_q4k_nvfp4_M1_r2", /*require_top1=*/false);
+        check_logits(ma_w8, mb_w8, 8, sp.n_vocab, 0.999, 0.03, 5e-2f, "mixed_q4k_nvfp4_M8", /*require_top1=*/false);
+        check_logits(ma_p64, mb_p64, 1, sp.n_vocab, 0.999, 0.03, 5e-2f, "mixed_q4k_nvfp4_prefill64", /*require_top1=*/false);
+    }
+
+    // 5b. Fused attn_qkv.weight all-NVFP4 test (n=1 pointer slice + n=8 & n=64 cudaMemcpy2DAsync split) vs FP32 ref.
+    {
+        MuseSpec sp_fq = sp;
+        sp_fq.fused_qkv = true;
+        const MuseWeights w_fq = generate_muse_weights(sp_fq, 47001u);
+        MuseWeights deq_fq;
+        const std::string gguf_fq = join_path(tmp, "muse_ada_sm89_fused_qkv_nvfp4.gguf");
+        const std::string gguf_fq_ref = join_path(tmp, "muse_ada_sm89_fused_qkv_fp32_ref.gguf");
+        write_synthetic_nvfp4_muse_gguf(gguf_fq, sp_fq, w_fq, /*tok_sc=*/0.00117f, /*out_sc=*/0.00139f,
+                                        /*with_ffn_in_scale=*/false, &deq_fq);
+        write_muse_gguf(gguf_fq_ref, deq_fq);
+
+        auto run_fq = [&](const std::string& path, bool expect_ada, int ov,
+                          std::vector<float>& out_m1, std::vector<float>& out_w8, std::vector<float>& out_p64) {
+            nvfp4_ada::set_override(ov);
+            Options o;
+            o.model = path;
+            o.max_context = 512;
+            o.prompt_batch = 128;
+            o.batch = 0;
+            o.kv_format = KvFmt::kFp16;
+            o.window = 16;
+            o.draft = false;
+            o.graphs = true;
+            auto e = Engine::open(o);
+            auto* mg = dynamic_cast<MuseGlimmer*>(e.get());
+            CHECK(mg != nullptr && mg->nvfp4_ada_dense_active() == expect_ada,
+                  "Ada fused-QKV nvfp4_ada_dense_active mismatch");
+
+            // n=1 (qkv_ pointer slice) + n=64 prefill (cudaMemcpy2DAsync split)
+            e->bind(0);
+            e->reset();
+            CHECK(e->read(prompt64.data(), 64), "Ada fused-QKV read(64)");
+            e->end_read();
+            e->eval(&dec_t1, 1, true);
+            out_p64 = read_logits(*e);
+            e->eval(&dec_t2, 1, true);
+            out_m1 = read_logits(*e);
+
+            // n=8 window (cudaMemcpy2DAsync split + graph)
+            e->bind(0);
+            e->reset();
+            CHECK(e->read(prompt20.data(), 20), "Ada fused-QKV win read(20)");
+            e->end_read();
+            e->window(win16_a, 8);
+            out_w8.clear();
+            for (int i = 0; i < 8; ++i) {
+                const auto li = read_logits_of(*e, i);
+                out_w8.insert(out_w8.end(), li.begin(), li.end());
+            }
+            e->keep(1);
+        };
+
+        std::vector<float> fqr_m1, fqr_w8, fqr_p64, fqa_m1, fqa_w8, fqa_p64;
+        run_fq(gguf_fq_ref, /*expect_ada=*/false, /*ov=*/0, fqr_m1, fqr_w8, fqr_p64);
+        run_fq(gguf_fq, /*expect_ada=*/true, /*ov=*/1, fqa_m1, fqa_w8, fqa_p64);
+        check_logits(fqa_m1, fqr_m1, 1, sp.n_vocab, 0.9999, 0.015, 5e-3f, "fused_qkv_M1_vs_FP32");
+        check_logits(fqa_w8, fqr_w8, 8, sp.n_vocab, 0.9999, 0.015, 5e-3f, "fused_qkv_M8_vs_FP32");
+        check_logits(fqa_p64, fqr_p64, 1, sp.n_vocab, 0.9999, 0.015, 5e-3f, "fused_qkv_prefill64_vs_FP32");
+    }
+
+    // 5c. layer_head_pack() test: packed co-read (read_groups) across 2 sequences vs serial read().
+    {
+        nvfp4_ada::set_override(1);
+        std::vector<int32_t> sfx0(32), sfx1(32);
+        for (int i = 0; i < 32; ++i) {
+            sfx0[(size_t) i] = (int32_t) ((i * 7 + 19) % (sp.n_vocab - 2) + 1);
+            sfx1[(size_t) i] = (int32_t) ((i * 13 + 83) % (sp.n_vocab - 2) + 1);
+        }
+        const int32_t probe0 = 43, probe1 = 97;
+
+        Options o_pk;
+        o_pk.model = gguf_nv4;
+        o_pk.max_context = 512;
+        o_pk.prompt_batch = 128;
+        o_pk.batch = 2;
+        o_pk.kv_format = KvFmt::kFp16;
+        o_pk.graphs = false;
+
+        // Serial reference (pack_prefill OFF)
+        MuseGlimmer::set_pack_prefill_for_test(0);
+        auto e_ser = Engine::open(o_pk);
+        auto* mg_ser = dynamic_cast<MuseGlimmer*>(e_ser.get());
+        CHECK(mg_ser != nullptr && mg_ser->nvfp4_ada_dense_active(), "Ada serial pack ref open mismatch");
+        e_ser->bind(0);
+        e_ser->reset();
+        CHECK(e_ser->read(prompt20.data(), 20), "Ada serial pfx0");
+        e_ser->end_read();
+        CHECK(e_ser->read(sfx0.data(), 32), "Ada serial sfx0");
+        e_ser->end_read();
+        e_ser->eval(&probe0, 1, true);
+        const std::vector<float> ser_s0 = read_logits(*e_ser);
+
+        e_ser->bind(1);
+        e_ser->reset();
+        CHECK(e_ser->read(prompt20.data(), 20), "Ada serial pfx1");
+        e_ser->end_read();
+        CHECK(e_ser->read(sfx1.data(), 32), "Ada serial sfx1");
+        e_ser->end_read();
+        e_ser->eval(&probe1, 1, true);
+        const std::vector<float> ser_s1 = read_logits(*e_ser);
+
+        // Packed co-read (pack_prefill ON -> read_groups() -> layer_head_pack() with pk.n=2, pk.m=64)
+        MuseGlimmer::set_pack_prefill_for_test(1);
+        auto e_pk = Engine::open(o_pk);
+        auto* mg_pk = dynamic_cast<MuseGlimmer*>(e_pk.get());
+        CHECK(mg_pk != nullptr && mg_pk->nvfp4_ada_dense_active(), "Ada packed open mismatch");
+        e_pk->bind(0);
+        e_pk->reset();
+        CHECK(e_pk->read(prompt20.data(), 20), "Ada pack pfx");
+        e_pk->end_read();
+        e_pk->copy_seq_many(0, {1});
+        const Engine::CoRead co1[1] = {{1, sfx1.data(), 32, 20}};
+        e_pk->bind(0);
+        CHECK(e_pk->read(sfx0.data(), 32, nullptr, 0, nullptr, co1, 1), "Ada packed co_read failed");
+        e_pk->end_read();
+        e_pk->bind(0);
+        e_pk->eval(&probe0, 1, true);
+        const std::vector<float> pk_s0 = read_logits(*e_pk);
+        e_pk->bind(1);
+        e_pk->eval(&probe1, 1, true);
+        const std::vector<float> pk_s1 = read_logits(*e_pk);
+        MuseGlimmer::set_pack_prefill_for_test(-1);
+
+        check_logits(pk_s0, ser_s0, 1, sp.n_vocab, 0.9999, 0.015, 5e-3f, "layer_head_pack_seq0");
+        check_logits(pk_s1, ser_s1, 1, sp.n_vocab, 0.9999, 0.015, 5e-3f, "layer_head_pack_seq1");
+    }
+
+    // 6. Non-NVFP4 safety: Q4_K Muse GGUF with override(1) must report !nvfp4_ada_dense_active().
+    {
+        nvfp4_ada::set_override(1);
+        MuseSpec sp_q4k = sp;
+        sp_q4k.q4_k_weights = true;
+        const MuseWeights w_q4k = generate_muse_weights(sp_q4k, 45001u);
+        const std::string gguf_q4k = join_path(tmp, "muse_ada_sm89_q4k.gguf");
+        write_muse_gguf(gguf_q4k, w_q4k);
+
+        Options opt_q4k;
+        opt_q4k.model = gguf_q4k;
+        opt_q4k.max_context = 256;
+        opt_q4k.prompt_batch = 64;
+        opt_q4k.batch = 0;
+        opt_q4k.kv_format = KvFmt::kFp16;
+        opt_q4k.graphs = false;
+        auto eng_q4k = Engine::open(opt_q4k);
+        auto* mg_q4k = dynamic_cast<MuseGlimmer*>(eng_q4k.get());
+        CHECK(mg_q4k != nullptr, "Ada Q4_K safety: expected MuseGlimmer");
+        CHECK(!mg_q4k->nvfp4_ada_dense_active(),
+              "Ada non-NVFP4 safety: Q4_K Muse GGUF must report !nvfp4_ada_dense_active() even with override(1)");
+        std::printf("  [Ada non-NVFP4 Q4_K safety] !nvfp4_ada_dense_active() PASS\n");
+    }
+}
 #endif
 
 void run_all([[maybe_unused]] const std::string& tmp) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     test_wave2_track3_native_nvfp4(tmp);
     test_wave2_track4_step_df2_taps(tmp);
+    test_ada_sm89_nvfp4_dense(tmp);
 #else
-    std::printf("[Wave 2 T3/T4] SKIP (non-CUDA build)\n");
+    std::printf("[Wave 2 T3/T4 + Ada sm_89] SKIP (non-CUDA build)\n");
 #endif
 }
 

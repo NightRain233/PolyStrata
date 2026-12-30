@@ -4,6 +4,8 @@
 #include "muse_glimmer.hpp"
 
 #include "fattn.hpp"
+#include "gguf_types.hpp"
+#include "mmq_nvfp4_ada.hpp"
 #include "muse_nvfp4_d128.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -81,6 +83,99 @@ void MuseGlimmer::project_qkv_gate(const Block& B, int n, const float*& q_in, co
         v_out = v_;
         return;
     }
+#if defined(STRATA_POLY_NVFP4_ADA) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (nvfp4_ada_dense_active() && can_use_nvfp4_ada_scratch(n, n_embd_)) {
+        auto is_ada_proj = [&](const Dev& d) noexcept {
+            return d.p != nullptr && d.type == kTypeNVFP4 && d.n_in == n_embd_ && d.n_out > 0;
+        };
+        if (B.wqkv.p) {
+            const bool qkv_nv4 = is_ada_proj(B.wqkv);
+            const bool gate_nv4 = is_ada_proj(B.wgate);
+            if (qkv_nv4 || gate_nv4) {
+                materialize_deferred_xn(xn_, n);
+                if (nvfp4_ada::quantize_f32(xn_, nullptr, g_, n_embd_, n_embd_, n, st_)) {
+                    const bool qkv_done =
+                        qkv_nv4 && nvfp4_ada::dense_gemm_f16(B.wqkv.p, B.wqkv.scale, g_, qkv_, n, B.wqkv.n_out,
+                                                             n_embd_, st_);
+                    const bool gate_done =
+                        gate_nv4 && nvfp4_ada::dense_gemm_f16(B.wgate.p, B.wgate.scale, g_, gate_, n, B.wgate.n_out,
+                                                              n_embd_, st_);
+                    if (!qkv_done) {
+                        if (xq_is_half) lin_half(B.wqkv, xn_, qkv_, n, xq_in);
+                        else lin(B.wqkv, xn_, qkv_, n, xq_in);
+                    }
+                    if (!gate_done) {
+                        if (xq_is_half) lin_half(B.wgate, xn_, gate_, n, xq_in);
+                        else lin(B.wgate, xn_, gate_, n, xq_in);
+                    }
+                    const int qkv_dim = q_dim + 2 * kv_dim;
+                    if (n == 1) {
+                        q_in = qkv_;
+                        k_in = qkv_ + q_dim;
+                        v_out = qkv_ + q_dim + kv_dim;
+                    } else {
+                        const size_t pitch = (size_t) qkv_dim * sizeof(float);
+                        const size_t q_bytes = (size_t) q_dim * sizeof(float);
+                        const size_t kv_bytes = (size_t) kv_dim * sizeof(float);
+                        ck(cudaMemcpy2DAsync(qraw_, q_bytes, qkv_, pitch, q_bytes, (size_t) n,
+                                             cudaMemcpyDeviceToDevice, cs(st_)),
+                           "muse_glimmer qkv split q");
+                        ck(cudaMemcpy2DAsync(kraw_, kv_bytes, qkv_ + q_dim, pitch, kv_bytes, (size_t) n,
+                                             cudaMemcpyDeviceToDevice, cs(st_)),
+                           "muse_glimmer qkv split k");
+                        ck(cudaMemcpy2DAsync(v_, kv_bytes, qkv_ + q_dim + kv_dim, pitch, kv_bytes, (size_t) n,
+                                             cudaMemcpyDeviceToDevice, cs(st_)),
+                           "muse_glimmer qkv split v");
+                        q_in = qraw_;
+                        k_in = kraw_;
+                        v_out = v_;
+                    }
+                    return;
+                }
+            }
+        } else {
+            const bool q_nv4 = is_ada_proj(B.wq);
+            const bool k_nv4 = is_ada_proj(B.wk);
+            const bool v_nv4 = is_ada_proj(B.wv);
+            const bool gate_nv4 = is_ada_proj(B.wgate);
+            if (q_nv4 || k_nv4 || v_nv4 || gate_nv4) {
+                materialize_deferred_xn(xn_, n);
+                if (nvfp4_ada::quantize_f32(xn_, nullptr, g_, n_embd_, n_embd_, n, st_)) {
+                    const bool q_done =
+                        q_nv4 && nvfp4_ada::dense_gemm_f16(B.wq.p, B.wq.scale, g_, qraw_, n, B.wq.n_out, n_embd_, st_);
+                    const bool k_done =
+                        k_nv4 && nvfp4_ada::dense_gemm_f16(B.wk.p, B.wk.scale, g_, kraw_, n, B.wk.n_out, n_embd_, st_);
+                    const bool v_done =
+                        v_nv4 && nvfp4_ada::dense_gemm_f16(B.wv.p, B.wv.scale, g_, v_, n, B.wv.n_out, n_embd_, st_);
+                    const bool gate_done =
+                        gate_nv4 && nvfp4_ada::dense_gemm_f16(B.wgate.p, B.wgate.scale, g_, gate_, n, B.wgate.n_out,
+                                                              n_embd_, st_);
+                    if (!q_done) {
+                        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+                        else lin(B.wq, xn_, qraw_, n, xq_in);
+                    }
+                    if (!k_done) {
+                        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+                        else lin(B.wk, xn_, kraw_, n, xq_in);
+                    }
+                    if (!v_done) {
+                        if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
+                        else lin(B.wv, xn_, v_, n, xq_in);
+                    }
+                    if (!gate_done) {
+                        if (xq_is_half) lin_half(B.wgate, xn_, gate_, n, xq_in);
+                        else lin(B.wgate, xn_, gate_, n, xq_in);
+                    }
+                    q_in = qraw_;
+                    k_in = kraw_;
+                    v_out = v_;
+                    return;
+                }
+            }
+        }
+    }
+#endif
     if (B.wqkv.p) {
         (void) q8_req_gsize;
         const int qkv_dim = q_dim + 2 * kv_dim;
@@ -250,6 +345,17 @@ void MuseGlimmer::project_wo(const Block& B, int n) {
         nvfp4_ctx_.matmul(B.nv4_wo, att_, ao_, n, st_);
         return;
     }
+#if defined(STRATA_POLY_NVFP4_ADA) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (nvfp4_ada_dense_active() && B.wo.p && B.wo.type == kTypeNVFP4) {
+        const int q_dim = n_head_ * head_dim_;
+        const size_t ff_bytes = (size_t) buf_rows_ * (size_t) n_ff_ * sizeof(float);
+        if (can_use_nvfp4_ada_scratch(n, q_dim) &&
+            nvfp4_ada::dense_gemm_f32(B.wo.p, B.wo.scale, att_, ao_, n, n_embd_, q_dim, st_, g_, ff_bytes)) {
+            return;
+        }
+    }
+#endif
     lin(B.wo, att_, ao_, n);
 }
 
@@ -269,6 +375,58 @@ void MuseGlimmer::project_ffn(const Block& B, int n, const void* ffn_xq, bool ff
         nvfp4_ctx_.matmul(B.nv4_ffn_down, h_, fo_, n, st_);
         return;
     }
+#if defined(STRATA_POLY_NVFP4_ADA) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (nvfp4_ada_dense_active() && g_ != nullptr && u_ != nullptr && h_ != nullptr) {
+        auto is_ada_ffn = [&](const Dev& d, int expect_in) noexcept {
+            return d.p != nullptr && d.type == kTypeNVFP4 && d.n_in == expect_in && d.n_out > 0;
+        };
+        const bool gate_nv4 = is_ada_ffn(B.ffn_gate, n_embd_);
+        const bool up_nv4 = is_ada_ffn(B.ffn_up, n_embd_);
+        const bool down_nv4 = is_ada_ffn(B.ffn_down, n_ff_);
+        const size_t ff_bytes =
+            (buf_rows_ > 0 && n_ff_ > 0) ? ((size_t) buf_rows_ * (size_t) n_ff_ * sizeof(float)) : 0u;
+        if ((gate_nv4 || up_nv4) && ((reinterpret_cast<uintptr_t>(h_) & 15u) == 0u) &&
+            can_use_nvfp4_ada_scratch(n, n_embd_)) {
+            materialize_deferred_xn(xn_, n);
+            if (nvfp4_ada::quantize_f32(xn_, nullptr, h_, n_embd_, n_embd_, n, st_)) {
+                const bool g_done =
+                    gate_nv4 &&
+                    nvfp4_ada::dense_gemm_f16(B.ffn_gate.p, B.ffn_gate.scale, h_, g_, n, n_ff_, n_embd_, st_);
+                const bool u_done =
+                    up_nv4 &&
+                    nvfp4_ada::dense_gemm_f16(B.ffn_up.p, B.ffn_up.scale, h_, u_, n, n_ff_, n_embd_, st_);
+                if (!g_done) {
+                    if (ffn_half) lin_half(B.ffn_gate, xn_, g_, n, ffn_xq);
+                    else lin(B.ffn_gate, xn_, g_, n, ffn_xq);
+                }
+                if (!u_done) {
+                    if (ffn_half) lin_half(B.ffn_up, xn_, u_, n, ffn_xq);
+                    else lin(B.ffn_up, xn_, u_, n, ffn_xq);
+                }
+                swiglu_clamp(g_, u_, h_, n * n_ff_, INFINITY, st_);
+                if (!(down_nv4 && can_use_nvfp4_ada_scratch(n, n_ff_) &&
+                      nvfp4_ada::dense_gemm_f32(B.ffn_down.p, B.ffn_down.scale, h_, fo_, n, n_embd_, n_ff_, st_, g_,
+                                                ff_bytes))) {
+                    lin(B.ffn_down, h_, fo_, n);
+                }
+                return;
+            }
+        } else if (!gate_nv4 && !up_nv4 && down_nv4 && can_use_nvfp4_ada_scratch(n, n_ff_)) {
+            materialize_deferred_xn(xn_, n);
+            {
+                SameX same(*this);
+                lin_pair(B.ffn_gate, B.ffn_up, xn_, g_, u_, n, ffn_xq, ffn_half);
+            }
+            swiglu_clamp(g_, u_, h_, n * n_ff_, INFINITY, st_);
+            if (!nvfp4_ada::dense_gemm_f32(B.ffn_down.p, B.ffn_down.scale, h_, fo_, n, n_embd_, n_ff_, st_, g_,
+                                           ff_bytes)) {
+                lin(B.ffn_down, h_, fo_, n);
+            }
+            return;
+        }
+    }
+#endif
     dense_ffn_fused(B.ffn_gate, B.ffn_up, B.ffn_down, xn_, ffn_xq, ffn_half, fo_, n, /*gelu=*/false, INFINITY,
                     ffn_q8_g);
 }
@@ -1449,13 +1607,17 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     }
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     const bool fuse_norm = fuse_norm_enabled();
+    const bool ada_nv4_all =
+        nvfp4_ada_dense_active() && all_blocks_nvfp4_ &&
+        can_use_nvfp4_ada_scratch(n, n_embd_) && can_use_nvfp4_ada_scratch(n, n_ff_);
+    const bool nv4_dense_like = nvfp4_dense_on_ || ada_nv4_all;
     const bool fuse_post_pre_nv4_dense =
-        fuse_norm && nvfp4_dense_on_ && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0;
+        fuse_norm && nv4_dense_like && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0;
     const bool fuse_post_pre =
-        !nvfp4_dense_on_ && fuse_norm && n < kStageRows && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
+        !nv4_dense_like && fuse_norm && n < kStageRows && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
         xq_ != nullptr && wide_mmvq::fast_wide_explicit_enabled();
     const bool fuse_post_pre_pf =
-        !nvfp4_dense_on_ && fuse_norm && !recording_ && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
+        !nv4_dense_like && fuse_norm && !recording_ && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
         ((nvfp4_prefill::enabled() && n >= nvfp4_prefill::min_rows_active()) ||
          (n >= 256 && dense_tc_ != nullptr && DenseTc::enabled() && DenseTc::q8_requant_enabled() &&
           prefill_q8::q8_tc_enabled()));
@@ -1512,7 +1674,7 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
             muse_post_add_pre_rms_norm_f32(fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
                                            r_, fp(L.attn_norm), rms_eps_, xn_, n_embd_, n, st_);
             attn_xq = nullptr;
-        } else if (nvfp4_dense_on_ && !prev_deferred) {
+        } else if (nv4_dense_like && !prev_deferred) {
             rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
             attn_xq = nullptr;
         } else if (fuse_post_pre && prev_deferred) {
@@ -1710,13 +1872,17 @@ bool MuseGlimmer::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_
 
 #if STRATA_POLY_MUSE_CUDA_KERNELS
     const bool fuse_norm = fuse_norm_enabled();
+    const bool ada_nv4_all =
+        nvfp4_ada_dense_active() && all_blocks_nvfp4_ &&
+        can_use_nvfp4_ada_scratch(n, n_embd_) && can_use_nvfp4_ada_scratch(n, n_ff_);
+    const bool nv4_dense_like = nvfp4_dense_on_ || ada_nv4_all;
     const bool fuse_post_pre_nv4_dense =
-        fuse_norm && nvfp4_dense_on_ && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0;
+        fuse_norm && nv4_dense_like && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0;
     const bool fuse_post_pre =
-        !nvfp4_dense_on_ && fuse_norm && n < kStageRows && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
+        !nv4_dense_like && fuse_norm && n < kStageRows && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
         xq_ != nullptr && wide_mmvq::fast_wide_explicit_enabled();
     const bool fuse_post_pre_pf =
-        !nvfp4_dense_on_ && fuse_norm && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
+        !nv4_dense_like && fuse_norm && !opt_.dump && n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
         ((nvfp4_prefill::enabled() && n >= nvfp4_prefill::min_rows_active()) ||
          (n >= 256 && dense_tc_ != nullptr && DenseTc::enabled() && DenseTc::q8_requant_enabled() &&
           prefill_q8::q8_tc_enabled()));
@@ -1747,7 +1913,7 @@ bool MuseGlimmer::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_
         }();
         if (can_fuse_attn_nv4) nvfp4_prefill_dirty_ = true;
         const int attn_q8_cand = fuse_post_pre_pf ? attn_q8_req_grp(B, n) : 0;
-        if (nvfp4_dense_on_) {
+        if (nv4_dense_like) {
             rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
             attn_xq = nullptr;
         } else if (can_fuse_attn_nv4 &&

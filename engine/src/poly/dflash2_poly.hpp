@@ -144,6 +144,10 @@ public:
     using EmbedFn = std::function<void(const int32_t* tok_dev, int n, float* out_dev, void* stream)>;
     /// Host embedding fallback: token id -> out_host[hidden_size] fp32.
     using HostEmbedFn = std::function<void(int32_t token, float* out_host)>;
+    /// Optional custom LM head GEMM callback: computes Y[M, N] = X[M, K] @ W[N, K]^T * head_scale using caller scratch
+    /// (zero alloc, CUDA Graph capture safe). Returns true iff executed (with head_scale already applied).
+    using HeadGemmFn = std::function<bool(const void* head_w, float head_scale, const float* x_f32, float* y_f32,
+                                          int M, int N, int K, void* stream, void* scratch, size_t scratch_bytes)>;
 
     DFlash2Drafter();
     ~DFlash2Drafter();
@@ -178,11 +182,16 @@ public:
     /// Bind target model's persistent cuBLASLt NVFP4 LM head (non-owning). Bypasses 2-bit DraftHeadScreen
     /// and executes 1-pass cuBLASLt NVFP4 + topk directly inside solo & batched CUDA Graphs.
     bool bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix& head, std::string& err);
+    /// Bind an optional custom LM head GEMM callback (runs inside captured solo & batched CUDA/HIP Graphs).
+    /// Invoked only for quantized head types taking the non-F32/non-BF16/non-cuBLASLt-NVFP4/non-screen/non-Q4
+    /// path (e.g. `kTypeNVFP4` type 40). Cleared on subsequent bind_head() / bind_nvfp4_head() calls.
+    void bind_head_gemm_fn(HeadGemmFn fn);
 #else
     bool bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix&, std::string& err) {
         err = "dflash2_poly: bind_nvfp4_head not supported on this backend";
         return false;
     }
+    void bind_head_gemm_fn(HeadGemmFn) {}
 #endif
 
 #if !defined(STRATA_GPU_METAL)

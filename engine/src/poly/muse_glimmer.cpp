@@ -5,6 +5,7 @@
 
 #include "fattn.hpp"
 #include "gguf_types.hpp"
+#include "mmq_nvfp4_ada.hpp"
 #include "muse_nvfp4_d128.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
@@ -177,6 +178,9 @@ void MuseGlimmer::begin_pass() {
     rope_freqs_loaded_ = false;
     has_fused_qkv_ = false;
     has_q4k_proj_ = false;
+    has_nvfp4_ada_dense_ = false;
+    all_blocks_nvfp4_ = false;
+    nvfp4_ada_on_ = false;
     n_full_ = 0;
     n_swa_ = 0;
     kv_cow_alloc_latched_ = -1;
@@ -390,6 +394,58 @@ bool MuseGlimmer::check_nvfp4_dense_eligible() const noexcept {
 #else
     return false;
 #endif
+}
+
+bool MuseGlimmer::can_use_nvfp4_ada_scratch(int n, int cols) const noexcept {
+    if (n <= 0 || cols < 64 || (cols & 63) != 0 || buf_rows_ <= 0 || n_ff_ <= 0 ||
+        g_ == nullptr || ((reinterpret_cast<uintptr_t>(g_) & 15u) != 0u)) {
+        return false;
+    }
+    const size_t ff_bytes = (size_t) buf_rows_ * (size_t) n_ff_ * sizeof(float);
+    return ff_bytes >= nvfp4_ada::dense_xq_bytes(n, cols);
+}
+
+bool MuseGlimmer::pick_nvfp4_ada_scratch(const float* x, const float* y, int n, int n_in, int n_out,
+                                         void*& out_ptr, size_t& out_bytes) const noexcept {
+    out_ptr = nullptr;
+    out_bytes = 0;
+    if (n <= 0 || n_in < 64 || (n_in & 63) != 0 || n_out <= 0) return false;
+    const size_t need = nvfp4_ada::dense_xq_bytes(n, n_in);
+    if (need == 0) return false;
+    const uintptr_t x_lo = reinterpret_cast<uintptr_t>(x);
+    const size_t x_len = x ? ((size_t) n * (size_t) n_in * sizeof(float)) : 0u;
+    const uintptr_t x_hi = x_lo + x_len;
+    const uintptr_t y_lo = reinterpret_cast<uintptr_t>(y);
+    const size_t y_len = y ? ((size_t) n * (size_t) n_out * sizeof(float)) : 0u;
+    const uintptr_t y_hi = y_lo + y_len;
+    const size_t ff_bytes =
+        (buf_rows_ > 0 && n_ff_ > 0) ? ((size_t) buf_rows_ * (size_t) n_ff_ * sizeof(float)) : 0u;
+    const struct {
+        void* ptr;
+        size_t bytes;
+    } cands[4] = {
+        {h_, ff_bytes},
+        {g_, ff_bytes},
+        {q8_, q8_bytes_},
+        {xq_, xq_bytes_},
+    };
+    auto overlaps = [](uintptr_t a_lo, uintptr_t a_hi, uintptr_t b_lo, uintptr_t b_hi) noexcept {
+        return a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi;
+    };
+    for (const auto& c : cands) {
+        if (c.ptr == nullptr || c.bytes < need || ((reinterpret_cast<uintptr_t>(c.ptr) & 15u) != 0u)) {
+            continue;
+        }
+        const uintptr_t c_lo = reinterpret_cast<uintptr_t>(c.ptr);
+        const uintptr_t c_hi = c_lo + c.bytes;
+        if (overlaps(c_lo, c_hi, x_lo, x_hi) || overlaps(c_lo, c_hi, y_lo, y_hi)) {
+            continue;
+        }
+        out_ptr = c.ptr;
+        out_bytes = c.bytes;
+        return true;
+    }
+    return false;
 }
 
 bool MuseGlimmer::df2_gpu_ring_enabled() noexcept {
@@ -920,6 +976,20 @@ bool MuseGlimmer::try_lin_custom(const Dev& w, const float* x, float* y, int n) 
         nvfp4_ctx_.matmul(head_mat, x, y, n, st_, 0, muse_nvfp4_dense::head_f32_enabled());
         return true;
     }
+#if defined(STRATA_POLY_NVFP4_ADA) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (nvfp4_ada_dense_active() && w.p != nullptr && w.p == output_.p && w.type == kTypeNVFP4 &&
+        x != nullptr && y != nullptr && n > 0 && w.n_out > 0 && w.n_in >= 64 && (w.n_in & 63) == 0) {
+        materialize_deferred_xn(x, n);
+        void* scratch = nullptr;
+        size_t scratch_bytes = 0;
+        if (pick_nvfp4_ada_scratch(x, y, n, w.n_in, w.n_out, scratch, scratch_bytes)) {
+            if (nvfp4_ada::dense_gemm_f32(w.p, w.scale, x, y, n, w.n_out, w.n_in, st_, scratch, scratch_bytes)) {
+                return true;
+            }
+        }
+    }
+#endif
     return false;
 }
 
@@ -1304,6 +1374,51 @@ void MuseGlimmer::on_loaded() {
             break;
         }
     }
+    has_nvfp4_ada_dense_ = false;
+    all_blocks_nvfp4_ = false;
+    nvfp4_ada_on_ = false;
+#if defined(STRATA_POLY_NVFP4_ADA) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (!nvfp4_dense_on_ && nvfp4_ada::device_supported(device_)) {
+        auto is_ada_nv4 = [](const Dev& d) noexcept {
+            return d.p != nullptr && d.type == kTypeNVFP4 && d.n_in >= 64 && (d.n_in & 63) == 0 && d.n_out > 0;
+        };
+        const int il_lo = std::max(0, lo_);
+        const int il_hi = std::min(hi_, (int) blocks_.size());
+        bool any_nv4 = is_ada_nv4(output_);
+        bool all_nv4 = (il_lo < il_hi) && (n_embd_ & 63) == 0 &&
+                       (((n_head_ * head_dim_) & 63) == 0) && (n_ff_ & 63) == 0;
+        for (int il = il_lo; il < il_hi; ++il) {
+            const auto& b = blocks_[(size_t) il];
+            const bool qkv_any = b.wqkv.p ? is_ada_nv4(b.wqkv)
+                                          : (is_ada_nv4(b.wq) || is_ada_nv4(b.wk) || is_ada_nv4(b.wv));
+            const bool qkv_all = b.wqkv.p ? is_ada_nv4(b.wqkv)
+                                          : (is_ada_nv4(b.wq) && is_ada_nv4(b.wk) && is_ada_nv4(b.wv));
+            if (qkv_any || is_ada_nv4(b.wgate) || is_ada_nv4(b.wo) ||
+                is_ada_nv4(b.ffn_gate) || is_ada_nv4(b.ffn_up) || is_ada_nv4(b.ffn_down)) {
+                any_nv4 = true;
+            }
+            if (!(qkv_all && is_ada_nv4(b.wgate) && is_ada_nv4(b.wo) &&
+                  is_ada_nv4(b.ffn_gate) && is_ada_nv4(b.ffn_up) && is_ada_nv4(b.ffn_down))) {
+                all_nv4 = false;
+            }
+        }
+        has_nvfp4_ada_dense_ = any_nv4;
+        all_blocks_nvfp4_ = all_nv4;
+        nvfp4_ada_on_ = !nvfp4_dense_on_ && !opt_.dump && has_nvfp4_ada_dense_ && nvfp4_ada::active();
+        if (df2_ && nvfp4_ada_on_ && output_.type == kTypeNVFP4) {
+            df2_->bind_head_gemm_fn([](const void* hw, float hs, const float* x, float* y, int M, int N, int K,
+                                       void* st, void* scratch, size_t scratch_bytes) -> bool {
+                return nvfp4_ada::dense_gemm_f32(hw, hs, x, y, M, N, K, st, scratch, scratch_bytes);
+            });
+            std::string err;
+            if (!df2_->prepare(df2_->landing(), err)) {
+                throw std::runtime_error(
+                    "failed to re-prepare MuseGlimmer DFlash2 graphs after Ada NVFP4 head bind: " + err);
+            }
+        }
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (nvfp4_dense_on_) {
         nvfp4_ctx_.end_upload(st_);
@@ -1514,6 +1629,7 @@ void MuseGlimmer::on_loaded() {
         if (supports_batch_df2()) add_flag("muse_batch_df2");
 #endif
         if (nvfp4_dense_on_) add_flag("muse_nvfp4_dense");
+        if (nvfp4_ada_dense_active()) add_flag("muse_nvfp4_ada");
 #endif
         if (nv4_d128) add_flag("nvfp4_d128");
         if (cuda_gpu_embed_) add_flag("cuda_gpu_embed");

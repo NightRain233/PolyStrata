@@ -4667,6 +4667,7 @@ struct DFlash2Drafter::Impl {
     uint32_t head_type = 0;
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
+    HeadGemmFn head_gemm_fn;
     int32_t* dvocab = nullptr;       // owned if draft_vocab provided
     uint8_t* dhead = nullptr;        // owned if draft_vocab provided (non-Q4 path)
     void* q4_head = nullptr;         // owned if head_q4 enabled (planar Q4_0 draft LM head)
@@ -5664,6 +5665,7 @@ struct DFlash2Drafter::Impl {
         ext_screen_table = nullptr;
         fr(screen_scratch);
         screen_scratch = nullptr;
+        head_gemm_fn = nullptr;
         head_vram = 0;
         fr(d_meta);
         d_meta = nullptr;
@@ -6472,6 +6474,7 @@ struct DFlash2Drafter::Impl {
                 if (q4_head != nullptr) {
                     q4_draft_head_gemv(q4_head, mask_rows, q4_act, logits, N, n_dvocab, ndraft, head_scale, st);
                 } else {
+                    bool head_scaled = false;
                     if (head_type == 0u) {
                         for (int c0 = 0; c0 < ndraft; c0 += 8) {
                             const int nc = std::min(8, ndraft - c0);
@@ -6485,39 +6488,50 @@ struct DFlash2Drafter::Impl {
                                       logits + (size_t) c0 * n_dvocab, N, (int) n_dvocab, (int) n_dvocab, nc, st);
                         }
                     } else {
-                        kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                        // Measured on RTX 4090 D: direct native_mmvq is ~30-34 us faster than native_mmvq_il on Q6_K (type 14).
-                        const bool il_on = (head_type != 14u);
+                        const size_t gate_bytes =
+                            (size_t) B * (is_nv4 ? std::max<size_t>(2u * (size_t) I, (size_t) (HQ + 2 * KV)) : (size_t) I) *
+                            sizeof(float);
+                        if (head_gemm_fn &&
+                            head_gemm_fn(head_w, head_scale, mask_rows, logits, ndraft, (int) n_dvocab, N, st, gate,
+                                         gate_bytes)) {
+                            head_scaled = true;
+                        } else {
+                            kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
+                            // Measured on RTX 4090 D: direct native_mmvq is ~30-34 us faster than native_mmvq_il on Q6_K (type 14).
+                            const bool il_on = (head_type != 14u);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-                        static const bool head_mma_on = env::env_flag_default("STRATA_POLY_DF2_HEAD_MMA", true);
-                        if (head_mma_on && wide_mmvq::enabled() &&
-                            wide_mmvq::run((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st)) {
-                            // Fast INT8 TC MMA Q6_K/Q5_K/Q4_K/Q8_0 draft head (~2.1x faster than native_mmvq at ndraft=7)
-                        } else
+                            static const bool head_mma_on = env::env_flag_default("STRATA_POLY_DF2_HEAD_MMA", true);
+                            if (head_mma_on && wide_mmvq::enabled() &&
+                                wide_mmvq::run((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st)) {
+                                // Fast INT8 TC MMA Q6_K/Q5_K/Q4_K/Q8_0 draft head (~2.1x faster than native_mmvq at ndraft=7)
+                            } else
 #endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-                        if (head_type == 14u &&
-                            hip_q6k_head_mul(head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st)) {
-                            // gfx1151 1-pass Q6_K LM head (Wave32 GEMV n<=2, INT8 WMMA n=3..64)
-                        } else
+                            if (head_type == 14u &&
+                                hip_q6k_head_mul(head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st)) {
+                                // gfx1151 1-pass Q6_K LM head (Wave32 GEMV n<=2, INT8 WMMA n=3..64)
+                            } else
 #endif
-                        if (il_on && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
-                            kernels::native_q8_1_interleave(xq_head, xil_head, N, ndraft, st);
-                            kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N, (int) n_dvocab,
-                                                    ndraft, st);
-                        } else {
-                            const size_t xq_row = kernels::native_q8_1_bytes(N, 1);
-                            for (int c0 = 0; c0 < ndraft; c0 += 8) {
-                                const int nc = std::min(8, ndraft - c0);
-                                kernels::native_mmvq(
-                                    (int) head_type, head_w,
-                                    static_cast<const uint8_t*>(static_cast<const void*>(xq_head)) +
-                                        (size_t) c0 * xq_row,
-                                    logits + (size_t) c0 * n_dvocab, N, (int) n_dvocab, nc, st);
+                            if (il_on && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
+                                kernels::native_q8_1_interleave(xq_head, xil_head, N, ndraft, st);
+                                kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N,
+                                                        (int) n_dvocab, ndraft, st);
+                            } else {
+                                const size_t xq_row = kernels::native_q8_1_bytes(N, 1);
+                                for (int c0 = 0; c0 < ndraft; c0 += 8) {
+                                    const int nc = std::min(8, ndraft - c0);
+                                    kernels::native_mmvq(
+                                        (int) head_type, head_w,
+                                        static_cast<const uint8_t*>(static_cast<const void*>(xq_head)) +
+                                            (size_t) c0 * xq_row,
+                                        logits + (size_t) c0 * n_dvocab, N, (int) n_dvocab, nc, st);
+                                }
                             }
                         }
                     }
-                    if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
+                    if (!head_scaled && head_scale != 1.0f) {
+                        axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
+                    }
                 }
 
                 // Top-16 per draft row
@@ -7677,6 +7691,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     }
     if (impl_->vram >= impl_->head_vram) impl_->vram -= impl_->head_vram;
     impl_->head_vram = 0;
+    impl_->head_gemm_fn = nullptr;
     df2_nvfp4_detail::nv4_clear_head(impl_->nv4);
     impl_->bound_head = false;
 
@@ -7932,6 +7947,7 @@ bool DFlash2Drafter::bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix& head, 
     if (impl_->logits) { cudaFree(impl_->logits); impl_->logits = nullptr; }
     if (impl_->vram >= impl_->head_vram) impl_->vram -= impl_->head_vram;
     impl_->head_vram = 0;
+    impl_->head_gemm_fn = nullptr;
     df2_nvfp4_detail::nv4_clear_head(impl_->nv4);
     impl_->bound_head = false;
 
@@ -7960,6 +7976,14 @@ bool DFlash2Drafter::bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix& head, 
     impl_->head_scale = hscale;
     impl_->bound_head = true;
     return true;
+}
+
+void DFlash2Drafter::bind_head_gemm_fn(HeadGemmFn fn) {
+    if (!impl_ || !impl_->loaded) return;
+    const OnDevice on_dev(impl_->device);
+    impl_->drop_graphs();
+    impl_->free_batch_work();
+    impl_->head_gemm_fn = std::move(fn);
 }
 
 void DFlash2Drafter::set_shared_screen_table(const void* tbl) {
@@ -9825,35 +9849,47 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                     if (impl_->head_scale != 1.0f)
                         axpy(bw->logits, impl_->head_scale, bw->logits, (int) (M_head * impl_->n_dvocab), false, st);
                 } else {
-                    quantize_q8_1_batched(bw->fn_draft, bw->xq_head, M_head);
+                    const size_t bw_gate_bytes =
+                        (size_t) bw->max_blk *
+                        (is_nv4 ? std::max<size_t>(2u * (size_t) I, (size_t) (HQ + 2 * KV)) : (size_t) I) *
+                        sizeof(float);
+                    bool head_scaled = false;
+                    if (impl_->head_gemm_fn &&
+                        impl_->head_gemm_fn(impl_->head_w, impl_->head_scale, bw->fn_draft, bw->logits, M_head,
+                                            (int) impl_->n_dvocab, N, st, bw->gate, bw_gate_bytes)) {
+                        head_scaled = true;
+                    } else {
+                        quantize_q8_1_batched(bw->fn_draft, bw->xq_head, M_head);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-                    static const bool head_mma_on = env::env_flag_default("STRATA_POLY_DF2_HEAD_MMA", true);
-                    if (!(head_mma_on && wide_mmvq::enabled() &&
-                          wide_mmvq::run((int) impl_->head_type, impl_->head_w, bw->xq_head, bw->logits, N,
-                                         (int) impl_->n_dvocab, M_head, st)))
-#endif
-                    {
-#if defined(STRATA_POLY_HIP_F16_WMMA)
-                        if (impl_->head_type == 14u &&
-                            hip_q6k_head_mul(impl_->head_w, bw->xq_head, bw->logits, N, (int) impl_->n_dvocab,
-                                             M_head, st)) {
-                            // gfx1151 1-pass Q6_K LM head for multi-slot DFlash2
-                        } else
+                        static const bool head_mma_on = env::env_flag_default("STRATA_POLY_DF2_HEAD_MMA", true);
+                        if (!(head_mma_on && wide_mmvq::enabled() &&
+                              wide_mmvq::run((int) impl_->head_type, impl_->head_w, bw->xq_head, bw->logits, N,
+                                             (int) impl_->n_dvocab, M_head, st)))
 #endif
                         {
-                            const size_t xq_col_bytes = (size_t) (N / 32) * 36u;
-                            for (int c0 = 0; c0 < M_head; c0 += 8) {
-                                const int nc = std::min(8, M_head - c0);
-                                kernels::native_mmvq((int) impl_->head_type, impl_->head_w,
-                                                     static_cast<const uint8_t*>(bw->xq_head) +
-                                                         (size_t) c0 * xq_col_bytes,
-                                                     bw->logits + (size_t) c0 * impl_->n_dvocab, N,
-                                                     (int) impl_->n_dvocab, nc, st);
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+                            if (impl_->head_type == 14u &&
+                                hip_q6k_head_mul(impl_->head_w, bw->xq_head, bw->logits, N, (int) impl_->n_dvocab,
+                                                 M_head, st)) {
+                                // gfx1151 1-pass Q6_K LM head for multi-slot DFlash2
+                            } else
+#endif
+                            {
+                                const size_t xq_col_bytes = (size_t) (N / 32) * 36u;
+                                for (int c0 = 0; c0 < M_head; c0 += 8) {
+                                    const int nc = std::min(8, M_head - c0);
+                                    kernels::native_mmvq((int) impl_->head_type, impl_->head_w,
+                                                         static_cast<const uint8_t*>(bw->xq_head) +
+                                                             (size_t) c0 * xq_col_bytes,
+                                                         bw->logits + (size_t) c0 * impl_->n_dvocab, N,
+                                                         (int) impl_->n_dvocab, nc, st);
+                                }
                             }
                         }
                     }
-                    if (impl_->head_scale != 1.0f)
+                    if (!head_scaled && impl_->head_scale != 1.0f) {
                         axpy(bw->logits, impl_->head_scale, bw->logits, (int) (M_head * impl_->n_dvocab), false, st);
+                    }
                 }
                 float* cval = reinterpret_cast<float*>(bw->topscratch);
                 int32_t* cidx = reinterpret_cast<int32_t*>(bw->topscratch + (size_t) M_head * kTopBlocks * kTopK);

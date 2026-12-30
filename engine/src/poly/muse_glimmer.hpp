@@ -74,6 +74,7 @@ public:
     static int cuda_batch_df2_auto_w_for_test(int n_active, int max_r) noexcept;
     static bool df2_gpu_ring_enabled() noexcept;
     bool nvfp4_dense_active() const noexcept { return nvfp4_dense_on_; }
+    bool nvfp4_ada_dense_active() const noexcept { return nvfp4_ada_on_; }
     bool nvfp4_sm120_plan_active() const noexcept { return nvfp4_dense_on_ && nvfp4_ctx_.sm120_plan_active(); }
     bool nvfp4_wide_batch_df2_active() const noexcept {
         return nvfp4_dense_on_ && df2_ != nullptr &&
@@ -277,6 +278,9 @@ private:
     void project_wo(const Block& B, int n);
     void project_ffn(const Block& B, int n, const void* ffn_xq, bool ffn_half, int ffn_q8_g);
     bool check_nvfp4_dense_eligible() const noexcept;
+    bool can_use_nvfp4_ada_scratch(int n, int cols) const noexcept;
+    bool pick_nvfp4_ada_scratch(const float* x, const float* y, int n, int n_in, int n_out,
+                                void*& out_ptr, size_t& out_bytes) const noexcept;
     void store(const float* x, const Block& B, int64_t pos, int n, bool value);
     void store_kv_pair(const float* k_ptr, const float* v_ptr, const Block& B, int64_t pos, int n);
     void run_single_attn(const Block& B, const float* q_ptr, float* att_ptr, int64_t pos, int n);
@@ -339,6 +343,9 @@ private:
     bool rope_freqs_loaded_ = false;
     bool has_fused_qkv_ = false;
     bool has_q4k_proj_ = false;
+    bool has_nvfp4_ada_dense_ = false;
+    bool all_blocks_nvfp4_ = false;
+    bool nvfp4_ada_on_ = false;
     float tok_embd_scale_ = 1.0f;
 
     // Persistent native ModelOpt NVFP4 dense engine (0 duplicate dense_ bytes when active).
