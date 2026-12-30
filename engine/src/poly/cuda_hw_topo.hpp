@@ -427,7 +427,8 @@ struct CudaTierDefaults {
     bool cuda_bmtp_r64 = false;             // 1-step Batch-MTP R64 row cap (STRATA_POLY_CUDA_STEP_R64=bmtp) (flags_hi bit 51)
     bool cuda_bmtp_gdn_ro = false;          // 1-step Batch-MTP read-only GDN/PLE verify (STRATA_POLY_CUDA_GDN_RO_WIDE=bmtp) (flags_hi bit 52)
 
-    // Graduated sm120-8g-wddm-32g persistent host mirror default for full-fit checkpoints (flags_hi bit 53 / logical bit 117)
+    // Graduated Windows 32 GiB persistent host mirror default for full-fit checkpoints
+    // (sm120-8g-wddm-32g & sm89-16g-wddm-32g; flags_hi bit 53 / logical bit 117)
     bool win_persistent_mirror = false;     // Auto-promote persistent direct-I/O mirror when outside <= 10 GiB (flags_hi bit 53)
 
     // Graduated sm121-gb10-128g-uma Qwen4 narrow-M BK=64 TMA hook (flags_hi bit 54 / logical bit 118)
@@ -1242,6 +1243,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.host_ram_guard_opt = true;
         d.cuda_vmm_inplace_resize = true;
         d.win_read_cached_normal = true;
+        d.win_persistent_mirror = true;
         d.cuda_moe_agg = true;
         d.cuda_moe_kquant_tc = true;
         d.cuda_agg_ring_stage = 3;
@@ -1262,9 +1264,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.nvfp4_down_scatter = true;
             d.nvfp4_swiglu_fuse = true;
         }
+        // win_persistent_mirror=true auto-promotes the persistent Direct I/O host mirror when
+        // outside_bytes <= 10 GiB within the 12 GiB WDDM ceiling on 32 GiB hosts with zero OOM/RAM trim.
         // Kept strictly OFF/legacy on sm89-16g-wddm-32g based on hardware measurements:
-        // win_mirror_default=-1 and bulk_pin_mirror=false (cache-less Direct I/O mirror covers all cold experts
-        // without triggering Windows 32 GiB host-RAM trim; bulk_pin_mirror regressed cold decode and triggered trim),
+        // win_mirror_default=-1, bulk_pin_mirror=false, bulk_pin_hot_rank=false, and direct_bulk_swap=false
+        // (Direct I/O mirror covers all cold experts without triggering Windows 32 GiB host-RAM trim;
+        // bulk_pin_mirror regressed cold decode and triggered trim, and direct_bulk_swap gates on bulk_pin_mirror),
         // cuda_window_full_graph and cuda_shexp_side_overlap (resident-only on sm89-24g-linux),
         // cuda_agg_async_stage/overlap/return, stage_lend_decode, demote_reclaim, wide_fast_n32, idx_pool_fp16/tc,
         // draft_cache_boost, q8_prefill_grp, qsa_pair_q8/nvfp4, q8_tma_bk64, bell_prearm, vram_reserve_cap_mib.
