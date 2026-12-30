@@ -1345,7 +1345,7 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             if (hb.room < peak_bytes && (peak_bytes - hb.room) <= metal_cache_bytes_ && exp_ && !freeze_experts_) {
                 const std::optional<uint64_t> pre_file_backed = metal_host_available();
                 const MetalVmStats pre_vm = metal_vm_stats();
-                const MetalPendingFreeSnapshot base_pending = metal_pending_free_;
+                const MetalPendingFreeSnapshot base_pending = metal_effective_pending_free();
                 const size_t before_cache = metal_cache_bytes_;
                 const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresisBytes ? kMetalShrinkHysteresisBytes : 0;
                 const size_t budget_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/true);

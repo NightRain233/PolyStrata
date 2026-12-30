@@ -4305,6 +4305,516 @@ void test_auto_pool_plan_and_planned_pool_bytes() {
     }
 }
 
+void test_aimd_predict_partial_cache_pending_and_cap_room() {
+    // Compile-time constexpr checks on constants, pending-runtime calculation, and cap-room arithmetic.
+    static_assert(kMetalPredictPendingScratchKvBytes == (size_t(768) << 20));
+    static_assert(kMetalPredictPendingStageFallbackBytes == (size_t(330) << 20));
+    static_assert(kMetalPredictPendingDrafterBytes == (size_t(256) << 20));
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(false, false, 0, true) ==
+                  size_t(768 + 330 + 256) * MiB);
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(false, false, size_t(200) * MiB, false) ==
+                  size_t(768 + 200) * MiB);
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(true, true, size_t(200) * MiB, false) == 0);
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(false, false, SIZE_MAX, true) == SIZE_MAX);
+    static_assert(metal_predict_partial_cache_cap_room_calc(SIZE_MAX, size_t(4096) * MiB, 0,
+                                                            size_t(1354) * MiB) == SIZE_MAX);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(4000) * MiB, 0,
+                                                            size_t(1354) * MiB) == size_t(8736) * MiB);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(12000) * MiB,
+                                                            size_t(8000) * MiB, 0) == size_t(10090) * MiB);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(1000) * MiB, size_t(4000) * MiB, 0,
+                                                            size_t(1354) * MiB) == 0);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(4000) * MiB, 0,
+                                                            SIZE_MAX) == 0);
+
+    // 1. <= 18 GiB (0, 16 GiB, exact 18 GiB): metal_predict_partial_cache_aimd_avail_calc stays 100%
+    //    byte-identical to baseline (no pending_rt deduction, no post-fill addback).
+    for (uint64_t ram : {uint64_t(0), 16 * GiB, 18 * GiB}) {
+        const size_t avail_pre = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(9000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/8000 * MiB, /*host_reserve=*/size_t(1536) * MiB,
+            /*eff_cap=*/size_t(8614) * MiB, /*eff_fp=*/size_t(2600) * MiB,
+            /*held=*/0, ram, /*pending_rt=*/size_t(1354) * MiB);
+        CHECK(avail_pre == size_t(8614 - 2600) * MiB);
+        CHECK(size_t(15000) * MiB > avail_pre);
+
+        const size_t avail_post = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(7000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/6000 * MiB, /*host_reserve=*/size_t(1536) * MiB,
+            /*eff_cap=*/size_t(8614) * MiB, /*eff_fp=*/size_t(4600) * MiB,
+            /*held=*/size_t(2000) * MiB, ram, /*pending_rt=*/0);
+        CHECK(avail_post == size_t(8614 - 4600) * MiB);
+    }
+
+    // 2. 24 GiB M3 (~14336 MiB start_cap with 18 GiB rec_wset):
+    //    - 35B MoE (~11.3..15 GiB experts, ~2.5 GiB dense): deducting pending_rt (1354 MiB) without
+    //      double-deducting reserve/ext yields cap_room < all_expert_bytes -> partial=true!
+    //    - Small 9B MoE (~3.5 GiB experts, ~1.5 GiB dense): fits comfortably pre-fill AND post-fill -> false.
+    {
+        const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(24 * GiB, 18 * GiB);
+        const size_t pending_early =
+            metal_predict_partial_cache_pending_bytes_calc(/*scratch=*/false, /*stage=*/false, 0, /*drafter=*/true);
+        CHECK(pending_early == size_t(1354) * MiB);
+
+        const size_t cap_room_35b_early = metal_predict_partial_cache_cap_room_calc(
+            env24.start_cap_bytes, size_t(2500) * MiB, /*held=*/0, pending_early);
+        CHECK(cap_room_35b_early == env24.start_cap_bytes - size_t(2500 + 1354) * MiB);
+        CHECK(size_t(11300) * MiB > cap_room_35b_early);
+
+        // With explicit --vram-reserve-mib 1536 (ext=1280 MiB, eff_cap=start_cap-1280):
+        // cap_room deducts ext ONCE (via eff_cap) and does NOT double-deduct reserve (1536 MiB).
+        const size_t ext = size_t(1280) * MiB;
+        const size_t eff_cap_ext = env24.start_cap_bytes - ext;
+        const size_t avail_with_res = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(15000) * MiB, /*reserve=*/size_t(1536) * MiB,
+            /*host_mem=*/15000 * MiB, env24.host_reserve_bytes,
+            eff_cap_ext, /*eff_fp=*/size_t(2500) * MiB, /*held=*/0, 24 * GiB, pending_early);
+        CHECK(avail_with_res == eff_cap_ext - size_t(2500 + 1354) * MiB);
+
+        // Even at load_shape() before dense weights load (eff_fp ~ 100 MiB, all_expert_bytes ~ GGUF 19 GiB),
+        // deducting pending_rt still classifies 35B MoE as partial=true and small 9B MoE as all-cached=false.
+        const size_t cap_room_shape = metal_predict_partial_cache_cap_room_calc(
+            env24.start_cap_bytes, size_t(100) * MiB, /*held=*/0, pending_early);
+        CHECK(size_t(19000) * MiB > cap_room_shape);
+        CHECK(size_t(5000) * MiB <= cap_room_shape);
+
+        // Small 9B MoE (3.5 GiB experts, 1.5 GiB dense): fits comfortably pre-fill -> partial=false.
+        const size_t cap_room_9b = metal_predict_partial_cache_cap_room_calc(
+            env24.start_cap_bytes, size_t(1500) * MiB, /*held=*/0, pending_early);
+        CHECK(size_t(3584) * MiB <= cap_room_9b);
+
+        // Post-fill runtime query (e.g. batch_window_rows_cap() after filling 10 GiB all-cached experts):
+        // adding held_cache_bytes back to free_b and host_mem and subtracting from eff_fp keeps partial=false!
+        const size_t held_10g = size_t(10000) * MiB;
+        const size_t avail_24g_post = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(2000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/5000 * MiB, env24.host_reserve_bytes,
+            env24.start_cap_bytes, /*eff_fp=*/size_t(2500) * MiB + held_10g,
+            held_10g, 24 * GiB, /*pending_rt=*/0);
+        CHECK(avail_24g_post == size_t(2000) * MiB + held_10g - size_t(256) * MiB);
+        CHECK(held_10g <= avail_24g_post);
+    }
+
+    // 3. 64 GiB M5 Pro (continuous AIMD envelope ~43.5 GiB start_cap): both pre-fill and post-fill
+    //    comfortably exceed 35B MoE expert bytes (~15..19 GiB) -> partial=false; also check SIZE_MAX.
+    {
+        const MetalAimdEnvelope env64 = metal_aimd_envelope_calc(64 * GiB, 48 * GiB);
+        CHECK(env64.start_cap_bytes == size_t(44544) * MiB);
+        const size_t pending =
+            metal_predict_partial_cache_pending_bytes_calc(false, false, size_t(512) * MiB, true);
+        CHECK(pending == size_t(768 + 512 + 256) * MiB);
+        const size_t cap_room = metal_predict_partial_cache_cap_room_calc(
+            env64.start_cap_bytes, size_t(4000) * MiB, /*held=*/0, pending);
+        CHECK(cap_room == env64.start_cap_bytes - size_t(4000 + 1536) * MiB);
+        CHECK(size_t(15000) * MiB <= cap_room);
+        CHECK(size_t(19000) * MiB <= cap_room);
+
+        // Post-fill 64 GiB 35B MoE (15 GiB experts already resident): stays partial=false.
+        const size_t held_15g = size_t(15000) * MiB;
+        const size_t avail_64g_post = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(10000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/12000 * MiB, env64.host_reserve_bytes,
+            env64.start_cap_bytes, /*eff_fp=*/size_t(4000) * MiB + held_15g,
+            held_15g, 64 * GiB, /*pending_rt=*/0);
+        CHECK(avail_64g_post == size_t(12000) * MiB + held_15g - env64.host_reserve_bytes);
+        CHECK(held_15g <= avail_64g_post);
+
+        CHECK(metal_predict_partial_cache_cap_room_calc(
+                  SIZE_MAX, size_t(4000) * MiB, /*held=*/0, pending) == SIZE_MAX);
+    }
+
+    // 4. Subsequent call after expert cache allocation (held_cache_bytes > 0):
+    //    must subtract held_cache_bytes from eff_fp so already-held expert slabs are NEVER double-deducted.
+    {
+        constexpr size_t kCap = size_t(14090) * MiB;
+        constexpr size_t kDense = size_t(2800) * MiB;
+        constexpr size_t kHeld = size_t(8000) * MiB;
+        const size_t before_alloc =
+            metal_predict_partial_cache_cap_room_calc(kCap, kDense, /*held=*/0, /*pending=*/0);
+        const size_t after_alloc =
+            metal_predict_partial_cache_cap_room_calc(kCap, kDense + kHeld, kHeld, /*pending=*/0);
+        CHECK(after_alloc == before_alloc);
+        CHECK(after_alloc == kCap - kDense);
+        // held_cache_bytes > eff_fp saturates non_cache_fp cleanly to 0 (no unsigned underflow).
+        CHECK(metal_predict_partial_cache_cap_room_calc(kCap, size_t(500) * MiB, size_t(1000) * MiB, 0) == kCap);
+    }
+
+    // 5. Overflow / saturation safety near SIZE_MAX.
+    {
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(false, false, SIZE_MAX - MiB, true) == SIZE_MAX);
+        CHECK(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, SIZE_MAX - MiB, 0,
+                                                        size_t(1024) * MiB) == 0);
+        CHECK(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(100) * MiB, 0,
+                                                        SIZE_MAX - MiB) == 0);
+    }
+}
+
+void test_aimd_effective_cap_ram_tier_matrix() {
+    constexpr size_t kAimdStart16 = size_t(8614) * MiB;
+    constexpr size_t kSmallCap16 = size_t(7864) * MiB;
+    constexpr size_t kExpectedFlatCap16 = kSmallCap16 + kMetalAimdFlatPrefillExtraBytes; // 8120 MiB
+    constexpr size_t kAimdStart24 = size_t(14090) * MiB;
+    constexpr size_t kAimdCalm24 = size_t(16640) * MiB;
+    constexpr size_t kAimdRetreated24 = size_t(11500) * MiB;
+    constexpr size_t kSmallCap24 = size_t(11796) * MiB;
+
+    // Compile-time verification across <= 18 GiB, exact 18 GiB vs 18 GiB + 1, 24 GiB non-flat vs flat, and SIZE_MAX.
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true, 0, kAimdStart16, false) ==
+                  kExpectedFlatCap16);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true, 16 * GiB, kAimdStart16, false) ==
+                  kExpectedFlatCap16);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true, 18 * GiB, kAimdStart16, false) ==
+                  kExpectedFlatCap16);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 18 * GiB + 1, kAimdStart24, false) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 18 * GiB + 1, kAimdStart24, true) ==
+                  kAimdStart24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart24, kSmallCap24, true, 24 * GiB, kAimdStart24, false) ==
+                  kAimdStart24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 24 * GiB, kAimdStart24, false) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdRetreated24, kSmallCap24, true, 24 * GiB, kAimdStart24, false) ==
+                  kAimdRetreated24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 24 * GiB, kAimdStart24, true) ==
+                  kAimdStart24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdRetreated24, kSmallCap24, true, 24 * GiB, kAimdStart24, true) ==
+                  kAimdRetreated24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 24 * GiB, SIZE_MAX, true) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(SIZE_MAX, kSmallCap24, true, 24 * GiB, kAimdStart24, true) ==
+                  SIZE_MAX);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, SIZE_MAX, true, 24 * GiB, kAimdStart24, true) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, false, 24 * GiB, kAimdStart24, true) ==
+                  kAimdCalm24);
+
+    // 1. <= 18 GiB (0, 16 GiB, exact 18 GiB): 6-arg overload is 100% byte-identical to 3-arg overload.
+    for (uint64_t ram : {uint64_t(0), 16 * GiB, 18 * GiB}) {
+        for (size_t cap : {size_t(7000 * MiB), kAimdStart16, size_t(10000 * MiB), SIZE_MAX}) {
+            for (bool prompt_on : {false, true}) {
+                const size_t legacy3 = metal_aimd_effective_cap_calc(cap, kSmallCap16, prompt_on);
+                for (bool flat_on : {false, true}) {
+                    CHECK(metal_aimd_effective_cap_calc(cap, kSmallCap16, prompt_on, ram, kAimdStart16, flat_on) ==
+                          legacy3);
+                }
+            }
+        }
+    }
+
+    // 2. 24 GiB (> 18 GiB):
+    //    - Non-flat prompt prefill preserves live aimd_cap_bytes (start_cap, calm_cap, or MD-retreated lower cap)
+    //      with zero 48%+256 MiB cliff.
+    //    - Heavy flat prefill smoothly caps calm_cap down to start_cap while preserving lower MD-retreated cap.
+    const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(24 * GiB, 18 * GiB);
+    const size_t small24 = metal_small_ram_cap_for_calc(24 * GiB, 0, false, kMetalVmPressureNormal);
+    CHECK(small24 + kMetalAimdFlatPrefillExtraBytes < env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(env24.start_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, false) ==
+          env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, false) ==
+          env24.calm_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(kAimdRetreated24, small24, true, 24 * GiB, env24.start_cap_bytes, false) ==
+          kAimdRetreated24);
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, true) ==
+          env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(env24.start_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, true) ==
+          env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(kAimdRetreated24, small24, true, 24 * GiB, env24.start_cap_bytes, true) ==
+          kAimdRetreated24);
+    // Pass-through when !prompt_prefill_active, aimd_cap == SIZE_MAX, or small_ram_cap == SIZE_MAX (e.g. 64 GiB).
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, small24, false, 24 * GiB, env24.start_cap_bytes, true) ==
+          env24.calm_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(SIZE_MAX, small24, true, 24 * GiB, env24.start_cap_bytes, true) == SIZE_MAX);
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, SIZE_MAX, true, 64 * GiB, SIZE_MAX, true) ==
+          env24.calm_cap_bytes);
+}
+
+void test_aimd_consecutive_prompt_shrink_pending_free_reconciliation() {
+    static_assert(kMetalPromptPendingFreeTtlMs == 2000);
+
+    // Models consecutive proactive prompt shrink + allocation calls inside a single read()
+    // while XNU's ri_phys_footprint lags behind cudaFree(slab), verifying:
+    //   1. Net accounting invariant (`stale_fp - pending.freed_bytes == tracked`) across 3 consecutive
+    //      apply_calc calls (including deficit==0 consumption) and exhaustion to zero.
+    //   2. Embedded prompt_owned / prompt_ts_ms + read-side metal_pending_free_effective_calc() gating
+    //      on !in_read and 2000 ms TTL (zero stale reads after InReadGuard exits before end_read()).
+    //   3. Cross-TTL-boundary capture: when shrink crosses the 2000 ms TTL, the newly installed snapshot
+    //      retains valid pre_file_backed and pre_vm baselines.
+    //   4. MetalPendingFreeGuard save/compose(prompt_owned=false)/restore atomic ownership transfer and
+    //      outer guard protection.
+    //   5. end_read() entry force_clear prevents stale prefill snapshots from over-crediting end_free_snap.
+    constexpr size_t kDensePlusKv = size_t(3800) * MiB;
+    constexpr size_t kHostOwn = size_t(200) * MiB;
+    constexpr size_t kInitialCache = size_t(9000) * MiB; // tracked total = 13000 MiB
+    constexpr size_t kTracked0 = kDensePlusKv + kHostOwn + kInitialCache;
+
+    MetalVmSample pre_vm{};
+    pre_vm.valid = true;
+    pre_vm.wired_bytes = 12000 * MiB;
+    pre_vm.reclaimable_bytes = 4000 * MiB;
+    pre_vm.proc_phys_footprint_valid = true;
+    pre_vm.proc_phys_footprint_bytes = uint64_t(kTracked0); // 13000 MiB
+    const std::optional<uint64_t> pre_fb = 4000 * MiB;
+
+    MetalPendingFreeSnapshot pending{};
+    CHECK(!pending.prompt_owned && pending.prompt_ts_ms == UINT64_MAX);
+
+    // 1a. Call #1 (t=1000ms): needs 600 MiB, whole-slab shrink frees 1024 MiB -> net_add = 424 MiB.
+    constexpr size_t kShrink1 = size_t(1024) * MiB;
+    constexpr size_t kAlloc1 = size_t(600) * MiB;
+    metal_prompt_pending_free_apply_calc(pending, kShrink1, kAlloc1, pre_fb, pre_vm, /*now_ms=*/1000);
+    CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000);
+    CHECK(pending.has_pending() && pending.freed_bytes == (kShrink1 - kAlloc1)); // 424 MiB
+    CHECK(pending.pre_vm.proc_phys_footprint_bytes == pre_vm.proc_phys_footprint_bytes);
+    const size_t tracked_1 = kTracked0 - kShrink1 + kAlloc1; // 12576 MiB
+    CHECK(size_t(pre_vm.proc_phys_footprint_bytes) - pending.freed_bytes == tracked_1);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_1 - kHostOwn, kHostOwn, pre_vm, pending) == tracked_1);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_1 - kHostOwn, kHostOwn, pre_vm, MetalPendingFreeSnapshot{}) ==
+          kTracked0);
+
+    // Read-side effective view: live while in_read && < 2000 ms; empty immediately on !in_read or >= 2000 ms or clock back.
+    CHECK(metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/2999).freed_bytes ==
+          size_t(424) * MiB);
+    CHECK(!metal_pending_free_effective_calc(pending, /*in_read=*/false, /*now_ms=*/1001).has_pending());
+    CHECK(!metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/3000).has_pending());
+    CHECK(!metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/999).has_pending());
+
+    // 1b. Call #2 (t=1100ms): deficit==0 (actual_freed==0), caller allocates 300 MiB -> consumes 300 MiB from pending.
+    constexpr size_t kAlloc2 = size_t(300) * MiB;
+    metal_prompt_pending_free_apply_calc(
+        pending, /*actual_freed=*/0, kAlloc2, std::nullopt, MetalVmSample{}, /*now_ms=*/1100);
+    CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000); // consumption does not extend original TTL
+    CHECK(pending.freed_bytes == size_t(124) * MiB); // 424 - 300
+    const size_t tracked_2 = tracked_1 + kAlloc2; // 12876 MiB
+    CHECK(size_t(pre_vm.proc_phys_footprint_bytes) - pending.freed_bytes == tracked_2);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_2 - kHostOwn, kHostOwn, pre_vm, pending) == tracked_2);
+
+    // 1c. Call #3 (t=1200ms): needs 330 MiB, slab shrink frees 512 MiB -> net_add = 182 MiB (total pending = 306 MiB).
+    constexpr size_t kShrink3 = size_t(512) * MiB;
+    constexpr size_t kAlloc3 = size_t(330) * MiB;
+    MetalVmSample vm_s3 = pre_vm;
+    vm_s3.proc_phys_footprint_bytes = uint64_t(kTracked0 + 999 * MiB);
+    metal_prompt_pending_free_apply_calc(pending, kShrink3, kAlloc3, pre_fb, vm_s3, /*now_ms=*/1200);
+    CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1200);
+    CHECK(pending.freed_bytes == size_t(306) * MiB); // 124 + 182
+    CHECK(pending.pre_vm.proc_phys_footprint_bytes == pre_vm.proc_phys_footprint_bytes); // original baseline kept
+    const size_t tracked_3 = tracked_2 - kShrink3 + kAlloc3; // 12694 MiB
+    CHECK(size_t(pre_vm.proc_phys_footprint_bytes) - pending.freed_bytes == tracked_3);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_3 - kHostOwn, kHostOwn, pre_vm, pending) == tracked_3);
+
+    // Partial XNU settlement (-100 MiB) credits only remaining 206 MiB (zero double-crediting),
+    // and a large new alloc pushing tracked above reconciled_fp is immediately accounted via std::max.
+    {
+        MetalVmSample vm_partial = pre_vm;
+        vm_partial.proc_phys_footprint_bytes = pre_vm.proc_phys_footprint_bytes - 100 * MiB;
+        CHECK(metal_unreclaimed_self_fp_bytes_calc(pending, vm_partial) == size_t(206) * MiB);
+        CHECK(metal_aimd_eff_proc_fp_calc(tracked_3 - kHostOwn, kHostOwn, vm_partial, pending) == tracked_3);
+
+        const size_t big_tracked = tracked_3 + size_t(1000) * MiB; // 13694 MiB > stale 13000 MiB
+        CHECK(metal_aimd_eff_proc_fp_calc(big_tracked - kHostOwn, kHostOwn, pre_vm, pending) == big_tracked);
+    }
+
+    // 1d. Call #4 (t=1300ms): deficit==0 alloc of 500 MiB exhausts remaining 306 MiB -> fully cleared.
+    metal_prompt_pending_free_apply_calc(
+        pending, /*actual_freed=*/0, size_t(500) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/1300);
+    CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+    // 2. TTL (2000 ms) expiry in expire_calc() and apply_calc() (including cross-TTL-boundary baseline capture).
+    {
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        CHECK(pending.prompt_owned && pending.freed_bytes == size_t(512) * MiB && pending.prompt_ts_ms == 1000);
+
+        // 1999 ms elapsed -> still live.
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/2999, /*force_clear=*/false);
+        CHECK(pending.prompt_owned && pending.freed_bytes == size_t(512) * MiB && pending.prompt_ts_ms == 1000);
+
+        // Exact 2000 ms elapsed -> expired.
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/3000, /*force_clear=*/false);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+        // Backward clock (now_ms < prompt_ts_ms) -> expires safely without unsigned underflow.
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/5000);
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/4999, /*force_clear=*/false);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+        // Cross-TTL-boundary shrink (t=1000 installed; shrink finishes at t=3015 with freshly captured pre_fb2/pre_vm2):
+        // old 512 MiB snapshot expires FIRST, and new 400 MiB snapshot MUST retain valid pre_fb2 and pre_vm2!
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        const std::optional<uint64_t> pre_fb2 = 3600 * MiB;
+        MetalVmSample fresh_vm = pre_vm;
+        fresh_vm.proc_phys_footprint_bytes = uint64_t(14000) * MiB;
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(600) * MiB, size_t(200) * MiB, pre_fb2, fresh_vm, /*now_ms=*/3015);
+        CHECK(pending.prompt_owned && pending.prompt_ts_ms == 3015);
+        CHECK(pending.freed_bytes == size_t(400) * MiB); // NOT 512 + 400!
+        CHECK(pending.pre_file_backed == pre_fb2);
+        CHECK(pending.pre_vm.valid && pending.pre_vm.proc_phys_footprint_bytes == fresh_vm.proc_phys_footprint_bytes);
+
+        // Expiry inside apply_calc() on deficit==0 consumption path (t=5015ms >= 3015 + 2000).
+        metal_prompt_pending_free_apply_calc(
+            pending, /*actual_freed=*/0, size_t(100) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/5015);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+    }
+
+    // 3. MetalPendingFreeGuard save / compose(prompt_owned=false) / restore atomic ownership transfer
+    //    + strict protection of non-prompt guard snapshots against apply_calc() and expire_calc().
+    {
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(1024) * MiB, size_t(600) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000 && pending.freed_bytes == size_t(424) * MiB);
+
+        // Simulate MetalPendingFreeGuard entering cover() during read(): saves full struct (incl. prompt_owned/ts),
+        // composes non-prompt wired free -> composed snapshot has prompt_owned=false & prompt_ts_ms=UINT64_MAX.
+        const MetalPendingFreeSnapshot saved_by_guard = pending;
+        MetalPendingFreeSnapshot guard_snap = metal_compose_pending_free_snapshot(
+            metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/1200),
+            size_t(500) * MiB, /*pageable=*/0, pre_fb, pre_vm);
+        CHECK(!guard_snap.prompt_owned && guard_snap.prompt_ts_ms == UINT64_MAX);
+        CHECK(guard_snap.freed_bytes == size_t(924) * MiB);
+        CHECK(guard_snap.pre_vm.proc_phys_footprint_bytes == pre_vm.proc_phys_footprint_bytes);
+        pending = guard_snap;
+
+        // Non-prompt snapshot passes through metal_pending_free_effective_calc even when !in_read or huge now_ms.
+        CHECK(metal_pending_free_effective_calc(pending, /*in_read=*/false, /*now_ms=*/999999999).freed_bytes ==
+              size_t(924) * MiB);
+
+        // While guard_snap is active, neither apply_calc nor expire_calc (even force_clear=true) may alter it.
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(1024) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1300);
+        metal_prompt_pending_free_apply_calc(
+            pending, /*actual_freed=*/0, size_t(500) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/999999);
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/999999, /*force_clear=*/false);
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/0, /*force_clear=*/true);
+        CHECK(!pending.prompt_owned && pending.prompt_ts_ms == UINT64_MAX);
+        CHECK(pending.freed_bytes == size_t(924) * MiB);
+
+        // Guard exit restores exact prompt_owned + prompt_ts_ms atomically (zero desync!).
+        pending = saved_by_guard;
+        CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000 && pending.freed_bytes == size_t(424) * MiB);
+        pending = {};
+    }
+
+    // 4. end_read() entry force_clear=true clears live prompt snapshot BEFORE composing end_free_snap,
+    //    preventing stale prefill freed_bytes/pre_vm from over-crediting end_read() reclaim.
+    {
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        CHECK(pending.prompt_owned && pending.freed_bytes == size_t(512) * MiB);
+
+        // end_read() starts at t=1500ms (still within 2000 ms TTL) and force-clears immediately.
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/0, /*force_clear=*/true);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+        MetalVmSample pre_vm_end_read = pre_vm;
+        pre_vm_end_read.proc_phys_footprint_bytes = uint64_t(14200) * MiB;
+        const std::optional<uint64_t> pre_fb_end = 3500 * MiB;
+        const MetalPendingFreeSnapshot end_free_snap = metal_compose_pending_free_snapshot(
+            pending, /*wired_freed_bytes=*/size_t(1000) * MiB, /*pageable=*/0, pre_fb_end, pre_vm_end_read);
+        CHECK(!end_free_snap.prompt_owned && end_free_snap.prompt_ts_ms == UINT64_MAX);
+        CHECK(end_free_snap.freed_bytes == size_t(1000) * MiB); // NOT 1512 MiB!
+        CHECK(end_free_snap.pre_vm.proc_phys_footprint_bytes == pre_vm_end_read.proc_phys_footprint_bytes);
+        CHECK(end_free_snap.pre_file_backed == pre_fb_end);
+    }
+
+    // 5. metal_pending_free_deduct_bytes(), metal_cover() stage_alloc + outer-refill deduction math,
+    //    ensure_stage() OOM-retry alloc_need=0 math, and pre-load (n_moe==0) vs post-fill all_cached gating.
+    {
+        // (a) Wired-only deduction preserves prompt_owned + prompt_ts_ms; wired-then-pageable spillover
+        //     and full exhaustion clear cleanly to empty.
+        MetalPendingFreeSnapshot snap{};
+        snap.freed_bytes = size_t(500) * MiB;
+        snap.pageable_freed_bytes = size_t(100) * MiB;
+        snap.prompt_owned = true;
+        snap.prompt_ts_ms = 4200;
+        metal_pending_free_deduct_bytes(snap, 0);
+        CHECK(snap.freed_bytes == size_t(500) * MiB && snap.pageable_freed_bytes == size_t(100) * MiB &&
+              snap.prompt_owned && snap.prompt_ts_ms == 4200);
+        metal_pending_free_deduct_bytes(snap, size_t(200) * MiB);
+        CHECK(snap.freed_bytes == size_t(300) * MiB && snap.pageable_freed_bytes == size_t(100) * MiB &&
+              snap.prompt_owned && snap.prompt_ts_ms == 4200);
+        metal_pending_free_deduct_bytes(snap, size_t(350) * MiB);
+        CHECK(snap.freed_bytes == 0 && snap.pageable_freed_bytes == size_t(50) * MiB &&
+              snap.has_pending() && snap.prompt_owned);
+        metal_pending_free_deduct_bytes(snap, size_t(80) * MiB);
+        CHECK(!snap.has_pending() && !snap.prompt_owned && snap.prompt_ts_ms == UINT64_MAX);
+        // Empty no-op safety.
+        metal_pending_free_deduct_bytes(snap, size_t(64) * MiB);
+        CHECK(!snap.has_pending() && !snap.prompt_owned);
+
+        // (b) metal_cover() outer-refill consumption math with stage_alloc:
+        //     cache_freed=1024M, net_delta=100M, stage_alloc=330M -> total_alloc=430M, net_wired_freed=594M.
+        //     Refill=800M consumes 206M from outer prompt_owned 500M -> 294M left; refill<=594M consumes 0;
+        //     refill=1000M consumes 406M >= 294M -> clears outer snapshot.
+        const size_t cache_freed = size_t(1024) * MiB;
+        const size_t net_delta = size_t(100) * MiB;
+        const size_t stage_alloc = size_t(330) * MiB;
+        const size_t total_alloc = metal_sat_add_sz(net_delta, stage_alloc);
+        const size_t net_wired_freed = metal_sat_sub_sz(cache_freed, total_alloc);
+        CHECK(total_alloc == size_t(430) * MiB && net_wired_freed == size_t(594) * MiB);
+
+        MetalPendingFreeSnapshot outer{};
+        outer.freed_bytes = size_t(500) * MiB;
+        outer.prompt_owned = true;
+        outer.prompt_ts_ms = 5000;
+        metal_pending_free_deduct_bytes(outer, metal_sat_sub_sz(size_t(500) * MiB, net_wired_freed));
+        CHECK(outer.freed_bytes == size_t(500) * MiB && outer.prompt_owned);
+        metal_pending_free_deduct_bytes(outer, metal_sat_sub_sz(size_t(800) * MiB, net_wired_freed));
+        CHECK(outer.freed_bytes == size_t(294) * MiB && outer.prompt_owned && outer.prompt_ts_ms == 5000);
+        metal_pending_free_deduct_bytes(outer, metal_sat_sub_sz(size_t(1000) * MiB, net_wired_freed));
+        CHECK(!outer.has_pending() && !outer.prompt_owned && outer.prompt_ts_ms == UINT64_MAX);
+
+        // (c) ensure_stage() unified post-alloc deduction math: pre-try and catch shrinks both pass
+        //     alloc_need=0, and alloc_need (330M) is deducted once after dmalloc succeeds across all P0 tiers:
+        //     - P0 == 0: catch frees 1024M, post-try deducts 330M -> 694M (no +330M over-credit);
+        //     - 0 < P0 (100M) < 330M: catch frees 1024M -> 1124M, post-try deducts 330M -> 794M;
+        //     - P0 (500M) > 330M: catch frees 1024M -> 1524M, post-try deducts 330M -> 1194M.
+        {
+            MetalPendingFreeSnapshot s0{};
+            metal_prompt_pending_free_apply_calc(
+                s0, size_t(1024) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6000);
+            metal_prompt_pending_free_apply_calc(
+                s0, /*actual_freed=*/0, size_t(330) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/6010);
+            CHECK(s0.prompt_owned && s0.freed_bytes == size_t(694) * MiB);
+
+            MetalPendingFreeSnapshot s_lt{};
+            metal_prompt_pending_free_apply_calc(
+                s_lt, size_t(100) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6000);
+            metal_prompt_pending_free_apply_calc(
+                s_lt, size_t(1024) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6010);
+            metal_prompt_pending_free_apply_calc(
+                s_lt, /*actual_freed=*/0, size_t(330) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/6020);
+            CHECK(s_lt.prompt_owned && s_lt.freed_bytes == size_t(794) * MiB);
+
+            MetalPendingFreeSnapshot s_gt{};
+            metal_prompt_pending_free_apply_calc(
+                s_gt, size_t(700) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/6000);
+            CHECK(s_gt.freed_bytes == size_t(500) * MiB);
+            metal_prompt_pending_free_apply_calc(
+                s_gt, size_t(1024) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6010);
+            metal_prompt_pending_free_apply_calc(
+                s_gt, /*actual_freed=*/0, size_t(330) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/6020);
+            CHECK(s_gt.prompt_owned && s_gt.freed_bytes == size_t(1194) * MiB);
+        }
+
+        // (d) Pre-load (n_moe == 0, cached == 0 == n_moe*n_expert) must still treat stage_alloc as false
+        //     (deducting stage_bytes_), whereas post-fill (n_moe > 0 && all_cached) treats stage as satisfied.
+        const auto stage_satisfied = [](bool stage_non_null, int n_moe, bool all_cached) {
+            return stage_non_null || (n_moe > 0 && all_cached);
+        };
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(
+                  /*scratch_alloc=*/true, stage_satisfied(false, /*n_moe=*/0, /*all_cached=*/true),
+                  size_t(330) * MiB, /*drafter_pending=*/false) == size_t(330) * MiB);
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(
+                  /*scratch_alloc=*/true, stage_satisfied(false, /*n_moe=*/24, /*all_cached=*/true),
+                  size_t(330) * MiB, /*drafter_pending=*/false) == 0);
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(
+                  /*scratch_alloc=*/true, stage_satisfied(false, /*n_moe=*/24, /*all_cached=*/false),
+                  size_t(330) * MiB, /*drafter_pending=*/false) == size_t(330) * MiB);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4344,6 +4854,9 @@ int main() {
     test_aimd_double_external_hog_md_recovery_and_circuit_breaker();
     test_aimd_flat_prefill_effective_cap();
     test_auto_pool_plan_and_planned_pool_bytes();
+    test_aimd_predict_partial_cache_pending_and_cap_room();
+    test_aimd_effective_cap_ram_tier_matrix();
+    test_aimd_consecutive_prompt_shrink_pending_free_reconciliation();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
