@@ -408,6 +408,45 @@ void test_batched_sync_and_upload_rollback() {
     check(mock.live_chunks.empty() && mock.live_tables.empty(), "clean teardown after upload rollback tests");
 }
 
+void test_async_grow_skips_sync_but_syncs_shrink_and_rollback() {
+    using namespace strata::poly;
+    MockAllocator mock;
+    {
+        HkChunkedMirror m;
+        HkChunkOps ops = mock.ops();
+        ops.sync_on_grow = false;
+        m.init(/*n_seq=*/2, /*n_slots=*/2, /*plane_row_bytes=*/{64, 64}, /*max_context=*/24576, std::move(ops));
+        check(mock.sync_calls == 1, "sync_on_grow=false still calls sync_tables once in init()");
+
+        // Monotonic grows: 0 -> 1 -> 2 -> 3 chunks MUST NOT call sync_tables().
+        m.ensure_rows(0, 8192);
+        check(mock.sync_calls == 1, "sync_on_grow=false skips sync_tables on chunk 0 grow");
+        m.ensure_rows(0, 16384);
+        check(mock.sync_calls == 1, "sync_on_grow=false skips sync_tables on chunk 1 grow");
+        m.ensure_rows(0, 24576);
+        check(mock.sync_calls == 1, "sync_on_grow=false skips sync_tables on chunk 2 grow");
+        check(m.allocated_chunks(0) == 3, "seq 0 grew to 3 chunks without syncing");
+
+        // release_excess() MUST STILL call sync_tables() before detaching chunks.
+        const size_t freed = m.release_excess(0, /*keep_chunks=*/1);
+        check(freed > 0, "release_excess freed chunks");
+        check(mock.sync_calls == 2, "sync_on_grow=false still calls sync_tables on release_excess()");
+
+        // ensure_rows() upload failure rollback MUST STILL call sync_tables() before releasing rolled-back chunks.
+        mock.fail_after_uploads = mock.table_uploads + 2;
+        bool threw = false;
+        try {
+            m.ensure_rows(0, 16384);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "ensure_rows throws on upload_table failure when sync_on_grow=false");
+        check(mock.sync_calls == 3, "sync_on_grow=false still calls sync_tables on ensure_rows rollback");
+        mock.fail_after_uploads = SIZE_MAX;
+    }
+    check(mock.live_chunks.empty() && mock.live_tables.empty(), "clean teardown after sync_on_grow=false test");
+}
+
 }  // namespace
 
 int main() {
@@ -417,6 +456,7 @@ int main() {
     test_small_context_sizing();
     test_tag_encoding_and_epoch_wraparound();
     test_batched_sync_and_upload_rollback();
+    test_async_grow_skips_sync_but_syncs_shrink_and_rollback();
     if (g_failed != 0) {
         std::fprintf(stderr, "hk_chunked_mirror_test: %d checks FAILED\n", g_failed);
         return 1;

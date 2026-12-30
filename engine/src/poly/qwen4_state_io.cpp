@@ -1826,6 +1826,7 @@ void Qwen4::on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
 }
 
 void Qwen4::sync_hot_ring(int64_t pos) {
+    hk_flat_.invalidate_all();
     const int ring = kv_ring();
     if (ring <= 0) return;
     // The ring is rebuilt for a state that was rewound (load_extra()) or a layout that changed: cells older than the ring may have been

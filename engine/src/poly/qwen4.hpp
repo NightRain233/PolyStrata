@@ -10,6 +10,7 @@
 
 #include "basinkv.hpp"
 #include "batch_df2_buckets.hpp"
+#include "cuda_hk_flat_prefill.hpp"
 #include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
 #include "draft_graph_policy.hpp"
@@ -654,7 +655,8 @@ private:
                        const long long* at, const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr);
     void start_kv_stage_dma_seq(const CacheSlot& S, int seq, int buf, int64_t row0, int m, bool wait_store);
     void attn_stream_qsa_batch(Block& B, CacheSlot& S, int seq, int64_t pos, int n, const float* q, float* out,
-                               const float* idx_q = nullptr, const void* idx_pool = nullptr);
+                               const float* idx_q = nullptr, const void* idx_pool = nullptr,
+                               const float* qg = nullptr, void* q8_out = nullptr, bool* gated_done = nullptr);
     void restore_ring_range_batch(const CacheSlot& S, int seq, int64_t r_lo, int64_t r_hi, bool sync_q4 = true);
     /// the rows a translate call can take: each may miss every block it selects
     int hk_rows_per_call() const {
@@ -1263,6 +1265,7 @@ private:
     bool hk_counters_init_ = false;      ///< shared hk_scratch_.counters clock initialized to 1 once
     bool hk_shared_cleared_ = false;     ///< batch host-KV: shared S.hk_ent tables zeroed once
     HkChunkedMirror hk_mirror_;          ///< batch host-KV: lazy 8192-row chunked pinned host mirrors per (seq, slot, plane)
+    CudaHkFlatStore hk_flat_;            ///< batch host-KV: ephemeral shared flat NVFP4 prefill buffers (sm120-96g)
     HkEpochTable hk_epochs_;             ///< batch host-KV: monotonic per-sequence epoch tags (1..4095)
     uint32_t* d_seq_epoch_ = nullptr;    ///< batch host-KV: fixed-address device epoch array [n_seq] (graph-safe)
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
