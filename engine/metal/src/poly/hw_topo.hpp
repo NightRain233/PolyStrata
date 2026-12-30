@@ -226,10 +226,14 @@ inline bool is_apple10_pro_64g_tier(const MetalHwTopo& topo) noexcept {
 }
 
 /// Verified Apple10 Ultra >= 96 GiB overlay (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB host RAM).
-inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
+inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
     return is_apple10_gen17(topo) &&
            topo.gpu_cores >= 48 &&
-           topo.host_ram_bytes >= (uint64_t(96) << 30);
+           ram_bytes >= (uint64_t(96) << 30);
+}
+
+inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_ultra_96g_tier(topo, topo.host_ram_bytes);
 }
 
 /// Union of hardware-verified Apple10 >= 64 GiB overlays (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
@@ -486,6 +490,7 @@ struct MetalTierDefaults {
     bool shared_prefix_preindex = false;  // STRATA_SHARED_PREFIX_PREINDEX (via INFO shared_prefix_preindex_auto=1)
     bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
     bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
+    bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
@@ -621,6 +626,12 @@ int metal_batch_prefill_chunk_burst() noexcept;
 
 /// Bounded drain-decode-first interleave policy for ultra-long prefill (strictly apple10-ultra-96g+ and !FORCE_M3).
 bool metal_ul_prefill_drain_decode_enabled() noexcept;
+
+/// Active high-RAM Metal UMA KV reclaim guard (strictly apple10-ultra-96g+ under autotune and !FORCE_M3).
+bool metal_uma_active_kv_reclaim_enabled() noexcept;
+
+/// Same as metal_uma_active_kv_reclaim_enabled(), also validating `ram_bytes` against the >= 96 GiB tier floor.
+bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept;
 
 /// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
 struct MetalCliSpecDefaults {

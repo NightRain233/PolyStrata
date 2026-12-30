@@ -678,6 +678,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.shared_prefix_preindex = true;
     d.df2_planar_q8_k8 = true;
     d.ul_prefill_drain_decode = true;
+    d.uma_active_kv_reclaim = true;
 }
 
 }  // namespace
@@ -863,6 +864,14 @@ int metal_batch_prefill_chunk_burst() noexcept {
 
 bool metal_ul_prefill_drain_decode_enabled() noexcept {
     return !metal_force_m3_enabled() && metal_tier_defaults_now().ul_prefill_drain_decode;
+}
+
+bool metal_uma_active_kv_reclaim_enabled() noexcept {
+    return !metal_force_m3_enabled() && metal_tier_defaults_now().uma_active_kv_reclaim;
+}
+
+bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept {
+    return metal_uma_active_kv_reclaim_enabled() && is_apple10_ultra_96g_tier(hw_topo(), ram_bytes);
 }
 
 std::string format_metal_info_auto_flags() {
