@@ -24,6 +24,7 @@
 #include "qwen4_hk_prefill.hpp"
 #include "wide_mmvq.hpp"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -2195,7 +2196,17 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::q8_tma_bk64_narrow,
     };
     static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 118, "all 118 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == cuda_detail::detail::kCudaTierBoolFieldCount,
+                  "kBoolFields audit list must match kCudaTierBoolFlags 1-to-1");
     for (auto mem : kBoolFields) {
+        bool found_in_table = false;
+        for (size_t i = 0; i < cuda_detail::detail::kCudaTierBoolFieldCount; ++i) {
+            if (cuda_detail::detail::kCudaTierBoolFlags[i].member == mem) {
+                found_in_table = true;
+                break;
+            }
+        }
+        CHECK(found_in_table);
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
         set_active_cuda_tier_defaults(d);
@@ -6877,9 +6888,229 @@ void test_sm89_partial_reserve_and_batch_gdn_ro() {
     }
 }
 
+void test_flag_table_auto_bits_and_multiword() {
+    namespace dtl = cuda_detail::detail;
+
+    // 1. Fresh startup default state before any set_active_cuda_tier_defaults() write:
+    //    must match CudaTierDefaults{} field-for-field (nvfp4_fast == true, all other bools false).
+    const CudaTierDefaults baseline{};
+    {
+        const CudaTierDefaults init = active_cuda_tier_defaults();
+        CHECK(defaults_equal(init, baseline));
+        CHECK(init.nvfp4_fast);
+        CHECK(count_active_cuda_tier_features(init) == 0);
+
+        const dtl::CudaTierFlagWords base_words = dtl::pack_cuda_tier_flag_words(baseline);
+        CHECK(base_words[0] == (uint64_t(1) << 11));
+        for (size_t w = 1; w < dtl::kCudaTierFlagWords; ++w) {
+            CHECK(base_words[w] == 0u);
+        }
+
+        dtl::ActiveCudaTierStore fresh_store{};
+        CHECK(fresh_store.flag_words[0].load(std::memory_order_relaxed) == (uint64_t(1) << 11));
+        for (size_t w = 1; w < dtl::kCudaTierFlagWords; ++w) {
+            CHECK(fresh_store.flag_words[w].load(std::memory_order_relaxed) == 0u);
+        }
+    }
+
+    // 2. Exhaustive single-bit & round-trip sweep over the entire auto-numbered kCudaTierBoolFlags table.
+    //    Every live bool field in CudaTierDefaults (with retired legacy gap at bit 13)
+    //    must map to its exact (word = bit / 64, offset = bit % 64) with zero collisions and zero omissions.
+    static_assert(dtl::kCudaTierFlagCount >= 119u, "expected at least 119 logical flag slots (including retired bit 13)");
+    static_assert(dtl::kCudaTierFlagCount == dtl::kCudaTierBoolFieldCount + 1u,
+                  "logical flag slot count must equal live bool count + 1 retired gap");
+    static_assert(dtl::kCudaTierFlagWords >= 3u, "flag storage must reserve at least 3 uint64_t words (192 bits)");
+    static_assert(std::tuple_size<decltype(dtl::ActiveCudaTierStore::flag_words)>::value >= 3u,
+                  "ActiveCudaTierStore::flag_words must hold at least 3 words");
+
+    CudaTierDefaults all_false{};
+    all_false.nvfp4_fast = false;
+    CudaTierDefaults all_true = all_false;
+    for (size_t i = 0; i < dtl::kCudaTierBoolFieldCount; ++i) {
+        all_true.*(dtl::kCudaTierBoolFlags[i].member) = true;
+    }
+
+    // Build expected_full dynamically from kCudaTierFlagCount and reserved_legacy_13 so this test
+    // never hardcodes a word-1 bit width or risks `uint64_t(1) << 64` UB across 64/128/192-bit boundaries.
+    dtl::CudaTierFlagWords expected_full{};
+    for (size_t bit_idx = 0; bit_idx < dtl::kCudaTierFlagCount; ++bit_idx) {
+        if (bit_idx == static_cast<size_t>(dtl::CudaTierFlagBit::reserved_legacy_13)) continue;
+        dtl::set_cuda_tier_flag_bit(expected_full, bit_idx);
+    }
+
+    {
+        const dtl::CudaTierFlagWords zero_words = dtl::pack_cuda_tier_flag_words(all_false);
+        for (size_t w = 0; w < dtl::kCudaTierFlagWords; ++w) {
+            CHECK(zero_words[w] == 0u);
+        }
+        const dtl::CudaTierFlagWords full_words = dtl::pack_cuda_tier_flag_words(all_true);
+        for (size_t w = 0; w < dtl::kCudaTierFlagWords; ++w) {
+            CHECK(full_words[w] == expected_full[w]);
+        }
+
+        set_active_cuda_tier_defaults(all_true);
+        CHECK(defaults_equal(active_cuda_tier_defaults(), all_true));
+        set_active_cuda_tier_defaults(all_false);
+        CHECK(defaults_equal(active_cuda_tier_defaults(), all_false));
+    }
+
+    for (size_t i = 0; i < dtl::kCudaTierBoolFieldCount; ++i) {
+        const dtl::CudaTierBoolFlagDesc& desc = dtl::kCudaTierBoolFlags[i];
+        const size_t bit_idx = static_cast<size_t>(desc.bit);
+        const size_t word_idx = bit_idx / 64u;
+        const size_t bit_off = bit_idx % 64u;
+
+        CHECK(desc.member != nullptr);
+        CHECK(desc.name != nullptr && desc.name[0] != '\0');
+        CHECK(bit_idx < dtl::kCudaTierFlagCount);
+        CHECK(bit_idx != static_cast<size_t>(dtl::CudaTierFlagBit::reserved_legacy_13));
+
+        // 2a. Only desc.member == true (all other 117 bools false): exactly (word_idx, bit_off) is set.
+        CudaTierDefaults single = all_false;
+        single.*(desc.member) = true;
+        const dtl::CudaTierFlagWords words = dtl::pack_cuda_tier_flag_words(single);
+        for (size_t w = 0; w < dtl::kCudaTierFlagWords; ++w) {
+            const uint64_t expected = (w == word_idx) ? (uint64_t(1) << bit_off) : uint64_t(0);
+            CHECK(words[w] == expected);
+        }
+        CHECK(dtl::pack_cuda_tier_flags(single) == words[0]);
+        CHECK(dtl::pack_cuda_tier_flags_hi(single) == words[1]);
+
+        // 2b. Unpack multi-word into inverted (all_true) struct proves every bit is explicitly written.
+        CudaTierDefaults unp = all_true;
+        dtl::unpack_cuda_tier_flag_words(words, unp);
+        CHECK(defaults_equal(unp, single));
+
+        // 2c. Backward-compatible word-scoped unpack isolation:
+        //     unpack_cuda_tier_flags touches ONLY [0..63]; unpack_cuda_tier_flags_hi touches ONLY [64..127].
+        CudaTierDefaults unp_lo = all_true;
+        dtl::unpack_cuda_tier_flags(words[0], unp_lo);
+        CudaTierDefaults unp_hi = all_true;
+        dtl::unpack_cuda_tier_flags_hi(words[1], unp_hi);
+        for (size_t j = 0; j < dtl::kCudaTierBoolFieldCount; ++j) {
+            const size_t bj = static_cast<size_t>(dtl::kCudaTierBoolFlags[j].bit);
+            const bool expect_lo = (bj < 64u) ? (j == i) : true;
+            const bool expect_hi = (bj >= 64u && bj < 128u) ? (j == i) : true;
+            CHECK((unp_lo.*(dtl::kCudaTierBoolFlags[j].member)) == expect_lo);
+            CHECK((unp_hi.*(dtl::kCudaTierBoolFlags[j].member)) == expect_hi);
+        }
+
+        // 2d. Active store round-trip: desc.member == true and every other bool == false.
+        set_active_cuda_tier_defaults(single);
+        const CudaTierDefaults got = active_cuda_tier_defaults();
+        CHECK(defaults_equal(got, single));
+        CHECK(got.*(desc.member));
+        for (size_t j = 0; j < dtl::kCudaTierBoolFieldCount; ++j) {
+            if (j != i) CHECK(!(got.*(dtl::kCudaTierBoolFlags[j].member)));
+        }
+
+        // 2e. Flipping single field from baseline must register exactly 1 active feature.
+        CudaTierDefaults flipped = baseline;
+        flipped.*(desc.member) = !(flipped.*(desc.member));
+        CHECK(count_active_cuda_tier_features(flipped) == 1);
+    }
+
+    // 3. Multi-word capacity, word 2 (bits 128..191), and >192-bit automatic word expansion.
+    {
+        CHECK(dtl::cuda_tier_flag_word_count(0u) == 3u);
+        CHECK(dtl::cuda_tier_flag_word_count(1u) == 3u);
+        CHECK(dtl::cuda_tier_flag_word_count(64u) == 3u);
+        CHECK(dtl::cuda_tier_flag_word_count(119u) == 3u);
+        CHECK(dtl::cuda_tier_flag_word_count(128u) == 3u);
+        CHECK(dtl::cuda_tier_flag_word_count(129u) == 3u);
+        CHECK(dtl::cuda_tier_flag_word_count(192u) == 3u);
+        CHECK(dtl::cuda_tier_flag_word_count(193u) == 4u);
+        CHECK(dtl::cuda_tier_flag_word_count(256u) == 4u);
+        CHECK(dtl::cuda_tier_flag_word_count(257u) == 5u);
+
+        // Exercise every bit 128..191 in word 2 of CudaTierFlagWords.
+        for (size_t bit_idx = 128u; bit_idx < 192u; ++bit_idx) {
+            dtl::CudaTierFlagWords w2{};
+            dtl::set_cuda_tier_flag_bit(w2, bit_idx);
+            CHECK(w2[0] == 0u);
+            CHECK(w2[1] == 0u);
+            CHECK(w2[2] == (uint64_t(1) << (bit_idx - 128u)));
+            for (size_t probe = 0u; probe < 192u; ++probe) {
+                CHECK(dtl::test_cuda_tier_flag_bit(w2, probe) == (probe == bit_idx));
+            }
+        }
+
+        // Verify 4-word automatic expansion beyond 192 bits (bits 192..255 -> word 3).
+        constexpr size_t kFourWords = dtl::cuda_tier_flag_word_count(193u);
+        static_assert(kFourWords == 4u, "193 bits must auto-expand to 4 uint64_t words");
+        std::array<uint64_t, kFourWords> w4{};
+        dtl::set_cuda_tier_flag_bit(w4, 128u);
+        dtl::set_cuda_tier_flag_bit(w4, 191u);
+        dtl::set_cuda_tier_flag_bit(w4, 192u);
+        dtl::set_cuda_tier_flag_bit(w4, 255u);
+        CHECK(w4[0] == 0u && w4[1] == 0u);
+        CHECK(w4[2] == ((uint64_t(1) << 0) | (uint64_t(1) << 63)));
+        CHECK(w4[3] == ((uint64_t(1) << 0) | (uint64_t(1) << 63)));
+        CHECK(dtl::test_cuda_tier_flag_bit(w4, 128u) && dtl::test_cuda_tier_flag_bit(w4, 191u));
+        CHECK(dtl::test_cuda_tier_flag_bit(w4, 192u) && dtl::test_cuda_tier_flag_bit(w4, 255u));
+        CHECK(!dtl::test_cuda_tier_flag_bit(w4, 127u) && !dtl::test_cuda_tier_flag_bit(w4, 193u));
+
+        // Unpack immunity against all unassigned/retired bits (noise = ~expected_full across all words).
+        dtl::CudaTierFlagWords noise{};
+        for (size_t w = 0; w < dtl::kCudaTierFlagWords; ++w) {
+            noise[w] = ~expected_full[w];
+        }
+        CudaTierDefaults unp_noise = all_true;
+        dtl::unpack_cuda_tier_flag_words(noise, unp_noise);
+        CHECK(defaults_equal(unp_noise, all_false));
+
+        dtl::CudaTierFlagWords base_with_noise = dtl::pack_cuda_tier_flag_words(baseline);
+        for (size_t w = 0; w < dtl::kCudaTierFlagWords; ++w) {
+            base_with_noise[w] |= noise[w];
+        }
+        CudaTierDefaults unp_base = all_false;
+        dtl::unpack_cuda_tier_flag_words(base_with_noise, unp_base);
+        CHECK(defaults_equal(unp_base, baseline));
+
+        // Instantiate word-2 unpack (must compile cleanly under -Wall -Wextra -Werror -Wpedantic
+        // even when word 2 has zero assigned slots, and must never perturb fields outside word 2).
+        {
+            CudaTierDefaults w2_set = baseline;
+            dtl::unpack_cuda_tier_flag_word<2>(~uint64_t(0), w2_set);
+            CudaTierDefaults w2_clr = all_true;
+            dtl::unpack_cuda_tier_flag_word<2>(uint64_t(0), w2_clr);
+            for (size_t j = 0; j < dtl::kCudaTierBoolFieldCount; ++j) {
+                const size_t bj = static_cast<size_t>(dtl::kCudaTierBoolFlags[j].bit);
+                const auto mem = dtl::kCudaTierBoolFlags[j].member;
+                if (bj >= 128u && bj < 192u) {
+                    CHECK(w2_set.*mem);
+                    CHECK(!(w2_clr.*mem));
+                } else {
+                    CHECK((w2_set.*mem) == (baseline.*mem));
+                    CHECK((w2_clr.*mem) == (all_true.*mem));
+                }
+            }
+        }
+
+        // Direct atomic storage capacity check on ActiveCudaTierStore::flag_words[2] (word 2).
+        dtl::ActiveCudaTierStore local_store{};
+        const uint64_t masks[] = {
+            uint64_t(1) << 0,   // logical bit 128
+            uint64_t(1) << 31,  // logical bit 159
+            uint64_t(1) << 63,  // logical bit 191
+            ~uint64_t(0),       // all 64 bits of word 2
+        };
+        for (uint64_t mask : masks) {
+            local_store.flag_words[2].store(mask, std::memory_order_relaxed);
+            CHECK(local_store.flag_words[2].load(std::memory_order_relaxed) == mask);
+            CHECK(local_store.flag_words[0].load(std::memory_order_relaxed) == (uint64_t(1) << 11));
+            CHECK(local_store.flag_words[1].load(std::memory_order_relaxed) == 0u);
+        }
+    }
+
+    reset_active_cuda_tier_defaults();
+    CHECK(defaults_equal(active_cuda_tier_defaults(), baseline));
+}
+
 }  // namespace
 
 int main() {
+    test_flag_table_auto_bits_and_multiword();  // runs first to verify virgin startup ActiveCudaTierStore state
     test_parse_cuda_autotune_env();
     test_parse_cuda_win8g_low_ram_env();
     test_parse_optional_bool_str();
