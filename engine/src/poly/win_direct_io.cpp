@@ -3,12 +3,14 @@
 #include "poly_env.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -57,6 +59,20 @@ uint32_t next_pow2_at_least(uint32_t v, uint32_t floor_align) {
     uint32_t a = floor_align;
     while (a < v && a < (1u << 20)) a <<= 1;
     return a;
+}
+
+uint64_t align_down_u64(uint64_t v, uint64_t a) noexcept {
+    return (v / a) * a;
+}
+
+uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : (a + b);
+}
+
+uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
+    const uint64_t rem = v % a;
+    if (rem == 0) return v;
+    return sat_add_u64(v, a - rem);
 }
 
 #if defined(_WIN32)
@@ -842,6 +858,283 @@ bool DirectIoReader::read_batch(const DirectReadSpan* spans, size_t count, std::
         stats->unbuffered = impl_->unbuffered;
     }
     if (!ok && err.empty()) err = "DirectIoReader: one or more read pieces failed";
+    return ok;
+}
+
+void plan_coalesced_direct_reads(const DirectReadSpan* spans, size_t count, uint32_t align,
+                                 size_t max_gap_bytes, size_t max_chunk_bytes,
+                                 std::vector<DirectReadSpan>& sorted_spans_out,
+                                 std::vector<CoalescedReadChunk>& chunks_out) {
+    sorted_spans_out.clear();
+    chunks_out.clear();
+    if (!spans || count == 0) return;
+
+    const uint64_t A = align > 0 ? static_cast<uint64_t>(align) : static_cast<uint64_t>(DirectIoReader::kDefaultAlign);
+    constexpr uint64_t kMaxChunkHardCap = uint64_t(1) << 30;  // 1 GiB upper bound keeps io_len inside uint32_t
+    const uint64_t req_chunk = std::min<uint64_t>(static_cast<uint64_t>(max_chunk_bytes), kMaxChunkHardCap);
+    const uint64_t eff_max_chunk = std::max<uint64_t>(A, align_down_u64(req_chunk, A));
+    // Largest multiple of A representable in uint64_t: prevents align_up saturation from breaking io_len % A == 0.
+    const uint64_t max_aligned_end = align_down_u64(std::numeric_limits<uint64_t>::max(), A);
+
+    sorted_spans_out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const DirectReadSpan& b = spans[i];
+        if (b.length == 0) continue;
+        if (b.offset >= max_aligned_end || b.length > max_aligned_end - b.offset) continue;
+        uint64_t cur_off = b.offset;
+        uint64_t rem = b.length;
+        uint8_t* cur_dst = b.dst;
+        while (rem > 0) {
+            const uint64_t lo = align_down_u64(cur_off, A);
+            const uint64_t hi = align_up_u64(sat_add_u64(cur_off, rem), A);
+            if (hi >= lo && (hi - lo) <= eff_max_chunk && rem <= eff_max_chunk) {
+                sorted_spans_out.push_back(DirectReadSpan{cur_off, rem, cur_dst});
+                break;
+            }
+            const uint64_t head_pad = cur_off - lo;
+            const uint64_t avail = eff_max_chunk > head_pad ? (eff_max_chunk - head_pad) : uint64_t(1);
+            const uint64_t take = std::min(rem, avail);
+            sorted_spans_out.push_back(DirectReadSpan{cur_off, take, cur_dst});
+            cur_off = sat_add_u64(cur_off, take);
+            if (cur_dst) cur_dst += static_cast<size_t>(take);
+            rem -= take;
+        }
+    }
+    if (sorted_spans_out.empty()) return;
+
+    std::sort(sorted_spans_out.begin(), sorted_spans_out.end(),
+              [](const DirectReadSpan& a, const DirectReadSpan& b) {
+                  return a.offset != b.offset ? a.offset < b.offset : a.length < b.length;
+              });
+
+    const uint64_t gap_lim = static_cast<uint64_t>(max_gap_bytes);
+    size_t i = 0;
+    while (i < sorted_spans_out.size()) {
+        const DirectReadSpan& first = sorted_spans_out[i];
+        const uint64_t chunk_off = align_down_u64(first.offset, A);
+        uint64_t chunk_max_end = sat_add_u64(first.offset, first.length);
+        size_t j = i + 1;
+        while (j < sorted_spans_out.size()) {
+            const DirectReadSpan& sp = sorted_spans_out[j];
+            const bool gap_ok = (sp.offset <= chunk_max_end) || ((sp.offset - chunk_max_end) <= gap_lim);
+            if (!gap_ok) break;
+            const uint64_t sp_end = sat_add_u64(sp.offset, sp.length);
+            const uint64_t cand_max_end = std::max(chunk_max_end, sp_end);
+            const uint64_t cand_io_end = align_up_u64(cand_max_end, A);
+            if (cand_io_end < chunk_off || (cand_io_end - chunk_off) > eff_max_chunk) break;
+            chunk_max_end = cand_max_end;
+            ++j;
+        }
+        const uint64_t io_end = align_up_u64(chunk_max_end, A);
+        const uint64_t io_len64 = io_end > chunk_off ? (io_end - chunk_off) : A;
+        chunks_out.push_back(CoalescedReadChunk{chunk_off, static_cast<uint32_t>(io_len64), i, j - i});
+        i = j;
+    }
+}
+
+bool DirectIoReader::read_batch_coalesced(const DirectReadSpan* spans, size_t count, std::string& err,
+                                          DirectReadStats* stats, size_t max_gap_bytes, size_t max_chunk_bytes) {
+    std::lock_guard<std::mutex> call_lk(impl_->call_mu);
+    if (stats) {
+        *stats = DirectReadStats{};
+        stats->unbuffered = impl_->unbuffered;
+    }
+    if (!is_open()) {
+        err = "DirectIoReader: file is not open";
+        return false;
+    }
+    if (count == 0) return true;
+    if (!spans) {
+        err = "DirectIoReader: null spans pointer";
+        return false;
+    }
+
+    uint64_t total_req = 0;
+    for (size_t si = 0; si < count; ++si) {
+        const DirectReadSpan& b = spans[si];
+        if (b.length == 0) continue;
+        if (!b.dst) {
+            err = "DirectIoReader: null destination buffer";
+            return false;
+        }
+        if (b.offset > impl_->size || b.length > impl_->size - b.offset) {
+            err = "DirectIoReader: read past end of file";
+            return false;
+        }
+        total_req += b.length;
+    }
+    if (total_req == 0) return true;
+
+    std::vector<DirectReadSpan> sorted_spans;
+    std::vector<CoalescedReadChunk> chunks;
+    plan_coalesced_direct_reads(spans, count, impl_->align, max_gap_bytes, max_chunk_bytes, sorted_spans, chunks);
+    if (chunks.empty()) return true;
+
+    const uint32_t A = impl_->align;
+    size_t max_io_len = A;
+    for (const CoalescedReadChunk& ch : chunks) {
+        max_io_len = std::max<size_t>(max_io_len, static_cast<size_t>(ch.io_len));
+    }
+
+    std::atomic<size_t> next_chunk{0};
+    std::atomic<uint64_t> bounce_bytes{0};
+    std::atomic<uint64_t> fallback_bytes{0};
+    std::atomic<uint64_t> direct_pieces{0};
+    std::atomic<uint64_t> bounce_pieces{0};
+    std::atomic<bool> any_failed{false};
+    std::atomic<bool> any_unbuffered{false};
+    std::mutex fallback_mu;
+
+#if defined(_WIN32)
+    const std::wstring wpath = utf8_to_wide(impl_->path);
+    const bool want_unbuf = impl_->unbuffered;
+#endif
+
+    const auto run_worker = [&]() {
+        struct BufGuard {
+            uint8_t* ptr = nullptr;
+            ~BufGuard() { DirectIoReader::free_aligned(ptr); }
+        };
+#if defined(_WIN32)
+        struct HandleGuard {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            ~HandleGuard() {
+                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            }
+        } hg{};
+        bool handle_unbuf = want_unbuf;
+        if (!wpath.empty()) {
+            const DWORD flags = (want_unbuf ? FILE_FLAG_NO_BUFFERING : 0u) | FILE_FLAG_SEQUENTIAL_SCAN;
+            hg.h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               flags, nullptr);
+            if (hg.h == INVALID_HANDLE_VALUE && want_unbuf) {
+                handle_unbuf = false;
+                hg.h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            }
+        }
+        BufGuard bg{};
+        if (hg.h != INVALID_HANDLE_VALUE) {
+            bg.ptr = static_cast<uint8_t*>(DirectIoReader::alloc_aligned(max_io_len, A));
+        }
+#else
+        BufGuard bg{static_cast<uint8_t*>(DirectIoReader::alloc_aligned(max_io_len, A))};
+#endif
+        for (;;) {
+            const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= chunks.size()) break;
+            const CoalescedReadChunk& ch = chunks[ci];
+            uint64_t max_end = ch.file_off;
+            for (size_t si = ch.first_span; si < ch.first_span + ch.span_count; ++si) {
+                max_end = std::max(max_end, sorted_spans[si].offset + sorted_spans[si].length);
+            }
+            const uint64_t need_bytes = max_end - ch.file_off;
+            bool ok_read = false;
+#if defined(_WIN32)
+            if (hg.h != INVALID_HANDLE_VALUE && bg.ptr && static_cast<size_t>(ch.io_len) <= max_io_len) {
+                LARGE_INTEGER li{};
+                li.QuadPart = static_cast<LONGLONG>(ch.file_off);
+                ok_read = (SetFilePointerEx(hg.h, li, nullptr, FILE_BEGIN) != 0);
+                uint32_t total_got = 0;
+                while (ok_read && static_cast<uint64_t>(total_got) < need_bytes) {
+                    DWORD got = 0;
+                    const DWORD want = ch.io_len - total_got;
+                    if (!ReadFile(hg.h, bg.ptr + total_got, want, &got, nullptr)) {
+                        ok_read = false;
+                        break;
+                    }
+                    if (got == 0) break;
+                    total_got += static_cast<uint32_t>(got);
+                    if (handle_unbuf && (total_got % A) != 0) break;
+                }
+                ok_read = ok_read && (static_cast<uint64_t>(total_got) >= need_bytes);
+            }
+#else
+            if (bg.ptr && static_cast<size_t>(ch.io_len) <= max_io_len) {
+                uint32_t total_got = 0;
+                ok_read = true;
+                while (static_cast<uint64_t>(total_got) < need_bytes) {
+                    const ssize_t got = ::pread(impl_->fd, bg.ptr + total_got, ch.io_len - total_got,
+                                                static_cast<off_t>(ch.file_off + total_got));
+                    if (got < 0) {
+                        if (errno == EINTR) continue;
+                        ok_read = false;
+                        break;
+                    }
+                    if (got == 0) break;
+                    total_got += static_cast<uint32_t>(got);
+                    if (impl_->unbuffered && (total_got % A) != 0) break;
+                }
+                ok_read = ok_read && (static_cast<uint64_t>(total_got) >= need_bytes);
+            }
+#endif
+            if (ok_read) {
+#if defined(_WIN32)
+                if (handle_unbuf) any_unbuffered.store(true, std::memory_order_relaxed);
+#else
+                if (impl_->unbuffered) any_unbuffered.store(true, std::memory_order_relaxed);
+#endif
+                uint64_t span_bytes = 0;
+                for (size_t si = ch.first_span; si < ch.first_span + ch.span_count; ++si) {
+                    const DirectReadSpan& sp = sorted_spans[si];
+                    std::memcpy(sp.dst, bg.ptr + (sp.offset - ch.file_off), static_cast<size_t>(sp.length));
+                    span_bytes += sp.length;
+                }
+                bounce_bytes.fetch_add(span_bytes, std::memory_order_relaxed);
+                direct_pieces.fetch_add(1, std::memory_order_relaxed);
+                bounce_pieces.fetch_add(ch.span_count, std::memory_order_relaxed);
+            } else {
+                std::lock_guard<std::mutex> flk(fallback_mu);
+                for (size_t si = ch.first_span; si < ch.first_span + ch.span_count; ++si) {
+                    const DirectReadSpan& sp = sorted_spans[si];
+                    if (impl_->read_buffered_fallback(sp.offset, sp.dst, static_cast<size_t>(sp.length))) {
+                        fallback_bytes.fetch_add(sp.length, std::memory_order_relaxed);
+                    } else {
+                        any_failed.store(true, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    };
+
+    const size_t n_threads = std::min<size_t>(std::max<size_t>(1, impl_->pool.size()), chunks.size());
+    std::vector<std::thread> workers;
+    struct ThreadJoinGuard {
+        std::vector<std::thread>& w;
+        ~ThreadJoinGuard() {
+            for (std::thread& t : w) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } join_guard{workers};
+    if (n_threads > 1) {
+        workers.reserve(n_threads - 1);
+        for (size_t t = 1; t < n_threads; ++t) {
+            try {
+                workers.emplace_back(run_worker);
+            } catch (const std::exception&) {
+                break;
+            }
+        }
+    }
+    run_worker();
+    for (std::thread& t : workers) {
+        if (t.joinable()) t.join();
+    }
+
+    const bool ok = !any_failed.load(std::memory_order_relaxed);
+    if (stats) {
+        stats->total_bytes = total_req;
+        stats->direct_bytes = 0;
+        stats->bounce_bytes = bounce_bytes.load(std::memory_order_relaxed);
+        stats->fallback_bytes = fallback_bytes.load(std::memory_order_relaxed);
+        stats->direct_pieces = direct_pieces.load(std::memory_order_relaxed);
+        stats->bounce_pieces = bounce_pieces.load(std::memory_order_relaxed);
+        stats->unbuffered = any_unbuffered.load(std::memory_order_relaxed);
+    }
+    if (!ok && err.empty()) err = "DirectIoReader: one or more coalesced read chunks failed";
     return ok;
 }
 

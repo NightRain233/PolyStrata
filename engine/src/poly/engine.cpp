@@ -19,6 +19,7 @@
 #include "basinkv.hpp"
 #include "demote_reclaim.hpp"
 #include "device_pick.hpp"
+#include "direct_mirror_swap.hpp"
 #include "draft_graph_policy.hpp"
 #include "gdn_ro_wide_cuda.cuh"
 #include "gr_norm_q8_policy.hpp"
@@ -1587,8 +1588,15 @@ void free_pieces(std::vector<MirrorPiece>& pieces) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     for (const MirrorPiece& p : pieces) {
         if (!p.base) continue;
+#ifdef _WIN32
+        if (p.win_valloc) {
+            if (p.registered && cudaHostUnregister(p.base) != cudaSuccess) (void) cudaGetLastError();
+            VirtualFree(p.base, 0, MEM_RELEASE);
+            continue;
+        }
+#endif
         if (p.registered) {
-            cudaHostUnregister(p.base);
+            if (cudaHostUnregister(p.base) != cudaSuccess) (void) cudaGetLastError();
             host_free(p.base);
         } else {
             cudaFreeHost(p.base);
@@ -13937,7 +13945,8 @@ void Engine::follow(int written) {
     if (cuda_agg_async_return_ && loan_ret_.active()) written = 0;
 #endif
     if (written <= 0 || n_swap_ == 0 || (all_cached() && refill_.empty())) return;
-    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
+    const bool direct_bulk_swap_active =
+        should_use_direct_swap(direct_bulk_swap_enabled(), !bulk_pin_empty(), mirror_persistent_keep_);
     const float keep = std::exp2(-(float) written / (float) swap_half());
     for (float& r : recent_) r *= keep;
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
@@ -13979,7 +13988,8 @@ void Engine::follow(int written) {
     // Trades take a mirror spare each for the expert that goes out (build_mirror() keeps about kSwapTrades): more
     // uploads at a time (Inkling 2's default_swaps()) only fill a read's empty slots sooner, trades stay as many.
     n_free = std::min(n_free, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
-    if (bulk_pin_empty() && direct_bulk_base_swaps_ > 0) n_free = std::min(n_free, direct_bulk_base_swaps_);
+    if (bulk_pin_empty() && !mirror_persistent_keep_ && direct_bulk_base_swaps_ > 0)
+        n_free = std::min(n_free, direct_bulk_base_swaps_);
     if (opt_.swap_adaptive && n_free > 0) {
         // The host-RAM limit also counts uploads already in flight.
         const Clock::time_point now = Clock::now();
@@ -14099,70 +14109,17 @@ void Engine::follow(int written) {
         }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-        if (direct_bulk_swap_active && !asked && swap_st_ && s->done && !s->mirror && !s->spare && s->from < 0 &&
-            s->takes < 0 && (warm_pin_.empty() || !warm_pin_[xi]) && bulk_pin_has(in_il, in_e)) {
-            bool can_direct = false;
-            {
-                std::lock_guard<std::mutex> l(swap_m_);
-                if (!swap_busy_) {
-                    can_direct = true;
-                    for (int j = 0; j < n_swap_; ++j) {
-                        if (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kAsked) {
-                            can_direct = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (can_direct) {
-                const Layer& Li = layers_[(size_t) in_il];
-                const size_t gu2 = Li.gu2();
-                cudaError_t err = cudaSuccess;
-                const char* err_tag = "direct bulk swap";
-                bool gu_enqueued = false;
-                {
-                    std::lock_guard<std::mutex> st_lk(swap_st_m_);
-                    if (s->wait_freed) {
-                        err_tag = "direct bulk swap wait";
-                        err = cudaStreamWaitEvent(cs(swap_st_), s->freed, 0);
-                        s->wait_freed = false;
-                    }
-                    if (err == cudaSuccess) {
-                        err_tag = "direct bulk swap gu";
-                        err = cudaMemcpyAsync(s->slot, bulk_pin_gu(in_il, in_e), gu2, cudaMemcpyHostToDevice, cs(swap_st_));
-                        if (err == cudaSuccess) gu_enqueued = true;
-                    }
-                    if (err == cudaSuccess) {
-                        err_tag = "direct bulk swap d";
-                        err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(in_il, in_e), Li.d_bytes, cudaMemcpyHostToDevice,
-                                              cs(swap_st_));
-                    }
-                    if (err == cudaSuccess) {
-                        err_tag = "direct bulk swap done";
-                        err = cudaEventRecord(s->done, cs(swap_st_));
-                    }
-                }
-                if (err != cudaSuccess) {
-                    if (!gu_enqueued) {
-                        layers_[(size_t) out_il].slot[(size_t) out_e] = s->slot;
-                    } else {
-                        if (cached_ > 0) --cached_;
-                        slots_table_dirty_ = true;
-                    }
-                    s->slot = nullptr;
-                    coming_[xi] = 0;
-                    if (moved_kept) {
-                        kept_[xi] = 1;
-                        kept_[xo] = prev_kept_xo;
-                    }
-                    s->at.store(Swap::kFree, std::memory_order_release);
-                    ck(err, err_tag);
-                }
-                swap_htod_bytes_.fetch_add((int64_t) (gu2 + Li.d_bytes), std::memory_order_relaxed);
-                swap_htod_count_.fetch_add(2, std::memory_order_relaxed);
-                s->at.store(Swap::kSent, std::memory_order_release);
-                return true;
-            }
+        const Layer& Li = layers_[(size_t) in_il];
+        const Layer& Lo = layers_[(size_t) out_il];
+        const DirectMirrorSwapResult dres = try_submit_direct_mirror_swap(
+            direct_bulk_swap_active, asked, cs(swap_st_), s, swap_.get(), n_swap_, swap_m_, swap_st_m_, swap_busy_,
+            given, Lo.planar_q6_n8 || Lo.planar_moe_n16, Lo.slot_bytes, Lo.trade, mirror_spare_, mirror_stride_,
+            Li.gu2(), Li.d_bytes, !warm_pin_.empty() && warm_pin_[xi] != nullptr, bulk_pin_gu(in_il, in_e),
+            bulk_pin_d(in_il, in_e), xi, xo, coming_, moved_kept, prev_kept_xo, kept_, cached_, slots_table_dirty_,
+            swap_htod_bytes_, swap_htod_count_);
+        if (dres.handled) {
+            if (dres.err != cudaSuccess) ck(dres.err, dres.err_tag);
+            return true;
         }
 #else
         (void) moved_kept;
@@ -14242,13 +14199,16 @@ void Engine::follow(int written) {
         }
     }
     if (direct_bulk_swap_active) {
+        const auto is_pinned_in = [&](int il, int e) -> bool {
+            return bulk_pin_has(il, e) || (mirror_persistent_keep_ && mirror(il, e) != nullptr);
+        };
         const int unpinned_cap = resolve_direct_bulk_unpinned_cap(direct_bulk_base_swaps_, n_swap_);
         for (const SwapPair& sp : pairs) {
-            if (bulk_pin_has(sp.in_il, sp.in_e)) dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e);
+            if (is_pinned_in(sp.in_il, sp.in_e)) dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e);
         }
         int unpinned_sent = 0;
         for (const SwapPair& sp : pairs) {
-            if (bulk_pin_has(sp.in_il, sp.in_e)) continue;
+            if (is_pinned_in(sp.in_il, sp.in_e)) continue;
             if (unpinned_sent >= unpinned_cap) continue;
             if (dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e)) ++unpinned_sent;
         }
@@ -23740,7 +23700,7 @@ void Engine::lock_loop() {
             const size_t e = (size_t) k % ne, c = (size_t) L.trade, stride = mirror_stride_[c];
             if (slots[c].empty() && !failed) {
                 const size_t n = std::max<size_t>(1, (size_t(32) << 20) / stride);
-                MirrorPiece m{nullptr, n * stride, mirror_registered_};
+                MirrorPiece m{nullptr, n * stride, mirror_registered_, false};
                 constexpr size_t kLockLoopHeadroom = size_t(4) << 30;
                 const size_t floor_bytes = std::max<size_t>((size_t) host_min_free_bytes_, kLockLoopHeadroom);
                 if (lock_loop_has_headroom(ram_available(), floor_bytes, m.bytes)) {
@@ -23750,8 +23710,9 @@ void Engine::lock_loop() {
                             const bool overlaps = host_range_overlaps_registered(mirror_blocks_, m.base, m.bytes) ||
                                                   host_range_overlaps_registered(lock_blocks_, m.base, m.bytes);
                             if (overlaps ||
-                                cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
-                                    cudaSuccess) {
+                                cudaHostRegister(m.base, m.bytes,
+                                                 mirror_mapped_ ? (cudaHostRegisterPortable | cudaHostRegisterMapped)
+                                                                : cudaHostRegisterPortable) != cudaSuccess) {
                                 cudaGetLastError();
                                 host_free(m.base);
                                 m.base = nullptr;

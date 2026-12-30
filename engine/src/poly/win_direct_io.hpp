@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::poly {
 
@@ -22,6 +23,21 @@ struct DirectReadSpan {
     uint64_t length = 0;      ///< byte length to read
     uint8_t* dst = nullptr;   ///< destination buffer (aligned or unaligned)
 };
+
+struct CoalescedReadChunk {
+    uint64_t file_off = 0;    ///< aligned down to align
+    uint32_t io_len = 0;      ///< aligned up to align
+    size_t first_span = 0;    ///< index into sorted spans vector
+    size_t span_count = 0;
+};
+
+/// Sort non-empty spans (splitting any span whose aligned footprint exceeds `max_chunk_bytes`), then greedily
+/// coalesce consecutive spans separated by at most `max_gap_bytes` into aligned read chunks of at most
+/// `max_chunk_bytes`. Pure host-only planner with no I/O side effects.
+void plan_coalesced_direct_reads(const DirectReadSpan* spans, size_t count, uint32_t align,
+                                 size_t max_gap_bytes, size_t max_chunk_bytes,
+                                 std::vector<DirectReadSpan>& sorted_spans_out,
+                                 std::vector<CoalescedReadChunk>& chunks_out);
 
 struct DirectReadStats {
     uint64_t total_bytes = 0;      ///< total requested bytes landed
@@ -72,6 +88,13 @@ public:
     /// Thread-safe for concurrent callers (serialized per reader instance); empty batch succeeds immediately.
     /// On past-EOF or unrecoverable error, returns false with `err` set while keeping the reader usable for later calls.
     bool read_batch(const DirectReadSpan* spans, size_t count, std::string& err, DirectReadStats* stats = nullptr);
+
+    /// Read `count` spans by coalescing nearby sorted spans (gaps <= `max_gap_bytes`) into aligned chunks of up to
+    /// `max_chunk_bytes`, reading chunks in parallel across per-worker synchronous handles/buffers and scattering each
+    /// chunk's spans directly inside the reading worker thread.
+    bool read_batch_coalesced(const DirectReadSpan* spans, size_t count, std::string& err,
+                              DirectReadStats* stats = nullptr, size_t max_gap_bytes = 65536,
+                              size_t max_chunk_bytes = size_t(4) << 20);
 
     /// Convenience wrapper for a single span.
     bool read_at(uint64_t offset, uint8_t* dst, size_t length, std::string& err, DirectReadStats* stats = nullptr);

@@ -2,11 +2,16 @@
 // disabled vs opt-in persistent), compute_persistent_mirror_plan() host-RAM budgeting, zero-buffer guard,
 // and persistent spare watermark retention policy.
 #include "mirror_swap_policy.hpp"
+#include "direct_mirror_swap.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <mutex>
+#include <string>
+#include <vector>
 
 using strata::poly::MirrorEnvMode;
 using strata::poly::PersistentMirrorPlan;
@@ -17,6 +22,7 @@ using strata::poly::kPersistentMirrorMaxPreMirror;
 using strata::poly::kPersistentMirrorMinHeadroomBytes;
 using strata::poly::kPersistentMirrorMinSpareBytes;
 using strata::poly::kWinAutoPersistentMaxOutsideBytes;
+using strata::poly::kWinAutoPersistentMaxPreMirror;
 using strata::poly::kWinAutoPersistentMaxTotalBytes;
 using strata::poly::kWinAutoPersistentMinHeadroomBytes;
 using strata::poly::mirror_env_explicit_on;
@@ -24,7 +30,9 @@ using strata::poly::mirror_env_wants_persistent;
 using strata::poly::parse_mirror_env;
 using strata::poly::should_auto_win_persistent_mirror;
 using strata::poly::should_keep_persistent_mirror_for_trade;
+using strata::poly::should_use_direct_swap;
 using strata::poly::win_auto_persistent_exceeds_ceiling;
+using strata::poly::win_auto_persistent_max_pre_mirror;
 using strata::poly::win_auto_persistent_should_drop_lent;
 
 int main() {
@@ -366,6 +374,492 @@ int main() {
               "E2E 9.8G+2.5G lent: persistent_keep stays ON after dropping lent");
         check(base_no_lent + extra <= kWinAutoPersistentMaxTotalBytes,
               "E2E 9.8G+2.5G lent: final pinned total stays strictly <= 12.0 GiB");
+    }
+
+    // 14) Auto persistent mirror pre-mirror cap expansion (1536 vs 1024) + should_use_direct_swap().
+    {
+        check(win_auto_persistent_max_pre_mirror(false) == kPersistentMirrorMaxPreMirror,
+              "max_pre_mirror(auto=false) stays at 1024");
+        check(win_auto_persistent_max_pre_mirror(true) == kWinAutoPersistentMaxPreMirror &&
+                  kWinAutoPersistentMaxPreMirror == 1536,
+              "max_pre_mirror(auto=true) expands to 1536");
+
+        // With ample clamped budget below 12.0 GiB (base=8.8 GiB -> 3.2 GiB room, 60% = 1.92 GiB, slot=1.25 MiB -> 1572 -> cap 1536):
+        const size_t base = 8 * kGiB + 800 * kMiB;
+        const size_t avail = 24 * kGiB;
+        const size_t headroom = kPersistentMirrorMinHeadroomBytes;
+        const size_t raw_budget = avail - base - headroom;
+        const size_t clamped = clamp_win_auto_persistent_budget(raw_budget, base, true);
+        const size_t eff_avail = base + headroom + clamped;
+        const size_t iq3_slot = size_t(1310720);  // 1.25 MiB
+        const PersistentMirrorPlan p_auto = compute_persistent_mirror_plan(
+            true, true, false, eff_avail, base, headroom, iq3_slot, 3000, false, false,
+            win_auto_persistent_max_pre_mirror(true));
+        const size_t extra_auto = (p_auto.pre_mirror_resident_count + p_auto.extra_spare_count) * iq3_slot;
+        check(p_auto.persistent_keep && p_auto.pre_mirror_resident_count == kWinAutoPersistentMaxPreMirror &&
+                  p_auto.extra_spare_count > 0,
+              "auto_win_persist with 1536 cap reaches 1536 pre-mirrored residents + extra spares");
+        check(base + extra_auto <= kWinAutoPersistentMaxTotalBytes,
+              "auto_win_persist 1536 cap still respects 12.0 GiB WDDM ceiling");
+
+        // Explicit STRATA_POLY_MIRROR=persistent (auto=false) stays capped at 1024 even with abundant RAM.
+        const PersistentMirrorPlan p_explicit = compute_persistent_mirror_plan(
+            true, true, false, 48 * kGiB, base, headroom, iq3_slot, 3000, false, false,
+            win_auto_persistent_max_pre_mirror(false));
+        check(p_explicit.persistent_keep && p_explicit.pre_mirror_resident_count == kPersistentMirrorMaxPreMirror,
+              "explicit persistent stays capped at 1024");
+
+        // should_use_direct_swap() truth table across all 8 combinations:
+        check(!should_use_direct_swap(false, false, false), "direct_swap(0,0,0)==false");
+        check(!should_use_direct_swap(false, false, true), "direct_swap(0,0,1)==false");
+        check(!should_use_direct_swap(false, true, false), "direct_swap(0,1,0)==false");
+        check(!should_use_direct_swap(false, true, true), "direct_swap(0,1,1)==false");
+        check(!should_use_direct_swap(true, false, false), "direct_swap(1,0,0)==false");
+        check(should_use_direct_swap(true, false, true), "direct_swap(1,0,1)==true (persistent mirror_of_)");
+        check(should_use_direct_swap(true, true, false), "direct_swap(1,1,0)==true (bulk_pin_)");
+        check(should_use_direct_swap(true, true, true), "direct_swap(1,1,1)==true");
+    }
+
+    // 15) Host unit tests for try_submit_direct_mirror_swap_with_ops(): happy paths, rejection guards,
+    //     pre-enqueue rollback, and post-enqueue rollback (including sync-before-spare-return ordering).
+    {
+        struct MockSwap {
+            enum { kFree, kAsked, kSent };
+            std::atomic<int> at{kFree};
+            uint8_t* slot = nullptr;
+            void* done = nullptr;
+            int32_t from = -1;
+            int64_t takes = -1;
+            const uint8_t* mirror = nullptr;
+            uint8_t* spare = nullptr;
+            int64_t out = -1;
+            void* freed = nullptr;
+            bool wait_freed = false;
+        };
+
+        struct MockOps {
+            std::vector<std::vector<uint8_t*>>* mirror_spare = nullptr;
+            int out_trade = 0;
+            std::vector<std::string> log;
+            std::vector<size_t> copy_sizes;
+            int fail_wait = 0;
+            int fail_d2h = 0;
+            int fail_h2d_idx = -1;  // 0-based h2d call index to fail
+            int fail_h2d_err = 0;
+            int fail_record = 0;
+            int h2d_calls = 0;
+            int sync_calls = 0;
+            size_t spare_count_at_sync = std::numeric_limits<size_t>::max();
+
+            int wait_event(void* ev) {
+                (void) ev;
+                log.push_back("wait");
+                return fail_wait;
+            }
+            int memcpy_d2h(void* dst, const void* src, size_t bytes) {
+                (void) dst;
+                (void) src;
+                log.push_back("d2h");
+                copy_sizes.push_back(bytes);
+                return fail_d2h;
+            }
+            int memcpy_h2d(void* dst, const void* src, size_t bytes) {
+                (void) dst;
+                (void) src;
+                const int idx = h2d_calls++;
+                log.push_back("h2d");
+                copy_sizes.push_back(bytes);
+                return (idx == fail_h2d_idx) ? fail_h2d_err : 0;
+            }
+            int record_event(void* ev) {
+                (void) ev;
+                log.push_back("record");
+                return fail_record;
+            }
+            void sync_stream() {
+                ++sync_calls;
+                log.push_back("sync");
+                if (mirror_spare && out_trade >= 0 && static_cast<size_t>(out_trade) < mirror_spare->size()) {
+                    spare_count_at_sync = (*mirror_spare)[static_cast<size_t>(out_trade)].size();
+                }
+            }
+        };
+
+        int done_tok = 1;
+        int freed_tok = 2;
+        uint8_t vram_slot[64] = {};
+        uint8_t mirror_buf[64] = {};
+        uint8_t spare_buf[64] = {};
+        uint8_t bulk_gu_buf[64] = {};
+        uint8_t bulk_d_buf[64] = {};
+
+        struct Fixture {
+            MockSwap swaps[2];
+            std::mutex swap_m;
+            std::mutex swap_st_m;
+            bool swap_busy = false;
+            uint8_t* out_slot_ref = nullptr;
+            std::vector<std::vector<uint8_t*>> mirror_spare = {{}};
+            std::vector<size_t> mirror_stride = {1024};
+            std::vector<uint8_t> coming = {0, 1, 0, 0};
+            std::vector<uint8_t> kept = {1, 0, 1, 0};
+            int cached = 10;
+            bool slots_table_dirty = false;
+            std::atomic<int64_t> htod_bytes{0};
+            std::atomic<int64_t> htod_count{0};
+            MockOps ops;
+
+            void init_mirror(uint8_t* slot_ptr, const uint8_t* mir_ptr, uint8_t* sp_ptr,
+                             void* done_ptr, void* freed_ptr, bool wait_freed) {
+                swaps[0].at.store(MockSwap::kFree);
+                swaps[1].at.store(MockSwap::kFree);
+                swaps[0].slot = slot_ptr;
+                swaps[0].done = done_ptr;
+                swaps[0].freed = freed_ptr;
+                swaps[0].wait_freed = wait_freed;
+                swaps[0].from = -1;
+                swaps[0].takes = -1;
+                swaps[0].mirror = mir_ptr;
+                swaps[0].spare = sp_ptr;
+                swaps[0].out = sp_ptr ? 2 : -1;
+                out_slot_ref = nullptr;
+                mirror_spare = {{}};
+                coming = {0, 1, 0, 0};
+                kept = {1, 0, 1, 0};
+                cached = 10;
+                slots_table_dirty = false;
+                htod_bytes.store(0);
+                htod_count.store(0);
+                ops = MockOps{};
+                ops.mirror_spare = &mirror_spare;
+                ops.out_trade = 0;
+            }
+        };
+
+        // 15a) Happy path: mirror without spare -> [h2d, record], htod_count += 1, kSent.
+        {
+            Fixture f;
+            f.init_mirror(vram_slot, mirror_buf, nullptr, &done_tok, &freed_tok, false);
+            const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref, false,
+                1024, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming, false, 0,
+                f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+            check(r.handled && r.err == 0, "15a: mirror no-spare succeeds");
+            check(f.swaps[0].at.load() == MockSwap::kSent, "15a: state == kSent");
+            check(f.ops.log.size() == 2 && f.ops.log[0] == "h2d" && f.ops.log[1] == "record",
+                  "15a: exact op sequence [h2d, record]");
+            check(f.ops.copy_sizes.size() == 1 && f.ops.copy_sizes[0] == 900, "15a: H2D size == gu2 + d_bytes");
+            check(f.htod_bytes.load() == 900 && f.htod_count.load() == 1, "15a: htod telemetry +900 / +1");
+            check(f.cached == 10 && f.out_slot_ref == nullptr, "15a: cached & out_slot_ref unchanged");
+        }
+
+        // 15b) Happy path: mirror with spare + wait_freed -> [wait, d2h, h2d, record], htod_count += 1, kSent.
+        {
+            Fixture f;
+            f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, true);
+            const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref, false,
+                960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming, false, 0,
+                f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+            check(r.handled && r.err == 0, "15b: mirror with spare + wait_freed succeeds");
+            check(f.swaps[0].at.load() == MockSwap::kSent && !f.swaps[0].wait_freed, "15b: kSent & wait_freed cleared");
+            check(f.ops.log.size() == 4 && f.ops.log[0] == "wait" && f.ops.log[1] == "d2h" &&
+                      f.ops.log[2] == "h2d" && f.ops.log[3] == "record",
+                  "15b: exact op order [wait, d2h, h2d, record]");
+            check(f.ops.copy_sizes.size() == 2 && f.ops.copy_sizes[0] == 960 && f.ops.copy_sizes[1] == 900,
+                  "15b: D2H copies out_slot_bytes (960) before H2D (900)");
+            check(f.htod_bytes.load() == 900 && f.htod_count.load() == 1, "15b: htod telemetry +900 / +1");
+        }
+
+        // 15c) Happy path: bulk_pin 2-copy + wait_freed -> [wait, h2d(gu), h2d(d), record], htod_count += 2, kSent.
+        {
+            Fixture f;
+            f.init_mirror(vram_slot, nullptr, nullptr, &done_tok, &freed_tok, true);
+            const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref, false,
+                960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, bulk_gu_buf, bulk_d_buf, 1, 2, f.coming,
+                false, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+            check(r.handled && r.err == 0, "15c: bulk_pin 2-copy succeeds");
+            check(f.swaps[0].at.load() == MockSwap::kSent && !f.swaps[0].wait_freed, "15c: kSent & wait_freed cleared");
+            check(f.ops.log.size() == 4 && f.ops.log[0] == "wait" && f.ops.log[1] == "h2d" &&
+                      f.ops.log[2] == "h2d" && f.ops.log[3] == "record",
+                  "15c: exact op order [wait, h2d, h2d, record]");
+            check(f.ops.copy_sizes.size() == 2 && f.ops.copy_sizes[0] == 600 && f.ops.copy_sizes[1] == 300,
+                  "15c: bulk copy sizes [gu2=600, d=300]");
+            check(f.htod_bytes.load() == 900 && f.htod_count.load() == 2, "15c: htod telemetry +900 / +2");
+        }
+
+        // 15d) Rejection guards: handled==false, zero ops called, zero state mutation.
+        {
+            const auto check_rejected = [&](const char* label, bool active, bool asked, bool busy, bool peer_asked,
+                                            bool out_planar, size_t out_bytes, bool warm_pin, bool use_bulk) {
+                Fixture f;
+                f.init_mirror(vram_slot, use_bulk ? nullptr : mirror_buf, use_bulk ? nullptr : spare_buf,
+                              &done_tok, &freed_tok, true);
+                f.swap_busy = busy;
+                if (peer_asked) f.swaps[1].at.store(MockSwap::kAsked);
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    active, asked, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    out_planar, out_bytes, 0, f.mirror_spare, f.mirror_stride, 600, 300, warm_pin,
+                    use_bulk ? bulk_gu_buf : nullptr, use_bulk ? bulk_d_buf : nullptr, 1, 2, f.coming, true, 0,
+                    f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(!r.handled && r.err == 0 && f.ops.log.empty() && f.swaps[0].at.load() == MockSwap::kFree &&
+                          f.swaps[0].slot == vram_slot && f.swaps[0].wait_freed && f.coming[1] == 1 &&
+                          f.cached == 10 && f.mirror_spare[0].empty(),
+                      label);
+            };
+            check_rejected("15d: direct_swap_active=false rejected", false, false, false, false, false, 960, false, false);
+            check_rejected("15d: asked=true rejected", true, true, false, false, false, 960, false, false);
+            check_rejected("15d: swap_busy=true rejected", true, false, true, false, false, 960, false, false);
+            check_rejected("15d: peer kAsked rejected", true, false, false, true, false, 960, false, false);
+            check_rejected("15d: out_planar=true with spare rejected", true, false, false, false, true, 960, false, false);
+            check_rejected("15d: out_slot_bytes > mirror_stride rejected", true, false, false, false, false, 1025, false, false);
+            check_rejected("15d: has_warm_pin=true on bulk rejected", true, false, false, false, false, 960, true, true);
+        }
+
+        // 15e) Pre-enqueue failure rollbacks: wait_event fails, d2h fails, no-spare h2d fails, bulk gu fails.
+        {
+            // wait_event fails with spare + moved_kept=true (prev_kept_xo=0).
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, true);
+                f.ops.fail_wait = 11;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming,
+                    true, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 11, "15e-wait: returns failing wait error");
+                check(f.out_slot_ref == vram_slot, "15e-wait: restores out_slot_ref");
+                check(f.cached == 10 && !f.slots_table_dirty, "15e-wait: cached & dirty untouched");
+                check(f.ops.sync_calls == 0, "15e-wait: sync_stream NOT called");
+                check(f.mirror_spare[0].size() == 1 && f.mirror_spare[0][0] == spare_buf,
+                      "15e-wait: returns s->spare to mirror_spare[0]");
+                check(f.swaps[0].spare == nullptr && f.swaps[0].out == -1 && f.swaps[0].mirror == nullptr &&
+                          f.swaps[0].slot == nullptr && f.swaps[0].at.load() == MockSwap::kFree,
+                      "15e-wait: clears Swap fields & kFree");
+                check(f.coming[1] == 0 && f.kept[1] == 1 && f.kept[2] == 0, "15e-wait: clears coming & restores kept");
+                check(f.htod_bytes.load() == 0 && f.htod_count.load() == 0, "15e-wait: htod unchanged");
+            }
+            // d2h fails (first copy fails -> !any_enqueued -> restore out_slot_ref, no sync_stream).
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, false);
+                f.ops.fail_d2h = 12;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming,
+                    true, 1, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 12 && f.out_slot_ref == vram_slot && f.cached == 10 &&
+                          !f.slots_table_dirty && f.ops.sync_calls == 0 && f.mirror_spare[0].size() == 1 &&
+                          f.mirror_spare[0][0] == spare_buf && f.swaps[0].at.load() == MockSwap::kFree &&
+                          f.coming[1] == 0 && f.kept[1] == 1 && f.kept[2] == 1,
+                      "15e-d2h: pre-enqueue rollback restores slot & returns spare without sync");
+            }
+            // no-spare mirror first copy (h2d) fails -> !any_enqueued -> restore out_slot_ref, no sync_stream.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, nullptr, &done_tok, &freed_tok, false);
+                f.ops.fail_h2d_idx = 0;
+                f.ops.fail_h2d_err = 14;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming,
+                    true, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 14 && f.out_slot_ref == vram_slot && f.cached == 10 &&
+                          !f.slots_table_dirty && f.ops.sync_calls == 0 && f.swaps[0].at.load() == MockSwap::kFree &&
+                          f.coming[1] == 0 && f.kept[1] == 1 && f.kept[2] == 0,
+                      "15e-mirror-h2d: pre-enqueue rollback restores slot cleanly without sync");
+            }
+            // bulk first copy (gu) fails -> !any_enqueued -> restore out_slot_ref, no sync_stream.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, nullptr, nullptr, &done_tok, &freed_tok, false);
+                f.ops.fail_h2d_idx = 0;
+                f.ops.fail_h2d_err = 13;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, bulk_gu_buf, bulk_d_buf, 1, 2,
+                    f.coming, true, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 13 && f.out_slot_ref == vram_slot && f.cached == 10 &&
+                          !f.slots_table_dirty && f.ops.sync_calls == 0 && f.swaps[0].at.load() == MockSwap::kFree &&
+                          f.coming[1] == 0 && f.kept[1] == 1 && f.kept[2] == 0,
+                      "15e-bulk-gu: pre-enqueue rollback restores slot cleanly");
+            }
+        }
+
+        // 15f) Post-enqueue failure rollbacks:
+        //      (1) d2h succeeds then h2d fails -> sync_stream strictly BEFORE returning s->spare!
+        //      (2) d2h + h2d succeed then record_event fails -> sync_stream strictly BEFORE returning s->spare!
+        //      (3) no-spare h2d succeeds then record_event fails -> cached--, dirty=true, no sync_stream!
+        //      (4) bulk gu succeeds then d fails -> cached--, dirty=true, no sync_stream!
+        {
+            // (1) d2h ok -> h2d fails.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, false);
+                f.ops.fail_h2d_idx = 0;
+                f.ops.fail_h2d_err = 21;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming,
+                    true, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 21, "15f-1: d2h->h2d failure returns err 21");
+                check(f.out_slot_ref == nullptr && f.cached == 9 && f.slots_table_dirty,
+                      "15f-1: out_slot_ref stays null, cached decremented, dirty=true");
+                check(f.ops.sync_calls == 1 && f.ops.spare_count_at_sync == 0,
+                      "15f-1: sync_stream called strictly BEFORE s->spare returned to mirror_spare[0]");
+                check(f.mirror_spare[0].size() == 1 && f.mirror_spare[0][0] == spare_buf,
+                      "15f-1: s->spare returned to mirror_spare[0] after sync");
+                check(f.swaps[0].spare == nullptr && f.swaps[0].out == -1 && f.swaps[0].mirror == nullptr &&
+                          f.swaps[0].slot == nullptr && f.swaps[0].at.load() == MockSwap::kFree &&
+                          f.coming[1] == 0 && f.kept[1] == 1 && f.kept[2] == 0,
+                      "15f-1: clears Swap, coming, restores kept");
+            }
+            // (2) d2h ok -> h2d ok -> record_event fails.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, false);
+                f.ops.fail_record = 22;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming,
+                    true, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 22 && f.out_slot_ref == nullptr && f.cached == 9 && f.slots_table_dirty &&
+                          f.ops.sync_calls == 1 && f.ops.spare_count_at_sync == 0 && f.mirror_spare[0].size() == 1 &&
+                          f.mirror_spare[0][0] == spare_buf && f.swaps[0].at.load() == MockSwap::kFree &&
+                          f.coming[1] == 0 && f.kept[1] == 1 && f.kept[2] == 0,
+                      "15f-2: record_event failure syncs stream strictly before returning spare");
+            }
+            // (3) no-spare mirror h2d ok -> record_event fails.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, nullptr, &done_tok, &freed_tok, false);
+                f.ops.fail_record = 23;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming,
+                    false, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 23 && f.out_slot_ref == nullptr && f.cached == 9 && f.slots_table_dirty &&
+                          f.ops.sync_calls == 0 && f.swaps[0].at.load() == MockSwap::kFree && f.coming[1] == 0,
+                      "15f-3: no-spare record failure decrements cached without sync_stream");
+            }
+            // (4) bulk gu ok -> d fails.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, nullptr, nullptr, &done_tok, &freed_tok, false);
+                f.ops.fail_h2d_idx = 1;
+                f.ops.fail_h2d_err = 24;
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, f.swap_m, f.swap_st_m, f.swap_busy, f.out_slot_ref,
+                    false, 960, 0, f.mirror_spare, f.mirror_stride, 600, 300, false, bulk_gu_buf, bulk_d_buf, 1, 2,
+                    f.coming, true, 0, f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, f.ops);
+                check(r.handled && r.err == 24 && f.out_slot_ref == nullptr && f.cached == 9 && f.slots_table_dirty &&
+                          f.ops.sync_calls == 0 && f.swaps[0].at.load() == MockSwap::kFree &&
+                          f.coming[1] == 0 && f.kept[1] == 1 && f.kept[2] == 0,
+                      "15f-4: bulk d failure rolls back after gu enqueued");
+            }
+        }
+
+        // 15g) #1333 lock discipline: swap_m_ and swap_st_m_ are strictly disjoint (never nested),
+        //      swap_st_m_ is held across every stream op (including rollback sync_stream) and released on return,
+        //      and swap_st_m_ is never acquired when direct submission is rejected.
+        {
+            struct TrackingMutex {
+                TrackingMutex* peer = nullptr;
+                int locked = 0;
+                int lock_count = 0;
+                bool overlapped_peer = false;
+                void lock() {
+                    if (peer && peer->locked > 0) overlapped_peer = true;
+                    ++locked;
+                    ++lock_count;
+                }
+                void unlock() { --locked; }
+            };
+            struct LockCheckOps {
+                TrackingMutex* swap_m = nullptr;
+                TrackingMutex* swap_st_m = nullptr;
+                int fail_h2d_err = 0;
+                int ops_seen = 0;
+                bool all_under_st_lock = true;
+                bool any_under_swap_lock = false;
+
+                void note_op() {
+                    ++ops_seen;
+                    if (!swap_st_m || swap_st_m->locked != 1) all_under_st_lock = false;
+                    if (swap_m && swap_m->locked != 0) any_under_swap_lock = true;
+                }
+                int wait_event(void*) {
+                    note_op();
+                    return 0;
+                }
+                int memcpy_d2h(void*, const void*, size_t) {
+                    note_op();
+                    return 0;
+                }
+                int memcpy_h2d(void*, const void*, size_t) {
+                    note_op();
+                    return fail_h2d_err;
+                }
+                int record_event(void*) {
+                    note_op();
+                    return 0;
+                }
+                void sync_stream() { note_op(); }
+            };
+
+            // Happy path: wait + d2h + h2d + record all execute under swap_st_m (with swap_m unlocked).
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, true);
+                TrackingMutex tm_swap, tm_st;
+                tm_swap.peer = &tm_st;
+                tm_st.peer = &tm_swap;
+                LockCheckOps lops{&tm_swap, &tm_st, 0, 0, true, false};
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, tm_swap, tm_st, f.swap_busy, f.out_slot_ref, false, 960,
+                    0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming, false, 0,
+                    f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, lops);
+                check(r.handled && r.err == 0 && lops.ops_seen == 4 && lops.all_under_st_lock &&
+                          !lops.any_under_swap_lock && !tm_swap.overlapped_peer && !tm_st.overlapped_peer &&
+                          tm_swap.locked == 0 && tm_st.locked == 0 && tm_swap.lock_count == 1 && tm_st.lock_count == 1,
+                      "15g-happy: swap_m & swap_st_m strictly disjoint; all 4 ops serialized under swap_st_m");
+            }
+            // Error path with enqueued D2H + spare: sync_stream also executes under swap_st_m.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, true);
+                TrackingMutex tm_swap, tm_st;
+                tm_swap.peer = &tm_st;
+                tm_st.peer = &tm_swap;
+                LockCheckOps lops{&tm_swap, &tm_st, 31, 0, true, false};
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, tm_swap, tm_st, f.swap_busy, f.out_slot_ref, false, 960,
+                    0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming, true, 0,
+                    f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, lops);
+                check(r.handled && r.err == 31 && lops.ops_seen == 4 && lops.all_under_st_lock &&
+                          !lops.any_under_swap_lock && !tm_swap.overlapped_peer && !tm_st.overlapped_peer &&
+                          tm_swap.locked == 0 && tm_st.locked == 0 && tm_st.lock_count == 1,
+                      "15g-rollback: wait+d2h+h2d(fail)+sync_stream serialized under swap_st_m, disjoint from swap_m");
+            }
+            // Rejected path (swap_busy=true): swap_st_m is never acquired.
+            {
+                Fixture f;
+                f.init_mirror(vram_slot, mirror_buf, spare_buf, &done_tok, &freed_tok, true);
+                f.swap_busy = true;
+                TrackingMutex tm_swap, tm_st;
+                tm_swap.peer = &tm_st;
+                tm_st.peer = &tm_swap;
+                LockCheckOps lops{&tm_swap, &tm_st, 0, 0, true, false};
+                const auto r = strata::poly::try_submit_direct_mirror_swap_with_ops(
+                    true, false, true, &f.swaps[0], f.swaps, 2, tm_swap, tm_st, f.swap_busy, f.out_slot_ref, false, 960,
+                    0, f.mirror_spare, f.mirror_stride, 600, 300, false, nullptr, nullptr, 1, 2, f.coming, false, 0,
+                    f.kept, f.cached, f.slots_table_dirty, f.htod_bytes, f.htod_count, 0, lops);
+                check(!r.handled && lops.ops_seen == 0 && tm_swap.lock_count == 1 && tm_st.lock_count == 0 &&
+                          tm_swap.locked == 0 && tm_st.locked == 0,
+                      "15g-rejected: swap_st_m is not acquired when follow_loop is busy");
+            }
+        }
     }
 
     std::printf("poly_mirror_swap_policy_test: %s\n", bad ? "FAIL" : "PASS");

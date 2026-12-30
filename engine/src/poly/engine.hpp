@@ -614,6 +614,7 @@ struct MirrorPiece {
     uint8_t* base = nullptr;
     size_t bytes = 0;
     bool registered = false;
+    bool win_valloc = false;  ///< allocated via VirtualAlloc on Windows
 };
 
 /// A picture in a sequence: n rows that stand where n tokens would, each the vision encoder's output for a patch,
@@ -3656,6 +3657,7 @@ protected:
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
     std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
     bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
+    bool mirror_mapped_ = false;                    ///< the mirror pieces are mapped into device address space (cudaHostRegisterMapped)
     std::vector<RetiringMirror> mirror_retiring_;   ///< retired mirror slots awaiting stream events before reuse
     std::vector<void*> mirror_retire_ev_pool_;      ///< reusable cudaEvent_t pool (cudaEventDisableTiming)
     std::vector<size_t> mirror_base_spares_;        ///< per trade class: baseline spare watermark before persistent extras

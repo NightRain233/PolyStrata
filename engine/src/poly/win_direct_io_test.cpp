@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -220,6 +221,167 @@ int main() {
         CHECK(!should_auto_ple_direct(false, 0, -1, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
         CHECK(!should_auto_ple_direct(true, 1, -1, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
         CHECK(!should_auto_ple_direct(true, -1, -1, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+    }
+
+    // Test 8: Pure planner tests for plan_coalesced_direct_reads().
+    {
+        std::vector<DirectReadSpan> sorted;
+        std::vector<CoalescedReadChunk> chunks;
+        constexpr uint32_t kA = 4096;
+        constexpr size_t kGap = 65536;
+        constexpr size_t kMaxChunk = size_t(4) << 20;
+
+        // 8a. Empty / null / zero-length spans.
+        plan_coalesced_direct_reads(nullptr, 0, kA, kGap, kMaxChunk, sorted, chunks);
+        CHECK(sorted.empty() && chunks.empty());
+        DirectReadSpan zeros[2] = {{123, 0, nullptr}, {456, 0, nullptr}};
+        plan_coalesced_direct_reads(zeros, 2, kA, kGap, kMaxChunk, sorted, chunks);
+        CHECK(sorted.empty() && chunks.empty());
+
+        // 8b. Unsorted spans: gaps <= 64 KiB merge into 1 chunk; gap == 64 KiB + 1 splits into 2 chunks.
+        std::vector<DirectReadSpan> in = {
+            {200000 + kGap + 1, 5000, nullptr},  // chunk 2
+            {100000, 100000, nullptr},           // chunk 1 (ends at 200000)
+            {1000, 3000, nullptr},               // chunk 1 (gap to 69536 is 65536 <= kGap)
+            {4000 + kGap, 10000, nullptr},       // chunk 1 (at 69536..79536, gap to 100000 is 20464 <= kGap)
+            {50000, 0, nullptr},                 // skipped zero-length
+            {110000, 1000, nullptr},             // overlapping/contained inside [100000, 200000)
+        };
+        plan_coalesced_direct_reads(in.data(), in.size(), kA, kGap, kMaxChunk, sorted, chunks);
+        CHECK(sorted.size() == 5);
+        CHECK(chunks.size() == 2);
+        CHECK(chunks[0].file_off == 0);
+        CHECK(chunks[0].io_len == ((200000u + kA - 1u) / kA) * kA);
+        CHECK(chunks[0].first_span == 0 && chunks[0].span_count == 4);
+        CHECK(chunks[1].file_off == ((200000u + kGap + 1u) / kA) * kA);
+        CHECK(chunks[1].first_span == 4 && chunks[1].span_count == 1);
+        CHECK(chunks[1].io_len % kA == 0 && chunks[1].io_len >= 5000);
+
+        // 8c. Oversized span (> max_chunk_bytes) and unaligned boundary-crossing span sliced cleanly.
+        constexpr size_t kSmallMax = size_t(64) << 10;  // 64 KiB
+        uint8_t dummy[256] = {};
+        std::vector<DirectReadSpan> big = {
+            {4095, kSmallMax, dummy},          // unaligned start at 4095: aligned footprint is 68 KiB > 64 KiB
+            {1000000, kSmallMax * 2 + 123, dummy},
+        };
+        plan_coalesced_direct_reads(big.data(), big.size(), kA, 0, kSmallMax, sorted, chunks);
+        CHECK(chunks.size() >= 5);
+        uint64_t total_len = 0;
+        for (const DirectReadSpan& s : sorted) total_len += s.length;
+        CHECK(total_len == kSmallMax + (kSmallMax * 2 + 123));
+        for (const CoalescedReadChunk& ch : chunks) {
+            CHECK((ch.file_off % kA) == 0);
+            CHECK((ch.io_len % kA) == 0 && ch.io_len > 0 && ch.io_len <= kSmallMax);
+            for (size_t si = ch.first_span; si < ch.first_span + ch.span_count; ++si) {
+                CHECK(sorted[si].offset >= ch.file_off);
+                CHECK(sorted[si].offset + sorted[si].length <= ch.file_off + ch.io_len);
+            }
+        }
+
+        // 8d. UINT64_MAX-adjacent synthetic spans must never break io_len % align == 0 postcondition.
+        {
+            constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+            constexpr uint64_t kMaxAlignedEnd = (kMaxU64 / kA) * kA;
+            std::vector<DirectReadSpan> edge = {
+                {kMaxU64 - 10, 10, nullptr},                  // past max_aligned_end -> skipped
+                {kMaxAlignedEnd - 100, 200, nullptr},         // straddles max_aligned_end -> skipped
+                {kMaxAlignedEnd - kA, kA, nullptr},           // exact upper representable page -> kept
+                {0, 123, nullptr},                            // normal low span -> kept
+            };
+            plan_coalesced_direct_reads(edge.data(), edge.size(), kA, kGap, kMaxChunk, sorted, chunks);
+            CHECK(sorted.size() == 2);
+            CHECK(chunks.size() == 2);
+            for (const CoalescedReadChunk& ch : chunks) {
+                CHECK((ch.file_off % kA) == 0);
+                CHECK(ch.io_len > 0 && (ch.io_len % kA) == 0);
+                CHECK(ch.io_len <= kMaxAlignedEnd - ch.file_off);
+            }
+            CHECK(chunks[0].file_off == 0 && chunks[0].io_len == kA);
+            CHECK(chunks[1].file_off == kMaxAlignedEnd - kA && chunks[1].io_len == kA);
+        }
+    }
+
+    // Test 9: DirectIoReader::read_batch_coalesced() end-to-end byte-exactness on unaligned & 40 MiB files.
+    {
+        DirectIoReader reader;
+        std::string err;
+        CHECK(reader.open(unaligned_path, err, 0, /*mapped_elsewhere=*/false, DirectAccessHint::kSequential));
+        const uint32_t A = reader.alignment();
+
+        // Unsorted spans with unaligned edges, small coalescable gaps, large non-coalescable gap, and EOF tail.
+        struct Spec {
+            uint64_t off;
+            uint64_t len;
+        };
+        const Spec specs[] = {
+            {kUnalignedBytes - 777, 777},
+            {0, 12345},
+            {kUnalignedBytes - 1, 1},
+            {20000, 40000},                        // gap from 12345 is 7655 <= 64 KiB -> coalesces
+            {120000, 150000},                      // gap from 60000 is 60000 <= 64 KiB -> coalesces
+            {2u << 20, (5u << 20) + 333},          // > 4 MiB oversized span -> sliced cleanly across chunks
+            {(8u << 20) + 17, 131072},
+            {(8u << 20) + 17 + 131072 + 1000, 4096},
+            {A - 3, 2 * A + 11},
+        };
+        constexpr size_t kM = sizeof(specs) / sizeof(specs[0]);
+        std::vector<std::vector<uint8_t>> bufs(kM);
+        std::vector<DirectReadSpan> spans;
+        spans.reserve(kM + 1);
+        uint64_t expected_bytes = 0;
+        for (size_t i = 0; i < kM; ++i) {
+            bufs[i].assign(static_cast<size_t>(specs[i].len), 0x5E);
+            spans.push_back({specs[i].off, specs[i].len, bufs[i].data()});
+            expected_bytes += specs[i].len;
+        }
+        spans.push_back({100, 0, nullptr});  // zero-length span ignored cleanly
+        DirectReadStats st{};
+        CHECK(reader.read_batch_coalesced(spans.data(), spans.size(), err, &st, 65536, size_t(4) << 20));
+        CHECK(st.total_bytes == expected_bytes);
+        CHECK(st.bounce_bytes + st.fallback_bytes == expected_bytes);
+        CHECK(st.direct_pieces >= 3);
+        for (size_t i = 0; i < kM; ++i) {
+            CHECK(std::memcmp(bufs[i].data(), uref.data() + specs[i].off, static_cast<size_t>(specs[i].len)) == 0);
+        }
+
+        // Past-EOF fails cleanly and subsequent coalesced read recovers.
+        std::vector<uint8_t> past(64, 0);
+        DirectReadSpan bad{kUnalignedBytes - 32, 64, past.data()};
+        CHECK(!reader.read_batch_coalesced(&bad, 1, err, &st));
+        std::vector<uint8_t> rec(4099, 0);
+        DirectReadSpan good{37, rec.size(), rec.data()};
+        CHECK(reader.read_batch_coalesced(&good, 1, err, &st));
+        CHECK(std::memcmp(rec.data(), uref.data() + 37, rec.size()) == 0);
+        reader.close();
+    }
+
+    {
+        // Multi-chunk parallel 8T coalesced scatter on 40 MiB file (~320 scattered spans across 10+ 4 MiB chunks).
+        DirectIoReader reader;
+        std::string err;
+        CHECK(reader.open(aligned_path, err, 0, /*mapped_elsewhere=*/false, DirectAccessHint::kSequential));
+        std::vector<uint8_t> dst(kAlignedBytes, 0x3C);
+        std::vector<DirectReadSpan> spans;
+        uint64_t expected_bytes = 0;
+        for (uint64_t off = 0; off + 100000 <= kAlignedBytes; off += 131072) {
+            const uint64_t len = (off % (256 * 1024) == 0) ? 98765 : 100000;
+            spans.push_back({off + 13, len, dst.data() + off + 13});
+            expected_bytes += len;
+        }
+        // Shuffle order deterministically to test sorting + parallel scatter.
+        std::mt19937 shuf(0xC0A1E5CEu);
+        for (size_t i = spans.size(); i > 1; --i) {
+            std::swap(spans[i - 1], spans[shuf() % i]);
+        }
+        DirectReadStats st{};
+        CHECK(reader.read_batch_coalesced(spans.data(), spans.size(), err, &st, 65536, size_t(4) << 20));
+        CHECK(st.total_bytes == expected_bytes);
+        CHECK(st.bounce_bytes + st.fallback_bytes == expected_bytes);
+        CHECK(st.direct_pieces >= 8 && st.direct_pieces <= 20);
+        for (const DirectReadSpan& sp : spans) {
+            CHECK(std::memcmp(sp.dst, adata.data() + sp.offset, static_cast<size_t>(sp.length)) == 0);
+        }
+        reader.close();
     }
 
     std::error_code ec;

@@ -17,6 +17,18 @@ enum class MirrorEnvMode : int {
     kPersistent = 3,  ///< "persistent": mirror explicitly enabled + opt-in persistent retention/pre-mirror (if RAM fits)
 };
 
+inline constexpr size_t kPersistentMirrorMinHeadroomBytes = size_t(6) << 30;  // 6 GiB
+inline constexpr size_t kPersistentMirrorMinSpareBytes = size_t(256) << 20;   // 256 MiB
+inline constexpr size_t kPersistentMirrorMaxPreMirror = 1024;
+inline constexpr size_t kWinAutoPersistentMaxPreMirror = 1536;
+inline constexpr size_t kPersistentMirrorMaxExtraSpares = 256;
+inline constexpr size_t kPersistentMirrorPreBudgetPct = 60;
+inline constexpr size_t kPersistentMirrorSpareBudgetPct = 20;
+
+inline constexpr size_t kWinAutoPersistentMaxOutsideBytes = size_t(10) << 30;  // 10.0 GiB: full-fit IQ3_S (excl. NVFP4/UD-Q4)
+inline constexpr size_t kWinAutoPersistentMinHeadroomBytes = size_t(8) << 30;  // 8.0 GiB above outside_bytes for pre-mirror/spares/OS
+inline constexpr size_t kWinAutoPersistentMaxTotalBytes = size_t(12) << 30;    // 12.0 GiB ceiling strictly below 13 GiB WDDM cliff
+
 struct PersistentMirrorPolicyInput {
     bool persistent_opt_in = false;        ///< true only when STRATA_POLY_MIRROR=persistent is explicitly requested
     bool is_windows = false;
@@ -28,6 +40,7 @@ struct PersistentMirrorPolicyInput {
     size_t remaining_cached_experts = 0;   ///< initially-resident experts not already in want[]
     bool is_sycl = false;                  ///< SYCL backend
     bool is_uma = false;                   ///< integrated/unified-memory device (VRAM == system RAM)
+    size_t max_pre_mirror = kPersistentMirrorMaxPreMirror;  ///< cap on pre-mirrored resident experts
 };
 
 struct PersistentMirrorPlan {
@@ -35,17 +48,6 @@ struct PersistentMirrorPlan {
     size_t pre_mirror_resident_count = 0;
     size_t extra_spare_count = 0;
 };
-
-inline constexpr size_t kPersistentMirrorMinHeadroomBytes = size_t(6) << 30;  // 6 GiB
-inline constexpr size_t kPersistentMirrorMinSpareBytes = size_t(256) << 20;   // 256 MiB
-inline constexpr size_t kPersistentMirrorMaxPreMirror = 1024;
-inline constexpr size_t kPersistentMirrorMaxExtraSpares = 256;
-inline constexpr size_t kPersistentMirrorPreBudgetPct = 60;
-inline constexpr size_t kPersistentMirrorSpareBudgetPct = 20;
-
-inline constexpr size_t kWinAutoPersistentMaxOutsideBytes = size_t(10) << 30;  // 10.0 GiB: full-fit IQ3_S (excl. NVFP4/UD-Q4)
-inline constexpr size_t kWinAutoPersistentMinHeadroomBytes = size_t(8) << 30;  // 8.0 GiB above outside_bytes for pre-mirror/spares/OS
-inline constexpr size_t kWinAutoPersistentMaxTotalBytes = size_t(12) << 30;    // 12.0 GiB ceiling strictly below 13 GiB WDDM cliff
 
 namespace detail {
 
@@ -156,6 +158,19 @@ inline constexpr bool win_auto_persistent_exceeds_ceiling(size_t base_total_byte
     return auto_win_persist && (base_total_bytes > kWinAutoPersistentMaxTotalBytes);
 }
 
+/// Cap on pre-mirrored initially-resident experts: auto-promoted Windows persistent mirror allows up to
+/// 1,536 when headroom below 12.0 GiB permits; explicit STRATA_POLY_MIRROR=persistent stays at 1,024.
+inline constexpr size_t win_auto_persistent_max_pre_mirror(bool auto_win_persist) noexcept {
+    return auto_win_persist ? kWinAutoPersistentMaxPreMirror : kPersistentMirrorMaxPreMirror;
+}
+
+/// True iff zero-wake direct swap submission and expanded swap thresholds/budget should be active
+/// (either via bulk_pin_ or via persistent read-only host mirror_of_).
+inline constexpr bool should_use_direct_swap(bool direct_bulk_swap_enabled, bool bulk_pin_has_experts,
+                                             bool persistent_mirror_keep) noexcept {
+    return direct_bulk_swap_enabled && (bulk_pin_has_experts || persistent_mirror_keep);
+}
+
 /// Compute the opt-in persistent read-only host mirror plan during Engine::build_mirror().
 ///
 /// Default (persistent_opt_in == false): always returns disabled ({false, 0, 0}) with 0 extra host RAM
@@ -188,7 +203,7 @@ inline PersistentMirrorPlan compute_persistent_mirror_plan(const PersistentMirro
 
     const size_t pre_budget = detail::mirror_policy_percent_bytes(spare_ram, kPersistentMirrorPreBudgetPct);
     const size_t max_pre_by_ram = pre_budget / in.avg_slot_bytes;
-    const size_t want_pre = std::min(in.remaining_cached_experts, kPersistentMirrorMaxPreMirror);
+    const size_t want_pre = std::min(in.remaining_cached_experts, in.max_pre_mirror);
     plan.pre_mirror_resident_count = std::min(want_pre, max_pre_by_ram);
 
     const size_t pre_used_bytes = plan.pre_mirror_resident_count * in.avg_slot_bytes;
@@ -212,7 +227,8 @@ inline PersistentMirrorPlan compute_persistent_mirror_plan(bool persistent_opt_i
                                                            size_t headroom_bytes, size_t avg_slot_bytes,
                                                            size_t remaining_cached_experts,
                                                            bool is_sycl = false,
-                                                           bool is_uma = false) noexcept {
+                                                           bool is_uma = false,
+                                                           size_t max_pre_mirror = kPersistentMirrorMaxPreMirror) noexcept {
     PersistentMirrorPolicyInput in{};
     in.persistent_opt_in = persistent_opt_in;
     in.is_windows = is_windows;
@@ -224,6 +240,7 @@ inline PersistentMirrorPlan compute_persistent_mirror_plan(bool persistent_opt_i
     in.remaining_cached_experts = remaining_cached_experts;
     in.is_sycl = is_sycl;
     in.is_uma = is_uma;
+    in.max_pre_mirror = max_pre_mirror;
     return compute_persistent_mirror_plan(in);
 }
 
