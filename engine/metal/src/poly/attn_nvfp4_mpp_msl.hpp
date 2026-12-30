@@ -107,6 +107,7 @@ struct AttnNvfp4MppArgs {
     device void*       part_o;
     device void*       part_m;
     device void*       part_l;
+    device const void* d_tree16;
     long               pos0;
     int                rows;
     int                n_head;
@@ -114,8 +115,10 @@ struct AttnNvfp4MppArgs {
     int                n_splits;
     float              scale;
     int                q_stride_m;
+    int                pad0;
+    int                pad1;
 };
-static_assert(sizeof(AttnNvfp4MppArgs) == 96, "AttnNvfp4MppArgs size mismatch");
+static_assert(sizeof(AttnNvfp4MppArgs) == 112, "AttnNvfp4MppArgs size mismatch");
 
 struct AttnNvfp4MppJoinArgs {
     device const void* part_o;
@@ -185,6 +188,9 @@ inline void attn_nvfp4_mpp_softmax_step(threadgroup const float* sS,
                                         int nc,
                                         long hi_q,
                                         bool full_block,
+                                        bool has_tree,
+                                        long pos0,
+                                        ushort q_tmask,
                                         ushort tid,
                                         ushort sg,
                                         ushort lane) {
@@ -257,7 +263,9 @@ inline void attn_nvfp4_mpp_softmax_step(threadgroup const float* sS,
 #pragma clang loop unroll(full)
                 for (int k = 0; k < KPT; ++k) {
                     const int c = (((k + qi) & (KPT - 1)) * TPR) + j;
-                    if (c < c2) {
+                    const long k_pos = k_sub + long(c);
+                    const bool ok = (c < c2) && (!has_tree || k_pos < pos0 || (((q_tmask >> uint(k_pos - pos0)) & 1u) != 0u));
+                    if (ok) {
                         m_tile = max(m_tile, sS[s_base + c]);
                     }
                 }
@@ -285,7 +293,9 @@ inline void attn_nvfp4_mpp_softmax_step(threadgroup const float* sS,
                     for (int k = 0; k < KPT; ++k) {
                         const int c = (((k + qi) & (KPT - 1)) * TPR) + j;
                         float e = 0.0f;
-                        if (c < c2) {
+                        const long k_pos = k_sub + long(c);
+                        const bool ok = (c < c2) && (!has_tree || k_pos < pos0 || (((q_tmask >> uint(k_pos - pos0)) & 1u) != 0u));
+                        if (ok) {
                             e = metal::fast::exp2(sS[s_base + c] - m_new);
                             l_part += e;
                         }
@@ -442,8 +452,12 @@ kernel void attn_nvfp4_mpp_tgq(constant AttnNvfp4MppArgs& a [[buffer(0)]],
     const int qi = int(tid) / TPR;
     const int j  = int(tid) % TPR;
     const int qi_row = (qi < n_q) ? ((gr0 + qi) / gqa) : 0;
+    const bool has_tree = (a.d_tree16 != nullptr);
+    device const ushort* tree_mask = has_tree ? reinterpret_cast<device const ushort*>(
+        static_cast<device const uchar*>(a.d_tree16) + 56ul) : nullptr;
+    const ushort q_tmask = has_tree ? tree_mask[qi_row] : ushort(0xffffu);
     const long hi_q = pos0 + long(qi_row);
-    const long hi_min = pos0 + long(r_first);
+    const long hi_min = has_tree ? (pos0 - 1L) : (pos0 + long(r_first));
 
     device const uchar* knv_ptr = static_cast<device const uchar*>(a.k_nvfp4);
     device const uchar* vnv_ptr = static_cast<device const uchar*>(a.v_nvfp4);
@@ -514,7 +528,8 @@ kernel void attn_nvfp4_mpp_tgq(constant AttnNvfp4MppArgs& a [[buffer(0)]],
 
         // 4. Online softmax over sS -> sP, s_fac, sg_changed.
         attn_nvfp4_mpp_softmax_step<Q_TILE, K_TILE>(sS, sP, s_fac, sg_changed, m_run, l_run,
-                                                    n_q, k_sub, nc, hi_q, full_block, tid, sg, lane);
+                                                    n_q, k_sub, nc, hi_q, full_block,
+                                                    has_tree, pos0, q_tmask, tid, sg, lane);
 
         if (ALIAS_S) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -725,8 +740,12 @@ kernel void attn_nvfp4_mpp_devq(constant AttnNvfp4MppArgs& a [[buffer(0)]],
     const int qi = int(tid) / TPR;
     const int j  = int(tid) % TPR;
     const int qi_row = (qi < n_q) ? ((gr0 + qi) / gqa) : 0;
+    const bool has_tree = (a.d_tree16 != nullptr);
+    device const ushort* tree_mask = has_tree ? reinterpret_cast<device const ushort*>(
+        static_cast<device const uchar*>(a.d_tree16) + 56ul) : nullptr;
+    const ushort q_tmask = has_tree ? tree_mask[qi_row] : ushort(0xffffu);
     const long hi_q = pos0 + long(qi_row);
-    const long hi_min = pos0 + long(r_first);
+    const long hi_min = has_tree ? (pos0 - 1L) : (pos0 + long(r_first));
 
     device const uchar* knv_ptr = static_cast<device const uchar*>(a.k_nvfp4);
     device const uchar* vnv_ptr = static_cast<device const uchar*>(a.v_nvfp4);
@@ -794,7 +813,8 @@ kernel void attn_nvfp4_mpp_devq(constant AttnNvfp4MppArgs& a [[buffer(0)]],
         }
 
         attn_nvfp4_mpp_softmax_step<Q_TILE, K_TILE>(sS, sP, s_fac, sg_changed, m_run, l_run,
-                                                    n_q, k_sub, nc, hi_q, full_block, tid, sg, lane);
+                                                    n_q, k_sub, nc, hi_q, full_block,
+                                                    has_tree, pos0, q_tmask, tid, sg, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma clang loop unroll(full)

@@ -1196,8 +1196,11 @@ void test_dflash2_block16_wide_e2e(const std::string& tmp) {
                 CHECK(!df.tree_mode(), "tree_mode must stay disabled for block_size > 8");
                 std::string gerr;
 #if defined(STRATA_GPU_METAL)
-                df.set_tree16_mode(true);
-                CHECK(!df.tree16_mode(), "tree16_mode must stay disabled for block_size > 8");
+                // Wave 5B Track 4 (#1533): Metal greedy Tree16 now supports block_size == 16.
+                df.set_tree16_mode(true, 16, 1.0f, 0.90f, 3);
+                CHECK(df.tree16_mode(), "tree16_mode must be supported for block_size == 16 on Metal");
+                df.set_tree16_mode(false);
+                CHECK(!df.tree16_mode(), "tree16_mode must disable cleanly");
                 CHECK(!df.init_slot_rings(2, gerr), "init_slot_rings must fail closed for block_size > 8");
                 DFlash2Drafter::BatchSlotReq breq{};
                 breq.slot = 0;

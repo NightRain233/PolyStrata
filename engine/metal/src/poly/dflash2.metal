@@ -3470,11 +3470,11 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
     const float out_mult = a.f[0], softcap = a.f[1], tree_temp = a.f[2], depth_decay = a.f[3];
 
     const float draw_temp = draw_meta ? as_type<float>(draw_meta[0]) : 0.0f;
-    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f &&
+    const bool use_tree = (rows >= 2 && rows <= 15 && target_nodes >= 2 && tree_temp > 0.0f &&
                            (max_width >= 2 || raw_w0 >= 2) && draw_temp <= 0.0f);
 
     if (!use_tree) {
-        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 7);
+        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 15);
         if (tid == 0u) {
             int anc = *anchor_tok;
             if (anc < 0 || long(anc) >= vocab_size) anc = 0;
@@ -3903,10 +3903,10 @@ kernel void df2_select_tree16_fast_kernel(constant Df2Args& a [[buffer(0)]],
 
     const uint w = tid >> 5u, lane = tid & 31u;
     const float draw_temp = draw_meta ? as_type<float>(draw_meta[0]) : 0.0f;
-    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
+    const bool use_tree = (rows >= 2 && rows <= 15 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
 
     if (!use_tree) {
-        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 7);
+        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 15);
         if (tid == 0u) {
             int anc = *anchor_tok;
             if (anc < 0 || long(anc) >= vocab_size) anc = 0;

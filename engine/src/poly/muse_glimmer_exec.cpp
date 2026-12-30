@@ -343,7 +343,12 @@ void MuseGlimmer::store_kv_pair(const float* k_ptr, const float* v_ptr, const Bl
 }
 
 void MuseGlimmer::run_single_attn(const Block& B, const float* q_ptr, float* att_ptr, int64_t pos, int n) {
+#if defined(STRATA_GPU_METAL)
+    const long long* const at = (recording_ || tree16_verify_) ? at_ : nullptr;
+    const void* const t16 = tree16_verify_ ? static_cast<const void*>(d_tree16_) : nullptr;
+#else
     const long long* const at = recording_ ? at_ : nullptr;
+#endif
     if (!B.swa && nvfp4_kv()) {
 #if STRATA_POLY_MUSE_CUDA_KERNELS
 #if defined(STRATA_POLY_HAS_KV_COW)
@@ -378,6 +383,14 @@ void MuseGlimmer::run_single_attn(const Block& B, const float* q_ptr, float* att
         }
 #endif
 #if defined(STRATA_GPU_METAL)
+        if (t16 != nullptr) {
+            const int sized = !at ? 0 : room(n);
+            if (!try_attend_128_nvfp4_mpp(q_ptr, pos, n, att_ptr, head_dim_, n_head_, n_kv_, attn_scale_, st_, at,
+                                          sized, B.k_nvfp4, B.v_nvfp4, t16)) {
+                throw std::runtime_error("MuseGlimmer: Tree16 NVFP4 MPP attention failed");
+            }
+            return;
+        }
         const bool allow_batch_gt16 =
             opt_.metal_optimize &&
             head_dim_ == 128 &&
@@ -484,6 +497,14 @@ void MuseGlimmer::run_single_attn(const Block& B, const float* q_ptr, float* att
     const Kvq8 kq = is_q8 ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
     const Kvq8 vq = is_q8 ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
 #if defined(STRATA_GPU_METAL)
+    if (t16 != nullptr) {
+        const int sized = !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n);
+        if (!try_attend_128_q8_mpp(q_ptr, pos, n, att_ptr, head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                                   window, ring, false, at, sized, kq, vq, nullptr, nullptr, t16)) {
+            throw std::runtime_error("MuseGlimmer: Tree16 Q8_0 MPP attention failed");
+        }
+        return;
+    }
     const bool allow_batch_gt16 =
         opt_.metal_optimize &&
         head_dim_ == 128 &&
@@ -517,12 +538,24 @@ void MuseGlimmer::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_
     // SWA layers: QK-norm + adjacent-pair NORM RoPE (rot = -n_rot_). Global layers: QK-norm + NoPE (rot = 0).
     const int rot = B.swa ? -n_rot_ : 0;
     const float* const freq = B.swa ? fp(B.rope_freqs) : nullptr;
+#if defined(STRATA_GPU_METAL)
+    const long long* const at = (recording_ || tree16_verify_) ? at_ : nullptr;
+    if (B.swa && tree16_verify_ && at != nullptr) {
+        head_norm_rope_rows(q_in, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, rot, theta_scale_, n, rms_eps_, st_,
+                            1, at + 1);
+        head_norm_rope_rows(k_in, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, rot, theta_scale_, n, rms_eps_, st_,
+                            1, at + 1);
+    } else
+#else
     const long long* const at = recording_ ? at_ : nullptr;
-    const long long* const rot_at = at ? at + 1 : nullptr;
-    head_norm_rope(q_in, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, rot, theta_scale_, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, rot_at);
-    head_norm_rope(k_in, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, rot, theta_scale_, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, rot_at);
+#endif
+    {
+        const long long* const rot_at = at ? at + 1 : nullptr;
+        head_norm_rope(q_in, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, rot, theta_scale_, pos, n, rms_eps_, st_,
+                       freq, nullptr, 1, rot_at);
+        head_norm_rope(k_in, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, rot, theta_scale_, pos, n, rms_eps_, st_,
+                       freq, nullptr, 1, rot_at);
+    }
 
 #if defined(STRATA_GPU_METAL)
     if (!B.swa && seq_kv_cow_pfx_len(bound_) > 0) {

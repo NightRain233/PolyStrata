@@ -5807,7 +5807,7 @@ struct DFlash2Drafter::Impl {
                                           : size_t(cfg.vocab_size) * size_t(cfg.selector_rank) * 2u;
                 const size_t q_bytes = size_t(max_drafts_for_cfg()) * size_t(kTopK) * 4u;
                 const int draw_off = meta_draw_off();
-                if (tree16_on && d_tree16 && cfg.block_size <= 8) {
+                if (tree16_on && d_tree16 && cfg.block_size <= kMaxBlockRows) {
                     a.p[8] = d_tree16;
                     a.p[9] = (slot == 0) ? (d_meta + draw_off) : nullptr;
                     a.p[10] = (slot == 0) ? out_q_ids : nullptr;
@@ -8554,7 +8554,7 @@ const PolyTreeSpec* DFlash2Drafter::last_tree() const {
 
 void DFlash2Drafter::set_tree16_mode(bool on, int max_nodes, float temp, float depth_decay, int max_width,
                                      int width_d0, int width_d1, int width_d2, int off_spine_permille) {
-    if (on && impl_->loaded && impl_->cfg.block_size > 8) on = false;
+    if (on && impl_->loaded && impl_->cfg.block_size > kMaxBlockRows) on = false;
     max_nodes = std::clamp(max_nodes, 2, PolyTreeSpec16::kMaxN);
     temp = std::clamp(temp, 0.05f, 4.0f);
     depth_decay = std::clamp(depth_decay, 0.50f, 1.0f);

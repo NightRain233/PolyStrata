@@ -28,6 +28,7 @@ struct AttnQ8MppArgs {
     device void*       part_o;
     device void*       part_m;
     device void*       part_l;
+    device const void* d_tree16;
     long               pos0;
     int                rows;
     int                n_head;
@@ -38,7 +39,7 @@ struct AttnQ8MppArgs {
     float              scale;
     int                q_stride_m;
 };
-static_assert(sizeof(AttnQ8MppArgs) == 120, "AttnQ8MppArgs size mismatch");
+static_assert(sizeof(AttnQ8MppArgs) == 128, "AttnQ8MppArgs size mismatch");
 
 struct AttnQ8MppJoinArgs {
     device const void* part_o;
@@ -109,6 +110,11 @@ inline void attn_q8_mpp_softmax_step(threadgroup const float* sS,
                                      long lo_q,
                                      long hi_q,
                                      bool full_block,
+                                     bool has_tree,
+                                     long pos0,
+                                     ushort q_tmask,
+                                     int window,
+                                     device const uchar* tree_depth,
                                      ushort tid,
                                      ushort sg,
                                      ushort lane) {
@@ -180,7 +186,14 @@ inline void attn_q8_mpp_softmax_step(threadgroup const float* sS,
 #pragma clang loop unroll(full)
                 for (int k = 0; k < KPT; ++k) {
                     const int c = (((k + qi) & (KPT - 1)) * TPR) + j;
-                    if (c >= c1 && c < c2) {
+                    const long k_pos = k_sub + long(c);
+                    bool ok = (c >= c1 && c < c2);
+                    if (ok && has_tree && k_pos >= pos0) {
+                        const uint k_idx = uint(k_pos - pos0);
+                        ok = (((q_tmask >> k_idx) & 1u) != 0u) &&
+                             (window <= 0 || (pos0 + long(tree_depth[k_idx]) >= lo_q));
+                    }
+                    if (ok) {
                         m_tile = max(m_tile, sS[s_base + c]);
                     }
                 }
@@ -207,7 +220,14 @@ inline void attn_q8_mpp_softmax_step(threadgroup const float* sS,
                     for (int k = 0; k < KPT; ++k) {
                         const int c = (((k + qi) & (KPT - 1)) * TPR) + j;
                         float e = 0.0f;
-                        if (c >= c1 && c < c2) {
+                        const long k_pos = k_sub + long(c);
+                        bool ok = (c >= c1 && c < c2);
+                        if (ok && has_tree && k_pos >= pos0) {
+                            const uint k_idx = uint(k_pos - pos0);
+                            ok = (((q_tmask >> k_idx) & 1u) != 0u) &&
+                                 (window <= 0 || (pos0 + long(tree_depth[k_idx]) >= lo_q));
+                        }
+                        if (ok) {
                             e = metal::fast::exp2(sS[s_base + c] - m_new);
                             l_part += e;
                         }
@@ -293,9 +313,15 @@ kernel void attn_q8_mpp_tgq(constant AttnQ8MppArgs& a [[buffer(0)]],
     if (n_q <= 0) return;
 
     const long pos0 = (a.at != nullptr) ? (*static_cast<device const long*>(a.at)) : a.pos0;
+    const bool has_tree = (a.d_tree16 != nullptr);
+    device const uchar*  tree_depth = has_tree ? (static_cast<device const uchar*>(a.d_tree16) + 24ul) : nullptr;
+    device const ushort* tree_mask  = has_tree ? reinterpret_cast<device const ushort*>(
+        static_cast<device const uchar*>(a.d_tree16) + 56ul) : nullptr;
     const int r_first = gr0 / gqa;
     const int r_last  = (gr0 + n_q - 1) / gqa;
-    const long tile_lo = (a.window > 0) ? max(0L, pos0 + long(r_first) - long(a.window) + 1L) : 0L;
+    const long tile_lo = (a.window > 0)
+                             ? max(0L, pos0 + (has_tree ? 0L : long(r_first)) - long(a.window) + 1L)
+                             : 0L;
     const long tile_hi = pos0 + long(r_last);
     const long tile_keys = max(0L, tile_hi - tile_lo + 1L);
 
@@ -381,12 +407,13 @@ kernel void attn_q8_mpp_tgq(constant AttnQ8MppArgs& a [[buffer(0)]],
     const int qi = int(tid) / TPR;
     const int j  = int(tid) % TPR;
     const int qi_row = (qi < n_q) ? ((gr0 + qi) / gqa) : 0;
-    const long pos_q = pos0 + long(qi_row);
-    const long lo_q  = (a.window > 0) ? max(0L, pos_q - long(a.window) + 1L) : 0L;
-    const long hi_q  = pos_q;
+    const long q_depth = has_tree ? long(tree_depth[qi_row]) : long(qi_row);
+    const ushort q_tmask = has_tree ? tree_mask[qi_row] : ushort(0xffffu);
+    const long lo_q  = (a.window > 0) ? max(0L, pos0 + q_depth - long(a.window) + 1L) : 0L;
+    const long hi_q  = pos0 + long(qi_row);
 
-    const long lo_max = (a.window > 0) ? max(0L, pos0 + long(r_last) - long(a.window) + 1L) : 0L;
-    const long hi_min = pos0 + long(r_first);
+    const long lo_max = (a.window > 0) ? max(0L, pos0 + long(has_tree ? (a.rows - 1) : r_last) - long(a.window) + 1L) : 0L;
+    const long hi_min = has_tree ? (pos0 - 1L) : (pos0 + long(r_first));
 
     device const char* kc_ptr = static_cast<device const char*>(a.k_codes);
     device const half* ks_ptr = static_cast<device const half*>(a.k_scales);
@@ -458,7 +485,9 @@ kernel void attn_q8_mpp_tgq(constant AttnQ8MppArgs& a [[buffer(0)]],
 
         // 4. Online softmax over sS -> sP, s_fac, sg_changed.
         attn_q8_mpp_softmax_step<Q_TILE, K_TILE>(sS, sP, s_fac, sg_changed, m_run, l_run,
-                                                 n_q, k_sub, nc, lo_q, hi_q, full_block, tid, sg, lane);
+                                                 n_q, k_sub, nc, lo_q, hi_q, full_block,
+                                                 has_tree, pos0, q_tmask, a.window, tree_depth,
+                                                 tid, sg, lane);
 
         if (ALIAS_S) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -597,9 +626,15 @@ kernel void attn_q8_mpp_devq(constant AttnQ8MppArgs& a [[buffer(0)]],
     if (n_q <= 0) return;
 
     const long pos0 = (a.at != nullptr) ? (*static_cast<device const long*>(a.at)) : a.pos0;
+    const bool has_tree = (a.d_tree16 != nullptr);
+    device const uchar*  tree_depth = has_tree ? (static_cast<device const uchar*>(a.d_tree16) + 24ul) : nullptr;
+    device const ushort* tree_mask  = has_tree ? reinterpret_cast<device const ushort*>(
+        static_cast<device const uchar*>(a.d_tree16) + 56ul) : nullptr;
     const int r_first = gr0 / gqa;
     const int r_last  = (gr0 + n_q - 1) / gqa;
-    const long tile_lo = (a.window > 0) ? max(0L, pos0 + long(r_first) - long(a.window) + 1L) : 0L;
+    const long tile_lo = (a.window > 0)
+                             ? max(0L, pos0 + (has_tree ? 0L : long(r_first)) - long(a.window) + 1L)
+                             : 0L;
     const long tile_hi = pos0 + long(r_last);
     const long tile_keys = max(0L, tile_hi - tile_lo + 1L);
 
@@ -671,12 +706,13 @@ kernel void attn_q8_mpp_devq(constant AttnQ8MppArgs& a [[buffer(0)]],
     const int qi = int(tid) / TPR;
     const int j  = int(tid) % TPR;
     const int qi_row = (qi < n_q) ? ((gr0 + qi) / gqa) : 0;
-    const long pos_q = pos0 + long(qi_row);
-    const long lo_q  = (a.window > 0) ? max(0L, pos_q - long(a.window) + 1L) : 0L;
-    const long hi_q  = pos_q;
+    const long q_depth = has_tree ? long(tree_depth[qi_row]) : long(qi_row);
+    const ushort q_tmask = has_tree ? tree_mask[qi_row] : ushort(0xffffu);
+    const long lo_q  = (a.window > 0) ? max(0L, pos0 + q_depth - long(a.window) + 1L) : 0L;
+    const long hi_q  = pos0 + long(qi_row);
 
-    const long lo_max = (a.window > 0) ? max(0L, pos0 + long(r_last) - long(a.window) + 1L) : 0L;
-    const long hi_min = pos0 + long(r_first);
+    const long lo_max = (a.window > 0) ? max(0L, pos0 + long(has_tree ? (a.rows - 1) : r_last) - long(a.window) + 1L) : 0L;
+    const long hi_min = has_tree ? (pos0 - 1L) : (pos0 + long(r_first));
 
     device const char* kc_ptr = static_cast<device const char*>(a.k_codes);
     device const half* ks_ptr = static_cast<device const half*>(a.k_scales);
@@ -726,7 +762,9 @@ kernel void attn_q8_mpp_devq(constant AttnQ8MppArgs& a [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         attn_q8_mpp_softmax_step<Q_TILE, K_TILE>(sS, sP, s_fac, sg_changed, m_run, l_run,
-                                                 n_q, k_sub, nc, lo_q, hi_q, full_block, tid, sg, lane);
+                                                 n_q, k_sub, nc, lo_q, hi_q, full_block,
+                                                 has_tree, pos0, q_tmask, a.window, tree_depth,
+                                                 tid, sg, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma clang loop unroll(full)

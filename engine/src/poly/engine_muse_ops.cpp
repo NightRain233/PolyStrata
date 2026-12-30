@@ -363,7 +363,9 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
             : 0u;
         const bool h_fits = (h_ != nullptr && buf_rows_ >= n &&
                              size_t(n) * size_t(n_ff) * sizeof(uint16_t) <= h_cap_bytes);
-        const bool w4_fused_r32 = (n >= 17 && n <= 32) && poly::metal_muse_q4k_w4_enabled();
+        const bool is_ultra = metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
+        const bool w4_fused_r32 =
+            ((n >= 17 && n <= 32) || (!is_ultra && n >= 33 && n <= 64)) && poly::metal_muse_q4k_w4_enabled();
         if (w4_fused_r32 && xh != nullptr && h_fits &&
             poly::metal_dense_a10_q4k_n16_gu_swiglu_f16(gate.p, up.p, xh, h_, n_in, n_ff, n, st_) &&
             poly::metal_dense_a10_q4k_n16_mul_f16(down.p, h_, y, n_ff, down.n_out, n, down.scale, st_)) {

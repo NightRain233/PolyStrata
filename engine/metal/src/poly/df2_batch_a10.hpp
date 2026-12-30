@@ -118,8 +118,30 @@ void metal_df2_ring_cow_set_override(int mode) noexcept;
 /// (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; OFF on all other tiers; explicit =0/1 wins).
 bool metal_df2_ring_cow_enabled() noexcept;
 
+/// Parsed STRATA_METAL_MUSE_BATCH_DF2 specification:
+///   unset/empty          -> {enabled=-1, max_c=0, max_r=0} (tier default, default max_c=8, max_r=64)
+///   "0"/"off"/"false"/"no" -> {enabled=0, max_c=0, max_r=0}
+///   "1"/"on"/"true"/"yes"  -> {enabled=1, max_c=0, max_r=0} (default max_c=8, max_r=64)
+///   "<C>" (C >= 2)         -> {enabled=1, max_c=clamp(C, 1, 65), max_r=0}
+///   "<C>:<R>" (C>=1, R>=1) -> {enabled=1, max_c=clamp(C, 1, 65), max_r=clamp(R, 16, 64)}
+///   invalid                -> {enabled=0, max_c=0, max_r=0} (fail closed)
+struct MuseBatchDf2EnvSpec {
+    int enabled = -1;
+    int max_c = 0;
+    int max_r = 0;
+};
+
+/// Pure parser for STRATA_METAL_MUSE_BATCH_DF2 supporting bool words, `<C>`, and `<C>:<R>`.
+MuseBatchDf2EnvSpec parse_metal_muse_batch_df2_env(const char* raw) noexcept;
+
 /// True when Metal Muse batched DFlash-2 is enabled (override > STRATA_METAL_MUSE_BATCH_DF2 > tier default).
 bool metal_muse_batch_df2_enabled() noexcept;
+
+/// Explicit max_c from STRATA_METAL_MUSE_BATCH_DF2 (`<C>` / `<C>:<R>`), or 0 when unset/default.
+int metal_muse_batch_df2_env_max_c() noexcept;
+
+/// Explicit max_r from STRATA_METAL_MUSE_BATCH_DF2 (`<C>:<R>`), or 0 when unset/default.
+int metal_muse_batch_df2_env_max_r() noexcept;
 
 /// Test override for STRATA_METAL_MUSE_BATCH_DF2: -1 = env/tier default, 0 = force off, 1 = force on.
 void set_metal_muse_batch_df2_for_test(int mode) noexcept;

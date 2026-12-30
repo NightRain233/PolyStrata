@@ -38,12 +38,14 @@ void metal_attn_q8_mpp_set_override(int mode) noexcept;
 
 /// Attempt to dispatch Apple10 Metal 4 MPP Flash-Decode Q8_0 attention for dim == 128.
 /// Supports both eager `pos` (`at == nullptr`) and captured Metal graphs (`at != nullptr`),
-/// causal masking, sliding window (`window > 0`), and ring buffers (`ring > 0`).
+/// causal masking, optional PolyTreeSpec16 ancestor masking (`d_tree16 != nullptr`),
+/// sliding window (`window > 0`), and ring buffers (`ring > 0`).
 /// Returns true iff dispatched; returns false without side effects to fall back cleanly.
 bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
                            int dim, int heads, int kv, float scale, void* stream,
                            int window, int ring, bool whole, const long long* at, int room,
-                           Kvq8 kq, Kvq8 vq, const float* sinks, float* ml_out);
+                           Kvq8 kq, Kvq8 vq, const float* sinks, float* ml_out,
+                           const void* d_tree16 = nullptr);
 
 /// True iff Apple10 Metal 4 MPP Flash-Decode NVFP4 attention is enabled
 /// (STRATA_METAL_ATTN_NVFP4_MPP: 0 = off, 1 = on, unset = autotune && apple10 && optimize && !force_m3).
@@ -51,11 +53,13 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
 bool metal_attn_nvfp4_mpp_enabled() noexcept;
 void metal_attn_nvfp4_mpp_set_override(int mode) noexcept;
 
-/// Attempt Apple10 Metal 4 MPP Flash-Decode NVFP4-G16 attention (dim == 128, linear Global KV, no ring/window).
+/// Attempt Apple10 Metal 4 MPP Flash-Decode NVFP4-G16 attention (dim == 128, linear Global KV, no ring/window,
+/// optional PolyTreeSpec16 ancestor masking via `d_tree16`).
 bool try_attend_128_nvfp4_mpp(const float* q, int64_t pos, int rows, float* out,
                               int dim, int heads, int kv, float scale, void* stream,
                               const long long* at, int room,
-                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4);
+                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                              const void* d_tree16 = nullptr);
 
 /// Attempt fast Metal prefill over NVFP4-G16 KV (dim == 128, linear Global KV):
 /// dequantizes NVFP4-G16 -> exact IEEE FP16 in flash_kv16_store() (pure Metal 3, fast_math=false)

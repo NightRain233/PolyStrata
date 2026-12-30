@@ -59,6 +59,12 @@ std::atomic<int> g_muse_pack_prefill_override{-1};
 std::atomic<int> g_muse_df2_gpu_ring_override{-1};
 std::atomic<int> g_muse_df2_gpu_embed_override{-1};
 std::atomic<int> g_muse_fuse_norm_override{-1};
+#if defined(STRATA_GPU_METAL)
+std::atomic<int> g_muse_metal_tree16_mode{-1};
+std::atomic<int> g_muse_metal_tree16_max_n{0};
+std::atomic<int> g_muse_metal_tree16_width{0};
+std::atomic<int> g_muse_metal_tree16_decay_milli{0};
+#endif
 
 bool is_int_or_bool(MetaType t) {
     switch (t) {
@@ -175,6 +181,11 @@ void MuseGlimmer::begin_pass() {
     n_swa_ = 0;
     kv_cow_alloc_latched_ = -1;
     swa_wm_.clear();
+#if defined(STRATA_GPU_METAL)
+    any_swa_rope_freqs_ = false;
+    d_tree16_ = nullptr;
+    h_tree16_pin_ = nullptr;
+#endif
 #if defined(STRATA_POLY_MUSE_CO_DF2)
     df2_step_capture_ = false;
 #endif
@@ -267,6 +278,28 @@ void MuseGlimmer::set_metal_batch_df2_caps_for_test(int max_c, int max_r, int ma
     (void) max_w;
 }
 #endif
+
+void MuseGlimmer::set_metal_tree16_for_test(int mode, int max_nodes, int max_width, float decay) noexcept {
+#if defined(STRATA_GPU_METAL)
+    if (mode < 0) {
+        g_muse_metal_tree16_mode.store(-1, std::memory_order_relaxed);
+        g_muse_metal_tree16_max_n.store(0, std::memory_order_relaxed);
+        g_muse_metal_tree16_width.store(0, std::memory_order_relaxed);
+        g_muse_metal_tree16_decay_milli.store(0, std::memory_order_relaxed);
+        return;
+    }
+    g_muse_metal_tree16_mode.store(mode, std::memory_order_relaxed);
+    g_muse_metal_tree16_max_n.store(max_nodes > 0 ? max_nodes : 0, std::memory_order_relaxed);
+    g_muse_metal_tree16_width.store(max_width > 0 ? max_width : 0, std::memory_order_relaxed);
+    const int dm = (std::isfinite(decay) && decay > 0.0f) ? (int) std::lround(decay * 1000.0f) : 0;
+    g_muse_metal_tree16_decay_milli.store(dm, std::memory_order_relaxed);
+#else
+    (void) mode;
+    (void) max_nodes;
+    (void) max_width;
+    (void) decay;
+#endif
+}
 
 int MuseGlimmer::cuda_batch_df2_max_c_for_test(bool nvfp4_wide) noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
@@ -633,6 +666,56 @@ void MuseGlimmer::load_geometry() {
 
     attn_scale_ = 1.0f / std::sqrt((float) head_dim_);
     clamp_shexp_.assign((size_t) n_layer_ + 1, INFINITY);
+#if defined(STRATA_GPU_METAL)
+    tree16_en_ = false;
+    tree16_residual_en_ = false;
+    tree16_max_nodes_ = 16;
+    tree16_width_ = 3;
+    tree16_temp_ = 1.0f;
+    tree16_decay_ = 0.90f;
+    {
+        const int ov_mode = g_muse_metal_tree16_mode.load(std::memory_order_relaxed);
+        SoloTree16Mode t16_mode = SoloTree16Mode::kOff;
+        if (ov_mode >= 0) {
+            t16_mode = (ov_mode == 2) ? SoloTree16Mode::kResidual
+                                      : ((ov_mode == 1) ? SoloTree16Mode::kGreedyOnly : SoloTree16Mode::kOff);
+        } else {
+            t16_mode = parse_metal_tree_verify_env(env::env_str("STRATA_METAL_TREE_VERIFY"));
+        }
+        if (t16_mode != SoloTree16Mode::kOff) {
+            tree16_en_ = true;
+            tree16_residual_en_ = (t16_mode == SoloTree16Mode::kResidual);
+            const int ov_max_n = g_muse_metal_tree16_max_n.load(std::memory_order_relaxed);
+            if (ov_max_n > 0) {
+                tree16_max_nodes_ = std::clamp(ov_max_n, 2, PolyTreeSpec16::kMaxN);
+            } else {
+                const char* max_n_raw = env::env_str("STRATA_METAL_TREE_MAX_N");
+                tree16_max_nodes_ = (max_n_raw && *max_n_raw)
+                                        ? resolve_solo_tree16_max_nodes(t16_mode, max_n_raw)
+                                        : 16;
+            }
+            const int ov_w = g_muse_metal_tree16_width.load(std::memory_order_relaxed);
+            if (ov_w > 0) {
+                tree16_width_ = std::clamp(ov_w, 2, 4);
+            } else if (const char* w_raw = env::env_str("STRATA_POLY_TREE_WIDTH"); w_raw && *w_raw) {
+                tree16_width_ = std::clamp(std::atoi(w_raw), 2, 4);
+            }
+            const int ov_dm = g_muse_metal_tree16_decay_milli.load(std::memory_order_relaxed);
+            if (ov_dm > 0) {
+                tree16_decay_ = std::clamp(static_cast<float>(ov_dm) * 0.001f, 0.50f, 1.0f);
+            } else if (const char* d_raw = env::env_str("STRATA_POLY_TREE_DECAY"); d_raw && *d_raw) {
+                char* end = nullptr;
+                const float v = std::strtof(d_raw, &end);
+                if (end != d_raw && std::isfinite(v)) tree16_decay_ = std::clamp(v, 0.50f, 1.0f);
+            }
+            if (const char* t_raw = env::env_str("STRATA_POLY_TREE_TEMP"); t_raw && *t_raw) {
+                char* end = nullptr;
+                const float v = std::strtof(t_raw, &end);
+                if (end != t_raw && std::isfinite(v)) tree16_temp_ = std::clamp(v, 0.05f, 4.0f);
+            }
+        }
+    }
+#endif
 }
 
 void MuseGlimmer::load_layer(int il) {
@@ -656,12 +739,18 @@ void MuseGlimmer::load_layer(int il) {
     if (B.swa && n_rot_ > 0) {
         if (const TensorInfo* rf = tensor(il, "rope_freqs.weight")) {
             B.rope_freqs = upload(rf, blk(il, "rope_freqs.weight"), n_rot_ / 2, 1, kF32);
+#if defined(STRATA_GPU_METAL)
+            any_swa_rope_freqs_ = true;
+#endif
         } else if (const TensorInfo* grf = gg_->find("rope_freqs.weight")) {
             if (!rope_freqs_loaded_) {
                 rope_freqs_ = upload(grf, "rope_freqs.weight", n_rot_ / 2, 1, kF32);
                 rope_freqs_loaded_ = true;
             }
             B.rope_freqs = rope_freqs_;
+#if defined(STRATA_GPU_METAL)
+            any_swa_rope_freqs_ = true;
+#endif
         }
     }
 
@@ -1368,6 +1457,9 @@ void MuseGlimmer::on_loaded() {
         if (m3_off && md.coalesce_shared_prefix) add_flag("coalesce_shared_prefix");
         if (pack_prefill_enabled()) {
             add_flag("muse_pack_prefill");
+        }
+        if (tree16_en_ && tree16_verify_supported()) {
+            add_flag(tree16_residual_en_ ? "muse_tree16_res" : "muse_tree16");
         }
         if (mpp_ok) {
             poly::warm_attention_pipelines();

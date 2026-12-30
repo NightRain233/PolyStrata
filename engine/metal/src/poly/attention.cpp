@@ -260,6 +260,7 @@ struct AttnQ8MppArgs {
     void*       part_o = nullptr;
     void*       part_m = nullptr;
     void*       part_l = nullptr;
+    const void* d_tree16 = nullptr;
     int64_t     pos0 = 0;
     int32_t     rows = 0;
     int32_t     n_head = 0;
@@ -270,7 +271,7 @@ struct AttnQ8MppArgs {
     float       scale = 0.0f;
     int32_t     q_stride_m = 0;
 };
-static_assert(sizeof(AttnQ8MppArgs) == 120);
+static_assert(sizeof(AttnQ8MppArgs) == 128);
 
 struct AttnQ8MppJoinArgs {
     const void* part_o = nullptr;
@@ -477,10 +478,12 @@ void metal_attn_q8_mpp_set_override(int mode) noexcept {
 bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
                            int dim, int heads, int kv, float scale, void* stream,
                            int window, int ring, bool whole, const long long* at, int room,
-                           Kvq8 kq, Kvq8 vq, const float* sinks, float* ml_out) {
+                           Kvq8 kq, Kvq8 vq, const float* sinks, float* ml_out,
+                           const void* d_tree16) {
     if (!metal_attn_q8_mpp_enabled()) return false;
     if (dim != 128 || !kq.codes || !kq.scales || !vq.codes || !vq.scales ||
         ml_out != nullptr || sinks != nullptr || whole ||
+        (d_tree16 != nullptr && (uintptr_t(d_tree16) & 15ULL) != 0ULL) ||
         rows < 1 || rows > 16 || kv <= 0 || heads <= 0 || (heads % kv) != 0) {
         return false;
     }
@@ -606,6 +609,7 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
     aa.part_o = part_o;
     aa.part_m = part_m;
     aa.part_l = part_l;
+    aa.d_tree16 = d_tree16;
     aa.pos0 = pos;
     aa.rows = rows;
     aa.n_head = heads;
@@ -624,15 +628,16 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
     }
 
     if (splits > 1) {
-        const void* refs_a[7] = {aa.q, aa.k_codes, aa.k_scales, aa.v_codes, aa.v_scales, aa.at, base_part};
-        const gpu::metal::Access modes_a[7] = {
+        const void* refs_a[8] = {aa.q, aa.k_codes, aa.k_scales, aa.v_codes, aa.v_scales, aa.at, base_part, d_tree16};
+        const gpu::metal::Access modes_a[8] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-            gpu::metal::Access::W};
-        const size_t sizes_a[7] = {q_in_b, 0, 0, 0, 0, at_b, part_total_b};
+            gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[8] = {q_in_b, 0, 0, 0, 0, at_b, part_total_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 8u : 7u;
         auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
                                        {uint32_t(q_tiles_per_kv), uint32_t(splits), uint32_t(kv)},
-                                       {128u, 1u, 1u}, 0, {refs_a, 7, true, nullptr, modes_a, sizes_a});
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
 
         AttnQ8MppJoinArgs ja;
@@ -652,15 +657,16 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
                                   {32u, 1u, 1u}, 0, {refs_j, 2, true, nullptr, modes_j, sizes_j});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
     } else {
-        const void* refs_a[7] = {aa.q, aa.k_codes, aa.k_scales, aa.v_codes, aa.v_scales, aa.at, out};
-        const gpu::metal::Access modes_a[7] = {
+        const void* refs_a[8] = {aa.q, aa.k_codes, aa.k_scales, aa.v_codes, aa.v_scales, aa.at, out, d_tree16};
+        const gpu::metal::Access modes_a[8] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-            gpu::metal::Access::W};
-        const size_t sizes_a[7] = {q_in_b, 0, 0, 0, 0, at_b, q_b};
+            gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[8] = {q_in_b, 0, 0, 0, 0, at_b, q_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 8u : 7u;
         auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
                                        {uint32_t(q_tiles_per_kv), 1u, uint32_t(kv)},
-                                       {128u, 1u, 1u}, 0, {refs_a, 7, true, nullptr, modes_a, sizes_a});
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
     }
     return true;
@@ -676,6 +682,7 @@ struct AttnNvfp4MppArgs {
     void*       part_o = nullptr;
     void*       part_m = nullptr;
     void*       part_l = nullptr;
+    const void* d_tree16 = nullptr;
     int64_t     pos0 = 0;
     int32_t     rows = 0;
     int32_t     n_head = 0;
@@ -683,8 +690,10 @@ struct AttnNvfp4MppArgs {
     int32_t     n_splits = 1;
     float       scale = 0.0f;
     int32_t     q_stride_m = 0;
+    int32_t     pad0 = 0;
+    int32_t     pad1 = 0;
 };
-static_assert(sizeof(AttnNvfp4MppArgs) == 96);
+static_assert(sizeof(AttnNvfp4MppArgs) == 112);
 
 std::atomic<int> g_attn_nvfp4_mpp_override{-1};
 
@@ -748,12 +757,14 @@ void metal_attn_nvfp4_mpp_set_override(int mode) noexcept {
 bool try_attend_128_nvfp4_mpp(const float* q, int64_t pos, int rows, float* out,
                               int dim, int heads, int kv, float scale, void* stream,
                               const long long* at, int room,
-                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4) {
+                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                              const void* d_tree16) {
     if (!metal_attn_nvfp4_mpp_enabled()) return false;
     if (dim != 128 || !q || !out || !k_nvfp4 || !v_nvfp4 ||
         ((uintptr_t(k_nvfp4) | uintptr_t(v_nvfp4)) & 7ULL) != 0ULL ||
         ((uintptr_t(q) | uintptr_t(out)) & 15ULL) != 0ULL ||
         (at != nullptr && (uintptr_t(at) & 7ULL) != 0ULL) ||
+        (d_tree16 != nullptr && (uintptr_t(d_tree16) & 15ULL) != 0ULL) ||
         rows < 1 || rows > 16 || kv <= 0 || heads <= 0 || (heads % kv) != 0 ||
         (at != nullptr && room < 1)) {
         return false;
@@ -874,6 +885,7 @@ bool try_attend_128_nvfp4_mpp(const float* q, int64_t pos, int rows, float* out,
     aa.part_o = part_o;
     aa.part_m = part_m;
     aa.part_l = part_l;
+    aa.d_tree16 = d_tree16;
     aa.pos0 = pos;
     aa.rows = rows;
     aa.n_head = heads;
@@ -890,14 +902,15 @@ bool try_attend_128_nvfp4_mpp(const float* q, int64_t pos, int rows, float* out,
     }
 
     if (splits > 1) {
-        const void* refs_a[5] = {aa.q, aa.k_nvfp4, aa.v_nvfp4, aa.at, base_part};
-        const gpu::metal::Access modes_a[5] = {
+        const void* refs_a[6] = {aa.q, aa.k_nvfp4, aa.v_nvfp4, aa.at, base_part, d_tree16};
+        const gpu::metal::Access modes_a[6] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-            gpu::metal::Access::R, gpu::metal::Access::W};
-        const size_t sizes_a[5] = {q_in_b, 0, 0, at_b, part_total_b};
+            gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[6] = {q_in_b, 0, 0, at_b, part_total_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 6u : 5u;
         auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
                                        {uint32_t(q_tiles_per_kv), uint32_t(splits), uint32_t(kv)},
-                                       {128u, 1u, 1u}, 0, {refs_a, 5, true, nullptr, modes_a, sizes_a});
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
 
         AttnQ8MppJoinArgs ja;
@@ -917,14 +930,15 @@ bool try_attend_128_nvfp4_mpp(const float* q, int64_t pos, int rows, float* out,
                                   {32u, 1u, 1u}, 0, {refs_j, 2, true, nullptr, modes_j, sizes_j});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
     } else {
-        const void* refs_a[5] = {aa.q, aa.k_nvfp4, aa.v_nvfp4, aa.at, out};
-        const gpu::metal::Access modes_a[5] = {
+        const void* refs_a[6] = {aa.q, aa.k_nvfp4, aa.v_nvfp4, aa.at, out, d_tree16};
+        const gpu::metal::Access modes_a[6] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-            gpu::metal::Access::R, gpu::metal::Access::W};
-        const size_t sizes_a[5] = {q_in_b, 0, 0, at_b, q_b};
+            gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[6] = {q_in_b, 0, 0, at_b, q_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 6u : 5u;
         auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
                                        {uint32_t(q_tiles_per_kv), 1u, uint32_t(kv)},
-                                       {128u, 1u, 1u}, 0, {refs_a, 5, true, nullptr, modes_a, sizes_a});
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
     }
     return true;

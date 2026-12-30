@@ -10,6 +10,7 @@
 #include <limits>
 
 #if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SOLO_TREE16_STANDALONE)
+#include "muse_glimmer.hpp"
 #include "qwen4.hpp"
 #endif
 
@@ -532,6 +533,16 @@ bool build_solo_residual_tree16(const DFlash2Drafter::SoloDf2SelectorView& view,
 #if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SOLO_TREE16_STANDALONE)
 bool Qwen4::build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
                                        uint64_t counter, SoloResidualTree16Result& out) const {
+    out = SoloResidualTree16Result{};
+    if (!tree16_residual_en_ || !df2_ || !tree16_verify_supported()) return false;
+    const DFlash2Drafter::SoloDf2SelectorView view = df2_->solo_selector_view();
+    if (!view.valid() || view.ndraft < 2) return false;
+    return strata::poly::build_solo_residual_tree16(
+        view, anchor, max_nodes, tree16_width_, tree16_decay_, draw_temp, seed, counter, out);
+}
+
+bool MuseGlimmer::build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
+                                             uint64_t counter, SoloResidualTree16Result& out) const {
     out = SoloResidualTree16Result{};
     if (!tree16_residual_en_ || !df2_ || !tree16_verify_supported()) return false;
     const DFlash2Drafter::SoloDf2SelectorView view = df2_->solo_selector_view();

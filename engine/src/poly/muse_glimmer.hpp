@@ -19,6 +19,7 @@
 #include "engine.hpp"
 #include "muse_kernels.hpp"
 #include "muse_nvfp4_dense.hpp"
+#include "solo_tree16_leviathan.hpp"
 #include "strata/poly/kernels.hpp"
 #include "swa_ring_watermark.hpp"
 
@@ -62,6 +63,8 @@ public:
     static void set_cuda_batch_df2_caps_for_test(int max_c, int max_r, int max_w) noexcept;
     static void set_cuda_df2_ring_cache_for_test(int mode) noexcept;
     static void set_metal_batch_df2_caps_for_test(int max_c, int max_r, int max_w) noexcept;
+    static void set_metal_tree16_for_test(int mode, int max_nodes = 0, int max_width = 0,
+                                          float decay = 0.0f) noexcept;
 #if defined(STRATA_POLY_MUSE_CO_DF2)
     static void set_co_df2_max_bytes_for_test(size_t bytes) noexcept;
     static void set_co_df2_soft_keep_bytes_for_test(size_t bytes) noexcept;
@@ -102,6 +105,14 @@ public:
         if (next_) next_->set_prompt_end_hint(end_pos);
     }
     bool sees() const override { return true; }
+#if defined(STRATA_GPU_METAL)
+    bool tree16_verify_supported() const override;
+    bool tree16_residual_enabled() const override { return tree16_residual_en_ && tree16_verify_supported(); }
+    int tree16_window_cap() const override;
+    const PolyTreeSpec16* block_tree16() const override;
+    bool build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
+                                    uint64_t counter, SoloResidualTree16Result& out) const override;
+#endif
 #if defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
     bool supports_batch_df2() const override;
     bool ro_step_verify_supported() const override;
@@ -154,6 +165,10 @@ protected:
     bool step_captures_taps() const override;
 #if defined(STRATA_GPU_METAL)
     bool allow_planar_q4k_n16_tensor(const std::string& name) const override;
+    bool ro_verify_supported() const override { return tree16_verify_eligible(); }
+    bool tree16_verify_active(int t) const override;
+    void prepare_tree16_verify(const PolyTreeSpec16& tree) override;
+    void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
 #if defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
     void ensure_ro_step_verify() override;
@@ -314,6 +329,9 @@ private:
     void record_co_read_df2_tap(int seq, int64_t call_pos, int call_n, int slot, const float* src_r);
 #endif
 #endif
+#if defined(STRATA_GPU_METAL)
+    bool tree16_verify_eligible() const;
+#endif
 
     std::vector<Block> blocks_;
     std::vector<uint8_t> swa_;
@@ -409,6 +427,17 @@ private:
     bool co_df2_deferred_upload_ = false;
     bool df2_step_capture_ = false;
 #endif
+#endif
+#if defined(STRATA_GPU_METAL)
+    bool tree16_en_ = false;
+    bool tree16_residual_en_ = false;
+    bool any_swa_rope_freqs_ = false;
+    int tree16_max_nodes_ = 16;
+    int tree16_width_ = 3;
+    float tree16_temp_ = 1.0f;
+    float tree16_decay_ = 0.90f;
+    PolyTreeSpec16* d_tree16_ = nullptr;
+    PolyTreeSpec16* h_tree16_pin_ = nullptr;
 #endif
 };
 

@@ -2,12 +2,16 @@
 // snapshot state save/load, sequence lifecycle hooks, and DFlash2 tap-ring / solo draft orchestration.
 #include "muse_glimmer.hpp"
 
+#include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "runtime.hpp"
 #include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/attn_q8_mpp.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/muse_attn_batch_a10.hpp"
+#include "../../metal/src/poly/muse_tree16_a10.hpp"
 #endif
 
 #include <algorithm>
@@ -38,6 +42,12 @@ void MuseGlimmer::alloc_caches() {
 #if defined(STRATA_GPU_METAL)
     if (again_ == SIZE_MAX && kv_cow_alloc_latched_ < 0) {
         kv_cow_alloc_latched_ = kv_cow_eligible_at_alloc() ? 1 : 0;
+    }
+    if (tree16_en_ && !split_ && opt_.metal_optimize && metal_detail::hw_topo().is_apple10 && !d_tree16_) {
+        d_tree16_ = (PolyTreeSpec16*) dmalloc(sizeof(PolyTreeSpec16), "muse tree16 verify PolyTreeSpec16");
+        h_tree16_pin_ = (PolyTreeSpec16*) hmalloc(sizeof(PolyTreeSpec16), "muse tree16 verify host PolyTreeSpec16");
+        fill_linear_poly_tree16(h_tree16_pin_, 16);
+        h2d(d_tree16_, h_tree16_pin_, sizeof(PolyTreeSpec16));
     }
 #endif
 
@@ -211,8 +221,133 @@ int MuseGlimmer::head_key(int il, int n) const {
 #if defined(STRATA_POLY_MUSE_CO_DF2)
     if (df2_step_capture_) k += 256;
 #endif
+#if defined(STRATA_GPU_METAL)
+    if (tree16_verify_) k += 512;
+#endif
     return k;
 }
+
+#if defined(STRATA_GPU_METAL)
+bool MuseGlimmer::tree16_verify_eligible() const {
+    return tree16_en_ && df2_ != nullptr &&
+           df2_->block_size() >= 3 && df2_->config().selector_rank == 256 &&
+           opt_.metal_optimize && !opt_.dump && !split_ && !next_ && !pass_ &&
+           head_dim_ == 128 && n_kv_ > 0 && n_head_ > 0 &&
+           (n_head_ % n_kv_) == 0 && (n_head_ / n_kv_) >= 4 && (n_head_ / n_kv_) <= 32 &&
+           swa_q8() && !any_swa_rope_freqs_ &&
+           metal_detail::hw_topo().is_apple10 &&
+           !metal_detail::metal_force_m3_enabled() &&
+           poly::metal_attn_q8_mpp_enabled() &&
+           (!nvfp4_kv() || poly::metal_attn_nvfp4_mpp_enabled());
+}
+
+bool MuseGlimmer::tree16_verify_supported() const {
+    return tree16_verify_eligible() && d_tree16_ != nullptr;
+}
+
+int MuseGlimmer::tree16_window_cap() const {
+    return (tree16_verify_eligible() && rows_ >= tree16_max_nodes_) ? tree16_max_nodes_ : 0;
+}
+
+bool MuseGlimmer::tree16_verify_active(int t) const {
+    if (!tree16_request_allowed_ || !tree16_verify_supported()) return false;
+    if (t < 2 || t > tree16_max_nodes_ || t > 16 ||
+        t > rows_ || t > buf_rows_ || t > std::min(wlogits_rows_, d_picks_rows_)) {
+        return false;
+    }
+    if ((size_t) t * 2u > h_at_stride_) return false;
+    if (ring_ != 0 && ring_ < 16) return false;
+    if (bound_ < 0 || bound_ >= sequences() || seq_kv_cow_pfx_len(bound_) != 0) return false;
+    if (rows_of_ || in_read_ || df2_in_replay_ || !images_.empty()) return false;
+    if (dflash2_draw_context().temperature > 0.0f && !tree16_residual_en_) return false;
+    return pos_ + t <= opt_.max_context;
+}
+
+const PolyTreeSpec16* MuseGlimmer::block_tree16() const {
+    if (!tree16_request_allowed_ || dflash2_draw_context().temperature > 0.0f) return nullptr;
+    if (!df2_ || !df2_->tree16_mode()) return nullptr;
+    const PolyTreeSpec16* ts = df2_->last_tree16();
+    if (!ts || ts->is_linear || !tree16_verify_active((int) ts->n)) return nullptr;
+    return ts;
+}
+
+void MuseGlimmer::prepare_tree16_verify(const PolyTreeSpec16& tree) {
+    if (!d_tree16_ || !h_tree16_pin_) return;
+    *h_tree16_pin_ = tree;
+    if (auto* hv = static_cast<PolyTreeSpec16*>(gpu::host_view(d_tree16_))) {
+        std::memcpy(hv, &tree, sizeof(PolyTreeSpec16));
+    } else {
+        ck(cudaMemcpyAsync(d_tree16_, h_tree16_pin_, sizeof(PolyTreeSpec16), cudaMemcpyHostToDevice, cs(st_)),
+           "muse tree16 spec h2d");
+    }
+}
+
+void MuseGlimmer::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
+    if (n <= 0) return;
+    if (n > 16) throw std::invalid_argument("MuseGlimmer::commit_ro_verify_tree: n > 16");
+    if (bound_ < 0 || bound_ >= sequences()) {
+        throw std::logic_error("MuseGlimmer::commit_ro_verify_tree: invalid bound sequence");
+    }
+    bool need_compact = false;
+    for (int i = 0; i < n; ++i) {
+        if ((int) path.idx[i] != i) {
+            need_compact = true;
+            break;
+        }
+    }
+    if (!need_compact) return;
+
+    std::vector<poly::MuseKvCompactLayer> layers;
+    layers.reserve((size_t) std::max(0, hi_ - lo_));
+    const int64_t cow_pfx = seq_kv_cow_pfx_len(bound_);
+    for (int il = lo_; il < hi_; ++il) {
+        if (!runs(il)) continue;
+        const Block& B = blocks_[(size_t) il];
+        poly::MuseKvCompactLayer L{};
+        if (B.swa) {
+            L.ring = ring_;
+            L.pfx_len = 0;
+            if (swa_q8()) {
+                L.kv_mode = 1;
+                L.k_buf = seq_buf(bound_, B.k_codes);
+                L.k_scale = seq_buf(bound_, B.k_scales);
+                L.v_buf = seq_buf(bound_, B.v_codes);
+                L.v_scale = seq_buf(bound_, B.v_scales);
+            } else {
+                L.kv_mode = 0;
+                L.k_buf = seq_buf(bound_, B.keys);
+                L.v_buf = seq_buf(bound_, B.vals);
+            }
+        } else {
+            L.ring = 0;
+            L.pfx_len = cow_pfx;
+            const MuseKv2Seg seg = cow_pfx > 0 ? kv2seg_of(bound_, B) : MuseKv2Seg{};
+            if (nvfp4_kv()) {
+                L.kv_mode = 2;
+                L.k_buf = seg.sfx_k ? seg.sfx_k : seq_buf(bound_, B.k_nvfp4);
+                L.v_buf = seg.sfx_v ? seg.sfx_v : seq_buf(bound_, B.v_nvfp4);
+            } else if (swa_q8()) {
+                L.kv_mode = 1;
+                L.k_buf = seg.sfx_k ? seg.sfx_k : seq_buf(bound_, B.k_codes);
+                L.k_scale = seg.sfx_ks ? seg.sfx_ks : seq_buf(bound_, B.k_scales);
+                L.v_buf = seg.sfx_v ? seg.sfx_v : seq_buf(bound_, B.v_codes);
+                L.v_scale = seg.sfx_vs ? seg.sfx_vs : seq_buf(bound_, B.v_scales);
+            } else {
+                L.kv_mode = 0;
+                L.k_buf = seg.sfx_k ? seg.sfx_k : seq_buf(bound_, B.keys);
+                L.v_buf = seg.sfx_v ? seg.sfx_v : seq_buf(bound_, B.vals);
+            }
+        }
+        layers.push_back(L);
+    }
+    if (!layers.empty()) {
+        poly::muse_kv_compact_all_layers(layers.data(), (int) layers.size(), n_kv_, head_dim_, pos_, n, path, st_);
+    }
+    if (df2_ != nullptr && df2_->landing() != nullptr) {
+        q4_compact_rows_f32(df2_->landing(), (size_t) df2_->n_taps() * (size_t) n_embd_, n, path, st_);
+    }
+}
+#endif
 
 bool MuseGlimmer::can_record(int n) const {
 #if defined(STRATA_GPU_METAL)
@@ -1117,9 +1252,25 @@ void MuseGlimmer::guess_block(int32_t token) {
 #endif
     ensure_df2_owner_for_pos(pos_);
     if (df2_ring_dirty_) flush_df2_ring();
-    const int room = (int) std::min<int64_t>(opt_.window - 1, opt_.max_context - pos_ - 1);
+#if defined(STRATA_GPU_METAL)
+    const bool want_greedy_tree16 = tree16_request_allowed_ && tree16_verify_active(tree16_max_nodes_) &&
+                                    dflash2_draw_context().temperature <= 0.0f;
+    const bool want_res_tree16 = tree16_request_allowed_ && tree16_residual_en_ &&
+                                 tree16_verify_active(tree16_max_nodes_) &&
+                                 dflash2_draw_context().temperature > 0.0f;
+    const int max_win = std::max(opt_.window, (want_greedy_tree16 || want_res_tree16) ? tree16_max_nodes_ : 0);
+#else
+    const int max_win = opt_.window;
+#endif
+    const int room = (int) std::min<int64_t>(max_win - 1, opt_.max_context - pos_ - 1);
     const int nd = std::min(room, df2_->block_size() - 1);
     if (nd < 1) return;
+#if defined(STRATA_GPU_METAL)
+    const bool eff_tree16 = want_greedy_tree16 && nd >= 2;
+    if (eff_tree16 != df2_->tree16_mode()) {
+        df2_->set_tree16_mode(eff_tree16, tree16_max_nodes_, tree16_temp_, tree16_decay_, tree16_width_);
+    }
+#endif
     if (nd != df2_->max_drafts()) df2_->set_max_drafts(nd);
 
     int n_new = 0;
@@ -1142,17 +1293,23 @@ void MuseGlimmer::guess_block(int32_t token) {
         df2_pending_n_ = 0;
     }
 
-    int32_t toks[DFlash2Drafter::kMaxBlockDrafts] = {};
-    float probs[DFlash2Drafter::kMaxBlockDrafts] = {};
+    int32_t toks[PolyTreeSpec16::kMaxN] = {};
+    float probs[PolyTreeSpec16::kMaxN] = {};
     std::string err;
     if (!df2_->draft(taps, n_new, pos0, token, toks, probs, err)) {
         throw std::runtime_error("MuseGlimmer DFlash2 draft failed: " + err);
     }
-    for (int i = 0; i < nd; ++i) {
+#if defined(STRATA_GPU_METAL)
+    const PolyTreeSpec16* ts16 = eff_tree16 ? df2_->last_tree16() : nullptr;
+    const int out_n = ts16 ? std::clamp((int) ts16->n - 1, 0, max_win - 1) : std::min(room, nd);
+#else
+    const int out_n = nd;
+#endif
+    for (int i = 0; i < out_n; ++i) {
         h_block_[i].token = toks[i];
         h_block_[i].prob = probs[i];
     }
-    block_n_ = nd;
+    block_n_ = out_n;
 }
 
 }  // namespace strata::poly

@@ -50,12 +50,16 @@ inline bool muse_batch_df2_flag_on() noexcept {
 inline int muse_batch_df2_max_c() noexcept {
     const int ov = metal_muse_batch_df2_max_c_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return (ov == 0) ? 0 : std::clamp(ov, 1, DFlash2Drafter::kMaxBatchSlots);
+    const int env_c = poly::metal_muse_batch_df2_env_max_c();
+    if (env_c > 0) return std::clamp(env_c, 1, DFlash2Drafter::kMaxBatchSlots);
     return 8;
 }
 
 inline int muse_batch_df2_max_r() noexcept {
     const int ov = metal_muse_batch_df2_max_r_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return std::clamp(ov, 16, 64);
+    const int env_r = poly::metal_muse_batch_df2_env_max_r();
+    if (env_r > 0) return std::clamp(env_r, 16, 64);
     return 64;
 }
 
@@ -511,9 +515,19 @@ void MuseGlimmer::batch_df2_guess_solo(int32_t token) {
     ensure_df2_seqs();
     if (df2_ring_dirty_) flush_df2_ring_slot();
     ensure_win_df2_slot_for_pos(bound_, pos_);
-    const int room = (int) std::min<int64_t>(opt_.window - 1, opt_.max_context - pos_ - 1);
+    const bool want_greedy_tree16 = tree16_request_allowed_ && tree16_verify_active(tree16_max_nodes_) &&
+                                    dflash2_draw_context().temperature <= 0.0f;
+    const bool want_res_tree16 = tree16_request_allowed_ && tree16_residual_en_ &&
+                                 tree16_verify_active(tree16_max_nodes_) &&
+                                 dflash2_draw_context().temperature > 0.0f;
+    const int max_win = std::max(opt_.window, (want_greedy_tree16 || want_res_tree16) ? tree16_max_nodes_ : 0);
+    const int room = (int) std::min<int64_t>(max_win - 1, opt_.max_context - pos_ - 1);
     const int nd = std::min(room, df2_->block_size() - 1);
     if (nd < 1) return;
+    const bool eff_tree16 = want_greedy_tree16 && nd >= 2;
+    if (eff_tree16 != df2_->tree16_mode()) {
+        df2_->set_tree16_mode(eff_tree16, tree16_max_nodes_, tree16_temp_, tree16_decay_, tree16_width_);
+    }
     if (nd != df2_->max_drafts()) df2_->set_max_drafts(nd);
 
     MuseDf2SeqState& st = df2_seqs_[(size_t) bound_];
@@ -543,17 +557,19 @@ void MuseGlimmer::batch_df2_guess_solo(int32_t token) {
         }
     }
 
-    int32_t toks[DFlash2Drafter::kMaxBlockDrafts] = {};
-    float probs[DFlash2Drafter::kMaxBlockDrafts] = {};
+    int32_t toks[PolyTreeSpec16::kMaxN] = {};
+    float probs[PolyTreeSpec16::kMaxN] = {};
     std::string err;
     if (!df2_->draft_slot(bound_, taps, n_new, pos0, token, toks, probs, err)) {
         throw std::runtime_error("MuseGlimmer DFlash2 slot draft failed: " + err);
     }
-    for (int i = 0; i < nd; ++i) {
+    const PolyTreeSpec16* ts16 = eff_tree16 ? df2_->last_tree16() : nullptr;
+    const int out_n = ts16 ? std::clamp((int) ts16->n - 1, 0, max_win - 1) : std::min(room, nd);
+    for (int i = 0; i < out_n; ++i) {
         h_block_[i].token = toks[i];
         h_block_[i].prob = probs[i];
     }
-    block_n_ = nd;
+    block_n_ = out_n;
 }
 
 void MuseGlimmer::batch_df2_on_read_done(int64_t pos0, int n) {

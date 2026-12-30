@@ -1669,6 +1669,77 @@ void metal_df2_ring_cow_set_override(int mode) noexcept {
     g_override_df2_ring_cow.store(mode, std::memory_order_relaxed);
 }
 
+MuseBatchDf2EnvSpec parse_metal_muse_batch_df2_env(const char* raw) noexcept {
+    MuseBatchDf2EnvSpec out{};
+    if (!raw) return out;
+    auto is_space = [](unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_space(static_cast<unsigned char>(*raw))) ++raw;
+    const char* end = raw;
+    while (*end) ++end;
+    while (end > raw && is_space(static_cast<unsigned char>(end[-1]))) --end;
+    const size_t len = static_cast<size_t>(end - raw);
+    if (len == 0) return out;
+    if (len >= 32) {
+        out.enabled = 0;
+        return out;
+    }
+    char buf[32];
+    for (size_t i = 0; i < len; ++i) {
+        const char c = raw[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    buf[len] = '\0';
+
+    if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "off") == 0 ||
+        std::strcmp(buf, "false") == 0 || std::strcmp(buf, "no") == 0) {
+        out.enabled = 0;
+        return out;
+    }
+    if (std::strcmp(buf, "1") == 0 || std::strcmp(buf, "on") == 0 ||
+        std::strcmp(buf, "true") == 0 || std::strcmp(buf, "yes") == 0) {
+        out.enabled = 1;
+        return out;
+    }
+
+    auto parse_uint = [](const char* p, const char* stop, int& val) noexcept -> bool {
+        if (p >= stop) return false;
+        int v = 0;
+        for (; p < stop; ++p) {
+            if (*p < '0' || *p > '9') return false;
+            const int d = *p - '0';
+            if (v > (1000000 - d) / 10) return false;
+            v = v * 10 + d;
+        }
+        val = v;
+        return true;
+    };
+
+    const char* colon = std::strchr(buf, ':');
+    if (!colon) {
+        int c_val = 0;
+        if (!parse_uint(buf, buf + len, c_val) || c_val <= 0) {
+            out.enabled = 0;
+            return out;
+        }
+        out.enabled = 1;
+        out.max_c = (c_val == 1) ? 0 : std::clamp(c_val, 1, 65);
+        return out;
+    }
+
+    int c_val = 0, r_val = 0;
+    if (!parse_uint(buf, colon, c_val) || !parse_uint(colon + 1, buf + len, r_val) ||
+        c_val <= 0 || r_val <= 0) {
+        out.enabled = 0;
+        return out;
+    }
+    out.enabled = 1;
+    out.max_c = std::clamp(c_val, 1, 65);
+    out.max_r = std::clamp(r_val, 16, 64);
+    return out;
+}
+
 void set_metal_muse_batch_df2_for_test(int mode) noexcept {
     g_override_muse_batch_df2.store(mode, std::memory_order_relaxed);
 }
@@ -1676,10 +1747,27 @@ void set_metal_muse_batch_df2_for_test(int mode) noexcept {
 bool metal_muse_batch_df2_enabled() noexcept {
     const int ov = g_override_muse_batch_df2.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const int env_v = strata::poly::env::env_tri("STRATA_METAL_MUSE_BATCH_DF2");
-    if (env_v >= 0) return env_v != 0;
+    const MuseBatchDf2EnvSpec spec =
+        parse_metal_muse_batch_df2_env(strata::poly::env::env_str("STRATA_METAL_MUSE_BATCH_DF2"));
+    if (spec.enabled >= 0) return spec.enabled != 0;
     if (metal_detail::metal_force_m3_enabled()) return false;
     return metal_detail::metal_tier_defaults_now().muse_batch_df2;
+}
+
+int metal_muse_batch_df2_env_max_c() noexcept {
+    const int ov = g_override_muse_batch_df2.load(std::memory_order_relaxed);
+    if (ov == 0) return 0;
+    const MuseBatchDf2EnvSpec spec =
+        parse_metal_muse_batch_df2_env(strata::poly::env::env_str("STRATA_METAL_MUSE_BATCH_DF2"));
+    return (spec.enabled > 0) ? spec.max_c : 0;
+}
+
+int metal_muse_batch_df2_env_max_r() noexcept {
+    const int ov = g_override_muse_batch_df2.load(std::memory_order_relaxed);
+    if (ov == 0) return 0;
+    const MuseBatchDf2EnvSpec spec =
+        parse_metal_muse_batch_df2_env(strata::poly::env::env_str("STRATA_METAL_MUSE_BATCH_DF2"));
+    return (spec.enabled > 0) ? spec.max_r : 0;
 }
 
 void metal_df2_b16_adapt_set_override(int mode) noexcept {
