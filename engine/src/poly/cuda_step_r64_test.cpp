@@ -259,8 +259,31 @@ void test_step_rmax_env_and_wide_cap() {
     check(parse_cuda_step_rmax_env("512") == 256, "rmax 512 clamps -> 256");
     check(parse_cuda_step_rmax_env("128abc") == 64, "rmax trailing junk -> 64");
 
+    // Tri-state resolve_cuda_step_rmax_limit: explicit env overrides tier default; autotune=0 forces 64.
+    check(resolve_cuda_step_rmax_limit(nullptr, true, 64) == 64, "resolve rmax baseline -> 64");
+    check(resolve_cuda_step_rmax_limit(nullptr, true, 256) == 256, "resolve rmax tier=256 -> 256");
+    check(resolve_cuda_step_rmax_limit("", true, 256) == 256, "resolve rmax empty tier=256 -> 256");
+    check(resolve_cuda_step_rmax_limit("64", true, 256) == 64, "resolve rmax explicit 64 overrides tier=256");
+    check(resolve_cuda_step_rmax_limit("128", true, 256) == 128, "resolve rmax explicit 128 overrides tier=256");
+    check(resolve_cuda_step_rmax_limit(nullptr, false, 256) == 64, "resolve rmax autotune=0 forces 64");
+    check(resolve_cuda_step_rmax_limit("256", false, 256) == 64, "resolve rmax autotune=0 overrides env 256");
+
     if (std::getenv("STRATA_POLY_CUDA_STEP_RMAX") == nullptr) {
         check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_limit() defaults to 64 when unset");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        cuda_step_rmax_override(-1);
+        cuda_step_rmax_reset_env_cache_for_test();
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        cuda_detail::CudaTierDefaults d96{};
+        d96.cuda_step_rmax = 256;
+        cuda_detail::set_active_cuda_tier_defaults(d96);
+        check(cuda_step_rmax_limit() == 256, "cuda_step_rmax_limit() reads tier default 256");
+        cuda_detail::set_cuda_autotune_override_for_test(0);
+        check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_limit() rolls back to 64 on autotune=0");
+        cuda_detail::set_cuda_autotune_override_for_test(-1);
+        cuda_detail::reset_active_cuda_tier_defaults();
+        check(cuda_step_rmax_limit() == 64, "cuda_step_rmax_limit() returns to 64 after tier reset");
+#endif
     }
 
     cuda_step_rmax_override(128);

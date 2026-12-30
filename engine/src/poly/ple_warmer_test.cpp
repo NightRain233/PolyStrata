@@ -535,6 +535,84 @@ void test_stop_and_drop_pages_while_paused_no_deadlock() {
     }
 }
 
+void test_parallel_warmer_completion_pause_stop_and_drop() {
+    constexpr size_t kPg = 4096;
+    constexpr size_t kChunk = 64 * 1024;
+    // 12 MiB + odd tail so 4 and 8 disjoint page-aligned slices all have >= 64 pages and cover tail cleanly.
+    std::vector<uint8_t> buf((size_t(12) << 20) + 777, 0xA5u);
+    const PlePageRange interior = ple_interior_pages(buf.data(), buf.size(), kPg);
+
+    // 1. Parallel completion (n_threads = 8): exact willneed byte coverage, touched_bytes, completed(), drop_pages() reset.
+    {
+        std::atomic<size_t> willneed_bytes{0};
+        PleWarmer warmer;
+        CHECK(warmer.start(
+            buf.data(), buf.size(), kPg, kChunk,
+            [&](const uint8_t*, size_t n) { willneed_bytes.fetch_add(n, std::memory_order_relaxed); },
+            nullptr, nullptr, /*n_threads=*/8));
+        warmer.wait();
+        CHECK(!warmer.active());
+        CHECK(warmer.completed());
+        CHECK(willneed_bytes.load(std::memory_order_acquire) == buf.size());
+        CHECK(warmer.touched_bytes() == buf.size());
+
+        const size_t freed = warmer.drop_pages(
+            buf.data(), buf.size(), /*force=*/false,
+            [&](const uint8_t* p, size_t n) { return ple_interior_pages(p, n, kPg).bytes(); });
+        CHECK(freed == interior.bytes());
+        CHECK(!warmer.completed());
+        CHECK(warmer.touched_bytes() == 0);
+    }
+
+    // 2. Parallel PauseGuard pause/resume wakes ALL helper threads without deadlock.
+    {
+        std::atomic<size_t> chunks_done{0};
+        PleWarmer warmer;
+        {
+            PleWarmer::PauseGuard hold(warmer);
+            CHECK(warmer.start(
+                buf.data(), buf.size(), kPg, kChunk,
+                [&](const uint8_t*, size_t) {
+                    chunks_done.fetch_add(1, std::memory_order_acq_rel);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                },
+                nullptr, nullptr, /*n_threads=*/4));
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            CHECK(chunks_done.load(std::memory_order_acquire) == 0);
+        }  // PauseGuard::~PauseGuard -> notify_all() wakes coordinator + all helpers!
+        warmer.wait();
+        CHECK(!warmer.active());
+        CHECK(warmer.completed());
+        CHECK(warmer.touched_bytes() == buf.size());
+        CHECK(chunks_done.load(std::memory_order_acquire) >= 4);
+    }
+
+    // 3. Mid-run stop() under PauseGuard aborts all parallel helpers cleanly with completed() == false.
+    {
+        std::atomic<int> entered{0};
+        PleWarmer warmer;
+        CHECK(warmer.start(
+            buf.data(), buf.size(), kPg, kChunk,
+            [&](const uint8_t*, size_t) {
+                entered.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            },
+            nullptr, nullptr, /*n_threads=*/4));
+        const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (entered.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < d) {
+            std::this_thread::yield();
+        }
+        CHECK(entered.load(std::memory_order_acquire) >= 2);
+        {
+            PleWarmer::PauseGuard hold(warmer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            warmer.stop();
+        }
+        CHECK(!warmer.active());
+        CHECK(!warmer.completed());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -545,6 +623,7 @@ int main() {
     test_real_os_file_mmap_standby_release();
     test_pause_resume_nested_and_underflow();
     test_stop_and_drop_pages_while_paused_no_deadlock();
+    test_parallel_warmer_completion_pause_stop_and_drop();
     if (g_failed) {
         std::fprintf(stderr, "poly_ple_warmer_test: %d failed\n", g_failed);
         return 1;

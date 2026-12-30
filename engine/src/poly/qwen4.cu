@@ -12,6 +12,7 @@
 #define STRATA_POLY_DEFINE_SWIGLU_Q8P_KERNELS 1
 #include "prefill_q8_fuse_cuda.cuh"
 #endif
+#include "q80_lm_head_tc.hpp"
 #include "qsa_idx_f16_helpers.cuh"
 #include "qsa_topk_split_cuda.hpp"
 #include "qwen4_gr_planes_mma.hpp"
@@ -8312,6 +8313,10 @@ void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t
                                      const void* xq, float* y, int width, int count, int cols, void* stream) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
     !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (type == 8u && cols > 8 &&
+        strata::poly::try_cuda_q80_indexed_wide_tc(w, ids, xq, y, width, count, cols, stream)) {
+        return;
+    }
     if (cols >= 1 && w && ((reinterpret_cast<uintptr_t>(w) & 1u) == 0u) && ids && xq && y && count > 0 && width > 0 &&
         (width % 256) == 0 && q4_indexed_tc_sm80() &&
         (type == 8u || type == 12u || type == 13u || type == 14u)) {
@@ -12841,19 +12846,41 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
 }
 
 void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_layers, const Q4BatchCommitSegs& segs,
-                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16) {
-    if (n_layers <= 0 || segs.n_segs <= 0) return;
+                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16,
+                                   bool do_state, bool do_conv) {
+    if (n_layers <= 0 || segs.n_segs <= 0 || (!do_state && !do_conv)) return;
     if (s_dim != 128 || segs.n_segs > Q4BatchCommitSegs::kMax)
         throw std::invalid_argument("q4_gdn_commit_segs_all_layers: requires s_dim == 128 and n_segs <= 32");
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     if (state_bf16)
         throw std::invalid_argument("q4_gdn_commit_segs_all_layers: state_bf16 is only supported on CUDA SM80+");
+    if (!do_state || !do_conv)
+        throw std::invalid_argument("q4_gdn_commit_segs_all_layers: split state/conv commit is CUDA-only");
 #endif
     const int columns = std::min(s_dim, 128 / WARP);
     const int state_blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int conv_heads = 2 * k_heads + v_heads;
     const int threads = columns * WARP;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    const int state_blocks_256 = v_heads * (s_dim >> 3);
+    if (!state_bf16 && s_dim == 128 && (!do_state || !do_conv)) {
+        if (!do_state && do_conv) {
+            q4_gdn_commit_segs_all_layers_wide_kernel<128, false, true><<<
+                dim3(static_cast<unsigned>(conv_heads),
+                     static_cast<unsigned>(n_layers),
+                     static_cast<unsigned>(segs.n_segs)),
+                dim3(128u), 0, cs(stream)>>>(d_layers, segs, v_heads, k_heads, state_blocks_256);
+            launched("q4_gdn_commit_segs_all_layers_conv_only");
+            return;
+        }
+        q4_gdn_commit_segs_all_layers_wide_kernel<128, true, false><<<
+            dim3(static_cast<unsigned>(state_blocks_256),
+                 static_cast<unsigned>(n_layers),
+                 static_cast<unsigned>(segs.n_segs)),
+            dim3(256u), 0, cs(stream)>>>(d_layers, segs, v_heads, k_heads, state_blocks_256);
+        launched("q4_gdn_commit_segs_all_layers_state_only");
+        return;
+    }
     if (!state_bf16 && s_dim == 128 && cuda_gdn_ro_wide_enabled()) {
         bool aligned = true;
         for (int sg = 0; sg < segs.n_segs; ++sg) {
@@ -12863,8 +12890,7 @@ void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_laye
             }
         }
         if (aligned) {
-            const int state_blocks_256 = v_heads * (s_dim >> 3);
-            q4_gdn_commit_segs_all_layers_wide_kernel<128><<<
+            q4_gdn_commit_segs_all_layers_wide_kernel<128, true, true><<<
                 dim3(static_cast<unsigned>(state_blocks_256 + conv_heads),
                      static_cast<unsigned>(n_layers),
                      static_cast<unsigned>(segs.n_segs)),
@@ -13254,11 +13280,17 @@ q4_gdn_conv_l2_gates_segs_ro_indirect_kernel(const float* qkv_gate, const float*
                                              float* ro_raw_qkv, float* qkv_out,
                                              float* alpha_out, float* beta_out,
                                              const float* __restrict__ dt, const float* __restrict__ a,
-                                             int s_dim, int k_heads, int v_heads, float eps) {
+                                             int s_dim, int k_heads, int v_heads, float eps,
+                                             size_t ro_slot_stride_f) {
     pdl_trigger();
     const int sg = (int) blockIdx.y;
     if (sg >= d_meta->n_gdn_segs) return;
     pdl_wait();
+    const size_t cur_off = (ro_slot_stride_f > 0u && d_meta->gdn_ro_slot) ? ro_slot_stride_f : 0u;
+    ro_raw_qkv += cur_off;
+    qkv_out += cur_off;
+    alpha_out += cur_off;
+    beta_out += cur_off;
     const int conv_heads = 2 * k_heads + v_heads;
     const int b = (int) blockIdx.x;
     const int d = (int) threadIdx.x;
@@ -13540,7 +13572,8 @@ void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* be
                                           float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                           const float* dt, const float* a, const float* o_norm,
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream, bool state_bf16, int max_segs) {
+                                          float eps, void* stream, bool state_bf16, int max_segs,
+                                          size_t ro_slot_stride_f) {
     if (total_rows <= 0) return;
     if (s_dim != 128 || total_rows > Q4StepIndirectMeta::kMaxRows || !d_meta)
         throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro_indirect: requires s_dim == 128, rows <= 256, non-null d_meta");
@@ -13548,17 +13581,27 @@ void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* be
     const int conv_dim = conv_heads * s_dim;
     const int eff_segs = (max_segs > 0 && max_segs < total_rows) ? max_segs : total_rows;
 
+    const bool use_wide = !state_bf16 && s_dim == 128 && cuda_gdn_ro_wide_enabled() &&
+                          ((state_off & 3) == 0) && ((reinterpret_cast<uintptr_t>(ro_qkv) & 15u) == 0u);
+    const bool use_lazy_wide = use_wide && ro_slot_stride_f > 0u && ((ro_slot_stride_f & 3u) == 0u);
+    const size_t eff_slot_stride_f = use_lazy_wide ? ro_slot_stride_f : 0u;
+
     launch_pdl(q4_gdn_conv_l2_gates_segs_ro_indirect_kernel, dim3(conv_heads + 1, eff_segs), dim3(s_dim), 0, cs(stream),
                qkv_gate, beta_alpha, conv_w, d_meta, past_off, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a,
-               s_dim, k_heads, v_heads, eps);
+               s_dim, k_heads, v_heads, eps, eff_slot_stride_f);
     launched("q4_gdn_conv_l2_gates_segs_ro_indirect");
 
-    if (!state_bf16 && s_dim == 128 && cuda_gdn_ro_wide_enabled() &&
-        ((state_off & 3) == 0) && ((reinterpret_cast<uintptr_t>(ro_qkv) & 15u) == 0u)) {
+    if (use_wide) {
         const int blocks_256 = v_heads * (s_dim >> 3);
-        launch_pdl(q4_gdn_state_reg_segs_ro_wide_kernel<128>, dim3(blocks_256, eff_segs), dim3(256), 0, cs(stream),
-                   ro_qkv, ro_alpha, ro_beta, d_meta, state_off, out, v_heads, k_heads);
-        launched("q4_gdn_state_reg_segs_ro_wide");
+        if (use_lazy_wide) {
+            launch_pdl(q4_gdn_state_reg_segs_ro_lazy_commit_wide_kernel<128>, dim3(blocks_256, eff_segs), dim3(256), 0,
+                       cs(stream), ro_qkv, ro_alpha, ro_beta, eff_slot_stride_f, d_meta, state_off, out, v_heads, k_heads);
+            launched("q4_gdn_state_reg_segs_ro_lazy_commit_wide");
+        } else {
+            launch_pdl(q4_gdn_state_reg_segs_ro_wide_kernel<128>, dim3(blocks_256, eff_segs), dim3(256), 0, cs(stream),
+                       ro_qkv, ro_alpha, ro_beta, d_meta, state_off, out, v_heads, k_heads);
+            launched("q4_gdn_state_reg_segs_ro_wide");
+        }
     } else {
         const int columns = std::min(s_dim, 128 / WARP);
         const int blocks = v_heads * ((s_dim + columns - 1) / columns);

@@ -14,6 +14,7 @@
 #include "dmtp_poly.hpp"
 #include "draft_graph_policy.hpp"
 #include "engine.hpp"
+#include "gdn_lazy_commit.hpp"
 #include "gdn_mma_control.hpp"
 #include "hk_chunked_mirror.hpp"
 #include "kv_cold_io_pool.hpp"
@@ -419,6 +420,16 @@ protected:
         return idx_pool_fp16_latched_ == 1 && idx_pool_fp16_tc_latched_ == 1;
     }
     void on_cuda_tier_defaults_settled() override;
+    void flush_pending_arch_state() override {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        flush_pending_lazy_gdn_commit();
+#endif
+    }
+    void on_step_indirect_launched() noexcept override {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        lazy_gdn_commit_.commit_consumed();
+#endif
+    }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;
@@ -1602,6 +1613,7 @@ private:
     int32_t* h_chain_toks_ = nullptr;
     Likeliest* d_chain_lk_ = nullptr;
     std::map<std::vector<int>, void*> draft_chain_graphs_;
+    std::map<std::vector<int>, uint32_t> draft_chain_gkey_hits_;
     std::map<void*, uint64_t> draft_chain_graph_used_;
     const QsaSegRowMap* d_active_row_map_ = nullptr;
     bool step_indirect_meta_active_ = false;
@@ -1818,6 +1830,16 @@ private:
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     std::vector<Q4BatchGdnRoLayer> h_batch_gdn_ro_;
     Q4BatchGdnRoLayer* d_batch_gdn_ro_ = nullptr;
+#if !defined(STRATA_USE_HIP)
+    Q4BatchGdnRoLayer* d_batch_gdn_ro_slot1_ = nullptr;
+    size_t batch_gdn_ro_slot_stride_f_ = 0;
+    uint8_t last_ro_verify_slot_ = 0;
+    GdnLazyCommitState lazy_gdn_commit_;
+    bool step_ro_lazy_pingpong_ready() const noexcept;
+    void upgrade_step_ro_verify_pingpong();
+    void flush_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot);
+    void flush_pending_lazy_gdn_commit();
+#endif
 #endif
     int batch_gdn_ro_count_ = 0;
     float* batch_ple_ro_in_ = nullptr;

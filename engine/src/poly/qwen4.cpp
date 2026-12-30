@@ -20,6 +20,7 @@
 #include "hybrid_df2_policy.hpp"
 #include "mtp_draft_tier0.hpp"
 #include "phase_prof.hpp"
+#include "ple_dequant_simd.hpp"
 #include "mmq.hpp"
 #if defined(STRATA_POLY_HIP_K128)
 #include "mmq_hip_wmma.hpp"
@@ -782,6 +783,7 @@ void Qwen4::drop_draft_rows_graphs() {
             cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
         }
     draft_chain_graphs_.clear();
+    draft_chain_gkey_hits_.clear();
     draft_chain_graph_used_.clear();
 #endif
 }
@@ -1072,6 +1074,7 @@ Qwen4::~Qwen4() {
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    lazy_gdn_commit_.clear();
     release_cuda_solo_decode_scratch();
     if (d_step_indirect_meta_) {
         cudaFree(d_step_indirect_meta_);
@@ -1628,7 +1631,18 @@ void Qwen4::load_geometry() {
             const uintptr_t b = ((uintptr_t) (ple_table_ + payload) + 4095) & ~(uintptr_t) 4095;
             const int r = b > a ? madvise((void*) a, b - a, MADV_RANDOM) : 0;
 #if defined(MADV_NOHUGEPAGE)
-            if (b > a) (void) madvise((void*) a, b - a, MADV_NOHUGEPAGE);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+            const bool skip_nohugepage =
+                cuda_detail::cuda_autotune_enabled() &&
+                (cuda_detail::active_cuda_tier_defaults().cuda_window_full_graph ||
+                 cuda_detail::active_cuda_tier_defaults().shared_hn_scratch) &&
+                should_warm_ple_table(host_ram_available(), payload, 0, 0) &&
+                host_ram_total() >= (uint64_t(64) << 30);
+#else
+            constexpr bool skip_nohugepage = false;
+#endif
+            if (b > a && !skip_nohugepage) (void) madvise((void*) a, b - a, MADV_NOHUGEPAGE);
 #endif
             std::fprintf(stderr, "strata-poly: Qwen4 PLE table %zu MiB: madvise(MADV_RANDOM) %s\n", payload >> 20,
                          r == 0 ? "applied" : "failed");
@@ -2257,7 +2271,7 @@ bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
     if (d.type == prefill_q8::kTypeQ8Planes) {
 #if !defined(STRATA_USE_HIP)
         const bool skip_dense_tc =
-            recording_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+            recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
 #else
         const bool skip_dense_tc = recording_;
 #endif
@@ -5346,14 +5360,15 @@ bool Qwen4::gr_planes_mma_active_for(const GrWeights& w, int n) const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (!gr_planes_mma_pair_ok(w)) return false;
     const Dev& wd = w.down_inject.p ? w.down_inject : w.down;
+    const bool gr_rec = recording_ || draft_graph_rec_;
     const bool skip_dense_tc =
-        recording_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        gr_rec || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
     const bool dense_tc_ok =
         dense_tc_ != nullptr && !skip_dense_tc &&
         dense_tc_->supported((int) wd.type, wd.n_in, wd.n_out, n) &&
         dense_tc_->supported((int) w.up.type, w.up.n_in, w.up.n_out, n);
     const int gr_cap = std::min(std::max(64, poly::cuda_step_rmax_limit()), gr_lo_q8_cap_);
-    return q4_gr_planes_mma_use_for_rows(n, gr_cap, recording_, dense_tc_ok);
+    return q4_gr_planes_mma_use_for_rows(n, gr_cap, gr_rec, dense_tc_ok);
 #else
     (void) w;
     (void) n;
@@ -7022,20 +7037,26 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                     const uint8_t* src = ple_direct_
                                              ? h_ple_raw_ + ((size_t) t * (size_t) ple_n_heads_ + (size_t) h) * ple_row_bytes_
                                              : ple_table_ + (size_t) idx[h] * ple_row_bytes_;
-                    type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                    float* const out_h = dst + (size_t) h * (size_t) ple_head_dim_;
+                    if (!poly::ple_dequant_iq4_nl_row(ple_type_, src, out_h, ple_head_dim_))
+                        type_to_floats(ple_type_, src, out_h, ple_head_dim_);
                 }
             };
             const bool ple_warmed = !ple_warmer_.active() && ple_warmer_.completed();
-            const bool try_inline_ple = !ple_direct_ && ple_table_ != nullptr && n <= 32 &&
+            const int inline_ple_max_n = poly::cuda_window_full_graph_enabled() ? 256 : 32;
+            const bool try_inline_ple = !ple_direct_ && ple_table_ != nullptr && n <= inline_ple_max_n &&
                                         all_cached() &&
                                         (poly::cuda_low_cta_occ_enabled() || poly::cuda_window_full_graph_enabled()) &&
                                         ple_warmed;
             if (try_inline_ple && ple_inline_cooldown_ == 0) {
                 const auto t0 = std::chrono::steady_clock::now();
-                for (int t = 0; t < n; ++t) dequant_tok(t);
+                if (!poly::ple_gather_dequant_iq4_nl_inline(ple_type_, ple_table_, (size_t) ple_table_rows_, ple_row_bytes_,
+                                                            ple_idx_.data(), n, ple_n_heads_, ple_head_dim_, ple_dim_, emb_dst))
+                    for (int t = 0; t < n; ++t) dequant_tok(t);
                 const auto dt_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-                if (dt_us > 250) ple_inline_cooldown_ = 64;
+                const int64_t thresh_us = (n <= 32) ? 250 : (250 + (int64_t) n * 6);
+                if (dt_us > thresh_us) ple_inline_cooldown_ = 64;
             } else {
                 if (ple_inline_cooldown_ > 0) --ple_inline_cooldown_;
                 if (n >= 4 && gather) gather->run(n, dequant_tok);
@@ -7861,6 +7882,7 @@ void Qwen4::on_loaded() {
         if (sprof) sprof_warm_ms += sprof_ms(t_warm2, std::chrono::steady_clock::now());
     }
     prefill_q8::warm_shexp_splitk(st_);
+    upgrade_step_ro_verify_pingpong();
 #endif
     if (!basinkv_on() &&
         (kv_ring() == 0 || (batch_hostkv_on() && q4_batch_hk_seg_enabled())) &&
@@ -8190,7 +8212,17 @@ void Qwen4::start_ple_warmer() {
     constexpr size_t kChunk = size_t(4) << 20;
     const size_t pg = ple_os_page_bytes();
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
-    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
+    int warm_threads = 1;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (cuda_detail::cuda_autotune_enabled() &&
+        cuda_detail::active_cuda_tier_defaults().cuda_window_full_graph &&
+        avail > total + (size_t(16) << 30)) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        warm_threads = std::min(16, std::max(1, hw > 0 ? (int) hw : 1));
+    }
+#endif
+    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr, nullptr, warm_threads);
 #endif
 }
 
@@ -8379,7 +8411,7 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, 
 #else
 #if !defined(STRATA_USE_HIP)
             const bool skip_dense_tc =
-                recording_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+                recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
 #else
             const bool skip_dense_tc = recording_;
 #endif
@@ -8499,7 +8531,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                                                  past_off, state_off, rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
                                                  fp(B.dt), fp(B.a), fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                                                  s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_,
-                                                 max_segs);
+                                                 max_segs,
+                                                 step_ro_lazy_pingpong_ready() ? batch_gdn_ro_slot_stride_f_ : 0u);
         } else {
             q4_gdn_decode_fused_seqs_indirect(qkv_gate_, beta_alpha_, fp(B.conv), d_step_indirect_meta_,
                                               past_off, state_off, qkv_, alpha_, beta_,
@@ -11637,11 +11670,14 @@ int Qwen4::step_wkey_gdn_mode_key() const {
     else if (step_ro_verify_) base = 3;
     else if (ro_verify_) base = 1;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const int lazy_bit = (step_ro_verify_ && step_ro_lazy_pingpong_ready()) ? (1 << 7) : 0;
     if (poly::cuda_gdn_ro_wide_enabled() && step_indirect_meta_active_ && step_indirect_meta_segs_bucket_ > 0) {
-        return base | (step_indirect_meta_segs_bucket_ << 8);
+        return base | lazy_bit | (step_indirect_meta_segs_bucket_ << 8);
     }
-#endif
+    return base | lazy_bit;
+#else
     return base;
+#endif
 }
 
 bool Qwen4::supports_step_indirect_meta() const noexcept {
@@ -11656,6 +11692,7 @@ void Qwen4::on_seq_state_swapped(int seq) noexcept {
     (void) seq;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     gdn_ro_ptrs_dirty_ = true;
+    try { flush_pending_lazy_gdn_commit(); } catch (...) {}
 #endif
 }
 
@@ -11724,13 +11761,15 @@ bool Qwen4::prepare_step_indirect_meta(const Row* rows, int R) {
         h_step_meta_->row_chunks[r >> 6].slot[r & 63] = (uint8_t) rows[r].seq;
     }
     int n_segs = 0;
+    int seg_seqs[Q4StepIndirectMeta::kMaxSegs] = {};
     for (int i = 0, m; i < R; i += m) {
-        if (n_segs >= Q4StepIndirectMeta::kMaxSegs) return false;
+        if (n_segs >= Q4StepIndirectMeta::kMaxSegs) { flush_pending_lazy_gdn_commit(); return false; }
         const int s = rows[i].seq;
         m = 1;
         while (i + m < R && rows[i + m].seq == s) ++m;
-        if (m > 255) return false;
-        if (batch_hostkv_on() && q4_batch_hk_seg_enabled() && m > kHkSlack) return false;
+        if (m > 255) { flush_pending_lazy_gdn_commit(); return false; }
+        if (batch_hostkv_on() && q4_batch_hk_seg_enabled() && m > kHkSlack) { flush_pending_lazy_gdn_commit(); return false; }
+        seg_seqs[n_segs] = s;
         h_step_meta_->gdn_first[n_segs] = (uint16_t) i;
         h_step_meta_->gdn_rows[n_segs] = (uint8_t) m;
         h_step_meta_->gdn_state_base[n_segs] = seq_state(s, state_);
@@ -11738,6 +11777,19 @@ bool Qwen4::prepare_step_indirect_meta(const Row* rows, int R) {
         ++n_segs;
     }
     h_step_meta_->n_gdn_segs = n_segs;
+    if (step_ro_verify_ && step_ro_lazy_pingpong_ready()) {
+        std::vector<GdnLazyCommitState::PendingSeq> unconsumed;
+        int unconsumed_slot = 0;
+        lazy_gdn_commit_.consume_for_step(
+            seg_seqs, h_step_meta_->gdn_state_base, n_segs,
+            h_step_meta_->gdn_prev_first, h_step_meta_->gdn_prev_keep,
+            h_step_meta_->gdn_ro_slot, h_step_meta_->gdn_prev_ro_slot,
+            unconsumed, unconsumed_slot);
+        if (!unconsumed.empty()) flush_lazy_gdn_entries(unconsumed, unconsumed_slot);
+        last_ro_verify_slot_ = h_step_meta_->gdn_ro_slot;
+    } else {
+        flush_pending_lazy_gdn_commit();
+    }
     ck(cudaMemcpyAsync(d_step_indirect_meta_, h_step_meta_, sizeof(Q4StepIndirectMeta),
                        cudaMemcpyHostToDevice, cs(st_)),
        "step indirect meta");
@@ -22016,12 +22068,6 @@ void Qwen4::alloc_step_ro_verify() {
     }
 
     const int ro_max = batch_ro_max_rows();
-    auto up64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
-    const size_t raw_f = up64((size_t) ro_max * (size_t) conv_dim_);
-    const size_t qkv_f = up64((size_t) ro_max * (size_t) conv_dim_);
-    const size_t ab_f = up64((size_t) ro_max * (size_t) v_heads_);
-    const size_t per_layer_f = raw_f + qkv_f + 2 * ab_f;
-
     int count = 0;
     for (CacheSlot& S : slots_) {
         if (runs(S.il) && blocks_[(size_t) S.il].gdn) ++count;
@@ -22029,7 +22075,8 @@ void Qwen4::alloc_step_ro_verify() {
     if (count <= 0) return;
 
     batch_gdn_ro_count_ = count;
-    const size_t total_bytes = (size_t) count * per_layer_f * sizeof(float);
+    const auto lay = compute_gdn_ro_pingpong_layout(ro_max, conv_dim_, v_heads_, count);
+    const size_t total_bytes = lay.one_slot_bytes;
     batch_gdn_ro_buf_ = (float*) dmalloc(total_bytes, "batch GDN RO verify stash");
 
     h_batch_gdn_ro_.clear();
@@ -22042,10 +22089,10 @@ void Qwen4::alloc_step_ro_verify() {
         rl.past_off = (size_t) (S.past - state_);
         rl.state_off = (size_t) (S.s - state_);
         rl.raw_qkv = cur;
-        rl.qkv = cur + raw_f;
-        rl.alpha = cur + raw_f + qkv_f;
-        rl.beta = cur + raw_f + qkv_f + ab_f;
-        cur += per_layer_f;
+        rl.qkv = cur + lay.raw_f;
+        rl.alpha = cur + lay.raw_f + lay.qkv_f;
+        rl.beta = cur + lay.raw_f + lay.qkv_f + lay.ab_f;
+        cur += lay.per_layer_f;
         h_batch_gdn_ro_.push_back(rl);
     }
     d_batch_gdn_ro_ =
@@ -22064,6 +22111,9 @@ void Qwen4::alloc_step_ro_verify() {
         extra_bytes += tap_bytes;
     }
     batch_ro_alloc_rows_ = ro_max;
+#if !defined(STRATA_USE_HIP)
+    upgrade_step_ro_verify_pingpong();
+#endif
 
     if (for_df2) {
         std::fprintf(stderr,
@@ -22081,10 +22131,84 @@ void Qwen4::alloc_step_ro_verify() {
 #endif
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+bool Qwen4::step_ro_lazy_pingpong_ready() const noexcept {
+    return d_batch_gdn_ro_ && d_batch_gdn_ro_slot1_ && batch_gdn_ro_slot_stride_f_ > 0u &&
+           ((batch_gdn_ro_slot_stride_f_ & 3u) == 0u) && !gdn_state_bf16_ && s_dim_ == 128 &&
+           !opt_.dump && poly::cuda_gdn_ro_wide_enabled();
+}
+
+void Qwen4::upgrade_step_ro_verify_pingpong() {
+    if (!d_batch_gdn_ro_ || !batch_gdn_ro_buf_ || batch_gdn_ro_slot_stride_f_ > 0 || batch_gdn_ro_count_ <= 0 ||
+        batch_ro_alloc_rows_ <= 0 || gdn_state_bf16_ || s_dim_ != 128 || opt_.dump || !poly::cuda_gdn_ro_wide_enabled())
+        return;
+    const auto lay = compute_gdn_ro_pingpong_layout(batch_ro_alloc_rows_, conv_dim_, v_heads_, batch_gdn_ro_count_);
+    size_t free_b = 0, total_b = 0;
+    if (lay.stride_f == 0 || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        free_b < 2 * lay.one_slot_bytes + (size_t(4) << 30)) {
+        (void) cudaGetLastError();
+        return;
+    }
+    for (const Q4BatchGdnRoLayer& rl : h_batch_gdn_ro_) if ((rl.state_off & 3u) != 0u) return;
+    float* new_buf = (float*) dmalloc(2 * lay.one_slot_bytes, "batch GDN RO verify ping-pong stash");
+    auto* slot1_tbl =
+        (Q4BatchGdnRoLayer*) dmalloc(h_batch_gdn_ro_.size() * sizeof(Q4BatchGdnRoLayer), "batch GDN RO slot1 table");
+    std::vector<Q4BatchGdnRoLayer> h_slot0, h_slot1;
+    build_gdn_ro_pingpong_tables(h_batch_gdn_ro_, new_buf, lay, h_slot0, h_slot1);
+    h2d(d_batch_gdn_ro_, h_slot0.data(), h_slot0.size() * sizeof(Q4BatchGdnRoLayer));
+    h2d(slot1_tbl, h_slot1.data(), h_slot1.size() * sizeof(Q4BatchGdnRoLayer));
+    h_batch_gdn_ro_ = std::move(h_slot0);
+    void* old_buf = batch_gdn_ro_buf_;
+    batch_gdn_ro_buf_ = new_buf;
+    d_batch_gdn_ro_slot1_ = slot1_tbl;
+    batch_gdn_ro_slot_stride_f_ = lay.stride_f;
+    if (const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), old_buf); it != dev_allocs_.end()) {
+        dev_allocs_.erase(it);
+    }
+    untrack_dev_alloc(old_buf);
+    (void) cudaFree(old_buf);
+}
+
+void Qwen4::flush_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot) {
+    if (entries.empty() || !d_batch_gdn_ro_ || batch_gdn_ro_count_ <= 0) return;
+    const Q4BatchGdnRoLayer* d_ro = (slot && d_batch_gdn_ro_slot1_) ? d_batch_gdn_ro_slot1_ : d_batch_gdn_ro_;
+    for (size_t base = 0; base < entries.size(); base += (size_t) Q4BatchCommitSegs::kMax) {
+        Q4BatchCommitSegs segs{};
+        pack_gdn_lazy_commit_chunk(entries, base, (size_t) Q4BatchCommitSegs::kMax, segs);
+        q4_gdn_commit_segs_all_layers(d_ro, batch_gdn_ro_count_, segs, s_dim_, v_heads_, k_heads_, st_,
+                                      /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/false);
+    }
+}
+
+void Qwen4::flush_pending_lazy_gdn_commit() {
+    last_ro_verify_slot_ = 0;
+    if (!lazy_gdn_commit_.has_pending()) return;
+    std::vector<GdnLazyCommitState::PendingSeq> pending;
+    int slot = 0;
+    if (lazy_gdn_commit_.take_all_pending(pending, slot)) flush_lazy_gdn_entries(pending, slot);
+}
+#endif
+
 void Qwen4::commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
                                   const int64_t* pos0, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (n <= 0 || !d_batch_gdn_ro_ || batch_gdn_ro_count_ <= 0) return;
+#if !defined(STRATA_USE_HIP)
+    const uint8_t cur_slot = last_ro_verify_slot_;
+    if (lazy_gdn_commit_.has_pending()) flush_pending_lazy_gdn_commit();
+    const Q4BatchGdnRoLayer* d_ro = (cur_slot && d_batch_gdn_ro_slot1_) ? d_batch_gdn_ro_slot1_ : d_batch_gdn_ro_;
+    float* state_bases[GdnLazyCommitState::kMaxSeqs] = {};
+    const bool can_lazy = step_ro_lazy_pingpong_ready() && n <= GdnLazyCommitState::kMaxSeqs && [&]() {
+        for (int i = 0; i < n; ++i) {
+            const int s = seqs[i];
+            state_bases[i] = (s == bound_) ? state_ : ((s >= 0 && s < (int) seqs_.size()) ? seqs_[(size_t) s].state : nullptr);
+        }
+        return GdnLazyCommitState::can_arm(seqs, first, kept, state_bases, n);
+    }();
+#else
+    const Q4BatchGdnRoLayer* d_ro = d_batch_gdn_ro_;
+    constexpr bool can_lazy = false;
+#endif
     for (int base = 0; base < n; base += Q4BatchCommitSegs::kMax) {
         Q4BatchCommitSegs segs{};
         bool any_keep = false;
@@ -22099,13 +22223,16 @@ void Qwen4::commit_step_ro_verify(const int* seqs, const int* first, const int* 
             segs.state_base[idx] = (s == bound_) ? state_ : seqs_[(size_t) s].state;
         }
         if (!any_keep) continue;
-        q4_gdn_commit_segs_all_layers(d_batch_gdn_ro_, batch_gdn_ro_count_, segs, s_dim_, v_heads_, k_heads_, st_,
-                                      gdn_state_bf16_);
+        q4_gdn_commit_segs_all_layers(d_ro, batch_gdn_ro_count_, segs, s_dim_, v_heads_, k_heads_, st_,
+                                      gdn_state_bf16_, /*do_state=*/!can_lazy, /*do_conv=*/true);
         if (has_ple_ && runs(ple_layer_) && batch_ple_ro_in_) {
             const size_t ple_off = (size_t) (blocks_[(size_t) ple_layer_].ple_hist - state_);
             q4_ple_hist_commit_segs(batch_ple_ro_in_, ple_off, segs, hc_dim_, ple_conv_k_, ple_dil_, st_);
         }
     }
+#if !defined(STRATA_USE_HIP)
+    if (can_lazy) (void) lazy_gdn_commit_.arm(cur_slot, seqs, first, kept, state_bases, n);
+#endif
     if (has_ple_ && runs(ple_layer_) && batch_ple_ro_in_ && tokens != nullptr && pos0 != nullptr) {
         for (int i = 0; i < n; ++i) {
             const int s = seqs[i];
@@ -24100,7 +24227,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     const int shexp_fused_max_n = prefill_q8::q8p_wide_tc_enabled() ? std::max(64, rmax_sh) : 16;
     // At eager n > 16, guard against dense_tc_ taking non-q8_planes sh_down and reading stale FP32 h_.
     const bool sh_skip_dense_tc =
-        recording_ || (rmax_sh > kCudaStepR64MaxRows && in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        recording_ || draft_graph_rec_ || (rmax_sh > kCudaStepR64MaxRows && in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
     const bool sh_down_uses_dense_tc =
         (n > 16) && dense_tc_ && !sh_skip_dense_tc &&
         dense_tc_->supported((int) L.sh_down.type, L.sh_down.n_in, L.sh_down.n_out, n);
@@ -25512,12 +25639,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             if (g) {
                 ++draft_rows_graph_hits_;
             } else if (poly::cuda_batch_mtp_wide_enabled() && indirect_draft) {
-                if (draft_rows_graph_seen_.size() >= 1024u && !draft_rows_graph_seen_.count(gkey)) {
-                    for (auto it = draft_rows_graph_seen_.begin(); it != draft_rows_graph_seen_.end();) {
-                        it = (it->second < 2u) ? draft_rows_graph_seen_.erase(it) : std::next(it);
-                    }
-                    if (draft_rows_graph_seen_.size() >= 1024u) draft_rows_graph_seen_.clear();
-                }
+                poly::prune_deferred_gkey_hits(draft_rows_graph_seen_, gkey, 1024u, 2u);
                 defer_draft_capture = poly::cuda_batch_mtp_wide_defer_graph_capture(
                     true, true, false, ++draft_rows_graph_seen_[gkey]);
             }
@@ -25924,15 +26046,17 @@ bool Qwen4::try_draft_many_chain_graph(const int* active_idx, const int* active_
         mtp_screen_active_ && shared_screen_table_ != nullptr && mtp_screen_scratch_ != nullptr &&
         mtp_top_val_ != nullptr && mtp_top_tok_ != nullptr && mtp_screen_max_cols_ > 0 && xq_ != nullptr;
     const int draft_cuda_limit =
-        (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows) ? kQsaSegMaxRows : 32;
+        (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows || cuda_batch_mtp_cfg_.enabled()) ? kQsaSegMaxRows : 32;
     const int out_col_cap = use_screen_head ? std::max(1, mtp_screen_max_cols_) : std::max(1, wlogits_rows_);
     const int max_cuda_cap = std::min({draft_cuda_limit,
                                        kQsaSegMaxRows,
                                        buf_rows_ / 2,
-                                       std::max(1, rows_ / hc_),
+                                       std::max(1, rows_),
+                                       opt_.batch + 1,
+                                       std::max(1, step_h_rows_),
                                        std::max(1, (int) (h_at_stride_ / 2)),
                                        out_col_cap});
-    if (m > max_cuda_cap || m * hc_ > rows_ || (size_t) m * 2u > h_at_stride_) return false;
+    if (m > max_cuda_cap || (size_t) m * 2u > h_at_stride_) return false;
     if (!use_screen_head && mtp_head_q4_ && m > std::min(8, opt_.batch + 1)) return false;
 
     const bool cuda_draft_card =
@@ -26123,11 +26247,12 @@ bool Qwen4::try_draft_many_chain_graph(const int* active_idx, const int* active_
 
     auto git = draft_chain_graphs_.find(gkey);
     void* g = git != draft_chain_graphs_.end() ? git->second : nullptr;
+    bool ran_eager = false;
     if (g) {
         ++draft_rows_graph_hits_;
     } else {
         bool cap_ok = true;
-        auto cap_work = [&] {
+        auto cap_work = [&](bool is_capturing) {
             struct RecGuard {
                 bool& rec;
                 bool& whole;
@@ -26166,17 +26291,22 @@ bool Qwen4::try_draft_many_chain_graph(const int* active_idx, const int* active_
             step_indirect_meta_active_ = true;
             step_indirect_meta_rows_ = m;
             clear_hip_xn_f16();
-            recording_ = true;
-            whole_rec_ = true;
+            recording_ = is_capturing;
+            whole_rec_ = is_capturing;
             mtp_chain_rec_ = true;
             draft_graph_rec_ = true;
 
             const int total_s = m * hc_;
             const int max_lin_rows = std::min(rows_, buf_rows_);
+            const bool q8_wide_dproj =
+                (d_proj_.type == prefill_q8::kTypeQ8Planes) ||
+                (d_proj_.type == 8u && poly::cuda_q80_wide_tc_enabled());
             const bool wide_dproj =
-                strata::poly::wide_mmvq::wide_fast_n64_enabled() && all_cached() &&
-                !(prompt_lent_ || work_lent_) &&
-                strata::poly::wide_mmvq::type_supported((int) d_proj_.type) && (d_proj_.n_in % 32 == 0);
+                all_cached() && !(prompt_lent_ || work_lent_) && (d_proj_.n_in % 32 == 0) &&
+                (q8_wide_dproj ||
+                 (strata::poly::wide_mmvq::wide_fast_n64_enabled() &&
+                  strata::poly::wide_mmvq::type_supported((int) d_proj_.type)));
+            const int wide_dproj_cap = q8_wide_dproj ? 256 : 64;
 
             for (int j = 0; j < max_depth; ++j) {
                 ck(cudaMemcpyAsync(at_, d_chain_at_ + (size_t) j * (size_t) m * 2u,
@@ -26187,12 +26317,12 @@ bool Qwen4::try_draft_many_chain_graph(const int* active_idx, const int* active_
                 const float* const in_h = (j & 1) ? step_chain_h_ : step_h_;
                 float* const next_h = (j + 1 < max_depth) ? ((j & 1) ? step_h_ : step_chain_h_) : nullptr;
                 q4_mtp_eh_concat(cur_, in_h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m, rms_eps_, st_);
-                if ((total_s < kStageRows || (wide_dproj && total_s <= 64)) &&
+                if ((total_s < kStageRows || (wide_dproj && total_s <= wide_dproj_cap)) &&
                     total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
                     lin(d_proj_, gr_xn_, r_, total_s);
                 } else {
                     const int sub = wide_dproj
-                                        ? std::max(1, std::min(64, max_lin_rows))
+                                        ? std::max(1, std::min(wide_dproj_cap, max_lin_rows))
                                         : std::max(1, std::min({16, kStageRows - 1, max_lin_rows}));
                     for (int s_off = 0; s_off < total_s; s_off += sub) {
                         const int ms = std::min(sub, total_s - s_off);
@@ -26249,95 +26379,103 @@ bool Qwen4::try_draft_many_chain_graph(const int* active_idx, const int* active_
                 }
             }
         };
-        on_before_capture();
-        if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-            PhaseProfGraphCaptureScope prof_cap;
-            try {
-                cap_work();
-            } catch (...) {
-                cap_ok = false;
-                cudaGraph_t bad = nullptr;
-                (void) cudaStreamEndCapture(cs(st_), &bad);
-                if (bad) cudaGraphDestroy(bad);
-                (void) cudaGetLastError();
-                throw;
+        poly::prune_deferred_gkey_hits(draft_chain_gkey_hits_, gkey, 256u, 2u);
+        if (poly::cuda_batch_mtp_wide_defer_graph_capture(true, true, false, ++draft_chain_gkey_hits_[gkey], 2u)) {
+            cap_work(/*is_capturing=*/false);
+            if (!cap_ok) {
+                sync_st("draft_chain_graph eager fallback");
+                chain_h2d_guard.synced = true;
+                return false;
             }
-            cudaGraph_t graph = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(cs(st_), &graph);
-            struct GraphGuard {
-                cudaGraph_t g;
-                ~GraphGuard() {
-                    if (g) cudaGraphDestroy(g);
-                }
-            } graph_guard{graph};
-            if (cap_ok && ce == cudaSuccess && graph) {
-                cudaGraphExec_t exec = nullptr;
-                cudaError_t ie = cudaGraphInstantiate(&exec, graph, 0);
-                if (ie == cudaErrorMemoryAllocation) {
+            ran_eager = true;
+        } else {
+            on_before_capture();
+            if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                PhaseProfGraphCaptureScope prof_cap;
+                try {
+                    cap_work(/*is_capturing=*/true);
+                } catch (...) {
+                    cap_ok = false;
+                    cudaGraph_t bad = nullptr;
+                    (void) cudaStreamEndCapture(cs(st_), &bad);
+                    if (bad) cudaGraphDestroy(bad);
                     (void) cudaGetLastError();
-                    bool reclaimed = false;
-                    if (!draft_rows_graphs_.empty() || !draft_chain_graphs_.empty()) {
-                        sync_st("oom evict graph");
-                        draft_rows_graph_evictions_ +=
-                            (int64_t) (draft_rows_graphs_.size() + draft_chain_graphs_.size());
-                        drop_draft_rows_graphs();
-                        reclaimed = true;
-                    }
-                    if (drop_recordings() > 0) reclaimed = true;
-                    if (reclaimed) {
-                        exec = nullptr;
-                        ie = cudaGraphInstantiate(&exec, graph, 0);
-                    }
+                    throw;
                 }
-                if (ie == cudaSuccess && exec) {
-                    constexpr size_t kMaxDraftChainGraphs = 64;
-                    if (draft_chain_graphs_.size() >= kMaxDraftChainGraphs) {
-                        auto victim = draft_chain_graphs_.end();
-                        uint64_t oldest = UINT64_MAX;
-                        for (auto it = draft_chain_graphs_.begin(); it != draft_chain_graphs_.end(); ++it) {
-                            const auto u = draft_chain_graph_used_.find(it->second);
-                            const uint64_t seen = u != draft_chain_graph_used_.end() ? u->second : 0;
-                            if (seen < oldest) {
-                                oldest = seen;
-                                victim = it;
-                            }
+                cudaGraph_t graph = nullptr;
+                const cudaError_t ce = cudaStreamEndCapture(cs(st_), &graph);
+                struct GraphGuard {
+                    cudaGraph_t g;
+                    ~GraphGuard() { if (g) cudaGraphDestroy(g); }
+                } graph_guard{graph};
+                if (cap_ok && ce == cudaSuccess && graph) {
+                    cudaGraphExec_t exec = nullptr;
+                    cudaError_t ie = cudaGraphInstantiate(&exec, graph, 0);
+                    if (ie == cudaErrorMemoryAllocation) {
+                        (void) cudaGetLastError();
+                        bool reclaimed = false;
+                        if (!draft_rows_graphs_.empty() || !draft_chain_graphs_.empty()) {
+                            sync_st("oom evict graph");
+                            draft_rows_graph_evictions_ +=
+                                (int64_t) (draft_rows_graphs_.size() + draft_chain_graphs_.size());
+                            drop_draft_rows_graphs();
+                            reclaimed = true;
                         }
-                        if (victim != draft_chain_graphs_.end()) {
-                            sync_st("evict graph");
-                            void* old_g = victim->second;
-                            draft_chain_graphs_.erase(victim);
-                            ++draft_rows_graph_evictions_;
-                            if (old_g) {
-                                draft_chain_graph_used_.erase(old_g);
-                                phase_prof_unregister_graph_work(old_g);
-                                cudaGraphExecDestroy((cudaGraphExec_t) old_g);
-                            }
+                        if (drop_recordings() > 0) reclaimed = true;
+                        if (reclaimed) {
+                            exec = nullptr;
+                            ie = cudaGraphInstantiate(&exec, graph, 0);
                         }
                     }
-                    prof_cap.finish(exec);
-                    g = exec;
-                    draft_chain_graphs_[gkey] = g;
-                    ++draft_rows_graph_captures_;
-                    recorded_ = true;
+                    if (ie == cudaSuccess && exec) {
+                        constexpr size_t kMaxDraftChainGraphs = 64;
+                        if (draft_chain_graphs_.size() >= kMaxDraftChainGraphs) {
+                            auto victim = draft_chain_graphs_.end();
+                            uint64_t oldest = UINT64_MAX;
+                            for (auto it = draft_chain_graphs_.begin(); it != draft_chain_graphs_.end(); ++it) {
+                                const auto u = draft_chain_graph_used_.find(it->second);
+                                const uint64_t seen = u != draft_chain_graph_used_.end() ? u->second : 0;
+                                if (seen < oldest) { oldest = seen; victim = it; }
+                            }
+                            if (victim != draft_chain_graphs_.end()) {
+                                sync_st("evict graph");
+                                void* old_g = victim->second;
+                                draft_chain_gkey_hits_.erase(victim->first);
+                                draft_chain_graphs_.erase(victim);
+                                ++draft_rows_graph_evictions_;
+                                if (old_g) {
+                                    draft_chain_graph_used_.erase(old_g);
+                                    phase_prof_unregister_graph_work(old_g);
+                                    cudaGraphExecDestroy((cudaGraphExec_t) old_g);
+                                }
+                            }
+                        }
+                        prof_cap.finish(exec);
+                        g = exec;
+                        draft_chain_graphs_[gkey] = g;
+                        ++draft_rows_graph_captures_;
+                        recorded_ = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
                 } else {
                     (void) cudaGetLastError();
                 }
             } else {
                 (void) cudaGetLastError();
             }
-        } else {
-            (void) cudaGetLastError();
         }
     }
-    if (!g) {
-        sync_st("draft_chain_graph fallback");
-        chain_h2d_guard.synced = true;
-        return false;
+    if (!ran_eager) {
+        if (!g) {
+            sync_st("draft_chain_graph fallback");
+            chain_h2d_guard.synced = true;
+            return false;
+        }
+        draft_chain_graph_used_[g] = ++draft_rows_graph_clock_;
+        on_graph_launch();
+        launch_graph(g, "draft_chain_graph");
     }
-
-    draft_chain_graph_used_[g] = ++draft_rows_graph_clock_;
-    on_graph_launch();
-    launch_graph(g, "draft_chain_graph");
     ck(cudaMemcpyAsync(h_chain_toks_, d_chain_toks_ + (size_t) m,
                        (size_t) max_depth * (size_t) m * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
        "draft_chain_toks d2h");

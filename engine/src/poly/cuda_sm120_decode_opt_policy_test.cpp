@@ -228,27 +228,32 @@ void test_tier_defaults_pinned() {
 
     set_cuda_autotune_override_for_test(1);
 
-    // 1. sm120-96g-linux: fused_aux defaults ON; low_cta_occ, draft_chain_graph, and qsa_topk_split stay OFF.
+    // 1. sm120-96g-linux: fused_aux and draft_chain_graph default ON; low_cta_occ and qsa_topk_split stay OFF.
     set_active_cuda_tier_defaults(cuda_tier_defaults(t96, ctx_res, true));
     CHECK(cuda_moe_nvfp4_fused_aux_enabled());
     CHECK(!cuda_low_cta_occ_enabled());
-    CHECK(!cuda_draft_chain_graph_enabled());
+    CHECK(cuda_draft_chain_graph_enabled());
     CHECK(!cuda_qsa_topk_split_enabled());
 
-    // Explicit env=0 rolls back fused_aux on sm120-96g-linux; explicit env=1 opts in low_cta_occ.
+    // Explicit env=0 rolls back fused_aux and draft_chain_graph on sm120-96g-linux; explicit env=1 opts in low_cta_occ.
     set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", "0");
+    set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", "0");
     set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", "1");
     cuda_sm120_opt_reset_env_cache_for_test();
     CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(!cuda_draft_chain_graph_enabled());
     CHECK(cuda_low_cta_occ_enabled());
 
-    // STRATA_CUDA_AUTOTUNE=0 rolls back BOTH tier-default fused_aux and explicit opt-in low_cta_occ atomically.
+    // STRATA_CUDA_AUTOTUNE=0 rolls back tier-default fused_aux, draft_chain_graph, and explicit opt-in low_cta_occ atomically.
     set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+    set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", nullptr);
     cuda_sm120_opt_reset_env_cache_for_test();
     CHECK(cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(cuda_draft_chain_graph_enabled());
     CHECK(cuda_low_cta_occ_enabled());
     set_cuda_autotune_override_for_test(0);
     CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+    CHECK(!cuda_draft_chain_graph_enabled());
     CHECK(!cuda_low_cta_occ_enabled());
     set_cuda_autotune_override_for_test(1);
     set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
@@ -264,20 +269,25 @@ void test_tier_defaults_pinned() {
     for (const auto& d : others) {
         set_active_cuda_tier_defaults(d);
         set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+        set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", nullptr);
         set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
         cuda_sm120_opt_reset_env_cache_for_test();
         CHECK(!cuda_moe_nvfp4_fused_aux_enabled());
+        CHECK(!cuda_draft_chain_graph_enabled());
         CHECK(!cuda_low_cta_occ_enabled());
 
         set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", "1");
+        set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", "1");
         set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", "1");
         cuda_sm120_opt_reset_env_cache_for_test();
         CHECK(cuda_moe_nvfp4_fused_aux_enabled());
+        CHECK(cuda_draft_chain_graph_enabled());
         CHECK(cuda_low_cta_occ_enabled());
     }
 
     reset_active_cuda_tier_defaults();
     set_env_var("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX", nullptr);
+    set_env_var("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH", nullptr);
     set_env_var("STRATA_POLY_CUDA_LOW_CTA_OCC", nullptr);
     cuda_sm120_opt_reset_env_cache_for_test();
     set_cuda_autotune_override_for_test(-1);

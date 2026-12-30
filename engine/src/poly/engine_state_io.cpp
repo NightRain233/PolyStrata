@@ -227,6 +227,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
 #endif
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif

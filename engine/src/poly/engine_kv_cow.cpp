@@ -2026,6 +2026,10 @@ void Engine::abandon_pending() {
     eval_topk_ = false;
     topk_active_ = false;
     eval_topk_active_ = false;
+    {
+        OnCard here(device_, split_);
+        flush_pending_arch_state();
+    }
     on_abandon_step();
     if (next_) next_->abandon_pending();
 }
@@ -2049,6 +2053,7 @@ void Engine::copy_seq(int from, int to, int64_t max_rows) {
         st_host_srcs_idle_ = false;
 #endif
         OnCard here(device_, split_);
+        flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         prof_scope.attach_stream(cs(st_));
 #endif
@@ -2266,6 +2271,7 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     st_host_srcs_idle_ = false;
 #endif
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif

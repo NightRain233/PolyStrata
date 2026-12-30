@@ -564,10 +564,21 @@ bool cuda_bf16_tc_r128_enabled() noexcept {
     const int ov = g_r128_override.load(std::memory_order_relaxed);
     if (ov == 0) return false;
     if (ov < 0) {
-        static const bool env = []() noexcept {
-            return parse_cuda_bf16_tc_r128_env(strata::poly::env::env_str("STRATA_POLY_CUDA_BF16_TC_R128"));
+        if (!cuda_detail::cuda_autotune_enabled()) return false;
+        static const int env = []() noexcept {
+            const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_BF16_TC_R128");
+            if (!v) return -1;
+            return parse_cuda_bf16_tc_r128_env(v) ? 1 : 0;
         }();
-        if (!env) return false;
+        const bool want =
+            (env >= 0)
+                ? (env != 0)
+#if !defined(STRATA_HIP_GFX906)
+                : cuda_detail::active_cuda_tier_defaults().cuda_bf16_tc_r128;
+#else
+                : false;
+#endif
+        if (!want) return false;
     }
     return device_is_sm80_r128();
 }
@@ -620,7 +631,7 @@ bool try_cuda_bf16_tc_decode_r128(const uint16_t* w1, const uint16_t* w2, const 
     const size_t plane = static_cast<size_t>(rows) * total_out;
 
     int split_k = 1;
-    const int splitk_cta_thresh = (max_rows > kBf16TcR128MaxRows) ? 96 : 64;
+    const int splitk_cta_thresh = (max_rows > kBf16TcR128MaxRows) ? 128 : 64;
     if (splitk_scratch != nullptr && base_ctas < splitk_cta_thresh) {
         if (n_in >= 8 * 2 * kBK && (n_in % (8 * 2 * kBK)) == 0 &&
             size_t(8) * plane <= splitk_scratch_floats) {

@@ -368,6 +368,14 @@ struct CudaTierDefaults {
     bool muse_nvfp4_dense = false;          // Native persistent NVFP4 dense target + wide NVFP4 DFlash2 (flags_hi bit 38)
     bool cuda_muse_batch_df2_nvfp4_only = false;  // Gate tier-default cuda_muse_batch_df2 on nvfp4_dense_on_ (sm120-96g protects Q4_K) (flags_hi bit 39)
 
+    // Graduated sm120-96g-linux C=64 batched decode Bucket A boolean fields (flags_hi bits 40..45 / logical bits 104..109)
+    bool cuda_bf16_tc_r128 = false;         // STRATA_POLY_CUDA_BF16_TC_R128 (flags_hi bit 40)
+    bool shared_hn_scratch = false;         // STRATA_POLY_SHARED_HN_SCRATCH (flags_hi bit 41)
+    bool cuda_q80_wide_tc = false;          // STRATA_POLY_CUDA_Q80_WIDE_TC (flags_hi bit 42)
+    bool cuda_gdn_ro_wide = false;          // STRATA_POLY_CUDA_GDN_RO_WIDE (flags_hi bit 43)
+    bool cuda_draft_chain_graph = false;    // STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH (flags_hi bit 44)
+    bool cuda_batch_mtp_wide = false;       // STRATA_CUDA_BATCH_MTP_WIDE (flags_hi bit 45)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
@@ -387,6 +395,8 @@ struct CudaTierDefaults {
     int muse_prompt_batch = 0;              // 0=unchanged (1024); 4096 on sm120-96g & sm121-gb10 Muse (>8 GiB free), 2048 on sm89-24g Muse (batch<=4, >2 GiB free)
     int cuda_muse_batch_df2_max_c = 0;      // 0=legacy (nvfp4_wide ? 32 : 8); 8 on sm120-96g-linux (C>=9 auto-shifts to NVFP4 AR)
     int cuda_muse_batch_df2_max_r = 0;      // 0=legacy (nvfp4_wide ? 256 : 64); 64 on sm120-96g-linux (bounds C=2..8 ITL)
+    int cuda_batch_mtp_k_mode = 0;          // STRATA_CUDA_BATCH_MTP_K default mode (0=kOff, 2=kAuto on sm120-96g-linux)
+    int cuda_step_rmax = 64;                // STRATA_POLY_CUDA_STEP_RMAX default ceiling (64 baseline, 256 on sm120-96g-linux)
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
 };
 
@@ -643,6 +653,16 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.nvfp4_x2_sm120 = true;
             d.q8_ws_tma_bk128 = true;
             d.q8_prefill_grp = 1;
+            if (!ctx.dump) {
+                d.cuda_bf16_tc_r128 = true;
+                d.shared_hn_scratch = true;
+                d.cuda_q80_wide_tc = true;
+                d.cuda_gdn_ro_wide = true;
+                d.cuda_draft_chain_graph = true;
+                d.cuda_batch_mtp_wide = true;
+                d.cuda_batch_mtp_k_mode = 2;
+                d.cuda_step_rmax = 256;
+            }
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -895,6 +915,13 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.default_prompt_batch = 4096;
         if (!is_muse_glimmer) {
             d.default_solo_prompt_batch = 16384;
+            if (!dump) {
+                d.cuda_bf16_tc_r128 = true;
+                d.shared_hn_scratch = true;
+                d.cuda_batch_mtp_wide = true;
+                d.cuda_batch_mtp_k_mode = 2;
+                d.cuda_step_rmax = 256;
+            }
         }
         if (is_muse_glimmer && !dump) {
             d.muse_nvfp4_d128 = true;
@@ -1260,6 +1287,10 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
          EnvParserKind::kNonZeroFirst},
         {"cuda_bf16_tc_decode", "STRATA_POLY_CUDA_BF16_TC_DECODE", &CudaTierDefaults::cuda_bf16_tc_decode,
          EnvParserKind::kExactOne},
+        {"cuda_bf16_tc_r128", "STRATA_POLY_CUDA_BF16_TC_R128", &CudaTierDefaults::cuda_bf16_tc_r128,
+         EnvParserKind::kExactOne},
+        {"cuda_q80_wide_tc", "STRATA_POLY_CUDA_Q80_WIDE_TC", &CudaTierDefaults::cuda_q80_wide_tc,
+         EnvParserKind::kExactOne},
         {"dense_q8_requant", "STRATA_POLY_DENSE_Q8_REQUANT", &CudaTierDefaults::dense_q8_requant,
          EnvParserKind::kExactOne},
         {"gr_norm_q8_fused", "STRATA_POLY_GR_NORM_Q8_FUSED", &CudaTierDefaults::gr_norm_q8_fused,
@@ -1529,6 +1560,12 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_muse_batch_df2 != base.cuda_muse_batch_df2) ++n;
     if (d.muse_nvfp4_dense != base.muse_nvfp4_dense) ++n;
     if (d.cuda_muse_batch_df2_nvfp4_only != base.cuda_muse_batch_df2_nvfp4_only) ++n;
+    if (d.cuda_bf16_tc_r128 != base.cuda_bf16_tc_r128) ++n;
+    if (d.shared_hn_scratch != base.shared_hn_scratch) ++n;
+    if (d.cuda_q80_wide_tc != base.cuda_q80_wide_tc) ++n;
+    if (d.cuda_gdn_ro_wide != base.cuda_gdn_ro_wide) ++n;
+    if (d.cuda_draft_chain_graph != base.cuda_draft_chain_graph) ++n;
+    if (d.cuda_batch_mtp_wide != base.cuda_batch_mtp_wide) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1547,6 +1584,8 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.muse_prompt_batch != base.muse_prompt_batch) ++n;
     if (d.cuda_muse_batch_df2_max_c != base.cuda_muse_batch_df2_max_c) ++n;
     if (d.cuda_muse_batch_df2_max_r != base.cuda_muse_batch_df2_max_r) ++n;
+    if (d.cuda_batch_mtp_k_mode != base.cuda_batch_mtp_k_mode) ++n;
+    if (d.cuda_step_rmax != base.cuda_step_rmax) ++n;
     if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
     return n;
 }
@@ -1667,6 +1706,12 @@ inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
     if (d.cuda_muse_batch_df2) f |= (uint64_t(1) << 37);
     if (d.muse_nvfp4_dense) f |= (uint64_t(1) << 38);
     if (d.cuda_muse_batch_df2_nvfp4_only) f |= (uint64_t(1) << 39);
+    if (d.cuda_bf16_tc_r128) f |= (uint64_t(1) << 40);
+    if (d.shared_hn_scratch) f |= (uint64_t(1) << 41);
+    if (d.cuda_q80_wide_tc) f |= (uint64_t(1) << 42);
+    if (d.cuda_gdn_ro_wide) f |= (uint64_t(1) << 43);
+    if (d.cuda_draft_chain_graph) f |= (uint64_t(1) << 44);
+    if (d.cuda_batch_mtp_wide) f |= (uint64_t(1) << 45);
     return f;
 }
 
@@ -1777,6 +1822,12 @@ inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept 
     d.cuda_muse_batch_df2 = (f & (uint64_t(1) << 37)) != 0;
     d.muse_nvfp4_dense = (f & (uint64_t(1) << 38)) != 0;
     d.cuda_muse_batch_df2_nvfp4_only = (f & (uint64_t(1) << 39)) != 0;
+    d.cuda_bf16_tc_r128 = (f & (uint64_t(1) << 40)) != 0;
+    d.shared_hn_scratch = (f & (uint64_t(1) << 41)) != 0;
+    d.cuda_q80_wide_tc = (f & (uint64_t(1) << 42)) != 0;
+    d.cuda_gdn_ro_wide = (f & (uint64_t(1) << 43)) != 0;
+    d.cuda_draft_chain_graph = (f & (uint64_t(1) << 44)) != 0;
+    d.cuda_batch_mtp_wide = (f & (uint64_t(1) << 45)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {
@@ -1829,6 +1880,8 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> muse_prompt_batch{0};
     std::atomic<int32_t> cuda_muse_batch_df2_max_c{0};
     std::atomic<int32_t> cuda_muse_batch_df2_max_r{0};
+    std::atomic<int32_t> cuda_batch_mtp_k_mode{0};
+    std::atomic<int32_t> cuda_step_rmax{64};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
 };
 
@@ -1880,6 +1933,8 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.muse_prompt_batch.store(static_cast<int32_t>(d.muse_prompt_batch), std::memory_order_relaxed);
     st.cuda_muse_batch_df2_max_c.store(static_cast<int32_t>(d.cuda_muse_batch_df2_max_c), std::memory_order_relaxed);
     st.cuda_muse_batch_df2_max_r.store(static_cast<int32_t>(d.cuda_muse_batch_df2_max_r), std::memory_order_relaxed);
+    st.cuda_batch_mtp_k_mode.store(static_cast<int32_t>(d.cuda_batch_mtp_k_mode), std::memory_order_relaxed);
+    st.cuda_step_rmax.store(static_cast<int32_t>(d.cuda_step_rmax), std::memory_order_relaxed);
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
@@ -1914,6 +1969,8 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t m_pb = st.muse_prompt_batch.load(std::memory_order_relaxed);
         const int32_t bdf2_mc = st.cuda_muse_batch_df2_max_c.load(std::memory_order_relaxed);
         const int32_t bdf2_mr = st.cuda_muse_batch_df2_max_r.load(std::memory_order_relaxed);
+        const int32_t bmtp_km = st.cuda_batch_mtp_k_mode.load(std::memory_order_relaxed);
+        const int32_t s_rmax = st.cuda_step_rmax.load(std::memory_order_relaxed);
         const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
@@ -1943,6 +2000,8 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.muse_prompt_batch = static_cast<int>(m_pb);
             d.cuda_muse_batch_df2_max_c = static_cast<int>(bdf2_mc);
             d.cuda_muse_batch_df2_max_r = static_cast<int>(bdf2_mr);
+            d.cuda_batch_mtp_k_mode = static_cast<int>(bmtp_km);
+            d.cuda_step_rmax = static_cast<int>(s_rmax);
             d.solo_dcut_min_slope = detail::u64_to_double(sdms);
             return d;
         }

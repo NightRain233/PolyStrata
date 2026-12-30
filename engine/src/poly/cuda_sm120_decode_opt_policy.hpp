@@ -54,7 +54,7 @@ inline std::atomic<int>& low_cta_occ_ov() noexcept {
 }
 
 inline std::atomic<int>& draft_chain_graph_env_cache() noexcept {
-    static std::atomic<int> v{-1};
+    static std::atomic<int> v{-2};  // -2 = uninit, -1 = unset, 0 = explicit off, 1 = explicit on
     return v;
 }
 
@@ -144,19 +144,22 @@ inline int cached_env_tri(const char* env_name, std::atomic<int>& cache) noexcep
 
 /// Resets cached env flags to uninitialized for unit tests mutating process environment variables.
 inline void cuda_sm120_opt_reset_env_cache_for_test() noexcept {
-    sm120_opt_detail::draft_chain_graph_env_cache().store(-1, std::memory_order_relaxed);
+    sm120_opt_detail::draft_chain_graph_env_cache().store(-2, std::memory_order_relaxed);
     sm120_opt_detail::qsa_topk_split_env_cache().store(-1, std::memory_order_relaxed);
     sm120_opt_detail::moe_nvfp4_fused_aux_env_cache().store(-2, std::memory_order_relaxed);
     sm120_opt_detail::low_cta_occ_env_cache().store(-1, std::memory_order_relaxed);
 }
 
-/// Track 1b: opt-in 1-graph device-chained draft_many_chain (STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH=1, default OFF).
+/// Track 1b: 1-graph device-chained draft_many_chain (STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH;
+/// default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE, OFF elsewhere; explicit 0/1 overrides).
 inline bool cuda_draft_chain_graph_enabled() noexcept {
     const int ov = sm120_opt_detail::draft_chain_graph_ov().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    return sm120_opt_detail::cached_env_flag("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH",
-                                             sm120_opt_detail::draft_chain_graph_env_cache());
+    const int tri = sm120_opt_detail::cached_env_tri("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH",
+                                                     sm120_opt_detail::draft_chain_graph_env_cache());
+    if (tri >= 0) return tri != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_draft_chain_graph;
 }
 
 /// Test override: -1 = read env + autotune, 0 = force OFF, 1 = force ON.

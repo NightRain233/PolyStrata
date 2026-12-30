@@ -26,6 +26,14 @@ inline int parse_cuda_step_rmax_env(const char* v) noexcept {
     return static_cast<int>(parsed);
 }
 
+/// Pure tri-state resolver for STRATA_POLY_CUDA_STEP_RMAX honoring STRATA_CUDA_AUTOTUNE=0 rollback.
+inline int resolve_cuda_step_rmax_limit(const char* raw_env, bool autotune_enabled,
+                                        int tier_rmax = kCudaStepR64MaxRows) noexcept {
+    if (!autotune_enabled) return kCudaStepR64MaxRows;
+    if (raw_env && *raw_env) return parse_cuda_step_rmax_env(raw_env);
+    return std::clamp(tier_rmax, kCudaStepR64MaxRows, kCudaStepWideMaxRows);
+}
+
 inline bool parse_cuda_flag_env(const char* v) noexcept {
     return v != nullptr && v[0] == '1';
 }
@@ -93,6 +101,10 @@ inline std::atomic<int>& cuda_step_rmax_override_ref() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
 }
+inline std::atomic<int>& cuda_step_rmax_env_cache_ref() noexcept {
+    static std::atomic<int> c{-2};  // -2 = uninit, -1 = unset/empty, >=64 = parsed explicit limit
+    return c;
+}
 inline int parse_cuda_companion_env_tri(const char* name) noexcept {
     const char* v = strata::poly::env::env_nonempty_str(name);
     if (!v) return -1;
@@ -159,13 +171,18 @@ inline void cuda_step_r64_companions_override(int mode) noexcept {
     detail::cuda_step_r64_companions_override_ref().store(mode, std::memory_order_relaxed);
 }
 
-/// Test override for STRATA_POLY_CUDA_STEP_RMAX (-1 = read env, 0 or <=64 = force 64, >64 = clamp [64, 256] on CUDA).
+/// Test override for STRATA_POLY_CUDA_STEP_RMAX (-1 = read env + tier default, 0 or <=64 = force 64, >64 = clamp [64, 256] on CUDA).
 inline void cuda_step_rmax_override(int limit) noexcept {
     detail::cuda_step_rmax_override_ref().store(limit, std::memory_order_relaxed);
 }
 
-/// Opt-in wide step row ceiling (STRATA_POLY_CUDA_STEP_RMAX, default 64 / OFF -> 0 B extra VRAM).
-/// Accepts 64..256 on CUDA; always returns 64 on HIP/Metal/SYCL.
+/// Resets cached STRATA_POLY_CUDA_STEP_RMAX env state for unit tests mutating process environment variables.
+inline void cuda_step_rmax_reset_env_cache_for_test() noexcept {
+    detail::cuda_step_rmax_env_cache_ref().store(-2, std::memory_order_relaxed);
+}
+
+/// Wide step row ceiling (STRATA_POLY_CUDA_STEP_RMAX, 64 baseline / 256 on verified sm120-96g-linux;
+/// forced to 64 when STRATA_CUDA_AUTOTUNE=0; explicit env overrides tier default; always 64 on HIP/Metal/SYCL).
 inline int cuda_step_rmax_limit() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -174,8 +191,16 @@ inline int cuda_step_rmax_limit() noexcept {
         return ov <= kCudaStepR64MaxRows ? kCudaStepR64MaxRows
                                          : std::clamp(ov, kCudaStepR64MaxRows, kCudaStepWideMaxRows);
     }
-    static const int env_lim = parse_cuda_step_rmax_env(strata::poly::env::env_str("STRATA_POLY_CUDA_STEP_RMAX"));
-    return env_lim;
+    if (!cuda_detail::cuda_autotune_enabled()) return kCudaStepR64MaxRows;
+    int cached = detail::cuda_step_rmax_env_cache_ref().load(std::memory_order_relaxed);
+    if (cached == -2) {
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_STEP_RMAX");
+        cached = v ? parse_cuda_step_rmax_env(v) : -1;
+        detail::cuda_step_rmax_env_cache_ref().store(cached, std::memory_order_relaxed);
+    }
+    if (cached >= 0) return cached;
+    return std::clamp(cuda_detail::active_cuda_tier_defaults().cuda_step_rmax,
+                      kCudaStepR64MaxRows, kCudaStepWideMaxRows);
 #else
     return kCudaStepR64MaxRows;
 #endif

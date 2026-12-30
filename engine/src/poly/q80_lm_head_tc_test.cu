@@ -62,11 +62,29 @@ void test_policy_and_fit() {
     CHECK(!parse_cuda_q80_wide_tc_env(" 1"));
     CHECK(!parse_cuda_q80_wide_tc_env("true"));
 
-    // Atomic STRATA_CUDA_AUTOTUNE=0 rollback.
+    // Atomic STRATA_CUDA_AUTOTUNE=0 rollback and tri-state tier defaults.
     CHECK(!resolve_cuda_q80_wide_tc_env("1", false));
     CHECK(resolve_cuda_q80_wide_tc_env("1", true));
     CHECK(!resolve_cuda_q80_wide_tc_env("0", true));
     CHECK(!resolve_cuda_q80_wide_tc_env(nullptr, true));
+    CHECK(resolve_cuda_q80_wide_tc_env(nullptr, true, /*tier_default=*/true));
+    CHECK(resolve_cuda_q80_wide_tc_env("", true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_q80_wide_tc_env("0", true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_q80_wide_tc_env(nullptr, false, /*tier_default=*/true));
+
+    // Indexed wide TC fit guards (P2).
+    alignas(16) uint8_t wi_buf[64]{};
+    alignas(16) int32_t ids_buf[16]{};
+    alignas(16) uint8_t xi_buf[64]{};
+    alignas(16) float yi_buf[16]{};
+    CHECK(!cuda_q80_indexed_wide_tc_fit(wi_buf, ids_buf, xi_buf, yi_buf, 2048, 1063, 8));
+    CHECK(cuda_q80_indexed_wide_tc_fit(wi_buf, ids_buf, xi_buf, yi_buf, 2048, 1063, 9));
+    CHECK(cuda_q80_indexed_wide_tc_fit(wi_buf, ids_buf, xi_buf, yi_buf, 2048, 106299, 64));
+    CHECK(!cuda_q80_indexed_wide_tc_fit(wi_buf, ids_buf, xi_buf, yi_buf, 128, 1063, 64));   // n_in % 256 != 0
+    CHECK(!cuda_q80_indexed_wide_tc_fit(wi_buf + 2, ids_buf, xi_buf, yi_buf, 2048, 1063, 64));
+    CHECK(!cuda_q80_indexed_wide_tc_fit(wi_buf, ids_buf, xi_buf + 2, yi_buf, 2048, 1063, 64));
+    CHECK(!cuda_q80_indexed_wide_tc_fit(nullptr, ids_buf, xi_buf, yi_buf, 2048, 1063, 64));
+    CHECK(!cuda_q80_indexed_wide_tc_fit(wi_buf, nullptr, xi_buf, yi_buf, 2048, 1063, 64));
 
     // Fit guards.
     alignas(16) uint8_t w_buf[64]{};
@@ -216,6 +234,131 @@ void run_parity_case(int n_in, int n_out, int ncols, std::mt19937& rng, cudaStre
     cudaFree(d_y_ref);
 }
 
+void run_indexed_parity_case(int n_in, int vocab_rows, int count, int cols, std::mt19937& rng,
+                             cudaStream_t st, bool check_graph) {
+    const int nb = n_in / 32;
+    std::uniform_real_distribution<float> scale_dist(0.002f, 0.03f);
+    std::uniform_int_distribution<int> q_dist(-127, 127);
+
+    std::vector<Q80Host> hw(static_cast<size_t>(vocab_rows) * static_cast<size_t>(nb));
+    for (auto& blk : hw) {
+        blk.d = __float2half(scale_dist(rng));
+        for (int i = 0; i < 32; ++i) blk.qs[i] = static_cast<int8_t>(q_dist(rng));
+    }
+
+    // Unsorted + duplicate ids covering full vocab_rows range.
+    std::vector<int32_t> h_ids(static_cast<size_t>(count));
+    std::uniform_int_distribution<int> id_dist(0, vocab_rows - 1);
+    for (int i = 0; i < count; ++i) h_ids[static_cast<size_t>(i)] = id_dist(rng);
+    if (count >= 4) {
+        h_ids[0] = vocab_rows - 1;
+        h_ids[1] = 0;
+        h_ids[2] = h_ids[0];  // explicit duplicate
+    }
+
+    std::vector<float> hx(static_cast<size_t>(cols) * static_cast<size_t>(n_in));
+    std::uniform_real_distribution<float> x_dist(-1.5f, 1.5f);
+    for (float& v : hx) v = x_dist(rng);
+
+    const size_t y_elems = static_cast<size_t>(cols) * static_cast<size_t>(count);
+    constexpr size_t kCanary = 64;
+    constexpr float kCanaryVal = -54321.5f;
+
+    Q80Host* d_w = nullptr;
+    int32_t* d_ids = nullptr;
+    float *d_x = nullptr, *d_y = nullptr;
+    void* d_xq = nullptr;
+    const size_t xq_bytes = static_cast<size_t>(cols) * strata::kernels::native_q8_1_bytes(n_in);
+    ck(cudaMalloc(&d_w, hw.size() * sizeof(Q80Host)), "idx d_w");
+    ck(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "idx d_ids");
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "idx d_x");
+    ck(cudaMalloc(&d_xq, xq_bytes), "idx d_xq");
+    ck(cudaMalloc(&d_y, (y_elems + kCanary) * sizeof(float)), "idx d_y");
+
+    ck(cudaMemcpyAsync(d_w, hw.data(), hw.size() * sizeof(Q80Host), cudaMemcpyHostToDevice, st), "idx h2d w");
+    ck(cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st), "idx h2d ids");
+    ck(cudaMemcpyAsync(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, st), "idx h2d x");
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * cols, 1, st);
+
+    std::vector<float> y_init(y_elems + kCanary, kCanaryVal);
+    ck(cudaMemcpyAsync(d_y, y_init.data(), y_init.size() * sizeof(float), cudaMemcpyHostToDevice, st), "idx init y");
+
+    const bool launched = strata::poly::try_cuda_q80_indexed_wide_tc(d_w, d_ids, d_xq, d_y, n_in, count, cols, st);
+    CHECK(launched);
+
+    std::vector<float> hy(y_elems + kCanary);
+    std::vector<Q81Host> hxq(static_cast<size_t>(cols) * static_cast<size_t>(nb));
+    ck(cudaMemcpyAsync(hy.data(), d_y, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "idx d2h y");
+    ck(cudaMemcpyAsync(hxq.data(), d_xq, xq_bytes, cudaMemcpyDeviceToHost, st), "idx d2h xq");
+    ck(cudaStreamSynchronize(st), "idx sync");
+
+    bool canary_ok = true;
+    for (size_t i = 0; i < kCanary; ++i) {
+        if (hy[y_elems + i] != kCanaryVal) canary_ok = false;
+    }
+    CHECK(canary_ok);
+
+    // Exact FP64 reference across sampled cols & rows (including first/last/duplicate indices).
+    double max_abs_f64 = 0.0;
+    const int check_cols = std::min(cols, 8);
+    const int check_rows = std::min(count, 256);
+    for (int ci = 0; ci < check_cols; ++ci) {
+        const int c = (ci < 4) ? ci : (cols - 1 - (ci - 4));
+        if (c < 0 || c >= cols) continue;
+        for (int ri = 0; ri < check_rows; ++ri) {
+            const int r = (ri < 192) ? ri : (count - 1 - (ri - 192));
+            if (r < 0 || r >= count) continue;
+            const int src_row = h_ids[static_cast<size_t>(r)];
+            double acc = 0.0;
+            for (int b = 0; b < nb; ++b) {
+                const Q80Host& wb = hw[static_cast<size_t>(src_row) * static_cast<size_t>(nb) + static_cast<size_t>(b)];
+                const Q81Host& xb = hxq[static_cast<size_t>(c) * static_cast<size_t>(nb) + static_cast<size_t>(b)];
+                int s = 0;
+                for (int k = 0; k < 32; ++k) s += static_cast<int>(wb.qs[k]) * static_cast<int>(xb.qs[k]);
+                acc += static_cast<double>(__half2float(wb.d)) * static_cast<double>(__low2float(xb.ds)) *
+                       static_cast<double>(s);
+            }
+            const double got = static_cast<double>(hy[static_cast<size_t>(c) * static_cast<size_t>(count) +
+                                                      static_cast<size_t>(r)]);
+            max_abs_f64 = std::max(max_abs_f64, std::fabs(got - acc));
+        }
+    }
+    // Duplicate ids[0] == ids[2] must produce bit-identical outputs for every column.
+    if (count >= 4) {
+        for (int c = 0; c < cols; ++c) {
+            CHECK(hy[static_cast<size_t>(c) * static_cast<size_t>(count) + 0] ==
+                  hy[static_cast<size_t>(c) * static_cast<size_t>(count) + 2]);
+        }
+    }
+    std::printf("[q80_idx_wide_tc] K=%4d V=%5d cnt=%5d C=%3d: max_abs_f64=%.2e\n",
+                n_in, vocab_rows, count, cols, max_abs_f64);
+    CHECK(max_abs_f64 < 1e-3);
+
+    if (check_graph) {
+        ck(cudaMemsetAsync(d_y, 0, y_elems * sizeof(float), st), "idx zero y graph");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "idx cap begin");
+        const bool ok_cap = strata::poly::try_cuda_q80_indexed_wide_tc(d_w, d_ids, d_xq, d_y, n_in, count, cols, st);
+        ck(cudaStreamEndCapture(st, &graph), "idx cap end");
+        CHECK(ok_cap && graph != nullptr);
+        ck(cudaGraphInstantiate(&exec, graph, 0), "idx cap inst");
+        ck(cudaGraphLaunch(exec, st), "idx graph launch");
+        std::vector<float> hy_g(y_elems);
+        ck(cudaMemcpyAsync(hy_g.data(), d_y, y_elems * sizeof(float), cudaMemcpyDeviceToHost, st), "idx d2h graph");
+        ck(cudaStreamSynchronize(st), "idx sync graph");
+        CHECK(std::memcmp(hy_g.data(), hy.data(), y_elems * sizeof(float)) == 0);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+    }
+
+    cudaFree(d_w);
+    cudaFree(d_ids);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    cudaFree(d_y);
+}
+
 }  // namespace
 
 int main() {
@@ -256,24 +399,36 @@ int main() {
     run_parity_case(128, 65, 16, rng, st, true);
     run_parity_case(256, 130, 17, rng, st, false);
     run_parity_case(2048, 1000, 32, rng, st, true);
-    run_parity_case(2048, 1001, 33, rng, st, false);
+    run_parity_case(2048, 1001, 33, rng, st, true);
     run_parity_case(2048, 4096, 48, rng, st, true);
     run_parity_case(2048, 4097, 49, rng, st, false);
     run_parity_case(2048, 8192, 64, rng, st, true);
-    run_parity_case(2048, 8195, 128, rng, st, false);
+    run_parity_case(2048, 8195, 128, rng, st, true);
     run_parity_case(2048, 16384, 192, rng, st, true);
     run_parity_case(2048, 16384, 256, rng, st, true);
     run_parity_case(4096, 2048, 256, rng, st, false);  // d_proj shape at m=64 -> total_s=256
 
+    // P2: 1-pass indexed draft LM head (cols in {9, 17, 63, 64, 65}, odd count=1063, unsorted/duplicate ids, CUDA Graph).
+    run_indexed_parity_case(2048, 2048, 1063, 9, rng, st, false);
+    run_indexed_parity_case(2048, 2048, 1063, 17, rng, st, false);
+    run_indexed_parity_case(2048, 2048, 1063, 63, rng, st, false);
+    run_indexed_parity_case(2048, 4096, 1063, 64, rng, st, true);
+    run_indexed_parity_case(2048, 2048, 1063, 65, rng, st, true);
+
     // Unaligned device pointer rejection without launching.
     uint8_t* d_tmp = nullptr;
+    int32_t* d_ids_tmp = nullptr;
     float* d_y = nullptr;
     ck(cudaMalloc(&d_tmp, 4096), "tmp");
+    ck(cudaMalloc(&d_ids_tmp, 64 * sizeof(int32_t)), "tmp ids");
     ck(cudaMalloc(&d_y, 4096 * sizeof(float)), "tmp y");
     CHECK(!strata::poly::try_cuda_q80_wide_tc(d_tmp + 1, d_tmp, d_y, 128, 64, 16, st));
     CHECK(!strata::poly::try_cuda_q80_wide_tc(d_tmp, d_tmp + 2, d_y, 128, 64, 16, st));
     CHECK(!strata::poly::try_cuda_q80_wide_tc(d_tmp, d_tmp, d_y, 128, 64, 15, st));
+    CHECK(!strata::poly::try_cuda_q80_indexed_wide_tc(d_tmp + 2, d_ids_tmp, d_tmp, d_y, 2048, 64, 64, st));
+    CHECK(!strata::poly::try_cuda_q80_indexed_wide_tc(d_tmp, d_ids_tmp, d_tmp, d_y, 2048, 64, 8, st));
     cudaFree(d_tmp);
+    cudaFree(d_ids_tmp);
     cudaFree(d_y);
 
     strata::poly::cuda_q80_wide_tc_override(0);

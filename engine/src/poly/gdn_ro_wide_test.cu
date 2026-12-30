@@ -46,6 +46,10 @@ void test_policy_and_buckets() {
     static_assert(!parse_cuda_gdn_ro_wide_env("true"));
     static_assert(!resolve_cuda_gdn_ro_wide_env("1", false));
     static_assert(resolve_cuda_gdn_ro_wide_env("1", true));
+    static_assert(resolve_cuda_gdn_ro_wide_env(nullptr, true, true));
+    static_assert(resolve_cuda_gdn_ro_wide_env("", true, true));
+    static_assert(!resolve_cuda_gdn_ro_wide_env("0", true, true));
+    static_assert(!resolve_cuda_gdn_ro_wide_env(nullptr, false, true));
 
     static_assert(cuda_gdn_ro_wide_segs_bucket(0, 64) == 64);
     static_assert(cuda_gdn_ro_wide_segs_bucket(-1, 64) == 64);
@@ -694,6 +698,234 @@ void test_misaligned_fallbacks(std::mt19937& rng, cudaStream_t st) {
     cudaFree(d_ltst);
 }
 
+void test_lazy_commit_pingpong_zero_ulp(std::mt19937& rng, cudaStream_t st) {
+    using namespace strata::poly;
+    constexpr int n_layers = 2;
+    constexpr int n_segs = 16;
+    constexpr int m_ro = 3;
+    constexpr int total_rows = n_segs * m_ro;  // 48
+    constexpr int s_dim = 128, k_heads = 16, v_heads = 32;
+    constexpr int conv_heads = 2 * k_heads + v_heads;
+    constexpr int conv_dim = conv_heads * s_dim;
+    constexpr int d_inner = v_heads * s_dim;
+    constexpr int qg_stride = conv_dim + d_inner;
+    constexpr float eps = 1e-6f;
+    constexpr int n_steps = 3;  // step 0 (slot 0) -> step 1 (slot 1, graph) -> step 2 (slot 0, SAME graph)
+
+    const size_t past_n = static_cast<size_t>(3) * conv_dim;
+    const size_t s_n = static_cast<size_t>(v_heads) * s_dim * s_dim;
+    const size_t layer_n = past_n + s_n;
+    const size_t seq_n = static_cast<size_t>(n_layers) * layer_n;
+    const size_t st_floats = static_cast<size_t>(n_segs) * seq_n;
+    const size_t st_bytes = st_floats * sizeof(float);
+
+    auto up64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+    const size_t raw_f = up64(static_cast<size_t>(total_rows) * conv_dim);
+    const size_t qkv_f = up64(static_cast<size_t>(total_rows) * conv_dim);
+    const size_t ab_f = up64(static_cast<size_t>(total_rows) * v_heads);
+    const size_t per_layer_f = raw_f + qkv_f + 2u * ab_f;
+    const size_t stride_f = static_cast<size_t>(n_layers) * per_layer_f;
+
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::uniform_real_distribution<float> neg_dist(-0.3f, -0.02f);
+
+    std::vector<float> h_st0(st_floats);
+    for (float& v : h_st0) v = dist(rng);
+    std::vector<float> h_cw(static_cast<size_t>(n_layers) * conv_dim * 4u);
+    std::vector<float> h_dt(static_cast<size_t>(n_layers) * v_heads);
+    std::vector<float> h_a(static_cast<size_t>(n_layers) * v_heads);
+    std::vector<float> h_onorm(static_cast<size_t>(n_layers) * s_dim);
+    for (float& v : h_cw) v = dist(rng);
+    for (float& v : h_dt) v = dist(rng);
+    for (float& v : h_a) v = neg_dist(rng);
+    for (float& v : h_onorm) v = 1.0f + dist(rng);
+
+    const size_t step_qg_n = static_cast<size_t>(n_layers) * static_cast<size_t>(total_rows) * qg_stride;
+    const size_t step_ba_n = static_cast<size_t>(n_layers) * static_cast<size_t>(total_rows) * (2 * v_heads);
+    const size_t out_n = static_cast<size_t>(total_rows) * d_inner;
+
+    std::vector<std::vector<float>> h_qg(n_steps), h_ba(n_steps);
+    for (int t = 0; t < n_steps; ++t) {
+        h_qg[t].resize(step_qg_n);
+        h_ba[t].resize(step_ba_n);
+        for (float& v : h_qg[t]) v = dist(rng);
+        for (float& v : h_ba[t]) v = dist(rng);
+    }
+
+    // Heterogeneous keeps per step including 0, 1, 2, 3.
+    const int keeps[n_steps][n_segs] = {
+        {0, 1, 2, 3, 1, 0, 3, 2, 2, 1, 0, 3, 3, 2, 1, 0},
+        {3, 2, 1, 0, 2, 3, 0, 1, 1, 3, 2, 0, 0, 1, 3, 2},
+        {2, 0, 3, 1, 3, 1, 2, 0, 3, 2, 1, 2, 1, 0, 2, 3},
+    };
+
+    float *d_st_ref = nullptr, *d_st_lazy = nullptr;
+    float *d_qg = nullptr, *d_ba = nullptr, *d_cw = nullptr, *d_dt = nullptr, *d_a = nullptr, *d_onorm = nullptr;
+    float *d_out_ref = nullptr, *d_out_lazy = nullptr;
+    float *d_ro_ref = nullptr, *d_ro_lazy = nullptr;
+    Q4StepIndirectMeta *d_mref = nullptr, *d_mlazy = nullptr;
+    Q4BatchGdnRoLayer *d_lref = nullptr, *d_llazy0 = nullptr, *d_llazy1 = nullptr;
+
+    ck(cudaMalloc(&d_st_ref, st_bytes), "lz st_ref");
+    ck(cudaMalloc(&d_st_lazy, st_bytes), "lz st_lazy");
+    ck(cudaMalloc(&d_qg, step_qg_n * sizeof(float)), "lz qg");
+    ck(cudaMalloc(&d_ba, step_ba_n * sizeof(float)), "lz ba");
+    ck(cudaMalloc(&d_cw, h_cw.size() * sizeof(float)), "lz cw");
+    ck(cudaMalloc(&d_dt, h_dt.size() * sizeof(float)), "lz dt");
+    ck(cudaMalloc(&d_a, h_a.size() * sizeof(float)), "lz a");
+    ck(cudaMalloc(&d_onorm, h_onorm.size() * sizeof(float)), "lz onorm");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(n_layers) * out_n * sizeof(float)), "lz out_ref");
+    ck(cudaMalloc(&d_out_lazy, static_cast<size_t>(n_layers) * out_n * sizeof(float)), "lz out_lazy");
+    ck(cudaMalloc(&d_ro_ref, stride_f * sizeof(float)), "lz ro_ref");
+    ck(cudaMalloc(&d_ro_lazy, 2u * stride_f * sizeof(float)), "lz ro_lazy");
+    ck(cudaMalloc(&d_mref, sizeof(Q4StepIndirectMeta)), "lz mref");
+    ck(cudaMalloc(&d_mlazy, sizeof(Q4StepIndirectMeta)), "lz mlazy");
+    ck(cudaMalloc(&d_lref, static_cast<size_t>(n_layers) * sizeof(Q4BatchGdnRoLayer)), "lz lref");
+    ck(cudaMalloc(&d_llazy0, static_cast<size_t>(n_layers) * sizeof(Q4BatchGdnRoLayer)), "lz llazy0");
+    ck(cudaMalloc(&d_llazy1, static_cast<size_t>(n_layers) * sizeof(Q4BatchGdnRoLayer)), "lz llazy1");
+
+    ck(cudaMemcpyAsync(d_st_ref, h_st0.data(), st_bytes, cudaMemcpyHostToDevice, st), "lz h2d sr");
+    ck(cudaMemcpyAsync(d_st_lazy, h_st0.data(), st_bytes, cudaMemcpyHostToDevice, st), "lz h2d sl");
+    ck(cudaMemcpyAsync(d_cw, h_cw.data(), h_cw.size() * sizeof(float), cudaMemcpyHostToDevice, st), "lz h2d cw");
+    ck(cudaMemcpyAsync(d_dt, h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice, st), "lz h2d dt");
+    ck(cudaMemcpyAsync(d_a, h_a.data(), h_a.size() * sizeof(float), cudaMemcpyHostToDevice, st), "lz h2d a");
+    ck(cudaMemcpyAsync(d_onorm, h_onorm.data(), h_onorm.size() * sizeof(float), cudaMemcpyHostToDevice, st), "lz h2d on");
+
+    std::vector<Q4BatchGdnRoLayer> hl_ref(n_layers), hl_lz0(n_layers), hl_lz1(n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        const size_t base_off = static_cast<size_t>(l) * layer_n;
+        float* r0 = d_ro_ref + static_cast<size_t>(l) * per_layer_f;
+        float* z0 = d_ro_lazy + static_cast<size_t>(l) * per_layer_f;
+        hl_ref[l] = {base_off, base_off + past_n, r0, r0 + raw_f, r0 + raw_f + qkv_f, r0 + raw_f + qkv_f + ab_f};
+        hl_lz0[l] = {base_off, base_off + past_n, z0, z0 + raw_f, z0 + raw_f + qkv_f, z0 + raw_f + qkv_f + ab_f};
+        hl_lz1[l] = {base_off, base_off + past_n, z0 + stride_f, z0 + raw_f + stride_f,
+                     z0 + raw_f + qkv_f + stride_f, z0 + raw_f + qkv_f + ab_f + stride_f};
+    }
+    ck(cudaMemcpyAsync(d_lref, hl_ref.data(), hl_ref.size() * sizeof(Q4BatchGdnRoLayer), cudaMemcpyHostToDevice, st), "lz h2d lref");
+    ck(cudaMemcpyAsync(d_llazy0, hl_lz0.data(), hl_lz0.size() * sizeof(Q4BatchGdnRoLayer), cudaMemcpyHostToDevice, st), "lz h2d lz0");
+    ck(cudaMemcpyAsync(d_llazy1, hl_lz1.data(), hl_lz1.size() * sizeof(Q4BatchGdnRoLayer), cudaMemcpyHostToDevice, st), "lz h2d lz1");
+
+    cuda_gdn_ro_wide_override(1);
+    const int bucket = cuda_gdn_ro_wide_segs_bucket(n_segs, total_rows);
+
+    // Capture ONE CUDA Graph for the lazy-commit RO step and replay it across step 0 (slot 0),
+    // step 1 (prev=0 -> cur=1), and step 2 (prev=1 -> cur=0)!
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "lz cap begin");
+    for (int l = 0; l < n_layers; ++l) {
+        q4_gdn_decode_fused_seqs_ro_indirect(
+            d_qg + static_cast<size_t>(l) * static_cast<size_t>(total_rows) * qg_stride,
+            d_ba + static_cast<size_t>(l) * static_cast<size_t>(total_rows) * (2 * v_heads),
+            d_cw + static_cast<size_t>(l) * conv_dim * 4u, d_mlazy,
+            static_cast<ptrdiff_t>(hl_lz0[l].past_off), static_cast<ptrdiff_t>(hl_lz0[l].state_off),
+            hl_lz0[l].raw_qkv, hl_lz0[l].qkv, hl_lz0[l].alpha, hl_lz0[l].beta,
+            d_dt + static_cast<size_t>(l) * v_heads, d_a + static_cast<size_t>(l) * v_heads,
+            d_onorm + static_cast<size_t>(l) * s_dim,
+            d_out_lazy + static_cast<size_t>(l) * out_n, nullptr,
+            s_dim, v_heads, k_heads, total_rows, eps, st, false, bucket, stride_f);
+    }
+    ck(cudaStreamEndCapture(st, &graph), "lz cap end");
+    ck(cudaGraphInstantiate(&exec, graph, 0), "lz cap inst");
+
+    for (int step = 0; step < n_steps; ++step) {
+        ck(cudaMemcpyAsync(d_qg, h_qg[step].data(), step_qg_n * sizeof(float), cudaMemcpyHostToDevice, st), "lz h2d qg");
+        ck(cudaMemcpyAsync(d_ba, h_ba[step].data(), step_ba_n * sizeof(float), cudaMemcpyHostToDevice, st), "lz h2d ba");
+
+        Q4StepIndirectMeta mref{}, mlazy{};
+        mref.n_gdn_segs = n_segs;
+        mlazy.n_gdn_segs = n_segs;
+        const uint8_t cur_slot = static_cast<uint8_t>(step & 1);
+        const uint8_t prev_slot = static_cast<uint8_t>((step - 1) & 1);
+        mlazy.gdn_ro_slot = cur_slot;
+        mlazy.gdn_prev_ro_slot = (step > 0) ? prev_slot : 0u;
+        for (int s = 0; s < n_segs; ++s) {
+            mref.gdn_first[s] = mlazy.gdn_first[s] = static_cast<uint16_t>(s * m_ro);
+            mref.gdn_rows[s] = mlazy.gdn_rows[s] = m_ro;
+            mref.gdn_state_base[s] = d_st_ref + static_cast<size_t>(s) * seq_n;
+            mlazy.gdn_state_base[s] = d_st_lazy + static_cast<size_t>(s) * seq_n;
+            if (step > 0) {
+                mlazy.gdn_prev_first[s] = static_cast<uint16_t>(s * m_ro);
+                mlazy.gdn_prev_keep[s] = static_cast<uint8_t>(keeps[step - 1][s]);
+            }
+        }
+        ck(cudaMemcpyAsync(d_mref, &mref, sizeof(Q4StepIndirectMeta), cudaMemcpyHostToDevice, st), "lz h2d mref");
+        ck(cudaMemcpyAsync(d_mlazy, &mlazy, sizeof(Q4StepIndirectMeta), cudaMemcpyHostToDevice, st), "lz h2d mlazy");
+
+        // Reference: standard wide RO (no lazy) -> full commit (do_state=true, do_conv=true).
+        for (int l = 0; l < n_layers; ++l) {
+            q4_gdn_decode_fused_seqs_ro_indirect(
+                d_qg + static_cast<size_t>(l) * static_cast<size_t>(total_rows) * qg_stride,
+                d_ba + static_cast<size_t>(l) * static_cast<size_t>(total_rows) * (2 * v_heads),
+                d_cw + static_cast<size_t>(l) * conv_dim * 4u, d_mref,
+                static_cast<ptrdiff_t>(hl_ref[l].past_off), static_cast<ptrdiff_t>(hl_ref[l].state_off),
+                hl_ref[l].raw_qkv, hl_ref[l].qkv, hl_ref[l].alpha, hl_ref[l].beta,
+                d_dt + static_cast<size_t>(l) * v_heads, d_a + static_cast<size_t>(l) * v_heads,
+                d_onorm + static_cast<size_t>(l) * s_dim,
+                d_out_ref + static_cast<size_t>(l) * out_n, nullptr,
+                s_dim, v_heads, k_heads, total_rows, eps, st, false, bucket, 0u);
+        }
+
+        // Candidate P6: replay the ONE captured ping-pong lazy-commit graph!
+        ck(cudaGraphLaunch(exec, st), "lz graph launch");
+
+        // Verify 0-ULP bit-exact output parity on step `step` across all layers!
+        std::vector<float> oref(static_cast<size_t>(n_layers) * out_n), olz(static_cast<size_t>(n_layers) * out_n);
+        ck(cudaMemcpyAsync(oref.data(), d_out_ref, oref.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "lz d2h oref");
+        ck(cudaMemcpyAsync(olz.data(), d_out_lazy, olz.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "lz d2h olz");
+        ck(cudaStreamSynchronize(st), "lz sync step");
+        CHECK(std::memcmp(oref.data(), olz.data(), oref.size() * sizeof(float)) == 0);
+
+        // Commit step `step`:
+        // - Ref: full commit (do_state=true, do_conv=true).
+        // - Lazy: conv_only (do_state=false, do_conv=true) on cur_slot; after final step, also flush state_only!
+        Q4BatchCommitSegs cref{}, clazy{};
+        for (int s = 0; s < n_segs; ++s) {
+            cref.first[s] = clazy.first[s] = s * m_ro;
+            cref.keep[s] = clazy.keep[s] = keeps[step][s];
+            cref.state_base[s] = d_st_ref + static_cast<size_t>(s) * seq_n;
+            clazy.state_base[s] = d_st_lazy + static_cast<size_t>(s) * seq_n;
+        }
+        cref.n_segs = clazy.n_segs = n_segs;
+        q4_gdn_commit_segs_all_layers(d_lref, n_layers, cref, s_dim, v_heads, k_heads, st, false, true, true);
+        const Q4BatchGdnRoLayer* d_lz_cur = cur_slot ? d_llazy1 : d_llazy0;
+        q4_gdn_commit_segs_all_layers(d_lz_cur, n_layers, clazy, s_dim, v_heads, k_heads, st, false, false, true);
+        if (step == n_steps - 1) {
+            // Eager state_only flush (same path as flush_pending_lazy_gdn_commit()).
+            q4_gdn_commit_segs_all_layers(d_lz_cur, n_layers, clazy, s_dim, v_heads, k_heads, st, false, true, false);
+        }
+    }
+
+    // Verify 0-ULP bit-exact parity across the ENTIRE final committed state (past + S)!
+    std::vector<float> sref(st_floats), slz(st_floats);
+    ck(cudaMemcpyAsync(sref.data(), d_st_ref, st_bytes, cudaMemcpyDeviceToHost, st), "lz d2h sref");
+    ck(cudaMemcpyAsync(slz.data(), d_st_lazy, st_bytes, cudaMemcpyDeviceToHost, st), "lz d2h slz");
+    ck(cudaStreamSynchronize(st), "lz sync final");
+    CHECK(std::memcmp(sref.data(), slz.data(), st_bytes) == 0);
+    std::printf("[gdn_lazy_commit] 3-step ping-pong (1 graph, 0-ULP FP32): bit_exact=%d\n",
+                std::memcmp(sref.data(), slz.data(), st_bytes) == 0 ? 1 : 0);
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaFree(d_st_ref);
+    cudaFree(d_st_lazy);
+    cudaFree(d_qg);
+    cudaFree(d_ba);
+    cudaFree(d_cw);
+    cudaFree(d_dt);
+    cudaFree(d_a);
+    cudaFree(d_onorm);
+    cudaFree(d_out_ref);
+    cudaFree(d_out_lazy);
+    cudaFree(d_ro_ref);
+    cudaFree(d_ro_lazy);
+    cudaFree(d_mref);
+    cudaFree(d_mlazy);
+    cudaFree(d_lref);
+    cudaFree(d_llazy0);
+    cudaFree(d_llazy1);
+}
+
 }  // namespace
 
 int main() {
@@ -733,6 +965,9 @@ int main() {
 
     // 5. Misaligned pointer fallback safety (both host-launcher and device-side scalar fallbacks).
     test_misaligned_fallbacks(rng, st);
+
+    // 6. P6: 0-ULP bit-exact ping-pong lazy GDN commit + conv_only/state_only split + 1-graph replay.
+    test_lazy_commit_pingpong_zero_ulp(rng, st);
 
     strata::poly::cuda_gdn_ro_wide_override(-1);
     cudaStreamDestroy(st);

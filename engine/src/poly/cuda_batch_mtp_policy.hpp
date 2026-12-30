@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 
 namespace strata::poly {
 
@@ -68,11 +69,22 @@ inline constexpr CudaBatchMtpConfig parse_cuda_batch_mtp_k_env(const char* raw) 
 }
 
 /// Resolves effective CUDA chained Batch MTP configuration.
-/// When `autotune_enabled` is false (STRATA_CUDA_AUTOTUNE=0), forces {kOff, 1} for instant rollback.
+/// - When `autotune_enabled` is false (STRATA_CUDA_AUTOTUNE=0), forces {kOff, 1} for instant rollback.
+/// - Explicit non-empty `raw_env` (after ASCII whitespace trim) overrides `tier_k_mode` strictly.
+/// - When `raw_env` is null/empty/whitespace, `tier_k_mode == 2` maps to {kAuto, 3}, else {kOff, 1}.
 inline constexpr CudaBatchMtpConfig resolve_cuda_batch_mtp_config(const char* raw_env,
-                                                                  bool autotune_enabled) noexcept {
+                                                                  bool autotune_enabled,
+                                                                  int tier_k_mode = 0) noexcept {
     if (!autotune_enabled) return {};
-    return parse_cuda_batch_mtp_k_env(raw_env);
+    if (raw_env) {
+        const char* p = raw_env;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (*p != '\0') return parse_cuda_batch_mtp_k_env(raw_env);
+    }
+    if (tier_k_mode == static_cast<int>(CudaBatchMtpMode::kAuto)) {
+        return {CudaBatchMtpMode::kAuto, 3};
+    }
+    return {};
 }
 
 /// Strict parser for STRATA_CUDA_BATCH_MTP_WIDE: active iff exact "1".
@@ -80,16 +92,21 @@ inline constexpr bool parse_cuda_batch_mtp_wide_env(const char* raw) noexcept {
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
-/// Pure resolver for STRATA_CUDA_BATCH_MTP_WIDE honoring STRATA_CUDA_AUTOTUNE=0 atomic rollback.
+/// Pure tri-state resolver for STRATA_CUDA_BATCH_MTP_WIDE honoring STRATA_CUDA_AUTOTUNE=0 atomic rollback.
 inline constexpr bool resolve_cuda_batch_mtp_wide_enabled(const char* raw_env,
-                                                          bool autotune_enabled) noexcept {
-    return autotune_enabled && parse_cuda_batch_mtp_wide_env(raw_env);
+                                                          bool autotune_enabled,
+                                                          bool tier_default = false) noexcept {
+    if (!autotune_enabled) return false;
+    if (raw_env && *raw_env) return parse_cuda_batch_mtp_wide_env(raw_env);
+    return tier_default;
 }
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 
 inline void cuda_batch_mtp_wide_override(int mode) noexcept { (void) mode; }
+
+inline void cuda_batch_mtp_wide_reset_env_cache_for_test() noexcept {}
 
 inline bool cuda_batch_mtp_wide_enabled() noexcept { return false; }
 
@@ -100,21 +117,36 @@ inline std::atomic<int>& cuda_batch_mtp_wide_override_ref() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
 }
+inline std::atomic<int>& cuda_batch_mtp_wide_env_cache_ref() noexcept {
+    static std::atomic<int> c{-2};  // -2 = uninit, -1 = unset/empty, 0 = explicit off, 1 = explicit on
+    return c;
+}
 }  // namespace detail
 
-/// Test override for STRATA_CUDA_BATCH_MTP_WIDE: -1 = read env, 0 = force OFF, 1 = force ON on CUDA.
+/// Test override for STRATA_CUDA_BATCH_MTP_WIDE: -1 = read env + tier default, 0 = force OFF, 1 = force ON on CUDA.
 inline void cuda_batch_mtp_wide_override(int mode) noexcept {
     detail::cuda_batch_mtp_wide_override_ref().store(mode, std::memory_order_relaxed);
 }
 
-/// True on CUDA when STRATA_CUDA_BATCH_MTP_WIDE=1 (default OFF; forced OFF when STRATA_CUDA_AUTOTUNE=0),
-/// unless overridden via cuda_batch_mtp_wide_override().
+/// Resets cached STRATA_CUDA_BATCH_MTP_WIDE env state for unit tests mutating process environment variables.
+inline void cuda_batch_mtp_wide_reset_env_cache_for_test() noexcept {
+    detail::cuda_batch_mtp_wide_env_cache_ref().store(-2, std::memory_order_relaxed);
+}
+
+/// True on CUDA when STRATA_CUDA_BATCH_MTP_WIDE=1 or active tier defaults enable it (default ON on verified
+/// sm120-96g-linux; forced OFF when STRATA_CUDA_AUTOTUNE=0; explicit env 0/1 overrides tier default).
 inline bool cuda_batch_mtp_wide_enabled() noexcept {
     const int ov = detail::cuda_batch_mtp_wide_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    static const bool env = parse_cuda_batch_mtp_wide_env(strata::poly::env::env_str("STRATA_CUDA_BATCH_MTP_WIDE"));
-    return env;
+    int tri = detail::cuda_batch_mtp_wide_env_cache_ref().load(std::memory_order_relaxed);
+    if (tri == -2) {
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_CUDA_BATCH_MTP_WIDE");
+        tri = v ? (parse_cuda_batch_mtp_wide_env(v) ? 1 : 0) : -1;
+        detail::cuda_batch_mtp_wide_env_cache_ref().store(tri, std::memory_order_relaxed);
+    }
+    if (tri >= 0) return tri != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_batch_mtp_wide;
 }
 
 #endif
@@ -132,7 +164,7 @@ inline constexpr int compute_cuda_batch_mtp_k(CudaBatchMtpConfig cfg, int active
     if (cfg.mode == CudaBatchMtpMode::kFixed) {
         want_k = std::clamp(cfg.fixed_k, 1, 3);
     } else if (wide_auto_nvfp4) {
-        if (active_slots <= 16) want_k = 3;
+        if (active_slots <= 32) want_k = 3;
         else if (active_slots <= 64) want_k = 2;
         else want_k = 1;
     } else {
@@ -186,12 +218,25 @@ inline constexpr int next_keep_multi_draft_chunk(int remaining, int max_bucket =
     return 1;
 }
 
-/// 2-hit CUDA Graph capture gate for wide indirect steps and draft rows (opt-in STRATA_CUDA_BATCH_MTP_WIDE=1).
+/// Bounded map pruner for deferred CUDA Graph capture hit tables (`step_wkey_hits_`, `draft_rows_graph_seen_`,
+/// `draft_chain_gkey_hits_`): evicts entries below `min_keep` once `hits.size() >= cap` (clearing if still full).
+template <class Map, class Key>
+inline void prune_deferred_gkey_hits(Map& hits, const Key& key, size_t cap, uint32_t min_keep) {
+    if (hits.size() < cap || hits.count(key)) return;
+    for (auto it = hits.begin(); it != hits.end();) {
+        it = (it->second < min_keep) ? hits.erase(it) : std::next(it);
+    }
+    if (hits.size() >= cap) hits.clear();
+}
+
+/// Multi-hit CUDA Graph capture gate for wide indirect steps and draft rows (default `min_hits = 2u`;
+/// `step_multi`/`step_batch` pass `3u` to avoid capturing transient 2-hit ramp-down shapes).
 /// Returns true iff graph capture should be deferred on this call (run eager instead of capturing/evicting).
 inline constexpr bool cuda_batch_mtp_wide_defer_graph_capture(bool wide_enabled, bool is_indirect,
                                                               bool already_cached,
-                                                              uint32_t hit_count_after_inc) noexcept {
-    return wide_enabled && is_indirect && !already_cached && (hit_count_after_inc < 2u);
+                                                              uint32_t hit_count_after_inc,
+                                                              uint32_t min_hits = 2u) noexcept {
+    return wide_enabled && is_indirect && !already_cached && (hit_count_after_inc < min_hits);
 }
 
 }  // namespace strata::poly

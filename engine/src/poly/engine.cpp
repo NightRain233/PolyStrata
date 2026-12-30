@@ -13916,7 +13916,7 @@ void Engine::follow(int written) {
     // card_far_ or the doorbell: the calls routed on the card counted their picks on the card (moe_card()).  The
     // doorbell counts only in the calls that rang (bell_counts_): with every expert in VRAM it never does, and this
     // copy, which waits for the card, would hold every token's launches until the one before it is done.
-    if ((card_far_ || bell_counts_) && d_use_) {
+    if (!all_cached() && (card_far_ || bell_counts_) && d_use_) {
         bell_counts_ = false;
         const size_t count = layers_.size() * ne;
         int32_t* const dst = use_d2h_buf(count);
@@ -13929,6 +13929,8 @@ void Engine::follow(int written) {
             use_[i] += dst[i];
             if (n_swap_ > 0 && i < recent_.size()) recent_[i] += (float) dst[i];
         }
+    } else if (all_cached()) {
+        bell_counts_ = false;
     }
     reclaim_retiring_mirrors(-1);
 #endif
@@ -14793,8 +14795,9 @@ void Engine::load(const Options& o) {
 #endif
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    cuda_batch_mtp_cfg_ =
-        poly::resolve_cuda_batch_mtp_config(env::env_str("STRATA_CUDA_BATCH_MTP_K"), cuda_detail::cuda_autotune_enabled());
+    cuda_batch_mtp_cfg_ = poly::resolve_cuda_batch_mtp_config(
+        env::env_str("STRATA_CUDA_BATCH_MTP_K"), cuda_detail::cuda_autotune_enabled(),
+        cuda_detail::active_cuda_tier_defaults().cuda_batch_mtp_k_mode);
     cuda_batch_mtp_min_prob_ =
         cuda_batch_mtp_cfg_.enabled()
             ? parse_batch_mtp_min_prob_env(env::env_str("STRATA_CUDA_BATCH_MTP_MIN_PROB"), 0.0f)
@@ -15524,6 +15527,9 @@ void Engine::load(const Options& o) {
                          opt_.prompt_batch);
         }
         on_cuda_tier_defaults_settled();
+        cuda_batch_mtp_cfg_ = poly::resolve_cuda_batch_mtp_config(
+            env::env_str("STRATA_CUDA_BATCH_MTP_K"), autotune, final_d.cuda_batch_mtp_k_mode);
+        if (!cuda_batch_mtp_cfg_.enabled()) cuda_batch_mtp_min_prob_ = 0.0f;
         demote_reclaim_ = resolve_demote_reclaim_enabled();
 #if !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
         const bool prev_stage_lend = stage_lend_decode_;
@@ -16846,7 +16852,14 @@ void Engine::alloc() {
     const size_t dh = (size_t) draft_h_floats();
     state_n_ = rec_n_ + (draft_ ? dh : 0);
     state_dev_n_ = rec_dev_n_ + (draft_ ? dh : 0);
-    const bool shared_hn_scratch = env::env_flag_default("STRATA_POLY_SHARED_HN_SCRATCH", false);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool shared_hn_default =
+        cuda_detail::cuda_autotune_enabled() && cuda_detail::active_cuda_tier_defaults().shared_hn_scratch;
+#else
+    constexpr bool shared_hn_default = false;
+#endif
+    const bool shared_hn_scratch = env::env_flag_default("STRATA_POLY_SHARED_HN_SCRATCH", shared_hn_default);
     per_seq_hn_rows_ = poly::compute_per_seq_hn_rows(shared_hn_scratch, draft_, rows_, opt_.window,
                                                      tree16_window_cap());
     const size_t state_floats = state_dev_n_ + (draft_ ? (size_t) per_seq_hn_rows_ * dh : 0);
@@ -17751,6 +17764,7 @@ void Engine::reset() {
         clear_fused_draft();
     }
     OnCard here(device_, split_);
+    flush_pending_arch_state();
     if (!in_kv_reclaim_hook_) reset_win_deferred_picks();
 #if defined(STRATA_POLY_HAS_KV_COW)
     if (kv_cow_pfx_) {
@@ -17809,6 +17823,7 @@ void Engine::refreeze_experts() {
 void Engine::save_state(uint8_t* dst) {
     PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -17841,6 +17856,7 @@ void Engine::save_state(uint8_t* dst) {
 
 void Engine::save_raw_state(uint8_t* dst) {
     OnCard here(device_, split_);
+    flush_pending_arch_state();
     heal_draft_gap();
     const size_t raw_bytes = card_raw_state_bytes();
     if (h_state_bytes_ < raw_bytes) {
@@ -26132,6 +26148,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         throw std::logic_error("step_windows: total rows exceed step_windows_max_rows()");
 
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -26776,6 +26793,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         ro_verify_ = true;
 #endif
     }
+    if (!step_ro_verify_) flush_pending_arch_state();
     on_before_step(seqs, n, is_multi || any_guess);
     struct StepTapAbortGuard {
         Engine& e;
@@ -27253,6 +27271,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         if (zero_copy_swap_active && !use_indirect_wkey) {
             whole = false;
         }
+        if (!use_indirect_wkey) flush_pending_arch_state();
         if (!whole) {
             // Zero-copy state swaps require indirect graph metadata so step_passes_ never bakes Seq::state pointers.
         } else if (use_indirect_wkey) {
@@ -27635,14 +27654,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
         bool defer_capture = false;
         if (poly::cuda_batch_mtp_wide_enabled() && use_indirect_wkey && !has_cached_pass) {
-            if (step_wkey_hits_.size() >= 1024u && !step_wkey_hits_.count(wkey)) {
-                for (auto it = step_wkey_hits_.begin(); it != step_wkey_hits_.end();) {
-                    it = (it->second < 2u) ? step_wkey_hits_.erase(it) : std::next(it);
-                }
-                if (step_wkey_hits_.size() >= 1024u) step_wkey_hits_.clear();
-            }
+            poly::prune_deferred_gkey_hits(step_wkey_hits_, wkey, 1024u, 3u);
             defer_capture =
-                poly::cuda_batch_mtp_wide_defer_graph_capture(true, true, false, ++step_wkey_hits_[wkey]);
+                poly::cuda_batch_mtp_wide_defer_graph_capture(true, true, false, ++step_wkey_hits_[wkey], 3u);
         }
 #else
         constexpr bool defer_capture = false;
@@ -27690,6 +27704,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 }
             }
         }
+#if !defined(STRATA_GPU_SYCL)
+        if (use_indirect_wkey) on_step_indirect_launched();
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
         if (!next_) out_done[0] = out_done[1] = true;
@@ -27697,6 +27714,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         }
 #endif
     }
+    if (!whole) flush_pending_arch_state();
     bool direct_bell = false;
 #if defined(STRATA_GPU_METAL)
     if (!whole && card && batch_heads() && !tail_by_rows()) {
@@ -28927,6 +28945,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         } else
 #endif
         {
+            flush_pending_arch_state();
             for (int i = 0; i < R; ++i) {
                 pos_ = at[(size_t) i];
                 wkey.push_back(rseq[(size_t) i]);
@@ -28962,42 +28981,63 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             }
             logits_rows(0, R);
         };
-        constexpr size_t kMaxBatchStepGraphs = 64;
-        if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxBatchStepGraphs) {
-            auto victim_it = step_passes_.end();
-            uint64_t oldest = UINT64_MAX;
-            for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
-                const auto u = step_used_.find(it->second);
-                const uint64_t seen = u != step_used_.end() ? u->second : 0;
-                if (seen < oldest) {
-                    oldest = seen;
-                    victim_it = it;
+        const auto sit = step_passes_.find(wkey);
+        const bool has_cached_pass = (sit != step_passes_.end() && sit->second != nullptr);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        bool defer_capture = false;
+        if (poly::cuda_batch_mtp_wide_enabled() && use_indirect_wkey && !has_cached_pass) {
+            poly::prune_deferred_gkey_hits(step_wkey_hits_, wkey, 1024u, 3u);
+            defer_capture =
+                poly::cuda_batch_mtp_wide_defer_graph_capture(true, true, false, ++step_wkey_hits_[wkey], 3u);
+        }
+#else
+        constexpr bool defer_capture = false;
+#endif
+        if (defer_capture) {
+            whole_work();
+            ++step_unrecorded_;
+        } else {
+            constexpr size_t kMaxBatchStepGraphs = 64;
+            if (!has_cached_pass && step_passes_.size() >= kMaxBatchStepGraphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it != step_passes_.end()) {
+                    void* g = victim_it->second;
+                    step_wkey_hits_.erase(victim_it->first);
+                    step_passes_.erase(victim_it);
+                    graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                    step_used_.erase(g);
+                    rec_made_.erase(g);
+                    phase_prof_unregister_graph_work(g);
+                    ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step_batch recording");
+                    ++step_dropped_;
                 }
             }
-            if (victim_it != step_passes_.end()) {
-                void* g = victim_it->second;
-                step_wkey_hits_.erase(victim_it->first);
-                step_passes_.erase(victim_it);
-                graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
-                step_used_.erase(g);
-                rec_made_.erase(g);
-                phase_prof_unregister_graph_work(g);
-                ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step_batch recording");
-                ++step_dropped_;
+            void*& pass = step_passes_[wkey];
+            if (!pass) pass = record(whole_work);
+            if (pass) {
+                step_used_[pass] = step_no_;
+                on_graph_launch();
+                launch_graph(pass, "step_batch graph");
+                if (bell_) bell_pending_ = true;
             }
         }
-        void*& pass = step_passes_[wkey];
-        if (!pass) pass = record(whole_work);
-        if (pass) {
-            step_used_[pass] = step_no_;
-            on_graph_launch();
-            launch_graph(pass, "step_batch graph");
-            if (bell_) bell_pending_ = true;
-        }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (use_indirect_wkey) on_step_indirect_launched();
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
         if (bell_) bell_serve();
     } else {
+        flush_pending_arch_state();
         for (int il = lo_; il < hi_; il = next_layer(il)) {
             Layer& L = layers_[(size_t) il];
             rows_of_ = rows.data();
@@ -30295,6 +30335,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     topk_active_ = false;
     eval_topk_active_ = false;
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -30443,6 +30484,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     if (!opt_.all_logits) throw std::logic_error("eval_all_logits requires Options::all_logits");
     if (n > rows_) throw std::logic_error("eval_all_logits takes 1 to max_rows() tokens");
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -30712,6 +30754,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
 
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -33641,6 +33684,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
         throw std::logic_error("window: a step's rows are not kept yet (keep_step())");
     }
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -33964,6 +34008,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     if (t < 1 || t > cap) throw std::logic_error("burst_window: t out of range");
     if (next_ || split_) throw std::logic_error("burst_window: single-card only");
     OnCard here(device_, split_);
+    flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif

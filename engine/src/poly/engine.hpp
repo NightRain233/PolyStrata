@@ -2014,6 +2014,11 @@ protected:
     /// Called once after settled CUDA hardware-tier defaults are published (post-fill_expert_cache(),
     /// outside CUDA Graph capture) so architectures can prepare kernels newly enabled by tier defaults.
     virtual void on_cuda_tier_defaults_settled() {}
+    /// Flush any deferred architecture-private recurrent state (e.g. lazy GDN state commits) before
+    /// state-observing, state-mutating, or non-RO forward passes.
+    virtual void flush_pending_arch_state() {}
+    /// Commit deferred architecture state that was folded into the just-launched indirect step pass.
+    virtual void on_step_indirect_launched() noexcept {}
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }

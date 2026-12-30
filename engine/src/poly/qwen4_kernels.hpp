@@ -1724,6 +1724,10 @@ struct Q4StepIndirectMeta {
     float*   gdn_state_base[kMaxSegs] = {};   ///< seq_state(s, state_)
     float*   gdn_snap_base[kMaxSegs] = {};    ///< rows_of_[first].snap (or nullptr)
     QsaSegRowMap row_chunks[kRowChunks] = {}; ///< 4 x 64 B: row_chunks[c].slot[r] = seq for row (64*c + r)
+    uint8_t  gdn_ro_slot = 0;                 ///< current step RO stash ping-pong slot (0 or 1)
+    uint8_t  gdn_prev_ro_slot = 0;            ///< pending lazy-commit RO stash slot (0 or 1)
+    uint16_t gdn_prev_first[kMaxSegs] = {};   ///< previous step RO starting row for segment sg
+    uint8_t  gdn_prev_keep[kMaxSegs] = {};    ///< previous step kept count (0 = skip lazy commit)
 };
 
 /// Multi-sequence descriptor for fused GDN decode across concurrent batch slots (1 or 2 rows per seq + optional snap).
@@ -1895,8 +1899,10 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
                                  float eps, void* stream, bool state_bf16 = false);
 
 /// Single-launch commit of ALL GDN layers across ALL batch segments with exact per-segment keep[sg] (0 = no-op).
+/// `do_state` / `do_conv` allow splitting conv-only commit (at keep_step_multi) from state-only flush (on lazy commit boundaries).
 void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_layers, const Q4BatchCommitSegs& segs,
-                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16 = false);
+                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16 = false,
+                                   bool do_state = true, bool do_conv = true);
 
 /// Read-only multi-sequence PLE dilated causal conv + SiLU + residual add (never mutates per-slot ple_hist).
 void q4_ple_conv_res_segs_ro(const float* conv_in, const float* gated, const float* w_conv, const SeqStates& seqs,
@@ -1920,14 +1926,16 @@ void q4_gdn_decode_fused_seqs_indirect(const float* qkv_gate, const float* beta_
                                        float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                                        float eps, void* stream, bool state_bf16 = false);
 
-/// Device-indirect read-only multi-sequence fused GDN verify (0-ULP identical math; never mutates past/state).
+/// Device-indirect read-only multi-sequence fused GDN verify (0-ULP identical math; never mutates past/state unless
+/// `ro_slot_stride_f > 0`, which enables ping-pong 0-ULP FP32 fused lazy commit of `d_meta->gdn_prev_*` in the same pass).
 /// Optional `max_segs > 0` caps static `grid.y` to `min(max_segs, total_rows)` (for active sequence upper bound or bucketed wide indirect graphs).
 void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                           const Q4StepIndirectMeta* d_meta, ptrdiff_t past_off, ptrdiff_t state_off,
                                           float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                           const float* dt, const float* a, const float* o_norm,
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream, bool state_bf16 = false, int max_segs = 0);
+                                          float eps, void* stream, bool state_bf16 = false, int max_segs = 0,
+                                          size_t ro_slot_stride_f = 0);
 
 /// Device-indirect multi-sequence PLE dilated causal conv1d + SiLU + residual add (supports up to
 /// Q4StepIndirectMeta::kMaxSegs segments and optional FP32 snapshots via `d_meta`).

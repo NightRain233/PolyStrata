@@ -12,6 +12,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace strata::poly {
 
@@ -72,7 +73,7 @@ public:
                     {
                         std::lock_guard<std::mutex> plk(pause_mu_);
                     }
-                    pause_cv_.notify_one();
+                    pause_cv_.notify_all();
                 }
                 return;
             }
@@ -118,10 +119,12 @@ public:
     // one chunk while warmed pages remain hot in Standby RAM.
     // Optional thread_scope_fn runs once on the warmer thread at entry; if it returns an RAII guard
     // object, that guard stays alive for the lifetime of the warmer thread.
+    // Optional n_threads > 1 (non-release high-RAM mode only) splits [base, base + total) across
+    // up to 16 disjoint page-aligned slices warmed concurrently so PTE population finishes in milliseconds.
     template <class WillNeedFn, class ReleaseChunkFn, class ThreadScopeFn = std::nullptr_t>
     bool start(const uint8_t* base, size_t total, size_t page_bytes, size_t chunk_bytes,
                WillNeedFn willneed_fn, ReleaseChunkFn release_chunk_fn,
-               ThreadScopeFn thread_scope_fn = nullptr) {
+               ThreadScopeFn thread_scope_fn = nullptr, int n_threads = 1) {
         if (!base || total == 0 || page_bytes == 0 || chunk_bytes == 0) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (thread_.joinable()) {
@@ -132,8 +135,11 @@ public:
         completed_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_seq_cst);
         const bool release_chunks = has_span_fn(release_chunk_fn);
+        const int clamped_threads = (!release_chunks && n_threads > 1 && total >= page_bytes * 64u)
+                                        ? std::min<int>({n_threads, 16, static_cast<int>(std::min<size_t>(16u, total / page_bytes))})
+                                        : 1;
         try {
-            thread_ = std::thread([this, base, total, page_bytes, chunk_bytes, release_chunks,
+            thread_ = std::thread([this, base, total, page_bytes, chunk_bytes, release_chunks, clamped_threads,
                                    willneed = std::move(willneed_fn),
                                    release = std::move(release_chunk_fn),
                                    thread_scope = std::move(thread_scope_fn)]() mutable {
@@ -169,13 +175,101 @@ public:
                     });
                 };
 
+                constexpr size_t kStopCheckPages = 64;
+                if (clamped_threads > 1) {
+                    const size_t total_pages = (total + page_bytes - 1u) / page_bytes;
+                    const auto slice_off = [&](int idx) noexcept -> size_t {
+                        if (idx <= 0) return 0u;
+                        if (idx >= clamped_threads) return total;
+                        const size_t pg_idx = (static_cast<size_t>(idx) * total_pages) / static_cast<size_t>(clamped_threads);
+                        return std::min(total, saturating_mul_sz(pg_idx, page_bytes));
+                    };
+                    std::atomic<bool> any_stopped{false};
+                    auto warm_slice = [&](size_t s_begin, size_t s_end) {
+                        const volatile uint8_t* vbase = base;
+                        uint8_t acc = 0;
+                        bool stopped_early = false;
+                        for (size_t off = s_begin; off < s_end; off += chunk_bytes) {
+                            wait_if_paused();
+                            if (stop_.load(std::memory_order_acquire)) {
+                                stopped_early = true;
+                                break;
+                            }
+                            const size_t len = std::min(chunk_bytes, s_end - off);
+                            invoke_span_fn(willneed, base + off, len);
+
+                            size_t touched_in_chunk = 0;
+                            size_t page_idx = 0;
+                            bool stopped = false;
+                            for (size_t i = 0; i < len; i += page_bytes, ++page_idx) {
+                                if ((page_idx & (kStopCheckPages - 1)) == 0) {
+                                    wait_if_paused();
+                                    if (stop_.load(std::memory_order_acquire)) {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                                acc ^= vbase[off + i];
+                                touched_in_chunk = (len - i > page_bytes) ? (i + page_bytes) : len;
+                            }
+                            if (!stopped && len > 0) {
+                                acc ^= vbase[off + len - 1];
+                                touched_in_chunk = len;
+                            }
+                            if (touched_in_chunk > 0) {
+                                note_touched(touched_in_chunk, total);
+                            }
+                            if (stopped || stop_.load(std::memory_order_acquire)) {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
+                        if (stopped_early) any_stopped.store(true, std::memory_order_release);
+                        volatile uint8_t sink = acc;
+                        (void) sink;
+                    };
+
+                    std::vector<std::thread> helpers;
+                    helpers.reserve(static_cast<size_t>(clamped_threads - 1));
+                    struct HelperJoinGuard {
+                        std::vector<std::thread>& ts;
+                        ~HelperJoinGuard() {
+                            for (std::thread& th : ts) {
+                                if (th.joinable()) th.join();
+                            }
+                        }
+                    } join_helpers{helpers};
+
+                    size_t fallback_begin = total;
+                    for (int t = 1; t < clamped_threads; ++t) {
+                        const size_t sb = slice_off(t);
+                        const size_t se = slice_off(t + 1);
+                        if (sb >= se) continue;
+                        try {
+                            helpers.emplace_back([&, sb, se]() { warm_slice(sb, se); });
+                        } catch (...) {
+                            fallback_begin = sb;
+                            break;
+                        }
+                    }
+                    warm_slice(slice_off(0), slice_off(1));
+                    if (fallback_begin < total) warm_slice(fallback_begin, total);
+                    for (std::thread& th : helpers) {
+                        if (th.joinable()) th.join();
+                    }
+                    helpers.clear();
+                    if (!any_stopped.load(std::memory_order_acquire) && !stop_.load(std::memory_order_acquire)) {
+                        completed_.store(true, std::memory_order_release);
+                    }
+                    return;
+                }
+
                 const PlePageRange table_pages = ple_interior_pages(base, total, page_bytes);
                 uintptr_t released_end = table_pages.begin;
                 uintptr_t last_touched_hi = reinterpret_cast<uintptr_t>(base);
                 const volatile uint8_t* vbase = base;
                 uint8_t acc = 0;
 
-                constexpr size_t kStopCheckPages = 64;
                 bool stopped_early = false;
                 for (size_t off = 0; off < total; off += chunk_bytes) {
                     wait_if_paused();

@@ -8901,6 +8901,13 @@ int serve(Session& ss) {
     };
     std::vector<CoReq> co_pending;
     size_t co_due = 0;   // the BGENs still to come of the slots the last BCOK named (kCoWaitMs)
+    const auto count_pending_bcok = [&]() -> size_t {
+        size_t n_pending = 0;
+        for (const Slot& sl : slots) {
+            if (!sl.active && !sl.first.empty()) ++n_pending;
+        }
+        return n_pending;
+    };
     Clock::time_point last_step_at = Clock::now();
     bool fair_step_due = false;
     const auto step_and_stamp = [&](int prefill_seq) -> bool {
@@ -9406,7 +9413,6 @@ int serve(Session& ss) {
         std::vector<CoReq> co_set = std::move(co_pending);   // the BCOs before this line are this line's alone
         co_pending.clear();
         if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
-            co_due -= co_due > 0;
             const bool img = line[4] == 'I';
             char* e1 = nullptr;
             const long b = std::strtol(line.c_str() + (img ? 6 : 5), &e1, 10);
@@ -9417,6 +9423,7 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 continue;
             }
+            if (!slots[(size_t) b].first.empty() || count_pending_bcok() == 0) co_due -= co_due > 0;
             admit = (int) b;
             admit_max = mn;
             line = std::string(img ? "GENI 1" : "GEN 1") + e2;
@@ -11575,7 +11582,7 @@ int serve(Session& ss) {
                 std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
             }
             std::fflush(stdout);
-            co_due = co_used.size();
+            co_due = std::min(slots.size(), co_due + co_used.size());
             bind_cur();
         }
         ss.bco_logits_pool.recycle_all(fused_co_logits);

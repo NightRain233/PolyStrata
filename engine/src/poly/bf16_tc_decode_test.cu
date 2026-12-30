@@ -679,9 +679,10 @@ int main(int argc, char** argv) {
             run_r128_parity_case(2048, 32, 32, r, st, d_r128_scratch, r128_scratch_floats, r == 256, 256, 32);
             run_r128_parity_case(2048, 2048, 2048, r, st, d_r128_scratch, r128_scratch_floats, r == 256, 256, 32);
         }
-        // R=256 Split-K=8 narrow projections (total_b=16 -> base_ctas=64 < 96; total_b=22 -> base_ctas=88 < 96).
+        // R=192..256 Split-K=8 narrow projections (total_b=16 -> 64, total_b=22 -> 88, total_b=40 @ R=192 -> 120 < 128).
         run_r128_parity_case(2048, 256, 0, 256, st, d_r128_scratch, r128_scratch_floats, true, 256, 32);
         run_r128_parity_case(2048, 352, 0, 256, st, d_r128_scratch, r128_scratch_floats, true, 256, 32);
+        run_r128_parity_case(2048, 640, 0, 192, st, d_r128_scratch, r128_scratch_floats, true, 256, 32);
 
         cudaFree(d_r128_scratch);
 

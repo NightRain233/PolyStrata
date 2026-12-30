@@ -2,18 +2,22 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <vector>
 
 using strata::poly::compute_cuda_batch_mtp_k;
 using strata::poly::cuda_batch_mtp_alloc_rows;
 using strata::poly::cuda_batch_mtp_wide_defer_graph_capture;
 using strata::poly::cuda_batch_mtp_wide_enabled;
 using strata::poly::cuda_batch_mtp_wide_override;
+using strata::poly::cuda_batch_mtp_wide_reset_env_cache_for_test;
 using strata::poly::cuda_gdn_zero_copy_snap_needed;
 using strata::poly::CudaBatchMtpConfig;
 using strata::poly::CudaBatchMtpMode;
 using strata::poly::next_keep_multi_draft_chunk;
 using strata::poly::parse_cuda_batch_mtp_k_env;
 using strata::poly::parse_cuda_batch_mtp_wide_env;
+using strata::poly::prune_deferred_gkey_hits;
 using strata::poly::resolve_cuda_batch_mtp_config;
 using strata::poly::resolve_cuda_batch_mtp_wide_enabled;
 
@@ -86,9 +90,16 @@ static_assert(parse_cuda_batch_mtp_k_env("2x").mode == CudaBatchMtpMode::kOff);
 static_assert(parse_cuda_batch_mtp_k_env("on").mode == CudaBatchMtpMode::kOff);
 static_assert(parse_cuda_batch_mtp_k_env("99999999999999999999999999").mode == CudaBatchMtpMode::kOff);
 
-// STRATA_CUDA_AUTOTUNE=0 instant rollback.
+// STRATA_CUDA_AUTOTUNE=0 instant rollback & tri-state tier default.
 static_assert(resolve_cuda_batch_mtp_config("3", false).mode == CudaBatchMtpMode::kOff);
 static_assert(resolve_cuda_batch_mtp_config("auto", false).mode == CudaBatchMtpMode::kOff);
+static_assert(resolve_cuda_batch_mtp_config(nullptr, false, 2).mode == CudaBatchMtpMode::kOff);
+static_assert(resolve_cuda_batch_mtp_config(nullptr, true, 2).mode == CudaBatchMtpMode::kAuto);
+static_assert(resolve_cuda_batch_mtp_config("   ", true, 2).mode == CudaBatchMtpMode::kAuto);
+static_assert(resolve_cuda_batch_mtp_config("0", true, 2).mode == CudaBatchMtpMode::kOff);
+static_assert(resolve_cuda_batch_mtp_config("1", true, 2).mode == CudaBatchMtpMode::kOff);
+static_assert(resolve_cuda_batch_mtp_config("2", true, 2).mode == CudaBatchMtpMode::kFixed);
+static_assert(resolve_cuda_batch_mtp_config("2", true, 2).fixed_k == 2);
 static_assert(resolve_cuda_batch_mtp_config("2", true).mode == CudaBatchMtpMode::kFixed);
 static_assert(resolve_cuda_batch_mtp_config("auto", true).mode == CudaBatchMtpMode::kAuto);
 
@@ -171,10 +182,20 @@ static_assert(!parse_cuda_batch_mtp_wide_env("true"));
 static_assert(!resolve_cuda_batch_mtp_wide_enabled("1", false));
 static_assert(resolve_cuda_batch_mtp_wide_enabled("1", true));
 static_assert(!resolve_cuda_batch_mtp_wide_enabled("0", true));
+static_assert(resolve_cuda_batch_mtp_wide_enabled(nullptr, true, true));
+static_assert(resolve_cuda_batch_mtp_wide_enabled("", true, true));
+static_assert(!resolve_cuda_batch_mtp_wide_enabled("0", true, true));
+static_assert(!resolve_cuda_batch_mtp_wide_enabled(nullptr, false, true));
 
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 1, 256, 64, true) == 3);
 static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 16, 64, 64, true) == 3);
 static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 16, 48, 64, true) == 2);
-static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 17, 256, 64, true) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 17, 256, 64, true) == 3);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 32, 256, 64, true) == 3);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 32, 128, 64, true) == 3);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 32, 96, 64, true) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 33, 256, 64, true) == 2);
+static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 48, 256, 64, true) == 2);
 static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 192, 64, true) == 2);
 static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 256, 64, true) == 2);
 static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 128, 64, true) == 0);
@@ -187,13 +208,17 @@ static_assert(compute_cuda_batch_mtp_k(kAutoCfg, 64, 256, 64, false) == 0);
 // Fixed K=2|3 with wide max_slots=64.
 static_assert(compute_cuda_batch_mtp_k(kFixed2Cfg, 64, 192, 64, false) == 2);
 static_assert(compute_cuda_batch_mtp_k(kFixed3Cfg, 64, 256, 64, false) == 3);
+static_assert(compute_cuda_batch_mtp_k(kFixed3Cfg, 64, 256, 64, true) == 3);
 static_assert(compute_cuda_batch_mtp_k(kFixed3Cfg, 64, 192, 64, false) == 2);
 
 static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 16, 2048, 64, 256, true) == 64);
+static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 32, 2048, 64, 256, true) == 128);
+static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 64, 2048, 64, 192, true) == 192);
 static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 64, 2048, 64, 256, true) == 192);
 static_assert(cuda_batch_mtp_alloc_rows(kAutoCfg, 64, 2048, 64, 256, false) == 24);
 static_assert(cuda_batch_mtp_alloc_rows(kFixed2Cfg, 64, 2048, 64, 256, false) == 192);
 static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 64, 2048, 64, 256, false) == 256);
+static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 64, 2048, 64, 256, true) == 256);
 static_assert(cuda_batch_mtp_alloc_rows(kFixed3Cfg, 64, 2048, 64, 128, false) == 128);
 
 static_assert(next_keep_multi_draft_chunk(48, 64) == 48);
@@ -424,7 +449,7 @@ int main() {
         }
     }
 
-    // 7. 2-hit CUDA Graph capture gate for wide indirect steps & draft rows.
+    // 7. 2-hit and 3-hit CUDA Graph capture gate + prune helper for wide indirect steps & draft rows.
     static_assert(!cuda_batch_mtp_wide_defer_graph_capture(false, true, false, 1u),
                   "0-env default OFF must never defer capture");
     static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, false, false, 1u),
@@ -434,9 +459,45 @@ int main() {
     static_assert(cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 1u),
                   "1st sight of uncached indirect key defers capture under wide mode");
     static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 2u),
-                  "2nd sight of uncached indirect key permits capture");
+                  "2nd sight of uncached indirect key permits capture (default min_hits=2)");
     static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 3u),
                   "3rd+ sight permits capture");
+    static_assert(cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 1u, 3u),
+                  "min_hits=3 defers hit 1");
+    static_assert(cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 2u, 3u),
+                  "min_hits=3 defers hit 2");
+    static_assert(!cuda_batch_mtp_wide_defer_graph_capture(true, true, false, 3u, 3u),
+                  "min_hits=3 captures on hit 3");
+
+    // Verify tier default wiring & STRATA_CUDA_AUTOTUNE=0 rollback for cuda_batch_mtp_wide_enabled().
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (std::getenv("STRATA_CUDA_BATCH_MTP_WIDE") == nullptr) {
+        cuda_batch_mtp_wide_override(-1);
+        cuda_batch_mtp_wide_reset_env_cache_for_test();
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(1);
+        strata::poly::cuda_detail::CudaTierDefaults d96{};
+        d96.cuda_batch_mtp_wide = true;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(d96);
+        check_eq("wide enabled via tier default", cuda_batch_mtp_wide_enabled() ? 1 : 0, 1);
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(0);
+        check_eq("wide tier default rolled back by autotune=0", cuda_batch_mtp_wide_enabled() ? 1 : 0, 0);
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(-1);
+        strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+        check_eq("wide off after tier reset", cuda_batch_mtp_wide_enabled() ? 1 : 0, 0);
+    }
+#endif
+
+    // Verify prune_deferred_gkey_hits drops low-hit transient entries once cap is reached.
+    {
+        std::map<std::vector<int>, uint32_t> m;
+        m[{1}] = 1u;
+        m[{2}] = 2u;
+        m[{3}] = 3u;
+        prune_deferred_gkey_hits(m, std::vector<int>{4}, /*cap=*/3u, /*min_keep=*/3u);
+        check_eq("prune keeps only entries >= min_keep", static_cast<int>(m.size()), 1);
+        check_eq("prune retained hot key", m.count({3}) ? 1 : 0, 1);
+    }
 
     // Simulate ramp-up / steady-state / drain key stream: one-shot keys never capture, repeated keys capture on hit 2.
     {
