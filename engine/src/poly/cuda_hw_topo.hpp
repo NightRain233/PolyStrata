@@ -442,7 +442,7 @@ struct CudaTierDefaults {
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
     int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
-    int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux when batch==0 and free VRAM headroom allows
+    int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux & sm121-gb10-128g-uma, 2048 on sm89-24g-linux-resident when batch==0 and post-weight/post-KV VRAM headroom allows
     int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 1=row, 128, 256)
     int mtp_draft_tier0_rows = 0;           // 0 = off; 40960 on sm120-8g-wddm-32g & sm89-16g-wddm-32g (2-tier curated MTP draft vocab)
     int flash128_v2_mode = 0;               // Muse Flash128V2 attention mode (0=off, 1=safe lossless, 2=fp8)
@@ -515,13 +515,151 @@ inline constexpr double resolve_cuda_default_dcut_min_slope(const CudaTierDefaul
     return (autotune_on && d.solo_dcut_min_slope > 0.0) ? d.solo_dcut_min_slope : 0.16;
 }
 
+/// Overflow-safe saturating uint64_t arithmetic helpers for early VRAM/KV estimation.
+namespace detail {
+inline constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = ~uint64_t(0);
+    return a > kMax - b ? kMax : (a + b);
+}
+
+inline constexpr uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
+    if (a == 0u || b == 0u) return 0u;
+    constexpr uint64_t kMax = ~uint64_t(0);
+    return a > kMax / b ? kMax : (a * b);
+}
+}  // namespace detail
+
+/// Estimate effective CUDA VRAM reserve in bytes before `reserve_mib_` is finalized.
+/// Matches `engine.cpp::default_reserve_mib(total_b, ram_tight)` when `opt_vram_reserve_mib < 0`
+/// (CLI default unset), and enforces `engine.cpp`'s 256 MiB floor on explicit `opt_vram_reserve_mib >= 0`.
+inline constexpr uint64_t estimate_cuda_early_reserve_bytes(uint64_t total_vram_bytes, int opt_vram_reserve_mib,
+                                                            bool ram_tight) noexcept {
+    if (opt_vram_reserve_mib >= 0) {
+        const uint64_t mib = static_cast<uint64_t>(opt_vram_reserve_mib < 256 ? 256 : opt_vram_reserve_mib);
+        return mib << 20;
+    }
+    if (total_vram_bytes == 0u) {
+        return (ram_tight ? uint64_t(512) : uint64_t(256)) << 20;
+    }
+    if (ram_tight) {
+        const uint64_t raw = total_vram_bytes >> 24;
+        const uint64_t mib = raw < 512u ? 512u : (raw > 1024u ? 1024u : raw);
+        return mib << 20;
+    }
+    const uint64_t raw = total_vram_bytes >> 25;
+    const uint64_t mib = raw < 256u ? 256u : (raw > 768u ? 768u : raw);
+    return mib << 20;
+}
+
+/// Compute overflow-safe post-weight, post-reserve free VRAM bytes during early load,
+/// applying optional `--max-vram-mib` ceiling and deducting both main and loaded draft GGUF weights.
+inline constexpr uint64_t compute_cuda_early_post_weight_free_bytes(
+    uint64_t early_free_bytes, uint64_t early_total_bytes, uint64_t gpu_weight_bytes,
+    uint64_t draft_weight_bytes, int opt_vram_reserve_mib, int opt_max_vram_mib,
+    bool ram_tight) noexcept {
+    uint64_t avail = early_free_bytes;
+    if (opt_max_vram_mib > 0) {
+        const uint64_t cap = static_cast<uint64_t>(opt_max_vram_mib) << 20;
+        if (cap < avail) avail = cap;
+    }
+    const uint64_t eff_reserve =
+        estimate_cuda_early_reserve_bytes(early_total_bytes, opt_vram_reserve_mib, ram_tight);
+    const uint64_t need =
+        detail::sat_add_u64(detail::sat_add_u64(gpu_weight_bytes, draft_weight_bytes), eff_reserve);
+    return (avail > need) ? (avail - need) : 0u;
+}
+
+/// True when an external drafter (e.g. DFlash2 `--draft-model` without `dg_`, or DMTP via `--dmtp` /
+/// `STRATA_POLY_DMTP_DIR`) will allocate additional unmodeled VRAM weights/caches after early load.
+inline constexpr bool has_cuda_early_external_drafter(
+    bool has_draft_model_path, bool has_dg_loaded, bool draft_enabled, int window,
+    bool has_dmtp_dir, bool has_dmtp_env) noexcept {
+    return (has_draft_model_path && !has_dg_loaded && draft_enabled && window != 1) ||
+           has_dmtp_dir || has_dmtp_env;
+}
+
+/// Self-contained KV cache format kind for early pre-allocation VRAM estimation.
+enum class EarlyKvFmtKind : uint8_t {
+    kFp16 = 0,
+    kQ8_0 = 1,
+    kQ4_0 = 2,
+    kNvfp4 = 3,
+    kK8V4 = 4,
+};
+
+/// Overflow-safe early estimate of VRAM KV cache + optional QSA indexer pool bytes.
+/// Fail-safe conservative:
+/// - unknown/auto formats default to FP16 footprint;
+/// - `kK8V4` matches flat `Q8_0` VRAM storage;
+/// - `kNvfp4` uses `18 B / 32-elem` (`36 B / 64-elem`);
+/// - `kQ4_0` prices both `Q4_0` (`18 B / 32-elem`) and dequantized flat `Q8_0` shadow planes (`34 B / 32-elem`)
+///   allocated together in VRAM by `Qwen4::alloc_caches()` / `Qwen35::alloc_caches()`.
+inline constexpr uint64_t estimate_cuda_early_kv_bytes(int n_attn_layers, int n_kv, int k_dim, int v_dim,
+                                                       int kv_rows, EarlyKvFmtKind fmt,
+                                                       int idx_layers = 0, int idx_dim = 0, int idx_block = 0,
+                                                       int idx_context_rows = 0,
+                                                       bool idx_pool_fp16 = false) noexcept {
+    uint64_t kv_bytes = 0u;
+    if (n_attn_layers > 0 && n_kv > 0 && k_dim > 0 && v_dim > 0 && kv_rows > 0) {
+        const uint64_t h = static_cast<uint64_t>(n_kv);
+        const uint64_t kd = static_cast<uint64_t>(k_dim);
+        const uint64_t vd = static_cast<uint64_t>(v_dim);
+        uint64_t per_tok = 0u;
+        if (fmt == EarlyKvFmtKind::kQ8_0 || fmt == EarlyKvFmtKind::kK8V4) {
+            const uint64_t k_nb = (kd + 31u) / 32u;
+            const uint64_t v_nb = (vd + 31u) / 32u;
+            const uint64_t k_row = detail::sat_add_u64(detail::sat_mul_u64(h, kd),
+                                                       detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 2u));
+            const uint64_t v_row = detail::sat_add_u64(detail::sat_mul_u64(h, vd),
+                                                       detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 2u));
+            per_tok = detail::sat_add_u64(k_row, v_row);
+        } else if (fmt == EarlyKvFmtKind::kNvfp4) {
+            const uint64_t k_nb = (kd + 31u) / 32u;
+            const uint64_t v_nb = (vd + 31u) / 32u;
+            const uint64_t k_row = detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 18u);
+            const uint64_t v_row = detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 18u);
+            per_tok = detail::sat_add_u64(k_row, v_row);
+        } else if (fmt == EarlyKvFmtKind::kQ4_0) {
+            const uint64_t k_nb = (kd + 31u) / 32u;
+            const uint64_t v_nb = (vd + 31u) / 32u;
+            const uint64_t k_q4 = detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 18u);
+            const uint64_t v_q4 = detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 18u);
+            const uint64_t k_q8 = detail::sat_add_u64(detail::sat_mul_u64(h, kd),
+                                                      detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 2u));
+            const uint64_t v_q8 = detail::sat_add_u64(detail::sat_mul_u64(h, vd),
+                                                      detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 2u));
+            per_tok = detail::sat_add_u64(detail::sat_add_u64(k_q4, v_q4), detail::sat_add_u64(k_q8, v_q8));
+        } else {
+            per_tok = detail::sat_mul_u64(
+                detail::sat_add_u64(detail::sat_mul_u64(h, kd), detail::sat_mul_u64(h, vd)), 2u);
+        }
+        kv_bytes = detail::sat_mul_u64(
+            detail::sat_mul_u64(static_cast<uint64_t>(n_attn_layers), per_tok),
+            static_cast<uint64_t>(kv_rows));
+    }
+
+    uint64_t idx_bytes = 0u;
+    if (idx_layers > 0 && idx_dim > 0 && idx_block > 0 && idx_context_rows > 0) {
+        const uint64_t n_blocks =
+            (static_cast<uint64_t>(idx_context_rows) + static_cast<uint64_t>(idx_block) - 1u) /
+            static_cast<uint64_t>(idx_block);
+        const uint64_t elem_bytes = idx_pool_fp16 ? 2u : 4u;
+        idx_bytes = detail::sat_mul_u64(
+            detail::sat_mul_u64(static_cast<uint64_t>(idx_layers), n_blocks),
+            detail::sat_mul_u64(static_cast<uint64_t>(idx_dim), elem_bytes));
+    }
+    return detail::sat_add_u64(kv_bytes, idx_bytes);
+}
+
 /// Pure policy resolver for CUDA prompt_batch auto-promotion.
 /// `post_weight_free_bytes` is the post-weight, post-reserve free VRAM headroom (after NVML/UMA clamping).
+/// `est_kv_bytes` is the estimated max_context VRAM KV + QSA indexer pool footprint (0 when unknown).
 inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prompt_batch_explicit,
                                                      bool dump, int max_context, int auto_pb,
                                                      bool autotune_on,
                                                      int batch = 0, int auto_solo_pb = 0,
-                                                     uint64_t post_weight_free_bytes = 0) noexcept {
+                                                     uint64_t post_weight_free_bytes = 0,
+                                                     uint64_t est_kv_bytes = 0) noexcept {
     if (dump || prompt_batch_explicit || prompt_batch != 1024 || !autotune_on) {
         return prompt_batch;
     }
@@ -531,6 +669,15 @@ inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prom
         }
         if (auto_solo_pb >= 8192 && max_context >= 8192 && post_weight_free_bytes >= (uint64_t(18) << 30)) {
             return 8192;
+        }
+        constexpr uint64_t kSoloPb2048MinPostWeight = uint64_t(2560) << 20;  // 2.5 GiB post-weight+reserve floor
+        constexpr uint64_t kSoloPb2048MinPostKv = uint64_t(1792) << 20;      // 1.75 GiB after max_context KV (pb=2048 scratch + safety)
+        const uint64_t post_kv_free =
+            (post_weight_free_bytes > est_kv_bytes) ? (post_weight_free_bytes - est_kv_bytes) : 0u;
+        if (auto_solo_pb >= 2048 && auto_pb < 2048 && max_context >= 2048 &&
+            post_weight_free_bytes >= kSoloPb2048MinPostWeight &&
+            post_kv_free >= kSoloPb2048MinPostKv) {
+            return 2048;
         }
     }
     if (auto_pb > prompt_batch && max_context >= auto_pb) {
@@ -953,6 +1100,11 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.nvfp4_swiglu_fuse = true;
             d.cuda_window_full_graph = true;
             d.cuda_shexp_side_overlap = true;
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.gr_norm_q8_fused = true;
+            d.gr_q8_down_inject_pair = true;
+            d.default_solo_prompt_batch = 2048;
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -1026,6 +1178,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.batch_partial_gdn_ro = true;
         d.bulk_pin_cuda_agg_loan = true;
         d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
+        if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.gr_norm_q8_fused = true;
+            d.gr_q8_down_inject_pair = true;
+        }
         // Kept strictly OFF on sm89-24g-linux-partial based on hardware measurements:
         // cuda_agg_async_stage / cuda_agg_async_overlap (regresses prefill with pinned bulk mirror),
         // coalesce_warm_unread (regresses multi-turn warm-prefix TTFT), and stage_lend_decode /
@@ -1220,6 +1378,15 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
 
     if (is_cuda_sm89_24g_linux_early(topo, split)) {
         d.vmm_big_pool = true;
+        if (!is_muse_glimmer && !dump) {
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.gr_norm_q8_fused = true;
+            d.gr_q8_down_inject_pair = true;
+            if (allow_early_mtp_q8) {
+                d.default_solo_prompt_batch = 2048;
+            }
+        }
         if (!partial_cache_expected) {
             d.dense_tc_skip_output_note = true;
             d.cuda_kv_cow = true;

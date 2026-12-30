@@ -1262,7 +1262,12 @@ public:
 #endif
     /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch / solo ceiling, and STRATA_CUDA_AUTOTUNE.
     static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on,
-                                         int auto_solo_pb = 0, uint64_t post_weight_free_bytes = 0) noexcept;
+                                         int auto_solo_pb = 0, uint64_t post_weight_free_bytes = 0,
+                                         uint64_t est_kv_bytes = 0) noexcept;
+    /// Resolve effective CUDA prompt_batch during load with effective reserve and GGUF KV/indexer footprint estimation.
+    int resolve_cuda_prompt_batch_for_load(uint64_t gpu_weight_bytes, uint64_t early_free_bytes,
+                                           uint64_t early_total_bytes, int auto_pb, bool autotune_on,
+                                           int auto_solo_pb, bool idx_pool_fp16) const noexcept;
     static constexpr int kBatchBlockRing = 1024;            ///< per-seq ring rows when --batch > 0 combines with --kv-block-cache
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
