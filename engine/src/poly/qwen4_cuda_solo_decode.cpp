@@ -1,16 +1,20 @@
-// src/poly/qwen4_cuda_solo_decode.cpp - CUDA SM80+/SM120 solo decode & side-stream overlap
-// helpers for Qwen4 (Pillar D2 side_st_ moe_shared // moe_card overlap, Pillar D4A persistent
-// 1-kernel GDN mid-chain, and moved CUDA BF16 residual flush helpers).
+// src/poly/qwen4_cuda_solo_decode.cpp - CUDA SM80+/SM120 solo decode, side-stream overlap,
+// SM120 L2-tiled GR prefill glue, and CUDA BF16 residual flush helpers for Qwen4.
 #include "qwen4.hpp"
 #include "cuda_sm120_solo_decode_policy.hpp"
 #include "strata/poly/kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#include "dense_tc.hpp"
+#include "gr_norm_q8_policy.hpp"
 #include "moe_grouped.hpp"
 #include "moe_nvfp4_sm120.hpp"
+#include "prefill_i8_ws_tma_sm120.hpp"
+#include "prefill_q8_fuse_policy.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gdn_mid_chain.hpp"
 #include "qwen4_kernels.hpp"
 #include "runtime.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #endif
 
@@ -297,6 +301,71 @@ void Qwen4::flush_cuda_bf16_all() {
     flush_cuda_r_bf16();
     flush_cuda_ao_bf16();
     flush_cuda_xn_bf16();
+}
+
+void Qwen4::build_gr_prefill_sm120_cache(const std::vector<const Dev*>& pre_list) {
+    if (prefill_q8::ws_tma_i8_enabled() && prefill_bf16_act_enabled() && prefill_q8_fuse_enabled() &&
+        !gr_norm_q8_fused_explicit_off() && !opt_.dump && !split_ && !loop_on() && !hc_fp8_active() &&
+        GrPrefillSm120Cache::device_supported() && !pre_list.empty()) {
+        std::vector<GrPrefillSm120Cache::Spec> gr_specs;
+        for (const Dev* d : pre_list) {
+            if (d && d->p && d->type == prefill_q8::kTypeQ8Planes && d->scale == 1.0f &&
+                d->n_in == GrPrefillSm120Cache::kHcDim && d->n_out == GrPrefillSm120Cache::kDownInjectRows) {
+                gr_specs.push_back({d->p, d->n_out, d->n_in});
+            }
+        }
+        if (!gr_specs.empty()) {
+            if (!gr_prefill_sm120_) gr_prefill_sm120_ = std::make_unique<GrPrefillSm120Cache>();
+            gr_prefill_sm120_->build(gr_specs.data(), gr_specs.size(), st_);
+        }
+    }
+}
+
+bool Qwen4::try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                                 float* out_mixed, float* out_inj, int n, bool skip_mixed, bool emit_xn_bf16) {
+    const auto a16 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    if (!dense_tc_ || w.down_inject.p == nullptr || out_inj == nullptr || !a16(out_inj) ||
+        w.down_inject.scale != 1.0f || n < GrPrefillSm120Cache::kMinRows || (n % 128) != 0 ||
+        !prefill_q8::ws_tma_i8_enabled() || !gr_prefill_sm120_ || !gr_prefill_sm120_->has(w.down_inject.p)) {
+        return false;
+    }
+    const bool bo_bf16 =
+        (block_out != nullptr && cuda_ao_bf16_live_ && block_out == ao_ && cuda_ao_bf16_rows_ == n);
+    const int mixed_mode = skip_mixed ? 0 : (emit_xn_bf16 ? 2 : 1);
+    uint16_t* const r_bf16 = reinterpret_cast<uint16_t*>(gr_gate_);
+    void* q8_act_out = dense_tc_->prepare_q8_act(n, n_embd_, 0, st_);
+    if (!q8_act_out) return false;
+    const GrPrefillSm120Cache::RunArgs ra{
+        w.down_inject.p, r_bf16, (!cuda_r_bf16_live_ && block_out == nullptr) ? r_io : nullptr,
+        block_out, bo_bf16, prev_inj, fp(w.norm), gr_wup_, gr_inv_, gr_lob_, out_inj,
+        mixed_mode == 0 ? nullptr : static_cast<void*>(out_mixed), mixed_mode, q8_act_out, n, rms_eps_, st_,
+    };
+    const bool wup_ok =
+        gr_prefill_sm120_->can_run(ra) &&
+        (w.up.type == prefill_q8::kTypeQ8Planes
+             ? prefill_q8::dequant_planes_to_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_)
+             : (strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_), true));
+    if (!wup_ok) return false;
+    if (block_out != nullptr && !bo_bf16) flush_cuda_ao_bf16();
+    if (!cuda_r_bf16_live_ && block_out != nullptr) {
+        q4_f32_to_bf16(r_io, r_bf16, (size_t) n * (size_t) hc_dim_, st_);
+    }
+    if (!gr_prefill_sm120_->run(ra)) return false;
+    cuda_r_bf16_live_ = true;
+    cuda_r_bf16_rows_ = n;
+    cuda_r_bf16_r_ptr_ = r_io;
+    if (bo_bf16) {
+        cuda_ao_bf16_live_ = false;
+        cuda_ao_bf16_rows_ = 0;
+    }
+    cuda_xn_q8p_epoch_ = dense_tc_->q8_act_epoch();
+    cuda_xn_q8p_rows_ = n;
+    cuda_xn_q8p_ptr_ = xn_;
+    if (mixed_mode == 2) {
+        cuda_xn_bf16_live_ = true;
+        cuda_xn_bf16_rows_ = n;
+    }
+    return true;
 }
 #endif
 

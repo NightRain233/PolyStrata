@@ -8,6 +8,7 @@
 // state[head][v_col][key] layout.
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
+#include "cuda_hw_topo.hpp"
 #include "prefill_q8_fuse_cuda.cuh"
 #include "qwen4_kernels.hpp"
 
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -641,6 +643,7 @@ __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const void* __res
 }
 
 constexpr int kNormWarps = 16;
+constexpr int kNormWarpsVec = 8;
 
 template <int HV, bool SIGMOID_GATE, bool Z_BF16 = false>
 __global__ void __launch_bounds__(kNormWarps * 32)
@@ -721,6 +724,143 @@ gdn_out_norm_q8p_kernel(const void* __restrict__ z, int z_stride, const float* _
                 for (int64_t rr = (int64_t) rows + t; rr < sc_ld; rr += rows) {
                     scales[blk_off + (size_t) rr] = 0.0f;
                 }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float2 gdn_bf16x2_to_f32x2(uint32_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __nv_bfloat162 b2;
+    memcpy(&b2, &packed, sizeof(b2));
+    return __bfloat1622float2(b2);
+#else
+    return make_float2(__uint_as_float((packed & 0xffffu) << 16),
+                       __uint_as_float(packed & 0xffff0000u));
+#endif
+}
+
+template <bool Z_BF16>
+__device__ __forceinline__ float4 gdn_load_z4(const void* z, size_t z_base, int lane, bool z_vec) {
+    if constexpr (Z_BF16) {
+        const __nv_bfloat16* zp = reinterpret_cast<const __nv_bfloat16*>(z) + z_base;
+        if (z_vec) {
+            const uint2 zv = reinterpret_cast<const uint2*>(zp)[lane];
+            const float2 f01 = gdn_bf16x2_to_f32x2(zv.x);
+            const float2 f23 = gdn_bf16x2_to_f32x2(zv.y);
+            return make_float4(f01.x, f01.y, f23.x, f23.y);
+        }
+        const int col0 = lane * 4;
+        return make_float4(__bfloat162float(zp[col0 + 0]), __bfloat162float(zp[col0 + 1]),
+                           __bfloat162float(zp[col0 + 2]), __bfloat162float(zp[col0 + 3]));
+    } else {
+        const float* zp = reinterpret_cast<const float*>(z) + z_base;
+        if (z_vec) return reinterpret_cast<const float4*>(zp)[lane];
+        const int col0 = lane * 4;
+        return make_float4(zp[col0 + 0], zp[col0 + 1], zp[col0 + 2], zp[col0 + 3]);
+    }
+}
+
+template <int HV, bool SIGMOID_GATE, bool Z_BF16 = false>
+__global__ void __launch_bounds__(kNormWarpsVec * 32)
+gdn_out_norm_vec_kernel(const void* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
+                        const __nv_bfloat16* __restrict__ y, float* __restrict__ out) {
+    constexpr int kNormHeads = (HV + kNormWarpsVec - 1) / kNormWarpsVec;
+    const int64_t t = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col0 = lane * 4;
+    const bool z_vec = ((z_stride & 3) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(z) & (Z_BF16 ? 7u : 15u)) == 0u);
+    const bool out_vec = (reinterpret_cast<uintptr_t>(out) & 15u) == 0u;
+    const float4 gm = ((reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u)
+                          ? __ldg(reinterpret_cast<const float4*>(gamma) + lane)
+                          : make_float4(gamma[col0 + 0], gamma[col0 + 1], gamma[col0 + 2], gamma[col0 + 3]);
+#pragma unroll
+    for (int i = 0; i < kNormHeads; ++i) {
+        const int head = warp + i * kNormWarpsVec;
+        if (head >= HV) break;
+        const size_t y_base = (size_t) t * HV * S + (size_t) head * S;
+        const size_t z_base = (size_t) t * z_stride + (size_t) head * S;
+        const uint2 yv = reinterpret_cast<const uint2*>(y + y_base)[lane];
+        const float2 yf0 = gdn_bf16x2_to_f32x2(yv.x);
+        const float2 yf1 = gdn_bf16x2_to_f32x2(yv.y);
+        float sp = yf0.x * yf0.x + yf0.y * yf0.y + yf1.x * yf1.x + yf1.y * yf1.y;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+        const float inv = rsqrtf(sp * (1.0f / (float) S) + eps);
+        const float4 zf = gdn_load_z4<Z_BF16>(z, z_base, lane, z_vec);
+        const float g0 = SIGMOID_GATE ? sigm_fast(zf.x) : (zf.x * sigm_fast(zf.x));
+        const float g1 = SIGMOID_GATE ? sigm_fast(zf.y) : (zf.y * sigm_fast(zf.y));
+        const float g2 = SIGMOID_GATE ? sigm_fast(zf.z) : (zf.z * sigm_fast(zf.z));
+        const float g3 = SIGMOID_GATE ? sigm_fast(zf.w) : (zf.w * sigm_fast(zf.w));
+        const float v0 = yf0.x * inv * gm.x * g0;
+        const float v1 = yf0.y * inv * gm.y * g1;
+        const float v2 = yf1.x * inv * gm.z * g2;
+        const float v3 = yf1.y * inv * gm.w * g3;
+        if (out_vec) {
+            reinterpret_cast<float4*>(out + y_base)[lane] = make_float4(v0, v1, v2, v3);
+        } else {
+            out[y_base + col0 + 0] = v0;
+            out[y_base + col0 + 1] = v1;
+            out[y_base + col0 + 2] = v2;
+            out[y_base + col0 + 3] = v3;
+        }
+    }
+}
+
+template <int HV, bool SIGMOID_GATE, bool Z_BF16 = false>
+__global__ void __launch_bounds__(kNormWarpsVec * 32)
+gdn_out_norm_q8p_vec_kernel(const void* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
+                            const __nv_bfloat16* __restrict__ y, int8_t* __restrict__ codes,
+                            float* __restrict__ scales, int rows, int64_t sc_ld) {
+    constexpr int kNormHeads = (HV + kNormWarpsVec - 1) / kNormWarpsVec;
+    const int64_t t = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col0 = lane * 4;
+    const int sub = lane >> 3;
+    const unsigned mask8 = 0xffu << (sub * 8);
+    const bool z_vec = ((z_stride & 3) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(z) & (Z_BF16 ? 7u : 15u)) == 0u);
+    const float4 gm = ((reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u)
+                          ? __ldg(reinterpret_cast<const float4*>(gamma) + lane)
+                          : make_float4(gamma[col0 + 0], gamma[col0 + 1], gamma[col0 + 2], gamma[col0 + 3]);
+#pragma unroll
+    for (int i = 0; i < kNormHeads; ++i) {
+        const int head = warp + i * kNormWarpsVec;
+        if (head >= HV) break;
+        const size_t y_base = (size_t) t * HV * S + (size_t) head * S;
+        const size_t z_base = (size_t) t * z_stride + (size_t) head * S;
+        const uint2 yv = reinterpret_cast<const uint2*>(y + y_base)[lane];
+        const float2 yf0 = gdn_bf16x2_to_f32x2(yv.x);
+        const float2 yf1 = gdn_bf16x2_to_f32x2(yv.y);
+        float sp = yf0.x * yf0.x + yf0.y * yf0.y + yf1.x * yf1.x + yf1.y * yf1.y;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+        const float inv = rsqrtf(sp * (1.0f / (float) S) + eps);
+        const float4 zf = gdn_load_z4<Z_BF16>(z, z_base, lane, z_vec);
+        const float g0 = SIGMOID_GATE ? sigm_fast(zf.x) : (zf.x * sigm_fast(zf.x));
+        const float g1 = SIGMOID_GATE ? sigm_fast(zf.y) : (zf.y * sigm_fast(zf.y));
+        const float g2 = SIGMOID_GATE ? sigm_fast(zf.z) : (zf.z * sigm_fast(zf.z));
+        const float g3 = SIGMOID_GATE ? sigm_fast(zf.w) : (zf.w * sigm_fast(zf.w));
+        const float v0 = yf0.x * inv * gm.x * g0;
+        const float v1 = yf0.y * inv * gm.y * g1;
+        const float v2 = yf1.x * inv * gm.z * g2;
+        const float v3 = yf1.y * inv * gm.w * g3;
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask8, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        const char4 q4{q8p_fuse::q8p_quant_clamp(v0, id), q8p_fuse::q8p_quant_clamp(v1, id),
+                       q8p_fuse::q8p_quant_clamp(v2, id), q8p_fuse::q8p_quant_clamp(v3, id)};
+        uint32_t qpack;
+        memcpy(&qpack, &q4, sizeof(qpack));
+        reinterpret_cast<uint32_t*>(codes + y_base)[lane] = qpack;
+        if ((lane & 7) == 0) {
+            const size_t blk_off = (size_t) (head * 4 + sub) * (size_t) sc_ld;
+            scales[blk_off + (size_t) t] = d;
+            for (int64_t rr = (int64_t) rows + t; rr < sc_ld; rr += rows) {
+                scales[blk_off + (size_t) rr] = 0.0f;
             }
         }
     }
@@ -833,26 +973,47 @@ bool run_gdn_prompt(const void* qkv_in, int qkv_stride, const void* z_in, int z_
     constexpr int C = conv_channels<HV>();
     gdn_conv_hist_kernel<HV, IN_BF16><<<C / 128, 128, 0, s>>>(hist, qkv_in, qkv_stride, rows);
 
+    const bool use_vec_norm = cuda_detail::cuda_autotune_enabled() && rows >= 256;
     if (q8p_out != nullptr) {
         const int64_t cols = static_cast<int64_t>(HV) * S;
         const int64_t sc_ld = q8p_fuse::act_scale_ld(rows);
         int8_t* codes = static_cast<int8_t*>(q8p_out);
         float* scales = q8p_fuse::act_scales(q8p_out, rows, cols);
-        if (sigmoid_gate) {
-            gdn_out_norm_q8p_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
-                z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+        if (use_vec_norm) {
+            if (sigmoid_gate) {
+                gdn_out_norm_q8p_vec_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarpsVec * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+            } else {
+                gdn_out_norm_q8p_vec_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarpsVec * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+            }
         } else {
-            gdn_out_norm_q8p_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
-                z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+            if (sigmoid_gate) {
+                gdn_out_norm_q8p_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+            } else {
+                gdn_out_norm_q8p_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, codes, scales, rows, sc_ld);
+            }
         }
         checked_launch(IN_BF16 ? "q4_gdn_prompt_fused_q8p_bf16" : "q4_gdn_prompt_fused_q8p");
     } else {
-        if (sigmoid_gate) {
-            gdn_out_norm_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
-                z_in, z_stride, o_norm, eps, y, out);
+        if (use_vec_norm) {
+            if (sigmoid_gate) {
+                gdn_out_norm_vec_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarpsVec * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, out);
+            } else {
+                gdn_out_norm_vec_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarpsVec * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, out);
+            }
         } else {
-            gdn_out_norm_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
-                z_in, z_stride, o_norm, eps, y, out);
+            if (sigmoid_gate) {
+                gdn_out_norm_kernel<HV, true, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, out);
+            } else {
+                gdn_out_norm_kernel<HV, false, IN_BF16><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(
+                    z_in, z_stride, o_norm, eps, y, out);
+            }
         }
         checked_launch(IN_BF16 ? "q4_gdn_prompt_fused_bf16" : "q4_gdn_prompt_fused");
     }

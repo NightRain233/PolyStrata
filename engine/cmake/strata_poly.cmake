@@ -783,7 +783,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                src/poly/bf16_tc_decode.cu
                                                src/poly/prefill_i8_ws_tma_sm120.cu
                                                src/poly/q80_lm_head_tc.cu
-                                               src/poly/qwen4_gdn_mid_chain.cu)
+                                               src/poly/qwen4_gdn_mid_chain.cu
+                                               src/poly/qwen4_gr_prefill_sm120.cu)
   else()
     target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu
                                                src/poly/prefill_nvfp4_kernels.cu src/poly/prefill_nvfp4_gemm.cu
@@ -1692,6 +1693,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_prefill_i8_ws_tma_test COMMAND poly_prefill_i8_ws_tma_test)
     set_tests_properties(poly_prefill_i8_ws_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(poly_qwen4_gr_prefill_sm120_test src/poly/qwen4_gr_prefill_sm120_test.cu)
+    target_include_directories(poly_qwen4_gr_prefill_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                        ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                        ${_strata_gpu_include_directories})
+    target_link_libraries(poly_qwen4_gr_prefill_sm120_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                                   ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_qwen4_gr_prefill_sm120_test COMMAND poly_qwen4_gr_prefill_sm120_test)
+    set_tests_properties(poly_qwen4_gr_prefill_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     add_executable(prefill_q8_wide_tc_test src/poly/prefill_q8_wide_tc_test.cu)
     target_include_directories(prefill_q8_wide_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

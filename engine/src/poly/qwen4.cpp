@@ -427,6 +427,9 @@ void Qwen4::begin_pass() {
         q4_lm_head_sm120_destroy(lm_head_sm120_);
         lm_head_sm120_ = nullptr;
     }
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    gr_prefill_sm120_.reset();
+#endif
 #endif
     mtp_dvocab_ = nullptr;
     mtp_head_q4_ = nullptr;
@@ -1137,6 +1140,7 @@ Qwen4::~Qwen4() {
         }
     }
     q8_pretransposed_scale_bufs_.clear();
+    gr_prefill_sm120_.reset();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     if (d_gdn_mma_f32_s_) {
@@ -2787,6 +2791,7 @@ size_t Qwen4::repack_q8_planes() {
             if (d && d->p && d->type == prefill_q8::kTypeQ8Planes) specs.push_back({d->p, d->n_out, d->n_in});
         dense_tc_->build_prefill_grp_cache(specs.data(), specs.size(), st_);
     }
+    build_gr_prefill_sm120_cache(pre_list);
     if (dense_planes_ok) {
         prefill_q8::warm_mmvq();
         if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
@@ -5898,6 +5903,15 @@ bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* b
     if (w_first.type == prefill_q8::kTypeQ8Planes && !a16(w_first.p)) return false;
     if (has_inj && w.inject.type == prefill_q8::kTypeQ8Planes && !a16(w.inject.p)) return false;
 
+    const bool bf16_path_ok =
+        can_use_prefill_bf16_act(-1, n) && emit_xn_q8p &&
+        r_io == r_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr &&
+        gr_gate_ != nullptr && a16(gr_gate_) &&
+        w.up.type != hc_fp8::kTypeHcFp8 &&
+        (!cuda_r_bf16_live_ || (cuda_r_bf16_rows_ == n && cuda_r_bf16_r_ptr_ == r_io));
+    if (bf16_path_ok &&
+        try_gr_prefill_sm120(w, r_io, block_out, prev_inj, out_mixed, out_inj, n, skip_mixed, emit_xn_bf16))
+        return true;
     int max_planes_out =
         (w_first.type == prefill_q8::kTypeQ8Planes && !dense_tc_->has_pretransposed_scale(w_first.p))
             ? w_first.n_out
@@ -5908,12 +5922,6 @@ bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* b
     void* q8_act = dense_tc_->prepare_q8_act(n, hc_dim_, max_planes_out, st_);
     if (!q8_act) return false;
 
-    const bool bf16_path_ok =
-        can_use_prefill_bf16_act(-1, n) && emit_xn_q8p &&
-        r_io == r_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr &&
-        gr_gate_ != nullptr && a16(gr_gate_) &&
-        w.up.type != hc_fp8::kTypeHcFp8 &&
-        (!cuda_r_bf16_live_ || (cuda_r_bf16_rows_ == n && cuda_r_bf16_r_ptr_ == r_io));
     if (bf16_path_ok) {
         const bool bo_bf16 =
             (block_out != nullptr && cuda_ao_bf16_live_ && block_out == ao_ && cuda_ao_bf16_rows_ == n);

@@ -31,6 +31,9 @@
 #if !defined(STRATA_GPU_METAL)
 #include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#include "qwen4_gr_prefill_sm120.hpp"
+#endif
 #endif
 
 #include <array>
@@ -838,6 +841,9 @@ private:
     bool try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                               bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                               bool emit_xn_q8p = false, bool skip_mixed = false, bool emit_xn_bf16 = false);
+    void build_gr_prefill_sm120_cache(const std::vector<const Dev*>& pre_list);
+    bool try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                              float* out_mixed, float* out_inj, int n, bool skip_mixed, bool emit_xn_bf16);
     bool can_skip_attn_mixed_xn(const Block& B, int il, int n) const noexcept;
     bool can_use_prefill_bf16_act(int il, int n) const noexcept;
     bool cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept;
@@ -1643,6 +1649,7 @@ private:
     size_t d_gdn_mid_flags_bytes_ = 0;
     bool cuda_gdn_mid_flags_ready_ = false;
     std::vector<void*> q8_pretransposed_scale_bufs_;
+    std::unique_ptr<GrPrefillSm120Cache> gr_prefill_sm120_;
 #elif !defined(STRATA_GPU_SYCL)
     bool step_multi_seg_max_room_ok(int R) const noexcept;
 #endif
