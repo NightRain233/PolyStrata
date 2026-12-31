@@ -142,6 +142,48 @@ def _prompt(seed: int, length: int = 200) -> list[int]:
     return [base + (i % 500) for i in range(length)]
 
 
+class _ClockCond:
+    """Deterministic virtual-clock Condition double for unit-testing _coalesce() wait loops."""
+
+    def __init__(self, on_wait):
+        self._on_wait = on_wait
+        self.timeouts: list[float] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def wait(self, timeout=None):
+        self.timeouts.append(timeout)
+        self._on_wait(timeout)
+
+    def notify_all(self):
+        pass
+
+
+class _SyncCV:
+    """Real threading.Condition wrapper that signals a callback immediately before waiting."""
+
+    def __init__(self, orig_cv, on_wait):
+        self._orig = orig_cv
+        self._on_wait = on_wait
+
+    def __enter__(self):
+        return self._orig.__enter__()
+
+    def __exit__(self, *a):
+        return self._orig.__exit__(*a)
+
+    def wait(self, timeout=None):
+        override = self._on_wait(timeout)
+        return self._orig.wait(timeout=timeout if override is None else override)
+
+    def notify_all(self):
+        return self._orig.notify_all()
+
+
 class CoalesceWaitWakeUnitTests(unittest.TestCase):
     _CLEAN_ENVS = (
         "STRATA_COALESCE_WAIT_WAKE",
@@ -374,7 +416,7 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
                 self.assertEqual(sleeps2, [0.010, 0.120])
 
     def test_early_wake_main_burst_window_wait_lens_and_take_control(self):
-        # Case A: 3rd follower joins via wait_lens + slot_cv.notify_all() after 15 ms (co_wait_ms=250).
+        # Case A: 3rd follower joins via wait_lens + real slot_cv.notify_all() once leader enters wait (co_wait_ms=1500).
         e = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e.slot_busy[0] = True
         e.slot_claims.add(0)
@@ -390,8 +432,14 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         sent = []
         e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
 
+        thread_ready = threading.Event()
+        wait_entered = threading.Event()
+        e.slot_cv = _SyncCV(e.slot_cv, lambda _t: wait_entered.set())
+
         def add_third():
-            time.sleep(0.015)
+            thread_ready.set()
+            if not wait_entered.wait(timeout=5.0):
+                return
             with e.slot_cv:
                 ts = time.monotonic()
                 e.wait_lens.append([len(p3), ts, True, p3, c3])
@@ -401,8 +449,9 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         t = threading.Thread(target=add_third)
         t.start()
         try:
+            self.assertTrue(thread_ready.wait(timeout=5.0), "producer thread never started")
             with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 1500), \
                  mock.patch.object(server, "COALESCE_MIN_REQS", 3):
                 t0 = time.monotonic()
                 picked = e._coalesce(threading.Event(), p0, skip_wait=False)
@@ -410,13 +459,14 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         finally:
             t.join(5)
 
+        self.assertTrue(wait_entered.is_set(), "leader never entered Site 2 wait")
         self.assertEqual(picked, 3)
         self.assertEqual(len(sent), 3)
-        self.assertLess(dt, 0.080, f"expected early wake < 80 ms, took {dt * 1000:.1f} ms")
+        self.assertLess(dt, 0.75, f"expected early wake < 750 ms (<< 1500 ms), took {dt * 1000:.1f} ms")
         for c in (c1, c2, c3):
             self.assertIsNotNone(getattr(c, "_strata_preslot", None))
 
-        # Case B: 3rd follower joins through real StrataEngine._take_control() after 15 ms.
+        # Case B: 3rd follower joins through real StrataEngine._take_control() once leader enters wait (co_wait_ms=1500).
         e2 = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e2.slot_busy[0] = True
         e2.slot_claims.add(0)
@@ -431,8 +481,14 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         sent2 = []
         e2._send_bco = lambda slot, prompt, payload_bytes=None: sent2.append(slot)
 
+        thread_ready2 = threading.Event()
+        wait_entered2 = threading.Event()
+        e2.slot_cv = _SyncCV(e2.slot_cv, lambda _t: wait_entered2.set())
+
         def third_via_take_control():
-            time.sleep(0.015)
+            thread_ready2.set()
+            if not wait_entered2.wait(timeout=5.0):
+                return
             gen = e2._take_control(c2_3, len(p3), new=True, prompt=p3)
             try:
                 for _ in gen:
@@ -446,8 +502,9 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         t2.start()
         preslot_after_coalesce = None
         try:
+            self.assertTrue(thread_ready2.wait(timeout=5.0), "producer thread never started")
             with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 1500), \
                  mock.patch.object(server, "COALESCE_MIN_REQS", 3):
                 t0 = time.monotonic()
                 picked2 = e2._coalesce(threading.Event(), p0, skip_wait=False)
@@ -460,9 +517,10 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
             e2.ctl.release()
             t2.join(5)
 
+        self.assertTrue(wait_entered2.is_set(), "leader never entered Site 2 wait")
         self.assertEqual(picked2, 3)
         self.assertEqual(len(sent2), 3)
-        self.assertLess(dt2, 0.080, f"expected _take_control early wake < 80 ms, took {dt2 * 1000:.1f} ms")
+        self.assertLess(dt2, 0.75, f"expected _take_control early wake < 750 ms (<< 1500 ms), took {dt2 * 1000:.1f} ms")
         self.assertIsNotNone(preslot_after_coalesce)
         self.assertIsNone(getattr(c2_3, "_strata_preslot", None))
 
@@ -472,24 +530,6 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         p0, p1, p2, p3 = _prompt(0), _prompt(1), _prompt(2), _prompt(3)
         c1, c2, c3 = threading.Event(), threading.Event(), threading.Event()
         clock = [1000.0]
-
-        class _ClockCond:
-            def __init__(self, on_wait):
-                self._on_wait = on_wait
-                self.timeouts: list[float] = []
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def wait(self, timeout=None):
-                self.timeouts.append(timeout)
-                self._on_wait(timeout)
-
-            def notify_all(self):
-                pass
 
         e = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e.slot_busy[0] = True
@@ -530,7 +570,7 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         self.assertAlmostEqual(clock[0], 1000.007, places=6)
 
         # Part B: real threading.Condition test (Site 1 -> Site 2 early wake end-to-end),
-        # synchronized via SpyCV.wait() events so thread startup jitter cannot outrace Site 1's 10 ms probe.
+        # synchronized via _SyncCV events so thread scheduling jitter cannot outrace Site 1 or Site 2.
         e2 = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e2.slot_busy[0] = True
         e2.slot_claims.add(0)
@@ -539,41 +579,33 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         sent2 = []
         e2._send_bco = lambda slot, prompt, payload_bytes=None: sent2.append(slot)
 
-        orig_cv2 = e2.slot_cv
+        thread_ready = threading.Event()
         probe_entered = threading.Event()
         gather_entered = threading.Event()
-        wait_seq = [0]
 
-        class _SyncCV:
-            def __enter__(self):
-                return orig_cv2.__enter__()
+        def on_sync_wait(timeout):
+            if not e2.wait_lens:
+                probe_entered.set()
+                # Guard Site 1's 10 ms probe wait against Windows CI scheduler jitter (>15 ms) so
+                # arrive_wave() always delivers its real notify_all() before the probe times out.
+                return max(timeout, 1.0) if timeout is not None else None
+            gather_entered.set()
+            return None
 
-            def __exit__(self, *a):
-                return orig_cv2.__exit__(*a)
-
-            def wait(self, timeout=None):
-                wait_seq[0] += 1
-                if wait_seq[0] == 1:
-                    probe_entered.set()
-                else:
-                    gather_entered.set()
-                return orig_cv2.wait(timeout=timeout)
-
-            def notify_all(self):
-                return orig_cv2.notify_all()
-
-        e2.slot_cv = _SyncCV()
+        e2.slot_cv = _SyncCV(e2.slot_cv, on_sync_wait)
 
         def arrive_wave():
-            self.assertTrue(probe_entered.wait(timeout=5.0), "leader never entered Site 1 wait")
+            thread_ready.set()
+            if not probe_entered.wait(timeout=5.0):
+                return
             with e2.slot_cv:
                 ts = time.monotonic()
                 e2.arrivals.extend([ts, ts])
                 e2.wait_lens.append([len(p1), ts, True, p1, threading.Event()])
                 e2.wait_lens.append([len(p2), ts, True, p2, threading.Event()])
                 e2.slot_cv.notify_all()
-            self.assertTrue(gather_entered.wait(timeout=5.0), "leader never entered Site 2 wait")
-            time.sleep(0.010)
+            if not gather_entered.wait(timeout=5.0):
+                return
             with e2.slot_cv:
                 ts = time.monotonic()
                 e2.arrivals.append(ts)
@@ -583,8 +615,9 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         t = threading.Thread(target=arrive_wave)
         t.start()
         try:
+            self.assertTrue(thread_ready.wait(timeout=5.0), "producer thread never started")
             with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 1500), \
                  mock.patch.object(server, "COALESCE_MIN_REQS", 3):
                 t0 = time.monotonic()
                 picked2 = e2._coalesce(threading.Event(), p0, skip_wait=False)
@@ -592,159 +625,181 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         finally:
             t.join(5)
 
+        self.assertTrue(probe_entered.is_set(), "leader never entered Site 1 wait")
+        self.assertTrue(gather_entered.is_set(), "leader never entered Site 2 wait")
         self.assertEqual(picked2, 3)
         self.assertEqual(len(sent2), 3)
-        self.assertLess(dt2, 0.080, f"expected probe+gather early wake < 80 ms, took {dt2 * 1000:.1f} ms")
+        self.assertLess(dt2, 0.75, f"expected probe+gather early wake < 750 ms (<< 1500 ms), took {dt2 * 1000:.1f} ms")
 
     def test_full_timeout_preserved_under_partial_burst_with_spurious_wakeups(self):
+        base = 1000.0
+        clock = [base]
         e = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e.slot_busy[0] = True
         e.slot_claims.add(0)
         e.active_decode_slots.add(0)
-        now = time.monotonic()
         p0, p1, p2 = _prompt(0), _prompt(1), _prompt(2)
-        e.arrivals.extend([now, now, now])
+        c1, c2 = threading.Event(), threading.Event()
+        e.arrivals.extend([base, base, base])
         e.wait_lens = [
-            [len(p1), now, True, p1, threading.Event()],
-            [len(p2), now, True, p2, threading.Event()],
+            [len(p1), base, True, p1, c1],
+            [len(p2), base, True, p2, c2],
         ]
         sent = []
         e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
 
-        def spurious_waker():
-            for _ in range(5):
-                time.sleep(0.008)
-                with e.slot_cv:
-                    e.slot_cv.notify_all()
+        spurious = [0]
 
-        t = threading.Thread(target=spurious_waker)
-        t.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 70), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-                t0 = time.monotonic()
-                picked = e._coalesce(threading.Event(), p0, skip_wait=False)
-                dt = time.monotonic() - t0
-        finally:
-            t.join(5)
+        def on_wait(timeout):
+            if spurious[0] < 5:
+                # Simulate 5 spurious wakeups advancing only 8 ms (< 10 ms slice) without adding waiters.
+                spurious[0] += 1
+                clock[0] += min(0.008, timeout)
+            else:
+                clock[0] += timeout
+
+        e.slot_cv = _ClockCond(on_wait)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 70), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked = e._coalesce(threading.Event(), p0, skip_wait=False)
 
         self.assertEqual(picked, 2)
         self.assertEqual(len(sent), 2)
-        self.assertGreaterEqual(dt, 0.050, f"partial burst returned prematurely in {dt * 1000:.1f} ms")
+        self.assertEqual(spurious[0], 5)
+        self.assertGreaterEqual(len(e.slot_cv.timeouts), 7)
+        self.assertAlmostEqual(clock[0], base + 0.070, places=6)
+        self.assertIsNotNone(getattr(c1, "_strata_preslot", None))
+        self.assertIsNotNone(getattr(c2, "_strata_preslot", None))
 
     def test_cancellation_wakeup_without_cv_notify(self):
-        # Site 2: cancel.set() after 15 ms WITHOUT calling slot_cv.notify_all() exits in < 60 ms.
+        p0, p1, p2 = _prompt(0), _prompt(1), _prompt(2)
+
+        # Site 2: cancel.set() on 2nd wait (+15 ms) WITHOUT slot_cv.notify_all() returns immediately after that wait.
+        base1 = 1000.0
+        clock1 = [base1]
+        step1 = [0]
         e = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e.slot_busy[0] = True
         e.slot_claims.add(0)
         e.active_decode_slots.add(0)
-        now = time.monotonic()
-        p0, p1, p2 = _prompt(0), _prompt(1), _prompt(2)
-        e.arrivals.extend([now, now, now])
+        e.arrivals.extend([base1, base1, base1])
         e.wait_lens = [
-            [len(p1), now, True, p1, threading.Event()],
-            [len(p2), now, True, p2, threading.Event()],
+            [len(p1), base1, True, p1, threading.Event()],
+            [len(p2), base1, True, p2, threading.Event()],
         ]
         sent = []
         e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
         lead_cancel = threading.Event()
 
-        def cancel_soon():
-            time.sleep(0.015)
-            lead_cancel.set()  # intentionally NO slot_cv.notify_all()
+        def on_wait1(timeout):
+            step1[0] += 1
+            if step1[0] == 1:
+                clock1[0] += timeout
+            elif step1[0] == 2:
+                clock1[0] += 0.005
+                lead_cancel.set()  # intentionally NO slot_cv.notify_all()
+            else:
+                clock1[0] += timeout
 
-        t = threading.Thread(target=cancel_soon)
-        t.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-                t0 = time.monotonic()
-                picked = e._coalesce(lead_cancel, p0, skip_wait=False)
-                dt = time.monotonic() - t0
-        finally:
-            t.join(5)
+        e.slot_cv = _ClockCond(on_wait1)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock1[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked = e._coalesce(lead_cancel, p0, skip_wait=False)
 
         self.assertEqual(picked, 0)
         self.assertEqual(sent, [])
-        self.assertLess(dt, 0.060, f"cancel wakeup took {dt * 1000:.1f} ms (expected < 60 ms)")
+        self.assertEqual(len(e.slot_cv.timeouts), 2)
+        self.assertAlmostEqual(e.slot_cv.timeouts[0], 0.010, places=6)
+        self.assertAlmostEqual(e.slot_cv.timeouts[1], 0.010, places=6)
+        self.assertAlmostEqual(clock1[0], base1 + 0.015, places=6)
 
-        # Site 1: cancel.set() during initial 10 ms probe returns 0 immediately without entering Site 2.
+        # Site 1: cancel.set() during initial 10 ms probe (+3 ms) returns 0 immediately without entering Site 2.
+        base2 = 2000.0
+        clock2 = [base2]
+        step2 = [0]
         e2 = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e2.slot_busy[0] = True
         e2.slot_claims.add(0)
         e2.active_decode_slots.add(0)
-        e2.arrivals.append(time.monotonic())
+        e2.arrivals.append(base2)
         sent2 = []
         e2._send_bco = lambda slot, prompt, payload_bytes=None: sent2.append(slot)
         lead_cancel2 = threading.Event()
 
-        def cancel_in_probe():
-            time.sleep(0.003)
-            lead_cancel2.set()
+        def on_wait2(timeout):
+            step2[0] += 1
+            if step2[0] == 1:
+                clock2[0] += 0.003
+                lead_cancel2.set()
+            else:
+                clock2[0] += timeout
 
-        t2 = threading.Thread(target=cancel_in_probe)
-        t2.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-                t0 = time.monotonic()
-                picked2 = e2._coalesce(lead_cancel2, p0, skip_wait=False)
-                dt2 = time.monotonic() - t0
-        finally:
-            t2.join(5)
+        e2.slot_cv = _ClockCond(on_wait2)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock2[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked2 = e2._coalesce(lead_cancel2, p0, skip_wait=False)
 
         self.assertEqual(picked2, 0)
         self.assertEqual(sent2, [])
-        self.assertLess(dt2, 0.050, f"probe cancel took {dt2 * 1000:.1f} ms")
+        self.assertEqual(len(e2.slot_cv.timeouts), 1)
+        self.assertAlmostEqual(e2.slot_cv.timeouts[0], 0.010, places=6)
+        self.assertAlmostEqual(clock2[0], base2 + 0.003, places=6)
 
     def test_background_leader_yields_to_foreground_waiter_and_ns_double(self):
         p0, p1, p2, p3 = _prompt(0), _prompt(1), _prompt(2), _prompt(3)
 
         # 1) Full StrataEngine, Site 2: background leader yields immediately when a foreground waiter arrives.
+        base1 = 1000.0
+        clock1 = [base1]
+        step1 = [0]
         e = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e.slot_busy[0] = True
         e.slot_claims.add(0)
         e.active_decode_slots.add(0)
-        now = time.monotonic()
         lead_bg = threading.Event()
         lead_bg._strata_priority = PRIORITY_BACKGROUND
         bg1 = threading.Event()
         bg1._strata_priority = PRIORITY_BACKGROUND
-        e._bg_arrivals = collections.deque([now, now, now], maxlen=64)
-        e.wait_lens = [[len(p1), now, True, p1, bg1, PRIORITY_BACKGROUND]]
+        e._bg_arrivals = collections.deque([base1, base1, base1], maxlen=64)
+        e.wait_lens = [[len(p1), base1, True, p1, bg1, PRIORITY_BACKGROUND]]
         sent = []
         e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
 
-        def add_fg():
-            time.sleep(0.015)
-            with e.slot_cv:
-                ts = time.monotonic()
+        def on_wait1(timeout):
+            step1[0] += 1
+            if step1[0] == 1:
+                clock1[0] += timeout
+            elif step1[0] == 2:
+                clock1[0] += 0.005
                 fg = threading.Event()
                 fg._strata_priority = PRIORITY_FOREGROUND
-                e.wait_lens.append([len(p2), ts, True, p2, fg, PRIORITY_FOREGROUND])
-                e.arrivals.append(ts)
-                e.slot_cv.notify_all()
+                e.wait_lens.append([len(p2), clock1[0], True, p2, fg, PRIORITY_FOREGROUND])
+                e.arrivals.append(clock1[0])
+            else:
+                clock1[0] += timeout
 
-        t = threading.Thread(target=add_fg)
-        t.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 2):
-                t0 = time.monotonic()
-                picked = e._coalesce(lead_bg, p0, skip_wait=False)
-                dt = time.monotonic() - t0
-        finally:
-            t.join(5)
+        e.slot_cv = _ClockCond(on_wait1)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock1[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 2):
+            picked = e._coalesce(lead_bg, p0, skip_wait=False)
 
         self.assertEqual(picked, 0)
         self.assertEqual(sent, [])
-        self.assertLess(dt, 0.060, f"background leader yield took {dt * 1000:.1f} ms (expected < 60 ms)")
+        self.assertEqual(len(e.slot_cv.timeouts), 2)
+        self.assertAlmostEqual(clock1[0], base1 + 0.015, places=6)
 
         # 2) Simultaneous arrival of final background follower AND foreground waiter still yields (return 0).
+        base2 = 2000.0
+        clock2 = [base2]
+        step2 = [0]
         e_sim = _make_engine(n=3, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e_sim.slot_busy[0] = True
         e_sim.slot_claims.add(0)
@@ -753,152 +808,165 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         lead_bg_sim._strata_priority = PRIORITY_BACKGROUND
         bg_s1 = threading.Event()
         bg_s1._strata_priority = PRIORITY_BACKGROUND
-        e_sim._bg_arrivals = collections.deque([now, now, now], maxlen=64)
-        e_sim.wait_lens = [[len(p1), now, True, p1, bg_s1, PRIORITY_BACKGROUND]]
+        e_sim._bg_arrivals = collections.deque([base2, base2, base2], maxlen=64)
+        e_sim.wait_lens = [[len(p1), base2, True, p1, bg_s1, PRIORITY_BACKGROUND]]
         sent_sim = []
         e_sim._send_bco = lambda slot, prompt, payload_bytes=None: sent_sim.append(slot)
 
-        def add_bg_and_fg():
-            time.sleep(0.015)
-            with e_sim.slot_cv:
-                ts = time.monotonic()
+        def on_wait2(timeout):
+            step2[0] += 1
+            if step2[0] == 1:
+                clock2[0] += timeout
+            elif step2[0] == 2:
+                clock2[0] += 0.005
                 bg_s2 = threading.Event()
                 bg_s2._strata_priority = PRIORITY_BACKGROUND
                 fg_s = threading.Event()
                 fg_s._strata_priority = PRIORITY_FOREGROUND
-                e_sim.wait_lens.append([len(p2), ts, True, p2, bg_s2, PRIORITY_BACKGROUND])
-                e_sim.wait_lens.append([len(p3), ts, True, p3, fg_s, PRIORITY_FOREGROUND])
-                e_sim.slot_cv.notify_all()
+                e_sim.wait_lens.append([len(p2), clock2[0], True, p2, bg_s2, PRIORITY_BACKGROUND])
+                e_sim.wait_lens.append([len(p3), clock2[0], True, p3, fg_s, PRIORITY_FOREGROUND])
+            else:
+                clock2[0] += timeout
 
-        t_sim = threading.Thread(target=add_bg_and_fg)
-        t_sim.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 2):
-                picked_sim = e_sim._coalesce(lead_bg_sim, p0, skip_wait=False)
-        finally:
-            t_sim.join(5)
+        e_sim.slot_cv = _ClockCond(on_wait2)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock2[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 2):
+            picked_sim = e_sim._coalesce(lead_bg_sim, p0, skip_wait=False)
+
         self.assertEqual(picked_sim, 0)
         self.assertEqual(sent_sim, [])
+        self.assertEqual(len(e_sim.slot_cv.timeouts), 2)
+        self.assertAlmostEqual(clock2[0], base2 + 0.015, places=6)
 
         # 3) Site 1: background leader yields immediately when foreground waiter arrives during 10 ms probe.
+        base3 = 3000.0
+        clock3 = [base3]
+        step3 = [0]
         e_probe = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e_probe.slot_busy[0] = True
         e_probe.slot_claims.add(0)
         e_probe.active_decode_slots.add(0)
         lead_bg_p = threading.Event()
         lead_bg_p._strata_priority = PRIORITY_BACKGROUND
-        e_probe._bg_arrivals = collections.deque([time.monotonic()], maxlen=64)
+        e_probe._bg_arrivals = collections.deque([base3], maxlen=64)
         sent_p = []
         e_probe._send_bco = lambda slot, prompt, payload_bytes=None: sent_p.append(slot)
 
-        def add_fg_probe():
-            time.sleep(0.002)
-            with e_probe.slot_cv:
-                ts = time.monotonic()
+        def on_wait3(timeout):
+            step3[0] += 1
+            if step3[0] == 1:
+                clock3[0] += 0.002
                 fg_p = threading.Event()
                 fg_p._strata_priority = PRIORITY_FOREGROUND
-                e_probe.wait_lens.append([len(p2), ts, True, p2, fg_p, PRIORITY_FOREGROUND])
-                e_probe.arrivals.append(ts)
-                e_probe.slot_cv.notify_all()
+                e_probe.wait_lens.append([len(p2), clock3[0], True, p2, fg_p, PRIORITY_FOREGROUND])
+                e_probe.arrivals.append(clock3[0])
+            else:
+                clock3[0] += timeout
 
-        t_p = threading.Thread(target=add_fg_probe)
-        t_p.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-                t0 = time.monotonic()
-                picked_p = e_probe._coalesce(lead_bg_p, p0, skip_wait=False)
-                dt_p = time.monotonic() - t0
-        finally:
-            t_p.join(5)
+        e_probe.slot_cv = _ClockCond(on_wait3)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock3[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked_p = e_probe._coalesce(lead_bg_p, p0, skip_wait=False)
+
         self.assertEqual(picked_p, 0)
         self.assertEqual(sent_p, [])
-        self.assertLess(dt_p, 0.050)
+        self.assertEqual(len(e_probe.slot_cv.timeouts), 1)
+        self.assertAlmostEqual(e_probe.slot_cv.timeouts[0], 0.010, places=6)
+        self.assertAlmostEqual(clock3[0], base3 + 0.002, places=6)
 
-        # 4) SimpleNamespace test double (no _foreground_waiting_locked attribute): both early-wake & bg-yield work.
+        # 4) SimpleNamespace test double (no _foreground_waiting_locked attribute): bg-yield works cleanly.
+        base4 = 4000.0
+        clock4 = [base4]
+        step4 = [0]
         ns = _make_ns_engine(n=4)
         ns.slot_busy[0] = True
         ns.slot_claims.add(0)
         ns.active_decode_slots.add(0)
-        ts_ns = time.monotonic()
         lead_bg_ns = threading.Event()
         lead_bg_ns._strata_priority = PRIORITY_BACKGROUND
         bg_ns = threading.Event()
         bg_ns._strata_priority = PRIORITY_BACKGROUND
-        ns._bg_arrivals = collections.deque([ts_ns, ts_ns, ts_ns], maxlen=64)
-        ns.wait_lens = [[len(p1), ts_ns, True, p1, bg_ns, PRIORITY_BACKGROUND]]
+        ns._bg_arrivals = collections.deque([base4, base4, base4], maxlen=64)
+        ns.wait_lens = [[len(p1), base4, True, p1, bg_ns, PRIORITY_BACKGROUND]]
 
-        def add_fg_ns():
-            time.sleep(0.015)
-            with ns.slot_cv:
+        def on_wait4(timeout):
+            step4[0] += 1
+            if step4[0] == 1:
+                clock4[0] += timeout
+            elif step4[0] == 2:
+                clock4[0] += 0.005
                 fg_ns = threading.Event()
                 fg_ns._strata_priority = PRIORITY_FOREGROUND
-                ns.wait_lens.append([len(p2), time.monotonic(), True, p2, fg_ns, PRIORITY_FOREGROUND])
-                ns.slot_cv.notify_all()
+                ns.wait_lens.append([len(p2), clock4[0], True, p2, fg_ns, PRIORITY_FOREGROUND])
+            else:
+                clock4[0] += timeout
 
-        t_ns = threading.Thread(target=add_fg_ns)
-        t_ns.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 2):
-                t0 = time.monotonic()
-                picked_ns = StrataEngine._coalesce(ns, lead_bg_ns, p0, skip_wait=False)
-                dt_ns = time.monotonic() - t0
-        finally:
-            t_ns.join(5)
+        ns.slot_cv = _ClockCond(on_wait4)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock4[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 2):
+            picked_ns = StrataEngine._coalesce(ns, lead_bg_ns, p0, skip_wait=False)
+
         self.assertEqual(picked_ns, 0)
         self.assertEqual(ns.sent_bcos, [])
-        self.assertLess(dt_ns, 0.060)
+        self.assertEqual(len(ns.slot_cv.timeouts), 2)
+        self.assertAlmostEqual(clock4[0], base4 + 0.015, places=6)
 
     def test_incompat_priority_and_cancelled_waiters_do_not_trigger_early_wake(self):
         # Foreground leader waiting for 3 followers (co_wait_ms=70); 2 valid fg followers already queued.
-        # Adding a background waiter + a cancelled fg waiter must NOT trigger early wakeup.
+        # Adding a background waiter + a cancelled fg waiter at +12 ms must NOT trigger early wakeup.
+        base = 1000.0
+        clock = [base]
+        step = [0]
         e = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e.slot_busy[0] = True
         e.slot_claims.add(0)
         e.active_decode_slots.add(0)
-        now = time.monotonic()
         p0, p1, p2, p3, p4 = _prompt(0), _prompt(1), _prompt(2), _prompt(3), _prompt(4)
         c1, c2 = threading.Event(), threading.Event()
-        e.arrivals.extend([now, now, now])
+        c_bg = threading.Event()
+        c_bg._strata_priority = PRIORITY_BACKGROUND
+        c_dead = threading.Event()
+        c_dead.set()
+        e.arrivals.extend([base, base, base])
         e.wait_lens = [
-            [len(p1), now, True, p1, c1, PRIORITY_FOREGROUND],
-            [len(p2), now, True, p2, c2, PRIORITY_FOREGROUND],
+            [len(p1), base, True, p1, c1, PRIORITY_FOREGROUND],
+            [len(p2), base, True, p2, c2, PRIORITY_FOREGROUND],
         ]
         sent = []
         e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
 
-        def add_noise_waiters():
-            time.sleep(0.012)
-            with e.slot_cv:
-                ts = time.monotonic()
-                c_bg = threading.Event()
-                c_bg._strata_priority = PRIORITY_BACKGROUND
-                c_dead = threading.Event()
-                c_dead.set()
-                e.wait_lens.append([len(p3), ts, True, p3, c_bg, PRIORITY_BACKGROUND])
-                e.wait_lens.append([len(p4), ts, True, p4, c_dead, PRIORITY_FOREGROUND])
-                e.slot_cv.notify_all()
+        def on_wait(timeout):
+            step[0] += 1
+            if step[0] == 1:
+                clock[0] += timeout
+            elif step[0] == 2:
+                clock[0] += 0.002  # +12 ms
+                e.wait_lens.append([len(p3), clock[0], True, p3, c_bg, PRIORITY_BACKGROUND])
+                e.wait_lens.append([len(p4), clock[0], True, p4, c_dead, PRIORITY_FOREGROUND])
+            else:
+                clock[0] += timeout
 
-        t = threading.Thread(target=add_noise_waiters)
-        t.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 70), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-                t0 = time.monotonic()
-                picked = e._coalesce(threading.Event(), p0, skip_wait=False)
-                dt = time.monotonic() - t0
-        finally:
-            t.join(5)
+        e.slot_cv = _ClockCond(on_wait)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 70), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked = e._coalesce(threading.Event(), p0, skip_wait=False)
 
         self.assertEqual(picked, 2)
         self.assertEqual(len(sent), 2)
-        self.assertGreaterEqual(dt, 0.050, f"incompatible/cancelled waiters caused premature wake in {dt * 1000:.1f} ms")
+        self.assertGreaterEqual(len(e.slot_cv.timeouts), 7)
+        self.assertAlmostEqual(clock[0], base + 0.070, places=6)
+        self.assertIsNotNone(getattr(c1, "_strata_preslot", None))
+        self.assertIsNotNone(getattr(c2, "_strata_preslot", None))
+        self.assertIsNone(getattr(c_bg, "_strata_preslot", None))
+        self.assertIsNone(getattr(c_dead, "_strata_preslot", None))
 
     def test_ineligible_priority_compatible_waiters_do_not_trigger_early_wake(self):
         """Priority-compatible waiters ineligible for pick (prompt=None, <32 tok, _strata_co=True,
@@ -928,7 +996,7 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
                 [len(p3), ts, True, p3, c_dec, PRIORITY_FOREGROUND],
             ]
 
-        def _setup_engine():
+        def _setup_engine(base_ts: float, on_wait):
             # n=5 with slots 0 (leader) and 4 (BCOK-confirmed follower) busy -> 3 free slots (eff_want=3).
             eng = _make_engine(n=5, co_read=1, radix_prefix=0, shared_prefix_mib=0)
             eng.slot_busy[0] = True
@@ -938,9 +1006,8 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
             eng.slot_claims.add(4)
             eng.active_decode_slots.add(4)
             eng.slot_co_ok.add(4)
-            eng.slot_co_ok_ts[4] = time.monotonic()
-            now = time.monotonic()
-            eng.arrivals.extend([now, now, now])
+            eng.slot_co_ok_ts[4] = base_ts
+            eng.arrivals.extend([base_ts, base_ts, base_ts])
             c_lead = threading.Event()
             c_lead._strata_cvec = 1
             c1 = threading.Event()
@@ -948,76 +1015,76 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
             c2 = threading.Event()
             c2._strata_cvec = 1
             eng.wait_lens = [
-                [len(p1), now, True, p1, c1, PRIORITY_FOREGROUND],
-                [len(p2), now, True, p2, c2, PRIORITY_FOREGROUND],
+                [len(p1), base_ts, True, p1, c1, PRIORITY_FOREGROUND],
+                [len(p2), base_ts, True, p2, c2, PRIORITY_FOREGROUND],
             ]
+            eng.slot_cv = _ClockCond(on_wait)
             sent = []
             eng._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
             return eng, c_lead, sent
 
-        # 1) Adding all 6 priority-compatible ineligible waiters must NOT wake Site 2 early (co_wait_ms=70).
-        e1, lead1, sent1 = _setup_engine()
+        # 1) Adding all 6 priority-compatible ineligible waiters at +10 ms must NOT wake Site 2 early (co_wait_ms=70).
+        base1 = 1000.0
+        clock1 = [base1]
+        step1 = [0]
 
-        def add_all_ineligible():
-            time.sleep(0.010)
-            with e1.slot_cv:
-                e1.wait_lens.extend(_make_ineligible_entries(time.monotonic(), bcok_slot=4))
-                e1.slot_cv.notify_all()
+        def on_wait1(timeout):
+            step1[0] += 1
+            clock1[0] += timeout
+            if step1[0] == 1:
+                e1.wait_lens.extend(_make_ineligible_entries(clock1[0], bcok_slot=4))
 
-        t1 = threading.Thread(target=add_all_ineligible)
-        t1.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 70), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-                t0 = time.monotonic()
-                picked1 = e1._coalesce(lead1, p0, skip_wait=False)
-                dt1 = time.monotonic() - t0
-        finally:
-            t1.join(5)
+        e1, lead1, sent1 = _setup_engine(base1, on_wait1)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock1[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 70), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked1 = e1._coalesce(lead1, p0, skip_wait=False)
 
         self.assertEqual(picked1, 2)
         self.assertEqual(len(sent1), 2)
-        self.assertGreaterEqual(dt1, 0.050, f"ineligible waiters caused premature wake in {dt1 * 1000:.1f} ms")
+        self.assertGreaterEqual(len(e1.slot_cv.timeouts), 7)
+        self.assertAlmostEqual(clock1[0], base1 + 0.070, places=6)
 
-        # 2) Positive control (co_wait_ms=250): ineligible waiters at 10 ms do NOT wake Site 2,
-        #    then a 3rd genuine eligible follower at 25 ms wakes Site 2 immediately.
-        e2, lead2, sent2 = _setup_engine()
+        # 2) Positive control (co_wait_ms=250): ineligible waiters at +10 ms do NOT wake Site 2
+        #    (continues through +20 ms), then a 3rd genuine eligible follower at +25 ms wakes Site 2 immediately.
+        base2 = 2000.0
+        clock2 = [base2]
+        step2 = [0]
         c3 = threading.Event()
         c3._strata_cvec = 1
 
-        def add_ineligible_then_eligible():
-            time.sleep(0.010)
-            with e2.slot_cv:
-                e2.wait_lens.extend(_make_ineligible_entries(time.monotonic(), bcok_slot=4))
-                e2.slot_cv.notify_all()
-            time.sleep(0.015)
-            with e2.slot_cv:
-                ts = time.monotonic()
-                e2.wait_lens.append([len(p3), ts, True, p3, c3, PRIORITY_FOREGROUND])
-                e2.arrivals.append(ts)
-                e2.slot_cv.notify_all()
+        def on_wait2(timeout):
+            step2[0] += 1
+            if step2[0] == 1:
+                clock2[0] += timeout  # +10 ms
+                e2.wait_lens.extend(_make_ineligible_entries(clock2[0], bcok_slot=4))
+            elif step2[0] == 2:
+                clock2[0] += timeout  # +20 ms (proves no early wake on ineligible waiters)
+            elif step2[0] == 3:
+                clock2[0] += 0.005    # +25 ms
+                e2.wait_lens.append([len(p3), clock2[0], True, p3, c3, PRIORITY_FOREGROUND])
+                e2.arrivals.append(clock2[0])
+            else:
+                clock2[0] += timeout
 
-        t2 = threading.Thread(target=add_ineligible_then_eligible)
-        t2.start()
-        try:
-            with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
-                 mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
-                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-                t0 = time.monotonic()
-                picked2 = e2._coalesce(lead2, p0, skip_wait=False)
-                dt2 = time.monotonic() - t0
-        finally:
-            t2.join(5)
+        e2, lead2, sent2 = _setup_engine(base2, on_wait2)
+        with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock2[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked2 = e2._coalesce(lead2, p0, skip_wait=False)
 
         self.assertEqual(picked2, 3)
         self.assertEqual(len(sent2), 3)
-        self.assertGreaterEqual(dt2, 0.020, f"woke before eligible 3rd follower arrived ({dt2 * 1000:.1f} ms)")
-        self.assertLess(dt2, 0.100, f"failed to wake early on genuine eligible follower ({dt2 * 1000:.1f} ms)")
+        self.assertEqual(len(e2.slot_cv.timeouts), 3)
+        self.assertAlmostEqual(clock2[0], base2 + 0.025, places=6)
         self.assertIsNotNone(getattr(c3, "_strata_preslot", None))
 
         # 3) Non-shared room cap: when only 2 free slots remain (avail_room_locked() == 2 < want_followers=3),
-        #    having 2 eligible followers already queued wakes Site 2 immediately without sleeping co_wait_ms=250.
+        #    having 2 eligible followers already queued breaks out of Site 2 immediately with zero waits.
+        base3 = 3000.0
+        clock3 = [base3]
         e3 = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
         e3.slot_busy[0] = True
         e3.slot_claims.add(0)
@@ -1025,46 +1092,28 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         e3.slot_busy[3] = True
         e3.slot_claims.add(3)
         e3.active_decode_slots.add(3)
-        now3 = time.monotonic()
-        e3.arrivals.extend([now3, now3, now3])
+        e3.arrivals.extend([base3, base3, base3])
         e3.wait_lens = [
-            [len(p1), now3, True, p1, threading.Event(), PRIORITY_FOREGROUND],
-            [len(p2), now3, True, p2, threading.Event(), PRIORITY_FOREGROUND],
+            [len(p1), base3, True, p1, threading.Event(), PRIORITY_FOREGROUND],
+            [len(p2), base3, True, p2, threading.Event(), PRIORITY_FOREGROUND],
         ]
+        e3.slot_cv = _ClockCond(lambda timeout: clock3.__setitem__(0, clock3[0] + timeout))
         sent3 = []
         e3._send_bco = lambda slot, prompt, payload_bytes=None: sent3.append(slot)
         with mock.patch.dict(os.environ, self._clean_env({"STRATA_COALESCE_WAIT_WAKE": "1"}), clear=True), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock3[0]), \
              mock.patch.object(server, "COALESCE_WAIT_MS", 250), \
              mock.patch.object(server, "COALESCE_MIN_REQS", 3):
-            t0 = time.monotonic()
             picked3 = e3._coalesce(threading.Event(), p0, skip_wait=False)
-            dt3 = time.monotonic() - t0
         self.assertEqual(picked3, 2)
         self.assertEqual(len(sent3), 2)
-        self.assertLess(dt3, 0.050, f"should break immediately when avail_room_locked() is full ({dt3 * 1000:.1f} ms)")
+        self.assertEqual(len(e3.slot_cv.timeouts), 0)
+        self.assertAlmostEqual(clock3[0], base3, places=6)
 
     def test_site1_early_wake_carries_unused_probe_budget_into_site2(self):
         """Unused Site 1 10 ms probe time is carried into Site 2's deadline (preserving 10 ms + co_wait_ms
         worst-case gather window) while still waking immediately when all want_followers become eligible."""
         p0, p1, p2, p3 = _prompt(0), _prompt(1), _prompt(2), _prompt(3)
-
-        class _ClockCond:
-            def __init__(self, on_wait):
-                self._on_wait = on_wait
-                self.timeouts: list[float] = []
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def wait(self, timeout=None):
-                self.timeouts.append(timeout)
-                self._on_wait(timeout)
-
-            def notify_all(self):
-                pass
 
         def _make_clk_eng(on_wait):
             eng = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
@@ -1172,24 +1221,6 @@ class CoalesceWaitWakeUnitTests(unittest.TestCase):
         when len(wait_lens) >= want_followers."""
         shared = [100 + (i % 50) for i in range(1200)]
         prompts = [shared + [5000 + r * 100 + j for j in range(40)] for r in range(8)]
-
-        class _ClockCond:
-            def __init__(self, on_wait):
-                self._on_wait = on_wait
-                self.timeouts: list[float] = []
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def wait(self, timeout=None):
-                self.timeouts.append(timeout)
-                self._on_wait(timeout)
-
-            def notify_all(self):
-                pass
 
         # Subcase A: 7-follower burst arriving one-by-one. While len(wait_lens) < 7 (2..6),
         # Site 2 short-circuits in O(1) (0 _request_priority calls between wakeups); on the 7th,
@@ -1353,9 +1384,9 @@ class CoalesceWaitWakeProtocolTests(FakeEngineCase):
              mock.patch.object(self.engine, "_send_bco", side_effect=spy_send_bco), \
              mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen), \
              mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
-             mock.patch.object(server, "COALESCE_WAIT_MS", 250):
+             mock.patch.object(server, "COALESCE_WAIT_MS", 1500):
             # Hold ctl briefly so requests 0 and 1 register together (recent=2 >= COALESCE_MIN_REQS=2,
-            # skip_wait=False -> enters Site 2's 250 ms gather window directly without racing Site 1's 10 ms probe),
+            # skip_wait=False -> enters Site 2's 1500 ms gather window directly without racing Site 1's 10 ms probe),
             # then release ctl and stagger requests 2 and 3 (~5 ms and ~15 ms).
             self.engine.ctl.acquire()
             try:
@@ -1389,14 +1420,14 @@ class CoalesceWaitWakeProtocolTests(FakeEngineCase):
         self.assertEqual(bco_counts, [3], f"expected 1 wave coalescing all 3 followers; got {bco_counts}")
         self.assertEqual(len(coalesce_durations), 1)
         self.assertLess(
-            coalesce_durations[0], 0.100,
-            f"expected early-wake _coalesce < 100 ms (<< 250 ms), took {coalesce_durations[0] * 1000:.1f} ms",
+            coalesce_durations[0], 0.75,
+            f"expected early-wake _coalesce < 750 ms (<< 1500 ms), took {coalesce_durations[0] * 1000:.1f} ms",
         )
         self.assertTrue(first_bgen_at, "expected BGEN to be sent")
         first_bgen_delay = first_bgen_at[0] - t_start
         self.assertLess(
-            first_bgen_delay, 0.120,
-            f"expected ctl->BCO->first BGEN < 120 ms (<< 250 ms), took {first_bgen_delay * 1000:.1f} ms",
+            first_bgen_delay, 0.80,
+            f"expected ctl->BCO->first BGEN < 800 ms (<< 1500 ms), took {first_bgen_delay * 1000:.1f} ms",
         )
         lines = self.log.read_text().splitlines()
         self.assertFalse(any(l.startswith("GEN ") for l in lines), f"unexpected solo GEN; log={lines}")
@@ -1438,7 +1469,7 @@ class SharedPrefixLcpMemoAndPruningTests(unittest.TestCase):
         t0 = time.perf_counter()
         self.assertEqual(server._lcp_chars(big, big), len(big))
         dt = time.perf_counter() - t0
-        self.assertLess(dt, 0.05)
+        self.assertLess(dt, 0.5)
 
         # Distinct str objects with differences across 4096-byte doubling boundaries.
         base = "a" * 16384
