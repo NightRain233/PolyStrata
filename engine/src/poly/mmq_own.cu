@@ -34,6 +34,7 @@
 // NVFP4 takes the int8 kernel only with STRATA_PREFILL_NVFP4=w4a8 (nvfp4_w4a8()), on any card that has it.
 //
 // HIP on RDNA2 / RDNA3 / RDNA4: the int8 kernel too, NVFP4 included, as on Ampere (--no-prompt-int8 and STRATA_PF_I8MMA=0 turn it off).
+#include "i8_quantize_slice.hpp"
 #include "mmq.hpp"
 #include "poly_env.hpp"
 #if STRATA_POLY_X2
@@ -843,6 +844,7 @@ bool Mmq::quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int ggm
 }
 
 bool Mmq::supports_quantize_slice(int ggml_type, int64_t cols) {
+    if (int8_rows(ggml_type, cols)) return true;
 #if STRATA_POLY_X2
     if (x2_rows(ggml_type, cols)) return true;
 #endif
@@ -855,7 +857,12 @@ bool Mmq::supports_quantize_slice(int ggml_type, int64_t cols) {
 
 void Mmq::quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                          int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream) {
-    if (pack_rows <= 0) return;
+    if (pack_rows == 0) return;
+    if (pack_rows < 0) throw std::runtime_error("Mmq::quantize_slice: negative pack_rows");
+    if (int8_rows(ggml_type, cols)) {
+        i8_quantize_slice(x, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream);
+        return;
+    }
 #if STRATA_POLY_X2
     if (x2_rows(ggml_type, cols)) {
         nvfp4_x2_quantize_slice(x, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream);

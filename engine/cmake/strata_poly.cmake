@@ -670,7 +670,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   else()
     # Strata's own kernels (mmq_own.cu); fattn.cu takes llama.cpp's prompt kernel from fattn_mma_d256.cuh, a copy cut
     # down to its shapes, and needs no llama.cpp headers
-    add_library(strata_poly_mmq STATIC src/poly/mmq_own.cu src/poly/fattn.cu)
+    add_library(strata_poly_mmq STATIC src/poly/mmq_own.cu src/poly/i8_quantize_slice.cu src/poly/fattn.cu)
     target_include_directories(strata_poly_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_OWN=1)
     target_link_libraries(strata_poly_mmq PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
@@ -2294,6 +2294,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_bulk_pin_mirror_test src/poly/bulk_pin_mirror_test.cpp)
   target_include_directories(poly_bulk_pin_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_bulk_pin_mirror_test COMMAND poly_bulk_pin_mirror_test)
+  add_executable(poly_mirror_dma_coalesce_test src/poly/mirror_dma_coalesce_test.cpp)
+  target_include_directories(poly_mirror_dma_coalesce_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_mirror_dma_coalesce_test COMMAND poly_mirror_dma_coalesce_test)
   add_executable(poly_cuda_moe_agg_test src/poly/cuda_moe_agg_test.cpp)
   target_include_directories(poly_cuda_moe_agg_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_cuda_moe_agg_test COMMAND poly_cuda_moe_agg_test)

@@ -3,6 +3,7 @@
 // (STRATA_POLY_NVFP4_DOWN_SCATTER=1).
 //
 // usage: poly_nvfp4_down_scatter_test   (exit 0: PASS; 77: no sm_120 NVFP4 x2 support)
+#include "i8_quantize_slice.hpp"
 #include "mmq.hpp"
 #include "nvfp4_x2.hpp"
 
@@ -28,6 +29,7 @@ namespace {
 constexpr int kTypeNvfp4 = 40;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeQ4_K = 12;
+constexpr int kTypeIQ3_S = 21;
 constexpr int kTypeF16 = 1;
 
 bool ck(cudaError_t e, const char* what) {
@@ -664,19 +666,196 @@ bool test_nvfp4_x2_quantize_slice(std::mt19937& rng) {
                          "cols=192 not multiple of 128");
     expect_runtime_error([&] { nvfp4_x2_quantize_slice(dx, nullptr, xq, 0, 512, 4, 0, 16, nullptr); }, "cols=0");
 
-    if (Mmq::supports_quantize_slice(kTypeQ8_0, 512) || Mmq::supports_quantize_slice(kTypeQ4_K, 512) ||
-        Mmq::supports_quantize_slice(kTypeF16, 512) || Mmq::supports_quantize_slice(kTypeNvfp4, 64)) {
+    if (Mmq::supports_quantize_slice(kTypeF16, 512) || Mmq::supports_quantize_slice(kTypeNvfp4, 64)) {
         std::printf("FAIL Test 4 guardrail: Mmq::supports_quantize_slice accepted unsupported type/cols\n");
         ok = false;
     }
     try {
-        Mmq::quantize_slice(dx, nullptr, xq, kTypeQ8_0, 512, 512, 4, 0, 16, nullptr);
-        std::printf("FAIL Test 4 guardrail: Mmq::quantize_slice Q8_0 did not throw std::logic_error\n");
+        Mmq::quantize_slice(dx, nullptr, xq, kTypeF16, 512, 512, 4, 0, 16, nullptr);
+        std::printf("FAIL Test 4 guardrail: Mmq::quantize_slice F16 did not throw std::logic_error\n");
         ok = false;
     } catch (const std::logic_error&) {
     } catch (const std::exception& e) {
-        std::printf("FAIL Test 4 guardrail: Mmq::quantize_slice Q8_0 threw unexpected exception: %s\n", e.what());
+        std::printf("FAIL Test 4 guardrail: Mmq::quantize_slice F16 threw unexpected exception: %s\n", e.what());
         ok = false;
+    }
+
+    // int8_rows (Q8_0, Q4_K, IQ3_S) 0-byte bit-exact parity vs Mmq::quantize + guardrails
+    {
+        struct I8SliceCase {
+            const char* name;
+            int ggml_type;
+            int64_t cols;
+            int64_t ld;
+            int64_t x_offset;
+            std::vector<int64_t> packs;
+            bool use_ids;
+            bool via_mmq;
+        };
+        const std::vector<I8SliceCase> i8_cases = {
+            {"i8_q8_0_33_noids_aligned", kTypeQ8_0, 512, 512, 0, {1, 7, 16, 9}, false, true},
+            {"i8_q8_0_33_ids_unaligned_ld", kTypeQ8_0, 256, 259, 1, {1, 7, 16, 9}, true, true},
+            {"i8_q8_0_37_k96_unaligned_x", kTypeQ8_0, 96, 96, 1, {5, 13, 19}, false, true},
+            {"i8_q4_k_1793_noids_aligned", kTypeQ4_K, 2048, 2048, 0, {512, 257, 1024}, false, true},
+            {"i8_q4_k_33_ids_aligned_ld", kTypeQ4_K, 512, 516, 0, {1, 7, 16, 9}, true, true},
+            {"i8_iq3_s_1793_ids_aligned", kTypeIQ3_S, 2048, 2048, 0, {512, 257, 1024}, true, true},
+            {"i8_iq3_s_33_noids_unaligned_direct", kTypeIQ3_S, 512, 515, 1, {1, 7, 16, 9}, false, false},
+        };
+
+        for (const I8SliceCase& tc : i8_cases) {
+            if (!Mmq::int8(tc.ggml_type, tc.cols)) {
+                continue;
+            }
+            if (!Mmq::supports_quantize_slice(tc.ggml_type, tc.cols)) {
+                std::printf("FAIL Test 4 %s: Mmq::supports_quantize_slice returned false for int8_rows type=%d cols=%lld\n",
+                            tc.name, tc.ggml_type, (long long) tc.cols);
+                ok = false;
+                continue;
+            }
+            int64_t total_rows = 0;
+            for (int64_t m : tc.packs) total_rows += m;
+            const int64_t src_rows = tc.use_ids ? (total_rows + 19) : total_rows;
+            std::vector<float> x_src(static_cast<size_t>(tc.x_offset + src_rows * tc.ld), 0.f);
+            for (int64_t r = 0; r < src_rows; ++r) {
+                if (r == 0 || r == src_rows - 1) continue;  // exercise exact zero rows (amax == 0)
+                const float row_s = 0.05f + 4.0f * std::fabs(normal(rng));
+                for (int64_t c = 0; c < tc.cols; ++c) {
+                    x_src[static_cast<size_t>(tc.x_offset + r * tc.ld + c)] = normal(rng) * row_s;
+                }
+            }
+            std::vector<int32_t> ids_all;
+            if (tc.use_ids) {
+                ids_all.resize(static_cast<size_t>(total_rows));
+                for (int64_t r = 0; r < total_rows; ++r) {
+                    ids_all[static_cast<size_t>(r)] = static_cast<int32_t>((r * 37 + 11) % src_rows);
+                }
+            }
+
+            const size_t q_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(tc.cols);
+            const size_t d_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(tc.cols / 32) * sizeof(float);
+            const size_t used_bytes = q_bytes + 2u * d_bytes;
+            const size_t alloc_bytes = Mmq::q8_bytes(total_rows, tc.cols);
+            float* dx_raw = upload(x_src);
+            const float* dx_src = dx_raw ? (dx_raw + tc.x_offset) : nullptr;
+            int32_t* dids_all = tc.use_ids ? upload(ids_all) : nullptr;
+            uint8_t* xq_ref = nullptr;
+            uint8_t* xq_slice = nullptr;
+            bool alloc_ok = dx_src && (!tc.use_ids || dids_all) && alloc_bytes >= used_bytes &&
+                            ck(cudaMalloc(&xq_ref, alloc_bytes), "cudaMalloc i8 xq_ref") &&
+                            ck(cudaMalloc(&xq_slice, alloc_bytes), "cudaMalloc i8 xq_slice");
+            if (alloc_ok) {
+                alloc_ok = ck(cudaMemset(xq_ref, 0x5A, alloc_bytes), "memset i8 xq_ref") &&
+                           ck(cudaMemset(xq_slice, 0xA5, alloc_bytes), "memset i8 xq_slice");
+            }
+            if (alloc_ok) {
+                Mmq::quantize(dx_src, dids_all, xq_ref, tc.ggml_type, tc.cols, tc.ld, total_rows, nullptr);
+                int64_t row_off = 0;
+                for (int64_t pack_m : tc.packs) {
+                    const float* pack_x = tc.use_ids ? dx_src : (dx_src + row_off * tc.ld);
+                    const int32_t* pack_ids = tc.use_ids ? (dids_all + row_off) : nullptr;
+                    if (tc.via_mmq) {
+                        Mmq::quantize_slice(pack_x, pack_ids, xq_slice, tc.ggml_type, tc.cols, tc.ld, pack_m, row_off,
+                                            total_rows, nullptr);
+                    } else {
+                        i8_quantize_slice(pack_x, pack_ids, xq_slice, tc.cols, tc.ld, pack_m, row_off, total_rows,
+                                          nullptr);
+                    }
+                    row_off += pack_m;
+                }
+                if (!ck(cudaDeviceSynchronize(), "i8 quantize_slice sync")) {
+                    ok = false;
+                } else {
+                    std::vector<uint8_t> h_ref(alloc_bytes), h_slice(alloc_bytes);
+                    if (!ck(cudaMemcpy(h_ref.data(), xq_ref, alloc_bytes, cudaMemcpyDeviceToHost), "D2H i8 xq_ref") ||
+                        !ck(cudaMemcpy(h_slice.data(), xq_slice, alloc_bytes, cudaMemcpyDeviceToHost),
+                            "D2H i8 xq_slice")) {
+                        ok = false;
+                    } else if (std::memcmp(h_ref.data(), h_slice.data(), used_bytes) != 0) {
+                        size_t first_diff = 0;
+                        while (first_diff < used_bytes && h_ref[first_diff] == h_slice[first_diff]) ++first_diff;
+                        const char* region =
+                            first_diff < q_bytes ? "q" : (first_diff < q_bytes + d_bytes ? "d" : "ds");
+                        std::printf("FAIL Test 4 %s: byte mismatch at %zu (%s): ref=0x%02x slice=0x%02x\n", tc.name,
+                                    first_diff, region, (unsigned) h_ref[first_diff], (unsigned) h_slice[first_diff]);
+                        ok = false;
+                    } else {
+                        bool canary_ok = true;
+                        for (size_t b = used_bytes; b < alloc_bytes; ++b) {
+                            if (h_ref[b] != 0x5Au || h_slice[b] != 0xA5u) {
+                                std::printf("FAIL Test 4 %s: trailing canary corrupted at %zu (ref=0x%02x slice=0x%02x)\n",
+                                            tc.name, b, (unsigned) h_ref[b], (unsigned) h_slice[b]);
+                                canary_ok = false;
+                                break;
+                            }
+                        }
+                        if (!canary_ok) {
+                            ok = false;
+                        } else {
+                            std::printf("Test 4 %s (q=%zu, d=%zu, ds=%zu): 0-byte diff PASS\n", tc.name, q_bytes,
+                                        d_bytes, d_bytes);
+                        }
+                    }
+                }
+            } else {
+                ok = false;
+            }
+            for (void* p : {(void*) dx_raw, (void*) dids_all, (void*) xq_ref, (void*) xq_slice}) {
+                if (p) cudaFree(p);
+            }
+        }
+
+        // i8_quantize_slice zero pack_rows no-op and negative bounds / shape / pointer guardrails
+        try {
+            i8_quantize_slice(dx, nullptr, xq, 512, 512, 0, 0, 16, nullptr);
+        } catch (const std::exception& e) {
+            std::printf("FAIL Test 4 i8 guardrail: pack_rows=0 threw: %s\n", e.what());
+            ok = false;
+        }
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 512, 512, -1, 0, 16, nullptr); },
+                             "i8 pack_rows < 0");
+        expect_runtime_error(
+            [&] { i8_quantize_slice(dx, nullptr, xq, 512, 512, static_cast<int64_t>(32768) * 65535 + 1, 0, static_cast<int64_t>(32768) * 65535 + 1, nullptr); },
+            "i8 pack_rows > CUDA gridDim.y limit");
+        expect_runtime_error(
+            [&] { i8_quantize_slice(dx, nullptr, xq, 2048, 2048, 1, 0, INT64_MAX, nullptr); },
+            "i8 total_rows * 1.25 * cols overflow");
+        expect_runtime_error(
+            [&] { Mmq::quantize_slice(dx, nullptr, xq, kTypeF16, 512, 512, -1, 0, 16, nullptr); },
+            "Mmq::quantize_slice F16 pack_rows < 0");
+        expect_runtime_error(
+            [&] { Mmq::quantize_slice(dx, nullptr, xq, kTypeNvfp4, 512, 512, -1, 0, 16, nullptr); },
+            "Mmq::quantize_slice NVFP4 pack_rows < 0");
+        if (Mmq::int8(kTypeQ8_0, 512)) {
+            expect_runtime_error(
+                [&] { Mmq::quantize_slice(dx, nullptr, xq, kTypeQ8_0, 512, 512, -1, 0, 16, nullptr); },
+                "Mmq::quantize_slice Q8_0 pack_rows < 0");
+        }
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 512, 512, 4, -1, 16, nullptr); },
+                             "i8 negative row_offset");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 512, 512, 7, 10, 16, nullptr); },
+                             "i8 row_offset + pack_rows > total_rows");
+        expect_runtime_error(
+            [&] { i8_quantize_slice(dx, nullptr, xq, 512, 512, 4, INT64_MAX - 1, INT64_MAX, nullptr); },
+            "i8 row_offset + pack_rows overflow");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 512, 512, 1, 0, 0, nullptr); },
+                             "i8 total_rows == 0");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 512, 512, 1, 0, -4, nullptr); },
+                             "i8 total_rows < 0");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 48, 48, 4, 0, 16, nullptr); },
+                             "i8 cols=48 not multiple of 32");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 0, 512, 4, 0, 16, nullptr); }, "i8 cols=0");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, -32, 512, 4, 0, 16, nullptr); }, "i8 cols<0");
+        expect_runtime_error(
+            [&] { i8_quantize_slice(dx, nullptr, xq, static_cast<int64_t>(INT_MAX) + 1, static_cast<int64_t>(INT_MAX) + 1, 4, 0, 16, nullptr); },
+            "i8 cols > INT_MAX");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, xq, 512, 511, 4, 0, 16, nullptr); }, "i8 ld < cols");
+        expect_runtime_error([&] { i8_quantize_slice(nullptr, nullptr, xq, 512, 512, 4, 0, 16, nullptr); },
+                             "i8 x == nullptr");
+        expect_runtime_error([&] { i8_quantize_slice(dx, nullptr, nullptr, 512, 512, 4, 0, 16, nullptr); },
+                             "i8 xq == nullptr");
+        expect_runtime_error(
+            [&] { i8_quantize_slice(dx, nullptr, static_cast<char*>(xq) + 1, 512, 512, 4, 0, 16, nullptr); },
+            "i8 xq unaligned");
     }
 
     cudaFree(dx);

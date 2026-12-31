@@ -12854,33 +12854,7 @@ void Engine::plan_ahead(Layer& L, int il, bool uncapped) {
         std::sort(L.ahead.begin(), L.ahead.end());
     }
 #else
-    if (bulk_pin_on && !L.ahead.empty()) {
-        // Sort each staged chunk by ascending bulk_pin_ [gu] address (pinned first, unpinned last) so cold
-        // experts stay in one contiguous DMA run and any evicted lent experts coalesce right after them.
-        if (bulk_prioritized && ring_ok && half > 0) {
-            const size_t n = L.ahead.size();
-            const size_t split = std::min(n, (size_t) half);
-            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + split);
-            if (n > split) sort_bulk_pin_experts(il, L.ahead.data() + split, L.ahead.data() + n);
-        } else {
-            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + L.ahead.size());
-        }
-    }
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
-    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    else if (!bulk_pin_on && !L.ahead.empty() && (win_pvm_stage_mode() & 1) != 0) {
-        // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk
-        // ascending by expert ID so coalesced PrefetchVirtualMemory and memcpy hit contiguous file offsets.
-        if (!uncapped && ring_ok && half > 0) {
-            const size_t n = L.ahead.size();
-            const size_t split = std::min(n, (size_t) half);
-            std::sort(L.ahead.begin(), L.ahead.begin() + (ptrdiff_t) split);
-            if (n > split) std::sort(L.ahead.begin() + (ptrdiff_t) split, L.ahead.end());
-        } else {
-            std::sort(L.ahead.begin(), L.ahead.end());
-        }
-    }
-#endif
+    sort_plan_ahead_experts(L, il, uncapped, bulk_prioritized, ring_ok, half);
 #endif
 }
 

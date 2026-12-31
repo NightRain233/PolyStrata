@@ -7,6 +7,7 @@
 #include "strata/poly/cpu_topology.hpp"
 #include "cold_lut_cache.hpp"
 #include "cuda_hw_topo.hpp"
+#include "mirror_dma_coalesce.hpp"
 #include "mirror_swap_policy.hpp"
 #include "mmq.hpp"
 #include "poly_env.hpp"
@@ -349,24 +350,65 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         // held SMs that work needed (DeepSeek V4 Flash's moe_sum took 9 times as long beside it): the copy engines
         // take that one.
         const bool dma = (stream == up_) || !mirror_mapped_;
-        GatherPiece* q = dma ? nullptr : gather_slot();
-        int k = 0;
-        const auto piece = [&](const void* src, void* dst, size_t n) {
-            if (!dma && (((uintptr_t) src | (uintptr_t) dst) % 16) == 0 && n % 16 == 0) q[k++] = {src, dst, n, 0};
-            else ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, cs(stream)), "expert staging");
-            add_htod((int64_t) n, 1);
-        };
-        stage_rest_.clear();
-        for (int j = 0; j < m; ++j) {
-            const uint8_t* src = mirror(il, experts[j]);
-            if (!src) {
-                stage_rest_.push_back(j);
-                continue;
+        if (dma) {
+            const size_t gu2 = L.gu2();
+            const size_t m_stride =
+                (L.trade >= 0 && (size_t) L.trade < mirror_stride_.size()) ? mirror_stride_[(size_t) L.trade] : 0;
+            const bool can_coalesce = m_stride >= gu2 && (m_stride - gu2) >= L.d_bytes && step >= gu2;
+            const uint8_t* const* layer_ptrs =
+                (il >= 0 && n_expert_ > 0 && ((size_t) il + 1u) * (size_t) n_expert_ <= mirror_of_.size())
+                    ? (mirror_of_.data() + (size_t) il * (size_t) n_expert_)
+                    : nullptr;
+            mirror_dma_slabs_.clear();
+            if (can_coalesce && !mirror_blocks_.empty()) {
+                mirror_dma_slabs_.reserve(mirror_blocks_.size());
+                for (const MirrorPiece& mb : mirror_blocks_) mirror_dma_slabs_.push_back({mb.base, mb.bytes});
             }
-            piece(src, sb + (size_t) j * step, L.gu2());
-            piece(src + L.gu2(), sb + down_at + (size_t) j * L.d_bytes, L.d_bytes);
-        }
-        if (!dma) {
+            coalesce_mirror_dma_runs(experts, m, can_coalesce ? m_stride : 0, layer_ptrs, n_expert_, mirror_dma_runs_,
+                                     &stage_rest_, mirror_dma_slabs_.empty() ? nullptr : mirror_dma_slabs_.data(),
+                                     mirror_dma_slabs_.size());
+            for (const MirrorDmaRun& r : mirror_dma_runs_) {
+                if (r.count == 1) {
+                    ck(cudaMemcpyAsync(sb + (size_t) r.j0 * step, r.src, gu2, cudaMemcpyHostToDevice, cs(stream)),
+                       "expert staging");
+                    add_htod((int64_t) gu2, 1);
+                    ck(cudaMemcpyAsync(sb + down_at + (size_t) r.j0 * L.d_bytes, r.src + gu2, L.d_bytes,
+                                       cudaMemcpyHostToDevice, cs(stream)),
+                       "expert staging");
+                    add_htod((int64_t) L.d_bytes, 1);
+                } else {
+                    if (gu2 > 0) {
+                        ck(cudaMemcpy2DAsync(sb + (size_t) r.j0 * step, step, r.src, m_stride, gu2, (size_t) r.count,
+                                             cudaMemcpyHostToDevice, cs(stream)),
+                           "expert staging");
+                        add_htod((int64_t) ((size_t) r.count * gu2), 1);
+                    }
+                    if (L.d_bytes > 0) {
+                        ck(cudaMemcpy2DAsync(sb + down_at + (size_t) r.j0 * L.d_bytes, L.d_bytes, r.src + gu2,
+                                             m_stride, L.d_bytes, (size_t) r.count, cudaMemcpyHostToDevice, cs(stream)),
+                           "expert staging");
+                        add_htod((int64_t) ((size_t) r.count * L.d_bytes), 1);
+                    }
+                }
+            }
+        } else {
+            GatherPiece* q = gather_slot();
+            int k = 0;
+            const auto piece = [&](const void* src, void* dst, size_t n) {
+                if ((((uintptr_t) src | (uintptr_t) dst) % 16) == 0 && n % 16 == 0) q[k++] = {src, dst, n, 0};
+                else ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, cs(stream)), "expert staging");
+                add_htod((int64_t) n, 1);
+            };
+            stage_rest_.clear();
+            for (int j = 0; j < m; ++j) {
+                const uint8_t* src = mirror(il, experts[j]);
+                if (!src) {
+                    stage_rest_.push_back(j);
+                    continue;
+                }
+                piece(src, sb + (size_t) j * step, L.gu2());
+                piece(src + L.gu2(), sb + down_at + (size_t) j * L.d_bytes, L.d_bytes);
+            }
             gather_pieces(q, k, stream);
             ck(cudaGetLastError(), "expert staging");
             ck(cudaEventRecord((cudaEvent_t) gather_ev_[gather_at_], cs(stream)), "expert staging");
@@ -2958,5 +3000,55 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
     ++async_rank_hits_;
     return true;
 }
+
+#if !defined(STRATA_GPU_METAL)
+void Engine::sort_plan_ahead_experts(Layer& L, int il, bool uncapped, bool bulk_prioritized, bool ring_ok, int half) {
+    if (L.ahead.empty()) return;
+    if (!bulk_pin_empty()) {
+        // Sort each staged chunk by ascending bulk_pin_ [gu] address (pinned first, unpinned last) so cold
+        // experts stay in one contiguous DMA run and any evicted lent experts coalesce right after them.
+        if (bulk_prioritized && ring_ok && half > 0) {
+            const size_t n = L.ahead.size();
+            const size_t split = std::min(n, (size_t) half);
+            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + split);
+            if (n > split) sort_bulk_pin_experts(il, L.ahead.data() + split, L.ahead.data() + n);
+        } else {
+            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + L.ahead.size());
+        }
+    } else if (!mirror_of_.empty()) {
+        const uint8_t* const* layer_ptrs =
+            (il >= 0 && n_expert_ > 0 && ((size_t) il + 1u) * (size_t) n_expert_ <= mirror_of_.size())
+                ? (mirror_of_.data() + (size_t) il * (size_t) n_expert_)
+                : nullptr;
+        // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk by
+        // ascending mirror_of_ address (mirrored first, unmirrored last) so stage() coalesces 2D DMA runs.
+        if (!uncapped && ring_ok && half > 0) {
+            const size_t n = L.ahead.size();
+            const size_t split = std::min(n, (size_t) half);
+            sort_experts_by_mirror_ptr(L.ahead.data(), L.ahead.data() + split, layer_ptrs, n_expert_);
+            if (n > split) {
+                sort_experts_by_mirror_ptr(L.ahead.data() + split, L.ahead.data() + n, layer_ptrs, n_expert_);
+            }
+        } else {
+            sort_experts_by_mirror_ptr(L.ahead.data(), L.ahead.data() + L.ahead.size(), layer_ptrs, n_expert_);
+        }
+    }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    else if ((win_pvm_stage_mode() & 1) != 0) {
+        // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk
+        // ascending by expert ID so coalesced PrefetchVirtualMemory and memcpy hit contiguous file offsets.
+        if (!uncapped && ring_ok && half > 0) {
+            const size_t n = L.ahead.size();
+            const size_t split = std::min(n, (size_t) half);
+            std::sort(L.ahead.begin(), L.ahead.begin() + (ptrdiff_t) split);
+            if (n > split) std::sort(L.ahead.begin() + (ptrdiff_t) split, L.ahead.end());
+        } else {
+            std::sort(L.ahead.begin(), L.ahead.end());
+        }
+    }
+#endif
+}
+#endif
 
 }  // namespace strata::poly

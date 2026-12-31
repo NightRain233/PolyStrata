@@ -1463,7 +1463,9 @@ bool q4_qsa_pair_nvfp4_enabled() noexcept;
 void q4_qsa_pair_nvfp4_override(int mode) noexcept;
 
 /// Returns true when 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention is enabled
-/// (default ON strictly on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; OFF on all other tiers).
+/// (default ON strictly on verified sm120-96g-linux and sm120-8g-wddm-32g when !is_muse_glimmer && !dump
+/// under STRATA_CUDA_AUTOTUNE; OFF on all other tiers; roll back via STRATA_POLY_QSA_PAIR_NVFP4=0,
+/// STRATA_QSA_V3=0, or STRATA_CUDA_AUTOTUNE=0).
 bool q4_qsa_pair_nvfp4_f16pv_enabled() noexcept;
 
 /// Test override for 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention: -1 = tier default, 0 = off, 1 = on.

@@ -892,6 +892,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.bco_multi_wave = true;
             d.mtp_draft_tier0_rows = 40960;
             d.cuda_bell_fast = true;
+            if (!ctx.is_muse_glimmer && !ctx.dump) {
+                d.cuda_qsa_pair_nvfp4_f16pv = true;
+            }
         }
         return d;
     }
